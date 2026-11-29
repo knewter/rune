@@ -187,6 +187,7 @@ pub struct Button {
     help: Option<String>,
     shortcut: Option<String>,
     show_shortcut: bool,
+    wrap_label: bool,
     acts: Acts,
 }
 
@@ -216,6 +217,7 @@ impl Button {
             help: None,
             shortcut: None,
             show_shortcut: false,
+            wrap_label: false,
             acts: Acts::default(),
         }
     }
@@ -313,6 +315,15 @@ impl Button {
         self.show_shortcut = true;
         self
     }
+    /// Let a plain text label wrap onto more lines when it is wider than the button's parent,
+    /// instead of running out of it on one line. Off by default, which keeps the fixed control
+    /// height and the one-line label. When on, the button is at least the control's height and
+    /// grows with its lines, may be narrower than its label, and centres the wrapped text. Applies
+    /// only to plain text labels (not [`Button::rolling`] or [`Button::label_with`]).
+    pub fn wrap_label(mut self, on: bool) -> Self {
+        self.wrap_label = on;
+        self
+    }
     pub fn on_press<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
         self.acts.press(f);
         self
@@ -358,7 +369,17 @@ impl Button {
         let interactive = self.variant != ButtonVariant::Loading;
         let enabled = self.state != State::Disabled && interactive;
         let tip = compose_help(self.help.as_deref(), Some(&self.label), self.shortcut.as_deref());
-        let mut e = row().role("button").label(self.label.clone()).h(h).px(px).gap(gap).center().radius(radius);
+        let wrap = self.wrap_label && matches!(self.look, Label::Text);
+        let mut e = row().role("button").label(self.label.clone()).px(px).gap(gap).center().radius(radius);
+        e = if wrap {
+            // A wrapping button is at least the control's height. The vertical padding is what
+            // centres one line in that height, so a label that fits is exactly `h` tall and a
+            // wrapped one keeps the same space above and below its lines. It may be narrower
+            // than its label so the parent can make it so.
+            e.min_h(h).py(((h - font.line_height) / 2.0).max(0.0)).shrink()
+        } else {
+            e.h(h)
+        };
         if let Some(t) = tip {
             e = e.help(t);
         }
@@ -372,7 +393,11 @@ impl Button {
         }
         e = match self.look {
             Label::Text => {
-                let mut e = e.child(text(self.label).key("label").font(font).color(ink).a11y_hidden());
+                let mut label = text(self.label).key("label").font(font).color(ink).a11y_hidden();
+                if wrap {
+                    label = label.wrap().align(rune::Align::Center).shrink();
+                }
+                let mut e = e.child(label);
                 if self.show_shortcut {
                     if let Some(sc) = self.shortcut.as_deref().map(format_shortcut).filter(|s| !s.is_empty()) {
                         e = e.child(text(sc).key("shortcut").font(font).color(ink.alpha(ink.a * 0.6)).dir(rune::Direction::Ltr).a11y_hidden());
@@ -541,3 +566,7 @@ impl IconButton {
         k.reach(self.acts.apply(e.disabled(!enabled), enabled))
     }
 }
+
+#[cfg(test)]
+#[path = "actions_tests.rs"]
+mod tests;
