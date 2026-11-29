@@ -272,7 +272,9 @@ impl TouchState {
     }
 }
 
-/// Read-only facts queried by `touch.rs` when a `Mode::Pending` finger crosses `TOUCH_SLOP`.
+/// Read-only facts queried by `touch.rs` when a `Mode::Pending` finger crosses `TOUCH_SLOP`:
+/// whether the press drags its element, and the horizontal viewport the finger's travel to the
+/// slop pans, if any (`scroll/touch.rs`, `touch_across`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SlopResolution {
     pub(super) press_drags: bool,
@@ -303,7 +305,9 @@ pub(super) enum TouchEffect {
     CancelHold,
     StartWindowDrag,
     ClearTitlebar,
-    BeginPan { origin: (f32, f32), horizontal: bool, vertical: Option<NodeId> },
+    /// The pan begins: on `across`, the horizontal viewport the finger's travel gave it, or
+    /// else on `vertical`, the one it holds.
+    BeginPan { across: Option<NodeId>, vertical: Option<NodeId> },
     PanMove { scroll: NodeId, along: f32 },
     EndScroll { scroll: Option<NodeId>, velocity: f32 },
     BeginTouchSelectionDrag { origin: (f32, f32) },
@@ -490,17 +494,13 @@ fn step_single_move(
     } else if let Mode::Pending { scroll, tap_focus, .. } = f.mode
         && dx.hypot(dy) > f.slop
     {
-        let horizontal_bias = dx.abs() > dy.abs();
         let res = slop.unwrap_or(SlopResolution { press_drags: false, across: None });
         if res.press_drags {
             f.mode = Mode::Drag;
         } else {
-            effects.push(TouchEffect::BeginPan {
-                origin: f.origin,
-                horizontal: horizontal_bias,
-                vertical: scroll,
-            });
-            f.mode = match (horizontal_bias.then_some(res.across).flatten(), scroll) {
+            // `across` is only ever a sideways pan's (`touch_across`): any other pans `scroll`.
+            effects.push(TouchEffect::BeginPan { across: res.across, vertical: scroll });
+            f.mode = match (res.across, scroll) {
                 (Some(id), _) => Mode::Pan { scroll: id, horizontal: true },
                 (None, Some(id)) => Mode::Pan { scroll: id, horizontal: false },
                 (None, None) => {

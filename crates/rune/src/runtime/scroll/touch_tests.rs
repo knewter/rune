@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn a_touch_pan_moves_the_axis_its_first_direction_picks() {
+fn a_touch_pan_moves_the_viewport_its_travel_picks() {
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let tiles = (0..10).fold(crate::row(), |r, i| r.child(crate::el().key(format!("tile{i}")).w(100.0).h(100.0)));
         let rows = (0..20).fold(crate::col().w_full().child(crate::col().key("strip").w_full().h(100.0).scroll_x().child(tiles)),
@@ -16,14 +16,18 @@ fn a_touch_pan_moves_the_axis_its_first_direction_picks() {
 
     let vertical = rt.touch_scroll_start(150.0, 50.0);
     assert_eq!(vertical, Some(page));
-    assert_eq!(rt.touch_scroll_pan(150.0, 50.0, true, vertical), (Some(strip), true));
+    let across = |rt: &Runtime<()>, d: (f32, f32)| rt.core().touch_across((150.0, 50.0), d, vertical, true);
+    assert_eq!(across(&rt, (-30.0, 5.0)), Some(strip), "mostly across, and the strip can move that way");
+    assert_eq!(across(&rt, (0.0, 30.0)), None, "along: the page's");
+    assert_eq!(across(&rt, (-20.0, 15.0)), None, "a diagonal not twice as far across stays with the page");
+    assert_eq!(rt.touch_scroll_pan(Some(strip), vertical), (Some(strip), true));
     rt.touch_scroll_move(strip, -50.0);
     assert_eq!((rt.scroll.scrolls[&strip].x.offset, rt.scroll.scrolls[&page].offset), (50.0, 0.0));
     rt.touch_scroll_end(Some(strip), 0.0);
 
     // A vertical pan over the strip passes through to the page.
     let vertical = rt.touch_scroll_start(150.0, 50.0);
-    assert_eq!(rt.touch_scroll_pan(150.0, 50.0, false, vertical), (Some(page), false));
+    assert_eq!(rt.touch_scroll_pan(None, vertical), (Some(page), false));
     rt.touch_scroll_move(page, -30.0);
     assert_eq!((rt.scroll.scrolls[&strip].x.offset, rt.scroll.scrolls[&page].offset), (50.0, 30.0));
     rt.touch_scroll_end(Some(page), 0.0);
@@ -38,14 +42,14 @@ fn a_touch_pan_moves_the_axis_its_first_direction_picks() {
     rt.touch_scroll_end(vertical, 0.0);
     assert_eq!(held(&rt), Some((strip, true, false, None)), "a tap lets it go back");
     let vertical = rt.touch_scroll_start(150.0, 50.0);
-    assert_eq!(rt.touch_scroll_pan(150.0, 50.0, true, vertical), (Some(strip), true));
+    assert_eq!(rt.touch_scroll_pan(Some(strip), vertical), (Some(strip), true));
     rt.touch_scroll_move(strip, 10.0);
     assert!(rt.scroll.scrolls[&strip].x.offset < -20.0 * 0.55, "still rubber-banding: {}", rt.scroll.scrolls[&strip].x.offset);
     rt.touch_scroll_end(Some(strip), 0.0);
 
     // Caught there, a vertical pan lets the strip go and moves the page.
     rt.touch_scroll_start(150.0, 50.0);
-    assert_eq!(rt.touch_scroll_pan(150.0, 50.0, false, vertical), (Some(page), false));
+    assert_eq!(rt.touch_scroll_pan(None, vertical), (Some(page), false));
     assert_eq!(held(&rt).map(|h| (h.0, h.1, h.2)), Some((page, false, true)));
 }
 

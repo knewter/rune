@@ -1,6 +1,8 @@
-//! A finger's swipe (`El::on_swipe`): a finger that leaves the slop mostly sideways, on nothing
-//! that drags itself, in no text field and over no viewport with room to scroll that way, is the
-//! swipe of the innermost element under it that hears one (a modal drawer's, a gallery's). The
+//! A finger's swipe (`El::on_swipe`): a finger that leaves the slop sideways (over a vertical
+//! viewport, twice as far across as along: `scroll/touch.rs`, `goes_across`), on nothing that
+//! drags itself, in no text field and over no viewport that takes it (one with room to scroll
+//! that way), is the swipe of the innermost element under it that hears one (a modal drawer's, a
+//! gallery's). The
 //! press it began is let go unclicked and the element hears `Phase::Down` where the finger
 //! landed, `Move` as it goes and `Up` at the lift, with [`Drag::velocity`] for the fling.
 //! `touch_machine.rs` owns the finger's mode (`Mode::Swipe`); this finds the element, builds its
@@ -36,12 +38,13 @@ impl RuntimeCore {
     }
 
     /// The element whose swipe a finger pressed at `origin` is, now that it left the slop by
-    /// (dx, dy): mostly sideways, on nothing that drags itself, in no text field, over no
-    /// viewport with room to scroll sideways, and under an element that hears a swipe.
-    pub(super) fn swipe_target(&self, (x, y): (f32, f32), dx: f32, dy: f32) -> Option<String> {
-        if dx.abs() <= dy.abs() || self.press_drags() || self.press_in_field() { return None; }
-        let sideways = self.scroll_at_axis(x, y, true).and_then(|id| self.scroll.scrolls.get(&id)).is_some_and(|st| st.x.max > 0.5);
-        if sideways { return None; }
+    /// (dx, dy), holding the vertical viewport `vertical`: sideways (`goes_across`: twice as far
+    /// across as along over a vertical viewport, so a diagonal there scrolls it), on nothing that
+    /// drags itself, in no text field, where no sideways viewport takes it (`touch_across`: one at
+    /// its end that way does not), and under an element that hears a swipe.
+    pub(super) fn swipe_target(&self, (x, y): (f32, f32), (dx, dy): (f32, f32), vertical: Option<NodeId>) -> Option<String> {
+        if !crate::runtime::scroll_touch::goes_across(dx, dy, vertical.is_some()) || self.press_drags() || self.press_in_field() { return None; }
+        if self.touch_across((x, y), (dx, dy), vertical, false).is_some() { return None; }
         self.swipe_under(x, y).map(|i| self.tree.nodes[i].path.clone())
     }
 

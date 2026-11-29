@@ -9,9 +9,12 @@
 //! hold, drag or pan cancels cleanly without a click or fling, and two-finger pinches route to
 //! `on_magnify` through [`touch_machine::step_touch`]; otherwise further fingers are ignored.
 //!
-//! A finger that leaves the slop mostly sideways, where nothing under it drags or scrolls that
-//! way, is the swipe of the innermost element under it that hears one (`El::on_swipe`,
-//! `touch_swipe.rs`).
+//! The finger's travel to the slop picks what it pans (`scroll/touch.rs`, `touch_across`): a
+//! sideways viewport under it takes it when it went further across than along (twice as far
+//! when a vertical viewport holds it too) and the viewport can still move that way; one at its
+//! end passes it to one around it that can. A finger that leaves the slop sideways, where
+//! nothing under it drags or scrolls that way, is the swipe of the innermost element under it
+//! that hears one (`El::on_swipe`, `touch_swipe.rs`).
 //!
 //! Under [`Runtime::set_phone_touch`](crate::Runtime::set_phone_touch) a finger follows a
 //! phone's own conventions instead of a browser's, for an app that draws its own selection
@@ -490,8 +493,8 @@ impl RuntimeCore {
                     self.host.titlebar.action = Some(TitlebarAction::Drag);
                 }
                 TouchEffect::ClearTitlebar => self.host.titlebar.clear(),
-                TouchEffect::BeginPan { origin, horizontal, vertical } => {
-                    let _ = self.touch_scroll_pan(origin.0, origin.1, horizontal, vertical);
+                TouchEffect::BeginPan { across, vertical } => {
+                    let _ = self.touch_scroll_pan(across, vertical);
                 }
                 TouchEffect::PanMove { scroll, along } => self.touch_scroll_move(scroll, along),
                 TouchEffect::EndScroll { scroll, velocity } => self.touch_scroll_end(scroll, velocity),
@@ -633,17 +636,19 @@ impl RuntimeCore {
     fn touch_move(&mut self, app: &mut dyn AppDriver, id: u64, x: f32, y: f32, time: f64) {
         if self.phone_touch() { self.touch_timers_due(&*app); }
         // Leaving the slop sideways inside an element that swipes, the finger is its swipe.
-        if let Some((origin, ..)) = self.pointer.touch.state.single_slop_query(id, (x, y))
-            && let Some(path) = self.swipe_target(origin, x - origin.0, y - origin.1)
+        if let Some((origin, _, vertical)) = self.pointer.touch.state.single_slop_query(id, (x, y))
+            && let Some(path) = self.swipe_target(origin, (x - origin.0, y - origin.1), vertical)
         {
             let effects = step_touch(&mut self.pointer.touch.state, TouchInput::BeginSwipe);
             self.apply_touch_effects(&*app, effects);
             self.begin_swipe(path, origin);
         }
-        let slop = self.pointer.touch.state.single_slop_query(id, (x, y)).map(|(origin, horizontal_bias, _)| {
+        // The finger's whole travel from where it landed picks the viewport it pans
+        // (`scroll/touch.rs`, `touch_across`), and the pan keeps it until the finger lifts.
+        let slop = self.pointer.touch.state.single_slop_query(id, (x, y)).map(|(origin, _, vertical)| {
             SlopResolution {
                 press_drags: self.press_drags(),
-                across: horizontal_bias.then(|| self.scroll_at_axis(origin.0, origin.1, true)).flatten(),
+                across: self.touch_across(origin, (x - origin.0, y - origin.1), vertical, true),
             }
         });
         let effects = step_touch(&mut self.pointer.touch.state, TouchInput::Move { id, pos: (x, y), time, slop });
@@ -842,3 +847,7 @@ mod controls_tests;
 #[cfg(test)]
 #[path = "touch_cancel_tests.rs"]
 mod cancel_tests;
+
+#[cfg(test)]
+#[path = "touch_nested_tests.rs"]
+mod nested_tests;

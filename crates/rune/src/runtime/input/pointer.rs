@@ -824,6 +824,16 @@ impl RuntimeCore {
         self.scroll_in_chain(at, horizontal, |st| if horizontal { st.x.max } else { st.max } > 0.0)
     }
 
+    /// The innermost horizontal viewport at (x, y) that can still move the way a finger moving
+    /// `dx` points sideways drags its content (in a right-to-left viewport too), walking up from
+    /// [`Self::chain_start`] as [`Self::wheel_target`] does: one at its end that way is passed
+    /// over for one around it.
+    pub(in crate::runtime) fn scroll_across_toward(&self, x: f32, y: f32, dx: f32) -> Option<NodeId> {
+        self.scroll_in_chain(self.chain_start(x, y), true, |st| {
+            if st.x.toward(f64::from(dx)) < 0.0 { st.x.offset > 0.5 } else { st.x.offset < st.x.max - 0.5 }
+        })
+    }
+
     /// The vertical viewport a delta `dy` at (x, y) starts a run on: from where a gesture there
     /// starts (`Self::chain_start`: the topmost hit, or a scroll view inside it) up its ancestors,
     /// the first that can still move that way, as Chromium chains a wheel's scroll. One at its end

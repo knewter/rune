@@ -42,9 +42,11 @@ impl El {
     /// content's unless set, and the content fills a set height unless it sets its own.
     ///
     /// The wheel, a trackpad and touch move it like a vertical viewport, with Rune's own
-    /// momentum after a fling. A mostly-vertical trackpad swipe or touch pan that starts over
-    /// it scrolls the vertical viewport around it instead, and the axis holds for the whole
-    /// gesture, as in AppKit. Shift with a mouse wheel scrolls it on Windows, Linux and the web
+    /// momentum after a fling. A mostly-vertical trackpad swipe that starts over it scrolls the
+    /// vertical viewport around it instead, and the axis holds for the whole gesture, as in
+    /// AppKit. A finger inside a vertical viewport moves it only once it went twice as far
+    /// across as along, and only while it can still move that way: at its end the finger passes
+    /// on, as a browser chains the scroll. Shift with a mouse wheel scrolls it on Windows, Linux and the web
     /// (macOS does that itself). Left and Right arrows don't scroll it (text fields own them),
     /// nor do Page Up and Page Down. [`El::scroll_edge_fade`] fades its left and right edges,
     /// and [`Tx::scroll_into_view`] scrolls it to show a row. `El::virtualize` and

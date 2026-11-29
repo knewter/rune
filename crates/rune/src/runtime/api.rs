@@ -1091,8 +1091,8 @@ impl<S: 'static> Runtime<S> {
 
     #[cfg(test)]
     #[inline(always)]
-    pub(super) fn touch_scroll_pan(&mut self, x: f32, y: f32, horizontal: bool, vertical: Option<NodeId>) -> (Option<NodeId>, bool) {
-        self.core_mut().touch_scroll_pan(x, y, horizontal, vertical)
+    pub(super) fn touch_scroll_pan(&mut self, across: Option<NodeId>, vertical: Option<NodeId>) -> (Option<NodeId>, bool) {
+        self.core_mut().touch_scroll_pan(across, vertical)
     }
 
     #[cfg(test)]

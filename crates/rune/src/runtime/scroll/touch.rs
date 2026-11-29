@@ -144,6 +144,21 @@ pub(in crate::runtime) fn step(state: &mut Option<TouchScroll>, event: TouchEven
     }
 }
 
+/// How many times further across than along a finger travels to the slop before a horizontal
+/// viewport takes it from a vertical one it sits in: twice, the proportion at which Chromium puts
+/// a touch scroll on a rail (`GestureConfiguration::rail_start_proportion`) and Android's
+/// `ViewPager` takes a drag from the scroll view around it (`xDiff * 0.5f > yDiff`). A diagonal
+/// between the two stays with the vertical viewport, the one a reader is moving through; an
+/// element's swipe (`El::on_swipe`) over it waits for the same proportion.
+pub(in crate::runtime) const ACROSS_DOMINANCE: f32 = 2.0;
+
+/// Whether a finger that left the slop by (dx, dy) goes sideways: further across than along, and
+/// [`ACROSS_DOMINANCE`] times further when it holds a vertical viewport (`held`), which keeps a
+/// diagonal. Ties go along.
+pub(in crate::runtime) fn goes_across(dx: f32, dy: f32, held: bool) -> bool {
+    dx.abs() > dy.abs() * if held { ACROSS_DOMINANCE } else { 1.0 }
+}
+
 /// A critically damped edge return, integrated exactly for variable frame times.
 fn rebound(offset: f64, velocity: f32, target: f64, dt: f32) -> (f64, f32) {
     let dt = f64::from(dt);
@@ -166,16 +181,26 @@ impl RuntimeCore {
         vertical
     }
 
-    /// The touch that went down at (x, y) started panning, mostly horizontally or not: a
-    /// horizontal pan takes the innermost horizontal viewport there, and any other pan stays
-    /// with the vertical one. Returns the viewport and whether it moves horizontally.
-    pub(in crate::runtime) fn touch_scroll_pan(&mut self, x: f32, y: f32, horizontal: bool, vertical: Option<NodeId>) -> (Option<NodeId>, bool) {
-        let across = horizontal
-            .then(|| self.scroll_at_axis(x, y, true))
-            .flatten()
-            .and_then(|id| self.scroll.scrolls.get(&id).map(|st| (id, st.x.offset)));
+    /// The horizontal viewport a finger that went down at (x, y) and left the slop by (dx, dy)
+    /// from there pans, or `None` when it is not a horizontal pan. `vertical` is the vertical
+    /// viewport the finger holds. The finger's whole travel to the slop decides, never its first
+    /// move ([`goes_across`]): further across than along, and where a vertical viewport holds it
+    /// too, [`ACROSS_DOMINANCE`] times further. It takes the innermost horizontal viewport
+    /// under the finger that can still move the way the finger drags its content; one at its end
+    /// that way passes it to one around it that can, then to whatever else may take the finger
+    /// (an element's swipe, the vertical viewport). Only with `last_resort` does a finger with
+    /// nowhere else to go rubber-band the innermost one at its end.
+    pub(in crate::runtime) fn touch_across(&self, (x, y): (f32, f32), (dx, dy): (f32, f32), vertical: Option<NodeId>, last_resort: bool) -> Option<NodeId> {
+        if !goes_across(dx, dy, vertical.is_some()) { return None; }
+        self.scroll_across_toward(x, y, dx).or_else(|| last_resort.then(|| self.scroll_at_axis(x, y, true)).flatten())
+    }
+
+    /// The touch started panning: `across` the horizontal viewport [`Self::touch_across`] gave
+    /// it, else the vertical one it holds. Returns the viewport and whether it moves horizontally.
+    pub(in crate::runtime) fn touch_scroll_pan(&mut self, across: Option<NodeId>, vertical: Option<NodeId>) -> (Option<NodeId>, bool) {
+        let across = across.and_then(|id| self.scroll.scrolls.get(&id).map(|st| (id, st.x.offset)));
         let held = vertical.and_then(|id| self.scroll.scrolls.get(&id).map(|st| (id, st.offset)));
-        self.step_touch(TouchEvent::Pan { horizontal, across, vertical: held });
+        self.step_touch(TouchEvent::Pan { horizontal: across.is_some(), across, vertical: held });
         match across {
             Some((id, _)) => (Some(id), true),
             None => (vertical, false),
