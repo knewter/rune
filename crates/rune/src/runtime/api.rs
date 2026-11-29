@@ -346,6 +346,16 @@ impl<S: 'static> Runtime<S> {
     pub fn set_system_reduced_motion(&mut self, reduced: bool) { self.core_mut().set_system_reduced_motion(reduced); }
     #[inline(always)]
     pub fn system_reduced_motion(&self) -> bool { self.core().host.system_reduced_motion() }
+    /// Whether motion needs a cause: with it on, a commit that no input in this window caused
+    /// (a `poll`, a task's answer, an update from another thread) mounts and unmounts at once
+    /// instead of animating them. Every window an app opens has it on; a bare `Runtime` has it off and
+    /// keeps every commit's motion. An embedder's headless rig turns it on to behave as its
+    /// real window does.
+    #[inline(always)]
+    pub fn set_motion_needs_cause(&mut self, on: bool) { self.core_mut().motion.motion_needs_cause = on; }
+    /// Whether [`Self::set_motion_needs_cause`] is on.
+    #[inline(always)]
+    pub fn motion_needs_cause(&self) -> bool { self.core().motion.motion_needs_cause() }
     #[inline(always)]
     pub fn set_system_text_scale(&mut self, scale: f32) { self.core_mut().set_system_text_scale(scale); }
     #[inline(always)]

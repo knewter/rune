@@ -56,6 +56,8 @@ pub(crate) struct RuntimeConfig<S: 'static> {
     pub(crate) reveal_fps: f32,
     pub(crate) wheel_glide: bool,
     pub(crate) wheel_line: Option<f32>,
+    /// `App::phone_touch`: `None` leaves the host's own choice.
+    pub(crate) phone_touch: Option<bool>,
     pub(crate) dev_stats: Option<fn() -> String>,
 }
 
@@ -93,6 +95,7 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
             reveal_fps: self.reveal_fps,
             wheel_glide: self.wheel_glide,
             wheel_line: self.wheel_line,
+            phone_touch: self.phone_touch,
             dev_stats: self.dev_stats,
         }
     }
@@ -118,6 +121,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
             reveal_fps: 0.0,
             wheel_glide: true,
             wheel_line: None,
+            phone_touch: None,
             dev_stats: None,
         }
     }
@@ -134,6 +138,7 @@ pub(crate) struct CoreConfig {
     pub(crate) max_native_materials: usize,
     pub(crate) wheel_glide: bool,
     pub(crate) wheel_line: Option<f32>,
+    pub(crate) phone_touch: Option<bool>,
     pub(crate) dev_stats: Option<fn() -> String>,
 }
 
@@ -150,6 +155,7 @@ impl crate::runtime::RuntimeCore {
             max_native_materials,
             wheel_glide,
             wheel_line,
+            phone_touch,
             dev_stats,
         } = core;
         self.set_modifier_keys(modifier_keys);
@@ -164,6 +170,9 @@ impl crate::runtime::RuntimeCore {
         self.set_max_native_materials(max_native_materials);
         self.set_wheel_glide(wheel_glide);
         self.set_wheel_line(wheel_line);
+        if let Some(on) = phone_touch {
+            self.set_phone_touch(on);
+        }
         self.host.set_app_stats(dev_stats);
     }
 }
@@ -189,6 +198,7 @@ impl<S: 'static> Runtime<S> {
             reveal_fps,
             wheel_glide,
             wheel_line,
+            phone_touch,
             dev_stats,
         } = config;
         self.core_mut().set_reveal_fps(reveal_fps);
@@ -209,6 +219,7 @@ impl<S: 'static> Runtime<S> {
             max_native_materials,
             wheel_glide,
             wheel_line,
+            phone_touch,
             dev_stats,
         });
     }
@@ -297,6 +308,27 @@ impl<S: 'static> crate::App<S> {
         crate::window::rest::set_c_heap_trim_enabled(enabled);
         #[cfg(target_arch = "wasm32")]
         let _ = enabled;
+        self
+    }
+
+    /// Follow a phone's touch conventions in this app's windows ([`Runtime::set_phone_touch`]):
+    /// a long press selects the word under it, Rune draws the selection's handles, a finger's
+    /// drag never selects and a finger never hovers. For an app on a desktop touchscreen (a
+    /// tablet, a convertible) that wants its phone build's touch, or a desktop rig standing in
+    /// for one. Unset, each host keeps its own default: on for an embedded Android view
+    /// (`LayerHost::from_android_native_window`), off everywhere else. Overlays keep their own.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Notes", (480.0, 320.0), || (), |_, _| el()))
+    ///     .phone_touch(true)
+    ///     .run();
+    /// ```
+    ///
+    /// [`Runtime::set_phone_touch`]: crate::Runtime::set_phone_touch
+    pub fn phone_touch(mut self, on: bool) -> Self {
+        self.runtime.phone_touch = Some(on);
         self
     }
 
@@ -415,6 +447,7 @@ mod tests {
             .reveal_fps(30.0)
             .wheel_glide(false)
             .wheel_line(60.0)
+            .phone_touch(true)
             .dev_stats(stats)
     }
 
@@ -437,6 +470,7 @@ mod tests {
         assert_eq!(rt.reveal_fps(), 30.0);
         assert!(!rt.wheel_glide());
         assert_eq!(rt.wheel_line(), Some(60.0));
+        assert!(rt.phone_touch(), "App::phone_touch reaches Runtime::set_phone_touch");
         assert_eq!(rt.host.app_stats.map(|f| f()).as_deref(), Some("ok"));
 
         // tab_visits_controls overrides full_keyboard_access(false) so Tab reaches a focusable control.
@@ -479,6 +513,7 @@ mod tests {
         assert_eq!(cfg.reveal_fps, 0.0);
         assert!(cfg.wheel_glide);
         assert_eq!(cfg.wheel_line, None);
+        assert_eq!(cfg.phone_touch, None, "each host keeps its own touch conventions");
         assert!(cfg.on_focus.is_none() && cfg.on_mods.is_none() && cfg.on_visibility.is_none() && cfg.on_ime.is_none() && cfg.on_field_menu.is_none() && cfg.on_popup_menu.is_none() && cfg.dev_stats.is_none());
     }
 }

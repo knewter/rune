@@ -185,8 +185,12 @@ fn enter_in_instant_lands_immediately_on_first_frame_settle_concealing_and_unpro
     rt.update(|s, tx| { tx.instant(); s.open = false; });
     rt.frame(1.0 / 60.0);
 
-    // 4. Unprompted commit (motion_needs_cause without input) lands immediately.
-    rt.motion.motion_needs_cause = true;
+    // 4. Unprompted commit (motion_needs_cause without input) lands immediately. A bare
+    // runtime keeps every commit's motion until an embedder's rig asks for a window's rule
+    // through the public setter.
+    assert!(!rt.motion_needs_cause(), "a bare runtime keeps every commit's motion");
+    rt.set_motion_needs_cause(true);
+    assert!(rt.motion_needs_cause());
     rt.update(|s, tx| {
         tx.instant();
         s.open = true;
