@@ -1,111 +1,121 @@
-//! A Rune app on Android, drawn straight into NativeActivity's window through wgpu: a counter,
-//! a switch, a text field and a long list that scrolls under a finger. Its state lives across
-//! the app going to the background and coming back, when Android swaps the native window under
-//! it. `cargo run -p android-hello` opens the same view on the desktop.
+//! Minimal native Android Rune app demonstrating `rune::android_main!`, edge-to-edge
+//! `Cx::safe_area()`, separate `Cx::keyboard_inset()`, dark mode, and Back-to-Escape focus blur.
+//!
+//! Build an APK with `scripts/android-run.sh --build-only`.
+
+#![forbid(unsafe_code)]
 
 use rune::tok::{self, motion, type_};
-use rune::{AppSpec, Cx, El, ScrollSpec, TextEdit, col, el, row, text, text_input};
+use rune::{App, AppSpec, Cx, El, TextEdit, col, el, text, text_input};
 
-#[derive(Default)]
-pub struct State {
+struct State {
     on: bool,
-    taps: u32,
-    field: TextEdit,
-    picked: Option<usize>,
+    note: TextEdit,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            on: false,
+            note: TextEdit::new(""),
+        }
+    }
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();
     let t = tok::theme(dark);
-    let env = cx.env();
-    let label = text(if s.on { "Lights on" } else { "Lights off" }).font(type_::TITLE).color(t.text);
-    let knob = el().key("knob").size(18.0, 18.0).radius(9.0).fill(t.knob)
-        .absolute(if s.on { 18.0 } else { 2.0 }, 2.0);
-    let switch = el().key("switch").role("switch").label("Lights").checked(s.on).focusable(true)
-        .size(38.0, 22.0).radius(11.0)
+    let [top, right, bottom, left] = cx.safe_area();
+    let bottom_pad = bottom.max(cx.keyboard_inset());
+    let label = text(if s.on { "Lights on" } else { "Lights off" })
+        .font(type_::TITLE)
+        .color(t.text);
+    let knob = el()
+        .key("knob")
+        .size(22.0, 22.0)
+        .radius(11.0)
+        .fill(t.knob)
+        .absolute(if s.on { 24.0 } else { 3.0 }, 3.0);
+    let switch = el()
+        .key("switch")
+        .role("switch")
+        .label("Lights")
+        .checked(s.on)
+        .focusable(true)
+        .size(49.0, 28.0)
+        .radius(14.0)
         .fill(if s.on { tok::accent(0, dark) } else { t.control_off })
         .motion(motion::SNAPPY)
         .on_press(|s: &mut State| s.on = !s.on)
         .child(knob);
-    let count = text(format!("Tapped {} times", s.taps)).color(t.text);
-    let button = el().key("tap").role("button").label("Tap").focusable(true)
-        .size(160.0, 48.0).radius(12.0).fill(tok::accent(0, dark)).center()
-        .on_press(|s: &mut State| s.taps += 1)
-        .child(text("Tap").color(t.bg));
-    let field = text_input(&s.field, type_::BODY).key("field").single_line()
-        .placeholder("Type here", t.text_secondary).caret(t.text, tok::accent(0, dark).alpha(0.3))
-        .color(t.text).w_full().h(44.0).px(12.0).radius(10.0).fill(t.card)
-        .on_edit(|s: &mut State| &mut s.field);
-    let echo = text(format!("Field: \"{}\"", s.field.text)).font(type_::LABEL).color(t.text_secondary);
-    let mut list = col().key("list").gap(6.0).w_full();
-    for i in 0..60 {
-        let picked = s.picked == Some(i);
-        list = list.child(
-            row().key(format!("row-{i}")).h(48.0).px(16.0).center_y().radius(10.0).w_full()
-                .fill(if picked { tok::accent(0, dark).alpha(0.35) } else { t.card })
-                .on_press(move |s: &mut State| s.picked = Some(i))
-                .child(text(format!("Row {}", i + 1)).color(t.text)),
+    let field = text_input(&s.note, type_::BODY)
+        .key("note")
+        .label("Note")
+        .placeholder("Type a note", t.text_secondary)
+        .color(t.text)
+        .w(240.0)
+        .h(44.0)
+        .padding(12.0)
+        .radius(10.0)
+        .fill(t.card)
+        .on_edit(|s: &mut State| &mut s.note);
+    col()
+        .w_full()
+        .h_full()
+        .pt(16.0 + top)
+        .pr(16.0 + right)
+        .pb(16.0 + bottom_pad)
+        .pl(16.0 + left)
+        .center()
+        .gap(16.0)
+        .fill(t.bg)
+        .child(label)
+        .child(switch)
+        .child(field)
+}
+
+pub fn start() {
+    App::new(AppSpec::new("Hello Android", (360.0, 800.0), State::default, view)).run();
+}
+
+rune::android_main!(start);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+    #[test]
+    fn android_hello_renders_separates_keyboard_inset_and_blurs_on_escape() {
+        let mut rt = Runtime::new(State::default(), view, (360.0, 800.0), Env::new(true, 3.0));
+        rt.set_safe_area([32.0, 0.0, 24.0, 0.0]);
+        rt.set_keyboard_inset(280.0);
+        rt.frame(0.0);
+
+        let (sx, sy) = rt.find("switch").expect("switch present");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.on);
+
+        // Focus the text input, then verify Escape (mapped from Android Back) blurs focus.
+        let (fx, fy) = rt.find("note").expect("note field present");
+        rt.pointer_down(fx, fy);
+        rt.pointer_up(fx, fy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.has_focus());
+
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.has_focus(), "Back mapped to Escape blurs focused text input");
+    }
+
+    #[test]
+    fn android_hello_manifest_hides_action_bar() {
+        let manifest = include_str!("../AndroidManifest.xml");
+        assert!(
+            manifest.contains(r#"android:theme="@android:style/Theme.DeviceDefault.NoActionBar""#),
+            "android-hello manifest must set a NoActionBar theme so no system title bar covers Rune",
         );
     }
-    let info = text(format!("scale {:.2} | dark {} | picked {:?}", env.scale, dark, s.picked.map(|i| i + 1)))
-        .font(type_::LABEL).color(t.text_secondary);
-    col().w_full().h_full().padding(20.0).gap(12.0).fill(t.bg)
-        .child(row().gap(16.0).center_y().child(label).child(switch))
-        .child(row().gap(16.0).center_y().child(button).child(count))
-        .child(field).child(echo).child(info)
-        .child(list.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0))
-}
-
-pub fn spec() -> AppSpec<State> {
-    AppSpec {
-        scenes: &[("on", |s| s.on = true), ("tapped", |s| s.taps = 3)],
-        ..AppSpec::new("Android hello", (360.0, 640.0), State::default, view)
-    }
-}
-
-#[cfg(target_os = "android")]
-mod logcat {
-    //! Rune reports through stderr, which Android sends nowhere: copy fds 1 and 2 to logcat.
-    use std::io::{BufRead, BufReader};
-    use std::os::fd::FromRawFd;
-    #[link(name = "log")]
-    unsafe extern "C" {
-        fn __android_log_write(prio: i32, tag: *const std::ffi::c_char, text: *const std::ffi::c_char) -> i32;
-    }
-    unsafe extern "C" {
-        fn pipe(fds: *mut i32) -> i32;
-        fn dup2(old: i32, new: i32) -> i32;
-    }
-    pub fn redirect() {
-        let mut fds = [0i32; 2];
-        // SAFETY: plain POSIX calls on fds this process owns.
-        unsafe {
-            if pipe(fds.as_mut_ptr()) != 0 { return; }
-            dup2(fds[1], 1);
-            dup2(fds[1], 2);
-        }
-        let read = unsafe { std::fs::File::from_raw_fd(fds[0]) };
-        std::thread::spawn(move || {
-            for line in BufReader::new(read).lines().map_while(Result::ok) {
-                let line = std::ffi::CString::new(line).unwrap_or_default();
-                unsafe { __android_log_write(4, c"RuneStderr".as_ptr(), line.as_ptr()) };
-            }
-        });
-    }
-}
-
-/// NativeActivity's entry point (`android-activity`).
-#[cfg(target_os = "android")]
-#[unsafe(no_mangle)]
-fn android_main(app: rune::android::AndroidApp) {
-    logcat::redirect();
-    std::panic::set_hook(Box::new(|info| eprintln!("panic: {info}")));
-    eprintln!("android_main: starting rune");
-    rune::android::init(app);
-    rune::run(spec());
-    // winit makes one EventLoop per process, and Android keeps a finished activity's process
-    // cached: a relaunch into it panicked "EventLoop can't be recreated". End the process
-    // with the activity, so a relaunch starts fresh.
-    eprintln!("android_main: rune::run returned; exiting the process");
-    std::process::exit(0);
 }

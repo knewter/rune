@@ -17,6 +17,7 @@ use crate::ElementInfo;
 
 mod commits;
 mod evidence;
+mod handovers;
 mod kicks;
 mod loops;
 pub mod paint;
@@ -25,7 +26,10 @@ pub mod raster;
 mod regions;
 mod series;
 
-pub use evidence::{dump, sheet};
+pub use evidence::dump;
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+pub use evidence::sheet;
+pub use handovers::Handover;
 use paint::Paint;
 
 /// One finding kind, its threshold and what it means. The checker reads its numbers from here.
@@ -39,6 +43,7 @@ pub const RULES: &[Rule] = &[
     Rule { kind: "pop-in", threshold: 0.5, means: "mounts at or above this opacity, at full size, with no fade, growth or scale (and no ancestor transitioning)" },
     Rule { kind: "pop-out", threshold: 0.5, means: "unmounts at or above this opacity: it vanished instead of leaving" },
     Rule { kind: "cut-exit", threshold: 0.05, means: "unmounts above this opacity, below pop-out's: a fade cut short" },
+    Rule { kind: "bad-handover", threshold: 2.0, means: "a recorded matched handover whose target was not born on the same frame, within this many pt of the source's last drawn rect, or at its opacity" },
     Rule { kind: "jump", threshold: 2.0, means: "an edge moves at least this many pt in one frame between still frames, where it shows (its visible part, or what it holds that shows, moves with it, or it brings what it holds into view with no input)" },
     Rule { kind: "offset-jump", threshold: 2.0, means: "a jump of a scroll's content: every row in it moved by the same delta in one frame" },
     Rule { kind: "appear-then-jump", threshold: 2.0, means: "mounts, then moves at least this many pt on its next frame" },
@@ -64,6 +69,13 @@ pub const RULES: &[Rule] = &[
     Rule { kind: "changes-twice", threshold: 0.25, means: "a painted property (or region) changes, rests from 2 frames to this many seconds, then carries on the same way with no input between: one change landed as two" },
     Rule { kind: "twice", threshold: 0.0, means: "two siblings share one key (Rune's `#dup`), so one thing shows twice, as an optimistic copy beside the server's" },
 ];
+
+/// Isolate controls draw no words: appending inside an isolate still grows the same text.
+fn starts_with_words(text: &str, prefix: &str) -> bool {
+    let visible = |c: &char| !matches!(c, '\u{2066}'..='\u{2069}');
+    let mut text = text.chars().filter(visible);
+    prefix.chars().filter(visible).all(|c| text.next() == Some(c))
+}
 
 /// Whether `old` → `new` is a number changing in otherwise the same words.
 fn ticks(old: &str, new: &str) -> bool {
@@ -167,6 +179,8 @@ pub struct Recording {
     /// Per frame: the box (x y w h, points) of the tooltip Rune drew for `El::help`, which
     /// shows and hides at once after a rest, as AppKit's does.
     pub tips: Vec<Option<[f32; 4]>>,
+    /// `El::matched` handovers recorded during the run.
+    pub handovers: Vec<Handover>,
 }
 
 impl Recording {
@@ -377,11 +391,13 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
             true
         }).collect()
     };
+    let paired = handovers::check(rec, &mut out);
     let mut left: HashMap<usize, Vec<(usize, Snap)>> = HashMap::new(); // frame → (track, last state) of pop-outs
     let mut ks: Vec<&usize> = deaths.keys().collect();
     ks.sort();
     for &k in ks {
         for i in outermost(&deaths[&k]) {
+            if paired.deaths.contains(&(k, i)) { continue; }
             let Some(last) = tr[i].at(k - 1).copied() else { continue };
             if !seen(&last, size) || area(&last.vis) < 16.0 || loops.contains(&i) || last.flags & VIRTUAL != 0 {
                 continue;
@@ -409,6 +425,7 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
     ks.sort();
     for &k in ks {
         for i in outermost(&births[&k]) {
+            if paired.births.contains(&(k, i)) { continue; }
             let t = &tr[i];
             let Some(first) = t.at(k).copied() else { continue };
             if first.op < rule("pop-in") || !seen(&first, size) || area(&on_window(&first.vis, size)) < 16.0 || first.flags & (GROWING | VIRTUAL) != 0 || loops.contains(&i) {
@@ -491,7 +508,7 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
             let clipped = |j: usize| area(&on_window(&fs[j].1.vis, size)) + 1.0 < area(&fs[j].1.rect);
             let quiet = |j: usize| fs[j].1.flags & (LIVE | VIRTUAL) != 0 || !seen(&fs[j].1, size) || fs[j].1.op < rule("faint");
             // The box of words still arriving (a streaming link's) takes each new word at once.
-            let grew = |k: usize| t.words.iter().position(|w| w.0 == k).is_some_and(|p| p > 0 && t.words[p].1.starts_with(t.words[p - 1].1.as_str()));
+            let grew = |k: usize| t.words.iter().position(|w| w.0 == k).is_some_and(|p| p > 0 && starts_with_words(&t.words[p].1, &t.words[p - 1].1));
             for j in 1..fs.len() {
                 let Some(step) = d[j - 1] else { continue };
                 let k = fs[j].0;
@@ -504,7 +521,10 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
                 let name = short(&t.path);
                 let riders = |entering| if clipped(j) || clipped(j - 1) { carried(i, k, axis, step, entering) } else { 0 };
                 if step.abs() >= rule("jump") && before.abs() < 0.5 && after.abs() < 0.5 {
-                    if scrolling && input_between(k - 1, k) || riding(i, k, axis, step) || pushed(i, k, axis, step) || grew(k) { continue; }
+                    // An input's scroll cut moves a row with the content it scrolls in. A virtual
+                    // list's stack can move by less, as rows above it unmount into its space.
+                    let cut = axis < 2 && input_between(k - 1, k) && (own_edge(&fs[j].1, axis) - own_edge(&fs[j - 1].1, axis)).abs() < 0.25;
+                    if scrolling && input_between(k - 1, k) || cut || riding(i, k, axis, step) || pushed(i, k, axis, step) || grew(k) { continue; }
                     let riders = riders(true);
                     if vd(j).abs() < rule("jump") && riders == 0 { continue; }
                     let appeared = born(t) == Some(fs[j - 1].0) && fs[j - 1].0 > rec.start;
@@ -607,7 +627,7 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
         for w in t.words.windows(2) {
             let ((_, old), (k, new)) = (&w[0], &w[1]);
             let (Some(a), Some(b)) = (t.at(k.wrapping_sub(1)), t.at(*k)) else { continue };
-            if *k <= rec.start || parents.contains(&i) || new.starts_with(old.as_str()) || old.starts_with(new.as_str()) || !rec.counts_roll && ticks(old, new) { continue; }
+            if *k <= rec.start || parents.contains(&i) || starts_with_words(new, old) || starts_with_words(old, new) || !rec.counts_roll && ticks(old, new) { continue; }
             if (a.flags | b.flags) & (LIVE | EXITING | VIRTUAL) != 0 || a.op.min(b.op) < rule("text-swap") || !seen(b, size) { continue; }
             geo.push((i, Finding { kind: "text-swap", element: short(&t.path), frame: *k, detail: format!("\"{old}\" → \"{new}\" in one frame") }));
         }

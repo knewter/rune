@@ -15,25 +15,29 @@ fn without_halves() -> naga::valid::Capabilities {
     naga::valid::Capabilities::all() - naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32
 }
 
+/// Rune's own shaders decode halves bit by bit (`unpack_f16` in `shaders/clip.wgsl`), so a device
+/// without the capability compiles them as written. Were one to call `unpack2x16float` again,
+/// the emulator's guest Vulkan would refuse it at its first frame.
 #[test]
-fn a_device_without_halves_refuses_the_uber_shader_and_accepts_its_portable_form() {
-    let uber = crate::render::metallib::uber_wgsl();
-    assert!(validates(&uber, without_halves()).is_err(), "the uber shader must need the capability, or this test proves nothing");
-    let portable = portable(&uber).expect("the uber shader unpacks halves");
-    validates(&portable, without_halves()).expect("the portable uber shader");
-    assert!(!portable.replace("rune_unpack2x16float(", "").contains("unpack2x16float("));
+fn a_device_without_halves_accepts_runes_own_shaders() {
+    let sources = [
+        ("uber classic", crate::render::uber_wgsl::classic().to_owned()),
+        ("uber windfoil", crate::render::uber_wgsl::windfoil().to_owned()),
+        ("backdrop composite", format!("{}\n{}", crate::render::CLIP_WGSL, include_str!("../shaders/backdrop_composite.wgsl"))),
+    ];
+    for (name, wgsl) in sources {
+        assert!(!wgsl.contains("unpack2x16float("), "{name} unpacks halves with the GPU's instruction");
+        validates(&wgsl, without_halves()).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
 }
 
 #[test]
-fn every_shader_that_unpacks_halves_has_a_portable_form() {
-    let sources = [
-        ("backdrop composite", format!("{}\n{}", crate::render::CLIP_WGSL, include_str!("../backdrop_composite.wgsl"))),
-        ("video", include_str!("../native_surface/video.wgsl").to_owned()),
-    ];
-    for (name, wgsl) in sources {
-        let portable = portable(&wgsl).unwrap_or_else(|| panic!("{name} unpacks halves"));
-        validates(&portable, without_halves()).unwrap_or_else(|e| panic!("{name}: {e}"));
-    }
+fn a_shader_that_unpacks_halves_has_a_portable_form() {
+    let wgsl = "@fragment fn fs(@location(0) @interpolate(flat) w: u32) -> @location(0) vec4<f32> { let v = unpack2x16float(w); return vec4<f32>(v, 0.0, 1.0); }";
+    assert!(validates(wgsl, without_halves()).is_err(), "the source must need the capability, or this test proves nothing");
+    let portable = portable(wgsl).expect("the source unpacks halves");
+    validates(&portable, without_halves()).expect("the portable source");
+    assert!(!portable.replace("rune_unpack2x16float(", "").contains("unpack2x16float("));
 }
 
 #[test]
@@ -56,7 +60,7 @@ fn half(bits: u16) -> f32 {
 
 #[test]
 fn the_portable_decoder_gives_every_half_its_value() {
-    let gpu = crate::render::Gpu::headless_wgpu();
+    let Some(gpu) = crate::render::Gpu::test_headless_wgpu() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let source = format!(
         "{DECODER}\n@group(0) @binding(0) var<storage, read_write> out: array<vec2<f32>>;\n\

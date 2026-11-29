@@ -1,5 +1,4 @@
-use super::super::TouchPhase;
-use crate::{Cx, El, Env, Runtime, col, el, text};
+use crate::{Cx, El, Env, Runtime, TouchPhase, col, el, text};
 
 #[derive(Default)]
 struct S {
@@ -16,6 +15,7 @@ fn view(_: &S, _: &mut Cx<S>) -> El {
 
 fn rig() -> Runtime<S> {
     let mut rt = Runtime::new(S::default(), view, (400.0, 300.0), Env::default());
+    rt.set_phone_touch(true);
     rt.frame(0.0);
     rt
 }
@@ -126,7 +126,8 @@ fn page(_: &Page, _: &mut Cx<Page>) -> El {
 /// A window on a host's clock, as an embedder's is, last drawn `idle` seconds ago.
 fn hosted(idle: f64) -> Runtime<Page> {
     let mut rt = Runtime::new(Page::default(), page, (400.0, 300.0), Env::default());
-    rt.wall_start = Some(crate::time::Instant::now());
+    rt.set_phone_touch(true);
+    rt.wall_start = Some(crate::time::now());
     rt.frame(1.0 / 60.0);
     pass(&mut rt, idle);
     rt
@@ -134,13 +135,13 @@ fn hosted(idle: f64) -> Runtime<Page> {
 
 /// `secs` of host time go by with no frame: the clock's start moves back by as much.
 fn pass(rt: &mut Runtime<Page>, secs: f64) {
-    rt.wall_start = rt.wall_start.and_then(|t| t.checked_sub(std::time::Duration::from_secs_f64(secs)));
+    rt.wall_start = rt.wall_start.map(|t| t - std::time::Duration::from_secs_f64(secs));
     assert!(rt.wall_start.is_some());
 }
 
 fn scrolled(rt: &Runtime<Page>) -> f64 {
-    let id = rt.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
-    rt.scrolls[&id].offset
+    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    rt.scroll.scrolls[&id].offset
 }
 
 fn rect(rt: &Runtime<Page>, key: &str) -> [f32; 4] {
@@ -302,6 +303,7 @@ fn reading(s: &Seen, cx: &mut Cx<Seen>) -> El {
 #[test]
 fn a_view_reads_the_viewport_the_selection_shows_in_and_which_text_it_is() {
     let mut rt = Runtime::new(Seen::default(), reading, (400.0, 300.0), Env::default());
+    rt.set_phone_touch(true);
     rt.frame(0.0);
     assert_eq!(rt.state.clip.get(), None);
     assert_eq!(*rt.state.path.borrow(), None);

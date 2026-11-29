@@ -1,5 +1,4 @@
-use super::super::TouchPhase;
-use crate::{Cx, El, Env, Runtime, TextEdit, TextStyle, col, el, text_input};
+use crate::{Cx, El, Env, Runtime, TextEdit, TextStyle, TouchPhase, col, el, text_input};
 
 struct Form {
     field: TextEdit,
@@ -27,6 +26,7 @@ fn read(rt: &Runtime<Form>) -> String {
 fn rig() -> Runtime<Form> {
     let state = Form { field: TextEdit::new(WORDS), lines: TextEdit::new("first line of words\nsecond line here") };
     let mut rt = Runtime::new(state, view, (400.0, 300.0), Env::default());
+    rt.set_phone_touch(true);
     rt.frame(0.0);
     rt
 }

@@ -1,16 +1,20 @@
 //! What a frame changed since the frame before it, for a window that keeps its last frame
-//! (`retained.rs`) and redraws only that.
+//! (`retained.rs`) and redraws only that, where the rectangles a window arms (`damaged.rs`)
+//! don't apply: behind a translucent clear colour or a premultiplied composition, or with a
+//! turned or blurred layer in the frame.
 //!
 //! `prepare` already writes only the instances that differ from what the instance buffer holds.
 //! Each one that differs paints, before and after, inside the quad the vertex shader draws for it
-//! (`base_vs` in `shader.wgsl`, mirrored by [`painted`]), or, inside an isolated layer, inside the
-//! composite of the outermost layer with a target around it, which is all its change can reach.
-//! Their union is the frame's damage. Whatever moves pixels without an instance changing (a glyph
-//! or image upload, a new viewport or blend mode, effect slots and backdrop blurs, native
-//! surfaces, GPU springs, a lost staging) damages the whole frame, and so does a change that
-//! adds, removes or re-kinds an instance or covers more than half the window.
+//! (`Instance::pixel_bounds`), or, inside an isolated layer, inside the composite of the
+//! outermost layer with a target around it, which is all its change can reach. Their union is
+//! the frame's damage. Whatever moves pixels without an instance changing (a glyph or image
+//! upload or fill, a new viewport, blend mode or fade stops, effect slots and backdrop blurs,
+//! native surfaces, GPU springs, a lost staging) damages the whole frame, and so does a change
+//! that adds, removes or re-kinds an instance or covers more than half the window.
+// Only a window's host reads the damage (`retained`), and the web has none.
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 use super::*;
-use std::cell::Cell;
+use std::sync::Mutex;
 
 /// Changed instances past this many damage the whole frame instead of being tracked.
 const MAX_CHANGED: usize = 1024;
@@ -60,25 +64,51 @@ pub(super) struct Damage {
     pub(super) frame: FrameDamage,
     /// Prepares so far. A retained frame is only damaged relative to the prepare before it.
     pub(super) prepares: u64,
-    pub(super) counts: Cell<FrameCounts>,
+    /// The viewport of the prepare under way, which bounds what an instance paints.
+    viewport: (u32, u32),
+    /// The glyph atlas's resets and rasterizations as of the last prepare: a glyph drawn into
+    /// the atlas, or a slot given to another, changes texels no instance names.
+    atlas: Option<(u64, u64)>,
+    /// Whether the last prepare drew text with LCD coverage.
+    lcd: bool,
+    counts: Mutex<FrameCounts>,
 }
 
 impl Default for Damage {
     fn default() -> Self {
         Self { full: true, pending_full: true, changed: Vec::new(), feet: Vec::new(), frame: FrameDamage::Full,
-            prepares: 0, counts: Cell::new(FrameCounts::default()) }
+            prepares: 0, viewport: (0, 0), atlas: None, lcd: false, counts: Mutex::new(FrameCounts::default()) }
     }
 }
 
 impl Damage {
-    pub(super) fn begin(&mut self) {
+    pub(super) fn begin(&mut self, viewport: (u32, u32)) {
         self.full = std::mem::take(&mut self.pending_full);
         self.changed.clear();
         self.prepares += 1;
+        self.viewport = viewport;
+    }
+
+    /// The glyph atlas as this prepare found it, before uploading: anything written, filled,
+    /// rasterized or reset since the last prepare damages the whole frame.
+    pub(super) fn atlas(&mut self, atlas: &Atlas) {
+        let now = (atlas.resets(), atlas.rasterized());
+        if self.atlas.replace(now) != Some(now) || atlas.has_pending_fills()
+            || atlas.dirty.is_some() || atlas.pages.iter().any(|p| p.dirty.is_some()) {
+            self.full = true;
+        }
+    }
+
+    /// Whether this prepare draws text with LCD coverage, which changes every glyph when it flips.
+    pub(super) fn lcd(&mut self, lcd: bool) {
+        if std::mem::replace(&mut self.lcd, lcd) != lcd { self.full = true; }
     }
 
     /// Everything this frame shows may have changed.
     pub(super) fn all(&mut self) { self.full = true; }
+
+    /// Whether the frame is damaged whole already, so no further change needs noting.
+    pub(super) fn is_all(&self) -> bool { self.full }
 
     /// The next prepared frame may differ everywhere (textures written outside `prepare`).
     pub(super) fn all_next(&mut self) { self.pending_full = true; }
@@ -86,12 +116,12 @@ impl Damage {
     /// Instance `at` was `old` and is now `new`.
     pub(super) fn changed(&mut self, at: usize, old: &Instance, new: &Instance) {
         if self.full { return; }
-        let kind = new.params[1];
-        if old.params[1] != kind || kind == KIND_EFFECT || kind == KIND_BACKDROP_BLUR || self.changed.len() >= MAX_CHANGED {
+        let kind = new.kind();
+        if old.kind() != kind || matches!(kind, Some(Kind::Effect | Kind::BackdropBlur)) || self.changed.len() >= MAX_CHANGED {
             self.full = true;
             return;
         }
-        let edges = match (painted(old), painted(new)) {
+        let edges = match (painted(old, self.viewport), painted(new, self.viewport)) {
             (Some(mut a), Some(b)) => { union(&mut a, b); Some(a) }
             (a, b) => a.or(b),
         };
@@ -99,9 +129,19 @@ impl Damage {
     }
 
     pub(super) fn add(&self, counts: impl FnOnce(&mut FrameCounts)) {
-        let mut c = self.counts.get();
-        counts(&mut c);
-        self.counts.set(c);
+        counts(&mut self.counts.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    /// A draw starts: nothing counted yet.
+    pub(super) fn count_none(&self) {
+        *self.counts.lock().unwrap_or_else(|e| e.into_inner()) = FrameCounts::default();
+    }
+
+    /// A whole frame's pass into `view` starts, clearing it or not.
+    pub(super) fn count_frame(&self, view: &wgpu::TextureView, clears: bool) {
+        let size = view.texture().size();
+        let cleared = if clears { u64::from(size.width) * u64::from(size.height) } else { 0 };
+        *self.counts.lock().unwrap_or_else(|e| e.into_inner()) = FrameCounts { cleared, ..Default::default() };
     }
 
     /// Turns what `prepare` noted into the frame's damage, given this frame's layer footprints
@@ -148,34 +188,19 @@ fn union(a: &mut [f32; 4], b: [f32; 4]) {
     a[2] = a[2].max(b[2]); a[3] = a[3].max(b[3]);
 }
 
-/// The window edges an instance's quad can cover, as `base_vs` places it, a pixel wider for
-/// rasterization. `None` for what the main pipeline doesn't draw: scope records, effect slots.
-pub(super) fn painted(i: &Instance) -> Option<[f32; 4]> {
-    let kind = i.params[1];
-    if kind == KIND_LAYER || kind == KIND_LAYER_END || kind > 11.5 { return None; }
-    let grow = if kind > 0.5 && kind < 1.5 {
-        i.params[2] * 3.0 + 1.0
-    } else if kind > 1.5 && kind < 2.5 {
-        0.0
-    } else if kind > 2.5 && kind < 3.5 || kind > 4.5 && kind < 9.5 {
-        1.0
-    } else {
-        1.0 + i.params[2] * 2.0
-    };
-    let r = i.rect;
-    let (mut lo, mut hi) = ([r[0] - grow, r[1] - grow], [r[0] + r[2] + grow, r[1] + r[3] + grow]);
-    // One band of a big shadow or border ring (runtime/bands.rs) rasterizes only its window.
-    if kind < 1.5 && i.uv[2] < 0.0 {
-        lo = [lo[0].max(r[0] + i.uv[0]), lo[1].max(r[1] + i.uv[1])];
-        hi = [hi[0].min(r[0] - i.uv[2]).max(lo[0]), hi[1].min(r[1] + i.uv[3]).max(lo[1])];
-    }
-    let mut edges = [lo[0], lo[1], hi[0], hi[1]];
-    // A looping icon turns its quad about its centre.
-    if kind > 1.5 && kind < 2.5 && i.params[0] != 0.0 {
-        edges = layers::turned_bounds(edges, i.params[0], [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5]);
-    }
-    if !edges.iter().all(|e| e.is_finite()) { return Some([f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY]); }
-    Some([edges[0] - 1.0, edges[1] - 1.0, edges[2] + 1.0, edges[3] + 1.0])
+/// The window edges an instance's quad can cover, as the vertex shader places it and its clip
+/// cuts it (`Instance::damage_quad_bounds`, as `window::surface::damage` reads it), two pixels
+/// wider for rasterization. `None` for what paints nothing of its own there: scope records,
+/// effect slots, a quad outside its clip or the viewport.
+pub(super) fn painted(i: &Instance, (w, h): (u32, u32)) -> Option<[f32; 4]> {
+    if matches!(i.kind(), Some(Kind::Layer | Kind::LayerEnd | Kind::Effect | Kind::BackdropBlur)) { return None; }
+    let (x0, y0, x1, y1) = i.damage_quad_bounds()?;
+    // A quad with no place could be anywhere: `area` draws the frame whole.
+    if ![x0, y0, x1, y1].iter().all(|e| e.is_finite()) { return Some([f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY]); }
+    let c = i.clip;
+    let (x0, y0) = ((x0.max(c[0]) - 2.0).floor().max(0.0), (y0.max(c[1]) - 2.0).floor().max(0.0));
+    let (x1, y1) = ((x1.min(c[2]) + 2.0).ceil().min(w as f32), (y1.min(c[3]) + 2.0).ceil().min(h as f32));
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
 }
 
 impl Renderer {
@@ -189,5 +214,5 @@ impl Renderer {
 
     /// What the last draw encoded: its main scissor, layer passes and cleared pixels.
     #[cfg(test)]
-    pub(crate) fn frame_counts(&self) -> FrameCounts { self.damage.counts.get() }
+    pub(crate) fn frame_counts(&self) -> FrameCounts { *self.uploads.kept.counts.lock().unwrap() }
 }

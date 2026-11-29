@@ -7,79 +7,53 @@
             {
               "children": [
                 {
-                  "actions": [
-                    "scroll-into-view"
-                  ],
                   "children": [
                     {
-                      "actions": [
-                        "scroll-into-view"
-                      ],
-                      "children": [
-                        {
-                          "actions": [
-                            "scroll-into-view"
-                          ],
-                          "name": "Delete file?",
-                          "role": "label"
-                        },
-                        {
-                          "actions": [
-                            "scroll-into-view"
-                          ],
-                          "name": "This can't be undone.",
-                          "role": "label"
-                        },
-                        {
-                          "actions": [
-                            "click",
-                            "focus",
-                            "scroll-into-view"
-                          ],
-                          "key": "close",
-                          "name": "Close",
-                          "role": "button",
-                          "states": [
-                            "focused"
-                          ]
-                        }
-                      ],
-                      "key": "header",
-                      "role": "group"
+                      "name": "Delete file?",
+                      "role": "label"
+                    },
+                    {
+                      "name": "This can't be undone.",
+                      "role": "label"
                     },
                     {
                       "actions": [
-                        "scroll-into-view"
+                        "click",
+                        "focus"
                       ],
-                      "children": [
-                        {
-                          "actions": [
-                            "click",
-                            "focus",
-                            "scroll-into-view"
-                          ],
-                          "key": "confirm-delete",
-                          "name": "Delete",
-                          "role": "button"
-                        }
-                      ],
-                      "key": "body",
-                      "role": "group"
+                      "key": "close",
+                      "name": "Close",
+                      "role": "button",
+                      "states": [
+                        "focused"
+                      ]
                     }
                   ],
-                  "description": "This can't be undone.",
-                  "key": "confirm-dialog",
-                  "name": "Delete file?",
-                  "role": "dialog",
-                  "states": [
-                    "modal"
-                  ]
+                  "key": "header",
+                  "role": "group"
+                },
+                {
+                  "children": [
+                    {
+                      "actions": [
+                        "click",
+                        "focus"
+                      ],
+                      "key": "confirm-delete",
+                      "name": "Delete",
+                      "role": "button"
+                    }
+                  ],
+                  "key": "body",
+                  "role": "group"
                 }
               ],
-              "key": "scroll",
-              "role": "scroll-view",
+              "description": "This can't be undone.",
+              "key": "confirm-dialog",
+              "name": "Delete file?",
+              "role": "dialog",
               "states": [
-                "clips"
+                "modal"
               ]
             }
           ],
@@ -89,6 +63,12 @@
       ],
       "key": "kit-root",
       "role": "group"
+    },
+    {
+      "role": "status",
+      "states": [
+        "live-polite"
+      ]
     }
   ],
   "role": "window"

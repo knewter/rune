@@ -18,12 +18,13 @@ fn view(_: &S, _: &mut Cx<S>) -> El {
 
 fn rig() -> Runtime<S> {
     let mut rt = Runtime::new(S::default(), view, (300.0, 400.0), Env::default());
+    rt.set_phone_touch(true);
     rt.frame(0.0);
     rt
 }
 
 fn id(rt: &Runtime<S>, key: &str) -> NodeId {
-    rt.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id
+    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id
 }
 
 /// The press track's target and value, and the hover track's target, for `key`.
@@ -35,7 +36,7 @@ fn looks(rt: &Runtime<S>, key: &str) -> (f32, f32, f32) {
 
 /// The most any element shows pressed or hovered now.
 fn lit_anywhere(rt: &Runtime<S>) -> f32 {
-    rt.nodes.iter().map(|n| {
+    rt.tree.nodes.iter().map(|n| {
         let store = rt.scene.store();
         [store.target(n.id, P_PRESS), rt.scene.get(n.id, P_PRESS), store.target(n.id, P_HOVER), rt.scene.get(n.id, P_HOVER)]
             .into_iter().flatten().fold(0.0f32, f32::max)

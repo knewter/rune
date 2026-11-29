@@ -4,15 +4,17 @@
 //! for cold CSS properties (Grid tracks/placement, non-zero margin/border/inset, `aspect_ratio`,
 //! or exotic sizing keywords).
 
+#![forbid(unsafe_code)]
+
 use taffy::geometry::{Line, Point, Rect, Size};
 use taffy::style::{
     AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, AlignSelf, AlignmentSafety, BlockContainerStyle,
     BlockItemStyle, BoxGenerationMode, BoxSizing, CompactLength, Contain, CoreStyle, Dimension, Direction, Display,
     FlexDirection, FlexWrap, FlexboxContainerStyle, FlexboxItemStyle, GridAutoFlow, GridContainerStyle, GridItemStyle,
-    GridPlacement, JustifyContent, LengthPercentage, LengthPercentageAuto, OofItemStyle, Overflow, Position, Style,
-    TextAlign,
+    GridPlacement, JustifyContent, LengthPercentage, LengthPercentageAuto, OofItemStyle, Overflow, Position,
+    RepetitionCount, Style, TextAlign,
 };
-use taffy::style_helpers::{TaffyAuto, TaffyZero, fr, line, span};
+use taffy::style_helpers::{TaffyAuto, TaffyZero, fr, length, line, minmax, repeat, span};
 
 const IDX_SIZE_W: usize = 0;
 const IDX_SIZE_H: usize = 1;
@@ -32,32 +34,14 @@ const MODE_POS_MASK: u8 = 0b0001_1000;
 const MODE_GAP_W_PCT: u8 = 1 << 5;
 const MODE_GAP_H_PCT: u8 = 1 << 6;
 const MODE_BASIS_ZERO: u8 = 1 << 7;
+const JUSTIFY_WHOLE_ROWS: u8 = 1 << 7;
 
 const BASE_LEN_TAGS: u16 = 0b0000_1010_1010_1010;
 const ONE_BF16: u16 = 0x3F80;
 
 #[inline(always)]
 fn pack_raw_len(len: CompactLength) -> (u32, u8) {
-    #[cfg(target_pointer_width = "64")]
-    {
-        // SAFETY: on 64-bit targets `CompactLength` is a single pointer-sized word (`usize`).
-        let raw: usize = unsafe { core::mem::transmute(len) };
-        ((raw >> 32) as u32, (raw & 0xFF) as u8)
-    }
-    #[cfg(not(target_pointer_width = "64"))]
-    {
-        let tag = len.tag() as u8;
-        let bits = if (tag as usize & CompactLength::KEYWORD_BIT) == 0
-            || matches!(
-                tag as usize,
-                CompactLength::FR_TAG | CompactLength::FIT_CONTENT_PX_TAG | CompactLength::FIT_CONTENT_PERCENT_TAG
-            ) {
-            len.value().to_bits()
-        } else {
-            0
-        };
-        (bits, tag)
-    }
+    (len.value().to_bits(), len.tag() as u8)
 }
 
 #[inline(always)]
@@ -72,58 +56,32 @@ fn encode_dim_tag(raw_tag: u8) -> Option<u16> {
 }
 
 #[inline(always)]
-fn decode_dim_tag(code: u16) -> u8 {
-    match code & 0b11 {
-        0 => CompactLength::LENGTH_TAG as u8,
-        1 => CompactLength::PERCENT_TAG as u8,
-        2 => CompactLength::AUTO_TAG as u8,
-        _ => CompactLength::MAX_CONTENT_TAG as u8,
-    }
-}
-
-#[inline(always)]
-fn unpack_len(bits: u32, tag: u8) -> CompactLength {
-    #[cfg(target_pointer_width = "64")]
-    {
-        let raw: usize = ((bits as usize) << 32) | (tag as usize);
-        // SAFETY: `tag` is one of `LENGTH_TAG`, `PERCENT_TAG`, `AUTO_TAG`, or `MAX_CONTENT_TAG`,
-        // matching `CompactLength`'s 64-bit tagged representation.
-        unsafe { core::mem::transmute(raw) }
-    }
-    #[cfg(not(target_pointer_width = "64"))]
-    {
-        let val = f32::from_bits(bits);
-        match tag as usize {
-            CompactLength::LENGTH_TAG => CompactLength::length(val),
-            CompactLength::PERCENT_TAG => CompactLength::percent(val),
-            CompactLength::AUTO_TAG => CompactLength::auto(),
-            CompactLength::MAX_CONTENT_TAG => CompactLength::max_content(),
-            _ => CompactLength::auto(),
-        }
-    }
-}
-
-#[inline(always)]
 fn unpack_dim(bits: u32, code: u16) -> Dimension {
-    // SAFETY: `decode_dim_tag` produces only valid `Dimension` tags (`LENGTH`, `PERCENT`, `AUTO`, `MAX_CONTENT`).
-    unsafe { Dimension::from_raw(unpack_len(bits, decode_dim_tag(code))) }
+    match code & 0b11 {
+        0 => Dimension::length(f32::from_bits(bits)),
+        1 => Dimension::percent(f32::from_bits(bits)),
+        2 => Dimension::auto(),
+        _ => Dimension::max_content(),
+    }
 }
 
 #[inline(always)]
 fn unpack_lpa(bits: u32, code: u16) -> LengthPercentageAuto {
-    // SAFETY: `decode_dim_tag` produces only valid `LengthPercentageAuto` tags.
-    unsafe { LengthPercentageAuto::from_raw(unpack_len(bits, decode_dim_tag(code))) }
+    match code & 0b11 {
+        0 => LengthPercentageAuto::length(f32::from_bits(bits)),
+        1 => LengthPercentageAuto::percent(f32::from_bits(bits)),
+        _ => LengthPercentageAuto::auto(),
+    }
 }
 
 #[inline(always)]
 fn unpack_lp(bits: u32, is_pct: bool) -> LengthPercentage {
-    let tag = if is_pct {
-        CompactLength::PERCENT_TAG as u8
+    let val = f32::from_bits(bits);
+    if is_pct {
+        LengthPercentage::percent(val)
     } else {
-        CompactLength::LENGTH_TAG as u8
-    };
-    // SAFETY: `tag` is either `LENGTH_TAG` or `PERCENT_TAG`, both valid for `LengthPercentage`.
-    unsafe { LengthPercentage::from_raw(unpack_len(bits, tag)) }
+        LengthPercentage::length(val)
+    }
 }
 
 #[inline(always)]
@@ -145,18 +103,7 @@ fn rect_is_zero_lpa(r: &Rect<LengthPercentageAuto>) -> bool {
         top: LengthPercentageAuto::ZERO,
         bottom: LengthPercentageAuto::ZERO,
     };
-    #[cfg(target_pointer_width = "64")]
-    {
-        // SAFETY: on 64-bit targets `Rect<LengthPercentageAuto>` is four 8-byte-aligned 64-bit words.
-        let a: &[u64; 4] = unsafe { &*(r as *const Rect<LengthPercentageAuto> as *const [u64; 4]) };
-        // SAFETY: `ZERO` has the same `Rect<LengthPercentageAuto>` layout.
-        let b: &[u64; 4] = unsafe { &*(&ZERO as *const Rect<LengthPercentageAuto> as *const [u64; 4]) };
-        a == b || *r == ZERO
-    }
-    #[cfg(not(target_pointer_width = "64"))]
-    {
-        *r == ZERO
-    }
+    *r == ZERO
 }
 
 #[inline(always)]
@@ -167,18 +114,7 @@ fn rect_is_zero_lp(r: &Rect<LengthPercentage>) -> bool {
         top: LengthPercentage::ZERO,
         bottom: LengthPercentage::ZERO,
     };
-    #[cfg(target_pointer_width = "64")]
-    {
-        // SAFETY: on 64-bit targets `Rect<LengthPercentage>` is four 8-byte-aligned 64-bit words.
-        let a: &[u64; 4] = unsafe { &*(r as *const Rect<LengthPercentage> as *const [u64; 4]) };
-        // SAFETY: `ZERO` has the same `Rect<LengthPercentage>` layout.
-        let b: &[u64; 4] = unsafe { &*(&ZERO as *const Rect<LengthPercentage> as *const [u64; 4]) };
-        a == b || *r == ZERO
-    }
-    #[cfg(not(target_pointer_width = "64"))]
-    {
-        *r == ZERO
-    }
+    *r == ZERO
 }
 
 #[inline(always)]
@@ -189,18 +125,7 @@ fn rect_is_auto_lpa(r: &Rect<LengthPercentageAuto>) -> bool {
         top: LengthPercentageAuto::AUTO,
         bottom: LengthPercentageAuto::AUTO,
     };
-    #[cfg(target_pointer_width = "64")]
-    {
-        // SAFETY: on 64-bit targets `Rect<LengthPercentageAuto>` is four 8-byte-aligned 64-bit words.
-        let a: &[u64; 4] = unsafe { &*(r as *const Rect<LengthPercentageAuto> as *const [u64; 4]) };
-        // SAFETY: `AUTO` has the same `Rect<LengthPercentageAuto>` layout.
-        let b: &[u64; 4] = unsafe { &*(&AUTO as *const Rect<LengthPercentageAuto> as *const [u64; 4]) };
-        a == b || *r == AUTO
-    }
-    #[cfg(not(target_pointer_width = "64"))]
-    {
-        *r == AUTO
-    }
+    *r == AUTO
 }
 
 #[inline(always)]
@@ -368,20 +293,25 @@ const fn decode_overflow(b: u8) -> Overflow {
 }
 
 #[inline(always)]
-const fn encode_wrap(w: FlexWrap) -> u8 {
+const fn encode_wrap(w: FlexWrap) -> Option<u8> {
     match w {
-        FlexWrap::NoWrap => 0,
-        FlexWrap::Wrap => 1,
-        FlexWrap::WrapReverse => 2,
+        FlexWrap::NoWrap => Some(0),
+        FlexWrap::Wrap => Some(1),
+        FlexWrap::WrapReverse => Some(2),
+        // Another crate in the graph may unify `taffy/flexbox_balance`, adding
+        // balanced wrap variants; spill them to `extra` via sentinel `0b11`.
+        #[allow(unreachable_patterns)]
+        _ => None,
     }
 }
 
 #[inline(always)]
-const fn decode_wrap(b: u8) -> FlexWrap {
-    match b & 0b11 {
+fn decode_wrap(box_flags: u8, extra: Option<&Style>) -> FlexWrap {
+    match (box_flags >> 2) & 0b11 {
         0 => FlexWrap::NoWrap,
         1 => FlexWrap::Wrap,
-        _ => FlexWrap::WrapReverse,
+        2 => FlexWrap::WrapReverse,
+        _ => extra.map_or(FlexWrap::Wrap, |s| s.flex_wrap),
     }
 }
 
@@ -406,8 +336,8 @@ const fn decode_dir(b: u8) -> FlexDirection {
 }
 
 #[inline(always)]
-const fn pack_box_flags(dir: FlexDirection, wrap: FlexWrap, ox: Overflow, oy: Overflow) -> u8 {
-    encode_dir(dir) | (encode_wrap(wrap) << 2) | (encode_overflow(ox) << 4) | (encode_overflow(oy) << 6)
+const fn pack_box_flags(dir: FlexDirection, wrap_code: u8, ox: Overflow, oy: Overflow) -> u8 {
+    encode_dir(dir) | ((wrap_code & 0b11) << 2) | (encode_overflow(ox) << 4) | (encode_overflow(oy) << 6)
 }
 
 /// Compact representation of `taffy::Style` (64 bytes inline — one cache line).
@@ -529,12 +459,16 @@ impl CompactStyle {
     #[cold]
     #[inline(never)]
     pub fn modify_cold(&mut self, f: impl FnOnce(&mut Style)) {
+        let whole = self.whole_rows();
         let mut s = match self.extra.take() {
             Some(b) => *b,
             None => self.to_style(),
         };
         f(&mut s);
         *self = Self::from_style(s);
+        if whole {
+            self.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
+        }
     }
 
     #[inline(always)]
@@ -554,7 +488,7 @@ impl CompactStyle {
 
     #[inline(always)]
     pub fn flex_wrap(&self) -> FlexWrap {
-        decode_wrap(self.box_flags >> 2)
+        decode_wrap(self.box_flags, self.extra.as_deref())
     }
 
     #[inline(always)]
@@ -612,7 +546,18 @@ impl CompactStyle {
         unpack_align_self(self.align_self_u8)
     }
 
+    #[inline(always)]
+    pub const fn whole_rows(&self) -> bool {
+        (self.justify_content_u8 & JUSTIFY_WHOLE_ROWS) != 0
+    }
 
+    #[inline(always)]
+    pub const fn whole_rows_column(&self) -> bool {
+        self.whole_rows()
+            && matches!(decode_display(self.mode_flags), Display::Flex)
+            && matches!(decode_dir(self.box_flags), FlexDirection::Column)
+            && ((self.box_flags >> 2) & 0b11) == 0
+    }
 }
 
 mod convert;

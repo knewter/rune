@@ -3,33 +3,30 @@
 //! run-loop block, after the handler returns: while it tracks, winit's observers (registered
 //! for the common modes, which include the tracking mode) keep delivering redraws, display
 //! ticks and wakes.
+
+#![allow(unsafe_code)]
+
 use std::{cell::{Cell, RefCell}, ffi::c_void, rc::Rc, sync::Arc};
 
 use block2::{Block, RcBlock};
-use objc2::{ClassType, DeclaredClass, declare_class, msg_send, msg_send_id, mutability, sel, rc::Retained,
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel, rc::Retained,
     runtime::{AnyClass, AnyObject}};
 use objc2_app_kit::{NSMenu, NSMenuItem};
-use objc2_foundation::{MainThreadMarker, NSObject, NSPoint, NSString};
+use objc2_foundation::{NSObject, NSPoint, NSString};
 use winit::window::Window;
 
-use super::{Entry, PopupMenu, Session, Show};
+use super::{PopupEntry, PopupMenu, Session, Show};
 use crate::runtime::Waker;
 
 pub(super) const SUPPORTED: bool = true;
 
 /// The menu while it tracks, to cancel it.
-pub(super) type Tracking = Option<Retained<NSMenu>>;
+pub(super) type Tracking = Retained<NSMenu>;
 
-/// Stops the menu tracking in `session`, if it is.
-pub(super) fn stop(session: &Session, _tracking: bool) {
-    if let Some(menu) = session.tracking.borrow_mut().take() {
-        // SAFETY: the host's (main) thread. The tracking loop ends once this handler returns.
-        unsafe { menu.cancelTrackingWithoutAnimation() };
-    }
+/// Stops the menu's tracking.
+pub(super) fn stop(menu: Tracking) {
+    menu.cancelTrackingWithoutAnimation();
 }
-
-/// An `NSMenu` takes its appearance from the view it pops up in.
-pub(super) fn scheme(_dark: bool) {}
 
 /// winit's run-loop observers keep running while a menu tracks, so nothing asks for turns.
 pub(super) fn start(_turn: Waker) {}
@@ -37,19 +34,17 @@ pub(super) fn start(_turn: Waker) {}
 /// Every item's id, by tag, and the one picked.
 struct Picks { ids: Vec<String>, picked: RefCell<Option<String>> }
 
-declare_class!(
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "RunePopupMenuTarget"]
+    #[ivars = Picks]
     struct Target;
-    unsafe impl ClassType for Target {
-        type Super = NSObject;
-        type Mutability = mutability::MainThreadOnly;
-        const NAME: &'static str = "RunePopupMenuTarget";
-    }
-    impl DeclaredClass for Target { type Ivars = Picks; }
-    unsafe impl Target {
-        #[method(runePopupPick:)]
+
+    impl Target {
+        #[unsafe(method(runePopupPick:))]
         fn pick(&self, sender: &NSMenuItem) {
-            // SAFETY: a main-thread item this menu owns.
-            let tag = unsafe { sender.tag() };
+            let tag = sender.tag();
             if let Some(id) = usize::try_from(tag).ok().and_then(|i| self.ivars().ids.get(i)) {
                 *self.ivars().picked.borrow_mut() = Some(id.clone());
             }
@@ -61,35 +56,42 @@ declare_class!(
 /// `session` and `wake` brings the host to read it. False when the window has no AppKit view.
 /// A session cancelled before then never opens; one whose window was hidden by then answers
 /// `None`.
-pub(super) fn show(window: &Arc<Window>, show: Show, session: Rc<Session>, wake: Option<Waker>) -> bool {
+pub(super) fn show(window: &Arc<Window>, show: Show, _dark: bool, session: Rc<Session>, wake: Option<Waker>) -> bool {
     let Some(mtm) = MainThreadMarker::new() else { return false };
     let Some(view) = crate::platform::macos::content_view(window) else { return false };
     let mut ids = Vec::new();
     collect_ids(&show.menu, &mut ids);
     // SAFETY: NSObject initialization follows set_ivars, on the main thread.
-    let target: Retained<Target> = unsafe { msg_send_id![super(mtm.alloc().set_ivars(Picks { ids, picked: RefCell::default() })), init] };
+    let target: Retained<Target> = unsafe { msg_send![super(mtm.alloc().set_ivars(Picks { ids, picked: RefCell::default() })), init] };
     let mut positioned = None;
     let menu = build(mtm, &show.menu, &target, &mut 0, show.positioned.as_deref(), &mut positioned);
-    // SAFETY: a main-thread menu this function owns.
-    unsafe { menu.setMinimumWidth(show.min_width.max(0.0) as f64) };
-    let at = NSPoint::new(show.at.0 as f64, show.at.1 as f64);
+    menu.setMinimumWidth(show.min_width.max(0.0) as f64);
+    // AppKit puts the menu's (or its positioned item's) top left at the point. Right to left it
+    // opens leftward from a point and lines up with its anchor's right edge, as a right-to-left
+    // localization's menus do.
+    let x = match (crate::labels::rtl(), show.element) {
+        (false, _) => show.at.0 as f64,
+        (true, Some([x, _, w, _])) => (x + w) as f64 - menu.size().width,
+        (true, None) => show.at.0 as f64 - menu.size().width,
+    };
+    let at = NSPoint::new(x, show.at.1 as f64);
     run_later(move || {
         if !session.begin() { return; }
         // A close or hide in the same turn as the request, after the host handed it over.
         let picked = if view.window().is_some_and(|w| w.isVisible()) {
-            *session.tracking.borrow_mut() = Some(menu.clone());
-            // SAFETY: main thread (a main run-loop block). winit's view is flipped, so `at` is
-            // in window points from the top-left, the coordinates Rune lays out in; AppKit maps
-            // them through the view to the screen at its backing scale.
-            let chose = unsafe { menu.popUpMenuPositioningItem_atLocation_inView(positioned.as_deref(), at, Some(&view)) };
-            session.tracking.borrow_mut().take();
+            session.tracking(Some(menu.clone()));
+            // winit's view is flipped, so `at` is in window points from the top-left, the
+            // coordinates Rune lays out in; AppKit maps them through the view to the screen at
+            // its backing scale.
+            let chose = menu.popUpMenuPositioningItem_atLocation_inView(positioned.as_deref(), at, Some(&view));
+            session.tracking(None);
             let picked = target.ivars().picked.borrow_mut().take();
             if chose && picked.is_none() { eprintln!("rune: pop-up menu reported a pick without its action"); }
             picked
         } else { None };
         clear_targets(&menu);
         drop((menu, target));
-        if session.resolve(picked) && let Some(wake) = wake { wake(); }
+        if session.resolve(picked, None) && let Some(wake) = wake { wake(); }
     });
     true
 }
@@ -97,9 +99,9 @@ pub(super) fn show(window: &Arc<Window>, show: Show, session: Rc<Session>, wake:
 fn collect_ids(menu: &PopupMenu, ids: &mut Vec<String>) {
     for entry in &menu.entries {
         match entry {
-            Entry::Item(item) => ids.push(item.id.clone()),
-            Entry::Submenu(_, menu) => collect_ids(menu, ids),
-            Entry::Separator => {}
+            PopupEntry::Item(item) => ids.push(item.id.clone()),
+            PopupEntry::Submenu { menu, .. } => collect_ids(menu, ids),
+            PopupEntry::Separator => {}
         }
     }
 }
@@ -113,9 +115,10 @@ fn build(mtm: MainThreadMarker, menu: &PopupMenu, target: &Target, tag: &mut isi
     // `show` keeps it alive until the menu closes and clears it then.
     unsafe {
         ns_menu.setAutoenablesItems(false);
+        crate::native_menu::set_layout_direction(&ns_menu);
         for entry in &menu.entries {
             match entry {
-                Entry::Item(item) => {
+                PopupEntry::Item(item) => {
                     let ns_item = NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(),
                         &NSString::from_str(&item.title), Some(sel!(runePopupPick:)), &NSString::from_str(""));
                     ns_item.setTarget(Some(object));
@@ -128,14 +131,15 @@ fn build(mtm: MainThreadMarker, menu: &PopupMenu, target: &Target, tag: &mut isi
                     if positioned == Some(item.id.as_str()) { *found = Some(ns_item.clone()); }
                     ns_menu.addItem(&ns_item);
                 }
-                Entry::Separator => ns_menu.addItem(&NSMenuItem::separatorItem(mtm)),
-                Entry::Submenu(title, menu) => {
+                PopupEntry::Separator => ns_menu.addItem(&NSMenuItem::separatorItem(mtm)),
+                PopupEntry::Submenu { title, menu, enabled } => {
                     let title = NSString::from_str(title);
                     let submenu = build(mtm, menu, target, tag, None, found);
                     submenu.setTitle(&title);
                     let ns_item = NSMenuItem::new(mtm);
                     ns_item.setTitle(&title);
                     ns_item.setSubmenu(Some(&submenu));
+                    ns_item.setEnabled(*enabled);
                     ns_menu.addItem(&ns_item);
                 }
             }
@@ -146,13 +150,13 @@ fn build(mtm: MainThreadMarker, menu: &PopupMenu, target: &Target, tag: &mut isi
 
 /// An SF Symbol image, on macOS 11 and later.
 fn set_symbol(item: &NSMenuItem, name: &str) {
-    let Some(class) = AnyClass::get("NSImage") else { return };
+    let Some(class) = AnyClass::get(c"NSImage") else { return };
     let selector = sel!(imageWithSystemSymbolName:accessibilityDescription:);
     if class.class_method(selector).is_none() { return; }
     // SAFETY: the class responds to this selector, which takes (NSString*, NSString* nullable)
     // and returns an autoreleased NSImage* or nil; setImage: retains it.
     unsafe {
-        let image: Option<Retained<AnyObject>> = msg_send_id![class, imageWithSystemSymbolName: &*NSString::from_str(name),
+        let image: Option<Retained<AnyObject>> = msg_send![class, imageWithSystemSymbolName: &*NSString::from_str(name),
             accessibilityDescription: std::ptr::null::<NSString>()];
         if let Some(image) = image { let _: () = msg_send![item, setImage: &*image]; }
     }

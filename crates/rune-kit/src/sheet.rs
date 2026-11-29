@@ -10,11 +10,12 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use rune::{Drag, El, Phase, Transition, col, el, row, text};
+use rune::{Drag, El, Phase, Transition, Tx, col, el, row, text};
 use rune_motion::Edge;
 
-use crate::overlay::fit_scroll_bar;
-use crate::{Kit, shadows};
+use crate::Kit;
+use crate::overlays::overlay::scrim_key;
+use crate::overlays::popover::fit_scroll_bar;
 
 /// The least height of a row in a sheet, in points: between Material's 48 and 56.
 pub const ROW: f32 = 52.0;
@@ -108,18 +109,23 @@ impl Sheet {
     }
     /// A press on the scrim, Escape and a drag down on the grabber close the sheet. A sheet
     /// with no way to close is not built.
-    pub fn on_close<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
+    pub fn on_close<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
+        self.on_close_tx(move |s: &mut S, _: &mut Tx| f(s))
+    }
+    /// Like [`Self::on_close`], also passing the change's [`Tx`], so closing can move focus or
+    /// land at once in the same commit.
+    pub fn on_close_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         let (outside, escape, drag) = {
             let f = Rc::new(f);
             (f.clone(), f.clone(), f)
         };
         self.close = Some(Close {
-            scrim: Box::new(move |e| e.on_press(move |s: &mut S| outside(s))),
-            modal: Box::new(move |e| e.modal(true, move |s: &mut S| escape(s))),
+            scrim: Box::new(move |e| e.on_press_tx(move |s: &mut S, tx: &mut Tx| outside(s, tx))),
+            modal: Box::new(move |e| e.modal_tx(true, move |s: &mut S, tx: &mut Tx| escape(s, tx))),
             grab: Box::new(move |e| {
-                e.on_drag(move |s: &mut S, d: &mut Drag, _| {
+                e.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
                     if d.phase == Phase::Up && !d.cancelled() && d.dy >= DISMISS_TRAVEL {
-                        drag(s);
+                        drag(s, tx);
                     }
                 })
             }),
@@ -155,34 +161,34 @@ impl Sheet {
         let name = self.title.or(self.label).unwrap_or_default();
         // The surface is taller than it shows by its radius: the bottom corners sit past the
         // window's edge, so only the top ones are round.
-        let mut panel = shadows(
-            k,
-            col()
-                .key(format!("{}-sheet", self.key))
-                .role(self.role)
-                .label(name)
-                .focus_group()
-                .w_full()
-                .max_w(640.0)
-                .self_center()
-                .shrink()
-                .min_h(0.0)
-                .mb(-RADIUS)
-                .pb(RADIUS + bottom)
-                .radius(RADIUS)
-                .fill(c.layer_01)
-                .child(head)
-                .child(fit_scroll_bar(k, &self.key, rows)),
-            &k.elevation.overlay,
-        )
-        .transition(Transition::move_edge(Edge::Bottom))
-        .token_motion(k.motion.overlay);
+        let mut panel = k
+            .elevate(
+                col()
+                    .key(format!("{}-sheet", self.key))
+                    .role(self.role)
+                    .label(name)
+                    .focus_group()
+                    .w_full()
+                    .max_w(640.0)
+                    .self_center()
+                    .shrink()
+                    .min_h(0.0)
+                    .mb(-RADIUS)
+                    .pb(RADIUS + bottom)
+                    .radius(RADIUS)
+                    .fill(c.layer_01)
+                    .child(head)
+                    .child(fit_scroll_bar(k, &self.key, rows)),
+                &k.elevation.overlay,
+            )
+            .transition(Transition::move_edge(Edge::Bottom))
+            .token_motion(k.motion.overlay);
         if let Some(key) = self.focus_return {
             panel = panel.focus_return(key);
         }
         let panel = (close.modal)(panel);
         layer.push((close.scrim)(
-            el().key(format!("{}-scrim", self.key))
+            el().key(scrim_key(&self.key))
                 .role("none")
                 .absolute(0.0, 0.0)
                 .w_full()

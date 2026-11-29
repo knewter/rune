@@ -186,8 +186,9 @@ const buildable: { title: string; text: ReactNode; status: Status; meta: string;
     title: "Web",
     text: (
       <>
-        The same apps in a browser over WebGPU, in one canvas on the page's main thread. Experimental: Safari keyboard
-        checks, accessibility and a WebGL fallback are still to come.
+        The same apps in a browser over WebGPU (with an opt-in WebGL2 fallback via the <code>webgl</code> feature), in
+        one canvas on the page's main thread. Experimental: includes a semantic DOM accessibility mirror (full
+        AccessKit parity is #118); real-device Safari keyboard verification and EditContext remain follow-up work.
       </>
     ),
     status: "partly",
@@ -473,8 +474,8 @@ export function HowItWorksView() {
       <section className="doc-section">
         <SectionHead id="crates" title="Where the code lives">
           <p>
-            The workspace is a few crates. <code>rune</code> holds most of the framework and builds on these
-            foundations.
+            The workspace is layered by responsibility. <code>rune</code> brings together the view tree, runtime,
+            renderer, windows and tooling, and re-exports the crates below it so apps depend on <code>rune</code> alone.
           </p>
         </SectionHead>
         <CrateMap />
@@ -595,7 +596,7 @@ export function LaunchFastView() {
         <SectionHead id="metallib" title="Precompiled Metal shaders">
           <p>
             Without help, a launch translates the uber shader's WGSL to Metal source and has Metal compile it. Rune
-            commits the compiled library instead, as <code>crates/rune/src/uber.metallib</code> (about 33 KB), and on
+            commits the compiled library instead, as <code>crates/rune/src/shaders/uber.metallib</code> (about 33 KB), and on
             macOS loads it through wgpu's passthrough shader support. This skips WGSL parsing, validation, translation
             and Metal's compile on every launch. <code>Renderer::new</code> on a cold shader cache goes from 232 ms to
             85 ms, and from 3.4 ms to 0.6 ms on a warm one. Rune's own Metal backend loads{" "}
@@ -627,14 +628,14 @@ export function LaunchFastView() {
               <strong>"MSL is byte-identical; no Xcode or metallib regeneration needed"</strong> means only the
               fingerprint changed, for example after a comment edit or a descriptor change that generates the same
               Metal. Paste the three <code>pub(super) const</code> lines it prints into{" "}
-              <code>crates/rune/src/render/uber_metallib_hash.rs</code>.
+              <code>crates/rune/src/render/uber/metallib_hash.rs</code>.
             </li>
             <li>
               <strong>"generated MSL or Metal compile flags changed"</strong> or{" "}
               <strong>"does not match recorded hash"</strong> means the library is stale. Run{" "}
               <code>scripts/precompile-metal-shaders.sh</code>. It needs Xcode's Metal toolchain (
               <code>xcrun -sdk macosx metal</code>), dumps the generated MSL, compiles it and rewrites{" "}
-              <code>uber.metallib</code>, <code>uber_native.metallib</code> and <code>uber_metallib_hash.rs</code>.
+              <code>uber.metallib</code>, <code>uber_native.metallib</code> and <code>uber/metallib_hash.rs</code>.
               Commit all three.
             </li>
           </ul>
@@ -686,7 +687,7 @@ export function LaunchFastView() {
             window creation, after the first frame is ready. For a launcher it runs while the window is still hidden,
             once its cached frame has finished on the GPU, which is the place to register a global shortcut. A window
             that isn't on screen (covered, occluded, hidden or on another Space) doesn't wait to draw: it runs at the
-            first frame skipped for that, or a second after the window opens. It isn't called by headless tooling. The callback gets a <code>WindowHandle</code>, not the state, so capture an{" "}
+            first frame skipped for that, or a second after the window opens. Headless tooling skips it unless <code>--realtime</code> is passed, which runs it after the first frame. The callback gets a <code>WindowHandle</code>, not the state, so capture an{" "}
             <code>AppHandle</code> and hand the work to <code>update</code>, which runs on the UI thread with{" "}
             <code>&amp;mut S</code> and a <code>Tx</code>.
           </p>
@@ -927,9 +928,9 @@ export function ArchitectureView() {
     <>
       <PageHead eyebrow={<span>Architecture</span>} title="How Rune is built">
         <p>
-          The design splits a Rune app across two threads. The app side turns state into a keyed tree and lays it out
-          at its target state. The render thread owns what's on screen and animates toward those targets. Everything
-          between them goes through one command channel.
+          The target design splits a Rune app across two threads: the app side turns state into a keyed tree and lays it
+          out at its target state, while a render thread owns what's on screen and animates toward those targets over
+          one command channel.
         </p>
         <p>
           This page is the target from <a href={`${REPO}/blob/dev/PLAN.md`}>PLAN.md</a>. Today both sides run on one
@@ -960,8 +961,9 @@ export function ArchitectureView() {
               thread on the phone and the app side on the Mac, where it can be hot-patched.
             </li>
             <li>
-              <strong>Agents and tests read the same stream.</strong> Recording the channel gives deterministic replay,
-              frame traces and an inspector.
+              <strong>Agents and tests read the same stream (Target).</strong> Recording the channel will give
+              deterministic replay, frame traces and a live JSON inspector socket; today CLI flags (<code>--tree</code>,{" "}
+              <code>--trace</code>, <code>--snap</code>, <code>--script</code>, <code>--hot-control</code>) stand in.
             </li>
           </ul>
         </div>
@@ -1017,8 +1019,9 @@ export function ArchitectureView() {
             they're the reasons Kit's apps kept leaving it for Apple frameworks.
           </p>
           <p>
-            So Rune starts fresh and borrows GPUI's best parts under its Apache-2.0 licence: the rope and sum tree, the
-            line layout cache, the macOS and iOS text input code and the web textarea bridge.
+            So Rune starts fresh rather than forking GPUI. Today text fields hold a plain <code>String</code> with
+            winit IME on desktops and a sliding-window hidden <code>&lt;textarea&gt;</code> on the web; adopting GPUI's
+            rope/sum tree and direct macOS/iOS text input code under its Apache-2.0 licence remains Target.
           </p>
         </div>
       </section>

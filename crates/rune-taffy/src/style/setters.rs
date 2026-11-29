@@ -191,10 +191,14 @@ impl CompactStyle {
 
     #[inline(always)]
     pub fn set_flex_wrap(&mut self, wrap: FlexWrap) {
-        self.box_flags = (self.box_flags & !(0b11 << 2)) | (encode_wrap(wrap) << 2);
-        if let Some(s) = &mut self.extra {
-            s.flex_wrap = wrap;
+        if let Some(code) = encode_wrap(wrap) {
+            self.box_flags = (self.box_flags & !(0b11 << 2)) | (code << 2);
+            if let Some(s) = &mut self.extra {
+                s.flex_wrap = wrap;
+            }
+            return;
         }
+        self.modify_cold(|s| s.flex_wrap = wrap);
     }
 
     #[inline(always)]
@@ -223,10 +227,15 @@ impl CompactStyle {
 
     #[inline(always)]
     pub fn set_justify_content(&mut self, j: JustifyContent) {
-        self.justify_content_u8 = pack_align_content(j);
+        self.justify_content_u8 = (self.justify_content_u8 & JUSTIFY_WHOLE_ROWS) | pack_align_content(j);
         if let Some(s) = &mut self.extra {
             s.justify_content = j;
         }
+    }
+
+    #[inline(always)]
+    pub fn set_whole_rows(&mut self) {
+        self.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
     }
 
     #[inline(always)]
@@ -243,6 +252,28 @@ impl CompactStyle {
             s.display = Display::Grid;
             s.grid_template_columns = vec![fr(1.0); n.max(1)];
         });
+    }
+
+    #[inline(always)]
+    fn set_auto_columns(&mut self, count: RepetitionCount, min_width: f32) {
+        self.modify_cold(|s| {
+            s.display = Display::Grid;
+            s.grid_template_columns = if min_width.is_finite() && min_width > 0.0 {
+                vec![repeat(count, vec![minmax(length(min_width), fr(1.0))])]
+            } else {
+                vec![fr(1.0)]
+            };
+        });
+    }
+
+    #[inline(always)]
+    pub fn set_auto_fit_columns(&mut self, min_width: f32) {
+        self.set_auto_columns(RepetitionCount::AutoFit, min_width);
+    }
+
+    #[inline(always)]
+    pub fn set_auto_fill_columns(&mut self, min_width: f32) {
+        self.set_auto_columns(RepetitionCount::AutoFill, min_width);
     }
 
     #[inline(always)]
@@ -277,6 +308,15 @@ impl CompactStyle {
             s.position = Position::Absolute;
             s.inset = inset;
         });
+    }
+
+    /// Border widths in points, `[top, right, bottom, left]`, which the box's padding and
+    /// content lay out inside.
+    #[inline(always)]
+    pub fn set_border(&mut self, [top, right, bottom, left]: [f32; 4]) {
+        if self.extra.is_none() && top == 0.0 && right == 0.0 && bottom == 0.0 && left == 0.0 { return; }
+        let l = LengthPercentage::length;
+        self.modify_cold(|s| s.border = Rect { left: l(left), right: l(right), top: l(top), bottom: l(bottom) });
     }
 
     #[inline(always)]
@@ -345,6 +385,7 @@ impl CompactStyle {
             self.align_self_u8 = ALIGN_SELF_NONE;
             return outer;
         }
+        let whole = self.whole_rows();
         let mut s = match self.extra.take() {
             Some(b) => *b,
             None => self.to_style(),
@@ -397,6 +438,9 @@ impl CompactStyle {
         s.grid_row = Line { start: GridPlacement::Auto, end: GridPlacement::Auto };
         s.grid_column = Line { start: GridPlacement::Auto, end: GridPlacement::Auto };
         *self = Self::from_style(s);
+        if whole {
+            self.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
+        }
         Self::from_style(outer)
     }
 }

@@ -1,6 +1,6 @@
 //! Checked XGrabKey requests on a private connection, with lock-modifier variants. A held
 //! chord fires once (`x11_repeat`).
-use super::{Backend, Shortcut, ShortcutError, ShortcutId, Sink, parse::*};
+use super::{Backend, Shortcut, ShortcutError, ShortcutId, Sink, parse::*, x11_repeat};
 use std::{collections::HashMap, io::{Read, Write}, os::{fd::AsRawFd, unix::net::UnixStream}, sync::{Arc, Mutex}, thread::JoinHandle};
 use x11rb::{connection::Connection, errors::ReplyError, protocol::{ErrorKind, Event, xproto::*}, rust_connection::RustConnection};
 use winit::platform::scancode::PhysicalKeyExtScancode;
@@ -23,6 +23,7 @@ fn reply_error(e: ReplyError) -> ShortcutError {
 }
 
 impl Native {
+    #[allow(unsafe_code)]
     pub(super) fn new(sink: Sink) -> Result<Self, ShortcutError> {
         let (connection, _) = x11rb::connect(None).map_err(|_| ShortcutError::Unsupported)?;
         let connection = Arc::new(connection);
@@ -33,12 +34,16 @@ impl Native {
         let listener = std::thread::Builder::new().name("rune-shortcuts-x11".into()).spawn(move || {
             let mut fds = [libc::pollfd { fd: conn.stream().as_raw_fd(), events: libc::POLLIN, revents: 0 },
                 libc::pollfd { fd: wake.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
-            let mut repeats = super::x11_repeat::Repeats::default();
+            let mut repeats = x11_repeat::Held::default();
             loop {
                 loop {
                     match conn.poll_for_event() {
-                        Ok(Some(Event::KeyRelease(event))) => repeats.release(event.detail, event.time),
-                        Ok(Some(Event::KeyPress(event))) if !repeats.press(event.detail, event.time) => {}
+                        Ok(Some(Event::KeyRelease(event))) => {
+                            let _ = x11_repeat::step(&mut repeats,
+                                x11_repeat::Event::Release { code: event.detail, time: event.time });
+                        }
+                        Ok(Some(Event::KeyPress(event))) if x11_repeat::step(&mut repeats,
+                            x11_repeat::Event::Press { code: event.detail, time: event.time }).is_empty() => {}
                         Ok(Some(Event::KeyPress(event))) => {
                             let id = keys.lock().unwrap().iter().find(|(_, grabs)| grabs.iter().any(|g|
                                 g.root == event.root && g.code == event.detail && g.mods == u16::from(event.state) & 0xff)).map(|(id, _)| *id);
@@ -74,15 +79,19 @@ impl Native {
     }
 }
 
+fn x11_keycode(shortcut: &Shortcut, min_keycode: u8, max_keycode: u8) -> Result<u8, ShortcutError> {
+    shortcut.physical_key().to_scancode().and_then(|c| u8::try_from(c + 8).ok())
+        .filter(|c| (min_keycode..=max_keycode).contains(c))
+        .ok_or_else(|| ShortcutError::InvalidAccelerator(shortcut.to_string()))
+}
+
 impl Backend for Native {
     fn register(&mut self, id: ShortcutId, shortcut: &Shortcut) -> Result<(), ShortcutError> {
         let conn = &self.connection;
         let setup = conn.setup();
         let mapping = conn.get_keyboard_mapping(setup.min_keycode, setup.max_keycode - setup.min_keycode + 1)
             .map_err(error)?.reply().map_err(reply_error)?;
-        let code = shortcut.physical_key().to_scancode().and_then(|c| u8::try_from(c + 8).ok())
-            .filter(|c| (setup.min_keycode..=setup.max_keycode).contains(c))
-            .ok_or_else(|| ShortcutError::InvalidAccelerator(shortcut.to_string()))?;
+        let code = x11_keycode(shortcut, setup.min_keycode, setup.max_keycode)?;
         let mut numcodes = Vec::new();
         for (index, syms) in mapping.keysyms.chunks(mapping.keysyms_per_keycode as usize).enumerate() {
             let code = setup.min_keycode + index as u8;
@@ -128,8 +137,8 @@ impl Backend for Native {
 }
 impl Drop for Native {
     fn drop(&mut self) {
-        let _ = self.stop.write_all(&[0]);
-        if let Some(listener) = self.listener.take() { let _ = listener.join(); }
+        self.stop.write_all(&[0]).ok();
+        if let Some(listener) = self.listener.take() { listener.join().ok(); }
         // Closing this dedicated connection releases every passive grab, including a partial failure.
     }
 }
@@ -142,5 +151,15 @@ mod tests {
         let native = x11rb::x11_utils::X11Error { error_kind: ErrorKind::Access, error_code: 10,
             sequence: 1, bad_value: 0, minor_opcode: 0, major_opcode: 33, extension_name: None, request_name: None };
         assert_eq!(reply_error(ReplyError::X11Error(native)), ShortcutError::Conflict);
+    }
+
+    #[test]
+    fn printscreen_resolves_to_evdev_x11_keycode() {
+        for accel in ["printscreen", "print", "prtsc", "ctrl+printscreen", "alt+printscreen"] {
+            let shortcut: Shortcut = accel.parse().unwrap();
+            // Linux evdev KEY_SYSRQ (99) + X11 offset (8) = 107.
+            assert_eq!(x11_keycode(&shortcut, 8, 255), Ok(107), "{accel}");
+            assert!(matches!(x11_keycode(&shortcut, 8, 100), Err(ShortcutError::InvalidAccelerator(_))), "{accel}");
+        }
     }
 }

@@ -1,7 +1,308 @@
-//! Making a GPU device ahead of a surface (`warm_gpu`) and looking at the GPUs once at launch
-//! (`probe_gpu`), so a first surface waits less for its device.
+//! Making a GPU device ahead of a surface (`warm_gpu`), so a first surface waits less for its
+//! device.
+
+use super::{
+    BatchBind, Instance, Kind, Renderer, backdrop_blur, breaker, dxbc, effect_warm, fill, layers, pass::Backdrop,
+    shader_check, upload, variant,
+};
+
+use super::damaged;
+
+/// The `Send` state of a [`Renderer`]: every field except `surfaces` (the lazy native surface
+/// renderer, which holds `!Send` platform handles such as macOS's `CVMetalTextureCache`).
+/// Prewarm and warm-up threads construct and transfer a `WarmRenderer` directly so `Send` is
+/// proved by the compiler without `unsafe`, then attach it via [`Renderer::from_warm`].
+pub(super) struct WarmRenderer {
+    pub(super) effect_warm: effect_warm::EffectWarm,
+    pub(super) first_frame_submitted: std::sync::atomic::AtomicBool,
+    pub(super) surfaces_building: Option<crate::native_surface::Building>,
+    pub(super) pipeline: wgpu::RenderPipeline,
+    pub(super) format: wgpu::TextureFormat,
+    pub(super) shader: dxbc::Shaders,
+    pub(super) layout: wgpu::PipelineLayout,
+    pub(super) vertex_entry: &'static str,
+    pub(super) extra: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    pub(super) bind_group: wgpu::BindGroup,
+    pub(super) bind_layout: wgpu::BindGroupLayout,
+    pub(super) globals: wgpu::Buffer,
+    pub(super) atlas: wgpu::Texture,
+    pub(super) uber: variant::Uber,
+    pub(super) lcd: variant::Lcd,
+    pub(super) pinned: Option<Vec<Option<wgpu::RenderPipeline>>>,
+    pub(super) pinned_extra: Vec<(wgpu::TextureFormat, Vec<Option<wgpu::RenderPipeline>>)>,
+    pub(super) pinned_building: Option<(wgpu::TextureFormat, std::sync::mpsc::Receiver<Vec<Option<wgpu::RenderPipeline>>>)>,
+    pub(super) kinds: Vec<Option<Kind>>,
+    pub(super) lcd_frame: bool,
+    pub(super) frame_wake: Option<std::sync::Arc<crate::live::Wake>>,
+    pub(super) stand_in: wgpu::Texture,
+    pub(super) atlas_pages: Vec<(wgpu::Texture, wgpu::BindGroup)>,
+    pub(super) images: Vec<Option<(wgpu::Texture, wgpu::BindGroup)>>,
+    pub(super) image_batches: Vec<(std::ops::Range<u32>, BatchBind)>,
+    pub(super) instances: rune_staging::GrowBuffer,
+    pub(super) count: u32,
+    pub(super) springs: Option<crate::gpu::springs::Bindings>,
+    pub(super) spring_instances: usize,
+    pub(super) layers: layers::Layers,
+    pub(super) srgb_blend: bool,
+    pub(super) effects: Vec<(u32, Instance)>,
+    pub(super) backdrops: Vec<Backdrop>,
+    pub(super) backdrop_used: bool,
+    pub(super) backdrop_blur: Option<backdrop_blur::BackdropBlur>,
+    pub(super) breakers: breaker::Breakers,
+    pub(super) uber_check: shader_check::UberCheck,
+    pub(super) uber_check_seq: crate::machine::Seq,
+    #[cfg(target_arch = "wasm32")]
+    pub(super) uber_check_wake: shader_check::WakeSlot,
+    pub(super) uploads: upload::Uploads,
+    pub(super) fills: std::sync::Mutex<Option<fill::PendingFills>>,
+    pub(super) device_key: crate::compose::DeviceKey,
+    pub(super) max_texture_dim: u32,
+    pub(super) clear_quad: std::sync::OnceLock<wgpu::Buffer>,
+    pub(super) damage: std::sync::Mutex<damaged::DamageState>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<super::Gpu>();
+    assert_send::<WarmRenderer>();
+};
+
+impl Renderer {
+    /// Attaches a `WarmRenderer` as a `Renderer` with no native surface renderer.
+    pub(super) fn from_warm(warm: WarmRenderer) -> Renderer {
+        let WarmRenderer {
+            effect_warm,
+            first_frame_submitted,
+            surfaces_building,
+            pipeline,
+            format,
+            shader,
+            layout,
+            vertex_entry,
+            extra,
+            bind_group,
+            bind_layout,
+            globals,
+            atlas,
+            uber,
+            lcd,
+            pinned,
+            pinned_extra,
+            pinned_building,
+            kinds,
+            lcd_frame,
+            frame_wake,
+            stand_in,
+            atlas_pages,
+            images,
+            image_batches,
+            instances,
+            count,
+            springs,
+            spring_instances,
+            layers,
+            srgb_blend,
+            effects,
+            backdrops,
+            backdrop_used,
+            backdrop_blur,
+            breakers,
+            uber_check,
+            uber_check_seq,
+            #[cfg(target_arch = "wasm32")]
+            uber_check_wake,
+            uploads,
+            fills,
+            device_key,
+            max_texture_dim,
+            clear_quad,
+            damage,
+        } = warm;
+        Renderer {
+            effect_warm,
+            first_frame_submitted,
+            surfaces: None,
+            surface_importer: None,
+            fade_stops: [0.0; 2],
+            surfaces_building,
+            pipeline,
+            format,
+            shader,
+            layout,
+            vertex_entry,
+            extra,
+            bind_group,
+            bind_layout,
+            globals,
+            atlas,
+            uber,
+            lcd,
+            pinned,
+            pinned_extra,
+            pinned_building,
+            kinds,
+            lcd_frame,
+            frame_wake,
+            stand_in,
+            atlas_pages,
+            images,
+            image_batches,
+            instances,
+            count,
+            springs,
+            spring_instances,
+            layers,
+            srgb_blend,
+            effects,
+            backdrops,
+            backdrop_used,
+            backdrop_blur,
+            breakers,
+            uber_check,
+            uber_check_seq,
+            #[cfg(target_arch = "wasm32")]
+            uber_check_wake,
+            uploads,
+            fills,
+            device_key,
+            gpu_host: None,
+            max_texture_dim,
+            clear_quad,
+            damage,
+        }
+    }
+
+    /// Drops surface-specific textures and scratch buffers before parking this renderer for a
+    /// future surface (`warm::park`), keeping compiled pipelines and the glyph atlas.
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    pub(super) fn clear_for_park(&mut self) {
+        self.clear_images();
+        self.layers.clear_all();
+        self.backdrops.clear();
+        if let Some(blur) = &mut self.backdrop_blur { blur.give_back(); }
+        self.uploads.forget_instances();
+        self.uploads.trim();
+        self.image_batches.clear();
+        self.count = 0;
+        self.effects.clear();
+        *self.damage.get_mut().unwrap_or_else(|e| e.into_inner()) = Default::default();
+        #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
+        self.report_pools();
+    }
+
+    /// Extracts the `Send` core when no native surface renderer has been created; drops `self` on
+    /// the calling thread and returns `None` otherwise.
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    pub(super) fn into_warm(self) -> Option<WarmRenderer> {
+        if self.surfaces.is_some() || self.surface_importer.is_some() {
+            return None;
+        }
+        let Renderer {
+            effect_warm,
+            first_frame_submitted,
+            surfaces: _,
+            surface_importer: _,
+            fade_stops: _,
+            surfaces_building,
+            pipeline,
+            format,
+            shader,
+            layout,
+            vertex_entry,
+            extra,
+            bind_group,
+            bind_layout,
+            globals,
+            atlas,
+            uber,
+            lcd,
+            pinned,
+            pinned_extra,
+            pinned_building,
+            kinds,
+            lcd_frame,
+            frame_wake,
+            stand_in,
+            atlas_pages,
+            images,
+            image_batches,
+            instances,
+            count,
+            springs,
+            spring_instances,
+            layers,
+            srgb_blend,
+            effects,
+            backdrops,
+            backdrop_used,
+            backdrop_blur,
+            breakers,
+            uber_check,
+            uber_check_seq,
+            #[cfg(target_arch = "wasm32")]
+            uber_check_wake,
+            uploads,
+            fills,
+            device_key,
+            gpu_host: _,
+            max_texture_dim,
+            clear_quad,
+            damage,
+        } = self;
+        Some(WarmRenderer {
+            effect_warm,
+            first_frame_submitted,
+            surfaces_building,
+            pipeline,
+            format,
+            shader,
+            layout,
+            vertex_entry,
+            extra,
+            bind_group,
+            bind_layout,
+            globals,
+            atlas,
+            uber,
+            lcd,
+            pinned,
+            pinned_extra,
+            pinned_building,
+            kinds,
+            lcd_frame,
+            frame_wake,
+            stand_in,
+            atlas_pages,
+            images,
+            image_batches,
+            instances,
+            count,
+            springs,
+            spring_instances,
+            layers,
+            srgb_blend,
+            effects,
+            backdrops,
+            backdrop_used,
+            backdrop_blur,
+            breakers,
+            uber_check,
+            uber_check_seq,
+            #[cfg(target_arch = "wasm32")]
+            uber_check_wake,
+            uploads,
+            fills,
+            device_key,
+            max_texture_dim,
+            clear_quad,
+            damage,
+        })
+    }
+}
 
 /// A window's or overlay's surface draws with `gpu`, which `warm_gpu` then leaves alone.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn surface_gpu(gpu: &std::sync::Arc<super::Gpu>) {
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     super::prewarm::surface_gpu(gpu);
@@ -11,6 +312,15 @@ pub(crate) fn surface_gpu(gpu: &std::sync::Arc<super::Gpu>) {
 
 /// A hidden overlay's device and renderer, its surface dropped, for the next window's or
 /// overlay's surface to take (`warm::park`). macOS drops them: its prewarmed panels keep theirs.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn take_parked_gpu_for_test() -> Option<(super::Gpu, super::Renderer)> {
+    #[cfg(not(target_os = "macos"))]
+    { super::prewarm::take() }
+    #[cfg(target_os = "macos")]
+    { None }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn park_gpu(gpu: super::Gpu, renderer: super::Renderer) {
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     super::prewarm::park(gpu, renderer, super::prewarm::PARKED);
@@ -24,7 +334,8 @@ pub(crate) fn park_gpu(gpu: super::Gpu, renderer: super::Renderer) {
 /// it's still working; unclaimed, they go half a minute after the last call. Does nothing while a
 /// surface's device lives. `features` are the ones that surface's compositor asks for
 /// (`Compositor::features`); a device without them isn't taken. Windows and Linux; on macOS
-/// use `prewarm_gpu`. Cheap to call often, from any thread.
+/// use `prewarm_gpu`. On Windows, the first call in a process also makes the DX12-or-Vulkan
+/// choice on its thread. Cheap to call often, from any thread.
 pub fn warm_gpu(features: wgpu::Features) {
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     super::prewarm::warm(features, None);
@@ -34,6 +345,7 @@ pub fn warm_gpu(features: wgpu::Features) {
 
 /// `warm_gpu`, then `prepare` on that thread with the device, new or the one a surface draws
 /// with: an app makes its own pipelines there, off the UI thread, for its compositor to find.
+/// On Windows, its first call in a process also makes the DX12-or-Vulkan choice on that thread.
 pub fn warm_gpu_with(features: wgpu::Features, prepare: impl FnOnce(&wgpu::Device) + Send + 'static) {
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     super::prewarm::warm(features, Some(Box::new(prepare)));
@@ -41,10 +353,42 @@ pub fn warm_gpu_with(features: wgpu::Features, prepare: impl FnOnce(&wgpu::Devic
     let _ = (features, prepare);
 }
 
-/// Looks at the GPUs once, on a thread, as the event loop starts: whether a DX12 adapter
-/// exists, which loads the DX12 runtime and drivers. It leaves no device (8 MB, no driver
-/// threads), and the first surface then enumerates the adapters once instead of twice.
-pub(crate) fn probe_gpu() {
+/// App-attributed form of [`warm_gpu_with`] used by [`crate::AppHandle::warm_gpu_with`].
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+pub(crate) fn warm_gpu_with_owner(
+    features: wgpu::Features,
+    owner: Option<std::sync::Arc<super::loss_latch::GpuLossLatch>>,
+    prepare: Box<dyn FnOnce(&wgpu::Device) + Send>,
+) {
+    super::prewarm::warm_with_owner(features, owner, Some(prepare));
+}
+
+/// `warm_gpu` for a window that opened on the CPU: on a thread, once the device and renderer
+/// wait for the window's surface, `frame` draws with them, then `done` runs; with no device,
+/// only `done` (`window::linux::handover`).
+#[cfg(target_os = "linux")]
+pub(crate) fn warm_gpu_then(features: wgpu::Features, frame: impl FnOnce(&super::Gpu, &mut Renderer) + Send + 'static, done: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    super::prewarm::warm_then(features, frame, done)
+}
+
+/// Whether `warm_gpu_then` left a device for the window's surface (or another surface's lives).
+#[cfg(target_os = "linux")]
+pub(crate) fn warm_gpu_made() -> bool {
+    super::prewarm::made()
+}
+
+/// Makes what a window's GPU frames start from (the device, the renderer's pipelines for a
+/// window's swap chain, the pipelines pinned to one kind each) in a process that shows nothing,
+/// and returns once the driver has compiled them. Direct3D keeps what the driver compiled, and
+/// its own shader-cache databases, per user and per exe path: the next process of the same exe
+/// finds them. So a setup can run the installed program once in a mode that calls this and
+/// exits, and the person's first launch takes its window over to the GPU as a later launch
+/// does, about 0.1 s after its first frame, where a launch that has to make the databases and
+/// compile the pipelines takes 1 to 2 s. It draws nothing and opens no window anyone sees.
+/// Windows only: elsewhere it does nothing and returns `Ok`.
+pub fn warm_gpu_cache() -> Result<(), String> {
     #[cfg(target_os = "windows")]
-    let _ = std::thread::Builder::new().name("rune-gpu-probe".into()).spawn(|| drop(super::Gpu::wgpu_instance()));
+    return crate::window::warm_gpu_cache();
+    #[cfg(not(target_os = "windows"))]
+    Ok(())
 }

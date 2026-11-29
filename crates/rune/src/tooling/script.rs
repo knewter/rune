@@ -33,18 +33,83 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
             out.push(Ev { t, kind: Kind::Reopen, pos: Pos::Rel(0.0, 0.0) });
             continue;
         }
+        if e["close_request"].as_bool() == Some(true) {
+            out.push(Ev { t, kind: Kind::CloseRequest, pos: Pos::Rel(0.0, 0.0) });
+            continue;
+        }
+        if e["quit_request"].as_bool() == Some(true) {
+            out.push(Ev { t, kind: Kind::QuitRequest, pos: Pos::Rel(0.0, 0.0) });
+            continue;
+        }
+        if let Some(url) = e["open_url"].as_str() {
+            out.push(Ev { t, kind: Kind::OpenUrl(url.into()), pos: Pos::Rel(0.0, 0.0) });
+            continue;
+        }
+        if let Some(files) = e.get("open_files") {
+            let paths: Vec<std::path::PathBuf> = files.as_array()
+                .unwrap_or_else(|| die("open_files needs an array of path strings, like [\"a.txt\"]"))
+                .iter()
+                .map(|p| p.as_str().unwrap_or_else(|| die("open_files entries must be strings")).into())
+                .collect();
+            out.push(Ev { t, kind: Kind::OpenFiles(paths), pos: Pos::Rel(0.0, 0.0) });
+            continue;
+        }
         if let Some(chord) = e["physical"].as_str() {
             let chord: crate::Shortcut = chord.parse().unwrap_or_else(|e: crate::ShortcutError| die(&e.to_string()));
             let repeat = e["repeat"].as_bool().unwrap_or(false);
             for pressed in [true, false] {
                 out.push(Ev { t, kind: Kind::Physical(crate::PhysicalInput::Key {
-                    key: chord.physical_key(), mods: chord.modifiers(), pressed, repeat: repeat && pressed,
+                    key: chord.physical_key(), mods: chord.modifiers(), pressed, repeat: repeat && pressed, text: None, consumed_mods: Default::default(),
                 }), pos: Pos::Rel(0.0, 0.0) });
             }
             // Then the modifiers come up, as on a real keyboard, so nothing stays held.
             if chord.modifiers() != Mods::default() {
                 out.push(Ev { t, kind: Kind::Physical(crate::PhysicalInput::Modifiers(Mods::default())), pos: Pos::Rel(0.0, 0.0) });
             }
+            continue;
+        }
+        // `{"modifier": "ShiftRight", "down": true, "mods": "ctrl+shift"}`: one modifier key going
+        // down or up on its own, with the flags after it (Ctrl+Right Shift's direction chord).
+        if let Some(name) = e["modifier"].as_str() {
+            use crate::PhysicalKeyCode as Code;
+            let key = match name {
+                "ShiftLeft" => Code::ShiftLeft,
+                "ShiftRight" => Code::ShiftRight,
+                "ControlLeft" => Code::ControlLeft,
+                "ControlRight" => Code::ControlRight,
+                "AltLeft" => Code::AltLeft,
+                "AltRight" => Code::AltRight,
+                other => die(&format!("unknown modifier key {other:?}")),
+            };
+            let mut mods = Mods::default();
+            for part in e["mods"].as_str().unwrap_or("").split('+').filter(|p| !p.is_empty()) {
+                match part {
+                    "shift" => mods.shift = true,
+                    "ctrl" | "control" => { mods.ctrl = true; if !cfg!(target_os = "macos") { mods.cmd = true; } }
+                    "alt" => mods.alt = true,
+                    other => die(&format!("unknown modifier {other:?} in mods")),
+                }
+            }
+            let pressed = e["down"].as_bool().unwrap_or(true);
+            out.push(Ev { t, kind: Kind::Physical(crate::PhysicalInput::Key { key, mods, pressed, repeat: false, text: None, consumed_mods: Default::default() }), pos: Pos::Rel(0.0, 0.0) });
+            out.push(Ev { t, kind: Kind::Physical(crate::PhysicalInput::Modifiers(mods)), pos: Pos::Rel(0.0, 0.0) });
+            continue;
+        }
+        // `{"hold": "alt"}` holds modifiers down until `{"hold": ""}` lets them go, as the window
+        // reports them (`App::on_modifiers`): an Alt-hold reveal.
+        if let Some(held) = e["hold"].as_str() {
+            let mut mods = Mods::default();
+            for part in held.split('+').filter(|p| !p.is_empty()) {
+                match part {
+                    "shift" => mods.shift = true,
+                    "ctrl" | "control" => mods.ctrl = true,
+                    "alt" | "option" => mods.alt = true,
+                    "super" | "logo" | "win" => mods.logo = true,
+                    "cmd" => mods.cmd = true,
+                    other => die(&format!("unknown modifier {other:?} in hold")),
+                }
+            }
+            out.push(Ev { t, kind: Kind::Physical(crate::PhysicalInput::Modifiers(mods)), pos: Pos::Rel(0.0, 0.0) });
             continue;
         }
         if let Some(shortcut) = e["shortcut"].as_str() {
@@ -71,6 +136,9 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
         } else {
             Pos::Rel(0.0, 0.0)
         };
+        if let (Pos::Key(key), Some(wait_s)) = (&pos, parse_wait_s(e.get("wait_s"))) {
+            out.push(Ev { t, kind: Kind::AwaitKey { key: key.clone(), wait_s }, pos: Pos::Rel(0.0, 0.0) });
+        }
         let ty = e["type"].as_str().unwrap_or("tap");
         // `"button": "middle"` (or "back", "forward", "secondary") presses with another button.
         let button = match e["button"].as_str().unwrap_or("primary") {
@@ -157,7 +225,7 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
                 if let Some(code) = e["code"].as_str() {
                     let code = code.parse::<crate::Shortcut>().unwrap_or_else(|e| die(&e.to_string())).physical_key();
                     let base = script_key_base(&e, name, mods);
-                    let press = |pressed| crate::PhysicalInput::Key { key: code, mods, pressed, repeat: repeat && pressed };
+                    let press = |pressed| crate::PhysicalInput::Key { key: code, mods, pressed, repeat: repeat && pressed, text: None, consumed_mods: Default::default() };
                     if ty == "key-up" {
                         out.push(Ev { t, kind: Kind::PhysicalKey(press(false), KeyEvent { key, mods }, base), pos: Pos::Rel(0.0, 0.0) });
                     } else {
@@ -174,7 +242,7 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
                 let d = |k: &str| e[k].as_f64().unwrap_or(0.0) as f32;
                 gesture_at(&mut out, &pos);
                 let ev = crate::WheelEvent::new(d("dx"), d("dy")).mods(script_mods(&e)).phase(script_phase(&e))
-                    .precise(e["precise"].as_bool().unwrap_or(true));
+                    .precise(e["precise"].as_bool().unwrap_or(true)).notch(e["notch"].as_bool().unwrap_or(false));
                 out.push(Ev { t, kind: Kind::WheelEvent(ev), pos });
             }
             "magnify" => {
@@ -192,8 +260,37 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
                 out.push(Ev { t, kind: Kind::SmartMagnify, pos });
             }
             "paste" => out.push(Ev { t, kind: Kind::Paste(paste_content(&e)), pos: Pos::Rel(0.0, 0.0) }),
+            // What an input method composes (`preedit`, its caret or selection as a byte range in
+            // `cursor`), commits, or takes back to convert again (`select`, a byte range of the
+            // field's text), as the platform's IME hands it to the focused field or caret.
+            "ime" => {
+                let ime = match (e["commit"].as_str(), e["preedit"].as_str()) {
+                    _ if e["select"].is_array() => {
+                        let at = |i: usize| e["select"][i].as_u64().unwrap_or(0) as usize;
+                        crate::Ime::Select(at(0)..at(1))
+                    }
+                    (Some(text), _) => crate::Ime::Commit(text.to_owned()),
+                    (None, Some(text)) => {
+                        let at = |i: usize| e["cursor"][i].as_u64().map(|n| n as usize);
+                        // `clauses`: `[[start, end], [start, end, true]]`, byte ranges, `true` for the one being converted.
+                        let clauses = e["clauses"].as_array().into_iter().flatten().filter_map(|c| {
+                            let (a, b) = (c[0].as_u64()? as usize, c[1].as_u64()? as usize);
+                            let clause = crate::Clause::new(a..b);
+                            Some(if c[2].as_bool() == Some(true) { clause.target() } else { clause })
+                        }).collect();
+                        crate::Ime::Preedit(text.to_owned(), at(0).zip(at(1)), clauses)
+                    }
+                    (None, None) => die("an ime event needs a \"commit\", a \"preedit\" (\"\" ends a composition) or a \"select\""),
+                };
+                out.push(Ev { t, kind: Kind::Ime(ime), pos: Pos::Rel(0.0, 0.0) });
+            }
             "scroll" => eased_input::swipe(&mut out, &e, t, pos),
             "resize" => eased_input::resize(&mut out, &e, t),
+            "pointer-motion" => {
+                let dx = e["dx"].as_f64().unwrap_or(0.0) as f32;
+                let dy = e["dy"].as_f64().unwrap_or(0.0) as f32;
+                out.push(Ev { t, kind: Kind::PointerMotion(dx, dy), pos: Pos::Rel(0.0, 0.0) });
+            }
             "fling" => {
                 let v = |k: &str| e[k].as_f64().unwrap_or(0.0) as f32;
                 out.push(Ev { t, kind: Kind::Fling(v("vx"), v("v")), pos });
@@ -203,9 +300,21 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
                 out.push(Ev { t, kind: Kind::PopupMenu(Some(id.into())), pos: Pos::Rel(0.0, 0.0) });
             }
             "menu-cancel" => out.push(Ev { t, kind: Kind::PopupMenu(None), pos: Pos::Rel(0.0, 0.0) }),
-            "file-dialog" => {
-                let path = e["path"].as_str().unwrap_or_else(|| die("file-dialog needs a \"path\" (file-dialog-cancel cancels)"));
-                out.push(Ev { t, kind: Kind::FileDialog(Some(path.into())), pos: Pos::Rel(0.0, 0.0) });
+            "file-dialog" => match (e.get("path"), e.get("paths")) {
+                (Some(_), Some(_)) => die("file-dialog takes either \"path\" or \"paths\", not both"),
+                (Some(p), None) => {
+                    let path = p.as_str().unwrap_or_else(|| die("file-dialog \"path\" must be a string"));
+                    out.push(Ev { t, kind: Kind::FileDialog(Some(path.into())), pos: Pos::Rel(0.0, 0.0) });
+                }
+                (None, Some(ps)) => {
+                    let paths: Vec<std::path::PathBuf> = ps.as_array()
+                        .unwrap_or_else(|| die("file-dialog \"paths\" must be an array of strings"))
+                        .iter()
+                        .map(|p| p.as_str().unwrap_or_else(|| die("file-dialog \"paths\" entries must be strings")).into())
+                        .collect();
+                    out.push(Ev { t, kind: Kind::FileDialogFiles(paths), pos: Pos::Rel(0.0, 0.0) });
+                }
+                (None, None) => die("file-dialog needs a \"path\" or \"paths\" (file-dialog-cancel cancels)"),
             }
             "file-dialog-cancel" => out.push(Ev { t, kind: Kind::FileDialog(None), pos: Pos::Rel(0.0, 0.0) }),
             "mark" => {
@@ -219,7 +328,7 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
     out
 }
 
-/// `{"drag_files": {"paths": […], "at": [x, y]}}` (or `"key": …` for an element's centre) moves a
+/// `{"drag_files": {"paths": […], "at": [x, y]}}` (or `"key": …` for the centre of an element's shown part) moves a
 /// file drag from another app over the window; `{"drag_files": "leave"}` takes it away.
 /// `{"drop_files": {…, "hover": s}}` drags the files there for `s` seconds (default 0), then
 /// drops them. Whether `e` was one.
@@ -243,10 +352,20 @@ pub(crate) fn parse_files(e: &Value, t: f64, out: &mut Vec<Ev>) -> bool {
         (None, Some(key)) => Pos::Key(key.to_owned()),
         _ => die(&format!("{name} needs \"at\": [x, y] or \"key\"")),
     };
+    if let (Pos::Key(key), Some(wait_s)) = (&pos, parse_wait_s(e.get("wait_s").or_else(|| spec.get("wait_s")))) {
+        out.push(Ev { t, kind: Kind::AwaitKey { key: key.clone(), wait_s }, pos: Pos::Rel(0.0, 0.0) });
+    }
     out.push(Ev { t, kind: Kind::Files(FileStep::Hover(paths.clone())), pos: pos.clone() });
     if drop {
         let hover = spec["hover"].as_f64().unwrap_or(0.0).max(0.0);
         out.push(Ev { t: t + hover, kind: Kind::Files(FileStep::Drop(paths)), pos });
     }
     true
+}
+
+fn parse_wait_s(v: Option<&Value>) -> Option<f64> {
+    let v = v.filter(|v| !v.is_null())?;
+    let wait_s = v.as_f64().filter(|w| w.is_finite() && *w >= 0.0)
+        .unwrap_or_else(|| die("wait_s must be a non-negative finite number of seconds"));
+    (wait_s > 0.0).then_some(wait_s)
 }

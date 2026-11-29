@@ -1,11 +1,34 @@
 //! Convert Rune's premultiplied composition to the straight alpha required by
 //! wgpu's straight-alpha surfaces and PNG exports. Metal's CAMetalLayer stays premultiplied.
+/// The pass's shader (`surface_alpha.wgsl`).
+pub(crate) const WGSL: &str = super::uber_wgsl::SURFACE_ALPHA;
+
+/// Render targets of `*Srgb` formats hold sRGB-encoded premultiplied linear colour. PNG uses
+/// straight sRGB colour, so un-premultiply in linear light, not in the encoded byte domain.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn straight_alpha(pixels: &mut [u8]) {
+    for pixel in pixels.chunks_exact_mut(4) {
+        let alpha = f32::from(pixel[3]) / 255.0;
+        if alpha == 0.0 {
+            pixel[..3].fill(0);
+        } else if alpha < 1.0 {
+            for c in &mut pixel[..3] {
+                *c = (crate::color::srgb_encode((crate::color::srgb_decode(f32::from(*c) / 255.0) / alpha).clamp(0.0, 1.0)) * 255.0).round() as u8;
+            }
+        }
+    }
+}
+
 pub(crate) struct AlphaSurface {
     pub view: wgpu::TextureView,
+    // Keeps the backing texture alive for view/bind; resize() reads its extent on non-wasm32.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     texture: wgpu::Texture,
     pipeline: wgpu::RenderPipeline,
+    #[cfg(not(target_arch = "wasm32"))]
     layout: wgpu::BindGroupLayout,
     bind: wgpu::BindGroup,
+    #[cfg(not(target_arch = "wasm32"))]
     format: wgpu::TextureFormat,
 }
 
@@ -13,10 +36,10 @@ pub(crate) struct AlphaSurface {
 mod tests {
     #[test]
     fn gpu_straight_alpha_matches_cpu_reference() {
-        use crate::render::{Gpu, Offscreen, OFFSCREEN_FORMAT};
-        let gpu = Gpu::new(Gpu::instance(), None);
-        let alpha = super::AlphaSurface::new(&gpu.device, OFFSCREEN_FORMAT, (4, 4));
-        let target = Offscreen::new(&gpu.device, 4, 4);
+        use crate::render::{Gpu, OFFSCREEN_FORMAT_LINEAR, Offscreen};
+        let Some(gpu) = Gpu::test_headless() else { return };
+        let alpha = super::AlphaSurface::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR, (4, 4));
+        let target = Offscreen::with_format(&gpu.device, 4, 4, OFFSCREEN_FORMAT_LINEAR);
         for color in [[0.125_f32, 0.25, 0.375, 0.5], [0.0; 4], [0.4, 0.6, 0.1, 1.0]] {
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             {
@@ -46,21 +69,6 @@ mod tests {
 }
 impl AlphaSurface {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, size: (u32, u32)) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("straight alpha"),
-            source: wgpu::ShaderSource::Wgsl(r#"
-@group(0) @binding(0) var source: texture_2d<f32>;
-@vertex fn vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
-    let points = array(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
-    return vec4(points[index], 0.0, 1.0);
-}
-@fragment fn fs(@builtin(position) point: vec4<f32>) -> @location(0) vec4<f32> {
-    let color = textureLoad(source, vec2<i32>(point.xy), 0);
-    if color.a > 0.0 { return vec4(color.rgb / color.a, color.a); }
-    return vec4(0.0);
-}
-"#.into()),
-        });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("alpha source"), entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0, visibility: wgpu::ShaderStages::FRAGMENT,
@@ -71,16 +79,35 @@ impl AlphaSurface {
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("alpha conversion"), bind_group_layouts: &[Some(&layout)], immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let make = |shaders: &super::dxbc::Shaders| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("straight alpha"), layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            vertex: wgpu::VertexState { module: &shaders.vertex, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
             primitive: Default::default(), depth_stencil: None, multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs"), compilation_options: Default::default(),
+            fragment: Some(wgpu::FragmentState { module: &shaders.fragment, entry_point: Some("fs"), compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
             multiview_mask: None, cache: None,
         });
+        // DX12 takes the bytecode regen_dxbc compiled from this WGSL; elsewhere, or when it's stale
+        // or refused, the WGSL compiles here.
+        #[cfg(target_os = "windows")]
+        let precompiled = super::dxbc::surface_alpha(device, WGSL, &make);
+        #[cfg(not(target_os = "windows"))]
+        let precompiled: Option<(super::dxbc::Shaders, wgpu::RenderPipeline)> = None;
+        let pipeline = precompiled.map_or_else(|| {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("straight alpha"), source: wgpu::ShaderSource::Wgsl(WGSL.into()) });
+            make(&super::dxbc::Shaders::one(module))
+        }, |(_, pipeline)| pipeline);
         let (texture, view, bind) = Self::target(device, &layout, format, size);
-        Self { texture, view, bind, pipeline, layout, format }
+        Self {
+            texture,
+            view,
+            bind,
+            pipeline,
+            #[cfg(not(target_arch = "wasm32"))]
+            layout,
+            #[cfg(not(target_arch = "wasm32"))]
+            format,
+        }
     }
     fn target(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, size: (u32, u32))
         -> (wgpu::Texture, wgpu::TextureView, wgpu::BindGroup) {
@@ -98,11 +125,7 @@ impl AlphaSurface {
         });
         (texture, view, bind)
     }
-    /// The premultiplied composition the frame draws into, which a kept frame is copied to.
-    pub fn texture(&self) -> &wgpu::Texture { &self.texture }
-
-    pub fn format(&self) -> wgpu::TextureFormat { self.format }
-
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn resize(&mut self, device: &wgpu::Device, size: (u32, u32)) {
         if (self.texture.width(), self.texture.height()) == (size.0.max(1), size.1.max(1)) { return; }
         (self.texture, self.view, self.bind) = Self::target(device, &self.layout, self.format, size);

@@ -2,7 +2,8 @@
 //! in any MIME type. Adapted from smithay-clipboard 0.7.3 (MIT, Copyright (c) 2018 Lucas Timmins &
 //! Victor Berger), which carries text alone; here an offer is read in the first of the types a
 //! caller prefers, and a copy is offered in every form it holds (text, HTML, PNG, a file list).
-//! The primary selection is left out: Rune has none.
+//! The primary selection is not here: `platform::wayland::primary_selection` owns it.
+#![allow(unsafe_code)]
 
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind, Read, Result, Write};
@@ -63,9 +64,9 @@ fn run(connection: Connection, commands: Channel<Command>, replies: Sender<Reply
         let channel::Event::Msg(command) = event else { return };
         match command {
             Command::Store(forms) => { state.store(forms); }
-            Command::Offered => { let offered = state.offered(); let _ = state.replies.send(Reply::Offered(offered)); }
+            Command::Offered => { let offered = state.offered(); state.replies.send(Reply::Offered(offered)).ok(); }
             Command::Load(preferred) => {
-                if let Err(error) = state.load(&preferred) { let _ = state.replies.send(Reply::Loaded(Err(error))); }
+                if let Err(error) = state.load(&preferred) { state.replies.send(Reply::Loaded(Err(error))).ok(); }
             }
             Command::Exit => state.exit = true,
         }
@@ -145,36 +146,37 @@ impl State {
         set_non_blocking(pipe.as_raw_fd())?;
         let mut buffer = [0; 16384];
         let mut content = Vec::new();
-        let _ = self.loop_handle.insert_source(pipe, move |_, file, state| {
+        let inserted = self.loop_handle.insert_source(pipe, move |_, file, state| {
             // SAFETY: the pipe is this source's alone until it is removed.
             let file = unsafe { file.get_mut() };
             loop {
                 match file.read(&mut buffer) {
                     Ok(0) => {
-                        let _ = state.replies.send(Reply::Loaded(Ok((mime.clone(), std::mem::take(&mut content)))));
+                        state.replies.send(Reply::Loaded(Ok((mime.clone(), std::mem::take(&mut content))))).ok();
                         break PostAction::Remove;
                     }
                     Ok(n) if content.len() + n > super::MAX_READ => {
-                        let _ = state.replies.send(Reply::Loaded(Err(Error::other("clipboard content is too large"))));
+                        state.replies.send(Reply::Loaded(Err(Error::other("clipboard content is too large")))).ok();
                         break PostAction::Remove;
                     }
                     Ok(n) => content.extend_from_slice(&buffer[..n]),
                     Err(error) if error.kind() == ErrorKind::WouldBlock => break PostAction::Continue,
                     Err(error) => {
-                        let _ = state.replies.send(Reply::Loaded(Err(error)));
+                        state.replies.send(Reply::Loaded(Err(error))).ok();
                         break PostAction::Remove;
                     }
                 }
             }
         });
-        Ok(())
+        // Nothing would answer the read otherwise, and its caller waits for one answer.
+        inserted.map(drop).map_err(|_| Error::other("the clipboard's pipe could not be watched"))
     }
 
     fn send_request(&mut self, write_pipe: WritePipe, mime: String) {
         let Some(contents) = self.forms.iter().find(|(offered, _)| *offered == mime).map(|(_, bytes)| bytes.clone()) else { return };
         if set_non_blocking(write_pipe.as_raw_fd()).is_err() { return; }
         let mut written = 0;
-        let _ = self.loop_handle.insert_source(write_pipe, move |_, file, _| {
+        let _inserted = self.loop_handle.insert_source(write_pipe, move |_, file, _| {
             // SAFETY: the pipe is this source's alone until it is removed.
             let file = unsafe { file.get_mut() };
             loop {

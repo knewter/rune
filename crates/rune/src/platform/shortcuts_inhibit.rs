@@ -47,6 +47,7 @@ pub(crate) struct Inhibitor {
 
 impl Inhibitor {
     /// None off Wayland or when the compositor lacks the protocol.
+    #[allow(unsafe_code)]
     pub fn new(window: &Window) -> Option<Inhibitor> {
         let (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(handle)) =
             (window.display_handle().ok()?.as_raw(), window.window_handle().ok()?.as_raw())

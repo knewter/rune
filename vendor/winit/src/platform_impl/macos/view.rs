@@ -31,6 +31,7 @@ use crate::event::{
 };
 use crate::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey};
 use crate::platform::macos::OptionAsAlt;
+use crate::platform_impl::macos_ime::{ImeState, InsertTextAction, MacosIme};
 
 #[derive(Debug)]
 struct CursorState {
@@ -42,23 +43,6 @@ impl Default for CursorState {
     fn default() -> Self {
         Self { visible: true, cursor: default_cursor() }
     }
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Copy, Default)]
-enum ImeState {
-    #[default]
-    /// The IME events are disabled, so only `ReceivedCharacter` is being sent to the user.
-    Disabled,
-
-    /// The ground state of enabled IME input. It means that both Preedit and regular keyboard
-    /// input could be start from it.
-    Ground,
-
-    /// The IME is in preedit.
-    Preedit,
-
-    /// The text was just committed, so the next input from the keyboard must be ignored.
-    Committed,
 }
 
 bitflags::bitflags! {
@@ -119,17 +103,13 @@ pub struct ViewState {
     modifiers: Cell<Modifiers>,
     phys_modifiers: RefCell<HashMap<Key, ModLocationMask>>,
     tracking_rect: Cell<Option<NSTrackingRectTag>>,
-    ime_state: Cell<ImeState>,
+    ime: Cell<MacosIme>,
     input_source: RefCell<String>,
 
     /// True iff the application wants IME events.
     ///
     /// Can be set using `set_ime_allowed`
     ime_allowed: Cell<bool>,
-
-    /// True if the current key event should be forwarded
-    /// to the application, even during IME
-    forward_key_to_app: Cell<bool>,
 
     marked_text: RefCell<Retained<NSMutableAttributedString>>,
     accepts_first_mouse: bool,
@@ -262,6 +242,16 @@ declare_class!(
         #[method(selectedRange)]
         fn selected_range(&self) -> NSRange {
             trace_scope!("selectedRange");
+            // Rune: the app's selection in the text it published, so the input method can
+            // reconvert it.
+            if self.ivars().marked_text.borrow().length() == 0 {
+                if let Some(range) = super::ime_text::TEXT.with_borrow(|t| t.as_ref().map(|(text, sel)| {
+                    let a = super::ime_text::utf16_of(text, sel.start);
+                    NSRange::new(a, super::ime_text::utf16_of(text, sel.end) - a)
+                })) {
+                    return range;
+                }
+            }
             // Documented to return `{NSNotFound, 0}` if there is no selection.
             NSRange::new(NSNotFound as NSUInteger, 0)
         }
@@ -271,16 +261,27 @@ declare_class!(
             &self,
             string: &NSObject,
             selected_range: NSRange,
-            _replacement_range: NSRange,
+            replacement_range: NSRange,
         ) {
-            // TODO: Use _replacement_range, requires changing the event to report surrounding text.
             trace_scope!("setMarkedText:selectedRange:replacementRange:");
+
+            // Rune: a reconversion names the range of the published text the marked text replaces.
+            if replacement_range.location != NSNotFound as NSUInteger {
+                super::ime_text::TEXT.with_borrow(|t| if let Some((text, _)) = t {
+                    let a = super::ime_text::byte_of(text, replacement_range.location);
+                    let b = super::ime_text::byte_of(text, replacement_range.location + replacement_range.length);
+                    super::ime_text::REPLACEMENT.with_borrow_mut(|r| *r = Some(a..b));
+                });
+            }
 
             // SAFETY: This method is guaranteed to get either a `NSString` or a `NSAttributedString`.
             let (marked_text, string) = if string.is_kind_of::<NSAttributedString>() {
                 let string: *const NSObject = string;
                 let string: *const NSAttributedString = string.cast();
                 let string = unsafe { &*string };
+                // Rune: the clauses, by the input method's clause segments and underlines.
+                let clauses = marked_clauses(string);
+                super::ime_text::CLAUSES.with_borrow_mut(|c| *c = Some((string.string().to_string(), clauses)));
                 (
                     NSMutableAttributedString::from_attributed_nsstring(string),
                     string.string(),
@@ -298,17 +299,11 @@ declare_class!(
             // Update marked text.
             *self.ivars().marked_text.borrow_mut() = marked_text;
 
+            let has_marked_text = unsafe { self.hasMarkedText() };
             // Notify IME is active if application still doesn't know it.
-            if self.ivars().ime_state.get() == ImeState::Disabled {
+            if self.with_ime(|ime| ime.set_marked_text(has_marked_text)) {
                 *self.ivars().input_source.borrow_mut() = self.current_input_source();
                 self.queue_event(WindowEvent::Ime(Ime::Enabled));
-            }
-
-            if unsafe { self.hasMarkedText() } {
-                self.ivars().ime_state.set(ImeState::Preedit);
-            } else {
-                // In case the preedit was cleared, set IME into the Ground state.
-                self.ivars().ime_state.set(ImeState::Ground);
             }
 
             let cursor_range = if string.is_empty() {
@@ -343,10 +338,7 @@ declare_class!(
             input_context.discardMarkedText();
 
             self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
-            if self.is_ime_enabled() {
-                // Leave the Preedit self.ivars()
-                self.ivars().ime_state.set(ImeState::Ground);
-            } else {
+            if !self.with_ime(MacosIme::unmark_text) {
                 tracing::warn!("Expected to have IME enabled when receiving unmarkText");
             }
         }
@@ -354,17 +346,30 @@ declare_class!(
         #[method_id(validAttributesForMarkedText)]
         fn valid_attributes_for_marked_text(&self) -> Retained<NSArray<NSAttributedStringKey>> {
             trace_scope!("validAttributesForMarkedText");
-            NSArray::new()
+            // Rune: the underline and clause segments, which carry a composition's clauses.
+            NSArray::from_vec(vec![NSString::from_str("NSUnderline"), NSString::from_str("NSMarkedClauseSegment")])
         }
 
         #[method_id(attributedSubstringForProposedRange:actualRange:)]
         fn attributed_substring_for_proposed_range(
             &self,
-            _range: NSRange,
-            _actual_range: *mut NSRange,
+            range: NSRange,
+            actual_range: *mut NSRange,
         ) -> Option<Retained<NSAttributedString>> {
             trace_scope!("attributedSubstringForProposedRange:actualRange:");
-            None
+            // Rune: the published text, for reconversion and Look Up.
+            super::ime_text::TEXT.with_borrow(|t| {
+                let (text, _) = t.as_ref()?;
+                let a = super::ime_text::byte_of(text, range.location);
+                let b = super::ime_text::byte_of(text, range.location.saturating_add(range.length));
+                if a >= b { return None; }
+                if !actual_range.is_null() {
+                    let ua = super::ime_text::utf16_of(text, a);
+                    // SAFETY: AppKit's out-parameter, checked non-null.
+                    unsafe { *actual_range = NSRange::new(ua, super::ime_text::utf16_of(text, b) - ua) };
+                }
+                Some(NSAttributedString::from_nsstring(&NSString::from_str(&text[a..b])))
+            })
         }
 
         #[method(characterIndexForPoint:)]
@@ -405,35 +410,26 @@ declare_class!(
                 unsafe { &*string }.to_string()
             };
 
-            let is_control = string.chars().next().is_some_and(|c| c.is_control());
-
-            // Commit only if we have marked text.
-            if unsafe { self.hasMarkedText() } && self.is_ime_enabled() && !is_control {
+            // Rune: clear marked text immediately on commit as required by `NSTextInputClient`,
+            // and let `MacosIme` forward a follow-up `insertText:` (e.g. Space ending a Telex word
+            // or punctuation after a Korean syllable) in the same `keyDown:`.
+            let has_marked_text = unsafe { self.hasMarkedText() };
+            if self.with_ime(|ime| ime.insert_text(has_marked_text, &string))
+                == InsertTextAction::CommitMarked
+            {
+                *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
                 self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
                 self.queue_event(WindowEvent::Ime(Ime::Commit(string)));
-                self.ivars().ime_state.set(ImeState::Committed);
             }
         }
 
         // Basically, we're sent this message whenever a keyboard event that doesn't generate a "human
         // readable" character happens, i.e. newlines, tabs, and Ctrl+C.
         #[method(doCommandBySelector:)]
-        fn do_command_by_selector(&self, _command: Sel) {
+        fn do_command_by_selector(&self, command: Sel) {
             trace_scope!("doCommandBySelector:");
-            // We shouldn't forward any character from just committed text, since we'll end up sending
-            // it twice with some IMEs like Korean one. We'll also always send `Enter` in that case,
-            // which is not desired given it was used to confirm IME input.
-            if self.ivars().ime_state.get() == ImeState::Committed {
-                return;
-            }
-
-            self.ivars().forward_key_to_app.set(true);
-
-            if unsafe { self.hasMarkedText() } && self.ivars().ime_state.get() == ImeState::Preedit
-            {
-                // Leave preedit so that we also report the key-up for this key.
-                self.ivars().ime_state.set(ImeState::Ground);
-            }
+            let has_marked_text = unsafe { self.hasMarkedText() };
+            self.with_ime(|ime| ime.do_command_by_selector(has_marked_text, command == sel!(noop:)));
         }
     }
 
@@ -447,14 +443,13 @@ declare_class!(
                 if *prev_input_source != current_input_source && self.is_ime_enabled() {
                     *prev_input_source = current_input_source;
                     drop(prev_input_source);
-                    self.ivars().ime_state.set(ImeState::Disabled);
+                    self.with_ime(MacosIme::disable);
                     self.queue_event(WindowEvent::Ime(Ime::Disabled));
                 }
             }
 
             // Get the characters from the event.
-            let old_ime_state = self.ivars().ime_state.get();
-            self.ivars().forward_key_to_app.set(false);
+            let old_ime_state = self.with_ime(MacosIme::begin_key_down);
             let event = replace_event(event, self.option_as_alt());
 
             // The `interpretKeyEvents` function might call
@@ -468,7 +463,7 @@ declare_class!(
                 unsafe { self.interpretKeyEvents(&events_for_nsview) };
 
                 // If the text was committed we must treat the next keyboard event as IME related.
-                if self.ivars().ime_state.get() == ImeState::Committed {
+                if self.ivars().ime.get().state() == ImeState::Committed {
                     // Remove any marked text, so normal input can continue.
                     *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
                 }
@@ -476,18 +471,7 @@ declare_class!(
 
             self.update_modifiers(&event, false);
 
-            let had_ime_input = match self.ivars().ime_state.get() {
-                ImeState::Committed => {
-                    // Allow normal input after the commit.
-                    self.ivars().ime_state.set(ImeState::Ground);
-                    true
-                }
-                ImeState::Preedit => true,
-                // `key_down` could result in preedit clear, so compare old and current state.
-                _ => old_ime_state != self.ivars().ime_state.get(),
-            };
-
-            if !had_ime_input || self.ivars().forward_key_to_app.get() {
+            if self.with_ime(|ime| ime.finish_key_down(old_ime_state)) {
                 let key_event = create_key_event(&event, true, unsafe { event.isARepeat() });
                 self.queue_event(WindowEvent::KeyboardInput {
                     device_id: DEVICE_ID,
@@ -505,10 +489,7 @@ declare_class!(
             self.update_modifiers(&event, false);
 
             // We want to send keyboard input when we are currently in the ground state.
-            if matches!(
-                self.ivars().ime_state.get(),
-                ImeState::Ground | ImeState::Disabled
-            ) {
+            if self.ivars().ime.get().should_emit_key_up() {
                 self.queue_event(WindowEvent::KeyboardInput {
                     device_id: DEVICE_ID,
                     event: create_key_event(&event, false, false),
@@ -755,6 +736,45 @@ declare_class!(
             });
         }
 
+        #[method(swipeWithEvent:)]
+        fn swipe_with_event(&self, event: &NSEvent) {
+            trace_scope!("swipeWithEvent:");
+
+            // Rune: some mice (such as Logitech MX Master with Logi Options+) and three-finger
+            // page-navigation trackpad swipes report back/forward as `NSEventTypeSwipe` rather
+            // than `otherMouseDown:`/`otherMouseUp:` buttons 3 and 4.
+            const _: () = {
+                assert!(super::swipe::PHASE_NONE == NSEventPhase::None.0 as u64);
+                assert!(super::swipe::PHASE_BEGAN == NSEventPhase::Began.0 as u64);
+                assert!(super::swipe::PHASE_STATIONARY == NSEventPhase::Stationary.0 as u64);
+                assert!(super::swipe::PHASE_CHANGED == NSEventPhase::Changed.0 as u64);
+                assert!(super::swipe::PHASE_ENDED == NSEventPhase::Ended.0 as u64);
+                assert!(super::swipe::PHASE_CANCELLED == NSEventPhase::Cancelled.0 as u64);
+                assert!(super::swipe::PHASE_MAY_BEGIN == NSEventPhase::MayBegin.0 as u64);
+            };
+            let Some(button) = super::swipe::swipe_button(
+                unsafe { event.deltaX() } as f64,
+                unsafe { event.deltaY() } as f64,
+                unsafe { event.phase() }.0 as u64,
+            ) else {
+                return;
+            };
+
+            self.mouse_motion(event);
+            self.update_modifiers(event, false);
+
+            self.queue_event(WindowEvent::MouseInput {
+                device_id: DEVICE_ID,
+                state: ElementState::Pressed,
+                button,
+            });
+            self.queue_event(WindowEvent::MouseInput {
+                device_id: DEVICE_ID,
+                state: ElementState::Released,
+                button,
+            });
+        }
+
         #[method(pressureChangeWithEvent:)]
         fn pressure_change_with_event(&self, event: &NSEvent) {
             trace_scope!("pressureChangeWithEvent:");
@@ -799,10 +819,9 @@ impl WinitView {
             modifiers: Default::default(),
             phys_modifiers: Default::default(),
             tracking_rect: Default::default(),
-            ime_state: Default::default(),
+            ime: Default::default(),
             input_source: Default::default(),
             ime_allowed: Default::default(),
-            forward_key_to_app: Default::default(),
             marked_text: Default::default(),
             accepts_first_mouse,
             _ns_window: WeakId::new(&window.retain()),
@@ -821,7 +840,10 @@ impl WinitView {
             )
         }
 
-        *this.ivars().input_source.borrow_mut() = this.current_input_source();
+        // The input source is not read here: making the view's input context and asking the
+        // keyboard's input source took about 8,500 µs of a first window's creation. It is
+        // compared only while the IME is enabled (`keyDown:`), and `setMarkedText:` reads it
+        // as the IME becomes enabled.
 
         this
     }
@@ -843,8 +865,15 @@ impl WinitView {
         self.window().backingScaleFactor() as f64
     }
 
+    fn with_ime<R>(&self, f: impl FnOnce(&mut MacosIme) -> R) -> R {
+        let mut ime = self.ivars().ime.get();
+        let out = f(&mut ime);
+        self.ivars().ime.set(ime);
+        out
+    }
+
     fn is_ime_enabled(&self) -> bool {
-        !matches!(self.ivars().ime_state.get(), ImeState::Disabled)
+        self.ivars().ime.get().is_enabled()
     }
 
     fn current_input_source(&self) -> String {
@@ -889,8 +918,7 @@ impl WinitView {
         // Clear markedText
         *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
 
-        if self.ivars().ime_state.get() != ImeState::Disabled {
-            self.ivars().ime_state.set(ImeState::Disabled);
+        if self.with_ime(MacosIme::disable) {
             self.queue_event(WindowEvent::Ime(Ime::Disabled));
         }
     }
@@ -1139,4 +1167,33 @@ fn replace_event(event: &NSEvent, option_as_alt: OptionAsAlt) -> Retained<NSEven
     } else {
         event.copy()
     }
+}
+
+/// Rune: a marked text's clauses, byte ranges with whether each is the one being converted: one
+/// per run of `NSMarkedClauseSegment` (or of the underline when an input method sets no
+/// segments), the target the one with a thick underline.
+fn marked_clauses(string: &NSAttributedString) -> Vec<(std::ops::Range<usize>, bool)> {
+    let text = string.string();
+    let utf8 = text.to_string();
+    let len = text.length();
+    let (segment, underline) = (NSString::from_str("NSMarkedClauseSegment"), NSString::from_str("NSUnderline"));
+    let attribute = |key: &NSString, at: NSUInteger, range: &mut NSRange| -> Option<Retained<AnyObject>> {
+        // SAFETY: `at` is inside the string; `range` is a valid out-parameter.
+        unsafe { msg_send_id![string, attribute: key, atIndex: at, effectiveRange: range as *mut NSRange] }
+    };
+    let mut probe = NSRange::new(0, 0);
+    let by = if len > 0 && attribute(&segment, 0, &mut probe).is_some() { &segment } else { &underline };
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < len {
+        let mut run = NSRange::new(0, 0);
+        let _ = attribute(by, at, &mut run);
+        let end = (run.location + run.length).clamp(at + 1, len);
+        let mut ignored = NSRange::new(0, 0);
+        // NSUnderlineStyleThick is 2; an input method marks the clause being converted with it.
+        let style: isize = attribute(&underline, at, &mut ignored).map_or(0, |v| unsafe { objc2::msg_send![&*v, integerValue] });
+        out.push((super::ime_text::byte_of(&utf8, at)..super::ime_text::byte_of(&utf8, end), style & 0xF >= 2));
+        at = end;
+    }
+    out
 }

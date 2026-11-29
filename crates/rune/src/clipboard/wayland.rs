@@ -6,6 +6,7 @@
 //!
 //! Every form Rune pastes and copies goes through Wayland: text, HTML, an image (PNG, or JPEG or
 //! WebP turned into PNG) and files (`text/uri-list`).
+#![allow(unsafe_code)]
 
 use super::*;
 use sctk::reexports::calloop::channel;
@@ -25,6 +26,7 @@ const HTML: &str = "text/html";
 const PNG: &str = "image/png";
 const DECODED_IMAGES: [&str; 2] = ["image/jpeg", "image/webp"];
 const URI_LIST: &str = "text/uri-list";
+const GONE: &str = "the Wayland clipboard thread is gone";
 
 /// The `wl_display` of the event loop, once a window has started on Wayland.
 static DISPLAY: AtomicUsize = AtomicUsize::new(0);
@@ -67,12 +69,12 @@ impl Wayland {
     }
 
     fn offered(&self) -> Vec<String> {
-        let _ = self.commands.send(Command::Offered);
+        self.commands.send(Command::Offered).ok();
         match self.replies.recv() { Ok(Reply::Offered(offered)) => offered, _ => Vec::new() }
     }
 
     fn load(&self, preferred: &[&str]) -> Option<(String, Vec<u8>)> {
-        let _ = self.commands.send(Command::Load(preferred.iter().map(|mime| (*mime).to_owned()).collect()));
+        self.commands.send(Command::Load(preferred.iter().map(|mime| (*mime).to_owned()).collect())).ok();
         match self.replies.recv() { Ok(Reply::Loaded(Ok(loaded))) => Some(loaded), _ => None }
     }
 
@@ -102,8 +104,8 @@ impl Wayland {
 
 impl Drop for Wayland {
     fn drop(&mut self) {
-        let _ = self.commands.send(Command::Exit);
-        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+        self.commands.send(Command::Exit).ok();
+        if let Some(thread) = self.thread.take() { thread.join().ok(); }
     }
 }
 
@@ -161,8 +163,7 @@ impl Backend for Linux {
             Self::Wayland(wayland) => {
                 // A secret is offered as text alone, as arboard's write does.
                 let rich = copy.clear_after.is_none();
-                let _ = wayland.commands.send(Command::Store(forms(&copy.content, rich)));
-                Ok(())
+                wayland.commands.send(Command::Store(forms(&copy.content, rich))).map_err(|_| GONE.to_owned())
             }
         }
     }
@@ -191,10 +192,11 @@ impl Backend for Linux {
         Some(content)
     }
     fn revision(&self) -> Option<u64> { super::native::revision() }
-    fn clear(&mut self) {
+    fn clear(&mut self) -> Result<(), String> {
         match self {
             Self::Arboard(arboard) => Backend::clear(arboard),
-            Self::Wayland(wayland) => { let _ = wayland.commands.send(Command::Store(forms(&ClipboardContent::from(String::new()), false))); }
+            Self::Wayland(wayland) => wayland.commands.send(Command::Store(forms(&ClipboardContent::from(String::new()), false)))
+                .map_err(|_| GONE.to_owned()),
         }
     }
 }

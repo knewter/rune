@@ -2,7 +2,10 @@
 
 use std::fmt::Write;
 
-use taffy::style::{CompactLength, Display, FlexDirection, FlexWrap, Overflow, Position, Style};
+use taffy::style::{
+    CompactLength, Display, FlexDirection, FlexWrap, GridTemplateComponent, Overflow, Position, RepetitionCount, Style,
+    TrackSizingFunction,
+};
 
 use super::escape;
 use crate::color::Color;
@@ -19,14 +22,59 @@ fn px(v: f32) -> String {
     if v == 0.0 { "0".into() } else { format!("{}px", num(v)) }
 }
 
-/// A length, percentage or `auto`; `None` for what CSS can't take as is (calc, fr).
+/// A length, percentage, `auto` or `fit-content`; `None` for what CSS can't take as is (calc, fr).
 fn len(raw: CompactLength) -> Option<String> {
     match raw.tag() {
         CompactLength::LENGTH_TAG => Some(px(raw.value())),
         CompactLength::PERCENT_TAG => Some(format!("{}%", num(raw.value() * 100.0))),
         CompactLength::AUTO_TAG => Some("auto".into()),
+        CompactLength::FIT_CONTENT_KEYWORD_TAG => Some("fit-content".into()),
         _ => None,
     }
+}
+
+fn track_len(raw: CompactLength) -> Option<String> {
+    match raw.tag() {
+        CompactLength::FR_TAG => Some(format!("{}fr", num(raw.value()))),
+        CompactLength::MIN_CONTENT_TAG => Some("min-content".into()),
+        CompactLength::MAX_CONTENT_TAG => Some("max-content".into()),
+        CompactLength::FIT_CONTENT_PX_TAG => Some(format!("fit-content({})", px(raw.value()))),
+        CompactLength::FIT_CONTENT_PERCENT_TAG => Some(format!("fit-content({}%)", num(raw.value() * 100.0))),
+        _ => len(raw),
+    }
+}
+
+fn track(t: TrackSizingFunction) -> Option<String> {
+    let (min, max) = (t.min.into_raw(), t.max.into_raw());
+    if min == max {
+        track_len(min)
+    } else if min.tag() == CompactLength::AUTO_TAG && max.tag() == CompactLength::FR_TAG {
+        track_len(max)
+    } else {
+        Some(format!("minmax({},{})", track_len(min)?, track_len(max)?))
+    }
+}
+
+fn grid_tracks<S: taffy::CheapCloneStr>(list: &[GridTemplateComponent<S>]) -> Option<String> {
+    if list.is_empty() { return None; }
+    let mut parts = Vec::with_capacity(list.len());
+    for c in list {
+        match c {
+            GridTemplateComponent::Single(t) => parts.push(track(*t)?),
+            GridTemplateComponent::Repeat(r) => {
+                let count = match r.count {
+                    RepetitionCount::Count(n) => n.to_string(),
+                    RepetitionCount::AutoFill => "auto-fill".into(),
+                    RepetitionCount::AutoFit => "auto-fit".into(),
+                };
+                let mut tracks = Vec::with_capacity(r.tracks.len());
+                for t in &r.tracks { tracks.push(track(*t)?); }
+                if tracks.is_empty() { return None; }
+                parts.push(format!("repeat({count},{})", tracks.join(" ")));
+            }
+        }
+    }
+    Some(parts.join(" "))
 }
 
 /// A Rust variant name in CSS's spelling: `SpaceBetween` to `space-between`.
@@ -63,6 +111,9 @@ pub(super) fn layout(s: &Style, root: bool) -> Decls {
         Display::Grid => d.push(("display", "grid".into())),
         Display::None => d.push(("display", "none".into())),
         _ => d.push(("display", "block".into())),
+    }
+    if let Some(cols) = grid_tracks(&s.grid_template_columns) {
+        d.push(("grid-template-columns", cols));
     }
     if s.flex_direction != FlexDirection::Row { d.push(("flex-direction", kebab(format!("{:?}", s.flex_direction)))); }
     if s.flex_wrap != FlexWrap::NoWrap { d.push(("flex-wrap", kebab(format!("{:?}", s.flex_wrap)))); }
@@ -138,28 +189,56 @@ pub(super) fn layout(s: &Style, root: bool) -> Decls {
 
 /// Fill, gradients, border, corners, shadows, opacity, blurs and soft clips, for an element
 /// `size` points big.
-pub(super) fn paint(v: &Visual, size: (f32, f32), d: &mut Decls) {
-    // Rune paints the fill, then the vertical gradient, then the radial or angled one: CSS lists
+pub(super) fn paint(v: &Visual, size: (f32, f32), reduced_transparency: bool, d: &mut Decls) {
+    // Rune paints the fill, then gradients, then a wrapped/tiled image on top: CSS lists
     // background layers top first, with the colour last.
     let mut layers: Vec<String> = Vec::new();
+    let mut wrapped_bg = false;
+    if let Some(([rx, ry, rw, rh], wrap)) = v.cold.pixels_wrap
+        && rw > 0.0 && rh > 0.0 && rx.is_finite() && ry.is_finite() && rw.is_finite() && rh.is_finite()
+        && let Some(url) = v.cold.pixels.as_ref().and_then(|p| p.source_url())
+    {
+        let repeat = match wrap {
+            crate::PixelsWrap::Repeat => "repeat",
+            crate::PixelsWrap::Mirror | crate::PixelsWrap::Extend => "no-repeat",
+        };
+        let mut safe_url = String::with_capacity(url.len());
+        for c in url.chars() {
+            match c {
+                '\\' => safe_url.push_str("\\\\"),
+                '"' => safe_url.push_str("\\\""),
+                '\n' | '\r' => {}
+                c => safe_url.push(c),
+            }
+        }
+        layers.push(format!("url(\"{safe_url}\") {} {} / {} {} {repeat}", px(rx), px(ry), px(rw), px(rh)));
+        wrapped_bg = true;
+    }
     if let Some(r) = v.cold.radial.as_deref() { layers.push(gradient(r, size)); }
     if let Some(g) = v.cold.gradient.as_deref() { layers.push(format!("linear-gradient({},{})", color(g[0]), color(g[1]))); }
     if v.fill.a > 0.0 { layers.push(color(v.fill)); }
     if !layers.is_empty() { d.push(("background", layers.join(","))); }
+    if wrapped_bg && v.cold.image_filter == crate::ImageFilter::Nearest {
+        d.push(("image-rendering", "pixelated".into()));
+    }
     if let Some(clip) = v.cold.clip { mask(clip, d); }
-    let r = v.radius;
+    let r = v.radii();
     if r.iter().any(|&c| c > 0.0) {
         let value = if r.iter().all(|&c| c == r[0]) { px(r[0]) } else { r.map(px).join(" ") };
         d.push(("border-radius", value));
     }
     let laid_out_border = d.iter().any(|(p, _)| *p == "border-width");
     let mut shadows: Vec<String> = Vec::new();
-    if v.border_width > 0.0 && v.border.a > 0.0 {
+    if v.border_width() > 0.0 && v.border().a > 0.0 {
         if laid_out_border {
             d.push(("border-style", "solid".into()));
-            d.push(("border-color", color(v.border)));
+            d.push(("border-color", color(v.border())));
+        } else if let Some([t, r, b, l]) = v.cold.border_sides {
+            for (x, y, w) in [(0.0, t, t), (-r, 0.0, r), (0.0, -b, b), (l, 0.0, l)] {
+                if w > 0.0 { shadows.push(format!("inset {} {} 0 0 {}", px(x), px(y), color(v.border()))); }
+            }
         } else {
-            shadows.push(format!("inset 0 0 0 {} {}", px(v.border_width), color(v.border)));
+            shadows.push(format!("inset 0 0 0 {} {}", px(v.border_width()), color(v.border())));
         }
     }
     for s in &v.cold.shadows {
@@ -167,11 +246,12 @@ pub(super) fn paint(v: &Visual, size: (f32, f32), d: &mut Decls) {
         shadows.push(format!("{inset}{} {} {} {} {}", px(s.x), px(s.y), px(s.blur), px(s.spread), color(s.color)));
     }
     if !shadows.is_empty() { d.push(("box-shadow", shadows.join(","))); }
-    if v.opacity < 0.999 { d.push(("opacity", num(v.opacity))); }
+    let opacity = v.opacity * v.layer_opacity;
+    if opacity < 0.999 { d.push(("opacity", num(opacity))); }
     if v.cold.clip.is_some() || v.cold.clip_radius.is_some() {
         if !d.iter().any(|(p, _)| p.starts_with("overflow")) { d.push(("overflow", "hidden".into())); }
     }
-    if v.cold.backdrop_blur > 0.0 { d.push(("backdrop-filter", format!("blur({})", px(v.cold.backdrop_blur)))); }
+    if v.cold.backdrop_blur > 0.0 && !reduced_transparency { d.push(("backdrop-filter", format!("blur({})", px(v.cold.backdrop_blur)))); }
     if v.blur > 0.0 { d.push(("filter", format!("blur({})", px(v.blur)))); }
 }
 
@@ -220,7 +300,10 @@ fn family(f: crate::tok::Family) -> String {
     match f {
         crate::tok::Family::Sans => "var(--rune-sans)".into(),
         crate::tok::Family::Mono | crate::tok::Family::SystemMono => "var(--rune-mono)".into(),
-        crate::tok::Family::Named(name) => format!("\"{}\"", escape(name)),
+        crate::tok::Family::Named(name) => {
+            let clean = crate::runtime::web_a11y::sanitize_font_family(name);
+            if clean.is_empty() { "var(--rune-sans)".into() } else { format!("\"{clean}\"") }
+        }
     }
 }
 
@@ -241,6 +324,12 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
         crate::el::Align::End => d.push(("text-align", "right".into())),
     }
     if spec.justify { d.push(("text-align", "justify".into())); }
+    match spec.cold.align_y {
+        crate::el::Align::Start => {}
+        crate::el::Align::Center => d.push(("align-content", "center".into())),
+        crate::el::Align::End => d.push(("align-content", "end".into())),
+    }
+    if spec.cold.text_indent != 0.0 { d.push(("text-indent", px(spec.cold.text_indent))); }
     if spec.truncate {
         d.push(("white-space", "pre".into()));
         d.push(("overflow", "hidden".into()));
@@ -248,15 +337,21 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
     } else {
         d.push(("white-space", if spec.wrap { "pre-wrap" } else { "pre" }.into()));
         if spec.wrap_anywhere { d.push(("overflow-wrap", "anywhere".into())); }
+        if spec.pretty() { d.push(("text-wrap-style", "pretty".into())); }
     }
 }
 
 /// The text with its spans (weight, size, colour, code backgrounds, underlines) and its links.
 pub(super) fn text_html(spec: &TextSpec) -> String {
     let content = &spec.content;
+    let hrefs: Vec<Option<String>> = spec.cold.links.iter()
+        .map(|l| crate::open_url::check_href(l.href.as_deref().unwrap_or(&l.id)).ok())
+        .collect();
     let mut cuts: Vec<usize> = vec![0, content.len()];
     for s in &spec.spans { cuts.extend([s.start as usize, s.end as usize]); }
-    for l in &spec.links { cuts.extend([l.start as usize, l.end as usize]); }
+    for (k, l) in spec.cold.links.iter().enumerate() {
+        if hrefs[k].is_some() { cuts.extend([l.start as usize, l.end as usize]); }
+    }
     cuts.retain(|&c| c <= content.len() && content.is_char_boundary(c));
     cuts.sort_unstable();
     cuts.dedup();
@@ -264,27 +359,31 @@ pub(super) fn text_html(spec: &TextSpec) -> String {
     let mut open_link: Option<usize> = None;
     for w in cuts.windows(2) {
         let (a, b) = (w[0], w[1]);
-        let link = spec.links.iter().position(|l| (l.start as usize) <= a && b <= l.end as usize);
+        let link = spec.cold.links.iter().enumerate()
+            .find(|&(k, l)| hrefs[k].is_some() && (l.start as usize) <= a && b <= l.end as usize)
+            .map(|(k, _)| k);
         if link != open_link {
             if open_link.is_some() { out.push_str("</a>"); }
-            if let Some(k) = link { let _ = write!(out, "<a href=\"{}\">", escape(&spec.links[k].id)); }
+            if let Some(k) = link && let Some(href) = &hrefs[k] {
+                write!(out, "<a href=\"{}\">", escape(href)).ok();
+            }
             open_link = link;
         }
         let piece = escape(&content[a..b]);
         let mut style = String::new();
         if let Some(s) = spec.spans.iter().rev().find(|s| (s.start as usize) <= a && b <= s.end as usize) {
-            if let Some(w) = s.weight { let _ = write!(style, "font-weight:{};", num(w)); }
+            if let Some(w) = s.weight { write!(style, "font-weight:{};", num(w)).ok(); }
             if s.mono { style.push_str("font-family:var(--rune-mono);"); }
-            if let Some(z) = s.size { let _ = write!(style, "font-size:{};", px(z)); }
-            if let Some(c) = s.color { let _ = write!(style, "color:{};", color(c)); }
-            if let Some(c) = s.bg { let _ = write!(style, "background:{};border-radius:3px;padding:0 {};", color(c), px(s.bg_pad)); }
-            if let Some(c) = s.underline { let _ = write!(style, "text-decoration:underline {};", color(c)); }
+            if let Some(z) = s.size { write!(style, "font-size:{};", px(z)).ok(); }
+            if let Some(c) = s.color { write!(style, "color:{};", color(c)).ok(); }
+            if let Some(c) = s.bg { write!(style, "background:{};border-radius:3px;padding:0 {};", color(c), px(s.bg_pad)).ok(); }
+            if let Some(c) = s.underline { write!(style, "text-decoration:underline {};", color(c)).ok(); }
             if s.italic { style.push_str("font-style:italic;"); }
         }
         if style.is_empty() {
             out.push_str(&piece);
         } else {
-            let _ = write!(out, "<span style=\"{}\">{piece}</span>", style.trim_end_matches(';'));
+            write!(out, "<span style=\"{}\">{piece}</span>", style.trim_end_matches(';')).ok();
         }
     }
     if open_link.is_some() { out.push_str("</a>"); }
@@ -302,21 +401,70 @@ pub(super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
     // Consecutive fills of one colour share a path.
     let mut fill: Option<(Color, String)> = None;
     let flush = |out: &mut String, fill: &mut Option<(Color, String)>| {
-        if let Some((c, d)) = fill.take() { let _ = write!(out, "<path fill=\"{}\" d=\"{d}\"/>", color(c)); }
+        if let Some((c, d)) = fill.take() { write!(out, "<path fill=\"{}\" d=\"{d}\"/>", color(c)).ok(); }
     };
     for op in &shape.ops {
         match op {
             crate::shape::Op::Fill { points: pts, color: c } => {
                 if fill.as_ref().is_some_and(|(fc, _)| fc != c) { flush(&mut out, &mut fill); }
                 let d = &mut fill.get_or_insert_with(|| (*c, String::new())).1;
-                let _ = write!(d, "M{}Z", points(pts).replace(' ', "L"));
+                write!(d, "M{}Z", points(pts).replace(' ', "L")).ok();
+            }
+            crate::shape::Op::FillCompound { .. } | crate::shape::Op::FillArea { .. } => {
+                let (contours, rule, c) = match op {
+                    crate::shape::Op::FillCompound { contours, rule, color } => (contours.as_slice(), *rule, *color),
+                    crate::shape::Op::FillArea { area, color } => (area.contours(), area.rule(), *color),
+                    _ => unreachable!(),
+                };
+                flush(&mut out, &mut fill);
+                let mut d = String::new();
+                for pts in contours {
+                    write!(d, "M{}Z", points(pts).replace(' ', "L")).ok();
+                }
+                if !d.is_empty() {
+                    let attr = if rule == crate::shape::FillRule::EvenOdd {
+                        " fill-rule=\"evenodd\""
+                    } else {
+                        ""
+                    };
+                    write!(out, "<path fill=\"{}\"{attr} d=\"{d}\"/>", color(c)).ok();
+                }
             }
             crate::shape::Op::Stroke { points: pts, closed, width, cap, color: c } => {
                 flush(&mut out, &mut fill);
                 let el = if *closed { "polygon" } else { "polyline" };
                 let cap = if *cap == crate::shape::LineCap::Round { "round" } else { "butt" };
-                let _ = write!(out, "<{el} fill=\"none\" stroke=\"{}\" stroke-width=\"{}\" stroke-linecap=\"{cap}\" stroke-linejoin=\"round\" vector-effect=\"non-scaling-stroke\" points=\"{}\"/>",
-                    color(*c), num(*width), points(pts));
+                write!(out, "<{el} fill=\"none\" stroke=\"{}\" stroke-width=\"{}\" stroke-linecap=\"{cap}\" stroke-linejoin=\"round\" vector-effect=\"non-scaling-stroke\" points=\"{}\"/>",
+                    color(*c), num(*width), points(pts)).ok();
+            }
+            crate::shape::Op::Rect { rect: [rx, ry, rw, rh], radii, color: c } => {
+                flush(&mut out, &mut fill);
+                let [mut tl, mut tr, mut br, mut bl] = radii.map(|r| r.max(0.0));
+                let mut f = 1.0f32;
+                if tl + tr > *rw { f = f.min(*rw / (tl + tr)); }
+                if bl + br > *rw { f = f.min(*rw / (bl + br)); }
+                if tl + bl > *rh { f = f.min(*rh / (tl + bl)); }
+                if tr + br > *rh { f = f.min(*rh / (tr + br)); }
+                [tl, tr, br, bl] = [tl * f, tr * f, br * f, bl * f];
+                if tl == 0.0 && tr == 0.0 && br == 0.0 && bl == 0.0 {
+                    write!(out, "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"{}\"/>",
+                        num(*rx), num(*ry), num(*rw), num(*rh), color(*c)).ok();
+                } else if tl == tr && tr == br && br == bl {
+                    write!(out, "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"{}\" ry=\"{}\" fill=\"{}\"/>",
+                        num(*rx), num(*ry), num(*rw), num(*rh), num(tl), num(tl), color(*c)).ok();
+                } else {
+                    let (x0, y0, x1, y1) = (*rx, *ry, *rx + *rw, *ry + *rh);
+                    write!(
+                        out,
+                        "<path fill=\"{}\" d=\"M{},{} H{} A{},{},0,0,1,{},{} V{} A{},{},0,0,1,{},{} H{} A{},{},0,0,1,{},{} V{} A{},{},0,0,1,{},{} Z\"/>",
+                        color(*c),
+                        num(x0 + tl), num(y0),
+                        num(x1 - tr), num(tr), num(tr), num(x1), num(y0 + tr),
+                        num(y1 - br), num(br), num(br), num(x1 - br), num(y1),
+                        num(x0 + bl), num(bl), num(bl), num(x0), num(y1 - bl),
+                        num(y0 + tl), num(tl), num(tl), num(x0 + tl), num(y0),
+                    ).ok();
+                }
             }
         }
     }

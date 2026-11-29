@@ -30,13 +30,15 @@ fn view(_: &S, _: &mut Cx<S>) -> El {
 
 fn rig() -> Runtime<S> {
     let mut rt = Runtime::new(S::default(), view, (300.0, 500.0), Env::default());
+    // The long press that selects is a phone's; the swipe is every touch's.
+    rt.set_phone_touch(true);
     rt.frame(0.0);
     rt
 }
 
 fn offset(rt: &Runtime<S>, key: &str, horizontal: bool) -> f64 {
-    let id = rt.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
-    let st = &rt.scrolls[&id];
+    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
+    let st = &rt.scroll.scrolls[&id];
     if horizontal { st.x.offset } else { st.offset }
 }
 

@@ -1,0 +1,586 @@
+//! Vector shapes painted inside an element: strokes (polylines) and fills (simple or compound
+//! polygons with holes under a [`FillRule`]), in the element's own points with the origin at its
+//! top-left corner. For waveforms, meters, sparklines and other drawing that changes every frame.
+//!
+//! Shapes render in the uber-quad pass without the glyph atlas: a stroke is one capsule or box
+//! per segment (`KIND_SEGMENT`), a fill is triangulated into triangles (`KIND_TRIANGLE`) whose
+//! true contour-boundary edges are antialiased and whose interior and bridge edges are hard, so
+//! fills have no seams even when translucent. Translucent strokes blend twice where neighbouring
+//! segments overlap at a joint; draw translucent areas as fills. An element's opacity doesn't:
+//! while it is between 0 and 1, a shape of more than one piece paints through a layer that takes
+//! it once.
+
+mod area;
+mod planar;
+mod svg_path;
+mod triangulate;
+
+pub use area::Area;
+#[doc(hidden)]
+pub use svg_path::{SvgPathSink, parse_svg_path};
+#[doc(hidden)]
+pub use triangulate::{triangulate, triangulate_compound};
+
+use crate::color::Color;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LineCap {
+    /// Segments end at their points.
+    Butt,
+    /// Half-discs past each end; also rounds every joint of a polyline.
+    #[default]
+    Round,
+}
+
+/// Determines which regions of a compound or self-intersecting [`Path`] are filled, following the
+/// SVG 2 / CSS `fill-rule` and HTML Canvas `CanvasFillRule` conventions.
+///
+/// ```
+/// use rune_core::Color;
+/// use rune_core::shape::{FillRule, Path, Shape};
+///
+/// let ring = Path::new()
+///     .move_to([0.0, 0.0]).line_to([40.0, 0.0]).line_to([40.0, 40.0]).line_to([0.0, 40.0]).close()
+///     .move_to([10.0, 10.0]).line_to([30.0, 10.0]).line_to([30.0, 30.0]).line_to([10.0, 30.0]).close();
+/// let shape = Shape::new().fill_path_with(&ring, FillRule::EvenOdd, Color::WHITE);
+/// assert!(!shape.is_empty());
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FillRule {
+    /// A point is inside when its signed winding number across all contours is non-zero
+    /// (CSS/SVG `nonzero`, the default).
+    #[default]
+    NonZero,
+    /// A point is inside when a ray from the point crosses an odd number of contour edges
+    /// (CSS/SVG `evenodd`).
+    EvenOdd,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum Op {
+    Stroke {
+        points: Vec<[f32; 2]>,
+        closed: bool,
+        width: f32,
+        cap: LineCap,
+        color: Color,
+    },
+    Fill {
+        points: Vec<[f32; 2]>,
+        color: Color,
+    },
+    FillCompound {
+        contours: Vec<Vec<[f32; 2]>>,
+        rule: FillRule,
+        color: Color,
+    },
+    FillArea {
+        area: Area,
+        color: Color,
+    },
+    Rect {
+        rect: [f32; 4],
+        radii: [f32; 4],
+        color: Color,
+    },
+}
+
+/// A list of strokes and fills, painted in order over the element's fill and under its text.
+///
+/// ```
+/// use rune_core::{Color, shape::Shape};
+/// # struct El;
+/// # impl El { fn size(self, _: f32, _: f32) -> Self { self } }
+/// # fn canvas(_: Shape) -> El { El }
+/// let wave: Vec<[f32; 2]> = (0..64).map(|i| [i as f32 * 4.0, 20.0 + (i as f32 * 0.3).sin() * 16.0]).collect();
+/// let meter = Shape::new()
+///     .fill(vec![[0.0, 40.0], [120.0, 40.0], [120.0, 36.0], [0.0, 36.0]], Color::WHITE)
+///     .stroke(wave, 1.5, Color::WHITE);
+/// let _el = canvas(meter).size(256.0, 40.0);
+/// ```
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shape {
+    #[doc(hidden)]
+    pub ops: Vec<Op>,
+    /// Coordinates span this box and stretch to the element's size (SVG `viewBox` with
+    /// `preserveAspectRatio="none"`); stroke widths stay in points.
+    #[doc(hidden)]
+    pub view_box: Option<[f32; 2]>,
+}
+
+impl Shape {
+    pub fn new() -> Shape {
+        Shape::default()
+    }
+
+    /// An open polyline through `points`, `width` points wide, with round caps and joints.
+    pub fn stroke(self, points: impl Into<Vec<[f32; 2]>>, width: f32, color: Color) -> Shape {
+        self.stroke_with(points, false, width, LineCap::Round, color)
+    }
+
+    /// A polyline; `closed` joins the last point back to the first.
+    pub fn stroke_with(
+        mut self,
+        points: impl Into<Vec<[f32; 2]>>,
+        closed: bool,
+        width: f32,
+        cap: LineCap,
+        color: Color,
+    ) -> Shape {
+        let points = points.into();
+        if points.len() >= 2 && width > 0.0 {
+            self.ops.push(Op::Stroke {
+                points,
+                closed,
+                width,
+                cap,
+                color,
+            });
+        }
+        self
+    }
+
+    /// A straight line from `a` to `b`.
+    pub fn line(self, a: [f32; 2], b: [f32; 2], width: f32, cap: LineCap, color: Color) -> Shape {
+        self.stroke_with(vec![a, b], false, width, cap, color)
+    }
+
+    /// The inside of the simple polygon through `points` (either winding; not self-intersecting).
+    pub fn fill(mut self, points: impl Into<Vec<[f32; 2]>>, color: Color) -> Shape {
+        let points = points.into();
+        if points.len() >= 3 {
+            self.ops.push(Op::Fill { points, color });
+        }
+        self
+    }
+
+    /// Fills the axis-aligned rectangle `[x, y, width, height]` (in the shape's points) as a
+    /// single box primitive with no triangulation. When painted at rest and unscaled with pixel
+    /// snapping enabled, all four edges snap to device pixels in window space the same way a box
+    /// element's fill does, so thin bars and gaps match box fills pixel-for-pixel at any origin
+    /// and scale.
+    pub fn rect(self, rect: [f32; 4], color: Color) -> Shape {
+        self.rounded_rect_corners(rect, [0.0; 4], color)
+    }
+
+    /// Like [`Self::rect`], with a uniform corner radius `radius` in points.
+    pub fn rounded_rect(self, rect: [f32; 4], radius: f32, color: Color) -> Shape {
+        self.rounded_rect_corners(rect, [radius; 4], color)
+    }
+
+    /// Like [`Self::rect`], with per-corner radii `[top_left, top_right, bottom_right, bottom_left]`
+    /// in points.
+    pub fn rounded_rect_corners(mut self, rect: [f32; 4], radii: [f32; 4], color: Color) -> Shape {
+        if rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0 {
+            let radii = radii.map(|r| if r.is_finite() { r.max(0.0) } else { 0.0 });
+            self.ops.push(Op::Rect { rect, radii, color });
+        }
+        self
+    }
+
+    /// Strokes every subpath of `path`, closed ones back to their start.
+    pub fn stroke_path(mut self, path: &Path, width: f32, cap: LineCap, color: Color) -> Shape {
+        for sub in &path.subpaths {
+            self = self.stroke_with(sub.points.clone(), sub.closed, width, cap, color);
+        }
+        self
+    }
+
+    /// Fills `path` under [`FillRule::NonZero`]. Equivalent to
+    /// `self.fill_path_with(path, FillRule::NonZero, color)`: single and disjoint subpaths behave
+    /// as simple fills, opposite-winding nested subpaths cut transparent holes, and overlapping
+    /// subpaths merge without double-blending.
+    pub fn fill_path(self, path: &Path, color: Color) -> Shape {
+        self.fill_path_with(path, FillRule::NonZero, color)
+    }
+
+    /// Fills all subpaths of `path` together as one compound region under `rule`
+    /// ([`FillRule::NonZero`] or [`FillRule::EvenOdd`]). Nested subpaths leave transparent holes
+    /// according to `rule`, and overlapping or self-intersecting contours resolve without
+    /// double-blending translucent fills.
+    ///
+    /// ```
+    /// use rune_core::Color;
+    /// use rune_core::shape::{FillRule, Path, Shape};
+    ///
+    /// let path = Path::new()
+    ///     .move_to([0.0, 0.0]).line_to([100.0, 0.0]).line_to([100.0, 100.0]).line_to([0.0, 100.0]).close()
+    ///     .move_to([25.0, 25.0]).line_to([75.0, 25.0]).line_to([75.0, 75.0]).line_to([25.0, 75.0]).close();
+    /// let shape = Shape::new().fill_path_with(&path, FillRule::EvenOdd, Color::WHITE);
+    /// assert!(!shape.is_empty());
+    /// ```
+    pub fn fill_path_with(mut self, path: &Path, rule: FillRule, color: Color) -> Shape {
+        let contours: Vec<Vec<[f32; 2]>> = path
+            .subpaths
+            .iter()
+            .filter(|sub| sub.points.len() >= 3)
+            .map(|sub| sub.points.clone())
+            .collect();
+        if !contours.is_empty() {
+            self.ops.push(Op::FillCompound { contours, rule, color });
+        }
+        self
+    }
+
+    /// Fills `area`, triangulated when it was made, so drawing it again (a map kept in state,
+    /// panned and zoomed) costs no triangulation. Clones of one [`Area`] share its triangles.
+    ///
+    /// ```
+    /// use rune_core::Color;
+    /// use rune_core::shape::{Area, FillRule, Path, Shape};
+    ///
+    /// let ring = Path::new()
+    ///     .polygon([[0.0, 0.0], [40.0, 0.0], [40.0, 40.0], [0.0, 40.0]])
+    ///     .polygon([[10.0, 10.0], [30.0, 10.0], [30.0, 30.0], [10.0, 30.0]]);
+    /// let area = Area::new(&ring, FillRule::EvenOdd);
+    /// let shape = Shape::new().fill_area(&area, Color::WHITE);
+    /// assert!(!shape.is_empty());
+    /// ```
+    pub fn fill_area(mut self, area: &Area, color: Color) -> Shape {
+        if !area.is_empty() {
+            self.ops.push(Op::FillArea { area: area.clone(), color });
+        }
+        self
+    }
+
+    /// Parses SVG 2 path data `d` with [`Path::from_svg`] and fills it under
+    /// [`FillRule::NonZero`]. Equivalent to `self.fill_svg_with(d, FillRule::NonZero, color)`.
+    ///
+    /// ```
+    /// use rune_core::Color;
+    /// use rune_core::shape::Shape;
+    ///
+    /// let badge = Shape::new().fill_svg("M0 0 H40 V40 H0 Z", Color::WHITE);
+    /// assert!(!badge.is_empty());
+    /// ```
+    pub fn fill_svg(self, d: &str, color: Color) -> Shape {
+        self.fill_svg_with(d, FillRule::NonZero, color)
+    }
+
+    /// Parses SVG 2 path data `d` with [`Path::from_svg`] and fills all subpaths together under
+    /// `rule` ([`FillRule::NonZero`] or [`FillRule::EvenOdd`]).
+    ///
+    /// ```
+    /// use rune_core::Color;
+    /// use rune_core::shape::{FillRule, Shape};
+    ///
+    /// let ring = "M0 0 H40 V40 H0 Z M10 10 H30 V30 H10 Z";
+    /// let shape = Shape::new().fill_svg_with(ring, FillRule::EvenOdd, Color::WHITE);
+    /// assert!(!shape.is_empty());
+    /// ```
+    pub fn fill_svg_with(self, d: &str, rule: FillRule, color: Color) -> Shape {
+        let path = Path::from_svg(d);
+        self.fill_path_with(&path, rule, color)
+    }
+
+    /// Parses SVG 2 path data `d` with [`Path::from_svg`] and strokes every subpath, closed
+    /// ones back to their start.
+    ///
+    /// ```
+    /// use rune_core::Color;
+    /// use rune_core::shape::{LineCap, Shape};
+    ///
+    /// let check = Shape::new().stroke_svg("M4 12 L10 18 L20 6", 2.0, LineCap::Round, Color::WHITE);
+    /// assert!(!check.is_empty());
+    /// ```
+    pub fn stroke_svg(self, d: &str, width: f32, cap: LineCap, color: Color) -> Shape {
+        let path = Path::from_svg(d);
+        self.stroke_path(&path, width, cap, color)
+    }
+
+    /// Treats coordinates as spanning `width` × `height` and stretches them to whatever size the
+    /// element lays out at, so a shape can fill a flexible element (a waveform in a growing row).
+    /// Stroke widths stay in points.
+    pub fn view_box(mut self, width: f32, height: f32) -> Shape {
+        self.view_box = (width > 0.0 && height > 0.0).then_some([width, height]);
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    /// Whether it draws more than one piece, so two can overlap: a stroke of two or more
+    /// segments (they meet at a joint), or more than one stroke or fill. Faded, overlapping
+    /// pieces blend twice where they meet, so a fade paints such a shape through a layer.
+    #[doc(hidden)]
+    pub fn overlaps(&self) -> bool {
+        let pieces = |op: &Op| match op {
+            Op::Stroke { points, closed, .. } => if *closed { points.len() } else { points.len() - 1 },
+            Op::Fill { .. } | Op::FillCompound { .. } | Op::FillArea { .. } | Op::Rect { .. } => 1,
+        };
+        self.ops.iter().map(pieces).sum::<usize>() > 1
+    }
+
+    /// This shape drawn on to `t` (0 to 1), as SVG's `pathLength` trim draws a line: its strokes
+    /// trace in order along their combined length, the one in progress cut where the drawing has
+    /// got to, and each fill fades in over the last [`DRAW_RAMP`] points of line before it (an
+    /// arrowhead lands as its line arrives). With no strokes, the fills fade in together.
+    /// `Transition::draw` animates it.
+    pub fn drawn(&self, t: f32) -> Shape {
+        self.trimmed(0.0, if t.is_nan() { 1.0 } else { t })
+    }
+
+    /// The part of this shape from `start` to `end` (0 to 1) of its strokes' combined length, as
+    /// Core Animation's `strokeStart` and `strokeEnd` trim a path: each stroke keeps the stretch
+    /// of it inside that span, with its own caps at both cut ends, and each fill fades in as `end`
+    /// reaches it, as under [`Self::drawn`]. Nothing of the strokes draws when `end` is at or
+    /// before `start`. `El::live_trim` moves it every frame.
+    pub fn trimmed(&self, start: f32, end: f32) -> Shape {
+        let unit = |v: f32, nan: f32| if v.is_nan() { nan } else { v.clamp(0.0, 1.0) };
+        let (start, t) = (unit(start, 0.0), unit(end, 1.0));
+        if start <= 0.0 && t >= 1.0 {
+            return self.clone();
+        }
+        let len = |points: &[[f32; 2]], closed: bool| {
+            let open: f32 = points.windows(2).map(|w| dist(w[0], w[1])).sum();
+            open + if closed && points.len() > 2 { dist(points[points.len() - 1], points[0]) } else { 0.0 }
+        };
+        let total: f32 = self.ops.iter().map(|op| if let Op::Stroke { points, closed, .. } = op { len(points, *closed) } else { 0.0 }).sum();
+        let (from, at) = (start * total, t * total);
+        let mut done = 0.0;
+        let mut ops = Vec::new();
+        for op in &self.ops {
+            match op {
+                Op::Stroke { points, closed, width, cap, color } => {
+                    let l = len(points, *closed);
+                    let (lo, hi) = (from.max(done), at.min(done + l));
+                    if lo <= done && hi >= done + l {
+                        ops.push(op.clone());
+                    } else if hi > lo {
+                        let mut ring = points.clone();
+                        if *closed {
+                            ring.push(points[0]);
+                        }
+                        let cut = slice(&ring, lo - done, hi - done);
+                        if cut.len() >= 2 {
+                            ops.push(Op::Stroke { points: cut, closed: false, width: *width, cap: *cap, color: *color });
+                        }
+                    }
+                    done += l;
+                }
+                Op::Fill { points, color } => {
+                    let a = fill_fade(total, done, at, t);
+                    if a > 0.0 {
+                        ops.push(Op::Fill { points: points.clone(), color: Color { a: color.a * a, ..*color } });
+                    }
+                }
+                Op::FillCompound { contours, rule, color } => {
+                    let a = fill_fade(total, done, at, t);
+                    if a > 0.0 {
+                        ops.push(Op::FillCompound {
+                            contours: contours.clone(),
+                            rule: *rule,
+                            color: Color { a: color.a * a, ..*color },
+                        });
+                    }
+                }
+                Op::FillArea { area, color } => {
+                    let a = fill_fade(total, done, at, t);
+                    if a > 0.0 {
+                        ops.push(Op::FillArea { area: area.clone(), color: Color { a: color.a * a, ..*color } });
+                    }
+                }
+                Op::Rect { rect, radii, color } => {
+                    let a = fill_fade(total, done, at, t);
+                    if a > 0.0 {
+                        ops.push(Op::Rect {
+                            rect: *rect,
+                            radii: *radii,
+                            color: Color { a: color.a * a, ..*color },
+                        });
+                    }
+                }
+            }
+        }
+        Shape { ops, view_box: self.view_box }
+    }
+}
+
+/// How many points of line a fill fades in over as [`Shape::drawn`] reaches it.
+pub const DRAW_RAMP: f32 = 8.0;
+
+/// The polyline `points` from `from` to `to` along its length (`from` < `to`).
+fn slice(points: &[[f32; 2]], from: f32, to: f32) -> Vec<[f32; 2]> {
+    let lerp = |a: [f32; 2], b: [f32; 2], at: f32, d: f32| {
+        let k = if d > 0.0 { (at / d).clamp(0.0, 1.0) } else { 0.0 };
+        [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k]
+    };
+    let mut out = Vec::new();
+    let mut done = 0.0;
+    for w in points.windows(2) {
+        let d = dist(w[0], w[1]);
+        if out.is_empty() && from < done + d {
+            out.push(lerp(w[0], w[1], from - done, d));
+        }
+        if !out.is_empty() {
+            if to <= done + d {
+                out.push(lerp(w[0], w[1], to - done, d));
+                return out;
+            }
+            out.push(w[1]);
+        }
+        done += d;
+    }
+    out
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Subpath {
+    points: Vec<[f32; 2]>,
+    closed: bool,
+}
+
+/// A path built from lines and Bézier curves, flattened to polylines for [`Shape`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Path {
+    subpaths: Vec<Subpath>,
+}
+
+/// Flattening tolerance, in points: curves stay within this of their true position.
+const TOLERANCE: f32 = 0.1;
+
+impl Path {
+    pub fn new() -> Path {
+        Path::default()
+    }
+
+    /// Parses an SVG 2 path data (`d`) string into a flattened `Path`.
+    ///
+    /// Supports all SVG 2 path commands in absolute and relative forms (`M/m`, `L/l`, `H/h`,
+    /// `V/v`, `C/c`, `S/s`, `Q/q`, `T/t`, `A/a`, `Z/z`), implicit repeated commands,
+    /// scientific-notation numbers, compact flag packing, and elliptical arcs (converted to cubic
+    /// Bézier segments). Follows W3C SVG 2 and Blink/Chromium error handling: parsing stops at the
+    /// first syntax error or non-finite value while preserving every valid segment parsed before it.
+    ///
+    /// ```
+    /// use rune_core::Color;
+    /// use rune_core::shape::{LineCap, Path, Shape};
+    ///
+    /// let path = Path::from_svg("M0 10 C10 0 20 0 30 10 S50 20 60 10");
+    /// let shape = Shape::new().stroke_path(&path, 2.0, LineCap::Round, Color::WHITE);
+    /// assert!(!shape.is_empty());
+    /// ```
+    pub fn from_svg(d: &str) -> Path {
+        svg_path::parse_into_path(d)
+    }
+
+    fn last(&self) -> [f32; 2] {
+        self.subpaths
+            .last()
+            .and_then(|s| s.points.last().copied())
+            .unwrap_or([0.0, 0.0])
+    }
+
+    fn current(&mut self) -> &mut Subpath {
+        if self.subpaths.last().is_none_or(|s| s.closed) {
+            let start = self.last();
+            self.subpaths.push(Subpath {
+                points: vec![start],
+                closed: false,
+            });
+        }
+        self.subpaths.last_mut().expect("pushed above")
+    }
+
+    pub fn move_to(mut self, p: [f32; 2]) -> Path {
+        match self.subpaths.last_mut() {
+            Some(s) if s.points.len() == 1 && !s.closed => s.points[0] = p,
+            _ => self.subpaths.push(Subpath {
+                points: vec![p],
+                closed: false,
+            }),
+        }
+        self
+    }
+
+    pub fn line_to(mut self, p: [f32; 2]) -> Path {
+        self.current().points.push(p);
+        self
+    }
+
+    pub fn quad_to(mut self, c: [f32; 2], p: [f32; 2]) -> Path {
+        let a = self.last();
+        let n = segments(dist(a, c) + dist(c, p));
+        let points = &mut self.current().points;
+        for i in 1..=n {
+            let t = i as f32 / n as f32;
+            let u = 1.0 - t;
+            points.push([
+                u * u * a[0] + 2.0 * u * t * c[0] + t * t * p[0],
+                u * u * a[1] + 2.0 * u * t * c[1] + t * t * p[1],
+            ]);
+        }
+        self
+    }
+
+    pub fn cubic_to(mut self, c1: [f32; 2], c2: [f32; 2], p: [f32; 2]) -> Path {
+        let a = self.last();
+        let n = segments(dist(a, c1) + dist(c1, c2) + dist(c2, p));
+        let points = &mut self.current().points;
+        for i in 1..=n {
+            let t = i as f32 / n as f32;
+            let u = 1.0 - t;
+            let (b0, b1, b2, b3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+            points.push([
+                b0 * a[0] + b1 * c1[0] + b2 * c2[0] + b3 * p[0],
+                b0 * a[1] + b1 * c1[1] + b2 * c2[1] + b3 * p[1],
+            ]);
+        }
+        self
+    }
+
+    /// Adds the closed polygon through `points` as its own subpath, after any before it: an
+    /// outline, then the holes or islands that go with it. Fewer than two points add nothing.
+    ///
+    /// ```
+    /// use rune_core::shape::Path;
+    ///
+    /// let triangle = Path::new().polygon([[0.0, 0.0], [10.0, 0.0], [5.0, 8.0]]);
+    /// assert_eq!(triangle, Path::new().move_to([0.0, 0.0]).line_to([10.0, 0.0]).line_to([5.0, 8.0]).close());
+    /// ```
+    pub fn polygon(mut self, points: impl Into<Vec<[f32; 2]>>) -> Path {
+        let points = points.into();
+        if points.len() < 2 {
+            return self;
+        }
+        // A trailing `move_to` with nothing after it is replaced, as another `move_to` would.
+        if self.subpaths.last().is_some_and(|s| s.points.len() == 1 && !s.closed) {
+            self.subpaths.pop();
+        }
+        self.subpaths.push(Subpath { points, closed: true });
+        self
+    }
+
+    pub fn close(mut self) -> Path {
+        if let Some(s) = self.subpaths.last_mut() {
+            s.closed = true;
+        }
+        self
+    }
+}
+
+fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
+    ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt()
+}
+
+/// Segments for a curve whose control polygon is `length` long.
+fn segments(length: f32) -> usize {
+    ((length / TOLERANCE).sqrt() * 0.5).ceil().clamp(1.0, 256.0) as usize
+}
+
+fn fill_fade(total: f32, done: f32, at: f32, t: f32) -> f32 {
+    if total <= 0.0 {
+        t
+    } else if done <= 0.0 {
+        1.0
+    } else {
+        let ramp = DRAW_RAMP.min(done);
+        ((at - (done - ramp)) / ramp).clamp(0.0, 1.0)
+    }
+}
+
+#[cfg(test)]
+#[path = "shape_tests.rs"]
+mod tests;

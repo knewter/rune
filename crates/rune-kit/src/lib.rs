@@ -13,86 +13,85 @@
 //! and their content as a separate `El` that the view mounts at the root with [`root`], so it
 //! draws above later siblings and escapes clipping ancestors.
 
-mod accordion;
-mod actions;
-mod badge;
+#![forbid(unsafe_code)]
+
 mod budget;
-mod card;
-mod checkbox;
-mod collapsible;
-mod combobox;
-pub mod css;
-mod dialog;
+mod containers;
+mod controls;
 pub mod diff;
 mod feedback;
-mod field;
-pub mod glyphs;
-mod keybind;
-pub mod kit;
-mod list;
+mod grip;
+pub mod image_zoom;
+pub mod line_selection;
+mod list_nav;
 #[cfg(feature = "markdown")]
 pub mod markdown;
-mod menu;
+#[cfg(feature = "math")]
+pub mod math;
 #[cfg(feature = "mermaid")]
 pub mod mermaid;
-mod neutral;
 #[cfg(feature = "markdown")]
 pub mod notes;
-mod overlay;
-mod palette;
-pub mod popover;
-mod popup_list;
-mod radio;
-mod rolling_text;
+mod overlays;
 mod scroll_bar;
-mod segmented;
-mod select;
+pub mod search;
 pub mod sheet;
 pub mod shell;
-mod shortcut_recorder;
-mod switch;
 pub mod syntax;
-mod table;
-mod text_input;
-mod toast;
+mod tokens;
 mod tree;
+pub mod zoom_pan;
 
-pub use accordion::Accordion;
-pub use accordion::AccordionItem;
-pub use actions::Button;
+pub use containers::accordion::Accordion;
+pub use containers::accordion::AccordionItem;
+pub use containers::badge::Badge;
+pub use containers::badge::BadgeVariant;
+pub use containers::badge::Divider;
+pub use containers::card::Card;
+pub use containers::collapsible::Collapsible;
+pub use containers::keybind::Keybind;
+pub use containers::keybind::KeybindVariant;
+pub use containers::list::List;
+pub use containers::list::ListItem;
+pub use containers::rolling_text::RollingText;
+pub use containers::table::Cell;
+pub use containers::table::SortDir;
+pub use containers::table::Table;
+pub use containers::table::TableColumn;
+pub use containers::table::TableState;
+pub use containers::table::TableStyle;
+pub use controls::actions::Button;
 #[allow(deprecated)]
-pub use actions::ButtonSize;
-pub use actions::ButtonVariant;
-pub use actions::IconButton;
-pub use actions::IconButtonVariant;
-pub use badge::Badge;
-pub use badge::BadgeVariant;
-pub use badge::Divider;
-pub use card::Card;
-pub use checkbox::Checkbox;
-pub use collapsible::Collapsible;
-pub use combobox::Combobox;
-pub use combobox::ComboboxOption;
-pub use combobox::ComboboxState;
-pub use dialog::Dialog;
-pub use sheet::Sheet;
+pub use controls::actions::ButtonSize;
+pub use controls::actions::ButtonVariant;
+pub use controls::actions::IconButton;
+pub use controls::actions::IconButtonVariant;
+pub use controls::checkbox::Checkbox;
+pub use controls::color_picker::ColorPicker;
+pub use controls::color_picker::Hsv;
+pub use controls::field::Field;
+pub use controls::number_field::NumberField;
+pub use controls::number_field::NumberFieldState;
+pub use controls::radio::RadioGroup;
+pub use controls::radio::RadioItem;
+pub use controls::radio::RadioSurface;
+pub use controls::segmented::SegmentedControl;
+pub use controls::shortcut_recorder::ShortcutRecorder;
+pub use controls::shortcut_recorder::ShortcutRecorderState;
+pub use controls::shortcut_recorder::shortcut_error_message;
+pub use controls::slider::Slider;
+pub use controls::switch::Switch;
+pub use controls::text_input::TextArea;
+pub use controls::text_input::TextField;
+pub use controls::text_input::TextInput;
 pub use feedback::Loader;
 pub use feedback::Progress;
 pub use feedback::ProgressCircle;
 pub use feedback::Spinner;
-pub use field::Field;
-pub use keybind::Keybind;
-pub use keybind::KeybindVariant;
-pub use kit::Elevation;
-pub use kit::Glyphs;
-pub use kit::Kit;
-pub use kit::Motion;
-pub use kit::Palette;
-pub use kit::Radius;
-pub use kit::StateColors;
-pub use kit::Type;
-pub use list::List;
-pub use list::ListItem;
+pub use image_zoom::ImageZoom;
+pub use image_zoom::Preview;
+pub use image_zoom::Stage;
+pub use image_zoom::StageZoom;
 #[cfg(feature = "markdown")]
 pub use markdown::Case;
 #[cfg(feature = "markdown")]
@@ -100,41 +99,66 @@ pub use markdown::CodeFrame;
 #[cfg(feature = "mermaid")]
 pub use markdown::DiagramFrame;
 #[cfg(feature = "markdown")]
+pub use markdown::DiffFrame;
+#[cfg(feature = "markdown")]
 pub use markdown::Highlight;
+#[cfg(feature = "markdown")]
+pub use markdown::ImageFrame;
 #[cfg(feature = "markdown")]
 pub use markdown::Markdown;
 #[cfg(feature = "markdown")]
 pub use markdown::MarkdownStyle;
-pub use menu::Menu;
-pub use menu::MenuEntry;
-pub use menu::MenuItem;
-pub use menu::context_menu;
+#[cfg(feature = "markdown")]
+pub use markdown::QuoteFrame;
+#[cfg(feature = "markdown")]
+pub use markdown::TableShrink;
 #[cfg(feature = "markdown")]
 pub use notes::Note;
-pub use overlay::HoverCard;
-pub use overlay::Placement;
-pub use overlay::Popover;
-pub use overlay::Tooltip;
-pub use overlay::TooltipAppearance;
-pub use overlay::TooltipStyle;
-pub use overlay::body_text;
-pub use overlay::overlay_text;
-pub use overlay::scrim;
-pub use palette::PaletteFocus;
-pub use palette::PaletteSeed;
-pub use popup_list::PopupItem;
-pub use popup_list::PopupList;
-pub use radio::RadioGroup;
-pub use radio::RadioItem;
-pub use rolling_text::RollingText;
+pub use overlays::combobox::Combobox;
+pub use overlays::combobox::ComboboxEffect;
+pub use overlays::combobox::ComboboxEvent;
+pub use overlays::combobox::ComboboxOption;
+pub use overlays::combobox::ComboboxPhase;
+pub use overlays::combobox::ComboboxState;
+pub use overlays::dialog::Dialog;
+pub use overlays::hover_card::HoverCard;
+pub use overlays::menu::Menu;
+pub use overlays::menu::MenuEntry;
+pub use overlays::menu::MenuItem;
+pub use overlays::menu::context_menu;
+pub use overlays::overlay::Placement;
+pub use overlays::overlay::Popover;
+pub use overlays::overlay::Tooltip;
+pub use overlays::overlay::TooltipAppearance;
+pub use overlays::overlay::TooltipStyle;
+pub use overlays::overlay::body_text;
+pub use overlays::overlay::overlay_text;
+pub use overlays::overlay::scrim;
+pub use overlays::overlay::scrim_tx;
+pub use overlays::popover;
+pub use overlays::popup_list::PopupItem;
+pub use overlays::popup_list::PopupList;
+pub use overlays::select::Select;
+pub use overlays::select::SelectAppearance;
+pub use overlays::toast::Toast;
+pub use overlays::toast::ToastRegion;
+pub use overlays::toast::stack as toast_stack;
+pub use overlays::toast::stack::ToastEffect;
+pub use overlays::toast::stack::ToastEntry;
+pub use overlays::toast::stack::ToastEvent;
+pub use overlays::toast::stack::ToastPage;
+pub use overlays::toast::stack::ToastPlacement;
+pub use overlays::toast::stack::ToastStack;
+pub use overlays::toast::stack::ToastStackState;
+pub use overlays::toast::stack::ToastTimer;
 pub use scroll_bar::ScrollBar;
 pub use scroll_bar::ScrollBarStyle;
 pub use scroll_bar::scroll_bar;
-pub use segmented::SegmentedControl;
-pub use select::Select;
-pub use select::SelectAppearance;
+pub use sheet::Sheet;
 pub use shell::Page;
 pub use shell::PaneState;
+pub use shell::Reorder;
+pub use shell::ReorderLanding;
 pub use shell::Sidebar;
 pub use shell::SidebarHeader;
 pub use shell::SidebarRow;
@@ -143,21 +167,38 @@ pub use shell::SplitView;
 pub use shell::TabStrip;
 pub use shell::Toolbar;
 pub use shell::WindowTitlebar;
-pub use shortcut_recorder::ShortcutRecorder;
-pub use shortcut_recorder::ShortcutRecorderState;
-pub use shortcut_recorder::shortcut_error_message;
-pub use switch::Switch;
-pub use table::Cell;
-pub use table::SortDir;
-pub use table::Table;
-pub use table::TableColumn;
-pub use table::TableState;
-pub use table::TableStyle;
-pub use text_input::TextArea;
-pub use text_input::TextField;
-pub use text_input::TextInput;
-pub use toast::Toast;
-pub use toast::ToastRegion;
+pub use tokens::css;
+pub use tokens::glyphs;
+pub use tokens::kit;
+pub use tokens::kit::Elevation;
+pub use tokens::kit::Glyphs;
+pub use tokens::kit::Kit;
+pub use tokens::kit::Motion;
+pub use tokens::kit::Palette;
+pub use tokens::kit::Radius;
+pub use tokens::kit::StateColors;
+pub use tokens::kit::Type;
+pub use tokens::metrics::ButtonMetrics;
+pub use tokens::metrics::BySize;
+pub use tokens::metrics::CheckboxColors;
+pub use tokens::metrics::DialogMetrics;
+pub use tokens::metrics::FieldMetrics;
+pub use tokens::metrics::IconButtonMetrics;
+pub use tokens::metrics::KeybindMetrics;
+pub use tokens::metrics::MenuMetrics;
+pub use tokens::metrics::Metrics;
+pub use tokens::metrics::PopoverMetrics;
+pub use tokens::metrics::PopupBackdrop;
+pub use tokens::metrics::PopupRowMetrics;
+pub use tokens::metrics::ProgressMetrics;
+pub use tokens::metrics::SegmentedMetrics;
+pub use tokens::metrics::SelectMetrics;
+pub use tokens::metrics::StandardSwitchMetrics;
+pub use tokens::metrics::SwitchLook;
+pub use tokens::metrics::SwitchMetrics;
+pub use tokens::metrics::TextAreaMetrics;
+pub use tokens::palette::PaletteFocus;
+pub use tokens::palette::PaletteSeed;
 pub use tree::FileNode;
 pub use tree::FileTree;
 pub use tree::Tree;
@@ -168,6 +209,8 @@ pub use tree::TreeRow;
 pub use tree::TreeStyle;
 pub use tree::file_icon;
 pub use tree::natural_cmp;
+pub use zoom_pan::Canvas;
+pub use zoom_pan::ZoomPan;
 
 use rune::{Color, El, Shadow, Tx};
 
@@ -253,7 +296,7 @@ pub(crate) fn over(top: Color, bottom: Color) -> Color {
 }
 
 /// Mounts overlays above `base`: `base` fills the window and each overlay follows it in paint
-/// and hit order. Place popover/menu/select/tooltip contents and toast regions here.
+/// and hit order. Place dialog/popover/menu/select/tooltip contents and toast regions here.
 pub fn root(base: El, overlays: impl IntoIterator<Item = El>) -> El {
     let within = base.hover_within_curves();
     let root = rune::el().key("kit-root").w_full().h_full().child(base.w_full().h_full()).children(overlays);

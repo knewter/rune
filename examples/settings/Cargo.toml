@@ -9,8 +9,9 @@ frame-profile = ["rune/frame-profile", "dep:procwatch"]
 hot = ["rune/hot"]
 
 [dependencies]
-procwatch = { path = "../../crates/procwatch", optional = true }
-rune = { path = "../../crates/rune" }
+procwatch = { workspace = true, optional = true }
+rune = { workspace = true, default-features = true, features = ["keys-overlay"] }
+rune-kit = { workspace = true, default-features = false }
 
 [lints]
 workspace = true

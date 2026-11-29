@@ -4,6 +4,9 @@ use super::*;
 
 thread_local! {
     static MIN_HIT: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+    /// Whether anything on this thread ever asked for a grown box (`set_min_hit` or
+    /// `El::min_hit`): until then no pointer event looks for one.
+    static MIN_HIT_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The least side, in points, of the box a press lands in for every element on this thread that
@@ -12,7 +15,14 @@ thread_local! {
 /// Nothing is drawn or laid out differently; see [`El::min_hit`](crate::El::min_hit) for how a
 /// grown box yields to what is under the finger.
 pub fn set_min_hit(side: f32) {
-    MIN_HIT.with(|cell| cell.set(side.max(0.0)));
+    let side = side.max(0.0);
+    if side > 0.0 { note_min_hit_used(); }
+    MIN_HIT.with(|cell| cell.set(side));
+}
+
+/// An element or the thread asked for a grown box: pointer events look for them from now on.
+pub(crate) fn note_min_hit_used() {
+    MIN_HIT_USED.with(|cell| cell.set(true));
 }
 
 /// Edges (x0 y0 x1 y1) grown evenly about their centre until each side is at least `side`
@@ -22,29 +32,209 @@ pub(crate) fn grown(r: [f32; 4], side: f32) -> [f32; 4] {
     [r[0] - dx, r[1] - dy, r[2] + dx, r[3] + dy]
 }
 
-impl<S: 'static> Runtime<S> {
+/// Per-frame hit-test lists built during paint in paint order and queried by pointer, wheel and
+/// overlay hit testing. Kept together under `#[repr(C)]` because the per-node paint walk and
+/// `keep_swap` read and swap all five lists together.
+#[repr(C)]
+pub(in crate::runtime) struct HitState {
+    pub(in crate::runtime) hits: Vec<(NodeId, [f32; 4])>,
+    /// What a wheel chains up from, in paint order: what takes input, every scroll view and every
+    /// painted surface (`Runtime::chain_start`).
+    pub(in crate::runtime) wheel_hits: Vec<(NodeId, [f32; 4])>,
+    pub(in crate::runtime) overlay_hits: Vec<[f32; 4]>,
+    /// This frame's help elements: (node, visible rect in points, `hits.len()` before it, the
+    /// link of its text when the help is that link's).
+    pub(in crate::runtime) help_hits: Vec<(NodeId, [f32; 4], usize, Option<usize>)>,
+    /// The first help element this frame that `El::help_open` holds open, noted as its hit is
+    /// pushed, so the tooltip finds it without walking `help_hits`.
+    pub(in crate::runtime) help_held: Option<NodeId>,
+    /// This frame's drop targets: (node, visible rect in points, `hits.len()` before it). Kept
+    /// apart from `hits`, so a drop zone doesn't cover the context menus and help under it.
+    pub(in crate::runtime) drop_hits: Vec<(NodeId, [f32; 4], usize)>,
+    /// The grown boxes of this frame's controls drawn under their `El::min_hit`, in paint order:
+    /// found from `hits` the first time a pointer event asks after a paint
+    /// (`RuntimeCore::grown_hits`), so paint itself, and the subtrees it keeps or shifts from the
+    /// last frame, register nothing more.
+    grown: std::cell::OnceCell<Vec<(NodeId, [f32; 4])>>,
+}
+
+impl HitState {
+    // Single-caller constructor for `RuntimeCore::new`; inlined so it stays in its caller's
+    // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
+    #[inline]
+    pub(in crate::runtime) fn new() -> Self {
+        Self {
+            hits: Vec::new(),
+            wheel_hits: Vec::new(),
+            help_hits: Vec::new(),
+            help_held: None,
+            drop_hits: Vec::new(),
+            overlay_hits: Vec::new(),
+            grown: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// Paint is rebuilding `hits`: the grown boxes found from the last ones go.
+    #[inline]
+    pub(in crate::runtime) fn clear_grown(&mut self) { self.grown.take(); }
+
+    #[inline]
+    pub(in crate::runtime) fn overlay_hits(&self) -> &[[f32; 4]] { &self.overlay_hits }
+
+    #[inline]
+    pub(in crate::runtime) fn hits(&self) -> &[(NodeId, [f32; 4])] { &self.hits }
+
+    #[inline]
+    pub(in crate::runtime) fn drop_hits(&self) -> &[(NodeId, [f32; 4], usize)] { &self.drop_hits }
+
+    #[inline]
+    pub(in crate::runtime) fn hits_len(&self) -> usize { self.hits.len() }
+
+    #[inline]
+    pub(in crate::runtime) fn hits_since(&self, seq: usize) -> &[(NodeId, [f32; 4])] {
+        &self.hits[seq.min(self.hits.len())..]
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn help_hits(&self) -> &[(NodeId, [f32; 4], usize, Option<usize>)] { &self.help_hits }
+
+    #[inline]
+    pub(in crate::runtime) fn has_help_hits(&self) -> bool { !self.help_hits.is_empty() }
+
+    #[inline]
+    pub(in crate::runtime) fn clear_help_hits(&mut self) { self.help_hits.clear(); self.help_held = None; }
+
+    #[inline]
+    pub(in crate::runtime) fn clear_drop_hits(&mut self) { self.drop_hits.clear(); }
+
+    #[inline]
+    pub(in crate::runtime) fn push_hit(&mut self, id: NodeId, rect: [f32; 4]) {
+        self.hits.push((id, rect));
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn push_wheel_hit(&mut self, id: NodeId, rect: [f32; 4]) {
+        if rect[2] > rect[0] && rect[3] > rect[1] {
+            self.wheel_hits.push((id, rect));
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn push_overlay_hit(&mut self, rect: [f32; 4]) {
+        self.overlay_hits.push(rect);
+    }
+
+    /// During `build`: node `id` (or its `link`) has help and draws visible over `rect`
+    /// (points, x0 y0 x1 y1), after the first `seq` hits.
+    #[inline]
+    pub(in crate::runtime) fn push_help_hit(&mut self, id: NodeId, rect: [f32; 4], seq: usize, link: Option<usize>) {
+        if rect[2] > rect[0] && rect[3] > rect[1] {
+            self.help_hits.push((id, rect, seq, link));
+        }
+    }
+
+    /// During `build`: drop target `id` draws visible over `rect`, after the first `seq` hits.
+    #[inline]
+    pub(in crate::runtime) fn push_drop_hit(&mut self, id: NodeId, rect: [f32; 4], seq: usize) {
+        if rect[2] > rect[0] && rect[3] > rect[1] {
+            self.drop_hits.push((id, rect, seq));
+        }
+    }
+
+    /// Topmost hit whose rect passes `contains`.
+    #[inline]
+    pub(in crate::runtime) fn top_hit(&self, mut contains: impl FnMut(NodeId, [f32; 4]) -> bool) -> Option<NodeId> {
+        self.hits.iter().rev().find(|&&(id, r)| contains(id, r)).map(|&(id, _)| id)
+    }
+
+    /// Index and node of the topmost hit whose rect passes `contains`.
+    #[inline]
+    pub(in crate::runtime) fn top_hit_index(&self, mut contains: impl FnMut(NodeId, [f32; 4]) -> bool) -> Option<(usize, NodeId)> {
+        self.hits.iter().enumerate().rev().find(|&(_, &(id, r))| contains(id, r)).map(|(k, &(id, _))| (k, id))
+    }
+
+    /// Walks hits top-to-bottom and returns the first match from `f`.
+    #[inline]
+    pub(in crate::runtime) fn find_hit<T>(&self, mut f: impl FnMut(NodeId, [f32; 4]) -> Option<T>) -> Option<T> {
+        self.hits.iter().rev().find_map(|&(id, r)| f(id, r))
+    }
+
+    /// Walks drop targets top-to-bottom and returns the first match from `f`.
+    #[inline]
+    pub(in crate::runtime) fn find_drop_hit<T>(&self, mut f: impl FnMut(NodeId, [f32; 4]) -> Option<T>) -> Option<T> {
+        self.drop_hits.iter().rev().find_map(|&(id, r, _)| f(id, r))
+    }
+
+    /// Walks wheel hits top-to-bottom and returns the first match from `f`.
+    #[inline]
+    pub(in crate::runtime) fn find_wheel_hit<T>(&self, mut f: impl FnMut(NodeId, [f32; 4]) -> Option<T>) -> Option<T> {
+        self.wheel_hits.iter().rev().find_map(|&(id, r)| f(id, r))
+    }
+
+    /// Topmost help entry whose rect passes `contains`.
+    #[inline]
+    pub(in crate::runtime) fn top_help(&self, mut contains: impl FnMut(NodeId, [f32; 4]) -> bool) -> Option<(NodeId, usize, Option<usize>)> {
+        self.help_hits.iter().rev().find(|&&(id, r, _, _)| contains(id, r)).map(|&(id, _, seq, link)| (id, seq, link))
+    }
+
+    /// Topmost resolved hit or drop zone at the point: whichever painted later wins.
+    #[inline]
+    pub(in crate::runtime) fn top_drop_or_hit(
+        &self,
+        mut contains: impl FnMut(NodeId, [f32; 4]) -> bool,
+        mut resolve: impl FnMut(NodeId) -> Option<usize>,
+    ) -> Option<usize> {
+        let hit = self.hits.iter().enumerate().rev()
+            .find_map(|(k, &(id, r))| contains(id, r).then(|| resolve(id)).flatten().map(|i| (k, i)));
+        let zone = self.drop_hits.iter().rev()
+            .find_map(|&(id, r, seq)| contains(id, r).then(|| resolve(id)).flatten().map(|i| (seq, i)));
+        match (hit, zone) {
+            (Some((k, h)), Some((seq, z))) => Some(if k >= seq { h } else { z }),
+            (h, z) => h.or(z).map(|(_, i)| i),
+        }
+    }
+
+    /// Whether `id` has any hit rects this frame, and if so whether any passes `contains`.
+    #[inline]
+    pub(in crate::runtime) fn has_node_hit(&self, id: NodeId, mut contains: impl FnMut(NodeId, [f32; 4]) -> bool) -> Option<bool> {
+        let mut hits = self.hits.iter().filter(|(hit, _)| *hit == id).peekable();
+        hits.peek()?;
+        Some(hits.any(|&(id, r)| contains(id, r)))
+    }
+}
+
+impl RuntimeCore {
     /// Node `i`'s edges as drawn this frame (points, x0 y0 x1 y1), or its layout box before
     /// it draws.
-    pub(super) fn drawn_edges(&self, i: usize) -> [f32; 4] {
-        self.drawn.get(i).map_or(self.nodes[i].target, |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]])
+    pub(in crate::runtime) fn drawn_edges(&self, i: usize) -> [f32; 4] {
+        self.paint.drawn.get(i).map_or(self.tree.nodes[i].target, |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]])
     }
 
     /// Window point (x, y) as node `i`'s handlers see it.
-    pub(super) fn pointer_event(&self, i: usize, x: f32, y: f32) -> PointerEvent {
+    pub(crate) fn pointer_event(&self, i: usize, x: f32, y: f32) -> PointerEvent {
+        let r = self.tree.nodes[i].target;
         let [lx, ly] = self.to_local(i, x, y);
-        PointerEvent { x: lx, y: ly, window_x: x, window_y: y }
+        PointerEvent {
+            x: lx,
+            y: ly,
+            w: (r[2] - r[0]).max(0.0),
+            h: (r[3] - r[1]).max(0.0),
+            window_x: x,
+            window_y: y,
+            pressing: self.pointer.any_button_down(),
+        }
     }
 
     /// Window point (x, y) in node `i`'s own layout points: from its top-left as drawn, divided
     /// by the scale it draws at, so it follows scrolling, `live_offset`, `live_scale`,
     /// `El::scale` and `El::rotate`. From its layout box before it draws.
     pub(crate) fn to_local(&self, i: usize, x: f32, y: f32) -> [f32; 2] {
-        let Some(d) = self.drawn.get(i) else {
-            let t = self.nodes[i].target;
+        let Some(d) = self.paint.drawn.get(i) else {
+            let t = self.tree.nodes[i].target;
             return [x - t[0], y - t[1]];
         };
-        let k = self.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
-        if self.turn_scratch.is_empty() {
+        let k = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
+        if self.paint.turn_scratch.is_empty() {
             return [(x - d[0]) / k, (y - d[1]) / k];
         }
         let (b, ux, uy) = self.unturned_box_and_point(i, x, y);
@@ -52,15 +242,15 @@ impl<S: 'static> Runtime<S> {
     }
 
     /// The turn node `i` draws inside (`Inh::turn` is 1-based, 0 for none).
-    pub(super) fn turn_of(&self, i: usize) -> Option<Turn> {
-        self.inh_scratch.get(i).and_then(|h| h.turn.checked_sub(1)).and_then(|k| self.turn_scratch.get(k as usize)).copied()
+    pub(in crate::runtime) fn turn_of(&self, i: usize) -> Option<Turn> {
+        self.paint.inh_scratch.get(i).and_then(|h| h.turn.checked_sub(1)).and_then(|k| self.paint.turn_scratch.get(k as usize)).copied()
     }
 
     /// Node `i`'s unturned border box (points, x0 y0 x1 y1) and window point (x, y) unturned into
     /// that layer's points.
-    pub(super) fn unturned_box_and_point(&self, i: usize, x: f32, y: f32) -> ([f32; 4], f32, f32) {
+    pub(in crate::runtime) fn unturned_box_and_point(&self, i: usize, x: f32, y: f32) -> ([f32; 4], f32, f32) {
         if let Some(t) = self.turn_of(i)
-            && let Some(&(b, _)) = self.unturned_drawn.get(i)
+            && let Some(&(b, _)) = self.paint.unturned_drawn.get(i)
         {
             let s = self.env.scale;
             let [ux, uy] = t.unturn([x * s, y * s]).map(|v| v / s);
@@ -70,8 +260,8 @@ impl<S: 'static> Runtime<S> {
     }
 
     #[inline]
-    pub(super) fn hit_contains(&self, id: NodeId, r: [f32; 4], x: f32, y: f32) -> bool {
-        if self.turn_scratch.is_empty() {
+    pub(in crate::runtime) fn hit_contains(&self, id: NodeId, r: [f32; 4], x: f32, y: f32) -> bool {
+        if self.paint.turn_scratch.is_empty() {
             return contains(r, x, y);
         }
         self.hit_contains_turned(id, r, x, y)
@@ -80,7 +270,7 @@ impl<S: 'static> Runtime<S> {
     #[cold]
     #[inline(never)]
     fn hit_contains_turned(&self, id: NodeId, r: [f32; 4], x: f32, y: f32) -> bool {
-        let Some(&i) = self.node_index.get(&id) else { return contains(r, x, y) };
+        let Some(&i) = self.tree.node_index.get(&id) else { return contains(r, x, y) };
         let Some(t) = self.turn_of(i) else {
             return contains(r, x, y);
         };
@@ -92,11 +282,11 @@ impl<S: 'static> Runtime<S> {
         contains(r, ux, uy)
     }
 
-    pub(super) fn hit_screen_rect(&self, id: NodeId, r: [f32; 4]) -> [f32; 4] {
-        if self.turn_scratch.is_empty() {
+    pub(in crate::runtime) fn hit_screen_rect(&self, id: NodeId, r: [f32; 4]) -> [f32; 4] {
+        if self.paint.turn_scratch.is_empty() {
             return r;
         }
-        let Some(&i) = self.node_index.get(&id) else { return r };
+        let Some(&i) = self.tree.node_index.get(&id) else { return r };
         let Some(t) = self.turn_of(i) else {
             return r;
         };
@@ -106,19 +296,19 @@ impl<S: 'static> Runtime<S> {
         intersect(b, c)
     }
 
-    pub(super) fn node_contains(&self, i: usize, x: f32, y: f32) -> bool {
-        if !self.turn_scratch.is_empty()
-            && let Some(turn_k) = self.inh_scratch.get(i).map(|h| h.turn).filter(|&k| k != 0)
-            && let Some(&t) = self.turn_scratch.get(turn_k as usize - 1)
-            && let Some(&(b, _)) = self.unturned_drawn.get(i)
+    pub(in crate::runtime) fn node_contains(&self, i: usize, x: f32, y: f32) -> bool {
+        if !self.paint.turn_scratch.is_empty()
+            && let Some(turn_k) = self.paint.inh_scratch.get(i).map(|h| h.turn).filter(|&k| k != 0)
+            && let Some(&t) = self.paint.turn_scratch.get(turn_k as usize - 1)
+            && let Some(&(b, _)) = self.paint.unturned_drawn.get(i)
         {
             let s = self.env.scale;
             if !contains(t.outer_clip.map(|v| v / s), x, y) {
                 return false;
             }
-            let lc = self.nodes[i].parent
-                .filter(|&p| self.inh_scratch.get(p).is_some_and(|h| h.turn == turn_k))
-                .and_then(|p| self.unturned_drawn.get(p))
+            let lc = self.tree.nodes[i].parent
+                .filter(|&p| self.paint.inh_scratch.get(p).is_some_and(|h| h.turn == turn_k))
+                .and_then(|p| self.paint.unturned_drawn.get(p))
                 .map_or(NO_CLIP, |u| u.1)
                 .map(|v| v / s);
             let shown = intersect(b, lc);
@@ -126,135 +316,299 @@ impl<S: 'static> Runtime<S> {
             return contains(shown, ux, uy);
         }
         let r = self.drawn_edges(i);
-        let c = self.nodes[i].parent.and_then(|p| self.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / self.env.scale);
+        let c = self.tree.nodes[i].parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / self.env.scale);
         let shown = intersect(r, c);
         contains(shown, x, y)
     }
 
-    pub(super) fn screen_clip_of_parent(&self, parent: Option<usize>) -> [f32; 4] {
-        screen_clip_of(parent, &self.inh_scratch, &self.turn_scratch)
+    pub(in crate::runtime) fn screen_clip_of_parent(&self, parent: Option<usize>) -> [f32; 4] {
+        screen_clip_of(parent, &self.paint.inh_scratch, &self.paint.turn_scratch)
     }
 
     /// Unmounted in this commit (an instant removal), though still listed until the next.
-    pub(super) fn subtree_unmounted(&self, mut i: usize) -> bool {
+    pub(in crate::runtime) fn subtree_unmounted(&self, mut i: usize) -> bool {
         loop {
-            if !self.scene.contains(self.nodes[i].id) { return true; }
-            let Some(parent) = self.nodes[i].parent else { return false };
+            if !self.scene.contains(self.tree.nodes[i].id) { return true; }
+            let Some(parent) = self.tree.nodes[i].parent else { return false };
             i = parent;
         }
     }
 
-    pub(super) fn is_exiting(&self, id: NodeId) -> bool {
+    pub(crate) fn is_exiting(&self, id: NodeId) -> bool {
         matches!(self.scene.phase(id), Some(PresencePhase::Exiting { .. }))
     }
 
     /// The single reachable editor in a textbox. Only resolve descendants on presses;
     /// hover hit testing and cursor updates use the container's role directly.
-    pub(super) fn textbox_input(&self, i: usize) -> Option<usize> {
-        if self.nodes[i].input.is_some() { return self.can_focus(i).then_some(i); }
-        if self.nodes[i].role != "textbox" { return None; }
-        let mut inputs = (0..self.nodes.len()).filter(|&j| {
-            self.nodes[j].input.is_some()
+    pub(in crate::runtime) fn textbox_input(&self, i: usize) -> Option<usize> {
+        if self.tree.nodes[i].input.is_some() { return self.can_focus(i).then_some(i); }
+        if self.tree.nodes[i].role != "textbox" { return None; }
+        let mut inputs = (0..self.tree.nodes.len()).filter(|&j| {
+            self.tree.nodes[j].input.is_some()
                 && self.can_focus(j)
-                && std::iter::successors(self.nodes[j].parent, |&p| self.nodes[p].parent).any(|p| p == i)
+                && std::iter::successors(self.tree.nodes[j].parent, |&p| self.tree.nodes[p].parent).any(|p| p == i)
         });
         let first = inputs.next()?;
         inputs.next().is_none().then_some(first)
     }
 
+    /// The topmost live, allowed element in `hits` under (x, y), in paint order.
+    pub(in crate::runtime) fn top_hit(&self, x: f32, y: f32) -> Option<usize> {
+        self.hit.find_hit(|id, r| {
+            if !self.hit_contains(id, r, x, y) { return None; }
+            let i = *self.tree.node_index.get(&id)?;
+            (!self.subtree_exiting(i) && self.allowed(i)).then_some(i)
+        })
+    }
+
+    /// [`Self::top_hit`] for hover: a layer that hover passes through (`El::hover_passes_below`)
+    /// doesn't count, so what lies under it hovers as with no layer there.
+    pub(in crate::runtime) fn top_hover_hit(&self, x: f32, y: f32) -> Option<usize> {
+        self.hit.find_hit(|id, r| {
+            if !self.hit_contains(id, r, x, y) { return None; }
+            let i = *self.tree.node_index.get(&id)?;
+            (!self.subtree_exiting(i) && self.allowed(i) && !self.tree.nodes[i].focus.hover_below).then_some(i)
+        })
+    }
+
+    /// Whether `(x, y)` lies inside active modal `i` or its live modal scope: either a live,
+    /// allowed hit target contains `(x, y)`, or `(x, y)` falls inside the geometry of a live,
+    /// authored-visible modal member (covering frame 0 of a default opacity entrance fade when
+    /// `register_node_hits` has not yet registered the modal's hits).
+    pub(in crate::runtime) fn point_in_modal(&self, i: usize, x: f32, y: f32) -> bool {
+        if self.top_hit(x, y).is_some_and(|t| self.allowed(t)) {
+            return true;
+        }
+        (0..self.tree.nodes.len()).any(|j| {
+            self.allowed(j)
+                && !self.subtree_exiting(j)
+                && (j == i || self.tree.nodes[j].above.is_some()
+                    || self.tree.nodes[j].handlers.get().is_some_and(crate::el::Handlers::takes_hit)
+                    || self.tree.nodes[j].focus.get().is_some_and(|f| f.enabled))
+                && self.authored_opaque(j)
+                && self.node_contains(j, x, y)
+        })
+    }
+
+    /// Whether node `j` and every ancestor have authored `El::opacity` above the hit threshold
+    /// (independent of presence entrance fades).
+    fn authored_opaque(&self, mut j: usize) -> bool {
+        loop {
+            if self.tree.nodes[j].vis.opacity <= 0.001 { return false; }
+            let Some(p) = self.tree.nodes[j].parent else { return true };
+            j = p;
+        }
+    }
+
+    /// Whether node `i` is `target` or an ancestor of it.
+    pub(in crate::runtime) fn node_holds(&self, i: usize, target: usize) -> bool {
+        std::iter::successors(Some(target), |&p| self.tree.nodes[p].parent).any(|p| p == i)
+    }
+
+    /// Whether node `i` is a live, allowed primary input target (selectable text included).
+    fn is_primary_target(&self, i: usize) -> bool {
+        let n = &self.tree.nodes[i];
+        // A secondary-only child must not obscure primary input or background blur.
+        !self.subtree_exiting(i) && self.allowed(i) && (n.has_primary_handler() || n.input.is_some() || n.role == "textbox"
+            || (n.role == "button" && n.vis_flags.hit()) || n.window_drag != crate::el::WindowDrag::None || n.focus.enabled || n.handlers.modal.is_some()
+            || self.is_selectable(i)
+            || (n.text.as_ref().is_some_and(|t| !t.cold.links.is_empty()) && !self.node_disabled(i)))
+    }
+
     /// The least side of the box node `i` is reached in: its own `El::min_hit`, else the thread's
     /// ([`set_min_hit`]) where it takes a press or is a text field.
     pub(crate) fn min_hit_of(&self, i: usize) -> f32 {
-        let n = &self.nodes[i];
-        if n.min_hit > 0.0 { return n.min_hit; }
+        let n = &self.tree.nodes[i];
+        let own = n.cold.get().map_or(0.0, |c| c.min_hit);
+        if own > 0.0 { return own; }
         let side = MIN_HIT.with(std::cell::Cell::get);
         if side > 0.0 && (n.handlers.get().is_some_and(|h| h.on_press.is_some()) || n.input.is_some() || n.role == "textbox") { side } else { 0.0 }
     }
 
+    /// This frame's grown boxes (`El::min_hit`), in paint order: for each element with a hit
+    /// drawn under its least reach, its drawn box grown about its centre inside the clips around
+    /// it. Empty, and looking at nothing, until something on the thread asks for a grown box.
+    pub(in crate::runtime) fn grown_hits(&self) -> &[(NodeId, [f32; 4])] {
+        if !MIN_HIT_USED.with(std::cell::Cell::get) { return &[]; }
+        self.hit.grown.get_or_init(|| {
+            let s = self.env.scale;
+            let mut out: Vec<(NodeId, [f32; 4])> = Vec::new();
+            for &(id, _) in self.hit.hits() {
+                // A text with links has a hit for each: one grown box for the element.
+                if out.last().is_some_and(|&(last, _)| last == id) { continue; }
+                let Some(&i) = self.tree.node_index.get(&id) else { continue };
+                let side = self.min_hit_of(i);
+                if side <= 0.0 { continue; }
+                // Its box and the clip around it, in the points its hits are in: a turned layer's
+                // own (`hit_contains` unturns the point), the window's otherwise.
+                let parent = self.tree.nodes[i].parent;
+                let turned = self.turn_of(i).and_then(|_| self.paint.unturned_drawn.get(i));
+                let (r, clip) = match turned {
+                    Some(&(b, _)) => {
+                        let turn = self.paint.inh_scratch.get(i).map(|h| h.turn);
+                        let clip = parent
+                            .filter(|&p| self.paint.inh_scratch.get(p).map(|h| h.turn) == turn)
+                            .and_then(|p| self.paint.unturned_drawn.get(p))
+                            .map_or(NO_CLIP, |u| u.1);
+                        (b, clip)
+                    }
+                    None => (self.drawn_edges(i), parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip)),
+                };
+                if r[2] - r[0] >= side && r[3] - r[1] >= side { continue; }
+                let (g, c) = (grown(r, side), clip.map(|v| v / s));
+                let g = if parent.is_some() { intersect(g, c) } else { g };
+                if g[2] > g[0] && g[3] > g[1] { out.push((id, g)); }
+            }
+            out
+        })
+    }
+
     /// Whether (x, y) is in the box node `id` is reached in: where it is drawn, or its grown box.
-    pub(super) fn reached(&self, id: NodeId, x: f32, y: f32) -> bool {
-        self.hits.iter().chain(&self.grown_hits).any(|&(hit, r)| hit == id && self.hit_contains(hit, r, x, y))
+    pub(in crate::runtime) fn reached(&self, id: NodeId, x: f32, y: f32) -> bool {
+        self.hit.hits().iter().chain(self.grown_hits()).any(|&(hit, r)| hit == id && self.hit_contains(hit, r, x, y))
     }
 
     /// The topmost element under (x, y) that takes primary input, selectable text included.
     /// Where a control's grown box (`El::min_hit`) holds the point it is that control, unless
     /// the point is on something else that takes input and does not contain the control:
     /// what is under the finger wins, as Compose's minimum touch target yields.
-    pub(super) fn top_target(&self, x: f32, y: f32) -> Option<usize> {
-        let takes = |i: usize| {
-            let n = &self.nodes[i];
-            // A secondary-only child must not obscure primary input or background blur.
-            !self.subtree_exiting(i) && self.allowed(i) && (n.has_primary_handler() || n.input.is_some() || n.role == "textbox"
-                || (n.role == "button" && n.vis.hit) || n.window_drag || n.window_resize.is_some() || n.focus.enabled || n.handlers.modal.is_some()
-                || self.is_selectable(i))
-        };
-        let direct = self.hits.iter().rev().find_map(|&(id, r)| {
+    pub(in crate::runtime) fn top_target(&self, x: f32, y: f32) -> Option<usize> {
+        let direct = self.hit.find_hit(|id, r| {
             if !self.hit_contains(id, r, x, y) { return None; }
-            let i = *self.node_index.get(&id)?;
-            takes(i).then_some(i)
+            let i = *self.tree.node_index.get(&id)?;
+            self.is_primary_target(i).then_some(i)
         });
-        if self.grown_hits.is_empty() { return direct; }
-        let near = self.grown_hits.iter().rev().find_map(|&(id, r)| {
+        let grown = self.grown_hits();
+        if grown.is_empty() { return direct; }
+        let near = grown.iter().rev().find_map(|&(id, r)| {
             if !self.hit_contains(id, r, x, y) { return None; }
-            let i = *self.node_index.get(&id)?;
-            (takes(i) && direct.is_none_or(|d| d != i && std::iter::successors(self.nodes[i].parent, |&p| self.nodes[p].parent).any(|p| p == d))).then_some(i)
+            let i = *self.tree.node_index.get(&id)?;
+            (self.is_primary_target(i) && direct.is_none_or(|d| d != i && self.node_holds(d, i))).then_some(i)
         });
         near.or(direct)
+    }
+
+    /// The element under (x, y) that chooses the pointer's cursor: the topmost live, allowed hit
+    /// target painted above any primary target that sets a cursor (itself or on an ancestor not
+    /// also enclosing the primary target), else the topmost primary target.
+    pub(in crate::runtime) fn cursor_target(&self, x: f32, y: f32) -> Option<usize> {
+        let primary = self.top_target(x, y);
+        let shared_ancestor = |a: usize| primary.is_some_and(|p| self.node_holds(a, p));
+        for &(id, r) in self.hit.hits().iter().rev() {
+            if !self.hit_contains(id, r, x, y) { continue; }
+            let Some(&i) = self.tree.node_index.get(&id) else { continue };
+            if self.subtree_exiting(i) || !self.allowed(i) { continue; }
+            if Some(i) == primary { return primary; }
+            if std::iter::successors(Some(i), |&k| self.tree.nodes[k].parent)
+                .take_while(|&k| !shared_ancestor(k))
+                .any(|k| {
+                    self.tree.nodes[k].handlers.cursor.is_some()
+                        && !(self.tree.nodes[k].text.as_ref().is_some_and(|t| t.flags.has(crate::el::TextFlags::SELECTABLE_CURSOR))
+                            && !self.is_selectable(k))
+                })
+            {
+                return Some(i);
+            }
+        }
+        primary
     }
 
     /// The element a press, hover or drag at (x, y) goes to. Selectable text passes them to the
     /// nearest ancestor that handles them (a clickable or draggable row), unless the text has
     /// its own handlers or the point is on one of its links; selecting goes on beside that
     /// (`selectable_at`).
-    pub(super) fn primary_target(&self, x: f32, y: f32) -> Option<usize> {
-        let i = self.top_target(x, y)?;
-        let n = &self.nodes[i];
-        if !self.is_selectable(i) || n.has_primary_handler() || self.link_at(i, x, y).is_some() { return Some(i); }
+    fn resolve_selectable_target(&self, i: usize, x: f32, y: f32) -> usize {
+        let n = &self.tree.nodes[i];
+        if !self.is_selectable(i) || n.has_primary_handler() || self.link_at(i, x, y).is_some() { return i; }
         let handles = |n: &Node| n.has_primary_handler() || n.focus.enabled;
         let mut p = n.parent;
         while let Some(a) = p {
-            if self.subtree_exiting(a) || !self.allowed(a) || self.nodes[a].handlers.modal.is_some() { break; }
-            if handles(&self.nodes[a]) { return Some(a); }
-            p = self.nodes[a].parent;
+            if self.subtree_exiting(a) || !self.allowed(a) || self.tree.nodes[a].handlers.modal.is_some() { break; }
+            if handles(&self.tree.nodes[a]) { return a; }
+            p = self.tree.nodes[a].parent;
         }
-        Some(i)
+        i
+    }
+
+    pub(in crate::runtime) fn primary_target(&self, x: f32, y: f32) -> Option<usize> {
+        let i = self.top_target(x, y)?;
+        Some(self.resolve_selectable_target(i, x, y))
+    }
+
+    /// The hovered primary target at `(x, y)` (for `on_hover` and `focus_highlight`), gated
+    /// against `top_hover_hit` to match CSS `:hover` occlusion: any overlying `.hit()` cover
+    /// blocks targets beneath it, while layers marked `El::hover_passes_below` let hover pass.
+    pub(in crate::runtime) fn hover_target(&self, x: f32, y: f32) -> Option<usize> {
+        let top = self.top_hover_hit(x, y)?;
+        let i = self.hit.find_hit(|id, r| {
+            if !self.hit_contains(id, r, x, y) { return None; }
+            let i = *self.tree.node_index.get(&id)?;
+            (!self.tree.nodes[i].focus.hover_below && self.is_primary_target(i)).then_some(i)
+        })?;
+        let h = self.resolve_selectable_target(i, x, y);
+        (self.node_holds(h, top) || self.node_holds(top, h)).then_some(h)
+    }
+
+    /// A focusable scroll region, which a press on plain content inside it focuses, as a web
+    /// page focuses a `tabIndex` scroller.
+    pub(in crate::runtime) fn focuses_on_click(&self, i: usize) -> bool {
+        self.tree.nodes[i].scroll.is_some() && self.tree.nodes[i].focus.enabled && !self.tree.nodes[i].focus.keyboard_only
+    }
+
+    /// The focusable scroll region a press at (x, y) lands in beneath `layer`
+    /// (`El::press_focuses_below`): the topmost element there outside the layer, or the nearest
+    /// region holding it.
+    pub(in crate::runtime) fn scroll_region_below(&self, layer: usize, x: f32, y: f32) -> Option<usize> {
+        let in_layer = |i: usize| std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent).any(|p| p == layer);
+        let under = self.hit.find_hit(|id, r| {
+            if !self.hit_contains(id, r, x, y) { return None; }
+            let i = *self.tree.node_index.get(&id)?;
+            (!in_layer(i) && !self.subtree_exiting(i) && self.allowed(i)).then_some(i)
+        })?;
+        std::iter::successors(Some(under), |&p| self.tree.nodes[p].parent).find(|&p| self.focuses_on_click(p) && self.can_focus(p))
     }
 
     /// The selectable text under (x, y), if it's the topmost thing there that takes input.
-    pub(super) fn selectable_at(&self, x: f32, y: f32) -> Option<usize> {
+    pub(in crate::runtime) fn selectable_at(&self, x: f32, y: f32) -> Option<usize> {
         self.top_target(x, y).filter(|&i| self.is_selectable(i))
     }
 
     /// The node at `path`, unless it is on its way out.
     pub(crate) fn live_index(&self, path: &str) -> Option<usize> {
-        self.nodes.iter().enumerate().position(|(i, n)| n.path == path && !self.subtree_exiting(i))
+        self.tree.nodes.iter().enumerate().position(|(i, n)| n.path == path && !self.subtree_exiting(i))
     }
 
-    pub(super) fn in_viewport(&self, x: f32, y: f32) -> bool {
+    pub(in crate::runtime) fn in_viewport(&self, x: f32, y: f32) -> bool {
         contains([0.0, 0.0, self.viewport.0, self.viewport.1], x, y)
     }
 
-    pub(super) fn register_node_hits(
+    pub(in crate::runtime) fn register_node_hits(
         &mut self,
         i: usize,
         pinh_clip: [f32; 4],
         (effective_opacity, visible): (f32, bool),
         rect_pt: [f32; 4],
-        (press_k, press_anchor): (f32, [f32; 2]),
+        (press_k, press_anchor, press_off): (f32, [f32; 2], [f32; 2]),
     ) {
         let s = self.env.scale;
-        let n = &self.nodes[i];
-        let hits_before = self.hits.len();
-        if (n.vis.hit || n.handlers.get().is_some_and(crate::el::Handlers::takes_hit) || n.input.is_some() || n.role == "textbox" || n.window_drag || n.window_resize.is_some() || n.focus.get().is_some_and(|f| f.enabled)
-            || n.text.as_ref().is_some_and(|t| t.selectable))
+        let n = &self.tree.nodes[i];
+        let hits_before = self.hit.hits_len();
+        if (n.vis_flags.hit() || n.handlers.get().is_some_and(crate::el::Handlers::takes_hit) || n.input.is_some() || n.role == "textbox" || n.window_drag != crate::el::WindowDrag::None || n.focus.get().is_some_and(|f| f.enabled)
+            || n.vis.cold.get().is_some_and(|c| c.image_menu.is_some())
+            || self.is_selectable(i)
+            || (n.text.as_ref().is_some_and(|t| !t.cold.links.is_empty()) && !self.is_text_hidden(i)))
             && !self.subtree_exiting(i)
             && self.allowed(i) && effective_opacity > 0.001 && visible
         {
-            let c = if n.parent.is_some() { pinh_clip } else { self.inh_scratch[0].clip };
+            let c = if n.parent.is_some() { pinh_clip } else { self.paint.inh_scratch[0].clip };
             let rect_pt = if (press_k - 1.0).abs() > 1e-5 {
                 let [ax, ay] = press_anchor;
                 [ax + (rect_pt[0] - ax) / press_k, ay + (rect_pt[1] - ay) / press_k,
                     ax + (rect_pt[2] - ax) / press_k, ay + (rect_pt[3] - ay) / press_k]
+            } else { rect_pt };
+            let rect_pt = if press_off != [0.0; 2] {
+                [rect_pt[0] - press_off[0], rect_pt[1] - press_off[1],
+                    rect_pt[2] - press_off[0], rect_pt[3] - press_off[1]]
             } else { rect_pt };
             let cr = [
                 rect_pt[0].max(c[0] / s),
@@ -263,32 +617,56 @@ impl<S: 'static> Runtime<S> {
                 rect_pt[3].min(c[3] / s),
             ];
             let rect = if n.parent.is_some() { cr } else { rect_pt };
-            if !self.push_link_hits(i, rect_pt, rect) { self.hits.push((self.nodes[i].id, rect)); }
-            // A control drawn under its least reach is also reached in the grown box around it.
-            let side = self.min_hit_of(i);
-            if side > 0.0 && (rect_pt[2] - rect_pt[0] < side || rect_pt[3] - rect_pt[1] < side) {
-                let g = grown(rect_pt, side);
-                let g = if self.nodes[i].parent.is_some() { [g[0].max(c[0] / s), g[1].max(c[1] / s), g[2].min(c[2] / s), g[3].min(c[3] / s)] } else { g };
-                if g[2] > g[0] && g[3] > g[1] { self.grown_hits.push((self.nodes[i].id, g)); }
-            }
-            let n = &self.nodes[i];
-            if n.vis.hit && effective_opacity > 0.0 && rect[2] > rect[0] && rect[3] > rect[1] {
-                self.overlay_hits.push(self.hit_screen_rect(n.id, rect));
+            if !self.push_link_hits(i, rect_pt, rect) { self.hit.push_hit(self.tree.nodes[i].id, rect); }
+            let n = &self.tree.nodes[i];
+            if n.vis_flags.hit() && effective_opacity > 0.0 && rect[2] > rect[0] && rect[3] > rect[1] {
+                let screen_rect = self.hit_screen_rect(n.id, rect);
+                self.hit.push_overlay_hit(screen_rect);
             }
         }
-        if self.nodes[i].cold.get().is_some_and(|c| c.help.is_some() && (!c.help_cut || self.nodes[i].text_cut(s))) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
-            let c = if self.nodes[i].parent.is_some() { pinh_clip } else { NO_CLIP };
+        // What a wheel chains up from, in the same paint order: what takes input, every scroll
+        // view, and the roots of what is drawn over others (an anchored overlay, a `raise()`d
+        // panel, a sticky element), whatever their fill, so a wheel over any of them starts there,
+        // not on what lies beneath. Other boxes without a handler let the wheel through, as an
+        // element with `pointer-events: none` does.
+        let n = &self.tree.nodes[i];
+        if (self.hit.hits_len() > hits_before
+            || n.scroll.is_some()
+            || n.above.is_some()
+            || n.vis_flags.raise()
+            || n.sticky.is_some()
+            || n.handlers.get().is_some_and(|h| h.edge_drags.is_some()))
+            && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible
+        {
+            let c = if n.parent.is_some() { pinh_clip } else { self.paint.inh_scratch[0].clip };
+            let r = if n.parent.is_some() {
+                [rect_pt[0].max(c[0] / s), rect_pt[1].max(c[1] / s), rect_pt[2].min(c[2] / s), rect_pt[3].min(c[3] / s)]
+            } else { rect_pt };
+            self.hit.push_wheel_hit(n.id, r);
+        }
+        if self.tree.nodes[i].cold.get().is_some_and(|c| c.help.is_some() && (!c.help_cut || self.tree.nodes[i].text_cut(s))) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
+            let c = if self.tree.nodes[i].parent.is_some() { pinh_clip } else { NO_CLIP };
             let r = [rect_pt[0].max(c[0] / s), rect_pt[1].max(c[1] / s), rect_pt[2].min(c[2] / s), rect_pt[3].min(c[3] / s)];
-            self.push_help_hit(i, r, hits_before);
+            self.hit.push_help_hit(self.tree.nodes[i].id, r, hits_before, None);
+            // The cold block the test above read: a held-open tooltip costs nothing to find later.
+            if self.hit.help_held.is_none() && r[2] > r[0] && r[3] > r[1] && self.tree.nodes[i].cold.get().is_some_and(|c| c.help_open) { self.hit.help_held = Some(self.tree.nodes[i].id); }
         }
-        if self.nodes[i].text.as_ref().is_some_and(|t| t.links.iter().any(|l| l.help.is_some())) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
-            let c = if self.nodes[i].parent.is_some() { pinh_clip } else { NO_CLIP };
+        if self.tree.nodes[i].text.as_ref().is_some_and(|t| t.cold.links.iter().any(|l| l.help.is_some())) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
+            let c = if self.tree.nodes[i].parent.is_some() { pinh_clip } else { NO_CLIP };
             self.push_link_help_hits(i, rect_pt, [c[0] / s, c[1] / s, c[2] / s, c[3] / s], hits_before);
         }
-        if self.nodes[i].handlers.get().is_some_and(|h| h.drop.is_some()) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
-            let c = if self.nodes[i].parent.is_some() { pinh_clip } else { NO_CLIP };
+        if self.tree.nodes[i].text.as_ref().is_some_and(|t| t.cold.pills.iter().any(|p| p.bare.as_deref().is_some_and(|b| b.help.is_some()))) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
+            let c = if self.tree.nodes[i].parent.is_some() { pinh_clip } else { NO_CLIP };
+            self.push_icon_help_hits(i, rect_pt, [c[0] / s, c[1] / s, c[2] / s, c[3] / s], hits_before);
+        }
+        if self.tree.nodes[i].handlers.get().is_some_and(|h| h.drop.is_some()) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
+            let c = if self.tree.nodes[i].parent.is_some() { pinh_clip } else { NO_CLIP };
             let r = [rect_pt[0].max(c[0] / s), rect_pt[1].max(c[1] / s), rect_pt[2].min(c[2] / s), rect_pt[3].min(c[3] / s)];
-            self.push_drop_hit(i, r, hits_before);
+            self.hit.push_drop_hit(self.tree.nodes[i].id, r, hits_before);
         }
     }
 }
+
+#[cfg(test)]
+#[path = "hit_tests.rs"]
+mod tests;

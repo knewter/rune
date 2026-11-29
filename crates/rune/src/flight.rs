@@ -28,6 +28,14 @@ impl Tx {
     pub fn launch(&mut self, source: impl Into<String>, destination: impl Into<String>) {
         self.launches.push((source.into(), destination.into()));
     }
+
+    /// The `El::matched` flights this change starts draw outside every clip until they land, as
+    /// a [`Tx::launch`] does, rather than inside their destinations' clips: for elements that
+    /// move between parts of the window that clip them, as tabs moving from a titlebar's strip
+    /// into a sidebar that opens as they land, where a clip would hide them for most of the way.
+    pub fn unclipped_flights(&mut self) {
+        self.unclipped_flights = true;
+    }
 }
 
 pub(crate) struct TextFlight {
@@ -96,9 +104,9 @@ pub(crate) fn selects(selector: &str, path: &str, key: Option<&str>) -> bool {
     let Some(key) = key else { return false };
     if selector == key { return true; }
     let Some(scope) = selector.strip_suffix(key).and_then(|s| s.strip_suffix('/')) else { return false };
-    let Some(above) = path.strip_suffix(key).and_then(|s| s.strip_suffix('/')) else { return false };
-    let mut keyed = above.rsplit('/').filter(|seg| !seg.starts_with('#'));
-    scope.rsplit('/').all(|seg| keyed.next() == Some(seg))
+    let Some((above, own)) = path.rsplit_once('/') else { return false };
+    crate::runtime::element_path::segment_matches_key(own, key)
+        && crate::runtime::element_path::keyed_suffix_matches(above, scope)
 }
 
 /// Whether `selector` names a highlight keyed `key` in the text at `path`: [`selects`] for
@@ -106,16 +114,21 @@ pub(crate) fn selects(selector: &str, path: &str, key: Option<&str>) -> bool {
 pub(crate) fn selects_under(selector: &str, path: &str, key: &str) -> bool {
     if selector == key { return true; }
     let Some(scope) = selector.strip_suffix(key).and_then(|s| s.strip_suffix('/')) else { return false };
-    let mut keyed = path.rsplit('/').filter(|seg| !seg.starts_with('#'));
-    scope.rsplit('/').all(|seg| keyed.next() == Some(seg))
+    crate::runtime::element_path::keyed_suffix_matches(path, scope)
 }
 
 /// Transform glyph geometry without changing its atlas footprint. Clip edges share the same
 /// transform; a soft inset handles lines that were only partly visible in the source editor.
 pub(crate) fn transformed(mut q: Instance, from: Rect, to: Rect, scale: f32, alpha: f32, clip: [f32; 4], fade: [f32; 4]) -> Instance {
     let zoom = to.w / from.w.max(0.01);
-    q.uv[2] = q.rect[2];
-    q.uv[3] = q.rect[3];
+    let map = |v: f32, from: f32, to: f32| (to + (v / scale - from) * zoom) * scale;
+    if q.kind() == Some(crate::render::Kind::Glyph) && q.radii[3] > 0.0 {
+        // An outline glyph (`text::Outline`) moves its pen and magnifies its pixel: crisp in flight.
+        q.radii = [map(q.radii[0], from.x, to.x), map(q.radii[1], from.y, to.y), q.radii[2], q.radii[3] * zoom];
+    } else {
+        q.uv[2] = q.rect[2];
+        q.uv[3] = q.rect[3];
+    }
     q.rect = [
         (to.x + (q.rect[0] / scale - from.x) * zoom) * scale,
         (to.y + (q.rect[1] / scale - from.y) * zoom) * scale,
@@ -124,7 +137,7 @@ pub(crate) fn transformed(mut q: Instance, from: Rect, to: Rect, scale: f32, alp
     ];
     q.fill = q.fill.map(|v| v * alpha);
     q.clip = clip.map(|v| v * scale);
-    q.fade = crate::render::pack_fade(fade.map(|v| v * scale), q.clip, q.clip);
+    q.fade = crate::render::pack_fade(fade.map(|v| (v * scale).clamp(-65504.0, 65504.0)), q.clip, q.clip);
     q
 }
 

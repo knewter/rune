@@ -8,6 +8,85 @@ use super::*;
 /// The layout-read key `Cx::selection_rects` reads under.
 pub(crate) const SELECTION: &str = "\u{1}selection";
 
+/// The prefix of a `Cx::field_selection_rects` layout-read key, which no element key starts with.
+const FIELD_SELECTION: &str = "\u{1}field_selection:";
+
+/// The layout-read key `Cx::field_selection_rects(key)` is noted under.
+pub(crate) fn field_selection_key(key: &str) -> String {
+    format!("{FIELD_SELECTION}{key}")
+}
+
+/// The field key a `Cx::field_selection_rects` read key stands for, or `None` for other reads.
+pub(crate) fn field_selection_read_key(key: &str) -> Option<&str> {
+    key.strip_prefix(FIELD_SELECTION)
+}
+
+/// The focused non-secure text field's path and selection line boxes, when any view read
+/// `Cx::field_selection_rects`.
+pub(crate) type FieldSelection = Option<(Rc<str>, Rc<[[f32; 4]]>)>;
+
+/// Whether focused field path `path` matches `key`, mirroring [`Cx::caret`] (the field's own
+/// key or an ancestor's key) plus key paths such as `"composer/input"`.
+pub(crate) fn field_path_matches(path: &str, key: &str) -> bool {
+    if key.is_empty() { return false; }
+    path == key
+        || path.split('/').any(|seg| element_path::segment_matches_key(seg, key))
+        || (key.contains('/') && element_path::keyed_suffix_matches(path, key))
+}
+
+/// The selection line boxes of `sel` when its focused field matches `key`, else empty.
+pub(crate) fn field_selection_of<'a>(sel: &'a FieldSelection, key: &str) -> &'a [[f32; 4]] {
+    match sel {
+        Some((path, boxes)) if field_path_matches(path, key) => boxes,
+        _ => &[],
+    }
+}
+
+impl cx::CxCore {
+    pub(crate) fn selection_rects(&self) -> Vec<[f32; 4]> {
+        layout_read::note_read(&mut self.layout_reads.borrow_mut(), SELECTION, None);
+        crate::memo::read_selection(&self.layout.selection);
+        self.layout.selection.to_vec()
+    }
+
+    #[track_caller]
+    pub(crate) fn field_selection_rects(&self, key: &str) -> Vec<[f32; 4]> {
+        let read_key = field_selection_key(key);
+        layout_read::note_read_at(
+            &mut self.layout_reads.borrow_mut(),
+            &read_key,
+            None,
+            Some(std::panic::Location::caller()),
+        );
+        let boxes = match &self.layout.field_selection {
+            Some((path, boxes)) if field_path_matches(path, key) => boxes.clone(),
+            _ => Rc::default(),
+        };
+        crate::memo::read_field_selection(key, &boxes);
+        boxes.to_vec()
+    }
+
+    /// Where the selection's first text shows, its path and whether it is a field's, as of the
+    /// boxes `selection_rects` last returned: read under the same key, so it settles with them.
+    fn selection_in(&self) -> Option<&([f32; 4], Rc<str>, bool)> {
+        layout_read::note_read(&mut self.layout_reads.borrow_mut(), SELECTION, None);
+        crate::memo::read_selection(&self.layout.selection);
+        self.layout.selection_in.as_ref()
+    }
+
+    pub(crate) fn selection_clip(&self) -> Option<[f32; 4]> {
+        self.selection_in().map(|(clip, ..)| *clip)
+    }
+
+    pub(crate) fn selection_path(&self) -> Option<String> {
+        self.selection_in().map(|(_, path, _)| path.to_string())
+    }
+
+    pub(crate) fn selection_in_field(&self) -> bool {
+        self.selection_in().is_some_and(|(.., field)| *field)
+    }
+}
+
 impl<S> Cx<S> {
     /// The line boxes of the text selection, `[x, y, w, h]` each in window points after
     /// scrolling, in reading order: one per line of each selected text, as its highlight draws
@@ -24,10 +103,43 @@ impl<S> Cx<S> {
     /// so a toolbar that waits for the release
     /// ([`SelectionChange::dragging`](crate::SelectionChange::dragging)) should only read it
     /// once shown. A `memo` that reads it is rebuilt when the boxes move.
+    #[inline(always)]
     pub fn selection_rects(&self) -> Vec<[f32; 4]> {
-        layout_read::note_read(&mut self.layout_reads.borrow_mut(), SELECTION, None);
-        crate::memo::read_selection(&self.layout.selection);
-        self.layout.selection.to_vec()
+        self.core.selection_rects()
+    }
+
+    /// The focused text field's selection line boxes, `[x, y, w, h]` each in window points after
+    /// scrolling (including a single-line field's horizontal scroll), in reading order, when that
+    /// field is keyed `key`, sits inside an element keyed `key`, or matches key path `key`.
+    ///
+    /// Empty (and allocating nothing) when the field is unfocused, has only a caret, is composing
+    /// an IME preedit, or is secure. Like [`Cx::selection_rects`] and [`Cx::caret`], boxes are
+    /// unclipped layout points (an ancestor's [`El::scale`](crate::El::scale) isn't applied).
+    ///
+    /// A view that reads it re-runs when a box appears, goes, or moves by more than half a point:
+    /// in the same commit when layout or an edit moved it, and the next frame when scrolling
+    /// moved it. A `memo` that reads it is rebuilt when the boxes move.
+    ///
+    /// ```
+    /// use rune::{Cx, El, Env, Runtime, TextEdit, TextStyle, col, text_input};
+    ///
+    /// fn view(edit: &TextEdit, cx: &mut Cx<TextEdit>) -> El {
+    ///     let _boxes = cx.field_selection_rects("composer");
+    ///     col().size(240.0, 80.0).child(
+    ///         text_input(edit, TextStyle::new(14.0, 400.0)).key("composer").w_full(),
+    ///     )
+    /// }
+    ///
+    /// let mut edit = TextEdit::new("hello world");
+    /// edit.focused = true;
+    /// edit.set_selection(0, 5);
+    /// let mut rt = Runtime::new(edit, view, (240.0, 80.0), Env::new(true, 1.0));
+    /// rt.frame(0.0);
+    /// ```
+    #[track_caller]
+    #[inline(always)]
+    pub fn field_selection_rects(&self, key: &str) -> Vec<[f32; 4]> {
+        self.core.field_selection_rects(key)
     }
 
     /// The part of the window `[x0, y0, x1, y1]` the selection's first text shows in: the
@@ -35,27 +147,24 @@ impl<S> Cx<S> {
     /// selection (handles, a toolbar) keeps to it, and draws nothing for a box outside it.
     /// None with no selection. It is read with [`Self::selection_rects`] and is as old as the
     /// boxes that returned: a clip moves only when layout does, and the boxes move with it.
+    #[inline(always)]
     pub fn selection_clip(&self) -> Option<[f32; 4]> {
-        layout_read::note_read(&mut self.layout_reads.borrow_mut(), SELECTION, None);
-        crate::memo::read_selection(&self.layout.selection);
-        self.layout.selection_in.as_ref().map(|(clip, ..)| *clip)
+        self.core.selection_clip()
     }
 
     /// The path of the selection's first text ([`ElementInfo::path`](crate::ElementInfo)):
     /// which of a view's texts the selection is in, read as [`Self::selection_clip`] is.
+    #[inline(always)]
     pub fn selection_path(&self) -> Option<String> {
-        layout_read::note_read(&mut self.layout_reads.borrow_mut(), SELECTION, None);
-        crate::memo::read_selection(&self.layout.selection);
-        self.layout.selection_in.as_ref().map(|(_, path, _)| path.to_string())
+        self.core.selection_path()
     }
 
     /// Whether the selection is a text field's range rather than [`El::selectable`](crate::El::selectable)
     /// text's: its boxes are then the focused field's selected range, which a view offers to
     /// cut and paste over as well as to copy. Read as [`Self::selection_clip`] is.
+    #[inline(always)]
     pub fn selection_in_field(&self) -> bool {
-        layout_read::note_read(&mut self.layout_reads.borrow_mut(), SELECTION, None);
-        crate::memo::read_selection(&self.layout.selection);
-        self.layout.selection_in.as_ref().is_some_and(|(.., field)| *field)
+        self.core.selection_in_field()
     }
 }
 
@@ -68,39 +177,43 @@ pub(crate) fn boxes_moved(a: &[[f32; 4]], b: &[[f32; 4]]) -> bool {
     a.len() != b.len() || a.iter().zip(b).any(|(x, y)| layout_read::moved(Some(*x), Some(*y)))
 }
 
-impl<S: 'static> Runtime<S> {
+impl RuntimeCore {
     /// The selection's line boxes laid out in the last commit's nodes: selectable text's, or,
     /// with none selected, the focused field's selected range.
     pub(in crate::runtime) fn selection_boxes(&self) -> Vec<[f32; 4]> {
         let mut out = Vec::new();
         let ranges = self.selection_ranges();
         if ranges.is_empty() {
-            return self.selected_field(&self.nodes).map_or(out, |i| self.field_range_boxes(&self.nodes, i));
+            return self.selected_field(&self.tree.nodes).map_or(out, |i| self.field_selection_boxes_of(&self.tree.nodes, i));
         }
-        for (i, a, b) in ranges { self.text_boxes(&self.nodes, i, a, b, &mut out); }
+        for (i, a, b) in ranges { self.text_boxes(&self.tree.nodes, i, a, b, &mut out); }
         out
     }
 
-    /// The focused text field in `nodes` with a range selected and nothing composing.
+    /// The focused, non-secure text field in `nodes` with a range selected and nothing composing:
+    /// the field whose range stands in for the selection when no selectable text holds one.
     pub(in crate::runtime) fn selected_field(&self, nodes: &[Node]) -> Option<usize> {
-        nodes.iter().position(|n| n.input.as_ref().is_some_and(|inp| {
-            let (a, b) = inp.edit.range();
-            inp.edit.focused && a != b && inp.edit.preedit.is_none()
-        }))
+        let live_tree = std::ptr::eq(nodes, self.tree.nodes.as_slice());
+        nodes.iter().enumerate().position(|(i, n)| {
+            (!live_tree || !self.subtree_exiting(i)) && !n.is_secure() && n.input.as_ref().is_some_and(|inp| {
+                let (a, b) = inp.edit.range();
+                inp.edit.focused && a != b && inp.edit.preedit().is_none()
+            })
+        })
     }
 
     /// The selection's ranges by the path of each selected text. A measure reads them before it
     /// runs: reusing a `memo` moves its nodes out of the last commit's, leaving placeholders
     /// the selection can't be found in.
     pub(crate) fn selection_by_path(&self) -> Vec<SelectedRange> {
-        self.selection_ranges().into_iter().map(|(i, a, b)| (self.nodes[i].path.clone(), a, b)).collect()
+        self.selection_ranges().into_iter().map(|(i, a, b)| (self.tree.nodes[i].path.clone(), a, b)).collect()
     }
 
     /// The line boxes of `ranges` laid out in a measure's `nodes`, found there by path.
     pub(super) fn selection_boxes_in(&self, nodes: &[Node], ranges: &[SelectedRange]) -> Vec<[f32; 4]> {
         let mut out = Vec::new();
         if ranges.is_empty() {
-            return self.selected_field(nodes).map_or(out, |i| self.field_range_boxes(nodes, i));
+            return self.selected_field(nodes).map_or(out, |i| self.field_selection_boxes_of(nodes, i));
         }
         for (path, a, b) in ranges {
             if let Some(j) = nodes.iter().position(|n| n.path == *path) { self.text_boxes(nodes, j, *a, *b, &mut out); }
@@ -111,18 +224,109 @@ impl<S: 'static> Runtime<S> {
     /// Pushes the line boxes of bytes `a..b` of node `j`'s text onto `out`.
     fn text_boxes(&self, nodes: &[Node], j: usize, a: usize, b: usize, out: &mut Vec<[f32; 4]>) {
         let n = &nodes[j];
-        let (Some(spec), Some(layout)) = (&n.text, &n.text_layout) else { return };
+        let Some(spec) = n.text.as_ref() else { return };
+        if let Some(pt) = spec.positioned() {
+            let len = pt.len();
+            let (a, b) = (a.min(len), b.min(len));
+            if a >= b { return; }
+            let [x, y, w, h] = self.laid_out(nodes, j);
+            let tf = super::selection::positioned::PositionedTransform::from_window_box(n, pt, [x, y, x + w, y + h], 1.0);
+            pt.for_each_range_box(a, b, |r| out.push(tf.rect_xywh(r)));
+            return;
+        }
+        let Some(laid) = &n.text_layout else { return };
+        let flow = laid.view();
         let len = spec.content.len();
         let (a, b) = (a.min(len), b.min(len));
         if a >= b { return; }
         let (a, b) = n.elided.map_or((a, b), |e| e.range(a, b));
         let [x, y, w, h] = self.laid_out(nodes, j);
         let s = self.env.scale;
-        let [ox, oy] = links::origin(n, spec, layout, [x, y, x + w, y + h], s, 1.0);
-        for (bb, _) in crate::text::range_boxes(layout, a, b, true) {
+        let [ox, oy] = links::origin(n, spec, flow, [x, y, x + w, y + h], s, 1.0);
+        for (bb, _) in flow.range_boxes(a, b, true) {
             let (x0, y0) = (ox + bb.x0 as f32 / s, oy + bb.y0 as f32 / s);
             out.push([x0, y0, (bb.x1 - bb.x0) as f32 / s, (bb.y1 - bb.y0) as f32 / s]);
         }
+    }
+
+    /// The focused non-secure text field's path and selection line boxes in `nodes`.
+    pub(super) fn field_selection_boxes_in(&self, nodes: &[Node]) -> FieldSelection {
+        let live_tree = std::ptr::eq(nodes, self.tree.nodes.as_slice());
+        let i = nodes.iter().enumerate().position(|(i, n)| {
+            (!live_tree || !self.subtree_exiting(i))
+                && n.input.as_ref().is_some_and(|inp| inp.edit.focused)
+        })?;
+        let boxes = self.field_selection_boxes_of(nodes, i);
+        if boxes.is_empty() { return None; }
+        Some((Rc::from(nodes[i].path.as_str()), boxes.into()))
+    }
+
+    /// Selection line boxes of focused non-secure text field `i` in `nodes`.
+    fn field_selection_boxes_of(&self, nodes: &[Node], i: usize) -> Vec<[f32; 4]> {
+        let n = &nodes[i];
+        if n.is_secure() { return Vec::new(); }
+        let (Some(inp), Some(spec), Some(laid)) = (n.input.as_ref(), n.text.as_ref(), n.text_layout.as_ref()) else {
+            return Vec::new();
+        };
+        if !inp.edit.focused || inp.edit.preedit().is_some() { return Vec::new(); }
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let (a, b) = inp.edit.range();
+        if a != b { ranges.push((a, b)); }
+        for (sa, sf, _) in inp.edit.secondary_carets() {
+            if sa != sf { ranges.push((sa.min(sf), sa.max(sf))); }
+        }
+        if ranges.is_empty() { return Vec::new(); }
+        ranges.sort_unstable();
+        let [ox, oy] = self.field_text_origin(nodes, i, inp, spec, laid);
+        let flow = laid.view();
+        let s = self.env.scale;
+        let mut out = Vec::new();
+        for (ra, rb) in ranges {
+            let (da, db) = inp.edit.display_selection_range(ra, rb);
+            if da >= db { continue; }
+            for (bb, _) in flow.range_boxes(da, db, true) {
+                out.push([
+                    ox + bb.x0 as f32 / s,
+                    oy + bb.y0 as f32 / s,
+                    (bb.x1 - bb.x0) as f32 / s,
+                    (bb.y1 - bb.y0) as f32 / s,
+                ]);
+            }
+        }
+        out
+    }
+
+    /// Once a frame: the selection moved since the view last read it (a drag, a click, code,
+    /// scrolling). That isn't layout feedback, so the view re-runs as for a state change.
+    pub(super) fn selection_read_moved(&self) -> bool {
+        let seen = &self.commit.layout_seen.rects;
+        if !seen.contains_key(SELECTION) { return false; }
+        let boxes = self.selection_boxes();
+        // Where it shows and whose it is settle after the boxes do (`selection_within` is None
+        // until they have): their arrival is a move too.
+        boxes_moved(&seen.selection, &boxes)
+            || (!boxes.is_empty() && self.selection_within().is_some_and(|w| seen.selection_in.as_ref() != Some(&w)))
+    }
+
+    /// The part of the window (x0, y0, x1, y1) the selection's texts show in: the clips around
+    /// its first text (the scroll viewport it is read in), or a field's own box inside the clips
+    /// around it. None with no selection, or before a frame has drawn the clips.
+    pub(crate) fn selection_clip(&self) -> Option<[f32; 4]> {
+        if !self.tree.built || self.paint.inh_scratch.len() != self.tree.nodes.len() { return None; }
+        let s = self.env.scale;
+        let Some(&(i, ..)) = self.selection_ranges().first() else {
+            // A field's range shows inside the field, within the clips around it.
+            let i = self.selected_field(&self.tree.nodes)?;
+            let [x0, y0, x1, y1] = self.screen_clip_of_parent(Some(i)).map(|v| v / s);
+            let (t, inset) = (self.drawn_edges(i), self.tree.nodes[i].inset);
+            return Some([x0.max(t[0] + inset[0]), y0.max(t[1]), x1.min(t[2] - inset[2]), y1.min(t[3])]);
+        };
+        Some(self.screen_clip_of_parent(Some(i)).map(|v| v / s))
+    }
+
+    /// Whether the selection is the focused text field's range (`Cx::selection_in_field`).
+    pub(crate) fn selection_in_field(&self) -> bool {
+        self.selection_ranges().is_empty() && self.selected_field(&self.tree.nodes).is_some()
     }
 
     /// Where the selection's first text shows, its path, and whether it is a field's, in the
@@ -130,20 +334,18 @@ impl<S: 'static> Runtime<S> {
     pub(in crate::runtime) fn selection_within(&self) -> Option<([f32; 4], Rc<str>, bool)> {
         let (i, field) = match self.selection_ranges().first() {
             Some(&(i, ..)) => (i, false),
-            None => (self.selected_field(&self.nodes)?, true),
+            None => (self.selected_field(&self.tree.nodes)?, true),
         };
-        Some((self.selection_clip()?, self.nodes[i].path.as_str().into(), field))
+        Some((self.selection_clip()?, self.tree.nodes[i].path.as_str().into(), field))
     }
 
-    /// Once a frame: the selection moved since the view last read it (a drag, a click, code,
-    /// scrolling). That isn't layout feedback, so the view re-runs as for a state change.
-    pub(super) fn selection_read_moved(&self) -> bool {
-        let seen = &self.layout_seen.rects;
-        if !seen.contains_key(SELECTION) { return false; }
-        let boxes = self.selection_boxes();
-        // Where it shows and whose it is settle after the boxes do (`selection_within` is None
-        // until they have): their arrival is a move too.
-        boxes_moved(&seen.selection, &boxes)
-            || (!boxes.is_empty() && self.selection_within().is_some_and(|w| seen.selection_in.as_ref() != Some(&w)))
+    /// Once a frame (or after scroll requests): a watched field selection moved since the view
+    /// last read it. That isn't layout feedback, so the view re-runs as for a state change.
+    pub(in crate::runtime) fn field_selection_read_moved(&self) -> bool {
+        let seen = &self.commit.layout_seen;
+        let mut keys = seen.reads.iter().filter_map(|r| field_selection_read_key(&r.key)).peekable();
+        if keys.peek().is_none() { return false; }
+        let now = self.field_selection_boxes_in(&self.tree.nodes);
+        keys.any(|k| boxes_moved(field_selection_of(&seen.rects.field_selection, k), field_selection_of(&now, k)))
     }
 }

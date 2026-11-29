@@ -5,10 +5,15 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use rune::{Key, KeyEvent, Modifier, Tx};
+use super::copy::CopySide;
+use super::model::{FileDiff, Side};
+use crate::line_selection::{Column, LineEvent, LinePoint, LineSelection, Lines};
+use crate::syntax::Highlighter;
 
-use super::model::{FileDiff, LineKind, Side};
-use crate::syntax::{Highlight, Highlighter};
+mod layout;
+mod nav;
+
+use layout::{Chunk, gaps};
 
 /// How a diff lays out its two sides.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -16,7 +21,8 @@ pub enum DiffMode {
     /// One column, removed lines above the added lines that replace them.
     #[default]
     Unified,
-    /// Old on the left, new on the right, changed lines side by side.
+    /// Old on the left, new on the right, changed lines side by side. An added or deleted
+    /// file shows its one side as a single column.
     Split,
 }
 
@@ -47,6 +53,31 @@ impl LineRange {
     /// One line.
     pub fn line(file: usize, at: LineRef) -> LineRange {
         LineRange { file, start: at, end: at }
+    }
+
+    /// The range as the line-selection gesture keeps it.
+    pub fn lines(self) -> Lines<DiffLine> {
+        Lines { start: DiffLine { file: self.file, at: self.start }, end: DiffLine { file: self.file, at: self.end } }
+    }
+}
+
+impl From<Lines<DiffLine>> for LineRange {
+    fn from(l: Lines<DiffLine>) -> LineRange {
+        LineRange { file: l.start.file, start: l.start.at, end: l.end.at }
+    }
+}
+
+/// A line of one file of a diff: what the line-selection gesture runs between. A selection
+/// stays in one file and may cross from one side to the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DiffLine {
+    pub file: usize,
+    pub at: LineRef,
+}
+
+impl LinePoint for DiffLine {
+    fn joins(&self, other: &DiffLine) -> bool {
+        self.file == other.file
     }
 }
 
@@ -128,15 +159,6 @@ pub(crate) struct Gap {
     pub(crate) len: Option<u32>,
 }
 
-/// Highlights of 128 lines of one side, by line number.
-struct Chunk {
-    /// Byte offset of each line in the chunk's text, and one past the last.
-    starts: Vec<u32>,
-    hl: Rc<[Highlight]>,
-}
-
-const CHUNK: u32 = 128;
-
 /// A diff and everything about how it is shown: the app keeps one in its state and
 /// [`DiffView`](super::DiffView) draws it.
 pub struct DiffState {
@@ -146,19 +168,16 @@ pub struct DiffState {
     wrap: bool,
     annotations: Vec<Annotation>,
     by_line: HashMap<(u32, Side, u32), Vec<u32>>,
-    selection: Option<LineRange>,
-    selecting: bool,
-    selection_at_press: Option<LineRange>,
-    /// The press was on the one selected line: it clears the selection unless it drags.
-    unselect: bool,
-    shift: bool,
+    /// The selected lines and the gesture on the line numbers making them.
+    lines: LineSelection<DiffLine>,
     /// The side text selection copies, which follows the pointer.
-    copy_side: Side,
-    hovered: Vec<(Side, String)>,
+    copy: CopySide,
     highlighter: Highlighter,
     chunks: RefCell<HashMap<(u32, Side, u32), Rc<Chunk>>>,
     /// Per file, per hunk, per side: the index in the hunk of each of its lines on that side.
     side_lines: Vec<Vec<[Vec<u32>; 2]>>,
+    /// Per file, per side: whether hunks are sorted, disjoint, and match their line counts.
+    hunks_ordered: Vec<[bool; 2]>,
     gaps: Vec<Vec<Gap>>,
     /// Per file, the digits its line numbers take (at least three).
     digits: Vec<u32>,
@@ -175,6 +194,8 @@ pub struct DiffState {
     pub(crate) keys_rev: u64,
     visible_rows: std::ops::Range<usize>,
     view_w: std::cell::Cell<f32>,
+    /// The height the view draws a code line at (its code font's line height).
+    line_h: std::cell::Cell<f32>,
     visible: usize,
     /// The visible file last reported to the app.
     reported: Option<usize>,
@@ -202,16 +223,12 @@ impl DiffState {
             wrap: false,
             annotations: Vec::new(),
             by_line: HashMap::new(),
-            selection: None,
-            selecting: false,
-            selection_at_press: None,
-            unselect: false,
-            shift: false,
-            copy_side: Side::New,
-            hovered: Vec::new(),
+            lines: LineSelection::default(),
+            copy: CopySide::default(),
             highlighter: Highlighter::builtin(),
             chunks: RefCell::new(HashMap::new()),
             side_lines: Vec::new(),
+            hunks_ordered: Vec::new(),
             gaps: Vec::new(),
             digits: Vec::new(),
             columns: 0,
@@ -224,6 +241,7 @@ impl DiffState {
             keys_rev: 0,
             visible_rows: 0..0,
             view_w: std::cell::Cell::new(0.0),
+            line_h: std::cell::Cell::new(LINE_H),
             visible: 0,
             reported: None,
             nav: None,
@@ -248,11 +266,25 @@ impl DiffState {
                     .collect()
             })
             .collect();
+        self.hunks_ordered = files
+            .iter()
+            .zip(&self.side_lines)
+            .map(|(f, sl)| {
+                let ordered = |side: Side| {
+                    let counts_match = f.hunks.iter().zip(sl).all(|(h, s)| {
+                        let count = if side == Side::Old { h.old_count } else { h.new_count };
+                        s[side as usize].len() == count as usize
+                    });
+                    counts_match && f.hunks.windows(2).all(|w| w[0].end_u64(side) <= w[1].first_u64(side))
+                };
+                [ordered(Side::Old), ordered(Side::New)]
+            })
+            .collect();
         self.gaps = files.iter().map(gaps).collect();
         self.digits = files.iter().map(|f| f.last_line().max(1).ilog10() + 1).map(|d| d.max(3)).collect();
         self.columns = files.iter().map(FileDiff::columns).max().unwrap_or(0);
         self.files = files;
-        self.selection = None;
+        self.set_selection(None);
         self.chunks.borrow_mut().clear();
         self.visible = 0;
         self.reported = None;
@@ -284,6 +316,16 @@ impl DiffState {
         }
     }
 
+    /// In split mode, the one side `file` shows across the whole width, as a single column:
+    /// an added file's new side or a deleted file's old side ([`FileDiff::sole_side`]).
+    /// `None` in unified mode and for a file with both sides.
+    pub fn single_column(&self, file: usize) -> Option<Side> {
+        if self.mode != DiffMode::Split {
+            return None;
+        }
+        self.files.get(file)?.sole_side()
+    }
+
     pub fn wrap(&self) -> bool {
         self.wrap
     }
@@ -302,7 +344,7 @@ impl DiffState {
         }
     }
 
-    /// Highlight code with `h` instead of the built-in scanners.
+    /// Highlight code with `h` instead of the built-in highlighter.
     pub fn set_highlighter(&mut self, h: Highlighter) {
         self.highlighter = h;
         self.chunks.borrow_mut().clear();
@@ -325,7 +367,7 @@ impl DiffState {
     pub fn hidden(&self, file: usize, gap: usize) -> Option<u32> {
         let g = self.gaps.get(file)?.get(gap)?;
         let (top, bottom) = self.ui[file].revealed[gap];
-        g.len.map(|n| n.saturating_sub(top + bottom))
+        g.len.map(|n| n.saturating_sub(top.saturating_add(bottom)))
     }
 
     /// Reveal more of `file`'s unchanged range before hunk `gap` (`hunks.len()`: after the
@@ -339,13 +381,13 @@ impl DiffState {
         let r = &mut self.ui[file].revealed[gap];
         match how {
             // Nothing below the first range and nothing above the last to grow from.
-            Expand::All => r.0 += hidden,
+            Expand::All => r.0 = r.0.saturating_add(hidden),
             Expand::Up if gap > 0 || last => {
-                if last { r.0 += hidden.min(EXPAND_STEP) } else { r.1 += hidden.min(EXPAND_STEP) }
+                if last { r.0 = r.0.saturating_add(hidden.min(EXPAND_STEP)) } else { r.1 = r.1.saturating_add(hidden.min(EXPAND_STEP)) }
             }
-            Expand::Up => r.1 += hidden.min(EXPAND_STEP),
-            Expand::Down if last => r.0 += hidden.min(EXPAND_STEP),
-            Expand::Down => r.0 += hidden.min(EXPAND_STEP),
+            Expand::Up => r.1 = r.1.saturating_add(hidden.min(EXPAND_STEP)),
+            Expand::Down if last => r.0 = r.0.saturating_add(hidden.min(EXPAND_STEP)),
+            Expand::Down => r.0 = r.0.saturating_add(hidden.min(EXPAND_STEP)),
         }
         self.rebuild();
     }
@@ -374,22 +416,25 @@ impl DiffState {
     }
 
     pub fn selection(&self) -> Option<LineRange> {
-        self.selection
+        self.lines.selected().map(LineRange::from)
     }
 
+    /// Select `sel`, ending any press on the line numbers.
     pub fn set_selection(&mut self, sel: Option<LineRange>) {
-        self.selection = sel;
+        let _ = self.lines.step(LineEvent::Set(sel.map(LineRange::lines)), |_| None);
     }
 
     /// The selected lines' text on the side the selection started on, one per line, without
     /// numbers or markers: what copying the selection gives.
     pub fn selected_text(&self) -> Option<String> {
-        let sel = self.selection?;
+        let sel = self.selection()?;
         let side = sel.start.side;
         let (a, b) = self.selected_rows(&sel)?;
         let mut out = Vec::new();
         for r in a..=b {
-            if let Some(n) = self.row_line(self.rows[r as usize], side) {
+            if let Some(&row) = self.rows.get(r as usize)
+                && let Some(n) = self.row_line(row, side)
+            {
                 out.push(self.side_line(sel.file, side, n).unwrap_or_default().to_owned());
             }
         }
@@ -411,7 +456,7 @@ impl DiffState {
 
     /// Whether row `r`'s line on `side` is selected.
     pub(crate) fn row_selected(&self, r: usize, side: Option<Side>) -> bool {
-        let Some(sel) = self.selection else { return false };
+        let Some(sel) = self.selection() else { return false };
         let Some((a, b)) = self.selected_rows(&sel) else { return false };
         if self.rows[r].file() != sel.file || !(a as usize..=b as usize).contains(&r) {
             return false;
@@ -419,47 +464,31 @@ impl DiffState {
         side.is_none_or(|s| s == sel.start.side || s == sel.end.side)
     }
 
-    /// A press on line `at`'s number: a new selection, or with Shift held one extended to it.
+    /// A press on line `at`'s number: a new selection, or with `shift` one extended to it.
     /// Pressing the one selected line clears it on release, unless the press drags.
-    pub(crate) fn press_line(&mut self, file: usize, at: LineRef) {
-        self.selection_at_press = self.selection;
-        let sel = match self.selection {
-            Some(s) if self.shift && s.file == file => LineRange { end: at, ..s },
-            _ => LineRange::line(file, at),
-        };
-        self.unselect = !self.shift && self.selection == Some(sel);
-        self.selecting = true;
-        self.set_selection(Some(sel));
+    pub(crate) fn press_line(&mut self, file: usize, at: LineRef, shift: bool) {
+        let event = LineEvent::Press { at: DiffLine { file, at }, column: Column::Numbers, shift };
+        let row_of = &self.row_of;
+        let _ = self.lines.step(event, |p| row_of.get(&(p.file as u32, p.at.side, p.at.line)).copied());
     }
 
     /// The pointer, dragging from a line number, reached line `at`.
     pub(crate) fn drag_to(&mut self, file: usize, at: LineRef) {
-        if let Some(s) = self.selection.filter(|s| self.selecting && s.file == file && s.end != at) {
-            self.unselect = false;
-            self.set_selection(Some(LineRange { end: at, ..s }));
-        }
+        let _ = self.lines.step(LineEvent::Move { at: DiffLine { file, at } }, |_| None);
     }
 
     /// The press on the line numbers ended: the selection it leaves.
     pub(crate) fn release_line(&mut self) -> Option<LineRange> {
-        self.selection_at_press = None;
-        if std::mem::take(&mut self.unselect) {
-            self.selection = None;
-        }
-        self.selecting = false;
-        self.selection
+        let _ = self.lines.step(LineEvent::Release, |_| None);
+        self.selection()
     }
 
     pub(crate) fn cancel_line(&mut self) {
-        if self.selecting {
-            self.selection = self.selection_at_press.take();
-        }
-        self.selecting = false;
-        self.unselect = false;
+        let _ = self.lines.step(LineEvent::Cancel, |_| None);
     }
 
     pub(crate) fn copy_side(&self) -> Side {
-        self.copy_side
+        self.copy.side()
     }
 
     /// The pointer entered or left a line's text on `side`: text selection then copies that
@@ -468,393 +497,7 @@ impl DiffState {
     /// Notes the pointer entering or leaving a line's code; returns whether that changed the
     /// side a selection copies, the only part the view reads.
     pub(crate) fn hover_text(&mut self, side: Side, cell: &str, inside: bool) -> bool {
-        let was = self.copy_side;
-        if inside {
-            if !self.hovered.iter().any(|(_, c)| c == cell) {
-                self.hovered.push((side, cell.to_owned()));
-            }
-            if self.hovered.iter().all(|(s, _)| *s == side) {
-                self.copy_side = side;
-            }
-        } else {
-            self.hovered.retain(|(_, c)| c != cell);
-        }
-        self.copy_side != was
-    }
-
-    pub fn visible_file(&self) -> usize {
-        self.visible
-    }
-
-    /// Scroll `file`'s header to the top.
-    pub fn scroll_to_file(&mut self, file: usize, tx: &mut Tx) {
-        let Some(&r) = self.file_rows.get(file) else { return };
-        self.reveal_at_top(r, tx);
-        self.visible = file;
-        self.nav = Some(r);
-    }
-
-    /// Scroll to `file`'s line `at`, opening the range it's in if it's hidden, and put it
-    /// below the header.
-    pub fn scroll_to_line(&mut self, file: usize, at: LineRef, tx: &mut Tx) {
-        if self.collapsed(file) {
-            self.set_collapsed(file, false);
-        }
-        if !self.row_of.contains_key(&(file as u32, at.side, at.line)) {
-            let gap = self.gaps.get(file).and_then(|g| {
-                g.iter().position(|g| {
-                    let first = if at.side == Side::Old { g.old } else { g.new };
-                    at.line >= first && g.len.is_none_or(|n| at.line < first + n)
-                })
-            });
-            if let Some(gap) = gap {
-                self.expand(file, gap, Expand::All);
-            }
-        }
-        let Some(&r) = self.row_of.get(&(file as u32, at.side, at.line)) else { return };
-        self.reveal_below_header(r, tx);
-        self.visible = file;
-        self.nav = Some(r);
-    }
-
-    /// Bring the next (or previous) hunk to just below the sticky header.
-    pub fn next_hunk(&mut self, forward: bool, tx: &mut Tx) -> bool {
-        let from = self.position();
-        let target = if forward {
-            self.hunk_rows.iter().copied().find(|&r| r > from)
-        } else {
-            self.hunk_rows.iter().rev().copied().find(|&r| r < from)
-        };
-        let Some(r) = target else { return false };
-        self.reveal_below_header(r, tx);
-        self.visible = self.rows[r as usize].file();
-        self.nav = Some(r);
-        true
-    }
-
-    /// Scroll to the next (or previous) file's header.
-    pub fn next_file(&mut self, forward: bool, tx: &mut Tx) -> bool {
-        let Some(&row) = self.rows.get(self.position() as usize) else { return false };
-        let at = row.file();
-        let target = if forward { at + 1 } else { at.wrapping_sub(1) };
-        let Some(f) = (target < self.files.len()).then_some(target) else { return false };
-        self.scroll_to_file(f, tx);
-        true
-    }
-
-    /// The row under the sticky header: where navigation last put it, unless the list has
-    /// scrolled away since.
-    fn position(&self) -> u32 {
-        let top = self.row_below_header();
-        match (self.nav, top) {
-            (Some(n), Some(t)) if t.abs_diff(n) <= 3 => n,
-            (_, Some(t)) => t,
-            (Some(n), None) => n,
-            (None, None) => 0,
-        }
-    }
-
-    fn row_below_header(&self) -> Option<u32> {
-        if self.visible_rows.is_empty() {
-            return None;
-        }
-        let mut r = self.visible_rows.start;
-        if self.sticky().is_some() {
-            let mut room = 0.0;
-            while r + 1 < self.rows.len() && room < HEADER_H {
-                room += self.estimate(r);
-                r += 1;
-            }
-        }
-        Some(r as u32)
-    }
-
-    /// Handle a key for the diff: `j`/`k` next and previous hunk, `]`/`[` next and previous
-    /// file, Escape clears the line selection, Cmd-C copies it, and Shift (with
-    /// `App::modifier_keys`) makes a click on a line number extend the selection. Call it
-    /// from the app's `on_key`; it returns whether it took the key.
-    pub fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        match &ev.key {
-            Key::Modifier { modifier: Modifier::ShiftLeft | Modifier::ShiftRight, .. } => {
-                self.shift = ev.mods.shift;
-                false
-            }
-            _ if tx.focused().is_some() && !ev.is_command('c') => false,
-            Key::Text(t) if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => match t.as_str() {
-                "j" => self.next_hunk(true, tx),
-                "k" => self.next_hunk(false, tx),
-                "]" => self.next_file(true, tx),
-                "[" => self.next_file(false, tx),
-                _ => false,
-            },
-            Key::Escape if self.selection.is_some() => {
-                self.set_selection(None);
-                true
-            }
-            _ if ev.is_command('c') => match self.selected_text() {
-                Some(text) => {
-                    tx.copy(text);
-                    true
-                }
-                None => false,
-            },
-            _ => false,
-        }
-    }
-
-    /// The scroll viewport's rect.
-    pub(crate) fn set_viewport(&self, r: [f32; 4]) {
-        self.view_w.set(r[2]);
-    }
-
-    pub(crate) fn view_width(&self) -> f32 {
-        self.view_w.get()
-    }
-
-    /// The virtual list's visible row range changed to `rows`: returns `(reported_file, sticky_changed)`.
-    pub(crate) fn set_visible_rows(&mut self, rows: std::ops::Range<usize>) -> (Option<usize>, bool) {
-        let before_sticky = self.sticky();
-        self.visible_rows = rows;
-        if let Some(&r) = self.rows.get(self.visible_rows.start) {
-            self.visible = r.file();
-        }
-        let reported = (!self.files.is_empty() && self.reported != Some(self.visible)).then(|| {
-            self.reported = Some(self.visible);
-            self.visible
-        });
-        (reported, self.sticky() != before_sticky)
-    }
-
-    /// The row reached by moving `y` points vertically from the top of row `from`.
-    pub(crate) fn row_from(&self, from: u32, mut y: f32) -> Option<u32> {
-        let mut r = usize::try_from(from).ok()?.min(self.rows.len().checked_sub(1)?);
-        while y < 0.0 && r > 0 {
-            r -= 1;
-            y += self.estimate(r);
-        }
-        while r + 1 < self.rows.len() {
-            let h = self.estimate(r);
-            if y < h {
-                break;
-            }
-            y -= h;
-            r += 1;
-        }
-        Some(r as u32)
-    }
-
-    /// The visible file's header has scrolled above the viewport's top, so a copy of it sticks
-    /// there.
-    pub(crate) fn sticky(&self) -> Option<usize> {
-        if self.files.is_empty() || self.visible_rows.is_empty() {
-            return None;
-        }
-        let f = self.visible;
-        let header = *self.file_rows.get(f)? as usize;
-        (self.visible_rows.start > header).then_some(f)
-    }
-
-    /// Scroll so row `r` is at the top: to the end first, so the reveal comes from below.
-    fn reveal_at_top(&self, r: u32, tx: &mut Tx) {
-        if let Some(last) = self.keys.last() {
-            tx.scroll_into_view(last.clone());
-        }
-        tx.scroll_into_view(self.keys[r as usize].clone());
-    }
-
-    /// Scroll so row `r` sits just below the sticky header: the row a header's height above
-    /// it goes to the top.
-    fn reveal_below_header(&self, r: u32, tx: &mut Tx) {
-        let mut top = r as usize;
-        let mut room = 0.0;
-        while top > 0 && room < HEADER_H {
-            if matches!(self.rows[top], Row::File(_)) {
-                break;
-            }
-            top -= 1;
-            room += self.estimate(top);
-        }
-        self.reveal_at_top(top as u32, tx);
-    }
-
-    fn estimate(&self, r: usize) -> f32 {
-        match self.rows[r] {
-            Row::File(_) => HEADER_H,
-            Row::Note(_) => NOTE_H,
-            Row::Gap { .. } => GAP_H,
-            _ => LINE_H,
-        }
-    }
-
-    /// Line `n` of `side` of file `f`, from its whole text, its hunks or an unchanged range.
-    pub(crate) fn side_line(&self, f: usize, side: Side, n: u32) -> Option<&str> {
-        let file = &self.files[f];
-        let hunks = &file.hunks;
-        let h = hunks.partition_point(|h| h.end(side) <= n);
-        if let Some(hunk) = hunks.get(h).filter(|h| h.first(side) <= n) {
-            let i = self.side_lines[f][h][side as usize].get((n - hunk.first(side)) as usize)?;
-            return Some(&hunk.lines[*i as usize].text);
-        }
-        let g = self.gaps[f][h];
-        let off = n.checked_sub(if side == Side::Old { g.old } else { g.new })?;
-        file.context_line(g.old.saturating_add(off), g.new.saturating_add(off))
-    }
-
-    /// Colour-only highlights of line `n` of `side` of file `f`, relative to the line.
-    pub(crate) fn highlights(&self, f: usize, side: Side, n: u32) -> Vec<(std::ops::Range<usize>, crate::syntax::Paint)> {
-        let lang = self.files[f].language();
-        if self.highlighter.is_builtin() && !lang.is_some_and(crate::syntax::known) {
-            return Vec::new();
-        }
-        let c = n.saturating_sub(1) / CHUNK;
-        let key = (f as u32, side, c);
-        let chunk = self.chunks.borrow().get(&key).cloned();
-        let chunk = chunk.unwrap_or_else(|| {
-            let mut text = String::new();
-            let mut starts = Vec::with_capacity(CHUNK as usize + 1);
-            for m in c * CHUNK + 1..=(c + 1) * CHUNK {
-                starts.push(text.len() as u32);
-                text.push_str(self.side_line(f, side, m).unwrap_or(""));
-                text.push('\n');
-            }
-            starts.push(text.len() as u32);
-            let hl = self.highlighter.highlight(lang, &text);
-            let chunk = Rc::new(Chunk { starts, hl });
-            let mut cache = self.chunks.borrow_mut();
-            if cache.len() > 512 {
-                cache.clear();
-            }
-            cache.insert(key, chunk.clone());
-            chunk
-        });
-        let k = (n.saturating_sub(1) % CHUNK) as usize;
-        let (a, b) = (chunk.starts[k] as usize, chunk.starts[k + 1] as usize - 1);
-        let first = chunk.hl.partition_point(|(r, _)| r.end <= a);
-        chunk.hl[first..]
-            .iter()
-            .take_while(|(r, _)| r.start < b)
-            .map(|(r, p)| (r.start.max(a) - a..r.end.min(b) - a, *p))
-            .filter(|(r, _)| !r.is_empty())
-            .collect()
-    }
-
-    /// Row `r`'s line number on `side`.
-    pub(crate) fn row_line(&self, r: Row, side: Side) -> Option<u32> {
-        match r {
-            Row::Ctx { old, new, .. } => Some(if side == Side::Old { old } else { new }),
-            Row::Line { f, h, i } => self.files[f as usize].hunks[h as usize].lines[i as usize].number(side),
-            Row::Pair { f, h, del, add } => {
-                let i = if side == Side::Old { del } else { add };
-                self.files[f as usize].hunks[h as usize].lines[i as usize].number(side)
-            }
-            _ => None,
-        }
-    }
-
-    /// Lay the rows out again from the files, modes and expanded ranges.
-    fn rebuild(&mut self) {
-        self.rev += 1;
-        self.nav = None;
-        let mut rows = Vec::new();
-        self.file_rows.clear();
-        self.hunk_rows.clear();
-        for (f, file) in self.files.iter().enumerate() {
-            let fu = f as u32;
-            self.file_rows.push(rows.len() as u32);
-            rows.push(Row::File(fu));
-            if self.ui[f].collapsed {
-                continue;
-            }
-            if file.hunks.is_empty() {
-                rows.push(Row::Note(fu));
-                continue;
-            }
-            for gap in 0..=file.hunks.len() {
-                let g = self.gaps[f][gap];
-                let (top, bottom) = self.ui[f].revealed[gap];
-                let ctx = |k: u32| Row::Ctx { f: fu, old: g.old + k, new: g.new + k };
-                rows.extend((0..top).map(ctx));
-                let hidden = g.len.map(|n| n.saturating_sub(top + bottom));
-                let first_row = rows.len() as u32;
-                if hidden.is_some_and(|n| n > 0) {
-                    rows.push(Row::Gap { f: fu, gap: gap as u32 });
-                }
-                if let Some(n) = g.len {
-                    rows.extend((n - bottom.min(n)..n).map(ctx));
-                }
-                let Some(h) = file.hunks.get(gap) else { break };
-                self.hunk_rows.push(first_row);
-                let hu = gap as u32;
-                let lines = &h.lines;
-                let mut i = 0;
-                while i < lines.len() {
-                    if self.mode == DiffMode::Split && lines[i].kind == LineKind::Removed {
-                        let del = i;
-                        while i < lines.len() && lines[i].kind == LineKind::Removed {
-                            i += 1;
-                        }
-                        let add = i;
-                        while i < lines.len() && lines[i].kind == LineKind::Added {
-                            i += 1;
-                        }
-                        let (nd, na) = (add - del, i - add);
-                        for k in 0..nd.max(na) {
-                            rows.push(match (k < nd, k < na) {
-                                (true, true) => Row::Pair { f: fu, h: hu, del: (del + k) as u32, add: (add + k) as u32 },
-                                (true, false) => Row::Line { f: fu, h: hu, i: (del + k) as u32 },
-                                _ => Row::Line { f: fu, h: hu, i: (add + k) as u32 },
-                            });
-                        }
-                        continue;
-                    }
-                    rows.push(Row::Line { f: fu, h: hu, i: i as u32 });
-                    i += 1;
-                }
-            }
-        }
-        self.row_of.clear();
-        let keys: Vec<String> = rows.iter().map(|&r| self.key_of(r)).collect();
-        if !self.visible_rows.is_empty() {
-            if let Some(top) = self.keys.get(self.visible_rows.start)
-                && let Some(start) = keys.iter().position(|k| k == top)
-            {
-                let len = self.visible_rows.len();
-                self.visible_rows = start..(start + len).min(rows.len());
-            } else {
-                self.visible_rows = 0..0;
-            }
-        }
-        self.keys = keys;
-        static KEYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        self.keys_rev = KEYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        for (i, &r) in rows.iter().enumerate() {
-            for side in [Side::Old, Side::New] {
-                if let Some(n) = self.row_line(r, side) {
-                    self.row_of.insert((r.file() as u32, side, n), i as u32);
-                }
-            }
-        }
-        self.rows = rows;
-    }
-
-    /// A row's key: the same for an unchanged or removed line in both modes, so switching
-    /// moves it rather than replacing it.
-    fn key_of(&self, r: Row) -> String {
-        match r {
-            Row::File(f) => format!("df{f}"),
-            Row::Note(f) => format!("df{f}.note"),
-            Row::Gap { f, gap } => format!("df{f}.g{gap}"),
-            Row::Ctx { f, old, .. } => format!("df{f}.c{old}"),
-            Row::Line { f, h, i } => {
-                let l = &self.files[f as usize].hunks[h as usize].lines[i as usize];
-                match l.kind {
-                    LineKind::Context => format!("df{f}.c{}", l.old.unwrap_or(0)),
-                    LineKind::Removed => format!("df{f}.o{}", l.old.unwrap_or(0)),
-                    LineKind::Added => format!("df{f}.n{}", l.new.unwrap_or(0)),
-                }
-            }
-            Row::Pair { f, h, del, .. } => format!("df{f}.o{}", self.files[f as usize].hunks[h as usize].lines[del as usize].old.unwrap_or(0)),
-        }
+        self.copy.step(side, cell, inside)
     }
 
     /// The digits `file`'s line numbers take.
@@ -868,161 +511,5 @@ impl DiffState {
     }
 }
 
-/// The unchanged ranges before each hunk of `f` and after its last.
-fn gaps(f: &FileDiff) -> Vec<Gap> {
-    let mut out = Vec::with_capacity(f.hunks.len() + 1);
-    let (mut old, mut new) = (1, 1);
-    for h in &f.hunks {
-        let first = h.first(Side::Old);
-        out.push(Gap { old, new, len: Some(first.saturating_sub(old)) });
-        old = h.end(Side::Old);
-        new = h.end(Side::New);
-    }
-    let len = f.old_len().map(|n| (n + 1).saturating_sub(old));
-    out.push(Gap { old, new, len: if f.hunks.is_empty() { Some(0) } else { len } });
-    out
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn numbered(n: u32) -> String {
-        (1..=n).map(|i| format!("line {i}\n")).collect()
-    }
-
-    fn sample() -> DiffState {
-        let old = numbered(100);
-        let new = old.replace("line 50\n", "line fifty\n");
-        DiffState::new(vec![FileDiff::from_texts("a.txt", &old, &new)])
-    }
-
-    fn shown(s: &DiffState) -> Vec<String> {
-        s.rows
-            .iter()
-            .map(|&r| match r {
-                Row::File(_) => "file".into(),
-                Row::Note(_) => "note".into(),
-                Row::Gap { gap, .. } => format!("gap{gap}:{}", s.hidden(0, gap as usize).unwrap()),
-                Row::Ctx { old, new, .. } => format!("{old}={new}"),
-                Row::Line { .. } | Row::Pair { .. } => {
-                    let (o, n) = (s.row_line(r, Side::Old), s.row_line(r, Side::New));
-                    format!("{}|{}", o.map_or("-".into(), |v| v.to_string()), n.map_or("-".into(), |v| v.to_string()))
-                }
-            })
-            .collect()
-    }
-
-    #[test]
-    fn collapsed_ranges_expand_by_twenty_and_all() {
-        let mut s = sample();
-        assert_eq!(shown(&s)[..3], ["file", "gap0:46", "47|47"]);
-        assert_eq!(s.hidden(0, 1), Some(47));
-        s.expand(0, 0, Expand::Up);
-        assert_eq!(s.hidden(0, 0), Some(26));
-        let rows = shown(&s);
-        assert_eq!(rows[1..4], ["gap0:26", "27=27", "28=28"]);
-        s.expand(0, 1, Expand::Down);
-        let rows = shown(&s);
-        let after = rows.iter().position(|r| r == "53|53").unwrap();
-        assert_eq!(rows[after + 1..after + 3], ["54=54", "55=55"]);
-        assert_eq!(rows.last().unwrap(), "gap1:27");
-        s.expand(0, 1, Expand::All);
-        assert_eq!(s.hidden(0, 1), Some(0));
-        assert_eq!(shown(&s).last().unwrap(), "100=100");
-        s.expand(0, 0, Expand::All);
-        assert_eq!(shown(&s).len(), 1 + 101);
-        assert_eq!(s.side_line(0, Side::Old, 10), Some("line 10"));
-        assert_eq!(s.side_line(0, Side::New, 50), Some("line fifty"));
-    }
-
-    #[test]
-    fn split_pairs_changes_and_keeps_keys() {
-        let old = "a\nb\nc\nd\n";
-        let new = "a\nB\nC\nX\nd\n";
-        let mut s = DiffState::new(vec![FileDiff::from_texts("x", old, new)]);
-        let unified = shown(&s);
-        assert_eq!(unified, ["file", "1|1", "2|-", "3|-", "-|2", "-|3", "-|4", "4|5"]);
-        let key_b = s.keys[2].clone();
-        s.set_mode(DiffMode::Split);
-        assert_eq!(shown(&s), ["file", "1|1", "2|2", "3|3", "-|4", "4|5"]);
-        assert_eq!(s.keys[2], key_b);
-    }
-
-    #[test]
-    fn line_selection_copies_one_side() {
-        let old = "keep\nold one\nold two\nend\n";
-        let new = "keep\nnew one\nnew two\nend\n";
-        let mut s = DiffState::new(vec![FileDiff::from_texts("x", old, new)]);
-        s.press_line(0, LineRef::new(Side::New, 1));
-        s.release_line();
-        s.shift = true;
-        s.press_line(0, LineRef::new(Side::New, 4));
-        s.release_line();
-        assert_eq!(s.selected_text().as_deref(), Some("keep\nnew one\nnew two\nend"));
-        s.set_selection(Some(LineRange { file: 0, start: LineRef::new(Side::Old, 3), end: LineRef::new(Side::Old, 2) }));
-        assert_eq!(s.selected_text().as_deref(), Some("old one\nold two"));
-        // Pressing the one selected line clears it, unless the press drags.
-        s.shift = false;
-        let one = LineRange::line(0, LineRef::new(Side::New, 1));
-        s.press_line(0, one.start);
-        s.release_line();
-        s.press_line(0, one.start);
-        assert_eq!(s.release_line(), None);
-        s.press_line(0, one.start);
-        s.release_line();
-        s.press_line(0, one.start);
-        s.drag_to(0, LineRef::new(Side::New, 2));
-        assert_eq!(s.release_line(), Some(LineRange { end: LineRef::new(Side::New, 2), ..one }));
-    }
-
-    #[test]
-    fn cancelling_a_gutter_drag_restores_the_selection_before_the_press() {
-        let mut s = sample();
-        for original in [None, Some(LineRange::line(0, LineRef::new(Side::Old, 2)))] {
-            s.set_selection(original);
-            s.press_line(0, LineRef::new(Side::New, 1));
-            s.drag_to(0, LineRef::new(Side::New, 3));
-            s.cancel_line();
-            assert_eq!(s.selection(), original);
-            assert!(!s.selecting && !s.unselect);
-        }
-    }
-
-    #[test]
-    fn copy_follows_the_hovered_side_unless_a_press_holds_the_other() {
-        let mut s = sample();
-        s.hover_text(Side::Old, "a", true);
-        assert_eq!(s.copy_side(), Side::Old);
-        // A drag that started on the old side enters a new-side cell: the old one stays held.
-        s.hover_text(Side::New, "b", true);
-        assert_eq!(s.copy_side(), Side::Old);
-        s.hover_text(Side::Old, "a", false);
-        s.hover_text(Side::New, "b", false);
-        s.hover_text(Side::New, "c", true);
-        assert_eq!(s.copy_side(), Side::New);
-    }
-
-    #[test]
-    fn the_visible_file_follows_rows_at_the_top() {
-        // Rows: f0 header 0, lines 1-2; f1 header 3, lines 4-5; f2 header 6, lines 7-8.
-        let files = (0..3).map(|i| FileDiff::from_texts(format!("f{i}"), "a\n", "b\n")).collect();
-        let mut s = DiffState::new(files);
-        assert_eq!(s.rows.len(), 9);
-        assert_eq!(s.set_visible_rows(0..6), (Some(0), false));
-        assert_eq!(s.sticky(), None);
-        // Scrolled past file 0's header: file 0 sticks at the top.
-        assert_eq!(s.set_visible_rows(1..7), (None, true));
-        assert_eq!((s.visible_file(), s.sticky()), (0, Some(0)));
-        // At file 1's header: file 1 is visible, its own header row is at the top.
-        assert_eq!(s.set_visible_rows(3..9), (Some(1), true));
-        assert_eq!((s.visible_file(), s.sticky()), (1, None));
-        // Past file 1's header: file 1 sticks.
-        assert_eq!(s.set_visible_rows(4..9), (None, true));
-        assert_eq!((s.visible_file(), s.sticky()), (1, Some(1)));
-        // A jump into file 2's lines.
-        assert_eq!(s.set_visible_rows(7..9), (Some(2), true));
-        assert_eq!((s.visible_file(), s.sticky()), (2, Some(2)));
-        assert_eq!(s.row_from(7, 25.0), Some(8));
-    }
-}
+mod tests;

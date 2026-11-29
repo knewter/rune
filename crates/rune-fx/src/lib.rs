@@ -11,6 +11,8 @@
 //! - Speeds never multiply raw time inside a shader without going through `Phase` on the caller side
 //!   when the speed animates; otherwise the phase jumps (no phase jump on speed change).
 
+#![forbid(unsafe_code)]
+
 mod binds;
 mod catalog;
 mod cpu;
@@ -20,6 +22,7 @@ mod params;
 mod pipes;
 mod renderer;
 mod sim;
+mod support;
 #[cfg(test)]
 mod tests;
 
@@ -77,6 +80,8 @@ pub use renderer::FxRenderer;
 pub use renderer::FxStats;
 pub use renderer::MaskPyramid;
 pub use rune_motion::Rect;
+pub use support::FxUnsupported;
+pub use support::fx_support;
 
 pub(crate) use pack::*;
 pub(crate) use params::corners;
@@ -148,33 +153,49 @@ impl Phase {
 pub struct Heat {
     pub attack: f32,
     pub cool: f32,
-    /// (time switched, heat at that time, on?)
-    last: (f32, f32, bool),
+    switch: Switch,
+}
+
+/// How a [`Heat`] was last switched: at time `since`, from heat `from`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Switch {
+    /// Cooling exponentially toward 0.
+    Off { since: f32, from: f32 },
+    /// Warming over `attack` to 1, then holding there.
+    On { since: f32, from: f32 },
 }
 
 impl Heat {
     pub fn new(attack: f32, cool: f32) -> Heat {
-        Heat { attack, cool, last: (0.0, 0.0, false) }
+        Heat { attack, cool, switch: Switch::Off { since: 0.0, from: 0.0 } }
     }
     pub fn set(&mut self, t: f32, on: bool) {
-        if on != self.last.2 {
-            self.last = (t, self.at(t), on);
-        }
+        self.switch = match (self.switch, on) {
+            (Switch::Off { .. }, true) => Switch::On { since: t, from: self.at(t) },
+            (Switch::On { .. }, false) => Switch::Off { since: t, from: self.at(t) },
+            (unchanged, _) => unchanged,
+        };
     }
     pub fn at(&self, t: f32) -> f32 {
-        let (t0, h0, on) = self.last;
-        let dt = (t - t0).max(0.0);
-        if on {
-            let k = (dt / self.attack.max(1e-3)).min(1.0);
-            let e = 1.0 - (1.0 - k).powi(3);
-            h0 + (1.0 - h0) * e
-        } else {
-            h0 * (-dt / self.cool.max(1e-3)).exp()
+        match self.switch {
+            Switch::On { since, from } => {
+                let k = ((t - since).max(0.0) / self.attack()).min(1.0);
+                let e = 1.0 - (1.0 - k).powi(3);
+                from + (1.0 - from) * e
+            }
+            Switch::Off { since, from } => from * (-(t - since).max(0.0) / self.cool.max(1e-3)).exp(),
         }
     }
-    /// Lit enough to keep ticking frames.
+    /// Still changing, so worth ticking frames for: warming up, or not yet cooled to nothing.
+    /// A light that has finished warming holds still.
     pub fn is_active(&self, t: f32) -> bool {
-        self.last.2 || self.at(t) > 1.0 / 512.0
+        match self.switch {
+            Switch::On { since, .. } => t < since + self.attack(),
+            Switch::Off { .. } => self.at(t) > 1.0 / 512.0,
+        }
+    }
+    fn attack(&self) -> f32 {
+        self.attack.max(1e-3)
     }
 }
 
@@ -257,14 +278,16 @@ impl<T: Copy> OneShots<T> {
 
 // ---------------------------------------------------------------- Fx / layers
 
-#[derive(Clone, Copy, Debug)]
+/// Not `Copy`: motion blur's samples (`MotionSamples`, about 2 KiB) are boxed so every other
+/// effect, and every `FxLayer`, stays small.
+#[derive(Clone, Debug)]
 pub enum Fx {
     Glow(GlowParams),
     Pulse(PulseParams),
     Electric(ElectricParams),
     Fire(FireParams),
     Distort(DistortParams),
-    MotionBlur(MotionBlurParams, MotionSamples),
+    MotionBlur(MotionBlurParams, Box<MotionSamples>),
     Shimmer(ShimmerParams),
     Sparkles(SparkleParams),
     Aurora(AuroraParams),
@@ -289,7 +312,7 @@ pub struct Source {
 /// Default unclipped rectangle for [`FxSlot::clip`], matching `rune::render::NO_CLIP`.
 pub const NO_CLIP: [f32; 4] = [-1e6, -1e6, 1e6, 1e6];
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct FxLayer {
     pub fx: Fx,
     pub shape: Shape,
@@ -301,6 +324,9 @@ pub struct FxLayer {
     /// 0..1, scales the layer's whole output (a retiring one-shot fades out with it).
     pub opacity: f32,
 }
+
+const _: () = assert!(std::mem::size_of::<Fx>() <= 168);
+const _: () = assert!(std::mem::size_of::<FxLayer>() <= 256);
 
 /// How an effect layer composites onto the target beneath it (`FxSlot::blend`).
 ///
@@ -396,7 +422,7 @@ impl Fx {
     pub fn fire(p: FireParams) -> Fx { Fx::Fire(p) }
     pub fn distort(p: DistortParams) -> Fx { Fx::Distort(p) }
     pub fn lens(p: LensParams) -> Fx { Fx::Distort(DistortParams::Lens(p)) }
-    pub fn motion_blur(p: MotionBlurParams, s: MotionSamples) -> Fx { Fx::MotionBlur(p, s) }
+    pub fn motion_blur(p: MotionBlurParams, s: MotionSamples) -> Fx { Fx::MotionBlur(p, Box::new(s)) }
     pub fn shimmer(p: ShimmerParams) -> Fx { Fx::Shimmer(p) }
     pub fn sparkles(p: SparkleParams) -> Fx { Fx::Sparkles(p) }
     pub fn aurora(p: AuroraParams) -> Fx { Fx::Aurora(p) }

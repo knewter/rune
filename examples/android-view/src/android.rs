@@ -2,6 +2,9 @@
 //! [`LayerHost`] for the life of the process: an activity (and its view and surface) comes and
 //! goes around it. Text is exchanged in UTF-16 offsets, as Android counts them.
 
+// JNI entry points and the native window are unsafe by nature; each block says what it relies on.
+#![allow(unsafe_code, clippy::undocumented_unsafe_blocks)]
+
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -400,8 +403,3 @@ pub extern "system" fn Java_systems_rune_androidtest_RuneView_nativeFieldInfo(en
     let _ = env.set_int_array_region(&arr, 0, &ints);
     arr.into_raw()
 }
-
-/// NativeActivity's entry point, which `android-activity` (through winit) names; this app has
-/// no NativeActivity, so it never runs.
-#[unsafe(no_mangle)]
-fn android_main(_app: rune::android::AndroidApp) {}

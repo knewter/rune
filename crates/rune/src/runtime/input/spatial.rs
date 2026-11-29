@@ -45,19 +45,15 @@ pub(super) fn nearest(from: [f32; 4], dir: Toward, rects: impl IntoIterator<Item
     }).min_by(|a, b| (a.1, a.2).partial_cmp(&(b.1, b.2)).unwrap_or(std::cmp::Ordering::Equal)).map(|(i, ..)| i)
 }
 
-impl<S: 'static> Runtime<S> {
-    /// D-pad arrows move focus by position (a television's remote). Off by default: a
-    /// keyboard's arrows keep moving within a group and Tab moves between groups.
-    pub fn set_spatial_arrows(&mut self, on: bool) {
-        self.spatial_arrows = on;
+impl RuntimeCore {
+    /// [`Runtime::set_spatial_arrows`](crate::Runtime::set_spatial_arrows).
+    pub(in crate::runtime) fn set_spatial_arrows(&mut self, on: bool) {
+        self.kbd.spatial_arrows = on;
     }
 
-    /// Whether a focused text field keeps its arrows (moving its caret) while arrows are
-    /// spatial. On by default. A television host turns it off while a field the remote reached
-    /// has no keyboard up, so the remote passes over the field rather than into it, and on
-    /// again once the person presses the field to type.
-    pub fn set_fields_keep_arrows(&mut self, on: bool) {
-        self.fields_keep_arrows = on;
+    /// [`Runtime::set_fields_keep_arrows`](crate::Runtime::set_fields_keep_arrows).
+    pub(in crate::runtime) fn set_fields_keep_arrows(&mut self, on: bool) {
+        self.kbd.fields_keep_arrows = on;
     }
 
     /// The focusable node an arrow from `from` lands on, or `None` at an edge. Inside a scroll
@@ -66,12 +62,12 @@ impl<S: 'static> Runtime<S> {
     /// past the list's end, the sidebar's machine beneath its scrolling places, is nearer than
     /// the row the list hides, and the remote skips that row.
     pub(super) fn spatial_target(&self, from: usize, dir: Toward) -> Option<usize> {
-        let at = *self.drawn.get(from)?;
-        let candidates = || (0..self.nodes.len())
-            .filter(move |&j| j != from && self.can_focus(j) && self.nodes[j].focus.order >= 0)
-            .filter_map(|j| Some((j, *self.drawn.get(j)?)));
+        let at = *self.paint.drawn.get(from)?;
+        let candidates = || (0..self.tree.nodes.len())
+            .filter(move |&j| j != from && self.can_focus(j) && self.tree.nodes[j].focus.order >= 0)
+            .filter_map(|j| Some((j, *self.paint.drawn.get(j)?)));
         if let Some(scroll) = self.scroll_around(from) {
-            let inside = candidates().filter(|&(j, _)| self.scroll_around(j).is_some_and(|s| self.within(s, scroll)));
+            let inside = candidates().filter(|&(j, _)| self.scroll_around(j).is_some_and(|s| self.inside_scroll(s, scroll)));
             if let Some(next) = nearest(at, dir, inside) { return Some(next); }
         }
         nearest(at, dir, candidates())
@@ -79,12 +75,13 @@ impl<S: 'static> Runtime<S> {
 
     /// The nearest scroll view around node `i`.
     fn scroll_around(&self, i: usize) -> Option<usize> {
-        std::iter::successors(self.nodes[i].parent, |&p| self.nodes[p].parent).find(|&p| self.nodes[p].scroll.is_some())
+        let nodes = &self.tree.nodes;
+        std::iter::successors(nodes[i].parent, |&p| nodes[p].parent).find(|&p| nodes[p].scroll.is_some())
     }
 
     /// Whether node `i` is `ancestor` or inside it.
-    fn within(&self, i: usize, ancestor: usize) -> bool {
-        std::iter::successors(Some(i), |&p| self.nodes[p].parent).any(|p| p == ancestor)
+    fn inside_scroll(&self, i: usize, ancestor: usize) -> bool {
+        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent).any(|p| p == ancestor)
     }
 }
 

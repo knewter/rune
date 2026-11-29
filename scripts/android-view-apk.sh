@@ -6,7 +6,7 @@
 #
 #   scripts/android-view-apk.sh [--debug]
 #
-# Needs what scripts/android-apk.sh needs, plus a JDK. RUNE_ANDROID_TARGET picks the ABI
+# Needs ANDROID_HOME (an NDK, build-tools and a platform) and a JDK. RUNE_ANDROID_TARGET picks the ABI
 # (aarch64-linux-android by default). The APK lands in target/android/android-view.apk.
 set -eu
 

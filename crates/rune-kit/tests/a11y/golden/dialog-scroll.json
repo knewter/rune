@@ -1,0 +1,101 @@
+{
+  "children": [
+    {
+      "children": [
+        {
+          "children": [
+            {
+              "children": [
+                {
+                  "actions": [
+                    "scroll-into-view"
+                  ],
+                  "children": [
+                    {
+                      "actions": [
+                        "scroll-into-view"
+                      ],
+                      "children": [
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "name": "Delete file?",
+                          "role": "label"
+                        },
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "name": "This can't be undone.",
+                          "role": "label"
+                        },
+                        {
+                          "actions": [
+                            "click",
+                            "focus",
+                            "scroll-into-view"
+                          ],
+                          "key": "close",
+                          "name": "Close",
+                          "role": "button",
+                          "states": [
+                            "focused"
+                          ]
+                        }
+                      ],
+                      "key": "header",
+                      "role": "group"
+                    },
+                    {
+                      "actions": [
+                        "scroll-into-view"
+                      ],
+                      "children": [
+                        {
+                          "actions": [
+                            "click",
+                            "focus",
+                            "scroll-into-view"
+                          ],
+                          "key": "confirm-delete",
+                          "name": "Delete",
+                          "role": "button"
+                        }
+                      ],
+                      "key": "body",
+                      "role": "group"
+                    }
+                  ],
+                  "description": "This can't be undone.",
+                  "key": "confirm-dialog",
+                  "name": "Delete file?",
+                  "role": "dialog",
+                  "states": [
+                    "modal"
+                  ]
+                }
+              ],
+              "key": "scroll",
+              "role": "scroll-view",
+              "states": [
+                "clips"
+              ]
+            }
+          ],
+          "key": "confirm-layer",
+          "role": "group"
+        }
+      ],
+      "key": "kit-root",
+      "role": "group"
+    },
+    {
+      "role": "status",
+      "states": [
+        "live-polite"
+      ]
+    }
+  ],
+  "role": "window"
+}
