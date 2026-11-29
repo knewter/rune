@@ -299,9 +299,9 @@ impl<S: 'static> Runtime<S> {
     /// what [`Cx::selection_rects`](crate::Cx::selection_rects) gives a view.
     #[inline(always)]
     pub fn selection_boxes(&self) -> Vec<[f32; 4]> { self.core().selection_boxes() }
-    /// The part of the window (x0, y0, x1, y1) the selection's texts show in
-    /// ([`Cx::selection_clip`](crate::Cx::selection_clip)). None with no selection, or before a
-    /// frame has drawn it.
+    /// The part of the window (x0, y0, x1, y1) the selection's texts show in, as drawn: the
+    /// window points [`Self::selection_handles`] are in ([`Cx::selection_clip`](crate::Cx::selection_clip)
+    /// gives it in layout points). None with no selection, or before a frame has drawn it.
     #[inline(always)]
     pub fn selection_clip(&self) -> Option<[f32; 4]> { self.core().selection_clip() }
     /// Whether the selection is the focused text field's range

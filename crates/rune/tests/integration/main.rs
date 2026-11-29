@@ -91,6 +91,7 @@ mod selectable_text_edges;
 mod selection_api;
 mod selection_copy_breaks;
 mod selection_group;
+mod selection_clip_zoom;
 mod selection_hidden;
 mod selection_rects_memo;
 mod selection_run;

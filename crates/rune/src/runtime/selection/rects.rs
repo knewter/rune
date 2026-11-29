@@ -147,6 +147,8 @@ impl<S> Cx<S> {
     /// selection (handles, a toolbar) keeps to it, and draws nothing for a box outside it.
     /// None with no selection. It is read with [`Self::selection_rects`] and is as old as the
     /// boxes that returned: a clip moves only when layout does, and the boxes move with it.
+    /// Like those boxes it is layout points, an ancestor's [`El::scale`](crate::El::scale) not
+    /// applied, so the two compare inside a zoomed page.
     #[inline(always)]
     pub fn selection_clip(&self) -> Option<[f32; 4]> {
         self.core.selection_clip()
@@ -336,7 +338,20 @@ impl RuntimeCore {
             Some(&(i, ..)) => (i, false),
             None => (self.selected_field(&self.tree.nodes)?, true),
         };
-        Some((self.selection_clip()?, self.tree.nodes[i].path.as_str().into(), field))
+        Some((self.clip_in_layout(i, self.selection_clip()?), self.tree.nodes[i].path.as_str().into(), field))
+    }
+
+    /// A window clip (x0, y0, x1, y1) as node `i`'s layout points read it, the space its line
+    /// boxes are given in (`Cx::selection_rects`): under an ancestor's `El::scale` the clip
+    /// drawn on the glass and the boxes laid out in the page differ by that scale.
+    fn clip_in_layout(&self, i: usize, clip: [f32; 4]) -> [f32; 4] {
+        let [lx, ly, ..] = self.laid_out(&self.tree.nodes, i);
+        let at = |x: f32, y: f32| {
+            let [u, v] = self.to_local(i, x, y);
+            [lx + u, ly + v]
+        };
+        let ([x0, y0], [x1, y1]) = (at(clip[0], clip[1]), at(clip[2], clip[3]));
+        [x0, y0, x1, y1]
     }
 
     /// Once a frame (or after scroll requests): a watched field selection moved since the view
