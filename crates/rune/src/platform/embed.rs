@@ -69,6 +69,9 @@ pub struct LayerHost<S: 'static> {
     rt: Runtime<S>,
     clock: FrameClock,
     suspended: bool,
+    /// The surface refused its last configuration and is owed another try before the next
+    /// frame ([`LayerHost::configure`]).
+    reconfigure: bool,
     /// Whether the embedding host shows file dialogs itself ([`LayerHost::host_file_dialogs`]).
     hosts_file_dialogs: bool,
     /// The surface's alpha mode before [`LayerHost::set_translucent`] first changed it.
@@ -137,7 +140,7 @@ impl<S: 'static> LayerHost<S> {
         let mode = wanted.unwrap_or(resting);
         if self.config.alpha_mode != mode {
             self.config.alpha_mode = mode;
-            if let Some(surface) = &self.surface { surface.configure(&self.gpu.device, &self.config); }
+            self.configure();
         }
         self.rt.transparent = wanted.is_some();
         self.rt.invalidate();
@@ -156,8 +159,8 @@ impl<S: 'static> LayerHost<S> {
         self.surface = None;
         let Some(target) = android_target(window) else { return Ok(()) };
         let surface = unsafe { self.gpu.instance.create_surface_unsafe(target).map_err(|e| format!("create_surface_unsafe: {e}"))? };
-        surface.configure(&self.gpu.device, &self.config);
         self.surface = Some(surface);
+        self.configure();
         Ok(())
     }
 
@@ -207,6 +210,7 @@ impl<S: 'static> LayerHost<S> {
             rt,
             clock: FrameClock::new(now),
             suspended: viewport.0 <= 0.0 || viewport.1 <= 0.0,
+            reconfigure: false,
             hosts_file_dialogs: false,
             #[cfg(target_os = "android")]
             resting_alpha: None,
@@ -255,6 +259,28 @@ impl<S: 'static> LayerHost<S> {
         &mut self.rt
     }
 
+    /// Configures the surface with the host's current configuration, without wgpu's panic.
+    ///
+    /// wgpu waits for the GPU to finish what was submitted before it reconfigures a surface,
+    /// and gives up after a bounded wait ("Failed to wait for GPU to come idle before
+    /// reconfiguring the Surface"): Android resizing a window while it animates into
+    /// picture-in-picture, or a rotation under load, is enough. Left to wgpu's default
+    /// handler that refusal is a panic across the host's FFI and the window never draws
+    /// again. Here it is remembered, and the next frame tries once more.
+    fn configure(&mut self) {
+        let Some(surface) = &self.surface else {
+            self.reconfigure = false;
+            return;
+        };
+        self.reconfigure = match crate::window::configure(surface, &self.gpu.device, &self.config) {
+            Ok(()) => false,
+            Err(error) => {
+                eprintln!("rune: the surface was not configured, and is tried again: {error}");
+                true
+            }
+        };
+    }
+
     /// Updates the viewport in points and display scale, reconfiguring the Metal swapchain only
     /// when its clamped device-pixel dimensions change.
     pub fn resize(&mut self, viewport: (f32, f32), scale: f32) {
@@ -270,7 +296,7 @@ impl<S: 'static> LayerHost<S> {
         if self.config.width != px_w || self.config.height != px_h {
             self.config.width = px_w;
             self.config.height = px_h;
-            if let Some(surface) = &self.surface { surface.configure(&self.gpu.device, &self.config); }
+            self.configure();
         }
         self.rt.set_viewport((px_w as f32 / scale, px_h as f32 / scale), scale);
     }
@@ -298,6 +324,15 @@ impl<S: 'static> LayerHost<S> {
         if self.suspended {
             return EmbedFrame::default();
         }
+        // A configuration the surface refused is tried again before anything is drawn into it:
+        // a frame drawn at the old size would be presented stretched, and one that cannot be
+        // configured yet is asked for again.
+        if self.reconfigure {
+            self.configure();
+            if self.reconfigure {
+                return EmbedFrame { animating: true, ..EmbedFrame::default() };
+            }
+        }
         let Some(surface) = &self.surface else { return EmbedFrame::default() };
         let t0 = Instant::now();
         // A compositor's own motion (a backdrop easing toward its tilt, a theme fade) is running
@@ -318,7 +353,7 @@ impl<S: 'static> LayerHost<S> {
         let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                surface.configure(&self.gpu.device, &self.config);
+                self.configure();
                 return EmbedFrame { animating: true, ..EmbedFrame::default() };
             }
             _ => return EmbedFrame { animating: animating || comp_animating || self.rt.wants_frame(), ..EmbedFrame::default() },
