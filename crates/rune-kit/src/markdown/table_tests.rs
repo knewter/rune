@@ -434,3 +434,35 @@ fn new_table_style_fields_affect_hash_and_invalidate_cache() {
     let r3 = RENDERS.with(Cell::get);
     assert!(r3 > r2, "toggling table_shrink must invalidate outer Markdown cache");
 }
+
+/// A table wider than the text scrolls sideways with its sides faded as a wide code block's are
+/// (`MarkdownStyle::wide_fade`), with or without a known text width (whose viewport also clips
+/// rounded: both reach the primitives it clips), and with a hard edge at `wide_fade(0.0)`.
+#[test]
+fn a_wide_table_fades_its_sides_as_a_wide_code_block_does() {
+    // Primitives clipped with a fade on their right edge (content hidden there), and whether
+    // they also carry the viewport's rounded clip.
+    let right_faded = |rt: &Runtime<(String, MarkdownStyle, f32, bool)>| -> Vec<bool> {
+        rt.instances.iter().filter(|i| rune::render::unpack_fade(i.fade).0[2] != 0.0).map(|i| i.fade[3] != 0).collect()
+    };
+    let fade = MarkdownStyle::neutral(true);
+    let hard = MarkdownStyle::neutral(true).wide_fade(0.0);
+    for (name, style, hard_style) in [
+        ("natural width", fade.clone(), hard.clone()),
+        ("text width", fade.text_width(300.0), hard.text_width(300.0)),
+    ] {
+        // Words too long to wrap, so the columns overflow even a known text width.
+        let src = concat!(
+            "| Identifier | Another_identifier | Third |\n",
+            "|---|---|---|\n",
+            "| an_unbreakable_identifier_that_is_long | another_unbreakable_identifier_value | yet_another_unbreakable_identifier |\n",
+        );
+        let rt = run_table(src, style, 300.0, true);
+        let faded = right_faded(&rt);
+        assert!(!faded.is_empty(), "{name}: the table's right side fades over what is hidden there");
+        if name == "text width" {
+            assert!(faded.iter().any(|&rounded| rounded), "{name}: and keeps the viewport's rounded clip");
+        }
+        assert!(right_faded(&run_table(src, hard_style, 300.0, true)).is_empty(), "{name}: wide_fade(0) is a hard edge");
+    }
+}

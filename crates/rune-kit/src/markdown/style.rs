@@ -524,8 +524,8 @@ impl MarkdownStyle {
         self.prose_width = (points.is_finite() && points > 0.0).then_some(points);
         self
     }
-    /// How far the sides of a code block that scrolls sideways ([`Markdown::scroll_wide`]) fade
-    /// out, in points: 12 by default, 0 for a hard edge as a web page's `overflow: auto` clips.
+    /// How far the sides of a code block or table that scrolls sideways ([`Markdown::scroll_wide`])
+    /// fade out, in points: 12 by default, 0 for a hard edge as a web page's `overflow: auto` clips.
     pub fn wide_fade(mut self, points: f32) -> Self {
         self.wide_fade = if points.is_finite() { points.max(0.0) } else { 0.0 };
         self

@@ -528,16 +528,25 @@ impl Renderer {
             // Capped at the natural width either way, so a row still streaming in can't widen
             // the frame in the viewport's max-content pass and shift every column.
             let frame = if s.table_full_width { frame.max_w(total + 2.0 * inset) } else { frame.w(total + 2.0 * inset) };
-            return col().key("scroll").w_full().scroll_x().child(frame);
+            return self.wide_viewport().child(frame);
         }
         frame
+    }
+
+    /// The sideways viewport a table wider than the text scrolls in, its sides fading as a wide
+    /// code block's do ([`MarkdownStyle::wide_fade`]).
+    fn wide_viewport(&self) -> El {
+        let viewport = col().key("scroll").w_full().scroll_x();
+        if self.s.wide_fade > 0.0 { viewport.scroll_edge_fade(self.s.wide_fade) } else { viewport }
     }
 
     /// `rows`, a table sized to the text width, scrolling sideways in `decor` when `over` it, with
     /// the style's scroll bar in room under it, as a web page's `overflow-x: auto` wrapper
     /// takes a classic scroll bar's height.
     fn wide_frame(&self, decor: El, rows: El, over: bool) -> El {
-        let viewport = col().key("scroll").w_full().scroll_x().clip_rounded(6.0).child(rows);
+        // The fade and the rounded clip are drawn together: the clip's radii and the fade's
+        // widths are separate words of each primitive the viewport clips.
+        let viewport = self.wide_viewport().clip_rounded(6.0).child(rows);
         let Some([thumb, hover]) = self.s.table_bar.filter(|_| over) else { return decor.child(viewport) };
         let bar = crate::ScrollBarStyle::native(thumb, hover).horizontal();
         decor.child(crate::ScrollBar::scroll_bar_styled(viewport, bar).pb(bar.strip()))
