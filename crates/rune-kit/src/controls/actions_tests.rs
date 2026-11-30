@@ -5,11 +5,13 @@ use super::*;
 const LONG: &str = "Always lease this screen to this agent";
 
 fn button_rect(wrap: bool, label: &'static str) -> [f32; 4] {
+    // A view is a `fn`, so what it draws is its state.
     let mut rt = Runtime::new(
-        (),
-        move |_: &(), _: &mut Cx<()>| {
+        (wrap, label),
+        |&(wrap, label): &(bool, &'static str), _: &mut Cx<(bool, &'static str)>| {
             let k = Kit::neutral(true);
-            col().w(160.0).child(Button::new(label).wrap_label(wrap).build(&k).key("b"))
+            // The root fills the window; the column inside it is 160 wide.
+            col().child(col().w(160.0).child(Button::new(label).wrap_label(wrap).build(&k).key("b")))
         },
         (400.0, 400.0),
         Env::new(true, 1.0),
