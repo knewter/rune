@@ -14,6 +14,21 @@ use crate::tooling::{AppSpec, runtime_for};
 
 static SHARED_GPU: OnceLock<Result<Arc<Gpu>, String>> = OnceLock::new();
 
+/// How long one frame waits for the GPU to finish what it was given before an owed surface
+/// configuration ([`LayerHost::settle_configuration`]). A frame that waits this long and finds
+/// work still running draws nothing and asks for the next frame, so the host's thread (Android's
+/// UI thread) is never held in wgpu's own unbounded wait.
+const SETTLE_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Frames in a row an owed configuration waits for the GPU to drain before it is made anyway,
+/// and wgpu's own wait decides: about a second and a half at [`SETTLE_WAIT`] each.
+const SETTLE_FRAMES: u32 = 30;
+
+/// Refusals in a row after which the surface itself is made again from the window it draws
+/// into: a swapchain wgpu could not replace is not asked a third time.
+#[cfg(target_os = "android")]
+const REMAKE_AFTER: u32 = 2;
+
 /// The insets an embedding host last reported (`LayerHost::set_safe_area`), in points.
 #[cfg(target_os = "android")]
 static SAFE_AREA: std::sync::Mutex<[f32; 4]> = std::sync::Mutex::new([0.0; 4]);
@@ -69,9 +84,20 @@ pub struct LayerHost<S: 'static> {
     rt: Runtime<S>,
     clock: FrameClock,
     suspended: bool,
-    /// The surface refused its last configuration and is owed another try before the next
-    /// frame ([`LayerHost::configure`]).
+    /// The surface is owed its configuration ([`LayerHost::config`]) before the next frame
+    /// draws: a new surface, a new size, a new alpha mode, an `Outdated` texture, or a refusal.
+    /// Only [`LayerHost::frame`] makes it ([`LayerHost::settle_configuration`]), so a resize from
+    /// the host never waits on the GPU, and several resizes in a row configure once.
     reconfigure: bool,
+    /// Frames the owed configuration has waited for the GPU to drain ([`SETTLE_FRAMES`]).
+    settle_frames: u32,
+    /// Configurations refused in a row since the last one the surface took.
+    refusals: u32,
+    /// The `ANativeWindow *` the surface was made from (0 for none), so a surface wgpu keeps
+    /// refusing can be made again from it ([`LayerHost::remake_surface`]). Held as an address so
+    /// the host's auto traits do not change; valid under [`set_android_native_window`](Self::set_android_native_window)'s contract.
+    #[cfg(target_os = "android")]
+    window: usize,
     /// Whether the embedding host shows file dialogs itself ([`LayerHost::host_file_dialogs`]).
     hosts_file_dialogs: bool,
     /// The surface's alpha mode before [`LayerHost::set_translucent`] first changed it.
@@ -119,7 +145,9 @@ impl<S: 'static> LayerHost<S> {
         wake: Waker,
     ) -> Result<Self, String> {
         let target = android_target(window).ok_or("null ANativeWindow pointer")?;
-        unsafe { Self::attach(target, spec, state, viewport, scale, dark, wake) }
+        let mut host = unsafe { Self::attach(target, spec, state, viewport, scale, dark, wake) }?;
+        host.window = window as usize;
+        Ok(host)
     }
 
     /// Whether frames keep their alpha, for a window Android shows over another app (a sheet
@@ -140,7 +168,7 @@ impl<S: 'static> LayerHost<S> {
         let mode = wanted.unwrap_or(resting);
         if self.config.alpha_mode != mode {
             self.config.alpha_mode = mode;
-            self.configure();
+            self.owe_configuration();
         }
         self.rt.transparent = wanted.is_some();
         self.rt.invalidate();
@@ -157,11 +185,38 @@ impl<S: 'static> LayerHost<S> {
     pub unsafe fn set_android_native_window(&mut self, window: *mut c_void) -> Result<(), String> {
         // The old swapchain goes before a new one is made on what may be the same window.
         self.surface = None;
+        self.window = 0;
+        self.reconfigure = false;
+        self.refusals = 0;
         let Some(target) = android_target(window) else { return Ok(()) };
         let surface = unsafe { self.gpu.instance.create_surface_unsafe(target).map_err(|e| format!("create_surface_unsafe: {e}"))? };
         self.surface = Some(surface);
-        self.configure();
+        self.window = window as usize;
+        // Configured by the next frame, at whatever size the host gives it before then: a new
+        // window comes with its own size (`resize` follows this call), and configuring here
+        // would make a swapchain at the old window's size only to replace it at once.
+        self.owe_configuration();
         Ok(())
+    }
+
+    /// Makes the surface again from the window it draws into, owing it its configuration.
+    #[cfg(target_os = "android")]
+    fn remake_surface(&mut self) {
+        let Some(target) = android_target(self.window as *mut c_void) else { return };
+        // The old swapchain goes before a new one is made on the same window.
+        self.surface = None;
+        // SAFETY: `self.window` is valid under `set_android_native_window`'s contract: the host
+        // replaces it (or passes null, which clears it) before it releases the window.
+        match unsafe { self.gpu.instance.create_surface_unsafe(target) } {
+            Ok(surface) => {
+                eprintln!("rune: the surface kept refusing its configuration and was made again");
+                self.surface = Some(surface);
+            }
+            Err(error) => eprintln!("rune: the surface could not be made again: {error}"),
+        }
+        self.reconfigure = true;
+        self.settle_frames = 0;
+        self.refusals = 0;
     }
 
     unsafe fn attach(
@@ -182,7 +237,8 @@ impl<S: 'static> LayerHost<S> {
         let srgb_blend = true;
         let (config, _) = crate::window::surface_config(&surface, &gpu.adapter, (px_w, px_h), srgb_blend)
             .ok_or_else(|| "the surface has no supported wgpu configuration".to_owned())?;
-        surface.configure(&gpu.device, &config);
+        // Not configured here: the first frame makes it ([`LayerHost::settle_configuration`]),
+        // where a refusal is tried again rather than being wgpu's panic across the host's FFI.
         let target_format = config.format.remove_srgb_suffix();
         // A device that refuses the renderer (a shader, a pipeline) is an error the host can
         // show, not wgpu's panic in its uncaptured-error handler across the host's FFI.
@@ -210,7 +266,11 @@ impl<S: 'static> LayerHost<S> {
             rt,
             clock: FrameClock::new(now),
             suspended: viewport.0 <= 0.0 || viewport.1 <= 0.0,
-            reconfigure: false,
+            reconfigure: true,
+            settle_frames: 0,
+            refusals: 0,
+            #[cfg(target_os = "android")]
+            window: 0,
             hosts_file_dialogs: false,
             #[cfg(target_os = "android")]
             resting_alpha: None,
@@ -259,14 +319,71 @@ impl<S: 'static> LayerHost<S> {
         &mut self.rt
     }
 
-    /// Configures the surface with the host's current configuration, without wgpu's panic.
+    /// Owes the surface its configuration: the next frame makes it. Repeated owing (a rotation
+    /// sends several sizes) configures once, at the last.
+    fn owe_configuration(&mut self) {
+        if !self.reconfigure {
+            self.settle_frames = 0;
+        }
+        self.reconfigure = self.surface.is_some();
+    }
+
+    /// Makes an owed configuration, once the GPU has finished what it was given. Returns
+    /// whether the frame may draw: false while the configuration is still owed.
     ///
-    /// wgpu waits for the GPU to finish what was submitted before it reconfigures a surface,
-    /// and gives up after a bounded wait ("Failed to wait for GPU to come idle before
-    /// reconfiguring the Surface"): Android resizing a window while it animates into
-    /// picture-in-picture, or a rotation under load, is enough. Left to wgpu's default
-    /// handler that refusal is a panic across the host's FFI and the window never draws
-    /// again. Here it is remembered, and the next frame tries once more.
+    /// wgpu-core's `Device::configure_surface` (wgpu-core 30.0.1, `device/resource.rs`) first
+    /// waits for the last submission (`maintain(PollType::wait_indefinitely())`) and answers
+    /// `GpuWaitTimeout` ("Failed to wait for GPU to come idle before reconfiguring the Surface")
+    /// when that wait comes back with the fence short of it (`WaitIdleError::Timeout`: the
+    /// driver's wait returned `VK_TIMEOUT`) or with work still tracked (`WaitSucceeded`). The
+    /// Pixel 10's PowerVR Vulkan answered it when Android resized or replaced the window while
+    /// the last frames were still on the GPU (a rotation, picture-in-picture, a return from the
+    /// background). So the GPU is let drain first, a bounded wait per frame and nothing drawn
+    /// meanwhile, and the configuration is made into an idle queue, where wgpu's own wait has
+    /// nothing to wait for. Past [`SETTLE_FRAMES`] it is made anyway; a refusal is owed again,
+    /// and on Android a surface refused `REMAKE_AFTER` times is made again from its window.
+    fn settle_configuration(&mut self) -> bool {
+        if !self.reconfigure {
+            return true;
+        }
+        if self.surface.is_none() {
+            #[cfg(target_os = "android")]
+            if self.window != 0 {
+                self.remake_surface();
+                return false;
+            }
+            self.reconfigure = false;
+            return true;
+        }
+        if self.settle_frames < SETTLE_FRAMES {
+            let drained = match self.gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(SETTLE_WAIT) }) {
+                Ok(status) => status.is_queue_empty(),
+                Err(wgpu::PollError::Timeout) => false,
+                // Nothing to wait on that this host can name; the configuration says what is wrong.
+                Err(_) => true,
+            };
+            if !drained {
+                self.settle_frames += 1;
+                return false;
+            }
+        }
+        self.configure();
+        self.settle_frames = 0;
+        if !self.reconfigure {
+            self.refusals = 0;
+            return true;
+        }
+        self.refusals += 1;
+        #[cfg(target_os = "android")]
+        if self.refusals >= REMAKE_AFTER {
+            self.remake_surface();
+        }
+        false
+    }
+
+    /// Configures the surface with the host's current configuration now, without wgpu's panic:
+    /// a refusal leaves it owed ([`LayerHost::reconfigure`]). Only
+    /// [`LayerHost::settle_configuration`] calls it, at the head of a frame.
     fn configure(&mut self) {
         let Some(surface) = &self.surface else {
             self.reconfigure = false;
@@ -296,7 +413,7 @@ impl<S: 'static> LayerHost<S> {
         if self.config.width != px_w || self.config.height != px_h {
             self.config.width = px_w;
             self.config.height = px_h;
-            self.configure();
+            self.owe_configuration();
         }
         self.rt.set_viewport((px_w as f32 / scale, px_h as f32 / scale), scale);
     }
@@ -324,14 +441,11 @@ impl<S: 'static> LayerHost<S> {
         if self.suspended {
             return EmbedFrame::default();
         }
-        // A configuration the surface refused is tried again before anything is drawn into it:
-        // a frame drawn at the old size would be presented stretched, and one that cannot be
-        // configured yet is asked for again.
-        if self.reconfigure {
-            self.configure();
-            if self.reconfigure {
-                return EmbedFrame { animating: true, ..EmbedFrame::default() };
-            }
+        // An owed configuration is made before anything is drawn into the surface: a frame drawn
+        // at the old size would be presented stretched, and one that cannot be configured yet is
+        // asked for again. No texture is held here, so none outlives a configuration.
+        if !self.settle_configuration() {
+            return EmbedFrame { animating: true, ..EmbedFrame::default() };
         }
         let Some(surface) = &self.surface else { return EmbedFrame::default() };
         let t0 = Instant::now();
@@ -352,8 +466,19 @@ impl<S: 'static> LayerHost<S> {
         let comp_animating = self.compositor.as_ref().is_some_and(|c| c.animating());
         let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.configure();
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                self.owe_configuration();
+                return EmbedFrame { animating: true, ..EmbedFrame::default() };
+            }
+            // A lost surface is made again from its window where there is one; a configuration
+            // alone cannot bring it back.
+            wgpu::CurrentSurfaceTexture::Lost => {
+                #[cfg(target_os = "android")]
+                if self.window != 0 {
+                    self.remake_surface();
+                    return EmbedFrame { animating: true, ..EmbedFrame::default() };
+                }
+                self.owe_configuration();
                 return EmbedFrame { animating: true, ..EmbedFrame::default() };
             }
             _ => return EmbedFrame { animating: animating || comp_animating || self.rt.wants_frame(), ..EmbedFrame::default() },
