@@ -1,9 +1,16 @@
-//! In-window backdrop blur (`El::backdrop_blur`, `KIND_BACKDROP_BLUR` records). At each record
+//! In-window backdrop blur (`El::backdrop_blur`, `KIND_BACKDROP_BLUR` records). At a record
 //! the pass splits (`ActivePass::split`) and copies what is below into the pooled backdrop, a
 //! dual-filter pyramid blurs it at half resolution inside the record's rect plus the blur's reach,
 //! and a composite quad draws the result inside the record's rounded rect and clip. The pyramid
-//! covers only that region, not the window, and grows to the largest one seen. Built on the
+//! covers only those regions, not the window, and grows to the largest seen. Built on the
 //! first record; frames without one never touch it.
+//!
+//! **One blur for the records that can share it.** Records that follow one another with
+//! nothing drawn between them over the later one's region, and whose regions stay apart at
+//! every level of the pyramid, are a group ([`groups`]): the first record's split copies
+//! every member's region, one pass per level blurs them all, and each member composites its
+//! own part. A frosted header and a frosted composer split the frame once and run one chain of
+//! passes, not one each.
 use bytemuck::{Pod, Zeroable};
 
 use super::*;
@@ -106,8 +113,66 @@ struct Record {
     levels: usize,
     /// Window device pixels blurred: the rect plus the blur's reach, inside the viewport.
     region: [f32; 4],
-    /// The pyramid's window origin, aligned to a texel of level `levels`.
+    /// The pyramid's window origin, aligned to a texel of its group's top level.
     origin: [f32; 2],
+    /// The records of its group, `records[group]`; the first one blurs for them all.
+    group: (usize, usize),
+}
+
+/// What [`groups`] needs of a record: where it is drawn, the region it blurs and its top level.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Placed {
+    pub(super) at: u32,
+    pub(super) region: [f32; 4],
+    pub(super) levels: usize,
+}
+
+/// Whether `[x0, y0, x1, y1]` rects meet.
+fn meet(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+}
+
+fn grow(r: [f32; 4], by: f32) -> [f32; 4] {
+    [r[0] - by, r[1] - by, r[2] + by, r[3] + by]
+}
+
+/// Where `instance` can draw, in window device pixels `[x0, y0, x1, y1]`: its rect (a shadow's
+/// reach past it) within its clip.
+fn drawn(instance: &Instance) -> [f32; 4] {
+    let [x, y, w, h] = instance.rect;
+    let reach = if instance.params[1] == KIND_SHADOW { instance.params[2].abs() * 3.0 } else { 0.0 };
+    let r = grow([x, y, x + w, y + h], reach);
+    let c = instance.clip;
+    [r[0].max(c[0]), r[1].max(c[1]), r[2].min(c[2]), r[3].min(c[3])]
+}
+
+/// The runs of `placed` (in draw order) that can share one blur: a record joins the run before
+/// it when nothing drawn from the run's first record up to it (the members' own composites
+/// included) lands in its region, no layer opens or closes between them, and its region and
+/// every member's stay apart at each level they both blur, taps' reach included, so one
+/// pyramid holds them all. Returns `[start, end)` index ranges into `placed`.
+pub(super) fn groups(placed: &[Placed], instances: &[Instance]) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (k, record) in placed.iter().enumerate() {
+        let joins = runs.last().is_some_and(|&(start, _)| {
+            let lead = placed[start].at as usize;
+            let between = instances.get(lead..record.at as usize).unwrap_or(&[]);
+            let clear = between.iter().all(|i| {
+                i.params[1] != KIND_LAYER && i.params[1] != KIND_LAYER_END && !meet(drawn(i), record.region)
+            });
+            clear && placed[start..k].iter().all(|other| {
+                // Level m's scissor reaches two texels of `2 << m` device pixels past a region,
+                // plus one for its rounding to whole texels.
+                let m = other.levels.min(record.levels);
+                !meet(grow(other.region, 3.0 * (2u32 << m) as f32), record.region)
+            })
+        });
+        match runs.last_mut() {
+            Some(run) if joins => run.1 = k + 1,
+            _ => runs.push((k, k + 1)),
+        }
+    }
+    runs
 }
 
 struct Pyramid {
@@ -312,6 +377,12 @@ pub(super) struct BackdropBlur {
     /// The down pass into level 0, reading the pooled backdrop of each format.
     first: Vec<(wgpu::TextureFormat, wgpu::BindGroup)>,
     records: Vec<Record>,
+    /// The group whose blur this frame's encoding last ran, by its first record: a member
+    /// composites only after its group's first record blurred for it.
+    blurred: std::cell::Cell<Option<usize>>,
+    /// Pyramid passes encoded since the renderer was made, for tests.
+    #[cfg(test)]
+    pub(super) passes: std::cell::Cell<usize>,
 }
 
 /// The up chain's start level `n` (1..=top) and the share of level `n` that gives `sigma`.
@@ -349,6 +420,9 @@ impl BackdropBlur {
         BackdropBlur {
             down, up, level_layout, result_layout, composite_layout, composite, composite_precompiled,
             composites, sampler, dummy, uniforms, capacity, pyramid: None, first: Vec::new(), records: Vec::new(),
+            blurred: std::cell::Cell::new(None),
+            #[cfg(test)]
+            passes: std::cell::Cell::new(0),
         }
     }
 
@@ -461,21 +535,23 @@ impl BackdropBlur {
         self.pyramid = Some(Pyramid { size, down, up, down_binds, up_binds, result });
     }
 
-    /// Records the pyramid passes for `record`, reading the backdrop of `format`.
-    fn encode(&self, encoder: &mut wgpu::CommandEncoder, format: wgpu::TextureFormat, record: &Record) {
+    /// Records the pyramid passes for `group`, reading the backdrop of `format`: one pass per
+    /// level, each drawing every member that blurs at that level inside its own scissor.
+    fn encode(&self, encoder: &mut wgpu::CommandEncoder, format: wgpu::TextureFormat, group: &[Record]) {
         let (Some(pyramid), Some((_, first))) = (&self.pyramid, self.first.iter().find(|(f, _)| *f == format)) else { return };
-        let scissor = |m: usize| {
+        let scissor = |record: &Record, m: usize| {
             let (x, y, r, b) = level_scissor(record.region, record.origin, pyramid.size, m);
             (x, y, r - x, b - y)
         };
-        let mut run = |pipeline: &wgpu::RenderPipeline, dst: &wgpu::TextureView, bind: &wgpu::BindGroup, m: usize, uniform: usize| {
+        let run = |encoder: &mut wgpu::CommandEncoder, pipeline: &wgpu::RenderPipeline, dst: &wgpu::TextureView, m: usize,
+                   draws: &mut dyn Iterator<Item = (&Record, &wgpu::BindGroup, usize)>| {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("backdrop blur"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: dst,
                     depth_slice: None,
                     resolve_target: None,
-                    // Taps never read past the scissor, so nothing outside it needs loading.
+                    // Taps never read past the scissors, so nothing outside them needs loading.
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
@@ -483,19 +559,28 @@ impl BackdropBlur {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            let (x, y, w, h) = scissor(m);
-            pass.set_scissor_rect(x, y, w, h);
+            #[cfg(test)]
+            self.passes.set(self.passes.get() + 1);
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, bind, &[((record.slot * SLOTS + uniform) as u64 * SLOT) as u32]);
-            pass.draw(0..3, 0..1);
+            for (record, bind, uniform) in draws {
+                let (x, y, w, h) = scissor(record, m);
+                pass.set_scissor_rect(x, y, w, h);
+                pass.set_bind_group(0, bind, &[((record.slot * SLOTS + uniform) as u64 * SLOT) as u32]);
+                pass.draw(0..3, 0..1);
+            }
         };
-        let n = record.levels;
-        for m in 0..=n {
-            if m == 0 { run(&self.down, &pyramid.down[0], first, 0, MIPS as usize) } else { run(&self.down, &pyramid.down[m], &pyramid.down_binds[m - 1], m, m) }
+        let top = group.iter().map(|r| r.levels).max().unwrap_or(0);
+        for m in 0..=top {
+            let bind = if m == 0 { first } else { &pyramid.down_binds[m - 1] };
+            let uniform = if m == 0 { MIPS as usize } else { m };
+            run(encoder, &self.down, &pyramid.down[m], m,
+                &mut group.iter().filter(|r| r.levels >= m).map(|r| (r, bind, uniform)));
         }
-        for m in (0..n).rev() {
+        for m in (0..top).rev() {
             let (from_down, from_up) = &pyramid.up_binds[m];
-            run(&self.up, &pyramid.up[m], if m + 1 == n { from_down } else { from_up.as_ref().unwrap() }, m, m);
+            run(encoder, &self.up, &pyramid.up[m], m, &mut group.iter().filter(|r| r.levels > m).map(|r| {
+                (r, if m + 1 == r.levels { from_down } else { from_up.as_ref().unwrap() }, m)
+            }));
         }
     }
 }
@@ -506,9 +591,9 @@ impl Renderer {
     }
 
     /// Builds what this frame's backdrop blur records need and writes their pyramid uniforms.
-    pub(super) fn prepare_backdrop_blur(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, (vw, vh): (u32, u32)) {
+    pub(super) fn prepare_backdrop_blur(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[Instance], (vw, vh): (u32, u32)) {
         let any = self.effects.iter().any(|(_, i)| i.kind() == Some(Kind::BackdropBlur));
-        if let Some(b) = &mut self.backdrop_blur { b.records.clear(); }
+        if let Some(b) = &mut self.backdrop_blur { b.records.clear(); b.blurred.set(None); }
         if !any || vw == 0 || vh == 0 { return; }
         let staging = self.uploads.staging(device, queue);
         if self.backdrop_blur.is_none() {
@@ -528,25 +613,39 @@ impl Renderer {
         let (corner, held) = self.backdrops.iter().find(|b| b.format == self.format).map_or(([0.0; 2], [vw as f32, vh as f32]), |b| {
             ([b.origin[0] as f32, b.origin[1] as f32], [b.texture.width() as f32, b.texture.height() as f32])
         });
-        let mut placed = Vec::new();
-        let mut need = [STEP; 2];
+        let mut placed: Vec<(Placed, f32)> = Vec::new();
         let records = self.effects.iter().filter(|(_, i)| i.kind() == Some(Kind::BackdropBlur));
         for (at, i) in records {
             let Some(plan) = plan_region(i, (vw, vh)) else { continue };
-            for k in 0..2 { need[k] = need[k].max(plan.size[k]); }
-            placed.push((*at, plan.levels, plan.share, plan.region, plan.origin));
+            placed.push((Placed { at: *at, region: plan.region, levels: plan.levels }, plan.share));
         }
         if placed.is_empty() { return; }
         let slots = blur.ensure_capacity(device, placed.len(), &self.backdrops);
         placed.truncate(slots);
         if placed.is_empty() { return; }
+        let runs = groups(&placed.iter().map(|(p, _)| *p).collect::<Vec<_>>(), instances);
+        // Each group's origin sits on its top level's texel grid, so the blur stays put while
+        // content scrolls under it; a finer level's grid divides it.
+        let mut origins = vec![[0.0f32; 2]; placed.len()];
+        let mut need = [STEP; 2];
+        for &(start, end) in &runs {
+            let members = &placed[start..end];
+            let align = (2u32 << members.iter().map(|(p, _)| p.levels).max().unwrap_or(1)) as f32;
+            let low = |k: usize| members.iter().map(|(p, _)| p.region[k]).fold(f32::INFINITY, f32::min);
+            let origin = [(low(0) / align).floor() * align, (low(1) / align).floor() * align];
+            for (p, _) in members {
+                for k in 0..2 { need[k] = need[k].max((((p.region[k + 2] - origin[k]) / 2.0).ceil() as u32).next_multiple_of(STEP)); }
+            }
+            origins[start..end].fill(origin);
+        }
         // The window plus the most an aligned origin can sit before it.
         let cap = [vw, vh].map(|v| (v.div_ceil(2) + STEP).next_multiple_of(STEP));
         blur.ensure_pyramid(device, need, cap);
         let Some(pyramid) = &blur.pyramid else { return };
         let extent = [pyramid.size[0] as f32 * 2.0, pyramid.size[1] as f32 * 2.0];
         let mut levels_data = vec![0u8; placed.len() * SLOTS * SLOT as usize];
-        for (slot, (at, n, share, region, origin)) in placed.into_iter().enumerate() {
+        for (slot, ((placed, share), origin)) in placed.into_iter().zip(origins).enumerate() {
+            let Placed { at, region, levels: n } = placed;
             let inside = [(region[0] - origin[0]) / extent[0], (region[1] - origin[1]) / extent[1],
                 (region[2] - origin[0]) / extent[0], (region[3] - origin[1]) / extent[1]];
             let place = [origin[0], origin[1], extent[0], extent[1]];
@@ -563,7 +662,8 @@ impl Renderer {
                 let at = (slot * SLOTS + m) * SLOT as usize;
                 levels_data[at..at + std::mem::size_of::<Level>()].copy_from_slice(bytemuck::bytes_of(&level));
             }
-            blur.records.push(Record { at, slot, levels: n, region, origin });
+            let group = runs.iter().copied().find(|&(start, end)| (start..end).contains(&slot)).unwrap_or((slot, slot + 1));
+            blur.records.push(Record { at, slot, levels: n, region, origin, group });
         }
         staging.write_buffer(&blur.uniforms, 0, &levels_data);
     }
@@ -581,11 +681,23 @@ impl Renderer {
         let edge = |v: f32, o: f32, max: u32| (v - o).clamp(0.0, max as f32) as u32;
         let (x0, y0) = (edge(r[0].max(c[0]).floor(), origin[0], size[0]), edge(r[1].max(c[1]).floor(), origin[1], size[1]));
         let (x1, y1) = (edge((r[0] + r[2]).min(c[2]).ceil(), origin[0], size[0]), edge((r[1] + r[3]).min(c[3]).ceil(), origin[1], size[1]));
-        if x1 <= x0 || y1 <= y0 { return; }
-        let split = pass.split(self, format, origin, size, target.is_some(), Some(record.region), |encoder, backdrop| {
-            blur.encode(encoder, backdrop.format, record);
-        });
-        if split.is_none() { return; }
+        let shown = x1 > x0 && y1 > y0;
+        // A group's first record blurs for every member, whether or not it shows itself.
+        let (start, end) = record.group;
+        if k == start {
+            blur.blurred.set(None);
+            if !shown && end == start + 1 { return; }
+            let group = &blur.records[start..end];
+            let copies: Vec<[f32; 4]> = group.iter().map(|r| r.region).collect();
+            let split = pass.split(self, format, origin, size, target.is_some(), &copies, |encoder, backdrop| {
+                blur.encode(encoder, backdrop.format, group);
+            });
+            if split.is_none() { return; }
+            blur.blurred.set(Some(start));
+        } else if blur.blurred.get() != Some(start) {
+            return;
+        }
+        if !shown { return; }
         let scope = pass.scissor();
         let [sx, sy, sw, sh] = scope.unwrap_or([0, 0, size[0], size[1]]);
         let (x0, y0, x1, y1) = (x0.max(sx), y0.max(sy), x1.min(sx + sw), y1.min(sy + sh));

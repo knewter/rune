@@ -288,11 +288,19 @@ impl Surface for NativeSurface {
             .map(|i| Arc::new(Mutex::new(SwapchainPresentSemaphores::new(&device.shared, i))))
             .collect::<Vec<_>>();
 
+        // One identity per image for the swapchain's life, so the views and framebuffers the
+        // device keeps for an image are found again on its next acquire (`framebuffer_cache`).
+        let identities = images
+            .iter()
+            .map(|_| device.shared.texture_identity_factory.next())
+            .collect();
+
         Ok(Box::new(NativeSwapchain {
             raw,
             functor,
             device: Arc::clone(&device.shared),
             images,
+            identities,
             fence,
             config: config.clone(),
             acquire_semaphores,
@@ -317,6 +325,8 @@ pub(crate) struct NativeSwapchain {
     functor: khr::swapchain::Device,
     device: Arc<DeviceShared>,
     images: Vec<vk::Image>,
+    /// Each image's identity, the same on every acquire.
+    identities: Vec<crate::vulkan::ResourceIdentity<vk::Image>>,
     /// Fence used to wait on the acquired image.
     fence: Option<vk::Fence>,
     config: crate::SurfaceConfiguration,
@@ -394,6 +404,10 @@ impl Swapchain for NativeSwapchain {
         if let Some(fence) = self.fence {
             unsafe { device.shared.raw.destroy_fence(fence, None) }
         }
+
+        // The device is idle: the shared views of these images, and the framebuffers over
+        // them, can go.
+        unsafe { device.shared.release_surface_views(&self.identities) };
 
         // Drop the swapchain's own Arc references to its semaphores. Each semaphore wrapper
         // owns an `Arc<DeviceShared>` and calls `vkDestroySemaphore` in `Drop` when its final
@@ -516,7 +530,7 @@ impl Swapchain for NativeSwapchain {
             return Err(crate::SurfaceError::Outdated);
         }
 
-        let identity = self.device.texture_identity_factory.next();
+        let identity = self.identities[index as usize];
 
         let texture = crate::vulkan::SurfaceTexture {
             index,
@@ -531,6 +545,7 @@ impl Swapchain for NativeSwapchain {
                     depth: 1,
                 },
                 identity,
+                surface_image: true,
             },
             metadata: Box::new(NativeSurfaceTextureMetadata {
                 acquire_semaphores: acquire_semaphore_arc,

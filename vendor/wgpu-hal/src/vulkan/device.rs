@@ -314,6 +314,7 @@ impl super::Device {
             format: desc.format,
             copy_size: desc.copy_extent(),
             identity,
+            surface_image: false,
         }
     }
 
@@ -1278,14 +1279,36 @@ impl crate::Device for super::Device {
             vk_info = vk_info.push_next(&mut image_view_info);
         }
 
-        let raw = unsafe { self.shared.raw.create_image_view(&vk_info, None) }
-            .map_err(super::map_host_device_oom_and_ioca_err)?;
-
-        if let Some(label) = desc.label {
-            unsafe { self.shared.set_object_name(raw, label) };
-        }
-
-        let identity = self.shared.texture_view_identity_factory.next();
+        let make = || -> Result<super::IdentifiedTextureView, crate::DeviceError> {
+            let raw = unsafe { self.shared.raw.create_image_view(&vk_info, None) }
+                .map_err(super::map_host_device_oom_and_ioca_err)?;
+            if let Some(label) = desc.label {
+                unsafe { self.shared.set_object_name(raw, label) };
+            }
+            let identity = self.shared.texture_view_identity_factory.next();
+            Ok(super::IdentifiedTextureView { raw, identity })
+        };
+        // A swapchain image's view is made once and shared by every frame that asks for
+        // the same one, so the framebuffers over it are kept too (`framebuffer_cache`).
+        let shared = texture.surface_image;
+        let super::IdentifiedTextureView { raw, identity } = if shared {
+            let key = super::framebuffer_cache::SurfaceViewKey {
+                texture: texture.identity,
+                format: raw_format,
+                view_type: conv::map_view_dimension(desc.dimension),
+                range: [
+                    subresource_range.aspect_mask.as_raw(),
+                    subresource_range.base_mip_level,
+                    subresource_range.level_count,
+                    subresource_range.base_array_layer,
+                    subresource_range.layer_count,
+                ],
+                usage: conv::map_texture_usage(desc.usage),
+            };
+            self.shared.surface_views.lock().get_or_create(key, make)?
+        } else {
+            make()?
+        };
 
         self.counters.texture_views.add(1);
 
@@ -1299,10 +1322,17 @@ impl crate::Device for super::Device {
             dimension: desc.dimension,
             texture_identity: texture.identity,
             view_identity: identity,
+            shared,
         })
     }
     unsafe fn destroy_texture_view(&self, view: super::TextureView) {
-        unsafe { self.shared.raw.destroy_image_view(view.raw, None) };
+        // A shared swapchain view goes with its swapchain's images.
+        if !view.shared {
+            unsafe {
+                self.shared.evict_framebuffers(view.view_identity);
+                self.shared.raw.destroy_image_view(view.raw, None);
+            }
+        }
 
         self.counters.texture_views.sub(1);
     }
@@ -1396,7 +1426,6 @@ impl crate::Device for super::Device {
             discarded: Vec::new(),
             rpass_debug_marker_active: false,
             end_of_pass_timer_query: None,
-            framebuffers: Default::default(),
             temp_texture_views: Default::default(),
             counters: Arc::clone(&self.counters),
             current_pipeline_is_multiview: false,

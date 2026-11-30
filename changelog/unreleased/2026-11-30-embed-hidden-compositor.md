@@ -1,0 +1,1 @@
+- `LayerHost::wants_frame` no longer counts a compositor's motion while the host has no surface or an empty viewport (`LayerHost::visible`), and `EmbedFrame::composing_only` says when the compositor's own motion is the only reason to draw again, so a host can pace those frames below the display's rate.

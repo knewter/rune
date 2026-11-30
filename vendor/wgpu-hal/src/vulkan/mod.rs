@@ -30,6 +30,7 @@ pub mod conv;
 mod descriptor;
 mod device;
 mod drm;
+mod framebuffer_cache;
 mod instance;
 mod sampler;
 mod semaphore_list;
@@ -527,6 +528,11 @@ struct DeviceShared {
     workarounds: Workarounds,
     features: wgt::Features,
     render_passes: Mutex<FastHashMap<RenderPassKey, vk::RenderPass>>,
+    /// Framebuffers, kept until one of their attachments is destroyed (`framebuffer_cache`).
+    framebuffers: Mutex<framebuffer_cache::FramebufferCache>,
+    /// One view per swapchain image and descriptor, kept until the swapchain releases its
+    /// images (`framebuffer_cache`).
+    surface_views: Mutex<framebuffer_cache::SurfaceViews>,
     sampler_cache: Mutex<sampler::SamplerCache>,
     memory_allocations_counter: InternalCounter,
 
@@ -545,8 +551,37 @@ struct DeviceShared {
     drop_guard: Option<crate::DropGuard>,
 }
 
+impl DeviceShared {
+    /// Destroys every cached framebuffer that draws into `view`. Called as the view is
+    /// destroyed, when no submitted work refers to it any more.
+    unsafe fn evict_framebuffers(&self, view: ResourceIdentity<vk::ImageView>) {
+        let gone = self.framebuffers.lock().evict(view);
+        for raw in gone {
+            unsafe { self.raw.destroy_framebuffer(raw, None) };
+        }
+    }
+
+    /// Destroys the shared views of the swapchain images in `images`, and the framebuffers
+    /// over them. Called when the swapchain releases its images, after the device is idle.
+    unsafe fn release_surface_views(&self, images: &[ResourceIdentity<vk::Image>]) {
+        let gone = self.surface_views.lock().release(images);
+        for view in gone {
+            unsafe {
+                self.evict_framebuffers(view.identity);
+                self.raw.destroy_image_view(view.raw, None);
+            }
+        }
+    }
+}
+
 impl Drop for DeviceShared {
     fn drop(&mut self) {
+        for raw in self.framebuffers.get_mut().drain() {
+            unsafe { self.raw.destroy_framebuffer(raw, None) };
+        }
+        for view in self.surface_views.get_mut().drain() {
+            unsafe { self.raw.destroy_image_view(view.raw, None) };
+        }
         for &raw in self.render_passes.lock().values() {
             unsafe { self.raw.destroy_render_pass(raw, None) };
         }
@@ -829,6 +864,8 @@ pub struct Texture {
     format: wgt::TextureFormat,
     copy_size: crate::CopyExtent,
     identity: ResourceIdentity<vk::Image>,
+    /// A swapchain image: its views are shared and kept by the device (`framebuffer_cache`).
+    surface_image: bool,
 
     // The `drop_guard` field must be the last field of this struct so it is dropped last.
     // Do not add new fields after it.
@@ -865,6 +902,8 @@ pub struct TextureView {
     dimension: wgt::TextureViewDimension,
     texture_identity: ResourceIdentity<vk::Image>,
     view_identity: ResourceIdentity<vk::ImageView>,
+    /// A swapchain image's view, owned by the device's `surface_views` rather than by this.
+    shared: bool,
 }
 
 impl crate::DynTextureView for TextureView {}
@@ -1089,7 +1128,6 @@ pub struct CommandEncoder {
     /// the given pool & location.
     end_of_pass_timer_query: Option<(vk::QueryPool, u32)>,
 
-    framebuffers: FastHashMap<FramebufferKey, vk::Framebuffer>,
     temp_texture_views: FastHashMap<TempTextureViewKey, IdentifiedTextureView>,
 
     counters: Arc<wgt::HalCounters>,
@@ -1116,12 +1154,11 @@ impl Drop for CommandEncoder {
             self.device.raw.destroy_command_pool(self.raw, None);
         }
 
-        for (_, fb) in self.framebuffers.drain() {
-            unsafe { self.device.raw.destroy_framebuffer(fb, None) };
-        }
-
         for (_, view) in self.temp_texture_views.drain() {
-            unsafe { self.device.raw.destroy_image_view(view.raw, None) };
+            unsafe {
+                self.device.evict_framebuffers(view.identity);
+                self.device.raw.destroy_image_view(view.raw, None);
+            }
         }
 
         self.counters.command_encoders.sub(1);

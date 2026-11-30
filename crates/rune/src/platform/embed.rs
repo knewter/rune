@@ -114,6 +114,10 @@ pub struct EmbedFrame {
     pub wake_after_secs: Option<f64>,
     /// CPU time spent stepping layout/motion and encoding GPU work, in microseconds.
     pub cpu_us: u64,
+    /// Whether the only thing asking for the next tick is the compositor's own motion (an
+    /// effect behind the window), not the runtime's: no spring, scroll, input or binding.
+    /// A host may pace such frames below the display's rate.
+    pub composing_only: bool,
 }
 
 const _: fn() = || {
@@ -128,6 +132,7 @@ impl From<FrameSummary> for EmbedFrame {
             animating: s.animating,
             wake_after_secs: s.wake_after_secs,
             cpu_us: s.cpu_us,
+            composing_only: s.composing_only,
         }
     }
 }
@@ -696,8 +701,19 @@ impl<S: 'static> LayerHost<S> {
     /// Whether the window needs another frame to show its state: what [`EmbedFrame::animating`]
     /// said, asked again after the host changed the runtime itself since that frame
     /// ([`Runtime::update`], [`Runtime::invalidate`], input).
+    ///
+    /// A compositor's motion counts only while there is a surface to show it on: with none (the
+    /// app in the background, the screen off) nobody sees it move, and asking for frames for it
+    /// would tick the display for nothing.
     pub fn wants_frame(&self) -> bool {
-        self.compositor.as_ref().is_some_and(|c| c.animating()) || self.core.reconfigure_owed() || self.rt.core().wants_frame()
+        (self.visible() && self.compositor.as_ref().is_some_and(|c| c.animating()))
+            || self.core.reconfigure_owed()
+            || self.rt.core().wants_frame()
+    }
+
+    /// Whether frames can be shown: a surface is attached and the host is not suspended.
+    pub fn visible(&self) -> bool {
+        self.core.surface.is_some() && !self.core.suspended
     }
 
     /// Detaches and drops the active GPU swapchain surface while keeping the Rune [`Runtime`],

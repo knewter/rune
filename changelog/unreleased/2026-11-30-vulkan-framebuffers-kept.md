@@ -1,0 +1,1 @@
+- Vulkan (vendored wgpu-hal): framebuffers live on the device across frames and are destroyed with the views they draw into, and each swapchain image keeps one view for the swapchain's life. A frame that draws the same passes into the same images makes no framebuffer; on PowerVR each had allocated and freed a render target, about half of a phone's CPU in an idle chat.

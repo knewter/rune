@@ -56,26 +56,16 @@ impl super::CommandEncoder {
         &mut self,
         key: super::FramebufferKey,
     ) -> Result<vk::Framebuffer, crate::DeviceError> {
-        Ok(match self.framebuffers.entry(key) {
-            Entry::Occupied(e) => *e.get(),
-            Entry::Vacant(e) => {
-                let super::FramebufferKey {
-                    raw_pass,
-                    ref attachment_views,
-                    attachment_identities: _,
-                    extent,
-                } = *e.key();
-
-                let vk_info = vk::FramebufferCreateInfo::default()
-                    .render_pass(raw_pass)
-                    .width(extent.width)
-                    .height(extent.height)
-                    .layers(extent.depth_or_array_layers)
-                    .attachments(attachment_views);
-
-                let raw = unsafe { self.device.raw.create_framebuffer(&vk_info, None).unwrap() };
-                *e.insert(raw)
-            }
+        let raw = &self.device.raw;
+        self.device.framebuffers.lock().get_or_create(key, |key| {
+            let vk_info = vk::FramebufferCreateInfo::default()
+                .render_pass(key.raw_pass)
+                .width(key.extent.width)
+                .height(key.extent.height)
+                .layers(key.extent.depth_or_array_layers)
+                .attachments(&key.attachment_views);
+            unsafe { raw.create_framebuffer(&vk_info, None) }
+                .map_err(super::map_host_device_oom_err)
         })
     }
 
@@ -181,10 +171,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         self.free
             .extend(cmd_bufs.into_iter().map(|cmd_buf| cmd_buf.raw));
         self.free.append(&mut self.discarded);
-        // Delete framebuffers from the framebuffer cache
-        for (_, framebuffer) in self.framebuffers.drain() {
-            unsafe { self.device.raw.destroy_framebuffer(framebuffer, None) };
-        }
+        // Framebuffers stay on the device until one of their views is destroyed
+        // (`framebuffer_cache`): recycling the encoder no longer makes them again.
         let _ = unsafe {
             self.device
                 .raw

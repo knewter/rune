@@ -173,6 +173,8 @@ pub(crate) struct FrameSummary {
     pub(crate) animating: bool,
     pub(crate) wake_after_secs: Option<f64>,
     pub(crate) cpu_us: u64,
+    /// Whether the compositor's own motion was all that asked for the next frame.
+    pub(crate) composing_only: bool,
 }
 
 /// Surface and draw callbacks supplied by [`super::embed::LayerHost`] (or a fake surface in
@@ -314,6 +316,8 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
         self.surface.surface_health_mut().step(EmbedSurfaceEvent::Presented);
         let (_, rt) = self.surface.clock_and_rt_mut();
         self.summary = frame_summary_presented(rt, submitted, t0, info.animating);
+        let runtime_ticking = info.runtime_animating || rt.stale() || rt.has_pending_input() || rt.live_pending();
+        self.summary.composing_only = info.animating && !runtime_ticking;
     }
 }
 
@@ -422,6 +426,7 @@ pub(crate) fn missed_after_step(
         animating: retry_now || comp_animating || rt.animating || rt.stale() || rt.has_pending_input() || rt.live_pending(),
         wake_after_secs: wake_after_secs(rt),
         cpu_us: t0.elapsed().as_micros() as u64,
+        composing_only: false,
     }
 }
 
@@ -440,6 +445,7 @@ fn frame_summary_presented(
         animating: keep_ticking,
         wake_after_secs: wake_after_secs(rt),
         cpu_us,
+        composing_only: false,
     }
 }
 

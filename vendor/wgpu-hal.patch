@@ -2450,6 +2450,413 @@ index e227590..21c4fec 100644
 +        assert_eq!(f.sync.0.lock().completed, 1);
 +    }
 +}
+diff --git a/src/vulkan/adapter.rs b/src/vulkan/adapter.rs
+index 196daf4..ee0f0a7 100644
+--- a/src/vulkan/adapter.rs
++++ b/src/vulkan/adapter.rs
+@@ -2927,6 +2927,8 @@ impl super::Adapter {
+             features,
+             workarounds: self.workarounds,
+             render_passes: Mutex::new(Default::default()),
++            framebuffers: Mutex::new(Default::default()),
++            surface_views: Mutex::new(Default::default()),
+             sampler_cache: Mutex::new(super::sampler::SamplerCache::new(
+                 self.private_caps.maximum_samplers,
+             )),
+diff --git a/src/vulkan/command.rs b/src/vulkan/command.rs
+index 3ea853e..b6b27e5 100644
+--- a/src/vulkan/command.rs
++++ b/src/vulkan/command.rs
+@@ -56,26 +56,16 @@ impl super::CommandEncoder {
+         &mut self,
+         key: super::FramebufferKey,
+     ) -> Result<vk::Framebuffer, crate::DeviceError> {
+-        Ok(match self.framebuffers.entry(key) {
+-            Entry::Occupied(e) => *e.get(),
+-            Entry::Vacant(e) => {
+-                let super::FramebufferKey {
+-                    raw_pass,
+-                    ref attachment_views,
+-                    attachment_identities: _,
+-                    extent,
+-                } = *e.key();
+-
+-                let vk_info = vk::FramebufferCreateInfo::default()
+-                    .render_pass(raw_pass)
+-                    .width(extent.width)
+-                    .height(extent.height)
+-                    .layers(extent.depth_or_array_layers)
+-                    .attachments(attachment_views);
+-
+-                let raw = unsafe { self.device.raw.create_framebuffer(&vk_info, None).unwrap() };
+-                *e.insert(raw)
+-            }
++        let raw = &self.device.raw;
++        self.device.framebuffers.lock().get_or_create(key, |key| {
++            let vk_info = vk::FramebufferCreateInfo::default()
++                .render_pass(key.raw_pass)
++                .width(key.extent.width)
++                .height(key.extent.height)
++                .layers(key.extent.depth_or_array_layers)
++                .attachments(&key.attachment_views);
++            unsafe { raw.create_framebuffer(&vk_info, None) }
++                .map_err(super::map_host_device_oom_err)
+         })
+     }
+ 
+@@ -181,10 +171,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
+         self.free
+             .extend(cmd_bufs.into_iter().map(|cmd_buf| cmd_buf.raw));
+         self.free.append(&mut self.discarded);
+-        // Delete framebuffers from the framebuffer cache
+-        for (_, framebuffer) in self.framebuffers.drain() {
+-            unsafe { self.device.raw.destroy_framebuffer(framebuffer, None) };
+-        }
++        // Framebuffers stay on the device until one of their views is destroyed
++        // (`framebuffer_cache`): recycling the encoder no longer makes them again.
+         let _ = unsafe {
+             self.device
+                 .raw
+diff --git a/src/vulkan/device.rs b/src/vulkan/device.rs
+index 948f77a..b6a2125 100644
+--- a/src/vulkan/device.rs
++++ b/src/vulkan/device.rs
+@@ -314,6 +314,7 @@ impl super::Device {
+             format: desc.format,
+             copy_size: desc.copy_extent(),
+             identity,
++            surface_image: false,
+         }
+     }
+ 
+@@ -1278,14 +1279,36 @@ impl crate::Device for super::Device {
+             vk_info = vk_info.push_next(&mut image_view_info);
+         }
+ 
+-        let raw = unsafe { self.shared.raw.create_image_view(&vk_info, None) }
+-            .map_err(super::map_host_device_oom_and_ioca_err)?;
+-
+-        if let Some(label) = desc.label {
+-            unsafe { self.shared.set_object_name(raw, label) };
+-        }
+-
+-        let identity = self.shared.texture_view_identity_factory.next();
++        let make = || -> Result<super::IdentifiedTextureView, crate::DeviceError> {
++            let raw = unsafe { self.shared.raw.create_image_view(&vk_info, None) }
++                .map_err(super::map_host_device_oom_and_ioca_err)?;
++            if let Some(label) = desc.label {
++                unsafe { self.shared.set_object_name(raw, label) };
++            }
++            let identity = self.shared.texture_view_identity_factory.next();
++            Ok(super::IdentifiedTextureView { raw, identity })
++        };
++        // A swapchain image's view is made once and shared by every frame that asks for
++        // the same one, so the framebuffers over it are kept too (`framebuffer_cache`).
++        let shared = texture.surface_image;
++        let super::IdentifiedTextureView { raw, identity } = if shared {
++            let key = super::framebuffer_cache::SurfaceViewKey {
++                texture: texture.identity,
++                format: raw_format,
++                view_type: conv::map_view_dimension(desc.dimension),
++                range: [
++                    subresource_range.aspect_mask.as_raw(),
++                    subresource_range.base_mip_level,
++                    subresource_range.level_count,
++                    subresource_range.base_array_layer,
++                    subresource_range.layer_count,
++                ],
++                usage: conv::map_texture_usage(desc.usage),
++            };
++            self.shared.surface_views.lock().get_or_create(key, make)?
++        } else {
++            make()?
++        };
+ 
+         self.counters.texture_views.add(1);
+ 
+@@ -1299,10 +1322,17 @@ impl crate::Device for super::Device {
+             dimension: desc.dimension,
+             texture_identity: texture.identity,
+             view_identity: identity,
++            shared,
+         })
+     }
+     unsafe fn destroy_texture_view(&self, view: super::TextureView) {
+-        unsafe { self.shared.raw.destroy_image_view(view.raw, None) };
++        // A shared swapchain view goes with its swapchain's images.
++        if !view.shared {
++            unsafe {
++                self.shared.evict_framebuffers(view.view_identity);
++                self.shared.raw.destroy_image_view(view.raw, None);
++            }
++        }
+ 
+         self.counters.texture_views.sub(1);
+     }
+@@ -1396,7 +1426,6 @@ impl crate::Device for super::Device {
+             discarded: Vec::new(),
+             rpass_debug_marker_active: false,
+             end_of_pass_timer_query: None,
+-            framebuffers: Default::default(),
+             temp_texture_views: Default::default(),
+             counters: Arc::clone(&self.counters),
+             current_pipeline_is_multiview: false,
+diff --git a/src/vulkan/framebuffer_cache.rs b/src/vulkan/framebuffer_cache.rs
+new file mode 100644
+index 0000000..38cfb6f
+--- /dev/null
++++ b/src/vulkan/framebuffer_cache.rs
+@@ -0,0 +1,250 @@
++//! Framebuffers and swapchain image views that outlive a command encoder.
++//!
++//! A framebuffer used to live in its command encoder's cache, which
++//! `reset_all` emptied every time the encoder was recycled -- every
++//! submission. Some drivers do real work for each new framebuffer: on
++//! Imagination's (PowerVR) the first render pass over one allocates a
++//! hardware render target, and destroying it queues the render target's
++//! release on a worker thread. A window redrawn at the display's rate then
++//! allocates and frees render targets hundreds of times a second while it
++//! draws the same passes into the same images.
++//!
++//! So the cache lives on the device. A framebuffer is created the first time
++//! a render pass draws into a set of attachments and is destroyed when one
++//! of those attachments is: [`FramebufferCache::evict`] is called from
++//! `destroy_texture_view` (and for an encoder's temporary views when the
++//! encoder goes), by which time no submitted work refers to the view, and so
++//! none to a framebuffer over it.
++//!
++//! A swapchain image is handed out as a new texture on every acquire, and an
++//! application makes a new view of it every frame, so its framebuffer's key
++//! would never repeat. The swapchain therefore names each of its images with
++//! one identity for its whole life, and [`SurfaceViews`] keeps one view per
++//! image and descriptor: a view of a swapchain image is made once and shared
++//! by every frame that asks for the same one, and destroyed (with the
++//! framebuffers over it) only when the swapchain releases its images.
++
++use alloc::vec::Vec;
++
++use ash::vk;
++use naga::FastHashMap;
++
++use super::{FramebufferKey, IdentifiedTextureView, ResourceIdentity};
++
++/// The device's framebuffers, by render pass, attachments and extent.
++#[derive(Default)]
++pub(super) struct FramebufferCache {
++    map: FastHashMap<FramebufferKey, vk::Framebuffer>,
++}
++
++impl FramebufferCache {
++    /// The framebuffer for `key`, made by `create` the first time it is asked for.
++    pub(super) fn get_or_create<E>(
++        &mut self,
++        key: FramebufferKey,
++        create: impl FnOnce(&FramebufferKey) -> Result<vk::Framebuffer, E>,
++    ) -> Result<vk::Framebuffer, E> {
++        if let Some(&raw) = self.map.get(&key) {
++            return Ok(raw);
++        }
++        let raw = create(&key)?;
++        self.map.insert(key, raw);
++        Ok(raw)
++    }
++
++    /// Forgets every framebuffer that draws into `view`, returning them for
++    /// the caller to destroy.
++    pub(super) fn evict(&mut self, view: ResourceIdentity<vk::ImageView>) -> Vec<vk::Framebuffer> {
++        let mut gone = Vec::new();
++        self.map.retain(|key, raw| {
++            let keep = !key.attachment_identities.contains(&view);
++            if !keep {
++                gone.push(*raw);
++            }
++            keep
++        });
++        gone
++    }
++
++    /// Forgets every framebuffer, returning them for the caller to destroy.
++    pub(super) fn drain(&mut self) -> Vec<vk::Framebuffer> {
++        self.map.drain().map(|(_, raw)| raw).collect()
++    }
++
++    pub(super) fn len(&self) -> usize {
++        self.map.len()
++    }
++}
++
++/// What a view of a swapchain image is made with.
++#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
++pub(super) struct SurfaceViewKey {
++    pub(super) texture: ResourceIdentity<vk::Image>,
++    pub(super) format: vk::Format,
++    pub(super) view_type: vk::ImageViewType,
++    /// Aspect, base mip, mip count, base layer, layer count.
++    pub(super) range: [u32; 5],
++    pub(super) usage: vk::ImageUsageFlags,
++}
++
++/// One view of each swapchain image per descriptor, for the swapchain's life.
++#[derive(Default)]
++pub(super) struct SurfaceViews {
++    map: FastHashMap<SurfaceViewKey, IdentifiedTextureView>,
++}
++
++impl SurfaceViews {
++    /// The view for `key`, made by `create` the first time it is asked for.
++    pub(super) fn get_or_create<E>(
++        &mut self,
++        key: SurfaceViewKey,
++        create: impl FnOnce() -> Result<IdentifiedTextureView, E>,
++    ) -> Result<IdentifiedTextureView, E> {
++        if let Some(&view) = self.map.get(&key) {
++            return Ok(view);
++        }
++        let view = create()?;
++        self.map.insert(key, view);
++        Ok(view)
++    }
++
++    /// Forgets every view of the images in `textures`, returning them for
++    /// the caller to destroy (after evicting their framebuffers).
++    pub(super) fn release(
++        &mut self,
++        textures: &[ResourceIdentity<vk::Image>],
++    ) -> Vec<IdentifiedTextureView> {
++        let mut gone = Vec::new();
++        self.map.retain(|key, view| {
++            let keep = !textures.contains(&key.texture);
++            if !keep {
++                gone.push(*view);
++            }
++            keep
++        });
++        gone
++    }
++
++    /// Forgets every view, returning them for the caller to destroy.
++    pub(super) fn drain(&mut self) -> Vec<IdentifiedTextureView> {
++        self.map.drain().map(|(_, view)| view).collect()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::vulkan::ResourceIdentityFactory;
++    use ash::vk::Handle;
++
++    fn key(
++        pass: u64,
++        views: &[IdentifiedTextureView],
++    ) -> FramebufferKey {
++        let mut key = FramebufferKey {
++            raw_pass: vk::RenderPass::from_raw(pass),
++            attachment_identities: Default::default(),
++            attachment_views: Default::default(),
++            extent: wgt::Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
++        };
++        for view in views {
++            key.push_view(*view);
++        }
++        key
++    }
++
++    fn views(n: u64) -> Vec<IdentifiedTextureView> {
++        let ids = ResourceIdentityFactory::<vk::ImageView>::new();
++        (0..n)
++            .map(|k| IdentifiedTextureView { raw: vk::ImageView::from_raw(100 + k), identity: ids.next() })
++            .collect()
++    }
++
++    #[test]
++    fn the_same_passes_into_the_same_views_make_one_framebuffer() {
++        let views = views(2);
++        let mut cache = FramebufferCache::default();
++        let mut made = 0;
++        for _frame in 0..3 {
++            for (pass, view) in [(1, views[0]), (2, views[1])] {
++                cache
++                    .get_or_create::<()>(key(pass, &[view]), |_| {
++                        made += 1;
++                        Ok(vk::Framebuffer::from_raw(1000 + made))
++                    })
++                    .unwrap();
++            }
++        }
++        assert_eq!(made, 2);
++        assert_eq!(cache.len(), 2);
++    }
++
++    #[test]
++    fn a_destroyed_view_leaves_no_framebuffer_behind() {
++        let views = views(3);
++        let mut cache = FramebufferCache::default();
++        let both = cache
++            .get_or_create::<()>(key(1, &[views[0], views[1]]), |_| Ok(vk::Framebuffer::from_raw(7)))
++            .unwrap();
++        let other = cache
++            .get_or_create::<()>(key(1, &[views[2]]), |_| Ok(vk::Framebuffer::from_raw(8)))
++            .unwrap();
++        // The second attachment goes between two passes.
++        assert_eq!(cache.evict(views[1].identity), [both]);
++        assert_eq!(cache.len(), 1);
++        assert!(cache.evict(views[1].identity).is_empty());
++        // A pass over a new view makes a new framebuffer; the other is kept.
++        let fresh = views_after(&views);
++        let mut made = false;
++        cache
++            .get_or_create::<()>(key(1, &[views[0], fresh]), |_| {
++                made = true;
++                Ok(vk::Framebuffer::from_raw(9))
++            })
++            .unwrap();
++        assert!(made);
++        assert_eq!(
++            cache.get_or_create::<()>(key(1, &[views[2]]), |_| panic!("kept")).unwrap(),
++            other
++        );
++    }
++
++    fn views_after(views: &[IdentifiedTextureView]) -> IdentifiedTextureView {
++        // A new view may reuse a destroyed view's handle; its identity is new.
++        let ids = ResourceIdentityFactory::<vk::ImageView>::new();
++        for _ in 0..=views.len() {
++            ids.next();
++        }
++        IdentifiedTextureView { raw: views[1].raw, identity: ids.next() }
++    }
++
++    #[test]
++    fn a_swapchain_view_is_made_once_and_released_with_its_images() {
++        let images = ResourceIdentityFactory::<vk::Image>::new();
++        let (a, b) = (images.next(), images.next());
++        let view_of = |texture| SurfaceViewKey {
++            texture,
++            format: vk::Format::R8G8B8A8_UNORM,
++            view_type: vk::ImageViewType::TYPE_2D,
++            range: [1, 0, 1, 0, 1],
++            usage: vk::ImageUsageFlags::COLOR_ATTACHMENT,
++        };
++        let made = views(2);
++        let mut cache = SurfaceViews::default();
++        let mut n = 0;
++        for _frame in 0..4 {
++            for texture in [a, b] {
++                cache
++                    .get_or_create::<()>(view_of(texture), || {
++                        n += 1;
++                        Ok(made[n - 1])
++                    })
++                    .unwrap();
++            }
++        }
++        assert_eq!(n, 2);
++        let gone = cache.release(&[a, b]);
++        assert_eq!(gone.len(), 2);
++        assert!(cache.drain().is_empty());
++    }
++}
 diff --git a/src/vulkan/instance.rs b/src/vulkan/instance.rs
 index 1775875..cec4173 100644
 --- a/src/vulkan/instance.rs
@@ -2800,10 +3207,18 @@ index 1775875..cec4173 100644
 +    }
 +}
 diff --git a/src/vulkan/mod.rs b/src/vulkan/mod.rs
-index 51e7414..b41baca 100644
+index 51e7414..01597fe 100644
 --- a/src/vulkan/mod.rs
 +++ b/src/vulkan/mod.rs
-@@ -167,6 +167,13 @@ pub struct InstanceShared {
+@@ -30,6 +30,7 @@ pub mod conv;
+ mod descriptor;
+ mod device;
+ mod drm;
++mod framebuffer_cache;
+ mod instance;
+ mod sampler;
+ mod semaphore_list;
+@@ -167,6 +168,13 @@ pub struct InstanceShared {
      memory_budget_thresholds: wgt::MemoryBudgetThresholds,
      debug_utils: Option<DebugUtils>,
      get_physical_device_properties: Option<khr::get_physical_device_properties2::Instance>,
@@ -2817,7 +3232,7 @@ index 51e7414..b41baca 100644
      entry: ash::Entry,
      has_nv_optimus: bool,
      android_sdk_version: u32,
-@@ -192,6 +199,8 @@ impl fmt::Debug for InstanceShared {
+@@ -192,6 +200,8 @@ impl fmt::Debug for InstanceShared {
              memory_budget_thresholds,
              debug_utils: _,
              get_physical_device_properties: _,
@@ -2826,11 +3241,104 @@ index 51e7414..b41baca 100644
              entry: _,
              has_nv_optimus,
              android_sdk_version,
+@@ -518,6 +528,11 @@ struct DeviceShared {
+     workarounds: Workarounds,
+     features: wgt::Features,
+     render_passes: Mutex<FastHashMap<RenderPassKey, vk::RenderPass>>,
++    /// Framebuffers, kept until one of their attachments is destroyed (`framebuffer_cache`).
++    framebuffers: Mutex<framebuffer_cache::FramebufferCache>,
++    /// One view per swapchain image and descriptor, kept until the swapchain releases its
++    /// images (`framebuffer_cache`).
++    surface_views: Mutex<framebuffer_cache::SurfaceViews>,
+     sampler_cache: Mutex<sampler::SamplerCache>,
+     memory_allocations_counter: InternalCounter,
+ 
+@@ -536,8 +551,37 @@ struct DeviceShared {
+     drop_guard: Option<crate::DropGuard>,
+ }
+ 
++impl DeviceShared {
++    /// Destroys every cached framebuffer that draws into `view`. Called as the view is
++    /// destroyed, when no submitted work refers to it any more.
++    unsafe fn evict_framebuffers(&self, view: ResourceIdentity<vk::ImageView>) {
++        let gone = self.framebuffers.lock().evict(view);
++        for raw in gone {
++            unsafe { self.raw.destroy_framebuffer(raw, None) };
++        }
++    }
++
++    /// Destroys the shared views of the swapchain images in `images`, and the framebuffers
++    /// over them. Called when the swapchain releases its images, after the device is idle.
++    unsafe fn release_surface_views(&self, images: &[ResourceIdentity<vk::Image>]) {
++        let gone = self.surface_views.lock().release(images);
++        for view in gone {
++            unsafe {
++                self.evict_framebuffers(view.identity);
++                self.raw.destroy_image_view(view.raw, None);
++            }
++        }
++    }
++}
++
+ impl Drop for DeviceShared {
+     fn drop(&mut self) {
++        for raw in self.framebuffers.get_mut().drain() {
++            unsafe { self.raw.destroy_framebuffer(raw, None) };
++        }
++        for view in self.surface_views.get_mut().drain() {
++            unsafe { self.raw.destroy_image_view(view.raw, None) };
++        }
+         for &raw in self.render_passes.lock().values() {
+             unsafe { self.raw.destroy_render_pass(raw, None) };
+         }
+@@ -820,6 +864,8 @@ pub struct Texture {
+     format: wgt::TextureFormat,
+     copy_size: crate::CopyExtent,
+     identity: ResourceIdentity<vk::Image>,
++    /// A swapchain image: its views are shared and kept by the device (`framebuffer_cache`).
++    surface_image: bool,
+ 
+     // The `drop_guard` field must be the last field of this struct so it is dropped last.
+     // Do not add new fields after it.
+@@ -856,6 +902,8 @@ pub struct TextureView {
+     dimension: wgt::TextureViewDimension,
+     texture_identity: ResourceIdentity<vk::Image>,
+     view_identity: ResourceIdentity<vk::ImageView>,
++    /// A swapchain image's view, owned by the device's `surface_views` rather than by this.
++    shared: bool,
+ }
+ 
+ impl crate::DynTextureView for TextureView {}
+@@ -1080,7 +1128,6 @@ pub struct CommandEncoder {
+     /// the given pool & location.
+     end_of_pass_timer_query: Option<(vk::QueryPool, u32)>,
+ 
+-    framebuffers: FastHashMap<FramebufferKey, vk::Framebuffer>,
+     temp_texture_views: FastHashMap<TempTextureViewKey, IdentifiedTextureView>,
+ 
+     counters: Arc<wgt::HalCounters>,
+@@ -1107,12 +1154,11 @@ impl Drop for CommandEncoder {
+             self.device.raw.destroy_command_pool(self.raw, None);
+         }
+ 
+-        for (_, fb) in self.framebuffers.drain() {
+-            unsafe { self.device.raw.destroy_framebuffer(fb, None) };
+-        }
+-
+         for (_, view) in self.temp_texture_views.drain() {
+-            unsafe { self.device.raw.destroy_image_view(view.raw, None) };
++            unsafe {
++                self.device.evict_framebuffers(view.identity);
++                self.device.raw.destroy_image_view(view.raw, None);
++            }
+         }
+ 
+         self.counters.command_encoders.sub(1);
 diff --git a/src/vulkan/swapchain/native.rs b/src/vulkan/swapchain/native.rs
-index 218b9ef16..85ea6d4df 100644
+index 218b9ef..b4a870f 100644
 --- a/src/vulkan/swapchain/native.rs
 +++ b/src/vulkan/swapchain/native.rs
-@@ -285,7 +285,7 @@ impl Surface for NativeSurface {
+@@ -285,14 +285,22 @@ impl Surface for NativeSurface {
              .collect::<Result<Vec<_>, _>>()?;
  
          let present_semaphores = (0..images.len())
@@ -2838,8 +3346,32 @@ index 218b9ef16..85ea6d4df 100644
 +            .map(|i| Arc::new(Mutex::new(SwapchainPresentSemaphores::new(&device.shared, i))))
              .collect::<Vec<_>>();
  
++        // One identity per image for the swapchain's life, so the views and framebuffers the
++        // device keeps for an image are found again on its next acquire (`framebuffer_cache`).
++        let identities = images
++            .iter()
++            .map(|_| device.shared.texture_identity_factory.next())
++            .collect();
++
          Ok(Box::new(NativeSwapchain {
-@@ -395,24 +395,15 @@ impl Swapchain for NativeSwapchain {
+             raw,
+             functor,
+             device: Arc::clone(&device.shared),
+             images,
++            identities,
+             fence,
+             config: config.clone(),
+             acquire_semaphores,
+@@ -317,6 +325,8 @@ pub(crate) struct NativeSwapchain {
+     functor: khr::swapchain::Device,
+     device: Arc<DeviceShared>,
+     images: Vec<vk::Image>,
++    /// Each image's identity, the same on every acquire.
++    identities: Vec<crate::vulkan::ResourceIdentity<vk::Image>>,
+     /// Fence used to wait on the acquired image.
+     fence: Option<vk::Fence>,
+     config: crate::SurfaceConfiguration,
+@@ -395,24 +405,19 @@ impl Swapchain for NativeSwapchain {
              unsafe { device.shared.raw.destroy_fence(fence, None) }
          }
  
@@ -2858,7 +3390,10 @@ index 218b9ef16..85ea6d4df 100644
 -                "Trying to destroy a SwapchainPresentSemaphores that is still in use by a SurfaceTexture",
 -            );
 -            let mutex_removed = arc_removed.into_inner();
--
++        // The device is idle: the shared views of these images, and the framebuffers over
++        // them, can go.
++        unsafe { device.shared.release_surface_views(&self.identities) };
+ 
 -            unsafe { mutex_removed.destroy(&device.shared.raw) };
 -        }
 +        // Drop the swapchain's own Arc references to its semaphores. Each semaphore wrapper
@@ -2873,7 +3408,24 @@ index 218b9ef16..85ea6d4df 100644
      }
  
      unsafe fn acquire(
-@@ -681,8 +672,8 @@ impl NativeSwapchain {
+@@ -525,7 +530,7 @@ impl Swapchain for NativeSwapchain {
+             return Err(crate::SurfaceError::Outdated);
+         }
+ 
+-        let identity = self.device.texture_identity_factory.next();
++        let identity = self.identities[index as usize];
+ 
+         let texture = crate::vulkan::SurfaceTexture {
+             index,
+@@ -540,6 +545,7 @@ impl Swapchain for NativeSwapchain {
+                     depth: 1,
+                 },
+                 identity,
++                surface_image: true,
+             },
+             metadata: Box::new(NativeSurfaceTextureMetadata {
+                 acquire_semaphores: acquire_semaphore_arc,
+@@ -681,8 +687,8 @@ impl NativeSwapchain {
  }
  
  /// Semaphore used to acquire a swapchain image.
@@ -2883,7 +3435,7 @@ index 218b9ef16..85ea6d4df 100644
      /// A semaphore that is signaled when this image is safe for us to modify.
      ///
      /// When [`vkAcquireNextImageKHR`] returns the index of the next swapchain
-@@ -730,8 +721,9 @@ struct SwapchainAcquireSemaphore {
+@@ -730,8 +736,9 @@ struct SwapchainAcquireSemaphore {
  }
  
  impl SwapchainAcquireSemaphore {
@@ -2894,7 +3446,7 @@ index 218b9ef16..85ea6d4df 100644
              acquire: device
                  .new_binary_semaphore(&format!("SwapchainImageSemaphore: Index {index} acquire"))?,
              should_wait_for_acquire: true,
-@@ -766,15 +758,28 @@ impl SwapchainAcquireSemaphore {
+@@ -766,15 +773,28 @@ impl SwapchainAcquireSemaphore {
          self.should_wait_for_acquire = true;
      }
  
@@ -2926,7 +3478,7 @@ index 218b9ef16..85ea6d4df 100644
      /// A pool of semaphores for ordering presentation after drawing.
      ///
      /// The first [`present_index`] semaphores in this vector are:
-@@ -821,8 +826,9 @@ struct SwapchainPresentSemaphores {
+@@ -821,8 +841,9 @@ struct SwapchainPresentSemaphores {
  }
  
  impl SwapchainPresentSemaphores {
@@ -2937,7 +3489,7 @@ index 218b9ef16..85ea6d4df 100644
              present: Vec::new(),
              present_index: 0,
              frame_index,
-@@ -876,10 +882,23 @@ impl SwapchainPresentSemaphores {
+@@ -876,10 +897,23 @@ impl SwapchainPresentSemaphores {
          self.present[0..self.present_index].to_vec()
      }
  
