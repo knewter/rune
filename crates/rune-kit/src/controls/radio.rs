@@ -97,7 +97,7 @@ impl RadioItem {
             hover,
             self.state == State::Rest && !self.checked,
         );
-        control = k.focus_ring_state(control, 2.0, 2.0, self.state == State::Focus);
+        control = k.focus_ring_state(control, 2.0, self.state == State::Focus);
         if self.checked {
             // The dot: the depth gradient over its grey, a ring in the contrast icon colour and
             // the small elements' drop (radio.css, `radio-v2-item-indicator`).

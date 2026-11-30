@@ -89,7 +89,6 @@ impl Toast {
                     .focusable(true)
                     .child(icon(k.glyph.close, 16.0).color(c.icon_muted)),
                 2.0,
-                0.0,
             ));
             top = top.child(a.apply(b, true));
         }

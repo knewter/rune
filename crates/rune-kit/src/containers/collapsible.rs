@@ -121,7 +121,6 @@ impl Collapsible {
                 .center_y()
                 .child(inner.a11y_hidden()),
             2.0,
-            2.0,
         );
         let trigger = k.reach(self.acts.apply(trigger, enabled));
         let header = if has_trailing {

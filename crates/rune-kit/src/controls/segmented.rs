@@ -404,7 +404,7 @@ impl SegmentedControl {
             if let Some(trailing) = extra.trailing {
                 seg = seg.child(trailing);
             }
-            let mut seg = k.focus_ring_state(seg, 2.0, -2.0, st == State::Focus);
+            let mut seg = k.focus_ring_state(seg, 2.0, st == State::Focus);
             if self.width == Width::Fit {
                 seg = seg.grid_cell(i);
             }

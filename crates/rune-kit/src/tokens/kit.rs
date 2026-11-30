@@ -393,7 +393,7 @@ pub struct Kit {
     pub dialog_scrolls: bool,
     /// The system contrast theme's highlight while one paints the window (CSS
     /// `forced-colors: active`). Fields then draw their edge as a border in `c.text_base` (2
-    /// points and dashed when invalid) and focus as a 2 point ring in this colour, 2 out, so
+    /// points and dashed when invalid) and focus as a 2 point ring in this colour just inside that edge, so
     /// rest, focus and invalid stay apart in the theme's few colours (`text-input.css`,
     /// opencode#65100).
     pub forced: Option<Color>,
@@ -508,16 +508,19 @@ impl Kit {
         }
     }
 
-    /// Attaches the kit's keyboard focus ring (`c.border_focus`) with exact `width` and `offset`.
-    pub(crate) fn focus_ring(&self, e: El, width: f32, offset: f32) -> El {
-        e.focus_ring(width, offset, self.c.border_focus)
+    /// Attaches the kit's keyboard focus ring (`c.border_focus`), `width` points wide and drawn
+    /// inside the control's own edge ([`focus_inset`]): a ring that stood outside it was cut
+    /// off by the first parent that clips (a scroll view, a card, a sheet) and painted over by
+    /// the next sibling in a tight list.
+    pub(crate) fn focus_ring(&self, e: El, width: f32) -> El {
+        e.focus_ring(width, focus_inset(width), self.c.border_focus)
     }
 
     /// Attaches the kit's keyboard focus ring and paints the matching forced outline when
-    /// `forced` is true (e.g. `State::Focus`).
-    pub(crate) fn focus_ring_state(&self, e: El, width: f32, offset: f32, forced: bool) -> El {
-        let e = self.focus_ring(e, width, offset);
-        if forced { e.outline(width, offset, self.c.border_focus) } else { e }
+    /// `forced` is true (e.g. `State::Focus`), both inside the control's edge.
+    pub(crate) fn focus_ring_state(&self, e: El, width: f32, forced: bool) -> El {
+        let e = self.focus_ring(e, width);
+        if forced { e.outline(width, focus_inset(width), self.c.border_focus) } else { e }
     }
 
     /// Dims a disabled control at the kit's standard 50% layer opacity when `disabled` is true.
@@ -596,6 +599,12 @@ impl Kit {
     }
 }
 
+/// Where every kit focus ring `width` points wide sits: its outer edge on the control's own
+/// edge, the ring inside it, so nothing the control sits in can clip it.
+pub(crate) const fn focus_inset(width: f32) -> f32 {
+    -width
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,7 +636,7 @@ mod tests {
             let hovered = k.surface_state(el().key("s").size(40.0, 20.0), crate::State::Hover, k.c.bg_base, k.c.hover, k.c.pressed, true);
             let hovered_only = k.hover_surface(el().key("h").size(40.0, 20.0), k.c.bg_base, k.c.hover, true, false);
             let overlay_pressed = k.overlay_state(el().key("o").size(40.0, 20.0), crate::State::Pressed, false, true);
-            let focused = k.focus_ring_state(el().key("f").size(40.0, 20.0).fill(k.c.bg_base), 2.0, 1.0, true);
+            let focused = k.focus_ring_state(el().key("f").size(40.0, 20.0).fill(k.c.bg_base), 2.0, true);
             let dimmed = k.disabled_dim(el().key("d").size(40.0, 20.0).fill(k.c.bg_base).child(el().size(10.0, 10.0).fill(k.c.text_base)), true);
             col().child(hovered).child(hovered_only).child(overlay_pressed).child(focused).child(dimmed)
         }
@@ -637,7 +646,7 @@ mod tests {
             let hovered = el().key("s").size(40.0, 20.0).fill(crate::over(k.c.hover, k.c.bg_base));
             let hovered_only = el().key("h").size(40.0, 20.0).fill(crate::over(k.c.hover, k.c.bg_base));
             let overlay_pressed = el().key("o").size(40.0, 20.0).fill(k.c.pressed);
-            let focused = el().key("f").size(40.0, 20.0).fill(k.c.bg_base).focus_ring(2.0, 1.0, k.c.border_focus).outline(2.0, 1.0, k.c.border_focus);
+            let focused = el().key("f").size(40.0, 20.0).fill(k.c.bg_base).focus_ring(2.0, -2.0, k.c.border_focus).outline(2.0, -2.0, k.c.border_focus);
             let dimmed = el().key("d").size(40.0, 20.0).fill(k.c.bg_base).child(el().size(10.0, 10.0).fill(k.c.text_base)).layer_opacity(0.5);
             col().child(hovered).child(hovered_only).child(overlay_pressed).child(focused).child(dimmed)
         }

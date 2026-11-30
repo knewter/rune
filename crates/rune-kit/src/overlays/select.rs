@@ -419,9 +419,9 @@ impl Select {
             SelectAppearance::Inline => {
                 let font = TextStyle { line_height: 16.0, ..k.ty.ui_medium };
                 let hover = self.state == State::Hover || self.open;
-                // select.css: the inline trigger takes the default ring, 2 out, while closed
+                // select.css: the inline trigger takes the kit ring, inside its edge, while closed
                 // (opencode#64909).
-                let t = if self.open { trigger.no_focus_ring() } else { k.focus_ring_state(trigger, 2.0, 2.0, self.state == State::Focus) };
+                let t = if self.open { trigger.no_focus_ring() } else { k.focus_ring_state(trigger, 2.0, self.state == State::Focus) };
                 let t = t
                     .h(24.0)
                     .pl(8.0)

@@ -266,7 +266,6 @@ impl RecorderCore {
                 .focusable(!self.disabled)
                 .disabled(self.disabled),
             2.0,
-            2.0,
         );
         control = match self.label {
             Some(name) => control.label(name).a11y_value(keys),

@@ -346,7 +346,7 @@ impl Slider {
             .border(1.0, c.border_base);
         let knob = k.surface_state(knob, self.state, c.knob, c.hover, c.pressed, !disabled);
         let knob = k.elevate(knob, &k.elevation.knob);
-        let knob = k.focus_ring_state(knob, 2.0, 2.0, self.state == State::Focus).a11y_hidden();
+        let knob = k.focus_ring_state(knob, 2.0, self.state == State::Focus).a11y_hidden();
 
         let mut control = el()
             .key(self.key.clone())

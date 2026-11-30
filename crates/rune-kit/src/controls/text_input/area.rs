@@ -379,7 +379,7 @@ impl TextArea {
         if self.plain {
             let e = match k.forced {
                 Some(highlight) if (self.edit.focused || self.state == State::Focus) && !disabled => {
-                    e.outline(2.0, 2.0, highlight)
+                    e.outline(2.0, -2.0, highlight)
                 }
                 _ => e,
             };

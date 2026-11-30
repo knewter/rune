@@ -533,7 +533,7 @@ impl NumberField {
 
         if self.plain {
             let e = match k.forced {
-                Some(highlight) if self.state.edit.focused && !disabled => box_el.outline(2.0, 2.0, highlight),
+                Some(highlight) if self.state.edit.focused && !disabled => box_el.outline(2.0, -2.0, highlight),
                 _ => box_el,
             };
             return k.disabled_dim(e, disabled);

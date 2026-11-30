@@ -100,7 +100,7 @@ impl Checkbox {
         }
         let disabled = self.state == State::Disabled;
         let mut root = row().role("checkbox").gap(12.0).center_y()
-            .child(k.focus_ring_state(control, 2.0, 2.0, self.state == State::Focus).a11y_hidden());
+            .child(k.focus_ring_state(control, 2.0, self.state == State::Focus).a11y_hidden());
         root = if self.indeterminate { root.checked_mixed() } else { root.checked(self.checked) };
         if let Some(d) = &self.description {
             root = root.description(d.clone());

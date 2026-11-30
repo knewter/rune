@@ -414,7 +414,7 @@ impl Renderer {
             .fill(fill)
             .border(1.0, border)
             .token_motion(t.motion)
-            .focus_ring(1.0, 0.0, t.focus_ring)
+            .focus_ring(1.0, -1.0, t.focus_ring)
             .child(icon(t.check, t.size * 0.625).key("mark").color(t.mark).opacity(if checked { 1.0 } else { 0.0 }))
             .a11y_hidden();
         if interactive {

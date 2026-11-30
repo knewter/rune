@@ -103,7 +103,6 @@ impl Accordion {
                     .token_motion(k.motion.control)
                     .child(text(item.title.clone()).key("title").font(k.ty.text_small).color(c.text_base).a11y_hidden()),
                 2.0,
-                -2.0,
             );
             if item.state == State::Rest {
                 trigger = k.apply_hover_motion(trigger.hover(c.hover));

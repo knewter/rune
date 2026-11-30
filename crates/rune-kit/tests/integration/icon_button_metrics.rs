@@ -171,17 +171,17 @@ fn icon_button_custom_metrics_drive_size_radius_glyph_hit_area_focus_and_a11y() 
     let def_glyph = find_child(&els, "ib-default", "icon");
     assert_eq!((def_glyph.rect[2], def_glyph.rect[3]), (18.0, 18.0));
 
-    // Focus ring on Regular (32x32, radius 8, width 2, offset 2 -> grow 4, outer rect 40x40).
+    // Focus ring on Regular (32x32, radius 8, width 2, offset -2 -> grow 0: on its own edge).
     let reg = find_key(&els, "ib-2").rect;
     let has_focus_ring = rt.instances.iter().any(|i| {
         i.params[1] == rune::render::KIND_RECT
             && (i.params[0] - 2.0).abs() < 0.01
             && i.fill == [0.0; 4]
             && i.border[3] > 0.0
-            && (i.rect[0] - (reg[0] - 4.0)).abs() < 0.5
-            && (i.rect[1] - (reg[1] - 4.0)).abs() < 0.5
-            && (i.rect[2] - (reg[2] + 8.0)).abs() < 0.5
-            && (i.rect[3] - (reg[3] + 8.0)).abs() < 0.5
+            && (i.rect[0] - reg[0]).abs() < 0.5
+            && (i.rect[1] - reg[1]).abs() < 0.5
+            && (i.rect[2] - reg[2]).abs() < 0.5
+            && (i.rect[3] - reg[3]).abs() < 0.5
     });
     assert!(has_focus_ring, "focus ring follows themed 32x32 IconButton bounds");
 
