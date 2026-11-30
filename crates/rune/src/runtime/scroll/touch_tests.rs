@@ -53,6 +53,44 @@ fn a_touch_pan_moves_the_viewport_its_travel_picks() {
     assert_eq!(held(&rt).map(|h| (h.0, h.1, h.2)), Some((page, false, true)));
 }
 
+/// A finger on a page too short to scroll still pulls it down past its top and lets it spring
+/// back, as on iOS and in Chromium on Android, so a pull-to-refresh works on a short page; a
+/// viewport with room around one with none still takes the finger first.
+#[test]
+fn a_finger_still_pulls_a_viewport_with_nothing_to_scroll() {
+    #[derive(Default)]
+    struct S { short: bool }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let rows = |n: usize, key: &str| (0..n).fold(crate::col().key(key.to_owned()).w_full(), |c, i| c.child(crate::el().key(format!("{key}{i}")).w_full().h(40.0)));
+        let page = crate::col().key("page").w_full().h(300.0).scroll(crate::ScrollSpec { stick_bottom: false });
+        crate::col().w_full().h_full().child(if s.short {
+            page.child(rows(3, "row"))
+        } else {
+            // A short inner viewport, as tall as its rows, inside a page that has room.
+            page.child(crate::col().key("inner").w_full().h(120.0).scroll(crate::ScrollSpec { stick_bottom: false }).child(rows(3, "row")))
+                .child(rows(20, "more"))
+        })
+    }
+    let id = |rt: &Runtime<S>, key: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
+
+    let mut rt = Runtime::new(S { short: true }, view, (300.0, 300.0), Env::default());
+    rt.frame(0.0);
+    let page = id(&rt, "page");
+    let vertical = rt.touch_scroll_start(150.0, 50.0);
+    assert_eq!(vertical, Some(page), "the short page is held");
+    assert_eq!(rt.touch_scroll_pan(None, vertical), (Some(page), false));
+    rt.touch_scroll_move(page, 80.0);
+    let pulled = rt.scroll.scrolls[&page].offset;
+    assert!(pulled < -20.0, "drawn down past its top: {pulled}");
+    rt.touch_scroll_end(Some(page), 0.0);
+    for _ in 0..120 { rt.frame(1.0 / 60.0); }
+    assert_eq!(rt.scroll.scrolls[&page].offset, 0.0, "and back");
+
+    let mut rt = Runtime::new(S { short: false }, view, (300.0, 300.0), Env::default());
+    rt.frame(0.0);
+    assert_eq!(rt.touch_scroll_start(150.0, 50.0), Some(id(&rt, "page")), "the page with room, not the short one inside it");
+}
+
 #[test]
 fn edge_return_is_frame_rate_independent() {
     let one = rebound(-50.0, -400.0, 0.0, 0.5);

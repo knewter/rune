@@ -175,7 +175,9 @@ impl RuntimeCore {
     /// caught it instead.
     pub(in crate::runtime) fn touch_scroll_start(&mut self, x: f32, y: f32) -> Option<NodeId> {
         let across = self.scroll_at_axis(x, y, true).and_then(|id| self.scroll.scrolls.get(&id).map(|st| (id, st.x.offset)));
-        let vertical = self.scroll_at(x, y);
+        // The viewport with room under the finger, else the innermost one with none, which a
+        // drag still rubber-bands (`scroll_band_at`): a short page still pulls down.
+        let vertical = self.scroll_at(x, y).or_else(|| self.scroll_band_at(x, y));
         let held = vertical.and_then(|id| self.scroll.scrolls.get(&id).map(|st| (id, st.offset)));
         self.step_touch(TouchEvent::Down { across, vertical: held });
         vertical

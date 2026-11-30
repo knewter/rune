@@ -809,6 +809,15 @@ impl RuntimeCore {
         self.scroll_at_axis(x, y, false)
     }
 
+    /// The innermost vertical scroll viewport at (x, y) whether or not its content fits: where a
+    /// finger that no viewport around it has room for still pulls, rubber-banding past the top
+    /// and springing back, as a page too short to scroll does on iOS and in Chromium on Android
+    /// (whose pull-to-refresh it is). [`Self::scroll_at`] is asked first, so a viewport with
+    /// room still takes the finger from one with none inside it.
+    pub(in crate::runtime) fn scroll_band_at(&self, x: f32, y: f32) -> Option<NodeId> {
+        self.scroll_in_chain(self.chain_start(x, y), false, |_| true)
+    }
+
     /// The innermost scroll viewport at (x, y) that moves on the horizontal axis or the vertical,
     /// walking up from [`Self::chain_start`] so raised/anchored overlays occlude viewports beneath.
     /// One whose content fits on that axis is passed over for the one around it, as Chromium
