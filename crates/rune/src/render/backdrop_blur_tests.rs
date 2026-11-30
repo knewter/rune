@@ -69,7 +69,7 @@ fn two_frosted_bars_run_one_pyramid_and_split_the_frame_once() {
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
     let ground = drawn_at([0.0, 0.0, 200.0, 400.0]);
     let (top, bottom) = (record([0.0, 0.0, 200.0, 40.0], 8.0), record([0.0, 360.0, 200.0, 40.0], 8.0));
-    let passes = |instances: &[Instance]| {
+    let mut passes = |instances: &[Instance]| {
         let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
         renderer.prepare(device, queue, &mut text.atlas, instances, (200, 400));
         let target = Offscreen::new(device, 200, 400);
