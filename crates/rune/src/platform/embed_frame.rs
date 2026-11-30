@@ -62,6 +62,110 @@ impl EmbedSurfaceHealth {
     }
 }
 
+/// How long one frame waits for the GPU to finish what it was given before an owed surface
+/// configuration ([`OwedConfiguration`]). A frame that waits this long and finds work still
+/// running draws nothing and asks for the next, so the host's thread (Android's UI thread) is
+/// never held in wgpu's own unbounded wait.
+#[cfg_attr(not(any(target_vendor = "apple", target_os = "android")), allow(dead_code))]
+pub(crate) const SETTLE_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Frames in a row an owed configuration waits for the GPU to drain before it is made anyway,
+/// and wgpu's own wait decides: about a second and a half at [`SETTLE_WAIT`] each.
+pub(crate) const SETTLE_FRAMES: u8 = 30;
+
+/// Refusals in a row after which the surface itself is made again from the window it draws
+/// into: a swapchain wgpu could not replace is not asked a third time.
+pub(crate) const REMAKE_AFTER: u8 = 2;
+
+/// What a frame does about the surface's configuration before it acquires a drawable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettleStep {
+    /// Nothing is owed: acquire and draw.
+    Draw,
+    /// The GPU is still busy: draw nothing and ask for the next frame.
+    Wait,
+    /// Configure now, and report what the surface said ([`OwedConfiguration::configured`]).
+    Configure,
+}
+
+/// What follows a configuration the frame made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConfigureOutcome {
+    /// Taken: acquire and draw.
+    Draw,
+    /// Refused: still owed; draw nothing and ask for the next frame.
+    Wait,
+    /// Refused [`REMAKE_AFTER`] times in a row: make the surface again from its window, still
+    /// owing its configuration.
+    Remake,
+}
+
+/// The configuration an embedded surface is owed, and how long it has waited.
+///
+/// A host's resize, a new window, an alpha change, a new layer and an `Outdated` drawable only
+/// owe it ([`Self::owe`]); the frame makes it, once, before it acquires a drawable, after the
+/// GPU has drained. wgpu-core 30's `Device::configure_surface` waits for the last submission
+/// and answers `GpuWaitTimeout` ("Failed to wait for GPU to come idle before reconfiguring the
+/// Surface") when that wait comes back short; configuring inside Android's `surfaceChanged`,
+/// while the frames just presented were still on the GPU, met it on a Pixel 10 (PowerVR) on a
+/// rotation and on a returning surface. Into a drained queue wgpu's wait has nothing to wait
+/// for. Several resizes in a row configure once, at the last size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OwedConfiguration {
+    owed: bool,
+    settle_frames: u8,
+    refusals: u8,
+}
+
+impl OwedConfiguration {
+    /// A surface just made, owed its first configuration.
+    pub(crate) fn first() -> Self {
+        Self { owed: true, ..Self::default() }
+    }
+
+    pub(crate) fn is_owed(&self) -> bool {
+        self.owed
+    }
+
+    /// Owes the configuration; owing it again while owed keeps the wait already spent.
+    pub(crate) fn owe(&mut self) {
+        if !self.owed {
+            self.settle_frames = 0;
+        }
+        self.owed = true;
+    }
+
+    /// What this frame does: `gpu_idle` is asked (a bounded wait) only while something is owed
+    /// and the wait has not run out.
+    pub(crate) fn step(&mut self, gpu_idle: impl FnOnce() -> bool) -> SettleStep {
+        if !self.owed {
+            return SettleStep::Draw;
+        }
+        if self.settle_frames < SETTLE_FRAMES && !gpu_idle() {
+            self.settle_frames += 1;
+            return SettleStep::Wait;
+        }
+        SettleStep::Configure
+    }
+
+    /// After [`SettleStep::Configure`]: whether the surface took it.
+    pub(crate) fn configured(&mut self, taken: bool) -> ConfigureOutcome {
+        self.settle_frames = 0;
+        if taken {
+            self.owed = false;
+            self.refusals = 0;
+            return ConfigureOutcome::Draw;
+        }
+        self.refusals = self.refusals.saturating_add(1);
+        if self.refusals >= REMAKE_AFTER {
+            self.refusals = 0;
+            ConfigureOutcome::Remake
+        } else {
+            ConfigureOutcome::Wait
+        }
+    }
+}
+
 /// Summary produced after presenting (or missing) one embedded layer frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct FrameSummary {

@@ -461,3 +461,51 @@ fn embed_frame_honors_on_popup_menu_fallback_and_cancels_when_unregistered() {
 }
 
 
+
+#[test]
+fn an_owed_configuration_waits_for_the_gpu_then_configures_once() {
+    let mut owed = OwedConfiguration::default();
+    assert_eq!(owed.step(|| panic!("nothing owed: the GPU is not asked")), SettleStep::Draw);
+    owed.owe();
+    owed.owe();
+    assert_eq!(owed.step(|| false), SettleStep::Wait, "a busy GPU is waited for");
+    assert_eq!(owed.step(|| true), SettleStep::Configure, "a drained GPU is configured into");
+    assert_eq!(owed.configured(true), ConfigureOutcome::Draw);
+    assert!(!owed.is_owed(), "two resizes in a row were one configuration");
+    assert_eq!(owed.step(|| panic!("configured")), SettleStep::Draw);
+}
+
+#[test]
+fn an_owed_configuration_does_not_wait_forever() {
+    let mut owed = OwedConfiguration::first();
+    for frame in 0..SETTLE_FRAMES {
+        assert_eq!(owed.step(|| false), SettleStep::Wait, "frame {frame} waits");
+    }
+    assert_eq!(owed.step(|| panic!("the wait ran out")), SettleStep::Configure);
+}
+
+#[test]
+fn a_refused_configuration_is_owed_again_and_then_the_surface_is_made_again() {
+    let mut owed = OwedConfiguration::first();
+    assert_eq!(owed.step(|| true), SettleStep::Configure);
+    assert_eq!(owed.configured(false), ConfigureOutcome::Wait);
+    assert!(owed.is_owed());
+    assert_eq!(owed.step(|| true), SettleStep::Configure);
+    assert_eq!(owed.configured(false), ConfigureOutcome::Remake);
+    assert!(owed.is_owed(), "a remade surface is still owed its configuration");
+    assert_eq!(owed.step(|| true), SettleStep::Configure);
+    assert_eq!(owed.configured(false), ConfigureOutcome::Wait, "the count starts again after a remake");
+    assert_eq!(owed.step(|| true), SettleStep::Configure);
+    assert_eq!(owed.configured(true), ConfigureOutcome::Draw);
+}
+
+#[test]
+fn a_refusal_restarts_the_wait_for_the_gpu() {
+    let mut owed = OwedConfiguration::first();
+    for _ in 0..SETTLE_FRAMES {
+        owed.step(|| false);
+    }
+    assert_eq!(owed.step(|| false), SettleStep::Configure);
+    assert_eq!(owed.configured(false), ConfigureOutcome::Wait);
+    assert_eq!(owed.step(|| false), SettleStep::Wait, "the next try waits for the GPU again");
+}
