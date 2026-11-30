@@ -53,6 +53,10 @@ pub struct EmbedFrame {
     pub wake_after_secs: Option<f64>,
     /// CPU time spent stepping layout/motion and encoding GPU work, in microseconds.
     pub cpu_us: u64,
+    /// Whether the only thing asking for the next tick is the compositor's own motion (an
+    /// effect behind the window), not the runtime's: no spring, scroll, input or binding.
+    /// A host may pace such frames below the display's rate.
+    pub composing_only: bool,
 }
 
 /// Drives one Rune [`Runtime`] and [`Renderer`] directly onto a `CAMetalLayer`.
@@ -315,8 +319,17 @@ impl<S: 'static> LayerHost<S> {
     /// Whether the window needs another frame to show its state: what [`EmbedFrame::animating`]
     /// said, asked again after the host changed the runtime itself since that frame
     /// ([`Runtime::update`], [`Runtime::invalidate`], input).
+    ///
+    /// A compositor's motion counts only while there is a surface to show it on: with none (the
+    /// app in the background, the screen off) nobody sees it move, and asking for frames for it
+    /// would tick the display for nothing.
     pub fn wants_frame(&self) -> bool {
-        self.compositor.as_ref().is_some_and(|c| c.animating()) || self.rt.wants_frame()
+        (self.visible() && self.compositor.as_ref().is_some_and(|c| c.animating())) || self.rt.wants_frame()
+    }
+
+    /// Whether frames can be shown: a surface is attached and the viewport is not empty.
+    pub fn visible(&self) -> bool {
+        self.surface.is_some() && !self.suspended
     }
 
     /// Steps animations and layout to `Instant::now()` and presents one Metal frame.
@@ -403,12 +416,13 @@ impl<S: 'static> LayerHost<S> {
             Some((d - elapsed).max(0.0))
         });
         let comp_animating = self.compositor.as_ref().is_some_and(|c| c.animating());
-        let keep_ticking = animating || comp_animating || self.rt.wants_frame();
+        let runtime_ticking = animating || self.rt.wants_frame();
         EmbedFrame {
             drew: true,
-            animating: keep_ticking,
+            animating: runtime_ticking || comp_animating,
             wake_after_secs,
             cpu_us,
+            composing_only: comp_animating && !runtime_ticking,
         }
     }
 }

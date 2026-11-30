@@ -255,7 +255,7 @@ impl Renderer {
                 self.ensure_backdrop(device, layers::FORMAT, viewport);
             }
         }
-        self.prepare_backdrop_blur(device, queue, viewport);
+        self.prepare_backdrop_blur(device, queue, instances, viewport);
         if !self.effects.is_empty() || self.has_backdrop_blur() { self.damage.all(); }
         let feet = self.layer_feet();
         self.damage.settle(feet, viewport);

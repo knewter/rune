@@ -1,0 +1,1 @@
+- Backdrop blurs that can share one blur do: records with nothing drawn between them over the later one's region, and regions apart at every pyramid level, split the frame once, copy only their regions and run one pass per pyramid level between them, instead of a split and a full chain each.

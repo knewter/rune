@@ -76,7 +76,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         in_layer: bool,
         hook: &mut EffectBackdropHook<'_>,
     ) -> Option<&'r wgpu::TextureView> {
-        let bd = self.split(renderer, format, origin, size, in_layer, None, |encoder, bd| {
+        let bd = self.split(renderer, format, origin, size, in_layer, &[], |encoder, bd| {
             let site = EffectSite {
                 index: at,
                 instance,
@@ -95,8 +95,9 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         Some(&bd.view)
     }
 
-    /// Ends the pass, copies its target into the pooled backdrop of `format` (all of it, or
-    /// only `copy`, a window device-pixel rect `[x0, y0, x1, y1]`), runs `then` on the encoder,
+    /// Ends the pass, copies its target into the pooled backdrop of `format` (all of it when
+    /// `copy` is empty, or only the window device-pixel rects `[x0, y0, x1, y1]` in it), runs
+    /// `then` on the encoder,
     /// and re-opens the pass with `LoadOp::Load`. `None` when the pass has no encoder, its
     /// target lacks `COPY_SRC`, or no backdrop of `format` is pooled.
     pub(super) fn split<'r>(
@@ -106,7 +107,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         origin: [f32; 2],
         size: [u32; 2],
         in_layer: bool,
-        copy: Option<[f32; 4]>,
+        copy: &[[f32; 4]],
         then: impl FnOnce(&mut wgpu::CommandEncoder, &'r Backdrop),
     ) -> Option<&'r Backdrop> {
         let (encoder, view) = self.encoder.as_mut()?;
@@ -130,28 +131,29 @@ impl<'a, 'p> ActivePass<'a, 'p> {
             });
         }
         let src_tex = view.texture();
-        let (src_x, src_y, dst_x, dst_y, copy_w, copy_h) = match copy {
-            None => {
-                let src_x = (-origin[0]).max(0.0) as u32;
-                let src_y = (-origin[1]).max(0.0) as u32;
-                let dst_x = origin[0].max(0.0) as u32;
-                let dst_y = origin[1].max(0.0) as u32;
-                let copy_w = size[0].min(src_tex.width()).saturating_sub(src_x).min(vw.saturating_sub(dst_x));
-                let copy_h = size[1].min(src_tex.height()).saturating_sub(src_y).min(vh.saturating_sub(dst_y));
-                (src_x, src_y, dst_x, dst_y, copy_w, copy_h)
-            }
-            Some(r) => {
-                let span = |lo: f32, hi: f32, o: f32, src: u32, dst: u32| {
-                    let lo = lo.floor().max(o.ceil()).max(0.0);
-                    let hi = hi.ceil().min(o + src as f32).min(dst as f32);
-                    (lo, (hi - lo).max(0.0) as u32)
-                };
-                let (x, w) = span(r[0], r[2], origin[0], size[0].min(src_tex.width()), vw);
-                let (y, h) = span(r[1], r[3], origin[1], size[1].min(src_tex.height()), vh);
-                ((x - origin[0].ceil()) as u32, (y - origin[1].ceil()) as u32, x as u32, y as u32, w, h)
-            }
+        let whole = |_: &[f32; 4]| {
+            let src_x = (-origin[0]).max(0.0) as u32;
+            let src_y = (-origin[1]).max(0.0) as u32;
+            let dst_x = origin[0].max(0.0) as u32;
+            let dst_y = origin[1].max(0.0) as u32;
+            let copy_w = size[0].min(src_tex.width()).saturating_sub(src_x).min(vw.saturating_sub(dst_x));
+            let copy_h = size[1].min(src_tex.height()).saturating_sub(src_y).min(vh.saturating_sub(dst_y));
+            (src_x, src_y, dst_x, dst_y, copy_w, copy_h)
         };
-        if copy_w > 0 && copy_h > 0 {
+        let part = |r: &[f32; 4]| {
+            let span = |lo: f32, hi: f32, o: f32, src: u32, dst: u32| {
+                let lo = lo.floor().max(o.ceil()).max(0.0);
+                let hi = hi.ceil().min(o + src as f32).min(dst as f32);
+                (lo, (hi - lo).max(0.0) as u32)
+            };
+            let (x, w) = span(r[0], r[2], origin[0], size[0].min(src_tex.width()), vw);
+            let (y, h) = span(r[1], r[3], origin[1], size[1].min(src_tex.height()), vh);
+            ((x - origin[0].ceil()) as u32, (y - origin[1].ceil()) as u32, x as u32, y as u32, w, h)
+        };
+        let rects: &[[f32; 4]] = if copy.is_empty() { &[[0.0; 4]] } else { copy };
+        for r in rects {
+            let (src_x, src_y, dst_x, dst_y, copy_w, copy_h) = if copy.is_empty() { whole(r) } else { part(r) };
+            if copy_w == 0 || copy_h == 0 { continue; }
             (*encoder).copy_texture_to_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: src_tex,
