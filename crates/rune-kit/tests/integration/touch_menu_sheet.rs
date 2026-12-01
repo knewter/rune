@@ -71,7 +71,8 @@ fn with_a_pointer_a_menu_is_the_popover_it_was() {
     let radios = element(&rt, "radios");
     let first = within(&rt, "radios", "item0").rect;
     let second = within(&rt, "radios", "item1").rect;
-    assert_eq!((first[3], second[1] - first[1]), (20.0, 32.0), "{radios:?}");
+    // A radio is as tall as the frame that holds its circle's focus ring (16 + 2 × 4).
+    assert_eq!((first[3], second[1] - first[1]), (24.0, 36.0), "{radios:?}");
 }
 
 #[test]

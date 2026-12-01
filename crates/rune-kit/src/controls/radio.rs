@@ -3,6 +3,7 @@
 use rune::{El, Shadow, TextStyle, Tx, col, el, row, text};
 
 use crate::{Acts, Kit, State};
+use crate::tokens::kit::RING_ROOM;
 
 /// What a radio group's controls sit on (`@opencode/ui` radio `surface`): the fill of a control
 /// that is neither selected nor invalid.
@@ -87,7 +88,6 @@ impl RadioItem {
         let mut control = k.hover_surface(
             el().key("control")
                 .size(16.0, 16.0)
-                .absolute(0.0, 2.0)
                 .radius(8.0)
                 .gradient(sheen, k.light(0.0))
                 .box_shadow(Shadow { spread: 0.5, color: ring, inset: true, ..Shadow::default() })
@@ -97,7 +97,6 @@ impl RadioItem {
             hover,
             self.state == State::Rest && !self.checked,
         );
-        control = k.focus_ring_state(control, 2.0, self.state == State::Focus);
         if self.checked {
             // The dot: the depth gradient over its grey, a ring in the contrast icon colour and
             // the small elements' drop (radio.css, `radio-v2-item-indicator`).
@@ -126,10 +125,12 @@ impl RadioItem {
             .role("radio")
             .label(self.label)
             .description(self.description.unwrap_or_default())
-            .gap(8.0)
+            .gap(8.0 - RING_ROOM)
             .items_start()
-            .child(el().key("stack").size(16.0, 20.0).child(control).a11y_hidden())
-            .child(words.a11y_hidden());
+            // The circle in a frame that holds its ring (`Kit::ring_frame`), the words' first line
+            // centred on it as before.
+            .child(el().key("stack").child(k.ring_frame(control, 8.0, self.state == State::Focus)).a11y_hidden())
+            .child(words.mt(RING_ROOM - 2.0).a11y_hidden());
         // Under a finger the row is a finger tall, its mark and words centred in it.
         let root = if k.touch_target > 0.0 { root.min_h(k.touch_target).center_y() } else { root };
         self.acts.apply(root.focusable(!disabled).focus_selected(self.checked).disabled(disabled), !disabled)

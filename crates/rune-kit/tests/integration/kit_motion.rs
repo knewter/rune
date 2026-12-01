@@ -238,9 +238,9 @@ fn kit_motion_hover_applies_independent_enter_and_exit_across_controls() {
         "/btn",
         "/icon-btn",
         "/seg/segment1",
-        "/cb/control",
-        "/radio/stack/control",
-        "/sw/control",
+        "/cb/ring-frame/control",
+        "/radio/stack/ring-frame/control",
+        "/sw/ring-frame/control",
         "/slider/vol/knob",
         "/select-inline",
         "/select-field",
@@ -444,7 +444,7 @@ fn explicit_element_and_subtree_overrides_win_over_kit_motion() {
     }
 
     // 4. Enclosing hover_motion_within overrides kit.motion.hover on single and multi-part controls.
-    for suffix in ["/within-btn", "/within-seg/segment1", "/within-sw/control", "/seg-own-within/segment1"] {
+    for suffix in ["/within-btn", "/within-seg/segment1", "/within-sw/ring-frame/control", "/seg-own-within/segment1"] {
         let (path, (x, y)) = find_key_path(&rt, suffix);
         rt.pointer_move(x, y);
         rt.frame(1.0 / 120.0);

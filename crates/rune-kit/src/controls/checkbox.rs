@@ -3,6 +3,7 @@
 use rune::{Color, El, Icon, Tx, col, el, icon, row, text};
 
 use crate::{Acts, Kit, State};
+use crate::tokens::kit::RING_ROOM;
 
 pub struct Checkbox {
     label: Option<String>,
@@ -99,8 +100,8 @@ impl Checkbox {
             control = k.apply_hover_motion(control.hover(if custom { c.hover } else { c.surface_hover }));
         }
         let disabled = self.state == State::Disabled;
-        let mut root = row().role("checkbox").gap(12.0).center_y()
-            .child(k.focus_ring_state(control, 2.0, self.state == State::Focus).a11y_hidden());
+        let mut root = row().role("checkbox").gap(12.0 - RING_ROOM).center_y()
+            .child(k.ring_frame(control, k.radius.sm, self.state == State::Focus).a11y_hidden());
         root = if self.indeterminate { root.checked_mixed() } else { root.checked(self.checked) };
         if let Some(d) = &self.description {
             root = root.description(d.clone());

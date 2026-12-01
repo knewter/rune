@@ -4,6 +4,7 @@
 use rune::{El, TextStyle, Tx, el, row, text};
 
 use crate::{Acts, ControlSize, Kit, State};
+use crate::tokens::kit::RING_ROOM;
 
 pub struct Switch {
     label: Option<String>,
@@ -108,9 +109,11 @@ impl Switch {
             (false, false) => self.compact_control(k),
         };
         let control = k.disabled_dim(control, disabled && !self.standard);
-        let control = k.focus_ring_state(control, 2.0, self.state == State::Focus);
-        // The switch's label, description and on state say what its text and track show.
-        let mut root = row().role("switch").checked(self.checked).gap(8.0).center_y();
+        // A track is a capsule, so its frame's ring is one too.
+        let control = k.ring_frame(control.key("control").a11y_hidden(), 999.0, self.state == State::Focus);
+        // The switch's label, description and on state say what its text and track show; the
+        // frame's room stands in for part of the gap to them.
+        let mut root = row().role("switch").checked(self.checked).gap(8.0 - RING_ROOM).center_y();
         if let Some(l) = &self.label {
             root = root.label(l.clone());
             if !self.hide_label {
@@ -127,7 +130,7 @@ impl Switch {
                 .description(d.clone())
                 .child(text(d.clone()).key("description").font(k.ty.text_xsmall.lh(15.6)).color(c.std_text).wrap().shrink().a11y_hidden());
         }
-        root = root.child(control.key("control").a11y_hidden());
+        root = root.child(control.a11y_hidden());
         k.reach(self.acts.apply(root.focusable(!disabled).disabled(disabled), !disabled))
     }
 

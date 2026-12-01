@@ -2,7 +2,7 @@
 //! appearance (see `rune-theme-opencode` for the OpenCode theme, or [`Kit::neutral`]).
 //! Components never name raw colours, sizes or fonts outside these fields.
 
-use rune::{Anim, Color, Curve, Easing, El, Icon, Shadow, Spring, TextStyle};
+use rune::{Anim, Color, Curve, Easing, El, Icon, Shadow, Spring, TextStyle, el};
 
 /// Colours for one status role (success, warning, danger, info).
 #[derive(Clone, Copy, Debug, Hash)]
@@ -516,6 +516,17 @@ impl Kit {
         e.focus_ring(width, focus_inset(width), self.c.border_focus)
     }
 
+    /// A small filled control (a switch's track, a checkbox's box, a radio's circle) in a clear
+    /// frame [`RING_ROOM`] points wider on every side, which draws the kit's ring inside its own
+    /// edge. The ring then stands apart from the control with a gap, as an outset ring would,
+    /// where it reads against any fill (an on switch's track among them) and no child covers it,
+    /// yet lies within the control's bounds, so nothing that clips around the control cuts it.
+    /// `radius` is the control's corner radius.
+    pub(crate) fn ring_frame(&self, control: El, radius: f32, forced: bool) -> El {
+        let frame = el().key("ring-frame").padding(RING_ROOM).radius(radius + RING_ROOM).child(control);
+        self.focus_ring_state(frame, 2.0, forced)
+    }
+
     /// Attaches the kit's keyboard focus ring and paints the matching forced outline when
     /// `forced` is true (e.g. `State::Focus`), both inside the control's edge.
     pub(crate) fn focus_ring_state(&self, e: El, width: f32, forced: bool) -> El {
@@ -604,6 +615,9 @@ impl Kit {
 pub(crate) const fn focus_inset(width: f32) -> f32 {
     -width
 }
+
+/// The room [`Kit::ring_frame`] leaves around a small control: its 2 point ring and a 2 point gap.
+pub(crate) const RING_ROOM: f32 = 4.0;
 
 #[cfg(test)]
 mod tests {

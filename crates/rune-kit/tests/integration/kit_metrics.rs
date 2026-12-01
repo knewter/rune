@@ -361,9 +361,9 @@ fn default_metrics_match_explicit_kit_defaults_bit_for_bit() {
         assert_eq!(find("/kb/key0").inset, [4.0, 0.0, 4.0, 0.0], "{name}: Keybind padding_x");
         assert_eq!(find("/kb/key0").border_color, None, "{name}: Keybind default unbordered");
         assert_eq!(find("/area-plain").rect[3], 80.0, "{name}: TextArea min height");
-        assert_eq!((find("/sw-std-on/control").rect[2], find("/sw-std-on/control").rect[3]), (28.0, 16.0), "{name}: standard Switch track");
-        let std_track = find("/sw-std-on/control").rect;
-        let std_thumb = find("/sw-std-on/control/thumb").rect;
+        assert_eq!((find("/sw-std-on/ring-frame/control").rect[2], find("/sw-std-on/ring-frame/control").rect[3]), (28.0, 16.0), "{name}: standard Switch track");
+        let std_track = find("/sw-std-on/ring-frame/control").rect;
+        let std_thumb = find("/sw-std-on/ring-frame/control/thumb").rect;
         assert_eq!((std_thumb[2], std_thumb[3]), (14.0, 14.0), "{name}: standard Switch thumb");
         assert_eq!((std_thumb[0] - std_track[0], std_thumb[1] - std_track[1]), (13.0, 1.0), "{name}: standard Switch inset");
 
@@ -558,14 +558,14 @@ fn dense_and_roomy_metrics_drive_geometry_hit_areas_focus_rings_and_centering() 
     assert_eq!(find("/area-max").rect[3], 120.0);
 
     // Standard Switch: 36x20 track, 16pt thumb, 2pt inset.
-    let std_on_track = find("/std-on/control");
-    let std_on_thumb = find("/std-on/control/thumb");
+    let std_on_track = find("/std-on/ring-frame/control");
+    let std_on_thumb = find("/std-on/ring-frame/control/thumb");
     assert_eq!((std_on_track.rect[2], std_on_track.rect[3], std_on_track.radius), (36.0, 20.0, 10.0));
     assert_eq!((std_on_thumb.rect[2], std_on_thumb.rect[3], std_on_thumb.radius), (16.0, 16.0, 8.0));
     assert_eq!(std_on_thumb.rect[0] - std_on_track.rect[0], 18.0);
     assert_eq!(std_on_thumb.rect[1] - std_on_track.rect[1], 2.0);
-    let std_off_track = find("/std-off/control");
-    let std_off_thumb = find("/std-off/control/thumb");
+    let std_off_track = find("/std-off/ring-frame/control");
+    let std_off_thumb = find("/std-off/ring-frame/control/thumb");
     assert_eq!((std_off_thumb.rect[2], std_off_thumb.rect[3], std_off_thumb.radius), (18.0, 18.0, 9.0));
     assert_eq!(std_off_thumb.rect[0] - std_off_track.rect[0], 1.0);
     assert_eq!(std_off_thumb.rect[1] - std_off_track.rect[1], 1.0);
@@ -625,7 +625,7 @@ fn dense_and_roomy_metrics_drive_geometry_hit_areas_focus_rings_and_centering() 
     assert_eq!(find_d("/area-max").rect[3], 40.0);
 
     // Tight 18pt standard switch track: pressed thumb stretch clamps inside track bounds.
-    for prefix in ["/std-off-p/control", "/std-on-p/control"] {
+    for prefix in ["/std-off-p/ring-frame/control", "/std-on-p/ring-frame/control"] {
         let track = find_d(prefix).rect;
         let thumb = find_d(&format!("{prefix}/thumb")).rect;
         assert!(thumb[0] >= track[0] - 0.01, "{prefix}: thumb left {} < track left {}", thumb[0], track[0]);
@@ -816,7 +816,7 @@ fn flat_switch_knobs_sit_centred_on_device_pixels() {
         }))
     }
     for scale in [1.2, 1.25, 1.5, 1.75] {
-        let mut rt = Runtime::new((), view, (120.0, 240.0), Env::new(true, scale));
+        let mut rt = Runtime::new((), view, (120.0, 320.0), Env::new(true, scale));
         rt.frame(0.0);
         let els = rt.elements();
         let drawn = |r: [f32; 4]| {
@@ -877,7 +877,7 @@ fn negative_and_non_finite_metrics_clamp_to_zero_without_panicking() {
         }
         let prog_track = rt.elements().into_iter().find(|e| e.path.ends_with("/prog/track")).unwrap();
         assert_eq!(prog_track.border_color, None, "bad={bad}: Progress border omitted");
-        let sw_ctrl = rt.elements().into_iter().find(|e| e.path.ends_with("/sw-off/control")).unwrap();
+        let sw_ctrl = rt.elements().into_iter().find(|e| e.path.ends_with("/sw-off/ring-frame/control")).unwrap();
         assert_eq!(sw_ctrl.border_color, None, "bad={bad}: SwitchLook border omitted");
         let kb_key = rt.elements().into_iter().find(|e| e.path.ends_with("/kb/key0")).unwrap();
         assert_eq!(kb_key.border_color, None, "bad={bad}: Keybind border omitted");

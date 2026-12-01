@@ -17,7 +17,7 @@ fn view(_: &(), cx: &mut Cx<()>) -> El {
 #[test]
 fn compact_switch_knobs_sit_centred_on_device_pixels() {
     for scale in [1.2, 1.25, 1.5, 1.75] {
-        let mut rt = Runtime::new((), view, (120.0, 240.0), Env::new(true, scale));
+        let mut rt = Runtime::new((), view, (120.0, 320.0), Env::new(true, scale));
         rt.frame(0.0);
         let els = rt.elements();
         // The painted rect (device px edges) drawn for an element's rect.
