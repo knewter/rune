@@ -10,12 +10,12 @@ fn stored() -> (usize, usize) {
 #[test]
 fn memory_is_bounded_and_a_label_built_every_frame_keeps_its_own() {
     for i in 0..10_000 {
-        keys("busy", &format!("{}", i % 7), None, false);
-        keys(&format!("row-{i}"), "0:30", None, false);
+        keys("busy", &format!("{}", i % 7), None, false, false);
+        keys(&format!("row-{i}"), "0:30", None, false, false);
         assert!(stored().0 <= MAX_LABELS && stored().1 <= MAX_BYTES);
     }
-    let (first, _) = keys("busy", "3", None, false);
-    let (again, _) = keys("busy", "3", None, false);
+    let (first, _) = keys("busy", "3", None, false, false);
+    let (again, _) = keys("busy", "3", None, false, false);
     assert!(!again[0].entered && again[0].id == first[0].id, "the busy label kept its memory");
     assert!(first[0].id > 1, "ids continued rather than restarting");
     let bytes: usize = MEMORY.with(|m| m.borrow().labels.iter().map(|(k, v)| v.bytes(k)).sum());
@@ -26,7 +26,7 @@ fn memory_is_bounded_and_a_label_built_every_frame_keeps_its_own() {
 fn long_labels_are_bounded_by_bytes() {
     let long = "x".repeat(5_000);
     for i in 0..200 {
-        keys(&format!("long-{i}"), &long, None, false);
+        keys(&format!("long-{i}"), &long, None, false, false);
         assert!(stored().1 <= MAX_BYTES);
     }
 }
@@ -77,10 +77,10 @@ fn graphemes_are_one_glyph() {
 
 #[test]
 fn rebuilding_the_same_text_keeps_every_key() {
-    let a: Vec<u64> = keys("same", "0:30", None, false).0.iter().map(|g| g.id).collect();
-    let b: Vec<u64> = keys("same", "0:30", None, false).0.iter().map(|g| g.id).collect();
+    let a: Vec<u64> = keys("same", "0:30", None, false, false).0.iter().map(|g| g.id).collect();
+    let b: Vec<u64> = keys("same", "0:30", None, false, false).0.iter().map(|g| g.id).collect();
     assert_eq!(a, b);
-    let c = keys("same", "0:29", None, false).0;
+    let c = keys("same", "0:29", None, false, false).0;
     assert_eq!((c[0].id, c[1].id), (a[0], a[1]));
     assert!(c[2].entered && c[3].entered && !c[0].entered);
     assert!(c[2].id > a[3] && c[3].id > a[3], "new glyphs never reuse an exiting key");
@@ -88,7 +88,7 @@ fn rebuilding_the_same_text_keeps_every_key() {
 
 #[test]
 fn a_value_rolls_the_way_it_moves() {
-    let falls = |text: &str, v: Option<f64>| keys("dir", text, v, false).1;
+    let falls = |text: &str, v: Option<f64>| keys("dir", text, v, false, false).1;
     assert!(!falls("9s", Some(9.0)), "the first build rolls nowhere, as counting up");
     assert!(!falls("10s", Some(10.0)), "rising");
     assert!(falls("8s", Some(8.0)), "falling");
@@ -97,4 +97,16 @@ fn a_value_rolls_the_way_it_moves() {
     assert!(!falls("-", Some(f64::NAN)) && !falls("∞", Some(f64::NEG_INFINITY)), "no direction for NaN or infinity");
     assert!(falls("7s", Some(7.0)), "and they don't replace the last value");
     assert!(!falls("12s", Some(12.0)), "rising again");
+}
+
+#[test]
+fn every_glyph_turns_a_changed_label_over_whole() {
+    let ids = |text: &str| -> Vec<(u64, bool)> { keys("turn", text, None, false, true).0.iter().map(|g| (g.id, g.entered)).collect() };
+    let first = ids("replying");
+    let next = ids("rebooting");
+    assert!(next.iter().all(|(_, entered)| *entered), "\"re\" and \"ing\" roll too: {next:?}");
+    assert!(next.iter().all(|(id, _)| first.iter().all(|(old, _)| old != id)), "no glyph is held over");
+    let again = ids("rebooting");
+    assert_eq!(again.iter().map(|(id, _)| *id).collect::<Vec<_>>(), next.iter().map(|(id, _)| *id).collect::<Vec<_>>(), "the same text keeps every glyph");
+    assert!(again.iter().all(|(_, entered)| !entered), "and rolls nothing");
 }

@@ -11,6 +11,10 @@
 //! SwiftUI's `.numericText(value:)` does: up as it rises, down as it falls. The row's width springs to the new width (`width_leads`). Everything runs on the
 //! render clock; reduced motion drops the travel and leaves a crossfade.
 //!
+//! A label of words rather than a number can turn over whole ([`RollingText::every_glyph`]): no
+//! cluster is matched, so on a change every old glyph leaves and every new one enters, in a wave
+//! from left to right that spans at most 0.18 s more than one glyph's roll, however long it is.
+//!
 //! Keys must survive between builds, so each label remembers its previous clusters by its
 //! [`RollingText::new`] key (per thread, per key). Rebuilding with the same text is a no-op.
 
@@ -27,6 +31,9 @@ use crate::Kit;
 const STAGGER: f32 = 0.03;
 /// The stagger stops growing after this many glyphs, so long replacements still land together.
 const STAGGER_CAP: usize = 6;
+/// With [`RollingText::every_glyph`], the whole wave's extra duration from the first glyph to the
+/// last: short labels keep `STAGGER` per glyph, long ones share this.
+const SPREAD: f32 = 0.18;
 /// LCS only runs while `old × new` middle clusters fit this budget; longer middles just roll.
 const LCS_BUDGET: usize = 48 * 48;
 
@@ -104,6 +111,7 @@ pub struct RollingText {
     from: Edge,
     value: Option<f64>,
     trailing: bool,
+    every: bool,
 }
 
 impl RollingText {
@@ -122,6 +130,7 @@ impl RollingText {
             from: Edge::Bottom,
             value: None,
             trailing: false,
+            every: false,
         }
     }
     pub fn font(mut self, font: TextStyle) -> Self {
@@ -161,10 +170,28 @@ impl RollingText {
         self
     }
 
+    /// Every glyph rolls when the text changes, the ones two texts share too: a title that
+    /// changes from "replying" to "rebooting" turns over whole, left to right, rather than
+    /// leaving "re" and "ing" standing while the letters between them roll. For words; a number
+    /// keeps the default, which rolls only the digits that changed. Rebuilding with the same text
+    /// still changes nothing.
+    pub fn every_glyph(mut self) -> Self {
+        self.every = true;
+        self
+    }
+
     pub fn build(self, k: &Kit) -> El {
         let font = self.font.unwrap_or(k.ty.ui);
         let color = self.color.unwrap_or(k.c.text_base);
-        let (glyphs, falling) = keys(&self.key, &self.text, self.value, self.trailing);
+        let (glyphs, falling) = keys(&self.key, &self.text, self.value, self.trailing, self.every);
+        // The stagger between neighbours: a fixed step capped at a few glyphs or, turning over
+        // whole, a step that spreads the wave across every glyph within SPREAD.
+        let entering = glyphs.iter().filter(|g| g.entered).count();
+        let (step, cap) = if self.every {
+            (STAGGER.min(SPREAD / entering.saturating_sub(1).max(1) as f32), usize::MAX)
+        } else {
+            (STAGGER, STAGGER_CAP)
+        };
         let from = if falling { self.from.opposite() } else { self.from };
         let edge = (font.line_px() * 0.12).max(1.0);
         // Glyphs leave the way this build rolls, whichever way they last did.
@@ -198,7 +225,7 @@ impl RollingText {
         let mut rank = 0;
         for (g, (at, _)) in glyphs.into_iter().zip(self.text.grapheme_indices(true)) {
             let spring = if g.entered {
-                let s = Spring::new(self.spring.duration + STAGGER * rank.min(STAGGER_CAP) as f32, self.spring.bounce);
+                let s = Spring::new(self.spring.duration + step * rank.min(cap) as f32, self.spring.bounce);
                 rank += 1;
                 s
             } else {
@@ -233,9 +260,9 @@ struct Glyph {
 }
 
 /// Assigns each cluster of `text` a stable id: clusters matched to the previous text under `key`
-/// keep theirs, the rest get fresh ones. Also whether `value` fell below the last finite value
-/// one.
-fn keys(key: &str, text: &str, value: Option<f64>, trailing: bool) -> (Vec<Glyph>, bool) {
+/// keep theirs, the rest get fresh ones; with `every`, a changed text matches none. Also whether
+/// `value` fell below the last finite value one.
+fn keys(key: &str, text: &str, value: Option<f64>, trailing: bool, every: bool) -> (Vec<Glyph>, bool) {
     MEMORY.with(|m| {
         let mut store = m.borrow_mut();
         store.tick += 1;
@@ -255,7 +282,7 @@ fn keys(key: &str, text: &str, value: Option<f64>, trailing: bool) -> (Vec<Glyph
         mem.value = previous.value;
         let new: Vec<&str> = text.graphemes(true).collect();
         let old: Vec<&str> = mem.clusters.iter().map(|(c, _)| c.as_str()).collect();
-        let matched = diff(&old, &new, trailing);
+        let matched = if every && old != new { vec![None; new.len()] } else { diff(&old, &new, trailing) };
         let fresh = mem.clusters.is_empty() && mem.next == 0;
         let mut glyphs = Vec::with_capacity(new.len());
         for (c, from) in new.iter().zip(matched) {
