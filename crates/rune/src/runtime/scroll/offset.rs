@@ -327,6 +327,7 @@ impl ScrollState {
         let delta = f64::from(delta);
         let before = self.offset;
         self.offset = (self.offset + delta).max(0.0);
+        self.kept += self.offset - before;
         if (self.offset - before).abs() > 1e-6 {
             self.note_source(crate::ScrollSource::Programmatic);
         }

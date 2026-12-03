@@ -568,3 +568,61 @@ fn horizontal_touch_rebound_on_scroll_xy_reports_edge_return_and_stick_bottom_re
     srt.frame(0.016);
     assert_eq!(slog.borrow().last(), Some(&(700.0, ScrollSource::Programmatic)), "stick_bottom growth follow must report Programmatic");
 }
+
+/// A virtual list's rows measured at other heights than their estimate, above and below the
+/// view in the same frames, move the offset to hold what is on screen. The offset's change
+/// less what was kept (`scroll_watch_kept`) is how far the content moved under the hand,
+/// wheel by wheel: a row on screen moves by exactly that, whatever the rows measured.
+#[test]
+fn the_offset_less_what_was_kept_is_how_far_the_content_moved() {
+    use std::cell::RefCell;
+    type Log = Rc<RefCell<Vec<(f32, f32)>>>;
+    fn view(log: &Log, _: &mut Cx<Log>) -> El {
+        let log = log.clone();
+        col()
+            .size(300.0, 400.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .key("list")
+            .on_scroll_offset(move |at: ScrollPos| log.borrow_mut().push((at.offset[1], scroll_watch_kept())))
+            .child(
+                col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(
+                    400,
+                    96.0,
+                    |_: &Log, i| format!("r{i}").into(),
+                    // Shorter and taller than the estimate, so a frame measures both.
+                    |_: &Log, i| el().w_full().h(if i % 3 == 0 { 150.0 } else { 30.0 }),
+                ),
+            )
+    }
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::new(log.clone(), view, (300.0, 400.0), Env::default());
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.scroll_to_instant("list", 0.0, 12_000.0));
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    let rows = |rt: &Runtime<Log>| -> Vec<(String, f32)> {
+        rt.elements().into_iter()
+            .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with('r') && k != "rows") && e.rect[1] + e.rect[3] > 0.0 && e.rect[1] < 400.0)
+            .map(|e| (e.key.unwrap(), e.rect[1]))
+            .collect()
+    };
+    let mut kept_any = false;
+    for dy in [-60.0, -60.0, -150.0, -120.0, 90.0, 150.0, -30.0, 140.0, 150.0] {
+        let before = rows(&rt);
+        let was = log.borrow().last().unwrap().0;
+        log.borrow_mut().clear();
+        rt.wheel(150.0, 200.0, dy);
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+        let told = log.borrow().clone();
+        let travel: f32 = told.iter().fold((was, 0.0), |(last, sum), &(offset, kept)| (offset, sum + (offset - last) - kept)).1;
+        kept_any |= told.iter().any(|&(_, kept)| kept.abs() > 0.5);
+        let after = rows(&rt);
+        let (key, y0) = before.iter().find(|(k, _)| after.iter().any(|(a, _)| a == k)).unwrap_or_else(|| panic!("a row stays on screen: {before:?} then {after:?}"));
+        let y1 = after.iter().find(|(k, _)| k == key).unwrap().1;
+        assert!((travel - (y0 - y1)).abs() < 0.5, "a wheel of {dy}: told {travel}, row {key} moved {}: {told:?}", y0 - y1);
+    }
+    assert!(kept_any, "rows were measured where the view held them");
+}
