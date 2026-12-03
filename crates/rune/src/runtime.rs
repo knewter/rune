@@ -172,7 +172,7 @@ pub(crate) use scroll::reveal::ScrollReveal;
 #[doc(hidden)]
 pub use commit::path::{child_path, path_segment};
 #[doc(hidden)]
-pub use scroll::watch::scroll_watch_state;
+pub use scroll::watch::{scroll_watch_kept, scroll_watch_state};
 #[cfg(not(target_os = "windows"))]
 pub(crate) use scroll::x::LINE_POINTS;
 pub(crate) use scroll::x::{SHIFT_TURNS_WHEEL, wheel_delta};

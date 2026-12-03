@@ -404,6 +404,11 @@ pub(crate) struct ScrollState {
     /// for it to pass while the app steps its own glide frame by frame
     /// (`runtime/input/hover.rs`).
     pub(super) nudge: scroll_nudge::Nudge,
+    /// How far the vertical offset moved, since `El::on_scroll_offset` was last told, to hold
+    /// what was on screen where it was: rows above measured or changed (a virtual list's
+    /// anchor) and keeps (`El::scroll_anchor`, `Tx::keep_on_screen`). No hand moved it by
+    /// this; the watcher hears it as [`crate::scroll_watch_kept`].
+    pub(super) kept: f64,
 }
 
 /// What moves a viewport's horizontal offset, one motion at a time.

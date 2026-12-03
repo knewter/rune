@@ -442,7 +442,7 @@ pub use runtime::path_segment;
 #[doc(hidden)]
 pub use runtime::register_thread_rest_hook;
 #[doc(hidden)]
-pub use runtime::scroll_watch_state;
+pub use runtime::{scroll_watch_kept, scroll_watch_state};
 pub use runtime::set_min_hit;
 pub use shape::Area;
 pub use shape::FillRule;

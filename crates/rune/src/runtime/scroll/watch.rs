@@ -8,6 +8,7 @@ use crate::runtime::scroll_mode::{self, Event as ModeEvent};
 
 thread_local! {
     static SCROLL_WATCH_STATE: std::cell::Cell<(bool, bool, f64)> = const { std::cell::Cell::new((false, false, 0.0)) };
+    static SCROLL_WATCH_KEPT: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
 }
 
 /// Inside an [`El::on_scroll_offset`](crate::El::on_scroll_offset) callback: whether a hand
@@ -19,6 +20,17 @@ thread_local! {
 #[doc(hidden)]
 pub fn scroll_watch_state() -> (bool, bool, f64) {
     SCROLL_WATCH_STATE.get()
+}
+
+/// Inside an [`El::on_scroll_offset`](crate::El::on_scroll_offset) callback: how far, in points,
+/// the vertical offset moved since the callback was last told only to hold what was on screen
+/// where it was: rows above the view measured or changed (a virtual list's anchor), or a keep
+/// (`El::scroll_anchor`, `Tx::keep_on_screen`). The offset's change less this is how far
+/// anything else moved it (a hand, its momentum, a glide), whatever heights the rows above and
+/// below the view were measured at in the same frames.
+#[doc(hidden)]
+pub fn scroll_watch_kept() -> f32 {
+    SCROLL_WATCH_KEPT.get()
 }
 
 impl RuntimeCore {
@@ -46,13 +58,17 @@ impl RuntimeCore {
                 viewport, drawn, direction, source };
             for effect in step(&mut st.watch, Event::Seen { at, handler: Some(f), by_hand }) {
                 let Effect::Tell { at, scrolled } = effect;
-                calls.push((f.clone(), at, scrolled));
+                // What it held since the last tell is told once, with this one.
+                let kept = std::mem::take(&mut st.kept) as f32;
+                calls.push((f.clone(), at, scrolled, kept));
             }
         }
-        for (f, at, scrolled) in &calls {
+        for (f, at, scrolled, kept) in &calls {
             let prev_ctx = SCROLL_WATCH_STATE.replace((*scrolled, instant, now));
+            let prev_kept = SCROLL_WATCH_KEPT.replace(*kept);
             f(*at);
             SCROLL_WATCH_STATE.set(prev_ctx);
+            SCROLL_WATCH_KEPT.set(prev_kept);
         }
         !calls.is_empty()
     }
