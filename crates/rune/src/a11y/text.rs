@@ -15,29 +15,76 @@ mod long_field;
 mod runs;
 
 pub(super) use runs::{Line, byte_at, lines};
+#[cfg(test)]
+pub(super) use runs::position;
 
 /// Whether `spec` carries any replaced inline image with an accessible label (`InlineImage::label`).
 pub(super) fn has_replaced_labels(spec: &TextSpec) -> bool {
     spec.cold.pills.iter().any(|p| p.bare.as_deref().is_some_and(|b| b.replace.is_some() && b.label.is_some()))
 }
 
-/// Authored text of `spec` with any labelled replaced inline images (`InlineImage::label`)
-/// substituted in place of their placeholder bytes. Zero-allocation borrow on the common path.
+/// Authored text of `spec` as a reader hears it: any labelled replaced inline images
+/// (`InlineImage::label`) substituted in place of their placeholder bytes, and without the bytes
+/// that draw nothing a reader should say ([`silent`]). Zero-allocation borrow on the common path.
 pub(super) fn spoken_text(spec: &TextSpec) -> Cow<'_, str> {
-    if !has_replaced_labels(spec) {
-        return Cow::Borrowed(spec.source_text());
-    }
     spoken_slice(spec, 0, spec.content.len() as u32)
 }
 
-/// Authored text of `spec.content[start..end]` with any labelled replaced inline images
-/// substituted in place of their placeholder bytes.
+/// Whether `c` is a Unicode bidirectional format character (UAX #9's embeddings, overrides,
+/// isolates and marks): it orders what is drawn and is never itself read.
+pub(super) fn is_bidi_format(c: char) -> bool {
+    matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Byte ranges of `spec.content` a reader never hears, sorted and disjoint: its
+/// [`El::uncopied`](crate::El::uncopied) bytes (Markdown's inline code padding, an
+/// [`El::isolate`](crate::El::isolate)'s marks) and every bidirectional format character, as
+/// copying leaves them out and a browser's accessible name has none of `<bdi>`'s marks.
+pub(super) fn silent(spec: &TextSpec) -> Cow<'_, [(u32, u32)]> {
+    let uncopied = spec.cold.uncopied.as_slice();
+    if spec.content.is_ascii() || spec.redacted {
+        return Cow::Borrowed(uncopied);
+    }
+    let marks = spec.content.char_indices().filter(|&(_, c)| is_bidi_format(c)).map(|(at, c)| (at as u32, (at + c.len_utf8()) as u32));
+    let mut all: Vec<(u32, u32)> = marks.collect();
+    if all.is_empty() {
+        return Cow::Borrowed(uncopied);
+    }
+    all.extend_from_slice(uncopied);
+    all.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(all.len());
+    for (a, b) in all {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Authored text of `spec.content[start..end]` as a reader hears it: labelled replaced inline
+/// images substituted in place of their placeholder bytes, and without [`silent`] bytes.
 pub(super) fn spoken_slice(spec: &TextSpec, start: u32, end: u32) -> Cow<'_, str> {
     let end = end.min(spec.content.len() as u32);
     let start = start.min(end);
-    if !has_replaced_labels(spec) {
+    let silent = silent(spec);
+    let hushed = silent.iter().any(|r| r.0 < end && start < r.1);
+    if !hushed && !has_replaced_labels(spec) {
         return Cow::Borrowed(spec.source_slice(start, end).unwrap_or(""));
     }
+    // `content[a..b]`'s authored text without its silent bytes.
+    let heard = |out: &mut String, a: u32, b: u32| {
+        let mut at = a;
+        for &(s, e) in silent.iter().filter(|r| r.1 > a && r.0 < b) {
+            if s > at && let Some(chunk) = spec.source_slice(at, s) {
+                out.push_str(chunk);
+            }
+            at = at.max(e);
+        }
+        if at < b && let Some(chunk) = spec.source_slice(at, b) {
+            out.push_str(chunk);
+        }
+    };
     let mut out = String::new();
     let mut cur = start;
     for p in &spec.cold.pills {
@@ -48,18 +95,14 @@ pub(super) fn spoken_slice(spec: &TextSpec, start: u32, end: u32) -> Cow<'_, str
             continue;
         }
         let stop = p.start.max(cur).min(end);
-        if cur < stop
-            && let Some(chunk) = spec.source_slice(cur, stop)
-        {
-            out.push_str(chunk);
+        if cur < stop {
+            heard(&mut out, cur, stop);
         }
         out.push_str(label);
         cur = p.end.min(end);
     }
-    if cur < end
-        && let Some(tail) = spec.source_slice(cur, end)
-    {
-        out.push_str(tail);
+    if cur < end {
+        heard(&mut out, cur, end);
     }
     Cow::Owned(out)
 }
@@ -300,7 +343,13 @@ impl RuntimeCore {
             return None;
         }
         let (origin, px) = self.a11y_text_origin(i, spec, layout);
-        let lines = lines(layout, &content, &spec.cold.pills, px, origin);
+        let mut lines = lines(layout, &content, &spec.cold.pills, px, origin);
+        // A static text's runs say what a reader hears: its characters without the silent bytes
+        // (inline code's padding, isolate marks), each still mapped to its drawn bytes. A field's
+        // value is what is typed, every character of it.
+        if n.input.is_none() {
+            runs::hush(&mut lines, &content, &silent(spec));
+        }
         // `line_id` holds up to `LINK_BASE - 2` (`32,766`) runs per node; if a block exceeds that
         // or its runs don't cover `content`, publish its whole value/label without `TextRun`s.
         if lines.len() > (LINK_BASE as usize - 2)

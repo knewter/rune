@@ -33,6 +33,8 @@ pub(crate) mod node;
 mod role_description_tests;
 pub(crate) mod roles;
 #[cfg(test)]
+mod silent_tests;
+#[cfg(test)]
 mod tests;
 mod text;
 pub(crate) mod tree;

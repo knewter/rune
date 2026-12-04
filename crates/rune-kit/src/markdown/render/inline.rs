@@ -173,7 +173,8 @@ impl Renderer {
     }
 
     /// `e`, the text of `inl`, with its strikethroughs, highlights, links and selectable, copying
-    /// without inline code's padding.
+    /// and reading without inline code's padding: a reader hears none of its narrow spaces or
+    /// isolate marks, selectable or not.
     pub(in crate::markdown) fn select_inline(&self, mut e: El, inl: &Inline, map: Option<&SpanMap>) -> El {
         for &(a, b, st) in &inl.spans {
             if matches!(st, Style::Strike) {
@@ -182,7 +183,6 @@ impl Renderer {
         }
         e = e.text_highlights(self.text_highlights_for(&inl.text, map));
         let e = self.select(self.wire_link(self.link_icons(e, inl), inl));
-        if !self.selectable { return e; }
         inl.spans.iter().filter(|s| matches!(s.2, Style::CodePad)).fold(e, |e, s| e.uncopied(s.0..s.1))
     }
 

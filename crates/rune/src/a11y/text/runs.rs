@@ -671,7 +671,7 @@ pub(super) fn layout_end_byte(layout: TextFlow<'_>, content: &str) -> Option<usi
 }
 
 /// The line and character index of drawn byte `byte`.
-pub(super) fn position(lines: &[Line], byte: usize) -> Option<(usize, usize)> {
+pub(crate) fn position(lines: &[Line], byte: usize) -> Option<(usize, usize)> {
     let last = lines.len().checked_sub(1)?;
     let k = lines.iter().position(|l| byte < l.range.end).unwrap_or(last);
     let l = &lines[k];
@@ -694,4 +694,70 @@ pub(crate) fn byte_at(lines: &[Line], k: usize, c: usize) -> Option<usize> {
         return map.get(c).copied().or_else(|| map.last().copied());
     }
     Some(l.range.start + l.lengths.iter().take(c).map(|&n| n as usize).sum::<usize>())
+}
+
+/// `lines` without the characters a reader never hears: every character whose drawn bytes are
+/// all `silent` (sorted, disjoint byte ranges of `content`, such as inline code's padding and an
+/// isolate's marks) goes, and one that only carries silent bytes beside its own (a mark Parley
+/// joined to the character before it) keeps the rest. Each line's spoken text then maps back
+/// through its raw offsets, so a caret or selection still lands on the drawn bytes it names.
+pub(super) fn hush(lines: &mut [Line], content: &str, silent: &[(u32, u32)]) {
+    if silent.is_empty() { return; }
+    let overlaps = |a: usize, b: usize| silent.iter().any(|&(s, e)| (s as usize) < b && a < e as usize);
+    for l in lines.iter_mut() {
+        if !overlaps(l.range.start, l.range.end) { continue; }
+        let n = l.lengths.len();
+        let (mut text, mut lengths, mut positions, mut widths, mut raw) =
+            (String::new(), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n + 1));
+        // `kept_before[c]`: how many characters before `c` stay, to move word starts.
+        let mut kept_before = Vec::with_capacity(n + 1);
+        let (mut at, mut spoken_at) = (l.range.start, 0usize);
+        for c in 0..n {
+            let len = usize::from(l.lengths[c]);
+            let (raw_a, raw_b, piece) = match (&l.text, &l.raw_offsets) {
+                (Some(t), Some(map)) => {
+                    let piece = t.get(spoken_at..spoken_at + len).unwrap_or_default();
+                    (map[c], map.get(c + 1).copied().unwrap_or(map[c]), piece)
+                }
+                _ => (at, at + len, content.get(at..at + len).unwrap_or_default()),
+            };
+            at += len;
+            spoken_at += len;
+            kept_before.push(lengths.len());
+            // A labelled image speaks its label, not its bytes; only drawn bytes are hushed.
+            let drawn = content.get(raw_a..raw_b) == Some(piece);
+            let start = text.len();
+            if drawn && overlaps(raw_a, raw_b) {
+                let mut cur = raw_a;
+                for &(s, e) in silent.iter().filter(|&&(s, e)| (s as usize) < raw_b && raw_a < e as usize) {
+                    let (s, e) = (s as usize, e as usize);
+                    if s > cur { text.push_str(content.get(cur..s).unwrap_or_default()); }
+                    cur = cur.max(e);
+                }
+                if cur < raw_b { text.push_str(content.get(cur..raw_b).unwrap_or_default()); }
+            } else {
+                text.push_str(piece);
+            }
+            let heard = text.len() - start;
+            if heard == 0 && len > 0 { continue; }
+            lengths.push(heard as u8);
+            positions.push(l.positions[c]);
+            widths.push(l.widths[c]);
+            raw.push(raw_a);
+        }
+        kept_before.push(lengths.len());
+        raw.push(match &l.raw_offsets {
+            Some(map) => map.last().copied().unwrap_or(l.range.end),
+            None => l.range.end,
+        });
+        let mut starts: Vec<u8> = l.word_starts.iter().map(|&w| kept_before[usize::from(w).min(n)] as u8).collect();
+        starts.dedup();
+        starts.retain(|&w| usize::from(w) < lengths.len());
+        l.text = Some(text);
+        l.raw_offsets = Some(raw);
+        l.lengths = lengths;
+        l.positions = positions;
+        l.widths = widths;
+        l.word_starts = starts;
+    }
 }

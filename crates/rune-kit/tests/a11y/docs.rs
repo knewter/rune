@@ -246,3 +246,42 @@ fn a_diagram_is_a_figure_described_by_its_source() {
     assert!(figure["description"].as_str().is_some_and(|d| d.contains("A[Start] --> B[Stop]")));
     golden("mermaid", &tree);
 }
+
+const CODE_LINE: &str = "Run `npm i` now, then read [the `cargo` book](https://example.com/cargo).";
+
+fn code_line(_: &App, _: &mut Cx<App>) -> El {
+    col().w(600.0).child(Markdown::new(CODE_LINE).on_link(|s: &mut App, url| s.chosen = Some(url.to_owned())).build(&kit()).key("doc"))
+}
+
+fn selectable_code_line(_: &App, _: &mut Cx<App>) -> El {
+    col().w(600.0).child(Markdown::new(CODE_LINE).selectable(true).on_link(|s: &mut App, url| s.chosen = Some(url.to_owned())).build(&kit()).key("doc"))
+}
+
+/// Every string in `v` (names, values, descriptions), anywhere in the tree.
+fn strings(v: &serde_json::Value, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::String(s) => out.push(s.clone()),
+        serde_json::Value::Array(a) => a.iter().for_each(|c| strings(c, out)),
+        serde_json::Value::Object(o) => o.values().for_each(|c| strings(c, out)),
+        _ => {}
+    }
+}
+
+/// Inline code draws inside narrow spaces and isolate marks; a reader hears only its words, as
+/// copying takes them, selectable or not.
+#[test]
+fn inline_code_reads_without_its_padding_or_isolate_marks() {
+    for view in [code_line as View, selectable_code_line as View] {
+        let rt = mount(App::default(), view);
+        let tree = rt.accessibility_json();
+        let mut all = Vec::new();
+        strings(&tree, &mut all);
+        let marked: Vec<&String> = all.iter()
+            .filter(|s| s.chars().any(|c| matches!(c, '\u{202f}' | '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')))
+            .collect();
+        assert!(marked.is_empty(), "a reader hears marks: {marked:?}");
+        assert!(all.iter().any(|s| s == "Run npm i now, then read the cargo book."), "the paragraph reads as written: {all:?}");
+        let link = node(&tree, "https://example.com/cargo");
+        assert_eq!(said(link), ("link", "the cargo book"));
+    }
+}

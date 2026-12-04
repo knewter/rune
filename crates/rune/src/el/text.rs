@@ -1046,8 +1046,10 @@ impl El {
         self.flags.set(ElFlags::INERT, true);
         self
     }
-    /// Bytes of [`El::selectable`] text that draw but aren't copied, such as the spacing
-    /// characters Markdown pads inline code with. A double-click's word stops at them.
+    /// Bytes of a text that draw but aren't copied, such as the spacing characters Markdown
+    /// pads inline code with. A double-click's word stops at them on [`El::selectable`] text,
+    /// and accessibility leaves them out of what a reader hears (a text's name and value, and
+    /// its runs' characters).
     pub fn uncopied(mut self, range: std::ops::Range<usize>) -> Self {
         if let Some(t) = &mut self.text && range.start < range.end {
             let at = t.cold.uncopied.partition_point(|r| (r.0 as usize) < range.start);
