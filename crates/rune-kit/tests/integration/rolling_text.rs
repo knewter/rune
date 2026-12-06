@@ -621,3 +621,63 @@ fn trailing_labels_in_a_sliding_row_never_reverse() {
         assert!(after < before - 5.0, "leads {leads}: the cost widens to the left by a digit: {before} → {after}");
     }
 }
+
+fn words(s: &String, _cx: &mut Cx<String>) -> El {
+    let k = Kit::neutral(true);
+    rune::row().padding(20.0).child(RollingText::new("title", s.clone()).every_glyph().font(k.ty.body).build(&k))
+}
+
+/// Every glyph of label `key`, leaving ones too, left to right: (leaving, x, opacity, how far it
+/// is from where it rests).
+fn wave<S>(rt: &Runtime<S>, key: &str) -> Vec<(bool, f32, f32, f32)> {
+    let prefix = format!("{key}.");
+    let mut glyphs: Vec<_> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with(&prefix)))
+        .map(|e| (e.exiting, e.target[0], e.opacity, (e.rect[1] - e.target[1]).abs()))
+        .collect();
+    glyphs.sort_by(|a, b| a.1.total_cmp(&b.1));
+    glyphs
+}
+
+/// A title of thirty letters whose glyphs all rolled on one spring from the same instant moved
+/// as one line for a tenth of a second and read as replaced at once. Turning over whole is a
+/// wave: the new glyphs start a step apart from the left, and the old ones clear from the left.
+#[test]
+fn a_label_that_turns_over_whole_does_so_in_a_wave_from_the_left() {
+    let mut rt = Runtime::new("Reading project guidance".to_owned(), words, (600.0, 120.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    rt.frame(1.0);
+    rt.state = "Reading truck-work instructions".into();
+    rt.invalidate();
+    // 50 ms in: the wave has reached the label's left end and not its right.
+    for _ in 0..6 {
+        rt.frame(1.0 / 120.0);
+    }
+    let glyphs = wave(&rt, "title");
+    let (new, old): (Vec<(bool, f32, f32, f32)>, Vec<(bool, f32, f32, f32)>) = glyphs.iter().copied().partition(|g| !g.0);
+    assert_eq!(new.len(), 31, "every new glyph is in the row: {glyphs:?}");
+    assert_eq!(old.len(), 24, "every old glyph is still leaving: {glyphs:?}");
+    assert!(new[0].2 > 0.05, "the first new glyph has begun to show: {:?}", new[0]);
+    assert!(new[30].2 == 0.0, "the last has not started: {:?}", new[30]);
+    assert!(
+        new.windows(2).all(|pair| pair[0].2 >= pair[1].2),
+        "each new glyph is no further in than the one on its left: {new:?}"
+    );
+    assert!(old[0].2 < old[23].2 - 0.1, "the old text clears from the left: {:?} {:?}", old[0], old[23]);
+    assert!(
+        old.windows(2).all(|pair| pair[0].2 <= pair[1].2 + 1e-4),
+        "each old glyph is no further gone than the one on its left: {old:?}"
+    );
+    // Within 600 ms the old glyphs are gone and the new ones stand whole in their places.
+    for _ in 6..72 {
+        rt.frame(1.0 / 120.0);
+    }
+    let glyphs = wave(&rt, "title");
+    assert!(
+        glyphs.iter().filter(|g| !g.0).all(|g| g.2 > 0.99 && g.3 < 0.5),
+        "the new label is still within 600 ms: {glyphs:?}"
+    );
+    assert!(glyphs.iter().filter(|g| g.0).all(|g| g.2 < 0.02), "the old one is out of sight: {glyphs:?}");
+}

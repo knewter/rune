@@ -13,7 +13,9 @@
 //!
 //! A label of words rather than a number can turn over whole ([`RollingText::every_glyph`]): no
 //! cluster is matched, so on a change every old glyph leaves and every new one enters, in a wave
-//! from left to right that spans at most 0.18 s more than one glyph's roll, however long it is.
+//! from left to right: each new glyph starts its roll a step after the one before it
+//! ([`El::enter_delay`]), and each old glyph takes that much longer to leave than the one before
+//! it. The wave spans at most 0.18 s more than one glyph's roll, however long the label is.
 //!
 //! Keys must survive between builds, so each label remembers its previous clusters by its
 //! [`RollingText::new`] key (per thread, per key). Rebuilding with the same text is a no-op.
@@ -31,9 +33,13 @@ use crate::Kit;
 const STAGGER: f32 = 0.03;
 /// The stagger stops growing after this many glyphs, so long replacements still land together.
 const STAGGER_CAP: usize = 6;
-/// With [`RollingText::every_glyph`], the whole wave's extra duration from the first glyph to the
-/// last: short labels keep `STAGGER` per glyph, long ones share this.
+/// With [`RollingText::every_glyph`], how long after the first glyph the last one starts: short
+/// labels keep `STAGGER` per glyph, long ones share this.
 const SPREAD: f32 = 0.18;
+/// With [`RollingText::every_glyph`], the share of the roll's spring the first glyph leaves on;
+/// each glyph after it takes its step longer, so the old text clears from left to right ahead of
+/// the new.
+const LEAVE: f32 = 0.6;
 /// LCS only runs while `old × new` middle clusters fit this budget; longer middles just roll.
 const LCS_BUDGET: usize = 48 * 48;
 
@@ -175,6 +181,12 @@ impl RollingText {
     /// leaving "re" and "ing" standing while the letters between them roll. For words; a number
     /// keeps the default, which rolls only the digits that changed. Rebuilding with the same text
     /// still changes nothing.
+    ///
+    /// The turn is a wave, not the line sliding as one: a glyph starts to roll in a step after
+    /// the glyph on its left (0.03 s, or less so that the last starts within 0.18 s of the
+    /// first), and the old glyphs leave from the left, each a step slower than the one before.
+    /// With every glyph on one spring from the same instant, a title of thirty letters moved as
+    /// a single line for a tenth of a second and read as replaced at once.
     pub fn every_glyph(mut self) -> Self {
         self.every = true;
         self
@@ -217,13 +229,46 @@ impl RollingText {
             .mt(-edge)
             .mb(-edge)
             .motion(self.spring))
-            .clip_fade(side, edge, side, edge)
-            .child_exit(exit);
+            .clip_fade(side, edge, side, edge);
+        // Turning over whole, each glyph leaves on the spring it was built with, a step slower
+        // than the glyph on its left; words have one direction, so no build has to say it.
+        if !self.every {
+            e = e.child_exit(exit);
+        }
+        // The step between neighbours of a label that turns over whole, whatever enters now:
+        // the glyphs built here leave by it when the next text comes.
+        let count = self.text.graphemes(true).count();
+        let wave = STAGGER.min(SPREAD / count.saturating_sub(1).max(1) as f32);
         // Every cell measures as its slice of the whole label shaped once, so the row keeps the
         // run's kerned, fractional advances and the width of the same string set as one text.
         let run = Run::new(self.text.as_str());
         let mut rank = 0;
-        for (g, (at, _)) in glyphs.into_iter().zip(self.text.grapheme_indices(true)) {
+        for (place, (g, (at, _))) in glyphs.into_iter().zip(self.text.grapheme_indices(true)).enumerate() {
+            if self.every {
+                // A wave: this glyph waits its turn and then rolls in on the label's spring, and
+                // will leave a step slower than the glyph before it.
+                let leave = Spring::new(self.spring.duration * LEAVE + wave * place as f32, 0.0);
+                let springs = SpringPair::new(self.spring, leave);
+                let (tr, delay) = if g.entered {
+                    let delay = step * rank as f32;
+                    rank += 1;
+                    (push.springs(springs), delay)
+                } else {
+                    (Transition::asymmetric(Transition::identity(), push).springs(springs), 0.0)
+                };
+                e = e.child(lead(
+                    text(g.cluster)
+                        .key(format!("{}.{}", self.key, g.id))
+                        .font(font)
+                        .advance_in(&run, at)
+                        .color(color)
+                        .motion(self.spring)
+                        .a11y_hidden(),
+                )
+                .transition(tr)
+                .enter_delay(delay));
+                continue;
+            }
             let spring = if g.entered {
                 let s = Spring::new(self.spring.duration + step * rank.min(cap) as f32, self.spring.bounce);
                 rank += 1;
