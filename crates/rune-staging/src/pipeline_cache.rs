@@ -82,6 +82,13 @@ pub fn for_device(device: &wgpu::Device) -> Option<wgpu::PipelineCache> {
         .map(|held| held.cache.clone())
 }
 
+/// The device the cache was adopted for, for a diagnostic that asks it about
+/// itself (its allocator report, say); `None` before one was made.
+#[must_use]
+pub fn adopted_device() -> Option<wgpu::Device> {
+    HELD.lock().ok()?.as_ref().map(|held| held.device.clone())
+}
+
 /// Writes the cache to disk if it changed since it was loaded or last saved: a temporary file
 /// renamed over the old one, so a reader never sees half of it. Whether it wrote.
 pub fn save() -> bool {
