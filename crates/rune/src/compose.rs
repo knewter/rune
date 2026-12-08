@@ -81,6 +81,16 @@ pub trait Compositor<S: 'static>: 'static {
     fn draws_own(&self) -> bool {
         true
     }
+
+    /// Whether a frame drawn now, over the same instances as the frame last presented, would
+    /// put the same pixels on screen: nothing the compositor draws moves, and nothing it reads
+    /// besides the instances changed since it drew that frame. An embedded layer woken only by
+    /// a timer ([`crate::embed::LayerHost`]) builds its frame first and, when the instances are
+    /// the same and this says so, takes no drawable and presents nothing. False, the default,
+    /// always draws.
+    fn redraws_same(&self, _rt: &Runtime<S>) -> bool {
+        false
+    }
     /// Printed after a headless run (e.g. GPU timings).
     fn summary(&mut self, _device: &wgpu::Device) -> Option<String> {
         None

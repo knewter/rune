@@ -175,6 +175,9 @@ pub(crate) struct FrameSummary {
     pub(crate) cpu_us: u64,
     /// Whether the compositor's own motion was all that asked for the next frame.
     pub(crate) composing_only: bool,
+    /// A quiet frame built what the surface already shows and presented nothing
+    /// ([`EmbedSurface::quiet`]): the surface still shows this frame.
+    pub(crate) unchanged: bool,
 }
 
 /// Surface and draw callbacks supplied by [`super::embed::LayerHost`] (or a fake surface in
@@ -198,6 +201,16 @@ pub(crate) trait EmbedSurface {
     /// Whether the embedding host drains `rt.shell_request` and `rt.host.user_close_request`
     /// itself after the frame (Android page stack) instead of discarding them in `flush_requests`.
     fn preserve_shell_requests(&self) -> bool { false }
+
+    /// Whether this frame may step before taking a drawable and present nothing when it built
+    /// what is on screen ([`crate::frame::host_step::Gate::QuietTimer`]): the surface rests on
+    /// a frame it presented, and no input waits.
+    fn quiet(&mut self) -> bool { false }
+    /// After a quiet step: whether the frame built draws what the surface shows.
+    fn unchanged(&mut self, _animating: bool) -> bool { false }
+    /// After presenting: keep what was presented, for a later quiet frame to compare with
+    /// (`moving`: motion still runs, so the next frame is not quiet).
+    fn record_presented(&mut self, _moving: bool) {}
 }
 
 struct EmbedFrameHost<'a, E: EmbedSurface> {
@@ -217,7 +230,33 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
         }
         let (_, rt) = self.surface.clock_and_rt_mut();
         let _ = rt.follow_font_families();
-        Gate::Draw
+        if self.surface.quiet() { Gate::QuietTimer } else { Gate::Draw }
+    }
+
+    #[inline]
+    fn step_quiet(&mut self) -> StepInfo {
+        self.step_runtime()
+    }
+
+    #[inline]
+    fn is_unchanged(&mut self, info: &StepInfo) -> bool {
+        let animating = info.animating || self.surface.compositor_animating();
+        self.surface.unchanged(animating)
+    }
+
+    #[inline]
+    fn on_unchanged(&mut self, info: &StepInfo) {
+        let t0 = self.t0.unwrap_or_else(crate::time::now);
+        let comp_animating = self.surface.compositor_animating();
+        let (_, rt) = self.surface.clock_and_rt_mut();
+        self.summary = FrameSummary {
+            drew: false,
+            animating: info.animating || comp_animating || rt.stale() || rt.has_pending_input() || rt.live_pending(),
+            wake_after_secs: wake_after_secs(rt),
+            cpu_us: t0.elapsed().as_micros() as u64,
+            composing_only: false,
+            unchanged: true,
+        };
     }
 
     #[inline]
@@ -318,6 +357,8 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
         self.summary = frame_summary_presented(rt, submitted, t0, info.animating);
         let runtime_ticking = info.runtime_animating || rt.stale() || rt.has_pending_input() || rt.live_pending();
         self.summary.composing_only = info.animating && !runtime_ticking;
+        let moving = self.summary.animating || self.surface.compositor_animating();
+        self.surface.record_presented(moving);
     }
 }
 
@@ -427,6 +468,7 @@ pub(crate) fn missed_after_step(
         wake_after_secs: wake_after_secs(rt),
         cpu_us: t0.elapsed().as_micros() as u64,
         composing_only: false,
+        unchanged: false,
     }
 }
 
@@ -446,6 +488,7 @@ fn frame_summary_presented(
         wake_after_secs: wake_after_secs(rt),
         cpu_us,
         composing_only: false,
+        unchanged: false,
     }
 }
 

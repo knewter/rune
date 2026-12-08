@@ -127,6 +127,11 @@ struct MockEmbedSurface {
     reblend_succeeds: bool,
     acquires: std::collections::VecDeque<Acquire<u32>>,
     comp_animating: bool,
+    /// What `EmbedSurface::quiet` and `EmbedSurface::unchanged` answer.
+    quiet: bool,
+    same: bool,
+    /// What each `EmbedSurface::record_presented` was told.
+    recorded: Vec<bool>,
     log: Vec<String>,
 }
 
@@ -153,6 +158,9 @@ impl MockEmbedSurface {
             reblend_succeeds: true,
             acquires: std::collections::VecDeque::from([Acquire::Ready(1)]),
             comp_animating: false,
+            quiet: false,
+            same: false,
+            recorded: Vec::new(),
             log: Vec::new(),
         }
     }
@@ -212,6 +220,55 @@ impl EmbedSurface for MockEmbedSurface {
         let (rt, mut app) = self.rt.split_mut();
         f(&mut self.clock, rt, &mut app)
     }
+
+    fn quiet(&mut self) -> bool { self.quiet }
+
+    fn unchanged(&mut self, animating: bool) -> bool {
+        self.log.push(format!("unchanged?:{animating}"));
+        self.same
+    }
+
+    fn record_presented(&mut self, moving: bool) {
+        self.recorded.push(moving);
+    }
+}
+
+#[test]
+fn a_quiet_frame_that_builds_what_is_shown_steps_once_and_presents_nothing() {
+    let start = crate::time::now();
+    let mut surface = MockEmbedSurface::new(start);
+    (surface.quiet, surface.same) = (true, true);
+    let out = run_embed_frame(&mut surface);
+    assert!(!out.drew && out.unchanged, "{out:?}");
+    assert_eq!(surface.log, ["step", "unchanged?:false"]);
+    assert_eq!(surface.rt.state.polls, 1);
+    assert!(surface.recorded.is_empty(), "nothing presented, nothing recorded");
+}
+
+#[test]
+fn a_quiet_frame_that_builds_something_new_presents_it_without_stepping_again() {
+    let start = crate::time::now();
+    let mut surface = MockEmbedSurface::new(start);
+    (surface.quiet, surface.same) = (true, false);
+    let out = run_embed_frame(&mut surface);
+    assert!(out.drew && !out.unchanged, "{out:?}");
+    assert_eq!(
+        surface.log,
+        ["step", "unchanged?:false", "acquire:ok:1", "prepare:1", "render:1", "present:1"]
+    );
+    assert_eq!(surface.rt.state.polls, 1, "a quiet frame that draws must not step twice");
+    assert_eq!(surface.recorded, [false]);
+}
+
+#[test]
+fn a_frame_that_is_not_quiet_acquires_first_and_records_what_it_presented() {
+    let start = crate::time::now();
+    let mut surface = MockEmbedSurface::new(start);
+    surface.same = true;
+    let out = run_embed_frame(&mut surface);
+    assert!(out.drew && !out.unchanged);
+    assert_eq!(surface.log, ["acquire:ok:1", "step", "prepare:1", "render:1", "present:1"]);
+    assert_eq!(surface.recorded, [false]);
 }
 
 #[test]

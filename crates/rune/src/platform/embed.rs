@@ -27,7 +27,7 @@ use crate::tooling::AppSpec;
 use crate::tooling::runtime_for;
 #[cfg(target_os = "android")]
 use crate::tooling::runtime_for_configured;
-use crate::window::Missed;
+use crate::window::{Missed, Presented};
 
 #[cfg(target_vendor = "apple")]
 static SHARED_GPU: OnceLock<Result<Arc<Gpu>, String>> = OnceLock::new();
@@ -118,6 +118,10 @@ pub struct EmbedFrame {
     /// effect behind the window), not the runtime's: no spring, scroll, input or binding.
     /// A host may pace such frames below the display's rate.
     pub composing_only: bool,
+    /// Only a timer woke a resting layer, and the frame it built draws what the surface already
+    /// shows: no drawable was taken and nothing presented (`drew` is false), and the surface
+    /// still shows this frame. A host waiting for the surface to show the frame has it.
+    pub unchanged: bool,
 }
 
 const _: fn() = || {
@@ -133,6 +137,7 @@ impl From<FrameSummary> for EmbedFrame {
             wake_after_secs: s.wake_after_secs,
             cpu_us: s.cpu_us,
             composing_only: s.composing_only,
+            unchanged: s.unchanged,
         }
     }
 }
@@ -187,6 +192,10 @@ struct LayerHostCore {
     /// Whether frames keep their alpha ([`LayerHost::set_translucent`]), across surfaces.
     #[cfg(target_os = "android")]
     translucent: bool,
+    /// What the frame the surface shows drew, while the layer rests on it: a frame only a timer
+    /// asked for is built first and, when it draws the same, presents nothing
+    /// ([`EmbedSurface::quiet`]). Forgotten whenever the surface may not show it any more.
+    presented: Option<Presented>,
 }
 
 impl LayerHostCore {
@@ -225,6 +234,7 @@ impl LayerHostCore {
             scale,
             #[cfg(target_os = "android")]
             translucent: false,
+            presented: None,
         };
         Ok((core, size, scale, now))
     }
@@ -279,6 +289,7 @@ impl LayerHostCore {
     }
 
     fn detach_surface(&mut self) {
+        self.presented = None;
         self.surface = None;
         self.suspended = true;
         self.configuration = OwedConfiguration::default();
@@ -297,6 +308,7 @@ impl LayerHostCore {
         scale: f32,
     ) -> Result<(), String> {
         // Drop any previous swapchain before creating a new surface.
+        self.presented = None;
         self.surface = None;
         self.window = 0;
         // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*` outliving this surface until detached.
@@ -350,6 +362,7 @@ impl LayerHostCore {
         if attached.config.alpha_mode != mode {
             attached.config.alpha_mode = mode;
             self.configuration.owe();
+            self.presented = None;
         }
         rt.transparent = wanted.is_some();
         rt.invalidate();
@@ -375,6 +388,8 @@ impl LayerHostCore {
             SettleStep::Wait => return false,
             SettleStep::Configure => {}
         }
+        // A configured surface shows nothing it was shown before.
+        self.presented = None;
         let taken = match crate::window::configure(&attached.surface, &self.gpu, &attached.config) {
             Ok(()) => true,
             Err(error) => {
@@ -402,6 +417,7 @@ impl LayerHostCore {
     #[cfg(target_os = "android")]
     fn remake_surface(&mut self) {
         let Some(old) = self.surface.take() else { return };
+        self.presented = None;
         let config = old.config;
         // The old swapchain goes before a new one is made on the same window.
         drop(old.surface);
@@ -439,6 +455,7 @@ impl LayerHostCore {
                 attached.config.width = px_w;
                 attached.config.height = px_h;
                 self.configuration.owe();
+                self.presented = None;
             }
         }
         (self.viewport, self.scale) = ((px_w as f32 / scale, px_h as f32 / scale), scale);
@@ -456,10 +473,12 @@ impl LayerHostCore {
         match attached.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => Acquire::Ready(f),
             wgpu::CurrentSurfaceTexture::Outdated => {
+                self.presented = None;
                 self.configuration.owe();
                 Acquire::Missed(Missed::Outdated)
             }
             wgpu::CurrentSurfaceTexture::Lost => {
+                self.presented = None;
                 #[cfg(target_os = "android")]
                 self.remake_surface();
                 #[cfg(not(target_os = "android"))]
@@ -791,6 +810,13 @@ impl<S: 'static> LayerHost<S> {
         }
         embed_frame::run_embed_frame(self).into()
     }
+
+    /// The host needs the next frame drawn and presented whatever it draws (Android's
+    /// `surfaceRedrawNeeded`): the frame the surface last showed is forgotten, so a quiet frame
+    /// does not stand in for it.
+    pub fn redraw_needed(&mut self) {
+        self.core.presented = None;
+    }
 }
 
 impl<S: 'static> EmbedSurface for LayerHost<S> {
@@ -841,6 +867,34 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
     fn with_driver<R>(&mut self, f: impl FnOnce(&mut FrameClock, &mut RuntimeCore, &mut dyn AppDriver) -> R) -> R {
         let (rt, mut app) = self.rt.split_mut();
         f(&mut self.core.clock, rt, &mut app)
+    }
+
+    fn quiet(&mut self) -> bool {
+        let rt = self.rt.core();
+        self.core.presented.is_some()
+            && !self.core.reconfigure_owed()
+            && !rt.has_pending_input()
+            && self.core.renderer.srgb_blend() == rt.srgb_blend()
+            && !self.compositor_animating()
+    }
+
+    fn unchanged(&mut self, animating: bool) -> bool {
+        let (Some(presented), Some(attached)) = (&self.core.presented, &self.core.surface) else {
+            return false;
+        };
+        self.core.renderer.srgb_blend() == self.rt.core().srgb_blend()
+            && presented.unchanged_core(self.rt.core(), &attached.config, animating, None)
+            && self.compositor.as_ref().is_none_or(|comp| comp.redraws_same(&self.rt))
+    }
+
+    fn record_presented(&mut self, moving: bool) {
+        let Some(attached) = &self.core.surface else {
+            self.core.presented = None;
+            return;
+        };
+        // The instances are kept whether or not a compositor drew: one that can say it would
+        // draw the same over them (`Compositor::redraws_same`) lets a quiet frame rest on them.
+        Presented::settle_core(&mut self.core.presented, self.rt.core(), &attached.config, moving, None, true, false);
     }
 }
 
