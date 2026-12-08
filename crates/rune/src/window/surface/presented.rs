@@ -105,6 +105,28 @@ impl Presented {
         self.same_core(rt.core(), config)
     }
 
+    /// The first thing that keeps `rt`'s built frame from being this one, for diagnostics; empty
+    /// when it is the same ([`Self::unchanged_core`]'s order).
+    pub(crate) fn differs_core(&self, rt: &RuntimeCore, config: &wgpu::SurfaceConfiguration, animating: bool) -> &'static str {
+        let atlas = &rt.text.atlas;
+        if animating { return "animating"; }
+        if rt.has_pending_input() { return "input"; }
+        if rt.live_pending() { return "live"; }
+        if rt.host.window_frame.is_some() { return "window frame"; }
+        if self.composed { return "composed"; }
+        if self.size != (config.width, config.height) || self.format != config.format { return "size"; }
+        if self.srgb != rt.srgb_blend() || self.scale != rt.env.scale || self.transparent != rt.transparent { return "target"; }
+        if self.clear != rt.clear_color() { return "clear"; }
+        if !rt.paint.materials().is_empty() { return "materials"; }
+        if self.surfaces.len() != rt.surfaces.len() || !self.surfaces.iter().zip(&rt.surfaces).all(|(shown, draw)| *shown == draw.stamp()) { return "surfaces"; }
+        if self.atlas_rasterized != atlas.rasterized() || self.atlas_resets != atlas.resets() { return "atlas rasterized"; }
+        if atlas.dirty.is_some() || atlas.pages.iter().any(|p| p.dirty.is_some()) || atlas.has_pending_fills() { return "atlas dirty"; }
+        if rt.images.pages.iter().any(|p| p.dirty.is_some()) { return "images dirty"; }
+        if self.instances.len() != rt.instances.len() { return "instance count"; }
+        if bytemuck::cast_slice::<_, u8>(&self.instances) != bytemuck::cast_slice::<_, u8>(&rt.instances) { return "instances"; }
+        ""
+    }
+
     fn same_core(&self, rt: &RuntimeCore, config: &wgpu::SurfaceConfiguration) -> bool {
         let atlas = &rt.text.atlas;
         !self.composed && self.size == (config.width, config.height) && self.format == config.format && self.srgb == rt.srgb_blend()

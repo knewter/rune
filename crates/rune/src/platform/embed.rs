@@ -540,6 +540,8 @@ pub struct LayerHost<S: 'static> {
     core: LayerHostCore,
     compositor: Option<Box<dyn Compositor<S>>>,
     rt: Runtime<S>,
+    /// Why frames were or were not quiet, since [`Self::quiet_report`] last took it.
+    quiet_tally: std::collections::BTreeMap<&'static str, u32>,
 }
 
 impl<S: 'static> LayerHost<S> {
@@ -572,7 +574,7 @@ impl<S: 'static> LayerHost<S> {
             crate::platform::text_scale::follow_waker(text_scale_wake);
         }
         core.configure_runtime(rt.core_mut(), now);
-        Ok(Self { core, compositor: None, rt })
+        Ok(Self { core, compositor: None, rt, quiet_tally: Default::default() })
     }
 
     /// Attaches a new Rune runtime and GPU surface to an Android `ANativeWindow *`.
@@ -613,7 +615,7 @@ impl<S: 'static> LayerHost<S> {
         rt.core_mut().host.open_urls_natively = true;
         rt.core_mut().host.text_menus = true;
         core.configure_runtime(rt.core_mut(), now);
-        Ok(Self { core, compositor: None, rt })
+        Ok(Self { core, compositor: None, rt, quiet_tally: Default::default() })
     }
 
     /// [`from_native_window`](Self::from_native_window) for a host that is not Rune's own
@@ -644,7 +646,7 @@ impl<S: 'static> LayerHost<S> {
         // Rune draws the selection's handles, a drag never selects, a finger never hovers.
         rt.set_phone_touch(true);
         core.configure_runtime(rt.core_mut(), now);
-        Ok(Self { core, compositor: None, rt })
+        Ok(Self { core, compositor: None, rt, quiet_tally: Default::default() })
     }
 
     /// Draws into `window` from now on, keeping the runtime, at the viewport and scale the host
@@ -817,6 +819,17 @@ impl<S: 'static> LayerHost<S> {
     pub fn redraw_needed(&mut self) {
         self.core.presented = None;
     }
+
+    /// How many frames since the last report went each way through the quiet path (taken and
+    /// unchanged, or why not), for a host's diagnostics; resets the count.
+    pub fn quiet_report(&mut self) -> String {
+        let tally = std::mem::take(&mut self.quiet_tally);
+        tally.iter().map(|(why, n)| format!("{why}={n}")).collect::<Vec<_>>().join(" ")
+    }
+
+    fn tally(&mut self, why: &'static str) {
+        *self.quiet_tally.entry(why).or_default() += 1;
+    }
 }
 
 impl<S: 'static> EmbedSurface for LayerHost<S> {
@@ -871,20 +884,55 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
 
     fn quiet(&mut self) -> bool {
         let rt = self.rt.core();
-        self.core.presented.is_some()
-            && !self.core.reconfigure_owed()
-            && !rt.has_pending_input()
-            && self.core.renderer.srgb_blend() == rt.srgb_blend()
-            && !self.compositor_animating()
+        let why = if self.core.presented.is_none() {
+            "loud: nothing presented at rest"
+        } else if self.core.reconfigure_owed() {
+            "loud: configuration owed"
+        } else if rt.has_pending_input() {
+            "loud: input"
+        } else if self.core.renderer.srgb_blend() != rt.srgb_blend() {
+            "loud: blend"
+        } else if self.compositor_animating() {
+            "loud: compositor moving"
+        } else {
+            ""
+        };
+        if why.is_empty() {
+            true
+        } else {
+            self.tally(why);
+            false
+        }
     }
 
     fn unchanged(&mut self, animating: bool) -> bool {
         let (Some(presented), Some(attached)) = (&self.core.presented, &self.core.surface) else {
+            self.tally("quiet: drew, nothing presented");
             return false;
         };
-        self.core.renderer.srgb_blend() == self.rt.core().srgb_blend()
-            && presented.unchanged_core(self.rt.core(), &attached.config, animating, None)
-            && self.compositor.as_ref().is_none_or(|comp| comp.redraws_same(&self.rt))
+        let differs = presented.differs_core(self.rt.core(), &attached.config, animating);
+        let why = if self.core.renderer.srgb_blend() != self.rt.core().srgb_blend() {
+            "quiet: drew, blend"
+        } else if !differs.is_empty() {
+            match differs {
+                "animating" => "quiet: drew, animating",
+                "input" => "quiet: drew, input",
+                "live" => "quiet: drew, live",
+                "instances" => "quiet: drew, instances",
+                "instance count" => "quiet: drew, instance count",
+                "atlas dirty" => "quiet: drew, atlas dirty",
+                "atlas rasterized" => "quiet: drew, atlas rasterized",
+                "images dirty" => "quiet: drew, images dirty",
+                "surfaces" => "quiet: drew, surfaces",
+                _ => "quiet: drew, target",
+            }
+        } else if !self.compositor.as_ref().is_none_or(|comp| comp.redraws_same(&self.rt)) {
+            "quiet: drew, compositor"
+        } else {
+            "quiet: unchanged"
+        };
+        self.tally(why);
+        why == "quiet: unchanged"
     }
 
     fn record_presented(&mut self, moving: bool) {
@@ -894,7 +942,20 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
         };
         // The instances are kept whether or not a compositor drew: one that can say it would
         // draw the same over them (`Compositor::redraws_same`) lets a quiet frame rest on them.
-        Presented::settle_core(&mut self.core.presented, self.rt.core(), &attached.config, moving, None, true, false);
+        let rests = Presented::settle_core(&mut self.core.presented, self.rt.core(), &attached.config, moving, None, true, false);
+        let rt = self.rt.core();
+        let why = if rests {
+            "presented, rests"
+        } else if moving {
+            "presented, moving"
+        } else if rt.stale() {
+            "presented, stale"
+        } else if rt.live_pending() {
+            "presented, live"
+        } else {
+            "presented, other"
+        };
+        self.tally(why);
     }
 }
 
