@@ -24,6 +24,11 @@ pub(in crate::render) const MIPS: u32 = 7;
 /// Texels of a group's top level between members stacked in one pyramid: more than the two
 /// texels a level's taps reach past a region on each side, plus the rounding to whole texels.
 const PACKED_GAP: f32 = 4.0;
+/// Frames with a blur, in a row, whose pyramid holds over four times the texels they need before
+/// it is made again at their size. A tall blur (a drawer the window's height) grew the pyramid
+/// for good: two bars under a header and a composer then kept 22.5 MB a chain on a phone, where
+/// the driver rounds each side to a power of two, until the process ended.
+pub(in crate::render) const SHRINK_AFTER: u32 = 30;
 #[cfg(test)]
 thread_local! {
     /// Whether a group's members are stacked in the pyramid (off: one origin for the group).
@@ -382,6 +387,8 @@ pub(super) struct BackdropBlur {
     uniforms: wgpu::Buffer,
     capacity: usize,
     pyramid: Option<Pyramid>,
+    /// Frames in a row the pyramid has been over four times what they needed (`SHRINK_AFTER`).
+    roomy: u32,
     /// The down pass into level 0, reading the pooled backdrop of each format.
     first: Vec<(wgpu::TextureFormat, wgpu::BindGroup)>,
     records: Vec<Record>,
@@ -427,7 +434,7 @@ impl BackdropBlur {
         });
         BackdropBlur {
             down, up, level_layout, result_layout, composite_layout, composite, composite_precompiled,
-            composites, sampler, dummy, uniforms, capacity, pyramid: None, first: Vec::new(), records: Vec::new(),
+            composites, sampler, dummy, uniforms, capacity, pyramid: None, roomy: 0, first: Vec::new(), records: Vec::new(),
             blurred: std::cell::Cell::new(None),
             #[cfg(test)]
             passes: std::cell::Cell::new(0),
@@ -504,11 +511,15 @@ impl BackdropBlur {
         self.capacity
     }
 
-    /// Makes the pyramid's level 0 at least `need` texels, grown in `STEP`s and never past `cap`.
+    /// Makes the pyramid's level 0 at least `need` texels, grown in `STEP`s and never past `cap`,
+    /// and `need` again once it has held over four times that for `SHRINK_AFTER` frames.
     fn ensure_pyramid(&mut self, device: &wgpu::Device, need: [u32; 2], cap: [u32; 2]) {
         let have = self.pyramid.as_ref().map_or([0; 2], |p| p.size);
-        let size = [0, 1].map(|k| have[k].min(cap[k]).max(need[k]));
+        let texels = |s: [u32; 2]| s[0] as u64 * s[1] as u64;
+        self.roomy = if texels(have) > 4 * texels(need) { self.roomy + 1 } else { 0 };
+        let size = if self.roomy >= SHRINK_AFTER { need } else { [0, 1].map(|k| have[k].min(cap[k]).max(need[k])) };
         if size == have { return; }
+        self.roomy = 0;
         let mips = MIPS;
         let chain = |label| {
             let t = device.create_texture(&wgpu::TextureDescriptor {

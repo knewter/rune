@@ -122,3 +122,30 @@ fn a_group_stacks_its_members_in_a_smaller_pyramid_that_blurs_the_same() {
     assert!(off(&stacked, &bare) > 8, "the bars blur what is under them");
     assert!(small[1] * 2 < tall[1], "the pyramid holds the two bars, not the window between them: {small:?} vs {tall:?}");
 }
+
+/// A blur the window's height (a drawer) grows the pyramid; once only a bar is left, it is made
+/// again at the bar's size after `SHRINK_AFTER` frames rather than kept for good.
+#[test]
+fn a_pyramid_grown_for_a_tall_blur_shrinks_back_after_it_goes() {
+    let gpu = Gpu::headless();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let (w, h) = (200u32, 800u32);
+    let ground = drawn_at([0.0, 0.0, 200.0, 800.0]);
+    let drawer = [ground, record([0.0, 0.0, 160.0, 800.0], 12.0)];
+    let bar = [ground, record([0.0, 0.0, 200.0, 60.0], 12.0)];
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut frame = |instances: &[Instance]| {
+        renderer.prepare(device, queue, &mut text.atlas, instances, (w, h));
+        renderer.backdrop_blur.as_ref().and_then(|b| b.pyramid.as_ref()).map_or([0, 0], |p| p.size)
+    };
+    let tall = frame(&drawer);
+    let mut sizes = Vec::new();
+    for _ in 0..super::SHRINK_AFTER {
+        sizes.push(frame(&bar));
+    }
+    assert!(sizes[..sizes.len() - 1].iter().all(|s| *s == tall), "a moment without the drawer keeps its pyramid: {sizes:?}");
+    let small = *sizes.last().unwrap();
+    assert!(small[1] * 4 <= tall[1], "the bar's pyramid is made again at its size: {small:?} from {tall:?}");
+    assert_eq!(frame(&drawer), tall, "the drawer grows it again");
+}
