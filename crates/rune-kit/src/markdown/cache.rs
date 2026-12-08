@@ -24,6 +24,8 @@ pub(super) struct Parsed {
 pub(super) struct CacheKey {
     pub(super) src: Rc<str>,
     pub(super) hard_breaks: bool,
+    /// Whether bare URLs became links: the same string parses to different blocks without.
+    pub(super) autolink: bool,
 }
 
 impl Hash for CacheKey {
@@ -33,7 +35,7 @@ impl Hash for CacheKey {
 }
 
 pub(super) trait CacheLookup {
-    fn as_key(&self) -> (&str, bool);
+    fn as_key(&self) -> (&str, bool, bool);
 }
 
 impl PartialEq for dyn CacheLookup + '_ {
@@ -51,13 +53,13 @@ impl Hash for dyn CacheLookup + '_ {
 }
 
 impl CacheLookup for CacheKey {
-    fn as_key(&self) -> (&str, bool) {
-        (&self.src, self.hard_breaks)
+    fn as_key(&self) -> (&str, bool, bool) {
+        (&self.src, self.hard_breaks, self.autolink)
     }
 }
 
-impl CacheLookup for (&str, bool) {
-    fn as_key(&self) -> (&str, bool) {
+impl CacheLookup for (&str, bool, bool) {
+    fn as_key(&self) -> (&str, bool, bool) {
         *self
     }
 }
@@ -82,7 +84,7 @@ impl Cache {
 
     #[cfg(test)]
     pub(super) fn peek(&self, src: &str, hard_breaks: bool) -> Option<&Parsed> {
-        self.docs.peek(&(src, hard_breaks) as &dyn CacheLookup)
+        self.docs.peek(&(src, hard_breaks, true) as &dyn CacheLookup)
     }
 
     fn rest(&mut self) {
@@ -290,7 +292,12 @@ pub(super) fn doc_cached(src: &str) -> Doc {
 }
 
 pub(super) fn doc_cached_with_meta(src: &str, hard_breaks: bool) -> (Doc, Meta) {
-    CACHE.with_borrow_mut(|c| cached(c, src, parse_doc_with, false, hard_breaks))
+    doc_cached_autolink(src, true, hard_breaks)
+}
+
+/// [`doc_cached_with_meta`], with bare URLs left as text when `autolink` is false.
+pub(super) fn doc_cached_autolink(src: &str, autolink: bool, hard_breaks: bool) -> (Doc, Meta) {
+    CACHE.with_borrow_mut(|c| cached(c, src, parse_doc_with, false, autolink, hard_breaks))
 }
 
 /// [`doc_cached`] for a source still arriving.
@@ -300,7 +307,12 @@ pub(super) fn stream_cached(src: &str) -> Doc {
 }
 
 pub(super) fn stream_cached_with_meta(src: &str, hard_breaks: bool) -> (Doc, Meta) {
-    STREAMS.with_borrow_mut(|c| cached(c, src, parse_streaming_with, true, hard_breaks))
+    stream_cached_autolink(src, true, hard_breaks)
+}
+
+/// [`stream_cached_with_meta`], with bare URLs left as text when `autolink` is false.
+pub(super) fn stream_cached_autolink(src: &str, autolink: bool, hard_breaks: bool) -> (Doc, Meta) {
+    STREAMS.with_borrow_mut(|c| cached(c, src, parse_streaming_with, true, autolink, hard_breaks))
 }
 
 fn try_extend(
@@ -309,6 +321,7 @@ fn try_extend(
     src: &str,
     parse: fn(&str, bool, bool) -> ParsedDoc,
     streaming: bool,
+    autolink: bool,
     hard_breaks: bool,
 ) -> Option<Parsed> {
     if streaming && let Some(extended) = extend_eof_deep_tail(base, base_len, src) {
@@ -316,24 +329,31 @@ fn try_extend(
         REPARSED_BLOCKS.with(|n| n.set(n.get() + 1));
         return Some(extended);
     }
-    extend(base, base_len, src, parse, hard_breaks)
+    extend(base, base_len, src, parse, autolink, hard_breaks)
 }
 
-fn cached(c: &mut Cache, src: &str, parse: fn(&str, bool, bool) -> ParsedDoc, streaming: bool, hard_breaks: bool) -> (Doc, Meta) {
-    if let Some(hit) = c.docs.get(&(src, hard_breaks) as &dyn CacheLookup) {
+fn cached(
+    c: &mut Cache,
+    src: &str,
+    parse: fn(&str, bool, bool) -> ParsedDoc,
+    streaming: bool,
+    autolink: bool,
+    hard_breaks: bool,
+) -> (Doc, Meta) {
+    if let Some(hit) = c.docs.get(&(src, hard_breaks, autolink) as &dyn CacheLookup) {
         return (hit.doc.clone(), hit.meta.clone());
     }
     let grown = c
         .last
         .clone()
-        .filter(|last| last.hard_breaks == hard_breaks && src.len() > last.src.len() && src.starts_with(&*last.src));
+        .filter(|last| last.hard_breaks == hard_breaks && last.autolink == autolink && src.len() > last.src.len() && src.starts_with(&*last.src));
     let parsed = grown
         .as_ref()
-        .and_then(|last| try_extend(c.docs.peek(last)?, last.src.len(), src, parse, streaming, hard_breaks))
+        .and_then(|last| try_extend(c.docs.peek(last)?, last.src.len(), src, parse, streaming, autolink, hard_breaks))
         .unwrap_or_else(|| {
             #[cfg(test)]
             PARSES.with(|p| p.set((p.get().0 + 1, p.get().1)));
-            let (blocks, sources, tasks, cuts, starts, maps) = parse(src, true, hard_breaks);
+            let (blocks, sources, tasks, cuts, starts, maps) = parse(src, autolink, hard_breaks);
             #[cfg(test)]
             REPARSED_BLOCKS.with(|n| n.set(n.get() + blocks.len()));
             let meta: Meta = blocks.iter().enumerate().map(|(i, b)| super::memo::precompute_block(b, maps.get(i))).collect();
@@ -347,7 +367,7 @@ fn cached(c: &mut Cache, src: &str, parse: fn(&str, bool, bool) -> ParsedDoc, st
     {
         c.docs.remove(&last);
     }
-    let key = CacheKey { src: src.into(), hard_breaks };
+    let key = CacheKey { src: src.into(), hard_breaks, autolink };
     // Parsed text is about as long as its source, plus each block's bookkeeping and nested digests.
     let meta_bytes: usize = parsed.meta.iter().map(|p| p.heap_bytes()).sum();
     let bytes = 2 * src.len() + 64 * parsed.cuts.len() + meta_bytes + 128;
@@ -363,7 +383,14 @@ fn cached(c: &mut Cache, src: &str, parse: fn(&str, bool, bool) -> ParsedDoc, st
 /// starts on a finished line. A reference definition (`[x]: url`) can change links anywhere,
 /// so a source that may hold one parses whole. A stream's parse may have left its last lines
 /// out, so a cut is only ever at or before `base_len`.
-fn extend(base: &Parsed, base_len: usize, src: &str, parse: fn(&str, bool, bool) -> ParsedDoc, hard_breaks: bool) -> Option<Parsed> {
+fn extend(
+    base: &Parsed,
+    base_len: usize,
+    src: &str,
+    parse: fn(&str, bool, bool) -> ParsedDoc,
+    autolink: bool,
+    hard_breaks: bool,
+) -> Option<Parsed> {
     let i = base.cuts.iter().rposition(|c| c.at <= base_len && src[c.at..base_len].contains('\n'))?;
     let cut = base.cuts[i];
     if cut.at == 0 || cut.blocks >= base.doc.0.len() || src.contains("]:") {
@@ -372,7 +399,7 @@ fn extend(base: &Parsed, base_len: usize, src: &str, parse: fn(&str, bool, bool)
     #[cfg(test)]
     PARSES.with(|p| p.set((p.get().0, p.get().1 + 1)));
     let tail_src = &src[cut.at..];
-    let (tail, sources, tasks, cuts, starts, maps) = parse(tail_src, true, hard_breaks);
+    let (tail, sources, tasks, cuts, starts, maps) = parse(tail_src, autolink, hard_breaks);
     #[cfg(test)]
     REPARSED_BLOCKS.with(|n| n.set(n.get() + tail.len()));
     let shifted_maps: Vec<BlockMap> = maps.into_iter().map(|m| m.shift_src(cut.at)).collect();

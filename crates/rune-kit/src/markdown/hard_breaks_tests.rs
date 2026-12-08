@@ -263,7 +263,7 @@ fn streaming_cache_reparses_same_blocks_on_append_and_fresh_parses_on_toggle() {
     let doc = "Intro **bold\nacross lines** and `code`.\n\n- item one\n  continued\n- item two\n\n> quoted\n> line\n\nlast *words\nstill open";
     for end in (1..=doc.len()).filter(|&i| doc.is_char_boundary(i)) {
         let src = &doc[..end];
-        let ((blocks, sources, tasks, starts, maps), _) = stream_cached_with_meta(src, true);
+        let ((blocks, sources, tasks, starts, maps), _) = super::cache::stream_cached_with_meta(src, true);
         let (want, want_sources, want_tasks, _, want_starts, want_maps) = parse_streaming_with(src, true, true);
         assert_eq!(*blocks, want, "streaming hard_breaks(true) blocks for {src:?}");
         assert_eq!(

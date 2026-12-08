@@ -221,6 +221,31 @@ fn a_stream_reparses_from_its_last_block_and_matches_a_whole_parse() {
     }
 }
 
+/// A reply drawn with bare URLs left as text (`autolink(false)`) grows from its last block too,
+/// and is never handed the linked parse of the same string.
+#[test]
+fn a_stream_without_autolink_reparses_from_its_last_block() {
+    let doc = "First para, see https://example.com today.\n\nSecond para.\n\n```rust\nfn main() {}\n```\n\nlast words at https://example.org, and then a long closing paragraph that keeps arriving a few bytes at a time, the way a reply streams in, so that most of its growth lands after the earlier blocks are settled.";
+    let before = parses();
+    for end in (1..=doc.len()).filter(|&i| doc.is_char_boundary(i)) {
+        let src = &doc[..end];
+        let ((blocks, sources, tasks, starts, maps), _) = cache::doc_cached_autolink(src, false, false);
+        let (want, want_sources, want_tasks, _, want_starts, want_maps) = parse_doc(src, false);
+        assert_eq!(*blocks, want, "blocks of {src:?}");
+        assert_eq!(&*sources, &want_sources[..], "sources of {src:?}");
+        assert_eq!(&*tasks, &want_tasks[..], "tasks of {src:?}");
+        assert_eq!(&*starts, &want_starts[..], "block starts of {src:?}");
+        assert_eq!(&*maps, &want_maps[..], "maps of {src:?}");
+    }
+    let (whole, tail) = (parses().0 - before.0, parses().1 - before.1);
+    assert!(tail > whole * 2, "{whole} whole parses, {tail} from the last block");
+    let (linked, _) = cache::doc_cached_autolink(doc, true, false);
+    let (plain, _) = cache::doc_cached_autolink(doc, false, false);
+    assert_eq!(*linked.0, parse_doc(doc, true).0);
+    assert_eq!(*plain.0, parse_doc(doc, false).0);
+    assert_ne!(*linked.0, *plain.0, "the two parses differ, so the cache must keep them apart");
+}
+
 /// A long stream keeps only its newest string, so it never pushes other documents out.
 #[test]
 fn a_stream_drops_the_strings_it_grew_from() {

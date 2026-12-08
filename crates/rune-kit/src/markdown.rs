@@ -109,7 +109,7 @@ pub use parser::parse;
 
 use autolink::autolink_inline;
 #[allow(unused_imports)]
-use cache::{doc_cached, doc_cached_with_meta, stream_cached, stream_cached_with_meta};
+use cache::{doc_cached, doc_cached_autolink, stream_cached, stream_cached_autolink};
 #[cfg(test)]
 use cache::{CACHE, PARSES, REPARSED_BLOCKS, STREAMS};
 use parser::{BlockMap, CLOSE, Cut, LINK_CLOSE, PAD, ParsedDoc, Source, SpanMap, parse_doc_with, unpadded};
@@ -673,18 +673,12 @@ impl Markdown {
     fn render_uncached(self, style: &MarkdownStyle) -> El {
         #[cfg(test)]
         RENDERS.with(|n| n.set(n.get() + 1));
-        let ((blocks, sources, tasks, starts, maps), meta) = match (self.autolink, self.streaming) {
-            (true, false) => doc_cached_with_meta(&self.src, self.hard_breaks),
-            (true, true) => stream_cached_with_meta(&self.src, self.hard_breaks),
-            (false, streaming) => {
-                let (b, s, t, _, st, m) = if streaming {
-                    parse_streaming_with(&self.src, false, self.hard_breaks)
-                } else {
-                    parse_doc_with(&self.src, false, self.hard_breaks)
-                };
-                let meta: Rc<[Rc<memo::PreBlock>]> = b.iter().enumerate().map(|(i, blk)| memo::precompute_block(blk, m.get(i))).collect();
-                ((Rc::new(b), s.into(), t.into(), st.into(), m.into()), meta)
-            }
+        // A reply drawn with bare URLs left as text grows from its last block like any other:
+        // left out of the caches, it was parsed whole every time it was drawn.
+        let ((blocks, sources, tasks, starts, maps), meta) = if self.streaming {
+            stream_cached_autolink(&self.src, self.autolink, self.hard_breaks)
+        } else {
+            doc_cached_autolink(&self.src, self.autolink, self.hard_breaks)
         };
         let keys = if self.block_keys.is_empty() { Vec::new() } else {
             starts.iter().map(|at| self.block_keys.iter().find(|(offset, _)| offset == at)
