@@ -577,7 +577,7 @@ impl LightRenderer {
                 ],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: rune_staging::pipeline_cache::for_device(&device).as_ref(),
         });
 
         let field_bgl = layout(device, "field", &[bgl::uniform(0, c), bgl::storage(1, c), bgl::store(2, wgpu::TextureViewDimension::D2)]);
@@ -669,7 +669,7 @@ impl LightRenderer {
                 targets: &[Some(wgpu::ColorTargetState { format: output_format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: rune_staging::pipeline_cache::for_device(&device).as_ref(),
         });
 
         let noop_pipe = compute(device, "light ts marker", &module(device, "noop", "@compute @workgroup_size(1) fn noop() {}"), "noop", &[]);

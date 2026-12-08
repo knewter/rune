@@ -563,7 +563,7 @@ fn lcd_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, format: wg
             targets: &[Some(wgpu::ColorTargetState { format, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL })],
         }),
         multiview_mask: None,
-        cache: None,
+        cache: rune_staging::pipeline_cache::for_device(&device).as_ref(),
     })
 }
 

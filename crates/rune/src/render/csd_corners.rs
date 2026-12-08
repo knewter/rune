@@ -116,7 +116,7 @@ struct Vertex {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: rune_staging::pipeline_cache::for_device(&device).as_ref(),
         });
         let vertices = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rounded corners"),

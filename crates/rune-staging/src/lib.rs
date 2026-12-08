@@ -14,6 +14,7 @@
 
 mod buffer;
 pub mod health;
+pub mod pipeline_cache;
 mod oversized;
 #[cfg(test)]
 mod tests;

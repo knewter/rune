@@ -108,7 +108,7 @@ impl Pipeline {
                 fragment: Some(wgpu::FragmentState { module: fragments[i], entry_point: Some("fs"),
                     compilation_options: wgpu::PipelineCompilationOptions { constants: if overrides { &constants } else { &[] }, ..Default::default() },
                     targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
-                multiview_mask: None, cache: None,
+                multiview_mask: None, cache: rune_staging::pipeline_cache::for_device(&device).as_ref(),
             })
         });
         #[cfg(target_os = "windows")]

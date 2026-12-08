@@ -45,7 +45,7 @@ impl FillPass {
                 targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: rune_staging::pipeline_cache::for_device(&device).as_ref(),
         });
         let projection = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("atlas fill projection"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,

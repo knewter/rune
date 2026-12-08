@@ -134,7 +134,7 @@ impl Pipes {
                 targets: &[Some(wgpu::ColorTargetState { format, blend: Some(blend_state(blend)), write_mask: wgpu::ColorWrites::ALL })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: rune_staging::pipeline_cache::for_device(&self.device).as_ref(),
         })
     }
 }
@@ -177,7 +177,7 @@ impl<const N: usize> Passes<N> {
                         targets: &[Some(wgpu::ColorTargetState { format: self.format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
                     }),
                     multiview_mask: None,
-                    cache: None,
+                    cache: rune_staging::pipeline_cache::for_device(&self.device).as_ref(),
                 });
                 slots[i].set(pipeline).ok();
             });

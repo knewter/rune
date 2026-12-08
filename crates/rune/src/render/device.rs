@@ -256,7 +256,8 @@ impl Gpu {
     #[cfg(not(target_arch = "wasm32"))]
     fn device_on(adapter: &wgpu::Adapter, wanted: wgpu::Features) -> Result<(wgpu::Device, wgpu::Queue), String> {
         // Dual-source blending is for subpixel text (`FontSmoothing::WindfoilRgb`, `ClearType`).
-        let optional_features = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::DUAL_SOURCE_BLENDING | wanted | crate::gpu::backend::free_features(adapter);
+        // A pipeline cache the app keeps on disk (`rune_staging::pipeline_cache`): Vulkan alone.
+        let optional_features = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::DUAL_SOURCE_BLENDING | rune_staging::pipeline_cache::FEATURE | wanted | crate::gpu::backend::free_features(adapter);
         // Precompiled uber shaders: a metallib on macOS, DXBC on Windows.
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let optional_features = optional_features | wgpu::Features::PASSTHROUGH_SHADERS;
@@ -277,6 +278,9 @@ impl Gpu {
             trace: Default::default(),
         }))
         .map_err(|error| format!("no GPU device: {error}"));
+        if let Ok((device, _)) = &made {
+            rune_staging::pipeline_cache::adopt(&adapter.get_info(), device);
+        }
         #[cfg(feature = "alloc-sites")]
         if let Ok((device, _)) = &made {
             report_gpu_allocations(device.clone());

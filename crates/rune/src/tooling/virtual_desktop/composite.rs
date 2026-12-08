@@ -191,7 +191,7 @@ impl Composite {
                 primitive: Default::default(), depth_stencil: None, multisample: Default::default(),
                 fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some(fs), compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })] }),
-                multiview_mask: None, cache: None,
+                multiview_mask: None, cache: rune_staging::pipeline_cache::for_device(&device).as_ref(),
             })
         };
         let over = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);

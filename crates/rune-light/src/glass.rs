@@ -274,7 +274,7 @@ impl GlassRenderer {
                     targets: &[Some(wgpu::ColorTargetState { format: fmt, blend: None, write_mask: wgpu::ColorWrites::ALL })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: rune_staging::pipeline_cache::for_device(&device).as_ref(),
             })
         };
         let pipe = pipeline("glass", section("glass"), "fs", &bgl, format);

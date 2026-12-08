@@ -189,7 +189,7 @@ impl Sims {
                 module: &module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: rune_staging::pipeline_cache::for_device(&device).as_ref(),
             })
         };
         Sims {

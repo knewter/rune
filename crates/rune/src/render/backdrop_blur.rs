@@ -268,7 +268,7 @@ impl WarmedBackdropBlur {
                 targets: &[Some(wgpu::ColorTargetState { format: layers::FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: rune_staging::pipeline_cache::for_device(&device).as_ref(),
         });
         // DX12 takes the bytecode regen_dxbc compiled from this WGSL; elsewhere, or when it's stale or
         // refused, the WGSL compiles here.
@@ -342,7 +342,7 @@ fn ensure_composite_in(
             })],
         }),
         multiview_mask: None,
-        cache: None,
+        cache: rune_staging::pipeline_cache::for_device(&device).as_ref(),
     });
     #[cfg(target_os = "windows")]
     if *composite_precompiled {

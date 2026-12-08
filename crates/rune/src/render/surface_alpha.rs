@@ -85,7 +85,7 @@ impl AlphaSurface {
             primitive: Default::default(), depth_stencil: None, multisample: Default::default(),
             fragment: Some(wgpu::FragmentState { module: &shaders.fragment, entry_point: Some("fs"), compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
-            multiview_mask: None, cache: None,
+            multiview_mask: None, cache: rune_staging::pipeline_cache::for_device(&device).as_ref(),
         });
         // DX12 takes the bytecode regen_dxbc compiled from this WGSL; elsewhere, or when it's stale
         // or refused, the WGSL compiles here.

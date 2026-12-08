@@ -353,6 +353,8 @@ pub use recorder::Recorder;
 pub use recorder::RecorderState;
 pub use recorder::Recording;
 pub use render::GpuLossPolicy;
+/// The GPU pipeline cache an app keeps on disk between runs (`rune_staging::pipeline_cache`).
+pub use rune_staging::pipeline_cache;
 pub use render::MAX_BACKDROP_BLURS;
 pub use render::PrewarmEffects;
 pub use render::RendererKind;
