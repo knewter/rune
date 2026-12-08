@@ -83,3 +83,42 @@ fn two_frosted_bars_run_one_pyramid_and_split_the_frame_once() {
     assert!(one > 0);
     assert_eq!(two, one, "the second bar's blur rides on the first's passes");
 }
+
+/// A header and a composer share one pyramid stacked one under the other, not one as tall as
+/// the window between them, and blur exactly as they did placed where they sit in the window.
+#[test]
+fn a_group_stacks_its_members_in_a_smaller_pyramid_that_blurs_the_same() {
+    let gpu = Gpu::headless();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let (w, h) = (200u32, 800u32);
+    // Stripes, so a blur shows: what is under the bars changes along the window.
+    let mut instances: Vec<Instance> = (0..40).map(|k| {
+        let mut i = drawn_at([0.0, k as f32 * 20.0, 200.0, 10.0]);
+        i.fill = [(k % 3) as f32 / 2.0, (k % 5) as f32 / 4.0, 1.0, 1.0];
+        i
+    }).collect();
+    instances.insert(0, { let mut i = drawn_at([0.0, 0.0, 200.0, 800.0]); i.fill = [0.1, 0.2, 0.3, 1.0]; i });
+    let plain = instances.clone();
+    instances.extend([record([0.0, 0.0, 200.0, 60.0], 12.0), record([0.0, 720.0, 200.0, 80.0], 12.0)]);
+    let mut draw = |instances: &[Instance], packed: bool| {
+        super::PACKED.set(packed);
+        let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+        renderer.prepare(device, queue, &mut text.atlas, instances, (w, h));
+        let target = Offscreen::new(device, w, h);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut encoder, &target.view, [0.0, 0.0, 0.0, 1.0]);
+        target.copy(&mut encoder);
+        queue.submit([encoder.finish()]);
+        let size = renderer.backdrop_blur.as_ref().and_then(|b| b.pyramid.as_ref()).map_or([0, 0], |p| p.size);
+        super::PACKED.set(true);
+        (target.read(device), size)
+    };
+    let (stacked, small) = draw(&instances, true);
+    let (placed, tall) = draw(&instances, false);
+    let (bare, _) = draw(&plain, true);
+    let off = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0);
+    assert!(off(&stacked, &placed) <= 1, "stacked members blur as they did in place: {}", off(&stacked, &placed));
+    assert!(off(&stacked, &bare) > 8, "the bars blur what is under them");
+    assert!(small[1] * 2 < tall[1], "the pyramid holds the two bars, not the window between them: {small:?} vs {tall:?}");
+}

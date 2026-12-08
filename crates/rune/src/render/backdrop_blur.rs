@@ -21,6 +21,14 @@ pub const MAX_BACKDROP_BLURS: usize = 4;
 
 /// Pyramid levels below the backdrop, the first at half resolution.
 pub(in crate::render) const MIPS: u32 = 7;
+/// Texels of a group's top level between members stacked in one pyramid: more than the two
+/// texels a level's taps reach past a region on each side, plus the rounding to whole texels.
+const PACKED_GAP: f32 = 4.0;
+#[cfg(test)]
+thread_local! {
+    /// Whether a group's members are stacked in the pyramid (off: one origin for the group).
+    pub(super) static PACKED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
 /// Uniform slot stride: the largest `min_uniform_buffer_offset_alignment` WebGPU allows.
 const SLOT: u64 = 256;
 /// Uniform slots per record: one per level for passes that read the pyramid, then the first
@@ -624,19 +632,34 @@ impl Renderer {
         placed.truncate(slots);
         if placed.is_empty() { return; }
         let runs = groups(&placed.iter().map(|(p, _)| *p).collect::<Vec<_>>(), instances);
-        // Each group's origin sits on its top level's texel grid, so the blur stays put while
-        // content scrolls under it; a finer level's grid divides it.
+        // Each member's origin sits on its group's top level's texel grid, so the blur stays put
+        // while content scrolls under it; a finer level's grid divides it. A group's members are
+        // stacked in the pyramid one under another, each at its own origin, rather than placed
+        // where they sit in the window: a frosted header and a frosted composer kept a pyramid as
+        // tall as the window between them (22.5 MB a chain on a phone for two bars, where they
+        // take a quarter of that). Their gap is wider than any level's taps reach, so they stay
+        // apart at every level as `groups` asks of them in the window.
         let mut origins = vec![[0.0f32; 2]; placed.len()];
         let mut need = [STEP; 2];
         for &(start, end) in &runs {
             let members = &placed[start..end];
             let align = (2u32 << members.iter().map(|(p, _)| p.levels).max().unwrap_or(1)) as f32;
+            let mut below = 0.0f32;
+            #[cfg(test)]
             let low = |k: usize| members.iter().map(|(p, _)| p.region[k]).fold(f32::INFINITY, f32::min);
-            let origin = [(low(0) / align).floor() * align, (low(1) / align).floor() * align];
-            for (p, _) in members {
+            for (slot, (p, _)) in members.iter().enumerate() {
+                #[allow(unused_mut)]
+                let mut origin = [(p.region[0] / align).floor() * align, (p.region[1] / align).floor() * align - below];
+                // As it was before members were stacked: the group's one origin, for the test that
+                // holds the stacked blur to it.
+                #[cfg(test)]
+                if !PACKED.get() { origin = [(low(0) / align).floor() * align, (low(1) / align).floor() * align]; }
                 for k in 0..2 { need[k] = need[k].max((((p.region[k + 2] - origin[k]) / 2.0).ceil() as u32).next_multiple_of(STEP)); }
+                origins[start + slot] = origin;
+                below = ((p.region[3] - origin[1]) / align).ceil() * align + PACKED_GAP * align;
+                #[cfg(test)]
+                if !PACKED.get() { below = 0.0; }
             }
-            origins[start..end].fill(origin);
         }
         // The window plus the most an aligned origin can sit before it.
         let cap = [vw, vh].map(|v| (v.div_ceil(2) + STEP).next_multiple_of(STEP));
