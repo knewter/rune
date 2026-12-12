@@ -602,9 +602,10 @@ fn the_offset_less_what_was_kept_is_how_far_the_content_moved() {
     let mut rt = Runtime::new(log.clone(), view, (300.0, 400.0), Env::default());
     rt.frame(0.0);
     rt.update(|_, tx| tx.scroll_to_instant("list", 0.0, 12_000.0));
-    for _ in 0..30 {
-        rt.frame(1.0 / 60.0);
-    }
+    // One frame, then the wheel: the rows around the view (its whole overscan) are measured in
+    // the frames after a jump, so the wheel turns while they are, and the anchor moves the
+    // offset in the same frames as the hand does.
+    rt.frame(1.0 / 60.0);
     let rows = |rt: &Runtime<Log>| -> Vec<(String, f32)> {
         rt.elements().into_iter()
             .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with('r') && k != "rows") && e.rect[1] + e.rect[3] > 0.0 && e.rect[1] < 400.0)
@@ -612,6 +613,7 @@ fn the_offset_less_what_was_kept_is_how_far_the_content_moved() {
             .collect()
     };
     let mut kept_any = false;
+    let mut heard = Vec::new();
     for dy in [-60.0, -60.0, -150.0, -120.0, 90.0, 150.0, -30.0, 140.0, 150.0] {
         let before = rows(&rt);
         let was = log.borrow().last().unwrap().0;
@@ -623,10 +625,11 @@ fn the_offset_less_what_was_kept_is_how_far_the_content_moved() {
         let told = log.borrow().clone();
         let travel: f32 = told.iter().fold((was, 0.0), |(last, sum), &(offset, kept)| (offset, sum + (offset - last) - kept)).1;
         kept_any |= told.iter().any(|&(_, kept)| kept.abs() > 0.5);
+        heard.push((dy, told.clone()));
         let after = rows(&rt);
         let (key, y0) = before.iter().find(|(k, _)| after.iter().any(|(a, _)| a == k)).unwrap_or_else(|| panic!("a row stays on screen: {before:?} then {after:?}"));
         let y1 = after.iter().find(|(k, _)| k == key).unwrap().1;
         assert!((travel - (y0 - y1)).abs() < 0.5, "a wheel of {dy}: told {travel}, row {key} moved {}: {told:?}", y0 - y1);
     }
-    assert!(kept_any, "rows were measured where the view held them");
+    assert!(kept_any, "rows were measured where the view held them: {heard:?}");
 }

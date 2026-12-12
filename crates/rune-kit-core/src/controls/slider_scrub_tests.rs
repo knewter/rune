@@ -179,11 +179,11 @@ fn knobless_bar_omits_knob_fills_linearly_and_moves_focus_ring_to_track() {
             .expect("missing kit focus ring")
     };
     let t = rect_of(&rt, "track");
-    assert_rect_near(find_ring(&rt), [t[0] - 4.0, t[1] - 4.0, t[2] + 8.0, t[3] + 8.0], "live focus ring");
+    assert_rect_near(find_ring(&rt), t, "live focus ring");
 
     let forced = mount(ScrubHarness { state: State::Focus, ..Default::default() });
     let ft = rect_of(&forced, "track");
-    assert_rect_near(find_ring(&forced), [ft[0] - 4.0, ft[1] - 4.0, ft[2] + 8.0, ft[3] + 8.0], "forced focus ring");
+    assert_rect_near(find_ring(&forced), ft, "forced focus ring");
 
     // Knobless `.fill()` shrinks below the 18pt knob diameter in narrow rows.
     fn narrow_view(_: &(), _: &mut Cx<()>) -> El {

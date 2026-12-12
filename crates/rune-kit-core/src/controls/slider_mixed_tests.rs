@@ -169,8 +169,9 @@ fn mixed_slider_draws_bare_rail_with_focus_ring_on_rail() {
     assert!((s[2] - 320.0).abs() < 0.5 && (s[3] - 24.0).abs() < 0.5, "slider rect: {s:?}");
     assert!((t[2] - s[2]).abs() < 0.5 && (t[3] - 4.0).abs() < 0.5, "track rect: {t:?}");
 
-    // Keyboard focus puts the kit focus ring around the rail (2pt width + 2pt offset = 4pt outset)
-    // and never triggers the default system ring.
+    // Keyboard focus puts the kit focus ring on the rail's own edge, inside it (the fork's kit
+    // rule: a ring is the rect of the element it is drawn on, so nothing that clips around the
+    // control cuts it), and never triggers the default system ring.
     press_key(&mut rt, Key::Tab);
     assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("opacity") && e.focused), "Tab focused opacity");
     assert!(!rt.instances.iter().any(|i| i.border == default_ring), "must not draw default ring");
@@ -181,12 +182,12 @@ fn mixed_slider_draws_bare_rail_with_focus_ring_on_rail() {
             .map(|i| i.rect)
             .unwrap_or_else(|| panic!("missing ring {ring_border:?} in {:?}", rt.instances.iter().map(|i| (i.rect, i.fill, i.border, i.params)).collect::<Vec<_>>()))
     };
-    assert_rect_near(find_ring(&rt), [t[0] - 4.0, t[1] - 4.0, t[2] + 8.0, t[3] + 8.0], "live focus ring on rail");
+    assert_rect_near(find_ring(&rt), t, "live focus ring on rail");
 
     // Forced State::Focus also outlines the rail.
     let forced = mount(MixedHarness { state: State::Focus, ..Default::default() });
     let ft = rect_of(&forced, "track");
-    assert_rect_near(find_ring(&forced), [ft[0] - 4.0, ft[1] - 4.0, ft[2] + 8.0, ft[3] + 8.0], "forced focus ring on rail");
+    assert_rect_near(find_ring(&forced), ft, "forced focus ring on rail");
 
     // Leaving mixed mode mounts fill + knob and moves the focus ring onto the knob.
     rt.update(|s, tx| {
@@ -198,7 +199,7 @@ fn mixed_slider_draws_bare_rail_with_focus_ring_on_rail() {
     rt.frame(1.0);
     assert!(maybe_rect(&rt, "fill").is_some());
     let kb = rect_of(&rt, "knob");
-    assert_rect_near(find_ring(&rt), [kb[0] - 4.0, kb[1] - 4.0, kb[2] + 8.0, kb[3] + 8.0], "focus ring moved to knob");
+    assert_rect_near(find_ring(&rt), kb, "focus ring moved to knob");
 
     // Forced mixed states render and schedule zero idle animation frames.
     fn states_view(_: &(), _: &mut Cx<()>) -> El {

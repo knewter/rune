@@ -446,7 +446,14 @@ fn component_heights_grow_with_scale_without_clipping() {
         // Checkbox & switch grow vertically for larger labels without overflowing.
         if s > 1.0 {
             assert!(h(&els, "checkbox") > h(&one, "checkbox"), "checkbox grew at {s}");
-            assert!(h(&els, "switch") > h(&one, "switch"), "switch grew at {s}");
+            // A switch's track sits in its ring frame (`Kit::ring_frame`: `RING_ROOM` on each
+            // side, the fork's ring inside the control), which is as tall as a 1.5x label: the
+            // switch holds its label at every scale and grows once the label outgrows the frame.
+            let (sw, sw_one, sw_label) = (h(&els, "switch"), h(&one, "switch"), under(&els, "switch", "label").rect[3]);
+            assert!(sw + 0.01 >= sw_label.max(sw_one), "switch holds its label at {s}: {sw_one} then {sw}, label {sw_label}");
+            if sw_label > sw_one + 0.5 {
+                assert!(sw > sw_one, "switch grew at {s}: {sw_one} then {sw}, label {sw_label}");
+            }
             assert!(h(&els, "radio") > h(&one, "radio"), "radio grew at {s}");
             assert!(h(&els, "sel-trigger") > h(&one, "sel-trigger"), "select grew at {s}");
             assert!(h(&els, "field") > h(&one, "field"), "field grew at {s}");

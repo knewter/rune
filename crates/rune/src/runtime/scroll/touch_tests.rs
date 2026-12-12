@@ -956,7 +956,10 @@ fn reduced_motion_keeps_a_pull_past_the_top_for_pull_to_refresh() {
     assert!(!rt_x.frame(FRAME));
     assert_eq!(rt_x.scroll.scrolls[&strip].x.offset, 0.0);
 
-    // 6. A non-overflowing viewport (max == 0) stays clamped at 0 under reduced motion.
+    // 6. A non-overflowing viewport (max == 0) under reduced motion: with no viewport around it
+    //    that has room, the finger still pulls it past its top (`scroll_band_at`, so a
+    //    pull-to-refresh hears a short page) and the release snaps it back to 0 in one frame
+    //    with no spring, as for a viewport with room.
     let fit_log: Log = Rc::new(RefCell::new(Vec::new()));
     let mut rt_fit = Runtime::new(
         fit_log.clone(),
@@ -981,8 +984,18 @@ fn reduced_motion_keeps_a_pull_past_the_top_for_pull_to_refresh() {
     rt_fit.touch(1, TouchPhase::Started, 150.0, 50.0, 0.0);
     rt_fit.touch(1, TouchPhase::Moved, 150.0, 200.0, 0.02);
     rt_fit.frame(FRAME);
+    let fit_pulled = rt_fit.scroll.scrolls[&fit].offset;
+    assert!((fit_pulled - rubber_band(-150.0, 0.0)).abs() < 1e-4, "a short page bands under the finger: {fit_pulled}");
+    {
+        let events = fit_log.borrow();
+        assert_eq!(events.len(), 1, "the pull reports one Direct event: {events:?}");
+        assert!(events[0].0 < 0.0 && events[0].1 == ScrollSource::Direct, "{events:?}");
+    }
+    fit_log.borrow_mut().clear();
+    rt_fit.touch(1, TouchPhase::Ended, 150.0, 200.0, 0.04);
+    assert!(!rt_fit.frame(FRAME), "a short page's release snaps in one frame under reduced motion");
     assert_eq!(rt_fit.scroll.scrolls[&fit].offset, 0.0);
-    assert!(fit_log.borrow().is_empty(), "non-overflowing viewport must stay at 0: {:?}", fit_log.borrow());
+    assert_eq!(fit_log.borrow().as_slice(), &[(0.0, ScrollSource::EdgeReturn)]);
 }
 
 #[test]

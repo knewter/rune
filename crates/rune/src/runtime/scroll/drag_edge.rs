@@ -372,7 +372,10 @@ impl RuntimeCore {
             .pointer
             .pos
             .filter(|_| !self.pointer.left())
-            .map_or_default(|(px, py)| self.drag_edges_at(px, py));
+            // `map` then `unwrap_or_default` rather than `map_or_default` (Rust 1.99), so an app on
+            // an older toolchain (Dozer's 1.97) still builds Rune.
+            .map(|(px, py)| self.drag_edges_at(px, py))
+            .unwrap_or_default();
         let effects = self.scroll.drag_edge.step(Event::Extent { now: self.clock, edges });
         self.carry_drag_edge_scroll(effects)
     }
