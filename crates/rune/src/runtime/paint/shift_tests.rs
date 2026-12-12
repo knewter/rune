@@ -720,3 +720,24 @@ fn matched_flight_and_rewind_match_fresh_paint_across_scroll() {
     }
 }
 
+
+#[test]
+fn a_copied_hover_row_builds_cold_state_only_for_its_hover_owners() {
+    let mut rt = Runtime::new(TableState { rows: 10_000, clicks: Vec::new(), rich: true }, table_view, (1100.0, 700.0), Env::new(true, 2.0));
+    for _ in 0..120 { if !rt.frame(1.0 / 120.0) { break; } }
+    rt.update(|_, tx| { tx.scroll_to_y("table", 5000.0 * ROW_H); });
+    for _ in 0..120 { rt.frame(1.0 / 120.0); }
+    rt.paint.keep.force_copy = true;
+    super::cold_compares::take();
+    let mut kept = 0usize;
+    for step in 0..30 {
+        rt.wheel(500.0, 300.0, if step < 15 { -3.5 } else { 3.5 });
+        rt.frame(1.0 / 120.0);
+        kept += rt.paint.keep.last_kept;
+    }
+    let built = super::cold_compares::take();
+    assert!(kept > 1000, "rows copy on scroll: {kept}");
+    // One per row (its hover owner), not one per copied node: 9,625 of 67,337 here, and every
+    // one of them before a node could take its parent's state again.
+    assert!(built * 4 < kept, "copied rows built {built} cold states for {kept} kept nodes");
+}

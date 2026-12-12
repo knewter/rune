@@ -463,7 +463,28 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
         h.rigid[0] += plan.ddx;
         h.rigid[1] += plan.ddy;
         let old_cold = h.cold;
-        if has_hover {
+        // A node that took its parent's cold state last paint and has no hover of its own takes
+        // it again: its only change, the hover group's rect, is the parent's new one. Comparing
+        // the whole state for every row's every descendant was most of a scrolled list's copy.
+        let same_as_parent = has_hover && d > 0 && {
+            let n = &rt.tree.nodes[idx];
+            let p = n.parent.unwrap();
+            p >= i && k.inh[o + (p - i)].cold == old_cold && !n.vis.tracks_hover_paint() && !n.vis_flags.hover_group()
+        };
+        if same_as_parent {
+            let p = rt.tree.nodes[idx].parent.unwrap();
+            h.cold = rt.paint.inh_scratch[p].cold;
+            #[cfg(debug_assertions)]
+            {
+                let mut cold = if old_cold == 0 { InhCold::DEFAULT } else { k.inh_cold[old_cold as usize - 1] };
+                let p_cold = rt.paint.inh_scratch[p].cold;
+                cold.group_rect = if p_cold == 0 { inh::DEFAULT_GROUP_RECT } else { rt.paint.inh_cold[p_cold as usize - 1].group_rect };
+                let kept = if h.cold == 0 { InhCold::DEFAULT } else { rt.paint.inh_cold[h.cold as usize - 1] };
+                debug_assert!(kept == cold, "node {idx} shares its parent's cold state");
+            }
+        } else if has_hover {
+            #[cfg(test)]
+            cold_compares::note();
             let mut cold = if old_cold == 0 { InhCold::DEFAULT } else { k.inh_cold[old_cold as usize - 1] };
             let n = &rt.tree.nodes[idx];
             if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
@@ -662,3 +683,17 @@ pub(super) fn check_shifted(rt: &mut RuntimeCore, r: usize, o: usize, plan: Shif
 #[cfg(test)]
 #[path = "shift_tests.rs"]
 mod tests;
+
+/// Test builds count the nodes a shifted copy builds and compares a cold state for, so a scroll
+/// that does it for every descendant can be told from one that does it for hover owners only.
+#[cfg(test)]
+pub(super) mod cold_compares {
+    use std::cell::Cell;
+
+    thread_local! { static COUNT: Cell<usize> = const { Cell::new(0) }; }
+
+    pub(super) fn note() { COUNT.with(|c| c.set(c.get() + 1)); }
+
+    /// The nodes since the last call.
+    pub(in crate::runtime) fn take() -> usize { COUNT.with(|c| c.replace(0)) }
+}
