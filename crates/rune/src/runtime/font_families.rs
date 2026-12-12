@@ -30,6 +30,18 @@ impl RuntimeCore {
         families
     }
 
+    /// Registers static embedded font bytes (`&'static [u8]`) into the process-wide font
+    /// collection at runtime with zero heap copy for raw SFNT (TTF, OTF, TTC, or variable font)
+    /// slices, returning the registered family names in registration order, as
+    /// [`Tx::add_static_font`](crate::Tx::add_static_font) does from a handler.
+    pub fn add_static_font(&mut self, bytes: &'static [u8]) -> Vec<String> {
+        let (families, added) = crate::text::full_faces::add_static_font_checked(bytes);
+        if added {
+            self.follow_font_families();
+        }
+        families
+    }
+
     /// Sets or clears the opt-in preferred emoji font family across every runtime on this thread
     /// (and windows opened later), as `Tx::set_emoji_family` does from a handler. Passing `None`
     /// or an empty string restores default system emoji fallback. Asking for the value already
@@ -49,12 +61,72 @@ impl RuntimeCore {
         self.text.emoji_family()
     }
 
-    /// Whether `tx` switches the families, changes the preferred emoji family, or registers new
-    /// runtime font faces.
+    /// Sets or clears a per-script fallback font family across every runtime on this thread.
+    pub fn set_script_fallback(&mut self, script: impl Into<crate::ScriptTag>, family: Option<&str>) {
+        crate::text::choose_script_fallback(script.into(), family);
+        self.follow_font_families();
+    }
+
+    /// Replaces the per-script fallback map across every runtime on this thread.
+    pub(crate) fn set_script_fallback_map(&mut self, map: crate::text::ScriptFallbackMap) {
+        crate::text::choose_script_fallbacks(map);
+        self.follow_font_families();
+    }
+
+    /// Registered fallback family names for ISO 15924 `script` (empty slice when none).
+    pub fn script_fallback(&self, script: impl Into<crate::ScriptTag>) -> &[String] {
+        self.text.script_fallback(script)
+    }
+
+    /// Sets (or clears when `css` parses to no features) the default OpenType features for
+    /// `family` across every runtime on this thread.
+    pub fn set_family_features(&mut self, family: impl AsRef<str>, css: impl AsRef<str>) {
+        crate::text::choose_family_features(family.as_ref(), Some(css.as_ref()));
+        self.follow_font_families();
+    }
+
+    /// Sets (or clears when `features` is empty) the default OpenType `(tag, value)` features for
+    /// `family` across every runtime on this thread.
+    pub fn set_family_feature_list(
+        &mut self,
+        family: impl AsRef<str>,
+        features: impl IntoIterator<Item = ([u8; 4], u16)>,
+    ) {
+        let feats = crate::text::normalize_feature_list(features);
+        crate::text::choose_family_feature_list(family.as_ref(), &feats);
+        self.follow_font_families();
+    }
+
+    /// Clears any default OpenType features registered for `family` across every runtime on this
+    /// thread.
+    pub fn clear_family_features(&mut self, family: impl AsRef<str>) {
+        crate::text::choose_family_feature_list(family.as_ref(), &[]);
+        self.follow_font_families();
+    }
+
+    /// Replaces the per-family default OpenType feature map across every runtime on this thread.
+    pub(crate) fn set_family_features_map(&mut self, map: crate::text::FamilyFeatureMap) {
+        crate::text::choose_all_family_features(map);
+        self.follow_font_families();
+    }
+
+    /// Registered default OpenType `(tag, value)` features for `family` on this runtime (empty
+    /// slice when none).
+    pub fn family_features(&self, family: impl AsRef<str>) -> &[([u8; 4], u16)] {
+        self.text.family_features(family)
+    }
+
+    /// Whether `tx` switches the families, changes the preferred emoji family, updates per-script
+    /// fallbacks or per-family OpenType defaults, or registers new runtime font faces.
     pub(super) fn changes_families(&self, tx: &Tx) -> bool {
-        tx.fonts_added
-            || tx.font_families.as_ref().is_some_and(|(sans, mono)| self.text.families() != (sans.as_str(), mono.as_str()))
-            || tx.emoji_family.as_ref().is_some_and(|emoji| self.text.emoji_family() != emoji.as_deref())
+        tx.cold().is_some_and(|cold| {
+            cold.fonts_added
+                || cold.font_families.as_ref().is_some_and(|(sans, mono)| self.text.families() != (sans.as_str(), mono.as_str()))
+                || cold.emoji_family.as_ref().is_some_and(|emoji| self.text.emoji_family() != emoji.as_deref())
+                || cold.script_fallbacks.as_ref().is_some_and(|map| self.text.script_fallbacks_map() != map)
+                || !cold.script_fallback_updates.is_empty()
+                || !cold.family_feature_updates.is_empty()
+        })
     }
 
     /// Takes up runtime-added faces (including a web app's fetched faces) and families chosen
@@ -70,21 +142,48 @@ impl RuntimeCore {
     /// deterministic.
     pub(crate) fn enable_async_system_fallbacks(&mut self) {
         let wake = self.frame.live.waker().clone();
-        self.text.set_async_fallback_waker(Some(std::sync::Arc::new(move || wake.notify())));
+        let notify = wake.clone();
+        self.text.set_async_fallback_waker(Some(std::sync::Arc::new(move || notify.notify())));
+        if self.text.async_fallbacks_ready() {
+            wake.notify();
+        }
+    }
+
+    /// Whether `self.text.text_epoch()` has moved past the epoch that laid out the committed
+    /// tree (for example after synchronous cached fallback registration, `set_language`, or direct
+    /// font updates on `TextSystem`).
+    /// Invalidates cached text layouts, memos, and Taffy leaf measurements after an external
+    /// [`TextMeasurer`](crate::text::TextMeasurer)'s metrics change (for example cell size or
+    /// zoom), scheduling a fresh layout pass on the next frame.
+    pub fn invalidate_text_measurements(&mut self) {
+        self.text.invalidate_measurements();
+        self.commit.clear_memo();
+        self.commit.layout.mark_all_dirty();
+        self.commit.dirty = true;
+        self.commit.relayout = true;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn text_epoch_behind(&self) -> bool {
+        self.commit.commits > 0 && self.commit.text_epoch != self.text.text_epoch()
     }
 
     pub(crate) fn follow_font_families(&mut self) -> bool {
         let faces = self.text.follow_full_faces();
         let chosen = self.text.follow_chosen();
         let fallbacks = self.text.follow_async_fallbacks();
-        if !(faces || chosen || fallbacks) {
-            return false;
+        if faces || chosen || fallbacks {
+            self.commit.clear_memo();
+            self.commit.layout.mark_all_dirty();
+            self.commit.dirty = true;
+            self.commit.relayout = true;
+            return true;
         }
-        self.commit.clear_memo();
-        self.commit.layout.mark_all_dirty();
-        self.commit.dirty = true;
-        self.commit.relayout = true;
-        true
+        if self.text_epoch_behind() {
+            self.commit.relayout = true;
+            return true;
+        }
+        false
     }
 }
 

@@ -57,8 +57,17 @@ pub struct Attempt(pub u32);
 pub struct Seq(u32);
 
 impl Seq {
+    /// Creates a new sequence starting at `0`.
+    pub const fn new() -> Self {
+        Self(0)
+    }
+
     /// A new attempt, different from every one this sequence issued before (until it wraps
     /// after 2³² attempts).
+    ///
+    /// Not `Iterator::next`: it issues the next fencing token and always has one, so it returns
+    /// an `Attempt` rather than an `Option<Attempt>`.
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Attempt {
         self.0 = self.0.wrapping_add(1);
         Attempt(self.0)

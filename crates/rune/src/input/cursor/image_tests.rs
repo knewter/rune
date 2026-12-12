@@ -131,24 +131,14 @@ fn web_css_names_the_png_at_2x_with_the_hot_spot_in_points() {
 /// its bitmap, and its hot spot is in points.
 #[cfg(target_os = "macos")]
 #[test]
-#[allow(unsafe_code)]
 fn a_macos_image_cursor_is_sized_in_points() {
-    use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
-    use objc2::msg_send;
-    use objc2_foundation::{NSPoint, NSSize};
     let d = decode(CursorImage::png(png(64, 40), [2.0, 30.0]), SOURCE_SCALE).unwrap();
     let cursor = crate::platform::macos::cursor::ns_cursor(&d).unwrap();
-    // SAFETY: reading back AppKit objects made above.
-    let (size, hot, pixels) = unsafe {
-        let image: Retained<AnyObject> = msg_send![&*cursor, image];
-        let size: NSSize = msg_send![&*image, size];
-        let hot: NSPoint = msg_send![&*cursor, hotSpot];
-        let reps: Retained<AnyObject> = msg_send![&*image, representations];
-        let rep: Retained<AnyObject> = msg_send![&*reps, firstObject];
-        let (w, h): (isize, isize) = (msg_send![&*rep, pixelsWide], msg_send![&*rep, pixelsHigh]);
-        (size, hot, (w, h))
-    };
+    let image = cursor.image();
+    let size = image.size();
+    let hot = cursor.hotSpot();
+    let rep = image.representations().firstObject().unwrap();
+    let pixels = (rep.pixelsWide(), rep.pixelsHigh());
     println!("NSCursor image {}×{} pt, bitmap {}×{} px, hot spot ({}, {}) pt", size.width, size.height, pixels.0, pixels.1, hot.x, hot.y);
     assert_eq!((size.width, size.height), (32.0, 20.0), "points, not pixels");
     assert_eq!(pixels, (64, 40), "the 2x pixels stay");
@@ -159,9 +149,7 @@ fn a_macos_image_cursor_is_sized_in_points() {
 /// without modifying the live desktop cursor (never calls `-[NSCursor set]`).
 #[cfg(target_os = "macos")]
 #[test]
-#[allow(unsafe_code)]
 fn macos_resize_cursors_resolve_distinct_nscursors() {
-    use objc2::msg_send;
     let kinds = [
         Cursor::ResizeEw, Cursor::ResizeNs, Cursor::ResizeNwse, Cursor::ResizeNesw,
         Cursor::ResizeN, Cursor::ResizeE, Cursor::ResizeS, Cursor::ResizeW,
@@ -176,9 +164,7 @@ fn macos_resize_cursors_resolve_distinct_nscursors() {
         .collect();
     for (i, (a_kind, a)) in resolved.iter().enumerate() {
         for (b_kind, b) in &resolved[i + 1..] {
-            // SAFETY: comparing retained NSCursor objects via NSObject's isEqual:.
-            let equal: bool = unsafe { msg_send![&**a, isEqual: &**b] };
-            assert!(!equal, "{a_kind:?} and {b_kind:?} must resolve to distinct NSCursors");
+            assert_ne!(a, b, "{a_kind:?} and {b_kind:?} must resolve to distinct NSCursors");
         }
     }
 }
@@ -197,14 +183,84 @@ fn the_windows_pictures_decode_with_their_hot_spots() {
         // At one pixel a point the doubled bitmap is Chromium's own 32 px one.
         let d = decode(image, 1.0).unwrap_or_else(|e| panic!("{cursor:?}: {e}"));
         assert_eq!((d.width, d.height, d.hot), (32, 32, hot), "{cursor:?}");
-        assert!(d.rgba.chunks_exact(4).any(|p| p[3] == 255), "{cursor:?} draws something");
-        assert!(d.rgba.chunks_exact(4).all(|p| p[3] == 0 || p[3] == 255), "{cursor:?} keeps its 1-bit edges");
+        assert!(d.rgba.as_chunks::<4>().0.iter().any(|p| p[3] == 255), "{cursor:?} draws something");
+        assert!(d.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0 || p[3] == 255), "{cursor:?} keeps its 1-bit edges");
     }
     for cursor in [
         Cursor::Default, Cursor::Pointer, Cursor::Text, Cursor::ResizeColumn, Cursor::ResizeRow,
         Cursor::ResizeN, Cursor::ResizeE, Cursor::ResizeS, Cursor::ResizeW,
-        Cursor::NotAllowed, Cursor::Move,
+        Cursor::NotAllowed, Cursor::Move, Cursor::AllScroll, Cursor::Progress, Cursor::Wait,
     ] {
         assert!(crate::cursor::windows_image(cursor).is_none(), "{cursor:?} is the system's");
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_column_and_row_resize_cursors_resolve_distinct_nscursors() {
+    crate::testing::on_main();
+}
+
+/// `+[NSCursor arrowCursor]` returns `nil` on macOS until `NSApplication.sharedApplication` is
+/// initialized on the main thread; `on_main` runs this body there.
+#[cfg(target_os = "macos")]
+fn macos_column_and_row_resize_cursors_resolve_distinct_nscursors_on_main(
+    mtm: objc2::MainThreadMarker,
+) {
+    let _app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    let kinds = [Cursor::Default, Cursor::ResizeColumn, Cursor::ResizeRow];
+    let resolved: Vec<_> = kinds
+        .iter()
+        .map(|&cursor| {
+            (cursor, crate::platform::macos::cursor::resolve_ns_cursor(cursor)
+                .unwrap_or_else(|| panic!("{cursor:?} must resolve an NSCursor")))
+        })
+        .collect();
+    for (i, (a_kind, a)) in resolved.iter().enumerate() {
+        for (b_kind, b) in &resolved[i + 1..] {
+            assert_ne!(a, b, "{a_kind:?} and {b_kind:?} must resolve to distinct NSCursors");
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_wait_and_all_scroll_cursors_resolve_nscursors() {
+    for cursor in [Cursor::Wait, Cursor::AllScroll] {
+        assert!(
+            crate::platform::macos::cursor::resolve_ns_cursor(cursor).is_some(),
+            "{cursor:?} must resolve an NSCursor",
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn rejected_cursor_image_emits_image_cursor_rejected_diagnostic() {
+    use std::sync::{Arc, Mutex};
+    use crate::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics};
+
+    let tid = std::thread::current().id();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let _guard = tap_diagnostics(move |diag| {
+        if std::thread::current().id() == tid {
+            crate::sync::lock_unpoisoned(&sink).push(diag.clone());
+        }
+    });
+
+    super::refused(42, "not a valid PNG");
+
+    let list = crate::sync::lock_unpoisoned(&seen);
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].subsystem(), DiagnosticSubsystem::Image);
+    assert_eq!(list[0].severity(), DiagnosticSeverity::Degraded);
+    assert_eq!(list[0].code(), DiagnosticCode::ImageCursorRejected);
+    assert_eq!(list[0].window(), None);
+    assert!(list[0].message().contains("not a valid PNG"));
+}
+
+#[cfg(target_os = "macos")]
+crate::testing::register_main_thread_tests! {
+    macos_column_and_row_resize_cursors_resolve_distinct_nscursors => macos_column_and_row_resize_cursors_resolve_distinct_nscursors_on_main,
 }

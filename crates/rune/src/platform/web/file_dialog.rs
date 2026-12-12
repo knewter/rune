@@ -17,24 +17,41 @@ extern "C" {
         multiple: bool,
         filters_json: &str,
         file_name: &str,
+        title: &str,
     );
 }
 
 /// Presents a pending handle-based file dialog through the browser picker, or refuses path/folder
 /// dialogs that require local filesystem paths.
 pub(super) fn flush(rt: &mut RuntimeCore, bridge_handle: &JsValue) {
+    if let Some((id, _)) = rt.take_photo_picker() {
+        rt.answer_file_dialog(id, Ok(DialogAnswer::Unsupported));
+        return;
+    }
     let Some((kind, _)) = rt.file_dialog() else { return };
     if !rt.file_dialog_handles() || kind == FileDialogKind::Folder {
         rt.refuse_file_dialog("native file dialogs are unsupported on web");
         return;
     }
     let Some((id, kind, multiple, options)) = rt.take_file_dialog() else { return };
-    let filters: Vec<_> = options
-        .filters
-        .iter()
-        .map(|(name, extensions)| serde_json::json!({ "name": name, "extensions": extensions }))
-        .collect();
-    let filters_json = serde_json::to_string(&filters).unwrap_or_else(|_| "[]".into());
+    let filters_json: std::borrow::Cow<'static, str> = if options.filters.is_empty() {
+        std::borrow::Cow::Borrowed("[]")
+    } else {
+        let mut buf = Vec::with_capacity(options.filters.len() * 48);
+        buf.push(b'[');
+        for (i, (name, extensions)) in options.filters.iter().enumerate() {
+            if i > 0 {
+                buf.push(b',');
+            }
+            buf.extend_from_slice(br#"{"name":"#);
+            serde_json::to_writer(&mut buf, name).ok();
+            buf.extend_from_slice(br#","extensions":"#);
+            serde_json::to_writer(&mut buf, extensions).ok();
+            buf.push(b'}');
+        }
+        buf.push(b']');
+        std::borrow::Cow::Owned(String::from_utf8(buf).unwrap_or_else(|_| "[]".into()))
+    };
     let kind_str = match kind {
         FileDialogKind::Open => "open",
         FileDialogKind::Save => "save",
@@ -47,6 +64,7 @@ pub(super) fn flush(rt: &mut RuntimeCore, bridge_handle: &JsValue) {
         multiple,
         &filters_json,
         options.file_name.as_deref().unwrap_or(""),
+        &options.title,
     );
 }
 
@@ -73,7 +91,9 @@ pub(super) fn handle_event(rt: &mut RuntimeCore, event: &serde_json::Value) -> b
                 return None;
             }
             let name = f["name"].as_str().unwrap_or_default().to_owned();
-            Some(FileHandle::from_web(file_id, name))
+            let mime = f["type"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+            let size = f["size"].as_u64();
+            Some(FileHandle::from_web(file_id, name, mime, size))
         })
         .collect();
     rt.answer_file_dialog(id, Ok(DialogAnswer::Handles(Some(handles))));

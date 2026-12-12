@@ -17,6 +17,7 @@ pub(crate) struct Frames {
 }
 
 impl Frames {
+    #[allow(clippy::new_ret_no_self)]
     pub(crate) fn new(explicit_sync: bool) -> (super::Frames, Arc<AtomicUsize>) {
         let sent = Arc::new(AtomicUsize::new(0));
         (super::Frames::Fake(Frames { sent: sent.clone(), explicit_sync, alpha: false, buffer: Vec::new(), size: (0, 0), painted: false }), sent)
@@ -31,9 +32,13 @@ impl Frames {
         Some(Canvas { bytes: &mut self.buffer, stride: size.0 as usize * 4, kept: self.painted })
     }
 
+    pub(super) fn stride(&self) -> usize { self.size.0 as usize * 4 }
+
+    pub(super) fn painted_size(&self) -> Option<(u32, u32)> { self.painted.then_some(self.size) }
+
     pub(super) fn present(&mut self, put: Put<'_>) -> bool {
         self.painted = true;
-        if matches!(put, Put::Rects([])) { return false; }
+        if put.is_empty() { return false; }
         self.sent.fetch_add(1, Ordering::Relaxed);
         true
     }

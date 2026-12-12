@@ -1,0 +1,49 @@
+name: clippy
+
+# Workspace-wide Clippy check enforcing [workspace.lints.clippy] deny lints on pull requests and
+# pushes to dev. Runs without -D warnings so pre-existing warn lints do not block CI.
+on:
+  push:
+    branches: [dev]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  clippy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: clippy
+          cache-on-failure: true
+      - run: cargo clippy --workspace --all-targets
+      - name: Clippy rune-perf-monitor ui feature
+        run: cargo clippy -p rune-perf-monitor --features ui --all-targets --no-deps -- -D warnings
+      - name: Clippy lean rune-kit-core (studio disabled)
+        run: |
+          cargo clippy -p rune-kit-core --all-targets --no-deps -- -D warnings
+          cargo clippy -p rune-kit-core --features syntax,markdown,mermaid,math --all-targets --no-deps -- -D warnings
+          cargo clippy -p rune-theme-opencode --lib --no-deps -- -D warnings
+      - name: Clippy rune-i18n (wasm32-unknown-unknown)
+        run: cargo clippy --locked -p rune-i18n --target wasm32-unknown-unknown --lib --no-deps -- -D warnings
+      - name: Clippy rune-psychoscript feature matrix
+        run: |
+          cargo clippy --locked -p rune-psychoscript --no-default-features --features runtime,serde --target wasm32-unknown-unknown --lib --no-deps -- -D warnings
+          cargo clippy --locked -p rune-psychoscript --no-default-features --features runtime,serde --tests --no-deps -- -D warnings
+          cargo clippy --locked -p rune-psychoscript --no-default-features --features compiler --all-targets --no-deps -- -D warnings
+          cargo clippy --locked -p rune-psychoscript --all-features --all-targets --no-deps -- -D warnings

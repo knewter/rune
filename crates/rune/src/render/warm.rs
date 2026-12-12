@@ -9,16 +9,20 @@
 //! non-blocking, while exit calls [`shutdown`] to cancel in-flight work and wait with a bound
 //! for every warm-up worker (`rune-gpu-warm`, `rune-gpu-window`, `rune-gpu-parked`) to exit.
 
+#[path = "warm/adapter_probe.rs"]
+mod adapter_probe;
+
 use super::{
     Gpu, Renderer,
     loss_latch::{GpuFailureKind, GpuLossLatch},
-    warm_machine::{Clock, ShutdownOutcome, SlotHandle, SystemClock, WarmSlot},
+    warm_machine::{BuildOutcome, Clock, ShutdownOutcome, SlotHandle, SystemClock, WarmSlot},
     warmup::WarmRenderer,
 };
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-/// How long a warmed device waits for a surface, from the last `warm_gpu`.
+/// How long a built warmed device waits unclaimed for a surface once ready (or from the last
+/// `warm_gpu` while parked).
 pub(super) const LINGER: Duration = Duration::from_secs(30);
 
 /// How long a parked device waits for the next surface.
@@ -28,11 +32,23 @@ pub(crate) const PARKED: Duration = Duration::from_secs(5 * 60);
 /// `srgb_blend` drops the sRGB suffix); a surface in another one rebuilds the pipeline.
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 
+/// Initial offscreen warm-up format for `backend`: GLES 3.0 guarantees `Rgba8Unorm` render
+/// attachments (matching GL surface formats), while DX12 and Vulkan use `Bgra8Unorm`.
+pub(super) const fn warm_format(backend: wgpu::Backend) -> wgpu::TextureFormat {
+    match backend {
+        wgpu::Backend::Gl => wgpu::TextureFormat::Rgba8Unorm,
+        _ => FORMAT,
+    }
+}
+
 /// Ready device and renderer waiting in a [`WarmSlot`], with optional owning
 /// [`GpuLossLatch`] for [`crate::AppHandle::warm_gpu_with`].
 pub(super) struct Warmed {
-    pub(super) gpu: Option<Gpu>,
+    /// Declared before `gpu` so `WarmRenderer` (`effect_warm`, `pinned_building`) cancels and
+    /// joins background workers strictly before `Gpu` (`DevicePipelineGuard`, `wgpu::Device`)
+    /// tears down.
     pub(super) renderer: Option<WarmRenderer>,
+    pub(super) gpu: Option<Gpu>,
     pub(super) owner: Option<Arc<GpuLossLatch>>,
     /// Set to `true` only when `take_from_slot` unpacks this payload. Any other drop (clean
     /// `LINGER` expiry, `Discard`, `Cancel`, `Shutdown`) detaches `owner` cleanly first so
@@ -42,12 +58,18 @@ pub(super) struct Warmed {
 
 impl Warmed {
     pub(super) fn new(gpu: Gpu, renderer: WarmRenderer, owner: Option<Arc<GpuLossLatch>>) -> Self {
-        Self { gpu: Some(gpu), renderer: Some(renderer), owner, claimed: false }
+        Self { renderer: Some(renderer), gpu: Some(gpu), owner, claimed: false }
+    }
+
+    fn gpu(&self) -> &Gpu {
+        self.gpu.as_ref().expect("warmed gpu")
     }
 }
 
 impl Drop for Warmed {
     fn drop(&mut self) {
+        // Cancel and join renderer background workers before detaching or dropping `gpu`.
+        drop(self.renderer.take());
         if !self.claimed
             && let (Some(gpu), Some(owner)) = (&self.gpu, &self.owner)
         {
@@ -71,16 +93,18 @@ pub(crate) fn surface_gpu(gpu: &Arc<Gpu>) {
 
 /// The device a surface draws with now, if any. A lost one is no device to share, so it reads as
 /// none and `warm` makes another.
-#[cfg(target_os = "linux")]
 pub(super) fn live() -> Option<Arc<Gpu>> {
     lock(&LIVE).upgrade().filter(|gpu| !gpu.is_lost())
 }
 
+type PrepareFn = Box<dyn FnOnce(&wgpu::Device) + Send>;
+type CheckWarmedFn = Box<dyn FnOnce(&Warmed) -> bool + Send>;
+
 /// Starts making a device with `features` (whichever the adapter has) and the renderer,
-/// unless a surface's device lives or one is being made or waits; either way the warmed one
-/// waits `LINGER` from now. `prepare` runs on the warming thread with the new device, or the
+/// unless a surface's device lives or one is being made or waits; once built, the warmed one
+/// waits `LINGER` unclaimed (extended while parked by later calls). `prepare` runs on the warming thread with the new device, or the
 /// live one, so an app can make its own pipelines off the UI thread.
-pub(super) fn warm(features: wgpu::Features, prepare: Option<Box<dyn FnOnce(&wgpu::Device) + Send>>) {
+pub(super) fn warm(features: wgpu::Features, prepare: Option<PrepareFn>) {
     warm_with_owner(features, None, prepare);
 }
 
@@ -98,7 +122,7 @@ pub(super) fn warm(features: wgpu::Features, prepare: Option<Box<dyn FnOnce(&wgp
 pub(super) fn warm_with_owner(
     features: wgpu::Features,
     owner: Option<Arc<GpuLossLatch>>,
-    prepare: Option<Box<dyn FnOnce(&wgpu::Device) + Send>>,
+    prepare: Option<PrepareFn>,
 ) {
     if owner.as_ref().is_some_and(|l| l.is_failed()) {
         return;
@@ -123,15 +147,16 @@ pub(super) fn warm_with_owner(
             return;
         }
     }
-    let owner_for_make = owner.clone();
     warm_on_slot(
         &SLOT,
         LINGER,
         owner,
-        move |owner| make_owned(features, owner),
+        move |owner| match make_owned(features, owner, false) {
+            BuildOutcome::Ready(warmed) => Some(warmed),
+            BuildOutcome::NoHardwareAdapter | BuildOutcome::Failed => None,
+        },
         prepare,
     );
-    let _ = owner_for_make;
 }
 
 /// Runs `prepare` on a live GPU for a `Terminal` owner on a tracked attached worker, polling
@@ -140,7 +165,7 @@ pub(super) fn run_prepare_on_live<H: SlotHandle<Warmed, C>, C: Clock + 'static>(
     handle: H,
     gpu: Arc<Gpu>,
     latch: Arc<GpuLossLatch>,
-    prepare: Box<dyn FnOnce(&wgpu::Device) + Send>,
+    prepare: PrepareFn,
 ) {
     if latch.is_failed() || gpu.sample_removal() || gpu.is_lost() {
         if !latch.is_failed() {
@@ -175,10 +200,8 @@ pub(super) fn prepare_on_live_inline(
     }
     prepare(&gpu.device);
     rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
-    if gpu.sample_removal() || gpu.is_lost() {
-        if !latch.is_failed() {
-            let _ = latch.record_device_lost(false, "the GPU device was lost during warm-up preparation");
-        }
+    if (gpu.sample_removal() || gpu.is_lost()) && !latch.is_failed() {
+        let _ = latch.record_device_lost(false, "the GPU device was lost during warm-up preparation");
     }
     gpu.detach_terminal_latch(latch);
 }
@@ -190,32 +213,32 @@ pub(super) fn warm_on_slot<H: SlotHandle<Warmed, C>, C: Clock + 'static>(
     linger: Duration,
     owner: Option<Arc<GpuLossLatch>>,
     make: impl FnOnce(Option<Arc<GpuLossLatch>>) -> Option<Warmed> + Send + 'static,
-    prepare: Option<Box<dyn FnOnce(&wgpu::Device) + Send>>,
+    prepare: Option<PrepareFn>,
 ) {
     if owner.as_ref().is_some_and(|l| l.is_failed()) {
         return;
     }
-    let owner_for_make = owner.clone();
-    let check_prepare: Option<Box<dyn FnOnce(&Warmed) -> bool + Send>> =
-        if prepare.is_some() || owner.is_some() {
+    let has_owner = owner.is_some();
+    let check_prepare: Option<CheckWarmedFn> =
+        if prepare.is_some() || has_owner {
             Some(Box::new(move |warmed: &Warmed| {
-                if let Some(owner) = &warmed.owner {
-                    if owner.is_failed() || warmed.gpu.as_ref().expect("warmed gpu").sample_removal() || warmed.gpu.as_ref().expect("warmed gpu").is_lost() {
-                        if !owner.is_failed() {
-                            let _ = owner.record_device_lost(
-                                false,
-                                "the warmed GPU device was lost before preparation",
-                            );
-                        }
-                        return false;
+                if let Some(owner) = &warmed.owner
+                    && (owner.is_failed() || warmed.gpu().sample_removal() || warmed.gpu().is_lost())
+                {
+                    if !owner.is_failed() {
+                        let _ = owner.record_device_lost(
+                            false,
+                            "the warmed GPU device was lost before preparation",
+                        );
                     }
+                    return false;
                 }
                 if let Some(prepare) = prepare {
-                    prepare(&warmed.gpu.as_ref().expect("warmed gpu").device);
+                    prepare(&warmed.gpu().device);
                 }
                 if let Some(owner) = &warmed.owner {
-                    rune_gpu::health::poll(&warmed.gpu.as_ref().expect("warmed gpu").device, wgpu::PollType::Poll).ok();
-                    if warmed.gpu.as_ref().expect("warmed gpu").sample_removal() || warmed.gpu.as_ref().expect("warmed gpu").is_lost() || owner.is_failed() {
+                    rune_gpu::health::poll(&warmed.gpu().device, wgpu::PollType::Poll).ok();
+                    if warmed.gpu().sample_removal() || warmed.gpu().is_lost() || owner.is_failed() {
                         if !owner.is_failed() {
                             let _ = owner.record_device_lost(
                                 false,
@@ -225,7 +248,7 @@ pub(super) fn warm_on_slot<H: SlotHandle<Warmed, C>, C: Clock + 'static>(
                         return false;
                     }
                 }
-                !warmed.gpu.as_ref().expect("warmed gpu").is_lost()
+                !warmed.gpu().is_lost()
             }))
         } else {
             None
@@ -233,7 +256,7 @@ pub(super) fn warm_on_slot<H: SlotHandle<Warmed, C>, C: Clock + 'static>(
     WarmSlot::start_warm_checked(
         handle,
         linger,
-        move || make(owner_for_make),
+        move || make(owner),
         check_prepare,
     );
 }
@@ -241,28 +264,34 @@ pub(super) fn warm_on_slot<H: SlotHandle<Warmed, C>, C: Clock + 'static>(
 /// `warm`, then `frame`, then `done`, on a thread of its own, once a device waits in the slot
 /// or none could be made: a window that opened on the CPU takes it from there
 /// (`window::linux::handover`), and `Gpu::for_surface` makes one itself when the slot is empty.
+///
+/// When `hardware_only` is true (automatic idle handover), software-only adapters are rejected
+/// before `request_device`, shader compilation, and the 8x8 clear pass, reporting
+/// `WarmOutcome::NoHardwareAdapter` to `done` without poisoning other windows' warm slots.
 #[cfg(target_os = "linux")]
 pub(super) fn warm_then(
     features: wgpu::Features,
+    hardware_only: bool,
     frame: impl FnOnce(&Gpu, &mut Renderer) + Send + 'static,
-    done: impl FnOnce() + Send + 'static,
+    done: impl FnOnce(super::warm_machine::WarmOutcome) + Send + 'static,
 ) -> std::io::Result<()> {
-    WarmSlot::warm_then(
+    WarmSlot::warm_then_checked(
         &SLOT,
         LINGER,
-        move || make_owned(features, None),
+        hardware_only,
+        move || make_owned(features, None, hardware_only),
         move |mut warmed| {
             warmed.claimed = true;
             let renderer = warmed.renderer.take()?;
             let mut renderer = Renderer::from_warm(renderer);
-            frame(warmed.gpu.as_ref().expect("warmed gpu"), &mut renderer);
+            frame(warmed.gpu(), &mut renderer);
             let warm = renderer.into_warm()?;
-            if warmed.gpu.as_ref().expect("warmed gpu").is_lost() {
+            if warmed.gpu().is_lost() {
                 if let Some(owner) = &warmed.owner {
                     if !owner.is_failed() {
                         let _ = owner.record_device_lost(false, "the warmed GPU device was lost");
                     }
-                    warmed.gpu.as_ref().expect("warmed gpu").detach_terminal_latch(owner);
+                    warmed.gpu().detach_terminal_latch(owner);
                 }
                 return None;
             }
@@ -297,20 +326,43 @@ pub(crate) fn park(gpu: Gpu, mut renderer: Renderer, linger: Duration) {
 
 /// A device for a future surface on a GPU that drives a display, with the renderer, and one
 /// pass run offscreen, so the device has drawn (`GpuEvent::Drew`).
-fn make_owned(features: wgpu::Features, owner: Option<Arc<GpuLossLatch>>) -> Option<Warmed> {
+fn make_owned(
+    features: wgpu::Features,
+    owner: Option<Arc<GpuLossLatch>>,
+    hardware_only: bool,
+) -> BuildOutcome<Warmed> {
     if SLOT.is_stopped() || owner.as_ref().is_some_and(|l| l.is_failed()) {
-        return None;
+        return BuildOutcome::Failed;
     }
+    #[cfg(target_os = "linux")]
+    if Gpu::defer_linux_gl_warmup() {
+        return BuildOutcome::Failed;
+    }
+    #[cfg(target_os = "linux")]
+    let linux_pre_display = Gpu::linux_pre_display_gl_deferred();
+    #[cfg(not(target_os = "linux"))]
+    let linux_pre_display = false;
+    let probe_hardware_only = adapter_probe::effective_hardware_only(hardware_only, linux_pre_display);
     super::gpu_events::starting();
     let instance = Gpu::instance_for(features);
-    if SLOT.is_stopped() { return None; }
-    let gpu = match Gpu::try_for_display(instance, features) {
-        Ok(gpu) => gpu,
-        Err(err) => {
+    if SLOT.is_stopped() { return BuildOutcome::Failed; }
+    let gpu = match adapter_probe::classify_display_device(
+        Gpu::try_for_display_with_requirement(instance, features, probe_hardware_only),
+        hardware_only,
+        linux_pre_display,
+    ) {
+        adapter_probe::DisplayDeviceDecision::Ready(gpu) => gpu,
+        adapter_probe::DisplayDeviceDecision::NoHardwareAdapter => {
+            return BuildOutcome::NoHardwareAdapter;
+        }
+        adapter_probe::DisplayDeviceDecision::DeferredPreDisplay => {
+            return BuildOutcome::Failed;
+        }
+        adapter_probe::DisplayDeviceDecision::Failed(err) => {
             if let Some(owner) = &owner {
                 let _ = owner.record_failure(GpuFailureKind::InitFailed, err);
             }
-            return None;
+            return BuildOutcome::Failed;
         }
     };
     if let Some(owner) = &owner {
@@ -321,25 +373,29 @@ fn make_owned(features: wgpu::Features, owner: Option<Arc<GpuLossLatch>>) -> Opt
         if let Some(owner) = &owner {
             gpu.prepare_clean_drop_for(owner, true);
         }
-        return None;
+        return BuildOutcome::Failed;
     }
-    let renderer = match Renderer::try_new_warm(&gpu.device, FORMAT) {
-        Ok(renderer) => renderer,
+    let format = warm_format(gpu.backend());
+    let renderer = match Renderer::try_new_warm(&gpu.device, format) {
+        Ok(mut renderer) => {
+            renderer.device_key = gpu.device_key();
+            renderer
+        }
         Err(err) => {
             if let Some(owner) = &owner {
                 let _ = owner.record_failure(GpuFailureKind::InitFailed, err.to_string());
                 gpu.detach_terminal_latch(owner);
             }
-            return None;
+            return BuildOutcome::Failed;
         }
     };
     if SLOT.is_stopped() {
         if let Some(owner) = &owner {
             gpu.prepare_clean_drop_for(owner, true);
         }
-        return None;
+        return BuildOutcome::Failed;
     }
-    let target = super::Offscreen::with_format(&gpu.device, 8, 8, FORMAT);
+    let target = super::Offscreen::with_format(&gpu.device, 8, 8, format);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("rune warm-up"),
@@ -354,22 +410,22 @@ fn make_owned(features: wgpu::Features, owner: Option<Arc<GpuLossLatch>>) -> Opt
         if let Some(owner) = &owner {
             gpu.prepare_clean_drop_for(owner, true);
         }
-        return None;
+        return BuildOutcome::Failed;
     }
     rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
-    if let Some(owner) = &owner {
-        if gpu.sample_removal() || gpu.is_lost() || owner.is_failed() {
-            if !owner.is_failed() {
-                let _ = owner.record_device_lost(false, "the GPU device was lost during warm-up");
-            }
-            gpu.detach_terminal_latch(owner);
-            return None;
+    if let Some(owner) = &owner
+        && (gpu.sample_removal() || gpu.is_lost() || owner.is_failed())
+    {
+        if !owner.is_failed() {
+            let _ = owner.record_device_lost(false, "the GPU device was lost during warm-up");
         }
+        gpu.detach_terminal_latch(owner);
+        return BuildOutcome::Failed;
     }
     if !SLOT.is_stopped() {
         super::gpu_events::presented();
     }
-    Some(Warmed::new(gpu, renderer, owner))
+    BuildOutcome::Ready(Warmed::new(gpu, renderer, owner))
 }
 
 /// Takes a warmed/parked device from `slot`. If a `Terminal` owner's parked device died while
@@ -381,19 +437,19 @@ pub(super) fn take_from_slot<C: Clock + 'static>(slot: &WarmSlot<Warmed, C>) -> 
     warmed.claimed = true;
     let renderer = warmed.renderer.take()?;
     if let Some(owner) = warmed.owner.take() {
-        rune_gpu::health::poll(&warmed.gpu.as_ref().expect("warmed gpu").device, wgpu::PollType::Poll).ok();
-        if warmed.gpu.as_ref().expect("warmed gpu").sample_removal() || warmed.gpu.as_ref().expect("warmed gpu").is_lost() || owner.is_failed() {
+        rune_gpu::health::poll(&warmed.gpu().device, wgpu::PollType::Poll).ok();
+        if warmed.gpu().sample_removal() || warmed.gpu().is_lost() || owner.is_failed() {
             if !owner.is_failed() {
                 let _ = owner.record_device_lost(false, "the warmed GPU device was lost while waiting");
             }
-            warmed.gpu.as_ref().expect("warmed gpu").detach_terminal_latch(&owner);
+            warmed.gpu().detach_terminal_latch(&owner);
             drop(renderer);
             return None;
         }
         // Clean handoff to the taking surface: detach the warm-up registration so the surface
         // owns its own attach/detach lifecycle (and a different Recover surface won't inherit it).
-        warmed.gpu.as_ref().expect("warmed gpu").detach_terminal_latch(&owner);
-    } else if warmed.gpu.as_ref().expect("warmed gpu").is_lost() {
+        warmed.gpu().detach_terminal_latch(&owner);
+    } else if warmed.gpu().is_lost() {
         drop(renderer);
         return None;
     }
@@ -411,6 +467,7 @@ pub(super) fn take() -> Option<(Gpu, Renderer)> {
 
 /// `prewarm_gpu` is macOS's; elsewhere the surface decides the adapter.
 pub(super) fn start() {}
+pub(super) fn start_for(_mode: crate::CpuFirst) {}
 
 /// Non-blocking discard: what's parked goes, and a thread still making one drops it when done.
 #[cfg_attr(test, allow(dead_code))]
@@ -439,3 +496,13 @@ pub(super) fn reopen() {
 #[cfg(test)]
 #[path = "warm_owner_tests.rs"]
 mod owner_tests;
+
+#[cfg(test)]
+mod format_tests {
+    #[test]
+    fn warm_format_uses_rgba8_for_gl_and_bgra8_for_other_backends() {
+        assert_eq!(super::warm_format(wgpu::Backend::Gl), wgpu::TextureFormat::Rgba8Unorm);
+        assert_eq!(super::warm_format(wgpu::Backend::Vulkan), wgpu::TextureFormat::Bgra8Unorm);
+        assert_eq!(super::warm_format(wgpu::Backend::Dx12), wgpu::TextureFormat::Bgra8Unorm);
+    }
+}

@@ -26,14 +26,39 @@ pub(super) struct Sibling {
     width: FontWidth,
 }
 
+type CachedSiblings = Option<(Rc<[Sibling]>, Sibling)>;
+
 /// Each system face's family, by blob and face index, for the system families loaded so far.
 #[derive(Default)]
 pub(crate) struct Faces {
     /// The faces of each face's family, and the face itself among them; None for faces of no
     /// system family (the app's own fonts).
-    map: FxHashMap<(u64, u32), Option<(Rc<[Sibling]>, Sibling)>>,
+    map: FxHashMap<(u64, u32), CachedSiblings>,
     /// How many files `map` knew of; a file loaded since can add faces to a family.
     files: usize,
+}
+
+impl Faces {
+    /// Whether `(blob_id, index)` was recognized as a non-variable Windows system face during the
+    /// preceding [`corrections`] pass (so its DirectWrite weight match has already been verified).
+    #[inline]
+    pub(crate) fn is_non_variable_system_face(&self, blob_id: u64, index: u32) -> bool {
+        self.map.get(&(blob_id, index)).is_some_and(Option::is_some)
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let table = self.map.capacity() * (std::mem::size_of::<((u64, u32), CachedSiblings)>() + 1);
+        // Faces of one family share one `Rc` slice: count each once by address (an O(1) set
+        // probe per face, not a linear scan of the families seen so far).
+        let mut seen: rune_core::HashSet<usize> = rune_core::HashSet::default();
+        let mut slices = 0usize;
+        for (sibs, _) in self.map.values().filter_map(|v| v.as_ref()) {
+            if seen.insert(Rc::as_ptr(sibs).cast::<Sibling>().addr()) {
+                slices += std::mem::size_of_val(sibs.as_ref());
+            }
+        }
+        table + slices
+    }
 }
 
 /// The runs of `layout` in a system face DirectWrite wouldn't pick for the weight they ask for
@@ -117,9 +142,7 @@ fn family_of(faces: &mut Faces, fcx: &mut FontContext, files: &LoadedFiles, data
     if let Some(found) = faces.map.get(&key) {
         return found.clone();
     }
-    let mut ids: Vec<FamilyId> = files.values().flatten().copied().collect();
-    ids.sort_unstable();
-    ids.dedup();
+    let ids: Vec<FamilyId> = files.family_ids();
     for id in ids {
         let Some(family) = fcx.collection.family(id) else { continue };
         if family.fonts().iter().any(|f| f.has_weight_axis()) {

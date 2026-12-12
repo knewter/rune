@@ -67,7 +67,8 @@ pub(super) fn serve(id: &str) {
         done.send(()).ok();
     });
     if spawned.is_ok() {
-        *SERVING.lock().unwrap_or_else(|e| e.into_inner()) = Some((stop, finished));
+        let prev = SERVING.lock().unwrap_or_else(|e| e.into_inner()).replace((stop, finished));
+        drop(prev);
     }
 }
 
@@ -101,7 +102,8 @@ impl Application {
             if !files.is_empty() { super::super::incoming::receive_files(files); }
             return;
         }
-        deliver(Launch { args: restart_arguments(&uris), links, files, token });
+        let args = restart_arguments(&uris).into_iter().map(Into::into).collect();
+        deliver(Launch { args, cwd: None, links, files, token, deliver_args: false });
     }
 
     /// Rune has no named app actions: an action reopens the app, as a jump list entry's launch
@@ -117,7 +119,7 @@ fn reopen(token: Option<String>) {
         keep_token(token);
         return;
     }
-    deliver(Launch { args: Vec::new(), links: Vec::new(), files: Vec::new(), token });
+    deliver(Launch { args: Vec::new(), cwd: None, links: Vec::new(), files: Vec::new(), token, deliver_args: false });
 }
 
 /// The activation token in a call's platform data.
@@ -140,14 +142,29 @@ pub(super) fn object_path(id: &str) -> Option<String> {
     if id.is_empty() || id.len() > 255 || id.starts_with('.') {
         return None;
     }
-    let elements: Vec<&str> = id.split('.').collect();
-    let valid = elements.len() >= 2
-        && elements.iter().all(|e| {
-            !e.is_empty()
-                && !e.starts_with(|c: char| c.is_ascii_digit())
-                && e.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    let mut count = 0usize;
+    for e in id.split('.') {
+        count += 1;
+        if e.is_empty()
+            || e.as_bytes()[0].is_ascii_digit()
+            || !e.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return None;
+        }
+    }
+    if count < 2 {
+        return None;
+    }
+    let mut out = String::with_capacity(id.len() + 1);
+    out.push('/');
+    for b in id.bytes() {
+        out.push(match b {
+            b'.' => '/',
+            b'-' => '_',
+            _ => b as char,
         });
-    valid.then(|| format!("/{}", id.replace('.', "/").replace('-', "_")))
+    }
+    Some(out)
 }
 
 #[cfg(test)]

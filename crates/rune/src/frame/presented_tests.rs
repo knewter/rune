@@ -3,6 +3,7 @@
 //! off-screen `LayerHook` plumbing.
 
 use std::cell::RefCell;
+use crate::time::Instant;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -94,7 +95,7 @@ fn correlates_drawable_seq_to_frame_encoded_seq_in_submission_order() {
     // Frame 1: Unchanged (no drawable)
     encoded.unchanged(Some(t(16)));
     // Frame 2: Skipped (no drawable)
-    encoded.skipped();
+    encoded.skipped(crate::FrameSkip::Covered);
     // Frame 3: Drawn (drawable 2)
     let s3 = encoded.drawn(Some(t(25)), Some(t(33)), t(24), 0.5).unwrap();
     presented.push_and_drain(2, s3);
@@ -280,7 +281,7 @@ fn only_on_frame_presented_without_on_frame_encoded_numbers_seq_without_stamping
     assert!(!reports.wanted(), "no refresh_hz query when on_frame_encoded is unset");
     assert_eq!(reports.drawn(None, None, base, 0.0), Some(0));
     reports.unchanged(None);
-    reports.skipped();
+    reports.skipped(crate::FrameSkip::Covered);
     assert_eq!(reports.drawn(None, None, base, 0.0), Some(3));
 }
 
@@ -410,10 +411,11 @@ fn metal_log_separates_trace_callbacks_and_shadow_watches_and_bounds_buffer() {
     log.poll_and_watch(&mut out_cb, true);
     assert!(log.callback_watching());
 
-    // Skipped drawable (presentedTime == 0.0) MUST wake callback watch, and lands in both
-    // trace and callback buffers without advancing shadow's on_screen.
+    // Skipped/untimed drawable (presentedTime == 0.0) MUST wake callback watch, lands in both
+    // trace and callback buffers, and advances `landed` without advancing timed `on_screen`.
     assert!(log.record_presented(1, 0.0), "skipped drawable must wake watched callback consumer");
-    assert_eq!(log.on_screen(), 0, "skipped drawable is not on screen");
+    assert_eq!(log.on_screen(), 0, "zero presentedTime does not advance timed on_screen");
+    assert_eq!(log.landed(), 1, "zero presentedTime advances landed for shadow resampling");
 
     // Shadow turning its watch off does not disturb callback_watching; clearing callback watch
     // does not disturb shadow watch.
@@ -422,9 +424,12 @@ fn metal_log_separates_trace_callbacks_and_shadow_watches_and_bounds_buffer() {
     log.set_watch(false);
     assert!(!log.callback_watching());
     log.watch(true);
-    assert!(!log.record_presented(2, 0.0), "shadow watch ignores skipped drawables");
+    assert!(log.record_presented(2, 0.0), "shadow watch wakes on zero presentedTime so resampling does not stall");
+    assert_eq!(log.on_screen(), 0, "zero presentedTime still does not advance timed on_screen");
+    assert_eq!(log.landed(), 2);
     assert!(log.record_presented(3, 123.456), "shadow watch wakes on real present (at > 0.0)");
     assert_eq!(log.on_screen(), 3);
+    assert_eq!(log.landed(), 3);
 
     // Draining callbacks leaves trace intact, and draining trace leaves callbacks intact.
     log.poll_and_watch(&mut out_cb, false);

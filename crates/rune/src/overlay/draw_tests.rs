@@ -48,7 +48,7 @@ fn a_shown_overlay_draws_through_the_occluded_reading_right_after_its_order_in()
     assert!(!overlay.presence.occluded(), "the order-in's own occluded reading doesn't count");
     let gate = frame::Gate {
         prewarm: false, occluded: overlay.presence.occluded(), awaiting_frame: false, dirty: true,
-        idle: false, retry: overlay.backoff.deadline(), missed_this_turn: false,
+        idle: false, retry: overlay.backoff.deadline(), missed_this_turn: false, held: false,
     };
     assert_eq!(frame::turn(gate, crate::time::now), frame::Turn::Draw, "the reveal frame draws at once");
     assert!(!overlay.occlusion_reading(false));
@@ -90,7 +90,7 @@ fn layer_shell_ime_routes_preedit_commit_and_cursor_rect_through_ime_sync() {
     let mut wire = Vec::new();
 
     // 1. Keyboard focus arrives before zwp_text_input_v3.enter: sync records desired state.
-    let queued = sync_layer_ime(rt.core_mut(), &mut ime_sync, true, |step| {
+    let queued = sync_layer_ime(rt.core_mut(), &mut ime_sync, true, false, |step| {
         let mut out = None;
         for effect in text_input::step(&mut ti, Event::Sync(step)) {
             if let Effect::Ime(ev) = effect { out = Some(ev); } else { wire.push(effect); }
@@ -110,7 +110,7 @@ fn layer_shell_ime_routes_preedit_commit_and_cursor_rect_through_ime_sync() {
     }
     assert_eq!(wire, vec![
         Effect::Enable,
-        Effect::SetContentTypeNormal,
+        Effect::SetContentType(crate::ImePurpose::Normal),
         Effect::SetCursorRectangle(expected_rect),
         Effect::Commit,
     ]);
@@ -119,7 +119,7 @@ fn layer_shell_ime_routes_preedit_commit_and_cursor_rect_through_ime_sync() {
 
     // 3. Next frame's sync sees the invalidated ImeSync area, but text_input deduplicates the
     //    unchanged cursor rectangle so no redundant commit is sent.
-    let _ = sync_layer_ime(rt.core_mut(), &mut ime_sync, true, |step| {
+    let _ = sync_layer_ime(rt.core_mut(), &mut ime_sync, true, false, |step| {
         let mut out = None;
         for effect in text_input::step(&mut ti, Event::Sync(step)) {
             if let Effect::Ime(ev) = effect { out = Some(ev); } else { wire.push(effect); }
@@ -154,4 +154,118 @@ fn layer_shell_ime_routes_preedit_commit_and_cursor_rect_through_ime_sync() {
     rt.frame(0.0);
     assert_eq!(rt.state.text, "日本語");
     assert_eq!(rt.state.preedit(), None);
+}
+
+#[test]
+fn sync_layer_ime_cancels_native_compose_on_programmatic_focus_move_without_disable_enable() {
+    use crate::input::host_events::ImeSync;
+    use crate::platform::layer_shell_machine::text_input::{self, CursorRect, Effect, Event};
+    use crate::col;
+
+    #[derive(Default)]
+    struct S {
+        first: TextEdit,
+        second: TextEdit,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let st = TextStyle::new(14.0, 400.0);
+        col()
+            .size(240.0, 120.0)
+            .child(text_input(&s.first, st).key("first").size(200.0, 32.0).on_edit(|s: &mut S| &mut s.first))
+            .child(text_input(&s.second, st).key("second").size(200.0, 32.0).on_edit(|s: &mut S| &mut s.second))
+    }
+
+    let mut first = TextEdit::new("");
+    first.focused = true;
+    let mut rt = Runtime::new(S { first, ..Default::default() }, view, (240.0, 120.0), Env::default());
+    rt.frame(0.0);
+
+    let mut ime_sync = ImeSync::default();
+    let mut ti = text_input::State::default();
+    let _ = text_input::step(&mut ti, Event::Enter { ours: true });
+    let _ = sync_layer_ime(rt.core_mut(), &mut ime_sync, true, false, |step| {
+        let _ = text_input::step(&mut ti, Event::Sync(step));
+        None
+    });
+
+    // Programmatic field switch while native layer-shell compose is active resets compose and
+    // updates the cursor rectangle without emitting Disable/Enable on zwp_text_input_v3.
+    rt.update(|_, tx| tx.focus("second", false));
+    rt.frame(0.0);
+    let second_rect = CursorRect::from_logical(rt.core().ime_area.expect("second cursor area"));
+    let mut effects = Vec::new();
+    let _ = sync_layer_ime(rt.core_mut(), &mut ime_sync, true, true, |step| {
+        effects.extend(text_input::step(&mut ti, Event::Sync(step)));
+        None
+    });
+    if !cfg!(target_os = "android") {
+        assert_eq!(
+            effects,
+            vec![Effect::ResetCompose, Effect::SetCursorRectangle(second_rect), Effect::Commit],
+        );
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[test]
+fn surface_input_cancel_cancels_active_drag_without_clicking_and_allows_next_tap() {
+    use super::super::{AppSpec, Overlay, OverlayOptions, OverlaySpec, Presence};
+    use crate::platform::layer_shell::Input;
+    use crate::{Drag, OverlayInput, Phase, col};
+
+    #[derive(Default)]
+    struct S {
+        drag_ups: Vec<bool>,
+        presses: u32,
+        btn_presses: u32,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col().size(200.0, 120.0)
+            .child(
+                el().key("drag").size(200.0, 60.0).hit()
+                    .on_press(|s: &mut S| s.presses += 1)
+                    .on_drag(|s: &mut S, d: &mut Drag, _| {
+                        if d.phase == Phase::Up { s.drag_ups.push(d.cancelled()); }
+                    }),
+            )
+            .child(
+                el().key("btn").size(200.0, 60.0).hit()
+                    .on_press(|s: &mut S| s.btn_presses += 1),
+            )
+    }
+
+    let app = AppSpec::new("layer-cancel", (200.0, 120.0), S::default, view);
+    let spec = OverlaySpec::new("layer-cancel", app.size, view)
+        .options(OverlayOptions { input: OverlayInput::All, ..Default::default() });
+    let (mut overlay, _) = Overlay::new(spec, S::default(), &app);
+    overlay.presence = Presence::Shown { occluded: false };
+    overlay.rt.set_viewport(app.size, 1.0);
+    overlay.rt.frame(0.0);
+
+    // 1. Touch down + drag + compositor cancel delivers one cancelled Up and no click.
+    for ev in [Input::Move(20.0, 20.0), Input::Button(true), Input::Move(70.0, 20.0)] {
+        overlay.surface_input(ev);
+    }
+    overlay.rt.frame(0.0);
+    overlay.surface_input(Input::Cancel);
+    overlay.rt.frame(0.0);
+    assert_eq!(overlay.rt.state.drag_ups, [true], "Input::Cancel must cancel an active drag");
+    assert_eq!(overlay.rt.state.presses, 0, "Input::Cancel must not fire on_press");
+    assert!(overlay.rt.pointer().is_none(), "Input::Cancel must clear pointer hover");
+    assert!(!overlay.rt.pressing());
+
+    // 2. Cancelled press on a plain button does not fire on_press.
+    overlay.surface_input(Input::Move(20.0, 90.0));
+    overlay.surface_input(Input::Button(true));
+    overlay.rt.frame(0.0);
+    overlay.surface_input(Input::Cancel);
+    overlay.rt.frame(0.0);
+    assert_eq!(overlay.rt.state.btn_presses, 0, "cancelled button touch must not click");
+
+    // 3. A subsequent normal tap after cancel succeeds cleanly.
+    for ev in [Input::Move(20.0, 90.0), Input::Button(true), Input::Button(false), Input::Leave] {
+        overlay.surface_input(ev);
+    }
+    overlay.rt.frame(0.0);
+    assert_eq!(overlay.rt.state.btn_presses, 1, "subsequent tap after cancel must still click");
 }

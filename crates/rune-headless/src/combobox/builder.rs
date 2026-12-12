@@ -1,0 +1,512 @@
+//! Non-generic [`ErasedCombobox`] builder; the generic [`Combobox<S>`] façade lives in `facade`.
+
+use std::rc::Rc;
+
+use rune::{
+    AutoComplete, EditLens, El, HasPopup, KeyHandler, TextStyle, TxHandler, col, row, text,
+    text_input,
+};
+
+use super::{
+    ComboboxFilter, ComboboxOption, ComboboxOptionState, ComboboxSearchKeyConfig,
+    ComboboxSearchKeyOutcome, ComboboxState, combobox_chip_key, combobox_chip_remove_key,
+    combobox_option_key, combobox_search_label, handle_combobox_search_key_with,
+    on_combobox_option_hover, on_combobox_search_change, resolve_combobox_multi_trigger_value,
+    resolve_combobox_selected_labels, resolve_combobox_trigger_label, toggle_combobox,
+};
+use crate::popover::{apply_opt, builder_setters, floating_builder_setters};
+use crate::{
+    FloatingPlacement, Lens, ListboxItem, Placement, Popover, StrHandler, anchor_trigger,
+    content_key, nonblank, pin_lens, trigger_key,
+};
+
+mod facade;
+
+pub use facade::Combobox;
+
+type RenderOptionFn = Box<dyn Fn(ComboboxOptionState<'_>) -> El>;
+
+/// Non-generic, type-erased companion to [`Combobox<S>`] driven by [`Lens<ComboboxState>`] and
+/// [`StrHandler`], allowing component libraries to assemble searchable comboboxes without
+/// threading `<S: 'static>` through public signatures.
+pub struct ErasedCombobox {
+    key: String,
+    state: ComboboxState,
+    options: Rc<[ComboboxOption]>,
+    filter: ComboboxFilter,
+    current: Option<String>,
+    current_label: Option<String>,
+    multiple: bool,
+    close_on_choose: Option<bool>,
+    selected: Vec<String>,
+    selected_labels: Option<Vec<String>>,
+    label: Option<String>,
+    placeholder: String,
+    search_label: Option<String>,
+    page_size: usize,
+    floating: FloatingPlacement,
+    disabled: bool,
+    modal_wheel_outside: bool,
+    has_popup: Option<HasPopup>,
+    controls: bool,
+    wire_trigger_role: bool,
+    trigger: Option<El>,
+    search_input: Option<El>,
+    surface: Option<El>,
+    list_container: Option<El>,
+    render_option: Option<RenderOptionFn>,
+    empty_content: Option<El>,
+    footer: Option<El>,
+    access: Lens<ComboboxState>,
+    choose: Option<StrHandler>,
+    remove: Option<StrHandler>,
+    search_change: Option<StrHandler>,
+}
+
+impl ErasedCombobox {
+    /// Creates a type-erased headless combobox keyed `key` reading from `state` and routing
+    /// mutations through `lens`.
+    #[inline]
+    pub fn new(
+        key: impl Into<String>,
+        state: &ComboboxState,
+        options: &[ComboboxOption],
+        lens: Lens<ComboboxState>,
+    ) -> Self {
+        Self::new_inner(key.into(), state, options, lens)
+    }
+
+    fn new_inner(
+        key: String,
+        state: &ComboboxState,
+        options: &[ComboboxOption],
+        lens: Lens<ComboboxState>,
+    ) -> Self {
+        Self {
+            key,
+            state: state.clone(),
+            options: Rc::from(options),
+            filter: ComboboxFilter::BuiltIn,
+            current: None,
+            current_label: None,
+            multiple: false,
+            close_on_choose: None,
+            selected: Vec::new(),
+            selected_labels: None,
+            label: None,
+            placeholder: String::new(),
+            search_label: None,
+            page_size: 6,
+            floating: FloatingPlacement::new(Placement::BottomStart),
+            disabled: false,
+            modal_wheel_outside: false,
+            has_popup: Some(HasPopup::Listbox),
+            controls: true,
+            wire_trigger_role: true,
+            trigger: None,
+            search_input: None,
+            surface: None,
+            list_container: None,
+            render_option: None,
+            empty_content: None,
+            footer: None,
+            access: lens,
+            choose: None,
+            remove: None,
+            search_change: None,
+        }
+    }
+
+    floating_builder_setters!(trigger_floating:);
+    builder_setters!(
+        (some_into(String): label, search_label)
+        (into(String): placeholder)
+        (opt_str: current, current_label)
+        (set: filter_mode => filter: ComboboxFilter, has_popup => has_popup: Option<HasPopup>)
+        (set(bool): disabled, modal_wheel_outside, controls, wire_trigger_role, multiple)
+        (some(El): search_input, surface, list_container, empty_content, footer)
+        (boxed: render_option: impl Fn(ComboboxOptionState<'_>) -> El + 'static)
+        (some:
+            close_on_choose => close_on_choose: bool,
+            on_choose_handler => choose: StrHandler,
+            on_remove_handler => remove: StrHandler,
+            on_search_change_handler => search_change: StrHandler
+        )
+    );
+
+    /// Skips the built-in subsequence filter when `true` and preserves caller slice order.
+    pub fn external_filter(mut self, enabled: bool) -> Self {
+        self.filter = if enabled {
+            ComboboxFilter::External
+        } else {
+            ComboboxFilter::BuiltIn
+        };
+        self
+    }
+
+    /// Filters `options` with a caller predicate preserving slice order.
+    pub fn filter(mut self, predicate: impl Fn(&ComboboxOption, &str) -> bool + 'static) -> Self {
+        self.filter = ComboboxFilter::predicate(predicate);
+        self
+    }
+
+    /// Filters and ranks `options` with a caller function returning indices in display order.
+    pub fn filter_with(
+        mut self,
+        rank: impl Fn(&[ComboboxOption], &str) -> Vec<usize> + 'static,
+    ) -> Self {
+        self.filter = ComboboxFilter::custom(rank);
+        self
+    }
+
+    /// Number of rows stepped by `PageUp` / `PageDown` (default `6`, clamped to `>= 1`).
+    pub fn page_size(mut self, page: usize) -> Self {
+        self.page_size = page.max(1);
+        self
+    }
+
+    /// Sets the ordered list of currently selected option IDs for multi-select mode (deduplicating
+    /// repeated IDs while preserving first-seen order).
+    #[inline]
+    pub fn selected<T: AsRef<str>>(mut self, ids: impl IntoIterator<Item = T>) -> Self {
+        self.set_selected_inner(ids.into_iter().map(|id| id.as_ref().to_owned()).collect());
+        self
+    }
+
+    fn set_selected_inner(&mut self, ids: Vec<String>) {
+        self.selected.clear();
+        for id in ids {
+            if !self.selected.contains(&id) {
+                self.selected.push(id);
+            }
+        }
+    }
+
+    /// Sets optional display labels matching [`Self::selected`] by index (for
+    /// [`Self::external_filter`] or split [`Self::build_trigger`]).
+    #[inline]
+    pub fn selected_labels<T: AsRef<str>>(mut self, labels: impl IntoIterator<Item = T>) -> Self {
+        self.selected_labels =
+            Some(labels.into_iter().map(|l| l.as_ref().to_owned()).collect());
+        self
+    }
+
+    fn should_close_on_choose(&self) -> bool {
+        self.close_on_choose.unwrap_or(!self.multiple)
+    }
+
+    fn name(&self) -> String {
+        self.label.as_ref().unwrap_or(&self.placeholder).clone()
+    }
+
+    fn make_trigger_el(&mut self) -> El {
+        let open = self.state.is_open() && !self.disabled;
+        let name = self.name();
+        let trigger_label = if self.multiple {
+            resolve_combobox_multi_trigger_value(
+                &self.options,
+                &self.selected,
+                self.selected_labels.as_deref(),
+                self.current_label.as_deref(),
+            )
+        } else {
+            resolve_combobox_trigger_label(
+                &self.options,
+                self.current.as_deref(),
+                self.current_label.as_deref(),
+            )
+            .map(str::to_owned)
+        };
+        let mut trigger = match self.trigger.take() {
+            Some(custom) => custom,
+            None if self.multiple => {
+                let mut t = row()
+                    .key([self.key.as_str(), "-value-trigger"].concat())
+                    .flex_wrap();
+                if self.selected.is_empty() {
+                    t = t.child(text(&self.placeholder).a11y_hidden());
+                } else {
+                    let remove_handler = self.remove.clone().or_else(|| self.choose.clone());
+                    for (id, label) in resolve_combobox_selected_labels(
+                        &self.options,
+                        &self.selected,
+                        self.selected_labels.as_deref(),
+                    ) {
+                        let mut remove_btn = row()
+                            .key(combobox_chip_remove_key(&self.key, id))
+                            .role("button")
+                            .label(format!("Remove {label}"))
+                            .disabled(self.disabled)
+                            .focusable(!self.disabled)
+                            .child(text("×").a11y_hidden());
+                        if !self.disabled {
+                            let handler = remove_handler.clone();
+                            let remove_id = id.to_owned();
+                            remove_btn = remove_btn.on_press(TxHandler::from_erased(move |s, tx| {
+                                if let Some(cb) = &handler {
+                                    cb(s, &remove_id, tx);
+                                }
+                            }));
+                        }
+                        let chip = row()
+                            .key(combobox_chip_key(&self.key, id))
+                            .child(text(label).a11y_hidden())
+                            .child(remove_btn);
+                        t = t.child(chip);
+                    }
+                }
+                t
+            }
+            None => {
+                let shown = trigger_label.as_deref().unwrap_or(&self.placeholder);
+                row()
+                    .key([self.key.as_str(), "-value-trigger"].concat())
+                    .child(text(shown).a11y_hidden())
+            }
+        };
+        if self.wire_trigger_role {
+            trigger = trigger
+                .role("combobox")
+                .label(name)
+                .disabled(self.disabled)
+                .focusable(!self.disabled);
+            apply_opt!(trigger; trigger_label => a11y_value);
+        }
+        trigger = trigger.expanded(open);
+        apply_opt!(trigger; self.has_popup => has_popup);
+        if open && self.controls {
+            trigger = trigger.controls(content_key(&self.key));
+        }
+        if !self.disabled {
+            let access = Rc::clone(&self.access);
+            let search_change = self.search_change.clone();
+            let current = if self.multiple {
+                self.selected.first().cloned()
+            } else {
+                self.current.clone()
+            };
+            let key = self.key.clone();
+            trigger = trigger.on_press(TxHandler::from_erased(move |mut s, tx| {
+                let cleared = toggle_combobox(access(s.reborrow()), current.as_deref(), &key, tx);
+                if cleared && let Some(cb) = &search_change {
+                    cb(s, "", tx);
+                }
+            }));
+        }
+        trigger
+    }
+
+    fn build_open_popover(self, trigger: Option<El>) -> Popover {
+        let name = self.name();
+        let multiple = self.multiple;
+        let close_on_choose = self.should_close_on_choose();
+        let backspace_remove = multiple.then(|| self.selected.last().cloned()).flatten();
+        let current = self.current;
+        let selected = self.selected;
+        let listbox_key = [self.key.as_str(), "-listbox"].concat();
+        let choices: Rc<[usize]> = self
+            .filter
+            .apply(&self.options, &self.state.search.text)
+            .into();
+        let active = self.state.active_index(&self.options, &choices);
+        let search_label = combobox_search_label(&name, self.search_label.as_deref());
+
+        let mut field = self.search_input.unwrap_or_else(|| {
+            text_input(self.state.search(), TextStyle::new(14.0, 400.0))
+                .single_line()
+                .key("search")
+        });
+        field = field
+            .label(search_label)
+            .auto_complete(AutoComplete::List)
+            .controls(listbox_key.clone());
+        apply_opt!(field; active.map(|i| combobox_option_key(&self.key, &self.options[i].id)) => active_descendant);
+
+        let edit_access = Rc::clone(&self.access);
+        let (change_access, key_access) = (Rc::clone(&self.access), Rc::clone(&self.access));
+        let (change_options, key_options) = (Rc::clone(&self.options), Rc::clone(&self.options));
+        let (change_filter, key_filter) = (self.filter.clone(), self.filter);
+        let (change_key, key_name) = (self.key.clone(), self.key.clone());
+        let key_remove = self.remove.or_else(|| self.choose.clone());
+        let (search_change, key_choose, page) =
+            (self.search_change, self.choose.clone(), self.page_size);
+
+        field = field
+            .on_edit_handler(EditLens::from_erased(pin_lens(move |s| {
+                edit_access(s).search_mut()
+            })))
+            .on_input_change_handler(TxHandler::from_erased(move |mut s, tx| {
+                let query = {
+                    let state = change_access(s.reborrow());
+                    on_combobox_search_change(
+                        state,
+                        &change_options,
+                        &change_filter,
+                        &change_key,
+                        tx,
+                    );
+                    search_change.as_ref().map(|_| state.search.text.clone())
+                };
+                if let (Some(cb), Some(query)) = (&search_change, query) {
+                    cb(s, &query, tx);
+                }
+            }))
+            .on_input_key_handler(KeyHandler::from_erased(move |mut s, ev, tx| {
+                let cfg = ComboboxSearchKeyConfig {
+                    close_on_choose,
+                    backspace_remove: backspace_remove.as_deref(),
+                };
+                match handle_combobox_search_key_with(
+                    key_access(s.reborrow()),
+                    &key_options,
+                    &key_filter,
+                    &key_name,
+                    page,
+                    ev,
+                    tx,
+                    cfg,
+                ) {
+                    ComboboxSearchKeyOutcome::Ignored => false,
+                    ComboboxSearchKeyOutcome::Handled => true,
+                    ComboboxSearchKeyOutcome::Choose(chosen) => {
+                        if let Some(choose) = &key_choose {
+                            choose(s, &chosen, tx);
+                        }
+                        true
+                    }
+                    ComboboxSearchKeyOutcome::RemoveLast(id) => {
+                        if let Some(remove) = &key_remove {
+                            remove(s, &id, tx);
+                        }
+                        true
+                    }
+                }
+            }));
+
+        let mut list = self
+            .list_container
+            .unwrap_or_else(col)
+            .key(listbox_key)
+            .role("listbox")
+            .preserve_focus_on_press(true);
+        if multiple {
+            list = list.multiselectable(true);
+        }
+        apply_opt!(list; nonblank(&name) => label);
+        if choices.is_empty() {
+            apply_opt!(list; self.empty_content => child);
+        } else {
+            let count = choices.len();
+            for (visible_idx, &orig_idx) in choices.iter().enumerate() {
+                let opt = &self.options[orig_idx];
+                let is_active = active == Some(orig_idx);
+                let is_selected = if multiple {
+                    selected.iter().any(|s| s == &opt.id)
+                } else {
+                    current.as_deref() == Some(opt.id.as_str())
+                };
+                let visual = match &self.render_option {
+                    Some(render) => render(ComboboxOptionState {
+                        index: visible_idx,
+                        option_index: orig_idx,
+                        option: opt,
+                        active: is_active,
+                        selected: is_selected,
+                    }),
+                    None => row().child(text(&opt.label).a11y_hidden()),
+                };
+                let item = ListboxItem::new(&opt.id, &opt.label)
+                    .description(&opt.detail)
+                    .disabled(opt.disabled)
+                    .selected(is_selected)
+                    .visual(visual);
+                let mut row_el = if multiple {
+                    item.build_virtual_option_selected(visible_idx, count, is_active)
+                } else {
+                    item.build_virtual_option(visible_idx, count, is_active)
+                }
+                .key(combobox_option_key(&self.key, &opt.id));
+                if !opt.disabled {
+                    let hover_access = Rc::clone(&self.access);
+                    let (hover_options, hover_choices) =
+                        (Rc::clone(&self.options), Rc::clone(&choices));
+                    let (choose_access, choose, id) =
+                        (Rc::clone(&self.access), self.choose.clone(), opt.id.clone());
+                    row_el = row_el
+                        .on_hover_handler(TxHandler::from_erased(move |s, _tx| {
+                            on_combobox_option_hover(
+                                hover_access(s),
+                                &hover_options,
+                                &hover_choices,
+                                visible_idx,
+                            );
+                        }))
+                        .on_press(TxHandler::from_erased(move |mut s, tx| {
+                            if close_on_choose {
+                                choose_access(s.reborrow()).close();
+                            }
+                            if let Some(cb) = &choose {
+                                cb(s, &id, tx);
+                            }
+                        }));
+                }
+                list = list.child(row_el);
+            }
+        }
+
+        // Keep presses on disabled options, empty content, static footers, and surface gaps from
+        // falling through the non-modal surface to the dismiss scrim or blurring the search field.
+        let mut surface = self
+            .surface
+            .unwrap_or_else(col)
+            .child(crate::dialog_focus_shield())
+            .child(field)
+            .child(list);
+        apply_opt!(surface; self.footer => child);
+
+        let close_access = Rc::clone(&self.access);
+        let mut pop = Popover::new(&self.key)
+            .open(true)
+            .floating(self.floating)
+            .role("dialog")
+            .has_popup(self.has_popup)
+            .controls(self.controls)
+            .modal(false)
+            .modal_wheel_outside(self.modal_wheel_outside)
+            .focus_return(true)
+            .on_close_handler(TxHandler::from_erased(move |s, _tx| {
+                close_access(s).close()
+            }))
+            .content(surface);
+        apply_opt!(pop; nonblank(name) => label, trigger => trigger);
+        pop
+    }
+
+    /// Builds only the keyed trigger anchor (`{key}-trigger`) without mounting any overlay, for
+    /// pairing with [`Self::build_overlay`] using the same `key`.
+    pub fn build_trigger(mut self) -> El {
+        let trigger = self.make_trigger_el();
+        anchor_trigger(trigger_key(&self.key), Some(trigger))
+    }
+
+    /// Pushes only the open popover's dismiss scrim and anchored dialog (`{key}-content`,
+    /// anchored to `{key}-trigger` with focus return) into `layer`. Does nothing while closed or
+    /// disabled.
+    pub fn build_overlay(self, layer: &mut Vec<El>) {
+        if !self.state.is_open() || self.disabled {
+            return;
+        }
+        let _anchor = self.build_open_popover(None).build(layer);
+    }
+
+    /// Builds the keyed trigger anchor in place and, while open and enabled, mounts the floating
+    /// search-and-listbox dialog into `layer`.
+    pub fn build(mut self, layer: &mut Vec<El>) -> El {
+        let trigger = self.make_trigger_el();
+        if !self.state.is_open() || self.disabled {
+            anchor_trigger(trigger_key(&self.key), Some(trigger))
+        } else {
+            self.build_open_popover(Some(trigger)).build(layer)
+        }
+    }
+}

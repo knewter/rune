@@ -29,6 +29,7 @@ fn view(s: &Real, _: &mut Cx<Real>) -> El {
         .child(text_input(&s.field, TextStyle::new(14.0, 400.0)).key("field").size(200.0, 24.0).on_edit(|s: &mut Real| &mut s.field))
 }
 
+#[allow(clippy::type_complexity)]
 static SCENES: &[(&str, fn(&mut Real))] = &[("big", |s| s.count = 100), ("holding", |s| s.holds_escape = true), ("Motion/Still", |_| {})];
 
 #[derive(Default)]
@@ -105,7 +106,7 @@ fn runtime_with(playground: Playground<Real>, open: Option<Option<String>>, wind
         key => s.holds_escape && *key == Key::Escape,
     });
     let mut rt = crate::tooling::runtime_for(&spec, (spec.init)(), spec.size, Env::new(false, 1.0), Arc::new(|| {}));
-    attach(&mut rt, Some(playground), &spec, open, None, windowed);
+    attach(&mut rt, Some(playground), &spec, open, None, windowed).unwrap();
     rt.frame(0.0);
     rt
 }
@@ -282,7 +283,7 @@ fn without_the_bar_the_app_lays_out_untouched() {
     rt.frame(0.0);
     let plain: Vec<_> = rt.elements().into_iter().map(|e| (e.path, e.rect)).collect();
     let mut rt = crate::tooling::runtime_for(&spec, (spec.init)(), spec.size, Env::new(false, 1.0), Arc::new(|| {}));
-    attach(&mut rt, Some(Playground::new().enabled(true).bar(false)), &spec, None, None, true);
+    attach(&mut rt, Some(Playground::new().enabled(true).bar(false)), &spec, None, None, true).unwrap();
     rt.frame(0.0);
     let barless: Vec<_> = rt.elements().into_iter().map(|e| (e.path, e.rect)).collect();
     assert_eq!(plain, barless);
@@ -638,3 +639,6 @@ mod press;
 
 #[path = "widths_tests.rs"]
 mod widths_tests;
+
+#[path = "time_tests.rs"]
+mod time_tests;

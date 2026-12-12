@@ -27,6 +27,7 @@ pub(crate) fn mode_of(caps: &wgpu::SurfaceCapabilities, adapter: &wgpu::Adapter)
 /// Whether `gpu` can draw `surface` with `wanted`'s features its adapter supports, and, for a
 /// `translucent` surface, composite translucent pixels on it.
 pub(crate) fn serves(gpu: &crate::render::Gpu, surface: &wgpu::Surface<'_>, wanted: wgpu::Features, translucent: bool) -> bool {
+    let wanted = crate::gpu::experimental::filter(wanted);
     gpu.adapter.is_surface_supported(surface)
         && gpu.device.features().contains(wanted & gpu.adapter.features())
         && crate::gpu::backend::serves(&gpu.device, wanted)
@@ -48,19 +49,36 @@ pub(crate) fn prefer(instance: &wgpu::Instance, surface: &wgpu::Surface<'_>, pic
     if mode(surface, &pick.adapter).is_some() {
         return pick.adapter.clone();
     }
-    let mut able: Vec<_> = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()))
+    // `get_info()` clones the adapter's name and driver strings: read the picked one's once, and
+    // each candidate's once (rank computed alongside the filter), not per comparison of a sort.
+    let picked_type = pick.adapter.get_info().device_type;
+    // `min_by_key` keeps the first of equal ranks, as the stable sort's first element did.
+    pollster::block_on(instance.enumerate_adapters(enumerate_backends()))
         .into_iter()
-        .filter(|candidate| {
+        .filter_map(|candidate| {
             let info = candidate.get_info();
-            pick.shows(&info) && takes_over(pick.adapter.get_info().device_type, info.device_type)
-                && candidate.is_surface_supported(surface) && mode(surface, candidate).is_some()
+            let able = pick.shows(&info)
+                && takes_over(picked_type, info.device_type)
+                && candidate.is_surface_supported(surface)
+                && mode(surface, &candidate).is_some();
+            able.then(|| {
+                let rank = (
+                    !pick.on_compositor_device(&info),
+                    crate::gpu::fallback::backend_rank(info.backend),
+                    crate::gpu::pick::power_rank(info.device_type),
+                );
+                (rank, candidate)
+            })
         })
-        .collect();
-    able.sort_by_key(|candidate| {
-        let info = candidate.get_info();
-        (!pick.on_compositor_device(&info), crate::gpu::pick::power_rank(info.device_type))
-    });
-    able.into_iter().next().unwrap_or_else(|| pick.adapter.clone())
+        .min_by_key(|(rank, _)| *rank)
+        .map_or_else(|| pick.adapter.clone(), |(_, candidate)| candidate)
+}
+
+/// Backends [`prefer`] enumerates when searching for a translucent-capable adapter: DX12 alone
+/// on Windows (the only backend that composites DirectComposition alpha), all backends elsewhere.
+#[cfg(not(target_arch = "wasm32"))]
+const fn enumerate_backends() -> wgpu::Backends {
+    crate::render::Gpu::default_backends()
 }
 
 /// Whether an adapter of type `candidate` may draw a translucent surface in place of `pick`'s:
@@ -84,5 +102,20 @@ mod tests {
         }
         assert!(takes_over(DiscreteGpu, IntegratedGpu));
         assert!(takes_over(Cpu, Cpu));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn prefer_enumerates_only_default_backends() {
+        let backends = super::enumerate_backends();
+        assert_eq!(backends, crate::render::Gpu::default_backends());
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(backends, wgpu::Backends::DX12);
+            assert!(!backends.contains(wgpu::Backends::VULKAN));
+            assert!(!backends.contains(wgpu::Backends::GL));
+        }
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(backends, wgpu::Backends::all());
     }
 }

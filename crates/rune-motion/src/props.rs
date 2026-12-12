@@ -85,6 +85,29 @@ impl PropClass {
             PropClass::Gesture | PropClass::Other => curve,
         }
     }
+
+    /// Like [`Self::reduce`], except a positive-duration [`Curve::Tween`] on
+    /// [`PropClass::Opacity`] or [`PropClass::Presence`] keeps its own [`Easing`] when
+    /// [`Easing::is_monotonic_unit`] is `true`, while still capping duration at `REDUCED_FADE`
+    /// (0.18 s).
+    ///
+    /// Non-monotonic, overshooting, or stepped easings (such as [`Easing::OVERSHOOT`] and
+    /// [`Easing::Steps`]), non-tween curves, and all other property classes behave identically
+    /// to [`Self::reduce`] (spatial, scale, rotation, shape, and blur still snap to
+    /// [`Curve::Instant`]).
+    pub fn reduce_preserving_easing(self, curve: Curve) -> Curve {
+        if curve.is_instant() {
+            return Curve::Instant;
+        }
+        match (self, curve) {
+            (PropClass::Opacity | PropClass::Presence, Curve::Tween { duration, easing })
+                if easing.is_monotonic_unit() =>
+            {
+                Curve::Tween { duration: duration.min(REDUCED_FADE_DURATION), easing }
+            }
+            _ => self.reduce(curve),
+        }
+    }
 }
 
 /// A typed property key: `prop::OPACITY` is a `Prop<f32>`, `prop::FRAME` a `Prop<Rect>`.
@@ -141,6 +164,13 @@ pub mod prop {
     /// long flight a few points short and snap.
     pub const TRAVEL: Prop<Vec2> = Prop::builtin(11, PropClass::Scale);
 
-    /// Number of built-in property ids (the scene caches these per node).
+    /// Separate presence progress (0 absent, 1 present) driving non-spatial transition effects
+    /// (`opacity`, including `opacity_window`, and `blur`) when
+    /// [`Scene::set_transition_opacity_motion`](crate::Scene::set_transition_opacity_motion) is
+    /// installed. Stored in a sparse side map on `Scene` rather than `Node::tracks` so nodes
+    /// without an effects curve override pay zero extra bytes.
+    pub const PRESENCE_OPACITY: Prop<f32> = Prop::builtin(12, PropClass::Presence);
+
+    /// Number of inline built-in property slots cached on every scene node (`0..BUILTIN_COUNT`).
     pub const BUILTIN_COUNT: usize = 12;
 }

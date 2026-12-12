@@ -3,6 +3,7 @@
 //!
 //!     light all | chat | flashlight | emissive | raised | godrays | bench | verify  [--out DIR] [--frames N]
 
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -90,6 +91,7 @@ impl<'a> Ui<'a> {
     }
 
     /// A rect in points. `light` configures its lighting primitive; return `None` to skip it (pure decoration).
+    #[allow(clippy::too_many_arguments)] // Demo geometry reads better flattened than boxed up.
     fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, fill: Color, border: Option<(Color, f32)>, light: impl FnOnce(Prim) -> Prim) {
         let rect = [x * sc(), y * sc(), w * sc(), h * sc()];
         self.base.push(inst(rect, r * sc(), fill, border.map(|(c, bw)| (c, bw * sc()))));
@@ -120,6 +122,7 @@ impl<'a> Ui<'a> {
         self.ts.measure(s, style, sc()).0
     }
 
+    #[allow(clippy::too_many_arguments)] // A block of copy, one call.
     fn lines(&mut self, x: f32, y: f32, lh: f32, lines: &[&str], size: f32, weight: f32, color: Color) {
         for (i, l) in lines.iter().enumerate() {
             self.text(x, y + i as f32 * lh, l, size, weight, color);
@@ -290,7 +293,7 @@ fn render_demo(ctx: &mut Ctx, demo: &mut dyn Demo, out: &Path, frames: Option<u3
 }
 
 fn median(v: &mut [f64]) -> f64 {
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
     v[v.len() / 2]
 }
 
@@ -299,6 +302,7 @@ fn bench(ctx: &mut Ctx, out: &Path) {
         eprintln!("no TIMESTAMP_QUERY on this adapter");
         return;
     }
+    ctx.light.set_timing(true);
     // 1280×800 pt at 2×: ~100 raised occluders (a dense chat + sidebar), 4 lights.
     let mut ts = TextSystem::default();
     let mut ui = Ui::new(&mut ts, oklch(0.17, 0.006, 265.0));
@@ -321,15 +325,16 @@ fn bench(ctx: &mut Ctx, out: &Path) {
         ("GI only (emitters)", 0, false, true),
         ("4 lights + GI bounce", 4, false, true),
     ];
-    let mut report = String::from("{\n");
+    let mut report = String::with_capacity(512);
+    report.push_str("{\n");
     for (ci, (label, nl, shafts, gi)) in cfgs.iter().enumerate() {
-        let mut runs: Vec<[f64; 6]> = Vec::new();
+        let mut runs: Vec<[f64; 6]> = Vec::with_capacity(90);
         for f in 0..90 {
             let t = f as f32 / 60.0;
             let lights: Vec<Light> = (0..*nl)
                 .map(|k| {
-                    let a = t * 0.8 + k as f32 * 1.7;
-                    let l = Light::point((640.0 + 420.0 * a.cos()) * sc(), (400.0 + 260.0 * a.sin()) * sc(), 60.0 * sc())
+                    let (sin, cos) = (t * 0.8 + k as f32 * 1.7).sin_cos();
+                    let l = Light::point((640.0 + 420.0 * cos) * sc(), (400.0 + 260.0 * sin) * sc(), 60.0 * sc())
                         .intensity(1.5)
                         .radius(10.0 * sc())
                         .range(1200.0 * sc());
@@ -349,10 +354,10 @@ fn bench(ctx: &mut Ctx, out: &Path) {
                 ..Default::default()
             };
             ctx.light_frame(&p, &lights, s, false);
-            if let Some(tm) = ctx.light.read_timings(&ctx.device) {
-                if f >= 30 {
-                    runs.push([tm.field, tm.shadows, tm.gi, tm.raster, tm.total, 0.0]);
-                }
+            if let Some(tm) = ctx.light.read_timings(&ctx.device)
+                && f >= 30
+            {
+                runs.push([tm.field, tm.shadows, tm.gi, tm.raster, tm.total, 0.0]);
             }
         }
         // Wall clock of 120 back-to-back frames with no readback: GPU-bound, an upper bound on the whole lighting pass
@@ -385,12 +390,14 @@ fn bench(ctx: &mut Ctx, out: &Path) {
         let col = |i: usize| median(&mut runs.iter().map(|r| r[i]).collect::<Vec<_>>());
         let (fi, sh, gi_t) = (col(0), col(1), col(2));
         println!("{label:>24}: field {fi:.3}  shadows {sh:.3}  gi {gi_t:.3} ms (timestamps)   whole lighting frame {wall:.3} ms (wall, GPU-bound)  ({} prims)", prims.len());
-        report += &format!(
-            "  \"{label}\": {{\"field\": {fi:.4}, \"shadows\": {sh:.4}, \"gi\": {gi_t:.4}, \"frame_wall\": {wall:.4}}}{}\n",
+        writeln!(
+            report,
+            "  \"{label}\": {{\"field\": {fi:.4}, \"shadows\": {sh:.4}, \"gi\": {gi_t:.4}, \"frame_wall\": {wall:.4}}}{}",
             if ci + 1 < cfgs.len() { "," } else { "" }
-        );
+        )
+        .ok();
     }
-    report += "}\n";
+    report.push_str("}\n");
     std::fs::write(out.join("bench.json"), report).unwrap();
 }
 

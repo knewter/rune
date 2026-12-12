@@ -392,3 +392,233 @@ fn reads_text_scale_however_deeply_the_portal_wraps_it() {
     assert_eq!(dbus::f64_value(&Value::Value(Box::new(Value::Value(Box::new(Value::I32(2)))))), Some(2.0));
     assert_eq!(dbus::f64_value(&Value::Str("1.5".into())), None);
 }
+
+#[test]
+fn portal_clock_format_and_fallback_precedence() {
+    use crate::HourCycle;
+
+    let slot = AtomicU8::new(CLOCK_UNKNOWN);
+    assert_eq!(stored_clock_format(slot.load(Ordering::Relaxed)), None);
+    assert!(!has_portal_clock_format(slot.load(Ordering::Relaxed)));
+
+    // Off-thread fallback applies before the portal answers.
+    assert!(record_fallback_clock_format(&slot, HourCycle::H12));
+    assert!(!has_portal_clock_format(slot.load(Ordering::Relaxed)));
+    assert_eq!(stored_clock_format(slot.load(Ordering::Relaxed)), Some(HourCycle::H12));
+    assert!(!record_fallback_clock_format(&slot, HourCycle::H12));
+
+    // Portal matching fallback marks authority without a redundant redraw.
+    assert!(!record_clock_format(&slot, "12h"));
+    assert!(has_portal_clock_format(slot.load(Ordering::Relaxed)));
+
+    // Subsequent fallback writes cannot override the portal.
+    assert!(!record_fallback_clock_format(&slot, HourCycle::H24));
+    assert_eq!(stored_clock_format(slot.load(Ordering::Relaxed)), Some(HourCycle::H12));
+
+    // Live SettingChanged flips to 24h and ignores invalid values.
+    assert!(record_clock_format(&slot, "24h"));
+    assert_eq!(stored_clock_format(slot.load(Ordering::Relaxed)), Some(HourCycle::H24));
+    assert!(!record_clock_format(&slot, "24h"));
+    assert!(!record_clock_format(&slot, "invalid"));
+    assert_eq!(stored_clock_format(slot.load(Ordering::Relaxed)), Some(HourCycle::H24));
+}
+
+#[test]
+fn portal_cursor_blink_and_fallback_precedence() {
+    use crate::platform::caret_blink::{CaretBlinkTiming, PortalCaretBlink};
+    let slot = PortalCaretBlink::new();
+
+    assert_eq!(slot.resolved(), None);
+    assert!(!slot.has_portal_on() && !slot.has_portal_time());
+
+    // Fallback sets 1200 ms cycle -> 0.6 s on / 0.6 s off.
+    assert!(slot.record_fallback_time(1200));
+    assert_eq!(slot.resolved(), Some(Some(CaretBlinkTiming { on: 0.6, off: 0.6 })));
+
+    // Portal disables cursor-blink -> solid (None) and blocks fallback overrides.
+    assert!(slot.record_portal_on(false));
+    assert!(slot.has_portal_on());
+    assert_eq!(slot.resolved(), Some(None));
+    assert!(!slot.record_fallback_on(true));
+    assert_eq!(slot.resolved(), Some(None));
+
+    // Portal re-enables cursor-blink and updates cycle to 1060 ms -> 0.53 s on / 0.53 s off.
+    assert!(slot.record_portal_on(true));
+    assert!(slot.record_portal_time(1060));
+    assert!(slot.has_portal_time());
+    assert_eq!(slot.resolved(), Some(Some(CaretBlinkTiming { on: 0.53, off: 0.53 })));
+    assert!(!slot.record_fallback_time(800));
+    assert_eq!(slot.resolved(), Some(Some(CaretBlinkTiming { on: 0.53, off: 0.53 })));
+}
+
+#[test]
+fn leave_preferences_to_app_skips_portal_start_until_desktop_setting() {
+    use std::sync::atomic::AtomicUsize;
+
+    let watch = OnceLock::new();
+    let starts = AtomicUsize::new(0);
+    let bump = || { starts.fetch_add(1, Ordering::SeqCst); };
+
+    {
+        let _leave = crate::platform::preferences::test_overrides::set_left_to_app(true);
+        // Event loop begin() and preference first_answer() must not start the portal worker.
+        assert!(!start_worker_once(&watch, false, bump));
+        assert!(!start_worker_once(&watch, false, bump));
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+        assert!(watch.get().is_none());
+
+        // An explicit rune::desktop_setting call starts the worker lazily once.
+        assert!(start_worker_once(&watch, true, bump));
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert!(watch.get().is_some());
+        assert!(!start_worker_once(&watch, true, bump));
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+    }
+
+    // Without leave_preferences_to_app(), normal preference startup starts the worker immediately.
+    let normal_watch = OnceLock::new();
+    let normal_starts = AtomicUsize::new(0);
+    assert!(start_worker_once(&normal_watch, false, || { normal_starts.fetch_add(1, Ordering::SeqCst); }));
+    assert_eq!(normal_starts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn portal_rune_keys_are_disabled_when_preferences_left_to_app() {
+    let keys = [
+        (APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY, PortalKey::ColorScheme),
+        (APPEARANCE_NAMESPACE, ACCENT_COLOR_KEY, PortalKey::AccentColor),
+        (APPEARANCE_NAMESPACE, CONTRAST_KEY, PortalKey::Contrast),
+        (APPEARANCE_NAMESPACE, REDUCED_MOTION_KEY, PortalKey::ReducedMotion),
+        (APPEARANCE_NAMESPACE, REDUCED_TRANSPARENCY_KEY, PortalKey::ReducedTransparency),
+        (APPEARANCE_NAMESPACE, BUTTON_PLACEMENT_KEY, PortalKey::ButtonPlacement),
+        (GNOME_INTERFACE_NAMESPACE, ENABLE_ANIMATIONS_KEY, PortalKey::EnableAnimations),
+        (GNOME_INTERFACE_NAMESPACE, TEXT_SCALING_FACTOR_KEY, PortalKey::TextScalingFactor),
+        (GNOME_INTERFACE_NAMESPACE, CLOCK_FORMAT_KEY, PortalKey::ClockFormat),
+        (GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_KEY, PortalKey::CursorBlink),
+        (GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_TIME_KEY, PortalKey::CursorBlinkTime),
+        (GNOME_INTERFACE_NAMESPACE, OVERLAY_SCROLLING_KEY, PortalKey::OverlayScrolling),
+        (MOUSE_NAMESPACE, DOUBLE_CLICK_KEY, PortalKey::DoubleClick),
+        (WM_NAMESPACE, BUTTON_LAYOUT_KEY, PortalKey::ButtonLayout),
+    ];
+
+    for (namespace, key, expected) in keys {
+        assert_eq!(rune_key(namespace, key, false), Some(expected));
+        assert_eq!(rune_key(namespace, key, true), None);
+    }
+    assert_eq!(rune_key(GNOME_INTERFACE_NAMESPACE, "font-name", false), None);
+    assert_eq!(rune_key(GNOME_INTERFACE_NAMESPACE, "font-name", true), None);
+}
+
+#[test]
+fn portal_reduced_transparency_follows_spec_and_overrides_fallback() {
+    let slot = AtomicU8::new(0);
+    assert!(!has_portal_reduced_transparency(slot.load(Ordering::Relaxed)));
+    assert!(!resolved_reduced_transparency(slot.load(Ordering::Relaxed)));
+
+    // Fallback applies while portal has not answered.
+    assert!(record_fallback_reduced_transparency(&slot, true));
+    assert!(!has_portal_reduced_transparency(slot.load(Ordering::Relaxed)));
+    assert!(resolved_reduced_transparency(slot.load(Ordering::Relaxed)));
+    assert!(!record_fallback_reduced_transparency(&slot, true));
+
+    // Portal 0 (no preference) overrides fallback and becomes authoritative.
+    assert!(record_reduced_transparency(&slot, 0));
+    assert!(has_portal_reduced_transparency(slot.load(Ordering::Relaxed)));
+    assert!(!resolved_reduced_transparency(slot.load(Ordering::Relaxed)));
+
+    // Late fallback cannot overwrite an authoritative portal answer.
+    assert!(!record_fallback_reduced_transparency(&slot, true));
+    assert!(!resolved_reduced_transparency(slot.load(Ordering::Relaxed)));
+
+    // Portal 1 enables reduced transparency; repeat is a no-op; unknown disables.
+    assert!(record_reduced_transparency(&slot, 1));
+    assert!(resolved_reduced_transparency(slot.load(Ordering::Relaxed)));
+    assert!(!record_reduced_transparency(&slot, 1));
+    assert!(record_reduced_transparency(&slot, 7));
+    assert!(!resolved_reduced_transparency(slot.load(Ordering::Relaxed)));
+}
+
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+#[test]
+fn parse_portal_accent_unwraps_variants_and_rejects_invalid_structures() {
+    use zbus::zvariant::{StructureBuilder, Value};
+    use crate::platform::accent::parse_portal_accent;
+
+    let make_rgb = |r: f64, g: f64, b: f64| -> Value<'static> {
+        let s = StructureBuilder::new()
+            .append_field(Value::F64(r))
+            .append_field(Value::F64(g))
+            .append_field(Value::F64(b))
+            .build()
+            .unwrap();
+        Value::Structure(s)
+    };
+
+    let direct = make_rgb(0.0, 0.5, 1.0);
+    let expected = parse_portal_accent(&direct).expect("valid (ddd)");
+    let once = Value::Value(Box::new(direct));
+    assert_eq!(parse_portal_accent(&once), Some(expected));
+    let twice = Value::Value(Box::new(once));
+    assert_eq!(parse_portal_accent(&twice), Some(expected));
+
+    // Out-of-range and non-finite components rejected.
+    assert_eq!(parse_portal_accent(&make_rgb(-0.1, 0.5, 0.5)), None);
+    assert_eq!(parse_portal_accent(&make_rgb(0.5, 1.1, 0.5)), None);
+    assert_eq!(parse_portal_accent(&make_rgb(0.5, 0.5, f64::NAN)), None);
+    assert_eq!(parse_portal_accent(&make_rgb(f64::INFINITY, 0.0, 0.0)), None);
+    assert_eq!(parse_portal_accent(&make_rgb(0.0, f64::NEG_INFINITY, 0.0)), None);
+
+    // Wrong D-Bus type, arity, or element type rejected.
+    assert_eq!(parse_portal_accent(&Value::U32(1)), None);
+    let two = Value::Structure(
+        StructureBuilder::new()
+            .append_field(Value::F64(0.2))
+            .append_field(Value::F64(0.4))
+            .build()
+            .unwrap(),
+    );
+    assert_eq!(parse_portal_accent(&two), None);
+    let four = Value::Structure(
+        StructureBuilder::new()
+            .append_field(Value::F64(0.2))
+            .append_field(Value::F64(0.4))
+            .append_field(Value::F64(0.6))
+            .append_field(Value::F64(1.0))
+            .build()
+            .unwrap(),
+    );
+    assert_eq!(parse_portal_accent(&four), None);
+    let ints = Value::Structure(
+        StructureBuilder::new()
+            .append_field(Value::I32(0))
+            .append_field(Value::I32(1))
+            .append_field(Value::I32(1))
+            .build()
+            .unwrap(),
+    );
+    assert_eq!(parse_portal_accent(&ints), None);
+}
+
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+#[test]
+fn portal_overlay_scrolling_unwraps_bool_variants_and_ignores_invalid_types() {
+    use zbus::zvariant::Value;
+    use crate::platform::scroll_bars::{PortalOverlayScrolling, ScrollBars};
+
+    let slot = PortalOverlayScrolling::new();
+    let direct_false = Value::Bool(false);
+    let read_one_true = Value::Value(Box::new(Value::Bool(true)));
+    let read_v1_false = Value::Value(Box::new(Value::Value(Box::new(Value::Bool(false)))));
+
+    assert_eq!(dbus::bool_value(&direct_false).map(|v| slot.record_portal(v)), Some(true));
+    assert_eq!(slot.bars(), ScrollBars::Always);
+
+    assert_eq!(dbus::bool_value(&read_one_true).map(|v| slot.record_portal(v)), Some(true));
+    assert_eq!(slot.bars(), ScrollBars::WhenScrolling);
+
+    assert_eq!(dbus::bool_value(&read_v1_false).map(|v| slot.record_portal(v)), Some(true));
+    assert_eq!(slot.bars(), ScrollBars::Always);
+
+    assert_eq!(dbus::bool_value(&Value::U32(0)), None);
+    assert_eq!(dbus::bool_value(&Value::from("false")), None);
+}

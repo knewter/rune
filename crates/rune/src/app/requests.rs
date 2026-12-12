@@ -1,7 +1,10 @@
 use super::*;
 use std::num::NonZeroU64;
-use std::sync::Mutex;
+use std::sync::{Mutex, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+mod shared;
+pub(crate) use shared::Shared;
 
 /// Compare a Tx call on the UI thread with a handle request published under the queue lock.
 /// The counter carries no request data; only its modification order is shared.
@@ -38,7 +41,6 @@ pub(crate) struct WindowRequests {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub dock: Option<bool>,
     /// `AppHandle::set_color_scheme`: app-wide light/dark appearance override; last-wins.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub color_scheme: Option<crate::ColorScheme>,
     /// `AppHandle::focus` or `AppHandle::minimize`; last-wins (`cancel_minimize`).
     pub activation: Option<Activation>,
@@ -76,6 +78,13 @@ impl WindowRequests {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn only_updates(&self) -> bool {
         !self.woken && !self.urgent && !self.asks_window()
+    }
+
+    /// An inbox wake with no native window work that must run through an ordinary frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn poll_only(&self) -> bool {
+        !self.urgent && !self.asks_window() && self.dock.is_none()
+            && self.color_scheme.is_none() && self.quit.is_none()
     }
 }
 
@@ -122,34 +131,103 @@ pub(crate) struct SharedCore {
     pub(super) wake: Mutex<Option<crate::runtime::Waker>>,
     /// Published by the window host for `AppHandle::is_visible` / `window_error`.
     pub(crate) visible: AtomicBool,
+    /// Weak link to the hosted native window state for `AppHandle::is_minimized`.
+    native_window: Mutex<Option<Weak<crate::window::handle::NativeWindow>>>,
     /// `AppHandle::quit` was called, or the web app is ending.
     pub(crate) quitting: AtomicBool,
+    /// The owning host permanently finished or was rejected before starting; further work drops.
+    closed: AtomicBool,
     pub(crate) window_error: Mutex<Option<String>>,
     /// Shared terminal GPU-loss latch synced from `App::gpu_loss_policy` so any `AppHandle`
     /// cloned before or after `.gpu_loss_policy(...)` sees the app's latch.
     #[cfg(not(target_arch = "wasm32"))]
     gpu_loss_latch: Mutex<Option<Arc<crate::render::loss_latch::GpuLossLatch>>>,
-    /// Overlays queued dynamically through `AppHandle::overlay`.
     #[cfg(not(target_arch = "wasm32"))]
     overlays: Mutex<OverlayQueue>,
+    #[cfg(target_arch = "wasm32")]
+    web_overlays: Mutex<Vec<crate::platform::web_math::in_canvas::WebOverlayBuilder>>,
+    /// Secondary-instance launch payloads queued for `App::on_open_args`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    open_args: Mutex<Vec<crate::LaunchArgs>>,
+    /// CoreSpotlight item identifiers queued for `App::on_spotlight_open`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    spotlight_opens: Mutex<Vec<String>>,
+    /// macOS `NSServices` invocations queued for `App::on_service`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    services: Mutex<Vec<super::service::ServiceRequest>>,
+    /// Incoming shared content queued for `App::on_share`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    shares: Mutex<Vec<crate::SharedContent>>,
 }
 
 impl SharedCore {
+    #[inline]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Whether this app is currently connected to a live host and has not closed.
+    #[inline]
+    pub(crate) fn is_running(&self) -> bool {
+        !self.is_closed() && crate::sync::lock_unpoisoned(&self.wake).is_some()
+    }
+
+    /// Closes this core's queues and waker once its host finishes, dropping pending and later
+    /// requests without clearing `window_error`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn close_host(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.visible.store(false, Ordering::Release);
+        let dropped_native = crate::sync::lock_unpoisoned(&self.native_window).take();
+        let dropped_wake = crate::sync::lock_unpoisoned(&self.wake).take();
+        let dropped_requests = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.requests));
+        let dropped_args = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.open_args));
+        let dropped_spotlight = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.spotlight_opens));
+        let dropped_services = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.services));
+        let dropped_shares = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.shares));
+        #[cfg(not(target_arch = "wasm32"))]
+        self.close_overlays();
+        #[cfg(target_arch = "wasm32")]
+        drop(std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_overlays)));
+        drop((dropped_native, dropped_wake, dropped_requests, dropped_args, dropped_spotlight, dropped_services, dropped_shares));
+    }
+
     /// Installs the event loop's wake-up and wakes it once for requests made before it existed.
     pub fn connect(&self, wake: crate::runtime::Waker) {
-        *self.wake.lock().unwrap() = Some(wake);
+        if self.is_closed() {
+            return;
+        }
+        {
+            let mut slot = crate::sync::lock_unpoisoned(&self.wake);
+            if self.is_closed() {
+                return;
+            }
+            *slot = Some(wake);
+        }
         self.wake();
     }
 
     pub fn wake(&self) {
-        let wake = self.wake.lock().unwrap().clone();
+        if self.is_closed() {
+            return;
+        }
+        let wake = crate::sync::lock_unpoisoned(&self.wake).clone();
         if let Some(wake) = wake {
             wake();
         }
     }
 
     fn request(&self, f: impl FnOnce(&mut WindowRequests)) {
-        f(&mut self.requests.lock().unwrap());
+        if self.is_closed() {
+            return;
+        }
+        {
+            let mut q = crate::sync::lock_unpoisoned(&self.requests);
+            if self.is_closed() {
+                return;
+            }
+            f(&mut q);
+        }
         self.wake();
     }
 
@@ -203,11 +281,13 @@ impl SharedCore {
     }
 
     pub(crate) fn quit(&self) {
+        if self.is_closed() { return; }
         self.quitting.store(true, Ordering::Release);
         self.request(|q| q.quit = q.quit.max(Some(crate::quit::After::Exit)));
     }
 
     pub(crate) fn relaunch(&self) {
+        if self.is_closed() { return; }
         self.quitting.store(true, Ordering::Release);
         self.request(|q| q.quit = Some(crate::quit::After::Relaunch));
     }
@@ -225,12 +305,49 @@ impl SharedCore {
         self.requests.lock().unwrap().color_scheme.take()
     }
 
+    /// Consumes a pre-queued `WindowRequest::Open(Some(token))` from `AppHandle::activate` so
+    /// `Host::resume` can pass it into initial `create_window` (`with_activation_token`) without
+    /// running a redundant post-map `Host::open` in `drain()`. Leaves `Open(None)`, `Show`,
+    /// `Hide`, `Close`, and all other queued requests untouched.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn take_activation_token(&self) -> Option<String> {
+        let mut requests = self.requests.lock().unwrap();
+        if matches!(requests.window, Some(WindowRequest::Open(Some(_))))
+            && let Some(WindowRequest::Open(Some(token))) = requests.window.take()
+        {
+            return Some(token);
+        }
+        None
+    }
+
     pub(crate) fn is_visible(&self) -> bool {
         self.visible.load(Ordering::Acquire)
     }
 
     pub(crate) fn set_visible(&self, visible: bool) {
         self.visible.store(visible, Ordering::Release);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn set_native_window(&self, native: Option<Weak<crate::window::handle::NativeWindow>>) {
+        *crate::sync::lock_unpoisoned(&self.native_window) = native;
+    }
+
+    pub(crate) fn is_minimized(&self) -> Option<bool> {
+        if self.is_closed() {
+            return None;
+        }
+        let native = crate::sync::lock_unpoisoned(&self.native_window)
+            .as_ref()
+            .and_then(Weak::upgrade)?;
+        native.query_minimized()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_window_mutex(
+        &self,
+    ) -> &Mutex<Option<Weak<crate::window::handle::NativeWindow>>> {
+        &self.native_window
     }
 
     pub(crate) fn window_error(&self) -> Option<String> {
@@ -246,12 +363,20 @@ impl SharedCore {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[allow(dead_code, reason = "read back by the desktop warm path and the GPU-loss tests, neither on every platform")]
     pub(crate) fn gpu_loss_latch(&self) -> Option<Arc<crate::render::loss_latch::GpuLossLatch>> {
         self.gpu_loss_latch.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub(crate) fn set_window_error(&self, error: Option<String>) {
         *self.window_error.lock().unwrap() = error;
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn try_set_window_error(&self, error: Option<String>) {
+        if let Ok(mut slot) = self.window_error.try_lock() {
+            *slot = error;
+        }
     }
 
     pub(crate) fn take_window(&self) -> WindowRequests {
@@ -277,12 +402,15 @@ impl SharedCore {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn push_overlay(&self, builder: crate::overlay::OverlayBuilder) -> bool {
-        let rejected = match &mut *self.overlays.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
-            OverlayQueue::Open(pending) => {
-                pending.push(builder);
-                None
+        let rejected = {
+            let mut overlays = crate::sync::lock_unpoisoned(&self.overlays);
+            match &mut *overlays {
+                OverlayQueue::Open(pending) => {
+                    pending.push(builder);
+                    None
+                }
+                OverlayQueue::Closed => Some(builder),
             }
-            OverlayQueue::Closed => Some(builder),
         };
         if let Some(builder) = rejected {
             drop(builder);
@@ -295,7 +423,8 @@ impl SharedCore {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn has_overlays(&self) -> bool {
-        match &*self.overlays.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        let overlays = crate::sync::lock_unpoisoned(&self.overlays);
+        match &*overlays {
             OverlayQueue::Open(pending) => !pending.is_empty(),
             OverlayQueue::Closed => false,
         }
@@ -303,95 +432,106 @@ impl SharedCore {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn take_overlays(&self) -> Vec<crate::overlay::OverlayBuilder> {
-        match &mut *self.overlays.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        let mut overlays = crate::sync::lock_unpoisoned(&self.overlays);
+        match &mut *overlays {
             OverlayQueue::Open(pending) => std::mem::take(pending),
             OverlayQueue::Closed => Vec::new(),
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn take_web_overlays(&self) -> Vec<crate::platform::web_math::in_canvas::WebOverlayBuilder> { std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_overlays)) }
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn close_overlays(&self) {
         let dropped = std::mem::replace(
-            &mut *self.overlays.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            &mut *crate::sync::lock_unpoisoned(&self.overlays),
             OverlayQueue::Closed,
         );
         drop(dropped);
     }
-}
 
-pub(crate) struct Shared<S> {
-    pub(crate) core: Arc<SharedCore>,
-    pub(crate) menus: crate::native_menu::Hub<S>,
-    pub(crate) shortcuts: crate::shortcuts::Hub<S>,
-    updates: Mutex<Vec<Update<S>>>,
-}
-
-impl<S> Default for Shared<S> {
-    fn default() -> Self {
-        Shared {
-            core: Arc::default(),
-            menus: crate::native_menu::Hub::default(),
-            shortcuts: crate::shortcuts::Hub::default(),
-            updates: Mutex::default(),
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn push_open_args(&self, launch: crate::LaunchArgs) {
+        if self.is_closed() { return; }
+        {
+            let mut queue = crate::sync::lock_unpoisoned(&self.open_args);
+            if self.is_closed() { return; }
+            queue.push(launch);
         }
-    }
-}
-
-impl<S> std::ops::Deref for Shared<S> {
-    type Target = SharedCore;
-    fn deref(&self) -> &SharedCore { &self.core }
-}
-
-impl<S> Shared<S> {
-    #[cfg(test)]
-    pub fn take(&self) -> Requests<S> {
-        let updates = self.take_updates();
-        let window_requests = self.core.take_window();
-        Requests { window_requests, updates }
+        self.wake();
     }
 
-    /// The queued updates alone; the other requests stay.
-    pub(crate) fn take_updates(&self) -> Vec<Update<S>> {
-        std::mem::take(&mut self.updates.lock().unwrap())
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn take_open_args(&self) -> Vec<crate::LaunchArgs> {
+        std::mem::take(&mut *self.open_args.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
-    /// Runs the queued updates with `run`, then takes the other requests, so a window an update
-    /// opens (or shows, focuses, places, quits) applies in this turn. Updates the updates queue
-    /// wait for the next turn, which their wake brings.
-    pub(crate) fn drain(&self, mut run: impl FnMut(Update<S>)) -> WindowRequests {
-        for f in self.take_updates() { run(f); }
-        self.core.take_window()
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn has_open_args(&self) -> bool {
+        !self.open_args.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
     }
 
-    /// Drain a native window's updates, running `after` (menu callbacks) after each update.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn drain_window(&self, rt: &mut crate::runtime::Runtime<S>, mut after: impl FnMut(bool)) -> WindowRequests
-    where S: 'static {
-        // Only these updates’ minimizes, and only those that survive their pick callbacks, are
-        // ordered here; a minimize a handler or nested callback latched is already in the machine.
-        let mut minimize = None;
-        for f in self.take_updates() {
-            let (changed, ordered) = rt.update_if_ordered(f);
-            minimize = minimize.max(ordered);
-            after(changed);
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn push_spotlight_open(&self, id: String) {
+        if self.is_closed() { return; }
+        {
+            let mut queue = crate::sync::lock_unpoisoned(&self.spotlight_opens);
+            if self.is_closed() { return; }
+            queue.push(id);
         }
-        self.core.finish_drain_window(rt.core_mut(), minimize)
+        self.wake();
     }
 
-    /// Queues `f` for the next `take`, as `AppHandle::update_if` does, without waking the loop.
-    pub(crate) fn queue_update(&self, f: Update<S>) {
-        self.updates.lock().unwrap().push(f);
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn take_spotlight_opens(&self) -> Vec<String> {
+        std::mem::take(&mut *self.spotlight_opens.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
-    /// Queues `f` and wakes the event loop.
-    pub(crate) fn push_update(&self, f: Update<S>) {
-        self.queue_update(f);
-        self.core.wake();
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn has_spotlight_opens(&self) -> bool {
+        !self.spotlight_opens.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
     }
 
-    /// Whether any typed updates wait for `take_updates`.
-    pub(crate) fn has_updates(&self) -> bool {
-        !self.updates.lock().unwrap().is_empty()
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn push_service(&self, req: super::service::ServiceRequest) {
+        if self.is_closed() { return; }
+        {
+            let mut queue = crate::sync::lock_unpoisoned(&self.services);
+            if self.is_closed() { return; }
+            queue.push(req);
+        }
+        self.wake();
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn take_services(&self) -> Vec<super::service::ServiceRequest> {
+        std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.services))
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn has_services(&self) -> bool {
+        !crate::sync::lock_unpoisoned(&self.services).is_empty()
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn push_share(&self, content: crate::SharedContent) {
+        if self.is_closed() { return; }
+        {
+            let mut queue = crate::sync::lock_unpoisoned(&self.shares);
+            if self.is_closed() { return; }
+            queue.push(content);
+        }
+        self.wake();
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn take_shares(&self) -> Vec<crate::SharedContent> {
+        std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.shares))
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn has_shares(&self) -> bool {
+        !crate::sync::lock_unpoisoned(&self.shares).is_empty()
     }
 }
 
@@ -428,12 +568,12 @@ impl<S: 'static> AppHandle<S> {
     /// [`App::run`]) and returns the overlay's configuration and initial state. Requests queued on
     /// the returned handle before `build` runs (such as `show`, `update`, or `close`) apply as
     /// soon as the overlay connects. Inherits this app's fonts, font families, font smoothing
-    /// (unless overridden on [`ConfiguredOverlay`](crate::ConfiguredOverlay)), emoji family,
-    /// prewarmed effects, and GPU-loss policy. Headless runs and web (`wasm32`) return a
-    /// disconnected handle.
-    pub fn overlay<T: 'static, C: Into<crate::ConfiguredOverlay<T>>>(
+    /// (unless overridden on [`OverlaySpec`](crate::OverlaySpec)), emoji family,
+    /// prewarmed effects, and GPU-loss policy. Headless runs host queued overlays on the next
+    /// frame turn; web (`wasm32`) returns a disconnected handle.
+    pub fn overlay<T: 'static>(
         &self,
-        build: impl FnOnce() -> (C, T) + Send + 'static,
+        build: impl FnOnce() -> (crate::OverlaySpec<T>, T) + Send + 'static,
     ) -> crate::overlay::OverlayHandle<T> {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -446,9 +586,38 @@ impl<S: 'static> AppHandle<S> {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = build;
-            crate::overlay::OverlayHandle::disconnected()
+            if self.shared.core.is_closed() { return crate::overlay::OverlayHandle::disconnected(); }
+            let (builder, handle) = crate::platform::web_math::in_canvas::overlay::make_pending_web_overlay(build);
+            crate::sync::lock_unpoisoned(&self.shared.core.web_overlays).push(builder);
+            self.shared.core.wake();
+            handle
         }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) trait DrainRuntime<S: 'static> {
+    fn update_if_ordered_drain(&mut self, f: impl FnOnce(&mut S, &mut Tx) -> bool) -> (bool, Option<NonZeroU64>);
+    fn core_mut_drain(&mut self) -> &mut crate::runtime::RuntimeCore;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<S: 'static> DrainRuntime<S> for crate::runtime::Runtime<S> {
+    fn update_if_ordered_drain(&mut self, f: impl FnOnce(&mut S, &mut Tx) -> bool) -> (bool, Option<NonZeroU64>) {
+        self.update_if_ordered(f)
+    }
+    fn core_mut_drain(&mut self) -> &mut crate::runtime::RuntimeCore {
+        self.core_mut()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<S: 'static> DrainRuntime<S> for crate::runtime::HostRuntime<S> {
+    fn update_if_ordered_drain(&mut self, f: impl FnOnce(&mut S, &mut Tx) -> bool) -> (bool, Option<NonZeroU64>) {
+        self.update_if_ordered(f)
+    }
+    fn core_mut_drain(&mut self) -> &mut crate::runtime::RuntimeCore {
+        self.core_mut()
     }
 }
 

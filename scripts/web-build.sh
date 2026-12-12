@@ -1,26 +1,74 @@
 #!/usr/bin/env bash
 # Run from the app's Cargo workspace. Produces a static, HTTPS-hostable folder.
 set -euo pipefail
-usage="usage: web-build.sh PACKAGE [--example NAME] [--out DIR] [--opt] [--dev] [--watch] [--no-html] [--names]"
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+usage="usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--size] [--size-report|--report] [--report-json] [--dev] [--watch] [--no-html] [--names] [--dual-gpu] [--webgl-feature FEATURE]"
+print_help() {
+    cat <<EOF
+$usage
+
+Options:
+  --example NAME         Build Cargo example NAME instead of the default cdylib/bin target
+  --features LIST        Pass --features LIST to cargo build
+  --no-default-features  Pass --no-default-features to cargo build
+  --out DIR              Output directory (default: target/web)
+  --opt                  Run wasm-opt -Oz (requires binaryen's wasm-opt on PATH)
+  --size                 Size-optimized release preset: opt-level=z, fat LTO,
+                         codegen-units=1, panic=abort, plus wasm-opt -Oz when available
+  --size-report, --report
+                         Print per-section and per-crate wasm byte breakdown (raw, gzip,
+                         and brotli), using twiggy when installed or the built-in parser
+  --report-json          Emit the size report as JSON (implies --size-report)
+  --dev                  Fast unoptimized debug build (skips --opt and --size)
+  --watch                Rebuild on workspace file changes and reload the page
+  --no-html              Do not generate or update index.html
+  --names                Keep the wasm function-name section in release builds
+  --dual-gpu, --split-webgl
+                         Build slim WebGPU (app) and WebGL2 fallback (app-webgl) variants
+                         with runtime loader.js selection
+  --webgl-feature FEATURE
+                         Cargo feature for the WebGL2 variant (default: crate webgl or rune/webgl)
+  -h, --help             Show this help message
+EOF
+}
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then
+    print_help
+    exit 0
+fi
 package=${1:?$usage}
 shift
 example=
 out=target/web
 opt=false
+size=false
+size_report=false
+report_format=text
 dev=false
 watch=false
 html=true
 names=false
+dual_gpu=false
+webgl_feature=
+# Cargo feature flags for the app's build, as cargo takes them: an app turns off for the web what
+# a browser can't do.
+features=()
 while (($#)); do
     case "$1" in
         --example) example=${2:?--example needs a name}; shift 2 ;;
+        --features) features+=(--features "${2:?--features needs a list}"); shift 2 ;;
+        --no-default-features) features+=(--no-default-features); shift ;;
         --out) out=${2:?--out needs a directory}; shift 2 ;;
         --opt) opt=true; shift ;;
+        --size) size=true; shift ;;
+        --size-report|--report|--size-report=text|--report=text) size_report=true; shift ;;
+        --size-report=json|--report=json|--report-json) size_report=true; report_format=json; shift ;;
         --dev) dev=true; shift ;;
         --watch) watch=true; shift ;;
         --no-html) html=false; shift ;;
         --names) names=true; shift ;;
-        -h|--help) echo "$usage"; exit 0 ;;
+        --dual-gpu|--split-webgl) dual_gpu=true; shift ;;
+        --webgl-feature) webgl_feature=${2:?--webgl-feature needs a feature name}; shift 2 ;;
+        -h|--help) print_help; exit 0 ;;
         *) echo "unknown option: $1" >&2; echo "$usage" >&2; exit 2 ;;
     esac
 done
@@ -31,19 +79,6 @@ cargo=${CARGO:-$(rustup which cargo 2>/dev/null || command -v cargo)}
 # rustc it runs too: build scripts compile outside the repo, where rust-toolchain.toml can't reach.
 if [[ -z ${RUSTUP_TOOLCHAIN:-} ]] && toolchain=$(rustup show active-toolchain 2>/dev/null); then
     export RUSTUP_TOOLCHAIN=${toolchain%% *}
-fi
-# C and C++ dependencies (rune-luau's Luau) build for the web with WASI SDK's clang against WASI
-# libc, using WebAssembly exception handling. Set WASI_SDK_PATH to an unpacked WASI SDK 33 or
-# newer; rune-luau's build script links the SDK's libc and C++ runtime from it.
-if [[ -n ${WASI_SDK_PATH:-} ]]; then
-    exe=
-    [[ -f $WASI_SDK_PATH/bin/clang.exe ]] && exe=.exe
-    export CC_wasm32_unknown_unknown="$WASI_SDK_PATH/bin/clang$exe" \
-        CXX_wasm32_unknown_unknown="$WASI_SDK_PATH/bin/clang++$exe" \
-        AR_wasm32_unknown_unknown="$WASI_SDK_PATH/bin/llvm-ar$exe" \
-        CXXSTDLIB_wasm32_unknown_unknown=c++ \
-        CFLAGS_wasm32_unknown_unknown=--target=wasm32-wasip1 \
-        LUAU_CXXFLAGS="--target=wasm32-wasip1 -fexceptions -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false"
 fi
 meta=$("$cargo" metadata --format-version 1 --no-deps)
 selection=$(python3 -c '
@@ -81,13 +116,29 @@ while todo:
 print("\n".join(sorted(seen - {sys.argv[1]})))
 ' "$package" <<< "$meta")
     opt=false
+    if $size; then
+        echo "note: --size ignored with --dev" >&2
+        size=false
+    fi
 else
     profile=release
     build=(--release)
-    # Defaults for size; set any of these to override, e.g. CARGO_PROFILE_RELEASE_LTO=fat for a smaller, slower build.
-    export CARGO_PROFILE_RELEASE_OPT_LEVEL=${CARGO_PROFILE_RELEASE_OPT_LEVEL:-s} \
-        CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO:-thin} CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
-        CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=debuginfo
+    if $size; then
+        # Size-optimized release preset: smallest wasm at the cost of slower LTO/codegen.
+        export CARGO_PROFILE_RELEASE_OPT_LEVEL=${CARGO_PROFILE_RELEASE_OPT_LEVEL:-z} \
+            CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO:-fat} \
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1} \
+            CARGO_PROFILE_RELEASE_PANIC=${CARGO_PROFILE_RELEASE_PANIC:-abort} \
+            CARGO_PROFILE_RELEASE_DEBUG=${CARGO_PROFILE_RELEASE_DEBUG:-0} \
+            CARGO_PROFILE_RELEASE_STRIP=${CARGO_PROFILE_RELEASE_STRIP:-debuginfo}
+    else
+        # Defaults for size; set any of these to override, e.g. CARGO_PROFILE_RELEASE_LTO=fat for a smaller, slower build.
+        export CARGO_PROFILE_RELEASE_OPT_LEVEL=${CARGO_PROFILE_RELEASE_OPT_LEVEL:-s} \
+            CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO:-thin} \
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1} \
+            CARGO_PROFILE_RELEASE_DEBUG=${CARGO_PROFILE_RELEASE_DEBUG:-0} \
+            CARGO_PROFILE_RELEASE_STRIP=${CARGO_PROFILE_RELEASE_STRIP:-debuginfo}
+    fi
     # Panic messages carry source paths; keep the builder's home folder out of a wasm meant for the public.
     # rustc applies the last matching prefix, so the narrower cargo home comes after the home folder.
     export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/home --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
@@ -105,7 +156,16 @@ marker='<!-- generated by rune web-build.sh: delete this line to keep your own e
 
 write_html() {
     local reload='' import="import init from './app.js';" load="await init();"
-    if $watch; then
+    if $dual_gpu; then
+        if $watch; then
+            import=
+            reload='<script src="reload.js"></script>'
+            load="const v = Date.now(); const { bootRune } = await import('./loader.js?v=' + v); await bootRune({ cacheBust: v });"
+        else
+            import="import { bootRune } from './loader.js';"
+            load="await bootRune();"
+        fi
+    elif $watch; then
         import=
         reload='<script src="reload.js"></script>'
         load="const v = Date.now(); const { default: init } = await import('./app.js?v=' + v); await init({ module_or_path: './app_bg.wasm?v=' + v });"
@@ -115,16 +175,15 @@ write_html() {
 $marker
 <html lang="en">
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <title>Rune</title>
-<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;overscroll-behavior:none;touch-action:none}#status{font:16px system-ui;padding:24px}</style>
-<div id="status">Loading…</div>
+<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;overscroll-behavior:none;touch-action:pinch-zoom}#status{font:16px system-ui;padding:24px}:focus-visible{outline:2px solid var(--rune-focus,Highlight);outline-offset:2px}</style>
+<main id="status" aria-live="polite">Loading…</main>
 $reload
 <script type="module">
 $import
 try {
-    if (!navigator.gpu) throw new Error('WebGPU requires a supported browser and HTTPS.');
     $load
     document.querySelector('#status').remove();
 } catch (error) {
@@ -243,31 +302,671 @@ sys.stdout.write(next(iter(dirs)))
     fi
 }
 
-build_once() {
-    local start=$SECONDS
-    "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" "${args[@]}" || return 1
+# `rune-kit-core`'s optional `math` feature omits its deflated RaTeX wasm module and KaTeX font
+# pack from `app_bg.wasm` on browser `wasm32` and fetches them lazily from `math/` beside the
+# page. Locate them via the build's dep-info (`src/math/web_worker.rs` is compiled iff `math` is
+# enabled for `wasm32-unknown-unknown`) or via `cargo metadata` for git/registry dependencies.
+copy_math_assets() {
+    local dep=$1 dest=$2 dir= has_dep=0 need_meta=1 full_meta= asset=
+    local assets=(ratex-math.wasm.deflate katex-fonts.pack.deflate)
+    if [[ -f $dep ]]; then
+        has_dep=1
+        dir=$(awk '
+            {
+                gsub(/\r$/, "")
+                gsub(/\\ /, "\034")
+                gsub(/\\/, "/")
+                n = split($0, a, /[ \t]+/)
+                for (i = 1; i <= n; i++) {
+                    gsub(/\034/, " ", a[i])
+                    sub(/:$/, "", a[i])
+                    if (a[i] ~ /(^|\/)assets\/math\/ratex-math\.wasm\.deflate$/) {
+                        sub(/\/ratex-math\.wasm\.deflate$/, "", a[i])
+                        print a[i]
+                        exit
+                    }
+                    if (a[i] ~ /(^|\/)src\/math\/web_worker\.rs$/) {
+                        if (a[i] == "src/math/web_worker.rs") {
+                            print "assets/math"
+                        } else {
+                            sub(/\/src\/math\/web_worker\.rs$/, "/assets/math", a[i])
+                            print a[i]
+                        }
+                        exit
+                    }
+                }
+            }
+        ' "$dep") || return 1
+        dir=${dir%$'\r'}
+    fi
+    if [[ -z $dir && $has_dep == 1 && -f "${root:-}/Cargo.lock" ]]; then
+        need_meta=$(python3 -c '
+import sys, tomllib
+pkgs = tomllib.load(open(sys.argv[1], "rb")).get("package", [])
+print("1" if any(p.get("name") == "rune-kit-core" and p.get("source") for p in pkgs) else "0")
+' "$root/Cargo.lock") || return 1
+        need_meta=${need_meta%$'\r'}
+    fi
+    if [[ -z $dir && $need_meta == 1 ]]; then
+        if ! full_meta=$("$cargo" metadata --format-version 1 --offline --filter-platform wasm32-unknown-unknown 2>/dev/null); then
+            if ! full_meta=$("$cargo" metadata --format-version 1 --filter-platform wasm32-unknown-unknown); then
+                echo "failed to locate Rune math assets: cargo metadata failed" >&2
+                return 1
+            fi
+        fi
+        dir=$(python3 -c '
+import json, sys
+m = json.load(sys.stdin)
+pkg_name, kind, has_dep = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+pkgs = {p["id"]: p for p in m["packages"]}
+members = set(m.get("workspace_members", []))
+root = next((p["id"] for p in m["packages"] if p["id"] in members and p["name"] == pkg_name), None)
+if root is None:
+    root = next((p["id"] for p in m["packages"] if p["name"] == pkg_name), None)
+if root is None:
+    sys.exit(f"failed to locate Rune math assets: package {pkg_name!r} not in cargo metadata")
+resolve = m.get("resolve") or {}
+nodes = {n["id"]: n for n in resolve.get("nodes", [])}
+if root not in nodes:
+    sys.exit(f"failed to locate Rune math assets: package {pkg_name!r} missing from resolve graph")
+seen, todo, kits = {root}, [root], []
+while todo:
+    cur = todo.pop()
+    node = nodes.get(cur)
+    if node is None:
+        continue
+    if pkgs[cur]["name"] == "rune-kit-core":
+        kits.append((pkgs[cur], node))
+    allow_dev = cur == root and kind == "example"
+    for dep in node.get("deps", []):
+        kinds = dep.get("dep_kinds") or [{"kind": None}]
+        if not any(dk.get("kind") is None or (allow_dev and dk.get("kind") == "dev") for dk in kinds):
+            continue
+        pid = dep["pkg"]
+        if pid not in seen and pid in pkgs:
+            seen.add(pid)
+            todo.append(pid)
+with_math = [p for p, n in kits if "math" in n.get("features", []) and not (has_dep and p.get("source") is None)]
+if not with_math:
+    sys.exit(0)
+dirs = set()
+for p in with_math:
+    parts = p["manifest_path"].replace("\\", "/").rsplit("/", 1)
+    dirs.add((parts[0] + "/assets/math") if len(parts) == 2 else "assets/math")
+if len(dirs) != 1:
+    sys.exit("failed to locate Rune math assets: multiple rune-kit-core packages with math found")
+sys.stdout.write(next(iter(dirs)))
+' "$package" "$kind" "$has_dep" <<< "$full_meta") || return 1
+        dir=${dir%$'\r'}
+    fi
+    if [[ -n $dir ]]; then
+        if [[ $dir != /* && $dir != [A-Za-z]:/* && -n ${root:-} && -d "$root/$dir" ]]; then
+            dir="$root/$dir"
+        fi
+        mkdir -p "$dest/math"
+        for asset in "${assets[@]}"; do
+            if [[ ! -f "$dir/$asset" ]]; then
+                echo "missing Rune math asset: $dir/$asset" >&2
+                return 1
+            fi
+            cp "$dir/$asset" "$dest/math/"
+        done
+    fi
+}
+
+# `rune-highlights` executes `vendor/highlights.wasm` natively via browser `WebAssembly` on
+# `wasm32-unknown-unknown` and fetches `highlights.wasm` beside `app.js` on the first syntax
+# highlight request. Locate it via the build's dep-info (`src/wasm_host.rs` is compiled iff
+# `rune-highlights` is linked for `wasm32-unknown-unknown`) or via `cargo metadata` for
+# git/registry dependencies.
+copy_highlights_wasm() {
+    local dep=$1 dest=$2 dir= has_dep=0 need_meta=1 full_meta=
+    if [[ -f $dep ]]; then
+        has_dep=1
+        dir=$(awk '
+            {
+                gsub(/\r$/, "")
+                gsub(/\\ /, "\034")
+                gsub(/\\/, "/")
+                n = split($0, a, /[ \t]+/)
+                for (i = 1; i <= n; i++) {
+                    gsub(/\034/, " ", a[i])
+                    sub(/:$/, "", a[i])
+                    if (a[i] ~ /(^|\/)rune-highlights\/vendor\/highlights\.wasm$/ || a[i] == "vendor/highlights.wasm") {
+                        sub(/\/highlights\.wasm$/, "", a[i])
+                        print a[i]
+                        exit
+                    }
+                    if (a[i] ~ /(^|\/)rune-highlights\/src\/wasm_host\.rs$/ || a[i] == "src/wasm_host.rs") {
+                        if (a[i] == "src/wasm_host.rs") {
+                            print "vendor"
+                        } else {
+                            sub(/\/src\/wasm_host\.rs$/, "/vendor", a[i])
+                            print a[i]
+                        }
+                        exit
+                    }
+                }
+            }
+        ' "$dep") || return 1
+        dir=${dir%$'\r'}
+    fi
+    if [[ -z $dir && $has_dep == 1 && -f "${root:-}/Cargo.lock" ]]; then
+        need_meta=$(python3 -c '
+import sys, tomllib
+pkgs = tomllib.load(open(sys.argv[1], "rb")).get("package", [])
+print("1" if any(p.get("name") == "rune-highlights" and p.get("source") for p in pkgs) else "0")
+' "$root/Cargo.lock") || return 1
+        need_meta=${need_meta%$'\r'}
+    fi
+    if [[ -z $dir && $need_meta == 1 ]]; then
+        if ! full_meta=$("$cargo" metadata --format-version 1 --offline --filter-platform wasm32-unknown-unknown 2>/dev/null); then
+            if ! full_meta=$("$cargo" metadata --format-version 1 --filter-platform wasm32-unknown-unknown); then
+                echo "failed to locate Rune highlights.wasm: cargo metadata failed" >&2
+                return 1
+            fi
+        fi
+        dir=$(python3 -c '
+import json, sys
+m = json.load(sys.stdin)
+pkg_name, kind, has_dep = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+pkgs = {p["id"]: p for p in m["packages"]}
+members = set(m.get("workspace_members", []))
+root = next((p["id"] for p in m["packages"] if p["id"] in members and p["name"] == pkg_name), None)
+if root is None:
+    root = next((p["id"] for p in m["packages"] if p["name"] == pkg_name), None)
+if root is None:
+    sys.exit(f"failed to locate Rune highlights.wasm: package {pkg_name!r} not in cargo metadata")
+resolve = m.get("resolve") or {}
+nodes = {n["id"]: n for n in resolve.get("nodes", [])}
+if root not in nodes:
+    sys.exit(f"failed to locate Rune highlights.wasm: package {pkg_name!r} missing from resolve graph")
+seen, todo, hls = {root}, [root], []
+while todo:
+    cur = todo.pop()
+    node = nodes.get(cur)
+    if node is None:
+        continue
+    if pkgs[cur]["name"] == "rune-highlights":
+        hls.append(pkgs[cur])
+    allow_dev = cur == root and kind == "example"
+    for dep in node.get("deps", []):
+        kinds = dep.get("dep_kinds") or [{"kind": None}]
+        if not any(dk.get("kind") is None or (allow_dev and dk.get("kind") == "dev") for dk in kinds):
+            continue
+        pid = dep["pkg"]
+        if pid not in seen and pid in pkgs:
+            seen.add(pid)
+            todo.append(pid)
+found = [p for p in hls if not (has_dep and p.get("source") is None)]
+if not found:
+    sys.exit(0)
+dirs = set()
+for p in found:
+    parts = p["manifest_path"].replace("\\", "/").rsplit("/", 1)
+    dirs.add((parts[0] + "/vendor") if len(parts) == 2 else "vendor")
+if len(dirs) != 1:
+    sys.exit("failed to locate Rune highlights.wasm: multiple rune-highlights packages found")
+sys.stdout.write(next(iter(dirs)))
+' "$package" "$kind" "$has_dep" <<< "$full_meta") || return 1
+        dir=${dir%$'\r'}
+    fi
+    if [[ -n $dir ]]; then
+        if [[ $dir != /* && $dir != [A-Za-z]:/* && -n ${root:-} && -d "$root/$dir" ]]; then
+            dir="$root/$dir"
+        fi
+        if [[ ! -f "$dir/highlights.wasm" ]]; then
+            echo "missing Rune highlights module: $dir/highlights.wasm" >&2
+            return 1
+        fi
+        cp "$dir/highlights.wasm" "$dest/highlights.wasm"
+    fi
+}
+
+strip_wasm_name_section() {
+    local src=$1 dst=$2 helper="$script_dir/wasm-size-report.mjs" py_helper="$script_dir/wasm-size-report.py"
+    if [[ -f $helper ]] && command -v node >/dev/null 2>&1; then
+        node "$helper" --strip-name "$src" "$dst"
+    elif [[ -f $helper ]] && command -v bun >/dev/null 2>&1; then
+        bun "$helper" --strip-name "$src" "$dst"
+    else
+        python3 "$py_helper" --strip-name "$src" "$dst"
+    fi
+}
+
+run_size_report() {
+    local shipped=$1 named=$2 fmt=$3 helper="$script_dir/wasm-size-report.mjs" py_helper="$script_dir/wasm-size-report.py"
+    local args=(--wasm "$shipped" --named "$named")
+    [[ $fmt == json ]] && args+=(--json)
+    if [[ -f $helper ]] && command -v node >/dev/null 2>&1; then
+        node "$helper" "${args[@]}"
+    elif [[ -f $helper ]] && command -v bun >/dev/null 2>&1; then
+        bun "$helper" "${args[@]}"
+    else
+        python3 "$py_helper" "${args[@]}"
+    fi
+}
+
+# Resolve which Cargo feature enables WebGL2 for `--dual-gpu`: an explicit `--webgl-feature`
+# wins, then a `webgl` feature declared on the app crate itself, otherwise `rune/webgl`.
+resolve_webgl_feature() {
+    if [[ -n $webgl_feature ]]; then
+        printf '%s\n' "$webgl_feature"
+        return 0
+    fi
+    local resolved
+    resolved=$(python3 -c '
+import json, sys
+m = json.load(sys.stdin)
+p = next((p for p in m["packages"] if p["name"] == sys.argv[1]), None)
+if p is not None and "webgl" in (p.get("features") or {}):
+    print("webgl")
+else:
+    print("rune/webgl")
+' "$package" <<< "$meta") || return 1
+    printf '%s\n' "${resolved%$'\r'}"
+}
+
+validate_dual_gpu_features() {
+    local gl_feat=$1
+    shift
+    local expect_val=false arg= tok=
+    local -a toks=()
+    for arg in "$@"; do
+        if $expect_val; then
+            expect_val=false
+            toks=()
+            IFS=$', \t\r' read -r -a toks <<< "${arg//$'\n'/ }"
+            for tok in ${toks[@]+"${toks[@]}"}; do
+                if [[ $tok == "$gl_feat" || $tok == "webgl" || $tok == "rune/webgl" ]]; then
+                    echo "--dual-gpu already builds the WebGL2 variant with '$gl_feat'; omit '$tok' from --features so the WebGPU variant stays slim" >&2
+                    return 2
+                fi
+            done
+        elif [[ $arg == "--features" ]]; then
+            expect_val=true
+        fi
+    done
+}
+
+build_wasm_variant() {
+    local out_name=$1 next_dir=$2 run_wasm_opt=$3 named_copy=$4
+    shift 4
+    local extra=()
+    if (($#)); then
+        extra=("$@")
+    fi
+    "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${features[@]+"${features[@]}"} ${extra[@]+"${extra[@]}"} "${args[@]}" || return 1
     if [[ ! -f $artifact ]]; then
         echo "cargo finished but $artifact is missing. If cargo ran on another machine, set CARGO to a local cargo binary." >&2
         return 1
     fi
+    # A release build drops the function-name section (over 40% of an unoptimized wasm); a `--dev`
+    # build, or `--names` for profiling, keeps it so panics and profiles name their functions.
+    # `--size-report` keeps the name section on a temporary copy so the shipped wasm stays stripped.
+    local keep_names=false need_named_copy=false
+    ($dev || $names) && keep_names=true
+    [[ -n $named_copy ]] && need_named_copy=true
+    local bindgen=(--target web --out-dir "$next_dir" --out-name "$out_name")
+    ($keep_names || $need_named_copy) || bindgen+=(--remove-name-section)
+    wasm-bindgen "${bindgen[@]}" "$artifact" || return 1
+    if $run_wasm_opt; then
+        local keep=()
+        ($keep_names || $need_named_copy) && keep=(-g)
+        wasm-opt -Oz ${keep[@]+"${keep[@]}"} --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types \
+            "$next_dir/${out_name}_bg.wasm" -o "$next_dir/${out_name}_bg.opt.wasm" || return 1
+        mv "$next_dir/${out_name}_bg.opt.wasm" "$next_dir/${out_name}_bg.wasm"
+    fi
+    if $need_named_copy; then
+        cp "$next_dir/${out_name}_bg.wasm" "$named_copy" || { rm -f "$named_copy"; return 1; }
+        strip_wasm_name_section "$named_copy" "$next_dir/${out_name}_bg.wasm" || { rm -f "$named_copy"; return 1; }
+    fi
+}
+
+print_wasm_sizes() {
+    if $dual_gpu; then
+        python3 -c '
+import gzip, pathlib, sys
+wp, gp = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+wb, gb = wp.read_bytes(), gp.read_bytes()
+wg, gg = len(gzip.compress(wb, mtime=0)), len(gzip.compress(gb, mtime=0))
+print(f"webgpu  {wp}: {len(wb):,} bytes raw, {wg:,} bytes gzip")
+print(f"webgl   {gp}: {len(gb):,} bytes raw, {gg:,} bytes gzip ({len(gb) - len(wb):+,} raw, {gg - wg:+,} gzip)")
+' "$out/app_bg.wasm" "$out/app-webgl_bg.wasm"
+    else
+        python3 -c 'import gzip,pathlib,sys; p=pathlib.Path(sys.argv[1]); b=p.read_bytes(); print(f"{p}: {len(b):,} bytes raw, {len(gzip.compress(b,mtime=0)):,} bytes gzip")' "$out/app_bg.wasm"
+    fi
+}
+
+resolved_webgl_feature=
+if $dual_gpu; then
+    resolved_webgl_feature=$(resolve_webgl_feature)
+    validate_dual_gpu_features "$resolved_webgl_feature" ${features[@]+"${features[@]}"}
+fi
+
+# `rune-mermaid` executes diagram parsing, layout, and SVG export inside a lazily-fetched
+# `mermaid.wasm` module on `wasm32-unknown-unknown` beside `app.js`. Locate `rune-mermaid` via
+# the build's dep-info (`src/wasm_host.rs` is compiled iff `rune-mermaid` is linked for
+# `wasm32-unknown-unknown`) or via `cargo metadata` for git/registry dependencies, then copy a
+# prebuilt module (`$MERMAID_WASM` or `assets/mermaid.wasm`) or compile `tools/mermaid-wasm`.
+copy_mermaid_wasm() {
+    local dep=$1 dest=$2 run_opt=${3:-$opt} mm_dir= has_dep=0 need_meta=1 full_meta= guest_manifest= built=
+    if [[ -f $dep ]]; then
+        has_dep=1
+        mm_dir=$(awk '
+            {
+                gsub(/\r$/, "")
+                gsub(/\\ /, "\034")
+                gsub(/\\/, "/")
+                n = split($0, a, /[ \t]+/)
+                for (i = 1; i <= n; i++) {
+                    gsub(/\034/, " ", a[i])
+                    sub(/:$/, "", a[i])
+                    if (a[i] ~ /(^|\/)rune-mermaid\/src\/wasm_host\.rs$/ || a[i] == "src/wasm_host.rs") {
+                        if (a[i] == "src/wasm_host.rs") {
+                            print "."
+                        } else {
+                            sub(/\/src\/wasm_host\.rs$/, "", a[i])
+                            print a[i]
+                        }
+                        exit
+                    }
+                }
+            }
+        ' "$dep") || return 1
+        mm_dir=${mm_dir%$'\r'}
+    fi
+    if [[ -z $mm_dir && $has_dep == 1 && -f "${root:-}/Cargo.lock" ]]; then
+        need_meta=$(python3 -c '
+import sys, tomllib
+pkgs = tomllib.load(open(sys.argv[1], "rb")).get("package", [])
+print("1" if any(p.get("name") == "rune-mermaid" and p.get("source") for p in pkgs) else "0")
+' "$root/Cargo.lock") || return 1
+        need_meta=${need_meta%$'\r'}
+    fi
+    if [[ -z $mm_dir && $need_meta == 1 ]]; then
+        if ! full_meta=$("$cargo" metadata --format-version 1 --offline --filter-platform wasm32-unknown-unknown 2>/dev/null); then
+            if ! full_meta=$("$cargo" metadata --format-version 1 --filter-platform wasm32-unknown-unknown); then
+                echo "failed to locate Rune mermaid.wasm: cargo metadata failed" >&2
+                return 1
+            fi
+        fi
+        mm_dir=$(python3 -c '
+import json, sys
+m = json.load(sys.stdin)
+pkg_name, kind, has_dep = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+pkgs = {p["id"]: p for p in m["packages"]}
+members = set(m.get("workspace_members", []))
+root = next((p["id"] for p in m["packages"] if p["id"] in members and p["name"] == pkg_name), None)
+if root is None:
+    root = next((p["id"] for p in m["packages"] if p["name"] == pkg_name), None)
+if root is None:
+    sys.exit(f"failed to locate Rune mermaid.wasm: package {pkg_name!r} not in cargo metadata")
+resolve = m.get("resolve") or {}
+nodes = {n["id"]: n for n in resolve.get("nodes", [])}
+if root not in nodes:
+    sys.exit(f"failed to locate Rune mermaid.wasm: package {pkg_name!r} missing from resolve graph")
+seen, todo, mms = {root}, [root], []
+while todo:
+    cur = todo.pop()
+    node = nodes.get(cur)
+    if node is None:
+        continue
+    if pkgs[cur]["name"] == "rune-mermaid":
+        mms.append(pkgs[cur])
+    allow_dev = cur == root and kind == "example"
+    for dep in node.get("deps", []):
+        kinds = dep.get("dep_kinds") or [{"kind": None}]
+        if not any(dk.get("kind") is None or (allow_dev and dk.get("kind") == "dev") for dk in kinds):
+            continue
+        pid = dep["pkg"]
+        if pid not in seen and pid in pkgs:
+            seen.add(pid)
+            todo.append(pid)
+found = [p for p in mms if not (has_dep and p.get("source") is None)]
+if not found:
+    sys.exit(0)
+dirs = set()
+for p in found:
+    parts = p["manifest_path"].replace("\\", "/").rsplit("/", 1)
+    dirs.add(parts[0] if len(parts) == 2 else ".")
+if len(dirs) != 1:
+    sys.exit("failed to locate Rune mermaid.wasm: multiple rune-mermaid packages found")
+sys.stdout.write(next(iter(dirs)))
+' "$package" "$kind" "$has_dep" <<< "$full_meta") || return 1
+        mm_dir=${mm_dir%$'\r'}
+    fi
+    if [[ -n $mm_dir ]]; then
+        if [[ $mm_dir != /* && $mm_dir != [A-Za-z]:/* && -n ${root:-} && -d "$root/$mm_dir" ]]; then
+            mm_dir="$root/$mm_dir"
+        fi
+        if [[ -n ${MERMAID_WASM:-} && -f "$MERMAID_WASM" ]]; then
+            cp "$MERMAID_WASM" "$dest/mermaid.wasm" || return 1
+            return 0
+        fi
+        if [[ -f "$mm_dir/assets/mermaid.wasm" ]]; then
+            cp "$mm_dir/assets/mermaid.wasm" "$dest/mermaid.wasm" || return 1
+            return 0
+        fi
+        guest_manifest="$mm_dir/../../tools/mermaid-wasm/Cargo.toml"
+        if [[ ! -f "$guest_manifest" ]]; then
+            echo "missing Rune mermaid guest crate: $guest_manifest (or set MERMAID_WASM)" >&2
+            return 1
+        fi
+        local rune_root guest_target="$target/mermaid-wasm"
+        rune_root=$(cd "$mm_dir/../.." && pwd) || return 1
+        CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
+        CARGO_PROFILE_RELEASE_LTO=true \
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+        CARGO_PROFILE_RELEASE_DEBUG=0 \
+        CARGO_PROFILE_RELEASE_STRIP=true \
+        RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$rune_root=/rune -C link-arg=--max-memory=67108864" \
+        "$cargo" build --locked --release --target wasm32-unknown-unknown \
+            --manifest-path "$guest_manifest" \
+            --target-dir "$guest_target" || return 1
+        built="$guest_target/wasm32-unknown-unknown/release/mermaid_wasm.wasm"
+        if [[ ! -f "$built" ]]; then
+            echo "missing compiled Rune mermaid module: $built" >&2
+            return 1
+        fi
+        if $run_opt; then
+            local keep=()
+            $names && keep=(-g)
+            wasm-opt -Oz ${keep[@]+"${keep[@]}"} --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types \
+                "$built" -o "$dest/mermaid.wasm" || return 1
+        else
+            cp "$built" "$dest/mermaid.wasm" || return 1
+        fi
+    fi
+}
+
+# `rune-spell` executes Hunspell (`spellbook`) dictionary checks and suggestions inside a
+# lazily-fetched `spell.wasm` module on `wasm32-unknown-unknown` beside `app.js` when the
+# `hunspell` feature is enabled. Locate `rune-spell` via the build's dep-info (`src/wasm_host.rs`
+# is compiled iff `rune-spell/hunspell` is linked for `wasm32-unknown-unknown`) or via
+# `cargo metadata` for git/registry dependencies, then copy a prebuilt module (`$SPELL_WASM` or
+# `assets/spell.wasm`) or compile `tools/spell-wasm`.
+copy_spell_wasm() {
+    local dep=$1 dest=$2 run_opt=${3:-$opt} sp_dir= has_dep=0 need_meta=1 full_meta= guest_manifest= built=
+    if [[ -f $dep ]]; then
+        has_dep=1
+        sp_dir=$(awk -v pkg="$package" '
+            {
+                gsub(/\r$/, "")
+                gsub(/\\ /, "\034")
+                gsub(/\\/, "/")
+                n = split($0, a, /[ \t]+/)
+                for (i = 1; i <= n; i++) {
+                    gsub(/\034/, " ", a[i])
+                    sub(/:$/, "", a[i])
+                    if (a[i] ~ /(^|\/)rune-spell\/src\/wasm_host\.rs$/ || (pkg == "rune-spell" && a[i] == "src/wasm_host.rs")) {
+                        if (a[i] == "src/wasm_host.rs") {
+                            print "."
+                        } else {
+                            sub(/\/src\/wasm_host\.rs$/, "", a[i])
+                            print a[i]
+                        }
+                        exit
+                    }
+                }
+            }
+        ' "$dep") || return 1
+        sp_dir=${sp_dir%$'\r'}
+    fi
+    if [[ -z $sp_dir && $has_dep == 1 && -f "${root:-}/Cargo.lock" ]]; then
+        need_meta=$(python3 -c '
+import sys, tomllib
+pkgs = tomllib.load(open(sys.argv[1], "rb")).get("package", [])
+print("1" if any(p.get("name") == "rune-spell" and p.get("source") for p in pkgs) else "0")
+' "$root/Cargo.lock") || return 1
+        need_meta=${need_meta%$'\r'}
+    fi
+    if [[ -z $sp_dir && $need_meta == 1 ]]; then
+        local meta_args=(--format-version 1 --filter-platform wasm32-unknown-unknown)
+        if (( ${#features[@]} )); then
+            local pkg_manifest
+            pkg_manifest=$(python3 -c '
+import json, sys
+m = json.load(sys.stdin)
+p = next((p for p in m["packages"] if p["name"] == sys.argv[1]), None)
+if p is not None and p.get("manifest_path"):
+    sys.stdout.write(p["manifest_path"])
+' "$package" <<< "$meta") || return 1
+            pkg_manifest=${pkg_manifest%$'\r'}
+            [[ -n $pkg_manifest ]] && meta_args+=(--manifest-path "$pkg_manifest")
+            meta_args+=("${features[@]}")
+        fi
+        if ! full_meta=$("$cargo" metadata "${meta_args[@]}" --offline 2>/dev/null); then
+            if ! full_meta=$("$cargo" metadata "${meta_args[@]}"); then
+                echo "failed to locate Rune spell.wasm: cargo metadata failed" >&2
+                return 1
+            fi
+        fi
+        sp_dir=$(python3 -c '
+import json, sys
+m = json.load(sys.stdin)
+pkg_name, kind, has_dep = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+pkgs = {p["id"]: p for p in m["packages"]}
+members = set(m.get("workspace_members", []))
+root = next((p["id"] for p in m["packages"] if p["id"] in members and p["name"] == pkg_name), None)
+if root is None:
+    root = next((p["id"] for p in m["packages"] if p["name"] == pkg_name), None)
+if root is None:
+    sys.exit(f"failed to locate Rune spell.wasm: package {pkg_name!r} not in cargo metadata")
+resolve = m.get("resolve") or {}
+nodes = {n["id"]: n for n in resolve.get("nodes", [])}
+if root not in nodes:
+    sys.exit(f"failed to locate Rune spell.wasm: package {pkg_name!r} missing from resolve graph")
+seen, todo, sps = {root}, [root], []
+while todo:
+    cur = todo.pop()
+    node = nodes.get(cur)
+    if node is None:
+        continue
+    if pkgs[cur]["name"] == "rune-spell":
+        sps.append((pkgs[cur], node))
+    allow_dev = cur == root and kind == "example"
+    for dep in node.get("deps", []):
+        kinds = dep.get("dep_kinds") or [{"kind": None}]
+        if not any(dk.get("kind") is None or (allow_dev and dk.get("kind") == "dev") for dk in kinds):
+            continue
+        pid = dep["pkg"]
+        if pid not in seen and pid in pkgs:
+            seen.add(pid)
+            todo.append(pid)
+found = [p for p, n in sps if "hunspell" in n.get("features", []) and not (has_dep and p.get("source") is None)]
+if not found:
+    sys.exit(0)
+dirs = set()
+for p in found:
+    parts = p["manifest_path"].replace("\\", "/").rsplit("/", 1)
+    dirs.add(parts[0] if len(parts) == 2 else ".")
+if len(dirs) != 1:
+    sys.exit("failed to locate Rune spell.wasm: multiple rune-spell packages with hunspell found")
+sys.stdout.write(next(iter(dirs)))
+' "$package" "$kind" "$has_dep" <<< "$full_meta") || return 1
+        sp_dir=${sp_dir%$'\r'}
+    fi
+    if [[ -n $sp_dir ]]; then
+        if [[ $sp_dir != /* && $sp_dir != [A-Za-z]:/* && -n ${root:-} && -d "$root/$sp_dir" ]]; then
+            sp_dir="$root/$sp_dir"
+        fi
+        if [[ -n ${SPELL_WASM:-} && -f "$SPELL_WASM" ]]; then
+            cp "$SPELL_WASM" "$dest/spell.wasm" || return 1
+            return 0
+        fi
+        if [[ -f "$sp_dir/assets/spell.wasm" ]]; then
+            cp "$sp_dir/assets/spell.wasm" "$dest/spell.wasm" || return 1
+            return 0
+        fi
+        guest_manifest="$sp_dir/../../tools/spell-wasm/Cargo.toml"
+        if [[ ! -f "$guest_manifest" ]]; then
+            echo "missing Rune spell guest crate: $guest_manifest (or set SPELL_WASM)" >&2
+            return 1
+        fi
+        local rune_root guest_target="$target/spell-wasm"
+        rune_root=$(cd "$sp_dir/../.." && pwd) || return 1
+        CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
+        CARGO_PROFILE_RELEASE_LTO=true \
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+        CARGO_PROFILE_RELEASE_DEBUG=0 \
+        CARGO_PROFILE_RELEASE_STRIP=true \
+        RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$rune_root=/rune -C link-arg=--max-memory=268435456" \
+        "$cargo" build --locked --release --target wasm32-unknown-unknown \
+            --manifest-path "$guest_manifest" \
+            --target-dir "$guest_target" || return 1
+        built="$guest_target/wasm32-unknown-unknown/release/spell_wasm.wasm"
+        if [[ ! -f "$built" ]]; then
+            echo "missing compiled Rune spell module: $built" >&2
+            return 1
+        fi
+        if $run_opt; then
+            local keep=()
+            $names && keep=(-g)
+            wasm-opt -Oz ${keep[@]+"${keep[@]}"} --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types \
+                "$built" -o "$dest/spell.wasm" || return 1
+        else
+            cp "$built" "$dest/spell.wasm" || return 1
+        fi
+    fi
+}
+
+build_once() {
+    local start=$SECONDS
     # Build into a staging folder beside the output, then rename each file into place, so a
     # page loading mid-build never gets app.js and app_bg.wasm from different builds.
     local next="$out/.next"
     rm -rf "$next"
     mkdir -p "$next"
-    # A release build drops the function-name section (over 40% of an unoptimized wasm); a `--dev`
-    # build, or `--names` for profiling, keeps it so panics and profiles name their functions.
-    local bindgen=(--target web --out-dir "$next" --out-name app)
-    $dev || $names || bindgen+=(--remove-name-section)
-    wasm-bindgen "${bindgen[@]}" "$artifact" || return 1
+    local run_wasm_opt=false
     if $opt; then
-        local keep=()
-        $names && keep=(-g)
-        wasm-opt -Oz ${keep[@]+"${keep[@]}"} --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types --enable-exception-handling \
-            "$next/app_bg.wasm" -o "$next/app_bg.opt.wasm" || return 1
-        mv "$next/app_bg.opt.wasm" "$next/app_bg.wasm"
+        run_wasm_opt=true
+    elif $size; then
+        if command -v wasm-opt >/dev/null 2>&1; then
+            run_wasm_opt=true
+        else
+            echo "note: wasm-opt not found; skipping -Oz pass (install binaryen for smaller output)" >&2
+        fi
     fi
-    copy_inter_faces "${artifact%.wasm}.d" "$next" || return 1
+    local report_named=""
+    if $size_report && ! ($dev || $names); then
+        report_named="$out/.wasm-size-report.named.wasm"
+    fi
+    build_wasm_variant app "$next" "$run_wasm_opt" "$report_named" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    copy_inter_faces "${artifact%.wasm}.d" "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    copy_math_assets "${artifact%.wasm}.d" "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    copy_highlights_wasm "${artifact%.wasm}.d" "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    copy_mermaid_wasm "${artifact%.wasm}.d" "$next" "$run_wasm_opt" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    copy_spell_wasm "${artifact%.wasm}.d" "$next" "$run_wasm_opt" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    if $dual_gpu; then
+        build_wasm_variant app-webgl "$next" "$run_wasm_opt" "" --features "$resolved_webgl_feature" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+        if [[ ! -f "$script_dir/web-loader.mjs" ]]; then
+            echo "missing Rune dual-GPU loader: $script_dir/web-loader.mjs" >&2
+            [[ -n ${report_named:-} ]] && rm -f "$report_named"
+            return 1
+        fi
+        cp "$script_dir/web-loader.mjs" "$next/loader.js"
+    fi
     local entry
     for entry in "$next"/*; do
         if [[ -d $entry ]]; then
@@ -280,7 +979,11 @@ build_once() {
         if [[ ! -e $out/index.html ]] || grep -qF "$marker" "$out/index.html"; then
             write_html
         else
-            echo "Kept $out/index.html: it has no generated-by marker."
+            if [[ $report_format == json ]]; then
+                echo "Kept $out/index.html: it has no generated-by marker." >&2
+            else
+                echo "Kept $out/index.html: it has no generated-by marker."
+            fi
         fi
     fi
     if $watch; then
@@ -289,10 +992,15 @@ build_once() {
 (() => {
     const url = new URL('.stamp', document.currentScript?.src ?? location.href);
     let last;
-    setInterval(async () => {
+    const timer = setInterval(async () => {
         try {
             const stamp = await (await fetch(url, { cache: 'no-store' })).text();
-            if (last !== undefined && stamp !== last) location.reload();
+            if (last !== undefined && stamp !== last) {
+                clearInterval(timer);
+                try { window.__runeDevSave?.(); } catch {}
+                location.reload();
+                return;
+            }
             last = stamp;
         } catch {}
     }, 500);
@@ -302,8 +1010,23 @@ JS
     else
         rm -f "$out/reload.js" "$out/.stamp"
     fi
-    $dev || python3 -c 'import gzip,pathlib,sys; p=pathlib.Path(sys.argv[1]); b=p.read_bytes(); print(f"{p}: {len(b):,} bytes raw, {len(gzip.compress(b,mtime=0)):,} bytes gzip")' "$out/app_bg.wasm"
-    echo "Built $profile in $((SECONDS - start)) s. Static folder: $out"
+    if $size_report; then
+        local report_src="${report_named:-$out/app_bg.wasm}" report_rc=0
+        run_size_report "$out/app_bg.wasm" "$report_src" "$report_format" || report_rc=$?
+        [[ -n ${report_named:-} ]] && rm -f "$report_named"
+        (( report_rc == 0 )) || return "$report_rc"
+        if [[ $report_format == json ]]; then
+            echo "Built $profile in $((SECONDS - start)) s. Static folder: $out" >&2
+        else
+            if $dual_gpu && ! $dev; then
+                print_wasm_sizes
+            fi
+            echo "Built $profile in $((SECONDS - start)) s. Static folder: $out"
+        fi
+    else
+        $dev || print_wasm_sizes
+        echo "Built $profile in $((SECONDS - start)) s. Static folder: $out"
+    fi
 }
 
 if ! $watch; then

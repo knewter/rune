@@ -15,7 +15,7 @@ use super::event_loop::{notify_windows_of_exit, stop_app_immediately, ActiveEven
 use super::observer::{EventLoopWaker, RunLoop};
 use super::{menu, WindowId, DEVICE_ID};
 use crate::event::{DeviceEvent, Event, StartCause, WindowEvent};
-use crate::event_loop::{ActiveEventLoop as RootActiveEventLoop, ControlFlow};
+use crate::event_loop::{ActiveEventLoop as RootActiveEventLoop, ControlFlow, DeviceEvents};
 use crate::window::WindowId as RootWindowId;
 
 #[derive(Debug)]
@@ -39,6 +39,7 @@ pub(super) struct AppState {
     /// Whether the user has requested the event loop to exit.
     exit: Cell<bool>,
     control_flow: Cell<ControlFlow>,
+    device_events: Cell<DeviceEvents>,
     waker: RefCell<EventLoopWaker>,
     start_time: Cell<Option<Instant>>,
     wait_timeout: Cell<Option<Instant>>,
@@ -105,6 +106,7 @@ impl ApplicationDelegate {
             is_running: Cell::new(false),
             exit: Cell::new(false),
             control_flow: Cell::new(ControlFlow::default()),
+            device_events: Cell::new(DeviceEvents::default()),
             waker: RefCell::new(EventLoopWaker::new()),
             start_time: Cell::new(None),
             wait_timeout: Cell::new(None),
@@ -172,9 +174,11 @@ impl ApplicationDelegate {
             }
         }
 
-        window_activation_hack(&app);
-        #[allow(deprecated)]
-        app.activateIgnoringOtherApps(self.ivars().activate_ignoring_other_apps);
+        if self.ivars().activate_ignoring_other_apps {
+            window_activation_hack(&app);
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+        }
 
         // `will_finish_launching` did the rest already.
         if !self.ivars().init_dispatched.get() {
@@ -303,6 +307,20 @@ impl ApplicationDelegate {
 
     pub fn control_flow(&self) -> ControlFlow {
         self.ivars().control_flow.get()
+    }
+
+    pub(crate) fn set_device_events(&self, allowed: DeviceEvents) {
+        self.ivars().device_events.set(allowed);
+    }
+
+    pub(crate) fn allows_device_events(&self) -> bool {
+        device_events_allowed(self.ivars().device_events.get(), || {
+            let mtm = MainThreadMarker::from(self);
+            // Match `Window::has_focus` (`NSWindow::isKeyWindow`) so both normal focused windows
+            // and key nonactivating panels receive `DeviceEvents::WhenFocused` while unfocused
+            // windows do not.
+            NSApplication::sharedApplication(mtm).keyWindow().is_some()
+        })
     }
 
     pub fn maybe_queue_window_event(&self, window_id: WindowId, event: WindowEvent) {
@@ -455,6 +473,15 @@ impl ApplicationDelegate {
     }
 }
 
+#[inline]
+fn device_events_allowed(policy: DeviceEvents, is_active: impl FnOnce() -> bool) -> bool {
+    match policy {
+        DeviceEvents::Never => false,
+        DeviceEvents::Always => true,
+        DeviceEvents::WhenFocused => is_active(),
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct HandlePendingUserEvents;
 
@@ -486,4 +513,21 @@ fn window_activation_hack(app: &NSApplication) {
             tracing::trace!("Skipping activating invisible window");
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_events_policy_gating() {
+        assert!(!device_events_allowed(DeviceEvents::Never, || {
+            panic!("Never must not query NSApplication::keyWindow")
+        }));
+        assert!(device_events_allowed(DeviceEvents::Always, || {
+            panic!("Always must not query NSApplication::keyWindow")
+        }));
+        assert!(device_events_allowed(DeviceEvents::WhenFocused, || true));
+        assert!(!device_events_allowed(DeviceEvents::WhenFocused, || false));
+    }
 }

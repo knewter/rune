@@ -1,0 +1,484 @@
+//! Virtual lists in a measurement: windowing each list before its element expands, building
+//! its rows, and measuring them once laid out.
+use super::*;
+
+mod keeps;
+pub(in crate::runtime) mod resize_proportion;
+mod scroll_ctx;
+mod window;
+
+pub(in crate::runtime::commit) use scroll_ctx::ScrollCtx;
+pub(in crate::runtime) use scroll_ctx::collect_virtual_inputs;
+use scroll_ctx::{OwnedScrollCtx, WindowedList, windowed_lists};
+
+impl Measurement<'_> {
+    /// Finishes all row measurements before scene/growth mutation. Newly measured estimates
+    /// above the viewport adjust the scroll offset by exactly the same amount.
+    pub(in crate::runtime) fn measure_virtuals(&mut self, nodes: &[Node], pin_bottom: bool, tx: Option<&Tx>) -> bool {
+        let mut retry = false;
+        let park_env = self.committing.then(|| keeps::park_env(self));
+        for (path, v) in self.virtuals.iter_mut() {
+            let Some(ci) = node_at(self.path_ids, self.node_index, nodes, path, |n| n.virtual_list()) else { continue };
+            if nodes[ci].hidden() { continue; }
+            if v.is_grid() {
+                let mut row_max: HashMap<usize, f32> = HashMap::default();
+                for n in children(nodes, ci).map(|c| &nodes[c]) {
+                    if let Some(key) = n.key.as_deref() {
+                        if let Some(idx) = v.index_of(key) {
+                            let r = v.row_of_item(idx);
+                            let entry = row_max.entry(r).or_insert(0.0);
+                            *entry = entry.max(n.local.h);
+                        }
+                        v.set_no_anchor(key, n.scroll_edges.no_anchor);
+                    }
+                }
+                for (r, h) in row_max {
+                    v.set_row_height(r, h);
+                }
+                let actual_w = nodes[ci].local.w;
+                let spec = crate::el::virtual_list::VirtualGridSpec {
+                    cell_w: v.grid_cell_w,
+                    cols: v.grid_fixed_cols,
+                };
+                let actual_cols = spec.cols_for_width(actual_w, v.pad_left, v.pad_right, v.grid_col_gap);
+                let full_row_w_mismatch = v.has_grid_full_rows()
+                    && actual_w.is_finite()
+                    && actual_w > 0.0
+                    && (actual_w - v.grid_avail_w).abs() > 0.5;
+                if actual_cols != v.grid_cols || full_row_w_mismatch {
+                    v.grid_measured_width = Some(actual_w);
+                    retry = true;
+                } else {
+                    v.grid_measured_width = None;
+                }
+            } else {
+                for n in children(nodes, ci).map(|c| &nodes[c]) {
+                    if let Some(key) = n.key.as_deref() {
+                        v.set_height(key, if v.horizontal { n.local.w } else { n.local.h });
+                        v.set_no_anchor(key, n.scroll_edges.no_anchor);
+                    }
+                }
+            }
+            if let Some(env) = park_env { v.note_measured_layout(if v.horizontal { nodes[ci].local.h } else { nodes[ci].local.w }, env); }
+            let Some(si) = node_at(self.path_ids, self.node_index, nodes, &v.scroll_path, |_| true) else { continue };
+            if nodes[si].hidden() { continue; }
+            let scroll = &nodes[si];
+            let Some(scroll_spec) = scroll.scroll else { continue };
+            let (vp_ext, c_pos, s_pos, c_ext) = if v.horizontal {
+                (scroll.local.w, nodes[ci].target[0], scroll.target[0], nodes[ci].local.w)
+            } else {
+                (scroll.local.h, nodes[ci].target[1], scroll.target[1], nodes[ci].local.h)
+            };
+            v.viewport = vp_ext;
+            v.top = (c_pos - s_pos).max(0.0);
+            if v.nested {
+                let end = children(nodes, si).map(|c| if v.horizontal { nodes[c].target[0] + nodes[c].local.w } else { nodes[c].target[1] + nodes[c].local.h }).fold(0.0f32, f32::max);
+                v.tail = (end - c_pos - c_ext).max(0.0);
+            }
+            let sticky = !v.horizontal && scroll_spec.stick_bottom;
+            let kept = self.scroll_requests.keeps().any(|k| k.viewport == v.scroll_path);
+            let held = !v.horizontal && sticky && (pin_bottom || (!kept && self.scrolls.get(&scroll.id).is_none_or(|s| s.pinned())));
+            let owned = self.scroll_requests.owns(&v.scroll_path);
+            let anchor_owned = self.scroll_requests.owns_anchor(&v.scroll_path);
+            retry |= resize_proportion::finish_measured(
+                self.resize_proportions, self.scrolls, self.touch_scroll, self.pass.forced(), v,
+                resize_proportion::ConfirmInput { committing: self.committing, nodes, scroll_idx: si, list_path: path, held, owned, anchor_owned, tx, touch_scroll: *self.touch_scroll },
+            );
+        }
+        retry
+    }
+
+    /// `bounds_xy` is the most `el` can be `(wide, tall)` before layout; `scroll`
+    /// is the scroll viewport `el` is the content of.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime::commit) fn window_tree(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, disabled: bool, selection_off: bool, freeze_while_selected: bool, in_secure: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool) {
+        self.window_tree_inner(el, parent, index, scroll, tx, force_all, bounds_xy, inert, disabled, selection_off, freeze_while_selected, in_secure, group, parent_sx, keep_windows, in_region, crate::el::Flow::Ltr);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn window_tree_inner(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, disabled: bool, selection_off: bool, freeze_while_selected: bool, in_secure: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool, parent_flow: crate::el::Flow) {
+        if !el.flags.has(ElFlags::HAS_VIRTUAL) {
+            return;
+        }
+        let (flow, _) = crate::el::step_direction(parent_flow, crate::el::DirEvent::of(el));
+        let path = node_path(parent, el.key.as_deref(), index);
+        // A memo reused whole whose lists mount what the last commit did stays a placeholder,
+        // so flattening reuses its nodes, rows included. Flattening skips memo reuse for a direct
+        // child of a horizontal scroll viewport (`parent_sx`), so those must expand here.
+        if keep_windows && !parent_sx && self.keeps_windows(el, &path, scroll, tx, force_all, bounds_xy, group, parent_flow) {
+            return;
+        }
+        let memo_region = el
+            .cold
+            .memo_ref()
+            .or_else(|| el.cold.get().and_then(|c| c.expanded_memo.as_deref()))
+            .map(|b| b.region);
+        let had_memo = el.cold.has_memo();
+        let root_matches = el.memo_built().is_some_and(|b| memo_reuse::same_root_el(el, b, false));
+        el.expand_memo();
+        // Caller-applied modifiers on a memo root (e.g. `.opacity(..)` or `.py(..)` on a region
+        // whose root is a `virtual_rows` list) must not be recorded as the memo's canonical slice.
+        if had_memo && !root_matches && let Some(r) = el.cold.rare_get_mut_if_some() {
+            r.expanded_memo = None;
+        }
+        let in_region = memo_region.unwrap_or(in_region);
+        let inert = inert || el.style.is_hidden() || el.flags.has(ElFlags::INERT);
+        // A culled row can't see the disabled ancestors above its list, so carry that gate down
+        // to it as `inert` for focus: `collect_virtual_inputs` must clear the request it holds.
+        let disabled = disabled || el.cold.focus.disabled;
+        let selection_off = crate::el::selection_off(el.cold.selection_enabled, selection_off);
+        let in_secure = in_secure || el.cold.a11y.secure;
+        let freeze_while_selected = !in_secure && crate::el::freeze_selected(el.cold.freeze_while_selected, freeze_while_selected);
+        let bound_w = crate::el::virtual_list::width_bound(&el.style, bounds_xy.0);
+        let bound = crate::el::virtual_list::height_bound(&el.style, bounds_xy.1);
+        let is_virtual = el.cold.virtual_estimate.is_some();
+        let is_virtual_items = el.cold.virtual_items.is_some();
+        if let Some(estimate) = el.cold.virtual_estimate {
+            assert!(!is_virtual_items, "element at {path:?} cannot combine `.virtual_items(..)` with `.virtualize(..)` / `.virtual_rows(..)`");
+            let can_flat_list = !parent_sx && in_region && (!had_memo || root_matches);
+            if keep_windows && can_flat_list && self.keeps_list_window(el, &path, estimate, scroll, bound_w, tx, force_all, group, flow) {
+                return;
+            }
+            let record_list_id = (can_flat_list && crate::memo::el_flatten_reusable(el))
+                .then(|| el.cold.virtual_rows.as_ref().map(|r| r.id))
+                .flatten();
+            let w = match self.windowed.remove(&path) {
+                Some(w) => w,
+                None => self.window(el, &path, estimate, scroll, bound_w, tx, force_all, flow),
+            };
+            let source = el.cold.rare_get_mut_if_some().and_then(|r| r.virtual_rows.take());
+            for (i, key) in w.renamed {
+                el.children[i].key.set_text(key);
+            }
+            if let Some((cols, cell_w)) = w.grid_columns {
+                let tracks = vec![(cell_w, 0.0); cols];
+                el.style.set_grid_columns(&tracks);
+            }
+            if w.horizontal {
+                el.style.set_pad_left(w.pad_start);
+                el.style.set_pad_right(w.pad_end);
+            } else {
+                el.style.set_pad_top(w.pad_start);
+                el.style.set_pad_bottom(w.pad_end);
+            }
+            self.populate_virtual_children(el, &path, source, inert, disabled, selection_off, freeze_while_selected, in_secure, group);
+            if let Some(id) = record_list_id {
+                el.cold_mut().virtual_flat = crate::el::VirtualFlat::Record(id);
+            }
+        } else if let Some(source) = el.cold.virtual_items.clone() {
+            assert!(el.children.is_empty(), "`.virtual_items(..)` at {path:?} builds its own items; it takes no children");
+            el.children = self.virtual_items.populate_rebuild(
+                &path,
+                source,
+                force_all,
+                self.focused,
+                self.key_diagnostics,
+                self.virtual_culled,
+            );
+            for c in &el.children {
+                el.flags.propagate_from(c.flags);
+            }
+        }
+        let scrolls_y = el.cold.scroll.is_some() && el.cold.scroll_axes.y();
+        let scrolls_x = el.cold.scroll.is_some() && el.cold.scroll_axes.x();
+        let bounds_x = crate::el::virtual_list::child_bounds_x(&el.style, scrolls_x, bound_w, &el.children);
+        let bounds = crate::el::virtual_list::child_bounds(&el.style, scrolls_y, bound, &el.children);
+        // A virtual stack windows against the nearest scroll viewport around it, its rows' lists
+        // included: a list in a row windows against the same viewport (`VirtualList::nested`).
+        let (scroll, sole_in_flow_idx) = ScrollCtx::step_for_children(scroll, path.as_str(), el, &el.children, scrolls_y, is_virtual, bound_w, bound, flow);
+        let child_sx = el.cold.scroll.is_some() && el.cold.scroll_axes.x();
+        let child_group = if el.flags.has(ElFlags::SELECTION_GROUP) { Some(path.as_str()) } else { group };
+        let mut child_flags = ElFlags::default();
+        for (i, child) in el.children.iter_mut().enumerate() {
+            if !child.flags.has(ElFlags::HAS_VIRTUAL) { continue; }
+            let child_scroll = scroll.map(|sc| ScrollCtx {
+                sole_child: sc.sole_child && sole_in_flow_idx == Some(i),
+                ..sc
+            });
+            let cb = (bounds_x.of(child), bounds.of(child));
+            self.window_tree_inner(child, &path, i, child_scroll, tx, force_all, cb, inert, disabled, selection_off, freeze_while_selected, in_secure, child_group, child_sx, keep_windows, in_region, flow);
+            child_flags.propagate_from(child.flags);
+        }
+        el.flags.propagate_from(child_flags);
+    }
+
+    #[inline]
+    fn can_keep_at(&self, path: &str, force_all: bool) -> bool {
+        !force_all && matches!(self.pass, Pass::First) && !self.retained.has_under(path)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn window_and_check_kept(
+        &mut self, el: &El, path: &str, estimate: f32, scroll: Option<ScrollCtx<'_>>,
+        el_bound_w: f32, list_group: Option<&str>, tx: &Tx, force_all: bool, flow: crate::el::Flow,
+    ) -> (bool, Window) {
+        let held = self.virtuals.get(path).is_some_and(|v| {
+            v.mounted.is_some() && v.selection.scope.group_path.as_deref() == list_group && v.row_reads.hold()
+        });
+        let w = match self.windowed.remove(path) {
+            Some(w) => w,
+            None => self.window(el, path, estimate, scroll, el_bound_w, tx, force_all, flow),
+        };
+        let v = self.virtuals.get_mut(path).expect("windowed");
+        (keeps::keeps_mounted(v, path, held, w.same, self.focused), w)
+    }
+
+    /// Whether memo placeholder `el` at `path` can stay one: a region's, flattened by the last
+    /// commit, whose virtual lists are index-built and mount the rows, at the padding, that commit
+    /// did (`VirtualList::mounted`), with what their rows read unchanged (`VirtualList::row_reads`)
+    /// and no focused or selected row built off screen. Its lists are windowed either way, once:
+    /// when it can't stay, `window_tree` applies these windows to the expanded subtree.
+    #[allow(clippy::too_many_arguments)]
+    fn keeps_windows(&mut self, el: &El, path: &str, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), group: Option<&str>, parent_flow: crate::el::Flow) -> bool {
+        let Some(built) = el.memo_built() else { return false };
+        if !built.region || !built.reusable || built.has_retained || !self.can_keep_at(path, force_all) || !crate::memo::flattened(built.id) || !memo_reuse::same_root_el(el, built, false) {
+            return false;
+        }
+        let mut lists = Vec::new();
+        // An outer memo that couldn't stay windowed these lists already: they apply as picked.
+        if !windowed_lists(el, path, scroll, bounds_xy, group, parent_flow, &mut lists)
+            || lists.iter().any(|(p, ..)| self.windowed.contains_key(p))
+        {
+            return false;
+        }
+        let Some(nested_candidates) = keeps::collect_nested_for_memo(self, path, &lists, tx.relayout) else {
+            return false;
+        };
+        let mut all_kept = true;
+        let mut kept = Vec::with_capacity(lists.len());
+        let mut outer_meta = Vec::with_capacity(if nested_candidates.is_empty() { 0 } else { lists.len() });
+        for (list_path, list_el, list_scroll, list_bound_w, list_group, list_flow) in lists {
+            let Some(estimate) = list_el.cold.virtual_estimate else { return false };
+            let (ok, w) = self.window_and_check_kept(list_el, &list_path, estimate, list_scroll.as_ref().map(OwnedScrollCtx::as_ref), list_bound_w, list_group.as_deref(), tx, force_all, list_flow);
+            all_kept &= ok;
+            self.windowed.insert(list_path.clone(), w);
+            if !nested_candidates.is_empty() { outer_meta.push((list_path.clone(), list_scroll, list_group)); }
+            kept.push(list_path);
+        }
+        if !all_kept {
+            return false;
+        }
+        let meta_refs: Vec<_> = outer_meta.iter().map(|(p, s, g)| keeps::OuterKeepMeta { path: p, scroll: s.as_ref().map(OwnedScrollCtx::as_ref), group: g.as_deref() }).collect();
+        let Some(kept_nested) = keeps::verify_nested_lists(self, &nested_candidates, &meta_refs, tx, force_all) else {
+            return false;
+        };
+        keeps::commit_kept_memo(self, kept, kept_nested);
+        true
+    }
+
+    /// Keeps a single `virtual_rows` list's mounted rows inside a kept `region` whose enclosing
+    /// placeholder could not stay whole (e.g. a sibling `text_input` or another list that moved).
+    #[allow(clippy::too_many_arguments)]
+    fn keeps_list_window(&mut self, el: &mut El, path: &str, estimate: f32, scroll: Option<ScrollCtx<'_>>, el_bound_w: f32, tx: &Tx, force_all: bool, group: Option<&str>, flow: crate::el::Flow) -> bool {
+        let Some(rows_id) = el.cold.virtual_rows.as_ref().map(|r| r.id) else { return false };
+        if !self.can_keep_at(path, force_all) || !crate::memo::flattened_list(rows_id.get()) || !crate::memo::el_flatten_reusable(el) {
+            return false;
+        }
+        let Some(nested_candidates) = keeps::collect_nested_for_list(self, path, tx.relayout) else {
+            return false;
+        };
+        let list_group = if el.flags.has(ElFlags::SELECTION_GROUP) { Some(path) } else { group };
+        let (ok, w) = self.window_and_check_kept(el, path, estimate, scroll, el_bound_w, list_group, tx, force_all, flow);
+        let meta = [keeps::OuterKeepMeta { path, scroll, group: list_group }];
+        let Some(kept_nested) = ok.then(|| keeps::verify_nested_lists(self, &nested_candidates, &meta, tx, force_all)).flatten() else {
+            self.windowed.insert(path.to_owned(), w);
+            return false;
+        };
+        keeps::commit_kept_single(self, path, kept_nested);
+        el.cold_mut().virtual_flat = crate::el::VirtualFlat::Reuse(rows_id);
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn populate_virtual_children(
+        &mut self,
+        el: &mut El,
+        path: &str,
+        source: Option<Rc<crate::el::virtual_rows::RowSource>>,
+        inert: bool,
+        disabled: bool,
+        selection_off: bool,
+        freeze_while_selected: bool,
+        in_secure: bool,
+        group: Option<&str>,
+    ) {
+        let state = self.app.states_ref();
+        let frozen_texts = self.frozen_texts;
+        let v = self.virtuals.get_mut(path).unwrap();
+        let list_group = if el.flags.has(ElFlags::SELECTION_GROUP) { Some(path.to_owned()) } else { group.map(str::to_owned) };
+        v.selection.scope = selectable::virtual_selection::Scope { group_path: list_group.clone(), inert, selection_off, freeze_while_selected, in_secure };
+        // Refill the kept rows' texts in place, so the vectors' allocations carry over and a
+        // builder that panics partway leaves what it already collected.
+        v.selection.pins.clear_texts();
+        // Dev's order: the rows kept from the last commit go before any builder runs, so a row
+        // holding a resource doesn't keep it through building its replacement.
+        v.selection.stored.clear();
+        if let Some(rows) = source {
+            if el.cold.focus.reveal_selected {
+                crate::el::virtual_rows::note_selected_row(v, el, path, self.pass.reveals());
+            }
+            // What the rows read, so a memo holding the list can keep them while it holds.
+            let ((), reads) = rows.record(|| {
+                #[cfg(debug_assertions)]
+                if v.append_only_fast {
+                    for i in v.mounted_indices() { v.check_append_row_key(path, i, self.commits, &rows, state); }
+                }
+                let quiet: Vec<bool> = v.mounted_indices().map(|i| v.mounts_quietly(i, self.commits)).collect();
+                let pinned_geom = pinned_header_geom(v);
+                let sticky_headers = v.sticky_headers.clone();
+                let full_rows = v.grid_full_rows.clone();
+                let full_row_w = v.grid_full_row_width();
+                let key_diagnostics = &mut *self.key_diagnostics;
+                let keys = &v.keys;
+                let mut repair_path = String::new();
+                let mut build = |i: usize| {
+                    let key = &keys[i];
+                    let tag = crate::memo::virtual_row_tag(path, key);
+                    let mut row = crate::memo::in_virtual_row(tag, || rows.build_row(state, i));
+                    // Memo rows already carry their key. Keep that allocation when it agrees
+                    // with the source; the source still wins over any different builder key.
+                    if row.key.as_deref() != Some(key.as_str()) { row.set_key(key.as_str()); }
+                    // The view's key repair ran before these rows existed.
+                    if crate::input::key_diagnostics::clean(&row) { return row; }
+                    repair_path.clear();
+                    repair_path.reserve(path.len() + 1 + key.len());
+                    repair_path.push_str(path);
+                    repair_path.push('/');
+                    repair_path.push_str(key);
+                    let duplicates = crate::input::key_diagnostics::repair_at(&mut row, &repair_path);
+                    key_diagnostics.record_duplicates(duplicates);
+                    row
+                };
+                // A focused field's row and a selection's pinned end rows are built unmounted.
+                let under = |f: &str| f.strip_prefix(path).is_some_and(|rest| rest.starts_with('/'));
+                let focused = v.focused_row.as_deref().filter(|_| self.focused.is_some_and(under))
+                    .and_then(|key| v.index_of(key)).filter(|&i| !v.is_mounted(i));
+                let pinned = unmounted_pinned_indices(v);
+                if let Some(i) = focused {
+                    let row = build(i);
+                    collect_virtual_inputs(&row, path, i, inert || disabled, self.virtual_inputs);
+                    if pinned.contains(&i) {
+                        collect_offscreen_pin(&mut v.selection.pins, &row, path, &v.keys[i], i, list_group.as_deref(), inert, selection_off, freeze_while_selected, in_secure, frozen_texts);
+                    }
+                }
+                for i in pinned {
+                    if Some(i) == focused { continue; }
+                    let row = build(i);
+                    collect_offscreen_pin(&mut v.selection.pins, &row, path, &v.keys[i], i, list_group.as_deref(), inert, selection_off, freeze_while_selected, in_secure, frozen_texts);
+                }
+                let mut row_flags = ElFlags::default();
+                el.children = v.mounted_indices().zip(quiet).map(|(i, quiet)| {
+                    let mut row = build(i);
+                    row_flags.propagate_from(row.flags);
+                    let is_sticky = sticky_headers.as_deref().is_some_and(|hs| hs.binary_search(&i).is_ok());
+                    let is_full_row = full_rows.as_deref().is_some_and(|fr| fr.binary_search_by_key(&i, |e| e.item).is_ok());
+                    finish_mounted_row(&mut row, i, pinned_geom, is_sticky, is_full_row.then_some(full_row_w), quiet);
+                    row
+                }).collect();
+                el.flags.propagate_from(row_flags);
+            });
+            for (i, row) in v.mounted_indices().zip(&el.children) {
+                v.set_row_no_anchor(i, row.cold.scroll_edges.no_anchor);
+            }
+            v.reanchor_if_excluded();
+            v.row_reads = reads;
+            // Rows a pass that doesn't commit built aren't the nodes a memo would keep.
+            if !self.committing { v.mounted = None; }
+            v.selection.pins.set_source(selectable::virtual_selection::Source::Rebuild(rows));
+        } else {
+            if self.pass.reveals() && el.cold.focus.reveal_selected {
+                let selected = el.children.iter().find(|c| c.cold.focus.selected).and_then(|c| c.key.to_string_opt());
+                if selected != v.selected_row {
+                    v.reveal_selected = selected.clone();
+                    v.selected_row = selected;
+                }
+            }
+            #[cfg(debug_assertions)]
+            crate::tooling::perf_warn::overbuilt(path, el.cold.virtual_source, el.children.len(), v.range.len());
+            let pinned = unmounted_pinned_indices(v);
+            for (i, child) in el.children.iter().enumerate() {
+                v.set_row_no_anchor(i, child.cold.scroll_edges.no_anchor);
+            }
+            v.reanchor_if_excluded();
+            let pinned_geom = pinned_header_geom(v);
+            let full_row_w = v.grid_full_row_width();
+            // Dev installs the stored source before the children loop, releasing the old indexed
+            // builder before the kept rows and copied texts it would overlap with.
+            v.selection.pins.set_source(selectable::virtual_selection::Source::Stored);
+            let mut row_flags = ElFlags::default();
+            el.children = std::mem::take(&mut el.children).into_iter().enumerate().filter_map(|(i, mut child)| {
+                if !v.is_mounted(i) {
+                    collect_virtual_inputs(&child, path, i, inert || disabled, self.virtual_inputs);
+                    if pinned.contains(&i) {
+                        collect_offscreen_pin(&mut v.selection.pins, &child, path, &v.keys[i], i, list_group.as_deref(), inert, selection_off, freeze_while_selected, in_secure, frozen_texts);
+                    }
+                    v.selection.stored.insert(i, child);
+                    return None;
+                }
+                row_flags.propagate_from(child.flags);
+                let is_sticky = v.is_sticky_header(i);
+                let full_row = v.is_grid_full_row(i).then_some(full_row_w);
+                let quiet = v.mounts_quietly(i, self.commits);
+                finish_mounted_row(&mut child, i, pinned_geom, is_sticky, full_row, quiet);
+                Some(child)
+            }).collect();
+            el.flags.propagate_from(row_flags);
+        }
+    }
+}
+
+fn unmounted_pinned_indices(v: &crate::el::virtual_list::VirtualList) -> Vec<usize> {
+    v.selection.pins.rows().iter().filter_map(|key| v.index_of(key)).filter(|&i| !v.is_mounted(i)).collect()
+}
+
+fn pinned_header_geom(v: &crate::el::virtual_list::VirtualList) -> Option<(usize, (f32, f32, f32))> {
+    v.pinned_header.map(|h| (h, (v.pad_top + (v.item_offset(h) - v.layout_origin) as f32, v.pad_left, v.pad_right)))
+}
+
+fn finish_mounted_row(row: &mut El, i: usize, pinned: Option<(usize, (f32, f32, f32))>, is_sticky: bool, full_row_w: Option<f32>, quiet: bool) {
+    if let Some((h, geom)) = pinned && h == i {
+        crate::el::virtual_rows::prepare_sticky_row(row, Some(geom));
+    } else {
+        if let Some(w) = full_row_w {
+            crate::el::virtual_rows::prepare_grid_full_row(row, w);
+        }
+        if is_sticky {
+            crate::el::virtual_rows::prepare_sticky_row(row, None);
+        }
+    }
+    row.flags.set(ElFlags::VIRTUAL_MOUNT, quiet);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_offscreen_pin(
+    pins: &mut selectable::virtual_selection::Pins, row: &El, path: &str, key: &str, index: usize,
+    list_group: Option<&str>, inert: bool, selection_off: bool, freeze_while_selected: bool,
+    in_secure: bool, frozen_texts: Option<&selectable::freeze::FrozenMap>,
+) {
+    let before = pins.texts().len();
+    selectable::virtual_selection::collect_row_into_pins(pins, row, path, key, index, list_group, inert, selection_off);
+    if let Some(fm) = frozen_texts && let Some((texts, _)) = pins.text_buffers() {
+        selectable::freeze::apply_frozen_offscreen(row, path, key, freeze_while_selected, in_secure, fm, &mut texts[before..]);
+    }
+}
+
+/// The first of `nodes` at `path` that `keep` takes, as a scan finds it, but through `path_ids`
+/// and `index` when they name a node at `path`: once `place` has run they index `nodes`.
+fn node_at(path_ids: &HashMap<types::NodePath, NodeId>, index: &NodeIndex, nodes: &[Node], path: &str, keep: impl Fn(&Node) -> bool) -> Option<usize> {
+    let scan = || nodes.iter().position(|n| n.path == path && keep(n));
+    let found = path_ids.get(path).and_then(|id| index.get(id)).copied()
+        .filter(|&i| nodes.get(i).is_some_and(|n| n.path == path && keep(n)))
+        .or_else(scan);
+    #[cfg(test)]
+    assert_eq!(found, scan(), "finding {path:?} through its id differs from a scan");
+    found
+}
+
+/// The direct children of `nodes[p]`, in order, found inside its subtree: the nodes after it
+/// whose parent is it or comes after it. A measured tree is in tree order, exits not yet added.
+fn children(nodes: &[Node], p: usize) -> impl Iterator<Item = usize> + '_ {
+    let found = (p + 1..nodes.len()).take_while(move |&j| nodes[j].parent() >= Some(p)).filter(move |&j| nodes[j].parent() == Some(p));
+    #[cfg(test)]
+    assert!(found.clone().eq((0..nodes.len()).filter(|&j| nodes[j].parent() == Some(p))), "node {p}'s children lie outside its subtree");
+    found
+}

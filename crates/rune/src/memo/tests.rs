@@ -68,9 +68,42 @@ fn an_unchanged_version_reuses_the_subtree_and_a_new_version_or_theme_builds() {
 }
 
 #[test]
+fn increased_contrast_rebuilds_memo_that_reads_nothing() {
+    BUILDS.set(0);
+    fn empty_memo_view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(200.0, 200.0).child(memo("static", 0u32, || counted(text("hello").key("t"))))
+    }
+    let mut rt = Runtime::new((), empty_memo_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(BUILDS.get(), 1);
+
+    commit(&mut rt);
+    assert_eq!(BUILDS.get(), 1, "unrelated commit reuses memo");
+
+    rt.set_system_increased_contrast(false);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(BUILDS.get(), 1, "unchanged increased contrast does not rebuild");
+
+    rt.set_system_increased_contrast(true);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(BUILDS.get(), 2, "turning increased contrast on rebuilds memo");
+
+    commit(&mut rt);
+    assert_eq!(BUILDS.get(), 2, "steady increased contrast reuses memo");
+
+    rt.set_system_increased_contrast(true);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(BUILDS.get(), 2, "redundant true does not rebuild");
+
+    rt.set_system_increased_contrast(false);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(BUILDS.get(), 3, "turning increased contrast off rebuilds memo");
+}
+
+#[test]
 fn a_view_panicking_inside_a_memo_leaves_no_scope_for_the_next_build() {
     let panicked = std::panic::catch_unwind(|| {
-        let _scope = enter(MemoCache::default(), Env::new(true, 1.0), crate::SystemAccent::DEFAULT, false, false, 0, true, [0; 5], None, LayoutRects::default());
+        let _scope = enter(MemoCache::default(), Env::new(true, 1.0), crate::SystemAccent::DEFAULT, false, false, false, 0, true, [0; 6], (200.0, 200.0), crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)), None, LayoutRects::default());
         memo("outer", 0, || memo("inner", 0, || panic!("view panicked")))
     });
     assert!(panicked.is_err());
@@ -219,6 +252,7 @@ fn virtual_rows_scroll_out_and_back_in_without_building() {
 #[test]
 fn a_focused_field_in_an_offscreen_memo_row_keeps_focus_and_typing() {
     use crate::{TextEdit, TextStyle, text_input};
+    #[allow(clippy::ptr_arg, reason = "the view's state type is the signature's, by reference")]
     fn view(s: &Vec<TextEdit>, _: &mut Cx<Vec<TextEdit>>) -> El {
         col().key("viewport").size(200.0, 200.0).scroll(ScrollSpec { stick_bottom: false }).clip_soft(0.0)
             .child(col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(40.0)
@@ -457,6 +491,37 @@ fn region_debug_check_redacts_secure_text() {
         warnings.iter().all(|w| !w.contains("alpha-region-secret") && !w.contains("beta-region-secret")),
         "region debug warnings leaked secure text: {warnings:?}"
     );
+}
+
+#[test]
+fn dedup_states_preserves_sorted_unique_and_keeps_latest_version_on_duplicates() {
+    let mut sorted = vec![(1, 0), (2, 4), (5, 1)];
+    dedup_states(&mut sorted);
+    assert_eq!(sorted, vec![(1, 0), (2, 4), (5, 1)]);
+
+    let mut dupes = vec![(5, 1), (2, 3), (5, 4), (2, 7), (1, 0), (5, 2)];
+    dedup_states(&mut dupes);
+    assert_eq!(dupes, vec![(1, 0), (2, 7), (5, 4)]);
+}
+
+#[test]
+fn digest_hashes_input_in_a_single_pass_with_distinct_lanes() {
+    struct Counted<'a> {
+        payload: &'a str,
+        passes: std::cell::Cell<usize>,
+    }
+    impl Hash for Counted<'_> {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.passes.set(self.passes.get() + 1);
+            self.payload.hash(state);
+        }
+    }
+    let item = Counted { payload: "single-pass-memo-digest", passes: std::cell::Cell::new(0) };
+    let (h1, h2) = digest(&item);
+    assert_eq!(item.passes.get(), 1, "digest must traverse input exactly once");
+    assert_ne!(h1, h2, "two independent SipHash lanes should differ");
+    assert_eq!((h1, h2), digest(&"single-pass-memo-digest"));
+    assert_ne!((h1, h2), digest(&"other-memo-digest"));
 }
 
 /// `cargo test -p rune --profile perf --lib memo_build_time -- --ignored --nocapture`

@@ -3,7 +3,7 @@
 //! the current session and bind the new full set in a fresh session, and removing the last
 //! shortcut closes the session without rebinding.
 use super::{
-    Backend, Shortcut, ShortcutDetails, ShortcutError, ShortcutId, Sink,
+    Backend, Shortcut, ShortcutDetails, ShortcutError, ShortcutId, ShortcutPhase, Sink,
     wayland_session::{self, BindOutcome, Effect, Event, PortalShortcut, State},
 };
 use crate::{
@@ -32,6 +32,8 @@ enum Command {
 }
 pub(super) struct Native { commands: Option<Sender<Command>>, worker: Option<JoinHandle<()>> }
 
+#[cold]
+#[inline(never)]
 fn dbus_error(e: zbus::Error) -> ShortcutError {
     if portal::is_unavailable(&e) {
         return ShortcutError::Unsupported;
@@ -97,7 +99,7 @@ async fn bind_set(
         ("handle_token", Value::from(create.as_str())),
         ("session_handle_token", Value::from(session_token.as_str())),
     ]);
-    let response = request(conn, portal_proxy, &create, "CreateSession", &(options,), &cancel).await?;
+    let response = Box::pin(request(conn, portal_proxy, &create, "CreateSession", &(options,), &cancel)).await?;
     let value = response.get("session_handle").ok_or_else(|| ShortcutError::Backend("portal omitted session_handle".into()))?;
     let session = if let Ok(path) = <&str>::try_from(value) {
         OwnedObjectPath::try_from(path.to_owned()).map_err(|e| ShortcutError::Backend(e.to_string()))?
@@ -114,7 +116,7 @@ async fn bind_set(
         ]);
         (s.portal_id.as_str(), info)
     }).collect();
-    match request(conn, portal_proxy, &bind_token, "BindShortcuts", &(&session, entries, "", options), &cancel).await {
+    match Box::pin(request(conn, portal_proxy, &bind_token, "BindShortcuts", &(&session, entries, "", options), &cancel)).await {
         Ok(response) => {
             let bound_portal_ids = response.get("shortcuts").and_then(|v| v.try_clone().ok())
                 .and_then(|v| Vec::<(String, HashMap<String, OwnedValue>)>::try_from(v).ok())
@@ -123,7 +125,7 @@ async fn bind_set(
             Ok(BindOutcome { session, bound_portal_ids })
         }
         Err(e) => {
-            close(conn, &session).await.ok();
+            Box::pin(close(conn, &session)).await.ok();
             Err(e)
         }
     }
@@ -149,12 +151,12 @@ async fn apply_effects(
 ) {
     for effect in effects {
         match effect {
-            Effect::CloseSession(session) => { close(conn, &session).await.ok(); }
+            Effect::CloseSession(session) => { Box::pin(close(conn, &session)).await.ok(); }
             Effect::Bind { attempt, shortcuts } => {
                 let (cancel_tx, cancel_rx) = async_channel::bounded::<()>(1);
                 let (conn, portal, done_tx) = (conn.clone(), portal.clone(), done_tx.clone());
                 let task = local.spawn(async move {
-                    let result = bind_set(&conn, &portal, &shortcuts, cancel_rx).await;
+                    let result = Box::pin(bind_set(&conn, &portal, &shortcuts, cancel_rx)).await;
                     done_tx.try_send((attempt, result)).ok();
                 });
                 *in_flight = Some((attempt, cancel_tx, task));
@@ -171,7 +173,8 @@ async fn apply_effects(
             }
             Effect::ReplyRegister { reply, results } => { reply.send(results).ok(); }
             Effect::ReplyUnregister { reply, result } => { reply.send(result).ok(); }
-            Effect::Activate { id, token } => sink(id, token),
+            Effect::Activate { id, token } => sink(id, ShortcutPhase::Pressed, token),
+            Effect::Deactivate { id } => sink(id, ShortcutPhase::Released, None),
         }
     }
 }
@@ -184,11 +187,11 @@ async fn watch_session_closed(
     match state {
         State::Bound { session, .. } => {
             if session_closed.as_ref().is_some_and(|(path, _)| path == session) { return; }
-            *session_closed = async {
+            *session_closed = Box::pin(async {
                 let proxy = Proxy::new(conn, DEST, session.clone(), "org.freedesktop.portal.Session").await.ok()?;
                 let stream = proxy.receive_signal("Closed").await.ok()?;
                 Some((session.clone(), stream))
-            }.await;
+            }).await;
         }
         _ => { *session_closed = None; }
     }
@@ -201,7 +204,7 @@ impl Native {
         let worker = std::thread::Builder::new().name("rune-shortcuts-portal".into()).spawn(move || {
             let local = LocalExecutor::new();
             async_io::block_on(local.run(async {
-                let setup = portal::timeout(RPC_TIMEOUT, async {
+                let setup = portal::timeout(RPC_TIMEOUT, Box::pin(async {
                     // No session bus means this desktop cannot supply the portal.
                     let conn = Connection::session().await.map_err(|_| ShortcutError::Unsupported)?;
                     portal::register_app_id(&conn).await;
@@ -209,10 +212,11 @@ impl Native {
                     // Some portal frontends report InvalidArgs rather than UnknownInterface
                     // when a backend for this interface is absent. The property is fixed here.
                     let _: u32 = portal.get_property("version").await.map_err(|_| ShortcutError::Unsupported)?;
-                    let events = portal.receive_signal("Activated").await.map_err(dbus_error)?;
-                    Ok::<_, ShortcutError>((conn, portal, events))
-                }).await.unwrap_or(Err(ShortcutError::Unsupported));
-                let (conn, portal, mut events) = match setup {
+                    let activated = portal.receive_signal("Activated").await.map_err(dbus_error)?;
+                    let deactivated = portal.receive_signal("Deactivated").await.map_err(dbus_error)?;
+                    Ok::<_, ShortcutError>((conn, portal, activated, deactivated))
+                })).await.unwrap_or(Err(ShortcutError::Unsupported));
+                let (conn, portal, mut activated, mut deactivated) = match setup {
                     Ok(v) => { ready.send(Ok(())).ok(); v }
                     Err(e) => { ready.send(Err(e)).ok(); return; }
                 };
@@ -225,6 +229,7 @@ impl Native {
                     Command(Option<Command>),
                     BindDone(Option<BindDone>),
                     Activated(Option<zbus::Message>),
+                    Deactivated(Option<zbus::Message>),
                     SessionClosed(OwnedObjectPath),
                 }
                 loop {
@@ -239,7 +244,8 @@ impl Native {
                     };
                     let next = async { Wake::Command(receiver.recv().await.ok()) }
                         .or(async { Wake::BindDone(done_rx.recv().await.ok()) })
-                        .or(async { Wake::Activated(events.next().await) })
+                        .or(async { Wake::Activated(activated.next().await) })
+                        .or(async { Wake::Deactivated(deactivated.next().await) })
                         .or(wait_closed)
                         .await;
                     let event = match next {
@@ -258,11 +264,17 @@ impl Native {
                             let token = options.get("activation_token").and_then(|v| <&str>::try_from(v).ok()).map(str::to_owned);
                             Event::Activated { session, portal_id, token }
                         }
+                        Wake::Deactivated(Some(event)) => {
+                            let Ok((session, portal_id, _, _)) = event.body().deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>() else {
+                                continue;
+                            };
+                            Event::Deactivated { session, portal_id }
+                        }
                         Wake::SessionClosed(session) => {
                             session_closed = None;
                             Event::SessionClosed { session }
                         }
-                        Wake::Command(None) | Wake::Activated(None) | Wake::BindDone(None) => {
+                        Wake::Command(None) | Wake::Activated(None) | Wake::Deactivated(None) | Wake::BindDone(None) => {
                             drop(session_closed.take());
                             let effects = wayland_session::step(&mut seq, &mut state, Event::Shutdown);
                             apply_effects(effects, &conn, &portal, &local, &done_tx, &mut in_flight, &sink).await;
@@ -336,9 +348,20 @@ mod tests {
     #[test]
     fn missing_portal_is_unsupported() {
         let fdo = |e| zbus::Error::FDO(Box::new(e));
+        let method_err = |name: &str| {
+            let call = zbus::Message::method_call("/", "BindShortcuts").unwrap().build(&()).unwrap();
+            let reply = zbus::Message::error(&call.header(), name).unwrap().build(&"portal").unwrap();
+            zbus::Error::from(reply)
+        };
         assert_eq!(dbus_error(fdo(fdo::Error::ServiceUnknown("portal".into()))), ShortcutError::Unsupported);
         assert_eq!(dbus_error(fdo(fdo::Error::UnknownMethod("BindShortcuts".into()))), ShortcutError::Unsupported);
         assert_eq!(dbus_error(fdo(fdo::Error::SpawnChildExited("portal".into()))), ShortcutError::Unsupported);
         assert!(matches!(dbus_error(fdo(fdo::Error::Failed("x".into()))), ShortcutError::Backend(_)));
+        assert_eq!(dbus_error(method_err("org.freedesktop.DBus.Error.ServiceUnknown")), ShortcutError::Unsupported);
+        assert_eq!(dbus_error(method_err("org.freedesktop.DBus.Error.UnknownMethod")), ShortcutError::Unsupported);
+        assert_eq!(dbus_error(method_err("org.freedesktop.DBus.Error.Spawn.ChildExited")), ShortcutError::Unsupported);
+        assert_eq!(dbus_error(method_err("org.freedesktop.portal.Error.Exist")), ShortcutError::Conflict);
+        assert_eq!(dbus_error(method_err("org.freedesktop.portal.Error.NotAllowed")), ShortcutError::PermissionDenied);
+        assert!(matches!(dbus_error(method_err("org.freedesktop.DBus.Error.Failed")), ShortcutError::Backend(_)));
     }
 }

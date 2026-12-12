@@ -51,6 +51,31 @@ pub struct FontMetrics {
     pub x_height: Option<f32>,
 }
 
+#[cfg(feature = "std")]
+type FontMetricsMemo = Vec<(
+    u64,
+    u32,
+    fontique::Synthesis,
+    u32,
+    Vec<parlance::FontVariation>,
+    Option<FontMetrics>,
+)>;
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    static FONT_METRICS_MEMO: core::cell::RefCell<FontMetricsMemo> =
+        const { core::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn trim_font_metrics_memo() {
+    #[cfg(feature = "std")]
+    let _ = FONT_METRICS_MEMO.try_with(|cell| {
+        if let Ok(mut memo) = cell.try_borrow_mut() {
+            *memo = Vec::new();
+        }
+    });
+}
+
 impl FontMetrics {
     /// Metrics to use when no font is available at all.
     ///
@@ -83,21 +108,23 @@ impl FontMetrics {
         // table asks for the same few again in every layout (Rune: vendor/parley_engine.patch).
         #[cfg(feature = "std")]
         {
-            type Memo = Vec<(u64, u32, fontique::Synthesis, u32, Vec<parlance::FontVariation>, Option<FontMetrics>)>;
-            std::thread_local! {
-                static MEMO: core::cell::RefCell<Memo> = const { core::cell::RefCell::new(Vec::new()) };
-            }
             let (id, index, size) = (font.font.data.id(), font.font.index, font_size.to_bits());
-            let found = MEMO.with_borrow(|memo| {
+            let found = FONT_METRICS_MEMO.with_borrow(|memo| {
                 memo.iter()
-                    .find(|m| m.0 == id && m.1 == index && m.2 == font.synthesis && m.3 == size && m.4 == variations)
+                    .find(|m| {
+                        m.0 == id
+                            && m.1 == index
+                            && m.2 == font.synthesis
+                            && m.3 == size
+                            && m.4 == variations
+                    })
                     .map(|m| m.5)
             });
             if let Some(metrics) = found {
                 return metrics;
             }
             let metrics = Self::compute_from_font_instance(font, font_size, variations);
-            MEMO.with_borrow_mut(|memo| {
+            FONT_METRICS_MEMO.with_borrow_mut(|memo| {
                 if memo.len() >= 64 {
                     memo.remove(0);
                 }
@@ -105,7 +132,25 @@ impl FontMetrics {
             });
             return metrics;
         }
+        #[cfg(not(feature = "std"))]
         Self::compute_from_font_instance(font, font_size, variations)
+    }
+
+    /// Number of entries currently cached in this thread's [`Self`] memo
+    /// (Rune: `vendor/parley_engine.patch`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn memo_len() -> usize {
+        #[cfg(feature = "std")]
+        {
+            FONT_METRICS_MEMO
+                .try_with(|cell| cell.try_borrow().map_or(0, |memo| memo.len()))
+                .unwrap_or(0)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            0
+        }
     }
 
     fn compute_from_font_instance(
@@ -194,14 +239,14 @@ impl ShapedText {
         Self::default()
     }
 
-    /// Reserve capacity for at least `additional_chars` more characters.
+    /// Reserve exact capacity for `additional_chars` characters and clusters.
     ///
-    /// This speculatively reserves capacity for `additional_chars` more clusters and glyphs.
+    /// Out-of-line `glyphs` stay unreserved until a multi-glyph or non-zero-offset cluster
+    /// pushes into them, since single-glyph zero-offset clusters inline into [`ShapedCluster`].
     #[inline]
     pub(crate) fn reserve(&mut self, additional_chars: usize) {
-        self.characters.reserve(additional_chars);
-        self.shaped_clusters.reserve(additional_chars);
-        self.glyphs.reserve(additional_chars);
+        self.characters.reserve_exact(additional_chars);
+        self.shaped_clusters.reserve_exact(additional_chars);
     }
 
     /// Clear the result while retaining capacity.
@@ -295,6 +340,41 @@ impl ShapedText {
         &self.normalized_coords
     }
 
+    /// Allocated capacity of the character buffer (Rune: `vendor/parley_engine.patch`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn characters_capacity(&self) -> usize {
+        self.characters.capacity()
+    }
+
+    /// Allocated capacity of the shaped cluster buffer (Rune: `vendor/parley_engine.patch`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn shaped_clusters_capacity(&self) -> usize {
+        self.shaped_clusters.capacity()
+    }
+
+    /// Allocated capacity of the out-of-line glyph buffer (Rune: `vendor/parley_engine.patch`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn glyphs_capacity(&self) -> usize {
+        self.glyphs.capacity()
+    }
+
+    /// Allocated capacity of the shaped run buffer (Rune: `vendor/parley_engine.patch`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn runs_capacity(&self) -> usize {
+        self.runs.capacity()
+    }
+
+    /// Allocated capacity of the font table buffer (Rune: `vendor/parley_engine.patch`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn fonts_capacity(&self) -> usize {
+        self.fonts.capacity()
+    }
+
     #[expect(clippy::cast_possible_truncation, reason = "Deferred")]
     pub(crate) fn push_run(
         &mut self,
@@ -332,6 +412,9 @@ impl ShapedText {
             .position(|f| f == font)
             .unwrap_or_else(|| {
                 let index = self.fonts.len();
+                if self.fonts.is_empty() {
+                    self.fonts.reserve_exact(1);
+                }
                 self.fonts.push(font.clone());
                 index
             });
@@ -404,6 +487,9 @@ impl ShapedText {
             .map(|cluster| cluster.advance)
             .sum();
 
+        if self.runs.is_empty() {
+            self.runs.reserve_exact(1);
+        }
         self.runs.push(ShapedRun {
             range,
             font_size: options.font_size,
@@ -483,6 +569,11 @@ fn process_shaped_clusters<'a>(
     }
 
     /// Flush `cluster`, whose characters end at `char_end`, onto `shaped_clusters`.
+    ///
+    /// A pathological cluster spanning more than [`ShapedCluster::MAX_CHAR_LEN`] (511) characters
+    /// is split into contiguous chunks of at most `MAX_CHAR_LEN` characters: the first chunk
+    /// carries the cluster's glyphs and advance, and continuation chunks carry zero glyphs and
+    /// zero advance while preserving each chunk's first-character flags.
     #[expect(clippy::cast_possible_truncation, reason = "Deferred")]
     fn flush(
         cluster: &mut Cluster,
@@ -490,26 +581,35 @@ fn process_shaped_clusters<'a>(
         characters: &[Character],
         shaped_clusters: &mut Vec<ShapedCluster>,
     ) {
-        let first_character = &characters[cluster.characters_start];
-        let is_newline = first_character.whitespace == Whitespace::Newline;
-        let (glyph_offset, glyph_len, inline_glyph, advance) = if is_newline {
-            // Elide glyphs of newlines.
-            (cluster.glyphs_start as u32, 0, false, 0.)
-        } else if let Some(inline_glyph) = cluster.inline_glyph.take() {
-            (inline_glyph.id, 1, true, cluster.advance)
-        } else {
-            (
-                cluster.glyphs_start as u32,
-                cluster.glyphs as u8,
-                false,
-                cluster.advance,
-            )
-        };
+        let mut chunk_start = cluster.characters_start;
+        let mut first_chunk = true;
+        loop {
+            let chunk_end = chunk_start
+                .saturating_add(ShapedCluster::MAX_CHAR_LEN)
+                .min(char_end);
+            let first_character = &characters[chunk_start];
+            let (glyph_offset, glyph_len, inline_glyph, advance) = if first_chunk {
+                first_chunk = false;
+                let is_newline = first_character.whitespace == Whitespace::Newline;
+                if is_newline {
+                    // Elide glyphs of newlines.
+                    (cluster.glyphs_start as u32, 0, false, 0.)
+                } else if let Some(inline_glyph) = cluster.inline_glyph.take() {
+                    (inline_glyph.id, 1, true, cluster.advance)
+                } else {
+                    (
+                        cluster.glyphs_start as u32,
+                        cluster.glyphs as u8,
+                        false,
+                        cluster.advance,
+                    )
+                }
+            } else {
+                (cluster.glyphs_start as u32, 0, false, 0.)
+            };
 
-        shaped_clusters.push(ShapedCluster {
-            chars_range: (cluster.characters_start as u32, char_end as u32),
-            style_index: first_character.style_index,
-            flags: ShapedClusterFlags::new(glyph_len)
+            let char_len = chunk_end.saturating_sub(chunk_start);
+            let flags = ShapedClusterFlags::new(glyph_len)
                 .with_grapheme_start(first_character.grapheme_start)
                 // TODO: fill with actual shaping data (`parley` currently just ignores this)
                 .with_safe_to_break_before(false)
@@ -517,10 +617,22 @@ fn process_shaped_clusters<'a>(
                 .with_first_char(
                     first_character.flags.is_soft_wrap_opportunity(),
                     first_character.whitespace,
-                ),
-            glyph_offset,
-            advance,
-        });
+                );
+            let packed_start = u32::try_from(chunk_start).unwrap_or(u32::MAX);
+            shaped_clusters.push(ShapedCluster::new(
+                packed_start,
+                char_len as u32,
+                first_character.style_index,
+                glyph_offset,
+                flags,
+                advance,
+            ));
+
+            if chunk_end >= char_end {
+                break;
+            }
+            chunk_start = chunk_end;
+        }
     }
 
     let mut cluster = Cluster {

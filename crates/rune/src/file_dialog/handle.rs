@@ -18,6 +18,28 @@ pub trait FileHandleProvider: Send + Sync {
     fn writer(&self) -> io::Result<Box<dyn Write + Send>> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "this file handle is read-only"))
     }
+
+    /// The file's MIME type when known (for example `"image/png"`), or `None` when unknown.
+    fn mime(&self) -> Option<&str> {
+        None
+    }
+
+    /// The file's size in bytes when known without reading, or `None` when unknown.
+    fn size(&self) -> Option<u64> {
+        None
+    }
+
+    /// Reads up to `len` bytes starting at byte `offset` from the start of the file.
+    ///
+    /// Returns fewer than `len` bytes (or an empty `Vec`) when `offset` reaches or passes EOF,
+    /// and an empty `Vec` when `len == 0`.
+    ///
+    /// The default implementation opens [`reader`](Self::reader), discards up to `offset` bytes
+    /// into [`io::sink`], and reads at most `len` bytes. Providers backed by seekable files or
+    /// random-access handles should override this to seek directly without reading skipped bytes.
+    fn read_range(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        read_stream_range(self.reader()?, offset, len)
+    }
 }
 
 /// A platform-neutral handle to a file chosen through [`Tx::pick_file`](crate::Tx::pick_file),
@@ -33,33 +55,38 @@ pub trait FileHandleProvider: Send + Sync {
 ///
 /// Handles are cheaply [`Clone`]able, [`Send`] + [`Sync`], and scoped to the current session/task
 /// (not persisted across launches). Run blocking I/O ([`reader`](Self::reader),
-/// [`writer`](Self::writer), [`read_bytes`](Self::read_bytes), [`write_bytes`](Self::write_bytes))
+/// [`writer`](Self::writer), [`read_bytes`](Self::read_bytes),
+/// [`read_range_bytes`](Self::read_range_bytes), [`write_bytes`](Self::write_bytes))
 /// on a worker thread ([`Latest`](crate::Latest) or [`task::spawn`](crate::task::spawn)), never
-/// on the UI thread. Async [`read`](Self::read) and [`write`](Self::write) work on every target,
-/// including browsers without JSPI.
+/// on the UI thread. Async [`read`](Self::read), [`read_range`](Self::read_range), and
+/// [`write`](Self::write) work on every target, including browsers without JSPI.
 #[derive(Clone)]
 pub struct FileHandle(Arc<Inner>);
 
 struct Inner {
     name: String,
+    mime: Option<String>,
+    size: Option<u64>,
     backend: Backend,
 }
 
+#[cfg(target_arch = "wasm32")]
+struct WebPickedFile(u32);
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for WebPickedFile {
+    fn drop(&mut self) {
+        js::release_picked_file(self.0);
+    }
+}
+
+#[derive(Clone)]
 enum Backend {
     Path(PathBuf),
     Memory(Arc<Mutex<Vec<u8>>>),
     Provider(Arc<dyn FileHandleProvider>),
     #[cfg(target_arch = "wasm32")]
-    Web { id: u32 },
-}
-
-impl Drop for Inner {
-    fn drop(&mut self) {
-        #[cfg(target_arch = "wasm32")]
-        if let Backend::Web { id } = self.backend {
-            js::release_picked_file(id);
-        }
-    }
+    Web(Arc<WebPickedFile>),
 }
 
 impl FileHandle {
@@ -73,7 +100,7 @@ impl FileHandle {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        Self(Arc::new(Inner { name, backend: Backend::Path(path) }))
+        Self(Arc::new(Inner { name, mime: None, size: None, backend: Backend::Path(path) }))
     }
 
     /// Creates an in-memory handle with no filesystem path, for tests and headless fixtures.
@@ -82,6 +109,8 @@ impl FileHandle {
     pub fn from_bytes(name: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
         Self(Arc::new(Inner {
             name: name.into(),
+            mime: None,
+            size: None,
             backend: Backend::Memory(Arc::new(Mutex::new(bytes.into()))),
         }))
     }
@@ -91,19 +120,86 @@ impl FileHandle {
     pub fn from_provider(name: impl Into<String>, provider: impl FileHandleProvider + 'static) -> Self {
         Self(Arc::new(Inner {
             name: name.into(),
+            mime: None,
+            size: None,
             backend: Backend::Provider(Arc::new(provider)),
         }))
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub(crate) fn from_web(id: u32, name: String) -> Self {
-        Self(Arc::new(Inner { name, backend: Backend::Web { id } }))
+    pub(crate) fn from_web(id: u32, name: String, mime: Option<String>, size: Option<u64>) -> Self {
+        let mime = mime.filter(|m| !m.is_empty());
+        Self(Arc::new(Inner {
+            name,
+            mime,
+            size,
+            backend: Backend::Web(Arc::new(WebPickedFile(id))),
+        }))
+    }
+
+    /// Returns a handle sharing the same backing file with its MIME type set to `mime`
+    /// (or cleared to `None` when `mime` is empty).
+    pub fn with_mime(self, mime: impl Into<String>) -> Self {
+        let mime = mime.into();
+        let mime = (!mime.is_empty()).then_some(mime);
+        Self(Arc::new(Inner {
+            name: self.0.name.clone(),
+            mime,
+            size: self.0.size,
+            backend: self.0.backend.clone(),
+        }))
     }
 
     /// The file's display name (for example `"export.csv"`), without any directory prefix when
     /// known.
     pub fn name(&self) -> &str {
         &self.0.name
+    }
+
+    /// The file's extension from [`name`](Self::name) (without a leading `.`), or `None` when
+    /// the name has no extension.
+    pub fn extension(&self) -> Option<&str> {
+        Path::new(&self.0.name).extension().and_then(|e| e.to_str())
+    }
+
+    /// The file's MIME type when known (for example `"image/png"`), or `None` when unknown.
+    ///
+    /// On web, populated from the browser `File.type` when non-empty. Custom providers report
+    /// [`FileHandleProvider::mime`]. Path-backed and in-memory handles return `None` unless
+    /// annotated with [`with_mime`](Self::with_mime).
+    pub fn mime(&self) -> Option<&str> {
+        self.0.mime.as_deref().filter(|m| !m.is_empty()).or_else(|| match &self.0.backend {
+            Backend::Provider(provider) => provider.mime().filter(|m| !m.is_empty()),
+            _ => None,
+        })
+    }
+
+    /// The file's size in bytes when known, or `None` when unavailable.
+    ///
+    /// Browser handles return `File.size`, in-memory handles return the current buffer length,
+    /// custom providers return [`FileHandleProvider::size`], and desktop path-backed handles
+    /// query filesystem metadata.
+    pub fn size(&self) -> Option<u64> {
+        if let Some(size) = self.0.size {
+            return Some(size);
+        }
+        match &self.0.backend {
+            Backend::Memory(buf) => Some(buf.lock().unwrap_or_else(|e| e.into_inner()).len() as u64),
+            Backend::Provider(provider) => provider.size(),
+            Backend::Path(path) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    std::fs::metadata(path).ok().map(|m| m.len())
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = path;
+                    None
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            Backend::Web(_) => None,
+        }
     }
 
     /// The local filesystem path when this handle is path-backed (desktop hosts, headless path
@@ -113,16 +209,17 @@ impl FileHandle {
             Backend::Path(path) => Some(path.as_path()),
             Backend::Memory(_) | Backend::Provider(_) => None,
             #[cfg(target_arch = "wasm32")]
-            Backend::Web { .. } => None,
+            Backend::Web(_) => None,
         }
     }
 
     /// On web (`wasm32`), returns the underlying browser `File` or `FileSystemFileHandle`
-    /// without copying it into Wasm memory, if this handle was created by the web file picker.
+    /// without copying it into Wasm memory, if this handle was created by the web file picker or
+    /// canvas file drop.
     #[cfg(target_arch = "wasm32")]
     pub fn js_file(&self) -> Option<wasm_bindgen::JsValue> {
-        match self.0.backend {
-            Backend::Web { id } => Some(js::picked_file(id)).filter(|v| !v.is_undefined()),
+        match &self.0.backend {
+            Backend::Web(web) => Some(js::picked_file(web.0)).filter(|v| !v.is_undefined()),
             _ => None,
         }
     }
@@ -151,7 +248,7 @@ impl FileHandle {
             }
             Backend::Provider(provider) => provider.reader(),
             #[cfg(target_arch = "wasm32")]
-            Backend::Web { id } => Ok(Box::new(io::Cursor::new(web_read_blocking(*id)?))),
+            Backend::Web(web) => Ok(Box::new(io::Cursor::new(web_read_blocking(web.0)?))),
         }
     }
 
@@ -180,11 +277,11 @@ impl FileHandle {
             }
             Backend::Provider(provider) => provider.writer(),
             #[cfg(target_arch = "wasm32")]
-            Backend::Web { id } => {
+            Backend::Web(web) => {
                 if !rune_core::task::can_wait() {
                     return Err(web_non_jspi_error());
                 }
-                Ok(Box::new(WebWriter { id: *id, buf: Vec::new(), dirty: true }))
+                Ok(Box::new(WebWriter { id: web.0, buf: Vec::new(), dirty: true }))
             }
         }
     }
@@ -214,7 +311,37 @@ impl FileHandle {
                 Ok(out)
             }
             #[cfg(target_arch = "wasm32")]
-            Backend::Web { id } => web_read_blocking(*id),
+            Backend::Web(web) => web_read_blocking(web.0),
+        }
+    }
+
+    /// Reads up to `len` bytes starting at byte `offset`, blocking the calling worker thread.
+    ///
+    /// Returns fewer than `len` bytes (or an empty `Vec`) when `offset` reaches or passes EOF,
+    /// and an empty `Vec` when `len == 0`. On `wasm32`, slices only the requested byte range via
+    /// `Blob.slice` instead of loading the entire file into memory; browser-picked handles require
+    /// JSPI task work for blocking I/O (use async [`read_range`](Self::read_range) when JSPI is
+    /// unavailable), and `offset + len` must fit within JavaScript's safe integer range
+    /// (`<= 2^53 - 1`).
+    pub fn read_range_bytes(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        match &self.0.backend {
+            #[cfg(not(target_arch = "wasm32"))]
+            Backend::Path(path) => {
+                let mut file = std::fs::File::open(path)?;
+                read_file_range(&mut file, offset, len)
+            }
+            #[cfg(target_arch = "wasm32")]
+            Backend::Path(_) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "local filesystem paths are unsupported on web",
+            )),
+            Backend::Memory(buf) => {
+                let guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+                Ok(read_slice_range(&guard, offset, len))
+            }
+            Backend::Provider(provider) => provider.read_range(offset, len),
+            #[cfg(target_arch = "wasm32")]
+            Backend::Web(web) => web_read_range_blocking(web.0, offset, len),
         }
     }
 
@@ -247,7 +374,7 @@ impl FileHandle {
                 w.flush()
             }
             #[cfg(target_arch = "wasm32")]
-            Backend::Web { id } => web_write_blocking(*id, bytes),
+            Backend::Web(web) => web_write_blocking(web.0, bytes),
         }
     }
 
@@ -255,7 +382,9 @@ impl FileHandle {
     ///
     /// On native targets this runs on Rune's background task pool so it does not block the caller's
     /// thread or UI event loop. On `wasm32` it awaits the browser `File` / `FileSystemFileHandle`
-    /// directly and works both with and without JSPI.
+    /// directly and works both with and without JSPI. For large files (especially on web, where
+    /// whole-file reads copy the entire file into Wasm memory), prefer
+    /// [`read_range`](Self::read_range) to stream in fixed-size chunks.
     pub async fn read(&self) -> io::Result<Vec<u8>> {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -265,8 +394,35 @@ impl FileHandle {
         #[cfg(target_arch = "wasm32")]
         {
             match &self.0.backend {
-                Backend::Web { id } => web_read_async(*id).await,
+                Backend::Web(web) => web_read_async(web.0).await,
                 _ => self.read_bytes(),
+            }
+        }
+    }
+
+    /// Asynchronously reads up to `len` bytes starting at byte `offset` without loading the entire
+    /// file into memory.
+    ///
+    /// Returns fewer than `len` bytes (or an empty `Vec`) when `offset` reaches or passes EOF,
+    /// and an empty `Vec` when `len == 0`. Call in a loop advancing
+    /// `offset = offset.saturating_add(chunk.len() as u64)` until an empty `Vec` is returned to
+    /// stream large files in fixed-size chunks with peak memory proportional to one chunk.
+    ///
+    /// On native targets this runs on Rune's background task pool so it does not block the caller's
+    /// thread or UI event loop. On `wasm32` it slices only the requested byte window via
+    /// `Blob.slice(offset, offset + len)` and awaits `arrayBuffer()` on that slice alone, working
+    /// both with and without JSPI (`offset + len` must fit within `2^53 - 1`).
+    pub async fn read_range(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let handle = self.clone();
+            spawn_io(move || handle.read_range_bytes(offset, len)).await
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            match &self.0.backend {
+                Backend::Web(web) => web_read_range_async(web.0, offset, len).await,
+                _ => self.read_range_bytes(offset, len),
             }
         }
     }
@@ -286,7 +442,7 @@ impl FileHandle {
         #[cfg(target_arch = "wasm32")]
         {
             match &self.0.backend {
-                Backend::Web { id } => web_write_async(*id, bytes).await,
+                Backend::Web(web) => web_write_async(web.0, bytes).await,
                 _ => self.write_bytes(bytes),
             }
         }
@@ -297,6 +453,12 @@ impl fmt::Debug for FileHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("FileHandle");
         s.field("name", &self.0.name);
+        if let Some(mime) = self.mime() {
+            s.field("mime", &mime);
+        }
+        if let Some(size) = self.0.size {
+            s.field("size", &size);
+        }
         if let Some(path) = self.path() {
             s.field("path", &path);
         }
@@ -308,6 +470,105 @@ const _: fn() = || {
     fn assert_send_sync_clone<T: Send + Sync + Clone>() {}
     assert_send_sync_clone::<FileHandle>();
 };
+
+fn read_slice_range(bytes: &[u8], offset: u64, len: usize) -> Vec<u8> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let Ok(start) = usize::try_from(offset) else {
+        return Vec::new();
+    };
+    if start >= bytes.len() {
+        return Vec::new();
+    }
+    let end = start.saturating_add(len).min(bytes.len());
+    bytes[start..end].to_vec()
+}
+
+fn read_stream_range(mut reader: impl Read, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    if offset > 0 {
+        let skipped = io::copy(&mut reader.by_ref().take(offset), &mut io::sink())?;
+        if skipped < offset {
+            return Ok(Vec::new());
+        }
+    }
+    let mut out = Vec::new();
+    reader.take(len as u64).read_to_end(&mut out)?;
+    Ok(out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_RANGE_PREALLOC: usize = 16 * 1024 * 1024;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_file_range(
+    file: &mut std::fs::File,
+    offset: u64,
+    len: usize,
+) -> io::Result<Vec<u8>> {
+    use std::io::Seek;
+
+    if len == 0 || offset >= i64::MAX as u64 {
+        return Ok(Vec::new());
+    }
+    let cap = match file.metadata().ok().filter(|m| m.is_file()).map(|m| m.len()) {
+        // Pseudo-files like Linux `/proc/self/status` report `is_file() == true` and
+        // `st_size == 0` even when readable content exists, so treat `0` as unknown length
+        // and let `seek` + `read` determine EOF.
+        Some(0) | None => 0,
+        Some(file_len) if offset >= file_len => return Ok(Vec::new()),
+        Some(file_len) => {
+            let remaining = file_len - offset;
+            usize::try_from(remaining.min(len as u64))
+                .unwrap_or(len)
+                .min(MAX_RANGE_PREALLOC)
+        }
+    };
+    if offset > 0 {
+        match file.seek(io::SeekFrom::Start(offset)) {
+            Ok(_) => {}
+            Err(err)
+                if matches!(err.kind(), io::ErrorKind::NotSeekable | io::ErrorKind::Unsupported) =>
+            {
+                return read_stream_range(file, offset, len);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let mut out = Vec::with_capacity(cap);
+    file.take(len as u64).read_to_end(&mut out)?;
+    Ok(out)
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(super) const MAX_JS_SAFE_INT: u64 = (1u64 << 53) - 1;
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(super) fn web_slice_bounds(offset: u64, len: usize) -> io::Result<(f64, f64)> {
+    if offset > MAX_JS_SAFE_INT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "byte range offset exceeds JavaScript safe integer limit (2^53 - 1)",
+        ));
+    }
+    if len > isize::MAX as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "byte range length exceeds maximum allocation size (isize::MAX)",
+        ));
+    }
+    let end = offset.saturating_add(len as u64);
+    if end > MAX_JS_SAFE_INT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "byte range end exceeds JavaScript safe integer limit (2^53 - 1)",
+        ));
+    }
+    Ok((offset as f64, end as f64))
+}
 
 struct MemoryWriter(Arc<Mutex<Vec<u8>>>);
 
@@ -325,6 +586,7 @@ impl Write for MemoryWriter {
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_io<T: Send + 'static>(work: impl FnOnce() -> io::Result<T> + Send + 'static) -> Oneshot<io::Result<T>> {
     use std::task::Waker;
+    #[allow(clippy::type_complexity)]
     let state: Arc<Mutex<(Option<io::Result<T>>, Option<Waker>)>> = Arc::new(Mutex::new((None, None)));
     let writer = Arc::clone(&state);
     if let Err(err) = rune_core::task::spawn("rune-file-handle", move || {
@@ -363,14 +625,18 @@ impl<T> std::future::Future for Oneshot<T> {
 }
 
 #[cfg(target_arch = "wasm32")]
+#[cold]
+#[inline(never)]
 fn web_non_jspi_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
-        "blocking file handle I/O on web requires JSPI task work; use async FileHandle::read/write instead",
+        "blocking file handle I/O on web requires JSPI task work; use async FileHandle::read/read_range/write instead",
     )
 }
 
 #[cfg(target_arch = "wasm32")]
+#[cold]
+#[inline(never)]
 fn js_error_io(err: wasm_bindgen::JsValue) -> io::Error {
     let msg = err
         .as_string()
@@ -405,6 +671,20 @@ fn web_read_blocking(id: u32) -> io::Result<Vec<u8>> {
 }
 
 #[cfg(target_arch = "wasm32")]
+fn web_read_range_blocking(id: u32, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+    if !rune_core::task::can_wait() {
+        return Err(web_non_jspi_error());
+    }
+    let (start, end) = web_slice_bounds(offset, len)?;
+    let promise = js::read_picked_file_range(id, start, end);
+    match rune_core::task::wait(&promise) {
+        Some(Ok(val)) => bytes_from_js(val),
+        Some(Err(err)) => Err(js_error_io(err)),
+        None => Err(web_non_jspi_error()),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 fn web_write_blocking(id: u32, bytes: &[u8]) -> io::Result<()> {
     if !rune_core::task::can_wait() {
         return Err(web_non_jspi_error());
@@ -421,6 +701,14 @@ fn web_write_blocking(id: u32, bytes: &[u8]) -> io::Result<()> {
 #[cfg(target_arch = "wasm32")]
 async fn web_read_async(id: u32) -> io::Result<Vec<u8>> {
     let promise = js::read_picked_file(id);
+    let val = wasm_bindgen_futures::JsFuture::from(promise).await.map_err(js_error_io)?;
+    bytes_from_js(val)
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn web_read_range_async(id: u32, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+    let (start, end) = web_slice_bounds(offset, len)?;
+    let promise = js::read_picked_file_range(id, start, end);
     let val = wasm_bindgen_futures::JsFuture::from(promise).await.map_err(js_error_io)?;
     bytes_from_js(val)
 }
@@ -481,6 +769,8 @@ pub(crate) mod js {
         pub(super) fn release_picked_file(id: u32);
         #[wasm_bindgen(js_name = readPickedFile)]
         pub(super) fn read_picked_file(id: u32) -> js_sys::Promise;
+        #[wasm_bindgen(js_name = readPickedFileRange)]
+        pub(super) fn read_picked_file_range(id: u32, start: f64, end: f64) -> js_sys::Promise;
         #[wasm_bindgen(js_name = writePickedFile)]
         pub(super) fn write_picked_file(id: u32, bytes: &js_sys::Uint8Array) -> js_sys::Promise;
     }

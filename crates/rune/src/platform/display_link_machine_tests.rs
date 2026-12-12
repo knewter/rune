@@ -1,3 +1,5 @@
+use crate::machine::Effects;
+use crate::time::Instant;
 use std::time::Duration;
 
 use super::*;
@@ -800,3 +802,146 @@ fn steering_state_machine_handles_boundaries_and_re_input() {
     let _ = step_steering(&mut s, SteeringEvent::Presented { at: ms(802) });
     assert_eq!(s, Steering::Ambient);
 }
+
+#[test]
+fn heavy_60hz_frames_avoid_30hz_cliff_while_bursts_skip() {
+    let t0 = crate::time::now();
+    let period = Duration::from_nanos(1_000_000_000 / 60);
+    // CoreVideo's output.hostTime sits ~24 ms ahead of the tick. Frames finishing at 10-14 ms
+    // (leaving 2.67-6.67 ms > 2 ms) must admit the next on-time 60 Hz tick instead of halving
+    // to 30 Hz.
+    let first_target = t0 + Duration::from_millis(24);
+    let next_now = t0 + period;
+    let next_target = first_target + period;
+    for work_ms in [10u64, 13, 14] {
+        let first_present = t0 + Duration::from_millis(work_ms);
+        assert!(
+            permits(Some(first_present), Some(first_target), next_target, next_now, period),
+            "{work_ms} ms frame at 60 Hz leaves > 2 ms and must admit the next vsync tick"
+        );
+    }
+
+    // Sustained 14 ms frames at 60 Hz hold 60/60 ticks without dropping to 30 Hz.
+    let mut core = DisplayLinkCore::new(period);
+    let (draws, waits) = drive_stream(&mut core, t0, period, Duration::from_millis(14), 60, 0..60, |_, _, _| {});
+    assert_eq!((draws, waits), (60, 0), "14 ms frames must stay at 60 Hz");
+
+    // Duplicate/burst presents <= 2 ms before the next tick still skip.
+    for gap_us in [1_500u64, 2_000] {
+        let late_present = next_now - Duration::from_micros(gap_us);
+        assert!(
+            !permits(Some(late_present), Some(first_target), next_target, next_now, period),
+            "burst present {gap_us} us (<= 2 ms) before next tick must still skip"
+        );
+    }
+
+    // Above 125 Hz (e.g. 240 Hz, period = 4.17 ms), min_present_gap scales down to period / 4 (~1.04 ms).
+    let p240 = Duration::from_nanos(1_000_000_000 / 240);
+    let t240_next = t0 + p240;
+    assert!(permits(Some(t240_next - Duration::from_micros(1_200)), Some(t0 + p240), t0 + p240 * 2, t240_next, p240));
+    assert!(!permits(Some(t240_next - Duration::from_micros(900)), Some(t0 + p240), t0 + p240 * 2, t240_next, p240));
+}
+
+#[test]
+fn stale_coasting_ticks_are_rejected_while_fresh_and_active_ticks_pass() {
+    let p60 = Duration::from_nanos(1_000_000_000 / 60);
+    let p120 = Duration::from_nanos(1_000_000_000 / 120);
+
+    // CoreVideo output.hostTime sits ~1.5 refreshes ahead of the tick fire time.
+    let lead_for = |period: Duration, age: Duration| (period * 3 / 2).saturating_sub(age);
+
+    // Resuming from Coasting accepts mid-interval ticks up to 3/4 * hw_period while target still
+    // has sufficient lead time (> hw_period / 4), and rejects near-boundary / ancient ticks.
+    assert!(tick_is_fresh(Duration::from_millis(2), lead_for(p60, Duration::from_millis(2)), p60, true));
+    assert!(tick_is_fresh(Duration::from_millis(6), lead_for(p60, Duration::from_millis(6)), p60, true));
+    assert!(tick_is_fresh(Duration::from_millis(12), lead_for(p60, Duration::from_millis(12)), p60, true));
+    assert!(!tick_is_fresh(Duration::from_millis(14), lead_for(p60, Duration::from_millis(14)), p60, true));
+    assert!(tick_is_fresh(Duration::from_millis(2), lead_for(p120, Duration::from_millis(2)), p120, true));
+    assert!(tick_is_fresh(Duration::from_millis(3), lead_for(p120, Duration::from_millis(3)), p120, true));
+    assert!(tick_is_fresh(Duration::from_millis(6), lead_for(p120, Duration::from_millis(6)), p120, true));
+    assert!(!tick_is_fresh(Duration::from_millis(7), lead_for(p120, Duration::from_millis(7)), p120, true));
+
+    // Active ticks pass across the refresh interval while target lead > hw_period / 4, and
+    // reject stalled/ancient ticks (>= hw_period) or ticks too close to scanout.
+    assert!(tick_is_fresh(Duration::from_millis(6), lead_for(p60, Duration::from_millis(6)), p60, false));
+    assert!(tick_is_fresh(Duration::from_millis(10), lead_for(p60, Duration::from_millis(10)), p60, false));
+    assert!(!tick_is_fresh(Duration::from_millis(17), lead_for(p60, Duration::from_millis(17)), p60, false));
+    assert!(tick_is_fresh(Duration::from_millis(3), lead_for(p120, Duration::from_millis(3)), p120, false));
+    assert!(tick_is_fresh(Duration::from_millis(5), lead_for(p120, Duration::from_millis(5)), p120, false));
+    assert!(!tick_is_fresh(Duration::from_millis(9), lead_for(p120, Duration::from_millis(9)), p120, false));
+
+    // Insufficient lead time (<= hw_period / 4) is always rejected even for a zero-age tick.
+    assert!(!tick_is_fresh(Duration::ZERO, Duration::from_millis(4), p60, false));
+    assert!(!tick_is_fresh(Duration::ZERO, Duration::from_millis(2), p120, false));
+    assert!(!tick_is_fresh(Duration::ZERO, Duration::ZERO, p60, false));
+}
+
+#[test]
+fn sustained_60hz_and_120hz_frames_avoid_submit_gap_cliff_while_bursts_and_skips_attribute() {
+    let t0 = crate::time::now();
+    let p60 = Duration::from_nanos(1_000_000_000 / 60); // 16.667 ms
+    let p120 = Duration::from_nanos(1_000_000_000 / 120); // 8.333 ms
+
+    // Sustained 14 ms and 15 ms frames on 60 Hz (leaving 2.67 ms and 1.67 ms before next tick)
+    // must hold 60/60 fps without halving to a 30 fps cliff.
+    for work_ms in [14u64, 15] {
+        let mut core = DisplayLinkCore::new(p60);
+        let (draws, waits) = drive_stream(&mut core, t0, p60, Duration::from_millis(work_ms), 60, 0..60, |_, _, _| {});
+        assert_eq!((draws, waits), (60, 0), "{work_ms} ms 60 Hz frames must stay at 60 fps");
+    }
+
+    // Sustained 7 ms frames on 120 Hz (leaving 1.33 ms before next tick) hold 120/120 fps.
+    let mut core120 = DisplayLinkCore::new(p120);
+    let (draws, waits) = drive_stream(&mut core120, t0, p120, Duration::from_millis(7), 120, 0..120, |_, _, _| {});
+    assert_eq!((draws, waits), (120, 0), "7 ms 120 Hz frames must stay at 120 fps");
+
+    // True same-target bursts, stale ticks, and post-idle/overrun bursts still skip with exact attribution.
+    let mut core = DisplayLinkCore::new(p60);
+    assert_eq!(core.start(), Effects::one(LinkEffect::StartLink));
+    assert_eq!(core.claim_with_skip(Some(t0 + p60), false, t0), (Opportunity::Tick(t0 + p60), None));
+    core.presented(t0 + Duration::from_millis(2));
+    assert_eq!(
+        core.claim_with_skip(Some(t0 + p60), false, t0 + Duration::from_millis(5)),
+        (Opportunity::Wait, Some(PacingSkip::TargetGap)),
+        "same-target burst must skip as TargetGap"
+    );
+    assert_eq!(
+        core.claim_with_skip(None, true, t0 + Duration::from_millis(6)),
+        (Opportunity::Wait, Some(PacingSkip::Stale)),
+        "stale coasting/active tick must attribute Stale"
+    );
+    assert_eq!(
+        core.claim_with_skip(Some(t0 + Duration::from_millis(5)), false, t0 + Duration::from_millis(6)),
+        (Opportunity::Wait, Some(PacingSkip::Stale)),
+        "past target must attribute Stale"
+    );
+
+    // Burst right after an unpaced idle restart (`Opportunity::Now`) skips as SubmitGap.
+    let mut idle_core = DisplayLinkCore::new(p60);
+    assert_eq!(idle_core.start(), Effects::one(LinkEffect::StartLink));
+    assert_eq!(idle_core.claim_with_skip(None, false, t0), (Opportunity::Now, None));
+    idle_core.presented(t0 + Duration::from_millis(1));
+    assert_eq!(
+        idle_core.claim_with_skip(Some(t0 + p60 * 2), false, t0 + Duration::from_millis(2)),
+        (Opportunity::Wait, Some(PacingSkip::SubmitGap)),
+        "burst <= 2 ms after Opportunity::Now must skip as SubmitGap"
+    );
+
+    // Slot-wake retry re-admits the granted future target once without waiting for the next tick.
+    let mut retry_core = DisplayLinkCore::new(p60);
+    assert_eq!(retry_core.start(), Effects::one(LinkEffect::StartLink));
+    let target1 = t0 + Duration::from_millis(24);
+    assert_eq!(retry_core.claim_with_skip(Some(target1), false, t0), (Opportunity::Tick(target1), None));
+    // Contended `SlotBusy`: no `presented()` call; wake fires 1 ms later before `target1`.
+    assert_eq!(
+        retry_core.claim_slot_retry(None, false, t0 + Duration::from_millis(1), Some(target1), false),
+        (Opportunity::Tick(target1), None),
+        "slot wake before target must re-admit the granted refresh slot"
+    );
+    // Once target has passed, slot retry waits for the next tick instead of submitting stale.
+    assert_eq!(
+        retry_core.claim_slot_retry(None, false, target1 + Duration::from_millis(1), Some(target1), false),
+        (Opportunity::Wait, None)
+    );
+}
+

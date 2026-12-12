@@ -40,10 +40,11 @@ fn sample_tree(edit: &TextEdit, px: &Pixels) -> El {
         .child(text_input(edit, TextStyle::new(14.0, 400.0)).key("field").w(100.0).h(24.0))
 }
 
-fn run_flatten<E: FlattenEl>(el: E, foreground: Option<Color>) -> (Vec<Node>, LayoutEngine) {
+fn run_flatten<E: FlattenEl>(el: E, foreground: Option<Color>) -> (Vec<Node>, types::NodeTables, LayoutEngine) {
     let mut taffy = LayoutEngine::with_capacity(32);
     taffy.begin_commit();
     let mut nodes = Vec::new();
+    let mut tables = types::NodeTables::default();
     let mut path_buf = String::new();
     let mut old_nodes = Vec::new();
     let old_index = NodeIndex::default();
@@ -58,47 +59,64 @@ fn run_flatten<E: FlattenEl>(el: E, foreground: Option<Color>) -> (Vec<Node>, La
         committing: true,
         committed: &committed,
         committed_lists: &committed,
+        committed_siblings: None,
+        parked: None,
+        retained: None,
         pending: Vec::new(),
         reused: Vec::new(),
-        taken_paths: Vec::new(),
         path_ids: &mut path_ids,
         next_id: &mut next_id,
+        tables: &mut tables,
         foreground,
+        live_clock: None,
+        lands: false,
         missed_virtual_memo: false,
+        frozen_texts: None,
+        frozen_applied: 0,
     };
-    let _ = flatten_node(el, None, &mut path_buf, 0, crate::tok::motion::DEFAULT, RowLayout::Free, true, None, &mut taffy, &mut nodes, 2.0, &mut memo_ctx);
+    let at = Place { parent: None, index: 0, motion: crate::tok::motion::DEFAULT, in_row: RowLayout::Free, parent_row: true, parent_sx: None };
+    let _ = flatten_node(el, at, &mut FlattenTarget { path_buf: &mut path_buf, taffy: &mut taffy, nodes: &mut nodes, scale: 2.0, memo_ctx: &mut memo_ctx });
     taffy.finish_flatten();
-    (nodes, taffy)
+    (nodes, tables, taffy)
 }
 
-fn assert_nodes_match(owned: &[Node], borrowed: &[Node], taffy_owned: Option<&LayoutEngine>, taffy_borrowed: Option<&LayoutEngine>) {
+fn assert_nodes_match(
+    owned: &[Node],
+    tables_owned: &types::NodeTables,
+    borrowed: &[Node],
+    tables_borrowed: &types::NodeTables,
+    taffy_owned: Option<&LayoutEngine>,
+    taffy_borrowed: Option<&LayoutEngine>,
+) {
     assert_eq!(owned.len(), borrowed.len(), "node count");
     for (i, (a, b)) in owned.iter().zip(borrowed.iter()).enumerate() {
         assert_eq!(a.id, b.id, "node {i} id");
         assert_eq!(a.path, b.path, "node {i} path");
         assert_eq!(a.key, b.key, "node {i} key");
-        assert_eq!(a.role, b.role, "node {i} role");
-        assert_eq!(a.parent, b.parent, "node {i} parent");
-        assert_eq!(a.text.as_ref().map(|t| (&t.content, t.color, t.dir, t.shape)), b.text.as_ref().map(|t| (&t.content, t.color, t.dir, t.shape)), "node {i} text");
+        assert_eq!(a.role(), b.role(), "node {i} role");
+        assert_eq!(a.parent(), b.parent(), "node {i} parent");
+        assert_eq!(a.text().map(|t| (&t.content, t.color, t.dir(), t.shape())), b.text().map(|t| (&t.content, t.color, t.dir(), t.shape())), "node {i} text");
         assert_eq!(a.input.as_ref().map(|x| (x.placeholder_color, x.caret, x.selection)), b.input.as_ref().map(|x| (x.placeholder_color, x.caret, x.selection)), "node {i} input");
         assert_eq!(a.vis.radii(), b.vis.radii(), "node {i} radii");
         assert_eq!(a.vis.border_width(), b.vis.border_width(), "node {i} border_width");
         assert_eq!(a.vis_flags, b.vis_flags, "node {i} vis_flags");
-        assert_eq!(a.hover_within.as_deref(), b.hover_within.as_deref(), "node {i} hover_within");
-        assert_eq!(a.motion, b.motion, "node {i} motion");
+        assert_eq!(tables_owned.node_hover_within(a), tables_borrowed.node_hover_within(b), "node {i} hover_within");
+        assert_eq!(tables_owned.node_motion(a), tables_borrowed.node_motion(b), "node {i} motion");
         assert_eq!(a.static_scale, b.static_scale, "node {i} static_scale");
         assert_eq!(a.time_scale, b.time_scale, "node {i} time_scale");
-        assert_eq!(a.in_row, b.in_row, "node {i} in_row");
-        assert_eq!(a.width_leads, b.width_leads, "node {i} width_leads");
-        assert_eq!(a.instant_changes, b.instant_changes, "node {i} instant_changes");
-        assert_eq!(a.animated_changes, b.animated_changes, "node {i} animated_changes");
-        assert_eq!(a.streaming, b.streaming, "node {i} streaming");
-        assert_eq!(a.whole, b.whole, "node {i} whole");
-        assert_eq!(a.inert, b.inert, "node {i} inert");
-        assert_eq!(a.flow, b.flow, "node {i} flow");
-        assert_eq!(a.directed, b.directed, "node {i} directed");
-        assert_eq!(a.pin, b.pin, "node {i} pin");
-        assert_eq!(a.ime_option_as_alt, b.ime_option_as_alt, "node {i} ime_option_as_alt");
+        assert_eq!(a.in_row(), b.in_row(), "node {i} in_row");
+        assert_eq!(a.width_leads(), b.width_leads(), "node {i} width_leads");
+        assert_eq!(a.instant_changes(), b.instant_changes(), "node {i} instant_changes");
+        assert_eq!(a.animated_changes(), b.animated_changes(), "node {i} animated_changes");
+        assert_eq!(a.streaming(), b.streaming(), "node {i} streaming");
+        assert_eq!(a.whole(), b.whole(), "node {i} whole");
+        assert_eq!(a.hidden(), b.hidden(), "node {i} hidden");
+        assert_eq!(a.inert(), b.inert(), "node {i} inert");
+        assert_eq!(a.flow(), b.flow(), "node {i} flow");
+        assert_eq!(a.directed(), b.directed(), "node {i} directed");
+        assert_eq!(a.pin(), b.pin(), "node {i} pin");
+        assert_eq!(a.ime_option_as_alt(), b.ime_option_as_alt(), "node {i} ime_option_as_alt");
+        assert_eq!(a.ime_purpose(), b.ime_purpose(), "node {i} ime_purpose");
         assert_eq!(a.cold.is_empty(), b.cold.is_empty(), "node {i} cold empty");
         assert_eq!(a.trace_namespace, b.trace_namespace, "node {i} trace_namespace");
         assert_eq!(a.above.as_ref().map(|x| (&x.key, x.side, x.align, x.gap)), b.above.as_ref().map(|x| (&x.key, x.side, x.align, x.gap)), "node {i} above");
@@ -106,7 +124,9 @@ fn assert_nodes_match(owned: &[Node], borrowed: &[Node], taffy_owned: Option<&La
         assert_eq!(a.pixel_aspect, b.pixel_aspect, "node {i} pixel_aspect");
         assert_eq!(a.aspect_fit.as_ref().map(|x| (x.0, &x.1)), b.aspect_fit.as_ref().map(|x| (x.0, &x.1)), "node {i} aspect_fit");
         assert_eq!(a.help, b.help, "node {i} help");
+        assert_eq!(a.large_content(), b.large_content(), "node {i} large_content");
         assert_eq!(a.scroll_axes, b.scroll_axes, "node {i} scroll_axes");
+        assert_eq!(a.trailing_space_on_double_click, b.trailing_space_on_double_click, "node {i} trailing_space_on_double_click");
         if let (Some(ta), Some(tb)) = (taffy_owned, taffy_borrowed) {
             assert_eq!(ta.style(a.taffy), tb.style(b.taffy), "node {i} style");
         } else {
@@ -122,9 +142,9 @@ fn owned_and_borrowed_flatten_produce_identical_nodes() {
     let px = sample_pixels();
     let tree = sample_tree(&edit, &px);
     let fg = Some(Color { r: 0.2, g: 0.4, b: 0.6, a: 1.0 });
-    let (borrowed, taffy_borrowed) = run_flatten(&tree, fg);
-    let (owned, taffy_owned) = run_flatten(tree, fg);
-    assert_nodes_match(&owned, &borrowed, Some(&taffy_owned), Some(&taffy_borrowed));
+    let (borrowed, tables_borrowed, taffy_borrowed) = run_flatten(&tree, fg);
+    let (owned, tables_owned, taffy_owned) = run_flatten(tree, fg);
+    assert_nodes_match(&owned, &tables_owned, &borrowed, &tables_borrowed, Some(&taffy_owned), Some(&taffy_borrowed));
     // Verify RTL actually mirrored the anchor on both paths.
     let pop = owned.iter().find(|n| n.key.as_deref() == Some("rtl-pop")).unwrap();
     assert_eq!(pop.above.as_ref().unwrap().side, Side::Right);
@@ -152,7 +172,7 @@ fn memo_children_and_plain_children_flatten_to_matching_node_tables() {
     let mut memoed = Runtime::new(S { edit: TextEdit::new("hello"), px: sample_pixels(), use_memo: true }, view, (320.0, 240.0), env);
     plain.frame(0.0);
     memoed.frame(0.0);
-    assert_nodes_match(&plain.tree.nodes, &memoed.tree.nodes, None, None);
+    assert_nodes_match(&plain.tree.nodes, &plain.tree.tables, &memoed.tree.nodes, &memoed.tree.tables, None, None);
 }
 
 #[test]
@@ -160,35 +180,65 @@ fn cold_packing_handles_el_only_cold_meta_only_and_shared_clones() {
     let px = sample_pixels();
     let own_spring = Spring::new(0.15, 0.0);
     let tree = col().key("root").size(200.0, 120.0)
-        // Plain node: empty ElCold, no metadata -> empty NodeCold.
+        // Plain node: empty ElCold, no metadata -> empty NodeCold (even when keyed).
         .child(el().key("plain").size(20.0, 20.0))
         // Non-empty ElCold containing only fields that do not live in NodeCold -> still empty NodeCold.
-        .child(el().key("el-only").size(20.0, 20.0).motion(own_spring).animated_changes().time_scale(0.5).focusable(true).ime_option_as_alt(true))
+        .child(el().key("el-only").size(20.0, 20.0).motion(own_spring).animated_changes().ime_option_as_alt(true))
+        // Common core NodeCold fields pack without allocating NodeRare (both debug & release).
+        .child(el().key("cold-packed").size(20.0, 20.0).scale(1.5).time_scale(0.5).focusable(true).label("Core").help("Core tip").transition(crate::Transition::opacity()))
+        // Disabled a11y flag stays in core NodeCold without allocating NodeRare.
+        .child(el().key("disabled-core").size(20.0, 20.0).disabled(true))
+        // Scroll viewport stays in core NodeCold in release; debug builds track scroll_source in NodeRare.
+        .child(el().key("scroll-core").size(20.0, 20.0).scroll(crate::ScrollSpec::default()))
         // Empty ElCold with pixel_aspect metadata only -> packs NodeCold from metadata alone.
         .child(el().key("pic-only").w(40.0).pixels(&px))
         // Matched element with its own motion override -> preserves (id, Some(own_spring)).
         .child(el().key("matched-motion").size(20.0, 20.0).motion(own_spring).matched("card").label("Card").help("Open card"));
 
     let cloned = tree.clone();
-    let (borrowed, taffy_borrowed) = run_flatten(&tree, None);
-    let (owned_shared, taffy_shared) = run_flatten(cloned, None);
-    let (owned_unique, taffy_unique) = run_flatten(tree, None);
+    let (borrowed, tables_borrowed, taffy_borrowed) = run_flatten(&tree, None);
+    let (owned_shared, tables_shared, taffy_shared) = run_flatten(cloned, None);
+    let (owned_unique, tables_unique, taffy_unique) = run_flatten(tree, None);
 
-    assert_nodes_match(&owned_shared, &borrowed, Some(&taffy_shared), Some(&taffy_borrowed));
-    assert_nodes_match(&owned_unique, &borrowed, Some(&taffy_unique), Some(&taffy_borrowed));
+    assert_nodes_match(&owned_shared, &tables_shared, &borrowed, &tables_borrowed, Some(&taffy_shared), Some(&taffy_borrowed));
+    assert_nodes_match(&owned_unique, &tables_unique, &borrowed, &tables_borrowed, Some(&taffy_unique), Some(&taffy_borrowed));
 
     fn by_key<'a>(nodes: &'a [Node], k: &str) -> &'a Node {
         nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap()
     }
     assert!(by_key(&owned_unique, "plain").cold.is_empty());
     assert!(by_key(&owned_unique, "el-only").cold.is_empty());
-    assert_eq!(by_key(&owned_unique, "el-only").motion, own_spring);
-    assert!(by_key(&owned_unique, "el-only").animated_changes);
-    assert_eq!(by_key(&owned_unique, "el-only").time_scale, 0.5);
-    assert_eq!(by_key(&owned_unique, "el-only").ime_option_as_alt, crate::OptionAsAlt::Both);
+    assert_eq!(tables_unique.node_motion(by_key(&owned_unique, "el-only")), own_spring);
+    assert!(by_key(&owned_unique, "el-only").animated_changes());
+    let cold_packed = by_key(&owned_unique, "cold-packed");
+    assert!(!cold_packed.cold.is_empty());
+    assert!(cold_packed.cold.rare.is_empty(), "common core fields must not allocate NodeRare");
+    assert_eq!(cold_packed.static_scale, 1.5);
+    assert_eq!(cold_packed.time_scale, 0.5);
+    assert!(cold_packed.focus.enabled);
+    assert_eq!(cold_packed.label.as_deref(), Some("Core"));
+    assert_eq!(cold_packed.help.as_deref(), Some("Core tip"));
+    assert!(cold_packed.transition.is_some());
+    let disabled_core = by_key(&owned_unique, "disabled-core");
+    assert!(!disabled_core.cold.is_empty());
+    assert!(disabled_core.cold.rare.is_empty(), "disabled stays in core NodeCold");
+    assert!(disabled_core.a11y.disabled);
+    let scroll_core = by_key(&owned_unique, "scroll-core");
+    assert!(!scroll_core.cold.is_empty());
+    assert!(scroll_core.scroll.is_some());
+    #[cfg(not(debug_assertions))]
+    assert!(scroll_core.cold.rare.is_empty(), "plain scroll stays in core NodeCold in release");
+    #[cfg(debug_assertions)]
+    assert!(
+        scroll_core.cold.rare.get().is_some_and(|r| r.scroll_source.is_some()),
+        "debug scroll_source lives in NodeRare"
+    );
+    assert_eq!(by_key(&owned_unique, "el-only").ime_option_as_alt(), crate::OptionAsAlt::Both);
     assert!(!by_key(&owned_unique, "pic-only").cold.is_empty());
+    assert!(!by_key(&owned_unique, "pic-only").cold.rare.is_empty(), "pixel_aspect allocates NodeRare");
     assert_eq!(by_key(&owned_unique, "pic-only").pixel_aspect, Some(2.0));
     let matched = by_key(&owned_unique, "matched-motion");
+    assert!(!matched.cold.rare.is_empty(), "matched allocates NodeRare");
     assert_eq!(matched.matched.as_ref().map(|(id, m)| (&**id, *m)), Some(("card", Some(own_spring))));
     assert_eq!(matched.label.as_deref(), Some("Card"));
     assert_eq!(matched.help.as_deref(), Some("Open card"));
@@ -213,22 +263,52 @@ fn option_as_alt_modes_flatten_consistently_and_keep_bool_signature_compatible()
         .child(legacy(el().key("legacy-true").size(10.0, 10.0), true))
         .child(el().key("legacy-into").size(10.0, 10.0).ime_option_as_alt(BoolFlag(false).into()));
 
-    let (borrowed, taffy_borrowed) = run_flatten(&tree, None);
-    let (owned, taffy_owned) = run_flatten(tree, None);
-    assert_nodes_match(&owned, &borrowed, Some(&taffy_owned), Some(&taffy_borrowed));
+    let (borrowed, tables_borrowed, taffy_borrowed) = run_flatten(&tree, None);
+    let (owned, tables_owned, taffy_owned) = run_flatten(tree, None);
+    assert_nodes_match(&owned, &tables_owned, &borrowed, &tables_borrowed, Some(&taffy_owned), Some(&taffy_borrowed));
 
     let by_key = |k: &str| owned.iter().find(|n| n.key.as_deref() == Some(k)).unwrap();
-    assert_eq!(by_key("default").ime_option_as_alt, crate::OptionAsAlt::None);
-    assert_eq!(by_key("none").ime_option_as_alt, crate::OptionAsAlt::None);
-    assert_eq!(by_key("left").ime_option_as_alt, crate::OptionAsAlt::Left);
-    assert_eq!(by_key("right").ime_option_as_alt, crate::OptionAsAlt::Right);
-    assert_eq!(by_key("both").ime_option_as_alt, crate::OptionAsAlt::Both);
-    assert_eq!(by_key("cleared").ime_option_as_alt, crate::OptionAsAlt::None);
-    assert_eq!(by_key("legacy-true").ime_option_as_alt, crate::OptionAsAlt::Both);
-    assert_eq!(by_key("legacy-into").ime_option_as_alt, crate::OptionAsAlt::None);
+    assert_eq!(by_key("default").ime_option_as_alt(), crate::OptionAsAlt::None);
+    assert_eq!(by_key("none").ime_option_as_alt(), crate::OptionAsAlt::None);
+    assert_eq!(by_key("left").ime_option_as_alt(), crate::OptionAsAlt::Left);
+    assert_eq!(by_key("right").ime_option_as_alt(), crate::OptionAsAlt::Right);
+    assert_eq!(by_key("both").ime_option_as_alt(), crate::OptionAsAlt::Both);
+    assert_eq!(by_key("cleared").ime_option_as_alt(), crate::OptionAsAlt::None);
+    assert_eq!(by_key("legacy-true").ime_option_as_alt(), crate::OptionAsAlt::Both);
+    assert_eq!(by_key("legacy-into").ime_option_as_alt(), crate::OptionAsAlt::None);
     assert_eq!(crate::OptionAsAlt::from(false), crate::OptionAsAlt::None);
     assert_eq!(crate::OptionAsAlt::from(true), crate::OptionAsAlt::Both);
     assert_eq!(crate::OptionAsAlt::default(), crate::OptionAsAlt::None);
+}
+
+#[test]
+fn ime_purpose_modes_flatten_consistently_and_keep_cold_empty_on_default() {
+    let plain = el().key("plain").size(10.0, 10.0).ime_purpose(crate::ImePurpose::Normal);
+    assert!(plain.cold.is_empty(), "setting default Normal allocates no ElCold");
+
+    let tree = col().key("root").size(200.0, 120.0)
+        .child(el().key("default").size(10.0, 10.0))
+        .child(plain)
+        .child(el().key("password").size(10.0, 10.0).ime_purpose(crate::ImePurpose::Password))
+        .child(el().key("terminal").size(10.0, 10.0).ime_purpose(crate::ImePurpose::Terminal))
+        .child(
+            el().key("cleared")
+                .size(10.0, 10.0)
+                .ime_purpose(crate::ImePurpose::Terminal)
+                .ime_purpose(crate::ImePurpose::Normal),
+        );
+
+    let (borrowed, tables_borrowed, taffy_borrowed) = run_flatten(&tree, None);
+    let (owned, tables_owned, taffy_owned) = run_flatten(tree, None);
+    assert_nodes_match(&owned, &tables_owned, &borrowed, &tables_borrowed, Some(&taffy_owned), Some(&taffy_borrowed));
+
+    let by_key = |k: &str| owned.iter().find(|n| n.key.as_deref() == Some(k)).unwrap();
+    assert_eq!(by_key("default").ime_purpose(), crate::ImePurpose::Normal);
+    assert_eq!(by_key("plain").ime_purpose(), crate::ImePurpose::Normal);
+    assert_eq!(by_key("password").ime_purpose(), crate::ImePurpose::Password);
+    assert_eq!(by_key("terminal").ime_purpose(), crate::ImePurpose::Terminal);
+    assert_eq!(by_key("cleared").ime_purpose(), crate::ImePurpose::Normal);
+    assert_eq!(crate::ImePurpose::default(), crate::ImePurpose::Normal);
 }
 
 #[test]
@@ -299,9 +379,9 @@ fn text_input_color_drives_uninked_caret_placeholder_and_selection() {
     let custom_ph = Color { r: 0.4, g: 0.4, b: 0.4, a: 1.0 };
 
     let input_colors = |el: El, foreground: Option<Color>| {
-        let (nodes, _) = run_flatten(el, foreground);
+        let (nodes, _, _) = run_flatten(el, foreground);
         let i = nodes[0].input.as_ref().unwrap();
-        (nodes[0].text.as_ref().unwrap().color, i.caret, i.placeholder_color, i.selection)
+        (nodes[0].text().unwrap().color, i.caret, i.placeholder_color, i.selection)
     };
 
     // Field with .color(ink) and no Cx::foreground derives caret, placeholder and selection from ink.
@@ -328,7 +408,7 @@ fn text_input_color_drives_uninked_caret_placeholder_and_selection() {
         (ink2, ink2, ink2.alpha(0.4), ink2.alpha(0.2)),
     );
 
-    // Explicit .caret, .placeholder and .selection_color survive .color regardless of call order.
+    // Explicit .caret, .caret_color, .placeholder and .selection_color survive .color regardless of call order.
     assert_eq!(
         input_colors(text_input(&edit, st).caret(custom_caret, custom_sel).color(ink), Some(fg)),
         (ink, custom_caret, ink.alpha(0.4), custom_sel),
@@ -338,11 +418,112 @@ fn text_input_color_drives_uninked_caret_placeholder_and_selection() {
         (ink, custom_caret, ink.alpha(0.4), custom_sel),
     );
     assert_eq!(
+        input_colors(text_input(&edit, st).caret_color(custom_caret).color(ink), Some(fg)),
+        (ink, custom_caret, ink.alpha(0.4), ink.alpha(0.2)),
+    );
+    assert_eq!(
+        input_colors(text_input(&edit, st).color(ink).caret_color(custom_caret), Some(fg)),
+        (ink, custom_caret, ink.alpha(0.4), ink.alpha(0.2)),
+    );
+    assert_eq!(
         input_colors(text_input(&edit, st).placeholder("Hint", custom_ph).color(ink), Some(fg)),
         (ink, ink, custom_ph, ink.alpha(0.2)),
     );
     assert_eq!(
         input_colors(text_input(&edit, st).selection_color(custom_sel).color(ink), Some(fg)),
         (ink, ink, ink.alpha(0.4), custom_sel),
+    );
+    // .caret_color and .selection_color compose independently without clobbering each other or .caret.
+    assert_eq!(
+        input_colors(text_input(&edit, st).caret_color(custom_caret).selection_color(custom_sel).color(ink), Some(fg)),
+        (ink, custom_caret, ink.alpha(0.4), custom_sel),
+    );
+    assert_eq!(
+        input_colors(text_input(&edit, st).selection_color(custom_sel).caret_color(custom_caret).color(ink), Some(fg)),
+        (ink, custom_caret, ink.alpha(0.4), custom_sel),
+    );
+    assert_eq!(
+        input_colors(text_input(&edit, st).caret(ink2, custom_sel).caret_color(custom_caret), Some(fg)),
+        (fg, custom_caret, fg.alpha(0.4), custom_sel),
+    );
+
+    // .caret_color also sets cold.caret on selectable text without touching selection.
+    let (nodes, _, _) = run_flatten(
+        crate::text("hello").selectable(true).selection_color(custom_sel).caret_color(custom_caret),
+        Some(fg),
+    );
+    let spec = nodes[0].text().unwrap();
+    assert_eq!(spec.cold.caret, Some(custom_caret));
+    assert_eq!(spec.cold.selection, custom_sel);
+}
+
+#[test]
+fn prepare_text_sanitizes_secure_decorations_and_rejects_live_text_with_span_styles() {
+    let hi_c = Color { r: 0.9, g: 0.8, b: 0.1, a: 1.0 };
+    let st_c = Color { r: 0.9, g: 0.2, b: 0.2, a: 1.0 };
+
+    // 1. Secure text_input clears strikes, highlights, and isolates on flatten.
+    let pw = TextEdit::new("hunter2secret").secure();
+    let field = text_input(&pw, TextStyle::new(14.0, 400.0))
+        .single_line()
+        .strike(2, 7, Some(st_c))
+        .double_strike(2, 7, Some(st_c))
+        .double_underline(2, 7, Some(st_c))
+        .text_highlight(crate::TextHighlight::new(2..7, hi_c))
+        .secure();
+    let (nodes, _, _) = run_flatten(field, None);
+    let fspec = nodes[0].text().unwrap();
+    assert!(fspec.cold.strikes.is_empty(), "masked secure input must clear strikes");
+    assert!(fspec.cold.double_strikes.is_empty(), "masked secure input must clear double_strikes");
+    assert!(fspec.cold.double_underlines.is_empty(), "masked secure input must clear double_underlines");
+    assert!(fspec.cold.highlights.is_empty(), "masked secure input must clear highlights");
+    assert!(fspec.cold.isolates.is_empty(), "masked secure input must clear isolates");
+
+    // 2. Revealed secure static label keeps highlights while open and clears them on exit conceal.
+    struct Card {
+        open: bool,
+        hi_c: Color,
+    }
+    fn card_view(s: &Card, _: &mut Cx<Card>) -> El {
+        let mut root = col().size(200.0, 80.0);
+        if s.open {
+            root = root.child(
+                text("hunter2secret")
+                    .key("sec")
+                    .text_highlight(crate::TextHighlight::new(0..7, s.hi_c))
+                    .secure()
+                    .revealed(true)
+                    .transition(crate::Transition::blur_replace()),
+            );
+        }
+        root
+    }
+    let mut rt = Runtime::new(Card { open: true, hi_c }, card_view, (200.0, 80.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let open_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("sec")).unwrap();
+    assert_eq!(open_node.text().unwrap().cold.highlights.len(), 1);
+    rt.update(|s, _| s.open = false);
+    assert!(rt.frame(1.0 / 60.0));
+    let exit_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("sec")).unwrap();
+    assert!(rt.is_exiting(exit_node.id));
+    assert!(
+        exit_node.text().unwrap().cold.highlights.is_empty(),
+        "exiting revealed secure label must clear highlights on conceal"
+    );
+
+    // 3. Byte-indexed span_styles (span_family / span_features) are incompatible with live_text.
+    let live = crate::LiveText::new("updated");
+    let (fam_nodes, _, _) = run_flatten(text("hello").span_family(0..5, "monospace").live_text(&live), None);
+    assert!(
+        fam_nodes[0].text().unwrap().cold.live.is_none(),
+        "span_family must disable live_text rather than retaining stale byte ranges"
+    );
+    let (feat_nodes, _, _) = run_flatten(
+        text("hello").span_features(0..5, [(*b"tnum", 1)]).live_text(&live),
+        None,
+    );
+    assert!(
+        feat_nodes[0].text().unwrap().cold.live.is_none(),
+        "span_features must disable live_text rather than retaining stale byte ranges"
     );
 }

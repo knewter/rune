@@ -158,7 +158,7 @@ fn commit(pins: &mut Pins, kind: Kind, focused: Option<&'static str>, stop: Opti
             catch_unwind(AssertUnwindSafe(|| panic!("row builder"))).ok();
             return;
         }
-        if pins.rows().iter().any(|r| *r == key) {
+        if pins.rows().contains(&key) {
             write(pins, &key);
         }
     }
@@ -324,11 +324,13 @@ impl Dev {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn view(&self) -> (Vec<String>, Vec<(String, String)>, Vec<String>, Option<&'static str>) {
         (self.pinned_rows.clone(), self.texts.clone(), self.providers.clone(), self.source)
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn view(pins: &Pins) -> (Vec<String>, Vec<(String, String)>, Vec<String>, Option<&'static str>) {
     let rows = pins.rows().to_vec();
     let texts = pins.texts().iter().map(|t| (t.row_key.clone(), t.path.clone())).collect();
@@ -535,7 +537,7 @@ fn select_all_and_scroll(rt: &mut crate::Runtime<Lists>, name: &'static str, y: 
 /// Moves list `name` straight into its nested rows and runs the real remount on its own.
 fn remount_into_nested(rt: &mut crate::Runtime<Lists>, name: &str) -> bool {
     let scroll = rt.commit.virtuals[&list_path(rt, name)].scroll_path.clone();
-    let id = rt.tree.path_ids[&scroll];
+    let id = rt.tree.path_ids[scroll.as_str()];
     rt.scroll.scrolls.get_mut(&id).expect("the list's scroll").offset = ((NESTED + 20) as f32 * ROW_H) as f64;
     rt.remount_falls_back()
 }

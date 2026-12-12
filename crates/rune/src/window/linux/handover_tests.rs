@@ -1,6 +1,9 @@
 use std::sync::atomic::Ordering;
 
-use super::{GpuJob, Pick, PickEffect, PickEvent, PickState, SurfaceMode, defers_software, step_pick};
+use super::{
+    AttachedGpuCheck, BUILD_SLOW, GpuJob, Pick, PickEffect, PickEvent, PickState, SurfaceMode,
+    WatchAction, check_attached_gpu, defers_software, step_pick,
+};
 use crate::gpu::fallback::Policy;
 use crate::window::CpuFirst;
 use crate::platform::cpu_frames::Put;
@@ -56,8 +59,18 @@ fn orders() -> Vec<Vec<Event>> {
 }
 
 fn building(explicit_sync: bool) -> (SurfaceMode, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    building_at(explicit_sync, crate::time::now())
+}
+
+fn building_at(explicit_sync: bool, since: crate::time::Instant) -> (SurfaceMode, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     let (cpu, sent) = Cpu::fake(explicit_sync);
-    (SurfaceMode::Cpu { cpu, job: GpuJob::Building { tries: 1, latest: Default::default(), pick: Default::default() } }, sent)
+    (
+        SurfaceMode::Cpu {
+            cpu,
+            job: GpuJob::Building { tries: 1, latest: Default::default(), pick: Default::default(), since, slow_logged: false },
+        },
+        sent,
+    )
 }
 
 #[test]
@@ -136,6 +149,8 @@ fn only_a_window_that_switched_goes_back() {
 fn only_an_automatic_auto_hand_over_leaves_a_software_gpu_alone() {
     assert!(defers_software(CpuFirst::Auto, Policy::Automatic));
     assert!(!defers_software(CpuFirst::Auto, Policy::Pinned));
+    assert!(!defers_software(CpuFirst::Gpu, Policy::Automatic));
+    assert!(!defers_software(CpuFirst::Gpu, Policy::Pinned));
     assert!(!defers_software(CpuFirst::Only, Policy::Automatic));
     assert!(!defers_software(CpuFirst::Off, Policy::Automatic));
 }
@@ -216,33 +231,256 @@ fn needs_gpu_after_skipped_warm_frame_must_not_switch_to_unwarmed_software_gpu()
 
 #[test]
 fn opaque_second_window_ignores_pooled_software_gpu_under_auto_automatic() {
-    use super::super::cpu_frame::linux_opens_on_cpu;
     use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, VirtualGpu};
 
     // Opaque second window when gpu_pool holds a software GPU (from a transparent window or
     // earlier NeedsGpu window): stays on CpuPainter under Auto + Automatic.
-    assert!(linux_opens_on_cpu(CpuFirst::Auto, Policy::Automatic, false, false, Some(Cpu)));
+    assert!(CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));
 
     // Pinned adapter (WGPU_ADAPTER_NAME): reuses pooled software GPU (bit-identical).
-    assert!(!linux_opens_on_cpu(CpuFirst::Auto, Policy::Pinned, false, false, Some(Cpu)));
+    assert!(!CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Pinned, false, false, Some(Cpu)));
 
     // Hardware GPUs in gpu_pool: reuses pooled hardware GPU (bit-identical).
     for hw in [IntegratedGpu, DiscreteGpu, VirtualGpu] {
-        assert!(!linux_opens_on_cpu(CpuFirst::Auto, Policy::Automatic, false, false, Some(hw)), "{hw:?}");
-        assert!(!linux_opens_on_cpu(CpuFirst::Auto, Policy::Pinned, false, false, Some(hw)), "{hw:?} pinned");
+        assert!(!CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(hw)), "{hw:?}");
+        assert!(!CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Pinned, false, false, Some(hw)), "{hw:?} pinned");
     }
 
+    // CpuFirst::Gpu opens on CPU when pool is empty, and reuses even a live software pool GPU.
+    assert!(CpuFirst::Gpu.opens_on_cpu_with_pool(Policy::Automatic, false, false, None));
+    assert!(!CpuFirst::Gpu.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));
+    assert!(!CpuFirst::Gpu.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(DiscreteGpu)));
+
     // Transparent windows, own GPU, CpuFirst::Off, and CpuFirst::Only remain unchanged.
-    for mode in [CpuFirst::Auto, CpuFirst::Only, CpuFirst::Off] {
+    for mode in [CpuFirst::Auto, CpuFirst::Gpu, CpuFirst::Only, CpuFirst::Off] {
         for policy in [Policy::Automatic, Policy::Pinned] {
             for pool in [None, Some(Cpu), Some(DiscreteGpu)] {
-                assert!(!linux_opens_on_cpu(mode, policy, true, false, pool), "transparent {mode:?} {policy:?} {pool:?}");
-                assert!(!linux_opens_on_cpu(mode, policy, false, true, pool), "has_gpu {mode:?} {policy:?} {pool:?}");
+                assert!(!mode.opens_on_cpu_with_pool(policy, true, false, pool), "transparent {mode:?} {policy:?} {pool:?}");
+                assert!(!mode.opens_on_cpu_with_pool(policy, false, true, pool), "has_gpu {mode:?} {policy:?} {pool:?}");
             }
         }
     }
-    assert!(!linux_opens_on_cpu(CpuFirst::Off, Policy::Automatic, false, false, None));
-    assert!(!linux_opens_on_cpu(CpuFirst::Off, Policy::Automatic, false, false, Some(Cpu)));
-    assert!(linux_opens_on_cpu(CpuFirst::Only, Policy::Automatic, false, false, Some(DiscreteGpu)));
-    assert!(linux_opens_on_cpu(CpuFirst::Only, Policy::Automatic, false, false, Some(Cpu)));
+    assert!(!CpuFirst::Off.opens_on_cpu_with_pool(Policy::Automatic, false, false, None));
+    assert!(!CpuFirst::Off.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));
+    assert!(CpuFirst::Only.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(DiscreteGpu)));
+    assert!(CpuFirst::Only.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));
+}
+
+#[test]
+fn building_slow_deadline_fires_once_and_never_spins() {
+    use std::time::Duration;
+
+    let t0 = crate::time::now();
+    let (mut mode, _) = building_at(false, t0);
+
+    // Before BUILD_SLOW: deadline schedules a wake at t0 + BUILD_SLOW and watch_step does nothing.
+    assert_eq!(mode.handover_deadline(t0), Some(t0 + BUILD_SLOW));
+    let just_before = t0 + BUILD_SLOW - Duration::from_millis(1);
+    assert_eq!(mode.handover_deadline(just_before), Some(t0 + BUILD_SLOW));
+    assert_eq!(mode.watch_step(just_before, true, false), WatchAction::None);
+
+    // At BUILD_SLOW: watch_step emits MarkBuildSlow once, and deadline stops waking the loop.
+    let at_limit = t0 + BUILD_SLOW;
+    assert_eq!(mode.handover_deadline(at_limit), None);
+    assert_eq!(mode.watch_step(at_limit, true, false), WatchAction::MarkBuildSlow);
+    assert_eq!(mode.handover_deadline(t0), None, "once slow is logged, no further deadline is armed");
+    assert_eq!(
+        mode.watch_step(at_limit + Duration::from_secs(30), true, false),
+        WatchAction::None,
+        "slow mark must fire only once",
+    );
+}
+
+#[test]
+fn waiting_retry_and_idle_modes_preserve_deadlines_and_watch_actions() {
+    use std::time::Duration;
+
+    let t0 = crate::time::now();
+    let retry_at = t0 + Duration::from_secs(30);
+    let (cpu, _) = Cpu::fake(false);
+    let mut waiting = SurfaceMode::Cpu { cpu, job: GpuJob::Waiting { tries: 1, retry_at: Some(retry_at) } };
+
+    // Before retry_at: deadline is retry_at; watch_step waits.
+    assert_eq!(waiting.handover_deadline(t0), Some(retry_at));
+    assert_eq!(waiting.watch_step(t0, true, false), WatchAction::None);
+
+    // At retry_at: starts retry only once frame 1 is ready.
+    assert_eq!(waiting.handover_deadline(retry_at), None);
+    assert_eq!(waiting.watch_step(retry_at, false, false), WatchAction::None);
+    assert_eq!(waiting.watch_step(retry_at, true, false), WatchAction::StartRetry);
+
+    // Waiting with no retry_at, SoftwareDeferred, Failed, and Gpu have no deadline or action.
+    for job in [GpuJob::Waiting { tries: 0, retry_at: None }, GpuJob::SoftwareDeferred, GpuJob::Failed] {
+        let (cpu, _) = Cpu::fake(false);
+        let mut mode = SurfaceMode::Cpu { cpu, job };
+        assert_eq!(mode.handover_deadline(t0), None);
+        assert_eq!(mode.watch_step(t0, true, true), WatchAction::None);
+    }
+    let mut gpu = SurfaceMode::Gpu;
+    assert_eq!(gpu.handover_deadline(t0), None);
+    assert_eq!(gpu.watch_step(t0, true, true), WatchAction::None);
+}
+
+#[test]
+fn handing_lost_gpu_triggers_failure_while_healthy_handing_stays_quiet() {
+    let t0 = crate::time::now();
+    let (mut mode, _) = building_at(false, t0);
+    assert_eq!(mode.switch(), Some(1));
+    assert_eq!(mode.handover_deadline(t0), None);
+
+    // Healthy GPU during SurfaceMode::Handing does not interrupt handover.
+    assert_eq!(mode.watch_step(t0, true, false), WatchAction::None);
+    // Lost GPU during SurfaceMode::Handing triggers FailLostHanding with the try count.
+    assert_eq!(mode.watch_step(t0, true, true), WatchAction::FailLostHanding { tries: 1 });
+
+    // Post-reattach check respects Terminal vs Recover policies.
+    assert_eq!(check_attached_gpu(false, false), AttachedGpuCheck::Healthy);
+    assert_eq!(check_attached_gpu(false, true), AttachedGpuCheck::Healthy);
+    assert_eq!(check_attached_gpu(true, false), AttachedGpuCheck::LostRecover);
+    assert_eq!(check_attached_gpu(true, true), AttachedGpuCheck::LostTerminal);
+}
+
+#[test]
+fn hardware_only_no_hardware_adapter_defers_cleanly_and_restarts_when_needs_gpu_races() {
+    // 1. Idle hardware-only probe finds only software adapters before request_device:
+    //    NoHardwareAdapter transitions directly to Deferred -> gpu_ready emits DeferSoftware
+    //    without requiring a warmed device in the slot.
+    let mut s = PickState::Pending { defer_software: true };
+    assert!(step_pick(&mut s, PickEvent::NoHardwareAdapter).is_empty());
+    assert_eq!(s, PickState::Deferred { needs_gpu_arrived: false });
+    assert_eq!(
+        step_pick(&mut s, PickEvent::Ready).into_iter().collect::<Vec<_>>(),
+        vec![PickEffect::DeferSoftware],
+    );
+
+    // 2. NeedsGpu arrives BEFORE NoHardwareAdapter finishes on the idle hardware-only worker:
+    //    no software device was created, so gpu_ready MUST restart with software allowed
+    //    (RestartForWarmFrame) instead of failing or switching to a missing device.
+    let mut s = PickState::Pending { defer_software: true };
+    assert!(step_pick(&mut s, PickEvent::NeedsGpu).is_empty());
+    assert_eq!(s, PickState::Pending { defer_software: false });
+    assert!(step_pick(&mut s, PickEvent::NoHardwareAdapter).is_empty());
+    assert_eq!(s, PickState::Deferred { needs_gpu_arrived: true });
+    assert_eq!(
+        step_pick(&mut s, PickEvent::Ready).into_iter().collect::<Vec<_>>(),
+        vec![PickEffect::RestartForWarmFrame],
+    );
+
+    // 3. NoHardwareAdapter finishes BEFORE NeedsGpu arrives, before gpu_ready runs:
+    //    also emits RestartForWarmFrame so follow-up start_gpu(false) builds and warms software.
+    let mut s = PickState::Pending { defer_software: true };
+    assert!(step_pick(&mut s, PickEvent::NoHardwareAdapter).is_empty());
+    assert!(step_pick(&mut s, PickEvent::NeedsGpu).is_empty());
+    assert_eq!(
+        step_pick(&mut s, PickEvent::Ready).into_iter().collect::<Vec<_>>(),
+        vec![PickEffect::RestartForWarmFrame],
+    );
+
+    // 4. Explicit restart (defer_software == false) permits software, runs warm_frame, and switches.
+    let mut s = PickState::Pending { defer_software: false };
+    assert_eq!(
+        step_pick(&mut s, PickEvent::AdapterFound { software: true }).into_iter().collect::<Vec<_>>(),
+        vec![PickEffect::RunWarmFrame],
+    );
+    assert_eq!(
+        step_pick(&mut s, PickEvent::Ready).into_iter().collect::<Vec<_>>(),
+        vec![PickEffect::SwitchToGpu],
+    );
+}
+
+#[test]
+fn cosmetic_needs_gpu_keeps_software_deferred_and_only_on_cpu_while_hardware_and_hard_promote() {
+    use crate::render::cpu_boot::NeedsGpu;
+    use crate::window::cpu_first::{CpuGpuState, NeedsGpuEscalation, NeedsGpuPaint, NeedsGpuPolicy};
+
+    // 1. Confirmed software-only (SoftwareDeferred) and explicit CpuFirst::Only:
+    // cosmetic modifiers paint degraded on frame 1 and mid-session with ZERO lavapipe handover.
+    for reason in [NeedsGpu::TurnedLayer, NeedsGpu::LayerBlur, NeedsGpu::ScrollFadeBlur, NeedsGpu::LayerMotionBlur, NeedsGpu::LayerDropShadow, NeedsGpu::BackdropBlur] {
+        for ready in [false, true] {
+            let expected = NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::StayOnCpu };
+            assert_eq!(CpuFirst::Auto.needs_gpu_policy(Policy::Automatic, CpuGpuState::SoftwareDeferred, ready, reason), expected);
+            assert_eq!(CpuFirst::Only.needs_gpu_policy(Policy::Automatic, CpuGpuState::Waiting, ready, reason), expected);
+        }
+    }
+
+    // 2. While an automatic idle hardware probe is Building (PickState::Pending { defer_software: true }):
+    // a mid-session cosmetic modifier returns PaintDegraded + ProbeHardwareOnly and does NOT send
+    // PickEvent::NeedsGpu, so software adapters still defer (0 handovers) while hardware still promotes!
+    let mid_cosmetic = CpuFirst::Auto.needs_gpu_policy(Policy::Automatic, CpuGpuState::Building, true, NeedsGpu::TurnedLayer);
+    assert_eq!(mid_cosmetic, NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::ProbeHardwareOnly });
+
+    let mut sw_pick = PickState::Pending { defer_software: defers_software(CpuFirst::Auto, Policy::Automatic) };
+    // Cosmetic ProbeHardwareOnly leaves sw_pick untouched -> lavapipe defers cleanly to SoftwareDeferred.
+    assert_eq!(step_pick(&mut sw_pick, PickEvent::AdapterFound { software: true }).into_iter().collect::<Vec<_>>(), vec![PickEffect::SkipWarmFrame]);
+    assert_eq!(step_pick(&mut sw_pick, PickEvent::Ready).into_iter().collect::<Vec<_>>(), vec![PickEffect::DeferSoftware]);
+
+    let mut hw_pick = PickState::Pending { defer_software: defers_software(CpuFirst::Auto, Policy::Automatic) };
+    // Same ProbeHardwareOnly on a hardware GPU -> RunWarmFrame then SwitchToGpu (promotes once).
+    assert_eq!(step_pick(&mut hw_pick, PickEvent::AdapterFound { software: false }).into_iter().collect::<Vec<_>>(), vec![PickEffect::RunWarmFrame]);
+    assert_eq!(step_pick(&mut hw_pick, PickEvent::Ready).into_iter().collect::<Vec<_>>(), vec![PickEffect::SwitchToGpu]);
+
+    // 3. Hard blockers (NativeSurface, LayerMask, ElementShader, Effect) still escalate under Auto
+    // (sending PickEvent::NeedsGpu -> RunWarmFrame -> SwitchToGpu), AND paint degraded mid-session
+    // on Linux instead of freezing the window while lavapipe builds!
+    for hard in [NeedsGpu::NativeSurface, NeedsGpu::LayerMask, NeedsGpu::ElementShader, NeedsGpu::Effect] {
+        let mid_hard = CpuFirst::Auto.needs_gpu_policy(Policy::Automatic, CpuGpuState::SoftwareDeferred, true, hard);
+        assert_eq!(mid_hard, NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::EscalateAllowSoftware }, "{hard:?}");
+        let f1_hard = CpuFirst::Auto.needs_gpu_policy(Policy::Automatic, CpuGpuState::SoftwareDeferred, false, hard);
+        assert_eq!(f1_hard, NeedsGpuPolicy { paint: NeedsGpuPaint::WaitForGpu, escalation: NeedsGpuEscalation::EscalateAllowSoftware }, "{hard:?}");
+
+        let mut hard_pick = PickState::Pending { defer_software: true };
+        assert!(step_pick(&mut hard_pick, PickEvent::NeedsGpu).is_empty());
+        assert_eq!(step_pick(&mut hard_pick, PickEvent::AdapterFound { software: true }).into_iter().collect::<Vec<_>>(), vec![PickEffect::RunWarmFrame]);
+        assert_eq!(step_pick(&mut hard_pick, PickEvent::Ready).into_iter().collect::<Vec<_>>(), vec![PickEffect::SwitchToGpu]);
+    }
+
+    // 4. Policy::Pinned (WGPU_ADAPTER_NAME), CpuFirst::Gpu, and CpuFirst::Off escalate allowing software.
+    assert_eq!(
+        CpuFirst::Auto.needs_gpu_policy(Policy::Pinned, CpuGpuState::Waiting, true, NeedsGpu::LayerBlur).escalation,
+        NeedsGpuEscalation::EscalateAllowSoftware,
+    );
+    assert_eq!(
+        CpuFirst::Gpu.needs_gpu_policy(Policy::Automatic, CpuGpuState::Waiting, true, NeedsGpu::LayerBlur).escalation,
+        NeedsGpuEscalation::EscalateAllowSoftware,
+    );
+    assert_eq!(
+        CpuFirst::Off.needs_gpu_policy(Policy::Automatic, CpuGpuState::Waiting, true, NeedsGpu::LayerBlur).escalation,
+        NeedsGpuEscalation::EscalateAllowSoftware,
+    );
+}
+
+#[test]
+fn cpu_first_gpu_opens_on_cpu_hands_over_to_software_gpu_and_survives_gpu_failure() {
+    use crate::render::cpu_boot::NeedsGpu;
+    use crate::window::cpu_first::{CpuGpuState, NeedsGpuEscalation, NeedsGpuPaint, NeedsGpuPolicy};
+
+    // Opens opaque window on CPU first (unlike CpuFirst::Off) and owes background GPU handover.
+    assert!(CpuFirst::Gpu.opens_on_cpu_with_pool(Policy::Automatic, false, false, None));
+    assert!(!CpuFirst::Off.opens_on_cpu_with_pool(Policy::Automatic, false, false, None));
+    assert!(CpuFirst::Gpu.gpu_owed(true));
+    assert!(!CpuFirst::Gpu.gpu_owed(false));
+
+    // Idle handover with software adapter (lavapipe/llvmpipe): runs warm_frame then SwitchToGpu.
+    let defer = defers_software(CpuFirst::Gpu, Policy::Automatic);
+    assert!(!defer, "CpuFirst::Gpu must never defer software adapters");
+    let mut pick = PickState::Pending { defer_software: defer };
+    assert_eq!(
+        step_pick(&mut pick, PickEvent::AdapterFound { software: true }).into_iter().collect::<Vec<_>>(),
+        vec![PickEffect::RunWarmFrame],
+    );
+    assert_eq!(
+        step_pick(&mut pick, PickEvent::Ready).into_iter().collect::<Vec<_>>(),
+        vec![PickEffect::SwitchToGpu],
+    );
+
+    // If GPU initialization fails permanently, stays alive gracefully on CpuPainter.
+    let (cpu, sent) = Cpu::fake(false);
+    let mut mode = SurfaceMode::Cpu { cpu, job: GpuJob::Failed };
+    assert!(mode.cpu_draws());
+    assert!(cpu_frame(&mut mode, Event::Redraw));
+    assert_eq!(sent.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        CpuFirst::Gpu.needs_gpu_policy(Policy::Automatic, CpuGpuState::Failed, true, NeedsGpu::LayerBlur),
+        NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::StayOnCpu },
+    );
 }

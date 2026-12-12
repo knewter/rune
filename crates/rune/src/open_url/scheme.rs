@@ -43,13 +43,21 @@ impl std::error::Error for UrlSchemeError {}
 
 const MAX_LEN: usize = 256;
 
+/// Whether `scheme` has RFC 3986's scheme characters: a letter first, then letters, digits,
+/// `+`, `-` or `.` (no `:` or `//`).
+pub(crate) fn is_scheme(scheme: &str) -> bool {
+    !scheme.is_empty()
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
 /// `scheme` lowercased, when it's a URL scheme (RFC 3986: `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`).
 pub(crate) fn check(scheme: &str) -> Result<String, UrlSchemeError> {
-    let valid = !scheme.is_empty()
-        && scheme.len() <= MAX_LEN
-        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
-    if valid { Ok(scheme.to_ascii_lowercase()) } else { Err(UrlSchemeError::Invalid) }
+    if scheme.len() <= MAX_LEN && is_scheme(scheme) {
+        Ok(scheme.to_ascii_lowercase())
+    } else {
+        Err(UrlSchemeError::Invalid)
+    }
 }
 
 #[derive(Default)]
@@ -164,7 +172,7 @@ impl<S: 'static> crate::AppHandle<S> {
             Ok(scheme) => {
                 let mut pending = Pending(Some(Claim { scheme, reply }));
                 self.update_if(move |_, tx| {
-                    if let Some(claim) = pending.0.take() { tx.url_schemes.push(claim); }
+                    if let Some(claim) = pending.0.take() { tx.cold_mut().url_schemes.push(claim); }
                     false
                 });
             }
@@ -173,23 +181,10 @@ impl<S: 'static> crate::AppHandle<S> {
     }
 }
 
-impl crate::runtime::HostState {
-    /// Claims each scheme with the system in a live window, or records it in a headless run.
-    pub(crate) fn claim_url_schemes(&mut self, claims: Vec<Claim>) {
-        for Claim { scheme, reply } in claims {
-            if self.open_urls_natively {
-                register(scheme, reply);
-            } else {
-                self.push_url_scheme_request(scheme);
-                reply.send(Ok(()));
-            }
-        }
-    }
-}
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn register(scheme: String, reply: Reply) {
+pub(crate) fn register(scheme: String, reply: Reply) {
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::{AnyObject, Bool};
     use objc2::{class, msg_send, sel};
@@ -230,7 +225,7 @@ fn register(scheme: String, reply: Reply) {
 }
 
 #[cfg(target_os = "windows")]
-fn register(scheme: String, reply: Reply) {
+pub(crate) fn register(scheme: String, reply: Reply) {
     // Registry writes go through antivirus filters; keep them off the UI thread.
     let answer = reply.clone();
     let spawned = rune_core::task::spawn("rune url scheme", move || answer.send(write_registry(&scheme)));
@@ -240,6 +235,8 @@ fn register(scheme: String, reply: Reply) {
 /// Points `scheme` at this executable for the user, as an installer would.
 #[cfg(target_os = "windows")]
 fn write_registry(scheme: &str) -> Result<(), UrlSchemeError> {
+    #[cold]
+    #[inline(never)]
     fn failed(what: &str, e: impl std::fmt::Display) -> UrlSchemeError { UrlSchemeError::Failed(format!("{what}: {e}")) }
     let exe = std::env::current_exe().map_err(|e| UrlSchemeError::Failed(format!("current exe: {e}")))?;
     let exe = exe.to_string_lossy();
@@ -253,7 +250,7 @@ fn write_registry(scheme: &str) -> Result<(), UrlSchemeError> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn register(_: String, reply: Reply) {
+pub(crate) fn register(_: String, reply: Reply) {
     reply.send(Err(UrlSchemeError::Unsupported("this platform has no per-app default URL scheme handler Rune can set".into())));
 }
 

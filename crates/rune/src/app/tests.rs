@@ -80,9 +80,30 @@ fn init_closures_replace_the_spec_init_and_scenes_apply_on_top() {
     spec.scenes = &[("big", |n| *n += 100)];
     let captured = 7;
     let (_, state, _, _) = App::new(spec).init(move || captured).into_parts(Some("big"));
-    assert_eq!(state, 107);
+    assert_eq!(*state, 107);
     let (_, state, _, _) = App::new(self::spec()).into_parts(None);
-    assert_eq!(state, 0);
+    assert_eq!(*state, 0);
+}
+
+/// The state is boxed when `init` returns it and the runtime is built in its own allocation, so
+/// an unoptimised build's launch frames don't grow with the state (a large one overflowed Windows'
+/// 1 MB main-thread stack). Optimised builds elide the moves, so debug only.
+#[cfg(debug_assertions)]
+#[test]
+fn a_large_state_launches_on_a_1_mb_stack() {
+    struct Big {
+        bytes: [u8; 256 * 1024],
+    }
+    let launch = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            let spec = AppSpec::new("big", (100.0, 60.0), || Big { bytes: [1; 256 * 1024] }, |_: &Big, _: &mut Cx<Big>| el());
+            let (spec, state, _, runtime) = App::new(spec).into_parts(None);
+            let rt = crate::tooling::runtime_for_configured(&spec, state, spec.size, Env::new(true, 1.0), std::sync::Arc::new(|| {}), Some(runtime));
+            rt.state.bytes.iter().map(|&b| usize::from(b)).sum::<usize>()
+        })
+        .expect("spawn the launch thread");
+    assert_eq!(launch.join().expect("the launch finishes"), 256 * 1024);
 }
 
 #[test]
@@ -436,6 +457,48 @@ fn app_handle_set_color_scheme_coalesces_wakes_and_takes_independently() {
 }
 
 #[test]
+fn app_handle_activate_token_takes_before_create_without_dropping_other_requests() {
+    let app = App::new(spec());
+    let handle = app.handle();
+
+    // Multiple activate() calls coalesce (last-wins) and coexist with unrelated requests.
+    handle.activate("stale-token");
+    handle.activate("forwarded-xdg-token");
+    handle.set_position((12, 34));
+    handle.set_color_scheme(crate::ColorScheme::Dark);
+    handle.focus();
+    handle.update(|n, _| *n += 1);
+
+    assert_eq!(app.shared.core.take_activation_token().as_deref(), Some("forwarded-xdg-token"));
+    // Second call does not double-consume.
+    assert_eq!(app.shared.core.take_activation_token(), None);
+
+    // WindowRequest::Open(Some(_)) was cleared so startup drain() will not run a redundant open(),
+    // while every other queued request and update stays intact.
+    let rest = app.shared.take();
+    assert_eq!(rest.window, None);
+    assert_eq!(rest.position, Some((12, 34)));
+    assert_eq!(rest.color_scheme, Some(crate::ColorScheme::Dark));
+    assert_eq!(rest.activation, Some(Activation::Focus));
+    assert_eq!(rest.updates.len(), 1);
+
+    // Non-token window requests (open, empty activate, show, hide, close) remain untouched.
+    for (queue, expected) in [
+        ((&|| handle.open()) as &dyn Fn(), WindowRequest::Open(None)),
+        (&|| handle.activate(""), WindowRequest::Open(None)),
+        (&|| handle.show(), WindowRequest::Show),
+        (&|| handle.hide(), WindowRequest::Hide),
+        (&|| handle.close(), WindowRequest::Close),
+        (&|| { handle.activate("overridden-token"); handle.hide(); }, WindowRequest::Hide),
+        (&|| { handle.activate("overridden-token"); handle.close(); }, WindowRequest::Close),
+    ] {
+        queue();
+        assert_eq!(app.shared.core.take_activation_token(), None);
+        assert_eq!(app.shared.take().window, Some(expected));
+    }
+}
+
+#[test]
 fn on_display_close_stores_once_hook_and_replaces_previous() {
     let ran = Arc::new(AtomicUsize::new(0));
     let first_ran = ran.clone();
@@ -495,8 +558,234 @@ fn on_quit_request_defaults_to_none_and_keeps_on_close_request_and_on_quit_indep
     assert!(app.on_quit.is_some());
     let mut rt = Runtime::new(0u32, |_: &u32, _: &mut Cx<u32>| el(), (100.0, 100.0), Env::default());
     let mut resp = crate::QuitResponse::Defer;
-    let f = app.on_quit_request.unwrap();
-    rt.update(|s, tx| resp = f(s, tx));
+    let hook = app.on_quit_request.unwrap();
+    rt.update(|s, tx| resp = hook.call(s, crate::QuitReason::User, tx));
     assert_eq!(resp, crate::QuitResponse::Quit);
     assert_eq!(rt.state, 1);
+}
+
+#[test]
+fn task_pool_keep_threads_defaults_to_two_and_updates_pool() {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::task::set_keep_threads(self.0);
+        }
+    }
+
+    let initial = crate::task::keep_threads();
+    let _restore = Restore(initial);
+    assert_eq!(initial, 2);
+
+    let _app = App::new(spec()).task_pool_keep_threads(0);
+    assert_eq!(crate::task::keep_threads(), 0);
+
+    let _app = App::new(spec()).task_pool_keep_threads(4);
+    assert_eq!(crate::task::keep_threads(), 4);
+}
+
+#[test]
+fn clipboard_keep_alive_defaults_to_none_and_updates_worker() {
+    use std::time::Duration;
+
+    struct Restore(Option<Duration>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::clipboard::set_keep_alive(self.0);
+        }
+    }
+
+    let initial = crate::clipboard::keep_alive();
+    let _restore = Restore(initial);
+    assert_eq!(initial, None);
+
+    let _app = App::new(spec()).clipboard_keep_alive(Some(Duration::from_secs(10)));
+    assert_eq!(crate::clipboard::keep_alive(), Some(Duration::from_secs(10)));
+
+    let _app = App::new(spec()).clipboard_keep_alive(None);
+    assert_eq!(crate::clipboard::keep_alive(), None);
+}
+
+#[test]
+fn closure_init_moves_non_copy_handle_into_runtime_state() {
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+
+    // Non-Copy, non-Default handle paired with a pre-launch gate and log, mirroring
+    // pre-App::run() instrumentation handles moved directly into initial state S.
+    struct Handle {
+        label: String,
+        events: Arc<Mutex<Vec<String>>>,
+        gate: crate::FrameGate,
+    }
+    struct State {
+        handle: Handle,
+        bonus: u32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        crate::el::row().child(el().key("panel").size(10.0 + s.bonus as f32, 10.0))
+    }
+
+    fn setup(s: &mut State, _: crate::Waker) {
+        s.handle.events.lock().unwrap().push(format!("setup:{}", s.handle.label));
+    }
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let gate = crate::FrameGate::new(true);
+    let handle = Handle {
+        label: "perf".to_owned(),
+        events: Arc::clone(&events),
+        gate: gate.clone(),
+    };
+    let invoked = Arc::new(AtomicBool::new(false));
+    let invoked_init = Arc::clone(&invoked);
+
+    let spec = AppSpec::<State> {
+        scenes: &[("boost", |s| s.bonus += 5)],
+        setup: Some(setup),
+        ..AppSpec::without_init("ClosureInit", (200.0, 120.0), view)
+    };
+
+    let app = spec
+        .with_init(move || {
+            invoked_init.store(true, Ordering::SeqCst);
+            State { handle, bonus: 3 }
+        })
+        .on_frame_observation_when(gate, |_| {});
+
+    assert!(!invoked.load(Ordering::SeqCst), "init closure must wait until runtime startup");
+
+    let mut rt = app.headless_runtime((200.0, 120.0), Env::default());
+    assert!(invoked.load(Ordering::SeqCst), "headless_runtime must invoke the init closure");
+    assert_eq!(rt.state.handle.label, "perf");
+    assert!(rt.state.handle.gate.enabled());
+    assert_eq!(events.lock().unwrap().as_slice(), ["setup:perf"]);
+
+    rt.frame(0.0);
+    let panel = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("panel"))
+        .expect("panel element rendered");
+    assert_eq!(panel.rect[2], 13.0);
+
+    // Invalid --scene fails before invoking the init closure; valid --scene applies on top.
+    let err_invoked = Arc::new(AtomicBool::new(false));
+    let err_flag = Arc::clone(&err_invoked);
+    let err_spec = AppSpec::<State> {
+        scenes: &[("boost", |s| s.bonus += 5)],
+        ..AppSpec::without_init("ClosureErr", (200.0, 120.0), view)
+    };
+    let err = App::new_with(err_spec, move || {
+        err_flag.store(true, Ordering::SeqCst);
+        State {
+            handle: Handle {
+                label: "unused".to_owned(),
+                events: Arc::new(Mutex::new(Vec::new())),
+                gate: crate::FrameGate::new(false),
+            },
+            bonus: 0,
+        }
+    })
+    .try_into_parts(Some("missing"));
+    assert!(err.is_err());
+    assert!(!err_invoked.load(Ordering::SeqCst), "invalid --scene must fail before invoking init");
+
+    let ok_spec = AppSpec::<State> {
+        scenes: &[("boost", |s| s.bonus += 5)],
+        ..AppSpec::without_init("ClosureScene", (200.0, 120.0), view)
+    };
+    let moved_handle = Handle {
+        label: "scene".to_owned(),
+        events: Arc::new(Mutex::new(Vec::new())),
+        gate: crate::FrameGate::new(true),
+    };
+    let (_, state, _, _) = App::new_with(ok_spec, move || State { handle: moved_handle, bonus: 4 })
+        .try_into_parts(Some("boost"))
+        .expect("valid scene resolves");
+    assert_eq!(state.handle.label, "scene");
+    assert_eq!(state.bonus, 9);
+}
+
+#[test]
+fn with_state_and_window_spec_init_move_non_copy_state_and_apply_scenes() {
+    use std::sync::atomic::AtomicBool;
+
+    struct Token(String);
+
+    let spec_from_spec = AppSpec::<Token> {
+        scenes: &[("tag", |t| t.0.push_str("-scene"))],
+        ..AppSpec::without_init("WithState", (120.0, 80.0), |_: &Token, _: &mut Cx<Token>| el())
+    };
+    let (_, state, _, _) = spec_from_spec
+        .with_state(Token("owned".to_owned()))
+        .into_parts(Some("tag"));
+    assert_eq!(state.0, "owned-scene");
+
+    let spec_from_app = AppSpec::<Token> {
+        scenes: &[("tag", |t| t.0.push_str("-app"))],
+        ..AppSpec::without_init("AppWithState", (120.0, 80.0), |_: &Token, _: &mut Cx<Token>| el())
+    };
+    let (_, app_state, _, _) = App::new(spec_from_app)
+        .with_state(Token("seeded".to_owned()))
+        .into_parts(Some("tag"));
+    assert_eq!(app_state.0, "seeded-app");
+
+    let invoked = Arc::new(AtomicBool::new(false));
+    let invoked_win = Arc::clone(&invoked);
+    let token = Token("window-handle".to_owned());
+    let win = crate::WindowSpec::new(
+        "panel",
+        AppSpec::<Token> {
+            scenes: &[("tag", |t| t.0.push_str("-win"))],
+            ..AppSpec::without_init("WindowInit", (120.0, 80.0), |_: &Token, _: &mut Cx<Token>| el())
+        },
+    )
+    .init(move || {
+        invoked_win.store(true, Ordering::SeqCst);
+        token
+    });
+    assert!(!invoked.load(Ordering::SeqCst), "WindowSpec::init must stay lazy until startup");
+    let (_, win_state, _, _) = win.app.into_parts(Some("tag"));
+    assert!(invoked.load(Ordering::SeqCst));
+    assert_eq!(win_state.0, "window-handle-win");
+}
+
+#[test]
+fn app_spec_struct_literals_and_fn_pointer_init_remain_compatible() {
+    fn make_state() -> u32 { 11 }
+    fn view(_: &u32, _: &mut Cx<u32>) -> El { el() }
+
+    let full = AppSpec {
+        title: "Literal",
+        size: (320.0, 200.0),
+        min_size: Some((160.0, 120.0)),
+        init: make_state,
+        view,
+        scenes: &[("plus", |n| *n += 31)],
+        fonts: &[],
+        families: ("Inter", "ui-monospace"),
+        setup: None,
+        poll: None,
+        on_key: None,
+    };
+    assert_eq!((full.init)(), 11);
+    assert_eq!(crate::tooling::initial_state(&full, Some("plus")), 42);
+    let (_, state, _, _) = App::new(full).into_parts(Some("plus"));
+    assert_eq!(*state, 42);
+
+    let updated = AppSpec {
+        scenes: &[("plus", |n| *n += 4)],
+        ..AppSpec::new("Update", (200.0, 100.0), || 6u32, view)
+    };
+    let (_, state, _, _) = App::new(updated).into_parts(Some("plus"));
+    assert_eq!(*state, 10);
+}
+
+#[test]
+#[should_panic(expected = "AppSpec::without_init requires a state initializer")]
+fn without_init_panics_with_guidance_when_launched_without_initializer() {
+    let spec = AppSpec::<u32>::without_init("Missing", (100.0, 100.0), |_: &u32, _: &mut Cx<u32>| el());
+    let _ = App::new(spec).into_parts(None);
 }

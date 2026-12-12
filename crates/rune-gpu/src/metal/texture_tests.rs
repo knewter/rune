@@ -34,8 +34,13 @@ fn last(device: &wgpu::Device) -> u64 {
     shared_of(device).state.lock().last
 }
 
+/// Forces Shared sampled textures on any `Apple1`-capable device (including paravirtual macOS CI
+/// GPUs) so every Mac host tests the `MTLStorageMode::Shared` + `replaceRegion` path.
 fn apple_silicon(device: &wgpu::Device) -> bool {
-    shared_of(device).device.supportsFamily(MTLGPUFamily::Apple1)
+    let shared = shared_of(device);
+    if !shared.device.supportsFamily(MTLGPUFamily::Apple1) { return false; }
+    shared.set_shared_textures(true);
+    true
 }
 
 fn make_texture(
@@ -214,7 +219,7 @@ fn read_texture(
 
 fn fill_rgba(w: u32, h: u32, px: [u8; 4]) -> Vec<u8> {
     let mut out = vec![0u8; (w * h * 4) as usize];
-    for c in out.chunks_exact_mut(4) { c.copy_from_slice(&px); }
+    for c in out.as_chunks_mut::<4>().0 { c.copy_from_slice(&px); }
     out
 }
 
@@ -226,7 +231,7 @@ fn idle_shared_texture_writes_in_place_and_reads_exact_pixels() {
 
     let shared_tex = make_texture(&device, (64, 64), U::TEXTURE_BINDING | U::COPY_DST);
     let mtl = shared_tex.as_custom::<MetalTexture>().unwrap();
-    assert_eq!(mtl.raw.raw.storageMode(), MTLStorageMode::Shared, "CPU-written sampled texture uses Shared");
+    assert_eq!(mtl.raw.raw.as_ref().unwrap().storageMode(), MTLStorageMode::Shared, "CPU-written sampled texture uses Shared");
     assert!(mtl.raw.is_shared());
 
     // Creating a Shared texture zeroes it on the CPU without queueing a zero_texture blit.
@@ -241,7 +246,7 @@ fn idle_shared_texture_writes_in_place_and_reads_exact_pixels() {
     ] {
         let priv_tex = make_texture(&device, (16, 16), usage);
         let raw = &priv_tex.as_custom::<MetalTexture>().unwrap().raw;
-        assert_eq!(raw.raw.storageMode(), MTLStorageMode::Private, "usage {usage:?} stays Private");
+        assert_eq!(raw.raw.as_ref().unwrap().storageMode(), MTLStorageMode::Private, "usage {usage:?} stays Private");
         assert!(!raw.is_shared());
     }
 
@@ -326,7 +331,7 @@ fn busy_shared_texture_falls_back_to_staged_blit_preserving_order() {
     harness.draw_into(&mut enc1, &view1, &group, true, None, 1);
     let cb1 = enc1.finish();
 
-    let uses = tex.as_custom::<MetalTexture>().unwrap().raw.uses.as_ref().unwrap().load(Ordering::Acquire);
+    let uses = tex.as_custom::<MetalTexture>().unwrap().raw.uses.as_ref().unwrap().active();
     assert!(uses > 0, "unsubmitted command buffer must hold a texture usage guard");
 
     staging.write_texture_rows(&tex, 0, &green);
@@ -358,7 +363,7 @@ fn busy_shared_texture_falls_back_to_staged_blit_preserving_order() {
     // Drop hold and wait for GPU so texture becomes idle while RED is still pending in staging.
     drop(hold);
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    assert_eq!(tex.as_custom::<MetalTexture>().unwrap().raw.uses.as_ref().unwrap().load(Ordering::Acquire), 0);
+    assert_eq!(tex.as_custom::<MetalTexture>().unwrap().raw.uses.as_ref().unwrap().active(), 0);
 
     staging.write_texture_rows(&tex, 0, &blue);
     assert_eq!(staging.stats().direct, direct_before, "second write must not bypass earlier pending write");
@@ -411,6 +416,7 @@ fn inflight_shared_texture_stress_loop_never_writes_in_place_while_gpu_reads() {
         [((i * 37 + 13) & 255) as u8, ((i * 73 + 59) & 255) as u8, (255 - ((i * 19) & 255)) as u8, 255]
     };
 
+    let blits_before = shared_of(&device).blit_encoders();
     for i in 0..FRAMES {
         let rows = fill_rgba(128, 128, color_for(i));
         staging.write_texture_rows(&tex, 0, &rows);
@@ -424,6 +430,16 @@ fn inflight_shared_texture_stress_loop_never_writes_in_place_while_gpu_reads() {
         queue.submit([enc.finish()]);
     }
 
+    assert_eq!(
+        shared_of(&device).blit_encoders(),
+        blits_before,
+        "committed in-flight shared texture uploads must wait and replaceRegion with zero blit encoders",
+    );
+    let stats = staging.stats();
+    assert_eq!(stats.writes, u64::from(FRAMES));
+    assert_eq!(stats.direct, u64::from(FRAMES), "every committed in-flight write went direct via replaceRegion");
+    assert_eq!(stats.chunks, 0, "no staging chunks allocated for Apple Silicon shared texture uploads");
+
     let pixels = read_texture(&device, &queue, &target);
     for i in 0..FRAMES {
         let x = (i % COLS) * TILE + TILE / 2;
@@ -433,14 +449,6 @@ fn inflight_shared_texture_stress_loop_never_writes_in_place_while_gpu_reads() {
         let want = color_for(i);
         assert_eq!(got, want, "frame {i}: expected {want:?}, got {got:?} (CPU/GPU race!)");
     }
-
-    let stats = staging.stats();
-    assert_eq!(stats.writes, u64::from(FRAMES));
-    assert!(
-        stats.direct < u64::from(FRAMES),
-        "stress loop should exercise the busy-texture blit fallback (direct={} of {FRAMES})",
-        stats.direct,
-    );
 }
 
 fn make_layered_texture(
@@ -540,7 +548,7 @@ fn private_render_target_skips_eager_zero_blit_and_texture_binding_only_uses_sha
 
     let rt = make_texture(&device, (64, 64), U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC);
     let rt_raw = &rt.as_custom::<MetalTexture>().unwrap().raw;
-    assert_eq!(rt_raw.raw.storageMode(), MTLStorageMode::Private, "render target stays Private");
+    assert_eq!(rt_raw.raw.as_ref().unwrap().storageMode(), MTLStorageMode::Private, "render target stays Private");
     assert!(rt_raw.is_lazy(), "2D color Private RENDER_ATTACHMENT uses lazy render-pass clearing");
     assert!(rt_raw.lazy_init.as_ref().unwrap().has_uninit());
 
@@ -552,7 +560,7 @@ fn private_render_target_skips_eager_zero_blit_and_texture_binding_only_uses_sha
         // + CPU zeroing with uses: None.
         let dummy = make_texture(&device, (1, 1), U::TEXTURE_BINDING);
         let dummy_raw = &dummy.as_custom::<MetalTexture>().unwrap().raw;
-        assert_eq!(dummy_raw.raw.storageMode(), MTLStorageMode::Shared, "TEXTURE_BINDING-only uses Shared on Apple Silicon");
+        assert_eq!(dummy_raw.raw.as_ref().unwrap().storageMode(), MTLStorageMode::Shared, "TEXTURE_BINDING-only uses Shared on Apple Silicon");
         assert!(dummy_raw.uses.is_none(), "read-only Shared texture tracks no in-flight uses");
         assert!(!dummy_raw.is_lazy());
         queue.submit([]);
@@ -865,4 +873,128 @@ fn lazy_clear_before_sample_compute_copy_and_partial_write() {
     assert!(read_subresource(&device, &queue, &layered, 0, 1).iter().all(|&b| b == 0), "(mip=0, layer=1) reads zero");
     let blue = read_subresource(&device, &queue, &layered, 0, 0);
     assert_eq!(&blue[0..4], &[0, 0, 255, 255], "(mip=0, layer=0) kept its rendered blue");
+}
+
+/// Texture writes behind completed but unretired work, `Queue::write_texture` and `Staging`'s
+/// in-place writer both, reap it to write in place and run no callbacks: one that takes a lock
+/// the writer holds would deadlock. The next poll runs it once.
+#[test]
+fn texture_writes_reap_completed_work_without_running_its_callbacks() {
+    use super::store_tests::{Heard, complete_unretired};
+    use wgpu::TextureUsages as U;
+    let (device, queue) = gpu();
+    if !apple_silicon(&device) { return; }
+    let harness = SamplerHarness::new(&device);
+    let tex = make_texture(&device, (32, 32), U::TEXTURE_BINDING | U::COPY_DST);
+    let group = harness.bind(&device, &tex);
+    let target = make_texture(&device, (32, 32), U::RENDER_ATTACHMENT | U::COPY_SRC);
+    let view = target.create_view(&Default::default());
+    let staging = rune_staging::Staging::new(&device, &queue);
+    let uses = || tex.as_custom::<MetalTexture>().unwrap().raw.uses.as_ref().unwrap().active();
+    for (through_staging, px) in [(false, [0, 255, 0, 255]), (true, [0, 0, 255, 255])] {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        harness.draw_into(&mut encoder, &view, &group, true, None, 1);
+        queue.submit([encoder.finish()]);
+        let heard = Heard::on_done(&queue);
+        complete_unretired(&shared_of(&device));
+        assert!(uses() > 0, "the completed draw holds the texture until it retires");
+        let pixels = fill_rgba(32, 32, px);
+        let direct = staging.stats().direct;
+        {
+            let _held = heard.lock.lock().unwrap();
+            if through_staging {
+                staging.write_texture_rows(&tex, 0, &pixels);
+            } else {
+                let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(32 * 4), rows_per_image: None };
+                queue.write_texture(tex.as_image_copy(), &pixels, layout, tex.size());
+            }
+            assert_eq!(heard.ran(), 0, "staging {through_staging}: the write ran no callback");
+        }
+        assert_eq!(uses(), 0, "staging {through_staging}: the write reaped the completed draw");
+        if through_staging { assert_eq!(staging.stats().direct, direct + 1, "written in place"); }
+        device.poll(wgpu::PollType::Poll).unwrap();
+        assert_eq!(heard.ran(), 1, "staging {through_staging}: the next poll ran the callback once");
+        assert!(!heard.reentered());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        harness.draw_into(&mut encoder, &view, &group, true, None, 1);
+        queue.submit([encoder.finish()]);
+        assert_eq!(&read_texture(&device, &queue, &target)[0..4], &px, "staging {through_staging}: the write landed");
+    }
+}
+
+/// A texture made elsewhere whose descriptor says no mips or layers still views one of each:
+/// a default view counts down from them without underflowing.
+#[test]
+#[allow(unsafe_code)]
+fn a_raw_texture_described_with_no_mips_or_layers_views_one_of_each() {
+    use objc2_metal::{MTLPixelFormat, MTLTextureDescriptor};
+    use super::resource::MetalView;
+    let (device, _queue) = gpu();
+    let d = MTLTextureDescriptor::new();
+    d.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+    // SAFETY: nonzero sizes, within the device's limits.
+    unsafe {
+        d.setWidth(4);
+        d.setHeight(4);
+    }
+    let raw = shared_of(&device).device.newTextureWithDescriptor(&d).expect("a Metal texture");
+    let desc = wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 0 },
+        mip_level_count: 0,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    };
+    let tex = texture_from_raw(raw, &desc, std::sync::Arc::new(()));
+    let view = tex.create_view(&Default::default());
+    let range = view.as_custom::<MetalView>().unwrap().raw.range;
+    assert_eq!((range.base_mip, range.mips, range.base_layer, range.layers), (0, 1, 0, 1));
+}
+
+/// Verifies default `shared_textures` matches the host adapter policy, then forces Private storage
+/// so every Mac host exercises staged-blit sampled textures (`MTLStorageMode::Private`).
+#[test]
+fn non_shared_devices_use_private_storage_and_staged_uploads() {
+    use wgpu::TextureUsages as U;
+    let (device, queue) = gpu();
+    let shared = shared_of(&device);
+    let expected = crate::shared_texture::device_supports_shared_textures(
+        shared.device.supportsFamily(MTLGPUFamily::Apple1),
+        &shared.device.name().to_string(),
+    );
+    assert_eq!(shared.shared_textures(), expected, "default shared_textures matches device policy");
+    shared.set_shared_textures(false);
+
+    let sampled = make_texture(&device, (32, 32), U::TEXTURE_BINDING | U::COPY_DST);
+    let raw = &sampled.as_custom::<MetalTexture>().unwrap().raw;
+    assert_eq!(raw.raw.as_ref().unwrap().storageMode(), MTLStorageMode::Private);
+    assert!(!raw.is_shared());
+    assert!(raw.uses.is_none());
+
+    let dummy = make_texture(&device, (1, 1), U::TEXTURE_BINDING);
+    let dummy_raw = &dummy.as_custom::<MetalTexture>().unwrap().raw;
+    assert_eq!(dummy_raw.raw.as_ref().unwrap().storageMode(), MTLStorageMode::Private);
+    assert!(!dummy_raw.is_shared());
+
+    let harness = SamplerHarness::new(&device);
+    let target = make_texture(&device, (32, 32), U::RENDER_ATTACHMENT | U::COPY_SRC);
+    let view = target.create_view(&Default::default());
+    let group = harness.bind(&device, &sampled);
+    let staging = rune_staging::Staging::new(&device, &queue);
+    let patch = fill_rgba(16, 16, [40, 200, 120, 255]);
+    staging.write_texture_rect(&sampled, 8, 8, 16, 16, &patch);
+    assert_eq!(staging.stats().direct, 0, "Private sampled texture must stage through a blit");
+    assert!(staging.is_pending());
+
+    let mut encoder = device.create_command_encoder(&Default::default());
+    staging.flush(&mut encoder);
+    harness.draw_into(&mut encoder, &view, &group, true, None, 1);
+    queue.submit([encoder.finish()]);
+    let pixels = read_texture(&device, &queue, &target);
+    let at = ((12 * 32 + 12) * 4) as usize;
+    assert_eq!(&pixels[at..at + 4], &[40, 200, 120, 255], "staged blit wrote patch");
+    assert_eq!(&pixels[0..4], &[0, 0, 0, 0], "unwritten texels stay zero");
 }

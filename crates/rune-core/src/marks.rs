@@ -10,11 +10,58 @@
 //!
 //! Recording costs a lock the first time a name is reached and nothing after; the totals stop
 //! once the first frame presents.
+//!
+//! ## Launch marks and what an app can move
+//!
+//! Pair [`marks()`] with `rune::process_age()` (captured at the start of `main`) to split launch
+//! time between the OS/framework and the app's own code:
+//!
+//! - **Event loop & OS start (framework / OS):**
+//!   - `loop.built`: winit's `EventLoop::build()` finished (on macOS, `NSApplication.shared`).
+//!     Call `rune::prewarm_gpu()` first in `main` so GPU setup runs beside it.
+//!   - `loop.run`: entered `event_loop.run_app`.
+//!   - `loop.resumed`: `ApplicationHandler::resumed` entered (on macOS, after
+//!     `-[NSApplication finishLaunching]` completes Launch Services and Dock handoff by default;
+//!     `RUNE_WINDOW_BEFORE_LAUNCH=1` opts bundled apps into `applicationWillFinishLaunching:`
+//!     for benchmarking only). Not movable by the app.
+//! - **App state, fonts & setup (app-controlled):**
+//!   - `text.begin` → `text.fonts`: `TextSystem::for_window` loading built-in or `AppSpec::fonts`
+//!     fonts (after `AppSpec::init`, which runs between `loop.resumed` and `text.begin`).
+//!   - `app.setup` → `app.setup.done`: `AppSpec::setup`. Move slow work (network, indexing, status
+//!     items, secondary windows) out of `init`/`setup` into `App::on_ready`.
+//! - **Native window & chrome (framework / OS):**
+//!   - `window.create`: `Host::try_create` entered.
+//!   - `window.native`: `event_loop.create_window` finished (`NSWindow` + view / `HWND` / X11 or
+//!     Wayland surface). Framework/OS cost.
+//!   - `window.frame_installed`, `window.framed`, `window.a11y`: native frame/titlebar setup,
+//!     initial visibility/cloaking, and accessibility adapter installation.
+//! - **GPU & surface (framework / OS; app can prewarm or pick `CpuFirst`):**
+//!   - `gpu.begin`, `gpu.instance`, `gpu.adapter`, `gpu.device`, `gpu.surface`, `renderer.begin`,
+//!     `renderer.ready` (and `gpu.window.*` on CPU-first background GPU handover).
+//!   - `window.created`: right before `App::on_window` / `WindowSpec::on_created` callbacks run;
+//!     work inside those callbacks is app-controlled and delays the first frame.
+//! - **First frame (mixed):**
+//!   - `frame.first.build`: first `view` build and layout commit (app-controlled: keep the initial
+//!     tree small and use `App::layout_seed` when the first view reads layout rects).
+//!   - `frame.first.encoded`, `frame.first.presented` (or `frame.first.layout`, `frame.first.masks`,
+//!     `frame.first.painted`, `frame.first.cpu` on CPU-first), `frame.first.ime` (macOS post-frame
+//!     IME sync), `frame.first.gpu_done`, `frame.first.on_display` (real display timestamp when
+//!     reported by Metal or Wayland `wp_presentation`), `text.complete`, `window.uncovered` /
+//!     `window.shown`.
+//! - **After the first frame (opt-in startup spans):** `startup.<step>.begin` /
+//!   `startup.<step>.end` pairs and outcome notes for each step a window takes once its first
+//!   frame is up, and `startup.input.first`. See [`spans()`] and [`record_spans`].
 
 use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::time::Instant;
+
+mod spans;
+pub use spans::{
+    Span, first_input, next_span, pair_spans, record_spans, span_end, span_note, span_start, spans,
+    spans_on, timed,
+};
 
 #[derive(Default)]
 struct Book {
@@ -35,6 +82,8 @@ struct LocalStore {
     key_handled: bool,
     press_arrived: bool,
     press_handled: bool,
+    spans: bool,
+    first_input: bool,
 }
 
 static BOOK: Mutex<Book> = Mutex::new(Book { marks: Vec::new(), metrics: Vec::new(), notes: Vec::new() });
@@ -87,7 +136,7 @@ fn record_mark(book: &mut Book, name: &'static str, at: Instant) {
     if !book.marks.iter().any(|(n, _)| *n == name) {
         book.marks.push((name, at));
         // A page's marks are the browser's too: its performance timeline and DevTools show them.
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         page_mark(name);
     }
 }
@@ -107,7 +156,7 @@ pub fn mark_at(name: &'static str, at: Instant) {
     record_mark(&mut book, name, at);
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 fn page_mark(name: &str) {
     use wasm_bindgen::JsCast;
     let Ok(performance) = js_sys::Reflect::get(&js_sys::global(), &"performance".into()) else { return };
@@ -138,7 +187,10 @@ pub fn metrics() -> Vec<(&'static str, u64)> {
     with_local(|s| s.book.metrics.clone()).unwrap_or_else(|| book().metrics.clone())
 }
 
-/// What Rune chose on the way: `uber` names the uber shader the first renderer drew with.
+/// What Rune chose on the way: `uber` names the uber shader the first renderer drew with,
+/// `adapter` names the GPU adapter, and when a CPU-first frame falls back to the GPU
+/// (`cpu_first.needs_gpu`), `cpu_first.needs_gpu` records the `NeedsGpu` variant name (plus
+/// `cpu_first.needs_gpu.element` with the keyed element path when available).
 pub fn notes() -> Vec<(&'static str, &'static str)> {
     with_local(|s| s.book.notes.clone()).unwrap_or_else(|| book().notes.clone())
 }
@@ -261,6 +313,13 @@ pub fn on_display(at: impl FnOnce() -> Instant) {
     if !ON_DISPLAY.load(Ordering::Relaxed) && !ON_DISPLAY.swap(true, Ordering::Relaxed) {
         mark_at("frame.first.on_display", at());
     }
+}
+
+/// Whether `frame.first.on_display` has already been recorded for this process (or current test
+/// scope).
+#[doc(hidden)]
+pub fn on_display_recorded() -> bool {
+    with_local(|s| s.on_display).unwrap_or_else(|| ON_DISPLAY.load(Ordering::Relaxed))
 }
 
 static KEY_ARRIVED: AtomicBool = AtomicBool::new(false);

@@ -14,6 +14,11 @@ use std::sync::Arc;
 use super::link_menu::{ContextMenuTarget, ImageMenuTarget, build_context_menu};
 use super::*;
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
+mod file_name;
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(crate) use file_name::*;
+
 /// Maximum source file size copied by `Save Image As…` (256 MiB, matching `rune-image`'s
 /// `MAX_ALLOC`).
 #[cfg(not(target_arch = "wasm32"))]
@@ -180,146 +185,6 @@ impl crate::El {
     }
 }
 
-#[cfg(any(not(target_arch = "wasm32"), test))]
-const KNOWN_IMAGE_EXTS: [&str; 11] = [
-    "png", "jpg", "jpeg", "webp", "gif", "avif", "svg", "svgz", "bmp", "ico", "icns",
-];
-
-/// Sanitizes a single filename component: drops directory prefixes, strips path separators,
-/// control characters and `..`, and trims spaces/dots.
-#[cfg(any(not(target_arch = "wasm32"), test))]
-pub(crate) fn sanitize_file_name(raw: &str) -> Option<String> {
-    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
-    let cleaned: String = base
-        .chars()
-        .filter(|&c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
-        .collect();
-    let trimmed = cleaned.trim().trim_matches('.');
-    if trimmed.is_empty() || trimmed.contains("..") {
-        return None;
-    }
-    Some(trimmed.to_owned())
-}
-
-#[cfg(any(not(target_arch = "wasm32"), test))]
-fn known_ext_of(name: &str) -> Option<&'static str> {
-    let (_, ext) = name.rsplit_once('.')?;
-    let lower = ext.to_ascii_lowercase();
-    KNOWN_IMAGE_EXTS.iter().copied().find(|&k| k == lower)
-}
-
-/// Infers an image extension from magic bytes (falling back to `"png"`).
-#[cfg(any(not(target_arch = "wasm32"), test))]
-pub(crate) fn infer_image_ext(bytes: &[u8]) -> &'static str {
-    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
-        return "png";
-    }
-    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
-        return "jpg";
-    }
-    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return "webp";
-    }
-    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
-        return "gif";
-    }
-    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
-        let head = &bytes[8..bytes.len().min(32)];
-        if head.windows(4).any(|w| w == b"avif" || w == b"avis") {
-            return "avif";
-        }
-    }
-    if bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B {
-        return "svgz";
-    }
-    if bytes.len() >= 2 && &bytes[..2] == b"BM" {
-        return "bmp";
-    }
-    if bytes.len() >= 4 && bytes[..4] == [0x00, 0x00, 0x01, 0x00] {
-        return "ico";
-    }
-    if bytes.len() >= 4 && &bytes[..4] == b"icns" {
-        return "icns";
-    }
-    let prefix = &bytes[..bytes.len().min(1024)];
-    if let Ok(text) = std::str::from_utf8(prefix) {
-        let trimmed = text.trim_start_matches('\u{feff}').trim_start();
-        if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("<svg") {
-            return "svg";
-        }
-        if trimmed.len() >= 5
-            && trimmed[..5].eq_ignore_ascii_case("<?xml")
-            && text.to_ascii_lowercase().contains("<svg")
-        {
-            return "svg";
-        }
-    }
-    "png"
-}
-
-/// Suggested filename and extension for **Save Image As…**:
-/// sanitized `file_name` -> `save_path.file_name()` -> sanitized last URL segment with a known
-/// image extension -> `"image.<ext>"` inferred from magic bytes.
-#[cfg(any(not(target_arch = "wasm32"), test))]
-pub(crate) fn suggested_file_name(
-    file_name: Option<&str>,
-    save: Option<&SaveSource>,
-    address: Option<&str>,
-) -> (String, &'static str) {
-    let magic_ext = match save {
-        Some(SaveSource::Bytes(b)) => Some(infer_image_ext(b)),
-        _ => None,
-    };
-    let path_name = match save {
-        Some(SaveSource::Path(p)) => p.file_name().and_then(|n| n.to_str()).and_then(sanitize_file_name),
-        _ => None,
-    };
-    let url_name = address.and_then(|url| {
-        let without_q = url.split(['?', '#']).next()?;
-        let seg = without_q.rsplit('/').next()?;
-        let clean = sanitize_file_name(seg)?;
-        known_ext_of(&clean).map(|_| clean)
-    });
-    if let Some(name) = file_name.and_then(sanitize_file_name) {
-        let ext = known_ext_of(&name)
-            .or_else(|| path_name.as_deref().and_then(known_ext_of))
-            .or_else(|| url_name.as_deref().and_then(known_ext_of))
-            .or(magic_ext)
-            .unwrap_or("png");
-        return (name, ext);
-    }
-    if let Some(name) = path_name {
-        let ext = known_ext_of(&name)
-            .or_else(|| url_name.as_deref().and_then(known_ext_of))
-            .or(magic_ext)
-            .unwrap_or("png");
-        return (name, ext);
-    }
-    if let Some(name) = url_name {
-        let ext = known_ext_of(&name).unwrap_or("png");
-        return (name, ext);
-    }
-    let ext = magic_ext.unwrap_or("png");
-    (format!("image.{ext}"), ext)
-}
-
-#[cfg(any(not(target_arch = "wasm32"), test))]
-pub(crate) fn save_filter(ext: &'static str) -> (&'static str, &'static [&'static str]) {
-    match ext {
-        "png" => ("PNG Image", &["png"]),
-        "jpg" | "jpeg" => ("JPEG Image", &["jpg", "jpeg"]),
-        "webp" => ("WebP Image", &["webp"]),
-        "gif" => ("GIF Image", &["gif"]),
-        "avif" => ("AVIF Image", &["avif"]),
-        "svg" => ("SVG Image", &["svg"]),
-        "svgz" => ("Compressed SVG Image", &["svgz"]),
-        "bmp" => ("BMP Image", &["bmp"]),
-        "ico" => ("Icon", &["ico"]),
-        "icns" => ("Apple Icon", &["icns"]),
-        _ => ("Image", &["png"]),
-    }
-}
-
 #[cfg(all(test, not(target_arch = "wasm32")))]
 type SaveSeam = Box<dyn FnMut(SaveSource, PathBuf)>;
 
@@ -422,7 +287,7 @@ impl RuntimeCore {
     /// Nearest allowed link enclosing node `i` (an `El::href` on `i` or an ancestor with a valid
     /// openable URL), for linked images: `(url, on_press)`.
     fn enclosing_href_link(&self, i: usize) -> Option<(String, Option<crate::el::PressFn>)> {
-        std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent)
+        std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
             .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j))
             .find_map(|j| {
                 let n = &self.tree.nodes[j];
@@ -452,8 +317,7 @@ impl RuntimeCore {
         };
         let link = self.enclosing_href_link(i);
         let selectable = self.is_selectable(i);
-        let text = selectable.then(|| self.copy_text(app)).flatten();
-        let html = text.as_ref().and_then(|_| self.copy_html());
+        let (text, html) = selectable.then(|| self.copy_content(app)).flatten().map_or((None, None), |(t, h)| (Some(t), h));
         let can_save = !cfg!(target_arch = "wasm32");
         let img_target = img_menu.target(can_save);
         let Some(menu) = build_context_menu(ContextMenuTarget {
@@ -523,10 +387,7 @@ impl RuntimeCore {
                 }
                 Some("copy") => {
                     if let Some(text) = text {
-                        match html {
-                            Some(html) => tx.copy_rich(crate::ClipboardContent::new(text).with_html(html)),
-                            None => tx.copy(text),
-                        }
+                        tx.copy_text_or_html(text, html);
                     }
                 }
                 _ => {}

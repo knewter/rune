@@ -9,8 +9,9 @@ struct T {
 }
 const L: Knob = Knob::new("Left size", 0.0, 10.0, 5.0).label("Left column size");
 const C: Knob = Knob::choice("Style", &["One", "Two", "Three"], 0).hints(&["The first", "The second", ""]);
+const MANY_C: Knob = Knob::choice("Question glyph", &["Disc", "? disc", "? mark", "? square", "? ring", "Bang"], 1);
 const R: Knob = Knob::new("Right pad", 0.0, 40.0, 20.0);
-const GROUPS: &[Group] = &[Group::new("Left", "left", &[L, C]), Group::new("Right", "right", &[R])];
+const GROUPS: &[Group] = &[Group::new("Left", "left", &[L, C, MANY_C]), Group::new("Right", "right", &[R])];
 
 fn view(s: &T, _: &mut Cx<T>) -> El {
     let page = row().key("cols").w_full().h_full().child(col().key("left").w(300.0).h_full()).child(col().key("right").grow(1.0).h_full());
@@ -119,15 +120,85 @@ fn the_edge_drags_to_resize() {
 }
 
 #[test]
-fn choices_fit_the_width() {
+fn choices_choose_segmented_when_compact_and_dropdown_when_many_or_narrow() {
     const FEW: Knob = Knob::choice("Edge", &["Fade", "Line", "Tint"], 0);
+    const FOUR_WIDE: Knob = Knob::choice("Table surface", &["Flat", "Console v2", "Tonal tray", "Hairline"], 0);
     const SIX: Knob = Knob::choice("Question glyph", &["Disc", "? disc", "? mark", "? square", "? ring", "Bang"], 0);
     const MANY: Knob = Knob::choice("Theme picker style", &["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"], 0);
-    assert_eq!(shape(&FEW, 316.0, false), Shape::Inline);
-    // Six options come out as two even rows of three, not four and two.
-    assert_eq!(shape(&SIX, 316.0, false), Shape::Grid { cols: 3 });
-    assert_eq!(shape(&SIX, 600.0, false), Shape::Inline);
-    assert!(matches!(shape(&MANY, 316.0, false), Shape::Long { .. }));
+    assert_eq!(shape(&FEW, 316.0, false), Shape::Segmented);
+    assert_eq!(shape(&FEW, 180.0, false), Shape::Dropdown);
+    assert_eq!(shape(&FOUR_WIDE, 280.0, false), Shape::Dropdown);
+    assert_eq!(shape(&SIX, 316.0, false), Shape::Dropdown);
+    assert_eq!(shape(&SIX, 600.0, false), Shape::Dropdown);
+    assert_eq!(shape(&MANY, 316.0, false), Shape::Dropdown);
+}
+
+#[test]
+fn side_panel_mounts_multi_choice_dropdown_above_clipped_drawer() {
+    let mut rt = open_left();
+    click(&mut rt, "knobs-choice-0-2");
+    assert!(rt.find("knobs-choice-menu").is_some());
+    click(&mut rt, "knobs-opt-4");
+    assert_eq!(rt.state.knobs.get(&MANY_C), 4.0);
+    assert!(rt.find("knobs-choice-menu").is_none());
+}
+
+#[test]
+fn side_choice_menu_opens_from_keyboard_and_blocks_tree_keys_while_open() {
+    let mut rt = open_left();
+    click(&mut rt, "knobs-sec-0/head");
+    click(&mut rt, "knobs-sec-0/head");
+    assert_eq!(rt.state.knobs.at, Some(Node::Group(0)));
+    assert!(
+        !rt.elements().iter().any(|e| e.key.as_deref() == Some("digit")),
+        "group header must not draw 1–9 badges on its first choice knob",
+    );
+
+    // Move to the segmented choice (knob 1): 1–9 badges appear; then move to the dropdown choice (knob 2).
+    press(&mut rt, rune::Key::Down);
+    press(&mut rt, rune::Key::Down);
+    assert_eq!(rt.state.knobs.at, Some(Node::Knob(0, 1)));
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("digit")));
+
+    press(&mut rt, rune::Key::Down);
+    assert_eq!(rt.state.knobs.at, Some(Node::Knob(0, 2)));
+
+    // Enter opens Menu::Choice in the side panel.
+    press(&mut rt, rune::Key::Enter);
+    assert!(rt.find("knobs-choice-menu").is_some());
+    assert!(rt.state.knobs.menu_open());
+
+    // Unhandled keys must not leak into tree_key behind the open dropdown.
+    for key in [
+        rune::Key::Text("/".into()),
+        rune::Key::Left,
+        rune::Key::Right,
+        rune::Key::Tab,
+        rune::Key::Backspace,
+        rune::Key::Text("[".into()),
+        rune::Key::Text("]".into()),
+    ] {
+        press(&mut rt, key);
+    }
+    assert!(rt.find("knobs-choice-menu").is_some());
+    assert!(!rt.state.knobs.filtering, "/ must not start filtering while dropdown is open");
+    assert_eq!(rt.state.knobs.at, Some(Node::Knob(0, 2)), "Tab must not jump headers while dropdown is open");
+    assert_eq!(rt.state.knobs.get(&MANY_C), 1.0, "←/→ must not step knob behind open dropdown");
+
+    // Down + Enter selects the highlighted option and closes the dropdown.
+    press(&mut rt, rune::Key::Down);
+    press(&mut rt, rune::Key::Enter);
+    assert_eq!(rt.state.knobs.get(&MANY_C), 2.0);
+    assert!(rt.find("knobs-choice-menu").is_none());
+
+    // Side never mounts Menu::Groups and prunes it on key input instead of trapping keys.
+    rt.state.knobs.open_groups(GROUPS);
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(rt.find("knobs-group-menu").is_none());
+    press(&mut rt, rune::Key::Text("/".into()));
+    assert!(!rt.state.knobs.groups_open());
+    assert!(rt.state.knobs.filtering);
 }
 
 #[test]
@@ -230,7 +301,6 @@ fn a_hovered_group_header_offers_random_and_reset() {
 #[test]
 fn clicking_a_choice_row_puts_the_arrows_on_its_options() {
     let mut rt = open_left();
-    // Put the keyboard elsewhere first, on the slider above.
     let r = rect(&rt, "knobs-sec-0/head");
     click(&mut rt, "knobs-sec-0/head");
     click(&mut rt, "knobs-sec-0/head");
@@ -279,8 +349,6 @@ fn closing_panel_keeps_its_full_width_while_side_box_slides_shut() {
         rt.frame(1.0 / 60.0);
         let (side_box, _) = rt.presented("knobs-side").expect("knobs-side");
         if let Some((panel, _)) = rt.presented("knobs-panel") {
-            // knobs-panel is absolute-positioned inside knobs-side: it keeps its full width
-            // while knobs-side clips and slides shut.
             assert!((panel[2] - crate::SIDE_W).abs() < 0.5, "f={f}: knobs-panel width changed to {}", panel[2]);
             if side_box[2] < crate::SIDE_W - 10.0 && side_box[2] > 10.0 {
                 saw_sliding = true;
@@ -290,4 +358,67 @@ fn closing_panel_keeps_its_full_width_while_side_box_slides_shut() {
     assert!(saw_sliding, "knobs-side should slide shut smoothly");
     settle(&mut rt);
     assert!(rt.presented("knobs-panel").is_none(), "knobs-panel unmounts after close");
+}
+
+std::thread_local! {
+    static SEEN: std::cell::RefCell<Vec<BTreeSet<usize>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The page scrolls, with each group's region in it, and every build records what it saw.
+fn scrolling(s: &T, _: &mut Cx<T>) -> El {
+    let content = col().key("content").w_full().h(3000.0)
+        .child(el().key("left").w(300.0).h(200.0))
+        .child(el().key("right").w(300.0).h(200.0));
+    let page = col().key("page-scroll").w_full().h_full().scroll(rune::ScrollSpec { stick_bottom: false }).child(content);
+    let out = side(page, &s.knobs, GROUPS, Style::dark(), |s: &mut T| &mut s.knobs);
+    SEEN.with_borrow_mut(|v| v.push(seen(&s.knobs, GROUPS)));
+    out
+}
+
+fn scroll_by(rt: &mut Runtime<T>, dy: f32) {
+    for _ in 0..10 {
+        rt.wheel(200.0, 300.0, dy / 10.0);
+        rt.frame(1.0 / 60.0);
+    }
+    settle(rt);
+}
+
+fn last_seen() -> BTreeSet<usize> {
+    SEEN.with_borrow(|v| v.last().cloned().unwrap())
+}
+
+#[test]
+fn scrolling_the_page_under_the_panel_builds_only_when_a_region_comes_or_goes() {
+    SEEN.with_borrow_mut(Vec::clear);
+    let mut s = T { knobs: Knobs::default() };
+    s.knobs.show();
+    let mut rt = Runtime::new(s, scrolling, (1000.0, 700.0), Env::new(true, 1.0));
+    rt.check_live_only(false);
+    settle(&mut rt);
+    assert_eq!(last_seen(), BTreeSet::from([0, 1]));
+    let (commits, at) = (rt.stats.commits, rt.find("left").unwrap());
+    scroll_by(&mut rt, -60.0);
+    assert!(rt.find("left").unwrap().1 < at.1 - 30.0, "the page scrolled");
+    assert_eq!(rt.stats.commits, commits, "both regions still show: nothing to build");
+    scroll_by(&mut rt, -300.0);
+    assert_eq!(last_seen(), BTreeSet::from([1]), "the left region scrolled out");
+    scroll_by(&mut rt, 360.0);
+    assert_eq!(last_seen(), BTreeSet::from([0, 1]), "and back in");
+}
+
+#[test]
+fn an_outlined_region_follows_the_scroll() {
+    let mut s = T { knobs: Knobs::default() };
+    s.knobs.show();
+    s.knobs.hover = Some("Right".to_owned());
+    let mut rt = Runtime::new(s, scrolling, (1000.0, 700.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    let lined_up = |rt: &Runtime<T>| {
+        let (outline, region) = (rt.find("knobs-outline").unwrap(), rt.find("right").unwrap());
+        assert!((outline.0 - region.0).abs() < 0.5 && (outline.1 - region.1).abs() < 0.5, "{outline:?} {region:?}");
+        region
+    };
+    let at = lined_up(&rt);
+    scroll_by(&mut rt, -90.0);
+    assert!(lined_up(&rt).1 < at.1 - 45.0, "the page scrolled");
 }

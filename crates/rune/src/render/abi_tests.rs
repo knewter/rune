@@ -61,7 +61,6 @@ fn instance_word_indices_match_field_offsets() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn wgsl_uniform_and_storage_layouts_match_rust() {
-    use crate::gpu::springs;
     use wgpu::naga::{Module, TypeInner, front::wgsl, proc::Layouter, valid::{Capabilities, ValidationFlags, Validator}};
 
     let parse = |label: &str, source: &str| -> (Module, Layouter) {
@@ -141,22 +140,6 @@ fn wgsl_uniform_and_storage_layouts_match_rust() {
 
     let (lb, lb_layout) = parse("layer_blur.wgsl", layer_blur::WGSL);
     check_struct("layer_blur.wgsl", &lb, &lb_layout, "Uniforms", size_of::<layer_blur::Uniforms>(), layer_blur_fields);
-
-    let springs_src = format!("{}\n{}", uber_wgsl::classic(), springs::SHADER);
-    let (sp, sp_layout) = parse("CLASSIC+springs.wgsl", &springs_src);
-    check_struct("CLASSIC+springs.wgsl", &sp, &sp_layout, "Globals", size_of::<Globals>(), globals_fields);
-    check_struct(
-        "CLASSIC+springs.wgsl",
-        &sp,
-        &sp_layout,
-        "SpringNode",
-        size_of::<springs::Node>(),
-        &[
-            ("x", offset_of!(springs::Node, x)),
-            ("y", offset_of!(springs::Node, y)),
-            ("opacity", offset_of!(springs::Node, opacity)),
-        ],
-    );
 }
 
 /// Exact `shader.wgsl` `base_vs` quad corners -> pixel centres `[x0, y0, x1, y1)` inside clip & target.
@@ -303,6 +286,7 @@ fn instance_bounds_contain_exact_drawn_pixels_across_all_kinds() {
         ("dashed", Instance { params: [3.0, KIND_DASHED, 0.5, 1.0], uv: [6.0, 4.0, 0.0, 0.0], ..base(Kind::Dashed, [40.0, 40.0, 80.0, 60.0]) }, true),
         ("radial", Instance { params: [0.0, KIND_RADIAL, 1.0, 1.0], uv: [40.0, 30.0, 40.0, 30.0], ..base(Kind::Radial, [40.0, 40.0, 80.0, 60.0]) }, true),
         ("linear_angle", Instance { params: [0.0, KIND_RADIAL, 1.0, 1.0], uv: [0.01, 0.005, 0.0, 0.0], ..base(Kind::Radial, [40.0, 40.0, 80.0, 60.0]) }, true),
+        ("conic", Instance { params: [0.0, KIND_RADIAL, 1.0, 1.0], uv: [40.0, 30.0, -1.0, 0.5], ..base(Kind::Radial, [40.0, 40.0, 80.0, 60.0]) }, true),
         ("layer_plain", Instance::begin_layer([40.0, 50.0, 80.0, 60.0], NO_CLIP, LayerSpec::default()), false),
         ("layer_turned", Instance::begin_layer([60.0, 60.0, 80.0, 40.0], NO_CLIP, LayerSpec::default()).turned(0.6, [100.0, 80.0]), false),
         ("layer_end", Instance::end_layer(), false),
@@ -535,32 +519,43 @@ fn from_f32_and_bounds_handle_edge_floats_and_nans() {
 }
 
 #[test]
-fn kind_runs_matches_reference_across_valid_none_and_out_of_bounds_spans() {
-    let reference = |kinds: &[Option<Kind>], span: std::ops::Range<u32>| -> Vec<std::ops::Range<u32>> {
+fn pipeline_runs_matches_reference_across_valid_unknown_and_out_of_bounds_spans() {
+    use super::draw::{RunKind, RunPipeline, pipeline_runs};
+    let reference = |kinds: &[RunKind], span: std::ops::Range<u32>, pinned: [bool; variant::PINNED_SLOTS], lcd: bool| -> Vec<(std::ops::Range<u32>, RunPipeline)> {
+        let slot = |at: u32| kinds.get(at as usize).copied().unwrap_or(RunKind::Unknown).pipeline(pinned, lcd);
         let mut at = span.start;
         let mut out = Vec::new();
         while at < span.end {
-            let kind = kinds.get(at as usize).copied();
+            let first = slot(at);
             let start = at;
-            while at < span.end && kinds.get(at as usize).copied() == kind { at += 1; }
-            out.push(start..at);
+            while at < span.end && slot(at) == first { at += 1; }
+            out.push((start..at, first));
         }
         out
     };
     let kinds = [
-        Some(Kind::Rect), Some(Kind::Rect), Some(Kind::Glyph), None, None,
-        Some(Kind::Shadow), Some(Kind::Rect), None,
+        RunKind::Rect, RunKind::RectLarge, RunKind::RectFast, RunKind::RectOpaqueFlatLarge,
+        RunKind::AtlasGlyph, RunKind::OutlineGlyph, RunKind::LcdGlyph, RunKind::Triangle,
+        RunKind::Unknown, RunKind::Shadow, RunKind::Other, RunKind::RectOpaqueFlat, RunKind::Unknown,
     ];
-    for span in [0..0, 0..1, 0..8, 2..6, 3..5, 6..12, 8..12, 10..10] {
-        let got: Vec<_> = kind_runs(&kinds, span.clone()).collect();
-        assert_eq!(got, reference(&kinds, span.clone()), "span {span:?}");
+    for lcd in [false, true] {
+        for pinned in [
+            [true, true, true, true, true, true, false, true, true, true],
+            [true, true, true, true, true, false, false, false, false, true],
+            [true, true, false, true, false, true, false, true, true, false],
+            [true, false, false, false, false, false, false, false, false, false],
+            [false, false, false, false, false, false, false, false, false, false],
+        ] {
+            for span in [0..0, 0..1, 0..9, 2..7, 3..6, 7..13, 9..13, 11..11] {
+                let got: Vec<_> = pipeline_runs(&kinds, span.clone(), pinned, lcd).collect();
+                assert_eq!(got, reference(&kinds, span.clone(), pinned, lcd), "lcd={lcd} pinned={pinned:?} span={span:?}");
+            }
+        }
     }
 }
 
 #[test]
-fn gpu_spring_opacity_folding_matches_cpu_across_all_kinds() {
-    use crate::gpu::springs::{Node, Track};
-
+fn opacity_folding_matches_cpu_boot_across_all_kinds() {
     let (w, h) = (192u32, 128u32);
     let mut atlas = crate::text::Atlas::new();
     atlas.data.resize((crate::text::ATLAS_SIZE * crate::text::ATLAS_SIZE) as usize, 0);
@@ -580,7 +575,7 @@ fn gpu_spring_opacity_folding_matches_cpu_across_all_kinds() {
     );
     let placed = images.place(&px, [24.0, 24.0]).expect("place test image");
 
-    // Non-overlapping grid covering every primitive kind a GPU spring can drive.
+    // Non-overlapping grid covering every primitive kind folded by `end_layer`.
     let base_instances = vec![
         // (8..44, 8..40): KIND_RECT, opaque fill + opaque border, rounded (checks border_over hide + shrink)
         Instance {
@@ -744,67 +739,28 @@ fn gpu_spring_opacity_folding_matches_cpu_across_all_kinds() {
             })
             .collect();
 
-        for (format, srgb_blend) in [(OFFSCREEN_FORMAT_LINEAR, false), (wgpu::TextureFormat::Bgra8Unorm, true)] {
-            atlas.dirty = Some((0, 16));
-            let mut r_cpu = Renderer::new(&gpu.device, format);
-            r_cpu.set_srgb_blend(srgb_blend);
-            r_cpu.upload_images(&gpu.device, &gpu.queue, &mut images);
-            r_cpu.prepare(&gpu.device, &gpu.queue, &mut atlas, &cpu_folded, (w, h));
-            let t_cpu = Offscreen::with_format(&gpu.device, w, h, format);
-            let mut enc = gpu.device.create_command_encoder(&Default::default());
-            r_cpu.draw(&mut enc, &t_cpu.view, clear);
-            t_cpu.copy(&mut enc);
-            r_cpu.submit(&gpu.queue, enc);
-            let px_cpu = t_cpu.read(&gpu.device);
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        atlas.dirty = Some((0, 16));
+        let mut r_cpu = Renderer::new(&gpu.device, format);
+        r_cpu.set_srgb_blend(true);
+        r_cpu.upload_images(&gpu.device, &gpu.queue, &mut images);
+        r_cpu.prepare(&gpu.device, &gpu.queue, &mut atlas, &cpu_folded, (w, h));
+        let t_cpu = Offscreen::with_format(&gpu.device, w, h, format);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        r_cpu.draw(&mut enc, &t_cpu.view, clear);
+        t_cpu.copy(&mut enc);
+        r_cpu.submit(&gpu.queue, enc);
+        let px_cpu = t_cpu.read(&gpu.device);
 
-            atlas.dirty = Some((0, 16));
-            let zero = Track::constant(0.0);
-            let node = Node { x: zero, y: zero, opacity: Track::constant(alpha) };
-            let ids = vec![0u32; base_instances.len()];
-            let mut r_spring = Renderer::with_springs(&gpu.device, format, &[node], &ids);
-            r_spring.set_srgb_blend(srgb_blend);
-            r_spring.upload_images(&gpu.device, &gpu.queue, &mut images);
-            r_spring.prepare(&gpu.device, &gpu.queue, &mut atlas, &base_instances, (w, h));
-            let t_spring = Offscreen::with_format(&gpu.device, w, h, format);
-            let mut enc = gpu.device.create_command_encoder(&Default::default());
-            r_spring.draw(&mut enc, &t_spring.view, clear);
-            t_spring.copy(&mut enc);
-            r_spring.submit(&gpu.queue, enc);
-            let px_spring = t_spring.read(&gpu.device);
-
-            let mut max_diff = 0u8;
-            let mut worst = None;
-            for y in 0..h {
-                for x in 0..w {
-                    let i = ((y * w + x) * 4) as usize;
-                    let a = [px_cpu[i], px_cpu[i + 1], px_cpu[i + 2], px_cpu[i + 3]];
-                    let b = [px_spring[i], px_spring[i + 1], px_spring[i + 2], px_spring[i + 3]];
-                    let d = (0..4).map(|k| a[k].abs_diff(b[k])).max().unwrap();
-                    if d > max_diff {
-                        max_diff = d;
-                        worst = Some((x, y, a, b));
-                    }
-                }
-            }
-            assert!(
-                max_diff <= 1,
-                "GPU spring opacity={alpha} format={format:?} drifted from CPU fold: max_diff={max_diff} worst={worst:?}"
-            );
-
-            if srgb_blend {
-                let half = cpu_boot::HalfRounding::of_vendor(gpu.adapter.get_info().vendor);
-                let scene = cpu_boot::Scene::new(&cpu_folded, &atlas, &images, (w, h), clear)
-                    .srgb_blend(true)
-                    .half_rounding(half);
-                let mut boot = vec![0u8; (w * h * 4) as usize];
-                cpu_boot::paint(&scene, &mut cpu_boot::Target::new(&mut boot, w, h), 1).expect("cpu_boot paints");
-                let d = cpu_boot::drift(
-                    cpu_boot::Pixels::bgra(&boot, w, h, w as usize * 4),
-                    cpu_boot::Pixels::bgra(&px_spring, w, h, w as usize * 4),
-                );
-                assert!(d.max <= 1, "GPU spring opacity={alpha} drifted from cpu_boot: {d:?}");
-            }
-        }
+        let scene = cpu_boot::Scene::new(&cpu_folded, &atlas, &images, (w, h), clear)
+            .srgb_blend(true);
+        let mut boot = vec![0u8; (w * h * 4) as usize];
+        cpu_boot::paint(&scene, &mut cpu_boot::Target::new(&mut boot, w, h), 1).expect("cpu_boot paints");
+        let d = cpu_boot::drift(
+            cpu_boot::Pixels::bgra(&boot, w, h, w as usize * 4),
+            cpu_boot::Pixels::bgra(&px_cpu, w, h, w as usize * 4),
+        );
+        assert!(d.max <= 1, "opacity={alpha} drifted from cpu_boot: {d:?}");
     }
 }
 
@@ -839,6 +795,7 @@ fn shader_consts_and_clip_radii_invariants() {
     assert_eq!(sc::IMAGE_FLAG_PREMULTIPLIED, 1);
     assert_eq!(sc::IMAGE_FLAG_TINT, 2);
     assert_eq!(sc::IMAGE_FLAG_NEAREST, 4);
+    assert_eq!((sc::IMAGE_FLAG_DISPLAY_P3, sc::IMAGE_FLAG_LINEAR, sc::IMAGE_FLAG_BT2020, sc::IMAGE_FLAG_INVERT, sc::IMAGE_FLAG_OPAQUE), (8, 16, 32, 64, 128));
     assert_eq!(sc::IMAGE_WRAP_EXTEND, 2);
     assert_eq!(sc::IMAGE_WRAP_REPEAT, 3);
     assert_eq!(sc::IMAGE_WRAP_MIRROR, 4);
@@ -923,11 +880,14 @@ fn wgsl_generated_constants_match_naga_ir() {
     assert_eq!(eval_f32(&windfoil, const_expr(&windfoil, "OUTLINE_HINT_REACH")).to_bits(), sc::OUTLINE_HINT_REACH.to_bits());
     assert_eq!(eval_bool(&windfoil, const_expr(&windfoil, "OUTLINE_SUBPIXEL")), sc::OUTLINE_SUBPIXEL);
 
-    // Every pinned variant and the dual-source variant resolve their substituted constants in Naga.
-    for &kind in &variant::PINNED {
+    // Every pinned variant (Windfoil and outline-free Classic) and dual-source resolve in Naga.
+    for kind in [variant::PINNED[0], variant::PINNED[1], variant::PINNED[2], Kind::Triangle.as_u32(), Kind::Image.as_u32(), Kind::Layer.as_u32()] {
         let src = variant::pinned_wgsl(kind).expect("pinned_wgsl");
         let m = wgsl::parse_str(&src).expect("parse pinned WGSL");
         assert_eq!(eval_f32(&m, const_expr(&m, "PINNED_KIND")), kind as f32);
+        let csrc = variant::pinned_classic_wgsl(kind).expect("pinned_classic_wgsl");
+        let cm = wgsl::parse_str(&csrc).expect("parse pinned classic WGSL");
+        assert_eq!(eval_f32(&cm, const_expr(&cm, "PINNED_KIND")), kind as f32);
     }
     let dual = wgsl::parse_str(&variant::dual_wgsl().expect("dual_wgsl")).expect("parse dual WGSL");
     assert!(eval_bool(&dual, const_expr(&dual, "OUTLINE_SUBPIXEL")));
@@ -960,6 +920,11 @@ fn wgsl_generated_constants_match_naga_ir() {
     check_locs("backdrop_composite", &bc, &[
         ("rect", sc::ATTR_RECT_LOC), ("radii", sc::ATTR_RADII_LOC), ("fill", sc::ATTR_FILL_LOC),
         ("clip", sc::ATTR_CLIP_LOC), ("fade", sc::ATTR_FADE_LOC),
+    ]);
+    let img_fast = wgsl::parse_str(variant::image_fast_wgsl()).expect("parse image_fast.wgsl");
+    check_locs("image_fast", &img_fast, &[
+        ("rect", sc::ATTR_RECT_LOC), ("radii", sc::ATTR_RADII_LOC), ("fill", sc::ATTR_FILL_LOC),
+        ("params", sc::ATTR_PARAMS_LOC), ("uv", sc::ATTR_UV_LOC), ("clip", sc::ATTR_CLIP_LOC), ("fade", sc::ATTR_FADE_LOC),
     ]);
 }
 

@@ -10,13 +10,15 @@
 //! conversion. Coordinates are device pixels, y up. The mixed f32/f64 arithmetic is
 //! CoreGraphics' own and changes branch decisions, so keep it as written.
 
-use std::collections::HashMap;
+use rune_core::HashMap;
 
-use swash::FontRef;
-use swash::scale::ScaleContext;
-use swash::zeno::{Command, Format, Mask, Origin, PathData, Placement};
+use skrifa::instance::{LocationRef, NormalizedCoord, Size};
+use skrifa::outline::{DrawSettings, OutlinePen};
+use skrifa::raw::TableProvider;
+use skrifa::{FontRef, GlyphId, MetadataProvider};
+use zeno::{Command, Format, Mask, Origin, Placement};
 
-use crate::{Atlas, Rasterized, Span};
+use crate::{Atlas, ColorSpan, Rasterized, Span};
 use rune_core::color::Color;
 
 #[path = "flatten.rs"]
@@ -25,7 +27,7 @@ mod flatten;
 mod hint;
 
 pub(crate) use flatten::flatten;
-pub(crate) use hint::{HintMetrics, autohint, truetype_metrics};
+pub(crate) use hint::{HintMetrics, autohint, eligible as hint_eligible, truetype_metrics};
 
 /// Which stages of CoreGraphics' glyph pipeline run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -86,9 +88,34 @@ impl Cmd {
     }
 }
 
+/// How the CoreGraphics pipeline is held on [`Smoothing`]: either resolved or deferred until
+/// first observation. Deferring `FontSmoothing::On` when `respect_user_smoothing` is true keeps
+/// `TextSystem` construction, headless runtimes, and layout-only tests from calling macOS
+/// `CFPreferencesCopyAppValue` (which makes CoreFoundation resolve the main bundle and scan
+/// the executable's entire directory).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PipelineState {
+    /// `FontSmoothing::On` honouring macOS `AppleFontSmoothing`, not yet queried.
+    Deferred,
+    /// Concrete pipeline (for any mode other than `On`, when `respect_user_smoothing` is
+    /// false, after first resolution, or when pinned by `set_apple_pipeline`).
+    Resolved(ApplePipeline),
+}
+
+impl PipelineState {
+    #[inline]
+    pub(crate) fn from_mode(mode: crate::FontSmoothing, respect_user_smoothing: bool) -> Self {
+        if respect_user_smoothing && mode == crate::FontSmoothing::On {
+            Self::Deferred
+        } else {
+            Self::Resolved(mode.pipeline_with_user_smoothing(true))
+        }
+    }
+}
+
 /// The selected pipeline, per-ink dilation state and the autohinter's per-face metrics.
 pub(crate) struct Smoothing {
-    pipeline: ApplePipeline,
+    pipeline: PipelineState,
     /// Luminance bucket per `Ink`: 0 is the element's colour, n is `spans[n - 1]`'s.
     inks: Vec<u8>,
     metrics: HashMap<(u64, u32, u64), Option<HintMetrics>>,
@@ -96,13 +123,17 @@ pub(crate) struct Smoothing {
 
 impl Default for Smoothing {
     fn default() -> Self {
-        Smoothing { pipeline: crate::FontSmoothing::default().pipeline(), inks: Vec::new(), metrics: HashMap::new() }
+        Smoothing {
+            pipeline: PipelineState::from_mode(crate::FontSmoothing::default(), true),
+            inks: Vec::new(),
+            metrics: HashMap::default(),
+        }
     }
 }
 
 /// One glyph to rasterize: `key` names the face for the metrics cache.
 pub(crate) struct Job<'a> {
-    pub font: FontRef<'a>,
+    pub font: &'a FontRef<'a>,
     pub key: (u64, u32, u64),
     pub coords: &'a [i16],
     pub glyph: u16,
@@ -115,17 +146,43 @@ pub(crate) struct Job<'a> {
 }
 
 impl Smoothing {
+    #[inline]
     pub(crate) fn pipeline(&self) -> ApplePipeline {
+        match self.pipeline {
+            PipelineState::Resolved(p) => p,
+            PipelineState::Deferred => crate::FontSmoothing::On.pipeline(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn resolve(&mut self) -> ApplePipeline {
+        match self.pipeline {
+            PipelineState::Resolved(p) => p,
+            PipelineState::Deferred => {
+                let p = crate::FontSmoothing::On.pipeline();
+                self.pipeline = PipelineState::Resolved(p);
+                p
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn state(&self) -> PipelineState {
         self.pipeline
     }
 
+    #[inline]
+    pub(crate) fn set_state(&mut self, state: PipelineState) {
+        self.pipeline = state;
+    }
+
     pub(crate) fn set_pipeline(&mut self, pipeline: ApplePipeline) {
-        self.pipeline = pipeline;
+        self.pipeline = PipelineState::Resolved(pipeline);
     }
 
     /// The glyph key's pipeline tag: glyphs from different pipelines never share masks.
-    pub(crate) fn key(&self) -> u8 {
-        self.pipeline.bits()
+    pub(crate) fn key(&mut self) -> u8 {
+        self.resolve().bits()
     }
 
     /// The colours the next glyphs draw in, which choose their dilation.
@@ -136,33 +193,82 @@ impl Smoothing {
         self.inks.extend(spans.iter().map(|s| s.color.map_or(base, color_bucket)));
     }
 
+    /// Like [`Self::set_inks`], reading compact 24-byte [`ColorSpan`]s directly.
+    pub(crate) fn set_color_inks(&mut self, element: Color, spans: &[ColorSpan]) {
+        let base = color_bucket(element);
+        self.inks.clear();
+        self.inks.push(base);
+        self.inks.extend(spans.iter().map(|s| color_bucket(s.color)));
+    }
+
     /// Each `Ink`'s luminance bucket, as [`Self::set_inks`] last chose them.
     pub(crate) fn inks(&self) -> &[u8] { &self.inks }
+
+    pub(crate) fn trim(&mut self) {
+        let cap = self.inks.len().saturating_mul(2).max(16);
+        if self.inks.capacity() > cap {
+            self.inks.shrink_to(cap);
+        }
+    }
+
+    /// Frees per-ink luminance buckets and cached per-face autohint metrics while preserving
+    /// the resolved smoothing pipeline (`TextSystem::release_hidden`).
+    pub(crate) fn release(&mut self) {
+        self.inks = Vec::new();
+        self.metrics = HashMap::default();
+    }
 
     /// The dilation radius of a glyph in `ink` at `ppem` device px (0 without the dilation
     /// stage). The radius, not the bucket, keys the atlas: buckets that reach the cap share
     /// masks.
-    pub(crate) fn radius(&self, ink: u32, ppem: f32) -> f64 {
-        if !self.pipeline.dilate { return 0.0; }
+    pub(crate) fn radius(&mut self, ink: u32, ppem: f32) -> f64 {
+        if !self.resolve().dilate { return 0.0; }
         let bucket = self.inks.get(ink as usize).or(self.inks.first()).copied().unwrap_or(0);
         radius_for_bucket(ppem as f64, bucket)
     }
 
-    /// The y autohint `mask` applies to an upright glyph of face `key` at `ppem` dilated by
-    /// `radius`, for a glyph drawn from its outline instead.
-    pub(crate) fn hint(&mut self, cx: &mut ScaleContext, font: FontRef<'_>, key: (u64, u32, u64), coords: &[i16], ppem: f64, radius: f64) -> Option<hint::HintTransform> {
-        if !self.pipeline.hint || !hint::eligible(ppem) {
-            return None;
+    fn face_metrics(&mut self, font: &FontRef<'_>, key: (u64, u32, u64), coords: &[i16]) -> Option<HintMetrics> {
+        let at_cap = self.metrics.len() >= MAX_FACES;
+        match self.metrics.entry(key) {
+            std::collections::hash_map::Entry::Occupied(occ) => *occ.get(),
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                let m = truetype_metrics(font, coords);
+                if !at_cap {
+                    *vac.insert(m)
+                } else {
+                    drop(vac);
+                    self.metrics.clear();
+                    self.metrics.insert(key, m);
+                    m
+                }
+            }
         }
-        if self.metrics.len() >= MAX_FACES && !self.metrics.contains_key(&key) {
-            self.metrics.clear();
-        }
-        let metrics = (*self.metrics.entry(key).or_insert_with(|| truetype_metrics(font, coords, cx)))?;
-        autohint(metrics, ppem, if self.pipeline.dilate { radius } else { 0.0 })
     }
 
-    pub(crate) fn rasterize(&mut self, cx: &mut ScaleContext, atlas: &mut Atlas, job: Job<'_>) -> Rasterized {
-        let Some((data, at)) = self.mask(cx, &job) else { return Rasterized::Empty };
+    /// The y autohint `mask` applies to an upright glyph of face `key` at `ppem` dilated by
+    /// `radius`, for a glyph drawn from its outline instead.
+    pub(crate) fn hint(&mut self, font: &FontRef<'_>, key: (u64, u32, u64), coords: &[i16], ppem: f64, radius: f64) -> Option<hint::HintTransform> {
+        let pipeline = self.resolve();
+        if !pipeline.hint || !hint::eligible(ppem) {
+            return None;
+        }
+        let metrics = self.face_metrics(font, key, coords)?;
+        autohint(metrics, ppem, if pipeline.dilate { radius } else { 0.0 })
+    }
+
+    /// Read-only counterpart to [`Self::hint`] for on-demand `Residency::GpuMask` reconstruction
+    /// from `&TextSystem` (`copy_glyph_mask` / `reconstruct_gpu_mask`).
+    pub(crate) fn hint_readonly(&self, font: &FontRef<'_>, key: (u64, u32, u64), coords: &[i16], ppem: f64, radius: f64) -> Option<hint::HintTransform> {
+        let pipeline = self.pipeline();
+        if !pipeline.hint || !hint::eligible(ppem) {
+            return None;
+        }
+        let metrics = self.metrics.get(&key).copied().unwrap_or_else(|| truetype_metrics(font, coords))?;
+        autohint(metrics, ppem, if pipeline.dilate { radius } else { 0.0 })
+    }
+
+    pub(crate) fn rasterize(&mut self, atlas: &mut Atlas, job: Job<'_>) -> Rasterized {
+        let Some((data, at)) = self.mask(&job) else { return Rasterized::Empty };
         if at.width == 0 || at.height == 0 || !data.iter().any(|&c| c != 0) {
             return Rasterized::Empty;
         }
@@ -172,20 +278,17 @@ impl Smoothing {
         }
     }
 
-    /// The glyph's coverage and placement (swash's convention: `top` is rows above the baseline).
-    pub(crate) fn mask(&mut self, cx: &mut ScaleContext, job: &Job<'_>) -> Option<(Vec<u8>, Placement)> {
-        let pipeline = self.pipeline;
-        let path = design_outline(cx, job.font, job.coords, job.glyph, job.ppem as f64)?;
+    /// The glyph's coverage and placement (`top` is rows above the baseline).
+    pub(crate) fn mask(&mut self, job: &Job<'_>) -> Option<(Vec<u8>, Placement)> {
+        let pipeline = self.resolve();
+        let path = design_outline(job.font, job.coords, job.glyph, job.ppem as f64)?;
         let path = if job.skew == 0 { path } else {
             let t = (job.skew as f64).to_radians().tan();
             path.into_iter().map(|c| c.map(|p| [p[1].mul_add(t, p[0]), p[1]])).collect()
         };
         // The autohinter needs an axis-aligned em matrix, which an oblique isn't.
         let metrics = if pipeline.hint && job.skew == 0 && hint::eligible(job.ppem as f64) {
-            if self.metrics.len() >= MAX_FACES && !self.metrics.contains_key(&job.key) {
-                self.metrics.clear();
-            }
-            *self.metrics.entry(job.key).or_insert_with(|| truetype_metrics(job.font, job.coords, cx))
+            self.face_metrics(job.font, job.key, job.coords)
         } else {
             None
         };
@@ -198,21 +301,38 @@ impl Smoothing {
     }
 }
 
-/// `glyph`'s unhinted outline at `ppem`, extracted at units-per-em and scaled in f64: swash's
+struct DesignPen {
+    scale: f64,
+    path: Path,
+}
+
+impl DesignPen {
+    fn p(&self, x: f32, y: f32) -> Point { [x as f64 * self.scale, y as f64 * self.scale] }
+}
+
+impl OutlinePen for DesignPen {
+    fn move_to(&mut self, x: f32, y: f32) { let a = self.p(x, y); self.path.push(Cmd::Move(a)); }
+    fn line_to(&mut self, x: f32, y: f32) { let a = self.p(x, y); self.path.push(Cmd::Line(a)); }
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        let (a, b) = (self.p(cx0, cy0), self.p(x, y));
+        self.path.push(Cmd::Quad(a, b));
+    }
+    fn curve_to(&mut self, c0x: f32, c0y: f32, c1x: f32, c1y: f32, x: f32, y: f32) {
+        let (a, b, c) = (self.p(c0x, c0y), self.p(c1x, c1y), self.p(x, y));
+        self.path.push(Cmd::Cubic(a, b, c));
+    }
+    fn close(&mut self) { self.path.push(Cmd::Close); }
+}
+
+/// `glyph`'s unhinted outline at `ppem`, extracted at units-per-em and scaled in f64: f32
 /// final-size extraction rounds early enough to move CoreGraphics' branch decisions.
-pub(crate) fn design_outline(cx: &mut ScaleContext, font: FontRef<'_>, coords: &[i16], glyph: u16, ppem: f64) -> Option<Path> {
-    let upem = font.metrics(coords).units_per_em;
-    let mut scaler = cx.builder(font).size(upem as f32).hint(false).normalized_coords(coords.iter().copied()).build();
-    let outline = scaler.scale_outline(glyph)?;
-    let scale = ppem / upem as f64;
-    let p = |v: swash::zeno::Point| [v.x as f64 * scale, v.y as f64 * scale];
-    Some(outline.path().commands().map(|c| match c {
-        Command::MoveTo(a) => Cmd::Move(p(a)),
-        Command::LineTo(a) => Cmd::Line(p(a)),
-        Command::QuadTo(a, b) => Cmd::Quad(p(a), p(b)),
-        Command::CurveTo(a, b, c) => Cmd::Cubic(p(a), p(b), p(c)),
-        Command::Close => Cmd::Close,
-    }).collect())
+pub(crate) fn design_outline(font: &FontRef<'_>, coords: &[i16], glyph: u16, ppem: f64) -> Option<Path> {
+    let upem = font.head().ok()?.units_per_em();
+    let g = font.outline_glyphs().get(GlyphId::new(glyph as u32))?;
+    let location: Vec<NormalizedCoord> = coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
+    let mut pen = DesignPen { scale: ppem / upem as f64, path: Vec::new() };
+    g.draw(DrawSettings::unhinted(Size::new(upem as f32), LocationRef::new(&location)), &mut pen).ok()?;
+    Some(pen.path)
 }
 
 /// Steps 2–5 of the recipe, each stage as `pipeline` selects: fractional origin first, then
@@ -229,7 +349,7 @@ pub(crate) fn prepare_outline(path: &[Cmd], pipeline: ApplePipeline, ppem: f64, 
 
 /// Zeno coverage of a prepared (y-up) outline, flattened by zeno if it still has curves.
 pub(crate) fn mask(path: &[Cmd]) -> (Vec<u8>, Placement) {
-    let p = |v: Point| swash::zeno::Point::new(v[0] as f32, v[1] as f32);
+    let p = |v: Point| zeno::Point::new(v[0] as f32, v[1] as f32);
     let cmds: Vec<Command> = path.iter().map(|c| match *c {
         Cmd::Move(a) => Command::MoveTo(p(a)),
         Cmd::Line(a) => Command::LineTo(p(a)),
@@ -303,7 +423,7 @@ fn roots(p: [Point; 4], axis: usize) -> Vec<f64> {
         vec![q / a, (p[1][1] - p[0][1]) / q]
     };
     ts.retain(|t| t.is_finite() && *t >= 1e-10 && *t <= 0.9999999999);
-    ts.sort_by(|a, b| a.total_cmp(b));
+    ts.sort_unstable_by(f64::total_cmp);
     ts.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
     ts
 }
@@ -311,8 +431,9 @@ fn roots(p: [Point; 4], axis: usize) -> Vec<f64> {
 fn monotonic_parts(p: [Point; 4], axis: usize) -> Vec<[Point; 4]> {
     let mut prev = 0.0;
     let mut rem = p;
-    let mut out = vec![];
-    for t in roots(p, axis) {
+    let roots = roots(p, axis);
+    let mut out = Vec::with_capacity(roots.len() + 1);
+    for t in roots {
         let (a, b) = split(rem, (t - prev) / (1.0 - prev));
         out.push(a);
         rem = b;

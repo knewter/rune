@@ -81,7 +81,7 @@ impl Default for FontSmoothing {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod web_platform {
     use wasm_bindgen::prelude::*;
 
@@ -107,12 +107,13 @@ impl FontSmoothing {
     /// `DirectWrite` on Windows and `Off` elsewhere. Where it's `On` it stays the default; an
     /// app's setting offers it as the way back elsewhere.
     pub fn classic() -> FontSmoothing {
+        // macOS only, not iOS: `On` reproduces CoreGraphics as measured on a Mac, not on iOS.
         if cfg!(target_os = "macos") {
             FontSmoothing::On
         } else if cfg!(target_os = "windows") {
             FontSmoothing::DirectWrite
         } else {
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             if let Some(platform) = web_platform::browser_platform() {
                 return browser_default(&platform.0, platform.1);
             }
@@ -124,21 +125,47 @@ impl FontSmoothing {
 /// What a browser's page text draws like, from its `navigator` platform and touch points:
 /// Safari, Chrome and Firefox on a Mac draw with font smoothing unless a page turns it off.
 /// iPhones and iPads never smooth, and an iPad reports itself as a Mac with a touch screen.
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
 pub(crate) fn browser_default(platform: &str, touch_points: u32) -> FontSmoothing {
     let mac = platform.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("mac"));
     if mac && touch_points <= 1 { FontSmoothing::On } else { FontSmoothing::Off }
 }
 
+#[cfg(target_os = "macos")]
+static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+static USER_SMOOTHING_QUERIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// `AppleFontSmoothing` read once (`text::macos::smoothing_allowed_by_user`); true off macOS.
 fn smoothing_allowed_by_user() -> bool {
+    USER_SMOOTHING_QUERIED.store(true, std::sync::atomic::Ordering::Relaxed);
     #[cfg(target_os = "macos")]
     {
-        static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ALLOWED.get_or_init(super::macos::smoothing_allowed_by_user)
     }
     #[cfg(not(target_os = "macos"))]
     true
+}
+
+/// Whether the host macOS `AppleFontSmoothing` preference has been queried in this process.
+/// Exposed for tests verifying that `TextSystem` construction and headless runtimes never
+/// trigger a `CFPreferences` / `CFBundleGetMainBundle` lookup.
+#[doc(hidden)]
+pub fn user_font_smoothing_queried() -> bool {
+    USER_SMOOTHING_QUERIED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Cached value of [`smoothing_allowed_by_user`] if already queried in this process, without
+/// triggering a `CFPreferences` lookup otherwise.
+pub(crate) fn cached_smoothing_allowed_by_user() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        ALLOWED.get().copied()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        USER_SMOOTHING_QUERIED.load(std::sync::atomic::Ordering::Relaxed).then_some(true)
+    }
 }
 
 impl FontSmoothing {
@@ -147,7 +174,10 @@ impl FontSmoothing {
     /// `On` draws as `Off` when the user turned smoothing off (`AppleFontSmoothing` 0), as AppKit
     /// and SwiftUI then do.
     pub fn pipeline(self) -> ApplePipeline {
-        self.pipeline_with_user_smoothing(smoothing_allowed_by_user())
+        match self {
+            FontSmoothing::On => self.pipeline_with_user_smoothing(smoothing_allowed_by_user()),
+            _ => self.pipeline_with_user_smoothing(true),
+        }
     }
 
     /// [`Self::pipeline`] with macOS's `AppleFontSmoothing` user setting supplied explicitly
@@ -221,9 +251,12 @@ pub(crate) struct Look {
 pub(crate) enum Coverage {
     Box = 0,
     Slug = 1,
-    /// The box over each subpixel: three coverages a pixel. A mask's fill takes 3, one subpixel
-    /// a texel.
+    /// The box over each subpixel in RGB order: three coverages a pixel. A mask's fill takes 3,
+    /// one subpixel a texel.
     Rgb = 2,
+    /// The box over each subpixel in BGR order: three coverages a pixel with flipped horizontal
+    /// subpixel offsets (`+1/3, 0, -1/3`).
+    Bgr = 4,
 }
 
 /// What moves an outline onto the pixel grid before its coverage.
@@ -283,18 +316,18 @@ const LINUX_GAMMA: [f32; 2] = [1.02, 0.83];
 /// browser reports, not the WASM target OS, nor the smoothing default (an iPad's is Off, and it
 /// still draws as is). Cached: this runs during glyph placement.
 pub(crate) fn apple_coverage() -> bool {
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
         thread_local! { static APPLE: bool = web_platform::browser_platform().is_some_and(|p| apple_platform(&p.0)); }
         APPLE.with(|apple| *apple)
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     { cfg!(any(target_os = "macos", target_os = "ios")) }
 }
 
 /// Whether a browser's `navigator` platform is an Apple one: `MacIntel`, `iPhone`, `iPad`,
 /// `iPod` (an iPad in desktop mode says `MacIntel`), or `macOS` from `userAgentData`.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub(crate) fn apple_platform(platform: &str) -> bool {
     ["mac", "iphone", "ipad", "ipod"].iter().any(|p| platform.get(..p.len()).is_some_and(|q| q.eq_ignore_ascii_case(p)))
 }
@@ -302,12 +335,12 @@ pub(crate) fn apple_platform(platform: &str) -> bool {
 /// Whether text takes Windows' Chromium gamma rather than Linux's: on Windows, and in a browser
 /// on Windows, whose platform name the page reads once.
 pub(crate) fn windows_gamma() -> bool {
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
         thread_local! { static WIN: bool = web_platform::browser_platform().is_some_and(|p| p.0.get(..3).is_some_and(|w| w.eq_ignore_ascii_case("win"))); }
         WIN.with(|win| *win)
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     { cfg!(target_os = "windows") }
 }
 

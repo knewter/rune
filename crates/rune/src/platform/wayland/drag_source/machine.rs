@@ -6,9 +6,7 @@
 //! outcome callback fires exactly once across drop completion, cancellation, replacement,
 //! window close, display loss, or shutdown.
 
-use std::sync::Arc;
-
-use super::mime::{DND_ACTION_COPY, DND_ACTION_MOVE, OfferedMime};
+use super::mime::{DND_ACTION_ASK, DND_ACTION_COPY, DND_ACTION_MOVE, OfferedMime, OfferedPayload};
 use crate::drag_out::DragOutcome;
 use crate::platform::wayland::drop::machine::SurfaceId;
 
@@ -30,6 +28,7 @@ pub(crate) enum SourceAction {
     None,
     Copy,
     Move,
+    Ask,
 }
 
 impl SourceAction {
@@ -40,6 +39,8 @@ impl SourceAction {
             Self::Move
         } else if mask & DND_ACTION_COPY != 0 {
             Self::Copy
+        } else if mask & DND_ACTION_ASK != 0 {
+            Self::Ask
         } else {
             Self::None
         }
@@ -49,19 +50,19 @@ impl SourceAction {
     ///
     /// Per the Wayland protocol, `dnd_finished` only fires after the drop destination accepted
     /// and finished the transfer (`wl_data_source.cancelled` fires on cancellation). Compliant
-    /// v3 compositors send `wl_data_source.action` first, populating `self` with `Copy` or `Move`.
+    /// v3 compositors resolve `Ask` to a concrete `Copy` or `Move` via a post-drop
+    /// `wl_data_source.action` before `dnd_finished`.
     ///
-    /// Some compositors (notably Hyprland <= v0.57.2) emit `dnd_finished` without ever sending
-    /// `wl_data_source.action`, leaving `self` as `None`. In that case fall back to `Copied`
-    /// whenever `Copy` was offered (including `Copy | Move`, so a caller never deletes its
-    /// original on an ambiguous move), to `Moved` when only `Move` was offered, and to
-    /// `Cancelled` when neither action was offered.
+    /// If a compositor emits `dnd_finished` while `self` is still `None` (notably Hyprland <=
+    /// v0.57.2) or unresolved `Ask`, fall back to `Copied` whenever `Copy` was offered
+    /// (including `Copy | Move`, so a caller never deletes its original on an ambiguous move),
+    /// to `Moved` when only `Move` was offered, and to `Cancelled` otherwise.
     #[inline]
     pub(crate) const fn finished_outcome(self, offered_actions: u32) -> DragOutcome {
         match self {
             Self::Copy => DragOutcome::Copied,
             Self::Move => DragOutcome::Moved,
-            Self::None => {
+            Self::None | Self::Ask => {
                 if offered_actions & DND_ACTION_COPY != 0 {
                     DragOutcome::Copied
                 } else if offered_actions & DND_ACTION_MOVE != 0 {
@@ -172,7 +173,7 @@ pub(crate) enum Effect {
         with_icon: bool,
     },
     /// Spawn a bounded non-blocking background writer for `fd_id` with `payload`.
-    WritePipe { drag_id: DragId, fd_id: FdId, payload: Arc<[u8]> },
+    WritePipe { drag_id: DragId, fd_id: FdId, payload: OfferedPayload },
     /// Close `fd_id` immediately (unknown MIME, writer cap exceeded, or stale drag).
     CloseFd { fd_id: FdId },
     /// Cancel all in-flight pipe writers for the ending drag.
@@ -255,7 +256,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Vec<Effect> {
                 out.push(Effect::CloseFd { fd_id });
                 return out;
             }
-            let Some(payload) = s.offers.iter().find(|o| o.mime == mime).map(|o| o.bytes.clone()) else {
+            let Some(payload) = s.offers.iter().find(|o| o.mime == mime).map(OfferedMime::to_payload) else {
                 out.push(Effect::CloseFd { fd_id });
                 return out;
             };
@@ -269,34 +270,39 @@ pub(crate) fn step(state: &mut State, event: Event) -> Vec<Effect> {
             }
         }
         Event::DropPerformed { drag_id } => {
-            if matches!(state, State::Active(s) if s.drag_id == drag_id && s.version >= 3) {
-                if let State::Active(s) = std::mem::take(state) {
-                    *state = State::Dropped(s);
-                }
+            if matches!(state, State::Active(s) if s.drag_id == drag_id && s.version >= 3)
+                && let State::Active(s) = std::mem::take(state)
+            {
+                *state = State::Dropped(s);
             }
         }
         Event::Finished { drag_id } => {
-            if state.active_drag_id() == Some(drag_id) {
-                if let Some(s) = take_session(state) {
-                    let outcome = if s.version >= 3 {
-                        s.selected_action.finished_outcome(s.offered_actions)
-                    } else {
-                        DragOutcome::Copied
-                    };
-                    push_teardown(&mut out, s.drag_id, outcome, true);
-                }
+            if state.active_drag_id() == Some(drag_id)
+                && let Some(s) = take_session(state)
+            {
+                let outcome = if s.version >= 3 {
+                    s.selected_action.finished_outcome(s.offered_actions)
+                } else {
+                    DragOutcome::Copied
+                };
+                push_teardown(&mut out, s.drag_id, outcome, true);
             }
         }
         Event::Cancelled { drag_id } => {
             if state.active_drag_id() == Some(drag_id) {
-                if let Some(s) = take_session(state) {
-                    let outcome = if s.version < 3 && s.sent_any {
-                        DragOutcome::Copied
-                    } else {
-                        DragOutcome::Cancelled
-                    };
-                    push_teardown(&mut out, s.drag_id, outcome, true);
-                }
+                let (s, dropped) = match std::mem::take(state) {
+                    State::Active(s) => (s, false),
+                    State::Dropped(s) => (s, true),
+                    State::Idle => unreachable!(),
+                };
+                let outcome = if dropped {
+                    DragOutcome::NotAccepted
+                } else if s.version < 3 && s.sent_any {
+                    DragOutcome::Copied
+                } else {
+                    DragOutcome::Cancelled
+                };
+                push_teardown(&mut out, s.drag_id, outcome, true);
             }
         }
         Event::WindowClosed { surface } => {

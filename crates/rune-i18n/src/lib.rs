@@ -10,15 +10,19 @@
 //! - **Keys are checked at compile time.** [`Key::named`] and [`PluralKey::named`] are `const fn`s
 //!   that binary-search the generated key list, so an app macro turns a key name into an index in a
 //!   `const` and a typo fails the build.
-//! - **[`I18n`]** holds the current locale in an atomic: [`I18n::text`] reads a slice of the
-//!   locale's blob and falls back to the first (source) locale, [`I18n::set_locale`] switches every
-//!   later lookup at once.
+//! - **[`I18n`]** holds the current locale in an atomic with automatic [`rune_core::Tracked`]
+//!   invalidation: [`I18n::text`] reads a slice of the locale's blob (recording a reactive read
+//!   inside `region`, `Selector`, or `tracked_reads` scopes) and falls back to the first (source)
+//!   locale; [`I18n::set_locale`] switches every later lookup and invalidates dependent scopes.
 //! - **Templates** use `{{name}}` placeholders ([`render`], [`parts`]); plurals pick the key for the
-//!   CLDR category of a count (`base.one`, `base.few`, `base.other`, ...).
-//! - **Formatting** comes from ICU4X's CLDR data, built per locale on first use: plural rules,
-//!   grouped and compact numbers, and conjunction lists.
+//!   CLDR category of an unsigned (`u64`), signed (`i64`), or [`Decimal`] count (`base.one`,
+//!   `base.few`, `base.other`, ...).
+//! - **Formatting** comes from ICU4X's CLDR data on native targets and the browser's `Intl.*`
+//!   APIs on `wasm32-unknown-unknown`, built per locale on first use: plural rules, grouped and
+//!   decimal numbers, and conjunction/disjunction lists (available directly via [`LocaleFormats`]
+//!   without a catalog, or through [`I18n`]).
 //! - **Locale detection**: [`system_languages`] reads the OS's preferred languages and
-//!   [`negotiate`] matches them to the supported locales by language and likely script.
+//!   [`negotiate`] matches them to the supported locales by language, likely script, and region.
 
 mod catalog;
 #[cfg(feature = "codegen")]
@@ -28,6 +32,8 @@ mod i18n;
 mod locale;
 mod system;
 mod template;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod web_intl;
 
 pub use catalog::Catalog;
 pub use catalog::Key;
@@ -35,11 +41,17 @@ pub use catalog::LocaleInfo;
 pub use catalog::Messages;
 pub use catalog::PluralKey;
 pub use catalog::find;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub use fixed_decimal::Decimal;
+pub use format::LocaleFormats;
 pub use format::PluralCategory;
 pub use i18n::I18n;
 pub use locale::negotiate;
+pub use rune_core::TrackedToken;
 pub use system::posix_languages;
 pub use system::system_languages;
 pub use template::Part;
 pub use template::parts;
 pub use template::render;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub use web_intl::Decimal;

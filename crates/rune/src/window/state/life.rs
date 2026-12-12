@@ -32,7 +32,7 @@ impl Life {
     pub(crate) fn covered(self) -> bool { matches!(self, Life::Shown { sight: Sight::Covered(_) }) }
 
     /// Shown, and `cover` says none of it shows.
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn covered_by(self, cover: Cover) -> bool { matches!(self, Life::Shown { sight } if sight.has(cover)) }
 
     pub(crate) fn finished(self) -> bool { self == Life::Finished }
@@ -49,6 +49,22 @@ impl Life {
     pub(crate) fn show(&mut self) -> bool {
         if self.finished() { return false; }
         *self = Life::Shown { sight: Sight::Seen };
+        true
+    }
+
+    /// Comes on screen, keeping confirmed `Cover::System` on an already-shown window (Wayland
+    /// `xdg_toplevel` v6 `SUSPENDED` across reveal/activation until the compositor clears it).
+    /// Clears any speculative `Cover::Surface` and resets visibility fresh from `Unopened` or
+    /// `Hidden`. False for a window closed for good.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn show_preserving_system_cover(&mut self) -> bool {
+        if self.finished() { return false; }
+        let sight = if self.covered_by(Cover::System) {
+            Sight::Seen.step(Cover::System, true)
+        } else {
+            Sight::Seen
+        };
+        *self = Life::Shown { sight };
         true
     }
 

@@ -232,10 +232,10 @@ fn effect_in_a_faded_layer_is_faded_and_under_later_content() {
         near(px(&rgba, w, 68, 68), over(BLUE, 0.5, srgb), "later content covers the effect inside the layer");
         near(px(&rgba, w, 8, 8), over([32.0 / 255.0; 3], 1.0, srgb), "outside the card");
         near(px(&rgba, w, 88, 88), over(RED, 1.0, srgb), "a slot outside any layer");
-        // One compositor drew into the layer's float target and the frame target.
+        // On SDR offscreen targets, isolated layers use Rgba8Unorm (srgb_blend) or Rgba8UnormSrgb (linear).
+        let expected_layer = if srgb { wgpu::TextureFormat::Rgba8Unorm } else { wgpu::TextureFormat::Rgba8UnormSrgb };
         let formats = formats.lock().unwrap();
-        assert_eq!(formats.len(), 2, "{formats:?}");
-        assert!(formats.contains(&wgpu::TextureFormat::Rgba16Float));
+        assert!(formats.contains(&expected_layer), "srgb={srgb}: {formats:?}");
     }
 }
 
@@ -388,6 +388,7 @@ fn slot_reports_device_pixels_per_point_without_bleed() {
     assert_eq!(got, vec![(1, 2.0, 0.0), (2, 6.0, 0.0)]);
 }
 
+#[allow(clippy::type_complexity)]
 struct BackdropProbe(Arc<Mutex<Vec<(u32, &'static str, bool, bool)>>>);
 
 impl Compositor<()> for BackdropProbe {
@@ -454,6 +455,7 @@ fn inert_backdrop_slots_draw_but_hidden_and_offscreen_subtrees_do_not() {
 struct CacheSlotProbe {
     frame_no: u32,
     flat: Flat,
+    #[allow(clippy::type_complexity)]
     log: Arc<Mutex<Vec<(u32, usize, bool, bool)>>>,
 }
 
@@ -527,11 +529,13 @@ fn effect_slot_in_cached_subtree_draws_live_and_never_caches() {
 /// cleanly without Rune opening an isolated layer.
 struct OpacityAware {
     flat: Flat,
+    #[allow(clippy::type_complexity)]
     seen: Arc<Mutex<Vec<(u32, bool, bool, f32)>>>,
     layer_targets: Arc<Mutex<usize>>,
 }
 
 impl OpacityAware {
+    #[allow(clippy::type_complexity)]
     fn new(seen: Arc<Mutex<Vec<(u32, bool, bool, f32)>>>, layer_targets: Arc<Mutex<usize>>) -> Self {
         Self { flat: Flat::new(Arc::default()), seen, layer_targets }
     }

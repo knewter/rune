@@ -6,16 +6,22 @@
 //! spaces or control characters. The check runs when the handler calls `open_url`; the open
 //! itself happens once the handler's frame is done.
 //!
-//! macOS asks `NSWorkspace`, Windows `ShellExecuteW`, Linux runs `xdg-open`, and Android sends
-//! `Intent.ACTION_VIEW`. Headless runs and tests never open anything: they keep the requests for
+//! macOS asks `NSWorkspace`, iOS asks `UIApplication`, Windows `ShellExecuteW`, Linux runs
+//! `xdg-open`, and Android sends `Intent.ACTION_VIEW`. Headless runs and tests never open
+//! anything: they keep the requests for
 //! [`crate::Runtime::take_url_requests`].
 //!
 //! [`Tx::open_url_then`](crate::Tx::open_url_then) also hands the app what came of the open, on
-//! a later frame, for an inline error or a link to copy instead.
+//! a later frame, for an inline error or a link to copy instead. Failure logs redact userinfo,
+//! non-root paths, query strings, fragments, and `mailto:` recipients by default; use
+//! [`Tx::open_url_redacted`](crate::Tx::open_url_redacted) or
+//! [`Tx::open_url_redacted_then`](crate::Tx::open_url_redacted_then) (and the `same_tab`
+//! variants) to omit the URL completely from failure logs and debug output.
 
 pub(crate) mod incoming;
 pub(crate) mod instance;
 pub(crate) mod scheme;
+pub(crate) mod wayland;
 
 const MAX_LEN: usize = 8192;
 
@@ -44,14 +50,49 @@ impl std::fmt::Display for OpenUrlError {
 }
 impl std::error::Error for OpenUrlError {}
 
-/// A link a handler asked to open, already checked.
+/// Whether a programmatic browser history update pushes a new entry or replaces the current one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryAction {
+    /// Append a new entry (`history.pushState`, queued by [`crate::Tx::push_url`]).
+    Push,
+    /// Replace the current entry (`history.replaceState`, queued by [`crate::Tx::replace_url`]).
+    Replace,
+}
+
+/// A validated browser history navigation request queued by [`crate::Tx::push_url`] or
+/// [`crate::Tx::replace_url`] and recorded in headless runs for
+/// [`crate::Runtime::take_history_requests`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryRequest {
+    pub url: String,
+    pub action: HistoryAction,
+}
+
+/// A link a handler asked to open, already checked.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Link {
     pub url: String,
     /// `Tx::open_url_same_tab`: replace the page on web rather than open a tab.
     pub same_tab: bool,
+    /// `Tx::open_url_redacted*`: omit the URL completely from failure logs and debug output.
+    pub redact_logs: bool,
     /// `Tx::open_url_then`: what runs with the open's result.
     pub opened: Option<Opened>,
+}
+
+impl std::fmt::Debug for Link {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut ds = f.debug_struct("Link");
+        if self.redact_logs {
+            ds.field("url", &"<redacted>");
+        } else {
+            ds.field("url", &self.url);
+        }
+        ds.field("same_tab", &self.same_tab)
+            .field("redact_logs", &self.redact_logs)
+            .field("opened", &self.opened)
+            .finish()
+    }
 }
 
 /// What `Tx::open_url_then` runs with the open's result.
@@ -90,7 +131,7 @@ impl crate::Tx {
     /// # use rune::{Tx, el};
     /// # struct App { link_error: Option<String> }
     /// # let _ = el()
-    /// .on_press_tx(|_: &mut App, tx: &mut Tx| {
+    /// .on_press(|_: &mut App, tx: &mut Tx| {
     ///     let _ = tx.open_url_then("https://example.com/", |s: &mut App, result, _| {
     ///         s.link_error = result.err().map(|e| e.to_string());
     ///     });
@@ -99,7 +140,45 @@ impl crate::Tx {
     /// ```
     pub fn open_url_then<S: 'static>(&mut self, url: &str, on_result: impl FnOnce(&mut S, Result<(), OpenUrlError>, &mut crate::Tx) + 'static) -> Result<(), OpenUrlError> {
         let url = check(url)?;
-        self.open_urls.push(Link { url, same_tab: false, opened: Some(opened(on_result)) });
+        self.cold_mut().open_urls.push(Link { url, same_tab: false, redact_logs: false, opened: Some(opened(on_result)) });
+        Ok(())
+    }
+
+    /// [`Tx::open_url`](crate::Tx::open_url) for sensitive URLs (such as OAuth sign-in flows or
+    /// magic links): omits the URL completely (including scheme and host) from failure logs and
+    /// debug output. Headless runs and tests still record the validated URL in
+    /// [`crate::Runtime::take_url_requests`].
+    pub fn open_url_redacted(&mut self, url: &str) -> Result<(), OpenUrlError> {
+        let url = check(url)?;
+        self.cold_mut().open_urls.push(Link { url, same_tab: false, redact_logs: true, opened: None });
+        Ok(())
+    }
+
+    /// [`Tx::open_url_then`](crate::Tx::open_url_then) for sensitive URLs (such as OAuth sign-in
+    /// flows or magic links): omits the URL completely (including scheme and host) from failure
+    /// logs and debug output while still reporting `Result<(), OpenUrlError>` to `on_result` on
+    /// a later frame. Headless runs and tests still record the validated URL in
+    /// [`crate::Runtime::take_url_requests`].
+    ///
+    /// ```
+    /// # use rune::{Tx, el};
+    /// # struct App { link_error: Option<String> }
+    /// # let _el = el()
+    /// .on_press(|app: &mut App, tx: &mut Tx| {
+    ///     if let Err(err) = tx.open_url_redacted_then(
+    ///         "https://auth.example.com/authorize?state=token",
+    ///         |s: &mut App, result, _| {
+    ///             s.link_error = result.err().map(|e| e.to_string());
+    ///         },
+    ///     ) {
+    ///         app.link_error = Some(err.to_string());
+    ///     }
+    /// })
+    /// # ;
+    /// ```
+    pub fn open_url_redacted_then<S: 'static>(&mut self, url: &str, on_result: impl FnOnce(&mut S, Result<(), OpenUrlError>, &mut crate::Tx) + 'static) -> Result<(), OpenUrlError> {
+        let url = check(url)?;
+        self.cold_mut().open_urls.push(Link { url, same_tab: false, redact_logs: true, opened: Some(opened(on_result)) });
         Ok(())
     }
 
@@ -108,7 +187,26 @@ impl crate::Tx {
     /// `same_tab_router` handles, or one the browser loads, reports `Ok(())`.
     pub fn open_url_same_tab_then<S: 'static>(&mut self, url: &str, on_result: impl FnOnce(&mut S, Result<(), OpenUrlError>, &mut crate::Tx) + 'static) -> Result<(), OpenUrlError> {
         let url = check_same_tab(url)?;
-        self.open_urls.push(Link { url, same_tab: true, opened: Some(opened(on_result)) });
+        self.cold_mut().open_urls.push(Link { url, same_tab: true, redact_logs: false, opened: Some(opened(on_result)) });
+        Ok(())
+    }
+
+    /// [`Tx::open_url_same_tab`](crate::Tx::open_url_same_tab) for sensitive URLs: omits the URL
+    /// completely from failure logs and debug output. Headless runs and tests still record the
+    /// validated URL in [`crate::Runtime::take_url_requests`].
+    pub fn open_url_same_tab_redacted(&mut self, url: &str) -> Result<(), OpenUrlError> {
+        let url = check_same_tab(url)?;
+        self.cold_mut().open_urls.push(Link { url, same_tab: true, redact_logs: true, opened: None });
+        Ok(())
+    }
+
+    /// [`Tx::open_url_same_tab_then`](crate::Tx::open_url_same_tab_then) for sensitive URLs:
+    /// omits the URL completely from failure logs and debug output while still reporting
+    /// `Result<(), OpenUrlError>` to `on_result` on a later frame. Headless runs and tests
+    /// still record the validated URL in [`crate::Runtime::take_url_requests`].
+    pub fn open_url_same_tab_redacted_then<S: 'static>(&mut self, url: &str, on_result: impl FnOnce(&mut S, Result<(), OpenUrlError>, &mut crate::Tx) + 'static) -> Result<(), OpenUrlError> {
+        let url = check_same_tab(url)?;
+        self.cold_mut().open_urls.push(Link { url, same_tab: true, redact_logs: true, opened: Some(opened(on_result)) });
         Ok(())
     }
 }
@@ -150,6 +248,18 @@ pub(crate) fn check_image_url(url: &str) -> Result<String, OpenUrlError> {
     Ok(checked)
 }
 
+/// `check` for browser history mutations (`Tx::push_url`, `Tx::replace_url`, `rune::web::push_url`,
+/// `rune::web::replace_url`): accepts `http:`, `https:`, or a relative path/query/fragment that
+/// isn't scheme-relative (`//`), on every target so cross-platform apps and headless tests validate
+/// identically. Rejects `mailto:` and non-HTTP schemes.
+pub(crate) fn check_history_url(url: &str) -> Result<String, OpenUrlError> {
+    let checked = check_link(url, true)?;
+    if checked.starts_with("mailto:") {
+        return Err(OpenUrlError::UnsupportedScheme("mailto".into()));
+    }
+    Ok(checked)
+}
+
 fn check_link(url: &str, relative: bool) -> Result<String, OpenUrlError> {
     let url = url.trim();
     if url.is_empty() { return Err(OpenUrlError::Empty); }
@@ -164,12 +274,20 @@ fn check_link(url: &str, relative: bool) -> Result<String, OpenUrlError> {
         return Ok(url.to_owned());
     }
     let (scheme, rest) = url.split_once(':').ok_or(OpenUrlError::Invalid)?;
-    let scheme = scheme.to_ascii_lowercase();
     if scheme.is_empty() || !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-        || !scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+        || !scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
         return Err(OpenUrlError::Invalid);
     }
-    match scheme.as_str() {
+    let canon_scheme = if scheme.eq_ignore_ascii_case("http") {
+        "http"
+    } else if scheme.eq_ignore_ascii_case("https") {
+        "https"
+    } else if scheme.eq_ignore_ascii_case("mailto") {
+        "mailto"
+    } else {
+        return Err(OpenUrlError::UnsupportedScheme(scheme.to_ascii_lowercase()));
+    };
+    match canon_scheme {
         "http" | "https" => {
             let after = rest.strip_prefix("//").ok_or(OpenUrlError::Invalid)?;
             let tail_start = after.find(['/', '?', '#']).unwrap_or(after.len());
@@ -183,9 +301,13 @@ fn check_link(url: &str, relative: bool) -> Result<String, OpenUrlError> {
                 return Err(OpenUrlError::Invalid);
             }
         }
-        _ => return Err(OpenUrlError::UnsupportedScheme(scheme)),
+        _ => unreachable!(),
     }
-    Ok(format!("{scheme}:{rest}"))
+    let mut out = String::with_capacity(canon_scheme.len() + 1 + rest.len());
+    out.push_str(canon_scheme);
+    out.push(':');
+    out.push_str(rest);
+    Ok(out)
 }
 
 fn bad_percent(bytes: &[u8]) -> bool {
@@ -234,35 +356,86 @@ fn valid_authority(authority: &str) -> bool {
     port.is_none_or(|p| !p.is_empty() && p.parse::<u16>().is_ok())
 }
 
-impl crate::runtime::HostState {
-    /// Opens `link`, or records it off a window, where it counts as taken.
-    pub(crate) fn open_link(&mut self, link: &Link) -> Result<(), OpenUrlError> {
-        if !self.open_urls_natively {
-            self.push_url_request(link.url.clone());
-            return Ok(());
+/// Returns a log-safe form of `url` that strips credentials, non-root paths, query strings,
+/// fragments, and `mailto:` recipients.
+///
+/// - `http:` and `https:` keep only `scheme://host[:port]` (or `scheme://host[:port]/` for a
+///   bare root URL without userinfo), replacing any userinfo, non-root path, query, or fragment
+///   with `/<redacted>`.
+/// - `mailto:` becomes `mailto:<redacted>`.
+/// - Relative or unrecognized URLs become `<redacted>`.
+pub(crate) fn redact_url_for_log(url: &str) -> String {
+    let url = url.trim();
+    if let Some((scheme, rest)) = url.split_once(':') {
+        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+            let scheme_lower = if scheme.len() == 4 { "http" } else { "https" };
+            if let Some(after) = rest.strip_prefix("//") {
+                let tail_start = after.find(['/', '?', '#']).unwrap_or(after.len());
+                let (authority, tail) = after.split_at(tail_start);
+                let (has_userinfo, host_port) = match authority.rsplit_once('@') {
+                    Some((_, hp)) => (true, hp),
+                    None => (false, authority),
+                };
+                if !host_port.is_empty()
+                    && !host_port.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
+                    let has_sensitive_tail = !tail.is_empty() && tail != "/";
+                    if has_userinfo || has_sensitive_tail {
+                        return [scheme_lower, "://", host_port, "/<redacted>"].concat();
+                    }
+                    return [scheme_lower, "://", host_port, tail].concat();
+                }
+            }
+        } else if scheme.eq_ignore_ascii_case("mailto") {
+            return "mailto:<redacted>".to_owned();
         }
-        #[cfg(target_arch = "wasm32")]
-        let opened = if link.same_tab { crate::platform::web::open_url_same_tab(&link.url).map_err(OpenUrlError::Failed) } else { open(&link.url) };
-        #[cfg(not(target_arch = "wasm32"))]
-        let opened = open(&link.url);
-        if let Err(e) = &opened { eprintln!("rune: open_url({}): {e}", link.url); }
-        opened
+    }
+    "<redacted>".to_owned()
+}
+
+/// Formats the `stderr` failure line for an outgoing URL launch without leaking sensitive URL data.
+///
+/// When `redact_logs` is `true`, the URL is omitted completely (`<redacted>`). Otherwise,
+/// [`redact_url_for_log`] keeps at most `scheme://host[:port]` and redacts userinfo, non-root
+/// paths, query strings, fragments, and `mailto:` recipients.
+pub(crate) fn format_failure_log(
+    url: &str,
+    redact_logs: bool,
+    error: &dyn std::fmt::Display,
+) -> String {
+    if redact_logs {
+        format!("rune: open_url(<redacted>): {error}")
+    } else {
+        format!("rune: open_url({}): {error}", redact_url_for_log(url))
     }
 }
 
-impl crate::runtime::RuntimeCore {
-    pub(crate) fn open_urls(&mut self, links: Vec<Link>) {
-        self.open_urls_with(links, crate::runtime::HostState::open_link);
+/// Opens `link` through the platform handler (or browser on web) and logs failures.
+pub(crate) fn open_system(link: &Link) -> Result<(), OpenUrlError> {
+    #[cfg(target_arch = "wasm32")]
+    let opened = if link.same_tab {
+        crate::platform::web::open_url_same_tab(&link.url).map_err(OpenUrlError::Failed)
+    } else {
+        open(&link.url)
+    };
+    #[cfg(target_os = "ios")]
+    let opened = crate::platform::ios::links::open_url(&link.url, link.redact_logs);
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    let opened = open(&link.url);
+    if let Err(e) = &opened {
+        eprintln!("{}", format_failure_log(&link.url, link.redact_logs, e));
     }
+    opened
+}
 
-    /// `open_urls` with the opener as a seam, for tests: each `Tx::open_url_then` callback is
-    /// queued with its link's result.
-    pub(crate) fn open_urls_with(&mut self, links: Vec<Link>, mut open: impl FnMut(&mut crate::runtime::HostState, &Link) -> Result<(), OpenUrlError>) {
-        for link in links {
-            let result = open(&mut self.host, &link);
-            if let Some(f) = link.opened.as_ref().and_then(Opened::take) { self.url_opened(f, result); }
-        }
+/// Opens `link` on Unix desktop with an optional Wayland `XDG_ACTIVATION_TOKEN` and logs failures.
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+pub(crate) fn open_system_with_token(link: &Link, token: Option<&str>) -> Result<(), OpenUrlError> {
+    let opened = wayland::open_xdg(&link.url, token);
+    if let Err(e) = &opened {
+        eprintln!("{}", format_failure_log(&link.url, link.redact_logs, e));
     }
+    opened
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -294,8 +467,8 @@ fn build_macos_url(url: &str) -> Option<objc2::rc::Retained<objc2_foundation::NS
 
 /// Percent-encodes non-ASCII bytes everywhere but an http(s) link's host, which Foundation
 /// IDNA-encodes. Only the host is left for it to fix, so it leaves existing `%XX` escapes alone.
-#[cfg(any(target_os = "macos", test))]
-fn encode_outside_host(url: &str) -> std::borrow::Cow<'_, str> {
+#[cfg(any(target_vendor = "apple", test))]
+pub(crate) fn encode_outside_host(url: &str) -> std::borrow::Cow<'_, str> {
     if url.is_ascii() { return std::borrow::Cow::Borrowed(url); }
     let host = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).map(|after| {
         let start = url.len() - after.len();
@@ -334,14 +507,7 @@ fn open(url: &str) -> Result<(), OpenUrlError> {
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
 fn open(url: &str) -> Result<(), OpenUrlError> {
-    debug_assert!(!url.starts_with('-'));
-    // xdg-open's argument loop rejects `--` as an unknown option; `check` guarantees a scheme prefix.
-    let mut child = std::process::Command::new("xdg-open").arg(url)
-        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-        .spawn().map_err(|e| OpenUrlError::Failed(e.to_string()))?;
-    // Reap it so it doesn't linger as a zombie.
-    std::thread::spawn(move || { child.wait().ok(); });
-    Ok(())
+    wayland::open_xdg(url, None)
 }
 
 #[cfg(target_os = "android")]
@@ -349,247 +515,8 @@ fn open(url: &str) -> Result<(), OpenUrlError> {
     crate::platform::android::open_url(url).map_err(OpenUrlError::Failed)
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "macos", target_os = "windows", target_os = "android", all(unix, not(any(target_os = "ios", target_os = "android"))))))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "macos", target_os = "ios", target_os = "windows", target_os = "android", all(unix, not(any(target_os = "ios", target_os = "android"))))))]
 fn open(_: &str) -> Result<(), OpenUrlError> { Err(OpenUrlError::Failed("this platform can't open links".into())) }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Cx, Env, Runtime, el::{El, el}};
-
-    #[test]
-    fn allows_web_and_mail_links_only() {
-        assert_eq!(check("  https://example.com/a?b=1#c ").as_deref(), Ok("https://example.com/a?b=1#c"));
-        assert_eq!(check("HTTP://example.com").as_deref(), Ok("http://example.com"));
-        assert_eq!(check("https://[::1]:8080/path").as_deref(), Ok("https://[::1]:8080/path"));
-        assert_eq!(check("mailto:someone@example.com?subject=Hi").as_deref(), Ok("mailto:someone@example.com?subject=Hi"));
-        assert_eq!(check("file:///etc/passwd"), Err(OpenUrlError::UnsupportedScheme("file".into())));
-        assert_eq!(check("JavaScript:alert(1)"), Err(OpenUrlError::UnsupportedScheme("javascript".into())));
-        assert_eq!(check("myapp://do/thing"), Err(OpenUrlError::UnsupportedScheme("myapp".into())));
-        assert_eq!(check(""), Err(OpenUrlError::Empty));
-        assert_eq!(check("  "), Err(OpenUrlError::Empty));
-        for bad in [
-            "example.com", "https:", "https://", "https:///x", "https://a b", "https://a\n.com",
-            "mailto:", "mailto://example.com", "1http://x", "://x",
-            "https://\\evil.com", "https://example.com/\"--flag", "https://example.com/a\\b",
-            "https://example.com/%ZZ", "https://example.com/%00", "https://example.com/%2",
-            "https://@/", "https://user@/", "https://:80/", "https://example.com:abc/",
-            "https://evil%2f.com/", "https://.example.com", "https://a..b.com",
-            "https://example.com/a[0]", "https://[not-ipv6]/", "https://[::1]abc/",
-        ] {
-            assert_eq!(check(bad), Err(OpenUrlError::Invalid), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn same_tab_links_may_be_relative_only_on_web() {
-        for relative in ["/", "/notes/42", "/notes//42", "notes/42?x=1", "?q=a", "?//x", "#top", "#//x", "./a", "../c", "a/b:c"] {
-            assert_eq!(check_link(relative, true).as_deref(), Ok(relative), "{relative:?}");
-            assert_eq!(check_link(relative, false), Err(OpenUrlError::Invalid), "{relative:?}");
-        }
-        assert_eq!(check_link("  /notes/42 ", true).as_deref(), Ok("/notes/42"));
-        assert_eq!(check_link("  /notes/42 ", false), Err(OpenUrlError::Invalid));
-        assert_eq!(check_link("javascript:alert(1)", true), Err(OpenUrlError::UnsupportedScheme("javascript".into())));
-        assert_eq!(check_link("/a b", true), Err(OpenUrlError::Invalid));
-        assert_eq!(check_link("HTTPS://example.com/x", true).as_deref(), Ok("https://example.com/x"));
-        assert_eq!(check_same_tab("/notes/42"), Err(OpenUrlError::Invalid), "native has no page to resolve against");
-    }
-
-    #[test]
-    fn scheme_relative_and_authority_like_links_are_refused() {
-        for bad in [
-            "//evil.example/x", "//evil.example", "//evil.example:8080/x",
-            "//user@evil.example/x", "//evil.example?q=1#top", "//https://evil.example/x",
-            "//", "///evil.example/x", "////evil.example/x",
-            "  //evil.example/x  ", "\t//evil.example/x", "\n//evil.example/x",
-            "\r//evil.example/x", "\u{00a0}//evil.example/x",
-            "\x00//evil.example/x", "\x01//evil.example/x", "\x1f//evil.example/x",
-            "\x7f//evil.example/x", " \x01//evil.example/x",
-            "/\t/evil.example/x", "/\n/evil.example/x", "/\r/evil.example/x",
-            "/ /evil.example/x", "/\x00/evil.example/x",
-            "\\\\evil.example/x", "/\\evil.example/x", "\\/evil.example/x",
-            "\\evil.example/x", "  /\\evil.example/x", "  \\\\evil.example/x",
-            "///\\evil.example/x",
-        ] {
-            assert_eq!(check_link(bad, true), Err(OpenUrlError::Invalid), "web: {bad:?}");
-            assert_eq!(check_link(bad, false), Err(OpenUrlError::Invalid), "native: {bad:?}");
-        }
-    }
-
-    #[test]
-    fn check_href_blocks_unsafe_schemes_and_allows_web_and_relative_links() {
-        for (raw, want) in [
-            ("http://example.com/a?b=1#c", "http://example.com/a?b=1#c"),
-            ("HTTP://example.com/a", "http://example.com/a"),
-            ("https://example.com/docs?a=1&b=2", "https://example.com/docs?a=1&b=2"),
-            ("  HTTPS://example.com/docs  ", "https://example.com/docs"),
-            ("mailto:someone@example.com?subject=Hi", "mailto:someone@example.com?subject=Hi"),
-            ("MAILTO:someone@example.com", "mailto:someone@example.com"),
-            ("/", "/"),
-            ("/docs", "/docs"),
-            ("  /notes/42 ", "/notes/42"),
-            ("notes/42?x=1", "notes/42?x=1"),
-            ("?q=a", "?q=a"),
-            ("#install", "#install"),
-            ("./a", "./a"),
-            ("../c", "../c"),
-            ("a/b:c", "a/b:c"),
-        ] {
-            assert_eq!(check_href(raw).as_deref(), Ok(want), "{raw:?}");
-        }
-        for bad in [
-            "", "   ",
-            "javascript:alert(1)", "JAVASCRIPT:alert(1)", "JaVaScRiPt:void(0)",
-            "javascript://%0aalert(1)",
-            "  javascript:alert(1)  ", "\tjavascript:alert(1)", "\njavascript:alert(1)",
-            "\rjavascript:alert(1)", "\x0cjavascript:alert(1)", "\u{00a0}javascript:alert(1)",
-            "\x00javascript:alert(1)", "\x01javascript:alert(1)", "\x1fjavascript:alert(1)",
-            "\x7fjavascript:alert(1)", " \x01javascript:alert(1)",
-            "java\tscript:alert(1)", "java\nscript:alert(1)", "java\rscript:alert(1)",
-            "java\x00script:alert(1)",
-            "data:text/html,<script>alert(1)</script>", "data:text/html;base64,PHNjcmlwdD4=",
-            "DATA:text/plain,hi", "  DaTa:text/plain,hi",
-            "vbscript:msgbox(1)", "VbScript:msgbox(1)", " \tVBSCRIPT:msgbox(1)",
-            "file:///etc/passwd", "blob:https://example.com/1",
-            "//evil.example/x", "///evil.example/x", "  //evil.example/x",
-            "/\\evil.example/x", "\\\\evil.example/x",
-            "\x00https://example.com", "\x01/docs", "/docs\x00",
-        ] {
-            assert!(check_href(bad).is_err(), "must refuse {bad:?}");
-        }
-    }
-
-    #[test]
-    fn headless_runs_record_the_request_and_open_nothing() {
-        fn view(seen: &Vec<&'static str>, _: &mut Cx<Vec<&'static str>>) -> El {
-            let _ = seen;
-            el().key("btn").size(10.0, 10.0).on_press_tx(|seen: &mut Vec<&'static str>, tx| {
-                seen.push("handler");
-                tx.open_url("https://example.com/clicked").unwrap();
-            })
-        }
-        let mut rt = Runtime::new(Vec::new(), view, (50.0, 50.0), Env::new(true, 1.0));
-        rt.frame(0.0);
-        let mut results = Vec::new();
-        rt.update(|_, tx| {
-            results.push(tx.open_url("https://example.com/docs"));
-            results.push(tx.open_url("file:///etc/hosts"));
-            results.push(tx.open_url("mailto:a@example.com"));
-            results.push(tx.open_url_same_tab("https://example.com/here"));
-        });
-        rt.pointer_down(5.0, 5.0);
-        rt.pointer_up(5.0, 5.0);
-        rt.frame(0.0);
-        assert_eq!(results, [Ok(()), Err(OpenUrlError::UnsupportedScheme("file".into())), Ok(()), Ok(())]);
-        assert_eq!(rt.take_url_requests(), [
-            "https://example.com/docs",
-            "mailto:a@example.com",
-            "https://example.com/here",
-            "https://example.com/clicked",
-        ]);
-        assert!(rt.take_url_requests().is_empty());
-    }
-
-    #[test]
-    fn open_url_then_hands_the_app_each_open_result_on_a_later_frame() {
-        type Seen = Vec<(&'static str, Result<(), OpenUrlError>)>;
-        let mut rt = Runtime::new(Seen::new(), |_, _| el().size(10.0, 10.0), (50.0, 50.0), Env::new(true, 1.0));
-        rt.frame(0.0);
-        let mut refused = None;
-        rt.update(|_, tx| {
-            tx.open_url_then("https://example.com/docs", |seen: &mut Seen, result, _| seen.push(("docs", result))).unwrap();
-            refused = Some(tx.open_url_then("file:///etc/hosts", |seen: &mut Seen, result, _| seen.push(("file", result))));
-        });
-        rt.frame(1.0 / 60.0);
-        rt.frame(1.0 / 60.0);
-        assert_eq!(refused, Some(Err(OpenUrlError::UnsupportedScheme("file".into()))));
-        assert_eq!(rt.state, [("docs", Ok(()))], "a recorded link counts as taken; a refused one never calls back");
-        assert_eq!(rt.take_url_requests(), ["https://example.com/docs"]);
-
-        rt.state.clear();
-        let link = |url: &str, name: &'static str| Link {
-            url: url.into(),
-            same_tab: false,
-            opened: Some(opened(move |seen: &mut Seen, result, _| seen.push((name, result)))),
-        };
-        let links = vec![link("https://example.com/a", "a"), Link { opened: None, ..link("https://example.com/b", "b") }, link("https://example.com/c", "c")];
-        rt.core_mut().open_urls_with(links, |_, link| {
-            if link.url.ends_with("/a") { Ok(()) } else { Err(OpenUrlError::Failed("blocked".into())) }
-        });
-        assert!(!rt.core().rests(), "a queued result asks for a frame");
-        assert!(rt.keys_queued(), "a hidden window, say behind the browser, steps a frame to deliver it");
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state, [("a", Ok(())), ("c", Err(OpenUrlError::Failed("blocked".into())))]);
-        assert!(rt.take_url_requests().is_empty(), "the seam's opener stands in for the host");
-    }
-
-    #[test]
-    fn macos_url_prep_preserves_host_and_encodes_rest() {
-        assert_eq!(encode_outside_host("https://münchen.de"), "https://münchen.de");
-        assert_eq!(
-            encode_outside_host("https://münchen.de/a%20b/straße?q=café%20latte#ü%20x"),
-            "https://münchen.de/a%20b/stra%C3%9Fe?q=caf%C3%A9%20latte#%C3%BC%20x",
-        );
-        assert_eq!(
-            encode_outside_host("https://üser%201:päss@münchen.de:8443/straße"),
-            "https://%C3%BCser%201:p%C3%A4ss@münchen.de:8443/stra%C3%9Fe",
-        );
-        assert_eq!(
-            encode_outside_host("https://[::1]:8080/straße"),
-            "https://[::1]:8080/stra%C3%9Fe",
-        );
-        assert_eq!(
-            encode_outside_host("mailto:user@münchen.de?subject=Grüß%20Gott"),
-            "mailto:user@m%C3%BCnchen.de?subject=Gr%C3%BC%C3%9F%20Gott",
-        );
-        assert_eq!(
-            encode_outside_host("https://example.com/a%20b?c=%2F"),
-            "https://example.com/a%20b?c=%2F",
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_build_url_idna_encodes_host_without_double_encoding() {
-        use objc2::rc::autoreleasepool;
-        use objc2_foundation::{NSString, NSURLComponents};
-        autoreleasepool(|_| {
-            for (input, want) in [
-                ("https://münchen.de", "https://xn--mnchen-3ya.de"),
-                ("https://MÜNCHEN.DE/Path", "https://xn--mnchen-3ya.de/Path"),
-                ("https://faß.de/", "https://xn--fa-hia.de/"),
-                ("https://日本語.jp/パス", "https://xn--wgv71a119e.jp/%E3%83%91%E3%82%B9"),
-                ("https://a\u{3002}b.example/", "https://a.b.example/"),
-                ("https://e\u{0301}.example/", "https://xn--9ca.example/"),
-                (
-                    "https://münchen.de/a%20b/straße?q=café%20latte#ü%20x",
-                    "https://xn--mnchen-3ya.de/a%20b/stra%C3%9Fe?q=caf%C3%A9%20latte#%C3%BC%20x",
-                ),
-                (
-                    "https://üser%201:päss@münchen.de:8443/a%20b/ü",
-                    "https://%C3%BCser%201:p%C3%A4ss@xn--mnchen-3ya.de:8443/a%20b/%C3%BC",
-                ),
-                ("https://example.com/café%20latte", "https://example.com/caf%C3%A9%20latte"),
-                (
-                    "mailto:user@münchen.de?subject=Grüß%20Gott",
-                    "mailto:user@m%C3%BCnchen.de?subject=Gr%C3%BC%C3%9F%20Gott",
-                ),
-            ] {
-                let built = build_macos_url(input).unwrap_or_else(|| panic!("expected NSURL for {input:?}"));
-                let got = built.absoluteString().expect("absoluteString").to_string();
-                assert_eq!(got, want, "{input:?}");
-            }
-            assert!(build_macos_url("https://-münchen.de/").is_none(), "invalid IDNA host must be rejected");
-            // The macOS 13 fallback path (NSURLComponents) must also IDNA-encode the host without
-            // double-encoding existing %XX escapes in the path, query, or fragment.
-            let prepared = encode_outside_host("https://münchen.de/a%20b/straße?q=café%20latte#ü%20x");
-            let fallback = NSURLComponents::componentsWithString(&NSString::from_str(&prepared))
-                .and_then(|c| c.URL())
-                .expect("NSURLComponents fallback");
-            assert_eq!(
-                fallback.absoluteString().expect("absoluteString").to_string(),
-                "https://xn--mnchen-3ya.de/a%20b/stra%C3%9Fe?q=caf%C3%A9%20latte#%C3%BC%20x",
-            );
-        });
-    }
-}
+mod tests;

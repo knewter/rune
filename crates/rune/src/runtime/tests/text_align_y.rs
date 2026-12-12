@@ -214,9 +214,9 @@ fn single_line_input_align_y_centres_glyphs_caret_ime_selection_and_hit_test() {
         let origin_of = |key: &str| -> [f32; 2] {
             let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
             let n = &rt.tree.nodes[i];
-            let spec = n.text.as_ref().unwrap();
-            let flow = n.text_layout.as_ref().unwrap().view();
-            links::origin(n, spec, flow, rt.drawn_box(i), dpi, 1.0)
+            let spec = n.text().unwrap();
+            let flow = n.text_layout().unwrap().view();
+            links::origin(rt.tree.tables.node_inset(n), spec, flow, rt.drawn_box(i), dpi, 1.0)
         };
         assert!((origin_of("auto")[1] - ar[1]).abs() < 0.5, "auto-height field has 0 shift");
         assert!((origin_of("manual-py")[1] - (mr[1] + 18.0)).abs() < 0.5, "manual .py(18) field has 0 extra shift");

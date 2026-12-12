@@ -1,7 +1,8 @@
 //! Under a finger: menu rows a finger tall, a description that wraps, and in a narrow window
 //! the menu as a bottom sheet inside the safe area. With a pointer nothing moves.
 use rune::{Cx, El, Env, Runtime, text};
-use rune_kit::{Kit, Menu, MenuItem, RadioGroup, RadioItem, Sheet, root, sheet};
+use rune_kit::sheet::Sheet;
+use rune_kit::{Kit, Menu, MenuItem, RadioGroup, RadioItem, root, sheet};
 
 #[derive(Default)]
 struct App {

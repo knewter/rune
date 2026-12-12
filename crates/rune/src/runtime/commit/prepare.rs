@@ -28,6 +28,33 @@ impl<S: 'static> ViewDriver for PrepareView<'_, S> {
         let root = crate::playground::call(self.view, self.state, &mut cx);
         (root, cx.core)
     }
+
+    fn has_panic_fallback(&self) -> bool { false }
+
+    fn panic_fallback(&self, _: &panic_recovery::PanicReport, _: cx::CxCore, _: (f32, f32)) -> Option<(El, cx::CxCore)> { None }
+}
+
+struct PrepareErasedView<'a, S: 'static, F> {
+    state: &'a S,
+    view: F,
+}
+
+impl<S: 'static, F: Fn(crate::states::StateRef<'_>, &mut Cx<()>) -> El> ViewDriver
+    for PrepareErasedView<'_, S, F>
+{
+    fn states_ref(&self) -> crate::states::StatesRef<'_> {
+        crate::states::StatesRef::one(handler_state_ref(self.state))
+    }
+
+    fn view(&self, cx: cx::CxCore, _viewport: (f32, f32)) -> (El, cx::CxCore) {
+        let mut cx = Cx { core: cx, _s: PhantomData };
+        let root = (self.view)(crate::states::StateRef::new(self.states_ref()), &mut cx);
+        (root, cx.core)
+    }
+
+    fn has_panic_fallback(&self) -> bool { false }
+
+    fn panic_fallback(&self, _: &panic_recovery::PanicReport, _: cx::CxCore, _: (f32, f32)) -> Option<(El, cx::CxCore)> { None }
 }
 
 impl<S: 'static> Runtime<S> {
@@ -38,8 +65,12 @@ impl<S: 'static> Runtime<S> {
 
     /// One idle turn's text work: the view asked to be prepared, if any; true while more is owed.
     pub(crate) fn text_idle_turn(&mut self) -> bool {
-        if let Some((view, size)) = Tx::take_prepared::<S>() {
-            self.prepare_text(view, size.unwrap_or(self.viewport));
+        if let Some((req, size)) = Tx::take_prepared::<S>() {
+            let size = size.unwrap_or(self.viewport);
+            match req {
+                crate::el::PreparedRequest::Typed(view) => { self.prepare_text(view, size); }
+                crate::el::PreparedRequest::Erased(view) => { self.prepare_text_erased(view, size); }
+            }
         }
         self.text_idle_owed()
     }
@@ -47,9 +78,23 @@ impl<S: 'static> Runtime<S> {
     /// Measures `view` at `size` (points) with this window's text system and scratch everything
     /// else, then drops it. Returns the layouts it added.
     pub(crate) fn prepare_text(&mut self, view: fn(&S, &mut Cx<S>) -> El, size: (f32, f32)) -> usize {
-        let (core, app) = self.split_mut();
-        let prepare = PrepareView { state: &*app.state, view };
-        core.prepare_text_with(&prepare, size)
+        self.with_scoped_driver(|core, app| {
+            let prepare = PrepareView { state: &*app.state, view };
+            core.prepare_text_with(&prepare, size)
+        })
+    }
+
+    /// Measures an erased `view` at `size` (points) with this window's text system and scratch
+    /// everything else, then drops it. Returns the layouts it added.
+    pub(crate) fn prepare_text_erased(
+        &mut self,
+        view: impl Fn(crate::states::StateRef<'_>, &mut Cx<()>) -> El,
+        size: (f32, f32),
+    ) -> usize {
+        self.with_scoped_driver(|core, app| {
+            let prepare = PrepareErasedView { state: &*app.state, view };
+            core.prepare_text_with(&prepare, size)
+        })
     }
 }
 
@@ -58,76 +103,77 @@ impl RuntimeCore {
         let _warm = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::TextWarm);
         let before = self.text.layout_keys();
         let (mut nodes, mut spare_nodes, mut layout) = (Vec::new(), Vec::new(), LayoutEngine::new());
-        let (mut node_index, mut path_ids, mut memo) = (NodeIndex::default(), HashMap::default(), crate::memo::MemoCache::default());
+        let (mut node_index, mut path_ids, mut tables, mut memo) = (NodeIndex::default(), HashMap::default(), types::NodeTables::default(), crate::memo::MemoCache::default());
         let (mut next_id, mut scrolls, mut virtuals) = (0u64, HashMap::default(), HashMap::default());
+        let mut recent_virtuals = parked_virtuals::RecentVirtuals::default();
         let mut virtual_items = virtual_items::VirtualItemsState::default();
+        let mut retained = crate::memo::retained::RetainedRegistry::default();
         let scroll_requests = scroll::requests::Requests::default();
-        let (mut virtual_culled, mut virtual_inputs, mut stats, mut key_warnings) = (HashSet::default(), HashMap::default(), FrameStats::default(), None);
-        let m = Measurement {
+        let mut resize_proportions = measure::ResizeProportions::default();
+        let mut touch_scroll = None;
+        let (mut virtual_culled, mut virtual_inputs, mut stats, mut key_diagnostics) = (HashSet::default(), HashMap::default(), FrameStats::default(), crate::input::key_diagnostics::KeyDiagnostics::non_strict());
+        let mut released_layouts = Vec::new();
+        let mut panic = panic_recovery::PanicRecovery::default();
+        panic.set_enabled(self.commit.panic.enabled());
+        let mut m = measurement!(self, {
             app,
-            env: self.env,
+            a11y_active: false,
+            a11y_view: None,
             viewport: size,
+            window_size: size,
+            viewport_metrics: self.host.viewport_state.resolve(size, self.host.zoom.k, self.keyboard_inset(), self.host.visual_viewport_y),
             content_sizing: crate::ContentSizing::Fixed,
             content_limits: (None, None),
-            system_reduced_motion: self.host.system_reduced_motion,
-            pointer_locked: self.pointer_locked(),
-            titlebar_inset: self.host.titlebar_inset / self.host.zoom.k,
-            chrome: self.chrome_insets().zoomed(self.host.zoom.k),
-            safe_area: self.safe_area(),
-            keyboard_inset: self.keyboard_inset(),
-            maximized: self.host.maximized,
-            full_screen: self.host.full_screen,
-            window_backdrop: self.host.window_backdrop,
-            window_backdrop_supported: self.host.window_backdrop_supported,
-            renderer_kind: self.host.renderer_kind,
-            caption: self.host.titlebar.caption,
-            system_accent: self.host.system_accent,
-            system_contrast: self.host.system_contrast,
-            system_increased_contrast: self.host.system_increased_contrast,
-            system_text_scale: self.host.system_text_scale,
-            system_reduced_transparency: self.host.system_reduced_transparency,
-            system_scroll_bars: self.host.scroll_bars.state,
-            system_languages: self.host.system_languages.clone(),
-            languages_gen: self.host.languages_gen,
-            reduced_motion: self.reduced_motion,
-            time_scale: self.time_scale,
-            zoom: self.host.zoom.k,
-            defaults: self.commit.defaults.clone(),
-            titlebar: self.titlebar_set(),
             caret: None,
             caret_read: false,
+            window_size_read: false,
             wm_state: self.host.wm_state,
             wm_state_read: false,
             primary_pointer: self.host.primary_pointer,
             primary_pointer_read: false,
+            edr_headroom_read: false,
+            shader_status_reads: Vec::new(),
+            network_status_read: false,
+            view_wall_wake: None,
+            app_drag_pointer: None,
+            app_drag_read: 0,
             // The rects the window last laid out, as its next frame reads them, so a view that
             // measures against them (a header fitting its title) measures here too.
             layout_seen: self.commit.layout_seen.rects.clone(),
             layout_reads: Vec::new(),
-            commits: self.commit.commits,
             nodes: &mut nodes,
             committing: false,
             spare_nodes: &mut spare_nodes,
             layout: &mut layout,
             node_index: &mut node_index,
             path_ids: &mut path_ids,
+            tables: &mut tables,
             memo: &mut memo,
             next_id: &mut next_id,
             scrolls: &mut scrolls,
             scroll_requests: &scroll_requests,
+            resize_proportions: &mut resize_proportions,
+            touch_scroll: &mut touch_scroll,
             virtuals: &mut virtuals,
+            recent_virtuals: &mut recent_virtuals,
             virtual_items: &mut virtual_items,
+            retained: &mut retained,
             virtual_culled: &mut virtual_culled,
             virtual_inputs: &mut virtual_inputs,
             stats: &mut stats,
-            key_warnings: &mut key_warnings,
+            key_diagnostics: &mut key_diagnostics,
+            portal_warnings: None,
             focused: None,
             state_unchanged: false,
-            pass: Pass::First,
+            pass: measure::Pass::First,
             hold_windows: false,
             windowed: HashMap::default(),
             kept_lists: Vec::new(),
-        };
+            released_layouts: &mut released_layouts,
+            panic: &mut panic,
+            frozen_texts: None,
+        });
+        m.keyboard_inset_read = Rc::new(std::cell::Cell::new(false));
         drop(m.finish(&mut self.text, &Tx::default()));
         self.text.keep_prepared(&before, PREPARE_BYTES)
     }

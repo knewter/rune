@@ -1,13 +1,16 @@
 //! System backdrop materials (`El::system_material`): the platform blurs what is behind the
 //! window under an element's rounded rect. On macOS a native view per material sits under the
-//! transparent Metal layer and moves in the same Core Animation transaction as the drawable,
-//! so the material, Rune's shadow and the content on top present together. Everywhere else,
-//! in opaque windows and in headless renders, the element's fill (or a neutral tint) stands in.
+//! transparent Metal layer or CPU `CALayer` and moves in the same Core Animation transaction as
+//! the frame, so the material, Rune's shadow and the content on top present together. Everywhere
+//! else, in opaque windows and in headless renders, the element's fill (or a neutral tint) stands
+//! in.
 
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
 pub(crate) mod windows;
+#[cfg(test)]
+mod cpu_tests;
 #[cfg(test)]
 mod tests;
 
@@ -220,7 +223,7 @@ pub(crate) fn fallback_notice(fallen: usize, total: usize, limit: usize) -> Stri
 /// On macOS Rune hosts a native material view for each of these. Elsewhere Rune draws the
 /// element's fallback fill and nothing more, but the rects are still collected, so an app can
 /// drive its own backdrop (a companion window or composition visual) under them with
-/// [`ConfiguredOverlay::on_materials`](crate::ConfiguredOverlay::on_materials) or
+/// [`OverlaySpec::on_materials`](crate::OverlaySpec::on_materials) or
 /// [`Runtime::system_materials`](crate::Runtime::system_materials). Only elements within the
 /// window's native material limit ([`App::max_native_materials`](crate::App::max_native_materials))
 /// are listed. Read-only: Rune builds these, apps don't.
@@ -261,7 +264,7 @@ impl MaterialDraw {
 }
 
 /// One presented frame's [`MaterialDraw`]s and the window scale they are measured at, as
-/// [`ConfiguredOverlay::on_materials`](crate::ConfiguredOverlay::on_materials) hears it.
+/// [`OverlaySpec::on_materials`](crate::OverlaySpec::on_materials) hears it.
 #[derive(Clone, Copy, Debug)]
 pub struct MaterialFrame<'a> {
     draws: &'a [MaterialDraw],
@@ -285,7 +288,7 @@ impl<S: 'static> crate::Runtime<S> {
     /// built frame, in paint order and physical pixels ([`MaterialDraw`]), for an app that
     /// drives its own backdrop under them where Rune hosts no native material. A window can
     /// read them from `App::on_frame_drawn`; an overlay hears each frame's just before it
-    /// presents through [`ConfiguredOverlay::on_materials`](crate::ConfiguredOverlay::on_materials).
+    /// presents through [`OverlaySpec::on_materials`](crate::OverlaySpec::on_materials).
     ///
     /// ```
     /// # use rune::{Env, Runtime, SystemMaterial, el};
@@ -295,7 +298,7 @@ impl<S: 'static> crate::Runtime<S> {
     /// let draw = rt.system_materials()[0];
     /// assert_eq!(draw.points(rt.window_scale()), ([0.0, 0.0, 100.0, 40.0], 20.0));
     /// ```
-    pub fn system_materials(&self) -> &[MaterialDraw] { self.core().paint.materials() }
+    pub fn system_materials(&self) -> &[MaterialDraw] { self.core().system_materials() }
 }
 
 /// The native material draws and window backing scale to hand to the platform material host.
@@ -303,7 +306,7 @@ impl<S: 'static> crate::Runtime<S> {
 /// sit in window points, so this uses `window_scale()` rather than `env.scale` (`window_scale * zoom`).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn present_draws(rt: &crate::runtime::RuntimeCore) -> (&[MaterialDraw], f32) {
-    (rt.paint.materials(), rt.window_scale())
+    (rt.system_materials(), rt.window_scale())
 }
 
 /// Non-opaque material draws for Windows 11 Acrylic visuals (excludes elements whose resolved
@@ -314,11 +317,11 @@ pub(crate) fn windows_present_draws(rt: &crate::runtime::RuntimeCore) -> &[Mater
     rt.paint.windows_material_draws()
 }
 
-/// Callback registered by [`ConfiguredOverlay::on_materials`](crate::ConfiguredOverlay::on_materials).
+/// Callback registered by [`OverlaySpec::on_materials`](crate::OverlaySpec::on_materials).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) type OnMaterials = Box<dyn FnMut(MaterialFrame<'_>)>;
 
-/// Hands a frame about to present to `ConfiguredOverlay::on_materials`, when one is set.
+/// Hands a frame about to present to `OverlaySpec::on_materials`, when one is set.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn announce(hook: &mut Option<OnMaterials>, rt: &crate::runtime::RuntimeCore) {
     if let Some(hook) = hook {
@@ -350,14 +353,161 @@ pub(crate) fn assign(views: &[(SystemMaterial, Option<NodeId>)], draws: &[(Syste
     out
 }
 
-/// The Metal layer's `presentsWithTransaction`, which native materials, a moving window frame
-/// and a live resize all need. One owner, so none turns it off under another.
+/// Core Animation `zPosition` for the drawn UI layer (`CAMetalLayer` on Metal or
+/// `CoreAnimationSink`'s `CALayer` on CPU) so it always composites above `RuneMaterialHost`
+/// (`0.0`) and below `DotCycleLayers` (`1.5`) and `RuneNativeViewHost` (`2.0`).
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) const CONTENT_LAYER_Z_POSITION: f64 = 1.0;
+
+/// Outcome of reconciling macOS native `El::system_material` views on a CPU-rendered (`CALayer`)
+/// window (`CpuFirst::Only` or no-Metal fallback).
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CpuMaterialUpdate {
+    /// Whether native material views are active for this frame.
+    pub(crate) active: bool,
+    /// Whether the caller must rebuild the current frame's instance stream after updating
+    /// `PaintState::set_native_materials(active)` (activating punch-through when materials appear,
+    /// or restoring fallback fills if native materials turn off while elements remain mounted).
+    pub(crate) rebuild: bool,
+}
+
+/// Pure transition rule for macOS native `El::system_material` on a CPU-rendered (`CALayer`)
+/// window.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) const fn cpu_material_update(
+    was_active: bool,
+    transparent: bool,
+    found: bool,
+    mode: Mode,
+) -> CpuMaterialUpdate {
+    let active = transparent && found && !matches!(mode, Mode::Off);
+    let rebuild = if active { !was_active } else { was_active && found };
+    CpuMaterialUpdate { active, rebuild }
+}
+
+/// Consecutive unchanged frames before dropping `presentsWithTransaction` for static native
+/// materials. Long enough to avoid flip-flopping (and reacquiring drawables) when a material
+/// moves below the display refresh rate, short enough (~33 ms at 120 Hz) that sustained
+/// scrolling or typing beside a static sidebar or glass pill presents asynchronously.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) const STATIC_SETTLE_FRAMES: u8 = 4;
+
+/// Snapshot of one native material slot's visible properties in window points.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MaterialSlotState {
+    pub(crate) material: SystemMaterial,
+    pub(crate) owner: Option<NodeId>,
+    pub(crate) shape: Option<([f64; 4], f64, bool)>,
+    pub(crate) shown: Option<f64>,
+}
+
+/// Whether applying `draws` (at window backing `scale`, with `resolve` mapping each draw's
+/// `SystemMaterial` to the native view kind) leaves every currently shown slot identical and
+/// adds or hides none.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) fn slots_match_draws_by(
+    slot_count: usize,
+    slot_at: impl Fn(usize) -> MaterialSlotState,
+    draws: &[MaterialDraw],
+    scale: f32,
+    mut resolve: impl FnMut(SystemMaterial) -> SystemMaterial,
+) -> bool {
+    let draws = &draws[..draws.len().min(MAX_NATIVE_MATERIALS_CAP)];
+    if slot_count > 128 {
+        return false;
+    }
+    let shown_count = (0..slot_count).filter(|&i| slot_at(i).shown.is_some()).count();
+    if shown_count != draws.len() {
+        return false;
+    }
+    let mut matched = 0u128;
+    for draw in draws {
+        let material = resolve(draw.material);
+        let (frame, radius) = draw.points(scale);
+        let shape = (frame, radius, draw.continuous);
+        let alpha = f64::from(draw.opacity.clamp(0.0, 1.0));
+        let Some(idx) = (0..slot_count).find(|&i| {
+            if (matched & (1u128 << i)) != 0 {
+                return false;
+            }
+            let s = slot_at(i);
+            s.material == material
+                && s.owner == Some(draw.id)
+                && s.shape == Some(shape)
+                && s.shown == Some(alpha)
+        }) else {
+            return false;
+        };
+        matched |= 1u128 << idx;
+    }
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn slots_match_draws(
+    slots: &[MaterialSlotState],
+    draws: &[MaterialDraw],
+    scale: f32,
+    resolve: impl FnMut(SystemMaterial) -> SystemMaterial,
+) -> bool {
+    slots_match_draws_by(slots.len(), |i| slots[i], draws, scale, resolve)
+}
+
+/// Updates the consecutive unchanged-frame counter for active synced native materials and
+/// returns the desired `PresentFlag::materials` state: `Some(true)` when any material changed,
+/// `Some(false)` once `STATIC_SETTLE_FRAMES` unchanged frames have passed, or `None` while
+/// still settling.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) fn material_sync_flag(changed: bool, static_frames: &mut u8) -> Option<bool> {
+    if changed {
+        *static_frames = 0;
+        Some(true)
+    } else {
+        *static_frames = static_frames.saturating_add(1);
+        (*static_frames >= STATIC_SETTLE_FRAMES).then_some(false)
+    }
+}
+
+/// Whether macOS native material views currently need a synchronous full frame, blocking
+/// `only_loops` and `Gate::QuietTimer`.
+///
+/// Returns `false` once an active synced or legacy material has stayed unchanged for
+/// `STATIC_SETTLE_FRAMES` frames with `presentsWithTransaction` turned off (or when no native
+/// material is active or awaiting its unmount hide and no transaction owner is set). Returns
+/// `true` while activating, settling, re-dirtied, unsynced, awaiting an unmount hide, or while
+/// any `PresentFlag` owner keeps transactions enabled.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) fn materials_require_sync(
+    mode: Mode,
+    active: bool,
+    has_host: bool,
+    has_shown: bool,
+    static_frames: u8,
+    flag: PresentFlag,
+) -> bool {
+    if flag.written() {
+        return true;
+    }
+    if !active {
+        return has_shown;
+    }
+    mode == Mode::Unsynced || !has_host || static_frames < STATIC_SETTLE_FRAMES
+}
+
+/// The Metal layer's `presentsWithTransaction`, which native materials, a moving window frame,
+/// a live resize, and a newly created window's order-in launch frame all need. One owner, so none
+/// turns it off under another.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PresentFlag {
     moving: bool,
     materials: bool,
+    native_views: bool,
+    dot_cycles: bool,
     live: bool,
+    launch: bool,
     written: bool,
 }
 
@@ -380,14 +530,33 @@ impl PresentFlag {
         self.write()
     }
 
+    /// Hosted `El::native_view` containers synced with the drawable switched on or off.
+    pub(crate) fn native_views(&mut self, on: bool) -> Option<bool> {
+        self.native_views = on;
+        self.write()
+    }
+
+    /// Core Animation `El::dot_cycle` layers synced with the drawable switched on or off.
+    pub(crate) fn dot_cycles(&mut self, on: bool) -> Option<bool> {
+        self.dot_cycles = on;
+        self.write()
+    }
+
     /// The user started or stopped dragging the window's edge. The value to write, when it changed.
     pub(crate) fn live(&mut self, on: bool) -> Option<bool> {
         self.live = on;
         self.write()
     }
 
+    /// A newly created window is presenting its first frame inside the order-in transaction.
+    /// The value to write, when it changed.
+    pub(crate) fn launch(&mut self, on: bool) -> Option<bool> {
+        self.launch = on;
+        self.write()
+    }
+
     fn write(&mut self) -> Option<bool> {
-        let on = self.moving || self.materials || self.live;
+        let on = self.moving || self.materials || self.native_views || self.dot_cycles || self.live || self.launch;
         (on != self.written).then(|| { self.written = on; on })
     }
 }

@@ -1,7 +1,8 @@
 //! The platform's spell checker for text fields that ask for it (`El::spellcheck`): Windows'
-//! spell checking API (`ISpellChecker`), AppKit's `NSSpellChecker` on macOS, installed system
-//! Hunspell dictionaries on Linux (`linux.rs`, default-on `hunspell` feature), and Hunspell
-//! dictionaries a page fetches in a browser (`web.rs`, `hunspell` feature), none elsewhere.
+//! spell checking API (`ISpellChecker`), AppKit's `NSSpellChecker` on macOS, Android's
+//! `SpellCheckerSession` (`android.rs`), installed system Hunspell dictionaries on Linux
+//! (`linux.rs`, default-on `hunspell` feature), and lazily fetched `spell.wasm` + Hunspell
+//! dictionaries in a browser (`web.rs` / `wasm_host.rs`, `hunspell` feature), none elsewhere.
 //! A field's misspelled words get a red marker under them and their suggestions in its menu.
 //!
 //! Where the platform checks one language at a time (Windows, Linux, web), an app picks the
@@ -16,17 +17,32 @@ use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(any(test, all(any(target_os = "linux", target_arch = "wasm32"), feature = "hunspell")))]
+use rustc_hash::FxHashMap;
+
+#[cfg(any(test, target_os = "android"))]
+#[doc(hidden)]
+pub mod android;
+#[cfg(any(test, all(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")), feature = "hunspell")))]
 mod hunspell;
 #[cfg(any(test, all(target_os = "linux", feature = "hunspell")))]
 mod linux;
 #[doc(hidden)]
 pub mod pause;
+mod revision;
+mod substitutions;
+#[doc(hidden)]
+pub use revision::{TestOverrideGuard, revision, thread_learn_count, with_test_misspelled};
+pub use substitutions::{
+    SystemSubstitutionPrefs, refresh_user_replacements, system_substitution_prefs, user_quotes,
+    user_replacements,
+};
+#[doc(hidden)]
+pub use substitutions::{
+    TestQuotesGuard, TestReplacementsGuard, TestSubstitutionPrefsGuard, with_test_quotes,
+    with_test_replacements, with_test_substitution_prefs,
+};
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
-mod platform;
-#[cfg(all(target_arch = "wasm32", feature = "hunspell"))]
-#[path = "web.rs"]
 mod platform;
 #[cfg(target_os = "windows")]
 #[path = "windows.rs"]
@@ -34,7 +50,8 @@ mod platform;
 #[cfg(not(any(
     target_os = "windows",
     target_os = "macos",
-    all(any(target_os = "linux", target_arch = "wasm32"), feature = "hunspell"),
+    target_os = "android",
+    all(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")), feature = "hunspell"),
 )))]
 mod platform {
     pub(super) const OFF_THREAD: bool = false;
@@ -47,15 +64,27 @@ mod platform {
     pub(super) fn name_in(_: &str, _: &str) -> Option<String> { None }
     pub(super) fn sort_in<T>(_: &mut [(String, T)], _: &str) -> bool { false }
 }
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
+mod wasm_host;
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell")))]
+mod wasm_state;
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell")))]
+mod web;
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell")))]
+mod wire;
+#[cfg(target_os = "android")]
+use android as platform;
 #[cfg(all(target_os = "linux", feature = "hunspell"))]
 use linux as platform;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
+use web as platform;
 
 /// The most suggestions a field's menu offers, as Chromium's.
 const MAX_SUGGESTIONS: usize = 5;
 
 /// A text's misspelled words, as byte ranges.
 #[doc(hidden)]
-pub type Ranges = Rc<Vec<(usize, usize)>>;
+pub type Ranges = Rc<[(usize, usize)]>;
 
 /// The dictionaries [`set_languages`] chose; empty follows the system languages.
 static CHOSEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -63,8 +92,9 @@ static CHOSEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
-    /// Each checked text's misspelled words, by the text's hash, for one generation.
-    static CHECKED: RefCell<(u64, HashMap<u64, Ranges>)> = RefCell::new((0, HashMap::new()));
+    /// Each checked text's misspelled words, by the text's hash, for one generation. The keys are
+    /// already `FxHasher` digests, so re-hashing them with SipHash buys nothing.
+    static CHECKED: RefCell<(u64, FxHashMap<u64, Ranges>)> = RefCell::new((0, FxHashMap::default()));
     /// Each checked word's misspelled parts, for one generation (`Words`): a key typed into a
     /// long draft checks the one word it changed, not the draft.
     static WORDS: RefCell<Words> = RefCell::new(Words::default());
@@ -77,7 +107,7 @@ const MAX_WORDS: usize = 8192;
 /// Empty where the platform finds each text's language itself (macOS) or has no checker.
 pub fn available_languages() -> Vec<String> {
     let mut found = platform::available();
-    found.sort_by_key(|tag| language_name(tag));
+    found.sort_by_cached_key(|tag| language_name(tag));
     found
 }
 
@@ -92,12 +122,12 @@ pub fn languages() -> Vec<String> {
 
 /// In a browser, the Hunspell dictionaries the page has beside it, as `spell/<tag>.aff` and
 /// `spell/<tag>.dic` (`en-US`): each is fetched the first time a field checks text in it.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub fn set_web_dictionaries(tags: &[&str]) {
     #[cfg(feature = "hunspell")]
     {
         platform::set_tags(tags.iter().map(|t| (*t).to_owned()).collect());
-        GENERATION.fetch_add(1, Ordering::Relaxed);
+        GENERATION.fetch_add(1, Ordering::AcqRel);
     }
     #[cfg(not(feature = "hunspell"))]
     {
@@ -105,15 +135,42 @@ pub fn set_web_dictionaries(tags: &[&str]) {
     }
 }
 
+/// Configures the URL from which browser `wasm32-unknown-unknown` builds fetch `spell.wasm`
+/// (defaults to `"spell.wasm"`). No-op on native and non-browser targets or when the `hunspell`
+/// feature is disabled.
+///
+/// Empty, whitespace-only, or unchanged URLs are ignored. Changing the URL while a previous load
+/// is in flight supersedes the old attempt immediately; changing the URL after failure or once
+/// already ready resets the module and web dictionary state so the next spellcheck fetches cleanly
+/// from the new URL.
+pub fn set_web_spell_url(url: impl AsRef<str>) {
+    set_web_spell_url_inner(url.as_ref());
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
+fn set_web_spell_url_inner(url: &str) {
+    platform::set_spell_url(url);
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell")))]
+fn set_web_spell_url_inner(_url: &str) {}
+
 /// Check with these dictionaries. None, or none the platform has, follows the system languages.
 pub fn set_languages(tags: &[String]) {
-    if let Ok(mut chosen) = CHOSEN.lock() {
+    let prev = {
+        let Ok(mut chosen) = CHOSEN.lock() else {
+            GENERATION.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
         if chosen.as_slice() == tags {
             return;
         }
-        *chosen = tags.to_vec();
-    }
-    GENERATION.fetch_add(1, Ordering::Relaxed);
+        std::mem::replace(&mut *chosen, tags.to_vec())
+    };
+    drop(prev);
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
+    platform::sync_active_languages();
 }
 
 /// A language tag's English name as a browser's `Intl.DisplayNames` gives it: `en-US` is
@@ -166,7 +223,7 @@ const DIALECTS: &[(&str, &str)] = &[
 /// Primary language subtag of a BCP 47 / POSIX tag (`en-AU` and `en_AU` both yield `en`).
 fn base_language(tag: &str) -> &str {
     let tag = tag.trim();
-    tag.split(['-', '_']).next().unwrap_or(tag)
+    tag.split_once(['-', '_']).map_or(tag, |(base, _)| base)
 }
 
 /// Exact tag equality ignoring ASCII case and `-` vs `_` separators.
@@ -210,8 +267,8 @@ fn resolve_languages(available: &[String], chosen: &[String], preferred: &[Strin
 
 /// Filters loaded dictionaries to only those in `active`, so deselected web dictionaries stop
 /// being consulted without needing to unload them.
-#[cfg_attr(not(any(test, all(target_arch = "wasm32", feature = "hunspell"))), allow(dead_code))]
-pub(crate) fn active_dicts<'a, T>(loaded: &'a [(String, T)], active: &[String]) -> Vec<&'a T> {
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))), allow(dead_code))]
+pub(crate) fn active_dicts<'a, T>(loaded: &'a [(Box<str>, T)], active: &[String]) -> Vec<&'a T> {
     loaded
         .iter()
         .filter(|(tag, _)| active.iter().any(|wanted| tags_match(tag, wanted)))
@@ -241,7 +298,21 @@ fn default_languages(available: &[String], preferred: &[String]) -> Vec<String> 
 }
 
 /// The current generation, for a thread's checkers to know when to start over.
-pub(crate) fn generation() -> u64 { GENERATION.load(Ordering::Relaxed) }
+pub(crate) fn generation() -> u64 { GENERATION.load(Ordering::Acquire) }
+
+/// Whether a whitespace-delimited token contains at least two alphabetic characters and is
+/// therefore worth checking. Empty, whitespace-only, numeric, punctuation-only, and
+/// single-letter tokens are intentionally skipped (matching `hunspell::checked`) so they
+/// short-circuit before spawning the worker thread or initializing platform COM / dictionary
+/// state.
+pub(crate) fn is_checkable_token(token: &str) -> bool {
+    token.chars().filter(|c| c.is_alphabetic()).take(2).count() >= 2
+}
+
+/// Whether `text` contains at least one checkable word token.
+pub(crate) fn has_checkable_word(text: &str) -> bool {
+    text.split_whitespace().any(is_checkable_token)
+}
 
 /// The byte ranges of `text`'s misspelled words. Where the platform's checker is slow to call
 /// (Windows' answers from another process, a cross-process call per misspelled word), the words
@@ -249,20 +320,20 @@ pub(crate) fn generation() -> u64 { GENERATION.load(Ordering::Relaxed) }
 /// waits on it. `wake` is the window to draw again then.
 #[doc(hidden)]
 pub fn misspelled(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake>>) -> Ranges {
-    if text.trim().is_empty() {
-        return Rc::default();
+    if let Some(found) = revision::test_misspelled(text) {
+        return found;
     }
-    let key = {
-        use std::hash::{Hash, Hasher};
-        let mut h = rustc_hash::FxHasher::default();
-        text.hash(&mut h);
-        h.finish()
-    };
+    if !has_checkable_word(text) {
+        return Rc::from([]);
+    }
+    let key = revision::hash_str(text);
     CHECKED.with_borrow_mut(|(generation, checked)| {
         if *generation != self::generation() {
             *generation = self::generation();
             checked.clear();
         }
+        #[cfg(any(target_os = "macos", target_os = "android"))]
+        platform::drain_async(*generation, checked);
         if let Some(found) = checked.get(&key) {
             return found.clone();
         }
@@ -270,23 +341,29 @@ pub fn misspelled(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake
         if checked.len() > 256 {
             checked.clear();
         }
-        // macOS finds each text's language from the text, so it checks the whole of it.
-        // A page fetches its dictionaries the first time it checks: until they're in, nothing is
-        // marked and nothing kept, and the window asking is woken when they arrive.
-        #[cfg(all(target_arch = "wasm32", feature = "hunspell"))]
+        #[cfg(any(target_os = "macos", target_os = "android"))]
+        if let Some(wake) = wake {
+            return platform::request_misspelled(key, *generation, text, wake);
+        }
+        // macOS and Android check full sentences asynchronously; a page fetches its dictionaries
+        // the first time it checks: until they're in, nothing is marked and nothing kept, and the
+        // window asking is woken when they arrive.
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
         let ready = platform::prepare(wake);
-        #[cfg(not(all(target_arch = "wasm32", feature = "hunspell")))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell")))]
         let ready = true;
         let (found, whole) = if cfg!(any(
             target_os = "windows",
-            all(any(target_os = "linux", target_arch = "wasm32"), feature = "hunspell"),
+            all(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")), feature = "hunspell"),
         )) {
             by_words(text, wake)
+        } else if cfg!(target_os = "android") {
+            (platform::misspelled(text), false)
         } else {
             (platform::misspelled(text), true)
         };
         let whole = whole && ready;
-        let found = Rc::new(found);
+        let found: Ranges = Rc::from(found);
         // A text with words still on the checker thread is put together again when they're back.
         if whole {
             checked.insert(key, found.clone());
@@ -302,12 +379,6 @@ pub fn misspelled(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake
 /// line's answer is kept once all its words have one, so a key in a long draft looks up the
 /// lines it didn't change, not their words.
 fn by_words(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake>>) -> (Vec<(usize, usize)>, bool) {
-    use std::hash::{Hash, Hasher};
-    let line_key = |line: &str| {
-        let mut h = rustc_hash::FxHasher::default();
-        line.hash(&mut h);
-        h.finish()
-    };
     WORDS.with_borrow_mut(|w| {
         if w.generation != self::generation() {
             *w = Words { generation: self::generation(), ..Words::default() };
@@ -316,7 +387,7 @@ fn by_words(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake>>) ->
         if w.lines.len() > MAX_WORDS { w.lines.clear(); }
         // The lines without a kept answer, and their words.
         // Each line is hashed once: a key in a 2,000-line draft hashes its lines, not twice.
-        let keys: Vec<u64> = text.split('\n').map(line_key).collect();
+        let keys: Vec<u64> = text.split('\n').map(revision::hash_str).collect();
         let mut open: Vec<(usize, &str, u64)> = Vec::new();
         let mut at = 0;
         for (line, &k) in text.split('\n').zip(&keys) {
@@ -336,10 +407,19 @@ fn by_words(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake>>) ->
             }
         }
         let mut whole = true;
+        // One `known` probe per word: gather its parts while checking every word has an answer.
+        let mut parts: Vec<(u32, u32)> = Vec::new();
         for &(_, line, k) in &open {
-            if words(line).all(|(_, s)| w.known.contains_key(s)) {
-                let parts: Box<[(u32, u32)]> = words(line).flat_map(|(o, s)| w.known.get(s).into_iter().flatten().map(move |&(a, b)| (o as u32 + a, o as u32 + b))).collect();
-                w.lines.insert(k, parts);
+            parts.clear();
+            let complete = words(line).all(|(o, s)| match w.known.get(s) {
+                Some(found) => {
+                    parts.extend(found.iter().map(|&(a, b)| (o as u32 + a, o as u32 + b)));
+                    true
+                }
+                None => false,
+            });
+            if complete {
+                w.lines.insert(k, Box::from(parts.as_slice()));
             } else {
                 whole = false;
             }
@@ -356,15 +436,27 @@ fn by_words(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake>>) ->
         (found, whole)
     })
 }
-/// `line`'s words and where each starts in it.
+/// `line`'s checkable words and where each starts in it.
 fn words(line: &str) -> impl Iterator<Item = (usize, &str)> + '_ {
-    line.split_whitespace().map(move |s| (s.as_ptr() as usize - line.as_ptr() as usize, s))
+    line.split_whitespace()
+        .filter(|s| is_checkable_token(s))
+        .map(move |s| (s.as_ptr() as usize - line.as_ptr() as usize, s))
 }
+
+/// A word's misspelled parts, as byte ranges in it.
+type Parts = Box<[(u32, u32)]>;
 
 /// `words`' misspelled parts, as byte ranges in each word, from one call to the checker: each
 /// call costs about the same whatever it's given.
-fn check_words<S: AsRef<str>>(words: &[S]) -> Vec<(Box<str>, Box<[(u32, u32)]>)> {
-    let batch = words.iter().map(AsRef::as_ref).collect::<Vec<_>>().join("\n");
+fn check_words<S: AsRef<str>>(words: &[S]) -> Vec<(Box<str>, Parts)> {
+    // One exact-size batch, words joined by `\n`: no intermediate `Vec<&str>`, no regrowth.
+    let mut batch = String::with_capacity(words.iter().map(|w| w.as_ref().len() + 1).sum::<usize>().saturating_sub(1));
+    for (i, word) in words.iter().enumerate() {
+        if i > 0 {
+            batch.push('\n');
+        }
+        batch.push_str(word.as_ref());
+    }
     let found = platform::misspelled(&batch);
     let mut start = 0;
     words.iter().map(|word| {
@@ -380,10 +472,12 @@ fn check_words<S: AsRef<str>>(words: &[S]) -> Vec<(Box<str>, Box<[(u32, u32)]>)>
 #[derive(Default)]
 struct Words {
     generation: u64,
-    /// Each checked word's misspelled parts, as byte ranges in the word.
-    known: HashMap<Box<str>, Box<[(u32, u32)]>>,
-    /// Each line's misspelled words once all its words are checked, by the line's hash.
-    lines: HashMap<u64, Box<[(u32, u32)]>>,
+    /// Each checked word's misspelled parts, as byte ranges in the word. Keyed by text a user
+    /// typed or pasted, so it keeps SipHash.
+    known: HashMap<Box<str>, Parts>,
+    /// Each line's misspelled words once all its words are checked, by the line's `FxHasher`
+    /// digest (bounded by `MAX_WORDS`).
+    lines: FxHashMap<u64, Parts>,
     /// Words on the checker thread.
     asked: std::collections::HashSet<Box<str>>,
 }
@@ -401,8 +495,13 @@ impl Words {
     }
 }
 
-/// How many times the checker thread has brought words back, for a window to draw them.
+/// How many times the checker thread (or native async spell checker) has brought results back.
 pub(crate) fn arrivals() -> u64 { worker::ARRIVED.load(Ordering::Acquire) }
+
+#[cfg(any(test, target_os = "macos", target_os = "android"))]
+pub(crate) fn note_async_arrival() {
+    worker::ARRIVED.fetch_add(1, Ordering::AcqRel);
+}
 
 /// The checker thread, where the platform's checker is slow to call.
 mod worker {
@@ -417,11 +516,19 @@ mod worker {
     }
 
     /// Words checked and not taken in yet: generation, word, its misspelled parts.
-    pub(super) static DONE: Mutex<Vec<(u64, Box<str>, Box<[(u32, u32)]>)>> = Mutex::new(Vec::new());
+    pub(super) static DONE: Mutex<Vec<(u64, Box<str>, super::Parts)>> = Mutex::new(Vec::new());
     pub(super) static ARRIVED: AtomicU64 = AtomicU64::new(0);
     static JOBS: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
 
+    #[cfg(all(test, target_os = "windows"))]
+    pub(super) fn is_started() -> bool {
+        JOBS.get().is_some()
+    }
+
     pub(super) fn ask(generation: u64, words: Vec<String>, wake: Option<&Arc<rune_core::live::Wake>>) {
+        if words.is_empty() {
+            return;
+        }
         let jobs = JOBS.get_or_init(|| {
             let (send, take) = mpsc::channel::<Job>();
             std::thread::Builder::new().name("rune-spell".into()).spawn(move || run(take)).ok().map(|_| send)
@@ -471,6 +578,9 @@ mod worker {
 /// assert_eq!(rune_spell::misspelled_at("", 0), None);
 /// ```
 pub fn misspelled_at(text: &str, at: usize) -> Option<(usize, usize)> {
+    if at > text.len() {
+        return None;
+    }
     misspelled(text, None).iter().copied().find(|&(a, b)| a <= at && at <= b)
 }
 
@@ -482,6 +592,9 @@ pub fn misspelled_at(text: &str, at: usize) -> Option<(usize, usize)> {
 /// let _suggestions: Vec<String> = rune_spell::suggest("teh");
 /// ```
 pub fn suggest(word: &str) -> Vec<String> {
+    if !has_checkable_word(word) {
+        return Vec::new();
+    }
     let mut found = platform::suggest(word);
     found.retain(|s| s != word);
     found.truncate(MAX_SUGGESTIONS);
@@ -491,11 +604,17 @@ pub fn suggest(word: &str) -> Vec<String> {
 /// Adds `word` to the user's dictionary so the platform spell checker no longer marks it as
 /// misspelled and clears Rune's thread-local spellcheck cache.
 pub fn learn(word: &str) {
-    platform::learn(word);
+    if word.trim().is_empty() {
+        return;
+    }
+    if !revision::has_test_override() { platform::learn(word); }
     CHECKED.with_borrow_mut(|(_, checked)| checked.clear());
     WORDS.with_borrow_mut(|w| *w = Words::default());
+    revision::note_learned();
 }
 
+#[cfg(test)]
+mod android_tests;
 #[cfg(test)]
 mod linux_tests;
 #[cfg(test)]

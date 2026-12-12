@@ -212,6 +212,89 @@ fn autoscroll_resumes_when_content_appends_at_bottom_and_stays_idle_in_deadzone(
 }
 
 #[test]
+fn autoscroll_horizontal_direction_matches_pointer_ltr_and_rtl() {
+    if !ENABLED { return; }
+    struct Strip {
+        dir: Direction,
+    }
+    fn view(s: &Strip, _: &mut Cx<Strip>) -> El {
+        row()
+            .key("strip")
+            .dir(s.dir)
+            .size(200.0, 100.0)
+            .scroll_x()
+            .child(el().key("wide").w(800.0).h_full())
+    }
+
+    let pan_east = Some(crate::el::Cursor::Image(crate::cursor::pan((true, false), (1.0, 0.0))));
+    let pan_west = Some(crate::el::Cursor::Image(crate::cursor::pan((true, false), (-1.0, 0.0))));
+
+    // LTR: offset=0 is the left edge; moving pointer RIGHT increases offset (scrolls viewport right),
+    // moving pointer LEFT decreases offset (scrolls viewport left).
+    {
+        let mut rt = Runtime::new(Strip { dir: Direction::Ltr }, view, (200.0, 100.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert_eq!(scroll_x(&rt, "strip"), (0.0, 600.0));
+
+        rt.button_down(100.0, 50.0, PointerButton::Middle);
+        rt.button_up(100.0, 50.0, PointerButton::Middle);
+
+        // Pointer LEFT at offset 0 cannot scroll further left and stops waking.
+        rt.pointer_move(20.0, 50.0);
+        assert_eq!(rt.core().autoscroll_cursor(), pan_west, "LTR pointer left shows pan_west cursor");
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        assert_eq!(scroll_x(&rt, "strip").0, 0.0, "LTR pointer left at left edge stays at 0");
+        assert_eq!(rt.wake_deadline(), None, "LTR stuck at left edge arms no wake");
+
+        // Move pointer RIGHT: scrolls viewport right (increases x.offset).
+        rt.pointer_move(180.0, 50.0);
+        assert_eq!(rt.core().autoscroll_cursor(), pan_east, "LTR pointer right shows pan_east cursor");
+        for _ in 0..15 { rt.frame(1.0 / 60.0); }
+        let after_right = scroll_x(&rt, "strip").0;
+        assert!(after_right > 10.0, "LTR pointer right must increase x.offset: {after_right}");
+
+        // Move pointer LEFT: scrolls viewport left (decreases x.offset back toward 0).
+        rt.pointer_move(20.0, 50.0);
+        assert_eq!(rt.core().autoscroll_cursor(), pan_west);
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        let after_left = scroll_x(&rt, "strip").0;
+        assert!(after_left < after_right - 1.0, "LTR pointer left must decrease x.offset: {after_right} -> {after_left}");
+    }
+
+    // RTL: offset=0 is the right edge; moving pointer LEFT increases offset (scrolls viewport left
+    // toward further content), moving pointer RIGHT decreases offset (scrolls viewport right back toward 0).
+    {
+        let mut rt = Runtime::new(Strip { dir: Direction::Rtl }, view, (200.0, 100.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert_eq!(scroll_x(&rt, "strip"), (0.0, 600.0));
+
+        rt.button_down(100.0, 50.0, PointerButton::Middle);
+        rt.button_up(100.0, 50.0, PointerButton::Middle);
+
+        // Pointer RIGHT at offset 0 (right edge) cannot scroll further right and stops waking.
+        rt.pointer_move(180.0, 50.0);
+        assert_eq!(rt.core().autoscroll_cursor(), pan_east, "RTL pointer right shows pan_east cursor");
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        assert_eq!(scroll_x(&rt, "strip").0, 0.0, "RTL pointer right at right edge stays at 0");
+        assert_eq!(rt.wake_deadline(), None, "RTL stuck at right edge arms no wake");
+
+        // Move pointer LEFT: scrolls viewport left (increases x.offset).
+        rt.pointer_move(20.0, 50.0);
+        assert_eq!(rt.core().autoscroll_cursor(), pan_west, "RTL pointer left shows pan_west cursor");
+        for _ in 0..15 { rt.frame(1.0 / 60.0); }
+        let after_left = scroll_x(&rt, "strip").0;
+        assert!(after_left > 10.0, "RTL pointer left must increase x.offset: {after_left}");
+
+        // Move pointer RIGHT: scrolls viewport right (decreases x.offset back toward 0).
+        rt.pointer_move(180.0, 50.0);
+        assert_eq!(rt.core().autoscroll_cursor(), pan_east);
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        let after_right = scroll_x(&rt, "strip").0;
+        assert!(after_right < after_left - 1.0, "RTL pointer right must decrease x.offset: {after_left} -> {after_right}");
+    }
+}
+
+#[test]
 fn autoscroll_resumes_horizontal_ltr_and_rtl() {
     if !ENABLED { return; }
     struct Strip {
@@ -227,11 +310,11 @@ fn autoscroll_resumes_horizontal_ltr_and_rtl() {
             .child(el().key("wide").w(s.width).h_full())
     }
 
-    for (dir, pointer_x) in [(Direction::Ltr, 20.0_f32), (Direction::Rtl, 180.0_f32)] {
+    // Move pointer toward the scroll end (right in LTR, left in RTL) so x.offset increases toward max.
+    for (dir, pointer_x) in [(Direction::Ltr, 180.0_f32), (Direction::Rtl, 20.0_f32)] {
         let mut rt = Runtime::new(Strip { width: 500.0, dir }, view, (200.0, 100.0), Env::new(true, 1.0));
         rt.frame(0.0);
 
-        // Start autoscroll toward increasing x.offset (in LTR toward(vx) > 0 when vx < 0; in RTL when vx > 0).
         rt.button_down(100.0, 50.0, PointerButton::Middle);
         rt.button_up(100.0, 50.0, PointerButton::Middle);
         rt.pointer_move(pointer_x, 50.0);
@@ -245,7 +328,7 @@ fn autoscroll_resumes_horizontal_ltr_and_rtl() {
         assert_eq!(scroll_x(&rt, "strip"), (300.0, 300.0), "dir={dir:?}: reached initial x end");
         assert_eq!(rt.wake_deadline(), None, "dir={dir:?}: idle at x end");
 
-        // Grow horizontal content without moving pointer -> resumes.
+        // Grow horizontal content without moving pointer -> autoscroll_has_room re-arms in that direction.
         rt.update(|s, _| s.width = 900.0);
         rt.frame(1.0 / 60.0);
         assert!(rt.wake_deadline().is_some(), "dir={dir:?}: re-arms when x extent grows");
@@ -257,4 +340,189 @@ fn autoscroll_resumes_horizontal_ltr_and_rtl() {
         assert_eq!(scroll_x(&rt, "strip"), (700.0, 700.0), "dir={dir:?}: reached new x end");
         assert_eq!(rt.wake_deadline(), None, "dir={dir:?}: idle again at new x end");
     }
+}
+
+#[test]
+fn runtime_autoscroll_override_enables_disables_and_cancels_across_platforms() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(el().w_full().h(1000.0))
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.core().autoscroll_enabled(), ENABLED);
+
+    // Explicitly disabled (e.g. macOS/iOS/Android web): middle press never starts autoscroll.
+    rt.core_mut().set_autoscroll_enabled(false);
+    assert!(!rt.core().autoscroll_enabled());
+    rt.button_down(100.0, 50.0, PointerButton::Middle);
+    assert!(!rt.core().autoscroll_active());
+    assert!(rt.core().autoscroll_cursor().is_none());
+    rt.button_up(100.0, 50.0, PointerButton::Middle);
+
+    // Explicitly enabled (e.g. Windows/Linux/ChromeOS web): starts and scrolls on every target OS.
+    rt.core_mut().set_autoscroll_enabled(true);
+    assert!(rt.core().autoscroll_enabled());
+    rt.button_down(100.0, 50.0, PointerButton::Middle);
+    assert!(rt.core().autoscroll_active());
+    assert!(rt.core().autoscroll_held());
+    assert!(rt.core().autoscroll_cursor().is_some());
+    rt.button_up(100.0, 50.0, PointerButton::Middle);
+    assert!(rt.core().autoscroll_active(), "released inside deadzone stays latched");
+    assert!(!rt.core().autoscroll_held());
+
+    rt.pointer_move(100.0, 170.0);
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(scroll_y(&rt, "vp").0 > 10.0, "runtime-enabled autoscroll scrolls downward");
+
+    // Disabling while active cancels immediately.
+    rt.core_mut().set_autoscroll_enabled(false);
+    assert!(!rt.core().autoscroll_active());
+    assert!(rt.core().autoscroll_cursor().is_none());
+}
+
+#[test]
+fn web_autoscroll_platform_classification() {
+    use crate::platform::web_math::{web_autoscroll_enabled, web_autoscroll_enabled_from_hint};
+
+    let cases = [
+        // Chromium desktop with structured userAgentData.platform.
+        ("Windows", "Win32", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", false, true),
+        ("Linux", "Linux x86_64", "Mozilla/5.0 (X11; Linux x86_64)", false, true),
+        ("Chrome OS", "Linux x86_64", "Mozilla/5.0 (X11; CrOS x86_64)", false, true),
+        ("ChromeOS", "Linux x86_64", "", false, true),
+        ("Chromium OS", "Linux x86_64", "", false, true),
+        ("macOS", "MacIntel", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", false, false),
+        ("macOS", "Win32", "", false, false),
+        ("Android", "Linux armv8l", "Mozilla/5.0 (Linux; Android 15)", true, false),
+        ("Android", "Linux armv8l", "Mozilla/5.0 (Linux; Android 15)", false, false),
+        ("iOS", "iPhone", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)", true, false),
+        ("Linux", "Linux aarch64", "", true, false),
+        // Authoritative userAgentData beats spoofed legacy platform/UA.
+        ("Windows", "Linux armv8l", "Mozilla/5.0 (Linux; Android 14)", false, true),
+        // Unknown userAgentData falls back to navigator.platform / userAgent.
+        ("Unknown", "Linux x86_64", "Mozilla/5.0 (X11; Linux x86_64)", false, true),
+        ("Unknown", "MacIntel", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", false, false),
+        // Fallback when userAgentData is absent (Firefox, Safari, older browsers).
+        ("", "Win32", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:130.0)", false, true),
+        ("", "Win64", "", false, true),
+        ("", "Linux x86_64", "Mozilla/5.0 (X11; Linux x86_64; rv:130.0)", false, true),
+        ("", "Linux aarch64", "Mozilla/5.0 (X11; Linux aarch64; rv:130.0)", false, true),
+        ("", "CrOS x86_64", "", false, true),
+        // Android Firefox reports navigator.platform = "Linux armv8l" without userAgentData.
+        ("", "Linux armv8l", "Mozilla/5.0 (Android 14; Mobile; rv:130.0) Gecko/130.0 Firefox/130.0", false, false),
+        ("", "Linux aarch64", "Mozilla/5.0 (Android 14; Tablet; rv:130.0)", false, false),
+        // Safari macOS, iOS, and iPadOS desktop mode.
+        ("", "MacIntel", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", false, false),
+        ("", "iPhone", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)", false, false),
+        ("", "iPad", "Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X)", false, false),
+        // Substring traps: "Darwin" contains "win"; Windows Phone / WinCE are mobile.
+        ("Darwin", "Darwin", "", false, false),
+        ("", "Darwin", "", false, false),
+        ("Windows Phone", "Win32", "", false, false),
+        ("", "WinCE", "", false, false),
+        // Empty platform falls back to userAgent; unrecognized/missing stays disabled.
+        ("", "", "Mozilla/5.0 (X11; Linux x86_64)", false, true),
+        ("", "", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", false, true),
+        ("", "", "Mozilla/5.0 (X11; CrOS x86_64)", false, true),
+        ("", "", "Mozilla/5.0 (Linux; Android 15)", false, false),
+        ("", "FreeBSD amd64", "", false, false),
+        ("", "", "", false, false),
+    ];
+    for (uad, plat, ua, mobile, want) in cases {
+        assert_eq!(
+            web_autoscroll_enabled(uad, plat, ua, mobile),
+            want,
+            "uad={uad:?} plat={plat:?} ua={ua:?} mobile={mobile}"
+        );
+        let hint = format!("{uad}\x1f{plat}\x1f{ua}\x1f{}", if mobile { "1" } else { "0" });
+        assert_eq!(web_autoscroll_enabled_from_hint(&hint), want, "hint={hint:?}");
+    }
+    assert!(!web_autoscroll_enabled_from_hint(""));
+    assert!(!web_autoscroll_enabled_from_hint("\x1f\x1f\x1f0"));
+}
+
+#[test]
+fn pointer_cancel_lost_capture_cancels_held_autoscroll_but_preserves_latched() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(el().w_full().h(1000.0))
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.core_mut().set_autoscroll_enabled(true);
+    rt.frame(0.0);
+
+    let mut control_click = false;
+    // Abnormal lostpointercapture while middle button is still held cancels autoscroll.
+    rt.button_down(100.0, 50.0, PointerButton::Middle);
+    assert!(rt.core().autoscroll_held());
+    assert!(crate::input::host_events::pointer_cancel(rt.core_mut(), &mut control_click, true));
+    assert!(!rt.core().autoscroll_active());
+
+    // Normal pointerup inside deadzone latches autoscroll; trailing lostpointercapture keeps it.
+    rt.button_down(100.0, 50.0, PointerButton::Middle);
+    rt.button_up(100.0, 50.0, PointerButton::Middle);
+    assert!(rt.core().autoscroll_active() && !rt.core().autoscroll_held());
+    assert!(!crate::input::host_events::pointer_cancel(rt.core_mut(), &mut control_click, true));
+    assert!(rt.core().autoscroll_active(), "normal post-pointerup lostpointercapture preserves latch");
+
+    // Full pointercancel (only_if_captured = false) still cancels latched autoscroll.
+    assert!(crate::input::host_events::pointer_cancel(rt.core_mut(), &mut control_click, false));
+    assert!(!rt.core().autoscroll_active());
+}
+
+#[test]
+fn web_key_printable_cancels_active_autoscroll_while_text_field_focused() {
+    struct Form {
+        text: crate::TextEdit,
+    }
+    fn view(s: &Form, _: &mut Cx<Form>) -> El {
+        col()
+            .key("vp")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                crate::text_input(&s.text, crate::tok::type_::BODY)
+                    .single_line()
+                    .key("msg")
+                    .w(160.0)
+                    .h(30.0)
+                    .on_edit(|s: &mut Form| &mut s.text),
+            )
+            .child(el().w_full().h(800.0))
+    }
+
+    let mut rt = Runtime::new(Form { text: crate::TextEdit::new("hello") }, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.core_mut().set_autoscroll_enabled(true);
+    rt.frame(0.0);
+    let path = rt.tree.nodes.iter().find(|n| n.named("msg")).unwrap().path.clone();
+    rt.set_focus(Some(path.to_string()), true);
+    rt.frame(0.0);
+
+    // With autoscroll idle, printable keys in a focused field stay with the DOM text proxy.
+    assert!(!rt.web_key(&serde_json::json!({ "kind": "key", "key": "a", "code": "KeyA" })));
+    assert_eq!(rt.state.text.text, "hello");
+
+    // Latch autoscroll over the scrollable area below the field.
+    rt.button_down(100.0, 120.0, PointerButton::Middle);
+    rt.button_up(100.0, 120.0, PointerButton::Middle);
+    assert!(rt.core().autoscroll_active());
+
+    // Pressing a printable key cancels autoscroll without modifying the focused field.
+    rt.core_mut().take_key_consumed();
+    rt.web_key(&serde_json::json!({ "kind": "key", "key": "a", "code": "KeyA" }));
+    assert!(!rt.core().autoscroll_active(), "printable web_key cancels active autoscroll");
+    assert!(rt.core_mut().take_key_consumed(), "cancelling key is marked consumed");
+    rt.frame(0.0);
+    assert_eq!(rt.state.text.text, "hello");
 }

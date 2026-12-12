@@ -1,3 +1,6 @@
+use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
+
 use super::canvas::{Canvas, Op, dist, smooth};
 use super::*;
 
@@ -136,21 +139,21 @@ fn the_biggest_allowed_charts_draw_in_bounded_time() {
     assert!(t.elapsed().as_secs_f32() < 5.0, "{:?}", t.elapsed());
     let mut big = String::from("graph TD\nsubgraph left\n");
     for i in 0..59 {
-        big.push_str(&format!("N{i} --> N{}\n", i + 1));
+        writeln!(big, "N{i} --> N{}", i + 1).ok();
         if i == 30 {
             big.push_str("end\nsubgraph right\n");
         }
     }
     big.push_str("end\n");
     for k in 0..40 {
-        big.push_str(&format!("N{} --> N{}\n", k % 20, k % 20 + 37));
+        writeln!(big, "N{} --> N{}", k % 20, k % 20 + 37).ok();
     }
     let t = rune::time::now();
     assert!(scene(&big, &paint, None).is_some());
     assert!(t.elapsed().as_secs_f32() < 5.0, "{:?}", t.elapsed());
     let mut nested = String::from("graph TD\n");
     for d in 0..8 {
-        nested.push_str(&format!("subgraph s{d}\nA{d} --> B{d} --> C{d}\n"));
+        writeln!(nested, "subgraph s{d}\nA{d} --> B{d} --> C{d}").ok();
     }
     nested.push_str(&"end\n".repeat(8));
     nested.push_str("A0 --> C7\nC7 --> A0");
@@ -183,7 +186,7 @@ pub(crate) fn assert_prefixes_never_panic(src: &str, dark: bool) {
     assert!(scene(src, &paint, None).is_some());
 }
 
-/// Seven lanes with long names: wider than a 420-point column even at 60%.
+/// Seven lanes with long names: wider than a 420-point column even at 75%.
 const WIDE_SEQUENCE: &str = "sequenceDiagram\n  autonumber\n  participant B as Browser on a laptop\n  participant E as Edge cache in front\n  participant A as Auth service cluster\n  participant P as Payments API server\n  participant W as Billing worker pool\n  participant S as Search index shard\n  participant L as Long-running audit log\n  B->>E: a request arrives at the edge\n  E->>A: is this session token still valid?\n  A-->>E: yes, here is the account scope\n  E->>P: forward the call with its scope\n  P->>W: enqueue the invoice with the scope\n  W->>S: index the invoice\n  S-->>W: ok\n  W->>L: record the change\n  W-->>P: done\n  P-->>E: the response";
 
 #[test]
@@ -191,10 +194,10 @@ fn min_scale_zero_fits_any_width() {
     let narrow = DiagramStyle { max_width: 420.0, ..DiagramStyle::neutral(true) };
     let room = super::canvas::room(&narrow);
     let floored = scene(WIDE_SEQUENCE, &narrow, None).expect("draws");
-    assert!((floored.scale - 0.6).abs() < 1e-4 && floored.size[0] > room, "by default it stops at 60%: {} at {}", floored.size[0], floored.scale);
+    assert!((floored.scale - 0.75).abs() < 1e-4 && floored.size[0] > room, "by default it stops at 75%: {} at {}", floored.size[0], floored.scale);
     let fits = scene(WIDE_SEQUENCE, &narrow.min_scale(0.0), None).expect("draws");
     assert!(fits.size[0] <= room + 2.01, "min_scale 0 fits the room {room}: {}", fits.size[0]);
-    assert!(fits.scale < 0.6 && (fits.full[1] * fits.scale - fits.size[1]).abs() < 0.01, "it shrinks evenly: {}", fits.scale);
+    assert!(fits.scale < 0.75 && (fits.full[1] * fits.scale - fits.size[1]).abs() < 0.01, "it shrinks evenly: {}", fits.scale);
     let roomy = DiagramStyle { max_width: 4000.0, ..narrow }.min_scale(0.0);
     assert_eq!(scene(WIDE_SEQUENCE, &roomy, None).expect("draws").scale, 1.0, "never grows past full size");
 }
@@ -229,7 +232,7 @@ fn lines_shrink_with_the_drawing() {
 fn chain_src(nodes: usize) -> String {
     let mut s = String::from("flowchart TD\n");
     for i in 0..nodes.saturating_sub(1) {
-        s.push_str(&format!("  N{i} --> N{}\n", i + 1));
+        writeln!(s, "  N{i} --> N{}", i + 1).ok();
     }
     s
 }
@@ -266,10 +269,10 @@ fn max_items_defaults_to_400_and_opts_in_to_larger_flowcharts() {
         for w in 0..10 {
             if edges >= 500 { break; }
             let u = l * 10 + w;
-            dag.push_str(&format!("  N{u} --> N{}\n", (l + 1) * 10 + w));
+            writeln!(dag, "  N{u} --> N{}", (l + 1) * 10 + w).ok();
             edges += 1;
             if edges < 500 {
-                dag.push_str(&format!("  N{u} -->|e{edges}| N{}\n", (l + 1) * 10 + ((w + 1) % 10)));
+                writeln!(dag, "  N{u} -->|e{edges}| N{}", (l + 1) * 10 + ((w + 1) % 10)).ok();
                 edges += 1;
             }
         }
@@ -346,3 +349,28 @@ fn max_items_preserves_dummy_and_depth_bounds_and_applies_across_diagram_types()
         assert!(supported_with(src, &high), "raised cap accepts {}", &src[..20]);
     }
 }
+
+/// A class name ending in one tilde sliced `at + 1 .. len - 1` backwards, so `supported` (and
+/// every search that asks it) crashed the app on ordinary mistyped input, before any drawing.
+#[test]
+fn a_class_name_ending_in_one_tilde_is_unreadable_not_a_panic() {
+    let style = DiagramStyle::neutral(true);
+    for src in ["classDiagram\n  class A~", "classDiagram\n  A~ --> B", "classDiagram\n  A~ : +f()"] {
+        assert!(!supported(src), "{src:?} has no class to draw");
+        assert!(try_render(src, &style).is_err(), "{src:?} renders nothing, cleanly");
+    }
+}
+
+#[test]
+fn a_parser_panic_costs_a_diagram_not_the_app() {
+    // Every parse goes through a barrier that turns a parser bug into the error it is.
+    assert!(matches!(guarded(|| -> Result<Parsed, MermaidError> { panic!("a parser bug") }), Err(MermaidError::InternalError)));
+
+    // `supported` asks through that same barrier: a statement no parser reads is an error, never
+    // an unwind (this one panicked before the class parser stopped slicing `A~` backwards).
+    let bad = "classDiagram\nclass A~";
+    assert!(matches!(try_parse_with(bad, MAX_ITEMS), Err(MermaidError::NoItems { .. })));
+    assert!(!supported(bad));
+    assert!(supported("classDiagram\nA <|-- B"));
+}
+

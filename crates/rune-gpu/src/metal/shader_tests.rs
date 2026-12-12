@@ -14,7 +14,7 @@ use wgpu::naga::{
     valid::{Capabilities, ValidationFlags, Validator},
 };
 
-const CLIP: &str = include_str!("../../../rune/src/shaders/clip.wgsl");
+const CLIP: &str = include_str!("../../../rune-render/src/shaders/clip.wgsl");
 const FX_COMMON: &str = include_str!("../../../rune-fx/src/shaders/common.wgsl");
 const LIGHT_COMMON: &str = include_str!("../../../rune-light/src/shaders/common.wgsl");
 const GI: &str = include_str!("../../../rune-light/src/shaders/gi.wgsl");
@@ -62,16 +62,19 @@ fn reel_part(name: &str) -> String {
 
 fn cases() -> Vec<Case> {
     let mut cases = vec![
-        case("rune uber", &["rune/src/shaders/clip.wgsl", "rune/src/shaders/shader.wgsl", "rune-gpu/src/springs.wgsl"],
-            format!("{CLIP}\n{}\n{}", include_str!("../../../rune/src/shaders/shader.wgsl"), include_str!("../springs.wgsl"))),
-        case("rune backdrop blur", &["rune/src/shaders/backdrop_blur.wgsl"], include_str!("../../../rune/src/shaders/backdrop_blur.wgsl").into()),
-        case("rune backdrop composite", &["rune/src/shaders/clip.wgsl", "rune/src/shaders/backdrop_composite.wgsl"],
-            format!("{CLIP}\n{}", include_str!("../../../rune/src/shaders/backdrop_composite.wgsl"))),
+        case("rune uber", &["rune-render/src/shaders/clip.wgsl", "rune-render/src/shaders/shader.wgsl"],
+            format!("{CLIP}\n{}", include_str!("../../../rune-render/src/shaders/shader.wgsl"))),
+        case("rune backdrop blur", &["rune-render/src/shaders/backdrop_blur.wgsl"], include_str!("../../../rune-render/src/shaders/backdrop_blur.wgsl").into()),
+        case("rune backdrop composite", &["rune-render/src/shaders/clip.wgsl", "rune-render/src/shaders/backdrop_composite.wgsl"],
+            format!("{CLIP}\n{}", include_str!("../../../rune-render/src/shaders/backdrop_composite.wgsl"))),
         case("rune video", &["rune-media/src/native_surface/video.wgsl"], include_str!("../../../rune-media/src/native_surface/video.wgsl").into()),
     ];
-    let mut blur = case("rune layer blur", &["rune/src/shaders/layer_blur.wgsl"], include_str!("../../../rune/src/shaders/layer_blur.wgsl").into());
+    let mut blur = case("rune layer blur", &["rune-render/src/shaders/layer_blur.wgsl"], include_str!("../../../rune-render/src/shaders/layer_blur.wgsl").into());
     blur.constants = [(0.0, 0.0), (0.0, 1.0), (2.0, 0.0), (2.0, 1.0), (3.0, 0.0)].iter().map(|&(m, a)| vec![("MODE", m), ("ADDITIVE", a)]).collect();
     cases.push(blur);
+    cases.push(case("rune blur atlas", &["rune-render/src/shaders/blur_atlas.wgsl"], include_str!("../../../rune-render/src/shaders/blur_atlas.wgsl").into()));
+    cases.push(case("rune blur atlas composite", &["rune-render/src/shaders/clip.wgsl", "rune-render/src/shaders/blur_atlas_composite.wgsl"],
+        format!("{CLIP}\n{}", include_str!("../../../rune-render/src/shaders/blur_atlas_composite.wgsl"))));
     let fx_effects: [(&str, &'static str, &str); 8] = [
         ("glow", "rune-fx/src/shaders/glow.wgsl", include_str!("../../../rune-fx/src/shaders/glow.wgsl")),
         ("pulse", "rune-fx/src/shaders/pulse.wgsl", include_str!("../../../rune-fx/src/shaders/pulse.wgsl")),
@@ -83,7 +86,7 @@ fn cases() -> Vec<Case> {
         ("fill", "rune-fx/src/shaders/fill.wgsl", include_str!("../../../rune-fx/src/shaders/fill.wgsl")),
     ];
     for (name, file, src) in fx_effects {
-        cases.push(case(&format!("fx {name}"), &["rune/src/shaders/clip.wgsl", "rune-fx/src/shaders/common.wgsl", file], format!("{CLIP}\n{FX_COMMON}\n{src}")));
+        cases.push(case(&format!("fx {name}"), &["rune-render/src/shaders/clip.wgsl", "rune-fx/src/shaders/common.wgsl", file], format!("{CLIP}\n{FX_COMMON}\n{src}")));
     }
     cases.extend([
         case("fx mip", &["rune-fx/src/shaders/mip.wgsl"], include_str!("../../../rune-fx/src/shaders/mip.wgsl").into()),
@@ -116,7 +119,7 @@ fn cases() -> Vec<Case> {
 /// Slots as wgpu-hal hands them out for a layout holding every binding the module declares:
 /// buffers, textures and samplers each counted up in (group, binding) order.
 fn resources(module: &naga::Module, stage: naga::ShaderStage) -> msl::EntryPointResources {
-    let mut bound: Vec<_> = module.global_variables.iter().filter_map(|(_, g)| Some((g.binding.clone()?, g))).collect();
+    let mut bound: Vec<_> = module.global_variables.iter().filter_map(|(_, g)| Some((g.binding?, g))).collect();
     bound.sort_by_key(|(b, _)| (b.group, b.binding));
     let (mut buffers, mut textures, mut samplers) = (0u8, 0u8, 0u8);
     let mut out = msl::EntryPointResources::default();
@@ -199,7 +202,7 @@ fn compile(device: &ProtocolObject<dyn MTLDevice>, case: &Case) -> Result<usize,
     let info = Validator::new(ValidationFlags::all(), Capabilities::all())
         .validate(&module)
         .map_err(|e| format!("validate: {}", e.emit_to_string(&case.source)))?;
-    let ((major, minor), version) = msl_version();
+    let ((major, minor), version) = msl_version(device);
     let limits = wgpu::Limits::default();
     let mut libraries = 0;
     for constants in &case.constants {
@@ -269,8 +272,23 @@ fn every_wgsl_shader_compiles_to_a_metal_library() {
     }
     let passed = files.iter().filter(|(_, ok)| *ok).count();
     println!("{passed}/{} WGSL files compile in every module they are part of", files.len());
-    assert_eq!(files.len(), 29, "a WGSL file was added or removed: update this test");
+    assert_eq!(files.len(), 28, "a WGSL file was added or removed: update this test");
     assert!(failures.is_empty(), "failed: {failures:?}");
+}
+
+/// A name no entry point has is an error from `translate`, never an index into an empty list of
+/// translated names.
+#[test]
+fn translate_reports_a_missing_entry_point_instead_of_panicking() {
+    let ir = super::shader::Ir::parse("missing", "@compute @workgroup_size(1) fn main() {}", wgpu::ShaderRuntimeChecks::checked());
+    let resources = msl::EntryPointResources::default();
+    let missing = super::shader::Point { kind: naga::ShaderStage::Compute, entry: Some("nope"), constants: &[] };
+    let Err(err) = super::shader::translate(&ir, &missing, &resources, false, (3, 0)) else { panic!("a missing entry point translated") };
+    assert!(err.contains("nope"), "{err}");
+    // The module's only entry point is a compute one, so a vertex stage without a name has none.
+    let wrong_stage = super::shader::Point { kind: naga::ShaderStage::Vertex, entry: None, constants: &[] };
+    let Err(err) = super::shader::translate(&ir, &wrong_stage, &resources, false, (3, 0)) else { panic!("a vertex stage found an entry point") };
+    assert!(err.contains("Vertex"), "{err}");
 }
 
 #[test]

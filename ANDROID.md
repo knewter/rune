@@ -2,27 +2,45 @@
 
 Rune runs natively on Android without `winit`'s event loop at runtime: a small Kotlin host (`dev.rune.RuneActivity` and `dev.rune.RuneView`) owns an Android `SurfaceView` and `Choreographer`, and drives Rune's `LayerHost` directly over an `ANativeWindow` via JNI.
 
-## Architecture (S1)
+## Architecture
 
 - **Rust host (`crates/rune/src/platform/android/`)**:
-  - `machine.rs`: pure lifecycle state machine covering surface creation, resize/rotation, `surfaceDestroyed`/`surfaceCreated` trips, `onPause`/`onResume`, Choreographer scheduling deduplication, insets, dark mode, and Back navigation.
-  - `host.rs`: JNI bridge bound in `JNI_OnLoad` via `RegisterNatives`, type-erasing `App<S>` into `LayerHost<S>` when `App::try_run` runs.
+  - `machine.rs`: pure lifecycle state machine covering surface creation, resize/rotation, `surfaceDestroyed`/`surfaceCreated` trips, configuration-change detach/reattach, `onPause`/`onResume`, Choreographer scheduling deduplication, insets, dark mode, and Back navigation.
+  - `host/` (`mod.rs`, `jni.rs`, `emit.rs`, `selection.rs`): JNI bridge bound in `JNI_OnLoad` via `RegisterNatives`, connecting `dev.rune.RuneView` to `AndroidSurface` and the in-activity `PageStack` when `App::try_run` runs.
+  - `stack.rs`, `page.rs` (`page/`): in-activity full-screen page stack supporting `open_window`, `App::window`, `WindowHandle` routing, Escape-first Back navigation, `on_close_request`, and `on_close`.
+  - `input.rs`, `ime_window.rs`, `editor.rs`: `InputConnection` key/IME translation, UTF-16 paragraph-window cache, and `EditorInfo` (`inputType` / `imeOptions`) mapping.
+  - `selection.rs`, `selection_jni.rs`: pure state machine and JNI bridge for native selection handles, floating `ActionMode` toolbar, `Magnifier`, and 4-second caret-handle timeout.
+  - `a11y.rs` (with `crates/rune/src/a11y/android/`): TalkBack `AccessibilityNodeProvider` and touch-exploration hover via `accesskit_android`.
+  - `haptics.rs`: haptic feedback dispatch via `View.performHapticFeedback` and `HapticFeedbackConstants`.
+  - `links.rs`: incoming `Intent.ACTION_VIEW` URL validation and strict UTF-16 JNI decoding into `App::on_open_url`.
   - `logcat.rs`: forwards `stdout`, `stderr`, and Rust panics to Android logcat under tag `Rune`.
 - **Embedded surface (`rune::embed::LayerHost`)**:
   - Accepts an `ANativeWindow *` via `LayerHost::from_native_window`.
   - Supports `LayerHost::detach_surface` and `LayerHost::attach_native_window` so the `Runtime<S>`, app state, and GPU device survive across Home/return surface destruction.
   - Uses `wgpu::Limits::downlevel_defaults()` automatically on adapters with 16 KiB uniform buffer limits (Android GLES) while supporting Vulkan and GLES.
 - **Kotlin host (`crates/rune/android/src/main/java/dev/rune/`)**:
-  - `RuneActivity`: full-screen edge-to-edge `Activity` requesting `Window.FEATURE_NO_TITLE` and `SOFT_INPUT_ADJUST_NOTHING`, reading the shared library name from manifest meta-data `dev.rune.lib_name`, moving task-root activities to the back on unhandled Back so state survives launcher re-entry, and launching Storage Access Framework document pickers for `RuneView`.
-  - `RuneView`: `SurfaceView` + `Choreographer.FrameCallback` forwarding surface lifecycle, display density, system bars/display cutout, soft keyboard inset, dark mode, Back presses, `Intent.ACTION_VIEW` link launches, and Storage Access Framework document picks (`onDocumentPick`, `onDocumentPickActivityResult`, `deliverDocumentPick`, `openDocumentFd`).
+  - `RuneActivity`: full-screen edge-to-edge `Activity` requesting `Window.FEATURE_NO_TITLE` and `SOFT_INPUT_ADJUST_NOTHING`, reading the shared library name from manifest meta-data `dev.rune.lib_name`, retaining the live Rust runtime across configuration-change recreations (`onRetainNonConfigurationInstance` / `isChangingConfigurations`) while releasing all destroyed `Activity`/`RuneView` references cleanly, forwarding `Intent.ACTION_VIEW` deep links from `onCreate` (when `savedInstanceState == null`) and `onNewIntent` (skipping `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY`) into `App::on_open_url`, moving task-root activities to the back on unhandled Back so state survives launcher re-entry, and launching Storage Access Framework document pickers for `RuneView`.
+  - `RuneView`: `SurfaceView` + `Choreographer.FrameCallback` forwarding surface lifecycle, configuration-change detach/reattach (`detachForConfigChange` and the `retainedHostToken` constructor parameter), display density, system bars/display cutout, soft keyboard inset, dark mode, Back presses, TalkBack `AccessibilityNodeProvider` / hover delegation, haptic feedback, outgoing `Intent.ACTION_VIEW` link launches (`openUrl`), incoming deep-link dispatch (`handleViewIntent`, `handleOpenUrl`), and Storage Access Framework document picks (`onDocumentPick`, `onDocumentPickActivityResult`, `deliverDocumentPick`, `openDocumentFd`).
+  - `RuneInputConnection`: direct `InputConnection` implementation bridging Android soft keyboards (composing spans, `replaceText`, surrounding text queries) to `RuneView`.
+  - `RuneSelectionOverlay`: native theme selection-handle `PopupWindow`s (48dp touch targets), floating `ActionMode` toolbar, and `Magnifier` (API 28+).
   - `RuneClipboard` / `RuneClipboardProvider`: wraps Android's `ClipboardManager` for plain text, HTML, sensitive secrets (`ClipDescription.EXTRA_IS_SENSITIVE`), change revisions (`OnPrimaryClipChangedListener`), image paste via `ContentResolver`, and image copy via an unexported `ContentProvider`.
+  - `RuneCredentials`: backs `rune::credentials::Credentials::system()` with a non-exportable `AndroidKeyStore` AES-256-GCM key (fresh random 96-bit IV per write, canonical `(service, account)` GCM AAD) and `MODE_PRIVATE` `SharedPreferences` (`dev.rune.credentials.v1`). Apps enabling Android Auto Backup should exclude `dev.rune.credentials.v1.xml` because Keystore keys do not transfer across devices; unrecoverable or tampered blobs surface cleanly as `CredentialError::Failed`.
 - **Document picker (`Tx::pick_file`, `Tx::pick_files`, `Tx::pick_save_file`)**:
   - Handle-based dialogs launch `ACTION_OPEN_DOCUMENT` (single or multi-select with filter extensions mapped to MIME types) or `ACTION_CREATE_DOCUMENT` (with the suggested file name).
   - Picked `content://` URIs are wrapped in `FileHandle::from_provider` backed by `ContentResolver.openFileDescriptor(..).detachFd()`, streaming directly through `std::fs::File` without copying into app cache.
   - Path-based dialogs (`open_file`, `open_files`, `save_file`, `open_folder`) are refused with a `FileDialogError`. Embedding hosts with their own `Activity` set `RuneView.onDocumentPick` and hand the result back via `onDocumentPickActivityResult` or `deliverDocumentPick`.
+- **User-presence / biometric prompt (`Tx::request_user_presence`)**:
+  - AndroidX-free host helper (`RuneUserPresence`) wired automatically by `RuneActivity`:
+    - **API 30+**: `BiometricPrompt` with `setAllowedAuthenticators(BIOMETRIC_STRONG | DEVICE_CREDENTIAL)` when `allow_device_credential` is `true` (omitting `setNegativeButton`, which Android rejects alongside device credentials), or `BIOMETRIC_STRONG` plus `setNegativeButton` otherwise.
+    - **API 29**: `BiometricPrompt` with `setDeviceCredentialAllowed(true)` (omitting `setNegativeButton`) when allowed, or biometric plus `setNegativeButton` otherwise.
+    - **API 28**: `BiometricPrompt` (with `setNegativeButton`) for biometric-only requests, and `KeyguardManager.createConfirmDeviceCredentialIntent` via `onActivityResult` when `allow_device_credential` is `true`.
+    - **API 26–27**: `KeyguardManager.createConfirmDeviceCredentialIntent` when `allow_device_credential` is `true`; biometric-only requests return `UserPresenceError::Unavailable` instead of silently downgrading.
+  - Active `BiometricPrompt` requests cancel on `onPause()` and `onDestroy()` (pending API 26–28 `KeyguardManager` activity results survive the pause caused by launching the system credential screen and cancel on `onDestroy()`). Results are request-id fenced on both sides.
+  - Embedding hosts with their own `Activity` set `RuneView.onUserPresence` and deliver answers via `deliverUserPresenceSuccess`, `deliverUserPresenceCancelled`, `deliverUserPresenceUnavailable`, `deliverUserPresenceNotEnrolled`, `deliverUserPresenceLockedOut`, `deliverUserPresenceFailed`, or `onUserPresenceActivityResult`.
 - **Insets and Back**:
   - Hardware system bars and display cutouts map to `Cx::safe_area()` (`[top, right, bottom, left]` in dp).
   - Soft keyboard overlap maps separately to `Cx::keyboard_inset()` (dp from bottom) so `El::on_edge_drag` bands stay bound to hardware chrome while views can pad by `cx.safe_area()[2].max(cx.keyboard_inset())` and focused text fields auto-scroll above the keyboard.
+  - Foldable display features (`WindowLayoutInfo` / `FoldingFeature`) map to `Cx::display_features()` in logical dp via an AndroidX-free reflection helper (`RuneDisplayFeatures`, started/stopped by `RuneActivity` in `onStart`/`onStop`, supporting Vendor API 1 and 2+). Declare `<uses-library android:name="androidx.window.extensions" android:required="false" />` inside `<application>` in `AndroidManifest.xml` so foldable devices expose window extensions while non-foldables stay unaffected (empty list). Embedded hosts can also call `RuneView.onDisplayFeaturesChanged(packed, density)`. On desktop, preview layouts without hardware via `RUNE_DISPLAY_FEATURES="fold,vertical,half-opened,400,0,0,800"` or `Runtime::set_display_features`.
   - System Back always routes `Key::Escape` through a synchronous zero-dt frame and asks the runtime whether the key was consumed (`take_key_consumed`). Consumed (closing a modal/panel, blurring a focused text field, cancelling a drag, or an app `on_key` returning `true`) keeps the Activity open and schedules a redraw; unconsumed (including when a non-text control such as a button keeps focus) delegates to Android to leave the Activity.
 
 ## Prerequisites
@@ -73,6 +91,65 @@ rune::android_main!(start);
 
 Include `crates/rune/android/src/main/java` in your Android project and declare `dev.rune.RuneActivity` with `android:theme="@android:style/Theme.DeviceDefault.NoActionBar"` (avoiding a title bar on the starting window; `RuneActivity` also requests `Window.FEATURE_NO_TITLE`), `<meta-data android:name="dev.rune.lib_name" android:value="your_crate" />`, and `android:windowSoftInputMode="adjustNothing"`.
 
+`RuneActivity` automatically retains the live Rust runtime across Activity configuration-change recreations (rotation, locale, `fontScale`, dark mode, or multi-window resize) without re-running `AppSpec::init`, preserving open pages, scroll offsets, focus, and text input while releasing the destroyed `Activity` and `RuneView`, and syncs Android 13+ per-app `LocaleManager.getApplicationLocales()` merged ahead of `Configuration.locales` into `rune::system_languages()`, `rune_i18n::system_languages()`, and `Cx::locale()`. Adding `android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden|navigation|density|fontScale|locale|layoutDirection"` to your `<activity>` declaration is still recommended as an optimization to avoid Activity recreation overhead on common changes.
+
+### Incoming links (`App::on_open_url` and `intent-filter`)
+
+Register `App::on_open_url` in Rust and add an `ACTION_VIEW` `<intent-filter>` to `dev.rune.RuneActivity` in `AndroidManifest.xml` (with `android:exported="true"` and `android:launchMode="singleTask"` or `"singleTop"` so links delivered while the app is running route to `onNewIntent` instead of spawning a duplicate activity):
+
+```xml
+<activity
+    android:name="dev.rune.RuneActivity"
+    android:exported="true"
+    android:launchMode="singleTask"
+    android:windowSoftInputMode="adjustNothing">
+    <meta-data
+        android:name="dev.rune.lib_name"
+        android:value="your_crate" />
+    <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+    </intent-filter>
+    <intent-filter>
+        <action android:name="android.intent.action.VIEW" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <category android:name="android.intent.category.BROWSABLE" />
+        <data android:scheme="myapp" />
+    </intent-filter>
+</activity>
+```
+
+- **Cold launch & rotation**: `RuneActivity.onCreate` forwards the launch intent only when `savedInstanceState == null` and delivers it before the first frame, so rotating or recreating the activity does not replay the link.
+- **Recents**: intents carrying `Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY` are ignored so reopening the app from Recents does not replay a stale deep link.
+- **Warm launch**: `RuneActivity.onNewIntent` calls `setIntent(intent)`, delivers the URI immediately (including repeated opens of the same URL), and wakes the next frame.
+- **App Links**: for verified `https://` links, add `android:autoVerify="true"` on `<intent-filter>` with `<data android:scheme="https" android:host="example.com" />`.
+- **Embedded hosts**: activities that host `RuneView` directly can call `runeView.handleViewIntent(intent)` (in `onCreate` when `savedInstanceState == null` and in `onNewIntent`) or `runeView.handleOpenUrl(url)`.
+- **Testing**: `adb shell am start -a android.intent.action.VIEW -d "myapp://callback?code=1"`.
+
+### Incoming shared content (`App::on_share` and `intent-filter`)
+
+Register `App::on_share` in Rust and add `ACTION_SEND` and/or `ACTION_SEND_MULTIPLE` `<intent-filter>` blocks to `dev.rune.RuneActivity` in `AndroidManifest.xml` (with `android:exported="true"` and `android:launchMode="singleTask"` or `"singleTop"` so shares delivered while the app is running route to `onNewIntent`):
+
+```xml
+<intent-filter>
+    <action android:name="android.intent.action.SEND" />
+    <category android:name="android.intent.category.DEFAULT" />
+    <data android:mimeType="text/plain" />
+</intent-filter>
+<intent-filter>
+    <action android:name="android.intent.action.SEND" />
+    <action android:name="android.intent.action.SEND_MULTIPLE" />
+    <category android:name="android.intent.category.DEFAULT" />
+    <data android:mimeType="image/*" />
+</intent-filter>
+```
+
+- **Payload**: `App::on_share` receives a `SharedContent` with `text` (`EXTRA_TEXT`), `subject` (`EXTRA_SUBJECT`), `html` (`EXTRA_HTML_TEXT`), `mime` (`Intent.type`), and `files: Vec<FileHandle>` (`EXTRA_STREAM` and `ClipData` `content://` URIs, deduplicated in order).
+- **Files**: each shared stream arrives as a read-only `FileHandle` backed by `ContentResolver.openFileDescriptor(uri, "r")` (with `.name()`, `.mime()`, and `.size()` populated from `ContentResolver` / `OpenableColumns`, and `.writer()` returning `io::ErrorKind::Unsupported`). Read files asynchronously (`FileHandle::read` / `read_range`) or on a worker thread rather than blocking the UI thread.
+- **Cold launch, rotation, Recents, and warm launch**: follows the exact same rules as `App::on_open_url` (`savedInstanceState == null` in `onCreate`, skipping `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY`, delivering live shares via `onNewIntent`).
+- **Embedded hosts**: activities hosting `RuneView` directly can call `runeView.handleShareIntent(intent)` in `onCreate` (when `savedInstanceState == null`) and in `onNewIntent`.
+- **Testing**: `adb shell am start -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT hi <pkg>/dev.rune.RuneActivity`.
+
 ### Clipboard image copy (`RuneClipboardProvider`)
 
 Plain text, HTML, sensitive secret copy, and image paste work out of the box. To also allow `Tx::copy_image` and rich image copies on Android, declare `dev.rune.RuneClipboardProvider` inside `<application>` in your `AndroidManifest.xml` (unexported, with temporary URI grants enabled so only the pasting app can read the image):
@@ -86,3 +163,152 @@ Plain text, HTML, sensitive secret copy, and image paste work out of the box. To
 ```
 
 When packaging directly with `aapt2` without Gradle, substitute your manifest `package` name for `${applicationId}` (for example `dev.rune.hello.rune.clipboard`). Apps that omit the `<provider>` entry receive `CopyImageError::Failed` on image copy without crashing or modifying the existing clipboard.
+
+### Biometric authentication (`USE_BIOMETRIC`)
+
+Apps that call `Tx::request_user_presence` should declare the normal `USE_BIOMETRIC` permission in `AndroidManifest.xml` (required by `BiometricPrompt` on API 28+):
+
+```xml
+<uses-permission android:name="android.permission.USE_BIOMETRIC" />
+```
+
+Without this permission, `BiometricPrompt` throws a `SecurityException` which Rune reports as `UserPresenceError::Failed`. On desktop, iOS, and web, `Tx::request_user_presence` returns `UserPresenceError::Unavailable` in v1.
+
+### Network reachability (`ACCESS_NETWORK_STATE`)
+
+Apps that read `Cx::network_status()` or subscribe to `App::on_network_change` should declare the normal `ACCESS_NETWORK_STATE` permission in `AndroidManifest.xml`:
+
+```xml
+<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+```
+
+Without this permission, `ConnectivityManager` queries fail with `SecurityException` and `RuneView` leaves `Cx::network_status()` at `NetworkStatus::UNKNOWN`.
+
+### Performance & high refresh (120 Hz)
+
+- **Display pacing, present offload & refresh vote**: `RuneView` paces frames strictly on demand through `Choreographer.FrameCallback` and forwards `frameTimeNanos` lag to anchor Rune's `FrameClock` to the vsync edge. On Vulkan surfaces with plain frames, `AndroidSurface` hands `encoder.finish()`, `queue.submit()`, and `queue.present()` off to a dedicated `PresentWorker` thread (elevated best-effort toward `THREAD_PRIORITY_URGENT_DISPLAY` / `THREAD_PRIORITY_DISPLAY` without downgrading higher inherited priority, draining before the next acquire, resize, reconfigure, or surface detach) so the Android UI thread returns to Choreographer and touch dispatch immediately instead of stalling behind `vkQueuePresentKHR`. On Android 11+ (API 30+), `RuneView` votes the active display's highest supported refresh rate at the current physical resolution via `Surface.setFrameRate` (`FRAME_RATE_COMPATIBILITY_DEFAULT`, plus `CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS` on API 31+) when above 60 Hz, and clears the vote on `onPause` / `surfaceDestroyed` so LTPO panels step down cleanly when backgrounded or idle. `AndroidSurface` configures `PresentMode::Mailbox` when advertised by the Vulkan swapchain (falling back to `AutoVsync`, never `Immediate`). On Android 13+ (API 33+), the host also opens an ADPF `APerformanceHintSession` dynamically via `libandroid.so` covering both the UI thread and `PresentWorker` (updating its thread list via `setThreads` on API 34+, reporting combined per-frame CPU/present durations against the active refresh budget, and emitting `notifyWorkloadReset(cpu=true, gpu=true)` on API 36+ when a gesture or frame wakes after `>= 500 ms` idle) while hardware Vulkan splits tile and overlay-chip spans onto outline-free `PinnedRect` / `PinnedGlyphAtlas` / `PinnedImageFast` pipelines.
+- **Image grids**: Decoded premultiplied `ImageCache` images and alpha-tinted masks sample through a single hardware bilinear `textureSampleLevel` tap clamped to each atlas slot's own texel centres (`[lo + 0.5, hi + 0.5]`)—requiring no atlas gutter and running at single-tap cost even on fractional device-pixel rects and scaled thumbnails—and `srgb_encode` runs once per filtered pixel (skipped for tinted masks) instead of once per tap on `Rgba8Unorm` swapchains. Exact 1:1 device-pixel-aligned instances (including straight-alpha `Pixels`) also continue to promote to single-tap `IMAGE_FLAG_NEAREST` on GPU upload. For large photos in scrolling grids, decode thumbnails near the rendered pixel width via `ImageCache::file_scaled`.
+- **Overdraw & rounded corners**: Avoid opaque root or card background fills behind full-bleed opaque images during full-screen scrolls, and put `El::radius` directly on the image element instead of wrapping each tile in `clip_rounded`.
+
+### Capture exclusion (`FLAG_SECURE`)
+
+Pass `App::exclude_from_capture(true)` or `WindowSpec::exclude_from_capture(true)`, or toggle at runtime with `WindowHandle::set_exclude_from_capture(bool)`, to hide app content from screenshots, screen recordings, casting, and the Recents thumbnail:
+
+- Applied inside `RuneView` before the first frame (and re-applied on `onAttachedToWindow`) via both `Window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)` / `Window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)` on the hosting `Activity` window and `SurfaceView.setSecure(bool)` on `RuneView`.
+- Toggling at runtime updates the live `Activity` window and refreshes the `SurfaceView` compositor layer without recreating the `Activity` or dropping Rust app state.
+- For stacked in-activity pages (`open_window` / `App::window`), `FLAG_SECURE` stays active while any visible page requests capture exclusion and clears once none do.
+
+### Translucent surfaces
+
+Pass `WindowOptions::default().transparent(true)` via `App::window_options` or `WindowSpec::options` (and leave the root element without an opaque fill) to composite per-pixel alpha over what sits behind the `RuneView`:
+
+- `RuneView` automatically switches its `SurfaceHolder` format to `PixelFormat.TRANSLUCENT` (`setSurfaceTranslucent(true)`).
+- Rune clears the surface to transparent black (`[0, 0, 0, 0]`) and configures a translucent swapchain composite alpha mode (`PreMultiplied`, `PostMultiplied` with straight-alpha conversion, or `Inherit` on Vulkan; premultiplied EGL buffer compositing on GLES).
+- The hosting Android `Window` must also allow translucency for content behind it to show through: for an overlay window (such as `TYPE_ACCESSIBILITY_OVERLAY`) set `WindowManager.LayoutParams.format = PixelFormat.TRANSLUCENT` and a transparent window background; for an `Activity`, use a translucent theme (`android:windowIsTranslucent="true"`, `android:windowBackground="@android:color/transparent"`). When compositing `RuneView` over sibling Android `View`s inside the same window, call `setZOrderOnTop(true)` (or `setZOrderMediaOverlay(true)` over another `SurfaceView`) on `RuneView`.
+- `View.alpha` multiplies the whole surface layer uniformly and does not enable per-pixel surface transparency; leave `View.alpha` at `1.0` and use `WindowOptions::transparent` instead.
+
+### Android TV (D-pad / remote navigation & Leanback)
+
+Rune forwards hardware D-pad and TV remote keys from `RuneView` into its focus system so the same binary can run on phones, tablets, Android TV, and Fire TV:
+
+- **Key mapping**:
+  - `KEYCODE_DPAD_UP` / `DOWN` / `LEFT` / `RIGHT` -> `Key::Up` / `Down` / `Left` / `Right`.
+  - `KEYCODE_DPAD_CENTER` (Select/OK), `KEYCODE_ENTER`, `KEYCODE_NUMPAD_ENTER` -> `Key::Enter`.
+  - System **Back** -> `Key::Escape` (unconsumed Back exits/moves task to back via `RuneActivity`).
+  - `KEYCODE_MENU` -> `Key::ContextMenu`.
+  - `KEYCODE_MEDIA_*` (Play/Pause, Play, Pause, Stop, Next, Previous, Rewind, Fast-Forward) -> `Key::Media(...)` when opted in via `App::media_keys(true)`.
+- **2D spatial focus & cold launch**:
+  - Add `.directional_focus()` on your root or grid/shelf container (`El::directional_focus`) and mark cards/buttons `.focusable(true)`.
+  - Unhandled arrow keys move focus geometrically to the nearest reachable descendant (weighted by primary-axis distance and orthogonal alignment), auto-scroll off-screen vertical and horizontal (`scroll_x`) targets into view, skip disabled/hidden/inert elements, and stay contained inside active modals. Focused `TextEdit` inputs, sliders, and `El::focus_group` controls keep their own arrow handling.
+  - On cold launch (when nothing has focus), pressing any unmodified D-pad arrow enters the reachable `directional_focus` scope automatically — focusing an `El::autofocus()` descendant if present, else the first focusable descendant on `Down`/`Right` or the last on `Up`/`Left`. `RuneActivity` calls `runeView.requestFocus()` on startup so D-pad events arrive without a prior tap.
+  - Enable `cx.press_on_return()` (or per-control `El::press_on_return()`) so `KEYCODE_DPAD_CENTER` / `Key::Enter` invokes `on_press` on the focused control.
+- **Visible focus styling (distinct from hover)**:
+  - Use `Cx::focus_ring`, `El::focus_ring` / `focus_ring_radius`, `El::focus_fill`, and `El::focus_border` for keyboard/remote-only (`:focus-visible`) styling, or `El::on_focus_change` + `Tx::focus_visible()` for custom card elevation/scale animations.
+  - On Android TV (`UI_MODE_TYPE_TELEVISION`) and non-touch devices (`TOUCHSCREEN_NOTOUCH` without `FEATURE_TOUCHSCREEN`), `RuneView` automatically reports `Cx::touch_controls() == false` so responsive views can adapt target sizes and chrome (while still flipping to `true` dynamically if a touch event ever arrives).
+- **Leanback manifest & banner**:
+  - Supply a 320x180 px `xhdpi` landscape banner (`res/drawable-xhdpi/tv_banner.png`), mark touchscreen optional, declare `android.software.leanback` (`required="false"` for a shared phone + TV APK, or `"true"` for TV-only), and add `LEANBACK_LAUNCHER` to `dev.rune.RuneActivity`:
+
+```xml
+<uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+<uses-feature android:name="android.software.leanback" android:required="false" />
+
+<application
+    android:banner="@drawable/tv_banner"
+    android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+    <activity
+        android:name="dev.rune.RuneActivity"
+        android:exported="true"
+        android:windowSoftInputMode="adjustNothing">
+        <meta-data android:name="dev.rune.lib_name" android:value="your_crate" />
+        <intent-filter>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+            <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+        </intent-filter>
+    </activity>
+</application>
+```
+
+### Live inspection and automation (`--inspect-socket` over `adb forward` / `iproxy`)
+
+Rune exposes the desktop `--inspect-socket` (`rune-inspect` v2 JSON-RPC) command vocabulary (`hello`, `windows`, `tree`, `tree.diff`, `find`, `action`, `input`, `snap`, `capture.save`, `wait`, `clock`, `window.appearance`) on Android and iOS so the same test scripts drive desktop and real devices without OS input-injection permissions.
+
+#### Security and opt-in rules
+
+- **Never enabled by default:** Neither Android nor iOS opens a listener unless explicitly opted in.
+- **Debug / tooling builds only:** Binding is refused in release builds unless compiled with `--features rune/tooling` (or `rune/hot`). On Android, `RuneActivity` and `RuneView` additionally require `ApplicationInfo.FLAG_DEBUGGABLE` before forwarding the Intent extra.
+- **Strict loopback only:** Listeners bind exclusively to `localabstract:<name>` (Android abstract Unix socket), `127.0.0.1:<port>`, or `[::1]:<port>`. Wildcard (`0.0.0.0`, `::`), LAN/WAN IPs, and hostnames are rejected.
+- **Bounded framing and deterministic teardown:** Uses the same 1 MiB per-line request cap, client/in-flight budgets, and deterministic listener shutdown on detach/destroy as desktop.
+
+#### Android workflow (`adb forward`)
+
+1. Enable opt-in inspection in one of three ways (precedence order: `App::inspect_socket` > Intent extra > `RUNE_INSPECT_SOCKET`):
+   - **Intent extra (no code change, debuggable APK only):**
+     ```bash
+     adb shell am start -n your.package/dev.rune.RuneActivity \
+       --es dev.rune.INSPECT_SOCKET localabstract:rune-inspect
+     ```
+     (Or pass `127.0.0.1:9222` if you prefer loopback TCP.)
+   - **Rust builder API:**
+     ```rust
+     App::new(spec)
+         .inspect_socket("localabstract:rune-inspect")
+         .run();
+     ```
+2. Forward a local host TCP port over USB with `adb forward`:
+   ```bash
+   # Abstract Unix socket (recommended on Android — no network permission needed)
+   adb forward tcp:9222 localabstract:rune-inspect
+
+   # Or loopback TCP if you bound 127.0.0.1:9222 on device
+   adb forward tcp:9222 tcp:9222
+   ```
+3. Drive the running phone with the standard `rune inspect` CLI (or any newline-delimited JSON-RPC 2.0 client):
+   ```bash
+   rune inspect --socket tcp://127.0.0.1:9222 hello
+   rune inspect --socket tcp://127.0.0.1:9222 tree
+   rune inspect --socket tcp://127.0.0.1:9222 input --file scenario.json
+   rune inspect --socket tcp://127.0.0.1:9222 wait --text "Done" --idle
+   rune inspect --socket tcp://127.0.0.1:9222 snap /data/user/0/your.package/cache/screen.png
+   ```
+4. Remove the port forward when finished:
+   ```bash
+   adb forward --remove tcp:9222
+   ```
+
+#### iOS workflow (`iproxy` / Simulator)
+
+iOS shares the same `rune-inspect` v2 protocol and `App::inspect_socket("127.0.0.1:9222")` (or `RUNE_INSPECT_SOCKET=127.0.0.1:9222` launch environment variable in debug/tooling builds):
+
+- **iOS Simulator (shares macOS host loopback):**
+  ```bash
+  SIMCTL_CHILD_RUNE_INSPECT_SOCKET=127.0.0.1:9222 xcrun simctl launch booted your.bundle.id
+  rune inspect --socket tcp://127.0.0.1:9222 tree
+  ```
+- **Physical iOS device over USB (`iproxy` from `libusbmuxd`):**
+  ```bash
+  # Launch with RUNE_INSPECT_SOCKET=127.0.0.1:9222 (or App::inspect_socket("127.0.0.1:9222"))
+  iproxy 9222 9222
+  rune inspect --socket tcp://127.0.0.1:9222 hello
+  rune inspect --socket tcp://127.0.0.1:9222 input --file scenario.json
+  ```

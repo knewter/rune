@@ -3,12 +3,14 @@
 
 #![allow(unsafe_code)]
 
+use super::reader::VirtualReader;
+use super::stream::{self, StreamAsset, StreamHandle};
 use super::{Decoded, Native};
 use crate::native_surface::{ByteFrame, ColorInfo, Format, Orient};
 #[cfg(feature = "ogg-audio")]
 use crate::video::foreign;
 use crate::video::thumbnails::{DecodedFrame, ThumbnailPrecision};
-use crate::video::{DEFAULT_FRAME, Kind, MediaSource, Meta};
+use crate::video::{DEFAULT_FRAME, Kind, MediaSource, Meta, VirtualFrameRequest, VirtualPicture};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
 use objc2_av_foundation::{
@@ -16,37 +18,85 @@ use objc2_av_foundation::{
     AVURLAssetReferenceRestrictionsKey, AVURLAssetShouldSupportAliasDataReferencesKey,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB};
+use objc2_core_graphics::{
+    CGBitmapContextCreate, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
+    kCGColorSpaceDisplayP3, kCGColorSpaceSRGB,
+};
 use objc2_core_media::{CMTime, CMTimeFlags, kCMTimePositiveInfinity};
 use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
+use rune_image::ColorGamut;
+use std::borrow::Cow;
 
-/// The source's lowercase extension, if any.
-pub(in crate::video) fn extension(source: &MediaSource) -> Option<String> {
-    let name = match source {
-        MediaSource::File(path) => path.file_name()?.to_string_lossy().into_owned(),
+/// The source's raw extension without allocating on UTF-8 paths, URLs, or streams.
+fn raw_extension(source: &MediaSource) -> Option<Cow<'_, str>> {
+    let name: Cow<'_, str> = match source {
+        MediaSource::File(path) => path.file_name()?.to_string_lossy(),
+        MediaSource::Stream(stream) => {
+            let ext = stream.ext();
+            return (!ext.is_empty()).then_some(Cow::Borrowed(ext));
+        }
         MediaSource::Url(url) => {
             let path = url.split(['?', '#']).next().unwrap_or_default();
             // The last segment of the path, never the host.
-            let path = path.split_once("://").map_or(path, |(_, rest)| rest.split_once('/').map_or("", |(_, path)| path));
-            path.rsplit('/').next().unwrap_or_default().to_string()
+            let path = path
+                .split_once("://")
+                .map_or(path, |(_, rest)| rest.split_once('/').map_or("", |(_, path)| path));
+            Cow::Borrowed(path.rsplit('/').next().unwrap_or_default())
         }
     };
-    Some(name.rsplit_once('.')?.1.to_ascii_lowercase()).filter(|ext| !ext.is_empty())
+    match name {
+        Cow::Borrowed(s) => {
+            let ext = s.rsplit_once('.')?.1;
+            (!ext.is_empty()).then_some(Cow::Borrowed(ext))
+        }
+        Cow::Owned(s) => {
+            let ext = s.rsplit_once('.')?.1;
+            (!ext.is_empty()).then(|| Cow::Owned(ext.to_owned()))
+        }
+    }
+}
+
+/// The source's lowercase extension, if any.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::video) fn extension(source: &MediaSource) -> Option<String> {
+    raw_extension(source).map(|ext| ext.to_ascii_lowercase())
+}
+
+fn is_foreign_audio_ext(ext: &str) -> bool {
+    const EXTS: &[&str] = &["ogg", "oga", "opus", "webm", "mka", "mkv"];
+    EXTS.iter().any(|&e| ext.eq_ignore_ascii_case(e))
+}
+
+fn is_unsupported_ext(ext: &str) -> bool {
+    const EXTS: &[&str] = &["ogg", "oga", "ogv", "opus", "spx", "webm", "mkv", "mka"];
+    EXTS.iter().any(|&e| ext.eq_ignore_ascii_case(e))
+}
+
+fn foreign_audio_ext(ext: &str, kind: Kind) -> bool {
+    cfg!(feature = "ogg-audio") && kind == Kind::Audio && is_foreign_audio_ext(ext)
 }
 
 /// Audio in a container AVFoundation can't read, which `ogg-audio` decodes instead.
+#[cfg(feature = "ogg-audio")]
 fn foreign_audio(source: &MediaSource, kind: Kind) -> bool {
-    cfg!(feature = "ogg-audio")
-        && kind == Kind::Audio
-        && extension(source).is_some_and(|ext| matches!(ext.as_str(), "ogg" | "oga" | "opus" | "webm" | "mka" | "mkv"))
+    kind == Kind::Audio && raw_extension(source).is_some_and(|ext| is_foreign_audio_ext(&ext))
 }
 
 /// AVFoundation has no Ogg, WebM or Matroska demuxer; fail at once rather than wait on a load
 /// that can only fail.
 pub(super) fn unsupported_format(source: &MediaSource, kind: Kind) -> Option<String> {
-    let ext = extension(source)?;
-    (!foreign_audio(source, kind) && matches!(ext.as_str(), "ogg" | "oga" | "ogv" | "opus" | "spx" | "webm" | "mkv" | "mka"))
-        .then(|| format!(".{ext} isn't supported on macOS (AVFoundation can't read it); use mp3, m4a, wav, mp4 or mov"))
+    let ext = raw_extension(source)?;
+    (!foreign_audio_ext(&ext, kind) && is_unsupported_ext(&ext)).then(|| {
+        const TAIL: &str =
+            " isn't supported on macOS (AVFoundation can't read it); use mp3, m4a, wav, mp4 or mov";
+        // One allocation: lowercase the extension in place instead of a separate `String`.
+        let mut msg = String::with_capacity(1 + ext.len() + TAIL.len());
+        msg.push('.');
+        msg.push_str(&ext);
+        msg.make_ascii_lowercase();
+        msg.push_str(TAIL);
+        msg
+    })
 }
 
 fn url(source: &MediaSource) -> Result<Retained<NSURL>, String> {
@@ -61,6 +111,9 @@ fn url(source: &MediaSource) -> Result<Retained<NSURL>, String> {
             }
             let path = std::path::absolute(path).unwrap_or_else(|_| path.clone());
             Ok(NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy())))
+        }
+        MediaSource::Stream(stream) => {
+            Err(format!("in-memory {} media is opened by its stream loader", stream.ext()))
         }
         MediaSource::Url(url) => {
             let parsed = NSURL::URLWithString(&NSString::from_str(url)).ok_or_else(|| format!("invalid URL: {url}"))?;
@@ -99,14 +152,17 @@ fn local_asset(url: &NSURL) -> Retained<AVURLAsset> {
     unsafe { AVURLAsset::URLAssetWithURL_options(url, Some(&options)) }
 }
 
-fn asset(source: &MediaSource, headers: &[(String, String)]) -> Result<Retained<AVURLAsset>, String> {
+pub(super) fn asset(source: &MediaSource, headers: &[(String, String)]) -> Result<StreamAsset, String> {
+    if let MediaSource::Stream(stream) = source {
+        return stream::open(stream);
+    }
     let url = url(source)?;
     if matches!(source, MediaSource::File(_)) || url.isFileURL() {
-        return Ok(local_asset(&url));
+        return Ok(StreamAsset::plain(local_asset(&url)));
     }
     if headers.is_empty() {
         // SAFETY: `url` is a live `NSURL` and `URLAssetWithURL_options` accepts `None` for options.
-        return Ok(unsafe { AVURLAsset::URLAssetWithURL_options(&url, None) });
+        return Ok(StreamAsset::plain(unsafe { AVURLAsset::URLAssetWithURL_options(&url, None) }));
     }
     let names: Vec<_> = headers.iter().map(|(name, _)| NSString::from_str(name)).collect();
     let values: Vec<_> = headers.iter().map(|(_, value)| NSString::from_str(value)).collect();
@@ -116,14 +172,14 @@ fn asset(source: &MediaSource, headers: &[(String, String)]) -> Result<Retained<
     let fields: &AnyObject = &fields;
     let options = NSDictionary::<NSString, AnyObject>::from_slices(&[&*key], &[fields]);
     // SAFETY: `url` is a live `NSURL` and `options` is a live `NSDictionary` of HTTP header fields.
-    Ok(unsafe { AVURLAsset::URLAssetWithURL_options(&url, Some(&options)) })
+    Ok(StreamAsset::plain(unsafe { AVURLAsset::URLAssetWithURL_options(&url, Some(&options)) }))
 }
 
 /// Opens a clip and reads its facts, blocking. Audio AVFoundation can't read plays from a WAV
 /// decoded from it: up front for a foreign extension, or when its own asset has no audio track
 /// and its bytes are Ogg or WebM.
-pub(super) fn open(source: &MediaSource, headers: &[(String, String)], kind: Kind, decoded: &Decoded) -> Result<(Retained<AVURLAsset>, Meta), String> {
-    let opened = |asset: Retained<AVURLAsset>| meta(&asset, kind).map(|meta| (asset, meta));
+pub(super) fn open(source: &MediaSource, headers: &[(String, String)], kind: Kind, decoded: &Decoded) -> Result<(StreamAsset, Meta), String> {
+    let opened = |asset: StreamAsset| meta(&asset, kind).map(|meta| (asset, meta));
     #[cfg(feature = "ogg-audio")]
     {
         let wav = |wav: &foreign::Wav| opened(asset(&MediaSource::File(wav.path().into()), &[])?);
@@ -147,19 +203,38 @@ pub(super) fn open(source: &MediaSource, headers: &[(String, String)], kind: Kin
     }
     #[cfg(not(feature = "ogg-audio"))]
     {
-        let () = decoded;
+        let Decoded = decoded;
         opened(asset(source, headers)?)
     }
 }
 
+/// Whether `player_asset` opens a local filesystem file (or a locally decoded temp WAV), where
+/// `AVPlayer` has no network stream to buffer.
+pub(super) fn is_local(source: &MediaSource, decoded: &Decoded) -> bool {
+    #[cfg(feature = "ogg-audio")]
+    if matches!(decoded.get(), Some(Ok(Some(_)))) {
+        return true;
+    }
+    #[cfg(not(feature = "ogg-audio"))]
+    let Decoded = decoded;
+    match source {
+        MediaSource::File(_) | MediaSource::Stream(_) => true,
+        // Byte prefix: never slices a `str` mid-character (`url[..5]` panics on a non-ASCII byte 5).
+        MediaSource::Url(url) => url
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"file:")),
+    }
+}
+
 /// The asset a player opens: the decoded WAV once there is one.
-pub(super) fn player_asset(source: &MediaSource, headers: &[(String, String)], decoded: &Decoded) -> Result<Retained<AVURLAsset>, String> {
+pub(super) fn player_asset(source: &MediaSource, headers: &[(String, String)], decoded: &Decoded) -> Result<StreamAsset, String> {
     #[cfg(feature = "ogg-audio")]
     if let Some(Ok(Some(wav))) = decoded.get() {
         return asset(&MediaSource::File(wav.path().into()), &[]);
     }
     #[cfg(not(feature = "ogg-audio"))]
-    let () = decoded;
+    let Decoded = decoded;
     asset(source, headers)
 }
 
@@ -183,8 +258,10 @@ fn decode_foreign(source: &MediaSource, headers: &[(String, String)], sniff: boo
 #[allow(deprecated)] // NSURLConnection's synchronous load is what a worker or headless run wants.
 fn fetch(source: &MediaSource, headers: &[(String, String)]) -> Result<Vec<u8>, String> {
     use objc2_foundation::{NSHTTPURLResponse, NSMutableURLRequest, NSURLConnection};
-    if let MediaSource::File(path) = source {
-        return std::fs::read(path).map_err(|e| format!("can't read {}: {e}", path.display()));
+    match source {
+        MediaSource::File(path) => return std::fs::read(path).map_err(|e| format!("can't read {}: {e}", path.display())),
+        MediaSource::Stream(stream) => return stream.read_to_end().map_err(|e| format!("can't read the media stream: {e}")),
+        MediaSource::Url(_) => {}
     }
     let request = NSMutableURLRequest::requestWithURL(&*url(source)?);
     for (name, value) in headers {
@@ -198,6 +275,11 @@ fn fetch(source: &MediaSource, headers: &[(String, String)]) -> Result<Vec<u8>, 
         return Err(format!("HTTP {status}"));
     }
     Ok(data.to_vec())
+}
+
+/// Whether `t` is valid and finite (neither invalid, indefinite, nor infinite; `CMTIME_IS_NUMERIC`).
+pub(super) fn is_numeric(t: CMTime) -> bool {
+    t.flags.contains(CMTimeFlags::Valid) && !t.flags.intersects(CMTimeFlags::ImpliedValueFlagsMask)
 }
 
 pub(super) fn seconds(t: CMTime) -> f64 {
@@ -223,7 +305,7 @@ pub(super) fn same_cm(a: CMTime, b: CMTime) -> bool {
 
 /// Blocks until the asset's tracks load (a network fetch for URLs).
 #[allow(deprecated)] // The synchronous loaders are what a worker or headless run wants.
-fn meta(asset: &AVURLAsset, kind: Kind) -> Result<Meta, String> {
+pub(super) fn meta(asset: &AVURLAsset, kind: Kind) -> Result<Meta, String> {
     let duration = || {
         // SAFETY: `asset` is a live `AVURLAsset` queried synchronously on a worker or headless thread.
         seconds(unsafe { asset.duration() })
@@ -266,6 +348,14 @@ fn track_frame_duration(track: &objc2_av_foundation::AVAssetTrack) -> Option<f64
     // SAFETY: `track` is a live `AVAssetTrack` retained from `tracksWithMediaType`.
     let nominal = f64::from(unsafe { track.nominalFrameRate() });
     (nominal.is_finite() && nominal > 0.0).then(|| 1.0 / nominal)
+}
+
+/// Container duration in seconds from the asset header, used as a fallback if
+/// `AVPlayerItem.duration` is still `kCMTimeIndefinite` on the first `ReadyToPlay` frame.
+#[allow(deprecated)] // As `meta`: fallback once the item is already ready to play.
+pub(super) fn asset_duration(asset: &AVAsset) -> f64 {
+    // SAFETY: `asset` is a live `AVAsset` accessed after its player item reached `ReadyToPlay`.
+    seconds(unsafe { asset.duration() })
 }
 
 /// Nominal seconds per video frame from the first video track (`minFrameDuration`, else
@@ -317,56 +407,83 @@ pub(super) fn generator(asset: &AVURLAsset, max: Option<f64>) -> Retained<AVAsse
     g
 }
 
-#[allow(deprecated)] // copyCGImageAtTime is the synchronous form.
 pub(super) fn image(generator: &AVAssetImageGenerator, at: f64) -> Result<(ByteFrame, f64), String> {
-    let mut actual = zero();
-    // SAFETY: `generator` is a live `AVAssetImageGenerator` and `&mut actual` is a valid writable `CMTime` out-pointer.
-    let image = unsafe { generator.copyCGImageAtTime_actualTime_error(cm(at), &mut actual) }
-        .map_err(|e| e.localizedDescription().to_string())?;
-    // SAFETY: `CMTimeGetSeconds` accepts any `CMTime` value and returns non-finite for invalid times.
-    let s = unsafe { actual.seconds() };
-    let pts = if s.is_finite() { s.max(0.0) } else { at.max(0.0) };
-    Ok((bgra(&image)?, pts))
+    let (cg, pts) = copy_cgimage(generator, at)?;
+    Ok((bgra(&cg)?, pts))
 }
 
-/// Draws a decoded image into sRGB BGRA bytes (opaque, so premultiplied equals straight).
-fn bgra(image: &CGImage) -> Result<ByteFrame, String> {
+/// Selects the destination colour gamut for `image`: Display P3 for wide-gamut RGB sources
+/// (Display P3, Rec.2020, etc.) and sRGB for sRGB, Rec.709, grayscale, or untagged images.
+fn image_gamut(image: &CGImage) -> ColorGamut {
+    if CGImage::color_space(Some(image)).is_some_and(|space| space.is_wide_gamut_rgb()) {
+        ColorGamut::DisplayP3
+    } else {
+        ColorGamut::Srgb
+    }
+}
+
+/// Draws `image` into an 8-bpc 32-bpp bitmap context configured with `info`, preserving wide-gamut
+/// RGB sources in Display P3 and non-wide-gamut sources in sRGB.
+fn draw_cgimage(image: &CGImage, info: u32) -> Result<(u32, u32, Vec<u8>, ColorGamut), String> {
     let (w, h) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
     if w == 0 || h == 0 {
         return Err("decoded an empty frame".into());
     }
+    let gamut = image_gamut(image);
     let mut bytes = vec![0u8; w * h * 4];
-    // SAFETY: `kCGColorSpaceSRGB` is an immutable static CoreGraphics color space name constant.
-    let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }));
-    let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
-    // SAFETY: `bytes` has length `w * h * 4` matching 8 bpc BGRA with stride `w * 4`, and outlives `context`.
+    // SAFETY: `kCGColorSpaceDisplayP3` and `kCGColorSpaceSRGB` are immutable static CoreGraphics
+    // color space name constants.
+    let space_name = unsafe {
+        if gamut == ColorGamut::DisplayP3 { kCGColorSpaceDisplayP3 } else { kCGColorSpaceSRGB }
+    };
+    let space = CGColorSpace::with_name(Some(space_name));
+    // SAFETY: `bytes` has length `w * h * 4` matching 8-bpc 32-bpp `info` with stride `w * 4`, and outlives `context`.
     let context = unsafe { CGBitmapContextCreate(bytes.as_mut_ptr().cast(), w, h, 8, w * 4, space.as_deref(), info) }
         .ok_or("CGBitmapContextCreate failed")?;
     CGContext::draw_image(Some(&context), CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w as f64, h as f64)), Some(image));
     drop(context);
+    Ok((w as u32, h as u32, bytes, gamut))
+}
+
+/// Draws a decoded image into BGRA bytes (opaque, so premultiplied equals straight), preserving
+/// Display P3 primaries for wide-gamut sources.
+pub(super) fn bgra(image: &CGImage) -> Result<ByteFrame, String> {
+    let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
+    let (width, height, bytes, gamut) = draw_cgimage(image, info)?;
     Ok(ByteFrame {
-        width: w as u32,
-        height: h as u32,
+        width,
+        height,
         format: Format::Bgra,
-        color: ColorInfo { matrix: crate::native_surface::Matrix::Bt709, transfer: crate::native_surface::Transfer::Srgb },
+        color: ColorInfo {
+            matrix: crate::native_surface::Matrix::Bt709,
+            transfer: crate::native_surface::Transfer::Srgb,
+            gamut,
+        },
         planes: [bytes, Vec::new()],
     })
 }
 
 pub(in crate::video) fn probe(native: &mut Native, source: &MediaSource, headers: &[(String, String)], kind: Kind) -> Result<Meta, String> {
-    let (asset, meta) = open(source, headers, kind, &native.decoded)?;
-    if kind == Kind::Video {
-        native.generator = Some(generator(&asset, None));
-    }
-    Ok(meta)
+    autoreleasepool(|_| {
+        let (stream_asset, meta) = open(source, headers, kind, &native.decoded)?;
+        if kind == Kind::Video {
+            native.virtual_reader = Some(VirtualReader::new(stream_asset, source)?);
+        }
+        Ok(meta)
+    })
 }
 
-pub(in crate::video) fn decode(native: &mut Native, source: &MediaSource, headers: &[(String, String)], at: f64) -> Result<(ByteFrame, f64), String> {
-    if native.generator.is_none() {
-        let asset = asset(source, headers)?;
-        native.generator = Some(generator(&asset, None));
+pub(in crate::video) fn decode(
+    native: &mut Native,
+    source: &MediaSource,
+    headers: &[(String, String)],
+    req: VirtualFrameRequest,
+) -> Result<(VirtualPicture, f64), String> {
+    if native.virtual_reader.is_none() {
+        let stream_asset = asset(source, headers)?;
+        native.virtual_reader = Some(VirtualReader::new(stream_asset, source)?);
     }
-    image(native.generator.as_ref().unwrap(), at)
+    native.virtual_reader.as_mut().unwrap().decode(req)
 }
 
 /// A clip's frame at `at` upright (as posters and headless runs show it), and as its buffer
@@ -386,6 +503,8 @@ pub(in crate::video) struct ThumbnailDecoder {
     generator: Retained<AVAssetImageGenerator>,
     duration: f64,
     frame_duration: Option<f64>,
+    /// Keeps an in-memory stream's loader delegate alive for every decode of the batch.
+    _stream: Option<StreamHandle>,
 }
 
 /// Opens `source` once on the current worker thread for off-main-thread thumbnail extraction.
@@ -399,7 +518,7 @@ pub(in crate::video) fn open_thumbnails(
         return Err(err);
     }
     autoreleasepool(|_| {
-        let av_asset = asset(source, headers)?;
+        let mut av_asset = asset(source, headers)?;
         let info = meta(&av_asset, Kind::Video)?;
         // SAFETY: `av_asset` is a live `AVURLAsset` owned on this worker thread.
         let generator = unsafe { AVAssetImageGenerator::assetImageGeneratorWithAsset(&av_asset) };
@@ -424,12 +543,12 @@ pub(in crate::video) fn open_thumbnails(
                 generator.setMaximumSize(CGSize::new(max, max));
             }
         }
-        Ok(ThumbnailDecoder { generator, duration: info.duration, frame_duration: info.frame })
+        let stream = av_asset.take_handle();
+        Ok(ThumbnailDecoder { generator, duration: info.duration, frame_duration: info.frame, _stream: stream })
     })
 }
 
 impl ThumbnailDecoder {
-    #[allow(deprecated)] // copyCGImageAtTime is the synchronous form for worker threads.
     pub(in crate::video) fn decode(&mut self, at: f64, max_size: u32, _: ThumbnailPrecision) -> Result<DecodedFrame, String> {
         autoreleasepool(|_| {
             let target = if self.duration > 0.0 { at.min(self.duration) } else { at }.max(0.0);
@@ -449,14 +568,15 @@ impl ThumbnailDecoder {
                 }
                 Err(err) => return Err(err),
             };
-            let (w, h, bytes) = rgba(&cg)?;
+            let (w, h, bytes, gamut) = rgba(&cg)?;
             let (width, height, rgba) = if w.max(h) > max_size {
                 let (tw, th) = rune_image::scaled_dimensions(w, h, max_size);
+                // Display P3 shares the sRGB transfer curve, so linear-light downsampling is exact.
                 rune_image::downsample_rgba(w, h, bytes, tw, th).map_err(|e| e.to_string())?
             } else {
                 (w, h, bytes)
             };
-            Ok(DecodedFrame { width, height, rgba, actual_time })
+            Ok(DecodedFrame { width, height, rgba, gamut, actual_time })
         })
     }
 }
@@ -473,23 +593,13 @@ fn copy_cgimage(generator: &AVAssetImageGenerator, at: f64) -> Result<(Retained<
     Ok((image, pts))
 }
 
-/// Draws a decoded `CGImage` directly into opaque sRGB RGBA8 bytes (`PremultipliedLast | Order32Big`).
-fn rgba(image: &CGImage) -> Result<(u32, u32, Vec<u8>), String> {
-    let (w, h) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
-    if w == 0 || h == 0 {
-        return Err("decoded an empty frame".into());
-    }
-    let mut bytes = vec![0u8; w * h * 4];
-    // SAFETY: `kCGColorSpaceSRGB` is an immutable static CoreGraphics color space name constant.
-    let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }));
+/// Draws a decoded `CGImage` directly into opaque RGBA8 bytes (`PremultipliedLast | Order32Big`),
+/// preserving Display P3 primaries for wide-gamut sources.
+pub(super) fn rgba(image: &CGImage) -> Result<(u32, u32, Vec<u8>, ColorGamut), String> {
     let info = CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
-    // SAFETY: `bytes` has length `w * h * 4` matching 8 bpc RGBA with stride `w * 4`, and outlives `context`.
-    let context = unsafe { CGBitmapContextCreate(bytes.as_mut_ptr().cast(), w, h, 8, w * 4, space.as_deref(), info) }
-        .ok_or("CGBitmapContextCreate failed")?;
-    CGContext::draw_image(Some(&context), CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w as f64, h as f64)), Some(image));
-    drop(context);
+    let (w, h, mut bytes, gamut) = draw_cgimage(image, info)?;
     for px in bytes.as_chunks_mut::<4>().0 {
         px[3] = 255;
     }
-    Ok((w as u32, h as u32, bytes))
+    Ok((w, h, bytes, gamut))
 }

@@ -4,6 +4,7 @@
 //! embedded images, external fonts, or `url()` references so the output is safe for rich copy,
 //! HTML/DOCX/PDF export, and lightbox save-as-SVG.
 
+use std::borrow::Cow;
 use std::fmt::Write;
 
 use rune::{Align, Color, LineCap, TextStyle};
@@ -55,6 +56,7 @@ pub(crate) fn render(scene: &Scene, paint: &DiagramStyle, framed: bool) -> Strin
     if let Some(t) = &title_m {
         let lbl = Label {
             text: t.text.clone(),
+            code: t.code.clone(),
             at: [(total_w - t.size[0]) * 0.5, pad],
             size: t.size,
             font: title_font(paint),
@@ -129,6 +131,7 @@ fn emit_op(out: &mut String, op: &Op, ox: f32, oy: f32) {
             out.push_str(match cap {
                 LineCap::Butt => "butt",
                 LineCap::Round => "round",
+                LineCap::Square => "square",
             });
             out.push_str(r#"" stroke-linejoin="round"/>"#);
             out.push('\n');
@@ -180,7 +183,7 @@ fn emit_label(out: &mut String, indent: &str, l: &Label) {
         out.push('"');
         push_text_attrs(out, l.color, l.font, &family, anchor);
         out.push('>');
-        push_xml_escaped(out, text);
+        push_runs(out, l, range.clone());
         out.push_str("</text>\n");
         return;
     }
@@ -192,7 +195,7 @@ fn emit_label(out: &mut String, indent: &str, l: &Label) {
     push_text_attrs(out, l.color, l.font, &family, anchor);
     out.push('>');
     for (range, baseline) in lines {
-        let text = l.text.get(range).unwrap_or("");
+        let text = l.text.get(range.clone()).unwrap_or("");
         if text.is_empty() {
             continue;
         }
@@ -201,10 +204,29 @@ fn emit_label(out: &mut String, indent: &str, l: &Label) {
         out.push_str(r#"" y=""#);
         fmt_num(out, l.at[1] + baseline);
         out.push_str(r#"">"#);
-        push_xml_escaped(out, text);
+        push_runs(out, l, range);
         out.push_str("</tspan>");
     }
     out.push_str("</text>\n");
+}
+
+/// `l`'s text in `range`, its code in nested monospace `<tspan>`s.
+fn push_runs(out: &mut String, l: &Label, range: std::ops::Range<usize>) {
+    let mut at = range.start;
+    let mono = svg_font_family(rune::tok::Family::Mono);
+    for r in l.code.ranges.iter().filter(|r| r.end > range.start && r.start < range.end) {
+        let (s, e) = (r.start.max(range.start), r.end.min(range.end));
+        push_xml_escaped(out, l.text.get(at..s).unwrap_or(""));
+        out.push_str(r#"<tspan font-family=""#);
+        push_xml_escaped(out, &mono);
+        out.push_str(r#"" font-size=""#);
+        fmt_num(out, super::code::mono_size(l.font));
+        out.push_str(r#"">"#);
+        push_xml_escaped(out, l.text.get(s..e).unwrap_or(""));
+        out.push_str("</tspan>");
+        at = e;
+    }
+    push_xml_escaped(out, l.text.get(at..range.end).unwrap_or(""));
 }
 
 fn push_text_attrs(out: &mut String, color: Color, font: TextStyle, family: &str, anchor: &str) {
@@ -229,38 +251,47 @@ fn push_text_attrs(out: &mut String, color: Color, font: TextStyle, family: &str
     }
 }
 
-fn svg_font_family(family: rune::tok::Family) -> String {
+fn svg_font_family(family: rune::tok::Family) -> Cow<'static, str> {
     match family {
         rune::tok::Family::Sans => {
-            "system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif".to_owned()
+            Cow::Borrowed("system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif")
         }
         rune::tok::Family::Mono | rune::tok::Family::SystemMono => {
-            "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace".to_owned()
+            Cow::Borrowed("ui-monospace, SFMono-Regular, Menlo, Consolas, monospace")
         }
         rune::tok::Family::Named(list) => {
-            let mut names = Vec::new();
+            let mut out = String::new();
+            let mut clean = String::new();
             for raw in list.split(',') {
-                let clean: String = raw
-                    .trim()
-                    .trim_matches(['\'', '"'])
-                    .chars()
-                    .filter(|&c| !c.is_control() && !matches!(c, '"' | '\'' | ';' | '(' | ')' | '<' | '>'))
-                    .collect();
-                let clean = clean.trim();
-                if clean.is_empty() || clean.to_ascii_lowercase().contains("url") {
+                clean.clear();
+                clean.extend(
+                    raw.trim()
+                        .trim_matches(['\'', '"'])
+                        .chars()
+                        .filter(|&c| !c.is_control() && !matches!(c, '"' | '\'' | ';' | '(' | ')' | '<' | '>')),
+                );
+                let trimmed = clean.trim();
+                if trimmed.is_empty() || trimmed.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"url")) {
                     continue;
                 }
-                if clean.contains(char::is_whitespace) {
-                    names.push(format!("'{clean}'"));
+                if out.is_empty() {
+                    out.reserve(list.len() + 16);
                 } else {
-                    names.push(clean.to_owned());
+                    out.push_str(", ");
+                }
+                if trimmed.contains(char::is_whitespace) {
+                    out.push('\'');
+                    out.push_str(trimmed);
+                    out.push('\'');
+                } else {
+                    out.push_str(trimmed);
                 }
             }
-            if names.is_empty() {
-                "system-ui, sans-serif".to_owned()
+            if out.is_empty() {
+                Cow::Borrowed("system-ui, sans-serif")
             } else {
-                names.push("sans-serif".to_owned());
-                names.join(", ")
+                out.push_str(", sans-serif");
+                Cow::Owned(out)
             }
         }
     }
@@ -278,7 +309,7 @@ fn push_paint_attr(out: &mut String, attr: &str, c: Color) {
         (s * 255.0).round().clamp(0.0, 255.0) as u8
     };
     let (r, g, b) = (ch(c.r), ch(c.g), ch(c.b));
-    let _ = write!(out, " {attr}=\"#{r:02x}{g:02x}{b:02x}\"");
+    write!(out, " {attr}=\"#{r:02x}{g:02x}{b:02x}\"").expect("writing to a String cannot fail");
     let a = c.a.clamp(0.0, 1.0);
     if a < 0.999 {
         out.push(' ');
@@ -297,17 +328,24 @@ fn fmt_num(out: &mut String, v: f32) {
     let r = (v * 100.0).round() / 100.0;
     let r = if r == 0.0 { 0.0 } else { r };
     if (r - r.round()).abs() < 1e-4 {
-        let _ = write!(out, "{}", r.round() as i64);
+        write!(out, "{}", r.round() as i64).expect("writing to a String cannot fail");
     } else {
-        let s = format!("{r:.2}");
-        out.push_str(s.trim_end_matches('0').trim_end_matches('.'));
+        push_trimmed(out, format_args!("{r:.2}"));
     }
 }
 
 fn fmt_alpha(out: &mut String, a: f32) {
     let r = (a * 1000.0).round() / 1000.0;
-    let s = format!("{r:.3}");
-    out.push_str(s.trim_end_matches('0').trim_end_matches('.'));
+    push_trimmed(out, format_args!("{r:.3}"));
+}
+
+/// Writes a fixed-precision number straight into `out`, then drops its trailing zeros and any
+/// bare decimal point, without a temporary `String`.
+fn push_trimmed(out: &mut String, num: std::fmt::Arguments<'_>) {
+    let start = out.len();
+    out.write_fmt(num).expect("writing to a String cannot fail");
+    let kept = out[start..].trim_end_matches('0').trim_end_matches('.').len();
+    out.truncate(start + kept);
 }
 
 fn push_xml_escaped(out: &mut String, text: &str) {

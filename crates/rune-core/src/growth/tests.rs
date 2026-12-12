@@ -265,6 +265,37 @@ fn a_fold_reopened_by_what_it_was_cut_by_still_feathers() {
 }
 
 #[test]
+fn a_paused_stream_picks_up_without_a_sluggish_quarter_second() {
+    // The stream rests (its rate decays to nothing) and then a word lands: the pace floor, not
+    // the stale rate, sets how quickly it starts again.
+    let mut t = GrowTrack::settled(0.0);
+    t.set_kind(true, false, None);
+    for _ in 0..240 {
+        t.step(GROWTH, &edge::FEATHER, false);
+    }
+    assert!(!t.moving());
+    t.retarget(5.0);
+    for _ in 0..24 {
+        t.step(GROWTH, &edge::FEATHER, false);
+    }
+    assert!(t.h > 0.6, "0.1 s after a pause it has climbed {}, not a tenth of a point", t.h);
+}
+
+#[test]
+fn a_paused_streams_feather_collapses_in_a_tenth_of_a_second() {
+    let mut t = GrowTrack::settled(100.0);
+    t.mask = edge::FEATHER.mask_max;
+    for _ in 0..24 {
+        t.step(GROWTH, &edge::FEATHER, false);
+    }
+    assert!(t.mask <= 14.0, "0.1 s after the stream stops the feather is already thinning: {}", t.mask);
+    for _ in 0..24 {
+        t.step(GROWTH, &edge::FEATHER, false);
+    }
+    assert_eq!(t.mask, 0.0, "0.2 s after it stops it is gone, before the stream could visibly restart");
+}
+
+#[test]
 fn retarget_keeps_velocity() {
     let mut t = GrowTrack::settled(0.0);
     t.retarget(100.0);
@@ -276,4 +307,576 @@ fn retarget_keeps_velocity() {
     t.step(GROWTH, &edge::FEATHER, false);
     assert!((t.v - v).abs() < v.abs() * 0.5 + 60.0, "{v} -> {}", t.v);
     assert!(t.h > h);
+}
+
+#[test]
+fn a_linear_edge_feathers_at_once_while_others_ramp() {
+    let mut ramped = GrowTrack::settled(0.0);
+    let mut linear = GrowTrack { linear_edge: true, ..GrowTrack::settled(0.0) };
+    for t in [&mut ramped, &mut linear] {
+        t.retarget(200.0);
+        t.step(GROWTH, &edge::FEATHER, false);
+    }
+    assert_eq!(linear.mask, edge::FEATHER.mask_max, "the linear edge takes its full feather");
+    assert!(ramped.mask <= caps::MASK_GROW * SUBSTEP + 1e-4, "the default edge ramps: {}", ramped.mask);
+}
+
+#[test]
+fn streaming_feather_top_never_moves_upward() {
+    let mut t = GrowTrack { linear_edge: true, ..GrowTrack::settled(0.0) };
+    t.set_kind(true, false, None);
+    let edge = StreamEdge { mask_max: 32.0, floor: 22.0, shrink: 110.0, trail: 16.0, accel: 1100.0, ..edge::FEATHER };
+    let mut best_opaque = 0.0f32;
+    for target in [22.4f32, 44.8, 67.2, 112.2, 132.2] {
+        t.retarget(target);
+        for _ in 0..80 {
+            t.step(GROWTH, &edge, false);
+            let opaque_top = t.h - t.mask;
+            assert!(
+                opaque_top + 1e-3 >= best_opaque,
+                "feather top moved upward (flash!): {best_opaque} -> {opaque_top} (h={}, mask={})",
+                t.h, t.mask
+            );
+            best_opaque = best_opaque.max(opaque_top);
+        }
+    }
+}
+
+#[test]
+fn streaming_block_jump_stays_jerk_bounded() {
+    let mut t = GrowTrack { linear_edge: true, ..GrowTrack::settled(0.0) };
+    t.set_kind(true, false, None);
+    let edge = StreamEdge { mask_max: 32.0, floor: 22.0, shrink: 110.0, trail: 18.0, accel: 1000.0, ..edge::FEATHER };
+    t.retarget(22.4);
+    for _ in 0..48 { t.step(GROWTH, &edge, false); }
+    t.retarget(67.4); // +45 pt code card mount in a single frame
+    let mut max_step_60 = 0.0f32;
+    for _ in 0..40 {
+        let prev = t.h;
+        for _ in 0..4 { t.step(GROWTH, &edge, false); } // 1 frame at 60 fps (4 substeps)
+        max_step_60 = max_step_60.max(t.h - prev);
+    }
+    assert!(max_step_60 < 4.5, "code card mount lurched too hard: {max_step_60:.2} pt/frame");
+}
+
+#[test]
+fn streaming_c2_zero_overshoot_and_exact_pause_landing() {
+    // 5 tok/s + 3 s pause + single-line "Done." must land at exact 0.000 pt with zero overshoot
+    // and zero residual feather.
+    let mut t = GrowTrack::settled(0.0);
+    t.set_kind(true, false, None);
+    let edge = edge::FEATHER;
+    t.retarget(22.4);
+    for _ in 0..720 { // 3 s pause while still streaming
+        t.step(GROWTH, &edge, false);
+        assert!(t.h <= t.target + 1e-4, "overshoot during pause: {} > {}", t.h, t.target);
+    }
+    assert!((t.target - t.h).abs() < 0.05, "paused 1-line reply stalled short: {}", t.target - t.h);
+    assert!(t.mask <= 0.01, "paused reply kept stale feather: {}", t.mask);
+    // Resume into 300 tok/s burst (+22.4 pt every 45 ms), then end stream.
+    for k in 2..=12 {
+        t.retarget(k as f32 * 22.4);
+        for _ in 0..11 {
+            t.step(GROWTH, &edge, false);
+            assert!(t.h <= t.target + 1e-4, "overshoot during burst: {} > {}", t.h, t.target);
+        }
+    }
+    t.set_kind(false, false, None);
+    let mut frames_60 = 0;
+    while t.moving() && frames_60 < 60 {
+        for _ in 0..4 { t.step(GROWTH, &edge, false); }
+        frames_60 += 1;
+    }
+    assert!(!t.moving(), "must settle within 1 s after burst");
+    assert!(frames_60 <= 12, "landing too slow after burst: {frames_60} frames");
+    assert_eq!(t.h, t.target);
+    assert_eq!(t.mask, 0.0);
+}
+
+#[test]
+fn ride_up_within_keeps_lift_zero_through_spare_and_reaches_end_at_stage() {
+    // Fits within spare + sweep (end == 0): lift stays 0 everywhere.
+    let mut t = GrowTrack::settled(40.0);
+    t.set_kind(false, false, Some((FoldGlide { spring: FOLD, feather: None }, 900.0)));
+    t.retarget(460.0);
+    t.ride_up_within(600.0, 320.0, 420.0);
+    assert_eq!(t.stop_at(), Some(460.0));
+    for h in [40.0, 200.0, 459.0, 460.0] {
+        t.h = h;
+        assert_eq!(t.lift(), 0.0, "fits in spare+sweep: lift must be 0 at h={h}");
+    }
+
+    // Exceeds spare + sweep (end > 0): lift stays 0 through [h, h + spare], then rises to end at stage.
+    let mut t = GrowTrack::settled(40.0);
+    t.set_kind(false, false, Some((FoldGlide { spring: FOLD, feather: None }, 900.0)));
+    t.retarget(1040.0); // delta = 1000
+    t.ride_up_within(1200.0, 320.0, 200.0); // stage = 40 + 520 = 560, end = 480
+    assert_eq!(t.stop_at(), Some(560.0));
+    for h in [40.0, 140.0, 240.0] {
+        t.h = h;
+        assert_eq!(t.lift(), 0.0, "during spare: lift must be 0 at h={h}");
+    }
+    t.h = 400.0; // halfway through sweep (160/320)
+    assert!((t.lift() - 240.0).abs() < 1e-3, "halfway through sweep: {}", t.lift());
+    t.h = 560.0;
+    assert!((t.lift() - 480.0).abs() < 1e-3, "at stage: {}", t.lift());
+
+    // Reopening while already lifted (from > 0) ignores spare and matches ride_up.
+    let mut a = GrowTrack::settled(640.0);
+    a.set_kind(false, false, Some((FoldGlide { spring: FOLD, feather: None }, 900.0)));
+    a.retarget(120.0);
+    a.hide_above(100.0);
+    a.retarget(640.0);
+    let mut b = a;
+    a.ride_up(300.0);
+    b.ride_up_within(300.0, f32::INFINITY, 250.0);
+    assert_eq!(a.stop_at(), b.stop_at());
+    assert!((a.lift() - b.lift()).abs() < 1e-4);
+}
+
+#[test]
+fn has_lift_and_ride_to_landing_keep_screen_step_under_one_point() {
+    let edge = edge::FEATHER;
+    let mut t = GrowTrack::settled(54.0);
+    assert!(!t.has_lift());
+    t.set_kind(false, false, Some((FoldGlide { spring: FOLD, feather: None }, f32::INFINITY)));
+
+    // Fits in spare + sweep: zero lift everywhere (`has_lift() == false`).
+    t.retarget(300.0);
+    t.ride_up_within(300.0, 320.0, 100.0);
+    assert!(!t.has_lift());
+
+    // Tall capped fold (`54 -> 7028` across `110 pt` sweep, `b ≈ 62.4`): `has_lift()` is true
+    // even while `h == 54` (`lift() == 0`), and every frame's screen-space step `Δ(h + lift)`
+    // into landing stays smooth (no 63 pt snap at `rem < 1.0`).
+    let mut tall = GrowTrack::settled(54.0);
+    tall.set_kind(false, false, Some((FoldGlide { spring: FOLD, feather: None }, f32::INFINITY)));
+    tall.retarget(7028.0);
+    tall.ride_up_within(7028.0, 110.0, 0.0);
+    assert_eq!(tall.lift(), 0.0);
+    assert!(tall.has_lift());
+    let mut prev_screen_shift = tall.h + tall.lift();
+    let mut prev_step = 0.0_f32;
+    let mut frames = 0;
+    let mut landed = false;
+    while tall.moving() && frames < 120 {
+        let was_staged = tall.staged();
+        for dt in substeps(1.0 / 120.0) {
+            tall.step_by(dt, GROWTH, &edge, false, false);
+        }
+        let shift = tall.h + tall.lift();
+        let step = shift - prev_screen_shift;
+        assert!(step >= -1e-3, "frame {frames}: screen shift reversed by {step}");
+        if was_staged && !tall.staged() {
+            landed = true;
+            assert!(
+                (step - prev_step).abs() < 1.5,
+                "7,028 pt fold landed with screen-velocity jump {prev_step} -> {step}"
+            );
+        }
+        prev_step = step;
+        prev_screen_shift = shift;
+        frames += 1;
+    }
+    assert!(landed, "staged RideTo handoff must clear stage and run landing check");
+    assert!(!tall.staged(), "settled RideTo must clear stage");
+    assert!(!tall.moving() && !tall.has_lift());
+    assert_eq!(tall.h, 7028.0);
+    assert!(
+        (tall.restore - 6864.0).abs() < 2.0,
+        "expected ~6,864 pt handed off to restore, got {}",
+        tall.restore
+    );
+}
+
+#[test]
+fn stream_edge_trail_and_accel_keep_continuous_feather_and_smooth_landing() {
+    let custom = StreamEdge {
+        mask_max: 24.0,
+        shrink: 240.0,
+        line_lag: false,
+        trail: 18.0,
+        accel: 1100.0,
+        ..edge::FEATHER
+    };
+    let mut t = GrowTrack::settled(48.0);
+    t.set_kind(true, false, None);
+    let mut prev_v = 0.0_f32;
+    let mut max_dv = 0.0_f32;
+    let mut masks = Vec::new();
+    let mut stalls = 0usize;
+    // Simulate 8 wrapped lines arriving on bursty 120 ms intervals at 120 Hz on the actual last row
+    // (`carrying_tail = false`, `superseded = false`).
+    for wrap in 1..=8 {
+        t.retarget(48.0 + wrap as f32 * 22.4);
+        for f in 0..14 {
+            let h0 = t.h;
+            for dt in substeps(1.0 / 120.0) {
+                t.step_by(dt, GROWTH, &custom, false, false);
+            }
+            let v = (t.h - h0) * 120.0;
+            if wrap >= 2 && v < 1.0 {
+                stalls += 1;
+            }
+            if t.h - 48.0 >= 24.0 {
+                masks.push(t.mask);
+            }
+            if wrap > 1 || f > 0 {
+                max_dv = max_dv.max((v - prev_v).abs());
+            }
+            prev_v = v;
+        }
+    }
+    assert_eq!(stalls, 0, "continuous cushion must prevent inter-batch velocity stalls");
+    let min_mid_mask = masks.iter().copied().fold(f32::INFINITY, f32::min);
+    assert!(min_mid_mask >= 14.0, "bottom feather must stay deep mid-stream: min={min_mid_mask}");
+
+    // Flip streaming off: compare last-row landing (`carrying_tail = false, superseded = false`)
+    // against superseded handoff (`carrying_tail = true, superseded = true`).
+    t.set_kind(false, false, None);
+    let mut sup = t;
+    let v_at_end = prev_v;
+    let mut max_land_v = 0.0_f32;
+    let mut max_land_dv = 0.0_f32;
+    let mut land_frames = 0usize;
+    for _ in 0..120 {
+        if !t.moving() {
+            break;
+        }
+        let h0 = t.h;
+        for dt in substeps(1.0 / 120.0) {
+            t.step_by(dt, GROWTH, &custom, false, false);
+        }
+        assert!(!t.superseded(), "last row without waiting successor must keep superseded == false");
+        let v = (t.h - h0) * 120.0;
+        max_land_v = max_land_v.max(v);
+        max_land_dv = max_land_dv.max((v - prev_v).abs());
+        prev_v = v;
+        land_frames += 1;
+    }
+    assert!(!t.moving() && (t.h - t.target).abs() < 1e-3 && t.mask == 0.0);
+    assert!(
+        max_land_v <= v_at_end + 12.0,
+        "last-row landing must not kick velocity above streaming speed ({v_at_end} -> {max_land_v})"
+    );
+    assert!(max_land_dv < 24.0, "landing deceleration must stay C^2 smooth (max |Δv| = {max_land_dv})");
+
+    let mut sup_frames = 0usize;
+    for _ in 0..120 {
+        if !sup.moving() {
+            break;
+        }
+        for dt in substeps(1.0 / 120.0) {
+            sup.step_by(dt, GROWTH, &custom, true, true);
+        }
+        if sup.moving() {
+            assert!(sup.superseded(), "superseded row must report superseded() == true while climbing");
+        }
+        sup_frames += 1;
+    }
+    assert!(!sup.moving() && !sup.superseded() && (sup.h - sup.target).abs() < 1e-3);
+    assert!(sup_frames < land_frames, "superseded row must hand off faster ({sup_frames} vs {land_frames})");
+}
+
+#[test]
+fn on_screen_ride_to_settles_cleanly_without_stalling_staged() {
+    for with_fold in [false, true] {
+        let mut g = GrowTrack::settled(54.0);
+        if with_fold {
+            g.set_kind(false, false, Some((FoldGlide { spring: FOLD, feather: None }, f32::INFINITY)));
+        }
+        g.retarget(201.0);
+        g.ride_up_within(201.0, 320.0, 100.0);
+        assert!(g.staged());
+        let mut frames = 0usize;
+        while g.moving() && frames < 240 {
+            for dt in substeps(1.0 / 120.0) {
+                g.step_by(dt, GROWTH, &edge::FEATHER, false, false);
+            }
+            frames += 1;
+        }
+        assert!(!g.moving(), "with_fold={with_fold}: RideTo must finish within 2 s");
+        assert!(!g.staged(), "with_fold={with_fold}: settled RideTo must clear stage");
+        assert!((g.h - 201.0).abs() <= 1e-4, "with_fold={with_fold}: expected h=201.0, got {}", g.h);
+        assert_eq!(g.v, 0.0, "with_fold={with_fold}: settled RideTo must zero velocity");
+        assert_eq!(g.lift(), 0.0, "with_fold={with_fold}: settled RideTo must clear lift");
+    }
+}
+
+#[test]
+fn short_one_line_streaming_pause_reveals_promptly_without_stalling() {
+    let full_line = StreamEdge {
+        mask_max: 24.0,
+        shrink: 240.0,
+        line_lag: false,
+        trail: 18.0,
+        accel: 1100.0,
+        ..edge::FEATHER
+    };
+    for edge in [edge::FEATHER, full_line] {
+        for target in [18.0_f32, 19.0, 20.0] {
+            let mut t = GrowTrack::settled(0.0);
+            t.set_kind(true, false, None);
+            t.retarget(target);
+            let mut h_300ms = 0.0_f32;
+            let mut settled_at_ms = None;
+            for frame in 1..=120 {
+                for dt in substeps(1.0 / 120.0) {
+                    t.step_by(dt, GROWTH, &edge, false, false);
+                }
+                assert!(t.h <= target + 1e-4, "{}: overshoot {} > {target}", edge.name, t.h);
+                if frame == 36 {
+                    h_300ms = t.h;
+                }
+                if settled_at_ms.is_none() && !t.moving() {
+                    settled_at_ms = Some((frame as f32 * 1000.0 / 120.0).round() as u32);
+                }
+            }
+            assert!(
+                h_300ms >= target * 0.90,
+                "edge={} target={target}: 1-line block stalled at {h_300ms:.2}/{target} after 300 ms",
+                edge.name
+            );
+            let ms = settled_at_ms.expect("1-line paused block must settle well within 1.0 s");
+            assert!(
+                ms <= 550,
+                "edge={} target={target}: 1-line block took {ms} ms to settle during pause",
+                edge.name
+            );
+            assert_eq!(t.h, target);
+            assert_eq!(t.mask, 0.0);
+        }
+    }
+}
+
+/// The climb's steady speed with the row held `rem` points short of its target on a steady
+/// `rate` pt/s arrival pace, stepped at 120 Hz: how the pacer would move if that distance held.
+fn climb_speed_at(rem: f32, rate: f32) -> f32 {
+    let mut t = GrowTrack::settled(0.0);
+    t.set_kind(true, false, None);
+    t.target = 1000.0;
+    for _ in 0..120 {
+        for dt in substeps(1.0 / 120.0) {
+            // One steady pace and one steady remaining distance: the pacer's speed is a function
+            // of `rem` at a fixed `rate`, so sweeping `rem` at 120 Hz sweeps that function.
+            t.rate = rate;
+            t.raw_rate = rate;
+            t.h = 1000.0 - rem;
+            t.climb(dt, &edge::FEATHER, false);
+        }
+    }
+    t.v
+}
+
+#[test]
+fn a_steady_climb_passes_the_cushion_edge_without_chattering() {
+    // A steady 45-100 pt/s climb spends its last cushion's worth of distance below `rem == c_eff`.
+    // The speed there must rise monotonically and without a step. A creep slope clamped between
+    // `creep_floor` and `creep_ceil` fell from the arrival rate to ~11-29 pt/s in a single frame at
+    // the edge (a 22-63 pt/s cliff at 90 pt/s), and the controller answered that discontinuity
+    // with a ~10 Hz sliding-mode limit cycle. Swept finely at 120 Hz, the speed never reverses
+    // (no acceleration flips) and never jumps across the edge.
+    for rate in [45.0f32, 60.0, 90.0, 100.0] {
+        let step = 0.1;
+        let mut rem = step;
+        let mut prev = climb_speed_at(rem, rate);
+        while rem < 40.0 {
+            rem += step;
+            let v = climb_speed_at(rem, rate);
+            assert!(
+                v >= prev - 0.3,
+                "{rate} pt/s: climb speed reverses at rem={rem:.1}: {prev:.1} -> {v:.1} pt/s"
+            );
+            assert!(
+                v - prev < 3.0,
+                "{rate} pt/s: climb speed jumps at rem={rem:.1}: {prev:.1} -> {v:.1} pt/s"
+            );
+            prev = v;
+        }
+        assert!(prev > rate, "{rate} pt/s: the climb still climbs at rem=40 pt: {prev:.1} pt/s");
+    }
+}
+
+#[test]
+fn rest_age_counts_only_rest_and_decays_streaming_rate_across_pauses() {
+    let mut t = GrowTrack::settled(20.0);
+    t.set_kind(true, false, None);
+
+    let mut target = 20.0_f32;
+    for k in 0..70 {
+        if k % 6 == 0 {
+            target += 18.0;
+            t.retarget(target);
+        }
+        for dt in substeps(1.0 / 120.0) {
+            t.step_by(dt, GROWTH, &edge::FEATHER, false, false);
+        }
+    }
+    assert!(t.age > pace::RESTART_AFTER, "active climb accumulated age={}", t.age);
+    assert_eq!(t.rest_age, 0.0, "active climb must not accumulate rest_age");
+
+    while t.moving() {
+        for dt in substeps(1.0 / 120.0) {
+            t.step_by(dt, GROWTH, &edge::FEATHER, false, false);
+        }
+    }
+    for dt in substeps(0.025) {
+        t.step_by(dt, GROWTH, &edge::FEATHER, false, false);
+    }
+    assert!(t.rest_age > 0.0 && t.rest_age < pace::RESTART_AFTER);
+    let rate_before_short = t.rate;
+
+    t.retarget(t.target + 20.0);
+    assert!(
+        matches!(t.pace, Pace::Climbing { restart, .. } if restart == 0.0),
+        "brief pause after long climb must not false-trigger restart: {:?}",
+        t.pace
+    );
+    assert_eq!(t.rest_age, 0.0);
+
+    while t.moving() {
+        for dt in substeps(1.0 / 120.0) {
+            t.step_by(dt, GROWTH, &edge::FEATHER, false, false);
+        }
+    }
+    for _ in 0..72 {
+        for dt in substeps(1.0 / 120.0) {
+            t.step_by(dt, GROWTH, &edge::FEATHER, false, false);
+        }
+    }
+    assert!(t.rest_age > pace::RESTART_AFTER);
+    assert!(
+        t.raw_rate < rate_before_short * 0.25 && t.rate < rate_before_short * 0.4,
+        "resting pause must decay stale arrival rate ({rate_before_short} -> raw={}, rate={})",
+        t.raw_rate,
+        t.rate
+    );
+    t.retarget(t.target + 20.0);
+    assert!(
+        matches!(t.pace, Pace::Climbing { restart, .. } if restart > 0.0),
+        "pause exceeding RESTART_AFTER must arm restart: {:?}",
+        t.pace
+    );
+}
+
+#[test]
+fn mount_boost_smoothsteps_and_shrinking_rewrap_ramps_accel_with_j_brake() {
+    assert!((pace::mount_boost(0.0, 2.5) - 2.5).abs() < 1e-6);
+    assert!((pace::mount_boost(24.0, 2.5) - 2.5).abs() < 1e-6);
+    assert!((pace::mount_boost(36.0, 2.5) - 1.25).abs() < 1e-6);
+    assert!(pace::mount_boost(48.0, 2.5).abs() < 1e-6);
+    assert!(pace::mount_boost(80.0, 2.5).abs() < 1e-6);
+    let diff_40 = (pace::mount_boost(39.99, 2.5) - pace::mount_boost(40.01, 2.5)).abs();
+    assert!(diff_40 < 0.01, "mount_boost stepped across 40 pt: {diff_40}");
+
+    let mut t = GrowTrack::settled(40.0);
+    t.set_kind(true, false, None);
+    t.retarget(160.0);
+    for _ in 0..6 {
+        t.step_by(SUBSTEP, GROWTH, &edge::FEATHER, false, false);
+    }
+    let a_before = t.a;
+    assert!(a_before > 50.0, "expected positive climbing acceleration, got {a_before}");
+    t.retarget(t.h - 24.0);
+    t.step_by(SUBSTEP, GROWTH, &edge::FEATHER, false, false);
+    let max_drop = pace::J_BRAKE * SUBSTEP + 1e-3;
+    assert!(
+        t.a > 0.0 && (a_before - t.a) <= max_drop,
+        "shrinking rewrap snapped acceleration ({a_before} -> {}, max_drop={max_drop})",
+        t.a
+    );
+}
+
+#[test]
+fn stage_eps_uses_settle_when_aim_equals_target_without_final_frame_pop() {
+    let fold = Spring::new(0.20, 0.0);
+    // 1. Direct threshold checks: when `aim == target` with `Lift::None`, `rem = 0.5` (< 1.0,
+    //    > SETTLE) must NOT snap early; when `aim < target`, off-screen handoff still uses 1.0 pt.
+    for stage in [Stage::StopAt(395.0), Stage::RideTo(395.0)] {
+        let mut g = GrowTrack::settled(394.5);
+        g.set_kind(false, false, Some((FoldGlide { spring: fold, feather: None }, f32::INFINITY)));
+        g.retarget(395.0);
+        g.stage = stage;
+        g.lift = Lift::None;
+        g.step_by(SUBSTEP, GROWTH, &edge::FEATHER, false, false);
+        assert!(
+            g.staged() && g.h < 394.9,
+            "{stage:?} with aim == target must wait for SETTLE instead of snapping at rem=0.5 (h={})",
+            g.h,
+        );
+    }
+    let mut offscreen = GrowTrack::settled(299.5);
+    offscreen.set_kind(false, false, Some((FoldGlide { spring: fold, feather: None }, 300.0)));
+    offscreen.retarget(395.0);
+    assert_eq!(offscreen.stage, Stage::StopAt(300.0));
+    offscreen.step_by(SUBSTEP, GROWTH, &edge::FEATHER, false, false);
+    assert!(
+        !offscreen.staged() && (offscreen.h - 395.0).abs() <= 1e-4,
+        "off-screen StopAt(300) < target(395) still hands off at rem < 1.0 (h={})",
+        offscreen.h,
+    );
+
+    // 2. Full 60 Hz fold open (138 -> 395 pt via `ride_up`): the settling tail must decay
+    //    monotonically without a >1 pt final-frame landing pop.
+    let mut g = GrowTrack::settled(138.0);
+    g.set_kind(false, false, Some((FoldGlide { spring: fold, feather: None }, f32::INFINITY)));
+    g.retarget(395.0);
+    g.ride_up(257.0);
+    assert!(g.staged());
+    let mut prev_h = g.h;
+    let mut prev_tail_dh: Option<f32> = None;
+    let mut frames = 0usize;
+    while g.moving() && frames < 120 {
+        for dt in substeps(1.0 / 60.0) {
+            g.step_by(dt, GROWTH, &edge::FEATHER, false, false);
+        }
+        let dh = g.h - prev_h;
+        if prev_h > 380.0 {
+            if let Some(prev_dh) = prev_tail_dh {
+                assert!(
+                    dh <= prev_dh + SETTLE,
+                    "frame {frames}: fold landing popped from dh={prev_dh:.3} to dh={dh:.3} (h={:.3})",
+                    g.h,
+                );
+            }
+            prev_tail_dh = Some(dh);
+        }
+        prev_h = g.h;
+        frames += 1;
+    }
+    assert!(prev_tail_dh.is_some(), "must observe settling tail frames above 380 pt");
+    assert!(!g.moving() && !g.staged(), "fold must settle cleanly within 2 s");
+    assert!((g.h - 395.0).abs() <= 1e-4 && g.v == 0.0, "expected settled 395.0, got h={} v={}", g.h, g.v);
+}
+
+#[test]
+fn large_coordinate_staged_fold_converges_without_f32_stall() {
+    let slow = Spring::new(1.0, 0.0);
+    for (stage, lift) in [
+        (Stage::StopAt(65_002.0), Lift::None),
+        (Stage::RideTo(65_002.0), Lift::None),
+        (Stage::RideTo(65_002.0), Lift::Easing { a: 65_002.0, b: -1.0 }),
+    ] {
+        let mut g = GrowTrack::settled(65_000.0);
+        g.set_kind(false, false, Some((FoldGlide { spring: slow, feather: None }, f32::INFINITY)));
+        g.retarget(65_002.0);
+        g.stage = stage;
+        g.lift = lift;
+        let mut frames = 0usize;
+        while g.moving() && frames < 240 {
+            for dt in substeps(1.0 / 60.0) {
+                g.step_by(dt, GROWTH, &edge::FEATHER, false, false);
+            }
+            frames += 1;
+        }
+        assert!(frames > 15, "{stage:?}: must animate smoothly instead of snapping (frames={frames})");
+        assert!(
+            !g.moving() && !g.staged(),
+            "{stage:?} stalled at h={} (rem={}, v={})",
+            g.h,
+            65_002.0 - g.h,
+            g.v,
+        );
+        assert!((g.h - 65_002.0).abs() <= 1e-4 && g.v == 0.0, "expected settled 65_002.0, got h={} v={}", g.h, g.v);
+    }
 }

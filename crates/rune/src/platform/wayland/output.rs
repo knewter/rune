@@ -7,6 +7,8 @@
 //! origin, and fractional scale, falling back to winit's values when `zxdg_output_manager_v1` is
 //! unavailable.
 
+use rustc_hash::FxHashMap;
+
 /// Rotation/reflection advertised by `wl_output.geometry`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum OutputTransform {
@@ -126,7 +128,7 @@ pub(crate) fn resolve(raw: Option<&RawOutput>, fallback: ResolvedOutput) -> Reso
 #[derive(Default)]
 pub(crate) struct OutputTracker {
     has_xdg_manager: bool,
-    entries: std::collections::HashMap<u32, TrackedRaw>,
+    entries: FxHashMap<u32, TrackedRaw>,
 }
 
 #[cfg_attr(
@@ -148,7 +150,7 @@ struct TrackedRaw {
 )]
 impl OutputTracker {
     pub(crate) fn new(has_xdg_manager: bool) -> Self {
-        Self { has_xdg_manager, entries: std::collections::HashMap::new() }
+        Self { has_xdg_manager, entries: FxHashMap::default() }
     }
 
     pub(crate) fn set_has_xdg_manager(&mut self, has_xdg_manager: bool) {
@@ -261,24 +263,26 @@ impl TrackedRaw {
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 mod wayland {
-    use std::collections::HashMap;
+    use super::FxHashMap;
 
     use raw_window_handle::RawDisplayHandle;
     use wayland_backend::client::Backend;
     use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
     use wayland_client::protocol::wl_output::{self, WlOutput};
     use wayland_client::protocol::wl_registry::{self, WlRegistry};
-    use wayland_client::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum};
+    use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
     use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::{
         self, ZxdgOutputManagerV1,
     };
     use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::{self, ZxdgOutputV1};
 
     use super::{OutputTracker, OutputTransform, RawOutput};
+    use crate::platform::wayland::drain_queue;
+    use crate::platform::wayland::drop::watch::destroy_globals;
 
     #[derive(Default)]
     struct State {
-        outputs: HashMap<u32, RawOutput>,
+        outputs: FxHashMap<u32, RawOutput>,
     }
 
     impl Dispatch<WlRegistry, GlobalListContents> for State {
@@ -373,44 +377,28 @@ mod wayland {
         }
     }
 
-    fn destroy_globals(conn: &Connection, globals: GlobalList) {
-        let registry_id = globals.registry().id();
-        globals.destroy();
-        conn.backend().destroy_object(&registry_id).ok();
-    }
-
-    fn drain_event_queue(queue: &mut EventQueue<State>, state: &mut State) {
-        loop {
-            match queue.dispatch_pending(state) {
-                Ok(0) => break,
-                Ok(_) | Err(DispatchError::BadMessage { .. }) => {}
-                Err(_) => break,
-            }
-        }
-    }
-
     /// Queries every `wl_output` global's mode, transform, integer scale, and `zxdg_output_v1`
     /// logical geometry in one roundtrip on a private queue, keyed by registry global name
     /// (`NativeDisplayId::Wayland`). Returns an empty map off Wayland or when
     /// `zxdg_output_manager_v1` is unavailable so callers keep winit's values.
     #[allow(unsafe_code)]
-    pub(crate) fn query(display: RawDisplayHandle) -> HashMap<u32, RawOutput> {
+    pub(crate) fn query(display: RawDisplayHandle) -> FxHashMap<u32, RawOutput> {
         let RawDisplayHandle::Wayland(display) = display else {
-            return HashMap::new();
+            return FxHashMap::default();
         };
         // SAFETY: winit owns this `wl_display` for the life of the event loop, which outlives
         // this synchronous query; a foreign backend never closes it.
         let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
         let conn = Connection::from_backend(backend);
         let Ok((globals, mut queue)) = registry_queue_init::<State>(&conn) else {
-            return HashMap::new();
+            return FxHashMap::default();
         };
         let qh = queue.handle();
         let Ok(manager) = globals.bind::<ZxdgOutputManagerV1, _, _>(&qh, 1..=3, ()) else {
             destroy_globals(&conn, globals);
-            drain_event_queue(&mut queue, &mut State::default());
+            let _ = drain_queue(&mut queue, &mut State::default());
             queue.flush().ok();
-            return HashMap::new();
+            return FxHashMap::default();
         };
 
         let wl_outputs: Vec<(u32, WlOutput)> = globals.contents().with_list(|list| {
@@ -453,10 +441,10 @@ mod wayland {
             }
         }
         destroy_globals(&conn, globals);
-        drain_event_queue(&mut queue, &mut state);
+        let _ = drain_queue(&mut queue, &mut state);
         queue.flush().ok();
 
-        if ok { state.outputs } else { HashMap::new() }
+        if ok { state.outputs } else { FxHashMap::default() }
     }
 
     struct OutputProxies {
@@ -467,7 +455,7 @@ mod wayland {
     #[derive(Default)]
     struct WatchState {
         manager: Option<(u32, ZxdgOutputManagerV1)>,
-        outputs: HashMap<u32, OutputProxies>,
+        outputs: FxHashMap<u32, OutputProxies>,
         tracker: OutputTracker,
         needs_flush: bool,
     }
@@ -617,16 +605,6 @@ mod wayland {
         }
     }
 
-    fn drain_watch_queue(queue: &mut EventQueue<WatchState>, state: &mut WatchState) {
-        loop {
-            match queue.dispatch_pending(state) {
-                Ok(0) => break,
-                Ok(_) | Err(DispatchError::BadMessage { .. }) => {}
-                Err(_) => break,
-            }
-        }
-    }
-
     /// Long-lived Wayland output watch on winit's shared `wl_display`, with no background thread.
     ///
     /// Follows `wl_output` and `zxdg_output_v1` additions, removals, and mode/scale/transform/
@@ -665,7 +643,7 @@ mod wayland {
             let mut state = WatchState {
                 tracker: OutputTracker::new(manager.is_some()),
                 manager,
-                outputs: HashMap::new(),
+                outputs: FxHashMap::default(),
                 needs_flush: false,
             };
 
@@ -692,7 +670,7 @@ mod wayland {
         /// Dispatches queued Wayland events non-blockingly and flushes any newly bound or
         /// released output proxies back to the compositor.
         pub(crate) fn dispatch_pending(&mut self) {
-            drain_watch_queue(&mut self.queue, &mut self.state);
+            let _ = drain_queue(&mut self.queue, &mut self.state);
             if self.state.needs_flush {
                 self.state.needs_flush = false;
                 self.queue.flush().ok();
@@ -713,6 +691,10 @@ mod wayland {
 
     impl Drop for OutputWatch {
         fn drop(&mut self) {
+            if crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+                crate::platform::wayland::forget_foreign_connection(&self.conn);
+                return;
+            }
             for (_, proxies) in self.state.outputs.drain() {
                 release_proxies(&self.conn, proxies);
             }
@@ -722,7 +704,7 @@ mod wayland {
             if let Some(globals) = self.globals.take() {
                 destroy_globals(&self.conn, globals);
             }
-            drain_watch_queue(&mut self.queue, &mut self.state);
+            let _ = drain_queue(&mut self.queue, &mut self.state);
             self.queue.flush().ok();
         }
     }

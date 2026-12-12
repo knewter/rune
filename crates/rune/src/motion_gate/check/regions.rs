@@ -11,7 +11,9 @@
 //! element's own rules report those) and a `snap` no `Tx::instant` commit; a region `flash` is
 //! reported unless an element's `flash` or `flicker` there already is.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::painted::marked;
 use super::raster::{CELL, Grid};
@@ -45,6 +47,7 @@ fn guard(rec: &Recording, loops: &HashSet<usize>, k: usize, (w, h): (usize, usiz
         let (x1, y1) = ((((r[0] + r[2] + pad) / CELL).ceil().max(0.0) as usize).min(w), (((r[1] + r[3] + pad) / CELL).ceil().max(0.0) as usize).min(h));
         for y in y0..y1 { for x in x0..x1 { m[y * w + x] |= bit; } }
     };
+    let mut overlap: Option<Vec<[f32; 4]>> = None;
     for (i, t) in rec.tracks.iter().enumerate() {
         let s = |j: usize| t.at(j);
         let (pp, p, c, nx) = (k.checked_sub(2).and_then(s), s(k - 1), s(k), s(k + 1));
@@ -67,7 +70,26 @@ fn guard(rec: &Recording, loops: &HashSet<usize>, k: usize, (w, h): (usize, usiz
         let travelling = d1 > 0.25 && around > 0.25 && d1 <= 3.0 * around + 2.0;
         let words = t.words.iter().chain(&t.edits).any(|w| w.0 + 1 >= k && w.0 <= k + 1);
         let live = shown.iter().any(|s| s.flags & LIVE != 0);
-        if travelling || words || live || loops.contains(&i) { span(BLOCKED, &mut mark); }
+        if travelling || live || loops.contains(&i) {
+            span(BLOCKED, &mut mark);
+        } else if words {
+            // Only veto cells under word changes that are not overlapped by two distinct leaves.
+            let overlap = overlap.get_or_insert_with(|| super::overlap::overlap_rects(rec, k));
+            for s in [p, c, nx].into_iter().flatten() {
+                if s.vis[2] <= 0.0 && s.vis[3] <= 0.0 { continue; }
+                let wp = pad + CELL;
+                let (x0, y0) = (((s.vis[0] - wp) / CELL).floor().max(0.0) as usize, ((s.vis[1] - wp) / CELL).floor().max(0.0) as usize);
+                let (x1, y1) = ((((s.vis[0] + s.vis[2] + wp) / CELL).ceil().max(0.0) as usize).min(w), (((s.vis[1] + s.vis[3] + wp) / CELL).ceil().max(0.0) as usize).min(h));
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let cell = [x as f32 * CELL, y as f32 * CELL, CELL, CELL];
+                        if !overlap.iter().any(|o| overlaps(o, &cell)) {
+                            mark(cell, 0.0, BLOCKED);
+                        }
+                    }
+                }
+            }
+        }
         if marked(t, k, "flash") { span(PULSE, &mut mark); }
         if marked(t, k, "snap") { span(CUT, &mut mark); }
         if marked(t, k, "changes-twice") { span(STEP, &mut mark); }
@@ -94,7 +116,8 @@ pub fn regions(rec: &Recording, loops: &HashSet<usize>, found: &[Finding]) -> Ve
         [l / 0.08, a / 0.08, b / 0.08, 0.0, 0.0, 0.0]
     };
     // (kind, frame) → the cells that showed it, with each one's event.
-    let mut hits: HashMap<(&'static str, usize), Vec<(usize, series::Event)>> = HashMap::new();
+    let mut hits: FxHashMap<(&'static str, usize), Vec<(usize, series::Event)>> =
+        FxHashMap::default();
     let floor = tune.flash.min(tune.snap);
     for i in 0..w * h {
         let changes = (1..n).any(|k| !std::ptr::eq(grid(k), grid(k - 1)) && series::dist(&v(k, i), &v(k - 1, i)) >= floor);
@@ -105,9 +128,9 @@ pub fn regions(rec: &Recording, loops: &HashSet<usize>, found: &[Finding]) -> Ve
         }
     }
     let input_in = |a: usize, b: usize| rec.inputs.iter().any(|x| x.0 >= a && x.0 <= b);
-    let mut guards: HashMap<usize, Vec<u8>> = HashMap::new();
+    let mut guards: FxHashMap<usize, Vec<u8>> = FxHashMap::default();
     let mut keys: Vec<(&'static str, usize)> = hits.keys().copied().collect();
-    keys.sort_by_key(|k| (k.1, k.0));
+    keys.sort_unstable_by_key(|k| (k.1, k.0));
     let mut out = Vec::new();
     for key in keys {
         let (kind, k) = key;
@@ -123,11 +146,11 @@ pub fn regions(rec: &Recording, loops: &HashSet<usize>, found: &[Finding]) -> Ve
         let vetoed = |i: usize, e: &series::Event| {
             kind != "flash" && guards[&k][i] & CHANGED != 0 || frames(e).any(|j| guards[&j][i] & veto != 0)
         };
-        let cells: HashMap<usize, &series::Event> = hits[&key].iter().filter(|(i, e)| !vetoed(*i, e) && !(kind == "changes-twice" && input_in(e.span.0, e.span.1))).map(|(i, e)| (*i, e)).collect();
+        let cells: FxHashMap<usize, &series::Event> = hits[&key].iter().filter(|(i, e)| !vetoed(*i, e) && !(kind == "changes-twice" && input_in(e.span.0, e.span.1))).map(|(i, e)| (*i, e)).collect();
         // Connected regions of two cells or more.
-        let mut seen: HashSet<usize> = HashSet::new();
+        let mut seen: FxHashSet<usize> = FxHashSet::default();
         let mut starts: Vec<usize> = cells.keys().copied().collect();
-        starts.sort();
+        starts.sort_unstable();
         for s in starts {
             if !seen.insert(s) { continue; }
             let mut region = vec![s];
@@ -170,7 +193,7 @@ fn overlaps(a: &[f32; 4], b: &[f32; 4]) -> bool {
 fn explained(rec: &Recording, found: &[Finding], kind: &str, k: usize, rect: &[f32; 4]) -> bool {
     let kinds: &[&str] = match kind {
         "flash" => &["flash", "flicker"],
-        "snap" => &["snap", "fade-snap", "pop-in", "pop-out", "cut-exit", "jump", "offset-jump", "appear-then-jump", "text-swap"],
+        "snap" => &["snap", "fade-snap", "pop-in", "pop-out", "cut-exit", "jump", "step-snap", "offset-jump", "appear-then-jump", "text-swap"],
         _ => &["changes-twice", "stop-start"],
     };
     found.iter().filter(|f| kinds.contains(&f.kind) && f.frame + 1 >= k && f.frame <= k + 1).any(|f| {

@@ -105,7 +105,7 @@ fn tx_read_elements_runs_lazily_from_handlers_and_defers_nested_reads() {
             .child(el().key("plain").size(80.0, 30.0))
             .child(
                 el().key("card").size(120.0, 40.0).border(1.5, ACCENT)
-                    .on_press_tx(|s: &mut State, tx| {
+                    .on_press(|s: &mut State, tx: &mut Tx| {
                         let nest = s.nest;
                         tx.element_at::<State>(10.0, 10.0, |s, picked, _| {
                             s.log.push(format!("pick:{}", picked.and_then(|p| p.key().map(str::to_owned)).unwrap_or_default()));
@@ -127,7 +127,7 @@ fn tx_read_elements_runs_lazily_from_handlers_and_defers_nested_reads() {
             )
             .child(
                 el().key("pick-only").size(120.0, 40.0)
-                    .on_press_tx(|_: &mut State, tx| {
+                    .on_press(|_: &mut State, tx: &mut Tx| {
                         tx.element_at::<State>(10.0, 10.0, |s, _, _| {
                             s.log.push("pick-only".into());
                         });
@@ -733,4 +733,39 @@ fn presented_pose_includes_active_stuck_shadows_at_current_fade() {
     rt.frame(1.0 / 120.0);
     let combo_pose = rt.presented_pose("combo").unwrap();
     assert_eq!(combo_pose.shadows(), &[BASE, DROP, HAIRLINE]);
+}
+#[test]
+fn element_info_reports_busy_and_clears_when_false() {
+    let view = |busy: &bool, _: &mut Cx<bool>| {
+        col().key("root").size(300.0, 200.0)
+            .child(el().key("plain").size(40.0, 20.0))
+            .child(el().key("explicit-false").size(40.0, 20.0).busy(false))
+            .child(el().key("loading").role("list").label("Items").size(40.0, 20.0).busy(*busy))
+            .child(
+                text("Click docs or mark")
+                    .key("busy-text")
+                    .busy(*busy)
+                    .link(Link::new(6..10, "docs"))
+                    .text_highlight(TextHighlight::new(14..18, HL_YELLOW).key("mk")),
+            )
+    };
+
+    let mut rt = Runtime::new(true, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let els = rt.elements();
+
+    assert!(!info(&els, "plain").busy);
+    assert!(!info(&els, "explicit-false").busy);
+    assert!(info(&els, "loading").busy);
+    assert!(info(&els, "busy-text").busy);
+    assert!(!info(&els, "docs").busy, "inline link must not inherit parent busy");
+    assert!(!info(&els, "mk").busy, "inline mark must not inherit parent busy");
+    assert!(!ElementInfo::stub("stub").busy);
+    assert!(!ElementInfo::default().busy);
+
+    rt.update(|busy, _| *busy = false);
+    rt.frame(1.0 / 60.0);
+    let els = rt.elements();
+    assert!(!info(&els, "loading").busy);
+    assert!(!info(&els, "busy-text").busy);
 }

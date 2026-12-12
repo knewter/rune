@@ -4,8 +4,108 @@ use ash::vk;
 use core::{mem, ops::Range};
 use hashbrown::hash_map::Entry;
 
-const ALLOCATION_GRANULARITY: u32 = 16;
 const DST_IMAGE_LAYOUT: vk::ImageLayout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+
+/// Minimum recorded command high-water mark before a drop in command volume can
+/// trigger `VkCommandPool` recreation on steady buffer-count submissions.
+const COMMAND_SPIKE_MIN: u32 = 512;
+/// A submission must record at most `peak / COMMAND_SHRINK_FACTOR` commands to
+/// count as cooled down after a command-volume spike.
+const COMMAND_SHRINK_FACTOR: u32 = 4;
+/// Consecutive cooled-down resets required before destroying and recreating a
+/// bloated `TRANSIENT` `VkCommandPool`. Prevents recreation churn on alternating
+/// busy/quiet frames while reclaiming peak driver slabs after transient bursts.
+const COOLDOWN_RESETS: u32 = 32;
+
+/// Rune: explicit state machine deciding when a steady-buffer-count submission
+/// should destroy and recreate a Vulkan `TRANSIENT` `VkCommandPool` after a
+/// single-buffer command-volume spike (mirroring DX12's `AllocatorTrimState`).
+///
+/// The immediate shrink/discard check in `reset_all_with` only fires when
+/// `!self.free.is_empty()`; when a single command buffer absorbs a spike and
+/// subsequent frames also record one buffer, drivers such as NVIDIA retain peak
+/// host slab memory across `vkResetCommandPool(0)` until the pool is destroyed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum PoolTrimState {
+    /// No submission on the current pool has reached `COMMAND_SPIKE_MIN`.
+    #[default]
+    Calm,
+    /// At least one submission reached `peak >= COMMAND_SPIKE_MIN`; the latest
+    /// submission was not cooled down (or a recreate failure is awaiting a fresh
+    /// cooldown window).
+    Armed { peak: u32 },
+    /// A previous spike raised `peak >= COMMAND_SPIKE_MIN`, and `cool_resets`
+    /// consecutive resets (`1..COOLDOWN_RESETS`) recorded
+    /// `<= peak / COMMAND_SHRINK_FACTOR` commands.
+    Cooling { peak: u32, cool_resets: u32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PoolTrimEvent {
+    Reset { commands: u32 },
+    Recreated,
+    RecreateFailed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PoolTrimEffect {
+    ResetInPlace,
+    RecreatePool,
+    None,
+}
+
+impl PoolTrimState {
+    fn step(&mut self, event: PoolTrimEvent) -> PoolTrimEffect {
+        match (*self, event) {
+            (Self::Calm, PoolTrimEvent::Reset { commands }) => {
+                if commands >= COMMAND_SPIKE_MIN {
+                    *self = Self::Armed { peak: commands };
+                }
+                PoolTrimEffect::ResetInPlace
+            }
+            (Self::Armed { peak }, PoolTrimEvent::Reset { commands }) => {
+                let peak = peak.max(commands);
+                if commands <= peak / COMMAND_SHRINK_FACTOR {
+                    *self = Self::Cooling {
+                        peak,
+                        cool_resets: 1,
+                    };
+                } else {
+                    *self = Self::Armed { peak };
+                }
+                PoolTrimEffect::ResetInPlace
+            }
+            (Self::Cooling { peak, cool_resets }, PoolTrimEvent::Reset { commands }) => {
+                let peak = peak.max(commands);
+                if commands <= peak / COMMAND_SHRINK_FACTOR {
+                    let next = cool_resets.saturating_add(1);
+                    if next >= COOLDOWN_RESETS {
+                        *self = Self::Armed { peak };
+                        return PoolTrimEffect::RecreatePool;
+                    }
+                    *self = Self::Cooling {
+                        peak,
+                        cool_resets: next,
+                    };
+                } else {
+                    *self = Self::Armed { peak };
+                }
+                PoolTrimEffect::ResetInPlace
+            }
+            (_, PoolTrimEvent::Recreated) => {
+                *self = Self::Calm;
+                PoolTrimEffect::None
+            }
+            (Self::Cooling { peak, .. }, PoolTrimEvent::RecreateFailed) => {
+                *self = Self::Armed { peak };
+                PoolTrimEffect::None
+            }
+            (Self::Calm | Self::Armed { .. }, PoolTrimEvent::RecreateFailed) => {
+                PoolTrimEffect::None
+            }
+        }
+    }
+}
 
 impl super::Texture {
     fn map_buffer_copies<T>(&self, regions: T) -> impl Iterator<Item = vk::BufferImageCopy>
@@ -104,25 +204,99 @@ impl super::CommandEncoder {
             }
         })
     }
+
+    #[inline]
+    fn record_commands(&mut self, count: u32) {
+        self.current_submission_commands = self.current_submission_commands.saturating_add(count);
+    }
+
+    /// Resets the encoder's command pool and reclaims unused/discarded buffers.
+    ///
+    /// Separated from `crate::CommandEncoder::reset_all` so unit tests can exercise the
+    /// fallback path when `vkCreateCommandPool` fails.
+    unsafe fn reset_all_with<I, F>(&mut self, cmd_bufs: I, create_pool: F)
+    where
+        I: Iterator<Item = super::CommandBuffer>,
+        F: FnOnce(
+            &ash::Device,
+            &vk::CommandPoolCreateInfo<'_>,
+        ) -> ash::prelude::VkResult<vk::CommandPool>,
+    {
+        self.temp.clear();
+        // Framebuffers stay on the device until one of their views is destroyed
+        // (`framebuffer_cache`): recycling the encoder no longer makes them again.
+        // Rune: destroy and recreate the pool either immediately when the last submission
+        // used fewer command buffers than the pool holds (unused buffers in `self.free` or
+        // discarded buffers in `self.discarded`), or after a sustained cooldown following a
+        // command-volume spike on steady buffer-count submissions (e.g. 1-buffer frames),
+        // so drivers whose `vkTrimCommandPool` keeps peak host memory (such as NVIDIA)
+        // return it. None of the pool's buffers are pending here, which `reset_all` already
+        // requires. If creating the new pool fails, fall back to freeing any unused buffers,
+        // resetting, and trimming the existing pool (gfx-rs/wgpu#10880).
+        let commands = mem::take(&mut self.current_submission_commands);
+        let trim_effect = self.pool_trim.step(PoolTrimEvent::Reset { commands });
+        self.free.append(&mut self.discarded);
+        let has_unused_buffers = !self.free.is_empty();
+        if has_unused_buffers || trim_effect == PoolTrimEffect::RecreatePool {
+            let vk_info = vk::CommandPoolCreateInfo::default()
+                .queue_family_index(self.device.family_index)
+                .flags(vk::CommandPoolCreateFlags::TRANSIENT);
+            if let Ok(new_pool) = create_pool(&self.device.raw, &vk_info) {
+                for _ in cmd_bufs {}
+                self.free.clear();
+                unsafe { self.device.raw.destroy_command_pool(self.raw, None) };
+                self.raw = new_pool;
+                self.pool_trim.step(PoolTrimEvent::Recreated);
+                return;
+            }
+            self.pool_trim.step(PoolTrimEvent::RecreateFailed);
+            if has_unused_buffers {
+                unsafe { self.device.raw.free_command_buffers(self.raw, &self.free) };
+                self.free.clear();
+            }
+        }
+        self.free
+            .extend(cmd_bufs.into_iter().map(|cmd_buf| cmd_buf.raw));
+        let _ = unsafe {
+            self.device
+                .raw
+                .reset_command_pool(self.raw, vk::CommandPoolResetFlags::default())
+        };
+        match self.device.extension_fns.maintenance1 {
+            Some(super::ExtensionFn::Extension(ref ext)) => unsafe {
+                ext.trim_command_pool(self.raw, vk::CommandPoolTrimFlagsKHR::empty());
+            },
+            Some(super::ExtensionFn::Promoted) => unsafe {
+                self.device
+                    .raw
+                    .trim_command_pool(self.raw, vk::CommandPoolTrimFlags::empty());
+            },
+            None => {}
+        }
+    }
 }
 
 impl crate::CommandEncoder for super::CommandEncoder {
     type A = super::Api;
 
     unsafe fn begin_encoding(&mut self, label: crate::Label) -> Result<(), crate::DeviceError> {
-        if self.free.is_empty() {
-            let vk_info = vk::CommandBufferAllocateInfo::default()
-                .command_pool(self.raw)
-                .command_buffer_count(ALLOCATION_GRANULARITY);
-            let cmd_buf_vec = unsafe {
-                self.device
-                    .raw
-                    .allocate_command_buffers(&vk_info)
-                    .map_err(super::map_host_device_oom_err)?
-            };
-            self.free.extend(cmd_buf_vec);
-        }
-        let raw = self.free.pop().unwrap();
+        // Rune: allocate one command buffer at a time so pooled encoders do not hold
+        // over-allocated buffers between submissions (gfx-rs/wgpu#10880).
+        let raw = match self.free.pop() {
+            Some(raw) => raw,
+            None => {
+                let vk_info = vk::CommandBufferAllocateInfo::default()
+                    .command_pool(self.raw)
+                    .command_buffer_count(1);
+                let mut cmd_buf_vec = unsafe {
+                    self.device
+                        .raw
+                        .allocate_command_buffers(&vk_info)
+                        .map_err(super::map_host_device_oom_err)?
+                };
+                cmd_buf_vec.pop().unwrap()
+            }
+        };
 
         // Set the name unconditionally, since there might be a
         // previous name assigned to this.
@@ -137,6 +311,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         unsafe { self.device.raw.begin_command_buffer(raw, &vk_info) }
             .map_err(super::map_host_device_oom_err)?;
         self.active = raw;
+        self.record_commands(1);
 
         Ok(())
     }
@@ -167,17 +342,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
     where
         I: Iterator<Item = super::CommandBuffer>,
     {
-        self.temp.clear();
-        self.free
-            .extend(cmd_bufs.into_iter().map(|cmd_buf| cmd_buf.raw));
-        self.free.append(&mut self.discarded);
-        // Framebuffers stay on the device until one of their views is destroyed
-        // (`framebuffer_cache`): recycling the encoder no longer makes them again.
-        let _ = unsafe {
-            self.device
-                .raw
-                .reset_command_pool(self.raw, vk::CommandPoolResetFlags::default())
-        };
+        unsafe {
+            self.reset_all_with(cmd_bufs, |raw, vk_info| {
+                raw.create_command_pool(vk_info, None)
+            });
+        }
     }
 
     unsafe fn transition_buffers<'a, T>(&mut self, barriers: T)
@@ -206,6 +375,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }
 
         if !vk_barriers.is_empty() {
+            let count = u32::try_from(vk_barriers.len()).unwrap_or(u32::MAX);
             unsafe {
                 self.device.raw.cmd_pipeline_barrier(
                     self.active,
@@ -217,6 +387,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     &[],
                 )
             };
+            self.record_commands(count);
         }
     }
 
@@ -254,6 +425,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }
 
         if !vk_barriers.is_empty() {
+            let count = u32::try_from(vk_barriers.len()).unwrap_or(u32::MAX);
             unsafe {
                 self.device.raw.cmd_pipeline_barrier(
                     self.active,
@@ -265,6 +437,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     vk_barriers,
                 )
             };
+            self.record_commands(count);
         }
     }
 
@@ -307,6 +480,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     .cmd_fill_buffer(self.active, buffer.raw, range.start, range_size, 0)
             };
         }
+        self.record_commands(1);
     }
 
     unsafe fn copy_buffer_to_buffer<T>(
@@ -323,14 +497,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
             size: r.size.get(),
         });
 
+        let vk_regions = smallvec::SmallVec::<[vk::BufferCopy; 32]>::from_iter(vk_regions_iter);
         unsafe {
-            self.device.raw.cmd_copy_buffer(
-                self.active,
-                src.raw,
-                dst.raw,
-                &smallvec::SmallVec::<[vk::BufferCopy; 32]>::from_iter(vk_regions_iter),
-            )
+            self.device
+                .raw
+                .cmd_copy_buffer(self.active, src.raw, dst.raw, &vk_regions)
         };
+        self.record_commands(u32::try_from(vk_regions.len()).unwrap_or(u32::MAX));
     }
 
     unsafe fn copy_texture_to_texture<T>(
@@ -360,6 +533,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             }
         });
 
+        let vk_regions = smallvec::SmallVec::<[vk::ImageCopy; 32]>::from_iter(vk_regions_iter);
         unsafe {
             self.device.raw.cmd_copy_image(
                 self.active,
@@ -367,9 +541,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 src_layout,
                 dst.raw,
                 DST_IMAGE_LAYOUT,
-                &smallvec::SmallVec::<[vk::ImageCopy; 32]>::from_iter(vk_regions_iter),
+                &vk_regions,
             )
         };
+        self.record_commands(u32::try_from(vk_regions.len()).unwrap_or(u32::MAX));
     }
 
     unsafe fn copy_buffer_to_texture<T>(
@@ -382,15 +557,18 @@ impl crate::CommandEncoder for super::CommandEncoder {
     {
         let vk_regions_iter = dst.map_buffer_copies(regions);
 
+        let vk_regions =
+            smallvec::SmallVec::<[vk::BufferImageCopy; 32]>::from_iter(vk_regions_iter);
         unsafe {
             self.device.raw.cmd_copy_buffer_to_image(
                 self.active,
                 src.raw,
                 dst.raw,
                 DST_IMAGE_LAYOUT,
-                &smallvec::SmallVec::<[vk::BufferImageCopy; 32]>::from_iter(vk_regions_iter),
+                &vk_regions,
             )
         };
+        self.record_commands(u32::try_from(vk_regions.len()).unwrap_or(u32::MAX));
     }
 
     unsafe fn copy_texture_to_buffer<T>(
@@ -405,15 +583,18 @@ impl crate::CommandEncoder for super::CommandEncoder {
         let src_layout = conv::derive_image_layout(src_usage, src.format);
         let vk_regions_iter = src.map_buffer_copies(regions);
 
+        let vk_regions =
+            smallvec::SmallVec::<[vk::BufferImageCopy; 32]>::from_iter(vk_regions_iter);
         unsafe {
             self.device.raw.cmd_copy_image_to_buffer(
                 self.active,
                 src.raw,
                 src_layout,
                 dst.raw,
-                &smallvec::SmallVec::<[vk::BufferImageCopy; 32]>::from_iter(vk_regions_iter),
+                &vk_regions,
             )
         };
+        self.record_commands(u32::try_from(vk_regions.len()).unwrap_or(u32::MAX));
     }
 
     unsafe fn begin_query(&mut self, set: &super::QuerySet, index: u32) {
@@ -730,6 +911,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 .acceleration_structure
                 .cmd_build_acceleration_structures(self.active, &geometry_infos, &ranges_ptrs);
         }
+        self.record_commands(u32::try_from(descriptor_count).unwrap_or(u32::MAX));
     }
 
     unsafe fn place_acceleration_structure_barrier(
@@ -758,6 +940,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 &[],
             )
         };
+        self.record_commands(1);
     }
 
     unsafe fn set_acceleration_structure_dependencies(
@@ -895,6 +1078,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         };
 
         self.bind_point = vk::PipelineBindPoint::GRAPHICS;
+        self.record_commands(1);
 
         Ok(())
     }
@@ -932,6 +1116,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 dynamic_offsets,
             )
         };
+        self.record_commands(1);
     }
     unsafe fn set_immediates(
         &mut self,
@@ -948,6 +1133,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 bytemuck::cast_slice(data),
             )
         };
+        self.record_commands(1);
     }
 
     unsafe fn insert_debug_marker(&mut self, label: &str) {
@@ -1075,6 +1261,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 first_instance,
             )
         };
+        self.record_commands(1);
     }
     unsafe fn draw_indexed(
         &mut self,
@@ -1100,6 +1287,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 first_instance,
             )
         };
+        self.record_commands(1);
     }
     unsafe fn draw_mesh_tasks(
         &mut self,
@@ -1111,6 +1299,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             unsafe {
                 t.cmd_draw_mesh_tasks(self.active, group_count_x, group_count_y, group_count_z);
             };
+            self.record_commands(1);
         } else {
             panic!("Feature `MESH_SHADING` not enabled");
         }
@@ -1149,7 +1338,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     )
                 };
             }
+            self.record_commands(draw_count);
+            return;
         }
+        self.record_commands(1);
     }
     unsafe fn draw_indexed_indirect(
         &mut self,
@@ -1185,7 +1377,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     )
                 };
             }
+            self.record_commands(draw_count);
+            return;
         }
+        self.record_commands(1);
     }
     unsafe fn draw_mesh_tasks_indirect(
         &mut self,
@@ -1203,6 +1398,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     size_of::<wgt::DispatchIndirectArgs>() as u32,
                 );
             };
+            self.record_commands(1);
         } else {
             panic!("Feature `MESH_SHADING` not enabled");
         }
@@ -1229,6 +1425,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                         stride,
                     )
                 };
+                self.record_commands(1);
             }
             None => panic!("Feature `DRAW_INDIRECT_COUNT` not enabled"),
         }
@@ -1255,6 +1452,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                         stride,
                     )
                 };
+                self.record_commands(1);
             }
             None => panic!("Feature `DRAW_INDIRECT_COUNT` not enabled"),
         }
@@ -1282,6 +1480,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     size_of::<wgt::DispatchIndirectArgs>() as u32,
                 );
             };
+            self.record_commands(1);
         } else {
             panic!("Feature `MESH_SHADING` not enabled");
         }
@@ -1294,6 +1493,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         desc: &crate::ComputePassDescriptor<'_, super::QuerySet>,
     ) {
         self.bind_point = vk::PipelineBindPoint::COMPUTE;
+        self.record_commands(1);
         if let Some(label) = desc.label {
             unsafe { self.begin_debug_marker(label) };
             self.rpass_debug_marker_active = true;
@@ -1335,6 +1535,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 .raw
                 .cmd_dispatch(self.active, count[0], count[1], count[2])
         };
+        self.record_commands(1);
     }
     unsafe fn dispatch_workgroups_indirect(
         &mut self,
@@ -1346,12 +1547,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 .raw
                 .cmd_dispatch_indirect(self.active, buffer.raw, offset)
         }
+        self.record_commands(1);
     }
 
     // ray tracing
 
     unsafe fn begin_ray_tracing_pass(&mut self, desc: &crate::RayTracingPassDescriptor<'_>) {
         self.bind_point = vk::PipelineBindPoint::RAY_TRACING_KHR;
+        self.record_commands(1);
         if let Some(label) = desc.label {
             unsafe { self.begin_debug_marker(label) };
             self.rpass_debug_marker_active = true;
@@ -1424,6 +1627,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 count[2],
             )
         };
+        self.record_commands(1);
     }
 
     unsafe fn set_ray_tracing_pipeline(&mut self, pipeline: &super::RayTracingPipeline) {
@@ -1471,6 +1675,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     },
                 );
         }
+        self.record_commands(1);
     }
 }
 
@@ -1480,4 +1685,443 @@ fn check_dst_image_layout() {
         conv::derive_image_layout(wgt::TextureUses::COPY_DST, wgt::TextureFormat::Rgba8Unorm),
         DST_IMAGE_LAYOUT
     );
+}
+
+#[cfg(test)]
+mod pool_trim_tests {
+    use alloc::vec::Vec;
+
+    use crate::{Adapter as _, CommandEncoder as _, Device as _, Instance as _};
+
+    static VULKAN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn open_test_encoder() -> Option<(
+        super::super::Instance,
+        crate::OpenDevice<super::super::Api>,
+        super::super::CommandEncoder,
+    )> {
+        let instance = match unsafe {
+            super::super::Instance::init(&crate::InstanceDescriptor {
+                name: "vulkan-pool-trim-test",
+                flags: wgt::InstanceFlags::empty(),
+                memory_budget_thresholds: Default::default(),
+                backend_options: Default::default(),
+                telemetry: None,
+                display: None,
+            })
+        } {
+            Ok(instance) => instance,
+            Err(err) => {
+                std::eprintln!("skipping Vulkan pool trim test: no Vulkan instance ({err})");
+                return None;
+            }
+        };
+        let mut adapters = unsafe { instance.enumerate_adapters(None) };
+        if adapters.is_empty() {
+            std::eprintln!("skipping Vulkan pool trim test: no Vulkan adapters");
+            return None;
+        }
+        let idx = adapters
+            .iter()
+            .position(|a| a.info.device_type == wgt::DeviceType::Cpu)
+            .unwrap_or(0);
+        let exposed = adapters.swap_remove(idx);
+        std::eprintln!(
+            "testing Vulkan pool trim on: {} ({:?}, {})",
+            exposed.info.name,
+            exposed.info.device_type,
+            exposed.info.driver_info
+        );
+        let open = unsafe {
+            exposed.adapter.open(
+                wgt::Features::empty(),
+                &wgt::Limits::downlevel_defaults(),
+                &wgt::MemoryHints::default(),
+            )
+        }
+        .expect("open Vulkan device");
+        let encoder = unsafe {
+            open.device
+                .create_command_encoder(&crate::CommandEncoderDescriptor {
+                    label: None,
+                    queue: &open.queue,
+                })
+        }
+        .expect("create Vulkan command encoder");
+        Some((instance, open, encoder))
+    }
+
+    fn run_submission(encoder: &mut super::super::CommandEncoder, passes: usize) -> usize {
+        let mut buffers = Vec::with_capacity(passes);
+        for _ in 0..passes {
+            // SAFETY: encoder is closed before each begin_encoding and open before end_encoding.
+            unsafe {
+                encoder.begin_encoding(None).unwrap();
+                buffers.push(encoder.end_encoding().unwrap());
+            }
+        }
+        // SAFETY: encoder is closed and all buffers were produced by this encoder and never submitted.
+        unsafe { encoder.reset_all(buffers.into_iter()) };
+        encoder.free.len()
+    }
+
+    #[test]
+    fn pooled_encoder_reclaims_unused_command_buffers() {
+        let _guard = VULKAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_instance, _open, mut encoder)) = open_test_encoder() else {
+            return;
+        };
+
+        if encoder
+            .device
+            .enabled_extensions
+            .contains(&ash::khr::maintenance1::NAME)
+        {
+            assert!(matches!(
+                encoder.device.extension_fns.maintenance1,
+                Some(super::super::ExtensionFn::Extension(_))
+            ));
+        } else if encoder.device.instance.instance_api_version >= super::vk::API_VERSION_1_1 {
+            assert!(matches!(
+                encoder.device.extension_fns.maintenance1,
+                Some(super::super::ExtensionFn::Promoted)
+            ));
+        } else {
+            assert!(encoder.device.extension_fns.maintenance1.is_none());
+        }
+
+        let pool_initial = encoder.raw;
+        let busy = run_submission(&mut encoder, 51);
+        assert_eq!(busy, 51, "should allocate one command buffer at a time");
+        assert_eq!(
+            encoder.raw, pool_initial,
+            "growing submission should reuse the existing command pool"
+        );
+
+        let first_shrink = run_submission(&mut encoder, 1);
+        let pool_after_shrink = encoder.raw;
+        assert_ne!(
+            pool_after_shrink, pool_initial,
+            "shrinking submission should recreate the command pool"
+        );
+        assert_eq!(
+            first_shrink, 0,
+            "recreated command pool should start without cached command buffers"
+        );
+
+        let mut after = first_shrink;
+        for _ in 0..999 {
+            after = run_submission(&mut encoder, 1);
+            assert_eq!(
+                encoder.raw, pool_after_shrink,
+                "steady-state submissions should reuse the recreated command pool"
+            );
+        }
+        std::eprintln!(
+            "free command buffers: {busy} after 51-pass submission, {after} after 1000 one-pass submissions"
+        );
+        assert_eq!(
+            after, 1,
+            "unused command buffers from busy submission should be freed (kept {after} of {busy})"
+        );
+
+        // Discarded encodings should also trigger pool recreation instead of accumulating.
+        let pool_before_discard = encoder.raw;
+        unsafe {
+            encoder.begin_encoding(None).unwrap();
+            encoder.discard_encoding();
+            encoder.reset_all(core::iter::empty());
+        }
+        assert_ne!(
+            encoder.raw, pool_before_discard,
+            "discarded command buffers should recreate the command pool"
+        );
+        assert_eq!(
+            encoder.free.len(),
+            0,
+            "discarded and unused command buffers should be freed on empty reset_all"
+        );
+
+        // Encoding continues to work cleanly after recreating to zero.
+        let reused = run_submission(&mut encoder, 2);
+        assert_eq!(reused, 2);
+    }
+
+    #[test]
+    fn pool_recreate_failure_falls_back_to_free_and_trim() {
+        let _guard = VULKAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_instance, _open, mut encoder)) = open_test_encoder() else {
+            return;
+        };
+
+        let busy = run_submission(&mut encoder, 51);
+        assert_eq!(busy, 51);
+        let pool_before = encoder.raw;
+
+        // Encode one command buffer (leaving 50 unused in `encoder.free`), then fail pool creation.
+        let buf = unsafe {
+            encoder.begin_encoding(None).unwrap();
+            encoder.end_encoding().unwrap()
+        };
+        unsafe {
+            encoder.reset_all_with(core::iter::once(buf), |_, _| {
+                Err(super::vk::Result::ERROR_OUT_OF_HOST_MEMORY)
+            });
+        }
+
+        assert_eq!(
+            encoder.raw, pool_before,
+            "existing command pool must be preserved when creating a replacement fails"
+        );
+        assert_eq!(
+            encoder.free.len(),
+            1,
+            "fallback path should free unused command buffers and keep the submitted one"
+        );
+        assert!(encoder.discarded.is_empty());
+
+        // Subsequent submissions continue to work cleanly on the retained pool.
+        let reused = run_submission(&mut encoder, 2);
+        assert_eq!(reused, 2);
+        assert_eq!(encoder.raw, pool_before);
+    }
+
+    #[test]
+    fn pool_trim_state_recreates_after_32_cooled_resets() {
+        use super::{
+            PoolTrimEffect, PoolTrimEvent, PoolTrimState, COMMAND_SHRINK_FACTOR, COMMAND_SPIKE_MIN,
+            COOLDOWN_RESETS,
+        };
+
+        let mut state = PoolTrimState::default();
+        assert_eq!(state, PoolTrimState::Calm);
+
+        // Below spike threshold stays Calm indefinitely.
+        assert_eq!(
+            state.step(PoolTrimEvent::Reset {
+                commands: COMMAND_SPIKE_MIN - 1
+            }),
+            PoolTrimEffect::ResetInPlace
+        );
+        assert_eq!(state, PoolTrimState::Calm);
+        for _ in 0..COOLDOWN_RESETS * 2 {
+            assert_eq!(
+                state.step(PoolTrimEvent::Reset { commands: 0 }),
+                PoolTrimEffect::ResetInPlace
+            );
+            assert_eq!(state, PoolTrimState::Calm);
+        }
+
+        // Exact threshold arms the state machine.
+        assert_eq!(
+            state.step(PoolTrimEvent::Reset {
+                commands: COMMAND_SPIKE_MIN
+            }),
+            PoolTrimEffect::ResetInPlace
+        );
+        assert_eq!(
+            state,
+            PoolTrimState::Armed {
+                peak: COMMAND_SPIKE_MIN
+            }
+        );
+
+        // One above the cooled cutoff keeps it Armed without starting cooldown.
+        let cooled_cutoff = COMMAND_SPIKE_MIN / COMMAND_SHRINK_FACTOR;
+        assert_eq!(
+            state.step(PoolTrimEvent::Reset {
+                commands: cooled_cutoff + 1
+            }),
+            PoolTrimEffect::ResetInPlace
+        );
+        assert_eq!(
+            state,
+            PoolTrimState::Armed {
+                peak: COMMAND_SPIKE_MIN
+            }
+        );
+
+        // 31 consecutive cooled resets stay ResetInPlace; 32nd returns RecreatePool.
+        for expected in 1..COOLDOWN_RESETS {
+            assert_eq!(
+                state.step(PoolTrimEvent::Reset {
+                    commands: cooled_cutoff
+                }),
+                PoolTrimEffect::ResetInPlace
+            );
+            assert_eq!(
+                state,
+                PoolTrimState::Cooling {
+                    peak: COMMAND_SPIKE_MIN,
+                    cool_resets: expected,
+                }
+            );
+        }
+        assert_eq!(
+            state.step(PoolTrimEvent::Reset {
+                commands: cooled_cutoff
+            }),
+            PoolTrimEffect::RecreatePool
+        );
+
+        // RecreateFailed preserves peak and requires a full fresh cooldown window.
+        assert_eq!(
+            state.step(PoolTrimEvent::RecreateFailed),
+            PoolTrimEffect::None
+        );
+        assert_eq!(
+            state,
+            PoolTrimState::Armed {
+                peak: COMMAND_SPIKE_MIN
+            }
+        );
+        for expected in 1..COOLDOWN_RESETS {
+            assert_eq!(
+                state.step(PoolTrimEvent::Reset { commands: 1 }),
+                PoolTrimEffect::ResetInPlace
+            );
+            assert_eq!(
+                state,
+                PoolTrimState::Cooling {
+                    peak: COMMAND_SPIKE_MIN,
+                    cool_resets: expected,
+                }
+            );
+        }
+        assert_eq!(
+            state.step(PoolTrimEvent::Reset { commands: 1 }),
+            PoolTrimEffect::RecreatePool
+        );
+
+        // Recreated returns to Calm and clears peak.
+        assert_eq!(state.step(PoolTrimEvent::Recreated), PoolTrimEffect::None);
+        assert_eq!(state, PoolTrimState::Calm);
+        for _ in 0..COOLDOWN_RESETS * 2 {
+            assert_eq!(
+                state.step(PoolTrimEvent::Reset { commands: 1 }),
+                PoolTrimEffect::ResetInPlace
+            );
+            assert_eq!(state, PoolTrimState::Calm);
+        }
+    }
+
+    #[test]
+    fn pool_trim_state_resets_cooldown_on_interruption_and_handles_u32_max() {
+        use super::{
+            PoolTrimEffect, PoolTrimEvent, PoolTrimState, COMMAND_SHRINK_FACTOR, COOLDOWN_RESETS,
+        };
+
+        let mut state = PoolTrimState::default();
+        state.step(PoolTrimEvent::Reset { commands: 1000 });
+        for _ in 0..10 {
+            assert_eq!(
+                state.step(PoolTrimEvent::Reset { commands: 100 }),
+                PoolTrimEffect::ResetInPlace
+            );
+        }
+        assert_eq!(
+            state,
+            PoolTrimState::Cooling {
+                peak: 1000,
+                cool_resets: 10
+            }
+        );
+
+        // Non-cool submission interrupts cooldown back to Armed, preserving peak.
+        assert_eq!(
+            state.step(PoolTrimEvent::Reset { commands: 251 }),
+            PoolTrimEffect::ResetInPlace
+        );
+        assert_eq!(state, PoolTrimState::Armed { peak: 1000 });
+
+        // Higher spike during Cooling raises peak and resets cooldown.
+        state.step(PoolTrimEvent::Reset { commands: 100 });
+        assert_eq!(
+            state.step(PoolTrimEvent::Reset { commands: 2000 }),
+            PoolTrimEffect::ResetInPlace
+        );
+        assert_eq!(state, PoolTrimState::Armed { peak: 2000 });
+
+        // Shrink-triggered Recreated clears state even from Cooling.
+        state.step(PoolTrimEvent::Reset { commands: 100 });
+        assert_eq!(state.step(PoolTrimEvent::Recreated), PoolTrimEffect::None);
+        assert_eq!(state, PoolTrimState::Calm);
+
+        // u32::MAX peak uses exact division without overflow.
+        state.step(PoolTrimEvent::Reset { commands: u32::MAX });
+        assert_eq!(state, PoolTrimState::Armed { peak: u32::MAX });
+        let cutoff = u32::MAX / COMMAND_SHRINK_FACTOR;
+        state.step(PoolTrimEvent::Reset {
+            commands: cutoff + 1,
+        });
+        assert_eq!(state, PoolTrimState::Armed { peak: u32::MAX });
+        for _ in 1..COOLDOWN_RESETS {
+            assert_eq!(
+                state.step(PoolTrimEvent::Reset { commands: cutoff }),
+                PoolTrimEffect::ResetInPlace
+            );
+        }
+        assert_eq!(
+            state.step(PoolTrimEvent::Reset { commands: cutoff }),
+            PoolTrimEffect::RecreatePool
+        );
+    }
+
+    #[test]
+    fn single_buffer_command_spike_recreates_pool_after_cooldown() {
+        let _guard = VULKAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_instance, _open, mut encoder)) = open_test_encoder() else {
+            return;
+        };
+
+        let pool_initial = encoder.raw;
+        // Single-buffer submission with a command spike (>= 512 commands).
+        let spike_buf = unsafe {
+            encoder.begin_encoding(None).unwrap();
+            encoder.record_commands(super::COMMAND_SPIKE_MIN);
+            encoder.end_encoding().unwrap()
+        };
+        unsafe { encoder.reset_all(core::iter::once(spike_buf)) };
+        assert_eq!(encoder.raw, pool_initial);
+        assert_eq!(encoder.free.len(), 1);
+
+        // 31 quiet single-buffer resets keep the existing pool (`self.free` is empty at reset).
+        for _ in 1..super::COOLDOWN_RESETS {
+            let free = run_submission(&mut encoder, 1);
+            assert_eq!(free, 1);
+            assert_eq!(encoder.raw, pool_initial);
+        }
+
+        // First inject a creation failure on the 32nd reset (with empty `self.free`).
+        let buf = unsafe {
+            encoder.begin_encoding(None).unwrap();
+            encoder.end_encoding().unwrap()
+        };
+        unsafe {
+            encoder.reset_all_with(core::iter::once(buf), |_, _| {
+                Err(super::vk::Result::ERROR_OUT_OF_HOST_MEMORY)
+            });
+        }
+        assert_eq!(encoder.raw, pool_initial);
+        assert_eq!(encoder.free.len(), 1);
+        assert_eq!(
+            encoder.pool_trim,
+            super::PoolTrimState::Armed {
+                peak: super::COMMAND_SPIKE_MIN + 1
+            }
+        );
+
+        // Next 31 quiet resets wait out a full cooldown; 32nd recreates the pool.
+        for _ in 1..super::COOLDOWN_RESETS {
+            run_submission(&mut encoder, 1);
+            assert_eq!(encoder.raw, pool_initial);
+        }
+        let free_after = run_submission(&mut encoder, 1);
+        assert_ne!(
+            encoder.raw, pool_initial,
+            "single-buffer spike should recreate the pool after cooldown"
+        );
+        assert_eq!(free_after, 0);
+        assert_eq!(encoder.pool_trim, super::PoolTrimState::Calm);
+    }
 }

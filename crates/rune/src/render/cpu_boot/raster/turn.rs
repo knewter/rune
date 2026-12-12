@@ -8,7 +8,7 @@ use super::super::bin::{Bins, Show, TILE_H, TILE_W};
 use super::super::shade::Clip;
 use super::super::{Scene, Target};
 use super::{Exec, Painter, hole_alpha};
-use crate::render::{Instance, Kind, NO_CLIP};
+use crate::render::Instance;
 
 /// A turned layer's contents, painted upright: premultiplied B, G, R, A bytes, a row of
 /// `target`'s width after another. They're 8-bit, not half floats like the GPU's `Rgba16Float`
@@ -37,7 +37,7 @@ pub(super) fn prerender(scene: &Scene<'_>, bins: &Bins, tiles: &[u32], exec: &dy
         let (w, h) = ((t[2] - t[0]) as u32, (t[3] - t[1]) as u32);
         let d = [-t[0] as f32, -t[1] as f32];
         let moved: Vec<Instance> = scene.instances[l.begin as usize + 1..l.end as usize].iter().map(|i| shifted(i, d)).collect();
-        let part = scene.part(&moved, (w, h));
+        let part = scene.part(&moved, (w, h), l.begin + 1);
         let part_bins = Bins::of(&part);
         let mut px = vec![0u8; w as usize * h as usize * 4];
         let all: Vec<u32> = (0..part_bins.tile_count() as u32).collect();
@@ -48,32 +48,10 @@ pub(super) fn prerender(scene: &Scene<'_>, bins: &Bins, tiles: &[u32], exec: &dy
     out
 }
 
-/// `i` moved by `d` (whole pixels): every position it holds, its rect's and its clip's and
-/// those some kinds keep elsewhere.
+/// `i` moved by `d` (whole pixels): every position it holds (`Instance::translate`).
 fn shifted(i: &Instance, d: [f32; 2]) -> Instance {
     let mut m = *i;
-    m.rect[0] += d[0];
-    m.rect[1] += d[1];
-    if m.clip != NO_CLIP { m.clip = [m.clip[0] + d[0], m.clip[1] + d[1], m.clip[2] + d[0], m.clip[3] + d[1]]; }
-    let pair = |v: &mut [f32; 4]| { v[0] += d[0]; v[1] += d[1]; };
-    match i.kind() {
-        // A glyph drawn from its outline keeps its origin in `radii.xy`.
-        Some(Kind::Glyph) if i.radii[3] > 0.0 => pair(&mut m.radii),
-        // A wrapped image keeps its placement rect in `border.xy` (`shade::image`); an
-        // unwrapped one ignores `border`.
-        Some(Kind::Image) => pair(&mut m.border),
-        Some(Kind::Segment) => m.radii = [m.radii[0] + d[0], m.radii[1] + d[1], m.radii[2] + d[0], m.radii[3] + d[1]],
-        Some(Kind::Triangle) => {
-            m.radii = [m.radii[0] + d[0], m.radii[1] + d[1], m.radii[2] + d[0], m.radii[3] + d[1]];
-            pair(&mut m.uv);
-        }
-        Some(Kind::Layer) => {
-            // A cached scope's `radii` name its node; any other's are its hole.
-            if i.params[3] != 1.0 { pair(&mut m.radii); }
-            if i.border[1] != 0.0 { m.border[2] += d[0]; m.border[3] += d[1]; }
-        }
-        _ => {}
-    }
+    m.translate(d[0], d[1]);
     m
 }
 
@@ -85,7 +63,7 @@ impl Painter<'_, '_> {
         let l = self.bins.layers[plan];
         let Some(turn) = l.turn else { return };
         let begin = &self.scene.instances[l.begin as usize];
-        let clip = Clip::of_stops(begin, self.scene.fade_stops);
+        let clip = Clip::of_stops(begin, begin.layer_fade_stops().unwrap_or(self.scene.fade_stops));
         let opacity = begin.fill[3];
         let ([c, s], pivot) = (turn.cs, turn.pivot);
         let (w, h) = (t.target[2] - t.target[0], t.target[3] - t.target[1]);
@@ -105,10 +83,14 @@ impl Painter<'_, '_> {
                 let f = [local[0] - base[0], local[1] - base[1]];
                 let (bx, by) = (base[0] as i32, base[1] as i32);
                 let color = mix(mix(texel(bx, by), texel(bx + 1, by), f[0]), mix(texel(bx, by + 1), texel(bx + 1, by + 1), f[0]), f[1]);
-                if color == [0.0; 4] { continue; }
+                let mode = l.blend_mode;
+                let skip_zero = mode.preserves_transparent_source();
+                if skip_zero && color == [0.0; 4] { continue; }
                 let a = opacity * clip.alpha(p) * hole_alpha(p, l.hole);
                 let out = color.map(|v| v * a);
-                if out != [0.0; 4] { self.put(x, y, out); }
+                if !skip_zero || out != [0.0; 4] {
+                    if mode.is_normal() { self.put(x, y, out); } else { self.put_mode(x, y, out, mode); }
+                }
             }
         }
     }

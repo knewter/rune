@@ -45,11 +45,80 @@ fn dirty_rect_row_slice_clamps_bounds_and_computes_tight_row_range() {
 }
 
 #[test]
+fn cpu_strip_height_caps_at_256_rows_and_strip_slices_cover_rects_exactly() {
+    assert_eq!(CPU_IMAGE_STRIP_MAX_ROWS, 256);
+    assert_eq!(cpu_strip_height(1), 1);
+    assert_eq!(cpu_strip_height(120), 120);
+    assert_eq!(cpu_strip_height(256), 256);
+    assert_eq!(cpu_strip_height(2796), 256);
+
+    // Full 3x iPhone viewport (1290 x 2796): 10 strips of 256 rows + final 236-row strip = 11 chunks.
+    let full: Vec<_> = dirty_rect_strip_slices(1290, 2796, [0, 0, 1290, 2796], CPU_IMAGE_STRIP_MAX_ROWS).collect();
+    assert_eq!(full.len(), 11);
+    let mut expected_y = 0u32;
+    for (idx, strip) in full.iter().enumerate() {
+        let expected_h = if idx < 10 { 256 } else { 236 };
+        assert_eq!(strip.x0, 0);
+        assert_eq!(strip.rw, 1290);
+        assert_eq!(strip.y0, expected_y);
+        assert_eq!(strip.rh, expected_h);
+        assert!(strip.rh <= CPU_IMAGE_STRIP_MAX_ROWS);
+        assert_eq!(strip.byte_start, expected_y as usize * 1290 * 4);
+        assert_eq!(strip.byte_end, (expected_y + expected_h) as usize * 1290 * 4);
+        expected_y += expected_h;
+    }
+    assert_eq!(expected_y, 2796);
+
+    // Partial dirty rect with non-zero x0 and y0 spanning 3 strips: [100, 300, 500, 900) on 1290 x 2796.
+    let partial: Vec<_> = dirty_rect_strip_slices(1290, 2796, [100, 300, 500, 900], CPU_IMAGE_STRIP_MAX_ROWS).collect();
+    assert_eq!(
+        partial,
+        vec![
+            DirtyRectUpload {
+                x0: 100,
+                y0: 300,
+                rw: 400,
+                rh: 256,
+                byte_start: 300 * 1290 * 4,
+                byte_end: 556 * 1290 * 4,
+            },
+            DirtyRectUpload {
+                x0: 100,
+                y0: 556,
+                rw: 400,
+                rh: 256,
+                byte_start: 556 * 1290 * 4,
+                byte_end: 812 * 1290 * 4,
+            },
+            DirtyRectUpload {
+                x0: 100,
+                y0: 812,
+                rw: 400,
+                rh: 88,
+                byte_start: 812 * 1290 * 4,
+                byte_end: 900 * 1290 * 4,
+            },
+        ],
+    );
+
+    // Exact multiple of 256 rows and out-of-bounds clamping produce exact non-empty strips.
+    let exact: Vec<_> = dirty_rect_strip_slices(64, 600, [8, 12, 80, 524], CPU_IMAGE_STRIP_MAX_ROWS).collect();
+    assert_eq!(exact.len(), 2);
+    assert_eq!((exact[0].x0, exact[0].y0, exact[0].rw, exact[0].rh), (8, 12, 56, 256));
+    assert_eq!((exact[1].x0, exact[1].y0, exact[1].rw, exact[1].rh), (8, 268, 56, 256));
+
+    // Empty, inverted, out-of-bounds, or zero-height strip cap yield zero slices.
+    assert!(dirty_rect_strip_slices(64, 64, [10, 10, 10, 20], 256).next().is_none());
+    assert!(dirty_rect_strip_slices(64, 64, [0, 0, 64, 64], 0).next().is_none());
+}
+
+#[test]
 fn classify_cpu_needs_gpu_degrades_all_degradable_and_holds_non_degradable() {
     for reason in [
         NeedsGpu::LinearBlend,
         NeedsGpu::NativeSurface,
         NeedsGpu::LayerBlur,
+        NeedsGpu::ElementShader,
         NeedsGpu::TurnedLayer,
         NeedsGpu::BackdropBlur,
         NeedsGpu::Effect,
@@ -77,6 +146,8 @@ fn needs_gpu_log_mask_reports_each_reason_once() {
     let mut mask = NeedsGpuLogMask::default();
     assert!(mask.note(NeedsGpu::LayerBlur));
     assert!(!mask.note(NeedsGpu::LayerBlur));
+    assert!(mask.note(NeedsGpu::ElementShader));
+    assert!(!mask.note(NeedsGpu::ElementShader));
     assert!(mask.note(NeedsGpu::TurnedLayer));
     assert!(!mask.note(NeedsGpu::TurnedLayer));
     assert!(mask.note(NeedsGpu::SlugText));
@@ -90,14 +161,73 @@ fn handover_drift_and_pending_gpu_gating_respect_degraded_and_blocked_frames() {
     assert!(!should_count_handover_drift(false, false));
     assert!(!should_count_handover_drift(false, true));
 
-    // Normal CPU-first waits for frame 1 to present before taking GPU.
-    assert!(!can_take_pending_gpu(false, false, true, true, false, true));
-    assert!(can_take_pending_gpu(true, false, true, true, false, true));
-    // Non-degradable NeedsGpu on frame 1 unblocks GPU takeover so the page does not deadlock blank.
-    assert!(can_take_pending_gpu(false, true, true, true, false, true));
-    // Failed CPU-only pages never take GPU unless WebGL2 is restoring.
-    assert!(!can_take_pending_gpu(true, true, true, false, false, true));
-    assert!(can_take_pending_gpu(true, false, true, false, true, true));
+    use super::super::draw_mode::CpuReason;
+
+    // Normal CPU-first (Auto and Gpu) waits for frame 1 to present before taking GPU.
+    let boot = WebDrawMode::Cpu(CpuReason::PendingGpu);
+    for start in [WebStart::CpuFirst, WebStart::CpuFirstGpu] {
+        assert!(!can_take_pending_gpu(false, false, start, boot, false));
+        assert!(can_take_pending_gpu(true, false, start, boot, false));
+        // Non-degradable NeedsGpu on frame 1 unblocks GPU takeover so the page does not deadlock blank.
+        assert!(can_take_pending_gpu(false, true, start, boot, false));
+        // Non-PendingGpu CPU pages never take initial GPU unless WebGL2 is restoring.
+        let lost = WebDrawMode::Cpu(CpuReason::WebGlLost);
+        assert!(!can_take_pending_gpu(true, true, start, lost, false));
+        assert!(can_take_pending_gpu(true, false, start, lost, true));
+    }
+}
+
+#[test]
+fn pending_gpu_gating_must_not_change_across_all_neighbouring_flags() {
+    use super::super::draw_mode::CpuReason;
+
+    let all_modes = [
+        WebDrawMode::Cpu(CpuReason::PendingGpu),
+        WebDrawMode::Cpu(CpuReason::CpuOnly),
+        WebDrawMode::Cpu(CpuReason::InitFailed),
+        WebDrawMode::Cpu(CpuReason::ShaderFailed),
+        WebDrawMode::Cpu(CpuReason::HandoverTimedOut),
+        WebDrawMode::Cpu(CpuReason::WebGlLost),
+        WebDrawMode::Cpu(CpuReason::WebGpuRecovering),
+        WebDrawMode::Cpu(CpuReason::WebGpuExhausted),
+        WebDrawMode::HandingOver,
+        WebDrawMode::Gpu,
+        WebDrawMode::ContextLost,
+        WebDrawMode::TerminalFailed,
+        WebDrawMode::Moving,
+    ];
+    // Exhaustive truth-table guard matching origin/dev's `failed: bool` gating:
+    // - Neither presented nor cpu_blocked_on_gpu never takes GPU (even while restoring).
+    // - Non-CpuFirst (CpuOnly / GpuFirst) never takes initial GPU, only WebGL2 restore.
+    // - Draw states outside Cpu | ContextLost never take GPU even while webgl_restoring.
+    for presented in [false, true] {
+        for cpu_blocked_on_gpu in [false, true] {
+            for start in [WebStart::CpuFirst, WebStart::CpuFirstGpu, WebStart::CpuOnly, WebStart::GpuFirst] {
+                for mode in all_modes {
+                    for webgl_restoring in [false, true] {
+                        let is_cpu_first = start.is_cpu_first();
+                        let cpu_not_failed = mode == WebDrawMode::Cpu(CpuReason::PendingGpu);
+                        let is_cpu_or_context_lost =
+                            matches!(mode, WebDrawMode::Cpu(_) | WebDrawMode::ContextLost);
+                        let expected = (presented || cpu_blocked_on_gpu)
+                            && ((is_cpu_first && cpu_not_failed)
+                                || (webgl_restoring && is_cpu_or_context_lost));
+                        assert_eq!(
+                            can_take_pending_gpu(
+                                presented,
+                                cpu_blocked_on_gpu,
+                                start,
+                                mode,
+                                webgl_restoring,
+                            ),
+                            expected,
+                            "mismatch for ({presented}, {cpu_blocked_on_gpu}, {start:?}, {mode:?}, {webgl_restoring})",
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -140,4 +270,376 @@ fn degraded_fallback_paints_live_blurred_scene_without_freezing() {
     assert!(!painted2.rects.is_empty());
     let second_px = [buf[0], buf[1], buf[2], buf[3]];
     assert!(second_px[0] > second_px[2], "expected blue-dominant BGRA pixel, got {second_px:?}");
+}
+
+#[test]
+fn pending_gpu_boot_dpr_cap_limits_backing_buffer_to_2x_and_upgrades_on_permanent_cpu() {
+    use super::super::draw_mode::CpuReason;
+
+    assert_eq!(CPU_BOOT_MAX_DPR, 2.0);
+    assert!(cpu_reason_caps_boot_dpr(CpuReason::PendingGpu));
+    for permanent in [
+        CpuReason::CpuOnly,
+        CpuReason::InitFailed,
+        CpuReason::ShaderFailed,
+        CpuReason::HandoverTimedOut,
+        CpuReason::WebGlLost,
+        CpuReason::WebGpuRecovering,
+        CpuReason::WebGpuExhausted,
+    ] {
+        assert!(!cpu_reason_caps_boot_dpr(permanent), "{permanent:?} must render at full native DPR");
+    }
+
+    // High-DPR displays cap at 2.0x only while temporary boot cap is active.
+    assert_eq!(cpu_backing_scale(3.0, true), 2.0);
+    assert_eq!(cpu_backing_scale(2.5, true), 2.0);
+    assert_eq!(cpu_backing_scale(3.0, false), 3.0);
+    assert_eq!(cpu_backing_scale(2.0, true), 2.0);
+    assert_eq!(cpu_backing_scale(1.5, true), 1.5);
+    assert_eq!(cpu_backing_scale(1.0, true), 1.0);
+    assert!(cpu_backing_scale(f32::NAN, true).is_nan());
+    assert_eq!(cpu_backing_scale(f32::INFINITY, true), f32::INFINITY);
+
+    // 3x iPhone Pro Max (440 x 956 CSS pt -> 1320 x 2868 native px): capped at 2.0x -> 880 x 1912,
+    // saving 8,412,800 bytes (~8.4 MB, 55.6%) of permanent Wasm linear memory.
+    let native_phone = (1320, 2868);
+    let capped_phone = cpu_backing_size(native_phone, 3.0, cpu_backing_scale(3.0, true));
+    assert_eq!(capped_phone, (880, 1912));
+    let native_bytes = native_phone.0 as usize * native_phone.1 as usize * 4;
+    let capped_bytes = capped_phone.0 as usize * capped_phone.1 as usize * 4;
+    assert_eq!(native_bytes - capped_bytes, 8_412_800);
+    assert_eq!(cpu_backing_size(native_phone, 3.0, cpu_backing_scale(3.0, false)), native_phone);
+
+    // 3x 5K Retina (5120 x 2880 native px): capped at 2.0x -> 3413 x 1920 (~32.8 MB saved).
+    let capped_5k = cpu_backing_size((5120, 2880), 3.0, 2.0);
+    assert_eq!(capped_5k, (3413, 1920));
+
+    // Upgrade redraw triggers when permanent fallback leaves a boot-capped size behind.
+    assert!(cpu_needs_dpr_upgrade_redraw(capped_phone, native_phone));
+    assert!(!cpu_needs_dpr_upgrade_redraw(native_phone, native_phone));
+    assert!(!cpu_needs_dpr_upgrade_redraw((0, 0), native_phone));
+
+    // Handover drift skips mismatched boot-capped CPU vs full-DPR GPU buffer sizes.
+    assert!(should_count_handover_drift_for_size(true, false, native_phone, native_phone));
+    assert!(!should_count_handover_drift_for_size(true, false, capped_phone, native_phone));
+    assert!(!should_count_handover_drift_for_size(true, true, native_phone, native_phone));
+    assert!(!should_count_handover_drift_for_size(false, false, native_phone, native_phone));
+}
+
+#[test]
+fn paint_at_scale_renders_2x_boot_cpu_frame_while_preserving_3x_runtime_scale() {
+    let mut rt = Runtime::new(
+        (),
+        |_, _| el().size(40.0, 20.0).fill(Color { r: 0.2, g: 0.6, b: 0.9, a: 1.0 }),
+        (40.0, 20.0),
+        Env::new(true, 3.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.core().env.scale, 3.0);
+
+    let boot_scale = cpu_backing_scale(
+        rt.core().env.scale,
+        cpu_reason_caps_boot_dpr(super::super::draw_mode::CpuReason::PendingGpu),
+    );
+    assert_eq!(boot_scale, 2.0);
+    let scaled = rt.core_mut().paint_at_scale(boot_scale).expect("2x boot paint");
+    assert_eq!(scaled.size, (80, 40));
+    assert_eq!(scaled.scale, 2.0);
+    assert_eq!(rt.core().env.scale, 3.0, "boot cap must keep runtime CSS/input scale at native 3.0x");
+
+    let mut painter = CpuPainter::new(1);
+    let mut boot_buf = vec![0u8; 80 * 40 * 4];
+    let scene = Scene::new(
+        &scaled.instances,
+        &rt.core().text.atlas,
+        &rt.core().images,
+        scaled.size,
+        rt.core().clear_color(),
+    )
+    .srgb_blend(scaled.srgb_blend)
+    .fade_stops(scaled.fade_stops)
+    .backdrop_filters(&scaled.backdrop_filters)
+    .lcd(false);
+    let painted = painter.paint(&scene, &mut Target::new(&mut boot_buf, 80, 40)).expect("2x CPU paint");
+    assert!(!painted.rects.is_empty());
+    assert_eq!(boot_buf[3], 255);
+
+    // Recording presented damage at effective_scale (2.0x) reports exact logical CSS points
+    // ([0, 0, 40, 20]) instead of shrinking by native 3.0x scale.
+    rt.core_mut().record_presented_damage_u32_at_scale(&painted.rects, scaled.scale);
+    assert_eq!(
+        rt.frame_damage().presented,
+        Some(crate::runtime::PresentedDamage::Rects(vec![[0.0, 0.0, 40.0, 20.0]])),
+    );
+    rt.core_mut().record_presented_damage_u32_at_scale(&[[20, 10, 60, 30]], scaled.scale);
+    assert_eq!(
+        rt.frame_damage().presented,
+        Some(crate::runtime::PresentedDamage::Rects(vec![[10.0, 5.0, 20.0, 10.0]])),
+    );
+}
+
+#[test]
+fn cpu_canvas_hide_releases_backing_and_next_paint_reallocates_cleanly() {
+    const NATIVE_SIZE: (u32, u32) = (240, 120);
+    let mut rt = Runtime::new(
+        (),
+        |_, _| {
+            crate::col()
+                .size(NATIVE_SIZE.0 as f32, NATIVE_SIZE.1 as f32)
+                .fill(Color { r: 0.12, g: 0.18, b: 0.28, a: 1.0 })
+                .child(
+                    crate::text("Resume after tab hide")
+                        .key("label")
+                        .font(crate::TextStyle::new(16.0, 500.0))
+                        .color(Color { r: 0.95, g: 0.96, b: 0.98, a: 1.0 }),
+                )
+        },
+        (NATIVE_SIZE.0 as f32, NATIVE_SIZE.1 as f32),
+        Env::new(true, 1.0),
+    );
+    crate::render::cpu_boot::attach_text(&mut rt.core_mut().text.atlas);
+    rt.frame(0.0);
+
+    let mut painter = CpuPainter::new(1);
+    let mut size = (0u32, 0u32);
+    let mut buffer = Vec::<u8>::new();
+    let mut strip_h = 0u32;
+
+    let paint_once = |rt: &mut Runtime<()>,
+                      painter: &mut CpuPainter,
+                      size: &mut (u32, u32),
+                      buffer: &mut Vec<u8>,
+                      strip_h: &mut u32| {
+        let (w, h) = NATIVE_SIZE;
+        let resized = *size != (w, h);
+        if resized {
+            buffer.clear();
+            buffer.resize(w as usize * h as usize * 4, 0);
+            *strip_h = cpu_strip_height(h);
+            painter.forget();
+            *size = (w, h);
+        }
+        painter.fill_masks(&mut rt.core_mut().text.atlas);
+        let core = rt.core();
+        let scene = Scene::new(
+            &core.instances,
+            &core.text.atlas,
+            &core.images,
+            (w, h),
+            core.clear_color(),
+        )
+        .srgb_blend(core.srgb_blend())
+        .fade_stops(core.fade_stops())
+        .backdrop_filters(core.backdrop_filters())
+        .lcd(false);
+        let painted = painter
+            .paint(&scene, &mut Target::new(buffer, w, h))
+            .expect("CPU paint");
+        let plan = painter.upload_plan(&painted, (w, h));
+        (resized, plan.blit.is_some(), plan.present_rects.to_vec())
+    };
+
+    let (resized_initial, blit_initial, rects_initial) =
+        paint_once(&mut rt, &mut painter, &mut size, &mut buffer, &mut strip_h);
+    assert!(resized_initial);
+    assert!(!blit_initial);
+    assert!(!rects_initial.is_empty());
+    assert_eq!(size, NATIVE_SIZE);
+    assert_eq!(strip_h, NATIVE_SIZE.1.min(CPU_IMAGE_STRIP_MAX_ROWS));
+    let before_hide = buffer.clone();
+    let resets_before = rt.core().text.atlas.resets();
+    let outline_gen_before = rt.core().text.atlas.outlines.generation();
+
+    // Hide: exact commit_hidden() + CpuCanvas::give_back(true) contract.
+    {
+        let core = rt.core_mut();
+        core.drop_images();
+        core.rest();
+        core.release_hidden();
+        let _ = painter.give_back(true, &mut core.text.atlas.resident_caches);
+    }
+    buffer = Vec::new();
+    size = (0, 0);
+    strip_h = 0;
+
+    assert_eq!(buffer.capacity(), 0, "BGRA framebuffer freed on tab hide");
+    assert_eq!(size, (0, 0), "backing size zeroed so next paint reallocates canvas + buffer");
+    assert_eq!(strip_h, 0);
+    assert!(!cpu_needs_dpr_upgrade_redraw(size, NATIVE_SIZE));
+    assert!(!should_count_handover_drift_for_size(true, false, size, NATIVE_SIZE));
+    assert_eq!(rt.core().text.atlas.data.capacity(), 0);
+    assert!(rt.core().text.atlas.resets() > resets_before);
+    assert!(rt.core().text.atlas.outlines.generation() > outline_gen_before);
+    assert!(rt.core().commit.dirty);
+
+    // Resume: next frame rebuilds text/atlas, triggers reallocation, uploads without self-blit,
+    // and reproduces the pre-hide framebuffer bit-for-bit.
+    rt.frame(1.0 / 60.0);
+    let (resized_resume, blit_resume, rects_resume) =
+        paint_once(&mut rt, &mut painter, &mut size, &mut buffer, &mut strip_h);
+    assert!(resized_resume, "resumed paint must detect size == (0, 0) != (w, h)");
+    assert!(!blit_resume, "resumed paint must not self-blit from a cleared 0x0 canvas");
+    assert_eq!(size, NATIVE_SIZE);
+    assert_eq!(strip_h, cpu_strip_height(NATIVE_SIZE.1));
+    let strips: Vec<_> = rects_resume
+        .iter()
+        .flat_map(|&r| dirty_rect_strip_slices(NATIVE_SIZE.0, NATIVE_SIZE.1, r, CPU_IMAGE_STRIP_MAX_ROWS))
+        .collect();
+    assert!(!strips.is_empty());
+    assert_eq!(buffer, before_hide, "resumed CPU framebuffer must match pre-hide frame");
+}
+
+#[test]
+fn cpu_canvas_failed_strip_alloc_rolls_back_and_retry_repaints_all_tiles() {
+    assert_eq!(plan_cpu_backing_prep((0, 0), (240, 120), false), CpuBackingPrep::ResizeAndReset);
+    assert_eq!(plan_cpu_backing_prep((240, 120), (240, 120), true), CpuBackingPrep::Keep);
+    assert_eq!(
+        plan_cpu_backing_prep((240, 120), (240, 120), false),
+        CpuBackingPrep::ReallocStripAndForget,
+    );
+    assert_eq!(plan_cpu_backing_prep((240, 120), (320, 120), true), CpuBackingPrep::ResizeAndReset);
+
+    const NATIVE_SIZE: (u32, u32) = (240, 120);
+    let mut rt = Runtime::new(
+        (),
+        |_, _| {
+            crate::col()
+                .size(NATIVE_SIZE.0 as f32, NATIVE_SIZE.1 as f32)
+                .fill(Color { r: 0.14, g: 0.22, b: 0.34, a: 1.0 })
+                .child(
+                    crate::text("Strip retry")
+                        .key("retry-label")
+                        .font(crate::TextStyle::new(16.0, 500.0))
+                        .color(Color { r: 0.96, g: 0.96, b: 0.98, a: 1.0 }),
+                )
+        },
+        (NATIVE_SIZE.0 as f32, NATIVE_SIZE.1 as f32),
+        Env::new(true, 1.0),
+    );
+    crate::render::cpu_boot::attach_text(&mut rt.core_mut().text.atlas);
+    rt.frame(0.0);
+
+    let mut painter = CpuPainter::new(1);
+    let mut size = (0u32, 0u32);
+    let mut buffer = Vec::<u8>::new();
+    let mut has_strip = false;
+    let mut canvas_size = (0u32, 0u32);
+
+    let try_paint = |rt: &mut Runtime<()>,
+                     painter: &mut CpuPainter,
+                     size: &mut (u32, u32),
+                     buffer: &mut Vec<u8>,
+                     has_strip: &mut bool,
+                     canvas_size: &mut (u32, u32),
+                     allow_strip_alloc: bool|
+     -> Result<Vec<[u32; 4]>, NeedsGpu> {
+        let (w, h) = NATIVE_SIZE;
+        match plan_cpu_backing_prep(*size, (w, h), *has_strip) {
+            CpuBackingPrep::ResizeAndReset => {
+                *canvas_size = (w, h);
+                painter.forget();
+                *has_strip = allow_strip_alloc;
+                if !*has_strip {
+                    *buffer = Vec::new();
+                    *size = (0, 0);
+                    *canvas_size = (0, 0);
+                    return Err(NeedsGpu::Target);
+                }
+                buffer.clear();
+                buffer.resize(w as usize * h as usize * 4, 0);
+                *size = (w, h);
+            }
+            CpuBackingPrep::ReallocStripAndForget => {
+                painter.forget();
+                *has_strip = allow_strip_alloc;
+                if !*has_strip {
+                    *size = (0, 0);
+                    return Err(NeedsGpu::Target);
+                }
+            }
+            CpuBackingPrep::Keep => {}
+        }
+        painter.fill_masks(&mut rt.core_mut().text.atlas);
+        let core = rt.core();
+        let scene = Scene::new(
+            &core.instances,
+            &core.text.atlas,
+            &core.images,
+            (w, h),
+            core.clear_color(),
+        )
+        .srgb_blend(core.srgb_blend())
+        .fade_stops(core.fade_stops())
+        .backdrop_filters(core.backdrop_filters())
+        .lcd(false);
+        let painted = painter.paint(&scene, &mut Target::new(buffer, w, h))?;
+        let plan = painter.upload_plan(&painted, (w, h));
+        let rects = plan.present_rects.to_vec();
+        rt.core_mut().record_presented_damage_u32_at_scale(&rects, 1.0);
+        Ok(rects)
+    };
+
+    // Initial visible frame paints and caches all tiles.
+    let initial = try_paint(
+        &mut rt,
+        &mut painter,
+        &mut size,
+        &mut buffer,
+        &mut has_strip,
+        &mut canvas_size,
+        true,
+    )
+    .expect("initial paint");
+    assert!(!initial.is_empty());
+    let before_hide = buffer.clone();
+
+    // Tab hide releases buffer, strip, and canvas size.
+    {
+        let core = rt.core_mut();
+        core.drop_images();
+        core.rest();
+        core.release_hidden();
+        let _ = painter.give_back(true, &mut core.text.atlas.resident_caches);
+    }
+    buffer = Vec::new();
+    size = (0, 0);
+    has_strip = false;
+    canvas_size = (0, 0);
+
+    // Resume attempt 1: strip allocation fails — must roll back size/canvas/buffer and return Err
+    // without leaving committed tile hashes or presenting a blank frame.
+    rt.frame(1.0 / 60.0);
+    let err = try_paint(
+        &mut rt,
+        &mut painter,
+        &mut size,
+        &mut buffer,
+        &mut has_strip,
+        &mut canvas_size,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err, NeedsGpu::Target);
+    assert_eq!(size, (0, 0));
+    assert_eq!(canvas_size, (0, 0));
+    assert_eq!(buffer.capacity(), 0);
+    assert!(!has_strip);
+
+    // Resume attempt 2: strip allocation succeeds — must repaint 100% of tiles (full viewport rect)
+    // and restore the exact pre-hide framebuffer.
+    let retry = try_paint(
+        &mut rt,
+        &mut painter,
+        &mut size,
+        &mut buffer,
+        &mut has_strip,
+        &mut canvas_size,
+        true,
+    )
+    .expect("retry paint");
+    assert_eq!(size, NATIVE_SIZE);
+    assert_eq!(canvas_size, NATIVE_SIZE);
+    assert!(has_strip);
+    assert_eq!(retry, initial, "retry must repaint the full cold tile set");
+    assert_eq!(buffer, before_hide);
 }

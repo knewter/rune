@@ -1,6 +1,51 @@
+
+use std::collections::VecDeque;
 use std::time::Duration;
 
-use super::{Redraw, RedrawEffect, RedrawEvent, present_mode, present_mode_with};
+#[cfg(not(target_os = "macos"))]
+use super::{Redraw, RedrawEffect, RedrawEvent};
+use super::{
+    ALLOW_NO_VSYNC, WideColorBlend, effective_frame_latency, pacing_for_present_mode, present_mode,
+    present_mode_tracks_fifo_drain, present_mode_with, present_mode_with_latency,
+    surface_config_from_caps,
+};
+
+#[test]
+fn desktop_platforms_allow_no_vsync_opt_out() {
+    let expected_desktop = cfg!(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(unix, not(target_os = "ios"), not(target_os = "android")),
+    ));
+    assert_eq!(
+        ALLOW_NO_VSYNC, expected_desktop,
+        "ALLOW_NO_VSYNC must be true on macOS, Windows, and desktop Unix/Linux and false on mobile",
+    );
+    // On desktop hosts (macOS, Windows, Linux), surface configuration passes `ALLOW_NO_VSYNC`
+    // so `vsync = false` selects `AutoNoVsync` regardless of surface capabilities or Wayland
+    // frame-callback pacing (`wgpu` resolves `AutoNoVsync` via Immediate -> Mailbox -> Fifo).
+    if expected_desktop {
+        use wgpu::PresentMode::{AutoNoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+        for modes in [
+            &[Fifo, Immediate][..],
+            &[Mailbox, Fifo][..],
+            &[Immediate, Mailbox, Fifo, FifoRelaxed][..],
+            &[Fifo][..],
+            &[][..],
+        ] {
+            assert_eq!(
+                present_mode_with(modes, false, false, ALLOW_NO_VSYNC),
+                AutoNoVsync,
+                "desktop unpaced surface (Windows/X11/macOS) with vsync=false must choose AutoNoVsync (modes={modes:?})",
+            );
+            assert_eq!(
+                present_mode_with(modes, true, false, ALLOW_NO_VSYNC),
+                AutoNoVsync,
+                "desktop frame-callback-paced surface (Wayland) with vsync=false must choose AutoNoVsync (modes={modes:?})",
+            );
+        }
+    }
+}
 
 #[test]
 fn vsync_opt_out_selects_auto_no_vsync_only_when_allowed() {
@@ -15,7 +60,7 @@ fn vsync_opt_out_selects_auto_no_vsync_only_when_allowed() {
     ];
 
     for &modes in mode_sets {
-        // Default (`vsync = true`) matches existing behaviour on both macOS and other platforms.
+        // Default (`vsync = true`) stays 100% unchanged on every platform.
         for allow_no_vsync in [true, false] {
             for frame_callback_paced in [false, true] {
                 assert_eq!(
@@ -26,23 +71,46 @@ fn vsync_opt_out_selects_auto_no_vsync_only_when_allowed() {
             }
         }
 
-        // macOS (`allow_no_vsync = true`): `vsync = false` selects `AutoNoVsync`.
+        // Desktop platforms (`allow_no_vsync = true`: macOS, Windows, Linux/BSD):
+        // `vsync = false` selects `AutoNoVsync` (resolving Immediate -> Mailbox -> Fifo).
         assert_eq!(present_mode_with(modes, false, false, true), AutoNoVsync, "modes={modes:?}");
         assert_eq!(present_mode_with(modes, true, false, true), AutoNoVsync, "modes={modes:?}");
 
-        // Non-macOS (`allow_no_vsync = false`): `vsync = false` is ignored and keeps the platform policy.
+        // Mobile platforms (`allow_no_vsync = false`: iOS, Android):
+        // `vsync = false` is ignored and keeps the default policy.
         assert_eq!(
             present_mode_with(modes, false, false, false),
             AutoVsync,
-            "Windows/X11/iOS/Android ignore vsync(false) (modes={modes:?})",
+            "iOS/Android ignore vsync(false) (modes={modes:?})",
         );
-        let wayland_expected = if modes.contains(&Mailbox) { Mailbox } else { AutoVsync };
+        let paced_expected = if modes.contains(&Mailbox) { Mailbox } else { AutoVsync };
         assert_eq!(
             present_mode_with(modes, true, false, false),
-            wayland_expected,
-            "Wayland keeps Mailbox/AutoVsync when vsync(false) is ignored (modes={modes:?})",
+            paced_expected,
+            "paced mobile surface keeps Mailbox/AutoVsync when vsync(false) is ignored (modes={modes:?})",
         );
     }
+}
+
+#[test]
+fn pacing_for_present_mode_reports_idle_when_still_and_unpaced_for_no_vsync() {
+    use crate::Pacing;
+    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+
+    for mode in [AutoNoVsync, Immediate, AutoVsync, Mailbox, Fifo, FifoRelaxed] {
+        assert_eq!(
+            pacing_for_present_mode(false, mode),
+            Pacing::Idle,
+            "idle surface must always report Pacing::Idle even for {mode:?}",
+        );
+    }
+
+    assert_eq!(pacing_for_present_mode(true, AutoNoVsync), Pacing::Unpaced);
+    assert_eq!(pacing_for_present_mode(true, Immediate), Pacing::Unpaced);
+    assert_eq!(pacing_for_present_mode(true, AutoVsync), Pacing::Vsync);
+    assert_eq!(pacing_for_present_mode(true, Mailbox), Pacing::Vsync);
+    assert_eq!(pacing_for_present_mode(true, Fifo), Pacing::Vsync);
+    assert_eq!(pacing_for_present_mode(true, FifoRelaxed), Pacing::Vsync);
 }
 
 #[test]
@@ -69,6 +137,224 @@ fn unpaced_surfaces_keep_auto_vsync_even_when_mailbox_is_offered() {
     assert_eq!(present_mode(&[Immediate, Mailbox, Fifo, FifoRelaxed], false), AutoVsync);
     assert_eq!(present_mode(&[Fifo], false), AutoVsync);
     assert_eq!(present_mode(&[], false), AutoVsync);
+}
+
+#[test]
+fn frame_callback_paced_wayland_frame_latency_one_prefers_fifo_over_mailbox() {
+    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+
+    // Default unset latency (2) keeps Mailbox on Wayland frame-callback-paced surfaces.
+    for modes in [
+        &[Mailbox, Fifo][..],
+        &[Fifo, Mailbox][..],
+        &[Immediate, Mailbox, Fifo, FifoRelaxed][..],
+    ] {
+        assert_eq!(present_mode_with_latency(modes, true, true, true, 2), Mailbox);
+        // Explicit `.frame_latency(1)` pairs with Fifo so Vulkan drivers do not allocate 3+
+        // swapchain images under Mailbox.
+        assert_eq!(present_mode_with_latency(modes, true, true, true, 1), Fifo);
+        assert_eq!(present_mode_with_latency(modes, true, true, true, 0), Fifo);
+        // Explicit `vsync(false)` on desktop still picks AutoNoVsync even with frame_latency(1).
+        assert_eq!(present_mode_with_latency(modes, true, false, true, 1), AutoNoVsync);
+        // Unpaced surfaces (X11, Windows, macOS, window/XWayland overlays) keep AutoVsync.
+        assert_eq!(present_mode_with_latency(modes, false, true, true, 1), AutoVsync);
+        assert_eq!(present_mode_with_latency(modes, false, true, true, 2), AutoVsync);
+    }
+
+    // Fifo-only surface picks Fifo for frame_latency(1), and missing Fifo falls back to AutoVsync
+    // without ever selecting Mailbox.
+    assert_eq!(present_mode_with_latency(&[Fifo], true, true, true, 1), Fifo);
+    assert_eq!(present_mode_with_latency(&[Mailbox], true, true, true, 1), AutoVsync);
+    assert_eq!(present_mode_with_latency(&[], true, true, true, 1), AutoVsync);
+}
+
+#[test]
+fn wayland_vulkan_surface_config_honours_explicit_frame_latency_one_and_preserves_default() {
+    use wgpu::PresentMode::{AutoVsync, Fifo, Mailbox};
+    use wgpu::TextureFormat as F;
+
+    let caps = wgpu::SurfaceCapabilities {
+        formats: vec![F::Bgra8UnormSrgb, F::Bgra8Unorm],
+        format_capabilities: vec![
+            wgpu::SurfaceFormatCapabilities {
+                format: F::Bgra8UnormSrgb,
+                color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+            },
+            wgpu::SurfaceFormatCapabilities {
+                format: F::Bgra8Unorm,
+                color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+            },
+        ],
+        present_modes: vec![Mailbox, Fifo],
+        alpha_modes: vec![
+            wgpu::CompositeAlphaMode::Opaque,
+            wgpu::CompositeAlphaMode::PreMultiplied,
+        ],
+        usages: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
+    };
+
+    // Unset (default) on Linux/Wayland Vulkan: keeps desired_maximum_frame_latency = 2 and Mailbox.
+    let default_latency = effective_frame_latency(None, true, 2, None);
+    assert_eq!(default_latency, 2);
+    let default_cfg = surface_config_from_caps(
+        &caps,
+        wgpu::Backend::Vulkan,
+        (1920, 1080),
+        true,
+        true,
+        false,
+        WideColorBlend::Linear,
+        true,
+        default_latency,
+    )
+    .expect("default Wayland Vulkan config");
+    assert_eq!(default_cfg.desired_maximum_frame_latency, 2);
+    assert_eq!(default_cfg.present_mode, Mailbox);
+
+    // Explicit `.frame_latency(1)` on Wayland Vulkan: configures latency 1 and Fifo.
+    let low_latency = effective_frame_latency(Some(1), true, 2, None);
+    assert_eq!(low_latency, 1);
+    let low_cfg = surface_config_from_caps(
+        &caps,
+        wgpu::Backend::Vulkan,
+        (1920, 1080),
+        true,
+        true,
+        false,
+        WideColorBlend::Linear,
+        true,
+        low_latency,
+    )
+    .expect("frame_latency(1) Wayland Vulkan config");
+    assert_eq!(low_cfg.desired_maximum_frame_latency, 1);
+    assert_eq!(low_cfg.present_mode, Fifo);
+
+    // Explicit `.frame_latency(2)` on Wayland Vulkan keeps latency 2 and Mailbox.
+    let explicit_two = effective_frame_latency(Some(2), true, 2, None);
+    let two_cfg = surface_config_from_caps(
+        &caps,
+        wgpu::Backend::Vulkan,
+        (1920, 1080),
+        true,
+        true,
+        false,
+        WideColorBlend::Linear,
+        true,
+        explicit_two,
+    )
+    .expect("frame_latency(2) Wayland Vulkan config");
+    assert_eq!(two_cfg.desired_maximum_frame_latency, 2);
+    assert_eq!(two_cfg.present_mode, Mailbox);
+
+    // Non-frame-callback-paced Linux surface (X11/XWayland) with `.frame_latency(1)` keeps
+    // AutoVsync with desired_maximum_frame_latency = 1.
+    let x11_cfg = surface_config_from_caps(
+        &caps,
+        wgpu::Backend::Vulkan,
+        (1920, 1080),
+        true,
+        false,
+        false,
+        WideColorBlend::Linear,
+        true,
+        low_latency,
+    )
+    .expect("frame_latency(1) X11 Vulkan config");
+    assert_eq!(x11_cfg.desired_maximum_frame_latency, 1);
+    assert_eq!(x11_cfg.present_mode, AutoVsync);
+}
+
+#[test]
+fn windows_dx12_surface_config_defaults_to_latency_two_and_honours_opt_in_one() {
+    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, Immediate};
+    use wgpu::TextureFormat as F;
+
+    let caps = wgpu::SurfaceCapabilities {
+        formats: vec![F::Bgra8UnormSrgb, F::Bgra8Unorm],
+        format_capabilities: vec![
+            wgpu::SurfaceFormatCapabilities {
+                format: F::Bgra8UnormSrgb,
+                color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+            },
+            wgpu::SurfaceFormatCapabilities {
+                format: F::Bgra8Unorm,
+                color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+            },
+        ],
+        present_modes: vec![Fifo, Immediate],
+        alpha_modes: vec![
+            wgpu::CompositeAlphaMode::Opaque,
+            wgpu::CompositeAlphaMode::PreMultiplied,
+        ],
+        usages: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
+    };
+
+    // Unset (default) on Windows DX12: latency 2 (BufferCount = 3 in wgpu-hal) and AutoVsync.
+    let default_latency = effective_frame_latency(None, true, super::FRAME_LATENCY, None);
+    assert_eq!(default_latency, 2);
+    let default_cfg = surface_config_from_caps(
+        &caps,
+        wgpu::Backend::Dx12,
+        (1920, 1080),
+        true,
+        false,
+        false,
+        WideColorBlend::Linear,
+        true,
+        default_latency,
+    )
+    .expect("default Windows DX12 config");
+    assert_eq!(default_cfg.desired_maximum_frame_latency, 2);
+    assert_eq!(default_cfg.present_mode, AutoVsync);
+
+    // Explicit `.frame_latency(1)` on Windows DX12: latency 1 (BufferCount = 2) and AutoVsync.
+    let opt_in_one = effective_frame_latency(Some(1), true, super::FRAME_LATENCY, None);
+    assert_eq!(opt_in_one, 1);
+    let one_cfg = surface_config_from_caps(
+        &caps,
+        wgpu::Backend::Dx12,
+        (1920, 1080),
+        true,
+        false,
+        false,
+        WideColorBlend::Linear,
+        true,
+        opt_in_one,
+    )
+    .expect("frame_latency(1) Windows DX12 config");
+    assert_eq!(one_cfg.desired_maximum_frame_latency, 1);
+    assert_eq!(one_cfg.present_mode, AutoVsync);
+
+    // Explicit `vsync(false)` keeps AutoNoVsync alongside the requested latency on desktop hosts.
+    let no_vsync_cfg = surface_config_from_caps(
+        &caps,
+        wgpu::Backend::Dx12,
+        (1920, 1080),
+        true,
+        false,
+        false,
+        WideColorBlend::Linear,
+        false,
+        default_latency,
+    )
+    .expect("vsync(false) Windows DX12 config");
+    assert_eq!(no_vsync_cfg.desired_maximum_frame_latency, 2);
+    if ALLOW_NO_VSYNC {
+        assert_eq!(no_vsync_cfg.present_mode, AutoNoVsync);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        assert_eq!(super::FRAME_LATENCY, 2);
+        assert!(super::ALLOW_FRAME_LATENCY);
+        assert_eq!(super::frame_latency(None), 2);
+        assert_eq!(super::frame_latency(Some(1)), 1);
+        assert_eq!(super::frame_latency(Some(2)), 2);
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -108,4 +394,119 @@ fn wayland_animation_redraw_loop_rearms_each_frame_without_dropping() {
     });
     assert_eq!(effect, RedrawEffect::None);
     assert_eq!(next, Redraw::Idle);
+}
+
+#[test]
+fn present_mode_tracks_fifo_drain_accepts_fifo_and_auto_vsync_only() {
+    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+
+    let all_modes = [Fifo, AutoVsync, Immediate, Mailbox, AutoNoVsync, FifoRelaxed];
+    for mode in all_modes {
+        let expected = match mode {
+            Fifo | AutoVsync => true,
+            Immediate | Mailbox | AutoNoVsync | FifoRelaxed => false,
+        };
+        assert_eq!(
+            present_mode_tracks_fifo_drain(mode),
+            expected,
+            "unexpected PresentDrain eligibility for {mode:?}",
+        );
+    }
+
+    // Default macOS Metal config (`&[Fifo, Immediate]`, `vsync = true`) keeps `AutoVsync` on
+    // `SurfaceConfiguration` after `wgpu` resolves it to `Fifo` inside `configure`.
+    let macos_default = present_mode_with(&[Fifo, Immediate], false, true, true);
+    assert_eq!(macos_default, AutoVsync);
+    assert!(present_mode_tracks_fifo_drain(macos_default));
+
+    // `App::vsync(false)` on desktop selects `AutoNoVsync`, which disables display sync.
+    let macos_no_vsync = present_mode_with(&[Fifo, Immediate], false, false, true);
+    assert_eq!(macos_no_vsync, AutoNoVsync);
+    assert!(!present_mode_tracks_fifo_drain(macos_no_vsync));
+
+    // Frame-callback-paced Wayland `Mailbox` replaces queued frames rather than queueing FIFO.
+    let wayland_mailbox = present_mode_with(&[Mailbox, Fifo], true, true, true);
+    assert_eq!(wayland_mailbox, Mailbox);
+    assert!(!present_mode_tracks_fifo_drain(wayland_mailbox));
+}
+
+#[test]
+fn present_drain_arms_and_drains_for_auto_vsync_and_fifo_only() {
+    use crate::platform::display_link_machine::{DisplayLinkCore, Opportunity};
+    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+
+    const PERIOD_60: Duration = Duration::from_nanos(1_000_000_000 / 60);
+    const JITTER: Duration = Duration::from_micros(100);
+    const LEAD: u64 = 2;
+    const FRAME_LATENCY: u64 = 2;
+
+    let run = |mode: wgpu::PresentMode| -> (u64, Duration) {
+        let t0 = crate::time::now();
+        let vsync_at = |idx: u64| t0 + Duration::from_nanos(PERIOD_60.as_nanos() as u64 * idx);
+        let mut core = DisplayLinkCore::new(PERIOD_60);
+        assert!(!core.start().is_empty(), "DisplayLinkCore must emit start effect");
+
+        let mut next_seq = 1u64;
+        let mut last_claimed_vsync = 0u64;
+        let mut queue: VecDeque<(u64, crate::time::Instant, u64)> = VecDeque::new();
+        let mut skips = 0u64;
+        let mut last_lag = Duration::ZERO;
+
+        for k in 1..=60u64 {
+            while let Some(&(seq, target, show_vsync)) = queue.front() {
+                if show_vsync > k {
+                    break;
+                }
+                assert!(queue.pop_front().is_some());
+                let shown = vsync_at(show_vsync) + JITTER;
+                last_lag = shown.saturating_duration_since(target);
+                core.note_presented(seq, Some(shown));
+            }
+            let now = vsync_at(k);
+            let target_vsync = k + LEAD;
+            let target = vsync_at(target_vsync);
+            match core.claim(Some(target), now) {
+                Opportunity::Tick(claimed) => {
+                    assert_eq!(claimed, target);
+                    let extra_depth = if k == 10 { FRAME_LATENCY } else { 0 };
+                    let cpu_work = Duration::from_millis(1);
+                    let seq = next_seq;
+                    next_seq += 1;
+                    let earliest = target_vsync + extra_depth;
+                    let show_vsync = earliest
+                        .max(last_claimed_vsync + 1)
+                        .min(target_vsync + FRAME_LATENCY + extra_depth);
+                    last_claimed_vsync = show_vsync;
+                    queue.push_back((seq, target, show_vsync));
+                    core.presented(now + cpu_work);
+                    if present_mode_tracks_fifo_drain(mode) {
+                        core.note_submitted(seq, target, cpu_work);
+                    }
+                }
+                Opportunity::Wait => skips += 1,
+                other => panic!("unexpected opportunity at tick {k} for {mode:?}: {other:?}"),
+            }
+        }
+        (skips, last_lag)
+    };
+
+    for mode in [AutoVsync, Fifo] {
+        let (skips, final_lag) = run(mode);
+        assert_eq!(
+            skips, FRAME_LATENCY,
+            "{mode:?} must arm PresentDrain and drain frame_latency({FRAME_LATENCY}) backlog",
+        );
+        assert!(
+            final_lag < Duration::from_millis(1),
+            "{mode:?} must return to steady ~0 ms lag after draining (got {final_lag:?})",
+        );
+    }
+
+    for mode in [Immediate, Mailbox, AutoNoVsync, FifoRelaxed] {
+        let (skips, _) = run(mode);
+        assert_eq!(
+            skips, 0,
+            "{mode:?} must stay excluded from PresentDrain and never skip ticks",
+        );
+    }
 }

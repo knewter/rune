@@ -51,11 +51,13 @@
 
 pub mod check;
 mod gate;
+pub mod metrics;
 
-pub use check::{Finding, Handover, RULES, Recording, Rule, Snap, Track, check, dump, rule, short};
+pub use check::{Finding, Handover, RULES, Recording, Rule, ScrollSample, Snap, Track, check, dump, rule, short};
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
 pub use check::sheet;
 pub use gate::{Allow, AllowRow, Cell, Job, Report, allowed, gate, gate_rows, report, report_rows, run};
+pub use metrics::{CellMetrics, metrics};
 pub(crate) use gate::evidence;
 
 use std::sync::Arc;
@@ -73,6 +75,7 @@ pub struct Run<S: 'static> {
     /// Seconds per frame.
     pub dt: f64,
     /// Reads a drawn frame for the region checks in place of the CPU raster ([`Run::pixels`]).
+    #[allow(clippy::type_complexity)]
     draw: Option<Box<dyn FnMut(&mut Runtime<S>) -> Option<Pixels>>>,
     raster: Raster,
 }
@@ -88,7 +91,7 @@ impl Raster {
         bytemuck::cast_slice::<_, u8>(&rt.instances).hash(&mut hasher);
         let key = hasher.finish();
         if let Some((k, g)) = &self.0 && *k == key { return g.clone(); }
-        let g = Arc::new(check::raster::rasterize_with(&rt.instances, size, rt.env.scale, rt.paint.icon_aprons(), &rt.text.glyph_shifts()));
+        let g = Arc::new(check::raster::rasterize_with(&rt.instances, size, rt.env.scale, rt.icon_aprons(), &rt.text.glyph_shifts()));
         self.0 = Some((key, g.clone()));
         g
     }
@@ -97,12 +100,13 @@ impl Raster {
 /// Samples a frame `rt` just took into `rec`: why it committed, its elements, what they paint
 /// and the composited window (`grid`, else the CPU raster).
 fn sample(rt: &mut crate::runtime::RuntimeCore, rec: &mut Recording, raster: &mut Raster, grid: Option<Arc<check::raster::Grid>>) {
-    let why = rt.commit.take_commit_why();
+    let why = rt.take_commit_why();
     rec.commits(rt.scrolling(), why);
     let els: Vec<ElementInfo> = rt.elements();
     let paints = rt.paints();
     let frame = rec.frames;
     rec.sample_with(&els, Some(&paints));
+    rec.scroll_samples(rt.scroll_samples());
     for h in rt.matched_handovers() {
         rec.handover(frame, h.from, h.to, h.from_rect, h.to_rect);
     }
@@ -122,7 +126,7 @@ pub struct Sampler {
 
 impl Sampler {
     pub fn new<S>(rt: &mut Runtime<S>, hz: f64) -> Self {
-        rt.paint.enable_paint_rank();
+        rt.core_mut().enable_paint_rank();
         Sampler { rec: Recording::new(rt.viewport, hz), raster: Raster::default() }
     }
 
@@ -133,7 +137,7 @@ impl Sampler {
 
     /// Clears what the last frame left, before `rt.frame`.
     pub fn before<S>(&mut self, rt: &mut Runtime<S>) {
-        rt.commit.clear_commit_why();
+        rt.core_mut().clear_commit_why();
     }
 
     /// Samples the frame `rt` just took; `awake` is what `rt.frame` returned.
@@ -144,7 +148,7 @@ impl Sampler {
 }
 
 fn run_init(core: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime::AppDriver, hz: f64) -> (Recording, f64) {
-    core.paint.enable_paint_rank();
+    core.enable_paint_rank();
     core.frame(app, 0.0);
     (Recording::new(core.viewport, hz), 1.0 / hz)
 }
@@ -156,9 +160,11 @@ fn run_idle(core: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime
 }
 
 fn run_step_frame(core: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime::AppDriver, rec: &mut Recording, dt: f64) {
-    core.commit.clear_commit_why();
+    core.clear_commit_why();
     let played = app.playground_played();
+    let t0 = crate::time::now();
     let awake = core.frame(app, dt);
+    rec.frame_cpu_ms.push(t0.elapsed().as_secs_f32() * 1000.0);
     if app.playground_played() > played { rec.input("a story step's key"); }
     rec.awake.push(awake);
 }
@@ -241,6 +247,12 @@ impl<S: 'static> Run<S> {
     pub fn tap(rt: &mut Runtime<S>, key: &str) {
         let (core, mut app) = rt.split_mut();
         run_tap(core, &mut app, key);
+    }
+
+    /// Checks a declarative motion invariant on the most recently sampled frame, recording an
+    /// `"invariant"` finding when `!ok`.
+    pub fn assert_invariant(&mut self, element: impl Into<String>, ok: bool, detail: impl Into<String>) {
+        self.rec.assert_invariant(element, ok, detail);
     }
 
     /// What the checker finds in the recording.

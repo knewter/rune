@@ -1,0 +1,215 @@
+use std::sync::atomic::Ordering;
+
+use winit::event_loop::EventLoopProxy;
+
+use super::super::{Wake, error, web_math};
+use super::IslandManager;
+
+impl IslandManager {
+    /// Drains pending device/context losses on mounted islands and emits `GpuDeviceLost` with each
+    /// island's window key (ignoring terminal uncaptured errors already reported as `GpuUncapturedError`).
+    /// Only clears `shared_webgpu` when the lost device matches the shared WebGPU device, leaving it
+    /// intact when an independent island loses its own dedicated device.
+    pub(in crate::platform::web) fn drain_lost_devices(&mut self, shared_webgpu: &mut Option<crate::render::Gpu>) {
+        for slot in &self.slots {
+            let Some(loss) = slot.lost.borrow_mut().take() else { continue };
+            let (key, matches_shared) = {
+                let running = slot.running.borrow();
+                let key = running
+                    .as_ref()
+                    .map(|r| r.window_key.clone())
+                    .or_else(|| slot.pending.as_ref().map(|p| p.window_key.clone()));
+                let matches_shared = shared_webgpu.as_ref().is_some_and(|shared| {
+                    running
+                        .as_ref()
+                        .and_then(|r| r.draw.gpu())
+                        .is_some_and(|side| side.gpu.device == shared.device)
+                });
+                (key, matches_shared)
+            };
+            if loss.is_device_loss() && !loss.is_webgl() && matches_shared {
+                *shared_webgpu = None;
+            }
+            if loss.is_device_loss()
+                && let Some(r) = &mut *slot.running.borrow_mut()
+            {
+                r.app.rt_mut().reset_shader_statuses();
+            }
+            loss.emit_diagnostic(key.as_deref());
+        }
+    }
+
+    /// Processes `IslandHandle::unmount()`, `IslandHandle::request_redraw()`, and independent
+    /// `AppHandle` updates/closes across all islands.
+    pub(in crate::platform::web) fn process_controls(&mut self, proxy: &EventLoopProxy<Wake>) {
+        let mut to_unmount = Vec::new();
+        let mut newly_queued = Vec::new();
+        for slot in &mut self.slots {
+            if slot.control.unmount_requested() {
+                to_unmount.push(slot.id);
+                continue;
+            }
+            if slot.independent_quit_unmounts && slot.shared.quitting.load(Ordering::Acquire) {
+                to_unmount.push(slot.id);
+                continue;
+            }
+            if slot.control.take_redraw_requested() {
+                if let Some(r) = &mut *slot.running.borrow_mut() {
+                    r.frame_touch.mark_full();
+                    r.note_redraw_requested();
+                }
+                slot.window.request_redraw();
+            }
+            if let Some(r) = &mut *slot.running.borrow_mut() {
+                if r.app.rt().text.families_behind() {
+                    r.frame_touch.mark_full();
+                    slot.window.request_redraw();
+                }
+                newly_queued.extend(r.app.take_queued_web_islands());
+                if slot.independent_shared {
+                    r.shortcuts.drain();
+                    r.clipboard.receive_core(r.app.rt_mut());
+                    r.frame_capture.receive_core(r.app.rt_mut());
+                    let requests = slot.shared.take_window();
+                    if let Some(scheme) = requests.color_scheme {
+                        crate::window::set_app_color_scheme_state(scheme);
+                    }
+                    if requests.quit.is_some() || matches!(requests.window, Some(crate::app::WindowRequest::Close)) {
+                        to_unmount.push(slot.id);
+                        continue;
+                    }
+                    if requests.urgent {
+                        r.frame_cap.arm_urgent();
+                    }
+                    let mut urgent_redraw = requests.urgent;
+                    let stale_before = r.app.rt().stale();
+                    let (had_updates, any_updated) = {
+                        let _receiving = r.shortcuts.receiving();
+                        r.app.drain_updates_checked()
+                    };
+                    if r.app.rt_mut().take_urgent_frame() {
+                        r.frame_cap.arm_urgent();
+                        urgent_redraw = true;
+                    }
+                    if had_updates || requests.woken || urgent_redraw {
+                        let updates_changed = any_updated
+                            || stale_before
+                            || r.app.rt().stale()
+                            || r.app.rt().needs_commit()
+                            || r.app.rt().patch_pending()
+                            || r.app.rt().has_pending_input()
+                            || r.app.rt().has_pending_frame_captures()
+                            || r.app.rt().has_pending_after_presented();
+                        let host_changed = requests.color_scheme.is_some()
+                            || requests.urgent
+                            || r.app.rt().text.full_faces_behind()
+                            || r.app.rt().text.families_behind()
+                            || r.native_views.has_pending_focus_events();
+                        let covered = web_math::raf_wake::web_canvas_wake_covered(
+                            r.raf_wake,
+                            !slot.shared.is_visible(),
+                            r.suspended,
+                        );
+                        let plan = web_math::raf_wake::plan_web_app_wake(web_math::raf_wake::WebAppWakeInput {
+                            is_app_wake: true,
+                            covered,
+                            host_changed,
+                            had_updates,
+                            updates_changed,
+                            explicit_wake: requests.woken,
+                            compositor_animating: r.app.compositor_animating(),
+                        });
+                        let mut needs_redraw = false;
+                        match plan {
+                            web_math::raf_wake::WebAppWakePlan::QuietNoOp => {
+                                r.commit_requests(&slot.window);
+                                if r.app.rt_mut().shell_request.take().is_some() {
+                                    to_unmount.push(slot.id);
+                                }
+                                r.app.rt_mut().schedule_pending_wakes();
+                            }
+                            web_math::raf_wake::WebAppWakePlan::TryQuietAppPoll => {
+                                r.app.rt_mut().cancel_timer_frame();
+                                match r.app.app_wake() {
+                                    Some(false) => {
+                                        r.commit_requests(&slot.window);
+                                        if r.app.rt_mut().shell_request.take().is_some() {
+                                            to_unmount.push(slot.id);
+                                        }
+                                    }
+                                    Some(true) | None => {
+                                        if r.app.rt_mut().take_urgent_frame() {
+                                            r.frame_cap.arm_urgent();
+                                            urgent_redraw = true;
+                                        }
+                                        r.frame_touch.mark_full();
+                                        needs_redraw = true;
+                                    }
+                                }
+                            }
+                            web_math::raf_wake::WebAppWakePlan::Redraw { invalidate } => {
+                                r.frame_touch.mark_full();
+                                if invalidate {
+                                    r.app.rt_mut().invalidate();
+                                }
+                                if covered {
+                                    if r.app.covered_wake() || r.app.rt().needs_commit() {
+                                        r.note_covered_dirty();
+                                    }
+                                    r.commit_requests(&slot.window);
+                                    if r.app.rt_mut().shell_request.take().is_some() {
+                                        to_unmount.push(slot.id);
+                                    }
+                                } else {
+                                    needs_redraw = true;
+                                }
+                            }
+                        }
+                        if needs_redraw {
+                            if urgent_redraw {
+                                r.request_redraw_uncapped(&slot.window);
+                            } else {
+                                r.request_redraw_capped(&slot.window, crate::time::Instant::now());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for id in to_unmount {
+            self.unmount_island(id);
+        }
+        if !newly_queued.is_empty() {
+            for sub in newly_queued {
+                if let Err(err) = self.enqueue(sub) {
+                    error(&err, None, true, false);
+                }
+            }
+            proxy.send_event(Wake::Islands).ok();
+        }
+    }
+
+    /// Marks every island belonging to shared-state `group_id` dirty and schedules its redraw.
+    pub(in crate::platform::web) fn sync_shared_group(&mut self, group_id: u64) {
+        for slot in &mut self.slots {
+            if let Some(r) = &mut *slot.running.borrow_mut()
+                && r.app.state_group() == Some(group_id)
+                && r.app.sync_shared_state()
+            {
+                r.frame_touch.mark_full();
+                if web_math::raf_wake::web_canvas_wake_covered(
+                    r.raf_wake,
+                    !slot.shared.is_visible(),
+                    r.suspended,
+                ) {
+                    if r.app.covered_wake() || r.app.rt().needs_commit() {
+                        r.note_covered_dirty();
+                    }
+                    r.commit_requests(&slot.window);
+                } else {
+                    r.request_redraw(&slot.window);
+                }
+            }
+        }
+    }
+}

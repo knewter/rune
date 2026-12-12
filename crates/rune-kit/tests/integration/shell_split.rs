@@ -1,9 +1,10 @@
 //! SplitView::flat_main, Page::flat_main, and localized SidebarToggle::labels.
 
-use rune::runtime::ElementInfo;
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, el};
 use rune_kit::Kit;
 use rune_kit::shell::{Page, PaneState, SidebarToggle, SplitView, Toolbar, is_sidebar_toggle};
+
+use crate::support::find;
 
 struct S {
     sidebar: PaneState,
@@ -88,13 +89,6 @@ fn runtime(s: S) -> Runtime<S> {
     rt
 }
 
-fn find(rt: &Runtime<S>, key: &str) -> ElementInfo {
-    rt.elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
-        .unwrap_or_else(|| panic!("no {key}"))
-}
-
 fn premul(srgb: bool, c: rune::Color) -> [f32; 4] {
     if srgb { c.premul_srgb(1.0) } else { c.premul(1.0) }
 }
@@ -113,10 +107,12 @@ fn main_pane_instance(rt: &Runtime<S>, k: &Kit) -> (f32, [f32; 4], [f32; 4], [f3
 #[test]
 fn default_split_view_keeps_rounded_card_inset_and_full_border() {
     let k = Kit::neutral(true);
-    let mut s = S::default();
-    s.sidebar = PaneState::new(240.0).collapsed();
-    s.inspector = PaneState::new(220.0).collapsed();
-    s.overflow_probe = true;
+    let s = S {
+        sidebar: PaneState::new(240.0).collapsed(),
+        inspector: PaneState::new(220.0).collapsed(),
+        overflow_probe: true,
+        ..S::default()
+    };
     let rt = runtime(s);
 
     let pane = find(&rt, "main-pane");
@@ -612,4 +608,126 @@ fn split_grip_tab_stop_keyboard_resize_rtl_reset_and_focus_ring() {
     assert_eq!(rt.state.sidebar.width(), 248.0, "NaN fine step falls back to default 8 pt");
     send(&mut rt, Key::Right, true);
     assert_eq!(rt.state.sidebar.width(), 256.0, "negative coarse step falls back to fine step");
+}
+
+#[test]
+fn rtl_pointer_drag_inverts_sidebar_and_inspector_grip_deltas() {
+    let mut rt = runtime(S { rtl: true, ..S::default() });
+
+    // Confirm RTL mirrors sidebar to the right (grip on its left inner edge) and inspector to the
+    // left (grip on its right inner edge).
+    let sidebar = find(&rt, "sidebar-pane").rect;
+    let main = find(&rt, "main-pane").rect;
+    let inspector = find(&rt, "inspector-pane").rect;
+    assert!(sidebar[0] > main[0], "RTL places sidebar right of main: sidebar={sidebar:?} main={main:?}");
+    assert!(inspector[0] < main[0], "RTL places inspector left of main: inspector={inspector:?} main={main:?}");
+
+    let sb_grip = find(&rt, "sidebar-grip").rect;
+    assert!(
+        (sb_grip[0] - sidebar[0]).abs() < 0.5,
+        "RTL sidebar grip sits on its left inner edge: grip={sb_grip:?} pane={sidebar:?}",
+    );
+    let insp_grip = find(&rt, "inspector-grip").rect;
+    assert!(
+        ((insp_grip[0] + insp_grip[2]) - (inspector[0] + inspector[2])).abs() < 0.5,
+        "RTL inspector grip sits on its right inner edge: grip={insp_grip:?} pane={inspector:?}",
+    );
+
+    // 1. RTL sidebar (leading, sits on right): dragging left widens, dragging right narrows/collapses.
+    let (sx, sy) = rt.find("sidebar-grip").expect("sidebar-grip");
+    rt.pointer_move(sx, sy);
+    rt.pointer_down(sx, sy);
+    rt.pointer_move(sx - 60.0, sy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.sidebar.width(), 300.0, "RTL sidebar: dragging left widens");
+    assert_eq!(find(&rt, "sidebar-pane").rect[2], 300.0, "RTL sidebar drag updates layout without springing");
+
+    rt.pointer_move(sx - 600.0, sy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.sidebar.width(), 420.0, "RTL sidebar: dragging far left clamps to max");
+
+    rt.pointer_move(sx + 140.0, sy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.sidebar.is_open() && rt.state.sidebar.width() == 180.0, "RTL sidebar: dragging right clamps to min");
+
+    rt.pointer_move(sx + 200.0, sy);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.sidebar.is_open(), "RTL sidebar: dragging right below half min collapses");
+
+    rt.pointer_move(sx + 20.0, sy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.sidebar.is_open() && rt.state.sidebar.width() == 220.0, "RTL sidebar: dragging back left reopens");
+    rt.pointer_up(sx + 20.0, sy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.sidebar.width(), 220.0);
+    assert!(!rt.state.sidebar.is_resizing());
+
+    // 2. RTL inspector (trailing, sits on left): dragging right widens, dragging left narrows/collapses.
+    let (ix, iy) = rt.find("inspector-grip").expect("inspector-grip");
+    rt.pointer_move(ix, iy);
+    rt.pointer_down(ix, iy);
+    rt.pointer_move(ix + 60.0, iy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.inspector.width(), 280.0, "RTL inspector: dragging right widens");
+    assert_eq!(find(&rt, "inspector-pane").rect[2], 280.0, "RTL inspector drag updates layout without springing");
+
+    rt.pointer_move(ix + 600.0, iy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.inspector.width(), 400.0, "RTL inspector: dragging far right clamps to max");
+
+    rt.pointer_move(ix - 120.0, iy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.inspector.is_open() && rt.state.inspector.width() == 180.0, "RTL inspector: dragging left clamps to min");
+
+    rt.pointer_move(ix - 180.0, iy);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.inspector.is_open(), "RTL inspector: dragging left below half min collapses");
+
+    rt.pointer_move(ix - 20.0, iy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.inspector.is_open() && rt.state.inspector.width() == 200.0, "RTL inspector: dragging back right reopens");
+    rt.pointer_up(ix - 20.0, iy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.inspector.width(), 200.0);
+    assert!(!rt.state.inspector.is_resizing());
+
+    // 3. Escape cancels an active RTL drag back to its starting width.
+    let (sx, sy) = rt.find("sidebar-grip").expect("sidebar-grip");
+    rt.pointer_move(sx, sy);
+    rt.pointer_down(sx, sy);
+    rt.pointer_move(sx - 40.0, sy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.sidebar.width(), 260.0);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.sidebar.width(), 220.0, "RTL sidebar: Escape cancels drag to starting width");
+    assert!(!rt.state.sidebar.is_resizing());
+    rt.pointer_up(sx - 40.0, sy);
+    rt.frame(1.0 / 60.0);
+
+    // 4. LTR sidebar and inspector grip drags remain uninverted.
+    let mut ltr = runtime(S::default());
+    let (lsx, lsy) = ltr.find("sidebar-grip").expect("ltr sidebar-grip");
+    ltr.pointer_move(lsx, lsy);
+    ltr.pointer_down(lsx, lsy);
+    ltr.pointer_move(lsx + 60.0, lsy);
+    ltr.frame(1.0 / 60.0);
+    assert_eq!(ltr.state.sidebar.width(), 300.0, "LTR sidebar: dragging right widens");
+    ltr.pointer_move(lsx - 40.0, lsy);
+    ltr.frame(1.0 / 60.0);
+    assert_eq!(ltr.state.sidebar.width(), 200.0, "LTR sidebar: dragging left narrows");
+    ltr.pointer_up(lsx - 40.0, lsy);
+    ltr.frame(1.0 / 60.0);
+
+    let (lix, liy) = ltr.find("inspector-grip").expect("ltr inspector-grip");
+    ltr.pointer_move(lix, liy);
+    ltr.pointer_down(lix, liy);
+    ltr.pointer_move(lix - 60.0, liy);
+    ltr.frame(1.0 / 60.0);
+    assert_eq!(ltr.state.inspector.width(), 280.0, "LTR inspector: dragging left widens");
+    ltr.pointer_move(lix + 40.0, liy);
+    ltr.frame(1.0 / 60.0);
+    assert_eq!(ltr.state.inspector.width(), 180.0, "LTR inspector: dragging right narrows");
+    ltr.pointer_up(lix + 40.0, liy);
+    ltr.frame(1.0 / 60.0);
 }

@@ -9,11 +9,9 @@
 use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-#[cfg(feature = "windows-system-material")]
-use windows_sys::Win32::UI::WindowsAndMessaging::{WM_SYSCOLORCHANGE, WM_THEMECHANGED};
-use windows_sys::Win32::UI::WindowsAndMessaging::{WM_NCDESTROY, WM_SETTINGCHANGE};
+use windows_sys::Win32::UI::WindowsAndMessaging::{WM_NCDESTROY, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED};
 
 /// `PreferredAppMode`: follow the system's app mode, or force one.
 const ALLOW_DARK: i32 = 1;
@@ -58,21 +56,13 @@ pub(crate) const fn menu_theme_for_window(
     backdrop_dark: Option<bool>,
     system_dark: bool,
 ) -> MenuTheme {
-    match effective_scheme {
-        crate::ColorScheme::System => match backdrop_dark {
-            Some(dark) if dark != system_dark => {
-                if dark { MenuTheme::Dark } else { MenuTheme::Light }
-            }
-            _ => MenuTheme::System,
-        },
-        crate::ColorScheme::Dark => match backdrop_dark {
-            Some(false) => MenuTheme::Light,
-            _ => MenuTheme::Dark,
-        },
-        crate::ColorScheme::Light => match backdrop_dark {
-            Some(true) => MenuTheme::Dark,
-            _ => MenuTheme::Light,
-        },
+    let dark = effective_scheme.surface_dark(backdrop_dark, system_dark);
+    if matches!(effective_scheme, crate::ColorScheme::System) && dark == system_dark {
+        MenuTheme::System
+    } else if dark {
+        MenuTheme::Dark
+    } else {
+        MenuTheme::Light
     }
 }
 
@@ -286,13 +276,17 @@ fn uxtheme() -> Option<&'static Uxtheme> {
     static UXTHEME: OnceLock<Option<Uxtheme>> = OnceLock::new();
     UXTHEME.get_or_init(|| {
         if windows_build()? < FIRST_BUILD { return None; }
-        // SAFETY: loads a system DLL from System32 and looks up two exports by ordinal (a
-        // pointer value below 0x10000). The module stays loaded for the process.
+        // SAFETY: loads `uxtheme.dll` from System32 via the process-wide cache and looks up two
+        // exports by ordinal (a pointer value below 0x10000). The module stays loaded for the
+        // process.
         unsafe {
-            let module = LoadLibraryExW(wide("uxtheme.dll").as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+            let module = super::load_system_dll("uxtheme.dll");
             if module.is_null() { return None; }
-            let set = GetProcAddress(module, 135 as *const u8)?;
-            let flush = GetProcAddress(module, 136 as *const u8)?;
+            let set = GetProcAddress(module, 135 as *const u8);
+            let flush = GetProcAddress(module, 136 as *const u8);
+            let (Some(set), Some(flush)) = (set, flush) else {
+                return None;
+            };
             Some(Uxtheme {
                 set_preferred_app_mode: std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn(i32) -> i32>(set),
                 flush_menu_themes: std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn()>(flush),
@@ -301,52 +295,17 @@ fn uxtheme() -> Option<&'static Uxtheme> {
     }).as_ref()
 }
 
-/// `OSVERSIONINFOW`, as `RtlGetVersion` fills it.
-#[repr(C)]
-struct VersionInfo {
-    size: u32,
-    major: u32,
-    minor: u32,
-    build: u32,
-    platform: u32,
-    service_pack: [u16; 128],
-}
-
-/// The Windows build number, cached for the process. `RtlGetVersion` reports it whatever the
-/// app's manifest says, which `GetVersionEx` doesn't.
+/// The Windows build number, cached for the process by [`procwatch::os_version`] via
+/// `RtlGetVersion` (which reports the true build regardless of the app's manifest).
 pub(crate) fn windows_build() -> Option<u32> {
-    static BUILD: OnceLock<Option<u32>> = OnceLock::new();
-    *BUILD.get_or_init(query_build)
-}
-
-fn query_build() -> Option<u32> {
-    // SAFETY: ntdll is loaded in every process; RtlGetVersion fills the struct whose size it is
-    // given and returns an NTSTATUS.
-    unsafe {
-        let ntdll = GetModuleHandleW(wide("ntdll.dll").as_ptr());
-        if ntdll.is_null() { return None; }
-        let get = GetProcAddress(ntdll, c"RtlGetVersion".as_ptr().cast())?;
-        let get = std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn(*mut VersionInfo) -> i32>(get);
-        let mut info = VersionInfo { size: size_of::<VersionInfo>() as u32, major: 0, minor: 0, build: 0, platform: 0, service_pack: [0; 128] };
-        (get(&mut info) == 0).then_some(info.build)
-    }
+    procwatch::os_version().and_then(procwatch::OsVersion::build)
 }
 
 /// Whether a `WM_SETTINGCHANGE` area string (`lParam`) should trigger an uxtheme color-policy
 /// refresh: matches `"ImmersiveColorSet"` (case-insensitive, broadcast by Windows Settings on
 /// Light/Dark and accent switches) or `None` (`lParam == 0`, generic settings broadcast).
 pub(crate) fn should_refresh_color_policy_area(area: Option<&[u16]>) -> bool {
-    const TARGET: &[u8] = b"ImmersiveColorSet";
-    match area {
-        None => true,
-        Some(units) => {
-            units.len() == TARGET.len()
-                && units
-                    .iter()
-                    .zip(TARGET)
-                    .all(|(&u, &b)| u <= 0x7f && (u as u8).eq_ignore_ascii_case(&b))
-        }
-    }
+    crate::platform::accent::is_immersive_color_set_area(area)
 }
 
 /// Pure decision helper behind [`refresh_color_policy`] for off-screen tests.
@@ -368,11 +327,12 @@ pub(crate) fn should_refresh_color_policy(lparam: LPARAM) -> bool {
     if lparam == 0 {
         return should_refresh_color_policy_area(None);
     }
-    let ptr = lparam as *const u16;
+    let ptr = std::ptr::with_exposed_provenance::<u16>(lparam as usize);
     let mut len = 0usize;
     // Bounded scan: "ImmersiveColorSet" is 17 code units; longer names cannot match.
     // SAFETY: on `WM_SETTINGCHANGE`, a non-zero `lParam` points to a NUL-terminated UTF-16
-    // string supplied by Windows for the duration of the message dispatch.
+    // string supplied by Windows for the duration of the message dispatch. Each read is one raw
+    // `u16` before the NUL, and the scan stops after 64 units without reading the 65th.
     while len < 64 && unsafe { *ptr.add(len) } != 0 {
         len += 1;
     }
@@ -388,12 +348,15 @@ fn refresh_fn() -> Option<unsafe extern "system" fn()> {
     static REFRESH: OnceLock<Option<unsafe extern "system" fn()>> = OnceLock::new();
     *REFRESH.get_or_init(|| {
         if windows_build()? < FIRST_COLOR_POLICY_BUILD { return None; }
-        // SAFETY: loads uxtheme.dll from System32 only and resolves ordinal 104
-        // (`RefreshImmersiveColorPolicyState`), present since Windows 10 1809 (build 17763).
+        // SAFETY: loads `uxtheme.dll` from System32 via the process-wide cache and resolves
+        // ordinal 104 (`RefreshImmersiveColorPolicyState`), present since Windows 10 1809
+        // (build 17763).
         unsafe {
-            let module = LoadLibraryExW(wide("uxtheme.dll").as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+            let module = super::load_system_dll("uxtheme.dll");
             if module.is_null() { return None; }
-            let f = GetProcAddress(module, 104 as *const u8)?;
+            let Some(f) = GetProcAddress(module, 104 as *const u8) else {
+                return None;
+            };
             Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn()>(f))
         }
     })
@@ -421,19 +384,28 @@ unsafe extern "system" fn theme_subclass(
         // SAFETY: removes this subclass from the window being destroyed.
         unsafe { RemoveWindowSubclass(hwnd, Some(theme_subclass), THEME_SUBCLASS); }
     }
+    if message == WM_SETTINGCHANGE {
+        crate::platform::scroll_bars::notify_wm_setting_change();
+    }
     #[cfg(feature = "windows-system-material")]
     if matches!(message, WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED) {
         crate::system_material::windows::notify_wm_setting_change();
     }
-    // SAFETY: forwards the message to the next procedure in this window's subclass chain (winit).
     if refresh_theme {
-        with_system_theme_query_and_flush(|| unsafe { DefSubclassProc(hwnd, message, wparam, lparam) })
+        with_system_theme_query_and_flush(|| {
+            crate::platform::preferences::on_windows_setting_change();
+            crate::platform::accent::on_windows_setting_change();
+            // SAFETY: forwards the message to the next procedure in this window's subclass chain (winit).
+            unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+        })
     } else {
+        if matches!(message, WM_SYSCOLORCHANGE | WM_THEMECHANGED) {
+            crate::platform::accent::on_windows_setting_change();
+        }
+        // SAFETY: forwards the message to the next procedure in this window's subclass chain (winit).
         unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
     }
 }
-
-fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
 
 #[cfg(test)]
 #[path = "dark_mode_tests.rs"]

@@ -27,7 +27,8 @@ const MAX_STAMPED: usize = 8 << 10;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 fn address_of(layout: &Layout<Ink>) -> usize {
-    layout as *const Layout<Ink> as usize
+    // Strict provenance: the address alone, never a pointer-to-integer round trip.
+    std::ptr::from_ref(layout).addr()
 }
 
 /// The ids of the layouts at the addresses they were built at.
@@ -42,10 +43,17 @@ impl LayoutIds {
         self.stamp(address_of(layout))
     }
 
-    /// Removes `layout`'s address stamp when a scratch layout is discarded immediately after
-    /// measurement so throwaway allocations never churn `by_address`.
+    /// Removes `layout`'s address stamp so scratch or unstamped layouts never churn `by_address`
+    /// or inherit a freed layout's stale id when the allocator reuses its slot.
     pub(crate) fn forget(&mut self, layout: &Layout<Ink>) {
-        self.by_address.remove(&address_of(layout));
+        if !self.by_address.is_empty() {
+            self.by_address.remove(&address_of(layout));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.by_address.len()
     }
 
     /// The id stamped for the layout at `layout`'s address, if the table still keeps it.
@@ -62,14 +70,26 @@ impl LayoutIds {
 
     fn stamp(&mut self, address: usize) -> LayoutId {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        if self.by_address.len() >= MAX_STAMPED && !self.by_address.contains_key(&address) {
-            // The ids that have gone the longest without a build go first.
-            let mut ids: Vec<LayoutId> = self.by_address.values().copied().collect();
-            ids.sort_unstable();
-            let cutoff = ids[ids.len() / 2];
-            self.by_address.retain(|_, id| *id >= cutoff);
+        let at_cap = self.by_address.len() >= MAX_STAMPED;
+        match self.by_address.entry(address) {
+            std::collections::hash_map::Entry::Occupied(mut occ) => {
+                *occ.get_mut() = id;
+            }
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                if !at_cap {
+                    vac.insert(id);
+                } else {
+                    drop(vac);
+                    // The ids that have gone the longest without a build go first. Ids are unique
+                    // (one counter), so the O(n) median select picks the same cutoff a full sort did.
+                    let mut ids: Vec<LayoutId> = self.by_address.values().copied().collect();
+                    let mid = ids.len() / 2;
+                    let cutoff = *ids.select_nth_unstable(mid).1;
+                    self.by_address.retain(|_, id| *id >= cutoff);
+                    self.by_address.insert(address, id);
+                }
+            }
         }
-        self.by_address.insert(address, id);
         id
     }
 }

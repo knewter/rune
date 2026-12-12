@@ -22,7 +22,6 @@ pub(super) fn kicks(rec: &Recording, loops: &HashSet<usize>, out: &mut Vec<Findi
     let (pause, window) = ((PAUSE * rec.hz) as usize, (WINDOW * rec.hz) as usize);
     let need = rule("stop-start") as usize;
     // Data arriving (`event…`) is what kicks it; a hand on the app may start a motion each time.
-    let touched = |a: usize, b: usize| rec.inputs.iter().any(|(k, what)| *k >= a && *k <= b && !what.starts_with("event"));
     let mut hits: Vec<(usize, Finding)> = Vec::new();
     for (i, t) in tr.iter().enumerate().filter(|(i, _)| !loops.contains(i)) {
         for axis in 0..2 {
@@ -52,7 +51,7 @@ pub(super) fn kicks(rec: &Recording, loops: &HashSet<usize>, out: &mut Vec<Findi
                 prev = Some((*k, at));
             }
             let burst = (0..restarts.len()).find(|&j| {
-                restarts.get(j + need - 1).is_some_and(|&last| last - restarts[j] <= window && !touched(restarts[j], last))
+                restarts.get(j + need - 1).is_some_and(|&last| last - restarts[j] <= window && !super::user_input_between(rec, restarts[j], last))
             });
             if let Some(j) = burst {
                 let k = restarts[j];
@@ -79,7 +78,17 @@ pub(super) fn kicks(rec: &Recording, loops: &HashSet<usize>, out: &mut Vec<Findi
         up
     };
     let mut kept: Vec<(usize, usize)> = Vec::new();
-    hits.sort_by_key(|(i, f)| (family(*i).len(), f.frame));
+    // Sort by nesting depth (`family(i).len()`) counted in place: no `Vec` per comparison.
+    let depth = |i: usize| {
+        let mut n = 1usize;
+        let mut p = tr[i].parent;
+        while let Some(j) = p {
+            n += 1;
+            p = tr[j].parent;
+        }
+        n
+    };
+    hits.sort_by_key(|(i, f)| (depth(*i), f.frame));
     for (i, f) in hits {
         let up = family(i);
         let near = |&(j, k): &(usize, usize)| k.abs_diff(f.frame) <= window && (up.contains(&j) || tr[j].parent.is_some_and(|p| up.contains(&p)));

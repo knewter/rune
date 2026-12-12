@@ -12,6 +12,7 @@ use scenes::{fling, scene};
 
 use rune::render::{Gpu, Offscreen, write_png};
 use rune_fx::*;
+use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use ui::{col, TextAtlas, UiInst, UiRenderer};
@@ -63,11 +64,11 @@ impl<'a> B<'a> {
                 u.vp = [W * S, H * S, 0.0, 0.0];
                 let i = self.ui.len();
                 self.ui.push(u);
-                if let Some(Op::Ui(r)) = self.ops.last_mut() {
-                    if r.end == i {
-                        r.end = i + 1;
-                        return;
-                    }
+                if let Some(Op::Ui(r)) = self.ops.last_mut()
+                    && r.end == i
+                {
+                    r.end = i + 1;
+                    return;
                 }
                 self.ops.push(Op::Ui(i..i + 1));
             }
@@ -303,9 +304,8 @@ impl Ctx {
             sources.push(v);
         }
         let frame = FxFrame { viewport: [self.w, self.h], scale: S, layers: &layers, backdrop: Some(&self.backdrop_view), sources: &sources };
-        self.fx.prepare_with_slots(&self.device, &self.queue, &frame, &slots);
-
         let mut enc = self.device.create_command_encoder(&Default::default());
+        self.fx.prepare_with_encoder(&self.device, &self.queue, &mut enc, &frame, &slots);
         if !mask.is_empty() {
             {
                 let mut p = pass(&mut enc, &self.pyramid.levels[0], Some(wgpu::Color::TRANSPARENT), None);
@@ -313,11 +313,11 @@ impl Ctx {
             }
             self.fx.build_mips(&self.device, &mut enc, &self.pyramid);
         }
-        if let Some(s) = &self.src {
-            if !src.is_empty() {
-                let mut p = pass(&mut enc, &s.1, Some(wgpu::Color::TRANSPARENT), None);
-                self.ui.draw(&mut p, src_r.clone());
-            }
+        if let Some(s) = &self.src
+            && !src.is_empty()
+        {
+            let mut p = pass(&mut enc, &s.1, Some(wgpu::Color::TRANSPARENT), None);
+            self.ui.draw(&mut p, src_r.clone());
         }
         {
             let _ = pass(&mut enc, &self.scene_view, Some(wgpu::Color::BLACK), None);
@@ -497,7 +497,7 @@ fn timings() -> String {
         let sources: Vec<&wgpu::TextureView> = vec![&ctx.pyramid.view, &src_view];
         let frame = FxFrame { viewport: [w, h], scale: S, layers: &layers, backdrop: Some(&ctx.backdrop_view), sources: &sources };
         let stats = ctx.fx.prepare(&ctx.device, &ctx.queue, &frame);
-        let mut samples = Vec::new();
+        let mut samples = Vec::with_capacity(24);
         for round in 0..4 {
             let mut enc = ctx.device.create_command_encoder(&Default::default());
             for k in 0..8u32 {
@@ -527,10 +527,19 @@ fn timings() -> String {
             }
             rbuf.unmap();
         }
-        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        samples.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
         let med = if samples.is_empty() { f64::NAN } else { samples[samples.len() / 2] };
         let c = layers[0].fx.cost();
-        out += &format!("| {name} | {} | {} | {} | {} | {:.3} |\n", stats.pixels, c.samples, c.alu, if c.backdrop { "yes" } else { "" }, med);
+        writeln!(
+            out,
+            "| {name} | {} | {} | {} | {} | {:.3} |",
+            stats.pixels,
+            c.samples,
+            c.alu,
+            if c.backdrop { "yes" } else { "" },
+            med
+        )
+        .ok();
     }
     // Empty pass baseline.
     out

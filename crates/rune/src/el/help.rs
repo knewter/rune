@@ -166,6 +166,90 @@ impl From<char> for HelpKey {
     fn from(c: char) -> Self { Self::text(c.to_string()) }
 }
 
+/// A tooltip attached to a UTF-8 byte range of a [`text`](crate::text()), [`rich`](crate::rich),
+/// or [`positioned_text`](crate::positioned_text) element.
+///
+/// Attach with [`El::text_help`] or [`El::text_helps`]. Range tooltips hit-test through Rune's
+/// tooltip layer only, so they never intercept pointer presses, link clicks, drag-selection,
+/// keyboard focus, or accessibility tree text. Byte offsets refer to authored UTF-8 bytes and
+/// remap automatically across [`El::text_case`], [`El::isolate`], [`El::dir_by_paragraph`], and
+/// truncation/clamping elision, and are wiped and cleared when text is concealed or replaced.
+///
+/// ```
+/// use rune::{Side, TextHelp};
+///
+/// let tip = TextHelp::new(0..5, "Unused variable").side(Side::Top).delay(0.15);
+/// assert_eq!(tip.range(), 0..5);
+/// assert_eq!(tip.text(), "Unused variable");
+/// assert_eq!(tip.preferred_side(), Some(Side::Top));
+/// assert_eq!(tip.hover_delay(), Some(0.15));
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextHelp {
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+    pub(crate) text: String,
+    pub(crate) side: Option<crate::Side>,
+    pub(crate) delay: Option<f64>,
+}
+
+impl TextHelp {
+    /// Creates a tooltip covering authored UTF-8 bytes `range` with `text`.
+    /// Empty ranges (`range.start >= range.end`) and empty `text` are ignored when attached.
+    pub fn new(range: std::ops::Range<usize>, text: impl Into<String>) -> Self {
+        Self {
+            start: range.start.min(u32::MAX as usize) as u32,
+            end: range.end.min(u32::MAX as usize) as u32,
+            text: text.into(),
+            side: None,
+            delay: None,
+        }
+    }
+
+    /// Shows this range's tooltip on `side` of its visual box, overriding
+    /// [`HelpLook::side`](crate::HelpLook::side).
+    pub fn side(mut self, side: crate::Side) -> Self {
+        self.side = Some(side);
+        self
+    }
+
+    /// Seconds the pointer rests on this range before its tooltip opens, overriding
+    /// [`HelpLook::delay`](crate::HelpLook::delay) and
+    /// [`Runtime::help_delay`](crate::Runtime::help_delay). Negative or non-finite values clamp
+    /// to `0.0`.
+    pub fn delay(mut self, secs: f64) -> Self {
+        self.delay = Some(if secs.is_finite() && secs > 0.0 { secs } else { 0.0 });
+        self
+    }
+
+    /// The UTF-8 byte range of this tooltip.
+    pub fn range(&self) -> std::ops::Range<usize> {
+        self.start as usize..self.end as usize
+    }
+
+    /// Returns this tooltip with its UTF-8 byte range replaced by `range`.
+    pub fn with_range(mut self, range: std::ops::Range<usize>) -> Self {
+        self.start = range.start.min(u32::MAX as usize) as u32;
+        self.end = range.end.min(u32::MAX as usize) as u32;
+        self
+    }
+
+    /// The tooltip text.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The preferred tooltip placement side, if explicitly set via [`Self::side`].
+    pub fn preferred_side(&self) -> Option<crate::Side> {
+        self.side
+    }
+
+    /// The hover delay in seconds, if explicitly set via [`Self::delay`].
+    pub fn hover_delay(&self) -> Option<f64> {
+        self.delay
+    }
+}
+
 /// A help text as words: each row's keycaps after it, a space apart, and its rows a line apart.
 pub(crate) fn help_words(help: &str) -> Cow<'_, str> {
     if !help.contains([HELP_KEY, HELP_ROW]) {
@@ -208,9 +292,13 @@ impl El {
     pub fn set_help(&mut self, text: impl Into<String>) -> &mut Self {
         let text = text.into();
         if !text.is_empty() || !self.cold.is_empty() {
+            if let Some(rare) = self.cold.rare_get_mut_if_some() {
+                rare.help_icons.clear();
+                rare.help_cut_target = None;
+                rare.help_cut_rest = 0;
+            }
             let cold = self.cold_mut();
             cold.help = (!text.is_empty()).then_some(text);
-            cold.help_icons.clear();
             cold.help_cut = false;
         }
         self
@@ -222,6 +310,45 @@ impl El {
         e.cold_mut().help_cut = true;
         e
     }
+    /// Internal companion to [`Self::help_when_truncated`] for composite controls (such as
+    /// `TabStrip`): checks the most visible live text node inside the descendant at exact relative
+    /// key path `target` (e.g. `"pill/title"`). When `detail` is `Some` and non-empty, `detail`
+    /// always shows, with `title` prepended as the first [`Self::help_row`] while `target` is cut.
+    #[doc(hidden)]
+    #[inline]
+    pub fn help_when_descendant_truncated(
+        self,
+        target: impl Into<String>,
+        title: impl Into<String>,
+        detail: Option<&str>,
+    ) -> Self {
+        self.help_when_descendant_truncated_inner(target.into(), title.into(), detail)
+    }
+
+    fn help_when_descendant_truncated_inner(
+        self,
+        target: String,
+        title: String,
+        detail: Option<&str>,
+    ) -> Self {
+        let detail = detail.filter(|d| !d.is_empty());
+        if target.is_empty() || title.is_empty() {
+            return match detail {
+                Some(d) => self.help(d),
+                None => self,
+            };
+        }
+        let rest_offset = if detail.is_some() { title.len() + HELP_ROW.len_utf8() } else { 0 };
+        let mut e = self.help(title);
+        if let Some(d) = detail {
+            e = e.help_row(d);
+        }
+        let cold = e.cold_mut();
+        cold.help_cut = true;
+        cold.help_cut_target = Some(target);
+        cold.help_cut_rest = rest_offset;
+        e
+    }
     /// Another row under this element's [`El::help`] tooltip, as a web tooltip lists two
     /// commands, each with its own keybind:
     /// `.help("Save").help_keys(["Enter"]).help_row("Send").help_keys(["Ctrl", "Enter"])`. Rows
@@ -229,8 +356,12 @@ impl El {
     /// keycaps, from the tooltip's start edge. Call it after `help`, which replaces every row.
     /// The element tree and assistive technology read the rows a line apart. Without `help`
     /// first, it sets the first row.
-    pub fn help_row(mut self, text: impl Into<String>) -> Self {
-        let text = text.into();
+    #[inline]
+    pub fn help_row(self, text: impl Into<String>) -> Self {
+        self.help_row_inner(text.into())
+    }
+
+    fn help_row_inner(mut self, text: String) -> Self {
         match self.cold.get_mut_if_some().and_then(|c| c.help.as_mut()) {
             Some(h) => {
                 h.push(HELP_ROW);
@@ -247,22 +378,34 @@ impl El {
     /// icons via [`HelpKey`]: `.help("Search").help_keys([HelpKey::cmd(), HelpKey::text("K")])`.
     /// Call it after `help`, which replaces them, or after a [`El::help_row`], for that row's
     /// keys. The element tree and assistive technology read them after the text, a space apart.
-    pub fn help_keys<K: Into<HelpKey>>(mut self, keys: impl IntoIterator<Item = K>) -> Self {
+    #[inline]
+    pub fn help_keys<K: Into<HelpKey>>(self, keys: impl IntoIterator<Item = K>) -> Self {
+        let mut iter = keys.into_iter().map(Into::into);
+        self.help_keys_inner(&mut iter)
+    }
+
+    fn help_keys_inner(mut self, keys: &mut dyn Iterator<Item = HelpKey>) -> Self {
         if let Some(cold) = self.cold.get_mut_if_some() && let Some(h) = cold.help.as_mut() {
             let mut idx = h.matches(HELP_KEY).count() as u32;
-            for k in keys.into_iter().map(Into::into) {
-                let label: Cow<'_, str> = if k.label.contains([HELP_KEY, HELP_ROW]) {
-                    k.label.chars().filter(|&c| c != HELP_KEY && c != HELP_ROW).collect::<String>().into()
+            for k in keys {
+                if !k.label.contains([HELP_KEY, HELP_ROW]) {
+                    if k.icon.is_none() && k.label.is_empty() {
+                        continue;
+                    }
+                    h.push(HELP_KEY);
+                    h.push_str(&k.label);
                 } else {
-                    k.label.as_str().into()
-                };
-                if k.icon.is_none() && label.is_empty() {
-                    continue;
+                    let has_text = k.label.chars().any(|c| c != HELP_KEY && c != HELP_ROW);
+                    if k.icon.is_none() && !has_text {
+                        continue;
+                    }
+                    h.push(HELP_KEY);
+                    if has_text {
+                        h.extend(k.label.chars().filter(|&c| c != HELP_KEY && c != HELP_ROW));
+                    }
                 }
-                h.push(HELP_KEY);
-                h.push_str(&label);
                 if let Some(icon) = k.icon {
-                    cold.help_icons.push((idx, icon));
+                    cold.rare.help_icons.push((idx, icon));
                 }
                 idx += 1;
             }
@@ -290,6 +433,79 @@ impl El {
     /// down it (`placement="right"`). Each stays inside the window.
     pub fn help_side(mut self, side: crate::Side) -> Self {
         self.cold_mut().help_side = Some(side);
+        self
+    }
+    /// Seconds the pointer rests on this element before its [`El::help`] tooltip shows,
+    /// overriding [`HelpLook::delay`](crate::HelpLook::delay) and
+    /// [`Runtime::help_delay`](crate::Runtime::help_delay) for this element. Negative or
+    /// non-finite values clamp to `0.0`.
+    pub fn help_delay(mut self, secs: f64) -> Self {
+        let secs = if secs.is_finite() && secs > 0.0 { secs } else { 0.0 };
+        self.cold_mut().help_delay = Some(secs);
+        self
+    }
+    /// Places this element's [`El::help`] tooltip against the element keyed `key` (a key or
+    /// key path such as `"row-3/face"`, matched as [`Runtime::find`](crate::Runtime::find) and
+    /// [`PopupAnchor::Key`](crate::PopupAnchor::Key) match), with the same side, flip and clamp
+    /// rules. Hover hit-testing, wait timing and dismissal remain on this element, so a larger
+    /// hit target can anchor its tooltip tightly against a smaller drawn face.
+    ///
+    /// Matches a live element inside this element's own subtree first (so repeated rows can use
+    /// a local key such as `"face"`), then anywhere in the window. Falls back to this element's
+    /// own drawn box when `key` is empty, missing, exiting, unmounted, or not drawn. The native
+    /// macOS tooltip path continues to use this element's own rect for its hover region.
+    pub fn help_anchor(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        if !key.is_empty() || self.cold.help_anchor.is_some() {
+            self.cold_mut().help_anchor = (!key.is_empty()).then_some(key);
+        }
+        self
+    }
+    /// Attaches a tooltip to authored UTF-8 byte `range` of a [`text`](crate::text()),
+    /// [`rich`](crate::rich), or [`positioned_text`](crate::positioned_text) element.
+    ///
+    /// When the pointer rests over `range`, its tooltip anchors to that range's visible visual
+    /// box rather than the whole element's box, without blocking clicks, link activation, or
+    /// drag-selection, and without altering accessibility text or keyboard focus. Overlapping a
+    /// [`Link`](crate::Link) supplies tooltip text while leaving the link clickable; hovering
+    /// outside any range falls back to [`El::help`]. Adding multiple overlapping ranges uses
+    /// painter's order (later ranges win).
+    ///
+    /// Empty ranges, empty strings, non-UTF-8 character boundaries, and calls on non-text or
+    /// [`text_input`](crate::text_input) elements are ignored without reshaping or allocating
+    /// cold text state. Use [`El::text_helps`] with [`TextHelp`] to attach a batch or set
+    /// per-range placement or delay.
+    #[inline]
+    pub fn text_help(self, range: std::ops::Range<usize>, text: impl Into<String>) -> Self {
+        self.text_helps([TextHelp::new(range, text)])
+    }
+    /// Attaches multiple range-scoped [`TextHelp`] tooltips to a [`text`](crate::text()),
+    /// [`rich`](crate::rich), or [`positioned_text`](crate::positioned_text) element (see
+    /// [`El::text_help`]).
+    #[inline]
+    pub fn text_helps(self, helps: impl IntoIterator<Item = TextHelp>) -> Self {
+        let mut iter = helps.into_iter();
+        self.text_helps_inner(&mut iter)
+    }
+
+    fn text_helps_inner(mut self, helps: &mut dyn Iterator<Item = TextHelp>) -> Self {
+        let Some(t) = self.static_text_mut() else { return self };
+        for h in helps {
+            let (start, end, ok) = {
+                let content = t.content_str();
+                let len = content.len();
+                let start = (h.start as usize).min(len);
+                let end = (h.end as usize).min(len);
+                let ok = !h.text.is_empty()
+                    && start < end
+                    && content.is_char_boundary(start)
+                    && content.is_char_boundary(end);
+                (start as u32, end as u32, ok)
+            };
+            if ok {
+                t.cold.helps.push(TextHelp { start, end, ..h });
+            }
+        }
         self
     }
 }

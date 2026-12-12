@@ -117,13 +117,13 @@ fn press_point_reports_local_and_window_coords_across_press_handlers_and_none_fo
             .child(
                 el().key("btn").size(120.0, 40.0)
                     .focusable(true).press_on_return()
-                    .on_press_tx(|s: &mut State, tx| {
+                    .on_press(|s: &mut State, tx: &mut Tx| {
                         s.events.push(("press", tx.press_point(), tx.touch_tap(), tx.button()));
                     })
-                    .on_double_press_tx(|s: &mut State, tx| {
+                    .on_double_press(|s: &mut State, tx: &mut crate::Tx| {
                         s.events.push(("double", tx.press_point(), tx.touch_tap(), tx.button()));
                     })
-                    .on_middle_press(|s: &mut State, tx| {
+                    .on_middle_press(|s: &mut State, tx: &mut crate::Tx| {
                         s.events.push(("middle", tx.press_point(), tx.touch_tap(), tx.button()));
                     })
                     .on_hover_change(|s: &mut State, _, tx| {
@@ -132,21 +132,21 @@ fn press_point_reports_local_and_window_coords_across_press_handlers_and_none_fo
             )
             .child(
                 el().key("bg").size(120.0, 40.0)
-                    .on_background_press_tx(|s: &mut State, tx| {
+                    .on_background_press(|s: &mut State, tx: &mut crate::Tx| {
                         s.events.push(("bg", tx.press_point(), tx.touch_tap(), tx.button()));
                     }),
             )
             .child(
                 el().key("down").size(120.0, 40.0)
                     .press_on_down()
-                    .on_press_tx(|s: &mut State, tx| {
+                    .on_press(|s: &mut State, tx: &mut Tx| {
                         s.events.push(("down", tx.press_point(), tx.touch_tap(), tx.button()));
                     }),
             )
             .child(
                 el().key("extra").size(120.0, 40.0)
                     .pointer_buttons([crate::PointerButton::Back])
-                    .on_press_tx(|s: &mut State, tx| {
+                    .on_press(|s: &mut State, tx: &mut Tx| {
                         s.events.push(("extra", tx.press_point(), tx.touch_tap(), tx.button()));
                     })
                     .on_drag(|s: &mut State, _, tx| {
@@ -156,7 +156,7 @@ fn press_point_reports_local_and_window_coords_across_press_handlers_and_none_fo
             .child(
                 el().key("default").size(120.0, 30.0)
                     .default_button()
-                    .on_press_tx(|s: &mut State, tx| {
+                    .on_press(|s: &mut State, tx: &mut Tx| {
                         s.events.push(("default", tx.press_point(), tx.touch_tap(), tx.button()));
                     }),
             )
@@ -254,7 +254,7 @@ fn press_point_reports_local_and_window_coords_across_press_handlers_and_none_fo
 
     // 9. Accessibility Invoke -> None.
     let btn_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap().path.clone();
-    rt.core_mut().queue_a11y_press(btn_path);
+    rt.core_mut().queue_a11y_press(btn_path.to_string());
     rt.frame(0.0);
     assert_eq!(rt.state.events.pop(), Some(("press", None, false, crate::PointerButton::Primary)));
 }
@@ -271,7 +271,7 @@ fn press_point_follows_scroll_and_zoom() {
             .child(el().size(200.0, 80.0))
             .child(
                 el().key("target").size(160.0, 50.0)
-                    .on_press_tx(|s: &mut State, tx| s.point = tx.press_point()),
+                    .on_press(|s: &mut State, tx: &mut Tx| s.point = tx.press_point()),
             )
             .child(el().size(200.0, 200.0))
     }
@@ -668,7 +668,7 @@ fn pointer_event_size_populates_across_secondary_any_press_press_point_touch_and
                 el().key("card").absolute(20.0, 30.0).size(120.0, 60.0)
                     .on_secondary_press_local(|s: &mut State, p, _| s.secondary = Some(p))
                     .on_any_press(|s: &mut State, _, p, _| s.any_press = Some(p))
-                    .on_press_tx(|s: &mut State, tx| {
+                    .on_press(|s: &mut State, tx: &mut Tx| {
                         if let Some(p) = tx.press_point() { s.press.push(p); }
                     })
                     .on_drop_move(|s: &mut State, p, _| s.drop_move = Some(p))

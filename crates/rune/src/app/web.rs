@@ -3,6 +3,18 @@
 
 use super::*;
 
+/// Direction or cause when keyboard focus exits a Rune surface back to the host page under
+/// [`App::preserve_host_focus`] or [`crate::WebIsland::preserve_host_focus`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FocusExit {
+    /// `Tab` reached the end of Rune's focusable controls and is advancing to the next host element.
+    Forward,
+    /// `Shift+Tab` reached the start of Rune's focusable controls and is returning to the previous host element.
+    Backward,
+    /// An unhandled `Escape` released Rune focus back to the host page.
+    Escape,
+}
+
 /// Which stage of a web app's GPU lifecycle permanently fell back off the GPU.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -38,13 +50,16 @@ impl GpuFallbackStage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpuFallback {
     stage: GpuFallbackStage,
-    reason: String,
+    reason: Box<str>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<GpuFallback>() == 24);
 
 impl GpuFallback {
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn new(stage: GpuFallbackStage, reason: impl Into<String>) -> Self {
-        Self { stage, reason: reason.into() }
+        Self { stage, reason: reason.into().into_boxed_str() }
     }
 
     /// Which GPU lifecycle stage failed.
@@ -58,13 +73,88 @@ impl GpuFallback {
     }
 }
 
+/// Default HTML attribute name emitted for [`El::test_id`](crate::El::test_id).
+pub(crate) const DEFAULT_TEST_ID_ATTRIBUTE: &str = "data-testid";
+
+const RESERVED_TEST_ID_ATTRS: &[&str] = &[
+    "id",
+    "class",
+    "style",
+    "role",
+    "href",
+    "src",
+    "srcset",
+    "sizes",
+    "alt",
+    "title",
+    "type",
+    "name",
+    "value",
+    "tabindex",
+    "inert",
+    "hidden",
+    "disabled",
+    "readonly",
+    "required",
+    "placeholder",
+    "autocomplete",
+    "autocorrect",
+    "autocapitalize",
+    "inputmode",
+    "enterkeyhint",
+    "spellcheck",
+    "dir",
+    "lang",
+    "start",
+    "target",
+    "rel",
+    "width",
+    "height",
+    "loading",
+    "decoding",
+    "wrap",
+    "novalidate",
+    "slot",
+    "is",
+    "contenteditable",
+    "draggable",
+    "popover",
+];
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &[u8]) -> bool {
+    s.as_bytes().get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+/// Validates and normalizes an HTML attribute name for [`App::test_id_attribute`].
+/// Returns `None` (falling back to [`DEFAULT_TEST_ID_ATTRIBUTE`]) for empty strings, non-ASCII or
+/// unsafe characters, HTML `on*` event handlers, `aria-*`, `data-rune-*`, or attributes managed
+/// by Rune's web mirror, focus proxies, and `--html` export.
+pub(crate) fn normalize_test_id_attribute(attr: &str) -> Option<String> {
+    let bytes = attr.as_bytes();
+    if bytes.is_empty()
+        || !bytes[0].is_ascii_alphabetic()
+        || !bytes[1..].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+    {
+        return None;
+    }
+    if (starts_with_ignore_ascii_case(attr, b"on") && !bytes.contains(&b'-'))
+        || starts_with_ignore_ascii_case(attr, b"aria-")
+        || starts_with_ignore_ascii_case(attr, b"data-rune-")
+        || RESERVED_TEST_ID_ATTRS.iter().any(|r| attr.eq_ignore_ascii_case(r))
+    {
+        return None;
+    }
+    Some(attr.to_ascii_lowercase())
+}
+
 /// `App::on_gpu_fallback`'s hook, run on the browser's main thread when a web app permanently
 /// falls back off the GPU or exhausts GPU recovery.
 pub(crate) type OnGpuFallback = Box<dyn FnMut(&GpuFallback)>;
 
 /// `fonts` and one more, kept for the life of the process as `AppSpec::fonts` requires.
 pub(crate) fn with_font(fonts: &'static [&'static [u8]], bytes: Vec<u8>) -> &'static [&'static [u8]] {
-    let mut all = fonts.to_vec();
+    let mut all = Vec::with_capacity(fonts.len() + 1);
+    all.extend_from_slice(fonts);
     all.push(Box::leak(bytes.into_boxed_slice()));
     Box::leak(all.into_boxed_slice())
 }
@@ -72,12 +162,46 @@ pub(crate) fn with_font(fonts: &'static [&'static [u8]], bytes: Vec<u8>) -> &'st
 #[cfg(not(target_arch = "wasm32"))]
 fn load_font_url(fonts: &mut &'static [&'static [u8]], url: &str) {
     match crate::image::font_file(url) {
-        Ok(bytes) => *fonts = with_font(*fonts, bytes),
-        Err(e) => eprintln!("rune: font {url}: {e}"),
+        Ok(bytes) => *fonts = with_font(fonts, bytes),
+        Err(e) => {
+            let msg = format!("font {url}: {e}");
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Image,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::ImageFontLoadFailed,
+                None,
+                &msg,
+            );
+        }
     }
 }
 
 impl<S: 'static> App<S> {
+    /// Mount an additional inline web island into `<canvas id="canvas_id">` that shares state
+    /// `S` with this app.
+    ///
+    /// Mutating `S` in any island (or through [`AppHandle::update`]) automatically marks every
+    /// sibling island sharing `S` dirty and schedules its redraw. Returns an [`IslandHandle`]
+    /// whose [`IslandHandle::unmount`] tears down only this island without affecting siblings.
+    /// Use [`Self::web_island_with`] to configure size, `fit_content_height`, transparency, or
+    /// per-island key/focus/ready hooks. Ignored on native.
+    pub fn web_island(
+        &mut self,
+        canvas_id: impl Into<String>,
+        view: fn(&S, &mut crate::Cx<S>) -> crate::El,
+    ) -> IslandHandle {
+        self.web_island_with(WebIsland::new(canvas_id, view))
+    }
+
+    /// Mount an additional configured web island ([`WebIsland`]) sharing state `S` with this app.
+    /// Ignored on native.
+    pub fn web_island_with(&mut self, island: WebIsland<S>) -> IslandHandle {
+        let handle = IslandHandle::new(island.canvas_id());
+        self.web_islands.push((island, handle.clone()));
+        handle
+    }
+
     /// Mount onto an existing `<canvas id="…">` in the web document instead of appending a
     /// full-viewport canvas and locking `document.body`. The canvas sits inline in the page at
     /// its parent's width: pair with [`Self::fit_content_height`] to embed a Rune view in a
@@ -112,11 +236,94 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// Add a font file (TrueType or OpenType, not WOFF) to [`AppSpec::fonts`] by URL, so a web
+    /// On web, opts into Playwright-compatible automation mode on the accessibility mirror:
+    /// mirrored controls become pointer-actionable (`pointer-events: auto`) with pointer and
+    /// secondary-button forwarding into the canvas pipeline without double-firing, and mirrored
+    /// text fields render as `<input>` / `<textarea>` controls with synced values (keeping
+    /// password fields empty in the DOM mirror) and direct value replacement for `fill()`,
+    /// `inputValue()` and `toHaveValue()`. Ignored on native.
+    ///
+    /// `globalThis.RUNE_AUTOMATION` read at mount overrides this setting without a rebuild
+    /// (truthy values other than `"0"`, `"false"` and `"off"` enable it). Defaults to `false`.
+    pub fn web_automation(mut self, enabled: bool) -> Self {
+        self.web_automation = enabled;
+        self
+    }
+
+    /// On web, lets pointer clicks, hovers, and wheel events over empty or transparent regions of
+    /// this canvas pass through (`pointer-events: none`) to underlying host DOM elements while
+    /// interactive Rune surfaces (buttons, inputs, popovers, menus, scroll views, tooltips, drop
+    /// zones, `.hit()` panels, disabled controls, and active presses, drags, or pointer captures)
+    /// reliably intercept pointer events (`pointer-events: auto`).
+    ///
+    /// Pair with [`WindowOptions::transparent`](crate::WindowOptions::transparent) when mounting a
+    /// Rune overlay (such as a floating menu or HUD) above host HTML. Full-viewport overlays with
+    /// `click_through_empty(true)` keep `document.body` scrollable, preserve `document.title`, and
+    /// do not steal initial DOM focus on mount. Ignored in [`Self::web_document`] mode and on
+    /// native platforms. Defaults to `false`.
+    pub fn click_through_empty(mut self, enabled: bool) -> Self {
+        self.click_through_empty = enabled;
+        self
+    }
+
+    /// On web, prevents Rune from forcibly claiming keyboard focus on the canvas during mount,
+    /// background redraws, or non-focusing pointer clicks and taps, keeping focus on the host page
+    /// until the user explicitly enters Rune (such as tabbing onto the canvas, clicking a focusable
+    /// Rune text field or control, or opening a Rune menu).
+    ///
+    /// When focus later leaves Rune (for example on `Escape`, blurring a Rune text field or
+    /// control, or dismissing a Rune menu), DOM focus is released back to the host page instead of
+    /// moving onto the canvas. Preserves any `tabindex` attribute the host page set on `<canvas>`.
+    /// Composes with [`Self::click_through_empty`] and [`WindowOptions::transparent`](crate::WindowOptions::transparent).
+    /// Ignored in [`Self::web_document`] mode and on native platforms. Defaults to `false`.
+    pub fn preserve_host_focus(mut self, enabled: bool) -> Self {
+        self.preserve_host_focus = enabled;
+        self
+    }
+
+    /// On web, runs when keyboard focus exits this Rune surface back to the host page under
+    /// [`Self::preserve_host_focus`] (`Tab` past the last reachable control, `Shift+Tab` before
+    /// the first reachable control, or an unhandled `Escape`).
+    ///
+    /// Calling [`Tx::focus`](crate::Tx::focus) inside this callback (or inside a blurring element's
+    /// [`El::on_focus_change`](crate::El::on_focus_change) handler) redirects focus back inside
+    /// Rune, keeping keyboard focus on the canvas and consuming the key. Otherwise Rune completes
+    /// the blur and lets the browser move DOM focus natively to the adjacent host control. Ignored
+    /// on native platforms.
+    pub fn on_focus_exit(mut self, f: fn(&mut S, FocusExit, &mut Tx)) -> Self {
+        self.runtime.on_focus_exit = Some(f);
+        self
+    }
+
+    /// On web, opts in (`true`) or out (`false`, the default) of the browser's native "Leave
+    /// site?" confirmation prompt (`beforeunload` with `preventDefault()` and
+    /// `returnValue = ""`) when the user closes, reloads, or navigates away from the tab.
+    ///
+    /// Rune attaches the `beforeunload` listener only while this guard is `true` (and detaches it
+    /// immediately when cleared or on app teardown) so clean tabs keep full browser back/forward
+    /// cache (bfcache) eligibility. Toggle it dynamically as unsaved edits appear or are saved with
+    /// [`Tx::set_confirm_leave`](crate::Tx::set_confirm_leave), and pair with
+    /// [`App::on_quit`](Self::on_quit) to flush state synchronously on `pagehide`. Ignored on
+    /// native, mobile, and headless runs.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Draft", (640.0, 480.0), || (), |_, _| el()))
+    ///     .confirm_leave(true)
+    ///     .run();
+    /// ```
+    pub fn confirm_leave(mut self, confirm: bool) -> Self {
+        self.confirm_leave = confirm;
+        self
+    }
+
+    /// Add a font file (TrueType, OpenType, or WOFF2) to [`AppSpec::fonts`] by URL, so a web
     /// app shares one download with the page's own `@font-face`. On web the browser fetches
-    /// it, relative to the page, while the GPU starts, and the first frame waits for it; a
-    /// font that fails to load is reported in the console and skipped. On native a path or a
-    /// `file:` URL is read now, as [`ImageCache::url`](crate::ImageCache::url) reads one.
+    /// it, relative to the page, while the GPU starts, and the first frame waits for it; WOFF2
+    /// payloads are decoded with bounded size limits and a font that fails to load or decode is
+    /// reported in the console and skipped. On native a path or a `file:` URL is read now, as
+    /// [`ImageCache::url`](crate::ImageCache::url) reads one.
     pub fn font_url(mut self, url: &str) -> Self {
         #[cfg(target_arch = "wasm32")]
         self.font_urls.push(url.to_owned());
@@ -128,9 +335,10 @@ impl<S: 'static> App<S> {
     /// [`Self::font_url`] for a font the first frame doesn't need, such as one a setting picks:
     /// on web the browser fetches it once the first frame is up, so it costs the page neither
     /// download size nor start time. Until it arrives, text that names its family sets in the
-    /// slot's fallback (Inter, IBM Plex Mono); then every window takes it up on its next frame,
-    /// in place of any registered face of the same family, width, style and weight. A font that
-    /// fails to load is reported in the console and skipped. On native it's [`Self::font_url`].
+    /// slot's fallback (embedded Inter / IBM Plex Mono when enabled, or browser/system fonts);
+    /// then every window takes it up on its next frame, in place of any registered face of the
+    /// same family, width, style and weight. A font that fails to load or decode is reported in
+    /// the console and skipped. On native it's [`Self::font_url`].
     pub fn font_url_later(self, url: &str) -> Self {
         #[cfg(target_arch = "wasm32")]
         {
@@ -142,6 +350,54 @@ impl<S: 'static> App<S> {
         self.font_url(url)
     }
 
+    /// Registers a font file (TrueType, OpenType, or WOFF2) for `family` to fetch on demand
+    /// on web without downloading at startup or after the first frame.
+    ///
+    /// The first time a shaped text run references `family`, Rune starts one deduplicated
+    /// fetch, decodes the face, installs it via `add_font`, advances `font_epoch()`, and wakes
+    /// active windows so text upgrades seamlessly. Failed or corrupt fetches are logged once and
+    /// never retried. Use [`Self::font_url_on_demand_with`] to add weight, italic, or
+    /// Unicode-range predicates. On native it behaves like [`Self::font_url`].
+    pub fn font_url_on_demand(self, family: &str, url: &str) -> Self {
+        self.font_url_on_demand_with(crate::text::LazyFont::for_family(family, url))
+    }
+
+    /// Registers a fallback font file (TrueType, OpenType, or WOFF2) to fetch on demand on web
+    /// the first time a shaped run contains a code point in `ranges` that no loaded SFNT face
+    /// covers (matching CSS `unicode-range`).
+    ///
+    /// Nothing downloads at startup or after frame 1 unless a run actually needs one of those
+    /// code points. Once loaded, the face registers additively (so multi-slice Unicode-range
+    /// fonts coexist), advances `font_epoch()`, and wakes active windows so text upgrades from
+    /// browser fallback cleanly. On native it behaves like [`Self::font_url`].
+    pub fn font_url_for(self, url: &str, ranges: &[std::ops::RangeInclusive<u32>]) -> Self {
+        self.font_url_on_demand_with(crate::text::LazyFont::for_ranges(
+            url,
+            ranges.iter().cloned(),
+        ))
+    }
+
+    /// Registers a configured [`LazyFont`](crate::LazyFont) (family, URL, optional weight,
+    /// italic, and Unicode-range predicates) for on-demand fetching on web. On native it
+    /// behaves like [`Self::font_url`].
+    pub fn font_url_on_demand_with(self, font: crate::text::LazyFont) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut app = self;
+            app.on_demand_fonts.push(font);
+            app
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let url = font.url.trim();
+            if url.is_empty() {
+                self
+            } else {
+                self.font_url(url)
+            }
+        }
+    }
+
     /// On web, routes [`Tx::open_url_same_tab`] links inside a single-page app: `route` gets the
     /// absolute URL of each link on the page's own origin and returns true when it handled it
     /// (`history.pushState` and a render), or false to let the browser load it with
@@ -151,16 +407,36 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// On web, runs when the browser moves through history (`popstate`) or changes the URL
+    /// fragment (`hashchange`), delivering the new absolute URL (`window.location.href`) so a
+    /// single-page app stays synchronized with Back and Forward navigation.
+    ///
+    /// Consecutive identical URLs (such as a browser firing both `popstate` and `hashchange` for
+    /// one hash navigation) are deduplicated and delivered once. Programmatic updates via
+    /// [`Tx::push_url`](crate::Tx::push_url) and [`Tx::replace_url`](crate::Tx::replace_url)
+    /// update [`Cx::current_url`](crate::Cx::current_url) without re-firing this hook, matching
+    /// the browser History API. Read the initial deep-link URL before frame 1 with
+    /// [`Cx::current_url`](crate::Cx::current_url) or `rune::web::current_url()`. Ignored on
+    /// live native windows; testable in headless runs with
+    /// [`Runtime::notify_url_change`](crate::Runtime::notify_url_change).
+    pub fn on_url_change(mut self, f: fn(&mut S, &str, &mut Tx)) -> Self {
+        self.runtime.on_url_change = Some(f);
+        self
+    }
+
     /// On web, runs on the browser's main thread when the page permanently falls back off the GPU
     /// or exhausts GPU recovery (initial async GPU acquisition failure including a rejected
     /// software/fallback adapter under [`crate::CpuFirst::Auto`], async shader rejection,
     /// hand-over timeout, or exhausted WebGPU device-loss recovery).
     ///
-    /// Rune also dispatches a bubbling `runegpufallback` DOM `CustomEvent` on
+    /// Rune also dispatches a bubbling, cancelable `runegpufallback` DOM `CustomEvent` on
     /// `canvas[data-rune-canvas]` with `detail: { stage, reason }` so split-bundle web hosts can
     /// unmount the WebGPU build (`AppHandle::quit`) and mount a WebGL2 build on a fresh
-    /// `<canvas>` from JS without custom glue. Ignored on native and under
-    /// [`crate::CpuFirst::Only`].
+    /// `<canvas>` from JS without custom glue. Calling `event.preventDefault()` on
+    /// `runegpufallback`, removing or hiding a previously visible canvas (or its container)
+    /// during dispatch, or calling [`AppHandle::quit`] / [`IslandHandle::unmount`] suppresses
+    /// Rune's default `<pre data-rune-error>` overlay on fatal GPU failures while keeping
+    /// `console.error`. Ignored on native and under [`crate::CpuFirst::Only`].
     ///
     /// ```no_run
     /// use rune::{App, AppSpec, GpuFallback, el};
@@ -175,6 +451,28 @@ impl<S: 'static> App<S> {
     /// ```
     pub fn on_gpu_fallback(mut self, f: impl FnMut(&GpuFallback) + 'static) -> Self {
         self.on_gpu_fallback = Some(Box::new(f));
+        self
+    }
+
+    /// HTML attribute name emitted for [`El::test_id`](crate::El::test_id) on web accessibility
+    /// mirror nodes, active focused text-input proxies, and `--html` static exports (default
+    /// `"data-testid"`).
+    ///
+    /// ASCII letters are lowercased. Invalid or reserved names (empty, starting with a
+    /// non-letter, containing characters outside ASCII letters, digits, `-` and `_`, `on*`
+    /// event handlers, `aria-*`, `data-rune-*`, or attributes managed by Rune's mirror and
+    /// export) fall back to `"data-testid"`.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("App", (640.0, 480.0), || (), |_, _| el().test_id("root")))
+    ///     .test_id_attribute("data-qa")
+    ///     .run();
+    /// ```
+    pub fn test_id_attribute(mut self, attr: impl Into<String>) -> Self {
+        let attr = attr.into();
+        self.runtime.test_id_attribute = normalize_test_id_attribute(&attr);
         self
     }
 }

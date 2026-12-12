@@ -505,7 +505,7 @@ fn modal_menu_resolve_field_menu_refocuses_and_runs_cut_copy_paste_select_all_an
                         .focusable(enabled)
                         .disabled(!enabled);
                     if enabled {
-                        row = row.on_press_tx(move |s: &mut ModalState, tx: &mut Tx| {
+                        row = row.on_press(move |s: &mut ModalState, tx: &mut Tx| {
                             if !keep_open {
                                 s.menu = None;
                             }
@@ -663,7 +663,7 @@ fn dismiss_repost_onto_second_field_does_not_clobber_new_field_menu() {
                         .focusable(enabled)
                         .disabled(!enabled);
                     if enabled {
-                        row = row.on_press_tx(move |s: &mut TwoFields, tx: &mut Tx| {
+                        row = row.on_press(move |s: &mut TwoFields, tx: &mut Tx| {
                             s.menu = None;
                             tx.resolve_field_menu(Some(&id));
                         });
@@ -859,4 +859,39 @@ fn el_field_menu_extends_native_and_fallback_menus_and_dispatches_custom_vs_buil
     assert_eq!(crate::spell::misspelled_at("", 0), None);
     let _suggestions: Vec<String> = crate::spell::suggest("teh");
     crate::spell::learn("rune_test_nonexistent_word_xyz");
+}
+
+#[test]
+fn in_window_popup_menus_enables_on_field_menu_on_native_platforms_without_test_seam() {
+    let board = crate::clipboard::memory();
+    let spec = AppSpec::new("field-menu-opt-in", (400.0, 300.0), State::default, view);
+    let mut rt = App::new(spec)
+        .in_window_popup_menus(true)
+        .on_field_menu(|s: &mut State, req: FieldMenuRequest, _| s.requests.push(req))
+        .headless_runtime((400.0, 300.0), Env::new(true, 1.0));
+    rt.use_clipboard(&board);
+    rt.frame(0.0);
+
+    rt.update(|s, _| {
+        s.edit.focused = true;
+        s.edit.set_selection(0, 5);
+    });
+    rt.frame(0.0);
+
+    rt.key(KeyEvent::from(Key::ContextMenu));
+    rt.frame(0.0);
+    assert!(rt.popup_menu().is_none(), "in_window_popup_menus(true) routes field menu to on_field_menu instead of native queue");
+    assert_eq!(rt.state.requests.len(), 1);
+    rt.update(|_, tx| tx.resolve_field_menu(Some("copy")));
+    rt.frame(0.0);
+    assert_eq!(board.content().unwrap().text(), "hello");
+
+    // Flipping back to false restores native routing on popup_menu_supported() platforms.
+    if crate::popup_menu_supported() {
+        rt.set_in_window_popup_menus(false);
+        rt.key(KeyEvent::from(Key::ContextMenu));
+        rt.frame(0.0);
+        assert_eq!(rt.state.requests.len(), 1, "in_window_popup_menus(false) restores native field menu");
+        assert!(rt.popup_menu().is_some());
+    }
 }

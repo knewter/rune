@@ -27,7 +27,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::machine::{Effects, Seq};
 
-use super::handoff::{ACCEPTED, ANSWER_WITHIN, HANDED_WAIT, MAGIC, MAX_MESSAGE, QUITTING, REACH_FOR, relaunched};
+use super::handoff::{ACCEPTED, ANSWER_WITHIN, DecodedMessage, HANDED_WAIT, MAX_MESSAGE, QUITTING, REACH_FOR, relaunched};
+#[cfg(test)]
+use super::handoff::{MAGIC, MAGIC_V3};
 
 #[path = "session.rs"]
 mod session;
@@ -99,7 +101,7 @@ struct Listener {
 }
 
 impl Listener {
-    fn start(pipe: HANDLE, timeout: Duration, on_launch: impl Fn(Vec<String>) -> bool + Send + 'static) -> Option<Self> {
+    fn start(pipe: HANDLE, timeout: Duration, on_launch: impl Fn(DecodedMessage) -> bool + Send + 'static) -> Option<Self> {
         Self::start_inner(pipe, timeout, on_launch, #[cfg(test)] None)
     }
 
@@ -108,7 +110,7 @@ impl Listener {
         pipe: HANDLE,
         timeout: Duration,
         on_reading: std::sync::mpsc::Sender<()>,
-        on_launch: impl Fn(Vec<String>) -> bool + Send + 'static,
+        on_launch: impl Fn(DecodedMessage) -> bool + Send + 'static,
     ) -> Option<Self> {
         Self::start_inner(pipe, timeout, on_launch, Some(on_reading))
     }
@@ -116,7 +118,7 @@ impl Listener {
     fn start_inner(
         pipe: HANDLE,
         timeout: Duration,
-        on_launch: impl Fn(Vec<String>) -> bool + Send + 'static,
+        on_launch: impl Fn(DecodedMessage) -> bool + Send + 'static,
         #[cfg(test)] on_reading: Option<std::sync::mpsc::Sender<()>>,
     ) -> Option<Self> {
         let Some(stop) = StopEvent::new().map(Arc::new) else {
@@ -124,10 +126,10 @@ impl Listener {
             unsafe { CloseHandle(pipe) };
             return None;
         };
-        let pipe_raw = pipe as usize;
+        let pipe_raw = pipe.addr();
         let stop_thread = Arc::clone(&stop);
         let spawned = std::thread::Builder::new().name("rune-instance".into()).spawn(move || {
-            serve(pipe_raw as HANDLE, timeout, &stop_thread, &on_launch, #[cfg(test)] on_reading.as_ref());
+            serve(std::ptr::without_provenance_mut(pipe_raw), timeout, &stop_thread, &on_launch, #[cfg(test)] on_reading.as_ref());
         });
         match spawned {
             Ok(thread) => Some(Self { stop, thread: Some(thread) }),
@@ -354,10 +356,22 @@ fn user_sid() -> String {
         let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), std::mem::size_of_val(&buf) as u32, &mut len) != 0;
         CloseHandle(token);
         if !ok { return String::new(); }
-        let sid = (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid;
-        let bytes = std::slice::from_raw_parts(sid as *const u8, GetLengthSid(sid) as usize);
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
+        let sid = (&raw const (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid).read();
+        if sid.is_null() { return String::new(); }
+        let bytes = std::slice::from_raw_parts(sid.cast_const().cast::<u8>(), GetLengthSid(sid) as usize);
+        hex_lower(bytes)
     }
+}
+
+/// `bytes` as lowercase hex in one exact-size buffer, not one `String` per byte.
+fn hex_lower(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(char::from(DIGITS[usize::from(b >> 4)]));
+        out.push(char::from(DIGITS[usize::from(b & 0x0f)]));
+    }
+    out
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -408,7 +422,7 @@ fn serve(
     pipe: HANDLE,
     timeout: Duration,
     stop: &StopEvent,
-    on_launch: &impl Fn(Vec<String>) -> bool,
+    on_launch: &impl Fn(DecodedMessage) -> bool,
     #[cfg(test)] on_reading: Option<&std::sync::mpsc::Sender<()>>,
 ) {
     let mut seq = Seq::default();
@@ -509,8 +523,8 @@ fn serve(
                 session::Effect::AnswerFailed { phase, err } => {
                     eprintln!("rune-instance: a launch gave up before it read its answer ({phase} failed, error {err}); not acted on");
                 }
-                session::Effect::Deliver(args) => {
-                    let acted = on_launch(args);
+                session::Effect::Deliver(msg) => {
+                    let acted = on_launch(msg);
                     // Counted by the harness (no arguments: they may hold what the person typed).
                     if HOLD.get().is_some_and(|ms| *ms > 0) {
                         eprintln!("rune-instance: {}", if acted { "acted on a launch" } else { "a launch asked again after it was acted on; skipped" });
@@ -706,7 +720,7 @@ pub(crate) fn raise_front() {
             let tool = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0;
             let owned = !GetWindow(hwnd, GW_OWNER).is_null();
             if pid == GetCurrentProcessId() && IsWindowVisible(hwnd) != 0 && !tool && !owned {
-                *(found as *mut HWND) = hwnd;
+                *std::ptr::with_exposed_provenance_mut::<HWND>(found as usize) = hwnd;
                 return 0;
             }
             1
@@ -715,7 +729,7 @@ pub(crate) fn raise_front() {
     let mut found: HWND = std::ptr::null_mut();
     // SAFETY: the callback only writes `found`, which outlives the walk, front to back.
     unsafe {
-        EnumWindows(Some(each), &mut found as *mut HWND as LPARAM);
+        EnumWindows(Some(each), (&raw mut found).expose_provenance() as LPARAM);
         if found.is_null() {
             return;
         }

@@ -228,7 +228,7 @@ fn effect_sites_match_draw_with_for_main_and_isolated_layer_slots() {
     assert_eq!(pre[1].4, 1.0);
     assert!(pre[1].8, "slot 22 is inside an isolated opacity layer");
     assert!(pre[1].6[0] > 0.0 && pre[1].6[1] > 0.0, "isolated layer has non-zero window origin: {:?}", pre[1].6);
-    assert_eq!(pre[1].5, wgpu::TextureFormat::Rgba16Float);
+    assert_eq!(pre[1].5, renderer.layer_format());
 
     let target = Offscreen::with_format(device, 200, 200, OFFSCREEN_FORMAT);
     let mut encoder = device.create_command_encoder(&Default::default());
@@ -243,4 +243,468 @@ fn effect_sites_match_draw_with_for_main_and_isolated_layer_slots() {
     pre_sorted.sort_by_key(|s| s.0);
     drawn.sort_by_key(|s| s.0);
     assert_eq!(pre_sorted, drawn, "pre-pass effect_sites() must match EffectSite delivered by draw_with");
+}
+
+#[test]
+fn effect_backdrop_has_copy_src_and_allows_copy_texture_to_texture() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut rt = crate::runtime::Runtime::new(
+        (),
+        |_: &(), _: &mut crate::Cx<()>| {
+            crate::el()
+                .w(64.0)
+                .h(64.0)
+                .fill(crate::Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 })
+                .child(
+                    crate::el()
+                        .absolute(16.0, 16.0)
+                        .w(16.0)
+                        .h(16.0)
+                        .fill(crate::Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 }),
+                )
+                .child(
+                    crate::el()
+                        .absolute(16.0, 16.0)
+                        .w(16.0)
+                        .h(16.0)
+                        .effect(1)
+                        .effect_backdrop(true),
+                )
+                .child(
+                    crate::el()
+                        .absolute(32.0, 32.0)
+                        .w(24.0)
+                        .h(24.0)
+                        .opacity(0.5)
+                        .child(
+                            crate::el()
+                                .w(16.0)
+                                .h(16.0)
+                                .fill(crate::Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 }),
+                        )
+                        .child(
+                            crate::el()
+                                .absolute(0.0, 0.0)
+                                .w(16.0)
+                                .h(16.0)
+                                .effect(2)
+                                .effect_backdrop(true),
+                        ),
+                )
+        },
+        (64.0, 64.0),
+        crate::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    renderer.prepare(device, queue, &mut rt.text.atlas, &rt.instances, (64, 64));
+
+    let target = Offscreen::with_format(device, 64, 64, OFFSCREEN_FORMAT);
+    let main_cache = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("main backdrop cache"),
+        size: wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let layer_cache = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("layer backdrop cache"),
+        size: wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: renderer.layer_format(),
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let mut seen = Vec::new();
+    renderer.draw_with_backdrop(&mut encoder, &target.view, [0.0; 4], &mut |phase, site| {
+        if let EffectPhase::Backdrop(encoder) = phase {
+            let backdrop = site.backdrop.expect("effect_backdrop(true) must supply a backdrop view");
+            let tex = backdrop.texture();
+            assert!(
+                tex.usage().contains(wgpu::TextureUsages::COPY_SRC),
+                "backdrop texture for format {:?} (in_layer={}) must include COPY_SRC",
+                site.format,
+                site.in_layer,
+            );
+            let (src_origin, dst_tex) = if site.in_layer {
+                (wgpu::Origin3d { x: site.origin[0].max(0.0) as u32, y: site.origin[1].max(0.0) as u32, z: 0 }, &layer_cache)
+            } else {
+                (wgpu::Origin3d { x: 16, y: 16, z: 0 }, &main_cache)
+            };
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: tex,
+                    mip_level: 0,
+                    origin: src_origin,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                dst_tex.as_image_copy(),
+                wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+            );
+            seen.push((site.mark, site.in_layer));
+        }
+    });
+    queue.submit([encoder.finish()]);
+    let error = pollster::block_on(scope.pop());
+    assert!(error.is_none(), "copy_texture_to_texture from EffectSite::backdrop failed validation: {error:?}");
+    assert_eq!(seen, vec![(2, true), (1, false)]);
+}
+
+#[test]
+fn effect_backdrop_copy_texture_to_texture_reads_exact_pixels() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let mut slot = rect([16.0, 8.0, 32.0, 16.0], [0.0, 0.0, 0.0, 1.0]);
+    slot.params = [1.0, KIND_EFFECT, 0.0, 1.0];
+    slot.clip = [16.0, 8.0, 48.0, 24.0];
+    let instances = [
+        rect([0.0, 0.0, 32.0, 32.0], [1.0, 0.0, 0.0, 1.0]),
+        rect([32.0, 0.0, 32.0, 32.0], [0.0, 0.0, 1.0, 1.0]),
+        slot,
+    ];
+    renderer.prepare(device, queue, &mut text.atlas, &instances, (64, 32));
+
+    let target = Offscreen::new(device, 64, 32);
+    let cache = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("backdrop subrect cache"),
+        size: wgpu::Extent3d { width: 32, height: 16, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let readback = rune_staging::Readback::new(device, "backdrop cache readback", 32, 16, 4);
+
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let mut copied = false;
+    renderer.draw_with_backdrop(&mut encoder, &target.view, [0.0; 4], &mut |phase, site| {
+        if let EffectPhase::Backdrop(encoder) = phase {
+            let tex = site.backdrop.expect("backdrop view").texture();
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: 16, y: 8, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                cache.as_image_copy(),
+                wgpu::Extent3d { width: 32, height: 16, depth_or_array_layers: 1 },
+            );
+            readback.copy_from(encoder, &cache);
+            copied = true;
+        }
+    });
+    queue.submit([encoder.finish()]);
+    let error = pollster::block_on(scope.pop());
+    assert!(error.is_none(), "wgpu validation error: {error:?}");
+    assert!(copied);
+
+    readback.buffer().slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely()).expect("poll");
+    let pixels = readback.take_mapped();
+    let px = |x: usize, y: usize| {
+        let i = (y * 32 + x) * 4;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    assert_eq!(px(8, 8), [255, 0, 0, 255], "left half of copied sub-rect must hold red backdrop");
+    assert_eq!(px(24, 8), [0, 0, 255, 255], "right half of copied sub-rect must hold blue backdrop");
+}
+/// A slot inside an inline scope (a rectangular cut kept on its own scope under a rounded clip,
+/// `paint/build/layers.rs`) gets the scope's clip too: a compositor painting the whole target
+/// there paints only where the scope shows.
+#[test]
+fn an_effect_slot_inside_an_inline_scope_is_scissored_by_the_scope_too() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut slot = rect([0.0, 0.0, 32.0, 32.0], [0.0, 0.0, 0.0, 1.0]);
+    slot.params = [0.0, KIND_EFFECT, 0.0, 1.0];
+    let scope = Instance::begin_layer([0.0, 0.0, 32.0, 32.0], [0.0, 16.0, 32.0, 32.0], LayerSpec::default());
+    renderer.prepare(device, queue, &mut text.atlas, &[scope, slot, Instance::end_layer()], (32, 32));
+    // What the compositor paints at the slot: red over the whole target.
+    let mut paint = Renderer::new(device, OFFSCREEN_FORMAT);
+    paint.prepare(device, queue, &mut text.atlas, &[rect([0.0, 0.0, 32.0, 32.0], [1.0, 0.0, 0.0, 1.0])], (32, 32));
+    let target = Offscreen::new(device, 32, 32);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let mut hooks = 0;
+    renderer.draw_with(&mut encoder, &target.view, [0.0; 4], &mut |pass, _| {
+        hooks += 1;
+        paint.draw_range_with(pass, OFFSCREEN_FORMAT, 0..1, &mut |_, _| {});
+    });
+    target.copy(&mut encoder);
+    queue.submit([encoder.finish()]);
+    assert_eq!(hooks, 1);
+    let pixels = target.read(device);
+    let at = |y: usize| &pixels[(y * 32 + 16) * 4..(y * 32 + 16) * 4 + 4];
+    assert_eq!(at(8), &[0, 0, 0, 0], "outside the scope's clip: untouched");
+    assert_eq!(at(24), &[255, 0, 0, 255], "inside it: painted");
+}
+
+#[test]
+fn main_pass_backdrop_skips_rgba16float_after_isolated_layer_runs() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let main_fmt = wgpu::TextureFormat::Bgra8Unorm;
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let size = (256, 128);
+
+    // Default aligned Bgra8Unorm (srgb_blend = true) reuses main_fmt for layers with zero extra
+    // uber pipeline and shares a single pooled backdrop copy across root and layer blurs.
+    let mut aligned = Renderer::new(device, main_fmt);
+    assert_eq!(aligned.layer_format(), main_fmt);
+    let aligned_mixed = [
+        Instance::begin_layer([0.0, 0.0, 64.0, 64.0], NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() }),
+        rect([0.0, 0.0, 64.0, 64.0], [1.0, 0.0, 0.0, 1.0]),
+        blur([8.0, 8.0, 32.0, 32.0], 8.0),
+        Instance::end_layer(),
+        blur([100.0, 20.0, 64.0, 32.0], 8.0),
+    ];
+    aligned.prepare(device, queue, &mut text.atlas, &aligned_mixed, size);
+    assert!(aligned.extra.is_empty(), "aligned Bgra8Unorm must not add an extra uber pipeline");
+    assert_eq!(aligned.backdrops.len(), 1, "root and layer blurs share one Bgra8Unorm backdrop copy");
+    assert_eq!(aligned.backdrops[0].format, main_fmt);
+
+    // Distinct layer format (mismatched linear override: Bgra8Unorm -> Rgba8UnormSrgb).
+    let mut renderer = Renderer::new(device, main_fmt);
+    renderer.set_srgb_blend(false);
+    let layer_fmt = renderer.layer_format();
+    assert_eq!(layer_fmt, wgpu::TextureFormat::Rgba8UnormSrgb);
+
+    // Frame 1: an isolated opacity layer populates `renderer.extra` with `layer_fmt` (`Rgba8UnormSrgb`).
+    let iso = [
+        Instance::begin_layer([0.0, 0.0, 64.0, 64.0], NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() }),
+        rect([0.0, 0.0, 64.0, 64.0], [1.0, 0.0, 0.0, 1.0]),
+        Instance::end_layer(),
+    ];
+    renderer.prepare(device, queue, &mut text.atlas, &iso, size);
+    assert!(renderer.extra.iter().any(|(f, _)| *f == layer_fmt));
+    assert!(renderer.backdrops.is_empty());
+
+    // Frame 2: root-pass backdrop blur alongside a sibling isolated layer (no blur inside the layer).
+    // Must allocate only `main_fmt`, never an unused layer-format backdrop copy.
+    let mut mixed = iso.to_vec();
+    mixed.push(blur([100.0, 20.0, 64.0, 32.0], 8.0));
+    renderer.prepare(device, queue, &mut text.atlas, &mixed, size);
+    assert_eq!(renderer.backdrops.len(), 1);
+    assert_eq!(renderer.backdrops[0].format, main_fmt);
+
+    // Frame 3: root-pass `effect_backdrop(true)` with zero active layers (but `layer_fmt` still in `extra`).
+    let mut slot = rect([0.0, 0.0, 32.0, 32.0], [0.0, 0.0, 0.0, 1.0]);
+    slot.params = [1.0, KIND_EFFECT, 0.0, 1.0];
+    renderer.prepare(device, queue, &mut text.atlas, &[slot], size);
+    assert_eq!(renderer.backdrops.len(), 1);
+    assert_eq!(renderer.backdrops[0].format, main_fmt);
+
+    // Frame 4: a backdrop blur inside a hidden (`opacity == 0`) layer allocates nothing on a fresh renderer.
+    let mut fresh = Renderer::new(device, OFFSCREEN_FORMAT);
+    let hidden = [
+        Instance::begin_layer([0.0, 0.0, 64.0, 64.0], NO_CLIP, LayerSpec { opacity: 0.0, ..Default::default() }),
+        blur([8.0, 8.0, 48.0, 48.0], 8.0),
+        Instance::end_layer(),
+    ];
+    fresh.prepare(device, queue, &mut text.atlas, &hidden, size);
+    assert!(fresh.backdrops.is_empty(), "hidden layer blur must not allocate a backdrop copy");
+    assert!(fresh.backdrop_blur.is_none(), "hidden layer blur must not allocate a blur pyramid");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn layer_backdrop_and_pyramid_shrink_and_release_when_unused() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let main_fmt = wgpu::TextureFormat::Bgra8Unorm;
+    let mut renderer = Renderer::new(device, main_fmt);
+    // Mismatched linear override keeps layer_format (Rgba8UnormSrgb) distinct from Bgra8Unorm.
+    renderer.set_srgb_blend(false);
+    let layer_fmt = renderer.layer_format();
+    assert_eq!(layer_fmt, wgpu::TextureFormat::Rgba8UnormSrgb);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let images = crate::pixels::ImageAtlas::default();
+    let size = (1024, 768);
+
+    // Full-window backdrop blur inside an isolated layer (e.g. a faded dropzone):
+    // only `layer_fmt` is pooled (no unused root-format copy).
+    let layer_blur = [
+        Instance::begin_layer([0.0, 0.0, 1024.0, 768.0], NO_CLIP, LayerSpec { opacity: 0.8, ..Default::default() }),
+        rect([0.0, 0.0, 1024.0, 768.0], [0.2, 0.3, 0.4, 1.0]),
+        blur([0.0, 0.0, 1024.0, 768.0], 16.0),
+        Instance::end_layer(),
+    ];
+    renderer.prepare(device, queue, &mut text.atlas, &layer_blur, size);
+    assert_eq!(renderer.backdrops.len(), 1);
+    assert_eq!(renderer.backdrops[0].format, layer_fmt);
+    let large_pyr = renderer.backdrop_blur.as_ref().unwrap().pyramid_size().unwrap();
+    assert!(large_pyr[0] >= 512 && large_pyr[1] >= 384, "expected large pyramid, got {large_pyr:?}");
+
+    // Dropzone closes; only a tiny root-pass frosted pill remains.
+    // The pyramid must shrink immediately instead of staying pinned at full-window size.
+    let small_pill = [
+        rect([0.0, 0.0, 1024.0, 768.0], [0.2, 0.3, 0.4, 1.0]),
+        blur([480.0, 700.0, 64.0, 32.0], 2.0),
+    ];
+    renderer.prepare(device, queue, &mut text.atlas, &small_pill, size);
+    let small_pyr = renderer.backdrop_blur.as_ref().unwrap().pyramid_size().unwrap();
+    assert_eq!(small_pyr, [backdrop_blur::STEP, backdrop_blur::STEP], "pyramid shrinks to pill size");
+
+    // `trim_unused()` drops the now-inactive layer-format backdrop and unbinds it from `BackdropBlur`.
+    renderer.trim_unused(&mut text.atlas.resident_caches, &images);
+    assert_eq!(renderer.backdrops.len(), 1);
+    assert_eq!(renderer.backdrops[0].format, main_fmt);
+    assert!(!renderer.backdrop_blur.as_ref().unwrap().has_backdrop_binding(layer_fmt));
+
+    // After `BACKDROP_IDLE_FRAMES` blur-free frames, both the remaining backdrop and pyramid release.
+    let plain = [rect([0.0, 0.0, 1024.0, 768.0], [0.2, 0.3, 0.4, 1.0])];
+    for _ in 0..pass::BACKDROP_IDLE_FRAMES {
+        renderer.prepare(device, queue, &mut text.atlas, &plain, size);
+    }
+    assert!(renderer.backdrops.is_empty(), "idle backdrop copies release automatically");
+    assert!(renderer.backdrop_blur.as_ref().unwrap().pyramid_size().is_none(), "idle pyramid releases automatically");
+}
+
+#[test]
+fn explicit_add_format_rgba16float_keeps_main_pass_backdrop() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let size = (256, 128);
+
+    // Caller explicitly registers `Rgba16Float` as a compositor target format.
+    let hdr_fmt = wgpu::TextureFormat::Rgba16Float;
+    renderer.add_format(device, hdr_fmt);
+    let mut slot = rect([0.0, 0.0, 32.0, 32.0], [0.0, 0.0, 0.0, 1.0]);
+    slot.params = [1.0, KIND_EFFECT, 0.0, 1.0];
+    renderer.prepare(device, queue, &mut text.atlas, &[slot], size);
+    assert_eq!(renderer.layer_format(), hdr_fmt, "secondary HDR format promotes layer_format");
+    assert!(
+        renderer.backdrops.iter().any(|b| b.format == hdr_fmt),
+        "explicit add_format(Rgba16Float) must keep an Rgba16Float backdrop for main-pass effects",
+    );
+    assert!(renderer.backdrops.iter().any(|b| b.format == OFFSCREEN_FORMAT));
+
+    // Also exercise explicit add_format matching a distinct SDR layer_format
+    // (mismatched linear override: Bgra8Unorm -> Rgba8UnormSrgb).
+    let mut sdr = Renderer::new(device, wgpu::TextureFormat::Bgra8Unorm);
+    sdr.set_srgb_blend(false);
+    let sdr_layer = sdr.layer_format();
+    assert_eq!(sdr_layer, wgpu::TextureFormat::Rgba8UnormSrgb);
+    sdr.add_format(device, sdr_layer);
+    sdr.prepare(device, queue, &mut text.atlas, &[slot], size);
+    assert!(
+        sdr.backdrops.iter().any(|b| b.format == sdr_layer),
+        "explicit add_format(layer_format) must keep a main-pass backdrop copy on SDR",
+    );
+    assert!(sdr.backdrops.iter().any(|b| b.format == wgpu::TextureFormat::Bgra8Unorm));
+}
+
+#[test]
+fn format_change_seeds_active_backdrop_and_ignores_idle_cooldown() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    // Keep main_fmt (Bgra8UnormSrgb), layer_fmt (Rgba8Unorm via srgb_blend override),
+    // seeded OFFSCREEN_FORMAT_LINEAR (Rgba8UnormSrgb), and idle-ignored Bgra8Unorm all distinct.
+    let main_fmt = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let mut renderer = Renderer::new(device, main_fmt);
+    renderer.set_srgb_blend(true);
+    let layer_fmt = renderer.layer_format();
+    assert_eq!(layer_fmt, wgpu::TextureFormat::Rgba8Unorm);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let size = (1024, 768);
+
+    // Frame 1: full-window root-pass `effect_backdrop` -> main_fmt copy is 1024x768.
+    let mut slot = rect([0.0, 0.0, 32.0, 32.0], [0.0, 0.0, 0.0, 1.0]);
+    slot.params = [1.0, KIND_EFFECT, 0.0, 1.0];
+    renderer.prepare(device, queue, &mut text.atlas, &[slot], size);
+    assert_eq!(renderer.backdrops.len(), 1);
+    assert_eq!((renderer.backdrops[0].texture.width(), renderer.backdrops[0].texture.height()), size);
+
+    // Frame 2: only a tiny layer-scoped blur -> main_fmt enters IdleCounting at 1024x768,
+    // while `layer_fmt` (`Rgba8Unorm`) is Active at a small region around (480, 700).
+    let tiny_layer_blur = [
+        Instance::begin_layer([460.0, 680.0, 100.0, 60.0], NO_CLIP, LayerSpec { opacity: 0.8, ..Default::default() }),
+        blur([480.0, 700.0, 32.0, 16.0], 2.0),
+        Instance::end_layer(),
+    ];
+    renderer.prepare(device, queue, &mut text.atlas, &tiny_layer_blur, size);
+    let active_layer = renderer.backdrops.iter().find(|b| b.format == layer_fmt).unwrap();
+    let expected = (active_layer.origin, active_layer.texture.width(), active_layer.texture.height());
+    assert!(expected.1 < size.0 && expected.2 < size.1, "layer backdrop is region-sized: {expected:?}");
+
+    // Adding a new format must seed from the Active layer backdrop, NOT the stale IdleCounting root copy.
+    renderer.add_format(device, OFFSCREEN_FORMAT_LINEAR);
+    let seeded = renderer.backdrops.iter().find(|b| b.format == OFFSCREEN_FORMAT_LINEAR).unwrap();
+    assert_eq!((seeded.origin, seeded.texture.width(), seeded.texture.height()), expected);
+
+    // Frame 3: no backdrop effects (`backdrop_used == false`, all copies now in IdleCounting cooldown).
+    // Registering another format must NOT allocate a fresh Active backdrop during idle cooldown.
+    let plain = [rect([0.0, 0.0, 64.0, 64.0], [1.0; 4])];
+    renderer.prepare(device, queue, &mut text.atlas, &plain, size);
+    let count_before = renderer.backdrops.len();
+    renderer.add_format(device, wgpu::TextureFormat::Bgra8Unorm);
+    assert_eq!(renderer.backdrops.len(), count_before, "idle cooldown must not seed new backdrop formats");
+    assert!(!renderer.backdrops.iter().any(|b| b.format == wgpu::TextureFormat::Bgra8Unorm));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn give_back_releases_idle_backdrop_blur_handles_and_recreates_lazily() {
+    use crate::render::residency::ResourceOwner;
+
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let images = crate::pixels::ImageAtlas::default();
+    let size = (256, 256);
+
+    let blurred = [
+        rect([0.0, 0.0, 256.0, 256.0], [0.2, 0.3, 0.4, 1.0]),
+        blur([32.0, 32.0, 96.0, 48.0], 8.0),
+    ];
+    renderer.prepare(device, queue, &mut text.atlas, &blurred, size);
+    assert!(renderer.backdrop_blur.is_some());
+    assert!(renderer.residency().owner(ResourceOwner::BlurSurfaces).allocations >= 3);
+
+    // Visible idle rest while blur is still on screen must keep active BackdropBlur live.
+    renderer.give_back(false, &mut text.atlas.resident_caches, &images);
+    assert!(renderer.backdrop_blur.is_some(), "active visible blur must stay live across give_back(false)");
+
+    // Blur disappears -> after idle cooldown, persistent handles are classified as evictable.
+    let plain = [rect([0.0, 0.0, 256.0, 256.0], [0.2, 0.3, 0.4, 1.0])];
+    for _ in 0..pass::BACKDROP_IDLE_FRAMES {
+        renderer.prepare(device, queue, &mut text.atlas, &plain, size);
+    }
+    let idle_res = renderer.residency().owner(ResourceOwner::BlurSurfaces);
+    assert_eq!(idle_res.pinned_bytes, 0, "idle BackdropBlur persistent handles must be evictable: {idle_res:?}");
+    assert!(idle_res.evictable_bytes > 0);
+
+    // Idle rest drops BackdropBlur completely (0 blur_surfaces allocations).
+    renderer.give_back(false, &mut text.atlas.resident_caches, &images);
+    assert!(renderer.backdrop_blur.is_none(), "idle give_back(false) must drop BackdropBlur persistent handles");
+    let blur_res = renderer.residency().owner(ResourceOwner::BlurSurfaces);
+    assert_eq!(blur_res.allocated_bytes, 0, "idle rest must drop blur_surfaces bytes to 0: {blur_res:?}");
+    assert_eq!(blur_res.allocations, 0, "idle rest must drop blur_surfaces allocations to 0: {blur_res:?}");
+
+    // Next blurred frame recreates BackdropBlur lazily; hidden give_back(true) drops even active blur.
+    renderer.prepare(device, queue, &mut text.atlas, &blurred, size);
+    assert!(renderer.backdrop_blur.is_some());
+    assert!(renderer.has_backdrop_blur());
+    renderer.give_back(true, &mut text.atlas.resident_caches, &images);
+    assert!(renderer.backdrop_blur.is_none(), "give_back(true) must release hidden BackdropBlur handles");
+    assert_eq!(renderer.residency().owner(ResourceOwner::BlurSurfaces).allocations, 0);
 }

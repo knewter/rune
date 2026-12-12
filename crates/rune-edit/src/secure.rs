@@ -8,6 +8,34 @@ use super::*;
 #[doc(hidden)]
 pub const MULTILINE_SECURE_MASK: &str = "••••••••••••";
 
+/// Monotonic counter bumped when text bytes or secure/revealed masking change; excluded from
+/// `PartialEq` so logical equality reflects text and formatting, matching [`EditedTag`].
+#[derive(Clone, Copy, Default)]
+pub(super) struct EditRevision(u64);
+
+impl EditRevision {
+    #[inline]
+    pub(super) fn get(self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    pub(super) fn bump(&mut self) {
+        self.0 = self.0.saturating_add(1);
+    }
+
+    #[inline]
+    pub(super) fn reset(&mut self) {
+        self.0 = 0;
+    }
+}
+
+impl PartialEq for EditRevision {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// Mirrors whether the bound `text_input` has `El::single_line`.
 /// Before a field mounts, standalone [`TextEdit::secure`] defaults to single-line.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -55,6 +83,9 @@ impl TextEdit {
     pub fn is_secure(&self) -> bool { self.secure }
 
     pub fn set_secure(&mut self, secure: bool) {
+        if self.secure != secure {
+            self.content_rev.bump();
+        }
         self.secure = secure;
         if secure {
             self.history = Arc::default();
@@ -65,12 +96,15 @@ impl TextEdit {
             self.marks.clear();
             self.blocks.clear();
             self.soft_breaks.clear();
+            self.concealed.clear();
+            self.replacements.clear();
+            self.forget_display_maps();
             self.typing = Typing::Inherited;
             self.cancel_composition();
         } else if let Group::Unrecorded = self.group {
             // A group opened while secure starts recording from here.
             self.sync_invariants();
-            self.group = Group::Open(self.snapshot_now());
+            self.group = Group::Open(self.snapshot_now(), Vec::new());
         }
     }
 
@@ -83,7 +117,12 @@ impl TextEdit {
 
     pub fn is_revealed(&self) -> bool { self.revealed }
 
-    pub fn set_revealed(&mut self, revealed: bool) { self.revealed = revealed; }
+    pub fn set_revealed(&mut self, revealed: bool) {
+        if self.revealed != revealed {
+            self.revealed = revealed;
+            self.content_rev.bump();
+        }
+    }
 
     #[doc(hidden)]
     pub fn is_single_line(&self) -> bool {
@@ -108,7 +147,10 @@ impl TextEdit {
     /// The text a secure field draws: its mask while hidden, its characters while revealed.
     pub(super) fn masked_display(&self) -> String {
         match self.masking() {
-            Masking::Hidden { multiline: false } => "•".repeat(self.text.chars().count()),
+            Masking::Hidden { multiline: false } => {
+                let count = if self.text.is_ascii() { self.text.len() } else { self.text.chars().count() };
+                "•".repeat(count)
+            }
             Masking::Hidden { multiline: true } if !self.text.is_empty() => MULTILINE_SECURE_MASK.to_owned(),
             Masking::Hidden { multiline: true } => String::new(),
             Masking::Plain | Masking::Shown => self.text.clone(),
@@ -133,8 +175,18 @@ impl TextEdit {
     pub fn display_index(&self, byte: usize) -> usize {
         match self.masking() {
             Masking::Hidden { multiline: true } => if self.text.is_empty() { 0 } else { MULTILINE_SECURE_MASK.len() },
-            Masking::Hidden { multiline: false } => self.text[..byte.min(self.text.len())].chars().count() * '•'.len_utf8(),
-            Masking::Plain | Masking::Shown => byte.min(self.text.len()),
+            Masking::Hidden { multiline: false } => {
+                let prefix = &self.text[..Self::clamp_char_boundary(&self.text, byte)];
+                let chars = if prefix.is_ascii() { prefix.len() } else { prefix.chars().count() };
+                chars * '•'.len_utf8()
+            }
+            Masking::Plain | Masking::Shown => {
+                if self.has_display_transforms() {
+                    self.transform_model_to_display(byte)
+                } else {
+                    byte.min(self.text.len())
+                }
+            }
         }
     }
 
@@ -143,9 +195,20 @@ impl TextEdit {
         match self.masking() {
             Masking::Hidden { multiline: true } => self.text.len(),
             Masking::Hidden { multiline: false } => {
-                self.text.char_indices().nth(byte / '•'.len_utf8()).map_or(self.text.len(), |(i, _)| i)
+                let char_idx = byte / '•'.len_utf8();
+                if self.text.is_ascii() {
+                    char_idx.min(self.text.len())
+                } else {
+                    self.text.char_indices().nth(char_idx).map_or(self.text.len(), |(i, _)| i)
+                }
             }
-            Masking::Plain | Masking::Shown => byte.min(self.text.len()),
+            Masking::Plain | Masking::Shown => {
+                if self.has_display_transforms() {
+                    self.transform_display_to_model(byte)
+                } else {
+                    byte.min(self.text.len())
+                }
+            }
         }
     }
 
@@ -153,8 +216,12 @@ impl TextEdit {
     pub fn display_selection_range(&self, a: usize, b: usize) -> (usize, usize) {
         if self.is_hidden_multiline() {
             if a == b || self.text.is_empty() { (0, 0) } else { (0, MULTILINE_SECURE_MASK.len()) }
-        } else {
+        } else if a == b || !self.has_replacements() {
             (self.display_index(a), self.display_index(b))
+        } else if a < b {
+            (self.transform_model_to_display(a), self.transform_model_to_display_end(b))
+        } else {
+            (self.transform_model_to_display_end(a), self.transform_model_to_display(b))
         }
     }
 

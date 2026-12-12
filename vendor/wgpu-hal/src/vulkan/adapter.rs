@@ -174,6 +174,9 @@ impl PhysicalDeviceFeatures {
         if let Some(ref mut feature) = self.multiview {
             info = info.push_next(feature);
         }
+        if let Some(ref mut feature) = self.sampler_ycbcr_conversion {
+            info = info.push_next(feature);
+        }
         if let Some(ref mut feature) = self.astc_hdr {
             info = info.push_next(feature);
         }
@@ -420,8 +423,12 @@ impl PhysicalDeviceFeatures {
             sampler_ycbcr_conversion: if device_api_version >= vk::API_VERSION_1_1
                 || enabled_extensions.contains(&khr::sampler_ycbcr_conversion::NAME)
             {
+                let enabled = phd_features
+                    .sampler_ycbcr_conversion
+                    .is_some_and(|f| f.sampler_ycbcr_conversion == vk::TRUE);
                 Some(
-                    vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default(), // .sampler_ycbcr_conversion(requested_features.contains(wgt::Features::TEXTURE_FORMAT_NV12))
+                    vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default()
+                        .sampler_ycbcr_conversion(enabled),
                 )
             } else {
                 None
@@ -1331,6 +1338,11 @@ impl PhysicalDeviceProperties {
             extensions.push(khr::swapchain_mutable_format::NAME);
         }
 
+        // Optional `VK_KHR_incremental_present` (Rune: partial present damage hints via `VkPresentRegionsKHR`)
+        if self.supports_extension(khr::incremental_present::NAME) {
+            extensions.push(khr::incremental_present::NAME);
+        }
+
         // Optional `VK_EXT_robustness2`
         if self.supports_extension(ext::robustness2::NAME) {
             extensions.push(ext::robustness2::NAME);
@@ -1354,6 +1366,30 @@ impl PhysicalDeviceProperties {
         // Optional `VK_EXT_image_drm_format_modifier`
         if self.supports_extension(ext::image_drm_format_modifier::NAME) {
             extensions.push(ext::image_drm_format_modifier::NAME);
+        }
+
+        // Optional `VK_EXT_queue_family_foreign` (requires Vulkan 1.1 or `VK_KHR_external_memory`)
+        if self.device_api_version >= vk::API_VERSION_1_1
+            && self.supports_extension(ext::queue_family_foreign::NAME)
+        {
+            extensions.push(ext::queue_family_foreign::NAME);
+        }
+
+        // Optional `VK_KHR_external_semaphore_fd` (requires Vulkan 1.1 or `VK_KHR_external_semaphore`)
+        if self.device_api_version >= vk::API_VERSION_1_1
+            && self.supports_extension(khr::external_semaphore_fd::NAME)
+        {
+            extensions.push(khr::external_semaphore_fd::NAME);
+        }
+
+        // Optional `VK_ANDROID_external_memory_android_hardware_buffer` (requires Vulkan 1.1+ for
+        // `VK_KHR_sampler_ycbcr_conversion`, `VK_KHR_external_memory`, and
+        // `VK_KHR_dedicated_allocation`, plus `VK_EXT_queue_family_foreign` enabled above)
+        if self.device_api_version >= vk::API_VERSION_1_1
+            && self.supports_extension(ext::queue_family_foreign::NAME)
+            && self.supports_extension(ash::android::external_memory_android_hardware_buffer::NAME)
+        {
+            extensions.push(ash::android::external_memory_android_hardware_buffer::NAME);
         }
 
         // Optional `VK_EXT_memory_budget`
@@ -2459,6 +2495,11 @@ impl super::Instance {
                 .unwrap_or(0),
             scratch_buffer_alignment: alignments.ray_tracing_scratch_buffer_alignment,
             ray_tracing_pipeline_group_data_size: alignments.ray_tracing_pipeline_group_data_size,
+            dedicated_allocation: supports_dedicated_allocation(
+                &[],
+                self.shared.instance_api_version,
+                phd_capabilities.device_api_version,
+            ),
         };
         let capabilities = crate::Capabilities {
             limits: phd_capabilities.to_wgpu_limits(),
@@ -2622,6 +2663,17 @@ impl super::Adapter {
             Some(super::ExtensionFn::Promoted)
         } else {
             None
+        };
+        let maintenance1_fn = match select_maintenance1_fn(
+            enabled_extensions,
+            self.instance.instance_api_version,
+            self.phd_capabilities.device_api_version,
+        ) {
+            Maintenance1FnSource::Extension => Some(super::ExtensionFn::Extension(
+                khr::maintenance1::Device::new(&self.instance.raw, &raw_device),
+            )),
+            Maintenance1FnSource::Promoted => Some(super::ExtensionFn::Promoted),
+            Maintenance1FnSource::None => None,
         };
         let ray_tracing_fns = if enabled_extensions.contains(&khr::acceleration_structure::NAME)
             && enabled_extensions.contains(&khr::buffer_device_address::NAME)
@@ -2915,6 +2967,7 @@ impl super::Adapter {
                 debug_utils: debug_utils_fn,
                 draw_indirect_count: indirect_count_fn,
                 timeline_semaphore: timeline_semaphore_fn,
+                maintenance1: maintenance1_fn,
                 ray_tracing: ray_tracing_fns,
                 ray_tracing_pipelines: ray_tracing_pipeline_fns,
                 mesh_shading: mesh_shading_fns,
@@ -2923,7 +2976,14 @@ impl super::Adapter {
             pipeline_cache_validation_key,
             vendor_id: self.phd_capabilities.properties.vendor_id,
             timestamp_period: self.phd_capabilities.properties.limits.timestamp_period,
-            private_caps: self.private_caps.clone(),
+            private_caps: super::PrivateCapabilities {
+                dedicated_allocation: supports_dedicated_allocation(
+                    enabled_extensions,
+                    self.instance.instance_api_version,
+                    self.phd_capabilities.device_api_version,
+                ),
+                ..self.private_caps.clone()
+            },
             features,
             workarounds: self.workarounds,
             render_passes: Mutex::new(Default::default()),
@@ -2933,6 +2993,13 @@ impl super::Adapter {
                 self.private_caps.maximum_samplers,
             )),
             memory_allocations_counter: Default::default(),
+            dedicated_host_buffers: core::sync::atomic::AtomicU32::new(0),
+            dedicated_host_buffer_cap: super::device::dedicated_host_buffer_cap(
+                self.phd_capabilities
+                    .properties
+                    .limits
+                    .max_memory_allocation_count,
+            ),
 
             texture_identity_factory: super::ResourceIdentityFactory::new(),
             texture_view_identity_factory: super::ResourceIdentityFactory::new(),
@@ -3550,4 +3617,135 @@ fn query_cooperative_matrix_properties(
         result.len()
     );
     result
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Maintenance1FnSource {
+    Extension,
+    Promoted,
+    None,
+}
+
+/// Rune: picks where `vkTrimCommandPool` comes from.
+///
+/// Uses `VK_KHR_maintenance1` when that extension is enabled, core Vulkan 1.1 when both
+/// the instance and device are at least Vulkan 1.1, and skips trimming otherwise.
+fn select_maintenance1_fn(
+    enabled_extensions: &[&CStr],
+    instance_api_version: u32,
+    device_api_version: u32,
+) -> Maintenance1FnSource {
+    if enabled_extensions.contains(&khr::maintenance1::NAME) {
+        Maintenance1FnSource::Extension
+    } else if instance_api_version >= vk::API_VERSION_1_1
+        && device_api_version >= vk::API_VERSION_1_1
+    {
+        Maintenance1FnSource::Promoted
+    } else {
+        Maintenance1FnSource::None
+    }
+}
+
+/// Rune: returns whether `VkMemoryDedicatedAllocateInfo` may be chained onto
+/// `VkMemoryAllocateInfo` (either via `VK_KHR_dedicated_allocation` or core Vulkan 1.1
+/// when both the instance and device are at least Vulkan 1.1).
+fn supports_dedicated_allocation(
+    enabled_extensions: &[&CStr],
+    instance_api_version: u32,
+    device_api_version: u32,
+) -> bool {
+    enabled_extensions.contains(&khr::dedicated_allocation::NAME)
+        || (instance_api_version >= vk::API_VERSION_1_1
+            && device_api_version >= vk::API_VERSION_1_1)
+}
+
+#[cfg(test)]
+mod maintenance1_tests {
+    use super::*;
+
+    #[test]
+    fn checks_dedicated_allocation_support() {
+        let with_ext = [khr::dedicated_allocation::NAME];
+        let without_ext: [&CStr; 0] = [];
+
+        assert!(supports_dedicated_allocation(
+            &with_ext,
+            vk::API_VERSION_1_0,
+            vk::API_VERSION_1_0
+        ));
+        assert!(supports_dedicated_allocation(
+            &with_ext,
+            vk::API_VERSION_1_0,
+            vk::API_VERSION_1_1
+        ));
+        assert!(supports_dedicated_allocation(
+            &with_ext,
+            vk::API_VERSION_1_1,
+            vk::API_VERSION_1_1
+        ));
+        assert!(supports_dedicated_allocation(
+            &without_ext,
+            vk::API_VERSION_1_1,
+            vk::API_VERSION_1_1
+        ));
+        assert!(supports_dedicated_allocation(
+            &without_ext,
+            vk::API_VERSION_1_3,
+            vk::API_VERSION_1_2
+        ));
+        assert!(!supports_dedicated_allocation(
+            &without_ext,
+            vk::API_VERSION_1_0,
+            vk::API_VERSION_1_1
+        ));
+        assert!(!supports_dedicated_allocation(
+            &without_ext,
+            vk::API_VERSION_1_1,
+            vk::API_VERSION_1_0
+        ));
+        assert!(!supports_dedicated_allocation(
+            &without_ext,
+            vk::API_VERSION_1_0,
+            vk::API_VERSION_1_0
+        ));
+    }
+
+    #[test]
+    fn selects_trim_command_pool_source() {
+        let with_ext = [khr::maintenance1::NAME];
+        let without_ext: [&CStr; 0] = [];
+
+        assert_eq!(
+            select_maintenance1_fn(&with_ext, vk::API_VERSION_1_0, vk::API_VERSION_1_0),
+            Maintenance1FnSource::Extension
+        );
+        assert_eq!(
+            select_maintenance1_fn(&with_ext, vk::API_VERSION_1_0, vk::API_VERSION_1_1),
+            Maintenance1FnSource::Extension
+        );
+        assert_eq!(
+            select_maintenance1_fn(&with_ext, vk::API_VERSION_1_1, vk::API_VERSION_1_1),
+            Maintenance1FnSource::Extension
+        );
+        assert_eq!(
+            select_maintenance1_fn(&without_ext, vk::API_VERSION_1_1, vk::API_VERSION_1_1),
+            Maintenance1FnSource::Promoted
+        );
+        assert_eq!(
+            select_maintenance1_fn(&without_ext, vk::API_VERSION_1_3, vk::API_VERSION_1_2),
+            Maintenance1FnSource::Promoted
+        );
+        assert_eq!(
+            select_maintenance1_fn(&without_ext, vk::API_VERSION_1_0, vk::API_VERSION_1_1),
+            Maintenance1FnSource::None
+        );
+        assert_eq!(
+            select_maintenance1_fn(&without_ext, vk::API_VERSION_1_1, vk::API_VERSION_1_0),
+            Maintenance1FnSource::None
+        );
+        assert_eq!(
+            select_maintenance1_fn(&without_ext, vk::API_VERSION_1_0, vk::API_VERSION_1_0),
+            Maintenance1FnSource::None
+        );
+    }
 }

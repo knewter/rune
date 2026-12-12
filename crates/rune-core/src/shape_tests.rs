@@ -279,6 +279,36 @@ fn self_crossing_pentagram_star_respects_nonzero_and_evenodd() {
 }
 
 #[test]
+fn self_intersecting_zero_net_area_bowtie_and_figure_eight_fill_both_lobes() {
+    let bowtie = vec![vec![[0.0, 0.0], [30.0, 30.0], [30.0, 0.0], [0.0, 30.0]]];
+    for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+        let (verts, tris) = triangulate_compound(&bowtie, rule);
+        assert!((area(&verts, &tris) - 450.0).abs() < 1e-2, "{rule:?}: area={}", area(&verts, &tris));
+        assert_eq!(hits_at(&verts, &tris, [5.0, 15.0]), 1, "{rule:?}: left lobe filled");
+        assert_eq!(hits_at(&verts, &tris, [25.0, 15.0]), 1, "{rule:?}: right lobe filled");
+        assert_eq!(hits_at(&verts, &tris, [15.0, 5.0]), 0, "{rule:?}: top exterior empty");
+        assert_eq!(hits_at(&verts, &tris, [15.0, 25.0]), 0, "{rule:?}: bottom exterior empty");
+        assert_eq!(aa_edge_count(&tris), 6, "{rule:?}: 3 outer boundary edges per lobe");
+    }
+
+    // Pinched figure-eight touching at the shared center vertex (also zero net signed area).
+    let pinched = vec![vec![
+        [0.0, 0.0],
+        [15.0, 15.0],
+        [30.0, 0.0],
+        [30.0, 30.0],
+        [15.0, 15.0],
+        [0.0, 30.0],
+    ]];
+    for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+        let (verts, tris) = triangulate_compound(&pinched, rule);
+        assert!((area(&verts, &tris) - 450.0).abs() < 1e-2, "{rule:?}: area={}", area(&verts, &tris));
+        assert_eq!(hits_at(&verts, &tris, [5.0, 15.0]), 1, "{rule:?}: left lobe filled");
+        assert_eq!(hits_at(&verts, &tris, [25.0, 15.0]), 1, "{rule:?}: right lobe filled");
+    }
+}
+
+#[test]
 fn overlapping_contours_merge_under_nonzero_and_xor_under_evenodd() {
     let contours = vec![rect_cw(0.0, 0.0, 100.0, 100.0), rect_cw(50.0, 50.0, 150.0, 150.0)];
     let (vn, tn) = triangulate_compound(&contours, FillRule::NonZero);
@@ -300,6 +330,8 @@ fn compound_edges_handle_empty_degenerate_non_finite_and_trimming() {
 
     let degenerate = vec![
         vec![[0.0, 0.0], [10.0, 0.0], [20.0, 0.0]],
+        vec![[0.0, 0.0], [10.0, 10.0], [20.0, 20.0]],
+        vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [10.0, 0.0]],
         vec![[f32::NAN, 0.0], [10.0, 0.0], [10.0, 10.0]],
         vec![[f32::INFINITY, 0.0], [10.0, 0.0], [10.0, 10.0]],
     ];
@@ -400,4 +432,115 @@ fn rect_ops_validate_bounds_sanitize_radii_overlap_and_trim() {
         }]
     );
     assert!(one.drawn(0.0).is_empty());
+}
+
+#[test]
+fn triangles_op_handles_empty_short_truncation_overlap_and_trim() {
+    let empty = Shape::new()
+        .triangles(Vec::<[f32; 2]>::new(), [Color::WHITE])
+        .triangles([[0.0, 0.0], [10.0, 0.0]], [Color::WHITE])
+        .triangles([[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]], Vec::<Color>::new());
+    assert!(empty.is_empty());
+
+    // Trailing incomplete vertices and excess colors beyond the triangle count are trimmed.
+    let one = Shape::new().triangles(
+        [[0.0, 0.0], [10.0, 0.0], [0.0, 10.0], [5.0, 5.0], [6.0, 6.0]],
+        [Color::WHITE, Color::BLACK],
+    );
+    assert!(!one.is_empty());
+    assert!(!one.overlaps(), "single triangle mesh does not force layer isolation");
+    assert_eq!(
+        one.ops,
+        vec![Op::Tris {
+            points: vec![[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]],
+            colors: vec![Color::WHITE],
+        }]
+    );
+
+    // Combining triangles with another op reports overlap.
+    let with_stroke = one.clone().line([0.0, 0.0], [10.0, 0.0], 1.0, LineCap::Butt, Color::BLACK);
+    assert!(with_stroke.overlaps());
+
+    // Short color list is kept and all colors fade proportionally under drawn()/trimmed().
+    let two = Shape::new().triangles(
+        [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+        [Color::WHITE],
+    );
+    assert_eq!(
+        two.drawn(0.5).ops,
+        vec![Op::Tris {
+            points: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+            colors: vec![Color { a: 0.5, ..Color::WHITE }],
+        }]
+    );
+    assert!(two.drawn(0.0).is_empty());
+}
+
+#[test]
+fn crisp_fill_builders_clear_anti_alias_and_survive_trim_and_rotate() {
+    let tri = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]];
+    let ring_d = "M0 0 H20 V20 H0 Z M5 5 H15 V15 H5 Z";
+    let ring_path = Path::from_svg(ring_d);
+    let area = Area::new(&ring_path, FillRule::EvenOdd);
+
+    // Empty / degenerate inputs still add nothing.
+    let empty = Shape::new()
+        .fill_crisp([[0.0, 0.0], [1.0, 1.0]], Color::BLACK)
+        .fill_path_crisp(&Path::new(), Color::BLACK)
+        .fill_svg_crisp("", Color::BLACK)
+        .fill_svg_crisp_with("M0 0 L5 5", FillRule::EvenOdd, Color::BLACK)
+        .fill_area_crisp(&Area::new(&Path::new(), FillRule::NonZero), Color::BLACK);
+    assert!(empty.is_empty());
+
+    // SVG crisp builders match path crisp builders and differ from antialiased defaults.
+    let svg_nz = Shape::new().fill_svg_crisp(ring_d, Color::BLACK);
+    assert_eq!(svg_nz, Shape::new().fill_path_crisp(&ring_path, Color::BLACK));
+    assert_ne!(svg_nz, Shape::new().fill_svg(ring_d, Color::BLACK));
+    assert!(!svg_nz.overlaps(), "single crisp compound fill needs no isolation layer");
+
+    let svg_eo = Shape::new().fill_svg_crisp_with(ring_d, FillRule::EvenOdd, Color::BLACK);
+    assert_eq!(svg_eo, Shape::new().fill_path_crisp_with(&ring_path, FillRule::EvenOdd, Color::BLACK));
+    assert_ne!(svg_eo, Shape::new().fill_svg_with(ring_d, FillRule::EvenOdd, Color::BLACK));
+
+    let combined = Shape::new()
+        .fill_crisp(tri, Color::BLACK)
+        .fill_path_crisp_with(&ring_path, FillRule::EvenOdd, Color::BLACK)
+        .fill_area_crisp(&area, Color::BLACK);
+    let check_all_crisp = |sh: &Shape, label: &str| {
+        assert_eq!(sh.ops.len(), 3, "{label}");
+        assert!(matches!(sh.ops[0], Op::Fill { anti_alias: false, .. }), "{label}: Fill");
+        assert!(
+            matches!(sh.ops[1], Op::FillCompound { rule: FillRule::EvenOdd, anti_alias: false, .. }),
+            "{label}: FillCompound"
+        );
+        assert!(matches!(sh.ops[2], Op::FillArea { anti_alias: false, .. }), "{label}: FillArea");
+    };
+    check_all_crisp(&combined, "original");
+    check_all_crisp(&combined.drawn(0.5), "drawn(0.5)");
+    check_all_crisp(&combined.trimmed(0.0, 0.5), "trimmed");
+    check_all_crisp(&combined.rotated(0.4, [10.0, 10.0]), "rotated");
+
+    // Default builders keep anti_alias == true.
+    let smooth = Shape::new()
+        .fill(tri, Color::BLACK)
+        .fill_svg(ring_d, Color::BLACK)
+        .fill_area(&area, Color::BLACK);
+    assert!(matches!(smooth.ops[0], Op::Fill { anti_alias: true, .. }));
+    assert!(matches!(smooth.ops[1], Op::FillCompound { anti_alias: true, .. }));
+    assert!(matches!(smooth.ops[2], Op::FillArea { anti_alias: true, .. }));
+}
+
+#[test]
+fn with_capacity_and_clear_preserve_op_buffer_capacity() {
+    let mut sh = Shape::with_capacity(64);
+    assert!(sh.is_empty());
+    assert!(sh.ops.capacity() >= 64);
+    sh = sh.view_box(100.0, 50.0).rect([0.0, 0.0, 10.0, 20.0], Color::WHITE);
+    assert_eq!(sh.ops.len(), 1);
+    assert_eq!(sh.view_box, Some([100.0, 50.0]));
+    let cap = sh.ops.capacity();
+    sh.clear();
+    assert!(sh.is_empty());
+    assert_eq!(sh.view_box, None);
+    assert_eq!(sh.ops.capacity(), cap);
 }

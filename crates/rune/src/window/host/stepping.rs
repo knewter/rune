@@ -70,6 +70,31 @@ impl FrameMove {
     }
 }
 
+/// Applies any pending `Tx::set_window_size_limits` and `Tx::set_window_aspect_ratio` updates
+/// and clamps the pending `window_frame` size against the resulting limits. Used by
+/// `Host::take_frame_request` so same-turn limit and aspect-ratio updates always precede the
+/// resize clamp.
+pub(in crate::window) fn take_clamped_frame_request(
+    rt: &mut crate::runtime::RuntimeCore,
+    options: &mut crate::windows::WindowOptions,
+    aspect_ratio: &mut Option<(f32, f32)>,
+    app_min: Option<(f32, f32)>,
+) -> Option<(crate::window::frame::FrameRequest, (f32, f32))> {
+    if let Some(limits) = rt.host.window_size_limits.take() {
+        limits.apply_to_options(options);
+    }
+    if let Some(ratio) = rt.host.window_aspect_ratio.take() {
+        *aspect_ratio = ratio;
+    }
+    rt.host.fit.take_held();
+    let mut request = rt.host.window_frame.take()?;
+    let (min, max) = options.size_limits(app_min);
+    request.size = request.size.map(|size| {
+        crate::window::frame::clamp_size_with_aspect(size, min, max, *aspect_ratio)
+    });
+    Some((request, min))
+}
+
 /// Applies a size that `Window::request_inner_size` committed immediately (as on Wayland,
 /// where no `WindowEvent::Resized` follows): spends any pending [`FrameMove::Jumped`] coupon,
 /// resizes the surface via `resize_surface`, and updates the runtime viewport with
@@ -155,29 +180,48 @@ impl Host {
         self.run_on_ready();
     }
 
-    pub(in crate::window) fn run_on_ready(&mut self) {
-        if let Some(ready) = self.on_ready.as_mut() {
-            crate::tooling::perf_warn::timed("on_ready", || ready(&self.native_handle));
+    /// Runs the app's `on_ready`; false when it panicked and the app recovered.
+    pub(in crate::window) fn run_on_ready(&mut self) -> bool {
+        let mut finished = true;
+        if self.app.rt().panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.app.rt().panic_location_capture_enabled());
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.hooks.run_ready(&self.native_handle);
+            })) {
+                finished = false;
+                let mut caught = Some(payload);
+                self.app.with_driver(&mut |core, driver| {
+                    if let Some(payload) = caught.take() {
+                        core.handle_caught_panic(driver, crate::PanicPhase::Update, payload);
+                    }
+                });
+                if let Some(w) = &self.win { w.window.request_redraw(); }
+            }
+        } else {
+            self.hooks.run_ready(&self.native_handle);
         }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             self.wayland_drop_ready();
             self.wayland_backdrop_ready();
             self.wayland_primary_selection_ready();
+            self.wayland_serial_ready();
         }
         #[cfg(not(target_arch = "wasm32"))]
         crate::platform::ready_signal::ready();
+        finished
     }
 
-    /// Wayland: lazily binds the shared per-display backdrop controller after the first frame for
-    /// transparent windows opened with `WindowBackdrop::None`, populating
-    /// `Cx::window_backdrop_supported(WindowBackdrop::Blur)` without adding a startup round-trip
-    /// or creating any per-surface blur object.
+    /// Wayland: lazily binds the shared per-display backdrop controller after the first frame (and
+    /// after Linux `CpuFirst` GPU handover), populating
+    /// `Cx::window_backdrop_supported(WindowBackdrop::Blur)` for both opaque and transparent GPU
+    /// windows without adding a startup round-trip or creating any per-surface blur object.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    fn wayland_backdrop_ready(&mut self) {
-        if !self.wayland || !self.options.transparent {
+    pub(in crate::window) fn wayland_backdrop_ready(&mut self) {
+        if !self.wayland {
             return;
         }
+        let transparent = self.options.transparent;
         let needs_attach = self.win.as_ref().is_some_and(|w| {
             #[cfg(target_os = "linux")]
             let cpu = matches!(w.native.mode, crate::window::linux::handover::SurfaceMode::Cpu { .. });
@@ -186,7 +230,7 @@ impl Host {
             w.native.wayland_backdrop.is_none()
                 && !cpu
                 && w.surface.is_some()
-                && w.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque
+                && (!transparent || w.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque)
         });
         if needs_attach && let Some(w) = self.win.as_mut() {
             w.native.wayland_backdrop =
@@ -207,7 +251,7 @@ impl Host {
         if !self.wayland
             || !self.options.transparent
             || self.window_backdrop != crate::WindowBackdrop::None
-            || self.app.rt().paint.materials().is_empty()
+            || !self.app.rt().paint.has_materials()
         {
             return false;
         }
@@ -259,6 +303,40 @@ impl Host {
         if !self.wayland { return; }
         if let Some(w) = &self.win {
             crate::platform::wayland::primary_selection::wire::ensure_for_window(&w.window);
+            crate::platform::wayland::drop::ensure_clipboard_for_window(&w.window);
+        }
+    }
+
+    /// Wayland without data-control (GNOME): holds the display's `wl_data_device` for the clipboard
+    /// (`clipboard::wayland`) from `announce_created`, before the first frame and focus, which
+    /// brings the selection. Native Wayland windows bind this even when XWayland also sets
+    /// `DISPLAY` so GNOME Mutter uses the window's own `wl_data_device` instead of XWayland;
+    /// compositors with data-control return `None` from `hold_clipboard`, and X11 sessions
+    /// (`!self.wayland`) skip it immediately.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(in crate::window) fn hold_wayland_clipboard(&mut self) {
+        if !should_hold_wayland_clipboard(self.wayland) { return; }
+        let Some(w) = self.win.as_mut().filter(|w| w.native.clipboard_hold.is_none()) else { return };
+        let handle = self.native_handle.clone();
+        w.native.clipboard_hold = crate::platform::wayland::drop::hold_clipboard(
+            &w.window,
+            std::sync::Arc::new(move || handle.send(|_| crate::window::WakeEvent::FileDrop)),
+        );
+    }
+
+    /// Wayland: attaches the shared unwatched per-seat input serial listener after frame 1 so
+    /// in-app `open()` / `focus()` can request an `xdg_activation_v1` token with the triggering
+    /// input serial and requesting `wl_surface`, even when primary selection or drag-out is absent.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn wayland_serial_ready(&mut self) {
+        if !self.wayland { return; }
+        if let Some(w) = self.win.as_mut() {
+            if w.native.wayland_serial.is_none() {
+                w.native.wayland_serial = crate::platform::wayland::serial::wire::attach_window(&w.window);
+            }
+            if w.native.wayland_serial.is_some() && w.window.has_focus() {
+                crate::platform::wayland::serial::wire::note_window_focus(&w.window, true);
+            }
         }
     }
 
@@ -279,6 +357,8 @@ impl Host {
         let key = {
             let rt = self.app.rt();
             let active_drag = rt.has_active_drag_out()
+                || rt.has_pending_drop_finish()
+                || crate::app_drag::is_globally_active()
                 || self.win.as_ref().is_some_and(|w| crate::platform::wayland::drop::has_active_drag(&w.window));
             crate::platform::wayland::drop::binding::SyncKey {
                 commit: rt.commit_generation(),
@@ -375,22 +455,65 @@ impl Host {
         }
     }
 
-    /// Windows: the hooks a shown window takes once it's ready.
+    /// Windows: the hooks a shown window takes once it's ready. With startup spans on
+    /// (`rune::marks::spans_on`), each is timed (`startup.hook.<name>`) and noted: installed,
+    /// failed, or already there.
     #[cfg(target_os = "windows")]
     pub(in crate::window) fn run_ready_hooks(&mut self) {
+        use crate::marks::{span_end, span_note, span_start};
+        const DROP_TARGET: (&str, &str) = (
+            "startup.hook.drop_target.begin",
+            "startup.hook.drop_target.end",
+        );
+        const DIRECT_MANIPULATION: (&str, &str) = (
+            "startup.hook.direct_manipulation.begin",
+            "startup.hook.direct_manipulation.end",
+        );
+        const SESSION_LOCK: (&str, &str) = (
+            "startup.hook.session_lock.begin",
+            "startup.hook.session_lock.end",
+        );
+        let installed = |ok: bool| if ok { "installed" } else { "failed" };
         // After the first frame: files can only be dragged onto a window a person has seen.
         if let Some(w) = &mut self.win {
             if w.native.drop_target.is_none() {
+                let begin = span_start();
                 w.native.drop_target = crate::platform::win32::drop_target::install(&w.window);
+                span_end(begin, DROP_TARGET);
+                if begin.is_some() {
+                    let ok = w.native.drop_target.is_some();
+                    span_note("startup.hook.drop_target", installed(ok));
+                }
+            } else {
+                span_note("startup.hook.drop_target", "present");
+            }
+            if w.native.direct_manipulation.is_none() {
+                let begin = span_start();
+                w.native.direct_manipulation = crate::platform::win32::direct_manipulation::install(&w.window);
+                span_end(begin, DIRECT_MANIPULATION);
+                if begin.is_some() {
+                    let ok = w.native.direct_manipulation.is_some();
+                    span_note("startup.hook.direct_manipulation", installed(ok));
+                }
+            } else {
+                span_note("startup.hook.direct_manipulation", "present");
             }
             // Win+L wipes a secret left on the clipboard.
-            crate::platform::win32::session_lock::install(&w.window);
+            let begin = span_start();
+            let session_lock = crate::platform::win32::session_lock::install(&w.window);
+            span_end(begin, SESSION_LOCK);
+            if begin.is_some() {
+                span_note("startup.hook.session_lock", session_lock.name());
+            }
         }
+        self.install_windows_input_pane();
     }
 
     pub(in crate::window) fn place(&mut self, event_loop: &ActiveEventLoop, request: crate::windows::PlaceRequest) {
         self.options.position = None;
         self.logical_position = None;
+        self.centered = false;
+        self.app.rt_mut().host.fit.set_center_on_first_fit(false);
         self.placement = Some(request);
         self.reopen.clear_position();
         self.apply_placement(event_loop);
@@ -408,8 +531,15 @@ impl Host {
         if let Some(monitor) = crate::overlay::monitor_at(event_loop, &request.display, request.pointer) {
             let scale = monitor.scale_factor();
             let area = monitor.size();
-            let rect = crate::overlay::options::local_rect(crate::windows::PlaceRequest::at(self.app.rt().window_viewport()), Some(request.placement),
-                (area.width as f32 / scale as f32, area.height as f32 / scale as f32));
+            let origin = monitor.position();
+            let display = ((origin.x, origin.y), (area.width, area.height));
+            let local_pointer = crate::overlay::pointer_in_work_area(display, display, scale, request.pointer);
+            let rect = crate::overlay::options::local_rect_with_pointer(
+                crate::windows::PlaceRequest::at(self.app.rt().window_viewport()),
+                Some(request.placement),
+                (area.width as f32 / scale as f32, area.height as f32 / scale as f32),
+                local_pointer,
+            );
             let origin = monitor.position();
             let applied = chrome::request_inner_size(&w.window, (rect[2], rect[3]));
             w.window.set_outer_position(PhysicalPosition::new(origin.x + (f64::from(rect[0]) * scale).round() as i32,
@@ -424,15 +554,16 @@ impl Host {
     /// reconfigures the surface, updates the runtime viewport, and requests a redraw unless this
     /// frame is already about to draw it.
     #[cfg(not(target_os = "macos"))]
-    fn apply_immediate_resize(&mut self, size: PhysicalSize<u32>, redraw: bool) {
+    pub(in crate::window) fn apply_immediate_resize(&mut self, size: PhysicalSize<u32>, redraw: bool) {
         let Some(w) = self.win.as_mut() else { return };
         let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
         let rt = self.app.rt_mut();
         sync_chrome_core(rt, w, self.chrome, self.titlebar);
         let scale = w.window.scale_factor() as f32;
         let origin_moved = sync_screen_origin_core(rt, &w.window);
+        let meter = &mut self.meter;
         let changed = apply_immediate_resize(rt, &mut self.frame_move, (size.width, size.height), scale, |(width, height)| {
-            let resized = w.resize_surface(gpu, PhysicalSize::new(width, height));
+            let resized = w.resize_surface(gpu, PhysicalSize::new(width, height), meter);
             (resized, (w.config.width, w.config.height))
         });
         if redraw && self.life.shown() && (changed || origin_moved) { w.request_redraw(); }
@@ -453,127 +584,67 @@ impl Host {
     /// opens at it. Returns whether macOS resized the surface immediately.
     pub(in crate::window) fn take_frame_request(&mut self, start: f64, painting: bool) -> bool {
         self.apply_tx_resize_anchor();
-        let rt = self.app.rt_mut();
-        rt.host.fit.take_held();
-        let Some(mut request) = rt.host.window_frame.take() else { return false };
-        let (min, max) = self.options.size_limits(self.geometry.min_size);
-        request.size = request.size.map(|size| crate::window::frame::clamp_size(size, min, max));
+        self.apply_tx_size_limits();
+        self.apply_tx_aspect_ratio();
+        if !painting && let Some(action) = self.app.rt_mut().take_titlebar_action() && let Some(w) = self.win.as_ref() {
+            w.run_titlebar_action(self.app.rt_mut(), action);
+        }
+        self.start_pending_drag_out();
+        let Some((request, min)) = take_clamped_frame_request(
+            self.app.rt_mut(),
+            &mut self.options,
+            &mut self.aspect_ratio,
+            self.geometry.min_size,
+        ) else {
+            return false;
+        };
         if let Some(size) = request.size {
             self.geometry.size = size;
             self.args.size = None;
             self.options.physical_size = None;
             self.reopen.clear_size();
         }
+        if let Some((x, y)) = request.origin.filter(|_| !request.center) {
+            self.placement = None;
+            self.options.position = None;
+            self.centered = false;
+            self.logical_position = Some((f64::from(x), f64::from(y)));
+            self.reopen.clear_position();
+        }
         if let Some(edge) = request.resize_drag
             && self.win.as_ref().is_some_and(|w| w.drag_resize_window(edge))
         {
             self.app.rt_mut().cancel_pointer();
         }
-        if request.size.is_none() && !request.center {
+        if !request.has_frame_change() {
             return false;
         }
-        let Some(w) = &self.win else { return false };
-        #[cfg(target_os = "macos")]
-        {
-            use crate::window::frame::{FrameAnim, snap_anchored, target};
-            let Some((frame, visible, scale)) = crate::platform::macos::window_geometry(&w.window) else { return false };
-            // Resizing again mid-flight keeps the edge the first resize keeps.
-            let base = match &self.frame_move {
-                Some(FrameMove::Moving { anim, .. }) => anim.to,
-                _ => frame,
-            };
-            let outer = request.size.and_then(|size| crate::platform::macos::outer_size(&w.window, size));
-            let to = snap_anchored(target(base, outer, request.center, visible, self.resize_anchor), scale, self.resize_anchor);
-            // Centring alone carries on with a resize already moving.
-            let spring = request.spring
-                .or(match &self.frame_move {
-                    Some(FrameMove::Moving { anim, .. }) => anim.spring,
-                    _ => None,
-                }.filter(|_| request.size.is_none()));
-            if painting {
-                let previous = match &self.frame_move {
-                    Some(FrameMove::Moving { anim, .. }) => Some(anim),
-                    _ => None,
-                };
-                let anim = FrameAnim::retarget(previous, spring, start, frame, to);
-                self.frame_move = Some(FrameMove::animating(anim, [frame[0], frame[1]]));
-                false
-            } else {
-                self.frame_move = None;
-                crate::platform::macos::set_window_frame(&w.window, to);
-                self.sync_origin();
-                self.placement_watch.mark_dirty();
-                self.sync_surface_size()
+        if self.win.is_none() {
+            if request.notifies() {
+                let (ox, oy) = request
+                    .origin
+                    .filter(|_| !request.center)
+                    .unwrap_or_else(|| self.app.rt().host.window_origin());
+                let (w, h) = self.geometry.size;
+                self.push_frame_landed(
+                    crate::FrameLanded { frame: [ox, oy, w, h], superseded: false },
+                    false,
+                );
             }
+            return false;
         }
-        #[cfg(target_os = "windows")]
-        {
-            let _ = (start, painting);
-            let window = &w.window;
-            let requested = request.size;
-            if let Some(size) = requested {
-                self.frame_move = Some(FrameMove::jumped(size));
-            }
-            if let Some(plan) = crate::platform::win32::apply_window_frame(
-                window,
-                requested,
-                request.center,
-                self.resize_anchor,
-            ) {
-                if !plan.resized && requested.is_some() {
-                    self.frame_move = None;
-                }
-                if plan.moved {
-                    self.sync_origin();
-                    self.placement_watch.mark_dirty();
-                }
-            }
-            false
-        }
-        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-        {
-            let _ = start;
-            let window = &w.window;
-            // Read before the resize request, which may apply at once.
-            let geometry = (window.current_monitor(), window.outer_position(), window.outer_size(), window.inner_size());
-            let applied = if let Some((width, height)) = request.size {
-                self.frame_move = Some(FrameMove::jumped((width, height)));
-                chrome::request_inner_size(window, (width, height))
-            } else {
-                None
-            };
-            if let Some(size) = applied { self.apply_immediate_resize(size, !painting); }
-            // Wayland windows can't see or set their position.
-            if self.wayland { return false; }
-            let Some(w) = &self.win else { return false };
-            let window = &w.window;
-            let (Some(monitor), Ok(position), outer, inner) = geometry else { return false };
-            let scale = window.scale_factor() as f32;
-            let size = request.size.map(|(width, height)| (
-                width * scale + outer.width.saturating_sub(inner.width) as f32,
-                height * scale + outer.height.saturating_sub(inner.height) as f32,
-            ));
-            let current = [position.x as f32, position.y as f32, outer.width as f32, outer.height as f32];
-            let (origin, area) = (monitor.position(), monitor.size());
-            let visible = [origin.x as f32, origin.y as f32, area.width as f32, area.height as f32];
-            let [x, y, ..] = crate::window::frame::target(current, size, request.center, visible, self.resize_anchor);
-            if [x, y] != [current[0], current[1]] {
-                window.set_outer_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
-                self.sync_origin();
-                self.placement_watch.mark_dirty();
-            }
-            false
-        }
+        self.apply_live_frame_request(request, min, start, painting)
     }
 
     /// Matches the surface and runtime viewport to the window's inner size after a synchronous
     /// macOS frame jump (`take_frame_request` with `painting = false`). Returns whether the
     /// surface size changed.
     #[cfg(target_os = "macos")]
-    fn sync_surface_size(&mut self) -> bool {
-        let (Some(w), Some((gpu, ..))) = (self.win.as_mut(), self.gpu.as_ref()) else { return false };
+    pub(in crate::window) fn sync_surface_size(&mut self) -> bool {
+        let Some(w) = self.win.as_mut() else { return false };
+        let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
         let size = w.window.inner_size();
-        let resized = w.resize_surface(Some(&**gpu), size);
+        let resized = w.resize_surface(gpu, size, &mut self.meter);
         let scale = w.window.scale_factor() as f32;
         self.app.rt_mut().set_viewport((size.width as f32 / scale, size.height as f32 / scale), scale);
         resized
@@ -585,15 +656,16 @@ impl Host {
     pub(in crate::window) fn step_frame(&mut self, at: Instant) {
         let now = self.frame_secs(at);
         self.take_frame_request(now, true);
+        self.step_opacity(now, true);
         #[cfg(target_os = "macos")]
         {
-            use crate::window::frame::snap_anchored;
             // The window server shows a move on the first frame after an idle spell before the
             // frame drawn for it, leaving a stale strip. A request taken then starts here and
             // moves from the next frame.
             let resting = self.idle;
             let moving = FrameMove::moving(&self.frame_move);
-            let (Some(w), Some((gpu, ..))) = (self.win.as_mut(), self.gpu.as_ref()) else { return };
+            let Some(w) = self.win.as_mut() else { return };
+            let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
             w.present_with_transaction(moving);
             if resting { return; }
             let Some(FrameMove::Moving { anim, origin }) = self.frame_move.as_mut() else { return };
@@ -604,18 +676,27 @@ impl Host {
             if (frame[0] - x).abs() > 0.5 || (frame[1] - y).abs() > 0.5 {
                 anim.shift(frame[0] - x, frame[1] - y);
             }
-            let rect = snap_anchored(anim.sample(now).0, scale, self.resize_anchor);
+            let rect = anim.snap_rect(anim.sample(now).0, scale, self.resize_anchor);
             crate::platform::macos::set_window_frame(&w.window, rect);
             *origin = [rect[0], rect[1]];
-            if anim.done(now) { self.frame_move = None; }
+            let finished = anim.done(now).then_some((anim.notify, rect));
+            if finished.is_some() {
+                self.frame_move = None;
+                self.placement_watch.mark_dirty();
+            }
             let rt = self.app.rt_mut();
             sync_chrome_core(rt, w, self.chrome, self.titlebar);
             let size = w.window.inner_size();
-            w.resize_surface(Some(&**gpu), size);
+            w.resize_surface(gpu, size, &mut self.meter);
             let scale = w.window.scale_factor() as f32;
             rt.step_viewport((size.width as f32 / scale, size.height as f32 / scale), scale);
             // In this frame's layout, not the next one when `Moved` arrives.
             sync_screen_origin_core(rt, &w.window);
+            if let Some((true, final_outer)) = finished {
+                let content = crate::platform::macos::content_rect_for_outer(&w.window, final_outer)
+                    .unwrap_or(final_outer);
+                rt.push_frame_landed(crate::FrameLanded { frame: content, superseded: false });
+            }
         }
     }
 
@@ -624,14 +705,79 @@ impl Host {
     pub(in crate::window) fn land_frame(&mut self) {
         let moving = FrameMove::take_moving(&mut self.frame_move);
         #[cfg(target_os = "macos")]
-        if let Some(w) = &mut self.win {
+        let landed = if let Some(w) = &mut self.win {
             w.present_with_transaction(false);
             w.set_live_resize(false);
-            if let Some(anim) = moving { crate::platform::macos::set_window_frame(&w.window, anim.to); }
-        }
+            if let Some(anim) = moving {
+                crate::platform::macos::set_window_frame(&w.window, anim.to);
+                anim.notify.then(|| {
+                    crate::platform::macos::content_rect_for_outer(&w.window, anim.to)
+                        .unwrap_or(anim.to)
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         #[cfg(target_os = "macos")]
-        self.sync_origin();
+        {
+            if let Some(frame) = landed {
+                self.app.rt_mut().push_frame_landed(crate::FrameLanded { frame, superseded: false });
+            }
+            self.sync_origin();
+        }
         #[cfg(not(target_os = "macos"))]
         let _ = moving;
+    }
+}
+
+/// Whether a window should attempt to bind the display's Wayland `wl_data_device` clipboard
+/// fallback for compositors without data-control (GNOME).
+///
+/// Native Wayland windows (`wayland == true`) always attempt it regardless of whether XWayland
+/// sets `DISPLAY`: `hold_clipboard` is a cached no-op when data-control is advertised, while X11
+/// sessions (`wayland == false`) skip it immediately.
+#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+const fn should_hold_wayland_clipboard(wayland: bool) -> bool {
+    wayland
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_hold_wayland_clipboard;
+
+    #[test]
+    fn hold_wayland_clipboard_gates_only_on_wayland_window() {
+        assert!(should_hold_wayland_clipboard(true));
+        assert!(!should_hold_wayland_clipboard(false));
+    }
+
+    /// Structural seam guard: native Wayland windows on compositors without data-control (GNOME)
+    /// must still bind `hold_clipboard` even when XWayland also sets `DISPLAY` in an `x11` build.
+    #[test]
+    fn hold_wayland_clipboard_does_not_skip_when_xwayland_sets_display() {
+        let stepping_rs = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/window/host/stepping.rs"
+        ))
+        .expect("read src/window/host/stepping.rs");
+        let body = stepping_rs
+            .split("fn hold_wayland_clipboard(")
+            .nth(1)
+            .and_then(|s| s.split("fn wayland_serial_ready(").next())
+            .expect("Host::hold_wayland_clipboard body");
+        assert!(
+            body.contains("should_hold_wayland_clipboard(self.wayland)"),
+            "hold_wayland_clipboard must gate via should_hold_wayland_clipboard(self.wayland)",
+        );
+        assert!(
+            !body.contains("DISPLAY"),
+            "hold_wayland_clipboard must not skip Wayland windows when XWayland sets DISPLAY",
+        );
+        assert!(
+            !body.contains("cfg!(x11)"),
+            "hold_wayland_clipboard must not gate Wayland windows on cfg!(x11)",
+        );
     }
 }

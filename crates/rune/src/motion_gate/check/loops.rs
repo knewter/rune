@@ -6,7 +6,9 @@
 //! not a loop. Without a phase, an element that changes on most frames and keeps turning back
 //! loops, unless its turns follow inputs: a list a person keeps toggling turns too.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{Finding, Recording, Snap, Track, rule, short};
 
@@ -21,19 +23,19 @@ fn periodic_phase(t: &Track, n: usize) -> bool {
     let ph: Vec<(usize, f32)> = t.frames.iter().filter(|f| !f.1.phase.is_nan()).map(|f| (f.0, f.1.phase)).collect();
     let steps = || ph.windows(2).filter(|w| w[1].0 == w[0].0 + 1);
     let wraps = steps().any(|w| w[1].1 < w[0].1 - 0.5);
-    let to_end = ph.last().is_some_and(|l| l.0 + 1 == n) && steps().last().is_some_and(|w| w[1].1 != w[0].1);
+    let to_end = ph.last().is_some_and(|l| l.0 + 1 == n) && steps().next_back().is_some_and(|w| w[1].1 != w[0].1);
     wraps || (to_end && !plays_out(t))
 }
 
 /// Every track that loops, with everything inside one.
-pub(super) fn loops(rec: &Recording) -> HashSet<usize> {
+pub(crate) fn loops(rec: &Recording) -> HashSet<usize> {
     let tr = &rec.tracks;
     // How long an input's answer may take: its spring, the scroll that follows it.
     let answer = (0.5 * rec.hz) as usize;
     let answering = |k: usize| rec.inputs.iter().any(|i| i.0 <= k && k <= i.0 + answer);
     let changed = |a: &Snap, b: &Snap| (0..4).any(|i| (a.rect[i] - b.rect[i]).abs() > 0.01) || (a.op - b.op).abs() > 0.002;
     let mut busy = vec![0usize; tr.len()];
-    let mut group_busy: HashMap<usize, HashSet<usize>> = HashMap::new();
+    let mut group_busy: FxHashMap<usize, FxHashSet<usize>> = FxHashMap::default();
     for (i, t) in tr.iter().enumerate() {
         for w in t.frames.windows(2) {
             if w[1].0 == w[0].0 + 1 && changed(&w[0].1, &w[1].1) {
@@ -94,8 +96,10 @@ pub(super) fn jumps(rec: &Recording, out: &mut Vec<Finding>) {
         let moving: Vec<(usize, usize, f32)> = steps.windows(2).filter(|w| w[0].2 > 0.0 && w[1].2 > 0.0).map(|w| w[1]).collect();
         let mut sorted: Vec<f32> = moving.iter().filter(|s| s.1 == 1).map(|s| s.2).collect();
         if sorted.len() < 4 { continue; }
-        sorted.sort_by(f32::total_cmp);
-        let usual = sorted[sorted.len() / 2];
+        // Only the median is read: an O(n) select, not a full sort. `total_cmp` ties are
+        // bit-identical, so it picks the same value.
+        let mid = sorted.len() / 2;
+        let usual = *sorted.select_nth_unstable_by(mid, f32::total_cmp).1;
         let off = |&(_, frames, d): &(usize, usize, f32)| {
             let x = (d - frames as f32 * usual).rem_euclid(1.0);
             x.min(1.0 - x)

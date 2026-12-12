@@ -133,14 +133,14 @@ fn disabled_controls_gpu_cost() {
     gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     let bytes = read.slice(..).get_mapped_range().unwrap();
     for (mode, name) in ["flat-reference", "disabled-leaves"].into_iter().enumerate() {
-        let mut ms: Vec<f64> = bytes.chunks_exact(32).map(|b| {
+        let mut ms: Vec<f64> = bytes.as_chunks::<32>().0.iter().map(|b| {
             let b = &b[mode * 16..mode * 16 + 16];
             let a = u64::from_le_bytes(b[..8].try_into().unwrap());
             let z = u64::from_le_bytes(b[8..].try_into().unwrap());
             assert!(z >= a && z != 0);
             (z - a) as f64 * f64::from(gpu.queue.get_timestamp_period()) / 1e6
         }).collect();
-        ms.sort_by(f64::total_cmp);
+        ms.sort_unstable_by(f64::total_cmp);
         eprintln!("disabled-controls {name}: n={N} median={:.6}ms p95={:.6}ms {:?}",
             ms[N as usize / 2], ms[N as usize * 95 / 100 - 1], renderers[mode].layer_stats());
     }

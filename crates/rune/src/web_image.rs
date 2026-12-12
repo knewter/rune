@@ -117,7 +117,7 @@ impl El {
 
     fn set_web_image(mut self, url: String, fit: Option<crate::SurfaceFit>) -> Self {
         let valid = crate::open_url::check_image_url(&url).ok();
-        if valid.is_some() || !self.vis.cold.is_empty() {
+        if valid.is_some() || self.vis.cold.web_image.is_some() {
             let cold = self.vis.cold_mut();
             cold.web_image = valid.map(|u| Rc::new(WebImage { url: Arc::from(u), fit }));
             if cold.web_image.is_some() {
@@ -134,7 +134,7 @@ impl<S> Runtime<S> {
     /// Visible [`El::web_image`] / [`El::web_image_fit`] elements from the last built frame, in
     /// paint order and CSS pixels.
     pub fn web_images(&self) -> &[WebImageDraw] {
-        self.core().paint.web_images()
+        self.core().web_images()
     }
 }
 
@@ -155,7 +155,7 @@ pub(crate) fn css_fit(fit: Option<crate::SurfaceFit>, unscaled: bool) -> &'stati
         "none"
     } else {
         match fit {
-            None => "fill",
+            None | Some(crate::SurfaceFit::Stretch) => "fill",
             Some(crate::SurfaceFit::Fit) => "contain",
             Some(crate::SurfaceFit::Fill) => "cover",
         }

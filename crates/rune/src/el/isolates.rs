@@ -30,10 +30,7 @@ impl El {
     /// # ;
     /// ```
     pub fn isolate(mut self, range: Range<usize>, dir: Direction) -> Self {
-        if self.cold.input.is_some() {
-            return self;
-        }
-        let Some(t) = &mut self.text else { return self };
+        let Some(t) = self.static_text_mut() else { return self };
         let ok = range.start < range.end && range.end <= t.content.len() && t.content.is_char_boundary(range.start) && t.content.is_char_boundary(range.end);
         let (a, b) = (range.start as u32, range.end as u32);
         if !ok || t.cold.isolates.iter().any(|&(s, e, _)| s < b && a < e) {
@@ -41,7 +38,7 @@ impl El {
         }
         let at = t.cold.isolates.partition_point(|r| r.0 < a);
         t.cold.isolates.insert(at, (a, b, dir));
-        t.shape = None;
+        t.clear_shape();
         self
     }
 }
@@ -55,6 +52,16 @@ impl TextSpec {
             return;
         }
         let mut isolates = std::mem::take(&mut self.cold.isolates);
+        // A range that no longer fits the string (a template that took new words) can't slice it.
+        let len = self.content.len() as u32;
+        let mut end = 0;
+        isolates.retain(|&(a, b, _)| {
+            let fits = a >= end && a < b && b <= len
+                && self.content.is_char_boundary(a as usize)
+                && self.content.is_char_boundary(b as usize);
+            if fits { end = b; }
+            fits
+        });
         // A text laid out again keeps the marks it has.
         let marked_pill = |p: &crate::text::PillChip| {
             self.content[..p.start as usize].ends_with(['\u{2066}', '\u{2067}', '\u{2068}']) && self.content[p.end as usize..].starts_with('\u{2069}')
@@ -83,40 +90,11 @@ impl TextSpec {
             at = b as usize;
         }
         content.push_str(&self.content[at..]);
-        for s in &mut self.spans {
-            (s.start, s.end) = marked.range(s.start, s.end);
-        }
+        self.remap_byte_ranges(
+            |start, end| marked.range(start, end),
+            |at| marked.range(at, at).0,
+        );
         let cold = &mut self.cold;
-        for l in &mut cold.links {
-            (l.start, l.end) = marked.range(l.start, l.end);
-        }
-        for r in &mut cold.uncopied {
-            *r = marked.range(r.0, r.1);
-        }
-        for r in &mut cold.rings {
-            (r.0, r.1) = marked.range(r.0, r.1);
-        }
-        for r in &mut cold.strikes {
-            (r.0, r.1) = marked.range(r.0, r.1);
-        }
-        for r in &mut cold.overlines {
-            (r.0, r.1) = marked.range(r.0, r.1);
-        }
-        for b in &mut cold.span_boxes {
-            (b.start, b.end) = marked.range(b.start, b.end);
-        }
-        for b in &mut cold.inline_boxes {
-            b.at = marked.range(b.at, b.at).0;
-        }
-        for h in &mut cold.highlights {
-            (h.start, h.end) = marked.range(h.start, h.end);
-        }
-        for f in &mut cold.line_fills {
-            (f.start, f.end) = marked.range(f.start, f.end);
-        }
-        for p in &mut cold.pills {
-            (p.start, p.end) = marked.range(p.start, p.end);
-        }
         for (k, &(a, b, _)) in isolates.iter().enumerate() {
             // Each mark sits after the marks of the isolates before this one.
             let before = 2 * MARK * k as u32;
@@ -125,8 +103,8 @@ impl TextSpec {
             let at = cold.uncopied.partition_point(|r| r.0 < b + before + MARK);
             cold.uncopied.insert(at, (b + before + MARK, b + before + 2 * MARK));
         }
-        self.content = content;
-        self.shape = None;
+        self.content = content.into();
+        self.clear_shape();
     }
 }
 

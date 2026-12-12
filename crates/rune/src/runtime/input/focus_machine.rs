@@ -37,23 +37,42 @@ pub(crate) enum Focus {
     /// the focus the gesture or commit underway took away: a scrim that blurs on pointer-down
     /// and closes its overlay on pointer-up still returns focus through `El::focus_return`.
     /// `handoff` is whether that focus may go to a neighbour once its element leaves the tree
-    /// (the user's Escape or a press): `Tx::blur` says nothing has focus, so it hands nothing on.
-    None { from: Option<String>, blurred: Option<String>, handoff: bool },
+    /// (the user's Escape or a press): `Tx::blur` and a modal returning focus to nowhere hand
+    /// nothing on.
+    None {
+        from: Option<String>,
+        blurred: Option<String>,
+        handoff: bool,
+    },
     /// `path` has focus. `hovered`: the pointer lit it as a `focus_highlight` row, so its
     /// highlight shows without a key. `from`: a press on content that takes no focus queued a
     /// blur, and Tab starts there once it lands.
-    On { path: String, hovered: bool, from: Option<String> },
+    On {
+        path: String,
+        hovered: bool,
+        from: Option<String>,
+    },
 }
 
 impl Default for Focus {
-    fn default() -> Self { Self::None { from: None, blurred: None, handoff: false } }
+    fn default() -> Self {
+        Self::None {
+            from: None,
+            blurred: None,
+            handoff: false,
+        }
+    }
 }
 
 pub(crate) enum FocusEvent {
     /// Focus moves to `path`, or nowhere, and shows as `keyboard` says. When `keep_entry` is
     /// set (a commit keeping focus on the same element without an explicit `Tx::focus`), [`Entry`]
     /// stays as it arrived so an in-field arrow key or window return doesn't light a field's ring.
-    Set { path: Option<String>, keyboard: bool, keep_entry: bool },
+    Set {
+        path: Option<String>,
+        keyboard: bool,
+        keep_entry: bool,
+    },
     /// The pointer lit (`true`) or left (`false`) the focused `focus_highlight` row.
     Hover(bool),
     /// A key that navigates (Tab, an arrow): focus shows from now on.
@@ -65,8 +84,9 @@ pub(crate) enum FocusEvent {
     Pointed,
     /// A press on content that takes no focus: Tab goes on from there.
     StartAt(String),
-    /// `Tx::blur`: the app dropped focus itself, so nothing hands the keyboard on when the
-    /// element it left goes too, unlike Escape or a press that blurred it.
+    /// `Tx::blur`, `Cx::no_focus_rescue`, or a modal returning focus to nowhere: focus was
+    /// dropped without rescue, so nothing hands the keyboard on when the element it left goes
+    /// too, unlike Escape or a press that blurred a non-modal field under default focus rescue.
     Dropped,
     /// A commit settled with no press held, or `Tx::blur`: a blur it carried is final.
     Settled,
@@ -101,32 +121,59 @@ impl FocusState {
         }
     }
 
-    pub(crate) fn owned(&self) -> Option<String> { self.path().map(str::to_owned) }
+    pub(crate) fn owned(&self) -> Option<String> {
+        self.path().map(str::to_owned)
+    }
 
-    pub(crate) fn is(&self, path: &str) -> bool { self.path() == Some(path) }
+    pub(crate) fn is(&self, path: &str) -> bool {
+        self.path() == Some(path)
+    }
 
-    pub(crate) fn keyboard(&self) -> bool { self.modality == Modality::Keyboard }
+    pub(crate) fn keyboard(&self) -> bool {
+        self.modality == Modality::Keyboard
+    }
 
     /// The keys put focus where it is.
-    pub(crate) fn entered_by_keys(&self) -> bool { self.entry == Entry::Keys }
+    pub(crate) fn entered_by_keys(&self) -> bool {
+        self.entry == Entry::Keys
+    }
 
     /// The pointer lit the focused row.
-    pub(crate) fn hovered(&self) -> bool { matches!(self.focus, Focus::On { hovered: true, .. }) }
+    pub(crate) fn hovered(&self) -> bool {
+        matches!(self.focus, Focus::On { hovered: true, .. })
+    }
 
     /// Focus shows, by the keyboard or the pointer's light on a row.
-    pub(crate) fn shown(&self) -> bool { self.keyboard() || self.hovered() }
+    pub(crate) fn shown(&self) -> bool {
+        self.keyboard() || self.hovered()
+    }
 
     /// Notes that `path` has focus inside landmark `scope`.
     pub(crate) fn remember_scope(&mut self, scope: String, path: String) {
-        if self.scopes.first().is_some_and(|(s, p)| *s == scope && *p == path) { return; }
-        self.scopes.retain(|(s, _)| *s != scope);
-        self.scopes.insert(0, (scope, path));
-        self.scopes.truncate(SCOPES);
+        if self
+            .scopes
+            .first()
+            .is_some_and(|(s, p)| *s == scope && *p == path)
+        {
+            return;
+        }
+        // Scopes are unique (every call removes the old entry), so a known scope rotates to the
+        // front in place instead of shifting the whole list twice.
+        if let Some(at) = self.scopes.iter().position(|(s, _)| *s == scope) {
+            self.scopes[..=at].rotate_right(1);
+            self.scopes[0].1 = path;
+        } else {
+            self.scopes.truncate(SCOPES - 1);
+            self.scopes.insert(0, (scope, path));
+        }
     }
 
     /// The element focused last inside landmark `scope`.
     pub(crate) fn scope_memory(&self, scope: &str) -> Option<&str> {
-        self.scopes.iter().find(|(s, _)| s == scope).map(|(_, p)| p.as_str())
+        self.scopes
+            .iter()
+            .find(|(s, _)| s == scope)
+            .map(|(_, p)| p.as_str())
     }
 
     /// Where Tab starts while nothing is focused.
@@ -134,6 +181,14 @@ impl FocusState {
         match &self.focus {
             Focus::None { from, .. } => from.as_deref(),
             Focus::On { .. } => None,
+        }
+    }
+
+    /// Clears the sequential Tab starting point (`from`) so re-entering Rune via Tab or
+    /// Shift+Tab lands cleanly at the first or last reachable stop instead of a stale position.
+    pub(crate) fn clear_tab_start(&mut self) {
+        match &mut self.focus {
+            Focus::None { from, .. } | Focus::On { from, .. } => *from = None,
         }
     }
 
@@ -152,22 +207,62 @@ impl FocusState {
 
     pub(crate) fn step(&mut self, event: FocusEvent) -> Effects<FocusEffect> {
         match event {
-            FocusEvent::Set { path, keyboard, keep_entry } => {
-                self.modality = if keyboard { Modality::Keyboard } else { Modality::Pointer };
+            FocusEvent::Set {
+                path,
+                keyboard,
+                keep_entry,
+            } => {
+                self.modality = if keyboard {
+                    Modality::Keyboard
+                } else {
+                    Modality::Pointer
+                };
                 if !keep_entry {
-                    self.entry = if keyboard && path.is_some() { Entry::Keys } else { Entry::Other };
+                    self.entry = if keyboard && path.is_some() {
+                        Entry::Keys
+                    } else {
+                        Entry::Other
+                    };
                 }
                 let moved = self.path() != path.as_deref();
                 self.focus = match (std::mem::take(&mut self.focus), path) {
-                    (Focus::On { path: old, hovered, .. }, Some(path)) if old == path => Focus::On { path, hovered, from: None },
-                    (_, Some(path)) => Focus::On { path, hovered: false, from: None },
-                    (Focus::On { path: old, from, .. }, None) => Focus::None { from: from.or_else(|| Some(old.clone())), blurred: Some(old), handoff: true },
+                    (
+                        Focus::On {
+                            path: old, hovered, ..
+                        },
+                        Some(path),
+                    ) if old == path => Focus::On {
+                        path,
+                        hovered,
+                        from: None,
+                    },
+                    (_, Some(path)) => Focus::On {
+                        path,
+                        hovered: false,
+                        from: None,
+                    },
+                    (
+                        Focus::On {
+                            path: old, from, ..
+                        },
+                        None,
+                    ) => Focus::None {
+                        from: from.or_else(|| Some(old.clone())),
+                        blurred: Some(old),
+                        handoff: true,
+                    },
                     (none @ Focus::None { .. }, None) => none,
                 };
-                if moved { Effects::one(FocusEffect::Moved) } else { Effects::none() }
+                if moved {
+                    Effects::one(FocusEffect::Moved)
+                } else {
+                    Effects::none()
+                }
             }
             FocusEvent::Hover(lit) => {
-                if let Focus::On { hovered, .. } = &mut self.focus { *hovered = lit; }
+                if let Focus::On { hovered, .. } = &mut self.focus {
+                    *hovered = lit;
+                }
                 Effects::none()
             }
             FocusEvent::Navigated => {
@@ -189,11 +284,15 @@ impl FocusState {
                 Effects::none()
             }
             FocusEvent::Dropped => {
-                if let Focus::None { handoff, .. } = &mut self.focus { *handoff = false; }
+                if let Focus::None { handoff, .. } = &mut self.focus {
+                    *handoff = false;
+                }
                 Effects::none()
             }
             FocusEvent::Settled => {
-                if let Focus::None { blurred, .. } = &mut self.focus { *blurred = None; }
+                if let Focus::None { blurred, .. } = &mut self.focus {
+                    *blurred = None;
+                }
                 Effects::none()
             }
         }
@@ -202,13 +301,21 @@ impl FocusState {
     /// Sets focus aside for a key the playground's stage presses, without a transition: nothing
     /// moves, and [`Self::put_back`] restores it if nothing took focus meanwhile.
     pub(crate) fn set_aside(&mut self) -> Option<Focus> {
-        let Focus::On { path, from, .. } = &self.focus else { return None };
-        let rest = Focus::None { from: from.clone(), blurred: Some(path.clone()), handoff: false };
+        let Focus::On { path, from, .. } = &self.focus else {
+            return None;
+        };
+        let rest = Focus::None {
+            from: from.clone(),
+            blurred: Some(path.clone()),
+            handoff: false,
+        };
         Some(std::mem::replace(&mut self.focus, rest))
     }
 
     pub(crate) fn put_back(&mut self, aside: Focus) {
-        if matches!(self.focus, Focus::None { .. }) { self.focus = aside; }
+        if matches!(self.focus, Focus::None { .. }) {
+            self.focus = aside;
+        }
     }
 }
 
@@ -220,7 +327,18 @@ pub(crate) const TYPE_SELECT_PAUSE: f64 = 1.0;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::runtime) enum FocusRequest {
     Blur,
-    Focus(String, bool, crate::el::FocusAsk),
+    Focus(Option<String>, String, bool, crate::el::FocusAsk),
+}
+
+/// Deferred focus transfer to an unmounted virtual list row being scrolled into view by
+/// `focus_group` navigation (`Arrow`, `Home`, `End`, `PageUp`/`PageDown`, type-select).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::runtime) struct PendingVirtualFocus {
+    pub(in crate::runtime) group_path: String,
+    pub(in crate::runtime) list_path: String,
+    pub(in crate::runtime) row_key: String,
+    pub(in crate::runtime) prefer_last: bool,
+    pub(in crate::runtime) ring: bool,
 }
 
 /// A list's type-select: nothing typed, or a prefix and when its last letter arrived.
@@ -228,17 +346,28 @@ pub(in crate::runtime) enum FocusRequest {
 pub(crate) enum TypeSelect {
     #[default]
     Idle,
-    Typing { prefix: String, at: f64 },
+    Typing {
+        prefix: String,
+        at: f64,
+    },
 }
 
 impl TypeSelect {
     /// The prefix after `typed` arrives at `now`: it starts over after a pause.
     pub(crate) fn typed(&mut self, typed: &str, now: f64) -> &str {
-        let prefix = match std::mem::take(self) {
+        let mut prefix = match std::mem::take(self) {
             Self::Typing { prefix, at } if now - at <= TYPE_SELECT_PAUSE => prefix,
             _ => String::new(),
         };
-        *self = Self::Typing { prefix: prefix + &typed.to_lowercase(), at: now };
+        // ASCII fast path: lower-cases in place without a temporary `String`; other text keeps
+        // `str::to_lowercase`'s full Unicode rules (final sigma included).
+        if typed.is_ascii() {
+            prefix.reserve(typed.len());
+            prefix.extend(typed.bytes().map(|b| char::from(b.to_ascii_lowercase())));
+        } else {
+            prefix.push_str(&typed.to_lowercase());
+        }
+        *self = Self::Typing { prefix, at: now };
         match self {
             Self::Typing { prefix, .. } => prefix,
             Self::Idle => "",
@@ -246,7 +375,9 @@ impl TypeSelect {
     }
 
     /// A key that moves by position (an arrow, Home, End) ends the prefix.
-    pub(crate) fn reset(&mut self) { *self = Self::Idle; }
+    pub(crate) fn reset(&mut self) {
+        *self = Self::Idle;
+    }
 }
 
 /// Requested flags last pushed into a bound input's app-owned `TextEdit` by `sync_input_focus`.
@@ -254,29 +385,74 @@ impl TypeSelect {
 /// `text_input` still syncs on first mount and on flag changes, while staying quiet on unrelated
 /// commits once settled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct SyncedInputFlags {
-    pub(super) focused: bool,
-    pub(super) secure: bool,
-    pub(super) single_line: bool,
-    pub(super) revealed: Option<bool>,
-    pub(super) line_home_end: Option<bool>,
-}
+pub(super) struct SyncedInputFlags(std::num::NonZeroU8);
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<SyncedInputFlags>() == 1);
+    assert!(std::mem::size_of::<Option<SyncedInputFlags>>() == 1);
+};
 
 impl SyncedInputFlags {
+    const FOCUSED: u8 = 1 << 0;
+    const SECURE: u8 = 1 << 1;
+    const SINGLE_LINE: u8 = 1 << 2;
+    const REVEALED_SHIFT: u8 = 3;
+    const REVEALED_MASK: u8 = 0b11 << Self::REVEALED_SHIFT;
+    const LINE_HOME_END_SHIFT: u8 = 5;
+    const LINE_HOME_END_MASK: u8 = 0b11 << Self::LINE_HOME_END_SHIFT;
+    /// Always set so `NonZeroU8` provides a zero niche for `Option<SyncedInputFlags>`.
+    const PRESENT: u8 = 1 << 7;
+
     #[inline]
-    pub(super) fn of(input: &crate::el::InputSpec, focused: bool) -> Self {
-        Self {
-            focused,
-            secure: input.edit.is_secure(),
-            single_line: input.single_line,
-            revealed: input.revealed_override,
-            line_home_end: input.line_home_end_override,
+    const fn encode_opt_bool(v: Option<bool>) -> u8 {
+        match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
         }
     }
 
     #[inline]
+    pub(super) fn of(input: &crate::el::InputSpec, focused: bool) -> Self {
+        let mut bits = Self::PRESENT;
+        if focused {
+            bits |= Self::FOCUSED;
+        }
+        if input.edit.is_secure() {
+            bits |= Self::SECURE;
+        }
+        if input.single_line {
+            bits |= Self::SINGLE_LINE;
+        }
+        bits |= Self::encode_opt_bool(input.revealed_override) << Self::REVEALED_SHIFT;
+        bits |= Self::encode_opt_bool(input.line_home_end_override) << Self::LINE_HOME_END_SHIFT;
+        Self(std::num::NonZeroU8::new(bits).expect("PRESENT keeps flags non-zero"))
+    }
+
+    #[inline]
     pub(super) fn has_syncable(self) -> bool {
-        self.secure || self.revealed.is_some() || self.line_home_end.is_some()
+        (self.0.get() & (Self::SECURE | Self::REVEALED_MASK | Self::LINE_HOME_END_MASK)) != 0
+    }
+}
+
+/// Which inputs a focus change syncs: only the ones it moves between (an input event's or an
+/// app's `set_focus`), or every input after a commit, keeping where Tab entered when focus
+/// stayed put (`keep_entry`).
+#[derive(Clone, Copy)]
+pub(super) enum FocusPass {
+    Settle,
+    SyncAll { keep_entry: bool },
+}
+
+impl FocusPass {
+    /// `(keep_entry, sync_all)`.
+    #[inline]
+    pub(super) fn flags(self) -> (bool, bool) {
+        match self {
+            FocusPass::Settle => (false, false),
+            FocusPass::SyncAll { keep_entry } => (keep_entry, true),
+        }
     }
 }
 
@@ -290,17 +466,26 @@ pub(crate) struct KeyboardState {
     pub(in crate::runtime) modal_scope: Option<crate::runtime::focus::ModalScope>,
     /// What has focus, how it shows and where Tab starts (`runtime/input/focus_machine.rs`).
     pub(crate) focus: FocusState,
+    /// Monotonic counter bumped on every focus transition (`FocusEffect::Moved`), scoping
+    /// platform soft-keyboard sessions to one focus instance even when the same path re-focuses.
+    pub(in crate::runtime) focus_gen: u64,
     /// Type-select's typed prefix and when its last key arrived (`now_clock`).
-    type_select: TypeSelect,
+    pub(super) type_select: TypeSelect,
     /// The activation key (Enter, Escape, Space) held down and the focus it was first pressed
     /// on. Its repeats are dropped once focus has moved, so a held key that closed something
     /// can't act again on whatever took focus next.
     pub(in crate::runtime) held: crate::runtime::physical_dispatch::Activation,
     /// Modifier keys down, for `Key::Modifier` (off unless the app opts in).
     pub(super) modifier_keys: crate::runtime::modifier_keys::ModifierKeys,
+    /// Menu access-key underline cues, lone-Alt tap tracking, and saved pre-menubar focus.
+    pub(in crate::runtime) access_keys: crate::runtime::focus::access_keys::AccessKeyState,
+    /// Opt-in core keymap engine, pending chord machine, and tracked view-read channel.
+    pub(in crate::runtime) keymap: crate::runtime::input::keymap::KeymapRuntime,
     /// Key releases an input method takes, and the focus where the held non-IME key(s) went
     /// down, so a release after focus moves still reaches that element first.
-    key_releases: crate::runtime::key_releases::KeyReleases,
+    pub(super) key_releases: crate::runtime::key_releases::KeyReleases,
+    /// Whether an app/window `on_key_up_capture` hook is installed on the matching `RuntimeHooks`.
+    pub(super) has_on_key_up_capture: bool,
     /// The open modals and where focus returns as each closes (`modal_focus`).
     pub(super) modal_focus: crate::runtime::modal_focus::ModalFocus,
     /// Focus when the running commit began, before a new view's focus request applied: what a
@@ -308,8 +493,10 @@ pub(crate) struct KeyboardState {
     pub(in crate::runtime) focus_before_commit: Option<String>,
     /// `Tx::focus*` or `Tx::blur`: the focus change the next commit applies.
     pub(in crate::runtime) focus_request: Option<FocusRequest>,
-    /// `Tx::focus_when_shown` still waiting for its element: the key and whether its ring shows.
-    pub(in crate::runtime) focus_owed: Option<(String, bool)>,
+    /// `Tx::focus_when_shown*` still waiting for its element: optional ancestor scope key, target key, and whether its ring shows.
+    pub(in crate::runtime) focus_owed: Option<(Option<String>, String, bool)>,
+    /// Deferred focus transfer into an unmounted virtual list row scrolled in by `focus_group` nav.
+    pub(in crate::runtime) pending_virtual_focus: Option<PendingVirtualFocus>,
     /// Focused text fields that unmounted without being blurred: while another field holds focus,
     /// remounting one with its old `focused = true` flag does not steal focus back.
     pub(super) unmounted_focused: Vec<std::sync::Weak<crate::edit::History>>,
@@ -322,6 +509,8 @@ pub(crate) struct KeyboardState {
     mods_heard: crate::Mods,
     /// Modifier keys held now, as the window last reported them (`Tx::mods`).
     pub(in crate::runtime) held_mods: crate::Mods,
+    /// Extended lock and modifier state as the host last reported it (`Tx::key_modifier_state`).
+    pub(in crate::runtime) key_modifier_state: crate::KeyModifierState,
     /// `keys_lost` queued its `FocusLost` since the window last had focus.
     pub(in crate::runtime) keys_lost: bool,
     /// The queued window-deactivation `FocusLost` already ran; suppress duplicate element-move
@@ -340,11 +529,26 @@ pub(crate) struct KeyboardState {
     pub(in crate::runtime) fields_keep_arrows: bool,
     /// `App::media_keys`: deliver hardware media transport keys (`Key::Media`). Off by default.
     pub(in crate::runtime) media_keys: bool,
+    /// Active [`KeyPlatform`](crate::KeyPlatform) for chords, keymaps, and built-in editing
+    /// shortcuts (`Runtime::set_key_platform`, defaulting to `KeyPlatform::current()`).
+    pub(in crate::runtime) key_platform: crate::KeyPlatform,
     /// This commit's focus is a `Tx::return_focus` hand-back, which a modal opening in it
     /// doesn't take as where focus was.
     focus_returned: bool,
+    /// Whether `App::preserve_host_focus` / `WebIsland::preserve_host_focus` is active for this
+    /// surface (resolved false in `web_document` mode and on native targets by default).
+    pub(in crate::runtime) preserve_host_focus: bool,
+    /// Pending Tab boundary exit (`Forward` / `Backward`) emitted by the most recently
+    /// dispatched key press when focus exited Rune back to the host page.
+    last_tab_exit: Option<crate::FocusExit>,
     /// Whether the most recently dispatched key press was consumed by a Rune handler or editor.
     last_key_consumed: bool,
+    /// Re-entrancy guard active while `perform_magic_tap` is dispatching.
+    pub(in crate::runtime) in_magic_tap: bool,
+    /// Re-entrancy guard active while `back_gesture` is dispatching.
+    pub(in crate::runtime) in_back_gesture: bool,
+    /// Platform first-responder handoff state machine for hosted `El::native_view` containers.
+    pub(crate) native_view_focus: crate::native_view::focus::NativeViewFocus,
 }
 
 impl KeyboardState {
@@ -354,12 +558,17 @@ impl KeyboardState {
     pub(in crate::runtime) fn new() -> Self {
         Self {
             focus: Default::default(),
+            focus_gen: 0,
             type_select: Default::default(),
             held: Default::default(),
             modifier_keys: Default::default(),
+            access_keys: Default::default(),
+            keymap: crate::runtime::input::keymap::KeymapRuntime::new(),
             mods_heard: Default::default(),
             held_mods: Default::default(),
+            key_modifier_state: Default::default(),
             key_releases: Default::default(),
+            has_on_key_up_capture: false,
             keys_lost: false,
             focus_lost_sent: false,
             focus_lost_dirty: false,
@@ -368,12 +577,19 @@ impl KeyboardState {
             spatial_arrows: false,
             fields_keep_arrows: true,
             media_keys: false,
+            key_platform: crate::KeyPlatform::current(),
             modal_focus: crate::runtime::modal_focus::ModalFocus::Closed,
             focus_before_commit: None,
             focus_request: None,
             focus_owed: None,
+            pending_virtual_focus: None,
             focus_returned: false,
+            preserve_host_focus: false,
+            last_tab_exit: None,
             last_key_consumed: false,
+            in_magic_tap: false,
+            in_back_gesture: false,
+            native_view_focus: crate::native_view::focus::NativeViewFocus::default(),
             unmounted_focused: Vec::new(),
             synced_inputs: rustc_hash::FxHashMap::default(),
             synced_inputs_gen: 0,
@@ -387,9 +603,23 @@ impl KeyboardState {
     }
 
     #[inline]
-    #[cfg_attr(not(any(target_arch = "wasm32", target_os = "android", test)), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_arch = "wasm32", target_os = "android", test)),
+        allow(dead_code)
+    )]
     pub(in crate::runtime) fn take_key_consumed(&mut self) -> bool {
         std::mem::take(&mut self.last_key_consumed)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn note_tab_exit(&mut self, exit: Option<crate::FocusExit>) {
+        self.last_tab_exit = exit;
+    }
+
+    #[inline]
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(in crate::runtime) fn take_tab_exit(&mut self) -> Option<crate::FocusExit> {
+        self.last_tab_exit.take()
     }
 
     #[inline]
@@ -399,21 +629,34 @@ impl KeyboardState {
 
     /// The focused element's index. Unlike `RuntimeCore::node`, this finds it while it exits.
     #[inline]
-    pub(in crate::runtime) fn focused_index(&self, nodes: &[crate::runtime::Node]) -> Option<usize> {
-        let path = self.focus.path()?;
-        nodes.iter().position(|n| n.path == path)
+    pub(in crate::runtime) fn focused_index(
+        &self,
+        tree: &crate::runtime::types::TreeState,
+    ) -> Option<usize> {
+        tree.find_path(self.focus.path()?, |_| true)
     }
 
     #[inline]
-    pub(in crate::runtime) fn highlight_visible(&self, nodes: &[crate::runtime::Node], i: usize) -> bool {
+    pub(in crate::runtime) fn highlight_visible(
+        &self,
+        nodes: &[crate::runtime::Node],
+        i: usize,
+    ) -> bool {
         self.focus.shown() && self.focus.is(&nodes[i].path)
     }
 
     /// Focus is on node `i` or inside it (CSS `:focus-within`), however it got there.
     #[inline]
-    pub(in crate::runtime) fn focus_within(&self, nodes: &[crate::runtime::Node], i: usize) -> bool {
+    pub(in crate::runtime) fn focus_within(
+        &self,
+        nodes: &[crate::runtime::Node],
+        i: usize,
+    ) -> bool {
         let path = nodes[i].path.as_str();
-        self.focus.path().is_some_and(|f| f.strip_prefix(path).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+        self.focus.path().is_some_and(|f| {
+            f.strip_prefix(path)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
     }
 
     #[inline]
@@ -432,24 +675,14 @@ impl KeyboardState {
     }
 
     #[inline]
-    pub(super) fn note_key_down(&mut self, composing: bool, repeat: bool) {
-        let focus = &self.focus;
-        self.key_releases.down(composing, repeat, || focus.owned());
-    }
-
-    #[inline]
-    pub(super) fn eat_ime_key_up(&mut self, composing: bool) -> bool {
-        self.key_releases.eat(composing)
-    }
-
-    #[inline]
-    pub(super) fn route_key_release(&mut self) -> Option<String> {
-        self.key_releases.route()
-    }
-
-    #[inline]
-    pub(super) fn composing_release(&mut self) {
-        self.key_releases.composing_release();
+    pub(super) fn release_unrouted_key(
+        &mut self,
+        composing: bool,
+        physical: Option<crate::PhysicalKeyCode>,
+        logical: Option<&crate::Key>,
+    ) {
+        self.key_releases
+            .release_unrouted(composing, physical, logical);
     }
 
     #[inline]
@@ -458,13 +691,8 @@ impl KeyboardState {
     }
 
     #[inline]
-    pub(super) fn type_select_typed(&mut self, typed: &str, now: f64) -> &str {
-        self.type_select.typed(typed, now)
-    }
-
-    #[inline]
-    pub(super) fn reset_type_select(&mut self) {
-        self.type_select.reset();
+    pub(in crate::runtime) fn has_held_physical_keys(&self) -> bool {
+        self.modifier_keys.has_held() || self.key_releases.has_held()
     }
 
     #[cfg(test)]
@@ -487,7 +715,9 @@ impl KeyboardState {
     /// Updates the last-reported modifiers and returns them if they changed.
     #[inline]
     pub(super) fn take_mods_changed(&mut self) -> Option<crate::Mods> {
-        if self.held_mods == self.mods_heard { return None; }
+        if self.held_mods == self.mods_heard {
+            return None;
+        }
         self.mods_heard = self.held_mods;
         Some(self.mods_heard)
     }

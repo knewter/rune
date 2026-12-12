@@ -14,7 +14,7 @@ impl Tx {
     /// path such as `"msg-42/body"`: the `body` text whose nearest keyed ancestor is `msg-42`,
     /// so every row can reuse the same local keys.
     pub fn fly_text(&mut self, source: impl Into<String>, destination: impl Into<String>) {
-        self.text_flights.push((source.into(), destination.into()));
+        self.cold_mut().text_flights.push((source.into(), destination.into()));
     }
 
     /// Launch an element that mounts in this commit from where another element's text shows,
@@ -26,7 +26,15 @@ impl Tx {
     /// work as in [`Tx::fly_text`]. Under Reduce Motion, or when the destination was already
     /// mounted, it does nothing.
     pub fn launch(&mut self, source: impl Into<String>, destination: impl Into<String>) {
-        self.launches.push((source.into(), destination.into()));
+        self.cold_mut().launches.push((source.into(), destination.into(), None));
+    }
+
+    /// Like [`Self::launch`], and holds `gate` at `0.0` while this launch is waiting or airborne,
+    /// releasing `gate` back to `1.0` on the exact frame the last launch sharing it lands (or
+    /// misses under Reduce Motion). Lets captions such as `Pending` stay invisible while a bubble
+    /// flies through their band and fade in cleanly the moment it settles — with zero timers.
+    pub fn launch_gated(&mut self, source: impl Into<String>, destination: impl Into<String>, gate: crate::Live<f32>) {
+        self.cold_mut().launches.push((source.into(), destination.into(), Some(gate)));
     }
 
     /// The `El::matched` flights this change starts draw outside every clip until they land, as
@@ -34,7 +42,7 @@ impl Tx {
     /// move between parts of the window that clip them, as tabs moving from a titlebar's strip
     /// into a sidebar that opens as they land, where a clip would hide them for most of the way.
     pub fn unclipped_flights(&mut self) {
-        self.unclipped_flights = true;
+        self.cold_mut().unclipped_flights = true;
     }
 }
 
@@ -52,6 +60,7 @@ pub(crate) struct TextFlight {
     pub clip: [f32; 4],
     pub source_alpha: f32,
     pub target_alpha: f32,
+    pub outline_generation: u64,
 }
 
 impl TextFlight {
@@ -60,7 +69,13 @@ impl TextFlight {
         progress.animate_to(1.0, GROWTH, now);
         Self { source_key, target_key, source, source_clip, glyphs, scale,
             destination: source, progress, born: now, presented: source,
-            clip: source_clip, source_alpha: 1.0, target_alpha: 0.0 }
+            clip: source_clip, source_alpha: 1.0, target_alpha: 0.0, outline_generation: 0 }
+    }
+
+    /// Tags this flight with the `OutlineStore::generation()` active when its glyphs were captured.
+    pub fn with_outline_generation(mut self, outline_generation: u64) -> Self {
+        self.outline_generation = outline_generation;
+        self
     }
 
     pub fn progress(&self, now: f64, reduced: bool) -> f32 {

@@ -90,8 +90,12 @@ pub(crate) fn parse(body: &[SourceLine<'_>], max_items: usize) -> Result<Quadran
     q.points = pending
         .into_iter()
         .map(|(name, at, look, class)| {
-            let base = class.and_then(|c| classes.get(&c).cloned()).unwrap_or_default();
-            Point { name, at, look: look.or(&base) }
+            // Borrow the class's look; with none, `look.or(&Look::default())` is `look` itself.
+            let look = match class.as_deref().and_then(|c| classes.get(c)) {
+                Some(base) => look.or(base),
+                None => look,
+            };
+            Point { name, at, look }
         })
         .collect();
     if !(any || !q.points.is_empty()) {
@@ -122,7 +126,7 @@ fn look(props: &str) -> Look {
     for part in props.split(',') {
         let Some((k, v)) = part.split_once(':') else { continue };
         let v = v.trim();
-        let px = || v.trim_end_matches("px").trim().parse::<f32>().ok().filter(|r| r.is_finite());
+        let px = || crate::parse_px(v);
         match k.trim() {
             "radius" => out.radius = px().map(|r| r.clamp(1.0, 30.0)),
             "color" => out.color = parse_color_spec(v),

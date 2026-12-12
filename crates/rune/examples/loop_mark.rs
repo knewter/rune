@@ -10,7 +10,7 @@
 //! app that sets words over a picture does. Each second the window drew anything it prints
 //! `loop_mark: <n> drawn/s` on standard error.
 use rune::{App, AppSpec, Color, Cx, El, FrameOutcome, Icon, LoopSpec, TextStyle, col, el, icon, row, text};
-use std::time::Instant;
+use rune::time::now;
 
 static TREFOIL: Icon = Icon {
     name: "loop-mark-trefoil",
@@ -86,7 +86,7 @@ fn init() -> State {
 }
 
 fn main() {
-    let mut second = Instant::now();
+    let mut second = now();
     let mut drawn = 0u32;
     App::new(AppSpec::new("Loop mark", (1440.0, 900.0), init, view))
         .on_frame_encoded(move |frame| {
@@ -94,7 +94,7 @@ fn main() {
             if second.elapsed().as_secs_f64() >= 1.0 {
                 if drawn > 0 { eprintln!("loop_mark: {drawn} drawn/s"); }
                 drawn = 0;
-                second = Instant::now();
+                second = now();
             }
         })
         .run();

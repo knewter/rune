@@ -1,5 +1,5 @@
 use super::*;
-use crate::{col, el};
+use crate::{Tx, col, el};
 
 struct State { custom: bool, growth: bool, rows: usize }
 
@@ -73,7 +73,7 @@ fn inherited_hover_curves_leave_descendants_visuals_shared() {
     let rows: Vec<_> = rt.tree.nodes.iter().filter(|n| n.path.rsplit('/').next().is_some_and(|k| k.starts_with("row-"))).collect();
     assert_eq!(rows.len(), 4);
     for n in rows {
-        assert!(n.hover_motion().is_some(), "{} goes by its group's curves", n.path);
+        assert!(n.hover_motion(&rt.tree.tables).is_some(), "{} goes by its group's curves", n.path);
         assert!(n.vis.cold.is_empty(), "{} keeps no cold visuals of its own", n.path);
     }
 }
@@ -238,7 +238,7 @@ fn overhanging_child_keeps_its_hover_group_lit_and_blocks_row_underneath() {
 fn covering_interactive_sibling_blocks_hover_while_interactive_ancestor_allows_hover_child() {
     struct S;
     fn view(_: &S, _: &mut Cx<S>) -> El {
-        let root = col().key("root").size(300.0, 120.0).on_press(|_: &mut S| {})
+        col().key("root").size(300.0, 120.0).on_press(|_: &mut S| {})
             .child(
                 col().key("row-0").size(300.0, 40.0).hover(Color::WHITE.alpha(0.1)).hover_group_shared("g0")
                     .hover_motion(Anim::INSTANT, Anim::INSTANT)
@@ -252,8 +252,7 @@ fn covering_interactive_sibling_blocks_hover_while_interactive_ancestor_allows_h
             )
             .child(el().key("peer-0").size(100.0, 20.0).hover_group_shared("g0").hover_motion(Anim::INSTANT, Anim::INSTANT))
             .child(el().key("peer-1").size(100.0, 20.0).hover_group_shared("g1").hover_motion(Anim::INSTANT, Anim::INSTANT))
-            .child(el().key("cover").absolute(80.0, 0.0).size(40.0, 40.0).hit());
-        root
+            .child(el().key("cover").absolute(80.0, 0.0).size(40.0, 40.0).hit())
     }
     let mut rt = Runtime::new(S, view, (300.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);
@@ -661,7 +660,7 @@ fn hover_and_press_replacements_drive_tracks_groups_motion_and_memo_without_comm
                 .fill(Color::BLACK)
                 .border(1.0, Color::BLACK)
                 .press_motion(rune_motion::Curve::linear(0.2), rune_motion::Curve::linear(0.4))
-                .on_press_tx(|_: &mut S, tx| tx.live_only())
+                .on_press(|_: &mut S, tx: &mut Tx| tx.live_only())
                 .child(el().key("dot").size(8.0, 8.0).fill(Color::WHITE).group_opacity(0.0, 1.0))
         })
         .hover_fill(c_h)
@@ -795,3 +794,202 @@ fn token_hover_and_press_motion_respect_explicit_within_and_memo_reuse() {
         "explicit hover_motion beats hover_motion_within after memo update: got {mid_explicit}"
     );
 }
+
+#[test]
+fn hovered_node_scrolled_offscreen_resets_hover_track() {
+    for custom in [false, true] {
+        let mut rt = Runtime::new(State { custom, growth: false, rows: 40 }, view, (240.0, 120.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.pointer_move(60.0, 15.0);
+        rt.frame(1.0 / 120.0);
+
+        let row0_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("row-0")).unwrap();
+        let grp0_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("group-0")).unwrap();
+        let (row0_id, grp0_id) = (rt.tree.nodes[row0_idx].id, rt.tree.nodes[grp0_idx].id);
+        assert!(rt.paint.seen()[row0_idx], "row-0 starts visible");
+        assert_eq!(rt.scene.get(row0_id, P_HOVER).unwrap_or(0.0), 1.0, "row-0 starts hovered");
+        assert_eq!(rt.scene.get(grp0_id, P_HOVER).unwrap_or(0.0), 1.0, "group-0 starts hovered");
+
+        // Scroll far enough down in one step that row-0 and group-0 leave the viewport outright.
+        rt.wheel(60.0, 15.0, -500.0);
+        rt.frame(1.0 / 120.0);
+        assert!(!rt.paint.seen()[row0_idx], "row-0 scrolled offscreen (paint.seen == false)");
+        assert!(!rt.paint.seen()[grp0_idx], "group-0 scrolled offscreen (paint.seen == false)");
+        assert_eq!(
+            rt.scene.store().target(row0_id, P_HOVER).unwrap_or(0.0),
+            0.0,
+            "offscreen hovered row-0 must retarget P_HOVER to 0.0 (custom={custom})"
+        );
+        assert_eq!(
+            rt.scene.store().target(grp0_id, P_HOVER).unwrap_or(0.0),
+            0.0,
+            "offscreen hovered group-0 must retarget P_HOVER to 0.0 (custom={custom})"
+        );
+
+        // Advance past the 0.1s hover exit curve while row-0 stays offscreen: value reaches 0.0.
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(!rt.paint.seen()[row0_idx]);
+        assert!(rt.scene.get(row0_id, P_HOVER).unwrap_or(0.0) < 1e-4, "row-0 P_HOVER decayed to 0.0 offscreen");
+        assert!(rt.scene.get(grp0_id, P_HOVER).unwrap_or(0.0) < 1e-4, "group-0 P_HOVER decayed to 0.0 offscreen");
+    }
+}
+
+#[test]
+fn dropping_hover_group_and_press_capabilities_resets_tracks_and_unpins_active_tracks() {
+    struct S {
+        interactive: bool,
+        show_exit: bool,
+    }
+    let view = |s: &S, _: &mut Cx<S>| {
+        let mut tab = el().key("tab").size(80.0, 28.0);
+        let mut badge = el().key("badge").size(20.0, 20.0);
+        if s.interactive {
+            let inst = Anim::INSTANT;
+            badge = badge.group_opacity(0.0, 1.0).group_motion(inst, inst);
+            tab = tab
+                .hover_group()
+                .hover(Color::WHITE.alpha(0.2))
+                .press(Color::WHITE.alpha(0.4))
+                .press_scale(0.92)
+                .press_offset(2.0, 3.0)
+                .press_motion(inst, inst)
+                .on_press(|_: &mut S| {});
+        }
+        let mut root = crate::col().w(200.0).h(140.0).child(tab.child(badge));
+        if s.show_exit {
+            root = root.child(
+                el().key("exiting-btn")
+                    .size(80.0, 28.0)
+                    .hover(Color::WHITE.alpha(0.3))
+                    .transition(rune_motion::Transition::opacity()),
+            );
+        }
+        root
+    };
+
+    let mut rt = Runtime::new(S { interactive: true, show_exit: false }, view, (200.0, 140.0), Env::new(true, 1.0));
+    rt.frame(1.0 / 60.0);
+
+    let (tx, ty) = rt.find("tab").unwrap();
+    rt.pointer_move(tx, ty);
+    rt.pointer_down(tx, ty);
+    rt.frame(1.0 / 60.0);
+
+    let tab_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("tab")).unwrap().id;
+    let badge_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("badge")).unwrap().id;
+    assert_eq!(rt.scene.get(tab_id, P_HOVER), Some(1.0));
+    assert_eq!(rt.scene.get(badge_id, P_GROUP_LIT), Some(1.0));
+    assert_eq!(rt.scene.get(tab_id, P_PRESS), Some(1.0));
+    assert_eq!(rt.scene.get(tab_id, P_PRESS_SCALE), Some(0.92));
+    assert_eq!(rt.scene.get(tab_id, P_PRESS_OX), Some(2.0));
+    assert_eq!(rt.scene.get(tab_id, P_PRESS_OY), Some(3.0));
+    assert!(!rt.pointer.active_tracks_empty());
+
+    // Live nodes drop all hover/group/press capabilities while tracks are non-rest (leaving zero
+    // interactive nodes in the tree): every track snaps to rest and active_tracks drains to empty.
+    rt.update(|s, _| s.interactive = false);
+    rt.pointer_up(tx, ty);
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.scene.get(tab_id, P_HOVER), Some(0.0), "dropped hover resets P_HOVER");
+    assert_eq!(rt.scene.get(badge_id, P_GROUP_LIT), Some(0.0), "dropped group_motion resets P_GROUP_LIT");
+    assert_eq!(rt.scene.get(tab_id, P_PRESS), Some(0.0), "dropped press resets P_PRESS");
+    assert_eq!(rt.scene.get(tab_id, P_PRESS_SCALE), Some(1.0), "dropped press_scale resets P_PRESS_SCALE");
+    assert_eq!(rt.scene.get(tab_id, P_PRESS_OX), Some(0.0), "dropped press_offset resets P_PRESS_OX");
+    assert_eq!(rt.scene.get(tab_id, P_PRESS_OY), Some(0.0), "dropped press_offset resets P_PRESS_OY");
+    assert!(rt.pointer.active_tracks_empty(), "active_tracks must not stay pinned after capabilities drop");
+
+    // Neighbouring case: an exiting hovered element keeps its hover tint while fading out, then
+    // unpins active_tracks once pruned.
+    rt.update(|s, _| s.show_exit = true);
+    rt.frame(1.0 / 60.0);
+    let (ex, ey) = rt.find("exiting-btn").unwrap();
+    rt.pointer_move(ex, ey);
+    rt.frame(1.0 / 60.0);
+    let exit_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("exiting-btn")).unwrap().id;
+    assert_eq!(rt.scene.get(exit_id, P_HOVER), Some(1.0));
+    rt.update(|s, _| s.show_exit = false);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.scene.get(exit_id, P_HOVER), Some(1.0), "exiting hovered node keeps P_HOVER mid-exit");
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.pointer.active_tracks_empty(), "active_tracks clears once exiting node prunes");
+}
+
+#[test]
+fn apply_hovered_skips_action_hover_without_handler_and_queues_when_present() {
+    #[derive(Default)]
+    struct S { hovers: usize, changes: Vec<bool> }
+    fn v(_: &S, _: &mut Cx<S>) -> El {
+        col().size(200.0, 120.0)
+            .child(el().key("plain").size(80.0, 30.0).hover(Color::WHITE).on_press(|_: &mut S| {}))
+            .child(el().key("with-hover").size(80.0, 30.0).on_hover(|s: &mut S| s.hovers += 1))
+            .child(el().key("with-change").size(80.0, 30.0).on_hover_change(|s: &mut S, on, _| s.changes.push(on)))
+    }
+    let mut rt = Runtime::new(S::default(), v, (200.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let (px, py) = rt.find("plain").unwrap();
+    rt.pointer_move(px, py);
+    assert!(rt.frame.queue.is_empty(), "plain target without on_hover must not queue Action::Hover");
+    assert!(rt.pointer.hovered.as_deref().is_some_and(|p| p.ends_with("plain")));
+    rt.frame(1.0 / 60.0);
+    let plain_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("plain")).unwrap().id;
+    assert_eq!(rt.scene.store().target(plain_id, P_HOVER), Some(1.0), "P_HOVER still updates without Action::Hover");
+
+    let (hx, hy) = rt.find("with-hover").unwrap();
+    rt.pointer_move(hx, hy);
+    assert!(!rt.frame.queue.is_empty(), "target with on_hover must queue Action::Hover");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.hovers, 1);
+
+    let (cx, cy) = rt.find("with-change").unwrap();
+    rt.pointer_move(cx, cy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.changes, vec![true]);
+    assert_eq!(rt.state.hovers, 1);
+}
+
+#[test]
+fn hover_change_and_hover_focus_suppress_reveal_selected_scroll() {
+    #[derive(Default)]
+    struct S { selected: Option<usize> }
+    fn v(s: &S, _: &mut Cx<S>) -> El {
+        let sel = s.selected.map(|i| format!("r{i}"));
+        let list = col().key("rows").w_full().growth(GrowthSpec::default()).reveal_selected(true)
+            .virtual_selected_row(sel.as_deref())
+            .virtual_rows(
+                100,
+                20.0,
+                |_: &S, i| std::borrow::Cow::Owned(format!("r{i}")),
+                |_: &S, i| el().w_full().h(20.0).on_hover_change(move |s: &mut S, on, _| {
+                    if on && i == 0 { s.selected = Some(80); }
+                }),
+            );
+        col().w_full().h_full().child(col().key("list").w_full().h(100.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
+    }
+    let settle = |rt: &mut Runtime<S>| {
+        for _ in 0..60 { if !rt.frame(1.0 / 60.0) && rt.wake_deadline().is_none() { break; } }
+    };
+    let mut rt = Runtime::new(S { selected: Some(0) }, v, (200.0, 120.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    let (x0, y0) = rt.find("r0").unwrap();
+    rt.pointer_move(x0, y0);
+    settle(&mut rt);
+    assert_eq!(rt.state.selected, Some(80));
+    assert!(rt.find("r80").is_none(), "HoverChange(_, true) must suppress reveal_selected auto-scroll");
+
+    let r1_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("r1")).unwrap().path.clone();
+    rt.frame.queue.push(Action::HoverFocus(Some(r1_path.to_string())));
+    rt.update(|s, _| s.selected = Some(85));
+    settle(&mut rt);
+    assert!(rt.find("r85").is_none(), "HoverFocus(Some(_)) must suppress reveal_selected auto-scroll");
+
+    rt.update(|s, _| s.selected = Some(90));
+    settle(&mut rt);
+    assert!(rt.find("r90").is_some(), "non-hover selection change still reveals selected row");
+}
+

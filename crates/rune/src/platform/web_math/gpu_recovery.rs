@@ -29,12 +29,19 @@ const SOFTWARE_ADAPTER_TOKENS: &[&str] = &[
 /// `CpuCanvas`.
 ///
 /// Mirrors native `CpuFirst::Auto` on Windows and Linux: full-window `CpuFirst::Auto` pages
-/// already render live on `CpuCanvas`, so upgrading onto SwiftShader / `llvmpipe` is slower and
-/// uses more memory. `CpuFirst::Off`, `GpuLossPolicy::Terminal`, `App::web_document`, and inline
+/// (`WebStart::CpuFirst`) already render live on `CpuCanvas`, so upgrading onto SwiftShader /
+/// `llvmpipe` is slower and uses more memory. Full-window `CpuFirst::Gpu` pages
+/// (`WebStart::CpuFirstGpu`) explicitly want GPU handover even on software/fallback adapters,
+/// while `CpuFirst::Off`, `GpuLossPolicy::Terminal`, `App::web_document`, and inline
 /// `App::canvas_id` pages (`WebStart::GpuFirst`) have no CPU canvas and keep accepting software
 /// adapters so headless/VM hosts still render.
 pub(crate) const fn reject_software_adapters(start: WebStart) -> bool {
     matches!(start, WebStart::CpuFirst)
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 /// Returns `true` if `text` names a known software rasterizer (case-insensitive).
@@ -42,8 +49,9 @@ pub(crate) fn is_software_adapter_name(text: &str) -> bool {
     if text.is_empty() {
         return false;
     }
-    let lower = text.to_ascii_lowercase();
-    SOFTWARE_ADAPTER_TOKENS.iter().any(|token| lower.contains(token))
+    SOFTWARE_ADAPTER_TOKENS
+        .iter()
+        .any(|token| contains_ignore_ascii_case(text, token.as_bytes()))
 }
 
 /// Returns `true` if `info` describes a software/fallback adapter (`DeviceType::Cpu`, which wgpu
@@ -70,6 +78,44 @@ pub(crate) fn check_adapter(info: &wgpu::AdapterInfo, reject_software: bool) -> 
 /// staying on `CpuCanvas`.
 pub(crate) const fn webgpu_exhausted_is_fatal(gpu_first: bool, embedded: bool, document: bool) -> bool {
     gpu_first || embedded || document
+}
+
+/// Inputs deciding whether a fatal web error should mount the default `<pre data-rune-error>`
+/// overlay in the DOM (in addition to `console.error`, which always runs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ErrorOverlayContext {
+    /// Whether this app is a whole-page document (`App::web_document`).
+    pub(crate) document: bool,
+    /// Whether the page has an exported `[data-rune-static]` fallback root.
+    pub(crate) has_static_html: bool,
+    /// Whether a `runegpufallback` listener called `event.preventDefault()`.
+    pub(crate) fallback_prevented: bool,
+    /// Whether the target canvas was already detached or hidden (`display: none` / `hidden`)
+    /// before `runegpufallback` and `App::on_gpu_fallback` ran.
+    pub(crate) canvas_hidden_before: bool,
+    /// Whether the target canvas was detached or hidden (`display: none` / `hidden`) after
+    /// `runegpufallback` and `App::on_gpu_fallback` ran.
+    pub(crate) canvas_hidden_after: bool,
+    /// Whether the app or island already asked to quit/unmount (for example `AppHandle::quit()`
+    /// inside `App::on_gpu_fallback` or `IslandHandle::unmount()`).
+    pub(crate) quitting: bool,
+}
+
+/// Whether Rune should mount its default `<pre data-rune-error>` overlay on screen.
+///
+/// Suppressed when the host page already owns the fallback:
+/// - `document && has_static_html`: `--html` static HTML is already a working page;
+/// - `fallback_prevented`: a `runegpufallback` listener called `event.preventDefault()`;
+/// - `!canvas_hidden_before && canvas_hidden_after`: the fallback handler removed or hid the
+///   canvas or its container during dispatch (a canvas that was already hidden before dispatch,
+///   such as inside an inactive tab or closed `<details>`, still receives its error overlay);
+/// - `quitting`: the host already tore down the app or island.
+pub(crate) const fn should_show_error_overlay(ctx: ErrorOverlayContext) -> bool {
+    let hidden_by_fallback = !ctx.canvas_hidden_before && ctx.canvas_hidden_after;
+    !(ctx.document && ctx.has_static_html)
+        && !ctx.fallback_prevented
+        && !hidden_by_fallback
+        && !ctx.quitting
 }
 
 /// Explicit state machine for bounded WebGPU device-loss re-acquisition under
@@ -202,6 +248,61 @@ impl WebGpuRecovery {
                 *self = Self::Exhausted;
                 Effects::one(WebGpuRecoveryEffect::GiveUp { reason })
             }
+        }
+    }
+}
+
+/// Whether a page's GPU failure latched terminal (`GpuLossPolicy::Terminal`), and whether the
+/// one `AppSpec::poll` the latch wakes is still owed. Once latched it stays latched: the page and
+/// canvas stay in the DOM with no GPU or CPU frames and no WebGL2 restore.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WebTerminal {
+    /// No terminal failure.
+    #[default]
+    Live,
+    /// Latched; the next `Wake::App` drained with a running app polls it once, hidden.
+    PollOwed,
+    /// Latched, and its poll ran.
+    Latched,
+}
+
+/// What happens to a page's [`WebTerminal`] latch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebTerminalEvent {
+    /// A GPU failure under `GpuLossPolicy::Terminal` (or a terminal fallback path) asks to latch.
+    Enter,
+    /// A `Wake::App` is drained while latched, with a running app to poll.
+    AppWake,
+}
+
+/// What the web host carries out for a [`WebTerminal`] step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebTerminalEffect {
+    /// Latch now: cancel recovery, record the reason, drop the GPU side, wake the app.
+    Latch,
+    /// Run `AppSpec::poll` once, without redrawing.
+    PollHidden,
+}
+
+impl WebTerminal {
+    /// Whether the page latched terminal GPU failure.
+    pub(crate) const fn failed(self) -> bool {
+        !matches!(self, Self::Live)
+    }
+
+    /// Advances the latch by one `event`.
+    pub(crate) fn step(&mut self, event: WebTerminalEvent) -> Effects<WebTerminalEffect> {
+        match (*self, event) {
+            (Self::Live, WebTerminalEvent::Enter) => {
+                *self = Self::PollOwed;
+                Effects::one(WebTerminalEffect::Latch)
+            }
+            (Self::PollOwed, WebTerminalEvent::AppWake) => {
+                *self = Self::Latched;
+                Effects::one(WebTerminalEffect::PollHidden)
+            }
+            (Self::PollOwed | Self::Latched, WebTerminalEvent::Enter)
+            | (Self::Live | Self::Latched, WebTerminalEvent::AppWake) => Effects::none(),
         }
     }
 }

@@ -1,4 +1,9 @@
 use super::*;
+
+use std::sync::{Mutex, Weak, mpsc};
+
+// The crate's `image` module shadows the `image` crate that `use super::*` brings in.
+use ::image;
 use crate::freedesktop;
 
 #[test]
@@ -10,14 +15,14 @@ fn mips_filter_linear_premultiplied_pixels_including_odd_edges() {
     assert_eq!(d.mips[1].pixels[1], 0); // no transparent-green fringe
     assert!((d.mips[1].pixels[0] as i32 - 213).abs() <= 1);
     let gray = mip_chain(2, 1, &[0, 0, 0, 255, 255, 255, 255, 255]).unwrap();
-    assert_eq!(gray.mips[1].pixels, [188, 188, 188, 255]);
+    assert_eq!(gray.mips[1].pixels.as_ref(), [188, 188, 188, 255]);
     let tail = mip_chain(3, 1, &[255, 255, 255, 1, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
-    assert_eq!(tail.mips[1].pixels, [0, 0, 0, 0], "alpha rounded to zero cannot emit light");
+    assert_eq!(tail.mips[1].pixels.as_ref(), [0, 0, 0, 0], "alpha rounded to zero cannot emit light");
 }
 
 #[test]
 fn decoded_pixels_wake_windows_only_once_the_image_reports_ready() {
-    let image = Image::new(Arc::new(State { id: [0; 32], pixels: Pixels::new(), decoded: OnceLock::new() }));
+    let image = Image::new(Arc::new(State::new([0; 32], Pixels::new())));
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (probe, record) = (image.clone(), seen.clone());
     let wake = rune_core::live::Wake::new(Arc::new(move || {
@@ -28,12 +33,12 @@ fn decoded_pixels_wake_windows_only_once_the_image_reports_ready() {
     assert_eq!(*seen.lock().unwrap(), [(true, Some([2, 1]), (2, 1))]);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn image_wait_and_is_ready_see_decoded_pixels_already_stored() {
     // Hold the pixels' frame lock while a worker finishes decoding: `is_ready` must stay false
     // until the mips are stored, so `Image::wait` and `is_ready` never observe empty pixels.
-    let image = Image::new(Arc::new(State { id: [0; 32], pixels: Pixels::new(), decoded: OnceLock::new() }));
+    let image = Image::new(Arc::new(State::new([0; 32], Pixels::new())));
     let decoded = mip_chain(2, 1, &[200, 30, 30, 255, 200, 30, 30, 255]);
     let guard = image.pixels().hold_frame();
     let (started_tx, started_rx) = mpsc::channel();
@@ -54,7 +59,7 @@ fn image_wait_and_is_ready_see_decoded_pixels_already_stored() {
     assert!(atlas.place(image.pixels(), [2.0, 1.0]).is_some(), "decoded pixels place immediately after wait");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn a_small_image_queued_behind_a_large_one_decodes_without_waiting_for_it() {
     if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 { return; }
@@ -85,10 +90,10 @@ fn cache_deduplicates_and_wakes_after_async_completion() {
     let queued = || cache.rgba(65, 64, [20, 40, 60, 255].repeat(65 * 64));
     let first = queued();
     let second = queued();
-    assert!(Arc::ptr_eq(&first.0, &second.0));
+    assert!(Arc::ptr_eq(first.state(), second.state()));
     rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
     assert_eq!(first.size(), Some([65, 64]));
-    assert_eq!(first.decoded().unwrap().unwrap().mips[0].pixels, [20, 40, 60, 255].repeat(65 * 64));
+    assert_eq!(first.decoded().unwrap().unwrap().mips[0].pixels.as_ref(), [20, 40, 60, 255].repeat(65 * 64));
     let invalid = cache.load(vec![0, 1, 2]);
     rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
     assert!(invalid.error().is_some());
@@ -96,8 +101,8 @@ fn cache_deduplicates_and_wakes_after_async_completion() {
 
 #[test]
 fn a_fetch_is_wanted_while_a_handle_or_its_drawn_pixels_live() {
-    let image = Image::new(Arc::new(State { id: [0; 32], pixels: Pixels::new(), decoded: OnceLock::new() }));
-    let weak = Arc::downgrade(&image.0);
+    let image = Image::new(Arc::new(State::new([0; 32], Pixels::new())));
+    let weak = Arc::downgrade(image.state());
     let drawn = image.pixels().clone();
     drop(image);
     assert!(wanted(&weak), "an element still draws it");
@@ -105,7 +110,7 @@ fn a_fetch_is_wanted_while_a_handle_or_its_drawn_pixels_live() {
     assert!(!wanted(&weak), "a guess replaced before its fetch runs fetches nothing");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn drawn_pixels_keep_their_image_cached_after_the_handle_drops() {
     let (tx, rx) = mpsc::channel();
@@ -116,10 +121,10 @@ fn drawn_pixels_keep_their_image_cached_after_the_handle_drops() {
     assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
     // A view keeps only the pixels in its element, then asks again on the next build.
     let drawn = image.pixels().clone();
-    let first = Arc::downgrade(&image.0);
+    let first = Arc::downgrade(image.state());
     drop(image);
     let again = cache.rgba(1, 1, vec![20, 40, 60, 255]);
-    assert!(std::ptr::eq(first.as_ptr(), Arc::as_ptr(&again.0)), "the same entry, not a new request");
+    assert!(std::ptr::eq(first.as_ptr(), Arc::as_ptr(again.state())), "the same entry, not a new request");
     assert!(again.is_ready());
     assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty), "a cache hit does not wake");
     drop((again, drawn));
@@ -269,7 +274,7 @@ fn desktop_entries_resolve_the_closest_theme_size_then_scalable_then_pixmaps() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn rgba_into_builds_mips_off_thread_and_atlas_selects_downscaled_level() {
     let (tx, rx) = mpsc::channel();
@@ -308,7 +313,7 @@ fn rgba_into_builds_mips_off_thread_and_atlas_selects_downscaled_level() {
     for y in 0..64usize {
         for x in 0..64usize {
             let i = (placed.rect[1] as usize + y) * stride + (placed.rect[0] as usize + x) * 4;
-            assert_eq!(&page.data[i..i + 4], &[188, 188, 188, 255], "downscaled checkerboard mip is uniform linear-light grey");
+            assert_eq!(&page.data()[i..i + 4], &[188, 188, 188, 255], "downscaled checkerboard mip is uniform linear-light grey");
         }
     }
 
@@ -320,7 +325,7 @@ fn rgba_into_builds_mips_off_thread_and_atlas_selects_downscaled_level() {
     assert_eq!((raw_placed.rect[2], raw_placed.rect[3]), (256, 256));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn rgba_into_inline_fast_path_and_edge_inputs() {
     let (tx, rx) = mpsc::channel();
@@ -350,7 +355,7 @@ fn rgba_into_inline_fast_path_and_edge_inputs() {
     assert_eq!(atlas.place(&px, [4.0, 4.0]), None);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn rgba_into_is_latest_wins_against_set_replace_and_newer_rgba_into() {
     let wait_dropped = |weak: &Weak<[u8]>| {
@@ -398,7 +403,7 @@ fn rgba_into_is_latest_wins_against_set_replace_and_newer_rgba_into() {
     let placed = atlas.place(&px2, [16.0, 16.0]).unwrap();
     let page = &atlas.pages[placed.page];
     let i = (placed.rect[1] as usize * page.width as usize + placed.rect[0] as usize) * 4;
-    assert_eq!(&page.data[i..i + 4], &[0, 0, 255, 255]);
+    assert_eq!(&page.data()[i..i + 4], &[0, 0, 255, 255]);
 
     // 3. Dropping the target Pixels before its queued rgba_into finishes wakes nothing and skips cleanly.
     let dropped = Pixels::new();
@@ -427,11 +432,11 @@ fn app_icon_reads_an_executables_icon() {
 fn app_icon_rasterizes_calculator_off_the_main_thread_and_shares_handles() {
     let cache = ImageCache::new(Arc::new(|| {}));
     let icon = cache.app_icon("/System/Applications/Calculator.app", 32.0);
-    assert!(Arc::ptr_eq(&icon.0, &cache.app_icon("/System/Applications/Calculator.app", 32.0).0));
-    assert!(!Arc::ptr_eq(&icon.0, &cache.app_icon_scaled("/System/Applications/Calculator.app", 32.0, 1.0).0));
+    assert!(Arc::ptr_eq(icon.state(), cache.app_icon("/System/Applications/Calculator.app", 32.0).state()));
+    assert!(!Arc::ptr_eq(icon.state(), cache.app_icon_scaled("/System/Applications/Calculator.app", 32.0, 1.0).state()));
     assert_eq!(icon.wait(), Ok([64, 64]));
     let pixels = &icon.decoded().unwrap().unwrap().mips[0].pixels;
-    let opaque = pixels.chunks_exact(4).filter(|p| p[3] > 0).count();
+    let opaque = pixels.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
     assert!(opaque > 64 * 64 / 4, "icon is mostly empty: {opaque} visible pixels");
 }
 
@@ -505,7 +510,7 @@ fn intrinsic_size_exposes_svg_css_dimensions_independently_of_raster_size() {
     let cache = ImageCache::new(Arc::new(|| {}));
 
     // Pending image returns None until decoding finishes.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
         let (release, gate) = mpsc::channel();
         let pending = cache.request(
@@ -594,9 +599,9 @@ fn load_scaled_downsamples_rasters_bounds_memory_and_never_upscales() {
     let thumb = cache.load_scaled(board_png.clone(), 32.0, 2.0);
     let same_key = cache.load_scaled(board_png.clone(), 64.0, 1.0);
     let diff_key = cache.load_scaled(board_png.clone(), 32.0, 1.0);
-    assert!(Arc::ptr_eq(&thumb.0, &same_key.0), "same (bytes, max_px) shares one cache handle");
-    assert!(!Arc::ptr_eq(&thumb.0, &diff_key.0), "distinct max_px gets its own cache handle");
-    assert!(!Arc::ptr_eq(&thumb.0, &full.0), "load_scaled does not collide with full load");
+    assert!(Arc::ptr_eq(thumb.state(), same_key.state()), "same (bytes, max_px) shares one cache handle");
+    assert!(!Arc::ptr_eq(thumb.state(), diff_key.state()), "distinct max_px gets its own cache handle");
+    assert!(!Arc::ptr_eq(thumb.state(), full.state()), "load_scaled does not collide with full load");
 
     assert_eq!(full.wait(), Ok([512, 256]));
     assert_eq!(thumb.wait(), Ok([64, 32]));
@@ -604,7 +609,7 @@ fn load_scaled_downsamples_rasters_bounds_memory_and_never_upscales() {
     assert_eq!(thumb.intrinsic_size(), Some([64.0, 32.0]));
 
     let mip_bytes = |img: &Image| -> usize {
-        img.decoded().unwrap().unwrap().mips.iter().map(|m| m.pixels.len()).sum()
+        img.decoded().unwrap().unwrap().mips.materialized_bytes()
     };
     let thumb_bytes = mip_bytes(&thumb);
     let full_bytes = mip_bytes(&full);
@@ -679,7 +684,7 @@ fn load_scaled_downsamples_rasters_bounds_memory_and_never_upscales() {
     assert_eq!(invalid.intrinsic_size(), None);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn load_scaled_decodes_only_first_frame_of_animated_gif_and_apng() {
     let cache = ImageCache::new(Arc::new(|| {}));
@@ -958,8 +963,18 @@ fn to_rgba_roundtrips_every_supported_format() {
         assert_eq!(&srgba[..4], &[0x10, 0x80, 0xc0, 255]);
     }
 
-    // 5. AVIF still (under avif feature)
-    #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+    // 5. JPEG XL (under jxl feature)
+    #[cfg(all(feature = "jxl", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    {
+        let jxl = cache.load(crate::jxl::tests::RGB_LOSSLESS_3X2);
+        assert_eq!(jxl.wait(), Ok([3, 2]));
+        let (jw, jh, jrgba) = jxl.to_rgba().unwrap();
+        assert_eq!((jw, jh), (3, 2));
+        assert_eq!(&jrgba[..12], &[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]);
+    }
+
+    // 6. AVIF still (under avif feature)
+    #[cfg(all(feature = "avif", not(all(target_arch = "wasm32", target_os = "unknown"))))]
     {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../www/public/img/hello-320.avif");
         let bytes = std::fs::read(&path).unwrap();

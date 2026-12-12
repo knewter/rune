@@ -1,0 +1,446 @@
+//! Cheap `O(1)` / watched-node stamp hashing used by `tree::update_core` and `tree::urgent` to
+//! short-circuit unchanged accessibility turns with zero heap allocations.
+
+use std::ops::Range;
+
+use super::super::text;
+use super::{A11yTree, hash_str, mix, scroll};
+use crate::runtime::Node;
+use crate::runtime::semantic::{SemanticHost, SemanticView};
+
+/// What a tree update read last time: when none of it moved, nothing it builds can have.
+#[derive(Clone, PartialEq, Default)]
+pub(super) struct Stamp {
+    pub(super) commits: u64,
+    pub(super) live_texts: u64,
+    pub(super) scrolls: u64,
+    pub(super) clip_geometry: Option<u64>,
+    pub(super) text_fills: u64,
+    pub(super) text_settled: u64,
+    pub(super) focus: u64,
+    pub(super) modal: u64,
+    pub(super) caret_sel: u64,
+    pub(super) urgent_props: u64,
+    pub(super) animating: bool,
+    pub(super) viewport: (u32, u32, u32),
+    pub(super) name: u64,
+    pub(super) tooltip: u64,
+    pub(super) announced: u32,
+    pub(super) spell_rev: u64,
+    pub(super) spell_pause: u64,
+}
+
+/// Identifies the node slice `A11yTree::stamp_nodes` and cached `El::a11y_clip` ranges were
+/// collected from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StampKeyId {
+    commits: u64,
+    nodes_gen: u64,
+    live_texts: u64,
+    len: usize,
+    at: usize,
+}
+
+/// Cached node-slice identity and top-level `El::a11y_clip` preorder subtree ranges for
+/// [`compute`].
+pub(super) struct StampKey {
+    id: StampKeyId,
+    /// Disjoint, strictly ascending preorder index ranges `root..end` for top-level
+    /// `El::a11y_clip` subtrees. Nested `El::a11y_clip` viewports lie inside their enclosing
+    /// top-level range and are visited once as part of it.
+    clip_ranges: Vec<Range<usize>>,
+    /// Cached [`urgent_a11y_props_hash`] for `id`, refreshed only on commit/node-slice changes.
+    urgent_props: u64,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StampStats {
+    cache_hit: bool,
+    stamp_scan_nodes: usize,
+    clip_scan_nodes: usize,
+    clip_ranges_count: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAST_STAMP_STATS: std::cell::Cell<StampStats> = const {
+        std::cell::Cell::new(StampStats {
+            cache_hit: false,
+            stamp_scan_nodes: 0,
+            clip_scan_nodes: 0,
+            clip_ranges_count: 0,
+        })
+    };
+    static LAST_CLIP_SCAN_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn last_stamp_stats() -> StampStats {
+    LAST_STAMP_STATS.get()
+}
+
+/// Compact signature of node-authored urgent accessibility states (`El::a11y_focused`,
+/// `El::a11y_modal`, and active live regions from `El::live_region` or implicit live roles
+/// such as `alert`/`status`/`log`) so background `poll()` commits that change proxy focus,
+/// caller-owned modals, or live-region text flush immediately (0 ms).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(super) fn urgent_a11y_props_hash(view: SemanticView<'_>) -> u64 {
+    urgent_a11y_props_hash_nodes(view.nodes())
+}
+
+fn urgent_a11y_props_hash_nodes(nodes: &[Node]) -> u64 {
+    let mut h = 0u64;
+    for (idx, n) in nodes.iter().enumerate() {
+        let (proxy_focused, proxy_modal) = n
+            .a11y
+            .more
+            .as_deref()
+            .map_or((false, false), |m| (m.proxy.focused, m.proxy.modal));
+        let live = n
+            .a11y
+            .live
+            .or_else(|| super::super::roles::default_live(n.role()))
+            .filter(|&l| l != crate::LiveRegion::Off);
+        if !proxy_focused && !proxy_modal && live.is_none() {
+            continue;
+        }
+        let live_bits = match live {
+            None | Some(crate::LiveRegion::Off) => 0u64,
+            Some(crate::LiveRegion::Polite) => 1 << 2,
+            Some(crate::LiveRegion::Assertive) => 2 << 2,
+        };
+        let flags = u64::from(proxy_focused) | (u64::from(proxy_modal) << 1) | live_bits;
+        h = mix(mix(h, n.id.0), flags);
+        if live.is_some() {
+            let mut j = idx;
+            while j < nodes.len() {
+                if j > idx && nodes[j].parent().is_none_or(|p| p < idx) {
+                    break;
+                }
+                let own = super::own_content_print(&nodes[j]);
+                if own != 0 {
+                    h = mix(h, own);
+                }
+                j += 1;
+            }
+        }
+    }
+    h
+}
+
+#[inline]
+pub(super) fn focus_hash(view: SemanticView<'_>) -> u64 {
+    view.focus_path().map_or(0, hash_str) ^ view.link_focus().map_or(0, |k| k as u64 + 1) << 48
+}
+
+#[inline]
+pub(super) fn caret_sel_hash(view: SemanticView<'_>) -> u64 {
+    let nodes = view.nodes();
+    view.caret_browse_endpoints()
+        .map_or(0, |(h, ai, a, fi, f)| {
+            let row = text::caret_active_descendant(view, h).map_or(0, |r| nodes[r].id.0);
+            mix(
+                mix(
+                    mix(
+                        mix(mix(nodes[h].id.0, nodes[ai].id.0), a as u64),
+                        nodes[fi].id.0,
+                    ),
+                    f as u64,
+                ),
+                row,
+            )
+        })
+}
+
+/// Drawn boxes and ancestor scroll shifts inside cached top-level `El::a11y_clip` subtree ranges,
+/// so paint-only movement (e.g. `Live<[f32; 2]>`) refreshes clipped bounds without scanning
+/// unrelated nodes. `None` without a viewport.
+fn clip_geometry_ranges(view: SemanticView<'_>, ranges: &[Range<usize>]) -> Option<u64> {
+    #[cfg(test)]
+    let mut scanned = 0usize;
+    if ranges.is_empty() {
+        #[cfg(test)]
+        LAST_CLIP_SCAN_NODES.set(0);
+        return None;
+    }
+    let nodes = view.nodes();
+    let drawn = view.drawn();
+    let drawn_scale = view.drawn_scale();
+    let mut geom = None;
+    for range in ranges {
+        let root = range.start;
+        for i in root..range.end {
+            #[cfg(test)]
+            {
+                scanned += 1;
+            }
+            let h = geom.get_or_insert(0);
+            for v in drawn[i].into_iter().chain(std::iter::once(drawn_scale.get(i).copied().unwrap_or(1.0))) {
+                *h = mix(*h, u64::from(v.to_bits()));
+            }
+            // Outside the viewport, only its ancestors' scroll transforms affect its clip.
+            let ancestors = std::iter::successors(Some(i), |&p| {
+                if i == root {
+                    nodes[p].parent()
+                } else {
+                    None
+                }
+            });
+            for v in ancestors
+                .filter_map(|p| scroll::scroll_shift(view, p))
+                .flatten()
+            {
+                *h = mix(*h, v.to_bits());
+            }
+        }
+    }
+    #[cfg(test)]
+    LAST_CLIP_SCAN_NODES.set(scanned);
+    geom
+}
+
+/// Reference full-tree `clip_geometry` scan used in tests to verify bit-exact parity of the
+/// cached `El::a11y_clip` range scan.
+#[cfg(test)]
+fn clip_geometry_full(view: SemanticView<'_>) -> Option<u64> {
+    let nodes = view.nodes();
+    let drawn = view.drawn();
+    let drawn_scale = view.drawn_scale();
+    let mut clip_root = None;
+    let mut geom = None;
+    for (i, n) in nodes.iter().enumerate() {
+        // In preorder, the first parent before the viewport ends its subtree.
+        if clip_root.is_some_and(|root| n.parent().is_none_or(|p| p < root)) {
+            clip_root = None;
+        }
+        if clip_root.is_none() && n.a11y.more.as_deref().is_some_and(|m| m.proxy.clip) {
+            clip_root = Some(i);
+        }
+        if let Some(root) = clip_root {
+            let h = geom.get_or_insert(0);
+            for v in drawn[i].into_iter().chain(std::iter::once(drawn_scale.get(i).copied().unwrap_or(1.0))) {
+                *h = mix(*h, u64::from(v.to_bits()));
+            }
+            // Outside the viewport, only its ancestors' scroll transforms affect its clip.
+            let ancestors =
+                std::iter::successors(Some(i), |&p| if i == root { nodes[p].parent() } else { None });
+            for v in ancestors
+                .filter_map(|p| scroll::scroll_shift(view, p))
+                .flatten()
+            {
+                *h = mix(*h, v.to_bits());
+            }
+        }
+    }
+    geom
+}
+
+/// Computes the current frame's accessibility stamp while reusing `A11yTree::stamp_nodes` and
+/// cached top-level `El::a11y_clip` subtree ranges across steady-state turns (zero heap
+/// allocations when `stamp_key` holds).
+pub(super) fn compute(host: &mut SemanticHost<'_>) -> Stamp {
+    let (scrolls, key_id) = {
+        let view = host.view();
+        let mut scrolls = 0u64;
+        for (id, s) in view.scrolls() {
+            scrolls = scrolls.wrapping_add(
+                id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ (s.drawn_x.to_bits() as u64).rotate_left(32)
+                    ^ s.drawn.y().to_bits(),
+            );
+        }
+        let nodes = view.nodes();
+        let key_id = StampKeyId {
+            commits: view.commits(),
+            nodes_gen: view.nodes_gen(),
+            live_texts: view.live_text_gen(),
+            len: nodes.len(),
+            at: nodes.as_ptr() as usize,
+        };
+        (scrolls, key_id)
+    };
+    #[cfg(test)]
+    let mut stats = StampStats::default();
+    let (text_fills, text_settled, has_clip, urgent_props) = host
+        .with_stamp_slices(|nodes, drawn, drawn_scale, tree: &mut A11yTree| {
+            let (mut fills, mut settled) = (0u64, 0u64);
+            let urgent_props = if let Some(k) = tree.stamp_key.as_ref().filter(|k| k.id == key_id) {
+                #[cfg(test)]
+                {
+                    stats.cache_hit = true;
+                    stats.stamp_scan_nodes = tree.stamp_nodes.len();
+                }
+                for &idx in &tree.stamp_nodes {
+                    fold_stamp_node(nodes, drawn, drawn_scale, idx, &mut fills, &mut settled);
+                }
+                k.urgent_props
+            } else {
+                #[cfg(test)]
+                {
+                    stats.stamp_scan_nodes = nodes.len();
+                }
+                tree.stamp_nodes.clear();
+                let mut cached = tree.stamp_key.take().unwrap_or_else(|| StampKey {
+                    id: key_id,
+                    clip_ranges: Vec::new(),
+                    urgent_props: 0,
+                });
+                cached.id = key_id;
+                cached.clip_ranges.clear();
+                let mut clip_root: Option<usize> = None;
+                for (idx, n) in nodes.iter().enumerate() {
+                    // In preorder, the first parent before the viewport ends its subtree.
+                    if let Some(root) = clip_root
+                        && n.parent().is_none_or(|p| p < root)
+                    {
+                        cached.clip_ranges.push(root..idx);
+                        clip_root = None;
+                    }
+                    if clip_root.is_none()
+                        && n.a11y.more.as_deref().is_some_and(|m| m.proxy.clip)
+                    {
+                        clip_root = Some(idx);
+                    }
+                    if is_stamp_watched(n) {
+                        tree.stamp_nodes.push(idx);
+                        fold_stamp_node(nodes, drawn, drawn_scale, idx, &mut fills, &mut settled);
+                    }
+                }
+                if let Some(root) = clip_root {
+                    cached.clip_ranges.push(root..nodes.len());
+                }
+                let cap = (cached.clip_ranges.len().saturating_mul(2)).max(16);
+                if cached.clip_ranges.capacity() > cap {
+                    cached.clip_ranges.shrink_to(cap);
+                }
+                let urgent_props = urgent_a11y_props_hash_nodes(nodes);
+                cached.urgent_props = urgent_props;
+                tree.has_a11y_clip = !cached.clip_ranges.is_empty();
+                tree.stamp_key = Some(cached);
+                urgent_props
+            };
+            (fills, settled, tree.has_a11y_clip, urgent_props)
+        })
+        .unwrap_or((0, 0, false, 0));
+    let view = host.view();
+    let focus = focus_hash(view);
+    let caret_sel = caret_sel_hash(view);
+    let clip_geom = if has_clip {
+        let ranges = view
+            .a11y()
+            .and_then(|t| t.stamp_key.as_ref())
+            .map_or(&[][..], |k| k.clip_ranges.as_slice());
+        #[cfg(test)]
+        {
+            stats.clip_ranges_count = ranges.len();
+        }
+        clip_geometry_ranges(view, ranges)
+    } else {
+        #[cfg(test)]
+        LAST_CLIP_SCAN_NODES.set(0);
+        None
+    };
+    #[cfg(test)]
+    {
+        stats.clip_scan_nodes = LAST_CLIP_SCAN_NODES.get();
+        LAST_STAMP_STATS.set(stats);
+    }
+    #[cfg(test)]
+    if super::CHECK_SENT.get() && view.a11y().is_some() {
+        let (mut ref_fills, mut ref_settled) = (0u64, 0u64);
+        let nodes = view.nodes();
+        let drawn = view.drawn();
+        let drawn_scale = view.drawn_scale();
+        for idx in 0..nodes.len() {
+            fold_stamp_node(
+                nodes,
+                drawn,
+                drawn_scale,
+                idx,
+                &mut ref_fills,
+                &mut ref_settled,
+            );
+        }
+        assert_eq!(
+            (text_fills, text_settled),
+            (ref_fills, ref_settled),
+            "cached stamp_nodes diverged from full node scan",
+        );
+        assert_eq!(
+            clip_geom,
+            clip_geometry_full(view),
+            "cached a11y_clip ranges diverged from full clip_geometry scan",
+        );
+    }
+    let vp = view.viewport();
+    Stamp {
+        commits: view.commits(),
+        live_texts: view.live_text_gen(),
+        scrolls,
+        clip_geometry: clip_geom,
+        text_fills,
+        text_settled,
+        focus,
+        modal: view.modal_signature(),
+        caret_sel,
+        urgent_props,
+        animating: view.animating(),
+        viewport: (vp.0.to_bits(), vp.1.to_bits(), view.scale().to_bits()),
+        name: view.window_title().map_or(0, hash_str),
+        tooltip: view.help_tooltip().map_or(0, |(t, r)| {
+            mix(
+                hash_str(t),
+                r[0].to_bits() as u64 ^ (r[1].to_bits() as u64) << 32,
+            )
+        }),
+        announced: view.announcement().said(),
+        spell_rev: crate::spell::revision(),
+        spell_pause: view.spell_pause_sig(),
+    }
+}
+
+#[inline]
+fn is_stamp_watched(n: &Node) -> bool {
+    !n.is_secure()
+        && (n.input.is_some()
+            || matches!(n.text_layout(), Some(crate::text::TextLayout::Paragraphs(_)))
+            || n.text_spec().is_some_and(|t| t.positioned().is_some()))
+}
+
+#[inline]
+fn fold_stamp_node(
+    nodes: &[Node],
+    drawn: &[[f32; 4]],
+    drawn_scale: &[f32],
+    idx: usize,
+    text_fills: &mut u64,
+    text_settled: &mut u64,
+) {
+    let n = &nodes[idx];
+    if n.is_secure() {
+        return;
+    }
+    if let Some(tl) = &n.text_layout() {
+        if n.input.is_some() {
+            *text_fills = mix(*text_fills, tl.address() as u64);
+        }
+        if let crate::text::TextLayout::Paragraphs(p) = tl {
+            *text_settled = mix(mix(*text_settled, n.id.0), u64::from(p.waiting()));
+        }
+    } else if n.text_spec().is_some_and(|t| t.positioned().is_some()) {
+        let d = drawn[idx];
+        let z = drawn_scale.get(idx).copied().unwrap_or(1.0);
+        *text_settled = mix(
+            mix(*text_settled, n.id.0),
+            mix(
+                u64::from(z.to_bits()),
+                u64::from(d[2].to_bits()) ^ (u64::from(d[3].to_bits()) << 32),
+            ),
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "stamp_tests.rs"]
+mod tests;

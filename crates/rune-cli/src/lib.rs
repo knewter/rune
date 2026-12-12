@@ -1,9 +1,13 @@
 //! Cross-platform CLI for creating, checking, and running Rune apps with guarded hot reload.
 //!
 //! Workspace lints enforce `deny(unsafe_code)` across the crate; only the leaf process-group
-//! signal helpers in `dev::proc` opt in locally.
+//! signal helpers in `dev::proc` and the Linux `dlopen` probe in `doctor` opt in locally.
 
+pub mod android;
 pub mod args;
+pub mod capture;
+#[cfg(test)]
+mod capture_tests;
 pub mod config;
 pub mod dev;
 pub mod doctor;
@@ -11,8 +15,13 @@ pub mod dx;
 pub mod git_rev;
 pub mod glob;
 pub mod guard;
+pub mod inspect;
+pub mod inspect_mcp;
 pub mod new;
 pub mod pins;
+pub mod preview;
+pub mod replay;
+pub mod pins_sync;
 pub mod watch;
 
 use std::fmt;
@@ -40,6 +49,12 @@ pub fn default_patches() -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .collect()
+}
+
+/// The cargo binary to run: `$CARGO` when set (as under `cargo run` and `cargo test`), else
+/// `cargo` from `PATH`.
+pub fn cargo_program() -> std::ffi::OsString {
+    std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo"))
 }
 
 /// Structured CLI error carrying a user-facing message and process exit code.
@@ -105,6 +120,12 @@ pub fn run(argv: &[String]) -> Result<(), CliError> {
         args::Command::New(opts) => new::run(&opts),
         args::Command::Dev(opts) => dev::run(&opts),
         args::Command::Check(opts) => pins::run_check(&opts),
+        args::Command::PinsSync(opts) => pins_sync::run(&opts),
         args::Command::Doctor(opts) => doctor::run(&opts),
+        args::Command::Preview(opts) => preview::run(&opts),
+        args::Command::Capture(cmd) => capture::run(&cmd),
+        args::Command::Replay(opts) => replay::run(&opts),
+        args::Command::Inspect(cmd) => inspect::run(&cmd),
+        args::Command::Android(cmd) => android::run(&cmd),
     }
 }

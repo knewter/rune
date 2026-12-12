@@ -15,6 +15,7 @@ fn pad(p: &Pad, _: &mut Cx<Pad>) -> crate::El {
     crate::el().w_full().h_full().child(crate::el().key("puck").absolute(p.x, 10.0).size(p.size, p.size).fill(fill))
 }
 
+#[allow(clippy::type_complexity)]
 static SCENES: &[(&str, fn(&mut Pad))] = &[("Motion/Slide", |p| p.size = 20.0)];
 
 fn app() -> crate::App<Pad> {
@@ -119,5 +120,50 @@ fn whole_window_snaps_the_list_and_side_column_and_crops_to_their_keys() {
     assert!(bytes(&whole) == bytes(&again), "the same every run");
     assert_eq!(png_size(&group.join("snap.png")), (368, 48), "a group header: the list's 184 pt by 24 pt, at 2x");
     assert_eq!(png_size(&side.join("snap.png")), (528, 480), "the side column's 264 pt");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn stage_flag_writes_exact_stage_png_for_snap_and_stage_only() {
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = headless_run::test_turn();
+    let dir = std::env::temp_dir().join(format!("rune-playground-stage-size-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fill_app = |widths: Option<(f32, f32)>| {
+        let mut pg = crate::Playground::<Pad>::new()
+            .enabled(true)
+            .stage("Slide", crate::Stage::Fill);
+        if let Some((sb, sd)) = widths {
+            pg = pg.widths(move || (sb, sd), |_, _| {});
+        }
+        let mut spec = AppSpec::new("pad", (960.0, 240.0), Pad::default, pad);
+        spec.scenes = SCENES;
+        crate::App::new(spec).playground(pg)
+    };
+
+    let default_snap = dir.join("default.png");
+    headless(fill_app(None), Args::parse_from(
+        ["--playground", "Motion/Slide", "--stage", "840x900", "--scale", "2", "--snap", default_snap.to_str().unwrap()].map(String::from).into(),
+    ));
+    assert_eq!(png_size(&default_snap), (1680, 1800), "default columns: exact 840x900 pt stage at 2x");
+
+    let custom_snap = dir.join("custom.png");
+    headless(fill_app(Some((240.0, 310.0))), Args::parse_from(
+        ["--playground", "Motion/Slide", "--stage", "840x900", "--scale", "2", "--snap", custom_snap.to_str().unwrap()].map(String::from).into(),
+    ));
+    assert_eq!(png_size(&custom_snap), (1680, 1800), "custom columns: stage PNG dimensions stay 1680x1800");
+
+    let whole_snap = dir.join("whole.png");
+    headless(fill_app(Some((240.0, 310.0))), Args::parse_from(
+        ["--playground", "Motion/Slide", "--stage", "840x900", "--scale", "2", "--whole-window", "--snap", whole_snap.to_str().unwrap()].map(String::from).into(),
+    ));
+    assert_eq!(png_size(&whole_snap), (2784, 1800), "--whole-window captures (240 + 310 + 2 + 840)x900 pt at 2x");
+
+    let frames_dir = dir.join("frames");
+    headless(fill_app(None), Args::parse_from(
+        ["--playground", "Motion/Slide", "--stage", "840x900", "--scale", "2", "--stage-only", "--frames", "1", "--out", frames_dir.to_str().unwrap()].map(String::from).into(),
+    ));
+    assert_eq!(png_size(&frames_dir.join("frame_0000.png")), (1680, 1800), "--stage-only frame matches 840x900 pt at 2x");
+
     std::fs::remove_dir_all(dir).unwrap();
 }

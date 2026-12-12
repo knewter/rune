@@ -13,12 +13,14 @@
 //! feature records nothing.
 
 #![allow(unsafe_code)]
+// The sampler is wired to the allocator on Windows only; elsewhere only its tests drive it.
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use std::cell::{Cell, UnsafeCell};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 /// One sample per this many bytes asked for.
 pub const INTERVAL: usize = 32 << 10;
-
-#[cfg(not(windows))]
-pub fn contribute(_name: &'static str, _report: impl Fn() -> String + Send + 'static) {}
 
 #[cfg(not(windows))]
 pub(super) fn allocated(_ptr: *mut u8, _size: usize) {}
@@ -26,20 +28,12 @@ pub(super) fn allocated(_ptr: *mut u8, _size: usize) {}
 #[cfg(not(windows))]
 pub(super) fn freed(_ptr: *mut u8) {}
 
-#[cfg(windows)]
-pub use win::contribute;
-#[cfg(windows)]
-pub(super) use win::{allocated, freed};
-
-#[cfg(windows)]
-mod win {
-use super::INTERVAL;
-use std::cell::{Cell, UnsafeCell};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 const FRAMES: usize = 28;
 const SITES: usize = 1 << 13;
 const LIVE: usize = 1 << 16;
 const FILTER_BITS: usize = 1 << 22;
+/// Fibonacci hashing's multiplier at this pointer width.
+const GOLDEN: usize = if usize::BITS == 64 { 0x9E37_79B9_7F4A_7C15_u64 as usize } else { 0x9E37_79B9 };
 
 #[derive(Clone, Copy)]
 struct Site {
@@ -59,64 +53,121 @@ struct Live {
     weight: usize,
 }
 
-struct Tables {
-    sites: *mut Site,
-    live: *mut Live,
-    used_sites: usize,
+struct Tables { sites: *mut Site, live: *mut Live }
+
+#[repr(align(64))]
+struct AlignedFilter([AtomicU64; FILTER_BITS / 64]);
+
+/// The calls sampling makes into the system. `zeroed` and `release` run under the sampler's lock
+/// and must not allocate; `capture` and `start_dumper` run after it, with the thread marked
+/// [`Inside`], so whatever they allocate passes through unsampled.
+trait Host {
+    fn capture(&self, frames: &mut [usize; FRAMES]) -> usize;
+    /// A fresh zeroed read-write region of `size` bytes, or null.
+    fn zeroed(&self, size: usize) -> *mut u8;
+    /// Gives back a region `zeroed` made.
+    fn release(&self, region: *mut u8, size: usize);
+    fn start_dumper(&self);
 }
 
-struct SyncTables(UnsafeCell<Tables>);
+/// The sampled blocks and their sites behind a spinlock (`GlobalAlloc` cannot use
+/// `std::sync::Mutex`, which may allocate or re-enter the allocator).
+struct Sampler {
+    lock: AtomicBool,
+    ready: AtomicBool,
+    tables: UnsafeCell<Tables>,
+    used_sites: AtomicUsize,
+    dropped: AtomicU64,
+    /// A bit per address hash: set while some sampled block may hash there, so most frees skip the lock.
+    /// Padded to its own 64-byte cacheline so `lock` and `tables` writes do not bounce lock-free `freed()` loads.
+    filter: AlignedFilter,
+}
 
-// SAFETY: every access to the inner `Tables` is synchronized under `LOCK` (`GlobalAlloc` cannot
-// use `std::sync::Mutex`, which may allocate or re-enter the allocator).
-unsafe impl Sync for SyncTables {}
+/// Releases `Sampler::lock` on drop so even an unwinding call cannot leave the allocator spinlock wedged.
+struct SamplerGuard<'a>(&'a Sampler);
 
-static LOCK: AtomicBool = AtomicBool::new(false);
-static READY: AtomicUsize = AtomicUsize::new(0);
-static TABLES: SyncTables = SyncTables(UnsafeCell::new(Tables {
-    sites: std::ptr::null_mut(),
-    live: std::ptr::null_mut(),
-    used_sites: 0,
-}));
-/// A bit per address hash: set while some sampled block may hash there, so most frees skip the lock.
-static FILTER: [AtomicU64; FILTER_BITS / 64] = [const { AtomicU64::new(0) }; FILTER_BITS / 64];
-static DROPPED: AtomicU64 = AtomicU64::new(0);
+impl Drop for SamplerGuard<'_> {
+    #[inline]
+    fn drop(&mut self) { self.0.lock.store(false, Release); }
+}
+
+// SAFETY: every access to `tables` is synchronized under `lock`.
+unsafe impl Sync for Sampler {}
+
+#[cfg(windows)]
+static SAMPLER: Sampler = Sampler::new();
+
 /// Other reports written beside the sites (a GPU allocator's, from the framework that owns it).
+///
+/// Kept where a dump can read it (Windows) and in tests, which drive the runner on every platform;
+/// elsewhere `contribute` keeps nothing, so a report that captures a `wgpu::Device` is not held for
+/// the life of a process that never writes a dump. `Send` alone, never `Sync`: a section is only
+/// ever run by the dumper's one thread, and a report may hold a value that isn't shared.
+#[cfg(any(windows, test))]
 type Section = (&'static str, Box<dyn Fn() -> String + Send>);
+#[cfg(any(windows, test))]
 static SECTIONS: std::sync::Mutex<Vec<Section>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(any(windows, test))]
+fn lock_sections() -> std::sync::MutexGuard<'static, Vec<Section>> {
+    SECTIONS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Puts `report` in the table: what `contribute` does where a dump reads it, and how tests add one
+/// where nothing dumps.
+#[cfg(any(windows, test))]
+fn push_section(name: &'static str, report: impl Fn() -> String + Send + 'static) {
+    lock_sections().push((name, Box::new(report)));
+}
 
 /// Adds `report`'s text to every dump, under `section <name>`: memory this allocator never sees
 /// (GPU heaps), named by whoever made it.
+#[cfg(windows)]
 pub fn contribute(name: &'static str, report: impl Fn() -> String + Send + 'static) {
-    SECTIONS.lock().unwrap_or_else(|e| e.into_inner()).push((name, Box::new(report)));
+    push_section(name, report);
 }
+
+/// Adds `report`'s text to every dump, under `section <name>`: memory this allocator never sees
+/// (GPU heaps), named by whoever made it. Dumps are Windows-only, so this keeps nothing.
+#[cfg(not(windows))]
+pub fn contribute(_name: &'static str, _report: impl Fn() -> String + Send + 'static) {}
 
 thread_local! {
     static UNTIL: Cell<isize> = const { Cell::new(INTERVAL as isize) };
     static INSIDE: Cell<bool> = const { Cell::new(false) };
 }
 
-fn lock() {
-    while LOCK.compare_exchange_weak(false, true, Acquire, Relaxed).is_err() {
-        std::hint::spin_loop();
+/// This thread marked as inside the sampler until dropped, unwinding included: what it allocates
+/// or frees meanwhile (a stack capture, the dumper's start, a dump) is neither sampled nor waits on
+/// a lock the thread may already hold.
+struct Inside(());
+
+impl Inside {
+    /// `None` when this thread is already inside (the outer mark stays) or its locals are gone.
+    fn enter() -> Option<Self> {
+        // Not `then_some`: a guard made eagerly and dropped would clear the outer mark.
+        let entered = INSIDE.try_with(|i| !i.replace(true)).unwrap_or(false);
+        if entered { Some(Inside(())) } else { None }
     }
 }
 
-fn unlock() {
-    LOCK.store(false, Release);
+impl Drop for Inside {
+    fn drop(&mut self) {
+        INSIDE.try_with(|i| i.set(false)).ok();
+    }
 }
 
-fn filter_bit(ptr: usize) -> (usize, u64) {
-    let h = (ptr >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - 22);
-    (h / 64, 1 << (h % 64))
+fn inside() -> bool {
+    INSIDE.try_with(Cell::get).unwrap_or(true)
 }
 
-/// The block at `ptr` of `size` bytes was just made.
-pub fn allocated(ptr: *mut u8, size: usize) {
-    let weight = if size >= INTERVAL {
-        size
-    } else {
-        let Ok(due) = UNTIL.try_with(|u| {
+/// The weight to sample a request of `size` bytes with, when this thread is due a sample.
+fn due(size: usize) -> Option<usize> {
+    if size >= INTERVAL {
+        return Some(size);
+    }
+    let due = UNTIL
+        .try_with(|u| {
             let left = u.get() - size as isize;
             if left > 0 {
                 u.set(left);
@@ -125,298 +176,410 @@ pub fn allocated(ptr: *mut u8, size: usize) {
                 u.set(left + INTERVAL as isize);
                 true
             }
-        }) else {
-            return;
-        };
-        if !due {
-            return;
-        }
-        INTERVAL
-    };
-    if INSIDE.try_with(Cell::get).unwrap_or(true) {
-        return;
-    }
-    let mut frames = [0usize; FRAMES];
-    let depth = capture(&mut frames);
-    lock();
-    // SAFETY: the tables are only touched under LOCK.
-    unsafe { record(ptr as usize, weight, &frames[..depth]) };
-    unlock();
+        })
+        .ok()?;
+    due.then_some(INTERVAL)
+}
+
+fn filter_bit(ptr: usize) -> (usize, u64) {
+    let h = (ptr >> 4).wrapping_mul(GOLDEN) >> (usize::BITS - FILTER_BITS.trailing_zeros());
+    (h / 64, 1 << (h % 64))
+}
+
+fn live_slot(ptr: usize) -> usize {
+    (ptr >> 4).wrapping_mul(GOLDEN) & (LIVE - 1)
+}
+
+fn site_hash(frames: &[usize]) -> u64 {
+    frames.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &f| (h ^ f as u64).wrapping_mul(0x100_0000_01b3)) | 1
+}
+
+/// The block at `ptr` of `size` bytes was just made.
+#[cfg(windows)]
+pub(super) fn allocated(ptr: *mut u8, size: usize) {
+    SAMPLER.allocated(&os::Win, ptr as usize, size);
 }
 
 /// The block at `ptr` is going.
-pub fn freed(ptr: *mut u8) {
-    let (word, bit) = filter_bit(ptr as usize);
-    if FILTER[word].load(Relaxed) & bit == 0 || INSIDE.try_with(Cell::get).unwrap_or(true) {
-        return;
-    }
-    lock();
-    // SAFETY: under LOCK.
-    unsafe { forget(ptr as usize) };
-    unlock();
+#[cfg(windows)]
+pub(super) fn freed(ptr: *mut u8) {
+    SAMPLER.freed(ptr as usize);
 }
 
-unsafe fn record(ptr: usize, weight: usize, frames: &[usize]) {
-    // SAFETY: the caller holds LOCK; `TABLES` is only reached through this module.
-    let t = unsafe { &mut *TABLES.0.get() };
-    if t.sites.is_null() {
-        let (sites, live) = (os::zeroed(SITES * size_of::<Site>()), os::zeroed(LIVE * size_of::<Live>()));
-        if sites.is_null() || live.is_null() {
+impl Sampler {
+    const fn new() -> Self {
+        Sampler {
+            lock: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
+            tables: UnsafeCell::new(Tables { sites: std::ptr::null_mut(), live: std::ptr::null_mut() }),
+            used_sites: AtomicUsize::new(0),
+            dropped: AtomicU64::new(0),
+            filter: AlignedFilter([const { AtomicU64::new(0) }; FILTER_BITS / 64]),
+        }
+    }
+
+    #[inline]
+    fn lock(&self) -> SamplerGuard<'_> {
+        while self.lock.compare_exchange_weak(false, true, Acquire, Relaxed).is_err() {
+            while self.lock.load(Relaxed) { std::hint::spin_loop(); }
+        }
+        SamplerGuard(self)
+    }
+
+    fn allocated(&self, host: &impl Host, ptr: usize, size: usize) {
+        let Some(weight) = due(size) else { return };
+        let Some(_inside) = Inside::enter() else { return };
+        let mut frames = [0usize; FRAMES];
+        let depth = host.capture(&mut frames).min(FRAMES);
+        let made = {
+            let _guard = self.lock();
+            // SAFETY: `_guard` holds the lock.
+            unsafe { self.record(host, ptr, weight, &frames[..depth]) }
+        };
+        // After unlocking: a thread's start allocates, and the lock isn't reentrant.
+        if made {
+            host.start_dumper();
+        }
+    }
+
+    fn freed(&self, ptr: usize) {
+        let (word, bit) = filter_bit(ptr);
+        if self.filter.0[word].load(Relaxed) & bit == 0 || inside() {
             return;
         }
-        (t.sites, t.live) = (sites.cast(), live.cast());
-        READY.store(1, Release);
-        os::start_dumper();
+        let _guard = self.lock();
+        // SAFETY: `_guard` holds the lock.
+        unsafe { self.forget(ptr) };
     }
-    let hash = frames.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &f| (h ^ f as u64).wrapping_mul(0x100_0000_01b3)) | 1;
-    let mut i = hash as usize & (SITES - 1);
-    let site = loop {
-        // SAFETY: `i < SITES`, inside the table made above.
-        let s = unsafe { &mut *t.sites.add(i) };
-        if s.hash == hash {
-            break i;
+
+    /// Remembers a sample, making the tables on the first. True when this call made them, so the
+    /// caller starts the dumper once it has unlocked.
+    ///
+    /// # Safety
+    /// The caller holds the lock.
+    unsafe fn record(&self, host: &impl Host, ptr: usize, weight: usize, frames: &[usize]) -> bool {
+        // SAFETY: the caller holds the lock; `tables` is only reached under it.
+        let t = unsafe { &mut *self.tables.get() };
+        let made = t.sites.is_null();
+        if made {
+            let sites_size = SITES * size_of::<Site>();
+            let sites = host.zeroed(sites_size);
+            if sites.is_null() {
+                return false;
+            }
+            let live = host.zeroed(LIVE * size_of::<Live>());
+            if live.is_null() {
+                host.release(sites, sites_size);
+                return false;
+            }
+            (t.sites, t.live) = (sites.cast(), live.cast());
+            self.ready.store(true, Release);
         }
-        if s.hash == 0 {
-            if t.used_sites * 4 > SITES * 3 {
-                DROPPED.fetch_add(1, Relaxed);
+        self.insert(t, ptr, weight, frames);
+        made
+    }
+
+    fn insert(&self, t: &mut Tables, ptr: usize, weight: usize, frames: &[usize]) {
+        let hash = site_hash(frames);
+        let mut i = hash as usize & (SITES - 1);
+        let site = loop {
+            // SAFETY: `i < SITES`, inside the table `record` made.
+            let s = unsafe { &mut *t.sites.add(i) };
+            if s.hash == hash {
+                break i;
+            }
+            if s.hash == 0 {
+                let used = self.used_sites.load(Relaxed);
+                if used * 4 > SITES * 3 {
+                    self.dropped.fetch_add(1, Relaxed);
+                    return;
+                }
+                self.used_sites.store(used + 1, Relaxed);
+                s.hash = hash;
+                s.depth = frames.len() as u8;
+                s.frames[..frames.len()].copy_from_slice(frames);
+                break i;
+            }
+            i = (i + 1) & (SITES - 1);
+        };
+        let mut j = live_slot(ptr);
+        for _ in 0..LIVE {
+            // SAFETY: `j < LIVE`.
+            let l = unsafe { &mut *t.live.add(j) };
+            if l.ptr <= 1 {
+                *l = Live { ptr, site: site as u32, weight };
+                // SAFETY: `site < SITES`.
+                let s = unsafe { &mut *t.sites.add(site) };
+                s.live_bytes += weight as i64;
+                s.live_blocks += 1;
+                s.sampled_bytes += weight as u64;
+                let (word, bit) = filter_bit(ptr);
+                self.filter.0[word].fetch_or(bit, Relaxed);
                 return;
             }
-            t.used_sites += 1;
-            s.hash = hash;
-            s.depth = frames.len() as u8;
-            s.frames[..frames.len()].copy_from_slice(frames);
-            break i;
+            j = (j + 1) & (LIVE - 1);
         }
-        i = (i + 1) & (SITES - 1);
-    };
-    let mut j = (ptr >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) & (LIVE - 1);
-    for _ in 0..LIVE {
-        // SAFETY: `j < LIVE`.
-        let l = unsafe { &mut *t.live.add(j) };
-        if l.ptr <= 1 {
-            *l = Live { ptr, site: site as u32, weight };
-            // SAFETY: `site < SITES`.
-            let s = unsafe { &mut *t.sites.add(site) };
-            s.live_bytes += weight as i64;
-            s.live_blocks += 1;
-            s.sampled_bytes += weight as u64;
-            let (word, bit) = filter_bit(ptr);
-            FILTER[word].fetch_or(bit, Relaxed);
-            return;
-        }
-        j = (j + 1) & (LIVE - 1);
+        self.dropped.fetch_add(1, Relaxed);
     }
-    DROPPED.fetch_add(1, Relaxed);
-}
 
-unsafe fn forget(ptr: usize) {
-    // SAFETY: the caller holds LOCK.
-    let t = unsafe { &mut *TABLES.0.get() };
-    if t.live.is_null() {
-        return;
-    }
-    let mut j = (ptr >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) & (LIVE - 1);
-    for _ in 0..LIVE {
-        // SAFETY: `j < LIVE`.
-        let l = unsafe { &mut *t.live.add(j) };
-        if l.ptr == 0 {
+    /// # Safety
+    /// The caller holds the lock.
+    unsafe fn forget(&self, ptr: usize) {
+        // SAFETY: the caller holds the lock.
+        let t = unsafe { &mut *self.tables.get() };
+        if t.live.is_null() {
             return;
         }
-        if l.ptr == ptr {
-            // SAFETY: a recorded site index.
-            let s = unsafe { &mut *t.sites.add(l.site as usize) };
-            s.live_bytes -= l.weight as i64;
-            s.live_blocks -= 1;
-            l.ptr = 1;
-            return;
+        let mut j = live_slot(ptr);
+        for _ in 0..LIVE {
+            // SAFETY: `j < LIVE`.
+            let l = unsafe { &mut *t.live.add(j) };
+            if l.ptr == 0 {
+                return;
+            }
+            if l.ptr == ptr {
+                // SAFETY: a recorded site index.
+                let s = unsafe { &mut *t.sites.add(l.site as usize) };
+                s.live_bytes -= l.weight as i64;
+                s.live_blocks -= 1;
+                l.ptr = 1;
+                return;
+            }
+            j = (j + 1) & (LIVE - 1);
         }
-        j = (j + 1) & (LIVE - 1);
     }
 }
 
-/// The live sites as text: a `module <base> <size> <path>` line per loaded module, then a
-/// `site <live bytes> <live samples> <sampled bytes ever> <frame>...` line per site with live bytes.
-fn report() -> String {
+/// Snapshots every site with non-zero `live_bytes`, pre-reserving heap capacity outside
+/// `sampler.lock()` so the global allocator is never invoked while the spinlock is held.
+#[cfg(any(windows, test))]
+fn collect_live_sites(sampler: &Sampler) -> Vec<Site> {
+    if !sampler.ready.load(Acquire) { return Vec::new(); }
+    let mut cap = sampler.used_sites.load(Relaxed).saturating_add(64).min(SITES);
+    let mut lines = Vec::with_capacity(cap);
+    loop {
+        let needed = {
+            let _guard = sampler.lock();
+            // SAFETY: `_guard` holds `sampler.lock`, and `ready` guarantees `sites` points to `SITES` initialized slots when non-null.
+            let sites = unsafe {
+                let ptr = (*sampler.tables.get()).sites;
+                if ptr.is_null() { &[] } else { std::slice::from_raw_parts(ptr, SITES) }
+            };
+            let mut total = 0usize;
+            for &s in sites {
+                if s.hash != 0 && s.live_bytes != 0 {
+                    total += 1;
+                    if lines.len() < lines.capacity() { lines.push(s); }
+                }
+            }
+            total
+        };
+        if needed <= lines.len() || cap >= SITES { return lines; }
+        cap = needed.saturating_add(64).min(SITES);
+        lines.clear();
+        lines.reserve_exact(cap);
+    }
+}
+
+/// Writes every contributed section into `out`, under `section <name>`.
+///
+/// Taken out of the table first, so a section that calls `contribute` (or panics) never meets a
+/// lock this thread holds, and each one runs under `catch_unwind`: neither a section's panic nor a
+/// section that contributes another may unwind through the dumper's `extern "system"` thread.
+/// One pass, whatever the sections add: anything contributed while they ran is put back after them
+/// and runs on the next dump, so a section that contributes every time can't keep a dump going.
+#[cfg(any(windows, test))]
+fn run_sections(out: &mut String) {
     use std::fmt::Write;
-    let mut out = String::new();
-    writeln!(out, "interval {INTERVAL}").ok();
-    writeln!(out, "dropped {}", DROPPED.load(Relaxed)).ok();
-    writeln!(out, "heap {} {}", super::super::LIVE.load(Relaxed), super::super::PEAK.load(Relaxed)).ok();
-    for (base, size, path) in os::modules() {
-        writeln!(out, "module {base:x} {size:x} {path}").ok();
-    }
-    if READY.load(Acquire) == 0 {
-        return out;
-    }
-    lock();
-    // SAFETY: under LOCK; READY says the tables exist.
-    let t = unsafe { &*TABLES.0.get() };
-    let mut lines = Vec::new();
-    for i in 0..SITES {
-        // SAFETY: `i < SITES`.
-        let s = unsafe { *t.sites.add(i) };
-        if s.hash != 0 && s.live_bytes != 0 {
-            lines.push(s);
-        }
-    }
-    unlock();
-    for s in lines {
-        write!(out, "site {} {} {}", s.live_bytes, s.live_blocks, s.sampled_bytes).ok();
-        for f in &s.frames[..s.depth as usize] {
-            write!(out, " {f:x}").ok();
-        }
-        out.push('\n');
-    }
-    out.push_str("section nt-heaps\n");
-    for (heap, regions, busy, blocks, big) in os::nt_heaps() {
-        writeln!(out, "ntheap {heap:x} busy {busy} blocks {blocks}").ok();
-        for (base, committed, uncommitted) in regions {
-            writeln!(out, "region {base:x} {committed} {uncommitted}").ok();
-        }
-        for (at, size) in big {
-            writeln!(out, "big {at:x} {size}").ok();
-        }
-    }
-    for (name, section) in SECTIONS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    let taken = Taken(std::mem::take(&mut *lock_sections()));
+    for (name, section) in &taken.0 {
         writeln!(out, "section {name}").ok();
-        out.push_str(&section());
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(section)) {
+            Ok(text) => out.push_str(&text),
+            Err(_) => out.push_str("(panicked)\n"),
+        }
     }
-    out
+}
+
+/// The sections taken out of the table while a dump runs them, put back after anything contributed
+/// meanwhile when it ends, unwinding included.
+#[cfg(any(windows, test))]
+struct Taken(Vec<Section>);
+
+#[cfg(any(windows, test))]
+impl Drop for Taken {
+    fn drop(&mut self) {
+        let mut queue = lock_sections();
+        let added = std::mem::take(&mut *queue);
+        self.0.extend(added);
+        *queue = std::mem::take(&mut self.0);
+    }
+}
+
+/// Win32 `PROCESS_HEAP_ENTRY::wFlags` constants, big-block cutoff, and fixed walk buffer limits.
+#[cfg(any(windows, test))]
+const PROCESS_HEAP_REGION: u16 = 0x0001;
+#[cfg(any(windows, test))]
+const PROCESS_HEAP_ENTRY_BUSY: u16 = 0x0004;
+#[cfg(any(windows, test))]
+const NT_HEAP_BIG_BLOCK: usize = 256 << 10;
+#[cfg(any(windows, test))]
+const NT_HEAP_STACK_REGIONS: usize = 512;
+#[cfg(any(windows, test))]
+const NT_HEAP_STACK_BIG: usize = 1024;
+#[cfg(any(windows, test))]
+const NT_HEAP_MAX_REGIONS: usize = 16_384;
+#[cfg(any(windows, test))]
+const NT_HEAP_MAX_BIG: usize = 32_768;
+#[cfg(any(windows, test))]
+const NT_HEAP_RETRY_SLACK: usize = 64;
+
+#[cfg(any(windows, test))]
+type HeapRegion = (usize, u32, u32);
+#[cfg(any(windows, test))]
+type HeapBigBlock = (usize, usize);
+
+/// Fields copied out of one Win32 `PROCESS_HEAP_ENTRY` record.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeapWalkEntry { data: usize, size: usize, flags: u16, committed: u32, uncommitted: u32 }
+
+/// One NT heap's collected summary, materialized into `Vec`s strictly after `HeapUnlock`.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+struct NtHeap {
+    handle: usize,
+    regions: Vec<HeapRegion>,
+    busy: u64,
+    blocks: u64,
+    big: Vec<HeapBigBlock>,
+    #[cfg(test)]
+    regions_dropped: usize,
+    #[cfg(test)]
+    big_dropped: usize,
+}
+
+#[cfg(any(windows, test))]
+impl NtHeap {
+    fn from_pass(handle: usize, regions: Vec<HeapRegion>, big: Vec<HeapBigBlock>, s: HeapWalkStats) -> Self {
+        Self {
+            handle,
+            regions,
+            busy: s.busy,
+            blocks: s.blocks,
+            big,
+            #[cfg(test)]
+            regions_dropped: s.regions_dropped,
+            #[cfg(test)]
+            big_dropped: s.big_dropped,
+        }
+    }
+}
+
+/// Counts produced by one locked `HeapWalk` pass into caller-owned fixed slices.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HeapWalkStats { regions_len: usize, regions_dropped: usize, big_len: usize, big_dropped: usize, busy: u64, blocks: u64 }
+
+/// Releases a locked NT heap on drop so even an unwinding walk never leaves a process heap locked.
+#[cfg(any(windows, test))]
+struct HeapLockGuard<H: Copy, U: FnMut(H)> { handle: H, unlock: U }
+
+#[cfg(any(windows, test))]
+impl<H: Copy, U: FnMut(H)> HeapLockGuard<H, U> {
+    fn acquire(handle: H, lock: impl FnOnce(H) -> bool, unlock: U) -> Option<Self> {
+        // Not `then_some`: constructing eagerly would drop and call `unlock` when `lock` fails.
+        if lock(handle) { Some(Self { handle, unlock }) } else { None }
+    }
+}
+
+#[cfg(any(windows, test))]
+impl<H: Copy, U: FnMut(H)> Drop for HeapLockGuard<H, U> {
+    fn drop(&mut self) { (self.unlock)(self.handle); }
+}
+
+/// Aggregates `HeapWalk` entries into fixed slices and scalar counters without heap allocation.
+#[cfg(any(windows, test))]
+struct HeapWalkAcc<'a> { regions: &'a mut [HeapRegion], big: &'a mut [HeapBigBlock], stats: HeapWalkStats }
+
+#[cfg(any(windows, test))]
+impl<'a> HeapWalkAcc<'a> {
+    fn new(regions: &'a mut [HeapRegion], big: &'a mut [HeapBigBlock]) -> Self {
+        Self { regions, big, stats: HeapWalkStats::default() }
+    }
+
+    fn record(&mut self, entry: HeapWalkEntry) {
+        if entry.flags & PROCESS_HEAP_REGION != 0 {
+            if let Some(slot) = self.regions.get_mut(self.stats.regions_len) {
+                *slot = (entry.data, entry.committed, entry.uncommitted);
+                self.stats.regions_len += 1;
+            } else {
+                self.stats.regions_dropped = self.stats.regions_dropped.saturating_add(1);
+            }
+        } else if entry.flags & PROCESS_HEAP_ENTRY_BUSY != 0 {
+            self.stats.busy = self.stats.busy.saturating_add(entry.size as u64);
+            self.stats.blocks = self.stats.blocks.saturating_add(1);
+            if entry.size >= NT_HEAP_BIG_BLOCK {
+                if let Some(slot) = self.big.get_mut(self.stats.big_len) {
+                    *slot = (entry.data, entry.size);
+                    self.stats.big_len += 1;
+                } else {
+                    self.stats.big_dropped = self.stats.big_dropped.saturating_add(1);
+                }
+            }
+        }
+    }
+}
+
+/// Locks `handle` via [`HeapLockGuard`] and drains `next_entry` into fixed slices without
+/// allocating. Returns `None` if `lock` returns `false`, without invoking `unlock` or `next_entry`.
+#[cfg(any(windows, test))]
+fn walk_locked_heap<H: Copy>(handle: H, regions: &mut [HeapRegion], big: &mut [HeapBigBlock], lock: impl FnOnce(H) -> bool, unlock: impl FnMut(H), mut next_entry: impl FnMut(H) -> Option<HeapWalkEntry>) -> Option<HeapWalkStats> {
+    let _guard = HeapLockGuard::acquire(handle, lock, unlock)?;
+    let mut acc = HeapWalkAcc::new(regions, big);
+    while let Some(entry) = next_entry(handle) { acc.record(entry); }
+    Some(acc.stats)
+}
+
+#[cfg(any(windows, test))]
+fn try_zeroed_vec<T: Copy>(zero: T, len: usize) -> Option<Vec<T>> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).ok()?;
+    buf.resize(len, zero);
+    Some(buf)
+}
+
+/// Walks `handle` into fixed stack slices first; on saturation, allocates bounded scratch `Vec`s
+/// after unlock and runs one retry pass into their fixed slices before truncating after unlock.
+#[cfg(any(windows, test))]
+fn collect_nt_heap<H: Copy>(handle: H, handle_addr: usize, stack_regions: &mut [HeapRegion], stack_big: &mut [HeapBigBlock], mut walk: impl FnMut(H, &mut [HeapRegion], &mut [HeapBigBlock]) -> Option<HeapWalkStats>) -> Option<NtHeap> {
+    let first = walk(handle, stack_regions, stack_big)?;
+    let need_retry = (first.regions_dropped > 0 && stack_regions.len() < NT_HEAP_MAX_REGIONS)
+        || (first.big_dropped > 0 && stack_big.len() < NT_HEAP_MAX_BIG);
+    if need_retry {
+        let r_cap = first.regions_len.saturating_add(first.regions_dropped).saturating_add(NT_HEAP_RETRY_SLACK).min(NT_HEAP_MAX_REGIONS);
+        let b_cap = first.big_len.saturating_add(first.big_dropped).saturating_add(NT_HEAP_RETRY_SLACK).min(NT_HEAP_MAX_BIG);
+        if let (Some(mut regions), Some(mut big)) = (try_zeroed_vec((0usize, 0u32, 0u32), r_cap), try_zeroed_vec((0usize, 0usize), b_cap))
+            && let Some(second) = walk(handle, &mut regions, &mut big)
+        {
+            regions.truncate(second.regions_len);
+            big.truncate(second.big_len);
+            return Some(NtHeap::from_pass(handle_addr, regions, big, second));
+        }
+    }
+    Some(NtHeap::from_pass(handle_addr, stack_regions[..first.regions_len].to_vec(), stack_big[..first.big_len].to_vec(), first))
 }
 
 /// Runs `f` on this thread without sampling what it allocates or frees (the dump's own work).
+#[cfg(windows)]
 fn unsampled<T>(f: impl FnOnce() -> T) -> T {
-    INSIDE.try_with(|i| i.set(true)).ok();
-    let v = f();
-    INSIDE.try_with(|i| i.set(false)).ok();
-    v
-}
-
-fn capture(frames: &mut [usize; FRAMES]) -> usize {
-    os::capture(frames)
+    let _inside = Inside::enter();
+    f()
 }
 
 #[cfg(windows)]
-mod os {
-    use std::ffi::c_void;
+mod os;
 
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn RtlCaptureStackBackTrace(skip: u32, count: u32, frames: *mut *mut c_void, hash: *mut u32) -> u16;
-        fn VirtualAlloc(addr: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
-        fn CreateThread(attrs: *mut c_void, stack: usize, start: unsafe extern "system" fn(*mut c_void) -> u32, param: *mut c_void, flags: u32, id: *mut u32) -> *mut c_void;
-        fn CreateEventW(attrs: *mut c_void, manual: i32, initial: i32, name: *const u16) -> *mut c_void;
-        fn WaitForSingleObject(h: *mut c_void, ms: u32) -> u32;
-        fn GetCurrentProcess() -> *mut c_void;
-        fn GetCurrentProcessId() -> u32;
-        fn K32EnumProcessModules(p: *mut c_void, mods: *mut *mut c_void, cb: u32, needed: *mut u32) -> i32;
-        fn K32GetModuleInformation(p: *mut c_void, m: *mut c_void, info: *mut [usize; 3], cb: u32) -> i32;
-        fn K32GetModuleFileNameExW(p: *mut c_void, m: *mut c_void, name: *mut u16, n: u32) -> u32;
-        fn GetProcessHeaps(n: u32, heaps: *mut *mut c_void) -> u32;
-        fn HeapLock(h: *mut c_void) -> i32;
-        fn HeapUnlock(h: *mut c_void) -> i32;
-        fn HeapWalk(h: *mut c_void, entry: *mut [u8; 40]) -> i32;
-    }
-
-    /// A heap's regions, the bytes and blocks in use, and blocks of 256 KiB or more (which the
-    /// heap makes with VirtualAlloc of their own), per heap of the process (the C runtime's, the
-    /// GPU driver's and the system DLLs' heaps).
-    #[allow(clippy::type_complexity)]
-    pub(super) fn nt_heaps() -> Vec<(usize, Vec<(usize, u32, u32)>, u64, u64, Vec<(usize, usize)>)> {
-        let mut heaps = vec![std::ptr::null_mut(); 256];
-        // SAFETY: the buffer holds as many handles as passed.
-        let n = unsafe { GetProcessHeaps(heaps.len() as u32, heaps.as_mut_ptr()) } as usize;
-        heaps.truncate(n.min(256));
-        heaps
-            .into_iter()
-            .map(|h| {
-                let (mut regions, mut busy, mut blocks, mut big) = (Vec::new(), 0u64, 0u64, Vec::new());
-                let mut e = [0u8; 40];
-                // SAFETY: a heap of this process, locked while it's walked; `e` is a PROCESS_HEAP_ENTRY.
-                unsafe {
-                    HeapLock(h);
-                    while HeapWalk(h, &mut e) != 0 {
-                        let data = usize::from_le_bytes(e[0..8].try_into().unwrap_or_default());
-                        let size = u32::from_le_bytes(e[8..12].try_into().unwrap_or_default()) as usize;
-                        let flags = u16::from_le_bytes([e[14], e[15]]);
-                        if flags & 1 != 0 {
-                            regions.push((data, u32::from_le_bytes(e[16..20].try_into().unwrap_or_default()), u32::from_le_bytes(e[20..24].try_into().unwrap_or_default())));
-                        } else if flags & 4 != 0 {
-                            busy += size as u64;
-                            blocks += 1;
-                            if size >= 256 << 10 {
-                                big.push((data, size));
-                            }
-                        }
-                    }
-                    HeapUnlock(h);
-                }
-                (h as usize, regions, busy, blocks, big)
-            })
-            .collect()
-    }
-
-    pub(super) fn capture(frames: &mut [usize; super::FRAMES]) -> usize {
-        // From the caller of this frame; the symbolizer drops procwatch's and the allocator's own.
-        // SAFETY: `frames` has room for `FRAMES` pointers.
-        unsafe { RtlCaptureStackBackTrace(1, super::FRAMES as u32, frames.as_mut_ptr().cast(), std::ptr::null_mut()) as usize }
-    }
-
-    pub(super) fn zeroed(size: usize) -> *mut u8 {
-        // SAFETY: a fresh committed, zeroed read-write region, or null.
-        unsafe { VirtualAlloc(std::ptr::null_mut(), size, 0x3000, 0x04).cast() }
-    }
-
-    pub(super) fn modules() -> Vec<(usize, usize, String)> {
-        let mut mods = vec![std::ptr::null_mut(); 1024];
-        let mut needed = 0u32;
-        // SAFETY: the buffer's size in bytes is passed; the pseudo-handle needs no closing.
-        let ok = unsafe { K32EnumProcessModules(GetCurrentProcess(), mods.as_mut_ptr(), (mods.len() * 8) as u32, &mut needed) };
-        if ok == 0 {
-            return Vec::new();
-        }
-        mods.truncate((needed as usize / 8).min(mods.len()));
-        mods.into_iter()
-            .map(|m| {
-                let mut info = [0usize; 3];
-                let mut name = [0u16; 520];
-                // SAFETY: `m` is a module of this process; buffers sized as passed.
-                let n = unsafe {
-                    K32GetModuleInformation(GetCurrentProcess(), m, &mut info, 24);
-                    K32GetModuleFileNameExW(GetCurrentProcess(), m, name.as_mut_ptr(), name.len() as u32)
-                };
-                (info[0], info[1] as u32 as usize, String::from_utf16_lossy(&name[..n as usize]))
-            })
-            .collect()
-    }
-
-    pub(super) fn start_dumper() {
-        // A raw thread: `std::thread` would allocate here, inside the allocator.
-        // SAFETY: `dumper` takes no parameter and runs for the life of the process.
-        unsafe { CreateThread(std::ptr::null_mut(), 0, dumper, std::ptr::null_mut(), 0, std::ptr::null_mut()) };
-    }
-
-    unsafe extern "system" fn dumper(_: *mut c_void) -> u32 {
-        super::unsampled(|| {
-            #[allow(clippy::disallowed_methods)]
-            let Some(dir) = std::env::var_os("PROCWATCH_ALLOC_SITES") else { return };
-            // SAFETY: plain Win32 calls.
-            let pid = unsafe { GetCurrentProcessId() };
-            let name: Vec<u16> = format!("Local\\procwatch-alloc-sites-{pid}").encode_utf16().chain([0]).collect();
-            // SAFETY: an auto-reset event named for this process.
-            let event = unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, name.as_ptr()) };
-            if event.is_null() {
-                return;
-            }
-            for n in 0u64..=u64::MAX {
-                // SAFETY: a valid event handle, kept for the life of the process.
-                unsafe { WaitForSingleObject(event, u32::MAX) };
-                let path = std::path::Path::new(&dir).join(format!("alloc-sites-{pid}-{n}.txt"));
-                std::fs::write(path, super::report()).ok();
-            }
-        });
-        0
-    }
-}
-
-}
+#[cfg(test)]
+#[path = "sites_tests.rs"]
+mod tests;

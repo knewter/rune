@@ -38,7 +38,11 @@ fn assert_matches_parley(l: &Layout<Ink>, label: &str, text: &str) {
     for (i, &a) in bounds.iter().enumerate() {
         for &b in &bounds[i + 1..] {
             let ours = range_boxes(l, a, b, true);
-            let theirs = parley_boxes(l, a, b);
+            let mut theirs = parley_boxes(l, a, b);
+            // Parley's `quantize = true` rounds `block_max_coord = (top + lh).round()` while
+            // advancing `line_y` unrounded, overshooting the next line's top by 1 px when
+            // `lh * scale` has fractional part >= 0.5 (e.g. 15 * 1.25 * 2 = 37.5).
+            selection::clamp_adjacent_line_overlaps(l, &mut theirs);
             assert_eq!(
                 ours.len(),
                 theirs.len(),
@@ -53,6 +57,16 @@ fn assert_matches_parley(l: &Layout<Ink>, label: &str, text: &str) {
                         && (ob.y1 - tb.y1).abs() <= 0.5,
                     "rect mismatch for {label} {text:?} {a}..{b}: ours={ob:?} theirs={tb:?}"
                 );
+            }
+            for w in ours.windows(2) {
+                if w[1].1 > w[0].1 {
+                    assert!(
+                        w[0].0.y1 <= w[1].0.y0 + 1e-6,
+                        "vertical overlap for {label} {text:?} {a}..{b}: {:?} vs {:?}",
+                        w[0],
+                        w[1]
+                    );
+                }
             }
         }
     }
@@ -464,6 +478,7 @@ fn replaced_pill_hit_testing_splits_at_midpoint_and_carets_bracket_image() {
         start,
         end,
         icon: None,
+        icon_anim_rate: None, icon_playback: None,
         image: None,
         bg: None,
         fg: None,
@@ -485,15 +500,22 @@ fn replaced_pill_hit_testing_splits_at_midpoint_and_carets_bracket_image() {
         content: body,
         spans: &[],
         blocks: &[],
+        code_block: crate::CodeBlockLayout::DEFAULT,
         pills: &pills,
         span_boxes: &[],
         inline_boxes: &[],
+        line_widgets: &[],
+        no_wrap_ranges: &[], span_styles: &[], element_features: &[], mono_tab_columns: crate::DEFAULT_MONO_TAB_COLUMNS, line_height_mode: crate::LineHeightMode::Relative,
         text_indent: 0.0,
+        hanging_indent: crate::HangingIndent::None,
+        line_layouts: &[],
         style,
         shape_key: None,
         wrap_anywhere: false,
         pretty: false,
+        total_fit: false,
         redacted: false,
+        masked_display: false,
         by_line: false,
         by_paragraph: false,
         dir: TextDir::Auto,
@@ -541,6 +563,7 @@ fn inline_image_keeps_fractional_metrics_and_rise_and_covers_highlight_range_box
             start,
             end,
             icon: None,
+            icon_anim_rate: None, icon_playback: None,
             image: None,
             bg: None,
             fg: None,
@@ -627,6 +650,7 @@ fn inline_image_keeps_fractional_metrics_and_rise_and_covers_highlight_range_box
         start: 4,
         end: 13,
         icon: None,
+        icon_anim_rate: None, icon_playback: None,
         image: None,
         bg: None,
         fg: None,

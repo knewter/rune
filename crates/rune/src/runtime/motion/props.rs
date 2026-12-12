@@ -19,6 +19,10 @@ pub(in crate::runtime) const P_OUTLINE: Prop<Color> = Prop::custom(77, PropClass
 pub(in crate::runtime) const P_BORDER_BOTTOM: Prop<Color> = Prop::custom(78, PropClass::Color);
 /// `El::press_scale`'s presented factor, multiplied into the element's own scale.
 pub(in crate::runtime) const P_PRESS_SCALE: Prop<f32> = Prop::custom(79, PropClass::Scale);
+/// `El::hover_scale`'s presented factor, multiplied into the element's own scale.
+pub(in crate::runtime) const P_HOVER_SCALE: Prop<f32> = Prop::custom(105, PropClass::Scale);
+/// `El::group_scale`'s presented factor, multiplied into the element's own scale.
+pub(in crate::runtime) const P_GROUP_SCALE: Prop<f32> = Prop::custom(106, PropClass::Scale);
 /// `El::press_offset`'s presented horizontal and vertical shift in points.
 pub(in crate::runtime) const P_PRESS_OX: Prop<f32> = Prop::custom(96, PropClass::Spatial);
 pub(in crate::runtime) const P_PRESS_OY: Prop<f32> = Prop::custom(97, PropClass::Spatial);
@@ -57,6 +61,19 @@ pub(in crate::runtime) fn prop_name(id: u16) -> &'static str {
         95 => "trim",
         96 => "press-offset-x",
         97 => "press-offset-y",
+        98 => "group-lit",
+        99 => "icon-progress",
+        100 => "brightness",
+        101 => "w-frac",
+        102 => "h-frac",
+        105 => "hover-scale",
+        106 => "group-scale",
+        107 => "rotate-y",
+        108 => "motion-blur",
+        109 => "motion-blur-affine",
+        110 => "conic-angle",
+        111 => "dash-phase",
+        112 => "rotate-x",
         _ => "custom",
     }
 }
@@ -72,6 +89,30 @@ pub(in crate::runtime) const P_GROUP_REST: Prop<f32> = Prop::custom(94, PropClas
 pub(in crate::runtime) const P_GROUP_LIT: Prop<f32> = Prop::custom(98, PropClass::Opacity);
 /// `El::live_trim`'s presented span of a shape's strokes, start and end as 0…1 fractions.
 pub(in crate::runtime) const P_TRIM: Prop<rune_motion::Vec2> = Prop::custom(95, PropClass::Other);
+/// `El::live_icon_progress`'s presented normalized clip progress (0…1).
+pub(in crate::runtime) const P_ICON_PROGRESS: Prop<f32> = Prop::custom(99, PropClass::Other);
+/// `El::brightness`'s presented sRGB brightness multiplier (default `1.0`).
+pub(in crate::runtime) const P_BRIGHTNESS: Prop<f32> = Prop::custom(100, PropClass::Opacity);
+/// `El::live_w_frac`'s presented width fraction (clamped `>= 0.0`, default `1.0`).
+pub(in crate::runtime) const P_W_FRAC: Prop<f32> = Prop::custom(101, PropClass::Scale);
+/// `El::live_h_frac`'s presented height fraction (clamped `>= 0.0`, default `1.0`).
+pub(in crate::runtime) const P_H_FRAC: Prop<f32> = Prop::custom(102, PropClass::Scale);
+/// `El::live_width`'s smoothed layout width in logical points (used only when smoothed).
+pub(in crate::runtime) const P_LIVE_W: Prop<f32> = Prop::custom(103, PropClass::Shape);
+/// `El::live_height`'s smoothed layout height in logical points (used only when smoothed).
+pub(in crate::runtime) const P_LIVE_H: Prop<f32> = Prop::custom(104, PropClass::Shape);
+/// `El::rotate_y` / `El::live_rotate_y`'s presented perspective rotation about Y, in radians.
+pub(in crate::runtime) const P_ROTATE_Y: Prop<f32> = Prop::custom(107, PropClass::Rotation);
+/// `El::rotate_x` / `El::live_rotate_x`'s presented perspective rotation about X, in radians.
+pub(in crate::runtime) const P_ROTATE_X: Prop<f32> = Prop::custom(112, PropClass::Rotation);
+/// `El::live_motion_blur`'s presented directional smear `[dx, dy]` in logical points.
+pub(in crate::runtime) const P_MOTION_BLUR: Prop<rune_motion::Vec2> = Prop::custom(108, PropClass::Other);
+/// `El::live_motion_blur_affine`'s presented affine smear `[dx, dy, d_angle, d_scale]`.
+pub(in crate::runtime) const P_MOTION_BLUR_AFFINE: Prop<rune_motion::Corners> = Prop::custom(109, PropClass::Other);
+/// `El::live_conic_angle`'s presented conic-gradient start angle, in radians.
+pub(in crate::runtime) const P_CONIC_ANGLE: Prop<f32> = Prop::custom(110, PropClass::Rotation);
+/// `El::live_dash_phase`'s presented dashed-border phase, in logical points.
+pub(in crate::runtime) const P_DASH_PHASE: Prop<f32> = Prop::custom(111, PropClass::Spatial);
 /// The first four shadows' geometry: x, y, blur and spread in a rect's lanes.
 pub(in crate::runtime) const P_SHADOW_GEO: [Prop<rune_motion::Rect>; 4] = [
     Prop::custom(90, PropClass::Shape),
@@ -79,9 +120,13 @@ pub(in crate::runtime) const P_SHADOW_GEO: [Prop<rune_motion::Rect>; 4] = [
     Prop::custom(92, PropClass::Shape),
     Prop::custom(93, PropClass::Shape),
 ];
-/// Whether a shadow colour or geometry spring, or an icon's turn, is moving node `id`.
+/// Whether a shadow colour or geometry spring, icon turn/progress, conic angle, or dash phase is moving node `id`.
 pub(in crate::runtime) fn paint_pose_springing(store: &rune_motion::AnimationStore, id: NodeId) -> bool {
     store.is_animating(id, P_ICON_TURN)
+        || store.is_animating(id, P_ICON_PROGRESS)
+        || store.is_animating(id, P_BRIGHTNESS)
+        || store.is_animating(id, P_CONIC_ANGLE)
+        || store.is_animating(id, P_DASH_PHASE)
         || P_SHADOWS.iter().any(|&p| store.is_animating(id, p))
         || P_SHADOW_GEO.iter().any(|&p| store.is_animating(id, p))
 }
@@ -102,7 +147,7 @@ pub(in crate::runtime) fn set_group_rest(
 ) -> bool {
     let store = scene.store();
     let had = store.has(id, P_GROUP_REST);
-    let motion = motion.unwrap_or(spring.into());
+    let motion = motion.unwrap_or_else(|| spring.into());
     let quiet = quiet || matches!(motion.curve, rune_motion::Curve::Instant);
     let settled = !store.is_animating(id, P_GROUP_REST) && store.get(id, P_GROUP_REST) == Some(1.0);
     let to = group.map_or(1.0, |g| g[0]);
@@ -128,12 +173,52 @@ pub(in crate::runtime) fn land_group_fades(scene: &mut Scene, nodes: &mut [Node]
             rune_motion::MotionEvent::Settled { node, prop, .. } if prop == P_GROUP_REST.id => node_index.get(&node).copied(),
             _ => None,
         })
-        .filter(|&i| nodes[i].group_fade && !scene.store().is_animating(nodes[i].id, P_GROUP_REST))
+        .filter(|&i| nodes[i].group_fade() && !scene.store().is_animating(nodes[i].id, P_GROUP_REST))
         .collect();
     for i in landed {
-        nodes[i].group_fade = false;
+        nodes[i].set_group_fade(false);
         scene.store_mut().remove(nodes[i].id, P_GROUP_REST);
     }
+}
+
+/// Drops retreating shadows whose colour fade to transparent has settled (or whose node left
+/// the tree), removing their scene tracks and returning the node ids that changed so paint keep
+/// repaints them clean.
+pub(in crate::runtime) fn land_shadow_fades(
+    scene: &mut Scene,
+    retreating: &mut HashMap<NodeId, Vec<super::tracks::RetreatingShadow>>,
+    node_index: &NodeIndex,
+) -> Vec<NodeId> {
+    if retreating.is_empty() {
+        return Vec::new();
+    }
+    let mut changed = Vec::new();
+    retreating.retain(|&id, list| {
+        if !node_index.contains_key(&id) {
+            for rs in list.iter() {
+                let k = rs.slot as usize;
+                scene.store_mut().remove(id, P_SHADOWS[k]);
+                scene.store_mut().remove(id, P_SHADOW_GEO[k]);
+            }
+            return false;
+        }
+        let before = list.len();
+        list.retain(|rs| {
+            let k = rs.slot as usize;
+            if scene.store().is_animating(id, P_SHADOWS[k]) {
+                true
+            } else {
+                scene.store_mut().remove(id, P_SHADOWS[k]);
+                scene.store_mut().remove(id, P_SHADOW_GEO[k]);
+                false
+            }
+        });
+        if list.len() != before {
+            changed.push(id);
+        }
+        !list.is_empty()
+    });
+    changed
 }
 
 /// The opacity factor `El::group_opacity` gives node `n` under a hover group at `group`.
@@ -148,7 +233,7 @@ pub(in crate::runtime) fn group_factor(
 ) -> f32 {
     let [rest, hovered] = match n.vis.group_opacity {
         Some(g) => g,
-        None if n.group_fade => [1.0, 1.0],
+        None if n.group_fade() => [1.0, 1.0],
         None => return 1.0,
     };
     let rest = scene.get(n.id, P_GROUP_REST).unwrap_or(rest);
@@ -165,6 +250,27 @@ pub(in crate::runtime) fn group_factor(
 #[inline]
 pub(in crate::runtime) fn group_lit(scene: &Scene, n: &Node, group: f32) -> f32 {
     if n.vis.group_motion.is_some() { scene.get(n.id, P_GROUP_LIT).unwrap_or(0.0).clamp(0.0, 1.0) } else { group }
+}
+
+/// Effective group-lit weight (0 to 1) for `El::group_fill` and `El::group_border`: uses the
+/// node's own `P_GROUP_LIT` track when `El::group_motion` is set (which already incorporates
+/// `group_focused`), `1.0` while keyboard focus triggers `group_focused`, else the nearest
+/// ancestor hover group's `group`.
+#[inline]
+pub(in crate::runtime) fn group_paint_lit(
+    scene: &Scene,
+    focus_keyboard: bool,
+    focus_path: Option<&str>,
+    n: &Node,
+    group: f32,
+) -> f32 {
+    if n.vis.group_motion.is_some() {
+        scene.get(n.id, P_GROUP_LIT).unwrap_or(0.0).clamp(0.0, 1.0)
+    } else if group_focused(focus_keyboard, focus_path, n) {
+        1.0
+    } else {
+        group
+    }
 }
 
 /// Whether keyboard focus shows node `n`'s group styles: focus on it or inside it, or on or

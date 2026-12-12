@@ -89,7 +89,7 @@ impl RuntimeCore {
     fn gesture_above(&self, i: usize, x: f32, y: f32, scroll: Option<NodeId>) -> bool {
         let sideways = self.scroll_at_axis(x, y, true).and_then(|id| self.scroll.scrolls.get(&id)).is_some_and(|st| st.x.max > 0.5);
         scroll.is_some() || sideways || self.swipe_under(x, y).is_some()
-            || std::iter::successors(self.tree.nodes[i].parent, |&p| self.tree.nodes[p].parent)
+            || std::iter::successors(self.tree.nodes[i].parent(), |&p| self.tree.nodes[p].parent())
                 .any(|p| self.tree.nodes[p].handlers.on_drag.is_some())
     }
 

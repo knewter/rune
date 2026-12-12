@@ -9,19 +9,27 @@ pub(crate) type SettleReady<S> = (Duration, Box<dyn FnMut(&S) -> bool>);
 
 impl<S: 'static> App<S> {
     /// Waits for app-managed background work (such as tile rendering, image decoding, or async
-    /// loads) during a headless `--settle` capture (`--snap --settle` / `--tree --settle`), up to
-    /// `timeout`.
+    /// loads) before each captured frame during a headless `--settle` run (`--snap`, `--tree`,
+    /// `--video`, `--out`, `--strip`, or `--frames`), up to `timeout` per frame.
     ///
-    /// At the capture frame, after layout callbacks settle, Rune checks `ready(&state)`. While it
-    /// returns `false` and `timeout` has not elapsed, Rune drains queued [`AppHandle::update`]s,
-    /// runs zero-dt frames (so [`AppSpec::poll`] and layout callbacks run without advancing
-    /// virtual time), and wakes immediately when a background thread calls [`AppHandle::update`],
-    /// [`AppHandle::wake`], or [`Waker::wake`](crate::Waker::wake).
+    /// At each captured frame, after layout callbacks settle, Rune checks `ready(&state)`. While it
+    /// returns `false` and `timeout` has not elapsed, Rune drains queued
+    /// [`AppHandle::update`](crate::AppHandle::update)s, runs zero-dt frames (so
+    /// [`AppSpec::poll`](crate::AppSpec::poll) and layout callbacks run without advancing virtual
+    /// time), and wakes immediately when a background thread calls
+    /// [`AppHandle::update`](crate::AppHandle::update) or
+    /// [`AppHandle::wake`](crate::AppHandle::wake), or [`Waker`](crate::Waker).
     ///
     /// If `timeout` expires while `ready` is still `false`, capture proceeds so headless CI
-    /// cannot hang, `--tree` records `"settle": { "ready": false, "timedOut": true, "waitMs": ... }`,
-    /// and stderr prints a warning so a timed-out `--snap` is not mistaken for a settled one.
+    /// cannot hang: `--tree` records `"settle": { "ready": false, "timedOut": true, "waitMs": ... }`,
+    /// `--clip-out` records aggregate `"settle"` frame/timeout counts and wait durations, and
+    /// stderr logs each timed-out frame plus an end-of-run timeout summary.
     /// Ignored when `--settle` is not passed and in windowed or web runs.
+    ///
+    /// When waiting on a [`Latest`](crate::Latest), check `!state.results.is_busy()` rather than
+    /// `!state.results.is_pending()` so `--settle` also waits for
+    /// [`AppSpec::poll`](crate::AppSpec::poll) to consume an already-landed answer with
+    /// [`Latest::take`](crate::Latest::take) and rebuild the view.
     ///
     /// ```no_run
     /// use std::time::Duration;

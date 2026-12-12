@@ -58,6 +58,34 @@ impl Easing {
             Easing::Piecewise(stops) => piecewise(x, stops),
         }
     }
+
+    /// Whether this timing function continuously and monotonically maps `[0, 1]` onto `[0, 1]`
+    /// without overshoot, undershoot, reversal, or discrete steps.
+    ///
+    /// Used by [`crate::PropClass::reduce_preserving_easing`] to guard opt-in easing preservation
+    /// under Reduce Motion: [`Easing::OVERSHOOT`], [`Easing::Steps`], non-monotonic or jumping
+    /// [`Easing::Piecewise`] tables, and non-finite parameters return `false`.
+    pub fn is_monotonic_unit(&self) -> bool {
+        match self {
+            Easing::Linear => true,
+            Easing::CubicBezier(b) => b.is_monotonic_unit(),
+            Easing::Steps(_, _) => false,
+            Easing::Piecewise(stops) => piecewise_is_monotonic_unit(stops),
+        }
+    }
+
+    /// When this timing function is [`Easing::Piecewise`] and progress `x` in `[0, 1)` sits
+    /// inside a constant-value span (including clamped leading/trailing spans or consecutive flat
+    /// stops with equal `y`), returns the phase `end` in `(x, 1.0]` where that span ends.
+    ///
+    /// Returns `None` for non-piecewise easings, non-finite or out-of-range `x`, empty or
+    /// malformed stop tables (non-finite or unsorted `x`), and non-flat segments.
+    pub fn flat_segment_end(&self, x: f64) -> Option<f64> {
+        match self {
+            Easing::Piecewise(stops) => piecewise_flat_end(x, stops),
+            _ => None,
+        }
+    }
 }
 
 /// A unit cubic Bézier through (0,0), (x1,y1), (x2,y2), (1,1), stored as polynomial coefficients.
@@ -97,6 +125,46 @@ impl CubicBezier {
         let (ay, by, cy) = Self::coefficients(self.y1, self.y2);
         let y = ((ay * t + by) * t + cy) * t;
         (y, self.slope_at(t))
+    }
+
+    /// Eased progress `y` at `x`, without the slope [`eval_with_slope`](Self::eval_with_slope)
+    /// also returns.
+    #[inline]
+    pub fn eval(&self, x: f32) -> f32 {
+        self.eval_with_slope(x).0
+    }
+
+    /// Whether this unit cubic Bézier is monotonically non-decreasing on `[0, 1]` (and therefore
+    /// bounded within `[0, 1]` with no overshoot, undershoot, or reversal).
+    pub fn is_monotonic_unit(&self) -> bool {
+        if !(self.x1.is_finite()
+            && self.y1.is_finite()
+            && self.x2.is_finite()
+            && self.y2.is_finite()
+            && (0.0..=1.0).contains(&self.x1)
+            && (0.0..=1.0).contains(&self.x2))
+        {
+            return false;
+        }
+        if self.y1 < 0.0 || self.y2 > 1.0 {
+            return false;
+        }
+        let y1 = f64::from(self.y1);
+        let y2 = f64::from(self.y2);
+        // y(t) = a t^3 + b t^2 + c t; y'(t) = 3a t^2 + 2b t + c.
+        // Endpoints already satisfy y'(0) = 3 y1 >= 0 and y'(1) = 3(1 - y2) >= 0.
+        let c = 3.0 * y1;
+        let b = 3.0 * (y2 - y1) - c;
+        let a = 1.0 - c - b;
+        let qa = 3.0 * a;
+        let qb = 2.0 * b;
+        if qa > 0.0 {
+            let neg_qb = -qb;
+            if neg_qb > 0.0 && neg_qb < 2.0 * qa {
+                return 4.0 * qa * c >= qb * qb;
+            }
+        }
+        true
     }
 
     fn slope_at(&self, t: f32) -> f32 {
@@ -165,6 +233,29 @@ fn steps(x: f32, n: u16, pos: StepPosition) -> f32 {
     (step.min(jumps) / jumps).clamp(0.0, 1.0)
 }
 
+fn piecewise_is_monotonic_unit(stops: &[[f32; 2]]) -> bool {
+    match stops {
+        [] => true,
+        [_] => false,
+        _ => {
+            // `contains` is already false for a NaN or infinite `y`, so it needs no separate finite check.
+            if stops.iter().any(|&[x, y]| !x.is_finite() || !(0.0..=1.0).contains(&y)) {
+                return false;
+            }
+            let first = stops[0];
+            let last = stops[stops.len() - 1];
+            if first[0] < 0.0 || last[0] > 1.0 || first[1] != 0.0 || last[1] != 1.0 {
+                return false;
+            }
+            stops.windows(2).all(|w| {
+                let [x0, y0] = w[0];
+                let [x1, y1] = w[1];
+                x1 >= x0 && y1 >= y0 && (x1 > x0 || y1 == y0)
+            })
+        }
+    }
+}
+
 fn piecewise(x: f32, stops: &[[f32; 2]]) -> (f32, f32) {
     match stops {
         [] => (x, 1.0),
@@ -182,6 +273,56 @@ fn piecewise(x: f32, stops: &[[f32; 2]]) -> (f32, f32) {
             (y0 + (x - x0) * slope, slope)
         }
     }
+}
+
+fn piecewise_flat_end(x: f64, stops: &[[f32; 2]]) -> Option<f64> {
+    if !x.is_finite() || !(0.0..1.0).contains(&x) || stops.is_empty() {
+        return None;
+    }
+    if stops.iter().any(|&[sx, sy]| !sx.is_finite() || !sy.is_finite())
+        || stops.windows(2).any(|w| w[1][0] < w[0][0])
+    {
+        return None;
+    }
+    if stops.len() == 1 {
+        return Some(1.0);
+    }
+    let xf = x as f32;
+    let first_x = stops[0][0];
+    let last_x = stops[stops.len() - 1][0];
+    let clamped = xf.clamp(first_x, last_x);
+    let cur_y = piecewise(xf, stops).0;
+    if !cur_y.is_finite() {
+        return None;
+    }
+    if xf >= last_x {
+        return (last_x < 1.0).then_some(1.0);
+    }
+    let mut end_x = if xf < first_x {
+        f64::from(first_x).min(1.0)
+    } else {
+        x
+    };
+    let mut i = stops.partition_point(|s| s[0] <= clamped).clamp(1, stops.len() - 1);
+    while i < stops.len() {
+        let [_, y0] = stops[i - 1];
+        let [x1, y1] = stops[i];
+        if y0 != cur_y || y1 != cur_y {
+            break;
+        }
+        let next_end = f64::from(x1).min(1.0);
+        if next_end > end_x {
+            end_x = next_end;
+        }
+        if next_end >= 1.0 {
+            return Some(1.0);
+        }
+        i += 1;
+    }
+    if i == stops.len() && last_x < 1.0 && stops[stops.len() - 1][1] == cur_y {
+        end_x = 1.0;
+    }
+    (end_x > x).then_some(end_x)
 }
 
 #[cfg(test)]
@@ -214,6 +355,22 @@ mod tests {
     }
 
     #[test]
+    fn eval_is_the_slope_free_half_of_eval_with_slope() {
+        for b in [CubicBezier::new(0.2, 0.8, 0.2, 1.0), CubicBezier::new(0.34, 1.45, 0.64, 1.0)] {
+            for i in 0..=100 {
+                let x = i as f32 / 100.0;
+                assert_eq!(b.eval(x), b.eval_with_slope(x).0);
+            }
+        }
+        // A control polygon on the diagonal eases linearly, as SVG's spline key times expect.
+        let linear = CubicBezier::new(0.25, 0.25, 0.75, 0.75);
+        for i in 0..=10 {
+            let x = i as f32 / 10.0;
+            assert!((linear.eval(x) - x).abs() < 1e-6, "x = {x}");
+        }
+    }
+
+    #[test]
     fn steps_follow_css() {
         assert_eq!(steps(0.0, 4, StepPosition::End), 0.0);
         assert_eq!(steps(0.3, 4, StepPosition::End), 0.25);
@@ -229,5 +386,44 @@ mod tests {
         assert!((e.eval(0.25) - 0.4).abs() < 1e-6);
         assert!((e.eval(0.75) - 0.9).abs() < 1e-6);
         assert_eq!(e.eval_with_slope(0.25).1, 1.6);
+    }
+
+    #[test]
+    fn piecewise_flat_segment_end_cases() {
+        let lead = Easing::Piecewise(&[[0.0, 0.0], [0.20, 0.0], [1.0, 1.0]]);
+        assert_eq!(lead.flat_segment_end(0.0), Some(f64::from(0.20f32)));
+        assert_eq!(lead.flat_segment_end(0.10), Some(f64::from(0.20f32)));
+        assert_eq!(lead.flat_segment_end(f64::from(0.20f32)), None);
+        assert_eq!(lead.flat_segment_end(0.5), None);
+        assert_eq!(lead.flat_segment_end(1.0), None);
+        assert_eq!(lead.flat_segment_end(-0.1), None);
+        assert_eq!(lead.flat_segment_end(f64::NAN), None);
+
+        // Mid-cycle shelf and consecutive flat stops.
+        let mid = Easing::Piecewise(&[[0.0, 0.0], [0.4, 0.5], [0.5, 0.5], [0.6, 0.5], [1.0, 1.0]]);
+        assert_eq!(mid.flat_segment_end(0.2), None);
+        assert_eq!(mid.flat_segment_end(f64::from(0.4f32)), Some(f64::from(0.6f32)));
+        assert_eq!(mid.flat_segment_end(0.55), Some(f64::from(0.6f32)));
+        assert_eq!(mid.flat_segment_end(f64::from(0.6f32)), None);
+
+        // Vertical jump ends the flat segment at the jump x.
+        let jump = Easing::Piecewise(&[[0.0, 0.0], [0.2, 0.0], [0.2, 0.5], [0.5, 0.5], [1.0, 1.0]]);
+        assert_eq!(jump.flat_segment_end(0.0), Some(f64::from(0.2f32)));
+        assert_eq!(jump.flat_segment_end(f64::from(0.2f32)), Some(f64::from(0.5f32)));
+
+        // Leading and trailing clamped regions.
+        let clamped = Easing::Piecewise(&[[0.1, 0.0], [0.8, 1.0]]);
+        assert_eq!(clamped.flat_segment_end(0.0), Some(f64::from(0.1f32)));
+        assert_eq!(clamped.flat_segment_end(0.5), None);
+        assert_eq!(clamped.flat_segment_end(f64::from(0.8f32)), Some(1.0));
+        assert_eq!(clamped.flat_segment_end(0.95), Some(1.0));
+
+        // Single stop, empty, unsorted, NaN, and non-piecewise easings.
+        assert_eq!(Easing::Piecewise(&[[0.5, 0.3]]).flat_segment_end(0.1), Some(1.0));
+        assert_eq!(Easing::Piecewise(&[]).flat_segment_end(0.1), None);
+        assert_eq!(Easing::Piecewise(&[[0.5, 0.0], [0.2, 0.0]]).flat_segment_end(0.1), None);
+        assert_eq!(Easing::Piecewise(&[[0.0, f32::NAN], [1.0, 0.0]]).flat_segment_end(0.1), None);
+        assert_eq!(Easing::LINEAR.flat_segment_end(0.0), None);
+        assert_eq!(Easing::EASE_IN_OUT.flat_segment_end(0.0), None);
     }
 }

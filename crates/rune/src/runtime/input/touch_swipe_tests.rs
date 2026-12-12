@@ -18,7 +18,7 @@ struct S {
 /// to scroll, a knob that drags itself and a line of selectable text.
 fn view(_: &S, _: &mut Cx<S>) -> El {
     col().key("page").size(300.0, 500.0)
-        .on_swipe(|s: &mut S, d: &mut Drag, _| s.swipes.push((d.phase, d.dx, d.velocity, d.cancelled())))
+        .on_swipe(|s: &mut S, d: &mut Drag, _| s.swipes.push((d.phase, d.dx, d.velocity()[0], d.cancelled())))
         .child(col().key("list").w_full().h(200.0).scroll(ScrollSpec { stick_bottom: false })
             .children((0..30).map(|i| el().key(format!("row{i}")).w_full().h(40.0).on_press(move |s: &mut S| s.taps.push(i)))))
         .child(row().key("strip").w_full().h(60.0).scroll_x()
@@ -137,7 +137,7 @@ fn a_second_finger_cancels_the_swipe() {
 /// picture is still settling stops it under the finger.
 fn touched_view(_: &S, _: &mut Cx<S>) -> El {
     col().key("page").size(300.0, 500.0)
-        .on_swipe(|s: &mut S, d: &mut Drag, _| s.swipes.push((d.phase, d.dx, d.velocity, d.cancelled())))
+        .on_swipe(|s: &mut S, d: &mut Drag, _| s.swipes.push((d.phase, d.dx, d.velocity()[0], d.cancelled())))
         .on_swipe_touch(|s: &mut S, down: bool, _| s.touches.push(down))
         .child(el().key("row").w_full().h(40.0).on_press(|s: &mut S| s.taps.push(0)))
         .child(el().key("knob").w_full().h(40.0).on_drag(|s: &mut S, _: &mut Drag, _| s.drags += 1))

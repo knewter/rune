@@ -1,5 +1,5 @@
 use crate::tooling::test_alloc::{ReleaseCheck, watch_release};
-use crate::{Link, TextCase, rich, text};
+use crate::{Cx, Direction, El, Env, InlineBox, Link, Runtime, TextCase, el, rich, text};
 
 #[test]
 fn redacted_label_set_content_wipes_old_text_on_growth_shrink_and_clear() {
@@ -52,10 +52,17 @@ fn redacted_label_set_content_wipes_old_text_on_growth_shrink_and_clear() {
 
 #[test]
 fn redacted_label_set_content_wipes_spare_capacity_source_and_links() {
-    // 1. Spare capacity holding trailing bytes of a truncated secret string is also wiped.
+    // 1. Spare capacity holding trailing bytes of a truncated secret string is wiped both when
+    //    converting into `TextStr` and when the materialized redacted label is later replaced.
     let mut padded = String::from("head-and-hidden-spare-secret-tail");
     padded.truncate(4);
-    let mut label = text(padded).secure();
+    let (padded_ptr, padded_cap) = (padded.as_ptr(), padded.capacity());
+    let (mut label, shrink_check) = watch_release(padded_ptr, padded_cap, || text(padded).secure());
+    assert_eq!(
+        shrink_check,
+        ReleaseCheck::Zeroed,
+        "spare capacity in truncated String must be wiped when converted into TextStr",
+    );
     let (old_ptr, old_cap) = {
         let t = &label.text.as_ref().unwrap().content;
         (t.as_ptr(), t.capacity())
@@ -63,21 +70,21 @@ fn redacted_label_set_content_wipes_spare_capacity_source_and_links() {
     let (_, check) = watch_release(old_ptr, old_cap, || {
         label.set_content("next");
     });
-    assert_eq!(check, ReleaseCheck::Zeroed, "spare capacity in redacted label must be wiped on replace");
+    assert_eq!(check, ReleaseCheck::Zeroed, "redacted label buffer must be wiped on replace");
 
     // 2. Authored `TextSpec::source` (from `apply_case` prior to `.secure()`) is wiped on `set_content`.
     let mut cased = text("cased-secret-value").text_case(TextCase::Uppercase);
     cased.text.as_mut().unwrap().apply_case();
     let mut cased = cased.secure();
     let (src_ptr, src_len) = {
-        let s = &cased.text.as_ref().unwrap().source.as_ref().unwrap().text;
+        let s = &cased.text.as_ref().unwrap().cold.source.as_ref().unwrap().text;
         (s.as_ptr(), s.len())
     };
     let (_, check) = watch_release(src_ptr, src_len, || {
         cased.set_content("replacement");
     });
     assert_eq!(check, ReleaseCheck::Zeroed, "redacted TextSpec::source must be wiped on set_content");
-    assert!(cased.text.as_ref().unwrap().source.is_none());
+    assert!(cased.text.as_ref().unwrap().cold.source.is_none());
 
     // 3. Links attached to a redacted label have id, label and help wiped on `set_content` and `conceal`.
     let make_linked = || {
@@ -116,6 +123,54 @@ fn redacted_label_set_content_wipes_spare_capacity_source_and_links() {
     };
     let (_, check) = watch_release(href_ptr, href_len, || { d.set_content("next"); });
     assert_eq!(check, ReleaseCheck::Zeroed, "redacted link href must be wiped on set_content");
+
+    // 4. Range-scoped text_help attached to a redacted label is wiped on `conceal` and `set_content`.
+    let make_helped = || rich("secret-text", vec![]).text_help(0..6, "secret-range-help").secure();
+    let mut e = make_helped();
+    let (th_ptr, th_len) = {
+        let h = &e.text.as_ref().unwrap().cold.helps[0].text;
+        (h.as_ptr(), h.len())
+    };
+    let (_, check) = watch_release(th_ptr, th_len, || { e.text.as_mut().unwrap().conceal(); });
+    assert_eq!(check, ReleaseCheck::Zeroed, "redacted text_help must be wiped on conceal");
+
+    let mut f = make_helped();
+    let (th_ptr, th_len) = {
+        let h = &f.text.as_ref().unwrap().cold.helps[0].text;
+        (h.as_ptr(), h.len())
+    };
+    let (_, check) = watch_release(th_ptr, th_len, || { f.set_content("next"); });
+    assert_eq!(check, ReleaseCheck::Zeroed, "redacted text_help must be wiped on set_content");
+}
+
+#[test]
+fn set_content_drops_the_old_strings_isolates_and_inline_ranges() {
+    let mut label = text("hello world")
+        .isolate(0..5, Direction::Ltr)
+        .inline(5, InlineBox::new(24.0, 18.0), el());
+    label.set_content("hi");
+    let t = label.text.as_ref().unwrap();
+    assert!(t.cold.isolates.is_empty(), "the old string's isolate must not slice the new one");
+    assert!(t.cold.inline_boxes.is_empty(), "no inline run keeps an old byte offset");
+    assert!(t.cold.inline_anchors.is_empty(), "no authored anchor keeps an old byte offset");
+    // Flattening for the next commit must not slice "hi" at the old bytes.
+    label.text.as_mut().unwrap().apply_isolates();
+    assert_eq!(label.text.as_ref().unwrap().content, "hi");
+}
+
+/// A template rebuilt for each use: its old isolate no longer fits its new words.
+struct Template;
+
+fn template_view(_: &Template, _: &mut Cx<Template>) -> El {
+    let mut label = text("hello").isolate(0..5, Direction::Ltr);
+    label.set_content("hi");
+    label
+}
+
+#[test]
+fn a_template_that_takes_new_words_commits_without_slicing_the_old_isolate() {
+    let mut rt = Runtime::new(Template, template_view, (120.0, 40.0), Env::default());
+    rt.frame(0.0);
 }
 
 #[test]

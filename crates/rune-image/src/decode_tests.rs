@@ -4,13 +4,17 @@ use std::time::Duration;
 
 use super::*;
 
-#[cfg(not(target_arch = "wasm32"))]
+// The crate's `image` module shadows the `image` crate that `use super::*` brings in.
+use ::image;
+use crate::decode::decode_with_limits_alive;
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 static WORKER_BARRIER_LOCK: Mutex<()> = Mutex::new(());
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 struct DropSignal(Option<mpsc::Sender<()>>);
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl Drop for DropSignal {
     fn drop(&mut self) {
         if let Some(tx) = self.0.take() {
@@ -21,14 +25,14 @@ impl Drop for DropSignal {
 
 /// Occupies every decoder worker slot deterministically so subsequent jobs sit in `DECODING`.
 /// Retries if another parallel test temporarily holds a worker waiting on the queue.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 struct BlockedDecoders {
     _serial: std::sync::MutexGuard<'static, ()>,
     _handles: Vec<Image>,
     releases: Vec<mpsc::Sender<()>>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl BlockedDecoders {
     fn acquire() -> Self {
         let serial = WORKER_BARRIER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -85,7 +89,7 @@ impl BlockedDecoders {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl Drop for BlockedDecoders {
     fn drop(&mut self) {
         for tx in self.releases.drain(..) {
@@ -94,7 +98,7 @@ impl Drop for BlockedDecoders {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn encode_gif_frames(width: u32, height: u32, colors: &[[u8; 4]]) -> Vec<u8> {
     let mut gif = Vec::new();
     let mut enc = image::codecs::gif::GifEncoder::new(&mut gif);
@@ -112,7 +116,7 @@ fn encode_gif_frames(width: u32, height: u32, colors: &[[u8; 4]]) -> Vec<u8> {
     gif
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn encode_two_frame_apng(width: u32, height: u32) -> Vec<u8> {
     let make_png = |rgba: [u8; 4]| {
         let mut out = std::io::Cursor::new(Vec::new());
@@ -189,11 +193,11 @@ fn encode_two_frame_apng(width: u32, height: u32) -> Vec<u8> {
     apng
 }
 
-fn exact_mip_bytes(mips: &[Mip]) -> usize {
-    mips.iter().map(|m| m.pixels.len()).sum()
+fn exact_mip_bytes(mips: &crate::MipChain) -> usize {
+    mips.materialized_bytes()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn decoded_bytes_and_is_animated_for_pending_error_still_and_scaled() {
     let cache = ImageCache::new(Arc::new(|| {}));
@@ -208,7 +212,9 @@ fn decoded_bytes_and_is_animated_for_pending_error_still_and_scaled() {
     assert!(!pending.is_animated());
     release.send(()).unwrap();
     assert_eq!(pending.wait(), Ok([4, 4]));
-    // 4x4 + 2x2 + 1x1 = 21 pixels * 4 bytes = 84 bytes.
+    // Initially mip 0 only: 4x4 * 4 = 64 bytes; materializing sub-mips reaches 84 bytes.
+    assert_eq!(pending.decoded_bytes(), 64);
+    assert_eq!(pending.with_mip(1, |w, h, _| (w, h)), Some((2, 2)));
     assert_eq!(pending.decoded_bytes(), 84);
     assert!(!pending.is_animated());
 
@@ -227,6 +233,9 @@ fn decoded_bytes_and_is_animated_for_pending_error_still_and_scaled() {
     let still_b = cache.load(png);
     assert_eq!(still_a.id(), still_b.id());
     assert_eq!(still_a.wait(), Ok([16, 8]));
+    assert_eq!(still_a.decoded_bytes(), 16 * 8 * 4);
+    assert_eq!(still_b.decoded_bytes(), 16 * 8 * 4);
+    assert_eq!(still_a.with_mip(1, |w, h, _| (w, h)), Some((8, 4)));
     let expected = exact_mip_bytes(&still_a.decoded().unwrap().unwrap().mips);
     assert!(expected > 16 * 8 * 4);
     assert_eq!(still_a.decoded_bytes(), expected);
@@ -257,7 +266,7 @@ fn decoded_bytes_and_is_animated_for_pending_error_still_and_scaled() {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn decoded_bytes_and_is_animated_for_animations_and_budget_fallback() {
     let cache = ImageCache::new(Arc::new(|| {}));
@@ -287,7 +296,7 @@ fn decoded_bytes_and_is_animated_for_animations_and_budget_fallback() {
     assert_eq!(fell_back.decoded_bytes(), frame0_bytes, "still fallback retains only frame 0");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn dropped_handle_skips_queued_decode_without_waking() {
     let blockers = BlockedDecoders::acquire();
@@ -311,7 +320,7 @@ fn dropped_handle_skips_queued_decode_without_waking() {
             mip_chain(4, 4, &[255; 4 * 4 * 4]).map_err(DecodeFailure::from)
         })),
     );
-    let weak = Arc::downgrade(&img.0);
+    let weak = Arc::downgrade(img.state());
     drop(img);
     assert_eq!(weak.strong_count(), 0);
 
@@ -323,7 +332,7 @@ fn dropped_handle_skips_queued_decode_without_waking() {
     assert_eq!(wakes.load(Ordering::SeqCst), 0, "skipped job must not wake the window");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn drawn_pixels_keep_queued_decode_alive_after_image_handle_drops() {
     let blockers = BlockedDecoders::acquire();
@@ -343,7 +352,7 @@ fn drawn_pixels_keep_queued_decode_alive_after_image_handle_drops() {
     assert_eq!(drawn.size(), (65, 64));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn dropping_and_reloading_same_bytes_queues_fresh_decode_and_wakes_once() {
     let blockers = BlockedDecoders::acquire();
@@ -360,7 +369,7 @@ fn dropping_and_reloading_same_bytes_queues_fresh_decode_and_wakes_once() {
         .unwrap();
 
     let first = cache.load(png.clone());
-    let first_weak = Arc::downgrade(&first.0);
+    let first_weak = Arc::downgrade(first.state());
     drop(first);
     assert_eq!(first_weak.strong_count(), 0);
 
@@ -378,7 +387,7 @@ fn dropping_and_reloading_same_bytes_queues_fresh_decode_and_wakes_once() {
     assert_eq!(wakes.load(Ordering::SeqCst), 1, "only the surviving handle should wake the cache");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn animation_decode_stops_between_frames_when_handle_drops() {
     let colors = [

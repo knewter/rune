@@ -16,12 +16,21 @@ impl types::TreeState {
         let fresh = self.is_built() && drawn.len() == self.nodes.len();
         let nodes = &self.nodes;
         for (path, v) in virtuals.iter_mut() {
+            if let Some(list) = self.index_of_path(path) && nodes[list].hidden() { continue; }
+            if let Some(view) = self.index_of_path(&v.scroll_path) && nodes[view].hidden() { continue; }
             v.drawn.clear();
             let (true, Some(list), Some(view)) = (fresh, self.index_of_path(path), self.index_of_path(&v.scroll_path)) else { continue };
-            let (top, bottom) = (drawn[view][1], drawn[view][1] + drawn[view][3]);
-            let rows = (list + 1..nodes.len()).take_while(|&j| nodes[j].parent >= Some(list)).filter(|&j| nodes[j].parent == Some(list));
-            for j in rows.filter(|&j| drawn[j][3] > 0.0 && drawn[j][1] < bottom && drawn[j][1] + drawn[j][3] > top) {
-                v.drawn.extend(nodes[j].key.clone());
+            let (start, end) = if v.horizontal {
+                (drawn[view][0], drawn[view][0] + drawn[view][2])
+            } else {
+                (drawn[view][1], drawn[view][1] + drawn[view][3])
+            };
+            let rows = (list + 1..nodes.len()).take_while(|&j| nodes[j].parent() >= Some(list)).filter(|&j| nodes[j].parent() == Some(list));
+            for j in rows.filter(|&j| {
+                let (pos, ext) = if v.horizontal { (drawn[j][0], drawn[j][2]) } else { (drawn[j][1], drawn[j][3]) };
+                ext > 0.0 && pos < end && pos + ext > start
+            }) {
+                v.drawn.extend(nodes[j].key.as_deref().map(str::to_owned));
             }
         }
     }
@@ -32,9 +41,11 @@ impl types::TreeState {
         &self,
         scrolls: &HashMap<NodeId, ScrollState>,
         v: &crate::el::virtual_list::VirtualList,
-    ) -> (f32, bool) {
+    ) -> (f64, bool) {
         self.id_of_path(&v.scroll_path).and_then(|id| scrolls.get(&id))
-            .map_or((0.0, false), |s| v.at(s.offset as f32, s.pinned()))
+            .map_or((0.0, false), |s| {
+                if v.horizontal { v.at(s.x.offset, false) } else { v.at(s.offset, s.pinned()) }
+            })
     }
 }
 
@@ -51,7 +62,7 @@ impl RuntimeCore {
         let focused = self.kbd.focus.path();
         self.commit.virtual_items.iter().any(|(path, c)| {
             let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
-            !self.subtree_exiting(i) && c.wants_window(path, focused)
+            !self.tree.nodes[i].hidden() && !self.subtree_exiting(i) && c.wants_window(path, focused)
         })
     }
 
@@ -63,7 +74,7 @@ impl RuntimeCore {
 
     fn viewport_uncovered(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
         let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
-        if self.subtree_exiting(i) { return false; }
+        if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { return false; }
         let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, v);
         v.viewport_uncovered(offset, pinned)
     }
@@ -71,35 +82,116 @@ impl RuntimeCore {
     /// Scans live, non-exiting virtual lists with `on_visible_rows` whose visible range changed
     /// since last reported, updating `reported_visible` and dropping stale queued reports. When
     /// `quiet`, updates `reported_visible` without returning actions to run or queue.
-    fn take_visible_row_reports(&mut self, quiet: bool) -> Vec<(String, std::ops::Range<usize>)> {
-        if self.commit.virtuals.is_empty() { return Vec::new(); }
+    ///
+    /// Lists whose viewport still reaches unmounted/estimated rows (`viewport_uncovered`) drop
+    /// any pending queued report (clearing `reported_visible` only if an undelivered report was
+    /// cancelled) and defer until their window mounts and measures; returns whether any eager
+    /// (non-indexed) list was deferred and needs a follow-up frame to mount its viewport.
+    fn take_visible_row_reports(&mut self, quiet: bool) -> (Vec<Action>, bool) {
+        if self.commit.virtuals.is_empty() { return (Vec::new(), false); }
         let mut reports = Vec::new();
-        for i in 0..self.tree.nodes.len() {
-            if self.tree.nodes[i].handlers.get().is_none_or(|h| h.on_visible_rows.is_none()) || self.subtree_exiting(i) { continue; }
-            let path = &self.tree.nodes[i].path;
-            let Some(v) = self.commit.virtuals.get_mut(path) else { continue };
-            let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, v);
-            let range = v.visible_range(offset, pinned);
-            if v.reported_visible.as_ref() != Some(&range) {
-                v.reported_visible = Some(range.clone());
-                let p = path.clone();
-                self.frame.queue.retain(|a| !matches!(a, Action::VisibleRows(q, _) if *q == p));
-                if !quiet {
-                    reports.push((p, range));
+        let mut uncovered_eager = false;
+        let lists = self.node_lists();
+        for &i in &lists.on_visible_rows {
+            if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { continue; }
+            let Some(h) = self.tree.nodes[i].handlers.get() else { continue };
+            let want_ov = h.on_visible_rows.is_some();
+            let want_full = h.on_fully_visible_rows.is_some();
+            let want_detail = h.on_visible_rows_detail.is_some();
+            if !want_ov && !want_full && !want_detail { continue; }
+            let path = self.tree.nodes[i].path.clone();
+            let Some(v_ref) = self.commit.virtuals.get(path.as_str()) else { continue };
+            let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, v_ref);
+            let uncovered = v_ref.viewport_uncovered(offset, pinned);
+            let horizontal = v_ref.horizontal;
+            let custom_inset = v_ref.visible_inset;
+            let scroll_idx = self.tree.index_of_path(&v_ref.scroll_path);
+            let (raw_scroll, raw_pinned) = scroll_idx
+                .and_then(|si| self.scroll.scrolls.get(&self.tree.nodes[si].id))
+                .map_or((0.0, false), |s| {
+                    if horizontal {
+                        (s.x.offset, false)
+                    } else if s.pinned() {
+                        (s.max, true)
+                    } else {
+                        (s.offset, false)
+                    }
+                });
+            let (sticky_lead, sticky_trail) = if !uncovered && (want_full || want_detail) {
+                scroll_idx.map_or((0.0, 0.0), |si| self.sticky_cover_in_viewport(si, i, horizontal))
+            } else {
+                (0.0, 0.0)
+            };
+            let Some(v) = self.commit.virtuals.get_mut(path.as_str()) else { continue };
+            if uncovered {
+                let mut cancelled_ov = false;
+                let mut cancelled_full = false;
+                let mut cancelled_detail = false;
+                self.frame.queue.retain(|a| match a {
+                    Action::VisibleRows(q, _) if q.as_str() == path.as_str() => {
+                        cancelled_ov = true;
+                        false
+                    }
+                    Action::FullyVisibleRows(q, _) if q.as_str() == path.as_str() => {
+                        cancelled_full = true;
+                        false
+                    }
+                    Action::VisibleRowsDetail(q, _) if q.as_str() == path.as_str() => {
+                        cancelled_detail = true;
+                        false
+                    }
+                    _ => true,
+                });
+                if cancelled_ov { v.reported_visible = None; }
+                if cancelled_full { v.reported_fully_visible = None; }
+                if cancelled_detail { v.reported_visible_detail = None; }
+                uncovered_eager |= !v.indexed;
+                continue;
+            }
+            if want_ov {
+                let range = v.visible_range(offset, pinned);
+                if v.reported_visible.as_ref() != Some(&range) {
+                    v.reported_visible = Some(range.clone());
+                    let p = path.to_string();
+                    self.frame.queue.retain(|a| !matches!(a, Action::VisibleRows(q, _) if *q == p));
+                    if !quiet {
+                        reports.push(Action::VisibleRows(p, range));
+                    }
+                }
+            }
+            if want_full || want_detail {
+                let lead = sticky_lead.max(f64::from(custom_inset.0));
+                let trail = sticky_trail.max(f64::from(custom_inset.1));
+                let detail = v.visible_rows_with_inset(raw_scroll, raw_pinned, lead, trail);
+                if want_full && v.reported_fully_visible.as_ref() != Some(&detail.fully_visible) {
+                    v.reported_fully_visible = Some(detail.fully_visible.clone());
+                    let p = path.to_string();
+                    self.frame.queue.retain(|a| !matches!(a, Action::FullyVisibleRows(q, _) if *q == p));
+                    if !quiet {
+                        reports.push(Action::FullyVisibleRows(p, detail.fully_visible.clone()));
+                    }
+                }
+                if want_detail && v.reported_visible_detail.as_ref() != Some(&detail) {
+                    v.reported_visible_detail = Some(detail.clone());
+                    let p = path.to_string();
+                    self.frame.queue.retain(|a| !matches!(a, Action::VisibleRowsDetail(q, _) if *q == p));
+                    if !quiet {
+                        reports.push(Action::VisibleRowsDetail(p, detail));
+                    }
                 }
             }
         }
-        reports
+        (reports, uncovered_eager)
     }
 
     pub(in crate::runtime) fn report_visible_rows(&mut self) -> bool {
         let quiet = !self.layout_feedback_open() && !self.scrolling();
-        let reports = self.take_visible_row_reports(quiet);
+        let (reports, uncovered_eager) = self.take_visible_row_reports(quiet);
         let queued = !reports.is_empty();
-        for (path, range) in reports {
-            self.frame.queue.push(Action::VisibleRows(path, range));
+        for action in reports {
+            self.frame.queue.push(action);
         }
-        queued
+        queued || (!quiet && uncovered_eager)
     }
 
     /// Queues scroll reveals for virtual lists whose `reveal_selected` row changed on a commit.
@@ -110,7 +202,7 @@ impl RuntimeCore {
                 // intercept the reveal, including when this row is still virtual.
                 let scope = element_path::keyed_scope(path);
                 let key = if scope.is_empty() { key } else { format!("{scope}/{key}") };
-                tx.scroll_to.push(ScrollReveal::into_view(None, key));
+                tx.cold_mut().scroll_to.push(ScrollReveal::into_view(None, key));
             }
         }
     }
@@ -128,22 +220,24 @@ impl RuntimeCore {
         if self.scrolling() { self.commit.step_feedback(layout_read::FeedbackEvent::Reopened); }
         let mut scratch_tx = Tx::default();
         for _ in 0..layout_read::PASSES {
-            let reports = self.take_visible_row_reports(false);
+            let (reports, _) = self.take_visible_row_reports(false);
             if reports.is_empty() { break; }
             let mut changed = false;
-            for (path, range) in reports {
-                changed |= self.run_action(app, Action::VisibleRows(path, range), &mut scratch_tx);
+            for action in reports {
+                changed |= self.run_action(app, action, None, None, &mut scratch_tx).ran;
             }
             if !changed || !self.layout_feedback_open() { break; }
             self.count_layout_echo(true, false);
             let commit = if self.settled {
-                Commit::Settle
+                Commit::SettleKeepScroll
             } else if commits0 == 0 || tx.commit.snaps() || tx.unprompted {
                 Commit::Instant
             } else {
                 tx.commit
             };
-            let mut follow_tx = Tx { commit, unprompted: tx.unprompted, ..Tx::default() };
+            let preserve_scroll_slack = tx.preserve_scroll_slack
+                || (commit == Commit::Instant && commits0 > 0 && !tx.commit.lands() && tx.commit != Commit::Instant);
+            let mut follow_tx = Tx { commit, preserve_scroll_slack, unprompted: tx.unprompted, ..Tx::default() };
             self.commit.set_state_unchanged(false);
             self.commit_for(app, &follow_tx, CommitWhy::LAYOUT);
             self.apply_keeps(app);
@@ -163,7 +257,7 @@ impl RuntimeCore {
 
     pub(in crate::runtime) fn wants_window(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
         let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
-        if self.subtree_exiting(i) { return false; }
+        if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { return false; }
         let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, v);
         v.needs_window(offset, pinned)
     }

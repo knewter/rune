@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use crate::pixels::Pixels;
 
-#[test]
-fn gpu_pages_interleave_with_video_and_retained_springs() {
+#[cfg(feature = "media")] #[test]
+fn gpu_pages_interleave_with_video() {
     use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceFit};
     use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
     use crate::{Cx, El, Env, Runtime, el};
@@ -31,9 +31,7 @@ fn gpu_pages_interleave_with_video_and_retained_springs() {
     rt.frame(0.0);
     assert_eq!(rt.images.pages.len(), 2);
     let Some(gpu) = Gpu::test_headless() else { return };
-    let zero = crate::gpu::springs::Track::constant(0.0);
-    let node = crate::gpu::springs::Node { x: zero, y: zero, opacity: crate::gpu::springs::Track::constant(1.0) };
-    let mut renderer = Renderer::with_springs(&gpu.device, OFFSCREEN_FORMAT, &[node], &vec![0; rt.instances.len()]);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (8, 8));
     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
     renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, (8, 8));
@@ -214,12 +212,12 @@ fn gpu_draws_pixels_texel_for_texel_and_follows_new_frames() {
         target.read(&gpu.device)
     };
     let out = draw(&mut rt);
-    for (got, want) in out.chunks_exact(4).zip(rgba.chunks_exact(4)) {
+    for (got, want) in out.as_chunks::<4>().0.iter().zip(rgba.as_chunks::<4>().0.iter()) {
         assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(*b) <= 1), "drew {got:?}, image {want:?}");
     }
     px.set(4, 4, [10, 20, 30, 255].repeat(16));
     let out = draw(&mut rt);
-    assert!(out.chunks_exact(4).all(|p| p.iter().zip([10u8, 20, 30, 255]).all(|(a, b)| a.abs_diff(b) <= 1)), "a new frame shows without re-running the view: {:?}", &out[..4]);
+    assert!(out.as_chunks::<4>().0.iter().all(|p| p.iter().zip([10u8, 20, 30, 255]).all(|(a, b)| a.abs_diff(b) <= 1)), "a new frame shows without re-running the view: {:?}", &out[..4]);
 }
 
 #[test]
@@ -251,11 +249,11 @@ fn gpu_shared_page_eviction_rest_shrink_and_reupload_draw_exact_pixels() {
     assert_eq!(images.pages.len(), 1);
     assert_eq!(renderer.images.len(), 1);
 
-    // rest() evicts dropped/unshown slots and shrinks page 0 from 1024x1024 to 1024x128.
+    // rest() evicts dropped/unshown slots and shrinks page 0 from 1024x1024 to start rows.
     images.rest();
     renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
     let (tex, _) = renderer.images[0].as_ref().expect("page 0 texture stays live");
-    assert_eq!((tex.width(), tex.height()), (1024, 128));
+    assert_eq!((tex.width(), tex.height()), (1024, crate::pixels::IMAGE_PAGE_START_ROWS));
 
     // Returning image re-uploads on this frame alongside the intact persistent image.
     let ret_placed = images.place(&returning, [64.0; 2]).unwrap();
@@ -412,7 +410,7 @@ fn gpu_empty_middle_shelf_page_drops_texture_on_upload() {
     images.end_frame();
     renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
     let (tex, _) = renderer.images[1].as_ref().expect("reused page 1 recreated GPU texture");
-    assert_eq!((tex.width(), tex.height()), (1024, 128));
+    assert_eq!((tex.width(), tex.height()), (1024, crate::pixels::IMAGE_PAGE_START_ROWS));
 
     let inst = Instance {
         rect: [0.0, 0.0, 4.0, 4.0],
@@ -442,14 +440,13 @@ fn gpu_sub_texel_image_crop_samples_own_texel_not_atlas_neighbour() {
     use crate::pixels::ImageAtlas;
     use crate::render::{
         Gpu, Instance, KIND_IMAGE, NO_CLIP, Offscreen, Renderer,
-        cpu_boot::{HalfRounding, Pixels as BootPixels, Scene, Target, drift, paint},
+        cpu_boot::{Pixels as BootPixels, Scene, Target, drift, paint},
     };
     use crate::text::Atlas;
 
     let (w, h) = (32u32, 32u32);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let Some(gpu) = Gpu::test_headless() else { return };
-    let half = HalfRounding::of_vendor(gpu.adapter.get_info().vendor);
 
     // Place a 16x16 red slot with a 4x4 blue sub-region at (4, 4) inside it.
     // A sub-texel crop rooted at (ox, oy) whose clamp sets hi = lo - 1 bleeds the red
@@ -502,8 +499,7 @@ fn gpu_sub_texel_image_crop_samples_own_texel_not_atlas_neighbour() {
         );
 
         let scene = Scene::new(std::slice::from_ref(&inst), &atlas, &images, (w, h), clear)
-            .srgb_blend(true)
-            .half_rounding(half);
+            .srgb_blend(true);
         let mut cpu_px = vec![0u8; (w * h * 4) as usize];
         paint(&scene, &mut Target::new(&mut cpu_px, w, h), 1).expect("CPU paints sub-texel image");
         let d = drift(
@@ -574,7 +570,7 @@ fn gpu_image_filter_nearest_keeps_crisp_blocks_and_mip_zero() {
         assert_eq!(near_levels.len(), 2, "Nearest must produce exactly 2 grey levels");
 
         let lin_levels: std::collections::BTreeSet<u8> =
-            lin_px.chunks_exact(4).map(|p| p[0]).collect();
+            lin_px.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
         assert!(lin_levels.len() > 2, "default Linear must stay bilinear-smoothed, got {lin_levels:?}");
     }
 
@@ -594,8 +590,8 @@ fn gpu_image_filter_nearest_keeps_crisp_blocks_and_mip_zero() {
     assert_eq!(imgs.len(), 2);
     assert_eq!([imgs[0].uv[2], imgs[0].uv[3]], [16.0, 16.0], "Linear uses 16x16 mip");
     assert_eq!([imgs[1].uv[2], imgs[1].uv[3]], [64.0, 64.0], "Nearest requests 64x64 mip 0");
-    assert_eq!(imgs[0].params[2] as u32, sc::IMAGE_FLAG_PREMULTIPLIED);
-    assert_eq!(imgs[1].params[2] as u32, sc::IMAGE_FLAG_PREMULTIPLIED | sc::IMAGE_FLAG_NEAREST);
+    assert_eq!(imgs[0].params[2] as u32, sc::IMAGE_FLAG_PREMULTIPLIED | sc::IMAGE_FLAG_OPAQUE);
+    assert_eq!(imgs[1].params[2] as u32, sc::IMAGE_FLAG_PREMULTIPLIED | sc::IMAGE_FLAG_OPAQUE | sc::IMAGE_FLAG_NEAREST);
     assert!(rt.images.has_slot(big.pixels(), 0));
     assert!(rt.images.has_slot(big.pixels(), 2));
 }
@@ -969,4 +965,28 @@ fn pixels_wrap_and_tile_layout_mip_edges_and_memo() {
     rt_m.frame(0.0);
     let img3 = rt_m.instances.iter().find(|i| i.params[1] == KIND_IMAGE).unwrap();
     assert_eq!((img3.params[3] as u32, img3.border), (sc::IMAGE_WRAP_EXTEND, [6.0, 4.0, 12.0, 8.0]));
+}
+
+#[test]
+fn load_keyed_and_with_limits_render_via_rune_reexports() {
+    let mut png = Vec::new();
+    let mut enc = png::Encoder::new(&mut png, 8, 4);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header().unwrap().write_image_data(&[10, 200, 40, 255].repeat(8 * 4)).unwrap();
+
+    let cache = crate::ImageCache::new(std::sync::Arc::new(|| {}));
+    let key: crate::ImageId = [0x5A; 32];
+    let img = cache.load_keyed(key, png.clone());
+    assert_eq!(img.wait(), Ok([8, 4]));
+    let hit = cache.load_keyed_with_limits(key, Vec::new(), crate::ImageLimits::default());
+    assert_eq!(img.id(), hit.id());
+    assert!(cache.load_keyed_with_limits(key, png, crate::ImageLimits::new().with_max_side(4)).wait().is_err());
+
+    fn view(p: &crate::Pixels, _: &mut crate::Cx<crate::Pixels>) -> crate::El {
+        crate::el().size(8.0, 4.0).pixels(p)
+    }
+    let mut rt = crate::Runtime::new(hit.pixels().clone(), view, (16.0, 16.0), crate::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.instances.iter().any(|i| i.params[1] == crate::render::KIND_IMAGE));
 }

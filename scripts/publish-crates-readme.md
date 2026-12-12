@@ -24,9 +24,6 @@ naga = { git = "https://github.com/anomalyco/rune", rev = "{{REV}}" }
 winit = { git = "https://github.com/anomalyco/rune", rev = "{{REV}}" }
 sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "{{REV}}" }
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "{{REV}}" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "{{REV}}" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "{{REV}}" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "{{REV}}" }
 ```
 
 The library target is named `rune`, so Rust code imports `use rune::...;` directly:
@@ -43,7 +40,7 @@ fn main() {
 }
 ```
 
-On Linux, install `libxkbcommon-dev` and `libwayland-dev` (or distro equivalents). On Windows, the MSVC toolchain (`x86_64-pc-windows-msvc`) is recommended.
+On Linux, builds require no `-dev` headers (`libxkbcommon.so.0` and `libwayland-client.so.0` are loaded at runtime via `dlopen`); install `libxkbcommon0` and `libwayland-client0` (or distro equivalents) to open windows. On Windows, the MSVC toolchain (`x86_64-pc-windows-msvc`) is recommended.
 
 - Repository: <https://github.com/anomalyco/rune>
 - Framework guide: <https://github.com/anomalyco/rune/blob/{{REV}}/crates/rune/README.md>

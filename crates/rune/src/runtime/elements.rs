@@ -2,6 +2,17 @@
 //! `text_offset_at`). Point picking lives in `runtime/pick.rs`.
 use super::*;
 
+pub(crate) mod inspect;
+mod occluders;
+mod queries;
+mod role_query;
+pub use inspect::{FlexAlign, FlexInfo, FlexJustify, FrameDamage, PresentedDamage};
+pub(in crate::runtime) use inspect::LastDamage;
+pub(in crate::runtime) use occluders::tooltip_occluder;
+pub use occluders::Occluder;
+pub use queries::ClickError;
+pub use role_query::RoleQueryError;
+
 /// Resolved typography of a text element ([`ElementInfo::text_style`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedTextStyle {
@@ -27,13 +38,21 @@ pub struct ElementInfo {
     pub focused: bool,
     pub focus_visible: bool,
     pub inert: bool,
+    /// Whether this element or an ancestor is disabled ([`El::disabled`](crate::El::disabled) or
+    /// [`El::aria_disabled`](crate::El::aria_disabled)).
+    pub disabled: bool,
     /// Playing its exit transition, or inside an element that is. Lookups by key treat it
     /// as gone; it stays listed so tools can watch the exit.
     pub exiting: bool,
+    pub flying: bool,
     pub path: String,
     pub key: Option<String>,
+    /// Test selector identifier ([`El::test_id`](crate::El::test_id)).
+    pub test_id: Option<String>,
     pub role: &'static str,
     pub label: Option<String>,
+    /// Computed accessible name matching AccessKit (`None` for secure subtrees).
+    pub accessible_name: Option<String>,
     /// What a text element shows (none for a secure field). An element of role `"text"` drawn
     /// from several texts, such as rune-kit's `RollingText`, gives its label.
     pub text: Option<String>,
@@ -56,6 +75,11 @@ pub struct ElementInfo {
     pub backdrop_blur: f32,
     pub radius: f32,
     pub fill: Color,
+    /// Effective resolved surface fill including `El::system_material` fallback,
+    /// `group_fill` / `hover_fill` / `press_fill`, and composited `focus_highlight` /
+    /// `focus_fill` / `hover` / `press` overlays (prior to element opacity). `None` when
+    /// no visible surface fill resolves.
+    pub effective_fill: Option<Color>,
     /// Presented border colour, when this element has a non-zero border width.
     pub border_color: Option<Color>,
     pub text_color: Option<Color>,
@@ -63,6 +87,17 @@ pub struct ElementInfo {
     pub text_style: Option<ResolvedTextStyle>,
     /// Padding plus border `[left, top, right, bottom]` in window points: text draws inside it.
     pub inset: [f32; 4],
+    /// Authored margin `[left, top, right, bottom]` resolved to window points (`[0.0; 4]` on
+    /// exiting or synthetic entries). Matches [`Self::inset`]'s edge order, with horizontal edges
+    /// swapped for flowing children inside an RTL parent.
+    pub margin: [f32; 4],
+    /// Authored flex layout properties for live `Display::Flex` elements; `None` for grid, block,
+    /// hidden, exiting, and synthetic entries.
+    pub layout: Option<FlexInfo>,
+    /// Innermost enclosing [`memo`](crate::memo) or [`region`](crate::region) full nested path
+    /// (e.g. `"outer/inner"`) and env-mixed version hash. Internal `cached()` wrappers are omitted;
+    /// `None` outside any memo/region or on synthetic entries.
+    pub memo: Option<(String, u64)>,
     /// Laid-out text `[width, height]` in window points (`None` for non-text elements and secure text).
     pub text_size: Option<[f32; 2]>,
     /// Whether this text element wraps lines ([`El::wrap`]).
@@ -107,6 +142,12 @@ pub struct ElementInfo {
     /// On the focused text field, unless secure: its selection's anchor and focus, UTF-8 bytes
     /// of its text (equal for a caret).
     pub edit_range: Option<[usize; 2]>,
+    /// On the focused text field, unless secure: active IME composition byte range `[start, end]`
+    /// inside the field's display text (`None` when not composing).
+    pub preedit_range: Option<[usize; 2]>,
+    /// Horizontal scroll offset in logical points of a focused single-line text field (`0.0`
+    /// when un-scrolled, blurred, secure, or not a single-line field).
+    pub single_line_scroll: f32,
     /// Dragging it starts an OS drag ([`El::drag_out`]).
     pub drag_out: bool,
     /// Its tooltip and accessibility help ([`El::help`]).
@@ -122,14 +163,24 @@ pub struct ElementInfo {
     pub expanded: Option<bool>,
     /// A selected item of a list, tree, table or group ([`El::focus_selected`]).
     pub item_selected: bool,
-    /// How far [`El::sticky_top`], [`El::sticky_bottom`] or [`El::sticky_left`] moved it from
-    /// where scrolling put it this frame, in points: down for a stuck header, up for a stuck
-    /// footer, right for a stuck left element, 0 when it isn't stuck. `rect` already includes it.
+    /// Whether the element is still changing ([`El::busy`], ARIA `aria-busy`).
+    pub busy: bool,
+    /// How far [`El::sticky_top`], [`El::sticky_bottom`], [`El::sticky_left`] or
+    /// [`El::sticky_right`] moved it from where scrolling put it this frame, in points: vertical
+    /// shift when non-zero, otherwise horizontal shift (for backward compatibility; see
+    /// `stuck_xy` for simultaneous two-axis sticky shifts). `rect` already includes it.
     pub stuck: f32,
-    /// True when this visible [`El::system_material`](crate::El::system_material) element
-    /// exceeded the window's native material cap ([`App::max_native_materials`](crate::App::max_native_materials),
-    /// default [`MAX_NATIVE_MATERIALS`](crate::MAX_NATIVE_MATERIALS)) on the last frame and drew
-    /// its fallback fill instead.
+    /// Per-axis sticky shift `[dx, dy]` this frame, in points: positive `dx` shifts right
+    /// (`sticky_left` in LTR or `sticky_right` mirrored in RTL), negative `dx` shifts left
+    /// (`sticky_right` in LTR or `sticky_left` mirrored in RTL), positive `dy` shifts down
+    /// (`sticky_top`), negative `dy` shifts up (`sticky_bottom`). `[0.0, 0.0]` when not stuck.
+    /// `rect` already includes it.
+    pub stuck_xy: [f32; 2],
+    /// True when this visible [`El::system_material`](crate::El::system_material) element fell
+    /// back to its solid fallback fill on the last frame — either because it exceeded the window's
+    /// native material cap ([`App::max_native_materials`](crate::App::max_native_materials),
+    /// default [`MAX_NATIVE_MATERIALS`](crate::MAX_NATIVE_MATERIALS)) or during
+    /// [`Runtime::frame_snapshot`](crate::Runtime::frame_snapshot).
     pub material_fallback: bool,
 }
 
@@ -152,15 +203,20 @@ pub struct MatchedHandover {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pose {
     rotation: f32,
+    rotate_y: f32,
+    rotate_x: f32,
     scale: f32,
     shadows: Vec<crate::el::Shadow>,
     moving: bool,
 }
 
 impl Pose {
-    /// The element's own presented `El::rotate`, in radians clockwise. Ancestors' turns are not
-    /// included.
+    /// Own presented `El::rotate`, in radians clockwise (excluding ancestors).
     pub fn rotation(&self) -> f32 { self.rotation }
+    /// Own presented `El::rotate_y` / `El::live_rotate_y`, in radians about Y (excluding ancestors).
+    pub fn rotate_y(&self) -> f32 { self.rotate_y }
+    /// Own presented `El::rotate_x` / `El::live_rotate_x`, in radians about X (excluding ancestors).
+    pub fn rotate_x(&self) -> f32 { self.rotate_x }
     /// Effective uniform scale, ancestors included (as [`ElementInfo::scale`]).
     pub fn scale(&self) -> f32 { self.scale }
     /// The element's presented shadows: `El::box_shadow` at their current sprung geometry and
@@ -171,67 +227,19 @@ impl Pose {
     pub fn moving(&self) -> bool { self.moving }
 }
 
-impl types::TreeState {
-    /// Authored geometry goals, before scroll and spring sampling, in parent space.
-    pub(crate) fn trace_goals(&self) -> impl Iterator<Item = (&str, [f32; 7])> {
-        self.nodes.iter().map(|n| (n.path.as_str(), [n.local.x, n.local.y, n.local.w, n.local.h, n.vis.offset[0], n.vis.offset[1], n.static_scale]))
-    }
-
-    /// Elements that draw nothing and hold nothing: no paint of their own, no text, no field,
-    /// no focus, no children. Hit and hover zones, spacers. A trace flags them: nobody can see
-    /// them come, go or move.
-    pub(crate) fn blank_leaves(&self) -> HashSet<&str> {
-        let mut parents = vec![false; self.nodes.len()];
-        for n in &self.nodes {
-            if let Some(p) = n.parent { parents[p] = true; }
-        }
-        self.nodes.iter().enumerate().filter(|&(i, n)| {
-            let v = &n.vis;
-            !parents[i] && n.text.is_none() && n.input.is_none() && !n.focus.enabled && n.material.is_none()
-                && v.fill.a == 0.0 && (v.border_width() == 0.0 || v.border().a == 0.0 && v.border_bottom.is_none_or(|c| c.a == 0.0) && n.focus.border.is_none_or(|c| c.a == 0.0))
-                && v.shadows.is_empty() && v.surface.is_none() && v.icon.is_none() && v.gradient.is_none() && v.radial.is_none()
-                && v.outline.is_none() && !v.has_shape() && v.grid.is_none() && v.pixels.is_none() && v.web_image.is_none() && v.effect.is_none()
-                && v.hover().a == 0.0 && v.press().a == 0.0
-        }).map(|(_, n)| n.path.as_str()).collect()
-    }
-
-    /// Video elements' playback state by element path, for `--tree`.
-    pub(crate) fn videos(&self) -> HashMap<String, crate::video::Snapshot> {
-        self.nodes.iter()
-            .filter_map(|n| Some((n.path.clone(), n.vis.surface.as_ref()?.0.video()?.snapshot())))
-            .collect()
-    }
-
-    /// Whether an element path contains secure text, hidden or revealed. Accessibility
-    /// adapters should use this alongside [`Runtime::elements`] to report protected content.
-    /// Unknown paths (including synthetic flight/link paths) return false.
-    pub(crate) fn element_is_secure(&self, path: &str) -> bool {
-        self.nodes.iter().find(|n| n.path == path).is_some_and(Node::is_secure)
-    }
-
-    /// Effective static layer opacity ([`El::layer_opacity`]) for node `i`: its own value
-    /// multiplied by every ancestor's, clamped to `0.0..=1.0`.
-    pub(crate) fn effective_layer_opacity(&self, i: usize) -> f32 {
-        std::iter::successors(Some(i), |&j| self.nodes[j].parent)
-            .map(|j| self.nodes[j].vis.layer_opacity)
-            .product::<f32>()
-            .clamp(0.0, 1.0)
-    }
-}
-
 impl RuntimeCore {
     /// Tracks the last tick sampled, by element path and property name: what spent this
     /// frame animating. Tracks of nodes no longer in the tree report their node id.
     pub(crate) fn touched_tracks(&self) -> Vec<(String, &'static str, bool)> {
         let store = self.scene.store();
         let mut out: Vec<_> = store.touched_tracks().map(|(track, node, p)| {
-            let path = self.tree.node_by_id(node).map_or_else(|| format!("node:{}", node.0), |n| n.path.clone());
+            let path = self.tree.node_by_id(node).map_or_else(|| format!("node:{}", node.0), |n| n.path.to_string());
             (path, prop_name(p.0), store.is_active(track))
         }).collect();
         // A growth row's feathered edge (`GrowTrack::mask`) paints as it eases out, after its height
         // has landed: it is a track of its own here.
         out.extend(self.motion.grows.iter().filter(|(_, g)| g.mask > 0.01).filter_map(|(&id, _)| {
-            self.tree.node_by_id(id).map(|n| (n.path.clone(), "mask", true))
+            self.tree.node_by_id(id).map(|n| (n.path.to_string(), "mask", true))
         }));
         out.sort();
         out.dedup();
@@ -244,7 +252,22 @@ impl RuntimeCore {
         let Some(h) = self.paint.inh_scratch.get(i) else { return v };
         let [x, y] = v.map(|c| c * h.scale);
         match h.turn.checked_sub(1).and_then(|k| self.paint.turn_scratch.get(k as usize)) {
-            Some(t) => [t.mat[0] * x + t.mat[1] * y, t.mat[2] * x + t.mat[3] * y],
+            Some(t) => {
+                let [wx, wy] = t.map_vector_f64([f64::from(x), f64::from(y)]);
+                [wx as f32, wy as f32]
+            }
+            None => [x, y],
+        }
+    }
+
+    /// Wide `f64` counterpart to [`Self::content_to_window`] preserving sub-point scroll shifts
+    /// past `2^24` points for accessibility transforms and bounds.
+    pub(crate) fn content_to_window_f64(&self, i: usize, v: [f64; 2]) -> [f64; 2] {
+        let Some(h) = self.paint.inh_scratch.get(i) else { return v };
+        let k = f64::from(h.scale);
+        let [x, y] = [v[0] * k, v[1] * k];
+        match h.turn.checked_sub(1).and_then(|t_idx| self.paint.turn_scratch.get(t_idx as usize)) {
+            Some(t) => t.map_vector_f64([x, y]),
             None => [x, y],
         }
     }
@@ -264,23 +287,46 @@ impl RuntimeCore {
         }).collect()
     }
 
+    /// Per-viewport vertical scroll snapshots for `motion_gate` recording.
+    pub(crate) fn scroll_samples(&self) -> Vec<crate::motion_gate::check::ScrollSample> {
+        let mut out = Vec::new();
+        for (i, n) in self.tree.nodes.iter().enumerate() {
+            if n.scroll.is_none() || !n.scroll_axes.y() || self.subtree_exiting(i) {
+                continue;
+            }
+            let Some(st) = self.scroll.scrolls.get(&n.id) else { continue };
+            let offset_y = match st.drawn {
+                PixelHold::Unseen => st.offset as f32 + st.slack.height(),
+                other => other.y() as f32,
+            };
+            out.push(crate::motion_gate::check::ScrollSample {
+                path: n.path.to_string(),
+                offset_y,
+                max_y: st.max as f32,
+                pinned: st.pinned(),
+            });
+        }
+        out
+    }
+
     pub fn elements(&self) -> Vec<ElementInfo> {
         #[cfg(test)]
         ELEMENTS_BUILDS.with(|c| c.set(c.get() + 1));
         fn intent(n: &Node) -> u32 {
             n.live.iter().filter(|b| b.enter.is_none()).fold(0, |bits, b| bits | match b.property {
                 crate::live::Property::Offset => 1,
-                crate::live::Property::Scale | crate::live::Property::Rotation | crate::live::Property::Rect => 1 | 2,
+                crate::live::Property::Scale | crate::live::Property::Rotation | crate::live::Property::RotateY | crate::live::Property::RotateX | crate::live::Property::Rect | crate::live::Property::WidthFrac | crate::live::Property::HeightFrac | crate::live::Property::Width | crate::live::Property::Height => 1 | 2,
                 crate::live::Property::Opacity => 4,
                 _ => 0,
             })
         }
         let store = self.scene.store();
         let animating = |id: NodeId| store.is_animating(id, prop::FRAME) || store.is_animating(id, prop::TRAVEL)
-            || store.is_animating(id, prop::PRESENCE) || store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::SCALE) || store.is_animating(id, P_PRESS_SCALE) || store.is_animating(id, P_PRESS_OX) || store.is_animating(id, P_PRESS_OY)
-            || store.is_animating(id, P_SCALE) || store.is_animating(id, prop::ROTATION) || paint_pose_springing(store, id)
-            || (!self.reduced_motion && self.motion.loop_active(id, store.node_time(id)));
+            || store.is_animating(id, prop::PRESENCE) || store.is_animating(id, prop::PRESENCE_OPACITY) || store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::SCALE) || store.is_animating(id, P_PRESS_SCALE) || store.is_animating(id, P_HOVER_SCALE) || store.is_animating(id, P_GROUP_SCALE) || store.is_animating(id, P_PRESS_OX) || store.is_animating(id, P_PRESS_OY)
+            || store.is_animating(id, P_SCALE) || store.is_animating(id, P_W_FRAC) || store.is_animating(id, P_H_FRAC) || store.is_animating(id, P_LIVE_W) || store.is_animating(id, P_LIVE_H) || store.is_animating(id, prop::ROTATION) || store.is_animating(id, P_ROTATE_Y) || store.is_animating(id, P_ROTATE_X) || paint_pose_springing(store, id)
+            || self.motion.loop_runs(id, store.node_time(id), self.reduced_motion);
         let sel_ranges = self.selection_ranges();
+        let (sem_view, rels) = (self.semantic_view(), crate::a11y::key_index::Relations::lazy());
         let mut elements: Vec<_> = self.tree.nodes
             .iter()
             .enumerate()
@@ -289,7 +335,7 @@ impl RuntimeCore {
                 let exiting = self.subtree_exiting(i);
                 let flight = self.motion.flights().iter().find(|f| f.lands(&n.path, n.key.as_deref()));
                 let mut moving = flight.is_some() || animating(n.id) || self.motion.grows.get(&n.id).is_some_and(|g| g.moving());
-                let drawn = self.paint.drawn.get(i).copied().unwrap_or([p.rect.x, p.rect.y, p.rect.w, p.rect.h]);
+                let drawn = self.offset_xywh_for_presented(i, self.paint.drawn.get(i).copied().unwrap_or_else(|| [p.rect.x, p.rect.y + self.root_y_offset(), p.rect.w, p.rect.h]));
                 // A flight carries the destination's laid-out text, which can be narrower than
                 // its box. Report the box carried along with it, so the element lands on its own
                 // frame instead of jumping out to it when the flight ends.
@@ -299,13 +345,15 @@ impl RuntimeCore {
                     [c.x + (drawn[0] - d.x) * zx, c.y + (drawn[1] - d.y) * zy, drawn[2] * zx, drawn[3] * zy]
                 });
                 let s = self.env.scale;
-                let clip = if self.motion.launches().flying(n.id) { NO_CLIP } else {
-                    flight.map_or_else(|| self.screen_clip_of_parent(n.parent), |f| f.clip.map(|v| v * s))
+                let clip = match flight {
+                    Some(f) if !self.motion.launches().flying(n.id) => f.clip.map(|v| v * s),
+                    _ => self.presented_node_clip_px(i, rect[1]),
                 };
                 let (x0, y0) = (rect[0].max(clip[0] / s), rect[1].max(clip[1] / s));
                 let (x1, y1) = ((rect[0] + rect[2]).min(clip[2] / s), (rect[1] + rect[3]).min(clip[3] / s));
                 let visible = [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)];
                 let revealing = flight.is_some() || self.motion.reveal_fading(n.id);
+                let mut disabled = n.a11y.disabled || n.focus.disabled;
                 let mut in_growing_row = false;
                 let mut scrolling = false;
                 let mut scrolled = [0.0; 2];
@@ -316,12 +364,12 @@ impl RuntimeCore {
                 }
                 // A group_opacity swap under an instant hover group is a deliberate cut (Beta's
                 // status/close swap), for it and what it contains: opacity and transition intent.
-                let up = |from: Option<usize>| std::iter::successors(from, |&pi| self.tree.nodes[pi].parent);
+                let up = |from: Option<usize>| std::iter::successors(from, |&pi| self.tree.nodes[pi].parent());
                 if let Some(gi) = up(Some(i)).find(|&j| self.tree.nodes[j].vis.group_opacity.is_some()) {
-                    let group = up(self.tree.nodes[gi].parent)
+                    let group = up(self.tree.nodes[gi].parent())
                         .map(|pi| &self.tree.nodes[pi])
                         .find(|g| g.vis.tracks_hover_paint() || g.vis_flags.hover_group());
-                    if group.and_then(|g| g.hover_motion()).is_some_and(|(e, x)| [e, x].iter().any(|a| matches!(a.curve, rune_motion::Curve::Instant))) {
+                    if group.and_then(|g| g.hover_motion(&self.tree.tables)).is_some_and(|(e, x)| [e, x].iter().any(|a| matches!(a.curve, rune_motion::Curve::Instant))) {
                         live_intent |= 4 | 16;
                     }
                 }
@@ -336,20 +384,23 @@ impl RuntimeCore {
                         Some((k, turn)) => {
                             let [x, y] = v.map(|c| c * k);
                             match turn.checked_sub(1).and_then(|t| self.paint.turn_scratch.get(t as usize)) {
-                                Some(t) => [t.mat[0] * x + t.mat[1] * y, t.mat[2] * x + t.mat[3] * y],
+                                Some(t) => {
+                                    let [wx, wy] = t.map_vector_f64([f64::from(x), f64::from(y)]);
+                                    [wx as f32, wy as f32]
+                                }
                                 None => [x, y],
                             }
                         }
                         None => at.map_or(v, |at| self.content_to_window(at, v)),
                     };
                     if j != i && let Some(st) = self.scroll.scrolls.get(&self.tree.nodes[j].id) {
-                        let [x, y] = to_window(Some(j), [st.drawn_x, st.drawn.y()]);
+                        let [x, y] = to_window(Some(j), [st.drawn_x, st.drawn.y() as f32]);
                         scrolled = [scrolled[0] + x, scrolled[1] + y];
                     }
                     // A launch, and what it carries, leaves under the offsets it launched against
                     // and takes on the scroll's only as it lands.
                     let id = self.tree.nodes[j].id;
-                    let parent = self.tree.nodes[j].parent;
+                    let parent = self.tree.nodes[j].parent();
                     let fix = self.motion.launches().carried(&self.scene, id);
                     if fix != [0.0; 2] {
                         let k = parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or(1.0, |h| self.paint.inh_cold_of(h).still.0);
@@ -367,6 +418,7 @@ impl RuntimeCore {
                     if steps >= self.tree.nodes.len() { break; }
                     let Some(pi) = step_up(&self.tree.nodes, j) else { break };
                     let p = &self.tree.nodes[pi];
+                    disabled |= p.a11y.disabled || p.focus.disabled;
                     moving |= animating(p.id)
                         || self.motion.stacks.get(&p.id).is_some_and(|s| s.moving)
                         || self.scroll.scrolls.get(&p.id).is_some_and(|s| s.slack.moving() || s.glide().is_some());
@@ -375,59 +427,78 @@ impl RuntimeCore {
                     in_growing_row |= self.motion.grows.get(&p.id).is_some_and(|g| g.moving());
                     j = pi;
                 }
-                let secure = n.is_secure();
+                let secure = self.tree.node_is_secure(i);
                 let text_size = (!secure).then(|| {
-                    let spec = n.text.as_deref()?;
+                    let spec = n.text_spec()?;
                     if let (Some(r), Some((_, at))) = (&n.run_layout, &spec.cold.advance_in)
                         && let Some(w) = r.advance(*at, s)
                     {
                         return Some([w, crate::text::spec_height(&r.layout, spec.style, s, spec.exact_lines) / s]);
                     }
-                    let laid = n.text_layout.as_ref()?;
+                    let laid = n.text_layout()?;
                     let l = laid.view();
-                    let w = text_width(if spec.wrap { l.width() } else { l.full_width() }) / s;
-                    let h = l.spec_height(spec.style, s, spec.exact_lines) / s;
+                    // Parley shapes an empty string as a synthetic space to hold line metrics;
+                    // without inline boxes, an empty text node has zero laid-out width.
+                    let w = if spec.display_str(n.input.as_deref()).is_empty() && spec.cold.inline_boxes.is_empty() {
+                        0.0
+                    } else {
+                        text_width(if spec.wrap { l.width() } else { l.full_width() }) / s
+                    };
+                    let h = l.spec_height_with_mode(spec.style, s, spec.exact_lines, spec.cold.line_height_mode) / s;
                     Some([w, h])
                 }).flatten();
+                let layout_info = if !exiting
+                    && i < self.commit.memo.present_len
+                    && self.commit.layout.mounted_node_index(n.id.0).is_some()
+                {
+                    let parent_node = n.parent().and_then(|pi| self.tree.nodes.get(pi));
+                    inspect::margin_and_flex(self.commit.layout.style(n.taffy), n, parent_node, &self.tree.tables, self.viewport.0)
+                } else {
+                    ([0.0; 4], None)
+                };
                 Some(ElementInfo {
                     trace_name: n.trace_name,
                     trace_namespace: n.trace_namespace,
                     loop_phase: self.motion.loop_track(n.id).map(|l| {
-                        if self.reduced_motion && !l.is_finite() { 0.0 }
+                        if l.held(self.reduced_motion) && !l.is_finite() { 0.0 }
                         else { l.phase(self.scene.store().node_time(n.id)) }
                     }),
                     focusable: self.can_focus(i),
                     focused: self.kbd.focus.path() == Some(&n.path),
                     focus_visible: self.kbd.focus.keyboard() && self.kbd.focus.path() == Some(&n.path),
                     inert: !self.allowed(i) || exiting,
+                    disabled,
                     exiting,
-                    path: n.path.clone(),
-                    key: n.key.clone(),
-                    role: n.role,
-                    label: n.label.as_deref().map(str::to_owned),
-                    text: match &n.text {
-                        Some(t) => (!secure).then(|| t.source_text().to_owned()),
+                    flying: self.motion.launches().flying(n.id),
+                    path: n.path.to_string(),
+                    key: n.key.as_deref().map(str::to_owned),
+                    test_id: n.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty()).map(str::to_owned),
+                    role: n.role(),
+                    label: (!secure).then(|| n.label.as_deref().map(str::to_owned)).flatten(),
+                    accessible_name: crate::a11y::node::accessible_name(sem_view, i, &rels),
+                    text: match &n.text() {
+                        Some(t) => (!secure).then(|| t.source_text_for(n.input.as_deref()).to_owned()),
                         // A text built from several (a rolling label's glyphs) reads as its label.
-                        None => (!secure).then(|| n.label.as_deref().map(str::to_owned)).flatten().filter(|_| n.role == "text"),
+                        None => (!secure).then(|| n.label.as_deref().map(str::to_owned)).flatten().filter(|_| n.role() == "text"),
                     },
                     rect,
                     target: [n.target[0], n.target[1], n.target[2] - n.target[0], n.target[3] - n.target[1]],
                     opacity: flight.map_or_else(|| self.paint.inh_scratch.get(i).map_or(p.opacity, |h| h.opacity), |f| f.target_alpha),
                     layer_opacity: if flight.is_some() { 1.0 } else { self.tree.effective_layer_opacity(i) },
-                    scale: if flight.is_some() { 1.0 } else { self.paint.inh_scratch.get(i).map_or(p.transform.scale.x, |h| h.scale) },
+                    scale: if flight.is_some() { 1.0 } else { self.effective_element_scale(i, p.transform.scale.x) },
                     blur: if flight.is_some() { 0.0 } else { self.paint.inh_scratch.get(i).map_or(p.blur, |h| self.paint.inh_cold_of(h).blur) },
                     backdrop_blur: if flight.is_some() || self.host.system_reduced_transparency { 0.0 } else { n.vis.backdrop_blur },
                     radius: p.radius.0[0],
                     fill: self.color(n.id, P_FILL, n.vis.fill),
+                    effective_fill: self.effective_surface_fill(i),
                     border_color: (n.vis.border_width() > 0.0).then(|| self.color(n.id, P_BORDER, n.vis.border())),
                     text_color: paint_tracks::text_color(n)
                         .map(|c| paint_tracks::group_tint(n, self.color(n.id, P_TEXT, c), group_lit(&self.scene, n, self.paint.inh_scratch.get(i).map_or(0.0, |h| h.group)))),
-                    text_style: n.text.as_deref().map(|spec| {
+                    text_style: n.text_spec().map(|spec| {
                         let family = if secure {
                             self.text.resolved_family(spec.style.family)
                         } else {
-                            n.text_layout
-                                .as_ref()
+                            n.text_layout()
                                 .and_then(crate::text::resolved_family_of)
                                 .or_else(|| self.text.resolved_family(spec.style.family))
                         };
@@ -440,11 +511,14 @@ impl RuntimeCore {
                             italic: spec.style.italic,
                         }
                     }),
-                    inset: n.inset,
+                    inset: self.tree.tables.node_inset(n),
+                    margin: layout_info.0,
+                    layout: layout_info.1,
+                    memo: inspect::innermost_memo(&self.tree.nodes, i),
                     text_size,
-                    wrap: n.text.as_ref().is_some_and(|t| t.wrap),
-                    truncate: n.text.as_ref().is_some_and(|t| t.truncate || t.truncate_fade || t.max_lines > 0),
-                    text_cut: !secure && n.text_cut(s),
+                    wrap: n.text().is_some_and(|t| t.wrap),
+                    truncate: n.text().is_some_and(|t| t.truncate || t.truncate_fade || t.max_lines > 0),
+                    text_cut: !secure && n.text_cut(&self.tree.tables, s),
                     clips: n.scroll.is_some() || n.vis.clip.is_some() || n.vis.clip_radius.is_some() || !p.mask.is_none(),
                     scroll_axes: [n.scroll.is_some() && n.scroll_axes.x(), n.scroll.is_some() && n.scroll_axes.y()],
                     raised: n.vis_flags.raise(),
@@ -452,7 +526,7 @@ impl RuntimeCore {
                         else { self.scene.get(n.id, P_HOVER).unwrap_or(0.0) },
                     press: self.scene.get(n.id, P_PRESS).unwrap_or(0.0),
                     moving,
-                    parent: n.parent,
+                    parent: n.parent(),
                     visible,
                     revealing,
                     in_growing_row,
@@ -460,21 +534,29 @@ impl RuntimeCore {
                     scrolled,
                     live_intent,
                     caret: self.caret_rect(&self.tree.nodes, i),
-                    edit_range: n.input.as_ref().filter(|inp| inp.edit.focused && !inp.edit.is_secure()).map(|inp| [inp.edit.anchor, inp.edit.focus]),
+                    edit_range: n.input.as_ref().filter(|inp| !secure && inp.edit.focused && !inp.edit.is_secure()).map(|inp| [inp.edit.anchor, inp.edit.focus]),
+                    preedit_range: n.input.as_ref().filter(|inp| !secure && inp.edit.focused && !inp.edit.is_secure()).and_then(|inp| {
+                        let (p, _) = inp.edit.preedit()?;
+                        let start = inp.edit.display_preedit_start();
+                        Some([start, start + p.len()])
+                    }),
+                    single_line_scroll: n.input.as_ref().filter(|inp| !secure && inp.single_line && inp.edit.focused && !inp.edit.is_secure()).map_or(0.0, |_| self.edit.single_line_scroll(&n.path)),
                     drag_out: n.handlers.drag_out.is_some(),
-                    help: n.help.as_deref().filter(|_| !n.help_cut || n.text_cut(s)).map(|h| crate::el::help_words(h).into_owned()),
-                    description: n.a11y.more.as_deref().and_then(|m| m.description.as_deref()).filter(|d| !d.is_empty()).map(str::to_owned),
-                    selected: n.text.as_ref().filter(|t| t.selectable && !secure).and_then(|t| {
+                    help: (!secure).then(|| self.node_help_text(i).map(|h| crate::el::help_words(h).into_owned())).flatten(),
+                    description: (!secure).then(|| n.a11y.more.as_deref().and_then(|m| m.description.as_deref()).filter(|d| !d.is_empty()).map(str::to_owned)).flatten(),
+                    selected: n.text().filter(|t| t.selectable && !secure).and_then(|t| {
                         let (a, b) = selectable::range_in(&sel_ranges, i)?;
                         t.copy_slice(a as u32, b as u32)
                     }),
                     level: n.a11y.level,
                     expanded: n.a11y.expanded,
                     item_selected: n.focus.selected,
-                    stuck: self.scroll.stuck.get(i).copied().unwrap_or(0.0),
+                    busy: n.a11y.more.as_deref().is_some_and(|m| m.busy),
+                    stuck: sticky::scalar_stuck(self.scroll.stuck.get(i).copied().unwrap_or([0.0; 2])),
+                    stuck_xy: self.scroll.stuck.get(i).copied().unwrap_or([0.0; 2]),
                     material_fallback: self.paint.material_fallback(n.id),
-                    virtual_extent: self.commit.virtuals.contains_key(&n.path) && n.vis.fill.a == 0.0
-                        && n.vis.border_width() == 0.0 && n.vis.shadows.is_empty() && n.text.is_none() && n.vis.icon.is_none(),
+                    virtual_extent: self.commit.virtuals.contains_key(n.path.as_str()) && n.vis.fill.a == 0.0
+                        && n.vis.border_width() == 0.0 && n.vis.shadows.is_empty() && n.text().is_none() && n.vis.icon.is_none(),
                 })
             })
             .collect();
@@ -487,16 +569,16 @@ impl RuntimeCore {
                 trace_name: None,
                 trace_namespace: None,
                 loop_phase: None,
-                focusable: false, focused: false, focus_visible: false, inert: true, exiting: false,
-                key: Some(path.clone()), path, role: "text", label: None, text: None,
+                focusable: false, focused: false, focus_visible: false, inert: true, disabled: false, exiting: false, flying: true,
+                key: Some(path.clone()), test_id: None, path, role: "text", label: None, accessible_name: None, text: None,
                 rect: [r.x, r.y, r.w, r.h], target: [t.x, t.y, t.w, t.h],
-                opacity: f.source_alpha, layer_opacity: 1.0, scale: 1.0, blur: 0.0, backdrop_blur: 0.0, radius: 0.0, fill: Color::TRANSPARENT, border_color: None, text_color: None, text_style: None,
-                inset: [0.0; 4], text_size: None, wrap: false, truncate: false, text_cut: false, clips: false, scroll_axes: [false, false], raised: false,
+                opacity: f.source_alpha, layer_opacity: 1.0, scale: 1.0, blur: 0.0, backdrop_blur: 0.0, radius: 0.0, fill: Color::TRANSPARENT, effective_fill: None, border_color: None, text_color: None, text_style: None,
+                inset: [0.0; 4], margin: [0.0; 4], layout: None, memo: None, text_size: None, wrap: false, truncate: false, text_cut: false, clips: false, scroll_axes: [false, false], raised: false,
                 hover: 0.0, press: 0.0, moving: true, parent: None,
                 visible: [r.x.max(c[0]), r.y.max(c[1]), (r.edges()[2].min(c[2]) - r.x.max(c[0])).max(0.0),
                     (r.edges()[3].min(c[3]) - r.y.max(c[1])).max(0.0)],
-                revealing: true, in_growing_row: false, scrolling: false, scrolled: [0.0; 2], virtual_extent: false, live_intent: 0, caret: None, edit_range: None, drag_out: false,
-                help: None, description: None, selected: None, level: None, expanded: None, item_selected: false, stuck: 0.0, material_fallback: false,
+                revealing: true, in_growing_row: false, scrolling: false, scrolled: [0.0; 2], virtual_extent: false, live_intent: 0, caret: None, edit_range: None, preedit_range: None, single_line_scroll: 0.0, drag_out: false,
+                help: None, description: None, selected: None, level: None, expanded: None, item_selected: false, busy: false, stuck: 0.0, stuck_xy: [0.0; 2], material_fallback: false,
             });
         }
         self.link_elements(&mut elements);
@@ -504,186 +586,67 @@ impl RuntimeCore {
         elements
     }
 
-    /// Index of the first live (non-exiting, mounted) node matching `key` within optional ancestor
-    /// `scope`. Matches [`Node::named`] (key, full path, or keyed-ancestor suffix such as
-    /// `slider/knob`) and `/`-separated path suffixes.
-    pub(crate) fn live_named(&self, scope: Option<&str>, key: &str) -> Option<usize> {
-        if key.is_empty() { return None; }
-        let has_slash = key.contains('/');
-        (0..self.tree.nodes.len()).find(|&i| {
-            let n = &self.tree.nodes[i];
-            let matched = n.named(key)
-                || (has_slash && (n.path.strip_suffix(key).is_some_and(|head| head.ends_with('/')) || keyed_suffix(&n.path, key)));
-            matched && !self.subtree_exiting(i) && !self.subtree_unmounted(i)
-                && n.parent.is_none_or(|p| in_scope(&self.tree.nodes[p].path, scope))
-        })
-    }
-
-    /// Centre of the first element whose key is `key`, or whose path ends with `key` when it
-    /// contains a `/` (e.g. `slider/knob`), in points. Elements without keys between them don't
-    /// count, so `slider/knob` finds a knob inside unkeyed rows inside the slider. Failing that,
-    /// the first line box of the link (`El::link`) or highlight (`El::text_highlight`) keyed
-    /// `key`. Exiting elements and their children are gone here; [`Runtime::presented`] still
-    /// reads them.
-    pub fn find(&self, key: &str) -> Option<(f32, f32)> {
-        let Some(i) = self.live_named(None, key) else { return self.find_link(key).or_else(|| self.find_highlight(key)) };
-        let r = self.paint.drawn.get(i).copied()?;
-        Some((r[0] + r[2] * 0.5, r[1] + r[3] * 0.5))
-    }
-    /// The box a press on the element keyed `key` lands in as of the last frame, in window points
-    /// (x, y, width, height): its drawn box inside its ancestors' clips, grown to its
-    /// [`El::min_hit`](crate::El::min_hit). `None` where it takes no input or is not drawn. A
-    /// driver or a test reads it; what is drawn above it may still take the press first.
-    pub fn hit_rect(&self, key: &str) -> Option<[f32; 4]> {
-        let id = self.tree.nodes[self.live_named(None, key)?].id;
-        self.grown_hits().iter().chain(self.hit.hits()).find(|(hit, _)| *hit == id).map(|&(_, r)| [r[0], r[1], r[2] - r[0], r[3] - r[1]])
-    }
-    /// Where a script event aimed at `key` lands, in points: the centre of the part of the element
-    /// that is shown, its drawn box inside its ancestors' clips and the window. An element taller
-    /// than its scroll viewport, or partly scrolled out, is hit where it can be seen and not at a
-    /// centre that lies outside the window. `Err` names the key, its box and what is shown of the
-    /// window when no part of the element is shown: an event sent there reaches nothing, and the
-    /// script would end as if it had acted. A link or highlight keyed `key`, and an element in a
-    /// rotated subtree, keep [`Runtime::find`]'s point.
-    pub(crate) fn find_shown(&self, key: &str) -> Result<(f32, f32), String> {
-        let Some(i) = self.live_named(None, key) else {
-            return self.find_link(key).or_else(|| self.find_highlight(key)).ok_or_else(|| format!("no element with key {key:?}"));
-        };
-        let Some(r) = self.paint.drawn.get(i).copied() else { return Err(format!("no element with key {key:?}")) };
-        if self.paint.inh_scratch.get(i).is_some_and(|h| h.turn != 0) {
-            return Ok((r[0] + r[2] * 0.5, r[1] + r[3] * 0.5));
+    /// Runs queued pick/element/damage/GPU reads and returns whether any callback dirtied commit.
+    #[inline]
+    pub(super) fn run_pick_reads(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) -> bool {
+        let Some(cold) = tx.cold() else { return false };
+        if cold.pick_reads.is_empty() && cold.highlight_reads.is_empty() && cold.gpu_resource_reads.is_empty() {
+            return false;
         }
-        let edges = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
-        let clip = self.tree.nodes[i].parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / self.env.scale);
-        let window = [0.0, 0.0, self.viewport.0, self.viewport.1];
-        let shown = intersect(intersect(edges, clip), window);
-        // An element with no width or height of its own (an anchor) is shown when its line is.
-        let across = shown[2] > shown[0] || (r[2] == 0.0 && shown[2] >= shown[0]);
-        let down = shown[3] > shown[1] || (r[3] == 0.0 && shown[3] >= shown[1]);
-        if across && down {
-            return Ok(((shown[0] + shown[2]) * 0.5, (shown[1] + shown[3]) * 0.5));
-        }
-        let within = intersect(clip, window);
-        Err(format!(
-            "the element with key {key:?} is not shown: its box [{}, {}, {}, {}] (x, y, width, height) lies outside what is drawn of the window [{}, {}, {}, {}]; scroll it into view first, or aim at a point with \"x\" and \"y\"",
-            r[0], r[1], r[2], r[3], within[0], within[1], (within[2] - within[0]).max(0.0), (within[3] - within[1]).max(0.0),
-        ))
+        self.run_pick_reads_cold(app, tx)
     }
 
-    /// Index of the first node matching `selector` (key or key path) that is still presented in
-    /// `self.scene` (exiting or not; unmounted nodes awaiting `prune_exited` are skipped so
-    /// [`Self::presented`] and [`Self::presented_pose`] agree with [`Self::elements`] and paint).
-    fn presented_index(&self, selector: &str) -> Option<usize> {
-        self.tree.nodes.iter().enumerate().position(|(i, n)| {
-            crate::flight::selects(selector, &n.path, n.key.as_deref())
-                && self.scene.presented(n.id).is_some()
-                && !self.subtree_unmounted(i)
-        })
-    }
-
-    /// Drawn rect `[x, y, w, h]` in points and effective opacity (ancestors included) of the
-    /// element keyed `key` (or key path such as `card-2/title`), exiting or not, as of the last
-    /// frame.
-    pub fn presented(&self, key: &str) -> Option<([f32; 4], f32)> {
-        let i = self.presented_index(key)?;
-        Some((*self.paint.drawn.get(i)?, self.paint.inh_scratch.get(i)?.opacity))
-    }
-
-    /// Authored key of the non-exiting presented focused element, or the focused inline link's
-    /// id, matching `self.elements().into_iter().find(|e| e.focused && !e.exiting).and_then(|e| e.key)`
-    /// without building the inspection list.
-    pub fn presented_focus_key(&self) -> Option<&str> {
-        let path = self.kbd.focus.path()?;
-        let (i, n) = self.tree.nodes.iter().enumerate().find(|&(i, n)| {
-            n.path == path && !self.subtree_exiting(i) && self.scene.presented(n.id).is_some()
-        })?;
-        if let Some(spec) = n.text.as_ref().filter(|t| !t.cold.links.is_empty()) {
-            let k = self.edit.link_focus()?;
-            let link = spec.cold.links.get(k)?;
-            return (!self.link_boxes_for(i, k, self.drawn_box(i)).is_empty())
-                .then_some(link.id.as_str());
-        }
-        n.key.as_deref()
-    }
-
-    /// UTF-8 byte offset in the text or text field named `key` (a key or key path, as
-    /// [`Runtime::find`] resolves it) under window point (`x`, `y`) in points, as of the last
-    /// presented frame, following `El::scale`, `El::rotate`, scrolling and single-line field
-    /// horizontal scroll. Returns `None` when `key` is missing, exiting, not a text or text
-    /// field, or secure, or when `x` or `y` is not finite. Running handlers can use
-    /// [`Tx::text_offset_at`](crate::Tx::text_offset_at) without holding a `Runtime`.
-    pub fn text_offset_at(&self, key: &str, x: f32, y: f32) -> Option<usize> {
-        if !x.is_finite() || !y.is_finite() { return None; }
-        let i = self.live_named(None, key)?;
-        let n = &self.tree.nodes[i];
-        if n.is_secure() { return None; }
-        if let Some(inp) = n.input.as_deref() {
-            let laid = n.text_layout.as_ref()?;
-            let [tx, ty] = self.input_text_point(i, x, y)?;
-            return Some(input_click::hit(&inp.edit, laid.view(), tx, ty, self.env.scale, inp.single_line).caret);
-        }
-        self.text_index_at(i, x, y)
-    }
-
-    /// The current tree's laid-out rect of `key` (a key or key path) in window points, after its
-    /// viewports' scrolling, for [`Tx::read_layout`](crate::Tx::read_layout). It notes no layout
-    /// read, so nothing re-runs when the rect moves.
-    fn window_layout_now(&self, key: &str) -> Option<[f32; 4]> {
-        if key.is_empty() { return None; }
-        self.layout_of(&self.tree.nodes, None, &super::layout_read::window_key(key))
-    }
-
-    pub(super) fn run_pick_reads(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
+    #[cold]
+    #[inline(never)]
+    fn run_pick_reads_cold(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) -> bool {
+        self.capture_highlight_read_anchors(tx);
         let mut elements: Option<Vec<ElementInfo>> = None;
-        for read in std::mem::take(&mut tx.pick_reads) {
-            match read {
-                crate::el::PickRead::Element { within, x, y, pick, f } => {
-                    let picked = self.element_at_within(within.as_deref(), x, y, pick);
-                    if let Some(f) = f.take() {
-                        f(app.states(), picked, tx);
-                        self.commit.dirty = true;
-                    }
+        let mut frame_damage: Option<FrameDamage> = None;
+        let mut ran_shared = false;
+        let mut dirtied = false;
+        for read in tx.take_cold(|cold| &mut cold.pick_reads) {
+            // Run on the caller's `tx` so callbacks can inspect or replace it (e.g. discarding an
+            // earlier `Tx::minimize`), while scoping `live_only`/`local_only` (and restoring commit
+            // motion on `live_only`) so neither suppresses outer peer wakes or alters outer motion.
+            let outer = (tx.live_only, tx.local_only, tx.commit, tx.asked_motion, tx.motion, tx.follow_edge, tx.color_motion);
+            tx.live_only = false;
+            tx.local_only = false;
+            let mut ran_cb = false;
+            let ok = self.run_guarded_handler(app, tx, |this, app, out| {
+                use crate::el::PickRead as P;
+                match read {
+                    P::Element { within, x, y, pick, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.element_at_within(within.as_deref(), x, y, pick); f(app.states(), v, out); },
+                    P::Stack { within, x, y, pick, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.elements_at_within(within.as_deref(), x, y, pick); f(app.states(), v, out); },
+                    P::TextOffset { key, x, y, f } => if let Some(f) = f.take() { ran_cb = true; if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_offset_at(&key, x, y); f(app.states(), v, out); },
+                    P::TextLine { key, byte, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.text_line(&key, byte); f(app.states(), v, out); },
+                    P::Elements { f } => if let Some(f) = f.take() { ran_cb = true; let v = elements.get_or_insert_with(|| this.elements()); f(app.states(), v, out); },
+                    P::FrameDamage { f } => if let Some(f) = f.take() { ran_cb = true; let v = frame_damage.get_or_insert_with(|| this.frame_damage()); f(app.states(), v, out); },
+                    P::Layout { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.window_layout_now(&key); f(app.states(), v, out); },
+                    P::Presented { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.presented(&key); f(app.states(), v, out); },
+                    P::RevealCaret { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.reveal_caret(&key); f(app.states(), v, out); },
+                    P::Anchor { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.virtual_anchor(&key); f(app.states(), v, out); },
+                    P::StaticHtml { opts, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.snapshot_static_html(opts); f(app.states(), v, out); },
                 }
-                crate::el::PickRead::TextOffset { key, x, y, f } => {
-                    if !self.paint.text_rows.is_empty() { self.fill_text_near(); }
-                    let offset = self.text_offset_at(&key, x, y);
-                    if let Some(f) = f.take() {
-                        f(app.states(), offset, tx);
-                        self.commit.dirty = true;
-                    }
-                }
-                crate::el::PickRead::TextLine { key, byte, f } => {
-                    let line = self.text_line(&key, byte);
-                    if let Some(f) = f.take() {
-                        f(app.states(), line, tx);
-                        self.commit.dirty = true;
-                    }
-                }
-                crate::el::PickRead::Elements { f } => {
-                    if let Some(f) = f.take() {
-                        let list = elements.get_or_insert_with(|| self.elements());
-                        f(app.states(), list, tx);
-                        self.commit.dirty = true;
-                    }
-                }
-                crate::el::PickRead::Layout { key, f } => {
-                    if let Some(f) = f.take() {
-                        let rect = self.window_layout_now(&key);
-                        f(app.states(), rect, tx);
-                        self.commit.dirty = true;
-                    }
-                }
-                crate::el::PickRead::Presented { key, f } => {
-                    if let Some(f) = f.take() {
-                        let drawn = self.presented(&key);
-                        f(app.states(), drawn, tx);
-                        self.commit.dirty = true;
-                    }
-                }
+            });
+            let (cb_live, stayed_local) = (tx.live_only, tx.stays_local());
+            (tx.live_only, tx.local_only) = (outer.0, outer.1);
+            if !ok { ran_shared = true; dirtied = true; break; }
+            if ran_cb {
+                if cb_live { (tx.commit, tx.asked_motion, tx.motion, tx.follow_edge, tx.color_motion) = (outer.2, outer.3, outer.4, outer.5, outer.6); }
+                else { self.commit.dirty = true; dirtied = true; }
+                if !stayed_local { ran_shared = true; }
             }
         }
+        let had_gpu = !self.host.companion.gpu_resources_hosted()
+            && tx.cold().is_some_and(|cold| !cold.gpu_resource_reads.is_empty());
+        self.run_headless_gpu_resource_reads(app, tx, &mut ran_shared);
+        dirtied |= had_gpu;
+        if ran_shared { app.notify_state_changed(); }
         // A callback may ask again, but cannot keep this dispatch running indefinitely.
-        self.frame.pending.pick_reads.append(&mut tx.pick_reads);
+        self.capture_highlight_read_anchors(tx);
+        let again = tx.take_cold(|cold| &mut cold.pick_reads);
+        if !again.is_empty() { self.frame.pending.cold_mut().pick_reads.extend(again); }
+        dirtied
     }
 
     /// The presented rotation, scale and shadows of the element keyed `key`, exiting or not, as
@@ -694,8 +657,8 @@ impl RuntimeCore {
     /// ramping linearly over [`sticky::SHADOW_RAMP`] points of sticky shift).
     pub(in crate::runtime) fn stuck_shadow_alpha(&self, i: usize) -> f32 {
         if !self.tree.has_sticky { return 0.0; }
-        let stuck = self.scroll.stuck.get(i).copied().unwrap_or(0.0);
-        (stuck.abs() / sticky::SHADOW_RAMP).min(1.0)
+        let stuck = self.scroll.stuck.get(i).copied().unwrap_or([0.0; 2]);
+        (sticky::max_stuck(stuck) / sticky::SHADOW_RAMP).min(1.0)
     }
 
     /// Presented shadows for node `i`: sprung `El::box_shadow`s followed by active
@@ -704,11 +667,15 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let mut shadows: Vec<_> = n.vis.shadows.iter().enumerate().map(|(k, sh)| {
             let sh = self.shadow_at(n.id, k, sh);
-            match P_SHADOWS.get(k) {
-                Some(&p) => crate::el::Shadow { color: self.color(n.id, p, sh.color), ..sh },
-                None => sh,
-            }
+            let mut color = P_SHADOWS.get(k).map_or(sh.color, |&p| self.color(n.id, p, sh.color));
+            let la = self.shadow_loop_alpha(n.id, k);
+            if la != 1.0 { color = color.alpha(color.a * la); }
+            crate::el::Shadow { color, ..sh }
         }).collect();
+        for &rs in self.motion.retreating_shadows_of(n.id) {
+            let color = self.color(n.id, P_SHADOWS[rs.slot as usize], rs.shadow.color);
+            if color.a > 0.0 { shadows.push(crate::el::Shadow { color, ..rs.shadow }); }
+        }
         let stuck_k = self.stuck_shadow_alpha(i);
         if stuck_k > 0.0 && let Some(sticky) = &n.sticky {
             shadows.extend(sticky.shadows.iter().map(|&sh| crate::el::Shadow {
@@ -725,7 +692,31 @@ impl RuntimeCore {
         self.tree.nodes.iter().enumerate().filter_map(|(i, n)| {
             self.scene.presented(n.id)?;
             let shadows = self.presented_shadows_at(i);
-            (!shadows.is_empty()).then(|| (n.path.clone(), shadows))
+            (!shadows.is_empty()).then(|| (n.path.to_string(), shadows))
+        }).collect()
+    }
+
+    /// Unscaled local first-baseline offset (layout points from the element's top border edge)
+    /// for each presented node that produced one, keyed by element path, for `--tree` JSON.
+    pub(crate) fn presented_baselines_by_path(&self) -> HashMap<String, f32> {
+        let s = self.env.scale;
+        self.tree.nodes.iter().enumerate().filter_map(|(i, n)| {
+            self.scene.presented(n.id)?;
+            let mounted = self.commit.layout.mounted_node_index(n.id.0) == Some(i);
+            let local_b = mounted
+                .then(|| self.commit.layout.first_baseline(n.taffy))
+                .flatten()
+                .or_else(|| {
+                    let spec = n.text_spec()?;
+                    let flow = n.text_layout()?.view();
+                    let base_px = flow.first_baseline()?;
+                    let th = commit::text_layout::text_height(spec, flow, s) / s;
+                    let ins = self.tree.tables.node_inset(n);
+                    let oy = commit::text_layout::text_y(spec, ins[1], n.local.h - ins[3], th);
+                    let b = oy + base_px / s;
+                    b.is_finite().then_some(b)
+                })?;
+            Some((n.path.to_string(), local_b))
         }).collect()
     }
 
@@ -738,10 +729,12 @@ impl RuntimeCore {
             || anchor_ancestors(&self.tree.nodes, i).any(|p| {
                 let id = self.tree.nodes[p].id;
                 paint_pose_springing(store, id)
-                    || (!self.reduced_motion && self.motion.loop_active(id, store.node_time(id)))
+                    || self.motion.loop_runs(id, store.node_time(id), self.reduced_motion)
             });
         Some(Pose {
             rotation: self.scene.presented(n.id).map_or(n.vis.rotate, |p| p.transform.rotate),
+            rotate_y: presented_rotate_y(&self.scene, n),
+            rotate_x: presented_rotate_x(&self.scene, n),
             scale: self.paint.inh_scratch.get(i)?.scale,
             shadows,
             moving,
@@ -754,25 +747,15 @@ impl RuntimeCore {
         if self.transparent { return None; }
         let n = self.tree.nodes.get(self.tree.app_root())?;
         let c = self.color(n.id, P_FILL, n.vis.fill);
-        (c.a > 0.5).then(|| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b < 0.25)
+        (c.a > 0.5).then_some(c.luminance() < 0.25)
     }
 }
 
-/// Whether `path`'s keyed segments end with `key`'s: `slider/knob` matches
-/// `form/#2/slider/#0/knob`, since the `#n` segments stand for elements without keys.
-fn keyed_suffix(path: &str, key: &str) -> bool {
-    element_path::keyed_suffix_matches(path, key)
-}
-
 #[cfg(test)]
-thread_local! {
-    static ELEMENTS_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
+thread_local! { static ELEMENTS_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 #[cfg(test)]
 pub(crate) fn count_elements_builds<R>(f: impl FnOnce() -> R) -> (R, usize) {
     ELEMENTS_BUILDS.with(|c| c.set(0));
     let out = f();
-    let count = ELEMENTS_BUILDS.with(|c| c.get());
-    (out, count)
+    (out, ELEMENTS_BUILDS.with(|c| c.get()))
 }

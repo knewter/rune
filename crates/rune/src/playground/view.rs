@@ -1,20 +1,37 @@
 //! The playground's window: the bar, the sidebar of stories, the stage and the side column.
 
+use std::fmt::Write as _;
+
 use super::*;
 
 impl<S: 'static> Live<S> {
+    /// Whether the app's own appearance (and the playground chrome) is dark.
+    pub(super) fn app_dark(&self, app: &S, system_dark: bool) -> bool {
+        self.stage.app_dark.map_or(system_dark, |dark| dark(app))
+    }
+
+    /// The `Env` the open stage's view is built with (a scene's, a story's, or a page's), or
+    /// `None` while the playground is closed.
+    pub(super) fn stage_env(&self, app: &S, env: crate::Env) -> Option<crate::Env> {
+        if !self.core.open { return None; }
+        let dark = self.app_dark(app, env.system_dark);
+        Some(self.core.stage_env(env, dark))
+    }
+
     /// The window's root: the app's view above the bar, or the playground around its stage.
     /// Reached through `Live::view`.
     pub(super) fn compose(&self, app: &S, view: fn(&S, &mut Cx<S>) -> El, cx: &mut Cx<S>, viewport: (f32, f32)) -> El {
-        let dark = self.stage.app_dark.map_or_else(|| cx.system_dark(), |dark| dark(app));
+        let dark = self.app_dark(app, cx.system_dark());
         if !self.core.open {
             if !self.core.bar { return call(view, app, cx); }
             let root = call(view, app, cx);
             return self.core.closed_view(root, dark, viewport);
         }
         let env = self.core.stage_env(cx.env(), dark);
-        let content = self.stage_content(app, view, cx, env);
+        let stage_size = self.core.stage_size(viewport);
+        let content = self.stage_content(app, view, cx, env, stage_size);
         let side_slot = self.side_slot(app, cx);
+        cx.time_scale(self.core.time.composed_scale());
         let chrome = Chrome {
             accent: cx.accent(),
             focus_color: cx.focus_color(),
@@ -24,16 +41,16 @@ impl<S: 'static> Live<S> {
         self.core.open_view(content, side_slot, chrome, dark, viewport)
     }
 
-    fn stage_content(&self, app: &S, view: fn(&S, &mut Cx<S>) -> El, cx: &mut Cx<S>, env: crate::Env) -> Option<El> {
+    fn stage_content(&self, app: &S, view: fn(&S, &mut Cx<S>) -> El, cx: &mut Cx<S>, env: crate::Env, stage_size: (f32, f32)) -> Option<El> {
         if let Some(scene) = self.scene() {
-            return Some(self.nested(cx, env, |c| call(view, &scene.state, c)));
+            return Some(self.nested(cx, env, stage_size, |c| call(view, &scene.state, c)));
         }
         if let Some(page) = self.live_page() {
-            return Some(self.nested(cx, env, |c| page(app, c)));
+            return Some(self.nested(cx, env, stage_size, |c| page(app, c)));
         }
         if self.core.own().is_some() {
             let mut unit = cx.retype::<()>();
-            let root = self.core.own_stage_view(env, &mut unit);
+            let root = self.core.own_stage_view(env, stage_size, &mut unit);
             cx.absorb(unit);
             return root;
         }
@@ -46,11 +63,13 @@ impl<S: 'static> Live<S> {
         if let Some(scene) = self.scene() {
             let (_, view) = self.stage.sides.iter().find(|(s, _)| *s == self.core.selected)?;
             let mut stage = cx.retype::<S>();
+            stage.time_scale(self.core.time.story_scale());
             let root = match view {
                 Side::Stage(view) => view(&scene.state, &mut stage),
                 Side::Real(view) => view(&scene.state, app, &mut stage),
                 Side::Keys(view, _) => view(&scene.state, self.core.side_active(), &mut stage),
             };
+            self.core.time.set_story_scale(stage.core.time_scale);
             cx.absorb(stage);
             return Some(root);
         }
@@ -64,12 +83,15 @@ impl<S: 'static> Live<S> {
     }
 
     /// Runs a stage view of the app's own type with the stage's appearance and motion.
-    fn nested(&self, cx: &mut Cx<S>, env: crate::Env, f: impl FnOnce(&mut Cx<S>) -> El) -> El {
+    fn nested(&self, cx: &mut Cx<S>, env: crate::Env, stage_size: (f32, f32), f: impl FnOnce(&mut Cx<S>) -> El) -> El {
         let mut stage = cx.retype::<S>();
         stage.set_env(env);
+        stage.set_window_size(stage_size);
         stage.clear_chrome();
         if self.core.reduce_motion { stage.reduced_motion(true); }
+        stage.time_scale(self.core.time.story_scale());
         let root = f(&mut stage);
+        self.core.time.set_story_scale(stage.core.time_scale);
         cx.absorb(stage);
         root
     }
@@ -99,17 +121,34 @@ impl LiveCore {
         env
     }
 
-    pub(super) fn own_stage_view(&self, env: crate::Env, unit: &mut Cx<()>) -> Option<El> {
+    pub(super) fn stage_size(&self, viewport: (f32, f32)) -> (f32, f32) {
+        let (sidebar_w, side_w) = self.widths(viewport.0);
+        let area = ((viewport.0 - sidebar_w - side_w - 2.0).max(0.0), viewport.1);
+        let frame = self.frame();
+        let preset = self.size.checked_sub(1).and_then(|i| self.sizes.get(i)).map(|(_, size)| *size);
+        let layout = self.layout();
+        let (w, h) = if layout == Stage::Fill { area } else { frame.or(preset).unwrap_or(area) };
+        if layout == Stage::Scroll { ((w - 2.0 * SCROLL_MARGIN).max(0.0), h) } else { (w, h) }
+    }
+
+    pub(super) fn own_stage_view(&self, env: crate::Env, stage_size: (f32, f32), unit: &mut Cx<()>) -> Option<El> {
         let (own, stage) = self.own()?;
         unit.set_env(env);
+        unit.set_window_size(stage_size);
         unit.clear_chrome();
         if self.reduce_motion { unit.reduced_motion(true); }
-        Some(own.view(stage, unit))
+        unit.time_scale(self.time.story_scale());
+        let root = own.view(stage, unit);
+        self.time.set_story_scale(unit.core.time_scale);
+        Some(root)
     }
 
     pub(super) fn own_side_view(&self, unit: &mut Cx<()>) -> Option<El> {
         let (own, stage) = self.own()?;
-        own.side(stage, self.side_active(), unit)
+        unit.time_scale(self.time.story_scale());
+        let root = own.side(stage, self.side_active(), unit);
+        self.time.set_story_scale(unit.core.time_scale);
+        root
     }
 
     pub(super) fn open_view(&self, content: Option<El>, side_slot: Option<El>, chrome: Chrome, dark: bool, viewport: (f32, f32)) -> El {
@@ -135,15 +174,26 @@ impl LiveCore {
     }
 
     fn bar_view(&self, t: Theme) -> El {
-        let stories = match self.order.len() { 0 => String::new(), 1 => "1 story".into(), n => format!("{n} stories") };
-        let hint = self.shortcut.as_ref().map(keycaps);
-        let summary = [Some(stories).filter(|s| !s.is_empty()), hint].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        let mut summary = String::with_capacity(32);
+        match self.order.len() {
+            0 => {}
+            1 => summary.push_str("1 story"),
+            n => {
+                write!(summary, "{n} stories").ok();
+            }
+        }
+        if let Some(shortcut) = &self.shortcut {
+            if !summary.is_empty() {
+                summary.push_str(" · ");
+            }
+            write_keycaps(shortcut, &mut summary);
+        }
         let open = row().key("playground-open").h(20.0).ml(4.0).px(6.0).gap(6.0).center_y().radius(radius::SM - 1.0)
             .hover(t.hover).press(t.press)
             .child(icon(&GRID, 12.0).color(t.text_secondary))
             .child(text("Playground").font(type_::LABEL).color(t.text_secondary))
             .role("button").label("Open the playground")
-            .on_press_tx(|_: &mut Controls, tx: &mut Tx| tx.open_playground());
+            .on_press(|_: &mut Controls, tx: &mut Tx| tx.open_playground());
         col().w_full().h(BAR).fill(t.bg)
             .child(el().w_full().h(1.0).fill(t.separator))
             .child(
@@ -163,6 +213,7 @@ impl LiveCore {
         row().key("playground-stage-controls").w(sidebar_w).h(HEADER).px(8.0).gap(2.0).center_y()
             .children(sizes)
             .child(spacer())
+            .children(self.time_controls(t, window_dark))
             .child(reduce)
             .child(theme)
     }
@@ -175,19 +226,19 @@ impl LiveCore {
             .chain(self.sizes.iter().enumerate().map(|(i, (n, (w, h)))| ((i + 1).to_string(), format!("{n}  {w}×{h}"))))
             .collect();
         let (size, count) = (self.size, self.sizes.len() + 1);
-        row().key("playground-size").h(CONTROL).pl(8.0).pr(4.0).gap(2.0).center_y().radius(radius::SM)
+        row().key("playground-size").h(CONTROL).pl(8.0).pr(4.0).gap(2.0).center_y().radius(radius::SM).shrink()
             .hover(t.hover).press(t.press)
-            .child(text(current).font(type_::LABEL).color(t.text))
+            .child(text(current).font(type_::LABEL).color(t.text).truncate())
             .child(icon(&CHEVRON_DOWN, 16.0).color(t.text_secondary))
             .role("button").label("Stage size")
-            .on_press_tx(move |_: &mut Controls, tx: &mut Tx| {
+            .on_press(move |_: &mut Controls, tx: &mut Tx| {
                 if !crate::popup_menu_supported() {
-                    tx.playground.push(Request::Size((size + 1) % count));
+                    tx.cold_mut().playground.push(Request::Size((size + 1) % count));
                     return;
                 }
                 let menu = crate::PopupMenu::picker(options.clone(), &size.to_string());
                 tx.popup_menu(menu, "playground-size", |_: &mut Controls, picked, tx| {
-                    if let Some(i) = picked.and_then(|id| id.parse().ok()) { tx.playground.push(Request::Size(i)); }
+                    if let Some(i) = picked.and_then(|id| id.parse().ok()) { tx.cold_mut().playground.push(Request::Size(i)); }
                 });
             })
     }
@@ -222,7 +273,7 @@ impl LiveCore {
                         .child(keycap(t, &(n + 1).to_string()))
                         .child(text(name).font(type_::BODY).color(if on { t.text } else { t.text_secondary }).truncate())
                         .role("button").label(name)
-                        .on_press_tx(move |_: &mut Controls, tx: &mut Tx| tx.playground.push(Request::Variant(n)))
+                        .on_press(move |_: &mut Controls, tx: &mut Tx| tx.cold_mut().playground.push(Request::Variant(n)))
                 }))
         });
         let triggers = self.triggers();
@@ -235,7 +286,7 @@ impl LiveCore {
                         .child(keycap(t, &cap(key)))
                         .child(text(label).font(type_::BODY).color(t.text).truncate())
                         .role("button").label(label)
-                        .on_press_tx(move |_: &mut Controls, tx: &mut Tx| tx.playground.push(request.clone()))
+                        .on_press(move |_: &mut Controls, tx: &mut Tx| tx.cold_mut().playground.push(request.clone()))
                 }))
         });
         let hint = self.hint(variants.len(), slot.is_some() || !variants.is_empty() || !triggers.is_empty());
@@ -253,20 +304,21 @@ impl LiveCore {
 
     /// The keys of the column that has the keyboard, under the side column.
     fn hint(&self, variants: usize, controls: bool) -> String {
-        let variants = match variants.min(9) { 0 => None, 1 => Some("1\u{a0}variant".into()), n => Some(format!("1–{n}\u{a0}variants")) };
-        let parts: Vec<Option<String>> = match self.region() {
-            Region::List => vec![
-                Some("↑↓\u{a0}stories".into()),
-                Some("←→\u{a0}groups".into()),
-                Some("/\u{a0}filter".into()),
-                controls.then(|| "Tab\u{a0}controls".into()),
-                Some("Esc\u{a0}back".into()),
-            ],
-            Region::Side => vec![Some("↑↓\u{a0}controls".into()), variants, Some("Esc\u{a0}stories".into())],
-            Region::Stage => vec![Some("Keys go to the story".into()), Some("Esc\u{a0}stories".into())],
-        };
         // No-break spaces keep each part whole when the hint wraps.
-        parts.into_iter().flatten().collect::<Vec<_>>().join("\u{a0}· ")
+        match self.region() {
+            Region::List if controls => {
+                "↑↓\u{a0}stories\u{a0}· ←→\u{a0}groups\u{a0}· /\u{a0}filter\u{a0}· Tab\u{a0}controls\u{a0}· Esc\u{a0}back".to_owned()
+            }
+            Region::List => {
+                "↑↓\u{a0}stories\u{a0}· ←→\u{a0}groups\u{a0}· /\u{a0}filter\u{a0}· Esc\u{a0}back".to_owned()
+            }
+            Region::Side => match variants.min(9) {
+                0 => "↑↓\u{a0}controls\u{a0}· Esc\u{a0}stories".to_owned(),
+                1 => "↑↓\u{a0}controls\u{a0}· 1\u{a0}variant\u{a0}· Esc\u{a0}stories".to_owned(),
+                n => format!("↑↓\u{a0}controls\u{a0}· 1–{n}\u{a0}variants\u{a0}· Esc\u{a0}stories"),
+            },
+            Region::Stage => "Keys go to the story\u{a0}· Esc\u{a0}stories".to_owned(),
+        }
     }
 
     fn stage_frame(&self, content: Option<El>, area: (f32, f32), t: Theme, dark: bool) -> El {
@@ -319,21 +371,27 @@ fn cap(key: char) -> String {
     if key == ' ' { "Space".into() } else { key.to_ascii_uppercase().to_string() }
 }
 
-/// A shortcut as the bar shows it: "⇧⌘D", or "Ctrl+Shift+D" off macOS. Its menu item and the
-/// window both match the character, so this is the key on every layout.
-fn keycaps(shortcut: &Shortcut) -> String {
-    shortcut.menu_keycaps().join(if cfg!(target_os = "macos") { "" } else { "+" })
+/// Writes a shortcut as the bar shows it: "⇧⌘D", or "Ctrl+Shift+D" off macOS. Its menu item and
+/// the window both match the character, so this is the key on every layout.
+fn write_keycaps(shortcut: &Shortcut, out: &mut String) {
+    let sep = if cfg!(target_os = "macos") { "" } else { "+" };
+    for (i, cap) in shortcut.menu_keycaps().iter().enumerate() {
+        if i > 0 {
+            out.push_str(sep);
+        }
+        out.push_str(cap);
+    }
 }
 
 /// A quiet square button showing `glyph`, named by `label` in its tooltip; `on` fills it as the
 /// list's selection is filled.
-fn icon_button(t: Theme, key: &str, glyph: &'static Icon, label: &str, on: bool, dark: bool, request: Request) -> El {
+pub(super) fn icon_button(t: Theme, key: &str, glyph: &'static Icon, label: &str, on: bool, dark: bool, request: Request) -> El {
     row().key(key.to_owned()).size(CONTROL, CONTROL).center().radius(radius::SM)
         .fill(if on { selected(t, dark) } else { Color::TRANSPARENT })
         .hover(if on { selected(t, dark) } else { t.hover }).press(t.press)
         .child(icon(glyph, 16.0).color(if on { t.text } else { t.text_secondary }))
         .role("button").label(label.to_owned()).help(label.to_owned())
-        .on_press_tx(move |_: &mut Controls, tx: &mut Tx| tx.playground.push(request.clone()))
+        .on_press(move |_: &mut Controls, tx: &mut Tx| tx.cold_mut().playground.push(request.clone()))
 }
 
 pub(super) static CHEVRON_LEFT: Icon = Icon {

@@ -1,88 +1,347 @@
-//! Focusing an already-mapped Wayland window with a forwarded XDG activation token. winit 0.30
-//! uses a token only while creating a window (`focus_window` is a no-op on Wayland), so this
-//! binds `xdg_activation_v1` on winit's own display connection, in a private queue, and
-//! activates winit's surface.
+//! Focusing an already-mapped Wayland window with `xdg_activation_v1`.
+//!
+//! winit 0.30 uses an activation token only while creating a window (`focus_window` is a no-op on
+//! Wayland). This binds `xdg_activation_v1` on winit's display connection in a private queue so
+//! a window can:
+//! - activate immediately when given an explicit forwarded token (`XDG_ACTIVATION_TOKEN`,
+//!   notification click, global shortcut, or `WindowHandle::activate`), and
+//! - request a fresh `xdg_activation_token_v1` non-blockingly using the latest per-seat input
+//!   serial (`platform::wayland::serial`), requesting `wl_surface`, and `app_id`, then call
+//!   `xdg_activation_v1.activate` once `done` arrives (waking winit through `wayland_wake` only
+//!   while the request is in flight, with a bounded timeout fallback to `request_user_attention`).
 
-use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
-use wayland_backend::client::{Backend, ObjectId};
-use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use std::collections::hash_map::Entry;
+
+use rustc_hash::FxHashMap;
+use wayland_backend::client::WaylandError;
+use wayland_client::protocol::wl_callback::WlCallback;
+use wayland_client::protocol::wl_fixes::WlFixes;
 use wayland_client::protocol::wl_registry::WlRegistry;
+use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_client::{Connection, EventQueue, Proxy};
+use wayland_protocols::xdg::activation::v1::client::xdg_activation_token_v1::XdgActivationTokenV1;
 use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use winit::window::Window;
 
-struct State;
+use crate::machine::{Attempt, Seq};
+use crate::open_url::Link;
+use crate::open_url::wayland::ExternalLinkQueue;
+use crate::platform::wayland::activation::{State as ActivationState, StartFlush, Wire};
+use crate::platform::wayland::drain_queue;
+use crate::time::Instant;
 
-impl Dispatch<WlRegistry, GlobalListContents> for State {
-    fn event(
-        _: &mut Self,
-        _: &WlRegistry,
-        _: <WlRegistry as Proxy>::Event,
-        _: &GlobalListContents,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
+mod bind;
+mod dispatch;
+mod flash;
+mod links;
+mod slot;
+mod window;
+
+pub(crate) use slot::ActivatorSlot;
+
+/// Result of one activation action or non-blocking poll step for a Wayland window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// Activated with a token, started/continuing an async token request, or cancelled.
+    Handled,
+    /// No token was available or obtained; fall back to `request_user_attention`.
+    RequestAttention,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokenOwner {
+    Window(Attempt),
+    ExternalLink(Attempt),
+    Flash(Attempt),
+}
+
+#[derive(Default)]
+struct QueueState {
+    registry_sync_done: bool,
+    activation_globals: Vec<u32>,
+    activation_global_name: Option<u32>,
+    seat_globals: FxHashMap<u32, u32>,
+    wl_fixes: Option<WlFixes>,
+    seats: FxHashMap<u32, WlSeat>,
+    completed_window: Vec<(Attempt, String)>,
+    completed_links: Vec<(Attempt, String)>,
+    completed_flash_tokens: Vec<(Attempt, String)>,
+    completed_flash_syncs: Vec<Attempt>,
+    tearing_down: bool,
+}
+
+fn release_seat(conn: &Connection, seat: WlSeat) {
+    if seat.version() >= 5 {
+        seat.release();
+    } else {
+        conn.backend().destroy_object(&seat.id()).ok();
     }
 }
 
-impl Dispatch<XdgActivationV1, ()> for State {
-    fn event(
-        _: &mut Self,
-        _: &XdgActivationV1,
-        _: <XdgActivationV1 as Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
+fn is_fatal_wayland_error(err: &WaylandError) -> bool {
+    match err {
+        WaylandError::Io(io) => !matches!(
+            io.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+        ),
+        WaylandError::Protocol(_) => true,
     }
+}
+
+fn is_fatal_error(flush: Option<&WaylandError>, last: Option<&WaylandError>) -> bool {
+    flush.is_some_and(is_fatal_wayland_error) || last.is_some_and(is_fatal_wayland_error)
+}
+
+struct TokenWire<'a> {
+    conn: &'a Connection,
+    queue: &'a mut EventQueue<QueueState>,
+    state: &'a mut QueueState,
+    activation: &'a XdgActivationV1,
+    owner: TokenOwner,
+    seat: Option<&'a WlSeat>,
+    source_surface: &'a WlSurface,
+    token: Option<XdgActivationTokenV1>,
+}
+
+impl Wire for TokenWire<'_> {
+    fn get_activation_token(&mut self) {
+        self.token = Some(self.activation.get_activation_token(&self.queue.handle(), self.owner));
+    }
+
+    fn set_serial(&mut self, serial: u32) {
+        if let (Some(token), Some(seat)) = (&self.token, self.seat) {
+            token.set_serial(serial, seat);
+        }
+    }
+
+    fn set_surface(&mut self) {
+        if let Some(token) = &self.token {
+            token.set_surface(self.source_surface);
+        }
+    }
+
+    fn set_app_id(&mut self, app_id: &str) {
+        if let Some(token) = &self.token {
+            token.set_app_id(app_id.to_owned());
+        }
+    }
+
+    fn commit(&mut self) {
+        if let Some(token) = &self.token {
+            token.commit();
+        }
+    }
+
+    fn flush_start(&mut self) -> StartFlush {
+        let flush_err = self.queue.flush().err();
+        if is_fatal_error(flush_err.as_ref(), self.conn.backend().last_error().as_ref()) {
+            StartFlush::Fatal
+        } else {
+            StartFlush::Sent
+        }
+    }
+
+    fn destroy_token(&mut self) {
+        if let Some(token) = self.token.take() {
+            token.destroy();
+        }
+    }
+
+    fn drain_pending(&mut self) {
+        let _ = drain_queue(self.queue, self.state);
+    }
+
+    fn flush(&mut self) {
+        self.queue.flush().ok();
+    }
+}
+
+struct BoundParts {
+    conn: Connection,
+    registry: WlRegistry,
+    queue: EventQueue<QueueState>,
+    state: QueueState,
+    activation: XdgActivationV1,
+    surface: WlSurface,
+    seq: Seq,
+    flash_machine: crate::platform::wayland::flash::State,
 }
 
 /// One window's activation binding, made on first use and kept with the window.
 pub(crate) struct Activator {
-    queue: EventQueue<State>,
+    conn: Connection,
+    registry: Option<WlRegistry>,
+    queue: EventQueue<QueueState>,
+    state: QueueState,
     activation: XdgActivationV1,
     surface: WlSurface,
+    machine: ActivationState,
+    seq: Seq,
+    pending_token: Option<(Attempt, XdgActivationTokenV1)>,
+    link_queue: ExternalLinkQueue<Link>,
+    pending_link_tokens: Vec<(Attempt, XdgActivationTokenV1)>,
+    flash_machine: crate::platform::wayland::flash::State,
+    pending_flash_token: Option<(Attempt, XdgActivationTokenV1)>,
+    pending_flash_sync: Option<(Attempt, WlCallback)>,
+    dead: bool,
 }
 
 impl Activator {
-    /// None off Wayland or when the compositor lacks `xdg_activation_v1`.
-    #[allow(unsafe_code)]
-    pub fn new(window: &Window) -> Option<Activator> {
-        let (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(handle)) = (
-            window.display_handle().ok()?.as_raw(),
-            window.window_handle().ok()?.as_raw(),
-        ) else {
-            return None;
-        };
-        // SAFETY: winit owns this `wl_display` and keeps it alive for the event loop, which
-        // outlives every window; a foreign backend never closes it.
-        let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
-        let conn = Connection::from_backend(backend);
-        let (globals, queue) = registry_queue_init::<State>(&conn).ok()?;
-        let activation = globals.bind::<XdgActivationV1, _, _>(&queue.handle(), 1..=1, ()).ok()?;
-        // SAFETY: the pointer is the live `wl_surface` proxy winit created for this window, and
-        // the activator is dropped before the window.
-        let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), handle.surface.as_ptr().cast()) }.ok()?;
-        let surface = WlSurface::from_id(&conn, id).ok()?;
-        Some(Activator {
-            queue,
-            activation,
-            surface,
-        })
+    fn from_bound(parts: BoundParts) -> Self {
+        Self {
+            conn: parts.conn,
+            registry: Some(parts.registry),
+            queue: parts.queue,
+            state: parts.state,
+            activation: parts.activation,
+            surface: parts.surface,
+            machine: ActivationState::Idle,
+            seq: parts.seq,
+            pending_token: None,
+            link_queue: ExternalLinkQueue::default(),
+            pending_link_tokens: Vec::new(),
+            flash_machine: parts.flash_machine,
+            pending_flash_token: None,
+            pending_flash_sync: None,
+            dead: false,
+        }
     }
 
-    /// Asks the compositor to focus the window. It decides: an expired or foreign token is
-    /// ignored, or only marks the window urgent.
-    pub fn activate(&mut self, token: &str) {
-        self.activation.activate(token.to_owned(), &self.surface);
-        self.queue.flush().ok();
+    /// None off Wayland or when the compositor lacks `xdg_activation_v1`.
+    pub fn new(window: &Window) -> Option<Activator> {
+        let (conn, surface) = bind::wayland_connection_from_window(window)?;
+        Self::from_connection(conn, surface)
+    }
+
+    pub(crate) fn from_connection(conn: Connection, surface: WlSurface) -> Option<Activator> {
+        if conn.backend().last_error().as_ref().is_some_and(is_fatal_wayland_error) {
+            return None;
+        }
+        let mut queue = conn.new_event_queue::<QueueState>();
+        let mut state = QueueState::default();
+        let registry = conn.display().get_registry(&queue.handle(), ());
+        if queue.roundtrip(&mut state).is_err() {
+            state.tearing_down = true;
+            let wl_fixes = state.wl_fixes.take();
+            bind::destroy_registry(&conn, registry, wl_fixes);
+            if drain_queue(&mut queue, &mut state) {
+                queue.flush().ok();
+            }
+            return None;
+        }
+        if !drain_queue(&mut queue, &mut state) {
+            state.tearing_down = true;
+            let wl_fixes = state.wl_fixes.take();
+            bind::destroy_registry(&conn, registry, wl_fixes);
+            return None;
+        }
+        let Some(activation_global_name) = state.activation_globals.first().copied() else {
+            state.tearing_down = true;
+            let wl_fixes = state.wl_fixes.take();
+            bind::destroy_registry(&conn, registry, wl_fixes);
+            if drain_queue(&mut queue, &mut state) {
+                queue.flush().ok();
+            }
+            return None;
+        };
+        let activation = registry.bind::<XdgActivationV1, _, _>(
+            activation_global_name,
+            1,
+            &queue.handle(),
+            (),
+        );
+        state.activation_global_name = Some(activation_global_name);
+        Some(Self::from_bound(BoundParts {
+            conn,
+            registry,
+            queue,
+            state,
+            activation,
+            surface,
+            seq: Seq::default(),
+            flash_machine: crate::platform::wayland::flash::State::Idle,
+        }))
+    }
+
+    fn can_request_token(&self) -> bool {
+        !self.dead
+            && self.state.activation_global_name.is_some()
+            && self.conn.backend().last_error().is_none()
+    }
+
+    fn drain_events(&mut self) {
+        if !drain_queue(&mut self.queue, &mut self.state)
+            || self.conn.backend().last_error().as_ref().is_some_and(is_fatal_wayland_error)
+        {
+            self.dead = true;
+        }
+    }
+
+    fn ensure_seat(&mut self, seat_name: u32) -> Option<WlSeat> {
+        let slot = match self.state.seats.entry(seat_name) {
+            Entry::Occupied(entry) => return Some(entry.get().clone()),
+            Entry::Vacant(slot) => slot,
+        };
+        let registry = self.registry.as_ref()?;
+        let version = *self.state.seat_globals.get(&seat_name)?;
+        let seat = registry.bind::<WlSeat, _, _>(
+            seat_name,
+            version.min(5),
+            &self.queue.handle(),
+            seat_name,
+        );
+        Some(slot.insert(seat).clone())
+    }
+
+    pub fn needs_wake_on_read(&self) -> bool {
+        (self.machine.is_pending()
+            || self.link_queue.has_pending()
+            || self.flash_machine.is_pending())
+            && !self.dead
+    }
+
+    pub fn has_pending_events(&self) -> bool {
+        self.needs_wake_on_read() && self.queue.prepare_read().is_none()
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        [self.machine.deadline(), self.link_queue.deadline(), self.flash_machine.deadline()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 }
 
 impl Drop for Activator {
     fn drop(&mut self) {
+        self.state.tearing_down = true;
+        if crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+            crate::platform::wayland::forget_foreign_connection(&self.conn);
+            return;
+        }
+        let _ = drain_queue(&mut self.queue, &mut self.state);
+        if let Some((_, token)) = self.pending_token.take() {
+            token.destroy();
+        }
+        for (_, token) in self.pending_link_tokens.drain(..) {
+            token.destroy();
+        }
+        self.drop_flash_proxies();
+        for (_, seat) in self.state.seats.drain() {
+            release_seat(&self.conn, seat);
+        }
         self.activation.destroy();
-        self.queue.flush().ok();
+        if let Some(registry) = self.registry.take() {
+            let wl_fixes = self.state.wl_fixes.take();
+            bind::destroy_registry(&self.conn, registry, wl_fixes);
+        }
+        if drain_queue(&mut self.queue, &mut self.state) {
+            self.queue.flush().ok();
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "activation_tests.rs"]
+mod tests;

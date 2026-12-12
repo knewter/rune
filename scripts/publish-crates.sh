@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Stage, package, verify, and (optionally) publish Rune's 13-crate development build
-# (`rune-ui` plus twelve `rune-ui-*` internal crates) to crates.io without modifying any
-# committed manifest in the repository.
+# Stage, package, verify, and (optionally) publish Rune's 23-crate development build
+# (`rune-ui`, eighteen `rune-ui-*` internal crates and four `rune-ui-*` vendored forks, the
+# AccessKit adapters) to crates.io without modifying any committed manifest in the repository.
 #
 # Usage:
 #   scripts/publish-crates.sh --version 0.0.0-dev.1 [--rev <git-ref>] [--stage-dir <dir>]
@@ -18,10 +18,11 @@ usage() {
 Usage: scripts/publish-crates.sh --version <semver> [options]
 
 Stages a clean git archive of <rev> outside the repository, rewrites only the
-staged manifests for the 13-crate core closure (rune-ui + twelve rune-ui-*
-internal crates), scans for public-repo hygiene and secrets, packages all 13
-.crate archives in dependency order, verifies an isolated unpacked consumer
-build, and publishes only when --publish is explicitly passed.
+staged manifests for the 23-crate core closure (rune-ui, eighteen rune-ui-*
+internal crates and four rune-ui-* vendored forks), scans for public-repo
+hygiene and secrets, packages all 23 .crate archives in dependency order,
+verifies an isolated unpacked consumer build, and publishes only when --publish
+is explicitly passed.
 
 Options:
   --version <semver>   Required. SemVer 2.0.0 version (e.g. 0.0.0-dev.1).
@@ -157,23 +158,34 @@ fi
 CARGO_TARGET_HOST="$(to_host_path "$TARGET_DIR")"
 export CARGO_TARGET_DIR="$CARGO_TARGET_HOST"
 
-# 13-crate minimal core closure in topological publish order:
+# 23-crate minimal core closure in topological publish order:
 #   folder|repo_package|published_name|lib_name|license
 CRATES=(
   "crates/rune-motion|rune-motion|rune-ui-motion|rune_ui_motion|MIT"
+  "crates/rune-justify|rune-justify|rune-ui-justify|rune_ui_justify|MIT"
   "crates/rune-staging|rune-staging|rune-ui-staging|rune_ui_staging|MIT"
   "crates/rune-taffy|rune-taffy|rune-ui-taffy|rune_ui_taffy|MIT"
   "crates/procwatch|procwatch|rune-ui-procwatch|rune_ui_procwatch|MIT"
   "vendor/tiny-skia-path|rune-tiny-skia-path|rune-ui-tiny-skia-path|rune_ui_tiny_skia_path|BSD-3-Clause"
+  "vendor/accesskit_atspi_common|rune-accesskit-atspi-common|rune-ui-accesskit-atspi-common|accesskit_atspi_common|MIT OR Apache-2.0"
+  "vendor/accesskit_macos|rune-accesskit-macos|rune-ui-accesskit-macos|accesskit_macos|MIT OR Apache-2.0"
+  "vendor/accesskit_windows|rune-accesskit-windows|rune-ui-accesskit-windows|accesskit_windows|MIT OR Apache-2.0"
+  "vendor/accesskit_unix|rune-accesskit-unix|rune-ui-accesskit-unix|accesskit_unix|MIT OR Apache-2.0"
   "crates/rune-core|rune-core|rune-ui-core|rune_ui_core|MIT"
+  "crates/rune-paint|rune-paint|rune-ui-paint|rune_ui_paint|MIT"
+  "crates/rune-present|rune-present|rune-ui-present|rune_ui_present|MIT"
   "crates/rune-gpu|rune-gpu|rune-ui-gpu|rune_ui_gpu|MIT"
   "crates/rune-image|rune-image|rune-ui-image|rune_ui_image|MIT"
   "crates/rune-spell|rune-spell|rune-ui-spell|rune_ui_spell|MIT"
   "crates/rune-text|rune-text|rune-ui-text|rune_ui_text|MIT AND OFL-1.1"
   "crates/rune-edit|rune-edit|rune-ui-edit|rune_ui_edit|MIT"
+  "crates/rune-transfer|rune-transfer|rune-ui-transfer|rune_ui_transfer|MIT"
   "crates/rune-media|rune-media|rune-ui-media|rune_ui_media|MIT"
+  "crates/rune-render|rune-render|rune-ui-render|rune_ui_render|MIT"
+  "crates/rune-preview|rune-preview|rune-ui-preview|rune_ui_preview|MIT"
   "crates/rune|rune|rune-ui|rune|MIT"
 )
+CRATE_COUNT="${#CRATES[@]}"
 
 PATCHED_VENDOR_CRATES=(
   "wgpu-hal"
@@ -181,9 +193,6 @@ PATCHED_VENDOR_CRATES=(
   "winit"
   "sctk-adwaita"
   "parley_engine"
-  "accesskit_windows"
-  "accesskit_atspi_common"
-  "accesskit_macos"
 )
 
 SRC="$STAGE_DIR/src"
@@ -206,6 +215,43 @@ rm -rf "$SRC" "$CRATES_OUT" "$VERIFY_DIR"
 mkdir -p "$SRC" "$CRATES_OUT" "$UNPACKED_DIR" "$CONSUMER_DIR/src"
 git -C "$REPO_ROOT" archive --format=tar "$FULL_SHA" | tar -xf - -C "$SRC"
 rm -f "$SRC/Cargo.lock"
+
+# The crates.io forks Rune still patches at [patch.crates-io]. They stay patches, not path
+# dependencies, because an app that builds Rune must patch them at the same rev too (Cargo does not
+# inherit patches from a dependency). Read from the staged root manifest, so this list can never
+# drift from it again: each entry is "crate|vendor path".
+PATCHED_VENDOR_CRATES=()
+while IFS='|' read -r patch_crate patch_path; do
+  [ -n "$patch_crate" ] || continue
+  PATCHED_VENDOR_CRATES+=("$patch_crate|$patch_path")
+done <<< "$(awk '
+  { sub(/\r$/, "") }
+  /^\[patch\.crates-io\][ \t]*$/ { in_patch = 1; next }
+  /^\[/ { in_patch = 0 }
+  in_patch && /^[ \t]*(#|$)/ { next }
+  in_patch {
+    seen++
+    if ($0 ~ /^[A-Za-z0-9_-]+[ \t]*=[ \t]*\{.*path[ \t]*=[ \t]*"[^"]+"/) {
+      crate = $0
+      sub(/[ \t]*=.*/, "", crate)
+      path = $0
+      sub(/.*path[ \t]*=[ \t]*"/, "", path)
+      sub(/".*/, "", path)
+      print crate "|" path
+      parsed++
+    } else {
+      printf("error: unparsed [patch.crates-io] entry: %s\n", $0) > "/dev/stderr"
+      bad = 1
+    }
+  }
+  END {
+    if (bad || seen == 0 || seen != parsed) { exit 1 }
+  }
+' "$SRC/Cargo.toml")"
+if [ "${#PATCHED_VENDOR_CRATES[@]}" -eq 0 ]; then
+  echo "error: no [patch.crates-io] path entries found in $SRC/Cargo.toml" >&2
+  exit 1
+fi
 
 # Locate the crates.io README template (prefer archived copy, fall back to script's sibling).
 if [ -f "$SRC/scripts/publish-crates-readme.md" ]; then
@@ -260,11 +306,33 @@ if [ "$rewritten_count" -lt 7 ]; then
   exit 1
 fi
 
+# Copy canonical WGSL shader sources into staged crates/rune-paint/shaders/ so rune-paint's
+# build.rs derives shader_consts strictly inside the packaged .crate archive.
+echo "==> Copying WGSL shader sources into staged rune-ui-paint"
+PAINT_SHADER_FILES=(
+  "clip.wgsl"
+  "shader.wgsl"
+  "outline.wgsl"
+  "layer_blur.wgsl"
+  "backdrop_blur.wgsl"
+  "backdrop_composite.wgsl"
+)
+mkdir -p "$SRC/crates/rune-paint/shaders"
+for rel in "${PAINT_SHADER_FILES[@]}"; do
+  src_f="$SRC/crates/rune-render/src/shaders/$rel"
+  dst_f="$SRC/crates/rune-paint/shaders/$rel"
+  [ -f "$src_f" ] || { printf 'error: expected shader source missing at %s: %s\n' "$SHORT_SHA" "$rel" >&2; exit 1; }
+  cp "$src_f" "$dst_f"
+done
+
 # Copy MIT LICENSE into each MIT crate folder so every .crate tarball includes its license text.
 [ -f "$SRC/LICENSE" ] || { echo "error: missing root LICENSE file" >&2; exit 1; }
 for entry in "${CRATES[@]}"; do
   IFS='|' read -r dir _repo_pkg _pub_name _lib_name _lic <<< "$entry"
-  if [ "$dir" != "vendor/tiny-skia-path" ] && [ ! -f "$SRC/$dir/LICENSE" ]; then
+  case "$dir" in
+    vendor/*) continue ;;
+  esac
+  if [ ! -f "$SRC/$dir/LICENSE" ]; then
     cp "$SRC/LICENSE" "$SRC/$dir/LICENSE"
   fi
 done
@@ -279,42 +347,33 @@ awk -v ver="$VERSION" -v rev="$FULL_SHA" '
   }
 ' "$README_TEMPLATE" > "$SRC/crates/rune/README.crates-io.md"
 
-# 3. Rewrite staged root Cargo.toml to include only the 13 staged members and map
-#    internal [workspace.dependencies] entries to their published rune-ui* names with exact =<ver>.
+# 3. Rewrite staged root Cargo.toml to include only the staged CRATES members and map
+#    internal [workspace.dependencies] entries to their published rune-ui* names with exact =<ver>,
+#    deriving both the member list and the registry map from the single CRATES inventory above.
 echo "==> Rewriting staged manifests"
-awk -v ver="$VERSION" '
+CRATES_SPEC="$(printf '%s\n' "${CRATES[@]}")"
+CRATES_SPEC="$CRATES_SPEC" awk -v ver="$VERSION" '
   BEGIN {
     in_members = 0
     in_default_members = 0
     in_ws_deps = 0
-    map["procwatch"] = "rune-ui-procwatch"
-    map["rune"] = "rune-ui"
-    map["rune-core"] = "rune-ui-core"
-    map["rune-edit"] = "rune-ui-edit"
-    map["rune-gpu"] = "rune-ui-gpu"
-    map["rune-image"] = "rune-ui-image"
-    map["rune-media"] = "rune-ui-media"
-    map["rune-motion"] = "rune-ui-motion"
-    map["rune-spell"] = "rune-ui-spell"
-    map["rune-staging"] = "rune-ui-staging"
-    map["rune-taffy"] = "rune-ui-taffy"
-    map["rune-text"] = "rune-ui-text"
+    member_count = 0
+    n = split(ENVIRON["CRATES_SPEC"], rows, "\n")
+    for (i = 1; i <= n; i++) {
+      if (rows[i] == "") continue
+      split(rows[i], f, "|")
+      member_dirs[++member_count] = f[1]
+      map[f[2]] = f[3]
+      if (f[1] ~ /^crates\//) {
+        expected_ws[f[2]] = 1
+      }
+    }
   }
-  function print_members(key) {
+  function print_members(key,   i) {
     print key " = ["
-    print "    \"crates/rune-motion\","
-    print "    \"crates/rune-staging\","
-    print "    \"crates/rune-taffy\","
-    print "    \"crates/procwatch\","
-    print "    \"vendor/tiny-skia-path\","
-    print "    \"crates/rune-core\","
-    print "    \"crates/rune-gpu\","
-    print "    \"crates/rune-image\","
-    print "    \"crates/rune-spell\","
-    print "    \"crates/rune-text\","
-    print "    \"crates/rune-edit\","
-    print "    \"crates/rune-media\","
-    print "    \"crates/rune\","
+    for (i = 1; i <= member_count; i++) {
+      print "    \"" member_dirs[i] "\","
+    }
     print "]"
   }
   {
@@ -341,8 +400,10 @@ awk -v ver="$VERSION" '
       next
     }
     if ($0 ~ /^exclude[ \t]*=[ \t]*\[/) {
-      gsub(/"vendor\/tiny-skia-path",[ \t]*/, "")
-      gsub(/,[ \t]*"vendor\/tiny-skia-path"/, "")
+      # Remove only the five path-dep vendor forks that become staged workspace members;
+      # the [patch.crates-io] vendor forks stay excluded.
+      gsub(/"vendor\/(tiny-skia-path|accesskit_(atspi_common|macos|windows|unix))",[ \t]*/, "")
+      gsub(/,[ \t]*"vendor\/(tiny-skia-path|accesskit_(atspi_common|macos|windows|unix))"/, "")
       print
       next
     }
@@ -351,11 +412,22 @@ awk -v ver="$VERSION" '
         pat = "^" k "[ \t]*=[ \t]*[{]"
         if ($0 ~ pat) {
           sub(/[{][ \t]*/, "{ package = \"" map[k] "\", version = \"=" ver "\", ")
+          rewritten_ws[k] = 1
           break
         }
       }
     }
     print
+  }
+  END {
+    missing = 0
+    for (k in expected_ws) {
+      if (!(k in rewritten_ws)) {
+        printf "error: staged [workspace.dependencies] missing entry for %s\n", k > "/dev/stderr"
+        missing = 1
+      }
+    }
+    if (missing) exit 1
   }
 ' "$SRC/Cargo.toml" > "$SRC/Cargo.toml.tmp"
 mv "$SRC/Cargo.toml.tmp" "$SRC/Cargo.toml"
@@ -400,7 +472,68 @@ awk -v ver="$VERSION" '
 ' "$SRC/vendor/tiny-skia-path/Cargo.toml" > "$SRC/vendor/tiny-skia-path/Cargo.toml.tmp"
 mv "$SRC/vendor/tiny-skia-path/Cargo.toml.tmp" "$SRC/vendor/tiny-skia-path/Cargo.toml"
 
-# Rewrite each of the 12 crates/* staged Cargo.toml manifests.
+# Stage the four AccessKit forks as crates.io's `rune-ui-accesskit-*`: their `[lib] name` stays
+# `accesskit_*` (Rune imports them by those names), their manifests lose the crates.io packaging
+# artifacts and point at Rune, and `vendor/accesskit_unix`'s sibling dependency names the staged
+# `rune-ui-accesskit-atspi-common` at this version.
+stage_vendor_accesskit_manifest() {
+  local name="$1"
+  local pub_name="$2"
+  local lic="$3"
+  local dir="$SRC/vendor/$name"
+  rm -f "$dir/.cargo_vcs_info.json" "$dir/Cargo.toml.orig"
+  awk -v pub_name="$pub_name" -v ver="$VERSION" -v lic="$lic" '
+    BEGIN { section = ""; added_homepage = 0 }
+    function finish_pkg() {
+      if (!added_homepage) {
+        print "homepage = \"https://anoma.ly/team/rune\""
+        added_homepage = 1
+      }
+    }
+    {
+      sub(/\r$/, "")
+      if ($0 ~ /^\[/) {
+        if (section == "[package]") { finish_pkg() }
+        section = $0
+        print
+        next
+      }
+      if (section == "[package]") {
+        if ($0 ~ /^name[ \t]*=/) { print "name = \"" pub_name "\""; next }
+        if ($0 ~ /^version[ \t]*=/) { print "version = \"" ver "\""; next }
+        if ($0 ~ /^description[ \t]*=/) {
+          desc = $0
+          sub(/^description[ \t]*=[ \t]*"/, "", desc)
+          sub(/"[ \t]*$/, "", desc)
+          if (desc !~ /^Internal crate of rune-ui:/) { desc = "Internal crate of rune-ui: " desc }
+          print "description = \"" desc "\""
+          next
+        }
+        if ($0 ~ /^documentation[ \t]*=/) { next }
+        if ($0 ~ /^readme[ \t]*=/) { print "readme = false"; next }
+        if ($0 ~ /^license[ \t]*=/) { print "license = \"" lic "\""; next }
+        if ($0 ~ /^repository[ \t]*=/) { print "repository = \"https://github.com/anomalyco/rune\""; next }
+        if ($0 ~ /^homepage[ \t]*=/) { print "homepage = \"https://anoma.ly/team/rune\""; added_homepage = 1; next }
+      }
+      if (section == "[dependencies.accesskit_atspi_common]") {
+        if ($0 ~ /^package[ \t]*=/) { print "package = \"rune-ui-accesskit-atspi-common\""; next }
+        if ($0 ~ /^version[ \t]*=/) { print "version = \"=" ver "\""; next }
+      }
+      print
+    }
+    END { if (section == "[package]") { finish_pkg() } }
+  ' "$dir/Cargo.toml" > "$dir/Cargo.toml.tmp"
+  mv "$dir/Cargo.toml.tmp" "$dir/Cargo.toml"
+}
+
+for entry in "${CRATES[@]}"; do
+  IFS='|' read -r dir _repo_pkg pub_name _lib_name lic <<< "$entry"
+  case "$dir" in
+    vendor/accesskit_*) stage_vendor_accesskit_manifest "${dir#vendor/}" "$pub_name" "$lic" ;;
+  esac
+done
+
+# Rewrite each of the crates/* staged Cargo.toml manifests (the vendor forks are staged above).
 rewrite_crate_manifest() {
   local dir="$1"
   local pub_name="$2"
@@ -480,6 +613,15 @@ rewrite_crate_manifest() {
         print "tiny-skia-path = { package = \"rune-ui-tiny-skia-path\", version = \"=" ver "\", path = \"../../vendor/tiny-skia-path\" }"
         next
       }
+      # The AccessKit adapters are path dependencies of crates/rune in the repo; publish them as the
+      # staged rune-ui-accesskit-* crates (their forks, as rune-ui-tiny-skia-path is).
+      if (pub_name == "rune-ui" && $0 ~ /^accesskit_(macos|windows|unix)[ \t]*=/) {
+        line = $0
+        gsub(/package = "rune-accesskit-/, "package = \"rune-ui-accesskit-", line)
+        sub(/path = "/, "version = \"=" ver "\", path = \"", line)
+        print line
+        next
+      }
       # Upstream crates.io parley_engine 0.12.0 does not define the patch-only
       # `line-dictionaries` feature; Cargo rejects publishing a crate that requests an
       # unknown feature from crates.io. Dropping it in the staged manifest lets
@@ -500,10 +642,112 @@ rewrite_crate_manifest() {
 
 for entry in "${CRATES[@]}"; do
   IFS='|' read -r dir _repo_pkg pub_name _lib_name lic <<< "$entry"
-  if [ "$dir" != "vendor/tiny-skia-path" ]; then
-    rewrite_crate_manifest "$dir" "$pub_name" "$lic"
-  fi
+  case "$dir" in
+    vendor/*) ;;
+    *) rewrite_crate_manifest "$dir" "$pub_name" "$lic" ;;
+  esac
 done
+
+# Verify every non-dev internal path dependency of every staged crate is rewritten with an
+# exact version and ordered strictly earlier in CRATES (topological publish closure).
+STAGED_MANIFESTS=()
+for entry in "${CRATES[@]}"; do
+  IFS='|' read -r dir _ <<< "$entry"
+  STAGED_MANIFESTS+=("$SRC/$dir/Cargo.toml")
+done
+CRATES_SPEC="$CRATES_SPEC" awk -v ver="$VERSION" -v src_root="$SRC" '
+  BEGIN {
+    n = split(ENVIRON["CRATES_SPEC"], rows, "\n")
+    idx = 0
+    for (i = 1; i <= n; i++) {
+      if (rows[i] == "") continue
+      split(rows[i], f, "|")
+      idx++
+      dir_order[src_root "/" f[1] "/Cargo.toml"] = idx
+      dir_name[idx] = f[1]
+      pkg_order[f[2]] = idx
+      pub_order[f[3]] = idx
+    }
+    errors = 0
+    in_ws_deps = 0
+    in_dep_sec = 0
+  }
+  function extract_quoted(line, key,   s) {
+    if (!match(line, key "[ \t]*=[ \t]*\"[^\"]+\"")) return ""
+    s = substr(line, RSTART, RLENGTH)
+    sub("^" key "[ \t]*=[ \t]*\"", "", s)
+    sub("\"$", "", s)
+    return s
+  }
+  FNR == 1 {
+    is_root = (FILENAME == src_root "/Cargo.toml")
+    cur_idx = is_root ? 0 : dir_order[FILENAME]
+    in_ws_deps = 0
+    in_dep_sec = 0
+  }
+  {
+    line = $0
+    sub(/\r$/, "", line)
+    sub(/#.*/, "", line)
+    gsub(/^[ \t]+|[ \t]+$/, "", line)
+    if (line == "") next
+    if (line ~ /^\[/) {
+      if (is_root) {
+        in_ws_deps = (line ~ /^\[workspace\.dependencies\]$/)
+      } else {
+        in_dep_sec = (line ~ /^\[(target\..+\.)?(build-)?dependencies\]$/)
+      }
+      next
+    }
+    if (is_root && in_ws_deps) {
+      if (match(line, /^[A-Za-z0-9_-]+[ \t]*=[ \t]*\{/)) {
+        k = substr(line, RSTART, RLENGTH)
+        sub(/[ \t]*=[ \t]*\{$/, "", k)
+        if (line ~ /path[ \t]*=[ \t]*"/) {
+          ws_path[k] = 1
+          ws_ver[k] = extract_quoted(line, "version")
+          ws_pkg[k] = extract_quoted(line, "package")
+          if (ws_pkg[k] == "") ws_pkg[k] = k
+        }
+      }
+      next
+    }
+    if (!is_root && in_dep_sec) {
+      if (!match(line, /^[A-Za-z0-9_-]+[ \t]*=[ \t]*\{/)) next
+      k = substr(line, RSTART, RLENGTH)
+      sub(/[ \t]*=[ \t]*\{$/, "", k)
+      dep_pkg = extract_quoted(line, "package")
+      lookup = (dep_pkg != "") ? dep_pkg : k
+      if (line ~ /workspace[ \t]*=[ \t]*true/ && (lookup in ws_path)) {
+        if (ws_ver[lookup] != "=" ver) {
+          printf "error: %s depends on unlisted workspace crate `%s` (add it to CRATES in scripts/publish-crates.sh)\n", dir_name[cur_idx], lookup > "/dev/stderr"
+          errors = 1
+        } else {
+          dep_ord = (ws_pkg[lookup] in pub_order) ? pub_order[ws_pkg[lookup]] : pkg_order[lookup]
+          if (dep_ord == "" || dep_ord >= cur_idx) {
+            printf "error: %s depends on `%s`, which must appear earlier in CRATES\n", dir_name[cur_idx], lookup > "/dev/stderr"
+            errors = 1
+          }
+        }
+      } else if (line ~ /path[ \t]*=[ \t]*"/) {
+        dv = extract_quoted(line, "version")
+        if (dv != "=" ver) {
+          printf "error: %s has unversioned path dependency `%s` (add it to CRATES and rewrite its version)\n", dir_name[cur_idx], lookup > "/dev/stderr"
+          errors = 1
+        } else {
+          dep_ord = (lookup in pub_order) ? pub_order[lookup] : pkg_order[lookup]
+          if (dep_ord == "" || dep_ord >= cur_idx) {
+            printf "error: %s path-depends on `%s`, which must appear earlier in CRATES\n", dir_name[cur_idx], lookup > "/dev/stderr"
+            errors = 1
+          }
+        }
+      }
+    }
+  }
+  END {
+    if (errors) exit 1
+  }
+' "$SRC/Cargo.toml" "${STAGED_MANIFESTS[@]}"
 
 # 4. Scan staged files (and later unpacked .crate files) for public-repo hygiene and secrets.
 # Bracketed letters keep the patterns identical without matching this script itself.
@@ -559,9 +803,9 @@ for entry in "${CRATES[@]}"; do
 done
 scan_tree "staged sources" "${STAGED_SCAN_DIRS[@]}"
 
-# 5. Package all 13 workspace crates with cargo package --workspace --no-verify --allow-dirty
+# 5. Package all staged workspace crates with cargo package --workspace --no-verify --allow-dirty
 #    (resolves sibling unpublished crates and validates all crates.io dependencies/features).
-echo "==> Packaging 13 crates (workspace topological order)"
+printf '==> Packaging %d crates (workspace topological order)\n' "$CRATE_COUNT"
 STAGE_MANIFEST_HOST="$(to_host_path "$SRC/Cargo.toml")"
 cargo package --manifest-path "$STAGE_MANIFEST_HOST" --workspace --no-verify --allow-dirty
 
@@ -602,18 +846,18 @@ for entry in "${CRATES[@]}"; do
   fi
 
   mib="$(awk -v b="$bytes" 'BEGIN { printf "%.2f", b / 1048576 }')"
-  MANIFEST_ROWS+=("$(printf '%2d  %-24s  %-14s  %5s  %10s  %6s MiB  %s' "$idx" "$pub_name" "$VERSION" "$files" "$bytes" "$mib" "$lic")")
+  MANIFEST_ROWS+=("$(printf '%2d  %-30s  %-14s  %5s  %10s  %6s MiB  %s' "$idx" "$pub_name" "$VERSION" "$files" "$bytes" "$mib" "$lic")")
 done
 
 printf '\n==> Packaged crates (%s @ %s)\n' "$VERSION" "$SHORT_SHA"
-printf '%2s  %-24s  %-14s  %5s  %10s  %10s  %s\n' "#" "Package" "Version" "Files" "Size (B)" "Size" "License"
-printf '%2s  %-24s  %-14s  %5s  %10s  %10s  %s\n' "--" "------------------------" "--------------" "-----" "----------" "----------" "----------------"
+printf '%2s  %-30s  %-14s  %5s  %10s  %10s  %s\n' "#" "Package" "Version" "Files" "Size (B)" "Size" "License"
+printf '%2s  %-30s  %-14s  %5s  %10s  %10s  %s\n' "--" "------------------------------" "--------------" "-----" "----------" "----------" "----------------"
 for row in "${MANIFEST_ROWS[@]}"; do
   printf '%s\n' "$row"
 done
 printf '\nArchives written to: %s\n' "$CRATES_OUT"
 
-# 6. Unpack all 13 .crate archives, re-scan unpacked contents, and generate the isolated consumer crate.
+# 6. Unpack all staged .crate archives, re-scan unpacked contents, and generate the isolated consumer crate.
 echo "==> Unpacking .crate archives into isolated consumer workspace"
 for entry in "${CRATES[@]}"; do
   IFS='|' read -r _dir _repo_pkg pub_name _lib_name _lic <<< "$entry"
@@ -643,7 +887,8 @@ EOF
     printf '%s = { path = "../unpacked/%s-%s" }\n' "$pub_name" "$pub_name" "$VERSION"
   done
   for v in "${PATCHED_VENDOR_CRATES[@]}"; do
-    printf '%s = { path = "../../src/vendor/%s" }\n' "$v" "$v"
+    IFS='|' read -r patch_crate patch_path <<< "$v"
+    printf '%s = { path = "../../src/%s" }\n' "$patch_crate" "$patch_path"
   done
 } > "$CONSUMER_DIR/Cargo.toml"
 
@@ -788,14 +1033,14 @@ compute_rate_limit_sleep() {
   printf '%s\n' "$default_secs"
 }
 
-echo "==> Publishing 13 crates to crates.io in topological order"
+printf '==> Publishing %d crates to crates.io in topological order\n' "$CRATE_COUNT"
 idx=0
 for entry in "${CRATES[@]}"; do
   idx=$((idx + 1))
   IFS='|' read -r _dir _repo_pkg pub_name _lib_name _lic <<< "$entry"
 
   if crate_already_published "$pub_name" "$VERSION"; then
-    printf '  [%2d/13] SKIP %s %s (already published on crates.io)\n' "$idx" "$pub_name" "$VERSION"
+    printf '  [%2d/%d] SKIP %s %s (already published on crates.io)\n' "$idx" "$CRATE_COUNT" "$pub_name" "$VERSION"
     continue
   fi
 
@@ -803,7 +1048,7 @@ for entry in "${CRATES[@]}"; do
   while :; do
     attempt=$((attempt + 1))
     pub_log="$(mktemp)"
-    printf '  [%2d/13] cargo publish -p %s (attempt %d)\n' "$idx" "$pub_name" "$attempt"
+    printf '  [%2d/%d] cargo publish -p %s (attempt %d)\n' "$idx" "$CRATE_COUNT" "$pub_name" "$attempt"
     rc=0
     cargo publish --manifest-path "$STAGE_MANIFEST_HOST" --no-verify --allow-dirty -p "$pub_name" >"$pub_log" 2>&1 || rc=$?
     cat "$pub_log"
@@ -816,7 +1061,7 @@ for entry in "${CRATES[@]}"; do
 
     if grep -qi 'already uploaded\|already exists' "$pub_log"; then
       rm -f "$pub_log"
-      printf '  [%2d/13] SKIP %s %s (already uploaded)\n' "$idx" "$pub_name" "$VERSION"
+      printf '  [%2d/%d] SKIP %s %s (already uploaded)\n' "$idx" "$CRATE_COUNT" "$pub_name" "$VERSION"
       break
     fi
 
@@ -844,4 +1089,4 @@ for entry in "${CRATES[@]}"; do
   done
 done
 
-printf '\n==> Published all 13 crates at %s (commit %s).\n' "$VERSION" "$SHORT_SHA"
+printf '\n==> Published all %d crates at %s (commit %s).\n' "$CRATE_COUNT" "$VERSION" "$SHORT_SHA"

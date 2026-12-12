@@ -30,7 +30,7 @@ pub(crate) struct Tool {
 }
 
 impl Tool {
-    /// A run whose GPU has PCI vendor ID endor, the one whose rounding the CPU follows.
+    /// A run whose GPU has PCI vendor ID `vendor`, recorded in `frames.jsonl`.
     pub(crate) fn new(dir: PathBuf, threads: usize, vendor: u32) -> Tool {
         std::fs::create_dir_all(&dir).ok();
         let log = std::fs::File::create(dir.join("frames.jsonl")).ok().map(std::io::BufWriter::new);
@@ -42,15 +42,15 @@ impl Tool {
     pub(crate) fn frame(&mut self, rt: &mut RuntimeCore, size: (u32, u32), k: usize, update_ns: u64, snap: bool) {
         let started = crate::time::now();
         let fills = self.painter.fill_masks(&mut rt.text.atlas);
-        let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, rt.clear_color())
+        let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, rt.clear_color_for([size.0 as f32, size.1 as f32]))
             .srgb_blend(rt.srgb_blend())
             .fade_stops(rt.fade_stops())
+            .backdrop_filters(rt.backdrop_filters())
             .native_surfaces(!rt.surfaces.is_empty())
-            .font_smoothing(rt.font_smoothing())
-            .half_rounding(super::HalfRounding::of_vendor(self.vendor));
+            .font_smoothing(rt.font_smoothing());
         // Outgrown, the bitmap is made again at the new size: every pixel paints.
         if size.0 as usize * 4 > self.stride || self.buf.len() < self.stride * size.1 as usize {
-            let rows = if self.stride == 0 { 0 } else { self.buf.len() / self.stride };
+            let rows = self.buf.len().checked_div(self.stride).unwrap_or(0);
             self.stride = self.stride.max(size.0 as usize * 4);
             self.buf = vec![0u8; self.stride * rows.max(size.1 as usize)];
             self.painter.forget();
@@ -82,7 +82,7 @@ impl Tool {
         std::fs::write(self.dir.join("draw.bin"), super::record::encode(&scene)).ok();
         // The frame's rows, tightly packed.
         let bgra: Vec<u8> = self.buf.chunks(self.stride).take(size.1 as usize).flat_map(|row| &row[..size.0 as usize * 4]).copied().collect();
-        let rgba: Vec<u8> = bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
+        let rgba: Vec<u8> = bgra.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
         crate::render::write_png(&self.dir.join("cpu.png"), size.0, size.1, &rgba).ok();
         self.painted = Some((bgra, out));
     }

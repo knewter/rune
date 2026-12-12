@@ -64,6 +64,170 @@ pub struct ScrollPos {
     pub source: ScrollSource,
 }
 
+/// Configuration for [`El::on_intersection`] and [`El::on_intersection_any`], modeled on the web
+/// `IntersectionObserver` options.
+///
+/// Defaults to observing against the outer window viewport (`root: None`), zero margin
+/// (`root_margin: [0.0; 4]`), and a single threshold (`thresholds: vec![0.0]`, firing as soon as
+/// the element intersects and again when it leaves, including zero-area sentinels such as
+/// `el().w_full().h(0.0)`).
+///
+/// ```
+/// use rune::{El, IntersectionEntry, IntersectionSpec, ScrollSpec, Tx, col, el};
+///
+/// let spec = IntersectionSpec::new()
+///     .root("feed/scroller")
+///     .root_margin([0.0, 0.0, 200.0, 0.0])
+///     .thresholds(&[0.0, 0.5, 1.0]);
+///
+/// let _sentinel: El = col().key("feed").child(
+///     col().key("scroller").scroll(ScrollSpec::default()).child(
+///         el().w_full().h(0.0).on_intersection_any(spec, |entry: IntersectionEntry, tx: &mut Tx| {
+///             if entry.is_intersecting && entry.intersection_ratio >= 0.5 {
+///                 tx.live_only();
+///             }
+///         }),
+///     ),
+/// );
+/// ```
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
+pub struct IntersectionSpec {
+    /// Optional key, key path (such as `"pane/scroller"`), or full element path naming an
+    /// ancestor container to observe against instead of the outer window viewport.
+    ///
+    /// When `None`, intersection is measured against the window viewport after intersecting
+    /// composed ancestor scroll/clip bounds. When `Some`, the nearest matching ancestor's drawn
+    /// rect (expanded or inset by [`Self::root_margin`]) is used as the root, clipped only by
+    /// clipping ancestors strictly between that root and this element so positive margins can
+    /// expand past the root's own clip for lookahead prefetch.
+    pub root: Option<String>,
+    /// Per-side expansion around the root rect as `[top, right, bottom, left]` in window points.
+    /// Positive values expand outward (prefetch/lookahead); negative values shrink inward.
+    /// Non-finite components are treated as `0.0`.
+    pub root_margin: [f32; 4],
+    /// Ratio thresholds in `0.0..=1.0` that trigger a callback when crossed in either direction.
+    /// Normalized when attached: non-finite entries are dropped, values are clamped to
+    /// `0.0..=1.0`, sorted ascending, deduplicated, and an empty list defaults to `[0.0]`.
+    pub thresholds: Vec<f32>,
+}
+
+impl Default for IntersectionSpec {
+    fn default() -> Self {
+        Self {
+            root: None,
+            root_margin: [0.0; 4],
+            thresholds: vec![0.0],
+        }
+    }
+}
+
+impl IntersectionSpec {
+    /// Creates a default [`IntersectionSpec`] (window root, zero margin, threshold `[0.0]`).
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the ancestor container selector (key, key path, or full element path) used as the
+    /// observation root instead of the outer window viewport.
+    pub fn root(mut self, root: impl Into<String>) -> Self {
+        self.root = Some(root.into());
+        self
+    }
+
+    /// Sets per-side `[top, right, bottom, left]` root margin in window points.
+    /// Positive values expand the root outward; negative values shrink it inward.
+    pub fn root_margin(mut self, margin: [f32; 4]) -> Self {
+        self.root_margin = normalize_margin(margin);
+        self
+    }
+
+    /// Sets a uniform root margin on all four sides in window points.
+    pub fn root_margin_all(self, margin: f32) -> Self {
+        self.root_margin([margin; 4])
+    }
+
+    /// Sets a single ratio threshold in `0.0..=1.0`.
+    pub fn threshold(self, threshold: f32) -> Self {
+        self.thresholds(&[threshold])
+    }
+
+    /// Sets multiple ratio thresholds in `0.0..=1.0` (clamped, sorted ascending, deduplicated;
+    /// falls back to `[0.0]` when empty or containing only non-finite values).
+    pub fn thresholds(mut self, thresholds: &[f32]) -> Self {
+        self.thresholds = normalize_thresholds(thresholds);
+        self
+    }
+
+    pub(crate) fn into_observer(self, handler: IntersectionFn) -> crate::el::IntersectionObserver {
+        let thresholds = normalize_thresholds(&self.thresholds);
+        crate::el::IntersectionObserver {
+            root: self.root.map(Rc::from),
+            root_margin: normalize_margin(self.root_margin),
+            thresholds: Rc::from(thresholds),
+            handler,
+        }
+    }
+}
+
+/// Snapshot passed to [`El::on_intersection`] and [`El::on_intersection_any`] whenever an
+/// element crosses one of its configured [`IntersectionSpec::thresholds`].
+///
+/// All rects are `[x, y, w, h]` in window points, after subtracting any
+/// [`App::web_document`](crate::App::web_document) page scroll offset.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct IntersectionEntry {
+    /// Whether the element currently intersects the effective root (and any clipping ancestors
+    /// inside that root) with non-zero effective opacity. Zero-area sentinels (`w == 0.0` or
+    /// `h == 0.0`) intersect when their line or point lies within the clipped root rect.
+    pub is_intersecting: bool,
+    /// Visible fraction of the target element's area in `0.0..=1.0`.
+    /// Reports `1.0` for an intersecting zero-area sentinel (`w == 0.0` or `h == 0.0`), and
+    /// `0.0` when clipped out, non-intersecting, or when effective opacity is `<= 0.0`.
+    pub intersection_ratio: f32,
+    /// Visible intersection rect `[x, y, w, h]` in window points, or `[0.0; 4]` when not
+    /// intersecting.
+    pub intersection_rect: [f32; 4],
+    /// Element's drawn bounding rect `[x, y, w, h]` in window points.
+    pub target_rect: [f32; 4],
+    /// Effective root rect `[x, y, w, h]` in window points after applying
+    /// [`IntersectionSpec::root_margin`], or `[0.0; 4]` when a custom root was not found or the
+    /// margin collapsed the root to an empty rect.
+    pub root_rect: [f32; 4],
+}
+
+pub(crate) type IntersectionFn =
+    Rc<dyn Fn(crate::states::States<'_>, IntersectionEntry, &mut Tx)>;
+
+pub(crate) fn normalize_margin(raw: [f32; 4]) -> [f32; 4] {
+    raw.map(|v| {
+        if v.is_finite() {
+            if v == 0.0 { 0.0 } else { v }
+        } else {
+            0.0
+        }
+    })
+}
+
+pub(crate) fn normalize_thresholds(raw: &[f32]) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::with_capacity(raw.len().max(1));
+    for &t in raw {
+        if t.is_finite() {
+            let c = t.clamp(0.0, 1.0);
+            out.push(if c == 0.0 { 0.0 } else { c });
+        }
+    }
+    if out.is_empty() {
+        out.push(0.0);
+        return out;
+    }
+    out.sort_unstable_by(f32::total_cmp);
+    out.dedup_by(|a, b| a.to_bits() == b.to_bits());
+    out
+}
+
 impl El {
     /// Called with this element's laid-out rect `[x, y, w, h]` in window points, after scrolling
     /// (as [`Cx::window_layout`](crate::Cx::window_layout) reads it): once after its first
@@ -75,9 +239,11 @@ impl El {
     /// view runs again, unless the handler says [`Tx::live_only`] (see [`El::on_layout_tx`]).
     #[track_caller]
     pub fn on_layout<S: 'static>(mut self, f: impl Fn(&mut S, [f32; 4]) + 'static) -> Self {
-        self.handlers.on_layout = Some(Rc::new(move |s, r, _| f(downcast::<S>(s), r)));
+        let h = &mut *self.handlers;
+        h.on_layout = Some(Rc::new(move |s, r, _| f(downcast::<S>(s), r)));
+        h.on_layout_exact = false;
         #[cfg(debug_assertions)]
-        { self.handlers.sites.layout = Some(std::panic::Location::caller()); }
+        { h.sites.layout = Some(std::panic::Location::caller()); }
         self
     }
     /// [`El::on_layout`] with a [`Tx`]. Read [`Tx::scale`] for backing-pixel sizing when the
@@ -97,9 +263,35 @@ impl El {
     /// ```
     #[track_caller]
     pub fn on_layout_tx<S: 'static>(mut self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
-        self.handlers.on_layout = Some(Rc::new(move |s, r, tx| f(downcast::<S>(s), r, tx)));
+        let h = &mut *self.handlers;
+        h.on_layout = Some(Rc::new(move |s, r, tx| f(downcast::<S>(s), r, tx)));
+        h.on_layout_exact = false;
         #[cfg(debug_assertions)]
-        { self.handlers.sites.layout = Some(std::panic::Location::caller()); }
+        { h.sites.layout = Some(std::panic::Location::caller()); }
+        self
+    }
+    /// Like [`El::on_layout_tx`], but preserves any previously installed layout handler on this
+    /// element instead of overwriting it.
+    ///
+    /// When no layout handler is installed yet, behaves identically to [`El::on_layout_tx`] with
+    /// zero extra `Rc` indirection. When a handler is already installed, runs the previously
+    /// installed handler first and `f` second, reborrowing state across both layers.
+    #[track_caller]
+    pub fn chain_on_layout_tx<S: 'static>(mut self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
+        let h = &mut *self.handlers;
+        h.on_layout = Some(match h.on_layout.take() {
+            Some(prev) => Rc::new(move |mut s, r, tx| {
+                prev(s.reborrow(), r, tx);
+                let flags = super::handlers::take_chain_flags(tx);
+                f(downcast::<S>(s), r, tx);
+                super::handlers::merge_chain_flags(tx, flags);
+            }),
+            None => Rc::new(move |s, r, tx| f(downcast::<S>(s), r, tx)),
+        });
+        #[cfg(debug_assertions)]
+        if h.sites.layout.is_none() {
+            h.sites.layout = Some(std::panic::Location::caller());
+        }
         self
     }
     /// [`El::on_layout_tx`] for a component that doesn't read the app's state, so it works in
@@ -125,9 +317,26 @@ impl El {
     /// ```
     #[track_caller]
     pub fn on_layout_any(mut self, f: impl Fn([f32; 4], &mut Tx) + 'static) -> Self {
-        self.handlers.on_layout = Some(Rc::new(move |_, r, tx| f(r, tx)));
+        let h = &mut *self.handlers;
+        h.on_layout = Some(Rc::new(move |_, r, tx| f(r, tx)));
+        h.on_layout_exact = false;
         #[cfg(debug_assertions)]
-        { self.handlers.sites.layout = Some(std::panic::Location::caller()); }
+        { h.sites.layout = Some(std::panic::Location::caller()); }
+        self
+    }
+    /// Like [`El::on_layout_any`], but reports any laid-out rect change without the half-point
+    /// deadband (matching [`Cx::layout_size`](crate::Cx::layout_size)'s exact checks).
+    ///
+    /// Use this when sub-half-point resizes can cross a discrete layout boundary, such as soft-wrap
+    /// width driving a line-number gutter. Call [`Tx::live_only`] when the observed dimension did
+    /// not change so unrelated moves or scrolls trigger no commit.
+    #[track_caller]
+    pub fn on_layout_any_exact(mut self, f: impl Fn([f32; 4], &mut Tx) + 'static) -> Self {
+        let h = &mut *self.handlers;
+        h.on_layout = Some(Rc::new(move |_, r, tx| f(r, tx)));
+        h.on_layout_exact = true;
+        #[cfg(debug_assertions)]
+        { h.sites.layout = Some(std::panic::Location::caller()); }
         self
     }
     /// [`El::on_layout`] in global screen points: `[x, y, w, h]` from the top-left of the
@@ -138,9 +347,11 @@ impl El {
     /// space across displays of any scale. Elsewhere the window's desktop pixel position is
     /// divided by its own scale, so it's exact on the primary display and wherever displays
     /// share a scale; on Wayland, which hides window positions, the origin reads `(0, 0)`.
-    /// Headless runs place windows on the script's virtual desktop.
+    /// Headless script runs place windows on the script's virtual desktop; unit tests on
+    /// [`Runtime`](crate::Runtime) can move the window with
+    /// [`Runtime::set_window_origin`](crate::Runtime::set_window_origin).
     pub fn on_screen_layout<S: 'static>(mut self, f: impl Fn(&mut S, [f32; 4]) + 'static) -> Self {
-        self.handlers.on_screen_layout = Some(Rc::new(move |s, r| f(downcast::<S>(s), r)));
+        self.handlers.on_screen_layout = Some(Rc::new(move |s, r, _| f(downcast::<S>(s), r)));
         self
     }
     /// [`El::on_layout`] as drawn: `[x, y, w, h]` in window points where this frame put the
@@ -186,10 +397,37 @@ impl El {
         { self.handlers.sites.drawn_layout = Some(std::panic::Location::caller()); }
         self
     }
+    /// Like [`El::on_drawn_layout_tx`], but preserves any previously installed drawn-layout
+    /// handler on this element instead of overwriting it.
+    ///
+    /// When no drawn-layout handler is installed yet, behaves identically to
+    /// [`El::on_drawn_layout_tx`] with zero extra `Rc` indirection. When a handler is already
+    /// installed, runs the previously installed handler first and `f` second, reborrowing state
+    /// across both layers.
+    #[track_caller]
+    pub fn chain_on_drawn_layout_tx<S: 'static>(mut self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
+        let h = &mut *self.handlers;
+        h.on_drawn_layout = Some(match h.on_drawn_layout.take() {
+            Some(prev) => Rc::new(move |mut s, r, tx| {
+                prev(s.reborrow(), r, tx);
+                let flags = super::handlers::take_chain_flags(tx);
+                f(downcast::<S>(s), r, tx);
+                super::handlers::merge_chain_flags(tx, flags);
+            }),
+            None => Rc::new(move |s, r, tx| f(downcast::<S>(s), r, tx)),
+        });
+        #[cfg(debug_assertions)]
+        if h.sites.drawn_layout.is_none() {
+            h.sites.drawn_layout = Some(std::panic::Location::caller());
+        }
+        self
+    }
     /// Called with `true` when this element comes on screen and `false` when it leaves, as a
     /// web page's `IntersectionObserver` reports: on screen is half of it showing in the window
-    /// (or it covering half the window), where the frame drew it after scroll viewports and a
-    /// web page's own scroll ([`App::web_document`](crate::App::web_document)). It starts off
+    /// and its ancestor scroll/clip bounds (or, for an element taller or wider than those bounds,
+    /// half of what could fit inside them) with non-zero effective opacity, where the frame drew
+    /// it after scroll viewports, ancestor clips, and a web page's own scroll
+    /// ([`App::web_document`](crate::App::web_document)). It starts off
     /// screen, so the first report is the first time it shows. Use it to play a demo when the
     /// reader reaches it, or to stop a loop nobody can see.
     pub fn on_visible<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
@@ -217,6 +455,43 @@ impl El {
     /// ```
     pub fn on_visible_any(mut self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
         self.handlers.on_visible = Some(Rc::new(move |_, on, tx| f(on, tx)));
+        self
+    }
+    /// Configurable `IntersectionObserver` callback supporting an optional ancestor scroll/clip
+    /// container root (key, key path, or full element path), positive or negative per-side
+    /// `root_margin`, multiple ratio `thresholds`, and an [`IntersectionEntry`] payload containing
+    /// `intersection_ratio` and the intersection/target/root rects.
+    ///
+    /// Fires strictly when the element crosses a configured threshold in either direction (never
+    /// between thresholds or on unchanged frames). Like [`El::on_visible`], effective opacity
+    /// `<= 0.0` (self, ancestor, [`El::live_opacity`], animated opacity, or [`El::layer_opacity`])
+    /// reports `is_intersecting = false` and `intersection_ratio = 0.0`. Starts below all
+    /// thresholds (non-intersecting), so the first report fires once a threshold is reached.
+    /// Independent of [`El::on_visible`], so both may coexist on the same element. Call
+    /// [`Tx::live_only`] when the handler only updates [`Live`](crate::Live) values or schedules
+    /// wakes.
+    pub fn on_intersection<S: 'static>(
+        mut self,
+        spec: IntersectionSpec,
+        f: impl Fn(&mut S, IntersectionEntry, &mut Tx) + 'static,
+    ) -> Self {
+        let handler: IntersectionFn = Rc::new(move |s: crate::states::States<'_>, entry: IntersectionEntry, tx: &mut Tx| {
+            f(downcast::<S>(s), entry, tx)
+        });
+        self.handlers.on_intersection = Some(Box::new(spec.into_observer(handler)));
+        self
+    }
+    /// [`El::on_intersection`] for a component that doesn't read the app's state, so it works in
+    /// any app.
+    pub fn on_intersection_any(
+        mut self,
+        spec: IntersectionSpec,
+        f: impl Fn(IntersectionEntry, &mut Tx) + 'static,
+    ) -> Self {
+        let handler: IntersectionFn = Rc::new(move |_: crate::states::States<'_>, entry: IntersectionEntry, tx: &mut Tx| {
+            f(entry, tx)
+        });
+        self.handlers.on_intersection = Some(Box::new(spec.into_observer(handler)));
         self
     }
     /// Called once when this element mounts into the tree, in the same frame before drawing, so
@@ -269,6 +544,21 @@ impl El {
         self.handlers.drawn_rect = Some(rect.clone());
         self
     }
+    /// Writes the trailing visual caret rect `[x, y, w, h]` in window points of the last
+    /// grapheme that has started to appear inside this text element or container subtree (such as
+    /// a multi-paragraph document) into `rect` on every frame it moves, with no handler and no
+    /// view commit.
+    ///
+    /// `x` sits at the exact trailing edge of that grapheme (following soft wraps, styled runs,
+    /// combining marks, joined emoji, RTL/BiDi runs, and paragraph boundaries), `y` and `h` span
+    /// its visual line, and `w` is the caret width (`CaretStyle::DEFAULT_WIDTH`, or the text's
+    /// `El::caret_style` width). Advances frame-by-frame while streaming reveal plays (even when
+    /// no new text chunk arrives) and settles at the end of the text once reveal completes or
+    /// under reduced motion.
+    pub fn reveal_caret_into(mut self, rect: &crate::Live<[f32; 4]>) -> Self {
+        self.handlers.reveal_caret = Some(rect.clone());
+        self
+    }
     /// On a scroll viewport: called with where it's scrolled to once it's first laid out, in
     /// the frame that draws a commit giving it a new handler, and in every frame that scrolling
     /// moves it, or it or its content resizes, before that frame draws. A [`Live`](crate::Live) it
@@ -289,9 +579,15 @@ impl El {
         self
     }
 
-    #[doc(hidden)]
+    /// Like [`El::on_scroll_offset`], but preserves any previously installed scroll-offset
+    /// observer on this element instead of overwriting it.
+    ///
+    /// When no observer is installed yet, behaves identically to [`El::on_scroll_offset`] with
+    /// zero extra `Rc` indirection. When an observer is already installed, runs the previously
+    /// installed observer first and `f` second.
     pub fn chain_scroll_offset(mut self, f: impl Fn(ScrollPos) + 'static) -> Self {
-        self.handlers.on_scroll_offset = Some(match self.handlers.get_mut_if_some().and_then(|h| h.on_scroll_offset.take()) {
+        let h = &mut *self.handlers;
+        h.on_scroll_offset = Some(match h.on_scroll_offset.take() {
             Some(prev) => Rc::new(move |at| {
                 prev(at);
                 f(at);

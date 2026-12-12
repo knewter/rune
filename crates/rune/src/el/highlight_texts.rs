@@ -12,9 +12,9 @@ impl El {
     /// Ranges are UTF-8 bytes of the string `f` is given; an empty one, or one that ends past
     /// the text or off a char boundary, is skipped. Text fields, secure ([`El::secure`]) and
     /// live ([`El::live_text`]) texts are left alone and `f` isn't called for them. It sees the
-    /// subtree as built so far: [`memo`](crate::memo) subtrees (key their deps on the query
-    /// instead) and rows that [`virtual_rows`](crate::virtual_rows) builds later are not visited,
-    /// so call it inside those builders too.
+    /// subtree as built so far: [`memo`](crate::memo()) subtrees (key their deps on the query
+    /// instead) and rows that [`virtual_rows`](crate::El::virtual_rows) builds later are not
+    /// visited, so call it inside those builders too.
     ///
     /// ```
     /// use rune::{Span, TextHighlight, col, oklch, rich, text};
@@ -31,29 +31,44 @@ impl El {
     ///     });
     /// # let _ = page;
     /// ```
-    pub fn highlight_texts<I: IntoIterator<Item = crate::text::TextHighlight>>(mut self, mut f: impl FnMut(&str) -> I) -> Self {
-        let mut each = |s: &str| f(s).into_iter().collect::<Vec<_>>();
-        self.highlight_texts_in(&mut each);
+    pub fn highlight_texts<I: IntoIterator<Item = crate::text::TextHighlight>>(
+        mut self,
+        mut f: impl FnMut(&str) -> I,
+    ) -> Self {
+        let mut scratch = Vec::new();
+        let mut each = |content: &str, out: &mut Vec<crate::text::TextHighlight>| {
+            out.extend(f(content).into_iter().filter(|h| {
+                let (a, b) = (h.start as usize, h.end as usize);
+                if h.is_caret() {
+                    a <= content.len() && content.is_char_boundary(a)
+                } else {
+                    a < b
+                        && b <= content.len()
+                        && content.is_char_boundary(a)
+                        && content.is_char_boundary(b)
+                }
+            }));
+        };
+        self.highlight_texts_in(&mut each, &mut scratch);
         self
     }
 
-    fn highlight_texts_in(&mut self, f: &mut dyn FnMut(&str) -> Vec<crate::text::TextHighlight>) {
+    fn highlight_texts_in(
+        &mut self,
+        f: &mut dyn FnMut(&str, &mut Vec<crate::text::TextHighlight>),
+        scratch: &mut Vec<crate::text::TextHighlight>,
+    ) {
         // A memo placeholder stands for a shared, cached subtree: leave it as it was cached.
-        let shown = self.memo.is_none() && self.cold.input.is_none();
+        let shown = !self.cold.has_memo() && self.cold.input.is_none();
         if let Some(t) = self.text.as_mut().filter(|t| shown && !t.redacted && t.cold.live.is_none()) {
-            let found = f(t.content_str());
-            let content = t.content_str();
-            let fits = |h: &crate::text::TextHighlight| {
-                let (a, b) = (h.start as usize, h.end as usize);
-                a < b && b <= content.len() && content.is_char_boundary(a) && content.is_char_boundary(b)
-            };
-            let found: Vec<_> = found.into_iter().filter(fits).collect();
-            if !found.is_empty() {
-                t.cold.highlights.extend(found);
+            scratch.clear();
+            f(t.content_str(), scratch);
+            if !scratch.is_empty() {
+                t.cold.highlights.extend(scratch.drain(..));
             }
         }
         for child in &mut self.children {
-            child.highlight_texts_in(f);
+            child.highlight_texts_in(f, scratch);
         }
     }
 }

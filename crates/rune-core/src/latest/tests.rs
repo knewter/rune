@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
 /// A waker that counts its calls.
@@ -70,13 +70,13 @@ fn an_answer_lands_only_while_its_attempt_still_runs() {
     ask(&mut slot, 1);
     let first = start(&mut slot);
     ask(&mut slot, 2);
-    assert!(slot.land(first, Ok(Some(1))).is_none(), "superseded while it ran");
+    assert_eq!(slot.land(first, Ok(Some(1))).1, Some(1), "superseded returns stale answer");
     assert!(matches!(slot.request, Request::Waiting(_)), "the newer request still waits");
     let second = start(&mut slot);
-    assert!(slot.land(first, Ok(Some(1))).is_none(), "a stale answer can't land on a newer run");
-    assert!(slot.land(second, Ok(Some(2))).is_some(), "the newest wakes");
+    assert!(slot.land(first, Ok(Some(1))).0.is_none(), "a stale answer can't land on a newer run");
+    assert!(slot.land(second, Ok(Some(2))).0.is_some(), "the newest wakes");
     assert_eq!(settled(&slot), Some(Some(2)));
-    assert!(slot.land(second, Ok(Some(3))).is_none(), "and lands once");
+    assert!(slot.land(second, Ok(Some(3))).0.is_none(), "and lands once");
     assert_eq!(settled(&slot), Some(Some(2)));
 }
 
@@ -86,7 +86,7 @@ fn an_answer_after_a_cancel_changes_nothing() {
     ask(&mut slot, 1);
     let running = start(&mut slot);
     slot.cancel();
-    assert!(slot.land(running, Ok(Some(1))).is_none());
+    assert_eq!(slot.land(running, Ok(Some(1))).1, Some(1));
     assert_eq!(settled(&slot), Some(None));
     ask(&mut slot, 2);
     slot.cancel();
@@ -99,7 +99,7 @@ fn a_waiting_request_starts_once_and_drops_the_untaken_answer() {
     ask(&mut slot, 1);
     let first = start(&mut slot);
     assert!(slot.start().is_none(), "already running");
-    slot.land(first, Ok(Some(1)));
+    drop(slot.land(first, Ok(Some(1))));
     ask(&mut slot, 2);
     assert_eq!(settled(&slot), None, "the newer request drops the untaken answer");
 }
@@ -109,11 +109,11 @@ fn nothing_or_a_panic_settles_without_a_wake() {
     let (mut slot, wakes) = slot();
     ask(&mut slot, 1);
     let a = start(&mut slot);
-    assert!(slot.land(a, Ok(None)).is_none());
+    assert!(slot.land(a, Ok(None)).0.is_none());
     assert_eq!(settled(&slot), Some(None));
     ask(&mut slot, 2);
     let b = start(&mut slot);
-    assert!(slot.land(b, Err(())).is_none());
+    assert!(slot.land(b, Err(())).0.is_none());
     assert_eq!(settled(&slot), Some(None));
     assert_eq!(wakes.load(Ordering::SeqCst), 0);
 }
@@ -383,7 +383,7 @@ fn request_opt_none_lands_nothing_and_wakes_nothing() {
     assert_eq!(search.take(), None);
     assert_eq!(wakes.load(Ordering::SeqCst), 0);
 
-    search.request_opt(4, |n| Some(n));
+    search.request_opt(4, Some);
     eventually("a Some lands", || wakes.load(Ordering::SeqCst) == 1);
     assert_eq!(search.take(), Some(4));
 }
@@ -400,4 +400,474 @@ fn request_opt_none_still_supersedes_older_answers() {
     search.wait_landings(2);
     assert_eq!(search.take(), None, "the older answer stays dropped");
     assert_eq!(wakes.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_debounce_past_the_clock_waits_instead_of_panicking() {
+    let (search, wakes) = latest::<u32>();
+    let search = search.debounce(Duration::MAX);
+    let started = crate::time::now();
+    search.request((), |_| 5);
+    let due = search.pending_due().expect("the clamped debounce is still waiting");
+    assert!(due >= started, "the wait is in the future");
+    assert!(search.is_pending(), "the request has not run");
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+    search.cancel();
+}
+
+#[test]
+fn a_refused_worker_leaves_the_request_for_the_next_submit() {
+    let pool = Pool::new(1, Duration::from_millis(50));
+    pool.refuse_workers(true);
+    let (waker, wakes) = counter();
+    let search = Latest::on(pool.clone(), Some(waker));
+    search.request((), |_| 7);
+    assert!(search.is_pending(), "no worker ran the request");
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+    assert_eq!(pool.threads(), (0, 0), "no thread started");
+
+    pool.refuse_workers(false);
+    search.request((), |_| 8);
+    eventually("the retry lands", || wakes.load(Ordering::SeqCst) == 1);
+    assert_eq!(search.take(), Some(8));
+}
+
+/// A key whose stored clone panics in Drop, as an app's own key type may.
+#[derive(Debug)]
+struct PanicKey {
+    pass: u32,
+    arm_clones: bool,
+    deadly: bool,
+    /// Shared by a key and its clones, so this test's panics never meet another run's.
+    panicked: Arc<AtomicBool>,
+}
+
+impl PanicKey {
+    fn new(pass: u32) -> Self {
+        PanicKey { pass, arm_clones: true, deadly: false, panicked: Arc::new(AtomicBool::new(false)) }
+    }
+
+    fn benign(pass: u32) -> Self {
+        PanicKey { pass, arm_clones: false, deadly: false, panicked: Arc::new(AtomicBool::new(false)) }
+    }
+}
+
+impl Clone for PanicKey {
+    fn clone(&self) -> Self {
+        PanicKey {
+            pass: self.pass,
+            arm_clones: self.arm_clones,
+            deadly: self.arm_clones,
+            panicked: self.panicked.clone(),
+        }
+    }
+}
+
+impl PartialEq for PanicKey {
+    fn eq(&self, other: &Self) -> bool { self.pass == other.pass }
+}
+
+impl Drop for PanicKey {
+    fn drop(&mut self) {
+        // Panics on the first deadly drop only, so unwinding never meets a second panicking drop.
+        if self.deadly && !self.panicked.swap(true, Ordering::SeqCst) { panic!("key drop"); }
+    }
+}
+
+#[test]
+fn a_panicking_key_drop_leaves_the_slot_usable() {
+    let (search, _) = latest::<u32>();
+    // Hold the first worker's key until after the replacement below has panicked: otherwise the
+    // worker may drop it first and the main thread's drop sees the panic flag already set.
+    let (open, held) = mpsc::channel::<()>();
+    search.request_if_changed(&PanicKey::new(1), move |key| { held.recv().ok(); drop(key); 1 });
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Replacing the stored key drops its clone, which panics. The replacement key itself is
+        // benign so `search.cancel()` below cannot race with the worker to drop a second deadly
+        // clone outside `catch_unwind`.
+        search.request_if_changed(&PanicKey::benign(0), |_| 2);
+    }));
+    drop(open);
+    assert!(panicked.is_err(), "the key's own panic propagates");
+    // Every later call leaves the slot usable without poisoning or stranding new requests.
+    search.is_pending();
+    search.take();
+    search.cancel();
+    assert!(!search.is_pending());
+    search.request((), |_| 3);
+    eventually("later request settles", || !search.is_pending());
+    assert_eq!(search.take(), Some(3));
+    search.cancel();
+}
+
+#[test]
+fn cancel_and_drop_release_slot_lock_before_dropping_panicking_key() {
+    struct ProbeKey {
+        inner: std::sync::Weak<Inner<u32>>,
+        unlocked: Arc<AtomicBool>,
+        deadly: bool,
+        panicked: Arc<AtomicBool>,
+    }
+    impl Clone for ProbeKey {
+        fn clone(&self) -> Self {
+            ProbeKey {
+                inner: self.inner.clone(),
+                unlocked: self.unlocked.clone(),
+                deadly: true,
+                panicked: self.panicked.clone(),
+            }
+        }
+    }
+    impl PartialEq for ProbeKey {
+        fn eq(&self, _: &Self) -> bool { false }
+    }
+    impl Drop for ProbeKey {
+        fn drop(&mut self) {
+            if self.deadly && !self.panicked.swap(true, Ordering::SeqCst) {
+                let is_unlocked = self
+                    .inner
+                    .upgrade()
+                    .is_none_or(|inner| inner.slot.try_lock().is_ok());
+                self.unlocked.store(is_unlocked, Ordering::SeqCst);
+                panic!("probe key drop");
+            }
+        }
+    }
+
+    let (search, _) = latest::<u32>();
+    let unlocked = Arc::new(AtomicBool::new(false));
+    let key = ProbeKey {
+        inner: Arc::downgrade(&search.inner),
+        unlocked: unlocked.clone(),
+        deadly: false,
+        panicked: Arc::new(AtomicBool::new(false)),
+    };
+    let (open, wait) = gate();
+    search.request_if_changed(&key, move |k| { wait(); drop(k); 1 });
+    open.wait_started();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| search.cancel()));
+    open.open();
+    assert!(panicked.is_err(), "key drop panic propagates from cancel");
+    assert!(unlocked.load(Ordering::SeqCst), "key must drop outside the slot lock");
+    assert!(!search.inner.slot.is_poisoned(), "slot lock must not be poisoned");
+    assert!(!search.is_pending(), "cancel must still settle the pending request");
+
+    // Same guarantee on Drop: waker and request are cleared before the key drops.
+    let inner = search.inner.clone();
+    let drop_unlocked = Arc::new(AtomicBool::new(false));
+    let drop_key = ProbeKey {
+        inner: Arc::downgrade(&inner),
+        unlocked: drop_unlocked.clone(),
+        deadly: false,
+        panicked: Arc::new(AtomicBool::new(false)),
+    };
+    let (open_drop, wait_drop) = gate();
+    search.request_if_changed(&drop_key, move |k| { wait_drop(); drop(k); 2 });
+    open_drop.wait_started();
+    let drop_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(search)));
+    open_drop.open();
+    assert!(drop_panicked.is_err(), "key drop panic propagates from Latest::drop");
+    assert!(drop_unlocked.load(Ordering::SeqCst), "key must drop outside the slot lock on Drop");
+    let slot = inner.slot.lock().expect("slot lock must not be poisoned on Drop");
+    assert!(slot.waker.is_none(), "waker must be cleared before dropping a panicking key");
+    assert!(matches!(slot.request, Request::Settled(None)), "request must be settled on Drop");
+}
+
+#[test]
+fn superseded_answer_drops_outside_the_slot_lock() {
+    struct ProbeDrop {
+        inner: std::sync::Weak<Inner<Self>>,
+        dropped_tx: mpsc::Sender<bool>,
+    }
+    impl Drop for ProbeDrop {
+        fn drop(&mut self) {
+            let unlocked = self
+                .inner
+                .upgrade()
+                .is_none_or(|inner| inner.slot.try_lock().is_ok());
+            self.dropped_tx.send(unlocked).ok();
+        }
+    }
+
+    let (search, wakes) = latest::<ProbeDrop>();
+    let weak = Arc::downgrade(&search.inner);
+    let (open_a, wait_a) = gate();
+    let (a_tx, a_rx) = mpsc::channel();
+    let (b_tx, _b_rx) = mpsc::channel();
+
+    let weak_a = weak.clone();
+    search.request((), move |_| {
+        wait_a();
+        ProbeDrop { inner: weak_a, dropped_tx: a_tx }
+    });
+    open_a.wait_started();
+
+    // Supersede the running request so its answer is discarded inside `Inner::land`.
+    search.request((), move |_| ProbeDrop { inner: weak, dropped_tx: b_tx });
+    eventually("newer lands", || wakes.load(Ordering::SeqCst) == 1);
+
+    open_a.open();
+    let unlocked = a_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("superseded answer must be dropped");
+    assert!(unlocked, "superseded answer dropped while self.slot lock was held");
+}
+
+#[test]
+fn panicking_waker_does_not_leak_pool_workers() {
+    let pool = Pool::new(2, Duration::from_millis(50));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = calls.clone();
+    let waker: Waker = Arc::new(move || {
+        let n = calls_c.fetch_add(1, Ordering::SeqCst);
+        if n < 5 {
+            panic!("waker panic {n}");
+        }
+    });
+    let search = Latest::on(pool.clone(), Some(waker));
+    for i in 0..5u32 {
+        search.request(i, |v| v);
+        let deadline = crate::time::now() + Duration::from_millis(500);
+        while search.take() != Some(i) {
+            assert!(crate::time::now() < deadline, "pool stalled on request {i} after panicking waker");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    search.request(99u32, |v| v);
+    let deadline = crate::time::now() + Duration::from_millis(500);
+    while calls.load(Ordering::SeqCst) < 6 {
+        assert!(crate::time::now() < deadline, "6th non-panicking wake never fired");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(search.take(), Some(99));
+    assert!(pool.threads().0 <= 2, "live threads stayed bounded: {:?}", pool.threads());
+}
+
+#[test]
+fn refused_scale_up_spawn_keeps_request_queued_for_live_worker() {
+    let pool = Pool::new(2, Duration::from_millis(50));
+    let (waker_a, _wakes_a) = counter();
+    let (waker_b, wakes_b) = counter();
+    let a = Latest::on(pool.clone(), Some(waker_a));
+    let b = Latest::on(pool.clone(), Some(waker_b));
+
+    let (open_a, wait_a) = gate();
+    a.request((), move |_| {
+        wait_a();
+        1u32
+    });
+    open_a.wait_started();
+    assert_eq!(pool.threads().0, 1, "one live busy worker");
+
+    // Refuse spawning a second worker while Worker 1 is alive and busy.
+    pool.refuse_workers(true);
+    b.request((), |_| 42u32);
+    assert!(b.is_pending());
+
+    // Release Worker 1; it must drain `b`'s queued request even though scale-up spawn failed.
+    open_a.open();
+    let deadline = crate::time::now() + Duration::from_millis(500);
+    while wakes_b.load(Ordering::SeqCst) == 0 {
+        assert!(
+            crate::time::now() < deadline,
+            "second request stranded when scale-up spawn failed while a live worker existed"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(b.take(), Some(42));
+    pool.refuse_workers(false);
+}
+
+#[test]
+fn unwinding_pool_drive_decrements_threads_and_respawns_for_queued_work() {
+    struct PanicDrive;
+    impl pool::Drive for PanicDrive {
+        fn drive(&self) {
+            panic!("direct Drive unwind");
+        }
+    }
+    struct SignalDrive(mpsc::Sender<()>);
+    impl pool::Drive for SignalDrive {
+        fn drive(&self) {
+            self.0.send(()).ok();
+        }
+    }
+
+    let p = Pool::new(1, Duration::from_millis(20));
+    let (tx, rx) = mpsc::channel();
+    assert!(p.submit(Arc::new(PanicDrive)));
+    assert!(p.submit(Arc::new(SignalDrive(tx))));
+    assert!(
+        rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+        "WorkerGuard must respawn to drain queued task after Drive unwind"
+    );
+    eventually("pool worker exits cleanly when idle", || p.threads().0 == 0);
+}
+
+#[test]
+fn state_predicates_distinguish_idle_pending_ready_and_taken() {
+    // 1. Fresh Latest: idle.
+    let (waker, wakes) = counter();
+    let search = Latest::<u32>::on(pool(), Some(waker)).debounce(Duration::from_millis(20));
+    assert!(!search.is_pending());
+    assert!(!search.has_ready());
+    assert!(!search.is_busy());
+
+    // 2. Waiting out debounce: pending + busy, not ready.
+    let (open, wait) = gate();
+    search.request(42u32, move |n| { wait(); n });
+    assert!(search.is_pending());
+    assert!(!search.has_ready());
+    assert!(search.is_busy());
+
+    // 3. Running on worker: pending + busy, not ready.
+    open.wait_started();
+    assert!(search.is_pending());
+    assert!(!search.has_ready());
+    assert!(search.is_busy());
+
+    // 4. Landed but untaken: not pending, ready + busy; reading predicates does not consume.
+    open.open();
+    eventually("answer lands", || wakes.load(Ordering::SeqCst) == 1);
+    assert!(!search.is_pending());
+    assert!(search.has_ready());
+    assert!(search.is_busy());
+    assert!(search.has_ready(), "has_ready must not consume the answer");
+    assert!(search.is_busy(), "is_busy must not consume the answer");
+
+    // 5. Taken: back to idle.
+    assert_eq!(search.take(), Some(42));
+    assert!(!search.is_pending());
+    assert!(!search.has_ready());
+    assert!(!search.is_busy());
+    assert_eq!(search.take(), None);
+}
+
+#[test]
+fn state_predicates_across_supersede_cancel_none_and_panic() {
+    let (search, wakes) = latest::<u32>();
+
+    // Land an answer without taking it.
+    search.request(1, |n| n);
+    eventually("first answer lands", || wakes.load(Ordering::SeqCst) == 1);
+    assert!(!search.is_pending());
+    assert!(search.has_ready());
+    assert!(search.is_busy());
+
+    // Superseding an untaken answer drops it and switches directly from ready to pending.
+    let (open, wait) = gate();
+    search.request(2, move |n| { wait(); n });
+    assert!(search.is_pending());
+    assert!(!search.has_ready());
+    assert!(search.is_busy());
+    assert_eq!(search.take(), None);
+
+    // Cancelling a running request clears pending/ready/busy even after the worker finishes.
+    open.wait_started();
+    search.cancel();
+    assert!(!search.is_pending());
+    assert!(!search.has_ready());
+    assert!(!search.is_busy());
+    open.open();
+    search.wait_landings(2);
+    assert!(!search.is_pending());
+    assert!(!search.has_ready());
+    assert!(!search.is_busy());
+
+    // Cancelling a landed-but-untaken answer clears ready and busy and drops the answer.
+    search.request(3, |n| n);
+    eventually("third answer lands", || wakes.load(Ordering::SeqCst) == 2);
+    assert!(search.has_ready());
+    assert!(search.is_busy());
+    search.cancel();
+    assert!(!search.is_pending());
+    assert!(!search.has_ready());
+    assert!(!search.is_busy());
+    assert_eq!(search.take(), None);
+
+    // request_if_changed with the same key preserves an untaken answer.
+    search.request_if_changed(&4u32, |n| n);
+    eventually("keyed answer lands", || wakes.load(Ordering::SeqCst) == 3);
+    search.request_if_changed(&4u32, |n| n + 100);
+    assert!(!search.is_pending());
+    assert!(search.has_ready());
+    assert!(search.is_busy());
+    assert_eq!(search.take(), Some(4));
+    assert!(!search.is_busy());
+
+    // request_opt returning None settles directly to idle without ready.
+    let (open_none, wait_none) = gate();
+    search.request_opt((), move |_| { wait_none(); None });
+    open_none.wait_started();
+    assert!(search.is_pending() && !search.has_ready() && search.is_busy());
+    open_none.open();
+    eventually("None request settles", || !search.is_pending());
+    assert!(!search.has_ready());
+    assert!(!search.is_busy());
+
+    // A panicking request settles directly to idle without ready.
+    search.request((), |_| -> u32 { panic!("boom") });
+    eventually("panicking request settles", || !search.is_pending());
+    assert!(!search.has_ready());
+    assert!(!search.is_busy());
+
+    // Cancelling a debounced (Waiting) request before it starts clears pending and busy.
+    let debounced = Latest::<u32>::on(pool(), None).debounce(Duration::from_secs(60));
+    debounced.request(1, |n| n);
+    assert!(debounced.is_pending() && !debounced.has_ready() && debounced.is_busy());
+    debounced.cancel();
+    assert!(!debounced.is_pending() && !debounced.has_ready() && !debounced.is_busy());
+}
+
+#[test]
+fn is_busy_never_flickers_false_across_worker_landing_or_supersede() {
+    let (search, wakes) = latest::<usize>();
+    for i in 1..=16usize {
+        let (open_a, wait_a) = gate();
+        search.request(i * 2 - 1, move |n| { wait_a(); n });
+        open_a.wait_started();
+
+        let saw_false = AtomicBool::new(false);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            struct SignalOnDrop<'a>(&'a AtomicBool);
+            impl Drop for SignalOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+
+            s.spawn(|| {
+                while !done.load(Ordering::Acquire) {
+                    if !search.is_busy() {
+                        saw_false.store(true, Ordering::SeqCst);
+                    }
+                    std::hint::spin_loop();
+                }
+            });
+            let _signal_done = SignalOnDrop(&done);
+
+            // Transition 1: Running -> Settled(Some(_)).
+            open_a.open();
+            eventually("first answer lands", || wakes.load(Ordering::SeqCst) == i * 2 - 1);
+            assert!(search.has_ready());
+
+            // Transition 2: Settled(Some(_)) -> Waiting -> Running -> Settled(Some(_)).
+            search.request(i * 2, |n| n);
+            eventually("superseding answer lands", || wakes.load(Ordering::SeqCst) == i * 2);
+            assert!(search.has_ready());
+        });
+
+        assert!(
+            !saw_false.load(Ordering::SeqCst),
+            "is_busy flickered false before take() on iteration {i}"
+        );
+        assert!(!search.is_pending());
+        assert!(search.has_ready());
+        assert!(search.is_busy());
+        assert_eq!(search.take(), Some(i * 2));
+        assert!(!search.is_pending());
+        assert!(!search.has_ready());
+        assert!(!search.is_busy());
+    }
 }

@@ -12,6 +12,7 @@ use sctk::reexports::client::{Proxy, QueueHandle};
 use sctk::compositor::{CompositorState, Region, SurfaceData};
 use sctk::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use sctk::shell::xdg::window::{Window as SctkWindow, WindowDecorations};
+use sctk::shell::xdg::XdgSurface;
 use sctk::shell::WaylandSurface;
 
 use tracing::warn;
@@ -238,6 +239,10 @@ impl Window {
     pub(crate) fn xdg_toplevel(&self) -> Option<NonNull<c_void>> {
         NonNull::new(self.window.xdg_toplevel().id().as_ptr().cast())
     }
+
+    pub(crate) fn xdg_surface(&self) -> Option<NonNull<c_void>> {
+        NonNull::new(self.window.xdg_surface().id().as_ptr().cast())
+    }
 }
 
 impl Window {
@@ -447,6 +452,12 @@ impl Window {
         self.window_state.lock().unwrap().wayland_wm_state()
     }
 
+    /// Rune: see `WindowExtWayland::wayland_window_geometry`.
+    #[inline]
+    pub fn wayland_window_geometry(&self) -> (i32, i32, u32, u32) {
+        self.window_state.lock().unwrap().wayland_window_geometry()
+    }
+
     #[inline]
     pub fn set_window_level(&self, _level: WindowLevel) {}
 
@@ -591,12 +602,12 @@ impl Window {
     pub fn set_cursor_position(&self, position: Position) -> Result<(), ExternalError> {
         let scale_factor = self.scale_factor();
         let position = position.to_logical(scale_factor);
-        self.window_state
-            .lock()
-            .unwrap()
-            .set_cursor_position(position)
-            // Request redraw on success, since the state is double buffered.
-            .map(|_| self.request_redraw())
+        let needs_redraw = self.window_state.lock().unwrap().set_cursor_position(position)?;
+        if needs_redraw {
+            // Request redraw on success, since the locked-pointer hint is double buffered.
+            self.request_redraw();
+        }
+        Ok(())
     }
 
     #[inline]

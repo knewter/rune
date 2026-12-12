@@ -34,8 +34,8 @@ pub enum Label<'a> {
     /// it's named in the app's language ([`set_locale`]) where the platform can, else in
     /// English. The submenu lists them in the order of their names.
     Language(&'a str),
-    /// A top-level menu of the macOS menu bar, by the name its items give (`MenuItem::menu`):
-    /// Rune's own "Edit" and "Window", or one of the app's.
+    /// A top-level menu of the native menu bar (macOS and Windows), by the name its items give
+    /// (`MenuItem::menu`): Rune's own "Edit" and "Window", or one of the app's.
     Menu(&'a str),
     /// The Window menu's Minimize item (macOS) and the Windows custom-titlebar minimize button.
     Minimize,
@@ -67,9 +67,21 @@ pub enum Label<'a> {
     Close,
     /// The Window menu's Bring All to Front item (macOS).
     BringAllToFront,
-    /// The Edit menu's system items (macOS).
+    /// The Edit menu's system and text-substitution items (macOS).
     StartDictation,
     EmojiAndSymbols,
+    /// The Edit menu's Spelling and Grammar submenu title (English: `"Spelling and Grammar"`).
+    SpellingAndGrammar,
+    /// The Spelling and Grammar toggle item (English: `"Check Spelling While Typing"`).
+    CheckSpellingWhileTyping,
+    /// The Edit menu's Substitutions submenu title (English: `"Substitutions"`).
+    Substitutions,
+    /// The Substitutions Smart Quotes toggle item (English: `"Smart Quotes"`).
+    SmartQuotes,
+    /// The Substitutions Smart Dashes toggle item (English: `"Smart Dashes"`).
+    SmartDashes,
+    /// The Substitutions Text Replacement toggle item (English: `"Text Replacement"`).
+    TextReplacement,
     /// The app menu's items; some carry the app's name.
     About(&'a str),
     Services,
@@ -162,6 +174,25 @@ pub enum Label<'a> {
     ZoomToFit,
     /// A drawn pop-up or context menu's accessible name (English: `"Context menu"`).
     ContextMenu,
+    /// A sortable item's assistive action that moves it up one slot (English: `"Move up"`).
+    MoveUp,
+    /// A sortable item's assistive action that moves it down one slot (English: `"Move down"`).
+    MoveDown,
+    /// A find bar's previous-match button (English: `"Previous match"`).
+    PreviousMatch,
+    /// A find bar's next-match button (English: `"Next match"`).
+    NextMatch,
+    /// A find bar's status readout when a non-empty query matches nothing (English: `"No matches"`).
+    NoMatches,
+    /// A find bar's status readout for `current` (1-based, or `0` when no match is active) of
+    /// `total` matches (English: `"{current} of {total}"`).
+    MatchCount(usize, usize),
+    /// A code gutter fold button when collapsed, for 1-based `line`
+    /// (English: `"Expand fold at line {line}"`).
+    ExpandFold(usize),
+    /// A code gutter fold button when expanded, for 1-based `line`
+    /// (English: `"Collapse fold at line {line}"`).
+    CollapseFold(usize),
 }
 
 type Namer = Arc<dyn Fn(Label<'_>) -> Option<String> + Send + Sync>;
@@ -172,18 +203,28 @@ static RTL: AtomicBool = AtomicBool::new(false);
 
 /// Names Rune's own labels with `names`, for every window. `None` keeps a label's English.
 pub fn set_labels(names: impl Fn(Label<'_>) -> Option<String> + Send + Sync + 'static) {
-    if let Ok(mut namer) = NAMER.write() {
-        *namer = Some(Arc::new(names));
-    }
+    let next: Namer = Arc::new(names);
+    let old = {
+        let Ok(mut namer) = NAMER.write() else {
+            return;
+        };
+        namer.replace(next)
+    };
+    drop(old);
 }
 
 /// The language the app's labels are in, as a BCP 47 tag (`de`, `zh-Hant`). Rune names the
 /// spellcheck dictionaries in it when the app doesn't (`Label::Language`), as a browser's
 /// `Intl.DisplayNames(locale)` would, and sorts them as it sorts text (`localeCompare`).
 pub fn set_locale(tag: &str) {
-    if let Ok(mut locale) = LOCALE.write() {
-        *locale = Some(tag.to_owned());
-    }
+    let next = tag.to_owned();
+    let old = {
+        let Ok(mut locale) = LOCALE.write() else {
+            return;
+        };
+        locale.replace(next)
+    };
+    drop(old);
 }
 
 /// The way the app's language reads, which Rune's native menus take, as a browser's menus take
@@ -239,12 +280,18 @@ pub(crate) fn english(label: Label<'_>) -> String {
         Label::BringAllToFront => "Bring All to Front".into(),
         Label::StartDictation => "Start Dictation…".into(),
         Label::EmojiAndSymbols => "Emoji & Symbols".into(),
-        Label::About(app) => format!("About {app}"),
+        Label::SpellingAndGrammar => "Spelling and Grammar".into(),
+        Label::CheckSpellingWhileTyping => "Check Spelling While Typing".into(),
+        Label::Substitutions => "Substitutions".into(),
+        Label::SmartQuotes => "Smart Quotes".into(),
+        Label::SmartDashes => "Smart Dashes".into(),
+        Label::TextReplacement => "Text Replacement".into(),
+        Label::About(app) => ["About ", app].concat(),
         Label::Services => "Services".into(),
-        Label::Hide(app) => format!("Hide {app}"),
+        Label::Hide(app) => ["Hide ", app].concat(),
         Label::HideOthers => "Hide Others".into(),
         Label::ShowAll => "Show All".into(),
-        Label::Quit(app) => format!("Quit {app}"),
+        Label::Quit(app) => ["Quit ", app].concat(),
         Label::MoreNestedLines(1) => "1 more nested line".into(),
         Label::MoreNestedLines(n) => format!("{n} more nested lines"),
         Label::OpenLink => "Open Link".into(),
@@ -260,12 +307,20 @@ pub(crate) fn english(label: Label<'_>) -> String {
         Label::Unread => "Unread".into(),
         Label::Failed => "Failed".into(),
         Label::Loading => "Loading".into(),
-        Label::Search(Some(name)) if !name.is_empty() => format!("Search {name}"),
+        Label::Search(Some(name)) if !name.is_empty() => ["Search ", name].concat(),
         Label::Search(_) => "Search".into(),
         Label::ZoomIn => "Zoom in".into(),
         Label::ZoomOut => "Zoom out".into(),
         Label::ZoomToFit => "Zoom to fit".into(),
         Label::ContextMenu => "Context menu".into(),
+        Label::MoveUp => "Move up".into(),
+        Label::MoveDown => "Move down".into(),
+        Label::PreviousMatch => "Previous match".into(),
+        Label::NextMatch => "Next match".into(),
+        Label::NoMatches => "No matches".into(),
+        Label::MatchCount(current, total) => format!("{current} of {total}"),
+        Label::ExpandFold(line) => format!("Expand fold at line {line}"),
+        Label::CollapseFold(line) => format!("Collapse fold at line {line}"),
     }
 }
 
@@ -278,9 +333,14 @@ pub(crate) struct LabelsGuard {
 #[cfg(test)]
 impl Drop for LabelsGuard {
     fn drop(&mut self) {
-        if let Ok(mut namer) = NAMER.write() {
-            *namer = self.prev.take();
-        }
+        let prev = self.prev.take();
+        let old = {
+            let Ok(mut namer) = NAMER.write() else {
+                return;
+            };
+            std::mem::replace(&mut *namer, prev)
+        };
+        drop(old);
     }
 }
 

@@ -35,8 +35,9 @@ pub(crate) fn arrived_now() -> Scope {
 pub(crate) fn is_web_dom_input(kind: &str) -> bool {
     matches!(
         kind,
-        "edit" | "preedit" | "selection" | "secure" | "secure_replace" | "autofill"
-            | "key" | "paste" | "a11y_press" | "a11y_link" | "a11y_custom" | "leave" | "wheel_page" | "hover" | "pointer_motion"
+        "edit" | "preedit" | "selection" | "ime" | "secure" | "secure_replace" | "autofill"
+            | "key" | "tab_enter" | "paste" | "a11y_press" | "a11y_link" | "a11y_custom" | "a11y_value" | "leave" | "wheel_page" | "hover" | "pointer_motion"
+            | "file_drag_over" | "file_drag_leave" | "file_drop"
     )
 }
 
@@ -88,8 +89,38 @@ impl Kind {
 /// timestamp of the `NSEvent` AppKit is dispatching, when it is that kind of event; else now.
 pub(crate) fn arrived(event: &winit::event::WindowEvent) -> Option<Scope> {
     let kind = Kind::of(event)?;
-    LAST.with(|c| c.set(Some(crate::time::now())));
-    Some(scope(Some(native(kind).unwrap_or_else(crate::time::now))))
+    if let Some(given) = person_input(event) {
+        crate::marks::first_input(given);
+    }
+    let now = crate::time::now();
+    LAST.with(|c| c.set(Some(now)));
+    Some(scope(Some(native(kind).unwrap_or(now))))
+}
+
+/// The kind of input a person gave, for the startup spans' `startup.input.first`: a key or button
+/// pressed, a wheel turned, a touch begun, a gesture or a file dropped. A window that shows under
+/// the pointer gets moves, and modifier syncs as it takes focus, without anyone acting: those
+/// don't count, nor do synthetic key presses or a file dragged over.
+fn person_input(event: &winit::event::WindowEvent) -> Option<&'static str> {
+    use winit::event::{ElementState, TouchPhase, WindowEvent as E};
+    Some(match event {
+        E::KeyboardInput {
+            event,
+            is_synthetic: false,
+            ..
+        } if event.state == ElementState::Pressed => "key",
+        E::MouseInput {
+            state: ElementState::Pressed,
+            ..
+        } => "press",
+        E::MouseWheel { .. } => "wheel",
+        E::Touch(touch) if touch.phase == TouchPhase::Started => "touch",
+        E::PinchGesture { .. } | E::RotationGesture { .. } | E::DoubleTapGesture { .. } => {
+            "gesture"
+        }
+        E::DroppedFile(_) => "drop",
+        _ => return None,
+    })
 }
 
 #[cfg(target_os = "macos")]

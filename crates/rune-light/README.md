@@ -58,13 +58,30 @@ target/perf/examples/light bench
 |---|---|---|
 | Primitives | `&[Prim]`, device px, in draw order | Rune's instance rect and radii plus `z` (bottom, top, bevel width, bevel height), `gloss`/`roughness`, flags `OCCLUDER` / `EMISSIVE` / `RAISED` / `UNLIT` (`Prim::unlit`: its own pixels keep the designed colour, while an emitter still lights its neighbours), emitted radiance, albedo. Painter's order decides which surface owns a pixel. |
 | Lights | `&[Light]`, up to 8 | position + height, linear colour × intensity, source radius, range, optional torch cone (`spot`), `shafts`, `bulb`, `specular`, `softness`. Animate any field with Rune springs; fade a light out with `scaled(k)` (lights cool, never cut). |
-| UI colour | `base`: the frame without text (linear, filterable; Rgba16Float works) | Used as albedo. |
+| UI colour | `base`: the frame without text (linear, filterable; Rgba16Float works) | Used as albedo (premultiplied when `OutputAlpha::Premultiplied` is selected). |
 | Text | `text`: glyphs only, premultiplied linear, transparent elsewhere | Lit like the surface beneath, clamped by `TextPolicy { floor, ceiling }`, so shadows never crush it and highlights never wash it out. `lit: 0` leaves text unlit. |
 | Settings | ambient, exposure, `TextPolicy`, `Option<Gi>`, contact AO, rim, background gloss, `time`, `seed` | |
 
-**Output:** the lit frame in `target`. Float targets (`Rgba16Float`, `Rgba32Float`) receive linear light; other
-non-sRGB targets receive a manual sRGB encode plus ±1 LSB interleaved-gradient dither (a fixed per-pixel pattern, so
-nothing crawls between frames).
+**Output:** the lit frame in `target`. Transfer encoding depends on `output_format`: float targets (`Rgba16Float`,
+`Rgba32Float`) store linear light, sRGB targets use hardware sRGB encode, and other non-sRGB targets receive a manual
+sRGB encode plus ±1 LSB interleaved-gradient dither (a fixed per-pixel pattern, so nothing crawls between frames).
+
+By default (`OutputResolve::SDR_OPAQUE`), the resolve is **opaque and SDR-referred on every target format, including
+`Rgba16Float` and `Rgba32Float`**: exposed radiance (`col * exposure`) passes through a fixed soft shoulder (knee `0.8`,
+asymptote `1.0`) and output alpha is forced to `1.0` (ignoring `base.a`). Call `LightRenderer::set_output_resolve`
+when writing an intermediate or HDR target:
+
+- `ResolveMode::Sdr` (default): fixed `0.8 -> 1.0` soft shoulder.
+- `ResolveMode::Headroom(h)`: display-referred EDR shoulder scaled to linear headroom `h > 1.0` (identity up to
+  `0.8 * h`, asymptote `h`, matching `rune::EdrHeadroom::current`; non-finite or `<= 1.0` sanitizes to `Sdr`).
+  Requires `Rgba16Float` or `Rgba32Float`; falls back to `Sdr` on normalized targets.
+- `ResolveMode::Linear`: unclamped scene-linear `col * exposure` with no shoulder, for downstream HDR bloom,
+  compositing, or tone mapping. Requires `Rgba16Float` or `Rgba32Float`; falls back to `Sdr` on normalized targets.
+- `OutputAlpha::Opaque` (default): forces `alpha = 1.0` and applies `albedo_floor` / surface specular everywhere.
+- `OutputAlpha::Premultiplied`: preserves Porter-Duff `source-over` coverage (`base_a + text_a * (1 - base_a)`, alpha
+  stored linearly), gates `albedo_floor` and surface specular by `base.a`, keeps atmospheric light (god rays, bulbs,
+  GI air) purely additive over `alpha = 0`, applies any shoulder directly to premultiplied RGB, and skips manual sRGB
+  dither on empty `(0, 0, 0, 0)` pixels.
 
 **Guarantees**
 
@@ -147,7 +164,8 @@ Quílez/Aaltonen estimator where the ray grazes two occluders. It's never wrong 
 - `examples/light.rs` drives `crates/rune` and `crates/rune-light` directly; `examples/lab` drives the lights from a
   live `rune::Runtime` through the compositor hook (marked elements become occluders).
 - `LightRenderer::inspect()` exposes every intermediate GI buffer (field, media, each cascade merged and, with
-  `inspect = true`, unmerged) and `Timings` has per-cascade GPU times; `examples/reel/` visualises them.
+  `inspect = true`, unmerged) and `Timings` has per-cascade GPU times once `set_timing(true)` is on; `examples/reel/`
+  visualises them.
 - GI is 2–3 ms for sparse layouts and more for dense ones: the bilinear fix traces four rays per direction, and C3's
   rays cross many card edges where the field is small (`reel bench`). Halving the cascade-0 directions, or temporal
   amortisation (which breaks strict determinism), are

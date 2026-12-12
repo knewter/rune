@@ -127,7 +127,7 @@ fn chained_handler_poll_send_key_handler_poll_completes_in_one_frame() {
             .child(
                 el().key("go")
                     .size(60.0, 24.0)
-                    .on_press_tx(|s: &mut Chain, tx: &mut Tx| {
+                    .on_press(|s: &mut Chain, tx: &mut Tx| {
                         s.stage = 1;
                         s.trace.push(("press", tx.clock()));
                     }),
@@ -309,7 +309,7 @@ fn request_poll_live_only_and_zero_overhead_for_idle_anim_layout_and_no_poll() {
             .child(
                 el().key("live")
                     .size(60.0, 30.0)
-                    .on_press_tx(|s: &mut App, tx: &mut Tx| {
+                    .on_press(|s: &mut App, tx: &mut Tx| {
                         tx.live_only();
                         if s.ask_poll {
                             s.queued.push(7);
@@ -400,4 +400,17 @@ fn request_poll_live_only_and_zero_overhead_for_idle_anim_layout_and_no_poll() {
     no_poll.frame(1.0 / 60.0);
     assert_eq!((no_poll.state, no_poll.stats.commits - c0), (1, 1));
     assert_eq!(no_poll.wake_deadline(), None);
+}
+#[test]
+fn capture_idle_detects_wakes_before_they_are_scheduled() {
+    let mut rt = Runtime::new((), |_, _| el(), (40.0, 40.0), Env::default());
+    rt.frame(0.0);
+    assert!(!rt.core().has_pending_wakes());
+    rt.core_mut().frame.pending.wakes.push(std::time::Duration::from_secs(1));
+    assert_eq!(rt.wake_deadline(), None);
+    assert!(rt.core().has_pending_wakes());
+    rt.schedule_pending_wakes();
+    assert!(rt.core().has_pending_wakes());
+    rt.frame(1.0);
+    assert!(!rt.core().has_pending_wakes());
 }

@@ -299,3 +299,423 @@ fn a_platforms_copy_of_the_field_replaces_the_middle_that_differs_and_sets_selec
     assert_eq!((secret.anchor, secret.focus), (3, 3));
     assert_eq!(secret.preedit(), None);
 }
+
+#[test]
+fn single_line_and_secure_fields_strip_only_line_breaks_keeping_tabs_and_controls() {
+    // Issue #3700 repro: pasting a password with a tab into a single-line secure field keeps `\t`.
+    let mut pw = TextEdit::new("").secure();
+    pw.paste("a\tb");
+    assert_eq!(pw.text, "a\tb");
+    assert_eq!(pw.display().0, "•••");
+    let bullet = '•'.len_utf8();
+    assert_eq!(pw.display_index(1), bullet);
+    assert_eq!(pw.model_index(bullet), 1);
+    assert_eq!(pw.display_index(2), 2 * bullet);
+    assert_eq!(pw.model_index(2 * bullet), 2);
+
+    // Single-line plain and secure fields strip LF, CR, U+2028, and U+2029, while keeping `\t`
+    // and other control characters (matching HTML `<input>` value sanitization + Parley's
+    // hard-break separators).
+    let payload = "a\tb\x00\x07\x0b\x0c\x1b\x7f\u{0085}c\r\nd\re\nf\u{2028}g\u{2029}h";
+    let expected = "a\tb\x00\x07\x0b\x0c\x1b\x7f\u{0085}cdefgh";
+    let mut single_plain = TextEdit::new("");
+    single_plain.set_single_line(true);
+    let mut single_secure = TextEdit::new("").secure();
+    single_secure.set_single_line(true);
+    for e in [&mut single_plain, &mut single_secure] {
+        e.paste(payload);
+        assert_eq!(e.text, expected);
+    }
+
+    // Confirm Parley lays out the kept single-line text (with tabs and non-newline controls)
+    // on strictly one line.
+    let mut ts = TextSystem::default();
+    let layout = ts.layout_rich(&single_plain.text, &[], TextStyle::new(14.0, 400.0), 1.0, None);
+    assert_eq!(layout.len(), 1, "kept tabs and non-newline controls must stay on one layout line");
+
+    // IME commits into a single-line field follow the same rule.
+    let mut ime_single = TextEdit::new("");
+    ime_single.set_single_line(true);
+    ime_single.ime(&Ime::Commit("a\tb\x07\r\nc\u{2029}d".into()));
+    assert_eq!(ime_single.text, "a\tb\x07cd");
+
+    // `Key::Text` containing a tab (e.g. web_secure / soft-keyboard commits) keeps `\t`, while
+    // physical `Key::Tab` and raw control-only `Key::Text` (ESC, LF, CR, SOH) still do not insert.
+    let mut key_single = TextEdit::new("");
+    key_single.set_single_line(true);
+    let mut key_secure = TextEdit::new("").secure();
+    for e in [&mut key_single, &mut key_secure] {
+        e.key(&plain(Key::Tab), None);
+        e.key(&plain(Key::Text("\x1b".into())), None);
+        e.key(&plain(Key::Text("\x01".into())), None);
+        e.key(&plain(Key::Text("\n".into())), None);
+        e.key(&plain(Key::Text("\r".into())), None);
+        assert_eq!(e.text, "");
+        e.key(&plain(Key::Text("a\tb".into())), None);
+        e.key(&plain(Key::Text("\t".into())), None);
+        assert_eq!(e.text, "a\tb\t");
+    }
+
+    // Single-line rich HTML paste keeps tabs from `<pre>` while flattening line breaks and keeping marks.
+    let mut rich_single = TextEdit::new("").rich();
+    rich_single.set_single_line(true);
+    rich_single.paste_html("<pre>a\tb</pre><p><b>c</b></p>", "a\tb\nc");
+    assert_eq!(rich_single.text, "a\tb c");
+    assert_eq!(rich_single.marks(), &[MarkRange::new(4..5, Mark::Bold)]);
+
+    // Multi-line secure fields normalize CRLF and lone CR to LF without stripping tabs or controls.
+    let mut multi_secure = TextEdit::new("").secure();
+    multi_secure.set_single_line(false);
+    multi_secure.paste("a\tb\x07c\r\nd\re");
+    assert_eq!(multi_secure.text, "a\tb\x07c\nd\ne");
+}
+#[test]
+fn return_inserts_newline_defaults_false_and_survives_replace_text() {
+    let mut e = TextEdit::new("hello");
+    assert!(!e.return_inserts_newline());
+    e.set_return_inserts_newline(true);
+    assert!(e.return_inserts_newline());
+    e.replace_text("world");
+    assert!(e.return_inserts_newline(), "replace_text preserves return_inserts_newline");
+    e.replace_text_recorded("again");
+    assert!(e.return_inserts_newline(), "replace_text_recorded preserves return_inserts_newline");
+    e.set_return_inserts_newline(false);
+    assert!(!e.return_inserts_newline());
+
+    let built = TextEdit::new("draft").with_return_inserts_newline(true);
+    assert!(built.return_inserts_newline());
+}
+
+#[test]
+fn classify_return_newline_matches_platform_primary_conventions() {
+    use ReturnNewlineAction::{Ignore, InsertNewline, Submit};
+
+    let none = Mods::default();
+    let shift = Mods { shift: true, ..none };
+    let alt = Mods { alt: true, ..none };
+    let shift_alt = Mods { shift: true, alt: true, ..none };
+    let bare_cmd = Mods { cmd: true, ..none };
+    let ctrl = Mods { ctrl: true, ..none };
+    let logo = Mods { logo: true, ..none };
+    let cmd_shift = Mods { cmd: true, shift: true, ..none };
+    let cmd_alt = Mods { cmd: true, alt: true, ..none };
+    let ctrl_logo = Mods { ctrl: true, logo: true, ..none };
+
+    for platform in [KeyPlatform::Mac, KeyPlatform::Windows, KeyPlatform::Linux] {
+        assert_eq!(classify_return_newline_on(none, platform), InsertNewline);
+        assert_eq!(classify_return_newline_on(shift, platform), InsertNewline);
+        assert_eq!(classify_return_newline_on(alt, platform), InsertNewline);
+        assert_eq!(classify_return_newline_on(shift_alt, platform), InsertNewline);
+        assert_eq!(classify_return_newline_on(bare_cmd, platform), Submit);
+        assert_eq!(classify_return_newline_on(cmd_shift, platform), Ignore);
+        assert_eq!(classify_return_newline_on(cmd_alt, platform), Ignore);
+        assert_eq!(classify_return_newline_on(ctrl_logo, platform), Ignore);
+    }
+
+    // Mac: logo (⌘) submits, Control is ignored.
+    assert_eq!(classify_return_newline_on(logo, KeyPlatform::Mac), Submit);
+    assert_eq!(classify_return_newline_on(ctrl, KeyPlatform::Mac), Ignore);
+
+    // Windows / Linux: Control submits, Super/Win (logo) is ignored.
+    for platform in [KeyPlatform::Windows, KeyPlatform::Linux] {
+        assert_eq!(classify_return_newline_on(ctrl, platform), Submit);
+        assert_eq!(classify_return_newline_on(logo, platform), Ignore);
+    }
+}
+
+#[test]
+fn return_inserts_newline_default_mode_remains_unchanged() {
+    let mut e = TextEdit::new("hello");
+    let out = e.key(&plain(Key::Enter), None);
+    assert!(out.submit, "default multi-line TextEdit submits on plain Return");
+    assert_eq!(e.text, "hello");
+
+    let out = e.key(&key(Key::Enter, Mods { shift: true, ..Mods::default() }), None);
+    assert!(!out.submit);
+    assert_eq!(e.text, "hello\n");
+
+    let out = e.key(&key(Key::Enter, Mods { alt: true, ..Mods::default() }), None);
+    assert!(!out.submit);
+    assert_eq!(e.text, "hello\n\n");
+
+    // Multi-caret plain Return in default mode still submits.
+    let mut multi = TextEdit::new("ab cd");
+    multi.set_caret(2);
+    assert!(multi.add_caret(5));
+    let out = multi.key(&plain(Key::Enter), None);
+    assert!(out.submit);
+    assert_eq!(multi.text, "ab cd");
+}
+
+#[test]
+fn return_inserts_newline_handles_plain_primary_selection_undo_budget_and_blocks() {
+    let primary = if cfg!(any(target_os = "macos", target_os = "ios")) {
+        Mods { cmd: true, logo: true, ..Mods::default() }
+    } else {
+        Mods { cmd: true, ctrl: true, ..Mods::default() }
+    };
+    let non_primary = if cfg!(any(target_os = "macos", target_os = "ios")) {
+        Mods { ctrl: true, ..Mods::default() }
+    } else {
+        Mods { logo: true, ..Mods::default() }
+    };
+
+    // Plain Return inserts newline without submitting; replaces active selection; supports undo.
+    let mut e = TextEdit::new("hello world").with_return_inserts_newline(true);
+    e.set_selection(5, 6);
+    let out = e.key(&plain(Key::Enter), None);
+    assert!(!out.submit);
+    assert_eq!(e.text, "hello\nworld");
+    e.undo();
+    assert_eq!(e.text, "hello world");
+    e.redo();
+    assert_eq!(e.text, "hello\nworld");
+
+    // Native primary+Return and synthetic bare cmd+Return both submit without mutating text.
+    let out = e.key(&key(Key::Enter, primary), None);
+    assert!(out.submit);
+    assert_eq!(e.text, "hello\nworld");
+    let out = e.key(&key(Key::Enter, Mods { cmd: true, ..Mods::default() }), None);
+    assert!(out.submit);
+    assert_eq!(e.text, "hello\nworld");
+
+    // Shift+Return and Alt+Return still insert newlines without submitting.
+    e.set_caret(e.text.len());
+    let out = e.key(&key(Key::Enter, Mods { shift: true, ..Mods::default() }), None);
+    assert!(!out.submit);
+    assert_eq!(e.text, "hello\nworld\n");
+    let out = e.key(&key(Key::Enter, Mods { alt: true, ..Mods::default() }), None);
+    assert!(!out.submit);
+    assert_eq!(e.text, "hello\nworld\n\n");
+
+    // Non-primary and extra-modifier Return chords neither submit nor insert a stray newline.
+    for mods in [
+        non_primary,
+        Mods { shift: true, ..primary },
+        Mods { alt: true, ..primary },
+    ] {
+        let out = e.key(&key(Key::Enter, mods), None);
+        assert!(!out.submit, "unexpected submit for mods {mods:?}");
+        assert_eq!(e.text, "hello\nworld\n\n", "unexpected edit for mods {mods:?}");
+    }
+
+    // InputBudget cap prevents inserting newline beyond the limit without submitting.
+    let mut capped = TextEdit::new("abc").with_return_inserts_newline(true);
+    capped.set_input_budget(Some(InputBudget::chars(3)));
+    let out = capped.key(&plain(Key::Enter), None);
+    assert!(!out.submit);
+    assert_eq!(capped.text, "abc");
+
+    // Multi-caret: plain Return inserts at every caret; primary+Return submits without editing.
+    let mut multi = TextEdit::new("ab cd").with_return_inserts_newline(true);
+    multi.set_caret(2);
+    assert!(multi.add_caret(5));
+    let out = multi.key(&plain(Key::Enter), None);
+    assert!(!out.submit);
+    assert_eq!(multi.text, "ab\n cd\n");
+    let out = multi.key(&key(Key::Enter, primary), None);
+    assert!(out.submit);
+    assert_eq!(multi.text, "ab\n cd\n");
+
+    // Rich mode: Shift+Return inserts soft break, bullet list continues/exits, primary+Return
+    // submits even inside a list block.
+    let mut rich = TextEdit::new("item").rich().with_return_inserts_newline(true);
+    rich.set_block(Block::Bullet(0));
+    let out = rich.key(&key(Key::Enter, Mods { shift: true, ..Mods::default() }), None);
+    assert!(!out.submit);
+    assert_eq!(rich.text, "item\n");
+    assert_eq!(rich.soft_breaks(), &[1]);
+    let out = rich.key(&key(Key::Enter, primary), None);
+    assert!(out.submit, "primary+Return submits even inside a bullet block");
+    assert_eq!(rich.text, "item\n");
+    let out = rich.key(&plain(Key::Enter), None);
+    assert!(!out.submit);
+    assert_eq!(rich.active_block(), Block::Paragraph, "empty bullet exits to paragraph");
+    let out = rich.key(&plain(Key::Enter), None);
+    assert!(!out.submit, "paragraph plain Return inserts newline instead of submitting");
+    assert_eq!(rich.text, "item\n\n");
+}
+
+#[test]
+fn return_inserts_newline_guards_ime_read_only_and_single_line() {
+    let cmd = Mods { cmd: true, ..Mods::default() };
+
+    // Active IME composition reserves Return (plain and primary) for committing composition.
+    let mut ime_edit = TextEdit::new("hi").with_return_inserts_newline(true);
+    ime_edit.ime(&Ime::Preedit("nihao".into(), Some((0, 5)), Vec::new()));
+    assert!(ime_edit.is_composing());
+    let out = ime_edit.key(&plain(Key::Enter), None);
+    assert!(!out.submit);
+    assert_eq!(ime_edit.text, "hi");
+    assert!(ime_edit.is_composing());
+    let out = ime_edit.key(&key(Key::Enter, cmd), None);
+    assert!(!out.submit);
+    assert_eq!(ime_edit.text, "hi");
+    assert!(ime_edit.is_composing());
+    ime_edit.ime(&Ime::Commit("你好".into()));
+    assert_eq!(ime_edit.text, "hi你好");
+    assert!(!ime_edit.is_composing());
+    let out = ime_edit.key(&plain(Key::Enter), None);
+    assert!(!out.submit);
+    assert_eq!(ime_edit.text, "hi你好\n");
+
+    // Read-only refuses both newline insertion and submit.
+    let mut ro = TextEdit::new("locked").with_return_inserts_newline(true);
+    let out = ro.key_in_read_only(&plain(Key::Enter), None);
+    assert!(!out.submit);
+    assert_eq!(ro.text, "locked");
+    let out = ro.key_in_read_only(&key(Key::Enter, cmd), None);
+    assert!(!out.submit);
+    assert_eq!(ro.text, "locked");
+
+    // Single-line fields always submit on plain Return.
+    let mut single = TextEdit::new("subject").with_return_inserts_newline(true);
+    single.set_single_line(true);
+    let out = single.key(&plain(Key::Enter), None);
+    assert!(out.submit);
+    assert_eq!(single.text, "subject");
+}
+
+/// The dense per-byte table single-line rich paste mapped offsets with before `flat_offset`.
+fn dense_flat_map(text: &str) -> (String, Vec<usize>) {
+    let (mut clean, mut map) = (String::new(), vec![0; text.len() + 1]);
+    for (i, ch) in text.char_indices() {
+        map[i] = clean.len();
+        if !crate::replace::is_line_break(ch) {
+            clean.push(ch);
+        } else if ch == '\n' && !clean.ends_with(' ') && !clean.is_empty() {
+            clean.push(' ');
+        }
+    }
+    map[text.len()] = clean.len();
+    (clean, map)
+}
+
+/// Checks `flatten_line`, `flat_runs` and `flat_offset` against `dense_flat_map` at every
+/// offset of `text` and past its end, and returns the run count.
+fn check_flat(text: &str) -> usize {
+    use crate::replace::{flat_offset, flat_runs, flatten_line};
+    let (clean, dense) = dense_flat_map(text);
+    let (mut out, mut n) = (String::new(), 0);
+    assert_eq!(
+        flatten_line(text, Some(&mut out), |_, _| n += 1),
+        clean.len(),
+        "{text:?}"
+    );
+    assert_eq!(out, clean, "{text:?}");
+    let runs = flat_runs(text, n);
+    assert_eq!(runs.len(), n, "{text:?}");
+    assert!(
+        n <= text.len().div_ceil(2),
+        "never more runs than a dense table has bytes / 2"
+    );
+    assert_eq!(
+        runs.last().map_or(0, |r| r.1),
+        text.len() - clean.len(),
+        "{text:?}"
+    );
+    for at in 0..text.len() + 3 {
+        assert_eq!(
+            flat_offset(text, &runs, at),
+            dense[at.min(text.len())],
+            "{text:?} at {at}"
+        );
+    }
+    n
+}
+
+#[test]
+fn flat_offset_matches_the_dense_byte_map() {
+    for text in [
+        "",
+        "abc",
+        "é\n\nX",
+        "\nA\r\n\nB",
+        "A\n B",
+        "\r\n\r\n",
+        "a\u{2028}b",
+        "\u{2029}\u{2028}x\u{a0}\n\t\n😀\r",
+    ] {
+        check_flat(text);
+    }
+    // Deterministic mixes of CR, CRLF, LF, LS, PS, spaces, tabs, NBSP and 1-4 byte UTF-8.
+    let pieces = [
+        "a", "é", "€", "😀", " ", "\t", "\u{a0}", "\n", "\r", "\r\n", "\u{2028}", "\u{2029}",
+    ];
+    let mut seed = 0x9e37_79b9_u32;
+    for _ in 0..4000 {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let len = (seed >> 27) as usize;
+        let text: String = (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                pieces[(seed >> 16) as usize % pieces.len()]
+            })
+            .collect();
+        check_flat(&text);
+    }
+    // Break-dense and multi-megabyte inputs: all-CR is one run, alternating is the worst case.
+    assert_eq!(check_flat(&"\r".repeat(100_000)), 1);
+    assert_eq!(check_flat(&"\u{2028}\r\n\u{2029}".repeat(20_000)), 1);
+    assert_eq!(check_flat(&"a\r".repeat(50_000)), 50_000);
+    assert_eq!(check_flat(&"éa€😀 \tb".repeat(200_000)), 0);
+    check_flat(&"éa€\u{2028}😀\r\n b\n\n".repeat(100_000));
+}
+
+#[test]
+fn flat_offset_maps_interior_removed_and_past_end_endpoints() {
+    use crate::replace::{flat_offset, flat_runs};
+    let text = "é\n\nX";
+    let runs = flat_runs(text, 1);
+    assert_eq!(runs, [(4, 1)]);
+    let got: Vec<_> = (0..=7).map(|at| flat_offset(text, &runs, at)).collect();
+    assert_eq!(
+        got,
+        [0, 0, 2, 3, 3, 4, 4, 4],
+        "interior bytes map to 0 and past the end clamps"
+    );
+    // Inserted at byte 7: mark 1..2 lands on 7..9, and the reversed 2..1 is dropped.
+    let at = |b| 7 + flat_offset(text, &runs, b);
+    assert_eq!((at(1), at(2)), (7, 9));
+    assert!(at(2) >= at(1));
+    // A dropped LS: its start keeps the pre-removal position, its interior bytes map to 0.
+    let ls = "a\u{2028}b";
+    let runs = flat_runs(ls, 1);
+    assert_eq!(
+        (0..=5)
+            .map(|at| flat_offset(ls, &runs, at))
+            .collect::<Vec<_>>(),
+        [0, 1, 0, 0, 1, 2]
+    );
+    // Nothing dropped needs no table.
+    assert_eq!(flat_offset("a\nb", &[], 3), 3);
+}
+
+#[test]
+fn single_line_rich_paste_maps_marks_across_dropped_breaks() {
+    let mut e = TextEdit::new("xy").rich();
+    e.set_single_line(true);
+    e.set_caret(1);
+    e.paste_html("<p><b>a</b></p><p><i>b</i></p>", "a\nb");
+    assert_eq!(e.text, "xa by");
+    assert_eq!(
+        e.marks(),
+        &[
+            MarkRange::new(1..2, Mark::Bold),
+            MarkRange::new(3..4, Mark::Italic)
+        ]
+    );
+    e.undo();
+    assert_eq!(e.text, "xy");
+    assert!(e.marks().is_empty());
+
+    let mut many = TextEdit::new("").rich();
+    many.set_single_line(true);
+    let html: String = (0..64).map(|_| "<p><b>w</b></p>").collect();
+    many.paste_html(&html, &["w"; 64].join("\n"));
+    assert_eq!(many.text, ["w"; 64].join(" "));
+    let bold: Vec<_> = (0..64)
+        .map(|k| MarkRange::new(2 * k..2 * k + 1, Mark::Bold))
+        .collect();
+    assert_eq!(many.marks(), bold.as_slice());
+}

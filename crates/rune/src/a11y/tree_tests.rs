@@ -814,3 +814,59 @@ fn virtual_articles_in_log_region_and_feed_report_set_size_and_update_incrementa
     assert_eq!(find_json(&sj, "a3").unwrap()["position"], 3);
     assert_eq!(find_json(&sj, "a3").unwrap()["setSize"], 10);
 }
+
+/// A merged cell's spans reach AccessKit (each platform's table-cell span: AX index ranges, UIA
+/// GridItem, AT-SPI TableCell) and the JSON, and follow a change.
+#[test]
+fn a_merged_cells_row_and_column_spans_reach_accesskit_and_follow_changes() {
+    struct S {
+        rows: usize,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().size(400.0, 200.0).child(
+            col().key("t").role("table").label("Income").row_count(3).column_count(3)
+                .child(text("Wages").key("merged").role("cell").row_index(1).column_index(1).row_span(s.rows).column_span(2))
+                .child(text("1,200").key("plain").role("cell").row_index(1).column_index(3)),
+        )
+    }
+    let mut rt = Runtime::new(S { rows: 2 }, view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut link = AccessibilityLink::new();
+    link.activate();
+    let mut mirror = AdapterMirror::default();
+    mirror.init(link.service(&mut rt, "Window").expect("initial tree"));
+    let (_, merged) = mirror.by_key("merged").unwrap();
+    assert_eq!((merged.row_span(), merged.column_span()), (Some(2), Some(2)));
+    let (_, plain) = mirror.by_key("plain").unwrap();
+    assert_eq!((plain.row_span(), plain.column_span()), (None, None), "unset: a single cell");
+    let json = rt.accessibility_json();
+    let j = find_json(&json, "merged").unwrap();
+    assert_eq!((j["rowSpan"].as_u64(), j["columnSpan"].as_u64()), (Some(2), Some(2)));
+
+    rt.update(|s, _| s.rows = 3);
+    rt.frame(1.0 / 60.0);
+    mirror.apply(link.service(&mut rt, "Window").expect("the span changed"));
+    assert_eq!(mirror.by_key("merged").unwrap().1.row_span(), Some(3));
+}
+
+#[test]
+fn a11y_gauge_tracks_activation_and_releases_on_drop() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(300.0, 200.0).child(text("accessible content")).child(crate::el().key("btn").role("button").label("Save").size(80.0, 32.0))
+    }
+
+    let mut rt = Runtime::new((), view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.core().host.a11y().is_none(), "inactive runtime allocates no A11yTree");
+
+    let mut link = AccessibilityLink::new();
+    link.activate();
+    let _ = link.service(&mut rt, "Window").expect("initial update");
+    let leased = rt.core().host.a11y().expect("activated").gauge_bytes();
+    if procwatch::gauges_enabled() {
+        assert!(leased > 0, "activated A11yTree reports positive rune.runtime.a11y bytes");
+        assert!(procwatch::gauges().iter().any(|&(name, bytes)| name == "rune.runtime.a11y" && bytes >= leased as i64));
+    }
+    rt.a11y_deactivate();
+    assert!(rt.core().host.a11y().is_none(), "a11y_deactivate drops A11yTree and releases its lease");
+}

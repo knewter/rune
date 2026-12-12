@@ -17,7 +17,11 @@ extern "C" {
     #[wasm_bindgen(js_name = isSoftwareDevice)]
     fn is_software_device_js(device: &JsValue) -> bool;
     #[wasm_bindgen(js_name = dispatchGpuFallback)]
-    fn dispatch_gpu_fallback_js(canvas: &web_sys::HtmlCanvasElement, stage: &str, reason: &str);
+    fn dispatch_gpu_fallback_js(canvas: &web_sys::HtmlCanvasElement, stage: &str, reason: &str) -> bool;
+    #[wasm_bindgen(js_name = dispatchPanic)]
+    fn dispatch_panic_js(canvas: &JsValue, message: &str, location: &JsValue, phase: &str) -> bool;
+    #[wasm_bindgen(js_name = canvasHiddenOrDetached)]
+    fn canvas_hidden_or_detached_js(canvas: &web_sys::HtmlCanvasElement) -> bool;
     #[wasm_bindgen(js_name = watchGpu)]
     fn watch_gpu(device: &JsValue, on_error: &js_sys::Function, on_lost: &js_sys::Function, terminal: bool);
     #[wasm_bindgen(js_name = restoreGpu)]
@@ -55,9 +59,31 @@ pub(super) fn is_software_device(device: &wgpu::Device) -> bool {
     js_device(device).is_some_and(is_software_device_js)
 }
 
-/// Dispatches a bubbling `runegpufallback` DOM `CustomEvent` on `canvas`.
-pub(super) fn dispatch_gpu_fallback(canvas: &web_sys::HtmlCanvasElement, stage: &str, reason: &str) {
-    dispatch_gpu_fallback_js(canvas, stage, reason);
+/// Dispatches a bubbling, cancelable `runegpufallback` DOM `CustomEvent` on `canvas`.
+/// Returns `true` when a listener called `event.preventDefault()`.
+pub(super) fn dispatch_gpu_fallback(canvas: &web_sys::HtmlCanvasElement, stage: &str, reason: &str) -> bool {
+    dispatch_gpu_fallback_js(canvas, stage, reason)
+}
+
+/// Marks `canvas` (or `document.documentElement` before a canvas exists) with
+/// `data-rune-panicked="true"` and dispatches a bubbling, cancelable `runepanic` DOM
+/// `CustomEvent` with `detail: { message, location, phase }` on `canvas` (or `window`).
+/// Returns `true` when a listener called `event.preventDefault()`.
+pub(super) fn dispatch_panic(
+    canvas: Option<&web_sys::HtmlCanvasElement>,
+    message: &str,
+    location: Option<&str>,
+    phase: &str,
+) -> bool {
+    let null = JsValue::NULL;
+    let canvas_js: &JsValue = canvas.map_or(&null, AsRef::as_ref);
+    let location_js = location.map_or(JsValue::NULL, JsValue::from_str);
+    dispatch_panic_js(canvas_js, message, &location_js, phase)
+}
+
+/// Whether `canvas` is detached from the document or has no CSS layout box (`display: none` / `hidden`).
+pub(super) fn canvas_hidden_or_detached(canvas: &web_sys::HtmlCanvasElement) -> bool {
+    canvas_hidden_or_detached_js(canvas)
 }
 
 /// Validation, out-of-memory and internal error scopes on the JS device.
@@ -84,17 +110,52 @@ impl<'d> Scopes<'d> {
     }
 }
 
-fn log_error_line(log: &mut ErrorLog, adapter: &str, kind: &str, message: &str) {
-    let line = match log.note(message) {
-        Note::First => format!("rune: GPU error on {adapter}: {kind}: {message}"),
-        Note::New => format!("rune: GPU error: {kind}: {message}"),
-        Note::Mute => format!("rune: GPU error: {kind}: {message}\n(further GPU errors on this device aren't logged)"),
-        Note::Quiet => return,
-    };
-    web_sys::console::error_1(&line.into());
+pub(crate) fn push_owned_scopes(device: &wgpu::Device) -> Option<rune_render::WebScopes> {
+    let js = js_device(device)?.clone();
+    push_scopes(&js);
+    Some(rune_render::WebScopes::new(move |answer| {
+        let caught = wasm_bindgen_futures::JsFuture::from(pop_scopes(&js));
+        wasm_bindgen_futures::spawn_local(async move {
+            let error = match caught.await {
+                Ok(value) => value.as_string(),
+                Err(e) => Some(format!("{e:?}")),
+            };
+            answer(error);
+        });
+    }))
 }
 
-type WebGlLostSlot = Arc<PageOnly<RefCell<Option<Box<dyn FnOnce(String)>>>>>;
+fn log_error_line(log: &mut ErrorLog, adapter: &str, kind: &str, message: &str) -> Option<String> {
+    match log.note(message) {
+        Note::First => Some(format!("rune: GPU error on {adapter}: {kind}: {message}")),
+        Note::New => Some(format!("rune: GPU error: {kind}: {message}")),
+        Note::Mute => Some(format!("rune: GPU error: {kind}: {message}\n(further GPU errors on this device aren't logged)")),
+        Note::Quiet => None,
+    }
+}
+
+fn emit_uncaptured_error(adapter: &str, kind: &str, message: &str) {
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+        rune_core::diagnostic::DiagnosticSeverity::Error,
+        rune_core::diagnostic::DiagnosticCode::GpuUncapturedError,
+        None,
+        format!("GPU error on {adapter}: {kind}: {message}"),
+    );
+}
+
+pub(super) fn emit_device_lost(is_webgl: bool, why: &str, window_key: Option<&str>) {
+    let kind = if is_webgl { "WebGL2 context" } else { "WebGPU device" };
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+        rune_core::diagnostic::DiagnosticSeverity::Error,
+        rune_core::diagnostic::DiagnosticCode::GpuDeviceLost,
+        window_key,
+        format!("the {kind} was lost ({why})"),
+    );
+}
+
+type WebGlLostSlot = Arc<PageOnly<RefCell<Option<Box<dyn FnOnce(String, bool)>>>>>;
 
 /// Restores Rune's web device-lost and uncaptured-error callbacks after an embedded renderer
 /// overwrites single-slot handlers on the shared `wgpu::Device`.
@@ -147,12 +208,17 @@ fn install_webgl2_callbacks(
             wgpu::Error::Internal { .. } => "GPUInternalError",
         };
         let message = error.to_string();
-        log_error_line(&mut log.lock().unwrap_or_else(|e| e.into_inner()), "WebGL2", kind, &message);
+        let line = log_error_line(&mut log.lock().unwrap_or_else(|e| e.into_inner()), "WebGL2", kind, &message);
+        if let Some(line) = line {
+            web_sys::console::error_1(&line.into());
+        }
+        emit_uncaptured_error("WebGL2", kind, &message);
         if terminal {
             gpu_lost_err.store(true, Ordering::Release);
             let PageOnly(slot) = &*on_lost_err;
-            if let Some(lost) = slot.borrow_mut().take() {
-                lost(format!("uncaptured GPU error ({kind}): {message}, on WebGL2"));
+            let taken = slot.borrow_mut().take();
+            if let Some(lost) = taken {
+                lost(format!("uncaptured GPU error ({kind}): {message}, on WebGL2"), false);
             }
         }
     }));
@@ -160,8 +226,9 @@ fn install_webgl2_callbacks(
         gpu_lost.store(true, Ordering::Release);
         if !terminal && reason == wgpu::DeviceLostReason::Destroyed { return; }
         let PageOnly(slot) = &*on_lost;
-        if let Some(lost) = slot.borrow_mut().take() {
-            lost(format!("{reason:?}: {message}, on WebGL2"));
+        let taken = slot.borrow_mut().take();
+        if let Some(lost) = taken {
+            lost(format!("{reason:?}: {message}, on WebGL2"), true);
         }
     });
 }
@@ -173,30 +240,36 @@ pub(super) fn watch(
     device: &wgpu::Device,
     gpu_lost: Arc<AtomicBool>,
     terminal: bool,
-    lost: impl FnOnce(String) + 'static,
+    lost: impl FnOnce(String, bool) + 'static,
 ) -> WebRestore {
     if let Some(js) = js_device(device) {
         let adapter = gpu_summary(js);
         let log = RefCell::new(ErrorLog::default());
-        let lost_slot: std::rc::Rc<RefCell<Option<Box<dyn FnOnce(String)>>>> = std::rc::Rc::new(RefCell::new(Some(Box::new(lost))));
+        let lost_slot: std::rc::Rc<RefCell<Option<Box<dyn FnOnce(String, bool)>>>> = std::rc::Rc::new(RefCell::new(Some(Box::new(lost))));
         let on_error = {
             let adapter = adapter.clone();
             let lost_slot = std::rc::Rc::clone(&lost_slot);
             let gpu_lost = Arc::clone(&gpu_lost);
             Closure::<dyn FnMut(String, String)>::new(move |kind: String, message: String| {
-                log_error_line(&mut log.borrow_mut(), &adapter, &kind, &message);
+                let line = log_error_line(&mut log.borrow_mut(), &adapter, &kind, &message);
+                if let Some(line) = line {
+                    web_sys::console::error_1(&line.into());
+                }
+                emit_uncaptured_error(&adapter, &kind, &message);
                 if terminal {
                     gpu_lost.store(true, Ordering::Release);
-                    if let Some(lost) = lost_slot.borrow_mut().take() {
-                        lost(format!("uncaptured GPU error ({kind}): {message}, on {adapter}"));
+                    let taken = lost_slot.borrow_mut().take();
+                    if let Some(lost) = taken {
+                        lost(format!("uncaptured GPU error ({kind}): {message}, on {adapter}"), false);
                     }
                 }
             })
         };
         let on_lost = Closure::once_into_js(move |reason: String, message: String| {
             gpu_lost.store(true, Ordering::Release);
-            if let Some(lost) = lost_slot.borrow_mut().take() {
-                lost(format!("{reason}: {message}, on {adapter}"));
+            let taken = lost_slot.borrow_mut().take();
+            if let Some(lost) = taken {
+                lost(format!("{reason}: {message}, on {adapter}"), true);
             }
         });
         watch_gpu(js, on_error.as_ref().unchecked_ref(), on_lost.unchecked_ref(), terminal);

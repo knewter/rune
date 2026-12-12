@@ -2,10 +2,14 @@
 //! Parley/Windfoil text, native Metal and wgpu backends, overlays, AccessKit accessibility, media,
 //! and headless tooling.
 
-#[cfg(all(target_arch = "wasm32", any(feature = "hot", feature = "native-file-dialog")))]
-compile_error!("web does not support Rune's hot or native-file-dialog features; disable them for wasm32");
+#[cfg(all(
+    target_arch = "wasm32",
+    any(feature = "hot", feature = "native-file-dialog")
+))]
+compile_error!(
+    "web does not support Rune's hot or native-file-dialog features; disable them for wasm32"
+);
 
-mod a11y;
 mod app;
 mod flight;
 mod frame;
@@ -20,15 +24,22 @@ mod overlay;
 mod platform;
 mod popup_menu;
 mod quit;
+mod session_lock;
 mod shortcuts;
 mod states;
 mod system_material;
+#[cfg(all(test, target_os = "macos"))]
+mod testing;
 mod web_image;
 mod window;
 
+pub mod a11y;
+pub mod app_drag;
 pub mod clipboard;
+pub mod clock;
 pub mod compose;
 pub mod credentials;
+pub mod desktop_pointer;
 pub mod drag_out;
 pub mod el;
 pub mod file_dialog;
@@ -36,16 +47,27 @@ pub mod file_dialog;
 pub mod hot;
 pub mod jump_list;
 pub mod labels;
+pub mod lazy;
+pub mod login_item;
 pub mod memo;
+pub mod message_dialog;
 pub mod motion_gate;
+pub mod native_view;
 pub mod playground;
+pub mod popup;
+pub mod power;
+pub mod present;
+pub mod print;
 pub mod render;
 pub mod rewind;
 pub mod runtime;
+pub mod share;
+pub mod spotlight;
 pub mod taskbar;
 pub mod text;
 pub mod tooling;
 pub mod tray;
+pub mod user_presence;
 
 pub(crate) use input::cursor;
 #[cfg(not(target_arch = "wasm32"))]
@@ -53,9 +75,13 @@ pub(crate) use quit::relaunch;
 pub(crate) use rune_core::cold;
 pub(crate) use rune_gpu as gpu;
 pub(crate) use rune_image::pixels;
-pub(crate) use rune_media::audio;
-pub(crate) use rune_media::recorder;
-pub(crate) use rune_media::video;
+#[cfg(feature = "media")]
+pub(crate) use rune_media::{audio, recorder, video};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use runtime::downcast_scene_windows;
+pub(crate) use runtime::{
+    SceneSetup, with_scene_clock, with_scene_setup, with_scene_setup_windows,
+};
 pub(crate) use tooling::virtual_desktop as desktop;
 pub(crate) use window::titlebar;
 
@@ -64,494 +90,404 @@ pub use a11y::AccessibilityLink;
 pub use a11y::Actions as AccessibilityActions;
 pub use a11y::Activation as AccessibilityActivation;
 pub use accesskit;
-pub use app::App;
-pub use app::AppHandle;
-pub use app::CloseResponse;
-pub use app::GpuFallback;
-pub use app::GpuFallbackStage;
-pub use app::QuitResponse;
-pub use audio::AudioBackend;
-pub use audio::AudioEvent;
-pub use audio::AudioOutput;
-pub use audio::AudioOutputError;
-pub use audio::AudioOutputSpec;
-pub use audio::AudioOutputState;
-pub use audio::AudioPosition;
-pub use audio::AudioPushError;
-pub use audio::SampleFormat;
-pub use clipboard::ClipboardContent;
-pub use clipboard::ClipboardImage;
-pub use clipboard::ClipboardWrite;
-pub use clipboard::CopyError;
-pub use clipboard::CopyImageError;
-pub use clipboard::SecretCopy;
-pub use clipboard::SecretState;
-pub use clipboard::WebFile;
-pub use color::Color;
-pub use color::oklch;
-pub use color::oklch_wide;
-pub use color::oklcha;
-pub use color::oklcha_wide;
-pub use compose::Compositor;
-pub use compose::EffectSlot;
-pub use compose::Frame;
-pub use drag_out::DragImage;
-pub use drag_out::DragItem;
-pub use drag_out::DragOperation;
-pub use drag_out::DragOperations;
-pub use drag_out::DragOutcome;
-pub use edit::Block;
-pub use edit::Caret;
-pub use edit::Clause;
-pub use edit::Ime;
-pub use edit::Key;
-pub use edit::KeyEvent;
-pub use edit::KeySide;
-pub use edit::MAX_LIST_LEVEL;
-pub use edit::Mark;
-pub use edit::MarkRange;
-pub use edit::MediaKey;
-pub use edit::Modifier;
-pub use edit::Mods;
-pub use edit::ParagraphInfo;
-pub use edit::RichStyle;
-pub use edit::TextEdit;
-pub use el::Align;
-pub use el::Anchor;
-pub use el::AutoComplete;
-pub use el::Autofill;
-pub use el::Current;
-pub use el::Cursor;
-pub use el::CursorImage;
-pub use el::Cycle;
-pub use el::Direction;
-pub use el::Drag;
-pub use el::DropDescription;
-pub use el::DropDescriptionKind;
-pub use el::DropFeedback;
-pub use el::DropInfo;
-pub use el::El;
-pub use el::GridRow;
-pub use el::GrowthSpec;
-pub use el::HasPopup;
-pub use el::HelpKey;
-pub use el::{InlineIcon, InlineImage};
-pub use el::InputMode;
-pub use el::LineFill;
-pub use el::LiveRegion;
-pub use el::OptionAsAlt;
-pub use el::Orientation;
-pub use el::Outline;
+pub use app::{
+    App, AppHandle, CloseResponse, FocusExit, GpuFallback, GpuFallbackStage, IslandHandle,
+    MAX_SAVED_STATE_BYTES, QuitResponse, RemoteNotificationCompletion,
+    RemoteNotificationFetchResult, SavedState, SavedStateRuntime, ServiceInput, WebIsland,
+};
+pub use app_drag::{
+    ActiveAppDragInfo, AppDragId, AppDragPreview, DEFAULT_DRAG_PREVIEW_OPACITY, DragPayload,
+    PayloadDragOutcome, PayloadHover, PayloadHoverPhase,
+};
+pub use clipboard::{
+    ClipboardContent, ClipboardImage, ClipboardOffer, ClipboardSubscription, ClipboardWrite,
+    CopyError, CopyImageError, SecretCopy, SecretState, WebFile,
+};
+pub use clock::ClockChangeKind;
+pub use color::{Color, hex, oklch, oklch_mapped, oklch_wide, oklcha, oklcha_mapped, oklcha_wide};
+pub use compose::{
+    Compositor, EffectCompositor, EffectPainter, EffectRegistry, EffectSlot, Frame, GpuHandle,
+    OffscreenUpdate, PaintBuffers, PaintFrame, ScaledPaint, StatelessCompositor,
+};
+pub use desktop_pointer::{
+    DesktopPointerError, DesktopPointerEvent, DesktopPointerKind, DesktopPointerSubscription,
+    desktop_pointer_supported, observe_desktop_pointer,
+};
+pub use drag_out::{DragImage, DragItem, DragOperation, DragOperations, DragOutcome, PromisedFile};
+pub use edit::{
+    Block, BudgetScope, Caret, Clause, CodeBlockStyle, DisplayMap, DisplaySpan, Ime, InputBudget,
+    Key, KeyEvent, KeyModifierState, KeySide, LengthUnit, MAX_HEADING_LEVEL, MAX_LIST_LEVEL, Mark,
+    MarkRange, MediaKey, Modifier, Mods, ParagraphInfo, QuoteStyle, RichStyle, SecretInput,
+    SecretString, SecretVisibility, TextEdit, TextReplacement, TextSubstitutions,
+};
 #[doc(hidden)]
 pub use el::PathBind;
-pub use el::Phase;
-pub use el::PillStyle;
-pub use el::PointerEvent;
-pub use el::PointerPress;
-pub use el::RadialRadius;
-pub use el::ScrollFade;
-pub use el::ScrollSpec;
-pub use el::SelectionStyle;
-pub use el::Shadow;
-pub use el::Shell;
-pub use el::Side;
-pub use el::SwipeEdge;
-pub use el::Tx;
-pub use el::VirtualItems;
-pub use el::anchor_rect;
-pub use el::anchor_rect_in;
-pub use el::auto_grow;
-pub use el::canvas;
-pub use el::canvas_with;
-pub use el::col;
-pub use el::edit_access;
-pub use el::effect;
-pub use el::el;
-pub use el::grid;
-pub use el::hairline;
-pub use el::icon;
-pub use el::layout_watch::ScrollPos;
-pub use el::layout_watch::ScrollSource;
-pub use el::motion::MotionIntent;
-pub use el::positioned_text;
-pub use el::rich;
-pub use el::row;
-pub use el::rule;
-pub use el::spacer;
-pub use el::text;
-pub use el::text_input;
-pub use file_dialog::FileDialogError;
-pub use file_dialog::FileDialogFilesResult;
-pub use file_dialog::FileDialogKind;
-pub use file_dialog::FileDialogOptions;
-pub use file_dialog::FileDialogResult;
-pub use file_dialog::FileDialogs;
-pub use file_dialog::FileHandle;
-pub use file_dialog::FileHandleProvider;
-pub use file_dialog::FileHandleResult;
-pub use file_dialog::FileHandlesResult;
-pub use file_dialog::ScriptedFileDialog;
-pub use frame::encoded::FrameEncoded;
-pub use frame::encoded::FrameOutcome;
+pub use el::layout_watch::{IntersectionEntry, IntersectionSpec, ScrollPos, ScrollSource};
+pub use el::motion::{MAX_MOTION_BLUR_RADIUS, MotionBlur, MotionIntent};
+pub use el::{
+    A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, ActionHandler, Align,
+    AlignContent, Anchor, AnyPressHandler, AutoComplete, Autofill, BackdropBlur, BoolHandler,
+    ButtonHandler, CaretStyle, Current, Cursor, CursorImage, Cycle, Direction, DotCycle,
+    DotCycleDot, Drag, DragAutoScroll, DragEndHandler, DragHandler, DragPayloadHandler,
+    DragPreviewHandler, DropDescription, DropDescriptionKind, DropFeedback, DropFileHandlesHandler,
+    DropFilesHandler, DropInfo, DropTextHandler, EditLens, El, ElementShader, EnterKeyHint,
+    EscapeBand, FieldMenuBuildHandler, FieldMenuPickHandler, FileDragId, GestureArenaHandler,
+    GridAutoFlow, GridRow, GridSection, GridSectionItem, GridTrack, GrowthSpec, HasPopup, HelpKey,
+    ImePurpose, InlineIcon, InlineImage, InlineTextStr, InputCopyHandler, InputMode,
+    InputPasteHandler, InputPress, InputPressHandler, IntoPressHandler, IntoTextStr, JustifyItems,
+    JustifySelf, KeyHandler, KeyboardDismissMode, LargeContentSpec, LayoutHandler, LineFill,
+    LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, LiveRegion,
+    MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, MagnifyHandler,
+    OptionAsAlt, Orientation, Outline, OverlayTarget, OverscrollBehavior, PasteContentHandler,
+    PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler,
+    PayloadHoverHandler, Phase, PhysicalInputHandler, PillPressHandler, PillStyle, PointerEvent,
+    PointerHandler, PointerKind, PointerMetrics, PointerPress, PressActivation, RadialRadius,
+    RevealUnit, RotateHandler, ScaleMode, ScreenScale, ScrollAnchor, ScrollBoolHandler, ScrollFade,
+    ScrollGlide, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapHandler, ScrollSnapStop,
+    ScrollSnapType, ScrollSpec, SelectionChangeHandler, SelectionStyle, ShaderPending, ShaderSpec,
+    ShaderStatus, ShaderUniforms, Shadow, SharedSpans, Shell, Side, SmartMagnifyHandler,
+    SpellcheckLanguagesHandler, StepHandler, SwipeEdge, SystemContextMenuActionHandler,
+    SystemContextMenuBuildHandler, TextAnchor, TextGeometryLine, TextHelp, TextPath, TextShadow,
+    TextStr, TextStroke, TouchHandler, Tx, TxHandler, ValueHandler, VirtualItems, VisibleRows,
+    VisibleRowsDetailHandler, VisibleRowsHandler, WakeKey, WheelHandler, anchor_rect,
+    anchor_rect_in, auto_grow, canvas, canvas_live, canvas_vector, canvas_vector_fit, canvas_with,
+    canvas_with_live, col, edit_access, edit_access_opt, effect, el, grid, hairline, icon, lottie,
+    lottie_fit, lottie_static, positioned_text, rich, rich_shared, row, rule, secret_edit_access,
+    secret_edit_access_opt, secret_input, spacer, text, text_input, text_static,
+};
+#[cfg(feature = "test-support")]
+pub use el::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
+pub use file_dialog::{
+    FileDialogError, FileDialogFilesResult, FileDialogKind, FileDialogOptions, FileDialogResult,
+    FileDialogs, FileHandle, FileHandleProvider, FileHandleResult, FileHandlesResult, PhotoFilter,
+    PhotoPickerError, PhotoPickerOptions, PhotoPickerResult, PhotoRepresentation, SaveFileChoice,
+    SaveFileDialogResult, ScriptedFileDialog,
+};
+pub use frame::after_presented::PresentedOutcome;
+pub use frame::capture::{CaptureError, FramePixels, LinearFramePixels};
+pub use frame::encoded::{FrameCacheCounts, FrameEncoded, FrameOutcome, FrameSkip};
 pub use frame::presented::FramePresented;
 #[cfg(feature = "frame-profile")]
 #[doc(hidden)]
-pub use frame::profile::PHASES;
-#[cfg(feature = "frame-profile")]
-#[doc(hidden)]
-pub use frame::profile::take_frame_phases;
-#[cfg(feature = "frame-profile")]
-#[doc(hidden)]
-pub use frame::profile::thread_cpu_ms;
+pub use frame::profile::{PHASES, take_frame_allocations, take_frame_phases, thread_cpu_ms};
 pub use frame::profile::{ThreadCpuMark, thread_cpu_mark, thread_cpu_ns, thread_cpu_since};
+pub use frame::stage::CompletedGpuTime;
+pub use frame::stage::CrossBoundaryCounts;
+pub use frame::stage::DamageFastPathSnapshot;
+pub use frame::stage::DamageWholeReasons;
+pub use frame::stage::FrameFastPaths;
+pub use frame::stage::FrameGate;
+pub use frame::stage::FrameGpuStats;
+pub use frame::stage::FrameObservation;
 pub use frame::stage::FrameStage;
 pub use frame::stage::FrameStageEvent;
+pub use frame::stage::GpuMeta;
+pub use frame::stage::RemountBlockerCounts;
+pub use frame::stage::RemountFastPathSnapshot;
 pub use frame::stage::StageBoundary;
+pub use frame::stage::UploadFastPathSnapshot;
+pub use frame::stage::UploadRejectCounts;
 pub use frame::stage::WindowFocusEvent;
 pub use frame::stage::WindowKeyEvent;
-pub use frame::surface_stats::Pacing;
-pub use frame::surface_stats::SurfaceCounts;
-pub use frame::surface_stats::SurfaceStats;
-pub use gpu::backend::GpuBackend;
-pub use gpu::backend::describe as describe_gpu;
+pub use frame::stage::damage_area_pct;
+pub use frame::surface_stats::{Pacing, SurfaceCounts, SurfaceStats};
+pub use gpu::backend::{GpuBackend, describe as describe_gpu};
+#[cfg(target_os = "windows")]
+pub use gpu::dx12_compiler::set_dxc_path;
 pub use gpu::memory::GpuMemoryPolicy;
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
 #[doc(hidden)]
 pub use gpu::metal::bench::dispatch_overhead as __metal_dispatch_overhead;
-pub use gpu::springs as gpu_springs;
-pub use growth::GROWTH;
-pub use growth::StreamEdge;
-pub use growth::edge;
-pub use haptics::Haptic;
-pub use haptics::HapticOutcome;
-pub use haptics::ImpactStrength;
-pub use image::Image;
-pub use image::ImageCache;
-pub use image::ImageError;
-pub use image::ImageFilter;
-pub use image::ImageId;
-pub use image::ImageLimits;
-pub use image::PixelsWrap;
-pub use input::canvas_input::GesturePhase;
-pub use input::canvas_input::MagnifyEvent;
-pub use input::canvas_input::PointerButton;
-pub use input::canvas_input::RotateEvent;
-pub use input::canvas_input::WheelEvent;
-pub use input::chord::Chord;
-pub use input::chord::ChordError;
-pub use input::chord::ChordKey;
-pub use input::chord::ChordMod;
-pub use input::chord::KeyPlatform;
-pub use input::chord::Keybind;
-pub use input::physical_input::PhysicalInput;
-pub use input::pointer_input::PointerInput;
-pub use input::pointer_input::WheelDelta;
+pub use gradient::Gradient;
+pub use growth::{GROWTH, StreamEdge, edge};
+pub use haptics::{Haptic, HapticOutcome, ImpactStrength};
+pub use image::{
+    AnimationControl, BUDGET_HEAD_THRESHOLD, BlockFormat, Blocks, ColorGamut, ColorInfo, FrameRgba,
+    GpuBudget, GpuStats, HeifError, Image, ImageCache, ImageError, ImageFilter, ImageId,
+    ImageLimits, Lottie, LottieCache, LottieCacheConfig, LottieCacheStats, LottieId, LottieStatus,
+    LottieUrlPolicy, PageImage, PdfPreview, PdfPreviewError, PixelsWrap, RasterInfo, RgbaError,
+    SanitizedSvg, SurfaceFit, SurfacePlace, SvgDiagnostic, SvgDiagnosticKind, SvgLimits,
+    admit_icon_svg, probe_raster, raster_rgba_cover, sanitize_svg,
+};
+pub use input::canvas_input::{
+    GesturePhase, MagnifyEvent, PointerButton, RotateEvent, TouchEvent, WheelEvent,
+};
+pub use input::chord::{Chord, ChordError, ChordKey, ChordMod, KeyPlatform, Keybind};
+pub use input::key_table::{dom_code, dom_key, key_from_dom, physical_key_from_dom};
+pub use input::keymap::{
+    Action, ActionScope, BufferedKey, ChordContinuation, ChordEffect, ChordEvent, ChordMachine,
+    ChordState, DEFAULT_CHORD_TIMEOUT_SECS, KeyBinding, KeyBindings, KeyConflict, KeyConflictKind,
+    KeyContext, KeyPredicate, KeySequence, Keymap, KeymapError, MAX_PENDING_STROKES, PendingScope,
+    StrokeMatch, StrokeRef, fold_ctrl_char, fold_ctrl_char_on, types_character,
+};
+pub use input::physical_input::{KeyFallback, PhysicalInput};
+pub use input::pointer_input::{
+    PointerButtonEvent, PointerGrab, PointerInput, PointerMode, WheelDelta,
+};
 pub use input::time::last_input;
-pub use jump_list::JumpItem;
-pub use jump_list::JumpList;
-pub use jump_list::set_jump_list;
-pub use labels::Label;
-pub use labels::set_labels;
+pub use input::window_event::{
+    KeyLocation, LogicalKey, NativeKeyCode, PhysicalKey, RawKeyEvent, WindowEvent,
+};
+pub use jump_list::{JumpItem, JumpList, set_jump_list};
+pub use labels::{Label, set_labels};
 pub use latest::Latest;
-pub use live::Live;
-pub use live::LiveText;
-pub use live::Tween;
-pub use memo::memo;
-pub use memo::region;
-pub use memo::region_with;
-pub use native_menu::MenuError;
-pub use native_menu::MenuItem;
-pub use native_surface::NativeSurface;
-pub use native_surface::SurfaceFit;
-pub use open_path::OpenPathError;
-pub use open_path::PathAction;
-pub use open_path::PathRequest;
-pub use open_url::OpenUrlError;
-pub use platform::preferences::{Appearance, last_appearance};
-pub use open_url::instance::release_instance;
-pub use open_url::instance::single_instance;
-pub use open_url::instance::url_schemes;
-pub use open_url::scheme::RegisterUrlScheme;
-pub use open_url::scheme::UrlSchemeError;
-pub use overlay::Availability;
-pub use overlay::OverlayHandle;
-pub use overlay::OverlaySpec;
-pub use overlay::ScreenEdge;
-pub use overlay::options::ConfiguredOverlay;
-pub use overlay::options::DisplayId;
-pub use overlay::options::DisplayTarget;
-pub use overlay::options::KeyPolicy;
-pub use overlay::options::NativeDisplayId;
-pub use overlay::options::OverlayCapabilities;
-pub use overlay::options::OverlayCreated;
-pub use overlay::options::OverlayInput;
-pub use overlay::options::OverlayLevel;
-pub use overlay::options::OverlayOptions;
-pub use overlay::options::OverlayPlacement;
-pub use overlay::options::OverlaySupport;
+pub use lazy::{
+    LazyCompleter, LazyEffect, LazyError, LazyOptions, LazySlot, LazyState, LazyStep, LazyView,
+    lazy_el, lazy_state_el,
+};
+pub use live::{Live, LiveRev, LiveShape, LiveText, Tween};
+pub use login_item::{
+    LoginItemError, LoginItemOptions, LoginItemStatus, login_item_status, set_login_item,
+};
+pub use memo::{
+    IntoMemoKey, RegionSubscription, RegionToken, RetainedFallbackReason, RetainedKey,
+    RetainedRegion, RetainedStats, memo, region, region_with,
+};
+pub use message_dialog::{
+    MessageButton, MessageButtonRole, MessageDialog, MessageKind, MessageResult,
+};
+pub use native_menu::{
+    AboutPanel, MenuError, MenuItem, MenuItemAction, MenuLocation, StandardEditAction,
+};
+pub use native_view::{NativeView, NativeViewDraw, NativeViewId};
+pub use open_path::{OpenPathError, PathAction, PathRequest, open_path, reveal_path};
+pub use open_url::instance::{LaunchArgs, release_instance, single_instance, url_schemes};
+pub use open_url::scheme::{RegisterUrlScheme, UrlSchemeError};
+pub use open_url::{HistoryAction, HistoryRequest, OpenUrlError};
+pub use overlay::options::{
+    DisplayId, DisplayTarget, KeyPolicy, NativeDisplayId, OutsideArea, OutsideHoleFrame,
+    OverlayCapabilities, OverlayCreated, OverlayInput, OverlayLevel, OverlayOptions,
+    OverlayPlacement, OverlaySupport, PointerEdgePolicy, WaylandSurface,
+};
 pub use overlay::sizing::ContentSizing;
+pub use overlay::wayland_layer::{ExclusiveZone, WaylandLayer};
+pub use overlay::{Availability, OverlayHandle, OverlaySpec, ScreenEdge};
 pub use pixels::Pixels;
-pub use platform::accent::SystemAccent;
-pub use platform::accent::system_accent;
+pub use platform::accent::{SystemAccent, system_accent};
+#[cfg(target_os = "android")]
+pub use platform::android;
 #[cfg(target_os = "android")]
 #[doc(hidden)]
 pub use platform::android as __android;
-pub use platform::app_icon::AppIcon;
-pub use platform::app_icon::set_app_icon;
-pub use platform::app_icon::set_app_icon_choice;
 #[cfg(target_os = "windows")]
 pub use platform::app_icon::set_app_icon_resource;
-pub use platform::desktop_settings::DesktopSetting;
-pub use platform::desktop_settings::DesktopSettingWatch;
-pub use platform::desktop_settings::desktop_setting;
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+pub use platform::app_icon::{AppIcon, set_app_icon, set_app_icon_choice};
+pub use platform::desktop_settings::{DesktopSetting, DesktopSettingWatch, desktop_setting};
+#[cfg(any(target_vendor = "apple", target_os = "android", desktop_embed))]
 pub use platform::embed;
+pub use platform::hour_cycle::system_hour_cycle;
+pub use platform::idle_inhibit::{
+    KeepAwakeError, KeepAwakeGuard, KeepAwakeScope, keep_awake_supported,
+};
+/// Pure, clock-injected display-link pacing and post-foreground watchdog state machines
+/// (compiled on every target so embedded hosts can drive and unit-test pacing off-device).
+pub use rune_present::pacing::ios as pacing;
+#[cfg(target_os = "ios")]
+pub use platform::ios;
+pub use platform::languages::system_languages;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
-pub use platform::macos::appearance as macos_appearance;
-#[cfg(target_os = "macos")]
-#[doc(hidden)]
-pub use platform::macos::panel_bridge as macos_panel_bridge;
-pub use platform::preferences::SystemContrast;
-pub use platform::scroll_bars::ScrollBars;
+pub use platform::macos::{appearance as macos_appearance, panel_bridge as macos_panel_bridge};
+pub use platform::preferences::{
+    Appearance, SystemContrast, last_appearance, leave_preferences_to_app,
+};
+pub use platform::promote_launch_qos;
 #[doc(hidden)]
 pub use platform::scroll_bars::current_runtime_id;
-pub use platform::scroll_bars::system_scroll_bars;
-pub use platform::scroll_bars::system_scroller_jumps;
-pub use platform::scroll_bars::system_scroller_overlay;
+pub use platform::scroll_bars::{
+    ScrollBars, system_scroll_bars, system_scroller_jumps, system_scroller_overlay,
+};
 #[cfg(target_arch = "wasm32")]
 pub use platform::web;
 /// Windows: raises this process's threads whose name passes the filter to a priority floor, walking
 /// only this process's threads.
 #[cfg(target_os = "windows")]
 pub use platform::win32::raise_threads;
-pub use playground::Play;
-pub use playground::Playground;
-pub use playground::Stage;
-pub use playground::Step;
-pub use playground::Story;
-pub use popup_menu::FieldMenuContext;
-pub use popup_menu::FieldMenuRequest;
-pub use popup_menu::PopupAnchor;
-pub use popup_menu::PopupEntry;
-pub use popup_menu::PopupItem;
-pub use popup_menu::PopupMenu;
-pub use popup_menu::PopupMenuError;
-pub use popup_menu::PopupMenuRequest;
-pub use popup_menu::PopupMenuStyle;
-pub use popup_menu::popup_menu_supported;
+pub use playground::{Play, Playground, Stage, Step, Story};
+pub use popup::{
+    CommitOrigin, DismissPhase, FrameRetryState, PopupAction, PopupActionSender, PopupAnchorEdge,
+    PopupAnchorRect, PopupConstraintAdjustment, PopupContext, PopupDismissReason, PopupEffect,
+    PopupEffects, PopupEvent, PopupFallbackReason, PopupGrabPolicy, PopupGravity, PopupHandle,
+    PopupHost, PopupId, PopupInputKind, PopupNotification, PopupOutcome, PopupParent,
+    PopupPlacement, PopupSerial, PopupSpec, PopupState, PriorCommitOrigin, PriorReposition,
+    RepositionPhase, ResolvedPopupPlacement,
+};
+pub use popup_menu::{
+    FieldMenuContext, FieldMenuRequest, PopupAnchor, PopupEntry, PopupItem, PopupMenu,
+    PopupMenuError, PopupMenuRequest, PopupMenuStyle, popup_menu_supported,
+};
+pub use power::{PowerEvent, system_idle_time};
+#[cfg(not(target_arch = "wasm32"))]
+pub use present::ThreadedPresenter;
+pub use present::{
+    CommittedScene, CompositingMode, DeviceGeneration, FallbackReason, FrameId, HitOutcome,
+    HitQuery, HitRegion, HitRejectReason, HitResult, HitTimestampTrust, InlinePresenter,
+    LayerContentKey, LayerSample, PatchBatch, PopulatedRange, PresentCadenceStats, PresentEffect,
+    PresentEvent, PresentRect, PresentState, PresentedFrame, PresenterConfig, PropertyUpdate,
+    ResourceFence, RetainedLayerContent, RetainedLayerDesc, RetainedLayerId, RetainedLayerSpec,
+    RetainedTargetBinding, SceneGeneration, ScenePatch, SceneSnapshot, ScrollCommitCorrection,
+    StructuralOp, SurfaceGeneration, TargetGeneration, TargetId,
+};
+pub use print::{
+    PageOrientation, PaperSize, PrintError, PrintJob, PrintMargins, PrintOptions, PrintOutcome,
+    PrintPage, PrintResult, PrintSource, encode_pages_to_pdf, print_pages, print_pdf, print_pixels,
+    print_supported,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use quit::exit_deadline;
-pub use quit::fast_exit;
-pub use quit::orderly_exit;
-pub use quit::quitting;
-pub use recorder::FakeMicrophone;
-pub use recorder::Level;
-pub use recorder::MicPermission;
-pub use recorder::RecordFormat;
-pub use recorder::Recorder;
-pub use recorder::RecorderState;
-pub use recorder::Recording;
-pub use render::GpuLossPolicy;
-/// The GPU pipeline cache an app keeps on disk between runs (`rune_staging::pipeline_cache`).
-pub use rune_staging::pipeline_cache;
-pub use render::MAX_BACKDROP_BLURS;
-pub use render::PrewarmEffects;
-pub use render::RendererKind;
-pub use render::gpu_events::GpuEvent;
-pub use render::gpu_events::on_gpu;
-pub use render::prewarm_gpu;
-pub use render::prewarm_gpu_on;
-pub use render::set_gpu_memory_policy;
-pub use render::warm_gpu;
-pub use render::warm_gpu_cache;
-pub use render::warm_gpu_with;
-pub use rune_core::color;
-pub use rune_core::dirs;
-pub use rune_core::env;
-pub use rune_core::growth;
-pub use rune_core::latest;
-pub use rune_core::live;
-pub use rune_core::machine;
-pub use rune_core::marks;
-pub use rune_core::prefs;
-pub use rune_core::shape;
-pub use rune_core::task;
-pub use rune_core::theme;
-pub use rune_core::time;
-pub use rune_core::tok;
-pub use rune_core::tracked;
+pub use quit::{
+    QuitCleanup, QuitCleanupStatus, QuitReason, fast_exit, fast_exit_hide_after_last, orderly_exit,
+    quit_reason, quitting, session_ending,
+};
+/// The GPU pipeline cache an app keeps on disk between runs (`render::pipeline_cache`, over
+/// Rune's own Vulkan cache).
+pub use render::pipeline_cache;
+pub use render::gpu_events::{GpuEvent, gpu_ready_instant, on_gpu};
+pub use render::{
+    ELEMENT_SHADER_PRELUDE_WGSL, Gpu, GpuLossPolicy, GpuResourceBytes, GpuResourceClass,
+    GpuResourceKind, GpuResourceUsage, MAX_BACKDROP_BLURS, PrewarmEffects, RenderTier,
+    RendererKind, prewarm_gpu, prewarm_gpu_on, prewarm_gpu_with, set_gpu_experimental_features,
+    set_gpu_limits, set_gpu_memory_policy, set_gpu_power_preference, set_pipeline_cache,
+    shutdown_gpu, warm_gpu, warm_gpu_cache, warm_gpu_with,
+};
+pub use rune_core::{
+    Affine2, BackGestureEvent, BackSwipeEdge, BlendMode, ColorMatrix, Diagnostic, DiagnosticCode,
+    DiagnosticGuard, DiagnosticSeverity, DiagnosticSubsystem, DotLottieAnimationInfo,
+    DotLottieArchive, DotLottieLimits, DotLottieManifest, DotLottieVersion, HourCycle,
+    LottieAnimation, LottieControl, LottieError, LottieImageAsset, LottieLimits, LottieMarker,
+    LottiePlayer, LottieStep, LottieWarning, LottieWarningKind, MAX_DIAGNOSTIC_MESSAGE_BYTES,
+    MorphPath, NetworkKind, NetworkStatus, ResolvedPaint, Selector, SelectorInvalidator, ShapeSink,
+    Track, TrackActivity, TrackEasing, TrackKey, Transform2D, VectorClip, VectorFill, VectorFit,
+    VectorGeometry, VectorGroup, VectorLerp, VectorMatte, VectorMatteMode, VectorNode, VectorPaint,
+    VectorPlayer, VectorScene, VectorShape, VectorSink, VectorStep, VectorStroke, back_gesture,
+    blend_mode, clear_diagnostic_hook, color, color_matrix, diagnostic, dirs, env, gradient,
+    growth, is_dotlottie_bytes, latest, live, machine, marks, network, on_diagnostic, prefs,
+    selector, shape, sync, tap_diagnostics, task, theme, time, tok, tracked, vector,
+};
 pub use rune_edit as edit;
 pub use rune_image as image;
-pub use rune_media::native_surface;
-pub use rune_motion::Anim;
-pub use rune_motion::AnimExt;
-pub use rune_motion::Beat;
-pub use rune_motion::Blend;
-pub use rune_motion::Clock;
-pub use rune_motion::CubicBezier;
-pub use rune_motion::Curve;
-pub use rune_motion::Decay;
-pub use rune_motion::Easing;
-pub use rune_motion::Edge;
-pub use rune_motion::Effect;
-pub use rune_motion::LayoutAnim;
-pub use rune_motion::LoopKind;
-pub use rune_motion::LoopSpec;
-pub use rune_motion::ManualClock;
-pub use rune_motion::NodeId;
-pub use rune_motion::Phase as PresencePhase;
-pub use rune_motion::Presented;
-pub use rune_motion::Reveal;
-pub use rune_motion::Sequence;
-pub use rune_motion::Spring;
-pub use rune_motion::SpringPair;
-pub use rune_motion::Stagger;
-pub use rune_motion::StaggerFrom;
-pub use rune_motion::StepPosition;
-pub use rune_motion::Transition;
-pub use rune_motion::Travel;
-pub use rune_motion::Vec2;
-pub use rune_motion::Velocity;
+#[cfg(feature = "media")]
+pub use rune_media::{
+    AudioBackend, AudioClip, AudioClipError, AudioClipPlayer, AudioEvent, AudioInputCallback,
+    AudioInputConfig, AudioInputDevice, AudioInputError, AudioInputFeeder, AudioInputState,
+    AudioInputStream, AudioLoopBounds, AudioOutput, AudioOutputError, AudioOutputSpec,
+    AudioOutputState, AudioPosition, AudioPushError, AudioRenderCallback, AudioRenderInfo,
+    AudioTrim, ByteStream, FakeMicrophone, Level, MediaInfo, MediaRequest, MediaSource,
+    MediaStream, MicPermission, NativeSurface, Player, PlayerState, RecordFormat, Recorder,
+    RecorderConfig, RecorderState, Recording, SampleFormat, Thumbnail, ThumbnailPrecision,
+    ThumbnailRequest, Thumbnails, Video, list_audio_input_devices, native_surface, probe_media,
+};
+pub use rune_motion::{
+    Anim, AnimExt, AnimLoop, AnimPlayback, AnimRate, Beat, Blend, Clock, CubicBezier, Curve, Decay,
+    Easing, Edge, Effect, LayoutAnim, LoopKind, LoopSpec, ManualClock, MotionEvent, NodeId,
+    Phase as PresencePhase, PlaybackClock, PlaybackSample, Presented, PropId, Reveal, Sequence,
+    ShadowBeat, ShadowSequence, Spring, SpringPair, Stagger, StaggerFrom, StepPosition, TrackId,
+    Transition, Travel, Vec2, Velocity,
+};
 pub use rune_spell as spell;
-pub use runtime::Cx;
-pub use runtime::ElementInfo;
-pub use runtime::Env;
+pub use runtime::elements::inspect::{
+    FlexAlign, FlexDirection, FlexInfo, FlexJustify, FlexWrap, FrameDamage, PresentedDamage,
+};
+pub use runtime::gesture_arena::{
+    ArenaContact, ArenaDecision, ArenaEvent, ArenaMember, ArenaMemberId, ArenaMemberStatus,
+    ArenaOutput, ArenaPointerEvent, ArenaPointerKind, ArenaResolution, ArenaState, ContactTracker,
+    DEFAULT_DOUBLE_TAP_INTERVAL, DEFAULT_LONG_PRESS_DELAY, DoubleTapRecognizer, GestureArena,
+    GestureChannel, GestureDominance, LongPressRecognizer, PanAxis, PanRecognizer,
+    PinchRotateRecognizer, RecognizerOutput, TapRecognizer,
+};
+pub use runtime::{
+    CaretKind, ClickError, Cx, DEFAULT_STATIC_HTML_MAX_BYTES, DISPLAY_FEATURES_ENV, DisplayFeature,
+    DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState,
+    DuplicateKey, EdrHeadroom, ElementInfo, Env, FrameSnapshot, HelpLook, HighlightAnchor,
+    HighlightLayout, HighlightLayoutBatch, HighlightLayoutQuery, ImageMenu, KeyboardCurve,
+    LargeContentItem, LayoutSeed, MatchedHandover, MotionElement, Occluder, PaintCluster,
+    PaintCommand, PaintTextRun, PanicPhase, PanicReport, PasteRequest, Pick, Picked, Pose,
+    Provided, ResolvedTextStyle, RoundedBox, Runtime, SceneClock, SelectedText, SelectionChange,
+    SelectionCopyBudget, SelectionCopyInvalidated, SelectionCopyJob, SelectionCopyProgress,
+    SelectionCopyResult, SelectionCopyStep, SnapshotFrame, StaticHtmlError, StaticHtmlOptions,
+    StaticHtmlSnapshot, SystemContextMenuTarget, TextLine, TextMark, TextSelection, TitlebarAction,
+    TouchHandleAnchor, TouchPhase, TouchSelectionHandle, TouchSelectionKind,
+    TouchSelectionSnapshot, UnsupportedPaint, VirtualDocumentCopyRange, VirtualDocumentEndpoint,
+    VirtualEdgeScrollStatus, VirtualEndpointGeometry, VirtualEndpointState, VirtualRangeGeometry,
+    VirtualSelectionAffinity, VirtualSelectionEndpoint, VirtualSelectionHit, VirtualSelectionQuery,
+    VirtualSelectionRange, VirtualSelectionRect, Waker, WheelCurve, commit_generation,
+    gesture_arena, provided, scene_clock, scene_focus, scene_hover, scene_window,
+};
+// Fork API (Dozer): `Runtime::focused_field`'s answer.
 pub use runtime::FocusedField;
-pub use runtime::HelpLook;
-pub use runtime::ImageMenu;
-pub use runtime::LayoutSeed;
-pub use runtime::MatchedHandover;
-pub use runtime::MotionElement;
-pub use runtime::Pick;
-pub use runtime::Picked;
-pub use runtime::Pose;
-pub use runtime::ResolvedTextStyle;
-pub use runtime::Runtime;
-pub use runtime::SelectedText;
-pub use runtime::SelectionChange;
-pub use runtime::TextLine;
-pub use runtime::TextMark;
-pub use runtime::TextSelection;
-pub use runtime::TitlebarAction;
-pub use runtime::TouchPhase;
-pub use runtime::Waker;
 #[doc(hidden)]
-pub use runtime::child_path;
-pub use runtime::commit_generation;
+pub use runtime::{
+    child_path, is_live_commit, path_segment, register_thread_rest_hook, register_thread_trim_hook,
+    runtime_commit_generation, runtime_slot, runtime_slot_with_trim, scroll_watch_state,
+};
+// Fork API (Dozer).
 #[doc(hidden)]
-pub use runtime::path_segment;
-#[doc(hidden)]
-pub use runtime::register_thread_rest_hook;
-#[doc(hidden)]
-pub use runtime::{scroll_watch_kept, scroll_watch_state};
+pub use runtime::scroll_watch_kept;
 pub use runtime::set_min_hit;
-pub use shape::Area;
-pub use shape::FillRule;
-pub use shape::LineCap;
-pub use shape::Path;
-pub use shape::Shape;
-pub use shortcuts::PhysicalKeyCode;
-pub use shortcuts::Shortcut;
-pub use shortcuts::ShortcutError;
-pub use shortcuts::ShortcutId;
-pub use shortcuts::modifier_keycaps;
-pub use system_material::MAX_NATIVE_MATERIALS;
-pub use system_material::MaterialDraw;
-pub use system_material::MaterialFrame;
-pub use system_material::MaterialParams;
-pub use system_material::SystemMaterial;
-pub use taskbar::Taskbar;
-pub use taskbar::TaskbarProgress;
-pub use text::FontSmoothing;
-pub use text::Icon;
-pub use text::InlineAlign;
-pub use text::InlineBox;
-pub use text::Link;
-pub use text::LinkPaint;
-pub use text::PositionedText;
-pub use text::SmoothingSupport;
-pub use text::Span;
-pub use text::SpanBox;
-pub use text::TextCase;
-pub use text::TextHighlight;
+pub use session_lock::{SessionLockEvent, SessionLockHandle, session_lock_supported};
+pub use shape::{
+    Area, DEFAULT_DIAGRAM_PATH_TOLERANCE, DEFAULT_MITER_LIMIT, DiagramPaintKind, DiagramPathKey,
+    DiagramPathSpec, DiagramPathTransform, FillRule, Gradient as ShapeGradient, LineCap, LineJoin,
+    Path, PathBackendChoice, PathBudget, PathCommand, PathFallbackReason, PathSample, Shape, StrokeStyle,
+};
+pub use share::{Share, ShareError, ShareResult, SharedContent};
+pub use shortcuts::{
+    DEFAULT_DOUBLE_PRESS_INTERVAL, DoublePress, GlobalShortcutEvent, PhysicalKeyCode, Shortcut,
+    ShortcutError, ShortcutId, ShortcutModifier, ShortcutPhase, modifier_keycaps,
+};
+pub use spotlight::{
+    SpotlightError, SpotlightItem, spotlight_available, spotlight_delete, spotlight_delete_all,
+    spotlight_delete_domain, spotlight_index, spotlight_replace_domain,
+    spotlight_replace_domain_then,
+};
+pub use states::{StateAccess, StateRef};
+pub use system_material::{
+    MAX_NATIVE_MATERIALS, MaterialDraw, MaterialFrame, MaterialParams, SystemMaterial,
+};
+pub use taskbar::{Taskbar, TaskbarProgress};
+pub use text::{
+    ColorSpan, ColumnPolicy, DecorationLine, DecorationStyle, DynamicIconCache, DynamicIconError,
+    DynamicIconId, DynamicIconLimits, FontSmoothing, Icon, IconSource, InlineAlign, InlineBox,
+    LazyFont, LineHeightMode, LineLayout, LineWidgetHeight, Link, LinkPaint, MiddleFit, MiddleTruncate, OwnedIcon,
+    PositionedText, ScriptTag, SmoothingSupport, Span, SpanBox, SpanFamily, SpanStyle,
+    SubpixelOrder, TextCase, TextColumns, TextDecoration, TextHighlight,
+};
 pub use theme::Theme;
 pub use time::LocalTime;
-pub use titlebar::ChromeInsets;
-pub use titlebar::Titlebar;
-pub use tok::Family;
-pub use tok::OpticalSize;
-pub use tok::TextStyle;
-pub use tooling::AppSpec;
-pub use tooling::Chrome;
-pub use tooling::RELAUNCH_DROPS;
-pub use tooling::extra_args;
-pub use tooling::is_headless;
-#[cfg(not(target_arch = "wasm32"))]
-pub use tooling::process_age;
-pub use tooling::run;
-pub use tooling::run_windows;
-pub use tooling::run_windows_with;
-pub use tooling::run_windows_with_args;
-pub use tooling::run_with;
-pub use tooling::set_app_id;
-pub use tooling::try_run_windows_with;
-pub use tooling::try_run_windows_with_args;
-pub use tooling::without_relaunch_drops;
-pub use tracked::Reads;
-pub use tracked::Tracked;
-pub use tracked::tracked_reads;
-pub use tray::Tray;
-pub use tray::TrayError;
-pub use tray::TrayEvent;
-pub use tray::TrayIcon;
-pub use tray::TrayItem;
-pub use tray::TraySpec;
-pub use video::MediaRequest;
-pub use video::MediaSource;
-pub use video::Player;
-pub use video::PlayerState;
-pub use video::Thumbnail;
-pub use video::ThumbnailPrecision;
-pub use video::ThumbnailRequest;
-pub use video::Thumbnails;
-pub use video::Video;
-pub use web_image::WebImageClip;
-pub use web_image::WebImageDraw;
-pub use window::ColorScheme;
-pub use window::CpuFirst;
-pub use window::KeyboardDispatch;
-pub use window::ResizeSync;
-pub use window::WindowBackdrop;
-pub use window::WindowHandle;
-pub use window::display_queue::DisplayQueueWatch;
-pub use window::display_queue::watch_display_queue;
-pub use window::displays::DisplayEvent;
-pub use window::displays::displays;
-pub use window::displays::primary_display_scale;
+pub use titlebar::{ChromeInsets, Titlebar};
+pub use tok::{Family, OpticalSize, TextStyle};
+pub use tooling::{
+    AppSpec, CaptureEncode, CapturedFrame, CapturedGpuFrame, Chrome, FnFrameSink, FrameSink,
+    GpuFrameRequest, GpuFrameSink, RELAUNCH_DROPS, capture_color_info, extra_args, frame_sink_fn,
+    is_headless, process_age, run, run_windows, run_windows_with, run_windows_with_args,
+    run_windows_with_cpu_first, run_with, set_app_id, try_run_windows_with,
+    try_run_windows_with_args, try_run_windows_with_args_report, try_run_windows_with_cpu_first,
+    try_run_windows_with_report, without_relaunch_drops,
+};
+pub use tracked::{Reads, Tracked, TrackedToken, tracked_reads};
+pub use tray::{Tray, TrayError, TrayEvent, TrayIcon, TrayItem, TraySpec};
+pub use user_presence::{UserPresenceError, UserPresenceOptions, UserPresenceResult};
+pub use web_image::{WebImageClip, WebImageDraw};
+/// `wgpu` types for [`Compositor`], [`Frame`] and [`GpuHandle`], so compositors stay on the same
+/// `wgpu` version and features Rune built with.
+pub use wgpu;
+pub use window::display_queue::{DisplayQueueWatch, watch_display_queue};
+pub use window::displays::{DisplayEvent, displays, primary_display_scale};
 pub use window::geometry::WindowGeometry;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub use window::heap_trim_test as __heap_trim;
-pub use window::spec as windows;
-pub use window::wm_state::DecorationMode;
-pub use window::wm_state::TiledEdges;
-pub use window::wm_state::WindowActions;
-pub use window::wm_state::WindowManagerState;
-pub use windows::AnyWindowSpec;
-pub use windows::ConfiguredWindowOptions;
-pub use windows::Display;
-pub use windows::MacColorSpace;
-pub use windows::MacWindowOptions;
-pub use windows::ResizeAnchor;
-pub use windows::ResizeEdge;
-pub use windows::RunOptions;
-pub use windows::WindowEdge;
-pub use windows::WindowOptions;
-pub use windows::WindowPlacement;
-pub use windows::WindowSpec;
-pub use windows::WindowsWindowOptions;
-pub use windows::open_window;
+pub use window::wm_state::{DecorationMode, TiledEdges, WindowActions, WindowManagerState};
+pub use window::{
+    Attention, ColorScheme, CpuFirst, FrameLanded, KeyboardDispatch, Orientations, PointerDispatch,
+    ResizeSync, ScreenEdges, StatusBarStyle, SystemChrome, WideColorBlend, WideColorDepth,
+    WindowBackdrop, WindowHandle, spec as windows,
+};
+pub use windows::{
+    AnyWindowSpec, Display, MacColorSpace, MacTabbingMode, MacWindowOptions, ResizeAnchor,
+    ResizeEdge, ResizeEdges, RunOptions, SharedWindowSpec, TransientOutcome, TransientParent,
+    WindowEdge, WindowOptions, WindowPlacement, WindowSpec, WindowsWindowOptions, open_window,
+};
 pub use winit::raw_window_handle;
 
 /// Exports the Android JNI entry point (`JNI_OnLoad`) for a Rune app compiled as a `cdylib`.
@@ -580,31 +516,24 @@ macro_rules! android_main {
     };
 }
 
-/// The logical clock a scene fn (`AppSpec::scenes`) builds its state against. `--scene` starts
-/// at time zero.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[non_exhaustive]
-pub struct SceneClock {
-    pub now: f64,
-    pub dt: f64,
-}
-
-thread_local! {
-    static SCENE_CLOCK: std::cell::Cell<SceneClock> = const { std::cell::Cell::new(SceneClock { now: 0.0, dt: 0.0 }) };
-}
-
-/// Readable from scene fns, `AppSpec::init` and `AppSpec::setup`; zero anywhere else.
-pub fn scene_clock() -> SceneClock {
-    SCENE_CLOCK.get()
-}
-
-/// Runs `f` (a scene fn or `init`) with `clock` as the scene clock.
-pub(crate) fn with_scene_clock<T>(clock: SceneClock, f: impl FnOnce() -> T) -> T {
-    struct Restore(SceneClock);
-    impl Drop for Restore {
-        fn drop(&mut self) { SCENE_CLOCK.set(self.0); }
+#[cfg(test)]
+mod color_reexport_tests {
+    #[test]
+    fn crate_root_hex_matches_color_srgb_constructors() {
+        assert_eq!(crate::hex("#000000"), Some(crate::Color::BLACK));
+        assert_eq!(crate::hex("#ffffff"), Some(crate::Color::WHITE));
+        assert_eq!(crate::hex("#808080"), Some(crate::Color::srgb(0x808080)));
+        assert_eq!(
+            crate::hex("#3b63fb"),
+            Some(crate::Color::srgb_u8(0x3b, 0x63, 0xfb))
+        );
+        assert_eq!(
+            crate::hex("#ff880080"),
+            Some(crate::Color::srgba(0xff880080))
+        );
+        assert_eq!(
+            crate::hex("#ff880080"),
+            Some(crate::Color::srgba_u8(0xff, 0x88, 0x00, 0x80))
+        );
     }
-
-    let _restore = Restore(SCENE_CLOCK.replace(clock));
-    f()
 }

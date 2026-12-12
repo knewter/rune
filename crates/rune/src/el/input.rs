@@ -1,252 +1,55 @@
 //! Text-field construction, security and editing callbacks.
 
 use super::*;
+use crate::el::layout::el_cold_setters;
 
-/// Virtual keyboard layout and text-input mode hint ([`El::input_mode`]), following HTML's
-/// `inputmode` attribute.
-///
-/// Defaults to [`InputMode::Text`]. On the web this configures the hidden editing input's
-/// `inputMode`, `type` (where selection-safe), `autocapitalize`, `autocorrect`, `spellcheck`,
-/// and `enterKeyHint`; mobile and desktop IME hosts can map it directly to native soft-keyboard
-/// types or content purposes.
-///
-/// ```
-/// # use rune::{InputMode, TextEdit, TextStyle, text_input};
-/// # let edit = TextEdit::default();
-/// let field = text_input(&edit, TextStyle::new(14.0, 400.0))
-///     .single_line()
-///     .input_mode(InputMode::Email);
-/// ```
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum InputMode {
-    /// Standard text keyboard (`inputmode="text"`).
-    #[default]
-    Text,
-    /// Email address keyboard with `@` and `.` (`inputmode="email"`), no autocapitalize or autocorrect.
-    Email,
-    /// Web address keyboard with `/` and `.com` (`inputmode="url"`), no autocapitalize or autocorrect.
-    Url,
-    /// Search keyboard with a Search submit key (`inputmode="search"`, `enterkeyhint="search"`).
-    Search,
-    /// Integer numeric keypad (`inputmode="numeric"`), no autocapitalize or autocorrect.
-    Numeric,
-    /// Decimal numeric keypad with a locale decimal separator (`inputmode="decimal"`).
-    Decimal,
-    /// Telephone keypad (`inputmode="tel"`).
-    Tel,
-    /// Suppresses the virtual keyboard while still accepting hardware keyboard input (`inputmode="none"`).
-    None,
-}
+mod types;
 
-impl InputMode {
-    /// The corresponding HTML `inputmode` attribute value.
-    pub const fn as_html(self) -> &'static str {
-        match self {
-            Self::Text => "text",
-            Self::Email => "email",
-            Self::Url => "url",
-            Self::Search => "search",
-            Self::Numeric => "numeric",
-            Self::Decimal => "decimal",
-            Self::Tel => "tel",
-            Self::None => "none",
-        }
-    }
-}
-
-/// Browser and OS autofill hint for a text field ([`El::autofill`]), following HTML's
-/// `autocomplete` autofill tokens (distinct from ARIA's [`AutoComplete`], which describes
-/// inline/popup completion behaviour via `aria-autocomplete`).
-///
-/// On the web, pairing a username or email field ([`Autofill::Username`] / [`Autofill::Email`])
-/// with a [`secure`](El::secure) password field ([`Autofill::CurrentPassword`] /
-/// [`Autofill::NewPassword`]) exposes both inside a hidden `<form>` so Safari AutoFill, Chrome
-/// Password Manager, Firefox Lockwise, and third-party password managers can offer and fill
-/// credentials into both fields simultaneously.
-///
-/// ```
-/// # use rune::{Autofill, InputMode, TextEdit, TextStyle, text_input};
-/// # let edit = TextEdit::default();
-/// let email = text_input(&edit, TextStyle::new(14.0, 400.0))
-///     .single_line()
-///     .input_mode(InputMode::Email)
-///     .autofill(Autofill::Username);
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Autofill {
-    /// Disables browser autofill (`autocomplete="off"`).
-    Off,
-    /// Account username or sign-in identifier (`autocomplete="username"`).
-    Username,
-    /// Email address (`autocomplete="email"`).
-    Email,
-    /// Existing account password (`autocomplete="current-password"`).
-    CurrentPassword,
-    /// New password being created or changed (`autocomplete="new-password"`).
-    NewPassword,
-    /// One-time verification code (`autocomplete="one-time-code"`).
-    OneTimeCode,
-    /// Full name (`autocomplete="name"`).
-    Name,
-    /// Given / first name (`autocomplete="given-name"`).
-    GivenName,
-    /// Family / last name (`autocomplete="family-name"`).
-    FamilyName,
-    /// Company or organization name (`autocomplete="organization"`).
-    Organization,
-    /// Telephone number (`autocomplete="tel"`).
-    Tel,
-    /// Website or profile URL (`autocomplete="url"`).
-    Url,
-    /// Street address (`autocomplete="street-address"`).
-    StreetAddress,
-    /// Postal or ZIP code (`autocomplete="postal-code"`).
-    PostalCode,
-}
-
-impl Autofill {
-    /// The corresponding HTML `autocomplete` attribute value.
-    pub const fn as_html(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Username => "username",
-            Self::Email => "email",
-            Self::CurrentPassword => "current-password",
-            Self::NewPassword => "new-password",
-            Self::OneTimeCode => "one-time-code",
-            Self::Name => "name",
-            Self::GivenName => "given-name",
-            Self::FamilyName => "family-name",
-            Self::Organization => "organization",
-            Self::Tel => "tel",
-            Self::Url => "url",
-            Self::StreetAddress => "street-address",
-            Self::PostalCode => "postal-code",
-        }
-    }
-}
-
-/// Snapshot of the app-owned [`TextEdit`] flags that focus sync inspects or writes,
-/// captured before view-side modifiers (`.single_line()`, `.secure()`, `.revealed()`,
-/// `.line_home_end()`, or inert virtual blurring) adjust `InputSpec::edit`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct InputModelFlags {
-    pub(crate) focused: bool,
-    pub(crate) composing: bool,
-    pub(crate) single_line: bool,
-    pub(crate) secure: bool,
-    pub(crate) revealed: bool,
-    pub(crate) line_home_end: bool,
-}
-
-impl InputModelFlags {
-    #[inline]
-    pub(crate) fn of(edit: &TextEdit) -> Self {
-        Self {
-            focused: edit.focused,
-            composing: edit.is_composing(),
-            single_line: edit.is_single_line(),
-            secure: edit.is_secure(),
-            revealed: edit.is_revealed(),
-            line_home_end: edit.line_home_end(),
-        }
-    }
-}
-
-/// A text field bound to a [`TextEdit`] in app state.
-#[derive(Clone)]
-pub struct InputSpec {
-    /// Text edits are immediate, but dependent layout (e.g. filtered results) may animate.
-    pub animate_layout: bool,
-    pub edit: TextEdit,
-    pub placeholder: String,
-    pub placeholder_color: Color,
-    /// [`El::placeholder_font`]: the placeholder's own style, as CSS's `::placeholder`; else the field's.
-    pub placeholder_style: Option<TextStyle>,
-    pub caret: Color,
-    pub selection: Color,
-    /// One unwrapped line that scrolls sideways to keep the caret visible, like `<input>`.
-    pub single_line: bool,
-    /// `placeholder_color`, `caret` and `selection` came from [`El::placeholder`], [`El::caret`]
-    /// and [`El::selection_color`]; otherwise they follow the field's text colour ([`El::color`],
-    /// else [`Cx::foreground`](crate::Cx::foreground), else white).
-    pub(crate) placeholder_inked: bool,
-    pub(crate) caret_inked: bool,
-    pub(crate) selection_inked: bool,
-    pub(crate) model_flags: InputModelFlags,
-    pub(crate) revealed_override: Option<bool>,
-    pub(crate) line_home_end_override: Option<bool>,
-    pub(crate) decorations: Vec<Span>,
-    /// [`El::strike`] ranges over `edit.text`, mapped onto the drawn text with the spans.
-    pub(crate) decoration_strikes: Vec<(u32, u32, Option<Color>)>,
-    /// [`El::overline`] ranges over `edit.text`, mapped onto the drawn text with the spans.
-    pub(crate) decoration_overlines: Vec<(u32, u32, Option<Color>)>,
-    /// [`El::line_fills`] ranges over `edit.text`, mapped onto the drawn text with the spans.
-    pub(crate) line_fills: Vec<LineFill>,
-    pub(crate) rich_style: crate::edit::RichStyle,
-    pub(crate) pill_icon: Option<PillIconFn>,
-    pub(crate) pill_image: Option<PillImageFn>,
-    pub(crate) pill_inline_image: Option<PillInlineImageFn>,
-    pub(crate) pill_style: Option<PillStyleFn>,
-    pub(crate) pill_copy_text: Option<PillCopyTextFn>,
-    pub(crate) on_pill_press: Option<PillPressFn>,
-    pub(crate) on_pill_secondary: Option<PillSecondaryFn>,
-    pub(crate) access: Option<EditFn>,
-    pub(crate) submit: Option<PressFn>,
-    pub(crate) key: Option<InputKeyFn>,
-    pub(crate) change: Option<PressFn>,
-    pub(crate) selection_change: Option<PressFn>,
-    pub(crate) paste: Option<InputPasteFn>,
-    pub(crate) copy: Option<InputCopyFn>,
-    pub(crate) field_menu: Option<(FieldMenuBuildFn, FieldMenuPickFn)>,
-    /// `El::spellcheck`: the platform's checker marks misspelled words.
-    pub(crate) spellcheck: bool,
-    /// [`El::reveal_caret_on_focus`]: scroll enclosing viewports to the caret when this field gains focus.
-    pub(crate) reveal_caret_on_focus: bool,
-    /// `El::read_only`: mirrors read-only state onto offscreen virtual inputs.
-    pub(crate) read_only: bool,
-    /// [`El::selection_style`]: the selection's highlight and ink, by window focus, over `selection`.
-    pub(crate) selection_style: Option<SelectionStyle>,
-    /// [`El::input_mode`]: virtual keyboard / input mode hint (HTML `inputmode`).
-    pub(crate) input_mode: InputMode,
-    /// [`El::autofill`]: browser/OS autofill hint (HTML `autocomplete`).
-    pub(crate) autofill: Option<Autofill>,
-}
-
-impl std::fmt::Debug for InputSpec {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InputSpec")
-            .field("animate_layout", &self.animate_layout)
-            .field("edit", &self.edit)
-            .field("placeholder", &self.placeholder)
-            .field("placeholder_color", &self.placeholder_color)
-            .field("caret", &self.caret)
-            .field("selection", &self.selection)
-            .field("single_line", &self.single_line)
-            .finish_non_exhaustive()
-    }
-}
+pub(crate) use types::InputModelFlags;
+pub use types::{Autofill, EnterKeyHint, InputMode, InputSpec, TextGeometryLine};
 
 /// A text field showing `edit`; route edits back with `.on_edit(|s| &mut s.field)`.
 ///
-/// Multi-line by default (see [`El::single_line`]). Plain Return in a paragraph submits (calling
-/// [`El::on_submit`], or pressing the [`El::default_button`] when none is set) while Shift+Return
-/// and Option+Return insert a line break; a document editor that wants plain Return to break
-/// paragraphs attaches `.on_submit(|s, _| s.field.insert("\n"))`.
+/// Multi-line by default (see [`El::single_line`]), but multi-line layout does not imply newline
+/// insertion on Return. By default, plain Return in a paragraph submits (calling [`El::on_submit`],
+/// or pressing [`El::default_button`] when none is set) while Shift+Return and Option+Return
+/// insert `\n` (plain Return already continues nonempty list and code blocks).
+/// Editors should set [`.return_inserts_newline(true)`](El::return_inserts_newline) so plain
+/// Return inserts a newline and primary+Return (`⌘Return` on macOS/iOS, `Ctrl+Return` elsewhere)
+/// submits:
+///
+/// ```no_run
+/// # use rune::{TextEdit, TextStyle, text_input};
+/// # struct App { body: TextEdit }
+/// # let s = App { body: TextEdit::default() };
+/// let _ = text_input(&s.body, TextStyle::new(14.0, 400.0))
+///     .min_h(160.0)
+///     .return_inserts_newline(true)
+///     .on_edit(|s: &mut App| &mut s.body);
+/// ```
 pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
     let model_flags = InputModelFlags::of(edit);
     // An app may have assigned `edit.text` directly: clamp stale marks, blocks and caret to it.
     let mut edit = edit.clone();
     edit.set_single_line(false);
     edit.sync_invariants();
-    let (content, _) = edit.display();
-    let mut e = text(content).font(style);
+    let direct = edit.is_direct_display();
+    let mut e = text(if direct {
+        String::new()
+    } else {
+        edit.display().0
+    })
+    .font(style);
     e.role = RoleTag::TEXTBOX;
     e.cold_mut().a11y.secure = edit.is_secure();
     if let Some(t) = &mut e.text {
         t.wrap = true;
-        t.wrap_anywhere = edit.is_secure();
+        t.set_wrap_anywhere(edit.is_secure());
         t.redacted = edit.is_secure();
+        t.set_input_plain_content(direct);
+        if edit.is_byte_order() {
+            t.set_dir(TextDir::ByteOrder);
+        }
     }
     e.cold_mut().input = Some(Box::new(InputSpec {
         animate_layout: false,
@@ -257,17 +60,33 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         caret: Color::WHITE,
         selection: DEFAULT_SELECTION,
         single_line: false,
+        input_budget: None,
         placeholder_inked: false,
         caret_inked: false,
+        caret_blink: true,
+        caret_style: None,
         selection_inked: false,
         model_flags,
         revealed_override: None,
         line_home_end_override: None,
+        return_inserts_newline_override: None,
+        concealed_override: None,
+        replacements_override: None,
+        byte_order_override: None,
         decorations: Vec::new(),
         decoration_strikes: Vec::new(),
+        decoration_double_strikes: Vec::new(),
+        decoration_double_underlines: Vec::new(),
         decoration_overlines: Vec::new(),
+        decoration_lines: Vec::new(),
+        highlights: Vec::new(),
         line_fills: Vec::new(),
+        line_widgets: Vec::new(),
+        line_layouts: Vec::new(),
+        no_wrap_ranges: Vec::new(),
+        span_styles: Vec::new(),
         rich_style: crate::edit::RichStyle::default(),
+        code_block_style: crate::edit::CodeBlockStyle::DEFAULT,
         pill_icon: None,
         pill_image: None,
         pill_inline_image: None,
@@ -275,6 +94,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         pill_copy_text: None,
         on_pill_press: None,
         on_pill_secondary: None,
+        on_input_press: None,
         access: None,
         submit: None,
         key: None,
@@ -283,12 +103,21 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         paste: None,
         copy: None,
         field_menu: None,
+        field_menu_disabled: false,
         spellcheck: false,
+        spellcheck_skip: Vec::new(),
         reveal_caret_on_focus: false,
+        select_all_on_focus: false,
+        drag_selection: true,
         read_only: false,
+        local_only: false,
         selection_style: None,
         input_mode: InputMode::Text,
+        enter_key_hint: None,
         autofill: None,
+        substitutions_override: None,
+        text_replacements: None,
+        geometry: None,
     }));
     e.sync_input_pills();
     e.sync_input_rich();
@@ -303,8 +132,15 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
 pub fn auto_grow(field: El, min_lines: usize, max_lines: usize) -> El {
     let line = field.text.as_ref().map_or(0.0, |t| t.style.line_px());
     let (min, max) = (min_lines.max(1), max_lines.max(min_lines.max(1)));
-    col().key("scroll").w_full().shrink().min_h(min as f32 * line).max_h(max as f32 * line)
-        .scroll(ScrollSpec { stick_bottom: false })
+    col()
+        .key("scroll")
+        .w_full()
+        .shrink()
+        .min_h(min as f32 * line)
+        .max_h(max as f32 * line)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
         .child(field.animate_edit_layout())
 }
 
@@ -315,23 +151,270 @@ pub fn edit_access<S, F: for<'a> Fn(&'a mut S) -> &'a mut TextEdit>(f: F) -> F {
 }
 
 impl El {
+    /// The most characters this text field takes (Unicode scalar values, as PDF's `MaxLen`
+    /// counts them), kept by the field itself as HTML's `maxlength`: typing past it does
+    /// nothing, and a paste or an input method's commit is cut to fit, at a grapheme's edge. A
+    /// composition shows in full while it's composed; only what's committed is cut. Rich paste
+    /// takes the plain text. Text the app sets longer stays, only kept from growing.
+    pub fn max_len(self, n: usize) -> Self {
+        self.input_budget(crate::edit::InputBudget::chars(n))
+    }
+
+    el_cold_setters! {
+        /// Configure a length budget on this text field (counting unit and enforcement scope).
+        ///
+        /// Use [`InputBudget::utf16_user`](crate::InputBudget::utf16_user) for browser HTML
+        /// `maxlength` / JS `String.length` parity: UTF-16 code units (surrogate pairs such as emoji
+        /// count as 2) enforced on user typing, paste, and IME commits with a shared budget across
+        /// multi-caret insertions, while programmatic [`TextEdit::insert`](crate::TextEdit::insert)
+        /// and active [`Ime::Preedit`](crate::Ime::Preedit) stay unrestricted.
+        [input(i)] input_budget(budget: crate::edit::InputBudget) => {
+            i.input_budget = Some(budget);
+            i.edit.set_input_budget(Some(budget));
+        };
+        /// Beside [`El::on_spellcheck`], where the platform has dictionaries to choose
+        /// ([`crate::spell::available_languages`]): the fields' menus add a Spellcheck Languages
+        /// submenu, as Chromium's do off macOS. Picking a dictionary checks with the new choice at
+        /// once ([`crate::spell::set_languages`]) and calls `f` with it, for the app to keep and
+        /// pass to `set_languages` at its next launch.
+        [handlers_cb1(on_spellcheck_languages)] on_spellcheck_languages<S>(
+            f: impl Fn(&mut S, Vec<String>, &mut Tx) + 'static,
+        );
+        /// Use visual line start/end for plain `Home` and `End` (and `Shift+Home` / `Shift+End`) on
+        /// macOS instead of document start/end, keeping `Cmd+Home`/`Cmd+End`, `Ctrl+Home`/`Ctrl+End`,
+        /// and `Cmd+Up`/`Cmd+Down` on the document's ends. Off by default (`false`) so native macOS
+        /// text navigation is unchanged; on Windows and Linux plain `Home` and `End` already move to
+        /// the current visual line's edges.
+        ///
+        /// ```no_run
+        /// # use rune::{TextEdit, TextStyle, text_input};
+        /// let code = TextEdit::new("first\nsecond");
+        /// let editor = text_input(&code, TextStyle::new(13.0, 400.0).mono()).line_home_end(true);
+        /// ```
+        [input(i)] line_home_end(on: bool) => {
+            i.edit.set_line_home_end(on);
+            i.line_home_end_override = Some(on);
+        };
+        /// Insert a newline on plain `Return` (`Key::Enter`) in a multi-line text field instead of
+        /// submitting, and submit on the platform's primary shortcut modifier plus `Return`
+        /// (`⌘Return` on macOS/iOS, `Ctrl+Return` elsewhere). Single-line fields still submit on
+        /// `Return`, and active IME compositions keep `Return` to commit composition. Off by default
+        /// (`false`, chat-composer semantics); applies as a view override without mutating app state.
+        [input(i)] return_inserts_newline(on: bool) => {
+            i.edit.set_return_inserts_newline(on);
+            i.return_inserts_newline_override = Some(on);
+        };
+        /// Scroll enclosing scroll viewports to bring this text field's caret into view when it gains
+        /// focus (via Tab, F6, [`Tx::focus`](crate::Tx::focus), `TextEdit::focused`, modal focus, a
+        /// click on a clipped line, or assistive technology), matching Chrome's focus scroll for
+        /// `<textarea>` and `<input>`.
+        ///
+        /// Off by default (`false`). A caret already inside the viewport moves nothing, and while the
+        /// field keeps focus, wheel scrolling away from the caret or empty IME events leave the scroll
+        /// position untouched. Respects [`El::scroll_margin`].
+        ///
+        /// ```no_run
+        /// # use rune::{ScrollSpec, TextEdit, TextStyle, col, text_input};
+        /// let edit = TextEdit::new("line 1\nline 2\nline 3");
+        /// let view = col()
+        ///     .h(80.0)
+        ///     .scroll(ScrollSpec::default())
+        ///     .child(text_input(&edit, TextStyle::new(13.0, 400.0)).reveal_caret_on_focus(true));
+        /// ```
+        [input(i)] reveal_caret_on_focus(on: bool) => i.reveal_caret_on_focus = on;
+        /// Select all text on keyboard focus (`Tab`), `autofocus`, or programmatic focus; off by default.
+        /// Pointer clicks still place the caret where clicked.
+        [input(i)] select_all_on_focus(on: bool) => i.select_all_on_focus = on;
+        /// Whether pressing inside an existing non-empty selection and dragging past the drag
+        /// threshold starts a text drag to move or copy text within this field, into another
+        /// editable text field, or out to another application. On by default (`true`); secure
+        /// fields never drag selected text, and read-only fields only copy/drag out.
+        [input(i)] drag_selection(on: bool) => i.drag_selection = on;
+        /// Called after a focused field's text changes, with the updated model available.
+        /// Use [`TextEdit::amend_text`](crate::TextEdit::amend_text) here to shape or filter the
+        /// edited text while keeping the field's undo history, active IME composition, and caret.
+        [input_cb0(change)] on_input_change<S>(f: impl Fn(&mut S, &mut Tx) + 'static);
+        /// Called after a focused text field's caret or selection (`anchor`, `focus`) changes from
+        /// runtime input (arrow keys, `Home`/`End`, `Shift` navigation, `Cmd/Ctrl+A`, clicks,
+        /// double/triple clicks, pointer drags, edge autoscroll, field context-menu caret moves,
+        /// assistive-technology selection actions, or text edits), in the same turn before the view
+        /// rebuilds.
+        ///
+        /// When an edit changes both the text and the caret/selection, [`El::on_input_change`] runs
+        /// first and `on_input_selection` runs immediately after it. No-op moves (such as `Left` at
+        /// offset 0) do not fire it, and direct app-side mutations to `TextEdit` outside runtime
+        /// input do not re-trigger it.
+        ///
+        /// ```no_run
+        /// # use rune::{TextEdit, TextStyle, text_input};
+        /// # struct App { edit: TextEdit, sel: (usize, usize) }
+        /// # let s = App { edit: TextEdit::new("hello"), sel: (0, 0) };
+        /// let _ = text_input(&s.edit, TextStyle::new(14.0, 400.0))
+        ///     .on_edit(|s: &mut App| &mut s.edit)
+        ///     .on_input_selection(|s: &mut App, _tx| {
+        ///         s.sel = (s.edit.anchor, s.edit.focus);
+        ///     });
+        /// ```
+        [input_cb0(selection_change)] on_input_selection<S>(f: impl Fn(&mut S, &mut Tx) + 'static);
+        /// Handle a paste into this focused text field before the editor, with every form the
+        /// clipboard held ([`ClipboardContent`](crate::ClipboardContent): plain text, and sanitised
+        /// HTML and RTF when the source offered them). Return true when the app took it; false lets
+        /// the editor paste the plain text as usual. Without it a field pastes plain text only.
+        ///
+        /// ```
+        /// # use rune::{TextEdit, TextStyle, text_input};
+        /// # struct Chat { draft: TextEdit, draft_rich: TextEdit }
+        /// # let s = Chat { draft: TextEdit::default(), draft_rich: TextEdit::new("").rich() };
+        /// # let style = TextStyle::new(14.0, 400.0);
+        /// # let _ =
+        /// text_input(&s.draft, style).on_input_paste(|s: &mut Chat, content, _| match content.html() {
+        ///     Some(html) => { s.draft_rich.paste_html(html, content.text()); true }
+        ///     None => false,
+        /// })
+        /// # ;
+        /// ```
+        [input_cb1(paste)] on_input_paste<S>(
+            f: impl Fn(&mut S, &crate::ClipboardContent, &mut Tx) -> bool + 'static,
+        );
+        /// Intercept Copy and Cut on this focused text field across both keyboard shortcuts
+        /// (`Cmd/Ctrl+C`, `Cmd/Ctrl+X`) and the field's context menu. The `bool` argument is `true`
+        /// for Cut and `false` for Copy.
+        ///
+        /// Return `Some(content)` to write that [`ClipboardContent`](crate::ClipboardContent) via
+        /// [`Tx::copy_rich`] (on Cut, the editor still deletes the selection and records undo after
+        /// the hook returns); return `None` to fall back to the default plain/rich copy. Never
+        /// invoked for secure fields or empty selections.
+        ///
+        /// ```no_run
+        /// # use rune::{ClipboardContent, TextEdit, TextStyle, text_input};
+        /// # struct App { draft: TextEdit }
+        /// # let s = App { draft: TextEdit::new("hello").rich() };
+        /// let _ = text_input(&s.draft, TextStyle::new(14.0, 400.0))
+        ///     .on_edit(|s: &mut App| &mut s.draft)
+        ///     .on_input_copy(|s: &mut App, _cut, _| {
+        ///         let plain = s.draft.selected().to_uppercase();
+        ///         Some(ClipboardContent::new(plain).with_html(s.draft.selected_html()))
+        ///     });
+        /// ```
+        [input_cb1(copy)] on_input_copy<S>(
+            f: impl Fn(&mut S, bool, &mut Tx) -> Option<crate::ClipboardContent> + 'static,
+        );
+        /// Plain-text copy/cut payload for each [`Mark::Pill`](crate::Mark::Pill) in this
+        /// [`text_input`], by the pill's id (`None` falls back to the pill's display label).
+        ///
+        /// During Copy and Cut (both keyboard and context menu), wholly selected pills are expanded
+        /// with [`TextEdit::selected_with_pills`](crate::TextEdit::selected_with_pills) for the plain
+        /// clipboard representation while rich fields keep `<span data-pill="id">label</span>` in
+        /// HTML so pasting back into Rune restores the pill. Defaults to `None` (copies the display
+        /// label).
+        ///
+        /// ```no_run
+        /// # use rune::{TextEdit, TextStyle, text_input};
+        /// # let draft = TextEdit::new("").rich();
+        /// let _ = text_input(&draft, TextStyle::new(14.0, 400.0))
+        ///     .pill_copy_text(|id| id.strip_prefix("url:").map(str::to_owned));
+        /// ```
+        [input(i)] pill_copy_text(f: impl Fn(&str) -> Option<String> + 'static) =>
+            i.pill_copy_text = Some(Rc::new(f));
+        /// Handle a focused text field's key before the editor. Return true to consume it.
+        [input_cb1(key)] on_input_key<S>(f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static);
+        /// Set the virtual keyboard layout and input mode hint for this [`text_input`] (HTML
+        /// `inputmode`). Defaults to [`InputMode::Text`].
+        ///
+        /// ```
+        /// # use rune::{InputMode, TextEdit, TextStyle, text_input};
+        /// # let edit = TextEdit::default();
+        /// let _ = text_input(&edit, TextStyle::new(14.0, 400.0))
+        ///     .single_line()
+        ///     .input_mode(InputMode::Search);
+        /// ```
+        [input(i)] input_mode(mode: InputMode) => i.input_mode = mode;
+        /// Set the virtual keyboard Enter/Return key action hint for this [`text_input`] (HTML
+        /// `enterkeyhint`). Defaults to `None` (using `enterkeyhint="search"` when
+        /// [`InputMode::Search`] is active, and omitting the attribute otherwise).
+        ///
+        /// ```
+        /// # use rune::{EnterKeyHint, TextEdit, TextStyle, text_input};
+        /// # let edit = TextEdit::default();
+        /// let _ = text_input(&edit, TextStyle::new(14.0, 400.0))
+        ///     .enter_key_hint(EnterKeyHint::Send);
+        /// ```
+        [input(i)] enter_key_hint(hint: EnterKeyHint) => i.enter_key_hint = Some(hint);
+        /// Set the browser and OS autofill hint for this [`text_input`] (HTML `autocomplete`,
+        /// distinct from ARIA [`El::auto_complete`]). Defaults to `None` (no explicit hint on plain
+        /// fields; `"current-password"` on [`El::secure`] fields).
+        ///
+        /// ```
+        /// # use rune::{Autofill, TextEdit, TextStyle, text_input};
+        /// # let edit = TextEdit::default();
+        /// let _ = text_input(&edit, TextStyle::new(14.0, 400.0))
+        ///     .single_line()
+        ///     .secure()
+        ///     .autofill(Autofill::NewPassword);
+        /// ```
+        [input(i)] autofill(hint: Autofill) => i.autofill = Some(hint);
+        /// Configure automatic text substitutions (Smart Quotes, Smart Dashes, and system Text
+        /// Replacement) for this [`text_input`]. Off by default ([`TextSubstitutions::NONE`]);
+        /// automatically suppressed on [`El::secure`] password fields and non-prose
+        /// [`InputMode`] values (`Email`, `Url`, `Numeric`, `Decimal`, `Tel`, `None`).
+        [input(i)] text_substitutions(subs: crate::edit::TextSubstitutions) => {
+            i.substitutions_override = Some(subs);
+            if !i.edit.is_secure() {
+                i.edit.set_substitutions(subs);
+            }
+        };
+        /// Enable or disable Smart Quotes (`“`/`”`, `‘`/`’`) on this [`text_input`].
+        /// Automatically suppressed on secure and non-prose fields.
+        [input(i)] smart_quotes(on: bool) => {
+            let next = i.substitutions_override.unwrap_or_else(|| i.edit.substitutions()).with_smart_quotes(on);
+            i.substitutions_override = Some(next);
+            if !i.edit.is_secure() {
+                i.edit.set_substitutions(next);
+            }
+        };
+        /// Enable or disable Smart Dashes (`--` -> `–`, `---` -> `—`) on this [`text_input`].
+        /// Automatically suppressed on secure and non-prose fields.
+        [input(i)] smart_dashes(on: bool) => {
+            let next = i.substitutions_override.unwrap_or_else(|| i.edit.substitutions()).with_smart_dashes(on);
+            i.substitutions_override = Some(next);
+            if !i.edit.is_secure() {
+                i.edit.set_substitutions(next);
+            }
+        };
+        /// Enable or disable system Text Replacement (e.g. macOS System Settings shortcuts such
+        /// as `omw` -> `On my way!`) on this [`text_input`]. Automatically suppressed on secure
+        /// and non-prose fields.
+        [input(i)] text_replacement(on: bool) => {
+            let next = i.substitutions_override.unwrap_or_else(|| i.edit.substitutions()).with_text_replacement(on);
+            i.substitutions_override = Some(next);
+            if !i.edit.is_secure() {
+                i.edit.set_substitutions(next);
+            }
+        };
+        /// Supply custom per-field text replacements (`replace` -> `with`) applied alongside
+        /// system text replacements when [`El::text_replacement`] is enabled.
+        [input(i)] text_replacements(
+            replacements: impl IntoIterator<Item = crate::edit::TextReplacement>,
+        ) => {
+            let list: std::sync::Arc<[crate::edit::TextReplacement]> = replacements.into_iter().collect();
+            i.text_replacements = (!list.is_empty()).then_some(list);
+        };
+    }
+
     /// On the root or around text fields: the app's spell checking setting, `on`, which the
     /// fields' menus show as a Spellcheck item with a check mark, as a browser's do. Picking it
     /// calls `f` with the setting flipped; the app keeps it and passes it to its fields'
     /// [`El::spellcheck`].
-    pub fn on_spellcheck<S: 'static>(mut self, on: bool, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        self.handlers.on_spellcheck = Some((on, Rc::new(move |s, on, tx| f(downcast::<S>(s), on, tx))));
+    pub fn on_spellcheck<S: 'static>(
+        mut self,
+        on: bool,
+        f: impl Fn(&mut S, bool, &mut Tx) + 'static,
+    ) -> Self {
+        self.handlers.on_spellcheck =
+            Some((on, Rc::new(move |s, on, tx| f(downcast::<S>(s), on, tx))));
         self
     }
-    /// Beside [`El::on_spellcheck`], where the platform has dictionaries to choose
-    /// ([`crate::spell::available_languages`]): the fields' menus add a Spellcheck Languages
-    /// submenu, as Chromium's do off macOS. Picking a dictionary checks with the new choice at
-    /// once ([`crate::spell::set_languages`]) and calls `f` with it, for the app to keep and
-    /// pass to `set_languages` at its next launch.
-    pub fn on_spellcheck_languages<S: 'static>(mut self, f: impl Fn(&mut S, Vec<String>, &mut Tx) + 'static) -> Self {
-        self.handlers.on_spellcheck_languages = Some(Rc::new(move |s, tags, tx| f(downcast::<S>(s), tags, tx)));
-        self
-    }
+
     /// Mask a text element or text input before layout; disable undo, copy, cut, selection and
     /// IME composition, omit accessibility text, redact [`Debug`], bypass layout/raster caches,
     /// and zeroize owned buffers on conceal and drop.
@@ -342,22 +425,41 @@ impl El {
     /// Pair with [`revealed`](Self::revealed) to toggle plaintext display.
     pub fn secure(mut self) -> Self {
         self.cold_mut().a11y.secure = true;
-        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+        if let Some(input) = self
+            .cold
+            .get_mut_if_some()
+            .and_then(|c| c.input.as_deref_mut())
+        {
             input.edit.set_secure(true);
+            input.edit.set_substitutions(crate::edit::TextSubstitutions::NONE);
+            input.substitutions_override = Some(crate::edit::TextSubstitutions::NONE);
+            input.concealed_override = None;
+            input.replacements_override = None;
             let single = input.single_line;
+            let dropped: Vec<usize> = input
+                .line_widgets
+                .drain(..)
+                .map(|w| w.child as usize)
+                .collect();
             if let Some(text) = &mut self.text {
-                text.replace_content(input.edit.display().0);
                 text.redacted = true;
+                text.replace_content(input.edit.display().0.into());
                 if !single {
-                    text.wrap_anywhere = true;
+                    text.set_wrap_anywhere(true);
                 }
+            }
+            if !dropped.is_empty() {
+                self.drop_widget_children(dropped);
             }
             self.sync_input_pills();
             self.sync_input_rich();
         } else if let Some(text) = &mut self.text {
             text.redacted = true;
+            text.content.materialize_owned();
             if text.selectable {
                 text.selectable = false;
+                text.flags
+                    .set(crate::el::text_spec::TextFlags::SELECTABLE_CURSOR, false);
                 if self.handlers.cursor == Some(Cursor::Text) {
                     self.handlers.cursor = None;
                 }
@@ -371,233 +473,71 @@ impl El {
     /// text, redacted [`Debug`], uncached shaping/raster, and zeroized buffers). Prefer
     /// [`TextEdit::revealed`] or [`TextEdit::set_revealed`] when an input model owns the state.
     pub fn revealed(mut self, revealed: bool) -> Self {
-        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+        if let Some(input) = self
+            .cold
+            .get_mut_if_some()
+            .and_then(|c| c.input.as_deref_mut())
+        {
             input.edit.set_revealed(revealed);
             input.revealed_override = Some(revealed);
             if let Some(text) = &mut self.text {
-                text.replace_content(input.edit.display().0);
+                text.sync_input_content(&input.edit);
             }
             self.sync_input_pills();
             self.sync_input_rich();
         } else if let Some(text) = &mut self.text {
             text.cold.secure_revealed = revealed;
+            if revealed {
+                text.cold.secure_concealed = false;
+            }
         }
         self
     }
-    /// Use visual line start/end for plain `Home` and `End` (and `Shift+Home` / `Shift+End`) on
-    /// macOS instead of document start/end, keeping `Cmd+Home`/`Cmd+End`, `Ctrl+Home`/`Ctrl+End`,
-    /// and `Cmd+Up`/`Cmd+Down` on the document's ends. Off by default (`false`) so native macOS
-    /// text navigation is unchanged; on Windows and Linux plain `Home` and `End` already move to
-    /// the current visual line's edges.
+
+    /// Like [`El::on_input_key`], preserving any previously installed input-key handler instead of
+    /// overwriting it. No-op when this element is not a [`text_input`].
     ///
-    /// ```no_run
-    /// # use rune::{TextEdit, TextStyle, text_input};
-    /// let code = TextEdit::new("first\nsecond");
-    /// let editor = text_input(&code, TextStyle::new(13.0, 400.0).mono()).line_home_end(true);
-    /// ```
-    pub fn line_home_end(mut self, on: bool) -> Self {
-        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            input.edit.set_line_home_end(on);
-            input.line_home_end_override = Some(on);
-        }
-        self
-    }
-    /// Scroll enclosing scroll viewports to bring this text field's caret into view when it gains
-    /// focus (via Tab, F6, [`Tx::focus`](crate::Tx::focus), `TextEdit::focused`, modal focus, a
-    /// click on a clipped line, or assistive technology), matching Chrome's focus scroll for
-    /// `<textarea>` and `<input>`.
-    ///
-    /// Off by default (`false`). A caret already inside the viewport moves nothing, and while the
-    /// field keeps focus, wheel scrolling away from the caret or empty IME events leave the scroll
-    /// position untouched. Respects [`El::scroll_margin`].
-    ///
-    /// ```no_run
-    /// # use rune::{ScrollSpec, TextEdit, TextStyle, col, text_input};
-    /// let edit = TextEdit::new("line 1\nline 2\nline 3");
-    /// let view = col()
-    ///     .h(80.0)
-    ///     .scroll(ScrollSpec::default())
-    ///     .child(text_input(&edit, TextStyle::new(13.0, 400.0)).reveal_caret_on_focus(true));
-    /// ```
-    pub fn reveal_caret_on_focus(mut self, on: bool) -> Self {
-        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            input.reveal_caret_on_focus = on;
-        }
-        self
-    }
-    /// Called after a focused field's text changes, with the updated model available.
-    pub fn on_input_change<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            input.change = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));
-        }
-        self
-    }
-    /// Called after a focused text field's caret or selection (`anchor`, `focus`) changes from
-    /// runtime input (arrow keys, `Home`/`End`, `Shift` navigation, `Cmd/Ctrl+A`, clicks,
-    /// double/triple clicks, pointer drags, edge autoscroll, field context-menu caret moves,
-    /// assistive-technology selection actions, or text edits), in the same turn before the view
-    /// rebuilds.
-    ///
-    /// When an edit changes both the text and the caret/selection, [`El::on_input_change`] runs
-    /// first and `on_input_selection` runs immediately after it. No-op moves (such as `Left` at
-    /// offset 0) do not fire it, and direct app-side mutations to `TextEdit` outside runtime
-    /// input do not re-trigger it.
-    ///
-    /// ```no_run
-    /// # use rune::{TextEdit, TextStyle, text_input};
-    /// # struct App { edit: TextEdit, sel: (usize, usize) }
-    /// # let s = App { edit: TextEdit::new("hello"), sel: (0, 0) };
-    /// let _ = text_input(&s.edit, TextStyle::new(14.0, 400.0))
-    ///     .on_edit(|s: &mut App| &mut s.edit)
-    ///     .on_input_selection(|s: &mut App, _tx| {
-    ///         s.sel = (s.edit.anchor, s.edit.focus);
-    ///     });
-    /// ```
-    pub fn on_input_selection<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            input.selection_change = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));
-        }
-        self
-    }
-    /// Handle a paste into this focused text field before the editor, with every form the
-    /// clipboard held ([`ClipboardContent`](crate::ClipboardContent): plain text, and sanitised
-    /// HTML and RTF when the source offered them). Return true when the app took it; false lets
-    /// the editor paste the plain text as usual. Without it a field pastes plain text only.
-    ///
-    /// ```
-    /// # use rune::{TextEdit, TextStyle, text_input};
-    /// # struct Chat { draft: TextEdit, draft_rich: TextEdit }
-    /// # let s = Chat { draft: TextEdit::default(), draft_rich: TextEdit::new("").rich() };
-    /// # let style = TextStyle::new(14.0, 400.0);
-    /// # let _ =
-    /// text_input(&s.draft, style).on_input_paste(|s: &mut Chat, content, _| match content.html() {
-    ///     Some(html) => { s.draft_rich.paste_html(html, content.text()); true }
-    ///     None => false,
-    /// })
-    /// # ;
-    /// ```
-    pub fn on_input_paste<S: 'static>(mut self, f: impl Fn(&mut S, &crate::ClipboardContent, &mut Tx) -> bool + 'static) -> Self {
-        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            input.paste = Some(Rc::new(move |s, content, tx| f(downcast::<S>(s), content, tx)));
-        }
-        self
-    }
-    /// Intercept Copy and Cut on this focused text field across both keyboard shortcuts
-    /// (`Cmd/Ctrl+C`, `Cmd/Ctrl+X`) and the field's context menu. The `bool` argument is `true`
-    /// for Cut and `false` for Copy.
-    ///
-    /// Return `Some(content)` to write that [`ClipboardContent`](crate::ClipboardContent) via
-    /// [`Tx::copy_rich`] (on Cut, the editor still deletes the selection and records undo after
-    /// the hook returns); return `None` to fall back to the default plain/rich copy. Never
-    /// invoked for secure fields or empty selections.
-    ///
-    /// ```no_run
-    /// # use rune::{ClipboardContent, TextEdit, TextStyle, text_input};
-    /// # struct App { draft: TextEdit }
-    /// # let s = App { draft: TextEdit::new("hello").rich() };
-    /// let _ = text_input(&s.draft, TextStyle::new(14.0, 400.0))
-    ///     .on_edit(|s: &mut App| &mut s.draft)
-    ///     .on_input_copy(|s: &mut App, _cut, _| {
-    ///         let plain = s.draft.selected().to_uppercase();
-    ///         Some(ClipboardContent::new(plain).with_html(s.draft.selected_html()))
-    ///     });
-    /// ```
-    pub fn on_input_copy<S: 'static>(
+    /// Runs existing-first with short-circuiting on `true`, clearing any declined [`Tx::live_only`]
+    /// or [`Tx::local_only`] flags before calling `f`. Zero extra `Rc` indirection when empty.
+    pub fn chain_on_input_key<S: 'static>(
         mut self,
-        f: impl Fn(&mut S, bool, &mut Tx) -> Option<crate::ClipboardContent> + 'static,
+        f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static,
     ) -> Self {
-        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            input.copy = Some(Rc::new(move |s, cut, tx| f(downcast::<S>(s), cut, tx)));
+        if let Some(input) = self
+            .cold
+            .get_mut_if_some()
+            .and_then(|c| c.input.as_deref_mut())
+        {
+            input.key = Some(match input.key.take() {
+                Some(prev) => Rc::new(move |mut s, key, tx| {
+                    Tx::took(prev(s.reborrow(), key, tx), tx) || f(downcast::<S>(s), key, tx)
+                }),
+                None => Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx)),
+            });
         }
         self
     }
-    /// Plain-text copy/cut payload for each [`Mark::Pill`](crate::Mark::Pill) in this
-    /// [`text_input`], by the pill's id (`None` falls back to the pill's display label).
+
+    /// Like [`El::on_submit`], preserving any previously installed submit handler instead of
+    /// overwriting it. No-op when this element is not a [`text_input`].
     ///
-    /// During Copy and Cut (both keyboard and context menu), wholly selected pills are expanded
-    /// with [`TextEdit::selected_with_pills`](crate::TextEdit::selected_with_pills) for the plain
-    /// clipboard representation while rich fields keep `<span data-pill="id">label</span>` in
-    /// HTML so pasting back into Rune restores the pill. Defaults to `None` (copies the display
-    /// label).
-    ///
-    /// ```no_run
-    /// # use rune::{TextEdit, TextStyle, text_input};
-    /// # let draft = TextEdit::new("").rich();
-    /// let _ = text_input(&draft, TextStyle::new(14.0, 400.0))
-    ///     .pill_copy_text(|id| id.strip_prefix("url:").map(str::to_owned));
-    /// ```
-    pub fn pill_copy_text(mut self, f: impl Fn(&str) -> Option<String> + 'static) -> Self {
-        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            inp.pill_copy_text = Some(Rc::new(f));
-        }
-        self
-    }
-    /// Primary press (left-click or tap) on a [`Mark::Pill`](crate::Mark::Pill) chip inside
-    /// this [`text_input`], invoked before caret placement. Called with the
-    /// pill's id and the press point in window points; return `true` to consume the press
-    /// without moving the caret or starting a text-selection drag, or `false` to fall through to
-    /// normal caret placement. Skipped while `Shift` is held so `Shift+click` continues to
-    /// extend the selection. While hovering a pill in a field with this handler, the cursor
-    /// shows [`Cursor::Pointer`].
-    ///
-    /// ```no_run
-    /// # use rune::{TextEdit, TextStyle, text_input};
-    /// # struct App { edit: TextEdit, picked: Option<String> }
-    /// # let s = App { edit: TextEdit::new("").rich(), picked: None };
-    /// let _ = text_input(&s.edit, TextStyle::new(14.0, 400.0))
-    ///     .on_edit(|s: &mut App| &mut s.edit)
-    ///     .on_pill_press(|s: &mut App, id, _press, _tx| {
-    ///         s.picked = Some(id.to_owned());
-    ///         true
-    ///     });
-    /// ```
-    pub fn on_pill_press<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, &str, PointerPress, &mut Tx) -> bool + 'static,
-    ) -> Self {
-        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            inp.on_pill_press = Some(Rc::new(move |s, id, press, tx| f(downcast::<S>(s), id, press, tx)));
-        }
-        self
-    }
-    /// Handle a focused text field's key before the editor. Return true to consume it.
-    pub fn on_input_key<S: 'static>(mut self, f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static) -> Self {
-        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            input.key = Some(Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx)));
-        }
-        self
-    }
-    /// Set the virtual keyboard layout and input mode hint for this [`text_input`] (HTML
-    /// `inputmode`). Defaults to [`InputMode::Text`].
-    ///
-    /// ```
-    /// # use rune::{InputMode, TextEdit, TextStyle, text_input};
-    /// # let edit = TextEdit::default();
-    /// let _ = text_input(&edit, TextStyle::new(14.0, 400.0))
-    ///     .single_line()
-    ///     .input_mode(InputMode::Search);
-    /// ```
-    pub fn input_mode(mut self, mode: InputMode) -> Self {
-        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            input.input_mode = mode;
-        }
-        self
-    }
-    /// Set the browser and OS autofill hint for this [`text_input`] (HTML `autocomplete`,
-    /// distinct from ARIA [`El::auto_complete`]). Defaults to `None` (no explicit hint on plain
-    /// fields; `"current-password"` on [`El::secure`] fields).
-    ///
-    /// ```
-    /// # use rune::{Autofill, TextEdit, TextStyle, text_input};
-    /// # let edit = TextEdit::default();
-    /// let _ = text_input(&edit, TextStyle::new(14.0, 400.0))
-    ///     .single_line()
-    ///     .secure()
-    ///     .autofill(Autofill::NewPassword);
-    /// ```
-    pub fn autofill(mut self, hint: Autofill) -> Self {
-        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            input.autofill = Some(hint);
+    /// Runs existing-first, reborrowing state across layers and meeting [`Tx::live_only`] /
+    /// [`Tx::local_only`] flags. Zero extra `Rc` indirection when empty.
+    pub fn chain_on_submit<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        if let Some(input) = self
+            .cold
+            .get_mut_if_some()
+            .and_then(|c| c.input.as_deref_mut())
+        {
+            input.submit = Some(match input.submit.take() {
+                Some(prev) => Rc::new(move |mut s, tx| {
+                    prev(s.reborrow(), tx);
+                    let flags = super::handlers::take_chain_flags(tx);
+                    f(downcast::<S>(s), tx);
+                    super::handlers::merge_chain_flags(tx, flags);
+                }),
+                None => Rc::new(move |s, tx| f(downcast::<S>(s), tx)),
+            });
         }
         self
     }

@@ -4,7 +4,8 @@
 //! that way), is the swipe of the innermost element under it that hears one (a modal drawer's, a
 //! gallery's). The
 //! press it began is let go unclicked and the element hears `Phase::Down` where the finger
-//! landed, `Move` as it goes and `Up` at the lift, with [`Drag::velocity`] for the fling.
+//! landed, `Move` as it goes and `Up` at the lift, with [`Drag::velocity`] for the fling (its
+//! first component; the second is 0).
 //! `touch_machine.rs` owns the finger's mode (`Mode::Swipe`); this finds the element, builds its
 //! `Drag` events, and tells an element that asked ([`El::on_swipe_touch`](crate::El::on_swipe_touch))
 //! when a finger lands in it and lifts without swiping.
@@ -27,7 +28,7 @@ pub(in crate::runtime) enum SwipeTrack {
 impl RuntimeCore {
     /// The innermost live element with a swipe under (x, y).
     pub(super) fn swipe_under(&self, x: f32, y: f32) -> Option<usize> {
-        std::iter::successors(self.top_hit(x, y), |&i| self.tree.nodes[i].parent)
+        std::iter::successors(self.top_hit(x, y), |&i| self.tree.nodes[i].parent())
             .take_while(|&i| !self.subtree_exiting(i) && self.allowed(i))
             .find(|&i| self.tree.nodes[i].handlers.on_swipe.is_some())
     }
@@ -45,7 +46,7 @@ impl RuntimeCore {
     pub(super) fn swipe_target(&self, (x, y): (f32, f32), (dx, dy): (f32, f32), vertical: Option<NodeId>) -> Option<String> {
         if !crate::runtime::scroll_touch::goes_across(dx, dy, vertical.is_some()) || self.press_drags() || self.press_in_field() { return None; }
         if self.touch_across((x, y), (dx, dy), vertical, false).is_some() { return None; }
-        self.swipe_under(x, y).map(|i| self.tree.nodes[i].path.clone())
+        self.swipe_under(x, y).map(|i| self.tree.nodes[i].path.to_string())
     }
 
     /// A finger landed at (x, y) and pressed what is there: the swipe around it that asked to
@@ -55,7 +56,7 @@ impl RuntimeCore {
         self.pointer.touch.swipe = SwipeTrack::None;
         if self.press_drags() { return; }
         let Some(i) = self.swipe_under(x, y).filter(|&i| self.tree.nodes[i].handlers.on_swipe_touch.is_some()) else { return };
-        let path = self.tree.nodes[i].path.clone();
+        let path = self.tree.nodes[i].path.to_string();
         self.frame.queue.push(Action::SwipeTouch(path.clone(), true));
         self.pointer.touch.swipe = SwipeTrack::Touched(path);
     }
@@ -105,29 +106,16 @@ impl RuntimeCore {
     /// Tell the swipe's element where the finger is. An element that left the tree hears nothing.
     fn swipe_event(&mut self, path: &str, phase: Phase, (x, y): (f32, f32), origin: (f32, f32), velocity: f32, cancelled: bool) {
         let Some(i) = self.live_index(path) else { return };
-        let n = &self.tree.nodes[i];
-        let r = n.target;
-        let [lx, ly] = self.to_local(i, x, y);
         let [sx, sy] = self.to_local(i, origin.0, origin.1);
-        let d = Drag {
-            phase,
-            x: lx,
-            y: ly,
-            w: r[2] - r[0],
-            h: r[3] - r[1],
-            start_x: sx,
-            start_y: sy,
-            dx: x - origin.0,
-            dy: y - origin.1,
-            data: 0.0,
-            clicks: 1,
-            velocity,
-            cancelled,
-            rtl: n.flow == crate::el::Flow::Rtl,
-            window: [x, y],
-            screen: self.screen_at(x, y),
-            edge: None,
-        };
+        let mut d = self.down_drag(i, x, y, 1, true);
+        d.phase = phase;
+        d.start_x = sx;
+        d.start_y = sy;
+        d.dx = x - origin.0;
+        d.dy = y - origin.1;
+        // `Drag::velocity`: sideways only, 0 when the finger rested before lifting.
+        d.velocity = [velocity, 0.0];
+        d.cancelled = cancelled;
         self.frame.queue.push(Action::Swipe(path.to_owned(), d));
     }
 }

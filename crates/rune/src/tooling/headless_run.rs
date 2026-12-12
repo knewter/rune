@@ -60,7 +60,8 @@ impl HeadlessRun {
     pub fn script(&self) -> Option<&Path> { self.script.as_deref() }
 
     /// The script's events in time order, expanded as Rune feeds them: a `tap` is a move, a
-    /// down and an up; `type` is one key per character at its `every` interval.
+    /// down, and an up; `type` is one character key per `every` interval delivered to the
+    /// currently focused element (focus the target first with `tap` or `focus_key`).
     pub fn events(&self) -> &[TimedEvent] { &self.events }
 
     /// The script's `mark` events, in time order: (name, seconds).
@@ -108,7 +109,13 @@ pub struct TimedEvent {
 pub enum ScriptEvent {
     /// `{"type": "mark", "name": …}`: a named point in time with no input effect.
     Mark(String),
-    /// A logical key; `repeat` is a held key's auto-repeat.
+    /// A logical key delivered to the currently focused element; `repeat` is a held key's
+    /// auto-repeat.
+    ///
+    /// Produced by `{"type": "key", ...}` (use `"cmd": true` for cross-platform primary
+    /// shortcuts — Command on macOS/iOS, Control on Linux/Windows — and `"ctrl": true` only for
+    /// physical Control) and by `{"type": "type", "text": ...}` (which types into the currently
+    /// focused element and ignores any `"key"` target; focus first with `"tap"` or `"focus_key"`).
     Key { key: KeyEvent, repeat: bool },
     /// `{"type": "key-up"}`: a logical key's release.
     KeyUp(KeyEvent),
@@ -135,10 +142,21 @@ pub enum ScriptEvent {
     /// # );
     /// ```
     PointerMotion { dx: f32, dy: f32 },
+    /// `{"type": "pointer-leave"}`: the pointer left the window, clearing hover without cancelling
+    /// an active cross-window drag.
+    PointerLeave,
     /// The window gaining (true) or losing focus.
     Focus(bool),
+    /// `{"focus_key": "KEY", "ring": true}`: focus the element keyed `KEY` (as `Tx::focus`),
+    /// showing its focus ring when `ring` (defaults to `true`).
+    FocusKey { key: String, ring: bool },
     /// `{"reopen": true}`: the app reopened, as a click on its macOS Dock icon does.
     Reopen,
+    /// `{"power": "sleep" | "wake" | "dark-wake" | "lock" | "unlock" | "session-active" | "session-inactive"}`:
+    /// a system power/lock event (`App::on_power`); `"wake"` takes optional `"user": false`.
+    Power(crate::PowerEvent),
+    /// `{"clipboard_change": true}`: OS clipboard changed (`App::on_clipboard_change`).
+    ClipboardChange,
     /// `{"close_request": true}`: a user-initiated close request (`App::on_close_request`).
     ///
     /// ```
@@ -161,6 +179,20 @@ pub enum ScriptEvent {
     /// # );
     /// ```
     QuitRequest,
+    /// `{"quit_request": "user" | "session_end" | "unknown"}` (or `{"quit_request": true, "reason": …}`):
+    /// an application-level quit request with an explicit [`QuitReason`](crate::QuitReason)
+    /// (`App::on_quit_request` / `App::on_quit_request_with_reason`).
+    ///
+    /// ```
+    /// # use rune::QuitReason;
+    /// # use rune::tooling::ScriptEvent;
+    /// # let event = ScriptEvent::QuitRequestWithReason(QuitReason::SessionEnd);
+    /// # assert!(
+    /// // JSON script event: {"t": 0.1, "quit_request": "session_end"}
+    /// matches!(event, ScriptEvent::QuitRequestWithReason(QuitReason::SessionEnd))
+    /// # );
+    /// ```
+    QuitRequestWithReason(crate::QuitReason),
     /// `{"open_url": …}`: a link the system opened with the app (`App::on_open_url`).
     OpenUrl(String),
     /// `{"open_files": […]}`: files the system opened with the app (`App::on_open_files`).
@@ -175,6 +207,10 @@ pub enum ScriptEvent {
     /// # );
     /// ```
     OpenFiles(Vec<std::path::PathBuf>),
+    /// `{"service": {"message": …, …}}`: a service invocation delivered to `App::on_service`.
+    Service { message: String, input: crate::ServiceInput },
+    /// `{"share": …}`: shared content delivered to `App::on_share`.
+    Share(crate::SharedContent),
     /// `{"type": "resize", "dw": …, "dh": …, "dur": …}`: a person resizing the window, one step
     /// a frame, (dw, dh) points from its size when the resize began.
     Resize { dw: f32, dh: f32 },
@@ -197,6 +233,8 @@ pub enum ScriptEvent {
     /// # );
     /// ```
     FileDialogFiles(Vec<std::path::PathBuf>),
+    /// `{"type": "user-presence", "status": …}` (or `"user-presence-cancel"`): answers the open user-presence prompt.
+    UserPresence(crate::UserPresenceResult),
     /// `{"drag_files": …}`: a file drag from another app moved over the window.
     DragFiles { paths: Vec<std::path::PathBuf>, at: ScriptPoint },
     /// `{"drop_files": …}`: files dropped on the window.
@@ -206,6 +244,14 @@ pub enum ScriptEvent {
     /// `{"key": …, "wait_s": …}`: wait in headless `--script` up to `wait_s` seconds for an
     /// element with `key` to exist before playing the keyed event that follows.
     AwaitKey { key: String, wait_s: f64 },
+    /// `{"window": "KEY"}` (or `{"type": "window", "key": "KEY"}`): switch the active headless
+    /// script window to the open window keyed `KEY`.
+    Window(String),
+    /// `{"prefer": {"reduce_motion"?: bool, "reduce_transparency"?: bool, "increase_contrast"?: bool}}`:
+    /// host accessibility preference overrides applied mid-run.
+    Prefer { reduce_motion: Option<bool>, reduce_transparency: Option<bool>, increase_contrast: Option<bool> },
+    /// `{"text_scale": <f32>}`: host system text-size scale factor applied mid-run (clamped to `0.25..=5.0`).
+    TextScale(f32),
 }
 
 #[non_exhaustive]
@@ -248,26 +294,82 @@ pub enum ScriptPoint {
     Element(String),
     /// An offset from the last pointer-down position (drags, the release of a tap).
     FromDown(f32, f32),
+    /// Along a drag toward the centre of the shown part of the element with this key, measured
+    /// when the drag starts.
+    Toward(String),
 }
 
 static RUN: RwLock<Option<&'static HeadlessRun>> = RwLock::new(None);
 
+thread_local! {
+    // Active thread-local `headless_run` slot for fallible `try_run*` calls so consecutive and
+    // parallel tests never latch or overwrite the process-wide `RUN`.
+    static SCOPED_RUN: std::cell::Cell<Option<Option<&'static HeadlessRun>>> = const { std::cell::Cell::new(None) };
+}
+
+/// Scopes [`headless_run`] updates to the current thread and restores the previous slot on drop
+/// (including during unwind).
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+#[must_use = "hold the guard for the duration of the scoped headless run"]
+pub(crate) struct ScopedRunGuard {
+    prev: Option<Option<&'static HeadlessRun>>,
+}
+
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+impl ScopedRunGuard {
+    pub(crate) fn enter() -> Self {
+        let prev = SCOPED_RUN.with(|slot| slot.replace(Some(None)));
+        Self { prev }
+    }
+
+    /// Returns the [`HeadlessRun`] published inside this guard's active scope, if any.
+    pub(crate) fn report(&self) -> Option<&'static HeadlessRun> {
+        SCOPED_RUN.with(std::cell::Cell::get).flatten()
+    }
+}
+
+impl Drop for ScopedRunGuard {
+    fn drop(&mut self) {
+        SCOPED_RUN.with(|slot| slot.set(self.prev));
+    }
+}
+
 /// The headless run this process is rendering, or None in a window. Set before the app's
 /// state is created, so `init`, `setup`, views and handlers can read it; a `run_windows`
 /// factory runs too early to see it.
+///
+/// Fallible `try_run*` entry points scope this slot to the call and restore the previous value on
+/// return; use [`crate::App::try_run_report`], [`crate::try_run_windows_with_report`], or
+/// [`crate::try_run_windows_with_args_report`] to inspect the completed report after a run returns.
 pub fn headless_run() -> Option<&'static HeadlessRun> {
+    if let Some(scoped) = SCOPED_RUN.with(std::cell::Cell::get) {
+        return scoped;
+    }
     *RUN.read().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Makes `run` the process's headless run. Each run leaks its small description so earlier
-/// references stay valid; a process renders one run, or a few in tests.
+/// Makes `run` the current headless run (thread-local inside a scoped `try_run*`, process-wide
+/// otherwise). Each run leaks its small description so earlier references stay valid; a process
+/// renders one run, or a few in tests.
 pub(crate) fn publish(run: HeadlessRun) {
+    let leaked: &'static HeadlessRun = Box::leak(Box::new(run));
+    let scoped = SCOPED_RUN.with(|slot| {
+        if slot.get().is_some() {
+            slot.set(Some(Some(leaked)));
+            true
+        } else {
+            false
+        }
+    });
+    if scoped {
+        return;
+    }
     #[cfg(test)]
     assert!(
         TEST_TURN_HELD.with(std::cell::Cell::get),
         "headless runs share the process-wide tooling::headless_run(); take tooling::headless_run::test_turn() before starting one in a test",
     );
-    *RUN.write().unwrap_or_else(|e| e.into_inner()) = Some(Box::leak(Box::new(run)));
+    *RUN.write().unwrap_or_else(|e| e.into_inner()) = Some(leaked);
 }
 
 #[cfg(test)]
@@ -303,55 +405,5 @@ pub(crate) fn test_turn() -> TestTurn {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_run(scale: f32, fps: f64, size: (f32, f32)) -> HeadlessRun {
-        HeadlessRun {
-            script: None,
-            events: Vec::new(),
-            scale,
-            fps,
-            size,
-            start: 0.0,
-            frames: 0,
-            end: 0.0,
-            desktop: None,
-            windows: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-        }
-    }
-
-    #[test]
-    fn publish_replaces_current_run_while_earlier_references_stay_valid() {
-        let _turn = test_turn();
-        publish(sample_run(1.0, 30.0, (320.0, 200.0)));
-        let first: &'static HeadlessRun = headless_run().expect("first run published");
-        assert_eq!((first.scale(), first.fps(), first.size()), (1.0, 30.0, (320.0, 200.0)));
-
-        publish(sample_run(2.0, 60.0, (640.0, 480.0)));
-        let second: &'static HeadlessRun = headless_run().expect("second run published");
-        assert_eq!((second.scale(), second.fps(), second.size()), (2.0, 60.0, (640.0, 480.0)));
-        assert_eq!((first.scale(), first.fps(), first.size()), (1.0, 30.0, (320.0, 200.0)));
-    }
-
-    #[test]
-    #[should_panic(expected = "test_turn()")]
-    fn publish_without_test_turn_panics() {
-        publish(sample_run(1.0, 60.0, (100.0, 100.0)));
-    }
-
-    #[test]
-    fn test_turn_restores_previous_run_and_releases_on_drop() {
-        let before = {
-            let turn = test_turn();
-            let before = headless_run();
-            publish(sample_run(3.0, 120.0, (100.0, 50.0)));
-            assert_eq!(headless_run().unwrap().scale(), 3.0);
-            drop(turn);
-            before
-        };
-        assert!(!TEST_TURN_HELD.with(std::cell::Cell::get));
-        let _turn = test_turn();
-        assert_eq!(headless_run().map(|r| r as *const _), before.map(|r| r as *const _));
-    }
-}
+#[path = "headless_run_tests.rs"]
+mod tests;

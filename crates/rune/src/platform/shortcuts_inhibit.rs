@@ -67,7 +67,7 @@ impl Inhibitor {
         let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), handle.surface.as_ptr().cast()) }.ok()?;
         let surface = WlSurface::from_id(&conn, id).ok()?;
         let inhibitor = manager.inhibit_shortcuts(&surface, &seat, &qh, ());
-        let _ = queue.flush();
+        queue.flush().ok();
         Some(Inhibitor { queue, inhibitor, manager, _seat: seat })
     }
 }
@@ -76,6 +76,6 @@ impl Drop for Inhibitor {
     fn drop(&mut self) {
         self.inhibitor.destroy();
         self.manager.destroy();
-        let _ = self.queue.flush();
+        self.queue.flush().ok();
     }
 }

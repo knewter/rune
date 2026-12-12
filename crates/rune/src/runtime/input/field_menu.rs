@@ -10,15 +10,19 @@ use crate::labels::label;
 use crate::popup_menu::{PopupAnchor, Request};
 use crate::{Key, Label, Mods, PopupItem, PopupMenu};
 
+mod edit_action;
+#[cfg(any(target_os = "ios", test))]
+pub(crate) use edit_action::EditAction;
+
 /// What a field menu's items act on once one is picked.
 pub(crate) struct FieldMenu {
-    path: String,
+    path: Box<str>,
     /// The misspelled word the menu offers suggestions for: its byte range and text.
-    word: Option<(usize, usize, String)>,
-    suggestions: Vec<String>,
+    word: Option<(usize, usize, Box<str>)>,
+    suggestions: Box<[Box<str>]>,
     toggle: Option<(bool, crate::el::WindowFocusFn)>,
     /// The dictionaries checking text when the menu opened, and what keeps a new choice.
-    languages: Option<(Vec<String>, crate::el::LanguagesFn)>,
+    languages: Option<(Box<[Box<str>]>, crate::el::LanguagesFn)>,
     /// App customization hook (`El::field_menu`) for non-built-in item picks.
     custom_pick: Option<(crate::el::FieldMenuPickFn, crate::FieldMenuContext)>,
 }
@@ -46,7 +50,7 @@ impl RuntimeCore {
         if self.host.force_field_menu_fallback {
             return true;
         }
-        !crate::popup_menu_supported()
+        self.host.in_window_popup_menus || !crate::popup_menu_supported()
     }
 
     /// Word byte range when `(tx, ty)` lands directly on a non-whitespace word box in `e` (not
@@ -89,23 +93,33 @@ impl RuntimeCore {
         hit_offset: Option<usize>,
     ) -> Option<(PopupMenu, FieldMenu)> {
         let input = self.tree.nodes[i].input.as_deref()?;
+        if input.field_menu_disabled {
+            return None;
+        }
         let access = input.access.clone()?;
         let custom_hook = input.field_menu.clone();
-        let secure = input.edit.is_secure();
+        let secure = input.edit.is_secure() || self.tree.node_is_secure(i);
         let read_only = self.is_node_read_only(i);
         let spell = input.spellcheck && !secure && !read_only;
-        let toggle = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent)
+        let toggle = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
             .find_map(|j| self.tree.nodes[j].handlers.on_spellcheck.clone());
-        let keep = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent)
+        let keep = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
             .find_map(|j| self.tree.nodes[j].handlers.on_spellcheck_languages.clone());
         let (a, b, caret, word, suggestions, has_selection) = {
-            let e = access(app.states());
+            let e = access(app.states())?;
             let (a, b) = e.range();
             let word = spell
                 .then(|| crate::spell::misspelled(&e.text, None))
-                .filter(|found| found.contains(&(a, b)))
-                .map(|_| (a, b, e.text[a..b].to_owned()));
-            let suggestions = word.as_ref().map(|w| crate::spell::suggest(&w.2)).unwrap_or_default();
+                .filter(|found| {
+                    found.contains(&(a, b))
+                        && !input.is_spellcheck_explicitly_skipped(a, b)
+                        && (e.is_plain() || !e.pills().any(|(r, _)| r.start < b && a < r.end))
+                })
+                .map(|_| (a, b, Box::<str>::from(&e.text[a..b])));
+            let suggestions: Box<[Box<str>]> = word
+                .as_ref()
+                .map(|w| crate::spell::suggest(&w.2).into_iter().map(String::into_boxed_str).collect())
+                .unwrap_or_default();
             (a, b, e.focus, word, suggestions, e.has_any_selection())
         };
         let mut menu = PopupMenu::new();
@@ -113,7 +127,7 @@ impl RuntimeCore {
             if suggestions.is_empty() {
                 menu = menu.item(PopupItem::new("no-guesses", label(Label::NoGuesses)).enabled(false));
             }
-            menu = menu.items(suggestions.iter().enumerate().map(|(n, s)| PopupItem::new(format!("suggestion-{n}"), s.clone())));
+            menu = menu.items(suggestions.iter().enumerate().map(|(n, s)| PopupItem::new(format!("suggestion-{n}"), &**s)));
             menu = menu.separator().item(PopupItem::new("learn-spelling", label(Label::LearnSpelling))).separator();
         }
         let selected = has_selection && !secure;
@@ -148,7 +162,7 @@ impl RuntimeCore {
                     PopupItem::new(format!("language-{tag}"), name).checked(current.contains(tag)).enabled(!only(tag))
                 });
                 menu = menu.submenu_enabled(label(Label::SpellcheckLanguages), PopupMenu::new().items(items), *on);
-                languages = Some((current, keep));
+                languages = Some((current.into_iter().map(String::into_boxed_str).collect(), keep));
             }
         }
         let custom_pick = if let Some((build, on_pick)) = custom_hook {
@@ -164,7 +178,10 @@ impl RuntimeCore {
         } else {
             None
         };
-        Some((menu, FieldMenu { path, word, suggestions, toggle, languages, custom_pick }))
+        if menu.entries().is_empty() {
+            return None;
+        }
+        Some((menu, FieldMenu { path: path.into_boxed_str(), word, suggestions, toggle, languages, custom_pick }))
     }
 
     pub(in crate::runtime) fn field_menu(&mut self, app: &mut dyn AppDriver, path: String, at: (f32, f32), hit_at: Option<(f32, f32)>, one: &mut Tx) -> bool {
@@ -180,18 +197,21 @@ impl RuntimeCore {
         }
         let selection_change = input.selection_change.clone();
         let Some(access) = input.access.clone() else { return false };
-        let (single, secure) = (input.single_line, input.edit.is_secure());
+        let has_custom_menu = !input.field_menu_disabled && input.field_menu.is_some();
+        let (single, secure) = (input.single_line, input.edit.is_secure() || self.tree.node_is_secure(i));
         let read_only = self.is_node_read_only(i);
         let spell = input.spellcheck && !secure && !read_only;
-        let layout = self.tree.nodes[i].text_layout.clone();
+        let layout = self.tree.nodes[i].text_layout().cloned();
         let point = hit_at.and_then(|(x, y)| self.input_text_point(i, x, y));
         let s = self.env.scale;
         let select_word = self.host.text_menus;
-        if self.kbd.focus.path() != Some(path.as_str()) {
+        if access(app.states()).is_none() { return false; }
+        let focus_changed = self.kbd.focus.path() != Some(path.as_str());
+        if focus_changed {
             self.set_focus(app, Some(path.clone()), false);
         }
         let (changed_sel, hit_offset) = {
-            let e = access(app.states());
+            let Some(e) = access(app.states()) else { return false };
             e.set_single_line(single);
             let before = (e.anchor, e.focus);
             let mut hit_offset = None;
@@ -210,6 +230,15 @@ impl RuntimeCore {
                     let word = spell
                         .then(|| crate::spell::misspelled_at(&e.text, caret))
                         .flatten()
+                        .filter(|&(wa, wb)| {
+                            !self
+                                .tree
+                                .nodes
+                                .get(i)
+                                .and_then(|n| n.input.as_deref())
+                                .is_some_and(|inp| inp.is_spellcheck_explicitly_skipped(wa, wb))
+                                && (e.is_plain() || !e.pills().any(|(r, _)| r.start < wb && wa < r.end))
+                        })
                         .or_else(|| select_word.then(|| Self::field_word_hit(e, l, h, tx, ty, s, single)).flatten());
                     match word {
                         Some((wa, wb)) => e.set_selection(wa, wb),
@@ -225,7 +254,16 @@ impl RuntimeCore {
         if changed_sel && let Some(selection_change) = selection_change {
             selection_change(app.states(), one);
         }
-        let Some((menu, field)) = self.build_field_menu(app, i, path.clone(), at, hit_offset) else { return false };
+        let Some((menu, field)) = self.build_field_menu(app, i, path.clone(), at, hit_offset) else {
+            if focus_changed || changed_sel || has_custom_menu {
+                if self.host.text_menus && changed_sel {
+                    self.edit.bump_touch_selection_rev();
+                }
+                one.commit = one.commit.instant();
+                return true;
+            }
+            return false;
+        };
         if self.host.text_menus {
             self.edit.bump_touch_selection_rev();
         }
@@ -236,9 +274,9 @@ impl RuntimeCore {
             let token = self.host.field_menu_seq;
             self.host.deferred_field_menu_pick = None;
             self.host.field_menu_fallback = Some(Box::new(PendingFieldMenu { token, menu: menu.clone(), field }));
-            one.field_menu_opened = true;
+            one.cold_mut().field_menu_opened = true;
             self.trace_event("field-menu:open");
-            let request = crate::FieldMenuRequest::new(field_key, path, crate::PointerPress { x: at.0, y: at.1 }, menu);
+            let request = crate::FieldMenuRequest::new(field_key.as_deref().map(str::to_owned), path, crate::PointerPress { x: at.0, y: at.1 }, menu);
             app.on_field_menu(request, one);
             return true;
         }
@@ -288,35 +326,7 @@ impl RuntimeCore {
         }
         let mut post_tx = self.transaction(app);
         self.resolve_field_menu_fallback(app, Some(&id), &mut post_tx);
-        let wanted_paste = post_tx.paste;
-        let mut deferred = crate::runtime::frame::EndOfFrameRequests::take_from(&mut post_tx);
-        self.latch_requests(app, &mut post_tx);
-        if wanted_paste && self.edit.clipboard().is_some() {
-            for queued in std::mem::take(&mut self.frame.queue) {
-                if !matches!(queued.action, Action::Paste(..)) {
-                    self.frame.queue.push_queued(queued);
-                    continue;
-                }
-                if self.run_action(app, queued.action, &mut post_tx) {
-                    self.commit.dirty = true;
-                }
-            }
-            deferred.extend_from(&mut post_tx);
-            self.latch_requests(app, &mut post_tx);
-        }
-        if let Some(dst) = end_of_frame {
-            dst.extend(deferred);
-        } else {
-            deferred.restore_into(&mut post_tx);
-        }
-        self.schedule_wakes(post_tx.wakes.drain(..));
-        if self.commit.dirty || self.commit.relayout || self.kbd.focus_request.is_some() {
-            self.capture_keeps(&mut post_tx);
-            self.commit.set_state_unchanged(false);
-            self.commit_for(app, &post_tx, CommitWhy::DIRTY);
-            self.apply_keeps(app);
-        }
-        merge(tx, post_tx);
+        self.flush_popup_post_tx(app, post_tx, tx, end_of_frame);
     }
 
     /// Resolves the pending fallback field menu delivered to `App::on_field_menu` when
@@ -340,12 +350,46 @@ impl RuntimeCore {
         }
     }
 
+    /// Re-verifies that the field at `path` is still live, editable, non-secure, spellchecked,
+    /// and that byte range `a..b` still holds `word` outside any `El::spellcheck_skip` range or
+    /// atomic `Mark::Pill` chip before executing a cached spelling menu pick.
+    fn can_apply_spelling_action(
+        &self,
+        app: &mut dyn AppDriver,
+        path: &str,
+        a: usize,
+        b: usize,
+        word: &str,
+    ) -> bool {
+        let Some(i) = self.live(path) else { return false };
+        if self.node_disabled(i)
+            || self.is_node_read_only(i)
+            || self.tree.node_is_secure(i)
+        {
+            return false;
+        }
+        let Some(input) = self.tree.nodes[i].input.as_deref() else { return false };
+        if !input.spellcheck
+            || input.edit.is_secure()
+            || input.is_spellcheck_explicitly_skipped(a, b)
+        {
+            return false;
+        }
+        let Some(access) = input.access.clone() else { return false };
+        let Some(e) = access(app.states()) else { return false };
+        if e.is_secure() || e.preedit().is_some() || e.text.get(a..b) != Some(word) {
+            return false;
+        }
+        e.is_plain() || !e.pills().any(|(r, _)| r.start < b && a < r.end)
+    }
+
     /// Does what `picked` in field menu `menu` asks, on its field.
     pub(in crate::runtime) fn field_menu_pick(&mut self, app: &mut dyn AppDriver, menu: FieldMenu, picked: &str, one: &mut Tx) {
-        if self.kbd.focus.path() != Some(menu.path.as_str()) && self.live(&menu.path).is_some() {
-            self.set_focus(app, Some(menu.path.clone()), false);
+        let menu_path = menu.path;
+        if self.kbd.focus.path() != Some(&*menu_path) && self.live(&menu_path).is_some() {
+            self.set_focus(app, Some(menu_path.as_ref().to_owned()), false);
         }
-        let command = |c| KeyEvent { key: Key::Command(c), mods: Mods { cmd: true, ctrl: !cfg!(target_os = "macos"), ..Mods::default() } };
+        let key_platform = self.kbd.key_platform;
         match picked {
             "cut" => {
                 self.copy_or_cut_focused(app, true, one);
@@ -354,12 +398,12 @@ impl RuntimeCore {
                 self.copy_or_cut_focused(app, false, one);
             }
             "select-all" => {
-                let ev = command('a');
+                let ev = KeyEvent { key: Key::Command('a'), mods: Mods { cmd: true, ..Mods::default() } };
                 let layout = self.focused_layout();
                 let ro = self.focused_input_read_only();
                 self.with_focused(
                     app,
-                    |e| if ro { e.key_in_read_only(&ev, layout.as_ref().map(TextLayout::view)) } else { e.key_in(&ev, layout.as_ref().map(TextLayout::view)) },
+                    |e| if ro { e.key_in_read_only_on(&ev, layout.as_ref().map(TextLayout::view), key_platform) } else { e.key_in_on(&ev, layout.as_ref().map(TextLayout::view), key_platform) },
                     one,
                 );
             }
@@ -369,7 +413,9 @@ impl RuntimeCore {
                 }
             }
             "learn-spelling" => {
-                if let Some((_, _, word)) = &menu.word {
+                if let Some((a, b, word)) = &menu.word
+                    && self.can_apply_spelling_action(app, &menu_path, *a, *b, word)
+                {
                     crate::spell::learn(word);
                     self.commit.dirty = true;
                 }
@@ -380,13 +426,14 @@ impl RuntimeCore {
                 }
             }
             id if id.starts_with("language-") => {
-                if let (Some((mut current, keep)), Some(tag)) = (menu.languages, id.strip_prefix("language-")) {
-                    match current.iter().position(|t| t == tag) {
-                        Some(n) => _ = current.remove(n),
-                        None => current.push(tag.to_owned()),
+                if let (Some((current, keep)), Some(tag)) = (menu.languages, id.strip_prefix("language-")) {
+                    let mut next: Vec<String> = current.into_vec().into_iter().map(String::from).collect();
+                    match next.iter().position(|t| t == tag) {
+                        Some(n) => _ = next.remove(n),
+                        None => next.push(tag.to_owned()),
                     }
-                    crate::spell::set_languages(&current);
-                    keep(app.states(), current, one);
+                    crate::spell::set_languages(&next);
+                    keep(app.states(), next, one);
                     self.commit.dirty = true;
                 }
             }
@@ -394,13 +441,17 @@ impl RuntimeCore {
             id if id.starts_with("suggestion-") => {
                 let n = id.strip_prefix("suggestion-").and_then(|n| n.parse::<usize>().ok());
                 if !self.focused_input_read_only()
-                    && let (Some((a, b, _)), Some(suggestion)) = (menu.word, n.and_then(|n| menu.suggestions.get(n).cloned()))
+                    && self.kbd.focus.path() == Some(&*menu_path)
+                    && let (Some((a, b, word)), Some(suggestion)) =
+                        (&menu.word, n.and_then(|n| menu.suggestions.get(n)))
+                    && self.can_apply_spelling_action(app, &menu_path, *a, *b, word)
                 {
+                    let (a, b) = (*a, *b);
                     self.with_focused(
                         app,
                         |e| {
                             e.set_selection(a, b);
-                            e.paste(&suggestion)
+                            e.paste(suggestion)
                         },
                         one,
                     );
@@ -418,3 +469,11 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "field_menu_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "field_menu_disable_tests.rs"]
+mod disable_tests;
+
+#[cfg(test)]
+#[path = "field_menu_spell_tests.rs"]
+mod spell_tests;

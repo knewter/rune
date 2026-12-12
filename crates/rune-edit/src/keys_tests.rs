@@ -4,7 +4,7 @@ const PLATFORMS: [KeyPlatform; 3] = [KeyPlatform::Mac, KeyPlatform::Windows, Key
 
 /// Expected `[Mac, Windows, Linux]` results of `primary_alone_on` for every combination of
 /// `(cmd, ctrl, logo, alt, shift)` (bit 0..4 respectively) on targets where `cmd` repeats Ctrl
-/// (Windows, Linux, iOS).
+/// (Windows, Linux, Android).
 const EXPECTED_OTHER: [[bool; 3]; 32] = [
     [true, true, true],    // 00: cmd=false ctrl=false logo=false alt=false shift=false
     [true, true, true],    // 01: cmd=true  ctrl=false logo=false alt=false shift=false
@@ -116,9 +116,9 @@ const EXPECTED_WASM: [[bool; 3]; 32] = [
 
 #[test]
 fn primary_alone_matches_truth_table_for_all_modifier_combinations_and_platforms() {
-    let table = if cfg!(target_arch = "wasm32") {
+    let table = if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
         &EXPECTED_WASM
-    } else if cfg!(target_os = "macos") {
+    } else if cfg!(any(target_os = "macos", target_os = "ios")) {
         &EXPECTED_MACOS
     } else {
         &EXPECTED_OTHER
@@ -149,7 +149,7 @@ fn primary_alone_matches_truth_table_for_all_modifier_combinations_and_platforms
 
 #[test]
 fn fold_merges_primary_alias_per_platform() {
-    for bits in 0u8..32 {
+    for bits in 0u8..64 {
         assert_eq!(fold(bits, KeyPlatform::Mac), if bits & SUPER != 0 { (bits & !SUPER) | PRIMARY } else { bits });
         assert_eq!(fold(bits, KeyPlatform::Windows), if bits & CTRL != 0 { (bits & !CTRL) | PRIMARY } else { bits });
         assert_eq!(fold(bits, KeyPlatform::Linux), if bits & CTRL != 0 { (bits & !CTRL) | PRIMARY } else { bits });
@@ -163,10 +163,14 @@ fn is_command_chord_matches_platform_alt_and_altgr_conventions() {
         // Plain and Shift text (including Linux and Windows Right-Alt AltGr) always types.
         (text("d", Mods::default()), [false, false, false]),
         (text("D", Mods { shift: true, ..Mods::default() }), [false, false, false]),
-        // Alt alone (or with Shift/Super) types on macOS (Option), but is a chord elsewhere.
+        // Alt alone (or with Shift) types on macOS (Option), but is a chord elsewhere.
         (text("d", Mods { alt: true, ..Mods::default() }), [false, true, true]),
         (text("D", Mods { alt: true, shift: true, ..Mods::default() }), [false, true, true]),
-        (text("d", Mods { alt: true, logo: true, ..Mods::default() }), [false, true, true]),
+        // Alt+Logo is Option+⌘ on macOS and Alt+Super elsewhere: a command chord on every platform.
+        (text("d", Mods { alt: true, logo: true, ..Mods::default() }), [true, true, true]),
+        // Logo+Shift (⌘⇧K) and Logo+Space (⌘Space) are command chords on macOS, not off macOS.
+        (text("K", Mods { logo: true, shift: true, ..Mods::default() }), [true, false, false]),
+        (text(" ", Mods { logo: true, ..Mods::default() }), [true, false, false]),
         // Ctrl+Alt is AltGr off macOS (types), but a command chord on macOS.
         (text("€", Mods { ctrl: true, cmd: true, alt: true, ..Mods::default() }), [true, false, false]),
         (text("€", Mods { ctrl: true, alt: true, ..Mods::default() }), [true, false, false]),
@@ -221,4 +225,63 @@ fn edit_command_recognizes_shift_insert_paste_off_macos_only() {
         }
         assert_eq!(ev.edit_command(), ev.edit_command_on(KeyPlatform::current()), "{ev:?}");
     }
+}
+
+#[test]
+fn browser_platform_detects_windows_mac_and_linux_with_uad_precedence() {
+    let cases = [
+        // Windows: userAgentData.platform and navigator.platform variants.
+        (Some("Windows"), Some("Win32"), KeyPlatform::Windows),
+        (Some("Windows"), None, KeyPlatform::Windows),
+        (Some("windows"), Some("Linux x86_64"), KeyPlatform::Windows),
+        (None, Some("Win32"), KeyPlatform::Windows),
+        (None, Some("Win64"), KeyPlatform::Windows),
+        (None, Some("WinCE"), KeyPlatform::Windows),
+        (Some(""), Some("Win32"), KeyPlatform::Windows),
+        (Some("   "), Some("Win32"), KeyPlatform::Windows),
+        (Some("Unknown"), Some("Win32"), KeyPlatform::Windows),
+        // Apple: macOS, iOS, and navigator.platform strings.
+        (Some("macOS"), Some("MacIntel"), KeyPlatform::Mac),
+        (Some("iOS"), None, KeyPlatform::Mac),
+        (None, Some("MacIntel"), KeyPlatform::Mac),
+        (None, Some("MacPPC"), KeyPlatform::Mac),
+        (None, Some("Mac68K"), KeyPlatform::Mac),
+        (None, Some("iPhone"), KeyPlatform::Mac),
+        (None, Some("iPad"), KeyPlatform::Mac),
+        (None, Some("iPod"), KeyPlatform::Mac),
+        (Some(""), Some("MacIntel"), KeyPlatform::Mac),
+        (Some("Unknown"), Some("iPhone"), KeyPlatform::Mac),
+        // Linux and other non-Apple, non-Windows platforms stay Linux.
+        (Some("Linux"), Some("Linux x86_64"), KeyPlatform::Linux),
+        (Some("Linux"), Some("Win32"), KeyPlatform::Linux),
+        (Some("Android"), Some("Linux armv8l"), KeyPlatform::Linux),
+        (Some("Chrome OS"), Some("Linux x86_64"), KeyPlatform::Linux),
+        (None, Some("Linux x86_64"), KeyPlatform::Linux),
+        (None, Some("FreeBSD amd64"), KeyPlatform::Linux),
+        (None, Some("Darwin"), KeyPlatform::Linux),
+        (None, Some("日本語"), KeyPlatform::Linux),
+        (None, Some(""), KeyPlatform::Linux),
+        (None, None, KeyPlatform::Linux),
+    ];
+    for (uad, platform, want) in cases {
+        assert_eq!(
+            KeyPlatform::from_browser_platform(uad, platform),
+            want,
+            "userAgentData={uad:?}, platform={platform:?}"
+        );
+    }
+}
+
+#[test]
+fn mods_constants_and_combinators() {
+    assert!(Mods::NONE.is_empty());
+    assert_eq!(Mods::NONE, Mods::default());
+    assert!(!Mods::ALT.is_empty());
+    assert!(Mods::CMD.primary());
+    const CHORD: Mods = Mods::CTRL.union(Mods::SHIFT);
+    assert_eq!(CHORD, Mods::CTRL | Mods::SHIFT);
+    assert!(CHORD.ctrl && CHORD.shift && !CHORD.alt && !CHORD.cmd && !CHORD.logo);
+    let mut acc = Mods::ALT;
+    acc |= Mods::LOGO;
+    assert_eq!(acc, Mods { alt: true, logo: true, ..Mods::NONE });
 }

@@ -2,6 +2,21 @@
 //! previous commit's `Node` buffer without walking `moved` memo spans.
 use super::*;
 
+#[inline]
+pub(in crate::runtime) fn take_cleared<T>(v: &mut Vec<T>) -> Vec<T> {
+    let mut out = std::mem::take(v);
+    out.clear();
+    out
+}
+
+/// Identity of a text layout released by `release_kept_layouts` before measuring, so `apply`
+/// can preserve paint epochs for rebuilt text nodes that kept the exact same cached layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime) enum ReleasedLayoutId {
+    Single(crate::text::LayoutId),
+    Paragraphs(std::num::NonZeroU64),
+}
+
 #[derive(Default)]
 pub(crate) struct ApplyScratch {
     pub(in crate::runtime) culled: Vec<bool>,
@@ -10,40 +25,287 @@ pub(crate) struct ApplyScratch {
     pub(in crate::runtime) new_ids: Vec<NodeId>,
     pub(in crate::runtime) new_set: HashSet<NodeId>,
     pub(in crate::runtime) order: Vec<NodeId>,
+    pub(in crate::runtime) order_seen: HashSet<NodeId>,
+    pub(in crate::runtime) live_by_id: HashMap<NodeId, row_reorder::LiveRow>,
+    pub(in crate::runtime) exit_parents: HashSet<NodeId>,
+    pub(in crate::runtime) opened: Vec<NodeId>,
+    pub(in crate::runtime) shut: Vec<NodeId>,
+    pub(in crate::runtime) reopened: Vec<(usize, bool, bool)>,
+    pub(in crate::runtime) held_folds: Vec<(NodeId, f32)>,
     pub(in crate::runtime) time_scales: Vec<f32>,
     pub(in crate::runtime) arrivals: Vec<(Rc<str>, usize, bool)>,
     pub(in crate::runtime) mounted: Vec<bool>,
     pub(in crate::runtime) slid: Vec<bool>,
     pub(in crate::runtime) top_moved: Vec<f32>,
+    pub(in crate::runtime) rides_y: Vec<bool>,
+    pub(in crate::runtime) parent_dh: Vec<f32>,
     /// Per node: held at its landing width this commit (`El::hold_landing_width`).
     pub(in crate::runtime) held: Vec<bool>,
+    /// Per parent node: unkeyed direct child counts in the previous and current commits.
+    /// Kept zeroed between commits by resetting only `unkeyed_touched` indices.
+    pub(in crate::runtime) old_unkeyed: Vec<u32>,
+    pub(in crate::runtime) new_unkeyed: Vec<u32>,
+    /// Parent indices touched during the current `check_unkeyed_shifts` call.
+    pub(in crate::runtime) unkeyed_touched: Vec<usize>,
+    /// Per node: reused unkeyed `Position::Absolute` sibling whose frame must snap this commit.
+    pub(in crate::runtime) unkeyed_snap: Vec<bool>,
     pub(in crate::runtime) old_ids: Vec<NodeId>,
     pub(in crate::runtime) moved_spans: Vec<(usize, usize)>,
     pub(in crate::runtime) remap: Vec<Option<usize>>,
+    /// Cached layout identity of each old text released by `release_kept_layouts`, indexed by old
+    /// node index, so `apply` can check whether a rebuilt text kept the same layout.
+    pub(in crate::runtime) released_layouts: Vec<Option<(NodeId, ReleasedLayoutId)>>,
+    /// Whether the currently committed `tree.nodes` contains any revealed secure field or
+    /// redacted text, gating `apply`'s conceal-detection scan. Retained across `rest()`.
+    pub(in crate::runtime) has_revealed: bool,
+    /// Shared lazily-built index of `self.tree.nodes` (`old_nodes`) across `apply` passes.
+    pub(in crate::runtime) old_finder: paint_tracks::Finder,
+    /// Reusable buffer for removed nodes needing `hover_pruned` notification; always cleared
+    /// before `apply` returns so no old `Node`s or references are retained between commits.
+    pub(in crate::runtime) pruned: Vec<Node>,
+    /// What `unseen_before_and_after` works in.
+    pub(in crate::runtime) unseen: crate::runtime::motion::unseen_presence::UnseenScratch,
+    /// Sparse feature indices of the previously committed present tree, reused across memo spans.
+    pub(in crate::runtime) prev_summary: super::apply::scan::TreeScanSummary,
+    /// Reusable buffer for building the incoming commit's sparse feature indices.
+    pub(in crate::runtime) next_summary: super::apply::scan::TreeScanSummary,
+    /// Node IDs mounted or re-entered in a non-`Present` phase, pruned in O(|entering|) before
+    /// `clean_apply_spans` so reused nodes avoid per-node `scene.phase` map probes.
+    pub(in crate::runtime) entering_ids: HashSet<NodeId>,
+    /// Structural snapshot of the last `update_layer_paint_order` pass.
+    pub(in crate::runtime) layer_order_guard: super::apply::scan::LayerOrderGuard,
+    /// `Scene::mutation_gen()` observed at the end of the previous `apply`, guarding
+    /// `assume_old_present` against external mutations through `Runtime::scene`.
+    pub(in crate::runtime) last_apply_scene_gen: Option<u64>,
+    /// Commit-registered virtual-list ownership per enclosing scroll viewport (`scroll_path`).
+    pub(in crate::runtime) virtual_scroll_owners: HashMap<NodeId, VirtualScrollOwner>,
+}
+
+/// Registered virtual-list ownership for a scroll viewport (`scroll_path`), populated at commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::runtime) enum VirtualScrollOwner {
+    /// Exactly one live non-nested `virtual_rows` / `virtualize` child list is owned by this viewport.
+    Single {
+        list_id: NodeId,
+        list_path: Rc<str>,
+    },
+    /// Multiple virtual lists, a nested virtual list, or a `virtual_items` container share or sit
+    /// beneath this scroll viewport (fail-closed against `PoseOnly`).
+    Invalid,
+}
+
+impl CommitState {
+    /// Returns the commit-registered virtual-list owner entry for scroll viewport `scroll_id`.
+    #[inline]
+    pub(in crate::runtime) fn virtual_scroll_owner(
+        &self,
+        scroll_id: NodeId,
+    ) -> Option<&VirtualScrollOwner> {
+        self.apply_scratch.virtual_scroll_owners.get(&scroll_id)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn summary_ready_for_apply(
+        &self,
+        nodes_gen: u64,
+        present_len: usize,
+        total_len: usize,
+        nodes_ptr: usize,
+    ) -> bool {
+        self.apply_scratch.prev_summary.is_ready_for_apply(nodes_gen, present_len, total_len, nodes_ptr)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn advance_summary_gen(&mut self, nodes_gen: u64, ready_for_apply: bool) {
+        self.apply_scratch.prev_summary.advance_gen(nodes_gen, ready_for_apply);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn prev_summary_inputs(&self) -> &[usize] {
+        &self.apply_scratch.prev_summary.flags.inputs
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn prev_summary_return_to(&self) -> &[usize] {
+        &self.apply_scratch.prev_summary.flags.return_to
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn has_revealed(&self) -> bool {
+        self.apply_scratch.has_revealed
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn set_has_revealed(&mut self, revealed: bool) {
+        self.apply_scratch.has_revealed = revealed;
+    }
 }
 
 impl ApplyScratch {
     pub(in crate::runtime) fn rest(&mut self) {
-        fn shrink<T>(v: &mut Vec<T>) {
-            v.clear();
-            if v.capacity() > 64 { v.shrink_to(64); }
-        }
-        shrink(&mut self.culled);
-        shrink(&mut self.concealed);
-        shrink(&mut self.rows);
-        shrink(&mut self.new_ids);
+        use crate::runtime::rest::{shrink_clear, shrink_set};
+        shrink_clear(&mut self.culled, 64);
+        shrink_clear(&mut self.concealed, 64);
+        shrink_clear(&mut self.rows, 64);
+        shrink_clear(&mut self.new_ids, 64);
         self.new_set.clear();
-        if self.new_set.capacity() > 64 { self.new_set.shrink_to(64); }
-        shrink(&mut self.order);
-        shrink(&mut self.time_scales);
-        shrink(&mut self.arrivals);
-        shrink(&mut self.mounted);
-        shrink(&mut self.slid);
-        shrink(&mut self.top_moved);
-        shrink(&mut self.held);
-        shrink(&mut self.old_ids);
-        shrink(&mut self.moved_spans);
-        shrink(&mut self.remap);
+        shrink_set(&mut self.new_set, 64);
+        shrink_clear(&mut self.order, 64);
+        self.order_seen.clear();
+        shrink_set(&mut self.order_seen, 64);
+        self.live_by_id.clear();
+        crate::runtime::rest::shrink_map(&mut self.live_by_id, 64);
+        self.exit_parents.clear();
+        shrink_set(&mut self.exit_parents, 64);
+        shrink_clear(&mut self.opened, 64);
+        shrink_clear(&mut self.shut, 64);
+        shrink_clear(&mut self.reopened, 64);
+        shrink_clear(&mut self.held_folds, 64);
+        shrink_clear(&mut self.time_scales, 64);
+        shrink_clear(&mut self.arrivals, 64);
+        shrink_clear(&mut self.mounted, 64);
+        shrink_clear(&mut self.slid, 64);
+        shrink_clear(&mut self.top_moved, 64);
+        shrink_clear(&mut self.rides_y, 64);
+        shrink_clear(&mut self.parent_dh, 64);
+        shrink_clear(&mut self.held, 64);
+        shrink_clear(&mut self.old_unkeyed, 64);
+        shrink_clear(&mut self.new_unkeyed, 64);
+        shrink_clear(&mut self.unkeyed_touched, 64);
+        shrink_clear(&mut self.unkeyed_snap, 64);
+        shrink_clear(&mut self.old_ids, 64);
+        shrink_clear(&mut self.moved_spans, 64);
+        shrink_clear(&mut self.remap, 64);
+        shrink_clear(&mut self.released_layouts, 64);
+        self.old_finder.rest();
+        shrink_clear(&mut self.pruned, 16);
+        self.unseen.rest();
+        self.prev_summary.rest();
+        self.next_summary.rest_clear();
+        shrink_set(&mut self.entering_ids, 16);
+        crate::runtime::rest::shrink_map(&mut self.virtual_scroll_owners, 16);
+    }
+
+    pub(in crate::runtime) fn estimated_bytes(&self) -> usize {
+        self.culled.capacity() * size_of::<bool>()
+            + self.concealed.capacity() * size_of::<bool>()
+            + self.rows.capacity() * size_of::<usize>()
+            + self.new_ids.capacity() * size_of::<NodeId>()
+            + self.new_set.capacity() * size_of::<NodeId>()
+            + self.order.capacity() * size_of::<NodeId>()
+            + self.order_seen.capacity() * size_of::<NodeId>()
+            + self.live_by_id.capacity() * (size_of::<(NodeId, row_reorder::LiveRow)>() + 1)
+            + self.exit_parents.capacity() * (size_of::<NodeId>() + 1)
+            + self.opened.capacity() * size_of::<NodeId>()
+            + self.shut.capacity() * size_of::<NodeId>()
+            + self.reopened.capacity() * size_of::<(usize, bool, bool)>()
+            + self.held_folds.capacity() * size_of::<(NodeId, f32)>()
+            + self.time_scales.capacity() * size_of::<f32>()
+            + self.arrivals.capacity() * size_of::<(Rc<str>, usize, bool)>()
+            + self.mounted.capacity() * size_of::<bool>()
+            + self.slid.capacity() * size_of::<bool>()
+            + self.top_moved.capacity() * size_of::<f32>()
+            + self.rides_y.capacity() * size_of::<bool>()
+            + self.parent_dh.capacity() * size_of::<f32>()
+            + self.held.capacity() * size_of::<bool>()
+            + self.old_unkeyed.capacity() * size_of::<u32>()
+            + self.new_unkeyed.capacity() * size_of::<u32>()
+            + self.unkeyed_touched.capacity() * size_of::<usize>()
+            + self.unkeyed_snap.capacity() * size_of::<bool>()
+            + self.old_ids.capacity() * size_of::<NodeId>()
+            + self.moved_spans.capacity() * size_of::<(usize, usize)>()
+            + self.remap.capacity() * size_of::<Option<usize>>()
+            + self.released_layouts.capacity() * size_of::<Option<(NodeId, ReleasedLayoutId)>>()
+            + self.pruned.capacity() * size_of::<Node>()
+            + self.entering_ids.capacity() * size_of::<NodeId>()
+            + self.virtual_scroll_owners.capacity()
+                * (size_of::<(NodeId, VirtualScrollOwner)>() + 1)
+            + self.prev_summary.estimated_bytes()
+            + self.next_summary.estimated_bytes()
+    }
+}
+
+impl RuntimeCore {
+    /// Rebuilds the commit-time `scroll_path -> VirtualScrollOwner` registry for all live
+    /// `virtual_rows` / `virtualize` lists and `virtual_items` containers in `0..present_len`.
+    pub(in crate::runtime) fn sync_virtual_scroll_owners(&mut self, present_len: usize) {
+        self.commit.apply_scratch.virtual_scroll_owners.clear();
+        if self.commit.virtuals.is_empty() && self.commit.virtual_items.is_empty() {
+            return;
+        }
+        let nodes = &self.tree.nodes[..present_len.min(self.tree.nodes.len())];
+        let owners = &mut self.commit.apply_scratch.virtual_scroll_owners;
+        for (list_path, v) in &self.commit.virtuals {
+            let Some(&list_id) = self.tree.path_ids.get(list_path.as_str()) else {
+                continue;
+            };
+            let Some(&li) = self.tree.node_index.get(&list_id) else {
+                continue;
+            };
+            let Some(ln) = nodes.get(li) else {
+                continue;
+            };
+            if ln.id != list_id || ln.hidden() || !ln.virtual_list() {
+                continue;
+            }
+            let resolved_scroll = self.tree.path_ids.get(v.scroll_path.as_str()).copied();
+            let mut saw_resolved_ancestor = false;
+            let mut cur = Some(li);
+            while let Some(idx) = cur {
+                if nodes[idx].scroll.is_some() {
+                    let sid = nodes[idx].id;
+                    if Some(sid) == resolved_scroll && idx != li && !v.nested {
+                        saw_resolved_ancestor = true;
+                        match owners.entry(sid) {
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                let rc = ln
+                                    .path
+                                    .as_rc()
+                                    .cloned()
+                                    .unwrap_or_else(|| Rc::from(list_path.as_str()));
+                                e.insert(VirtualScrollOwner::Single {
+                                    list_id,
+                                    list_path: rc,
+                                });
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut e) => {
+                                *e.get_mut() = VirtualScrollOwner::Invalid;
+                            }
+                        }
+                    } else {
+                        owners.insert(sid, VirtualScrollOwner::Invalid);
+                    }
+                }
+                cur = nodes[idx].parent();
+            }
+            if let Some(sid) = resolved_scroll
+                && !saw_resolved_ancestor
+            {
+                owners.insert(sid, VirtualScrollOwner::Invalid);
+            }
+        }
+        for item_path in self.commit.virtual_items.keys() {
+            let Some(&ii) = self
+                .tree
+                .path_ids
+                .get(item_path.as_str())
+                .and_then(|id| self.tree.node_index.get(id))
+            else {
+                continue;
+            };
+            if ii >= nodes.len() || nodes[ii].hidden() {
+                continue;
+            }
+            let mut cur = Some(ii);
+            while let Some(idx) = cur {
+                if nodes[idx].scroll.is_some() {
+                    owners.insert(nodes[idx].id, VirtualScrollOwner::Invalid);
+                }
+                cur = nodes[idx].parent();
+            }
+        }
     }
 }
 
@@ -88,10 +350,11 @@ pub(in crate::runtime) fn clear_old_nodes(
                 let stub = &*ptr.add(k);
                 debug_assert!(
                     stub.is_moved_stub()
-                        && stub.path.capacity() == 0
+                        && stub.path.is_empty()
+                        && stub.path.as_rc().is_none()
                         && stub.key.is_none()
-                        && stub.text.is_none()
-                        && stub.text_layout.is_none()
+                        && stub.text().is_none()
+                        && stub.text_layout().is_none()
                         && stub.input.is_none()
                         && stub.focus.is_empty()
                         && stub.handlers.is_empty()

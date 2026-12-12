@@ -285,6 +285,30 @@ impl Surface {
             .expect("Surface should have a native Vulkan swapchain")
             .set_next_present_time(present_timing);
     }
+
+    /// Rune: the only rectangles the next present changed, in the swap chain's pixels
+    /// (`[left, top, right, bottom]` each). Empty means the whole surface. Ignored when the
+    /// surface is unconfigured, not a native Vulkan swap chain, or the device did not enable
+    /// `VK_KHR_incremental_present`. Cleared by present, acquire or discard.
+    pub fn set_present_rects(&self, rects: &[[i32; 4]]) {
+        let mut swapchain = self.swapchain.write();
+        if let Some(sc) = swapchain
+            .as_mut()
+            .and_then(|sc| sc.as_any_mut().downcast_mut::<swapchain::NativeSwapchain>())
+        {
+            sc.set_present_rects(rects);
+        }
+    }
+
+    /// Rune: whether this surface's active swap chain can forward partial present rectangles via
+    /// `VK_KHR_incremental_present`.
+    pub fn presents_rects(&self) -> bool {
+        let swapchain = self.swapchain.read();
+        swapchain
+            .as_ref()
+            .and_then(|sc| sc.as_any().downcast_ref::<swapchain::NativeSwapchain>())
+            .is_some_and(swapchain::NativeSwapchain::presents_rects)
+    }
 }
 
 #[derive(Debug)]
@@ -333,6 +357,9 @@ struct DeviceExtensionFunctions {
     debug_utils: Option<ext::debug_utils::Device>,
     draw_indirect_count: Option<khr::draw_indirect_count::Device>,
     timeline_semaphore: Option<ExtensionFn<khr::timeline_semaphore::Device>>,
+    /// Rune: `vkTrimCommandPool` from `VK_KHR_maintenance1` or core Vulkan 1.1
+    /// (gfx-rs/wgpu#10880).
+    maintenance1: Option<ExtensionFn<khr::maintenance1::Device>>,
     ray_tracing: Option<RayTracingDeviceExtensionFunctions>,
     ray_tracing_pipelines: Option<khr::ray_tracing_pipeline::Device>,
     mesh_shading: Option<ext::mesh_shader::Device>,
@@ -438,6 +465,10 @@ struct PrivateCapabilities {
     /// The data size parameter is just this * the group count, so we store this to not
     /// require an unnecessary parameter.
     ray_tracing_pipeline_group_data_size: u32,
+
+    /// Rune: true if `VkMemoryDedicatedAllocateInfo` may be chained onto `VkMemoryAllocateInfo`
+    /// (core Vulkan 1.1+ on both instance and device, or `VK_KHR_dedicated_allocation` enabled).
+    dedicated_allocation: bool,
 }
 
 bitflags::bitflags!(
@@ -535,6 +566,10 @@ struct DeviceShared {
     surface_views: Mutex<framebuffer_cache::SurfaceViews>,
     sampler_cache: Mutex<sampler::SamplerCache>,
     memory_allocations_counter: InternalCounter,
+    /// Rune: live host-visible buffers holding a dedicated allocation slot, capped at
+    /// `dedicated_host_buffer_cap` to stay well below `maxMemoryAllocationCount`.
+    dedicated_host_buffers: core::sync::atomic::AtomicU32,
+    dedicated_host_buffer_cap: u32,
 
     /// Because we have cached framebuffers which are not deleted from until
     /// the device is destroyed, if the implementation of vulkan re-uses handles
@@ -729,7 +764,11 @@ impl Drop for Queue {
 }
 #[derive(Debug)]
 enum BufferMemoryBacking {
-    Managed(gpu_allocator::vulkan::Allocation),
+    Managed {
+        allocation: gpu_allocator::vulkan::Allocation,
+        /// Rune: true when this buffer reserved a slot in `DeviceShared::dedicated_host_buffers`.
+        dedicated_host: bool,
+    },
     VulkanMemory {
         memory: vk::DeviceMemory,
         offset: u64,
@@ -739,19 +778,19 @@ enum BufferMemoryBacking {
 impl BufferMemoryBacking {
     fn memory(&self) -> vk::DeviceMemory {
         match self {
-            Self::Managed(m) => unsafe { m.memory() },
+            Self::Managed { allocation, .. } => unsafe { allocation.memory() },
             Self::VulkanMemory { memory, .. } => *memory,
         }
     }
     fn offset(&self) -> u64 {
         match self {
-            Self::Managed(m) => m.offset(),
+            Self::Managed { allocation, .. } => allocation.offset(),
             Self::VulkanMemory { offset, .. } => *offset,
         }
     }
     fn size(&self) -> u64 {
         match self {
-            Self::Managed(m) => m.size(),
+            Self::Managed { allocation, .. } => allocation.size(),
             Self::VulkanMemory { size, .. } => *size,
         }
     }
@@ -866,6 +905,9 @@ pub struct Texture {
     identity: ResourceIdentity<vk::Image>,
     /// A swapchain image: its views are shared and kept by the device (`framebuffer_cache`).
     surface_image: bool,
+    /// Rune: component swizzle applied when creating `VkImageView`s for this texture
+    /// (default `IDENTITY`; used to force alpha = `ONE` for direct-sampled Android `RGBX8` AHBs).
+    view_components: vk::ComponentMapping,
 
     // The `drop_guard` field must be the last field of this struct so it is dropped last.
     // Do not add new fields after it.
@@ -1120,6 +1162,13 @@ pub struct CommandEncoder {
     /// These could be in any Vulkan state except "pending".
     discarded: Vec<vk::CommandBuffer>,
 
+    /// Rune: spike-cooldown state machine that recreates bloated `TRANSIENT` command pools
+    /// even when buffer count remains steady (e.g. a single-buffer command spike).
+    pool_trim: command::PoolTrimState,
+
+    /// Rune: recorded command count accumulated between `reset_all` calls.
+    current_submission_commands: u32,
+
     /// If this is true, the active renderpass enabled a debug span,
     /// and needs to be disabled on renderpass close.
     rpass_debug_marker_active: bool,
@@ -1193,7 +1242,7 @@ impl crate::DynCommandBuffer for CommandBuffer {}
 pub enum ShaderModule {
     Raw(vk::ShaderModule),
     Intermediate {
-        naga_shader: crate::NagaShader,
+        naga_shader: Arc<RwLock<Option<crate::NagaShader>>>,
         runtime_checks: wgt::ShaderRuntimeChecks,
     },
 }

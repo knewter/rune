@@ -1,4 +1,4 @@
-//! Runtime-level settings and hooks shared across every `App` and `ConfiguredOverlay`
+//! Runtime-level settings and hooks shared across every `App` and `OverlaySpec`
 //! bootstrap site (native window, overlay, web, headless, virtual desktop, playground tests,
 //! hot reload and HTML export).
 
@@ -34,31 +34,62 @@ pub(crate) fn normalize_wheel_line(points: f32) -> Option<f32> {
     (points.is_finite() && points > 0.0).then_some(points)
 }
 
-/// Settings and callbacks copied from an `App` or `ConfiguredOverlay` into its `Runtime`.
+/// Settings and callbacks copied from an `App` or `OverlaySpec` into its `Runtime`.
 ///
 /// Exhaustively destructured in [`Runtime::configure`] so adding a field updates every host
 /// together instead of drifting across bootstrap sites.
+pub(crate) type OnFileDrag<S> = std::rc::Rc<dyn Fn(&mut S, bool, &mut Tx)>;
+pub(crate) type OnFrameLanded<S> = std::rc::Rc<dyn Fn(&mut S, crate::FrameLanded, &mut Tx)>;
+
 pub(crate) struct RuntimeConfig<S: 'static> {
+    pub(crate) map_pointer: Option<crate::runtime::PointerMap<S>>,
     pub(crate) on_focus: Option<fn(&mut S, bool, &mut Tx)>,
+    pub(crate) on_focus_exit: Option<fn(&mut S, crate::FocusExit, &mut Tx)>,
+    pub(crate) on_key_capture: Option<fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool>,
+    pub(crate) on_key_up_capture: Option<fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_mods: Option<fn(&mut S, crate::Mods, &mut Tx)>,
     pub(crate) on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
+    pub(crate) on_url_change: Option<fn(&mut S, &str, &mut Tx)>,
+    pub(crate) on_network_change: Option<fn(&mut S, crate::NetworkStatus, &mut Tx)>,
+    pub(crate) on_clock_change: Option<crate::clock::OnClockChange<S>>,
+    pub(crate) on_file_drag: Option<OnFileDrag<S>>,
+    pub(crate) on_frame_landed: Option<OnFrameLanded<S>>,
     pub(crate) on_ime: Option<fn(&mut S, &crate::Ime, &mut Tx) -> bool>,
+    pub(crate) on_magic_tap: Option<fn(&mut S, &mut Tx) -> bool>,
+    pub(crate) on_back_gesture: Option<fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool>,
     pub(crate) on_field_menu: Option<fn(&mut S, crate::FieldMenuRequest, &mut Tx)>,
     pub(crate) on_popup_menu: Option<fn(&mut S, crate::PopupMenuRequest, &mut Tx)>,
+    pub(crate) turn_scope: Option<crate::app::TurnScope<S>>,
+    pub(crate) in_window_popup_menus: bool,
     pub(crate) modifier_keys: bool,
     pub(crate) media_keys: bool,
+    pub(crate) keymap: Option<crate::Keymap>,
     pub(crate) tab_visits_controls: bool,
     pub(crate) srgb_blend: bool,
     pub(crate) font_smoothing: crate::FontSmoothing,
     pub(crate) respect_user_font_smoothing: bool,
     pub(crate) emoji_family: Option<String>,
+    pub(crate) script_fallbacks: crate::text::ScriptFallbackMap,
+    pub(crate) family_features: crate::text::FamilyFeatureMap,
+    pub(crate) lazy_pua_fonts: Vec<&'static [&'static [u8]]>,
     pub(crate) max_native_materials: usize,
     pub(crate) reveal_fps: f32,
     pub(crate) wheel_glide: bool,
+    pub(crate) wheel_curve: crate::WheelCurve,
     pub(crate) wheel_line: Option<f32>,
     /// `App::phone_touch`: `None` leaves the host's own choice.
     pub(crate) phone_touch: Option<bool>,
+    pub(crate) trackpad_momentum: Option<bool>,
+    pub(crate) test_id_attribute: Option<String>,
     pub(crate) dev_stats: Option<fn() -> String>,
+    pub(crate) scene_setup: Option<crate::SceneSetup>,
+    pub(crate) recover_panics: bool,
+    pub(crate) capture_panic_location: bool,
+    pub(crate) strict_keys: Option<bool>,
+    #[allow(clippy::type_complexity)]
+    pub(crate) panic_fallback: Option<std::rc::Rc<dyn Fn(&S, &crate::PanicReport, &mut crate::Cx<S>) -> crate::El>>,
+    #[allow(clippy::type_complexity)]
+    pub(crate) on_panic: Option<std::rc::Rc<dyn Fn(&mut S, &crate::PanicReport, &mut Tx)>>,
 }
 
 impl<S: 'static> RuntimeConfig<S> {
@@ -67,36 +98,58 @@ impl<S: 'static> RuntimeConfig<S> {
     /// (uncapped display rate).
     #[inline]
     pub(crate) fn normalize_reveal_fps(fps: f32) -> f32 {
-        if fps.is_finite() && fps > 0.0 {
-            fps.max(1.0)
-        } else {
-            0.0
-        }
+        normalize_fps_cap(fps)
     }
 }
 
 impl<S: 'static> Clone for RuntimeConfig<S> {
     fn clone(&self) -> Self {
         Self {
+            map_pointer: self.map_pointer.clone(),
             on_focus: self.on_focus,
+            on_focus_exit: self.on_focus_exit,
+            on_key_capture: self.on_key_capture,
+            on_key_up_capture: self.on_key_up_capture,
             on_mods: self.on_mods,
             on_visibility: self.on_visibility,
+            on_url_change: self.on_url_change,
+            on_network_change: self.on_network_change,
+            on_clock_change: self.on_clock_change,
+            on_file_drag: self.on_file_drag.clone(),
+            on_frame_landed: self.on_frame_landed.clone(),
             on_ime: self.on_ime,
+            on_magic_tap: self.on_magic_tap,
+            on_back_gesture: self.on_back_gesture,
             on_field_menu: self.on_field_menu,
             on_popup_menu: self.on_popup_menu,
+            turn_scope: self.turn_scope,
+            in_window_popup_menus: self.in_window_popup_menus,
             modifier_keys: self.modifier_keys,
             media_keys: self.media_keys,
+            keymap: self.keymap.clone(),
             tab_visits_controls: self.tab_visits_controls,
             srgb_blend: self.srgb_blend,
             font_smoothing: self.font_smoothing,
             respect_user_font_smoothing: self.respect_user_font_smoothing,
             emoji_family: self.emoji_family.clone(),
+            script_fallbacks: self.script_fallbacks.clone(),
+            family_features: self.family_features.clone(),
+            lazy_pua_fonts: self.lazy_pua_fonts.clone(),
             max_native_materials: self.max_native_materials,
             reveal_fps: self.reveal_fps,
             wheel_glide: self.wheel_glide,
+            wheel_curve: self.wheel_curve,
             wheel_line: self.wheel_line,
             phone_touch: self.phone_touch,
+            trackpad_momentum: self.trackpad_momentum,
+            test_id_attribute: self.test_id_attribute.clone(),
             dev_stats: self.dev_stats,
+            scene_setup: self.scene_setup.clone(),
+            recover_panics: self.recover_panics,
+            capture_panic_location: self.capture_panic_location,
+            strict_keys: self.strict_keys,
+            panic_fallback: self.panic_fallback.clone(),
+            on_panic: self.on_panic.clone(),
         }
     }
 }
@@ -104,137 +157,199 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
 impl<S: 'static> Default for RuntimeConfig<S> {
     fn default() -> Self {
         Self {
+            map_pointer: None,
             on_focus: None,
+            on_focus_exit: None,
+            on_key_capture: None,
+            on_key_up_capture: None,
             on_mods: None,
             on_visibility: None,
+            on_url_change: None,
+            on_network_change: None,
+            on_clock_change: None,
+            on_file_drag: None,
+            on_frame_landed: None,
             on_ime: None,
+            on_magic_tap: None,
+            on_back_gesture: None,
             on_field_menu: None,
             on_popup_menu: None,
+            turn_scope: None,
+            in_window_popup_menus: false,
             modifier_keys: false,
             media_keys: false,
+            keymap: None,
             tab_visits_controls: false,
             srgb_blend: true,
             font_smoothing: crate::FontSmoothing::default(),
             respect_user_font_smoothing: true,
             emoji_family: None,
+            script_fallbacks: crate::text::ScriptFallbackMap::new(),
+            family_features: crate::text::FamilyFeatureMap::new(),
+            lazy_pua_fonts: Vec::new(),
             max_native_materials: crate::MAX_NATIVE_MATERIALS,
             reveal_fps: 0.0,
             wheel_glide: true,
+            wheel_curve: crate::WheelCurve::Chromium,
             wheel_line: None,
             phone_touch: None,
+            trackpad_momentum: None,
+            test_id_attribute: None,
             dev_stats: None,
+            scene_setup: None,
+            recover_panics: false,
+            capture_panic_location: false,
+            strict_keys: None,
+            panic_fallback: None,
+            on_panic: None,
         }
     }
 }
 
 pub(crate) struct CoreConfig {
+    pub(crate) in_window_popup_menus: bool,
     pub(crate) modifier_keys: bool,
     pub(crate) media_keys: bool,
+    pub(crate) keymap: Option<crate::Keymap>,
     pub(crate) tab_visits_controls: bool,
     pub(crate) srgb_blend: bool,
     pub(crate) font_smoothing: crate::FontSmoothing,
     pub(crate) respect_user_font_smoothing: bool,
     pub(crate) emoji_family: Option<String>,
+    pub(crate) script_fallbacks: crate::text::ScriptFallbackMap,
+    pub(crate) family_features: crate::text::FamilyFeatureMap,
+    pub(crate) lazy_pua_fonts: Vec<&'static [&'static [u8]]>,
     pub(crate) max_native_materials: usize,
     pub(crate) wheel_glide: bool,
+    pub(crate) wheel_curve: crate::WheelCurve,
     pub(crate) wheel_line: Option<f32>,
     pub(crate) phone_touch: Option<bool>,
+    pub(crate) trackpad_momentum: Option<bool>,
+    pub(crate) test_id_attribute: Option<String>,
     pub(crate) dev_stats: Option<fn() -> String>,
+    pub(crate) scene_setup: Option<crate::SceneSetup>,
+    pub(crate) recover_panics: bool,
+    pub(crate) capture_panic_location: bool,
+    pub(crate) strict_keys: Option<bool>,
 }
 
-impl crate::runtime::RuntimeCore {
-    pub(crate) fn configure_core(&mut self, core: CoreConfig) {
-        let CoreConfig {
-            modifier_keys,
-            media_keys,
-            tab_visits_controls,
-            srgb_blend,
-            font_smoothing,
-            respect_user_font_smoothing,
-            emoji_family,
-            max_native_materials,
-            wheel_glide,
-            wheel_line,
-            phone_touch,
-            dev_stats,
-        } = core;
-        self.set_modifier_keys(modifier_keys);
-        self.set_media_keys(media_keys);
-        self.set_tab_visits_controls(tab_visits_controls);
-        self.set_srgb_blend(srgb_blend);
-        self.set_respect_user_font_smoothing(respect_user_font_smoothing);
-        self.set_font_smoothing(font_smoothing);
-        if let Some(emoji) = emoji_family {
-            self.set_emoji_family(Some(&emoji));
-        }
-        self.set_max_native_materials(max_native_materials);
-        self.set_wheel_glide(wheel_glide);
-        self.set_wheel_line(wheel_line);
-        if let Some(on) = phone_touch {
-            self.set_phone_touch(on);
-        }
-        self.host.set_app_stats(dev_stats);
-    }
-}
 
 impl<S: 'static> Runtime<S> {
-    /// Applies every runtime-level setting and callback collected by `App` or `ConfiguredOverlay`.
+    /// Applies every runtime-level setting and callback collected by `App` or `OverlaySpec`.
     pub(crate) fn configure(&mut self, config: RuntimeConfig<S>) {
         let RuntimeConfig {
+            map_pointer,
             on_focus,
+            on_focus_exit,
+            on_key_capture,
+            on_key_up_capture,
             on_mods,
             on_visibility,
+            on_url_change,
+            on_network_change,
+            on_clock_change,
+            on_file_drag,
+            on_frame_landed,
             on_ime,
+            on_magic_tap,
+            on_back_gesture,
             on_field_menu,
             on_popup_menu,
+            turn_scope,
+            in_window_popup_menus,
             modifier_keys,
             media_keys,
+            keymap,
             tab_visits_controls,
             srgb_blend,
             font_smoothing,
             respect_user_font_smoothing,
             emoji_family,
+            script_fallbacks,
+            family_features,
+            lazy_pua_fonts,
             max_native_materials,
             reveal_fps,
             wheel_glide,
+            wheel_curve,
             wheel_line,
             phone_touch,
+            trackpad_momentum,
+            test_id_attribute,
             dev_stats,
+            scene_setup,
+            recover_panics,
+            capture_panic_location,
+            strict_keys,
+            panic_fallback,
+            on_panic,
         } = config;
         self.core_mut().set_reveal_fps(reveal_fps);
+        self.hooks.map_pointer = map_pointer;
         self.hooks.on_focus = on_focus;
+        self.hooks.on_focus_exit = on_focus_exit;
+        self.hooks.on_key_capture = on_key_capture;
+        self.core_mut().set_has_on_key_up_capture(on_key_up_capture.is_some());
+        self.hooks.on_key_up_capture = on_key_up_capture;
         self.hooks.on_mods = on_mods;
+        self.core_mut().set_has_on_file_drag(on_file_drag.is_some());
+        self.core_mut().host.has_on_frame_landed = on_frame_landed.is_some();
         self.hooks.on_visibility = on_visibility;
+        self.hooks.on_url_change = on_url_change;
+        self.core_mut().host.has_on_network_change = on_network_change.is_some();
+        self.hooks.on_network_change = on_network_change;
+        self.hooks.on_clock_change = on_clock_change;
+        self.hooks.on_file_drag = on_file_drag;
+        self.hooks.on_frame_landed = on_frame_landed;
         self.hooks.on_ime = on_ime;
+        self.hooks.on_magic_tap = on_magic_tap;
+        self.hooks.on_back_gesture = on_back_gesture;
         self.hooks.on_field_menu = on_field_menu;
         self.hooks.on_popup_menu = on_popup_menu;
+        self.hooks.turn_scope = turn_scope;
+        self.hooks.panic_fallback = panic_fallback;
+        self.hooks.on_panic = on_panic;
         self.core_mut().configure_core(CoreConfig {
+            in_window_popup_menus,
             modifier_keys,
             media_keys,
+            keymap,
             tab_visits_controls,
             srgb_blend,
             font_smoothing,
             respect_user_font_smoothing,
             emoji_family,
+            script_fallbacks,
+            family_features,
+            lazy_pua_fonts,
             max_native_materials,
             wheel_glide,
+            wheel_curve,
             wheel_line,
             phone_touch,
+            trackpad_momentum,
+            test_id_attribute,
             dev_stats,
+            scene_setup,
+            recover_panics,
+            capture_panic_location,
+            strict_keys,
         });
     }
 }
 
 impl<S: 'static> crate::App<S> {
-    /// Fallback handler for pop-up and context menus on platforms where
-    /// [`crate::popup_menu_supported`] is `false` and not on the web (such as Linux).
+    /// In-window handler for pop-up and context menus on platforms where
+    /// [`crate::popup_menu_supported`] is `false` (such as Linux), or on macOS and Windows when
+    /// opted in via [`Self::in_window_popup_menus`].
     ///
-    /// When set and `!popup_menu_supported() && !cfg!(target_arch = "wasm32")`, Rune hands
-    /// every validated pop-up menu request (app [`Tx::popup_menu`], selectable-text Copy menus,
-    /// default link/image menus, and text-field menus when [`Self::on_field_menu`] is unset) as
-    /// a [`crate::PopupMenuRequest`] to `f` instead of answering `None` immediately. Render it
-    /// in-window (for example with `rune_kit::Menu::from_popup_menu`) and answer with
-    /// [`Tx::resolve_popup_menu`]. On macOS, Windows, and web, this hook is never called.
+    /// When active (not on `wasm32`), Rune hands every validated pop-up menu request (app
+    /// [`Tx::popup_menu`], selectable-text Copy menus, default link/image menus, and text-field
+    /// menus when [`Self::on_field_menu`] is unset) as a [`crate::PopupMenuRequest`] to `f` so
+    /// the app can render it in-window (for example with `rune_kit::Menu::from_popup_menu`) and
+    /// answer with [`Tx::resolve_popup_menu`]. By default (`in_window_popup_menus(false)`),
+    /// macOS and Windows keep opening native menus; on `wasm32`, `bridge.js` continues to render
+    /// DOM menus.
     ///
     /// ```
     /// use rune::{App, AppSpec, PopupMenuRequest, Tx, el};
@@ -250,8 +365,43 @@ impl<S: 'static> crate::App<S> {
         self
     }
 
-    /// Controls whether Rune calls glibc's `malloc_trim(0)` once off the UI thread after a
-    /// window or overlay finishes resting on Linux (`target_env = "gnu"`).
+    /// Opts into routing pop-up and context menus through [`Self::on_popup_menu`] and
+    /// [`Self::on_field_menu`] on macOS and Windows too instead of opening native `NSMenu` /
+    /// Win32 `TrackPopupMenuEx` menus (default `false`).
+    ///
+    /// When `true`, text-field menus (including `El::field_menu` additions and spelling items),
+    /// selectable-text Copy menus, default link/image menus, and [`Tx::popup_menu`] all flow to
+    /// [`Self::on_popup_menu`] (with [`Self::on_field_menu`] keeping precedence for text fields
+    /// when also registered). If neither hook is registered, native menus still open as before.
+    /// Overlays added with [`Self::overlay`] (before or after this call) inherit this setting
+    /// unless overridden with
+    /// [`OverlaySpec::in_window_popup_menus`](crate::OverlaySpec::in_window_popup_menus).
+    ///
+    /// Web (`wasm32`) keeps rendering `bridge.js` DOM menus, Android keeps yielding text menus
+    /// to its native `ActionMode` toolbar, and [`crate::popup_menu_supported`] is unchanged.
+    ///
+    /// ```
+    /// use rune::{App, AppSpec, PopupMenuRequest, Tx, el};
+    ///
+    /// struct S { menu: Option<PopupMenuRequest> }
+    /// let _app = App::new(AppSpec::new("demo", (480.0, 320.0), || S { menu: None }, |_, _| el()))
+    ///     .in_window_popup_menus(true)
+    ///     .on_popup_menu(|s: &mut S, req: PopupMenuRequest, _tx: &mut Tx| {
+    ///         s.menu = Some(req);
+    ///     });
+    /// ```
+    pub fn in_window_popup_menus(mut self, enabled: bool) -> Self {
+        self.runtime.in_window_popup_menus = enabled;
+        #[cfg(not(target_arch = "wasm32"))]
+        for overlay in &mut self.overlays {
+            overlay.inherit_in_window_popup_menus(enabled);
+        }
+        self
+    }
+
+    /// Controls whether Rune calls glibc's `malloc_trim(0)` off the UI thread on Linux
+    /// (`target_env = "gnu"`) — both once after initial startup GPU pipeline compilation and once
+    /// after a window or overlay finishes resting.
     ///
     /// Enabled by default (`true`). At rest, Rune releases unused text layouts, glyph runs,
     /// images, dormant scene slots, and GPU caches; on Linux with glibc, fragmented free arena
@@ -284,9 +434,9 @@ impl<S: 'static> crate::App<S> {
         self
     }
 
-    /// Opts in to trimming glibc's C-library arenas at rest on Linux (`target_env = "gnu"`)
-    /// even when the binary uses a custom Rust `#[global_allocator]` (such as mimalloc or
-    /// jemalloc).
+    /// Opts in to trimming glibc's C-library arenas on Linux (`target_env = "gnu"`) — both
+    /// after initial startup GPU pipeline compilation and at rest — even when the binary uses a
+    /// custom Rust `#[global_allocator]` (such as mimalloc or jemalloc).
     ///
     /// By default (`false`), Rune's rest trim skips when its allocator probe detects a custom
     /// global allocator. Apps that link heavy glibc-allocating C libraries (Mesa/Vulkan,
@@ -336,7 +486,7 @@ impl<S: 'static> crate::App<S> {
     /// for this app's window and overlays (default `true`; reduced motion still jumps).
     ///
     /// Overlays added with [`Self::overlay`] (before or after this call) inherit this setting
-    /// unless overridden with [`ConfiguredOverlay::wheel_glide`](crate::ConfiguredOverlay::wheel_glide).
+    /// unless overridden with [`OverlaySpec::wheel_glide`](crate::OverlaySpec::wheel_glide).
     /// Touchpad scrolling is unaffected.
     ///
     /// ```no_run
@@ -355,6 +505,60 @@ impl<S: 'static> crate::App<S> {
         self
     }
 
+    /// Controls whether phased trackpad scroll gestures synthesize elastic edge rubber-band and
+    /// release momentum coasting for this app's windows (including shared secondary windows) and
+    /// overlays.
+    ///
+    /// When unset, Rune enables synthesized trackpad momentum on native Linux/BSD windows and
+    /// overlays (where the platform does not supply OS momentum phases) and disables it on macOS,
+    /// Windows, iOS, Android, web, and headless runtimes. Pass `false` to opt out on Linux/BSD so
+    /// trackpad gestures scroll 1:1 clamped to each viewport's ends without rubber-banding or
+    /// coasting while keeping springs and transitions enabled.
+    ///
+    /// Overlays added with [`Self::overlay`] (before or after this call) inherit this setting
+    /// unless overridden with
+    /// [`OverlaySpec::trackpad_momentum`](crate::OverlaySpec::trackpad_momentum).
+    /// [`Tx::set_trackpad_momentum`](crate::Tx::set_trackpad_momentum) switches it while running.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Chat", (720.0, 540.0), || (), |_, _| el()))
+    ///     .trackpad_momentum(false)
+    ///     .run();
+    /// ```
+    pub fn trackpad_momentum(mut self, on: bool) -> Self {
+        self.runtime.trackpad_momentum = Some(on);
+        #[cfg(not(target_arch = "wasm32"))]
+        for overlay in &mut self.overlays {
+            overlay.inherit_trackpad_momentum(on);
+        }
+        self
+    }
+
+    /// Sets the easing curve whole mouse-wheel notches use when [`Self::wheel_glide`] is enabled
+    /// for this app's window and overlays (default [`crate::WheelCurve::Chromium`]).
+    ///
+    /// Overlays added with [`Self::overlay`] (before or after this call) inherit this setting
+    /// unless overridden with [`OverlaySpec::wheel_curve`](crate::OverlaySpec::wheel_curve).
+    /// [`Tx::set_wheel_curve`](crate::Tx::set_wheel_curve) switches it while running.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, WheelCurve, el};
+    ///
+    /// App::new(AppSpec::new("List", (480.0, 320.0), || (), |_, _| el()))
+    ///     .wheel_curve(WheelCurve::FastStart)
+    ///     .run();
+    /// ```
+    pub fn wheel_curve(mut self, curve: crate::WheelCurve) -> Self {
+        self.runtime.wheel_curve = curve;
+        #[cfg(not(target_arch = "wasm32"))]
+        for overlay in &mut self.overlays {
+            overlay.inherit_wheel_curve(curve);
+        }
+        self
+    }
+
     /// Sets how many window points one mouse-wheel line/notch scrolls for this app's window and
     /// overlays, overriding the platform default (Windows `SPI_GETWHEELSCROLLLINES`, 120 pt on
     /// Linux, 40 pt on macOS and web).
@@ -362,7 +566,7 @@ impl<S: 'static> crate::App<S> {
     /// Positive finite values override the platform default; zero, negative, or non-finite values
     /// restore the platform default. Overlays added with [`Self::overlay`] (before or after this
     /// call) inherit this setting unless overridden with
-    /// [`ConfiguredOverlay::wheel_line`](crate::ConfiguredOverlay::wheel_line). Touchpad point
+    /// [`OverlaySpec::wheel_line`](crate::OverlaySpec::wheel_line). Touchpad point
     /// deltas and Ctrl+wheel pinch-zoom (`on_magnify`) are unaffected.
     ///
     /// ```no_run
@@ -383,21 +587,22 @@ impl<S: 'static> crate::App<S> {
         self
     }
 
-    /// Controls whether the swap chain synchronises presents to display scanout on macOS
-    /// (`CAMetalLayer.displaySyncEnabled`, default `true`). Ignored on Windows, Linux, iOS,
-    /// Android, and the web.
+    /// Controls whether the swap chain synchronises presents to display scanout on desktop
+    /// platforms (macOS, Windows, and Linux/BSD; default `true`). Ignored on iOS, Android, and
+    /// the web.
     ///
-    /// When `false` on macOS, the surface configures `PresentMode::AutoNoVsync`
-    /// (`displaySyncEnabled = false`) on both Rune's native Metal backend and `wgpu`'s Metal
-    /// backend while `CVDisplayLink` and its half-refresh admission guard continue to pace
-    /// submissions to the display refresh grid. This avoids Core Animation synced-drawable
-    /// backpressure that can hold continuously redrawing windows around 60–87 fps with multi-frame
-    /// lag on 120 Hz displays. Apple's `displaySyncEnabled = false` API explicitly allows tearing
-    /// (and higher `presentedTime` rates do not establish tear-free scanout), so vsync stays on
-    /// by default.
+    /// When `false` on desktop, the surface configures `PresentMode::AutoNoVsync`, which resolves
+    /// to `Immediate`, then `Mailbox`, then `Fifo` according to the surface's advertised
+    /// capabilities:
+    /// - On macOS, disables `CAMetalLayer.displaySyncEnabled` on both Rune's native Metal backend
+    ///   and `wgpu`'s Metal backend while `CVDisplayLink` and its half-refresh admission guard
+    ///   continue to pace submissions to the display refresh grid.
+    /// - On Windows and Linux, presents without waiting for vblank so games and benchmarks can
+    ///   measure frame cost or cut input latency. Idle windows still draw nothing; animating
+    ///   windows pace themselves through their redraw and wake requests.
     ///
-    /// Applied at surface creation and GPU surface reattach. Ignored on platforms where the swap
-    /// chain's vsync or compositor frame callback paces redraws.
+    /// Tearing is allowed when vsync is disabled, so vsync stays `true` by default. Applied at
+    /// surface creation, Windows CPU-to-GPU handover, and GPU surface reattach.
     ///
     /// ```no_run
     /// use rune::{App, AppSpec, el};
@@ -408,6 +613,50 @@ impl<S: 'static> crate::App<S> {
     /// ```
     pub fn vsync(mut self, enabled: bool) -> Self {
         self.vsync = enabled;
+        self
+    }
+
+    /// Opts into (`true`) or out of (`false`) panicking when duplicate sibling keys are committed
+    /// (matching [`Runtime::strict_keys`](crate::Runtime::strict_keys)).
+    ///
+    /// Off by default (duplicate siblings warn once and repair to `key#dupN`). When unset,
+    /// setting `RUNE_STRICT_KEYS=1` (or `RUNE_KEYS_STRICT=1`) enables strict mode without
+    /// rebuilding.
+    ///
+    /// ```
+    /// use rune::{App, AppSpec, Env, col, el};
+    ///
+    /// let spec = AppSpec::new("strict", (200.0, 120.0), || (), |_: &(), _| {
+    ///     col().children([el().key("a"), el().key("b")])
+    /// });
+    /// let mut rt = App::new(spec).strict_keys(true).headless_runtime((200.0, 120.0), Env::default());
+    /// rt.frame(0.0);
+    /// assert!(rt.duplicate_keys().is_empty());
+    /// ```
+    pub fn strict_keys(mut self, strict: bool) -> Self {
+        self.runtime.strict_keys = Some(strict);
+        self
+    }
+
+    /// Opts into capturing `file:line:col` source locations into [`crate::PanicReport::location`]
+    /// when panic recovery ([`Self::recover_panics`], [`Self::recover_panics_with`], or
+    /// [`Self::on_panic`]) catches a panic (default `false`).
+    ///
+    /// Off by default so Rune never touches the process-wide `std::panic::set_hook` unless you
+    /// opt in, keeping host crash reporters in full control. When enabled alongside panic
+    /// recovery, Rune lazily chains `std::panic::set_hook` once (forwarding unconditionally to
+    /// the previously installed hook) and records `PanicHookInfo::location()` only while an
+    /// active recovery scope is executing on the panicking thread.
+    ///
+    /// ```
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// let _app = App::new(AppSpec::new("Embed", (390.0, 844.0), || (), |_, _| el()))
+    ///     .recover_panics(true)
+    ///     .capture_panic_location(true);
+    /// ```
+    pub fn capture_panic_location(mut self, enabled: bool) -> Self {
+        self.runtime.capture_panic_location = enabled;
         self
     }
 }
@@ -431,12 +680,21 @@ mod tests {
             el().key("btn").size(40.0, 20.0).focusable(true)
         });
         App::new(spec)
+            .map_pointer(|_, pt| Some(pt))
             .on_focus(|s, f, _| s.focus.push(f))
+            .on_focus_exit(|_, _, _| {})
             .on_modifiers(|s, m, _| s.mods.push(m))
             .on_visibility(|s, v, _| s.visibility.push(v))
+            .on_network_change(|_, _, _| {})
+            .on_clock_change(|_, _, _| {})
+            .on_file_drag(|_, _, _| {})
+            .on_frame_landed(|_, _, _| {})
             .on_ime(|s, _: &Ime, _| { s.ime += 1; true })
+            .on_magic_tap(|_, _| true)
+            .on_back_gesture(|_, _, _| true)
             .on_field_menu(|_, _, _| {})
             .on_popup_menu(|_, _, _| {})
+            .in_window_popup_menus(true)
             .modifier_keys()
             .media_keys()
             .tab_visits_controls(true)
@@ -446,21 +704,36 @@ mod tests {
             .max_native_materials(6)
             .reveal_fps(30.0)
             .wheel_glide(false)
+            .wheel_curve(crate::WheelCurve::FastStart)
             .wheel_line(60.0)
             .phone_touch(true)
+            .trackpad_momentum(true)
+            .test_id_attribute("data-qa")
             .dev_stats(stats)
+            .strict_keys(true)
     }
 
     #[test]
     fn headless_runtime_applies_every_runtime_config_field() {
         let _guard = crate::text::with_families("Inter", "ui-monospace");
         let mut rt = configured_app().headless_runtime((200.0, 120.0), Env::default());
+        assert!(rt.has_pointer_map());
         assert!(rt.hooks.on_focus.is_some());
+        assert!(rt.hooks.on_focus_exit.is_some());
         assert!(rt.hooks.on_mods.is_some());
         assert!(rt.hooks.on_visibility.is_some());
+        assert!(rt.hooks.on_network_change.is_some());
+        assert!(rt.core().host.has_on_network_change);
+        assert!(rt.hooks.on_clock_change.is_some());
+        assert!(rt.hooks.on_file_drag.is_some());
+        assert!(rt.hooks.on_frame_landed.is_some());
+        assert!(rt.core().host.has_on_frame_landed);
         assert!(rt.hooks.on_ime.is_some());
+        assert!(rt.hooks.on_magic_tap.is_some());
+        assert!(rt.hooks.on_back_gesture.is_some());
         assert!(rt.hooks.on_field_menu.is_some());
         assert!(rt.hooks.on_popup_menu.is_some());
+        assert!(rt.in_window_popup_menus());
         assert!(rt.modifier_keys());
         assert!(rt.media_keys());
         assert!(!rt.srgb_blend());
@@ -469,9 +742,13 @@ mod tests {
         assert_eq!(rt.max_native_materials(), 6);
         assert_eq!(rt.reveal_fps(), 30.0);
         assert!(!rt.wheel_glide());
+        assert_eq!(rt.wheel_curve(), crate::WheelCurve::FastStart);
         assert_eq!(rt.wheel_line(), Some(60.0));
         assert!(rt.phone_touch(), "App::phone_touch reaches Runtime::set_phone_touch");
+        assert!(rt.trackpad_momentum());
+        assert_eq!(rt.core().test_id_attribute(), "data-qa");
         assert_eq!(rt.host.app_stats.map(|f| f()).as_deref(), Some("ok"));
+        assert!(rt.is_strict_keys());
 
         // tab_visits_controls overrides full_keyboard_access(false) so Tab reaches a focusable control.
         rt.set_full_keyboard_access(false);
@@ -505,15 +782,20 @@ mod tests {
     fn runtime_config_defaults_match_app_and_overlay() {
         let cfg = super::RuntimeConfig::<()>::default();
         assert!(cfg.srgb_blend);
-        assert!(!cfg.modifier_keys && !cfg.media_keys && !cfg.tab_visits_controls);
+        assert!(!cfg.in_window_popup_menus && !cfg.modifier_keys && !cfg.media_keys && !cfg.tab_visits_controls);
         assert_eq!(cfg.font_smoothing, FontSmoothing::default());
         assert!(cfg.respect_user_font_smoothing);
         assert_eq!(cfg.emoji_family, None);
         assert_eq!(cfg.max_native_materials, crate::MAX_NATIVE_MATERIALS);
         assert_eq!(cfg.reveal_fps, 0.0);
         assert!(cfg.wheel_glide);
+        assert_eq!(cfg.wheel_curve, crate::WheelCurve::Chromium);
         assert_eq!(cfg.wheel_line, None);
         assert_eq!(cfg.phone_touch, None, "each host keeps its own touch conventions");
-        assert!(cfg.on_focus.is_none() && cfg.on_mods.is_none() && cfg.on_visibility.is_none() && cfg.on_ime.is_none() && cfg.on_field_menu.is_none() && cfg.on_popup_menu.is_none() && cfg.dev_stats.is_none());
+        assert_eq!(cfg.trackpad_momentum, None);
+        assert_eq!(cfg.test_id_attribute, None);
+        assert!(cfg.map_pointer.is_none());
+        assert!(!cfg.recover_panics && !cfg.capture_panic_location && cfg.strict_keys.is_none() && cfg.panic_fallback.is_none() && cfg.on_panic.is_none());
+        assert!(cfg.on_focus.is_none() && cfg.on_focus_exit.is_none() && cfg.on_mods.is_none() && cfg.on_visibility.is_none() && cfg.on_url_change.is_none() && cfg.on_network_change.is_none() && cfg.on_clock_change.is_none() && cfg.on_file_drag.is_none() && cfg.on_frame_landed.is_none() && cfg.on_ime.is_none() && cfg.on_magic_tap.is_none() && cfg.on_back_gesture.is_none() && cfg.on_field_menu.is_none() && cfg.on_popup_menu.is_none() && cfg.dev_stats.is_none());
     }
 }

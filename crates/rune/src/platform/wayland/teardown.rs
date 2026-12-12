@@ -30,21 +30,39 @@ pub(crate) enum SyncOutcome {
     TimedOut,
 }
 
+/// Marks every global Wayland helper installed for `display_ptr` dead so `Drop` and surviving
+/// guards skip `libwayland-client` teardown after a fatal display error or once winit closes
+/// `wl_display`.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(crate) fn mark_display_dead(display_ptr: usize) {
+    crate::platform::layer_shell::SharedGlobals::mark_display_dead(display_ptr);
+    crate::platform::wayland::drop::mark_display_dead(display_ptr);
+    crate::platform::wayland::popup::wire::mark_display_dead(display_ptr);
+    crate::platform::wayland::serial::wire::mark_display_dead(display_ptr);
+    crate::platform::wayland::transient::mark_display_dead(display_ptr);
+    #[cfg(all(any(test, feature = "native-file-dialog"), target_os = "linux"))]
+    crate::platform::wayland::foreign::wire::mark_display_dead(display_ptr);
+}
+
 /// Tears down every global Wayland helper Rune installed on the shared display connection.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 pub(crate) fn shutdown_globals() {
     crate::platform::wayland::primary_selection::wire::shutdown();
+    #[cfg(all(any(test, feature = "native-file-dialog"), target_os = "linux"))]
+    crate::platform::wayland::foreign::wire::shutdown();
     crate::platform::wayland::drop::shutdown();
     crate::platform::wayland::backdrop::shutdown();
     crate::platform::wayland::presentation::shutdown();
+    crate::platform::wayland::popup::wire::shutdown();
     crate::platform::wayland::serial::wire::shutdown();
+    crate::platform::wayland::transient::shutdown();
 }
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 mod wire {
     use std::io::ErrorKind;
     use std::os::fd::AsRawFd;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use winit::raw_window_handle::RawDisplayHandle;
     use wayland_backend::client::{Backend, WaylandError};
@@ -84,7 +102,7 @@ mod wire {
             conn.backend().destroy_object(&callback.id()).ok();
         }
         while matches!(queue.dispatch_pending(state), Ok(n) if n > 0) {}
-        let _ = queue.flush();
+        queue.flush().ok();
     }
 
     /// Sends `wl_display.sync` on winit's `wl_display`, flushes all queued destroy requests, and
@@ -110,8 +128,7 @@ mod wire {
         let mut queue = conn.new_event_queue::<SyncState>();
         let callback = conn.display().sync(&queue.handle(), ());
         let mut state = SyncState::default();
-        let deadline = Instant::now() + timeout;
-        let mut want_write = false;
+        let deadline = crate::time::now() + timeout;
 
         let outcome = loop {
             match queue.dispatch_pending(&mut state) {
@@ -120,13 +137,11 @@ mod wire {
                 Err(_) => break SyncOutcome::Failed,
             }
 
-            match queue.flush() {
-                Ok(()) => want_write = false,
-                Err(WaylandError::Io(err)) if err.kind() == ErrorKind::WouldBlock => {
-                    want_write = true;
-                }
+            let want_write = match queue.flush() {
+                Ok(()) => false,
+                Err(WaylandError::Io(err)) if err.kind() == ErrorKind::WouldBlock => true,
                 Err(_) => break SyncOutcome::Failed,
-            }
+            };
 
             if conn.backend().last_error().is_some() {
                 break SyncOutcome::Failed;
@@ -136,7 +151,7 @@ mod wire {
                 continue;
             };
 
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            let Some(remaining) = deadline.checked_duration_since(crate::time::now()) else {
                 drop(guard);
                 break SyncOutcome::TimedOut;
             };

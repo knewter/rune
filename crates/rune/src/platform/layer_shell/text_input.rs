@@ -41,7 +41,14 @@ fn apply_wire(ti: &ZwpTextInputV3, effect: &Effect) -> bool {
     match effect {
         Effect::Enable => ti.enable(),
         Effect::Disable => ti.disable(),
-        Effect::SetContentTypeNormal => ti.set_content_type(ContentHint::None, ContentPurpose::Normal),
+        Effect::SetContentType(purpose) => {
+            let (hint, purpose) = match purpose {
+                crate::ImePurpose::Normal => (ContentHint::None, ContentPurpose::Normal),
+                crate::ImePurpose::Password => (ContentHint::SensitiveData, ContentPurpose::Password),
+                crate::ImePurpose::Terminal => (ContentHint::None, ContentPurpose::Terminal),
+            };
+            ti.set_content_type(hint, purpose);
+        }
         Effect::SetCursorRectangle(rect) => ti.set_cursor_rectangle(rect.x, rect.y, rect.width, rect.height),
         Effect::Commit => ti.commit(),
         Effect::Ime(_) | Effect::ResetCompose => return false,
@@ -60,7 +67,7 @@ impl State {
                 Effect::ResetCompose => self.reset_compose(),
                 Effect::Enable
                 | Effect::Disable
-                | Effect::SetContentTypeNormal
+                | Effect::SetContentType(_)
                 | Effect::SetCursorRectangle(_)
                 | Effect::Commit => {}
             }
@@ -72,6 +79,9 @@ impl State {
     /// `Ime::Enabled`/`Disabled` transition to the runtime.
     pub(super) fn sync_text_input(&mut self, step: ImeStep) -> (bool, Option<crate::Ime>) {
         if self.text_input.is_none() {
+            if step.cancel {
+                self.reset_compose();
+            }
             return (false, None);
         }
         let mut sent = false;
@@ -86,7 +96,7 @@ impl State {
                 Effect::ResetCompose => self.reset_compose(),
                 Effect::Enable
                 | Effect::Disable
-                | Effect::SetContentTypeNormal
+                | Effect::SetContentType(_)
                 | Effect::SetCursorRectangle(_)
                 | Effect::Commit => {}
             }
@@ -108,6 +118,7 @@ impl State {
 
     /// Drops text-input protocol state when the connection died or proxies are tearing down.
     pub(super) fn reset_text_input_gone(&mut self) {
-        let _ = text_input::step(&mut self.text_input_state, Event::Gone);
+        let effects = text_input::step(&mut self.text_input_state, Event::Gone);
+        debug_assert!(effects.is_empty());
     }
 }

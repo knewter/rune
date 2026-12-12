@@ -5,6 +5,12 @@ use super::*;
 use crate::web_image::{WebImageClip, WebImageDraw};
 
 impl RuntimeCore {
+    /// Visible `El::web_image` / `El::web_image_fit` elements from the last built frame.
+    #[inline]
+    pub(crate) fn web_images(&self) -> &[WebImageDraw] {
+        self.paint.web_images()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_web_image(
         &mut self,
@@ -52,7 +58,12 @@ impl RuntimeCore {
             .checked_sub(1)
             .and_then(|k| self.paint.turn_scratch.get(k as usize))
         {
-            let [a, b, c, d, tx, ty] = turn.mat;
+            if turn.is_singular() {
+                return;
+            }
+            let Some([a, b, c, d, tx, ty]) = turn.as_affine() else {
+                return;
+            };
             let e = (a * inner_px[0] + b * inner_px[1] + tx) / ws;
             let f = (c * inner_px[0] + d * inner_px[1] + ty) / ws + doc_y;
             let bbox = turn.bbox(inner_edges_px);
@@ -84,10 +95,10 @@ impl RuntimeCore {
             visible_px[3] / ws + doc_y,
         ];
         let mut rounded_clips = Vec::new();
-        let mut parent = self.tree.nodes[i].parent;
+        let mut parent = self.tree.nodes[i].parent();
         while let Some(p) = parent {
             let anc = &self.tree.nodes[p];
-            parent = anc.parent;
+            parent = anc.parent();
             if self.paint.inh_scratch[p].turn != 0 {
                 continue;
             }
@@ -106,7 +117,7 @@ impl RuntimeCore {
             }
             let raw_radii = anc.vis.clip_corners.unwrap_or_else(|| {
                 if anc.vis.radii() != [0.0; 4] {
-                    self.scene.presented(anc.id).map_or(anc.vis.radii(), |pr| pr.radius.0)
+                    self.scene.presented(anc.id).map_or_else(|| anc.vis.radii(), |pr| pr.radius.0)
                 } else {
                     [anc.vis.clip_radius.unwrap_or(0.0); 4]
                 }

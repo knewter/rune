@@ -1,3 +1,18 @@
+fn walk_rs_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            walk_rs_sources(&path, out);
+        } else if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && name.ends_with(".rs")
+            && name != "tests.rs"
+            && !name.ends_with("_tests.rs")
+        {
+            out.push(path);
+        }
+    }
+}
+
 #[test]
 fn no_direct_window_chrome_actions_bypassing_win_panel_guard() {
     let host_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/window/host");
@@ -11,18 +26,25 @@ fn no_direct_window_chrome_actions_bypassing_win_panel_guard() {
         ".window.set_fullscreen(",
         ".window.is_maximized(",
     ];
+    let mut files = Vec::new();
+    walk_rs_sources(&host_dir, &mut files);
+    files.sort();
+    assert!(
+        files.iter().any(|p| p.ends_with("create/mod.rs"))
+            && files.iter().any(|p| p.ends_with("events/window/mod.rs"))
+            && files.iter().any(|p| p.ends_with("lifecycle/close.rs")),
+        "recursive walk must visit split window/host capability subdirectories",
+    );
     let mut bad = Vec::new();
-    for entry in std::fs::read_dir(&host_dir).unwrap() {
-        let path = entry.unwrap().path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") { continue; }
+    for path in files {
+        let rel = path.strip_prefix(&host_dir).unwrap().to_string_lossy().replace('\\', "/");
         let src = std::fs::read_to_string(&path).unwrap();
         for (idx, line) in src.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.starts_with("//") { continue; }
             for pat in forbidden {
                 if trimmed.contains(pat) {
-                    bad.push(format!("src/window/host/{name}:{}: {trimmed}", idx + 1));
+                    bad.push(format!("src/window/host/{rel}:{}: {trimmed}", idx + 1));
                 }
             }
         }
@@ -50,22 +72,28 @@ fn no_user_close_path_calls_programmatic_close_directly() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let dirs = ["src/runtime/input", "src/window/titlebar", "src/native_menu"];
     let mut bad = Vec::new();
+    let mut saw_nested_input = false;
     for rel in dirs {
         let dir = manifest.join(rel);
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-            if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") { continue; }
+        let mut files = Vec::new();
+        walk_rs_sources(&dir, &mut files);
+        files.sort();
+        for path in files {
+            let sub = path.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/");
+            if rel == "src/runtime/input" && sub.contains('/') {
+                saw_nested_input = true;
+            }
             let src = std::fs::read_to_string(&path).unwrap();
             for (idx, line) in src.lines().enumerate() {
                 let trimmed = line.trim();
                 if trimmed.starts_with("//") { continue; }
                 if trimmed.contains(".close_window(") {
-                    bad.push(format!("{rel}/{name}:{}: {trimmed}", idx + 1));
+                    bad.push(format!("{rel}/{sub}:{}: {trimmed}", idx + 1));
                 }
             }
         }
     }
+    assert!(saw_nested_input, "recursive walk must visit split runtime/input subdirectories");
     assert!(
         bad.is_empty(),
         "user-initiated close paths must call Tx::request_user_close (never programmatic close_window):\n{}",
@@ -73,7 +101,7 @@ fn no_user_close_path_calls_programmatic_close_directly() {
     );
 
     // Native WindowEvent::CloseRequested must route through Host::close_requested, not Host::close.
-    let events_src = std::fs::read_to_string(manifest.join("src/window/host/events.rs")).unwrap();
+    let events_src = std::fs::read_to_string(manifest.join("src/window/host/events/window/mod.rs")).unwrap();
     let mut in_close_req = false;
     let mut saw_close_requested = false;
     for (idx, line) in events_src.lines().enumerate() {
@@ -84,7 +112,7 @@ fn no_user_close_path_calls_programmatic_close_directly() {
         }
         if in_close_req {
             if trimmed.starts_with("self.close(") {
-                panic!("src/window/host/events.rs:{}: WindowEvent::CloseRequested bypassed Host::close_requested", idx + 1);
+                panic!("src/window/host/events/window/mod.rs:{}: WindowEvent::CloseRequested bypassed Host::close_requested", idx + 1);
             }
             if trimmed.contains("self.close_requested(") {
                 saw_close_requested = true;
@@ -113,4 +141,138 @@ fn window_menu_trigger_matches_platform_protocol_requirements() {
     // X11 without _GTK_SHOW_WINDOW_MENU (Some(false)/None), macOS, and Windows without caption open none.
     assert_eq!(resolve_window_menu_trigger(false, Some(false), false), WindowMenuTrigger::None);
     assert_eq!(resolve_window_menu_trigger(false, None, false), WindowMenuTrigger::None);
+}
+
+#[test]
+fn gpu_window_create_prepares_renderer_backdrop_placement_and_panel_before_announcing() {
+    let create_src = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/window/host/create/mod.rs"
+    ))
+    .expect("read src/window/host/create/mod.rs");
+
+    let win_idx = create_src.find("self.win = Some(Win {").expect("Win assignment in create/mod.rs");
+    let tail = &create_src[win_idx..];
+
+    let prepare_idx = tail.find("first_frame.prepare(").expect("first_frame.prepare before announce_created");
+    let renderer_idx = tail
+        .find("set_renderer_kind(crate::RendererKind::Gpu)")
+        .expect("set_renderer_kind(Gpu) before announce_created");
+    let color_scheme_idx = tail
+        .find("self.apply_window_color_scheme()")
+        .expect("apply_window_color_scheme before announce_created");
+    let backdrop_idx = tail
+        .find("self.sync_window_backdrop(false)")
+        .expect("sync_window_backdrop(false) before announce_created");
+    let placement_idx = tail
+        .find("self.apply_placement(event_loop)")
+        .expect("apply_placement before announce_created");
+    let panel_show_idx = tail
+        .find("w.native.panel.is_some() { w.show(focus); }")
+        .expect("macOS NSPanel show before announce_created");
+    let announce_idx = tail
+        .find("self.announce_created(true)")
+        .expect("announce_created(true) in create/mod.rs");
+    let first_frame_idx = tail
+        .find("self.first_frame_after_create(")
+        .expect("first_frame_after_create after announce_created");
+
+    assert!(prepare_idx < renderer_idx);
+    assert!(renderer_idx < color_scheme_idx);
+    assert!(color_scheme_idx < backdrop_idx);
+    assert!(backdrop_idx < placement_idx);
+    assert!(placement_idx < panel_show_idx);
+    assert!(panel_show_idx < announce_idx);
+    assert!(announce_idx < first_frame_idx);
+}
+
+#[test]
+fn linux_caption_follows_x11_ewmh_actions_tiled_edges_and_controls() {
+    use super::linux_caption;
+    use crate::platform::x11::wm_state::{
+        ActionAtoms, GTK_EDGE_BOTTOM_TILED, GTK_EDGE_LEFT_TILED, GTK_EDGE_TOP_TILED, RawX11WmState, decode_wm_state,
+    };
+    use crate::titlebar::CaptionButton::{Close, Maximize, Minimize};
+    use crate::titlebar::linux::{ButtonLayout, Sides};
+    use crate::{DecorationMode, Titlebar, WindowManagerState};
+
+    let atoms = ActionAtoms {
+        gtk_show_window_menu: 101,
+        minimize: 102,
+        maximize_horz: 103,
+        maximize_vert: 104,
+        fullscreen: 105,
+        close: 106,
+        state_maximized_horz: 107,
+        state_maximized_vert: 108,
+        state_fullscreen: 109,
+    };
+    let edge_atom = 200;
+    let supported = [atoms.gtk_show_window_menu, edge_atom];
+    // X11 own-frame window tiled to the left half under a WM that allows maximize + close only.
+    let left_half_mask = [GTK_EDGE_TOP_TILED | GTK_EDGE_BOTTOM_TILED | GTK_EDGE_LEFT_TILED];
+    let allowed = [atoms.maximize_horz, atoms.maximize_vert, atoms.close];
+    let wm = decode_wm_state(RawX11WmState {
+        frame_extents: Some(&[0, 0, 0, 0]),
+        client_edge_constraints: Some(&left_half_mask),
+        allowed_actions: Some(&allowed),
+        net_supported: Some(&supported),
+        gtk_edge_constraints_atom: edge_atom,
+        action_atoms: atoms,
+        requested_decorations: false,
+        ..Default::default()
+    });
+    assert_eq!(wm.decoration_mode, DecorationMode::Client);
+
+    let tb = Titlebar::new(42.0).own_frame(true);
+    let cap = linux_caption(tb, ButtonLayout::default(), false, false, true, wm);
+    assert_eq!(cap.buttons().to_vec(), [Maximize, Close], "disallowed minimize is hidden");
+    assert_eq!(cap.edges, Sides { right: true, ..Sides::NONE }, "only the untiled right side has a resize edge");
+
+    // Non-resizable X11 window without _NET_WM_ALLOWED_ACTIONS still hides Maximize and resize edges.
+    let fixed = linux_caption(tb, ButtonLayout::default(), false, false, false, WindowManagerState::default());
+    assert_eq!(fixed.buttons().to_vec(), [Minimize, Close]);
+    assert_eq!(fixed.edges, Sides::NONE);
+
+    // controls(false) hides caption buttons while keeping floating resize edges.
+    let no_controls = linux_caption(tb.controls(false), ButtonLayout::default(), false, false, true, WindowManagerState::default());
+    assert!(no_controls.buttons().is_empty());
+    assert_eq!(no_controls.width(1.0), 0.0);
+    assert_eq!(no_controls.edges, Sides::ALL);
+
+    // Full screen hides buttons and suppresses resize edges.
+    let full = linux_caption(tb, ButtonLayout::default(), false, true, true, WindowManagerState::default());
+    assert!(full.buttons().is_empty());
+    assert_eq!(full.edges, Sides::NONE);
+}
+
+#[test]
+fn sync_chrome_core_reads_wm_state_before_caption_and_x11_paint_skips_unconditional_sync() {
+    let chrome_src = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/window/chrome.rs"
+    ))
+    .expect("read src/window/chrome.rs");
+    let sync_start = chrome_src.find("pub(in crate::window) fn sync_chrome_core(").expect("sync_chrome_core");
+    let sync_body = &chrome_src[sync_start..sync_start + 350];
+    let wm_idx = sync_body.find("sync_wm_state_core(").expect("sync_wm_state_core in sync_chrome_core");
+    let inner_idx = sync_body.find("sync_chrome_with_wm_state(").expect("sync_chrome_with_wm_state in sync_chrome_core");
+    assert!(wm_idx < inner_idx, "sync_wm_state_core must run before building caption");
+
+    let caption_start = chrome_src.find("fn caption(").expect("fn caption");
+    let caption_end = chrome_src[caption_start..].find("fn server_resize_edges(").expect("fn server_resize_edges");
+    assert!(
+        !chrome_src[caption_start..caption_start + caption_end].contains("read_wayland"),
+        "caption must read the synced WindowManagerState rather than querying Wayland directly",
+    );
+
+    let paint_src = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/window/host/events/paint.rs"
+    ))
+    .expect("read src/window/host/events/paint.rs");
+    assert!(
+        !paint_src.contains("titlebar::linux::chosen"),
+        "paint.rs must not use process-wide titlebar::linux::chosen() (X11 follows PropertyNotify instead)",
+    );
 }

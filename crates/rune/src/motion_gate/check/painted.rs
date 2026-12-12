@@ -18,11 +18,15 @@ use crate::el::motion::MotionIntent;
 pub fn intent_for(kind: &str) -> MotionIntent {
     match kind {
         "overshoot" => MotionIntent::OVERSHOOT,
+        "excursion" => MotionIntent::BOUNCE,
         "reversal" => MotionIntent::RECOIL | MotionIntent::JIGGLE,
         "jiggle" => MotionIntent::JIGGLE,
+        "pixel-jitter" | "pinned-tail-jitter" => MotionIntent::JIGGLE,
         "jerk" | "stop-start" => MotionIntent::IMPULSE,
+        "step-snap" => MotionIntent::STEP | MotionIntent::IMPULSE,
         "jump" | "appear-then-jump" | "offset-jump" | "changes-twice" => MotionIntent::STEP,
         "pop-in" | "pop-out" | "cut-exit" | "fade-snap" | "text-swap" => MotionIntent::CUT,
+        "transient-dwell" => MotionIntent::PULSE | MotionIntent::CUT,
         "flicker" | "flash" => MotionIntent::PULSE,
         "snap" => MotionIntent::STEP | MotionIntent::CUT,
         _ => MotionIntent::NONE,
@@ -150,7 +154,7 @@ fn z_order(rec: &Recording) -> Vec<(usize, Finding)> {
                 flipped.insert((a.min(b), a.max(b)));
                 out.push((who, Finding { kind, element: short(&tr[who].path), frame: k,
                     detail: format!("z-order: paints {} {} in one frame{}", if over { "over" } else { "under" }, short(&tr[other].path),
-                        back.map_or(String::new(), |j| format!(", and back at frame {j}"))) }));
+                        back.map_or_else(String::new, |j| format!(", and back at frame {j}"))) }));
             }
         }
         prev = cur;

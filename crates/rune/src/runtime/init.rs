@@ -7,8 +7,11 @@ impl RuntimeCore {
         crate::tooling::perf_warn::warm();
         let mut scene = Scene::new();
         scene.set_pixel_scale(env.scale);
-        crate::recorder::headless_reset();
-        crate::video::headless_reset();
+        #[cfg(feature = "media")]
+        {
+            crate::recorder::headless_reset();
+            crate::video::headless_reset();
+        }
         let host = window_requests::HostState::new(viewport, &env);
         RuntimeCore {
             env,
@@ -49,5 +52,78 @@ impl RuntimeCore {
             help_delay: 0.5,
             _core_end: CoreEnd,
         }
+    }
+
+    pub(crate) fn configure_core(&mut self, core: crate::app::config::CoreConfig) {
+        let crate::app::config::CoreConfig {
+            in_window_popup_menus,
+            modifier_keys,
+            media_keys,
+            keymap,
+            tab_visits_controls,
+            srgb_blend,
+            font_smoothing,
+            respect_user_font_smoothing,
+            emoji_family,
+            script_fallbacks,
+            family_features,
+            lazy_pua_fonts,
+            max_native_materials,
+            wheel_glide,
+            wheel_curve,
+            wheel_line,
+            trackpad_momentum,
+            test_id_attribute,
+            phone_touch,
+            dev_stats,
+            scene_setup,
+            recover_panics,
+            capture_panic_location,
+            strict_keys,
+        } = core;
+        self.commit.panic.set_enabled(recover_panics);
+        self.commit.panic.set_capture_location(capture_panic_location);
+        self.commit.set_strict_keys(strict_keys);
+        self.set_in_window_popup_menus(in_window_popup_menus);
+        self.set_modifier_keys(modifier_keys);
+        self.set_media_keys(media_keys);
+        if let Some(km) = keymap { self.set_keymap(km); }
+        self.set_tab_visits_controls(tab_visits_controls);
+        self.set_srgb_blend(srgb_blend);
+        self.set_respect_user_font_smoothing(respect_user_font_smoothing);
+        self.set_font_smoothing(font_smoothing);
+        if let Some(emoji) = emoji_family {
+            self.set_emoji_family(Some(&emoji));
+        }
+        if !script_fallbacks.is_empty() {
+            self.set_script_fallback_map(script_fallbacks);
+        }
+        if !family_features.is_empty() {
+            self.set_family_features_map(family_features);
+        }
+        for batch in lazy_pua_fonts {
+            crate::text::register_lazy_pua_fonts(batch);
+        }
+        self.set_max_native_materials(max_native_materials);
+        self.set_wheel_glide(wheel_glide);
+        self.set_wheel_curve(wheel_curve);
+        self.set_wheel_line(wheel_line);
+        if let Some(on) = trackpad_momentum {
+            self.set_trackpad_momentum(on);
+        }
+        if let Some(on) = phone_touch {
+            self.set_phone_touch(on);
+        }
+        self.host.test_id_attribute = test_id_attribute;
+        self.host.set_app_stats(dev_stats);
+        if let Some(setup) = scene_setup {
+            self.frame.merge_scene_setup(setup);
+        }
+    }
+
+    /// Effective HTML attribute name for `El::test_id` (`App::test_id_attribute`, default `"data-testid"`).
+    #[inline]
+    pub(crate) fn test_id_attribute(&self) -> &str {
+        self.host.test_id_attribute.as_deref().unwrap_or(crate::app::DEFAULT_TEST_ID_ATTRIBUTE)
     }
 }

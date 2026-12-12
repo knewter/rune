@@ -260,14 +260,10 @@ fn real_uxtheme_system_theme_query_bypasses_forced_menu_mode() {
         return;
     }
     let Some(should_apps_use_dark_mode) = ({
-        // SAFETY: loads uxtheme.dll from System32 only and resolves ordinal 132
-        // (`ShouldAppsUseDarkMode`), present since Windows 10 1809 (build 17763).
+        // SAFETY: loads uxtheme.dll from System32 via the process-wide cache and resolves
+        // ordinal 132 (`ShouldAppsUseDarkMode`), present since Windows 10 1809 (build 17763).
         unsafe {
-            let module = LoadLibraryExW(
-                wide("uxtheme.dll").as_ptr(),
-                std::ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_SYSTEM32,
-            );
+            let module = super::super::load_system_dll("uxtheme.dll");
             if module.is_null() {
                 None
             } else {
@@ -282,7 +278,10 @@ fn real_uxtheme_system_theme_query_bypasses_forced_menu_mode() {
     }) else {
         return;
     };
-    let should_apps_use_dark_mode = || unsafe { should_apps_use_dark_mode() != 0 };
+    let should_apps_use_dark_mode = || {
+        // SAFETY: ordinal 132 (`ShouldAppsUseDarkMode`) takes no arguments and returns a `u8` bool.
+        unsafe { should_apps_use_dark_mode() != 0 }
+    };
 
     struct RestoreSystem;
     impl Drop for RestoreSystem {
@@ -319,3 +318,31 @@ fn real_uxtheme_system_theme_query_bypasses_forced_menu_mode() {
     assert_eq!(should_apps_use_dark_mode(), os_dark);
 }
 
+#[test]
+fn color_policy_lparam_reads_null_empty_matching_and_bounded_long_areas() {
+    fn refresh(units: &[u16]) -> bool {
+        let lparam = units.as_ptr().expose_provenance() as windows_sys::Win32::Foundation::LPARAM;
+        should_refresh_color_policy(lparam)
+    }
+    fn nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+
+    assert!(
+        should_refresh_color_policy(0),
+        "NULL lParam is a generic settings broadcast"
+    );
+    assert!(!refresh(&[0]), "an empty area is not ImmersiveColorSet");
+    assert!(refresh(&nul("ImmersiveColorSet")));
+    assert!(refresh(&nul("immersivecolorset")));
+    assert!(!refresh(&nul("Environment")));
+    // 63 units: the longest area the scan passes on; it does not match.
+    assert!(!refresh(&nul(&"x".repeat(63))));
+    // 64 units or more: declined at the bound, even after a matching prefix.
+    assert!(!refresh(&nul(&format!(
+        "ImmersiveColorSet{}",
+        "x".repeat(60)
+    ))));
+    // Exactly 64 units and no NUL: the scan stops at the bound, inside the buffer.
+    assert!(!refresh(&[u16::from(b'x'); 64]));
+}

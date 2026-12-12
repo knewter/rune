@@ -53,10 +53,21 @@ impl tracks::MotionState {
         t + self.loop_clock.lead * f64::from(scene.store().node_time_scale(id))
     }
 
+    #[inline]
+    pub(in crate::runtime) fn loop_lead(&self) -> f64 {
+        self.loop_clock.lead
+    }
+
     /// The frame's step: commits after it start their loops where they are.
     #[inline]
     pub(in crate::runtime) fn loops_stepped(&mut self) {
         self.loop_clock.lead = 0.0;
+    }
+
+    /// Re-anchors the loop clock after a manual paused single-frame step so `owed` does not drift.
+    #[inline]
+    pub(in crate::runtime) fn note_loop_clock_step(&mut self, clock: f64, t: f64) {
+        self.loop_clock.last = Some((clock, t));
     }
 
     /// Runs each of `nodes` from `scales.len()` on at its `El::time_scale` times its parent's,
@@ -66,7 +77,7 @@ impl tracks::MotionState {
     pub(in crate::runtime) fn sync_time_scales(&mut self, scene: &mut Scene, nodes: &[Node], scales: &mut Vec<f32>, exiting: bool) {
         for n in &nodes[scales.len()..] {
             let own = if exiting { 1.0 } else { n.time_scale };
-            let k = own * n.parent.and_then(|p| scales.get(p).copied()).unwrap_or(1.0);
+            let k = own * n.parent().and_then(|p| scales.get(p).copied()).unwrap_or(1.0);
             scales.push(k);
             // Unmounted at once this commit: its clock went with it. (Present nodes not yet in
             // the scene get theirs now, before their first tracks.)

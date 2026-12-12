@@ -22,13 +22,16 @@ pub enum Note {
 /// The errors a device has reported.
 #[derive(Default)]
 pub struct ErrorLog {
-    seen: Vec<String>,
+    /// Frozen messages: `Box<str>` is exact-size and 8 bytes smaller than `String` per entry.
+    seen: Vec<Box<str>>,
 }
 
 impl ErrorLog {
     pub fn note(&mut self, message: &str) -> Note {
-        if self.seen.len() > DIFFERENT || self.seen.iter().any(|m| m == message) { return Note::Quiet; }
-        self.seen.push(message.to_owned());
+        if self.seen.len() > DIFFERENT || self.seen.iter().any(|m| &**m == message) {
+            return Note::Quiet;
+        }
+        self.seen.push(message.into());
         match self.seen.len() {
             1 => Note::First,
             n if n > DIFFERENT => Note::Mute,
@@ -88,6 +91,111 @@ impl Removal {
         #[cfg(not(target_os = "windows"))]
         false
     }
+}
+
+/// Whether `instance`'s underlying DXGI factory still matches the current adapter and display
+/// topology (`IDXGIFactory1::IsCurrent`). Returns `false` after a Windows GPU driver reinstall
+/// or adapter topology change so callers build a fresh `wgpu::Instance` instead of pairing a
+/// newly created device with a stale factory. Always `true` on non-DX12 backends.
+#[allow(unsafe_code)]
+pub fn instance_is_current(instance: &wgpu::Instance) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        // SAFETY: borrows wgpu's DX12 HAL instance only to query `IDXGIFactory1::IsCurrent`,
+        // which takes no caller pointers and reads DXGI's topology generation counter.
+        unsafe { instance.as_hal::<wgpu::hal::api::Dx12>() }
+            .is_none_or(|hal| unsafe { hal.raw_factory4().IsCurrent() }.as_bool())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = instance;
+        true
+    }
+}
+
+/// Looks up a cached instance matching `key` (and requiring `!is_direct` when
+/// `require_non_direct` is set). Reuses it when `is_current` holds, replaces the stale entry in
+/// place when `is_current` returns `false`, or inserts a new entry on a miss.
+pub fn cached_instance<K: PartialEq, I: Clone>(
+    cache: &mut Vec<(K, bool, I)>,
+    key: K,
+    require_non_direct: bool,
+    is_current: impl Fn(&I) -> bool,
+    create: impl FnOnce() -> (I, bool),
+) -> I {
+    if let Some(index) = cache
+        .iter()
+        .position(|(k, is_direct, _)| *k == key && (!require_non_direct || !*is_direct))
+    {
+        if is_current(&cache[index].2) {
+            return cache[index].2.clone();
+        }
+        let (fresh, is_direct) = create();
+        cache[index] = (key, is_direct, fresh.clone());
+        return fresh;
+    }
+    let (fresh, is_direct) = create();
+    cache.push((key, is_direct, fresh.clone()));
+    fresh
+}
+
+/// Looks up a cached instance in `cache` matching `key` (and requiring `!is_direct` when
+/// `require_non_direct` is set), releasing the mutex across `create` and across dropping any
+/// replaced or redundant instance.
+///
+/// Releasing the cache mutex before calling `create` guarantees that callbacks triggered during
+/// instance construction (such as `wgpu-hal` `log::*` hooks during `wgpu::Instance::new`) never
+/// execute while the cache lock is held, preventing self-deadlock on re-entrant cache access.
+///
+/// Strictly inside the insertion mutex, `current_gen()` is compared against `expected_gen` before
+/// storing the newly created instance. If teardown advanced the generation while `create` ran
+/// (for example a Linux display-handle change and eviction), the fresh instance is returned
+/// cleanly without caching a stale entry. If another thread or re-entrant call already installed a
+/// current entry while the lock was released, the already-cached entry is returned and the
+/// redundant fresh instance is dropped outside the lock so all callers still share one instance.
+pub fn cached_instance_unlocked<K: PartialEq, I: Clone>(
+    cache: &std::sync::Mutex<Vec<(K, bool, I)>>,
+    key: K,
+    require_non_direct: bool,
+    is_current: impl Fn(&I) -> bool,
+    expected_gen: u64,
+    current_gen: impl Fn() -> u64,
+    create: impl FnOnce() -> (I, bool),
+) -> I {
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, inst)) = guard
+            .iter()
+            .find(|(k, is_direct, _)| *k == key && (!require_non_direct || !*is_direct))
+            && is_current(inst)
+        {
+            return inst.clone();
+        }
+    }
+
+    let (fresh, is_direct) = create();
+
+    let (chosen, retired) = {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if current_gen() != expected_gen {
+            (fresh, None)
+        } else if let Some(index) = guard
+            .iter()
+            .position(|(k, entry_direct, _)| *k == key && (!require_non_direct || !*entry_direct))
+        {
+            if is_current(&guard[index].2) {
+                (guard[index].2.clone(), Some(fresh))
+            } else {
+                let prev = std::mem::replace(&mut guard[index], (key, is_direct, fresh.clone()));
+                (fresh, Some(prev.2))
+            }
+        } else {
+            guard.push((key, is_direct, fresh.clone()));
+            (fresh, None)
+        }
+    };
+    drop(retired);
+    chosen
 }
 
 /// Errors captured by pushing `Validation`, `OutOfMemory`, and `Internal` error scopes around

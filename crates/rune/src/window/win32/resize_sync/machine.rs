@@ -86,7 +86,8 @@ pub(crate) enum State {
     /// least [`DETACH_DWM_FRAMES`] frames after the first drag present, then detaches.
     Dragging { size: (u32, u32), dcomp: DcompPhase },
     /// `WM_EXITSIZEMOVE` received: awaiting one completed normal D3D12 flip-model frame before
-    /// re-attaching DirectComposition and freeing drag textures and the D3D11 swap chain.
+    /// re-attaching DirectComposition and freeing all drag GPU resources (including the D3D11
+    /// device).
     Leaving { attempt: Attempt, deadline: Instant },
 }
 
@@ -100,6 +101,20 @@ impl State {
     /// the first drag present before detaching DirectComposition.
     pub(crate) const fn is_priming(self) -> bool {
         matches!(self, State::Dragging { dcomp: DcompPhase::Priming { .. }, .. })
+    }
+
+    /// DWM composed frame count recorded when the first drag frame presented, while waiting to
+    /// detach DirectComposition (`DcompPhase::Priming`).
+    pub(crate) const fn priming_presented_at(self) -> Option<u64> {
+        match self {
+            State::Dragging { dcomp: DcompPhase::Priming { presented_at }, .. } => {
+                Some(presented_at)
+            }
+            State::Idle
+            | State::Entering
+            | State::Dragging { dcomp: DcompPhase::Detached, .. }
+            | State::Leaving { .. } => None,
+        }
     }
 
     /// Whether the window is waiting for its first post-drag D3D12 flip-model frame to complete.
@@ -127,8 +142,12 @@ impl State {
 /// Input event fed into [`step`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Event {
-    /// `WM_ENTERSIZEMOVE` entered the system modal size-move loop.
+    /// `WM_ENTERSIZEMOVE` entered the system modal size-move loop (move drag or deferred start).
     EnterSizeMove { eligibility: Eligibility },
+    /// `WM_ENTERSIZEMOVE` entered from `WM_SYSCOMMAND(SC_SIZE)` with the window's current
+    /// drawable size: pre-prime the copy-model HWND swap chain immediately so the two-composition
+    /// DWM detach gate overlaps the border press before the first resize step arrives.
+    PreprimeResize { size: (u32, u32), eligibility: Eligibility },
     /// A resize step arrived inside the modal size-move loop.
     Resize { size: (u32, u32), eligibility: Eligibility },
     /// `Effect::BeginDrag` succeeded (first drag frame presented with DComp still attached and
@@ -180,11 +199,10 @@ pub(crate) enum Effect {
     WakeAt(Instant),
     /// Re-attach and commit the DirectComposition root on `Handover`.
     AttachDcomp,
-    /// Free drag shared textures, shared fences, and the D3D11 copy-model swap chain, and clear
-    /// the subclass drag-sync flag.
+    /// Free all drag GPU resources (the D3D11 copy-model swap chain, shared render-target ring,
+    /// shared fences, and lazily created D3D11 device) and clear the subclass drag-sync flag so
+    /// idle windows retain zero drag GPU memory.
     ReleaseDragResources,
-    /// Drop the lazily created D3D11 device (required after D3D12 device loss / TDR).
-    DropD3d11Device,
 }
 
 /// Pure state transition for synchronized drag resize.
@@ -196,8 +214,29 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
             }
             Effects::none()
         }
+        (State::Idle, Event::PreprimeResize { size, eligibility }) => {
+            if !eligibility.allowed() {
+                Effects::none()
+            } else if size.0 == 0 || size.1 == 0 {
+                *state = State::Entering;
+                Effects::none()
+            } else {
+                *state = State::Entering;
+                Effects::one(Effect::BeginDrag { size })
+            }
+        }
         (State::Idle, _) => Effects::none(),
 
+        (State::Entering, Event::PreprimeResize { size, eligibility }) => {
+            if !eligibility.allowed() {
+                *state = State::Idle;
+                Effects::none()
+            } else if size.0 == 0 || size.1 == 0 {
+                Effects::none()
+            } else {
+                Effects::one(Effect::BeginDrag { size })
+            }
+        }
         (State::Entering, Event::Resize { size, eligibility }) => {
             if !eligibility.allowed() || size.0 == 0 || size.1 == 0 {
                 *state = State::Idle;
@@ -216,14 +255,14 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
         }
         (
             State::Entering,
-            Event::ExitSizeMove { .. } | Event::Handover | Event::Hide | Event::Destroy,
+            Event::ExitSizeMove { .. }
+            | Event::Handover
+            | Event::Hide
+            | Event::Destroy
+            | Event::DeviceLost,
         ) => {
             *state = State::Idle;
             Effects::none()
-        }
-        (State::Entering, Event::DeviceLost) => {
-            *state = State::Idle;
-            Effects::one(Effect::DropD3d11Device)
         }
         (State::Entering, _) => Effects::none(),
 
@@ -264,15 +303,12 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
             *state = State::Leaving { attempt, deadline };
             Effects::two(Effect::RequestExitFrame, Effect::WakeAt(deadline))
         }
-        (State::Dragging { .. }, Event::DragFailed | Event::Handover | Event::Hide) => {
+        (
+            State::Dragging { .. },
+            Event::DragFailed | Event::Handover | Event::Hide | Event::DeviceLost,
+        ) => {
             *state = State::Idle;
             Effects::two(Effect::AttachDcomp, Effect::ReleaseDragResources)
-        }
-        (State::Dragging { .. }, Event::DeviceLost) => {
-            *state = State::Idle;
-            let mut effects = Effects::two(Effect::AttachDcomp, Effect::ReleaseDragResources);
-            effects.push(Effect::DropD3d11Device);
-            effects
         }
         (State::Dragging { .. }, Event::Destroy) => {
             *state = State::Idle;
@@ -296,15 +332,21 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
             *state = if eligibility.allowed() { State::Entering } else { State::Idle };
             Effects::two(Effect::AttachDcomp, Effect::ReleaseDragResources)
         }
-        (State::Leaving { .. }, Event::Handover | Event::Hide) => {
+        (State::Leaving { .. }, Event::PreprimeResize { size, eligibility }) => {
+            let mut effects = Effects::two(Effect::AttachDcomp, Effect::ReleaseDragResources);
+            if eligibility.allowed() {
+                *state = State::Entering;
+                if size.0 > 0 && size.1 > 0 {
+                    effects.push(Effect::BeginDrag { size });
+                }
+            } else {
+                *state = State::Idle;
+            }
+            effects
+        }
+        (State::Leaving { .. }, Event::Handover | Event::Hide | Event::DeviceLost) => {
             *state = State::Idle;
             Effects::two(Effect::AttachDcomp, Effect::ReleaseDragResources)
-        }
-        (State::Leaving { .. }, Event::DeviceLost) => {
-            *state = State::Idle;
-            let mut effects = Effects::two(Effect::AttachDcomp, Effect::ReleaseDragResources);
-            effects.push(Effect::DropD3d11Device);
-            effects
         }
         (State::Leaving { .. }, Event::Destroy) => {
             *state = State::Idle;

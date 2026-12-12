@@ -292,10 +292,19 @@ fn virtual_remount_keeps_view_and_mounted_row_memos_and_evicts_culled_ones() {
         .filter(|i| mounted.contains(i))
         .collect();
     assert!(rebuilt.is_empty(), "mounted row memos survived partial commits, got {rebuilt:?}");
-    // And culled early rows (`0..mounted.start`) were evicted rather than accumulating in MemoCache.
+    // Culled early rows (`0..mounted.start`) are no longer live after partial remounts, and
+    // `rest()` flushes every cold grace-window entry so they never accumulate in MemoCache.
+    let expected_max = rt.commit.virtuals["#0/scroll/rows"].range.len() + 2;
     assert!(
-        rt.commit.memo_len() <= rt.commit.virtuals["#0/scroll/rows"].range.len() + 2,
-        "culled row memos evicted: memo len {}, mounted {:?}",
+        rt.commit.memo_live_len() <= expected_max,
+        "culled row memos left live: live len {}, mounted {:?}",
+        rt.commit.memo_live_len(),
+        rt.commit.virtuals["#0/scroll/rows"].range
+    );
+    rt.rest();
+    assert!(
+        rt.commit.memo_len() <= expected_max,
+        "culled cold row memos flushed on rest: memo len {}, mounted {:?}",
         rt.commit.memo_len(),
         rt.commit.virtuals["#0/scroll/rows"].range
     );
@@ -469,6 +478,7 @@ fn scroll_requests_past_mounted_rows_remount_once_without_running_view() {
 
     let step = 1250.0f32;
     let steps = 10usize;
+    #[allow(clippy::type_complexity)]
     let run = |mut ask: Box<dyn FnMut(&mut Runtime<S>, usize)>| {
         #[cfg(debug_assertions)]
         let _ = crate::tooling::perf_warn::take_log();

@@ -40,7 +40,8 @@ impl FxLayer {
 
     /// Whether the layer draws nothing whatever the time: no opacity, or an amplitude of zero.
     fn silent(&self) -> bool {
-        if !(self.opacity > 0.0) {
+        // `!(opacity > 0.0)` was this test: a NaN opacity is as invisible as none.
+        if self.opacity.is_nan() || self.opacity <= 0.0 {
             return true;
         }
         match &self.fx {
@@ -146,7 +147,7 @@ impl FxLayer {
             p3: [0.0; 4],
             t: [self.time, (self.seed % 65_536) as f32, 0.0, if self.reduced_motion { 1.0 } else { 0.0 }],
             aux: [0.0; 4],
-            aux2: self.source.map(|s| s.rect.xywh()).unwrap_or([0.0, 0.0, 1.0, 1.0]),
+            aux2: self.source.map_or([0.0, 0.0, 1.0, 1.0], |s| s.rect.xywh()),
             xf: [0.0; 4],
             clip: NO_CLIP,
             fade: [0; 4],
@@ -193,8 +194,14 @@ impl FxLayer {
                         }
                         i.aux = [at[0], at[1], 0.0, 0.0];
                         if p.reach <= 0.0 {
-                            let far = corners(r).iter().map(|c| ((c[0] - at[0]).powi(2) + (c[1] - at[1]).powi(2)).sqrt()).fold(0.0, f32::max);
-                            i.p0[2] = far;
+                            let far2 = corners(r)
+                                .iter()
+                                .map(|c| {
+                                    let (dx, dy) = (c[0] - at[0], c[1] - at[1]);
+                                    dx * dx + dy * dy
+                                })
+                                .fold(0.0, f32::max);
+                            i.p0[2] = far2.sqrt();
                         }
                         (4.0, r.inflate(1.0))
                     }
@@ -221,7 +228,8 @@ impl FxLayer {
                     ElectricStyle::Arc { a, b } => {
                         i.t[2] = 0.0;
                         i.aux = [a[0], a[1], b[0], b[1]];
-                        let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt().max(1.0);
+                        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                        let len = (dx * dx + dy * dy).sqrt().max(1.0);
                         (KIND_ELECTRIC, Rect::from_points(a, b).inflate(p.glow * 5.0 + p.core_width * 3.0 + cpu::arc_reach(p, len)))
                     }
                     ElectricStyle::Border => {

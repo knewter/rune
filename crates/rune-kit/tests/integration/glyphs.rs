@@ -7,7 +7,7 @@ use rune::Icon;
 use rune::text::icon_coverage;
 use rune_kit::glyphs;
 
-const ALL: [&Icon; 31] = [
+const ALL: [&Icon; 35] = [
     &glyphs::CHECK,
     &glyphs::CHECK_SMALL,
     &glyphs::CHEVRON_DOWN,
@@ -39,6 +39,10 @@ const ALL: [&Icon; 31] = [
     &glyphs::STAR_FILLED,
     &glyphs::MINUS,
     &glyphs::PLUS,
+    &glyphs::FIT,
+    &glyphs::INFO,
+    &glyphs::WARNING,
+    &glyphs::CIRCLE_CHECK,
 ];
 
 /// Glyph sizes in points (a password manager's 16–20 pt plus a large one) at 1× and 2×.

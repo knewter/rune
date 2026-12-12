@@ -16,9 +16,8 @@ fn map_entries(entries: &[PopupEntry], live: bool, open_sub: Option<&str>) -> Ve
             PopupEntry::Separator => MenuEntry::Separator,
             PopupEntry::Item(item) => {
                 let id = item.id().to_owned();
-                let title = item.title().to_owned();
-                let mut row_item = MenuItem::new(title.clone())
-                    .key(format!("fm-{id}"))
+                let mut row_item = MenuItem::new(item.title())
+                    .key(["fm-", id.as_str()].concat())
                     .disabled(!item.is_enabled());
                 if item.is_checked() {
                     row_item = row_item.checked(true);
@@ -76,6 +75,7 @@ pub(crate) fn mount_live_field_menu(s: &G, k: &Kit, layer: &mut Vec<El>) {
             MenuEntry::Item(i) => menu.item(*i),
             MenuEntry::Separator => menu.separator(),
             MenuEntry::Label(l) => menu.group_label(l),
+            MenuEntry::Custom(e) => menu.custom(e),
         };
     }
     let _ = menu.build(k, layer);
@@ -159,6 +159,7 @@ pub(super) fn menu_field_menu_fallback(s: &G, k: &Kit, layer: &mut Vec<El>) -> E
                 MenuEntry::Item(i) => menu.item(*i),
                 MenuEntry::Separator => menu.separator(),
                 MenuEntry::Label(l) => menu.group_label(l),
+                MenuEntry::Custom(e) => menu.custom(e),
             };
         }
         menu.build(k, layer)

@@ -2,14 +2,15 @@
 
 use super::{AnimationStore, Extra, MotionEvent, NONE, Pending};
 use crate::curve::{Blend, Curve};
-use crate::layer::{Eps, Kind, Layer};
+use crate::layer::{Eps, Kind, Layer, proportional_tween};
 use crate::props::NodeId;
 
 /// Most additive layers a lane keeps before it collapses them into one merged segment.
 const MAX_ADDITIVE: usize = 8;
 
 impl AnimationStore {
-    /// Starts a new segment on lane `l` at time `at` from its exact state there.
+    /// Starts a new segment on lane `l` at time `at` from its exact state there, returning its
+    /// effective logical duration in seconds (shortened on proportional tween reversals).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn start_lane(
         &mut self,
@@ -20,7 +21,7 @@ impl AnimationStore {
         blend: Blend,
         vel: Option<f32>,
         eps: Eps,
-    ) {
+    ) -> f32 {
         let (x, v) = self.sample_lane(l, at);
         self.l_curve[l] = curve;
         match curve {
@@ -28,28 +29,64 @@ impl AnimationStore {
                 self.free_extra(l);
                 self.l_layer[l] = Layer::REST;
                 self.l_target[l] = target;
+                self.l_origin[l] = target;
+                0.0
             }
             Curve::Decay(d) => {
                 let v = vel.unwrap_or(v);
                 self.free_extra(l);
+                self.l_origin[l] = x;
                 self.l_target[l] = x + v / d.k();
                 self.l_layer[l] = Layer::decay(d.k(), at, v, eps);
+                1.0 / d.k()
+            }
+            Curve::Tween { duration, easing } if blend == Blend::Proportional => {
+                let in_flight = self.lane_in_flight(l, at);
+                let old_target = self.l_target[l];
+                let (scaled, next_origin) =
+                    proportional_tween(duration, in_flight, self.l_origin[l], old_target, x, target);
+                self.free_extra(l);
+                self.l_target[l] = target;
+                self.l_origin[l] = next_origin;
+                let layer = Layer::tween(scaled, easing, at, x - target, vel.unwrap_or(v));
+                let effective = if layer.kind == Kind::Rest { 0.0 } else { scaled };
+                self.l_layer[l] = layer;
+                effective
             }
             _ if blend == Blend::Additive => {
                 let old = self.l_target[l];
+                self.l_origin[l] = old;
                 self.l_target[l] = target;
                 let layer = Layer::start(&curve, at, old - target, vel.map_or(0.0, |u| u - v), eps);
-                self.push_layer(l, layer, at);
+                self.push_layer(l, layer, at, eps);
+                curve.logical_duration()
             }
             _ => {
                 self.free_extra(l);
+                self.l_origin[l] = x;
                 self.l_target[l] = target;
                 self.l_layer[l] = Layer::start(&curve, at, x - target, vel.unwrap_or(v), eps);
+                curve.logical_duration()
             }
         }
     }
 
-    fn push_layer(&mut self, l: usize, layer: Layer, at: f64) {
+    #[inline]
+    fn lane_in_flight(&self, l: usize, at: f64) -> bool {
+        if self.l_layer[l].kind != Kind::Rest && self.l_layer[l].end > at {
+            return true;
+        }
+        let mut m = self.l_more[l];
+        while m != NONE {
+            if self.extra[m as usize].layer.end > at {
+                return true;
+            }
+            m = self.extra[m as usize].next;
+        }
+        false
+    }
+
+    fn push_layer(&mut self, l: usize, layer: Layer, at: f64, eps: Eps) {
         if layer.kind == Kind::Rest {
             return;
         }
@@ -73,7 +110,7 @@ impl AnimationStore {
             self.free_extra(l);
             let target = self.l_target[l];
             let curve = self.l_curve[l];
-            self.l_layer[l] = Layer::start(&curve, at, x - target, v, Eps { pos: 1e-4, vel: 1e-3 });
+            self.l_layer[l] = Layer::start(&curve, at, x - target, v, eps);
             return;
         }
         let idx = self.alloc_extra(Extra { layer, next: self.l_more[l] });
@@ -133,7 +170,7 @@ impl AnimationStore {
     pub(super) fn apply_due(&mut self, t: usize, now: f64) {
         let l0 = self.t_lane0[t] as usize;
         let n = self.t_n[t] as usize;
-        let eps = self.t_meta[t].class.eps(self.pixel_scale);
+        let default_eps = self.t_meta[t].class.eps(self.pixel_scale);
         for l in l0..l0 + n {
             loop {
                 let p = self.l_pending[l];
@@ -145,6 +182,10 @@ impl AnimationStore {
                 self.pending[p as usize].next = self.pending_free;
                 self.pending_free = p;
                 let vel = if ev.velocity.is_nan() { None } else { Some(ev.velocity) };
+                let eps = ev
+                    .rest_within
+                    .and_then(crate::curve::sanitize_rest_within)
+                    .map_or(default_eps, Eps::from_pos);
                 self.start_lane(l, ev.at, ev.target, ev.curve, ev.blend, vel, eps);
             }
         }
@@ -179,12 +220,14 @@ impl AnimationStore {
     pub(super) fn settle(&mut self, t: usize) {
         let l0 = self.t_lane0[t] as usize;
         let n = self.t_n[t] as usize;
-        for l in l0..l0 + n {
+        let range = l0..l0 + n;
+        for l in range.clone() {
             self.free_extra(l);
-            self.l_layer[l] = Layer::REST;
-            self.l_value[l] = self.l_target[l];
-            self.l_vel[l] = 0.0;
         }
+        self.l_layer[range.clone()].fill(Layer::REST);
+        self.l_origin[range.clone()].copy_from_slice(&self.l_target[range.clone()]);
+        self.l_value[range.clone()].copy_from_slice(&self.l_target[range.clone()]);
+        self.l_vel[range].fill(0.0);
         let m = self.t_meta[t];
         self.events.push(MotionEvent::Settled { track: self.id_of(t), node: m.node, prop: m.prop });
         self.take_token(t, true);
@@ -255,7 +298,7 @@ impl AnimationStore {
         velocity: Option<f32>,
     ) {
         let l = self.t_lane0[t] as usize + lane;
-        self.push_pending(l, Pending { at, target, velocity: velocity.unwrap_or(f32::NAN), curve, blend, next: NONE });
+        self.push_pending(l, Pending { at, target, velocity: velocity.unwrap_or(f32::NAN), curve, blend, rest_within: None, next: NONE });
     }
 
     pub(crate) fn cancel_track_pending(&mut self, t: usize) {
@@ -334,7 +377,7 @@ impl AnimationStore {
     }
 
     pub(super) fn free_track(&mut self, t: usize) {
-        if !self.t_meta[t].alive {
+        if !self.t_meta[t].is_alive() {
             return;
         }
         let l0 = self.t_lane0[t] as usize;
@@ -352,7 +395,7 @@ impl AnimationStore {
         self.lane_free[n].push(l0 as u32);
         // Removal cancels the animation: whoever waits on its completion hears so.
         self.take_token(t, false);
-        self.t_meta[t].alive = false;
+        self.t_meta[t].mark_dead();
         self.track_free.push(t as u32);
     }
 }

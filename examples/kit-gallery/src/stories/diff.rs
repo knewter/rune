@@ -2,6 +2,8 @@
 //! `DiffView::comment_filter`, `DiffView::file_header`, `DiffView::syntax_theme`, and
 //! edge-whitespace-ignoring `DiffOptions`.
 
+use std::fmt::Write as _;
+
 use rune::{Color, Cursor, El, col, icon, row, text};
 use rune_kit::diff::{DiffLabel, DiffMode, DiffOptions, DiffState, DiffView, FileDiff, FileStatus, FoldRow, LineKind, Side, parse};
 use rune_kit::syntax::{Syntax, SyntaxTheme};
@@ -16,7 +18,10 @@ rename to src/backoff.rs
 ";
 
 pub(crate) fn sample_diff() -> DiffState {
-    let middle: String = (4..=36).map(|i| format!("    let step_{i} = delay({i});\n")).collect();
+    let mut middle = String::new();
+    for i in 4..=36 {
+        writeln!(middle, "    let step_{i} = delay({i});").ok();
+    }
     let old = format!(
         "pub fn retry(tries: u32) -> u32 {{\n    let base = 100;\n    let cap = 1000;\n{middle}    base.min(cap)\n}}\n"
     );
@@ -180,6 +185,7 @@ pub(super) fn custom(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
 
     let mut view = DiffView::new(|s: &G| &s.diff_custom, |s: &mut G| &mut s.diff_custom).key("diff-custom");
     if custom_header {
+        let header_bg = c.layer_01;
         let muted = c.text_muted;
         let base = c.text_base;
         let faint = c.text_faint;
@@ -194,7 +200,7 @@ pub(super) fn custom(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
             let file = &s.diff_custom.files()[f];
             let full = file.path();
             let (dir, name) = match full.rsplit_once('/') {
-                Some((d, n)) => (format!("{d}/"), n.to_owned()),
+                Some((d, n)) => ([d, "/"].concat(), n.to_owned()),
                 None => (String::new(), full.to_owned()),
             };
             let status = match file.status {
@@ -209,13 +215,14 @@ pub(super) fn custom(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
                 .key(format!("custom-hdr-{f}"))
                 .w_full()
                 .h_full()
+                .fill(header_bg)
                 .px(10.0)
                 .gap(8.0)
                 .items_center()
                 .hover(hover)
                 .cursor(Cursor::Pointer)
                 .role("button")
-                .label(if collapsed { format!("Expand {full}") } else { format!("Collapse {full}") })
+                .label([if collapsed { "Expand " } else { "Collapse " }, full].concat())
                 .expanded(!collapsed)
                 .on_press(move |s: &mut G| s.diff_custom.set_collapsed(f, !collapsed))
                 .child(icon(if collapsed { tri_right } else { tri_down }, 14.0).color(muted));
@@ -331,7 +338,7 @@ pub(crate) fn scroll_bars_diff() -> DiffState {
 }
 
 /// `DiffView::scroll_bar(true)` and `DiffView::scroll_bar_styled` with both axes overflowing in
-/// unwrapped unified mode, switching to vertical-only when wrapped or split.
+/// unwrapped unified or split mode, switching to vertical-only when wrapped.
 pub(super) fn scroll_bars(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
     let c = &k.c;
     let enabled = !s.is("diff-sb-off");
@@ -395,8 +402,10 @@ pub(super) fn scroll_bars(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
 
     let hint = if !enabled {
         "Scroll bars disabled (default DiffView)"
-    } else if wrap || split {
-        "Wrapped / split mode: vertical scroll bar only, below the 44 pt sticky file header"
+    } else if wrap {
+        "Wrapped mode: vertical scroll bar only, below the 44 pt sticky file header"
+    } else if split {
+        "Unwrapped split mode: vertical and synchronized horizontal scroll bars with a clear bottom-right corner"
     } else {
         "Unwrapped unified mode: vertical and horizontal scroll bars with a clear bottom-right corner"
     };

@@ -58,7 +58,7 @@ fn a_selectable_texts_runs_say_its_words_and_still_point_at_its_drawn_bytes() {
     // A reader's character 4 is the code's "n" and character 9 the space after it: they map to
     // the drawn bytes there, past the padding and marks, and back again.
     let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("t")).unwrap();
-    let content = rt.tree.nodes[i].text.as_deref().unwrap().content.clone();
+    let content = rt.tree.nodes[i].text_spec().unwrap().content.clone();
     let (_, lines) = rt.core().a11y_lines(i).expect("its lines");
     assert_eq!(lines.len(), 1, "one line");
     let n_at = content.find("npm").unwrap();

@@ -9,7 +9,11 @@ use std::sync::OnceLock;
 use crate::FxBlend;
 use crate::pack::KINDS;
 
-pub(crate) const CLIP: &str = include_str!("../../rune/src/shaders/clip.wgsl");
+// Crate-local copy of `crates/rune/src/shaders/clip.wgsl` (kept byte-identical by
+// `tests::clip_wgsl_matches_rune`) so `rune-fx` builds without reaching outside its crate root
+// under name-version vendoring (e.g. Nix `importCargoLock`) or `cargo package`, while keeping
+// `rune-fx` free of a runtime dependency on `rune`.
+pub(crate) const CLIP: &str = include_str!("shaders/clip.wgsl");
 pub(crate) const COMMON: &str = include_str!("shaders/common.wgsl");
 pub(crate) const SOURCES: [(&str, &str); KINDS] = [
     ("glow", include_str!("shaders/glow.wgsl")),
@@ -56,13 +60,19 @@ pub(crate) struct Target {
 pub(crate) struct Pipes {
     device: wgpu::Device,
     layout: wgpu::PipelineLayout,
+    cache: Option<wgpu::PipelineCache>,
     modules: [OnceLock<wgpu::ShaderModule>; KINDS],
     targets: Vec<Target>,
 }
 
 impl Pipes {
-    pub(crate) fn new(device: &wgpu::Device, layout: wgpu::PipelineLayout, format: wgpu::TextureFormat) -> Pipes {
-        let mut pipes = Pipes { device: device.clone(), layout, modules: Default::default(), targets: Vec::new() };
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        layout: wgpu::PipelineLayout,
+        format: wgpu::TextureFormat,
+        cache: Option<wgpu::PipelineCache>,
+    ) -> Pipes {
+        let mut pipes = Pipes { device: device.clone(), layout, cache, modules: Default::default(), targets: Vec::new() };
         pipes.add(format);
         pipes
     }
@@ -113,7 +123,9 @@ impl Pipes {
             let (name, src) = SOURCES[kind];
             self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(name),
-                source: wgpu::ShaderSource::Wgsl(format!("{CLIP}\n{COMMON}\n{src}").into()),
+                // One exact-size allocation for the joined shader text, instead of `format!` regrowing
+                // from zero capacity.
+                source: wgpu::ShaderSource::Wgsl([CLIP, "\n", COMMON, "\n", src].concat().into()),
             })
         })
     }
@@ -134,7 +146,7 @@ impl Pipes {
                 targets: &[Some(wgpu::ColorTargetState { format, blend: Some(blend_state(blend)), write_mask: wgpu::ColorWrites::ALL })],
             }),
             multiview_mask: None,
-            cache: rune_staging::pipeline_cache::for_device(&self.device).as_ref(),
+            cache: self.cache.as_ref(),
         })
     }
 }
@@ -144,6 +156,7 @@ impl Pipes {
 pub(crate) struct Passes<const N: usize> {
     device: wgpu::Device,
     layout: wgpu::PipelineLayout,
+    cache: Option<wgpu::PipelineCache>,
     label: &'static str,
     source: &'static str,
     entries: [&'static str; N],
@@ -152,8 +165,20 @@ pub(crate) struct Passes<const N: usize> {
 }
 
 impl<const N: usize> Passes<N> {
-    pub(crate) fn new(device: &wgpu::Device, layout: wgpu::PipelineLayout, label: &'static str, source: &'static str, entries: [&'static str; N], format: wgpu::TextureFormat) -> Self {
-        Passes { device: device.clone(), layout, label, source, entries, format, built: OnceLock::new() }
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        layout: wgpu::PipelineLayout,
+        label: &'static str,
+        source: &'static str,
+        entries: [&'static str; N],
+        format: wgpu::TextureFormat,
+        cache: Option<wgpu::PipelineCache>,
+    ) -> Self {
+        Passes { device: device.clone(), layout, cache, label, source, entries, format, built: OnceLock::new() }
+    }
+
+    pub(crate) fn built(&self) -> usize {
+        if self.built.get().is_some() { N } else { 0 }
     }
 
     pub(crate) fn get(&self) -> &[wgpu::RenderPipeline; N] {
@@ -177,7 +202,7 @@ impl<const N: usize> Passes<N> {
                         targets: &[Some(wgpu::ColorTargetState { format: self.format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
                     }),
                     multiview_mask: None,
-                    cache: rune_staging::pipeline_cache::for_device(&self.device).as_ref(),
+                    cache: self.cache.as_ref(),
                 });
                 slots[i].set(pipeline).ok();
             });

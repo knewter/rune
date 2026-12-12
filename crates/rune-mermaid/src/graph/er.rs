@@ -3,14 +3,15 @@
 
 use std::collections::HashMap;
 
-use rune::{Color, TextStyle};
+use rune::Color;
 
 use super::lenient::{Lenient, Reader};
 use crate::canvas::{Measured, Scene, measure_wrap};
-use crate::layout::draw::{Dir, DrawNode, ENTITY_PAD, Edge, Head, Line, draw_layered, entity_row_h};
+use crate::chart::{bold, small};
+use crate::layout::draw::{Dir, DrawNode, ENTITY_PAD, Edge, EntityNode, Head, Line, draw_layered, entity_row_h};
 use crate::error::{ParseFail, SourceLine};
 use crate::layout::layered::Spacing;
-use crate::{DiagramStyle, EdgeStyle, Hover, NodeStyle, StyleSheet, clean, clean_quoted, statements};
+use crate::{DiagramStyle, EdgeStyle, Hover, NodeStyle, StyleSheet, clean, clean_quoted, keyword, parse_title_rest, statements};
 
 #[derive(Debug)]
 pub(crate) struct Entity {
@@ -117,11 +118,10 @@ impl Parser {
             self.d.entities[idx].attrs.push(attr);
             return Some(());
         }
-        let word = s.split(|c: char| c.is_whitespace() || c == ':').next().unwrap_or("");
+        let word = keyword(s);
         match word {
             "title" => {
-                let t = clean_quoted(s["title".len()..].trim());
-                if !t.is_empty() {
+                if let Some(t) = parse_title_rest(s) {
                     self.d.title = Some(t);
                 }
                 return Some(());
@@ -272,7 +272,16 @@ fn worded(s: &str) -> Option<(&str, Head, Line, Head, &str)> {
 }
 
 fn card(s: &str) -> Option<Head> {
-    Some(match s.to_ascii_lowercase().as_str() {
+    let bytes = s.as_bytes();
+    if !s.is_ascii() || bytes.len() > 16 {
+        return None;
+    }
+    let mut buf = [0u8; 16];
+    for (dst, &b) in buf.iter_mut().zip(bytes) {
+        *dst = b.to_ascii_lowercase();
+    }
+    let lower = std::str::from_utf8(&buf[..bytes.len()]).ok()?;
+    Some(match lower {
         "only one" | "1" | "one" | "exactly one" => Head::OnlyOne,
         "zero or one" | "one or zero" => Head::ZeroOrOne,
         "one or more" | "one or many" | "many(1)" | "1+" => Head::OneOrMore,
@@ -297,7 +306,8 @@ fn last_token(s: &str) -> Option<(&str, &str)> {
         let start = rest.rfind('"')?;
         return Some((&s[..start], &s[start..]));
     }
-    let start = s.rfind(char::is_whitespace)? + 1;
+    let (at, ws) = s.char_indices().rfind(|(_, c)| c.is_whitespace())?;
+    let start = at + ws.len_utf8();
     Some((&s[..start], &s[start..]))
 }
 
@@ -349,8 +359,8 @@ fn generics(s: &str) -> String {
 const SPACING: Spacing = Spacing { node: 40.0, rank: 52.0, cluster: 16.0 };
 
 pub(crate) fn draw(d: &ErDiagram, paint: &DiagramStyle, hover: Option<(Hover, Color)>) -> Option<Scene> {
-    let head_font = TextStyle { weight: 600.0, ..paint.font };
-    let row_font = TextStyle { size: paint.font.size - 1.0, line_height: paint.font.line_height - 2.0, ..paint.font };
+    let head_font = bold(paint.font);
+    let row_font = small(paint);
     let nodes: Vec<DrawNode> = d
         .entities
         .iter()
@@ -373,11 +383,11 @@ pub(crate) fn draw(d: &ErDiagram, paint: &DiagramStyle, hover: Option<(Hover, Co
             let table: f32 = cols.iter().sum();
             let w = table.max(name.size[0] + 28.0).max(90.0);
             // The last filled column takes up any slack.
-            if let Some(last) = cols.iter_mut().rev().find(|w| **w > 0.0) {
+            if let Some(last) = cols.iter_mut().rfind(|w| **w > 0.0) {
                 *last += w - table;
             }
             let h = name.size[1] + ENTITY_PAD[1] * 2.0 + rows.iter().map(|r| entity_row_h(r)).sum::<f32>();
-            DrawNode::Entity { name, rows, cols, size: [w, h.max(36.0)], style: e.style }
+            DrawNode::Entity(Box::new(EntityNode { name, rows, cols, size: [w, h.max(36.0)], style: e.style }))
         })
         .collect();
     draw_layered(d.dir, &nodes, &d.edges, &[], &SPACING, paint, hover)

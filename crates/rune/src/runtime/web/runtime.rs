@@ -13,10 +13,115 @@ pub(crate) struct CredentialPeer {
     pub html_type: &'static str,
 }
 
+/// Which hidden browser text proxy mode the web bridge should activate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebImeTarget {
+    /// No editable text field or app-drawn `El::ime_cursor` is active; park hidden proxies.
+    None,
+    /// A built-in editable `text_input` has keyboard focus (`mirror.key` carries its path).
+    Field,
+    /// An app-drawn editor owns an active `El::ime_cursor` with no `text_input` focused.
+    AppCursor,
+}
+
+/// Chooses the active web text-proxy target from runtime focus and IME area flags.
+///
+/// A focused built-in `text_input` always takes precedence (even when read-only, disabled, or
+/// secure), preventing an unrelated `El::ime_cursor` from claiming the hidden textarea.
+pub(crate) fn classify_web_ime_target(
+    has_focused_input: bool,
+    has_editable_focus: bool,
+    has_ime_area: bool,
+    has_secure_focus: bool,
+) -> WebImeTarget {
+    if has_editable_focus {
+        WebImeTarget::Field
+    } else if !has_focused_input && !has_secure_focus && has_ime_area {
+        WebImeTarget::AppCursor
+    } else {
+        WebImeTarget::None
+    }
+}
+
+/// Parses a browser `{ kind: "ime", phase, ... }` event from the hidden app-IME textarea proxy
+/// into a Rune [`Ime`](crate::Ime), converting UTF-16 preedit selection offsets into validated
+/// UTF-8 byte offsets (falling back to the end of `text` if an offset is out of range or splits
+/// a surrogate pair).
+pub(crate) fn parse_web_ime_event(event: &serde_json::Value) -> Option<crate::Ime> {
+    match event["phase"].as_str()? {
+        "enabled" => Some(crate::Ime::Enabled),
+        "disabled" => Some(crate::Ime::Disabled),
+        "preedit" => {
+            let text = event["text"].as_str().unwrap_or_default().to_owned();
+            if text.is_empty() {
+                return Some(crate::Ime::Preedit(String::new(), None, Vec::new()));
+            }
+            let utf16 = |k: &str| event[k].as_u64().and_then(|n| usize::try_from(n).ok());
+            let cursor = match utf16("start").zip(utf16("end")) {
+                Some((s, e)) => match byte_at(&text, s).zip(byte_at(&text, e)) {
+                    Some((a, b)) => Some((a.min(b), a.max(b))),
+                    None => Some((text.len(), text.len())),
+                },
+                None => Some((text.len(), text.len())),
+            };
+            Some(crate::Ime::Preedit(text, cursor, Vec::new()))
+        }
+        "commit" => {
+            let text = event["text"].as_str().filter(|s| !s.is_empty())?.to_owned();
+            Some(crate::Ime::Commit(text))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a parsed browser app-IME event should be queued into `RuntimeCore::ime`.
+///
+/// In-flight app compositions may still finish (`Commit`, empty `Preedit`, or `Disabled`) after
+/// focus moves to a built-in `text_input`, matching native `run_ime`; stale non-empty preedits,
+/// commits without an open composition, and late `Enabled` notifications are dropped so they
+/// never leak into a focused `text_input`.
+pub(crate) fn should_accept_web_ime(
+    ime: &crate::Ime,
+    target: WebImeTarget,
+    app_composing: bool,
+) -> bool {
+    match ime {
+        crate::Ime::Enabled => target == WebImeTarget::AppCursor,
+        crate::Ime::Disabled => true,
+        crate::Ime::Preedit(text, ..) => {
+            target == WebImeTarget::AppCursor || (text.is_empty() && app_composing)
+        }
+        crate::Ime::Commit(_) => target == WebImeTarget::AppCursor || app_composing,
+        crate::Ime::Select(_) => false,
+        // An embedding host's whole-field replacement (Android's `InputConnection`); the web
+        // host never sends one, so a stray one is dropped like a stray `Select`.
+        crate::Ime::Replace { .. } => false,
+    }
+}
+
+/// Resolves whether `sync_input` should invoke `activate()` for the post-frame runtime state,
+/// treating an active app-drawn `El::ime_cursor` like an editable field for `IfFieldFocused`
+/// while never stealing focus from an open pop-up menu.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn should_activate_web(
+    activate: crate::input::host_events::WebActivate,
+    rt: &RuntimeCore,
+) -> bool {
+    if rt.popup_menu().is_some() {
+        return false;
+    }
+    match activate {
+        crate::input::host_events::WebActivate::Never => false,
+        crate::input::host_events::WebActivate::Always => true,
+        crate::input::host_events::WebActivate::IfFieldFocused => rt.web_has_text_proxy_focus(),
+    }
+}
+
 /// The last context sent to the DOM. Secure text never enters this cache.
 #[derive(Default)]
 pub(crate) struct Mirror {
     pub key: String,
+    pub app_ime: bool,
     pub text: String,
     /// UTF-8 byte offset in the model; DOM offsets are UTF-16 relative to this window.
     pub base: usize,
@@ -25,8 +130,10 @@ pub(crate) struct Mirror {
     pub secure: bool,
     pub single_line: bool,
     pub input_mode: crate::InputMode,
+    pub enter_key_hint: Option<crate::EnterKeyHint>,
     pub autofill: Option<crate::Autofill>,
     pub peer: Option<CredentialPeer>,
+    pub test_id: String,
     /// True after the browser mutates the hidden input outside a Rust sync (a DOM edit or a
     /// deferred composition sync), so the next diff resyncs even if the model matches the cache.
     stale: bool,
@@ -89,22 +196,27 @@ impl Mirror {
 
     #[cfg(test)]
     fn update(&mut self, key: &str, edit: Option<&crate::TextEdit>) -> bool {
-        self.update_with(key, edit, false, crate::InputMode::Text, None, None)
+        self.update_with(key, edit, false, crate::InputMode::Text, None, None, None, "", false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_with(
         &mut self,
         key: &str,
         edit: Option<&crate::TextEdit>,
         single_line: bool,
         input_mode: crate::InputMode,
+        enter_key_hint: Option<crate::EnterKeyHint>,
         autofill: Option<crate::Autofill>,
         peer: Option<CredentialPeer>,
+        test_id: &str,
+        app_ime: bool,
     ) -> bool {
         let secure = edit.is_some_and(|e| e.is_secure());
         let (base, text, anchor, focus) = edit.filter(|_| !secure).map(|e| whole_lines(e, context_window(e))).unwrap_or((0, "", 0, 0));
         if !self.stale
             && self.key == key
+            && self.app_ime == app_ime
             && self.base == base
             && self.text == text
             && self.anchor == anchor
@@ -112,17 +224,22 @@ impl Mirror {
             && self.secure == secure
             && self.single_line == single_line
             && self.input_mode == input_mode
+            && self.enter_key_hint == enter_key_hint
             && self.autofill == autofill
             && self.peer == peer
+            && self.test_id == test_id
         {
             return false;
         }
         self.stale = false;
         self.key.clear(); self.key.push_str(key);
+        self.app_ime = app_ime;
         self.text.clear(); self.text.push_str(text);
         self.base = base; self.anchor = anchor; self.focus = focus; self.secure = secure;
-        self.single_line = single_line; self.input_mode = input_mode; self.autofill = autofill;
+        self.single_line = single_line; self.input_mode = input_mode;
+        self.enter_key_hint = enter_key_hint; self.autofill = autofill;
         self.peer = peer;
+        self.test_id.clear(); self.test_id.push_str(test_id);
         true
     }
 }
@@ -143,10 +260,10 @@ impl RuntimeCore {
     /// frame inside that event. The rest (a move's hover, enter and leave, what a frame reports
     /// for the next: layout, visibility, rows shown, a selection's change) waits for the display.
     fn web_needs_event(action: &Action) -> bool {
-        matches!(action, Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..) | Action::AnyPress(..) | Action::Link(..) | Action::LinkSecondary(..)
-            | Action::SecondaryPress(..) | Action::SecondaryRepost { .. } | Action::Drag(..) | Action::DragRepeat(..) | Action::DragStart(_) | Action::DragEnd(..) | Action::EdgeDrag(..) | Action::Swipe(..) | Action::Dismiss(_)
-            | Action::FieldMenu(..) | Action::Files(_) | Action::Paste(..) | Action::ClipboardRead(..) | Action::FileDialog(..) | Action::Key { .. }
-            | Action::KeyUp(_) | Action::Physical(..) | Action::Focus(..) | Action::FocusControl(_) | Action::Blur
+        matches!(action, Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..) | Action::ModifiedPress(..) | Action::AnyPress(..) | Action::Link(..) | Action::LinkSecondary(..)
+            | Action::SecondaryPress(..) | Action::SecondaryRepost { .. } | Action::LongPress(..) | Action::LongPressDrag(..) | Action::Drag(..) | Action::DragRepeat(..) | Action::DragStart(_) | Action::DragEnd(..) | Action::EdgeDrag(..) | Action::Swipe(..) | Action::Touch(..) | Action::GestureArena(..) | Action::Dismiss(_) | Action::ScrimWheelDismiss(_)
+            | Action::FieldMenu(..) | Action::Files(_) | Action::Paste(..) | Action::ClipboardRead(..) | Action::PrimarySelectionRead(..) | Action::ClipboardFormats(..) | Action::ClipboardFormatRead(..) | Action::FileDialog(..) | Action::UserPresence(..) | Action::Key { .. }
+            | Action::KeyUp(_) | Action::Keymap(_) | Action::Physical(..) | Action::Focus(..) | Action::FocusControl(_) | Action::Blur | Action::HostBlur(_)
             | Action::A11y(_, crate::a11y::actions::A11yAct::CustomAction(_)))
     }
 
@@ -161,14 +278,17 @@ impl RuntimeCore {
     /// wait for the display's. False, with nothing run, when any other such action is queued or
     /// a focus is already asked for.
     pub(crate) fn web_focus_field(&mut self, app: &mut dyn AppDriver) -> bool {
-        if self.commit.relayout || self.kbd.focus_request.is_some() || self.frame.pending.focus_to.is_some() { return false; }
+        if self.commit.relayout || self.kbd.focus_request.is_some() || self.frame.pending.cold().is_some_and(|cold| cold.focus_to.is_some()) { return false; }
         let needs: Vec<usize> = self.frame.queue.iter().enumerate().filter(|(_, a)| Self::web_needs_event(a)).map(|(i, _)| i).collect();
         let [pos] = needs[..] else { return false };
         if !matches!(self.frame.queue.iter().nth(pos), Some(Action::Focus(..))) { return false; }
         let mut tx = self.transaction(app);
-        let action = self.frame.queue.remove(pos);
-        let changed = self.run_action(app, action, &mut tx);
-        self.commit.dirty |= changed;
+        let queued = self.frame.queue.remove_queued(pos);
+        let res = self.run_action(app, queued.action, queued.press_activation, queued.mods_snapshot, &mut tx);
+        self.commit.dirty |= res.ran;
+        if res.shared {
+            app.notify_state_changed();
+        }
         merge(&mut self.frame.pending, tx);
         true
     }
@@ -178,24 +298,28 @@ impl RuntimeCore {
     /// (a handler that asked for the clipboard, a link, focus or a selection).
     pub(crate) fn web_edit_context(&mut self, app: &mut dyn AppDriver, mirror: &mut Mirror) -> Option<bool> {
         let tx = &self.frame.pending;
-        if self.web_release_needs_frame() || self.kbd.focus_request.is_some() || tx.blur || tx.focus_to.is_some() || tx.select.is_some() || !tx.keys.is_empty()
-            || tx.copy.is_some() || tx.paste || !tx.clipboard_reads.is_empty() || !tx.pick_reads.is_empty()
-            || !tx.open_urls.is_empty() || !tx.open_paths.is_empty() || !tx.url_schemes.is_empty() || !tx.file_dialogs.is_empty() || !tx.popups.is_empty() || tx.field_menu_resolution.is_some() || tx.popup_menu_resolution.is_some() || tx.clear_secret {
+        if self.web_release_needs_frame() || self.kbd.focus_request.is_some() || tx.blur
+            || tx.cold().is_some_and(|cold| cold.focus_to.is_some() || cold.select.is_some() || !cold.keys.is_empty() || !cold.dispatch_actions.is_empty() || cold.keymap_op.is_some()
+                || cold.copy.is_some() || cold.paste > 0 || !cold.clipboard_reads.is_empty() || !cold.primary_selection_reads.is_empty() || !cold.clipboard_formats_reads.is_empty() || !cold.clipboard_format_reads.is_empty() || !cold.primary_format_reads.is_empty() || !cold.pick_reads.is_empty() || !cold.gpu_resource_reads.is_empty() || cold.release_damage_copy || cold.cold_trim || !cold.highlight_reads.is_empty()
+                || !cold.open_urls.is_empty() || !cold.history_urls.is_empty() || !cold.open_paths.is_empty() || !cold.url_schemes.is_empty() || !cold.file_dialogs.is_empty() || !cold.shares.is_empty() || !cold.user_presence.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || !cold.anim_completions.is_empty() || !cold.popups.is_empty() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.clear_secret || cold.full_screen.is_some()) {
             return None;
         }
         if self.focused_input_read_only() || self.focused_input_disabled() { return None; }
         let input = self.focused_input()?;
         let access = input.access.clone()?;
-        let (single_line, input_mode, autofill) = (input.single_line, input.input_mode, input.autofill);
+        let (single_line, input_mode, enter_key_hint, autofill) =
+            (input.single_line, input.input_mode, input.enter_key_hint, input.autofill);
         let peer = self.focused_index().and_then(|idx| self.web_credential_peer(idx));
+        let test_id = self.focused_input_test_id();
         let key = self.kbd.focus.path()?;
-        Some(mirror.update_with(key, Some(access(app.states())), single_line, input_mode, autofill, peer))
+        let edit = access(app.states())?;
+        Some(mirror.update_with(key, Some(edit), single_line, input_mode, enter_key_hint, autofill, peer, test_id, false))
     }
 
     fn credential_scope(&self, idx: usize) -> Option<usize> {
-        std::iter::successors(self.tree.nodes[idx].parent, |&p| self.tree.nodes[p].parent).find(|&p| {
+        std::iter::successors(self.tree.nodes[idx].parent(), |&p| self.tree.nodes[p].parent()).find(|&p| {
             let n = &self.tree.nodes[p];
-            n.role == "form" || n.role == "dialog" || n.role == "alertdialog"
+            n.role() == "form" || n.role() == "dialog" || n.role() == "alertdialog"
         })
     }
 
@@ -210,7 +334,7 @@ impl RuntimeCore {
         let eligible = |j: usize| -> Option<&crate::el::InputSpec> {
             if j == focused_idx { return None; }
             let node = &self.tree.nodes[j];
-            if node.inert || self.node_disabled(j) || self.is_node_read_only(j) { return None; }
+            if node.inert() || self.node_disabled(j) || self.is_node_read_only(j) { return None; }
             if self.credential_scope(j) != scope { return None; }
             let inp = node.input.as_deref()?;
             if inp.access.is_none() || matches!(inp.autofill, Some(crate::Autofill::Off | crate::Autofill::OneTimeCode)) {
@@ -236,7 +360,7 @@ impl RuntimeCore {
                 };
                 if prefer {
                     best = Some((prio, j, CredentialPeer {
-                        key: self.tree.nodes[j].path.clone(),
+                        key: self.tree.nodes[j].path.to_string(),
                         secure: false,
                         autofill,
                         html_type,
@@ -253,7 +377,7 @@ impl RuntimeCore {
                 let Some(inp) = eligible(j) else { continue };
                 if !inp.edit.is_secure() { continue; }
                 let peer = CredentialPeer {
-                    key: self.tree.nodes[j].path.clone(),
+                    key: self.tree.nodes[j].path.to_string(),
                     secure: true,
                     autofill: inp.autofill.map_or("current-password", crate::Autofill::as_html),
                     html_type: "password",
@@ -273,6 +397,37 @@ impl RuntimeCore {
             && self.focused_input().is_some_and(|i| i.access.is_some())
     }
 
+    fn focused_input_test_id(&self) -> &str {
+        self.focused_index()
+            .and_then(|idx| self.tree.nodes.get(idx))
+            .filter(|n| n.role() != "combobox")
+            .and_then(|n| n.a11y.more.as_deref())
+            .and_then(|m| m.test_id.as_deref())
+            .unwrap_or("")
+    }
+
+    /// Classifies which hidden browser text proxy mode should be active for the current frame.
+    pub(crate) fn web_ime_target(&self) -> WebImeTarget {
+        classify_web_ime_target(
+            self.focused_input().is_some(),
+            self.web_has_editable_focus(),
+            self.ime_area.is_some(),
+            self.has_secure_focus(),
+        )
+    }
+
+    /// Whether an app-drawn [`El::ime_cursor`](crate::El::ime_cursor) owns the web IME proxy
+    /// (drawn `ime_area` present with no built-in `text_input` focused).
+    pub(crate) fn web_has_app_ime(&self) -> bool {
+        self.web_ime_target() == WebImeTarget::AppCursor
+    }
+
+    /// Whether either a built-in editable `text_input` or an app-drawn `El::ime_cursor` wants DOM
+    /// focus on the hidden browser text proxy.
+    pub(crate) fn web_has_text_proxy_focus(&self) -> bool {
+        self.web_ime_target() != WebImeTarget::None
+    }
+
     pub(crate) fn web_context(&self, mirror: &mut Mirror) -> bool {
         match self.focused_input().filter(|i| i.access.is_some() && !self.focused_input_read_only() && !self.focused_input_disabled()) {
             Some(input) => {
@@ -282,22 +437,58 @@ impl RuntimeCore {
                     Some(&input.edit),
                     input.single_line,
                     input.input_mode,
+                    input.enter_key_hint,
                     input.autofill,
                     peer,
+                    self.focused_input_test_id(),
+                    false,
                 )
             }
-            None => mirror.update_with("", None, false, crate::InputMode::Text, None, None),
+            None => mirror.update_with("", None, false, crate::InputMode::Text, None, None, None, "", self.web_has_app_ime()),
         }
+    }
+
+    /// Queues a browser `{ kind: "ime", phase, ... }` event for an app-drawn `El::ime_cursor`
+    /// editor when accepted by [`should_accept_web_ime`]. Returns whether an event was queued.
+    pub(crate) fn web_ime(&mut self, app: &dyn AppDriver, event: &serde_json::Value) -> bool {
+        let Some(ime) = parse_web_ime_event(event) else { return false };
+        if !should_accept_web_ime(&ime, self.web_ime_target(), self.app_ime_composing(app)) {
+            return false;
+        }
+        self.ime(ime);
+        true
     }
 
     /// Blurs the focused editable field when the browser's hidden input lost DOM focus externally
     /// (for example, iOS keyboard dismissal or focus moving outside the canvas). Matches `key` so
     /// a stale blur never clears a field that took focus afterwards.
     pub(crate) fn web_field_blur(&mut self, key: &str) -> bool {
+        self.web_field_blur_with_escape(key, false)
+    }
+
+    /// Like [`Self::web_field_blur`], also firing `on_focus_exit(FocusExit::Escape)` when
+    /// triggered by an unhandled `Escape` under `App::preserve_host_focus(true)`.
+    pub(crate) fn web_field_blur_with_escape(&mut self, key: &str, escape: bool) -> bool {
         if key.is_empty() || self.kbd.focus.path() != Some(key) || self.focused_input().is_none() {
             return false;
         }
-        self.frame.queue.push(Action::Blur);
+        self.frame.queue.push(Action::HostBlur(escape.then_some(crate::FocusExit::Escape)));
+        true
+    }
+
+    /// Blurs any focused Rune control when the canvas lost DOM focus to an external host element
+    /// under `App::preserve_host_focus(true)`.
+    pub(crate) fn web_canvas_blur(&mut self) -> bool {
+        self.web_canvas_blur_with_escape(false)
+    }
+
+    /// Like [`Self::web_canvas_blur`], also firing `on_focus_exit(FocusExit::Escape)` when
+    /// triggered by an unhandled `Escape` under `App::preserve_host_focus(true)`.
+    pub(crate) fn web_canvas_blur_with_escape(&mut self, escape: bool) -> bool {
+        if !self.has_focus() {
+            return false;
+        }
+        self.frame.queue.push(Action::HostBlur(escape.then_some(crate::FocusExit::Escape)));
         true
     }
 
@@ -305,9 +496,7 @@ impl RuntimeCore {
         let flag = |key: &str| event[key].as_bool().unwrap_or(false);
         let mods = crate::input::key_table::web_mods(flag("shift"), flag("ctrl"), flag("alt"), flag("meta"));
         let name = event["key"].as_str().unwrap_or_default();
-        let code = event["code"].as_str().filter(|c| !c.is_empty() && !c.contains('+'))
-            .and_then(|c| c.parse::<crate::Shortcut>().ok())
-            .map(|s| s.physical_key());
+        let code = event["code"].as_str().and_then(crate::input::key_table::physical_key_from_dom);
         let key = match crate::input::key_table::named_key_from_str(name) {
             Some(crate::Key::Media(_)) if !self.kbd.media_keys => return false,
             Some(key) => key,
@@ -322,7 +511,7 @@ impl RuntimeCore {
                     _ => return false,
                 }
             }
-            None if !self.web_has_editable_focus() => {
+            None if !self.web_has_editable_focus() || self.autoscroll_active() => {
                 let mut chars = name.chars();
                 match (chars.next(), chars.next()) {
                     (Some(c), None) if !c.is_control() => crate::Key::Text(name.into()),
@@ -333,14 +522,14 @@ impl RuntimeCore {
         };
         let base = crate::window::web_key_base_str(name, mods);
         let event_key = crate::KeyEvent { key, mods };
-        let activate = event_key.key == crate::Key::Tab || !self.web_has_editable_focus();
+        let activate = event_key.key == crate::Key::Tab || !self.web_has_text_proxy_focus();
         let repeat = flag("repeat");
         if let Some(key) = code {
             // Only Space or stray non-editing keys reach here as text (ordinary field typing
             // arrives via `web_edit`), so `base` is the unmodified key when known.
             let text = match &event_key.key { crate::Key::Text(t) => Some(t.clone()), _ => None };
             let consumed_mods = crate::window::consumed_from(false, mods, text.as_deref(), base.map(String::from).as_deref());
-            self.physical_then(app, crate::PhysicalInput::Key { key, mods, pressed: true, repeat, text, consumed_mods }, Some(event_key), base, None);
+            self.physical_then_with_modifier(app, crate::PhysicalInput::Key { key, mods, pressed: true, repeat, text, consumed_mods }, Some(event_key), base, None, None);
         } else if repeat {
             self.repeat_key(event_key);
         } else {
@@ -382,9 +571,9 @@ impl RuntimeCore {
         let Some(focused_idx) = self.focused_index() else { return };
         let Some(peer) = self.web_credential_peer(focused_idx) else { return };
         if peer.key != key || peer.secure != secure { return; }
-        let Some(peer_idx) = self.tree.nodes.iter().position(|n| n.path == key) else { return };
+        let Some(peer_idx) = self.tree.find_path(key, |_| true) else { return };
         if self.node_disabled(peer_idx) || self.is_node_read_only(peer_idx) { return; }
-        let Some((access, change, selection_change, single_line, revealed_override, line_home_end_override)) =
+        let Some((access, change, selection_change, single_line, revealed_override, line_home_end_override, input_budget)) =
             self.tree.nodes[peer_idx].input.as_deref().and_then(|i| {
                 if i.edit.is_secure() != secure { return None; }
                 Some((
@@ -394,36 +583,34 @@ impl RuntimeCore {
                     i.single_line,
                     i.revealed_override,
                     i.line_home_end_override,
+                    i.input_budget,
                 ))
             })
         else { return };
-        let mut tx = self.transaction(app);
-        {
-            let edit = access(app.states());
+        let Some((changed, before_sel, after_sel)) = access(app.states()).map(|edit| {
             edit.set_single_line(single_line);
             if secure && !edit.is_secure() { edit.set_secure(true); }
             if let Some(rev) = revealed_override { edit.set_revealed(rev); }
             if let Some(lhe) = line_home_end_override { edit.set_line_home_end(lhe); }
-        }
-        let before = zeroize::Zeroizing::new(access(app.states()).text.clone());
-        let before_sel = {
-            let e = access(app.states());
-            (e.anchor, e.focus)
-        };
-        {
-            let edit = access(app.states());
+            let before = zeroize::Zeroizing::new(edit.text.clone());
+            let before_sel = (edit.anchor, edit.focus);
+            let prev_budget = input_budget.map(|b| {
+                let prev = edit.input_budget();
+                edit.set_input_budget(Some(b));
+                prev
+            });
             let len = edit.text.len();
             edit.set_selection(0, len);
-            let _ = edit.paste(&text);
-        }
-        let changed = before.as_str() != access(app.states()).text.as_str();
-        let after_sel = {
-            let e = access(app.states());
-            (e.anchor, e.focus)
-        };
+            drop(edit.paste(&text));
+            if let Some(prev) = prev_budget {
+                edit.set_input_budget(prev);
+            }
+            (before.as_str() != edit.text.as_str(), before_sel, (edit.anchor, edit.focus))
+        }) else { return };
+        let mut tx = self.transaction(app);
         if changed {
             if let Some(cb) = change { cb(app.states(), &mut tx); }
-            access(app.states()).mark_edited();
+            if let Some(edit) = access(app.states()) { edit.mark_edited(); }
             self.commit.dirty = true;
         }
         if before_sel != after_sel {
@@ -461,8 +648,17 @@ impl RuntimeCore {
                     edit.ime(&Ime::Preedit(text.to_owned(), Some((text.len(), text.len())), Vec::new()));
                     return EditOutcome::default();
                 }
-                edit.insert(text);
-                if snapped { return EditOutcome::default(); }
+                let from = base + a;
+                let expected_len = edit.text.len().saturating_sub(b - a).saturating_add(text.len());
+                edit.insert_user(text);
+                // Keep `insert_user`'s caret when pill snapping, `max_len`/`input_budget`
+                // clamping or rejection (including equal-UTF-8-byte replacements), single-line
+                // stripping, or multi-caret editing diverged from the browser's optimistic edit.
+                let applied = edit.text.len() == expected_len
+                    && edit.text.get(from..from.saturating_add(text.len())) == Some(text);
+                if snapped || !applied {
+                    return EditOutcome::default();
+                }
             }
             if let Some((anchor, focus)) = number("anchor").zip(number("focus"))
                 && let Some((a, f)) = byte_at(&edit.text[base..], anchor).zip(byte_at(&edit.text[base..], focus)) {
@@ -480,3 +676,11 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "ime_tests.rs"]
+mod ime_tests;
+
+#[cfg(test)]
+#[path = "mobile_input_tests.rs"]
+mod mobile_input_tests;

@@ -2,15 +2,26 @@
 //! Markdown with (`@pierre/highlights`, Apache-2.0), as Rust.
 //!
 //! Highlights is a set of hand-written lexers, one per language (80 of them), shipped as one
-//! WebAssembly module. `build.rs` translates that module, `vendor/highlights.wasm`, to Rust at
-//! build time: the same lexers run natively, with no WebAssembly runtime, on every target Rune
-//! builds for (web included), and give the very tokens the desktop app draws.
+//! WebAssembly module. On native and non-browser targets, `build.rs` translates
+//! `vendor/highlights.wasm` to Rust at build time so the lexers run with no WebAssembly runtime.
+//! On browser `wasm32-unknown-unknown`, `build.rs` omits the generated Rust translation and
+//! fetches `highlights.wasm` on demand via the browser's native `WebAssembly` engine (delegating
+//! to [`Lang::AUTO`] until ready), producing the exact same tokens while keeping the main web
+//! bundle small.
+//!
+//! Use [`HighlightSession`] for incremental, viewport-prioritized highlighting of documents of
+//! any size (arbitrary edits, streaming appends, explicit `Pending` / `Plain` / `Ready` line
+//! status, exact `memory_bytes()` accounting). Use [`Highlighter`] only for tiny stateless
+//! one-shot snippets where reusing a single linear-memory buffer avoids allocating a fresh
+//! session per call.
 //!
 //! ```
-//! use rune_highlights::{Highlighter, Lang};
-//! let mut h = Highlighter::new();
-//! let lang = Lang::from_name("kotlin").unwrap();
-//! for (range, token) in h.highlight(lang, "val x = 1") {
+//! use rune_highlights::{HighlightSession, Lang};
+//! let mut session = HighlightSession::new(Lang::from_name("kotlin").unwrap(), "val x = 1");
+//! session.flush();
+//! let mut tokens = Vec::new();
+//! let _ = session.line_tokens_into(0, &mut tokens);
+//! for (range, token) in tokens {
 //!     println!("{range:?} {}", token.name()); // 0..4 keyword, ...
 //! }
 //! ```
@@ -20,14 +31,49 @@
 //!
 //! **Cost.** About 0.1 to 0.6 ms per thousand lines in an optimised build, linear in the
 //! source, and the module's memory (three 64 KiB pages, plus room for the source and its
-//! tokens) per [`Highlighter`].
+//! tokens) per [`HighlightSession`] or [`Highlighter`].
 
 #![forbid(unsafe_code)]
 
+mod auto;
 mod env;
 mod langs;
 mod rt;
+mod session;
+#[cfg(test)]
+mod session_tests;
+#[cfg(test)]
+mod tests;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod wasm_host;
+mod web_state;
+#[cfg(test)]
+mod web_state_tests;
 
+pub use session::EditError;
+pub use session::EditReport;
+pub use session::HighlightSession;
+pub use session::LEXER_DIGEST;
+pub use session::LineBytePos;
+pub use session::LineChange;
+pub use session::LineEnding;
+pub use session::LineStatus;
+pub use session::LineTokens;
+pub use session::SessionConfig;
+pub use session::SessionEdit;
+pub use session::SessionPhase;
+pub use session::SessionStamp;
+pub use session::StepBudget;
+pub use session::StepResult;
+pub use session::Utf16Pos;
+pub use web_state::set_web_highlights_url;
+pub use web_state::set_web_waker;
+pub use web_state::web_ready_generation;
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) use wasm_host::Wasm;
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 include!(concat!(env!("OUT_DIR"), "/highlights.rs"));
 
 use std::ops::Range;
@@ -35,24 +81,52 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use rt::PAGE;
 
-/// A language Highlights lexes, or [`Lang::PLAIN`].
+/// A language Highlights lexes, [`Lang::AUTO`], or [`Lang::PLAIN`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Lang(u8);
+
+const AUTO_ID: u8 = u8::MAX;
 
 impl Lang {
     /// Text without a lexer: no tokens.
     pub const PLAIN: Lang = Lang(0);
+    /// Universal lexical fallback for unrecognized programming languages.
+    pub const AUTO: Lang = Lang(AUTO_ID);
 
     /// The language `name` names, ignoring ASCII case: Highlights' names and aliases (`ts`,
     /// `typescript`, `c++`, `dockerfile`, `text`), as its `isSupportedLanguage` accepts them.
     pub fn from_name(name: &str) -> Option<Lang> {
-        let name = name.to_ascii_lowercase();
-        langs::ALIASES.binary_search_by(|(k, _)| (*k).cmp(name.as_str())).ok().map(|i| Lang(langs::ALIASES[i].1))
+        let lower = || name.bytes().map(|b| b.to_ascii_lowercase());
+        langs::ALIASES.binary_search_by(|(k, _)| k.bytes().cmp(lower())).ok().map(|i| Lang(langs::ALIASES[i].1))
     }
 
-    /// The language's main name (`typescript`, `cpp`, `plain`).
+    /// Resolves a code language tag or alias, ignoring ASCII case and surrounding ASCII
+    /// whitespace: returns Highlights' dedicated lexer when [`Self::from_name`] matches one,
+    /// [`Self::PLAIN`] for empty or explicitly plain/non-code tags (`plain`, `text`, `txt`,
+    /// `plaintext`, `log`, `csv`, `tsv`, `raw`, `none`, `output`, `ansi`, ...), and
+    /// [`Self::AUTO`] for any other non-empty language tag (`blood`, `mojo`, `odin`, `lean`,
+    /// `prisma`, `cue`, `nu`, `v`, `kdl`, `ron`, `wit`, `capnp`, ...).
+    pub fn from_name_or_auto(name: &str) -> Lang {
+        let name = name.trim_ascii();
+        if name.is_empty() {
+            return Self::PLAIN;
+        }
+        if let Some(lang) = Self::from_name(name) {
+            return lang;
+        }
+        if auto::is_plain_tag(name) {
+            return Self::PLAIN;
+        }
+        Self::AUTO
+    }
+
+    /// The language's main name (`typescript`, `cpp`, `auto`, `plain`).
     pub fn name(self) -> &'static str {
-        langs::NAMES[self.0 as usize]
+        if self == Self::AUTO {
+            "auto"
+        } else {
+            langs::NAMES[self.0 as usize]
+        }
     }
 
     /// Every language with a lexer, in Highlights' order.
@@ -98,15 +172,15 @@ impl Token {
 /// One instance of the lexers: their memory, reused from call to call. Not shared between
 /// threads; make one per thread.
 pub struct Highlighter {
-    wasm: Wasm,
+    wasm: Option<Wasm>,
 }
 
-/// Memory a highlighter keeps after a large source; past this it starts over, as Highlights'
-/// own host does.
-const KEEP_PAGES: usize = 128;
+/// Maximum linear memory (32 × 64 KiB = 2 MiB) a highlighter retains after a large source;
+/// past this it releases the buffer so one large snippet does not stay resident across small calls.
+const KEEP_PAGES: usize = 32;
 
 /// Where the source starts in the module's memory, and the room it needs after its end.
-const INPUT: usize = PAGE;
+pub(crate) const INPUT: usize = PAGE;
 const SLACK: usize = 96;
 
 /// Output mode 3: (UTF-16 end, token type) records per run, `u32::MAX` types marking where
@@ -114,8 +188,22 @@ const SLACK: usize = 96;
 const RECORDS: u8 = 3;
 
 impl Highlighter {
+    /// Creates a highlighter whose WebAssembly linear memory is allocated lazily on the first
+    /// non-empty, non-plain [`highlight`](Self::highlight) call.
     pub fn new() -> Highlighter {
-        Highlighter { wasm: Wasm::new() }
+        Highlighter { wasm: None }
+    }
+
+    /// Heap bytes currently owned by the backing WebAssembly linear memory (`0` before first use
+    /// or after [`shrink_idle`](Self::shrink_idle)).
+    pub fn heap_bytes(&self) -> usize {
+        self.wasm.as_ref().map_or(0, |w| w.mem.capacity())
+    }
+
+    /// Releases the backing WebAssembly linear memory while idle. The next non-empty
+    /// [`highlight`](Self::highlight) call re-initializes it lazily.
+    pub fn shrink_idle(&mut self) {
+        self.wasm = None;
     }
 
     /// `src`'s tokens as `lang` lexes them: byte ranges in order, not overlapping, without the
@@ -125,22 +213,38 @@ impl Highlighter {
         if lang == Lang::PLAIN || src.is_empty() {
             return Vec::new();
         }
-        let records = catch_unwind(AssertUnwindSafe(|| self.records(lang, src)));
-        if self.wasm.mem.len() > KEEP_PAGES * PAGE {
-            self.wasm = Wasm::new();
+        if lang == Lang::AUTO {
+            return auto::highlight(src);
         }
-        match records {
-            Ok(r) => runs(src, &r),
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        if self.wasm.is_none() {
+            let Some(fresh) = Wasm::try_new() else {
+                return auto::highlight(src);
+            };
+            self.wasm = Some(fresh);
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let Some(wasm) = self.wasm.as_mut() else {
+            return auto::highlight(src);
+        };
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let wasm = self.wasm.get_or_insert_with(Wasm::new);
+        let mut out = Vec::new();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let (at, n) = run_records(wasm, lang, src);
+            push_runs_bytes(&mut out, src, &wasm.mem[at..at + n]);
+        }));
+        if self.wasm.as_ref().is_some_and(|w| w.mem.capacity() > KEEP_PAGES * PAGE) {
+            self.wasm = None;
+        }
+        match result {
+            Ok(()) => out,
             // A trap is a bug in the lexers; the code draws plain rather than taking the app down.
             Err(_) => {
-                self.wasm = Wasm::new();
+                self.wasm = None;
                 Vec::new()
             }
         }
-    }
-
-    fn records(&mut self, lang: Lang, src: &str) -> Vec<u32> {
-        records(&mut self.wasm, lang, src, None)
     }
 }
 
@@ -150,79 +254,9 @@ impl Default for Highlighter {
     }
 }
 
-/// Lexes a source that grows at its end, such as a code block streaming in: each call lexes
-/// only the lines after those an earlier call lexed, carrying the lexer's state over, as
-/// Highlights' own `StreamTokenizer` does. The tokens are the same as [`Highlighter::highlight`]
-/// gives for the whole source.
-pub struct Stream {
-    lang: Lang,
-    /// The lexers' state after `text`.
-    wasm: Wasm,
-    /// The lines lexed so far, each with its line end.
-    text: String,
-    runs: Vec<(Range<usize>, Token)>,
-    /// Where the last line, still without its line end, is lexed from a copy of `wasm`.
-    tail: Option<Box<Wasm>>,
-}
-
-impl Stream {
-    pub fn new(lang: Lang) -> Stream {
-        Stream { lang, wasm: Wasm::new(), text: String::new(), runs: Vec::new(), tail: None }
-    }
-
-    pub fn lang(&self) -> Lang {
-        self.lang
-    }
-
-    /// Whether `src` extends what this stream has lexed, so [`highlight`](Self::highlight)
-    /// lexes only what it adds.
-    pub fn continues(&self, src: &str) -> bool {
-        !self.text.is_empty() && src.starts_with(&self.text)
-    }
-
-    /// `src`'s tokens, as [`Highlighter::highlight`] gives them. When `src` doesn't extend the
-    /// source of earlier calls, the stream starts over.
-    pub fn highlight(&mut self, src: &str) -> Vec<(Range<usize>, Token)> {
-        if self.lang == Lang::PLAIN {
-            return Vec::new();
-        }
-        match catch_unwind(AssertUnwindSafe(|| self.lex(src))) {
-            Ok(runs) => runs,
-            Err(_) => {
-                *self = Stream::new(self.lang);
-                Vec::new()
-            }
-        }
-    }
-
-    fn lex(&mut self, src: &str) -> Vec<(Range<usize>, Token)> {
-        if !self.continues(src) {
-            self.wasm = Wasm::new();
-            self.text.clear();
-            self.runs.clear();
-        }
-        let lines = src.rfind('\n').map_or(0, |i| i + 1);
-        if lines > self.text.len() {
-            let (at, chunk) = (self.text.len(), &src[self.text.len()..lines]);
-            let r = records(&mut self.wasm, self.lang, chunk, Some(at == 0));
-            self.runs.extend(runs(chunk, &r).into_iter().map(|(range, t)| (range.start + at..range.end + at, t)));
-            self.text.push_str(chunk);
-        }
-        let mut out = self.runs.clone();
-        if lines < src.len() {
-            let tail = self.tail.get_or_insert_with(|| Box::new(self.wasm.clone()));
-            (**tail).clone_from(&self.wasm);
-            let chunk = &src[lines..];
-            let r = records(tail, self.lang, chunk, Some(lines == 0));
-            out.extend(runs(chunk, &r).into_iter().map(|(range, t)| (range.start + lines..range.end + lines, t)));
-        }
-        out
-    }
-}
-
-/// Runs `src` through the module in output mode [`RECORDS`]: whole (`stream: None`), or as the
-/// next chunk of a stream (`Some(true)` for its first), and returns the records.
-fn records(w: &mut Wasm, lang: Lang, src: &str, stream: Option<bool>) -> Vec<u32> {
+/// Runs `src` through the module in one-shot output mode [`RECORDS`] and returns the
+/// `(offset, byte_len)` slice of the raw record pairs inside `w.mem`.
+fn run_records(w: &mut Wasm, lang: Lang, src: &str) -> (usize, usize) {
     let len = src.len();
     let need = (1 + (len + SLACK).div_ceil(PAGE)) * PAGE;
     if w.mem.len() < need {
@@ -233,33 +267,49 @@ fn records(w: &mut Wasm, lang: Lang, src: &str, stream: Option<bool>) -> Vec<u32
     w.mem[0] = lang.0;
     w.mem[1] = RECORDS;
     w.mem[2..6].copy_from_slice(&(len as u32).to_le_bytes());
-    match stream {
-        None => w.highlight(),
-        Some(first) => w.highlight_stream(first as i32),
-    }
-    let word = |at: usize| u32::from_le_bytes([w.mem[at], w.mem[at + 1], w.mem[at + 2], w.mem[at + 3]]) as usize;
-    let (at, n) = (word(6), word(10));
-    w.mem[at..at + n].chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    w.highlight();
+    let word = |at: usize| {
+        u32::from_le_bytes([w.mem[at], w.mem[at + 1], w.mem[at + 2], w.mem[at + 3]]) as usize
+    };
+    (word(6), word(10))
 }
 
-/// The records' runs as byte ranges of `src`, typed runs only.
-fn runs(src: &str, records: &[u32]) -> Vec<(Range<usize>, Token)> {
-    let mut out = Vec::with_capacity(records.len() / 2);
-    let mut cursor = Utf16Cursor { src, byte: 0, unit: 0 };
+/// Appends the raw little-endian `(utf16_end, token_type)` record pairs to `out`, typed runs
+/// only, as UTF-8 byte ranges of `src`.
+fn push_runs_bytes(out: &mut Vec<(Range<usize>, Token)>, src: &str, record_bytes: &[u8]) {
+    out.reserve(record_bytes.len() / 8);
     let mut start = 0usize;
-    for pair in records.chunks_exact(2) {
-        let (end, ty) = (pair[0] as usize, pair[1]);
+    if src.is_ascii() {
+        let len = src.len();
+        for pair in record_bytes.as_chunks::<8>().0 {
+            let end_u16 = u32::from_le_bytes([pair[0], pair[1], pair[2], pair[3]]) as usize;
+            let ty = u32::from_le_bytes([pair[4], pair[5], pair[6], pair[7]]);
+            let end = end_u16.min(len);
+            if ty == u32::MAX {
+                start = end;
+                continue;
+            }
+            if ty != 0 && end > start && (ty as usize) < Token::COUNT {
+                out.push((start..end, Token(ty as u8)));
+            }
+            start = end;
+        }
+        return;
+    }
+    let mut cursor = Utf16Cursor { src, byte: 0, unit: 0 };
+    for pair in record_bytes.as_chunks::<8>().0 {
+        let end_u16 = u32::from_le_bytes([pair[0], pair[1], pair[2], pair[3]]) as usize;
+        let ty = u32::from_le_bytes([pair[4], pair[5], pair[6], pair[7]]);
         if ty == u32::MAX {
-            start = cursor.byte_at(end);
+            start = cursor.byte_at(end_u16);
             continue;
         }
-        let end = cursor.byte_at(end);
+        let end = cursor.byte_at(end_u16);
         if ty != 0 && end > start && (ty as usize) < Token::COUNT {
             out.push((start..end, Token(ty as u8)));
         }
         start = end;
     }
-    out
 }
 
 /// Walks `src` forward, turning UTF-16 offsets into byte offsets.

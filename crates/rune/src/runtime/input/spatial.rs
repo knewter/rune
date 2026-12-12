@@ -76,12 +76,12 @@ impl RuntimeCore {
     /// The nearest scroll view around node `i`.
     fn scroll_around(&self, i: usize) -> Option<usize> {
         let nodes = &self.tree.nodes;
-        std::iter::successors(nodes[i].parent, |&p| nodes[p].parent).find(|&p| nodes[p].scroll.is_some())
+        std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent()).find(|&p| nodes[p].scroll.is_some())
     }
 
     /// Whether node `i` is `ancestor` or inside it.
     fn inside_scroll(&self, i: usize, ancestor: usize) -> bool {
-        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent).any(|p| p == ancestor)
+        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).any(|p| p == ancestor)
     }
 }
 

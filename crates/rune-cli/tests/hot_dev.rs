@@ -365,7 +365,7 @@ fn sync_generated_lockfile_persists_standalone_lock_and_skips_pruned_workspace()
     let generated = b"# generated lock\nversion = 4\n";
     fs::write(mirror.join("external/Cargo.lock"), generated).unwrap();
 
-    let ws_root = fs::canonicalize(&app).map(strip_verbatim).unwrap_or(app.clone());
+    let ws_root = fs::canonicalize(&app).map(strip_verbatim).unwrap_or_else(|_| app.clone());
     assert!(sync_generated_lockfile(&mirror, &layout, &ws_root, &snap).unwrap());
     assert_eq!(fs::read(app.join("Cargo.lock")).unwrap(), generated);
 
@@ -402,7 +402,7 @@ fn sync_generated_lockfile_persists_standalone_lock_and_skips_pruned_workspace()
     let ws_mirror = tmp.path().join("ws-mirror");
     sync_mirror(&ws_mirror, &ws_layout.crate_key, &ws_snap).unwrap();
     fs::write(ws_mirror.join("external/Cargo.lock"), b"# partial").unwrap();
-    let ws_canon = fs::canonicalize(&ws).map(strip_verbatim).unwrap_or(ws.clone());
+    let ws_canon = fs::canonicalize(&ws).map(strip_verbatim).unwrap_or_else(|_| ws.clone());
     assert!(!sync_generated_lockfile(&ws_mirror, &ws_layout, &ws_canon, &ws_snap).unwrap());
     assert!(!ws.join("Cargo.lock").exists());
 }
@@ -673,6 +673,63 @@ fn child_guard_spawn_interactive_stops_and_reaps_cleanly() {
     }
     assert!(exited.expect("quick child should exit").success());
     assert!(quick_guard.id().is_none());
+}
+
+#[test]
+fn classify_change_patches_value_only_consts_and_setup_but_restarts_cross_file_layouts() {
+    use rune_cli::dev::hot::{ChangeDecision, classify_change};
+    use rune_cli::watch::Snapshot;
+
+    let globs = vec!["src/**/*.rs".to_string()];
+    let theme_before = "pub const ACCENT: &str = \"#1264A3\"; pub const PAD: f32 = 12.0; pub const ACCENT_HEX: u32 = 0x1264A3; pub const MAX_ITEMS: usize = 8;";
+    let view_rs = "fn setup(s: &mut State, _w: Waker) { s.pad = crate::theme::PAD; } fn view() -> u32 { crate::theme::ACCENT_HEX }";
+    let state_rs = "pub struct State { pub pad: f32, pub items: [u8; crate::theme::MAX_ITEMS] }";
+
+    let mut before = Snapshot::new();
+    before.insert("app/src/theme.rs".into(), theme_before.as_bytes().to_vec());
+    before.insert("app/src/view.rs".into(), view_rs.as_bytes().to_vec());
+    before.insert("app/src/state.rs".into(), state_rs.as_bytes().to_vec());
+
+    // Value-only edits to &str, f32, and pub u32 (unused in layouts) hot-patch.
+    let mut after_theme = before.clone();
+    after_theme.insert(
+        "app/src/theme.rs".into(),
+        theme_before
+            .replace("#1264A3", "#E04F5F")
+            .replace("12.0", "16.0")
+            .replace("0x1264A3", "0xFF5500")
+            .into_bytes(),
+    );
+    assert_eq!(
+        classify_change("app", &globs, &before, &after_theme),
+        Some(ChangeDecision::Patch {
+            files: vec!["app/src/theme.rs".to_string()],
+        })
+    );
+
+    // Editing setup() body hot-patches.
+    let mut after_setup = before.clone();
+    after_setup.insert(
+        "app/src/view.rs".into(),
+        view_rs.replace("s.pad = crate::theme::PAD;", "s.pad = crate::theme::PAD + 4.0;").into_bytes(),
+    );
+    assert_eq!(
+        classify_change("app", &globs, &before, &after_setup),
+        Some(ChangeDecision::Patch {
+            files: vec!["app/src/view.rs".to_string()],
+        })
+    );
+
+    // Editing a pub usize const used in another file's array length triggers a restart.
+    let mut after_layout_const = before.clone();
+    after_layout_const.insert(
+        "app/src/theme.rs".into(),
+        theme_before.replace("= 8;", "= 16;").into_bytes(),
+    );
+    assert!(matches!(
+        classify_change("app", &globs, &before, &after_layout_const),
+        Some(ChangeDecision::Restart { .. })
+    ));
 }
 
 fn strip_verbatim(path: PathBuf) -> PathBuf {

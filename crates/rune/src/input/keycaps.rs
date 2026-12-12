@@ -25,6 +25,7 @@ const RIPPLE: f64 = 0.12;
 const MARGIN: f32 = 24.0;
 
 /// Where the caps sit.
+#[cfg_attr(all(target_arch = "wasm32", not(feature = "tooling")), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Corner {
     #[default]
@@ -36,6 +37,7 @@ pub(crate) enum Corner {
     TopRight,
 }
 
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 impl Corner {
     pub(crate) fn parse(s: &str) -> Option<Corner> {
         Some(match s {
@@ -63,10 +65,29 @@ pub(crate) struct Cap {
 impl Cap {
     pub(crate) fn label(&self) -> String {
         if self.typing {
-            if self.text.trim().is_empty() { return "␣".repeat(self.text.chars().count().min(TYPED)); }
-            let n = self.text.chars().count();
-            if n <= TYPED { return self.text.clone(); }
-            return format!("…{}", self.text.chars().skip(n - (TYPED - 1)).collect::<String>());
+            if self.text.trim().is_empty() {
+                let n = if self.text.is_ascii() {
+                    self.text.len().min(TYPED)
+                } else {
+                    self.text.chars().take(TYPED).count()
+                };
+                return "␣".repeat(n);
+            }
+            let tail = if self.text.is_ascii() {
+                (self.text.len() > TYPED).then(|| &self.text[self.text.len() - (TYPED - 1)..])
+            } else {
+                let mut rev = self.text.char_indices().rev();
+                if let Some((start, _)) = rev.nth(TYPED - 2) && rev.nth(1).is_some() {
+                    Some(&self.text[start..])
+                } else {
+                    None
+                }
+            };
+            let Some(tail) = tail else { return self.text.clone() };
+            let mut out = String::with_capacity('…'.len_utf8() + tail.len());
+            out.push('…');
+            out.push_str(tail);
+            return out;
         }
         if self.count > 1 { format!("{} ×{}", self.text, self.count) } else { self.text.clone() }
     }
@@ -90,8 +111,10 @@ impl Keycaps {
     /// A chord (a global shortcut or a physical key press).
     pub(crate) fn chord(&mut self, t: f64, shortcut: &crate::Shortcut) {
         let name = shortcut.to_string();
-        let key = name.rsplit('+').next().unwrap_or_default();
-        self.push(t, format!("{}{}", key_table::modifier_glyphs(shortcut.modifiers()), key_table::overlay_named_label(key)), false);
+        let key = name.rsplit_once('+').map_or(name.as_str(), |(_, k)| k);
+        let mut label = key_table::modifier_glyphs(shortcut.modifiers());
+        label.push_str(&key_table::overlay_named_label(key));
+        self.push(t, label, false);
     }
 
     fn push(&mut self, t: f64, label: String, typing: bool) {
@@ -120,22 +143,30 @@ impl Keycaps {
 fn key_label(ev: &KeyEvent) -> (String, bool) {
     let m = ev.mods;
     let chord = m.cmd || m.ctrl || m.alt || m.logo;
-    let key = match &ev.key {
+    // Borrowed for the fixed labels: only the title-cased text and `F<n>` allocate, as the
+    // glyphs and the label are joined into `out` below.
+    let key: std::borrow::Cow<'_, str> = match &ev.key {
         Key::Text(s) if !chord => return (s.clone(), true),
-        Key::Text(s) if s == " " => "␣".to_owned(),
-        Key::Text(s) => key_table::title_case(s),
+        Key::Text(s) if s == " " => "␣".into(),
+        Key::Text(s) => key_table::title_case(s).into(),
         Key::Command(c) => {
             let mods = Mods { cmd: true, ..m };
-            let label = if *c == ' ' { "␣".to_owned() } else { key_table::title_case(&c.to_string()) };
-            return (format!("{}{label}", key_table::modifier_glyphs(mods)), false);
+            let mut out = key_table::modifier_glyphs(mods);
+            out.push(if *c == ' ' { '␣' } else { key_table::cap_char(*c) });
+            return (out, false);
         }
-        Key::Function(n) => format!("F{n}"),
+        Key::Function(n) => format!("F{n}").into(),
         // Its own flag is already in `mods`.
         Key::Modifier { modifier: crate::Modifier::Fn, .. } => "fn".into(),
+        Key::Modifier { modifier: crate::Modifier::AltGraph, .. } => "AltGr".into(),
+        Key::Modifier { modifier: crate::Modifier::HyperLeft | crate::Modifier::HyperRight, .. } => "Hyper".into(),
+        Key::Modifier { modifier: crate::Modifier::MetaLeft | crate::Modifier::MetaRight, .. } => "Meta".into(),
         Key::Modifier { .. } => return (key_table::modifier_glyphs(m), false),
-        other => key_table::overlay_key_label(other).unwrap_or("").to_owned(),
+        other => key_table::overlay_key_label(other).unwrap_or("").into(),
     };
-    (format!("{}{key}", key_table::modifier_glyphs(m)), false)
+    let mut out = key_table::modifier_glyphs(m);
+    out.push_str(&key);
+    (out, false)
 }
 
 #[cfg(any(debug_assertions, feature = "keys-overlay"))]
@@ -148,6 +179,7 @@ pub(crate) struct Scene {
 }
 
 /// `--keys-theme`: dark or light caps, or (None) whichever matches the app's theme.
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) fn parse_theme(s: &str) -> Option<Option<bool>> {
     Some(match s {
         "auto" => None,
@@ -163,16 +195,22 @@ pub(crate) fn parse_theme(s: &str) -> Option<Option<bool>> {
 pub(crate) struct Overlay {
     rt: Runtime<Scene>,
     keys: Option<Keycaps>,
+    #[allow(clippy::type_complexity)]
     ripples: Option<(Vec<(u64, f32, f32, f64)>, u64)>,
     theme: Option<bool>,
 }
 
 #[cfg(any(debug_assertions, feature = "keys-overlay"))]
 impl Overlay {
+    #[cfg(test)]
     pub(crate) fn new(size: (f32, f32), scale: f32, keys: Option<Corner>, theme: Option<bool>, pointer: bool) -> Overlay {
+        Self::try_new(size, scale, keys, theme, pointer).unwrap()
+    }
+
+    pub(crate) fn try_new(size: (f32, f32), scale: f32, keys: Option<Corner>, theme: Option<bool>, pointer: bool) -> Result<Overlay, String> {
         let scene = Scene { corner: keys.unwrap_or_default(), ..Scene::default() };
         let rt = Runtime::new(scene, view, size, Env::new(true, scale));
-        Overlay { rt, keys: keys.map(|_| Keycaps::default()), ripples: pointer.then(|| (Vec::new(), 0)), theme }
+        Ok(Overlay { rt, keys: keys.map(|_| Keycaps::default()), ripples: pointer.then(|| (Vec::new(), 0)), theme })
     }
 
     pub(crate) fn set_srgb_blend(&mut self, enabled: bool) {
@@ -323,6 +361,7 @@ mod tests {
         assert_eq!(labels(&mut k, 0.0), ["␣"]);
     }
 
+    #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
     #[test]
     fn corners_and_themes_parse() {
         assert_eq!(Corner::parse("top-right"), Some(Corner::TopRight));
@@ -368,8 +407,8 @@ pub(crate) struct Overlay(std::convert::Infallible);
 
 #[cfg(not(any(debug_assertions, feature = "keys-overlay")))]
 impl Overlay {
-    pub(crate) fn new(_: (f32, f32), _: f32, _: Option<Corner>, _: Option<bool>, _: bool) -> Overlay {
-        crate::tooling::die("--keys and --pointer need Rune's `keys-overlay` feature in a release build (rune = { ..., features = [\"keys-overlay\"] }); debug builds always have it")
+    pub(crate) fn try_new(_: (f32, f32), _: f32, _: Option<Corner>, _: Option<bool>, _: bool) -> Result<Overlay, String> {
+        Err("--keys and --pointer need Rune's `keys-overlay` feature in a release build (rune = { ..., features = [\"keys-overlay\"] }); debug builds always have it".into())
     }
     pub(crate) fn set_srgb_blend(&mut self, _: bool) { match self.0 {} }
     pub(crate) fn key(&mut self, _: f64, _: &KeyEvent) { match self.0 {} }

@@ -20,7 +20,7 @@ fn instance_bytes<S>(rt: &Runtime<S>) -> Vec<u8> {
 }
 
 fn layout_of<'a, S>(rt: &'a Runtime<S>, key: &str) -> &'a Rc<Layout<Ink>> {
-    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).and_then(|n| n.text_layout.as_ref()?.single()).unwrap()
+    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).and_then(|n| n.text_layout()?.single()).unwrap()
 }
 
 /// A commit rebuilds the view but leaves a still text's layout alone: its quads are copied, as
@@ -55,6 +55,7 @@ fn a_rebroken_layout_draws_its_own_quads() {
     assert!(instance_bytes(&rt) != before, "wrapped at a new width, the text draws new quads");
 }
 
+#[allow(clippy::ptr_arg, reason = "the view's state type is the signature's, by reference")]
 fn note(s: &Vec<&'static str>, _: &mut Cx<Vec<&'static str>>) -> El {
     col().w_full().child(crate::el::text(s[0]).key("note"))
 }

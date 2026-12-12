@@ -1,10 +1,23 @@
-//! Carbon hotkeys do not require Accessibility or Input Monitoring permission.
+//! Carbon hotkeys do not require Accessibility or Input Monitoring permission and deliver both
+//! `kEventHotKeyPressed` and `kEventHotKeyReleased`.
+//!
+//! Modifier double-press installs `NSEvent` global and local monitors lazily when a double-press
+//! registration is active (`NSEventMaskFlagsChanged` works globally without Accessibility
+//! permission; `NSEventMaskKeyDown` cancels double-presses when another key is typed in-app, and
+//! globally when Accessibility/Input Monitoring is granted).
 
 #![allow(unsafe_code)]
 
-use super::{Backend, Shortcut, ShortcutError, ShortcutId, Sink, native_status, parse::*};
+use super::{
+    Backend, DoublePress, Shortcut, ShortcutError, ShortcutId, Sink,
+    double_tap::{DoubleTapBank, carbon_event_phase, macos_flags_changed},
+    native_status,
+    parse::*,
+};
+use objc2::{rc::Retained, runtime::AnyObject};
+use objc2_app_kit::{NSEvent, NSEventMask, NSEventType};
 use objc2_core_foundation::{CFArray, CFBoolean, CFDictionary, CFNumber, CFPreferencesCopyAppValue, CFRetained, CFString, CFType};
-use std::{cell::RefCell, collections::HashMap, ffi::c_void, ptr};
+use std::{cell::RefCell, collections::HashMap, ffi::c_void, ptr::{self, NonNull}, rc::Rc};
 
 type Ref = *mut c_void;
 #[repr(C, packed(2))]
@@ -14,6 +27,8 @@ struct HotKeyId { signature: u32, id: u32 }
 struct EventType { class: u32, kind: u32 }
 const SIGNATURE: u32 = u32::from_be_bytes(*b"rune");
 const KEYBOARD: u32 = u32::from_be_bytes(*b"keyb");
+const HOTKEY_PRESSED: u32 = 5;
+const HOTKEY_RELEASED: u32 = 6;
 const EXISTS: i64 = -9878;
 const NOT_HANDLED: i32 = -9874;
 const SHARED: u32 = 0;
@@ -28,15 +43,65 @@ unsafe extern "C" {
     fn RegisterEventHotKey(code: u32, mods: u32, id: HotKeyId, target: Ref, options: u32, out: *mut Ref) -> i32;
     fn UnregisterEventHotKey(hotkey: Ref) -> i32;
     fn GetEventParameter(event: Ref, name: u32, ty: u32, actual: *mut u32, size: usize, actual_size: *mut usize, data: Ref) -> i32;
+    fn GetEventKind(event: Ref) -> u32;
+}
+
+struct Monitors {
+    tokens: Vec<Retained<AnyObject>>,
+}
+
+impl Drop for Monitors {
+    fn drop(&mut self) {
+        for token in &self.tokens {
+            // SAFETY: Each token came from `NSEvent` monitor registration on the main thread.
+            unsafe { NSEvent::removeMonitor(token) };
+        }
+    }
+}
+
+struct DoubleTapState {
+    sink: Sink,
+    bank: RefCell<DoubleTapBank>,
+}
+
+impl DoubleTapState {
+    fn handle_event(&self, event_type: NSEventType, key_code: u16, flags: u64, timestamp_secs: f64) {
+        let mut emitted = Vec::new();
+        {
+            let mut bank = self.bank.borrow_mut();
+            if bank.is_empty() { return; }
+            if event_type == NSEventType::FlagsChanged {
+                if let Some((modifier, is_down, other_mods)) = macos_flags_changed(key_code, flags) {
+                    let at_ms = if timestamp_secs.is_finite() && timestamp_secs >= 0.0 {
+                        (timestamp_secs * 1000.0) as u64
+                    } else {
+                        0
+                    };
+                    bank.on_modifier_flags(modifier, is_down, other_mods, at_ms, &mut |id, phase| emitted.push((id, phase)));
+                }
+            } else if event_type == NSEventType::KeyDown {
+                bank.on_other_key_down(&mut |id, phase| emitted.push((id, phase)));
+            }
+        }
+        for (id, phase) in emitted {
+            (self.sink)(id, phase, None);
+        }
+    }
 }
 
 struct Context { sink: Sink, keys: RefCell<HashMap<ShortcutId, Ref>> }
-pub(super) struct Native { handler: Ref, context: Box<Context> }
+pub(super) struct Native {
+    handler: Ref,
+    context: Box<Context>,
+    double_taps: Rc<DoubleTapState>,
+    monitors: Option<Monitors>,
+}
 
 unsafe extern "C" fn activated(_: Ref, event: Ref, data: Ref) -> i32 {
     // SAFETY: Carbon only calls this while the installed handler and its boxed context live.
     // The application event target delivers callbacks on the registration/main thread.
     unsafe {
+        let Some(phase) = carbon_event_phase(GetEventKind(event)) else { return NOT_HANDLED; };
         let mut id = HotKeyId { signature: 0, id: 0 };
         if GetEventParameter(event, u32::from_be_bytes(*b"----"), u32::from_be_bytes(*b"hkid"), ptr::null_mut(),
             std::mem::size_of::<HotKeyId>(), ptr::null_mut(), (&mut id as *mut HotKeyId).cast()) != 0 || id.signature != SIGNATURE {
@@ -45,20 +110,79 @@ unsafe extern "C" fn activated(_: Ref, event: Ref, data: Ref) -> i32 {
         let context = &*data.cast::<Context>();
         if !context.keys.borrow().contains_key(&ShortcutId(id.id)) { return NOT_HANDLED; }
         // Never unwind across Carbon. Application handlers themselves run later, in Rune.
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (context.sink)(ShortcutId(id.id), None))).ok();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (context.sink)(ShortcutId(id.id), phase, None))).ok();
         0
     }
+}
+
+fn dispatch_ns_event(state: &DoubleTapState, event: NonNull<NSEvent>) {
+    // SAFETY: AppKit passes a live `NSEvent` on the main thread inside monitor callbacks.
+    let event = unsafe { event.as_ref() };
+    let (event_type, key_code, flags, timestamp) = (
+        event.r#type(),
+        event.keyCode(),
+        event.modifierFlags().0 as u64,
+        event.timestamp(),
+    );
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        state.handle_event(event_type, key_code, flags, timestamp);
+    })).ok();
 }
 
 impl Native {
     pub(super) fn new(sink: Sink) -> Result<Self, ShortcutError> {
         if objc2::MainThreadMarker::new().is_none() { return Err(ShortcutError::Backend("Carbon requires the main thread".into())); }
+        let double_taps = Rc::new(DoubleTapState { sink: sink.clone(), bank: RefCell::default() });
         let mut context = Box::new(Context { sink, keys: RefCell::default() });
         let mut handler = ptr::null_mut();
+        let types = [
+            EventType { class: KEYBOARD, kind: HOTKEY_PRESSED },
+            EventType { class: KEYBOARD, kind: HOTKEY_RELEASED },
+        ];
         // SAFETY: Context's address remains stable until after RemoveEventHandler in Drop.
-        native_status(unsafe { InstallEventHandler(GetApplicationEventTarget(), activated, 1,
-            &EventType { class: KEYBOARD, kind: 5 }, (&mut *context as *mut Context).cast(), &mut handler) }.into(), EXISTS)?;
-        Ok(Self { handler, context })
+        native_status(unsafe { InstallEventHandler(GetApplicationEventTarget(), activated, types.len(),
+            types.as_ptr(), (&mut *context as *mut Context).cast(), &mut handler) }.into(), EXISTS)?;
+        Ok(Self { handler, context, double_taps, monitors: None })
+    }
+
+    fn ensure_monitors(&mut self) -> Result<(), ShortcutError> {
+        if self.monitors.is_some() { return Ok(()); }
+        let mut tokens = Vec::new();
+        // Install FlagsChanged globally in its own monitor so it stays active even without
+        // Accessibility/Input Monitoring permission; KeyDown is added in a second global monitor
+        // so intervening keys in other apps cancel when permission is granted.
+        for mask in [NSEventMask::FlagsChanged, NSEventMask::KeyDown] {
+            let state = self.double_taps.clone();
+            let block = block2::RcBlock::new(move |event: NonNull<NSEvent>| {
+                dispatch_ns_event(&state, event);
+            });
+            if let Some(token) = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &block) {
+                tokens.push(token);
+            }
+        }
+        let local_state = self.double_taps.clone();
+        let local_block = block2::RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+            dispatch_ns_event(&local_state, event);
+            event.as_ptr()
+        });
+        let local_mask = NSEventMask::FlagsChanged | NSEventMask::KeyDown;
+        // SAFETY: `local_block` returns the live incoming `event` pointer; returned token is
+        // retained and removed in `Monitors::drop`.
+        let local = unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(local_mask, &local_block)
+        };
+        if let Some(token) = local { tokens.push(token); }
+        if tokens.is_empty() {
+            return Err(ShortcutError::Backend("failed to install NSEvent modifier monitors".into()));
+        }
+        self.monitors = Some(Monitors { tokens });
+        Ok(())
+    }
+
+    fn sync_monitors(&mut self) {
+        if self.double_taps.bank.borrow().is_empty() {
+            self.monitors = None;
+        }
     }
 }
 
@@ -115,7 +239,22 @@ impl Backend for Native {
         self.context.keys.borrow_mut().insert(id, hotkey);
         Ok(())
     }
+
+    fn register_double_press(&mut self, id: ShortcutId, trigger: DoublePress, _wants_release: bool) -> Result<(), ShortcutError> {
+        self.double_taps.bank.borrow_mut().register(id, trigger)?;
+        if let Err(err) = self.ensure_monitors() {
+            self.double_taps.bank.borrow_mut().unregister(id).ok();
+            return Err(err);
+        }
+        Ok(())
+    }
+
     fn unregister(&mut self, id: ShortcutId) -> Result<(), ShortcutError> {
+        if self.double_taps.bank.borrow().contains(id) {
+            self.double_taps.bank.borrow_mut().unregister(id)?;
+            self.sync_monitors();
+            return Ok(());
+        }
         let hotkey = *self.context.keys.borrow().get(&id).ok_or(ShortcutError::UnknownId)?;
         // SAFETY: This registration is owned by this backend and has not been released.
         native_status(unsafe { UnregisterEventHotKey(hotkey) }.into(), EXISTS)?;
@@ -126,6 +265,7 @@ impl Backend for Native {
 
 impl Drop for Native {
     fn drop(&mut self) {
+        self.monitors = None;
         // SAFETY: Registrations and handler are owned here, on the app thread. Removing the
         // handler before freeing Context prevents callbacks with a dangling user-data pointer.
         unsafe {
@@ -280,17 +420,14 @@ mod tests {
     #[test]
     fn a_remapped_system_shortcut_is_named_at_its_new_chord_only() {
         use super::*;
-        // Spotlight (id 64) moved from ⌘Space to ⌃⌥⌘K.
         let moved = remap(Some(true), Some(40), Some(1_835_008)).unwrap();
         assert_eq!(moved, Some((40, CMD | OPTION | CONTROL)));
         assert_eq!(named((40, CMD | OPTION | CONTROL), &[("64", moved)]), Some("Spotlight"));
         assert_eq!(named((49, CMD), &[("64", moved)]), None);
         assert_eq!(named((49, CMD), &[]), Some("Spotlight"));
-        // Disabled or unassigned: no chord, so the default no longer names it.
         assert_eq!(remap(Some(false), Some(49), Some(1_048_576)), Some(None));
         assert_eq!(remap(None, Some(65535), Some(0)), Some(None));
         assert_eq!(named((49, CMD), &[("64", None)]), None);
-        // An enabled entry without parameters is no remap.
         assert_eq!(remap(Some(true), None, None), None);
     }
 
@@ -299,7 +436,6 @@ mod tests {
         use super::*;
         let chord = (49, CMD);
 
-        // Exclusive succeeds: no symbolic lookup and no retry.
         let mut calls = Vec::new();
         let mut symbolic_calls = 0;
         let got = register_with_fallback(
@@ -311,7 +447,6 @@ mod tests {
         assert_eq!(calls, vec![EXCLUSIVE]);
         assert_eq!(symbolic_calls, 0);
 
-        // -9878 with disabled-only symbolic match: retries once with SHARED and succeeds.
         let mut calls = Vec::new();
         let mut symbolic_calls = 0;
         let got = register_with_fallback(
@@ -326,7 +461,6 @@ mod tests {
         assert_eq!(calls, vec![EXCLUSIVE, SHARED]);
         assert_eq!(symbolic_calls, 1);
 
-        // -9878 with enabled symbolic match: no retry, Conflict.
         let mut calls = Vec::new();
         let mut symbolic_calls = 0;
         let got = register_with_fallback(
@@ -338,7 +472,6 @@ mod tests {
         assert_eq!(calls, vec![EXCLUSIVE]);
         assert_eq!(symbolic_calls, 1);
 
-        // -9878 with both enabled and disabled entries on the same chord: no retry, Conflict.
         for entries in [vec![(chord, false), (chord, true)], vec![(chord, true), (chord, false)]] {
             let mut calls = Vec::new();
             let mut symbolic_calls = 0;
@@ -352,7 +485,6 @@ mod tests {
             assert_eq!(symbolic_calls, 1);
         }
 
-        // -9878 with no symbolic match (another process holds it exclusively): no retry, Conflict.
         let mut calls = Vec::new();
         let mut symbolic_calls = 0;
         let got = register_with_fallback(
@@ -364,7 +496,6 @@ mod tests {
         assert_eq!(calls, vec![EXCLUSIVE]);
         assert_eq!(symbolic_calls, 1);
 
-        // Non--9878 OSStatus: no symbolic lookup and no retry, Backend error.
         let mut calls = Vec::new();
         let mut symbolic_calls = 0;
         let got = register_with_fallback(
@@ -376,7 +507,6 @@ mod tests {
         assert_eq!(calls, vec![EXCLUSIVE]);
         assert_eq!(symbolic_calls, 0);
 
-        // Shared-retry failure propagates its mapped status (Conflict and Backend).
         for (retry_status, expected) in [
             (EXISTS as i32, ShortcutError::Conflict),
             (-50, ShortcutError::Backend("native status -50".into())),

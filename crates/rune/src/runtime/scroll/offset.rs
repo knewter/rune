@@ -6,7 +6,7 @@ use crate::runtime::scroll_mode::{self as mode, Event as ModeEvent};
 
 /// How a keyed scroll request anchors its target within the viewport.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScrollAnchor {
+pub(crate) enum ScrollKeyAnchor {
     None,
     /// Place the target's top `y` points below the viewport's top (`Tx::scroll_key_to`).
     Top,
@@ -20,12 +20,82 @@ pub(crate) enum ScrollAnchor {
 #[derive(Clone, Debug)]
 pub(crate) struct ScrollRequest {
     pub key: String,
-    pub x: Option<f32>,
-    pub y: Option<f32>,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    /// When true, `x`/`y` are signed deltas applied from each axis's current target.
+    pub relative: bool,
     /// The spring it glides on, or None to jump.
     pub glide: Option<Spring>,
-    pub anchor: ScrollAnchor,
+    pub anchor: ScrollKeyAnchor,
     pub source: crate::ScrollSource,
+    /// True for hand-driven glides (`Tx::scroll_to_with_hand` or `ScrollGlide::hand(true)`):
+    /// releases hover hold, cancels any held press in the scrolled viewport, and reports
+    /// `ScrollSource::Direct` / `by_hand`.
+    pub hand: bool,
+    /// Whether distant offset glides clamp the starting offset to within `GLIDE_REACH` viewports
+    /// of the target before starting the spring (`true` by default).
+    pub pre_jump: bool,
+}
+
+impl ScrollRequest {
+    /// A request to move the viewport keyed `key` to `(x, y)` points in, at once and from an
+    /// app: no glide, no anchor and not by hand.
+    pub(crate) fn to(key: impl Into<String>, x: Option<f64>, y: Option<f64>) -> Self {
+        Self {
+            key: key.into(),
+            x,
+            y,
+            relative: false,
+            glide: None,
+            anchor: ScrollKeyAnchor::None,
+            source: crate::ScrollSource::Programmatic,
+            hand: false,
+            pre_jump: true,
+        }
+    }
+
+    /// The same request gliding on `spring` instead of jumping.
+    pub(crate) fn glide(mut self, spring: Spring) -> Self {
+        self.glide = Some(spring);
+        self
+    }
+
+    /// Whether distant offset glides first cut to within `GLIDE_REACH` viewports of the target.
+    pub(crate) fn pre_jump(mut self, on: bool) -> Self {
+        self.pre_jump = on;
+        self
+    }
+
+    /// The same request reported as `source`.
+    pub(crate) fn source(mut self, source: crate::ScrollSource) -> Self {
+        self.source = source;
+        self
+    }
+
+    /// A hand-driven request: releases the hover hold and cancels any held press in the viewport
+    /// it scrolls, as the wheel does.
+    pub(crate) fn by_hand(mut self) -> Self {
+        self.hand = true;
+        self
+    }
+
+    /// A relative instant scroll by `(dx, dy)` points from each axis's current target.
+    pub(crate) fn by(key: impl Into<String>, dx: Option<f64>, dy: Option<f64>) -> Self {
+        Self { relative: true, ..Self::to(key, dx, dy) }
+    }
+
+    /// A request placing an element at `at` points below the viewport's top rather than moving
+    /// to an offset (`Tx::scroll_key_to`, `Tx::scroll_key_center_at`).
+    pub(crate) fn anchored(key: impl Into<String>, at: f64, anchor: ScrollKeyAnchor) -> Self {
+        Self { anchor, ..Self::to(key, None, Some(at)) }
+    }
+}
+
+#[inline]
+fn clamp_axis_offset(v: f64, max: f64) -> f64 {
+    let hi = if max.is_finite() && max > 0.0 { max } else { 0.0 };
+    let clamped = v.min(hi);
+    if clamped <= 0.0 { 0.0 } else { clamped }
 }
 
 impl RuntimeCore {
@@ -37,81 +107,185 @@ impl RuntimeCore {
         for key in keys {
             let Some(i) = self.scroll_viewport_on(&key, true, true) else { continue };
             let id = self.tree.nodes[i].id;
+            self.interrupt_scroll_coast(Some((id, false)));
+            self.interrupt_scroll_coast(Some((id, true)));
             if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                 st.halt();
                 st.spring = None;
                 st.x.motion = XMotion::Rest;
             }
+            self.paint.pixel_snap.snap_rigid(id);
             let viewport = self.tree.nodes[i].path.as_str();
             self.scroll.requests.step(requests::Event::Stop { viewport });
         }
+    }
+
+    /// `Tx::release_stick_bottom`: detaches each named `stick_bottom` vertical viewport from
+    /// bottom-following without changing its scroll offset, halts any in-flight glide to the
+    /// bottom, and marks pending reveals on that viewport detached. Returns the released viewport
+    /// node IDs.
+    pub(in crate::runtime) fn release_stick_bottoms(&mut self, keys: &[String]) -> Vec<NodeId> {
+        let mut released = Vec::new();
+        for key in keys {
+            let Some(i) = self.scroll_viewport_on(key, false, true) else { continue };
+            if !self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom) { continue; }
+            let id = self.tree.nodes[i].id;
+            if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                st.release_pin();
+            }
+            let viewport = self.tree.nodes[i].path.as_str();
+            self.scroll.requests.step(requests::Event::ReleasePin { viewport });
+            if !released.contains(&id) {
+                released.push(id);
+            }
+        }
+        released
     }
 
     /// Each request moves the viewport keyed (or pathed) by its key, or the nearest one around
     /// it that scrolls an axis it asks for, clamped to its content. Axes the viewport doesn't
     /// scroll are left alone.
     pub(in crate::runtime) fn scroll_to_offsets(&mut self, app: &mut dyn AppDriver, requests: Vec<ScrollRequest>) {
+        self.resolve_stale_virtuals_for_offsets(app, &requests);
         // This frame's commit may have changed the content: measure the extent first.
         self.step_scroll(0.0);
         let animate = !self.reduced_motion && !self.settled;
-        // Jumps: (viewport, horizontal, offset), reapplied once virtual rows land.
+        // Jumps: (viewport, horizontal, offset, source, hand), reapplied once virtual rows land.
         let mut jumps = Vec::new();
         // Anchored jumps, placed again from the new layout once virtual rows land.
         let mut anchors = Vec::new();
+        // Hand-driven glides requested in this batch, and the viewports they actually moved.
+        let mut any_hand = false;
+        let mut hand_moved: Vec<NodeId> = Vec::new();
         for r in requests {
-            if r.anchor != ScrollAnchor::None {
-                let Some((i, to)) = self.anchor_offset(&r.key, r.y.unwrap_or(0.0), r.anchor) else { continue };
-                jumps.push((self.tree.nodes[i].id, false, to, r.source));
+            any_hand |= r.hand;
+            if r.anchor != ScrollKeyAnchor::None {
+                let Some((i, raw_to)) = self.anchor_offset(&r.key, r.y.unwrap_or(0.0), r.anchor) else { continue };
+                let max = self.scroll.scrolls.get(&self.tree.nodes[i].id).map_or(0.0, |st| st.max);
+                let to = self.snap_offset_target(i, false, raw_to, max);
+                jumps.push((self.tree.nodes[i].id, false, to, r.source, r.hand));
                 anchors.push((jumps.len() - 1, r.key, r.y.unwrap_or(0.0), r.anchor));
-                if let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) { st.halt(); }
+                let id = self.tree.nodes[i].id;
+                self.cancel_glide_reveal_for(id);
+                if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                    st.drop_slack_away_from_end(to.min(st.max));
+                    st.halt();
+                }
                 continue;
             }
             let Some(i) = self.scroll_viewport_on(&r.key, r.x.is_some(), r.y.is_some()) else { continue };
             let (id, axes) = (self.tree.nodes[i].id, self.tree.nodes[i].scroll_axes);
+            if r.x.is_some() && axes.x() { self.interrupt_scroll_coast(Some((id, true))); }
+            if r.y.is_some() && axes.y() {
+                self.cancel_glide_reveal_for(id);
+                self.interrupt_scroll_coast(Some((id, false)));
+            }
             let (view_w, view_h) = (f64::from(self.tree.nodes[i].local.w), f64::from(self.tree.nodes[i].local.h));
+            let Some((base_x, max_x, base_y, max_y)) = self.scroll.scrolls.get_mut(&id).map(|st| {
+                if r.relative && r.y.is_some_and(f64::is_finite) && axes.y() { st.fold_slack(); }
+                let bx = match st.x.motion {
+                    XMotion::Glide { aim, .. } => clamp_axis_offset(aim, st.x.max),
+                    _ => jumps.iter().rev().find(|&&(jid, h, ..)| jid == id && h)
+                        .map_or_else(|| st.x.target(), |&(_, _, to, ..)| clamp_axis_offset(to, st.x.max)),
+                };
+                let by = match st.mode {
+                    ScrollMode::Glide { to, .. } => clamp_axis_offset(to.offset().unwrap_or(st.max), st.max),
+                    _ => jumps.iter().rev().find(|&&(jid, h, ..)| jid == id && !h)
+                        .map_or_else(|| st.target_y(), |&(_, _, to, ..)| clamp_axis_offset(to, st.max)),
+                };
+                (bx, st.x.max, by, st.max)
+            }) else { continue };
+            let snap_x = r.x.filter(|_| axes.x()).and_then(|x| {
+                if r.relative {
+                    let next = base_x + x;
+                    if !next.is_finite() { return None; }
+                    let raw = clamp_axis_offset(next, max_x);
+                    Some(self.snap_step_target(i, true, base_x, raw, max_x, (raw - base_x).signum(), raw != base_x))
+                } else {
+                    Some(self.snap_offset_target(i, true, x.max(0.0), max_x))
+                }
+            });
+            let snap_y = r.y.filter(|_| axes.y()).and_then(|y| {
+                if r.relative {
+                    let next = base_y + y;
+                    if !next.is_finite() { return None; }
+                    let raw = clamp_axis_offset(next, max_y);
+                    Some(self.snap_step_target(i, false, base_y, raw, max_y, (raw - base_y).signum(), raw != base_y))
+                } else {
+                    Some(self.snap_offset_target(i, false, y.max(0.0), max_y))
+                }
+            });
             let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
             let glide = r.glide.filter(|_| animate);
             if glide.is_some() { st.spring = glide; }
-            if let Some(x) = r.x.filter(|_| axes.x()) {
-                let to = f64::from(x).max(0.0);
+            let mut started_glide = false;
+            if let Some(to) = snap_x {
                 // A glide that starts during a wheel's ease keeps the ease's speed.
                 let v = match st.x.motion { XMotion::Glide { v, .. } => v, XMotion::Wheel(c) => c.velocity() as f32, _ => 0.0 };
                 if let Some(spring) = glide && (to.min(st.x.max) - st.x.offset).abs() > 0.5 {
-                    // A long trip cuts to a couple of viewports out first, as a glide to the bottom does.
-                    let reach = scroll_bottom::GLIDE_REACH * view_w;
                     let end = to.min(st.x.max);
-                    let before = st.x.offset;
-                    st.x.offset = st.x.offset.clamp(end - reach, end + reach);
-                    if (st.x.offset - before).abs() > 1e-6 { st.note_source(r.source); }
-                    st.x.motion = XMotion::Glide { v: retarget_v(spring, st.x.offset, v, end), aim: to };
+                    if r.pre_jump {
+                        // A long trip cuts to a couple of viewports out first, as a glide to the bottom does.
+                        let reach = scroll_bottom::GLIDE_REACH * view_w;
+                        let before = st.x.offset;
+                        st.x.offset = st.x.offset.clamp(end - reach, end + reach);
+                        if (st.x.offset - before).abs() > 1e-6 { st.note_source(r.source); }
+                    }
+                    st.x.motion = XMotion::Glide { v: retarget_v(spring, st.x.offset, v, end), aim: to, direct: r.hand, snap: false };
+                    started_glide = true;
                 } else {
                     st.x.motion = XMotion::Rest;
-                    jumps.push((id, true, to, r.source));
+                    jumps.push((id, true, to, r.source, r.hand));
                 }
             }
-            if let Some(y) = r.y.filter(|_| axes.y()) {
-                let to = f64::from(y).max(0.0);
-                if let Some(spring) = glide && (to.min(st.max) - st.offset).abs() > 0.5 {
-                    let reach = scroll_bottom::GLIDE_REACH * view_h;
-                    let end = to.min(st.max);
-                    let before = st.offset;
-                    st.offset = st.offset.clamp(end - reach, end + reach);
-                    if (st.offset - before).abs() > 1e-6 { st.note_source(r.source); }
+            if let Some(to) = snap_y {
+                let end = to.min(st.max);
+                if end < st.max - 1e-6 {
+                    st.drop_slack_away_from_end(end);
+                } else {
+                    st.fold_slack();
+                }
+                if let Some(spring) = glide && (end - st.offset).abs() > 0.5 {
+                    if r.pre_jump {
+                        let reach = scroll_bottom::GLIDE_REACH * view_h;
+                        let before = st.offset;
+                        st.offset = st.offset.clamp(end - reach, end + reach);
+                        if (st.offset - before).abs() > 1e-6 { st.note_source(r.source); }
+                    }
                     let v = retarget_v(spring, st.offset, st.glide().or_else(|| st.mode.wheel().map(|c| c.velocity() as f32)).unwrap_or(0.0), end);
-                    st.mode = st.mode.to_glide(v, GlideTo::Offset(to));
+                    st.mode = st.mode.to_glide_with(v, GlideTo::Offset(to), r.hand);
+                    started_glide = true;
                 } else {
                     st.halt();
-                    jumps.push((id, false, to, r.source));
+                    jumps.push((id, false, to, r.source, r.hand));
                 }
             }
+            if r.hand && started_glide {
+                st.moved();
+                if !hand_moved.contains(&id) { hand_moved.push(id); }
+            }
         }
-        self.scroll.apply_jumps(&self.tree.nodes, self.clock, &jumps);
+        self.scroll.apply_jumps(&self.tree.nodes, self.clock, &jumps, &mut hand_moved);
         // Landing mounts the virtual rows there, which measure and can move the end it clamped to.
         // Pass 0 shifts the window if needed; follow-up passes run only when the measured jump left
         // part of the viewport uncovered, letting remaining overscan fill over subsequent frames.
         for pass in 0..3 {
             let need = if pass == 0 {
-                self.virtual_window_changed()
+                let deferred_any = self
+                    .commit
+                    .virtuals
+                    .values()
+                    .any(crate::el::virtual_list::VirtualList::has_deferred_overscan_fill);
+                if deferred_any {
+                    self.virtual_viewport_uncovered()
+                        || self
+                            .commit
+                            .virtuals
+                            .iter()
+                            .any(|(path, v)| !v.has_deferred_overscan_fill() && self.wants_window(path, v))
+                } else {
+                    self.virtual_window_changed()
+                }
             } else {
                 self.virtual_viewport_uncovered()
             };
@@ -120,9 +294,23 @@ impl RuntimeCore {
             self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
             self.step_scroll(0.0);
             for (j, key, at, mode) in &anchors {
-                if let Some((_, to)) = self.anchor_offset(key, *at, *mode) { jumps[*j].2 = to; }
+                if let Some((vi, raw_to)) = self.anchor_offset(key, *at, *mode) {
+                    let max = self.scroll.scrolls.get(&self.tree.nodes[vi].id).map_or(0.0, |st| st.max);
+                    jumps[*j].2 = self.snap_offset_target(vi, false, raw_to, max);
+                }
             }
-            self.scroll.apply_jumps(&self.tree.nodes, self.clock, &jumps);
+            self.scroll.apply_jumps(&self.tree.nodes, self.clock, &jumps, &mut hand_moved);
+        }
+        for &(id, _, _, _, _) in &jumps {
+            self.paint.pixel_snap.snap_rigid(id);
+        }
+        // Run after entering ScrollMode::Glide / XMotion::Glide so release_hover_hold sees
+        // layout_moving() == true and releases hover through the glide, matching wheel_notch.
+        if any_hand {
+            self.scroll_input_begins();
+            for id in hand_moved {
+                self.scroll_cancels_press(id);
+            }
         }
     }
 
@@ -131,27 +319,21 @@ impl RuntimeCore {
     /// vertical midpoint), before clamping.
     /// A virtual row not mounted yet stands where its list's estimates put it: the jump there
     /// mounts it, and is placed again from its laid-out geometry once it has (`scroll_to_offsets`).
-    fn anchor_offset(&self, key: &str, at: f32, mode: ScrollAnchor) -> Option<(usize, f64)> {
+    fn anchor_offset(&self, key: &str, at: f64, mode: ScrollKeyAnchor) -> Option<(usize, f64)> {
+        let center = mode == ScrollKeyAnchor::CenterSnapped;
         let found = |scope: Option<&str>, key: &str| {
             self.live_named(scope, key)
                 .map(|i| {
                     let y0 = self.tree.nodes[i].target[1];
-                    let y = match mode {
-                        ScrollAnchor::CenterSnapped => y0 + self.tree.nodes[i].local.h * 0.5,
-                        _ => y0,
-                    };
-                    (i, y)
+                    (i, if center { y0 + self.tree.nodes[i].local.h * 0.5 } else { y0 })
                 })
                 .or_else(|| {
-                    let (i, [_, y0, _, y1]) = match mode {
-                        ScrollAnchor::CenterSnapped => self.highlight_inline_target_in(&self.tree.nodes, scope, key)?,
-                        _ => self.highlight_target_in(&self.tree.nodes, scope, key)?,
+                    let (i, [_, y0, _, y1]) = if center {
+                        self.highlight_inline_target_in(&self.tree.nodes, scope, key)?
+                    } else {
+                        self.highlight_target_in(&self.tree.nodes, scope, key)?
                     };
-                    let y = match mode {
-                        ScrollAnchor::CenterSnapped => (y0 + y1) * 0.5,
-                        _ => y0,
-                    };
-                    (!self.subtree_exiting(i)).then_some((i, y))
+                    (!self.subtree_exiting(i)).then_some((i, if center { (y0 + y1) * 0.5 } else { y0 }))
                 })
         };
         // `"row/mark"`: element or highlight `mark` anywhere inside the element keyed `row`.
@@ -159,26 +341,70 @@ impl RuntimeCore {
             key.rmatch_indices('/').find_map(|(at, _)| found(Some(&key[..at]), &key[at + 1..]))
         });
         if let Some((i, y)) = target {
-            let v = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent).find(|&p| self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.y())?;
-            let raw = f64::from(y - self.tree.nodes[v].target[1] - at).max(0.0);
-            let to = match mode {
-                ScrollAnchor::CenterSnapped => {
-                    let s = f64::from(self.env.scale).max(1.0);
-                    (raw * s).round() / s
-                }
-                _ => raw,
-            };
+            let v = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).find(|&p| self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.y())?;
+            let origin = self.virtual_layout_origin_between(i, v);
+            let raw = (f64::from(y - self.tree.nodes[v].target[1]) + origin - at).max(0.0);
+            let s = f64::from(self.env.scale).max(1.0);
+            let to = if center { (raw * s).round() / s } else { raw };
             return Some((v, to));
         }
         // A row that isn't mounted stands where the estimates put it; the jump mounts it and
         // `scroll_to_offsets` places the row or `mark` once it has.
         let (list, index) = self.resolve_virtual_row(None, key)?;
-        let v = *self.tree.node_index.get(self.tree.path_ids.get(&list.scroll_path)?)?;
-        let mid = match mode {
-            ScrollAnchor::CenterSnapped => list.height(&list.keys[index]) * 0.5,
-            _ => 0.0,
+        let v = *self.tree.node_index.get(self.tree.path_ids.get(list.scroll_path.as_str())?)?;
+        let mid = if center { list.item_extent_f64(index) * 0.5 } else { 0.0 };
+        Some((v, (f64::from(list.top) + f64::from(list.pad_top) + list.prefix(index) + mid - at).max(0.0)))
+    }
+
+    /// Picks the target vertical scroll container for a system "scroll to top" gesture (such as
+    /// tapping the iOS status bar):
+    /// 1. The nearest live, reachable vertical scroll ancestor of the focused element (including
+    ///    the focused element itself) that has room above its current offset (`offset > 0.5`).
+    /// 2. Otherwise, the largest-area live, reachable vertical scroll container currently scrolled
+    ///    down (`offset > 0.5`).
+    fn scroll_to_top_target(&self) -> Option<usize> {
+        let can_scroll_up = |i: usize| -> bool {
+            self.is_scroll_viewport(i, false)
+                && self.scroll.scrolls.get(&self.tree.nodes[i].id)
+                    .is_some_and(|st| st.max > 0.5 && st.offset > 0.5)
         };
-        Some((v, f64::from(list.top + list.pad_top + list.prefix(index) + mid - at).max(0.0)))
+        if let Some(focused) = self.focused_index()
+            && let Some(i) = std::iter::successors(Some(focused), |&p| self.tree.nodes[p].parent())
+                .find(|&p| can_scroll_up(p))
+        {
+            return Some(i);
+        }
+        let mut best: Option<(usize, f32)> = None;
+        for i in 0..self.tree.nodes.len() {
+            if !can_scroll_up(i) {
+                continue;
+            }
+            let n = &self.tree.nodes[i];
+            let area = n.local.w.max(0.0) * n.local.h.max(0.0);
+            if best.is_none_or(|(_, best_area)| area > best_area) {
+                best = Some((i, area));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
+    /// Scrolls the focused or primary vertical scroll container to the top (`y = 0.0`), gliding on
+    /// [`crate::tok::motion::GLIDE`] unless reduced motion is active. Returns `true` when a
+    /// container moved or started gliding.
+    pub(crate) fn scroll_to_top(&mut self, app: &mut dyn AppDriver) -> bool {
+        self.step_scroll(0.0);
+        let Some(i) = self.scroll_to_top_target() else {
+            return false;
+        };
+        let key = self.tree.nodes[i].path.clone();
+        self.scroll_to_offsets(
+            app,
+            vec![ScrollRequest::to(key, None, Some(0.0))
+                .glide(crate::tok::motion::GLIDE)
+                .source(crate::ScrollSource::Direct)
+                .by_hand()],
+        );
+        true
     }
 
     /// The viewport keyed (or pathed) `key`, or the nearest one around it, that scrolls
@@ -187,7 +413,7 @@ impl RuntimeCore {
         let i = self.tree.nodes.iter().enumerate()
             .position(|(i, n)| n.named(key) && !self.subtree_exiting(i))
             .or_else(|| self.highlight_target_in(&self.tree.nodes, None, key).map(|(i, _)| i))?;
-        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent).find(|&p| {
+        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).find(|&p| {
             let n = &self.tree.nodes[p];
             n.scroll.is_some() && ((x && n.scroll_axes.x()) || (y && n.scroll_axes.y()))
         })
@@ -210,8 +436,12 @@ impl RuntimeCore {
         let moving = stack.moving || !stack.closing.is_empty();
         let path = &self.tree.nodes[i].path;
         let owned = self.scroll.requests.owns(path);
-        let bottom = self.scroll_children(i).map(|k| self.tree.nodes[k].target[3]).reduce(f32::max).unwrap_or(self.tree.nodes[c].target[3]);
-        let end = f64::from(bottom - self.tree.nodes[i].target[3]).max(0.0);
+        let view_bottom = self.tree.nodes[i].target[3];
+        let end = self.scroll_children(i)
+            .map(|k| f64::from(self.tree.nodes[k].target[3] - view_bottom) + self.virtual_omitted_under(k, path))
+            .reduce(f64::max)
+            .unwrap_or_else(|| f64::from(self.tree.nodes[c].target[3] - view_bottom) + self.virtual_omitted_under(c, path))
+            .max(0.0);
         let held = self.reduced_motion || owned;
         let st = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id)?;
         let _ = mode::step(&mut st.mode, ModeEvent::Growth { moving });
@@ -273,6 +503,17 @@ impl ScrollState {
     /// It follows its content's bottom.
     pub(in crate::runtime) fn pinned(&self) -> bool { self.mode.pinned() }
 
+    /// Current vertical target offset: in-flight glide/wheel target (or `max` when pinned), else `offset`.
+    pub(in crate::runtime) fn target_y(&self) -> f64 {
+        let hi = if self.max.is_finite() && self.max > 0.0 { self.max } else { 0.0 };
+        match self.mode {
+            ScrollMode::Glide { to, .. } => to.offset().unwrap_or(hi).clamp(0.0, hi),
+            ScrollMode::Wheel { curve, .. } => curve.target().clamp(0.0, hi),
+            ScrollMode::Pinned(_) => hi,
+            ScrollMode::Rest(_) | ScrollMode::Momentum { .. } => self.offset,
+        }
+    }
+
     /// The running glide's speed (points a second), while one runs.
     pub(in crate::runtime) fn glide(&self) -> Option<f32> { self.mode.glide() }
 
@@ -300,8 +541,30 @@ impl ScrollState {
     /// The growth stack's layout end while its rows still move.
     pub(in crate::runtime) fn laid(&self) -> Option<f64> { self.mode.hand().laid }
 
+    /// The growth stack's layout end while a pinned viewport waits out the last half-point of a
+    /// collapse tail approached from above (never while rows grow or `offset` climbs from below `end`).
+    pub(in crate::runtime) fn collapse_tail_end(
+        &self,
+        laid: Option<f64>,
+        stack_growing: bool,
+    ) -> Option<f64> {
+        if stack_growing {
+            return None;
+        }
+        laid.filter(|&end| {
+            self.offset >= end - 1e-6 && self.offset <= end + 1e-6 && self.max <= end + 0.5
+        })
+    }
+
     /// A hand or an app put the offset where it is.
-    pub(in crate::runtime) fn moved(&mut self) { let _ = mode::step(&mut self.mode, mode::Event::Moved); }
+    pub(in crate::runtime) fn moved(&mut self) { self.user_direct = true; let _ = mode::step(&mut self.mode, mode::Event::Moved); }
+
+    /// A `keep_on_screen` / `scroll_anchor` / `give_way` follow adjusted the offset.
+    pub(in crate::runtime) fn keep_moved(&mut self) { let _ = mode::step(&mut self.mode, mode::Event::Moved); }
+
+    /// Observer-independent active direct/user scroll or vertical coast on this or the last step.
+    #[inline]
+    pub(in crate::runtime) fn user_hand_moving(&self) -> bool { self.user_direct || self.user_scrolling }
 
     /// Records what caused the viewport's offset to move this frame, keeping the highest-priority
     /// source.
@@ -310,36 +573,87 @@ impl ScrollState {
     }
 
     /// The viewport was concealed: nothing moved it, whatever a hand did before.
-    pub(in crate::runtime) fn still(&mut self) { let _ = mode::step(&mut self.mode, mode::Event::Still); }
+    pub(in crate::runtime) fn still(&mut self) { self.user_direct = false; self.user_scrolling = false; let _ = mode::step(&mut self.mode, mode::Event::Still); }
 
     /// Follow the bottom from here (a pinned viewport keeps how its end last stepped).
-    pub(in crate::runtime) fn pin(&mut self) { let _ = mode::step(&mut self.mode, mode::Event::Pin); }
+    pub(in crate::runtime) fn pin(&mut self) {
+        self.let_down = false;
+        let _ = mode::step(&mut self.mode, mode::Event::Pin);
+    }
 
     /// Stop following the bottom, where it stands.
     pub(in crate::runtime) fn unpin(&mut self) { let _ = mode::step(&mut self.mode, mode::Event::Unpin); }
+
+    /// Stop following the bottom without changing the scroll offset, halting any in-flight glide
+    /// to the bottom and latching `let_down` so `step_scroll` does not immediately re-pin while
+    /// standing at `max` (including before content overflows).
+    pub(in crate::runtime) fn release_pin(&mut self) {
+        self.fold_slack();
+        if self.pinned() || matches!(self.mode, ScrollMode::Glide { to: GlideTo::Bottom, .. }) {
+            let _ = mode::step(&mut self.mode, mode::Event::Rest);
+            self.spring = None;
+        } else if let ScrollMode::Glide { to, .. } = &mut self.mode
+            && let GlideTo::Offset(y) = *to
+        {
+            *to = GlideTo::OffsetDetached(y);
+        }
+        self.let_down = true;
+    }
 
     /// Momentum and any glide stop; a pinned viewport stays pinned.
     pub(in crate::runtime) fn halt(&mut self) { let _ = mode::step(&mut self.mode, mode::Event::Halt); }
 
     /// Shifts the vertical offset by `delta` points when content above a virtual list's anchor
-    /// changed height, carrying a running glide's target offset along with it.
-    pub(in crate::runtime) fn shift_anchor(&mut self, delta: f32) {
-        let delta = f64::from(delta);
+    /// changed height, carrying a running glide's target offset along with it and coordinating
+    /// with any active [`scroll_touch::TouchScroll`] on this viewport's vertical axis: preserves
+    /// rubber-band overscroll aligned with `TouchEffect::Pan` when `overscroll_y` allows it,
+    /// and clamps flush to `[0.0, max]` when [`crate::OverscrollBehavior::None`]. Returns the raw
+    /// origin delta to apply to an active `TouchScroll` on this axis.
+    pub(in crate::runtime) fn shift_anchor(&mut self, delta: f64, touch: scroll_touch::TouchHold, overscroll_y: crate::OverscrollBehavior) -> f64 {
+        if delta == 0.0 || !delta.is_finite() { return 0.0; }
         let before = self.offset;
-        self.offset = (self.offset + delta).max(0.0);
-        self.kept += self.offset - before;
-        if (self.offset - before).abs() > 1e-6 {
+        let (next, origin_delta) = shift_axis_offset(before, &mut self.max, delta, touch, overscroll_y);
+        self.offset = next;
+        let actual = self.offset - before;
+        self.kept += actual;
+        if actual.abs() > 1e-6 {
+            self.note_anchor_shift(actual);
             self.note_source(crate::ScrollSource::Programmatic);
         }
-        if let ScrollMode::Glide { to: GlideTo::Offset(to) | GlideTo::ShrunkEnd(to), .. } = &mut self.mode {
+        if let ScrollMode::Glide { to: GlideTo::Offset(to) | GlideTo::OffsetDetached(to) | GlideTo::ShrunkEnd(to) | GlideTo::Snap(to), .. } = &mut self.mode {
             *to = (*to + delta).max(0.0);
         }
+        origin_delta
+    }
+
+    /// Anchor-preserving horizontal offset shift for horizontal virtual lists, coordinating with
+    /// any active [`scroll_touch::TouchScroll`] on this viewport's horizontal axis: clamps flush
+    /// to `[0.0, max]` when `overscroll_x` is [`crate::OverscrollBehavior::None`]. Returns the
+    /// raw origin delta to apply to an active `TouchScroll` on this axis.
+    pub(in crate::runtime) fn shift_anchor_x(&mut self, delta: f64, touch: scroll_touch::TouchHold, overscroll_x: crate::OverscrollBehavior) -> f64 {
+        if delta == 0.0 || !delta.is_finite() { return 0.0; }
+        let before = self.x.offset;
+        let (next, origin_delta) = shift_axis_offset(before, &mut self.x.max, delta, touch, overscroll_x);
+        self.x.offset = next;
+        if (self.x.offset - before).abs() > 1e-6 {
+            self.note_source(crate::ScrollSource::Programmatic);
+        }
+        if let XMotion::Glide { aim, .. } = &mut self.x.motion {
+            *aim = (*aim + delta).max(0.0);
+        }
+        origin_delta
+    }
+
+    /// Records an anchor-preserving vertical offset shift (points) so stationary rows keep their
+    /// sub-pixel snap phase across reflow, `keep_on_screen`, `scroll_anchor`, and fold adjustments.
+    pub(in crate::runtime) fn note_anchor_shift(&mut self, delta: f64) {
+        let _ = self.snap_phase.step(SnapEvent::AnchorShift(delta));
     }
 
     /// A hand or an app put the offset where it is: momentum and any glide stop, and a
     /// stick-to-bottom viewport (`stick`) follows its end only if it sits there.
     /// An app's keep moved the offset (rows above measured, an anchor held what's on screen): a
-    /// wheel's ease goes on, moved with it on its next step (`WheelCurve::follow`), as Chromium's
+    /// wheel's ease goes on, moved with it on its next step (`WheelEase::follow`), as Chromium's
     /// `ApplyAdjustment` moves a running smooth scroll; anything else lands as `Self::land` does.
     pub(in crate::runtime) fn keep_land(&mut self, stick: bool) { if self.mode.wheel().is_none() { self.land(stick) } }
 
@@ -350,11 +664,77 @@ impl ScrollState {
     /// An app's instant scroll landed less than `scroll_nudge::NUDGE_HOLD` ago: content moved
     /// under a still pointer, so hover waits as it does for a glide it stepped itself.
     pub(in crate::runtime) fn hold_at(&self, now: f64) -> bool { self.nudge.hold_at(now) }
+
+    /// A hand scroll moved this viewport less than `scroll_nudge::HAND_HOLD` ago: leaves land now
+    /// while new hover entries wait for the scroll to pause.
+    pub(in crate::runtime) fn hand_at(&self, now: f64) -> bool { self.hand.hold_at(now) }
+
+    /// Arms or extends this viewport's hand-scroll hover hold at `now`.
+    pub(in crate::runtime) fn hand_moved(&mut self, now: f64) {
+        // The arm's due is collected from the state each frame (`step_nudges`), so a later arm in
+        // the same frame wins and nothing here has to keep the `WakeAt` effect.
+        for scroll_nudge::Effect::WakeAt(_) in self.hand.arm_for(now, scroll_nudge::HAND_HOLD) {}
+    }
+}
+
+/// Computes `(next_offset, touch_origin_delta)` for a virtual-list anchor shift on one axis,
+/// clamping flush to `[0.0, max]` when `overscroll` is [`crate::OverscrollBehavior::None`].
+fn shift_axis_offset(before: f64, max: &mut f64, delta: f64, touch: scroll_touch::TouchHold, overscroll: crate::OverscrollBehavior) -> (f64, f64) {
+    let allow_rubber = overscroll.allows_rubber_band();
+    match touch {
+        scroll_touch::TouchHold::Active => {
+            let next_max = if *max > 0.0 { (*max + delta).max(0.0) } else { 0.0 };
+            let old_raw = scroll_touch::inv_rubber_band(before, *max);
+            let to = old_raw + delta;
+            *max = next_max;
+            if allow_rubber {
+                (scroll_touch::rubber_band(to, next_max), delta)
+            } else {
+                let clamped = to.clamp(0.0, next_max);
+                (clamped, clamped - old_raw)
+            }
+        }
+        scroll_touch::TouchHold::Coasting if !allow_rubber => {
+            let next_max = if *max > 0.0 { (*max + delta).max(0.0) } else { 0.0 };
+            *max = next_max;
+            ((before + delta).clamp(0.0, next_max), 0.0)
+        }
+        scroll_touch::TouchHold::Coasting if before < 0.0 => (before + delta, 0.0),
+        scroll_touch::TouchHold::Coasting | scroll_touch::TouchHold::None => ((before + delta).max(0.0), 0.0),
+    }
+}
+
+/// Shifts viewport `id`'s anchor offset on `horizontal` (or vertical) by `delta` points while
+/// keeping any active [`scroll_touch::TouchScroll`] origin and rubber-band overscroll aligned
+/// (clamping flush to `[0.0, max]` when `overscroll` is [`crate::OverscrollBehavior::None`]).
+pub(in crate::runtime) fn shift_scroll_anchor(
+    scrolls: &mut HashMap<NodeId, ScrollState>,
+    touch_scroll: &mut Option<scroll_touch::TouchScroll>,
+    id: NodeId,
+    horizontal: bool,
+    delta: f64,
+    overscroll: crate::OverscrollBehavior,
+) {
+    if delta == 0.0 || !delta.is_finite() { return; }
+    let Some(st) = scrolls.get_mut(&id) else { return };
+    let hold = scroll_touch::TouchScroll::hold_for(*touch_scroll, id, horizontal);
+    let origin_delta = if horizontal {
+        st.shift_anchor_x(delta, hold, overscroll)
+    } else {
+        st.shift_anchor(delta, hold, overscroll)
+    };
+    if matches!(hold, scroll_touch::TouchHold::Active) && origin_delta != 0.0 && origin_delta.is_finite() {
+        let _ = scroll_touch::step(
+            touch_scroll,
+            scroll_touch::TouchEvent::AnchorShift { id, horizontal, delta: origin_delta },
+        );
+    }
 }
 
 impl requests::ScrollTables {
-    pub(super) fn apply_jumps(&mut self, nodes: &[Node], now: f64, jumps: &[(NodeId, bool, f64, crate::ScrollSource)]) {
-        for &(id, horizontal, to, source) in jumps {
+    /// Lands each jump, adding the viewports a hand-driven one moved to `hand_moved` (once each).
+    pub(super) fn apply_jumps(&mut self, nodes: &[Node], now: f64, jumps: &[(NodeId, bool, f64, crate::ScrollSource, bool)], hand_moved: &mut Vec<NodeId>) {
+        for &(id, horizontal, to, source, hand) in jumps {
             let stick = nodes.iter().find(|n| n.id == id).and_then(|n| n.scroll).is_some_and(|s| s.stick_bottom);
             let Some(st) = self.scrolls.get_mut(&id) else { continue };
             st.moved();
@@ -362,7 +742,10 @@ impl requests::ScrollTables {
             if horizontal {
                 st.x.offset = to.min(st.x.max);
             } else {
-                st.offset = to.min(st.max);
+                st.slack.cancel_negative();
+                let end = to.min(st.max);
+                st.drop_slack_away_from_end(end);
+                st.offset = end;
                 // The jump halted the old motion when queued. Don't cancel a later
                 // request in the same transaction to glide from the new offset.
                 if st.glide().is_none() { st.land(stick); }
@@ -370,8 +753,9 @@ impl requests::ScrollTables {
             let moved = (if horizontal { st.x.offset } else { st.offset } - was).abs();
             if moved > 1e-6 {
                 st.note_source(source);
+                if hand && !hand_moved.contains(&id) { hand_moved.push(id); }
             }
-            if moved > 1e-3 {
+            if moved > 1e-3 && !hand {
                 // The arm's due is taken back from the state each frame (`step_nudges`), so a
                 // later arm in the same frame wins and nothing here has to keep it.
                 let _ = st.nudge.arm(now);
@@ -386,7 +770,10 @@ impl requests::ScrollTables {
         let mut due: Option<f64> = None;
         for st in self.scrolls.values_mut() {
             st.nudge.tick(now);
-            if let Some(at) = st.nudge.due() { due = Some(due.map_or(at, |d: f64| d.min(at))); }
+            st.hand.tick(now);
+            for at in [st.nudge.due(), st.hand.due()].into_iter().flatten() {
+                due = Some(due.map_or(at, |d: f64| d.min(at)));
+            }
         }
         due
     }
@@ -396,6 +783,20 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime) fn step_nudges(&mut self) -> Option<f64> {
         self.scroll.step_nudges(self.clock)
+    }
+
+    /// Wide `f64` `(x, y)` scroll offset for viewport `key` (or nearest enclosing viewport).
+    pub fn scroll_offset_f64(&self, key: &str) -> Option<(f64, f64)> {
+        let i = self.scroll_viewport_on(key, true, true)?;
+        let st = self.scroll.scrolls.get(&self.tree.nodes[i].id)?;
+        Some((st.x.offset, st.offset))
+    }
+
+    /// Wide `f64` `(max_x, max_y)` scroll range for viewport `key` (or nearest enclosing viewport).
+    pub fn scroll_max_f64(&self, key: &str) -> Option<(f64, f64)> {
+        let i = self.scroll_viewport_on(key, true, true)?;
+        let st = self.scroll.scrolls.get(&self.tree.nodes[i].id)?;
+        Some((st.x.max, st.max))
     }
 }
 

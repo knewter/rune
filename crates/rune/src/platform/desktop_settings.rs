@@ -151,11 +151,12 @@ mod dbus {
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     /// The dispatch thread, started by the first `desktop_setting`; it owns every watch.
     static DISPATCH: OnceLock<Option<mpsc::Sender<Dispatch>>> = OnceLock::new();
-    /// Keys the worker is to read, in the order they were followed.
-    static READS: OnceLock<(async_channel::Sender<(String, String)>, async_channel::Receiver<(String, String)>)> =
-        OnceLock::new();
+    type ReadsChannel = (async_channel::Sender<(String, String)>, async_channel::Receiver<(String, String)>);
 
-    fn reads_channel() -> &'static (async_channel::Sender<(String, String)>, async_channel::Receiver<(String, String)>) {
+    /// Keys the worker is to read, in the order they were followed.
+    static READS: OnceLock<ReadsChannel> = OnceLock::new();
+
+    fn reads_channel() -> &'static ReadsChannel {
         READS.get_or_init(async_channel::unbounded)
     }
 
@@ -175,14 +176,41 @@ mod dbus {
         }).as_ref()
     }
 
+    fn push_coalesced(batch: &mut Vec<Dispatch>, message: Dispatch) {
+        if let Dispatch::Value { namespace, key, .. } = &message {
+            batch.retain(|prev| {
+                !matches!(
+                    prev,
+                    Dispatch::Value { namespace: p_ns, key: p_key, .. }
+                        if p_ns == namespace && p_key == key
+                )
+            });
+        }
+        batch.push(message);
+    }
+
     fn run(receive: &mpsc::Receiver<Dispatch>) {
+        const MAX_BATCH: usize = 64;
         let mut watches: HashMap<u64, Watch> = HashMap::new();
-        while let Ok(message) = receive.recv() {
-            match message {
-                Dispatch::Add(id, watch) => { watches.insert(id, watch); }
-                Dispatch::Remove(id) => { watches.remove(&id); }
-                Dispatch::Value { namespace, key, value } => {
-                    watches.retain(|_, watch| watch.offer(&namespace, &key, &value));
+        let mut batch: Vec<Dispatch> = Vec::new();
+        while let Ok(first) = receive.recv() {
+            batch.clear();
+            batch.push(first);
+            for _ in 1..MAX_BATCH {
+                let Ok(next) = receive.try_recv() else { break };
+                push_coalesced(&mut batch, next);
+            }
+            for message in batch.drain(..) {
+                match message {
+                    Dispatch::Add(id, watch) => {
+                        watches.insert(id, watch);
+                    }
+                    Dispatch::Remove(id) => {
+                        watches.remove(&id);
+                    }
+                    Dispatch::Value { namespace, key, value } => {
+                        watches.retain(|_, watch| watch.offer(&namespace, &key, &value));
+                    }
                 }
             }
         }
@@ -212,7 +240,7 @@ mod dbus {
         let watch = Watch { namespace: namespace.to_owned(), key: key.to_owned(), on_change, last: None };
         dispatch.send(Dispatch::Add(id, watch)).ok();
         reads_channel().0.try_send((namespace.to_owned(), key.to_owned())).ok();
-        crate::platform::portal_appearance::begin();
+        crate::platform::portal_appearance::begin_for_desktop_setting();
         id
     }
 

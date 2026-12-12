@@ -1,0 +1,58 @@
+//! Linux Vulkan `VK_KHR_external_semaphore_fd` (`SYNC_FD`) GPU wait and `poll(2)` deferral helpers.
+
+use crate::native_surface::pipeline::completion::{OnRead, ReadWorker};
+use crate::native_surface::vk_sync_fd;
+use ash::vk;
+use std::os::fd::OwnedFd;
+use std::time::Duration;
+
+pub(crate) use vk_sync_fd::WaitSemGuard;
+pub(super) use vk_sync_fd::{destroy_semaphores, make_wait_step, stage_wait_semaphores};
+
+/// Imports a dup'd `sync_file` fd into a temporary binary `VkSemaphore`.
+pub(super) fn import_sync_file_semaphore(
+    device: &wgpu::Device,
+    fd: OwnedFd,
+) -> Result<vk::Semaphore, String> {
+    vk_sync_fd::import_sync_file_semaphore(device, fd, "dmabufs need wgpu's Vulkan backend")
+}
+
+/// Wraps producer `on_read` callbacks together with GPU-side `VkSemaphore` cleanup once
+/// `submission` completes, or falls back to a bounded wait if the read thread stopped.
+pub(super) fn finish_wait_semaphores(
+    reads: &ReadWorker<(wgpu::SubmissionIndex, OnRead)>,
+    device: &wgpu::Device,
+    timeout: Duration,
+    submission: wgpu::SubmissionIndex,
+    wait_sems: Vec<vk::Semaphore>,
+    callbacks: Vec<OnRead>,
+) {
+    if wait_sems.is_empty() && callbacks.is_empty() {
+        return;
+    }
+    let dev_present = !wait_sems.is_empty();
+    let dev = dev_present.then(|| device.clone());
+    let on_read: OnRead = Box::new(move |result| {
+        if let Some(dev) = &dev
+            && result.is_ok()
+        {
+            destroy_semaphores(dev, wait_sems);
+        }
+        for f in callbacks {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(result.clone()))).ok();
+        }
+    });
+    let has_sems = dev_present;
+    if let Err((submission, f)) = reads.send((submission, on_read)) {
+        let res = if has_sems
+            && device
+                .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(timeout) })
+                .is_ok()
+        {
+            Ok(())
+        } else {
+            Err("wait for the dmabuf copy: the dmabuf read thread stopped".into())
+        };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(res))).ok();
+    }
+}

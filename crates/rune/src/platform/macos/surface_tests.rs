@@ -28,7 +28,7 @@ fn a_metal_layer_pins_its_contents_to_the_window_top_left() {
         let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
         // SAFETY: the layer outlives the surface.
         let surface = unsafe { crate::render::Gpu::instance().create_surface_unsafe(target) }.expect("a Metal layer surface");
-        pin_contents_top_left(&surface, crate::MacColorSpace::Srgb, false);
+        pin_contents_top_left(&surface, crate::MacColorSpace::Srgb, None);
         // SAFETY: `layer` is a live `CAMetalLayer`; `contentsGravity` returns a non-null `NSString`.
         let gravity: Retained<objc2_foundation::NSString> = unsafe { msg_send![&*layer, contentsGravity] };
         assert_eq!(gravity.to_string(), if flipped { "bottomLeft" } else { "topLeft" }, "flipped: {flipped}");
@@ -52,10 +52,10 @@ fn a_metal_layer_clears_colorspace_for_unmanaged() {
     // SAFETY: the layer outlives the surface.
     let surface = unsafe { crate::render::Gpu::instance().create_surface_unsafe(target) }.expect("a Metal layer surface");
 
-    pin_contents_top_left(&surface, crate::MacColorSpace::Srgb, false);
+    pin_contents_top_left(&surface, crate::MacColorSpace::Srgb, None);
     assert_eq!(layer_colorspace_name(&layer).as_deref(), Some("kCGColorSpaceSRGB"));
 
-    pin_contents_top_left(&surface, crate::MacColorSpace::Unmanaged, false);
+    pin_contents_top_left(&surface, crate::MacColorSpace::Unmanaged, None);
     assert_eq!(layer_colorspace_name(&layer), None, "Unmanaged clears CAMetalLayer.colorspace to nil");
     drop(surface);
 }
@@ -134,7 +134,7 @@ fn native_metal_surface_reconfigure_preserves_srgb_and_unmanaged_tags() {
     };
     surface.configure(&device, &config);
 
-    pin_contents_top_left(&surface, crate::MacColorSpace::Srgb, false);
+    pin_contents_top_left(&surface, crate::MacColorSpace::Srgb, None);
     assert_eq!(layer_colorspace_name(&layer).as_deref(), Some("kCGColorSpaceSRGB"));
     config.width = 128;
     config.height = 64;
@@ -142,7 +142,7 @@ fn native_metal_surface_reconfigure_preserves_srgb_and_unmanaged_tags() {
     surface.configure(&device, &config);
     assert_eq!(layer_colorspace_name(&layer).as_deref(), Some("kCGColorSpaceSRGB"), "Srgb survives resize and format switch");
 
-    pin_contents_top_left(&surface, crate::MacColorSpace::Unmanaged, false);
+    pin_contents_top_left(&surface, crate::MacColorSpace::Unmanaged, None);
     assert_eq!(layer_colorspace_name(&layer), None);
     config.width = 96;
     config.height = 48;
@@ -175,7 +175,7 @@ fn a_metal_layer_disables_implicit_scale_and_geometry_animations() {
     let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
     // SAFETY: `layer` outlives `surface`.
     let surface = unsafe { crate::render::Gpu::instance().create_surface_unsafe(target) }.expect("a Metal layer surface");
-    pin_contents_top_left(&surface, crate::MacColorSpace::Srgb, false);
+    pin_contents_top_left(&surface, crate::MacColorSpace::Srgb, None);
 
     // SAFETY: `layer` is a live `CAMetalLayer` queried on this thread; `+[NSNull null]` returns the singleton.
     unsafe {
@@ -210,7 +210,7 @@ fn a_metal_layer_disables_implicit_scale_and_geometry_animations() {
     assert_eq!(unsafe { let s: f64 = msg_send![&*layer, contentsScale]; s }, 1.0, "non-positive and non-finite scales are ignored");
     drop(surface);
 }
-/// Overlay panel options carry `ConfiguredOverlay::macos_color_space` through
+/// Overlay panel options carry `OverlaySpec::macos_color_space` through
 /// `overlay_panel_native_options` into `apply_window_color_space_to` and `pin_contents_top_left`,
 /// keeping default overlays sRGB and letting `MacColorSpace::Unmanaged` clear both the panel
 /// and its off-screen `CAMetalLayer` to `nil`.
@@ -243,7 +243,7 @@ fn overlay_panel_color_space_options_drive_panel_seam_and_metal_layer() {
     assert_eq!(srgb_opts.color_space, crate::MacColorSpace::Srgb);
     apply_window_color_space_to(&panel, srgb_opts.color_space, false);
     assert_eq!(panel.space.borrow().as_deref(), Some(&*NSColorSpace::sRGBColorSpace()));
-    pin_contents_top_left(&surface, srgb_opts.color_space, false);
+    pin_contents_top_left(&surface, srgb_opts.color_space, None);
     assert_eq!(layer_colorspace_name(&layer).as_deref(), Some("kCGColorSpaceSRGB"));
 
     let unmanaged_opts = super::super::overlay_panel_native_options(crate::OverlayLevel::AboveOverlays, crate::MacColorSpace::Unmanaged);
@@ -252,16 +252,27 @@ fn overlay_panel_color_space_options_drive_panel_seam_and_metal_layer() {
     assert_eq!(unmanaged_opts.color_space, crate::MacColorSpace::Unmanaged);
     apply_window_color_space_to(&panel, unmanaged_opts.color_space, false);
     assert!(panel.space.borrow().is_none(), "Unmanaged overlay panel clears NSWindow.colorSpace to nil");
-    pin_contents_top_left(&surface, unmanaged_opts.color_space, false);
+    pin_contents_top_left(&surface, unmanaged_opts.color_space, None);
     assert_eq!(layer_colorspace_name(&layer), None, "Unmanaged overlay clears CAMetalLayer.colorspace to nil");
 
     apply_window_color_space_to(&panel, srgb_opts.color_space, true);
     assert_eq!(panel.space.borrow().as_deref(), Some(&*NSColorSpace::extendedSRGBColorSpace()));
-    pin_contents_top_left(&surface, srgb_opts.color_space, true);
+    pin_contents_top_left(&surface, srgb_opts.color_space, Some(wgpu::SurfaceColorSpace::ExtendedSrgbLinear));
     assert_eq!(layer_colorspace_name(&layer).as_deref(), Some("kCGColorSpaceExtendedLinearSRGB"));
     // SAFETY: `layer` is a live `CAMetalLayer` queried on this thread.
     let edr: objc2::runtime::Bool = unsafe { msg_send![&*layer, wantsExtendedDynamicRangeContent] };
-    assert!(edr.as_bool(), "wide_color enables CAMetalLayer.wantsExtendedDynamicRangeContent");
+    assert!(edr.as_bool(), "wide_color linear enables CAMetalLayer.wantsExtendedDynamicRangeContent");
+
+    pin_contents_top_left(&surface, srgb_opts.color_space, Some(wgpu::SurfaceColorSpace::ExtendedSrgb));
+    assert_eq!(layer_colorspace_name(&layer).as_deref(), Some("kCGColorSpaceExtendedSRGB"));
+    // SAFETY: `layer` is a live `CAMetalLayer` queried on this thread.
+    let edr_srgb: objc2::runtime::Bool = unsafe { msg_send![&*layer, wantsExtendedDynamicRangeContent] };
+    assert!(edr_srgb.as_bool(), "wide_color ExtendedSrgb keeps CAMetalLayer.wantsExtendedDynamicRangeContent");
+
+    apply_wide_color_layer(&surface, wgpu::SurfaceColorSpace::ExtendedSrgbLinear);
+    assert_eq!(layer_colorspace_name(&layer).as_deref(), Some("kCGColorSpaceExtendedLinearSRGB"));
+    apply_wide_color_layer(&surface, wgpu::SurfaceColorSpace::ExtendedSrgb);
+    assert_eq!(layer_colorspace_name(&layer).as_deref(), Some("kCGColorSpaceExtendedSRGB"));
     drop(surface);
 }
 /// Verifies on a standalone off-screen `CAMetalLayer` (never attached to any `NSWindow` or
@@ -438,10 +449,18 @@ fn detached_metal_layer_retires_presented_drawables_on_idle_poll_and_bounds_resi
         // SAFETY: detached layer on this thread.
         unsafe { let _: () = msg_send![&*layer, setPresentsWithTransaction: Bool::NO]; }
 
-        // Wait for the final GPU pass to finish without polling, then run the idle-rest path.
-        std::thread::sleep(Duration::from_millis(80));
+        // Retire the final GPU pass strictly through the non-blocking idle-rest poll path (bounded
+        // wait so a busy CI runner whose Metal pass takes >80 ms does not flake, without falling
+        // back to `PollType::Wait`).
         assert!(crate::window::rest::should_poll_on_idle_rest(true, false));
-        let status = device.poll(wgpu::PollType::Poll).expect("non-blocking Metal poll");
+        let deadline = crate::time::now() + Duration::from_secs(5);
+        let status = loop {
+            let status = device.poll(wgpu::PollType::Poll).expect("non-blocking Metal poll");
+            if status == wgpu::PollStatus::QueueEmpty || crate::time::now() >= deadline {
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
         assert_eq!(status, wgpu::PollStatus::QueueEmpty, "idle poll retires all completed Metal command buffers and drawables");
         rt.text.rest();
         rt.images.rest();
@@ -597,6 +616,129 @@ fn metal_layer_display_sync_follows_vsync_setting() {
         assert_eq!(unsynced.present_mode, wgpu::PresentMode::AutoNoVsync, "{label}: vsync(false) uses AutoNoVsync");
         surface.configure(&device, &unsynced);
         assert!(!display_sync(), "{label}: vsync(false) disables CAMetalLayer.displaySyncEnabled");
+        drop(surface);
+    };
+
+    #[cfg(feature = "metal-backend")]
+    check_instance(crate::gpu::metal::instance(), "native-metal");
+
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::METAL;
+    check_instance(wgpu::Instance::new(desc), "wgpu-metal");
+}
+
+objc2::define_class!(
+    /// A view-like delegate whose window is covered: `occlusionState` reads 0.
+    #[unsafe(super(objc2::runtime::NSObject))]
+    #[name = "RuneTestCoveredWindow"]
+    struct CoveredWindow;
+
+    impl CoveredWindow {
+        #[unsafe(method(window))]
+        fn window(&self) -> *const Self { self }
+
+        #[unsafe(method(occlusionState))]
+        fn occlusion_state(&self) -> usize { 0 }
+    }
+);
+
+objc2::define_class!(
+    /// A delegate whose `window` answers no `occlusionState`.
+    #[unsafe(super(objc2::runtime::NSObject))]
+    #[name = "RuneTestBareWindow"]
+    struct BareWindow;
+
+    impl BareWindow {
+        #[unsafe(method(window))]
+        fn window(&self) -> *const Self { self }
+    }
+);
+
+/// `layer_occluded` sends `window` and `occlusionState` only to objects that answer them: a
+/// delegate that isn't a view is passed over for the next one up the tree, and a window without
+/// an occlusion state reads as on screen, where either send would raise an exception.
+#[test]
+fn layer_occluded_skips_delegates_without_a_window() {
+    use objc2::ClassType;
+    use objc2::runtime::{AnyClass, AnyObject, NSObject};
+    // SAFETY: new layers and delegates, used on this thread only; the delegates outlive the walks.
+    unsafe {
+        let new_layer = || -> Retained<AnyObject> { msg_send![AnyClass::get(c"CALayer").unwrap(), new] };
+        let (parent, layer) = (new_layer(), new_layer());
+        let _: () = msg_send![&*parent, addSublayer: &*layer];
+        let plain: Retained<NSObject> = msg_send![NSObject::class(), new];
+        let covered: Retained<CoveredWindow> = msg_send![CoveredWindow::class(), new];
+        let bare: Retained<BareWindow> = msg_send![BareWindow::class(), new];
+
+        let _: () = msg_send![&*layer, setDelegate: &*plain];
+        assert!(!layer_occluded(&layer), "no window anywhere up the tree");
+        let _: () = msg_send![&*parent, setDelegate: &*covered];
+        assert!(layer_occluded(&layer), "the walk passes a delegate without a window");
+        let _: () = msg_send![&*layer, setDelegate: &*bare];
+        assert!(!layer_occluded(&layer), "a window without an occlusion state reads as on screen");
+        let _: () = msg_send![&*layer, setDelegate: &*covered];
+        assert!(layer_occluded(&layer), "the first view's window decides");
+
+        let null: *const AnyObject = std::ptr::null();
+        let _: () = msg_send![&*layer, setDelegate: null];
+        let _: () = msg_send![&*parent, setDelegate: null];
+    }
+}
+
+/// Verifies on a standalone detached `CAMetalLayer` (never attached to any `NSWindow` or
+/// `NSView`) that `surface_config_with` omits both `COPY_DST` and `COPY_SRC` on Metal so
+/// `CAMetalLayer.framebufferOnly` starts `true` (preserving Apple Silicon AFBC), flips to
+/// `false` when lazily upgraded to `COPY_SRC`, exposes `COPY_SRC` (without `COPY_DST`) on the
+/// acquired drawable, and restores `framebufferOnly == true` when reverted to
+/// `RENDER_ATTACHMENT` — on both Rune's native Metal backend and wgpu's Metal backend (#4388).
+#[test]
+fn metal_layer_starts_framebuffer_only_and_upgrades_copy_src_lazily() {
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+
+    let check_instance = |instance: wgpu::Instance, label: &str| {
+        // SAFETY: new off-screen layer, never added to a window or view, used on this thread only.
+        let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
+        let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
+        // SAFETY: `layer` outlives `surface`.
+        let surface = unsafe { instance.create_surface_unsafe(target) }.expect("Metal surface");
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            compatible_surface: Some(&surface),
+            ..Default::default()
+        }))
+        .expect("Metal adapter");
+        let (device, _queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("Metal device");
+        let framebuffer_only = || -> bool {
+            // SAFETY: `layer` is a live `CAMetalLayer`; `framebufferOnly` returns `BOOL`.
+            let on: Bool = unsafe { msg_send![&*layer, framebufferOnly] };
+            on.as_bool()
+        };
+
+        let (mut config, _) = crate::window::surface_config_with(&surface, &adapter, (64, 32), true, false, false, true)
+            .expect("Metal surface config");
+        assert_eq!(
+            config.usage,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+            "{label}: steady-state Metal config omits COPY_DST and defers COPY_SRC",
+        );
+        surface.configure(&device, &config);
+        assert!(framebuffer_only(), "{label}: steady-state Metal layer keeps framebufferOnly = YES (AFBC)");
+
+        // Lazy upgrade to COPY_SRC disables framebufferOnly without adding dead COPY_DST.
+        config.usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+        surface.configure(&device, &config);
+        assert!(!framebuffer_only(), "{label}: upgraded COPY_SRC layer sets framebufferOnly = NO");
+        if let wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) =
+            surface.get_current_texture()
+        {
+            assert!(frame.texture.usage().contains(wgpu::TextureUsages::COPY_SRC), "{label}: drawable exposes COPY_SRC");
+            assert!(!frame.texture.usage().contains(wgpu::TextureUsages::COPY_DST), "{label}: drawable omits dead COPY_DST");
+            drop(frame);
+        }
+
+        // Revert to RENDER_ATTACHMENT after cooldown restores framebufferOnly = YES.
+        config.usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        surface.configure(&device, &config);
+        assert!(framebuffer_only(), "{label}: reverted Metal layer restores framebufferOnly = YES (AFBC)");
         drop(surface);
     };
 

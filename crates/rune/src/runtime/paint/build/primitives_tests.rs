@@ -2,7 +2,7 @@ use crate::color::hex;
 use crate::el::Shadow;
 use crate::render::cpu_boot::{self, Scene, Target};
 use crate::render::{Gpu, Offscreen, Renderer};
-use crate::{Cx, El, Env, Pixels, Runtime, SurfaceFit, col, el, row, rule};
+use crate::{Cx, El, Env, Pixels, Runtime, SurfaceFit, Tx, col, el, row, rule};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
@@ -28,8 +28,8 @@ fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
 
 fn all_same_pixel(px: &[u8]) -> Option<(usize, [u8; 4], [u8; 4])> {
     let first: [u8; 4] = px[0..4].try_into().unwrap();
-    for (idx, chunk) in px.chunks_exact(4).enumerate() {
-        let got: [u8; 4] = chunk.try_into().unwrap();
+    for (idx, chunk) in px.as_chunks::<4>().0.iter().enumerate() {
+        let got: [u8; 4] = *chunk;
         if got != first {
             return Some((idx, first, got));
         }
@@ -398,7 +398,7 @@ fn hover_and_press_replacement_fill_and_border_emitted_instances() {
                     .border(2.0, rest_b).hover_border(hov_b).press_border(prs_b)
                     .hover_motion(Anim::INSTANT, Anim::INSTANT)
                     .press_motion(Anim::INSTANT, Anim::INSTANT)
-                    .on_press_tx(|_: &mut (), tx| tx.live_only()),
+                    .on_press(|_: &mut (), tx: &mut Tx| tx.live_only()),
             )
             .child(
                 el().key("quiet").absolute(100.0, 10.0).size(80.0, 40.0)
@@ -406,7 +406,7 @@ fn hover_and_press_replacement_fill_and_border_emitted_instances() {
                     .border(1.0, Color::TRANSPARENT).hover_border(hov_f).press_border(prs_b)
                     .hover_motion(Curve::linear(0.2), Curve::linear(0.2))
                     .press_motion(Anim::INSTANT, Anim::INSTANT)
-                    .on_press_tx(|_: &mut (), tx| tx.live_only()),
+                    .on_press(|_: &mut (), tx: &mut Tx| tx.live_only()),
             )
             .child(
                 el().key("clear").absolute(190.0, 10.0).size(80.0, 40.0)
@@ -414,7 +414,7 @@ fn hover_and_press_replacement_fill_and_border_emitted_instances() {
                     .border(2.0, rest_b).press_border(Color::TRANSPARENT)
                     .hover_motion(Anim::INSTANT, Anim::INSTANT)
                     .press_motion(Anim::INSTANT, Anim::INSTANT)
-                    .on_press_tx(|_: &mut (), tx| tx.live_only()),
+                    .on_press(|_: &mut (), tx: &mut Tx| tx.live_only()),
             )
     }
 
@@ -709,4 +709,37 @@ fn hover_and_press_replacement_renders_exact_pixels_on_cpu_and_gpu() {
     rt.pointer_down(40.0, 40.0);
     rt.frame(1.0 / 120.0);
     check(&mut rt, [0x3B, 0x63, 0xFB, 255], "press replacement");
+}
+
+#[test]
+fn opacity_only_presence_stays_still_and_scaling_child_exit_stays_moving() {
+    use crate::color::Color;
+    use crate::runtime::ScaleMotion;
+    use crate::{Spring, SpringPair, TextStyle, Transition, text};
+
+    fn view(show: &bool, _: &mut Cx<bool>) -> El {
+        let mut parent = col().key("box").size(200.0, 120.0)
+            .child_exit(Transition::scale(0.9).springs(SpringPair::new(Spring::new(0.15, 0.0), Spring::new(0.15, 0.0))));
+        if *show {
+            parent = parent.child(text("Leaving").key("leaving").font(TextStyle::new(13.0, 400.0)).color(Color::WHITE));
+        }
+        let mut root = col().size(240.0, 200.0).child(parent);
+        if !*show {
+            root = root.child(
+                col().key("fade").size(120.0, 28.0)
+                    .transition(Transition::opacity().springs(SpringPair::new(Spring::new(0.15, 0.0), Spring::NONE)))
+                    .child(text("Fade only").key("fade-label").font(TextStyle::new(13.0, 400.0)).color(Color::WHITE)),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(true, view, (240.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|show, _| *show = false);
+    rt.frame(1.0 / 60.0);
+    let leaving = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("leaving")).expect("exiting child still mounted");
+    let fade_lbl = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("fade-label")).expect("fading label mounted");
+    assert!(rt.paint.inh_scratch[leaving].scale_motion == ScaleMotion::Moving, "scaling child_exit must enter ScaleMotion::Moving");
+    assert!(rt.paint.inh_scratch[fade_lbl].scale_motion == ScaleMotion::Still, "opacity-only transition must stay ScaleMotion::Still");
 }

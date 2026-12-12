@@ -1,51 +1,75 @@
 //! Audio recording: a cheap, cloneable [`Recorder`] handle that records the microphone to a
-//! file, with elapsed time and a smoothed input level to draw.
+//! file (or a browser `Blob` object URL on web), with elapsed time and a smoothed input level to
+//! draw.
 //!
-//! In a window on macOS, AVAudioRecorder records on its own thread (AAC or WAV, metering built
-//! in) and publishes the level 30 times a second while recording. Elsewhere starting fails with
-//! a clear state.
+//! Platform backends:
+//! - **macOS** (`macos-media`): `AVAudioRecorder` on its own thread (AAC or WAV, metering built
+//!   in), publishing levels 30 times a second.
+//! - **Windows**: WASAPI capture (`IAudioClient` / `IAudioCaptureClient`) writing 16-bit PCM
+//!   WAV, M4A/AAC via Media Foundation `IMFSinkWriter`, or Opus/WebM via runtime `opus.dll`.
+//! - **Linux**: runtime-`dlopen` PipeWire/PulseAudio (`libpulse-simple.so.0`) with ALSA fallback,
+//!   writing 16-bit PCM WAV or Opus/WebM via runtime-`dlopen` `libopus.so.0`.
+//! - **Web** (`wasm32-unknown-unknown`, `web-video`): browser `getUserMedia` + `MediaRecorder`
+//!   (`audio/webm;codecs=opus` -> `audio/webm` -> `audio/mp4` fallback) with `AnalyserNode`
+//!   metering, returning a `blob:` URL in [`Recording::path`].
 //!
 //! Headless runs (no window event loop yet, as with `Player`) never open a device: recorders
 //! hear a [`FakeMicrophone`], elapsed time follows the virtual clock of the runtime stepping
 //! on the thread that started them, levels come from the fake samples in 10 ms blocks (so they
 //! don't depend on the frame rate), and `stop` writes a real WAV.
 
+mod container;
 mod control;
 mod fake;
+mod format;
 mod meter;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+mod pcm;
+mod shared;
+
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 mod macos;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 use macos as backend;
-#[cfg(not(target_os = "macos"))]
+
+#[cfg(target_os = "windows")]
+mod windows;
+#[cfg(target_os = "windows")]
+use self::windows as backend;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use self::linux as backend;
+
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test))]
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")), allow(dead_code))]
+mod web;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+use self::web as backend;
+
+#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "linux", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
 mod unsupported;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "linux", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
 use unsupported as backend;
 
 pub use fake::FakeMicrophone;
+pub use format::{
+    DEFAULT_RECORD_CHANNELS, DEFAULT_RECORD_SAMPLE_RATE, MAX_RECORD_CHANNELS,
+    MAX_RECORD_SAMPLE_RATE, MIN_RECORD_SAMPLE_RATE, RecordFormat, RecorderConfig,
+};
 pub use meter::Level;
+pub(crate) use meter::Meter;
 
-use crate::video::{WakerSlot, headless_clock};
-use control::{Control, Effect, Event, FakeSession, Phase, Source};
-#[cfg(test)]
-use meter::Meter;
+use crate::lock::lock;
+use crate::video::WakerSlot;
+use control::{Control, Event};
 use rune_core::live::Live;
-use rune_core::machine::Attempt;
 use rune_core::time::Instant;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-
-/// The file format a recorder writes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum RecordFormat {
-    /// AAC in an MPEG-4 container (`.m4a`), high quality: about 1 MB a minute, mono.
-    Aac,
-    /// 16-bit PCM WAV: about 5 MB a minute at 44.1 kHz mono.
-    Wav,
-}
 
 /// Where a recorder is.
 ///
@@ -134,7 +158,7 @@ pub struct Recorder {
 
 impl std::fmt::Debug for Recorder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let c = self.shared.ctl.lock().unwrap();
+        let c = lock(&self.shared.ctl);
         f.debug_struct("Recorder").field("path", &self.shared.path).field("state", &c.status()).field("elapsed", &c.elapsed).finish_non_exhaustive()
     }
 }
@@ -144,6 +168,7 @@ pub(crate) struct Options {
     pub format: RecordFormat,
     pub sample_rate: u32,
     pub channels: u16,
+    pub device_id: Option<String>,
     fake: Option<FakeMicrophone>,
 }
 
@@ -151,6 +176,8 @@ pub(crate) struct Shared {
     path: PathBuf,
     opts: Mutex<Options>,
     ctl: Mutex<Control>,
+    /// In-flight asynchronous stop session and completion callbacks (used on web).
+    pending_stop: Mutex<Option<shared::PendingStop>>,
     /// The published level: peak and RMS f32 bits in one word, so reads take no lock and
     /// always see a matching pair.
     level: AtomicU64,
@@ -164,7 +191,7 @@ pub(crate) struct Shared {
 /// Whether recorders use the device backend: in a window, and always in a browser (which has
 /// no headless mode and no file system for a fake microphone's WAV).
 fn devices() -> bool {
-    cfg!(target_arch = "wasm32") || crate::video::playback_enabled()
+    cfg!(all(target_arch = "wasm32", target_os = "unknown")) || crate::video::playback_enabled()
 }
 
 /// Seconds since the first recorder looked, for elapsed time in a window.
@@ -178,10 +205,12 @@ thread_local! {
     static HEADLESS: std::cell::RefCell<Vec<Weak<Shared>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// `follow_headless` and `reset_headless`, set by `Recorder::to_file`: every runtime's frame calls
-/// them through this, so an app that never makes a `Recorder` doesn't link a recorder's state
-/// machine.
-static HEADLESS_HOOKS: std::sync::OnceLock<(fn(), fn())> = std::sync::OnceLock::new();
+/// `follow_headless` and `reset_headless`: a frame to catch up to, and a runtime starting over.
+type HeadlessHooks = (fn(), fn());
+
+/// Set by `Recorder::to_file`: every runtime's frame calls the hooks through this, so an app that
+/// never makes a `Recorder` doesn't link a recorder's state machine.
+static HEADLESS_HOOKS: std::sync::OnceLock<HeadlessHooks> = std::sync::OnceLock::new();
 
 /// A headless runtime starts a frame: fake recorders started on this thread catch up to it,
 /// so bound level meters move and an unplugged fake microphone interrupts on time.
@@ -211,7 +240,7 @@ fn reset_headless() {
     let recorders: Vec<Arc<Shared>> = HEADLESS.with_borrow(|h| h.iter().filter_map(Weak::upgrade).collect());
     for r in recorders {
         r.apply(Event::Tick);
-        r.ctl.lock().unwrap().restart_clock();
+        lock(&r.ctl).restart_clock();
     }
 }
 
@@ -220,21 +249,56 @@ impl Recorder {
     /// time can ask for frames at this rate while recording with `tx.wake_after`.
     pub const METER_INTERVAL: Duration = Duration::from_millis(33);
 
-    /// A recorder writing `path`: WAV when it ends in `.wav`, otherwise AAC, at 44.1 kHz
-    /// mono. The format decides the file's extension: AAC writes `.m4a` (or keeps `.mp4`) and
-    /// WAV writes `.wav`, so `to_file("note")` writes `note.m4a`, and
-    /// [`Recording::path`] is always the file written. Nothing happens until
-    /// [`start`](Self::start); each start overwrites the file.
+    /// Whether live device recording has a platform backend on this target and feature set.
+    /// Headless runs with [`FakeMicrophone`] work on every target regardless.
+    pub const fn supported() -> bool {
+        backend::IS_SUPPORTED
+    }
+
+    /// A recorder writing `path`: WAV when it ends in `.wav`, Opus/WebM when it ends in
+    /// `.webm` or `.weba`, otherwise AAC, at 44.1 kHz mono. The format decides the file's
+    /// extension: AAC writes `.m4a` (or keeps `.mp4`), WAV writes `.wav`, and Opus/WebM
+    /// writes `.webm` (or keeps `.weba`), so `to_file("note")` writes `note.m4a`, and
+    /// [`Recording::path`] is always the file (or browser `blob:` URL) written. Nothing happens
+    /// until [`start`](Self::start); each start overwrites the file.
+    #[inline]
     pub fn to_file(path: impl Into<PathBuf>) -> Self {
+        Self::to_file_inner(path.into())
+    }
+    fn to_file_inner(path: PathBuf) -> Self {
+        let format = RecordFormat::from_path(&path);
+        Self::from_options(
+            path,
+            Options {
+                format,
+                sample_rate: DEFAULT_RECORD_SAMPLE_RATE,
+                channels: DEFAULT_RECORD_CHANNELS,
+                device_id: None,
+                fake: None,
+            },
+        )
+    }
+    /// Creates a recorder writing `path` with a validated [`RecorderConfig`].
+    pub fn with_config(path: impl Into<PathBuf>, config: RecorderConfig) -> Result<Self, String> {
+        config.validate()?;
+        Ok(Self::from_options(
+            path.into(),
+            Options {
+                format: config.format,
+                sample_rate: config.sample_rate,
+                channels: config.channels,
+                device_id: config.device_id,
+                fake: None,
+            },
+        ))
+    }
+    fn from_options(path: PathBuf, opts: Options) -> Self {
         HEADLESS_HOOKS.get_or_init(|| (follow_headless, reset_headless));
-        let path = path.into();
-        let wav = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav"));
-        let format = if wav { RecordFormat::Wav } else { RecordFormat::Aac };
-        let opts = Options { format, sample_rate: 44_100, channels: 1, fake: None };
         Self {
             shared: Arc::new(Shared {
                 opts: Mutex::new(opts),
                 ctl: Mutex::new(Control::new(path.clone())),
+                pending_stop: Mutex::new(None),
                 path,
                 level: AtomicU64::new(pack(Level::SILENT)),
                 faked: AtomicBool::new(false),
@@ -243,35 +307,56 @@ impl Recorder {
             }),
         }
     }
+    /// Returns the recorder's current [`RecorderConfig`].
+    pub fn config(&self) -> RecorderConfig {
+        let opts = lock(&self.shared.opts);
+        RecorderConfig {
+            format: opts.format,
+            sample_rate: opts.sample_rate,
+            channels: opts.channels,
+            device_id: opts.device_id.clone(),
+        }
+    }
     /// The format for the next start, overriding the extension's. The file's extension
     /// follows it: `to_file("note.m4a").format(RecordFormat::Wav)` writes `note.wav`.
     pub fn format(self, format: RecordFormat) -> Self {
-        self.shared.opts.lock().unwrap().format = format;
+        lock(&self.shared.opts).format = format;
         self
     }
     /// Device sample rate for the next start (default 44 100 Hz).
     pub fn sample_rate(self, hz: u32) -> Self {
-        self.shared.opts.lock().unwrap().sample_rate = hz.clamp(8_000, 192_000);
+        lock(&self.shared.opts).sample_rate = hz.clamp(MIN_RECORD_SAMPLE_RATE, MAX_RECORD_SAMPLE_RATE);
         self
     }
     /// Device channels for the next start: 1 (default) or 2.
     pub fn channels(self, channels: u16) -> Self {
-        self.shared.opts.lock().unwrap().channels = channels.clamp(1, 2);
+        lock(&self.shared.opts).channels = channels.clamp(1, MAX_RECORD_CHANNELS);
         self
+    }
+    /// Selects the input device by [`AudioInputDevice::id`](crate::AudioInputDevice::id) for
+    /// the next start. Passing an empty or whitespace-only string resets to the system default
+    /// input device.
+    pub fn device_id(self, id: impl Into<String>) -> Self {
+        lock(&self.shared.opts).device_id = format::clean_device_id(id.into());
+        self
+    }
+    /// The configured input device ID, or `None` when using the system default input.
+    pub fn selected_device_id(&self) -> Option<String> {
+        lock(&self.shared.opts).device_id.clone()
     }
     /// Record from `mic` instead of a device, even in a window (where its level and elapsed
     /// time update when read). A fake microphone always writes 16-bit mono WAV at its input's
     /// rate: for an AAC recorder at `note.m4a` it writes `note.wav`, and [`Recording::path`]
     /// says so.
     pub fn fake(self, mic: FakeMicrophone) -> Self {
-        self.shared.opts.lock().unwrap().fake = Some(mic);
+        lock(&self.shared.opts).fake = Some(mic);
         self
     }
 
     /// The file a device recording writes: the path given to [`to_file`](Self::to_file),
     /// with the format's extension. A fake microphone writes the `.wav` beside it.
     pub fn path(&self) -> PathBuf {
-        with_format_extension(&self.shared.path, self.shared.opts.lock().unwrap().format)
+        lock(&self.shared.opts).format.with_extension(&self.shared.path)
     }
 
     /// Microphone access now. Headless: the installed [`FakeMicrophone`]'s (default
@@ -293,8 +378,8 @@ impl Recorder {
     pub fn start(&self) {
         let shared = &self.shared;
         let fake = shared.fake_mic().is_some();
-        let format = if fake { RecordFormat::Wav } else { shared.opts.lock().unwrap().format };
-        let path = with_format_extension(&shared.path, format);
+        let format = if fake { RecordFormat::Wav } else { lock(&shared.opts).format };
+        let path = format.with_extension(&shared.path);
         shared.apply(Event::Start { path, virtual_clock: fake && !devices() });
         shared.settle();
     }
@@ -311,13 +396,35 @@ impl Recorder {
         self.shared.settle();
     }
 
-    /// Stops and finalizes the file (blocking for the few milliseconds that takes), returning
-    /// it. After an interruption, returns what was saved. Stopping while `Starting` abandons
-    /// the start; stopping when not recording returns an error and changes nothing.
+    /// Stops and finalizes the file (blocking for the few milliseconds that takes on native
+    /// platforms), returning it. After an interruption, returns what was saved. Stopping while
+    /// `Starting` abandons the start; stopping when not recording returns an error and changes
+    /// nothing.
+    ///
+    /// On web (`wasm32`), browser `MediaRecorder` delivers its final audio chunk asynchronously
+    /// before firing `onstop`, so this starts finalization and returns an error indicating async
+    /// completion; use [`stop_async`](Self::stop_async) or read [`recording`](Self::recording)
+    /// once [`state`](Self::state) reaches [`RecorderState::Stopped`].
     pub fn stop(&self) -> Result<Recording, String> {
-        let result = self.shared.apply(Event::Stop).unwrap_or_else(|| Err(control::NOT_RECORDING.into()));
+        let result = self.shared.stop_sync();
         self.shared.settle();
         result
+    }
+
+    /// Stops recording and invokes `callback` with the finalized [`Recording`] (or error).
+    ///
+    /// On native platforms and headless [`FakeMicrophone`] runs, `callback` runs immediately
+    /// before this method returns. On web (`wasm32`), `callback` runs inside `MediaRecorder`'s
+    /// `onstop` handler after the final `dataavailable` chunk has been assembled into a `Blob`.
+    pub fn stop_async(&self, callback: impl FnOnce(Result<Recording, String>) + Send + 'static) {
+        self.shared.stop_async(Box::new(callback));
+        self.shared.settle();
+    }
+
+    /// The most recently finalized [`Recording`], available once [`state`](Self::state) reaches
+    /// [`RecorderState::Stopped`]. Cleared on the next [`start`](Self::start).
+    pub fn recording(&self) -> Option<Recording> {
+        lock(&self.shared.ctl).last_recording.clone()
     }
 
     /// Stops and deletes the file of a recording in progress (or interrupted), back to
@@ -364,232 +471,6 @@ impl Recorder {
     }
 }
 
-const DENIED: &str = "microphone access is denied: allow it in System Settings > Privacy & Security > Microphone";
-const RESTRICTED: &str = "microphone access is restricted on this device";
-
-fn granted(answer: MicPermission) -> Result<(), String> {
-    match answer {
-        MicPermission::Granted => Ok(()),
-        MicPermission::Restricted => Err(RESTRICTED.into()),
-        MicPermission::Denied | MicPermission::Undetermined => Err(DENIED.into()),
-    }
-}
-
-impl Control {
-    /// The clock elapsed time follows.
-    fn now(&self) -> Option<f64> {
-        if self.virtual_clock { headless_clock() } else { Some(wall_now()) }
-    }
-}
-
-/// An effect that runs with the control unlocked, as it blocks, re-enters or does I/O.
-enum Unlocked {
-    Ask(Attempt),
-    OpenFake { attempt: Attempt, mic: FakeMicrophone, path: PathBuf },
-    StopDevice { attempt: Attempt, session: backend::Session },
-    CancelDevice(backend::Session),
-    RemoveFile(PathBuf),
-}
-
-impl Shared {
-    /// The fake microphone a start would use: the recorder's own, or, headless, the thread's.
-    fn fake_mic(&self) -> Option<FakeMicrophone> {
-        let own = self.opts.lock().unwrap().fake.clone();
-        own.or_else(|| (!devices()).then(FakeMicrophone::installed))
-    }
-
-    fn resolve_fake_permission(&self) -> MicPermission {
-        let mut opts = self.opts.lock().unwrap();
-        match &mut opts.fake {
-            Some(mic) => mic.resolve(),
-            None => FakeMicrophone::request_installed(),
-        }
-    }
-
-    /// Steps the machine with `event` and carries out what it asks, feeding the answers back
-    /// in, until nothing is left. Returns what `stop` replies, if it was asked. Opening a
-    /// device and its answer happen under one lock, so no other event lands between them.
-    /// Call with no locks held; the caller settles.
-    fn apply(self: &Arc<Self>, event: Event) -> Option<Result<Recording, String>> {
-        let mut events = vec![event];
-        let mut reply = None;
-        while !events.is_empty() {
-            let mut unlocked = Vec::new();
-            {
-                let mut c = self.ctl.lock().unwrap();
-                while !events.is_empty() {
-                    let event = events.remove(0);
-                    let now = c.now();
-                    for effect in c.step(event, now) {
-                        match effect {
-                            Effect::Silence => self.publish(Level::SILENT),
-                            Effect::Publish(level) => self.publish(level),
-                            Effect::Ask { attempt } => unlocked.push(Unlocked::Ask(attempt)),
-                            Effect::Open { attempt } => match self.fake_mic() {
-                                Some(mic) => unlocked.push(Unlocked::OpenFake { attempt, mic, path: c.path.clone() }),
-                                None => {
-                                    let opts = self.opts.lock().unwrap().clone();
-                                    events.push(Event::DeviceOpened { attempt, opened: backend::start(self, attempt, &c.path, &opts) });
-                                }
-                            },
-                            Effect::FollowHeadless => self.follow_headless(),
-                            Effect::PauseDevice => c.device().into_iter().for_each(backend::pause),
-                            Effect::ResumeDevice => c.device().into_iter().for_each(backend::resume),
-                            Effect::StopDevice { attempt, session } => unlocked.push(Unlocked::StopDevice { attempt, session }),
-                            Effect::CancelDevice(session) => unlocked.push(Unlocked::CancelDevice(session)),
-                            Effect::RemoveFile(path) => unlocked.push(Unlocked::RemoveFile(path)),
-                            Effect::Reply(result) => reply = Some(result),
-                        }
-                    }
-                }
-                self.faked.store(c.is_fake(), Ordering::Relaxed);
-            }
-            events.extend(unlocked.into_iter().filter_map(|job| self.run(job)));
-        }
-        reply
-    }
-
-    fn run(self: &Arc<Self>, job: Unlocked) -> Option<Event> {
-        match job {
-            Unlocked::Ask(attempt) => self.ask(attempt),
-            Unlocked::OpenFake { attempt, mic, path } => {
-                let opened = mic.open().and_then(|input| {
-                    // The file exists from the start, as a device recording's does.
-                    fake::write_wav(&path, &input, 0)?;
-                    Ok(FakeSession::new(input, path, mic.unplug))
-                });
-                Some(Event::FakeOpened { attempt, opened })
-            }
-            Unlocked::StopDevice { attempt, session } => Some(Event::Stopped { attempt, result: backend::stop(session) }),
-            Unlocked::CancelDevice(session) => {
-                backend::cancel(session);
-                None
-            }
-            Unlocked::RemoveFile(path) => {
-                std::fs::remove_file(path).ok();
-                None
-            }
-        }
-    }
-
-    /// Microphone access for `attempt`: the answer now, or later from the system's prompt.
-    fn ask(self: &Arc<Self>, attempt: Attempt) -> Option<Event> {
-        let fake = self.fake_mic();
-        if fake.is_none()
-            && let Err(e) = backend::preflight()
-        {
-            return Some(Event::Permission { attempt, granted: Err(e) });
-        }
-        let answer = match (fake.as_ref().map_or_else(backend::permission, |mic| mic.permission), fake) {
-            (MicPermission::Undetermined, Some(_)) => self.resolve_fake_permission(),
-            (MicPermission::Undetermined, None) => {
-                let weak = Arc::downgrade(self);
-                backend::request_permission(Box::new(move |answer| {
-                    let Some(shared) = weak.upgrade() else { return };
-                    shared.apply(Event::Permission { attempt, granted: granted(answer) });
-                    shared.settle();
-                }));
-                return None;
-            }
-            (answer, _) => answer,
-        };
-        Some(Event::Permission { attempt, granted: granted(answer) })
-    }
-
-    /// Follow this recorder on every headless frame of this thread, once.
-    fn follow_headless(self: &Arc<Self>) {
-        HEADLESS.with_borrow_mut(|h| {
-            h.retain(|w| w.strong_count() > 0);
-            if !h.iter().any(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(self))) {
-                h.push(Arc::downgrade(self));
-            }
-        });
-    }
-
-    /// The control, caught up to the clock.
-    fn lock_following(self: &Arc<Self>) -> std::sync::MutexGuard<'_, Control> {
-        self.follow();
-        self.ctl.lock().unwrap()
-    }
-
-    /// A recording catches up to the clock: elapsed, a fake's levels, and an unplugged input.
-    fn follow(self: &Arc<Self>) {
-        self.apply(Event::Tick);
-        self.settle();
-    }
-
-    fn publish(&self, level: Level) {
-        self.level.store(pack(level), Ordering::Release);
-        self.live.set(level.meter());
-    }
-
-    /// Tells the app's waker that the state changed. Call with no locks held.
-    fn settle(&self) {
-        let generation = self.ctl.lock().unwrap().generation;
-        self.waker.tell(generation);
-    }
-
-    // Reports from a device backend's thread.
-
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) fn began(self: &Arc<Self>, attempt: Attempt) {
-        self.apply(Event::Began { attempt });
-        self.settle();
-    }
-
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) fn failed(self: &Arc<Self>, attempt: Attempt, error: String) {
-        self.apply(Event::Failed { attempt, error });
-        self.settle();
-    }
-
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) fn interrupted(self: &Arc<Self>, attempt: Attempt, reason: String, duration: f64) {
-        self.apply(Event::Interrupted { attempt, reason, duration });
-        self.settle();
-    }
-
-    /// A level from the device, published unless the recording moved on.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) fn metered(self: &Arc<Self>, attempt: Attempt, level: Level) {
-        self.apply(Event::Metered { attempt, level });
-    }
-}
-
-/// The last handle is gone: a recording in progress stops and keeps its file. This never
-/// locks (it has the only reference), so it can't deadlock wherever the last handle drops.
-impl Drop for Shared {
-    fn drop(&mut self) {
-        let c = self.ctl.get_mut().unwrap_or_else(PoisonError::into_inner);
-        let now = c.now();
-        let source = match std::mem::replace(&mut c.phase, Phase::Idle) {
-            Phase::Recording { source, mut anchor, .. } => {
-                control::advance(&mut c.elapsed, &mut anchor, now);
-                source
-            }
-            Phase::Paused { source, .. } => source,
-            Phase::Opening { session, .. } => Source::Device(session),
-            _ => return,
-        };
-        match source {
-            Source::Fake(fake) => {
-                fake.write(c.elapsed).ok();
-            }
-            Source::Device(session) => backend::finish(session),
-        }
-    }
-}
-
-/// `path` with an extension that holds `format`, which AVAudioRecorder picks the container by.
-fn with_format_extension(path: &Path, format: RecordFormat) -> PathBuf {
-    let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
-    let (keep, want): (&[&str], &str) = match format {
-        RecordFormat::Aac => (&["m4a", "mp4"], "m4a"),
-        RecordFormat::Wav => (&["wav"], "wav"),
-    };
-    if ext.as_deref().is_some_and(|e| keep.contains(&e)) { path.to_path_buf() } else { path.with_extension(want) }
-}
-
 fn pack(level: Level) -> u64 {
     (u64::from(level.peak_db().to_bits()) << 32) | u64::from(level.rms_db().to_bits())
 }
@@ -598,5 +479,7 @@ fn unpack(bits: u64) -> Level {
     Level::new(f32::from_bits((bits >> 32) as u32), f32::from_bits(bits as u32))
 }
 
+#[cfg(test)]
+mod format_tests;
 #[cfg(test)]
 mod tests;

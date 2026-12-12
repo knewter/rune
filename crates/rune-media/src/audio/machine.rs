@@ -2,7 +2,12 @@
 //! holding only the state valid in each mode, and one `step` function returning
 //! [`Effects`](rune_core::machine::Effects) against an injected monotonic clock.
 
+mod rewind;
+
+pub(crate) use rewind::{duration_to_frames, frames_to_duration};
+
 use super::{AudioEvent, AudioOutputState, AudioPosition};
+use rewind::{advance_heard, finish_pause_rewind, pause_to, rebind_phase};
 use rune_core::machine::Effects;
 use rune_core::time::Instant;
 use std::time::Duration;
@@ -100,6 +105,10 @@ pub(crate) enum Event {
     DeviceFlushed,
     /// Worker queried `latency` and flushed the device for `PendingDevice::PauseRewind`.
     PauseFlushed { latency: u64 },
+    /// Worker wrote `frames` to the device while a pause's rewind was pending or just armed (the
+    /// write began before the pause landed): the rewind's `total_written` grows and nothing is
+    /// heard yet.
+    WroteWhilePaused { frames: u64 },
     /// Worker wrote `frames` to the device and observed `latency` buffered device frames.
     Wrote { frames: u64, latency: u64, now: Instant },
     /// Worker sampled device latency while `Playing` with an empty app ring.
@@ -108,6 +117,8 @@ pub(crate) enum Event {
     DeviceUnderrun { now: Instant },
     /// Worker sampled device latency while `Draining` with an empty app ring.
     DrainPoll { latency: u64, now: Instant },
+    /// Worker transparently rebound the stream after a default output device change.
+    DeviceRebound { now: Instant, sample_rate: u32, channels: u16, format_changed: bool },
     /// Backend reported an unrecoverable device error.
     DeviceLost { reason: String, now: Instant },
 }
@@ -161,82 +172,83 @@ impl Phase {
         }
     }
 
-    /// Monotonic heard frame count evaluated at `now` without mutating state.
-    pub(crate) fn heard_at(&self, now: Instant, sample_rate: u32) -> u64 {
+    /// Active playback clock fields when the device is advancing frames without a pending flush.
+    fn active_clock(&self) -> Option<(u64, u64, u64, u64, Instant, u64)> {
         match *self {
-            Self::Paused { heard, .. }
-            | Self::Ended { heard }
-            | Self::DeviceLost { heard, .. } => heard,
             Self::Playing {
                 heard,
                 written,
                 segment_base,
+                latency,
                 anchor_at,
                 anchor_heard,
                 started,
                 underrun,
                 pending,
-                ..
-            } => {
-                if !started || underrun || pending.is_some() {
-                    return heard;
-                }
-                let elapsed = duration_to_frames(now.saturating_duration_since(anchor_at), sample_rate);
-                let cap = segment_base.saturating_add(written);
-                anchor_heard.saturating_add(elapsed).min(cap).max(heard)
+            } if started && !underrun && pending.is_none() => {
+                Some((heard, written, segment_base, latency, anchor_at, anchor_heard))
             }
             Self::Draining {
                 heard,
                 written,
                 segment_base,
+                latency,
                 anchor_at,
                 anchor_heard,
                 pending,
                 ..
-            } => {
-                if written == 0 || pending.is_some() {
-                    return heard;
-                }
-                let elapsed = duration_to_frames(now.saturating_duration_since(anchor_at), sample_rate);
-                let cap = segment_base.saturating_add(written);
-                anchor_heard.saturating_add(elapsed).min(cap).max(heard)
+            } if written > 0 && pending.is_none() => {
+                Some((heard, written, segment_base, latency, anchor_at, anchor_heard))
             }
+            _ => None,
         }
+    }
+
+    /// Monotonic heard frame count evaluated at `now` without mutating state.
+    pub(crate) fn heard_at(&self, now: Instant, sample_rate: u32) -> u64 {
+        let Some((heard, written, segment_base, _, anchor_at, anchor_heard)) = self.active_clock()
+        else {
+            return self.heard_floor();
+        };
+        let elapsed = duration_to_frames(now.saturating_duration_since(anchor_at), sample_rate);
+        let cap = segment_base.saturating_add(written);
+        anchor_heard.saturating_add(elapsed).min(cap).max(heard)
     }
 
     /// Current device latency estimate in frames at `now`.
     pub(crate) fn latency_at(&self, now: Instant, sample_rate: u32) -> u64 {
+        let Some((_, written, segment_base, latency, _, _)) = self.active_clock() else {
+            return 0;
+        };
+        let heard_now = self.heard_at(now, sample_rate);
+        let total = segment_base.saturating_add(written);
+        total.saturating_sub(heard_now).min(latency)
+    }
+
+    /// Stored monotonic heard-frame floor without extrapolating against a clock.
+    pub(crate) fn heard_floor(&self) -> u64 {
         match *self {
-            Self::Paused { .. } | Self::Ended { .. } | Self::DeviceLost { .. } => 0,
-            Self::Playing {
-                written,
-                segment_base,
-                latency,
-                started,
-                underrun,
-                pending,
-                ..
-            } => {
-                if !started || underrun || pending.is_some() {
-                    return 0;
+            Self::Paused { heard, .. }
+            | Self::Playing { heard, .. }
+            | Self::Draining { heard, .. }
+            | Self::Ended { heard }
+            | Self::DeviceLost { heard, .. } => heard,
+        }
+    }
+
+    /// Cumulative frames confirmed accepted by the OS output device (rolled back on pause/rebind).
+    pub(crate) fn accepted_frames(&self) -> u64 {
+        match *self {
+            Self::Paused { heard, .. }
+            | Self::Ended { heard }
+            | Self::DeviceLost { heard, .. } => heard,
+            Self::Playing { heard, segment_base, written, pending, .. }
+            | Self::Draining { heard, segment_base, written, pending, .. } => {
+                if matches!(pending, Some(PendingDevice::FlushOnly)) {
+                    0
+                } else {
+                    segment_base.saturating_add(written).max(heard)
                 }
-                let heard_now = self.heard_at(now, sample_rate);
-                let total = segment_base.saturating_add(written);
-                total.saturating_sub(heard_now).min(latency)
-            }
-            Self::Draining {
-                written,
-                segment_base,
-                latency,
-                pending,
-                ..
-            } => {
-                if written == 0 || pending.is_some() {
-                    return 0;
-                }
-                let heard_now = self.heard_at(now, sample_rate);
-                let total = segment_base.saturating_add(written);
-                total.saturating_sub(heard_now).min(latency)
             }
         }
     }
@@ -245,8 +257,10 @@ impl Phase {
     pub(crate) fn position(&self, now: Instant, sample_rate: u32, queued_frames: u64) -> AudioPosition {
         let heard_frames = self.heard_at(now, sample_rate);
         let latency_frames = self.latency_at(now, sample_rate);
+        let accepted_frames = self.accepted_frames().max(heard_frames);
         AudioPosition {
             heard_frames,
+            accepted_frames,
             sample_rate,
             queued_frames,
             latency: frames_to_duration(latency_frames, sample_rate),
@@ -292,44 +306,9 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
         },
 
         Event::Pause { now } => match *phase {
-            Phase::Playing {
-                written,
-                segment_base,
-                pending,
-                ..
-            } => {
-                let snapped = phase.heard_at(now, sample_rate);
-                let next_pending = pause_pending(pending, segment_base, written, snapped);
-                *phase = Phase::Paused {
-                    heard: snapped,
-                    resume_draining: false,
-                    pending: next_pending,
-                };
-                if next_pending.is_some() {
-                    Effects::one(Effect::WakeWorker)
-                } else {
-                    Effects::none()
-                }
-            }
-            Phase::Draining {
-                written,
-                segment_base,
-                pending,
-                ..
-            } => {
-                let snapped = phase.heard_at(now, sample_rate);
-                let next_pending = pause_pending(pending, segment_base, written, snapped);
-                *phase = Phase::Paused {
-                    heard: snapped,
-                    resume_draining: true,
-                    pending: next_pending,
-                };
-                if next_pending.is_some() {
-                    Effects::one(Effect::WakeWorker)
-                } else {
-                    Effects::none()
-                }
-            }
+            Phase::Playing { .. } => pause_to(phase, now, sample_rate, false),
+            // Paused mid-drain resumes draining when played again.
+            Phase::Draining { .. } => pause_to(phase, now, sample_rate, true),
             Phase::Paused { .. } | Phase::Ended { .. } | Phase::DeviceLost { .. } => Effects::none(),
         },
 
@@ -438,62 +417,24 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
             Effects::none()
         }
 
-        Event::PauseFlushed { latency } => match phase {
-            Phase::Paused { heard, pending, .. } => {
-                if let Some(PendingDevice::PauseRewind { total_written, heard_floor }) = *pending {
-                    let final_heard = total_written
-                        .saturating_sub(latency)
-                        .max(heard_floor)
-                        .max(*heard)
-                        .min(total_written);
-                    let unheard = total_written.saturating_sub(final_heard);
-                    *heard = final_heard;
-                    *pending = None;
-                    if unheard > 0 {
-                        Effects::one(Effect::RewindTail(unheard))
-                    } else {
-                        Effects::none()
-                    }
-                } else {
-                    Effects::none()
-                }
+        Event::WroteWhilePaused { frames } => match phase {
+            Phase::Paused { heard, pending, .. } if pending.is_none() && frames > 0 => {
+                *pending = Some(PendingDevice::PauseRewind {
+                    total_written: heard.saturating_add(frames),
+                    heard_floor: *heard,
+                });
+                Effects::none()
             }
-            Phase::Playing {
-                heard,
-                segment_base,
-                anchor_heard,
-                pending,
-                ..
+            Phase::Paused { pending: Some(PendingDevice::PauseRewind { total_written, .. }), .. }
+            | Phase::Playing { pending: Some(PendingDevice::PauseRewind { total_written, .. }), .. }
+            | Phase::Draining { pending: Some(PendingDevice::PauseRewind { total_written, .. }), .. } => {
+                *total_written = total_written.saturating_add(frames);
+                Effects::none()
             }
-            | Phase::Draining {
-                heard,
-                segment_base,
-                anchor_heard,
-                pending,
-                ..
-            } => {
-                if let Some(PendingDevice::PauseRewind { total_written, heard_floor }) = *pending {
-                    let final_heard = total_written
-                        .saturating_sub(latency)
-                        .max(heard_floor)
-                        .max(*heard)
-                        .min(total_written);
-                    let unheard = total_written.saturating_sub(final_heard);
-                    *heard = final_heard;
-                    *segment_base = final_heard;
-                    *anchor_heard = final_heard;
-                    *pending = None;
-                    if unheard > 0 {
-                        Effects::one(Effect::RewindTail(unheard))
-                    } else {
-                        Effects::none()
-                    }
-                } else {
-                    Effects::none()
-                }
-            }
-            Phase::Ended { .. } | Phase::DeviceLost { .. } => Effects::none(),
+            _ => Effects::none(),
         },
+
+        Event::PauseFlushed { latency } => finish_pause_rewind(phase, latency),
 
         Event::Wrote { frames, latency, now } => match phase {
             Phase::Playing {
@@ -511,12 +452,7 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
                     return Effects::none();
                 }
                 *written = written.saturating_add(frames);
-                let total = segment_base.saturating_add(*written);
-                let estimated = total.saturating_sub(latency);
-                *heard = (*heard).max(estimated).min(total);
-                *cur_latency = latency;
-                *anchor_at = now;
-                *anchor_heard = *heard;
+                advance_heard(heard, *written, *segment_base, latency, cur_latency, anchor_at, anchor_heard, now);
                 if frames > 0 {
                     *started = true;
                     *underrun = false;
@@ -537,12 +473,7 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
                     return Effects::none();
                 }
                 *written = written.saturating_add(frames);
-                let total = segment_base.saturating_add(*written);
-                let estimated = total.saturating_sub(latency);
-                *heard = (*heard).max(estimated).min(total);
-                *cur_latency = latency;
-                *anchor_at = now;
-                *anchor_heard = *heard;
+                advance_heard(heard, *written, *segment_base, latency, cur_latency, anchor_at, anchor_heard, now);
                 *drain_progress = None;
                 Effects::none()
             }
@@ -566,12 +497,7 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
                 if pending.is_some() {
                     return Effects::none();
                 }
-                let total = segment_base.saturating_add(*written);
-                let estimated = total.saturating_sub(latency);
-                *heard = (*heard).max(estimated).min(total);
-                *cur_latency = latency;
-                *anchor_at = now;
-                *anchor_heard = *heard;
+                advance_heard(heard, *written, *segment_base, latency, cur_latency, anchor_at, anchor_heard, now);
                 if *started && latency == 0 && !*underrun {
                     *underrun = true;
                     Effects::one(Effect::Emit(AudioEvent::Underrun))
@@ -641,12 +567,7 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
                 if pending.is_some() {
                     return Effects::none();
                 }
-                let total = segment_base.saturating_add(*written);
-                let estimated = total.saturating_sub(latency);
-                *heard = (*heard).max(estimated).min(total);
-                *cur_latency = latency;
-                *anchor_at = now;
-                *anchor_heard = *heard;
+                let total = advance_heard(heard, *written, *segment_base, latency, cur_latency, anchor_at, anchor_heard, now);
                 let stalled = match *drain_progress {
                     None => {
                         *drain_progress = Some((latency, now));
@@ -675,6 +596,10 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
             | Phase::DeviceLost { .. } => Effects::none(),
         },
 
+        Event::DeviceRebound { now, sample_rate: new_rate, channels, format_changed } => {
+            rebind_phase(phase, now, sample_rate, new_rate, channels, format_changed)
+        }
+
         Event::DeviceLost { reason, now } => {
             if phase.is_lost() {
                 return Effects::none();
@@ -687,44 +612,4 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
             Effects::two(Effect::ClearBuffer, Effect::Emit(AudioEvent::DeviceLost(reason)))
         }
     }
-}
-
-fn pause_pending(
-    existing: Option<PendingDevice>,
-    segment_base: u64,
-    written: u64,
-    snapped_heard: u64,
-) -> Option<PendingDevice> {
-    if written > 0 {
-        Some(PendingDevice::PauseRewind {
-            total_written: segment_base.saturating_add(written),
-            heard_floor: snapped_heard,
-        })
-    } else {
-        existing
-    }
-}
-
-/// Converts a frame count at `sample_rate` Hz into an exact `Duration` using integer math.
-pub(crate) fn frames_to_duration(frames: u64, sample_rate: u32) -> Duration {
-    if sample_rate == 0 || frames == 0 {
-        return Duration::ZERO;
-    }
-    let rate = u128::from(sample_rate);
-    let f = u128::from(frames);
-    let secs = f / rate;
-    let rem = f % rate;
-    let nanos = (rem * 1_000_000_000) / rate;
-    Duration::new(secs.min(u128::from(u64::MAX)) as u64, nanos as u32)
-}
-
-/// Converts a `Duration` into whole frames at `sample_rate` Hz using integer math.
-pub(crate) fn duration_to_frames(duration: Duration, sample_rate: u32) -> u64 {
-    if sample_rate == 0 || duration.is_zero() {
-        return 0;
-    }
-    let rate = u128::from(sample_rate);
-    let whole = u128::from(duration.as_secs()).saturating_mul(rate);
-    let sub = (u128::from(duration.subsec_nanos()).saturating_mul(rate)) / 1_000_000_000;
-    whole.saturating_add(sub).min(u128::from(u64::MAX)) as u64
 }

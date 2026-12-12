@@ -5,6 +5,10 @@
 
 use std::sync::Mutex;
 
+#[cfg(test)]
+#[path = "drift_tests.rs"]
+mod tests;
+
 /// What the GPU's frame changed: pixels compared, pixels with any channel different, pixels with
 /// a channel more than 2 apart, and the largest channel difference.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -31,10 +35,10 @@ impl<'a> Pixels<'a> {
 
     pub fn rgba(data: &'a [u8], width: u32, height: u32, stride: usize) -> Self { Pixels { data, width, height, stride, rgba: true } }
 
-    /// Pixel `(x, y)` as B, G, R, A.
+    /// Pixel `(x, y)` as B, G, R, A; zeros where `data` holds no such pixel.
     fn bgra_at(&self, x: u32, y: u32) -> [u8; 4] {
-        let at = y as usize * self.stride + x as usize * 4;
-        let p = &self.data[at..at + 4];
+        let at = (y as usize).checked_mul(self.stride).and_then(|row| row.checked_add(x as usize * 4));
+        let Some(p) = at.and_then(|at| self.data.get(at..at.checked_add(4)?)) else { return [0; 4] };
         if self.rgba { [p[2], p[1], p[0], p[3]] } else { [p[0], p[1], p[2], p[3]] }
     }
 }
@@ -43,7 +47,8 @@ static LAST: Mutex<Option<Drift>> = Mutex::new(None);
 
 /// Whether the hand-over should measure its drift (`RUNE_CPU_BOOT_DRIFT` set and not `0`).
 pub fn drift_wanted() -> bool {
-    std::env::var_os("RUNE_CPU_BOOT_DRIFT").is_some_and(|v| v != "0")
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WANTED.get_or_init(|| rune_core::env::var_os("RUNE_CPU_BOOT_DRIFT").is_some_and(|v| v != "0"))
 }
 
 /// Compares the CPU frame with the GPU frame that replaced it over their common area, keeps the

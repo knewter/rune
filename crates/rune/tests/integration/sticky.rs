@@ -242,7 +242,7 @@ fn virtual_sections(_: &CollapseApp, _: &mut Cx<CollapseApp>) -> El {
                                     .h(32.0)
                                     .fill(oklch(0.25, 0.02, 260.0))
                                     .sticky_top(0.0)
-                                    .on_press_tx(move |s: &mut CollapseApp, tx: &mut Tx| {
+                                    .on_press(move |s: &mut CollapseApp, tx: &mut Tx| {
                                         s.collapsed[i] = !s.collapsed[i];
                                         tx.keep_on_screen(&keep_key);
                                     }),
@@ -307,7 +307,7 @@ fn timeline_view(s: &Timeline, _: &mut Cx<Timeline>) -> El {
             .h(30.0)
             .fill(oklch(0.24, 0.02, 260.0))
             .sticky_top(0.0)
-            .on_press_tx(|s: &mut Timeline, tx: &mut Tx| {
+            .on_press(|s: &mut Timeline, tx: &mut Tx| {
                 s.collapsed = !s.collapsed;
                 tx.keep_on_screen("group-hdr");
             }),
@@ -559,7 +559,7 @@ fn reveal_growth_view(s: &RevealGrowth, _: &mut Cx<RevealGrowth>) -> El {
         };
         let mut row = el().key(key).w_full().h(h);
         if i == 3 {
-            row = row.on_press_tx(|s: &mut RevealGrowth, tx: &mut Tx| {
+            row = row.on_press(|s: &mut RevealGrowth, tx: &mut Tx| {
                 s.expanded = true;
                 if s.instant {
                     tx.instant();
@@ -770,9 +770,15 @@ fn rows_entering_while_a_reveal_follows_its_row_land_at_full_height() {
     let r1 = find(&rt, "r1").rect[3];
     let r3 = find(&rt, "r3").rect;
     assert!(r1 > growing && r1 < 119.5, "r1 keeps growing: {growing} -> {r1}");
-    assert!(r3[3] > 0.1 && r3[3] < 20.0, "new tail row grows from zero on its spring: {r3:?}");
+    // r3 is a streaming tail row on the C^2 jerk-limited climb: frame 1 at 120 Hz starts softly
+    // from zero (~0.08 pt) and keeps accelerating while the pinned timeline follows its bottom.
+    assert!(r3[3] > 0.0 && r3[3] < 20.0, "new tail row grows from zero on its climb: {r3:?}");
     assert!((r3[1] + r3[3] - 400.0).abs() < 0.5, "the timeline follows the new tail row: {r3:?}");
-    for _ in 0..120 {
+    rt.frame(1.0 / 120.0);
+    let r3_next = find(&rt, "r3").rect;
+    assert!(r3_next[3] > r3[3] && r3_next[3] < 20.0, "new tail row keeps growing: {r3:?} -> {r3_next:?}");
+    assert!((r3_next[1] + r3_next[3] - 400.0).abs() < 0.5, "the timeline keeps following the new tail row: {r3_next:?}");
+    for _ in 0..240 {
         rt.frame(1.0 / 120.0);
     }
     let r3 = find(&rt, "r3").rect;

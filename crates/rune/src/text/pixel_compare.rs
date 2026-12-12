@@ -228,10 +228,17 @@ pub fn system_mono_path() -> Option<PathBuf> {
 fn text_system() -> Result<TextSystem, String> {
     let mut fonts: Vec<&'static [u8]> = Vec::new();
     for path in font_paths() {
-        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = std::fs::read(&path).map_err(|e| path_error(&path, &e))?;
         fonts.push(Box::leak(bytes.into_boxed_slice()));
     }
     Ok(TextSystem::new(&fonts, ("Inter", "Inter")))
+}
+
+/// `"<path>: <detail>"`, outlined off the loaders' success paths.
+#[cold]
+#[inline(never)]
+fn path_error(path: &Path, detail: &dyn std::fmt::Display) -> String {
+    format!("{}: {detail}", path.display())
 }
 
 fn style(case: &Case) -> TextStyle {
@@ -323,7 +330,7 @@ pub fn layout_digest(set: Set, scale: f32) -> Result<String, String> {
             h.update(&y.to_le_bytes());
         }
     }
-    Ok(h.finalize().to_hex()[..16].to_string())
+    Ok(h.finalize().to_hex()[..16].to_owned())
 }
 
 /// `layout.txt`'s contents for the current layout of `set`.
@@ -353,7 +360,7 @@ impl Image {
     }
 
     pub fn read_png(path: &Path) -> Result<Image, String> {
-        let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let file = std::fs::File::open(path).map_err(|e| path_error(path, &e))?;
         let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
         decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
         let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
@@ -368,19 +375,19 @@ impl Image {
     }
 
     pub fn write_png(&self, path: &Path) -> std::io::Result<()> {
-        let rgba: Vec<u8> = self.rgb.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+        let rgba: Vec<u8> = self.rgb.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
         crate::render::write_png(path, self.width, self.height, &rgba)
     }
 
     /// The green channel as a greyscale PNG, compressed hard: how the reference sheets are kept.
     pub fn write_green_png(&self, path: &Path) -> Result<(), String> {
-        let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let file = std::fs::File::create(path).map_err(|e| path_error(path, &e))?;
         let mut enc = png::Encoder::new(std::io::BufWriter::new(file), self.width, self.height);
         enc.set_color(png::ColorType::Grayscale);
         enc.set_depth(png::BitDepth::Eight);
         enc.set_compression(png::Compression::High);
         enc.set_filter(png::Filter::Adaptive);
-        let green: Vec<u8> = self.rgb.chunks_exact(3).map(|p| p[1]).collect();
+        let green: Vec<u8> = self.rgb.as_chunks::<3>().0.iter().map(|p| p[1]).collect();
         enc.write_header().and_then(|mut w| w.write_image_data(&green)).map_err(|e| e.to_string())
     }
 }
@@ -428,7 +435,7 @@ impl Harness {
         target.copy(&mut encoder);
         renderer.submit(&self.gpu.queue, encoder);
         let rgba = target.read(&self.gpu.device);
-        Image { width: w, height: h, rgb: rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect() }
+        Image { width: w, height: h, rgb: rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect() }
     }
 }
 
@@ -540,7 +547,7 @@ impl Options {
     }
     pub fn smoothing(&self) -> FontSmoothing { self.smoothing.unwrap_or_default() }
     pub fn srgb_blend(&self) -> bool { self.srgb_blend.unwrap_or(true) }
-    pub fn reference(&self) -> Reference { self.reference.unwrap_or(Reference::for_mode(self.smoothing())) }
+    pub fn reference(&self) -> Reference { self.reference.unwrap_or_else(|| Reference::for_mode(self.smoothing())) }
 }
 
 /// Every case of every pair at every scale. Errs when the set can't be compared here
@@ -651,7 +658,7 @@ pub fn compare_shot(shot: &Image, pair: Pair, smoothing: FontSmoothing, srgb_ble
 pub fn heatmap(rune: &Image, reference: &Image) -> Image {
     let (paper_rune, paper_ref) = (rune.px(0, 0)[1] as i32, reference.px(0, 0)[1] as i32);
     let mut rgb = Vec::with_capacity(rune.rgb.len());
-    for (a, b) in rune.rgb.chunks_exact(3).zip(reference.rgb.chunks_exact(3)) {
+    for (a, b) in rune.rgb.as_chunks::<3>().0.iter().zip(reference.rgb.as_chunks::<3>().0.iter()) {
         let (ia, ib) = ((a[1] as i32 - paper_rune).abs(), (b[1] as i32 - paper_ref).abs());
         let k = ((ib - ia).abs() * 4).min(255) as u8;
         rgb.extend_from_slice(&if a[1] == b[1] {

@@ -18,13 +18,20 @@ fn map_key_with_mods(windows: bool, key: &WKey, mods: Mods) -> Option<KeyEvent> 
         // Windows treats Left Ctrl + Left Alt as AltGr: a character typed with both is text
         // ("@" on a German layout's Q), not a chord. A chord that types nothing comes through
         // `map_key_event`'s fallback instead.
-        WKey::Character(c) if mods.cmd && c != " " && c.chars().count() == 1 && !(windows && mods.ctrl && mods.alt) => {
+        WKey::Character(c) if mods.cmd && c != " " && is_one_char(c) && !(windows && mods.ctrl && mods.alt) => {
             Key::Command(c.chars().next()?.to_ascii_lowercase())
         }
-        WKey::Character(c) => Key::Text(c.to_string()),
+        WKey::Character(c) => Key::Text(c.as_str().to_owned()),
         _ => return None,
     };
     Some(KeyEvent { key, mods })
+}
+
+/// Whether `s` is exactly one `char`: stops after the second instead of counting them all.
+#[inline]
+fn is_one_char(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some() && chars.next().is_none()
 }
 
 /// Rewrites a non-ASCII command chord (`Ctrl+М`, `Ctrl+Ö`) to the US character at `physical`,
@@ -91,7 +98,7 @@ pub(crate) fn pick_typed_text<'a>(with_all_mods: Option<&'a str>, text: Option<&
 /// layout produced: a key winit names from its keycode reports the name's character. Shift+Space
 /// on a Persian layout types ZWNJ (U+200C), while `text` stays `" "` and AppKit's character sits
 /// in `text_with_all_modifiers()`.
-fn typed_text(event: &winit::event::KeyEvent) -> Option<&str> {
+pub(crate) fn typed_text(event: &winit::event::KeyEvent) -> Option<&str> {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     let with_all_mods = {
         use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
@@ -175,15 +182,16 @@ pub(crate) fn consumed_from(windows: bool, mods: Mods, text: Option<&str>, unmod
     Mods { alt: mods.alt && differs, shift: mods.shift && !mods.ctrl && differs, ..Mods::default() }
 }
 
-/// The text `event`'s key types with no modifiers, as [`key_base`] reads it.
-fn unmodified_text(event: &winit::event::KeyEvent) -> Option<String> {
+/// The text `event`'s key types with no modifiers, as [`key_base`] reads it. A `SmolStr`, so
+/// the key's own text moves through and a short one never touches the heap.
+fn unmodified_text(event: &winit::event::KeyEvent) -> Option<winit::keyboard::SmolStr> {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     {
         use winit::keyboard::NamedKey;
         use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
         match event.key_without_modifiers() {
-            WKey::Character(s) => Some(s.to_string()),
-            WKey::Named(NamedKey::Space) => Some(" ".to_owned()),
+            WKey::Character(s) => Some(s),
+            WKey::Named(NamedKey::Space) => Some(winit::keyboard::SmolStr::new_inline(" ")),
             _ => None,
         }
     }
@@ -297,7 +305,7 @@ mod tests {
     #[test]
     fn keys_that_type_nothing_reach_handlers() {
         for (named, key) in [
-            (NamedKey::ScrollLock, Key::ScrollLock), (NamedKey::Pause, Key::Pause), (NamedKey::ContextMenu, Key::ContextMenu),
+            (NamedKey::CapsLock, Key::CapsLock), (NamedKey::NumLock, Key::NumLock), (NamedKey::ScrollLock, Key::ScrollLock), (NamedKey::ModeChange, Key::ModeChange), (NamedKey::GroupNext, Key::GroupNext), (NamedKey::Pause, Key::Pause), (NamedKey::ContextMenu, Key::ContextMenu),
             (NamedKey::PrintScreen, Key::PrintScreen), (NamedKey::Insert, Key::Insert),
             (NamedKey::MediaPlayPause, Key::Media(crate::MediaKey::PlayPause)),
             (NamedKey::MediaPlay, Key::Media(crate::MediaKey::Play)),

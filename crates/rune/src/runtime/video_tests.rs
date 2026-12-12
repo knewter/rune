@@ -1,16 +1,16 @@
 use crate::native_surface::Format;
 use crate::{PlayerState, Video};
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 use crate::Player;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 use std::sync::Arc;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 fn fixture() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rgbw.mp4")
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 fn sound(name: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
 }
@@ -34,9 +34,14 @@ fn failures_draw_a_placeholder_and_stop_drawing() {
     let mut rt = crate::Runtime::new(v.clone(), view, (32.0, 18.0), crate::Env::new(true, 2.0));
     rt.frame(0.0);
     let PlayerState::Failed(message) = v.state() else { panic!("{:?}", v.state()) };
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
     assert!(message.contains("no such file"), "{message}");
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    assert!(
+        message.contains("no such file") || message.contains("GStreamer runtime library"),
+        "{message}",
+    );
+    #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "linux")))]
     assert_eq!(message, "video playback isn't supported on this platform yet");
     let frame = v.surface().latest().expect("placeholder frame");
     assert_eq!((frame.size, frame.format), ([32, 18], Format::Bgra));
@@ -70,7 +75,7 @@ fn seek_fast_and_is_seeking_work_through_rune_reexport_and_keep_idle_paused_wind
     v.seek_fast(0.6);
     assert!(!v.is_seeking(), "headless runs report is_seeking() == false");
     rt.frame(0.0);
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
     {
         assert_eq!(v.state(), PlayerState::Ready);
         assert!((v.time() - 0.6).abs() < 1e-6, "{}", v.time());
@@ -78,11 +83,39 @@ fn seek_fast_and_is_seeking_work_through_rune_reexport_and_keep_idle_paused_wind
     }
     v.seek(0.3);
     rt.frame(0.0);
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
     {
         assert!((v.time() - 0.3).abs() < 1e-6, "{}", v.time());
         assert!(!v.is_seeking());
     }
+}
+
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "linux"))]
+fn assert_ready_frame_step(v: &Video, rt: &mut crate::Runtime<Video>) {
+    assert!((v.frame_duration().unwrap() - 0.25).abs() < 1e-3, "{:?}", v.frame_duration());
+    assert!(v.presented_time().unwrap().abs() < 1e-3, "{:?}", v.presented_time());
+    v.step(1);
+    assert!(!rt.frame(0.0), "a stepped paused clip requests no further frames");
+    assert!((v.presented_time().unwrap() - 0.25).abs() < 1e-3, "{:?}", v.presented_time());
+    v.step(1);
+    assert!(!rt.frame(0.0));
+    assert!((v.presented_time().unwrap() - 0.5).abs() < 1e-3, "{:?}", v.presented_time());
+    v.step(-1);
+    assert!(!rt.frame(0.0));
+    assert!((v.presented_time().unwrap() - 0.25).abs() < 1e-3, "{:?}", v.presented_time());
+    // Seek to frame 2's centre (0.6 s): time() reports 0.6 while presented_time() reports 0.5.
+    v.seek(0.6);
+    assert!(!rt.frame(0.0));
+    assert!((v.time() - 0.6).abs() < 1e-6, "{}", v.time());
+    assert!((v.presented_time().unwrap() - 0.5).abs() < 1e-3, "{:?}", v.presented_time());
+}
+
+#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows")))]
+fn assert_unavailable_frame_step(v: &Video) {
+    assert_eq!(v.frame_duration(), None);
+    assert_eq!(v.presented_time(), None);
+    v.step(1);
+    assert!(!v.is_seeking());
 }
 
 #[test]
@@ -92,32 +125,25 @@ fn frame_duration_presented_time_and_step_work_through_rune_reexport() {
     assert_eq!(v.presented_time(), None);
     let mut rt = crate::Runtime::new(v.clone(), view, (32.0, 18.0), crate::Env::new(true, 2.0));
     rt.frame(0.0);
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    {
-        assert!((v.frame_duration().unwrap() - 0.25).abs() < 1e-3, "{:?}", v.frame_duration());
-        assert!(v.presented_time().unwrap().abs() < 1e-3, "{:?}", v.presented_time());
-        v.step(1);
-        assert!(!rt.frame(0.0), "a stepped paused clip requests no further frames");
-        assert!((v.presented_time().unwrap() - 0.25).abs() < 1e-3, "{:?}", v.presented_time());
-        v.step(1);
-        assert!(!rt.frame(0.0));
-        assert!((v.presented_time().unwrap() - 0.5).abs() < 1e-3, "{:?}", v.presented_time());
-        v.step(-1);
-        assert!(!rt.frame(0.0));
-        assert!((v.presented_time().unwrap() - 0.25).abs() < 1e-3, "{:?}", v.presented_time());
-        // Seek to frame 2's centre (0.6 s): time() reports 0.6 while presented_time() reports 0.5.
-        v.seek(0.6);
-        assert!(!rt.frame(0.0));
-        assert!((v.time() - 0.6).abs() < 1e-6, "{}", v.time());
-        assert!((v.presented_time().unwrap() - 0.5).abs() < 1e-3, "{:?}", v.presented_time());
+    #[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
+    assert_ready_frame_step(&v, &mut rt);
+    #[cfg(target_os = "linux")]
+    match v.state() {
+        PlayerState::Ready => assert_ready_frame_step(&v, &mut rt),
+        PlayerState::Failed(message) => {
+            assert!(
+                message.contains("GStreamer runtime library")
+                    || message.contains("is not installed; install GStreamer 1.0")
+                    || message.contains("missing GStreamer codec plugin")
+                    || message.contains("missing a plug-in"),
+                "unexpected Linux media failure: {message}",
+            );
+            assert_unavailable_frame_step(&v);
+        }
+        other => panic!("unexpected Linux headless video state: {other:?}"),
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        assert_eq!(v.frame_duration(), None);
-        assert_eq!(v.presented_time(), None);
-        v.step(1);
-        assert!(!v.is_seeking());
-    }
+    #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "linux")))]
+    assert_unavailable_frame_step(&v);
 }
 
 #[test]
@@ -132,12 +158,12 @@ fn thumbnails_reexport_paints_via_pixels_fit_and_keeps_idle_window_still() {
     assert!(strip.is_done());
     assert_eq!(strip.len(), 2);
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
     for frame in strip.frames() {
         assert!(frame.is_ready(), "{:?}", frame.error());
         assert_eq!(frame.size(), Some((64, 36)));
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows")))]
     for frame in strip.frames() {
         assert!(!frame.is_ready());
         assert!(frame.error().is_some());
@@ -168,7 +194,7 @@ fn thumbnails_reexport_paints_via_pixels_fit_and_keeps_idle_window_still() {
     assert!(!dbg.contains("top-secret"), "{dbg}");
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 mod headless {
     use super::*;
     use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
@@ -274,7 +300,7 @@ mod headless {
 
 /// A local HTTP server that serves `body` (with byte ranges) only to requests carrying
 /// `Authorization: Bearer let-me-in`, and counts the ones that didn't.
-#[cfg(all(target_os = "macos", feature = "ogg-audio"))]
+#[cfg(all(target_os = "macos", feature = "macos-media", feature = "ogg-audio"))]
 fn serve_with_auth(body: Vec<u8>, content_type: &'static str) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -331,7 +357,7 @@ fn serve_with_auth(body: Vec<u8>, content_type: &'static str) -> (String, Arc<st
 /// Ogg and WebM audio, which AVFoundation can't read, decode and open like any clip: by file
 /// extension, by URL with request headers, and by their bytes when the URL has no extension.
 /// Each fixture is 0.5 s.
-#[cfg(all(target_os = "macos", feature = "ogg-audio"))]
+#[cfg(all(target_os = "macos", feature = "macos-media", feature = "ogg-audio"))]
 #[test]
 fn headless_ogg_and_webm_audio_open_and_follow_the_clock() {
     let near = |a: &Player, what: &str| assert!((a.duration().unwrap_or(0.0) - 0.5).abs() < 0.03, "{what}: {:?} {:?}", a.state(), a.duration());
@@ -367,7 +393,7 @@ fn headless_ogg_and_webm_audio_open_and_follow_the_clock() {
 }
 
 /// Headless audio follows the runtime clock silently: play, pause, rate, seek and the end.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 #[test]
 fn headless_audio_time_follows_the_virtual_clock() {
     let a = Player::audio(sound("silence.wav"));
@@ -411,7 +437,7 @@ fn headless_audio_time_follows_the_virtual_clock() {
 }
 
 /// A new runtime's clock starts at 0, never where an earlier runtime on this thread left off.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 #[test]
 fn a_new_runtime_starts_the_headless_clock_again() {
     let view = |_: &(), _: &mut crate::Cx<()>| crate::el().size(10.0, 10.0);

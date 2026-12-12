@@ -21,13 +21,13 @@ use blit::{blit_trapezoid_row, fixed_to_alpha};
 use edge::{ACCURACY, Edge, Fixed, MAX, ONE, build_edges, ceil_to_fixed, ceil_to_int, floor_to_int};
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Rule {
+pub(crate) enum Rule {
     NonZero,
     EvenOdd,
 }
 
 /// Covers `out` (`w` × `h`, row-major, cleared first) with `path` in device pixels.
-pub(super) fn fill(path: &Path, rule: Rule, w: usize, h: usize, out: &mut [u8]) {
+pub(crate) fn fill(path: &Path, rule: Rule, w: usize, h: usize, out: &mut [u8]) {
     out.iter_mut().for_each(|b| *b = 0);
     let b = path.bounds();
     let ir = [b.left().floor() as i32, b.top().floor() as i32, b.right().ceil() as i32, b.bottom().ceil() as i32];
@@ -91,9 +91,9 @@ impl Mask {
 /// (0) and the tail (1).
 fn sort_and_link(edges: &mut [Edge]) {
     let mut order: Vec<usize> = (2..edges.len()).collect();
-    order.sort_by(|&a, &b| {
-        let (a, b) = (&edges[a], &edges[b]);
-        (a.upper_y, a.x, a.dx).cmp(&(b.upper_y, b.x, b.dx))
+    order.sort_unstable_by(|&a, &b| {
+        let (ea, eb) = (&edges[a], &edges[b]);
+        (ea.upper_y, ea.x, ea.dx, a).cmp(&(eb.upper_y, eb.x, eb.dx, b))
     });
     let mut prev = 0;
     for &i in &order {

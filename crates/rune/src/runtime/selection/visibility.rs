@@ -34,7 +34,7 @@ impl RuntimeCore {
                 return true;
             }
             let n = &self.tree.nodes[j];
-            if n.vis.opacity <= 0.001 || n.vis.layer_opacity <= 0.001 {
+            if n.hidden() || n.vis.opacity <= 0.001 || n.vis.layer_opacity <= 0.001 {
                 return true;
             }
             layer_opacity *= n.vis.layer_opacity;
@@ -51,14 +51,15 @@ impl RuntimeCore {
                 let mut own = p.opacity;
                 if own <= 0.001 {
                     let entering = p.phase == PresencePhase::Entering
-                        && self.scene.store().is_moving(n.id, prop::PRESENCE);
+                        && (self.scene.store().is_moving(n.id, prop::PRESENCE)
+                            || self.scene.store().is_moving(n.id, prop::PRESENCE_OPACITY));
                     if !entering {
                         return true;
                     }
                     own = self.scene.get(n.id, prop::OPACITY).unwrap_or(n.vis.opacity).clamp(0.0, 1.0);
                 }
                 if n.vis.group_opacity.is_some() {
-                    let parent_group = std::iter::successors(n.parent, |&k| self.tree.nodes[k].parent)
+                    let parent_group = std::iter::successors(n.parent(), |&k| self.tree.nodes[k].parent())
                         .find(|&k| {
                             let an = &self.tree.nodes[k];
                             an.vis.tracks_hover_paint() || an.vis_flags.hover_group()
@@ -76,46 +77,53 @@ impl RuntimeCore {
                 if opacity <= 0.001 {
                     return true;
                 }
-                let static_k = if n.scale_track {
+                let static_k = if n.scale_track() {
                     self.scene.get(n.id, P_SCALE).unwrap_or(n.static_scale)
                 } else {
                     n.static_scale
                 };
                 if (p.transform.scale.x * static_k).abs() <= 1e-6
                     || (p.transform.scale.y * static_k).abs() <= 1e-6
+                    || n.vis.cold.get().and_then(|c| c.affine.as_deref()).is_some_and(crate::el::SubtreeTransform::is_singular)
+                    || is_3d_culled_or_singular(presented_rotate_x(&self.scene, n), presented_rotate_y(&self.scene, n), &n.vis)
                 {
                     return true;
                 }
+                let [wf, hf] = crate::runtime::paint::build::pose::size_frac(&self.scene, n);
+                let pw = p.rect.w * wf.unwrap_or(1.0);
+                let ph = p.rect.h * hf.unwrap_or(1.0);
                 if !p.mask.is_none() {
-                    let mw = p.rect.w - p.mask.inset.0[0] - p.mask.inset.0[2];
-                    let mh = p.rect.h - p.mask.inset.0[1] - p.mask.inset.0[3];
+                    let mw = pw - p.mask.inset.0[0] - p.mask.inset.0[2];
+                    let mh = ph - p.mask.inset.0[1] - p.mask.inset.0[3];
                     if mw <= 0.0 || mh <= 0.0 {
                         return true;
                     }
                 }
                 if j != i {
-                    let clips = n.vis.clip.is_some()
-                        || n.vis.clip_radius.is_some()
-                        || n.collapsing
-                        || n.scroll.is_some();
-                    if clips && (p.rect.w <= 0.0 || p.rect.h <= 0.0) {
+                    let axes = if n.vis.clip_radius.is_some() || n.collapsing() || n.scroll.is_some() {
+                        Some(crate::el::ClipAxes::Both)
+                    } else {
+                        n.vis.clip.map(|_| n.vis.clip_axes)
+                    };
+                    if let Some(axes) = axes && ((axes.x() && pw <= 0.0) || (axes.y() && ph <= 0.0)) {
                         return true;
                     }
                 } else {
                     let self_clips = n.vis.clip_radius.is_some()
-                        || n.collapsing
+                        || n.collapsing()
                         || n.elided.is_some()
-                        || n.text.as_ref().is_some_and(|t| t.truncate || t.truncate_fade);
+                        || n.text().is_some_and(|t| t.truncate || t.truncate_fade);
                     if self_clips {
-                        let cw = p.rect.w - n.inset[0] - n.inset[2];
-                        let ch = p.rect.h - n.inset[1] - n.inset[3];
+                        let ins = self.tree.tables.node_inset(n);
+                        let cw = pw - ins[0] - ins[2];
+                        let ch = ph - ins[1] - ins[3];
                         if cw <= 0.0 || ch <= 0.0 {
                             return true;
                         }
                     }
                 }
             }
-            cur = n.parent;
+            cur = n.parent();
         }
         false
     }

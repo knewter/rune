@@ -8,9 +8,11 @@
 //! the newest buffer what it missed (`Slots`). winit keeps the surface's scale and viewport; a
 //! frame is always the window's size in device pixels, so every buffer attached is.
 
+#![allow(unsafe_code)]
+
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 
-use wayland_backend::client::{Backend, ObjectId};
+use wayland_backend::client::{Backend, ObjectId, WaylandError};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_buffer::{self, WlBuffer};
 use wayland_client::protocol::wl_registry::WlRegistry;
@@ -24,8 +26,10 @@ use super::{Canvas, Put};
 /// Buffers a window's frames turn over at most: the one on screen, the one the compositor is
 /// about to take, and one to paint.
 const SLOTS: usize = 3;
-/// Rectangles a buffer is known to be missing, past which it takes the whole newest frame.
-const MISSED: usize = 32;
+/// Rectangles a buffer is known to be missing, past which it takes the whole newest frame
+/// (stored inline per slot with zero heap allocation).
+pub(super) const MISSED: usize = 32;
+const _: () = assert!(MISSED <= u8::MAX as usize);
 /// The global of a compositor with explicit synchronization: with it, a driver's swap chain puts
 /// an object on the surface beside which no `wl_shm` buffer may be committed (`super`).
 const SYNCOBJ: &str = "wp_linux_drm_syncobj_manager_v1";
@@ -61,6 +65,8 @@ struct Pool {
     slots: Slots,
     /// The slot `begin` handed out, until `present`.
     painting: Option<usize>,
+    /// Set by `Frames::drop` when the foreign display connection has already failed.
+    dead: bool,
 }
 
 /// Which of a pool's buffers the compositor holds, and what each lacks of the newest frame.
@@ -76,21 +82,81 @@ struct Slot {
     stale: Stale,
 }
 
+/// Fixed-capacity inline list of missed damage rectangles for a Wayland [`Slot`].
+#[derive(Clone, Copy, Eq)]
+pub(super) struct StaleRects {
+    rects: [[u32; 4]; MISSED],
+    len: u8,
+}
+
+impl StaleRects {
+    pub(super) const EMPTY: Self = Self {
+        rects: [[0; 4]; MISSED],
+        len: 0,
+    };
+
+    #[cfg(test)]
+    pub(super) fn from_slice(src: &[[u32; 4]]) -> Self {
+        let mut out = Self::EMPTY;
+        assert!(
+            out.try_extend_from_slice(src),
+            "exceeded inline StaleRects capacity ({MISSED})",
+        );
+        out
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[[u32; 4]] {
+        &self.rects[..usize::from(self.len)]
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub(super) fn try_extend_from_slice(&mut self, src: &[[u32; 4]]) -> bool {
+        let cur = usize::from(self.len);
+        let Some(next) = cur.checked_add(src.len()) else {
+            return false;
+        };
+        if next > MISSED {
+            return false;
+        }
+        self.rects[cur..next].copy_from_slice(src);
+        self.len = next as u8;
+        true
+    }
+}
+
+impl PartialEq for StaleRects {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl std::fmt::Debug for StaleRects {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+
 /// What a buffer lacks of the newest frame.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Stale {
     /// These rectangles (none: it is the newest frame).
-    Rects(Vec<[u32; 4]>),
+    Rects(StaleRects),
     All,
 }
 
 /// How a picked slot comes to hold the newest frame before the next one paints over it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Fill {
     /// It holds it.
     Kept,
     /// These rectangles from slot `from`.
-    Rects { from: usize, rects: Vec<[u32; 4]> },
+    Rects { from: usize, rects: StaleRects },
     /// Everything from slot `from`.
     All { from: usize },
     /// No slot holds a frame: the painter paints every pixel.
@@ -111,7 +177,10 @@ impl Slots {
             }
             None => return None,
         };
-        let fill = match (std::mem::replace(&mut self.slots[at].stale, Stale::Rects(Vec::new())), self.latest) {
+        let fill = match (
+            std::mem::replace(&mut self.slots[at].stale, Stale::Rects(StaleRects::EMPTY)),
+            self.latest,
+        ) {
             (_, None) => Fill::Unknown,
             (_, Some(from)) if from == at => Fill::Kept,
             (Stale::Rects(rects), Some(_)) if rects.is_empty() => Fill::Kept,
@@ -129,10 +198,16 @@ impl Slots {
                 slot.busy = true;
                 continue;
             }
-            slot.stale = match (std::mem::replace(&mut slot.stale, Stale::All), put) {
-                (Stale::Rects(mut missed), Put::Rects(rects)) if missed.len() + rects.len() <= MISSED => {
-                    missed.extend_from_slice(rects);
-                    Stale::Rects(missed)
+            slot.stale = match (
+                std::mem::replace(&mut slot.stale, Stale::All),
+                put.present_rects(),
+            ) {
+                (Stale::Rects(mut missed), Some(rects)) => {
+                    if missed.try_extend_from_slice(rects) {
+                        Stale::Rects(missed)
+                    } else {
+                        Stale::All
+                    }
                 }
                 _ => Stale::All,
             };
@@ -162,6 +237,54 @@ pub(super) const fn shm_format(alpha: bool) -> wl_shm::Format {
     if alpha { wl_shm::Format::Argb8888 } else { wl_shm::Format::Xrgb8888 }
 }
 
+/// Validated dimensions and byte sizes for a `wl_shm` 3-slot pool, checked before `memfd_create`
+/// and `mmap` so an oversized frame exceeding `i32::MAX` bytes fails without leaking an `mmap`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PoolLayout {
+    pub(super) size: (u32, u32),
+    pub(super) stride: usize,
+    pub(super) len: usize,
+    pub(super) pool_size: i32,
+}
+
+pub(super) fn pool_layout(size: (u32, u32)) -> Option<PoolLayout> {
+    let (width, height) = (size.0.max(1), size.1.max(1));
+    let stride = (width as usize).checked_mul(4)?;
+    let len = stride.checked_mul(height as usize)?.checked_mul(SLOTS)?;
+    let pool_size = i32::try_from(len).ok()?;
+    Some(PoolLayout { size: (width, height), stride, len, pool_size })
+}
+
+/// Returns `true` when `err` indicates a fatal Wayland socket or protocol failure (anything other
+/// than transient `WouldBlock` / `Interrupted` socket backpressure).
+fn is_fatal_wayland_error(err: &WaylandError) -> bool {
+    match err {
+        WaylandError::Io(io) => !matches!(
+            io.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+        ),
+        WaylandError::Protocol(_) => true,
+    }
+}
+
+/// Finalizes slot tracking after `wl_surface.commit()` and `conn.flush()`. Returns `false` when
+/// flushing or the display backend hit a fatal error so failed presents neither mark the buffer
+/// slot busy nor emit `RestEvent::Drew`.
+pub(super) fn finish_present(
+    slots: &mut Slots,
+    at: usize,
+    put: Put<'_>,
+    flush_err: Option<&WaylandError>,
+    last_err: Option<&WaylandError>,
+) -> bool {
+    if flush_err.is_some_and(is_fatal_wayland_error) || last_err.is_some_and(is_fatal_wayland_error) {
+        slots.painted(at);
+        return false;
+    }
+    slots.committed(at, put);
+    true
+}
+
 impl Frames {
     pub(super) fn has_alpha(&self) -> bool { self.format == wl_shm::Format::Argb8888 }
 
@@ -186,16 +309,36 @@ impl Frames {
     }
 
     fn new_pool(&mut self, size: (u32, u32)) -> Option<Pool> {
-        let (width, height) = (size.0.max(1), size.1.max(1));
-        let stride = width as usize * 4;
-        let len = stride.checked_mul(height as usize)?.checked_mul(SLOTS)?;
-        let fd = memory_file(len)?;
+        let layout = pool_layout(size)?;
+        let fd = memory_file(layout.len)?;
         // SAFETY: a shared mapping of the whole file just made; unmapped in `Pool::drop`.
-        let map = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, std::os::fd::AsRawFd::as_raw_fd(&fd), 0) };
-        if map == libc::MAP_FAILED { return None; }
-        let pool = self.shm.create_pool(fd.as_fd(), i32::try_from(len).ok()?, &self.queue.handle(), ());
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                layout.len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                std::os::fd::AsRawFd::as_raw_fd(&fd),
+                0,
+            )
+        };
+        if map == libc::MAP_FAILED {
+            return None;
+        }
+        let pool = self.shm.create_pool(fd.as_fd(), layout.pool_size, &self.queue.handle(), ());
         self.made += 1;
-        Some(Pool { id: self.made, pool, map: map.cast(), len, size: (width, height), stride, buffers: Vec::new(), slots: Slots::default(), painting: None })
+        Some(Pool {
+            id: self.made,
+            pool,
+            map: map.cast(),
+            len: layout.len,
+            size: layout.size,
+            stride: layout.stride,
+            buffers: Vec::new(),
+            slots: Slots::default(),
+            painting: None,
+            dead: false,
+        })
     }
 
     pub(super) fn begin(&mut self, size: (u32, u32)) -> Option<Canvas<'_>> {
@@ -229,7 +372,7 @@ impl Frames {
         };
         let kept = match &fill {
             Fill::Kept => true,
-            Fill::Rects { from, rects } => { rects.iter().for_each(|r| copy(*from, r)); true }
+            Fill::Rects { from, rects } => { rects.as_slice().iter().for_each(|r| copy(*from, r)); true }
             Fill::All { from } => { copy(*from, &[0, 0, pool.size.0, pool.size.1]); true }
             Fill::Unknown => false,
         };
@@ -240,16 +383,22 @@ impl Frames {
         Some(Canvas { bytes, stride: pool.stride, kept })
     }
 
+    pub(super) fn stride(&self) -> usize { self.pool.as_ref().map_or(0, |p| p.stride) }
+
+    pub(super) fn painted_size(&self) -> Option<(u32, u32)> {
+        self.pool.as_ref().filter(|p| p.slots.latest().is_some()).map(|p| p.size)
+    }
+
     pub(super) fn present(&mut self, put: Put<'_>) -> bool {
         let Some(pool) = self.pool.as_mut() else { return false };
         let Some(at) = pool.painting.take() else { return false };
-        if matches!(put, Put::Rects([])) {
+        if put.is_empty() {
             pool.slots.painted(at);
             return false;
         }
         self.surface.attach(Some(&pool.buffers[at]), 0, 0);
         let whole = [0, 0, pool.size.0, pool.size.1];
-        let rects = match put { Put::Rects(rects) => rects, Put::All => std::slice::from_ref(&whole) };
+        let rects = put.present_rects().unwrap_or(std::slice::from_ref(&whole));
         for r in rects {
             let (x, y, w, h) = (r[0] as i32, r[1] as i32, r[2].saturating_sub(r[0]) as i32, r[3].saturating_sub(r[1]) as i32);
             // In buffer pixels where the surface can say so (version 4); before, in surface
@@ -257,9 +406,9 @@ impl Frames {
             if self.surface.version() >= 4 { self.surface.damage_buffer(x, y, w, h); } else { self.surface.damage(0, 0, i32::MAX, i32::MAX); }
         }
         self.surface.commit();
-        self.conn.flush().ok();
-        pool.slots.committed(at, put);
-        true
+        let flush_err = self.conn.flush().err();
+        let last_err = self.conn.backend().last_error();
+        finish_present(&mut pool.slots, at, put, flush_err.as_ref(), last_err.as_ref())
     }
 
     pub(super) fn commit(&self) {
@@ -298,10 +447,12 @@ impl Pool {
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        // A buffer the compositor still shows may go: its memory is the compositor's own
-        // mapping of the file, which nothing writes again.
-        for buffer in &self.buffers { buffer.destroy(); }
-        self.pool.destroy();
+        if !self.dead {
+            // A buffer the compositor still shows may go: its memory is the compositor's own
+            // mapping of the file, which nothing writes again.
+            for buffer in &self.buffers { buffer.destroy(); }
+            self.pool.destroy();
+        }
         // SAFETY: the mapping made in `new_pool`; no slice of it outlives a `&mut Frames`.
         unsafe { libc::munmap(self.map.cast(), self.len) };
     }
@@ -309,6 +460,12 @@ impl Drop for Pool {
 
 impl Drop for Frames {
     fn drop(&mut self) {
+        if crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+            if let Some(pool) = self.pool.as_mut() { pool.dead = true; }
+            self.pool = None;
+            crate::platform::wayland::forget_foreign_connection(&self.conn);
+            return;
+        }
         self.pool = None;
         self.conn.flush().ok();
     }

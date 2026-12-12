@@ -29,23 +29,23 @@ fn assert_same_state<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, st
         assert_eq!(a.id, b.id, "{step}: node[{idx}] ({}) id", a.path);
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
         assert_eq!(a.key, b.key, "{step}: node[{idx}] key");
-        assert_eq!(a.role, b.role, "{step}: node[{idx}] role");
+        assert_eq!(a.role(), b.role(), "{step}: node[{idx}] role");
         assert_eq!(a.label, b.label, "{step}: node[{idx}] label");
-        assert_eq!(a.parent, b.parent, "{step}: node[{idx}] parent");
+        assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
         assert_eq!(a.local, b.local, "{step}: node[{idx}] local ({})", a.path);
         assert_eq!(a.target, b.target, "{step}: node[{idx}] target ({})", a.path);
-        assert_eq!(a.inset, b.inset, "{step}: node[{idx}] inset ({})", a.path);
-        assert_eq!(a.inert, b.inert, "{step}: node[{idx}] inert ({})", a.path);
-        assert_eq!(a.scale_track, b.scale_track, "{step}: node[{idx}] scale_track ({})", a.path);
-        assert_eq!(a.group_fade, b.group_fade, "{step}: node[{idx}] group_fade ({})", a.path);
+        assert_eq!(memo_rt.tree.tables.node_inset(a), fresh_rt.tree.tables.node_inset(b), "{step}: node[{idx}] inset ({})", a.path);
+        assert_eq!(a.inert(), b.inert(), "{step}: node[{idx}] inert ({})", a.path);
+        assert_eq!(a.scale_track(), b.scale_track(), "{step}: node[{idx}] scale_track ({})", a.path);
+        assert_eq!(a.group_fade(), b.group_fade(), "{step}: node[{idx}] group_fade ({})", a.path);
         assert_eq!(a.elided, b.elided, "{step}: node[{idx}] elided ({})", a.path);
         assert_eq!(a.vis.opacity.to_bits(), b.vis.opacity.to_bits(), "{step}: node[{idx}] opacity ({})", a.path);
         assert_eq!(a.vis.paint_alpha.to_bits(), b.vis.paint_alpha.to_bits(), "{step}: node[{idx}] paint_alpha ({})", a.path);
         assert_eq!(a.vis.fill, b.vis.fill, "{step}: node[{idx}] fill ({})", a.path);
         assert_eq!(a.vis.radii(), b.vis.radii(), "{step}: node[{idx}] radius ({})", a.path);
         assert_eq!(
-            a.text.as_ref().map(|t| (&t.content, t.color, t.shape)),
-            b.text.as_ref().map(|t| (&t.content, t.color, t.shape)),
+            a.text().map(|t| (&t.content, t.color, t.shape())),
+            b.text().map(|t| (&t.content, t.color, t.shape())),
             "{step}: node[{idx}] text ({})",
             a.path,
         );
@@ -142,7 +142,7 @@ fn card_body(i: usize, ver: u32, use_memo: bool) -> El {
                 .w_full()
                 .selectable(true),
         ])
-        .children((ver % 2 == 0).then(|| {
+        .children(ver.is_multiple_of(2).then(|| {
             text("Optional footer note").key("footer").font(TextStyle::new(11.0, 400.0)).color(Color::WHITE.alpha(0.6)).transition(Transition::opacity())
         }))
 }
@@ -342,6 +342,7 @@ fn hover_press_focus_selection_env_blend_and_hot_clear_match_fresh_build() {
     });
     step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, "reduced-motion", |rt| rt.set_system_reduced_motion(true));
     step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, "reduced-transparency", |rt| rt.set_system_reduced_transparency(true));
+    step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, "increased-contrast", |rt| rt.set_system_increased_contrast(true));
 
     let before_hot = rt_m.commit.memo_builds();
     rt_m.commit.clear_memo();
@@ -554,12 +555,12 @@ fn move_harness_view(s: &MoveHarness, cx: &mut Cx<MoveHarness>) -> El {
     let dark = cx.env().system_dark;
     let hdr_rect = cx.layout("dyn-hdr").unwrap_or([0.0; 4]);
     let caret = cx.caret("editor").unwrap_or([0.0; 4]);
-    let card_bg = if dark && s.theme_ver % 2 == 0 {
+    let card_bg = if dark && s.theme_ver.is_multiple_of(2) {
         Color { r: 0.13, g: 0.15, b: 0.20, a: 1.0 }
     } else {
         Color { r: 0.88, g: 0.89, b: 0.93, a: 1.0 }
     };
-    let ink = if dark && s.theme_ver % 2 == 0 { Color::WHITE } else { Color { r: 0.1, g: 0.12, b: 0.16, a: 1.0 } };
+    let ink = if dark && s.theme_ver.is_multiple_of(2) { Color::WHITE } else { Color { r: 0.1, g: 0.12, b: 0.16, a: 1.0 } };
 
     // Styled memo cards with shadows, gradients, radial stops, outlines and selectable text,
     // exercising `apply`'s paint-track `prev_node` path whenever `skip_spans` is bypassed.
@@ -962,4 +963,31 @@ fn region_virtual_list_keeps_rows_when_parent_gains_scroll_x_or_reuse_skips() {
         rt.update(|s, _| s.dim = true);
     });
     assert!(rt_m.find("row-0/lbl").is_some(), "rows stay mounted when region gains opacity");
+}
+
+#[test]
+fn memo_reused_node_mid_scale_spring_back_to_one_keeps_scale_track() {
+    struct S { use_memo: bool, zoomed: bool, tick: u32 }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = if s.zoomed { 1.25 } else { 1.0 };
+        col().w_full().h_full().gap(8.0).children([
+            text(format!("t={}", s.tick)).key("hdr"),
+            maybe_memo(s.use_memo, "badge", s.zoomed, || {
+                el().size(80.0, 32.0).fill(Color::WHITE).scale(k)
+            }),
+        ])
+    }
+    let mut memo_rt = Runtime::new(S { use_memo: true, zoomed: true, tick: 0 }, view, (240.0, 160.0), Env::new(true, 1.0));
+    let mut fresh_rt = Runtime::new(S { use_memo: false, zoomed: true, tick: 0 }, view, (240.0, 160.0), Env::new(true, 1.0));
+    step_both(&mut memo_rt, &mut fresh_rt, 0.0, "mount-1.25", |_| {});
+    step_both(&mut memo_rt, &mut fresh_rt, 1.0 / 60.0, "spring-to-1.0-start", |rt| rt.update(|s, _| s.zoomed = false));
+    step_both(&mut memo_rt, &mut fresh_rt, 1.0 / 60.0, "mid-spring", |_| {});
+    let mid = memo_rt.elements().into_iter().find(|e| e.key.as_deref() == Some("badge")).unwrap().scale;
+    assert!(mid > 1.02 && mid < 1.24, "expected mid-spring scale, got {mid}");
+    step_both(&mut memo_rt, &mut fresh_rt, 1.0 / 60.0, "memo-reused-mid-spring", |rt| rt.update(|s, _| s.tick += 1));
+    let after = memo_rt.elements().into_iter().find(|e| e.key.as_deref() == Some("badge")).unwrap().scale;
+    assert!(after > 1.01, "memo reuse mid-spring must keep P_SCALE instead of popping to 1.0: {after}");
+    for f in 0..45 {
+        step_both(&mut memo_rt, &mut fresh_rt, 1.0 / 60.0, &format!("settle-{f}"), |_| {});
+    }
 }

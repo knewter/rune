@@ -10,13 +10,13 @@ use super::stream::{
     BeginDecision, FinishOutcome, PendingTarget, Phase, SelectedFrame, SlotEffect, SlotEvent,
     SlotState, Snapshot, StreamMotion, is_strictly_between,
 };
-use super::worker::{CONTENDED_TURN_FRAMES, FrameCursor, FrameSource, WorkerCmd, WorkerEngine};
+use super::worker::{self, CONTENDED_TURN_FRAMES, FrameCursor, FrameSource, MAX_DECODERS, MAX_DECODER_BYTES, WorkerCmd, WorkerEngine};
 use super::{Kind, Motion};
 use crate::pixels::{Backing, ImageAtlas};
-use crate::{ImageCache, ImageError, ImageLimits, Mip, mip_chain};
+use crate::{ImageCache, ImageError, ImageLimits, Mip, mip_chain_eager};
 
-fn solid_mips(rgba: [u8; 4]) -> Arc<Vec<Mip>> {
-    Arc::new(mip_chain(4, 4, &rgba.repeat(16)).unwrap().mips)
+fn solid_mips(rgba: [u8; 4]) -> Arc<[Mip]> {
+    Arc::from(mip_chain_eager(4, 4, &rgba.repeat(16)).unwrap())
 }
 
 fn make_test_stream(frames: usize) -> Arc<StreamMotion> {
@@ -141,6 +141,8 @@ struct MockSource {
     opens: Arc<AtomicUsize>,
     decoded_raw: Arc<AtomicUsize>,
     finished_mips: Arc<AtomicUsize>,
+    /// `FrameCursor::retained_bytes` of the cursors opened from now on.
+    retained: Arc<AtomicUsize>,
 }
 
 impl MockSource {
@@ -150,6 +152,7 @@ impl MockSource {
             opens: Arc::new(AtomicUsize::new(0)),
             decoded_raw: Arc::new(AtomicUsize::new(0)),
             finished_mips: Arc::new(AtomicUsize::new(0)),
+            retained: Arc::new(AtomicUsize::new(4 * 4 * 4 * 2)),
         }
     }
 
@@ -163,6 +166,7 @@ struct MockCursor {
     idx: usize,
     decoded_raw: Arc<AtomicUsize>,
     finished_mips: Arc<AtomicUsize>,
+    retained: usize,
 }
 
 impl FrameCursor for MockCursor {
@@ -193,9 +197,13 @@ impl FrameCursor for MockCursor {
         }
     }
 
-    fn finish_raw(&self, _stream: &StreamMotion, raw: Self::RawFrame) -> Result<Arc<Vec<Mip>>, ImageError> {
+    fn finish_raw(&self, _stream: &StreamMotion, raw: Self::RawFrame) -> Result<Arc<[Mip]>, ImageError> {
         self.finished_mips.fetch_add(1, Ordering::SeqCst);
         Ok(solid_mips([(raw * 17) as u8, 100, 200, 255]))
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.retained
     }
 }
 
@@ -213,6 +221,7 @@ impl FrameSource for MockSource {
             idx: 0,
             decoded_raw: Arc::clone(&self.decoded_raw),
             finished_mips: Arc::clone(&self.finished_mips),
+            retained: self.retained.load(Ordering::SeqCst),
         })
     }
 }
@@ -557,6 +566,83 @@ fn worker_codec_panic_fails_one_animation_and_worker_keeps_serving_others() {
     assert_eq!(healthy.test_slot().4, Some(3), "healthy animation decodes cleanly after prior panics");
 }
 
+/// Asks for `target` on `stream` and runs its decode turn alone.
+fn decode_to(engine: &mut WorkerEngine<MockSource>, stream: &Arc<StreamMotion>, target: usize) {
+    let generation = stream.test_slot().0;
+    let _ = stream.test_step(SlotEvent::Request { target, wake: false });
+    engine.handle(WorkerCmd::Decode { stream: Arc::clone(stream), generation }, || false, |_| {});
+    assert_eq!(stream.test_slot().4, Some(target));
+}
+
+#[test]
+fn worker_decoders_stay_under_entry_cap_closing_least_recently_used() {
+    let source = MockSource::new();
+    let opens = Arc::clone(&source.opens);
+    let mut engine = WorkerEngine::new(source);
+    let streams: Vec<_> = (0..MAX_DECODERS + 8).map(|_| make_test_stream(16)).collect();
+
+    for s in &streams[..MAX_DECODERS] {
+        decode_to(&mut engine, s, 1);
+    }
+    assert_eq!(engine.decoder_load().0, MAX_DECODERS, "decoders up to the cap all stay open");
+    // Stream 0 decodes again from its open cursor, so stream 1 is now the least recently used.
+    decode_to(&mut engine, &streams[0], 3);
+    assert_eq!(opens.load(Ordering::SeqCst), MAX_DECODERS, "advancing an open decoder doesn't reopen it");
+
+    decode_to(&mut engine, &streams[MAX_DECODERS], 1);
+    assert_eq!(engine.decoder_load().0, MAX_DECODERS);
+    assert!(engine.has_decoder(streams[0].id), "recently used decoder survives");
+    assert!(!engine.has_decoder(streams[1].id), "least recently used decoder closes");
+    assert!(engine.has_decoder(streams[MAX_DECODERS].id));
+
+    for (i, s) in streams.iter().enumerate().skip(MAX_DECODERS + 1) {
+        decode_to(&mut engine, s, 1);
+        assert!(engine.decoder_load().0 <= MAX_DECODERS, "stream {i}: {:?}", engine.decoder_load());
+    }
+    assert!(engine.has_decoder(streams[0].id));
+
+    // An evicted animation still plays: its next turn reopens and rewinds the decoder.
+    let opens_before = opens.load(Ordering::SeqCst);
+    decode_to(&mut engine, &streams[1], 2);
+    assert_eq!(opens.load(Ordering::SeqCst), opens_before + 1);
+    assert_eq!(engine.decoder_next_index(streams[1].id), Some(3));
+    assert!(engine.decoder_load().0 <= MAX_DECODERS);
+}
+
+#[test]
+fn worker_decoders_stay_under_byte_cap_counting_decoded_canvases() {
+    let source = MockSource::new();
+    let retained = Arc::clone(&source.retained);
+    let mut engine = WorkerEngine::new(source);
+    let quarter = MAX_DECODER_BYTES / 4 + 1;
+    retained.store(quarter, Ordering::SeqCst);
+    let streams: Vec<_> = (0..6).map(|_| make_test_stream(16)).collect();
+
+    for (i, s) in streams.iter().enumerate() {
+        decode_to(&mut engine, s, 1);
+        let (count, bytes) = engine.decoder_load();
+        assert!(bytes <= MAX_DECODER_BYTES, "stream {i}: {bytes} bytes");
+        assert_eq!(count, (i + 1).min(3), "three quarter-cap decoders fit, a fourth doesn't");
+    }
+    assert!(engine.has_decoder(streams[5].id) && engine.has_decoder(streams[4].id) && engine.has_decoder(streams[3].id));
+
+    // A decoder bigger than the whole cap closes every other one and stays open alone.
+    retained.store(MAX_DECODER_BYTES + 1, Ordering::SeqCst);
+    let huge = make_test_stream(16);
+    decode_to(&mut engine, &huge, 2);
+    assert_eq!(engine.decoder_load(), (1, MAX_DECODER_BYTES + 1));
+    assert!(engine.has_decoder(huge.id));
+    decode_to(&mut engine, &huge, 4);
+    assert_eq!(engine.decoder_next_index(huge.id), Some(5), "it keeps its cursor between turns");
+
+    // Releasing and failing decoders return their bytes.
+    retained.store(quarter, Ordering::SeqCst);
+    decode_to(&mut engine, &streams[0], 5);
+    assert_eq!(engine.decoder_load(), (1, quarter), "the oversized decoder closes for a new one");
+    engine.handle(WorkerCmd::Release { id: streams[0].id, before_generation: u64::MAX }, || false, |_| {});
+    assert_eq!(engine.decoder_load(), (0, 0));
+}
+
 // --- Part C: Block scanners, ImageLimits policy, ImageAtlas trim, and Backing::Gpu ---
 
 #[test]
@@ -645,7 +731,7 @@ fn streaming_threshold_controls_eager_vs_streamed_for_full_and_scaled_loads() {
         ImageLimits::new().with_stream_animations_over(4 * 1024 * 1024),
     );
     assert_eq!(eager_scaled.wait(), Ok([32, 16]));
-    assert!(!Arc::ptr_eq(&eager_scaled.0, &still_scaled.0), "streaming threshold isolates cache keys");
+    assert!(!Arc::ptr_eq(eager_scaled.state(), still_scaled.state()), "streaming threshold isolates cache keys");
     let m_es = eager_scaled.decoded().unwrap().unwrap().motion.as_ref().expect("scaled animation enabled");
     assert!(!m_es.is_stream(), "small scaled animation fits under 4 MiB threshold and stays eager");
     assert_eq!(m_es.eager_frames().unwrap().len(), 3);
@@ -658,7 +744,7 @@ fn streaming_threshold_controls_eager_vs_streamed_for_full_and_scaled_loads() {
         ImageLimits::new().with_stream_animations_over(0),
     );
     assert_eq!(streamed_scaled.wait(), Ok([32, 16]));
-    assert!(!Arc::ptr_eq(&streamed_scaled.0, &eager_scaled.0));
+    assert!(!Arc::ptr_eq(streamed_scaled.state(), eager_scaled.state()));
     assert!(streamed_scaled.decoded().unwrap().unwrap().motion.as_ref().unwrap().is_stream());
     assert!(streamed_scaled.is_animated());
     let base_bytes = streamed_scaled.decoded_bytes();
@@ -668,7 +754,7 @@ fn streaming_threshold_controls_eager_vs_streamed_for_full_and_scaled_loads() {
     // 5. load_with_limits with 0-byte threshold streams at full [128, 64].
     let streamed_full = cache.load_with_limits(gif.clone(), ImageLimits::new().with_stream_animations_over(0));
     assert_eq!(streamed_full.wait(), Ok([128, 64]));
-    assert!(!Arc::ptr_eq(&streamed_full.0, &eager_full.0));
+    assert!(!Arc::ptr_eq(streamed_full.state(), eager_full.state()));
     assert!(streamed_full.decoded().unwrap().unwrap().motion.as_ref().unwrap().is_stream());
 
     // 6. Drive real playback of streamed_scaled through ImageAtlas and verify frames 0, 1, 2 pixels!
@@ -680,7 +766,7 @@ fn streaming_threshold_controls_eager_vs_streamed_for_full_and_scaled_loads() {
     let read_top_left = |atlas: &ImageAtlas, placed: crate::pixels::Placed| -> [u8; 4] {
         let page = &atlas.pages[placed.page];
         let off = ((placed.rect[1] * page.width + placed.rect[0]) * 4) as usize;
-        page.data[off..off + 4].try_into().unwrap()
+        page.data()[off..off + 4].try_into().unwrap()
     };
 
     // t = 0.0 -> frame 0 (red), prefetches frame 1.
@@ -797,7 +883,7 @@ fn backing_gpu_snapshots_streamed_pending_write_and_falls_back_on_reconstruction
     let _sub = img.pixels().source.subscribe(&wake);
 
     // Seed frame 1 (green) deterministically into the stream's `next` slot.
-    let green_mips = Arc::new(mip_chain(16, 16, &[0, 255, 0, 255].repeat(16 * 16)).unwrap().mips);
+    let green_mips = Arc::from(mip_chain_eager(16, 16, &[0, 255, 0, 255].repeat(16 * 16)).unwrap());
     let _ = stream.test_step(SlotEvent::Request { target: 1, wake: false });
     assert_eq!(stream.begin(0), BeginDecision::Decode { target: 1 });
     let _ = stream.finish(0, FinishOutcome::Frame { index: 1, mips: green_mips, reached_target: true });
@@ -814,7 +900,7 @@ fn backing_gpu_snapshots_streamed_pending_write_and_falls_back_on_reconstruction
     atlas.drain_page_uploads(placed.page, false, |_, _, w, h, bytes| {
         uploaded_pending.push((w, h, bytes[..4].to_vec()));
     });
-    assert_eq!(uploaded_pending, vec![(16, 16, vec![0, 255, 0, 255])], "pending write must hold its own Arc<Vec<Mip>> snapshot");
+    assert_eq!(uploaded_pending, vec![(16, 16, vec![0, 255, 0, 255])], "pending write must hold its own Arc<[Mip]> snapshot");
 
     // Force full reconstruction (texture resize / wake / device loss) while stream is trimmed:
     // must fall back to frame 0 (red) and wake pixels.source for a redraw!
@@ -830,4 +916,25 @@ fn backing_gpu_snapshots_streamed_pending_write_and_falls_back_on_reconstruction
     let page_rgba = atlas.read_page_rgba(placed.page);
     let off = ((placed.rect[1] * atlas.pages[placed.page].width + placed.rect[0]) * 4) as usize;
     assert_eq!(&page_rgba[off..off + 4], &[255, 0, 0, 255]);
+}
+
+// --- Part C: worker spawn failure ---
+
+#[test]
+fn worker_stop_takes_its_queue_before_dropping_it() {
+    // Dropping the last `Arc<StreamMotion>` takes the worker lock through
+    // `StreamMotion::drop`'s `release_if_running`, so commands dropped while the lock is held
+    // deadlock the whole image worker. Stopping the worker must hand the queue back instead.
+    let stream = make_test_stream(3);
+    let lock = worker::test_running_queue(vec![
+        WorkerCmd::Decode { stream: Arc::clone(&stream), generation: 0 },
+        WorkerCmd::Release { id: stream.id, before_generation: 0 },
+    ]);
+    let abandoned = worker::stop_and_take(&lock);
+    assert_eq!(lock.lock().unwrap().test_state(), (0, false), "the queue is drained and the worker stopped");
+    assert!(lock.try_lock().is_ok(), "the lock is free while the abandoned commands are alive");
+    drop(abandoned);
+    // Dropping the stream afterwards unqueues nothing: the worker is already stopped.
+    drop(stream);
+    assert_eq!(lock.lock().unwrap().test_state(), (0, false));
 }

@@ -9,7 +9,7 @@ use crate::canvas::Scene;
 use crate::layout::draw::{ClusterSpec, Dir, DrawNode, Edge, Head, Line, class_box, draw_layered};
 use crate::error::{ParseFail, SourceLine};
 use crate::layout::layered::Spacing;
-use crate::{DiagramStyle, EdgeStyle, Hover, NodeStyle, StyleSheet, clean, clean_quoted, statements};
+use crate::{DiagramStyle, EdgeStyle, Hover, NodeStyle, StyleSheet, clean, clean_quoted, keyword, parse_title_rest, statements};
 
 #[derive(Debug)]
 pub(crate) struct ClassNode {
@@ -134,11 +134,10 @@ impl Parser {
             self.active_ns.take()?;
             return Some(());
         }
-        let word = s.split(|c: char| c.is_whitespace() || c == ':').next().unwrap_or("");
+        let word = keyword(s);
         match word {
             "title" => {
-                let t = clean_quoted(s["title".len()..].trim());
-                if !t.is_empty() {
+                if let Some(t) = parse_title_rest(s) {
                     self.d.title = Some(t);
                 }
             }
@@ -275,17 +274,19 @@ impl Parser {
         let from = self.ensure_class(&left_id)?;
         let to = self.ensure_class(&right_id)?;
         self.budget()?;
-        let mut parts = Vec::new();
-        if let Some(lc) = left_card.filter(|c| !c.is_empty()) {
-            parts.push(lc);
+        let mut label: Option<String> = None;
+        for part in [left_card, label_part, right_card].into_iter().flatten() {
+            if part.is_empty() {
+                continue;
+            }
+            match &mut label {
+                None => label = Some(part),
+                Some(buf) => {
+                    buf.push_str(" · ");
+                    buf.push_str(&part);
+                }
+            }
         }
-        if let Some(lbl) = label_part.filter(|c| !c.is_empty()) {
-            parts.push(lbl);
-        }
-        if let Some(rc) = right_card.filter(|c| !c.is_empty()) {
-            parts.push(rc);
-        }
-        let label = (!parts.is_empty()).then(|| parts.join(" · "));
         // Inheritance `<|--` puts the base class at the top and the derived class below it.
         let (from, to, start, end) = if start_h == Head::OpenTriangle && end_h == Head::None {
             (from, to, start_h, end_h)
@@ -300,7 +301,12 @@ impl Parser {
 
     fn ensure_class(&mut self, raw: &str) -> Option<usize> {
         let (id, generic) = match raw.find('~') {
-            Some(at) if raw.ends_with('~') && at > 0 => (&raw[..at], Some(&raw[at + 1..raw.len() - 1])),
+            // `A~` ends in a tilde with nothing after the first one: the slice `at + 1..len - 1`
+            // would run backwards, and there is no generic to read either way, so the name is no
+            // name. (`A~~` keeps its empty generic, as it always read.)
+            Some(at) if raw.ends_with('~') && at > 0 && at + 1 < raw.len() => {
+                (&raw[..at], Some(&raw[at + 1..raw.len() - 1]))
+            }
             _ => (raw, None),
         };
         let id = id.trim().trim_matches('`');
@@ -313,13 +319,13 @@ impl Parser {
                 self.d.classes[idx].namespace = ns;
             }
             if let Some(g) = generic {
-                self.d.classes[idx].label = format!("{id}<{g}>");
+                self.d.classes[idx].label = [id, "<", g, ">"].concat();
             }
             return Some(idx);
         }
         self.budget()?;
         let label = match generic {
-            Some(g) => format!("{id}<{g}>"),
+            Some(g) => [id, "<", g, ">"].concat(),
             None => id.to_owned(),
         };
         self.d.classes.push(ClassNode {
@@ -367,7 +373,10 @@ fn find_colon_outside_quotes(s: &str) -> Option<usize> {
     None
 }
 
-fn find_rel(s: &str) -> Option<(usize, &'static (&'static str, Head, Head, Line))> {
+/// Where `s` starts a relation, and its entry in the grouped relation table.
+type Relation = (usize, &'static (&'static str, Head, Head, Line));
+
+fn find_rel(s: &str) -> Option<Relation> {
     let mut quoted = false;
     for (i, ch) in s.char_indices() {
         if ch == '"' {

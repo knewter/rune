@@ -179,8 +179,9 @@ impl Heat {
     pub fn at(&self, t: f32) -> f32 {
         match self.switch {
             Switch::On { since, from } => {
-                let k = ((t - since).max(0.0) / self.attack()).min(1.0);
-                let e = 1.0 - (1.0 - k).powi(3);
+                let k = ((t - since) / self.attack()).clamp(0.0, 1.0);
+                let inv = 1.0 - k;
+                let e = 1.0 - inv * inv * inv;
                 from + (1.0 - from) * e
             }
             Switch::Off { since, from } => from * (-(t - since).max(0.0) / self.cool.max(1e-3)).exp(),
@@ -477,7 +478,10 @@ impl Fx {
                 let (s, a) = match d {
                     DistortParams::HeatHaze { .. } => (1, 6),
                     DistortParams::Shockwave { .. } => (3, 0),
-                    DistortParams::Lens(l) => (if l.frost > 0.0 { 12 } else { 4 + 8 }, 0),
+                    // Frosted reads the blur pyramid at each of the refracted three channels; the
+                    // clear lens reads the backdrop there alone, its rim-soften loop staying in the
+                    // thin rim band.
+                    DistortParams::Lens(l) => (if l.frost > 0.0 { 12 } else { 4 }, 0),
                     DistortParams::Crt { .. } => (7, 0),
                     DistortParams::ChromaSplit { .. } => (3, 0),
                 };

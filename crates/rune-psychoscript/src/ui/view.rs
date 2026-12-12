@@ -1,0 +1,520 @@
+//! `view.Memo(key, version, build)`, `view.Handler(fn)`, `view.dark`, `view.reducedMotion`,
+//! and `ui.each(items, key, version, build)` (0-based).
+
+use std::hash::{Hash, Hasher};
+
+use crate::bridge::{DirectArgs, HostCtx, Val};
+use rune::El;
+
+use super::nodes::take_node_or_fragment;
+use super::props::{self, Value};
+use super::{top, wrap_handle};
+
+/// Maximum nesting depth for array memo version keys (also stops cyclic JS arrays).
+const MAX_VERSION_DEPTH: usize = 8;
+/// Maximum total units (elements + string chunks) visited across one memo version key.
+const MAX_VERSION_ITEMS: usize = 4096;
+/// Maximum total units visited across all items in one `ui.each` or `ui.virtualList` `rowVersions`.
+pub(crate) const MAX_LIST_VERSION_ITEMS: usize = 1_048_576;
+/// String bytes per extra budget unit (`1 + len / 256` total units per string).
+const VERSION_STR_CHUNK_BYTES: usize = 256;
+
+/// `view.Memo(key, version, build)`: caches the rendered subtree by `(key, version)`.
+pub(crate) fn view_memo(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
+    let key_val = args.get(0);
+    if !key_val.is_str() && key_val.as_f64().is_none() {
+        let what = props::with_value(ctx, key_val, props::name);
+        return Err(memo_key_err(ctx, what));
+    }
+    let version = version_hash(ctx, args.get(1)).map_err(|m| ctx.error(&m))?;
+    let build_fn = args.get(2);
+    if !ctx.is_fn(build_fn) {
+        return Err(ctx.error("view.Memo needs a build function"));
+    }
+    let Some((salt, prefix, event_tag)) = top(|f| {
+        (
+            mix_salt(
+                f.env.salt,
+                f.env.dark,
+                f.env.reduced_motion,
+                f.env.event_tag,
+            ),
+            f.env.prefix.clone(),
+            f.env.event_tag,
+        )
+    }) else {
+        return Err(ctx.error("view.Memo can only be called while rendering"));
+    };
+
+    let memo_key = prefixed_val_id(ctx, key_val, &prefix, event_tag)
+        .map_err(|what| memo_key_err(ctx, what))?;
+    let mut failed: Option<String> = None;
+    let el = rune::memo::memo_with_hash(memo_key, mix(version, salt), || {
+        // `key_val` is `args.get(0)` (rooted on the JS call stack) and read before invoking JS.
+        let id = prefixed_val_id(ctx, key_val, &prefix, event_tag).unwrap_or_default();
+        build_el(ctx, build_fn, &[], &mut failed, "view.Memo build").key(id)
+    });
+    if let Some(message) = failed {
+        top(|f| f.env.memo_failed.set(true));
+        drop(el);
+        return Err(ctx.error(&message));
+    }
+    let handle = top(|f| f.put(el))
+        .ok_or_else(|| ctx.error("view.Memo can only be called while rendering"))?
+        .map_err(|m| ctx.error(&m))?;
+    Ok(wrap_handle(handle))
+}
+
+/// `view.Handler(fn)`: identity helper for symmetry with hosts that wrap handlers.
+pub(crate) fn view_handler(_ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
+    Ok(args.get(0))
+}
+
+/// `ui.each(items, key, version, build)`: per-item memoized list builder (0-based index).
+pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
+    let items = args.get(0);
+    let key_by = args.get(1);
+    let ver_by = args.get(2);
+    let build_fn = args.get(3);
+    let valid_pick = |ctx: &HostCtx<'_>, v: Val| v.is_str() || ctx.is_fn(v);
+    if !ctx.is_array(items)
+        || !valid_pick(ctx, key_by)
+        || !valid_pick(ctx, ver_by)
+        || !ctx.is_fn(build_fn)
+    {
+        return Err(ctx.error(
+            "ui.each needs items (array), a key and a version (field names or functions) and a build function",
+        ));
+    }
+    let Some((salt, prefix, surface, each_seq, event_tag)) = top(|f| {
+        let seq = f.env.each_seq.get();
+        f.env.each_seq.set(seq.wrapping_add(1));
+        (
+            mix_salt(
+                f.env.salt,
+                f.env.dark,
+                f.env.reduced_motion,
+                f.env.event_tag,
+            ),
+            f.env.prefix.clone(),
+            f.env.surface.clone(),
+            seq,
+            f.env.event_tag,
+        )
+    }) else {
+        return Err(ctx.error("ui.each can only be called while rendering"));
+    };
+
+    const MAX_ITEMS: usize = 100_000;
+    let len = ctx.array_len(items).unwrap_or(0);
+    if len > MAX_ITEMS {
+        return Err(each_too_many_err(ctx, len, MAX_ITEMS));
+    }
+    if len == 0 {
+        return Ok(ctx.new_array(0));
+    }
+    let key_field = ctx.as_str(key_by);
+    let ver_field = ctx.as_str(ver_by);
+    let each_prefix = format!("{prefix}{surface}:each:{each_seq}:");
+    let mut id_buf = String::with_capacity(each_prefix.len() + 32);
+    // `wrap_handle` produces a NaN-boxed `Val::Token` (zero JS heap objects or GC work), so
+    // handles stay safely in `out` while user JS runs, then move into one pre-sized JS array.
+    let mut out: Vec<Val> = Vec::with_capacity(len.min(1024));
+    let mut total_budget = MAX_LIST_VERSION_ITEMS;
+
+    for i in 0..len {
+        let mark = ctx.slot_mark();
+        let item = ctx.try_array_get(items, i)?;
+        let key_val =
+            eval_picker(ctx, item, i, key_by, key_field.as_deref()).map_err(|m| ctx.error(&m))?;
+        write_prefixed_val_id(&mut id_buf, ctx, key_val, &each_prefix, event_tag)
+            .map_err(|what| each_key_err(ctx, i, what))?;
+        let ver_val =
+            eval_picker(ctx, item, i, ver_by, ver_field.as_deref()).map_err(|m| ctx.error(&m))?;
+        let version = version_hash_budget(ctx, ver_val, &mut total_budget)
+            .map_err(|e| each_item_err(ctx, i, &e))?;
+
+        let mut failed: Option<String> = None;
+        let el = rune::memo::memo_with_hash(id_buf.as_str(), mix(version, salt), || {
+            let id = String::from(id_buf.as_str());
+            build_el(
+                ctx,
+                build_fn,
+                &[item, Val::from(i)],
+                &mut failed,
+                "ui.each build",
+            )
+            .key(id)
+        });
+        if let Some(message) = failed {
+            top(|f| f.env.memo_failed.set(true));
+            return Err(ctx.error(&message));
+        }
+        let handle = top(|f| f.put(el))
+            .ok_or_else(|| ctx.error("ui.each can only be called while rendering"))?
+            .map_err(|m| ctx.error(&m))?;
+        out.push(wrap_handle(handle));
+        ctx.truncate_slots(mark);
+    }
+    Ok(ctx.new_array_from(&out))
+}
+
+/// Formats a rejected `ui.each` or memo value out of line: only a bad view pays for it.
+#[cold]
+#[inline(never)]
+fn view_err(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
+#[cold]
+#[inline(never)]
+fn memo_key_err(ctx: &mut HostCtx<'_>, what: &str) -> Val {
+    ctx.error(&format!("view.Memo key must be a string or number, got {what}"))
+}
+
+#[cold]
+#[inline(never)]
+fn each_too_many_err(ctx: &mut HostCtx<'_>, len: usize, max: usize) -> Val {
+    ctx.error(&format!("ui.each: too many items ({len}; max {max})"))
+}
+
+#[cold]
+#[inline(never)]
+fn each_item_err(ctx: &mut HostCtx<'_>, i: usize, why: &str) -> Val {
+    ctx.error(&format!("ui.each: item {i}: {why}"))
+}
+
+#[cold]
+#[inline(never)]
+fn each_key_err(ctx: &mut HostCtx<'_>, i: usize, what: &str) -> Val {
+    ctx.error(&format!("ui.each: item {i}'s key must be a string or a number, got {what}"))
+}
+
+fn eval_picker(
+    ctx: &mut HostCtx<'_>,
+    item: Val,
+    i: usize,
+    picker: Val,
+    field_name: Option<&str>,
+) -> Result<Val, String> {
+    if let Some(name) = field_name {
+        if !ctx.is_object(item) {
+            return Err(view_err(format_args!(
+                "ui.each: item {i} is a {}, not an object with fields",
+                ctx.type_name(item)
+            )));
+        }
+        return Ok(ctx.obj_get_str(item, name).unwrap_or(Val::UNDEFINED));
+    }
+    ctx.call_fn_val(picker, Val::UNDEFINED, &[item, Val::from(i)])
+        .map_err(|e| ctx.format_val(e))
+}
+
+fn build_el(
+    ctx: &mut HostCtx<'_>,
+    build_fn: Val,
+    call_args: &[Val],
+    failed: &mut Option<String>,
+    what: &str,
+) -> El {
+    match ctx.call_fn_val(build_fn, Val::UNDEFINED, call_args) {
+        Err(e) => {
+            *failed = Some(ctx.format_val(e));
+            rune::el()
+        }
+        Ok(out) => match take_node_or_fragment(ctx, out, what) {
+            Ok(el) => el,
+            Err(message) => {
+                *failed = Some(message);
+                rune::el()
+            }
+        },
+    }
+}
+
+/// Fixed-width 64-bit nonlinear mixer (identical on native and `wasm32`).
+///
+/// Uses the bijective SplitMix64 finalizer at every step so ordered tuples of IEEE-754 floats
+/// (where small integers differ only in high bits) avalanche across all 64 bits.
+struct VersionHasher {
+    state: u64,
+}
+
+impl VersionHasher {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            state: 0x243F_6A88_85A3_08D3,
+        }
+    }
+
+    #[inline]
+    const fn mix64(mut x: u64) -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+
+    #[inline]
+    fn write_u64(&mut self, word: u64) {
+        let next = self
+            .state
+            .wrapping_add(0x9E37_79B9_7F4A_7C15)
+            ^ Self::mix64(word.wrapping_add(0x517C_C1B7_2722_0A95));
+        self.state = Self::mix64(next);
+    }
+
+    #[inline]
+    fn write_tag(&mut self, tag: u8) {
+        self.write_u64(u64::from(tag));
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        self.write_u64(bytes.len() as u64);
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.write_u64(u64::from_le_bytes(chunk));
+        }
+        if !rem.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..rem.len()].copy_from_slice(rem);
+            self.write_u64(u64::from_le_bytes(buf));
+        }
+    }
+
+    #[inline]
+    const fn finish(self) -> u64 {
+        Self::mix64(self.state)
+    }
+}
+
+struct VersionBudget<'a> {
+    item: usize,
+    total: &'a mut usize,
+}
+
+impl VersionBudget<'_> {
+    #[inline]
+    fn spend(&mut self, cost: usize) -> Result<(), String> {
+        if cost > self.item {
+            return Err(view_err(format_args!(
+                "a memo version exceeds max per-key budget ({MAX_VERSION_ITEMS})"
+            )));
+        }
+        if cost > *self.total {
+            return Err(view_err(format_args!(
+                "memo versions exceed max aggregate budget ({MAX_LIST_VERSION_ITEMS})"
+            )));
+        }
+        self.item -= cost;
+        *self.total -= cost;
+        Ok(())
+    }
+}
+
+/// Canonical IEEE-754 bit pattern so `-0.0` hashes identically to `+0.0` (matching JS `===`)
+/// and any `NaN` payload hashes consistently across frames.
+#[inline]
+fn canonical_f64_bits(n: f64) -> u64 {
+    if n == 0.0 {
+        0.0_f64.to_bits()
+    } else if n.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        n.to_bits()
+    }
+}
+
+/// Hashes a memo version value: null/undefined, boolean, number, string, or nested JS arrays
+/// thereof (up to [`MAX_VERSION_DEPTH`] nesting levels and [`MAX_VERSION_ITEMS`] total units).
+///
+/// Uses a fixed-width 64-bit SplitMix64 mixer with per-kind domain tags and length prefixes so
+/// `[1, 23] != [12, 3]`, `[0, 2] != [2, 0]`, `"12" != 12`, `[1, "a"] != "1:a"`, and
+/// `["ab", "c"] != ["a", "bc"]` on both native and `wasm32`.
+pub(crate) fn version_hash(ctx: &HostCtx<'_>, v: Val) -> Result<u64, String> {
+    let mut total = MAX_VERSION_ITEMS;
+    version_hash_budget(ctx, v, &mut total)
+}
+
+/// Like [`version_hash`], charging visited elements and long strings (`1 + len / 256` units)
+/// against a shared cross-item `total_budget` (while still enforcing [`MAX_VERSION_ITEMS`] per
+/// key and [`MAX_VERSION_DEPTH`] nesting) and rolling back temporary `HostCtx` value slots.
+pub(crate) fn version_hash_budget(
+    ctx: &HostCtx<'_>,
+    v: Val,
+    total_budget: &mut usize,
+) -> Result<u64, String> {
+    let mut h = VersionHasher::new();
+    let mut budgets = VersionBudget {
+        item: MAX_VERSION_ITEMS,
+        total: total_budget,
+    };
+    let mark = ctx.slot_mark();
+    let res = (|| {
+        if !ctx.is_array(v) {
+            budgets.spend(1)?;
+        }
+        hash_version(ctx, v, 0, &mut budgets, &mut h)
+    })();
+    ctx.truncate_slots(mark);
+    res?;
+    Ok(h.finish())
+}
+
+fn hash_version(
+    ctx: &HostCtx<'_>,
+    v: Val,
+    depth: usize,
+    budgets: &mut VersionBudget<'_>,
+    h: &mut VersionHasher,
+) -> Result<(), String> {
+    if ctx.is_array(v) {
+        if depth >= MAX_VERSION_DEPTH {
+            return Err(view_err(format_args!(
+                "a memo version array exceeds max nesting depth ({MAX_VERSION_DEPTH})"
+            )));
+        }
+        let len = ctx.array_len(v).unwrap_or(0);
+        if len == 0 {
+            if depth == 0 {
+                budgets.spend(1)?;
+            }
+        } else {
+            budgets.spend(len)?;
+        }
+        h.write_tag(4);
+        h.write_u64(len as u64);
+        for i in 0..len {
+            let item = ctx.try_array_get(v, i).map_err(|e| ctx.format_val(e))?;
+            hash_version(ctx, item, depth + 1, budgets, h)?;
+        }
+        h.write_tag(0xFE);
+        return Ok(());
+    }
+    props::with_value(ctx, v, |val| match val {
+        Value::Nil => {
+            h.write_tag(0);
+            Ok(())
+        }
+        Value::Bool(b) => {
+            h.write_tag(1);
+            h.write_u64(u64::from(b));
+            Ok(())
+        }
+        Value::Num(n) => {
+            h.write_tag(2);
+            h.write_u64(canonical_f64_bits(n));
+            Ok(())
+        }
+        Value::Str(s) => {
+            // Base unit (1) was already reserved by the caller or parent array; charge extra
+            // chunks for long strings (`1 + len / 256` total).
+            let extra = s.len() / VERSION_STR_CHUNK_BYTES;
+            if extra > 0 {
+                budgets.spend(extra)?;
+            }
+            h.write_tag(3);
+            h.write_bytes(s.as_bytes());
+            Ok(())
+        }
+        other => Err(view_err(format_args!(
+            "a memo version must be null, undefined, a boolean, a number, a string, or an array of them, got {}",
+            props::name(other)
+        ))),
+    })
+}
+
+pub(crate) fn mix(version: u64, salt: u64) -> u64 {
+    let mut h = rustc_hash::FxHasher::default();
+    (version, salt).hash(&mut h);
+    h.finish()
+}
+
+pub(crate) fn mix_version(version: u64, salt: u64, generation: u64) -> u64 {
+    let mut h = rustc_hash::FxHasher::default();
+    (version, salt, generation).hash(&mut h);
+    h.finish()
+}
+
+pub(crate) fn mix_salt(salt: u64, dark: bool, reduced_motion: bool, event_tag: Option<u64>) -> u64 {
+    let mut h = rustc_hash::FxHasher::default();
+    (salt, dark, reduced_motion, event_tag).hash(&mut h);
+    h.finish()
+}
+
+/// Builds `<prefix><name>` (plus `@<tag>` when `event_tag` is active) in a single allocation
+/// without `format!` overhead, so rendering the same surface or memo key under two different tags
+/// in the same frame never collides in `rune::memo`.
+pub(crate) fn prefixed_id(prefix: &str, name: &str, event_tag: Option<u64>) -> String {
+    let extra = if event_tag.is_some() { 21 } else { 0 };
+    let mut out = String::with_capacity(prefix.len() + name.len() + extra);
+    out.push_str(prefix);
+    out.push_str(name);
+    append_event_tag(&mut out, event_tag);
+    out
+}
+
+/// Builds `<prefix><key>` (plus optional `@<tag>`) directly from a borrowed JS string or number
+/// in a single allocation, without intermediate `String` copies.
+fn prefixed_val_id(
+    ctx: &HostCtx<'_>,
+    key_val: Val,
+    prefix: &str,
+    event_tag: Option<u64>,
+) -> Result<String, &'static str> {
+    props::with_value(ctx, key_val, |val| match val {
+        Value::Str(s) => Ok(prefixed_id(prefix, s, event_tag)),
+        Value::Num(n) => {
+            let extra = if event_tag.is_some() { 21 } else { 0 };
+            let mut out = String::with_capacity(prefix.len() + 24 + extra);
+            out.push_str(prefix);
+            props::push_num(&mut out, n);
+            append_event_tag(&mut out, event_tag);
+            Ok(out)
+        }
+        other => Err(props::name(other)),
+    })
+}
+
+/// Writes `<prefix><key>` (plus optional `@<tag>`) into a reusable scratch buffer from a borrowed
+/// JS string or number.
+fn write_prefixed_val_id(
+    out: &mut String,
+    ctx: &HostCtx<'_>,
+    key_val: Val,
+    prefix: &str,
+    event_tag: Option<u64>,
+) -> Result<(), &'static str> {
+    props::with_value(ctx, key_val, |val| match val {
+        Value::Str(s) => {
+            out.clear();
+            out.push_str(prefix);
+            out.push_str(s);
+            append_event_tag(out, event_tag);
+            Ok(())
+        }
+        Value::Num(n) => {
+            out.clear();
+            out.push_str(prefix);
+            props::push_num(out, n);
+            append_event_tag(out, event_tag);
+            Ok(())
+        }
+        other => Err(props::name(other)),
+    })
+}
+
+#[inline]
+fn append_event_tag(out: &mut String, event_tag: Option<u64>) {
+    use std::fmt::Write as _;
+    if let Some(tag) = event_tag {
+        out.push('@');
+        write!(out, "{tag}").ok();
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "compiler")]
+#[path = "view_tests.rs"]
+mod tests;

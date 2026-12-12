@@ -1,6 +1,5 @@
 use super::*;
 
-pub(super) const NO_CLIP: [f32; 4] = [-1e6, -1e6, 1e6, 1e6];
 pub(super) const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
 static GPU_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -213,16 +212,7 @@ fn a_replaced_callback_is_dropped_outside_the_surfaces_lock() {
 }
 
 pub(super) fn draw(surface: &NativeSurface, rect: [f32; 4]) -> SurfaceDraw {
-    SurfaceDraw {
-        surface: surface.clone(),
-        fit: SurfaceFit::Fit,
-        before_instance: 0,
-        rect,
-        radii: [0.0; 4],
-        clip: NO_CLIP,
-        fade: [0; 4],
-        opacity: 1.0,
-    }
+    SurfaceDraw::new(surface.clone(), rect)
 }
 pub(super) fn render(gpu: &Gpu, renderer: &mut SurfaceRenderer, draws: &[SurfaceDraw], size: (u32, u32)) -> Vec<u8> {
     let (completed, completion) = std::sync::mpsc::channel();
@@ -240,6 +230,7 @@ pub(super) fn render(gpu: &Gpu, renderer: &mut SurfaceRenderer, draws: &[Surface
     }
     let target = Offscreen::new(&gpu.device, size.0, size.1);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    renderer.encode_waits(&mut encoder);
     {
         let mut pass = clear_pass(&mut encoder, &target.view, wgpu::Color::TRANSPARENT, renderer.timestamp_writes());
         for i in 0..renderer.len() {
@@ -585,7 +576,7 @@ fn video_gpu_colour_sharpness_geometry_and_lifetime_on(gpu: Gpu) {
         for format in [Format::Nv12Video, Format::Nv12Full] {
             for matrix in [Matrix::Bt601, Matrix::Bt709] {
                 for transfer in [Transfer::Srgb, Transfer::Bt709] {
-                    let color = ColorInfo { matrix, transfer };
+                    let color = ColorInfo { matrix, transfer, gamut: ColorGamut::Srgb };
                     for codes in [
                         [16, 128, 128],
                         [235, 128, 128],
@@ -611,7 +602,7 @@ fn video_gpu_colour_sharpness_geometry_and_lifetime_on(gpu: Gpu) {
                         );
                         let pixels = render(&gpu, &mut renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8));
                         let reference = nv12_reference(codes[0], codes[1], codes[2], format, color).map(srgb);
-                        for pixel in pixels.chunks_exact(4) {
+                        for pixel in pixels.as_chunks::<4>().0 {
                             for c in 0..3 {
                                 assert!(
                                     pixel[c].abs_diff(reference[c]) <= 1,
@@ -797,7 +788,7 @@ fn mirrored_video_is_exact_cropped_centred_and_toggles_without_a_new_frame_on(gp
         let (w, h) = (8u32, 4u32);
         let luma: Vec<u8> = (0..w * h).map(|i| (16 + i * 6) as u8).collect();
         let chroma: Vec<u8> = (0..w * h / 4).flat_map(|i| [(40 + i * 20) as u8, (200 - i * 18) as u8]).collect();
-        let color = ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Srgb };
+        let color = ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Srgb, gamut: ColorGamut::Srgb };
         publish_next(ByteFrame {
             width: w,
             height: h,

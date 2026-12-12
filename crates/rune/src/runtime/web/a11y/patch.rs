@@ -1,14 +1,15 @@
 //! Keyed incremental diffing for the web accessibility mirror.
 //!
 //! Caches previously sent items (in parent-relative coordinates, keyed by `"{tag}:{path}"`) and
-//! per-parent child key orders so scroll settle and single-element edits emit compact patches
-//! (`{ "p": 1, "d": [...], "u": [...], "o": {...} }`) instead of rebuilding and re-serializing
-//! the entire scene.
+//! per-parent child key orders in place so scroll settle and single-element edits are O(changed)
+//! without double-cloning every `A11yItem` or rebuilding both `HashMap`s on every flush.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+
+use std::borrow::Cow;
 
 use serde_json::{Value, json};
 
-use super::{A11yFont, A11yItem, A11yRun, MirrorAria, round1};
+use super::{A11yItem, round1};
 use crate::runtime::HashMap;
 
 #[inline]
@@ -17,233 +18,161 @@ pub(super) fn clean_zero(v: f32) -> f32 {
 }
 
 /// HTML tag `bridge.js` creates for `item`.
-pub(crate) fn item_tag(item: &A11yItem) -> String {
+pub(crate) fn item_tag(item: &A11yItem) -> Cow<'static, str> {
     match item.kind {
-        "group" => item.tag.unwrap_or("div").to_owned(),
-        "heading" => format!("h{}", item.level.unwrap_or(2)),
-        "button" => "button".to_owned(),
-        "link" => "a".to_owned(),
-        "image" | "progressbar" | "scroll_x" | "textbox" => "div".to_owned(),
-        _ => "p".to_owned(),
+        "group" | "textbox" => Cow::Borrowed(item.tag.unwrap_or("div")),
+        "heading" => match item.level.unwrap_or(2) {
+            1 => Cow::Borrowed("h1"),
+            2 => Cow::Borrowed("h2"),
+            3 => Cow::Borrowed("h3"),
+            4 => Cow::Borrowed("h4"),
+            5 => Cow::Borrowed("h5"),
+            6 => Cow::Borrowed("h6"),
+            n => Cow::Owned(format!("h{n}")),
+        },
+        "button" => Cow::Borrowed("button"),
+        "link" => Cow::Borrowed("a"),
+        "image" | "progressbar" | "scroll_x" => Cow::Borrowed("div"),
+        _ => Cow::Borrowed("p"),
     }
+}
+
+/// Appends the stable DOM-node map key matching `bridge.js` (`"${tag}:${item.p}"`, suffixed with
+/// `\x1f${item.ca}` for custom accessibility action buttons) into `out` and returns its byte span.
+fn push_item_key(out: &mut String, item: &A11yItem) -> (usize, usize) {
+    let start = out.len();
+    let tag = item_tag(item);
+    out.push_str(&tag);
+    out.push(':');
+    out.push_str(&item.path);
+    if let Some(ca) = item.custom_action.as_deref() {
+        out.push('\x1f');
+        out.push_str(ca);
+    }
+    (start, out.len())
 }
 
 /// Stable DOM-node map key matching `bridge.js` (`"${tag}:${item.p}"`, suffixed with
 /// `\x1f${item.ca}` for custom accessibility action buttons).
+#[cfg(test)]
 pub(crate) fn item_key(item: &A11yItem) -> String {
-    match item.custom_action.as_deref() {
-        Some(ca) => format!("{}:{}\x1f{ca}", item_tag(item), item.path),
-        None => format!("{}:{}", item_tag(item), item.path),
-    }
+    let mut out = String::new();
+    let _ = push_item_key(&mut out, item);
+    out
 }
 
+/// An [`A11yItem`] as it was last sent, in the coordinates a patch carries: `rect` and `scroll`
+/// are parent-relative (and rounded to 0.1 px), and `parent` is cleared because a patch upserts
+/// into a parent's child order instead of restating it.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct SentItem {
-    pub kind: &'static str,
-    pub path: String,
-    /// `[rel_x, rel_y, w, h]` relative to its parent container's origin, rounded to 0.1 px.
-    pub rect: [f32; 4],
-    pub font_size: f32,
-    pub level: Option<u32>,
-    pub expanded: Option<bool>,
-    pub text: String,
-    pub runs: Vec<A11yRun>,
-    pub tag: Option<&'static str>,
-    pub role: Option<&'static str>,
-    pub id: Option<String>,
-    pub href: Option<String>,
-    pub font: Option<A11yFont>,
-    pub selectable: bool,
-    pub description: String,
-    pub value: String,
-    pub pressed: Option<&'static str>,
-    pub selected: Option<bool>,
-    pub checked: Option<&'static str>,
-    pub set: Option<(usize, usize)>,
-    pub live: Option<&'static str>,
-    pub range: Option<[f64; 3]>,
-    pub value_text: String,
-    pub disabled: bool,
-    pub busy: bool,
-    /// App-mode scroll viewport translation `[tx, ty]` in CSS pixels.
-    pub scroll: Option<[f32; 2]>,
-    pub aria: MirrorAria,
-    pub dir: Option<&'static str>,
-    pub custom_action: Option<String>,
-}
+pub(crate) struct SentItem(A11yItem);
 
 impl SentItem {
-    pub(crate) fn from_item(item: &A11yItem, parent_origin: [f32; 2]) -> Self {
-        Self {
-            kind: item.kind,
-            path: item.path.clone(),
-            rect: [
-                clean_zero(round1(item.rect[0] - parent_origin[0])),
-                clean_zero(round1(item.rect[1] - parent_origin[1])),
-                clean_zero(item.rect[2]),
-                clean_zero(item.rect[3]),
-            ],
-            font_size: item.font_size,
-            level: item.level,
-            expanded: item.expanded,
-            text: item.text.clone(),
-            runs: item.runs.clone(),
-            tag: item.tag,
-            role: item.role,
-            id: item.id.clone(),
-            href: item.href.clone(),
-            font: item.font.clone(),
-            selectable: item.selectable,
-            description: item.description.clone(),
-            value: item.value.clone(),
-            pressed: item.pressed,
-            selected: item.selected,
-            checked: item.checked,
-            set: item.set,
-            live: item.live,
-            range: item.range,
-            value_text: item.value_text.clone(),
-            disabled: item.disabled,
-            busy: item.busy,
-            scroll: item.scroll.map(|[x, y]| [clean_zero(x), clean_zero(y)]),
-            aria: item.aria.clone(),
-            dir: item.dir,
-            custom_action: item.custom_action.clone(),
-        }
+    #[inline]
+    pub(crate) fn from_owned(mut item: A11yItem, parent_origin: [f32; 2]) -> Self {
+        item.rect = [
+            clean_zero(round1(item.rect[0] - parent_origin[0])),
+            clean_zero(round1(item.rect[1] - parent_origin[1])),
+            clean_zero(item.rect[2]),
+            clean_zero(item.rect[3]),
+        ];
+        item.scroll = item.scroll.map(|[x, y]| [clean_zero(x), clean_zero(y)]);
+        item.parent = None;
+        Self(item)
     }
 
     pub(crate) fn to_patch_json(&self) -> Value {
-        Value::Object(item_json_fields(
-            self.kind,
-            &self.path,
-            self.rect,
-            self.font_size,
-            self.level,
-            self.expanded,
-            &self.text,
-            &self.runs,
-            self.tag,
-            self.role,
-            None,
-            self.id.as_deref(),
-            self.href.as_deref(),
-            self.font.as_ref(),
-            self.selectable,
-            &self.description,
-            &self.value,
-            self.pressed,
-            self.selected,
-            self.checked,
-            self.set,
-            self.live,
-            self.range,
-            &self.value_text,
-            self.disabled,
-            self.busy,
-            self.scroll,
-            &self.aria,
-            self.dir,
-            self.custom_action.as_deref(),
-        ))
+        Value::Object(item_json_fields(&self.0, None))
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn item_json_fields(
-    kind: &'static str,
-    path: &str,
-    rect: [f32; 4],
-    font_size: f32,
-    level: Option<u32>,
-    expanded: Option<bool>,
-    text: &str,
-    runs: &[A11yRun],
-    tag: Option<&'static str>,
-    role: Option<&'static str>,
-    parent: Option<usize>,
-    id: Option<&str>,
-    href: Option<&str>,
-    font: Option<&A11yFont>,
-    selectable: bool,
-    description: &str,
-    value: &str,
-    pressed: Option<&'static str>,
-    selected: Option<bool>,
-    checked: Option<&'static str>,
-    set: Option<(usize, usize)>,
-    live: Option<&'static str>,
-    range: Option<[f64; 3]>,
-    value_text: &str,
-    disabled: bool,
-    busy: bool,
-    scroll: Option<[f32; 2]>,
-    aria: &MirrorAria,
-    dir: Option<&'static str>,
-    custom_action: Option<&str>,
-) -> serde_json::Map<String, Value> {
+/// The JSON fields `bridge.js` reads for one item; `parent` overrides the item's own `parent` for
+/// the full-tree dump (a patch upsert clears it, since it stands in its parent's child order).
+pub(super) fn item_json_fields(it: &A11yItem, parent: Option<usize>) -> serde_json::Map<String, Value> {
     let mut obj = serde_json::Map::new();
-    obj.insert("k".into(), json!(kind));
-    obj.insert("p".into(), json!(path));
-    obj.insert("r".into(), json!(rect));
-    if font_size != 0.0 { obj.insert("s".into(), json!(font_size)); }
-    if let Some(l) = level { obj.insert("l".into(), json!(l)); }
-    if let Some(x) = expanded { obj.insert("x".into(), json!(x)); }
-    if !text.is_empty() { obj.insert("t".into(), json!(text)); }
-    if !description.is_empty() { obj.insert("d".into(), json!(description)); }
-    if !value.is_empty() { obj.insert("v".into(), json!(value)); }
-    if let Some(pr) = pressed { obj.insert("pr".into(), json!(pr)); }
-    if let Some(s) = selected { obj.insert("se".into(), json!(s)); }
-    if let Some(c) = checked { obj.insert("c".into(), json!(c)); }
-    if let Some((pos, size)) = set { obj.insert("n".into(), json!([pos, size])); }
-    if let Some(lv) = live { obj.insert("lv".into(), json!(lv)); }
-    if let Some([min, max, val]) = range { obj.insert("rg".into(), json!([min, max, val])); }
-    if !value_text.is_empty() { obj.insert("vt".into(), json!(value_text)); }
-    if disabled { obj.insert("dis".into(), json!(true)); }
-    if busy { obj.insert("b".into(), json!(true)); }
-    if let Some(g) = tag { obj.insert("g".into(), json!(g)); }
-    if let Some(o) = role { obj.insert("o".into(), json!(o)); }
-    if let Some(a) = parent { obj.insert("a".into(), json!(a)); }
-    if let Some(id) = id { obj.insert("i".into(), json!(id)); }
-    if let Some(h) = href { obj.insert("h".into(), json!(h)); }
-    if let Some(f) = font {
-        obj.insert("f".into(), json!([f.family, f.weight, f.line_height, f.tracking, f.italic, f.align]));
+    let aria = &it.aria;
+    obj.insert("k".into(), json!(it.kind));
+    obj.insert("p".into(), json!(it.path));
+    obj.insert("r".into(), json!(it.rect));
+    if it.font_size != 0.0 { obj.insert("s".into(), json!(it.font_size)); }
+    if let Some(l) = it.level { obj.insert("l".into(), json!(l)); }
+    if let Some(x) = it.expanded { obj.insert("x".into(), json!(x)); }
+    if !it.text.is_empty() { obj.insert("t".into(), json!(it.text)); }
+    if !it.description.is_empty() { obj.insert("d".into(), json!(it.description)); }
+    if !it.value.is_empty() { obj.insert("v".into(), json!(it.value)); }
+    if let Some(pr) = it.pressed { obj.insert("pr".into(), json!(pr)); }
+    if let Some(s) = it.selected { obj.insert("se".into(), json!(s)); }
+    if let Some(c) = it.checked { obj.insert("c".into(), json!(c)); }
+    if let Some((pos, size)) = it.set {
+        obj.insert("n".into(), match size {
+            Some(n) => json!([pos, n]),
+            None => json!([pos, -1]),
+        });
     }
-    if selectable { obj.insert("e".into(), json!(true)); }
-    if let Some([sx, sy]) = scroll {
+    if let Some(lv) = it.live { obj.insert("lv".into(), json!(lv)); }
+    if let Some([min, max, val]) = it.range { obj.insert("rg".into(), json!([min, max, val])); }
+    if !it.value_text.is_empty() { obj.insert("vt".into(), json!(it.value_text)); }
+    if it.disabled { obj.insert("dis".into(), json!(true)); }
+    if it.busy { obj.insert("b".into(), json!(true)); }
+    if let Some(g) = it.tag { obj.insert("g".into(), json!(g)); }
+    if let Some(o) = it.role { obj.insert("o".into(), json!(o)); }
+    if let Some(a) = parent { obj.insert("a".into(), json!(a)); }
+    if let Some(id) = it.id.as_deref() { obj.insert("i".into(), json!(id)); }
+    if let Some(h) = it.href.as_deref() { obj.insert("h".into(), json!(h)); }
+    if let Some(f) = it.font.as_ref() {
+        let arr = match f.text_transform {
+            Some(tt) => json!([f.family, f.weight, f.line_height, f.tracking, f.italic, f.align, tt]),
+            None => json!([f.family, f.weight, f.line_height, f.tracking, f.italic, f.align]),
+        };
+        obj.insert("f".into(), arr);
+    }
+    if it.selectable { obj.insert("e".into(), json!(true)); }
+    if let Some([sx, sy]) = it.scroll {
         obj.insert("sc".into(), json!([clean_zero(sx), clean_zero(sy)]));
     }
-    if aria.multiselectable { obj.insert("ms".into(), json!(true)); }
-    if aria.required { obj.insert("rq".into(), json!(true)); }
-    if aria.multiline { obj.insert("ml".into(), json!(true)); }
-    if aria.read_only { obj.insert("ro".into(), json!(true)); }
-    if aria.invalid { obj.insert("inv".into(), json!(true)); }
+    if aria.multiselectable() { obj.insert("ms".into(), json!(true)); }
+    if aria.required() { obj.insert("rq".into(), json!(true)); }
+    if aria.multiline() { obj.insert("ml".into(), json!(true)); }
+    if aria.read_only() { obj.insert("ro".into(), json!(true)); }
+    if aria.invalid() { obj.insert("inv".into(), json!(true)); }
+    if let Some(so) = aria.sorted_aria() { obj.insert("so".into(), json!(so)); }
     if let Some(rd) = aria.role_description.as_deref() { obj.insert("rd".into(), json!(rd)); }
     if let Some(ph) = aria.placeholder.as_deref() { obj.insert("ph".into(), json!(ph)); }
-    if let Some(hp) = aria.has_popup { obj.insert("hp".into(), json!(hp)); }
-    if let Some(or) = aria.orientation { obj.insert("or".into(), json!(or)); }
-    if let Some(ac) = aria.auto_complete { obj.insert("ac".into(), json!(ac)); }
-    if let Some(cu) = aria.current { obj.insert("cu".into(), json!(cu)); }
+    if let Some(ks) = aria.shortcut.as_deref() { obj.insert("ks".into(), json!(ks)); }
+    if let Some(hp) = aria.has_popup { obj.insert("hp".into(), json!(hp.as_aria())); }
+    if let Some(or) = aria.orientation { obj.insert("or".into(), json!(or.as_aria())); }
+    if let Some(ac) = aria.auto_complete { obj.insert("ac".into(), json!(ac.as_aria())); }
+    if let Some(cu) = aria.current { obj.insert("cu".into(), json!(cu.as_aria())); }
     if let Some(ct) = aria.controls.as_deref() { obj.insert("ct".into(), json!(ct)); }
     if let Some(ow) = aria.owns.as_deref() { obj.insert("ow".into(), json!(ow)); }
     if let Some(rc) = aria.row_count { obj.insert("rc".into(), json!(rc)); }
     if let Some(cc) = aria.column_count { obj.insert("cc".into(), json!(cc)); }
     if let Some(ri) = aria.row_index { obj.insert("ri".into(), json!(ri)); }
     if let Some(ci) = aria.column_index { obj.insert("ci".into(), json!(ci)); }
+    if let Some(rs) = aria.row_span { obj.insert("rs".into(), json!(rs.get())); }
+    if let Some(cs) = aria.column_span { obj.insert("cs".into(), json!(cs.get())); }
     if let Some(st) = aria.list_start { obj.insert("st".into(), json!(st)); }
-    if let Some(dir) = dir {
+    if let Some(dir) = it.dir {
         obj.insert("dir".into(), json!(dir));
     }
-    if let Some(ca) = custom_action {
+    if let Some(ca) = it.custom_action.as_deref() {
         obj.insert("ca".into(), json!(ca));
     }
-    if !runs.is_empty() {
-        let out: Vec<Value> = runs.iter().map(|r| {
+    if let Some(ti) = it.test_id.as_deref() {
+        obj.insert("ti".into(), json!(ti));
+    }
+    if it.secure {
+        obj.insert("sec".into(), json!(true));
+    }
+    if !it.runs.is_empty() {
+        let out: Vec<Value> = it.runs.iter().map(|r| {
             let mut ro = serde_json::Map::new();
             ro.insert("t".into(), json!(r.text));
             if let Some(h) = &r.href { ro.insert("h".into(), json!(h)); }
             if let Some(p) = &r.path { ro.insert("p".into(), json!(p)); }
             if let Some(i) = r.link { ro.insert("i".into(), json!(i)); }
             if let Some(d) = &r.description { ro.insert("d".into(), json!(d)); }
+            if let Some(rect) = r.rect { ro.insert("r".into(), json!(rect)); }
             Value::Object(ro)
         }).collect();
         obj.insert("u".into(), Value::Array(out));
@@ -251,87 +180,246 @@ pub(super) fn item_json_fields(
     obj
 }
 
+struct SentEntry {
+    item: SentItem,
+    seen_epoch: u64,
+    dirty_epoch: u64,
+}
+
+struct OrderEntry {
+    children: Vec<String>,
+    seen_epoch: u64,
+}
+
+/// Reusable scratch buffers kept across flushes so steady diffs avoid per-item `String` and
+/// per-flush `HashMap` allocations.
+#[derive(Default)]
+struct DiffScratch {
+    key_arena: String,
+    key_spans: Vec<(usize, usize)>,
+    origins: Vec<[f32; 2]>,
+    parent_spans: Vec<(usize, usize)>,
+    /// True only for the final occurrence of each key in `items` (handles duplicate keys cleanly).
+    is_final: Vec<bool>,
+    /// Ordered list of distinct parent spans observed in this pass (`(start, len)` in `key_arena`).
+    order_parents: Vec<(usize, usize)>,
+    /// Per-parent child item indices (`key_spans` indices), reusing inner `Vec` capacities.
+    order_lists: Vec<Vec<usize>>,
+    /// First-seen item indices whose keys may need an upsert check.
+    upsert_order: Vec<usize>,
+}
+
 /// Previously sent web accessibility mirror state, used to emit compact incremental patches.
 #[derive(Default)]
 pub(crate) struct PatchState {
-    sent: HashMap<String, SentItem>,
+    epoch: u64,
+    sent: HashMap<String, SentEntry>,
     /// Child key lists per parent key (`""` for the mirror root, `"{tag}:{path}"` for containers).
-    orders: HashMap<String, Vec<String>>,
+    orders: HashMap<String, OrderEntry>,
     root_dir: Option<&'static str>,
     root_lang: Option<String>,
+    scratch: DiffScratch,
 }
 
 impl PatchState {
-    /// Diffs `items` against the previously sent state and updates the cache.
-    /// Returns `None` when nothing changed, or a patch object `{ "p": 1, "d"?, "u"?, "o"? }`.
+    /// Diffs `items` against the previously sent state through the exact production `diff_owned`
+    /// path and updates the cache. Returns `None` when nothing changed.
     #[cfg(test)]
     pub(crate) fn diff(&mut self, items: &[A11yItem]) -> Option<Value> {
-        self.diff_inner(items, None, None)
+        self.diff_owned(items.to_vec(), None, None)
     }
 
-    /// Diffs `items` together with the mirror root's `dir` (`"ltr"` or `"rtl"`) and optional
-    /// BCP 47 `lang` tag (`""` emitted when a previously set `lang` is cleared).
-    pub(crate) fn diff_with_root(
+    /// Diffs owned `items` together with the mirror root's `dir` and optional BCP 47 `lang`,
+    /// moving changed items directly into the cache without cloning unchanged or changed entries.
+    pub(crate) fn diff_owned_with_root(
         &mut self,
-        items: &[A11yItem],
+        items: Vec<A11yItem>,
         root_dir: &'static str,
         root_lang: Option<&str>,
     ) -> Option<Value> {
-        self.diff_inner(items, Some(root_dir), Some(root_lang))
+        self.diff_owned(items, Some(root_dir), Some(root_lang))
     }
 
-    fn diff_inner(
+    fn prepare_scratch(&mut self, items: &[A11yItem]) -> u64 {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epoch = 1;
+            for entry in self.sent.values_mut() {
+                entry.seen_epoch = 0;
+                entry.dirty_epoch = 0;
+            }
+            for entry in self.orders.values_mut() {
+                entry.seen_epoch = 0;
+            }
+        }
+        let s = &mut self.scratch;
+        s.key_arena.clear();
+        s.key_spans.clear();
+        s.origins.clear();
+        s.parent_spans.clear();
+        s.is_final.clear();
+        s.order_parents.clear();
+        s.upsert_order.clear();
+        s.key_spans.reserve(items.len());
+        s.origins.reserve(items.len());
+        s.parent_spans.reserve(items.len());
+        s.is_final.resize(items.len(), true);
+        for item in items {
+            let span = push_item_key(&mut s.key_arena, item);
+            s.key_spans.push(span);
+        }
+        for item in items {
+            let (origin, pspan) = match item.parent {
+                Some(p) => ([items[p].rect[0], items[p].rect[1]], s.key_spans[p]),
+                None => ([0.0, 0.0], (0, 0)),
+            };
+            s.origins.push(origin);
+            s.parent_spans.push(pspan);
+        }
+        self.epoch
+    }
+
+    fn diff_owned(
         &mut self,
-        items: &[A11yItem],
+        items: Vec<A11yItem>,
         next_root_dir: Option<&'static str>,
         next_root_lang: Option<Option<&str>>,
     ) -> Option<Value> {
-        let keys: Vec<String> = items.iter().map(item_key).collect();
-        let mut new_sent: HashMap<String, SentItem> = HashMap::default();
-        new_sent.reserve(items.len());
-        let mut new_orders: HashMap<String, Vec<String>> = HashMap::default();
-        let mut key_parent: HashMap<String, String> = HashMap::default();
-        let mut upsert_order: Vec<String> = Vec::with_capacity(items.len());
+        let epoch = self.prepare_scratch(&items);
+        {
+            let DiffScratch {
+                key_arena,
+                key_spans,
+                origins,
+                parent_spans,
+                is_final,
+                order_parents,
+                order_lists,
+                upsert_order,
+            } = &mut self.scratch;
+            let key_arena: &str = key_arena.as_str();
+            let mut parent_slot: HashMap<&str, usize> = HashMap::default();
+            // Maps each seen key to `(last_item_idx, last_parent_slot)` so repeated keys are
+            // deduplicated once before comparing against `self.sent`.
+            let mut key_seen: HashMap<&str, (usize, usize)> = HashMap::default();
 
-        for (idx, item) in items.iter().enumerate() {
-            let key = &keys[idx];
-            let parent_key = item.parent.map_or("", |p| keys[p].as_str());
-            let parent_origin = item.parent.map_or([0.0, 0.0], |p| [items[p].rect[0], items[p].rect[1]]);
-            let sent_item = SentItem::from_item(item, parent_origin);
-            if let Some(old_parent) = key_parent.insert(key.clone(), parent_key.to_owned()) {
-                if let Some(siblings) = new_orders.get_mut(&old_parent) {
-                    siblings.retain(|k| k != key);
+            for idx in 0..items.len() {
+                let (ks, ke) = key_spans[idx];
+                let key = &key_arena[ks..ke];
+                let (ps, pe) = parent_spans[idx];
+                let parent_key = &key_arena[ps..pe];
+                let slot = match parent_slot.get(parent_key).copied() {
+                    Some(slot) => slot,
+                    None => {
+                        let slot = order_parents.len();
+                        order_parents.push((ps, pe));
+                        if slot == order_lists.len() {
+                            order_lists.push(Vec::new());
+                        } else {
+                            order_lists[slot].clear();
+                        }
+                        parent_slot.insert(parent_key, slot);
+                        slot
+                    }
+                };
+                if let Some((prev_idx, old_slot)) = key_seen.insert(key, (idx, slot)) {
+                    is_final[prev_idx] = false;
+                    order_lists[old_slot].retain(|&other| {
+                        let (os, oe) = key_spans[other];
+                        &key_arena[os..oe] != key
+                    });
+                } else {
+                    upsert_order.push(idx);
                 }
-            } else {
-                upsert_order.push(key.clone());
+                order_lists[slot].push(idx);
             }
-            new_sent.insert(key.clone(), sent_item);
-            new_orders.entry(parent_key.to_owned()).or_default().push(key.clone());
+
+            for (idx, item) in items.into_iter().enumerate() {
+                if !is_final[idx] {
+                    continue;
+                }
+                let (ks, ke) = key_spans[idx];
+                let key = &key_arena[ks..ke];
+                let normalized = SentItem::from_owned(item, origins[idx]);
+                if let Some(entry) = self.sent.get_mut(key) {
+                    entry.seen_epoch = epoch;
+                    if entry.item != normalized {
+                        entry.item = normalized;
+                        entry.dirty_epoch = epoch;
+                    }
+                } else {
+                    self.sent.insert(
+                        key.to_owned(),
+                        SentEntry { item: normalized, seen_epoch: epoch, dirty_epoch: epoch },
+                    );
+                }
+            }
         }
 
-        let mut removed: Vec<String> = self.sent.keys()
-            .filter(|k| !new_sent.contains_key(*k))
-            .cloned()
-            .collect();
+        self.finish_diff(epoch, next_root_dir, next_root_lang)
+    }
+
+    fn finish_diff(
+        &mut self,
+        epoch: u64,
+        next_root_dir: Option<&'static str>,
+        next_root_lang: Option<Option<&str>>,
+    ) -> Option<Value> {
+        let mut removed: Vec<String> = Vec::new();
+        self.sent.retain(|k, entry| {
+            if entry.seen_epoch == epoch {
+                true
+            } else {
+                removed.push(k.clone());
+                false
+            }
+        });
         removed.sort_unstable();
 
+        let s = &self.scratch;
         let mut upserts: Vec<Value> = Vec::new();
-        for key in &upsert_order {
-            let next = &new_sent[key];
-            if self.sent.get(key) != Some(next) {
-                upserts.push(next.to_patch_json());
+        for &idx in &s.upsert_order {
+            let (ks, ke) = s.key_spans[idx];
+            let key = &s.key_arena[ks..ke];
+            if let Some(entry) = self.sent.get(key)
+                && entry.dirty_epoch == epoch
+            {
+                upserts.push(entry.item.to_patch_json());
             }
         }
 
         let mut changed_orders = serde_json::Map::new();
-        for (parent_key, next_children) in &new_orders {
-            if self.orders.get(parent_key) != Some(next_children) {
-                changed_orders.insert(parent_key.clone(), json!(next_children));
+        for (slot, &(ps, pe)) in s.order_parents.iter().enumerate() {
+            let parent_key = &s.key_arena[ps..pe];
+            let next_indices = &s.order_lists[slot];
+            let same = self.orders.get_mut(parent_key).is_some_and(|existing| {
+                existing.seen_epoch = epoch;
+                existing.children.len() == next_indices.len()
+                    && existing.children.iter().zip(next_indices.iter()).all(|(old_k, &ci)| {
+                        let (cs, ce) = s.key_spans[ci];
+                        old_k.as_str() == &s.key_arena[cs..ce]
+                    })
+            });
+            if !same {
+                let entry = if let Some(existing) = self.orders.get_mut(parent_key) {
+                    existing.children.clear();
+                    existing.seen_epoch = epoch;
+                    existing
+                } else {
+                    self.orders.entry(parent_key.to_owned()).or_insert_with(|| OrderEntry {
+                        children: Vec::with_capacity(next_indices.len()),
+                        seen_epoch: epoch,
+                    })
+                };
+                entry.children.reserve(next_indices.len());
+                for &ci in next_indices {
+                    let (cs, ce) = s.key_spans[ci];
+                    entry.children.push(s.key_arena[cs..ce].to_owned());
+                }
+                changed_orders.insert(parent_key.to_owned(), json!(entry.children));
             }
         }
-
-        self.sent = new_sent;
-        self.orders = new_orders;
+        self.orders.retain(|_, entry| entry.seen_epoch == epoch);
 
         let dir_changed = next_root_dir.is_some_and(|dir| self.root_dir != Some(dir));
         if let Some(dir) = next_root_dir {

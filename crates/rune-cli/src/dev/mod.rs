@@ -5,11 +5,12 @@ pub mod hot;
 pub mod mirror;
 pub mod proc;
 pub mod restart;
+pub mod state;
 
 use std::path::PathBuf;
 
 use crate::CliError;
-use crate::args::{DevArgs, DevMode};
+use crate::args::{DevArgs, DevMode, error_fmt};
 use crate::config::{ResolvedDevConfig, resolve_dev_config};
 use crate::dx::{self, DxStatus};
 
@@ -44,14 +45,14 @@ pub fn select_mode(
                     dx_path: path.clone(),
                     windows_opt_in_notice: is_windows,
                 }),
-                DxStatus::WrongVersion { path, version } => Err(CliError::new(format!(
+                DxStatus::WrongVersion { path, version } => Err(error_fmt(format_args!(
                     "expected dioxus-cli {} for `--mode hot`, found '{}' at {} (the Deno `dx` command is unrelated). Install with: {} (or set RUNE_DX / RUNE_DX_UNPINNED=1 for a custom/newer dx build)",
                     crate::REQUIRED_DX_VERSION,
                     version,
                     path.display(),
                     DxStatus::install_hint()
                 ))),
-                DxStatus::Missing => Err(CliError::new(format!(
+                DxStatus::Missing => Err(error_fmt(format_args!(
                     "dioxus-cli {} is required for `--mode hot`. Install with: {}",
                     crate::REQUIRED_DX_VERSION,
                     DxStatus::install_hint()
@@ -99,10 +100,33 @@ pub fn select_mode(
     }
 }
 
+/// Hot mode hands the app's arguments to `dx`, which can't carry every one (see
+/// [`hot::dx_unsplittable_arg`]). For one it can't, an explicit `--mode hot` stops with why, and
+/// auto mode runs watch-and-restart, which passes arguments to `cargo run` as given.
+fn fit_app_args(selected: SelectedMode, requested: DevMode, app_args: &[String]) -> Result<SelectedMode, CliError> {
+    let SelectedMode::Hot { .. } = selected else { return Ok(selected) };
+    let Some(arg) = hot::dx_unsplittable_arg(app_args) else { return Ok(selected) };
+    let mut why = format!(
+        "dx {} splits app arguments on whitespace, so {arg:?} can't reach the app as given",
+        crate::REQUIRED_DX_VERSION
+    );
+    if requested == DevMode::Hot {
+        why.push_str("; run `rune dev --mode restart` to pass it intact");
+        return Err(CliError::new(why));
+    }
+    why.push_str("; running in watch-and-restart mode");
+    Ok(SelectedMode::Restart { reason: Some(why) })
+}
+
+#[cold]
+#[inline(never)]
+fn cwd_err(err: std::io::Error) -> CliError {
+    CliError::new(format!("cannot read current directory: {err}"))
+}
+
 /// Resolves project config and runs `rune dev`.
 pub fn run(args: &DevArgs) -> Result<(), CliError> {
-    let cwd = std::env::current_dir()
-        .map_err(|err| CliError::new(format!("cannot read current directory: {err}")))?;
+    let cwd = std::env::current_dir().map_err(cwd_err)?;
     let cfg: ResolvedDevConfig = resolve_dev_config(args, &cwd)?;
     let dx_status = if cfg.mode == DevMode::Restart {
         DxStatus::Missing
@@ -110,7 +134,8 @@ pub fn run(args: &DevArgs) -> Result<(), CliError> {
         dx::detect()
     };
 
-    match select_mode(cfg.mode, cfg!(windows), cfg.meta.has_hot_feature, &dx_status)? {
+    let selected = select_mode(cfg.mode, cfg!(windows), cfg.meta.has_hot_feature, &dx_status)?;
+    match fit_app_args(selected, cfg.mode, &cfg.app_args)? {
         SelectedMode::Hot {
             dx_path,
             windows_opt_in_notice,
@@ -131,3 +156,6 @@ pub fn run(args: &DevArgs) -> Result<(), CliError> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

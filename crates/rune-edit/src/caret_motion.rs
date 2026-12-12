@@ -28,6 +28,35 @@ impl Column {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static LINE_RUNS_STATS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+#[cfg(test)]
+fn record_line_runs_call() {
+    LINE_RUNS_STATS.with(|c| {
+        let (calls, bytes) = c.get();
+        c.set((calls + 1, bytes));
+    });
+}
+#[cfg(not(test))]
+#[inline]
+fn record_line_runs_call() {}
+#[cfg(test)]
+fn record_segmented_bytes(n: usize) {
+    LINE_RUNS_STATS.with(|c| {
+        let (calls, bytes) = c.get();
+        c.set((calls, bytes + n));
+    });
+}
+#[cfg(not(test))]
+#[inline]
+fn record_segmented_bytes(_: usize) {}
+#[cfg(test)]
+pub(crate) fn take_line_runs_stats() -> (usize, usize) {
+    LINE_RUNS_STATS.with(|c| c.replace((0, 0)))
+}
+
 /// A word back and forward in the text's order, as Chromium steps on each platform: words by
 /// Unicode's word boundaries with the platform's dictionaries (`日本語` is one word) and
 /// Chromium's tailoring (`rune_text::segmenter::word_ends`: `foo.bar` is `foo`, `.`, `bar`), a run
@@ -40,32 +69,56 @@ fn line_start_in(s: &str, j: usize) -> usize {
     s[..j].rfind('\n').map_or(0, |k| k + 1)
 }
 
+/// Cached word-run segmentation for the active `\n`-bounded line so multi-step word motion
+/// segments each visited line at most once.
+struct CachedLine {
+    start: usize,
+    end: usize,
+    runs: Vec<(usize, usize, Run)>,
+}
+
+fn ensure_cached_line<'a>(s: &str, j: usize, cache: &'a mut Option<CachedLine>) -> &'a CachedLine {
+    let reuse = cache.as_ref().is_some_and(|c| c.start <= j && j <= c.end);
+    if !reuse {
+        let start = line_start_in(s, j);
+        let end = s[j..].find('\n').map_or(s.len(), |k| j + k);
+        *cache = Some(CachedLine { start, end, runs: runs(&s[start..end]) });
+    }
+    cache.as_ref().expect("cached line populated")
+}
+
 /// The run ending at byte `j` in `s` (a line break is a run of its own): its start, and what it is.
-fn run_before_in(s: &str, j: usize) -> Option<(usize, Run)> {
+fn run_before_in(s: &str, j: usize, cache: &mut Option<CachedLine>) -> Option<(usize, Run)> {
     if j == 0 {
         return None;
     }
-    let line = line_start_in(s, j);
-    if line == j {
+    if s.as_bytes()[j - 1] == b'\n' {
         return Some((prev_char(s, j), Run::Break));
     }
-    let end = s[j..].find('\n').map_or(s.len(), |k| j + k);
-    let rel = j - line;
-    runs(&s[line..end]).into_iter().find(|r| r.0 < rel && rel <= r.1).map(|r| (line + r.0, r.2))
+    let c = ensure_cached_line(s, j, cache);
+    let rel = j - c.start;
+    let idx = c.runs.partition_point(|r| r.1 < rel);
+    c.runs
+        .get(idx)
+        .filter(|r| r.0 < rel && rel <= r.1)
+        .map(|r| (c.start + r.0, r.2))
 }
 
 /// The run starting at or holding byte `j` in `s`: its end, and what it is.
-fn run_after_in(s: &str, j: usize) -> Option<(usize, Run)> {
+fn run_after_in(s: &str, j: usize, cache: &mut Option<CachedLine>) -> Option<(usize, Run)> {
     if j >= s.len() {
         return None;
     }
-    let end = s[j..].find('\n').map_or(s.len(), |k| j + k);
-    if end == j {
+    if s.as_bytes()[j] == b'\n' {
         return Some((next_char(s, j), Run::Break));
     }
-    let line = line_start_in(s, j);
-    let rel = j - line;
-    runs(&s[line..end]).into_iter().find(|r| r.0 <= rel && rel < r.1).map(|r| (line + r.1, r.2))
+    let c = ensure_cached_line(s, j, cache);
+    let rel = j - c.start;
+    let idx = c.runs.partition_point(|r| r.1 <= rel);
+    c.runs
+        .get(idx)
+        .filter(|r| r.0 <= rel && rel < r.1)
+        .map(|r| (c.start + r.1, r.2))
 }
 
 /// One word back from byte `i` in `s`, treating each byte range in `pills` as an atomic word.
@@ -73,15 +126,16 @@ fn run_after_in(s: &str, j: usize) -> Option<(usize, Run)> {
 #[doc(hidden)]
 pub fn prev_word_in(s: &str, i: usize, pills: &[(usize, usize)]) -> usize {
     let pill_before = |at: usize| pills.iter().find(|&&(a, b)| a < at && at <= b).map(|&(a, _)| a);
+    let mut cache: Option<CachedLine> = None;
     let mut j = i.min(s.len());
     loop {
         if let Some(start) = pill_before(j) {
             return start;
         }
-        let Some((start, run)) = run_before_in(s, j) else { return 0 };
+        let Some((start, run)) = run_before_in(s, j, &mut cache) else { return 0 };
         match run {
             // Spaces back to the line's start stop there, as Chromium's caret does.
-            Run::Space if line_start_in(s, start) == start && start > 0 => return start,
+            Run::Space if start > 0 && s.as_bytes()[start - 1] == b'\n' => return start,
             Run::Space | Run::Break => {
                 // A pill is one word: stepping back over the spaces before it stops at its
                 // end, and the step after that takes the pill whole.
@@ -103,16 +157,23 @@ pub fn prev_word_in(s: &str, i: usize, pills: &[(usize, usize)]) -> usize {
 /// Shared by `TextEdit` and selectable-text caret browsing.
 #[doc(hidden)]
 pub fn next_word_in(s: &str, i: usize, pills: &[(usize, usize)]) -> usize {
+    next_word_in_on(s, i, pills, super::KeyPlatform::current())
+}
+
+/// [`next_word_in`] evaluated under `platform`'s word-landing conventions.
+#[doc(hidden)]
+pub fn next_word_in_on(s: &str, i: usize, pills: &[(usize, usize)], platform: super::KeyPlatform) -> usize {
     let pill_after = |at: usize| pills.iter().find(|&&(a, b)| a <= at && at < b).map(|&(_, b)| b);
     let clip_to_pill_start = |from: usize, end: usize| {
         pills.iter().filter(|&&(a, _)| from < a && a < end).map(|&(a, _)| a).min().unwrap_or(end)
     };
     let len = s.len();
+    let mut cache: Option<CachedLine> = None;
     let mut j = i.min(len);
-    if !cfg!(target_os = "macos") {
+    if !platform.mac() {
         match pill_after(j) {
             Some(end) => j = end,
-            None => match run_after_in(s, j) {
+            None => match run_after_in(s, j, &mut cache) {
                 Some((end, Run::Word | Run::Punct)) => j = clip_to_pill_start(j, end),
                 // From spaces (or a line's end), the next word's start (or the next line's).
                 Some((end, Run::Space | Run::Break)) => return end,
@@ -120,8 +181,8 @@ pub fn next_word_in(s: &str, i: usize, pills: &[(usize, usize)]) -> usize {
             },
         }
         // Past the spaces after it when a word or pill follows on the line.
-        if let Some((end, Run::Space)) = run_after_in(s, j)
-            && (pill_after(end).is_some() || matches!(run_after_in(s, end), Some((_, Run::Word | Run::Punct))))
+        if let Some((end, Run::Space)) = run_after_in(s, j, &mut cache)
+            && (pill_after(end).is_some() || matches!(run_after_in(s, end, &mut cache), Some((_, Run::Word | Run::Punct))))
         {
             j = end;
         }
@@ -131,7 +192,7 @@ pub fn next_word_in(s: &str, i: usize, pills: &[(usize, usize)]) -> usize {
         if let Some(end) = pill_after(j) {
             return end;
         }
-        let Some((end, run)) = run_after_in(s, j) else { return len };
+        let Some((end, run)) = run_after_in(s, j, &mut cache) else { return len };
         match run {
             Run::Space | Run::Break => j = end,
             Run::Word | Run::Punct => return clip_to_pill_start(j, end),
@@ -144,20 +205,51 @@ impl TextEdit {
         self.marks.iter().filter(|m| m.mark.is_pill()).map(|m| (m.start, m.end)).collect()
     }
 
+    fn display_atomic_ranges(&self) -> Vec<(usize, usize)> {
+        let mut ranges: Vec<(usize, usize)> = self
+            .marks
+            .iter()
+            .filter(|m| m.mark.is_pill())
+            .filter_map(|m| {
+                let a = self.transform_model_to_display(m.start);
+                let b = self.transform_model_to_display_end(m.end);
+                (a < b).then_some((a, b))
+            })
+            .collect();
+        ranges.extend(self.display_replacement_ranges());
+        ranges
+    }
+
     pub(super) fn prev_word(&self, i: usize) -> usize {
         if self.is_masked() {
             return 0;
+        }
+        if self.has_display_transforms() {
+            let disp = self.display_plain();
+            let atomic = self.display_atomic_ranges();
+            let d = prev_word_in(&disp, self.transform_model_to_display(i), &atomic);
+            return self.transform_display_to_model(d);
         }
         let pills = self.pill_ranges();
         prev_word_in(&self.text, i, &pills)
     }
 
     pub(super) fn next_word(&self, i: usize) -> usize {
+        self.next_word_on(i, super::KeyPlatform::current())
+    }
+
+    pub(super) fn next_word_on(&self, i: usize, platform: super::KeyPlatform) -> usize {
         if self.is_masked() {
             return self.text.len();
         }
+        if self.has_display_transforms() {
+            let disp = self.display_plain();
+            let atomic = self.display_atomic_ranges();
+            let d = next_word_in_on(&disp, self.transform_model_to_display(i), &atomic, platform);
+            return self.transform_display_to_model(d);
+        }
         let pills = self.pill_ranges();
-        next_word_in(&self.text, i, &pills)
+        next_word_in_on(&self.text, i, &pills, platform)
     }
 }
 
@@ -173,12 +265,24 @@ enum Run {
     Break,
 }
 
-/// The runs of `line` (no line break in it), in order: (start, end, what).
-fn runs(line: &str) -> Vec<(usize, usize, Run)> {
-    let mut out: Vec<(usize, usize, Run)> = Vec::new();
+fn push_run(out: &mut Vec<(usize, usize, Run)>, start: usize, end: usize, run: Run) {
+    if start >= end {
+        return;
+    }
+    match out.last_mut() {
+        Some(last) if last.2 == run && run != Run::Word => last.1 = end,
+        _ => out.push((start, end, run)),
+    }
+}
+
+fn push_segmented_chunk(chunk: &str, base: usize, out: &mut Vec<(usize, usize, Run)>) {
+    if chunk.is_empty() {
+        return;
+    }
+    record_segmented_bytes(chunk.len());
     let mut start = 0;
-    for end in rune_text::segmenter::word_ends(line) {
-        let seg = &line[start..end];
+    for end in rune_text::segmenter::word_ends(chunk) {
+        let seg = &chunk[start..end];
         let run = if seg.chars().all(char::is_whitespace) {
             Run::Space
         } else if seg.chars().any(|c| c.is_alphanumeric() || c == '_') {
@@ -186,12 +290,49 @@ fn runs(line: &str) -> Vec<(usize, usize, Run)> {
         } else {
             Run::Punct
         };
-        match out.last_mut() {
-            Some(last) if last.2 == run && run != Run::Word => last.1 = end,
-            _ => out.push((start, end, run)),
-        }
+        push_run(out, base + start, base + end, run);
         start = end;
     }
+}
+
+/// The runs of `line` (no line break in it), in order: (start, end, what).
+fn runs(line: &str) -> Vec<(usize, usize, Run)> {
+    record_line_runs_call();
+    let mut out: Vec<(usize, usize, Run)> = Vec::new();
+    let bytes = line.as_bytes();
+    if bytes.len() < 64 {
+        push_segmented_chunk(line, 0, &mut out);
+        return out;
+    }
+    // Coalesce long runs of plain ASCII spaces (`0x20`) directly so 100k-space lines never walk
+    // ICU4X's dictionary state machine byte-by-byte. Keep one leading space attached to any
+    // preceding non-ASCII byte and skip the fast path when followed by non-ASCII (e.g. UAX #29
+    // WB4 combining marks on a space such as `" \u{0301}"`).
+    let mut chunk_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b' ' {
+            let sp_start = i;
+            while i < bytes.len() && bytes[i] == b' ' {
+                i += 1;
+            }
+            let sp_end = i;
+            let right_safe = sp_end == bytes.len() || bytes[sp_end] < 0x80;
+            let cut_start = if sp_start > chunk_start && bytes[sp_start - 1] >= 0x80 {
+                sp_start + 1
+            } else {
+                sp_start
+            };
+            if right_safe && sp_end.saturating_sub(cut_start) >= 64 {
+                push_segmented_chunk(&line[chunk_start..cut_start], chunk_start, &mut out);
+                push_run(&mut out, cut_start, sp_end, Run::Space);
+                chunk_start = sp_end;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    push_segmented_chunk(&line[chunk_start..], chunk_start, &mut out);
     out
 }
 /// How the arrows move through a field's text.
@@ -254,7 +395,7 @@ pub enum CaretMove {
 /// visual line edges). Shared by `TextEdit::home_end_target` and caret browsing.
 #[doc(hidden)]
 pub fn home_end_is_doc(m: super::Mods, macos: bool, line_home_end: bool) -> bool {
-    m.ctrl || (macos && (m.cmd || !line_home_end))
+    m.ctrl || (macos && (m.cmd || m.logo || !line_home_end))
 }
 
 /// Classifies a logical key event into a caret-navigation movement and whether `Shift` extends
@@ -262,12 +403,19 @@ pub fn home_end_is_doc(m: super::Mods, macos: bool, line_home_end: bool) -> bool
 /// `TextEdit::key_in_read_only`.
 #[doc(hidden)]
 pub fn classify_caret_key(ev: &super::KeyEvent, macos: bool, line_home_end: bool) -> Option<(CaretMove, bool)> {
+    let platform = if macos { super::KeyPlatform::Mac } else { super::KeyPlatform::Linux };
+    classify_caret_key_on(ev, platform, line_home_end)
+}
+
+/// [`classify_caret_key`] evaluated under `platform`'s modifier and control-key conventions.
+#[doc(hidden)]
+pub fn classify_caret_key_on(ev: &super::KeyEvent, platform: super::KeyPlatform, line_home_end: bool) -> Option<(CaretMove, bool)> {
     use super::Key;
     if matches!(ev.key, Key::Modifier { .. } | Key::Media(_)) {
         return None;
     }
     let m = ev.mods;
-    if let Some(c) = ev.control_binding() {
+    if let Some(c) = ev.control_binding_on(platform) {
         let mov = match c {
             'a' => CaretMove::LineStart,
             'e' => CaretMove::LineEnd,
@@ -279,11 +427,16 @@ pub fn classify_caret_key(ev: &super::KeyEvent, macos: bool, line_home_end: bool
         };
         return Some((mov, m.shift));
     }
-    if ev.is_command_chord() || ev.is_window_menu_chord() {
+    if ev.is_command_chord_on(platform) || ev.is_window_menu_chord_on(platform) {
         return None;
     }
+    let macos = platform.mac();
     let word = m.alt || (m.ctrl && !macos);
-    let line = m.cmd && (macos || !m.ctrl);
+    let line = if macos {
+        super::keys::held(m, platform) & super::keys::PRIMARY != 0
+    } else {
+        m.cmd && !m.ctrl && !m.logo
+    };
     let mov = match &ev.key {
         Key::Left if line => CaretMove::LineStart,
         Key::Left if word => CaretMove::WordLeft,
@@ -315,7 +468,11 @@ pub fn collapse_edge(layout: Option<rune_text::TextFlow<'_>>, a: usize, b: usize
     if (ca.y0 - cb.y0).abs() < 1.0 {
         return if (ca.x0 <= cb.x0) != right { a } else { b };
     }
-    let forward = right == (l.piece_at(focus).flow == rune_text::Flow::Ltr);
+    let is_ltr = match l {
+        rune_text::TextFlow::Custom(_) => true,
+        _ => l.piece_at(focus).flow == rune_text::Flow::Ltr,
+    };
+    let forward = right == is_ltr;
     if forward { b } else { a }
 }
 
@@ -325,6 +482,9 @@ pub fn collapse_edge(layout: Option<rune_text::TextFlow<'_>>, a: usize, b: usize
 /// stops of their own that leave the caret on the same byte, so it steps on past them.
 #[doc(hidden)]
 pub fn visual_in(text: rune_text::TextFlow<'_>, at: usize, side: Affinity, arrow: Arrow, hidden: bool) -> Option<(Landing, rune_text::Flow)> {
+    if matches!(text, rune_text::TextFlow::Custom(_)) {
+        return None;
+    }
     let p = text.piece_at(at);
     if CaretMotion::of(p.layout, hidden) == CaretMotion::Logical {
         return None;
@@ -351,6 +511,13 @@ pub fn visual_in(text: rune_text::TextFlow<'_>, at: usize, side: Affinity, arrow
 /// right-to-left run to the left. A word forward goes on past it off macOS.
 #[doc(hidden)]
 pub fn space_ahead(text: rune_text::TextFlow<'_>, at: usize, side: Affinity, right: bool) -> bool {
+    if matches!(text, rune_text::TextFlow::Custom(_)) {
+        return false;
+    }
     let p = text.piece_at(at);
     rune_text::space_ahead(p.layout, p.shaped(at), side, right)
 }
+
+#[cfg(test)]
+#[path = "caret_motion_tests.rs"]
+mod tests;

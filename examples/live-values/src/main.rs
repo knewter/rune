@@ -54,7 +54,7 @@ fn init() -> State {
 }
 
 fn sample(s: &mut State, tick: u64) {
-    if tick % 2 == 0 {
+    if tick.is_multiple_of(2) {
         for (i, level) in s.levels.iter_mut().enumerate() {
             *level = 0.5 + 0.45 * (tick as f32 / 120.0 * 3.0 + i as f32).sin();
         }
@@ -64,7 +64,7 @@ fn sample(s: &mut State, tick: u64) {
         *cursor = [250.0 + 180.0 * t.sin(), 190.0 + 120.0 * (t * 0.7).cos()];
     }
     s.angle = tick as f32 / 120.0 * std::f32::consts::TAU * 0.5;
-    if tick % 4 == 0 {
+    if tick.is_multiple_of(4) {
         s.caption = format_caption(s.angle, tick);
         s.ticker = format_ticker(s.angle, tick);
     }
@@ -72,7 +72,7 @@ fn sample(s: &mut State, tick: u64) {
         for (live, value) in s.live_levels.iter().zip(s.levels) { live.set(value); }
         for (live, value) in s.live_cursors.iter().zip(s.cursors) { live.set(value); }
         s.live_angle.set(s.angle);
-        if tick % 4 == 0 {
+        if tick.is_multiple_of(4) {
             s.live_caption.set(s.caption.as_str());
             s.live_ticker.set(s.ticker.as_str());
         }
@@ -142,7 +142,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 }
 
 fn bench_mode(rebuild: bool) {
-    let mut medians = Vec::new();
+    let mut medians = Vec::with_capacity(7);
     for run in 0..8 {
         let mut state = init(); state.rebuild = rebuild;
         let mut rt = Runtime::new(state, view, (560.0, 440.0), Env::new(true, 2.0));
@@ -150,13 +150,13 @@ fn bench_mode(rebuild: bool) {
         rt.set_live_waker(Arc::new(move || { count.fetch_add(1, Ordering::Relaxed); }));
         rt.poll = Some(poll);
         rt.frame(0.0);
-        let mut times = Vec::new();
+        let mut times = Vec::with_capacity(480);
         for _ in 0..480 {
             let start = rune::time::now();
             rt.frame(1.0 / 120.0);
             times.push(start.elapsed().as_secs_f64() * 1e6);
         }
-        times.sort_by(f64::total_cmp);
+        times.sort_unstable_by(f64::total_cmp);
         if run > 0 { medians.push(times[times.len() / 2]); }
         if run == 7 && !rebuild {
             let wake_count = wakes.load(Ordering::Relaxed);
@@ -169,7 +169,7 @@ fn bench_mode(rebuild: bool) {
                 frames, wakes.load(Ordering::Relaxed) - wake_count);
         }
     }
-    medians.sort_by(f64::total_cmp);
+    medians.sort_unstable_by(f64::total_cmp);
     println!("METRIC {}_cpu_us_median={:.3} runs={medians:?}", if rebuild { "rebuild" } else { "live" }, medians[3]);
 }
 

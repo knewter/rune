@@ -4,22 +4,10 @@ use accesskit::{Action as Ak, ActionData, ActionRequest, Role, TreeId};
 use serde_json::Value;
 
 use crate::{Cx, El, Env, GrowthSpec, LiveRegion, Runtime, ScrollSpec, TextEdit, col, row, text, text_input};
-
-fn find<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
-    if v["key"] == key { return Some(v); }
-    v["children"].as_array()?.iter().find_map(|c| find(c, key))
-}
+use super::tests_support::{actions, find, states};
 
 fn count(v: &Value) -> usize {
     1 + v["children"].as_array().map_or(0, |c| c.iter().map(count).sum())
-}
-
-fn states(v: &Value) -> Vec<&str> {
-    v["states"].as_array().map_or(Vec::new(), |s| s.iter().filter_map(Value::as_str).collect())
-}
-
-fn actions(v: &Value) -> Vec<&str> {
-    v["actions"].as_array().map_or(Vec::new(), |s| s.iter().filter_map(Value::as_str).collect())
 }
 
 fn request<S>(rt: &Runtime<S>, key: &str, action: Ak, data: Option<ActionData>) -> ActionRequest {
@@ -218,7 +206,9 @@ fn virtual_lists_report_their_size_and_rows_their_place() {
     let rows = find(&tree, "rows").unwrap();
     assert_eq!(rows["setSize"], 10_000);
     let first = find(&tree, "row-0").unwrap();
-    assert_eq!((first["position"].as_u64(), first["name"].as_str()), (Some(1), Some("Entry 0")));
+    // Read through its text, not named from it too (it takes no focus).
+    assert_eq!((first["position"].as_u64(), first["name"].as_str()), (Some(1), None));
+    assert_eq!(first["children"][0]["name"], "Entry 0");
     assert!(count(&tree) < 400, "only mounted rows: {}", count(&tree));
     let scroller = find(&tree, "scroller").unwrap();
     assert_eq!(scroller["role"], "scroll-view");
@@ -229,6 +219,28 @@ fn virtual_lists_report_their_size_and_rows_their_place() {
     let tree = rt.accessibility_json();
     let y = find(&tree, "scroller").unwrap()["scroll"][1].as_f64().unwrap();
     assert!(y > 100.0, "a page down scrolled: {y}");
+}
+
+/// A document's list item is read through its children (ARIA names a listitem from its author
+/// alone), so VoiceOver doesn't hear it twice; one that takes focus says its content as its name.
+#[test]
+fn list_items_are_named_from_their_content_only_when_they_take_focus() {
+    struct S;
+    let view = |_: &S, _: &mut Cx<S>| -> El {
+        col().role("list")
+            .child(row().key("doc").role("listitem").child(text("•")).child(text("A point in a paper")))
+            .child(row().key("nav").role("listitem").focusable(true).child(text("Charlie")))
+            .child(row().key("named").role("listitem").label("Given").child(text("words")))
+    };
+    let mut rt = Runtime::new(S, view, (300.0, 200.0), Env::new(true, 1.0));
+    for _ in 0..2 { rt.frame(0.0); }
+    let tree = rt.accessibility_json();
+    let doc = find(&tree, "doc").unwrap();
+    assert!(doc["name"].is_null(), "{doc}");
+    let words: Vec<_> = doc["children"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap_or_default().to_owned()).collect();
+    assert_eq!(words, ["•", "A point in a paper"]);
+    assert_eq!(find(&tree, "nav").unwrap()["name"], "Charlie");
+    assert_eq!(find(&tree, "named").unwrap()["name"], "Given");
 }
 
 #[test]
@@ -339,12 +351,16 @@ fn an_empty_field_answers_as_a_short_one() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_long_field_marks_no_selection_on_itself_on_linux() {
-    let mut edit = TextEdit::new(&"word ".repeat(14_000));
+fn a_long_field_marks_selection_on_itself_on_linux() {
+    let mut edit = TextEdit::new("word ".repeat(14_000));
     edit.focused = true;
+    edit.set_selection(20, 5);
     let mut rt = Runtime::new(Field { edit }, field, (400.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    assert_selections_on_runs(&rt.accessibility_tree());
+    let tree = rt.accessibility_tree();
+    let (id, note) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("note")).unwrap();
+    let s = note.text_selection().expect("long field selection");
+    assert_eq!((s.anchor.node, s.anchor.character_index, s.focus.node, s.focus.character_index), (*id, 20, *id, 5));
 }
 
 #[derive(Default)]
@@ -562,18 +578,18 @@ fn rtl_a11y_scroll_left_and_right_step_in_visual_direction() {
     let mut rt = Runtime::new((), view, (200.0, 60.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("rtl_x")).unwrap().id;
-    assert_eq!(rt.scroll.scrolls[&id].x.offset, 0.0);
+    assert_eq!(rt.core().semantic_view().scroll_state(id).unwrap().x.offset, 0.0);
 
     // In RTL, content overflows to the left: ScrollLeft reveals it (offset increases).
     assert!(rt.accessibility_action("rtl_x", accesskit::Action::ScrollLeft, Some(accesskit::ActionData::ScrollUnit(accesskit::ScrollUnit::Item))));
     rt.frame(0.0);
-    let after_left = rt.scroll.scrolls[&id].x.offset;
+    let after_left = rt.core().semantic_view().scroll_state(id).unwrap().x.offset;
     assert!(after_left > 20.0, "RTL ScrollLeft must increase offset toward left content, got {after_left}");
 
     // ScrollRight returns toward the right start edge (offset decreases).
     assert!(rt.accessibility_action("rtl_x", accesskit::Action::ScrollRight, Some(accesskit::ActionData::ScrollUnit(accesskit::ScrollUnit::Item))));
     rt.frame(0.0);
-    assert!(rt.scroll.scrolls[&id].x.offset < after_left - 20.0, "RTL ScrollRight must decrease offset: {after_left} -> {}", rt.scroll.scrolls[&id].x.offset);
+    assert!(rt.core().semantic_view().scroll_state(id).unwrap().x.offset < after_left - 20.0, "RTL ScrollRight must decrease offset: {after_left} -> {}", rt.core().semantic_view().scroll_state(id).unwrap().x.offset);
 }
 
 #[test]
@@ -642,7 +658,7 @@ fn text_input_preserves_combobox_and_spinbutton_roles_with_text_and_range() {
             .child(text_input(&s.size, crate::tok::type_::BODY).key("size").single_line().w(120.0)
                 .on_edit(|s: &mut State| &mut s.size).role("spinbutton").label("Size")
                 .range_value(f64::from(s.value), 1.0, 16.0).range_step(1.0)
-                .on_step(|s: &mut State, d, _| { s.value = (s.value + d).clamp(1, 16); s.size = TextEdit::new(&s.value.to_string()); }))
+                .on_step(|s: &mut State, d, _| { s.value = (s.value + d).clamp(1, 16); s.size = TextEdit::new(s.value.to_string()); }))
             .child(text_input(&s.place, crate::tok::type_::BODY).key("place").single_line().w(200.0)
                 .on_edit(|s: &mut State| &mut s.place).role("combobox").label("Location").expanded(true))
     }
@@ -744,7 +760,7 @@ fn sibling_keys_with_slashes_or_indices_produce_distinct_node_and_a11y_ids() {
     // Unambiguous paths stay identical.
     let plain = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("ancestor:a")).unwrap();
     assert_eq!(plain.path, "#0/ancestor:a");
-    let plain_child = rt.tree.nodes.iter().find(|n| n.text.as_ref().is_some_and(|t| t.content == "A")).unwrap();
+    let plain_child = rt.tree.nodes.iter().find(|n| n.text().is_some_and(|t| t.content == "A")).unwrap();
     assert_eq!(plain_child.path, "#0/ancestor:a/#0");
     let pct = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("ancestor:a%2F#0")).unwrap();
     assert_eq!(pct.path, "#0/ancestor:a%2F#0");
@@ -930,11 +946,11 @@ fn a11y_show_context_menu_on_link_lays_out_only_that_link() {
     let mut rt = Runtime::new(Doc { body, links, menus: Vec::new() }, view, (180.0, 500.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    let i = rt.tree.nodes.iter().position(|n| n.text.is_some()).expect("text node");
+    let i = rt.tree.nodes.iter().position(|n| n.text().is_some()).expect("text node");
     let node_id = rt.tree.nodes[i].id;
     let drawn_boxes = rt.core().link_boxes(i, rt.core().drawn_box(i));
     let link_index = |rt: &Runtime<Doc>, id: &str| {
-        rt.core().tree.nodes[i].text.as_ref().unwrap().cold.links.iter().position(|l| l.id == id).unwrap()
+        rt.core().tree.nodes[i].text().unwrap().cold.links.iter().position(|l| l.id == id).unwrap()
     };
     let wrapped_k = link_index(&rt, "wrapped");
     let wrapped_boxes = drawn_boxes.iter().filter(|(j, _)| *j == wrapped_k).count();

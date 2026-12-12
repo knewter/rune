@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
-use crate::render::{KIND_LAYER, KIND_RECT, KIND_SEGMENT};
+use crate::render::{KIND_LAYER, KIND_RECT, KIND_SEGMENT, KIND_TRIANGLE};
 use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, Shape, canvas, canvas_with, col, el};
 
 const BAR_COLOR: Color = Color { r: 0.25, g: 0.55, b: 0.92, a: 1.0 };
@@ -431,4 +431,327 @@ fn shape_with_and_shape_replace_each_other_and_invalidate_memo_reuse() {
     rt.invalidate();
     rt.frame(1.0 / 60.0);
     assert_eq!(rect_instances(&rt)[0].0, [0.0, 0.0, 12.0, 10.0]);
+}
+
+#[test]
+fn shape_triangles_suppresses_aa_on_shared_interior_edges_and_eliminates_seams() {
+    // Two triangles sharing the diagonal (0,0)-(20,20) to form a 20x20 square:
+    //   Tri 0: (0,0) -> (20,0) -> (20,20)   edges: a->b (top, outer), b->c (right, outer), c->a (diag, shared)
+    //   Tri 1: (0,0) -> (20,20) -> (0,20)   edges: a->b (diag, shared), b->c (bottom, outer), c->a (left, outer)
+    // Include sub-1/128 pt jitter on one shared vertex to confirm 1/64 pt quantization matches it.
+    let translucent = Color { r: 0.2, g: 0.6, b: 0.9, a: 0.5 };
+    let square = Shape::new().triangles(
+        [
+            [0.0, 0.0],
+            [20.0, 0.0],
+            [20.0, 20.0],
+            [0.0, 0.0],
+            [20.002, 19.998],
+            [0.0, 20.0],
+        ],
+        [translucent],
+    );
+
+    let mut rt = Runtime::new(
+        square,
+        |s, _| {
+            el().size(40.0, 40.0)
+                .fill(Color::BLACK)
+                .child(canvas(s.clone()).absolute(10.0, 10.0).size(20.0, 20.0))
+        },
+        (40.0, 40.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let tris: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).collect();
+    assert_eq!(tris.len(), 2, "two ready-made triangles emitted");
+
+    let aa0 = (tris[0].params[0] + 0.5) as u32;
+    let aa1 = (tris[1].params[0] + 0.5) as u32;
+    // Tri 0: bits 0 (a->b) and 1 (b->c) set; bit 2 (c->a diagonal) clear.
+    assert_eq!(aa0, 0b011, "tri 0 AA mask should exclude shared diagonal");
+    // Tri 1: bit 0 (a->b diagonal) clear; bits 1 (b->c) and 2 (c->a) set.
+    assert_eq!(aa1, 0b110, "tri 1 AA mask should exclude shared diagonal");
+    assert_eq!(aa0.count_ones() + aa1.count_ones(), 4, "only the 4 outer edges get AA");
+
+    // Rasterize via CpuPainter and verify every interior pixel (including along the diagonal!)
+    // matches the exact uniform blended colour with zero hairline seam and zero double-blending.
+    let px = cpu_render(&rt, 40.0, 40.0, 1.0);
+    let sample = |x: u32, y: u32| -> [u8; 4] {
+        let off = ((y * 40 + x) * 4) as usize;
+        [px[off], px[off + 1], px[off + 2], px[off + 3]]
+    };
+    let interior_ref = sample(14, 18);
+    assert_ne!(interior_ref, sample(2, 2), "square must visibly differ from black background");
+    for y in 12..28 {
+        for x in 12..28 {
+            assert_eq!(
+                sample(x, y),
+                interior_ref,
+                "interior pixel ({x},{y}) differs from reference {interior_ref:?} (seam or double-blend)"
+            );
+        }
+    }
+}
+
+#[test]
+fn shape_triangles_repeats_last_color_skips_invisible_and_non_finite_and_exports_svg() {
+    let c0 = BAR_COLOR;
+    let c1 = FOOT_COLOR;
+    // Three triangles with two colours: tri 0 gets c0, tri 1 & tri 2 repeat c1.
+    // Plus a non-finite triangle (skipped) and an isolated triangle with all 3 edges AA.
+    let multi = Shape::new().triangles(
+        [
+            [0.0, 0.0], [10.0, 0.0], [10.0, 10.0],
+            [0.0, 0.0], [10.0, 10.0], [0.0, 10.0],
+            [20.0, 0.0], [30.0, 0.0], [25.0, 10.0],
+            [f32::NAN, 0.0], [1.0, 0.0], [0.0, 1.0],
+        ],
+        [c0, c1],
+    );
+    // An adjacent transparent triangle must NOT suppress AA on the visible triangle's shared edge.
+    let with_clear_neighbor = Shape::new().triangles(
+        [
+            [0.0, 0.0], [10.0, 0.0], [10.0, 10.0],
+            [0.0, 0.0], [10.0, 10.0], [0.0, 10.0],
+        ],
+        [c0, Color::TRANSPARENT],
+    );
+
+    let mut rt = Runtime::new(
+        (multi, with_clear_neighbor),
+        |(m, w), _| {
+            col().size(40.0, 40.0)
+                .child(canvas(m.clone()).key("multi").size(40.0, 20.0))
+                .child(canvas(w.clone()).key("clear").size(20.0, 20.0))
+        },
+        (40.0, 40.0),
+        Env::new(true, 1.0),
+    );
+    rt.page_mode();
+    rt.frame(0.0);
+
+    let tris: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).collect();
+    // 3 finite visible triangles from multi + 1 visible triangle from with_clear_neighbor.
+    assert_eq!(tris.len(), 4);
+    assert_eq!(tris[0].fill, c0.premul_srgb(1.0));
+    assert_eq!(tris[1].fill, c1.premul_srgb(1.0));
+    assert_eq!(tris[2].fill, c1.premul_srgb(1.0), "last colour repeats for trailing triangles");
+    assert_eq!((tris[2].params[0] + 0.5) as u32, 0b111, "isolated triangle gets AA on all 3 edges");
+    assert_eq!(
+        (tris[3].params[0] + 0.5) as u32,
+        0b111,
+        "invisible neighbour must not suppress AA on exposed edge"
+    );
+
+    // Web/CSS export renders consecutive same-colour triangles into merged SVG <path> elements.
+    let nodes = rt.export_nodes();
+    let multi_node = nodes.iter().find(|n| n.path.ends_with("multi")).expect("multi");
+    assert_eq!(
+        multi_node.inner.matches("<path ").count(),
+        2,
+        "tri 0 (c0) as one path, tri 1+2 (repeated c1) merged into second path: {}",
+        multi_node.inner
+    );
+    assert!(
+        multi_node.inner.contains("M0,0L10,0L10,10Z"),
+        "tri 0 path data: {}",
+        multi_node.inner
+    );
+    assert!(
+        multi_node.inner.contains("M0,0L10,10L0,10ZM20,0L30,0L25,10Z"),
+        "tri 1 and tri 2 merged into one path: {}",
+        multi_node.inner
+    );
+}
+
+#[test]
+fn fill_svg_crisp_repro_3913_has_zero_gray_pixels_across_scales() {
+    const D: &str = "M1 1H3V5H1Z M4 2H5V4H4Z";
+    const BLACK: [u8; 4] = [0, 0, 0, 255];
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+
+    for scale in [1.0f32, 1.5, 2.0, 3.0] {
+        let crisp = Shape::new().view_box(7.0, 7.0).fill_svg_crisp(D, Color::BLACK);
+        let mut rt = Runtime::new(
+            crisp,
+            |s, _| el().size(20.0, 20.0).fill(Color::WHITE).child(canvas(s.clone()).size(20.0, 20.0)),
+            (20.0, 20.0),
+            Env::new(true, scale),
+        );
+        rt.frame(0.0);
+
+        let tris: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).collect();
+        assert!(!tris.is_empty(), "scale {scale}: crisp fill emits triangles");
+        for (idx, t) in tris.iter().enumerate() {
+            assert_eq!(t.params[0], 0.0, "scale {scale}: tri {idx} must have zero AA mask");
+        }
+
+        let buf = cpu_render(&rt, 20.0, 20.0, scale);
+        let (mut black, mut white, mut gray) = (0usize, 0usize, 0usize);
+        for px in buf.chunks_exact(4) {
+            match [px[0], px[1], px[2], px[3]] {
+                BLACK => black += 1,
+                WHITE => white += 1,
+                _ => gray += 1,
+            }
+        }
+        assert_eq!(gray, 0, "scale {scale}: crisp fill must emit zero intermediate gray pixels");
+        assert!(black > 0 && white > 0, "scale {scale}: expected both foreground ({black}) and background ({white}) pixels");
+
+        // Verify both subpaths actually painted inside their expected device-pixel interiors.
+        let dw = (20.0 * scale).round() as u32;
+        let sample = |vx: f32, vy: f32| {
+            let x = (vx * dw as f32 / 7.0) as u32;
+            let y = (vy * dw as f32 / 7.0) as u32;
+            let off = ((y * dw + x) * 4) as usize;
+            [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+        };
+        assert_eq!(sample(2.0, 3.0), BLACK, "scale {scale}: left bar interior is black");
+        assert_eq!(sample(4.5, 3.0), BLACK, "scale {scale}: right bar interior is black");
+        assert_eq!(sample(3.5, 3.0), WHITE, "scale {scale}: gap between bars is white");
+    }
+
+    // Default `fill_svg` on the exact #3913 repro retains antialiased gray fringe pixels at 2x.
+    let smooth = Shape::new().view_box(7.0, 7.0).fill_svg(D, Color::BLACK);
+    let mut rt = Runtime::new(
+        smooth,
+        |s, _| el().size(20.0, 20.0).fill(Color::WHITE).child(canvas(s.clone()).size(20.0, 20.0)),
+        (20.0, 20.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    let buf = cpu_render(&rt, 20.0, 20.0, 2.0);
+    let gray = buf
+        .chunks_exact(4)
+        .filter(|px| {
+            let p = [px[0], px[1], px[2], px[3]];
+            p != BLACK && p != WHITE
+        })
+        .count();
+    assert!(gray > 0, "default fill_svg must retain antialiasing on fractional edges");
+}
+
+#[test]
+fn crisp_fills_support_fill_rules_translucency_rotation_mixed_ops_and_degenerate_tris() {
+    const BLACK: [u8; 4] = [0, 0, 0, 255];
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    let distinct = |buf: &[u8]| -> Vec<[u8; 4]> {
+        let mut set = Vec::new();
+        for px in buf.chunks_exact(4) {
+            let p = [px[0], px[1], px[2], px[3]];
+            if !set.contains(&p) {
+                set.push(p);
+            }
+        }
+        set
+    };
+
+    // 1. EvenOdd vs NonZero on same-winding concentric squares at fractional 7x7 -> 20x20 @2x.
+    let ring = "M1 1H6V6H1Z M2 2H5V5H2Z";
+    for (rule, expect_center) in [(crate::FillRule::EvenOdd, WHITE), (crate::FillRule::NonZero, BLACK)] {
+        let sh = Shape::new().view_box(7.0, 7.0).fill_svg_crisp_with(ring, rule, Color::BLACK);
+        let mut rt = Runtime::new(
+            sh,
+            |s, _| el().size(20.0, 20.0).fill(Color::WHITE).child(canvas(s.clone()).size(20.0, 20.0)),
+            (20.0, 20.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        let buf = cpu_render(&rt, 20.0, 20.0, 2.0);
+        assert!(distinct(&buf).iter().all(|&p| p == BLACK || p == WHITE), "{rule:?}: only black/white");
+        let center_off = ((20 * 40 + 20) * 4) as usize;
+        assert_eq!([buf[center_off], buf[center_off + 1], buf[center_off + 2], buf[center_off + 3]], expect_center, "{rule:?} center");
+    }
+
+    // 2. Translucent adjacent grid modules + element opacity: strictly 2 distinct colors (no fringe, no seam, no double-blend).
+    let adjacent = "M1 1H3V5H1Z M3 1H5V5H3Z";
+    let half_blue = Color { r: 0.1, g: 0.4, b: 0.9, a: 0.5 };
+    let sh = Shape::new().view_box(7.0, 7.0).fill_svg_crisp(adjacent, half_blue);
+    let mut rt = Runtime::new(
+        sh,
+        |s, _| el().size(20.0, 20.0).fill(Color::WHITE).child(canvas(s.clone()).size(20.0, 20.0).opacity(0.6)),
+        (20.0, 20.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    let buf = cpu_render(&rt, 20.0, 20.0, 2.0);
+    let colors = distinct(&buf);
+    assert_eq!(colors.len(), 2, "translucent crisp fill must yield exactly bg + uniform fg, got {colors:?}");
+
+    // 3. Direct-turn rotation and Shape::rotated stay binary with zero gray pixels.
+    let rot_sh = Shape::new()
+        .view_box(7.0, 7.0)
+        .fill_svg_crisp("M1 1H3V5H1Z M4 2H5V4H4Z", Color::BLACK)
+        .rotated(0.35, [3.5, 3.5]);
+    let mut rt_rot = Runtime::new(
+        rot_sh,
+        |s, _| el().size(20.0, 20.0).fill(Color::WHITE).child(canvas(s.clone()).size(20.0, 20.0).rotate(0.2)),
+        (20.0, 20.0),
+        Env::new(true, 2.0),
+    );
+    rt_rot.frame(0.0);
+    let buf_rot = cpu_render(&rt_rot, 20.0, 20.0, 2.0);
+    let rot_colors = distinct(&buf_rot);
+    assert_eq!(rot_colors.len(), 2, "rotated crisp fill must stay strictly binary, got {rot_colors:?}");
+    assert!(rot_colors.iter().all(|&p| p == BLACK || p == WHITE), "rotated crisp fill colors: {rot_colors:?}");
+
+    // 4. Mixed crisp + antialiased fill inside one Shape, plus fill_crisp and fill_area_crisp, and web SVG export.
+    let path = crate::Path::from_svg("M0 0 H4 V4 H0 Z");
+    let area = crate::Area::new(&path, crate::FillRule::NonZero);
+    let mixed = Shape::new()
+        .fill_crisp([[0.0, 0.0], [5.0, 0.0], [5.0, 5.0]], Color::BLACK)
+        .fill([[6.0, 0.0], [11.0, 0.0], [11.0, 5.0]], Color::BLACK)
+        .fill_area_crisp(&area, Color::BLACK)
+        .fill_svg_crisp("M12 0 H16 V4 H12 Z", Color::BLACK)
+        .fill_svg("M17 0 H20 V4 H17 Z", Color::BLACK);
+    let mut rt_mix = Runtime::new(
+        mixed,
+        |s, _| el().size(24.0, 12.0).child(canvas(s.clone()).key("mix").size(24.0, 12.0)),
+        (24.0, 12.0),
+        Env::new(true, 1.0),
+    );
+    rt_mix.page_mode();
+    rt_mix.frame(0.0);
+    let masks: Vec<u32> = rt_mix
+        .instances
+        .iter()
+        .filter(|i| i.params[1] == KIND_TRIANGLE)
+        .map(|i| (i.params[0] + 0.5) as u32)
+        .collect();
+    assert!(masks.contains(&0), "crisp ops emit aa_mask == 0");
+    assert!(masks.iter().any(|&m| m != 0), "default ops keep non-zero aa_mask");
+
+    let nodes = rt_mix.export_nodes();
+    let mix_node = nodes.iter().find(|n| n.path.ends_with("mix")).expect("mix node");
+    assert_eq!(
+        mix_node.inner.matches("shape-rendering=\"crispEdges\"").count(),
+        3,
+        "crisp fill, area, and svg export shape-rendering=crispEdges without merging into smooth fills: {}",
+        mix_node.inner
+    );
+    assert_eq!(
+        mix_node.inner.matches("<path ").count(),
+        5,
+        "adjacent crisp and smooth Op::Fill of the same color must not merge: {}",
+        mix_node.inner
+    );
+
+    // 5. Degenerate zero-height canvas drops collinear crisp triangles instead of filling a 1 px half-plane.
+    let collapsed = Shape::new().view_box(7.0, 7.0).fill_svg_crisp("M1 1H6V6H1Z", Color::BLACK);
+    let mut rt_zero = Runtime::new(
+        collapsed,
+        |s, _| el().size(20.0, 20.0).fill(Color::WHITE).child(canvas(s.clone()).absolute(0.0, 10.0).size(20.0, 0.0)),
+        (20.0, 20.0),
+        Env::new(true, 1.0),
+    );
+    rt_zero.frame(0.0);
+    assert_eq!(
+        rt_zero.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).count(),
+        0,
+        "collinear crisp triangles must be skipped"
+    );
+    let buf_zero = cpu_render(&rt_zero, 20.0, 20.0, 1.0);
+    assert!(buf_zero.chunks_exact(4).all(|px| px == WHITE), "zero-height crisp canvas paints nothing");
 }

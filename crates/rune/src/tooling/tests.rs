@@ -283,7 +283,7 @@ fn window_resizes_move_the_headless_viewport_on_the_virtual_clock() {
     std::fs::write(&script, r#"[{"t": 0.1, "type": "tap", "key": "grow"}]"#).unwrap();
     let viewport = |name: &str, instant: bool, at: &str| {
         let spec = AppSpec::new("resize", (300.0, 400.0), || false, |_, _| crate::el().key("root").w_full().h_full()
-            .child(crate::el().key("grow").size(50.0, 50.0).on_press_tx(|instant: &mut bool, tx| {
+            .child(crate::el().key("grow").size(50.0, 50.0).on_press(|instant: &mut bool, tx: &mut Tx| {
                 if *instant { tx.resize_window_instant((300.0, 600.0)) } else { tx.resize_window((300.0, 600.0)) }
             })));
         let tree = dir.join(format!("{name}.json"));
@@ -478,18 +478,20 @@ fn desktop_composites_each_window_at_its_frame_with_a_shadow() {
         let snap = dir.join(name);
         let args = ["--desktop", backdrop.to_str().unwrap(), "--script", script.to_str().unwrap(),
             "--scale", "2", "--at", "0.5", "--snap", snap.to_str().unwrap()];
-        crate::try_run_windows_with_args(crate::RunOptions::default(), args.map(String::from), move |displays| {
+        let run = crate::try_run_windows_with_args_report(crate::RunOptions::default(), args.map(String::from), move |displays| {
             assert_eq!(displays[0].size, (240, 160), "one display the backdrop's size");
             [crate::WindowSpec::new("back", fill()).state(red).options(crate::WindowOptions {
                 position: Some((40, 40)), physical_size: Some((100, 60)), ..Default::default()
-            }), crate::WindowSpec::new("panel", fill()).state(blue).configured_options(crate::WindowOptions {
-                borderless: true, position: Some((160, 100)), physical_size: Some((40, 40)), ..Default::default()
-            }.macos(crate::MacWindowOptions::default().shadow(false)))]
-        }).unwrap();
-        std::fs::read(snap).unwrap()
+            }), crate::WindowSpec::new("panel", fill()).state(blue).options(
+                crate::WindowOptions::default().borderless(true).position((160, 100)).physical_size((40, 40)).macos(|m| m.shadow(false)),
+            )]
+        }).unwrap().expect("desktop run returns headless report");
+        (std::fs::read(snap).unwrap(), run)
     };
-    let bytes = render("a.png");
-    assert_eq!(bytes, render("b.png"), "byte-identical across runs");
+    let (bytes, first_run) = render("a.png");
+    let (second_bytes, run) = render("b.png");
+    assert_eq!(bytes, second_bytes, "byte-identical across runs");
+    assert!(!std::ptr::eq(first_run, run), "consecutive runs return distinct reports");
     let png = ::image::load_from_memory(&bytes).unwrap().into_rgba8();
     let px = |x: u32, y: u32| png.get_pixel(x, y).0;
     assert_eq!(png.dimensions(), (240, 160));
@@ -503,7 +505,7 @@ fn desktop_composites_each_window_at_its_frame_with_a_shadow() {
     assert!(below[0] < 112 && below[0] == below[2], "a soft shadow under the window: {below:?}");
     assert_eq!(px(180, 146), [128, 128, 128, 255], "no shadow when the window asks for none");
     assert_eq!(px(4, 156), [128, 128, 128, 255], "the backdrop elsewhere");
-    let run = headless_run().unwrap();
+    assert!(headless_run().is_none(), "try_run_windows_with_args_report must not leave headless_run() latched");
     assert_eq!(run.desktop(), Some(backdrop.as_path()));
     let frames = run.windows_at(0.5);
     let back = frames.iter().find(|f| f.key == "back").unwrap();
@@ -548,10 +550,10 @@ fn desktop_case(name: &str, script: &str, at: f64, extra: &[&str], windows: impl
     let mut args = vec!["--desktop", backdrop.to_str().unwrap(), "--script", script_path.to_str().unwrap(),
         "--scale", "2", "--fps", "10", "--at", &at, "--snap", snap.to_str().unwrap()];
     args.extend_from_slice(extra);
-    crate::try_run_windows_with_args(crate::RunOptions::default(), args.into_iter().map(String::from).collect::<Vec<_>>(), move |_| windows()).unwrap();
+    let run = crate::try_run_windows_with_args_report(crate::RunOptions::default(), args.into_iter().map(String::from).collect::<Vec<_>>(), move |_| windows()).unwrap().unwrap();
     let png = ::image::open(&snap).unwrap().into_rgba8();
     std::fs::remove_dir_all(&dir).unwrap();
-    (png, headless_run().unwrap())
+    (png, run)
 }
 
 /// Window pixels at (20, 20) to (120, 80) of the output, and at (160, 40) to (220, 100).
@@ -580,7 +582,7 @@ fn desktop_frame_shows_what_a_handler_did_to_another_window_that_frame() {
     assert_eq!(*KEYED.lock().unwrap(), ["launcher"]);
     let p = png.get_pixel(70, 50).0;
     assert!(p[1] > 245 && p[0] < 10, "the note changed in this frame: {p:?}");
-    assert_eq!((focus_of(&run, 0.1, "notes"), focus_of(&run, 0.1, "launcher")), ((true, true), (false, false)));
+    assert_eq!((focus_of(run, 0.1, "notes"), focus_of(run, 0.1, "launcher")), ((true, true), (false, false)));
 }
 
 #[test]
@@ -594,8 +596,8 @@ fn desktop_window_closing_itself_on_blur_closes_in_that_frame() {
         let (a, _) = pair("a", RED, Some(handle), |b, _| b.focus(), left());
         vec![a.on_focus(|_, focused, tx| if !focused { tx.close_window() }).boxed(), b.boxed()]
     });
-    assert_eq!(focus_of(&run, 0.1, "a"), (true, true));
-    assert_eq!((focus_of(&run, 0.2, "a"), focus_of(&run, 0.2, "b")), ((false, false), (true, true)));
+    assert_eq!(focus_of(run, 0.1, "a"), (true, true));
+    assert_eq!((focus_of(run, 0.2, "a"), focus_of(run, 0.2, "b")), ((false, false), (true, true)));
     assert_eq!(png.get_pixel(40, 50).0, [128, 128, 128, 255], "a is gone from the frame");
 
     // The last shown window closes; losing the keyboard, it opens `c`, which shows at once.
@@ -605,7 +607,7 @@ fn desktop_window_closing_itself_on_blur_closes_in_that_frame() {
         let a = a.on_focus(|p, focused, _| if !focused && let Some(c) = &p.other { c.open() });
         vec![c.boxed(), a.boxed()]
     });
-    assert_eq!((focus_of(&run, 0.1, "a"), focus_of(&run, 0.1, "c")), ((false, false), (true, true)));
+    assert_eq!((focus_of(run, 0.1, "a"), focus_of(run, 0.1, "c")), ((false, false), (true, true)));
     let p = png.get_pixel(190, 70).0;
     assert!(p[2] > 245 && p[0] < 10, "c draws in that frame: {p:?}");
 }
@@ -627,12 +629,12 @@ fn desktop_click_on_the_backdrop_deactivates_the_app_until_it_refocuses() {
     let tree: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(tree["windows"][0]["focused"], json!(false), "--tree reports no focus while inactive");
-    assert_eq!(focus_of(&run, 0.0, "a"), (true, true));
-    assert_eq!(focus_of(&run, 0.2, "a"), (true, false));
+    assert_eq!(focus_of(run, 0.0, "a"), (true, true));
+    assert_eq!(focus_of(run, 0.2, "a"), (true, false));
     assert!(KEYED.lock().unwrap().is_empty(), "keys while inactive go to another app");
 
     let (_, run) = desktop_case("inactive", script, 0.5, &[], || vec![pair("a", RED, None, |_, _| {}, left()).0.boxed()]);
-    assert_eq!(focus_of(&run, 0.3, "a"), (true, true));
+    assert_eq!(focus_of(run, 0.3, "a"), (true, true));
     assert_eq!(*KEYED.lock().unwrap(), ["a"], "only the key after refocusing lands");
 }
 
@@ -648,7 +650,7 @@ fn desktop_click_through_window_never_takes_the_keyboard() {
         let (a, _) = pair("a", RED, Some(handle), |hud, _| { hud.open(); hud.focus(); }, left());
         vec![a.boxed(), hud.boxed()]
     });
-    assert_eq!((focus_of(&run, 0.1, "a"), focus_of(&run, 0.1, "hud")), ((true, true), (true, false)));
+    assert_eq!((focus_of(run, 0.1, "a"), focus_of(run, 0.1, "hud")), ((true, true), (true, false)));
     assert_eq!(*KEYED.lock().unwrap(), ["a", "a"]);
 }
 
@@ -666,7 +668,7 @@ fn open_other(p: &mut Pair, visible: bool, tx: &mut crate::Tx) -> bool {
 
 /// A `keep_running` window that closes on any key, with `hook` as its `on_reopen`.
 fn closer_with(name: &'static str, color: crate::Color, other: Option<crate::AppHandle<Pair>>,
-    hook: fn(&mut Pair, bool, &mut crate::Tx) -> bool, options: crate::ConfiguredWindowOptions) -> (crate::AnyWindowSpec, crate::AppHandle<Pair>) {
+    hook: fn(&mut Pair, bool, &mut crate::Tx) -> bool, options: crate::WindowOptions) -> (crate::AnyWindowSpec, crate::AppHandle<Pair>) {
     let spec = AppSpec {
         on_key: Some(|_: &mut Pair, _: &crate::KeyEvent, tx: &mut crate::Tx| { tx.close_window(); true }),
         ..AppSpec::new("closer", (1.0, 1.0), || Pair { name: "", color: crate::Color::TRANSPARENT, other: None, act: |_, _| {} },
@@ -674,11 +676,11 @@ fn closer_with(name: &'static str, color: crate::Color, other: Option<crate::App
     };
     let app = crate::App::new(spec).init(move || Pair { name, color, other, act: |_, _| {} }).keep_running().on_reopen(hook);
     let handle = app.handle();
-    (crate::WindowSpec::from_app(name, app).configured_options(options).boxed(), handle)
+    (crate::WindowSpec::from_app(name, app).options(options).boxed(), handle)
 }
 
 /// `closer_with` that records reopens, handling them when `handles`.
-fn closer(name: &'static str, color: crate::Color, handles: bool, options: crate::ConfiguredWindowOptions) -> crate::AnyWindowSpec {
+fn closer(name: &'static str, color: crate::Color, handles: bool, options: crate::WindowOptions) -> crate::AnyWindowSpec {
     closer_with(name, color, None, if handles { handle } else { record }, options).0
 }
 
@@ -693,10 +695,10 @@ fn reopen_case(script: &str, accessory: bool, windows: impl FnOnce() -> Vec<crat
     std::fs::write(&script_path, script).unwrap();
     let args = ["--desktop", backdrop.to_str().unwrap(), "--script", script_path.to_str().unwrap(),
         "--scale", "2", "--fps", "10", "--tree", tree.to_str().unwrap()];
-    let options = crate::RunOptions { accessory, ..Default::default() };
-    crate::try_run_windows_with_args(options, args.map(String::from), move |_| windows()).unwrap();
+    let options = crate::RunOptions { accessory };
+    let run = crate::try_run_windows_with_args_report(options, args.map(String::from), move |_| windows()).unwrap().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    headless_run().unwrap()
+    run
 }
 
 #[test]
@@ -706,8 +708,8 @@ fn desktop_reopen_shows_the_window_closed_last_with_the_keyboard() {
     // Enter closes `b` (on top, with the keyboard), then `a`; reopening brings back `a`.
     let script = r#"[{"t": 0.1, "type": "key", "name": "Enter"}, {"t": 0.2, "type": "key", "name": "Enter"},
         {"t": 0.3, "reopen": true}]"#;
-    let run = reopen_case(script, false, || vec![closer("a", RED, false, left().macos(Default::default())),
-        closer("b", BLUE, false, right().macos(Default::default()))]);
+    let run = reopen_case(script, false, || vec![closer("a", RED, false, left()),
+        closer("b", BLUE, false, right())]);
     assert_eq!((focus_of(run, 0.2, "a"), focus_of(run, 0.2, "b")), ((false, false), (false, false)));
     assert_eq!((focus_of(run, 0.3, "a"), focus_of(run, 0.3, "b")), ((true, true), (false, false)));
     assert_eq!(*REOPENED.lock().unwrap(), [("a", false), ("b", false)], "every hook runs, before the default");
@@ -719,8 +721,8 @@ fn desktop_reopen_with_a_window_showing_changes_nothing() {
     if !crate::render::Gpu::test_adapter_available() { return; }
     let _turn = headless_run::test_turn();
     let script = r#"[{"t": 0.1, "type": "key", "name": "Enter"}, {"t": 0.2, "reopen": true}]"#;
-    let run = reopen_case(script, false, || vec![closer("a", RED, false, left().macos(Default::default())),
-        closer("b", BLUE, false, right().macos(Default::default()))]);
+    let run = reopen_case(script, false, || vec![closer("a", RED, false, left()),
+        closer("b", BLUE, false, right())]);
     assert_eq!((focus_of(run, 0.2, "a"), focus_of(run, 0.2, "b")), ((true, true), (false, false)));
     assert_eq!(*REOPENED.lock().unwrap(), [("a", true), ("b", true)]);
 }
@@ -734,8 +736,8 @@ fn desktop_reopen_default_sees_what_the_hooks_did() {
     let script = r#"[{"t": 0.1, "type": "tap", "x": 30, "y": 25}, {"t": 0.2, "type": "key", "name": "Enter"},
         {"t": 0.3, "type": "key", "name": "Enter"}, {"t": 0.4, "reopen": true}]"#;
     let run = reopen_case(script, false, || {
-        let (a, handle) = closer_with("a", RED, None, record, left().macos(Default::default()));
-        let (b, _) = closer_with("b", BLUE, Some(handle), open_other, right().macos(Default::default()));
+        let (a, handle) = closer_with("a", RED, None, record, left());
+        let (b, _) = closer_with("b", BLUE, Some(handle), open_other, right());
         vec![a, b]
     });
     assert_eq!((focus_of(run, 0.3, "a"), focus_of(run, 0.3, "b")), ((false, false), (false, false)), "both closed");
@@ -748,7 +750,7 @@ fn desktop_reopen_hook_that_handles_it_skips_the_default() {
     if !crate::render::Gpu::test_adapter_available() { return; }
     let _turn = headless_run::test_turn();
     let script = r#"[{"t": 0.1, "type": "key", "name": "Enter"}, {"t": 0.2, "reopen": true}]"#;
-    let run = reopen_case(script, false, || vec![closer("a", RED, true, left().macos(Default::default()))]);
+    let run = reopen_case(script, false, || vec![closer("a", RED, true, left())]);
     assert_eq!(focus_of(run, 0.2, "a"), (false, false));
     assert_eq!(*REOPENED.lock().unwrap(), [("a", false)]);
 }
@@ -759,14 +761,13 @@ fn desktop_reopen_never_brings_back_a_launcher_or_an_accessory_app_window() {
     let _turn = headless_run::test_turn();
     // The launcher closes last, so a launcher-blind rule would pick it; `a` comes back.
     let launcher = || {
-        let mut options = crate::WindowOptions::launcher_panel();
         let (position, physical_size) = (right().position, right().physical_size);
-        options.options = crate::WindowOptions { visible: true, position, physical_size, ..options.options };
+        let options = crate::WindowOptions { visible: true, position, physical_size, ..crate::WindowOptions::launcher_panel() };
         closer("launcher", BLUE, false, options)
     };
     let script = r#"[{"t": 0.1, "type": "tap", "x": 30, "y": 25}, {"t": 0.2, "type": "key", "name": "Enter"},
         {"t": 0.3, "type": "tap", "x": 95, "y": 35}, {"t": 0.4, "type": "key", "name": "Enter"}, {"t": 0.5, "reopen": true}]"#;
-    let run = reopen_case(script, false, move || vec![closer("a", RED, false, left().macos(Default::default())), launcher()]);
+    let run = reopen_case(script, false, move || vec![closer("a", RED, false, left()), launcher()]);
     assert_eq!((focus_of(run, 0.4, "a"), focus_of(run, 0.4, "launcher")), ((false, false), (false, false)), "both closed");
     assert_eq!((focus_of(run, 0.5, "a"), focus_of(run, 0.5, "launcher")), ((true, true), (false, false)));
 
@@ -777,7 +778,7 @@ fn desktop_reopen_never_brings_back_a_launcher_or_an_accessory_app_window() {
 
     // An accessory app's hooks run, but nothing comes back.
     let script = r#"[{"t": 0.1, "type": "key", "name": "Enter"}, {"t": 0.2, "reopen": true}]"#;
-    let run = reopen_case(script, true, || vec![closer("a", RED, false, left().macos(Default::default()))]);
+    let run = reopen_case(script, true, || vec![closer("a", RED, false, left())]);
     assert_eq!(focus_of(run, 0.2, "a"), (false, false));
     assert_eq!(*REOPENED.lock().unwrap(), [("a", false)]);
 }
@@ -947,7 +948,7 @@ fn trace_all_names_unkeyed_elements_and_reports_what_animated() {
 #[test]
 fn the_window_title_starts_from_the_spec_and_follows_set_title() {
     fn view(_: &u32, _: &mut Cx<u32>) -> El {
-        crate::el().size(100.0, 100.0).on_press_tx(|n: &mut u32, tx| { *n += 1; tx.set_title(format!("Notes {}", *n % 2)); })
+        crate::el().size(100.0, 100.0).on_press(|n: &mut u32, tx: &mut Tx| { *n += 1; tx.set_title(format!("Notes {}", *n % 2)); })
     }
     let spec = AppSpec::new("Notes", (100.0, 100.0), || 0, view);
     let mut rt = runtime_for(&spec, 0, (100.0, 100.0), Env { scale: 1.0, system_dark: true }, std::sync::Arc::new(|| {}));

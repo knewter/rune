@@ -46,9 +46,15 @@ impl Stops {
         Stops { n: n as u8, c }
     }
     /// From sRGB hex colours (0xRRGGBB).
+    /// Converted straight into the inline array (the same first `MAX_STOPS`, the same black
+    /// stop when empty as [`Stops::new`]), with no heap list between.
     pub fn hex(hex: &[u32]) -> Stops {
-        let v: Vec<Rgb> = hex.iter().map(|h| rgb(*h)).collect();
-        Stops::new(&v)
+        let mut c = [Rgb([0.0; 3]); MAX_STOPS];
+        for (d, h) in c.iter_mut().zip(hex) {
+            *d = rgb(*h);
+        }
+        let n = hex.len().clamp(1, MAX_STOPS) as u8;
+        Stops { n, c }
     }
     pub fn as_slice(&self) -> &[Rgb] {
         &self.c[..self.n as usize]
@@ -278,7 +284,9 @@ impl FillParams {
 
     /// Whether the fill draws nothing on a shape of this rect, at any time.
     pub(crate) fn draws_nothing(&self, r: Rect) -> bool {
-        !(self.intensity > 0.0) || !(self.border.is_finite() && self.border >= 0.0) || !(r.w > 0.0) || !(r.h > 0.0)
+        // A NaN intensity or extent draws nothing, as `!(x > 0.0)` did.
+        let empty = |x: f32| x.is_nan() || x <= 0.0;
+        empty(self.intensity) || !(self.border.is_finite() && self.border >= 0.0) || empty(r.w) || empty(r.h)
     }
 }
 

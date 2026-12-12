@@ -30,6 +30,7 @@ fn step_one(state: &mut WebGpuRecovery, seq: &mut Seq, event: WebGpuRecoveryEven
 #[test]
 fn software_adapter_rejection_applies_only_to_cpu_first_auto() {
     assert!(reject_software_adapters(WebStart::CpuFirst));
+    assert!(!reject_software_adapters(WebStart::CpuFirstGpu));
     assert!(!reject_software_adapters(WebStart::GpuFirst));
     assert!(!reject_software_adapters(WebStart::CpuOnly));
 }
@@ -47,8 +48,9 @@ fn software_and_fallback_adapters_are_detected_and_rejected_when_enabled() {
 
     for sw in [&fallback_cpu, &swiftshader, &llvmpipe, &lavapipe, &warp, &gl_cpu] {
         assert!(is_software_adapter(sw), "expected software adapter for {sw:?}");
-        assert!(check_adapter(sw, true).is_err(), "CpuFirst must reject {sw:?}");
-        assert!(check_adapter(sw, false).is_ok(), "GpuFirst must accept {sw:?}");
+        assert!(check_adapter(sw, reject_software_adapters(WebStart::CpuFirst)).is_err(), "CpuFirst must reject {sw:?}");
+        assert!(check_adapter(sw, reject_software_adapters(WebStart::CpuFirstGpu)).is_ok(), "CpuFirstGpu must accept {sw:?}");
+        assert!(check_adapter(sw, reject_software_adapters(WebStart::GpuFirst)).is_ok(), "GpuFirst must accept {sw:?}");
     }
     for hw in [&hardware, &opaque_hw] {
         assert!(!is_software_adapter(hw), "hardware adapter misclassified: {hw:?}");
@@ -240,5 +242,115 @@ fn gpu_fallback_types_and_app_builder_expose_stage_and_reason() {
     assert_eq!(
         *seen.borrow(),
         vec![(GpuFallbackStage::Init, "software/fallback GPU adapter rejected".into())],
+    );
+}
+
+/// The web host's `terminal_failed` and `terminal_poll_pending` as dev set and took them in
+/// `enter_terminal_gpu_loss` and `drain_terminal_wake`; calls nothing of `WebTerminal`'s.
+#[derive(Clone, Copy, Default)]
+struct DevTerminal {
+    failed: bool,
+    poll_pending: bool,
+}
+
+impl DevTerminal {
+    /// Whether this call latched (and so cancelled recovery, dropped the GPU and woke the app).
+    fn enter(&mut self) -> bool {
+        if self.failed { return false; }
+        self.failed = true;
+        self.poll_pending = true;
+        true
+    }
+    /// Whether a drained `Wake::App` polls.
+    fn app_wake(&mut self) -> bool { std::mem::take(&mut self.poll_pending) }
+}
+
+/// Every sequence of up to eight latch requests and drained app wakes: the latch latches, polls
+/// and reads failed exactly when dev's two flags did, after every event.
+#[test]
+fn the_web_terminal_latch_steps_as_dev_s_two_flags_did_on_every_sequence() {
+    let mut cases = 0;
+    for len in 0..=8u32 {
+        for bits in 0..(1u32 << len) {
+            cases += 1;
+            let (mut latch, mut dev) = (WebTerminal::default(), DevTerminal::default());
+            for i in 0..len {
+                let (event, effect, dev_did) = if bits >> i & 1 == 0 {
+                    (WebTerminalEvent::Enter, WebTerminalEffect::Latch, dev.enter())
+                } else {
+                    (WebTerminalEvent::AppWake, WebTerminalEffect::PollHidden, dev.app_wake())
+                };
+                let effects: Vec<_> = latch.step(event).into_iter().collect();
+                assert_eq!(effects == [effect], dev_did, "{event:?} at {i} of {bits:0len$b}", len = len as usize);
+                assert!(effects.len() <= 1);
+                assert_eq!(latch.failed(), dev.failed, "failed after {i} of {bits:0len$b}", len = len as usize);
+            }
+        }
+    }
+    assert_eq!(cases, (0..=8u32).map(|n| 1usize << n).sum::<usize>(), "every sequence walked");
+}
+
+#[test]
+fn a_latched_page_polls_once_and_stays_latched() {
+    let mut latch = WebTerminal::default();
+    assert!(!latch.failed());
+    assert!(latch.step(WebTerminalEvent::AppWake).is_empty(), "a live page's wake isn't the latch's");
+    assert_eq!(latch.step(WebTerminalEvent::Enter).into_iter().collect::<Vec<_>>(), [WebTerminalEffect::Latch]);
+    assert!(latch.step(WebTerminalEvent::Enter).is_empty(), "a second failure latches nothing more");
+    assert_eq!(latch.step(WebTerminalEvent::AppWake).into_iter().collect::<Vec<_>>(), [WebTerminalEffect::PollHidden]);
+    assert!(latch.step(WebTerminalEvent::AppWake).is_empty(), "the poll runs once");
+    assert!(latch.failed() && latch == WebTerminal::Latched);
+}
+
+#[test]
+fn error_overlay_shows_by_default_and_skips_when_host_owns_fallback() {
+    let base = ErrorOverlayContext {
+        document: false,
+        has_static_html: false,
+        fallback_prevented: false,
+        canvas_hidden_before: false,
+        canvas_hidden_after: false,
+        quitting: false,
+    };
+    assert!(should_show_error_overlay(base), "unhandled visible canvas still shows <pre data-rune-error>");
+    assert!(
+        should_show_error_overlay(ErrorOverlayContext { has_static_html: true, ..base }),
+        "non-document page is unaffected by [data-rune-static] alone",
+    );
+    assert!(
+        should_show_error_overlay(ErrorOverlayContext {
+            canvas_hidden_before: true,
+            canvas_hidden_after: true,
+            ..base
+        }),
+        "canvas already hidden before and after dispatch (e.g. inactive tab or closed <details>) still shows overlay",
+    );
+    assert!(
+        should_show_error_overlay(ErrorOverlayContext {
+            canvas_hidden_before: true,
+            canvas_hidden_after: false,
+            ..base
+        }),
+        "canvas revealed during dispatch still shows overlay",
+    );
+    assert!(
+        !should_show_error_overlay(ErrorOverlayContext { document: true, has_static_html: true, ..base }),
+        "web_document with [data-rune-static] skips overlay",
+    );
+    assert!(
+        !should_show_error_overlay(ErrorOverlayContext { fallback_prevented: true, ..base }),
+        "runegpufallback event.preventDefault() suppresses overlay",
+    );
+    assert!(
+        !should_show_error_overlay(ErrorOverlayContext {
+            canvas_hidden_before: false,
+            canvas_hidden_after: true,
+            ..base
+        }),
+        "canvas hidden or detached during fallback dispatch suppresses overlay",
+    );
+    assert!(
+        !should_show_error_overlay(ErrorOverlayContext { quitting: true, ..base }),
+        "app or island that called quit/unmount inside fallback hook skips overlay",
     );
 }

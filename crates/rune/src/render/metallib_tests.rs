@@ -1,3 +1,6 @@
+// The arguments are written as they would be passed by reference; the extra `&` is noise.
+#![allow(clippy::needless_borrow)]
+
 use super::*;
 
 /// Called by `scripts/precompile-metal-shaders.sh` (`--ignored --exact --nocapture`) to emit
@@ -58,7 +61,7 @@ fn precompiled_uber_metallib_is_fresh() {
     assert_eq!(
         fnv1a64(UBER_METALLIB),
         UBER_METALLIB_FNV64,
-        "crates/rune/src/shaders/uber.metallib does not match recorded hash; run scripts/precompile-metal-shaders.sh"
+        "crates/rune-render/src/shaders/uber.metallib does not match recorded hash; run scripts/precompile-metal-shaders.sh"
     );
 
     #[cfg(target_os = "macos")]
@@ -75,10 +78,10 @@ fn precompiled_uber_metallib_is_fresh() {
         assert!(uber_abi_hash() == UBER_ABI_FNV64
             && options_hash == UBER_MSL_OPTIONS_FNV64
             && wgsl_hash == UBER_WGSL_BLAKE3,
-            "MSL is byte-identical; no Xcode or metallib regeneration needed. Paste these lines into crates/rune/src/render/uber/metallib_hash.rs:\n\
-pub(super) const UBER_ABI_FNV64: u64 = 0x{:016x};\n\
-pub(super) const UBER_MSL_OPTIONS_FNV64: u64 = 0x{options_hash:016x};\n\
-pub(super) const UBER_WGSL_BLAKE3: &str = \"{wgsl_hash}\";", uber_abi_hash());
+            "MSL is byte-identical; no Xcode or metallib regeneration needed. Paste these lines into crates/rune-render/src/uber/metallib_hash.rs:\n\
+pub const UBER_ABI_FNV64: u64 = 0x{:016x};\n\
+pub const UBER_MSL_OPTIONS_FNV64: u64 = 0x{options_hash:016x};\n\
+pub const UBER_WGSL_BLAKE3: &str = \"{wgsl_hash}\";", uber_abi_hash());
 
         // Perturbing WGSL or vertex layout must change the hash so staleness cannot hide.
         let mut altered_wgsl = wgsl.to_owned();
@@ -96,7 +99,7 @@ pub(super) const UBER_WGSL_BLAKE3: &str = \"{wgsl_hash}\";", uber_abi_hash());
     {
         assert!(UBER_NATIVE_METALLIB.starts_with(b"MTLB") && UBER_NATIVE_METALLIB.len() > 1024);
         assert_eq!(fnv1a64(UBER_NATIVE_METALLIB), UBER_NATIVE_METALLIB_FNV64,
-            "crates/rune/src/shaders/uber_native.metallib does not match recorded hash; run scripts/precompile-metal-shaders.sh");
+            "crates/rune-render/src/shaders/uber_native.metallib does not match recorded hash; run scripts/precompile-metal-shaders.sh");
         assert_eq!(native_uber_msl_hash(&native_uber_msl(&wgsl)).to_hex().as_str(), UBER_NATIVE_MSL_BLAKE3,
             "the Metal backend's MSL or its compile flags changed; run scripts/precompile-metal-shaders.sh");
     }
@@ -110,7 +113,7 @@ fn precompiled_builtin_and_windfoil_metallibs_match_rune_wgsl() {
     if std::env::var_os("RUNE_METAL_CAPTURE").is_some() {
         return;
     }
-    let windfoil_hash_rs = include_str!("uber/windfoil_hash.rs");
+    let windfoil_hash_rs = include_str!("../../../rune-render/src/uber/windfoil_hash.rs");
     let expected_windfoil = format!("WINDFOIL_WGSL_BLAKE3: &str = \"{}\";", super::super::uber_wgsl::WINDFOIL_BLAKE3);
     assert!(
         windfoil_hash_rs.contains(&expected_windfoil),
@@ -127,17 +130,14 @@ fn precompiled_builtin_and_windfoil_metallibs_match_rune_wgsl() {
     let recorded: Vec<&str> = sources_block.split('"').skip(1).step_by(2).collect();
     assert!(!recorded.is_empty(), "builtin_table.rs SOURCES must not be empty");
 
-    let clip = include_str!("../shaders/clip.wgsl");
-    let shader = include_str!("../shaders/shader.wgsl");
-    let springs = include_str!("../../../rune-gpu/src/springs.wgsl");
-    let rune_shaders: [(&str, String); 7] = [
+    let clip = include_str!("../../../rune-render/src/shaders/clip.wgsl");
+    let rune_shaders: [(&str, String); 6] = [
         ("rune/uber (classic)", super::super::uber_wgsl::classic().to_owned()),
-        ("rune/backdrop_blur.wgsl", include_str!("../shaders/backdrop_blur.wgsl").to_owned()),
-        ("rune/backdrop_composite.wgsl", format!("{clip}\n{}", include_str!("../shaders/backdrop_composite.wgsl"))),
-        ("rune/layer_blur.wgsl", include_str!("../shaders/layer_blur.wgsl").to_owned()),
+        ("rune/backdrop_blur.wgsl", include_str!("../../../rune-render/src/shaders/backdrop_blur.wgsl").to_owned()),
+        ("rune/backdrop_composite.wgsl", format!("{clip}\n{}", include_str!("../../../rune-render/src/shaders/backdrop_composite.wgsl"))),
+        ("rune/layer_blur.wgsl", include_str!("../../../rune-render/src/shaders/layer_blur.wgsl").to_owned()),
         ("rune-media/video.wgsl", include_str!("../../../rune-media/src/native_surface/video.wgsl").to_owned()),
-        ("rune/surface_alpha.wgsl", include_str!("../shaders/surface_alpha.wgsl").to_owned()),
-        ("rune/uber+springs", format!("{clip}\n{shader}\n{springs}")),
+        ("rune/surface_alpha.wgsl", include_str!("../../../rune-render/src/shaders/surface_alpha.wgsl").to_owned()),
     ];
     for (name, wgsl) in &rune_shaders {
         let hash = super::super::builtin_wgsl_hash(wgsl);
@@ -158,7 +158,10 @@ fn semantic_fingerprint_tracks_descriptors_not_source_text() {
     changed[0].visibility = wgpu::ShaderStages::VERTEX;
     assert_ne!(layout_hash(&changed, &vertex, primitive), baseline);
     changed = entries;
-    changed[0].binding = 4;
+    changed[0].binding = 9;
+    assert_ne!(layout_hash(&changed, &vertex, primitive), baseline);
+    changed = entries;
+    changed[4].ty = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering);
     assert_ne!(layout_hash(&changed, &vertex, primitive), baseline);
     let mut changed_vertex = uber_vertex_layout();
     changed_vertex.array_stride += 16;
@@ -177,12 +180,11 @@ fn semantic_fingerprint_tracks_descriptors_not_source_text() {
     changed_primitive = primitive;
     changed_primitive.topology = wgpu::PrimitiveTopology::TriangleList;
     assert_ne!(layout_hash(&entries, &vertex, changed_primitive), baseline);
-    let groups = [None, None];
-    let mut layout = uber_pipeline_layout(&groups, false);
+    let groups = [None];
+    let mut layout = uber_pipeline_layout(&groups);
     layout.immediate_size = 16;
     assert_ne!(descriptor_hash(&entries, &vertex, primitive, layout.bind_group_layouts.len(), layout.immediate_size), baseline);
-    let layout = uber_pipeline_layout(&groups, true);
-    assert_ne!(descriptor_hash(&entries, &vertex, primitive, layout.bind_group_layouts.len(), layout.immediate_size), baseline);
+    assert_ne!(descriptor_hash(&entries, &vertex, primitive, 2, 0), baseline);
     // Labels, comments, and unrelated Rust source are deliberately not inputs.
     assert_eq!(layout_hash(&entries, &vertex, primitive), baseline);
     #[cfg(target_os = "macos")]
@@ -206,13 +208,13 @@ fn uber_shader_loads_precompiled_metallib_and_falls_back_cleanly() {
         "Metal device must enable PASSTHROUGH_SHADERS"
     );
 
-    let before = METALLIB_LOADS.with(std::cell::Cell::get);
+    let before = thread_loads();
     let _r_on = with_metallib_enabled(true, || Renderer::new(&gpu.device, OFFSCREEN_FORMAT));
-    let after_on = METALLIB_LOADS.with(std::cell::Cell::get);
+    let after_on = thread_loads();
     assert_eq!(after_on, before + 1, "Renderer::new must load precompiled uber.metallib on macOS");
 
     let _r_off = with_metallib_enabled(false, || Renderer::new(&gpu.device, OFFSCREEN_FORMAT));
-    let after_off = METALLIB_LOADS.with(std::cell::Cell::get);
+    let after_off = thread_loads();
     assert_eq!(after_off, after_on, "disabled metallib must fall back to WGSL");
 
     assert!(
@@ -254,9 +256,9 @@ fn native_backend_loads_its_metallib_and_falls_back_cleanly() {
     use super::super::{Gpu, OFFSCREEN_FORMAT, Renderer};
 
     let Some(gpu) = Gpu::test_on(crate::gpu::metal::instance()) else { return };
-    let before = METALLIB_LOADS.with(std::cell::Cell::get);
+    let before = thread_loads();
     let _on = with_metallib_enabled(true, || Renderer::new(&gpu.device, OFFSCREEN_FORMAT));
-    assert_eq!(METALLIB_LOADS.with(std::cell::Cell::get), before + 1, "Renderer::new must load uber_native.metallib");
+    assert_eq!(thread_loads(), before + 1, "Renderer::new must load uber_native.metallib");
 
     assert!(try_uber_metallib(&gpu.device, UBER_METALLIB, UBER_WGSL_BLAKE3, |_| ()).is_none(),
         "wgpu-hal's vertex-pulling library must not load on Rune's backend");
@@ -286,7 +288,7 @@ fn pipeline_linkage_failure_retries_wgsl_without_uncaptured_error() {
 
     let Some(gpu) = Gpu::test_headless_wgpu() else { return };
     let renderer = with_metallib_enabled(false, || Renderer::new(&gpu.device, OFFSCREEN_FORMAT));
-    let before = METALLIB_LOADS.with(std::cell::Cell::get);
+    let before = thread_loads();
     let mut attempts = 0;
     let (_shader, _pipeline) = with_metallib_enabled(true, || {
         uber_shader_and_pipeline(&gpu.device, |shader| {
@@ -301,7 +303,7 @@ fn pipeline_linkage_failure_retries_wgsl_without_uncaptured_error() {
         .expect("WGSL fallback succeeds")
     });
     assert_eq!(attempts, 2, "a loaded library can still fail at pipeline creation");
-    assert_eq!(METALLIB_LOADS.with(std::cell::Cell::get), before,
+    assert_eq!(thread_loads(), before,
         "a failed pipeline must not retain the passthrough shader");
 }
 
@@ -314,9 +316,10 @@ fn metallib_and_wgsl_render_identical_pixels() {
     #[cfg(target_os = "windows")]
     use super::super::dxbc::with_dxbc_enabled as with_precompiled;
     use super::super::{
-        Blend, Gpu, Instance, KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_RECT,
-        KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT_LINEAR,
-        Offscreen, Renderer, pack_fade,
+        Blend, ClipCurve, Gpu, Instance, KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE, KIND_INSET,
+        KIND_RADIAL,
+        KIND_RECT, KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, LayerSpec, NO_CLIP,
+        OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, pack_fade,
     };
     use crate::{
         pixels::ImageAtlas,
@@ -424,6 +427,17 @@ fn metallib_and_wgsl_render_identical_pixels() {
                     clip: NO_CLIP,
                     ..Instance::zeroed()
                 },
+                // Conic gradient
+                Instance {
+                    rect: [8.0, 82.0, 24.0, 24.0],
+                    radii: [6.0; 4],
+                    fill: [0.9, 0.2, 0.3, 1.0],
+                    border: [0.2, 0.4, 0.95, 1.0],
+                    params: [0.0, KIND_RADIAL, 0.0, 1.0],
+                    uv: [12.0, 12.0, -1.0, 0.4],
+                    clip: NO_CLIP,
+                    ..Instance::zeroed()
+                },
                 // Glyph + image
                 Instance {
                     rect: [12.0, 86.0, 16.0, 16.0],
@@ -453,6 +467,7 @@ fn metallib_and_wgsl_render_identical_pixels() {
                     blend: Blend::PlusLighter,
                     blur: 0.0,
                     clip_radius: 6.0,
+                    clip_curve: ClipCurve::Circular,
                 },
             ));
             instances.push(Instance {

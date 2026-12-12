@@ -25,16 +25,14 @@ fn gi_section(src: &str, name: &str) -> String {
 fn glass_section(src: &str, name: &str) -> String {
     let (main, pyr) = src.split_once("// ---- pyramid ----").unwrap_or((src, ""));
     if name == "pyramid" {
-        format!(
-            "@vertex\nfn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {{\n    let uv = vec2<f32>(f32((vi << 1u) & 2u), f32(vi & 2u));\n    return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);\n}}\n{pyr}"
-        )
+        pyr.to_string()
     } else {
         main.to_string()
     }
 }
 
 /// Cross-platform, GPU-free freshness guard: runs on Windows, Linux and macOS and fails as soon
-/// as any built-in WGSL shader in `rune`, `rune-media`, `rune-gpu`, `rune-fx` or `rune-light`
+/// as any built-in WGSL shader in `rune`, `rune-media`, `rune-fx` or `rune-light`
 /// drifts from `crates/rune-gpu/src/metal/builtin_table.rs`.
 #[test]
 fn every_builtin_shader_source_matches_precompiled_table() {
@@ -62,23 +60,23 @@ fn every_builtin_shader_source_matches_precompiled_table() {
     let recorded: Vec<&str> = sources_block.split('"').skip(1).step_by(2).collect();
     assert!(!recorded.is_empty(), "builtin_table.rs SOURCES must not be empty");
 
-    let clip = include_str!("../../rune/src/shaders/clip.wgsl");
-    let shader = include_str!("../../rune/src/shaders/shader.wgsl");
-    let springs = include_str!("../../rune-gpu/src/springs.wgsl");
+    let clip = include_str!("../../rune-render/src/shaders/clip.wgsl");
+    let shader = include_str!("../../rune-render/src/shaders/shader.wgsl");
     let fx_common = include_str!("../../rune-fx/src/shaders/common.wgsl");
     let light_common = include_str!("../src/shaders/common.wgsl");
     let gi = include_str!("../src/shaders/gi.wgsl");
     let glass = include_str!("../src/shaders/glass.wgsl");
 
     let mut shaders: Vec<(&str, String)> = vec![
-        // rune + rune-media + rune-gpu
+        // rune + rune-media
         ("rune/uber (classic)", format!("{clip}\n{shader}")),
-        ("rune/backdrop_blur.wgsl", include_str!("../../rune/src/shaders/backdrop_blur.wgsl").to_owned()),
-        ("rune/backdrop_composite.wgsl", format!("{clip}\n{}", include_str!("../../rune/src/shaders/backdrop_composite.wgsl"))),
-        ("rune/layer_blur.wgsl", include_str!("../../rune/src/shaders/layer_blur.wgsl").to_owned()),
+        ("rune/backdrop_blur.wgsl", include_str!("../../rune-render/src/shaders/backdrop_blur.wgsl").to_owned()),
+        ("rune/backdrop_composite.wgsl", format!("{clip}\n{}", include_str!("../../rune-render/src/shaders/backdrop_composite.wgsl"))),
+        ("rune/layer_blur.wgsl", include_str!("../../rune-render/src/shaders/layer_blur.wgsl").to_owned()),
+        ("rune/blur_atlas.wgsl", include_str!("../../rune-render/src/shaders/blur_atlas.wgsl").to_owned()),
+        ("rune/blur_atlas_composite.wgsl", format!("{clip}\n{}", include_str!("../../rune-render/src/shaders/blur_atlas_composite.wgsl"))),
         ("rune-media/video.wgsl", include_str!("../../rune-media/src/native_surface/video.wgsl").to_owned()),
-        ("rune/surface_alpha.wgsl", include_str!("../../rune/src/shaders/surface_alpha.wgsl").to_owned()),
-        ("rune/uber+springs", format!("{clip}\n{shader}\n{springs}")),
+        ("rune/surface_alpha.wgsl", include_str!("../../rune-render/src/shaders/surface_alpha.wgsl").to_owned()),
         // rune-fx
         ("rune-fx/glow.wgsl", format!("{clip}\n{fx_common}\n{}", include_str!("../../rune-fx/src/shaders/glow.wgsl"))),
         ("rune-fx/pulse.wgsl", format!("{clip}\n{fx_common}\n{}", include_str!("../../rune-fx/src/shaders/pulse.wgsl"))),

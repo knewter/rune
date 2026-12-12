@@ -17,6 +17,10 @@ impl LandingHolds {
     pub(in crate::runtime) fn holds(&self, id: NodeId) -> bool {
         !self.0.is_empty() && self.0.contains(&id)
     }
+
+    pub(super) fn rest(&mut self) {
+        crate::runtime::rest::shrink_set(&mut self.0, 16);
+    }
 }
 
 impl tracks::MotionState {
@@ -29,20 +33,21 @@ impl tracks::MotionState {
         &mut self,
         nodes: &[Node],
         old_nodes: &[Node],
-        seen: &[bool],
+        seen: &crate::runtime::paint::state::BitVec,
         scene: &Scene,
         animated: bool,
         reduced_motion: bool,
         held: &mut Vec<bool>,
+        last: &mut paint_tracks::Finder,
     ) -> Vec<(usize, f32)> {
         held.clear();
         let mut out = Vec::new();
         if !animated || reduced_motion {
             return out;
         }
-        let mut last = paint_tracks::Finder::default();
+        last.rewind();
         for (i, n) in nodes.iter().enumerate() {
-            if !n.vis.cold.get().is_some_and(|c| c.hold_landing) || !scene.contains(n.id) {
+            if !n.vis.cold.get().is_some_and(|c| c.hold_landing) || n.has_live_rect() || !scene.contains(n.id) {
                 continue;
             }
             let Some(drawn) = scene.get(n.id, prop::FRAME) else { continue };
@@ -54,7 +59,8 @@ impl tracks::MotionState {
             let present: Vec<usize> = (i + 1..end)
                 .filter(|&c| {
                     let cid = nodes[c].id;
-                    nodes[c].parent == Some(i)
+                    nodes[c].parent() == Some(i)
+                        && !nodes[c].has_live_rect()
                         && scene.contains(cid)
                         && !matches!(scene.phase(cid), Some(PresencePhase::Exiting { .. }))
                 })
@@ -74,12 +80,12 @@ impl tracks::MotionState {
     }
 
     /// Whether old node `o`, or anything under it, drew in the last build.
-    fn drew(old_nodes: &[Node], seen: &[bool], o: usize) -> bool {
+    fn drew(old_nodes: &[Node], seen: &crate::runtime::paint::state::BitVec, o: usize) -> bool {
         seen.len() == old_nodes.len() && (o..subtree_end(old_nodes, o)).any(|j| seen[j])
     }
 }
 
 /// One past the last node of `i`'s subtree.
 fn subtree_end(nodes: &[Node], i: usize) -> usize {
-    (i + 1..nodes.len()).find(|&j| nodes[j].parent < Some(i)).unwrap_or(nodes.len())
+    (i + 1..nodes.len()).find(|&j| nodes[j].parent() < Some(i)).unwrap_or(nodes.len())
 }

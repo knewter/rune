@@ -3,6 +3,8 @@
 //! restoring a minimised window, and whether the frame shown is already drawn.
 
 use crate::machine::Effects;
+#[cfg(not(target_arch = "wasm32"))]
+use super::{Cover, Life};
 
 /// What brings the window on screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +26,9 @@ pub(in crate::window) enum Found {
     /// A window off screen: hidden, or not shown yet.
     Hidden { minimized: bool },
     Shown { covered: bool, minimized: bool },
+    /// An existing Wayland toplevel with confirmed `Cover::System` (`xdg_toplevel` v6
+    /// `SUSPENDED`): reveal/activation keeps the cover until the compositor clears `SUSPENDED`.
+    ShownSuspended,
 }
 
 /// What a reveal does, in order.
@@ -48,6 +53,9 @@ pub(in crate::window) enum RevealEffect {
     Settle,
     /// It's on screen and uncovered; `live` unless it stays minimised (`Runtime::set_live_visible`).
     Shown { live: bool },
+    /// Keeps an existing Wayland window's confirmed `Cover::System` (`SUSPENDED`) intact with
+    /// `live = false` across reveal/activation until the compositor clears `SUSPENDED`.
+    KeepSystemCover,
     /// The frame a resting wake asked for won't stand for its poll.
     CancelTimerFrame,
     /// Publishes the native window number.
@@ -66,6 +74,15 @@ impl Reveal {
         let (hidden, covered, minimized) = match found {
             Found::Missing => {
                 if self != Reveal::Cached { out.extend([ReadSystem, Create]); }
+                return out;
+            }
+            Found::ShownSuspended => {
+                if self == Reveal::Cached {
+                    out.extend([OrderIn { focus: true }, Shown { live: true }, CancelTimerFrame, Number, RedrawIfMoving]);
+                } else {
+                    out.extend([ReadSystem, Place, KeepSystemCover, CancelTimerFrame, Number]);
+                    if self == Reveal::Open { out.push(Focus); }
+                }
                 return out;
             }
             Found::Hidden { minimized } => (true, false, minimized),
@@ -90,6 +107,72 @@ impl Reveal {
         out.push(Redraw);
         out
     }
+}
+
+/// Classifies an existing native window for [`Reveal::effects`].
+///
+/// On Wayland, an already-shown toplevel with confirmed `Cover::System` (`xdg_toplevel` v6
+/// `SUSPENDED`) maps to [`Found::ShownSuspended`] so `show()` / `open()` / `activate()` keep the
+/// cover until the compositor clears `SUSPENDED` (a denied `xdg_activation_v1` request emits no
+/// follow-up configure). Speculative `Cover::Surface`, non-Wayland platforms, and hidden/unopened
+/// windows retain standard reveal semantics.
+#[cfg(not(target_arch = "wasm32"))]
+pub(in crate::window) fn found_for_window(life: Life, minimized: bool, wayland: bool) -> Found {
+    match life {
+        Life::Shown { sight } if wayland && sight.has(Cover::System) => Found::ShownSuspended,
+        Life::Shown { sight } => Found::Shown { covered: sight.covered(), minimized },
+        _ => Found::Hidden { minimized },
+    }
+}
+
+/// What [`Host::resume`](crate::window::host::Host::resume) does for a window at launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::window) enum ResumeAction {
+    /// macOS launcher panel: create hidden and prepare its cached frame; reveal immediately
+    /// only when `open_at_start && visible`.
+    Launcher { reveal: bool },
+    /// Open (create) the native window at launch.
+    Open,
+    /// Defer native window creation until the first `open()` or `show()` (`App::windowless`,
+    /// or `WindowOptions::default().visible(false)` on Wayland, where there is no hidden toplevel).
+    Defer,
+}
+
+/// Decides whether `Host::resume` creates a native window at launch or defers creation.
+///
+/// Wayland has no hidden toplevel (`winit`'s Wayland `set_visible` is a no-op, so
+/// `create_window` immediately creates an `xdg_toplevel` that compositors and docks list).
+/// Matching the Wayland hide/close path ("unmap by destroying, recreate on open"),
+/// `WindowOptions::default().visible(false)` defers creation on Wayland until the first `open()` or
+/// `show()`, while X11, macOS, and Windows continue creating `visible: false` windows hidden at
+/// launch.
+pub(in crate::window) const fn resume_action(
+    launcher: bool,
+    open_at_start: bool,
+    visible: bool,
+    wayland: bool,
+) -> ResumeAction {
+    if launcher {
+        ResumeAction::Launcher { reveal: open_at_start && visible }
+    } else if open_at_start && (visible || !wayland) {
+        ResumeAction::Open
+    } else {
+        ResumeAction::Defer
+    }
+}
+
+/// Whether a newly created native window should map visibly.
+///
+/// A macOS launcher panel always creates hidden so its first frame renders at alpha zero.
+/// Any other window created after startup (`started == true`, including a windowless,
+/// Wayland-deferred, hidden-destroyed, or released window on its first `open()` / `show()`)
+/// maps visibly; a launch-time creation (`started == false`) follows `WindowOptions::visible`.
+pub(in crate::window) const fn create_visible(
+    launcher: bool,
+    started: bool,
+    option_visible: bool,
+) -> bool {
+    !launcher && (started || option_visible)
 }
 
 #[cfg(test)]

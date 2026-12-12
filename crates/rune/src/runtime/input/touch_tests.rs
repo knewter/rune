@@ -1,5 +1,5 @@
 use super::*;
-use crate::{ScrollSpec, col, el};
+use crate::{ScrollSpec, Tx, col, el};
 
 #[derive(Default)]
 struct S { taps: Vec<usize>, drags: Vec<f32> }
@@ -95,7 +95,7 @@ fn a_finger_past_the_slop_picks_one_mode_with_only_its_own_data() {
     rt.touch(1, TouchPhase::Started, 100.0, 200.0, 0.0);
     assert_eq!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Pending { scroll: Some(list), edge: [None; 4], tap_focus: true }), "pending, it holds the viewport under it");
     rt.touch(1, TouchPhase::Moved, 100.0, 150.0, 0.01);
-    assert_eq!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Pan { scroll: list, horizontal: false }));
+    assert_eq!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Pan { scroll: list, horizontal: false, origin: PanOrigin::Pressed }));
     rt.touch(1, TouchPhase::Ended, 100.0, 150.0, 0.02);
     rt.touch(2, TouchPhase::Started, 20.0, 20.0, 1.0);
     rt.touch(2, TouchPhase::Moved, 60.0, 20.0, 1.01);
@@ -570,6 +570,7 @@ fn simulate_hold(
 #[test]
 fn host_contextmenu_and_fallback_table_never_double_fires_and_survives_wrong_platform_guess() {
     // (live_guess, host_contextmenu_at, lift_at, expected_fires, expected_fire_time)
+    #[allow(clippy::type_complexity)]
     let cases: &[(bool, Option<f64>, f64, usize, Option<f64>)] = &[
         // Android Short (500 ms), Linux desktop (650 ms), Android Medium (1100 ms), Android Long (1600 ms):
         // browser contextmenu fires once at the browser's own timing; fallback never double-fires.
@@ -734,7 +735,7 @@ fn focus_touch_view(s: &FocusTouchState, _: &mut Cx<FocusTouchState>) -> El {
                 .child(
                     el().key("focus_other_btn")
                         .size(80.0, 36.0)
-                        .on_press_tx(|s: &mut FocusTouchState, tx| {
+                        .on_press(|s: &mut FocusTouchState, tx: &mut Tx| {
                             s.focus_btn_taps += 1;
                             tx.focus("other", true);
                         }),

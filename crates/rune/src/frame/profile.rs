@@ -31,20 +31,28 @@ mod enabled {
         /// Raw thread-CPU units per phase (cycles on Windows, ns on Unix), converted in
         /// [`take`] so phases timed before Windows knows the cycles' rate convert once it does.
         static CPU_RAW: Cell<[u64; PHASES]> = const { Cell::new([0; PHASES]) };
+        static ALLOCATIONS: Cell<[(u64, u64); PHASES]> = const { Cell::new([(0, 0); PHASES]) };
     }
 
-    pub(crate) struct Scope(Phase, Instant, Option<ThreadCpuMark>, bool);
+    pub(crate) struct Scope(Phase, Instant, Option<ThreadCpuMark>, bool, (u64, u64));
     impl Scope {
         pub(crate) fn new(phase: Phase) -> Self {
             let staged = crate::frame::stage::active();
             if staged {
                 crate::frame::stage::emit_phase(phase, crate::frame::stage::StageBoundary::Begin);
             }
-            Self(phase, crate::time::now(), thread_cpu_mark(), staged)
+            Self(phase, crate::time::now(), thread_cpu_mark(), staged, allocation_mark())
         }
     }
     impl Drop for Scope {
         fn drop(&mut self) {
+            let end = allocation_mark();
+            ALLOCATIONS.with(|allocations| {
+                let mut row = allocations.get();
+                row[self.0 as usize].0 += end.0 - self.4.0;
+                row[self.0 as usize].1 += end.1 - self.4.1;
+                allocations.set(row);
+            });
             let wall_ms = self.1.elapsed().as_secs_f64() * 1000.0;
             if self.3 {
                 crate::frame::stage::emit_phase(self.0, crate::frame::stage::StageBoundary::End);
@@ -74,6 +82,14 @@ mod enabled {
             out[PHASES + i] = raw_cpu_ns(raw[i]).map_or(0.0, |ns| ns / 1e6);
         }
         out
+    }
+
+    fn allocation_mark() -> (u64, u64) {
+        (procwatch::alloc::thread_allocations(), procwatch::alloc::thread_allocated_bytes().unwrap_or(0))
+    }
+
+    pub(super) fn take_allocations() -> [(u64, u64); PHASES] {
+        ALLOCATIONS.replace([(0, 0); PHASES])
     }
 }
 
@@ -110,25 +126,37 @@ pub(crate) struct Log {
 impl Log {
     pub(crate) fn new(frames: usize) -> Self {
         install_text_hook();
-        let out = std::env::var_os("RUNE_FRAME_LOG").map(|path| {
-            let file = std::fs::File::create(&path).unwrap_or_else(|e| panic!("RUNE_FRAME_LOG {}: {e}", path.to_string_lossy()));
-            std::io::BufWriter::new(file)
+        Self::open(std::env::var_os("RUNE_FRAME_LOG").map(std::path::PathBuf::from), frames)
+    }
+
+    /// Opens `path` as the JSON-lines log, or says why it could not and logs nothing: a folder
+    /// that is gone, a read-only disk or a full one must not end a profiling run. The row
+    /// capacity is bounded, so an enormous frame count grows the list as it goes instead of
+    /// asking for it all at once.
+    pub(crate) fn open(path: Option<std::path::PathBuf>, frames: usize) -> Self {
+        let out = path.and_then(|path| match std::fs::File::create(&path) {
+            Ok(file) => Some(std::io::BufWriter::new(file)),
+            Err(error) => {
+                eprintln!("rune: RUNE_FRAME_LOG {}: {error}", path.display());
+                None
+            }
         });
-        Self { rows: Vec::with_capacity(frames), out }
+        Self { rows: Vec::with_capacity(frames.min(65_536)), out }
     }
 
     pub(crate) fn push(&mut self, row: Row) {
-        if let Some(out) = self.out.as_mut() {
-            use std::io::Write;
-            let p = &row.phases;
-            let mut line = serde_json::json!({
-                "k": self.rows.len(), "ms": row.update_ms + row.encode_ms, "cpu_ms": row.cpu_ms, "events": row.events, "update_ms": row.update_ms, "encode_ms": row.encode_ms,
-                "view_cpu": p[PHASES], "commit_cpu": p[PHASES + 1], "layout_cpu": p[PHASES + 2], "text_cpu": p[PHASES + 3],
-                "paint_cpu": p[PHASES + 4], "apply_cpu": p[PHASES + 5], "allocations": row.allocations,
-                "commits": row.commits, "shaped": row.shaped, "animating": row.animating,
-            });
-            if row.commits > 0 { line["why"] = crate::runtime::CommitWhy::names(row.why).into(); }
-            writeln!(out, "{line}").expect("RUNE_FRAME_LOG write");
+        if self.out.is_some() {
+            let k = self.rows.len();
+            let wrote = self
+                .out
+                .as_mut()
+                .is_some_and(|out| write_row(out, k, &row).is_ok());
+            if !wrote {
+                eprintln!(
+                    "rune-frame-profile: the frame log stopped taking writes; keeping the summary only"
+                );
+                self.out = None;
+            }
         }
         self.rows.push(row);
     }
@@ -173,9 +201,46 @@ impl Log {
                 "resident": mem.as_ref().map(|m| m.resident),
                 "heap_live": mem.as_ref().and_then(|m| m.heap.as_ref()).map(|h| h.live),
             });
-            writeln!(out, "{line}").and_then(|()| out.flush()).expect("RUNE_FRAME_LOG write");
+            if let Err(error) = writeln!(out, "{line}").and_then(|()| out.flush()) {
+                eprintln!("rune-frame-profile: could not close the frame log: {error}");
+            }
         }
     }
+}
+
+/// Streams one frame's JSON line without a per-frame `serde_json::Value` tree. Keys stay in the
+/// sorted order `serde_json::json!` printed them in, numbers go through `serde_json` (a non-finite
+/// one is `null`), and `why` follows only frames that committed.
+#[cfg(feature = "frame-profile")]
+fn write_row(out: &mut dyn std::io::Write, k: usize, row: &Row) -> std::io::Result<()> {
+    fn num(out: &mut dyn std::io::Write, key: &str, value: Option<f64>) -> std::io::Result<()> {
+        write!(out, ",\"{key}\":")?;
+        serde_json::to_writer(out, &value).map_err(std::io::Error::from)
+    }
+    let p = &row.phases;
+    write!(
+        out,
+        "{{\"allocations\":{},\"animating\":{}",
+        row.allocations, row.animating
+    )?;
+    num(out, "apply_cpu", Some(p[PHASES + 5]))?;
+    num(out, "commit_cpu", Some(p[PHASES + 1]))?;
+    write!(out, ",\"commits\":{}", row.commits)?;
+    num(out, "cpu_ms", row.cpu_ms)?;
+    num(out, "encode_ms", Some(row.encode_ms))?;
+    write!(out, ",\"events\":{},\"k\":{k}", row.events)?;
+    num(out, "layout_cpu", Some(p[PHASES + 2]))?;
+    num(out, "ms", Some(row.update_ms + row.encode_ms))?;
+    num(out, "paint_cpu", Some(p[PHASES + 4]))?;
+    write!(out, ",\"shaped\":{}", row.shaped)?;
+    num(out, "text_cpu", Some(p[PHASES + 3]))?;
+    num(out, "update_ms", Some(row.update_ms))?;
+    num(out, "view_cpu", Some(p[PHASES]))?;
+    if row.commits > 0 {
+        out.write_all(b",\"why\":")?;
+        serde_json::to_writer(&mut *out, &crate::runtime::CommitWhy::names(row.why))?;
+    }
+    out.write_all(b"}\n")
 }
 
 /// Wall then CPU milliseconds per phase (view, commit, layout, text, paint, apply) on this thread
@@ -184,6 +249,14 @@ impl Log {
 pub fn take_frame_phases() -> [f64; 2 * PHASES] {
     install_text_hook();
     take()
+}
+
+/// Allocation calls and requested bytes per phase (view, commit, layout, text, paint, apply)
+/// on this thread since the last call. Requires `procwatch::alloc::Counting` as the global
+/// allocator; otherwise both counts are zero. Nested phases overlap, just like the timings.
+#[cfg(feature = "frame-profile")]
+pub fn take_frame_allocations() -> [(u64, u64); PHASES] {
+    enabled::take_allocations()
 }
 
 /// This thread's CPU clock in milliseconds. On Windows its first call waits (at most 50 ms) for the
@@ -292,22 +365,40 @@ thread_local! {
     static TEXT_SCOPES: std::cell::RefCell<Vec<Scope>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+const TEXT_TOKEN_PROFILE: crate::text::profile::Token = 1;
+const TEXT_TOKEN_STAGE_ONLY: crate::text::profile::Token = 2;
+
 fn enter_text_phase() -> crate::text::profile::Token {
     #[cfg(not(feature = "frame-profile"))]
-    if !crate::tooling::perf_warn::budget::on()
-        && !crate::tooling::interaction::active()
-        && !crate::frame::stage::active()
     {
-        return 0;
+        let need_profile =
+            crate::tooling::perf_warn::budget::on() || crate::tooling::interaction::active();
+        if !need_profile {
+            if !crate::frame::stage::active() {
+                return 0;
+            }
+            crate::frame::stage::emit(
+                crate::frame::stage::FrameStage::Text,
+                crate::frame::stage::StageBoundary::Begin,
+            );
+            return TEXT_TOKEN_STAGE_ONLY;
+        }
     }
-    TEXT_SCOPES.with_borrow_mut(|scopes| scopes.push(Scope::new(Phase::Text)));
-    1
+    let scope = Scope::new(Phase::Text);
+    TEXT_SCOPES.with_borrow_mut(|scopes| scopes.push(scope));
+    TEXT_TOKEN_PROFILE
 }
 
-fn exit_text_phase(_token: crate::text::profile::Token) {
-    TEXT_SCOPES.with_borrow_mut(|scopes| {
-        scopes.pop();
-    });
+fn exit_text_phase(token: crate::text::profile::Token) {
+    if token == TEXT_TOKEN_STAGE_ONLY {
+        crate::frame::stage::emit(
+            crate::frame::stage::FrameStage::Text,
+            crate::frame::stage::StageBoundary::End,
+        );
+        return;
+    }
+    let scope = TEXT_SCOPES.with_borrow_mut(|scopes| scopes.pop());
+    drop(scope);
 }
 
 fn enter_text_stage(stage: crate::text::profile::TextStage) -> crate::text::profile::Token {

@@ -7,13 +7,19 @@ description = "GPU-rendered Rust UI framework (wgpu, winit) with keyed element t
 autotests = false
 
 [features]
-default = ["accessibility", "dbus", "embedded-fonts", "hunspell", "metal-backend", "ogg-audio", "png", "svg", "wayland-csd-title", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-text/default"]
+default = ["accessibility", "dbus", "embedded-fonts", "hunspell", "jspi", "macos-media", "media", "metal-backend", "pdf-preview", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "web-video", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Disable when AppSpec::fonts supplies the app's own fonts to omit
 # the bytes (about 1.25 MB native).
 embedded-fonts = ["rune-text/embedded-fonts"]
+# Web (`wasm32`): enable JS Promise Integration (JSPI) task fibers (`rune::task::start_runners`,
+# `rune::task::wait`, `rune::task::sleep`). Automatically compiled out when building with
+# `target_feature = "atomics"`, where `js-sys` omits `jspi_block_on_promise`. Off (for example with
+# `default-features = false`), `start_runners` is a no-op, `can_wait` returns `false`, `wait`
+# returns `None`, and task work runs in 8 ms timer slices. No effect on native targets.
+jspi = ["rune-core/jspi"]
 # Fall back to WebGL2 on wasm32 when WebGPU is unavailable.
-webgl = ["wgpu/webgl"]
+webgl = ["wgpu/webgl", "rune-render/webgl"]
 # Agent tooling in release builds: `--snap`, `--tree`, `--script`, `--trace`, `--strip`, `--video`,
 # `--html`, `--desktop`, `--native --trace` and the other dev flags `run` takes from the command line
 # (README, "Agent tooling"), plus auto-enabling interaction timing from a loopback
@@ -34,10 +40,10 @@ keys-overlay = ["tooling"]
 # dictionaries either way. Other native platforms always link the word dictionaries.
 segmenter-dictionaries = ["rune-text/segmenter-dictionaries"]
 # Headless benchmark instrumentation; ordinary builds contain no phase clocks.
-frame-profile = ["tooling", "dep:procwatch"]
+frame-profile = ["tooling", "rune-render/frame-profile"]
 # A measuring build's heap dumps (procwatch's `alloc-sites`) also list the GPU device's allocations.
-alloc-sites = ["dep:procwatch", "procwatch/alloc-sites", "wgpu/counters"]
-# Native Open, Save and folder dialogs: rfd on macOS and Windows, the XDG desktop portal over zbus on Linux.
+alloc-sites = ["procwatch/alloc-sites", "wgpu/counters", "rune-render/alloc-sites"]
+# Native Open, Save and folder dialogs: rfd / AppKit NSOpenPanel on macOS, Win32 IFileDialog on Windows, the XDG desktop portal over zbus on Linux.
 native-file-dialog = ["dep:rfd", "dbus"]
 hot = ["dep:subsecond", "dep:dioxus-devtools"]
 # macOS: let an overlay set its element's cursor while its app isn't frontmost. macOS ignores
@@ -64,17 +70,48 @@ windows-system-material = [
     "windows/Win32_System_WinRT_Composition",
     "windows/Win32_System_WinRT_Graphics_Direct2D",
 ]
-# macOS: play Ogg (Vorbis, Opus) and WebM/Matroska audio, which AVFoundation can't read, by
-# decoding it in Rust (symphonia, opuscule) and handing AVPlayer the PCM. Off, those clips
-# fail at once with a clear message.
-ogg-audio = ["rune-media/ogg-audio"]
+# Video and audio playback (`Player`, `AudioOutput`, `AudioClip`, `Recorder`), media probing and
+# thumbnails (`probe_media`, `Thumbnails`), and zero-copy native surfaces (`NativeSurface`,
+# `El::native_surface`, `El::video`, `Frame::surface_texture`) via `rune-media`. On by default;
+# disable with `default-features = false` when an app never shows a `NativeSurface` or plays/records
+# media so `rune-media` and its native surface/video pipeline are not linked. `SurfaceFit`,
+# `SurfacePlace`, and `ColorInfo` stay available via `rune-image`.
+media = ["dep:rune-media", "rune-render/media"]
+# Opt-in pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
+# WebM/Matroska, FLAC, AIFF, and WAV) via `symphonia` and `opuscule`. Off by default so minimal
+# windows avoid compiling the audio codec crates; uncompressed WAV and raw PCM stay available.
+audio-decode = ["media", "rune-media?/audio-decode"]
+# macOS: video playback (`Player`), media probing (`probe_media`), thumbnail extraction
+# (`Thumbnails`), and microphone recording (`Recorder`) via AVFoundation and CoreMedia. Off
+# (for example with `default-features = false`), AVFoundation and CoreMedia are not linked,
+# saving dirty `__DATA` footprint on apps that do not play or record media. No effect elsewhere.
+macos-media = ["media", "rune-media?/macos-media"]
+# Opt-in macOS support for playing Ogg (Vorbis, Opus) and WebM/Matroska audio, which AVFoundation
+# can't read, by decoding it in Rust (symphonia, opuscule) and handing AVPlayer the PCM. Off by
+# default so minimal builds avoid compiling symphonia and opuscule; those clips fail at once with
+# a clear message until enabled.
+ogg-audio = ["macos-media", "rune-media?/ogg-audio"]
+# Native and WASI: opt-in WOFF2 font container decoding (`"wOF2"`) via `brotli-decompressor` in
+# `AppSpec::fonts`, `FontConfig`, and `rune::text::{add_font, decode_woff2}`. Off by default on
+# native targets so minimal windows omit `brotli-decompressor` (and its 122 KB static dictionary);
+# browser `wasm32` always enables WOFF2 decoding for fetched web fonts.
+woff2 = ["rune-text/woff2"]
+# Web (`wasm32`): play video and audio (`Player`) through hidden `<video>`/`<audio>` elements
+# and composite decoded video frames in Rune's GPU video pass (WebGPU and WebGL2). Off (for
+# example with `default-features = false`), `SurfaceRenderer`, `video.wgsl` and the web media
+# backend are omitted so size-constrained web builds pay zero bytes. No effect on native targets.
+web-video = ["media", "rune-media?/web-video"]
 # Web (`wasm32`): decode PNG, APNG and ICNS bytes and convert embedded ICC profiles in Rust
 # (`image/png`, `png`, `moxcms`). Off (for example with `default-features = false`), `wasm32`
 # decodes PNG and ICNS through the browser's `createImageBitmap` (with native ICC conversion),
 # encodes `ClipboardImage::from_rgba` / `DragImage::from_rgba` with a tiny stored-block PNG
 # writer, and omits `image`, `png`, `fdeflate`/`flate2`/`miniz_oxide` and `moxcms`. No effect
 # on native targets, which always link the Rust raster codecs.
-png = ["rune-image/png", "dep:image", "dep:png"]
+png = ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:image", "dep:png"]
+# macOS: bounded off-UI-thread PDF page rasterization (`PdfPreview`) backed by system CoreGraphics
+# (`CGPDFDocument` / `CGBitmapContext`). Off or on non-macOS targets, `PdfPreview` returns
+# `PdfPreviewError::Unsupported`.
+pdf-preview = ["rune-image/pdf-preview"]
 # SVG and SVGZ images (`ImageCache::svg`, `file`, `load_mime`, and `load` on sniffed SVG bytes), and
 # scalable Linux app icons, rasterized by resvg. Off, those images resolve to `Image::error`.
 svg = ["rune-image/svg", "rune-text/svg"]
@@ -82,6 +119,20 @@ svg = ["rune-image/svg", "rune-text/svg"]
 # dav1d; animated AVIF (`avis`) is rejected natively. Off, AVIF bytes resolve to `Image::error`.
 # No effect on web, where the browser decodes AVIF.
 avif = ["rune-image/avif"]
+# JPEG XL images (`ImageCache::load` on JPEG XL bytes), decoded natively by `jxl-oxide` (pure
+# Rust) with orientation, ICC/colour-space conversion to sRGB, and per-load pixel budgets handled
+# inside Rune; animated JPEG XL renders its first frame. Off, JPEG XL bytes resolve to
+# `Image::error`. No effect on web, where the browser decodes JPEG XL.
+jxl = ["rune-image/jxl"]
+# OpenEXR stills (`ImageCache::load`, `file`, and `file_scaled_with_limits` on `.exr` bytes),
+# decoded natively via `image/exr` (pure Rust, single-threaded with `rayon` off) with linear-to-
+# sRGB encoding and per-load `ImageLimits` budgets. Off, EXR bytes resolve to `Image::error` and
+# no `exr` crate is linked. No effect on web.
+exr = ["rune-image/exr"]
+# HEIF/HEIC stills (`ImageCache::load` on HEIF/HEIC bytes), decoded natively via runtime-loaded
+# system `libheif` (`libheif.so.1` / `libheif.1.dylib` / `heif.dll`) with no compile-time C
+# headers required. Off, HEIF/HEIC bytes resolve to `Image::error`. No effect on web.
+heif = ["rune-image/heif"]
 # Linux and web (`wasm32`): spell check text fields (`El::spellcheck`) against Hunspell
 # dictionaries via `spellbook` (MPL-2.0) and `unicode-segmentation` (installed system dictionaries
 # on Linux, fetched `spell/<tag>.aff`/`.dic` files on web). Off (for example with
@@ -89,63 +140,92 @@ avif = ["rune-image/avif"]
 # dictionary loader are not compiled and `El::spellcheck` falls back to a no-op on Linux and web.
 # No effect on Windows (`ISpellChecker`) or macOS (`NSSpellChecker`).
 hunspell = ["rune-spell/hunspell"]
+# Linux/Wayland: draw Adwaita client-side window frames and buttons on compositors without
+# server-side decorations (such as GNOME), via `winit/wayland-csd-adwaita-notitle` (`sctk-adwaita`
+# and `tiny-skia`). On by default and implied by `wayland-csd-title`. Disable with
+# `default-features = false` to omit `sctk-adwaita` in custom-chrome (`App::titlebar` / borderless)
+# Linux builds, or re-enable without `wayland-csd-title` for size-minimal system-decorated builds
+# that want titleless Adwaita frames without `ab_glyph`. No effect on other platforms or
+# compositors that draw server-side decorations.
+wayland-csd-frame = ["winit/wayland-csd-adwaita-notitle"]
 # Linux/Wayland: render window titles in `sctk-adwaita`'s client-side headerbar on compositors
 # without server-side decorations (such as GNOME), via `winit/wayland-csd-adwaita` (`ab_glyph`,
 # `ttf-parser`, and a 31 KB fallback Cantarell font). On by default so plain system-decorated
-# windows show their `AppSpec` / `Window::set_title` title out of the box. Disable with
-# `default-features = false` (keeping `wayland-csd-adwaita-notitle` frames and buttons without
-# `ab_glyph` or the fallback font) for custom-titlebar or size-minimal Linux builds. No effect on
-# other platforms or compositors that draw server-side decorations.
-wayland-csd-title = ["winit/wayland-csd-adwaita"]
+# windows show their `AppSpec` / `Window::set_title` title out of the box; implies
+# `wayland-csd-frame`. Disable with `default-features = false` (optionally re-enabling
+# `wayland-csd-frame` alone for titleless Adwaita frames without `ab_glyph`) for custom-chrome or
+# size-minimal Linux builds. No effect on other platforms or compositors that draw server-side
+# decorations.
+wayland-csd-title = ["wayland-csd-frame", "winit/wayland-csd-adwaita"]
 # Linux desktop services over D-Bus (zbus over async-io): the desktop's light or dark preference
 # (the Settings portal), the system tray (`Tray`), global shortcuts on Wayland (the
 # GlobalShortcuts portal), the Secret Service (`rune::credentials`) and, with `native-file-dialog`,
 # the FileChooser portal. Off, those D-Bus crates are not compiled for Rune's own services: a
 # window winit gives no theme draws dark, `Tray::new` returns `TrayError::Unsupported` on Linux, a
 # Wayland session's global shortcuts return `ShortcutError::Unsupported` (X11 shortcuts keep
-# working) and `Credentials::system` returns `CredentialError::Unsupported`. No effect on other
-# platforms.
+# working with the `x11` feature) and `Credentials::system` returns `CredentialError::Unsupported`.
+# No effect on other platforms.
 dbus = ["dep:async-channel", "dep:async-executor", "dep:async-io", "dep:futures-lite", "dep:serde", "dep:zbus"]
+# Linux and the BSDs: X11 windows (winit's X11 backend), the XWayland overlay fallback, X11 global
+# shortcuts, X11 window menus, WM state, aspect-ratio hints and pointer/display queries (x11rb),
+# and the clipboard through arboard. Off, none of them are built and no X library is linked:
+# windows and overlays are Wayland only, and the clipboard and primary-selection fallback go
+# through Wayland's data-control protocol (wl-clipboard-rs: text, HTML, files and PNG images).
+# No effect on other platforms.
+x11 = ["winit/x11", "dep:x11rb", "rune-transfer/x11"]
 # macOS and iOS: Rune's native Metal backend (research/34). Mac apps draw with it by default; an
 # app opts out with `App::gpu_backend(GpuBackend::Wgpu)`, or a launch with `RUNE_GPU_BACKEND=wgpu`,
 # and an app built with `default-features = false` draws with wgpu unless it adds this feature.
 # iOS apps keep wgpu unless they choose `GpuBackend::Metal`. It plugs in through wgpu's `custom`
 # backend, which Rune turns on for Apple targets alone. No effect on other platforms: its crates
 # are Apple-only dependencies.
-metal-backend = ["rune-gpu/metal-backend", "rune-media/metal-backend"]
+metal-backend = ["rune-gpu/metal-backend", "rune-media?/metal-backend", "rune-render/metal-backend"]
 # Every window and overlay exposes its elements to the OS accessibility API through AccessKit:
 # UI Automation on Windows, NSAccessibility on macOS, AT-SPI on Linux, AccessibilityNodeProvider
-# on Android (README, "Accessibility"). Nothing is built until an assistive client asks. Off, the
-# platform adapters aren't compiled; `Runtime::accessibility_tree` and `--tree` still report the tree.
+# on Android, and UIAccessibility on iOS (README, "Accessibility"). Nothing is built until an
+# assistive client asks. Off, the platform adapters aren't compiled; `Runtime::accessibility_tree`
+# and `--tree` still report the tree.
 accessibility = ["dep:accesskit_android", "dep:accesskit_windows", "dep:accesskit_macos", "dep:accesskit_unix"]
 # Use upstream `taffy::TaffyTree` instead of `rune_taffy::LayoutStore` for A/B benchmarks and parity checks.
 baseline-taffy = ["rune-taffy/baseline-taffy"]
+# `Tx::at` and `Tx::requested`, for calling an app's `poll` and handlers directly in tests.
+# Enable from `[dev-dependencies]` only.
+test-support = []
 # Live GPU resource counters (`Device::get_internal_counters`) for upload tests and `upload_bench`.
-test-gpu-counters = ["wgpu/counters"]
+test-gpu-counters = ["wgpu/counters", "rune-render/test-gpu-counters"]
 # GPU-free wgpu noop backend for Linux surface-failure and device-loss tests.
-test-gpu-noop = ["wgpu/noop"]
+test-gpu-noop = ["wgpu/noop", "rune-render/test-gpu-noop"]
+# The CoreText pixel comparison harness (`text::pixel_compare`) and its
+# `--example coretext_compare`: a development tool, off in every app build.
+text-compare = []
 
 [dependencies]
 # The accessibility tree's types; the platform adapters below come with `accessibility`.
 accesskit = "0.25.2"
-procwatch = { workspace = true, optional = true }
+procwatch = { workspace = true }
 subsecond = { version = "=0.7.10", optional = true }
 dioxus-devtools = { version = "=0.7.10", optional = true }
 rune-core = { workspace = true }
 rune-edit = { workspace = true }
 rune-gpu = { workspace = true }
 rune-image = { workspace = true }
-rune-media = { workspace = true }
+rune-media = { workspace = true, optional = true }
 rune-motion = { workspace = true }
+rune-paint = { workspace = true }
+rune-present = { workspace = true }
+rune-preview = { workspace = true }
+rune-render = { workspace = true }
 rune-spell = { workspace = true, default-features = false }
 rune-staging = { workspace = true }
 rune-taffy = { workspace = true }
 rune-text = { workspace = true }
+rune-transfer = { workspace = true }
 # Allow backend patch fixes; headless pixel equivalence guards the precompiled Metal path.
 wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
-# Keep Wayland client-side frames/buttons even with `default-features = false`; the default
-# `wayland-csd-title` feature adds `winit/wayland-csd-adwaita` for headerbar title rendering.
-winit = { workspace = true, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
+# Wayland client-side decorations are gated behind the default `wayland-csd-frame` and
+# `wayland-csd-title` features so custom-chrome Linux builds with `default-features = false`
+# omit `sctk-adwaita`.
+winit = { workspace = true, features = ["rwh_06", "wayland", "wayland-dlopen"] }
 taffy = { workspace = true, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }
 parley = { workspace = true, features = ["std"] }
 bytemuck = { workspace = true }
@@ -153,7 +233,6 @@ serde_json = { workspace = true }
 blake3 = { workspace = true }
 rustc-hash = { workspace = true }
 zeroize = { workspace = true }
-half = { workspace = true }
 unicode-segmentation = { workspace = true }
 
 [target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
@@ -165,19 +244,6 @@ image = { workspace = true, features = ["png"] }
 png = { workspace = true }
 pollster = { workspace = true }
 
-[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
-arboard = { version = "3.6", default-features = false, features = ["wayland-data-control"] }
-
-# The Wayland clipboard every compositor offers (`wl_data_device`, through the window's own
-# connection, `clipboard/wayland`): GNOME has no data-control protocol, so arboard falls back to
-# X11 there and finds nothing where no X display is reachable.
-[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
-sctk = { package = "smithay-client-toolkit", version = "0.20", default-features = false, features = ["calloop"] }
-
-# Pasted images on Windows and Linux; macOS reads the pasteboard's PNG or TIFF itself.
-[target.'cfg(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))'.dependencies]
-arboard = { version = "3.6", default-features = false, features = ["wayland-data-control", "image-data"] }
-
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 image = { workspace = true, features = ["png"], optional = true }
 png = { workspace = true, optional = true }
@@ -188,54 +254,83 @@ console_error_panic_hook = "0.1"
 wgpu = { workspace = true, features = ["webgpu"] }
 web-sys = { workspace = true, features = ["Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "CssStyleDeclaration", "MediaQueryList", "Node", "console"] }
 
-[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-rfd = { version = "0.17", optional = true, default-features = false }
-
 # Metal on macOS and iOS: present timing and system materials on macOS.
 [target.'cfg(target_vendor = "apple")'.dependencies]
 block2 = { workspace = true }
 objc2 = { workspace = true }
-objc2-core-foundation = { workspace = true, features = ["std", "CFArray", "CFCGTypes", "CFDictionary", "CFNumber", "CFPreferences", "CFString", "objc2"] }
-objc2-foundation = { workspace = true, features = ["std", "NSString"] }
+objc2-core-foundation = { workspace = true, features = ["std", "CFArray", "CFData", "CFCGTypes", "CFDictionary", "CFNumber", "CFPreferences", "CFString", "objc2"] }
+objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSDate", "NSLocale", "NSNotification", "NSString"] }
 objc2-metal = { workspace = true, features = ["std", "MTLDrawable", "block2", "objc2-core-foundation"] }
 # wgpu's Metal backend on Apple targets alone: off Apple, wgpu compiles neither `wgpu-hal/metal`
 # nor `naga/msl-out`.
 wgpu = { workspace = true, features = ["metal"] }
 
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2-foundation = { workspace = true, features = ["std", "block2", "NSArray", "NSBundle", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSItemProvider", "NSJSONSerialization", "NSNotification", "NSNull", "NSObject", "NSOperation", "NSProgress", "NSRange", "NSSet", "NSString", "NSURL", "NSUserActivity", "NSValue"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
-accesskit_macos = { version = "0.27.2", optional = true }
+# accesskit_macos as published plus `vendor/accesskit_macos.patch`: headings reach NSAccessibility
+# as AppKit's `AXHeading` with their level as the value (the published role, `Heading`, is none
+# VoiceOver knows), so VoiceOver's rotor and VO-Command-H find them and say their level; scroll
+# views reach it as AppKit's `AXScrollArea` instead of `AXUnknown`; `aria_current` as
+# WebKit/Chromium's `AXARIACurrent`; custom actions as `NSAccessibilityCustomAction` in
+# VoiceOver's Actions rotor; the accessibility children, focused element and hit test leave the
+# adapter alone off the main thread, which AppKit calls them on while the process queries itself,
+# and include native AppKit subviews on it (so an embedded `WKWebView` stays reachable); a field
+# past Rune's 64 KiB text-run limit keeps its line, string and selection ranges, answered from its
+# value; and a table cell's rows and columns reach AppKit (`AXRowIndexRange`, `AXColumnIndexRange`)
+# for a merged cell. Renamed to `rune-accesskit-macos` and depended on by path, as
+# `vendor/tiny-skia-path` is, not patched, so an app that builds Rune patches nothing of
+# AccessKit. Re-made by `scripts/vendor-accesskit-macos.sh <version>` when AccessKit is bumped.
+accesskit_macos = { package = "rune-accesskit-macos", path = "../../vendor/accesskit_macos", optional = true }
+rfd = { version = "0.17", optional = true, default-features = false }
 # Names for the interaction watchdog's stack samples (`tooling::interaction::stack`).
 rustc-demangle = "0.1"
-objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSAttributedString", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSObject", "NSRange", "NSValue", "NSProcessInfo", "NSString", "NSThread", "NSURL", "NSUserDefaults", "objc2-core-foundation"] }
-objc2-app-kit = { workspace = true, features = ["std", "bitflags", "objc2-core-foundation", "NSApplication", "NSButton", "NSCell", "NSColorSpace", "NSControl", "NSEvent", "NSFont", "NSFontDescriptor", "NSHapticFeedback", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWindow", "NSColor", "NSGraphics", "NSPanel", "NSScreen", "NSPasteboard", "NSPasteboardItem", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSGraphicsContext", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSAttributedString"] }
+objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSAttributedString", "NSCoder", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSKeyedArchiver", "NSNotification", "NSOperation", "block2", "NSObject", "NSRange", "NSValue", "NSProcessInfo", "NSString", "NSThread", "NSURL", "NSUserDefaults", "objc2-core-foundation"] }
+objc2-app-kit = { workspace = true, features = ["std", "bitflags", "objc2-core-foundation", "block2", "NSAccessibility", "NSAccessibilityProtocols", "NSAlert", "NSAnimation", "NSAnimationContext", "NSAppearance", "NSApplication", "NSButton", "NSCell", "NSColorSpace", "NSControl", "NSCursor", "NSDockTile", "NSEvent", "NSFont", "NSFontDescriptor", "NSHapticFeedback", "NSImageView", "NSLayoutConstraint", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPopUpButton", "NSPrintInfo", "NSPrintOperation", "NSResponder", "NSRunningApplication", "NSSavePanel", "NSScroller", "NSSharingService", "NSStackView", "NSText", "NSTextField", "NSTextStorage", "NSTextView", "NSUserInterfaceLayout", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWindow", "NSWindowRestoration", "NSWorkspace", "NSColor", "NSGraphics", "NSPanel", "NSScreen", "NSPasteboard", "NSPasteboardItem", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSFilePromiseProvider", "NSGraphicsContext", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSAttributedString"] }
 objc2-core-video = { workspace = true, features = ["std", "CVBase", "CVDisplayLink", "CVHostTime", "CVReturn", "objc2-core-graphics"] }
-objc2-core-graphics = { workspace = true, features = ["std", "CGColorSpace"] }
+objc2-core-graphics = { workspace = true, features = ["std", "CGColor", "CGColorSpace", "CGDataProvider", "CGImage", "objc2"] }
+objc2-metal = { workspace = true, features = ["MTLDevice"] }
 
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
+libloading = "0.8"
 raw-window-handle = "0.6"
-wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
-x11rb = { version = "0.13", features = ["shape", "xinput", "randr", "allow-unsafe-code", "dl-libxcb"] }
-xkbcommon = "0.9"
+x11rb = { version = "0.13", optional = true, features = ["shape", "xfixes", "xinput", "randr", "dri3", "shm", "allow-unsafe-code", "dl-libxcb"] }
+xkbcommon-dl = "0.4.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # DirectComposition handover (`platform::win32::dcomp_handover`), OLE drag and drop
 # (`drag_out::windows`, `platform::win32::drop_target`), jump lists and the taskbar button's
 # progress and badge (`platform::win32::{jump_list,taskbar}`).
-windows = { workspace = true, features = ["Foundation", "UI_ViewManagement", "Win32_Foundation", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_DirectComposition", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
+windows = { workspace = true, features = ["Foundation", "UI_ViewManagement", "Win32_Foundation", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_DirectComposition", "Win32_Graphics_DirectManipulation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_SystemServices", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
 # `#[windows::core::implement]` (the OLE drop target, `platform::win32::drop_target`) names this crate.
 windows-core = { workspace = true }
 # D3D12 alone: a machine without a hardware D3D12 adapter draws on WARP, D3D12's own software
 # adapter. Vulkan was only that fallback here, and it compiled in `ash`, `libloading` and the
 # Vulkan backend.
 wgpu = { workspace = true, features = ["dx12"] }
-accesskit_windows = { version = "0.35.2", optional = true }
+# accesskit_windows as published plus `vendor/accesskit_windows.patch`: headings and landmarks
+# reach UI Automation (HeadingLevel, LandmarkType, LocalizedLandmarkType), which Narrator's and
+# NVDA's heading and landmark navigation read; a field past Rune's 64 KiB text-run limit keeps its
+# text pattern, its lines answered from its value when a reader asks (`src/long_text.rs`); item
+# roles read their own `size_of_set` before falling back to `size_of_set_from_container`, so
+# levelled items in a flat tree report their own level's set size without leaking container sizes
+# onto containers; `State::Placeholder` caches its `unspecified_root` COM provider in `Context`,
+# and `Adapter::drop` detaches the HWND (`UiaReturnRawElementProvider(hwnd, 0, 0, None)`) and
+# disconnects all cached UIA COM providers on window teardown; and table cells and tables have
+# UIA's GridItem and Grid patterns (a merged cell's span). Renamed to `rune-accesskit-windows`
+# and depended on by path, as `vendor/tiny-skia-path` is, not patched, so an app that builds Rune
+# patches nothing of AccessKit. Re-made by `scripts/vendor-accesskit-windows.sh <version>` when
+# AccessKit is bumped.
+accesskit_windows = { package = "rune-accesskit-windows", path = "../../vendor/accesskit_windows", optional = true }
 # `AppHandle::register_url_scheme` writes the per-user `Software\Classes\<scheme>` entry.
 windows-registry = "0.6"
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_DataExchange", "Win32_System_Memory"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Shell", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # TalkBack / Android AccessibilityNodeProvider adapter over JNI.
@@ -249,36 +344,50 @@ wgpu = { workspace = true, features = ["gles"] }
 winit = { workspace = true, features = ["android-native-activity"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# AT-SPI over D-Bus on its own async-io thread, started only when the desktop's accessibility bus is on.
-accesskit_unix = { version = "0.24.1", optional = true }
+# AT-SPI over D-Bus on its own async-io thread and session-bus connection, started when the
+# window's adapter is made: after its first frame, so launch does not carry either.
+# accesskit_unix as published plus `vendor/accesskit_unix.patch`: a table cell with its row and
+# column reaches AT-SPI as a TableCell (its place, span and table), which Orca reads with a merged
+# cell; the published adapter registers none. Renamed to `rune-accesskit-unix` and depended on by
+# path, as `vendor/tiny-skia-path` is, not patched, so an app that builds Rune patches nothing of
+# AccessKit; on Linux its own manifest points at `vendor/accesskit_atspi_common`
+# (`rune-accesskit-atspi-common`, renamed the same way), whose patch lists the TableCell interface
+# this one serves (without it, Linux readers are told of an interface nobody answers).
+# Re-made by `scripts/vendor-accesskit-unix.sh <version>` when AccessKit is bumped.
+accesskit_unix = { package = "rune-accesskit-unix", path = "../../vendor/accesskit_unix", optional = true }
 async-channel = { version = "2", optional = true }
 async-executor = { version = "1", optional = true }
 async-io = { version = "2", optional = true }
 futures-lite = { version = "2", default-features = false, features = ["std"], optional = true }
 libc = { workspace = true }
-libloading = "0.8"
 serde = { workspace = true, optional = true }
+# Older Linux GPUs and VMs without hardware Vulkan fall back to OpenGL/GLES.
+wgpu = { workspace = true, features = ["gles"] }
 zbus = { version = "5.19", default-features = false, features = ["async-io"], optional = true }
 
 # wgpu's Vulkan backend everywhere but Windows (D3D12 above) and Apple (Metal above).
 [target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies]
 wgpu = { workspace = true, features = ["vulkan"] }
 
-# build.rs hashes the uber shader's WGSL; share the same feature set as the normal dependency.
-[build-dependencies]
-blake3 = { workspace = true }
-
 [dev-dependencies]
+# Binary16 assertions in unit tests (production f16 helpers live in `rune-paint`).
+half = { workspace = true }
 # The HLSL wgpu generates, for the precompiled uber shader (`render/dxbc_tests.rs`).
 log = "0.4"
-# WebGL2 GLSL ES 3.00 shader translation check (`render/webgl_shader_tests.rs`).
+# WGSL validation in mask/motion-blur/transform unit tests.
 naga = { version = "~30.0.1", default-features = false, features = ["wgsl-in", "glsl-out"] }
-# Experimental swash oracle in `examples/text_quality.rs`.
-swash = { workspace = true }
+rune-render = { workspace = true, features = ["test-hooks"] }
+# Experimental skrifa/zeno oracle in `examples/text_quality.rs`.
+skrifa = { workspace = true }
+zeno = { workspace = true }
 
-# A UI Automation client for `tests/accessibility_windows.rs`.
+# A UI Automation client for `tests/gui_harness/accessibility_windows.rs`.
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Accessibility"] }
+
+[[example]]
+name = "coretext_compare"
+required-features = ["text-compare"]
 
 [[example]]
 name = "upload_bench"
@@ -310,139 +419,46 @@ required-features = ["frame-profile"]
 
 [[example]]
 name = "scroll_commits"
+required-features = ["frame-profile", "media"]
+
+[[example]]
+name = "streaming_commit_bench"
 required-features = ["frame-profile"]
+
+[[example]]
+name = "regen_dxbc"
+required-features = ["media"]
 
 [[test]]
 name = "integration"
 
 [[test]]
+name = "pixel_stability"
+
+[[test]]
+name = "nested_fold_stability"
+
+[[test]]
+name = "stationary_fold_paint_stability"
+
+[[test]]
+name = "motion_gate_ci"
+
+[[test]]
+name = "public_api"
+
+[[test]]
 name = "alloc"
-
-[[test]]
-name = "extra_args"
-
-[[test]]
-name = "add_font"
-
-[[test]]
-name = "android_main_forbid_unsafe"
-
-[[test]]
-name = "emoji_family"
 
 [[test]]
 name = "heap_trim_custom_alloc"
 
 [[test]]
-name = "heap_trim_guards"
-
-[[test]]
-name = "installed_families"
-
-[[test]]
-name = "measure_scope"
-
-[[test]]
-name = "setup_measure"
-
-[[test]]
-name = "pixels_streaming"
-
-[[test]]
-name = "macos_appearance_kvo"
+name = "macos_harness"
 harness = false
 
 [[test]]
-name = "launcher_wakes"
-harness = false
-
-[[test]]
-name = "overlay_gpu_lifecycle"
-harness = false
-
-[[test]]
-name = "overlay_soak"
-harness = false
-
-[[test]]
-name = "macos_window_corners"
-harness = false
-
-[[test]]
-name = "accessibility_macos"
-harness = false
-
-[[test]]
-name = "accessibility_windows"
-harness = false
-
-[[test]]
-name = "secondary_window"
-harness = false
-
-[[test]]
-name = "macos_overlay_source"
-harness = false
-
-[[test]]
-name = "open_activates"
-harness = false
-
-[[test]]
-name = "shortcut_layout_macos"
-harness = false
-
-[[test]]
-name = "default_menu_macos"
-harness = false
-
-[[test]]
-name = "menu_key_equivalent_macos"
-harness = false
-
-[[test]]
-name = "macos_drag_out"
-harness = false
-
-[[test]]
-name = "wayland_display_queue"
-harness = false
-
-[[test]]
-name = "wayland_window_geometry"
-harness = false
-
-[[test]]
-name = "macos_overlay_drag_out"
-harness = false
-
-[[test]]
-name = "macos_overlay_cursor"
-harness = false
-required-features = ["macos-background-cursor"]
-
-[[test]]
-name = "popup_menu_macos"
-harness = false
-
-[[test]]
-name = "video_gui"
-harness = false
-
-[[test]]
-name = "help_macos"
-harness = false
-
-[[test]]
-name = "macos_callback_panic"
-harness = false
-
-[[test]]
-name = "macos_quit_request"
-harness = false
-
-[[test]]
-name = "tray_macos"
+name = "gui_harness"
 harness = false
 
 [lints]

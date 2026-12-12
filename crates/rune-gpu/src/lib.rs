@@ -1,33 +1,287 @@
-//! GPU adapter selection, backend dispatch, device error logging, analytic GPU springs and
+//! GPU adapter selection, backend dispatch, device error logging and
 //! Rune's native Apple Metal backend. On macOS and iOS, `metal-backend` (on by default) provides
 //! the native Metal backend (`metal`) alongside wgpu's: a Mac app draws with the native one
 //! unless `GpuBackend::Wgpu` or `RUNE_GPU_BACKEND=wgpu` selects wgpu's, and an iOS app draws with
 //! wgpu's unless it chooses `GpuBackend::Metal`. Apps normally reach this crate through `rune`.
 
 pub mod backend;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod binding_array;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod builtin_lib;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod bundle_check;
+mod compact_wide_color;
 pub mod configure;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 #[doc(hidden)]
 pub mod d3d11_interop;
 pub mod dx12_compiler;
+pub mod experimental;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod external_texture;
 pub mod fallback;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod features;
 pub mod health;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod indirect;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod lazy_init;
+pub mod limits;
 pub mod memory;
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
 pub mod metal;
+pub mod mipmap;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod msl_version;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod naga_override_tests;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod pace_state;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pick;
-pub mod springs;
+pub mod power;
+pub mod present_policy;
+pub mod purgeable;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod query_check;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod ray_query;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod shared_texture;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod surface_hdr;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod texture_clear;
 
 pub use backend::GpuBackend;
 pub use backend::describe as describe_gpu;
+pub use compact_wide_color::{
+    CompactWideColorFormat, set_surface_compact_wide_color, surface_compact_wide_color,
+    texture_compact_wide_color,
+};
 pub use memory::GpuMemoryPolicy;
+pub use mipmap::{MipmapError, MipmapGenerator, generate_mipmaps};
+pub use purgeable::{PurgeableState, set_texture_purgeable, supports_purgeable_textures};
+
+/// Whether `device` belongs to Rune's native Apple Metal backend and allocates sampled textures
+/// in `MTLStorageMode::Shared` (physical Apple Silicon unified memory).
+#[doc(hidden)]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+pub fn uses_shared_textures(device: &wgpu::Device) -> bool {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::uses_shared_textures(device)
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    {
+        false
+    }
+}
+
+/// Writes texels into a disjoint, never-yet-sampled region of a `Shared` texture directly via
+/// `replaceRegion` on physical Apple Silicon native Metal with zero GPU wait and zero
+/// `MTLBlitCommandEncoder` (#6505). Returns `false` on all other backends so callers fall back
+/// to `queue.write_texture`.
+#[doc(hidden)]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+pub fn write_shared_texture_disjoint(
+    texture: &wgpu::Texture,
+    mip_level: u32,
+    origin: wgpu::Origin3d,
+    data: &[u8],
+    layout: wgpu::TexelCopyBufferLayout,
+    size: wgpu::Extent3d,
+) -> bool {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::write_shared_texture_disjoint(texture, mip_level, origin, data, layout, size)
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    {
+        false
+    }
+}
+
+/// Atomic per-encoder submission state cell shared between a Metal `Keep` and any
+/// `SharedTextureFence` captured while that encoder was still unsubmitted:
+/// `0` = pending encode, `1..u64::MAX` = submitted serial, `u64::MAX` = dropped unsubmitted.
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+pub(crate) type SubmitSlot = std::sync::Arc<std::sync::atomic::AtomicU64>;
+
+/// Non-blocking completion fence captured when a region of a shared GPU texture is freed.
+///
+/// Allows callers such as fixed-size tail pools to reclaim freed sub-rectangles as soon as every
+/// GPU submission and open encoder that existed at free time finishes, even while newer encoders
+/// and frames keep sampling other slots on the same texture.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub enum SharedTextureFence {
+    /// No GPU work referenced the texture at capture time; immediately reusable.
+    Idle,
+    /// All references at capture time were already submitted up through queue serial `serial`.
+    Submission(u64),
+    /// One or more specific unsubmitted encoders/uploads referenced the texture at capture time;
+    /// promotes to `Submission(max_serial)` or `Idle` as soon as THOSE encoders submit or drop,
+    /// without waiting for overlapping newer encoders to drain to zero.
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    PendingEncode {
+        base_serial: u64,
+        slots: Vec<SubmitSlot>,
+    },
+}
+
+impl PartialEq for SharedTextureFence {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Idle, Self::Idle) => true,
+            (Self::Submission(a), Self::Submission(b)) => a == b,
+            #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+            (
+                Self::PendingEncode { base_serial: a, slots: sa },
+                Self::PendingEncode { base_serial: b, slots: sb },
+            ) => a == b && sa.len() == sb.len() && sa.iter().zip(sb).all(|(x, y)| std::sync::Arc::ptr_eq(x, y)),
+            _ => false,
+        }
+    }
+}
+impl Eq for SharedTextureFence {}
+
+/// Captures a non-blocking completion fence for `texture`. Non-Shared backends return `Idle`.
+#[doc(hidden)]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+pub fn shared_texture_fence(texture: &wgpu::Texture) -> SharedTextureFence {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::shared_texture_fence(texture)
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    {
+        SharedTextureFence::Idle
+    }
+}
+
+/// Non-blocking check advancing `fence` and returning `true` once all GPU work covered by
+/// `fence` has completed (even if newer submissions keep using `texture`).
+#[doc(hidden)]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+pub fn is_shared_texture_fence_complete(
+    texture: &wgpu::Texture,
+    fence: &mut SharedTextureFence,
+) -> bool {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::is_shared_texture_fence_complete(texture, fence)
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    {
+        *fence = SharedTextureFence::Idle;
+        true
+    }
+}
+
+/// Non-blocking reap of completed GPU command buffers on `device` without running callbacks.
+/// No-op on non-Metal backends.
+#[doc(hidden)]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+pub fn reap_shared_device(device: &wgpu::Device) {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::reap_shared_device(device);
+    }
+}
+
+/// Eagerly zero-initializes mip 0 of a newly created `Shared` texture while `uses == 0` so
+/// subsequent disjoint `replaceRegion` writes never observe uninitialized lazy-init state.
+/// No-op on non-Shared backends.
+#[doc(hidden)]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+pub fn init_shared_texture_zero(texture: &wgpu::Texture) {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::init_shared_texture_zero(texture);
+    }
+}
+
+/// Copies a sub-rectangle `[x..x+width, y..y+height)` from a read-only `Shared` texture `src`
+/// into an idle `Shared` texture `dst` in unified memory with zero GPU waits and zero blits.
+/// Returns `false` on non-Shared backends or if `dst` is not idle.
+#[doc(hidden)]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+pub fn copy_shared_texture_rect(
+    src: &wgpu::Texture,
+    dst: &wgpu::Texture,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> bool {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::copy_shared_texture_rect(src, dst, x, y, width, height)
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    {
+        false
+    }
+}
+
+/// Non-blocking check for whether a shared texture has zero in-flight or recorded GPU references.
+/// Always returns `true` on non-Shared backends (where `queue.write_texture` is GPU-ordered).
+#[doc(hidden)]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+pub fn is_shared_texture_idle(texture: &wgpu::Texture) -> bool {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::is_shared_texture_idle(texture)
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    {
+        true
+    }
+}
+
+/// Process-wide count of blocking GPU waits inside `Shared::wait_texture_idle` on native Metal.
+#[doc(hidden)]
+pub fn metal_shared_texture_waits() -> u64 {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::shared_texture_waits()
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    {
+        0
+    }
+}
+
+/// Process-wide count of `MTLBlitCommandEncoder` instances created on Rune's native Metal backend.
+#[doc(hidden)]
+pub fn metal_blit_encoders_created() -> u64 {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::blit_encoders_created()
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    {
+        0
+    }
+}
+
+/// Per-device count of `MTLBlitCommandEncoder` instances created on `device` when it belongs to
+/// Rune's native Metal backend (0 otherwise).
+#[doc(hidden)]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+pub fn metal_device_blit_encoders_created(device: &wgpu::Device) -> u64 {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::device_blit_encoders_created(device)
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    {
+        0
+    }
+}
 
 /// Opt-in environment switch for GPU-less test hosts (such as a headless Linux container without
 /// Vulkan): when set to `"1"`, `"true"`, `"TRUE"`, or `"yes"`, GPU test helpers skip with one
@@ -68,12 +322,12 @@ pub fn skip_test_without_gpu_with(allow: bool, error: &str) -> bool {
     panic!("{error}");
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 use objc2::runtime::AnyObject;
 
 /// Runs `f` on the CAMetalLayer `surface` presents into, under wgpu-hal's lock on wgpu's Metal
 /// backend. `None` when the surface is on neither backend.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 #[allow(unsafe_code)]
 pub fn with_layer<R>(surface: &wgpu::Surface<'_>, f: impl FnOnce(&AnyObject) -> R) -> Option<R> {
     // SAFETY: the layer is only borrowed, under wgpu's lock.
@@ -90,15 +344,79 @@ pub fn with_layer<R>(surface: &wgpu::Surface<'_>, f: impl FnOnce(&AnyObject) -> 
     None
 }
 
+/// Why a non-transactional native Metal `get_current_texture` returned `Timeout`.
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetalTimeoutReason {
+    /// Per-surface in-flight GPU frame slot budget was full (`try_pace_surface`); an off-thread
+    /// completion wake was armed for the oldest in-flight frame.
+    SlotBusy,
+    /// `CAMetalLayer::nextDrawable()` timed out and returned `nil`.
+    NextDrawableNil,
+}
+
 /// Whether `queue` is Rune's native Metal backend's, where a frame's submit and present commit
 /// one command buffer, too cheap to hand to a present thread.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg_attr(not(feature = "metal-backend"), allow(unused_variables))]
 pub fn native(queue: &wgpu::Queue) -> bool {
     #[cfg(feature = "metal-backend")]
     return metal::owns(queue);
     #[cfg(not(feature = "metal-backend"))]
     {
-        let _ = queue;
         false
+    }
+}
+
+/// Registers or clears a wake callback invoked off the main thread once a contended in-flight
+/// frame on `surface` finishes and retires its drawable back to `CAMetalLayer`.
+///
+/// Returns `true` when `surface` belongs to Rune's native Metal backend, and `false` otherwise.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg_attr(not(feature = "metal-backend"), allow(unused_variables))]
+pub fn set_frame_slot_wake(
+    surface: &wgpu::Surface<'_>,
+    wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+) -> bool {
+    #[cfg(feature = "metal-backend")]
+    return metal::set_frame_slot_wake(surface, wake);
+    #[cfg(not(feature = "metal-backend"))]
+    {
+        drop(wake);
+        false
+    }
+}
+
+/// Registers a ticketed wake callback whose active ticket is captured from `ticket` at arm time
+/// and passed directly to `wake` once the contended in-flight frame retires.
+///
+/// Returns `true` when `surface` belongs to Rune's native Metal backend, and `false` otherwise.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg_attr(not(feature = "metal-backend"), allow(unused_variables))]
+pub fn set_frame_slot_wake_ticketed(
+    surface: &wgpu::Surface<'_>,
+    ticket: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    wake: std::sync::Arc<dyn Fn(u64) + Send + Sync>,
+) -> bool {
+    #[cfg(feature = "metal-backend")]
+    return metal::set_frame_slot_wake_ticketed(surface, ticket, wake);
+    #[cfg(not(feature = "metal-backend"))]
+    {
+        drop((ticket, wake));
+        false
+    }
+}
+
+/// Takes and clears the reason behind the most recent `Timeout` returned by a native Metal
+/// `surface.get_current_texture()` call, distinguishing per-surface GPU-slot backpressure
+/// (`SlotBusy`) from `CAMetalLayer::nextDrawable()` returning `nil` (`NextDrawableNil`).
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg_attr(not(feature = "metal-backend"), allow(unused_variables))]
+pub fn take_frame_timeout_reason(surface: &wgpu::Surface<'_>) -> Option<MetalTimeoutReason> {
+    #[cfg(feature = "metal-backend")]
+    return metal::take_frame_timeout_reason(surface);
+    #[cfg(not(feature = "metal-backend"))]
+    {
+        None
     }
 }

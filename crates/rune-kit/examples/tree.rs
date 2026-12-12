@@ -76,7 +76,7 @@ fn totals(m: &TreeModel<FileNode<Change>>, id: &str) -> (u32, u32) {
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = Kit::neutral(cx.system_dark());
-    let c = k.c.clone();
+    let c = k.c;
     let row_query = s.query.text.trim().to_lowercase();
     let status_font = k.ty.text_xsmall_medium;
     let tree = Tree::new(|s: &State| &s.files, |s: &mut State| &mut s.files, label)
@@ -109,10 +109,22 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .clear_button()
         .on_edit(|s: &mut State| &mut s.query)
         .on_change(|s: &mut State, _| {
-            let q = s.query.text.trim().to_lowercase();
+            let q = s.query.text.trim();
             if q.is_empty() {
                 s.files.clear_filter();
+            } else if q.is_ascii() {
+                s.files.filter(|n| {
+                    if n.name.is_ascii() {
+                        n.name
+                            .as_bytes()
+                            .windows(q.len())
+                            .any(|w| w.eq_ignore_ascii_case(q.as_bytes()))
+                    } else {
+                        n.name.to_lowercase().contains(&q.to_ascii_lowercase())
+                    }
+                });
             } else {
+                let q = q.to_lowercase();
                 s.files.filter(|n| n.name.to_lowercase().contains(&q));
             }
         })

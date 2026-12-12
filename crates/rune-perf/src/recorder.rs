@@ -26,6 +26,15 @@ pub struct Recorder {
     worker: Option<JoinHandle<()>>,
 }
 
+/// Counts and reports the writer thread's fatal error; outlined, as a healthy run never fails.
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+fn stopped(health: &Health, e: &io::Error) {
+    health.errors.fetch_add(1, Relaxed);
+    eprintln!("rune-perf: recorder stopped: {e}");
+}
+
 impl Recorder {
     pub fn start(config: Config) -> io::Result<Self> {
         if config.app.len() > 128 || config.build.len() > 256 {
@@ -44,8 +53,7 @@ impl Recorder {
             // All filesystem work, including mkdir/open/locking, belongs to this thread.
             let worker = std::thread::Builder::new().name("rune-perf".into()).spawn(move || {
                 if let Err(e) = store::run(config, rx, start, &h) {
-                    h.errors.fetch_add(1, Relaxed);
-                    eprintln!("rune-perf: recorder stopped: {e}");
+                    stopped(&h, &e);
                 }
             })?;
             Ok(Self { start, out: Some(out), health, worker: Some(worker) })
@@ -89,6 +97,7 @@ impl Recorder {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.health.stop.store(true, Relaxed);
+            self.wake();
             self.out.take();
             self.worker.take().map_or(Ok(()), |w| w.join())
         }
@@ -96,8 +105,20 @@ impl Recorder {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+impl Recorder {
+    /// Wakes the worker from a wait for another process's lock, after `stop` is set, so it sees
+    /// `stop` now rather than when the wait would time out.
+    fn wake(&self) {
+        if let Some(w) = &self.worker { w.thread().unpark(); }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for Recorder {
-    fn drop(&mut self) { self.health.stop.store(true, Relaxed); }
+    fn drop(&mut self) {
+        self.health.stop.store(true, Relaxed);
+        self.wake();
+    }
 }
 
 #[cfg(test)]

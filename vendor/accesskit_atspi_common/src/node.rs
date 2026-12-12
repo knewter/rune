@@ -10,7 +10,7 @@
 
 use accesskit::{
     Action, ActionData, ActionRequest, Affine, AriaCurrent, Live, NodeId, Orientation, Point, Rect,
-    Role, Toggled, TreeId,
+    Role, TextPosition, TextSelection, Toggled, TreeId,
 };
 use accesskit_consumer::{FilterResult, FullNodeId, NodeRef, Tree, TreeState};
 use atspi_common::{
@@ -28,11 +28,229 @@ use crate::{
     adapter::Adapter,
     context::{AppContext, Context},
     filters::filter,
+    long_text::{
+        bounding_boxes as long_bounding_boxes, byte_at_point as long_byte_at_point,
+        content_key as long_content_key, drawn_state as long_drawn_state, long_text,
+        range_at_offset as long_range_at_offset, spelling_run_at as long_spelling_run_at,
+        to_atspi_offset,
+    },
     text_attributes::ATTRIBUTE_GETTERS,
     util::*,
 };
 
 pub(crate) struct NodeWrapper<'a>(pub(crate) &'a NodeRef<'a>);
+
+/// Rune (vendor/accesskit_atspi_common.patch): a table cell with its place (ARIA's row and column
+/// index) reaches AT-SPI as a TableCell, its span, table and headers with it, which Orca reads
+/// with merged cells and headers.
+fn is_table_role(role: Role) -> bool {
+    matches!(role, Role::Table | Role::Grid | Role::TreeGrid)
+}
+
+fn is_table_cell_role(role: Role) -> bool {
+    matches!(
+        role,
+        Role::Cell | Role::GridCell | Role::ColumnHeader | Role::RowHeader
+    )
+}
+
+/// A cell's row index, else its row's: ARIA's `aria-rowindex` on a row applies to its cells.
+fn cell_row_index(node: &NodeRef) -> Option<usize> {
+    node.data().row_index().or_else(|| {
+        node.filtered_parent(&filter)
+            .filter(|p| p.role() == Role::Row)
+            .and_then(|p| p.data().row_index())
+    })
+}
+
+fn is_table_cell(node: &NodeRef) -> bool {
+    is_table_cell_role(node.role())
+        && cell_row_index(node).is_some()
+        && node.data().column_index().is_some()
+}
+
+fn enclosing_table<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
+    let mut up = node.filtered_parent(&filter);
+    while let Some(p) = up {
+        if is_table_role(p.role()) {
+            return Some(p);
+        }
+        up = p.filtered_parent(&filter);
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableHeaderAxis {
+    Column,
+    Row,
+}
+
+struct TableCellInfo {
+    id: FullNodeId,
+    role: Role,
+    row_range: Option<std::ops::Range<usize>>,
+    col_range: Option<std::ops::Range<usize>>,
+}
+
+struct TableScan {
+    next_row_index: usize,
+    row_spans: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>,
+    cells: Vec<TableCellInfo>,
+}
+
+fn ranges_overlap(a: &std::ops::Range<usize>, b: &std::ops::Range<usize>) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+fn advance_past_occupied(
+    mut col: usize,
+    row: usize,
+    row_spans: &[(std::ops::Range<usize>, std::ops::Range<usize>)],
+) -> usize {
+    loop {
+        let Some((_, cols)) = row_spans
+            .iter()
+            .find(|(rows, cols)| rows.contains(&row) && cols.contains(&col))
+        else {
+            return col;
+        };
+        if cols.end <= col {
+            return col;
+        }
+        col = cols.end;
+    }
+}
+
+fn scan_table_row(
+    node: NodeRef<'_>,
+    row_idx: usize,
+    col_cursor: &mut usize,
+    scan: &mut TableScan,
+) {
+    for child in node.filtered_children(&filter) {
+        let role = child.role();
+        if is_table_role(role) {
+            continue;
+        }
+        if role == Role::Row {
+            let nested_row = child.data().row_index().unwrap_or(scan.next_row_index);
+            scan.next_row_index = nested_row.saturating_add(1);
+            let mut nested_col = 0;
+            scan_table_row(child, nested_row, &mut nested_col, scan);
+        } else if is_table_cell_role(role) {
+            let d = child.data();
+            let row_span = d.row_span().unwrap_or(1).max(1);
+            let col_span = d.column_span().unwrap_or(1).max(1);
+            let r = d.row_index().unwrap_or(row_idx);
+            let row_range = r..r.saturating_add(row_span);
+            let c = d
+                .column_index()
+                .unwrap_or_else(|| advance_past_occupied(*col_cursor, r, &scan.row_spans));
+            let col_range = c..c.saturating_add(col_span);
+            *col_cursor = col_range.end;
+            if row_span > 1 {
+                scan.row_spans.push((row_range.clone(), col_range.clone()));
+            }
+            scan.cells.push(TableCellInfo {
+                id: child.id(),
+                role,
+                row_range: Some(row_range),
+                col_range: Some(col_range),
+            });
+        } else {
+            scan_table_row(child, row_idx, col_cursor, scan);
+        }
+    }
+}
+
+fn scan_table_descendants(node: NodeRef<'_>, scan: &mut TableScan) {
+    for child in node.filtered_children(&filter) {
+        let role = child.role();
+        if is_table_role(role) {
+            continue;
+        }
+        if role == Role::Row {
+            let row_idx = child.data().row_index().unwrap_or(scan.next_row_index);
+            scan.next_row_index = row_idx.saturating_add(1);
+            let mut col_cursor = 0;
+            scan_table_row(child, row_idx, &mut col_cursor, scan);
+        } else if is_table_cell_role(role) {
+            let d = child.data();
+            let row_span = d.row_span().unwrap_or(1).max(1);
+            let col_span = d.column_span().unwrap_or(1).max(1);
+            let row_range = d.row_index().map(|r| r..r.saturating_add(row_span));
+            let col_range = d.column_index().map(|c| c..c.saturating_add(col_span));
+            if row_span > 1
+                && let (Some(rows), Some(cols)) = (&row_range, &col_range)
+            {
+                scan.row_spans.push((rows.clone(), cols.clone()));
+            }
+            scan.cells.push(TableCellInfo {
+                id: child.id(),
+                role,
+                row_range,
+                col_range,
+            });
+        } else {
+            scan_table_descendants(child, scan);
+        }
+    }
+}
+
+fn table_cell_headers(node: &NodeRef<'_>, axis: TableHeaderAxis) -> Vec<FullNodeId> {
+    if !is_table_cell_role(node.role()) {
+        return Vec::new();
+    }
+    let Some(table) = enclosing_table(node) else {
+        return Vec::new();
+    };
+    let mut scan = TableScan {
+        next_row_index: 0,
+        row_spans: Vec::new(),
+        cells: Vec::new(),
+    };
+    scan_table_descendants(table, &mut scan);
+    let target_id = node.id();
+    let Some(target) = scan.cells.iter().find(|cell| cell.id == target_id) else {
+        return Vec::new();
+    };
+    let (header_role, target_primary, target_secondary) = match axis {
+        TableHeaderAxis::Column => (Role::ColumnHeader, &target.col_range, &target.row_range),
+        TableHeaderAxis::Row => (Role::RowHeader, &target.row_range, &target.col_range),
+    };
+    let Some(target_primary) = target_primary.as_ref() else {
+        return Vec::new();
+    };
+    let target_is_same_header = target.role == header_role;
+    scan.cells
+        .iter()
+        .filter(|cell| {
+            if cell.id == target_id || cell.role != header_role {
+                return false;
+            }
+            let (cell_primary, cell_secondary) = match axis {
+                TableHeaderAxis::Column => (&cell.col_range, &cell.row_range),
+                TableHeaderAxis::Row => (&cell.row_range, &cell.col_range),
+            };
+            let Some(cell_primary) = cell_primary.as_ref() else {
+                return false;
+            };
+            if !ranges_overlap(cell_primary, target_primary) {
+                return false;
+            }
+            if target_is_same_header {
+                match (cell_secondary.as_ref(), target_secondary.as_ref()) {
+                    (Some(hdr_sec), Some(tgt_sec)) => hdr_sec.end <= tgt_sec.start,
+                    _ => false,
+                }
+            } else {
+                true
+            }
+        })
+        .map(|cell| cell.id)
+        .collect()
+}
 
 impl NodeWrapper<'_> {
     pub(crate) fn name(&self) -> Option<String> {
@@ -456,6 +674,13 @@ impl NodeWrapper<'_> {
         if let Some(current) = self.aria_current() {
             attributes.insert("current", current.to_string());
         }
+        // Rune (vendor/accesskit_atspi_common.patch): a heading's level, 1 to 9 (Chromium caps
+        // aria-level there), as Chromium and Firefox give it to AT-SPI ("level"), which Orca
+        // reads ("heading level 2") and its heading-by-level keys go by. Rune sets AccessKit's
+        // level one less (`a11y/node.rs`), and ARIA's default is 2.
+        if self.0.role() == Role::Heading {
+            attributes.insert("level", self.0.level().map_or(2, |l| l + 1).clamp(1, 9).to_string());
+        }
 
         attributes
     }
@@ -485,7 +710,7 @@ impl NodeWrapper<'_> {
     }
 
     fn supports_editable_text(&self) -> bool {
-        self.0.is_text_input() && self.0.supports_text_ranges()
+        self.0.is_text_input() && self.supports_text()
     }
 
     fn supports_hyperlink(&self) -> bool {
@@ -504,7 +729,7 @@ impl NodeWrapper<'_> {
     }
 
     fn supports_text(&self) -> bool {
-        self.0.supports_text_ranges()
+        self.0.supports_text_ranges() || long_text(self.0).is_some()
     }
 
     fn supports_value(&self) -> bool {
@@ -539,6 +764,9 @@ impl NodeWrapper<'_> {
         }
         if self.supports_value() {
             interfaces.insert(Interface::Value);
+        }
+        if is_table_cell(self.0) {
+            interfaces.insert(Interface::TableCell);
         }
         interfaces
     }
@@ -921,6 +1149,39 @@ impl PlatformNode {
             i32::try_from(node.filtered_children(&filter).count())
                 .map_err(|_| Error::TooManyChildren)
         })
+    }
+
+    /// Rune (vendor/accesskit_atspi_common.patch): a table cell's row and column (0-based).
+    pub fn table_cell_position(&self) -> Result<(i32, i32)> {
+        self.resolve(|node| {
+            let d = node.data();
+            let n = |v: Option<usize>| i32::try_from(v.unwrap_or(0)).unwrap_or(i32::MAX);
+            Ok((n(cell_row_index(&node)), n(d.column_index())))
+        })
+    }
+
+    /// Rune (vendor/accesskit_atspi_common.patch): the rows and columns a table cell covers.
+    pub fn table_cell_span(&self) -> Result<(i32, i32)> {
+        self.resolve(|node| {
+            let d = node.data();
+            let n = |v: Option<usize>| i32::try_from(v.unwrap_or(1).max(1)).unwrap_or(i32::MAX);
+            Ok((n(d.row_span()), n(d.column_span())))
+        })
+    }
+
+    /// Rune (vendor/accesskit_atspi_common.patch): the table a cell is in.
+    pub fn table_cell_table(&self) -> Result<Option<FullNodeId>> {
+        self.resolve(|node| Ok(enclosing_table(&node).map(|table| table.id())))
+    }
+
+    /// Rune (vendor/accesskit_atspi_common.patch): the column header cells for a table cell.
+    pub fn table_cell_column_header_cells(&self) -> Result<Vec<FullNodeId>> {
+        self.resolve(|node| Ok(table_cell_headers(&node, TableHeaderAxis::Column)))
+    }
+
+    /// Rune (vendor/accesskit_atspi_common.patch): the row header cells for a table cell.
+    pub fn table_cell_row_header_cells(&self) -> Result<Vec<FullNodeId>> {
+        self.resolve(|node| Ok(table_cell_headers(&node, TableHeaderAxis::Row)))
     }
 
     pub fn adapter_id(&self) -> usize {
@@ -1476,6 +1737,9 @@ impl PlatformNode {
 
     pub fn character_count(&self) -> Result<i32> {
         self.resolve_for_text(|node| {
+            if let Some((text, _)) = long_text(&node) {
+                return to_atspi_offset(text.usv_count(long_content_key(&node)));
+            }
             node.document_range()
                 .end()
                 .to_global_usv_index()
@@ -1486,6 +1750,11 @@ impl PlatformNode {
 
     pub fn caret_offset(&self) -> Result<i32> {
         self.resolve_for_text(|node| {
+            if let Some((text, selection)) = long_text(&node) {
+                return to_atspi_offset(
+                    text.usv_at_byte(selection.focus.character_index, long_content_key(&node)),
+                );
+            }
             node.text_selection_focus().map_or(Ok(-1), |focus| {
                 focus
                     .to_global_usv_index()
@@ -1501,6 +1770,16 @@ impl PlatformNode {
         granularity: Granularity,
     ) -> Result<(String, i32, i32)> {
         self.resolve_for_text(|node| {
+            if let Some((text, _)) = long_text(&node) {
+                let key = long_content_key(&node);
+                let (a, b) = long_range_at_offset(&node, text, offset, granularity, key)?;
+                let (start, end) = text.usv_span(a, b, key);
+                return Ok((
+                    text.slice(a, b).to_string(),
+                    to_atspi_offset(start)?,
+                    to_atspi_offset(end)?,
+                ));
+            }
             let range = text_range_from_offset(&node, offset, granularity)?;
             let text = range.text();
             let start = range
@@ -1520,6 +1799,12 @@ impl PlatformNode {
 
     pub fn text(&self, start_offset: i32, end_offset: i32) -> Result<String> {
         self.resolve_for_text(|node| {
+            if let Some((text, _)) = long_text(&node) {
+                let (a, b) = text
+                    .byte_range_from_offsets(start_offset, end_offset, long_content_key(&node))
+                    .ok_or(Error::IndexOutOfRange)?;
+                return Ok(text.slice(a, b).to_string());
+            }
             let range = text_range_from_offsets(&node, start_offset, end_offset)
                 .ok_or(Error::IndexOutOfRange)?;
             Ok(range.text())
@@ -1528,6 +1813,27 @@ impl PlatformNode {
 
     pub fn set_caret_offset(&self, offset: i32) -> Result<bool> {
         self.resolve_for_text_with_context(|node, tree, context| {
+            if let Some((text, _)) = long_text(&node) {
+                let byte = text
+                    .byte_at_offset(offset, long_content_key(&node))
+                    .ok_or(Error::IndexOutOfRange)?;
+                let (target_node, target_tree) =
+                    tree.state().locate_node(node.id()).ok_or(Error::Defunct)?;
+                let pos = TextPosition {
+                    node: target_node,
+                    character_index: byte,
+                };
+                context.do_action(ActionRequest {
+                    action: Action::SetTextSelection,
+                    target_tree,
+                    target_node,
+                    data: Some(ActionData::SetTextSelection(TextSelection {
+                        anchor: pos,
+                        focus: pos,
+                    })),
+                });
+                return Ok(true);
+            }
             let offset = text_position_from_offset(&node, offset).ok_or(Error::IndexOutOfRange)?;
             let (target_node, target_tree) =
                 tree.state().locate_node(node.id()).ok_or(Error::Defunct)?;
@@ -1545,6 +1851,23 @@ impl PlatformNode {
 
     pub fn text_attribute_value(&self, offset: i32, attribute_name: &str) -> Result<String> {
         self.resolve_for_text(|node| {
+            if let Some((text, _)) = long_text(&node) {
+                let key = long_content_key(&node);
+                let at = text
+                    .byte_at_offset(offset, key)
+                    .ok_or(Error::IndexOutOfRange)?;
+                if attribute_name == "invalid" {
+                    let state = long_drawn_state(&node, text);
+                    let (_, _, is_err) = long_spelling_run_at(&state.lines, text.len(), at);
+                    if is_err {
+                        return Ok("spelling".into());
+                    }
+                }
+                return Ok(ATTRIBUTE_GETTERS
+                    .get(attribute_name)
+                    .and_then(|getter| (*getter)(&node))
+                    .unwrap_or_default());
+            }
             let pos = text_position_from_offset(&node, offset).ok_or(Error::IndexOutOfRange)?;
             Ok(ATTRIBUTE_GETTERS
                 .get(attribute_name)
@@ -1574,8 +1897,15 @@ impl PlatformNode {
 
     pub fn character_extents(&self, offset: i32, coord_type: CoordType) -> Result<AtspiRect> {
         self.resolve_for_text_with_context(|node, _, context| {
-            let range = text_range_from_offset(&node, offset, Granularity::Char)?;
-            if let Some(bounds) = range.bounding_boxes().first() {
+            let bounds = if let Some((text, _)) = long_text(&node) {
+                let key = long_content_key(&node);
+                let (a, b) = long_range_at_offset(&node, text, offset, Granularity::Char, key)?;
+                long_bounding_boxes(&node, text, a, b).into_iter().next()
+            } else {
+                let range = text_range_from_offset(&node, offset, Granularity::Char)?;
+                range.bounding_boxes().into_iter().next()
+            };
+            if let Some(bounds) = bounds {
                 let window_bounds = context.read_root_window_bounds();
                 let new_origin = window_bounds.accesskit_point_to_atspi_point(
                     bounds.origin(),
@@ -1598,6 +1928,12 @@ impl PlatformNode {
                 coord_type,
             );
             let point = node.transform().inverse() * point;
+            if let Some((text, _)) = long_text(&node) {
+                return match long_byte_at_point(&node, text, point) {
+                    Some(byte) => to_atspi_offset(text.usv_at_byte(byte, long_content_key(&node))),
+                    None => Ok(-1),
+                };
+            }
             node.text_position_at_point(point)
                 .to_global_usv_index()
                 .try_into()
@@ -1607,6 +1943,11 @@ impl PlatformNode {
 
     pub fn n_selections(&self) -> Result<i32> {
         self.resolve_for_text(|node| {
+            if let Some((text, selection)) = long_text(&node) {
+                let anchor = text.clamp(selection.anchor.character_index);
+                let focus = text.clamp(selection.focus.character_index);
+                return Ok(if anchor != focus { 1 } else { 0 });
+            }
             match node.text_selection().filter(|range| !range.is_degenerate()) {
                 Some(_) => Ok(1),
                 None => Ok(0),
@@ -1620,6 +1961,15 @@ impl PlatformNode {
         }
 
         self.resolve_for_text(|node| {
+            if let Some((text, selection)) = long_text(&node) {
+                let anchor = text.clamp(selection.anchor.character_index);
+                let focus = text.clamp(selection.focus.character_index);
+                if anchor == focus {
+                    return Ok((-1, -1));
+                }
+                let (start, end) = text.usv_span(anchor, focus, long_content_key(&node));
+                return Ok((to_atspi_offset(start)?, to_atspi_offset(end)?));
+            }
             node.text_selection()
                 .filter(|range| !range.is_degenerate())
                 .map_or(Ok((-1, -1)), |range| {
@@ -1650,6 +2000,25 @@ impl PlatformNode {
         }
 
         self.resolve_for_text_with_context(|node, tree, context| {
+            if let Some((text, selection)) = long_text(&node) {
+                let byte = text.clamp(selection.focus.character_index);
+                let (target_node, target_tree) =
+                    tree.state().locate_node(node.id()).ok_or(Error::Defunct)?;
+                let pos = TextPosition {
+                    node: target_node,
+                    character_index: byte,
+                };
+                context.do_action(ActionRequest {
+                    action: Action::SetTextSelection,
+                    target_tree,
+                    target_node,
+                    data: Some(ActionData::SetTextSelection(TextSelection {
+                        anchor: pos,
+                        focus: pos,
+                    })),
+                });
+                return Ok(true);
+            }
             // Simply collapse the selection to the position of the caret if a caret is
             // visible, otherwise set the selection to 0.
             let selection_end = node
@@ -1680,6 +2049,29 @@ impl PlatformNode {
         }
 
         self.resolve_for_text_with_context(|node, tree, context| {
+            if let Some((text, _)) = long_text(&node) {
+                let (start, end) = text
+                    .byte_range_from_offsets(start_offset, end_offset, long_content_key(&node))
+                    .ok_or(Error::IndexOutOfRange)?;
+                let (target_node, target_tree) =
+                    tree.state().locate_node(node.id()).ok_or(Error::Defunct)?;
+                context.do_action(ActionRequest {
+                    action: Action::SetTextSelection,
+                    target_tree,
+                    target_node,
+                    data: Some(ActionData::SetTextSelection(TextSelection {
+                        anchor: TextPosition {
+                            node: target_node,
+                            character_index: start,
+                        },
+                        focus: TextPosition {
+                            node: target_node,
+                            character_index: end,
+                        },
+                    })),
+                });
+                return Ok(true);
+            }
             let range = text_range_from_offsets(&node, start_offset, end_offset)
                 .ok_or(Error::IndexOutOfRange)?;
             let (target_node, target_tree) =
@@ -1701,7 +2093,17 @@ impl PlatformNode {
         coord_type: CoordType,
     ) -> Result<AtspiRect> {
         self.resolve_for_text_with_context(|node, _, context| {
-            if let Some(rect) = text_range_bounds_from_offsets(&node, start_offset, end_offset) {
+            let rect = if let Some((text, _)) = long_text(&node) {
+                text.byte_range_from_offsets(start_offset, end_offset, long_content_key(&node))
+                    .and_then(|(a, b)| {
+                        long_bounding_boxes(&node, text, a, b)
+                            .into_iter()
+                            .reduce(|rect1, rect2| rect1.union(rect2))
+                    })
+            } else {
+                text_range_bounds_from_offsets(&node, start_offset, end_offset)
+            };
+            if let Some(rect) = rect {
                 let window_bounds = context.read_root_window_bounds();
                 let new_origin = window_bounds.accesskit_point_to_atspi_point(
                     rect.origin(),
@@ -1721,6 +2123,31 @@ impl PlatformNode {
         include_defaults: bool,
     ) -> Result<(HashMap<&'static str, String>, i32, i32)> {
         self.resolve_for_text(|node| {
+            if let Some((text, _)) = long_text(&node) {
+                let key = long_content_key(&node);
+                let at = text
+                    .byte_at_offset(offset, key)
+                    .ok_or(Error::IndexOutOfRange)?;
+                let state = long_drawn_state(&node, text);
+                let (span_a, span_b, is_err) = long_spelling_run_at(&state.lines, text.len(), at);
+                let mut result = HashMap::new();
+                if include_defaults {
+                    for (name, getter) in ATTRIBUTE_GETTERS.entries() {
+                        if let Some(value) = (*getter)(&node) {
+                            result.insert(*name, value);
+                        }
+                    }
+                }
+                if is_err && (include_defaults || !node.data().is_spelling_error()) {
+                    result.insert("invalid", "spelling".into());
+                }
+                let (usv_start, usv_end) = text.usv_span(span_a, span_b, key);
+                return Ok((
+                    result,
+                    to_atspi_offset(usv_start)?,
+                    to_atspi_offset(usv_end)?,
+                ));
+            }
             let pos = text_position_from_offset(&node, offset).ok_or(Error::IndexOutOfRange)?;
             let mut result = HashMap::with_capacity(ATTRIBUTE_GETTERS.len());
             for (name, getter) in ATTRIBUTE_GETTERS.entries() {
@@ -1741,13 +2168,52 @@ impl PlatformNode {
                 pos.backward_to_format_start()
             };
             let end = pos.forward_to_format_end();
+            // Rune (vendor/accesskit_atspi_common.patch): `accesskit_consumer`'s
+            // `text_attributes_differ` does not yet inspect `is_spelling_error`, so
+            // narrow the returned format run to the contiguous spelling-error span
+            // containing `pos`.
+            let mut run_start = start.to_global_usv_index();
+            let mut run_end = end.to_global_usv_index();
+            let cur = pos.to_global_usv_index();
+            let want_spelling = pos.inner_node().data().is_spelling_error();
+            let mut fmt_range = pos.to_degenerate_range();
+            fmt_range.set_start(start);
+            fmt_range.set_end(end);
+            let mut at = run_start;
+            let mut past_cur = false;
+            fmt_range.traverse_text::<_, ()>(|run_node, slice| {
+                let len = slice.chars().count();
+                let next = at + len;
+                let matches = run_node.data().is_spelling_error() == want_spelling;
+                if !past_cur {
+                    if next <= cur {
+                        if !matches {
+                            run_start = next;
+                        }
+                    } else {
+                        past_cur = true;
+                        if matches {
+                            run_end = next;
+                        } else {
+                            run_end = at;
+                            return Some(());
+                        }
+                    }
+                } else if matches {
+                    run_end = next;
+                } else {
+                    run_end = at;
+                    return Some(());
+                }
+                at = next;
+                None
+            });
             Ok((
                 result,
-                start
-                    .to_global_usv_index()
+                run_start
                     .try_into()
                     .map_err(|_| Error::TooManyCharacters)?,
-                end.to_global_usv_index()
+                run_end
                     .try_into()
                     .map_err(|_| Error::TooManyCharacters)?,
             ))
@@ -1761,6 +2227,23 @@ impl PlatformNode {
         scroll_type: ScrollType,
     ) -> Result<bool> {
         self.resolve_for_text_with_context(|node, tree, context| {
+            if let Some((text, _)) = long_text(&node) {
+                if text
+                    .byte_range_from_offsets(start_offset, end_offset, long_content_key(&node))
+                    .is_none()
+                {
+                    return Ok(false);
+                }
+                let (target_node, target_tree) =
+                    tree.state().locate_node(node.id()).ok_or(Error::Defunct)?;
+                context.do_action(ActionRequest {
+                    action: Action::ScrollIntoView,
+                    target_tree,
+                    target_node,
+                    data: atspi_scroll_type_to_scroll_hint(scroll_type).map(ActionData::ScrollHint),
+                });
+                return Ok(true);
+            }
             if let Some(range) = text_range_from_offsets(&node, start_offset, end_offset) {
                 let position = if matches!(
                     scroll_type,
@@ -1803,7 +2286,17 @@ impl PlatformNode {
                 coord_type,
             );
 
-            if let Some(rect) = text_range_bounds_from_offsets(&node, start_offset, end_offset) {
+            let rect = if let Some((text, _)) = long_text(&node) {
+                text.byte_range_from_offsets(start_offset, end_offset, long_content_key(&node))
+                    .and_then(|(a, b)| {
+                        long_bounding_boxes(&node, text, a, b)
+                            .into_iter()
+                            .reduce(|rect1, rect2| rect1.union(rect2))
+                    })
+            } else {
+                text_range_bounds_from_offsets(&node, start_offset, end_offset)
+            };
+            if let Some(rect) = rect {
                 let point = Point::new(target_point.x - rect.x0, target_point.y - rect.y0);
                 let (target_node, target_tree) =
                     tree.state().locate_node(node.id()).ok_or(Error::Defunct)?;
@@ -2217,6 +2710,38 @@ mod tests {
     }
 
     #[test]
+    fn a_heading_reports_its_level_and_aria_default_and_other_roles_none() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1), NodeId(2), NodeId(3), NodeId(4)]);
+        let mut h1 = Node::new(Role::Heading);
+        h1.set_author_id("h1");
+        h1.set_level(0);
+        let mut h6 = Node::new(Role::Heading);
+        h6.set_author_id("h6");
+        h6.set_level(5);
+        let mut plain = Node::new(Role::Heading);
+        plain.set_author_id("plain");
+        let mut item = Node::new(Role::TreeItem);
+        item.set_author_id("item");
+        item.set_level(1);
+        let update = TreeUpdate {
+            nodes: vec![(NodeId(0), root), (NodeId(1), h1), (NodeId(2), h6), (NodeId(3), plain), (NodeId(4), item)],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+        };
+        let t = Tree::new(update, false);
+        let attrs = |key: &str| {
+            let node = t.state().root().children().find(|c| c.author_id() == Some(key)).unwrap();
+            NodeWrapper(&node).attributes()
+        };
+        assert_eq!(attrs("h1").get("level").map(String::as_str), Some("1"));
+        assert_eq!(attrs("h6").get("level").map(String::as_str), Some("6"));
+        assert_eq!(attrs("plain").get("level").map(String::as_str), Some("2"), "ARIA's default heading level");
+        assert_eq!(attrs("item").get("level"), None, "only headings report a level");
+    }
+
+    #[test]
     fn aria_current_maps_to_atspi_current_attribute_and_omits_false() {
         let cases = [
             ("none", None, None),
@@ -2302,5 +2827,518 @@ mod tests {
         assert_eq!(btn_wrap.get_action_name(0), "click");
         assert_eq!(btn_wrap.get_action_name(1), "Pin");
         assert_eq!(btn_wrap.get_action_name(-1), "");
+    }
+
+    struct NoopCallback;
+    impl crate::AdapterCallback for NoopCallback {
+        fn register_interfaces(&self, _: &Adapter, _: FullNodeId, _: InterfaceSet) {}
+        fn unregister_interfaces(&self, _: &Adapter, _: FullNodeId, _: InterfaceSet) {}
+        fn emit_event(&self, _: &Adapter, _: crate::Event) {}
+    }
+
+    struct NoopActions;
+    impl accesskit::ActionHandler for NoopActions {
+        fn do_action(&mut self, _: ActionRequest) {}
+    }
+
+    fn build_table_adapter(nodes: Vec<(NodeId, Node)>) -> Adapter {
+        let app_context = AppContext::new(None);
+        Adapter::new(
+            &app_context,
+            NoopCallback,
+            TreeUpdate {
+                nodes,
+                tree: Some(TreeInfo::new(NodeId(0))),
+                tree_id: TreeId::ROOT,
+                focus: NodeId(0),
+            },
+            true,
+            crate::WindowBounds::default(),
+            NoopActions,
+        )
+    }
+
+    fn find_platform_node(adapter: &Adapter, id: FullNodeId, key: &str) -> Option<PlatformNode> {
+        let node = adapter.platform_node(id);
+        if node.accessible_id().ok().as_deref() == Some(key) {
+            return Some(node);
+        }
+        let children: Vec<FullNodeId> = node.map_children(|c| c).ok()?;
+        for child in children {
+            if let Some(found) = find_platform_node(adapter, child, key) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn node_by_key(adapter: &Adapter, key: &str) -> PlatformNode {
+        find_platform_node(adapter, adapter.root_id(), key)
+            .unwrap_or_else(|| panic!("missing node with author_id {key:?}"))
+    }
+
+    fn header_keys(adapter: &Adapter, ids: Vec<FullNodeId>) -> Vec<String> {
+        ids.into_iter()
+            .map(|id| adapter.platform_node(id).accessible_id().unwrap())
+            .collect()
+    }
+
+    fn make_cell(
+        role: Role,
+        key: &str,
+        row: Option<usize>,
+        col: Option<usize>,
+        row_span: Option<usize>,
+        col_span: Option<usize>,
+    ) -> Node {
+        let mut n = Node::new(role);
+        n.set_author_id(key);
+        if let Some(r) = row {
+            n.set_row_index(r);
+        }
+        if let Some(c) = col {
+            n.set_column_index(c);
+        }
+        if let Some(rs) = row_span {
+            n.set_row_span(rs);
+        }
+        if let Some(cs) = col_span {
+            n.set_column_span(cs);
+        }
+        n
+    }
+
+    #[test]
+    fn table_cell_headers_resolve_regular_table_and_exclude_self() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+
+        let mut table = Node::new(Role::Table);
+        table.set_author_id("table");
+        table.set_children(vec![NodeId(2), NodeId(3), NodeId(4)]);
+
+        let mut r0 = Node::new(Role::Row);
+        r0.set_children(vec![NodeId(10), NodeId(11), NodeId(12)]);
+        let mut r1 = Node::new(Role::Row);
+        r1.set_children(vec![NodeId(20), NodeId(21), NodeId(22)]);
+        let mut r2 = Node::new(Role::Row);
+        r2.set_children(vec![NodeId(30), NodeId(31), NodeId(32)]);
+
+        let adapter = build_table_adapter(vec![
+            (NodeId(0), root),
+            (NodeId(1), table),
+            (NodeId(2), r0),
+            (NodeId(3), r1),
+            (NodeId(4), r2),
+            (NodeId(10), make_cell(Role::ColumnHeader, "h_item", Some(0), Some(0), None, None)),
+            (NodeId(11), make_cell(Role::ColumnHeader, "h_price", Some(0), Some(1), None, None)),
+            (NodeId(12), make_cell(Role::ColumnHeader, "h_qty", Some(0), Some(2), None, None)),
+            (NodeId(20), make_cell(Role::RowHeader, "r_apples", Some(1), Some(0), None, None)),
+            (NodeId(21), make_cell(Role::Cell, "c_apple_price", Some(1), Some(1), None, None)),
+            (NodeId(22), make_cell(Role::Cell, "c_apple_qty", Some(1), Some(2), None, None)),
+            (NodeId(30), make_cell(Role::RowHeader, "r_pears", Some(2), Some(0), None, None)),
+            (NodeId(31), make_cell(Role::GridCell, "c_pear_price", Some(2), Some(1), None, None)),
+            (NodeId(32), make_cell(Role::GridCell, "c_pear_qty", Some(2), Some(2), None, None)),
+        ]);
+
+        let table_node = node_by_key(&adapter, "table");
+        let apple_price = node_by_key(&adapter, "c_apple_price");
+        assert!(apple_price.interfaces().unwrap().contains(Interface::TableCell));
+        assert_eq!(apple_price.table_cell_table().unwrap(), Some(table_node.id()));
+        assert_eq!(
+            header_keys(&adapter, apple_price.table_cell_column_header_cells().unwrap()),
+            vec!["h_price"]
+        );
+        assert_eq!(
+            header_keys(&adapter, apple_price.table_cell_row_header_cells().unwrap()),
+            vec!["r_apples"]
+        );
+
+        let pear_qty = node_by_key(&adapter, "c_pear_qty");
+        assert_eq!(
+            header_keys(&adapter, pear_qty.table_cell_column_header_cells().unwrap()),
+            vec!["h_qty"]
+        );
+        assert_eq!(
+            header_keys(&adapter, pear_qty.table_cell_row_header_cells().unwrap()),
+            vec!["r_pears"]
+        );
+
+        // Header cells exclude themselves; a row header still resolves its column header.
+        let h_price = node_by_key(&adapter, "h_price");
+        assert!(h_price.table_cell_column_header_cells().unwrap().is_empty());
+        assert!(h_price.table_cell_row_header_cells().unwrap().is_empty());
+
+        let r_apples = node_by_key(&adapter, "r_apples");
+        assert_eq!(
+            header_keys(&adapter, r_apples.table_cell_column_header_cells().unwrap()),
+            vec!["h_item"]
+        );
+        assert!(r_apples.table_cell_row_header_cells().unwrap().is_empty());
+    }
+
+    #[test]
+    fn table_cell_headers_resolve_spanned_headers_and_merged_cells() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+
+        let mut table = Node::new(Role::Table);
+        table.set_author_id("table");
+        table.set_children(vec![
+            NodeId(2),
+            NodeId(3),
+            NodeId(4),
+            NodeId(5),
+            NodeId(6),
+            NodeId(7),
+        ]);
+
+        // Row 0: corner (r=0..2, c=0), sales (r=0, c=1..3)
+        let mut r0 = Node::new(Role::Row);
+        r0.set_children(vec![NodeId(10), NodeId(11)]);
+        // Row 1: q1 (r=1, c=1), q2 (r=1, c=2)
+        let mut r1 = Node::new(Role::Row);
+        r1.set_children(vec![NodeId(12), NodeId(13)]);
+        // Row 2: region_east (r=2..4, c=0), east_q1 (r=2, c=1), east_q2 (r=2, c=2)
+        let mut r2 = Node::new(Role::Row);
+        r2.set_children(vec![NodeId(20), NodeId(21), NodeId(22)]);
+        // Row 3: east_total (r=3, c=1..3)
+        let mut r3 = Node::new(Role::Row);
+        r3.set_children(vec![NodeId(23)]);
+        // Row 4: west_a (r=4, c=0), west_merged (r=4..6, c=1)
+        let mut r4 = Node::new(Role::Row);
+        r4.set_children(vec![NodeId(30), NodeId(31)]);
+        // Row 5: west_b (r=5, c=0)
+        let mut r5 = Node::new(Role::Row);
+        r5.set_children(vec![NodeId(32)]);
+
+        let adapter = build_table_adapter(vec![
+            (NodeId(0), root),
+            (NodeId(1), table),
+            (NodeId(2), r0),
+            (NodeId(3), r1),
+            (NodeId(4), r2),
+            (NodeId(5), r3),
+            (NodeId(6), r4),
+            (NodeId(7), r5),
+            (NodeId(10), make_cell(Role::ColumnHeader, "corner", Some(0), Some(0), Some(2), None)),
+            (NodeId(11), make_cell(Role::ColumnHeader, "sales", Some(0), Some(1), None, Some(2))),
+            (NodeId(12), make_cell(Role::ColumnHeader, "q1", Some(1), Some(1), None, None)),
+            (NodeId(13), make_cell(Role::ColumnHeader, "q2", Some(1), Some(2), None, None)),
+            (NodeId(20), make_cell(Role::RowHeader, "region_east", Some(2), Some(0), Some(2), None)),
+            (NodeId(21), make_cell(Role::Cell, "east_q1", Some(2), Some(1), None, None)),
+            (NodeId(22), make_cell(Role::Cell, "east_q2", Some(2), Some(2), None, None)),
+            (NodeId(23), make_cell(Role::Cell, "east_total", Some(3), Some(1), None, Some(2))),
+            (NodeId(30), make_cell(Role::RowHeader, "west_a", Some(4), Some(0), None, None)),
+            (NodeId(31), make_cell(Role::Cell, "west_merged", Some(4), Some(1), Some(2), None)),
+            (NodeId(32), make_cell(Role::RowHeader, "west_b", Some(5), Some(0), None, None)),
+        ]);
+
+        let east_q1 = node_by_key(&adapter, "east_q1");
+        assert_eq!(
+            header_keys(&adapter, east_q1.table_cell_column_header_cells().unwrap()),
+            vec!["sales", "q1"]
+        );
+        assert_eq!(
+            header_keys(&adapter, east_q1.table_cell_row_header_cells().unwrap()),
+            vec!["region_east"]
+        );
+
+        let east_total = node_by_key(&adapter, "east_total");
+        assert_eq!(
+            header_keys(&adapter, east_total.table_cell_column_header_cells().unwrap()),
+            vec!["sales", "q1", "q2"]
+        );
+        assert_eq!(
+            header_keys(&adapter, east_total.table_cell_row_header_cells().unwrap()),
+            vec!["region_east"]
+        );
+
+        let west_merged = node_by_key(&adapter, "west_merged");
+        assert_eq!(
+            header_keys(&adapter, west_merged.table_cell_column_header_cells().unwrap()),
+            vec!["sales", "q1"]
+        );
+        assert_eq!(
+            header_keys(&adapter, west_merged.table_cell_row_header_cells().unwrap()),
+            vec!["west_a", "west_b"]
+        );
+
+        // Super-header excludes itself and child headers; sub-header resolves its super-header.
+        let sales = node_by_key(&adapter, "sales");
+        assert!(sales.table_cell_column_header_cells().unwrap().is_empty());
+        let q1 = node_by_key(&adapter, "q1");
+        assert_eq!(
+            header_keys(&adapter, q1.table_cell_column_header_cells().unwrap()),
+            vec!["sales"]
+        );
+        let region_east = node_by_key(&adapter, "region_east");
+        assert_eq!(
+            header_keys(&adapter, region_east.table_cell_column_header_cells().unwrap()),
+            vec!["corner"]
+        );
+        assert!(region_east.table_cell_row_header_cells().unwrap().is_empty());
+    }
+
+    #[test]
+    fn table_cell_headers_do_not_cross_nested_tables() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+
+        let mut outer = Node::new(Role::Grid);
+        outer.set_author_id("outer_grid");
+        outer.set_children(vec![NodeId(2), NodeId(3)]);
+
+        let mut or0 = Node::new(Role::Row);
+        or0.set_children(vec![NodeId(10), NodeId(11)]);
+        let mut or1 = Node::new(Role::Row);
+        or1.set_children(vec![NodeId(12), NodeId(13)]);
+
+        let mut outer_host = make_cell(Role::GridCell, "outer_host", Some(1), Some(1), None, None);
+        outer_host.set_children(vec![NodeId(100)]);
+
+        let mut inner = Node::new(Role::TreeGrid);
+        inner.set_author_id("inner_treegrid");
+        inner.set_children(vec![NodeId(101), NodeId(102)]);
+
+        let mut ir0 = Node::new(Role::Row);
+        ir0.set_children(vec![NodeId(110), NodeId(111)]);
+        let mut ir1 = Node::new(Role::Row);
+        ir1.set_children(vec![NodeId(112), NodeId(113)]);
+
+        let adapter = build_table_adapter(vec![
+            (NodeId(0), root),
+            (NodeId(1), outer),
+            (NodeId(2), or0),
+            (NodeId(3), or1),
+            (NodeId(10), make_cell(Role::ColumnHeader, "outer_c0", Some(0), Some(0), None, None)),
+            (NodeId(11), make_cell(Role::ColumnHeader, "outer_c1", Some(0), Some(1), None, None)),
+            (NodeId(12), make_cell(Role::RowHeader, "outer_r1", Some(1), Some(0), None, None)),
+            (NodeId(13), outer_host),
+            (NodeId(100), inner),
+            (NodeId(101), ir0),
+            (NodeId(102), ir1),
+            (NodeId(110), make_cell(Role::ColumnHeader, "inner_c0", Some(0), Some(0), None, None)),
+            (NodeId(111), make_cell(Role::ColumnHeader, "inner_c1", Some(0), Some(1), None, None)),
+            (NodeId(112), make_cell(Role::RowHeader, "inner_r1", Some(1), Some(0), None, None)),
+            (NodeId(113), make_cell(Role::GridCell, "inner_val", Some(1), Some(1), None, None)),
+        ]);
+
+        let outer_cell = node_by_key(&adapter, "outer_host");
+        assert_eq!(
+            header_keys(&adapter, outer_cell.table_cell_column_header_cells().unwrap()),
+            vec!["outer_c1"]
+        );
+        assert_eq!(
+            header_keys(&adapter, outer_cell.table_cell_row_header_cells().unwrap()),
+            vec!["outer_r1"]
+        );
+
+        let inner_cell = node_by_key(&adapter, "inner_val");
+        assert_eq!(
+            header_keys(&adapter, inner_cell.table_cell_column_header_cells().unwrap()),
+            vec!["inner_c1"]
+        );
+        assert_eq!(
+            header_keys(&adapter, inner_cell.table_cell_row_header_cells().unwrap()),
+            vec!["inner_r1"]
+        );
+    }
+
+    #[test]
+    fn table_cell_headers_handle_missing_explicit_indices_and_non_table_cells() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1), NodeId(50), NodeId(51)]);
+
+        let mut table = Node::new(Role::Table);
+        table.set_author_id("implicit_table");
+        table.set_children(vec![NodeId(2), NodeId(3), NodeId(4)]);
+
+        // Row 0: h_cat (col 0), h_vals (col 1..3) — no explicit indices.
+        let mut r0 = Node::new(Role::Row);
+        r0.set_children(vec![NodeId(10), NodeId(11)]);
+        // Row 1: r_group (row 1..3, col 0), v1 (col 1), v2 (col 2) — no explicit indices.
+        let mut r1 = Node::new(Role::Row);
+        r1.set_children(vec![NodeId(20), NodeId(21), NodeId(22)]);
+        // Row 2: v3 (skips col 0 -> col 1), v4 (col 2), plus an inner button inside v3.
+        let mut r2 = Node::new(Role::Row);
+        r2.set_children(vec![NodeId(30), NodeId(31)]);
+
+        let mut v3 = make_cell(Role::Cell, "v3", None, None, None, None);
+        v3.set_children(vec![NodeId(32)]);
+        let mut inner_btn = Node::new(Role::Button);
+        inner_btn.set_author_id("inner_btn");
+
+        let mut outside_btn = Node::new(Role::Button);
+        outside_btn.set_author_id("outside_btn");
+        let orphan_cell = make_cell(Role::Cell, "orphan_cell", Some(0), Some(0), None, None);
+
+        let adapter = build_table_adapter(vec![
+            (NodeId(0), root),
+            (NodeId(1), table),
+            (NodeId(2), r0),
+            (NodeId(3), r1),
+            (NodeId(4), r2),
+            (NodeId(10), make_cell(Role::ColumnHeader, "h_cat", None, None, None, None)),
+            (NodeId(11), make_cell(Role::ColumnHeader, "h_vals", None, None, None, Some(2))),
+            (NodeId(20), make_cell(Role::RowHeader, "r_group", None, None, Some(2), None)),
+            (NodeId(21), make_cell(Role::Cell, "v1", None, None, None, None)),
+            (NodeId(22), make_cell(Role::Cell, "v2", None, None, None, None)),
+            (NodeId(30), v3),
+            (NodeId(31), make_cell(Role::Cell, "v4", None, None, None, None)),
+            (NodeId(32), inner_btn),
+            (NodeId(50), outside_btn),
+            (NodeId(51), orphan_cell),
+        ]);
+
+        let v1_node = node_by_key(&adapter, "v1");
+        assert_eq!(
+            header_keys(&adapter, v1_node.table_cell_column_header_cells().unwrap()),
+            vec!["h_vals"]
+        );
+        assert_eq!(
+            header_keys(&adapter, v1_node.table_cell_row_header_cells().unwrap()),
+            vec!["r_group"]
+        );
+
+        // v3 has no explicit column_index, so it must skip col 0 occupied by r_group's row_span=2.
+        let v3_node = node_by_key(&adapter, "v3");
+        assert_eq!(
+            header_keys(&adapter, v3_node.table_cell_column_header_cells().unwrap()),
+            vec!["h_vals"]
+        );
+        assert_eq!(
+            header_keys(&adapter, v3_node.table_cell_row_header_cells().unwrap()),
+            vec!["r_group"]
+        );
+
+        // Non-table cells and cells outside any table return empty lists.
+        for key in ["inner_btn", "outside_btn", "orphan_cell"] {
+            let n = node_by_key(&adapter, key);
+            assert!(n.table_cell_column_header_cells().unwrap().is_empty(), "{key}");
+            assert!(n.table_cell_row_header_cells().unwrap().is_empty(), "{key}");
+        }
+        assert_eq!(node_by_key(&adapter, "orphan_cell").table_cell_table().unwrap(), None);
+    }
+
+    #[test]
+    fn text_attribute_value_reports_invalid_spelling_for_misspelled_and_clean_runs() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1), NodeId(2)]);
+
+        // 1. Short field with TextRun children: clean "Hello ", misspelled "wrnog", clean " world".
+        let mut short_field = Node::new(Role::MultilineTextInput);
+        short_field.set_author_id("short_field");
+        short_field.set_value("Hello wrnog world");
+        short_field.set_children(vec![NodeId(10), NodeId(11), NodeId(12)]);
+        short_field.set_text_selection(TextSelection {
+            anchor: TextPosition {
+                node: NodeId(10),
+                character_index: 0,
+            },
+            focus: TextPosition {
+                node: NodeId(10),
+                character_index: 0,
+            },
+        });
+
+        let make_run = |text: &str, x0: f64, is_err: bool, prev: Option<NodeId>, next: Option<NodeId>| {
+            let mut run = Node::new(Role::TextRun);
+            run.set_value(text);
+            let lengths: Vec<u8> = text.chars().map(|c| c.len_utf8() as u8).collect();
+            let positions: Vec<f32> = (0..lengths.len()).map(|k| k as f32 * 8.0).collect();
+            let widths: Vec<f32> = vec![8.0; lengths.len()];
+            run.set_bounds(Rect::new(x0, 0.0, x0 + lengths.len() as f64 * 8.0, 16.0));
+            run.set_character_lengths(lengths);
+            run.set_character_positions(positions);
+            run.set_character_widths(widths);
+            run.set_word_starts(vec![0]);
+            if is_err {
+                run.set_is_spelling_error();
+            }
+            if let Some(p) = prev {
+                run.set_previous_on_line(p);
+            }
+            if let Some(n) = next {
+                run.set_next_on_line(n);
+            }
+            run
+        };
+
+        // 2. Long/windowed field with `\x1frune-lines` segments: clean, misspelled, clean.
+        let mut long_field = Node::new(Role::MultilineTextInput);
+        long_field.set_author_id("long_field");
+        long_field.set_value("Hello wrnog world");
+        long_field.set_children(vec![NodeId(20)]);
+        long_field.set_text_selection(TextSelection {
+            anchor: TextPosition {
+                node: NodeId(2),
+                character_index: 0,
+            },
+            focus: TextPosition {
+                node: NodeId(2),
+                character_index: 0,
+            },
+        });
+        let mut lbox = Node::new(Role::GenericContainer);
+        lbox.set_class_name("\x1frune-lines");
+        lbox.set_author_id("1234:0");
+        lbox.set_children(vec![NodeId(21), NodeId(22), NodeId(23)]);
+
+        let make_long_seg = |start: usize, end: usize, x0: f64, is_err: bool, prev: Option<NodeId>, next: Option<NodeId>| {
+            let mut ln = Node::new(Role::GenericContainer);
+            ln.set_class_name("\x1frune-line");
+            ln.set_author_id(format!("{start}:{end}"));
+            let len = end - start;
+            ln.set_bounds(Rect::new(x0, 0.0, x0 + len as f64 * 8.0, 16.0));
+            ln.set_character_lengths(vec![1; len]);
+            ln.set_character_positions((0..len).map(|k| k as f32 * 8.0).collect());
+            ln.set_character_widths(vec![8.0; len]);
+            if is_err {
+                ln.set_is_spelling_error();
+            }
+            if let Some(p) = prev {
+                ln.set_previous_on_line(p);
+            }
+            if let Some(n) = next {
+                ln.set_next_on_line(n);
+            }
+            ln
+        };
+
+        let adapter = build_table_adapter(vec![
+            (NodeId(0), root),
+            (NodeId(1), short_field),
+            (NodeId(10), make_run("Hello ", 0.0, false, None, Some(NodeId(11)))),
+            (NodeId(11), make_run("wrnog", 48.0, true, Some(NodeId(10)), Some(NodeId(12)))),
+            (NodeId(12), make_run(" world", 88.0, false, Some(NodeId(11)), None)),
+            (NodeId(2), long_field),
+            (NodeId(20), lbox),
+            (NodeId(21), make_long_seg(0, 6, 0.0, false, None, Some(NodeId(22)))),
+            (NodeId(22), make_long_seg(6, 11, 48.0, true, Some(NodeId(21)), Some(NodeId(23)))),
+            (NodeId(23), make_long_seg(11, 17, 88.0, false, Some(NodeId(22)), None)),
+        ]);
+
+        for key in ["short_field", "long_field"] {
+            let field = node_by_key(&adapter, key);
+            assert_eq!(field.text_attribute_value(0, "invalid").unwrap(), "", "{key} clean start");
+            assert_eq!(field.text_attribute_value(5, "invalid").unwrap(), "", "{key} clean end");
+            assert_eq!(
+                field.text_attribute_value(6, "invalid").unwrap(),
+                "spelling",
+                "{key} misspelled start"
+            );
+            assert_eq!(
+                field.text_attribute_value(10, "invalid").unwrap(),
+                "spelling",
+                "{key} misspelled end"
+            );
+            assert_eq!(field.text_attribute_value(11, "invalid").unwrap(), "", "{key} trailing clean");
+            assert_eq!(field.text_attribute_value(17, "invalid").unwrap(), "", "{key} doc end");
+            assert!(
+                matches!(field.text_attribute_value(99, "invalid"), Err(Error::IndexOutOfRange)),
+                "{key} out of range"
+            );
+        }
     }
 }

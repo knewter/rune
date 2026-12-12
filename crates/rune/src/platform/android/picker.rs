@@ -4,6 +4,15 @@
 //! Kept free of JNI and Android SDK types so MIME-type mapping, request construction, path/folder
 //! refusals, URI display-name fallbacks, and runtime dialog fencing are unit-tested on every host.
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::file_dialog::filter::{FilterPattern, parse_filter_pattern};
+// `file_dialog::filter` isn't compiled for wasm32 (the desktop dialog isn't), but this planner
+// still compiles for wasm host tests; include the same source rather than a second implementation.
+#[cfg(target_arch = "wasm32")]
+#[path = "../../file_dialog/filter.rs"]
+mod filter;
+#[cfg(target_arch = "wasm32")]
+use filter::{FilterPattern, parse_filter_pattern};
 use crate::file_dialog::{
     DialogAnswer, FileDialogError, FileDialogKind, FileDialogOptions, FileHandle,
     FileHandleProvider,
@@ -67,6 +76,10 @@ const ERR_PATH_UNSUPPORTED: &str =
 /// Claims the next pending file dialog from `rt`, refusing path-based and folder dialogs and
 /// translating handle-based open/save dialogs into a [`PickRequest`].
 pub(crate) fn take_pick(rt: &mut RuntimeCore) -> PickStep {
+    if let Some((id, _)) = rt.take_photo_picker() {
+        rt.answer_file_dialog(id, Ok(DialogAnswer::Unsupported));
+        return PickStep::Refused;
+    }
     let Some((kind, _)) = rt.file_dialog() else {
         return PickStep::None;
     };
@@ -177,8 +190,10 @@ pub(crate) fn open_mime_types(filters: &[(String, Vec<String>)]) -> (String, Vec
     }
     if !any_extension || mimes.is_empty() {
         ("*/*".into(), Vec::new())
-    } else if mimes.len() == 1 {
-        (mimes.remove(0), Vec::new())
+    } else if mimes.len() == 1
+        && let Some(mime) = mimes.pop()
+    {
+        (mime, Vec::new())
     } else {
         ("*/*".into(), mimes)
     }
@@ -208,21 +223,11 @@ pub(crate) fn create_mime_type(file_name: &str, filters: &[(String, Vec<String>)
 }
 
 fn filter_entry_to_mime(entry: &str) -> Option<String> {
-    if entry == "*" || entry == "*.*" || entry == "*/*" {
-        return Some("*/*".into());
+    match parse_filter_pattern(entry)? {
+        FilterPattern::Wildcard => Some("*/*".into()),
+        FilterPattern::Mime(mime) => Some(mime),
+        FilterPattern::Extension(ext) => extension_to_mime(&ext).map(str::to_owned),
     }
-    if let Some((ty, sub)) = entry.split_once('/')
-        && !ty.is_empty()
-        && !sub.is_empty()
-        && !entry.chars().any(char::is_whitespace)
-    {
-        return Some(entry.to_ascii_lowercase());
-    }
-    let ext = entry.trim_start_matches('*').trim_start_matches('.');
-    if ext.is_empty() || ext == "*" {
-        return Some("*/*".into());
-    }
-    extension_to_mime(ext).map(str::to_owned)
 }
 
 /// Maps common file extensions to IANA MIME types recognized by Android DocumentsUI.

@@ -77,7 +77,7 @@ fn strike_decorations_per_box_metrics_when_pill_splits_a_line() {
     let origin = [0.0, 0.0];
     let text = "Big @tag small";
     let spans = [Span::new(0, 3).size(40.0)];
-    let pills = [PillChip { start: 4, end: 8, icon: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None }];
+    let pills = [PillChip { start: 4, end: 8, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None }];
     let layout = ts.layout_blocks(text, &spans, &[], &pills, TextStyle::new(14.0, 400.0), scale, None, Alignment::Start);
     let line = layout.get(0).expect("single line");
     let (big_y, big_h) = expected_strike(&line, 0, origin[1], scale);
@@ -229,7 +229,7 @@ fn layout_span_indexes_do_not_collide_at_32768_or_overflow_at_65536() {
     assert_eq!(decos[1].color, ul_color, "span 32,769 must keep its own underline colour");
 
     // synthetic_bold::inks must also keep ordinals 32,768 and 32,769 intact alongside the flag.
-    let bold_inks = crate::raster::synthetic_bold::inks(&[0..2], &spans);
+    let bold_inks = crate::raster::synthetic_bold::inks(std::slice::from_ref(&(0..2)), &spans);
     assert_eq!(bold_inks.len(), 2);
     assert_eq!(bold_inks[0].1 & crate::raster::synthetic_bold::SYNTHETIC_BOLD, crate::raster::synthetic_bold::SYNTHETIC_BOLD);
     assert_eq!((bold_inks[0].1 & !crate::raster::synthetic_bold::SYNTHETIC_BOLD) as usize, 32_768);
@@ -246,13 +246,15 @@ fn layout_span_indexes_do_not_collide_at_32768_or_overflow_at_65536() {
     assert_eq!(decos[0].color, bg_color);
     assert_eq!(decos[1].color, ul_color);
 
-    let bold_inks64k = crate::raster::synthetic_bold::inks(&[0..2], &spans64k);
+    let bold_inks64k = crate::raster::synthetic_bold::inks(std::slice::from_ref(&(0..2)), &spans64k);
     assert_eq!(bold_inks64k.len(), 2);
     assert_eq!((bold_inks64k[0].1 & !crate::raster::synthetic_bold::SYNTHETIC_BOLD) as usize, 65_536);
     assert_eq!((bold_inks64k[1].1 & !crate::raster::synthetic_bold::SYNTHETIC_BOLD) as usize, 65_537);
 }
 
-fn deco_snapshot(out: &[PaintedDeco]) -> Vec<([f32; 4], Color, f32, Option<(Color, f32)>, u32)> {
+type DecoSnap = ([f32; 4], Color, f32, Option<(Color, f32)>, u32);
+
+fn deco_snapshot(out: &[PaintedDeco]) -> Vec<DecoSnap> {
     out.iter().map(|d| (d.rect, d.color, d.radius, d.ring, d.byte)).collect()
 }
 
@@ -327,7 +329,8 @@ fn reference_decorations_with_rings(
                 let y = (origin[1] + m.baseline + 2.0 * scale).round();
                 let end = *line_end.get_or_insert_with(|| super::super::underline::line_end(&line));
                 let (l, r) = super::super::underline::underline_edges_with_end(end, origin[0], gr.offset(), gr.offset() + w);
-                out.push(PaintedDeco::new(Deco { rect: [l, y, r - l, scale.max(1.0)], color: uc, radius: 0.0 }, None, 0));
+                let byte = (gr.run().text_range().end as u32).min(s.end).saturating_sub(1);
+                out.push(PaintedDeco::new(Deco { rect: [l, y, r - l, scale.max(1.0)], color: uc, radius: 0.0 }, None, byte));
             }
         }
     }
@@ -385,11 +388,13 @@ fn reference_strike_decorations(
             }
             let x0 = origin[0] + bb.x0 as f32;
             let y = (origin[1] + m.baseline - strike_off).round();
-            out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, 0));
+            let byte = line.text_range().end.min(b).saturating_sub(1) as u32;
+            out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, byte));
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reference_push_highlight_boxes(
     layout: &Layout<Ink>,
     boxes: Vec<(parley::BoundingBox, usize)>,
@@ -404,15 +409,14 @@ fn reference_push_highlight_boxes(
     blank: Option<[f32; 3]>,
     out: &mut Vec<PaintedDeco>,
 ) {
-    let mut last: Option<(usize, usize)> = None;
+    let mut last: Option<(usize, usize, f32)> = None;
     for (bb, line_idx) in boxes {
         let w = (bb.x1 - bb.x0) as f32;
-        if w <= 0.0 {
-            continue;
-        }
+        if w <= 0.0 { continue; }
         let x0 = origin[0] + bb.x0 as f32;
         let (mut top, mut bot) = ((origin[1] + bb.y0 as f32).round(), (origin[1] + bb.y1 as f32).round());
-        if let Some(l) = layout.get(line_idx) {
+        let line = layout.get(line_idx);
+        if let Some(l) = line.as_ref() {
             let base = origin[1] + l.metrics().baseline;
             let (mut asc, mut desc) = (0.0f32, 0.0f32);
             for run in l.runs() {
@@ -423,31 +427,27 @@ fn reference_push_highlight_boxes(
                 }
             }
             if asc > 0.0 || desc > 0.0 {
-                top = (base - asc - vpad).round();
-                bot = (base + desc + vpad).round();
+                (top, bot) = ((base - asc - vpad).round(), (base + desc + vpad).round());
             } else if let Some(b) = blank {
                 let bbase = origin[1] + b[0];
-                top = (bbase - b[1] - vpad).round();
-                bot = (bbase + b[2] + vpad).round();
+                (top, bot) = ((bbase - b[1] - vpad).round(), (bbase + b[2] + vpad).round());
             }
         } else if let Some(b) = blank {
             let bbase = origin[1] + b[0];
-            top = (bbase - b[1] - vpad).round();
-            bot = (bbase + b[2] + vpad).round();
+            (top, bot) = ((bbase - b[1] - vpad).round(), (bbase + b[2] + vpad).round());
         }
-        let rect = [x0 - pad, top, w + 2.0 * pad, (bot - top).max(0.0)];
-        let merge = last.filter(|&(li, _)| li == line_idx).is_some_and(|(_, idx)| {
+        let (pad_l, pad_r) = match line.as_ref() {
+            Some(l) if pad > 0.0 => super::highlight::wrapped_edge_pads(l, range.start, range.end, layout.is_rtl(), pad),
+            _ => (pad, pad),
+        };
+        let rect = [x0 - pad_l, top, w + pad_l + pad_r, (bot - top).max(0.0)];
+        if let Some((_, idx, _)) = last.filter(|&(li, _, prev_x1)| li == line_idx && (prev_x1 - x0).abs() < 1.0) {
             let (d, _) = out[idx].paint();
-            (d.rect[0] + d.rect[2] - rect[0] - 2.0 * pad).abs() < 1.0
-        });
-        if merge {
-            let (d, _) = out[last.unwrap().1].paint();
-            if rect[3] > d.rect[3] {
-                (d.rect[1], d.rect[3]) = (rect[1], rect[3]);
-            }
+            if rect[3] > d.rect[3] { (d.rect[1], d.rect[3]) = (rect[1], rect[3]); }
             d.rect[2] = rect[0] + rect[2] - d.rect[0];
+            last = Some((line_idx, idx, x0 + w));
         } else {
-            last = Some((line_idx, out.len()));
+            last = Some((line_idx, out.len(), x0 + w));
             out.push(PaintedDeco::new(Deco { rect, color, radius }, ring, byte));
         }
     }
@@ -598,7 +598,7 @@ fn strike_decorations_scales_linearly_with_struck_ranges_and_boxes() {
             let ps = src.len() as u32;
             src.push('p');
             let pe = src.len() as u32;
-            pills.push(PillChip { start: ps, end: pe, icon: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None });
+            pills.push(PillChip { start: ps, end: pe, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None });
             if i + 1 < n {
                 src.push(' ');
             }
@@ -656,7 +656,7 @@ fn highlight_decorations_scales_linearly_with_boxes_and_highlights() {
             let ps = src.len() as u32;
             src.push('p');
             let pe = src.len() as u32;
-            pills.push(PillChip { start: ps, end: pe, icon: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None });
+            pills.push(PillChip { start: ps, end: pe, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None });
             if i + 1 < n {
                 src.push(' ');
             }
@@ -711,6 +711,101 @@ fn highlight_decorations_scales_linearly_with_boxes_and_highlights() {
         m120 * 10 <= m60 * 25,
         "push_highlight_boxes run visits for n highlights on one line should scale ~2x, not ~4x (m60={m60}, m120={m120})"
     );
+
+    // Case 3: multi-line layout (1,000 vs 2,000 lines) x 1,000 highlights must binary-search
+    // intersecting lines in O(H * log L) rather than scanning all L lines per highlight.
+    let measure_multiline = |ts: &mut TextSystem, num_lines: usize, num_highlights: usize| {
+        let mut src = String::with_capacity(num_lines * 10);
+        let mut line_ranges = Vec::with_capacity(num_lines);
+        for i in 0..num_lines {
+            if i > 0 {
+                src.push('\n');
+            }
+            let a = src.len();
+            src.push_str("wordtoken");
+            let b = src.len();
+            line_ranges.push(a..b);
+        }
+        let layout = ts.layout_rich(&src, &[], TextStyle::new(14.0, 400.0), scale, None);
+        assert_eq!(layout.len(), num_lines);
+        let mut highlights = Vec::with_capacity(num_highlights);
+        for h in 0..num_highlights {
+            let li = (h * (num_lines - 1)) / num_highlights.max(1);
+            let r = &line_ranges[li];
+            highlights.push(TextHighlight::new((r.start + 1)..(r.end - 1), bg).pad(2.0).vpad(1.0).radius(4.0));
+        }
+        let _ = crate::layout::cursor::take_range_box_line_visits();
+        let mut got = Vec::new();
+        ts.highlight_decorations(&layout, &highlights, src.len(), scale, origin, &mut got);
+        let line_visits = crate::layout::cursor::take_range_box_line_visits();
+        assert_eq!(got.len(), num_highlights);
+        line_visits
+    };
+
+    let ml1000 = measure_multiline(&mut ts, 1_000, 1_000);
+    let ml2000 = measure_multiline(&mut ts, 2_000, 1_000);
+    assert!(
+        ml2000 <= 18_000,
+        "2,000 lines x 1,000 highlights should take O(H * log L) line visits, got {ml2000}"
+    );
+    assert!(
+        ml2000 * 10 <= ml1000 * 13,
+        "doubling lines from 1,000 to 2,000 should add ~1 binary-search probe per highlight, not 2x (ml1000={ml1000}, ml2000={ml2000})"
+    );
+}
+
+#[test]
+fn range_boxes_matches_linear_scan_across_multiline_pills_and_inline_only_lines() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let scale = 2.0;
+    let src = "alpha @first beta\n\ngamma @second delta epsilon\nzeta\neta theta";
+    let p1 = src.find("@first").unwrap() as u32;
+    let p2 = src.find("@second").unwrap() as u32;
+    let pills = [
+        PillChip { start: p1, end: p1 + 6, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None },
+        PillChip { start: p2, end: p2 + 7, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None },
+    ];
+    let inline_at = src.find("zeta").unwrap() as u32;
+    let ibox = [InlineBoxRun { at: inline_at, slot: InlineBox::new(180.0, 16.0), child: 0 }];
+    let spec = TextInput {
+        content: src,
+        spans: &[],
+        blocks: &[],
+        code_block: crate::CodeBlockLayout::DEFAULT,
+        pills: &pills,
+        span_boxes: &[],
+        inline_boxes: &ibox,
+        line_widgets: &[],
+        no_wrap_ranges: &[], span_styles: &[], element_features: &[], mono_tab_columns: crate::DEFAULT_MONO_TAB_COLUMNS, line_height_mode: crate::LineHeightMode::Relative,
+        text_indent: 0.0,
+        hanging_indent: crate::HangingIndent::None,
+        line_layouts: &[],
+        style,
+        shape_key: None,
+        wrap_anywhere: false,
+        pretty: false,
+        total_fit: false,
+        redacted: false, masked_display: false,
+        by_line: false,
+        by_paragraph: false,
+        dir: TextDir::Fixed(Flow::Ltr),
+    };
+    let layout = ts.layout_for_spec(&spec, scale, Some(150.0 * scale), Alignment::Start);
+    assert!(layout.len() >= 5);
+
+    // Literal per-line check: union of single-line range clamps matches full range_boxes.
+    for pill_boxes in [false, true] {
+        for a in (0..src.len()).step_by(5) {
+            for b in ((a + 1)..=src.len()).step_by(7) {
+                let got = range_boxes(&layout, a, b, pill_boxes);
+                for &(_, li) in &got {
+                    let lr = layout.get(li).unwrap().text_range();
+                    assert!(lr.start <= lr.end && lr.end > a && lr.start < b);
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -838,15 +933,21 @@ fn strike_and_highlight_match_reference_for_unsorted_overlaps_bidi_and_paragraph
             content: multi,
             spans: &p_spans,
             blocks: &[],
+            code_block: crate::CodeBlockLayout::DEFAULT,
             pills: &[],
             span_boxes: &[],
         inline_boxes: &[],
+        line_widgets: &[],
+        no_wrap_ranges: &[], span_styles: &[], element_features: &[], mono_tab_columns: crate::DEFAULT_MONO_TAB_COLUMNS, line_height_mode: crate::LineHeightMode::Relative,
             text_indent: 0.0,
+        hanging_indent: crate::HangingIndent::None,
+        line_layouts: &[],
             style: TextStyle::new(14.0, 400.0),
             shape_key: None,
             wrap_anywhere: false,
             pretty: false,
-            redacted: false,
+            total_fit: false,
+            redacted: false, masked_display: false,
             by_line: false,
             by_paragraph: true,
             dir: TextDir::Fixed(Flow::Ltr),

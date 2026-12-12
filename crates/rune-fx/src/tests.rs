@@ -1,6 +1,9 @@
 use super::*;
 use crate::params::invert;
 
+/// What a WGSL struct should lay out as in Rust: its name, size, and each field's name and offset.
+type StructLayout<'a> = (&'a str, usize, &'a [(&'a str, usize)]);
+
 #[test]
 fn sparkle_cap_and_tables_reach_64_without_regrowing() {
     let p = SparkleParams { count: 100, burst: Some(0.0), life: 10.0, ..Default::default() };
@@ -314,6 +317,15 @@ fn lens_frost_blur_pt_scales_with_frost_sigma_and_clamps_edges() {
     assert_eq!(crate::pack::LENS_FROST_SIGMA, 18.0);
 }
 
+#[test]
+fn a_frosted_lens_costs_more_samples_than_a_clear_one() {
+    let clear = Fx::lens(LensParams::default());
+    let frosted = Fx::lens(LensParams { frost: 1.0, ..Default::default() });
+    assert_eq!(clear.cost().samples, 4, "a clear lens reads only its refracted taps");
+    assert_eq!(frosted.cost().samples, 12, "frost adds a pyramid read per refracted channel");
+    assert!(frosted.cost().samples > clear.cost().samples, "frost costs more than the clear lens it blurs");
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn wgsl_uniform_and_storage_layouts_match_rust() {
@@ -322,7 +334,7 @@ fn wgsl_uniform_and_storage_layouts_match_rust() {
     use crate::sim::SimUniform;
     use wgpu::naga::{TypeInner, front::wgsl, proc::Layouter, valid::{Capabilities, ValidationFlags, Validator}};
 
-    let check = |label: &str, source: &str, structs: &[(&str, usize, &[(&str, usize)])]| {
+    let check = |label: &str, source: &str, structs: &[StructLayout<'_>]| {
         let module = wgsl::parse_str(source).unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(source)));
         Validator::new(ValidationFlags::all(), Capabilities::default())
             .validate(&module)
@@ -439,6 +451,25 @@ fn blur_weight_pool_shares_constant_and_repeated_weights_and_bounds_at_256() {
 }
 
 #[test]
+fn blur_attachments_clear_at_their_first_pass_of_a_frame_and_load_after() {
+    use crate::renderer::blur_load;
+    let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+    let mut cleared = 0;
+    // One layer's passes: down mips 0..=2, then up mips 1, 0.
+    for a in [0, 1, 2, 17, 16] {
+        assert_eq!(blur_load(&mut cleared, a), clear, "attachment {a} starts the frame cleared");
+    }
+    // A second layer blurred before the first is drawn keeps what the first wrote.
+    for a in [0, 1, 2, 3, 18, 17, 16] {
+        let want = if matches!(a, 3 | 18) { clear } else { wgpu::LoadOp::Load };
+        assert_eq!(blur_load(&mut cleared, a), want, "attachment {a}");
+    }
+    // `prepare` resets the mask for the next frame.
+    cleared = 0;
+    assert_eq!(blur_load(&mut cleared, 0), clear);
+}
+
+#[test]
 fn support_needs_vertex_and_fragment_storage_and_two_buffers() {
     let full = wgpu::DownlevelCapabilities::default();
     assert_eq!(fx_support(&full, &wgpu::Limits::default()), Ok(()));
@@ -505,4 +536,93 @@ fn motion_blur_in_place_sample_update_packs_identically() {
     assert_eq!(b_reused, b_fresh);
     assert_eq!(bytemuck::bytes_of(&i_reused), bytemuck::bytes_of(&i_fresh));
     assert_eq!(xf_reused, xf_fresh);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn clip_wgsl_matches_rune() {
+    assert_eq!(
+        crate::pipes::CLIP.replace("\r\n", "\n"),
+        rune::render::CLIP_WGSL,
+        "crates/rune-fx/src/shaders/clip.wgsl drifted from crates/rune-render/src/shaders/clip.wgsl; keep them byte-identical"
+    );
+}
+
+#[test]
+fn src_includes_stay_within_crate_root() {
+    use std::path::{Component, Path, PathBuf};
+
+    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()))
+            .map(|e| e.expect("dir entry").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    fn escapes_crate_root(rel_dir: &Path, include_path: &str) -> bool {
+        let mut depth: isize = rel_dir
+            .components()
+            .filter(|c| matches!(c, Component::Normal(_)))
+            .count() as isize;
+        for comp in Path::new(include_path).components() {
+            match comp {
+                Component::Prefix(_) | Component::RootDir => return true,
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return true;
+                    }
+                }
+                Component::Normal(_) => depth += 1,
+            }
+        }
+        false
+    }
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src_dir = manifest_dir.join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_dir, &mut files);
+    assert!(!files.is_empty(), "expected Rust sources under {}", src_dir.display());
+
+    let mut violations = Vec::new();
+    for file in files {
+        let rel_file = file.strip_prefix(manifest_dir).expect("inside manifest dir");
+        let rel_dir = rel_file.parent().unwrap_or(Path::new(""));
+        let source = std::fs::read_to_string(&file)
+            .unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+        for macro_name in ["include_str!", "include_bytes!"] {
+            let mut rest = source.as_str();
+            while let Some(idx) = rest.find(macro_name) {
+                rest = &rest[idx + macro_name.len()..];
+                let trimmed = rest.trim_start();
+                let Some(after_open) = trimmed.strip_prefix('(') else { continue };
+                let after_ws = after_open.trim_start();
+                let Some(after_quote) = after_ws.strip_prefix('"') else { continue };
+                let Some(end_quote) = after_quote.find('"') else { continue };
+                let inc_path = &after_quote[..end_quote];
+                if escapes_crate_root(rel_dir, inc_path) {
+                    violations.push(format!(
+                        "{}: {macro_name}(\"{inc_path}\") escapes crate root",
+                        rel_file.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "rune-fx source files must not include files outside the crate root:\n{}",
+        violations.join("\n")
+    );
 }

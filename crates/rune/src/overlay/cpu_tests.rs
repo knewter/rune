@@ -3,7 +3,7 @@ use std::cell::Cell;
 use super::*;
 use crate::color::Color;
 use crate::memo::memo;
-use crate::overlay::options::{ConfiguredOverlay, OverlayOptions};
+use crate::overlay::options::OverlayOptions;
 use crate::overlay::OverlaySpec;
 use crate::render::cpu_boot::{NeedsGpu, attach_text};
 use crate::render::{Instance, KIND_BACKDROP_BLUR, KIND_EFFECT, KIND_RECT, LayerSpec, NO_CLIP};
@@ -80,6 +80,7 @@ impl LayeredSeam for TestLayeredSeam {
 struct RecordingBackdropSeam {
     backdrop_calls: Vec<(isize, i32)>,
     dark_calls: Vec<(isize, bool)>,
+    nc_rendering_calls: Vec<(isize, i32)>,
 }
 
 impl BackdropSeam for RecordingBackdropSeam {
@@ -89,6 +90,10 @@ impl BackdropSeam for RecordingBackdropSeam {
     }
     fn set_immersive_dark_mode(&mut self, hwnd: isize, dark: bool) -> i32 {
         self.dark_calls.push((hwnd, dark));
+        0
+    }
+    fn set_nc_rendering_policy(&mut self, hwnd: isize, policy: i32) -> i32 {
+        self.nc_rendering_calls.push((hwnd, policy));
         0
     }
 }
@@ -135,8 +140,8 @@ fn selection_policy_covers_platforms_compositor_and_one_shot_failure() {
 }
 
 #[test]
-fn configured_overlay_renderer_defaults_to_gpu_and_builder_sets_cpu() {
-    let default_cfg: ConfiguredOverlay<()> = OverlaySpec::new("hud", (200.0, 80.0), |_: &(), _| el()).into();
+fn overlay_spec_renderer_defaults_to_gpu_and_builder_sets_cpu() {
+    let default_cfg: OverlaySpec<()> = OverlaySpec::new("hud", (200.0, 80.0), |_: &(), _| el());
     assert_eq!(default_cfg.renderer, RendererKind::Gpu);
     assert!(default_cfg.renderer.is_gpu());
     assert!(!default_cfg.renderer.is_cpu());
@@ -184,6 +189,10 @@ fn cpu_overlay_window_backdrop_always_reports_none_and_makes_zero_dwm_calls() {
     }
     assert!(seam.backdrop_calls.is_empty(), "CPU overlay must never call DwmSetWindowAttribute");
     assert!(seam.dark_calls.is_empty());
+    assert!(
+        seam.nc_rendering_calls.is_empty(),
+        "CPU overlay must never call DwmSetWindowAttribute(DWMWA_NCRENDERING_POLICY)",
+    );
 }
 
 #[test]
@@ -255,6 +264,7 @@ fn needs_gpu_classification_covers_every_degradable_and_non_degradable_variant()
         NeedsGpu::LinearBlend,
         NeedsGpu::NativeSurface,
         NeedsGpu::LayerBlur,
+        NeedsGpu::ElementShader,
         NeedsGpu::TurnedLayer,
         NeedsGpu::BackdropBlur,
         NeedsGpu::Effect,
@@ -311,7 +321,7 @@ fn engine_paints_degradable_gpu_features_live_and_clears_degraded_status_when_go
     let px = &engine.presenter().seam().last_pixels;
     let corner = ((28 * 64 + 60) * 4) as usize;
     assert_eq!(&px[corner..corner + 4], &[0, 0, 0, 0]);
-    for p in px.chunks_exact(4) {
+    for p in px.as_chunks::<4>().0 {
         assert!(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3], "premul BGRA violated: {p:?}");
     }
 
@@ -451,9 +461,123 @@ fn engine_steady_fade_dpi_hide_and_initial_seam_failure() {
     assert!(!engine.presenter().has_surface());
 
     // Initial seam failure signals fallback cleanly.
-    let mut fail_seam = TestLayeredSeam::default();
-    fail_seam.fail_update = Some("ERROR_INVALID_PARAMETER".into());
+    let fail_seam = TestLayeredSeam { fail_update: Some("ERROR_INVALID_PARAMETER".into()), ..Default::default() };
     let mut fail_engine = CpuPaintEngine::new(fail_seam, 1);
     let out_fail = fail_engine.paint_and_present("pill", 42, (0, 0), (64, 32), 255, rt.core_mut());
     assert!(matches!(out_fail, CpuPaintOutcome::SeamFailed { initial: true, .. }));
+}
+
+#[test]
+fn cpu_overlay_subscribes_text_scale_and_repaints_on_system_text_scale_change() {
+    let tracked = Cell::new(false);
+    let followed = Cell::new(false);
+    subscribe_cpu_window(
+        &99u32,
+        |w| {
+            assert_eq!(*w, 99);
+            tracked.set(true);
+        },
+        |w| {
+            assert_eq!(*w, 99);
+            followed.set(true);
+        },
+    );
+    assert!(tracked.get(), "prepare_cpu must track displays");
+    assert!(followed.get(), "prepare_cpu must follow OS text_scale updates");
+
+    let mut rt = Runtime::new(
+        Cell::new(0.0f32),
+        |seen: &Cell<f32>, cx: &mut Cx<Cell<f32>>| {
+            let ts = cx.system_text_scale();
+            seen.set(ts);
+            el().size(80.0, 32.0).child(
+                el().pin(Some(2.0), Some(2.0), None, None)
+                    .size((20.0 * ts).round(), 12.0)
+                    .fill(Color { r: 0.2, g: 0.7, b: 0.4, a: 1.0 }),
+            )
+        },
+        (80.0, 32.0),
+        Env::new(true, 1.0),
+    );
+    rt.core_mut().transparent = true;
+    attach_text(&mut rt.core_mut().text.atlas);
+    rt.frame(0.0);
+    assert_eq!(rt.state.get(), 1.0);
+
+    let mut engine = CpuPaintEngine::new(TestLayeredSeam::default(), 1);
+    let first = engine.paint_and_present("scale-pill", 7, (0, 0), (80, 32), 255, rt.core_mut());
+    assert!(matches!(first, CpuPaintOutcome::Presented { degraded: None, .. }));
+
+    rt.set_system_text_scale(1.5);
+    rt.frame(1.0);
+    assert_eq!(rt.state.get(), 1.5);
+    let resized = engine.paint_and_present("scale-pill", 7, (0, 0), (80, 32), 255, rt.core_mut());
+    assert!(matches!(resized, CpuPaintOutcome::Presented { degraded: None, .. }));
+    assert_eq!(engine.presenter().seam().updates.len(), 2);
+}
+
+#[test]
+fn overlay_surface_attach_and_detach_sync_render_tier() {
+    use crate::RenderTier;
+    use crate::overlay::surface::{apply_attached_cpu_renderer, apply_attached_gpu_renderer};
+
+    let host_spec = crate::tooling::AppSpec::new("host", (300.0, 200.0), || (), |_, _| el());
+    let (mut overlay, _handle) = crate::overlay::app::Overlay::new(
+        OverlaySpec::new("tier-hud", (240.0, 80.0), |_: &(), _| el())
+            .options(OverlayOptions::default())
+            .release_gpu_when_hidden(),
+        (),
+        &host_spec,
+    );
+    assert_eq!(overlay.rt.render_tier(), None);
+
+    // Hardware GPU surface attachment sets both RendererKind::Gpu and RenderTier::HardwareGpu.
+    let hw_info = wgpu::AdapterInfo {
+        name: "NVIDIA GeForce RTX".into(),
+        ..wgpu::AdapterInfo::new(wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Dx12)
+    };
+    apply_attached_gpu_renderer(overlay.rt.core_mut(), &hw_info);
+    assert_eq!(overlay.rt.core().renderer_kind(), RendererKind::Gpu);
+    assert_eq!(overlay.rt.render_tier(), Some(RenderTier::HardwareGpu));
+
+    // Hiding a `release_gpu_when_hidden` overlay parks/detaches its surface and clears render_tier.
+    overlay.mark_shown_for_test();
+    overlay.hide();
+    assert_eq!(overlay.rt.render_tier(), None);
+
+    // Software GPU adapter attachment reports RenderTier::SoftwareGpu; surface_refused clears it.
+    let sw_info = wgpu::AdapterInfo {
+        name: "Microsoft Basic Render Driver".into(),
+        ..wgpu::AdapterInfo::new(wgpu::DeviceType::Cpu, wgpu::Backend::Dx12)
+    };
+    apply_attached_gpu_renderer(overlay.rt.core_mut(), &sw_info);
+    assert_eq!(overlay.rt.core().renderer_kind(), RendererKind::Gpu);
+    assert_eq!(overlay.rt.render_tier(), Some(RenderTier::SoftwareGpu));
+    overlay.surface_refused("device lost".into());
+    assert_eq!(overlay.rt.render_tier(), None);
+
+    // Windows CPU layered overlay attachment sets both RendererKind::Cpu and RenderTier::SoftwareCpu.
+    apply_attached_cpu_renderer(overlay.rt.core_mut());
+    assert_eq!(overlay.rt.core().renderer_kind(), RendererKind::Cpu);
+    assert_eq!(overlay.rt.render_tier(), Some(RenderTier::SoftwareCpu));
+    overlay.layer_output_gone();
+    assert_eq!(overlay.rt.render_tier(), None);
+
+    // Closing an attached overlay clears render_tier back to None.
+    apply_attached_gpu_renderer(overlay.rt.core_mut(), &hw_info);
+    assert_eq!(overlay.rt.render_tier(), Some(RenderTier::HardwareGpu));
+    overlay.close_host();
+    assert_eq!(overlay.rt.render_tier(), None);
+
+    // A retained overlay (`Release::Keep`) keeps its settled tier across a simple hide.
+    let (mut kept, _kept_handle) = crate::overlay::app::Overlay::new(
+        OverlaySpec::new("kept-hud", (240.0, 80.0), |_: &(), _| el())
+            .options(OverlayOptions::default()),
+        (),
+        &host_spec,
+    );
+    apply_attached_gpu_renderer(kept.rt.core_mut(), &hw_info);
+    kept.mark_shown_for_test();
+    kept.hide();
+    assert_eq!(kept.rt.render_tier(), Some(RenderTier::HardwareGpu));
 }

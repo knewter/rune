@@ -214,7 +214,7 @@ fn parity_view(s: &Trace, cx: &mut Cx<Trace>) -> El {
         .pointer_buttons([PointerButton::Secondary])
         .on_hover(|t: &mut Trace| t.events.push("hover".into()))
         .on_hover_change(|t: &mut Trace, on, _| t.events.push(format!("hover_change:{on}")))
-        .on_press_tx(|t: &mut Trace, tx| {
+        .on_press(|t: &mut Trace, tx: &mut Tx| {
             t.had_input_time |= tx.input_time().is_some();
             t.events.push("press".into());
         })
@@ -289,7 +289,7 @@ fn run_parity_sequence(injected: bool, zoom: f32) -> (Vec<String>, f32, f32, boo
         send(PointerInput::down(pt.0, pt.1, btn));
         send(PointerInput::up(pt.0, pt.1, btn));
     }
-    // 6. Wheel lines, wheel points, Shift+wheel, Ctrl+wheel magnify.
+    // 6. Wheel lines, wheel points, Shift+wheel, Ctrl+wheel (scrolls on macOS, magnifies elsewhere).
     send(PointerInput::wheel_lines(pt.0, pt.1, 0.0, -1.0));
     send(PointerInput::wheel_points(pt.0, pt.1, 0.0, -24.0));
     send(PointerInput::Wheel {
@@ -300,7 +300,7 @@ fn run_parity_sequence(injected: bool, zoom: f32) -> (Vec<String>, f32, f32, boo
     });
     send(PointerInput::Wheel {
         x: pt.0, y: pt.1,
-        delta: WheelDelta::Lines { dx: 0.0, dy: 1.0 },
+        delta: WheelDelta::Lines { dx: 0.0, dy: -1.0 },
         mods: Mods { ctrl: true, cmd: !cfg!(target_os = "macos"), ..Default::default() },
         phase: GesturePhase::Moved,
     });
@@ -328,7 +328,14 @@ fn native_and_injected_pointer_streams_produce_identical_handler_traces() {
         assert!(injected.0.iter().any(|e| e == "btn:Middle"), "middle button fired");
         assert!(injected.0.iter().any(|e| e.contains("c=true")), "Cancel delivered cancelled drag");
         assert!(injected.1 > 0.0, "wheel scrolled the ScrollSpec container");
-        assert!(injected.2 != 0.0, "Ctrl+wheel triggered on_magnify");
+        let wheel_calls = injected.0.iter().filter(|e| e.starts_with("wheel:")).count();
+        if cfg!(target_os = "macos") {
+            assert_eq!(injected.2, 0.0, "macOS Ctrl+wheel scrolls instead of triggering on_magnify");
+            assert_eq!(wheel_calls, 3, "macOS Ctrl+WheelDelta::Lines routed through on_wheel/scroll");
+        } else {
+            assert!(injected.2 != 0.0, "Ctrl+wheel triggered on_magnify");
+            assert_eq!(wheel_calls, 2, "off-macOS Ctrl+WheelDelta::Lines routed to on_magnify");
+        }
     }
 }
 
@@ -398,7 +405,7 @@ fn injected_press_refuses_window_drag_and_drag_out_suppresses_cursor_and_keeps_h
             .child(
                 el().key("card").size(120.0, 50.0).hit()
                     .drag_out(|_: &S| Some(crate::DragItem::new().text("item")))
-                    .on_press_tx(|s: &mut S, tx: &mut Tx| { s.pressed += 1; tx.haptic(Haptic::Selection); }),
+                    .on_press(|s: &mut S, tx: &mut Tx| { s.pressed += 1; tx.haptic(Haptic::Selection); }),
             )
     }
     let app = AppSpec::new("refuse", (120.0, 80.0), S::default, view);
@@ -482,7 +489,7 @@ fn overlay_wheel_line_and_glide_apply_to_notches_while_touchpad_points_stay_exac
     }
     let offset = |overlay: &Overlay<()>| {
         let id = overlay.rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
-        overlay.rt.scroll.scrolls[&id].offset
+        overlay.rt.core().semantic_view().scroll_state(id).unwrap().offset
     };
     let app = AppSpec::new("ov-wheel", (200.0, 200.0), || (), view);
 
@@ -542,4 +549,95 @@ fn overlay_wheel_line_and_glide_apply_to_notches_while_touchpad_points_stay_exac
     glide_overlay.drain_injected_pointers();
     assert!(!glide_overlay.rt.frame(1.0 / 60.0), "system reduced motion must land whole notch immediately");
     assert!((offset(&glide_overlay) - 180.0).abs() < 1e-3);
+}
+
+#[test]
+fn native_cancel_cancels_active_drag_without_press_and_respects_injected_ownership() {
+    use crate::{Phase, PointerDispatch};
+
+    #[derive(Default)]
+    struct S {
+        drag_ups: Vec<bool>,
+        presses: u32,
+        btn_presses: u32,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col().size(200.0, 120.0)
+            .child(
+                el().key("drag").size(200.0, 60.0).hit()
+                    .on_press(|s: &mut S| s.presses += 1)
+                    .on_drag(|s: &mut S, d: &mut Drag, _| {
+                        if d.phase == Phase::Up { s.drag_ups.push(d.cancelled()); }
+                    }),
+            )
+            .child(
+                el().key("btn").size(200.0, 60.0).hit()
+                    .on_press(|s: &mut S| s.btn_presses += 1),
+            )
+    }
+
+    // 1. Batched dispatch: native down + move + cancel ends the drag cancelled with no press.
+    let app = AppSpec::new("cancel-drag", (200.0, 120.0), S::default, view);
+    let spec = OverlaySpec::new("cancel-drag", app.size, view)
+        .options(OverlayOptions { input: OverlayInput::All, ..Default::default() });
+    let (mut overlay, handle) = Overlay::new(spec, S::default(), &app);
+    overlay.presence = Presence::Shown { occluded: false };
+    overlay.rt.set_viewport(app.size, 1.0);
+    overlay.rt.frame(0.0);
+
+    overlay.dispatch_pointer(InputSource::Native, PointerInput::move_to(20.0, 20.0));
+    overlay.dispatch_pointer(InputSource::Native, PointerInput::down(20.0, 20.0, PointerButton::Primary));
+    overlay.dispatch_pointer(InputSource::Native, PointerInput::move_to(80.0, 20.0));
+    overlay.rt.frame(0.0);
+    overlay.dispatch_pointer(InputSource::Native, PointerInput::Cancel);
+    overlay.rt.frame(0.0);
+
+    assert_eq!(overlay.rt.state.drag_ups, [true], "native cancel must deliver cancelled Phase::Up");
+    assert_eq!(overlay.rt.state.presses, 0, "native cancel must not fire on_press on drag target");
+    assert!(overlay.rt.pointer().is_none(), "cancel leaves the pointer");
+    assert!(!overlay.rt.pressing(), "cancel clears active press capture");
+    assert_eq!(overlay.core.pointer_owner, PointerOwnership::Idle);
+
+    // 2. Plain button press cancelled before release does not fire on_press.
+    overlay.dispatch_pointer(InputSource::Native, PointerInput::move_to(20.0, 90.0));
+    overlay.dispatch_pointer(InputSource::Native, PointerInput::down(20.0, 90.0, PointerButton::Primary));
+    overlay.rt.frame(0.0);
+    assert!(overlay.rt.pressing());
+    overlay.dispatch_pointer(InputSource::Native, PointerInput::Cancel);
+    overlay.rt.frame(0.0);
+    assert_eq!(overlay.rt.state.btn_presses, 0, "cancelled button press must not click");
+    assert!(!overlay.rt.pressing());
+    assert!(overlay.rt.pointer().is_none());
+
+    // 3. Native cancel does not disrupt an active injected drag.
+    handle.send_pointer(PointerInput::move_to(20.0, 20.0));
+    handle.send_pointer(PointerInput::down(20.0, 20.0, PointerButton::Primary));
+    handle.send_pointer(PointerInput::move_to(70.0, 20.0));
+    overlay.drain_injected_pointers();
+    overlay.rt.frame(0.0);
+    assert!(overlay.core.pointer_owner.captured_by_injected());
+    overlay.dispatch_pointer(InputSource::Native, PointerInput::Cancel);
+    overlay.rt.frame(0.0);
+    assert!(overlay.core.pointer_owner.captured_by_injected(), "native cancel must ignore injected capture");
+    assert_eq!(overlay.rt.state.drag_ups, [true], "injected drag must remain active");
+    handle.send_pointer(PointerInput::up(70.0, 20.0, PointerButton::Primary));
+    overlay.drain_injected_pointers();
+    overlay.rt.frame(0.0);
+    assert_eq!(overlay.rt.state.drag_ups, [true, false], "injected drag finishes normally on Up");
+
+    // 4. Immediate pointer dispatch delivers cancelled Phase::Up without waiting for the next frame.
+    let imm_spec = OverlaySpec::new("cancel-imm", app.size, view)
+        .options(OverlayOptions { input: OverlayInput::All, ..Default::default() })
+        .pointer_dispatch(PointerDispatch::Immediate);
+    let (mut imm, _) = Overlay::new(imm_spec, S::default(), &app);
+    imm.presence = Presence::Shown { occluded: false };
+    imm.rt.set_viewport(app.size, 1.0);
+    imm.rt.frame(0.0);
+    imm.dispatch_pointer(InputSource::Native, PointerInput::move_to(20.0, 20.0));
+    imm.dispatch_pointer(InputSource::Native, PointerInput::down(20.0, 20.0, PointerButton::Primary));
+    imm.dispatch_pointer(InputSource::Native, PointerInput::move_to(80.0, 20.0));
+    imm.rt.frame(0.0);
+    imm.dispatch_pointer(InputSource::Native, PointerInput::Cancel);
+    assert_eq!(imm.rt.state.drag_ups, [true], "Immediate dispatch must run cancelled Phase::Up right away");
+    assert_eq!(imm.rt.state.presses, 0);
 }

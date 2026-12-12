@@ -20,13 +20,48 @@ impl RuntimeCore {
     /// Moves a Tx's playground requests to the runtime, for the next commit to apply before its
     /// view.
     pub(super) fn latch_playground(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
-        let requests = std::mem::take(&mut tx.playground);
+        let requests = tx.take_cold(|cold| &mut cold.playground);
         if requests.is_empty() { return; }
         // The playground swaps whole views: no fades between them.
         tx.commit = tx.commit.instant();
         let Some(playground) = app.playground_mut() else { return };
         playground.request(requests);
         self.commit.dirty = true;
+    }
+
+    /// Clears focus and ephemeral popups while the previous stage is still alive, restores
+    /// `time_scale` to the app baseline, resets the playground without invoking `keep`, and
+    /// queues `story`/`variant` for the next headless `--plan` shot's frame 0 commit.
+    pub(crate) fn prepare_plan_shot(
+        &mut self,
+        app: &mut dyn AppDriver,
+        story: &str,
+        variant: Option<&str>,
+    ) -> Result<(), String> {
+        let was_open = match app.playground() {
+            Some(p) => {
+                p.check_story(story, variant)?;
+                p.is_open()
+            }
+            None => return Err("--plan requires an enabled App::playground".into()),
+        };
+        if self.kbd.focus.path().is_some() {
+            self.set_focus(app, None, false);
+        }
+        self.finish_pressing_for_stage(app);
+        self.cancel_popups(app);
+        self.cancel_file_dialogs(app);
+        self.cancel_shares(app);
+        self.cancel_user_presence(app);
+        if let Some(p) = app.playground_mut() {
+            if was_open {
+                self.time_scale = p.app_time_scale();
+                p.reset_story_time_scale();
+            }
+            p.reset_for_plan_shot(story, variant)?;
+        }
+        self.commit.dirty = true;
+        Ok(())
     }
 
     /// Applies queued playground requests. Focus leaves the old stage first, while the states
@@ -40,10 +75,14 @@ impl RuntimeCore {
         if !has_pending { return; }
         let keep = replays_only && self.focused_index().is_some_and(|i| self.tree.under(i, |k| k == "playground-side"));
         if swaps && !keep && self.kbd.focus.path().is_some() { self.set_focus(app, None, false); }
+        if swaps { self.finish_pressing_for_stage(app); }
         let clock = self.clock;
         if !app.playground_apply(clock) { return; }
         self.commit.clear_memo();
         if swaps { self.leave_stage(app, was_open); }
+        if let Some(setup) = app.playground_mut().and_then(crate::runtime::driver::PlaygroundDriver::take_scene_setup) {
+            self.frame.merge_scene_setup(setup);
+        }
         // A new stage state gets its first poll on the next frame, as an app's does.
         if app.playground().is_some_and(|p| p.polls()) { self.schedule_wakes([std::time::Duration::ZERO]); }
     }
@@ -57,10 +96,16 @@ impl RuntimeCore {
         self.drop_drag_out_request();
         self.select_step(selectable::phase::Event::Release);
         self.edit.clear_input_click();
-        self.pointer.clear_for_stage();
+        self.stop_drag_edge_scroll();
+        self.clear_pointer_for_stage();
         self.host.clear_titlebar();
         let Some(playground) = app.playground_mut() else { return };
-        if was_open { self.time_scale = playground.app_time_scale(); } else { playground.set_app_time_scale(self.time_scale); }
+        if was_open {
+            self.time_scale = playground.app_time_scale();
+            playground.reset_story_time_scale();
+        } else {
+            playground.set_app_time_scale(self.time_scale);
+        }
     }
 
     /// Whether node `i` or an ancestor has a key `is` takes.
@@ -75,7 +120,7 @@ impl RuntimeCore {
         let plain = !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl && !ev.mods.shift;
         if ev.key != crate::Key::Escape || !plain || !app.playground().is_some_and(|p| p.is_open()) { return false; }
         self.sync_region(app);
-        if app.playground().is_some_and(|p| p.region() != Region::List) { self.to_list(app); } else { one.close_playground(); }
+        if app.playground().is_some_and(|p| p.region() != Region::List) { self.focus_list(app); } else { one.close_playground(); }
         true
     }
 
@@ -95,7 +140,7 @@ impl RuntimeCore {
         if self.focused_input().is_some() { return self.filter_key(app, ev, one); }
         if self.on_side_keys() {
             if matches!(ev.key, crate::Key::Escape | crate::Key::Tab) {
-                self.to_list(app);
+                self.focus_list(app);
                 return true;
             }
             if app.playground_mut().is_some_and(|p| p.side_key(ev, one)) { return true; }
@@ -111,7 +156,7 @@ impl RuntimeCore {
             Nav::Stay => true,
             Nav::Request(request) => {
                 let trigger = matches!(request, Request::Trigger(_) | Request::Replay);
-                if !(trigger && one.key_repeat) { one.playground.push(request); }
+                if !(trigger && one.key_repeat) { one.cold_mut().playground.push(request); }
                 true
             }
             Nav::IntoSide => {
@@ -130,7 +175,7 @@ impl RuntimeCore {
                 true
             }
             Nav::OutOfSide => {
-                self.to_list(app);
+                self.focus_list(app);
                 true
             }
             Nav::SideStep(_) if side.is_empty() => true,
@@ -143,7 +188,7 @@ impl RuntimeCore {
                 };
                 let path = side[to as usize].clone();
                 self.set_focus(app, Some(path.clone()), true);
-                one.scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
+                one.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
                 true
             }
         }
@@ -168,13 +213,13 @@ impl RuntimeCore {
             Escape => None,
             _ => return false,
         };
-        if let Some(i) = to { one.playground.push(Request::Select(i)); }
+        if let Some(i) = to { one.cold_mut().playground.push(Request::Select(i)); }
         self.set_focus(app, None, true);
         true
     }
 
     /// The list takes the keyboard back: focus leaves the stage or the side column.
-    fn to_list(&mut self, app: &mut dyn AppDriver) {
+    fn focus_list(&mut self, app: &mut dyn AppDriver) {
         self.set_focus(app, None, true);
         self.give_region(app, Region::List);
     }
@@ -231,7 +276,7 @@ impl RuntimeCore {
     /// Routes a key a step pressed as [`Runtime::route_key`] routes a person's, with the stage
     /// holding the keyboard. Focus outside the stage (the list's filter, a side control) is set
     /// aside for it, and the keyboard goes back where the person left it.
-    pub(super) fn route_stage_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, one: &mut Tx) -> bool {
+    pub(super) fn route_stage_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, one: &mut Tx) -> input::KeyOutcome {
         let Some(region) = app.playground().filter(|p| p.is_open()).map(|p| p.region()) else { return self.route_key(app, ev, false, one) };
         let aside = self.focused_index().filter(|&i| !self.tree.under(i, crate::playground::is_stage)).and_then(|_| self.kbd.focus.set_aside());
         if let Some(p) = app.playground_mut() {
@@ -272,6 +317,6 @@ impl RuntimeCore {
 
     /// The paths of the focusable controls in the playground's side column, in order.
     fn playground_side(&self) -> Vec<String> {
-        (0..self.tree.nodes.len()).filter(|&i| self.can_focus(i) && self.tree.under(i, |k| k == "playground-side")).map(|i| self.tree.nodes[i].path.clone()).collect()
+        (0..self.tree.nodes.len()).filter(|&i| self.can_focus(i) && self.tree.under(i, |k| k == "playground-side")).map(|i| self.tree.nodes[i].path.to_string()).collect()
     }
 }

@@ -27,10 +27,20 @@ thread_local! {
     // thread runs, where releasing the old ones is safe.
     static FACTORY: std::mem::ManuallyDrop<Option<ISpellCheckerFactory>> = std::mem::ManuallyDrop::new(factory());
     static CHECKERS: std::mem::ManuallyDrop<RefCell<Checkers>> =
-        std::mem::ManuallyDrop::new(RefCell::new(Checkers { generation: u64::MAX, list: Vec::new() }));
+        const { std::mem::ManuallyDrop::new(RefCell::new(Checkers { generation: u64::MAX, list: Vec::new() })) };
+}
+
+#[cfg(test)]
+static FACTORY_INITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(super) fn factory_init_count() -> usize {
+    FACTORY_INITS.load(std::sync::atomic::Ordering::Acquire)
 }
 
 fn factory() -> Option<ISpellCheckerFactory> {
+    #[cfg(test)]
+    FACTORY_INITS.fetch_add(1, std::sync::atomic::Ordering::Release);
     // SAFETY: COM calls on this thread's apartment.
     unsafe {
         // The window's thread already has an apartment; a headless one may not.
@@ -120,19 +130,37 @@ pub(super) fn name_in(tag: &str, locale: &str) -> Option<String> {
 pub(super) fn sort_in<T>(items: &mut [(String, T)], locale: &str) -> bool {
     let (Some(icu), Some(locale)) = (icu(), icu_id(locale)) else { return false };
     let mut error = 0;
-    // SAFETY: icu.dll's C API; the collator is closed once the sort is done.
+    // SAFETY: icu.dll's C API; `Collator` closes the collator, unwinding out of the sort included.
     let collator = unsafe { (icu.collator)(locale.as_ptr(), &mut error) };
     if collator.is_null() || error > 0 {
         return false;
     }
+    let collator = Collator { at: collator, icu };
+    let mut a_buf = Vec::new();
+    let mut b_buf = Vec::new();
     items.sort_by(|(a, _), (b, _)| {
-        let (a, b): (Vec<u16>, Vec<u16>) = (a.encode_utf16().collect(), b.encode_utf16().collect());
+        a_buf.clear();
+        a_buf.extend(a.encode_utf16());
+        b_buf.clear();
+        b_buf.extend(b.encode_utf16());
         // SAFETY: the collator is live, and the strings outlive the call.
-        unsafe { (icu.collate)(collator, a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32) }.cmp(&0)
+        unsafe { (icu.collate)(collator.at, a_buf.as_ptr(), a_buf.len() as i32, b_buf.as_ptr(), b_buf.len() as i32) }
+            .cmp(&0)
     });
-    // SAFETY: closes the collator opened above, used no more.
-    unsafe { (icu.close_collator)(collator) };
     true
+}
+
+/// An open ICU collator, closed when dropped so a panic in the sort doesn't leak it.
+struct Collator<'a> {
+    at: Opaque,
+    icu: &'a Icu,
+}
+
+impl Drop for Collator<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `at` was opened by this `icu` and is closed once, here, and used no more.
+        unsafe { (self.icu.close_collator)(self.at) };
+    }
 }
 
 const UDISPCTX_DIALECT_NAMES: i32 = 1;
@@ -220,11 +248,18 @@ unsafe fn strings(list: &IEnumString) -> Vec<String> {
 }
 
 pub(super) fn misspelled(text: &str) -> Vec<(usize, usize)> {
+    if !super::has_checkable_word(text) {
+        return Vec::new();
+    }
     with_checkers(|checkers| {
         // A word is misspelled when every dictionary says so, as Chromium's multilingual checking.
         let mut lists = checkers.iter().map(|checker| check(checker, text));
         let Some(first) = lists.next() else { return Vec::new() };
-        lists.fold(first, |found, other| found.into_iter().filter(|range| other.contains(range)).collect())
+        // Narrowed in place: no new list per dictionary.
+        lists.fold(first, |mut found, other| {
+            found.retain(|range| other.contains(range));
+            found
+        })
     })
 }
 
@@ -264,11 +299,16 @@ fn check(checker: &ISpellChecker, text: &str) -> Vec<(usize, usize)> {
 }
 
 pub(super) fn suggest(word: &str) -> Vec<String> {
+    if !super::has_checkable_word(word) {
+        return Vec::new();
+    }
+    // One UTF-16 copy of the word for every dictionary, not one per dictionary.
+    let word = HSTRING::from(word);
     with_checkers(|checkers| {
         let mut found: Vec<String> = Vec::new();
         for checker in checkers {
             // SAFETY: as in `check`; the list is read to its end on this thread.
-            let more = unsafe { checker.Suggest(&HSTRING::from(word)).map(|list| strings(&list)).unwrap_or_default() };
+            let more = unsafe { checker.Suggest(&word).map(|list| strings(&list)).unwrap_or_default() };
             for s in more {
                 if !found.contains(&s) {
                     found.push(s);
@@ -280,10 +320,14 @@ pub(super) fn suggest(word: &str) -> Vec<String> {
 }
 
 pub(super) fn learn(word: &str) {
+    if word.trim().is_empty() {
+        return;
+    }
+    let word = HSTRING::from(word);
     with_checkers(|checkers| {
         for checker in checkers {
             // SAFETY: the checker is this thread's, and the word outlives the call.
-            unsafe { checker.Add(&HSTRING::from(word)) }.ok();
+            unsafe { checker.Add(&word) }.ok();
         }
     });
 }

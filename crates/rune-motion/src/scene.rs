@@ -12,16 +12,24 @@ use crate::transition::{Effect, Reveal, Transition};
 use crate::value::{Animatable, Color, Corners, MAX_LANES, Rect, Sides, Transform, Vec2, lanes};
 
 mod compact;
+mod control;
 mod frame;
+mod intern;
 mod layout;
 mod phase;
 mod presence;
 mod props;
+mod sparse;
+mod storage;
 mod trailing;
 mod travel;
+mod tree;
 
+use intern::{TransitionId, TransitionTable, VisualId, VisualTable};
 use layout::D;
-use phase::{Act, Event as PhaseEvent, Presence, lerp_fx};
+use phase::{Act, Event as PhaseEvent, Presence, sample_fx_split};
+use sparse::{FLAG_ALIVE, is_default_anchor};
+use storage::{HotTrackSlab, LastPose, PresenceSlab, PresenceSlot, PresentedExtra};
 
 const NONE: u32 = u32::MAX;
 const B: usize = prop::BUILTIN_COUNT;
@@ -253,68 +261,72 @@ struct Path {
 }
 
 #[derive(Clone)]
-struct Node {
+pub(super) struct Node {
     id: NodeId,
     parent: u32,
     first_child: u32,
     last_child: u32,
     next_sibling: u32,
     prev_sibling: u32,
-    alive: bool,
     frame: Rect,
     opacity: f32,
-    radius: Corners,
-    fill: Color,
-    transition: Transition,
-    presence: Presence,
+    transition: TransitionId,
+    visual: VisualId,
+    presence: PresenceSlot,
     /// How many exits this node has been through, reported with an exiting phase.
     generation: u32,
-    /// Pivot for the presented transform. Set by the effect each phase entered from, and kept:
-    /// a removal that scales moves it, and a static node still reports it.
-    anchor: Vec2,
-    /// Soft clip a reveal hides behind, or none. Kept across phases for the same reason.
-    reveal: Option<Reveal>,
-    path: Option<Path>,
-    /// `set_ride_trailing`: x is kept against the parent's trailing edge while its width moves.
-    ride_trailing: bool,
-    tracks: [Option<TrackId>; B],
-    dirty: bool,
+    /// Index into `Scene::hot_tracks`, or `NONE` when no hot built-in track is cached.
+    hot_slot: u32,
+    /// Bitmask of built-in properties (`0..B`) currently cached on this node (hot slab or cold).
+    track_mask: u16,
+    /// Packed boolean and sparse-map presence flags (`FLAG_*` in `scene::sparse`).
+    node_flags: u16,
     /// Root-space layout rect this frame (unsnapped) and the origin children ride (with offsets).
     world: Rect,
     origin: Vec2,
-    last: Option<Presented>,
+    last: LastPose,
 }
 
-impl Node {
-    /// Moves this node's presence one event on, updating `exiting`, and asks for what the scene
-    /// should do about it.
-    fn phase_step(&mut self, exiting: &mut Vec<NodeId>, event: PhaseEvent) -> phase::Acts {
-        let was_exiting = self.presence.exiting();
-        let acts = phase::step(&mut self.presence, &mut self.generation, event);
-        let now_exiting = self.presence.exiting();
-        if !was_exiting && now_exiting {
-            exiting.push(self.id);
-        } else if was_exiting && !now_exiting
-            && let Some(k) = exiting.iter().position(|&x| x == self.id)
-        {
-            exiting.swap_remove(k);
-        }
-        acts
-    }
-}
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<Node>() == 128);
+const _: () = assert!(core::mem::size_of::<Node>() <= 128);
 
 /// Where a node comes to rest (see [`Scene::rest`]), beside `Scene::nodes` so the nodes the
 /// renderer reads every frame stay the same size.
 #[derive(Clone, Copy)]
 struct Rest {
-    /// Root-space presented rect with every track at its target, and the origin children rest on.
-    rect: Rect,
-    origin: Vec2,
-    /// `rect` differs from where the node is this frame.
+    /// Unquantized root-space presented origin accumulated in `f64` across ancestor frames so
+    /// counter-sliding offsets and deep/scrolled subtrees avoid `f32` binade rounding.
+    origin_x: f64,
+    origin_y: f64,
+    /// Unquantized root-space resting origin matching the target rect, accumulated in `f64`.
+    rest_x: f64,
+    rest_y: f64,
+    /// Root-space resting width and height (points) with every track at its target.
+    w: f32,
+    h: f32,
+    /// Resting rect differs from where the node is this frame.
     moving: bool,
 }
 
-const REST_ZERO: Rest = Rest { rect: Rect::ZERO, origin: Vec2::ZERO, moving: false };
+const _: () = assert!(core::mem::size_of::<Rest>() == 48);
+
+impl Rest {
+    #[inline]
+    fn rect(self) -> Rect {
+        Rect::new(self.rest_x as f32, self.rest_y as f32, self.w, self.h)
+    }
+}
+
+const REST_ZERO: Rest = Rest {
+    origin_x: 0.0,
+    origin_y: 0.0,
+    rest_x: 0.0,
+    rest_y: 0.0,
+    w: 0.0,
+    h: 0.0,
+    moving: false,
+};
 
 /// The render thread's animated tree.
 pub struct Scene {
@@ -326,8 +338,16 @@ pub struct Scene {
     root_head: u32,
     root_tail: u32,
     order: Vec<u32>,
+    order_pos: Vec<u32>,
     order_dirty: bool,
+    dirty_slots: Vec<u32>,
+    dirty_all: bool,
+    #[cfg(test)]
+    pub(super) force_full_present: bool,
     out: Vec<Presented>,
+    /// Subset of `out` node ids whose paint-visible pose changed (or whose own tracks/props were
+    /// marked dirty), skipping descendants cascaded from an ancestor whose origin stayed still.
+    paint_changed: Vec<NodeId>,
     /// What [`Scene::present`] presented after the motion trace wrote its frame, for the next.
     late: Vec<Presented>,
     /// Nodes currently in [`Phase::Exiting`], in no fixed order.
@@ -335,16 +355,46 @@ pub struct Scene {
     exited: Carry<NodeId>,
     to_remove: Vec<u32>,
     /// Who is on a screen path, in the order the paths started. It only says who travels and in
-    /// what order; the path itself is the node's.
+    /// what order; the path itself lives in `paths`.
     travelling: Vec<u32>,
+    /// Sparse active screen-space travel paths keyed by scene node slot index.
+    paths: FxMap<u32, Path>,
+    /// Sparse soft-clip reveal descriptors keyed by scene node slot index (`FLAG_HAS_REVEAL`).
+    reveals: FxMap<u32, Reveal>,
+    /// Sparse non-default transform anchors (`!= (0.5, 0.5)`) keyed by slot (`FLAG_HAS_ANCHOR`).
+    anchors: FxMap<u32, Vec2>,
+    /// Sparse non-zero vertical edge ride factors keyed by slot (`FLAG_HAS_RIDE_VERTICAL`).
+    ride_verticals: FxMap<u32, f32>,
+    /// Interned transition definitions indexed by `Node::transition`.
+    transitions: TransitionTable,
+    /// Interned base `(Corners, Color)` pairs indexed by `Node::visual`.
+    visuals: VisualTable,
+    /// Dense side slab holding active `Entering`/`Exiting` and custom `Presence` pairs.
+    presences: PresenceSlab,
+    /// Dense recycled slab holding hot built-in track caches indexed by `Node::hot_slot`.
+    hot_tracks: HotTrackSlab,
+    /// Sparse side table for the 8 cold built-in tracks, keyed by `(slot << 4) | prop_id`.
+    cold_tracks: FxMap<u64, TrackId>,
+    /// Sparse side table holding non-derived `Presented` fields (radius/fill/mask/anchor/exiting_gen).
+    presented_extras: FxMap<u32, PresentedExtra>,
+    /// Pixel scale used when the live nodes' `LastPose` values were last presented.
+    presented_scale: f32,
     trace: Option<MotionTrace>,
     intents: Vec<(NodeId, u32, f32)>,
     /// Matched-geometry handovers completed since the last [`Scene::take_handovers`].
     handovers: Vec<Handover>,
     /// Per-node enter/exit curves overriding `Transition::springs` (`set_transition_motion`).
     transition_motion: FxMap<u64, (Anim, Anim)>,
+    /// Per-node enter/exit curves for non-spatial transition effects (`opacity` and `blur`),
+    /// overriding `Transition::springs` / `transition_motion` (`set_transition_opacity_motion`).
+    transition_opacity_motion: FxMap<u64, (Anim, Anim)>,
+    /// Sparse track cache for `prop::PRESENCE_OPACITY`.
+    presence_opacity_tracks: FxMap<u64, TrackId>,
     /// `keep_flights`: landings leave motion already on its way to the same value.
     keep: bool,
+    /// Monotonic counter bumped on presence-mutating operations (`insert`, `remove`, `unmount`,
+    /// `reenter`, finished exit removal) so callers can detect external mutations.
+    mutation_gen: u64,
 }
 
 impl Default for Scene {
@@ -364,212 +414,38 @@ impl Scene {
             root_head: NONE,
             root_tail: NONE,
             order: Vec::new(),
+            order_pos: Vec::new(),
             order_dirty: false,
+            dirty_slots: Vec::new(),
+            dirty_all: false,
+            #[cfg(test)]
+            force_full_present: false,
             out: Vec::new(),
+            paint_changed: Vec::new(),
             late: Vec::new(),
             exiting: Vec::new(),
             exited: Carry::new(),
             to_remove: Vec::new(),
             travelling: Vec::new(),
+            paths: FxMap::default(),
+            reveals: FxMap::default(),
+            anchors: FxMap::default(),
+            ride_verticals: FxMap::default(),
+            transitions: TransitionTable::new(),
+            visuals: VisualTable::new(),
+            presences: PresenceSlab::new(),
+            hot_tracks: HotTrackSlab::new(),
+            cold_tracks: FxMap::default(),
+            presented_extras: FxMap::default(),
+            presented_scale: 2.0,
             trace: None,
             intents: Vec::new(),
             handovers: Vec::new(),
             transition_motion: FxMap::default(),
+            transition_opacity_motion: FxMap::default(),
+            presence_opacity_tracks: FxMap::default(),
             keep: false,
+            mutation_gen: 0,
         }
-    }
-
-    /// While on, landing a property ([`Scene::set`], or [`Scene::set_frame`] with
-    /// [`LayoutAnim::INSTANT`]) on the value it's already moving to leaves that motion running:
-    /// an instant change lands what it changes, not what an earlier change set going. Off, a
-    /// landing ends any motion, as settling needs.
-    pub fn keep_flights(&mut self, on: bool) {
-        self.keep = on;
-    }
-
-    /// `prop` is moving and its target is `value`, so a landing under `keep_flights` leaves it.
-    fn in_flight_to<T: Animatable>(&self, id: NodeId, prop: Prop<T>, value: T) -> bool {
-        if !self.keep || !self.store.is_animating(id, prop) {
-            return false;
-        }
-        let Some(to) = self.store.target(id, prop) else { return false };
-        let (mut a, mut b) = ([0.0; MAX_LANES], [0.0; MAX_LANES]);
-        to.write_lanes(&mut a[..T::LANES]);
-        value.write_lanes(&mut b[..T::LANES]);
-        a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= 1e-3)
-    }
-
-    pub fn store(&self) -> &AnimationStore {
-        &self.store
-    }
-    /// For choreography and custom properties. Tracks of scene nodes are picked up automatically.
-    pub fn store_mut(&mut self) -> &mut AnimationStore {
-        &mut self.store
-    }
-
-    pub fn set_time(&mut self, t: f64) {
-        self.store.set_time(t);
-    }
-    /// Runs the node's animations at `scale` times the scene's speed; see
-    /// [`AnimationStore::set_node_time_scale`].
-    pub fn set_time_scale(&mut self, id: NodeId, scale: f32) {
-        self.store.set_node_time_scale(id, scale);
-    }
-    pub fn now(&self) -> f64 {
-        self.store.now()
-    }
-    pub fn set_pixel_scale(&mut self, s: f32) {
-        let previous = self.store.pixel_scale();
-        self.store.set_pixel_scale(s);
-        if self.store.pixel_scale() != previous {
-            for node in self.nodes.iter_mut().filter(|n| n.alive) { node.dirty = true; }
-        }
-    }
-    pub fn set_reduced_motion(&mut self, on: bool) {
-        self.store.set_reduced_motion(on);
-        for n in self.nodes.iter_mut().filter(|n| n.alive) {
-            n.dirty = true;
-        }
-    }
-
-    /// Records every frame as motion-lint JSONL.
-    pub fn set_trace(&mut self, trace: Option<MotionTrace>) {
-        self.trace = trace;
-        for node in self.nodes.iter_mut().filter(|n| n.alive) { node.dirty = true; }
-    }
-    pub fn tracing(&self) -> bool { self.trace.is_some() }
-    pub fn trace_mut(&mut self) -> Option<&mut MotionTrace> { self.trace.as_mut() }
-    /// Updates metadata even if the node's geometry has not changed.
-    pub fn trace_name(&mut self, id: NodeId, name: Option<&'static str>) {
-        if self.trace.as_mut().is_some_and(|trace| trace.name(id, name)) {
-            if let Some(i) = self.slot(id) { self.nodes[i].dirty = true; }
-        }
-    }
-    pub fn trace_namespace(&mut self, id: NodeId, namespace: Option<(&'static str, &'static str)>) {
-        if self.trace.as_mut().is_some_and(|trace| trace.namespace(id, namespace)) {
-            if let Some(i) = self.slot(id) { self.nodes[i].dirty = true; }
-        }
-    }
-    pub fn take_trace(&mut self) -> Option<MotionTrace> {
-        self.trace.take()
-    }
-
-    pub fn contains(&self, id: NodeId) -> bool {
-        self.index.contains_key(&id.0)
-    }
-    pub fn phase(&self, id: NodeId) -> Option<Phase> {
-        let i = self.slot(id)?;
-        Some(self.nodes[i].presence.public(self.nodes[i].generation))
-    }
-    /// Nodes currently in [`Phase::Exiting`], in no fixed order.
-    pub fn exiting(&self) -> &[NodeId] {
-        &self.exiting
-    }
-    /// The last presented snapshot (hit-test against what the user sees). Not tracked.
-    pub fn presented(&self, id: NodeId) -> Option<Presented> {
-        self.slot(id).and_then(|i| self.nodes[i].last)
-    }
-    /// The rect the node comes to rest at once every track (its own and its ancestors') reaches
-    /// its target, snapped like [`Presented::rect`], while that differs from where it is: the
-    /// difference from [`presented`](Self::presented) is the motion still in flight. Only a
-    /// node whose [`Presented::flags`] has `ANIMATED` or `ANCESTOR_ANIMATED` can be moving.
-    pub fn rest(&self, id: NodeId) -> Option<Rect> {
-        let r = &self.rests[self.slot(id)?];
-        r.moving.then(|| snap_rect(r.rect, self.store.pixel_scale()))
-    }
-    /// Root-space layout rect this frame (without this node's own offset or presence offset),
-    /// snapped to the same 1/64 device-px grid as [`Presented::rect`].
-    pub fn world(&self, id: NodeId) -> Option<Rect> {
-        self.slot(id).map(|i| snap_rect(self.nodes[i].world, self.store.pixel_scale()))
-    }
-    pub fn len(&self) -> usize {
-        self.index.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.index.is_empty()
-    }
-
-    fn slot(&self, id: NodeId) -> Option<usize> {
-        self.index.get(&id.0).map(|&i| i as usize)
-    }
-
-    /// Lane values and velocities of track `t`, sampled exactly at `now()`.
-    fn sample(&self, t: TrackId) -> Option<([f32; MAX_LANES], [f32; MAX_LANES])> {
-        let mut x = [0.0; MAX_LANES];
-        let mut v = [0.0; MAX_LANES];
-        self.store.sample_exact(t, &mut x, &mut v).then_some((x, v))
-    }
-
-    /// Unmounts a node and its subtree now (no exit), reporting them in `exited`.
-    fn remove_now(&mut self, i: usize) {
-        // Children first.
-        let mut c = self.nodes[i].first_child;
-        while c != NONE {
-            let next = self.nodes[c as usize].next_sibling;
-            self.remove_now(c as usize);
-            c = next;
-        }
-        let id = self.nodes[i].id;
-        // Unlink from the parent's (or root) child list.
-        let parent = self.nodes[i].parent;
-        let next = self.nodes[i].next_sibling;
-        let prev = self.nodes[i].prev_sibling;
-        if prev == NONE {
-            if parent == NONE {
-                self.root_head = next;
-            } else {
-                self.nodes[parent as usize].first_child = next;
-            }
-        } else {
-            self.nodes[prev as usize].next_sibling = next;
-        }
-        if next == NONE {
-            if parent == NONE { self.root_tail = prev; } else { self.nodes[parent as usize].last_child = prev; }
-        } else {
-            self.nodes[next as usize].prev_sibling = prev;
-        }
-        if self.nodes[i].presence.exiting()
-            && let Some(k) = self.exiting.iter().position(|&x| x == id)
-        {
-            self.exiting.swap_remove(k);
-        }
-        self.travelling.retain(|&x| x as usize != i);
-        self.store.remove_node(id);
-        if !self.transition_motion.is_empty() {
-            self.transition_motion.remove(&id.0);
-        }
-        self.index.remove(&id.0);
-        let n = &mut self.nodes[i];
-        n.presence = Presence::LANDED;
-        n.alive = false;
-        n.dirty = false;
-        n.first_child = NONE;
-        n.last_child = NONE;
-        n.next_sibling = NONE;
-        n.prev_sibling = NONE;
-        n.last = None;
-        self.free.push(i as u32);
-        self.exited.push(id);
-        self.order_dirty = true;
-    }
-
-    fn rebuild_order(&mut self) {
-        self.order.clear();
-        let mut r = self.root_head;
-        while r != NONE {
-            self.order.push(r);
-            r = self.nodes[r as usize].next_sibling;
-        }
-        let mut k = 0;
-        while k < self.order.len() {
-            let mut c = self.nodes[self.order[k] as usize].first_child;
-            while c != NONE {
-                self.order.push(c);
-                c = self.nodes[c as usize].next_sibling;
-            }
-            k += 1;
-        }
-        self.order_dirty = false;
     }
 }
-

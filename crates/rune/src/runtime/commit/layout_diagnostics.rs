@@ -21,7 +21,7 @@ fn mark_warned(key: String) -> bool {
     if let Some(inserted) = SCOPED_WARNED.with(|slot| slot.borrow_mut().as_mut().map(|set| set.insert(key.clone()))) {
         return inserted;
     }
-    WARNED.lock().unwrap().insert(key)
+    crate::sync::lock_unpoisoned(&WARNED).insert(key)
 }
 
 pub(in crate::runtime) fn collapsed_scrolls(taffy: &LayoutEngine, nodes: &[Node]) {
@@ -44,9 +44,9 @@ pub(in crate::runtime) fn collapsed_scrolls(taffy: &LayoutEngine, nodes: &[Node]
             );
         }
         if n.scroll.is_none() { continue; }
-        let direct = || (i + 1..nodes.len()).take_while(|&j| nodes[j].parent >= Some(i)).filter(|&j| nodes[j].parent == Some(i));
+        let direct = || (i + 1..nodes.len()).take_while(|&j| nodes[j].parent() >= Some(i)).filter(|&j| nodes[j].parent() == Some(i));
         if n.growth.is_some() {
-            let site = n.scroll_source.map_or_else(|| n.path.clone(), |s| s.to_string());
+            let site = n.scroll_source.map_or_else(|| n.path.to_string(), |s| s.to_string());
             if mark_warned(format!("growth:{site}")) {
                 eprintln!(
                     "rune: scroll viewport {:?} (.scroll at {site}) also sets .growth(..); \
@@ -60,7 +60,7 @@ pub(in crate::runtime) fn collapsed_scrolls(taffy: &LayoutEngine, nodes: &[Node]
         if let Some(g) = kids.find(|&j| nodes[j].growth.is_some())
             && kids.next().is_some()
         {
-            let site = n.scroll_source.map_or_else(|| n.path.clone(), |s| s.to_string());
+            let site = n.scroll_source.map_or_else(|| n.path.to_string(), |s| s.to_string());
             if mark_warned(format!("growth-sibling:{site}")) {
                 eprintln!(
                     "rune: growth stack {:?} inside scroll viewport {:?} (.scroll at {site}) \
@@ -77,11 +77,11 @@ pub(in crate::runtime) fn collapsed_scrolls(taffy: &LayoutEngine, nodes: &[Node]
         let mut collapsed = false;
         while let Some(j) = up {
             if grown(j) && height(j) < 0.5 { collapsed = true; break; }
-            up = nodes[j].parent;
+            up = nodes[j].parent();
         }
         if !collapsed { continue; }
-        let site = n.scroll_source.map_or_else(|| n.path.clone(), |s| s.to_string());
-        if !mark_warned(site.clone()) { continue; }
+        let site = n.scroll_source.map_or_else(|| n.path.to_string(), |s| s.to_string());
+        if !mark_warned(site.to_string()) { continue; }
         eprintln!(
             "rune: scroll viewport {:?} (.scroll at {site}) is 0 pt tall inside a .grow() container \
              while its content is {content} pt. .grow() sets flex-basis 0, so it only fills space a \
@@ -114,7 +114,7 @@ pub(in crate::runtime) fn warned_at(needle: &str) -> bool {
     if let Some(found) = SCOPED_WARNED.with(|slot| slot.borrow().as_ref().map(|set| set.iter().any(|site| site.contains(needle)))) {
         return found;
     }
-    WARNED.lock().unwrap().iter().any(|site| site.contains(needle))
+    crate::sync::lock_unpoisoned(&WARNED).iter().any(|site| site.contains(needle))
 }
 
 #[cfg(test)]
@@ -163,5 +163,21 @@ mod tests {
             let _warnings = super::scope();
             assert!(!super::warned_at("growth-sibling:"));
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn poisoned_warned_mutex_recovers_without_panicking() {
+        let err = std::thread::spawn(|| {
+            let mut guard = super::WARNED.lock().unwrap();
+            guard.remove("poison-recovery-probe");
+            panic!("poison WARNED");
+        })
+        .join();
+        assert!(err.is_err());
+        assert!(super::WARNED.is_poisoned());
+        assert!(super::mark_warned("poison-recovery-probe".to_owned()));
+        assert!(!super::mark_warned("poison-recovery-probe".to_owned()));
+        assert!(super::warned_at("poison-recovery-probe"));
     }
 }

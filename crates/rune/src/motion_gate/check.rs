@@ -10,65 +10,34 @@
 //! [`super::Run`] drives a runtime and records it; [`super::gate`] runs and reports the cells.
 
 use std::collections::{HashMap, HashSet};
-use std::fmt;
-use std::sync::Arc;
-
-use crate::ElementInfo;
+use std::fmt::{self, Write as _};
 
 mod commits;
 mod evidence;
+pub(super) mod excursion;
 mod handovers;
+mod jitter;
 mod kicks;
-mod loops;
+mod lifecycle;
+pub(super) mod loops;
+pub(super) mod overlap;
 pub mod paint;
 mod painted;
 pub mod raster;
+mod recording;
 mod regions;
-mod series;
+mod rules;
+mod scroll;
+pub(super) mod series;
 
 pub use evidence::dump;
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
 pub use evidence::sheet;
 pub use handovers::Handover;
+pub use recording::{Recording, Snap, Track};
+pub use rules::{RULES, Rule, rule};
+pub use scroll::ScrollSample;
 use paint::Paint;
-
-/// One finding kind, its threshold and what it means. The checker reads its numbers from here.
-pub struct Rule {
-    pub kind: &'static str,
-    pub threshold: f32,
-    pub means: &'static str,
-}
-
-pub const RULES: &[Rule] = &[
-    Rule { kind: "pop-in", threshold: 0.5, means: "mounts at or above this opacity, at full size, with no fade, growth or scale (and no ancestor transitioning)" },
-    Rule { kind: "pop-out", threshold: 0.5, means: "unmounts at or above this opacity: it vanished instead of leaving" },
-    Rule { kind: "cut-exit", threshold: 0.05, means: "unmounts above this opacity, below pop-out's: a fade cut short" },
-    Rule { kind: "bad-handover", threshold: 2.0, means: "a recorded matched handover whose target was not born on the same frame, within this many pt of the source's last drawn rect, or at its opacity" },
-    Rule { kind: "jump", threshold: 2.0, means: "an edge moves at least this many pt in one frame between still frames, where it shows (its visible part, or what it holds that shows, moves with it, or it brings what it holds into view with no input)" },
-    Rule { kind: "offset-jump", threshold: 2.0, means: "a jump of a scroll's content: every row in it moved by the same delta in one frame" },
-    Rule { kind: "appear-then-jump", threshold: 2.0, means: "mounts, then moves at least this many pt on its next frame" },
-    Rule { kind: "jerk", threshold: 10.0, means: "a moving edge's per-frame step changes by more than this many pt from one frame to the next" },
-    Rule { kind: "stop-start", threshold: 3.0, means: "a travelling edge rests (under 0.5 s) and sets off again the same way this many times in 2 s, with no input but data arriving: it moves in kicks, not one glide" },
-    Rule { kind: "reversal", threshold: 1.0, means: "a travelling edge heads this many pt the wrong way and turns back, with no input mid-flight (one monotonic path)" },
-    Rule { kind: "overshoot", threshold: 1.0, means: "passes where it comes to rest by this many pt (bounce 0)" },
-    Rule { kind: "jiggle", threshold: 1.0, means: "an edge reverses twice or more within one motion, over at least this many pt" },
-    Rule { kind: "text-swap", threshold: 0.5, means: "a text element's words change in one frame at or above this opacity, with no roll or crossfade (streaming text excepted)" },
-    Rule { kind: "fade-snap", threshold: 0.5, means: "a mounted element's opacity steps by at least this in one frame: it blinks on or off instead of fading" },
-    Rule { kind: "flicker", threshold: 0.3, means: "opacity dips by at least this much and comes back within 0.3 s, or an element vanishes and comes back at its place" },
-    Rule { kind: "faint", threshold: 0.25, means: "geometry checks skip frames fainter than this opacity: a row fading out can't be seen to lurch" },
-    Rule { kind: "load-motion", threshold: 1.0, means: "a row that loaded with the view moves or fades by more than this after its first frame (no animation on load)" },
-    Rule { kind: "never-settles", threshold: 0.05, means: "still changing by more than this in the last half second of the run, long after the last input (loops excepted)" },
-    Rule { kind: "loop-jump", threshold: 0.03, means: "a loop's phase steps this many periods off its usual step in one frame: it restarted or skipped (a remount, or a new loop where one was running)" },
-    Rule { kind: "wakes-after-end", threshold: 1.0, means: "still asking for frames this many seconds after the cell's motion ended (a run that finished)" },
-    Rule { kind: "lands-unseen", threshold: 40.0, means: "travels at least this many pt in plain view, then its clip cuts it from view in one frame where it rests: it flew somewhere you can't see" },
-    Rule { kind: "remount", threshold: 2.0, means: "words start leaving while the same words mount elsewhere within this many frames: one thing fades out at its old place as its copy fades in (its row lost its key)" },
-    Rule { kind: "unpinned", threshold: 2.0, means: "a scroll pinned to its end has its content's bottom this many pt below the viewport with no input since: it stopped following" },
-    Rule { kind: "scroll-commit", threshold: 0.25, means: "the app ran its view (its `poll`, a handler or a layout read) on 6 or more of a scroll's frames and at least this share of them: a scroll needs no commit, so each one is a frame's whole view rebuilt mid-gesture" },
-    Rule { kind: "snap", threshold: 1.0, means: "a painted property steps by at least this in one frame between frames that hold still, with no input, `Tx::instant` commit or mark asking for it: a colour by OKLab ΔE 0.08 (weighted by the area that shows and its opacity), a corner by 3 pt, a blur by 2 pt, a border by 1 pt, a new image, or two surfaces trading places (z-order). `(pixels)`: a region of the composited window, where no element changed" },
-    Rule { kind: "flash", threshold: 0.5, means: "a painted property (or a region of the window) steps out by at least this and comes at least halfway back within 0.4 s, or drifts out and snaps back: a surface that drops out for a frame, or blinks before what replaces it fades in" },
-    Rule { kind: "changes-twice", threshold: 0.25, means: "a painted property (or region) changes, rests from 2 frames to this many seconds, then carries on the same way with no input between: one change landed as two" },
-    Rule { kind: "twice", threshold: 0.0, means: "two siblings share one key (Rune's `#dup`), so one thing shows twice, as an optimistic copy beside the server's" },
-];
 
 /// Isolate controls draw no words: appending inside an isolate still grows the same text.
 fn starts_with_words(text: &str, prefix: &str) -> bool {
@@ -93,190 +62,16 @@ fn ticks(old: &str, new: &str) -> bool {
     shape(old) == shape(new)
 }
 
-pub fn rule(kind: &str) -> f32 {
-    RULES.iter().find(|r| r.kind == kind).map_or(f32::INFINITY, |r| r.threshold)
-}
-
 const EXITING: u8 = 1;
 const SCROLLING: u8 = 2;
 const GROWING: u8 = 4;
-const LIVE: u8 = 8;
-const VIRTUAL: u8 = 16;
-const TEXT: u8 = 32;
+pub(super) const LIVE: u8 = 8;
+pub(super) const VIRTUAL: u8 = 16;
+pub(super) const TEXT: u8 = 32;
+pub(super) const BUTTON: u8 = 64;
 /// It or something inside it paints (a fill, words, or a leaf such as an icon) at an opacity
 /// that shows. Without it an opacity change draws nothing.
-const INK: u8 = 128;
-
-#[derive(Clone, Copy, Debug)]
-pub struct Snap {
-    pub rect: [f32; 4],
-    pub vis: [f32; 4],
-    pub op: f32,
-    pub scale: f32,
-    pub flags: u8,
-    /// A loop's phase (0 to 1); NaN without one.
-    pub phase: f32,
-    /// How far scrolling carries it, x and y ([`ElementInfo::scrolled`]).
-    pub scrolled: [f32; 2],
-}
-
-pub struct Track {
-    pub path: String,
-    pub parent: Option<usize>,
-    /// Frame index → presented state, for the frames it was mounted (sorted).
-    pub frames: Vec<(usize, Snap)>,
-    pub text: Option<String>,
-    /// Its words each time they changed, from the frame they showed.
-    pub words: Vec<(usize, String)>,
-    /// A field's own words each time they changed (typed, pasted, set or cleared), which
-    /// `words` leaves out.
-    pub edits: Vec<(usize, String)>,
-    /// What it painted on each of `frames` (empty when the recording has no paint).
-    pub paint: Vec<Option<Paint>>,
-}
-
-impl Track {
-    fn at(&self, k: usize) -> Option<&Snap> {
-        self.frames.binary_search_by_key(&k, |f| f.0).ok().map(|i| &self.frames[i].1)
-    }
-
-    /// What it painted on frame `k`.
-    pub fn paint_at(&self, k: usize) -> Option<&Paint> {
-        let i = self.frames.binary_search_by_key(&k, |f| f.0).ok()?;
-        self.paint.get(i)?.as_ref()
-    }
-}
-
-#[derive(Default)]
-pub struct Recording {
-    pub size: (f32, f32),
-    pub hz: f64,
-    pub tracks: Vec<Track>,
-    index: HashMap<String, usize>,
-    /// Frames an input or a scripted event landed on, with what it was. One named `event…` is
-    /// data arriving, not a hand on the app: it doesn't let a pinned scroll go (see `unpinned`).
-    pub inputs: Vec<(usize, String)>,
-    /// Frames sampled so far.
-    pub frames: usize,
-    /// Frames before this are the settled start: what's mounted there loaded with the view.
-    pub start: usize,
-    /// Frames at which the view loaded content that must arrive still (see `load-motion`).
-    pub loads: Vec<usize>,
-    /// Per frame: whether the runtime wanted another.
-    pub awake: Vec<bool>,
-    /// The frame the cell's motion ended on (see `wakes-after-end`).
-    pub quiet_from: Option<usize>,
-    /// The app rolls its live numbers, so a count or a clock ticking in place ("9s" → "10s") is
-    /// a `text-swap` too. By default a tick passes.
-    pub counts_roll: bool,
-    /// Per frame [`super::Run`] stepped: whether a viewport scrolled, and the app's reasons
-    /// for the view to run again (`CommitWhy` bits: its `poll`, a handler, a layout read).
-    scrolled: Vec<(bool, u16)>,
-    /// Per frame: a commit landed at once (`Tx::instant`), so what it changed steps by design.
-    pub instant: Vec<bool>,
-    /// Per frame: the composited window in cells ([`raster`]), shared while it's unchanged.
-    pub grids: Vec<Option<Arc<raster::Grid>>>,
-    /// Per frame: the box (x y w h, points) of the tooltip Rune drew for `El::help`, which
-    /// shows and hides at once after a rest, as AppKit's does.
-    pub tips: Vec<Option<[f32; 4]>>,
-    /// `El::matched` handovers recorded during the run.
-    pub handovers: Vec<Handover>,
-}
-
-impl Recording {
-    pub fn new(size: (f32, f32), hz: f64) -> Self {
-        Recording { size, hz, ..Default::default() }
-    }
-
-    /// The frame just run: `scrolling` while a viewport moved, `why` its commits' reasons.
-    pub(crate) fn commits(&mut self, scrolling: bool, why: u16) {
-        use crate::runtime::CommitWhy as W;
-        self.scrolled.push((scrolling, why & (W::POLL | W::INPUT | W::LAYOUT | W::READ)));
-        self.instant.push(why & W::INSTANT != 0);
-    }
-
-    /// The frame just sampled's composited window.
-    pub fn grid(&mut self, grid: Option<Arc<raster::Grid>>) {
-        self.grids.resize(self.frames.saturating_sub(1), None);
-        self.grids.push(grid);
-    }
-
-    fn track(&mut self, path: &str, parent: Option<usize>) -> usize {
-        if let Some(&i) = self.index.get(path) {
-            return i;
-        }
-        let i = self.tracks.len();
-        self.tracks.push(Track { path: path.to_owned(), parent, frames: Vec::new(), text: None, words: Vec::new(), edits: Vec::new(), paint: Vec::new() });
-        self.index.insert(path.to_owned(), i);
-        i
-    }
-
-    pub fn input(&mut self, what: impl Into<String>) {
-        self.inputs.push((self.frames, what.into()));
-    }
-
-    /// Takes one frame of the element tree.
-    pub fn sample(&mut self, els: &[ElementInfo]) {
-        self.sample_with(els, None);
-    }
-
-    /// Takes one frame of the element tree and what each element painted, by path and whether
-    /// it's leaving (`Runtime::paints`).
-    pub(crate) fn sample_with(&mut self, els: &[ElementInfo], paints: Option<&crate::runtime::HashMap<(String, bool), Paint>>) {
-        let k = self.frames;
-        self.frames += 1;
-        // An element exiting beside a live one at the same path (a key re-added mid-exit) is
-        // its own track.
-        let live: HashSet<&str> = els.iter().filter(|e| !e.exiting).map(|e| e.path.as_str()).collect();
-        let mut ids = vec![usize::MAX; els.len()];
-        // Children follow their parent, so one pass from the end carries ink up the tree.
-        let mut ink = vec![false; els.len()];
-        let mut parent_of = vec![false; els.len()];
-        for e in els {
-            if let Some(p) = e.parent.filter(|&p| p < els.len()) { parent_of[p] = true; }
-        }
-        for (i, e) in els.iter().enumerate().rev() {
-            let paints = e.fill.a > 0.01 || e.text.as_deref().is_some_and(|t| !t.is_empty()) || !parent_of[i];
-            ink[i] |= paints && e.opacity > 0.02;
-            if ink[i] && let Some(p) = e.parent.filter(|&p| p < els.len()) { ink[p] = true; }
-        }
-        for (i, e) in els.iter().enumerate() {
-            let path = if e.exiting && live.contains(e.path.as_str()) { format!("{} (leaving)", e.path) } else { e.path.clone() };
-            let parent = e.parent.and_then(|p| ids.get(p).copied()).filter(|&p| p != usize::MAX);
-            let t = self.track(&path, parent);
-            ids[i] = t;
-            let mut flags = 0;
-            if e.exiting { flags |= EXITING }
-            if e.scrolling { flags |= SCROLLING }
-            if e.in_growing_row || e.revealing { flags |= GROWING }
-            if e.live_intent != 0 { flags |= LIVE }
-            if e.virtual_extent { flags |= VIRTUAL }
-            if e.role == "text" { flags |= TEXT }
-            if ink[i] { flags |= INK }
-            let track = &mut self.tracks[t];
-            if track.frames.last().is_some_and(|f| f.0 == k) {
-                continue; // a duplicate path this frame: keep the first
-            }
-            track.parent = parent.or(track.parent);
-            if track.text.is_none() { track.text = e.text.clone().filter(|t| !t.is_empty()); }
-            // A field's words change as they're typed (a link's words are its own).
-            if let Some(words) = e.text.as_deref().filter(|t| !t.is_empty() && (!e.focusable || e.role == "link"))
-                && track.words.last().is_none_or(|w| w.1 != words)
-            {
-                track.words.push((k, words.to_owned()));
-            }
-            if e.focusable && e.role != "link" {
-                let words = e.text.as_deref().unwrap_or("");
-                if track.edits.last().map_or(!words.is_empty(), |w| w.1 != words) { track.edits.push((k, words.to_owned())); }
-            }
-            track.frames.push((k, Snap { rect: e.rect, vis: e.visible, op: e.opacity, scale: e.scale, flags, phase: e.loop_phase.map_or(f32::NAN, |p| p as f32), scrolled: e.scrolled }));
-            if let Some(paints) = paints {
-                track.paint.resize(track.frames.len() - 1, None);
-                track.paint.push(paints.get(&(e.path.clone(), e.exiting)).cloned());
-            }
-        }
-    }
-}
+pub(super) const INK: u8 = 128;
 
 #[derive(Clone, Debug)]
 pub struct Finding {
@@ -294,11 +89,18 @@ impl fmt::Display for Finding {
 
 /// A readable name: its keyed segments from the row down (`row-3/bubble`).
 pub fn short(path: &str) -> String {
-    let segs: Vec<&str> = path.split('/').collect();
-    let keyed: Vec<usize> = (0..segs.len()).filter(|&i| !segs[i].starts_with('#')).collect();
-    let from = keyed.len().saturating_sub(2);
-    let start = keyed.get(from).copied().unwrap_or(0);
-    segs[start..].join("/")
+    let (mut found, mut start, mut end) = (0usize, 0usize, path.len());
+    for (idx, _) in path.rmatch_indices('/') {
+        let seg_start = idx + 1;
+        if !path[seg_start..end].starts_with('#') {
+            start = seg_start;
+            found += 1;
+            if found == 2 { return path[start..].to_owned(); }
+        }
+        end = idx;
+    }
+    if !path[..end].starts_with('#') { start = 0; }
+    path[start..].to_owned()
 }
 
 fn area(r: &[f32; 4]) -> f32 {
@@ -311,8 +113,13 @@ fn on_window(r: &[f32; 4], (w, h): (f32, f32)) -> [f32; 4] {
     [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]
 }
 
-fn seen(s: &Snap, size: (f32, f32)) -> bool {
+pub(super) fn seen(s: &Snap, size: (f32, f32)) -> bool {
     s.op > 0.02 && area(&on_window(&s.vis, size)) >= 1.0
+}
+
+/// True when a user input (not an `event…` data arrival) landed in `a..=b`.
+pub(super) fn user_input_between(rec: &Recording, a: usize, b: usize) -> bool {
+    rec.inputs.iter().any(|(k, what)| *k >= a && *k <= b && !what.starts_with("event"))
 }
 
 fn edge(s: &Snap, axis: usize) -> f32 {
@@ -394,7 +201,7 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
     let paired = handovers::check(rec, &mut out);
     let mut left: HashMap<usize, Vec<(usize, Snap)>> = HashMap::new(); // frame → (track, last state) of pop-outs
     let mut ks: Vec<&usize> = deaths.keys().collect();
-    ks.sort();
+    ks.sort_unstable();
     for &k in ks {
         for i in outermost(&deaths[&k]) {
             if paired.deaths.contains(&(k, i)) { continue; }
@@ -403,12 +210,12 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
                 continue;
             }
             // Back at the same place a few frames later: a blink, not a removal.
-            if let Some(&(_, back)) = tr[i].frames.iter().find(|f| f.0 > k && f.0 <= k + 12) {
-                if (back.rect[1] - last.rect[1]).abs() < 4.0 && seen(&back, size) {
-                    out.push(Finding { kind: "flicker", element: short(&tr[i].path), frame: k,
-                        detail: format!("vanished at opacity {:.2} and came back {} frames later at the same place", last.op, tr[i].frames.iter().find(|f| f.0 > k).unwrap().0 - k) });
-                    continue;
-                }
+            if let Some(&(_, back)) = tr[i].frames.iter().find(|f| f.0 > k && f.0 <= k + 12)
+                && (back.rect[1] - last.rect[1]).abs() < 4.0 && seen(&back, size)
+            {
+                out.push(Finding { kind: "flicker", element: short(&tr[i].path), frame: k,
+                    detail: format!("vanished at opacity {:.2} and came back {} frames later at the same place", last.op, tr[i].frames.iter().find(|f| f.0 > k).unwrap().0 - k) });
+                continue;
             }
             if last.op >= rule("pop-out") {
                 left.entry(k).or_default().push((i, last));
@@ -422,7 +229,7 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
         }
     }
     let mut ks: Vec<&usize> = births.keys().collect();
-    ks.sort();
+    ks.sort_unstable();
     for &k in ks {
         for i in outermost(&births[&k]) {
             if paired.births.contains(&(k, i)) { continue; }
@@ -444,7 +251,7 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
             let handoff = left.get(&k).and_then(|l| l.iter().find(|(j, _)| tr[*j].text.is_some() && tr[*j].text == t.text || last_seg(&tr[*j].path) == last_seg(&t.path)));
             let mut detail = format!("mounted at opacity {:.2}, {:.0}×{:.0} at ({:.0},{:.0}) with no transition", first.op, first.rect[2], first.rect[3], first.rect[0], first.rect[1]);
             if let Some((j, s)) = handoff {
-                detail += &format!("; replaces {} which vanished from ({:.0},{:.0}) this frame (identity lost)", short(&tr[*j].path), s.rect[0], s.rect[1]);
+                write!(detail, "; replaces {} which vanished from ({:.0},{:.0}) this frame (identity lost)", short(&tr[*j].path), s.rect[0], s.rect[1]).ok();
             }
             if moved >= rule("appear-then-jump") {
                 out.push(Finding { kind: "appear-then-jump", element: short(&t.path), frame: k, detail: format!("{detail}, then moved {moved:.0} pt") });
@@ -497,6 +304,7 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
     let mut geo: Vec<(usize, Finding)> = painted::painted(rec, &loops);
     for (i, t) in tr.iter().enumerate() {
         if loops.contains(&i) || t.frames.len() < 3 { continue; }
+        #[allow(clippy::needless_range_loop, reason = "axis is an edge index into AXES, not a per-item walk")]
         for axis in 0..4 {
             // Deltas between consecutive frames, None across a gap.
             let fs = &t.frames;
@@ -506,21 +314,23 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
             // height with the scroll offset, and nothing that shows moves.
             let vd = |j: usize| if fs[j].0 == fs[j - 1].0 + 1 { shown_edge(&fs[j].1, axis, size) - shown_edge(&fs[j - 1].1, axis, size) } else { 0.0 };
             let clipped = |j: usize| area(&on_window(&fs[j].1.vis, size)) + 1.0 < area(&fs[j].1.rect);
-            let quiet = |j: usize| fs[j].1.flags & (LIVE | VIRTUAL) != 0 || !seen(&fs[j].1, size) || fs[j].1.op < rule("faint");
+            let hidden = |j: usize| fs[j].1.flags & VIRTUAL != 0 || !seen(&fs[j].1, size) || fs[j].1.op < rule("faint");
             // The box of words still arriving (a streaming link's) takes each new word at once.
             let grew = |k: usize| t.words.iter().position(|w| w.0 == k).is_some_and(|p| p > 0 && starts_with_words(&t.words[p].1, &t.words[p - 1].1));
             for j in 1..fs.len() {
                 let Some(step) = d[j - 1] else { continue };
                 let k = fs[j].0;
-                if k <= rec.start || quiet(j) || quiet(j - 1) || fs[j].1.flags & GROWING != 0 && axis == 3 { continue; }
+                if k <= rec.start || hidden(j) || hidden(j - 1) || fs[j].1.flags & GROWING != 0 && axis == 3 { continue; }
+                let live = (fs[j].1.flags | fs[j - 1].1.flags) & LIVE != 0;
                 // A scroll under a hand, or one gliding over frames, moves as it should. One that
                 // lands in a single frame with nothing asking for it is a teleport.
                 let scrolling = (fs[j].1.flags | fs[j - 1].1.flags) & SCROLLING != 0;
-                let before = if j >= 2 { d[j - 2].unwrap_or(0.0) } else { 0.0 };
+                let prev_step = if j >= 2 { d[j - 2] } else { None };
+                let before = prev_step.unwrap_or(0.0);
                 let after = d.get(j).copied().flatten().unwrap_or(0.0);
                 let name = short(&t.path);
                 let riders = |entering| if clipped(j) || clipped(j - 1) { carried(i, k, axis, step, entering) } else { 0 };
-                if step.abs() >= rule("jump") && before.abs() < 0.5 && after.abs() < 0.5 {
+                if !live && step.abs() >= rule("jump") && before.abs() < 0.5 && after.abs() < 0.5 {
                     // An input's scroll cut moves a row with the content it scrolls in. A virtual
                     // list's stack can move by less, as rows above it unmount into its space.
                     let cut = axis < 2 && input_between(k - 1, k) && (own_edge(&fs[j].1, axis) - own_edge(&fs[j - 1].1, axis)).abs() < 0.25;
@@ -533,7 +343,19 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
                     geo.push((i, Finding { kind, element: name, frame: k,
                         detail: format!("{} {:.1} → {:.1} ({:+.1} pt) in one frame{}", AXES[axis], edge(&fs[j - 1].1, axis), edge(&fs[j].1, axis), step,
                             if scroll_content { format!(", carrying {riders} elements") } else { String::new() }) }));
-                } else if !scrolling && (step - before).abs() > rule("jerk") && before.abs() >= 0.5 && step.abs() >= 0.5 {
+                } else if step.abs() >= rule("step-snap")
+                    && prev_step.is_some_and(|b| b.abs() < 0.5)
+                    && after.abs() >= 0.5
+                    && (after * step <= 0.0 || after.abs() <= step.abs() * 0.75)
+                    && !user_input_between(rec, k - 1, k)
+                    && rec.instant.get(k) != Some(&true)
+                    && !t.paint_at(k).is_some_and(|p| p.instant)
+                {
+                    if riding(i, k, axis, step) || grew(k) { continue; }
+                    if vd(j).abs() < rule("step-snap") && riders(true) == 0 { continue; }
+                    geo.push((i, Finding { kind: "step-snap", element: name, frame: k,
+                        detail: format!("{} {:.1} → {:.1} ({:+.1} pt) from rest, then {:+.1} pt", AXES[axis], edge(&fs[j - 1].1, axis), edge(&fs[j].1, axis), step, after) }));
+                } else if !live && !scrolling && (step - before).abs() > rule("jerk") && before.abs() >= 0.5 && step.abs() >= 0.5 {
                     if riding(i, k, axis, step) { continue; }
                     if j >= 2 && (vd(j) - vd(j - 1)).abs() <= rule("jerk") && riders(false) == 0 { continue; }
                     geo.push((i, Finding { kind: "jerk", element: name, frame: k,
@@ -541,8 +363,34 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
                 }
             }
             // Motion segments: frames that move this edge against its scroll, through the odd
-            // still frame at a turn (a spring's peak), until it rests three frames.
-            let d: Vec<Option<f32>> = (1..fs.len()).map(|j| (fs[j].0 == fs[j - 1].0 + 1).then(|| own_edge(&fs[j].1, axis) - own_edge(&fs[j - 1].1, axis))).collect();
+            // still frame at a turn (a spring's peak), until it rests three frames. A one-frame
+            // offscreen scroll rebase (a capped fold landing its lifted remainder into the
+            // pinned scroll offset while the element's screen edge stays continuous) starts a
+            // new coordinate origin rather than reversing the glide.
+            let scroll_step = |idx: usize| -> f32 {
+                if axis >= 2 || idx == 0 || fs[idx].0 != fs[idx - 1].0 + 1 { return 0.0; }
+                fs[idx].1.scrolled.get(axis).copied().unwrap_or(0.0) - fs[idx - 1].1.scrolled.get(axis).copied().unwrap_or(0.0)
+            };
+            let d: Vec<Option<f32>> = (1..fs.len()).map(|j| {
+                if fs[j].0 != fs[j - 1].0 + 1 { return None; }
+                if axis < 2 {
+                    let (ds, prev_ds) = (scroll_step(j), scroll_step(j - 1));
+                    let next_ds = if j + 1 < fs.len() { scroll_step(j + 1) } else { 0.0 };
+                    let de = edge(&fs[j].1, axis) - edge(&fs[j - 1].1, axis);
+                    let prev_de = if j >= 2 && fs[j - 1].0 == fs[j - 2].0 + 1 {
+                        edge(&fs[j - 1].1, axis) - edge(&fs[j - 2].1, axis)
+                    } else {
+                        0.0
+                    };
+                    if (ds - prev_ds).abs() >= rule("offset-jump")
+                        && (ds - next_ds).abs() >= rule("offset-jump")
+                        && (de - prev_de).abs() < rule("jump")
+                    {
+                        return None;
+                    }
+                }
+                Some(own_edge(&fs[j].1, axis) - own_edge(&fs[j - 1].1, axis))
+            }).collect();
             let moving = |j: usize| d[j - 1].is_some_and(|x| x.abs() > 0.01);
             let mut j = 1;
             while j < fs.len() {
@@ -572,7 +420,7 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
                     }
                 }
                 let reversals = signs.len().saturating_sub(1);
-                if reversals == 0 { continue; }
+                if reversals == 0 || excursion::centered_rotation_aabb(seg) { continue; }
                 let dir = if travel.abs() > 0.5 { travel.signum() } else { signs[0] };
                 let past = vals.iter().map(|v| (v - rest) * dir).fold(0.0f32, f32::max);
                 let back = vals.iter().map(|v| (start - v) * dir).fold(0.0f32, f32::max);
@@ -642,13 +490,15 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
                 detail: format!("opacity {:.2} → {:.2} in one frame", a.op, b.op) }));
         }
     }
+    excursion::check(rec, &loops, &mut geo);
+    scroll::pinned_tail_jitter(rec, &loops, &mut geo);
     // A child that rides its parent's motion is reported at the parent.
     let reported: HashSet<(usize, &str, usize)> = geo.iter().map(|(i, f)| (*i, f.kind, f.frame)).collect();
     for (i, f) in geo.iter() {
         let mut p = tr[*i].parent;
         let mut dup = false;
         while let Some(j) = p {
-            if ["reversal", "overshoot", "jiggle", "flicker", "jerk", "fade-snap", "snap", "flash", "changes-twice"].contains(&f.kind) && (0..=2).any(|o| reported.contains(&(j, f.kind, f.frame.saturating_sub(o))) || reported.contains(&(j, f.kind, f.frame + o))) {
+            if ["reversal", "overshoot", "jiggle", "excursion", "pinned-tail-jitter", "step-snap", "flicker", "jerk", "fade-snap", "snap", "flash", "changes-twice"].contains(&f.kind) && (0..=2).any(|o| reported.contains(&(j, f.kind, f.frame.saturating_sub(o))) || reported.contains(&(j, f.kind, f.frame + o))) {
                 dup = true;
                 break;
             }
@@ -657,140 +507,30 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
         if !dup { out.push(f.clone()); }
     }
 
-    // Rows that loaded with the view stay put after their first frame.
-    for &load in &rec.loads {
-        let quiet_until = input_frames.iter().chain(&rec.loads).copied().filter(|&k| k > load + 1).min().unwrap_or(n);
-        let mut hits: Vec<(usize, Finding)> = Vec::new();
-        for (i, t) in tr.iter().enumerate() {
-            let Some(b) = born(t) else { continue };
-            if b < load || b > load + 2 || loops.contains(&i) { continue; }
-            let Some(first) = t.at(b + 1).copied() else { continue };
-            for k in b + 2..quiet_until.min(n) {
-                let Some(s) = t.at(k) else { break };
-                let dy = (0..4).map(|a| (s.rect[a] - first.rect[a]).abs()).fold(0.0, f32::max);
-                let dop = (s.op - first.op).abs();
-                if (dy > rule("load-motion") || dop > 0.1) && seen(s, size) {
-                    hits.push((i, Finding { kind: "load-motion", element: short(&t.path), frame: k,
-                        detail: format!("loaded at frame {b}, then {} by frame {k}", if dy > rule("load-motion") { format!("moved {dy:.1} pt") } else { format!("faded {:.2} → {:.2}", first.op, s.op) }) }));
-                    break;
-                }
-            }
-        }
-        let set: HashSet<usize> = hits.iter().map(|h| h.0).collect();
-        for (i, f) in hits {
-            if !tr[i].parent.is_some_and(|p| set.contains(&p)) { out.push(f); }
-        }
-    }
-
-    // Settling: nothing but loops changes in the last half second, if it's well after input.
-    let last_input = input_frames.iter().copied().max().unwrap_or(0);
-    let tail = (0.5 * rec.hz) as usize;
-    if n > tail && n - tail > last_input + (0.5 * rec.hz) as usize {
-        let mut still: Vec<(usize, f32)> = Vec::new();
-        for (i, t) in tr.iter().enumerate() {
-            if loops.contains(&i) { continue; }
-            let fs: Vec<&(usize, Snap)> = t.frames.iter().filter(|f| f.0 >= n - tail).collect();
-            let moved = fs.windows(2).map(|w| (0..4).map(|a| (w[1].1.rect[a] - w[0].1.rect[a]).abs()).fold((w[1].1.op - w[0].1.op).abs(), f32::max)).fold(0.0, f32::max);
-            if moved > rule("never-settles") && fs.iter().any(|f| seen(&f.1, size)) { still.push((i, moved)); }
-        }
-        let set: HashSet<usize> = still.iter().map(|s| s.0).collect();
-        for (i, moved) in still {
-            if tr[i].parent.is_some_and(|p| set.contains(&p)) { continue; }
-            out.push(Finding { kind: "never-settles", element: short(&tr[i].path), frame: n - tail, detail: format!("still moving {moved:.2} pt/frame in the last 0.5 s") });
-        }
-    }
+    lifecycle::check(rec, &loops, &mut out);
     loops::jumps(rec, &mut out);
     commits::scroll_commits(rec, &mut out);
+    scroll::check(rec, &mut out);
+    scroll::unpinned(rec, &mut out);
+    scroll::fold_header_overlap(rec, &mut out);
+    overlap::check(rec, &mut out);
+    series::transient_dwell(rec, &loops, &parents, &mut out);
     kicks::kicks(rec, &loops, &mut out);
-    // Words that leave as the same words mount: a row remounted under a new key.
-    let window = rule("remount") as usize;
-    let leaving = |i: usize, k: usize| {
-        let mut p = Some(i);
-        while let Some(j) = p {
-            if tr[j].at(k).is_some_and(|s| s.flags & EXITING != 0) { return true; }
-            p = tr[j].parent;
-        }
-        false
-    };
-    fn words_at(t: &Track, k: usize) -> Option<&str> {
-        t.words.iter().rev().find(|w| w.0 <= k).map(|w| w.1.as_str()).or(t.text.as_deref())
-    }
-    // The same element under another key: its path differs in one segment. (An item moving to
-    // another list, or turning into another element, is a different element on purpose.)
-    let rekeyed = |a: &str, b: &str| {
-        let (a, b) = (a.trim_end_matches(" (leaving)"), b.trim_end_matches(" (leaving)"));
-        let (a, b): (Vec<_>, Vec<_>) = (a.split('/').collect(), b.split('/').collect());
-        a.len() == b.len() && a.iter().zip(&b).filter(|(x, y)| x != y).count() == 1
-    };
-    for (i, t) in tr.iter().enumerate() {
-        let Some(k) = t.frames.windows(2).find(|w| w[1].0 == w[0].0 + 1 && w[0].0 > rec.start && !leaving(i, w[0].0) && leaving(i, w[1].0) && seen(&w[0].1, size)).map(|w| w[1].0) else { continue };
-        let Some(words) = words_at(t, k).filter(|w| w.trim().len() >= 8) else { continue };
-        if let Some(copy) = tr.iter().enumerate().find(|&(j, o)| j != i && rekeyed(&t.path, &o.path)
-            && born(o).is_some_and(|b| b > rec.start && b + window >= k && b <= k + window && !leaving(j, b) && words_at(o, b) == Some(words))).map(|(_, o)| o) {
-            out.push(Finding { kind: "remount", element: short(&t.path), frame: k, detail: format!("\"{}\" leaves as a copy mounts at {}", words.chars().take(40).collect::<String>(), short(&copy.path)) });
-        }
-    }
-    // A scroll pinned to its end lets go with no one touching it: its content's bottom slides
-    // below the viewport's. Inputs named `event…` (data arriving) don't count as touching it.
-    let touched = |a: usize, b: usize| rec.inputs.iter().any(|(k, what)| *k >= a && *k <= b && !what.starts_with("event"));
-    for t in tr {
-        let Some(parent) = t.parent.map(|p| &tr[p]) else { continue };
-        let mut pinned: Option<usize> = None;
-        for (k, s) in &t.frames {
-            // A scroll's content: taller than the viewport it fills.
-            let viewport = parent.at(*k).is_some_and(|v| (0..4).all(|a| (v.rect[a] - s.vis[a]).abs() < 0.5));
-            if !viewport || s.rect[3] <= s.vis[3] + 1.0 { pinned = None; continue; }
-            let below = s.rect[1] + s.rect[3] - (s.vis[1] + s.vis[3]);
-            if below.abs() < 0.5 { pinned = Some(*k); continue; }
-            let Some(p) = pinned else { continue };
-            if *k > rec.start && below >= rule("unpinned") && !touched(p, *k) {
-                out.push(Finding { kind: "unpinned", element: short(&t.path), frame: *k, detail: format!("its end, pinned at frame {p}, is {below:.1} pt below the viewport") });
-                pinned = None;
-            }
-        }
-    }
-    // Rune names a second sibling under one key `key#dupN`: the same thing shows twice.
-    for t in tr.iter().filter(|t| t.path.rsplit('/').next().is_some_and(|s| s.contains("#dup"))) {
-        if let Some((k, _)) = t.frames.iter().find(|f| f.1.op >= rule("faint") && f.1.vis[2] > 0.0 && f.1.vis[3] > 0.0) {
-            out.push(Finding { kind: "twice", element: short(&t.path), frame: *k, detail: "a second element under its key".into() });
-        }
-    }
-    // A flight draws unclipped and keeps its size, so one that lands out of view (below the
-    // window, or under a clip) shows whole all the way there, then vanishes the frame it rests.
-    let window = (1.5 * rec.hz) as usize;
-    let mut unseen: HashMap<usize, usize> = HashMap::new();
-    for (i, t) in tr.iter().enumerate() {
-        let fs = &t.frames;
-        let hit = (1..fs.len()).find(|&j| {
-            let ((ka, a), (kb, b)) = (fs[j - 1], fs[j]);
-            let whole = a.rect[2] >= 4.0 && a.rect[3] >= 4.0 && area(&a.vis) >= 0.9 * area(&a.rect);
-            let still = (0..4).all(|x| (a.rect[x] - b.rect[x]).abs() < 0.5);
-            let shown = a.op >= rule("faint") && a.flags & INK != 0 && (a.flags | b.flags) & EXITING == 0;
-            if kb != ka + 1 || !whole || !still || !shown || area(&on_window(&b.vis, size)) >= 1.0 { return false; }
-            fs[..j].iter().rev().take_while(|f| f.0 + window >= ka).any(|f| {
-                let same_size = (2..4).all(|x| (f.1.rect[x] - a.rect[x]).abs() < 1.0);
-                let travel = (f.1.rect[0] - a.rect[0]).abs() + (f.1.rect[1] - a.rect[1]).abs();
-                same_size && seen(&f.1, size) && travel >= rule("lands-unseen")
-            })
-        });
-        let Some(j) = hit else { continue };
-        let k = fs[j].0;
-        unseen.insert(i, k);
-        if t.parent.and_then(|p| unseen.get(&p)) == Some(&k) { continue; }
-        out.push(Finding { kind: "lands-unseen", element: short(&t.path), frame: k, detail: "travelled in view, then its clip hid it where it rests".into() });
-    }
-    if let Some(q) = rec.quiet_from {
-        let from = q + (f64::from(rule("wakes-after-end")) * rec.hz) as usize;
-        if let Some(k) = (from..n).find(|&k| rec.awake.get(k) == Some(&true)) {
-            out.push(Finding { kind: "wakes-after-end", element: "frame".into(), frame: k, detail: format!("asked for a frame {:.2} s after the motion ended", (k - q) as f64 / rec.hz) });
-        }
-    }
+    jitter::check(rec, &loops, &mut out);
     // A load swaps the page in on its frame: what mounts, unmounts or moves then is the swap.
-    out.retain(|f| !(["pop-in", "pop-out", "jump", "offset-jump", "appear-then-jump", "fade-snap"].contains(&f.kind)
+    out.retain(|f| !(["pop-in", "pop-out", "jump", "step-snap", "offset-jump", "appear-then-jump", "fade-snap"].contains(&f.kind)
         && rec.loads.iter().any(|&l| f.frame >= l && f.frame <= l + 2)));
     painted::intended(rec, &mut out);
     let pixels = regions::regions(rec, &loops, &out);
     out.extend(pixels);
+    for (frame, element, detail, more) in &rec.invariants {
+        let detail = if *more > 0 {
+            format!("{detail} (and {more} later frames)")
+        } else {
+            detail.clone()
+        };
+        out.push(Finding { kind: "invariant", element: short(element), frame: *frame, detail });
+    }
     out.sort_by_key(|f| (f.frame, f.kind));
     out
 }

@@ -71,7 +71,7 @@ impl RuntimeCore {
     fn touch_field_at(&self, x: f32, y: f32) -> Option<usize> {
         let j = self.primary_target(x, y).and_then(|t| self.textbox_input(t))?;
         let n = &self.tree.nodes[j];
-        (!n.inert && !self.node_disabled(j) && n.input.as_deref().is_some_and(|inp| inp.access.is_some())).then_some(j)
+        (!n.inert() && !self.node_disabled(j) && n.input.as_deref().is_some_and(|inp| inp.access.is_some())).then_some(j)
     }
 
     /// Whether what is under (x, y) asked for a menu of its own: an element's
@@ -94,7 +94,7 @@ impl RuntimeCore {
             HoldTarget::Field(j) => self.input_long_press(j, (x, y)),
             HoldTarget::Text(i) => {
                 let Some(at) = self.text_index_at(i, x, y) else { return };
-                let (path, content) = (self.tree.nodes[i].path.clone(), self.content_of(i).to_owned());
+                let (path, content) = (self.tree.nodes[i].path.to_string(), self.content_of(i).to_owned());
                 let origin = self.unit_in(i, at, selectable::Unit::Word);
                 self.edit.selectable.presses = Default::default();
                 self.select_step(selectable::phase::Event::Press { path, content, unit: selectable::Unit::Word, origin });

@@ -5,8 +5,12 @@
 
 #![allow(unsafe_code)]
 
+use super::control::{StopOutcome, StoppedDevice};
 use super::meter::Meter;
 use super::{MicPermission, Options, RecordFormat, Recorder, Shared};
+
+pub(super) const IS_SUPPORTED: bool = true;
+use crate::lock::lock;
 use objc2::rc::{Allocated, Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2::{class, msg_send};
@@ -101,13 +105,24 @@ pub(super) fn request_permission(callback: Box<dyn FnOnce(MicPermission) + Send>
     }
     let callback = Mutex::new(Some(callback));
     let block = block2::RcBlock::new(move |granted: Bool| {
-        if let Some(callback) = callback.lock().unwrap().take() {
-            callback(if granted.as_bool() { MicPermission::Granted } else { MicPermission::Denied });
-        }
+        invoke_permission_callback(&callback, granted.as_bool());
     });
     // SAFETY: `device` is `AVCaptureDevice`, `audio` is `AVMediaTypeAudio`, and `block` matches `void (^)(BOOL)`.
     unsafe {
         let _: () = msg_send![device, requestAccessForMediaType: audio, completionHandler: &*block];
+    }
+}
+
+pub(super) type PermissionCallback = Box<dyn FnOnce(MicPermission) + Send>;
+
+pub(super) fn invoke_permission_callback(
+    callback: &Mutex<Option<PermissionCallback>>,
+    granted: bool,
+) {
+    let taken = lock(callback).take();
+    if let Some(callback) = taken {
+        let perm = if granted { MicPermission::Granted } else { MicPermission::Denied };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || callback(perm))).ok();
     }
 }
 
@@ -167,6 +182,9 @@ pub(super) fn make_recorder(path: &Path, opts: &Options) -> Result<Retained<AnyO
                 entries.push((AVLinearPCMIsBigEndianKey, number_bool(false)));
                 entries.push((AVLinearPCMIsNonInterleaved, number_bool(false)));
             }
+            RecordFormat::OpusWebM => {
+                return Err("Opus/WebM recording isn't supported by AVAudioRecorder on macOS yet; use RecordFormat::Aac or RecordFormat::Wav".into());
+            }
         }
     }
     let keys: Vec<&NSString> = entries.iter().map(|(k, _)| *k).collect();
@@ -213,10 +231,16 @@ pub(super) fn resume(session: &Session) {
     session.commands.send(Command::Resume).ok();
 }
 
-pub(super) fn stop(session: Session) -> Result<f64, String> {
+fn stop_blocking(session: Session) -> Result<StoppedDevice, String> {
     let (reply, done) = mpsc::channel();
     session.commands.send(Command::Stop(reply)).map_err(|_| "the recording already ended".to_string())?;
-    done.recv_timeout(REPLY_PATIENCE).unwrap_or_else(|_| Err("the recorder didn't stop".into()))
+    done.recv_timeout(REPLY_PATIENCE)
+        .unwrap_or_else(|_| Err("the recorder didn't stop".into()))
+        .map(StoppedDevice::from_duration)
+}
+
+pub(super) fn stop(_shared: &Arc<Shared>, _attempt: Attempt, session: Session) -> StopOutcome {
+    StopOutcome::Ready(stop_blocking(session))
 }
 
 /// The last handle dropped: stop and finalize the file (an m4a is unplayable until the
@@ -225,7 +249,7 @@ pub(super) fn stop(session: Session) -> Result<f64, String> {
 /// it instead, and the thread stops the recorder as soon as its report returns.
 pub(super) fn finish(session: Session) {
     if !ON_RECORDER_THREAD.try_with(|on| on.get()).unwrap_or(true) {
-        stop(session).ok();
+        stop_blocking(session).ok();
     }
 }
 
@@ -249,7 +273,20 @@ pub(super) fn cancel(session: Session) {
 
 /// Prepares and starts the recorder: (recorder, the input device it started on).
 fn open(path: &Path, opts: &Options) -> Result<(Retained<AnyObject>, Option<u32>), String> {
-    let device = default_input().ok_or("no microphone is connected")?;
+    let default = default_input().ok_or("no microphone is connected")?;
+    let device = match opts.device_id.as_deref() {
+        Some(uid) => {
+            let found = crate::audio::input::macos::find_input_device_id(uid)
+                .ok_or_else(|| format!("input device '{uid}' was not found"))?;
+            if found != default {
+                return Err(format!(
+                    "recording to a non-default device ('{uid}') isn't supported by AVAudioRecorder yet; use AudioInputStream for per-device capture"
+                ));
+            }
+            found
+        }
+        None => default,
+    };
     let recorder = make_recorder(path, opts)?;
     // SAFETY: `recorder` is a live `AVAudioRecorder`; these selectors match their AVFoundation Objective-C signatures.
     unsafe {
@@ -370,3 +407,7 @@ fn run(weak: Weak<Shared>, attempt: Attempt, path: PathBuf, opts: Options, comma
         }
     }
 }
+
+#[cfg(test)]
+#[path = "macos_tests.rs"]
+mod tests;
