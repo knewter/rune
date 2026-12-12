@@ -370,3 +370,61 @@ fn a_drag_over_text_that_cannot_scroll_selects_nothing() {
     assert_eq!(rt.selected_text().filter(|t| !t.is_empty()), None, "a pointer's drag selects; a finger's does not");
     assert!(rt.selection_handles().is_none());
 }
+
+#[derive(Default)]
+struct Drawer {
+    swipes: usize,
+}
+
+/// The line of [`view`] on a page whose sideways swipe drags out a drawer, as a phone's
+/// navigation drawer is dragged from anywhere on the page.
+fn drawer_page(_: &Drawer, _: &mut Cx<Drawer>) -> El {
+    col().size(400.0, 300.0).on_swipe(|s: &mut Drawer, d: &mut crate::Drag, _: &mut crate::Tx| {
+        if d.phase == crate::Phase::Down { s.swipes += 1; }
+    })
+    .child(el().w_full().on_press(|_: &mut Drawer| {}).child(text("alpha beta gamma").key("line").selectable(true)))
+}
+
+/// A finger that lands where Android's text views take one for a handle -- a 48 dp target
+/// hanging from the point, below the drawn handle as much as on it -- holds that handle for the
+/// whole drag: the swipe of the page around it never starts, whichever way the finger goes.
+#[test]
+fn a_finger_on_a_handles_target_holds_it_and_no_swipe_around_it_takes_the_drag() {
+    for (end, below) in [(false, 10.0), (false, 40.0), (true, 10.0), (true, 40.0)] {
+        let mut rt = Runtime::new(Drawer::default(), drawer_page, (400.0, 300.0), Env::default());
+        rt.set_phone_touch(true);
+        rt.frame(0.0);
+        let r = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("line")).expect("the line").rect;
+        let y = r[1] + r[3] / 2.0;
+        // "beta", so the start can move right and the end can too.
+        let beta = r[0] + r[2] * 0.45;
+        rt.touch(1, TouchPhase::Started, beta, y, 0.0);
+        for _ in 0..12 { rt.frame(0.05); }
+        rt.touch(1, TouchPhase::Ended, beta, y, 0.6);
+        rt.frame(0.05);
+        assert_eq!(rt.selected_text().as_deref(), Some("beta"));
+        let [start, finish] = rt.selection_handles().expect("handles");
+        let (hx, hy) = if end { finish } else { start };
+        let (x, y) = (hx + if end { 4.0 } else { -4.0 }, hy + below);
+        let to = if end { r[0] + r[2] - 1.0 } else { finish.0 - 2.0 };
+        rt.touch(2, TouchPhase::Started, x, y, 1.0);
+        for i in 1..=8 {
+            let k = i as f32 / 8.0;
+            rt.touch(2, TouchPhase::Moved, x + (to - x) * k, y, 1.0 + 0.012 * f64::from(i));
+            rt.frame(0.012);
+        }
+        rt.touch(2, TouchPhase::Ended, to, y, 1.2);
+        rt.frame(0.05);
+        let taken = rt.selected_text().unwrap_or_default();
+        assert_eq!(
+            rt.state.swipes, 0,
+            "the page's swipe took the drag of the {} handle from {below} below its point; selected {taken:?}",
+            if end { "end" } else { "start" },
+        );
+        if end {
+            assert!(taken.starts_with("beta ga"), "the end handle moved into \"gamma\", {below} below its point: {taken:?}");
+        } else {
+            assert!(taken.is_empty() || taken.len() < "beta".len(), "the start handle moved, {below} below its point: {taken:?}");
+        }
+    }
+}
