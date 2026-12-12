@@ -196,11 +196,15 @@ impl RuntimeCore {
     /// the field whose range stands in for the selection when no selectable text holds one.
     pub(in crate::runtime) fn selected_field(&self, nodes: &[Node]) -> Option<usize> {
         let live_tree = std::ptr::eq(nodes, self.tree.nodes.as_slice());
+        // The field's own flags first: asking whether a node sits under an exiting one walks its
+        // ancestors, and a frame that reads the selection asked it of every node in the tree.
         nodes.iter().enumerate().position(|(i, n)| {
-            (!live_tree || !self.subtree_exiting(i)) && !n.is_secure() && n.input.as_ref().is_some_and(|inp| {
-                let (a, b) = inp.edit.range();
-                inp.edit.focused && a != b && inp.edit.preedit().is_none()
-            })
+            !n.is_secure()
+                && n.input.as_ref().is_some_and(|inp| {
+                    let (a, b) = inp.edit.range();
+                    inp.edit.focused && a != b && inp.edit.preedit().is_none()
+                })
+                && (!live_tree || !self.subtree_exiting(i))
         })
     }
 
@@ -255,8 +259,7 @@ impl RuntimeCore {
     pub(super) fn field_selection_boxes_in(&self, nodes: &[Node]) -> FieldSelection {
         let live_tree = std::ptr::eq(nodes, self.tree.nodes.as_slice());
         let i = nodes.iter().enumerate().position(|(i, n)| {
-            (!live_tree || !self.subtree_exiting(i))
-                && n.input.as_ref().is_some_and(|inp| inp.edit.focused)
+            n.input.as_ref().is_some_and(|inp| inp.edit.focused) && (!live_tree || !self.subtree_exiting(i))
         })?;
         let boxes = self.field_selection_boxes_of(nodes, i);
         if boxes.is_empty() { return None; }

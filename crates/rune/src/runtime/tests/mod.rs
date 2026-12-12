@@ -47,6 +47,7 @@ mod scroll_carried;
 mod scroll_children;
 mod scroll_growth;
 mod scroll_hover;
+mod selection_read_walks;
 mod scroll_retarget;
 mod scroll_spring;
 mod secondary_drag;

@@ -59,10 +59,26 @@ impl RuntimeCore {
         if let Some(exiting) = self.tree.exit_mask.get(i, self.tree.nodes.len(), self.commit.commit_gen()) {
             return exiting;
         }
+        #[cfg(test)]
+        walks::note();
         loop {
             if self.is_exiting(self.tree.nodes[i].id) { return true; }
             let Some(parent) = self.tree.nodes[i].parent else { return false };
             i = parent;
         }
     }
+}
+
+/// Test builds count the ancestor walks [`RuntimeCore::subtree_exiting`] makes without a fresh
+/// mask, so a frame that asks it of every node can be told from one that asks it of a few.
+#[cfg(test)]
+pub(in crate::runtime) mod walks {
+    use std::cell::Cell;
+
+    thread_local! { static COUNT: Cell<usize> = const { Cell::new(0) }; }
+
+    pub(super) fn note() { COUNT.with(|c| c.set(c.get() + 1)); }
+
+    /// The walks since the last call.
+    pub(in crate::runtime) fn take() -> usize { COUNT.with(|c| c.replace(0)) }
 }
