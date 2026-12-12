@@ -81,7 +81,7 @@ fn projected_read_requires_a_recorded_rect_and_the_same_resolved_list() {
     layout_read::note_read(&mut reads, "rows", Some(layout_read::Same::new(|r| r[2])));
     seen.insert("rows".into(), None);
     assert_eq!(
-        validate_layout_reads(&nodes, &reads, &seen, vp, nodes.len(), &[list]).unwrap_err(),
+        validate_layout_reads(&nodes, &reads, &seen, vp, nodes.len(), &[list], false).unwrap_err(),
         LAYOUT_READ
     );
 
@@ -96,15 +96,33 @@ fn projected_read_requires_a_recorded_rect_and_the_same_resolved_list() {
         layout_read::note_read(&mut guarded, &key, Some(layout_read::Same::new(|r| r[2])));
         seen.insert(key, Some([0.0; 4]));
         assert_eq!(
-            validate_layout_reads(&nodes, &guarded, &seen, vp, nodes.len(), &[list]).unwrap_err(),
+            validate_layout_reads(&nodes, &guarded, &seen, vp, nodes.len(), &[list], false).unwrap_err(),
             LAYOUT_READ
         );
     }
 
+    // With nothing selected a read of the selection's boxes is admitted: they are empty and a
+    // remount selects nothing. Boxes already seen, or a selection anywhere, still fall back.
+    let mut selection_read = Vec::new();
+    layout_read::note_read(&mut selection_read, layout_read::SELECTION, None);
+    assert!(validate_layout_reads(&nodes, &selection_read, &seen, vp, nodes.len(), &[list], true).is_ok());
+    assert_eq!(
+        validate_layout_reads(&nodes, &selection_read, &seen, vp, nodes.len(), &[list], false)
+            .unwrap_err(),
+        LAYOUT_READ
+    );
+    let mut selected = seen.clone();
+    selected.selection = vec![[0.0, 0.0, 10.0, 10.0]].into();
+    assert_eq!(
+        validate_layout_reads(&nodes, &selection_read, &selected, vp, nodes.len(), &[list], true)
+            .unwrap_err(),
+        LAYOUT_READ
+    );
+
     let width = nodes[list].local.w;
     // The view observes width alone. Its previously seen height need not match.
     seen.insert("rows".into(), Some([0.0, 0.0, width, 1.0]));
-    let proof = validate_layout_reads(&nodes, &reads, &seen, vp, nodes.len(), &[list]).unwrap();
+    let proof = validate_layout_reads(&nodes, &reads, &seen, vp, nodes.len(), &[list], false).unwrap();
     assert_eq!(
         proof.check_list_projections(&nodes, &[list], &reads, &seen),
         Ok(())
@@ -116,7 +134,7 @@ fn projected_read_requires_a_recorded_rect_and_the_same_resolved_list() {
         "rows",
         Some(layout_read::Same::new(|r| r[3])),
     );
-    let both = validate_layout_reads(&nodes, &both_reads, &seen, vp, nodes.len(), &[list]).unwrap();
+    let both = validate_layout_reads(&nodes, &both_reads, &seen, vp, nodes.len(), &[list], false).unwrap();
     assert_eq!(
         both.check_list_projections(&nodes, &[list], &both_reads, &seen),
         Err(LAYOUT_READ)
@@ -132,4 +150,57 @@ fn projected_read_requires_a_recorded_rect_and_the_same_resolved_list() {
         proof.check_list_projections(&nodes, &[list], &reads, &seen),
         Err(SHADOW_CHECK)
     );
+}
+
+fn reads_the_selection(_: &(), cx: &mut Cx<()>) -> El {
+    let handles = cx.selection_rects();
+    let list = col()
+        .key("rows")
+        .self_start()
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+        300,
+        28.0,
+        |_: &(), i| format!("row-{i}").into(),
+        |_: &(), i| el().size(80.0 + i as f32, 28.0),
+    );
+    col()
+        .size(VIEWPORT.0, VIEWPORT.1)
+        .child(el().key("handles").size(handles.len() as f32, 4.0))
+        .child(
+            col()
+                .key("vp")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list),
+        )
+}
+
+#[test]
+fn a_view_reading_an_empty_selection_keeps_bounded_remounts() {
+    let make = || Runtime::new((), reads_the_selection, VIEWPORT, Env::new(true, 1.0));
+    let (mut candidate, mut reference) = (make(), make());
+    reference.set_remount_layout_boundary(false);
+    candidate.set_wheel_glide(false);
+    reference.set_wheel_glide(false);
+    candidate.frame(0.0);
+    reference.frame(0.0);
+    while candidate.frame(DT) | reference.frame(DT) {}
+    candidate.stats.bounded_remounts = 0;
+    candidate.stats.remount_cross_boundary_reasons = Default::default();
+    for step in 0..16 {
+        for rt in [&mut candidate, &mut reference] {
+            rt.wheel(190.0, 150.0, -110.0);
+            rt.frame(DT);
+        }
+        assert_bit_exact_parity(&candidate, &reference, VIEWPORT, 1.0, &format!("step {step}"));
+    }
+    if candidate.core().commit.layout.supports_subtree_layout() {
+        assert!(candidate.stats.bounded_remounts > 0);
+        assert_eq!(candidate.stats.remount_cross_boundary_reasons.layout_read, 0);
+    }
 }

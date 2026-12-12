@@ -588,6 +588,7 @@ impl Measurement<'_> {
             old_scroll_idx,
             old_scroll_end,
             &projected_old_lists,
+            env.selection_paths.is_empty(),
         )
         .map_err(Some)?;
         validation::validate_boundary_style_and_spine(self.layout, self.nodes, old_scroll_idx)

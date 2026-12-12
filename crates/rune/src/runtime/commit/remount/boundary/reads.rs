@@ -70,6 +70,7 @@ pub(super) fn validate_layout_reads(
     old_scroll_idx: usize,
     old_scroll_end: usize,
     projected_old_lists: &[usize],
+    selection_absent: bool,
 ) -> Result<BoundaryReads, RemountBoundaryBlocker> {
     if reads.is_empty() {
         return Ok(BoundaryReads::default());
@@ -80,6 +81,12 @@ pub(super) fn validate_layout_reads(
     let mut lookup = selector_lookup(nodes);
     for (index, r) in reads.iter().enumerate() {
         let key = r.key.as_str();
+        // With nothing selected the boxes are empty before the remount and stay empty after
+        // it: a remount mounts rows, it never selects. A view that reads them (touch handles
+        // over a page) then keeps its lists' bounded remounts.
+        if key == layout_read::SELECTION && selection_absent && seen.selection.is_empty() {
+            continue;
+        }
         if key == layout_read::SELECTION
             || key.starts_with(anchor_prefix.as_str())
             || layout_read::field_selection_read_key(key).is_some()
