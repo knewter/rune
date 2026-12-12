@@ -20,9 +20,15 @@ use super::touch_machine::Mode;
 use super::*;
 use crate::runtime::selection::touch_ui::Handle;
 
-/// How far (points) from the point a handle hangs from a finger still takes it: the handle is
-/// drawn below the line, so its reach is centred half of this below the point.
-pub(crate) const HANDLE_REACH: f32 = 24.0;
+/// How far (points) a handle reaches for a finger: Android's text views take one anywhere in a
+/// target at least 48 dp square hanging from the point (`Editor.HandleView`, its `mMinSize`),
+/// across the handle as drawn and the finger's width below it. A finger on the handle covers
+/// it, so where the finger is reported lands as often under the drawn handle as on it, and
+/// one that missed the handle would be a press on what is below: a sideways drag from there is
+/// the page's swipe (a phone's drawer) or a pan, not the handle the person put their finger on.
+/// The reach is that target -- half of this either side of the point, this far below it --
+/// and a quarter of it above, over the end of the line it hangs from.
+pub(crate) const HANDLE_REACH: f32 = 48.0;
 
 /// What a long press selects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,9 +148,17 @@ impl RuntimeCore {
         // what is drawn there (a composer under the transcript) is that control's.
         let clip = self.selection_clip();
         let shown = |(hx, hy): (f32, f32)| clip.is_none_or(|c| hx >= c[0] - 0.5 && hx <= c[2] + 0.5 && hy >= c[1] - 0.5 && hy <= c[3] + 0.5);
-        let reach = |h: (f32, f32)| if shown(h) { (x - h.0).hypot(y - (h.1 + HANDLE_REACH / 2.0)) } else { f32::INFINITY };
+        // Inside a handle's target, how far the finger is from the target's middle, so of two
+        // targets that overlap (a short word's) the nearer handle takes it.
+        let reach = |h: (f32, f32)| {
+            let inside = shown(h)
+                && (x - h.0).abs() <= HANDLE_REACH / 2.0
+                && y >= h.1 - HANDLE_REACH / 4.0
+                && y <= h.1 + HANDLE_REACH;
+            if inside { (x - h.0).hypot(y - (h.1 + HANDLE_REACH / 2.0)) } else { f32::INFINITY }
+        };
         let (start, end) = (reach(handles[0]), reach(handles[1]));
-        if start.min(end) > HANDLE_REACH { return false; }
+        if start.min(end).is_infinite() { return false; }
         let moving_start = start < end;
         // The finger holds the handle below the line it hangs from: the end it moves is where
         // the middle of that line would be, wherever the finger is (Android's handles keep the
