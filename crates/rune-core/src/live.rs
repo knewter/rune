@@ -132,19 +132,37 @@ impl LiveValue for Color {
     }
 }
 
+/// Whether this target has no 128-bit atomic instruction at all.
+///
+/// WebAssembly and every 32-bit target (ARMv7 Android phones, whose widest atomic is the
+/// 64-bit `ldrexd`/`strexd` pair, and i686, whose widest is `cmpxchg8b`) have none, so
+/// `AtomicU128::is_lock_free()` is always `false` there however new the CPU. On them
+/// `portable-atomic`'s default `fallback` implementation stores the value under a striped,
+/// tear-free, spin-only seqlock, with no blocking wait. A 64-bit target does have one
+/// (`cmpxchg16b`, LSE or `ldxp`/`stxp`), and still refuses a CPU without it.
+pub(crate) const NO_NATIVE_U128_ATOMICS: bool =
+    cfg!(any(target_family = "wasm", target_pointer_width = "32"));
+
+/// Whether `Live`'s 128-bit storage is supported: lock-free, or a target where no 128-bit
+/// atomic exists and the seqlock fallback is the only implementation there is.
+#[inline]
+pub(crate) const fn supports_live_atomics(no_native_u128: bool, is_lock_free: bool) -> bool {
+    no_native_u128 || is_lock_free
+}
+
 /// Cloneable, thread-safe, coherent latest value. Equal bit patterns do not wake a window.
 /// NaN is ignored (`set` returns false; `new` starts at zero), ±inf clamps to ±`f32::MAX`. Opacity is clamped by presentation; scale must be nonnegative.
-/// Publication is lock-free on supported desktop CPUs. Window notification is coalesced;
-/// its platform callback is not a hard-real-time API.
+/// Publication is lock-free on 64-bit CPUs with 128-bit atomics. On WebAssembly and 32-bit
+/// targets it is tear-free and spin-only (`portable-atomic`'s seqlock fallback), not lock-free.
+/// Window notification is coalesced; its platform callback is not a hard-real-time API.
 pub struct Live<T: LiveValue> { #[doc(hidden)] pub source: Arc<Source>, _t: PhantomData<T> }
 impl<T: LiveValue> Clone for Live<T> {
     fn clone(&self) -> Self { Self { source: self.source.clone(), _t: PhantomData } }
 }
 impl<T: LiveValue> Live<T> {
     pub fn new(value: T) -> Self {
-        // Wasm without the atomics feature has one thread, so portable-atomic's fallback can't tear.
         assert!(
-            cfg!(all(target_family = "wasm", not(target_feature = "atomics"))) || AtomicU128::is_lock_free(),
+            supports_live_atomics(NO_NATIVE_U128_ATOMICS, AtomicU128::is_lock_free()),
             "Rune Live requires lock-free 128-bit atomics on this CPU"
         );
         Self { source: Source::new(value.encode().unwrap_or(0)), _t: PhantomData }
@@ -470,6 +488,26 @@ mod wake_tests;
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn a_target_without_128_bit_atomics_uses_the_fallback() {
+        assert!(supports_live_atomics(true, false));
+        assert!(supports_live_atomics(false, true));
+        assert!(!supports_live_atomics(false, false), "a 64-bit CPU lacking them is still refused");
+    }
+
+    #[test]
+    fn only_wasm_and_32_bit_targets_lack_128_bit_atomics() {
+        let expected = cfg!(target_family = "wasm") || std::mem::size_of::<usize>() == 4;
+        assert_eq!(expected, NO_NATIVE_U128_ATOMICS);
+    }
+
+    #[test]
+    fn live_is_supported_on_the_target_under_test() {
+        assert!(supports_live_atomics(NO_NATIVE_U128_ATOMICS, AtomicU128::is_lock_free()));
+        let live = Live::new(Color::WHITE);
+        assert!(live.set(Color::BLACK));
+    }
 
     #[test]
     fn concurrent_producers_never_tear_color_lanes() {
