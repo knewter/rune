@@ -6744,16 +6744,16 @@ index 196daf4..b8ebe9b 100644
 +    }
 +}
 diff --git a/src/vulkan/command.rs b/src/vulkan/command.rs
-index 3ea853e..9ba5308 100644
+index 3ea853e..e7b8981 100644
 --- a/src/vulkan/command.rs
 +++ b/src/vulkan/command.rs
-@@ -4,9 +4,109 @@ use ash::vk;
+@@ -4,9 +4,120 @@ use ash::vk;
  use core::{mem, ops::Range};
  use hashbrown::hash_map::Entry;
-
+ 
 -const ALLOCATION_GRANULARITY: u32 = 16;
  const DST_IMAGE_LAYOUT: vk::ImageLayout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
-
+ 
 +/// Minimum recorded command high-water mark before a drop in command volume can
 +/// trigger `VkCommandPool` recreation on steady buffer-count submissions.
 +const COMMAND_SPIKE_MIN: u32 = 512;
@@ -6794,6 +6794,17 @@ index 3ea853e..9ba5308 100644
 +    Recreated,
 +    RecreateFailed,
 +}
++
++/// Rune: whether a command pool is kept across resets, reset alone (as wgpu does), instead of
++/// trimmed on every reset and remade when a submission left buffers unused.
++///
++/// The trim and the remade pool return host memory a desktop driver keeps at its peak (NVIDIA,
++/// #3076 and #3306). An Android GPU's driver takes the memory back and maps it again in the
++/// next frame's first render pass: on a Pixel 10 (PowerVR), All chats scrolled with
++/// `vkTrimCommandPool` and `vkDestroyCommandPool` in every frame's reset and device memory
++/// mapped in `vkCmdBeginRenderPass2`, about 1.2e9 more main-thread cycles over a 20 s fling
++/// than before the pool was trimmed, with frame interval p99 16% longer.
++const KEEPS_POOL_ON_RESET: bool = cfg!(target_os = "android");
 +
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 +enum PoolTrimEffect {
@@ -6858,7 +6869,7 @@ index 3ea853e..9ba5308 100644
  impl super::Texture {
      fn map_buffer_copies<T>(&self, regions: T) -> impl Iterator<Item = vk::BufferImageCopy>
      where
-@@ -56,26 +156,16 @@ impl super::CommandEncoder {
+@@ -56,26 +167,16 @@ impl super::CommandEncoder {
          &mut self,
          key: super::FramebufferKey,
      ) -> Result<vk::Framebuffer, crate::DeviceError> {
@@ -6894,17 +6905,26 @@ index 3ea853e..9ba5308 100644
 +                .map_err(super::map_host_device_oom_err)
          })
      }
-
-@@ -114,25 +204,99 @@ impl super::CommandEncoder {
+ 
+@@ -114,25 +215,124 @@ impl super::CommandEncoder {
              }
          })
      }
-+
+-}
+ 
+-impl crate::CommandEncoder for super::CommandEncoder {
+-    type A = super::Api;
 +    #[inline]
 +    fn record_commands(&mut self, count: u32) {
 +        self.current_submission_commands = self.current_submission_commands.saturating_add(count);
 +    }
-+
+ 
+-    unsafe fn begin_encoding(&mut self, label: crate::Label) -> Result<(), crate::DeviceError> {
+-        if self.free.is_empty() {
+-            let vk_info = vk::CommandBufferAllocateInfo::default()
+-                .command_pool(self.raw)
+-                .command_buffer_count(ALLOCATION_GRANULARITY);
+-            let cmd_buf_vec = unsafe {
 +    /// Resets the encoder's command pool and reclaims unused/discarded buffers.
 +    ///
 +    /// Separated from `crate::CommandEncoder::reset_all` so unit tests can exercise the
@@ -6917,7 +6937,36 @@ index 3ea853e..9ba5308 100644
 +            &vk::CommandPoolCreateInfo<'_>,
 +        ) -> ash::prelude::VkResult<vk::CommandPool>,
 +    {
++        unsafe { self.reset_all_policy(cmd_bufs, create_pool, KEEPS_POOL_ON_RESET) }
++    }
++
++    /// [`Self::reset_all_with`], with the platform's choice made explicit: `keeps_pool` keeps
++    /// the pool and its buffers, resetting it alone, as wgpu does.
++    unsafe fn reset_all_policy<I, F>(&mut self, cmd_bufs: I, create_pool: F, keeps_pool: bool)
++    where
++        I: Iterator<Item = super::CommandBuffer>,
++        F: FnOnce(
++            &ash::Device,
++            &vk::CommandPoolCreateInfo<'_>,
++        ) -> ash::prelude::VkResult<vk::CommandPool>,
++    {
 +        self.temp.clear();
++        if keeps_pool {
++            self.current_submission_commands = 0;
++            self.free
++                .extend(cmd_bufs.into_iter().map(|cmd_buf| cmd_buf.raw));
++            self.free.append(&mut self.discarded);
++            let _ = unsafe {
+                 self.device
+                     .raw
+-                    .allocate_command_buffers(&vk_info)
+-                    .map_err(super::map_host_device_oom_err)?
++                    .reset_command_pool(self.raw, vk::CommandPoolResetFlags::default())
+             };
+-            self.free.extend(cmd_buf_vec);
++            return;
+         }
+-        let raw = self.free.pop().unwrap();
 +        // Framebuffers stay on the device until one of their views is destroyed
 +        // (`framebuffer_cache`): recycling the encoder no longer makes them again.
 +        // Rune: destroy and recreate the pool either immediately when the last submission
@@ -6969,25 +7018,12 @@ index 3ea853e..9ba5308 100644
 +            None => {}
 +        }
 +    }
- }
-
- impl crate::CommandEncoder for super::CommandEncoder {
-     type A = super::Api;
-
-     unsafe fn begin_encoding(&mut self, label: crate::Label) -> Result<(), crate::DeviceError> {
--        if self.free.is_empty() {
--            let vk_info = vk::CommandBufferAllocateInfo::default()
--                .command_pool(self.raw)
--                .command_buffer_count(ALLOCATION_GRANULARITY);
--            let cmd_buf_vec = unsafe {
--                self.device
--                    .raw
--                    .allocate_command_buffers(&vk_info)
--                    .map_err(super::map_host_device_oom_err)?
--            };
--            self.free.extend(cmd_buf_vec);
--        }
--        let raw = self.free.pop().unwrap();
++}
++
++impl crate::CommandEncoder for super::CommandEncoder {
++    type A = super::Api;
++
++    unsafe fn begin_encoding(&mut self, label: crate::Label) -> Result<(), crate::DeviceError> {
 +        // Rune: allocate one command buffer at a time so pooled encoders do not hold
 +        // over-allocated buffers between submissions (gfx-rs/wgpu#10880).
 +        let raw = match self.free.pop() {
@@ -7005,18 +7041,18 @@ index 3ea853e..9ba5308 100644
 +                cmd_buf_vec.pop().unwrap()
 +            }
 +        };
-
+ 
          // Set the name unconditionally, since there might be a
          // previous name assigned to this.
-@@ -147,6 +311,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -147,6 +347,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
          unsafe { self.device.raw.begin_command_buffer(raw, &vk_info) }
              .map_err(super::map_host_device_oom_err)?;
          self.active = raw;
 +        self.record_commands(1);
-
+ 
          Ok(())
      }
-@@ -177,19 +342,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -177,19 +378,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
      where
          I: Iterator<Item = super::CommandBuffer>,
      {
@@ -7038,52 +7074,52 @@ index 3ea853e..9ba5308 100644
 -                .reset_command_pool(self.raw, vk::CommandPoolResetFlags::default())
 -        };
      }
-
+ 
      unsafe fn transition_buffers<'a, T>(&mut self, barriers: T)
-@@ -218,6 +375,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -218,6 +411,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
          }
-
+ 
          if !vk_barriers.is_empty() {
 +            let count = u32::try_from(vk_barriers.len()).unwrap_or(u32::MAX);
              unsafe {
                  self.device.raw.cmd_pipeline_barrier(
                      self.active,
-@@ -229,6 +387,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -229,6 +423,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                      &[],
                  )
              };
 +            self.record_commands(count);
          }
      }
-
-@@ -266,6 +425,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+ 
+@@ -266,6 +461,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
          }
-
+ 
          if !vk_barriers.is_empty() {
 +            let count = u32::try_from(vk_barriers.len()).unwrap_or(u32::MAX);
              unsafe {
                  self.device.raw.cmd_pipeline_barrier(
                      self.active,
-@@ -277,6 +437,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -277,6 +473,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                      vk_barriers,
                  )
              };
 +            self.record_commands(count);
          }
      }
-
-@@ -319,6 +480,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+ 
+@@ -319,6 +516,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                      .cmd_fill_buffer(self.active, buffer.raw, range.start, range_size, 0)
              };
          }
 +        self.record_commands(1);
      }
-
+ 
      unsafe fn copy_buffer_to_buffer<T>(
-@@ -335,14 +497,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -335,14 +533,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
              size: r.size.get(),
          });
-
+ 
 +        let vk_regions = smallvec::SmallVec::<[vk::BufferCopy; 32]>::from_iter(vk_regions_iter);
          unsafe {
 -            self.device.raw.cmd_copy_buffer(
@@ -7098,17 +7134,17 @@ index 3ea853e..9ba5308 100644
          };
 +        self.record_commands(u32::try_from(vk_regions.len()).unwrap_or(u32::MAX));
      }
-
+ 
      unsafe fn copy_texture_to_texture<T>(
-@@ -372,6 +533,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -372,6 +569,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
              }
          });
-
+ 
 +        let vk_regions = smallvec::SmallVec::<[vk::ImageCopy; 32]>::from_iter(vk_regions_iter);
          unsafe {
              self.device.raw.cmd_copy_image(
                  self.active,
-@@ -379,9 +541,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -379,9 +577,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  src_layout,
                  dst.raw,
                  DST_IMAGE_LAYOUT,
@@ -7118,12 +7154,12 @@ index 3ea853e..9ba5308 100644
          };
 +        self.record_commands(u32::try_from(vk_regions.len()).unwrap_or(u32::MAX));
      }
-
+ 
      unsafe fn copy_buffer_to_texture<T>(
-@@ -394,15 +557,18 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -394,15 +593,18 @@ impl crate::CommandEncoder for super::CommandEncoder {
      {
          let vk_regions_iter = dst.map_buffer_copies(regions);
-
+ 
 +        let vk_regions =
 +            smallvec::SmallVec::<[vk::BufferImageCopy; 32]>::from_iter(vk_regions_iter);
          unsafe {
@@ -7138,12 +7174,12 @@ index 3ea853e..9ba5308 100644
          };
 +        self.record_commands(u32::try_from(vk_regions.len()).unwrap_or(u32::MAX));
      }
-
+ 
      unsafe fn copy_texture_to_buffer<T>(
-@@ -417,15 +583,18 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -417,15 +619,18 @@ impl crate::CommandEncoder for super::CommandEncoder {
          let src_layout = conv::derive_image_layout(src_usage, src.format);
          let vk_regions_iter = src.map_buffer_copies(regions);
-
+ 
 +        let vk_regions =
 +            smallvec::SmallVec::<[vk::BufferImageCopy; 32]>::from_iter(vk_regions_iter);
          unsafe {
@@ -7158,33 +7194,33 @@ index 3ea853e..9ba5308 100644
          };
 +        self.record_commands(u32::try_from(vk_regions.len()).unwrap_or(u32::MAX));
      }
-
+ 
      unsafe fn begin_query(&mut self, set: &super::QuerySet, index: u32) {
-@@ -742,6 +911,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -742,6 +947,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  .acceleration_structure
                  .cmd_build_acceleration_structures(self.active, &geometry_infos, &ranges_ptrs);
          }
 +        self.record_commands(u32::try_from(descriptor_count).unwrap_or(u32::MAX));
      }
-
+ 
      unsafe fn place_acceleration_structure_barrier(
-@@ -770,6 +940,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -770,6 +976,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  &[],
              )
          };
 +        self.record_commands(1);
      }
-
+ 
      unsafe fn set_acceleration_structure_dependencies(
-@@ -907,6 +1078,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -907,6 +1114,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
          };
-
+ 
          self.bind_point = vk::PipelineBindPoint::GRAPHICS;
 +        self.record_commands(1);
-
+ 
          Ok(())
      }
-@@ -944,6 +1116,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -944,6 +1152,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  dynamic_offsets,
              )
          };
@@ -7192,15 +7228,15 @@ index 3ea853e..9ba5308 100644
      }
      unsafe fn set_immediates(
          &mut self,
-@@ -960,6 +1133,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -960,6 +1169,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  bytemuck::cast_slice(data),
              )
          };
 +        self.record_commands(1);
      }
-
+ 
      unsafe fn insert_debug_marker(&mut self, label: &str) {
-@@ -1087,6 +1261,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1087,6 +1297,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  first_instance,
              )
          };
@@ -7208,7 +7244,7 @@ index 3ea853e..9ba5308 100644
      }
      unsafe fn draw_indexed(
          &mut self,
-@@ -1112,6 +1287,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1112,6 +1323,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  first_instance,
              )
          };
@@ -7216,7 +7252,7 @@ index 3ea853e..9ba5308 100644
      }
      unsafe fn draw_mesh_tasks(
          &mut self,
-@@ -1123,6 +1299,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1123,6 +1335,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
              unsafe {
                  t.cmd_draw_mesh_tasks(self.active, group_count_x, group_count_y, group_count_z);
              };
@@ -7224,7 +7260,7 @@ index 3ea853e..9ba5308 100644
          } else {
              panic!("Feature `MESH_SHADING` not enabled");
          }
-@@ -1161,7 +1338,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1161,7 +1374,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
                      )
                  };
              }
@@ -7235,7 +7271,7 @@ index 3ea853e..9ba5308 100644
      }
      unsafe fn draw_indexed_indirect(
          &mut self,
-@@ -1197,7 +1377,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1197,7 +1413,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
                      )
                  };
              }
@@ -7246,7 +7282,7 @@ index 3ea853e..9ba5308 100644
      }
      unsafe fn draw_mesh_tasks_indirect(
          &mut self,
-@@ -1215,6 +1398,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1215,6 +1434,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                      size_of::<wgt::DispatchIndirectArgs>() as u32,
                  );
              };
@@ -7254,7 +7290,7 @@ index 3ea853e..9ba5308 100644
          } else {
              panic!("Feature `MESH_SHADING` not enabled");
          }
-@@ -1241,6 +1425,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1241,6 +1461,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                          stride,
                      )
                  };
@@ -7262,7 +7298,7 @@ index 3ea853e..9ba5308 100644
              }
              None => panic!("Feature `DRAW_INDIRECT_COUNT` not enabled"),
          }
-@@ -1267,6 +1452,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1267,6 +1488,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                          stride,
                      )
                  };
@@ -7270,7 +7306,7 @@ index 3ea853e..9ba5308 100644
              }
              None => panic!("Feature `DRAW_INDIRECT_COUNT` not enabled"),
          }
-@@ -1294,6 +1480,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1294,6 +1516,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                      size_of::<wgt::DispatchIndirectArgs>() as u32,
                  );
              };
@@ -7278,7 +7314,7 @@ index 3ea853e..9ba5308 100644
          } else {
              panic!("Feature `MESH_SHADING` not enabled");
          }
-@@ -1306,6 +1493,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1306,6 +1529,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
          desc: &crate::ComputePassDescriptor<'_, super::QuerySet>,
      ) {
          self.bind_point = vk::PipelineBindPoint::COMPUTE;
@@ -7286,7 +7322,7 @@ index 3ea853e..9ba5308 100644
          if let Some(label) = desc.label {
              unsafe { self.begin_debug_marker(label) };
              self.rpass_debug_marker_active = true;
-@@ -1347,6 +1535,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1347,6 +1571,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  .raw
                  .cmd_dispatch(self.active, count[0], count[1], count[2])
          };
@@ -7294,38 +7330,38 @@ index 3ea853e..9ba5308 100644
      }
      unsafe fn dispatch_workgroups_indirect(
          &mut self,
-@@ -1358,12 +1547,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1358,12 +1583,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  .raw
                  .cmd_dispatch_indirect(self.active, buffer.raw, offset)
          }
 +        self.record_commands(1);
      }
-
+ 
      // ray tracing
-
+ 
      unsafe fn begin_ray_tracing_pass(&mut self, desc: &crate::RayTracingPassDescriptor<'_>) {
          self.bind_point = vk::PipelineBindPoint::RAY_TRACING_KHR;
 +        self.record_commands(1);
          if let Some(label) = desc.label {
              unsafe { self.begin_debug_marker(label) };
              self.rpass_debug_marker_active = true;
-@@ -1436,6 +1627,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1436,6 +1663,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  count[2],
              )
          };
 +        self.record_commands(1);
      }
-
+ 
      unsafe fn set_ray_tracing_pipeline(&mut self, pipeline: &super::RayTracingPipeline) {
-@@ -1483,6 +1675,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1483,6 +1711,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                      },
                  );
          }
 +        self.record_commands(1);
      }
  }
-
-@@ -1493,3 +1686,442 @@ fn check_dst_image_layout() {
+ 
+@@ -1493,3 +1722,491 @@ fn check_dst_image_layout() {
          DST_IMAGE_LAYOUT
      );
  }
@@ -7488,6 +7524,55 @@ index 3ea853e..9ba5308 100644
 +        // Encoding continues to work cleanly after recreating to zero.
 +        let reused = run_submission(&mut encoder, 2);
 +        assert_eq!(reused, 2);
++    }
++
++    #[test]
++    fn a_kept_pool_is_reset_alone_and_keeps_its_buffers() {
++        let _guard = VULKAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
++        let Some((_instance, _open, mut encoder)) = open_test_encoder() else {
++            return;
++        };
++        let busy = run_submission(&mut encoder, 51);
++        assert_eq!(busy, 51);
++        let pool_before = encoder.raw;
++        // One command buffer encoded and one discarded, 49 left unused in `encoder.free`: the
++        // shrink that remakes the pool where it is not kept.
++        let buf = unsafe {
++            encoder.begin_encoding(None).unwrap();
++            let buf = encoder.end_encoding().unwrap();
++            encoder.begin_encoding(None).unwrap();
++            encoder.discard_encoding();
++            buf
++        };
++        unsafe {
++            encoder.reset_all_policy(
++                core::iter::once(buf),
++                |_, _| panic!("a kept pool is never remade"),
++                true,
++            );
++        }
++        assert_eq!(encoder.raw, pool_before, "the pool is kept");
++        assert_eq!(encoder.free.len(), 51, "every buffer is kept for the next frames");
++        assert!(encoder.discarded.is_empty());
++        assert_eq!(encoder.current_submission_commands, 0);
++        // The next frame encodes from the kept buffers and gives them back to the same pool.
++        let bufs: Vec<_> = (0..2)
++            .map(|_| unsafe {
++                encoder.begin_encoding(None).unwrap();
++                encoder.end_encoding().unwrap()
++            })
++            .collect();
++        assert_eq!(encoder.free.len(), 49, "both came from the kept buffers");
++        unsafe {
++            encoder.reset_all_policy(bufs.into_iter(), |_, _| panic!("a kept pool is never remade"), true);
++        }
++        assert_eq!(encoder.raw, pool_before);
++        assert_eq!(encoder.free.len(), 51);
++    }
++
++    #[test]
++    fn only_android_keeps_its_command_pools() {
++        assert_eq!(super::KEEPS_POOL_ON_RESET, cfg!(target_os = "android"));
 +    }
 +
 +    #[test]

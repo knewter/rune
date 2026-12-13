@@ -47,6 +47,17 @@ enum PoolTrimEvent {
     RecreateFailed,
 }
 
+/// Rune: whether a command pool is kept across resets, reset alone (as wgpu does), instead of
+/// trimmed on every reset and remade when a submission left buffers unused.
+///
+/// The trim and the remade pool return host memory a desktop driver keeps at its peak (NVIDIA,
+/// #3076 and #3306). An Android GPU's driver takes the memory back and maps it again in the
+/// next frame's first render pass: on a Pixel 10 (PowerVR), All chats scrolled with
+/// `vkTrimCommandPool` and `vkDestroyCommandPool` in every frame's reset and device memory
+/// mapped in `vkCmdBeginRenderPass2`, about 1.2e9 more main-thread cycles over a 20 s fling
+/// than before the pool was trimmed, with frame interval p99 16% longer.
+const KEEPS_POOL_ON_RESET: bool = cfg!(target_os = "android");
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PoolTrimEffect {
     ResetInPlace,
@@ -222,7 +233,32 @@ impl super::CommandEncoder {
             &vk::CommandPoolCreateInfo<'_>,
         ) -> ash::prelude::VkResult<vk::CommandPool>,
     {
+        unsafe { self.reset_all_policy(cmd_bufs, create_pool, KEEPS_POOL_ON_RESET) }
+    }
+
+    /// [`Self::reset_all_with`], with the platform's choice made explicit: `keeps_pool` keeps
+    /// the pool and its buffers, resetting it alone, as wgpu does.
+    unsafe fn reset_all_policy<I, F>(&mut self, cmd_bufs: I, create_pool: F, keeps_pool: bool)
+    where
+        I: Iterator<Item = super::CommandBuffer>,
+        F: FnOnce(
+            &ash::Device,
+            &vk::CommandPoolCreateInfo<'_>,
+        ) -> ash::prelude::VkResult<vk::CommandPool>,
+    {
         self.temp.clear();
+        if keeps_pool {
+            self.current_submission_commands = 0;
+            self.free
+                .extend(cmd_bufs.into_iter().map(|cmd_buf| cmd_buf.raw));
+            self.free.append(&mut self.discarded);
+            let _ = unsafe {
+                self.device
+                    .raw
+                    .reset_command_pool(self.raw, vk::CommandPoolResetFlags::default())
+            };
+            return;
+        }
         // Framebuffers stay on the device until one of their views is destroyed
         // (`framebuffer_cache`): recycling the encoder no longer makes them again.
         // Rune: destroy and recreate the pool either immediately when the last submission
@@ -1845,6 +1881,55 @@ mod pool_trim_tests {
         // Encoding continues to work cleanly after recreating to zero.
         let reused = run_submission(&mut encoder, 2);
         assert_eq!(reused, 2);
+    }
+
+    #[test]
+    fn a_kept_pool_is_reset_alone_and_keeps_its_buffers() {
+        let _guard = VULKAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_instance, _open, mut encoder)) = open_test_encoder() else {
+            return;
+        };
+        let busy = run_submission(&mut encoder, 51);
+        assert_eq!(busy, 51);
+        let pool_before = encoder.raw;
+        // One command buffer encoded and one discarded, 49 left unused in `encoder.free`: the
+        // shrink that remakes the pool where it is not kept.
+        let buf = unsafe {
+            encoder.begin_encoding(None).unwrap();
+            let buf = encoder.end_encoding().unwrap();
+            encoder.begin_encoding(None).unwrap();
+            encoder.discard_encoding();
+            buf
+        };
+        unsafe {
+            encoder.reset_all_policy(
+                core::iter::once(buf),
+                |_, _| panic!("a kept pool is never remade"),
+                true,
+            );
+        }
+        assert_eq!(encoder.raw, pool_before, "the pool is kept");
+        assert_eq!(encoder.free.len(), 51, "every buffer is kept for the next frames");
+        assert!(encoder.discarded.is_empty());
+        assert_eq!(encoder.current_submission_commands, 0);
+        // The next frame encodes from the kept buffers and gives them back to the same pool.
+        let bufs: Vec<_> = (0..2)
+            .map(|_| unsafe {
+                encoder.begin_encoding(None).unwrap();
+                encoder.end_encoding().unwrap()
+            })
+            .collect();
+        assert_eq!(encoder.free.len(), 49, "both came from the kept buffers");
+        unsafe {
+            encoder.reset_all_policy(bufs.into_iter(), |_, _| panic!("a kept pool is never remade"), true);
+        }
+        assert_eq!(encoder.raw, pool_before);
+        assert_eq!(encoder.free.len(), 51);
+    }
+
+    #[test]
+    fn only_android_keeps_its_command_pools() {
+        assert_eq!(super::KEEPS_POOL_ON_RESET, cfg!(target_os = "android"));
     }
 
     #[test]
