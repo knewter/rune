@@ -41,6 +41,40 @@ fn required_device_limits_falls_back_to_downlevel_for_16k_uniform_buffer_adapter
     assert!(desktop.max_non_sampler_bindings <= 65_536);
 }
 
+/// What an OpenGL ES 3.0 adapter reports: no compute shaders and no storage buffers (the Android
+/// emulator's SwiftShader, and many 32-bit Android phones).
+#[cfg(not(target_arch = "wasm32"))]
+fn gles30_adapter() -> wgpu::Limits {
+    wgpu::Limits {
+        max_texture_dimension_1d: 4096,
+        max_texture_dimension_2d: 4096,
+        max_uniform_buffer_binding_size: 16_384,
+        ..wgpu::Limits::downlevel_webgl2_defaults()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_adapter_without_compute_is_asked_only_for_what_it_has() {
+    let adapter = gles30_adapter();
+    assert_eq!(0, adapter.max_compute_workgroups_per_dimension);
+    let limits = Gpu::required_device_limits(&adapter, 0);
+    assert!(limits.check_limits(&adapter), "the request must fit the adapter: {limits:?}");
+    assert_eq!(0, limits.max_compute_workgroups_per_dimension);
+    assert_eq!(0, limits.max_storage_buffers_per_shader_stage);
+    assert_eq!(4096, limits.max_texture_dimension_2d, "resolution still follows the adapter");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_adapter_with_compute_keeps_downlevel_limits() {
+    let mut adapter = wgpu::Limits::downlevel_defaults();
+    adapter.max_texture_dimension_2d = 8192;
+    let limits = Gpu::required_device_limits(&adapter, 0);
+    assert!(limits.check_limits(&adapter));
+    assert_eq!(wgpu::Limits::downlevel_defaults().max_compute_workgroups_per_dimension, limits.max_compute_workgroups_per_dimension);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 #[ignore]

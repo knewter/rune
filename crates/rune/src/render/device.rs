@@ -226,7 +226,11 @@ impl Gpu {
     /// Chooses the `wgpu::Limits` to request for `adapter_limits`: full `Limits::default()` on
     /// desktop GPUs, falling back to `Limits::downlevel_defaults()` when the adapter falls short
     /// on inter-stage variables, color attachments, compute workgroup storage, or uniform buffer
-    /// binding size (16 KiB on Android GLES drivers).
+    /// binding size (16 KiB on Android GLES drivers), and to `Limits::downlevel_webgl2_defaults()`
+    /// when even those ask for more than the adapter reports: an OpenGL ES 3.0 GPU (many 32-bit
+    /// Android phones, the emulator's SwiftShader) has no compute shaders and no storage buffers.
+    /// Rune's own renderer uses neither; compute and storage users (`rune-fx`'s fire simulation and
+    /// effects, `rune-light`, springs) check the device's limits before they make a pipeline.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn required_device_limits(adapter_limits: &wgpu::Limits, max_immediate_size: u32) -> wgpu::Limits {
         let defaults = wgpu::Limits::default();
@@ -244,13 +248,20 @@ impl Gpu {
         } else {
             defaults
         };
-        wgpu::Limits {
+        let shaped = |base: wgpu::Limits| wgpu::Limits {
             max_immediate_size,
             max_non_sampler_bindings: views,
             ..base
                 .using_resolution(adapter_limits.clone())
                 .using_alignment(adapter_limits.clone())
+        };
+        let wanted = shaped(base);
+        // The caller takes the immediate size from the adapter; judge the rest.
+        let judged = wgpu::Limits { max_immediate_size: adapter_limits.max_immediate_size, ..wanted.clone() };
+        if judged.check_limits(adapter_limits) {
+            return wanted;
         }
+        shaped(wgpu::Limits::downlevel_webgl2_defaults())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -277,7 +288,10 @@ impl Gpu {
             memory_hints: crate::gpu::memory::wgpu_hints(),
             trace: Default::default(),
         }))
-        .map_err(|error| format!("no GPU device: {error}"));
+        .map_err(|error| {
+            let info = adapter.get_info();
+            format!("no GPU device on {} ({:?}, {}): {error}", info.name, info.backend, info.driver_info)
+        });
         if let Ok((device, _)) = &made {
             rune_staging::pipeline_cache::adopt(&adapter.get_info(), device);
         }
