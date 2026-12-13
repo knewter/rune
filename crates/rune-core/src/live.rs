@@ -240,24 +240,28 @@ impl LiveValue for Color {
     }
 }
 
-/// Whether `Live` 128-bit atomic storage is supported on a target.
+/// Whether this target has no 128-bit atomic instruction at all.
 ///
-/// WebAssembly has no 128-bit atomic instructions, so `AtomicU128::is_lock_free()` is always
-/// `false` there — both single-threaded and under `target_feature = "atomics"`. Allowing wasm
-/// unconditionally is safe because `portable-atomic`'s `fallback` implementation uses a striped,
-/// tear-free, spin-only seqlock (`spin_loop_hint`, plus `yield_now` when its `std` feature is
-/// enabled) with no `memory.atomic.wait` / `Atomics.wait`, so it cannot tear across worker
-/// threads or trap on the browser main thread. Real-time/wait-free native desktop and mobile
-/// threads (such as audio callbacks) still require `AtomicU128::is_lock_free()`.
+/// WebAssembly and every 32-bit target (ARMv7 Android phones, whose widest atomic is the
+/// 64-bit `ldrexd`/`strexd` pair, and i686, whose widest is `cmpxchg8b`) have none, so
+/// `AtomicU128::is_lock_free()` is always `false` there however new the CPU. On them
+/// `portable-atomic`'s default `fallback` implementation stores the value under a striped,
+/// tear-free, spin-only seqlock, with no blocking wait. A 64-bit target does have one
+/// (`cmpxchg16b`, LSE or `ldxp`/`stxp`), and still refuses a CPU without it.
+pub(crate) const NO_NATIVE_U128_ATOMICS: bool =
+    cfg!(any(target_family = "wasm", target_pointer_width = "32"));
+
+/// Whether `Live`'s 128-bit storage is supported: lock-free, or a target where no 128-bit
+/// atomic exists and the seqlock fallback is the only implementation there is.
 #[inline]
-const fn supports_live_atomics(is_wasm: bool, is_lock_free: bool) -> bool {
-    is_wasm || is_lock_free
+pub(crate) const fn supports_live_atomics(no_native_u128: bool, is_lock_free: bool) -> bool {
+    no_native_u128 || is_lock_free
 }
 
 /// Cloneable, thread-safe, coherent latest value. Equal bit patterns do not wake a window.
 /// NaN is ignored (`set` returns false; `new` starts at zero), ±inf clamps to ±`f32::MAX`. Opacity is clamped by presentation; scale must be nonnegative.
-/// Publication is lock-free on supported desktop CPUs (on WebAssembly, `portable-atomic`'s
-/// spin-only seqlock fallback keeps 128-bit reads and writes tear-free without blocking waits).
+/// Publication is lock-free on 64-bit CPUs with 128-bit atomics. On WebAssembly and 32-bit
+/// targets it is tear-free and spin-only (`portable-atomic`'s seqlock fallback), not lock-free.
 /// Window notification is coalesced; its platform callback is not a hard-real-time API.
 pub struct Live<T: LiveValue> {
     #[doc(hidden)]
@@ -280,7 +284,7 @@ impl<T: LiveValue> std::fmt::Debug for Live<T> {
 impl<T: LiveValue> Live<T> {
     pub fn new(value: T) -> Self {
         assert!(
-            supports_live_atomics(cfg!(target_family = "wasm"), AtomicU128::is_lock_free()),
+            supports_live_atomics(NO_NATIVE_U128_ATOMICS, AtomicU128::is_lock_free()),
             "Rune Live requires lock-free 128-bit atomics on this CPU"
         );
         Self {

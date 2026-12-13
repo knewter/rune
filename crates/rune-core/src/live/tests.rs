@@ -61,6 +61,26 @@ fn lock_free_policy_allows_wasm_fallback_and_requires_native_lock_free() {
 }
 
 #[test]
+fn a_target_without_128_bit_atomics_uses_the_fallback() {
+    assert!(supports_live_atomics(true, false));
+    assert!(supports_live_atomics(false, true));
+    assert!(!supports_live_atomics(false, false), "a 64-bit CPU lacking them is still refused");
+}
+
+#[test]
+fn only_wasm_and_32_bit_targets_lack_128_bit_atomics() {
+    let expected = cfg!(target_family = "wasm") || std::mem::size_of::<usize>() == 4;
+    assert_eq!(expected, NO_NATIVE_U128_ATOMICS);
+}
+
+#[test]
+fn live_is_supported_on_the_target_under_test() {
+    assert!(supports_live_atomics(NO_NATIVE_U128_ATOMICS, AtomicU128::is_lock_free()));
+    let live = Live::new(Color::WHITE);
+    assert!(live.set(Color::BLACK));
+}
+
+#[test]
 fn non_finite_values_never_panic() {
     let v = Live::new(0.5f32);
     assert!(!v.set(f32::NAN));
