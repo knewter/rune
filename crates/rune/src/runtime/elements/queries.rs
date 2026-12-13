@@ -240,21 +240,24 @@ impl RuntimeCore {
         Some((self.offset_xywh_for_presented(i, *self.paint.drawn.get(i)?), self.paint.inh_scratch.get(i)?.opacity))
     }
 
-    /// Paths of the presented elements keyed one of `keys`, leaving out any in a subtree on its
-    /// way out, in tree order: `self.elements()` filtered by key and `!exiting`, mapped to
-    /// paths, without building the inspection list (which reports every node's motion, clip
-    /// and accessible name, too much to ask for on every frame).
-    pub fn paths_keyed(&self, keys: &[&str]) -> Vec<String> {
+    /// Each presented element keyed one of `keys`, leaving out any in a subtree on its way out,
+    /// in tree order: its path, drawn rect `[x, y, w, h]` in points and effective opacity, as
+    /// `self.elements()` filtered by key and `!exiting` reports them (outside a flight), without
+    /// building the inspection list (which reports every node's motion, clip and accessible
+    /// name, too much to ask for on every frame). [`presented`](Self::presented) takes a key or
+    /// key path, not an element's path, so this gives the rect itself.
+    pub fn presented_keyed(&self, keys: &[&str]) -> Vec<(String, [f32; 4], f32)> {
         self.tree
             .nodes
             .iter()
             .enumerate()
-            .filter(|(i, n)| {
-                n.key.as_deref().is_some_and(|k| keys.contains(&k))
-                    && self.scene.presented(n.id).is_some()
-                    && !self.subtree_exiting(*i)
+            .filter(|(i, n)| n.key.as_deref().is_some_and(|k| keys.contains(&k)) && !self.subtree_exiting(*i))
+            .filter_map(|(i, n)| {
+                let p = self.scene.presented(n.id)?;
+                let drawn = self.paint.drawn.get(i).copied().unwrap_or_else(|| [p.rect.x, p.rect.y + self.root_y_offset(), p.rect.w, p.rect.h]);
+                let opacity = self.paint.inh_scratch.get(i).map_or(p.opacity, |h| h.opacity);
+                Some((n.path.to_string(), self.offset_xywh_for_presented(i, drawn), opacity))
             })
-            .map(|(_, n)| n.path.to_string())
             .collect()
     }
 

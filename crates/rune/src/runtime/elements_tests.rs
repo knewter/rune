@@ -771,7 +771,7 @@ fn element_info_reports_busy_and_clears_when_false() {
 }
 
 #[test]
-fn paths_keyed_matches_elements_by_key_across_rows_scroll_and_exits() {
+fn presented_keyed_matches_elements_by_key_across_rows_scroll_and_exits() {
     // Each row draws a `mark`, as Dozer's working marks do in a chat list; one more `mark` leaves
     // with an exit transition, and the list scrolls so rows mount and unmount.
     let view = |show: &bool, _: &mut Cx<bool>| {
@@ -795,12 +795,12 @@ fn paths_keyed_matches_elements_by_key_across_rows_scroll_and_exits() {
     };
     let mut rt = Runtime::new(true, view, (320.0, 260.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let slow = |rt: &Runtime<bool>| -> Vec<String> {
-        rt.elements().into_iter().filter(|e| !e.exiting && e.key.as_deref() == Some("mark")).map(|e| e.path).collect()
+    let slow = |rt: &Runtime<bool>| -> Vec<(String, [f32; 4], f32)> {
+        rt.elements().into_iter().filter(|e| !e.exiting && e.key.as_deref() == Some("mark")).map(|e| (e.path, e.rect, e.opacity)).collect()
     };
     let agree = |rt: &Runtime<bool>, ctx: &str| {
-        let (fast, builds) = super::elements::count_elements_builds(|| rt.paths_keyed(&["mark"]));
-        assert_eq!(builds, 0, "{ctx}: paths_keyed must never build elements()");
+        let (fast, builds) = super::elements::count_elements_builds(|| rt.presented_keyed(&["mark"]));
+        assert_eq!(builds, 0, "{ctx}: presented_keyed must never build elements()");
         assert!(!fast.is_empty(), "{ctx}: some mark is presented");
         assert_eq!(fast, slow(rt), "{ctx}");
     };
