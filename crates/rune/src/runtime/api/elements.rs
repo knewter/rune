@@ -398,6 +398,12 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn presented_focus_key(&self) -> Option<&str> { self.core().presented_focus_key() }
 
+    /// Paths of the presented elements keyed one of `keys`, leaving out any on its way out, in
+    /// tree order: what filtering [`elements`](Self::elements) by key and `!exiting` gives,
+    /// without building every node's report. A host can ask it on every frame.
+    #[inline(always)]
+    pub fn paths_keyed(&self, keys: &[&str]) -> Vec<String> { self.core().paths_keyed(keys) }
+
     #[inline(always)]
     pub(crate) fn backdrop_dark(&self) -> Option<bool> { self.core().backdrop_dark() }
 

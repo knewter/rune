@@ -769,3 +769,47 @@ fn element_info_reports_busy_and_clears_when_false() {
     assert!(!info(&els, "loading").busy);
     assert!(!info(&els, "busy-text").busy);
 }
+
+#[test]
+fn paths_keyed_matches_elements_by_key_across_rows_scroll_and_exits() {
+    // Each row draws a `mark`, as Dozer's working marks do in a chat list; one more `mark` leaves
+    // with an exit transition, and the list scrolls so rows mount and unmount.
+    let view = |show: &bool, _: &mut Cx<bool>| {
+        let mut root = col().key("root").size(320.0, 260.0).child(
+            col().key("scroller").size(200.0, 120.0).scroll(ScrollSpec::default()).child(
+                col().key("vlist").w_full().growth(GrowthSpec::default()).virtual_rows(
+                    40,
+                    40.0,
+                    |_: &bool, i| Cow::Owned(format!("row-{i}")),
+                    |_: &bool, i| {
+                        let r = row().size(180.0, 32.0);
+                        if i % 3 == 0 { r.child(el().key("mark").size(8.0, 8.0)) } else { r.child(el().key("other").size(8.0, 8.0)) }
+                    },
+                ),
+            ),
+        );
+        if *show {
+            root = root.child(el().key("mark").size(8.0, 8.0).transition(Transition::opacity()));
+        }
+        root
+    };
+    let mut rt = Runtime::new(true, view, (320.0, 260.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let slow = |rt: &Runtime<bool>| -> Vec<String> {
+        rt.elements().into_iter().filter(|e| !e.exiting && e.key.as_deref() == Some("mark")).map(|e| e.path).collect()
+    };
+    let agree = |rt: &Runtime<bool>, ctx: &str| {
+        let (fast, builds) = super::elements::count_elements_builds(|| rt.paths_keyed(&["mark"]));
+        assert_eq!(builds, 0, "{ctx}: paths_keyed must never build elements()");
+        assert!(!fast.is_empty(), "{ctx}: some mark is presented");
+        assert_eq!(fast, slow(rt), "{ctx}");
+    };
+    agree(&rt, "first frame");
+    rt.update(|_, tx| tx.scroll_to_instant("scroller", 0.0, 600.0));
+    rt.frame(0.016);
+    agree(&rt, "scrolled");
+    rt.update(|show, tx| { *show = false; tx.animated(); });
+    rt.frame(0.032);
+    assert!(rt.elements().iter().any(|e| e.exiting && e.key.as_deref() == Some("mark")), "the last mark is on its way out");
+    agree(&rt, "a mark exiting");
+}

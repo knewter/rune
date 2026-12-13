@@ -240,6 +240,24 @@ impl RuntimeCore {
         Some((self.offset_xywh_for_presented(i, *self.paint.drawn.get(i)?), self.paint.inh_scratch.get(i)?.opacity))
     }
 
+    /// Paths of the presented elements keyed one of `keys`, leaving out any in a subtree on its
+    /// way out, in tree order: `self.elements()` filtered by key and `!exiting`, mapped to
+    /// paths, without building the inspection list (which reports every node's motion, clip
+    /// and accessible name, too much to ask for on every frame).
+    pub fn paths_keyed(&self, keys: &[&str]) -> Vec<String> {
+        self.tree
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(i, n)| {
+                n.key.as_deref().is_some_and(|k| keys.contains(&k))
+                    && self.scene.presented(n.id).is_some()
+                    && !self.subtree_exiting(*i)
+            })
+            .map(|(_, n)| n.path.to_string())
+            .collect()
+    }
+
     /// Authored key of the non-exiting presented focused element, or the focused inline link's
     /// id, matching `self.elements().into_iter().find(|e| e.focused && !e.exiting).and_then(|e| e.key)`
     /// without building the inspection list.
