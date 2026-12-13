@@ -200,7 +200,11 @@ impl VirtualList {
                     && (offset - (pad + self.row_end(cur.start.min(rows)))) < buffer_floor)
                     || (cur.end < full_end
                         && ((pad + self.prefix(cur.end.min(rows))) - (offset + vp)) < buffer_floor);
-                let cap = if uncovered || low_buffer { INDEXED_BUDGET } else { INDEXED_PACED_BUDGET };
+                let cap = if uncovered || low_buffer || self.unpaced {
+                    INDEXED_BUDGET
+                } else {
+                    INDEXED_PACED_BUDGET
+                };
                 let budget_px = vp * f64::from(cap.min(self.overscan_vp()));
                 self.select_budgeted(offset, full_start, full_end, pad, gap, vp, est, shown, budget_px)
             }

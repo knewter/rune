@@ -143,6 +143,7 @@ impl Measurement<'_> {
         v.sole_scroll_child = next_sole;
         v.no_anchor = el.cold.scroll_edges.no_anchor || scroll_no_anchor;
         v.selection.skip_eager_selection = el.cold.virtual_selection_skip_eager;
+        v.unpaced = el.cold.virtual_overscan_unpaced;
         let overscan_changed = v.set_overscan(el.cold.virtual_overscan);
         let sticky_changed = v.set_sticky_headers(el.cold.virtual_sticky_headers.clone());
         v.set_visible_inset(el.cold.virtual_visible_inset);

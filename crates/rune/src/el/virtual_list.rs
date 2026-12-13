@@ -178,6 +178,8 @@ pub(crate) struct VirtualList {
     pub mounted: Option<Mounted>,
     /// Incremental fill phase for deferred offscreen overscan rows (pinned and unpinned).
     overscan_fill: OverscanFill,
+    /// `El::virtual_overscan_paced(false)`: a covered scroll refills at `INDEXED_BUDGET`.
+    pub(crate) unpaced: bool,
     keys_gen: u64,
     layout_gen: u64,
     last_committed_geom: Option<(u32, u32, u32, u32)>,

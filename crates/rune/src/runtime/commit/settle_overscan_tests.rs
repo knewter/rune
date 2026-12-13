@@ -935,3 +935,54 @@ fn pinned_virtual_rows_final_batch_shrink_rearms_fill_and_live_append_stays_flus
     let tail_settled = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("t1-r101")).expect("settled appended row");
     assert!((tail_settled.rect[1] + tail_settled.rect[3] - 300.0).abs() < 0.5, "settled appended tail sits flush at viewport foot: {:?}", tail_settled.rect);
 }
+
+/// `El::virtual_overscan_paced(false)` reaches the list: wheeled the same way, it mounts at
+/// least as far ahead as the default paced list on every frame, further on some, and takes no
+/// more remounts to do it.
+#[test]
+fn virtual_overscan_paced_false_refills_ahead_of_the_paced_default() {
+    fn list(paced: bool) -> El {
+        col()
+            .key("vp")
+            .size(320.0, 240.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                col()
+                    .key("rows")
+                    .w_full()
+                    .growth(GrowthSpec::default())
+                    .virtual_rows(
+                        1_000,
+                        24.0,
+                        |_: &(), i| Cow::Owned(format!("r{i}")),
+                        |_: &(), _| el().w_full().h(24.0),
+                    )
+                    .virtual_overscan_paced(paced),
+            )
+    }
+    let mut paced = Runtime::new((), |_: &(), _: &mut Cx<()>| list(true), (320.0, 240.0), Env::new(true, 1.0));
+    let mut unpaced = Runtime::new((), |_: &(), _: &mut Cx<()>| list(false), (320.0, 240.0), Env::new(true, 1.0));
+    let end = |rt: &Runtime<()>| rt.commit.virtuals.values().next().expect("the list").range.end;
+    assert!(!paced.commit.virtuals.values().next().is_some_and(|v| v.unpaced));
+    for rt in [&mut paced, &mut unpaced] {
+        rt.set_wheel_glide(false);
+        rt.frame(0.0);
+        while rt.frame(1.0 / 120.0) {}
+    }
+    assert!(unpaced.commit.virtuals.values().next().expect("the list").unpaced);
+    let remounts = (paced.stats.remounts, unpaced.stats.remounts);
+    let mut ahead = false;
+    for step in 0..24 {
+        for rt in [&mut paced, &mut unpaced] {
+            rt.wheel(160.0, 120.0, -30.0);
+            rt.frame(1.0 / 120.0);
+        }
+        assert!(end(&unpaced) >= end(&paced), "step {step}: {} behind {}", end(&unpaced), end(&paced));
+        ahead |= end(&unpaced) > end(&paced);
+    }
+    assert!(ahead, "the unpaced list never refilled further ahead than the paced one");
+    assert!(
+        unpaced.stats.remounts - remounts.1 <= paced.stats.remounts - remounts.0,
+        "the unpaced list took more remounts"
+    );
+}

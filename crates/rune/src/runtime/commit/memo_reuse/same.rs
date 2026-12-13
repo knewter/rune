@@ -334,6 +334,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         virtual_rows_append_only,
         virtual_selection_skip_eager,
         virtual_overscan,
+        virtual_overscan_unpaced,
         virtual_row_heights,
         virtual_row_heights_version,
         virtual_row_estimates,
@@ -415,6 +416,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.virtual_rows_append_only == *virtual_rows_append_only
         && a.virtual_selection_skip_eager == *virtual_selection_skip_eager
         && a.virtual_overscan == *virtual_overscan
+        && a.virtual_overscan_unpaced == *virtual_overscan_unpaced
         && match (&a.virtual_row_heights, virtual_row_heights) {
             (Some(x), Some(y)) => x.ptr_eq(y),
             (None, None) => true,

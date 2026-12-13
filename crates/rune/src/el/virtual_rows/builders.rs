@@ -290,6 +290,21 @@ impl El {
         self
     }
 
+    /// Whether an index-built virtual list ([`El::virtual_rows`]) spreads the refill of its
+    /// offscreen overscan over several commits while scrolling, when every visible row is
+    /// already mounted: a fifth of a row or two a commit instead of half a viewport at once.
+    /// On by default.
+    ///
+    /// Pacing pays where each of those commits is a cheap bounded remount of the list's scroll
+    /// viewport. A list whose viewport cannot take one (a field, a nested scroll or a layout
+    /// read inside it) lays the whole tree out on every step; `virtual_overscan_paced(false)`
+    /// refills it in the fewer, larger steps it took before pacing. A row coming into view
+    /// unmounted is filled at once either way.
+    pub fn virtual_overscan_paced(mut self, paced: bool) -> Self {
+        self.cold_mut().virtual_overscan_unpaced = !paced;
+        self
+    }
+
     /// Supplies a known main-axis extent for each item index `0..count` in a virtual list
     /// ([`El::virtual_rows`], [`El::virtualize`], [`El::virtual_cols`], or [`El::virtual_grid`]),
     /// used in place of the uniform estimate for rows not yet mounted.
