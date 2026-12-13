@@ -198,14 +198,21 @@ impl RuntimeCore {
         let live_tree = std::ptr::eq(nodes, self.tree.nodes.as_slice());
         // The field's own flags first: asking whether a node sits under an exiting one walks its
         // ancestors, and a frame that reads the selection asked it of every node in the tree.
-        nodes.iter().enumerate().position(|(i, n)| {
+        let selected = |i: usize, n: &Node| {
             !n.is_secure()
                 && n.input.as_ref().is_some_and(|inp| {
                     let (a, b) = inp.edit.range();
                     inp.edit.focused && a != b && inp.edit.preedit().is_none()
                 })
                 && (!live_tree || !self.subtree_exiting(i))
-        })
+        };
+        // The live tree's fields are indexed per commit, in tree order: a view that reads the
+        // selection asks every frame, and only a field can hold one. Each field's edit is still
+        // read as it is now, so a focus or a selection changed since the commit is seen.
+        if live_tree && let Some(ix) = self.tree.fresh_input_indices() {
+            return ix.inputs.iter().copied().find(|&i| selected(i, &nodes[i]));
+        }
+        nodes.iter().enumerate().position(|(i, n)| selected(i, n))
     }
 
     /// The selection's ranges by the path of each selected text. A measure reads them before it

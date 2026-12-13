@@ -31,3 +31,5 @@ mod overlap_tests;
 mod replace_tests;
 #[cfg(test)]
 mod selection_extend_tests;
+#[cfg(test)]
+mod selected_field_tests;
