@@ -54,6 +54,31 @@ pub(in crate::runtime::paint) fn inh_keys_for(nodes: &[Node], has_sticky: bool, 
     (shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], [c.snap_steady[0], c.snap_contain[0], lx[0], lx[1]], c.group_rect, clips.0, clips.1, c.fade_origin, c.paint_fade_origin), base)
 }
 
+/// [`inh_keys_for`] for a node a scroll copy recomputes from its parent's state `p` and cold
+/// state `c`, which is the cold table's entry `cold` with only `first_fade` set to 1. The base
+/// key does not depend on the scroll translation, the group rect, the clips or the fade origins,
+/// so consecutive nodes whose parents share `cold`, the sticky band and the non-scroll `Inh`
+/// fields share it: `memo` keeps the last one. Hashing every descendant of every hovered row's
+/// cold state again was the largest part of a scrolled list's copy.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime::paint) fn inh_keys_for_copy(memo: &mut Option<(InhBaseKey, u64)>, nodes: &[Node], has_sticky: bool, sticky_frame: &inh::StickyFrameTable, pixel_snap: &pixel_snap::Glides, i: usize, p: &Inh, clips: ([f32; 4], [f32; 4]), c: &InhCold, is_default_cold: bool, cold: u32) -> (u64, u64) {
+    let sticky_id = if has_sticky { nodes[i].parent().map_or(0, |pr| sticky_frame.raw_idx(pr)) } else { 0 };
+    if has_sticky && sticky_id == u16::MAX {
+        return inh_keys_for(nodes, has_sticky, sticky_frame, pixel_snap, i, p, clips, c, is_default_cold);
+    }
+    let key = InhBaseKey::of(p, cold, sticky_id);
+    let base = match *memo {
+        Some((k, base)) if k == key => base,
+        _ => {
+            let (_, base) = inh_keys_for(nodes, has_sticky, sticky_frame, pixel_snap, i, p, clips, c, is_default_cold);
+            *memo = Some((key, base));
+            base
+        }
+    };
+    let lx = if !has_sticky && c.snap_layer == 0 { [0.0; 2] } else { pixel_snap.layer_snap_x(c.snap_layer) };
+    (shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], [c.snap_steady[0], c.snap_contain[0], lx[0], lx[1]], c.group_rect, clips.0, clips.1, c.fade_origin, c.paint_fade_origin), base)
+}
+
 /// Single-entry memo key for `inh_keys` across sibling rows sharing `pinh.cold`, sticky band,
 /// and non-scroll `Inh` fields.
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -366,7 +366,7 @@ fn bits(h: &mut rune_motion::Fx, v: &[f32]) {
 #[cfg(debug_assertions)]
 pub(super) use inh::inh_key;
 pub(super) use inh::inh_keys;
-pub(super) use scan::inh_keys_for;
+pub(super) use scan::{inh_keys_for, inh_keys_for_copy};
 pub(super) use shift::inh_key_from_base;
 
 impl RuntimeCore {

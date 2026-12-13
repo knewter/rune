@@ -92,6 +92,8 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
     let has_self_contain = (plan.contain & contain::CONTAIN_SELF) != 0;
     let has_sticky = rt.tree.has_sticky;
     let (mut last_cold, mut last_clip, mut layer_end, mut self_contain_end) = ((0u32, 0u32), (0u16, 0u16), 0usize, 0usize);
+    // The last base key `inh_keys_for_copy` made, for the next node whose parent shares it.
+    let mut base_memo = None;
     for d in 0..len {
         if has_layer && (k.prev_shift[o + d].flags & SELF_LAYER) != 0 {
             layer_end = layer_end.max((k.prev[o + d].end as usize).saturating_sub(o));
@@ -309,7 +311,9 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
                 cpinh.dy += row_dy;
                 cpinh.grow_rigid(row_dy);
                 let cp_clips = inh::resolve_inh_clips(&cpinh, &rt.paint.inh_clips, &rt.paint.inh_cold);
-                let (full, base) = inh_keys_for(&rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, &rt.paint.pixel_snap, idx, &cpinh, cp_clips, &cp_cold, is_default_cold);
+                let (full, base) = inh_keys_for_copy(&mut base_memo, &rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, &rt.paint.pixel_snap, idx, &cpinh, cp_clips, &cp_cold, is_default_cold, cpinh.cold);
+                #[cfg(debug_assertions)]
+                debug_assert_eq!((full, base), inh_keys_for(&rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, &rt.paint.pixel_snap, idx, &cpinh, cp_clips, &cp_cold, is_default_cold), "node {idx}'s memoized copy keys");
                 ps.inh_base = base;
                 full
             }
@@ -341,8 +345,10 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
             } else {
                 let mut cp_cold = if cpinh.cold == 0 { InhCold::DEFAULT } else { rt.paint.inh_cold[cpinh.cold as usize - 1] };
                 cp_cold.first_fade = 1.0;
+                let mut cold_as_stored = true;
                 if rdy != 0.0 {
                     if cp_cold.in_scroll && (cp_cold.scroll_dy_err != 0.0 || cp_cold.scroll_rigid_err != 0.0 || grid(rdy, s) != rdy) {
+                        cold_as_stored = false;
                         inh::add_f32_err(&mut cpinh.dy, &mut cp_cold.scroll_dy_err, rdy);
                         inh::add_f32_err(&mut cpinh.rigid[1], &mut cp_cold.scroll_rigid_err, rdy);
                     } else {
@@ -353,7 +359,13 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
                 ps.origin = [cpinh.dx, cpinh.dy, cpinh.rigid[0], cpinh.rigid[1]];
                 let is_default_cold = cp_cold == InhCold::DEFAULT;
                 let cp_clips = inh::resolve_inh_clips(&cpinh, &rt.paint.inh_clips, &rt.paint.inh_cold);
-                let (full, base) = inh_keys_for(&rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, &rt.paint.pixel_snap, idx, &cpinh, cp_clips, &cp_cold, is_default_cold);
+                let (full, base) = if cold_as_stored {
+                    inh_keys_for_copy(&mut base_memo, &rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, &rt.paint.pixel_snap, idx, &cpinh, cp_clips, &cp_cold, is_default_cold, cpinh.cold)
+                } else {
+                    inh_keys_for(&rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, &rt.paint.pixel_snap, idx, &cpinh, cp_clips, &cp_cold, is_default_cold)
+                };
+                #[cfg(debug_assertions)]
+                debug_assert_eq!((full, base), inh_keys_for(&rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, &rt.paint.pixel_snap, idx, &cpinh, cp_clips, &cp_cold, is_default_cold), "node {idx}'s memoized copy keys");
                 ps.inh_base = base;
                 full
             }
