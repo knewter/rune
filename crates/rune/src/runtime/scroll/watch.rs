@@ -130,12 +130,14 @@ impl RuntimeCore {
             let at = viewport_scroll_pos(n, &self.scene, offset, max, source);
             // Preserve canonical delivery order: user `on_scroll_offset` runs strictly before kit chrome.
             if let Some(f) = obs {
+                let pending_kept = st.kept as f32;
                 for effect in step(
                     &mut st.watch,
                     Event::Seen {
                         at,
                         handler: Some(f),
                         by_hand,
+                        kept: pending_kept,
                     },
                 ) {
                     let Effect::Tell { at, scrolled } = effect;
@@ -212,11 +214,13 @@ impl ChromeWatch {
 
 pub(in crate::runtime) enum Event<'a> {
     /// The viewport stands at `at`, its handler is `handler` (None when it has none), and a
-    /// hand or an app's instant jump moved it since the last tell (`by_hand`).
+    /// hand or an app's instant jump moved it since the last tell (`by_hand`), and the
+    /// offset moved `kept` points since then only to hold what was on screen.
     Seen {
         at: crate::ScrollPos,
         handler: Option<&'a std::rc::Rc<dyn Fn(crate::ScrollPos)>>,
         by_hand: bool,
+        kept: f32,
     },
 }
 
@@ -247,6 +251,7 @@ pub(in crate::runtime) fn step(watch: &mut Watch, event: Event<'_>) -> Effects<E
         at,
         handler,
         by_hand,
+        kept,
     } = event;
     let Some(f) = handler else {
         return Effects::none();
@@ -264,10 +269,15 @@ pub(in crate::runtime) fn step(watch: &mut Watch, event: Event<'_>) -> Effects<E
         return Effects::none();
     }
     watch.told = Some(at);
+    // The hand's own travel is the offset's change less what was kept: a hand move that a
+    // keep cancelled point for point (rows above measured shorter by just what the wheel
+    // moved) leaves the offset where it was, and is still the hand's.
     let scrolled = by_hand
         && prev.is_some_and(|old| {
+            let moved = at.offset[1] - old.offset[1];
             (old.offset[0] - at.offset[0]).abs() > 0.01
-                || (old.offset[1] - at.offset[1]).abs() > 0.01
+                || moved.abs() > 0.01
+                || (moved - kept).abs() > 0.01
         });
     Effects::one(Effect::Tell { at, scrolled })
 }

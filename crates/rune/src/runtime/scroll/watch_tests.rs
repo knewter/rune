@@ -214,7 +214,7 @@ fn walk(acts: &[Act]) {
     let handlers = handlers();
     for (i, act) in acts.iter().enumerate() {
         let handler = (act.handler != 0).then(|| &handlers[act.handler - 1]);
-        let effects: Vec<Effect> = step(&mut watch, Event::Seen { at: pos(act.y), handler, by_hand: act.by_hand }).into_iter().collect();
+        let effects: Vec<Effect> = step(&mut watch, Event::Seen { at: pos(act.y), handler, by_hand: act.by_hand, kept: 0.0 }).into_iter().collect();
         let expected = dev.seen(act.y, handler, act.by_hand);
         match expected {
             Some((at, scrolled)) => assert_eq!(effects, [Effect::Tell { at, scrolled }], "{acts:?}, event {i}"),
@@ -234,7 +234,7 @@ fn two_handlers_at_the_same_offset_each_hear_the_first_time() {
     let mut watch = Watch::default();
     let at = pos(0.0);
     let told = |watch: &mut Watch, handler: &Rc<dyn Fn(ScrollPos)>| {
-        step(watch, Event::Seen { at, handler: Some(handler), by_hand: false }).into_iter().collect::<Vec<_>>()
+        step(watch, Event::Seen { at, handler: Some(handler), by_hand: false, kept: 0.0 }).into_iter().collect::<Vec<_>>()
     };
     assert_eq!(told(&mut watch, first), [Effect::Tell { at, scrolled: false }]);
     assert_eq!(told(&mut watch, first), [], "the same handler hears it once");
@@ -295,11 +295,11 @@ fn watch_step_ignores_source_changes_when_geometry_is_unchanged() {
     let direct = ScrollPos { source: ScrollSource::Direct, ..pos(20.0) };
     let settled = ScrollPos { source: ScrollSource::None, ..pos(20.0) };
     assert_eq!(
-        step(&mut watch, Event::Seen { at: direct, handler: Some(h), by_hand: true }).into_iter().collect::<Vec<_>>(),
+        step(&mut watch, Event::Seen { at: direct, handler: Some(h), by_hand: true, kept: 0.0 }).into_iter().collect::<Vec<_>>(),
         [Effect::Tell { at: direct, scrolled: false }],
     );
     assert_eq!(
-        step(&mut watch, Event::Seen { at: settled, handler: Some(h), by_hand: false }).into_iter().collect::<Vec<_>>(),
+        step(&mut watch, Event::Seen { at: settled, handler: Some(h), by_hand: false, kept: 0.0 }).into_iter().collect::<Vec<_>>(),
         [],
         "settling source to None without a geometry change must not trigger an extra callback",
     );
@@ -632,4 +632,22 @@ fn the_offset_less_what_was_kept_is_how_far_the_content_moved() {
         assert!((travel - (y0 - y1)).abs() < 0.5, "a wheel of {dy}: told {travel}, row {key} moved {}: {told:?}", y0 - y1);
     }
     assert!(kept_any, "rows were measured where the view held them: {heard:?}");
+}
+
+/// A hand moved the content 80 points up in the frame the rows above it measured 80 points
+/// shorter: the keep took the offset back down by just as much, so it stands where it did.
+/// The move is still the hand's, and the watcher hears it as one (a Dozer chat's bar
+/// ignored such a move on the merged pin while its rows measured shorter, 13 December 2026).
+#[test]
+fn a_hand_move_a_keep_cancelled_is_still_the_hands() {
+    let handlers = handlers();
+    let h = &handlers[0];
+    let mut watch = Watch::default();
+    let first = ScrollPos { max: [0.0, 6244.0], ..pos(4744.0) };
+    let _ = step(&mut watch, Event::Seen { at: first, handler: Some(h), by_hand: false, kept: 0.0 }).into_iter().count();
+    let shorter = ScrollPos { max: [0.0, 6164.0], ..pos(4744.0) };
+    assert_eq!(
+        step(&mut watch, Event::Seen { at: shorter, handler: Some(h), by_hand: true, kept: -80.0 }).into_iter().collect::<Vec<_>>(),
+        [Effect::Tell { at: shorter, scrolled: true }],
+    );
 }
