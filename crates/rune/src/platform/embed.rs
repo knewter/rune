@@ -738,6 +738,11 @@ impl<S: 'static> LayerHost<S> {
         &self.rt
     }
 
+    /// The adapter this layer draws on: its name, backend and driver, for a host's log.
+    pub fn adapter_info(&self) -> wgpu::AdapterInfo {
+        self.core.gpu.adapter.get_info()
+    }
+
     pub fn runtime_mut(&mut self) -> &mut Runtime<S> {
         &mut self.rt
     }

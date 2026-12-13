@@ -107,6 +107,22 @@ pub const ANDROID_SURFACE_BACKENDS: [wgpu::Backends; 2] = [
     wgpu::Backends::GL,
 ];
 
+/// [`ANDROID_SURFACE_BACKENDS`] for a 32-bit Android phone: GLES first, then Vulkan. Its Vulkan
+/// drivers, where it has any, are Vulkan 1.0-era, while every one has GLES and Rune's renderer
+/// needs nothing GLES 3.0 lacks; and touching Vulkan at all aborted the process inside the
+/// Android emulator's ARM translation of `libvulkan` (its 32-bit ARM image, host GPU).
+pub const ANDROID_SURFACE_BACKENDS_32_BIT: [wgpu::Backends; 2] = [
+    wgpu::Backends::GL,
+    wgpu::Backends::VULKAN,
+];
+
+/// The order a phone's GPU is looked for on, one backend at a time: GLES first on a 32-bit phone
+/// ([`ANDROID_SURFACE_BACKENDS_32_BIT`]), Vulkan first on a 64-bit one
+/// ([`ANDROID_SURFACE_BACKENDS`]).
+pub const fn android_surface_backends(thirty_two_bit: bool) -> &'static [wgpu::Backends; 2] {
+    if thirty_two_bit { &ANDROID_SURFACE_BACKENDS_32_BIT } else { &ANDROID_SURFACE_BACKENDS }
+}
+
 /// Returns `true` when `expected` selects exactly one wgpu backend bit and `adapter_backend`
 /// matches it, rejecting both cross-backend pairings and combined backend masks.
 pub fn single_backend_matches(adapter_backend: wgpu::Backend, expected: wgpu::Backends) -> bool {

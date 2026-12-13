@@ -1,5 +1,5 @@
 use super::{
-    ANDROID_SURFACE_BACKENDS, DEFAULT, GpuBackend, active_wgpu_backends_for,
+    ANDROID_SURFACE_BACKENDS, ANDROID_SURFACE_BACKENDS_32_BIT, DEFAULT, android_surface_backends, GpuBackend, active_wgpu_backends_for,
     default_wgpu_backends, default_wgpu_backends_for, defaulted, gate,
     linux_lazy_gl_enabled_for, non_apple_reason_for, reason_for, resolve,
     single_backend_matches, wgpu_backends_override_for,
@@ -206,4 +206,17 @@ fn rune_gpu_backend_gl_and_gles_select_gl_and_linux_default_is_vulkan_only() {
     assert_eq!(non_apple_reason_for(false, Some("gl")), "");
     assert_eq!(non_apple_reason_for(true, Some("wgpu")), "");
     assert_eq!(non_apple_reason_for(true, None), "");
+}
+
+#[test]
+fn a_32_bit_phone_looks_on_gles_before_vulkan() {
+    assert_eq!(&[wgpu::Backends::GL, wgpu::Backends::VULKAN], android_surface_backends(true));
+    for backend in ANDROID_SURFACE_BACKENDS_32_BIT {
+        assert_eq!(backend.bits().count_ones(), 1, "each Android surface probe must enable one backend: {backend:?}");
+    }
+}
+
+#[test]
+fn a_64_bit_phone_looks_on_vulkan_before_gles() {
+    assert_eq!(&ANDROID_SURFACE_BACKENDS, android_surface_backends(false));
 }

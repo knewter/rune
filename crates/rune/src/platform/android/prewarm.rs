@@ -335,7 +335,7 @@ mod android_runtime {
     ) -> Result<AcquiredAndroidSurface<Arc<Gpu>, wgpu::Surface<'static>, C>, String> {
         acquire_android_gpu_and_surface_configured(
             cached,
-            &crate::gpu::backend::ANDROID_SURFACE_BACKENDS,
+            crate::gpu::backend::android_surface_backends(cfg!(target_pointer_width = "32")),
             |gpu| gpu.adapter.get_info().backend,
             |gpu| gpu.is_lost(),
             |gpu| {
@@ -431,7 +431,7 @@ mod android_runtime {
                             return Some(gpu);
                         }
                         let gpu = select_android_prewarm_gpu(
-                            &crate::gpu::backend::ANDROID_SURFACE_BACKENDS,
+                            crate::gpu::backend::android_surface_backends(cfg!(target_pointer_width = "32")),
                             Gpu::wgpu_instance_for,
                             |instance, _| {
                                 let gpu = Gpu::try_for_display(
