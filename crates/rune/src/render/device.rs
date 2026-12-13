@@ -444,6 +444,31 @@ impl Gpu {
         instance
     }
 
+    /// The backends a phone's GPU is looked for on, one instance at a time, in order.
+    ///
+    /// A 32-bit Android phone draws through OpenGL ES first. Its Vulkan drivers, where it has any,
+    /// are Vulkan 1.0-era, while every one has GLES and Rune's renderer needs nothing GLES 3.0 lacks
+    /// (`Gpu::required_device_limits`). Looking on GLES alone also keeps Vulkan from touching the
+    /// window: an instance of every backend makes a Vulkan surface on the `ANativeWindow` too, and a
+    /// GLES swapchain on the same window was then refused, every frame ("already connected to
+    /// another API", `EGL_BAD_ALLOC`, a black screen on the Android emulator's 32-bit ARM image).
+    /// Only when GLES serves no device does it look on every backend. A 64-bit phone looks on every
+    /// backend at once, as it always has, which picks Vulkan.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn android_backend_order(thirty_two_bit: bool) -> &'static [wgpu::Backends] {
+        const GLES_FIRST: [wgpu::Backends; 2] = [wgpu::Backends::GL, wgpu::Backends::all()];
+        const EVERY: [wgpu::Backends; 1] = [wgpu::Backends::all()];
+        if thirty_two_bit { &GLES_FIRST } else { &EVERY }
+    }
+
+    /// wgpu's instance for `backends` alone (`android_gpu_and_surface` looks on one backend
+    /// at a time, so a surface is only ever made for the backend that draws).
+    #[cfg(target_os = "android")]
+    pub(crate) fn wgpu_instance_for_backends(backends: wgpu::Backends) -> wgpu::Instance {
+        let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
+        Self::wgpu_instance_on(backends, false)
+    }
+
     /// wgpu's own backends, whatever `RUNE_GPU_BACKEND` says.
     #[cfg(not(target_os = "windows"))]
     pub(crate) fn wgpu_instance() -> wgpu::Instance {

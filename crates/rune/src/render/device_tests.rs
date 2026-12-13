@@ -1029,3 +1029,13 @@ fn gpu_memory_policy_reaches_offscreen_device_and_invalidates_parked_gpu() {
         );
     }
 }
+
+#[test]
+fn a_32_bit_phone_looks_on_gles_before_vulkan() {
+    assert_eq!(&[wgpu::Backends::GL, wgpu::Backends::all()], Gpu::android_backend_order(true));
+}
+
+#[test]
+fn a_64_bit_phone_looks_on_every_backend_at_once() {
+    assert_eq!(&[wgpu::Backends::all()], Gpu::android_backend_order(false));
+}

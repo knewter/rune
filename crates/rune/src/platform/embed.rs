@@ -77,16 +77,26 @@ pub(crate) unsafe fn android_gpu_and_surface(
         let surface = unsafe { create_android_surface(&gpu.instance, native_window) }?;
         return Ok((Arc::clone(gpu), surface));
     }
-    let instance = Gpu::instance();
-    // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*`.
-    let surface = unsafe { create_android_surface(&instance, native_window) }?;
-    let gpu = Arc::new(Gpu::try_with_features(
-        instance,
-        Some(&surface),
-        wgpu::Features::empty(),
-    )?);
-    *slot = Some(Arc::clone(&gpu));
-    Ok((gpu, surface))
+    let mut refused = Vec::new();
+    for &backends in Gpu::android_backend_order(cfg!(target_pointer_width = "32")) {
+        let instance = if backends == wgpu::Backends::all() {
+            Gpu::instance()
+        } else {
+            Gpu::wgpu_instance_for_backends(backends)
+        };
+        // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*`.
+        let surface = unsafe { create_android_surface(&instance, native_window) }?;
+        match Gpu::try_with_features(instance, Some(&surface), wgpu::Features::empty()) {
+            Ok(gpu) => {
+                let gpu = Arc::new(gpu);
+                *slot = Some(Arc::clone(&gpu));
+                return Ok((gpu, surface));
+            }
+            // The surface drops here, letting go of the window before the next backend.
+            Err(error) => refused.push(error),
+        }
+    }
+    Err(refused.join("; "))
 }
 
 /// Warms the shared Metal device and compiles the default `Bgra8Unorm` uber pipeline on a
@@ -774,6 +784,11 @@ impl<S: 'static> LayerHost<S> {
 
     pub fn runtime(&self) -> &Runtime<S> {
         &self.rt
+    }
+
+    /// The adapter this layer draws on: its name, backend and driver, for a host's log.
+    pub fn adapter_info(&self) -> wgpu::AdapterInfo {
+        self.core.gpu.adapter.get_info()
     }
 
     pub fn runtime_mut(&mut self) -> &mut Runtime<S> {
