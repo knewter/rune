@@ -349,6 +349,24 @@ impl InhCold {
         }
     }
 
+    /// `self` with what `inh_keys`' base leaves out made canonical: the group rect and the fade
+    /// origins become their defaults when they are, and one stand-in value otherwise (the base's
+    /// all-default branch reads only whether each is its default), and the first lanes of
+    /// `snap_steady` / `snap_contain` become 0 (as that branch's check makes them). Two cold
+    /// states whose canonical forms are `eq_sans_clip_spill` give the same base.
+    #[inline]
+    pub(in crate::runtime) fn canonical_for_base(&self) -> Self {
+        let is_default = |v: [f32; 4], d: [f32; 4]| v.iter().zip(d).all(|(a, b)| a.to_bits() == b.to_bits() && !a.is_nan());
+        let canon = |v: [f32; 4], d: [f32; 4]| if is_default(v, d) { d } else { [f32::MAX; 4] };
+        let d = Self::DEFAULT;
+        let mut c = *self;
+        c.group_rect = canon(c.group_rect, d.group_rect);
+        c.fade_origin = canon(c.fade_origin, d.fade_origin);
+        c.paint_fade_origin = canon(c.paint_fade_origin, d.paint_fade_origin);
+        (c.snap_steady[0], c.snap_contain[0]) = (0.0, 0.0);
+        c
+    }
+
     /// Bit-for-bit equality ignoring `clip_spill` (rejects `NaN` and distinguishes `-0.0`/`+0.0`)
     /// so equality implies identical `inh_keys` without rehashing.
     #[inline]
