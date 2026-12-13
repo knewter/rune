@@ -389,7 +389,10 @@ impl Gpu {
             memory_hints: crate::gpu::memory::wgpu_hints(),
             trace: Default::default(),
         }))
-        .map_err(|error| format!("no GPU device: {error}"));
+        .map_err(|error| {
+            let info = adapter.get_info();
+            format!("no GPU device on {} ({:?}, {}): {error}", info.name, info.backend, info.driver_info)
+        });
         // The device an embedding shell asks about (`rune::pipeline_cache::adopted_device`).
         if let Ok((device, _)) = &made {
             crate::render::pipeline_cache::adopt(device);
