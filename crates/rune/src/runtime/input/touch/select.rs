@@ -83,7 +83,7 @@ impl RuntimeCore {
     /// Whether what is under (x, y) asked for a menu of its own: an element's
     /// `El::on_secondary_press`, a link's `on_link_secondary`, or an `El::image_menu`.
     fn hold_opens_menu(&self, x: f32, y: f32) -> bool {
-        let Some(i) = self.secondary_target(x, y).and_then(|path| self.live(path)) else { return false };
+        let Some(i) = self.secondary_target_for(x, y, false).and_then(|path| self.live(path)) else { return false };
         self.tree.nodes[i].handlers.on_secondary_press.is_some()
             || matches!(self.secondary_link_kind_at(i, x, y), Some(capture::SecondaryLink::Explicit(_)))
             || (!self.node_disabled(i) && self.has_image_menu(i))
