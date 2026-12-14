@@ -182,6 +182,8 @@ pub struct Pyramid {
     pub up_binds: Box<[(wgpu::BindGroup, Option<wgpu::BindGroup>)]>,
     /// Up level 0, what the composite samples.
     pub result: wgpu::BindGroup,
+    /// Down level 1, what the composite samples after the four-pass chain (`BackdropBlur::gauss`).
+    pub result_quarter: wgpu::BindGroup,
     /// 1x1 opaque white texture bound with `result_layout` so the composite shader emits
     /// `vec4(cov)` when attenuating translucent destinations before adding the blurred sample.
     pub mask: wgpu::BindGroup,
@@ -248,9 +250,19 @@ pub struct BackdropBlur {
     /// Tiles blurred by encoded batches, for tests: a shared batch blurs one.
     #[cfg(any(test, feature = "test-hooks"))]
     pub encoded_tiles: std::sync::atomic::AtomicU64,
+    /// Blur with the four-pass chain (`Renderer::set_backdrop_gauss`): two down passes to quarter
+    /// resolution and one separable Gaussian there, in place of the dual filter's down and up
+    /// chain. The composite then samples down level 1 (`Pyramid::result_quarter`).
+    pub gauss: bool,
 }
 
 impl BackdropBlur {
+    /// The composite's source: up level 0, or down level 1 after the four-pass chain.
+    #[inline]
+    pub fn result_bind<'p>(&self, pyramid: &'p Pyramid) -> &'p wgpu::BindGroup {
+        if self.gauss { &pyramid.result_quarter } else { &pyramid.result }
+    }
+
     pub fn from_warmed(device: &wgpu::Device, warmed: WarmedBackdropBlur) -> Self {
         let _dummy_texture = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("backdrop blur stand-in"),
@@ -312,6 +324,7 @@ impl BackdropBlur {
             encoded_passes: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
             encoded_tiles: std::sync::atomic::AtomicU64::new(0),
+            gauss: false,
         }
     }
 
@@ -560,10 +573,11 @@ impl BackdropBlur {
             ],
         });
         let result = result_bind("backdrop blur result", &up[0]);
+        let result_quarter = result_bind("backdrop blur quarter result", &down[1]);
         let mask = result_bind("backdrop blur mask", &self.white_view);
         let generation = NEXT_PYRAMID_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(f) = &mut self.filter { f.drop_result(); }
-        self.pyramid = Some(Pyramid { generation, size, _down_texture, _up_texture, down, up, down_binds, up_binds, result, mask, encoded: std::sync::Mutex::new(None) });
+        self.pyramid = Some(Pyramid { generation, size, _down_texture, _up_texture, down, up, down_binds, up_binds, result, result_quarter, mask, encoded: std::sync::Mutex::new(None) });
     }
 
     fn record_matches_pyramid(&self, record: &Record, format: wgpu::TextureFormat, expected_epoch: u64) -> bool {
@@ -666,6 +680,48 @@ impl BackdropBlur {
         }
         let members_all = members;
         let members = &tiles[..];
+        // The four-pass chain: down into levels 0 and 1, then the Gaussian at level 1, across into
+        // up level 1 and down back into down level 1, each scissored to the tile at level 1.
+        if self.gauss && let Some((across, down_pass)) = &self.warmed.gauss {
+            for m in 0..=1usize {
+                let mut pass = open_pass(encoder, &pyramid.down[m], load);
+                pass.set_pipeline(&self.warmed.down);
+                let bind = if m == 0 { first } else { &pyramid.down_binds[m - 1] };
+                let uniform = if m == 0 { MIPS as usize } else { m };
+                for &idx in members {
+                    let record = &self.records[idx as usize];
+                    let (x, y, w, h) = plan::tile_level_scissor(
+                        record.region, record.origin, record.tile_origin, record.tile_size,
+                        pyramid.size, record.batched, m,
+                    );
+                    pass.set_scissor_rect(x, y, w, h);
+                    pass.set_bind_group(0, bind, &[((record.slot * SLOTS + uniform) as u64 * SLOT) as u32]);
+                    pass.draw(0..3, 0..1);
+                }
+            }
+            // Down level 1 into up level 1, then up level 1 back into down level 1: same-size
+            // levels, so slot 0's identity map and its level-1 region serve both.
+            let passes: [(&wgpu::TextureView, &wgpu::RenderPipeline, &wgpu::BindGroup); 2] = [
+                (&pyramid.up[1], across, &pyramid.down_binds[1]),
+                (&pyramid.down[1], down_pass, pyramid.up_binds[0].1.as_ref().expect("up level 1 bind")),
+            ];
+            for (dst, pipeline, bind) in passes {
+                let mut pass = open_pass(encoder, dst, load);
+                pass.set_pipeline(pipeline);
+                for &idx in members {
+                    let record = &self.records[idx as usize];
+                    let (x, y, w, h) = plan::tile_level_scissor(
+                        record.region, record.origin, record.tile_origin, record.tile_size,
+                        pyramid.size, record.batched, 1,
+                    );
+                    pass.set_scissor_rect(x, y, w, h);
+                    pass.set_bind_group(0, bind, &[((record.slot * SLOTS) as u64 * SLOT) as u32]);
+                    pass.draw(0..3, 0..1);
+                }
+            }
+            #[cfg(any(test, feature = "test-hooks"))]
+            self.encoded_passes.fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+        } else {
         for m in 0..=max_n {
             let mut pass = open_pass(encoder, &pyramid.down[m], load);
             pass.set_pipeline(&self.warmed.down);
@@ -702,6 +758,7 @@ impl BackdropBlur {
         }
         #[cfg(any(test, feature = "test-hooks"))]
         self.encoded_passes.fetch_add(plan::batch_pyramid_passes(max_n) as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         let epoch = NEXT_PYRAMID_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(any(test, feature = "test-hooks"))]
         self.encoded_tiles.fetch_add(members.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -748,6 +805,17 @@ fn log_encode_batch_fallback(
 
 /// Writes the `SLOTS` dynamic uniform entries for `record` into `dst` and returns the record's
 /// `place` vector (`[virt_origin.x, virt_origin.y, extent.x, extent.y]`).
+/// The four-pass chain's Gaussian standard deviation in quarter-resolution texels for a blur the
+/// dual filter draws from level `levels` at `share`: the dual filter's own width (its variance
+/// mixed as its up chain crossfades, [`SIGMAS`]) less what the two down passes and the
+/// composite's upsample already spread (about [`SIGMAS`]`[1]`), in device pixels, over 4.
+pub fn gauss_sigma(levels: usize, share: f32) -> f32 {
+    let at = |n: usize| SIGMAS[n.min(SIGMAS.len() - 1)];
+    let (fine, coarse) = (at(levels.saturating_sub(1)), at(levels));
+    let variance = fine * fine * (1.0 - share) + coarse * coarse * share;
+    (variance - SIGMAS[1] * SIGMAS[1]).max(0.0).sqrt() / 4.0
+}
+
 pub(crate) fn write_record_uniforms(dst: &mut [u8], record: &Record, share: f32, pyramid_size: [u32; 2], corner: [f32; 2], held: [f32; 2]) -> [f32; 4] {
     let extent = [pyramid_size[0] as f32 * 2.0, pyramid_size[1] as f32 * 2.0];
     let virt_origin = [
@@ -785,7 +853,7 @@ pub(crate) fn write_record_uniforms(dst: &mut [u8], record: &Record, share: f32,
             (inside, [1.0, 1.0, 0.0, 0.0])
         };
         let level = Level {
-            w: [if m + 1 == record.levels { share } else { 1.0 }, 0.0, 0.0, 0.0],
+            w: [if m + 1 == record.levels { share } else { 1.0 }, gauss_sigma(record.levels, share), 0.0, 0.0],
             region,
             map,
             place,

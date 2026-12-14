@@ -1,4 +1,4 @@
-// Backdrop blur pyramid (dual filter): a 13-tap downsample chain (Jimenez) from the backdrop
+// Backdrop blur pyramid (dual filter, or the four-pass chain below): a 13-tap downsample chain (Jimenez) from the backdrop
 // copy at half resolution, over the region being blurred (`u.map` places level 0 in the copy),
 // then a 9-tap tent upsample chain back to half resolution. The level the up chain starts from
 // sets the blur width; `u.w.x` crossfades it with the next finer level so the width is
@@ -68,4 +68,43 @@ fn fs_up(in: V) -> @location(0) vec4<f32> {
     c /= 16.0;
     let f = textureSampleLevel(fine, smp, clamp(uv, u.region.xy, u.region.zw), 0.0);
     return mix(f, c, u.w.x);
+}
+
+// The four-pass chain (`Renderer::set_backdrop_gauss`): the two down passes above to quarter
+// resolution, then one separable Gaussian there, across (`fs_gauss_h`, into up level 1) and down
+// (`fs_gauss_v`, back into down level 1), which the composite samples. `u.w.y` is the Gaussian's
+// standard deviation in quarter-resolution texels. Taps go in pairs, each pair one bilinear tap at
+// the pair's weighted middle, so a sigma of s takes about 1.5 s taps a side.
+fn gauss(in: V, dir: vec2<f32>) -> vec4<f32> {
+    let t = dir / vec2<f32>(textureDimensions(src, 0));
+    let uv = in.uv * u.map.xy + u.map.zw;
+    let sigma = u.w.y;
+    if sigma < 0.05 {
+        return s(uv);
+    }
+    let reach = min(i32(ceil(3.0 * sigma)), 96);
+    let k2 = -0.5 / (sigma * sigma);
+    var sum = s(uv);
+    var total = 1.0;
+    for (var k = 1; k <= reach; k = k + 2) {
+        let a = f32(k);
+        let b = a + 1.0;
+        let wa = exp(a * a * k2);
+        let wb = exp(b * b * k2);
+        let w = wa + wb;
+        let o = (a * wa + b * wb) / w;
+        sum = sum + (s(uv + t * o) + s(uv - t * o)) * w;
+        total = total + 2.0 * w;
+    }
+    return sum / total;
+}
+
+@fragment
+fn fs_gauss_h(in: V) -> @location(0) vec4<f32> {
+    return gauss(in, vec2<f32>(1.0, 0.0));
+}
+
+@fragment
+fn fs_gauss_v(in: V) -> @location(0) vec4<f32> {
+    return gauss(in, vec2<f32>(0.0, 1.0));
 }

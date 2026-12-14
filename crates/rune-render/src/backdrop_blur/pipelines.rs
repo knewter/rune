@@ -65,6 +65,9 @@ pub struct WarmedBackdropBlur {
     composite_precompiled: bool,
     pub composites: Vec<(wgpu::TextureFormat, crate::pipelines::cache::BackdropCompositePipelines)>,
     pub sampler: wgpu::Sampler,
+    /// The four-pass chain's Gaussian, across then down (`fs_gauss_h`, `fs_gauss_v`), built the
+    /// first time a renderer asks for the chain (`Renderer::set_backdrop_gauss`).
+    pub gauss: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
 }
 
 impl WarmedBackdropBlur {
@@ -189,7 +192,32 @@ impl WarmedBackdropBlur {
             composite_precompiled: comp_base.composite_precompiled,
             composites: Vec::new(),
             sampler: base.sampler,
+            gauss: None,
         }
+    }
+
+    /// Builds the four-pass chain's Gaussian pipelines once (`gauss`).
+    pub fn ensure_gauss(&mut self, device: &wgpu::Device) {
+        if self.gauss.is_some() {
+            return;
+        }
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("backdrop blur gauss"),
+            bind_group_layouts: &[Some(&self.level_layout)],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("backdrop blur gauss"),
+            source: wgpu::ShaderSource::Wgsl(BLUR_WGSL.into()),
+        });
+        let pass = |entry: &str| {
+            crate::pipelines::fullscreen::fullscreen_pipeline(
+                device,
+                crate::pipelines::fullscreen::FullscreenPipeline::new("backdrop blur gauss", &layout, &shader, &shader, self.format)
+                    .fragment_entry(entry),
+            )
+        };
+        self.gauss = Some((pass("fs_gauss_h"), pass("fs_gauss_v")));
     }
 
     pub fn drop_shader_module(&mut self) {

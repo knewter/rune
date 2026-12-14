@@ -277,3 +277,51 @@ fn gpu_glass_read_from_the_target_is_the_glass_a_copy_gave() {
     let worst = a.iter().zip(&b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0);
     assert!(worst <= 1, "the same glass either way (worst channel {worst})");
 }
+
+/// The four-pass chain (`Renderer::set_backdrop_gauss`) draws a wide blur in four passes where
+/// the dual filter takes nine or eleven, and draws nearly the same glass: over bars of red and
+/// blue, a bar's glass (sigma 63 px, the page bar's) and a card's (31.5 px) are within a few
+/// levels of the dual filter's on average and nowhere far from it. Neither copies.
+#[test]
+fn gpu_the_four_pass_chain_draws_the_dual_filters_glass_in_four_passes() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let backdrop = |sigma: f32| {
+        let mut v: Vec<Instance> = (0..8)
+            .map(|k| {
+                let fill = if k % 2 == 0 { [1.0, 0.1, 0.1, 1.0] } else { [0.1, 0.2, 1.0, 1.0] };
+                rect_inst([k as f32 * 40.0, 0.0, 40.0, 240.0], fill)
+            })
+            .collect();
+        v.push(blur_inst([0.0, 40.0, 320.0, 160.0], sigma, true));
+        v
+    };
+    let passes = |s: &Scene<'_>| {
+        s.renderer.backdrop_blur.as_ref().map_or(0, |b| b.encoded_passes.load(std::sync::atomic::Ordering::Relaxed))
+    };
+    for sigma in [63.0_f32, 31.5] {
+        let mut dual = scene(&gpu);
+        let a = dual.draw(&backdrop(sigma));
+        let mut gauss = scene(&gpu);
+        gauss.renderer.set_backdrop_gauss(true);
+        let b = gauss.draw(&backdrop(sigma));
+        let (dual_passes, gauss_passes) = (passes(&dual), passes(&gauss));
+        assert_eq!(gauss_passes, 4, "four passes at sigma {sigma}");
+        assert!(dual_passes > 4, "the dual filter takes more: {dual_passes}");
+        let (mut sum, mut worst, mut n) = (0u64, 0u8, 0u64);
+        for y in 50..190 {
+            for x in 10..310 {
+                let (pa, pb) = (dual.px(&a, x, y), gauss.px(&b, x, y));
+                for c in 0..3 {
+                    let d = pa[c].abs_diff(pb[c]);
+                    sum += u64::from(d);
+                    worst = worst.max(d);
+                }
+                n += 3;
+            }
+        }
+        let mean = sum as f64 / n as f64;
+        eprintln!("sigma {sigma}: dual {dual_passes} passes, gauss 4; mean difference {mean:.2}, worst {worst}");
+        assert!(mean < 6.0 && worst < 40, "the chains draw nearly the same glass at sigma {sigma}: mean {mean:.2}, worst {worst}");
+        assert!(!dual.copied() && !gauss.copied(), "nothing was copied");
+    }
+}

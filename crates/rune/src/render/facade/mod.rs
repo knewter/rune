@@ -253,6 +253,19 @@ impl Renderer {
         self.core.set_effect_generation(generation);
     }
 
+    /// Blur backdrops with the four-pass chain instead of the dual filter
+    /// (`rune_render::Renderer::set_backdrop_gauss`), at the same width.
+    pub fn set_backdrop_gauss(&mut self, gauss: bool) {
+        self.core.set_backdrop_gauss(gauss);
+    }
+
+    /// For a comparison picture: the dual filter's chain no deeper than `levels`.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_backdrop_max_levels(&mut self, levels: Option<usize>) {
+        self.core.set_backdrop_max_levels(levels);
+    }
+
     /// The texture of image page `page` (`ImageAtlas::placed_now`'s page): an effect samples a
     /// picture from it in place of a copy of the frame. `None` before it is uploaded.
     pub fn image_page_texture(&self, page: usize) -> Option<wgpu::Texture> {

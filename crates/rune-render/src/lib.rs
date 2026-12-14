@@ -371,6 +371,8 @@ macro_rules! def_renderer {
             $vis prefer_backdrop_blit: bool,
             $vis backdrop_reads_target: bool,
             $vis effect_generation: Option<u64>,
+            $vis backdrop_gauss: bool,
+            $vis backdrop_max_levels: Option<usize>,
             $vis host_hooks: Option<Arc<dyn host::HostDeviceHooks>>,
             $vis max_texture_dim: u32,
             $vis clear_quad: std::sync::OnceLock<rune_staging::OwnedBuffer>,
@@ -442,6 +444,24 @@ impl Renderer {
     #[inline]
     pub fn set_effect_generation(&mut self, generation: Option<u64>) {
         self.effect_generation = generation;
+    }
+
+    /// Blur backdrops with the four-pass chain (two down passes to quarter resolution and one
+    /// separable Gaussian there) in place of the dual filter's down and up chain, at the same
+    /// width. An experiment to weigh against the dual filter: off by default.
+    #[inline]
+    pub fn set_backdrop_gauss(&mut self, gauss: bool) {
+        self.backdrop_gauss = gauss;
+    }
+
+    /// For a comparison picture: the dual filter's up chain starts no deeper than `levels`, at
+    /// full weight, so a wide blur is drawn narrower with fewer passes. `None` draws every blur
+    /// at its width.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[inline]
+    pub fn set_backdrop_max_levels(&mut self, levels: Option<usize>) {
+        self.backdrop_max_levels = levels;
     }
 
     #[doc(hidden)]
