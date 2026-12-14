@@ -36,9 +36,15 @@ pub(crate) const fn initial_surface_usage(
     if matches!(backend, wgpu::Backend::Metal) {
         return wgpu::TextureUsages::RENDER_ATTACHMENT;
     }
-    wgpu::TextureUsages::RENDER_ATTACHMENT
+    let copies = wgpu::TextureUsages::RENDER_ATTACHMENT
         .union(caps_usages.intersection(wgpu::TextureUsages::COPY_SRC))
-        .union(caps_usages.intersection(wgpu::TextureUsages::COPY_DST))
+        .union(caps_usages.intersection(wgpu::TextureUsages::COPY_DST));
+    // On Vulkan a drawable the driver lets be sampled is read by a backdrop blur in place of a
+    // copy of it (`Renderer::set_backdrop_reads_target`): the blur's first pass samples it.
+    if matches!(backend, wgpu::Backend::Vulkan) {
+        return copies.union(caps_usages.intersection(wgpu::TextureUsages::TEXTURE_BINDING));
+    }
+    copies
 }
 
 /// Whether any instance in `instances` can split the main surface render pass to copy from the

@@ -179,6 +179,58 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         Some(self.finish_split(renderer, split, open, origin, in_layer, then))
     }
 
+    /// Ends the pass and runs `then` with its target's texture, for a blur that reads the target
+    /// itself (`Renderer::backdrop_reads_target`): nothing is copied. Re-opens the pass with
+    /// `LoadOp::Load`. `None`, the pass as it was, when it is not one the renderer opened or its
+    /// target cannot be sampled at `size` (the viewport the blur's uniforms map).
+    pub(crate) fn split_direct(
+        &mut self,
+        renderer: &Renderer,
+        size: [u32; 2],
+        then: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
+    ) -> Option<()> {
+        let ActivePass::Owned(owned) = self else { return None };
+        let tex = owned.view.texture();
+        if !tex.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
+            || tex.sample_count() != 1
+            || tex.dimension() != wgpu::TextureDimension::D2
+            || [tex.width(), tex.height()] != size
+        {
+            return None;
+        }
+        let OpenPass { pass, encoder, view, scissor, timestamps, opaque, unscaled_viewport, blur_batch: _ } = self.take()?;
+        drop(pass);
+        then(&mut *encoder, view.texture());
+        renderer.frame_draw_counters.add_pass();
+        let mut next = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("frame"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: timestamps.as_ref().filter(|t| t.end_of_pass_write_index.is_some()).map(|t| wgpu::RenderPassTimestampWrites {
+                query_set: t.query_set,
+                beginning_of_pass_write_index: None,
+                end_of_pass_write_index: t.end_of_pass_write_index,
+            }),
+            occlusion_query_set: None,
+            multiview_mask: None,
+        }).forget_lifetime();
+        let [vw, vh] = size;
+        if vw > 0 && vh > 0 {
+            next.set_viewport(0.0, 0.0, vw as f32, vh as f32, 0.0, 1.0);
+            match scissor {
+                Some([x, y, w, h]) => next.set_scissor_rect(x, y, w, h),
+                None => next.set_scissor_rect(0, 0, vw, vh),
+            }
+        }
+        *self = ActivePass::Owned(OpenPass { pass: next, encoder, view, scissor, timestamps, opaque, unscaled_viewport, blur_batch: None });
+        Some(())
+    }
+
     fn try_plan_split<'r, 'c>(
         &self,
         renderer: &'r Renderer,

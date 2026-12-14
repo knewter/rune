@@ -216,6 +216,11 @@ pub struct BackdropBlur {
     pub pyramid_retention: pass::BackdropRetention,
     /// The down pass into level 0, reading the pooled backdrop of each format.
     pub first: Vec<(wgpu::TextureFormat, wgpu::BindGroup)>,
+    /// The down pass into level 0 reading a frame target itself (`Renderer::backdrop_reads_target`),
+    /// by target texture: a swapchain's few images, or an offscreen target.
+    pub target_binds: std::sync::Mutex<Vec<(wgpu::Texture, wgpu::TextureFormat, wgpu::BindGroup)>>,
+    /// Makes [`Self::target_binds`] while a frame draws.
+    pub device: wgpu::Device,
     pub records: Vec<Record>,
     pub batches: Vec<Batch>,
     /// Indices into `records`, grouped contiguously by batch in ascending `at` order.
@@ -288,6 +293,8 @@ impl BackdropBlur {
             pyramid: None,
             pyramid_retention: pass::BackdropRetention::Active,
             first: Vec::new(),
+            target_binds: std::sync::Mutex::new(Vec::new()),
+            device: device.clone(),
             records: Vec::new(),
             batches: Vec::new(),
             batch_members: Vec::new(),
@@ -398,6 +405,7 @@ impl BackdropBlur {
     pub fn give_back(&mut self) {
         self.drop_pyramid();
         self.first.clear();
+        self.target_binds.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// Returns `(pyramid_bytes, pyramid_allocs, persistent_bytes, persistent_used_bytes, persistent_allocs)`.
@@ -427,6 +435,31 @@ impl BackdropBlur {
     pub fn drop_shader_module(&mut self) {
         self.warmed.drop_shader_module();
         if let Some(f) = &mut self.filter { f.shader = None; }
+    }
+
+    /// The down pass into level 0 reading `target`, a frame target the blur samples in place of a
+    /// copy, viewed in `format`.
+    pub(crate) fn target_bind(&self, target: &wgpu::Texture, format: wgpu::TextureFormat) -> wgpu::BindGroup {
+        let mut binds = self.target_binds.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, bind)) = binds.iter().find(|(t, f, _)| t == target && *f == format) {
+            return bind.clone();
+        }
+        let view = target.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("backdrop blur frame target"),
+            format: Some(format),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
+            aspect: wgpu::TextureAspect::All,
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            base_array_layer: 0,
+            array_layer_count: Some(1),
+        });
+        let bind = self.level_bind(&self.device, &view, &self.dummy);
+        // A swapchain has a few images; a resize makes new ones, and the old are let go.
+        if binds.len() >= 4 { binds.remove(0); }
+        binds.push((target.clone(), format, bind.clone()));
+        bind
     }
 
     /// Points the first down pass at the pooled backdrop of `format` (new or resized).
@@ -472,6 +505,7 @@ impl BackdropBlur {
         // `ensure_pyramid` recreates it, and rebind every pooled backdrop against the new buffer.
         self.pyramid = None;
         self.first.clear();
+        self.target_binds.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         for bd in backdrops {
             self.bind_backdrop(device, bd.format, &bd.view);
         }
@@ -577,6 +611,7 @@ impl BackdropBlur {
         in_layer: bool,
         members: &[u32],
         keep: bool,
+        source: Option<&wgpu::BindGroup>,
     ) -> bool {
         let Some(pyramid) = &self.pyramid else {
             if crate::gpu_log_enabled() {
@@ -584,7 +619,7 @@ impl BackdropBlur {
             }
             return false;
         };
-        let Some((_, first)) = self.first.iter().find(|(f, _)| *f == format) else {
+        let Some(first) = source.or_else(|| self.first.iter().find(|(f, _)| *f == format).map(|(_, b)| b)) else {
             if crate::gpu_log_enabled() {
                 log_encode_batch_fallback("missing first backdrop bind", format, in_layer, &self.first, members.len());
             }

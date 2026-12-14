@@ -259,6 +259,11 @@ impl Renderer {
     /// stays while it holds them and isn't four times their area. (A frosted pill in a
     /// 2560x1440 window keeps kilobytes where two copies of the window were 43 MB.)
     pub fn backdrop_frame(&self, (vw, vh): (u32, u32)) -> ([u32; 2], [u32; 2]) {
+        // Where blurs read the target itself, a copy (an effect's, a layer's blur) holds all of it,
+        // so every blur's first pass maps the same way (`Renderer::backdrop_reads_target`).
+        if self.backdrop_reads_target {
+            return ([0, 0], [vw.max(1), vh.max(1)]);
+        }
         let mut reads: Option<[u32; 4]> = None;
         for (at, i) in &self.effects {
             let is_blur = i.kind() == Some(Kind::BackdropBlur);
@@ -327,6 +332,8 @@ impl Renderer {
             }
             match self.effect_target(at) {
                 Some((Some(_), _)) => layer_used = true,
+                // A blur in the window's pass reads the target itself, needing no copy.
+                Some((None, _)) if is_blur && self.backdrop_reads_target => {}
                 Some((None, _)) => main_used = true,
                 None => {}
             }

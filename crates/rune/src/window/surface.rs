@@ -430,6 +430,10 @@ pub(crate) fn surface_config_from_caps(
     // `true` (preserving Apple Silicon AFBC compression, #4388). Hosts lazily upgrade `COPY_SRC`
     // only when a frame needs backdrop sampling (`ActivePass::split`) or staged frame capture.
     // Other backends keep eager `COPY_SRC | COPY_DST` as advertised by `caps.usages`.
+    // Once a process: what the drawables allow, which decides whether a backdrop blur samples
+    // the drawable or copies it.
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    TOLD.call_once(|| eprintln!("rune: surface usages {:?} on {backend:?}", caps.usages));
     Some(wgpu::SurfaceConfiguration {
         usage: initial_surface_usage(caps.usages, backend),
         format,
