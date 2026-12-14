@@ -776,6 +776,9 @@ impl EmbedDamage {
         }
         self.pending = true;
         let dirty_images = rt.images.dirty_images();
+        // A drawable the driver lets be sampled is read by the frame's backdrop blurs in place of
+        // a copy of it.
+        renderer.set_backdrop_reads_target(target.usage.contains(wgpu::TextureUsages::TEXTURE_BINDING));
         host_step::prepare_gpu_resources(renderer, gpu, rt, target.size, true);
         let prefix_proof = rt.upload_prefix_proof(false);
         rt.note_upload_prefix_submitted(rt.paint_count(), prefix_proof, rt.instances.len());
