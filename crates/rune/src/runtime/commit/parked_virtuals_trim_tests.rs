@@ -31,7 +31,7 @@ fn instant_update<S>(rt: &mut Runtime<S>, f: impl FnOnce(&mut S)) {
 #[test]
 fn recent_virtuals_trim_unused_keeps_fresh_evicts_aged_and_shrinks_empty_slack() {
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-    assert_eq!(MemoCache::COLD_MAX_AGE_SECS, 360.0);
+    assert_eq!(MemoCache::COLD_MAX_AGE_SECS, 120.0);
     #[cfg(any(target_os = "ios", target_os = "android"))]
     assert_eq!(MemoCache::COLD_MAX_AGE_SECS, 15.0);
 
@@ -164,8 +164,8 @@ fn recent_virtuals_trim_unused_shrinks_deque_slack_partially_and_when_empty() {
     recent.trim_unused(MemoCache::COLD_MAX_AGE_SECS);
     assert_eq!(recent.len(), 2);
     assert_eq!(recent.total_keys(), 20);
-    assert!(recent.contains_key("tab-14"));
-    assert!(recent.contains_key("tab-15"));
+    assert!(recent.contains_key(&format!("tab-{}", RECENT_VIRTUALS_CAP - 2)));
+    assert!(recent.contains_key(&format!("tab-{}", RECENT_VIRTUALS_CAP - 1)));
     assert!(
         recent.capacity() < peak_cap,
         "partial expiry must shrink VecDeque slack: cap={} peak={peak_cap}",

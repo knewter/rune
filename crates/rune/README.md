@@ -89,7 +89,7 @@ libraries at runtime. Windowed binaries on musl distributions (such as Alpine) n
 Headless `--snap` runs need no display server. Visible opaque and transparent windows fall back to
 `CpuPainter` when no Vulkan driver is present unless `CpuFirst::Off` or `WGPU_ADAPTER_NAME` is set.
 Wayland-only apps can disable the default `x11` feature (`default-features = false`) so no X11
-libraries are linked (clipboard then uses `wl-clipboard-rs` over Wayland data-control).
+libraries are linked (clipboard then uses Wayland data-control directly).
 
 ## Core model
 
@@ -179,6 +179,17 @@ layout width unless `.border_layout()` is set.
   key, flipping and clamping inside the window (or `.anchored_in(key)` boundary; `.anchored_fit`
   clamps both axes so long menus scroll). `.sticky_top`, `.sticky_bottom`, and `.sticky_left` pin
   headers during paint and hit testing without re-running layout.
+
+#### Layout differences from CSS
+
+- **Items do not shrink by default (`flex-shrink: 0`):** unlike browser Flexbox (`flex-shrink: 1`),
+  children overflow a narrow row or column unless you opt in with `.shrink()`, `.grow(..)`, or a
+  truncation helper (`.truncate()`, `.truncate_middle()`, `.truncate_head()`, `.truncate_fade()`).
+- **Content-hugging items need an explicit cap:** a `.self_start()` or `.w_fit()` chip inside a
+  column does not clamp to its parent automatically; add `.max_w_full()` (CSS `max-width: 100%`)
+  or `.max_h_full()` (CSS `max-height: 100%`) to keep it within the parent bounds.
+- **Text stays single-line until `.wrap()` is set**, and **borders consume `0 pt`** of layout
+  space unless `.border_layout()` is set.
 
 ### Motion, rendering, and materials
 
@@ -351,8 +362,10 @@ Run `scripts/app-audit <repo>` to scan an app for common startup and frame-budge
 ## Agent tooling
 
 Debug builds always include headless CLI flags; release builds opt in with
-`features = ["tooling"]`. Headless runs use the real renderer and layout engine on a deterministic
-virtual clock with no display server:
+`features = ["tooling"]`. The `--keys` and `--pointer` screencast overlays require
+`features = ["keys-overlay"]` (for example `--features keys-overlay`) in both debug and release
+builds. Headless runs use the real renderer and layout engine on a deterministic virtual clock
+with no display server:
 
 ```sh
 S=target/debug/settings

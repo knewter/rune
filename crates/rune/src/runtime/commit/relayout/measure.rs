@@ -6,7 +6,17 @@ use super::*;
 impl Measurement<'_> {
     /// Lays the last commit's nodes out again at the viewport, in its layout tree. None when a
     /// virtual list's window has to move, which only the view can build.
-    pub(super) fn relayout(mut self, text: &mut TextSystem, prev_above_fit: &[(usize, CompactStyle)], prev_root_height: Option<Dimension>, tx: &Tx) -> Option<Measured> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn relayout(
+        mut self,
+        text: &mut TextSystem,
+        prev_above_fit: &[(usize, CompactStyle)],
+        prev_root_height: Option<Dimension>,
+        committed_text_epoch: u64,
+        has_secure_nodes: bool,
+        prev_scan: Option<RelayoutScanCache>,
+        tx: &Tx,
+    ) -> Option<(Measured, RelayoutScanCache)> {
         self.anchor_virtuals();
         let len = self.nodes.len();
         let mut taffy = std::mem::replace(self.layout, LayoutEngine::with_capacity(0));
@@ -50,14 +60,73 @@ impl Measurement<'_> {
         apply_root_sizing(&mut style, self.viewport, self.content_sizing, self.content_limits);
         taffy.set_style_and_mark_ancestors(root, style, std::iter::empty());
         // Restore authored unclamped styles on fitted anchored overlays and room styles on
-        // `aspect_fit` elements so `solve` re-fits both against the new viewport.
-        restore_fit_styles(&mut taffy, &nodes, prev_above_fit.iter().cloned());
+        // `aspect_fit` elements so `solve` re-fits both against the new viewport. When no cached
+        // scan is available yet, discover `aspect_fit`, `trailing_last_line`, and auto
+        // `line_widgets` presence in a single pass so subsequent relayouts skip all three scans.
+        let scan = if let Some(cached) = prev_scan {
+            let has_aspect_fit = restore_fit_styles(
+                &mut taffy,
+                &nodes,
+                prev_above_fit.iter().cloned(),
+                cached.has_aspect_fit,
+            );
+            debug_assert!(
+                cached.has_aspect_fit
+                    || !nodes
+                        .iter()
+                        .any(|n| n.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.aspect_fit.is_some())),
+                "RelayoutScanCache missed an aspect_fit node"
+            );
+            debug_assert!(
+                cached.has_trailing
+                    || !nodes.iter().any(|n| {
+                        n.text_spec().is_some_and(|t| {
+                            t.cold
+                                .get()
+                                .and_then(|c| c.rare.get())
+                                .is_some_and(|r| r.trailing_last_line.is_some())
+                        })
+                    }),
+                "RelayoutScanCache missed a trailing_last_line node"
+            );
+            debug_assert!(
+                cached.has_auto_line_widgets
+                    || !nodes.iter().any(|n| n.text_spec().is_some_and(inline::has_auto_line_widgets)),
+                "RelayoutScanCache missed an auto line_widget node"
+            );
+            RelayoutScanCache { has_aspect_fit, ..cached }
+        } else {
+            restore_fit_styles_and_scan(&mut taffy, &nodes, prev_above_fit.iter().cloned())
+        };
         // As flattening does: secure leaves don't keep a measurement, and text leaves shaped at
         // an older font/fallback epoch must re-measure in the new fonts.
         text.sync_external_fonts();
         let text_epoch = text.text_epoch();
-        dirty_text_nodes(&mut taffy, &nodes, |n| n.text().is_some_and(|t| t.redacted || n.text_epoch() != text_epoch));
-        let (layout, mut nodes, above_fit_styles) = self.solve(text, taffy, root, nodes, &reused);
+        if has_secure_nodes || text_epoch != committed_text_epoch {
+            dirty_text_nodes(&mut taffy, &nodes, |n| {
+                !n.deferred_offscreen()
+                    && n.text().is_some_and(|t| t.redacted || n.text_epoch() != text_epoch)
+            });
+        } else {
+            debug_assert!(
+                nodes.iter().all(|n| {
+                    n.deferred_offscreen()
+                        || n.text().is_none_or(|t| !t.redacted && n.text_epoch() == text_epoch)
+                }),
+                "Relayout skipped dirty_text_nodes while a redacted or stale-epoch text node existed"
+            );
+        }
+        let (layout, mut nodes, above_fit_styles, carried_non_reused) = self.solve_inner(
+            text,
+            taffy,
+            root,
+            nodes,
+            &reused,
+            scan.has_aspect_fit,
+            Some(scan.has_trailing),
+            Some(scan.has_auto_line_widgets),
+            Some(text_epoch),
+        );
         if self.measure_virtuals(&nodes, false, Some(tx)) || self.windows_move(&nodes) {
             memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
             reused.clear();
@@ -72,7 +141,7 @@ impl Measurement<'_> {
         if self.committing {
             self.stats.layout_commit_kind = Some("relayout");
         }
-        Some(Measured {
+        Some((Measured {
             kind: CommitKind::Relayout,
             layout,
             owns_layout: true,
@@ -89,6 +158,7 @@ impl Measurement<'_> {
             edr_headroom_read: None,
             shader_status_reads: None,
             network_status_read: None,
+            clock_generation_read: None,
             view_wall_wake: None,
             app_drag_read: None,
             layout_reads: self.layout_reads,
@@ -97,22 +167,69 @@ impl Measurement<'_> {
             selection: Vec::new(),
             above_fit_styles,
             root_authored_height: prev_root_height,
+            carried_non_reused,
             retained_rebuilt: 0,
+            retained_region_reads: Vec::new(),
+            eager_scroll_culls: self.eager_scroll_culls.take(),
+            virtual_splice_rollback: None,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
-        })
+        }, scan))
     }
 
     /// Anchors each virtual list's reader to the first row in view, as a commit's window pass
     /// does, so rows above it that rewrap leave it in place.
     pub(in crate::runtime::commit) fn anchor_virtuals(&mut self) {
-        for v in self.virtuals.values_mut() {
-            let scroll = self.path_ids.get(v.scroll_path.as_str()).and_then(|id| self.scrolls.get(id));
-            let sticky = || self.nodes.iter().find(|n| n.path == v.scroll_path).and_then(|n| n.scroll).is_some_and(|s| s.stick_bottom);
-            let held = if v.horizontal { false } else { scroll.map_or_else(sticky, |s| s.pinned()) };
-            let raw = if v.horizontal { scroll.map_or(0.0, |s| s.x.offset) } else { scroll.map_or(0.0, |s| s.offset) };
-            let (offset, pinned) = v.locate(raw, held);
-            v.anchor = if pinned || v.passed() || v.no_anchor { None } else { v.first_visible(offset.min(v.max_offset()), |_| true) };
+        self.anchor_virtuals_matching(|_| true);
+    }
+
+    /// Anchors only virtual lists whose path satisfies `include`, leaving exterior untouched lists
+    /// completely unmutated during isolated `RetainedRegion` splices.
+    pub(in crate::runtime::commit) fn anchor_virtuals_matching(
+        &mut self,
+        mut include: impl FnMut(&str) -> bool,
+    ) {
+        // Anchor outer lists before nested ones so nested lists observe their ancestors' anchors.
+        let mut paths: Vec<String> = self.virtuals.keys().filter(|p| include(p)).cloned().collect();
+        if paths.len() > 1 {
+            paths.sort_unstable_by_key(String::len);
+        }
+        for path in paths {
+            let (scroll_idx, list_idx, held, raw) = {
+                let Some(v) = self.virtuals.get(path.as_str()) else { continue };
+                let scroll_idx = self.path_ids.get(v.scroll_path.as_str())
+                    .and_then(|id| self.node_index.get(id))
+                    .copied()
+                    .filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == v.scroll_path))
+                    .or_else(|| self.nodes.iter().position(|n| n.path == v.scroll_path));
+                let list_idx = self.path_ids.get(path.as_str())
+                    .and_then(|id| self.node_index.get(id))
+                    .copied()
+                    .filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == path && n.virtual_list()))
+                    .or_else(|| self.nodes.iter().position(|n| n.path == path && n.virtual_list()));
+                let scroll = scroll_idx.and_then(|si| self.scrolls.get(&self.nodes[si].id));
+                let sticky = || scroll_idx.and_then(|si| self.nodes[si].scroll).is_some_and(|s| s.stick_bottom);
+                let held = if v.horizontal { false } else { scroll.map_or_else(sticky, |s| s.pinned()) };
+                let raw = if v.horizontal { scroll.map_or(0.0, |s| s.x.offset) } else { scroll.map_or(0.0, |s| s.offset) };
+                (scroll_idx, list_idx, held, raw)
+            };
+            let can_anchor = crate::runtime::commit::measure::virtuals::nested_anchor::list_may_own_anchor(self.virtuals, &path, true, raw);
+            let Some(v) = self.virtuals.get_mut(path.as_str()) else { continue };
+            let (offset, pinned) = match (list_idx, scroll_idx) {
+                (Some(li), Some(si)) => virtual_list::enclosing_growth::locate_in_tree(
+                    self.nodes, li, si, self.motion, v, raw, held,
+                    virtual_list::enclosing_growth::TreeGrowthMode::Applied,
+                ),
+                _ => v.locate(raw, held),
+            };
+            v.anchor = if held || pinned || v.passed() || v.no_anchor || !can_anchor {
+                None
+            } else {
+                v.first_visible(offset.min(v.camera_max_offset()), |_| true)
+            };
+            if held || !can_anchor {
+                v.anchor_offset = None;
+            }
         }
     }
 
@@ -133,30 +250,72 @@ impl Measurement<'_> {
     /// Whether a virtual list's viewport came near the edge of its mounted rows, or its rows grew
     /// a viewport past the overscan; the view then mounts the window again.
     pub(in crate::runtime::commit) fn windows_move(&self, nodes: &[Node]) -> bool {
-        let is_hidden_at = |path: &str, keep: fn(&Node) -> bool| {
+        self.windows_move_excluding(nodes, |_| false)
+    }
+
+    pub(in crate::runtime::commit) fn windows_move_excluding(
+        &self,
+        nodes: &[Node],
+        exclude: impl Fn(&str) -> bool,
+    ) -> bool {
+        let node_idx_at = |path: &str, keep: fn(&Node) -> bool| {
             self.path_ids
                 .get(path)
                 .and_then(|id| self.node_index.get(id))
                 .copied()
                 .filter(|&i| nodes.get(i).is_some_and(|n| n.path == path && keep(n)))
                 .or_else(|| nodes.iter().position(|n| n.path == path && keep(n)))
-                .is_some_and(|i| nodes[i].hidden())
         };
         self.virtuals.iter().any(|(path, v)| {
-            if is_hidden_at(path, Node::virtual_list) || is_hidden_at(&v.scroll_path, |_| true) {
+            if exclude(path) {
+                return false;
+            }
+            let list_idx = node_idx_at(path, Node::virtual_list);
+            let scroll_idx = node_idx_at(&v.scroll_path, |_| true);
+            if list_idx.is_some_and(|i| nodes[i].hidden()) || scroll_idx.is_some_and(|i| nodes[i].hidden()) {
                 return false;
             }
             self.path_ids.get(v.scroll_path.as_str()).and_then(|id| self.scrolls.get(id)).is_some_and(|s| {
-                let (offset, pinned) = if v.horizontal { v.at(s.x.offset, false) } else { v.at(s.offset, s.pinned()) };
+                let (raw, held) = if v.horizontal { (s.x.offset, false) } else { (s.offset, s.pinned()) };
+                let (offset, pinned) = match (list_idx, scroll_idx) {
+                    (Some(li), Some(si)) => virtual_list::enclosing_growth::at_in_tree(
+                        nodes, li, si, self.motion, v, raw, held,
+                        virtual_list::enclosing_growth::TreeGrowthMode::PreApply {
+                            tx: None,
+                            first: self.commits == 0,
+                            reduced_motion: self.reduced_motion,
+                            viewport: self.viewport,
+                        },
+                    ),
+                    _ => v.at(raw, held),
+                };
                 v.needs_window(offset, pinned) || v.spare(offset, pinned) > v.viewport
             })
         }) || self.virtual_items.iter().any(|(path, c)| {
-            !is_hidden_at(path, Node::virtual_items) && c.wants_window(path, self.focused)
+            !exclude(path)
+                && !node_idx_at(path, Node::virtual_items).is_some_and(|i| nodes[i].hidden())
+                && c.wants_window(path, self.focused)
         })
     }
 
     /// Lays `nodes` out from `root_id` at the viewport, places them, and lays out their text.
-    pub(in crate::runtime) fn solve(&mut self, text: &mut TextSystem, mut taffy: LayoutEngine, root_id: SlotId, mut nodes: Vec<Node>, reused: &[memo_reuse::ReusedSpan]) -> (LayoutEngine, Vec<Node>, Vec<(usize, CompactStyle)>) {
+    pub(in crate::runtime) fn solve(&mut self, text: &mut TextSystem, taffy: LayoutEngine, root_id: SlotId, nodes: Vec<Node>, reused: &[memo_reuse::ReusedSpan]) -> (LayoutEngine, Vec<Node>, Vec<(usize, CompactStyle)>, bool) {
+        self.solve_inner(text, taffy, root_id, nodes, reused, true, None, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_inner(
+        &mut self,
+        text: &mut TextSystem,
+        mut taffy: LayoutEngine,
+        root_id: SlotId,
+        mut nodes: Vec<Node>,
+        reused: &[memo_reuse::ReusedSpan],
+        mut has_aspect_fit: bool,
+        mut has_trailing: Option<bool>,
+        has_auto_line_widgets: Option<bool>,
+        verified_text_epoch: Option<u64>,
+    ) -> (LayoutEngine, Vec<Node>, Vec<(usize, CompactStyle)>, bool) {
         reset_taffy_visits(&mut taffy);
         let mut placed_nodes = 0usize;
         let mut text_visited_nodes = 0usize;
@@ -167,21 +326,39 @@ impl Measurement<'_> {
         };
         text.sync_external_fonts();
         let mut text_epoch = text.text_epoch();
-        for span in reused {
-            for n in &nodes[span.new_start..span.new_start + span.len] {
-                if n.text().is_some() && n.text_epoch() != text_epoch {
-                    taffy.mark_dirty_and_ancestors(n.taffy, taffy_ancestors(&nodes, n.parent()));
+        if verified_text_epoch != Some(text_epoch) {
+            if text_epoch != self.text_epoch {
+                dirty_text_nodes(&mut taffy, &nodes, |n| !n.deferred_offscreen() && n.text().is_some());
+            }
+            for span in reused {
+                for n in &nodes[span.new_start..span.new_start + span.len] {
+                    if !n.deferred_offscreen()
+                        && n.cold.text_ref().is_some_and(|t| t.epoch != text_epoch)
+                    {
+                        taffy.mark_dirty_and_ancestors(n.taffy, taffy_ancestors(&nodes, n.parent()));
+                    }
                 }
             }
         }
+        let cull_plan = eager_scroll_cull::prepare_cull_plan(self, &mut taffy, &mut nodes);
+        let mut applied_culls = Vec::new();
         let orig_root_style = self.content_sizing.fits_width().then(|| taffy.style(root_id).clone());
         let mut above_fit_styles = Vec::new();
-        let mut any_kept = false;
+        let mut carried_non_reused = false;
         for attempt in 0..2 {
-            let mut trailing_sizes = inline::measure_trailing_children_mut(&mut taffy, &mut nodes, self.tables, text, scale);
+            carried_non_reused = false;
+            let mut trailing_sizes = if has_trailing == Some(false) {
+                Vec::new()
+            } else {
+                let sizes = inline::measure_trailing_children_mut(&mut taffy, &mut nodes, self.tables, text, scale);
+                if has_trailing.is_none() {
+                    has_trailing = Some(!sizes.is_empty());
+                }
+                sizes
+            };
             {
                 let _layout_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Layout);
-                text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes);
+                text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused);
                 // If synchronous fallback registration (e.g. a prewarmed CJK/script cache hit)
                 // advanced `text_epoch` mid-pass, earlier text leaves and reused memos were
                 // measured in the old fonts; re-dirty text leaves and re-measure in the new fonts.
@@ -190,8 +367,10 @@ impl Measurement<'_> {
                     if now_epoch == text_epoch { break; }
                     text_epoch = now_epoch;
                     dirty_text_nodes(&mut taffy, &nodes, |n| n.text().is_some());
-                    trailing_sizes = inline::measure_trailing_children_mut(&mut taffy, &mut nodes, self.tables, text, scale);
-                    text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes);
+                    if has_trailing != Some(false) {
+                        trailing_sizes = inline::measure_trailing_children_mut(&mut taffy, &mut nodes, self.tables, text, scale);
+                    }
+                    text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused);
                 }
                 let mut solve_room = room;
                 if self.content_sizing.fits_width()
@@ -204,52 +383,68 @@ impl Measurement<'_> {
                     style.set_width(length(max_w));
                     taffy.set_style_and_mark_ancestors(root_id, style, std::iter::empty());
                     solve_room = Size { width: AvailableSpace::Definite(max_w), ..room };
-                    text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes);
+                    text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused);
                 }
                 // `aspect_fit` elements laid out filling their room; fix each at the largest box
                 // at its ratio inside it and lay out again, so siblings and alignment follow.
                 let mut refit = false;
-                for n in &nodes {
-                    if let Some(fit) = &n.aspect_fit {
-                        let style = fitted(fit.0, &fit.1, taffy.box_layout(n.taffy).size());
-                        taffy.set_style_and_mark_ancestors(n.taffy, style, taffy_ancestors(&nodes, n.parent()));
-                        refit = true;
+                if has_aspect_fit {
+                    for n in &nodes {
+                        if let Some(fit) = n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.aspect_fit.as_deref()) {
+                            let style = fitted(fit.0, &fit.1, taffy.box_layout(n.taffy).size());
+                            taffy.set_style_and_mark_ancestors(n.taffy, style, taffy_ancestors(&nodes, n.parent()));
+                            refit = true;
+                        }
                     }
+                    has_aspect_fit = refit;
                 }
                 if refit {
-                    text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes);
+                    text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused);
                 }
                 // Auto-height `El::line_widget` children measure at their enclosing text field's
                 // resolved content width and feed the measured height back into paragraph gaps on
                 // the same frame.
-                for _ in 0..3 {
-                    if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, self.tables, text, scale, &trailing_sizes) {
-                        break;
+                if has_auto_line_widgets != Some(false) {
+                    for _ in 0..3 {
+                        if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, self.tables, text, scale, &trailing_sizes) {
+                            break;
+                        }
+                        text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused);
                     }
-                    text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes);
                 }
             }
             self.stats.layout_nodes = nodes.len();
             #[cfg(debug_assertions)]
             layout_diagnostics::collapsed_scrolls(&taffy, &nodes);
 
-            self.place(&taffy, &mut nodes);
+            applied_culls = eager_scroll_cull::mark_deferred_rows(
+                self, &mut taffy, &mut nodes, text, scale, &cull_plan,
+            );
+            self.place_with_reused(&taffy, &mut nodes, if attempt == 0 { reused } else { &[] });
             placed_nodes = placed_nodes.saturating_add(nodes.len());
             above_fit_styles.clear();
             if self.fit_anchored(&mut taffy, &nodes, &mut above_fit_styles) {
-                text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes);
-                for _ in 0..3 {
-                    if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, self.tables, text, scale, &trailing_sizes) {
-                        break;
+                text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused);
+                if has_auto_line_widgets != Some(false) {
+                    for _ in 0..3 {
+                        if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, self.tables, text, scale, &trailing_sizes) {
+                            break;
+                        }
+                        text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused);
                     }
-                    text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes);
                 }
+                applied_culls = eager_scroll_cull::mark_deferred_rows(
+                    self, &mut taffy, &mut nodes, text, scale, &cull_plan,
+                );
                 self.place(&taffy, &mut nodes);
                 placed_nodes = placed_nodes.saturating_add(nodes.len());
             }
             debug_assert!(reused.windows(2).all(|w| w[0].new_start + w[0].len <= w[1].new_start));
             let mut span_idx = 0usize;
             for i in 0..nodes.len() {
+                if nodes[i].deferred_offscreen() {
+                    continue;
+                }
                 let Some(spec) = nodes[i].text_spec() else { continue };
                 text_visited_nodes = text_visited_nodes.saturating_add(1);
                 let ins = self.tables.node_inset(&nodes[i]);
@@ -263,21 +458,35 @@ impl Measurement<'_> {
                     .and_then(|s| self.nodes.get(s.old_start + (i - s.new_start)));
                 let has_inline = text_layout::needs_inline_placement(spec);
                 let is_live = spec.cold.live.is_some();
-                let kept_valid = attempt == 0 && reused_old.is_some_and(|old| if is_live {
-                    text_layout::can_keep_live_text_layout(&nodes[i], spec, old, self.tables, w, epoch_stale)
-                } else {
-                    text_layout::can_keep_reused_text_layout(&nodes[i], spec, old, self.tables, w, scale, epoch_stale)
+                let reflow = reused_old.and_then(|old| {
+                    self.reflow_widths.filter(|m| !m.is_empty()).and_then(|m| m.get(&old.id).copied())
                 });
+                let kept_valid = attempt == 0 && if let Some(old) = reused_old {
+                    if is_live {
+                        text_layout::can_keep_live_text_layout(&nodes[i], spec, old, self.tables, w, epoch_stale, reflow)
+                    } else {
+                        text_layout::can_keep_reused_text_layout(&nodes[i], spec, old, self.tables, w, scale, epoch_stale, reflow)
+                    }
+                } else {
+                    let carried = text_layout::can_keep_carried_single_line_layout(&nodes[i], spec, w, scale, epoch_stale);
+                    if carried {
+                        carried_non_reused = true;
+                    }
+                    carried
+                };
                 if kept_valid {
-                    any_kept = true;
                     if has_inline { inline::place_inline_children(&mut taffy, text, &mut nodes, self.tables, i, scale); }
                     continue;
                 }
+                let reflow_relaid = reflow.is_some();
                 if is_live {
                     if nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some()) {
                         lay_out_text_inner(text, &mut nodes[i], self.tables, w, scale, true);
                         nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
-                        if has_inline { inline::place_inline_children(&mut taffy, text, &mut nodes, self.tables, i, scale); }
+                        if has_inline {
+                            inline::place_inline_children(&mut taffy, text, &mut nodes, self.tables, i, scale);
+                            if reflow_relaid { inline::bump_inline_descendant_epochs(&mut nodes, i); }
+                        }
                         continue;
                     }
                     if reused_old.is_some() { nodes[i].epoch = crate::runtime::paint_keep::next_epoch(); epoch_bumped = true; }
@@ -285,8 +494,11 @@ impl Measurement<'_> {
                     text_layout::release_non_paragraph_layout(&mut nodes[i]);
                 }
                 lay_out_text(text, &mut nodes[i], self.tables, w, scale);
-                if !epoch_bumped && nodes[i].text_epoch() != prev_text_epoch { nodes[i].epoch = crate::runtime::paint_keep::next_epoch(); }
-                if has_inline { inline::place_inline_children(&mut taffy, text, &mut nodes, self.tables, i, scale); }
+                if !epoch_bumped && (reflow_relaid || nodes[i].text_epoch() != prev_text_epoch) { nodes[i].epoch = crate::runtime::paint_keep::next_epoch(); }
+                if has_inline {
+                    inline::place_inline_children(&mut taffy, text, &mut nodes, self.tables, i, scale);
+                    if reflow_relaid { inline::bump_inline_descendant_epochs(&mut nodes, i); }
+                }
             }
             if text.text_epoch() == text_epoch || attempt == 1 { break; }
             // A fixed-size text leaf (unmeasured by Taffy) registered a synchronous fallback
@@ -295,20 +507,19 @@ impl Measurement<'_> {
             if let Some(orig) = &orig_root_style {
                 taffy.set_style_and_mark_ancestors(root_id, orig.clone(), std::iter::empty());
             }
-            restore_fit_styles(&mut taffy, &nodes, above_fit_styles.drain(..));
-            dirty_text_nodes(&mut taffy, &nodes, |n| n.text().is_some());
+            restore_fit_styles(&mut taffy, &nodes, above_fit_styles.drain(..), has_aspect_fit);
+            dirty_text_nodes(&mut taffy, &nodes, |n| !n.deferred_offscreen() && n.text().is_some());
         }
+        taffy.clear_scroll_cull_targets();
+        self.eager_scroll_culls = Some(applied_culls);
 
-        if any_kept && self.committing {
-            text.touch_kept_layouts();
-        }
         if self.committing {
             self.stats.layout_total_nodes = nodes.len();
             self.stats.layout_solver_visits = self.stats.layout_solver_visits.saturating_add(taffy_visits(&taffy));
             self.stats.layout_placed_nodes = self.stats.layout_placed_nodes.saturating_add(placed_nodes);
             self.stats.layout_text_visited_nodes = self.stats.layout_text_visited_nodes.saturating_add(text_visited_nodes);
         }
-        (taffy, nodes, above_fit_styles)
+        (taffy, nodes, above_fit_styles, carried_non_reused)
     }
 }
 
@@ -322,18 +533,72 @@ fn dirty_text_nodes(taffy: &mut LayoutEngine, nodes: &[Node], pred: impl Fn(&Nod
     }
 }
 
-fn restore_fit_styles(taffy: &mut LayoutEngine, nodes: &[Node], above_fit: impl IntoIterator<Item = (usize, CompactStyle)>) {
+fn restore_fit_styles(
+    taffy: &mut LayoutEngine,
+    nodes: &[Node],
+    above_fit: impl IntoIterator<Item = (usize, CompactStyle)>,
+    scan_aspect_fit: bool,
+) -> bool {
     for (i, orig) in above_fit {
         if let Some(n) = nodes.get(i) {
             taffy.set_style_and_mark_ancestors(n.taffy, orig, taffy_ancestors(nodes, n.parent()));
         }
     }
+    if !scan_aspect_fit {
+        return false;
+    }
+    let mut any_aspect_fit = false;
     for n in nodes {
-        if let Some(fit) = n.cold.get().and_then(|c| c.aspect_fit.as_deref()) {
+        if let Some(fit) = n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.aspect_fit.as_deref()) {
             let parent_row = n.parent().is_some_and(|p| {
                 matches!(taffy.style(nodes[p].taffy).flex_direction(), FlexDirection::Row | FlexDirection::RowReverse)
             });
             taffy.set_style_and_mark_ancestors(n.taffy, fit_room(&fit.1, parent_row), taffy_ancestors(nodes, n.parent()));
+            any_aspect_fit = true;
         }
+    }
+    any_aspect_fit
+}
+
+/// Restores fitted overlay and `aspect_fit` styles while scanning once for `aspect_fit`,
+/// `trailing_last_line`, and auto `line_widgets` presence so subsequent `Relayout` passes on
+/// the same tree skip all three full-tree scans when absent.
+fn restore_fit_styles_and_scan(
+    taffy: &mut LayoutEngine,
+    nodes: &[Node],
+    above_fit: impl IntoIterator<Item = (usize, CompactStyle)>,
+) -> RelayoutScanCache {
+    for (i, orig) in above_fit {
+        if let Some(n) = nodes.get(i) {
+            taffy.set_style_and_mark_ancestors(n.taffy, orig, taffy_ancestors(nodes, n.parent()));
+        }
+    }
+    let mut has_aspect_fit = false;
+    let mut has_trailing = false;
+    let mut has_auto_line_widgets = false;
+    for n in nodes {
+        if let Some(fit) = n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.aspect_fit.as_deref()) {
+            let parent_row = n.parent().is_some_and(|p| {
+                matches!(taffy.style(nodes[p].taffy).flex_direction(), FlexDirection::Row | FlexDirection::RowReverse)
+            });
+            taffy.set_style_and_mark_ancestors(n.taffy, fit_room(&fit.1, parent_row), taffy_ancestors(nodes, n.parent()));
+            has_aspect_fit = true;
+        }
+        if let Some(spec) = n.text_spec()
+            && let Some(rare) = spec.cold.get().and_then(|c| c.rare.get())
+        {
+            if rare.trailing_last_line.is_some() {
+                has_trailing = true;
+            }
+            if !has_auto_line_widgets && rare.line_widgets.iter().any(|w| w.auto) {
+                has_auto_line_widgets = true;
+            }
+        }
+    }
+    RelayoutScanCache {
+        has_aspect_fit,
+        has_trailing,
+        has_auto_line_widgets,
+        ..RelayoutScanCache::default()
     }
 }

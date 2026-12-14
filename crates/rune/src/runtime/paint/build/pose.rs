@@ -319,14 +319,14 @@ pub(super) fn flight_cover(
         return None;
     }
     let (pw, ph) = (rect_pt[2] - rect_pt[0], rect_pt[3] - rect_pt[1]);
-    if n.vis.cold.get().is_some_and(|c| c.flight_crop) {
-        // `El::matched_crop`: at its own size, from the leading edge.
-        let k = sc.max(1e-3);
-        Some((k, [0.0, (ph - n.local.h * k) * 0.5]))
-    } else {
-        let k = (pw / n.local.w).max(ph / n.local.h).max(1e-3);
-        Some((k, [(pw - n.local.w * k) * 0.5, (ph - n.local.h * k) * 0.5]))
-    }
+    use crate::el::motion::FlightFit;
+    let fit = n.vis.flight_fit;
+    let k = match fit {
+        FlightFit::Cover => (pw / n.local.w).max(ph / n.local.h),
+        FlightFit::CropLeading | FlightFit::CropCentered => sc,
+    }.max(1e-3);
+    let x = if fit == FlightFit::CropLeading { 0.0 } else { (pw - n.local.w * k) * 0.5 };
+    Some((k, [x, (ph - n.local.h * k) * 0.5]))
 }
 
 impl RuntimeCore {
@@ -552,7 +552,7 @@ impl crate::runtime::tracks::MotionState {
         node_id: NodeId,
         lnow: f64,
         now: f64,
-        ambient: &mut Option<f32>,
+        ambient: &mut Option<f64>,
     ) {
         if let Some(track) = self.loop_track(node_id).copied() {
             let node_k = scene.store().node_time_scale(node_id) as f64;
@@ -578,7 +578,7 @@ impl crate::runtime::tracks::MotionState {
                 // Single timer wake at the end of the flat `Easing::Piecewise` dwell segment.
             } else if let Some(dt) = track.frame_interval().filter(|_| active) {
                 if wall_clock || running {
-                    *ambient = Some(ambient.map_or(dt as f32, |a| a.min(dt as f32)));
+                    *ambient = Some(ambient.map_or(dt, |a| a.min(dt)));
                     let wake = clock + dt;
                     self.arm_loop_wake(wake, now + dt * time_scale as f64);
                 }

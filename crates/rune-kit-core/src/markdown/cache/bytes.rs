@@ -29,6 +29,22 @@ pub(super) fn inline_heap_bytes(inl: &Inline) -> usize {
 }
 
 #[inline]
+pub(super) fn list_items_slice_heap_bytes(items: &[Vec<Block>]) -> usize {
+    items
+        .iter()
+        .map(|item| item.capacity() * size_of::<Block>() + item.iter().map(block_heap_bytes).sum::<usize>())
+        .sum()
+}
+
+#[inline]
+pub(super) fn list_map_items_slice_heap_bytes(items: &[Vec<BlockMap>]) -> usize {
+    items
+        .iter()
+        .map(|item| item.capacity() * size_of::<BlockMap>() + item.iter().map(block_map_heap_bytes).sum::<usize>())
+        .sum()
+}
+
+#[inline]
 pub(super) fn table_rows_slice_heap_bytes(rows: &[Vec<Inline>]) -> usize {
     rows.iter().map(|row| row.capacity() * size_of::<Inline>() + row.iter().map(inline_heap_bytes).sum::<usize>()).sum()
 }
@@ -45,7 +61,7 @@ fn table_heap_bytes(t: &super::super::Table) -> usize {
 /// Owned heap bytes beneath `root` (excluding `size_of::<Block>()` of `root` itself, which is
 /// counted by the enclosing `Vec<Block>` capacity). Leaf blocks return without allocating; nested
 /// containers walk iteratively (`O(1)` call stack).
-pub(super) fn block_heap_bytes(root: &Block) -> usize {
+pub(in crate::markdown) fn block_heap_bytes(root: &Block) -> usize {
     let mut total = 0usize;
     // Only containers push onto `stack`, so a leaf `root` never allocates.
     let (mut next, mut stack) = (Some(root), Vec::new());
@@ -92,7 +108,7 @@ fn table_map_heap_bytes(map: &BlockMap) -> usize {
 
 /// Owned heap bytes beneath `root` (excluding `size_of::<BlockMap>()` of `root` itself).
 /// Leaf maps return without allocating; nested containers walk iteratively (`O(1)` call stack).
-pub(super) fn block_map_heap_bytes(root: &BlockMap) -> usize {
+pub(in crate::markdown) fn block_map_heap_bytes(root: &BlockMap) -> usize {
     let mut total = 0usize;
     let (mut next, mut stack) = (Some(root), Vec::new());
     while let Some(m) = next.take().or_else(|| stack.pop()) {
@@ -120,7 +136,7 @@ pub(super) fn block_map_heap_bytes(root: &BlockMap) -> usize {
 }
 
 #[inline]
-pub(super) fn source_heap_bytes(src: &Source) -> usize {
+pub(in crate::markdown) fn source_heap_bytes(src: &Source) -> usize {
     src.lang.as_ref().map_or(0, |s| RC_HEADER + s.len())
 }
 

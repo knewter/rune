@@ -32,6 +32,7 @@ use super::touch_machine::{
 };
 use super::{touch_press, touch_select, touch_swipe};
 mod hold;
+mod press_delay;
 mod raw;
 #[cfg(test)]
 use hold::{HOST_HOLD_FALLBACK, compensated_hold_due, hold_duration};
@@ -263,7 +264,7 @@ impl RuntimeCore {
     pub(crate) fn touching(&self) -> bool { self.pointer.touching() }
 
     /// Whether a touch finger is active or a touch down/up event is being processed now.
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[inline]
     pub(crate) fn is_touch_input(&self) -> bool { self.pointer.is_touch_input() }
 
@@ -449,10 +450,14 @@ impl RuntimeCore {
                     }
                 }
                 TouchEffect::PointerMove((x, y)) => self.pointer_move(app, x, y),
-                TouchEffect::PointerUp((x, y)) => self.pointer_up(app, x, y),
+                TouchEffect::PointerUp((x, y)) => {
+                    self.flash_delayed_touch_press(x, y);
+                    self.pointer_up(app, x, y);
+                }
                 TouchEffect::PointerLeave => self.pointer_leave(),
                 TouchEffect::ReleaseWithoutClick => {
                     self.pointer.note_button_up(crate::PointerButton::Primary);
+                    self.drop_press();
                     self.pointer_leave();
                 }
                 TouchEffect::ClaimDrag { node, horizontal, origin } => {
@@ -585,6 +590,7 @@ impl RuntimeCore {
         let pending = matches!(mode, Mode::Pending { .. });
         let holds_scroll = pending || matches!(mode, Mode::Caught { .. });
         if !holds_scroll { self.touch_scroll_end(scroll, 0.0); }
+        self.arm_touch_press_delay(pending, now, time, policy);
         let hold_event = self.prepare_touch_hold(start_hold, pending, (x, y), now, time, policy);
         let _ = self.step_touch_hold(hold_event);
         self.pointer.touch.hold_selected_text = false;

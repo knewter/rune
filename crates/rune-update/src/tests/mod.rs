@@ -1,0 +1,89 @@
+//! Committed pure-Rust deterministic torture and fuzz suites for `rune-update`.
+
+#![forbid(unsafe_code)]
+
+pub(crate) mod rng;
+
+mod handoff_machine_torture;
+mod machine_torture;
+#[cfg(feature = "in-app")]
+mod schedule_torture;
+
+#[cfg(all(
+    feature = "net",
+    feature = "ed25519-sign",
+    feature = "electron-yaml",
+    feature = "in-app",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod core_parity_torture;
+#[cfg(all(
+    feature = "in-app",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod durability_hooks_torture;
+#[cfg(all(
+    feature = "in-app",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod durability_hooks_torture_extra;
+#[cfg(all(
+    feature = "in-app",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod durability_hooks_torture_p1;
+#[cfg(all(
+    feature = "in-app",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod durability_hooks_torture_p2;
+#[cfg(all(
+    feature = "net",
+    feature = "ed25519-sign",
+    feature = "electron-yaml",
+    feature = "in-app",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod engine_stage_torture;
+#[cfg(all(
+    feature = "net",
+    feature = "ed25519-sign",
+    feature = "electron-yaml",
+    feature = "in-app",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod feed_crypto_torture;
+#[cfg(all(
+    feature = "net",
+    feature = "ed25519-sign",
+    feature = "electron-yaml",
+    feature = "in-app",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod loopback_server;
+#[cfg(all(
+    feature = "in-app",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod service_store_torture;
+
+#[cfg(all(
+    feature = "tar-zst",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod tar_zst_torture;
+
+#[cfg(all(
+    feature = "diff",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod delta_torture;
+
+#[cfg(all(
+    feature = "packaging",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod packaging_torture;
+
+#[cfg(all(windows, feature = "in-app"))]
+mod windows_recovery_torture;

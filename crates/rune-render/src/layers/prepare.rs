@@ -69,7 +69,7 @@ impl Renderer {
             self.layers.frame_stamp += 1;
         }
         let max_dim = self.max_texture_dim.min(MAX_CACHE_DIM);
-        if self.layers.plan.is_empty() {
+        if self.layers.plan.is_empty() && self.layers.blur_atlas.cohort.is_empty() {
             // No layers to plan: what closed at the last frame's end is all this frame keeps or
             // drops, exactly as dev trimmed the pool. Nothing here reads a target's size.
             self.layers.scroll_fade_blur.release_targets();
@@ -100,27 +100,65 @@ impl Renderer {
                 &pools,
                 mono_budget,
                 mono_targets,
+                layers.spare_policy,
                 isolate,
                 max_dim,
                 self.max_texture_dim,
             );
             // Release shared blur scratch before committing new targets when no layer needs scratch
             // this frame (including Small-sigma-only frames) so peak residency stays tight.
-            let has_render_blur = atlas_primary.is_some()
-                || self.layers.plan.iter().enumerate().any(|(i, l)| {
-                    l.blur > 0.0
-                        && matches!(self.layers.planner.dispositions.get(i), Some(Disposition::Render { .. }))
-                });
+            let has_own_target_blur = self.layers.plan.iter().enumerate().any(|(i, l)| {
+                l.blur > 0.0
+                    && matches!(self.layers.planner.dispositions.get(i), Some(Disposition::Render { .. }))
+            });
+            let has_render_blur = atlas_primary.is_some() || has_own_target_blur;
             if !has_render_blur {
                 self.layers.release_blur_pool();
             }
             self.commit(device);
             self.update_layer_render_reuse(instances, &staging);
             self.paint_layers(device, &staging, atlas_primary, atlas_work);
-            self.prepare_blur_atlas(device, &staging, instances, blur_atlas_plan);
+            self.prepare_blur_atlas(device, &staging, instances, blur_atlas_plan, has_own_target_blur);
             self.upload_layer_masks(device, &staging);
             self.upload_inline_cutouts(device, &staging);
             self.upload_layer_motion_blurs(device, &staging);
+            // Allocate/update per-layer `Globals` buffers for `ScrollFade::stops` overrides
+            // before `prepare_scroll_fade_blurs` so strip child composites bind them on Frame 0.
+            let byte_source = self.uploads.srgb.is_some_and(|(_, bs, _)| bs);
+            #[cfg(any(test, feature = "test-hooks"))]
+            let plain_enabled = !self.uploads.disable_plain_image_view
+                && crate::pipelines::descriptors::supports_plain_image_view(device);
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            let plain_enabled = crate::pipelines::descriptors::supports_plain_image_view(device);
+            for index in 0..self.layers.plan.len() {
+                let Some(stops) = self.layers.plan[index].fade_stops else { continue };
+                let Some(t) = self.layers.targets[index].as_mut() else { continue };
+                let globals = Globals {
+                    viewport: [self.layers.viewport.0 as f32, self.layers.viewport.1 as f32],
+                    pad: [plain_enabled as u8 as f32, 0.0],
+                    flags: [self.srgb_blend as u8 as f32, byte_source as u8 as f32, stops[0], stops[1]],
+                };
+                let words: [u32; 8] = bytemuck::cast(globals);
+                match &mut t.composite_globals {
+                    Some((buf, cached)) => {
+                        if *cached != words {
+                            staging.write_buffer(buf, 0, bytemuck::bytes_of(&globals));
+                            *cached = words;
+                        }
+                    }
+                    None => {
+                        let buf = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("layer fade globals"),
+                            size: std::mem::size_of::<Globals>() as u64,
+                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        }));
+                        staging.write_buffer(&buf, 0, bytemuck::bytes_of(&globals));
+                        t.composite_globals = Some((buf, words));
+                        t.composite_globals_state = CompositeGlobalsState::Stale;
+                    }
+                }
+            }
             self.prepare_scroll_fade_blurs(device, &staging, instances);
             self.prepare_drop_shadows(device, &staging, instances);
             self.commit_tiled_layers(device, &staging, instances, tiled_plan, spare_cap);
@@ -152,50 +190,12 @@ impl Renderer {
             if layers.top_scopes.capacity() > keep * 4 { layers.top_scopes.shrink_to(keep); }
         }
         // Rebind child composites to their nearest materialized parent (opaque scopes flatten),
-        // and attach per-layer `Globals` buffers for layers overriding `ScrollFade::stops`.
+        // and switch between frame-wide and per-layer `Globals` buffers for `ScrollFade::stops`.
         let slab_gen = self.layers.slabs.generation();
-        let byte_source = self.uploads.srgb.is_some_and(|(_, bs, _)| bs);
-        #[cfg(any(test, feature = "test-hooks"))]
-        let plain_enabled = !self.uploads.disable_plain_image_view
-            && crate::pipelines::descriptors::supports_plain_image_view(device);
-        #[cfg(not(any(test, feature = "test-hooks")))]
-        let plain_enabled = crate::pipelines::descriptors::supports_plain_image_view(device);
         for index in 0..self.layers.plan.len() {
             if self.layers.targets[index].is_none() { continue; }
-            let parent = self.layer_target(self.layers.plan[index].parent);
             let l_stops = self.layers.plan[index].fade_stops;
-            let parent_key = parent.map(|p| {
-                let pt = self.layers.targets[p].as_ref().unwrap();
-                (pt.identity, pt.slab_slot.index())
-            });
-            if let Some(stops) = l_stops {
-                let globals = Globals {
-                    viewport: [self.layers.viewport.0 as f32, self.layers.viewport.1 as f32],
-                    pad: [plain_enabled as u8 as f32, 0.0],
-                    flags: [self.srgb_blend as u8 as f32, byte_source as u8 as f32, stops[0], stops[1]],
-                };
-                let words: [u32; 8] = bytemuck::cast(globals);
-                let t = self.layers.targets[index].as_mut().unwrap();
-                match &mut t.composite_globals {
-                    Some((buf, cached)) => {
-                        if *cached != words {
-                            staging.write_buffer(buf, 0, bytemuck::bytes_of(&globals));
-                            *cached = words;
-                        }
-                    }
-                    None => {
-                        let buf = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
-                            label: Some("layer fade globals"),
-                            size: std::mem::size_of::<Globals>() as u64,
-                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                            mapped_at_creation: false,
-                        }));
-                        staging.write_buffer(&buf, 0, bytemuck::bytes_of(&globals));
-                        t.composite_globals = Some((buf, words));
-                        t.composite_globals_state = CompositeGlobalsState::Stale;
-                    }
-                }
-            }
+            let parent_key = self.layer_parent_key(self.layers.plan[index].parent);
             let want_state = if l_stops.is_some() {
                 CompositeGlobalsState::Custom
             } else {
@@ -208,7 +208,9 @@ impl Renderer {
             {
                 continue;
             }
-            let parent_proj = parent_key.and_then(|(_, slot)| self.layers.slabs.projection_binding(slot));
+            let parent_proj = parent_key
+                .and_then(|(_, slot)| self.layers.slabs.projection_binding(slot))
+                .or_else(|| l_stops.map(|_| (&*self.globals, self.globals.size() - slab::PROJ_BYTES)));
             let globals_buf = if l_stops.is_some() {
                 t.composite_globals.as_ref().map_or(&self.globals, |(b, _)| b)
             } else {
@@ -275,6 +277,11 @@ impl Renderer {
                 Move::DropSlot(slot) => { self.layers.targets[slot] = None; }
                 Move::Swap(a, b) => self.layers.targets.swap(a, b),
                 Move::Set { slot, from } => {
+                    let preserve_cached_sync = matches!(from, Kept::Retained(_))
+                        && matches!(
+                            self.layers.planner.dispositions.get(slot),
+                            Some(Disposition::Cached { .. })
+                        );
                     let mut t = match from {
                         Kept::Retained(at) => self.layers.retained.swap_remove(at),
                         Kept::Spare(at) => {
@@ -283,7 +290,11 @@ impl Renderer {
                             s
                         }
                     };
-                    t.invalidate_render_reuse();
+                    if preserve_cached_sync {
+                        t.clear_uncached_render_reuse();
+                    } else {
+                        t.invalidate_render_reuse();
+                    }
                     // A target parked before the atlas or outline texture changed binds it now,
                     // once; a spare no layer takes again never makes a bind group at all.
                     self.rebind_if_stale(device, &mut t);
@@ -510,9 +521,10 @@ impl Renderer {
         }
         // A layer a cache covers counts: the cache can still miss and draw it this frame.
         let shown = || self.layers.plan.iter().enumerate().filter(|(_, l)| l.planned != Planned::Hidden);
-        let isolation = shown().any(|(index, _)| self.isolates(index));
+        let has_cohort = !self.layers.blur_atlas.cohort.is_empty();
+        let isolation = shown().any(|(index, _)| self.isolates(index)) || has_cohort;
         let plus_lighter = shown().any(|(_, l)| l.blend == Blend::PlusLighter);
-        let blur = shown().any(|(_, l)| l.blur > 0.0);
+        let blur = shown().any(|(_, l)| l.blur > 0.0) || has_cohort;
         if !isolation && !plus_lighter && !blur && !self.breakers.checking() { return (false, false); }
         self.check_features(device, |feature| match feature {
             breaker::Feature::Isolation => isolation,
@@ -541,7 +553,7 @@ impl Renderer {
                     }
                 }
                 let l = &mut self.layers.plan[i];
-                l.shader = None; l.mask = None; l.motion_blur = None; l.motion_blur_reach = [0.0; 2]; l.scroll_fade_blur = None; l.drop_shadow = None; l.drop_shadow_reach = [0.0; 4]; l.blend_mode = BlendMode::Normal;
+                l.shader = None; l.mask = None; l.motion_blur = None; l.motion_blur_reach = [0.0; 2]; l.scroll_fade_blur = None; l.drop_shadow = None; l.drop_shadow_reach = [0.0; 4]; l.blend_mode = BlendMode::Normal; l.isolated = false;
             }
         }
         if isolate { self.ensure_blend_mode_pipelines(device); self.ensure_affine_layer_pipelines(device, add && plus_lighter); self.ensure_mask_layer_pipelines(device, add && plus_lighter); self.ensure_motion_blur_layer_pipelines(device, add && plus_lighter); self.ensure_scroll_fade_blur_pipelines(device, add && plus_lighter); self.ensure_drop_shadow_layer_pipelines(device, add && plus_lighter); }

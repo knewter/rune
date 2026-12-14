@@ -5,8 +5,11 @@
 //! never desync by 1 px), and smoothstep-ease back onto `round(rigid)` over [`RIGID_SETTLE`]
 //! once motion settles.
 
+mod scroll;
+
 use rune_motion::NodeId;
 
+use self::scroll::{DirectPanState, FastSnap};
 use super::{Glides, round};
 
 /// Seconds a settled rigid translation takes to ease onto the integer device pixel grid.
@@ -40,6 +43,12 @@ enum RigidPhase {
         /// directly at `Rest` (matching phase) or enters `Settling` from `tr.corr` (off-phase)
         /// instead of starting a new direct-scroll glide.
         held: bool,
+        /// Target quantized rigid position when target-locked under `hold_corr`, so a final
+        /// landing step arriving at `target` on the frame `moving_hint` flips `false` lands at `Rest`.
+        target: Option<f32>,
+        /// True while carrying over a targeted/held correction across consecutive wheel steps
+        /// after detaching mid-fold, cleared once scrolling stops/settles.
+        carry: bool,
     },
     Settling {
         /// Correction drawn when motion stopped.
@@ -64,6 +73,43 @@ pub(super) struct RigidTrack {
     /// Frame number on which `was_snapped[1]` landed this owner at `Rest` (used so idle
     /// descendant `.growth()` stacks snap cleanly alongside an ancestor scroll jump).
     snapped_y_frame: Option<u32>,
+    /// Per-axis fast-scroll snap hysteresis state (persists from Frame 0 across `Wheel`, `Glide`,
+    /// and `Momentum` even when `PaintKeep` is off or `st.mode.hand().scrolling` is false).
+    fast_snap: [FastSnap; 2],
+    /// Pre-step `(fast_snap, prev_moving)` snapshot for `fast_snap_frame` so same-frame fallback
+    /// retries (`reset_pass` without incrementing `self.frame`) re-evaluate identically instead of
+    /// advancing `MomentumHandoff` twice in one displayed frame.
+    fast_snap_prev: [FastSnap; 2],
+    fast_snap_prev_moving: [bool; 2],
+    fast_snap_frame: Option<u32>,
+    /// Smoothed direct pan velocity state and per-frame retry snapshot.
+    direct: DirectPanState,
+    direct_prev: DirectPanState,
+    last_raw_prev: [f32; 2],
+}
+
+impl RigidTrack {
+    #[inline]
+    fn clear_direct_pan(&mut self) {
+        self.direct = DirectPanState::IDLE;
+        self.direct_prev = DirectPanState::IDLE;
+    }
+
+    #[inline]
+    fn clear_direct_pan_axis(&mut self, a: usize) {
+        self.direct.clear_axis(a);
+        self.direct_prev.clear_axis(a);
+    }
+
+    #[inline]
+    fn new(last_raw: [f32; 2], corr: [f32; 2], phase: [RigidPhase; 2], seen: u32) -> Self {
+        Self {
+            last_raw, corr, phase, seen, snapped: [false; 2], snapped_y_frame: None,
+            fast_snap: [FastSnap::Off; 2], fast_snap_prev: [FastSnap::Off; 2],
+            fast_snap_prev_moving: [false; 2], fast_snap_frame: None,
+            direct: DirectPanState::IDLE, direct_prev: DirectPanState::IDLE, last_raw_prev: last_raw,
+        }
+    }
 }
 
 /// Effective rigid translation (device px) on each axis: `rigid + rigid_corr` while a rigid
@@ -186,17 +232,19 @@ impl Glides {
                     let release_px = if hold_corr[a] {
                         target_raw[a]
                             .filter(|v| v.is_finite())
-                            .map_or(RIGID_RELEASE_PX, |traw| ((traw - raw[a]).abs() * 0.5).min(RIGID_RELEASE_PX))
+                            .map_or(RIGID_RELEASE_PX, |traw| {
+                                (traw - raw[a]).abs().max((to_corr - from_corr).abs()).min(RIGID_RELEASE_PX)
+                            })
                     } else {
                         RIGID_RELEASE_PX
                     };
-                    phase[a] = RigidPhase::Moving { from_corr, to_corr, travel: 0.0, release_px, held: hold_corr[a] };
+                    phase[a] = RigidPhase::Moving { from_corr, to_corr, travel: 0.0, release_px, held: hold_corr[a], target: hold_corr[a].then(|| target_raw[a].filter(|v| v.is_finite())).flatten(), carry: false };
                     corr[a] = from_corr;
                     out_corr[a] = from_corr;
                     gliding[a] = true;
                 }
             }
-            self.rigid_tracks.insert(id, RigidTrack { last_raw: raw, corr, phase, seen: frame, snapped: [false; 2], snapped_y_frame: None });
+            self.rigid_tracks.insert(id, RigidTrack::new(raw, corr, phase, frame));
             return (out_corr, gliding);
         };
         tr.seen = frame;
@@ -208,21 +256,30 @@ impl Glides {
             let delta = (raw[a] - prev_raw).abs();
             tr.last_raw[a] = raw[a];
             let rc = rest_corr[a];
+            if tr.phase[a] == RigidPhase::Rest
+                && delta <= RIGID_EPS
+                && tr.corr[a].abs() < RIGID_EPS
+            {
+                tr.corr[a] = rc;
+                if was_snapped[a] && !moving_hint[a] && a == 1 {
+                    tr.snapped_y_frame = Some(frame);
+                    self.snapped_y_this_frame = true;
+                }
+                continue;
+            }
             if was_snapped[a] {
                 if moving_hint[a] {
                     // Seed `from_corr = round(prev_rigid) - rigid_now` so motion crossing a
                     // half-pixel boundary on frame 1 (e.g. 10.49 -> 10.51 px) continues from
                     // 10.0 px with zero jump and releases smoothly over the first 1 px.
-                    let target_span = if hold_corr[a] {
-                        target_raw[a]
-                            .filter(|v| v.is_finite())
-                            .map_or(RIGID_RELEASE_PX, |traw| ((traw - prev_raw).abs() * 0.5).min(RIGID_RELEASE_PX))
-                    } else {
-                        RIGID_RELEASE_PX
-                    };
                     let (from_corr, to_corr, travel, release_px) = if hold_corr[a] {
                         let fc = if rc.abs() < RIGID_EPS { 0.0 } else { rc };
                         let tc = target_corr[a].unwrap_or(fc);
+                        let target_span = target_raw[a]
+                            .filter(|v| v.is_finite())
+                            .map_or(RIGID_RELEASE_PX, |traw| {
+                                (traw - prev_raw).abs().max((tc - fc).abs()).min(RIGID_RELEASE_PX)
+                            });
                         let trv = if (tc - fc).abs() < RIGID_EPS { 0.0 } else { delta.min(target_span) };
                         (fc, tc, trv, target_span)
                     } else if delta < RIGID_RELEASE_PX {
@@ -242,7 +299,7 @@ impl Glides {
                     };
                     let c = from_corr + (to_corr - from_corr) * u;
                     let c = if c.abs() < RIGID_EPS { 0.0 } else { c };
-                    tr.phase[a] = RigidPhase::Moving { from_corr, to_corr, travel, release_px, held: hold_corr[a] };
+                    tr.phase[a] = RigidPhase::Moving { from_corr, to_corr, travel, release_px, held: hold_corr[a], target: hold_corr[a].then(|| target_raw[a].filter(|v| v.is_finite())).flatten(), carry: false };
                     tr.corr[a] = c;
                     out_corr[a] = c;
                     gliding[a] = true;
@@ -265,32 +322,42 @@ impl Glides {
                 && !direct_hint[a]
                 && matches!(tr.phase[a], RigidPhase::Moving { held: true, .. });
             if moving_hint[a] || (delta > RIGID_EPS && !reflow_only[a] && !held_stopping) {
-                let target_span = if hold_corr[a] {
-                    target_raw[a]
-                        .filter(|v| v.is_finite())
-                        .map_or(RIGID_RELEASE_PX, |traw| ((traw - prev_raw).abs() * 0.5).min(RIGID_RELEASE_PX))
-                } else {
-                    RIGID_RELEASE_PX
+                let target_span_for = |fc: f32, tc: f32| {
+                    if hold_corr[a] {
+                        target_raw[a]
+                            .filter(|v| v.is_finite())
+                            .map_or(RIGID_RELEASE_PX, |traw| {
+                                (traw - prev_raw).abs().max((tc - fc).abs()).min(RIGID_RELEASE_PX)
+                            })
+                    } else {
+                        RIGID_RELEASE_PX
+                    }
                 };
-                let (from_corr, to_corr, travel, release_px) = match tr.phase[a] {
+                let (from_corr, to_corr, travel, release_px, next_carry) = match tr.phase[a] {
                     RigidPhase::Rest | RigidPhase::Settling { .. } => {
                         let fc = tr.corr[a];
                         let tc = if hold_corr[a] { target_corr[a].unwrap_or(fc) } else { 0.0 };
-                        let trv = if (tc - fc).abs() < RIGID_EPS {
-                            0.0
-                        } else {
-                            delta.min(target_span)
-                        };
-                        (fc, tc, trv, target_span)
+                        let span = target_span_for(fc, tc);
+                        let trv = if (tc - fc).abs() < RIGID_EPS { 0.0 } else { delta.min(span) };
+                        (fc, tc, trv, span, false)
                     }
-                    RigidPhase::Moving { from_corr, to_corr, travel, release_px, .. } => {
-                        let next_to = if hold_corr[a] { target_corr[a].unwrap_or(to_corr) } else { 0.0 };
-                        if (next_to - to_corr).abs() >= RIGID_EPS {
-                            (tr.corr[a], next_to, delta.min(target_span), target_span)
-                        } else if (to_corr - from_corr).abs() < RIGID_EPS {
-                            (from_corr, to_corr, 0.0, release_px)
+                    RigidPhase::Moving { from_corr, to_corr, travel, release_px, held, target, carry } => {
+                        let carrying = !hold_corr[a] && ((held && target.is_some()) || carry);
+                        let next_to = if hold_corr[a] {
+                            target_corr[a].unwrap_or(to_corr)
+                        } else if carrying {
+                            tr.corr[a]
                         } else {
-                            (from_corr, to_corr, (travel + delta).min(release_px), release_px)
+                            0.0
+                        };
+                        if (next_to - to_corr).abs() >= RIGID_EPS {
+                            let fc = tr.corr[a];
+                            let span = target_span_for(fc, next_to);
+                            (fc, next_to, delta.min(span), span, carrying)
+                        } else if (to_corr - from_corr).abs() < RIGID_EPS {
+                            (from_corr, to_corr, 0.0, release_px, carrying)
+                        } else {
+                            (from_corr, to_corr, (travel + delta).min(release_px), release_px, carrying)
                         }
                     }
                 };
@@ -305,7 +372,7 @@ impl Glides {
                 };
                 let c = from_corr + (to_corr - from_corr) * u;
                 let c = if c.abs() < RIGID_EPS { 0.0 } else { c };
-                tr.phase[a] = RigidPhase::Moving { from_corr, to_corr, travel, release_px, held: hold_corr[a] };
+                tr.phase[a] = RigidPhase::Moving { from_corr, to_corr, travel, release_px, held: hold_corr[a] || next_carry, target: hold_corr[a].then(|| target_raw[a].filter(|v| v.is_finite())).flatten(), carry: next_carry };
                 tr.corr[a] = c;
                 out_corr[a] = c;
                 gliding[a] = true;
@@ -317,9 +384,10 @@ impl Glides {
                     RigidPhase::Rest => {
                         tr.corr[a] = rc;
                     }
-                    RigidPhase::Moving { .. } => {
+                    RigidPhase::Moving { held, target, .. } => {
                         let from_corr = tr.corr[a];
-                        if (rc - from_corr).abs() < RIGID_EPS {
+                        let landed_at_target = held && target.is_some_and(|traw| (traw - raw[a]).abs() < RIGID_EPS);
+                        if landed_at_target || (rc - from_corr).abs() < RIGID_EPS {
                             tr.phase[a] = RigidPhase::Rest;
                             tr.corr[a] = rc;
                         } else {
@@ -359,6 +427,11 @@ impl Glides {
             return;
         };
         let t = self.t;
+        tr.fast_snap = [FastSnap::Off; 2];
+        tr.fast_snap_prev = [FastSnap::Off; 2];
+        tr.fast_snap_prev_moving = [false; 2];
+        tr.fast_snap_frame = None;
+        tr.clear_direct_pan();
         for a in 0..2 {
             let rc = round(tr.last_raw[a]) - tr.last_raw[a];
             if self.settled || self.reduced_motion || self.cpu_integer_rigid {
@@ -388,6 +461,7 @@ impl Glides {
             tr.phase[axis] = RigidPhase::Rest;
             tr.corr[axis] = round(tr.last_raw[axis]) - tr.last_raw[axis];
             tr.snapped[axis] = true;
+            tr.clear_direct_pan_axis(axis);
         }
     }
 
@@ -422,24 +496,30 @@ impl Glides {
     pub(in crate::runtime) fn rest_rigid(&mut self, id: NodeId, raw: [f32; 2]) {
         let rest_corr = [round(raw[0]) - raw[0], round(raw[1]) - raw[1]];
         let frame = self.frame;
+        let mut snapped_y = false;
         self.rigid_tracks
             .entry(id)
             .and_modify(|tr| {
+                snapped_y = tr.snapped_y_frame == Some(frame)
+                    || tr.snapped[1]
+                    || (raw[1] - tr.last_raw[1]).abs() > RIGID_EPS;
                 tr.last_raw = raw;
                 tr.corr = rest_corr;
                 tr.phase = [RigidPhase::Rest; 2];
                 tr.seen = frame;
                 tr.snapped = [false; 2];
-                tr.snapped_y_frame = None;
+                tr.snapped_y_frame = snapped_y.then_some(frame);
+                tr.fast_snap = [FastSnap::Off; 2];
+                tr.fast_snap_prev = [FastSnap::Off; 2];
+                tr.fast_snap_prev_moving = [false; 2];
+                tr.fast_snap_frame = None;
+                tr.clear_direct_pan();
+                tr.last_raw_prev = raw;
             })
-            .or_insert(RigidTrack {
-                last_raw: raw,
-                corr: rest_corr,
-                phase: [RigidPhase::Rest; 2],
-                seen: frame,
-                snapped: [false; 2],
-                snapped_y_frame: None,
-            });
+            .or_insert_with(|| RigidTrack::new(raw, rest_corr, [RigidPhase::Rest; 2], frame));
+        if snapped_y {
+            self.snapped_y_this_frame = true;
+        }
     }
 
     /// Keeps `id`'s recorded raw rigid position synced across `loop_step` fast-path scroll ticks
@@ -448,6 +528,8 @@ impl Glides {
     pub(in crate::runtime) fn advance_rigid_raw(&mut self, id: NodeId, raw: [f32; 2]) {
         if let Some(tr) = self.rigid_tracks.get_mut(&id) {
             tr.last_raw = raw;
+            tr.last_raw_prev = raw;
+            tr.clear_direct_pan();
             for a in 0..2 {
                 if tr.phase[a] == RigidPhase::Rest {
                     tr.corr[a] = round(raw[a]) - raw[a];
@@ -504,29 +586,15 @@ impl Glides {
         if self.settled || self.reduced_motion || self.cpu_integer_rigid {
             return;
         }
-        self.rigid_tracks.entry(id).or_insert(RigidTrack {
-            last_raw: raw,
-            corr: [0.0; 2],
-            phase: [RigidPhase::Moving { from_corr: 0.0, to_corr: 0.0, travel: RIGID_RELEASE_PX, release_px: RIGID_RELEASE_PX, held: false }; 2],
-            seen: self.frame,
-            snapped: [false; 2],
-            snapped_y_frame: None,
+        self.rigid_tracks.entry(id).or_insert_with(|| {
+            RigidTrack::new(
+                raw,
+                [0.0; 2],
+                [RigidPhase::Moving { from_corr: 0.0, to_corr: 0.0, travel: RIGID_RELEASE_PX, release_px: RIGID_RELEASE_PX, held: false, target: None, carry: false }; 2],
+                self.frame,
+            )
         });
     }
 
-    /// Whether any rigid owner snapped Y to `Rest` on the current paint frame.
-    #[inline]
-    pub(in crate::runtime) fn any_snapped_y_this_frame(&self) -> bool {
-        self.snapped_y_this_frame
-    }
 
-    /// Whether rigid owner `id` snapped Y to `Rest` on the current paint frame.
-    #[inline]
-    pub(in crate::runtime) fn snapped_y_this_frame(&self, id: NodeId) -> bool {
-        self.snapped_y_this_frame
-            && self
-                .rigid_tracks
-                .get(&id)
-                .is_some_and(|tr| tr.snapped_y_frame == Some(self.frame))
-    }
 }

@@ -298,7 +298,7 @@ impl<S: 'static> Runtime<S> {
         self.hooks.on_url_change = on_url_change;
         self.core_mut().host.has_on_network_change = on_network_change.is_some();
         self.hooks.on_network_change = on_network_change;
-        self.hooks.on_clock_change = on_clock_change;
+        self.core_mut().host.has_on_clock_change = on_clock_change.is_some(); self.hooks.on_clock_change = on_clock_change;
         self.hooks.on_file_drag = on_file_drag;
         self.hooks.on_frame_landed = on_frame_landed;
         self.hooks.on_ime = on_ime;
@@ -390,12 +390,11 @@ impl<S: 'static> crate::App<S> {
     ///         s.menu = Some(req);
     ///     });
     /// ```
+    #[inline]
     pub fn in_window_popup_menus(mut self, enabled: bool) -> Self {
         self.runtime.in_window_popup_menus = enabled;
         #[cfg(not(target_arch = "wasm32"))]
-        for overlay in &mut self.overlays {
-            overlay.inherit_in_window_popup_menus(enabled);
-        }
+        inherit_overlays_in_window_popup_menus(&mut self.overlays, enabled);
         self
     }
 
@@ -496,12 +495,11 @@ impl<S: 'static> crate::App<S> {
     ///     .wheel_glide(false)
     ///     .run();
     /// ```
+    #[inline]
     pub fn wheel_glide(mut self, on: bool) -> Self {
         self.runtime.wheel_glide = on;
         #[cfg(not(target_arch = "wasm32"))]
-        for overlay in &mut self.overlays {
-            overlay.inherit_wheel_glide(on);
-        }
+        inherit_overlays_wheel_glide(&mut self.overlays, on);
         self
     }
 
@@ -527,12 +525,11 @@ impl<S: 'static> crate::App<S> {
     ///     .trackpad_momentum(false)
     ///     .run();
     /// ```
+    #[inline]
     pub fn trackpad_momentum(mut self, on: bool) -> Self {
         self.runtime.trackpad_momentum = Some(on);
         #[cfg(not(target_arch = "wasm32"))]
-        for overlay in &mut self.overlays {
-            overlay.inherit_trackpad_momentum(on);
-        }
+        inherit_overlays_trackpad_momentum(&mut self.overlays, on);
         self
     }
 
@@ -550,12 +547,11 @@ impl<S: 'static> crate::App<S> {
     ///     .wheel_curve(WheelCurve::FastStart)
     ///     .run();
     /// ```
+    #[inline]
     pub fn wheel_curve(mut self, curve: crate::WheelCurve) -> Self {
         self.runtime.wheel_curve = curve;
         #[cfg(not(target_arch = "wasm32"))]
-        for overlay in &mut self.overlays {
-            overlay.inherit_wheel_curve(curve);
-        }
+        inherit_overlays_wheel_curve(&mut self.overlays, curve);
         self
     }
 
@@ -577,13 +573,12 @@ impl<S: 'static> crate::App<S> {
     ///     .wheel_glide(false)
     ///     .run();
     /// ```
+    #[inline]
     pub fn wheel_line(mut self, points: f32) -> Self {
         let points = normalize_wheel_line(points);
         self.runtime.wheel_line = points;
         #[cfg(not(target_arch = "wasm32"))]
-        for overlay in &mut self.overlays {
-            overlay.inherit_wheel_line(points);
-        }
+        inherit_overlays_wheel_line(&mut self.overlays, points);
         self
     }
 
@@ -613,6 +608,21 @@ impl<S: 'static> crate::App<S> {
     /// ```
     pub fn vsync(mut self, enabled: bool) -> Self {
         self.vsync = enabled;
+        self.present_mode = None;
+        self
+    }
+
+    /// Requests an explicit swap-chain presentation mode (`wgpu::PresentMode`) on native
+    /// surfaces (unset by default, preserving Rune's tear-free hardware-vblank pacing).
+    ///
+    /// Unsupported modes fall back safely (`Mailbox`/`FifoRelaxed`/`Fifo` to `AutoVsync`,
+    /// `Immediate` to `AutoNoVsync`). Non-vsync requests (`Immediate`, `AutoNoVsync`) are
+    /// ignored on iOS, Android, and the web. Updates [`Self::vsync`] to stay consistent, and
+    /// calling [`Self::vsync`] later clears this override. On desktop, `RUNE_PRESENT_MODE` and
+    /// `RUNE_VSYNC` override builder settings (`RUNE_PRESENT_MODE` > `RUNE_VSYNC` > builder).
+    #[inline]
+    pub fn present_mode(mut self, mode: wgpu::PresentMode) -> Self {
+        set_present_mode_fields(&mut self.present_mode, &mut self.vsync, mode);
         self
     }
 
@@ -659,6 +669,71 @@ impl<S: 'static> crate::App<S> {
         self.runtime.capture_panic_location = enabled;
         self
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn inherit_overlays_in_window_popup_menus(
+    overlays: &mut [Box<dyn crate::overlay::PendingOverlay>],
+    enabled: bool,
+) {
+    for overlay in overlays {
+        overlay.inherit_in_window_popup_menus(enabled);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn inherit_overlays_wheel_glide(overlays: &mut [Box<dyn crate::overlay::PendingOverlay>], on: bool) {
+    for overlay in overlays {
+        overlay.inherit_wheel_glide(on);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn inherit_overlays_trackpad_momentum(
+    overlays: &mut [Box<dyn crate::overlay::PendingOverlay>],
+    on: bool,
+) {
+    for overlay in overlays {
+        overlay.inherit_trackpad_momentum(on);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn inherit_overlays_wheel_curve(
+    overlays: &mut [Box<dyn crate::overlay::PendingOverlay>],
+    curve: crate::WheelCurve,
+) {
+    for overlay in overlays {
+        overlay.inherit_wheel_curve(curve);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn inherit_overlays_wheel_line(
+    overlays: &mut [Box<dyn crate::overlay::PendingOverlay>],
+    points: Option<f32>,
+) {
+    for overlay in overlays {
+        overlay.inherit_wheel_line(points);
+    }
+}
+
+#[inline(never)]
+fn set_present_mode_fields(
+    present_mode: &mut Option<wgpu::PresentMode>,
+    vsync: &mut bool,
+    mode: wgpu::PresentMode,
+) {
+    *present_mode = Some(mode);
+    *vsync = !matches!(
+        mode,
+        wgpu::PresentMode::AutoNoVsync | wgpu::PresentMode::Immediate
+    );
 }
 
 #[cfg(test)]
@@ -725,6 +800,7 @@ mod tests {
         assert!(rt.hooks.on_network_change.is_some());
         assert!(rt.core().host.has_on_network_change);
         assert!(rt.hooks.on_clock_change.is_some());
+        assert!(rt.core().host.has_on_clock_change);
         assert!(rt.hooks.on_file_drag.is_some());
         assert!(rt.hooks.on_frame_landed.is_some());
         assert!(rt.core().host.has_on_frame_landed);

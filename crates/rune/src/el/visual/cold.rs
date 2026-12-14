@@ -5,6 +5,7 @@ use rune_motion::{Anim, Transition};
 
 use crate::cold::{Cold, Empty};
 use crate::color::Color;
+use crate::el::motion::FlightFit;
 use crate::el::{LinearMask, Outline, RadialGradient, Shadow};
 use crate::shape::Shape;
 use crate::text::IconSource;
@@ -201,10 +202,12 @@ pub struct VisualRare {
     /// `El::motion(Spring::NONE)` written on this element itself, not inherited or from a
     /// token: what that spring governs here lands at once by design.
     pub(crate) instant_motion: bool,
-    /// `El::matched_crop`: a matched flight keeps the content at its own size, cropped.
-    pub(crate) flight_crop: bool,
+    /// Child scale and alignment inside a matched flight.
+    pub(crate) flight_fit: FlightFit,
     /// `El::matched_in_place`: a matched flight stays in its destination's paint order and layers.
     pub(crate) flight_in_place: bool,
+    /// Initial destination fill for launches from this keyed source.
+    pub(crate) launch_fill: Option<Color>,
     /// `El::hold_landing_width`: an animated width change lands its contents and slides them.
     pub(crate) hold_landing: bool,
     pub(crate) row_face: Option<&'static str>,
@@ -243,6 +246,9 @@ pub struct VisualRare {
     pub(crate) paint_contain: Option<PaintContain>,
     /// `El::motion_snaps`: while it moves, it and its subtree snap every frame.
     pub(crate) motion_snaps: bool,
+    /// Spring both axes inside a growth row and wrap text at the presented width.
+    pub(crate) reflow_motion: bool,
+    pub(crate) reflow_turn: Option<Box<[[crate::Spring; 2]; 2]>>,
     /// `El::hairline`: scales its thin axis by half around its midpoint at paint time, matching
     /// CSS `height: 1px; transform: scaleY(0.5)` across DPI scales.
     pub(crate) hairline: bool,
@@ -355,6 +361,7 @@ impl VisualRare {
             .saturating_add(grid_bytes)
             .saturating_add(opt_box_bytes(&self.dot_cycle))
             .saturating_add(opt_box_bytes(&self.offset_motion))
+            .saturating_add(opt_box_bytes(&self.reflow_turn))
             .saturating_add(opt_box_bytes(&self.scale_motion))
             .saturating_add(opt_box_bytes(&self.rotate_motion))
             .saturating_add(opt_box_bytes(&self.rotate_y_motion))
@@ -455,8 +462,9 @@ impl Empty for VisualRare {
         exit_delay: 0.0,
         motion_intent: crate::el::motion::MotionIntent::NONE,
         instant_motion: false,
-        flight_crop: false,
+        flight_fit: FlightFit::Cover,
         flight_in_place: false,
+        launch_fill: None,
         hold_landing: false,
         row_face: None,
         press_color: None,
@@ -475,6 +483,8 @@ impl Empty for VisualRare {
         blend_mode: crate::blend_mode::BlendMode::Normal,
         paint_contain: None,
         motion_snaps: false,
+        reflow_motion: false,
+        reflow_turn: None,
         hairline: false,
         no_offset_snap: false,
         growth_card: None,

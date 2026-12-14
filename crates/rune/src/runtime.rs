@@ -69,13 +69,14 @@ mod commit;
 mod core_prefix;
 use core_prefix::runtime_core_fields;
 mod cx;
-pub(crate) use cx::{PrimaryPointer, shader_status::{ShaderStatusCell, note_shader_read}, viewport::ViewportMetrics};
+pub(crate) use cx::{PrimaryPointer, WindowSizeRead, shader_status::{ShaderStatusCell, note_shader_read}, viewport::ViewportMetrics};
 mod drag_out_host;
 mod edge_pump;
 pub(crate) mod elements;
 pub(crate) mod event_log;
 mod font_families;
 mod frame;
+pub(crate) mod hooks;
 #[cfg(feature = "hot")]
 mod hot_state;
 mod init;
@@ -83,9 +84,11 @@ mod input;
 pub use input::arena as gesture_arena;
 #[cfg(any(target_os = "ios", test))]
 pub(crate) use input::app_ime::{KeyboardEdit, KeyboardTarget};
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(target_os = "ios", target_os = "windows", test))]
 pub(crate) use input::field_menu::EditAction;
 pub use input::LargeContentItem;
+#[cfg(target_os = "windows")]
+pub(crate) use input::paste::MAX_PENDING_PASTES;
 pub use input::paste::PasteRequest;
 pub use input::system_context_menu::SystemContextMenuTarget;
 #[cfg(any(target_os = "ios", test))]
@@ -106,6 +109,7 @@ pub(crate) use paint::build::drag_preview::PreparedDragPreview;
 pub(crate) use paint::HostDotCycleDraw;
 pub use paint::ScaledPaint;
 pub use paint::{CaretKind, FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame, UnsupportedPaint};
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 mod paint_probe;
 pub(crate) mod panic_recovery;
 mod pick;
@@ -146,7 +150,6 @@ use commit::{Measured, Measurement, flatten};
 use commit::flatten::*;
 use commit::text_layout::*;
 
-#[cfg(test)]
 pub(crate) use input::action;
 pub(crate) use input::field_menu;
 pub use input::help_look::HelpLook;
@@ -165,7 +168,7 @@ pub(crate) use input::titlebar::WindowMenu;
 #[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) use input::titlebar::WindowMenuTrigger;
 #[cfg(target_os = "windows")]
-pub(crate) use input::titlebar::{DragHit, drag_hit_at};
+pub(crate) use input::titlebar::{DragHit, DragHitKind, drag_hit_at};
 pub use input::touch::TouchPhase;
 #[cfg_attr(not(target_arch = "wasm32"), allow(unused_imports))]
 pub(crate) use input::touch::{TouchHoldCommand, TouchHoldPolicy};
@@ -199,7 +202,6 @@ use paint::{
 };
 use paint::cache_layer::{ActiveCache, AnotherFrame, NodeCache, RasterPass, RasterPhase, ScaleSettle};
 use paint::helpers::*;
-use paint::shape::push_shape;
 use paint::soft_edges::{in_fade, inherit_fade};
 
 pub(crate) use scroll::offset::{ScrollKeyAnchor, ScrollRequest};
@@ -217,7 +219,8 @@ pub(crate) use scroll::trackpad::NATIVE_DEFAULT as NATIVE_TRACKPAD_MOMENTUM;
 pub(crate) use scroll::x::wheel_delta;
 pub(crate) use scroll::x::{SHIFT_TURNS_WHEEL, wheel_delta_routed};
 use scroll::{
-    bottom as scroll_bottom, edge as scroll_edge, mode as scroll_mode, nudge as scroll_nudge,
+    bottom as scroll_bottom, edge as scroll_edge, fling as scroll_fling, mode as scroll_mode,
+    nudge as scroll_nudge,
     offset as scroll_offset, requests, sticky, touch as scroll_touch,
     trackpad as scroll_trackpad, watch as scroll_watch,
     wheel as scroll_wheel, x as scroll_x,
@@ -274,23 +277,23 @@ pub(crate) use cx::provided::{ScopeNode, capture_provided, with_provided};
 pub(crate) use cx::caret_of;
 use cx::COMMITS;
 pub use frame::scene_setup::{SceneClock, scene_clock, scene_focus, scene_hover, scene_window};
-pub use input::focus::access_keys::keyboard_cues_visible;
+pub use input::focus::access_keys::{focus_target_key_matches, keyboard_cues_visible};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use frame::scene_setup::downcast_scene_windows;
 pub(crate) use frame::scene_setup::{SceneSetup, with_scene_clock, with_scene_setup, with_scene_setup_windows};
-pub use elements::{ClickError, ElementInfo, FlexAlign, FlexInfo, FlexJustify, FrameDamage, MatchedHandover, Occluder, Pose, PresentedDamage, ResolvedTextStyle, RoleQueryError};
+pub use elements::{ClickError, ElementInfo, FlexAlign, FlexInfo, FlexJustify, FrameDamage, MatchedHandover, Occluder, OverflowKind, OverflowWarning, Pose, PresentedDamage, ResolvedTextStyle, RoleQueryError};
 pub use panic_recovery::{PanicPhase, PanicReport};
 pub use pick::{Pick, Picked};
 #[cfg(debug_assertions)]
 pub(crate) use layout_read::{anchor_read_key, split_scoped_key, window_read_key};
 pub(crate) use rect::intersect;
 use turn::{Turn, compose_turn, compose_turn_scaled, gpu_presence_scale, has_presented_3d, is_3d_culled_or_singular, open_turned_layer, presented_rotate_x, presented_rotate_y, resolve_own_turn, resolve_presence_scale_turn, screen_clip_of};
-pub(crate) use types::{AnimSource, Node};
+pub(crate) use types::{AnimSource, Node, NodeKey};
 #[cfg(test)]
 pub(crate) use commit::memo_reuse::same_visual;
 pub use types::{FrameStats, TitlebarAction};
 use paint::inh::{Inh, InhCold, ScaleMotion};
-use types::{AxisScroll, GlideTo, NodeCold, RowLayout, ScrollState, Stack, WidthHold, XMotion};
+use types::{AxisScroll, GlideTo, NodeCold, RowLayout, RowMargin, ScrollState, Stack, WidthHold, XMotion};
 pub(crate) use window_requests::HostState;
 
 #[cfg(test)]
@@ -463,6 +466,8 @@ runtime_core_fields! {
     pub copy_request: Option<crate::ClipboardWrite>,
     /// A handler or `update` asked to close the window or quit (the shell takes it).
     pub shell_request: Option<Shell>,
+    /// Consent-gated quit, relaunch, or cancellation asked via `Tx::request_quit*` / `Tx::cancel_quit`.
+    pub(crate) quit_consent: Option<crate::quit::QuitConsentTx>,
     /// Windowed runs read the clock from the wall instead of summing frame steps (`pub(crate)`
     /// engine internal; inspect elapsed time via [`Runtime::clock`]).
     pub(crate) wall_start: Option<crate::time::Instant>,
@@ -521,7 +526,7 @@ impl<S: 'static> Runtime<S> {
     /// [`Self::boxed_from_parts`]), which callers then move as a pointer
     /// (`tooling::runtime_for_configured`).
     pub(crate) fn boxed(state: Box<S>, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env, text: TextSystem) -> Box<Self> {
-        Self::boxed_from_parts(RuntimeCore::new(viewport, env, text), state, None, None, RuntimeHooks::new(view))
+        Self::boxed_from_parts(viewport, env, text, state, None, None, RuntimeHooks::new(view))
     }
 
     #[inline(always)]
@@ -602,6 +607,7 @@ impl<S: 'static> Runtime<S> {
     }
 
     /// Attaches a live playground to this runtime and keeps `has_playground` in sync.
+    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     pub(crate) fn attach_playground(&mut self, live: crate::playground::Live<S>) {
         self.hooks.playground = Some(Box::new(live));
         self.tree.attach_playground();

@@ -87,6 +87,12 @@ impl RuntimeCore {
             * sequence.and_then(|l| l.pose(lnow, self.reduced_motion)).map_or(1.0, |pose| pose.scale);
         let (screen_units, screen_fit, own_sc, sc, scale_motion) =
             mode.resolve_node_scale(n, pcold.screen_units, is_flight, &pinh, own_sc_rest * static_k);
+        // A matched flight replaces the inherited target scale with its live screen pose.
+        // Map both the frame and its natural-size content into the capture's coordinates.
+        let crop_ratio = if flight_dest.is_some() && n.vis.flight_fit == crate::el::motion::FlightFit::CropCentered {
+            mode.ratio().unwrap_or(1.0)
+        } else { 1.0 };
+        let sc = sc * crop_ratio;
         if press_off != [0.0; 2] {
             pinh.dx += press_off[0];
             pinh.dy += press_off[1];
@@ -139,7 +145,7 @@ impl RuntimeCore {
         }
         raw_edges = pose::apply_size_frac(raw_edges, n.vis.origin, size_frac);
         let mut rect_pt = if let Some(dest) = flight_dest {
-            pose::flight_frame(&self.scene, n, &p, own_sc, row_h, dest, None)
+            pose::flight_frame(&self.scene, n, &p, own_sc, row_h, dest, None).map(|edge| edge * crop_ratio)
         } else if (sc - 1.0).abs() > 1e-5 || anchor != anchor_to {
             [
                 anchor_to[0] + (raw_edges[0] - anchor[0]) * sc,
@@ -286,7 +292,7 @@ impl RuntimeCore {
             i, s, now: pass.now, p: &p, pinh: &pinh, pinh_clips, pcold: &pcold, r, r_exact, radii, w, h, sc,
             scale_target: None,
             m, base_own: 1.0, base_opacity, effective_opacity, paint_own, loop_value: None, loop_vis: false, hairline_alpha, mark, visible, dissolve,
-            additive_parent, is_flight, allow_cache: false, own_turn, turned_layer_idx,
+            additive_parent, is_flight, allow_cache: false, own_turn, gpu_presence_k: None, turned_layer_idx,
             node_turn: node_turn.as_ref(),
             next, scale_motion, vp, paint_state_hash: 0, glyph_count: pass.glyph_count,
             clip: &mut clip,
@@ -318,7 +324,7 @@ impl RuntimeCore {
                 o: o * hairline_alpha,
                 base_own: 1.0, hairline_alpha, effective_opacity, base_opacity,
                 draw: p.draw,
-                m, clip, hit_clip, fade, fade_origin, vp, pressed, press_to, loop_value, blur_hole,
+                m, clip, hit_clip, fade, fade_origin, rounded, vp, pressed, press_to, loop_value, blur_hole,
                 effect_emitted, cover, scale_motion, scale_lands_at_one: false,
                 snap_rest: None,
                 next, default_ring: pass.default_ring, primitive_start, mark, isolate, in_cache, skip_paint, in_open_layer: true,
@@ -340,47 +346,36 @@ impl RuntimeCore {
             (None, None)
         };
 
-        let eff_brightness = self.node_eff_brightness(i, pcold.brightness);
+        let (eff_brightness, smart_invert_exempt, eff_color_matrix) = self.node_eff_color_filters(i, &pcold);
         if (eff_brightness - 1.0).abs() > 1e-6 {
             blend::apply_instances_brightness(&mut self.instances[first_instance..], eff_brightness, self.paint.srgb_blend);
         }
-        let smart_invert_exempt = if self.host.system_invert_colors {
-            self.tree.nodes[i].vis.cold.get().and_then(|c| c.ignores_invert_colors).unwrap_or(pcold.smart_invert_exempt)
-        } else {
-            false
-        };
-        let eff_color_matrix = {
-            let resolved = self.tree.nodes[i].vis.resolve_color_matrix(pcold.color_matrix);
-            if smart_invert_exempt != pcold.smart_invert_exempt {
-                let inv = crate::color_matrix::ColorMatrix::invert(1.0);
-                match resolved {
-                    Some(m) => {
-                        let combined = m.then(inv);
-                        (!combined.is_identity()).then_some(combined)
-                    }
-                    None => Some(inv),
-                }
-            } else {
-                resolved
-            }
-        };
         if let Some(matrix) = eff_color_matrix {
             blend::apply_instances_color_matrix(&mut self.instances[first_instance..], matrix, self.paint.srgb_blend);
         }
-        let packed_fade = crate::render::pack_fade(fade, fade_origin, clip);
-        for instance in &mut self.instances[first_instance..] {
-            instance.fade = if instance.clip == clip {
-                packed_fade
-            } else {
-                crate::render::pack_fade(fade, fade_origin, instance.clip)
-            };
+        if first_instance < self.instances.len() && fade.map(f32::to_bits) != [0u32; 4] {
+            let packed_fade = crate::render::pack_fade(fade, fade_origin, clip);
+            for instance in &mut self.instances[first_instance..] {
+                instance.fade = if instance.clip == clip {
+                    packed_fade
+                } else {
+                    crate::render::pack_fade(fade, fade_origin, instance.clip)
+                };
+            }
         }
-        let text_clip = if self.tree.nodes[i].collapsing() && !self.tree.nodes[i].clips_both_axes() {
-            intersect(clip, r)
-        } else {
-            clip
-        };
-        self.clip_text_instances(i, text_start, (r, r_exact), sc, text_clip, fade, fade_origin);
+        if let Some(ts) = text_start
+            && self.tree.nodes[i].input.is_none()
+            && self.tree.nodes[i]
+                .text()
+                .is_some_and(|spec| spec.truncate_fade || spec.cold.live.is_some())
+        {
+            let text_clip = if self.tree.nodes[i].collapsing() && !self.tree.nodes[i].clips_both_axes() {
+                intersect(clip, r)
+            } else {
+                clip
+            };
+            self.clip_text_instances(i, Some(ts), (r, r_exact), sc, text_clip, fade, fade_origin);
+        }
         paint_content::clip::apply_node_rounded_clip(
             &mut self.instances[primitive_start..],
             &mut self.surfaces[surface_start..],
@@ -438,6 +433,7 @@ impl RuntimeCore {
             }
             inherit_fade(&mut fade, &mut fade_origin, clip, r, fea);
         }
+        paint_content::clip::trim_round_mask(&mut clip, &mut rounded, false);
 
         let n = &self.tree.nodes[i];
         let mut dy = pinh.dy;

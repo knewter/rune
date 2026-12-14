@@ -14,7 +14,7 @@ pub use chrome::{
     PoseChromeQuad, PoseSubmit, VerticalNativeChromeSpec,
 };
 pub use step::step_pose_fast_path;
-pub use telemetry::{PoseRejectReason, PoseTelemetry};
+pub use telemetry::{PoseDirtySubreason, PoseNoArmedReason, PoseRejectReason, PoseTelemetry};
 
 use crate::composite::sample_translation_px;
 use crate::content::{LayerContentKey, RetainedLayerContent};
@@ -465,7 +465,7 @@ pub fn compute_pose_projection_from_base(
     let dx_pt = sample.snapped_translation.x - scroll_dx;
     let dy_pt = sample.snapped_translation.y - scroll_dy;
     let (dx_px, dy_px) = if !sample.has_active_motion {
-        ((dx_pt * s).round(), (dy_pt * s).round())
+        ((dx_pt * s + 0.5).floor(), (dy_pt * s + 0.5).floor())
     } else {
         (dx_pt * s, dy_pt * s)
     };

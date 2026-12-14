@@ -37,13 +37,14 @@ use super::PINNED_SLOTS;
 use super::Source;
 #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
 use super::{
-    PINNED_SLOT_RECT_FAST, PINNED_SLOT_RECT_OPAQUE, Uber, compile, rect_fast_wgsl, rect_opaque_wgsl,
+    PINNED_SLOT_IMAGE_FAST, PINNED_SLOT_RECT_FAST, PINNED_SLOT_RECT_OPAQUE, Uber, compile,
+    image_fast_wgsl, rect_fast_wgsl, rect_opaque_wgsl,
 };
 #[cfg(any(target_os = "android", target_os = "linux"))]
 use super::{
-    PINNED_SLOT_GLYPH, PINNED_SLOT_GLYPH_ATLAS, PINNED_SLOT_IMAGE, PINNED_SLOT_IMAGE_FAST,
-    PINNED_SLOT_LAYER, PINNED_SLOT_RECT, PINNED_SLOT_SHADOW, image_fast_wgsl, pinned_classic_wgsl,
-    pinned_wgsl, should_build_vulkan_pinned,
+    PINNED_SLOT_GLYPH, PINNED_SLOT_GLYPH_ATLAS, PINNED_SLOT_IMAGE, PINNED_SLOT_LAYER,
+    PINNED_SLOT_RECT, PINNED_SLOT_SHADOW, pinned_classic_wgsl, pinned_wgsl,
+    should_build_vulkan_pinned,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -287,12 +288,22 @@ impl Renderer {
     pub fn start_pinned(&mut self, device: &wgpu::Device) {
         self.pinned = None;
         self.pinned_building.cancel_active();
+        // Defer background 10-PSO compilation during Frame 1's `prepare()` so the worker never
+        // contends on `wgpu::Device`'s compiler mutex while Frame 1 is encoding/submitting.
+        // Cached hits still attach in O(1); direct calls before any `prepare()` (`prepare_seq == 0`)
+        // still start immediately.
+        let defer_bg = !self.first_frame_submitted() && self.uploads.prepare_seq > 0;
+        #[cfg(not(any(target_os = "windows", target_os = "android", target_os = "linux")))]
+        let _ = defer_bg;
         #[cfg(target_os = "windows")]
         if matches!(self.uber, Uber::Windfoil { source: Source::Precompiled, .. }) && self.vertex_entry == "vs" {
             let format = self.format;
             if let Some(cache) = super::super::pipelines::cache::for_device(device) {
                 if let Some(cached) = cache.get_pinned(format, true) {
                     self.pinned = Some(cached);
+                    return;
+                }
+                if defer_bg {
                     return;
                 }
                 let coord = cache.pinned_coordinator();
@@ -344,6 +355,9 @@ impl Renderer {
                     SubmitOutcome::Unavailable => {}
                 }
             } else {
+                if defer_bg {
+                    return;
+                }
                 let (device, layout) = (device.clone(), self.layout.clone());
                 if self.pinned_building.spawn(format, move |cancel, sent| {
                     // Below normal, as the CPU frame's helpers are: on a two-core machine a cold driver cache makes this a
@@ -370,6 +384,9 @@ impl Renderer {
             if let Some(cache) = super::super::pipelines::cache::for_device(device) {
                 if let Some(cached) = cache.get_pinned(format, false) {
                     self.pinned = Some(cached);
+                    return;
+                }
+                if defer_bg {
                     return;
                 }
                 let coord = cache.pinned_coordinator();
@@ -417,6 +434,9 @@ impl Renderer {
                     SubmitOutcome::Unavailable => {}
                 }
             } else {
+                if defer_bg {
+                    return;
+                }
                 let (device, layout) = (device.clone(), self.layout.clone());
                 if self.pinned_building.spawn(format, move |cancel, sent| {
                     let Some(pinned) = make_pinned_vulkan(&device, &layout, format, &cancel) else { return; };
@@ -572,8 +592,8 @@ pub fn scatter_dxbc_slots<T>(built: Vec<Option<T>>) -> Vec<Option<T>> {
 /// The pinned pipelines for `format` (`Renderer::start_pinned`'s thread): none taken (refused, or
 /// every fragment stale) is none at all, so nothing is split. Aborts early when `cancel` is set.
 /// Results are placed by explicit runtime slot (`DXBC_PINNED[i].slot`), including outline-free
-/// `GlyphAtlas` (slot 5), `Image` (slot 3), and `Layer` (slot 6) when regenerated, and leaving
-/// Vulkan-only `ImageFast` (slot 4) `None`.
+/// `GlyphAtlas` (slot 5), `Image` (slot 3), and `Layer` (slot 6), plus standalone DXBC passes
+/// for `RectOpaque` (slot 8), `RectFast` (slot 9), and `ImageFast` (slot 4).
 #[cfg(target_os = "windows")]
 fn make_pinned(
     device: &wgpu::Device,
@@ -620,6 +640,23 @@ fn make_pinned(
     if cancel.load(Ordering::Acquire) {
         return None;
     }
+    let make_image_fast = |shader: &dxbc::Shaders| {
+        Renderer::pipeline_with(
+            device,
+            layout,
+            shader,
+            format,
+            "vs",
+            "uber pinned image fast",
+            super::super::blend_state(Blend::SourceOver),
+        )
+    };
+    pinned[PINNED_SLOT_IMAGE_FAST] = dxbc::image_fast(device, image_fast_wgsl(), &make_image_fast)
+        .map(|(_, p)| p)
+        .or_else(|| compile(device, image_fast_wgsl(), &make_image_fast).ok().map(|(_, p)| p));
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
     // Frame-profile builds: what making them costs, and what the run-time freshness check before
     // `PINNED_FRESH` cost (each `pinned_wgsl` and its hash).
     #[cfg(feature = "frame-profile")]
@@ -631,7 +668,7 @@ fn make_pinned(
             "rune-warm pinned pipelines: {:.0} us to make {} of {} on their thread (the run-time check they replace: {:.0} us, {old} hex)",
             made.as_secs_f64() * 1e6,
             pinned.iter().filter(|p| p.is_some()).count(),
-            DXBC_PINNED.len() + 2,
+            DXBC_PINNED.len() + 3,
             checked.elapsed().as_secs_f64() * 1e6,
         );
     }

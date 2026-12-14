@@ -1,5 +1,41 @@
 use super::*;
-use super::quiet::loop_step;
+use super::quiet::{loop_step_into, recycle_loop_patched_scratch, take_loop_patched_scratch};
+
+/// Whether `WindowFrame::before_acquire` should hold `PresentFlag::live` on macOS.
+///
+/// Driven strictly by AppKit's live-resize state (`!hidden && in_live_resize`): an ordinary
+/// redraw (`resizing == false`) firing mid-drag preserves live-resize transaction ownership until
+/// `NSWindowDidEndLiveResizeNotification`, while non-live synchronous redraws (zoom / scale
+/// change, where `in_live_resize == false`) never arm `PresentFlag::live`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(in crate::window) const fn macos_live_resize_transaction(
+    hidden: bool,
+    in_live_resize: bool,
+) -> bool {
+    !hidden && in_live_resize
+}
+
+/// RAII re-entrancy guard for [`Host::draw_with`], ensuring nested or unwinding draws never
+/// corrupt frame-stage state or double-acquire a drawable.
+pub(super) struct DrawGuard<'a> {
+    pub(super) host: &'a mut Host,
+}
+
+impl<'a> DrawGuard<'a> {
+    pub(super) fn enter(host: &'a mut Host) -> Option<Self> {
+        if host.in_draw {
+            return None;
+        }
+        host.in_draw = true;
+        Some(Self { host })
+    }
+}
+
+impl Drop for DrawGuard<'_> {
+    fn drop(&mut self) {
+        self.host.in_draw = false;
+    }
+}
 
 impl FrameHost for WindowFrame<'_> {
     type Drawable = wgpu::SurfaceTexture;
@@ -86,19 +122,93 @@ impl FrameHost for WindowFrame<'_> {
                 &msg,
             );
         }
-        // The swap chain still holds a frame the compositor hasn't shown: this one draws when it
-        // has room, built from the input that came by then (`slot`). When `settle_window_frame`
-        // already claimed room (`SlotState::Ready`), `take_surface` consumes it without re-polling
-        // `WaitForSingleObject`.
+        // Restore `Opaque` swap-chain alpha once `El::native_view_under`'s 2 s cooldown elapses.
         #[cfg(target_os = "windows")]
-        if !hidden
-            && let Some(l) = self.host.win.as_mut()
-            && let Some(surface) = l.surface.as_ref()
-            && l.native.slot.take_surface(surface) == slot::Take::Later
         {
-            l.note_settle_pace_compositor_wait(gate_now);
-            return Gate::Skip;
+            let vendor = self.host.gpu.as_ref().map_or(0, |(g, _)| g.vendor());
+            let transparent = self.host.options.transparent;
+            let restore_opaque = self.host.win.as_mut().is_some_and(|w| {
+                let inputs = crate::window::win32::alpha::UnderAlphaInputs {
+                    has_under: false,
+                    has_handover: w.native.mode.handover().is_some(),
+                    rebinding: matches!(
+                        w.native.mode,
+                        crate::window::win32::handover::SurfaceMode::Rebinding { .. }
+                    ),
+                    is_premultiplied: w.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
+                    fixed_premultiplied: crate::window::win32::handover::hold_premultiplied(
+                        transparent,
+                        vendor,
+                        w.config.alpha_mode,
+                    ),
+                    #[cfg(feature = "media")]
+                    external_premultiplied: w.native.video_layers.wants_premultiplied(),
+                    #[cfg(not(feature = "media"))]
+                    external_premultiplied: false,
+                    now: gate_now,
+                };
+                w.native.under_alpha.poll_opaque_restore(inputs)
+            });
+            if restore_opaque {
+                if let Err(error) = self.host.rebind_alpha(false) {
+                    if let Some(w) = self.host.win.as_mut() {
+                        w.native.under_alpha.on_rebind_failed(false);
+                    }
+                    eprintln!("rune: couldn't restore opaque swap-chain alpha after native_view_under: {error}");
+                }
+                #[cfg(feature = "media")]
+                if let Some(w) = self.host.win.as_mut() {
+                    let vendor = self.host.gpu.as_ref().map_or(0, |(g, _)| g.vendor());
+                    let base = crate::window::win32::handover::hold_premultiplied(
+                        self.host.options.transparent,
+                        vendor,
+                        w.config.alpha_mode,
+                    );
+                    w.native
+                        .video_layers
+                        .hold_premultiplied(base || w.native.under_alpha.is_holding_premultiplied());
+                }
+            }
         }
+        // Win11 compositor-clock pacing gates 1 present per vblank tick BEFORE checking `slot`
+        // so skipped duplicate/mixed-refresh wakes never touch the swap-chain semaphore, while
+        // `slot` (`FRAME_LATENCY = 2`) stays active alongside it to bound GPU queue depth.
+        #[cfg(target_os = "windows")]
+        let win32_urgent_admitted = {
+            let urgent_req = !hidden && self.host.app.rt_mut().take_urgent_frame();
+            if let Some(l) = self.host.win.as_mut() {
+                if urgent_req {
+                    l.admit_urgent_frame();
+                }
+                let comp_gate = l.gate_compositor_pace(
+                    hidden || owed,
+                    self.resizing,
+                    self.from_display_tick,
+                    gate_now,
+                );
+                if comp_gate
+                    == crate::window::win32::compositor_pace::CompositorGateOutcome::Wait
+                {
+                    return Gate::Skip;
+                }
+                if !hidden
+                    && let Some(surface) = l.surface.as_ref()
+                    && l.native.slot.take_surface(surface) == slot::Take::Later
+                {
+                    l.native.compositor_pace.unclaim_frame();
+                    l.note_settle_pace_compositor_wait(gate_now);
+                    return Gate::Skip;
+                }
+                matches!(
+                    comp_gate,
+                    crate::window::win32::compositor_pace::CompositorGateOutcome::Admitted {
+                        urgent: true
+                    }
+                )
+            } else {
+                false
+            }
+        };
         let Some(l) = self.host.win.as_mut() else {
             return Gate::Skip;
         };
@@ -121,6 +231,7 @@ impl FrameHost for WindowFrame<'_> {
                 return Gate::Skip;
             }
         }
+        #[cfg(not(target_os = "windows"))]
         if self.host.app.rt_mut().take_urgent_frame() && !hidden {
             l.admit_urgent_frame();
         }
@@ -171,7 +282,24 @@ impl FrameHost for WindowFrame<'_> {
                         },
                     )
                 };
+                let obs_on = self.host.frame_reports.obs_fast_path_target().is_some();
+                if let Some(pacing) = l.native.pacing.as_mut() {
+                    if obs_on {
+                        pacing.drain_gate_skips(|code| {
+                            self.host.frame_reports.deliver_gate_skip(code);
+                        });
+                    } else {
+                        pacing.drain_gate_skips(|_| {});
+                    }
+                }
                 let Some(target) = opp.target() else {
+                    if obs_on
+                        && let Some(log) = l.native.present_log.as_ref()
+                    {
+                        log.drain_obs_presented(|pt| {
+                            self.host.frame_reports.deliver_presented_time(pt);
+                        });
+                    }
                     return Gate::Skip;
                 };
                 (target, opp.urgent_admitted())
@@ -179,7 +307,9 @@ impl FrameHost for WindowFrame<'_> {
         } else {
             (None, false)
         };
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        let urgent_admitted = win32_urgent_admitted;
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let urgent_admitted = false;
         #[cfg(target_os = "macos")]
         let shown = if !hidden && l.native.prime.presumes() {
@@ -288,37 +418,34 @@ impl FrameHost for WindowFrame<'_> {
             compositor_animating: self.host.app.compositor_animating(),
             native_blocking,
         };
-        let has_active_retained = self.host.app.rt().has_active_retained_layers();
-        let has_busy_retained = self.host.app.rt().has_busy_retained_layers();
-        let runtime_pose = if has_active_retained {
-            self.host.app.rt().can_pose_only_frame()
-        } else {
-            Err(crate::present::PoseRejectReason::NoArmedLayer)
-        };
         let srgb_matches = renderer.srgb_blend() == self.host.app.rt().srgb_blend()
             && !(self.host.wide_color_depth != self.host.app.rt().wide_color_depth()
                 && crate::window::is_wide_color_config(&l.config));
         let compositor_draws_own = self.host.app.compositor_draws_own();
-        self.state.frame_decision = crate::window::surface::decide_frame_path(
+        let virtual_clock = self.host.virtual_clock_enabled();
+        let resolved = super::quiet::resolve_pose_frame_decision(
+            self.host.app.as_mut(),
+            &self.host.app_woken,
             loop_gate,
-            crate::window::surface::PoseGate {
-                touch,
-                has_active_retained,
-                has_busy_retained,
-                runtime_allows_pose: runtime_pose.is_ok(),
-                compositor_draws_own,
-                srgb_matches,
-            },
+            touch,
+            compositor_draws_own,
+            srgb_matches,
+            virtual_clock,
         );
-        if has_active_retained
+        if resolved.pre_polled {
+            self.host.clipboard.flush_core(self.host.app.rt_mut());
+        }
+        let app_wake_pending = resolved.app_wake_pending;
+        self.state.frame_decision = resolved.decision;
+        if resolved.has_active_retained
             && self.state.frame_decision != crate::window::surface::FrameDecision::PoseOnly
         {
-            let wheel_only = touch == crate::window::surface::TouchKind::WheelOnly;
-            let other_input = touch == crate::window::surface::TouchKind::Other;
+            let wheel_only = resolved.pose_touch == crate::window::surface::TouchKind::WheelOnly;
+            let other_input = resolved.pose_touch == crate::window::surface::TouchKind::Other;
             self.host.app.rt_mut().record_pose_gate_rejection(
                 wheel_only,
                 other_input,
-                runtime_pose,
+                resolved.runtime_pose,
                 loop_gate.live_resize || loop_gate.frame_moving,
                 compositor_draws_own || !srgb_matches,
             );
@@ -344,7 +471,10 @@ impl FrameHost for WindowFrame<'_> {
             return;
         };
         #[cfg(target_os = "macos")]
-        l.set_live_resize(self.resizing && self.state.live_resize);
+        {
+            let in_live_resize = crate::platform::macos::in_live_resize(&l.window);
+            l.set_live_resize(macos_live_resize_transaction(self.state.hidden, in_live_resize));
+        }
         // Acquire before latching live values so a drawable wait cannot age the input.
         l.backoff_step(BackoffEvent::Lapsed);
         #[cfg(target_os = "macos")]
@@ -361,6 +491,15 @@ impl FrameHost for WindowFrame<'_> {
                 .rt_mut()
                 .paint
                 .set_windows_acrylic_materials(l.native.materials.native());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let suppress = crate::window::win32::alpha::should_suppress_under_punch(
+                l.native.mode.handover().is_some(),
+                l.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
+                l.native.under_alpha.is_refused(),
+            );
+            self.host.app.rt_mut().paint.set_suppress_under_punch(suppress);
         }
         if self.host.frame_reports.wanted() {
             self.host.frame_reports.set_refresh(display_hz(l));
@@ -511,11 +650,17 @@ impl FrameHost for WindowFrame<'_> {
             self.state.frame_decision = crate::window::surface::FrameDecision::Full;
         }
         let virtual_clock = self.host.virtual_clock_enabled();
+        let mut loop_patched = take_loop_patched_scratch();
         let stepped = if self.state.frame_decision
             == crate::window::surface::FrameDecision::LoopOnly
             && !virtual_clock
         {
-            loop_step(&mut self.host.clock, self.host.app.rt_mut(), frame_time)
+            loop_step_into(
+                &mut self.host.clock,
+                self.host.app.rt_mut(),
+                frame_time,
+                &mut loop_patched,
+            )
         } else {
             Err("")
         };
@@ -541,26 +686,34 @@ impl FrameHost for WindowFrame<'_> {
             None
         };
         let (animating, dt) = if self.state.hidden {
+            recycle_loop_patched_scratch(loop_patched);
             self.host.clock.hold(frame_time);
             (self.host.app.frame(0.0), 0.0)
         } else if let Some(vdt) = self.host.take_virtual_dt() {
+            recycle_loop_patched_scratch(loop_patched);
             self.host.clock.hold(frame_time);
             (
                 self.host.app.frame(vdt) && self.host.has_pending_virtual_dt(),
                 vdt,
             )
         } else if let Some(plan) = pose_stepped {
+            recycle_loop_patched_scratch(loop_patched);
             self.host.clock.hold(frame_time);
             self.state.pose_plan = Some(plan);
             self.state.encoded_present_frame_id = Some(plan.encoded_frame_id);
             (self.host.app.rt().retained_present_animating(), 0.0)
-        } else if let Ok((patched, dt)) = stepped {
+        } else if let Ok(dt) = stepped {
             self.state.ran_loop_step = true;
-            if !patched.is_empty() {
-                self.state.looped = Some(patched);
+            if !loop_patched.is_empty() {
+                if let Some(prev) = self.state.looped.replace(loop_patched) {
+                    recycle_loop_patched_scratch(prev);
+                }
+            } else {
+                recycle_loop_patched_scratch(loop_patched);
             }
             (self.host.app.rt().animating, dt)
         } else {
+            recycle_loop_patched_scratch(loop_patched);
             let compositing = self.host.app.compositor_animating();
             self.host
                 .app
@@ -633,6 +786,9 @@ impl FrameHost for WindowFrame<'_> {
 
     fn settle(&mut self, submitted: Instant, info: &StepInfo) {
         self.settle_window_frame(submitted, info);
+        if let Some(buf) = self.state.looped.take() {
+            recycle_loop_patched_scratch(buf);
+        }
         #[cfg(target_os = "windows")]
         self.flush_deferred_win32_ime();
     }

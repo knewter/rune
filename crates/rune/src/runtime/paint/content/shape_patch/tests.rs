@@ -4,40 +4,35 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::el::PassiveShapeMode;
 use crate::render::{Instance, KIND_LAYER, KIND_LAYER_END};
-use crate::runtime::RuntimeCore;
-use crate::{
-    Align, Color, Cx, Cycle, DotCycle, DotCycleDot, El, Env, Runtime, ScrollSpec, Side, col, el,
-    icon, row,
-};
+use crate::{Align, Color, Cx, Cycle, El, Env, Runtime, ScrollSpec, Side, col, el, icon, row};
 
-const DT: f64 = 1.0 / 60.0;
-const BG: Color = Color {
+pub(super) const DT: f64 = 1.0 / 60.0;
+pub(super) const BG: Color = Color {
     r: 0.08,
     g: 0.10,
     b: 0.14,
     a: 1.0,
 };
-const SIBLING: Color = Color {
+pub(super) const SIBLING: Color = Color {
     r: 0.16,
     g: 0.20,
     b: 0.28,
     a: 1.0,
 };
-const BAR_A: Color = Color {
+pub(super) const BAR_A: Color = Color {
     r: 0.20,
     g: 0.75,
     b: 0.45,
     a: 1.0,
 };
-const BAR_B: Color = Color {
+pub(super) const BAR_B: Color = Color {
     r: 0.90,
     g: 0.35,
     b: 0.20,
     a: 1.0,
 };
-const CYCLE_STOPS: &[(f32, f32)] = &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)];
+pub(super) const CYCLE_STOPS: &[(f32, f32)] = &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)];
 
 static TEST_SPINNER: crate::Icon = crate::Icon {
     name: "shape-patch-test-spinner",
@@ -54,7 +49,7 @@ fn node_idx_of<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
         .unwrap_or_else(|| panic!("missing node with key {key:?}"))
 }
 
-fn assert_instances_bit_identical<S: 'static>(
+pub(super) fn assert_instances_bit_identical<S: 'static>(
     actual: &Runtime<S>,
     expected: &Runtime<S>,
     label: &str,
@@ -136,7 +131,7 @@ fn loop_step_zero_shift_shape_splice_succeeds_under_paint_order_sticky_raise_and
             .key("root")
             .size(280.0, 160.0)
             .fill(BG)
-            .child(popover)
+            .child(el().key("pop-host").child(popover))
             .child(
                 row()
                     .key("chrome")
@@ -508,339 +503,4 @@ fn loop_step_zero_shift_shape_splice_inside_open_layer_and_rejects_hazards() {
             "{label}: declined splice must not mutate instances"
         );
     }
-}
-
-#[test]
-fn quiet_repaint_splice_under_tree_order_splices_zero_shift_and_refuses_shifting() {
-    struct State {
-        rev: Rc<Cell<u64>>,
-        extra_bar: Rc<Cell<bool>>,
-    }
-
-    fn view(s: &State, _: &mut Cx<State>) -> El {
-        let rev = Rc::clone(&s.rev);
-        let extra = Rc::clone(&s.extra_bar);
-        col()
-            .key("root")
-            .size(200.0, 100.0)
-            .fill(BG)
-            .child(
-                el().key("front")
-                    .paint_order(1)
-                    .size(40.0, 14.0)
-                    .fill(SIBLING),
-            )
-            .child(
-                el().key("toast")
-                    .absolute(140.0, 4.0)
-                    .size(40.0, 14.0)
-                    .fill(BAR_B)
-                    .raise(),
-            )
-            .child(el().key("chart").size(120.0, 24.0).shape_with_rev(
-                Rc::clone(&s.rev),
-                move |[_w, h], _, sh| {
-                    let r = rev.get() as f32;
-                    let sh = sh
-                        .rect([0.0, 0.0, 12.0 + r * 6.0, h], BAR_A)
-                        .rect([48.0, 0.0, 10.0 + r * 4.0, h], BAR_B);
-                    if extra.get() {
-                        sh.rect([96.0, 0.0, 8.0, h], BAR_A)
-                    } else {
-                        sh
-                    }
-                },
-            ))
-    }
-
-    let make = || {
-        let rev = Rc::new(Cell::new(0u64));
-        let extra = Rc::new(Cell::new(false));
-        let mut rt = Runtime::new(
-            State {
-                rev: Rc::clone(&rev),
-                extra_bar: Rc::clone(&extra),
-            },
-            view,
-            (200.0, 100.0),
-            Env::new(true, 1.0),
-        );
-        rt.core_mut().set_paint_keep_force_copy(true);
-        rt.frame(0.0);
-        (rt, rev, extra)
-    };
-
-    let (mut rt, rev, extra) = make();
-    assert!(rt.core().paint.fast.last_build_tree_order);
-    assert!(rt.core().tree.has_raise);
-
-    // 1. Zero-shift quiet promotion (`Hold` -> `Live`) splices in place under tree_order + raise.
-    rev.set(1);
-    RuntimeCore::with_passive_shape_mode_in(
-        &mut rt,
-        Runtime::core_mut,
-        PassiveShapeMode::Hold,
-        |r| {
-            r.frame(DT);
-        },
-    );
-    let build_after_hold = rt.core().tree.build_gen;
-    assert!(rt.core_mut().repaint_dirty_versioned_shapes());
-    assert!(
-        rt.core().last_repaint_spliced(),
-        "zero-shift quiet splice must succeed under tree_order + raise"
-    );
-    assert_eq!(rt.core().tree.build_gen, build_after_hold);
-
-    let (mut fresh1, fresh1_rev, _) = make();
-    fresh1_rev.set(1);
-    fresh1.frame(DT);
-    assert_instances_bit_identical(&rt, &fresh1, "quiet zero-shift splice under tree_order");
-
-    // 2. Shifting quiet promotion (`delta != 0`) must fall back to full `self.build()`.
-    extra.set(true);
-    rev.set(2);
-    RuntimeCore::with_passive_shape_mode_in(
-        &mut rt,
-        Runtime::core_mut,
-        PassiveShapeMode::Hold,
-        |r| {
-            r.frame(DT);
-        },
-    );
-    let build_before_shift = rt.core().tree.build_gen;
-    assert!(rt.core_mut().repaint_dirty_versioned_shapes());
-    assert!(
-        !rt.core().last_repaint_spliced(),
-        "shifting quiet splice under tree_order must fall back to build()"
-    );
-    assert_eq!(rt.core().tree.build_gen, build_before_shift + 1);
-
-    let (mut fresh2, fresh2_rev, fresh2_extra) = make();
-    fresh2_extra.set(true);
-    fresh2_rev.set(2);
-    fresh2.frame(DT);
-    assert_instances_bit_identical(&rt, &fresh2, "quiet shifting fallback under tree_order");
-}
-
-#[test]
-fn quiet_repaint_shifting_splice_declines_with_kept_dot_cycles_without_underflow() {
-    const DOTS: &[DotCycleDot] = &[DotCycleDot {
-        x: 2.0,
-        y: 2.0,
-        size: 3.0,
-        radius: 0.5,
-        still: 0.5,
-        cycle: Some(Cycle {
-            period: 1.2,
-            phase: 0.0,
-            stops: CYCLE_STOPS,
-            still: 0.5,
-            fps: 30.0,
-        }),
-    }];
-    struct State {
-        rev: Rc<Cell<u64>>,
-        extra_bar: Rc<Cell<bool>>,
-    }
-    fn view(s: &State, _: &mut Cx<State>) -> El {
-        let rev = Rc::clone(&s.rev);
-        let extra = Rc::clone(&s.extra_bar);
-        col()
-            .key("root")
-            .size(180.0, 80.0)
-            .fill(BG)
-            .child(el().key("chart").size(120.0, 24.0).shape_with_rev(
-                Rc::clone(&s.rev),
-                move |[_w, h], _, sh| {
-                    let r = rev.get() as f32;
-                    let sh = sh
-                        .rect([0.0, 0.0, 12.0 + r * 6.0, h], BAR_A)
-                        .rect([48.0, 0.0, 10.0 + r * 4.0, h], BAR_B);
-                    if extra.get() {
-                        sh.rect([96.0, 0.0, 8.0, h], BAR_A)
-                    } else {
-                        sh
-                    }
-                },
-            ))
-            .child(
-                col().key("dc-wrap").size(24.0, 24.0).child(
-                    el().key("dc")
-                        .size(16.0, 16.0)
-                        .pixel_snap(false)
-                        .dot_cycle(DotCycle {
-                            view: 16.0,
-                            color: Color::WHITE,
-                            fps: 30.0,
-                            dots: DOTS,
-                            essential: false,
-                        }),
-                ),
-            )
-    }
-
-    for native_ca in [false, true] {
-        let rev = Rc::new(Cell::new(0u64));
-        let extra = Rc::new(Cell::new(false));
-        let mut rt = Runtime::new(
-            State {
-                rev: Rc::clone(&rev),
-                extra_bar: Rc::clone(&extra),
-            },
-            view,
-            (180.0, 80.0),
-            Env::new(true, 1.0),
-        );
-        // Reduced motion keeps the GPU dot non-waking (`had_painted_loop == false`) while still
-        // recording `KeptDotKind::Gpu`, isolating `!keep.dot_cycles.is_empty()` for both backends.
-        rt.set_system_reduced_motion(!native_ca);
-        rt.core_mut().paint.set_native_dot_cycles(native_ca);
-        rt.core_mut().set_paint_keep_force_copy(true);
-        rt.frame(0.0);
-        assert!(!rt.core().paint.keep.dot_cycles.is_empty());
-        assert!(!rt.core().paint.fast.had_painted_loop);
-
-        // Zero-shift splice beside disjoint kept DotCycle succeeds cleanly.
-        rev.set(1);
-        assert!(rt.core_mut().repaint_dirty_versioned_shapes());
-        assert!(
-            rt.core().last_repaint_spliced(),
-            "native_ca={native_ca}: zero-shift splice beside disjoint DotCycle must succeed"
-        );
-
-        // Shifting (+1) splice BEFORE kept DotCycle must decline instead of desyncing `dot_cycles`.
-        extra.set(true);
-        rev.set(2);
-        assert!(rt.core_mut().repaint_dirty_versioned_shapes());
-        assert!(
-            !rt.core().last_repaint_spliced(),
-            "native_ca={native_ca}: shifting splice with kept DotCycle must fall back to build()"
-        );
-        // Subsequent copy frame exercises `keep_copy_dot_cycles` without underflow or drift.
-        rt.frame(DT);
-    }
-}
-
-#[test]
-fn paint_cycle_tick_tree_order_open_layer_advances_paint_id_for_arm_cycle() {
-    struct TickState {
-        rev: Rc<Cell<u64>>,
-    }
-    fn view(s: &TickState, _: &mut Cx<TickState>) -> El {
-        let rev = Rc::clone(&s.rev);
-        col()
-            .key("root")
-            .size(160.0, 80.0)
-            .fill(BG)
-            .child(
-                el().key("badge")
-                    .paint_order(1)
-                    .absolute(120.0, 4.0)
-                    .size(24.0, 12.0)
-                    .fill(SIBLING),
-            )
-            .child(
-                el().key("dot")
-                    .absolute(8.0, 20.0)
-                    .size(16.0, 16.0)
-                    .fill(Color::WHITE)
-                    .a11y_hidden()
-                    .cycle(Cycle {
-                        period: 1.0,
-                        phase: 0.0,
-                        stops: CYCLE_STOPS,
-                        still: 0.6,
-                        fps: 15.0,
-                    }),
-            )
-            .child(
-                col()
-                    .key("panel")
-                    .absolute(0.0, 16.0)
-                    .size(112.0, 32.0)
-                    .fill(SIBLING)
-                    .opacity(0.65)
-                    .child(el().key("chart").size(112.0, 24.0).shape_with_rev(
-                        Rc::clone(&s.rev),
-                        move |[_w, h], _, sh| {
-                            if rev.get() == 0 {
-                                sh.rect([52.0, 2.0, 16.0, h - 4.0], BAR_A)
-                                    .rect([76.0, 2.0, 16.0, h - 4.0], BAR_B)
-                            } else {
-                                // Expands into the cycling dot's rect at (8, 20, 16, 16).
-                                sh.rect([4.0, 2.0, 56.0, h - 4.0], BAR_A)
-                                    .rect([76.0, 2.0, 20.0, h - 4.0], BAR_B)
-                            }
-                        },
-                    )),
-            )
-            .child(
-                el().key("toast")
-                    .absolute(120.0, 60.0)
-                    .size(24.0, 12.0)
-                    .fill(BAR_B)
-                    .raise(),
-            )
-    }
-
-    let make = || {
-        let rev = Rc::new(Cell::new(0u64));
-        let mut rt = Runtime::new(
-            TickState {
-                rev: Rc::clone(&rev),
-            },
-            view,
-            (160.0, 80.0),
-            Env::new(true, 1.0),
-        );
-        rt.set_system_reduced_motion(false);
-        rt.wall_start = Some(crate::time::now());
-        rt.frame(0.0);
-        (rt, rev)
-    };
-    let arm_tick = |rt: &mut Runtime<TickState>| {
-        let due = rt.wake_deadline().expect("stepped cycle wake");
-        rt.wall_start = Some(crate::time::now() - std::time::Duration::from_secs_f64(due + 0.01));
-    };
-
-    let (mut web, rev) = make();
-    let (mut ordinary, ord_rev) = make();
-    assert!(web.core().paint.fast.last_build_tree_order);
-    assert!(web.core().tree.has_raise);
-    assert!(
-        web.core()
-            .instances
-            .iter()
-            .any(|q| q.params[1] == KIND_LAYER)
-    );
-    let paint0 = web.core().cycle_paint().0;
-
-    // Tick 0 (no shape bump): keeps paint id stable for cached `arm_cycle` runs.
-    arm_tick(&mut web);
-    assert!(web.core_mut().paint_cycle_tick());
-    assert!(!web.core().cycle_shape_spliced());
-    assert_eq!(web.core().cycle_paint().0, paint0);
-
-    // Tick 1 (shape expands over dot inside open layer): splices in place AND bumps paint id so
-    // the next pure dot tick misses any stale pre-splice `(paint0, size)` `arm_cycle` cull cache.
-    rev.set(1);
-    ord_rev.set(1);
-    arm_tick(&mut web);
-    assert!(web.core_mut().paint_cycle_tick());
-    assert!(web.core().cycle_shape_spliced());
-    assert_eq!(web.core().cycle_paint().0, paint0 + 1);
-    ordinary.core_mut().set_loop_check_clock(web.core().clock);
-    ordinary.frame(DT);
-    assert_instances_bit_identical(
-        &web,
-        &ordinary,
-        "paint_cycle_tick open-layer tree_order splice",
-    );
-
-    // Tick 2 (pure dot tick): clears `cycle_shape_spliced`, preserves `paint0 + 1` for `arm_cycle`.
-    arm_tick(&mut web);
-    assert!(web.core_mut().paint_cycle_tick());
-    assert!(!web.core().cycle_shape_spliced());
-    assert_eq!(web.core().cycle_paint().0, paint0 + 1);
 }

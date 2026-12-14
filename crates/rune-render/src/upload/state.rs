@@ -1,6 +1,6 @@
 //! Retained GPU upload staging, shadow/hash baseline state, and maintenance helpers (`Uploads`).
 
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
 use rune_staging::Staging;
 
@@ -54,6 +54,8 @@ pub struct Uploads {
     pub prepare_seq: u64,
     /// Set when `flush_uploads` records copies into an encoder; cleared when `submit_uploads` runs.
     pub unsubmitted_flush: AtomicBool,
+    /// Live drawn encoders not yet submitted or dropped, used to rotate GPU instance/glyph buffers.
+    pub outstanding_encoders: std::sync::Arc<AtomicUsize>,
     /// Whether `image_batches`, `effects` and `has_layers` were made from the current instances:
     /// false once the list's length or an instance's batch-relevant fields change.
     pub batched: bool,
@@ -70,8 +72,8 @@ pub struct Uploads {
     /// `Atlas::resets` as last seen by `prepare`, so page resets invalidate layer render reuse
     /// even when zero new glyphs upload on the same frame.
     pub atlas_resets: u64,
-    /// `Atlas::clock` as last seen by `prepare`, so per-page evictions or overflow additions
-    /// advance `atlas_structural_gen` and fail closed on prefix proofs.
+    /// `Atlas::global_clock` as last seen by `prepare`, so real atlas evictions/resets
+    /// advance `atlas_structural_gen` while pure overflow-page appends stay non-evicting.
     pub atlas_clock: u64,
     /// `(paint, patched, (ptr, len))` of the next live UI frame (`Renderer::next_instances`).
     pub next: Option<(u64, Option<Vec<u32>>, (usize, usize))>,
@@ -110,6 +112,13 @@ pub struct Uploads {
     pub dirty_spans: Vec<(std::ops::Range<usize>, image_fast::SpanImageScan)>,
     /// Conservative front-to-back opaque-occluder map for skipping hidden draw subranges.
     pub occlusion: occlude::Occlusion,
+    /// Precomputed per-run expanded bounds for disjoint `Rect`/`Glyph` hoisting when
+    /// `baseline` is `Baseline::Hashes` (kept empty on `Baseline::Shadow`).
+    pub run_bounds: Vec<draw::runs::RunBound>,
+    pub run_bounds_len: usize,
+    pub run_bounds_valid: bool,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub hoist_disjoint_runs: bool,
     /// Opt-in emitted-draw and upload telemetry for the compact gray-glyph measurement gate.
     pub glyph_pack: draw::GlyphPackRecorder,
     pub gauge: procwatch::Lease,
@@ -145,6 +154,7 @@ impl Default for Uploads {
             buffer_gen: 1,
             prepare_seq: 0,
             unsubmitted_flush: AtomicBool::new(false),
+            outstanding_encoders: std::sync::Arc::new(AtomicUsize::new(0)),
             batched: false,
             has_layers: false,
             first_layer: None,
@@ -169,6 +179,11 @@ impl Default for Uploads {
             promoted: Vec::new(),
             dirty_spans: Vec::new(),
             occlusion: occlude::Occlusion::default(),
+            run_bounds: Vec::new(),
+            run_bounds_len: 0,
+            run_bounds_valid: false,
+            #[cfg(any(test, feature = "test-hooks"))]
+            hoist_disjoint_runs: true,
             glyph_pack: draw::GlyphPackRecorder::default(),
             gauge: procwatch::Lease::empty(&UPLOADS_GAUGE),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -203,10 +218,24 @@ impl Uploads {
         self.batched = false;
         self.first_layer = None;
         self.occlusion.invalidate();
+        self.invalidate_run_bounds();
         if had {
             self.sync_gauge();
         }
     }
+
+    #[inline]
+    pub fn invalidate_run_bounds(&mut self) {
+        self.run_bounds.clear();
+        self.run_bounds_len = 0;
+        self.run_bounds_valid = false;
+    }
+
+    #[inline]
+    pub fn run_bounds_valid_for(&self, len: usize) -> bool {
+        self.run_bounds_valid && self.run_bounds_len == len
+    }
+
     pub fn invalidate_ui_baseline(&mut self) {
         self.next = None;
         self.next_prefix = None;
@@ -215,6 +244,7 @@ impl Uploads {
         self.bump_prepare_seq();
         let prev = self.baseline.heap_bytes();
         self.baseline.demote_to_hashes();
+        self.invalidate_run_bounds();
         if self.baseline.heap_bytes() != prev {
             self.sync_gauge();
         }
@@ -268,7 +298,8 @@ impl Uploads {
             let scratch = (self.lists.capacity() + self.promoted.capacity())
                 * std::mem::size_of::<Instance>()
                 + self.dirty_spans.capacity()
-                    * std::mem::size_of::<(std::ops::Range<usize>, image_fast::SpanImageScan)>();
+                    * std::mem::size_of::<(std::ops::Range<usize>, image_fast::SpanImageScan)>()
+                + self.run_bounds.capacity() * std::mem::size_of::<draw::runs::RunBound>();
             self.gauge.set(self.baseline.heap_bytes() + scratch + self.occlusion.heap_bytes());
         }
     }
@@ -280,6 +311,9 @@ impl Uploads {
         self.promoted = Vec::new();
         self.dirty_spans = Vec::new();
         self.occlusion.give_back();
+        self.run_bounds = Vec::new();
+        self.run_bounds_len = 0;
+        self.run_bounds_valid = false;
         self.sync_gauge();
     }
 
@@ -296,12 +330,22 @@ impl Uploads {
         self.promoted = Vec::new();
         self.dirty_spans = Vec::new();
         self.occlusion.trim_unused();
+        if !self.run_bounds_valid || self.run_bounds.is_empty() {
+            self.run_bounds = Vec::new();
+        } else {
+            let target = self.run_bounds.len().max(16);
+            if self.run_bounds.capacity() > target.saturating_add(target >> 1) {
+                self.run_bounds.shrink_to(target);
+            }
+        }
         self.sync_gauge();
     }
     /// Lazily hashes and drops the `Vec<Instance>` UI shadow at visible idle rest (`give_back(false)`).
     pub fn shrink_idle(&mut self) {
         self.shadow_stamp = None;
-        if !self.baseline.demote_to_hashes() {
+        if self.baseline.demote_to_hashes() {
+            self.invalidate_run_bounds();
+        } else {
             self.baseline.shrink_digests();
         }
         self.clear_transient_scratch();
@@ -314,6 +358,7 @@ impl Uploads {
         let demoted = self.baseline.demote_if_quiet(now);
         if demoted {
             self.shadow_stamp = None;
+            self.invalidate_run_bounds();
         } else {
             self.baseline.shrink_if_oversized();
         }

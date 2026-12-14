@@ -19,11 +19,11 @@ use contours::expand_piece_contours;
 use dash::normalize_dash_array;
 #[cfg(test)]
 pub(crate) use expand::ExpandMode;
-use expand::expand_stroke_into_impl;
+use expand::{expand_opaque_dashed_stroke_into_impl, expand_stroke_into_impl};
 
 use crate::color::Color;
 
-use super::{LineCap, Op, Path, Shape};
+use super::{LineCap, Op, Path, Shape, StyledStrokeOp};
 
 /// Default SVG 2 / Canvas 2D miter ratio limit (`miter_length / stroke_width`).
 pub const DEFAULT_MITER_LIMIT: f32 = 4.0;
@@ -238,7 +238,7 @@ impl Shape {
     ) -> Shape {
         let points = points.into();
         if points.len() >= 2 && width.is_finite() && width > 0.0 {
-            self.ops.push(Op::StrokeStyled { points, closed, width, style: Box::new(style), color });
+            self.ops.push(Op::StrokeStyled(Box::new(StyledStrokeOp { points, closed, width, style, color })));
         }
         self
     }
@@ -284,6 +284,33 @@ pub fn expand_stroke_into(
     out_tris: &mut Vec<([usize; 3], u32)>,
 ) {
     expand_stroke_into_impl(points, closed, width, style, out_verts, out_tris);
+}
+
+/// Splits an opaque dashed `Butt`/`Round` polyline into straight `KIND_SEGMENT` endpoints and
+/// single round dots via `on_segment`, expanding any corner-crossing or closed dash piece via
+/// overlap-free CPU expansion into `out_verts` / `out_tris`.
+///
+/// Returns `false` when an open 2-point segment fell back to solid so the caller can truncate any
+/// segments emitted so far and emit the single solid segment instead.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn expand_opaque_dashed_stroke_into(
+    points: &[[f32; 2]],
+    closed: bool,
+    width: f32,
+    cap: LineCap,
+    join: LineJoin,
+    miter_limit: f32,
+    dash_array: &[f32],
+    dash_offset: f32,
+    on_segment: impl FnMut([f32; 2], [f32; 2]),
+    out_verts: &mut Vec<[f32; 2]>,
+    out_tris: &mut Vec<([usize; 3], u32)>,
+) -> bool {
+    expand_opaque_dashed_stroke_into_impl(
+        points, closed, width, cap, join, miter_limit, dash_array, dash_offset, on_segment,
+        out_verts, out_tris,
+    )
 }
 
 /// Releases all retained thread-local stroke expansion scratch buffers on idle rest or hidden

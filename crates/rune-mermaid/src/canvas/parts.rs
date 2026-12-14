@@ -119,14 +119,7 @@ impl Canvas {
 
     /// What `part` is keyed by, in its pieces and its hover groups alike.
     pub(crate) fn part_key(&self, part: &Part) -> (String, Kind) {
-        let (mut key, kind) = self.names.key(part);
-        // Turned on its side, every edge takes a new route: a diagram streaming in glides its
-        // nodes to their new places and draws its edges on afresh, rather than bending the old
-        // lines into the new ones.
-        if self.turned && kind == Kind::Edge {
-            key.push_str("|v");
-        }
-        (key, kind)
+        self.names.key(part)
     }
 
     /// The part drawn now: the one the last [`Canvas::part`] named.
@@ -259,6 +252,14 @@ fn piece(
         let q = map(p);
         [q[0] - b[0], q[1] - b[1]]
     };
+    let (far, route) = c.routes.binary_search_by_key(&op_range.start, |(i, _, _)| *i)
+        .ok().map(|i| {
+            let (_, far, route) = &c.routes[i];
+            let mut r = route.clone();
+            r.tips = r.tips.map(|(p, d)| (local(p), d));
+            r.joins = r.joins.map(local);
+            (far.clone(), Some(Box::new(r)))
+        }).unwrap_or_default();
     let mut has_analytic = false;
     let mut shape = Shape::new();
     for idx in op_range {
@@ -303,6 +304,8 @@ fn piece(
         at: [b[0], b[1]],
         size,
         shape,
+        far,
+        route,
         analytic: has_analytic,
     })
 }

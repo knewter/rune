@@ -58,7 +58,7 @@ pub(in crate::window) enum GpuJob {
     /// `allow_software`: whether a software adapter (WARP) may be accepted if hardware fails;
     /// false for automatic idle and cosmetic-only hardware probes, true for hard `NeedsGpu`
     /// escalation or explicit adapter overrides.
-    Building { slot: Arc<Mutex<Option<PrepareOutcome>>>, latest: Arc<Mutex<Vec<crate::render::Instance>>>, thread: std::thread::JoinHandle<()>, since: Instant, raised: bool, tries: u8, animating: bool, ready: Option<Instant>, urgent: bool, allow_software: bool },
+    Building { slot: Arc<Mutex<Option<PrepareOutcome>>>, latest: Arc<Mutex<super::WarmInstances>>, thread: std::thread::JoinHandle<()>, since: Instant, raised: bool, tries: u8, animating: bool, ready: Option<Instant>, urgent: bool, allow_software: bool },
     /// It failed `TRIES` times: the window stays on the CPU.
     Failed,
 }
@@ -254,7 +254,6 @@ pub(crate) const fn vrr_alpha_mode(
 /// back to `Opaque` after `OPAQUE_AFTER`: true for transparent windows (whose swap-chain alpha
 /// mode is fixed by window transparency) and NVIDIA DirectComposition surfaces (`vrr_guard`),
 /// whenever the configured surface actually composites `PreMultiplied`.
-#[cfg(any(feature = "media", test))]
 pub(crate) const fn hold_premultiplied(
     transparent: bool,
     vendor: u32,

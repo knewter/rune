@@ -16,10 +16,11 @@ use winit::window::Window;
 
 use super::callback::Callback;
 use super::timing::{cv_period_ns, nominal_period_ns, target_time};
-use crate::platform::display_link_machine::ThermalState;
+use crate::platform::display_link_machine::{ThermalState, tick_is_fresh_for_scroll};
 use crate::platform::promotion::{
-    CaDisplayLink, FrameRateRange, PromotionHint, ca_period_ns, current_media_time,
-    media_target_time, media_tick_age, promotion_hint_range, resolve_ca_target_secs,
+    CaDisplayLink, CaTickResolution, FrameRateRange, PromotionHint, ca_actual_interval_ns,
+    ca_period_ns, current_media_time, promotion_hint_range, resolve_ca_target_secs,
+    resolve_ca_tick,
 };
 use crate::time::Instant;
 
@@ -54,21 +55,42 @@ impl NativeBackend {
     }
 
     pub(super) fn sync_promotion(&mut self, active: bool, desired: Option<FrameRateRange>) {
+        let desired = active.then_some(desired).flatten();
         match self {
-            Self::Ca(ca) if active => ca.set_desired_range(desired),
+            Self::Ca(ca) => ca.set_desired_range(desired),
             Self::Cv { promotion, .. } => {
                 // `PromotionHint` is a sidecar `CADisplayLink` used only to vote > 60 Hz ProMotion
                 // beside `CVDisplayLink`; sub-60 Hz ranges only pace callbacks on `CaDisplayLink`
                 // and must not allocate a sidecar link on 60 Hz displays.
                 promotion.sync(promotion_hint_range(desired));
             }
-            Self::Ca(_) => {}
+        }
+    }
+
+    /// Re-asserts an active `CAFrameRateRange` vote on `CADisplayLink` (for example on window
+    /// focus gain) by bouncing through `CAFrameRateRangeDefault` when `desired.is_some()` so both
+    /// `CaLinkState` and QuartzCore perform a real transition into `NSDisplayLink1`.
+    pub(super) fn reassert_promotion(&mut self, active: bool, desired: Option<FrameRateRange>) {
+        let desired = active.then_some(desired).flatten();
+        match self {
+            Self::Ca(ca) => {
+                if desired.is_some() {
+                    ca.set_desired_range(None);
+                }
+                ca.set_desired_range(desired);
+            }
+            Self::Cv { promotion, .. } => {
+                promotion.sync(promotion_hint_range(desired));
+            }
         }
     }
 
     pub(super) fn stop(&mut self) {
         match self {
-            Self::Ca(ca) => ca.set_paused(true),
+            Self::Ca(ca) => {
+                ca.set_paused(true);
+                ca.set_desired_range(None);
+            }
             Self::Cv { link, promotion } => {
                 link.stop();
                 promotion.sync(None);
@@ -231,7 +253,18 @@ pub(super) fn on_ca_tick(
     if let Some(ns) = ca_period_ns(timestamp, target_timestamp, duration) {
         callback.period_ns.store(ns, Ordering::Relaxed);
     }
+    callback.actual_period_ns.store(
+        ca_actual_interval_ns(timestamp, target_timestamp).unwrap_or(0),
+        Ordering::Relaxed,
+    );
     let media_now = current_media_time();
+    let target_lagged = target_timestamp.is_finite()
+        && target_timestamp > 0.0
+        && media_now.is_finite()
+        && target_timestamp <= media_now;
+    callback
+        .target_lagged
+        .store(target_lagged, Ordering::Relaxed);
     let fallback_ns = callback.period_ns.load(Ordering::Relaxed);
     let target_secs = resolve_ca_target_secs(
         target_timestamp,
@@ -271,29 +304,38 @@ pub(super) fn create_backend(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_tick(
     backend: Option<&NativeBackend>,
     now: Instant,
     raw_target: u64,
     raw_fired: u64,
     host_frequency: f64,
-    is_fresh: impl FnOnce(Duration, Duration) -> bool,
-) -> (Option<Instant>, bool) {
+    hw_period: Duration,
+    was_coasting: bool,
+    precise_scroll: bool,
+    ca_phase_shift: &mut bool,
+) -> CaTickResolution {
     if raw_target == 0 {
-        return (None, false);
+        return CaTickResolution {
+            target: None,
+            stale: false,
+            phase_shifted: false,
+            tick_age_us: 0,
+            raw_lead_us: 0,
+        };
     }
     match backend {
-        Some(NativeBackend::Ca(_)) => {
-            let media_now = current_media_time();
-            let age = media_tick_age(media_now, f64::from_bits(raw_fired));
-            let target = media_target_time(now, media_now, f64::from_bits(raw_target));
-            let lead = target.saturating_duration_since(now);
-            if is_fresh(age, lead) {
-                (Some(target), false)
-            } else {
-                (None, true)
-            }
-        }
+        Some(NativeBackend::Ca(_)) => resolve_ca_tick(
+            now,
+            current_media_time(),
+            raw_target,
+            raw_fired,
+            hw_period,
+            was_coasting,
+            precise_scroll,
+            ca_phase_shift,
+        ),
         Some(NativeBackend::Cv { .. }) | None => {
             let host_now = CVGetCurrentHostTime();
             let age = if raw_fired != 0 && host_now >= raw_fired {
@@ -303,10 +345,35 @@ pub(super) fn resolve_tick(
             };
             let target = target_time(now, host_now, raw_target, host_frequency);
             let lead = target.saturating_duration_since(now);
-            if is_fresh(age, lead) {
-                (Some(target), false)
+            let tick_age_us = age.as_micros().min(u128::from(u32::MAX)) as u32;
+            let raw_lead_us = if host_frequency.is_finite() && host_frequency > 0.0 {
+                let delta_us = if raw_target >= host_now {
+                    (raw_target - host_now) as f64 / host_frequency * 1_000_000.0
+                } else {
+                    -((host_now - raw_target) as f64 / host_frequency * 1_000_000.0)
+                };
+                delta_us
+                    .round()
+                    .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
             } else {
-                (None, true)
+                0
+            };
+            if tick_is_fresh_for_scroll(age, lead, hw_period, was_coasting, precise_scroll) {
+                CaTickResolution {
+                    target: Some(target),
+                    stale: false,
+                    phase_shifted: false,
+                    tick_age_us,
+                    raw_lead_us,
+                }
+            } else {
+                CaTickResolution {
+                    target: None,
+                    stale: true,
+                    phase_shifted: false,
+                    tick_age_us,
+                    raw_lead_us,
+                }
             }
         }
     }

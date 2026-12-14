@@ -261,7 +261,7 @@ pub(in crate::render) fn apply_gpu_experimental_features(
 }
 
 fn invalidate_prewarm_for_pipeline_cache() {
-    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
     {
         use super::super::pipelines::vulkan_cache::{EnvOverride, parse_env_override};
         static OVERRIDE: std::sync::OnceLock<EnvOverride> = std::sync::OnceLock::new();
@@ -288,10 +288,10 @@ fn invalidate_prewarm_for_pipeline_cache() {
 /// Call with `false` before [`prewarm_gpu`], [`crate::warm_gpu`], [`crate::warm_gpu_cache`],
 /// or [`crate::App::run`] (or use [`crate::App::pipeline_cache`]) to disable persistent Vulkan
 /// pipeline caching process-wide. Explicit `RUNE_PIPELINE_CACHE=on` / `RUNE_PIPELINE_CACHE=off`
-/// overrides this setting. On Android and Linux (when not overridden by `RUNE_PIPELINE_CACHE`),
-/// changing the flag discards any prewarmed or parked GPU built under the previous setting; live
-/// devices keep their current cache state. Ignored on macOS, Windows, non-Vulkan backends, and
-/// the web.
+/// overrides this setting. On Android, Linux, and macOS (when not overridden by
+/// `RUNE_PIPELINE_CACHE`), changing the flag restarts or discards any prewarmed or parked GPU
+/// built under the previous setting; live devices keep their current cache state. Ignored on
+/// Windows, backends without `wgpu::Features::PIPELINE_CACHE`, and the web.
 ///
 /// # Example
 ///
@@ -327,6 +327,7 @@ pub(crate) fn reopen_prewarm() {
 /// redundant, or evicted `wgpu::Instance`, so `wgpu-hal` `log::*` callbacks never execute under
 /// this mutex.
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
 static MADE_INSTANCES: std::sync::Mutex<Vec<((wgpu::Backends, u64), bool, wgpu::Instance)>> =
     std::sync::Mutex::new(Vec::new());
 
@@ -436,6 +437,7 @@ pub(super) const fn allow_linux_lazy_gl_for_display(presented: bool, display_gen
 
 /// Builds the base `wgpu::InstanceDescriptor`, attaching the active Linux display handle when
 /// `backends` includes `Backends::GL` so Wayland and X11 EGL surfaces configure cleanly.
+#[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
 pub(super) fn base_instance_descriptor(backends: wgpu::Backends) -> wgpu::InstanceDescriptor {
     #[cfg(target_os = "linux")]
     if backends.contains(wgpu::Backends::GL)
@@ -448,6 +450,64 @@ pub(super) fn base_instance_descriptor(backends: wgpu::Backends) -> wgpu::Instan
     wgpu::InstanceDescriptor::new_without_display_handle()
 }
 
+/// Whether Android explicitly opted into `wgpu::InstanceFlags::DEBUG` via `WGPU_DEBUG` (truthy /
+/// `"1"` / `"true"`, matching pinned `wgpu-types` where `"0"` disables and non-empty non-falsy
+/// values enable) or `WGPU_INSTANCE_FLAGS` (case-insensitive token match for `"DEBUG"`).
+#[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
+fn android_debug_opt_in(
+    wgpu_debug: Option<&str>,
+    wgpu_instance_flags: Option<&str>,
+) -> bool {
+    let debug_env = wgpu_debug.is_some_and(|raw| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty()
+            && trimmed != "0"
+            && !trimmed.eq_ignore_ascii_case("false")
+            && !trimmed.eq_ignore_ascii_case("off")
+            && !trimmed.eq_ignore_ascii_case("no")
+    });
+    let flags_env = wgpu_instance_flags.is_some_and(|raw| {
+        raw.split(|c: char| matches!(c, ',' | '|' | ';' | '+' | ':') || c.is_ascii_whitespace())
+            .any(|token| token.eq_ignore_ascii_case("DEBUG"))
+    });
+    debug_env || flags_env
+}
+
+/// Resolves the `wgpu::InstanceFlags` for a new Rune instance from wgpu's build-config default.
+///
+/// Always strips `VALIDATION_INDIRECT_CALL` (Rune issues no indirect draws or dispatches) and sets
+/// `ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER` when `allow_noncompliant` is true. Desktop and Web
+/// targets keep their build-config `InstanceFlags` unchanged without reading environment
+/// overrides.
+///
+/// On Android, strips `DEBUG` by default so debug APKs do not enable `VK_EXT_debug_utils` and
+/// invoke `vkSetDebugUtilsObjectNameEXT` on every labelled resource, which triggers `SIGSEGV`
+/// inside Android Vulkan drivers and shims that advertise the extension without an initialized
+/// object-name table (#6788). `VALIDATION` is kept untouched, and Android developers can still
+/// opt back into `DEBUG` by setting `WGPU_DEBUG` (e.g. `1` / `true`) or naming `DEBUG` in
+/// `WGPU_INSTANCE_FLAGS`.
+#[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
+pub(super) fn resolve_instance_flags(
+    mut flags: wgpu::InstanceFlags,
+    is_android: bool,
+    allow_noncompliant: bool,
+    wgpu_debug: Option<&str>,
+    wgpu_instance_flags: Option<&str>,
+) -> wgpu::InstanceFlags {
+    flags.remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+    if is_android {
+        if android_debug_opt_in(wgpu_debug, wgpu_instance_flags) {
+            flags.insert(wgpu::InstanceFlags::DEBUG);
+        } else {
+            flags.remove(wgpu::InstanceFlags::DEBUG);
+        }
+    }
+    if allow_noncompliant {
+        flags.insert(wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER);
+    }
+    flags
+}
+
 /// Looks up or creates a cached native `wgpu::Instance`, scoping Linux GL-capable instances to
 /// the active display handle generation so Vulkan-only and lazy GL instances never collide,
 /// windowed apps bind to Wayland/X11 EGL, and headless work uses surfaceless EGL.
@@ -456,6 +516,7 @@ pub(super) fn base_instance_descriptor(backends: wgpu::Backends) -> wgpu::Instan
 /// so `wgpu-hal` `log::*` hooks triggered during `wgpu::Instance::new` never run under the cache
 /// lock.
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
 pub(super) fn cached_wgpu_instance(
     backends: wgpu::Backends,
     unlimited_vulkan: bool,
@@ -621,3 +682,7 @@ mod experimental_tests;
 #[cfg(test)]
 #[path = "policy/linux_gl_tests.rs"]
 mod linux_gl_policy_tests;
+
+#[cfg(test)]
+#[path = "policy/instance_flags_tests.rs"]
+mod instance_flags_tests;

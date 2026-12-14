@@ -9,7 +9,7 @@ mod window;
 extern "C" {
     #[wasm_bindgen(js_name = isMac)]
     fn is_mac() -> bool;
-    fn mount(canvas: &web_sys::HtmlCanvasElement, callback: &js_sys::Function, embedded: bool, fit_height: bool, document: bool, test_id_attr: &str, automation: bool, click_through_empty: bool, preserve_host_focus: bool) -> JsValue;
+    fn mount(canvas: &web_sys::HtmlCanvasElement, callback: &js_sys::Function, embedded: bool, fit_height: bool, document: bool, test_id_attr: &str, automation: bool, click_through_empty: bool, preserve_host_focus: bool, fast_callback: &js_sys::Function) -> JsValue;
     #[wasm_bindgen(js_name = syncClickThrough)]
     fn sync_click_through(handle: &JsValue, capture: bool, rects: &[f32]);
     #[wasm_bindgen(js_name = syncRuneFocus)]
@@ -58,7 +58,7 @@ extern "C" {
     #[wasm_bindgen(js_name = syncCaret)]
     pub(super) fn sync_caret(handle: &JsValue, x: f32, y: f32, w: f32, h: f32);
     #[wasm_bindgen(js_name = syncVisualViewport)]
-    fn sync_visual_viewport(handle: &JsValue, top: f32, bottom: f32, layout_height: f32, app_handles_keyboard: bool);
+    fn sync_visual_viewport(handle: &JsValue, top: f32, bottom: f32, layout_height: f32, app_handles_keyboard: bool, displaced: bool);
     #[wasm_bindgen(js_name = cancelIme)]
     pub(super) fn cancel_ime(handle: &JsValue);
     #[wasm_bindgen(js_name = syncFamilies)]
@@ -68,7 +68,7 @@ extern "C" {
     #[wasm_bindgen(js_name = hideMenu)]
     pub(super) fn hide_menu(handle: &JsValue);
     #[wasm_bindgen(js_name = performanceNow)]
-    fn performance_now() -> f64;
+    pub(super) fn performance_now() -> f64;
     #[wasm_bindgen(js_name = scheduleTouchHoldConfirm)]
     fn schedule_touch_hold_confirm(handle: &JsValue, attempt: u32);
     #[wasm_bindgen(js_name = cancelTouchHoldConfirm)]
@@ -128,7 +128,9 @@ pub(super) enum CopyStamp {
 
 pub(super) struct Bridge {
     pub(super) handle: JsValue,
+    _panic_cleanup: super::panic_hook::CleanupGuard,
     _callback: Closure<dyn FnMut(String)>,
+    _fast_callback: Closure<dyn FnMut(u8, u32, f32, f32)>,
     dispose_viewport: js_sys::Function,
     pub(super) mods: ModifiersState, pub(super) is_mac: bool,
     pub(super) control_click: bool,
@@ -141,9 +143,10 @@ pub(super) struct Bridge {
     scroll_x: Vec<(String, f32, bool)>,
     /// The IME area the page's text field was last put at.
     pub(super) caret: Option<[f32; 4]>,
-    /// Latest resolved visual viewport sample, last synced unzoomed bridge band, and keyboard tracker.
-    visual_viewport: Option<web_math::viewport_keyboard::WebVisualViewport>, visual_viewport_sent: Option<[f32; 3]>, app_handles_keyboard_sent: bool,
+    /// Latest resolved visual viewport sample, last synced unzoomed bridge band + displacement flag, and keyboard tracker.
+    visual_viewport: Option<web_math::viewport_keyboard::WebVisualViewport>, visual_viewport_sent: Option<([f32; 3], bool)>, app_handles_keyboard_sent: bool,
     embedded_viewport: bool, viewport_kb: web_math::viewport_keyboard::WebViewportKeyboard,
+    pub(super) device_scale: f32, pub(super) pinch_scale: f32,
     /// `Tx::announce`'s calls the page's live regions have said.
     announced: u32,
     /// Explicit state machine scheduling deferred/off-rAF mirror flushes.
@@ -180,16 +183,49 @@ impl Bridge {
         running: std::rc::Weak<RefCell<Option<Running>>>, window: Arc<Window>,
         mode: Mode<'_>) -> Self {
         let Mode { embedded, fit_height, document, test_id_attr, automation, click_through_empty, preserve_host_focus } = mode;
+        let device_scale = web_math::viewport_keyboard::sanitize_device_scale(window.scale_factor() as f32);
+        let fast_running = running.clone();
+        let fast_window = window.clone();
+        let fast_callback = Closure::new(move |tag: u8, arg0: u32, x: f32, y: f32| {
+            if super::panic_hook::is_panicked() { return; }
+            let Some(running) = fast_running.upgrade() else { return };
+            // A DOM event fired synchronously by page JavaScript Rune called mid-frame is dropped
+            // rather than re-entering.
+            let Ok(mut running) = running.try_borrow_mut() else { return };
+            if let Some(r) = &mut *running
+                && super::frame::run_with_island_recovery(r, &fast_window, crate::PanicPhase::Handler, |r| {
+                    r.input_fast_event(tag, arg0, x, y, &fast_window)
+                }) == Some(true)
+            {
+                fast_window.request_redraw();
+            }
+        });
         let callback = Closure::new(move |event: String| {
             if super::panic_hook::is_panicked() { return; }
             let Some(running) = running.upgrade() else { return };
             let event = zeroize::Zeroizing::new(event);
+            if let Some(vp) = dom::parse_fast_viewport(&event) {
+                let Ok(mut running) = running.try_borrow_mut() else { return };
+                if let Some(r) = &mut *running
+                    && super::frame::run_with_island_recovery(r, &window, crate::PanicPhase::Handler, |r| {
+                        r.apply_fast_viewport(vp, &window)
+                    }) == Some(true)
+                {
+                    window.request_redraw();
+                }
+                return;
+            }
             if let Ok(mut event) = serde_json::from_str(&event) {
                 // A DOM event fired synchronously by page JavaScript Rune called mid-frame (a
                 // same-tab router tearing the route down) is dropped rather than re-entering.
                 let Ok(mut running) = running.try_borrow_mut() else { return };
-                let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Handler);
-                if let Some(r) = &mut *running && r.input_event(&mut event, &window) { window.request_redraw(); }
+                if let Some(r) = &mut *running
+                    && super::frame::run_with_island_recovery(r, &window, crate::PanicPhase::Handler, |r| {
+                        r.input_event(&mut event, &window)
+                    }) == Some(true)
+                {
+                    window.request_redraw();
+                }
             }
         });
         // A page's canvas is sized by its style and reports no safe area: the page lays out
@@ -197,10 +233,19 @@ impl Bridge {
         let dispose_viewport = platform::viewport(canvas, callback.as_ref().unchecked_ref(), embedded || document);
         let click_through_empty = web_math::click_through::resolve_click_through_empty(click_through_empty, document);
         let preserve_host_focus = web_math::focus_policy::resolve_preserve_host_focus(preserve_host_focus, document);
-        let handle = mount(canvas, callback.as_ref().unchecked_ref(), embedded, fit_height, document, test_id_attr, automation, click_through_empty, preserve_host_focus);
-        Self { handle, _callback: callback, dispose_viewport, mods: ModifiersState::empty(), is_mac: is_mac(), control_click: false,
+        let handle = mount(canvas, callback.as_ref().unchecked_ref(), embedded, fit_height, document, test_id_attr, automation, click_through_empty, preserve_host_focus, fast_callback.as_ref().unchecked_ref());
+        let cleanup_viewport = dispose_viewport.clone();
+        let cleanup_handle = handle.clone();
+        let _panic_cleanup = super::panic_hook::register_cleanup(move || {
+            cleanup_viewport.call0(&JsValue::NULL).ok();
+            destroy(&cleanup_handle);
+        });
+        Self { handle, _panic_cleanup, _callback: callback, _fast_callback: fast_callback, dispose_viewport, mods: ModifiersState::empty(), is_mac: is_mac(), control_click: false,
             mirror: Default::default(), a11y: Default::default(), copy_cache: String::new(), copy_stamp: CopyStamp::Unchecked, fit_height, document, page: None, scroll_x: Vec::new(), caret: None,
-            visual_viewport: None, visual_viewport_sent: None, app_handles_keyboard_sent: false, embedded_viewport: embedded || document, viewport_kb: Default::default(), announced: 0,
+            visual_viewport: None, visual_viewport_sent: None, app_handles_keyboard_sent: false, embedded_viewport: embedded || document, viewport_kb: Default::default(),
+            device_scale,
+            pinch_scale: web_math::viewport_keyboard::sanitize_pinch_scale(platform::visual_viewport_scale()),
+            announced: 0,
             a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), media_keys: false, autoscroll: false,
             preserve_host_focus, rune_focused: false, click_through: web_math::click_through::ClickThroughSync::new(click_through_empty),
             touch_selection: Default::default() }
@@ -283,8 +328,9 @@ impl Running {
         if self.sync_focused_in_canvas_input(focus) { return; }
         self.input.sync_rune_focus_state(web_math::focus_policy::has_rune_focus(self.app.rt()));
         self.sync_touch_hold();
+        let dismiss_keyboard = self.app.rt_mut().take_keyboard_dismiss_request();
         let (reset, caret) = crate::input::host_events::ime_sync_state(self.app.rt_mut());
-        if reset {
+        if reset || dismiss_keyboard {
             cancel_ime(&self.input.handle);
         }
         // The page's text field sits at the caret in window points, so an input method's
@@ -296,9 +342,16 @@ impl Running {
         // While a finger is still down, wait for the touch release (`TouchPhase::Ended`, which
         // calls `sync_input(true)` inside the `touchend` gesture) instead of focusing the hidden
         // input prematurely from a mid-tap `requestAnimationFrame` outside any user gesture.
-        let defer_touch_sync = !focus && self.app.rt().touching();
-        if !defer_touch_sync && (self.app.rt().web_context(&mut self.input.mirror) || reset) {
+        // An explicit scroll-drag keyboard dismissal (`KeyboardDismissMode`) bypasses deferral and
+        // clears the mirror immediately so `bridge.js` blurs the active hidden input proxy.
+        if dismiss_keyboard {
+            self.input.mirror = Default::default();
             self.input.sync_mirror();
+        } else {
+            let defer_touch_sync = !focus && self.app.rt().touching();
+            if !defer_touch_sync && (self.app.rt().web_context(&mut self.input.mirror) || reset) {
+                self.input.sync_mirror();
+            }
         }
         let next_stamp = match self.app.rt().web_copy_stamp() {
             Some(rev) => CopyStamp::Active { owner: CopyOwner::Main, rev },
@@ -323,15 +376,15 @@ impl Running {
         }
         let autoscroll = rt.autoscroll_active();
         if self.input.autoscroll != autoscroll { self.input.autoscroll = autoscroll; sync_autoscroll(&self.input.handle, autoscroll); }
-        let bridge_band = self.input.visual_viewport.filter(|v| !v.zoomed).map(|v| v.band);
+        let bridge_visual = self.input.visual_viewport.filter(|v| !v.zoomed).map(|v| (v.band, v.displaced));
         let app_handles_keyboard = rt.keyboard_inset_read();
-        if bridge_band != self.input.visual_viewport_sent
+        if bridge_visual != self.input.visual_viewport_sent
             || self.input.app_handles_keyboard_sent != app_handles_keyboard
         {
-            self.input.visual_viewport_sent = bridge_band;
+            self.input.visual_viewport_sent = bridge_visual;
             self.input.app_handles_keyboard_sent = app_handles_keyboard;
-            let [top, bottom, layout_h] = bridge_band.unwrap_or([0.0; 3]);
-            sync_visual_viewport(&self.input.handle, top, bottom, layout_h, app_handles_keyboard);
+            let ([top, bottom, layout_h], displaced) = bridge_visual.unwrap_or(([0.0; 3], false));
+            sync_visual_viewport(&self.input.handle, top, bottom, layout_h, app_handles_keyboard, displaced);
         }
         let (sans, mono) = rt.font_families();
         if !self.input.document && (self.input.families.0 != sans || self.input.families.1 != mono) {
@@ -372,7 +425,7 @@ impl Running {
             }
             self.input.scroll_x = next;
         }
-        if focus && !matches!(self.app.rt().native_view_focus_owner(), crate::native_view::focus::KeyboardOwner::Hosted { .. }) {
+        if focus && !dismiss_keyboard && !matches!(self.app.rt().native_view_focus_owner(), crate::native_view::focus::KeyboardOwner::Hosted { .. }) {
             activate(&self.input.handle);
         }
         self.sync_pointer_lock();
@@ -409,7 +462,18 @@ impl Running {
     }
 
     pub(super) fn set_surface_viewport(&mut self, viewport: (f32, f32), scale: f32) {
+        let prev_h = self.app.rt().window_viewport().1;
         self.app.rt_mut().set_viewport(viewport, scale); self.in_canvas.manager.set_canvas_size(viewport, scale);
         if self.input.viewport_kb.on_surface_resize(viewport.0, viewport.1) { self.app.rt_mut().clear_web_resized_viewport(); }
+        if web_math::viewport_keyboard::should_follow_caret_on_surface_resize(
+            prev_h,
+            viewport.1,
+            self.input.embedded_viewport,
+            hover_none(),
+            self.app.rt().web_has_text_proxy_focus(),
+            self.input.viewport_kb.is_keyboard_resized(),
+        ) {
+            self.app.rt_mut().request_caret_follow();
+        }
     }
 }

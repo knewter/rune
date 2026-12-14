@@ -19,6 +19,7 @@ impl Renderer {
         index: usize,
         meta: StandalonePageMeta,
         #[cfg(not(target_arch = "wasm32"))] uploader_key: Option<u64>,
+        is_new_append: bool,
         dropped_or_replaced: &mut bool,
     ) -> bool {
         let key = (meta.source_id, meta.mip_level, meta.generation, meta.gpu_alloc_id);
@@ -34,6 +35,10 @@ impl Renderer {
         {
             let view_mip = meta.mip_level - uploaded.base_mip;
             images.mark_standalone_page_uploaded(index);
+            if !images.is_gpu_budget_active() {
+                let active = images.active_gpu_slot_ptrs();
+                crate::upload::worker::touch_active_for_device(dev_key, &active, rune_core::time::now());
+            }
             self.ensure_shared_standalone_entry(
                 meta.source_id,
                 uploaded.texture.clone(),
@@ -50,7 +55,8 @@ impl Renderer {
                     .as_ref()
                     .is_some_and(|(t, _)| *t == uploaded.texture);
             if !same_binding {
-                *dropped_or_replaced |= self.unbind_image_page(index);
+                let replaced = self.unbind_image_page(index);
+                *dropped_or_replaced |= replaced;
                 let bind = Self::image_bind_group_mip(
                     device,
                     &self.bind_layout,
@@ -74,7 +80,11 @@ impl Renderer {
                 {
                     st.ref_count = st.ref_count.saturating_add(1);
                 }
-                self.layers.bump_image_version(index);
+                if is_new_append && !replaced {
+                    self.layers.bump_image_version_preserving_uvs(index);
+                } else {
+                    self.layers.bump_image_version(index);
+                }
                 self.layers.sync_uploaded_image_slots(index, images);
                 self.layers.invalidate_caches_for_image_page(index);
                 self.layers.bump_image_page_content(index);
@@ -100,7 +110,7 @@ impl Renderer {
                 images.request_standalone_reload(index);
                 return true;
             };
-            let total_mips = if rune_image::gpu_budget_active() {
+            let total_mips = if images.is_gpu_budget_active() {
                 upload.mip_count().min(meta.mip_count as usize)
             } else {
                 upload.mip_count()
@@ -152,10 +162,10 @@ impl Renderer {
                     );
                 }
             }
-            if rune_image::gpu_budget_active() {
+            if images.is_gpu_budget_active() {
                 let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
                 let logical_bytes = crate::residency::texture_logical_bytes(&texture);
-                let control = crate::upload::head_control::ManagedHeadTexture::new(
+                let control = crate::upload::head_control::ManagedHeadTexture::new_control(
                     texture.clone(),
                     None,
                     self.device_key.as_u64(),
@@ -195,7 +205,8 @@ impl Renderer {
             && self.uploads.block_images.mip_levels[index] == view_mip
             && self.images[index].as_ref().is_some_and(|(t, _)| *t == tex);
         if !same_binding {
-            *dropped_or_replaced |= self.unbind_image_page(index);
+            let replaced = self.unbind_image_page(index);
+            *dropped_or_replaced |= replaced;
             let bind = Self::image_bind_group_mip(
                 device,
                 &self.bind_layout,
@@ -219,7 +230,11 @@ impl Renderer {
             {
                 st.ref_count = st.ref_count.saturating_add(1);
             }
-            self.layers.bump_image_version(index);
+            if is_new_append && !replaced {
+                self.layers.bump_image_version_preserving_uvs(index);
+            } else {
+                self.layers.bump_image_version(index);
+            }
             self.layers.sync_uploaded_image_slots(index, images);
             self.layers.invalidate_caches_for_image_page(index);
             self.layers.bump_image_page_content(index);

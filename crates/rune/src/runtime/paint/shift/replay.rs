@@ -10,12 +10,15 @@ fn intern_inh_cold(nodes: &[Node], inh_scratch: &[Inh], inh_cold: &mut Vec<InhCo
     }
     let parent_cold = nodes[idx].parent().map_or(0, |p| inh_scratch[p].cold);
     if parent_cold != 0 && inh_cold.get(parent_cold as usize - 1) == Some(&val) {
-        parent_cold
-    } else {
-        let next_idx = inh_cold.len() as u32 + 1;
-        inh_cold.push(val);
-        next_idx
+        return parent_cold;
     }
+    let start = inh_cold.len().saturating_sub(8);
+    if let Some(off) = inh_cold[start..].iter().rposition(|c| *c == val) {
+        return (start + off) as u32 + 1;
+    }
+    let next_idx = inh_cold.len() as u32 + 1;
+    inh_cold.push(val);
+    next_idx
 }
 
 #[inline(always)]
@@ -47,7 +50,14 @@ pub(in crate::runtime::paint::keep) fn remap_kept_inh_cold_one(
 /// count from the previous frame, applying `plan`'s translation when scroll-shifting.
 pub(in crate::runtime::paint::keep) fn copy_kept_visible(rt: &mut RuntimeCore, r: PaintRec, b: KeepBases, glyph_count: &mut usize, plan: Option<&ShiftPlan>) {
     copy_prev_slices(rt, r, b[0], b[1], plan.map(|p| [p.ddx, p.ddy]));
-    if let Some(plan) = plan { layers::shift_instances(&mut rt.instances[b[0]..], plan); }
+    if let Some(plan) = plan {
+        layers::shift_instances(&mut rt.instances[b[0]..], plan);
+        if plan.edge_clipped {
+            for q in &mut rt.instances[b[0]..] {
+                q.clip = intersect(q.clip, plan.outer_paint_clip);
+            }
+        }
+    }
     let k = &mut rt.paint.keep;
     let r_pages = r.pages(&k.prev_rec_extras);
     if r_pages[1] > r_pages[0] {
@@ -60,6 +70,61 @@ pub(in crate::runtime::paint::keep) fn copy_kept_visible(rt: &mut RuntimeCore, r
         k.images.extend_from_slice(&k.prev_images[r_imgs[0] as usize..r_imgs[1] as usize]);
     }
     *glyph_count += r.glyphs as usize;
+}
+
+/// Computes `(inh_full, inh_base)` for a shifted descendant `idx` (`d > 0`) from its
+/// already-shifted parent state `cpinh` and `cp_cold`.
+///
+/// Reuses `recorded_base` without copying `InhCold`, comparing against `InhCold::DEFAULT`, or
+/// rehashing its ~60 fields whenever nothing hashed into `inh_base` changed across the shift
+/// (no sticky band, `snap_layer == 0`, no moved inner rounded mask, and no non-uniform
+/// compensated scroll residual update).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn shifted_child_inh_keys(
+    nodes: &[Node],
+    has_sticky: bool,
+    sticky_frame: &inh::StickyFrameTable,
+    pixel_snap: &pixel_snap::Glides,
+    inh_clips: &[([f32; 4], [f32; 4])],
+    inh_cold: &[InhCold],
+    idx: usize,
+    cpinh: &Inh,
+    cp_cold: &InhCold,
+    recorded_base: u64,
+    base_kept: bool,
+) -> (u64, u64) {
+    let cp_clips = inh::resolve_inh_clips(cpinh, inh_clips, inh_cold);
+    if base_kept {
+        let full = inh_key_from_base(
+            recorded_base,
+            [cpinh.dx, cpinh.dy, cpinh.rigid[0], cpinh.rigid[1]],
+            [cp_cold.scroll_dy_err, cp_cold.scroll_rigid_err],
+            [cp_cold.snap_steady[0], cp_cold.snap_contain[0], 0.0, 0.0],
+            cp_cold.group_rect,
+            cp_clips.0,
+            cp_clips.1,
+            cp_cold.fade_origin,
+            cp_cold.paint_fade_origin,
+        );
+        #[cfg(debug_assertions)]
+        {
+            let mut cold = *cp_cold;
+            cold.first_fade = 1.0;
+            let is_default_cold = cold == InhCold::DEFAULT;
+            debug_assert_eq!(
+                (full, recorded_base),
+                inh_keys_for(nodes, has_sticky, sticky_frame, pixel_snap, idx, cpinh, cp_clips, &cold, is_default_cold),
+                "paint shift: node {idx} kept inh_base diverged from inh_keys_for",
+            );
+        }
+        (full, recorded_base)
+    } else {
+        let mut cold = *cp_cold;
+        cold.first_fade = 1.0;
+        let is_default_cold = cold == InhCold::DEFAULT;
+        inh_keys_for(nodes, has_sticky, sticky_frame, pixel_snap, idx, cpinh, cp_clips, &cold, is_default_cold)
+    }
 }
 
 /// Executes a scroll-translated subtree copy from `o..o+len` into `i..end`.
@@ -91,12 +156,16 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
     let has_hover = (plan.flags & INNER_HOVER) != 0;
     let has_self_contain = (plan.contain & contain::CONTAIN_SELF) != 0;
     let has_sticky = rt.tree.has_sticky;
-    let (mut last_cold, mut last_clip, mut layer_end, mut self_contain_end) = ((0u32, 0u32), (0u16, 0u16), 0usize, 0usize);
-    // The last base key `inh_keys_for_copy` made, for the next node whose parent shares it.
-    let mut base_memo = None;
+    let (mut last_cold, mut last_clip, mut last_sticky, mut layer_end, mut round_end, mut self_contain_end) = ((0u32, 0u32), (0u16, 0u16), (0u16, 0u16), 0usize, 0usize, 0usize);
     for d in 0..len {
         if has_layer && (k.prev_shift[o + d].flags & SELF_LAYER) != 0 {
             layer_end = layer_end.max((k.prev[o + d].end as usize).saturating_sub(o));
+        }
+        if shift_round {
+            let nv = &rt.tree.nodes[i + d].vis;
+            if nv.clip_radius.is_some() || nv.clip_corners.is_some() {
+                round_end = round_end.max((k.prev[o + d].end as usize).saturating_sub(o));
+            }
         }
         if has_self_contain
             && rt.tree.nodes[i + d].vis.cold.get().and_then(|vc| vc.paint_contain)
@@ -124,6 +193,7 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
         let new_drawn = shift_drawn(k.drawn[old_idx], &h, &plan, s, pow2, (&rt.scene, &rt.tree.nodes[idx], row_h));
         rt.paint.drawn[idx] = new_drawn;
         let shift_contain_x = plan.ddx != 0.0 && (plan.contain_x_shifted || d < self_contain_end);
+        let shift_node_round = shift_round && d < round_end;
         // A node that took its parent's cold state last paint and has no hover of its own takes
         // it again: its only change, the hover group's rect, is the parent's new one, and every
         // other change below is the same for both (they shared it, and any scroll error the
@@ -160,13 +230,13 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
                     cold.snap_steady[0] = shift_offset(cold.snap_steady[0], plan.ddx, s, pow2);
                     cold.snap_contain[0] = shift_offset(cold.snap_contain[0], plan.ddx, s, pow2);
                 }
-                if shift_round {
+                if shift_node_round {
                     layers::shift_rounded_mask(&mut cold.rounded, plan.shift_x, plan.shift_y);
                 }
                 let kept = if h.cold == 0 { InhCold::DEFAULT } else { rt.paint.inh_cold[h.cold as usize - 1] };
                 debug_assert!(kept == cold, "node {idx} shares its parent's cold state");
             }
-        } else if has_hover || shift_round || plan.group_rect_moved || plan.fade_origin_changed || shift_contain_x || cold_opt.is_some() {
+        } else if has_hover || shift_node_round || plan.group_rect_moved || plan.fade_origin_changed || shift_contain_x || cold_opt.is_some() {
             #[cfg(test)]
             if has_hover {
                 super::cold_compares::note();
@@ -193,7 +263,7 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
                 cold.snap_steady[0] = shift_offset(cold.snap_steady[0], plan.ddx, s, pow2);
                 cold.snap_contain[0] = shift_offset(cold.snap_contain[0], plan.ddx, s, pow2);
             }
-            if shift_round {
+            if shift_node_round {
                 layers::shift_rounded_mask(&mut cold.rounded, plan.shift_x, plan.shift_y);
             }
             h.cold = if cold == InhCold::DEFAULT {
@@ -256,8 +326,14 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
         rt.paint.inh_scratch[idx] = h;
 
         if has_sticky {
-            let sf = k.sticky_frame[old_idx];
-            rt.scroll.sticky_frame.set(idx, [sf[0], sf[1], sf[2] + plan.ddy, sf[3] + plan.ddy, sf[4], sf[5], sf[6] + plan.ddx, sf[7] + plan.ddx]);
+            rt.scroll.sticky_frame.copy_shifted_one(
+                idx,
+                old_idx,
+                &k.sticky_frame,
+                plan.ddx,
+                plan.ddy,
+                &mut last_sticky,
+            );
         }
     }
     if plan.mode == ShiftMode::Visible && plan.recompute_drawn_y {
@@ -303,17 +379,17 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
             } else {
                 let parent_idx = rt.tree.nodes[idx].parent().unwrap();
                 let mut cpinh = rt.paint.inh_scratch[parent_idx];
-                let mut cp_cold = if cpinh.cold == 0 { InhCold::DEFAULT } else { rt.paint.inh_cold[cpinh.cold as usize - 1] };
-                cp_cold.first_fade = 1.0;
-                let is_default_cold = cp_cold == InhCold::DEFAULT;
+                let cp_cold = if cpinh.cold == 0 { &InhCold::DEFAULT } else { &rt.paint.inh_cold[cpinh.cold as usize - 1] };
                 let origin = crate::runtime::motion::growth_rows::virtual_growth_origin_in(&rt.tree.nodes, &rt.motion, &rt.commit.virtuals, idx);
                 let row_dy = (f64::from(rt.paint.row_dy.get(idx).copied().unwrap_or(0.0)) + origin) as f32;
                 cpinh.dy += row_dy;
                 cpinh.grow_rigid(row_dy);
-                let cp_clips = inh::resolve_inh_clips(&cpinh, &rt.paint.inh_clips, &rt.paint.inh_cold);
-                let (full, base) = inh_keys_for_copy(&mut base_memo, &rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, &rt.paint.pixel_snap, idx, &cpinh, cp_clips, &cp_cold, is_default_cold, cpinh.cold);
-                #[cfg(debug_assertions)]
-                debug_assert_eq!((full, base), inh_keys_for(&rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, &rt.paint.pixel_snap, idx, &cpinh, cp_clips, &cp_cold, is_default_cold), "node {idx}'s memoized copy keys");
+                let round_moved = shift_round && cp_cold.rounded.is_some() && (plan.shift_x != 0.0 || plan.shift_y != 0.0);
+                let base_kept = !has_sticky && cp_cold.snap_layer == 0 && !round_moved;
+                let (full, base) = shifted_child_inh_keys(
+                    &rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, &rt.paint.pixel_snap,
+                    &rt.paint.inh_clips, &rt.paint.inh_cold, idx, &cpinh, cp_cold, ps.inh_base, base_kept,
+                );
                 ps.inh_base = base;
                 full
             }
@@ -343,29 +419,37 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
                 ps.origin = [cpinh.dx, cpinh.dy, cpinh.rigid[0], cpinh.rigid[1]];
                 inh_key_from_base(ps.inh_base, ps.origin, cp_err, [plan.outer_snap_steady_x, plan.outer_snap_contain_x, 0.0, 0.0], plan.outer_group_rect, plan.outer_clip, plan.outer_paint_clip, plan.outer_fade_origin, plan.outer_paint_fade_origin)
             } else {
-                let mut cp_cold = if cpinh.cold == 0 { InhCold::DEFAULT } else { rt.paint.inh_cold[cpinh.cold as usize - 1] };
-                cp_cold.first_fade = 1.0;
-                let mut cold_as_stored = true;
-                if rdy != 0.0 {
-                    if cp_cold.in_scroll && (cp_cold.scroll_dy_err != 0.0 || cp_cold.scroll_rigid_err != 0.0 || grid(rdy, s) != rdy) {
-                        cold_as_stored = false;
-                        inh::add_f32_err(&mut cpinh.dy, &mut cp_cold.scroll_dy_err, rdy);
-                        inh::add_f32_err(&mut cpinh.rigid[1], &mut cp_cold.scroll_rigid_err, rdy);
-                    } else {
-                        cpinh.dy += rdy;
-                        cpinh.grow_rigid(rdy);
-                    }
-                }
-                ps.origin = [cpinh.dx, cpinh.dy, cpinh.rigid[0], cpinh.rigid[1]];
-                let is_default_cold = cp_cold == InhCold::DEFAULT;
-                let cp_clips = inh::resolve_inh_clips(&cpinh, &rt.paint.inh_clips, &rt.paint.inh_cold);
-                let (full, base) = if cold_as_stored {
-                    inh_keys_for_copy(&mut base_memo, &rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, &rt.paint.pixel_snap, idx, &cpinh, cp_clips, &cp_cold, is_default_cold, cpinh.cold)
+                let cp_cold_ref = if cpinh.cold == 0 { &InhCold::DEFAULT } else { &rt.paint.inh_cold[cpinh.cold as usize - 1] };
+                let round_moved = shift_round && cp_cold_ref.rounded.is_some() && (plan.shift_x != 0.0 || plan.shift_y != 0.0);
+                let scroll_err_kept = rdy == 0.0
+                    && f32_same(cpinh.dy, plan.new_dy)
+                    && f32_same(cpinh.rigid[1], plan.new_rigid_y)
+                    && f64_same(cp_cold_ref.scroll_dy_err, plan.new_scroll_dy_err)
+                    && f64_same(cp_cold_ref.scroll_rigid_err, plan.new_scroll_rigid_err);
+                let base_kept = !has_sticky && cp_cold_ref.snap_layer == 0 && !round_moved && scroll_err_kept;
+                let (full, base) = if base_kept {
+                    ps.origin = [cpinh.dx, cpinh.dy, cpinh.rigid[0], cpinh.rigid[1]];
+                    shifted_child_inh_keys(
+                        &rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, &rt.paint.pixel_snap,
+                        &rt.paint.inh_clips, &rt.paint.inh_cold, idx, &cpinh, cp_cold_ref, ps.inh_base, true,
+                    )
                 } else {
-                    inh_keys_for(&rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, &rt.paint.pixel_snap, idx, &cpinh, cp_clips, &cp_cold, is_default_cold)
+                    let mut cp_cold = *cp_cold_ref;
+                    if rdy != 0.0 {
+                        if cp_cold.in_scroll && (cp_cold.scroll_dy_err != 0.0 || cp_cold.scroll_rigid_err != 0.0 || grid(rdy, s) != rdy) {
+                            inh::add_f32_err(&mut cpinh.dy, &mut cp_cold.scroll_dy_err, rdy);
+                            inh::add_f32_err(&mut cpinh.rigid[1], &mut cp_cold.scroll_rigid_err, rdy);
+                        } else {
+                            cpinh.dy += rdy;
+                            cpinh.grow_rigid(rdy);
+                        }
+                    }
+                    ps.origin = [cpinh.dx, cpinh.dy, cpinh.rigid[0], cpinh.rigid[1]];
+                    shifted_child_inh_keys(
+                        &rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, &rt.paint.pixel_snap,
+                        &rt.paint.inh_clips, &rt.paint.inh_cold, idx, &cpinh, &cp_cold, ps.inh_base, false,
+                    )
                 };
-                #[cfg(debug_assertions)]
-                debug_assert_eq!((full, base), inh_keys_for(&rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, &rt.paint.pixel_snap, idx, &cpinh, cp_clips, &cp_cold, is_default_cold), "node {idx}'s memoized copy keys");
                 ps.inh_base = base;
                 full
             }
@@ -418,6 +502,7 @@ fn recompute_shifted_hit_y(
             (rect[1], rect[3]) = (y0, y1);
         }
     }
+    rt.hit.sync_recorded_packed_hit_rects_from(bases[1]);
     for (id, rect) in &mut rt.hit.wheel_hits[bases[2]..] {
         if let Some([y0, y1]) = node_y(*id, false) {
             (rect[1], rect[3]) = (y0, y1);

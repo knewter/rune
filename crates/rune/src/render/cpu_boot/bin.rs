@@ -239,9 +239,10 @@ fn plan_layers_inner(
             let cache = i.params[3] == 1.0;
             let additive = i.layer_blend() == crate::render::Blend::PlusLighter;
             let blend_mode = i.layer_blend_mode();
+            let isolated = i.layer_isolated();
             let additive_parent = parent.is_some_and(|p| plans[p].additive);
             let hole = if cache { [0.0; 4] } else { i.radii };
-            let flat = !cache && i.layer_fade_stops().is_none() && opacity == 1.0 && !additive && !additive_parent && blend_mode.is_normal() && i.fade[3] == 0
+            let flat = !cache && i.layer_fade_stops().is_none() && opacity == 1.0 && !additive && !additive_parent && blend_mode.is_normal() && !isolated && i.fade[3] == 0
                 && is_scissor_clip(i.clip, i.fade) && hole[3] == 0.0;
             let turn = if hidden { None } else { quarter(i) };
             let free = turn.is_some() || parent_free;
@@ -279,16 +280,24 @@ fn plan_layers_inner(
                 if !(raw_t[2] > raw_t[0] && raw_t[3] > raw_t[1]) { l.show = Show::Hidden; continue; }
                 let t = [raw_t[0].floor(), raw_t[1].floor(), raw_t[2].ceil(), raw_t[3].ceil()];
                 let turned = turn_rect(t, cs, pivot);
-                let c = [o.clip[0].max(o.limit[0]), o.clip[1].max(o.limit[1]), o.clip[2].min(o.limit[2]), o.clip[3].min(o.limit[3])];
-                let raw_s = [turned[0].max(c[0]).max(0.0), turned[1].max(c[1]).max(0.0),
-                    turned[2].min(c[2]).min(viewport.0 as f32), turned[3].min(c[3]).min(viewport.1 as f32)];
+                let (c, raw_s) = if let Some(p) = open.last().filter(|p| p.free) {
+                    let c = [o.clip[0].max(p.frame[0]), o.clip[1].max(p.frame[1]), o.clip[2].min(p.frame[2]), o.clip[3].min(p.frame[3])];
+                    (c, [turned[0].max(c[0]), turned[1].max(c[1]), turned[2].min(c[2]), turned[3].min(c[3])])
+                } else {
+                    let c = [o.clip[0].max(o.limit[0]), o.clip[1].max(o.limit[1]), o.clip[2].min(o.limit[2]), o.clip[3].min(o.limit[3])];
+                    (c, [turned[0].max(c[0]).max(0.0), turned[1].max(c[1]).max(0.0), turned[2].min(c[2]).min(viewport.0 as f32), turned[3].min(c[3]).min(viewport.1 as f32)])
+                };
                 if !(c[2] > c[0] && c[3] > c[1] && raw_s[2] > raw_s[0] && raw_s[3] > raw_s[1]) {
                     l.show = Show::Hidden; continue;
                 }
                 let shown = [raw_s[0].floor(), raw_s[1].floor(), raw_s[2].ceil(), raw_s[3].ceil()];
                 l.bounds = [shown[0] as i32, shown[1] as i32, shown[2] as i32, shown[3] as i32];
                 l.turn = Some(Turn { cs, pivot, target: [t[0] as i32, t[1] as i32, t[2] as i32, t[3] as i32] });
-                if let Some(p) = open.last_mut().filter(|p| !p.cache) { union(&mut p.edges, turned[0], turned[1], turned[2], turned[3]); }
+                let child_blends = !l.blend_mode.is_normal();
+                if let Some(p) = open.last_mut() {
+                    if !p.cache { union(&mut p.edges, turned[0], turned[1], turned[2], turned[3]); }
+                    if child_blends && plans[p.at].show == Show::Flat { plans[p.at].show = Show::Render; }
+                }
                 continue;
             }
             let raw_vis = if plans[o.at].show == Show::Hidden {
@@ -325,7 +334,13 @@ fn plan_layers_inner(
                 l.edges = l.bounds;
             }
             if edges[2] <= edges[0] || edges[3] <= edges[1] || (o.cache && (vis[2] <= vis[0] || vis[3] <= vis[1])) { l.show = Show::Hidden; }
-            if l.show != Show::Hidden && let Some(p) = open.last_mut().filter(|p| !p.cache) { union(&mut p.edges, edges[0], edges[1], edges[2], edges[3]); }
+            if l.show == Show::Hidden { l.bounds = [0; 4]; l.vis = [0; 4]; }
+            let child_visible = l.show != Show::Hidden;
+            let child_blends = child_visible && !l.blend_mode.is_normal();
+            if child_visible && let Some(p) = open.last_mut() {
+                if !p.cache { union(&mut p.edges, edges[0], edges[1], edges[2], edges[3]); }
+                if child_blends && plans[p.at].show == Show::Flat { plans[p.at].show = Show::Render; }
+            }
         }
         _ => if let Some(o) = open.last_mut() {
             if o.cache { continue; }

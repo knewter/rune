@@ -56,9 +56,9 @@ impl RuntimeCore {
                 self.dispatch_physical(app, event, fallback, logical_modifier, one)
             }
             Action::FocusControl(path) => {
-                self.set_focus(app, Some(path), false);
+                let changed = self.set_focus(app, Some(path), false);
                 one.local_only = true;
-                true
+                changed
             }
             Action::HoverFocus(path) => match path {
                 Some(path) => {
@@ -222,7 +222,7 @@ impl RuntimeCore {
                 }
                 true
             }
-            Action::Press(path, button, touch, point) => {
+            Action::Press(path, button, touch, point, clicks) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_press.clone()) else {
                     return false;
                 };
@@ -230,10 +230,11 @@ impl RuntimeCore {
                 one.button = button;
                 one.touch_tap = touch;
                 one.press_point = point.map(Box::new);
+                one.press_clicks = clicks;
                 f(app.states(), one);
                 true
             }
-            Action::DoublePress(path, touch, point) => {
+            Action::DoublePress(path, touch, point, clicks) => {
                 let Some(f) = self
                     .node(&path)
                     .and_then(|n| n.handlers.on_double_press.clone())
@@ -243,10 +244,11 @@ impl RuntimeCore {
                 log_event!(self, "double press {path}");
                 one.touch_tap = touch;
                 one.press_point = point.map(Box::new);
+                one.press_clicks = clicks;
                 f(app.states(), one);
                 true
             }
-            Action::MiddlePress(path, point) => {
+            Action::MiddlePress(path, point, clicks) => {
                 let Some(f) = self
                     .node(&path)
                     .and_then(|n| n.handlers.on_middle_press.clone())
@@ -256,10 +258,11 @@ impl RuntimeCore {
                 log_event!(self, "middle press {path}");
                 one.button = crate::PointerButton::Middle;
                 one.press_point = point.map(Box::new);
+                one.press_clicks = clicks;
                 f(app.states(), one);
                 true
             }
-            Action::ModifiedPress(path, mods, touch, point) => {
+            Action::ModifiedPress(path, mods, touch, point, clicks) => {
                 let Some(i) = self
                     .live_index(&path)
                     .filter(|&i| self.allowed(i) && !self.node_disabled(i))
@@ -277,6 +280,7 @@ impl RuntimeCore {
                 one.button = crate::PointerButton::Primary;
                 one.touch_tap = touch;
                 one.press_point = point.map(Box::new);
+                one.press_clicks = clicks;
                 f(app.states(), one);
                 true
             }
@@ -292,38 +296,40 @@ impl RuntimeCore {
                 f(app.states(), button, point, one);
                 true
             }
-            Action::Link(path, k, button) => {
+            Action::Link(path, k, button, touch, point, clicks) => {
                 one.button = button;
+                one.touch_tap = touch;
+                one.press_point = point.map(Box::new);
+                one.press_clicks = clicks;
                 self.press_link(app, &path, k, one)
             }
-            Action::LinkSecondary(path, k, point) => {
+            Action::LinkSecondary(path, k, point, from_pointer, clicks) => {
+                if from_pointer {
+                    one.button = crate::PointerButton::Secondary;
+                    one.touch_tap = point.touch();
+                    one.press_point = Some(Box::new(point));
+                    one.press_clicks = clicks;
+                }
                 self.secondary_press_link_or_menu(app, &path, k, point, one)
             }
             Action::LinkHover(path, url, rect, pressing) => {
                 one.pressing = pressing;
                 self.dispatch_link_hover(app, &path, url.as_deref(), rect, one)
             }
-            Action::SecondaryPress(path, point) => {
+            Action::SecondaryPress(path, point, clicks) => {
                 let Some(n) = self.node(&path).filter(|n| !self.is_exiting(n.id)) else {
                     return false;
                 };
                 if let Some(f) = n.handlers.on_secondary_press.clone() {
                     log_event!(self, "secondary press {path}");
+                    one.press_clicks = clicks;
                     f(app.states(), point, one);
                     true
                 } else {
                     self.open_image_menu_at(app, &path, point.window_x, point.window_y)
                 }
             }
-            Action::SecondaryRepost { inner } => {
-                let SecondaryRepost {
-                    modal,
-                    outer,
-                    down,
-                    up,
-                } = *inner;
-                self.run_secondary_repost(app, &modal, outer.as_deref(), down, up, one)
-            }
+            Action::SecondaryRepost { inner } => self.run_secondary_repost(app, *inner, one),
             Action::Drag(path, mut d, button) | Action::DragRepeat(path, mut d, button) => {
                 let gone = (d.phase == Phase::Up)
                     .then(|| self.pointer.take_drag_gone(&path))
@@ -507,59 +513,16 @@ impl RuntimeCore {
                     }
                     return false;
                 }
-                let hook = self.focused_input().and_then(|i| i.paste.clone());
+                #[cfg(not(any(target_os = "android", test)))]
+                let commit_content = false;
                 self.mark_wasm_own_pills(&mut content);
-                let own_pills = content.has_own_pills();
-                #[cfg(any(target_os = "android", test))]
-                let mut field_accepted = false;
-                let into_field = |mut state: crate::states::States<'_>,
-                                  access: &crate::el::EditFn,
-                                  tx: &mut Tx| {
-                    #[cfg(any(target_os = "android", test))]
-                    if commit_content && access(state.reborrow()).is_none_or(|e| e.is_secure()) {
-                        return EditOutcome::default();
-                    }
-                    if hook.is_some_and(|hook| hook(state.reborrow(), &content, tx)) {
-                        #[cfg(any(target_os = "android", test))]
-                        {
-                            field_accepted = true;
-                        }
-                        return EditOutcome::default();
-                    }
-                    let Some(edit) = access(state) else {
-                        return EditOutcome::default();
-                    };
-                    // A rich field keeps the paste's formatting. The HTML was sanitised when it
-                    // was read, and `from_html` keeps only its own safe subset anyway.
-                    if let Some(html) = content.html()
-                        && edit.is_rich()
-                        && !edit.is_secure()
-                    {
-                        #[cfg(any(target_os = "android", test))]
-                        {
-                            field_accepted = true;
-                        }
-                        return if own_pills {
-                            edit.paste_html_with_pills(html, content.text())
-                        } else {
-                            edit.paste_html(html, content.text())
-                        };
-                    }
-                    if !content.has_plain() {
-                        return EditOutcome::default();
-                    }
-                    #[cfg(any(target_os = "android", test))]
-                    {
-                        field_accepted = true;
-                    }
-                    edit.paste(content.text())
-                };
-                if !self.focused_input_read_only() && self.with_focused_state(app, into_field, one)
-                {
+                let (pasted, _field_accepted) =
+                    self.paste_into_focused_field(app, &content, commit_content, one);
+                if pasted {
                     log_event!(self, "paste field");
                     #[cfg(any(target_os = "android", test))]
                     {
-                        self.edit.last_paste_accepted = field_accepted;
+                        self.edit.last_paste_accepted = _field_accepted;
                     }
                     true
                 } else {
@@ -620,7 +583,7 @@ impl RuntimeCore {
                 true
             }
             Action::Focus(path, x, y) => self.focus_input(app, path, x, y, one),
-            Action::FieldMenu(path, at, local) => self.field_menu(app, path, at, local, one),
+            Action::FieldMenu(path, at, local, from_touch) => self.field_menu(app, path, at, local, from_touch, one),
             Action::HandleDrag(x, y) => self.drag_field_handle_view(app, x, y),
             Action::TextDrag(drop) => self.run_text_drag_drop(app, *drop, one),
             Action::Blur => {

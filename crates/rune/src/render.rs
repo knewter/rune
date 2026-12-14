@@ -12,6 +12,8 @@ use crate::text::Atlas;
 mod device;
 mod facade;
 mod gpu_loss;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use gpu_loss::DIAGNOSTIC_TEST_LOCK;
 pub(crate) mod loss_latch;
 mod offscreen;
 pub mod pipeline_cache;
@@ -37,7 +39,6 @@ pub(crate) mod gpu_events;
 pub mod residency {
     pub use rune_render::residency::*;
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn publish_frame_residency_if_enabled(
         renderer: &super::Renderer,
@@ -154,6 +155,7 @@ pub use rune_core::{Blend, BlendMode};
 #[cfg(test)]
 pub(crate) use rune_render::{ATLAS_PAGE0_START_ROWS, ATLAS_START_ROWS};
 pub use rune_render::CLIP_WGSL;
+#[cfg(any(feature = "cpu-boot", test))]
 pub(crate) use rune_render::CONTINUOUS_K;
 #[doc(hidden)]
 pub use rune_render::DXBC_PINNED_KINDS;
@@ -182,7 +184,10 @@ pub(crate) use rune_render::backdrop_blur_visible;
 pub use rune_render::builtin_wgsl_hash;
 pub(crate) use rune_render::corner_extent;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use rune_render::{CopyRingTarget, ScrollBlit, damage_restore_via_copy, scroll_blit_fits};
+pub(crate) use rune_render::{
+    CopyRingTarget, ScrollBlit, damage_restore_via_copy, damage_supports_scroll_blit,
+    scroll_blit_fits,
+};
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub(crate) use rune_render::flush_pipeline_cache_async;
 pub(crate) use rune_render::PaintSurfaceDraw;
@@ -207,7 +212,42 @@ pub(crate) use rune_render::report_pinned;
 pub use rune_render::draw::compact_glyph::glyph_compact_abi_hash;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
+pub use rune_render::backdrop_blur::filter::backdrop_filter_composite_abi_hash;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub use rune_render::backdrop_blur::filter_composite_wgsl;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub use rune_render::layers::affine::source as affine_layer_wgsl;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
 pub use rune_render::layers::blur_atlas::blur_atlas_abi_hash;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub use rune_render::layers::mask::{layer_mask_abi_hash, source as layer_mask_wgsl};
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub use rune_render::layers::cutout::{cutout_abi_hash, source as cutout_wgsl};
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub use rune_render::layers::drop_shadow::{
+    ALPHA_BLUR_WGSL as drop_shadow_alpha_blur_wgsl,
+    composite_source as drop_shadow_composite_wgsl,
+    drop_shadow_alpha_blur_abi_hash,
+    drop_shadow_composite_abi_hash,
+};
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub use rune_render::layers::motion_blur::{motion_blur_abi_hash, source as motion_blur_wgsl};
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub use rune_render::layers::scroll_fade_blur::{
+    composite_source as scroll_fade_blur_composite_wgsl,
+    pass1_source as scroll_fade_blur_pass1_wgsl,
+    scroll_fade_blur_composite_abi_hash,
+    scroll_fade_blur_pass1_abi_hash,
+};
+pub(crate) use rune_render::BlurCohortSlot;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub use rune_render::uber_shader_identity;
@@ -225,7 +265,7 @@ pub use rune_render::{
     KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_LAYER, KIND_LAYER_END, KIND_RADIAL, KIND_RECT,
     KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, Kind, LayerSpec, LedgerSummary, LogicalGlyphStats,
     MIN_COMPACT_GLYPH_RUN, MemoryDomain, NO_CLIP, OwnerResidency, ResidencyLedger, ResourceOwner,
-    SharedAllocation, SharedHandleKey, UploadPrefixRejectReasons, UploadPrefixStats,
+    SharedAllocation, SharedHandleKey, SplitFailure, UploadPrefixRejectReasons, UploadPrefixStats,
     WIDE_INSTANCE_BYTES, WindowResidency, classify_logical_instances, mip_chain_bytes,
     pack_clip_radii, pack_fade, residency_ledger_snapshot, residency_tracking_enabled,
     set_residency_tracking, texture_logical_bytes, unpack_clip_radii, unpack_fade,
@@ -308,6 +348,74 @@ pub struct Renderer {
     pub(crate) core: rune_render::RendererCore,
     /// Host GPU instance, adapter, and callback state attached once per renderer setup.
     pub(self) gpu_host: Option<gpu_loss::GpuHost>,
+}
+
+impl Renderer {
+    #[doc(hidden)]
+    pub fn make_compact_glyph_unfaded(&self, device: &wgpu::Device) {
+        self.core.make_compact_glyph_unfaded(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_compact_glyph_lcd_unfaded(&self, device: &wgpu::Device) {
+        self.core.make_compact_glyph_lcd_unfaded(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_compact_glyph_lcd_gray(&self, device: &wgpu::Device) {
+        self.core.make_compact_glyph_lcd_gray(device);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)]
+    pub fn make_image_fast(&self, device: &wgpu::Device) {
+        self.core.make_image_fast(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_backdrop_filter_composite(&self, device: &wgpu::Device) {
+        self.core.make_backdrop_filter_composite(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_affine_layer(&self, device: &wgpu::Device) {
+        self.core.make_affine_layer(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_layer_mask(&self, device: &wgpu::Device) {
+        self.core.make_layer_mask(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_scroll_fade_blur_pass1(&self, device: &wgpu::Device) {
+        self.core.make_scroll_fade_blur_pass1(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_scroll_fade_blur_composite(&self, device: &wgpu::Device) {
+        self.core.make_scroll_fade_blur_composite(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_drop_shadow_alpha_blur(&self, device: &wgpu::Device) {
+        self.core.make_drop_shadow_alpha_blur(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_drop_shadow_composite(&self, device: &wgpu::Device) {
+        self.core.make_drop_shadow_composite(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_cutout(&self, device: &wgpu::Device) {
+        self.core.make_cutout(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_motion_blur(&self, device: &wgpu::Device) {
+        self.core.make_motion_blur(device);
+    }
 }
 
 #[cfg(test)]

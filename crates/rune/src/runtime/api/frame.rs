@@ -33,6 +33,21 @@ impl<S: 'static> Runtime<S> {
         out
     }
 
+    /// Advances one frame `gap` seconds after the previous frame using the same
+    /// `FrameClock` cap (`250 ms`) that real window hosts apply across stalls, hitches, or
+    /// covered gaps: the logical app clock advances by the full `gap`, while animation time
+    /// advances by at most `250 ms` (charging `catch_up` to running motion before commits and
+    /// `dt` to all motion after).
+    #[inline(always)]
+    pub fn frame_after_gap(&mut self, gap: f64) -> bool {
+        self.drain_headless_handle_updates();
+        let out = self.with_scoped_driver(|core, app| core.frame_after_gap(app, gap));
+        self.drain_headless_shared_windows();
+        self.run_headless_on_ready();
+        self.poll_headless_quit_cleanup();
+        out
+    }
+
     #[inline(always)]
     pub(crate) fn frame_split(&mut self, catch_up: f64, dt: f64) -> bool {
         self.drain_headless_handle_updates();
@@ -142,6 +157,10 @@ impl<S: 'static> Runtime<S> {
     pub(crate) fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] {
         self.core().backdrop_filters()
     }
+    #[inline]
+    pub(crate) fn presence_blur_cohort(&self) -> &[crate::render::BlurCohortSlot] {
+        self.core().presence_blur_cohort()
+    }
 
     /// Snapshot of per-window [`RetainedRegion`](crate::RetainedRegion) splice, fallback, and
     /// live-subscription counters.
@@ -244,19 +263,7 @@ impl<S: 'static> Runtime<S> {
     /// at once.
     #[inline(always)]
     pub fn next_wake(&self) -> Option<std::time::Duration> {
-        let deadline = self.wake_deadline()?;
-        if !deadline.is_finite() {
-            return None;
-        }
-        let left = deadline - self.clock();
-        if !left.is_finite() {
-            return None;
-        }
-        if left <= 0.0 {
-            return Some(std::time::Duration::ZERO);
-        }
-        let wait = std::time::Duration::try_from_secs_f64(left).unwrap_or(std::time::Duration::MAX);
-        Some(wait.max(std::time::Duration::from_nanos(1)))
+        self.core().next_wake_duration(self.wake_deadline())
     }
 
     /// The native window or overlay's frame counts; `None` headless.
@@ -444,10 +451,10 @@ impl<S: 'static> Runtime<S> {
 
     /// Zero-allocation per-window CPU/GPU resource residency snapshot across all 8 Rune owners.
     ///
-    /// Native hosts populate GPU owners when per-frame tracking is enabled via
-    /// [`crate::render::set_residency_tracking`] or on rest/trim. On `wasm32` web and headless
-    /// sessions without a GPU host snapshot, GPU owners report `0` bytes while `CpuGlyphAtlas`
-    /// reflects live CPU glyph-atlas residency.
+    /// Native and `wasm32` web GPU hosts populate GPU owners when per-frame tracking is enabled via
+    /// [`crate::render::set_residency_tracking`] or on rest/trim. On headless or CPU-only sessions
+    /// without a GPU host snapshot, GPU owners report `0` bytes while `CpuGlyphAtlas` reflects
+    /// live CPU glyph-atlas residency.
     #[inline]
     pub fn residency_snapshot(&self) -> crate::render::WindowResidency {
         self.core().residency_snapshot()
@@ -457,7 +464,7 @@ impl<S: 'static> Runtime<S> {
     ///
     /// Populated on demand via [`crate::Tx::read_gpu_resources`], on rest/trim, and on every drawn
     /// frame when [`crate::render::set_residency_tracking`] is enabled. Returns `None` when no GPU
-    /// snapshot has been published yet (headless, `wasm32`, or after GPU loss).
+    /// snapshot has been published yet (headless, CPU-only, or after GPU loss).
     #[inline]
     pub fn gpu_resource_usage(&self) -> Option<crate::render::GpuResourceUsage> {
         self.core().gpu_resource_usage()
@@ -473,6 +480,63 @@ impl<S: 'static> Runtime<S> {
 }
 
 impl crate::runtime::RuntimeCore {
+    #[inline(never)]
+    pub(crate) fn frame_after_gap(&mut self, app: &mut dyn AppDriver, gap: f64) -> bool {
+        let gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
+        let step = crate::frame::clock::split(gap, self.animating);
+        self.clock += (gap - step.total()).max(0.0);
+        self.frame_split(app, step.catch_up, step.dt)
+    }
+
+    #[inline(never)]
+    pub(crate) fn set_wall_time_core(&mut self, at: crate::time::SystemTime) {
+        let clock = self.clock;
+        self.frame.set_virtual_wall_time(at, clock);
+    }
+
+    #[inline(never)]
+    pub(crate) fn advance_wall_time_core(&mut self, by: std::time::Duration) {
+        let clock = self.clock;
+        self.frame.advance_virtual_wall_time(by, clock);
+    }
+
+    #[inline(never)]
+    pub(crate) fn wall_time_core(&self) -> crate::time::SystemTime {
+        self.frame.wall_now(self.clock)
+    }
+
+    #[inline(never)]
+    pub(crate) fn set_system_caret_blink_secs(&mut self, period: Option<(f64, f64)>) {
+        let timing = period.and_then(|(on, off)| {
+            crate::platform::caret_blink::CaretBlinkTiming::from_secs(on, off)
+        });
+        self.set_system_caret_blink(timing);
+    }
+
+    #[inline(never)]
+    pub(crate) fn system_caret_blink_secs(&self) -> Option<(f64, f64)> {
+        self.host
+            .system_caret_blink()
+            .map(crate::platform::caret_blink::CaretBlinkTiming::as_secs_pair)
+    }
+
+    #[inline(never)]
+    pub(crate) fn next_wake_duration(&self, deadline: Option<f64>) -> Option<std::time::Duration> {
+        let deadline = deadline?;
+        if !deadline.is_finite() {
+            return None;
+        }
+        let left = deadline - self.clock;
+        if !left.is_finite() {
+            return None;
+        }
+        if left <= 0.0 {
+            return Some(std::time::Duration::ZERO);
+        }
+        let wait = std::time::Duration::try_from_secs_f64(left).unwrap_or(std::time::Duration::MAX);
+        Some(wait.max(std::time::Duration::from_nanos(1)))
+    }
+
     /// Nondestructive cumulative `LayoutBoundary` remount admission and seven blocker counters
     /// tagged with this runtime's internal producer identity (excluding last-commit visit fields).
     #[cfg(any(test, not(target_arch = "wasm32")))]

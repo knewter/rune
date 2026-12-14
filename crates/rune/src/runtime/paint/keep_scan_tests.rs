@@ -34,7 +34,7 @@ fn idx(rt: &Runtime<State>, key: &str) -> usize {
     rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap()
 }
 
-fn assert_same(copy: &Runtime<State>, fresh: &Runtime<State>, label: &str) {
+fn assert_same<S: 'static>(copy: &Runtime<S>, fresh: &Runtime<S>, label: &str) {
     assert_eq!(bytemuck::cast_slice::<Instance, u8>(&copy.core().instances), bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances), "{label}: instances differ");
     assert_eq!(copy.core().marks, fresh.core().marks, "{label}: marks differ");
     assert_eq!(copy.core().hit.hits, fresh.core().hit.hits, "{label}: hits differ");
@@ -685,5 +685,311 @@ fn keep_begin_same_topo_and_consolidated_keep_copy_match_fresh_paint() {
             "step={step}: sticky_frame differs"
         );
         assert_eq!(copy.core().paint.drawn, fresh.core().paint.drawn, "step={step}: drawn differs");
+    }
+}
+#[test]
+fn scan_dynamic_excl_matches_dynamic_ok_and_sticky_ancestors_reuse_with_holds() {
+    use crate::runtime::motion::reveal_phase::{FadingUnit, RevealPhase};
+    use crate::runtime::motion::tracks::RetreatingShadow;
+    use crate::runtime::paint::cache_layer::ScaleSettle;
+
+    fn sticky_view(_: &(), _: &mut Cx<()>) -> El {
+        let mut list = col()
+            .key("vp")
+            .size(220.0, 140.0)
+            .scroll(crate::ScrollSpec::default())
+            .child(
+                el().key("hdr")
+                    .w_full()
+                    .h(20.0)
+                    .fill(Color::WHITE)
+                    .sticky_top(0.0),
+            );
+        for i in 0..8usize {
+            list = list.child(
+                el().key(format!("row-{i}"))
+                    .w_full()
+                    .h(24.0)
+                    .fill(Color::WHITE),
+            );
+        }
+        col()
+            .w_full()
+            .h_full()
+            .child(
+                el().key("spin")
+                    .size(12.0, 12.0)
+                    .fill(Color::WHITE)
+                    .looping(LoopSpec::rotation(1.0)),
+            )
+            .child(list)
+    }
+
+    let mut copy = Runtime::new((), sticky_view, (240.0, 200.0), Env::new(true, 1.0));
+    let mut fresh = Runtime::new((), sticky_view, (240.0, 200.0), Env::new(true, 1.0));
+    copy.set_paint_keep_strict(true);
+    copy.set_paint_keep_copies(true);
+    copy.frame(0.0);
+    fresh.frame(0.0);
+    copy.frame(1.0 / 60.0);
+    fresh.frame(1.0 / 60.0);
+
+    let find = |rt: &Runtime<()>, key: &str| {
+        rt.core()
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some(key))
+            .unwrap()
+    };
+    let (r0, r1, r2, r3, r4, r5, vp) = (
+        find(&copy, "row-0"),
+        find(&copy, "row-1"),
+        find(&copy, "row-2"),
+        find(&copy, "row-3"),
+        find(&copy, "row-4"),
+        find(&copy, "row-5"),
+        find(&copy, "vp"),
+    );
+
+    // 1. Direct exhaustive parity between O(K) `prepare_scan_ctx` + `own_and_dynamic` and
+    //    ground-truth `dynamic_ok` across all 5 sparse exclusion sources simultaneously.
+    for rt in [&mut copy, &mut fresh] {
+        let id0 = rt.core().tree.nodes[r0].id;
+        let id1 = rt.core().tree.nodes[r1].id;
+        let id2 = rt.core().tree.nodes[r2].id;
+        let p3 = rt.core().tree.nodes[r3].path.to_string();
+        let p4 = rt.core().tree.nodes[r4].path.to_string();
+        let pvp = rt.core().tree.nodes[vp].path.to_string();
+
+        rt.core_mut().motion.set_reveal_for_test(
+            id0,
+            RevealPhase::Fading {
+                shown: 4,
+                prefix_hash: 0,
+                words: vec![FadingUnit::new(0, 0.0, 1.0)],
+            },
+        );
+        rt.core_mut()
+            .paint
+            .static_scales
+            .insert(id1, ScaleSettle::Still(1.0));
+        rt.core_mut().motion.retreating_shadows.insert(
+            id2,
+            vec![RetreatingShadow {
+                slot: 0,
+                alpha_cast: false,
+                shadow: crate::el::Shadow {
+                    x: 0.0,
+                    y: 2.0,
+                    blur: 4.0,
+                    spread: 0.0,
+                    color: Color::BLACK,
+                    inset: false,
+                },
+            }],
+        );
+        rt.core_mut().motion.insert_fold_header(id2, p3);
+        rt.core_mut().scroll.requests.step(
+            crate::runtime::scroll::requests::Event::Arrive(
+                crate::runtime::scroll::requests::Request::Capture(
+                    crate::runtime::scroll::sticky::Keep {
+                        path: p4.clone(),
+                        viewport: pvp,
+                        was: 20.0,
+                        virtual_row: None,
+                        hold: Some(crate::runtime::scroll::sticky::Hold {
+                            path: p4,
+                            inset: 0.0,
+                            just_finished_give: false,
+                            just_finished_shut_frames: 0,
+                        }),
+                        fallbacks: Vec::new(),
+                        explicit: false,
+                    },
+                ),
+            ),
+        );
+    }
+
+    for f in &mut copy.core_mut().paint.keep.scan_flags {
+        *f &= SCAN_FITS;
+    }
+    let ctx = super::prepare_scan_ctx(copy.core_mut());
+    for &excluded in &[r1, r2, r3, r4] {
+        assert_ne!(
+            copy.core().paint.keep.scan_flags[excluded] & SCAN_DYNAMIC_EXCL,
+            0,
+            "node {excluded} must be pre-marked with SCAN_DYNAMIC_EXCL"
+        );
+    }
+    assert!(
+        !super::own_and_dynamic(copy.core(), &ctx, r0).1,
+        "fading reveal node r0 must be excluded by own_and_dynamic"
+    );
+    assert_eq!(
+        copy.core().paint.keep.scan_flags[r5] & SCAN_DYNAMIC_EXCL,
+        0,
+        "unaffected sibling row-5 must stay clear of SCAN_DYNAMIC_EXCL"
+    );
+    let n = copy.core().tree.nodes.len();
+    for i in 0..n {
+        let (_, fast_fit) = super::own_and_dynamic(copy.core(), &ctx, i);
+        let flags = copy.core().paint.keep.scan_flags[i];
+        let oracle_fit = (flags & SCAN_FITS) != 0 && super::dynamic_ok(copy.core(), i, flags);
+        assert_eq!(
+            fast_fit, oracle_fit,
+            "node {i}: SCAN_DYNAMIC_EXCL fast path must match dynamic_ok exactly"
+        );
+    }
+
+    // 2. End-to-end strict PaintKeep frame parity with fading reveal + static_scale + sticky hold.
+    copy.frame(1.0 / 60.0);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(1.0 / 60.0);
+    assert_eq!(copy.paint_keep_mismatches(), 0);
+    assert_eq!(
+        bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
+        bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances)
+    );
+
+    // 3. `StickyFrameTable::prepare_reusing_ancestors_keyed` reuses ancestors across identical
+    //    `(nodes_gen, holds_sig)` keys and invalidates cleanly when `holds_sig` changes.
+    let mut tbl = inh::StickyFrameTable::new();
+    assert!(tbl.prepare_reusing_ancestors_keyed(8, Some((10, 42))));
+    tbl.mark_ancestor(2);
+    assert!(!tbl.prepare_reusing_ancestors_keyed(8, Some((10, 42))));
+    assert!(tbl.is_ancestor(2));
+    assert!(tbl.prepare_reusing_ancestors_keyed(8, Some((10, 99))));
+    assert!(!tbl.is_ancestor(2));
+}
+
+#[test]
+fn same_topo_structural_detection_and_end_reuse_across_commits() {
+    #[derive(Clone)]
+    struct TopoState {
+        tick: u64,
+        mode: u8,
+    }
+
+    fn view(s: &TopoState, _: &mut Cx<TopoState>) -> El {
+        let leaf = |k: &str, label: String| {
+            el().key(k)
+                .size(80.0, 20.0)
+                .fill(Color { r: 0.2, g: 0.3, b: 0.5, a: 1.0 })
+                .child(text(label))
+        };
+        let mut group_a = col().key("group-a").w_full();
+        let mut group_b = col().key("group-b").w_full();
+        match s.mode {
+            // Baseline / unchanged topology across commits (`tick` updates text only).
+            0 => {
+                group_a = group_a
+                    .child(leaf("n1", format!("A1-{}", s.tick)))
+                    .child(leaf("n2", "A2".into()));
+                group_b = group_b
+                    .child(leaf("n3", "B1".into()))
+                    .child(leaf("n4", "B2".into()));
+            }
+            // Reordered siblings (same node count, different order).
+            1 => {
+                group_a = group_a
+                    .child(leaf("n2", "A2".into()))
+                    .child(leaf("n1", format!("A1-{}", s.tick)));
+                group_b = group_b
+                    .child(leaf("n4", "B2".into()))
+                    .child(leaf("n3", "B1".into()));
+            }
+            // Reparented node (`n2` moves from `group-a` to `group-b`, same node count).
+            2 => {
+                group_a = group_a.child(leaf("n1", format!("A1-{}", s.tick)));
+                group_b = group_b
+                    .child(leaf("n2", "A2".into()))
+                    .child(leaf("n3", "B1".into()))
+                    .child(leaf("n4", "B2".into()));
+            }
+            // Inserted node (`n` grows).
+            3 => {
+                group_a = group_a
+                    .child(leaf("n1", format!("A1-{}", s.tick)))
+                    .child(leaf("n2", "A2".into()))
+                    .child(leaf("n5", "A3".into()));
+                group_b = group_b
+                    .child(leaf("n3", "B1".into()))
+                    .child(leaf("n4", "B2".into()));
+            }
+            // Deleted node (`n` shrinks).
+            _ => {
+                group_a = group_a.child(leaf("n1", format!("A1-{}", s.tick)));
+                group_b = group_b.child(leaf("n3", "B1".into()));
+            }
+        }
+        col().key("root").size(240.0, 240.0).child(group_a).child(group_b)
+    }
+
+    let oracle_ends = |nodes: &[Node]| -> Vec<u32> {
+        let n = nodes.len();
+        let mut end = vec![n as u32; n];
+        let mut open: Vec<usize> = Vec::new();
+        for i in 0..n {
+            let parent = nodes[i].parent();
+            while let Some(&r) = open.last()
+                && parent.is_none_or(|p| r > p)
+            {
+                end[r] = i as u32;
+                open.pop();
+            }
+            open.push(i);
+        }
+        end
+    };
+
+    let dt = 1.0 / 60.0;
+    let make = || Runtime::new(TopoState { tick: 0, mode: 0 }, view, (240.0, 240.0), Env::new(true, 1.0));
+    let (mut copy, mut fresh) = (make(), make());
+    copy.set_paint_keep_strict(true);
+    copy.set_paint_keep_copies(true);
+    copy.frame(0.0);
+    fresh.frame(0.0);
+
+    // Commit sequence:
+    // - 2 same-topo commits (mode 0) -> structural `same_topo == true` and `k.end` reuse
+    // - reorder siblings (mode 1) -> `same_topo == false`, full stack rebuild
+    // - off_once + reparent (mode 2) then same-topo commit (mode 2) -> stale `k.end` must NOT reuse
+    // - insert (mode 3) and delete (mode 4) -> `same_topo == false`, exact ends
+    let steps: &[(u8, bool, bool, &str)] = &[
+        (0, false, true, "commit-same-topo-1"),
+        (0, false, true, "commit-same-topo-2"),
+        (1, false, false, "reorder-siblings"),
+        (2, true, false, "off-once-reparent"),
+        (2, false, true, "post-off-once-same-topo"),
+        (2, false, true, "reparent-steady-same-topo"),
+        (3, false, false, "insert-node"),
+        (4, false, false, "delete-nodes"),
+    ];
+    for &(mode, force_off, expect_same_topo, label) in steps {
+        for rt in [&mut copy, &mut fresh] {
+            rt.update(|s, tx| {
+                s.tick += 1;
+                s.mode = mode;
+                tx.instant();
+            });
+        }
+        if force_off {
+            copy.core_mut().paint.keep.off_once = true;
+        }
+        copy.frame(dt);
+        fresh.core_mut().paint.keep.off_once = true;
+        fresh.frame(dt);
+
+        if !force_off {
+            let k = &copy.core().paint.keep;
+            assert!(k.on, "{label}: PaintKeep must be active");
+            assert_eq!(k.last_same_topo, expect_same_topo, "{label}: last_same_topo mismatch");
+            assert_eq!(k.end, oracle_ends(&copy.core().tree.nodes), "{label}: k.end diverged from stack oracle");
+            assert_eq!(k.end_nodes_gen, Some(copy.core().tree.nodes_gen()), "{label}: end_nodes_gen not synced");
+        }
+        assert_eq!(copy.paint_keep_mismatches(), 0, "{label}: strict mismatch");
+        assert_same(&copy, &fresh, label);
     }
 }

@@ -9,19 +9,22 @@
 //!    dirty rectangle stays strictly disjoint from its expanded footprint (with prefix-proven halo
 //!    and cached-pyramid exemptions below).
 //! 3. Every active non-in-place `Layer` satisfies its [`LayerPartialMode`] soundness contract:
-//!    - `DisjointOnly` (turned, `free`, blurred, motion-blurred, drop-shadowed, scroll-fade-blurred,
-//!      or enclosed in any non-pointwise ancestor): matches the previous kept frame identically and
-//!      is strictly disjoint from every dirty rectangle (in both local and transformed screen
-//!      bounds).
-//!    - `SelfContained` (axis-aligned `El::shader` with no spatial spread beyond its bounds and no
-//!      non-pointwise ancestor): when unchanged, may be disjoint or overlapped (its full offscreen
-//!      shader pass encodes before scissored composite); when added, removed, or modified, every
-//!      pixel of both old and new bounds must be completely covered by `rects` (so non-local reads
-//!      like #4369 never leave stale pixels outside `rects`).
+//!    - `DisjointOnly` (destination-sampling `ScrollFadeBlur` and effect-tagged spatial passes such
+//!      as motion-blur / drop-shadow, or any layer while `!mode.allow_layer_redraw`): matches the
+//!      previous kept frame identically and is strictly disjoint from every dirty rectangle (in
+//!      both local and transformed screen bounds).
+//!    - `SelfContained` (axis-aligned `El::shader` with no non-pointwise ancestor, plus
+//!      self-compositing spatial `Render`/`Cached` layers carrying `turn`/`free`/`blur` without
+//!      destination sampling when `mode.allow_layer_redraw` is true): when unchanged, may be
+//!      disjoint or overlapped (its full offscreen pass encodes before scissored composite); when
+//!      added, removed, or modified, every pixel of both old and new `local_bounds` and
+//!      `screen_bounds` must be completely covered by `rects` (so non-local reads like #4369 or
+//!      rotated/blurred footprints never leave stale pixels outside `rects`).
 //!    - `Pointwise` (axis-aligned `El::mask_*` or per-layer `fade_stops` with no spatial spread
 //!      and no non-pointwise ancestor): may stay partial when unchanged, when only rendered
 //!      children inside it change, or when added, removed, or parameter-modified if `rects`
 //!      completely covers both old and new bounds.
+//!
 //!    When a GPU `ScrollBlit` shift is armed (`!mode.allow_layer_redraw`), all layers fall back to
 //!    `DisjointOnly` because copied scroll regions are not redrawn.
 //!
@@ -448,7 +451,7 @@ fn blur_hits_rects(
 
 /// Non-in-place hazard snapshot captured when the retained damage texture was drawn whole (with
 /// `prefix` and blur indices kept current across committed partial frames).
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct RetainedHazards {
     pub blurs: Vec<BlurHazard>,
     pub layers: Vec<LayerHazard>,
@@ -461,6 +464,27 @@ pub struct RetainedHazards {
     /// Smallest instance index mutated by any partial frame since `pyramid_epoch` was captured
     /// (`usize::MAX` while the entire prefix through the last blur has stayed byte-identical).
     pub pyramid_dirty_from: usize,
+    /// Tracks whether the retained texture was explicitly marked `Volatile` so hot-path promotion
+    /// skips redundant Metal FFI while already `NonVolatile`.
+    #[doc(hidden)]
+    pub volatile: std::sync::atomic::AtomicBool,
+}
+
+impl Clone for RetainedHazards {
+    fn clone(&self) -> Self {
+        Self {
+            blurs: self.blurs.clone(),
+            layers: self.layers.clone(),
+            srgb_blend: self.srgb_blend,
+            fade_stops: self.fade_stops,
+            prefix: self.prefix.clone(),
+            pyramid_epoch: self.pyramid_epoch,
+            pyramid_dirty_from: self.pyramid_dirty_from,
+            volatile: std::sync::atomic::AtomicBool::new(
+                self.volatile.load(std::sync::atomic::Ordering::Relaxed),
+            ),
+        }
+    }
 }
 
 impl Default for RetainedHazards {
@@ -473,6 +497,7 @@ impl Default for RetainedHazards {
             prefix: Vec::new(),
             pyramid_epoch: None,
             pyramid_dirty_from: usize::MAX,
+            volatile: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -555,6 +580,27 @@ pub fn check_hazards_for_rects(
     Ok(())
 }
 
+/// Whether a `DisjointOnly` layer hazard is an eligible self-compositing spatial layer
+/// (`Disposition::Render`, `Disposition::Cached`, or verified self-compositing
+/// `Disposition::BlurAtlas` — all of which encode their offscreen pass before the scissored main
+/// pass and composite without sampling the destination). Explicitly checks `LayerContentSig`
+/// (`Rendered` / `Cached`), finite blur sigma, and `effect_sig == (0, 0)` so destination-sampling
+/// `ScrollFadeBlur` and external-reach effect passes (`drop_shadow`, `motion_blur`) stay strictly
+/// `DisjointOnly`.
+#[inline]
+fn is_self_compositing_spatial(l: &LayerHazard) -> bool {
+    let eligible_content = matches!(
+        l.content,
+        LayerContentSig::Rendered { .. } | LayerContentSig::Cached { .. }
+    );
+    let finite_blur = f32::from_bits(l.blur_bits).is_finite();
+    l.partial_mode == LayerPartialMode::DisjointOnly
+        && eligible_content
+        && finite_blur
+        && l.effect_sig == (0, 0)
+        && (l.turn_bits.is_some() || l.free || l.blur_bits != 0)
+}
+
 fn check_layer_hazards(
     prev: Option<&[LayerHazard]>,
     curr: &LayerHazards,
@@ -568,10 +614,12 @@ fn check_layer_hazards(
         return Err("layer");
     }
     let eff_mode = |l: &LayerHazard| {
-        if mode.allow_layer_redraw {
-            l.partial_mode
-        } else {
+        if !mode.allow_layer_redraw {
             LayerPartialMode::DisjointOnly
+        } else if is_self_compositing_spatial(l) {
+            LayerPartialMode::SelfContained
+        } else {
+            l.partial_mode
         }
     };
     let layer_hit = |l: &LayerHazard| {
@@ -702,3 +750,7 @@ pub fn check_patched_slots(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "hazards_tests.rs"]
+mod tests;

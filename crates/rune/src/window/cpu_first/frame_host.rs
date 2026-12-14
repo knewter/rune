@@ -378,11 +378,18 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
         }
         if !unchanged && !self.state.hidden {
             self.host.note_desktop_frame_presented(now, submitted);
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.state.presented {
+                crate::platform::ready_signal::note_ready(
+                    crate::platform::ready_signal::ReadySource::Presented,
+                );
+            }
         }
         crate::haptics::flush_live(self.host.app.rt_mut(), false);
         self.state.frame_scope.end();
         if unchanged {
             self.host.frame_reports.unchanged(None);
+            self.host.a11y_turn.note_unchanged();
         } else {
             let counts = settle_cache_counts(self.state.ran_loop_step, self.host.app.rt());
             self.host.frame_reports.set_cache_counts(counts);
@@ -393,7 +400,7 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
                 None,
             );
             let hidden = B::REPORT_HIDDEN && self.state.hidden;
-            self.host.frame_reports.drawn_with_present(
+            let frame_seq = self.host.frame_reports.drawn_with_present(
                 self.encoded,
                 self.encoded,
                 None,
@@ -401,6 +408,7 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
                 info.update_ms,
                 hidden,
             );
+            self.host.a11y_turn.note_drawn(frame_seq);
             self.host.app.inspect_frame();
         }
         let (animating, rests) = self.backend.settle_flags(self.host, &self.state, info);
@@ -420,13 +428,18 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
             false,
             cfg!(target_os = "macos"),
         );
-        note_cpu_frame_rest(
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+        let drew = note_cpu_frame_rest(
             &mut self.host.rest,
             self.state.hidden,
             self.state.presented,
             now,
             rest::low_memory(),
         );
+        #[cfg(target_os = "macos")]
+        if drew {
+            rest::note_active_frame_at(now);
+        }
         self.backend.after_settle(self.host, &self.state, now);
         if B::LATCH_POST_FRAME && !self.state.hidden && !self.state.resizing {
             self.host.latch_post_frame_requests(now);

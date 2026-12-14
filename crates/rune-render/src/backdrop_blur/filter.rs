@@ -254,17 +254,119 @@ pub fn filter_composite_wgsl() -> String {
 }
 
 /// Format-specialized `SourceOver` and `Add` pipelines for filtered backdrop compositing.
-pub struct FilterPipelines {
-    pub source_over: wgpu::RenderPipeline,
-    pub add: wgpu::RenderPipeline,
+pub type FilterPipelines = crate::pipelines::cache::BackdropFilterPipelines;
+
+/// Group 1 bind-group layout entries for filtered backdrop compositing (`blurred`, `smp`, and
+/// dynamic `BackdropCompositeUniform`).
+pub const fn filter_bind_entries() -> [wgpu::BindGroupLayoutEntry; 3] {
+    [
+        wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 2,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: wgpu::BufferSize::new(size_of::<BackdropCompositeUniform>() as u64),
+            },
+            count: None,
+        },
+    ]
+}
+
+/// Pipeline ABI hash for the 5x4 color-matrix filtered backdrop composite pass under Windfoil
+/// (group 0 Windfoil bindings + group 1 `filter_bind_entries` + `uber_vertex_layout` +
+/// `uber_primitive`).
+#[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
+pub const fn backdrop_filter_composite_abi_hash() -> u64 {
+    let group0 = crate::variant::windfoil_bind_entries();
+    let group1 = filter_bind_entries();
+    crate::metallib::multi_group_descriptor_hash(
+        &[group0.as_slice(), group1.as_slice()],
+        &crate::metallib::uber_vertex_layout(),
+        crate::metallib::uber_primitive(),
+        0,
+    )
+}
+
+fn filter_from_wgsl(device: &wgpu::Device, wgsl: &str) -> crate::dxbc::Shaders {
+    crate::dxbc::Shaders::from_wgsl(device, Some("backdrop blur filter composite"), wgsl)
+}
+
+fn make_filter_shaders(
+    device: &wgpu::Device,
+    uber_key: crate::pipelines::cache::UberKey,
+) -> (crate::dxbc::Shaders, bool) {
+    let wgsl = filter_composite_wgsl();
+    #[cfg(target_os = "windows")]
+    let precompiled = if matches!(uber_key, crate::pipelines::cache::UberKey::Windfoil { precompiled: true }) {
+        crate::dxbc::backdrop_filter_composite(device, &wgsl)
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "windows"))]
+    let (precompiled, _) = (None::<crate::dxbc::Shaders>, uber_key);
+    let is_precompiled = precompiled.is_some();
+    #[allow(clippy::unnecessary_literal_unwrap, reason = "off Windows there is no precompiled bytecode, so the option is a literal None")]
+    let shaders = precompiled.unwrap_or_else(|| filter_from_wgsl(device, &wgsl));
+    (shaders, is_precompiled)
+}
+
+/// Compiles filtered backdrop composite directly from WGSL bypassing DXBC and
+/// `DevicePipelineCache`, for `regen_dxbc` and `pass_dxbc_is_fresh`.
+pub(crate) fn compile_wgsl_now(
+    device: &wgpu::Device,
+    uber: &wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
+) {
+    let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("backdrop blur filter"),
+        entries: &filter_bind_entries(),
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("backdrop blur filter composite"),
+        bind_group_layouts: &[Some(uber), Some(&bind_layout)],
+        immediate_size: 0,
+    });
+    let wgsl = filter_composite_wgsl();
+    let shaders = filter_from_wgsl(device, &wgsl);
+    let _ = crate::pipelines::fullscreen::fullscreen_pipeline(
+        device,
+        crate::pipelines::fullscreen::FullscreenPipeline::shaders(
+            "backdrop blur filter composite",
+            &pipeline_layout,
+            &shaders,
+            format,
+        )
+        .uber(&[Some(metallib::uber_vertex_layout())], metallib::uber_primitive())
+        .blend(crate::blend_state(Blend::SourceOver)),
+    );
 }
 
 /// Lazily allocated GPU state for filtered `BackdropBlur` records (never allocated on frames that
 /// use only plain identity `BackdropBlur`).
 pub struct BackdropFilterGpu {
+    uber_key: crate::pipelines::cache::UberKey,
     pub bind_layout: wgpu::BindGroupLayout,
     pub pipeline_layout: wgpu::PipelineLayout,
-    pub shader: Option<crate::dxbc::TrackedShader>,
+    pub shaders: Option<crate::dxbc::Shaders>,
+    #[cfg(target_os = "windows")]
+    shaders_precompiled: bool,
     pub composites: Vec<(wgpu::TextureFormat, FilterPipelines)>,
     pub uniforms: rune_staging::OwnedBuffer,
     pub capacity: usize,
@@ -274,43 +376,84 @@ pub struct BackdropFilterGpu {
 }
 
 impl BackdropFilterGpu {
-    pub fn new(device: &wgpu::Device, uber: &wgpu::BindGroupLayout) -> Self {
+    /// Initializes or loads the cached bind-group/pipeline layout and optional shader pair for
+    /// `uber_key` without allocating any GPU buffer.
+    fn init_base(
+        device: &wgpu::Device,
+        uber: &wgpu::BindGroupLayout,
+        uber_key: crate::pipelines::cache::UberKey,
+    ) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout, Option<crate::dxbc::Shaders>, bool) {
+        use crate::pipelines::cache;
+        let device_cache = cache::for_device(device);
+        let precompiled_flag = cache::pass_precompiled();
+        if let Some(c) = &device_cache
+            && let Some(base) = c.get_backdrop_filter_base(uber_key, precompiled_flag)
+        {
+            return (base.bind_layout, base.pipeline_layout, base.shaders, base.shaders_precompiled);
+        }
         let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("backdrop blur filter"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: wgpu::BufferSize::new(size_of::<BackdropCompositeUniform>() as u64),
-                    },
-                    count: None,
-                },
-            ],
+            entries: &filter_bind_entries(),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("backdrop blur filter composite"),
             bind_group_layouts: &[Some(uber), Some(&bind_layout)],
             immediate_size: 0,
         });
+        if let Some(c) = &device_cache {
+            c.put_backdrop_filter_base(
+                uber_key,
+                precompiled_flag,
+                cache::BackdropFilterBase {
+                    bind_layout: bind_layout.clone(),
+                    pipeline_layout: pipeline_layout.clone(),
+                    shaders: None,
+                    shaders_precompiled: false,
+                },
+            );
+        }
+        (bind_layout, pipeline_layout, None, false)
+    }
+
+    /// Compiles and caches filtered backdrop-blur composite pipelines for `formats` into
+    /// `DevicePipelineCache` without allocating any GPU buffer or texture, then drops shader
+    /// modules immediately.
+    pub fn warm_pipelines(
+        device: &wgpu::Device,
+        uber: &wgpu::BindGroupLayout,
+        uber_key: crate::pipelines::cache::UberKey,
+        formats: &[wgpu::TextureFormat],
+    ) {
+        let (bind_layout, pipeline_layout, mut shaders, mut shaders_precompiled) =
+            Self::init_base(device, uber, uber_key);
+        let mut seen: Vec<wgpu::TextureFormat> = Vec::with_capacity(formats.len());
+        for &format in formats {
+            if seen.contains(&format) {
+                continue;
+            }
+            seen.push(format);
+            let _ = Self::build_or_fetch_composite(
+                device,
+                uber_key,
+                &bind_layout,
+                &pipeline_layout,
+                &mut shaders,
+                &mut shaders_precompiled,
+                format,
+            );
+        }
+        drop(shaders);
+    }
+
+    pub fn new(
+        device: &wgpu::Device,
+        uber: &wgpu::BindGroupLayout,
+        uber_key: crate::pipelines::cache::UberKey,
+    ) -> Self {
+        let (bind_layout, pipeline_layout, shaders, shaders_precompiled) =
+            Self::init_base(device, uber, uber_key);
+        #[cfg(not(target_os = "windows"))]
+        let _ = shaders_precompiled;
         let capacity = MAX_BACKDROP_BLURS;
         let uniforms = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("backdrop blur filter uniforms"),
@@ -319,9 +462,12 @@ impl BackdropFilterGpu {
             mapped_at_creation: false,
         }));
         Self {
+            uber_key,
             bind_layout,
             pipeline_layout,
-            shader: None,
+            shaders,
+            #[cfg(target_os = "windows")]
+            shaders_precompiled,
             composites: Vec::new(),
             uniforms,
             capacity,
@@ -331,32 +477,149 @@ impl BackdropFilterGpu {
         }
     }
 
-    pub fn ensure_composite(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        if self.composites.iter().any(|(f, _)| *f == format) {
+    pub fn drop_shader_module(&mut self) {
+        self.shaders = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_shaders_into(
+        device: &wgpu::Device,
+        uber_key: crate::pipelines::cache::UberKey,
+        bind_layout: &wgpu::BindGroupLayout,
+        pipeline_layout: &wgpu::PipelineLayout,
+        shaders_slot: &mut Option<crate::dxbc::Shaders>,
+        shaders_precompiled: &mut bool,
+        device_cache: Option<&crate::pipelines::cache::CacheHandle>,
+        precompiled_flag: bool,
+    ) {
+        if shaders_slot.is_some() {
             return;
         }
-        let shader: &crate::dxbc::TrackedShader = self.shader.get_or_insert_with(|| {
-            let wgsl = filter_composite_wgsl();
-            crate::dxbc::TrackedShader::from_wgsl(device, Some("backdrop blur filter composite"), &wgsl)
-        });
-        let pipeline_layout = &self.pipeline_layout;
-        let make_one = |label: &'static str, blend: wgpu::BlendState| {
+        if let Some(c) = device_cache
+            && let Some(mut base) = c.get_backdrop_filter_base(uber_key, precompiled_flag)
+            && let Some(shaders) = base.shaders.take()
+        {
+            *shaders_slot = Some(shaders);
+            *shaders_precompiled = base.shaders_precompiled;
+            return;
+        }
+        let (shaders, precompiled) = make_filter_shaders(device, uber_key);
+        if let Some(c) = device_cache {
+            c.put_backdrop_filter_base(
+                uber_key,
+                precompiled_flag,
+                crate::pipelines::cache::BackdropFilterBase {
+                    bind_layout: bind_layout.clone(),
+                    pipeline_layout: pipeline_layout.clone(),
+                    shaders: Some(shaders.clone()),
+                    shaders_precompiled: precompiled,
+                },
+            );
+        }
+        *shaders_slot = Some(shaders);
+        *shaders_precompiled = precompiled;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_or_fetch_composite(
+        device: &wgpu::Device,
+        uber_key: crate::pipelines::cache::UberKey,
+        bind_layout: &wgpu::BindGroupLayout,
+        pipeline_layout: &wgpu::PipelineLayout,
+        shaders_slot: &mut Option<crate::dxbc::Shaders>,
+        shaders_precompiled: &mut bool,
+        format: wgpu::TextureFormat,
+    ) -> FilterPipelines {
+        let device_cache = crate::pipelines::cache::for_device(device);
+        let precompiled_flag = crate::pipelines::cache::pass_precompiled();
+        if let Some(c) = &device_cache
+            && let Some(cached) = c.get_backdrop_filter_pipeline(uber_key, format, precompiled_flag)
+        {
+            return cached;
+        }
+        Self::ensure_shaders_into(
+            device,
+            uber_key,
+            bind_layout,
+            pipeline_layout,
+            shaders_slot,
+            shaders_precompiled,
+            device_cache.as_ref(),
+            precompiled_flag,
+        );
+        let make_one = |shaders: &crate::dxbc::Shaders, label: &'static str, blend: wgpu::BlendState| {
             crate::pipelines::fullscreen::fullscreen_pipeline(
                 device,
-                crate::pipelines::fullscreen::FullscreenPipeline::tracked(
+                crate::pipelines::fullscreen::FullscreenPipeline::shaders(
                     label,
                     pipeline_layout,
-                    shader,
+                    shaders,
                     format,
                 )
                 .uber(&[Some(metallib::uber_vertex_layout())], metallib::uber_primitive())
                 .blend(blend),
             )
         };
-        let pipelines = FilterPipelines {
-            source_over: make_one("backdrop blur filter composite", crate::blend_state(Blend::SourceOver)),
-            add: make_one("backdrop blur filter composite add", super::pipelines::ADD_BLEND),
+        let make = |shaders: &crate::dxbc::Shaders| FilterPipelines {
+            source_over: make_one(shaders, "backdrop blur filter composite", crate::blend_state(Blend::SourceOver)),
+            add: make_one(shaders, "backdrop blur filter composite add", super::pipelines::ADD_BLEND),
         };
+        #[cfg(target_os = "windows")]
+        if *shaders_precompiled {
+            let shaders = shaders_slot.as_ref().expect("filter shaders ensured");
+            if let Some(pipelines) = crate::dxbc::checked(
+                device,
+                "backdrop blur filter composite",
+                "compiling WGSL",
+                || make(shaders),
+            ) {
+                if let Some(c) = &device_cache {
+                    c.put_backdrop_filter_pipeline(uber_key, format, precompiled_flag, pipelines.clone());
+                }
+                return pipelines;
+            }
+            let wgsl = filter_from_wgsl(device, &filter_composite_wgsl());
+            if let Some(c) = &device_cache {
+                c.put_backdrop_filter_base(
+                    uber_key,
+                    precompiled_flag,
+                    crate::pipelines::cache::BackdropFilterBase {
+                        bind_layout: bind_layout.clone(),
+                        pipeline_layout: pipeline_layout.clone(),
+                        shaders: Some(wgsl.clone()),
+                        shaders_precompiled: false,
+                    },
+                );
+            }
+            *shaders_slot = Some(wgsl);
+            *shaders_precompiled = false;
+        }
+        let pipelines = make(shaders_slot.as_ref().expect("filter shaders ensured"));
+        if let Some(c) = &device_cache {
+            c.put_backdrop_filter_pipeline(uber_key, format, precompiled_flag, pipelines.clone());
+        }
+        pipelines
+    }
+
+    pub fn ensure_composite(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        if self.composites.iter().any(|(f, _)| *f == format) {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        let precompiled = &mut self.shaders_precompiled;
+        #[cfg(not(target_os = "windows"))]
+        let mut precompiled_unused = false;
+        #[cfg(not(target_os = "windows"))]
+        let precompiled = &mut precompiled_unused;
+        let pipelines = Self::build_or_fetch_composite(
+            device,
+            self.uber_key,
+            &self.bind_layout,
+            &self.pipeline_layout,
+            &mut self.shaders,
+            precompiled,
+            format,
+        );
         self.composites.push((format, pipelines));
     }
 

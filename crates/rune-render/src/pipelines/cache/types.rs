@@ -35,7 +35,7 @@ impl DeviceId {
         if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() } {
             return Some(Self::Hal(std::ptr::from_ref(&*hal).addr()));
         }
-        #[cfg(target_vendor = "apple")]
+        #[cfg(all(target_vendor = "apple", feature = "wgpu-metal-fallback"))]
         // SAFETY: borrows the HAL device only to read its heap address as an identity key.
         if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Metal>() } {
             return Some(Self::Hal(std::ptr::from_ref(&*hal).addr()));
@@ -45,7 +45,7 @@ impl DeviceId {
         if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() } {
             return Some(Self::Hal(std::ptr::from_ref(&*hal).addr()));
         }
-        #[cfg(any(target_os = "android", target_os = "linux", all(target_arch = "wasm32", feature = "webgl")))]
+        #[cfg(any(target_os = "android", all(target_os = "linux", feature = "gles"), all(target_arch = "wasm32", feature = "webgl")))]
         // SAFETY: borrows the HAL device only to read its heap address as an identity key.
         if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Gles>() } {
             return Some(Self::Hal(std::ptr::from_ref(&*hal).addr()));
@@ -236,6 +236,24 @@ pub struct BackdropCompositePipelines {
     pub add: wgpu::RenderPipeline,
 }
 
+/// Immutable bind-group layout, pipeline layout, and shader stages for filtered backdrop
+/// compositing (`backdrop_blur::filter`).
+#[derive(Clone)]
+pub struct BackdropFilterBase {
+    pub bind_layout: wgpu::BindGroupLayout,
+    pub pipeline_layout: wgpu::PipelineLayout,
+    pub shaders: Option<dxbc::Shaders>,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub shaders_precompiled: bool,
+}
+
+/// Format-specialized `SourceOver` and `Add` pipelines for filtered backdrop compositing.
+#[derive(Clone)]
+pub struct BackdropFilterPipelines {
+    pub source_over: wgpu::RenderPipeline,
+    pub add: wgpu::RenderPipeline,
+}
+
 /// Immutable bind-group layout, pipeline layout, and shader for `damaged::Blit`.
 #[derive(Clone)]
 pub struct DamageBlitBase {
@@ -300,6 +318,12 @@ pub struct CompactGlyphBase {
     pub pipeline_layout: wgpu::PipelineLayout,
     pub shaders: Option<dxbc::Shaders>,
     pub shaders_precompiled: bool,
+    pub unfaded_shaders: Option<dxbc::Shaders>,
+    pub unfaded_shaders_precompiled: bool,
     pub lcd_shaders: Option<dxbc::Shaders>,
     pub lcd_shaders_precompiled: bool,
+    pub lcd_unfaded_shaders: Option<dxbc::Shaders>,
+    pub lcd_unfaded_shaders_precompiled: bool,
+    pub lcd_gray_shaders: Option<dxbc::Shaders>,
+    pub lcd_gray_shaders_precompiled: bool,
 }

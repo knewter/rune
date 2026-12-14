@@ -6,6 +6,7 @@
 
 include!("uber/windfoil_hash.rs");
 
+#[cfg(feature = "wgpu-metal-fallback")]
 const LIBRARY: &[u8] = include_bytes!("shaders/uber_windfoil.metallib");
 #[cfg(feature = "metal-backend")]
 const NATIVE_LIBRARY: &[u8] = include_bytes!("shaders/uber_windfoil_native.metallib");
@@ -23,10 +24,14 @@ pub fn load<T>(device: &wgpu::Device, make_pipeline: impl FnOnce(&super::dxbc::S
     let native = rune_gpu::metal::raw_device(device).is_some();
     #[cfg(not(feature = "metal-backend"))]
     let native = false;
+    #[cfg(feature = "wgpu-metal-fallback")]
+    let fallback_library = LIBRARY;
+    #[cfg(not(feature = "wgpu-metal-fallback"))]
+    let fallback_library: &[u8] = &[];
     #[cfg(feature = "metal-backend")]
-    let library = if native { NATIVE_LIBRARY } else { LIBRARY };
+    let library = if native { NATIVE_LIBRARY } else { fallback_library };
     #[cfg(not(feature = "metal-backend"))]
-    let library = LIBRARY;
+    let library = fallback_library;
     if !super::metallib::metallib_enabled() {
         return None;
     }
@@ -71,7 +76,7 @@ pub fn load<T>(device: &wgpu::Device, make_pipeline: impl FnOnce(&super::dxbc::S
     // Rune's backend reports no errors to scopes, so check it loaded and has both functions.
     #[cfg(feature = "metal-backend")]
     if native && !rune_gpu::metal::module_ready(&shader) {
-        let _ = (pollster::block_on(internal.pop()), pollster::block_on(validation.pop()));
+        let _ = (rune_core::task::block_on(internal.pop()), rune_core::task::block_on(validation.pop()));
         let msg = "uber_windfoil_native.metallib didn't load; Windfoil text compiles its shader from WGSL";
         eprintln!("rune: {msg}");
         rune_core::diagnostic::emit(
@@ -84,7 +89,7 @@ pub fn load<T>(device: &wgpu::Device, make_pipeline: impl FnOnce(&super::dxbc::S
         return None;
     }
     let pipeline = make_pipeline(&super::dxbc::Shaders::one(shader.clone()));
-    if let Some(error) = pollster::block_on(internal.pop()).or(pollster::block_on(validation.pop())) {
+    if let Some(error) = rune_core::task::block_on(internal.pop()).or(rune_core::task::block_on(validation.pop())) {
         let msg = format!("uber_windfoil.metallib was refused ({error}); Windfoil text compiles its shader from WGSL");
         eprintln!("rune: {msg}");
         rune_core::diagnostic::emit(

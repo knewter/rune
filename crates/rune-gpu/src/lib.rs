@@ -35,7 +35,7 @@ pub mod metal;
 pub mod mipmap;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod msl_version;
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_arch = "wasm32"), any(not(target_vendor = "apple"), feature = "metal-wgsl-compiler")))]
 mod naga_override_tests;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod pace_state;
@@ -65,6 +65,50 @@ pub use memory::GpuMemoryPolicy;
 pub use mipmap::{MipmapError, MipmapGenerator, generate_mipmaps};
 pub use purgeable::{PurgeableState, set_texture_purgeable, supports_purgeable_textures};
 
+/// A precompiled native Metal pipeline entry (`builtin_table.rs` / crate-local `metal_table.rs`):
+/// `(pipeline_key, msl_function, sized_bindings, workgroup_size, workgroup_memory_bytes)`.
+pub type BuiltinMetalFunction = (
+    &'static str,
+    &'static str,
+    &'static [(u32, u32)],
+    [u32; 3],
+    &'static [u32],
+);
+
+/// Registers a crate-local precompiled native Metal shader library (`metallib` bytes, sorted
+/// 32-hex-char BLAKE3 WGSL source hashes, and sorted pipeline entries) with Rune's native Metal
+/// backend.
+///
+/// Called lazily at crate initialization by companion crates (`rune-fx`, `rune-light`,
+/// `rune-media`) so binaries that never link or construct those subsystems dead-strip their
+/// `.metallib` bitcode completely under Thin LTO. Idempotent when called repeatedly with the same
+/// static slices. No-op on non-Apple targets or when `metal-backend` is disabled.
+#[inline]
+pub fn register_builtin_metal_library(
+    metallib: &'static [u8],
+    sources: &'static [&'static str],
+    functions: &'static [BuiltinMetalFunction],
+) {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    metal::register_builtin_library(metallib, sources, functions);
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    let _ = (metallib, sources, functions);
+}
+
+/// Registers Rune's native Metal runtime WGSL->MSL compiler hook when compiled on Apple with
+/// `metal-backend` and `metal-wgsl-compiler`.
+///
+/// Called automatically by custom shader entry points (`ElementShader`, `Compositor` /
+/// `EffectCompositor`, color grading, and dev tooling) and by `metal::instance()` in debug/test
+/// builds or when `wgpu-metal-fallback` is enabled. Apps that only render Rune's 46 precompiled
+/// built-in shaders never call this, letting Thin LTO dead-strip `naga` from release binaries.
+/// No-op on non-Apple targets or when `metal-wgsl-compiler` is disabled.
+#[inline]
+pub fn register_metal_wgsl_compiler() {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    metal::register_wgsl_compiler();
+}
+
 /// Whether `device` belongs to Rune's native Apple Metal backend and allocates sampled textures
 /// in `MTLStorageMode::Shared` (physical Apple Silicon unified memory).
 #[doc(hidden)]
@@ -77,6 +121,23 @@ pub fn uses_shared_textures(device: &wgpu::Device) -> bool {
     #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
     {
         false
+    }
+}
+
+/// Returns a process-unique monotonic non-zero identifier for `encoder` when it belongs to Rune's
+/// native Apple Metal backend (`None` on `wgpu-core` / WebGPU backends, whose `CommandEncoder::hash`
+/// already encodes generational IDs).
+#[doc(hidden)]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+#[inline]
+pub fn metal_encoder_id(encoder: &wgpu::CommandEncoder) -> Option<u64> {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::encoder_id(encoder)
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    {
+        None
     }
 }
 
@@ -283,6 +344,42 @@ pub fn metal_device_blit_encoders_created(device: &wgpu::Device) -> u64 {
     }
 }
 
+/// O(1) driver-reported total bytes currently allocated by the Apple Metal device backing
+/// `device` (`-[MTLDevice currentAllocatedSize]`), or `None` on non-Metal backends or OS
+/// versions without the selector.
+#[cfg_attr(not(all(target_vendor = "apple", any(feature = "metal-backend", feature = "wgpu-metal-fallback"))), allow(unused_variables))]
+#[allow(unsafe_code)]
+pub fn metal_current_allocated_size(device: &wgpu::Device) -> Option<u64> {
+    #[cfg(target_vendor = "apple")]
+    {
+        #[cfg(feature = "metal-backend")]
+        if let Some(dev) = device.as_custom::<metal::MetalDevice>() {
+            return dev.current_allocated_size();
+        }
+        #[cfg(feature = "wgpu-metal-fallback")]
+        // SAFETY: read-only access to the live `wgpu-hal` Metal device wrapper without mutating
+        // `wgpu` ownership invariants.
+        if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Metal>() } {
+            if objc2::available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0) {
+                // SAFETY: `hal.raw_device()` is a live `ProtocolObject<dyn MTLDevice>`, whose
+                // layout is transparent over `AnyObject`, and its lifetime is tied to `hal`.
+                let raw_obj: &objc2::runtime::AnyObject = unsafe {
+                    &*std::ptr::from_ref(&**hal.raw_device()).cast::<objc2::runtime::AnyObject>()
+                };
+                if objc2::runtime::AnyObject::class(raw_obj)
+                    .responds_to(objc2::sel!(currentAllocatedSize))
+                {
+                    // SAFETY: `currentAllocatedSize` selector presence was verified via
+                    // `responds_to` above and returns `NSUInteger` (`usize`).
+                    let bytes: usize = unsafe { objc2::msg_send![raw_obj, currentAllocatedSize] };
+                    return Some(bytes as u64);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Opt-in environment switch for GPU-less test hosts (such as a headless Linux container without
 /// Vulkan): when set to `"1"`, `"true"`, `"TRUE"`, or `"yes"`, GPU test helpers skip with one
 /// clear line (or use wgpu's noop backend when `test-gpu-noop` is enabled for non-pixel tests)
@@ -325,11 +422,54 @@ pub fn skip_test_without_gpu_with(allow: bool, error: &str) -> bool {
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use objc2::runtime::AnyObject;
 
+/// Creates a `wgpu::Surface<'static>` targeting a live `CALayer` / `CAMetalLayer` pointer on
+/// `instance`.
+///
+/// Uses Rune's native Metal backend directly when `instance` is a native Metal instance (so lean
+/// Apple builds without `wgpu-metal-fallback` never need `wgpu/metal`'s
+/// `SurfaceTargetUnsafe::CoreAnimationLayer` variant), and falls back to
+/// `SurfaceTargetUnsafe::CoreAnimationLayer` for wgpu Metal instances when
+/// `wgpu-metal-fallback` is enabled.
+///
+/// # Safety
+///
+/// `layer` must be a valid, non-null `CALayer` / `CAMetalLayer` pointer that outlives the
+/// returned surface, and surface creation / presentation must run on a thread allowed to touch
+/// that layer.
+#[cfg(target_vendor = "apple")]
+#[allow(unsafe_code)]
+pub unsafe fn create_metal_surface_from_layer(
+    instance: &wgpu::Instance,
+    layer: *mut std::ffi::c_void,
+) -> Result<wgpu::Surface<'static>, String> {
+    if layer.is_null() {
+        return Err("null CAMetalLayer pointer".into());
+    }
+    #[cfg(feature = "metal-backend")]
+    if metal::owns_instance(instance) {
+        // SAFETY: caller guarantees non-null `layer` is a valid live `CALayer` / `CAMetalLayer`.
+        return unsafe { metal::surface::create_surface_from_layer(layer) };
+    }
+    #[cfg(feature = "wgpu-metal-fallback")]
+    {
+        // SAFETY: caller guarantees non-null `layer` is a valid live `CALayer` / `CAMetalLayer`.
+        unsafe { instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer)) }
+            .map_err(|e| format!("create_surface_unsafe: {e}"))
+    }
+    #[cfg(not(feature = "wgpu-metal-fallback"))]
+    {
+        let _ = instance;
+        Err("creating a CAMetalLayer surface on a wgpu instance requires Rune's `wgpu-metal-fallback` feature".into())
+    }
+}
+
 /// Runs `f` on the CAMetalLayer `surface` presents into, under wgpu-hal's lock on wgpu's Metal
 /// backend. `None` when the surface is on neither backend.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg_attr(not(any(feature = "metal-backend", feature = "wgpu-metal-fallback")), allow(unused_variables))]
 #[allow(unsafe_code)]
 pub fn with_layer<R>(surface: &wgpu::Surface<'_>, f: impl FnOnce(&AnyObject) -> R) -> Option<R> {
+    #[cfg(feature = "wgpu-metal-fallback")]
     // SAFETY: the layer is only borrowed, under wgpu's lock.
     if let Some(hal) = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() } {
         let layer = hal.render_layer().lock();
@@ -407,6 +547,27 @@ pub fn set_frame_slot_wake_ticketed(
     }
 }
 
+/// Updates the active in-flight frame latency (`1` for 2 drawables, `2` for 3 drawables) on a
+/// configured Rune native Metal surface without running a full `Surface::configure`.
+///
+/// Raising `1 -> 2` applies immediately (`CAMetalLayer.maximumDrawableCount = 3`). Lowering
+/// `2 -> 1` reaps completed command buffers first and returns `false` without mutating the layer
+/// if any presented frame for `surface` is still in flight on the GPU.
+///
+/// Returns `false` on non-native / non-Metal backends or unconfigured surfaces.
+#[doc(hidden)]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+pub fn set_metal_surface_frame_latency(surface: &wgpu::Surface<'_>, max_in_flight: u32) -> bool {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::set_surface_frame_latency(surface, max_in_flight)
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    {
+        false
+    }
+}
+
 /// Takes and clears the reason behind the most recent `Timeout` returned by a native Metal
 /// `surface.get_current_texture()` call, distinguishing per-surface GPU-slot backpressure
 /// (`SlotBusy`) from `CAMetalLayer::nextDrawable()` returning `nil` (`NextDrawableNil`).
@@ -418,5 +579,87 @@ pub fn take_frame_timeout_reason(surface: &wgpu::Surface<'_>) -> Option<MetalTim
     #[cfg(not(feature = "metal-backend"))]
     {
         None
+    }
+}
+
+/// Rust-heap breakdown gauge tracking CPU-side `wgpu` device, pipeline, shader-module, layout,
+/// sampler, and pipeline-cache bookkeeping structures retained across `rune-gpu` and `rune-render`
+/// (strictly separate from `GpuLogical` VRAM/unified-memory allocations).
+pub static WGPU_CPU_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.gpu.wgpu_cpu");
+
+/// Conservative per-device CPU-side Rust-heap bytes for opaque `wgpu-core` / `wgpu-hal` device
+/// hub, tracker, and suballocator bookkeeping (`rune.gpu.wgpu_cpu`).
+#[doc(hidden)]
+pub const WGPU_CPU_DEVICE_BYTES: usize = 128 * 1024;
+
+/// Conservative CPU-side Rust-heap bytes per retained `wgpu::RenderPipeline` (`rune.gpu.wgpu_cpu`).
+#[doc(hidden)]
+pub const WGPU_CPU_PIPELINE_BYTES: usize = 16 * 1024;
+
+/// Conservative CPU-side Rust-heap bytes per distinct retained `wgpu::ShaderModule`
+/// (`rune.gpu.wgpu_cpu`).
+#[doc(hidden)]
+pub const WGPU_CPU_SHADER_MODULE_BYTES: usize = 32 * 1024;
+
+/// Conservative CPU-side Rust-heap bytes per retained `wgpu::BindGroupLayout` or
+/// `wgpu::PipelineLayout` (`rune.gpu.wgpu_cpu`).
+#[doc(hidden)]
+pub const WGPU_CPU_LAYOUT_BYTES: usize = 1024;
+
+/// Conservative CPU-side Rust-heap bytes per retained `wgpu::Sampler` (`rune.gpu.wgpu_cpu`).
+#[doc(hidden)]
+pub const WGPU_CPU_SAMPLER_BYTES: usize = 512;
+
+/// Conservative CPU-side Rust-heap bytes for an open `wgpu::PipelineCache` Rust wrapper
+/// (excludes off-heap driver mmaps; `rune.gpu.wgpu_cpu`).
+#[doc(hidden)]
+pub const WGPU_CPU_PIPELINE_CACHE_BYTES: usize = 4 * 1024;
+
+/// Conservative CPU-side Rust-heap bytes for a persistent Vulkan disk-cache coordinator retained
+/// after the `wgpu::PipelineCache` handle itself is released (`rune.gpu.wgpu_cpu`).
+#[doc(hidden)]
+pub const WGPU_CPU_PIPELINE_CACHE_COORD_BYTES: usize = 256;
+
+/// Creates an empty [`procwatch::Lease`] bound to [`WGPU_CPU_GAUGE`].
+#[doc(hidden)]
+pub const fn wgpu_cpu_lease() -> procwatch::Lease {
+    procwatch::Lease::empty(&WGPU_CPU_GAUGE)
+}
+
+#[cfg(test)]
+mod wgpu_cpu_tests {
+    use super::*;
+
+    #[test]
+    fn wgpu_cpu_gauge_is_heap_kind_and_leases_balance_without_underflow() {
+        assert_eq!(WGPU_CPU_GAUGE.name(), "rune.gpu.wgpu_cpu");
+        assert_eq!(WGPU_CPU_GAUGE.kind(), procwatch::GaugeKind::Heap);
+
+        let mut lease_a = wgpu_cpu_lease();
+        let mut lease_b = wgpu_cpu_lease();
+        assert_eq!((lease_a.bytes(), lease_b.bytes()), (0, 0));
+
+        let target_a = WGPU_CPU_DEVICE_BYTES + WGPU_CPU_PIPELINE_BYTES * 2;
+        let target_b = WGPU_CPU_SHADER_MODULE_BYTES + WGPU_CPU_LAYOUT_BYTES;
+        lease_a.set(target_a);
+        lease_b.set(target_b);
+        if procwatch::gauges_enabled() {
+            assert_eq!(lease_a.bytes(), target_a);
+            assert_eq!(lease_b.bytes(), target_b);
+            assert!(WGPU_CPU_GAUGE.get() >= (target_a + target_b) as i64);
+        }
+
+        lease_a.set(WGPU_CPU_DEVICE_BYTES);
+        if procwatch::gauges_enabled() {
+            assert_eq!(lease_a.bytes(), WGPU_CPU_DEVICE_BYTES);
+            assert!(WGPU_CPU_GAUGE.get() >= (WGPU_CPU_DEVICE_BYTES + target_b) as i64);
+        }
+
+        drop(lease_a);
+        if procwatch::gauges_enabled() {
+            assert!(WGPU_CPU_GAUGE.get() >= target_b as i64);
+        }
+        drop(lease_b);
+        assert!(WGPU_CPU_GAUGE.get() >= 0, "rune.gpu.wgpu_cpu must never underflow");
     }
 }

@@ -7,11 +7,11 @@ mod queue;
 pub(in crate::runtime) use queue::action_path;
 pub(crate) use queue::merge;
 pub(in crate::runtime) use queue::{
-    ActionQueue, ActionResult, ModifiersSnapshot, Queued, live_only_handler, nodes_local_only,
+    ActionQueue, ActionResult, ModifiersSnapshot, Queued, live_only_handler_for, nodes_local_only,
     order_drag_ends,
 };
 #[cfg(debug_assertions)]
-use queue::{handler_name, stall_path};
+use queue::{handler_name_for, stall_path};
 
 /// Target verification policy carried by a queued [`Action::Paste`].
 pub(in crate::runtime) enum PasteTarget {
@@ -66,22 +66,22 @@ pub(in crate::runtime) enum Action {
     Visible(String, bool),
     /// `El::on_intersection`: the element crossed a configured ratio threshold.
     Intersection(String, crate::IntersectionEntry),
-    Press(String, crate::PointerButton, bool, Option<PointerEvent>), // true for a touch tap
-    DoublePress(String, bool, Option<PointerEvent>),                 // true for a touch double tap
+    Press(String, crate::PointerButton, bool, Option<PointerEvent>, u32), // true for a touch tap, consecutive press count
+    DoublePress(String, bool, Option<PointerEvent>, u32),                 // true for a touch double tap, consecutive press count
     /// `El::on_middle_press`.
-    MiddlePress(String, Option<PointerEvent>),
-    /// `El::on_press_with`: pointer-only modifier-chord press (path, down-time modifiers, touch tap, press point).
-    ModifiedPress(String, crate::Mods, bool, Option<PointerEvent>),
+    MiddlePress(String, Option<PointerEvent>, u32),
+    /// `El::on_press_with`: pointer-only modifier-chord press (path, down-time modifiers, touch tap, press point, press count).
+    ModifiedPress(String, crate::Mods, bool, Option<PointerEvent>, u32),
     /// `El::on_any_press`: passive window-wide mouse button-down observer.
     AnyPress(String, crate::PointerButton, PointerEvent),
-    /// A text's link and the button that clicked it (the primary or the middle).
-    Link(String, usize, crate::PointerButton),
-    /// `El::on_link_secondary`: the text, its link and the press.
-    LinkSecondary(String, usize, PointerEvent),
+    /// A text's link, the button that clicked it, whether it was a touch tap, its pointer point, and consecutive press count.
+    Link(String, usize, crate::PointerButton, bool, Option<PointerEvent>, u32),
+    /// `El::on_link_secondary`: the text, its link, the press, whether a real pointer triggered it, and consecutive press count.
+    LinkSecondary(String, usize, PointerEvent, bool, u32),
     /// `El::on_link_hover`: the text, hovered link id (or `None` on leave), hit line box
     /// `[left, top, width, height]` in window points, and whether any mouse button was held.
     LinkHover(String, Option<String>, Option<[f32; 4]>, bool),
-    SecondaryPress(String, PointerEvent),
+    SecondaryPress(String, PointerEvent, u32),
     /// A same-frame outside secondary press that dismissed a menu modal on Windows and waits for
     /// the dismissal to commit and rebuild hit-testing before resolving what lies under it.
     SecondaryRepost {
@@ -154,7 +154,7 @@ pub(in crate::runtime) enum Action {
     /// A `Tx::copy_then`, `Tx::copy_rich_then`, `Tx::copy_formats_then`, or
     /// `Tx::copy_image_then` callback and what came of the copy.
     CopyImageDone(crate::el::CopyImageFn, Result<(), crate::CopyImageError>),
-    /// A `Tx::open_file`, `Tx::open_files`, `Tx::save_file` or `Tx::open_folder` callback's id
+    /// A `Tx::open_file`, `Tx::open_files`, `Tx::save_file`, `Tx::open_folder` or `Tx::open_folders` callback's id
     /// and the dialog's answer.
     FileDialog(u64, crate::file_dialog::DialogOutcome),
     /// A `Tx::share` callback and what the share sheet answered.
@@ -178,15 +178,16 @@ pub(in crate::runtime) enum Action {
     /// A `Tx::capture_subtree` callback's id and the captured pixels or error.
     SubtreeCapture(u64, Result<crate::Pixels, String>),
     Focus(String, f32, f32),
-    /// A text field's menu: the field, the window point it opens at, and the window point where a
-    /// press asked for it (none from the keyboard).
-    FieldMenu(String, (f32, f32), Option<(f32, f32)>),
+    /// A text field's menu: the field, the window point it opens at, the window point where a
+    /// press asked for it (none from the keyboard), and whether it came from a touch long-press.
+    FieldMenu(String, (f32, f32), Option<(f32, f32)>, bool),
     /// A native touch selection handle drag step queued by edge scroll for a focused text field.
     HandleDrag(f32, f32),
     /// An in-window text selection drag-and-drop commit (same-field or cross-field move/copy).
     TextDrag(Box<crate::runtime::selection::drag::TextDragDrop>),
     Blur,
     /// External host blur (web canvas/field blur), clearing `tab_start` and optionally firing `on_focus_exit`.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     HostBlur(Option<crate::FocusExit>),
     /// What assistive technology asked of an element (`a11y/actions.rs`).
     A11y(String, crate::a11y::actions::A11yAct),
@@ -198,6 +199,8 @@ pub(in crate::runtime) struct SecondaryRepost {
     pub(in crate::runtime) outer: Option<String>,
     pub(in crate::runtime) down: (f32, f32),
     pub(in crate::runtime) up: (f32, f32),
+    pub(in crate::runtime) is_scrim: bool,
+    pub(in crate::runtime) touch: bool,
 }
 
 /// Boxed payload for [`Action::Wheel`].
@@ -274,11 +277,14 @@ impl RuntimeCore {
         tx: &mut Tx,
     ) -> ActionResult {
         #[cfg(debug_assertions)]
-        let (name, path, at) = (
-            handler_name(&action),
-            stall_path(&action).map(str::to_owned),
-            self.handler_location(&action),
-        );
+        let (name, path, at) = {
+            let app_ime = self.action_targets_app_ime(app, &action);
+            (
+                handler_name_for(&action, app_ime),
+                stall_path(&action).map(str::to_owned),
+                self.handler_location(&action),
+            )
+        };
         let stall = crate::tooling::perf_warn::Stall::start();
         let timed = self
             .interaction_note(&action)
@@ -354,22 +360,24 @@ impl RuntimeCore {
         });
         let mut one = self.transaction(app);
         one.press_activation = press_activation;
+        let app_ime = self.action_targets_app_ime(app, &action);
         // Debug builds name the element too, for the stale-view warning.
         #[cfg(debug_assertions)]
-        let live_label = live_only_handler(&action).map(|h| match action_path(&action) {
+        let live_label = live_only_handler_for(&action, app_ime).map(|h| match action_path(&action) {
             Some(path) => format!("{h} on {path:?}"),
             None => h.to_owned(),
         });
         #[cfg(not(debug_assertions))]
-        let live_label = live_only_handler(&action);
+        let live_label = live_only_handler_for(&action, app_ime);
         let element_local = self.action_local_only(&action);
         let is_physical = matches!(action, Action::Physical(..));
         let panic_el = self
             .panic_recovery_enabled()
             .then(|| action_path(&action).map(str::to_owned))
             .flatten();
-        let _panic_loc =
-            panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
+        let _panic_loc = self
+            .panic_recovery_enabled()
+            .then(|| panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled()));
         let caught = if self.panic_recovery_enabled() {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.dispatch_action_inner(app, action, &mut one)
@@ -422,6 +430,10 @@ impl RuntimeCore {
             };
         }
         if is_physical {
+            if live_only {
+                // A handler that asks for no commit cannot change another handler's animation.
+                one.strip_live_only_motion();
+            }
             merge(tx, one);
             if ran && live_only {
                 return ActionResult {
@@ -438,10 +450,7 @@ impl RuntimeCore {
         }
         if live_only && live_label.is_some() {
             // A handler that asks for no commit cannot change another handler's animation.
-            one.commit = Commit::Animate;
-            one.motion = None;
-            one.follow_edge = false;
-            one.color_motion = None;
+            one.strip_live_only_motion();
         }
         merge(tx, one);
         if ran

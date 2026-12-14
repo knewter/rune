@@ -76,6 +76,11 @@ pub struct Layers {
     /// glyph/outline uploads advance `atlas_content_gen` without bumping this counter.
     pub atlas_structural_gen: u64,
     pub image_content_gen: u64,
+    /// Monotonic counter bumped only on structural image atlas changes (page drop, unbind,
+    /// resize/recreate, compaction, relocation, ring rotation, or prune) that invalidate existing
+    /// UVs or bind groups; append-only shelf rect writes and in-place slot pixel updates advance
+    /// `image_content_gen` without bumping this counter.
+    pub image_structural_gen: u64,
     /// Per-encoder layer encode tracker confirming only targets encoded into the
     /// exact `CommandEncoder` passed to `Renderer::before_submit`.
     pub encode_tracker: encode::EncodeTracker,
@@ -151,6 +156,195 @@ impl Layers {
 
     #[inline]
     pub fn plan_is_empty(&self) -> bool { self.plan.is_empty() }
+
+    /// Returns `true` when every planned layer lies strictly outside
+    /// `retained_start..retained_end` (wholly in the stationary prefix `0..retained_start` or
+    /// suffix `retained_end..`), with no `ScrollFadeBlur`, `BackdropBlur`, or custom shader.
+    pub fn plan_disjoint_from_pose_range(&self, retained_start: usize, retained_end: usize) -> bool {
+        if retained_start > retained_end
+            || !self.pending_backdrop_filters.is_empty()
+            || !self.pending_scroll_fade_blurs.is_empty()
+            || !self.pending_shaders.is_empty()
+        {
+            return false;
+        }
+        self.plan.iter().enumerate().all(|(index, l)| {
+            let begin = l.begin as usize;
+            let end = l.end as usize;
+            begin <= end
+                && (end < retained_start || begin >= retained_end)
+                && l.scroll_fade_blur.is_none()
+                && l.shader.is_none()
+                && !matches!(
+                    self.planner.dispositions.get(index),
+                    Some(Disposition::ScrollFadeBlur { .. })
+                )
+        })
+    }
+
+    /// Returns `true` when every planned stationary layer's GPU composite target, pipeline, bind
+    /// group, and (when `require_encoded` is set) recorded/submitted texture content is ready to
+    /// composite with zero offscreen passes on a `PoseOnly` frame.
+    pub(crate) fn has_ready_pose_targets(
+        &self,
+        format: wgpu::TextureFormat,
+        instance_count: u32,
+        require_encoded: bool,
+    ) -> bool {
+        if self.plan.is_empty() {
+            return true;
+        }
+        if self.planner.dispositions.len() < self.plan.len() {
+            return false;
+        }
+        let has_base_pipeline = self.pipelines.iter().any(|(f, _)| *f == format);
+        let content_ready = |sync: &encode::TargetEncodeSync| {
+            !require_encoded || sync.is_confirmed() || sync.has_unsubmitted()
+        };
+        for (index, l) in self.plan.iter().enumerate() {
+            if l.end >= instance_count {
+                return false;
+            }
+            let blend_mode = if !l.blend_mode.is_normal() {
+                l.blend_mode
+            } else {
+                BlendMode::Normal
+            };
+            match self.planner.dispositions[index] {
+                Disposition::Skip | Disposition::Inline => {}
+                Disposition::InlineCutout(slot) => {
+                    if self.cutout.as_ref().and_then(|c| c.get(format)).is_none()
+                        || (slot as usize) >= self.inline_cutouts.len()
+                    {
+                        return false;
+                    }
+                }
+                Disposition::Render { .. } | Disposition::Cached { .. } => {
+                    let Some(t) = self.targets.get(index).and_then(Option::as_ref) else {
+                        return false;
+                    };
+                    if self.slabs.quad_slice(t.slab_slot.index()).is_none()
+                        || !content_ready(&t.encode_sync)
+                    {
+                        return false;
+                    }
+                    if l.drop_shadow.is_some() {
+                        if self
+                            .drop_shadow
+                            .pipelines
+                            .as_ref()
+                            .and_then(|p| p.get_composite(format, blend_mode))
+                            .is_none()
+                            || self.drop_shadow.get(index).is_none()
+                        {
+                            return false;
+                        }
+                    } else if l.motion_blur.is_some() {
+                        if self
+                            .motion_blur
+                            .as_ref()
+                            .and_then(|m| m.get(format, blend_mode))
+                            .is_none()
+                        {
+                            return false;
+                        }
+                    } else if l.mask.is_some() {
+                        if self
+                            .mask
+                            .as_ref()
+                            .and_then(|m| m.get(format, blend_mode))
+                            .is_none()
+                        {
+                            return false;
+                        }
+                    } else if matches!(
+                        l.turn,
+                        Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))
+                    ) {
+                        if self
+                            .affine
+                            .as_ref()
+                            .and_then(|a| a.get(format, blend_mode))
+                            .is_none()
+                        {
+                            return false;
+                        }
+                    } else if !l.blend_mode.is_normal() {
+                        if !self
+                            .blend_pipelines
+                            .iter()
+                            .any(|(f, m, _)| *f == format && *m == blend_mode)
+                        {
+                            return false;
+                        }
+                    } else if !has_base_pipeline {
+                        return false;
+                    }
+                }
+                Disposition::Tiled { .. } => {
+                    if !has_base_pipeline {
+                        return false;
+                    }
+                    let Some(al) = self.tiled.get(index) else {
+                        return false;
+                    };
+                    if al.tiles.is_empty()
+                        || al.tiles.iter().any(|tile| {
+                            self.slabs.quad_slice(tile.target.slab_slot.index()).is_none()
+                                || !content_ready(&tile.target.encode_sync)
+                        })
+                    {
+                        return false;
+                    }
+                }
+                Disposition::BlurAtlas { .. } => {
+                    if self
+                        .blur_atlas
+                        .pipelines
+                        .as_ref()
+                        .and_then(|p| p.get_composite(format))
+                        .is_none()
+                    {
+                        return false;
+                    }
+                    let Some((page_idx, slot)) = self.blur_atlas.lookup(index) else {
+                        return false;
+                    };
+                    let Some(page) = self.blur_atlas.active_pages().get(page_idx) else {
+                        return false;
+                    };
+                    let Some(tile) = page.tiles.get(slot) else {
+                        return false;
+                    };
+                    if !content_ready(&page.encode_sync)
+                        || page.composite_bind_for(tile.source, None).is_none()
+                    {
+                        return false;
+                    }
+                }
+                Disposition::ScrollFadeBlur { .. } => return false,
+            }
+        }
+        true
+    }
+
+    /// Returns `true` when no certified scroll-chrome quad slot in `plan` falls inside a baked
+    /// isolated layer scope (whose offscreen texture is not re-encoded on `PoseOnly` frames).
+    pub(crate) fn chrome_quads_outside_isolated_layers(&self, plan: &rune_present::PosePlan) -> bool {
+        if self.plan.is_empty() || plan.chrome_count == 0 {
+            return true;
+        }
+        plan.chrome_quads().iter().all(|q| {
+            !self.plan.iter().enumerate().any(|(index, l)| {
+                q.slot >= l.begin
+                    && q.slot <= l.end
+                    && !matches!(
+                        self.planner.dispositions.get(index),
+                        Some(Disposition::Inline | Disposition::Skip) | None
+                    )
+            })
+        })
+    }
 
     pub fn binding_generation(&self) -> u64 {
         self.bindings
@@ -316,6 +510,7 @@ impl Default for Layers {
             atlas_content_gen: 1,
             atlas_structural_gen: 1,
             image_content_gen: 1,
+            image_structural_gen: 1,
             encode_tracker: encode::EncodeTracker::default(),
             cache_budget: DEFAULT_CACHE_BUDGET,
             budget_sync: BudgetSync::Default(DEFAULT_CACHE_BUDGET),
@@ -482,7 +677,11 @@ impl Renderer {
             return false;
         }
         let additive_parent = l.parent.is_some_and(|p| self.layers.plan[p].blend == Blend::PlusLighter);
-        !l.blend_mode.is_normal() || spec_isolates(l.cache.is_some(), l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() || l.scroll_fade_blur.is_some() || l.drop_shadow.is_some() || l.fade_stops.is_some(), l.opacity, l.blend, additive_parent, l.blur, l.fade, l.clip, l.turn.is_some(), l.hole)
+        let scopes_blend = self.layers.plan[index + 1..]
+            .iter()
+            .take_while(|c| c.begin < l.end)
+            .any(|c| c.parent == Some(index) && c.planned != Planned::Hidden && !c.blend_mode.is_normal());
+        l.isolated || scopes_blend || !l.blend_mode.is_normal() || spec_isolates(l.cache.is_some(), l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() || l.scroll_fade_blur.is_some() || l.drop_shadow.is_some() || l.fade_stops.is_some(), l.opacity, l.blend, additive_parent, l.blur, l.fade, l.clip, l.turn.is_some(), l.hole)
     }
 
     pub fn add_layer_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
@@ -509,7 +708,7 @@ impl Renderer {
         if let Some(mb) = &mut self.layers.motion_blur { mb.ensure_for_format(device, format); }
         if let Some(sfb) = &mut self.layers.scroll_fade_blur.pipelines { sfb.ensure_for_format(device, format); }
         if let Some(ds) = &mut self.layers.drop_shadow.pipelines { ds.ensure_for_format(device, format); }
-        if let Some(ba) = &mut self.layers.blur_atlas.pipelines { ba.ensure_for_format(device, format); }
+        self.ensure_blur_atlas_format_checked(device, format);
         self.ensure_blend_modes_for_format(device, format);
     }
 
@@ -532,6 +731,22 @@ impl Renderer {
     fn layer_target(&self, mut layer: Option<usize>) -> Option<usize> {
         while let Some(index) = layer {
             if self.layers.targets[index].is_some() { return Some(index); }
+            layer = self.layers.plan[index].parent;
+        }
+        None
+    }
+
+    /// Nearest materialized offscreen parent composite key `(parent_identity, slab_slot)`,
+    /// matching either an enclosing `Target` or an enclosing `BlurAtlas` tile hosting non-plain
+    /// child layers.
+    pub(crate) fn layer_parent_key(&self, mut layer: Option<usize>) -> Option<(u64, u32)> {
+        while let Some(index) = layer {
+            if let Some(t) = self.layers.targets.get(index).and_then(Option::as_ref) {
+                return Some((t.identity, t.slab_slot.index()));
+            }
+            if let Some(slot) = self.layers.blur_atlas.tile_slab_slot_for(index) {
+                return Some((blur_atlas::ATLAS_PARENT_ID, slot));
+            }
             layer = self.layers.plan[index].parent;
         }
         None

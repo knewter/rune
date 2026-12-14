@@ -387,23 +387,39 @@ fn occlusion_streaming_tail_fast_path_matches_full_rebuild() {
     assert_eq!(tricky_occ.culled_count(), 1);
     assert_eq!(tricky_occ.occluded_by(1), Some(3));
 
-    // 6. Tail containing `Kind::Layer` / `Kind::LayerEnd` must also fall back conservatively.
+    // 6. Pure inline `Kind::Layer` / `Kind::LayerEnd` markers without occluders preserve empty
+    //    occlusion, while non-inline or occlusion-disabling layers must still fall back.
     tricky_prev.truncate(3);
     tricky_occ.rebuild_with_fences(&tricky_prev, &[]);
     assert!(tricky_occ.is_valid_empty_for(tricky_prev.len()));
-    let mut with_layer = tricky_prev.clone();
-    with_layer.push(layer_begin(0.0));
-    with_layer.push(layer_end());
-    assert!(!tricky_occ.try_keep_empty_tail(&tricky_prev, &with_layer, tricky_prev.len()));
+    let mut with_inline_layer = tricky_prev.clone();
+    with_inline_layer.push(layer_begin(0.0));
+    with_inline_layer.push(layer_end());
+    assert!(tricky_occ.try_keep_empty_tail(&tricky_prev, &with_inline_layer, tricky_prev.len()));
+    ref_occ.rebuild_with_fences(&with_inline_layer, &[]);
+    assert_occlusion_eq(&tricky_occ, &ref_occ, with_inline_layer.len(), "pure inline layer tail");
+
+    let mut with_opacity_layer = with_inline_layer.clone();
+    with_opacity_layer.push(Instance::begin_layer(
+        [0.0, 0.0, 64.0, 64.0],
+        NO_CLIP,
+        LayerSpec { opacity: 0.5, ..LayerSpec::default() },
+    ));
+    with_opacity_layer.push(layer_end());
+    assert!(!tricky_occ.try_keep_empty_tail(
+        &with_inline_layer,
+        &with_opacity_layer,
+        with_inline_layer.len(),
+    ));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn test_device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     if let Ok(adapter) =
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
         && let Ok(pair) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
     {
         return Some(pair);
     }
@@ -414,9 +430,9 @@ fn test_device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
         descriptor.backend_options.noop.enable = true;
         let instance = wgpu::Instance::new(descriptor);
         let adapter =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
                 .ok()?;
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+        rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
     }
     #[cfg(not(feature = "test-gpu-noop"))]
     {

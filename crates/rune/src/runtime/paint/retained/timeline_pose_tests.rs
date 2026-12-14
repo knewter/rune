@@ -122,7 +122,7 @@ fn detached_stick_bottom_virtual_list_runs_pose_only_and_repins_at_bottom_thresh
             .notch(false),
     );
     for _ in 0..16 {
-        if !rt.frame(1.0 / 120.0) {
+        if !rt.frame(1.0 / 120.0) && !rt.core().has_pending_input() {
             break;
         }
     }
@@ -203,6 +203,7 @@ fn on_near_top_if_and_far_from_bottom_if_bound_certificate_and_fire_once_on_cros
             .key("vlist")
             .w_full()
             .growth(GrowthSpec::default())
+            .virtual_overscan(2.0, 0.5)
             .virtual_rows(
                 20,
                 30.0,
@@ -439,6 +440,7 @@ fn content_local_descendant_clips_and_fades_admit_pose_only_while_outer_fades_re
             row()
                 .key(format!("card-{i}"))
                 .size(180.0, 36.0)
+                .px(12.0)
                 .fill(CARD_A)
                 .radius(8.0)
                 .clip_rounded(8.0)
@@ -554,6 +556,7 @@ fn notched_wheel_ease_glides_step_in_pose_only_until_settled_or_refill_boundary(
                 .key("notch-list")
                 .w_full()
                 .growth(GrowthSpec::default())
+                .virtual_overscan(2.0, 1.2)
                 .virtual_rows(
                     120,
                     30.0,

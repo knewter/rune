@@ -35,7 +35,7 @@ mod pending;
 mod tail;
 
 pub(crate) use bands::{ShelfShrinkEffect, ShelfShrinkEvent, ShelfShrinkState, Shelves};
-pub(crate) use pending::{DeferredGpuOnlyRelease, PendingData, PendingWrite};
+pub(crate) use pending::{DeferredGpuOnlyRelease, DeferredGpuOnlyTarget, PendingData, PendingWrite};
 pub use tail::{SharedTailPageRef, TailPageMeta, TailShelfAllocator, tail_page_dimensions, tail_page_logical_bytes};
 
 /// Maximum distinct dirty atlas rectangles tracked per page before conservatively falling back
@@ -109,18 +109,21 @@ pub struct ImagePage {
     pub(crate) source_live: Option<std::sync::Weak<crate::pixels::FrameInner>>,
     /// Latest `Slot::upload_rev` for standalone/block single-slot pages (O(1) slot-tag sync).
     pub(crate) source_upload_rev: u64,
-    /// True once `free_rect` has freed any slot on this shelf page since creation/reset.
+    /// Legacy flag retained for `shelf::tail` construction; disjointness now uses per-span
+    /// `freed_after` timestamps inside `self.shelves`.
+    #[allow(dead_code)]
     pub(crate) has_freed_since_reset: bool,
 }
 
 impl ImagePage {
-    fn initial_size(w: u32, h: u32) -> (u32, u32) {
+    fn initial_size_for(w: u32, h: u32, full_shelf: bool) -> (u32, u32) {
         if w > IMAGE_ATLAS_SIZE || h > IMAGE_ATLAS_SIZE { (w, h) }
+        else if full_shelf { (IMAGE_ATLAS_SIZE, IMAGE_ATLAS_SIZE) }
         else { (IMAGE_ATLAS_SIZE, h.next_power_of_two().max(IMAGE_PAGE_START_ROWS)) }
     }
 
-    pub(crate) fn initial_bytes(w: u32, h: u32) -> usize {
-        let (pw, ph) = Self::initial_size(w, h);
+    pub(crate) fn initial_bytes_for(w: u32, h: u32, full_shelf: bool) -> usize {
+        let (pw, ph) = Self::initial_size_for(w, h, full_shelf);
         (pw as usize).saturating_mul(ph as usize).saturating_mul(4)
     }
 
@@ -298,8 +301,15 @@ impl ImagePage {
     /// `IMAGE_ATLAS_SIZE`: a window that shows a few icons holds 256 KiB of it, not 4 MiB.
     /// In GPU-backed mode (`retain_cpu == false`), `data` stays empty (0 bytes) and dirty
     /// rectangles upload directly from `Pixels`.
+    #[cfg(test)]
     pub(crate) fn new(w: u32, h: u32, retain_cpu: bool) -> Self {
-        let (width, height) = Self::initial_size(w, h);
+        Self::new_with_shelf_rows(w, h, retain_cpu, false)
+    }
+
+    /// Creates a shelf or oversized page; when `full_shelf` is true (2nd+ shelf page once page 0
+    /// has already filled), allocates all `IMAGE_ATLAS_SIZE` rows upfront to avoid growth spikes.
+    pub(crate) fn new_with_shelf_rows(w: u32, h: u32, retain_cpu: bool, full_shelf: bool) -> Self {
+        let (width, height) = Self::initial_size_for(w, h, full_shelf);
         let page_id = next_page_id();
         Self {
             width,
@@ -492,35 +502,40 @@ impl ImagePage {
         self.bump_content_gen();
     }
 
+    pub(crate) fn record_deferred_gpu_only(&mut self, slot: [u32; 4], target: DeferredGpuOnlyTarget) {
+        let [x, y, w, h] = slot;
+        self.deferred_gpu_only_releases.retain(|e| {
+            e.is_alive() && (e.uploaded || !(e.x == x && e.y == y && e.w == w))
+        });
+        self.deferred_gpu_only_releases.push(DeferredGpuOnlyRelease {
+            x, y, w, h, uploaded: false, target,
+        });
+    }
+
     pub(crate) fn record_cpu_gpu_only_write(
         &mut self,
         slot: [u32; 4],
         handle: &std::sync::Arc<crate::GpuOnlyImage>,
         decoded: &std::sync::Arc<crate::Decoded>,
     ) {
-        let [x, y, w, h] = slot;
-        self.deferred_gpu_only_releases.retain(|e| {
-            e.decoded.strong_count() > 0 && (e.uploaded || !(e.x == x && e.y == y && e.w == w))
-        });
-        self.deferred_gpu_only_releases.push(DeferredGpuOnlyRelease {
-            x,
-            y,
-            w,
-            h,
-            uploaded: false,
+        self.record_deferred_gpu_only(slot, DeferredGpuOnlyTarget::Decoded {
             handle: std::sync::Arc::clone(handle),
             decoded: std::sync::Arc::downgrade(decoded),
         });
     }
 
+    pub(crate) fn record_cpu_gpu_only_pixels_write(
+        &mut self,
+        slot: [u32; 4],
+        bytes: &std::sync::Arc<crate::pixels::GpuOnlyRgbaBytes>,
+    ) {
+        self.record_deferred_gpu_only(slot, DeferredGpuOnlyTarget::Pixels(std::sync::Arc::downgrade(bytes)));
+    }
+
     pub(crate) fn mark_deferred_gpu_only_uploaded(&mut self, y0: u32, y1: u32) {
         self.deferred_gpu_only_releases.retain_mut(|e| {
-            if e.decoded.strong_count() == 0 {
-                return false;
-            }
-            if e.y >= y0 && e.y.saturating_add(e.h) <= y1 {
-                e.uploaded = true;
-            }
+            if !e.is_alive() { return false; }
+            if e.y >= y0 && e.y.saturating_add(e.h) <= y1 { e.uploaded = true; }
             true
         });
     }
@@ -529,7 +544,7 @@ impl ImagePage {
         let height = self.height;
         self.deferred_gpu_only_releases.retain_mut(|e| {
             e.uploaded = false;
-            e.decoded.strong_count() > 0 && e.y.saturating_add(e.h) <= height
+            e.is_alive() && e.y.saturating_add(e.h) <= height
         });
     }
 
@@ -560,7 +575,7 @@ impl ImagePage {
     }
 
     pub(crate) fn reset_shelves(&mut self) {
-        self.shelves.reset();
+        self.shelves.reset_with_current_serial();
         self.has_freed_since_reset = false;
         self.pending.clear();
         self.gpu_uploaded = false;
@@ -692,6 +707,7 @@ impl ImagePage {
                 self.data.truncate(self.width as usize * self.height as usize * 4);
                 self.data.shrink_to_fit();
             }
+            self.shelves.reset_virgin_after_recreate();
             self.full_upload = true;
             self.resized = false;
             self.gpu_uploaded = false;
@@ -727,17 +743,17 @@ impl ImagePage {
         shrunk
     }
 
-    pub(crate) fn allocate_below(&mut self, w: u32, h: u32, max_y: u32) -> Option<(u32, u32)> {
+    pub(crate) fn allocate_below(&mut self, w: u32, h: u32, max_y: u32) -> Option<(u32, u32, bool)> {
         if !self.active || !self.is_shelf() { return None; }
-        self.shelves.alloc_shelf_below(w, h, max_y)
+        self.shelves.alloc_shelf_below_checked(w, h, max_y, self.data.is_empty())
     }
 
-    pub(crate) fn allocate(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+    pub(crate) fn allocate(&mut self, w: u32, h: u32) -> Option<(u32, u32, bool)> {
         if !self.active || self.is_standalone_image() || self.is_tail_page() { return None; }
         if !self.is_shelf() {
-            return self.shelves.alloc_standalone(self.width, self.height, w, h);
+            return self.shelves.alloc_standalone_checked(self.width, self.height, w, h);
         }
-        let at = self.shelves.alloc_shelf(w, h)?;
+        let at = self.shelves.alloc_shelf_checked(w, h, self.data.is_empty())?;
         if self.shelves.used_rows() > self.height {
             self.height = self.shelves.used_rows().next_power_of_two().min(IMAGE_ATLAS_SIZE);
             if !self.data.is_empty() {

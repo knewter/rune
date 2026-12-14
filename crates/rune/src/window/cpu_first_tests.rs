@@ -80,11 +80,10 @@ fn desktop_opens_on_cpu_with_pool_ignores_software_pool_under_auto_automatic() {
     use crate::gpu::fallback::Policy;
     use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, VirtualGpu};
 
-    // Opaque second window with a software GPU in gpu_pool stays on CPU under Auto + Automatic,
-    // while Gpu opens on CPU when pool is empty and reuses even a software pool GPU when live.
+    // Opaque second window with a software GPU in gpu_pool stays on CPU under Auto/Gpu + Automatic.
     assert!(CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));
     assert!(CpuFirst::Gpu.opens_on_cpu_with_pool(Policy::Automatic, false, false, None));
-    assert!(!CpuFirst::Gpu.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));
+    assert!(CpuFirst::Gpu.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));
     // Pinned adapter reuses pooled software GPU.
     assert!(!CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Pinned, false, false, Some(Cpu)));
     assert!(!CpuFirst::Gpu.opens_on_cpu_with_pool(Policy::Pinned, false, false, Some(Cpu)));
@@ -400,15 +399,24 @@ fn needs_gpu_policy_keeps_cosmetic_on_cpu_for_software_and_only_while_preserving
         }
     }
 
-    // 6. Pinned adapter (WGPU_ADAPTER_NAME), CpuFirst::Gpu, and CpuFirst::Off escalate allowing software.
+    // 6. CpuFirst::Gpu + Policy::Automatic probes hardware only for cosmetic modifiers (staying off
+    // software WARP/lavapipe), while Policy::Pinned, CpuFirst::Off, and hard NeedsGpu escalate.
     for reason in cosmetic {
         assert_eq!(
             CpuFirst::Auto.needs_gpu_policy(Policy::Pinned, CpuGpuState::Waiting, false, reason).escalation,
             NeedsGpuEscalation::EscalateAllowSoftware,
         );
         assert_eq!(
-            CpuFirst::Gpu.needs_gpu_policy(Policy::Automatic, CpuGpuState::Waiting, false, reason).escalation,
+            CpuFirst::Gpu.needs_gpu_policy(Policy::Pinned, CpuGpuState::Waiting, false, reason).escalation,
             NeedsGpuEscalation::EscalateAllowSoftware,
+        );
+        assert_eq!(
+            CpuFirst::Gpu.needs_gpu_policy(Policy::Automatic, CpuGpuState::Waiting, false, reason).escalation,
+            NeedsGpuEscalation::ProbeHardwareOnly,
+        );
+        assert_eq!(
+            CpuFirst::Gpu.needs_gpu_policy(Policy::Automatic, CpuGpuState::SoftwareDeferred, true, reason),
+            NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::StayOnCpu },
         );
         assert_eq!(
             CpuFirst::Gpu.needs_gpu_policy(Policy::Automatic, CpuGpuState::Failed, true, reason),
@@ -417,6 +425,13 @@ fn needs_gpu_policy_keeps_cosmetic_on_cpu_for_software_and_only_while_preserving
         assert_eq!(
             CpuFirst::Off.needs_gpu_policy(Policy::Automatic, CpuGpuState::Waiting, false, reason).escalation,
             NeedsGpuEscalation::EscalateAllowSoftware,
+        );
+    }
+    for reason in hard_degradable.into_iter().chain(hard_non_degradable) {
+        assert_eq!(
+            CpuFirst::Gpu.needs_gpu_policy(Policy::Automatic, CpuGpuState::SoftwareDeferred, true, reason).escalation,
+            NeedsGpuEscalation::EscalateAllowSoftware,
+            "CpuFirst::Gpu hard blocker {reason:?} must escalate from SoftwareDeferred",
         );
     }
 
@@ -435,12 +450,17 @@ fn needs_gpu_policy_keeps_cosmetic_on_cpu_for_software_and_only_while_preserving
 
 #[test]
 fn web_start_decision_matrix() {
-    // Document and inline embedded pages always start on the GPU regardless of CpuFirst.
+    // Document pages always start on the GPU regardless of CpuFirst.
     for mode in [CpuFirst::Auto, CpuFirst::Gpu, CpuFirst::Only, CpuFirst::Off] {
         assert_eq!(mode.web_start(true, false), WebStart::GpuFirst, "{mode:?} document");
-        assert_eq!(mode.web_start(false, true), WebStart::GpuFirst, "{mode:?} embedded");
         assert_eq!(mode.web_start(true, true), WebStart::GpuFirst, "{mode:?} document+embedded");
     }
+
+    // Inline embedded canvases and islands honor CpuFirst::Only; Auto/Gpu/Off start on the GPU.
+    assert_eq!(CpuFirst::Auto.web_start(false, true), WebStart::GpuFirst);
+    assert_eq!(CpuFirst::Gpu.web_start(false, true), WebStart::GpuFirst);
+    assert_eq!(CpuFirst::Only.web_start(false, true), WebStart::CpuOnly);
+    assert_eq!(CpuFirst::Off.web_start(false, true), WebStart::GpuFirst);
 
     // Full-window pages follow the resolved CpuFirst mode.
     assert_eq!(CpuFirst::Auto.web_start(false, false), WebStart::CpuFirst);
@@ -788,4 +808,41 @@ fn initial_cpu_render_tier_distinguishes_pending_auto_from_settled_cpu() {
     // macOS CPU-open (no Metal or CpuFirst::Only; no handover path) settles immediately on SoftwareCpu.
     assert_eq!(initial_cpu_render_tier(CpuFirst::Auto, false, false), Some(RenderTier::SoftwareCpu));
     assert_eq!(initial_cpu_render_tier(CpuFirst::Gpu, false, false), Some(RenderTier::SoftwareCpu));
+}
+
+#[test]
+fn linux_can_open_on_cpu_allows_hidden_x11_and_blocks_hidden_wayland() {
+    assert!(CpuFirst::linux_can_open_on_cpu(true, true));
+    assert!(!CpuFirst::linux_can_open_on_cpu(false, true));
+    assert!(CpuFirst::linux_can_open_on_cpu(true, false));
+    assert!(CpuFirst::linux_can_open_on_cpu(false, false));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn linux_hidden_x11_transparent_gpu_fallback_decision_matrix() {
+    use crate::gpu::fallback::{Failure, Policy};
+
+    let pre_swapchain = [Failure::SurfaceCreate, Failure::DeviceCreate, Failure::SurfaceUnsupported];
+    let hidden_x11 = CpuFirst::linux_can_open_on_cpu(false, false);
+    let hidden_wayland = CpuFirst::linux_can_open_on_cpu(false, true);
+    assert!(hidden_x11);
+    assert!(!hidden_wayland);
+
+    for mode in [CpuFirst::Auto, CpuFirst::Gpu, CpuFirst::Only] {
+        for failure in pre_swapchain {
+            // Hidden X11 transparent windows fall back to CpuPainter on pre-swapchain GPU failure.
+            assert!(mode.transparent_gpu_fallback(hidden_x11, true, Policy::Automatic, failure));
+            // Hidden Wayland windows never take the CPU fallback branch.
+            assert!(!mode.transparent_gpu_fallback(hidden_wayland, true, Policy::Automatic, failure));
+            // Opaque hidden X11 windows open directly on CPU rather than via transparent fallback.
+            assert!(!mode.transparent_gpu_fallback(hidden_x11, false, Policy::Automatic, failure));
+            // Pinned adapters never fall back to CPU.
+            assert!(!mode.transparent_gpu_fallback(hidden_x11, true, Policy::Pinned, failure));
+        }
+        assert!(!mode.transparent_gpu_fallback(hidden_x11, true, Policy::Automatic, Failure::SurfaceRefused));
+    }
+    for failure in pre_swapchain {
+        assert!(!CpuFirst::Off.transparent_gpu_fallback(hidden_x11, true, Policy::Automatic, failure));
+    }
 }

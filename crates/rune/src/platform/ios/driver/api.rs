@@ -3,7 +3,7 @@
 
 use std::ffi::c_void;
 use std::path::PathBuf;
-#[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
 use std::sync::Arc;
 
 use rune_transfer::drag_out::{DragOperation, DragOperations, DragOutStart, DragOutcome};
@@ -16,7 +16,7 @@ use crate::runtime::RuntimeCore;
 use crate::runtime::selection::touch_ui::{Handle, TouchSelectionSnapshot};
 use crate::runtime::{KeyboardEdit, KeyboardTarget, Waker};
 use crate::time::Instant;
-#[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
 use crate::ColorScheme;
 use crate::{Haptic, KeyModifierState, Mods, SystemAccent, TouchPhase};
 
@@ -132,6 +132,7 @@ pub(in crate::platform::ios) trait IosApp {
     fn touch_handle_drag(&mut self, x: f32, y: f32) -> bool;
     fn touch_handle_release(&mut self);
     fn take_text_menu(&mut self) -> Option<PopupShow>;
+    fn has_open_text_menu(&self) -> bool;
     fn open_selection_text_menu(&mut self) -> bool;
     fn resolve_text_menu(&mut self, picked: Option<&str>);
     fn sample_text_session(&mut self) -> Option<SessionSnapshot>;
@@ -160,25 +161,26 @@ pub(in crate::platform::ios) trait IosApp {
     fn answer_file_dialog(&mut self, id: u64, outcome: DialogOutcome);
     fn cancel_file_dialogs(&mut self);
     fn take_share(&mut self, waker: Waker) -> Option<crate::share::Shown>;
+    fn take_look_up(&mut self) -> Option<crate::LookUpRequest>;
     fn cancel_shares(&mut self);
     fn current_system_chrome(&self) -> crate::SystemChrome;
     fn take_system_chrome_change(&mut self) -> Option<crate::SystemChrome>;
     fn take_inspect_socket(&mut self) -> Option<String>;
     fn receive_frame_captures(&mut self) -> bool;
     fn cancel_frame_captures(&mut self, error: crate::CaptureError);
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn inspect_key(&self) -> &str;
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn inspect_input_denied(&self) -> bool;
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn inspect_has_surface(&self) -> bool;
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn inspect_presented_counter(&self) -> Arc<std::sync::atomic::AtomicU64>;
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn inspect_rt(&self) -> Option<&crate::runtime::RuntimeCore>;
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn inspect_with_driver(&mut self, f: &mut dyn FnMut(&mut crate::runtime::RuntimeCore, &mut dyn crate::runtime::AppDriver));
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn inspect_set_color_scheme(&mut self, scheme: ColorScheme);
     fn shutdown(&mut self);
 }

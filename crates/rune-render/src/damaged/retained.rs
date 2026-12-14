@@ -3,11 +3,10 @@
 //! Requiring two consecutive matching eligible partial-damage frames before allocating `"last frame"`
 //! (`Cold -> Priming -> Primed -> Behind -> Current`) keeps sparse boot updates, single post-rest
 //! notifications, and whole-frame resize/scroll bursts from allocating or pinning a full-viewport
-//! GPU texture (`23.6 MiB` at 3K / `54.8 MiB` at 5K). On Apple Silicon TBDR and `wasm32` viewports
-//! above `8 MiB` (`<= 32 MiB`), `TbdrDamageGate` further requires `8` consecutive small-area
-//! (`<= 20%` viewport) frames before allocating, while `Behind` drops after `16` consecutive whole
-//! or large-area frames on all target sizes and sustained window unfocus (`>= 2 s`) releases
-//! retained damage until focus returns.
+//! GPU texture. On Apple Silicon TBDR and `wasm32`, viewports above `24 MiB` stay `Cold` and draw
+//! whole directly into the AFBC drawable, while `8..=24 MiB` Retina windows gate non-scroll partial
+//! updates (including `1 px` synthetic-present empty-damage frames) on `8` small-area frames,
+//! release `Behind` after `16` whole frames, and drop on `IdleTrim` (`GiveBackUnused`).
 
 use super::hazards::RetainedHazards;
 use rune_core::time::Instant;
@@ -15,20 +14,20 @@ use std::time::Duration;
 
 mod blit;
 mod policy;
-pub use self::blit::{Blit, Clear};
+pub mod purge;
+pub use self::blit::{Blit, Clear, OffsetBlit};
 pub use self::policy::{
     LOW_FILL_RATE_UMA_GATE_MIN_BYTES, RetainedDamagePolicy, is_intel_pre_xe_integrated_device_id,
     is_low_fill_rate_uma,
 };
+pub use self::purge::{PromoteResult, classify_promotion};
 
 /// Whether this build targets an Apple Silicon TBDR GPU (`aarch64` macOS/iOS, excluding
 /// `x86_64` Intel/AMD Macs).
 pub const IS_APPLE_SILICON_TBDR: bool = cfg!(all(target_vendor = "apple", target_arch = "aarch64"));
 
-/// Whether this build enables the conservative TBDR retained-damage gate (`> 32 MiB` bypass,
-/// `> 8 MiB` 8-frame `<= 20%` small-area streak gate, and 30-frame `Behind` release): active on
-/// Apple Silicon TBDR GPUs and `wasm32` targets, where `3×` DPR mobile canvases exceed `8 MiB`
-/// on TBDR / unified-memory GPUs.
+/// Whether this build enables the Apple Silicon TBDR / `wasm32` retained-damage policy
+/// (`> 8 MiB` bypass and 16-frame `Behind` release).
 pub const USE_TBDR_RETAINED_GATE: bool = cfg!(any(
     all(target_vendor = "apple", target_arch = "aarch64"),
     target_arch = "wasm32"
@@ -36,21 +35,22 @@ pub const USE_TBDR_RETAINED_GATE: bool = cfg!(any(
 const _: () = assert!(!IS_APPLE_SILICON_TBDR || USE_TBDR_RETAINED_GATE);
 
 /// Maximum logical byte size (`width * height * bpp`) of the full-window `"last frame"`
-/// partial-damage texture allowed on Apple Silicon TBDR GPUs (`32 MiB`).
+/// partial-damage texture allowed on Apple Silicon TBDR GPUs (`24 MiB`).
 ///
-/// Above this threshold (e.g., 5K Studio Displays where `5120 × 2696 × 4 B = 52.7 MiB`, or
-/// 4K/5K HDR targets), allocating a second full-viewport render target costs tens of megabytes
-/// of `phys_footprint` and adds a full-screen blit pass; staying `RetainedState::Cold` draws
-/// whole directly into the Apple-lossless-compressed `CAMetalLayer` drawable instead.
-pub const APPLE_TBDR_RETAINED_MAX_BYTES: u64 = 32 << 20;
+/// Covers standard Retina laptop windows (`2560 × 1640` at `16.02 MiB`, `2940 × 1847` at
+/// `20.70 MiB`, `3024 × 1964` at `22.66 MiB`) so quiet unchanged frames hit the fullscreen blit
+/// fast path while capping 4K/5K/HDR viewports (`> 24 MiB`). Visible idle rest (`IdleTrim` /
+/// `GiveBackUnused`) drops the texture back to `Cold` after 2 s so idle footprint adds 0 bytes.
+pub const APPLE_TBDR_RETAINED_MAX_BYTES: u64 = 24 << 20;
 
-/// Logical byte size floor (`8 MiB`) above which Apple Silicon TBDR GPUs gate `"last frame"`
-/// allocation behind [`APPLE_TBDR_SMALL_AREA_FRAMES`] consecutive small-area frames
-/// (`armed_pixels * 5 <= viewport_pixels`) and shorten `Behind` release to
-/// [`APPLE_TBDR_BEHIND_RELEASE_FRAMES`]. Small `<= 8 MiB` popups and overlays remain on the
-/// standard two-frame priming path.
+/// Maximum logical byte size allowed on mobile Vulkan/GLES TBDR GPUs (`32 MiB`).
+pub const MOBILE_TBDR_RETAINED_MAX_BYTES: u64 = 32 << 20;
+
+/// Logical byte size floor (`8 MiB`) above which mobile TBDR GPUs gate `"last frame"`
+/// allocation behind [`APPLE_TBDR_SMALL_AREA_FRAMES`] consecutive small-area frames.
 pub const APPLE_TBDR_GATE_MIN_BYTES: u64 = 8 << 20;
-const _: () = assert!(APPLE_TBDR_GATE_MIN_BYTES < APPLE_TBDR_RETAINED_MAX_BYTES);
+const _: () = assert!(APPLE_TBDR_GATE_MIN_BYTES <= APPLE_TBDR_RETAINED_MAX_BYTES);
+const _: () = assert!(APPLE_TBDR_GATE_MIN_BYTES < MOBILE_TBDR_RETAINED_MAX_BYTES);
 
 /// Consecutive small-area (`<= 20%` viewport) armed frames required on Apple Silicon TBDR
 /// viewports above [`APPLE_TBDR_GATE_MIN_BYTES`] before allocating `"last frame"`.
@@ -89,31 +89,16 @@ impl Default for ClearQuadCache {
 
 impl ClearQuadCache {
     #[inline]
-    pub fn invalidate(&mut self) {
-        self.len = 0;
-        self.meta.invalidate();
-    }
+    pub fn invalidate(&mut self) { self.len = 0; self.meta.invalidate(); }
 
     #[inline]
-    pub fn cached_len(&self) -> usize {
-        usize::from(self.len)
-    }
+    pub fn cached_len(&self) -> usize { usize::from(self.len) }
 
     /// Returns `true` when `fills` must be uploaded into `Renderer::clear_quad`.
     #[inline]
-    pub fn needs_upload(
-        &self,
-        fills: &[crate::Instance],
-        ctx: crate::layers::descriptor::DescriptorCtx,
-    ) -> bool {
-        if fills.is_empty() {
-            return false;
-        }
-        if ctx.device_lost
-            || self.len == 0
-            || usize::from(self.len) < fills.len()
-            || !self.meta.is_confirmed_for(ctx)
-        {
+    pub fn needs_upload(&self, fills: &[crate::Instance], ctx: crate::layers::descriptor::DescriptorCtx) -> bool {
+        if fills.is_empty() { return false; }
+        if ctx.device_lost || self.len == 0 || usize::from(self.len) < fills.len() || !self.meta.is_confirmed_for(ctx) {
             return true;
         }
         bytemuck::cast_slice::<crate::Instance, u8>(&self.fills[..fills.len()])
@@ -168,55 +153,25 @@ impl RetainedSpec {
     #[inline]
     pub fn logical_bytes_for(size: (u32, u32), format: wgpu::TextureFormat) -> u64 {
         let bpp = u64::from(format.block_copy_size(None).unwrap_or(4));
-        u64::from(size.0)
-            .saturating_mul(u64::from(size.1))
-            .saturating_mul(bpp)
+        u64::from(size.0).saturating_mul(u64::from(size.1)).saturating_mul(bpp)
     }
-
-    /// Whether a `size` / `format` target exceeds Apple Silicon TBDR's retained-damage byte cap (`> 32 MiB`).
     #[inline]
-    pub fn exceeds_apple_tbdr_cap_for(size: (u32, u32), format: wgpu::TextureFormat) -> bool {
-        Self::logical_bytes_for(size, format) > APPLE_TBDR_RETAINED_MAX_BYTES
-    }
-
-    /// Whether a `size` / `format` target exceeds Apple Silicon TBDR's small-area gate floor (`> 8 MiB`).
+    pub fn exceeds_apple_tbdr_cap_for(size: (u32, u32), format: wgpu::TextureFormat) -> bool { Self::logical_bytes_for(size, format) > APPLE_TBDR_RETAINED_MAX_BYTES }
     #[inline]
-    pub fn exceeds_apple_tbdr_gate_for(size: (u32, u32), format: wgpu::TextureFormat) -> bool {
-        Self::logical_bytes_for(size, format) > APPLE_TBDR_GATE_MIN_BYTES
-    }
-
-    /// Whether `armed_pixels` covers at most 20% of a `size` viewport
-    /// (`armed_pixels * 5 <= viewport_pixels`) with at least one dirty pixel.
+    pub fn exceeds_apple_tbdr_gate_for(size: (u32, u32), format: wgpu::TextureFormat) -> bool { Self::logical_bytes_for(size, format) > APPLE_TBDR_GATE_MIN_BYTES }
     #[inline]
     pub fn is_small_area_for(size: (u32, u32), armed_pixels: u64) -> bool {
         let viewport = u64::from(size.0).saturating_mul(u64::from(size.1));
         viewport > 0 && armed_pixels > 0 && armed_pixels.saturating_mul(5) <= viewport
     }
-
-    /// Logical texel size (`width * height * bpp`) of this target signature.
     #[inline]
-    pub fn logical_bytes(self) -> u64 {
-        Self::logical_bytes_for(self.size, self.format)
-    }
-
-    /// Whether this target exceeds Apple Silicon TBDR's retained-damage byte cap (`> 32 MiB`).
+    pub fn logical_bytes(self) -> u64 { Self::logical_bytes_for(self.size, self.format) }
     #[inline]
-    pub fn exceeds_apple_tbdr_cap(self) -> bool {
-        self.logical_bytes() > APPLE_TBDR_RETAINED_MAX_BYTES
-    }
-
-    /// Whether this target exceeds Apple Silicon TBDR's small-area gate floor (`> 8 MiB`).
+    pub fn exceeds_apple_tbdr_cap(self) -> bool { self.logical_bytes() > APPLE_TBDR_RETAINED_MAX_BYTES }
     #[inline]
-    pub fn exceeds_apple_tbdr_gate(self) -> bool {
-        self.logical_bytes() > APPLE_TBDR_GATE_MIN_BYTES
-    }
-
-    /// Whether `armed_pixels` covers at most 20% of this target's viewport
-    /// (`armed_pixels * 5 <= viewport_pixels`) with at least one dirty pixel.
+    pub fn exceeds_apple_tbdr_gate(self) -> bool { self.logical_bytes() > APPLE_TBDR_GATE_MIN_BYTES }
     #[inline]
-    pub fn is_small_area(self, armed_pixels: u64) -> bool {
-        Self::is_small_area_for(self.size, armed_pixels)
-    }
+    pub fn is_small_area(self, armed_pixels: u64) -> bool { Self::is_small_area_for(self.size, armed_pixels) }
 }
 
 /// The window's allocated `"last frame"` texture and its hazard snapshot.
@@ -239,6 +194,13 @@ impl Retained {
 
     pub fn matches(&self, spec: RetainedSpec) -> bool {
         self.matches_geometry_and_format(spec) && (!spec.needs_blit || self.blit_bind.is_some())
+    }
+
+    /// Like [`Self::matches`], requiring `COPY_DST` when `!spec.needs_blit` so copy-path
+    /// `ScrollBlit` reallocates when switching from `copy_dst = false` to `true`.
+    pub fn matches_scroll(&self, spec: RetainedSpec) -> bool {
+        self.matches(spec)
+            && (spec.needs_blit || self.texture.usage().contains(wgpu::TextureUsages::COPY_DST))
     }
 
     #[inline]
@@ -265,29 +227,22 @@ pub const ACTIVE_TRIM_RELEASE_FRAMES: u32 = BEHIND_RELEASE_FRAMES;
 const _: () = assert!(ACTIVE_TRIM_RELEASE_FRAMES >= 2);
 
 /// Maximum monotonic age without a `KeptDraw::Partial` draw before active soft trim releases
-/// `RetainedState::Current` (shortened from `15 s` -> `4 s`).
-pub const ACTIVE_TRIM_CURRENT_MAX_AGE: Duration = Duration::from_secs(4);
+/// `RetainedState::Current` (shortened from `4 s` -> `2 s` to align with idle rest).
+pub const ACTIVE_TRIM_CURRENT_MAX_AGE: Duration = Duration::from_secs(2);
 /// Maximum monotonic age in `RetainedState::Behind` before active soft trim releases it.
-pub const ACTIVE_TRIM_BEHIND_MAX_AGE: Duration = Duration::from_secs(4);
+pub const ACTIVE_TRIM_BEHIND_MAX_AGE: Duration = Duration::from_secs(2);
 /// Sustained window unfocus duration after which `retained_damage` is released and suppressed
 /// until focus returns (`2 s`).
 pub const UNFOCUSED_RETAINED_RELEASE_AFTER: Duration = Duration::from_secs(2);
 
-/// Explicit small-area streak gate for Apple Silicon TBDR viewports exceeding
-/// [`APPLE_TBDR_GATE_MIN_BYTES`] (`> 8 MiB`, `<= 32 MiB`).
-///
-/// Tracks consecutive matching small-area (`armed_pixels * 5 <= viewport_pixels`) frames drawn
-/// whole directly to the presentation drawable without allocating `"last frame"`. Any
-/// whole-frame, failed, resized, or `> 20%` dirty draw resets the gate to [`RetainedState::Cold`].
+/// Explicit small-area streak gate for mobile TBDR viewports exceeding
+/// [`APPLE_TBDR_GATE_MIN_BYTES`] (`> 8 MiB`, `<= 32 MiB`). Any whole-frame, failed, resized, or
+/// `> 20%` dirty draw resets the gate to [`RetainedState::Cold`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TbdrDamageGate {
-    /// A small-area frame is currently armed for `spec` with `streak` prior consecutive matching
-    /// small-area frames completed (`0..APPLE_TBDR_SMALL_AREA_FRAMES`); draws directly without
-    /// allocating `"last frame"`.
+    /// Small-area frame armed with `streak` prior matching frames (`0..APPLE_TBDR_SMALL_AREA_FRAMES`).
     Armed { spec: RetainedSpec, streak: u32 },
-    /// `streak` consecutive matching small-area frames completed cleanly
-    /// (`1..=APPLE_TBDR_SMALL_AREA_FRAMES`); at `APPLE_TBDR_SMALL_AREA_FRAMES`, the next matching
-    /// small-area arm returns [`RetainedEffect::Allocate`].
+    /// `streak` consecutive matching small-area frames completed; allocates at `APPLE_TBDR_SMALL_AREA_FRAMES`.
     Settled { spec: RetainedSpec, streak: u32 },
 }
 
@@ -297,18 +252,18 @@ pub enum RetainedState {
     /// No retained texture allocated and no preceding eligible partial-damage frame.
     #[default]
     Cold,
-    /// Unallocated while the window has been unfocused since `since`: suppresses new retained
-    /// allocations until window focus returns.
+    /// Unallocated while unfocused since `since`: suppresses non-scroll allocations until focus.
     ColdUnfocused { since: Instant },
-    /// Apple Silicon TBDR `> 8 MiB` small-area streak gate awaiting
-    /// [`APPLE_TBDR_SMALL_AREA_FRAMES`] consecutive `<= 20%` dirty frames before allocating.
+    /// Apple Silicon TBDR `> 8 MiB` small-area streak gate awaiting consecutive `<= 20%` frames.
     TbdrGate(TbdrDamageGate),
-    /// First eligible partial-damage frame is armed for `spec` (not yet drawn); renders whole
-    /// directly to the presentation drawable without allocating `"last frame"`.
+    /// First eligible partial-damage frame armed for `spec` (draws whole directly, no allocation).
     Priming(RetainedSpec),
-    /// One consecutive eligible partial-damage frame completed for `spec`; a second consecutive
-    /// matching arm allocates `"last frame"` and catches it up whole.
+    /// One consecutive eligible partial-damage frame completed for `spec`; next match allocates.
     Primed(RetainedSpec),
+    /// Unfocused `ArmScroll` priming for `spec`; `since` tracks the last active scroll instant.
+    PrimingUnfocused { spec: RetainedSpec, since: Instant },
+    /// Unfocused `ArmScroll` primed for `spec`; next matching `ArmScroll` allocates with `since`.
+    PrimedUnfocused { spec: RetainedSpec, since: Instant },
     /// `"last frame"` is allocated, but its pixels lag the last presented frame; the next armed
     /// draw catches it up whole and promotes to [`Self::Current`]. `frames` counts consecutive
     /// whole/unarmed/failed draws and retires after [`BEHIND_RELEASE_FRAMES`] (`16`) across all
@@ -338,9 +293,11 @@ pub enum RetainedState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetainedEvent {
     /// A partial-damage frame is being armed for `spec` covering `armed_pixels` target pixels.
+    /// `synthetic_present` is `true` only for empty-damage `[[0, 0, 1, 1]]` synthetic presents.
     Arm {
         spec: RetainedSpec,
         armed_pixels: u64,
+        synthetic_present: bool,
     },
     /// A validated GPU scroll-blit frame is being armed for `spec`, preserving 2-frame priming
     /// on TBDR policies instead of waiting on `TbdrDamageGate`.
@@ -386,31 +343,14 @@ impl RetainedState {
         self.step_with_policy(event, RetainedDamagePolicy::platform_default())
     }
 
-    /// Like [`Self::step`], with an explicit `apple_tbdr` switch so unit tests can verify the
-    /// TBDR `> 32 MiB` cap, `> 8 MiB` small-area gate, and 30-frame `Behind` release (active on
-    /// Apple Silicon TBDR and `wasm32`) on every platform.
-    pub fn step_with_apple_tbdr(
-        &mut self,
-        event: RetainedEvent,
-        apple_tbdr: bool,
-    ) -> (RetainedEffect, Option<Retained>) {
-        self.step_with_policy(
-            event,
-            if apple_tbdr {
-                RetainedDamagePolicy::AppleTbdr
-            } else {
-                RetainedDamagePolicy::Standard
-            },
-        )
+    /// Like [`Self::step`], with an explicit `apple_tbdr` switch for cross-platform unit tests.
+    pub fn step_with_apple_tbdr(&mut self, event: RetainedEvent, apple_tbdr: bool) -> (RetainedEffect, Option<Retained>) {
+        let policy = if apple_tbdr { RetainedDamagePolicy::AppleTbdr } else { RetainedDamagePolicy::Standard };
+        self.step_with_policy(event, policy)
     }
 
-    /// Transitions `self` on `event` under an explicit [`RetainedDamagePolicy`] (`Standard`,
-    /// `AppleTbdr`, `MobileTbdr`, or `LowFillRateUma`).
-    pub fn step_with_policy(
-        &mut self,
-        event: RetainedEvent,
-        policy: RetainedDamagePolicy,
-    ) -> (RetainedEffect, Option<Retained>) {
+    /// Transitions `self` on `event` under an explicit [`RetainedDamagePolicy`].
+    pub fn step_with_policy(&mut self, event: RetainedEvent, policy: RetainedDamagePolicy) -> (RetainedEffect, Option<Retained>) {
         self.step_with_clock(event, policy, rune_core::time::now)
     }
 
@@ -420,29 +360,38 @@ impl RetainedState {
         spec: RetainedSpec,
         armed_pixels: u64,
         scroll_blit: bool,
+        synthetic_present: bool,
         policy: RetainedDamagePolicy,
     ) -> (RetainedEffect, Option<Retained>) {
         let gated = !scroll_blit && policy.gates_small_area_for(spec.size, spec.format);
-        let eligible = !gated || spec.is_small_area(armed_pixels);
+        let eligible = !gated || synthetic_present || spec.is_small_area(armed_pixels);
         if policy.exceeds_cap_for(spec.size, spec.format) {
             return (RetainedEffect::None, self.release());
         }
-        if let Some(r) = self.as_allocated()
-            && r.matches(spec)
-        {
-            return (
-                if eligible {
-                    RetainedEffect::Reuse
+        if self.as_allocated().is_some_and(|r| if scroll_blit { r.matches_scroll(spec) } else { r.matches(spec) }) {
+            if !eligible { return (RetainedEffect::None, None); }
+            if let Some((r, _)) = self.as_allocated_mut()
+                && purge::promote_non_volatile(r) == PromoteResult::Purged
+            {
+                let unfocused = self.unfocused_since();
+                let retired = self.release();
+                if let Some(since) = unfocused {
+                    *self = Self::ColdUnfocused { since };
+                    return (RetainedEffect::None, retired);
+                }
+                *self = if gated {
+                    Self::TbdrGate(TbdrDamageGate::Armed { spec, streak: 0 })
                 } else {
-                    RetainedEffect::None
-                },
-                None,
-            );
+                    Self::Priming(spec)
+                };
+                return (RetainedEffect::PrimeDirect, retired);
+            }
+            return (RetainedEffect::Reuse, None);
         }
         if !eligible {
             return (RetainedEffect::None, self.release());
         }
-        // Same geometry but upgraded to TEXTURE_BINDING: demand is already proven.
+        // Same geometry but upgraded usage (TEXTURE_BINDING / COPY_DST): demand is already proven.
         let upgrade = self
             .as_allocated()
             .is_some_and(|r| r.matches_geometry_and_format(spec));
@@ -481,12 +430,21 @@ impl RetainedState {
     #[inline]
     pub(super) fn unfocused_since(&self) -> Option<Instant> {
         match self {
-            Self::ColdUnfocused { since } => Some(*since),
+            Self::ColdUnfocused { since }
+            | Self::PrimingUnfocused { since, .. }
+            | Self::PrimedUnfocused { since, .. } => Some(*since),
             Self::Behind { unfocused_since, .. } | Self::Current { unfocused_since, .. } => {
                 *unfocused_since
             }
             Self::Cold | Self::TbdrGate(_) | Self::Priming(_) | Self::Primed(_) => None,
         }
+    }
+
+    /// Whether non-scroll partial-damage arming is suppressed while unfocused (no retained
+    /// texture allocated). Unfocused scroll-blit arming (`ArmScroll`) remains allowed.
+    #[inline]
+    pub fn is_suppressed_unfocused(&self) -> bool {
+        matches!(self, Self::ColdUnfocused { .. } | Self::PrimingUnfocused { .. } | Self::PrimedUnfocused { .. })
     }
 
     /// Whether the window has been continuously unfocused for at least
@@ -505,7 +463,7 @@ impl RetainedState {
         }
     }
 
-    fn release_preserving_focus(&mut self) -> Option<Retained> {
+    pub(super) fn release_preserving_focus(&mut self) -> Option<Retained> {
         let unfocused = self.unfocused_since();
         let retired = self.release();
         if let Some(since) = unfocused {
@@ -516,7 +474,8 @@ impl RetainedState {
 
     fn active_trim_due(&self, now: Instant) -> bool {
         if self.is_sustained_unfocused(now) {
-            return self.as_allocated().is_some();
+            return self.as_allocated().is_some()
+                || matches!(self, Self::PrimingUnfocused { .. } | Self::PrimedUnfocused { .. });
         }
         match self {
             Self::Behind { behind_since, last_partial_at, frames_since_partial, .. } => {
@@ -560,12 +519,8 @@ impl RetainedState {
         now: impl FnOnce() -> Instant,
     ) -> (RetainedEffect, Option<Retained>) {
         match event {
-            RetainedEvent::Arm { spec, .. } | RetainedEvent::ArmScroll { spec } => {
-                let (armed_pixels, scroll_blit) = match event {
-                    RetainedEvent::Arm { armed_pixels, .. } => (armed_pixels, false),
-                    _ => (0, true),
-                };
-                if matches!(self, Self::ColdUnfocused { .. }) {
+            RetainedEvent::Arm { spec, armed_pixels, synthetic_present } => {
+                if self.is_suppressed_unfocused() {
                     return (RetainedEffect::None, None);
                 }
                 if let Some(since) = self.unfocused_since()
@@ -574,12 +529,64 @@ impl RetainedState {
                 {
                     return (RetainedEffect::None, self.release_preserving_focus());
                 }
-                return self.arm(spec, armed_pixels, scroll_blit, policy);
+                return self.arm(spec, armed_pixels, false, synthetic_present, policy);
+            }
+            RetainedEvent::ArmScroll { spec } => {
+                if let Some(since) = self.unfocused_since() {
+                    if policy.exceeds_cap_for(spec.size, spec.format) {
+                        return (RetainedEffect::None, self.release_preserving_focus());
+                    }
+                    let t = now();
+                    let expired =
+                        t.saturating_duration_since(since) >= UNFOCUSED_RETAINED_RELEASE_AFTER;
+                    if expired {
+                        let retired = self.release();
+                        *self = Self::PrimingUnfocused { spec, since: t };
+                        return (RetainedEffect::PrimeDirect, retired);
+                    }
+                    match self {
+                        Self::Behind { retained, unfocused_since, .. }
+                        | Self::Current { retained, unfocused_since, .. }
+                            if retained.matches_scroll(spec) =>
+                        {
+                            if purge::promote_non_volatile(retained) == PromoteResult::Purged {
+                                let retired = self.release();
+                                *self = Self::PrimingUnfocused { spec, since: t };
+                                return (RetainedEffect::PrimeDirect, retired);
+                            }
+                            *unfocused_since = Some(t);
+                            return (RetainedEffect::Reuse, None);
+                        }
+                        Self::Behind { retained, .. } | Self::Current { retained, .. }
+                            if retained.matches_geometry_and_format(spec) =>
+                        {
+                            let retired = self.release();
+                            *self = Self::PrimedUnfocused { spec, since: t };
+                            return (RetainedEffect::Allocate, retired);
+                        }
+                        Self::PrimedUnfocused { spec: old, .. } if *old == spec => {
+                            *self = Self::PrimedUnfocused { spec, since: t };
+                            return (RetainedEffect::Allocate, None);
+                        }
+                        _ => {
+                            let retired = self.release();
+                            *self = Self::PrimingUnfocused { spec, since: t };
+                            return (RetainedEffect::PrimeDirect, retired);
+                        }
+                    }
+                }
+                return self.arm(spec, 0, true, false, policy);
             }
             RetainedEvent::WindowFocus { focused: true } => match self {
                 Self::ColdUnfocused { .. } => *self = Self::Cold,
-                Self::Behind { unfocused_since, .. } | Self::Current { unfocused_since, .. } => {
+                Self::PrimingUnfocused { spec, .. } => *self = Self::Priming(*spec),
+                Self::PrimedUnfocused { spec, .. } => *self = Self::Primed(*spec),
+                Self::Behind { retained, unfocused_since, .. }
+                | Self::Current { retained, unfocused_since, .. } => {
                     *unfocused_since = None;
+                    if purge::promote_non_volatile(retained) == PromoteResult::Purged {
+                        return (RetainedEffect::None, self.release());
+                    }
                 }
                 Self::Cold | Self::TbdrGate(_) | Self::Priming(_) | Self::Primed(_) => {}
             },
@@ -589,7 +596,9 @@ impl RetainedState {
                     Self::Cold | Self::TbdrGate(_) | Self::Priming(_) | Self::Primed(_) => {
                         *self = Self::ColdUnfocused { since: t };
                     }
-                    Self::ColdUnfocused { .. } => {}
+                    Self::ColdUnfocused { .. }
+                    | Self::PrimingUnfocused { .. }
+                    | Self::PrimedUnfocused { .. } => {}
                     Self::Behind { unfocused_since, .. } | Self::Current { unfocused_since, .. } => {
                         let since = *unfocused_since.get_or_insert(t);
                         if t.saturating_duration_since(since) >= UNFOCUSED_RETAINED_RELEASE_AFTER {
@@ -616,12 +625,14 @@ impl RetainedState {
                         })
                     }
                     Self::Priming(spec) => Self::Primed(spec),
+                    Self::PrimingUnfocused { spec, since } => {
+                        Self::PrimedUnfocused { spec, since }
+                    }
                     Self::Behind {
-                        retained,
-                        frames_since_partial,
-                        last_partial_at,
-                        unfocused_since,
-                        ..
+                        retained, frames_since_partial, last_partial_at, unfocused_since, ..
+                    }
+                    | Self::Current {
+                        retained, frames_since_partial, last_partial_at, unfocused_since,
                     } => Self::Current {
                         retained,
                         frames_since_partial: if partial {
@@ -663,50 +674,42 @@ impl RetainedState {
 
     pub fn install(&mut self, retained: Retained) {
         let now = rune_core::time::now();
+        let unfocused_since = self.unfocused_since();
         *self = Self::Behind {
             retained,
             frames: 0,
             frames_since_partial: 0,
             behind_since: now,
             last_partial_at: now,
-            unfocused_since: None,
+            unfocused_since,
         };
     }
 
     #[inline]
     #[cfg(any(test, feature = "test-hooks"))]
-    pub fn is_allocated(&self) -> bool {
-        matches!(self, Self::Behind { .. } | Self::Current { .. })
-    }
-
+    pub fn is_allocated(&self) -> bool { matches!(self, Self::Behind { .. } | Self::Current { .. }) }
     #[inline]
     #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
     pub fn behind_frames(&self) -> Option<u32> {
-        match self {
-            Self::Behind { frames, .. } => Some(*frames),
-            _ => None,
-        }
+        match self { Self::Behind { frames, .. } => Some(*frames), _ => None }
     }
-
     #[inline]
     #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
     pub fn frames_since_partial(&self) -> Option<u32> {
         match self {
-            Self::Behind { frames_since_partial, .. }
-            | Self::Current { frames_since_partial, .. } => Some(*frames_since_partial),
+            Self::Behind { frames_since_partial, .. } | Self::Current { frames_since_partial, .. } => Some(*frames_since_partial),
             _ => None,
         }
     }
-
     #[inline]
-    pub fn is_current(&self) -> bool {
-        matches!(self, Self::Current { .. })
-    }
+    pub fn is_current(&self) -> bool { matches!(self, Self::Current { .. }) }
 
     #[inline]
     pub fn priming_spec(&self) -> Option<RetainedSpec> {
         match self {
-            Self::Priming(spec) | Self::TbdrGate(TbdrDamageGate::Armed { spec, .. }) => Some(*spec),
+            Self::Priming(spec)
+            | Self::PrimingUnfocused { spec, .. }
+            | Self::TbdrGate(TbdrDamageGate::Armed { spec, .. }) => Some(*spec),
             _ => None,
         }
     }
@@ -745,8 +748,8 @@ impl RetainedState {
     }
 
     /// Advances the idle counter on an allocated ping-pong scroll backing texture after a
-    /// non-scroll partial frame, retiring it once [`super::SCROLL_BACK_IDLE_FRAMES`] consecutive
-    /// non-scroll frames have elapsed.
+    /// non-scroll armed draw (partial or whole catch-up), retiring it once
+    /// [`super::SCROLL_BACK_IDLE_FRAMES`] consecutive non-scroll frames have elapsed.
     #[inline]
     pub fn tick_scroll_back_idle(&mut self) -> Option<super::scroll_blit::ScrollBack> {
         let (r, _) = self.as_allocated_mut()?;
@@ -766,6 +769,8 @@ impl RetainedState {
             Self::Cold | Self::ColdUnfocused { .. } => None,
             Self::Priming(spec)
             | Self::Primed(spec)
+            | Self::PrimingUnfocused { spec, .. }
+            | Self::PrimedUnfocused { spec, .. }
             | Self::TbdrGate(
                 TbdrDamageGate::Armed { spec, .. } | TbdrDamageGate::Settled { spec, .. },
             ) => Some(spec.size),
@@ -779,3 +784,6 @@ impl RetainedState {
 #[cfg(test)]
 #[path = "retained_tests.rs"]
 mod retained_tests;
+#[cfg(test)]
+#[path = "unfocused_tests.rs"]
+mod unfocused_tests;

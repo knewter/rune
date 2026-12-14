@@ -51,44 +51,79 @@ pub(crate) fn measure_wrap(s: &str, font: TextStyle, max_w: f32) -> Measured {
     }
     let (text, code) = code::split(s);
     let spans = code.spans(font, None);
-    let (w, h) = rune::text::measure(&text, &spans, font, None);
-    if w <= max_w {
-        return Measured {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        let (w, h, wrap) = rune::text::measure_wrapped(&text, &spans, font, max_w);
+        Measured {
             text,
             size: [w, h],
-            wrap: false,
+            wrap,
             code,
-        };
+        }
     }
-    let (w, h) = rune::text::measure(&text, &spans, font, Some(max_w));
-    Measured {
-        text,
-        size: [w, h],
-        wrap: true,
-        code,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let (w, h) = rune::text::measure(&text, &spans, font, None);
+        if w <= max_w {
+            return Measured {
+                text,
+                size: [w, h],
+                wrap: false,
+                code,
+            };
+        }
+        let (w, h) = rune::text::measure(&text, &spans, font, Some(max_w));
+        Measured {
+            text,
+            size: [w, h],
+            wrap: true,
+            code,
+        }
     }
 }
 
 /// [`measure`], wrapped to the narrowest width that takes as few lines, so the lines come out
 /// even and none is a lone word.
 pub(crate) fn measure_balanced(s: &str, font: TextStyle) -> Measured {
-    let mut m = measure(s, font);
-    // Code breaks where its line runs out, as an editor wraps it, not into even lines.
-    if !m.wrap || m.code.whole {
-        return m;
-    }
-    let spans = m.code.spans(font, None);
-    let (mut lo, mut hi) = (0.0, m.size[0]);
-    while hi - lo > 1.0 {
-        let mid = (lo + hi) / 2.0;
-        let (w, h) = rune::text::measure(&m.text, &spans, font, Some(mid));
-        if h > m.size[1] + 0.5 {
-            lo = mid;
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        if s.is_empty() {
+            return Measured::default();
+        }
+        let (text, code) = code::split(s);
+        let spans = code.spans(font, None);
+        let (w, h, wrap) = if code.whole {
+            rune::text::measure_wrapped(&text, &spans, font, CODE_WRAP)
         } else {
-            (hi, m.size[0]) = (mid, w);
+            rune::text::measure_balanced(&text, &spans, font, WRAP)
+        };
+        Measured {
+            text,
+            size: [w, h],
+            wrap,
+            code,
         }
     }
-    m
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let mut m = measure(s, font);
+        // Code breaks where its line runs out, as an editor wraps it, not into even lines.
+        if !m.wrap || m.code.whole {
+            return m;
+        }
+        let spans = m.code.spans(font, None);
+        let (mut lo, mut hi) = (0.0, m.size[0]);
+        while hi - lo > 1.0 {
+            let mid = (lo + hi) / 2.0;
+            let (w, h) = rune::text::measure(&m.text, &spans, font, Some(mid));
+            if h > m.size[1] + 0.5 {
+                lo = mid;
+            } else {
+                (hi, m.size[0]) = (mid, w);
+            }
+        }
+        m
+    }
 }
 
 /// Straight-alpha `top` composited over `bottom` in linear sRGB.
@@ -116,6 +151,8 @@ pub(crate) fn group_border(paint: &crate::DiagramStyle) -> Color {
 #[derive(Default)]
 pub(crate) struct Canvas {
     pub(crate) ops: Vec<Op>,
+    /// First op, optional far-side range and exact ports in draw order.
+    pub(crate) routes: Vec<(usize, Option<std::ops::Range<usize>>, super::model::RouteInk)>,
     /// Preserved exact Bézier/polygon specs for opt-in analytic fills, sorted by index in `ops`
     /// (empty / 0 B unless `DiagramStyle::analytic_fills` is enabled).
     pub(crate) op_paths: Vec<(usize, [f32; 2], rune::shape::DiagramPathSpec)>,
@@ -128,8 +165,7 @@ pub(crate) struct Canvas {
     /// Where each node, edge and frame's drawing starts ([`Canvas::part`]), and their names.
     pub(crate) marks: Vec<Mark>,
     pub(crate) names: Names,
-    /// A horizontal diagram turned vertical to fit: its edges are keyed apart from the
-    /// horizontal ones'.
+    /// A horizontal diagram turned vertical to fit. Its origin changes, not its identity.
     pub(crate) turned: bool,
 }
 
@@ -307,6 +343,7 @@ impl Canvas {
         );
         self.op_paths
             .extend(other.op_paths.into_iter().map(|(i, o, s)| (i + base, o, s)));
+        self.routes.extend(other.routes.into_iter().map(|(i, cut, ink)| (i + base, cut, ink)));
         self.ops.extend(other.ops);
         self.labels.extend(other.labels);
         self.traces.extend(other.traces.into_iter().map(|t| Trace {
@@ -403,6 +440,7 @@ impl Canvas {
         let size = [full[0] * scale, full[1] * scale];
         let lit = self.hover.map_or(Color::TRANSPARENT, |h| h.1);
         Some(Scene {
+            turned: self.turned,
             pill,
             title: None,
             title_size: None,

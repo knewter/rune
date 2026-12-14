@@ -366,7 +366,7 @@ pub(crate) fn action_fenced(
                 host.queue_a11y(path.to_string(), A11yAct::Select(a, b), queued_fence);
                 return Ok(());
             }
-            let Some((_, lines)) = text::node_lines(view, i) else {
+            let Some((_, lines)) = text::node_lines_local(view, i) else {
                 return Err(SemanticActionRejection::Unsupported);
             };
             let byte = |p: accesskit::TextPosition| {
@@ -388,7 +388,7 @@ pub(crate) fn action_fenced(
                 if line == 0 || line >= tree::LINK_BASE { return None; }
                 let ti = view.index_of_id(pid)?;
                 if !view.caret_browsing_contains(i, ti) { return None; }
-                let (_, lines) = text::node_lines(view, ti)?;
+                let (_, lines) = text::node_lines_local(view, ti)?;
                 let byte = text::byte_at(&lines, line as usize - 1, p.character_index)?;
                 Some((nodes[ti].path.to_string(), byte))
             };
@@ -615,23 +615,9 @@ pub(crate) fn run(
             f(app.states(), value, tx);
             true
         }
-        A11yAct::SetValue(value) => {
-            if host.view().node_index(&path).is_some_and(|i| host.view().is_node_read_only(i)) { return false; }
-            edit(host, app, path, tx, move |e| {
-                let len = e.text.len();
-                e.set_selection(0, len);
-                e.paste(&value)
-            })
-        }
-        A11yAct::Replace(value) => {
-            if host.view().node_index(&path).is_some_and(|i| host.view().is_node_read_only(i)) { return false; }
-            edit(host, app, path, tx, move |e| e.paste(&value))
-        }
-        A11yAct::Select(a, b) => edit(host, app, path, tx, move |e| {
-            let (a, b) = (e.model_index(a), e.model_index(b));
-            e.set_selection(a, b);
-            crate::edit::EditOutcome::default()
-        }),
+        A11yAct::SetValue(value) => crate::runtime::hooks::a11y_edit_set_value(host, app, path, value, tx),
+        A11yAct::Replace(value) => crate::runtime::hooks::a11y_edit_replace(host, app, path, value, tx),
+        A11yAct::Select(a, b) => crate::runtime::hooks::a11y_edit_select(host, app, path, a, b, tx),
         A11yAct::SelectText(sel) => {
             let SelectTextAct { anchor_path, anchor, focus_path, focus } = *sel;
             host.set_caret_browse_selection(app, &path, anchor_path.into_string(), anchor, focus_path.into_string(), focus)
@@ -733,6 +719,51 @@ pub(crate) fn run(
             true
         }
     }
+}
+
+pub(crate) fn edit_set_value(
+    host: &mut SemanticHost<'_>,
+    app: &mut dyn AppDriver,
+    path: String,
+    value: zeroize::Zeroizing<String>,
+    tx: &mut Tx,
+) -> bool {
+    if host.view().node_index(&path).is_some_and(|i| host.view().is_node_read_only(i)) {
+        return false;
+    }
+    edit(host, app, path, tx, move |e| {
+        let len = e.text.len();
+        e.set_selection(0, len);
+        e.paste(&value)
+    })
+}
+
+pub(crate) fn edit_replace(
+    host: &mut SemanticHost<'_>,
+    app: &mut dyn AppDriver,
+    path: String,
+    value: zeroize::Zeroizing<String>,
+    tx: &mut Tx,
+) -> bool {
+    if host.view().node_index(&path).is_some_and(|i| host.view().is_node_read_only(i)) {
+        return false;
+    }
+    edit(host, app, path, tx, move |e| e.paste(&value))
+}
+
+pub(crate) fn edit_select(
+    host: &mut SemanticHost<'_>,
+    app: &mut dyn AppDriver,
+    path: String,
+    a: usize,
+    b: usize,
+    tx: &mut Tx,
+) -> bool {
+    edit(host, app, path, tx, move |e| {
+        let (a, b) = (e.model_index(a), e.model_index(b));
+        e.set_selection(a, b);
+        crate::edit::EditOutcome::default()
+    })
 }
 
 /// Focuses field `path` (as a reader focuses it first) and edits it through its editor, so

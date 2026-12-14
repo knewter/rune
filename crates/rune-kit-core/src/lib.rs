@@ -75,7 +75,8 @@ pub use chart::{BarChart, LineChart};
 #[cfg(feature = "code-editor")]
 pub use code_editor::{
     CodeEditor, CodeLayoutHandle, CodeLayoutOptions, CodeLayoutSnapshot, CodeView, FOLD_LANE_WIDTH, FoldByteMap,
-    FoldLabel, FoldMap, FoldRange, IndentStyle, LineNumberGutter, SourceAnchor, VisibleLineMetrics, VisualRow,
+    FoldLabel, FoldMap, FoldRange, GutterEvent, GutterPhase, IndentStyle, LineNumberGutter, SourceAnchor,
+    VisibleLineMetrics, VisualRow,
 };
 pub use containers::accordion::Accordion;
 pub use containers::accordion::AccordionItem;
@@ -221,14 +222,20 @@ pub use media_viewer::{
 };
 #[cfg(feature = "node-graph")]
 pub use node_graph::{
-    COARSE_NUDGE_MULTIPLIER, ChangePhase, ConnectionError, ConnectionRequest, ConnectionRules,
-    DEFAULT_EDGE_HIT_TOLERANCE, DEFAULT_GRID_SPACING, DEFAULT_NODE_SIZE, DEFAULT_NUDGE_STEP, DEFAULT_PORT_RADIUS,
-    DEFAULT_PORT_SNAP_RADIUS, EdgeStyle, GraphEdge, GraphEdgeId, GraphNode, GraphNodeId, GraphPortId, GridStyle,
-    NodeGraph, NodeGraphChange, NodeGraphEffect, NodeGraphEvent, NodeGraphKeyAction, NodeGraphPhase, NodeGraphState,
-    NodeMove, NodeRenderCtx, PortDirection, PortEndpoint, PortSide, PortSpec, PortTone, ViewportSnapshot,
-    connection_count, cubic_bezier_controls, decode_node_graph_key, distance_to_edge, distance_to_segment,
-    edge_midpoint, edge_path, eval_cubic, has_cycle, node_el_key, normalize_rect, port_el_key, port_local_anchor,
-    rects_intersect, snap_point, step_edge_points, step_phase, validate_connection, would_create_cycle,
+    ArrowKeys, COARSE_NUDGE_MULTIPLIER, ChangePhase, ConnectionError, ConnectionRequest,
+    ConnectionRules, DEFAULT_EDGE_HIT_TOLERANCE, DEFAULT_EDGE_WIDTH, DEFAULT_GRID_SPACING,
+    DEFAULT_GROUP_SIZE, DEFAULT_NODE_SIZE, DEFAULT_NUDGE_STEP, DEFAULT_PORT_HIT_SIZE,
+    DEFAULT_PORT_RADIUS, DEFAULT_PORT_SNAP_RADIUS, DEFAULT_REVEAL_MARGIN, EdgeLabelCtx, EdgeRouter,
+    EdgeStroke, EdgeStyle, GraphEdge, GraphEdgeId, GraphNode, GraphNodeId, GraphPortId, GridStyle,
+    GroupLayout, GroupPadding, HeadlessNodeGraph, HitSpace, NodeGraph, NodeGraphChange,
+    NodeGraphEffect, NodeGraphEvent, NodeGraphKeyAction, NodeGraphLook, NodeGraphPhase,
+    NodeGraphState, NodeMove, NodeRenderCtx, PortDirection, PortEndpoint, PortRenderCtx, PortShape,
+    PortSide, PortSpec, PortStyle, PortTone, ViewportSnapshot, connection_count,
+    cubic_bezier_controls, decode_node_graph_key, decode_node_graph_key_with, distance_to_edge,
+    distance_to_path, distance_to_segment, edge_el_key, edge_label_el_key, edge_midpoint,
+    edge_path, eval_cubic, has_cycle, look_from_kit, node_el_key, normalize_rect, path_midpoint,
+    port_el_key, port_local_anchor, rects_intersect, snap_point, snap_point_xy, step_edge_points,
+    step_phase, validate_connection, would_create_cycle,
 };
 #[cfg(feature = "markdown")]
 pub use notes::Note;
@@ -318,6 +325,7 @@ pub use shell::DockNode;
 pub use shell::DockOutcome;
 pub use shell::DockPath;
 pub use shell::DockZoneConfig;
+pub use shell::MasterDetail;
 pub use shell::MinApplies;
 pub use shell::NAV_BAR_HEIGHT;
 pub use shell::NavigationDirection;
@@ -342,13 +350,14 @@ pub use shell::SidebarSection;
 pub use shell::SplitAxis;
 pub use shell::SplitPane;
 pub use shell::SplitView;
+pub use shell::TabDropOnto;
 pub use shell::TabStrip;
 pub use shell::Toolbar;
 pub use shell::WindowTitlebar;
 #[cfg(feature = "sortable")]
 pub use sortable::{
     AutoScrollConfig, AutoScrollStep, KeyboardStep, SortableCancelXPolicy, SortableDragPresentation, SortableDropOnto,
-    SortableEffect, SortableEvent, SortableGroup, SortableGroupLayout, SortableHandle, SortableItem,
+    SortableEffect, SortableEvent, SortableGroup, SortableGroupLayout, SortableHandle, SortableHitPolicy, SortableItem,
     SortableItemLayout, SortableKeyboardMode, SortableLabel, SortableLayout, SortableList, SortableMove,
     SortableMultiMove, SortablePhase, SortableReveal, SortableState, SortableTarget, watch_ghost_host,
     watch_scroll_viewport,
@@ -372,6 +381,8 @@ pub use timeline::{
 };
 pub use tokens::contrast::TextShortfall;
 pub use tokens::css;
+pub use tokens::ext::KitExt;
+pub use tokens::ext::KitExtensions;
 pub use tokens::find_highlight::FindHighlightColors;
 pub use tokens::glyphs;
 pub use tokens::kit;
@@ -415,7 +426,7 @@ pub use wheel_picker::{
     WheelPicker, WheelPickerState, WheelRole,
 };
 #[cfg(feature = "zoom-pan")]
-pub use zoom_pan::{Canvas, ZoomPan};
+pub use zoom_pan::{Canvas, WheelMode, ZoomPan};
 
 use rune::{Color, El, Shadow};
 

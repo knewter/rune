@@ -47,11 +47,25 @@ fn unpinned_settle_keep_scroll_and_scroll_key_to_defer_overscan_without_frame0_r
                     })
                 },
             );
-        col()
-            .key(format!("scroll-{tab}"))
+        // Keep each tab's scroll viewport mounted (`.hidden(tab != t)`) while unmounting the
+        // inactive tab's virtual list so Tab 0 parks its heights and returns with its unpinned
+        // scroll offset intact instead of resetting to a fresh bottom-pinned viewport.
+        let mut vp0 = col()
+            .key("scroll-0")
             .size(300.0, VIEW_H)
-            .scroll(ScrollSpec { stick_bottom: true })
-            .child(list)
+            .hidden(tab != 0)
+            .scroll(ScrollSpec { stick_bottom: true });
+        let mut vp1 = col()
+            .key("scroll-1")
+            .size(300.0, VIEW_H)
+            .hidden(tab != 1)
+            .scroll(ScrollSpec { stick_bottom: true });
+        if tab == 0 {
+            vp0 = vp0.child(list);
+        } else {
+            vp1 = vp1.child(list);
+        }
+        col().key("tabs").size(300.0, VIEW_H).child(vp0).child(vp1)
     }
 
     let built = Rc::new(RefCell::new(Vec::new()));
@@ -70,12 +84,12 @@ fn unpinned_settle_keep_scroll_and_scroll_key_to_defer_overscan_without_frame0_r
     // Scroll Tab 0 mid-history so row 40 sits at y = 30 pt (unpinned).
     rt.update(|_, tx| tx.scroll_key_to("t0-r40", 30.0));
     while rt.frame(1.0 / 120.0) {}
-    let path0 = "scroll-0/rows-0";
+    let path0 = "tabs/scroll-0/rows-0";
     let (_, pinned0) = {
         let v = &rt.core().commit.virtuals[path0];
         rt.core()
             .tree
-            .virtual_window_offset(&rt.core().scroll.scrolls, v)
+            .virtual_window_offset(&rt.core().scroll.scrolls, &rt.core().motion, path0, v)
     };
     assert!(
         !pinned0,
@@ -110,7 +124,7 @@ fn unpinned_settle_keep_scroll_and_scroll_key_to_defer_overscan_without_frame0_r
         let (off, pin) = rt
             .core()
             .tree
-            .virtual_window_offset(&rt.core().scroll.scrolls, v);
+            .virtual_window_offset(&rt.core().scroll.scrolls, &rt.core().motion, path0, v);
         (
             pin,
             v.range.clone(),
@@ -194,7 +208,7 @@ fn unpinned_settle_keep_scroll_and_scroll_key_to_defer_overscan_without_frame0_r
         let (off, pin) = rt
             .core()
             .tree
-            .virtual_window_offset(&rt.core().scroll.scrolls, v);
+            .virtual_window_offset(&rt.core().scroll.scrolls, &rt.core().motion, path0, v);
         let y = rt
             .elements()
             .into_iter()
@@ -238,11 +252,22 @@ fn unpinned_zero_edge_fills_via_overscan_fill_and_no_scroll_anchor_skips_unpinne
             move |_: &State, i| Cow::Owned(format!("t{tab}-r{i}")),
             move |_: &State, _| el().w_full().h(ROW_H).fill(Color::WHITE),
         );
-        col()
-            .key(format!("scroll-{tab}"))
+        let mut vp0 = col()
+            .key("scroll-0")
             .size(300.0, VIEW_H)
-            .scroll(ScrollSpec { stick_bottom: true })
-            .child(list)
+            .hidden(tab != 0)
+            .scroll(ScrollSpec { stick_bottom: true });
+        let mut vp1 = col()
+            .key("scroll-1")
+            .size(300.0, VIEW_H)
+            .hidden(tab != 1)
+            .scroll(ScrollSpec { stick_bottom: true });
+        if tab == 0 {
+            vp0 = vp0.child(list);
+        } else {
+            vp1 = vp1.child(list);
+        }
+        col().key("tabs").size(300.0, VIEW_H).child(vp0).child(vp1)
     }
 
     // 1. Anchored unpinned list with `virtual_overscan(0.5, 0.0)` (`edge == 0.0`):
@@ -272,7 +297,7 @@ fn unpinned_zero_edge_fills_via_overscan_fill_and_no_scroll_anchor_skips_unpinne
         tx.scroll_key_to("t0-r40", 30.0);
     });
     let anim_f1 = rt.frame(1.0 / 120.0);
-    let path0 = "scroll-0/rows-0";
+    let path0 = "tabs/scroll-0/rows-0";
     let range_f1 = rt.core().commit.virtuals[path0].range.clone();
     assert!(
         range_f1.len() <= 13,
@@ -400,7 +425,7 @@ fn fresh_unpinned_instant_open_and_retry_stay_bounded_on_frame1_and_hydrate_via_
         let (off, pin) = rt
             .core()
             .tree
-            .virtual_window_offset(&rt.core().scroll.scrolls, v);
+            .virtual_window_offset(&rt.core().scroll.scrolls, &rt.core().motion, path, v);
         (
             v.range.clone(),
             v.viewport_uncovered(off, pin),
@@ -454,7 +479,7 @@ fn fresh_unpinned_instant_open_and_retry_stay_bounded_on_frame1_and_hydrate_via_
         let (off, pin) = rt_retry
             .core()
             .tree
-            .virtual_window_offset(&rt_retry.core().scroll.scrolls, v);
+            .virtual_window_offset(&rt_retry.core().scroll.scrolls, &rt_retry.core().motion, path, v);
         (
             v.range.clone(),
             v.viewport_uncovered(off, pin),
@@ -554,7 +579,7 @@ fn fresh_virtual_rows_extreme_overestimate_converges_without_forcing_all_rows() 
         let (off, pin) = rt
             .core()
             .tree
-            .virtual_window_offset(&rt.core().scroll.scrolls, v);
+            .virtual_window_offset(&rt.core().scroll.scrolls, &rt.core().motion, path, v);
         (v.range.clone(), v.viewport_uncovered(off, pin))
     };
     assert!(!uncovered, "viewport must be 100% covered on Frame 1");
@@ -572,4 +597,80 @@ fn fresh_virtual_rows_extreme_overestimate_converges_without_forcing_all_rows() 
         range.len() >= 30,
         "must mount at least the 30 visible 20 pt rows for a 600 pt viewport: {range:?}",
     );
+}
+
+#[test]
+fn unpinned_deferred_fill_hydrates_full_overscan_within_eight_frames() {
+    const COUNT: usize = 120;
+    const VIEW_H: f32 = 180.0;
+    const ROW_H: f32 = 32.0;
+
+    fn view(overscan: &Option<(f32, f32)>, _: &mut Cx<Option<(f32, f32)>>) -> El {
+        let mut list = col().key("rows").w_full().growth(GrowthSpec::default());
+        if let Some((ov, edge)) = *overscan {
+            list = list.virtual_overscan(ov, edge);
+        }
+        let list = list.virtual_rows(
+            COUNT,
+            ROW_H,
+            |_: &Option<(f32, f32)>, i| Cow::Owned(format!("r{i}")),
+            |_: &Option<(f32, f32)>, _| el().w_full().h(ROW_H).fill(Color::WHITE),
+        );
+        col()
+            .key("scroll")
+            .size(300.0, VIEW_H)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(list)
+    }
+
+    let drain_fill = |rt: &mut Runtime<Option<(f32, f32)>>, initial_frames: usize, label: &str| {
+        let path = "scroll/rows";
+        let rebuilds_before = rt.stats.rebuilds;
+        let remounts_before = rt.stats.remounts;
+        let mut frames = initial_frames;
+        loop {
+            let animating = rt.frame(1.0 / 120.0);
+            frames += 1;
+            assert!(
+                frames <= 8,
+                "{label} must settle within 8 frames (including terminal frame), stuck at {:?}",
+                rt.core().commit.virtuals[path].range,
+            );
+            if !animating {
+                break;
+            }
+        }
+        assert!(!rt.core().commit.virtuals[path].has_deferred_overscan_fill(), "{label}: cleared deferred fill");
+        assert!(rt.wake_deadline().is_none(), "{label}: settled without arming a resume timer");
+        assert_eq!(rt.stats.rebuilds, rebuilds_before, "{label}: overscan hydration stays on Remount");
+        assert!(rt.stats.remounts > remounts_before, "{label}: overscan hydration runs Remount commits");
+    };
+
+    let path = "scroll/rows";
+    let mut rt = Runtime::new(None, view, (300.0, VIEW_H), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.core().commit.virtuals[path].range, 0..7);
+    assert!(rt.core().commit.virtuals[path].has_deferred_overscan_fill());
+    drain_fill(&mut rt, 0, "fresh default unpinned fill");
+    assert_eq!(rt.core().commit.virtuals[path].range, 0..17);
+
+    // Mid-list jump: both sides cross buffer_floor with <= 6 rows remaining; continuing fill
+    // must still finish full ±2.0 vp overscan (48..77) within <= 8 total frames via Remount.
+    rt.update_if(|_, tx| {
+        tx.scroll_to_instant("scroll", 0.0, 1920.0);
+        false
+    });
+    let anim_jump = rt.frame(1.0 / 120.0);
+    assert!(anim_jump && rt.core().commit.virtuals[path].has_deferred_overscan_fill());
+    drain_fill(&mut rt, 1, "unpinned jump fill");
+    assert_eq!(rt.core().commit.virtuals[path].range, 48..77);
+
+    // Maximum configured overscan (8.0 vp) scales the fill budget so hydration still completes
+    // within <= 8 total frames without hitting FILL_FRAMES (12) / State::Waiting.
+    let mut rt_wide = Runtime::new(Some((8.0, 7.5)), view, (300.0, VIEW_H), Env::new(true, 1.0));
+    rt_wide.frame(0.0);
+    assert_eq!(rt_wide.core().commit.virtuals[path].range, 0..7);
+    assert!(rt_wide.core().commit.virtuals[path].has_deferred_overscan_fill());
+    drain_fill(&mut rt_wide, 0, "max 8.0 vp overscan fill");
+    assert_eq!(rt_wide.core().commit.virtuals[path].range, 0..51);
 }

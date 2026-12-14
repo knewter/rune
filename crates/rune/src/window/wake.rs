@@ -76,6 +76,9 @@ pub(crate) enum WakeEvent {
     /// Windows: `WM_EXITSIZEMOVE` arrived on a window using `RUNE_RESIZE_SYNC` (`resize_sync`).
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     ResizeSync(usize),
+    /// Windows: `WM_PASTE` (`0x0302`) arrived on a window (`platform::win32::wm_paste`).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    Paste(usize),
     /// Wayland: native `wl_data_device` drop events or pipe reads are ready for `Host::flush_files`.
     #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
     FileDrop,
@@ -143,7 +146,7 @@ pub(crate) enum WakeEvent {
     #[cfg_attr(not(unix), allow(dead_code))]
     SaveDevStateAndExit,
     /// `--inspect-socket`: one or more JSON-RPC 2.0 requests are queued for the UI thread.
-    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     #[cfg_attr(not(unix), allow(dead_code))]
     InspectSocket,
 }
@@ -209,13 +212,13 @@ pub(crate) trait AnyHost {
     /// Direct mutable access to a native window `Host` for `--inspect-socket` (overlays return `None`).
     fn as_inspect_host(&mut self) -> Option<&mut Host> { None }
     /// Direct shared access to a native window `Host` for `--inspect-socket` (overlays return `None`).
-    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     fn as_inspect_host_ref(&self) -> Option<&Host> { None }
     /// Direct mutable access to a live [`OverlayHost`] for `--inspect-socket` (windows return `None`).
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn as_inspect_overlay(&mut self) -> Option<&mut crate::overlay::OverlayHost> { None }
     /// Direct shared access to a live [`OverlayHost`] for `--inspect-socket` (windows return `None`).
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn as_inspect_overlay_ref(&self) -> Option<&crate::overlay::OverlayHost> { None }
     /// Whether overlays were queued through this host's `AppHandle::overlay`.
     fn has_pending_overlays(&self) -> bool { false }
@@ -268,6 +271,8 @@ pub(crate) trait AnyHost {
     fn release_wayland_surface(&mut self) {}
     /// The close about to come ends the app (`Host::close`).
     fn closing_ends_app(&mut self) {}
+    /// Finishes a last-main-window close after `App::on_quit_request` allowed it.
+    fn close_after_quit_consent(&mut self, _event_loop: &ActiveEventLoop) {}
     /// Ends a tracking pop-up menu and answers waiting ones `None`, before the host drops or
     /// the loop exits.
     fn cancel_menus(&mut self) {}
@@ -279,9 +284,10 @@ pub(crate) trait AnyHost {
     /// Reconciles opt-in overlay suspension against whether any host in the app currently has an
     /// active file dialog. Regular windows are no-ops.
     fn sync_file_dialog_suspension(&mut self, _event_loop: &ActiveEventLoop, _active: bool) {}
-    /// Hard-stops an active or coasting macOS display link immediately when a panic is caught so
-    /// no further display ticks fire while the loop unwinds.
-    #[cfg(target_os = "macos")]
+    /// Hard-stops an active or coasting display link / Win11 compositor clock immediately when a
+    /// panic is caught so no further display ticks fire while the loop unwinds.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     fn stop_pacing(&mut self) {}
     /// False for hosts that must not keep the loop running alone (overlays).
     fn keeps_loop(&self) -> bool { true }
@@ -305,6 +311,12 @@ pub(crate) trait AnyHost {
     fn wants_network_watch(&self) -> bool { false }
     /// Delivers a host network reachability update to `Cx::network_status` and `App::on_network_change`.
     fn network_status_changed(&mut self, _event_loop: &ActiveEventLoop, _status: crate::NetworkStatus) {}
+    /// Whether this live host watches wall-clock or time-zone changes (`App::on_clock_change`,
+    /// `Cx::clock_generation`, or an armed wall-clock wake).
+    fn wants_clock_watch(&self) -> bool { false }
+    /// Quietly invalidates dormant `Cx::clock_generation`-dependent memos when desktop clock
+    /// monitoring stops so cached views do not restore stale local times after an unmonitored gap.
+    fn invalidate_dormant_clock_memos(&mut self) {}
     /// Delivers a system wall-clock, time-zone, or sleep/wake notification to this host.
     fn clock_change(&mut self, _event_loop: &ActiveEventLoop, _kind: crate::ClockChangeKind) {}
     /// Applies what was asked of it through its handle since the last wake, now rather than

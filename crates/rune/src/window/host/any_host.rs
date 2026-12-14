@@ -75,9 +75,11 @@ impl AnyHost for Host {
     fn save_dev_state(&mut self) -> Option<Vec<u8>> { self.in_turn(|h| h.app.save_dev_state()) }
     fn as_inspect_host(&mut self) -> Option<&mut Host> { Some(self) }
     fn as_inspect_host_ref(&self) -> Option<&Host> { Some(self) }
-    fn has_pending_overlays(&self) -> bool { self.shared.has_overlays() }
+    fn has_pending_overlays(&self) -> bool {
+        crate::runtime::hooks::has_pending_overlays(&self.shared)
+    }
     fn take_pending_overlays(&mut self) -> Vec<Box<dyn crate::overlay::PendingOverlay>> {
-        self.shared.take_overlays().into_iter().filter_map(|build| build(&self.overlay_defaults)).collect()
+        crate::runtime::hooks::take_pending_overlays(&self.shared, &self.overlay_defaults)
     }
     fn has_pending_shared_windows(&self) -> bool { self.app.has_pending_shared_windows() }
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { self.app.take_pending_shared_windows() }
@@ -94,6 +96,9 @@ impl AnyHost for Host {
     fn take_startup_error(&mut self) -> Option<String> { self.startup_error.take() }
     fn keeps_loop(&self) -> bool { self.keeps_loop }
     fn closing_ends_app(&mut self) { self.ends_app = true; }
+    fn close_after_quit_consent(&mut self, event_loop: &ActiveEventLoop) {
+        self.in_turn(|h| h.close(event_loop));
+    }
     fn key(&self) -> Option<&str> { Some(self.native_handle.key()) }
     fn reopen_candidate(&self) -> crate::platform::reopen::Candidate {
         let shown = self.shown_win();
@@ -138,11 +143,21 @@ impl AnyHost for Host {
         let video_opaque = win.and_then(|w| w.native.video_layers.opaque_deadline());
         #[cfg(not(all(target_os = "windows", feature = "media")))]
         let video_opaque = None;
+        #[cfg(target_os = "windows")]
+        let under_opaque = win.and_then(|w| w.native.under_alpha.opaque_deadline());
+        #[cfg(not(target_os = "windows"))]
+        let under_opaque = None;
+        #[cfg(target_os = "macos")]
+        let gesturing = self.app.rt().wheel_gesture_active();
+        #[cfg(not(target_os = "macos"))]
+        let gesturing = false;
+        let settled_idle = self.idle && !gesturing && !self.has_trace_frames();
         runtime.into_iter()
             .chain(handover)
             .chain(covered_draw)
             .chain(resize_sync)
             .chain(video_opaque)
+            .chain(under_opaque)
             .chain(win.and_then(|w| w.first_frame.deadline().map(|(retry, _)| retry)))
             .chain(win.and_then(|w| w.first_frame.ready_deadline()))
             .chain(win.and_then(Win::cloak_deadline))
@@ -152,7 +167,7 @@ impl AnyHost for Host {
             .chain(look_deadline(win, self.life))
             .chain(self.files.pointer.as_ref().filter(|_| shown.is_some()).map(|_| now + DROP_SAMPLE))
             .chain(shown.and_then(|w| w.cursor.reassert_at(now)))
-            .chain(self.rest.wake_deadline(paced, now))
+            .chain(self.rest.wake_deadline(paced, settled_idle, now))
             .chain(self.retire.deadline())
             .chain(self.frame_hold.deadline())
             .chain(wayland_drop_deadline(win))
@@ -190,6 +205,11 @@ impl AnyHost for Host {
             self.flush_wayland_external_links(None);
             self.frame_reports.clear_input();
             self.notify_window_released();
+            #[cfg(all(target_os = "linux", feature = "dbus"))]
+            {
+                self.menus.detach_window();
+                self.app.rt_mut().set_has_native_menubar(false);
+            }
             self.win = None;
         }
     }
@@ -202,7 +222,7 @@ impl AnyHost for Host {
         });
     }
     fn has_active_file_dialog(&self) -> bool { self.file_dialog.is_active(self.app.rt()) }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn stop_pacing(&mut self) {
         if let Some(w) = &mut self.win { w.stop_pacing(); }
     }
@@ -216,6 +236,8 @@ impl AnyHost for Host {
     fn memory_warning(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.memory_warning_in_turn(event_loop)) }
     fn wants_network_watch(&self) -> bool { !self.life.finished() && self.app.rt().wants_network_watch() }
     fn network_status_changed(&mut self, event_loop: &ActiveEventLoop, status: crate::NetworkStatus) { self.in_turn(|h| h.network_status_changed_in_turn(event_loop, status)) }
+    fn wants_clock_watch(&self) -> bool { !self.life.finished() && self.app.rt().wants_clock_watch() }
+    fn invalidate_dormant_clock_memos(&mut self) { if !self.life.finished() { self.app.rt_mut().invalidate_dormant_clock_memos(); } }
     fn clock_change(&mut self, event_loop: &ActiveEventLoop, kind: crate::ClockChangeKind) { self.in_turn(|h| h.clock_change_in_turn(event_loop, kind)) }
     fn apply_pending(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.apply_pending_in_turn(event_loop)) }
     fn reopen(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.reopen_in_turn(event_loop)) }

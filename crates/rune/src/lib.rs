@@ -11,12 +11,16 @@ compile_error!(
 );
 
 mod app;
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
+#[path = "tooling/devtools.rs"]
+mod devtools;
 mod flight;
 mod frame;
 mod haptics;
 mod input;
 #[cfg(test)]
 mod labels_tests;
+mod look_up;
 mod native_menu;
 mod open_path;
 mod open_url;
@@ -43,6 +47,7 @@ pub mod desktop_pointer;
 pub mod drag_out;
 pub mod el;
 pub mod file_dialog;
+pub mod handoff;
 #[cfg(feature = "hot")]
 pub mod hot;
 pub mod jump_list;
@@ -51,15 +56,25 @@ pub mod lazy;
 pub mod login_item;
 pub mod memo;
 pub mod message_dialog;
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub mod motion_gate;
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
+#[doc(hidden)]
+pub use devtools::motion_gate;
 pub mod native_view;
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub mod playground;
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
+pub(crate) use devtools::playground;
 pub mod popup;
 pub mod power;
 pub mod present;
 pub mod print;
 pub mod render;
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub mod rewind;
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
+pub(crate) use devtools::rewind;
 pub mod runtime;
 pub mod share;
 pub mod spotlight;
@@ -92,16 +107,18 @@ pub use a11y::Activation as AccessibilityActivation;
 pub use accesskit;
 pub use app::{
     App, AppHandle, CloseResponse, FocusExit, GpuFallback, GpuFallbackStage, IslandHandle,
-    MAX_SAVED_STATE_BYTES, QuitResponse, RemoteNotificationCompletion,
-    RemoteNotificationFetchResult, SavedState, SavedStateRuntime, ServiceInput, WebIsland,
+    IslandMemory, IslandMemorySharing, MAX_SAVED_STATE_BYTES, QuitResponse,
+    RemoteNotificationCompletion, RemoteNotificationFetchResult, RuntimeMemory, SavedState,
+    SavedStateRuntime, ServiceInput, SharedIslandMemory, SurfaceConfigSummary, WebIsland,
 };
 pub use app_drag::{
     ActiveAppDragInfo, AppDragId, AppDragPreview, DEFAULT_DRAG_PREVIEW_OPACITY, DragPayload,
     PayloadDragOutcome, PayloadHover, PayloadHoverPhase,
 };
 pub use clipboard::{
-    ClipboardContent, ClipboardImage, ClipboardOffer, ClipboardSubscription, ClipboardWrite,
-    CopyError, CopyImageError, SecretCopy, SecretState, WebFile,
+    ClipboardContent, ClipboardImage, ClipboardOffer, ClipboardReadKind, ClipboardReadRequest,
+    ClipboardSubscription, ClipboardWrite, CopyError, CopyImageError, SecretCopy, SecretState,
+    WebFile,
 };
 pub use clock::ClockChangeKind;
 pub use color::{Color, hex, oklch, oklch_mapped, oklch_wide, oklcha, oklcha_mapped, oklcha_wide};
@@ -115,11 +132,13 @@ pub use desktop_pointer::{
 };
 pub use drag_out::{DragImage, DragItem, DragOperation, DragOperations, DragOutcome, PromisedFile};
 pub use edit::{
-    Block, BudgetScope, Caret, Clause, CodeBlockStyle, DisplayMap, DisplaySpan, Ime, InputBudget,
-    Key, KeyEvent, KeyModifierState, KeySide, LengthUnit, MAX_HEADING_LEVEL, MAX_LIST_LEVEL, Mark,
-    MarkRange, MediaKey, Modifier, Mods, ParagraphInfo, QuoteStyle, RichStyle, SecretInput,
-    SecretString, SecretVisibility, TextEdit, TextReplacement, TextSubstitutions,
+    Block, BudgetScope, Caret, Clause, CodeBlockStyle, DisplayMap, DisplaySpan, HtmlImage,
+    HtmlOptions, HtmlPill, IMAGE_FALLBACK_LABEL, Ime, InputBudget, Key, KeyEvent, KeyModifierState,
+    KeySide, LengthUnit, MAX_HEADING_LEVEL, MAX_LIST_LEVEL, Mark, MarkRange, MediaKey, Modifier,
+    Mods, ParagraphInfo, QuoteStyle, RichStyle, SecretInput, SecretString, SecretVisibility,
+    TextEdit, TextReplacement, TextSubstitutions,
 };
+pub use el::MultiCaretClick;
 #[doc(hidden)]
 pub use el::PathBind;
 pub use el::layout_watch::{IntersectionEntry, IntersectionSpec, ScrollPos, ScrollSource};
@@ -143,12 +162,14 @@ pub use el::{
     PayloadHoverHandler, Phase, PhysicalInputHandler, PillPressHandler, PillStyle, PointerEvent,
     PointerHandler, PointerKind, PointerMetrics, PointerPress, PressActivation, RadialRadius,
     RevealUnit, RotateHandler, ScaleMode, ScreenScale, ScrollAnchor, ScrollBoolHandler, ScrollFade,
-    ScrollGlide, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapHandler, ScrollSnapStop,
-    ScrollSnapType, ScrollSpec, SelectionChangeHandler, SelectionStyle, ShaderPending, ShaderSpec,
+    ScrollFling, ScrollGlide, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapHandler, ScrollSnapStop,
+    ScrollSnapType, ScrollSpec, SelectionChangeHandler, SelectionMenuBuildHandler,
+    SelectionMenuPickHandler, SelectionStyle, ShaderPending, ShaderSpec,
     ShaderStatus, ShaderUniforms, Shadow, SharedSpans, Shell, Side, SmartMagnifyHandler,
     SpellcheckLanguagesHandler, StepHandler, SwipeEdge, SystemContextMenuActionHandler,
     SystemContextMenuBuildHandler, TextAnchor, TextGeometryLine, TextHelp, TextPath, TextShadow,
-    TextStr, TextStroke, TouchHandler, Tx, TxHandler, ValueHandler, VirtualItems, VisibleRows,
+    TextStr, TextStroke, TouchHandler, Tx, TxHandler, ValueHandler, VirtualFill, VirtualItems,
+    VisibleRows,
     VisibleRowsDetailHandler, VisibleRowsHandler, WakeKey, WheelHandler, anchor_rect,
     anchor_rect_in, auto_grow, canvas, canvas_live, canvas_vector, canvas_vector_fit, canvas_with,
     canvas_with_live, col, edit_access, edit_access_opt, effect, el, grid, hairline, icon, lottie,
@@ -201,14 +222,53 @@ pub use gpu::metal::bench::dispatch_overhead as __metal_dispatch_overhead;
 pub use gradient::Gradient;
 pub use growth::{GROWTH, StreamEdge, edge};
 pub use haptics::{Haptic, HapticOutcome, ImpactStrength};
-pub use image::{
-    AnimationControl, BUDGET_HEAD_THRESHOLD, BlockFormat, Blocks, ColorGamut, ColorInfo, FrameRgba,
-    GpuBudget, GpuStats, HeifError, Image, ImageCache, ImageError, ImageFilter, ImageId,
-    ImageLimits, Lottie, LottieCache, LottieCacheConfig, LottieCacheStats, LottieId, LottieStatus,
-    LottieUrlPolicy, PageImage, PdfPreview, PdfPreviewError, PixelsWrap, RasterInfo, RgbaError,
-    SanitizedSvg, SurfaceFit, SurfacePlace, SvgDiagnostic, SvgDiagnosticKind, SvgLimits,
-    admit_icon_svg, probe_raster, raster_rgba_cover, sanitize_svg,
-};
+pub use image::AnimationControl;
+pub use image::BUDGET_HEAD_THRESHOLD;
+pub use image::BlockFormat;
+pub use image::Blocks;
+pub use image::ColorGamut;
+pub use image::ColorInfo;
+pub use image::FrameRgba;
+pub use image::GpuBudget;
+pub use image::GpuStats;
+pub use image::HeifError;
+pub use image::Image;
+pub use image::ImageCache;
+pub use image::ImageError;
+pub use image::ImageFilter;
+pub use image::ImageId;
+pub use image::ImageLimits;
+pub use image::Lottie;
+pub use image::LottieCache;
+pub use image::LottieCacheConfig;
+pub use image::LottieCacheStats;
+pub use image::LottieId;
+pub use image::LottieStatus;
+pub use image::LottieUrlPolicy;
+pub use image::PageImage;
+pub use image::PdfPreview;
+pub use image::PdfPreviewError;
+pub use image::PixelsWrap;
+pub use image::RasterFormat;
+pub use image::RasterInfo;
+pub use image::RgbaError;
+pub use image::SanitizedSvg;
+pub use image::SurfaceFit;
+pub use image::SurfacePlace;
+pub use image::SvgDiagnostic;
+pub use image::SvgDiagnosticKind;
+pub use image::SvgLimits;
+pub use image::SvgRasterOptions;
+pub use image::admit_icon_svg;
+pub use image::encode_webp_lossless;
+pub use image::heif_available;
+pub use image::heif_release;
+pub use image::probe_raster;
+pub use image::probe_raster_with_format;
+pub use image::raster_rgba_contain;
+pub use image::raster_rgba_cover;
+pub use image::sanitize_svg;
+pub use image::svg_rgba_with_options;
 pub use input::canvas_input::{
     GesturePhase, MagnifyEvent, PointerButton, RotateEvent, TouchEvent, WheelEvent,
 };
@@ -239,6 +299,7 @@ pub use live::{Live, LiveRev, LiveShape, LiveText, Tween};
 pub use login_item::{
     LoginItemError, LoginItemOptions, LoginItemStatus, login_item_status, set_login_item,
 };
+pub use look_up::{LookUpAnchor, LookUpRequest};
 pub use memo::{
     IntoMemoKey, RegionSubscription, RegionToken, RetainedFallbackReason, RetainedKey,
     RetainedRegion, RetainedStats, memo, region, region_with,
@@ -249,7 +310,12 @@ pub use message_dialog::{
 pub use native_menu::{
     AboutPanel, MenuError, MenuItem, MenuItemAction, MenuLocation, StandardEditAction,
 };
-pub use native_view::{NativeView, NativeViewDraw, NativeViewId};
+pub use native_view::{
+    NativeView,
+    NativeViewDraw,
+    NativeViewId,
+    NativeViewPlacement,
+};
 pub use open_path::{OpenPathError, PathAction, PathRequest, open_path, reveal_path};
 pub use open_url::instance::{LaunchArgs, release_instance, single_instance, url_schemes};
 pub use open_url::scheme::{RegisterUrlScheme, UrlSchemeError};
@@ -261,7 +327,7 @@ pub use overlay::options::{
 };
 pub use overlay::sizing::ContentSizing;
 pub use overlay::wayland_layer::{ExclusiveZone, WaylandLayer};
-pub use overlay::{Availability, OverlayHandle, OverlaySpec, ScreenEdge};
+pub use overlay::{Availability, CommittedOutcome, OverlayHandle, OverlaySpec, ScreenEdge};
 pub use pixels::Pixels;
 pub use platform::accent::{SystemAccent, system_accent};
 #[cfg(target_os = "android")]
@@ -303,7 +369,10 @@ pub use platform::web;
 /// only this process's threads.
 #[cfg(target_os = "windows")]
 pub use platform::win32::raise_threads;
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub use playground::{Play, Playground, Stage, Step, Story};
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
+pub(crate) use devtools::playground::Playground;
 pub use popup::{
     CommitOrigin, DismissPhase, FrameRetryState, PopupAction, PopupActionSender, PopupAnchorEdge,
     PopupAnchorRect, PopupConstraintAdjustment, PopupContext, PopupDismissReason, PopupEffect,
@@ -314,7 +383,7 @@ pub use popup::{
 };
 pub use popup_menu::{
     FieldMenuContext, FieldMenuRequest, PopupAnchor, PopupEntry, PopupItem, PopupMenu,
-    PopupMenuError, PopupMenuRequest, PopupMenuStyle, popup_menu_supported,
+    PopupMenuError, PopupMenuRequest, PopupMenuStyle, SelectionMenuContext, popup_menu_supported,
 };
 pub use power::{PowerEvent, system_idle_time};
 #[cfg(not(target_arch = "wasm32"))]
@@ -337,7 +406,7 @@ pub use print::{
 pub use quit::exit_deadline;
 pub use quit::{
     QuitCleanup, QuitCleanupStatus, QuitReason, fast_exit, fast_exit_hide_after_last, orderly_exit,
-    quit_reason, quitting, session_ending,
+    quit_reason, quitting, session_ending, spawn_relaunch,
 };
 /// The GPU pipeline cache an app keeps on disk between runs (`render::pipeline_cache`, over
 /// Rune's own Vulkan cache).
@@ -384,6 +453,15 @@ pub use rune_motion::{
     ShadowBeat, ShadowSequence, Spring, SpringPair, Stagger, StaggerFrom, StepPosition, TrackId,
     Transition, Travel, Vec2, Velocity,
 };
+#[cfg(feature = "speech")]
+pub mod speech {
+    pub use rune_speech::*;
+}
+#[cfg(feature = "speech")]
+pub use rune_speech::{
+    FakeSpeech, FakeUtterance, MAX_UTTERANCE_BYTES, Speech, SpeechError, SpeechEvent,
+    SpeechOptions, SpeechState, SpeechVoice, SpeechVoiceQuality, UtteranceId,
+};
 pub use rune_spell as spell;
 pub use runtime::elements::inspect::{
     FlexAlign, FlexDirection, FlexInfo, FlexJustify, FlexWrap, FrameDamage, PresentedDamage,
@@ -400,7 +478,8 @@ pub use runtime::{
     DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState,
     DuplicateKey, EdrHeadroom, ElementInfo, Env, FrameSnapshot, HelpLook, HighlightAnchor,
     HighlightLayout, HighlightLayoutBatch, HighlightLayoutQuery, ImageMenu, KeyboardCurve,
-    LargeContentItem, LayoutSeed, MatchedHandover, MotionElement, Occluder, PaintCluster,
+    LargeContentItem, LayoutSeed, MatchedHandover, MotionElement, Occluder, OverflowKind,
+    OverflowWarning, PaintCluster,
     PaintCommand, PaintTextRun, PanicPhase, PanicReport, PasteRequest, Pick, Picked, Pose,
     Provided, ResolvedTextStyle, RoundedBox, Runtime, SceneClock, SelectedText, SelectionChange,
     SelectionCopyBudget, SelectionCopyInvalidated, SelectionCopyJob, SelectionCopyProgress,
@@ -442,7 +521,8 @@ pub use spotlight::{
 };
 pub use states::{StateAccess, StateRef};
 pub use system_material::{
-    MAX_NATIVE_MATERIALS, MaterialDraw, MaterialFrame, MaterialParams, SystemMaterial,
+    MAX_NATIVE_MATERIALS, MacVisualEffectMaterial, MaterialDraw, MaterialFrame, MaterialParams,
+    SystemMaterial,
 };
 pub use taskbar::{Taskbar, TaskbarProgress};
 pub use text::{

@@ -4,8 +4,8 @@
 // the LICENSE-MIT file), at your option.
 
 use accesskit::{
-    ActionHandler, ActionRequest, ActivationHandler, Live, Node, NodeId, Role, TreeId, TreeInfo,
-    TreeUpdate,
+    Action, ActionHandler, ActionRequest, ActivationHandler, Live, Node, NodeId, Role, TreeId,
+    TreeInfo, TreeUpdate,
 };
 use accesskit_consumer::{FilterResult, FullNodeId, NodeRef, Tree, TreeChangeHandler, TreeState};
 use hashbrown::{HashMap, HashSet};
@@ -45,6 +45,11 @@ type UiaRaiseNotificationEventFn = unsafe extern "system" fn(
 ) -> HRESULT;
 
 const LIVE_NOTIFICATION_KIND: NotificationKind = NotificationKind_Other;
+
+/// Rune (vendor/accesskit_windows.patch): shortened idle-deactivation grace for bare root-only
+/// `WM_GETOBJECT` probes (Windows Shell, Taskbar, Snap Assist, PowerToys) that never traversed
+/// children, hit-tested, inspected non-root nodes, or invoked actions/patterns.
+const PROBE_DEACTIVATE_GRACE: Duration = Duration::from_secs(2);
 
 fn notification_processing_for_live(live: Live) -> Option<NotificationProcessing> {
     match live {
@@ -126,6 +131,234 @@ fn raise_notification_with(
         }
     }
     raise_fallback(element, UIA_LiveRegionChangedEventId)
+}
+
+// Rune (vendor/accesskit_windows.patch): returns true when every descendant text child keeps
+// identical role, value, label, selection, character metrics, and children so a moved
+// `supports_text_ranges()` node can take the bounds-only fast path safely.
+fn text_children_unchanged(old_node: &NodeRef, new_node: &NodeRef) -> bool {
+    if old_node.data().children() != new_node.data().children() {
+        return false;
+    }
+    let mut old_children = old_node.children();
+    let mut new_children = new_node.children();
+    loop {
+        match (old_children.next(), new_children.next()) {
+            (Some(oc), Some(nc)) => {
+                let od = oc.data();
+                let nd = nc.data();
+                if std::ptr::eq(od, nd) {
+                    if od.children().is_empty() || text_children_unchanged(&oc, &nc) {
+                        continue;
+                    }
+                    return false;
+                }
+                if od.role() != nd.role()
+                    || od.value() != nd.value()
+                    || od.label() != nd.label()
+                    || od.text_selection() != nd.text_selection()
+                    || od.character_lengths() != nd.character_lengths()
+                    || od.character_positions() != nd.character_positions()
+                    || od.character_widths() != nd.character_widths()
+                    || !text_children_unchanged(&oc, &nc)
+                {
+                    return false;
+                }
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+// Rune (vendor/accesskit_windows.patch): returns true only when `old_node` and `new_node` agree
+// on every non-bounds/non-transform field, share the same focus and parent, are outside any
+// active live region (direct or inherited), keep unchanged text/selection/character metrics on
+// any `supports_text_ranges()` subtree, do not derive names from relations, and (for ScrollPattern
+// nodes) keep identical viewport dimensions.
+fn is_bounds_or_transform_only_update(old_node: &NodeRef, new_node: &NodeRef) -> bool {
+    if old_node.is_focused() != new_node.is_focused()
+        || old_node.parent_id() != new_node.parent_id()
+    {
+        return false;
+    }
+    // Live-region nodes (direct or inherited from an ancestor) and live-ancestry transitions must
+    // always take the full path so UIA live notifications are never suppressed.
+    if old_node.live() != Live::Off || new_node.live() != Live::Off {
+        return false;
+    }
+    let old_text_ranges = old_node.supports_text_ranges();
+    let new_text_ranges = new_node.supports_text_ranges();
+    if old_text_ranges != new_text_ranges {
+        return false;
+    }
+    let old_data = old_node.data();
+    let new_data = new_node.data();
+    if new_text_ranges {
+        if old_node.raw_text_selection() != new_node.raw_text_selection()
+            || !text_children_unchanged(old_node, new_node)
+        {
+            return false;
+        }
+    }
+    if old_node.label_comes_from_value() != new_node.label_comes_from_value()
+        || (!new_text_ranges && new_node.label_comes_from_value() && !new_data.children().is_empty())
+    {
+        return false;
+    }
+    if !old_data.controls().is_empty()
+        || !new_data.controls().is_empty()
+        || !old_data.labelled_by().is_empty()
+        || !new_data.labelled_by().is_empty()
+        || !old_data.described_by().is_empty()
+        || !new_data.described_by().is_empty()
+    {
+        return false;
+    }
+    if (new_data.scroll_x_max().is_some() || new_data.scroll_y_max().is_some())
+        && old_data.bounds().map(|r| (r.width(), r.height()))
+            != new_data.bounds().map(|r| (r.width(), r.height()))
+    {
+        return false;
+    }
+    if (new_node.is_item_like() || new_node.role() == Role::Row)
+        && new_data.size_of_set().is_none()
+        && old_node.size_of_set_from_container(&filter)
+            != new_node.size_of_set_from_container(&filter)
+    {
+        return false;
+    }
+    if matches!(
+        new_node.role(),
+        Role::Cell | Role::GridCell | Role::ColumnHeader | Role::RowHeader
+    ) && old_node
+        .filtered_parent(&filter)
+        .and_then(|p| p.data().row_index())
+        != new_node
+            .filtered_parent(&filter)
+            .and_then(|p| p.data().row_index())
+    {
+        return false;
+    }
+    old_data.role() == new_data.role()
+        && old_data.children() == new_data.children()
+        && old_data.controls() == new_data.controls()
+        && old_data.details() == new_data.details()
+        && old_data.described_by() == new_data.described_by()
+        && old_data.flow_to() == new_data.flow_to()
+        && old_data.labelled_by() == new_data.labelled_by()
+        && old_data.owns() == new_data.owns()
+        && old_data.radio_group() == new_data.radio_group()
+        && old_data.active_descendant() == new_data.active_descendant()
+        && old_data.error_message() == new_data.error_message()
+        && old_data.in_page_link_target() == new_data.in_page_link_target()
+        && old_data.member_of() == new_data.member_of()
+        && old_data.next_on_line() == new_data.next_on_line()
+        && old_data.previous_on_line() == new_data.previous_on_line()
+        && old_data.popup_for() == new_data.popup_for()
+        && old_data.tree_id() == new_data.tree_id()
+        && old_data.is_hidden() == new_data.is_hidden()
+        && old_data.is_multiselectable() == new_data.is_multiselectable()
+        && old_data.is_required() == new_data.is_required()
+        && old_data.is_visited() == new_data.is_visited()
+        && old_data.is_busy() == new_data.is_busy()
+        && old_data.is_live_atomic() == new_data.is_live_atomic()
+        && old_data.is_modal() == new_data.is_modal()
+        && old_data.is_touch_transparent() == new_data.is_touch_transparent()
+        && old_data.is_read_only() == new_data.is_read_only()
+        && old_data.is_disabled() == new_data.is_disabled()
+        && old_data.is_italic() == new_data.is_italic()
+        && old_data.clips_children() == new_data.clips_children()
+        && old_data.is_line_breaking_object() == new_data.is_line_breaking_object()
+        && old_data.is_page_breaking_object() == new_data.is_page_breaking_object()
+        && old_data.is_spelling_error() == new_data.is_spelling_error()
+        && old_data.is_grammar_error() == new_data.is_grammar_error()
+        && old_data.is_search_match() == new_data.is_search_match()
+        && old_data.is_suggestion() == new_data.is_suggestion()
+        && old_data.is_expanded() == new_data.is_expanded()
+        && old_data.is_selected() == new_data.is_selected()
+        && old_node.is_focusable(&filter) == new_node.is_focusable(&filter)
+        && old_node.is_invocable(&filter) == new_node.is_invocable(&filter)
+        && old_node.supports_expand_collapse() == new_node.supports_expand_collapse()
+        && old_node.supports_action(Action::ScrollIntoView, &filter)
+            == new_node.supports_action(Action::ScrollIntoView, &filter)
+        && old_node.supports_action(Action::ScrollLeft, &filter)
+            == new_node.supports_action(Action::ScrollLeft, &filter)
+        && old_node.supports_action(Action::ScrollRight, &filter)
+            == new_node.supports_action(Action::ScrollRight, &filter)
+        && old_node.supports_action(Action::ScrollUp, &filter)
+            == new_node.supports_action(Action::ScrollUp, &filter)
+        && old_node.supports_action(Action::ScrollDown, &filter)
+            == new_node.supports_action(Action::ScrollDown, &filter)
+        && old_node.supports_action(Action::SetScrollOffset, &filter)
+            == new_node.supports_action(Action::SetScrollOffset, &filter)
+        && old_data.label() == new_data.label()
+        && old_data.description() == new_data.description()
+        && old_data.value() == new_data.value()
+        && old_data.access_key() == new_data.access_key()
+        && old_data.author_id() == new_data.author_id()
+        && old_data.class_name() == new_data.class_name()
+        && old_data.font_family() == new_data.font_family()
+        && old_data.html_id() == new_data.html_id()
+        && old_data.html_tag() == new_data.html_tag()
+        && old_data.inner_html() == new_data.inner_html()
+        && old_data.keyboard_shortcut() == new_data.keyboard_shortcut()
+        && old_data.language() == new_data.language()
+        && old_data.placeholder() == new_data.placeholder()
+        && old_data.role_description() == new_data.role_description()
+        && old_data.state_description() == new_data.state_description()
+        && old_data.tooltip() == new_data.tooltip()
+        && old_data.url() == new_data.url()
+        && old_data.row_index_text() == new_data.row_index_text()
+        && old_data.column_index_text() == new_data.column_index_text()
+        && old_data.braille_label() == new_data.braille_label()
+        && old_data.braille_role_description() == new_data.braille_role_description()
+        && old_data.scroll_x() == new_data.scroll_x()
+        && old_data.scroll_x_min() == new_data.scroll_x_min()
+        && old_data.scroll_x_max() == new_data.scroll_x_max()
+        && old_data.scroll_y() == new_data.scroll_y()
+        && old_data.scroll_y_min() == new_data.scroll_y_min()
+        && old_data.scroll_y_max() == new_data.scroll_y_max()
+        && old_data.numeric_value() == new_data.numeric_value()
+        && old_data.min_numeric_value() == new_data.min_numeric_value()
+        && old_data.max_numeric_value() == new_data.max_numeric_value()
+        && old_data.numeric_value_step() == new_data.numeric_value_step()
+        && old_data.numeric_value_jump() == new_data.numeric_value_jump()
+        && old_data.font_size() == new_data.font_size()
+        && old_data.font_weight() == new_data.font_weight()
+        && old_data.row_count() == new_data.row_count()
+        && old_data.column_count() == new_data.column_count()
+        && old_data.row_index() == new_data.row_index()
+        && old_data.column_index() == new_data.column_index()
+        && old_data.row_span() == new_data.row_span()
+        && old_data.column_span() == new_data.column_span()
+        && old_data.level() == new_data.level()
+        && old_data.size_of_set() == new_data.size_of_set()
+        && old_data.position_in_set() == new_data.position_in_set()
+        && old_data.color_value() == new_data.color_value()
+        && old_data.background_color() == new_data.background_color()
+        && old_data.foreground_color() == new_data.foreground_color()
+        && old_data.overline() == new_data.overline()
+        && old_data.strikethrough() == new_data.strikethrough()
+        && old_data.underline() == new_data.underline()
+        && old_data.character_lengths() == new_data.character_lengths()
+        && old_data.word_starts() == new_data.word_starts()
+        && old_data.character_positions() == new_data.character_positions()
+        && old_data.character_widths() == new_data.character_widths()
+        && old_data.invalid() == new_data.invalid()
+        && old_data.toggled() == new_data.toggled()
+        && old_data.live() == new_data.live()
+        && old_data.text_direction() == new_data.text_direction()
+        && old_data.orientation() == new_data.orientation()
+        && old_data.sort_direction() == new_data.sort_direction()
+        && old_data.aria_current() == new_data.aria_current()
+        && old_data.auto_complete() == new_data.auto_complete()
+        && old_data.has_popup() == new_data.has_popup()
+        && old_data.list_style() == new_data.list_style()
+        && old_data.text_align() == new_data.text_align()
+        && old_data.vertical_offset() == new_data.vertical_offset()
+        && old_data.text_selection() == new_data.text_selection()
+        && old_data.custom_actions() == new_data.custom_actions()
 }
 
 fn focus_event(context: &Arc<Context>, node_id: FullNodeId) -> QueuedEvent {
@@ -423,6 +656,13 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
                     self.handle_selection_state_change(old_node, false);
                 }
             }
+            return;
+        }
+        // Rune (vendor/accesskit_windows.patch): UIA has no property-changed event for
+        // BoundingRectangle, so skip creating a COM PlatformNode and diffing every UIA property
+        // when only bounds or transform moved (unless a ScrollPattern viewport changed size,
+        // which can affect HorizontalViewSize / VerticalViewSize).
+        if !old_node_was_filtered_out && is_bounds_or_transform_only_update(old_node, new_node) {
             return;
         }
         let platform_node = self.context.get_or_create_platform_node(new_node.id());
@@ -816,6 +1056,38 @@ impl Adapter {
         matches!(self.state, State::Placeholder { .. })
     }
 
+    /// Returns whether a UIA client has traversed children, hit-tested, inspected non-root nodes,
+    /// or invoked actions/patterns on the active UIA context (as opposed to a bare root-only
+    /// `WM_GETOBJECT` shell probe).
+    pub fn has_tree_traversed(&self) -> bool {
+        match &self.state {
+            State::Inactive { .. } => false,
+            State::Placeholder { context, .. } | State::Active { context, .. } => {
+                context.has_tree_traversed()
+            }
+        }
+    }
+
+    /// Deterministic test seam marking the active UIA context as traversed without requiring a
+    /// real Win32 HWND for `UiaReturnRawElementProvider`.
+    #[doc(hidden)]
+    pub fn mark_tree_traversed_for_test(&self) {
+        if let State::Placeholder { context, .. } | State::Active { context, .. } = &self.state {
+            context.mark_tree_traversed();
+        }
+    }
+
+    /// Returns the number of cached COM `PlatformNode`s currently held by this adapter.
+    #[doc(hidden)]
+    pub fn cached_platform_node_count(&self) -> usize {
+        match &self.state {
+            State::Inactive { .. } => 0,
+            State::Placeholder { context, .. } | State::Active { context, .. } => {
+                context.platform_node_count()
+            }
+        }
+    }
+
     /// If the adapter is `Placeholder` or `Active` with no live UI Automation clients listening,
     /// at least `min_idle` elapsed since the most recent `WM_GETOBJECT` activation or probe, and
     /// no external COM reference or uncached provider remains live, resets to `Inactive` and
@@ -869,13 +1141,29 @@ impl Adapter {
         else {
             return None;
         };
-        if now.saturating_duration_since(*activated_at) < min_idle {
-            return None;
-        }
-        if clients_listening() {
-            return None;
-        }
-        let nodes = context.try_take_if_unreferenced()?;
+        let elapsed = now.saturating_duration_since(*activated_at);
+        let nodes = if !context.has_tree_traversed() {
+            if elapsed < min_idle.min(PROBE_DEACTIVATE_GRACE) {
+                return None;
+            }
+            match context.try_take_if_unreferenced_when(false) {
+                Some(nodes) => nodes,
+                None => {
+                    // Abort unless a concurrent AT traversal flipped `tree_traversed` to `true`
+                    // before disconnect committed; if it did, fall through to the full `min_idle`
+                    // + `UiaClientsAreListening()` path.
+                    if !context.has_tree_traversed() || elapsed < min_idle || clients_listening() {
+                        return None;
+                    }
+                    context.try_take_if_unreferenced()?
+                }
+            }
+        } else {
+            if elapsed < min_idle || clients_listening() {
+                return None;
+            }
+            context.try_take_if_unreferenced()?
+        };
         let hwnd = context.hwnd;
         let is_window_focused = context.read_tree().state().is_host_focused();
         let action_handler = Arc::clone(&context.action_handler);
@@ -1520,12 +1808,16 @@ mod notification_tests {
         assert!(adapter.try_deactivate_idle_at(now + grace, grace, false).is_none());
 
         // 1. WM_GETOBJECT transitions Inactive -> Placeholder; drop WmGetObjectResult so no
-        //    external COM ref remains on placeholder_root.
+        //    external COM ref remains on placeholder_root. Mark tree traversed to exercise the
+        //    real-AT 10 s grace and UiaClientsAreListening() protection.
         let mut act = AsyncActivation;
         let res = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
         assert!(res.is_some());
         drop(res);
         assert!(adapter.is_active());
+        assert!(!adapter.has_tree_traversed());
+        adapter.mark_tree_traversed_for_test();
+        assert!(adapter.has_tree_traversed());
 
         // 2. Before grace period: must refuse deactivation even when no UIA clients listen.
         let before_grace = Instant::now() + Duration::from_secs(5);
@@ -1569,5 +1861,238 @@ mod notification_tests {
         assert!(adapter.is_active());
         let dbg = format!("{adapter:?}");
         assert!(dbg.contains("is_host_focused: true"), "focus preserved across reactivation: {dbg}");
+    }
+
+    #[test]
+    fn root_only_probe_deactivates_at_2s_while_traversed_client_stays_active() {
+        struct AsyncActivation;
+        impl ActivationHandler for AsyncActivation {
+            fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
+                None
+            }
+        }
+
+        // 1. Bare root probes (ProviderOptions, root GetPropertyValue, root GetPatternProvider,
+        //    GetFocus, Navigate(Parent)) must leave has_tree_traversed() == false, whereas
+        //    Navigate(FirstChild) / ElementProviderFromPoint / non-root queries mark it true.
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+        let mut btn = Node::new(Role::Button);
+        btn.set_label("Run");
+        btn.set_bounds(accesskit::Rect::new(0.0, 0.0, 80.0, 24.0));
+        let context = make_context(vec![(NodeId(0), root.clone()), (NodeId(1), btn.clone())]);
+        let root_id = context.read_tree().state().root_id();
+        let root_simple: IRawElementProviderSimple =
+            context.get_or_create_platform_node(root_id).into_interface();
+        let root_frag: IRawElementProviderFragment = root_simple.cast().unwrap();
+        let root_froot: IRawElementProviderFragmentRoot = root_simple.cast().unwrap();
+        // SAFETY: calling our in-process COM provider methods directly in a unit test.
+        unsafe {
+            let _ = root_simple.ProviderOptions().unwrap();
+            let _ = root_simple.GetPropertyValue(UIA_NamePropertyId).unwrap();
+            let _ = root_simple.GetPatternProvider(UIA_WindowPatternId);
+            let _ = root_froot.GetFocus();
+            let _ = root_frag.Navigate(NavigateDirection_Parent);
+            let _ = root_frag.BoundingRectangle().unwrap();
+        }
+        assert!(
+            !context.has_tree_traversed(),
+            "bare root probes (including root BoundingRectangle) must not mark tree_traversed",
+        );
+
+        // Navigating to FirstChild marks tree_traversed == true.
+        // SAFETY: calling our in-process COM provider method directly in a unit test.
+        let child = unsafe { root_frag.Navigate(NavigateDirection_FirstChild) }.unwrap();
+        assert!(context.has_tree_traversed());
+        drop(child);
+
+        // ElementProviderFromPoint on a fresh context also marks tree_traversed == true.
+        let ctx_hit = make_context(vec![(NodeId(0), root.clone()), (NodeId(1), btn.clone())]);
+        let hit_root_id = ctx_hit.read_tree().state().root_id();
+        let hit_froot: IRawElementProviderFragmentRoot = ctx_hit
+            .get_or_create_platform_node(hit_root_id)
+            .into_interface::<IRawElementProviderSimple>()
+            .cast()
+            .unwrap();
+        // SAFETY: calling our in-process COM provider method directly in a unit test.
+        let _ = unsafe { hit_froot.ElementProviderFromPoint(10.0, 10.0) };
+        assert!(ctx_hit.has_tree_traversed());
+
+        // Non-root BoundingRectangle and GetPropertyValue mark tree_traversed == true.
+        let ctx_bounds = make_context(vec![(NodeId(0), root.clone()), (NodeId(1), btn.clone())]);
+        let child_id = ctx_bounds.read_tree().state().root().children().next().unwrap().id();
+        let child_frag: IRawElementProviderFragment = ctx_bounds
+            .get_or_create_platform_node(child_id)
+            .into_interface::<IRawElementProviderSimple>()
+            .cast()
+            .unwrap();
+        // SAFETY: calling our in-process COM provider method directly in a unit test.
+        let _ = unsafe { child_frag.BoundingRectangle() }.unwrap();
+        assert!(ctx_bounds.has_tree_traversed());
+        drop(child_frag);
+        // Probe-only try_take_if_unreferenced_when(false) must refuse without disconnecting!
+        assert!(ctx_bounds.try_take_if_unreferenced_when(false).is_none());
+        assert!(ctx_bounds.try_take_if_unreferenced().is_some());
+
+        // Generated scroll-pattern getter marks tree_traversed == true (even on root).
+        let mut scroll_root = Node::new(Role::ScrollView);
+        scroll_root.set_bounds(accesskit::Rect::new(0.0, 0.0, 200.0, 100.0));
+        scroll_root.set_scroll_y(10.0);
+        scroll_root.set_scroll_y_min(0.0);
+        scroll_root.set_scroll_y_max(100.0);
+        let ctx_scroll = make_context(vec![(NodeId(0), scroll_root)]);
+        let sroot_id = ctx_scroll.read_tree().state().root_id();
+        let scroll_prov: IScrollProvider = ctx_scroll
+            .get_or_create_platform_node(sroot_id)
+            .into_interface::<IRawElementProviderSimple>()
+            .cast()
+            .unwrap();
+        // SAFETY: calling our in-process COM provider method directly in a unit test.
+        let _ = unsafe { scroll_prov.VerticalScrollPercent() }.unwrap();
+        assert!(ctx_scroll.has_tree_traversed());
+
+        // Non-root GetPropertyValue on a fresh context also marks tree_traversed == true.
+        let ctx_prop = make_context(vec![(NodeId(0), root), (NodeId(1), btn)]);
+        let prop_child_id = ctx_prop.read_tree().state().root().children().next().unwrap().id();
+        let child_simple: IRawElementProviderSimple =
+            ctx_prop.get_or_create_platform_node(prop_child_id).into_interface();
+        // SAFETY: calling our in-process COM provider method directly in a unit test.
+        let _ = unsafe { child_simple.GetPropertyValue(UIA_NamePropertyId) }.unwrap();
+        assert!(ctx_prop.has_tree_traversed());
+
+        // 2. Untraversed root-only probe on Adapter: stays active at +1 s, disconnects at +2 s
+        //    even when clients_listening == true (process-wide UIA flag ignored for root probes).
+        let mut adapter = Adapter::with_wrapped_action_handler(
+            HWND::default(),
+            true,
+            Arc::new(DummyActionHandler),
+        );
+        let mut act = AsyncActivation;
+        let grace = Duration::from_secs(10);
+        let res = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
+        assert!(res.is_some());
+        drop(res);
+        assert!(adapter.is_active());
+        assert!(!adapter.has_tree_traversed());
+
+        let t_1s = Instant::now() + Duration::from_secs(1);
+        assert!(
+            adapter.try_deactivate_idle_at(t_1s, grace, true).is_none(),
+            "root-only probe must wait PROBE_DEACTIVATE_GRACE (2 s)",
+        );
+        let t_2s = Instant::now() + PROBE_DEACTIVATE_GRACE + Duration::from_millis(50);
+        let disconnect = adapter
+            .try_deactivate_idle_at(t_2s, grace, true)
+            .expect("untraversed root-only probe must deactivate at +2 s even with clients_listening = true");
+        assert!(!adapter.is_active());
+        disconnect();
+
+        // 3. Traversed client: stays active across +15 s when clients_listening == true.
+        let res2 = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
+        assert!(res2.is_some());
+        drop(res2);
+        adapter.mark_tree_traversed_for_test();
+        let t_15s = Instant::now() + Duration::from_secs(15);
+        assert!(
+            adapter.try_deactivate_idle_at(t_15s, grace, true).is_none(),
+            "traversed AT client with clients_listening = true must stay active across +15 s",
+        );
+        assert!(adapter.is_active());
+    }
+
+    #[test]
+    fn text_children_unchanged_detects_grandchild_edit_under_unchanged_container() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+
+        let mut field = Node::new(Role::MultilineTextInput);
+        field.set_bounds(accesskit::Rect::new(0.0, 0.0, 200.0, 60.0));
+        field.set_children(vec![NodeId(2)]);
+
+        let mut heading = Node::new(Role::Heading);
+        heading.set_children(vec![NodeId(3)]);
+
+        let mut run = Node::new(Role::TextRun);
+        run.set_value("hello");
+        run.set_character_lengths(vec![1; 5]);
+        run.set_character_positions(vec![0.0, 8.0, 16.0, 24.0, 32.0]);
+        run.set_character_widths(vec![8.0; 5]);
+
+        let mut tree = Tree::new(
+            TreeUpdate {
+                nodes: vec![
+                    (NodeId(0), root),
+                    (NodeId(1), field.clone()),
+                    (NodeId(2), heading),
+                    (NodeId(3), run.clone()),
+                ],
+                tree: Some(TreeInfo::new(NodeId(0))),
+                tree_id: TreeId::ROOT,
+                focus: NodeId(0),
+            },
+            false,
+        );
+        let field_id = tree.state().root().children().next().unwrap().id();
+
+        struct Probe {
+            target: FullNodeId,
+            children_unchanged: Option<bool>,
+            bounds_only: Option<bool>,
+        }
+        impl TreeChangeHandler for Probe {
+            fn node_added(&mut self, _node: &NodeRef) {}
+            fn node_updated(&mut self, old_node: &NodeRef, new_node: &NodeRef) {
+                if new_node.id() == self.target {
+                    self.children_unchanged = Some(text_children_unchanged(old_node, new_node));
+                    self.bounds_only = Some(is_bounds_or_transform_only_update(old_node, new_node));
+                }
+            }
+            fn focus_moved(&mut self, _old_node: Option<&NodeRef>, _new_node: Option<&NodeRef>) {}
+            fn node_removed(&mut self, _node: &NodeRef) {}
+        }
+
+        // 1. Move outer text field while leaving intermediate Heading untouched and editing only
+        //    its grandchild TextRun: must not falsely skip descendant checks.
+        let mut moved_field = field.clone();
+        moved_field.set_bounds(accesskit::Rect::new(0.0, 10.0, 200.0, 70.0));
+        let mut edited_run = run;
+        edited_run.set_value("world");
+        let mut probe = Probe {
+            target: field_id,
+            children_unchanged: None,
+            bounds_only: None,
+        };
+        tree.update_and_process_changes(
+            TreeUpdate {
+                nodes: vec![(NodeId(1), moved_field.clone()), (NodeId(3), edited_run)],
+                tree: None,
+                tree_id: TreeId::ROOT,
+                focus: NodeId(0),
+            },
+            &mut probe,
+        );
+        assert_eq!(probe.children_unchanged, Some(false));
+        assert_eq!(probe.bounds_only, Some(false));
+
+        // 2. Move outer text field again with unchanged Heading and grandchild TextRun:
+        //    bounds-only fast path still accepts.
+        let mut moved_again = moved_field;
+        moved_again.set_bounds(accesskit::Rect::new(0.0, 20.0, 200.0, 80.0));
+        let mut probe2 = Probe {
+            target: field_id,
+            children_unchanged: None,
+            bounds_only: None,
+        };
+        tree.update_and_process_changes(
+            TreeUpdate {
+                nodes: vec![(NodeId(1), moved_again)],
+                tree: None,
+                tree_id: TreeId::ROOT,
+                focus: NodeId(0),
+            },
+            &mut probe2,
+        );
+        assert_eq!(probe2.children_unchanged, Some(true));
+        assert_eq!(probe2.bounds_only, Some(true));
     }
 }

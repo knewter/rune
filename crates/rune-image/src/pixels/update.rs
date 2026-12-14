@@ -3,7 +3,10 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::{ColorGamut, FrameData, FrameInner, Pixels, WeakPixels, clip_rects, copy_subrects, rgba_byte_len};
+use super::{
+    ColorGamut, FrameData, FrameInner, LeasedRgba, LeasedSharedRgba, Pixels, WeakPixels, clip_rects,
+    copy_subrects, rgba_byte_len,
+};
 
 impl WeakPixels {
     pub(crate) fn is_current(&self, ticket: u64) -> bool {
@@ -20,8 +23,12 @@ impl WeakPixels {
 
 fn reclaim_rgba(replaced: FrameData) -> Vec<u8> {
     match replaced {
-        FrameData::Rgba(arc, _) => Arc::into_inner(arc).unwrap_or_default(),
-        FrameData::Empty | FrameData::SharedRgba(..) | FrameData::Mips(_) | FrameData::GpuOnly { .. } => Vec::new(),
+        FrameData::Rgba(arc, _) => Arc::into_inner(arc).map_or_else(Vec::new, LeasedRgba::into_vec),
+        FrameData::Empty
+        | FrameData::SharedRgba(..)
+        | FrameData::RgbaGpuOnly { .. }
+        | FrameData::Mips(_)
+        | FrameData::GpuOnly { .. } => Vec::new(),
     }
 }
 
@@ -38,6 +45,8 @@ fn store_mips_if_current_inner(
             drop(frame);
             return false;
         }
+        frame.clear_reload();
+        inner.gpu_only_released.store(false, Ordering::Release);
         frame.width = width;
         frame.height = height;
         frame.bump_full(&inner.generation);
@@ -89,10 +98,96 @@ impl Pixels {
         if Some(rgba.len()) != rgba_byte_len(width, height) {
             return;
         }
-        let data = if rgba.is_empty() { FrameData::Empty } else { FrameData::SharedRgba(rgba, gamut) };
+        let data = if rgba.is_empty() {
+            FrameData::Empty
+        } else {
+            FrameData::SharedRgba(Arc::new(LeasedSharedRgba::new(rgba)), gamut)
+        };
         let replaced = {
             let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             self.advance_ticket();
+            frame.clear_reload();
+            self.inner.gpu_only_released.store(false, Ordering::Release);
+            frame.width = width;
+            frame.height = height;
+            frame.bump_full(&self.inner.generation);
+            std::mem::replace(&mut frame.data, data)
+        };
+        drop(replaced);
+        self.source.notify();
+    }
+
+    /// Replaces the image with straight-alpha sRGB RGBA8 bytes (`width * height * 4` bytes, rows
+    /// top first) that Rune drops from CPU memory once uploaded to a GPU-backed atlas while
+    /// retaining `(width, height, gamut, opaque)` metadata.
+    ///
+    /// Register [`Pixels::on_reload`] or poll [`Pixels::needs_reload`] /
+    /// [`Pixels::take_reload_requested`] to re-supply pixels if Rune later evicts or loses the GPU
+    /// copy (device loss, hide/wake, unshown eviction, shelf compaction, or another window's
+    /// atlas). Passing an empty buffer clears the handle; a mismatched buffer length is ignored.
+    pub fn set_gpu_only(&self, width: u32, height: u32, rgba: Vec<u8>) {
+        self.set_gpu_only_gamut(width, height, rgba, ColorGamut::Srgb);
+    }
+
+    /// Like [`Pixels::set_gpu_only`], tagging the straight-alpha RGBA8 frame with `gamut` (all
+    /// variants share the sRGB transfer curve). Passing an empty buffer clears the handle and
+    /// resets [`Pixels::gamut`] to [`ColorGamut::Srgb`].
+    pub fn set_gpu_only_gamut(&self, width: u32, height: u32, rgba: Vec<u8>, gamut: ColorGamut) {
+        if Some(rgba.len()) != rgba_byte_len(width, height) {
+            return;
+        }
+        let data = if rgba.is_empty() {
+            FrameData::Empty
+        } else {
+            FrameData::RgbaGpuOnly {
+                bytes: Some(super::GpuOnlyRgbaBytes::from_vec(rgba, Arc::downgrade(&self.inner))),
+                gamut,
+                opaque: false,
+            }
+        };
+        self.publish_gpu_only_rgba(width, height, data);
+    }
+
+    /// Replaces the image with a shared straight-alpha sRGB RGBA8 buffer (`width * height * 4`
+    /// bytes, rows top first) with zero CPU copy, releasing Rune's reference to `rgba` once
+    /// uploaded to a GPU-backed atlas while retaining `(width, height, gamut, opaque)` metadata.
+    ///
+    /// Passing an empty buffer clears the handle; a mismatched buffer length is ignored.
+    pub fn set_shared_gpu_only(&self, width: u32, height: u32, rgba: Arc<[u8]>) {
+        self.set_shared_gpu_only_gamut(width, height, rgba, ColorGamut::Srgb);
+    }
+
+    /// Like [`Pixels::set_shared_gpu_only`], tagging the shared straight-alpha RGBA8 frame with
+    /// `gamut` (all variants share the sRGB transfer curve). Passing an empty buffer clears the
+    /// handle and resets [`Pixels::gamut`] to [`ColorGamut::Srgb`].
+    pub fn set_shared_gpu_only_gamut(
+        &self,
+        width: u32,
+        height: u32,
+        rgba: Arc<[u8]>,
+        gamut: ColorGamut,
+    ) {
+        if Some(rgba.len()) != rgba_byte_len(width, height) {
+            return;
+        }
+        let data = if rgba.is_empty() {
+            FrameData::Empty
+        } else {
+            FrameData::RgbaGpuOnly {
+                bytes: Some(super::GpuOnlyRgbaBytes::from_shared(rgba, Arc::downgrade(&self.inner))),
+                gamut,
+                opaque: false,
+            }
+        };
+        self.publish_gpu_only_rgba(width, height, data);
+    }
+
+    fn publish_gpu_only_rgba(&self, width: u32, height: u32, data: FrameData) {
+        let replaced = {
+            let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
+            self.advance_ticket();
+            frame.clear_reload();
+            self.inner.gpu_only_released.store(false, Ordering::Release);
             frame.width = width;
             frame.height = height;
             frame.bump_full(&self.inner.generation);
@@ -141,6 +236,8 @@ impl Pixels {
             let replaced = {
                 let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
                 self.advance_ticket();
+                frame.clear_reload();
+                self.inner.gpu_only_released.store(false, Ordering::Release);
                 frame.width = width;
                 frame.height = height;
                 frame.bump_full(&self.inner.generation);
@@ -158,8 +255,10 @@ impl Pixels {
                 && let Some(slot) = Arc::get_mut(arc)
             {
                 self.advance_ticket();
-                let old = std::mem::replace(slot, rgba);
+                let old = slot.replace_vec(rgba);
                 *stored_gamut = gamut;
+                frame.clear_reload();
+                self.inner.gpu_only_released.store(false, Ordering::Release);
                 frame.width = width;
                 frame.height = height;
                 frame.bump_full(&self.inner.generation);
@@ -175,10 +274,12 @@ impl Pixels {
         // Slow path: first frame, replacing mips, or an in-flight copy/borrow holds the old Arc.
         // Allocate the new Arc outside the lock, then swap it in and reclaim or drop the replaced
         // holder outside the lock.
-        let data = FrameData::Rgba(Arc::new(rgba.unwrap()), gamut);
+        let data = FrameData::Rgba(Arc::new(LeasedRgba::new(rgba.unwrap())), gamut);
         let replaced = {
             let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             self.advance_ticket();
+            frame.clear_reload();
+            self.inner.gpu_only_released.store(false, Ordering::Release);
             frame.width = width;
             frame.height = height;
             frame.bump_full(&self.inner.generation);
@@ -217,7 +318,12 @@ impl Pixels {
             let cow_snapshot = {
                 let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
                 let same_size = frame.width == width && frame.height == height;
-                if !same_size || matches!(frame.data, FrameData::Empty | FrameData::Mips(_) | FrameData::GpuOnly { .. }) {
+                if !same_size
+                    || matches!(
+                        frame.data,
+                        FrameData::Empty | FrameData::Mips(_) | FrameData::GpuOnly { .. } | FrameData::RgbaGpuOnly { .. }
+                    )
+                {
                     drop(frame);
                     self.set(width, height, src.to_vec());
                     return;
@@ -228,7 +334,7 @@ impl Pixels {
                 if let FrameData::Rgba(arc, _) = &mut frame.data
                     && let Some(dst) = Arc::get_mut(arc)
                 {
-                    copy_subrects(dst, src, width, &clipped);
+                    copy_subrects(&mut dst.data, src, width, &clipped);
                     self.advance_ticket();
                     frame.generation += 1;
                     let generation = frame.generation;
@@ -243,12 +349,12 @@ impl Pixels {
             // Copy-on-write path when a reader holds the current Arc or previous data was SharedRgba:
             // clone and patch outside the lock, then swap in if the generation has not moved.
             let (mut next_buf, gamut) = match &cow_snapshot.1 {
-                FrameData::Rgba(rgba, gamut) => ((**rgba).clone(), *gamut),
+                FrameData::Rgba(rgba, gamut) => (rgba.data.clone(), *gamut),
                 FrameData::SharedRgba(rgba, gamut) => (rgba.to_vec(), *gamut),
-                FrameData::Empty | FrameData::Mips(_) | FrameData::GpuOnly { .. } => continue,
+                FrameData::Empty | FrameData::Mips(_) | FrameData::GpuOnly { .. } | FrameData::RgbaGpuOnly { .. } => continue,
             };
             copy_subrects(&mut next_buf, src, width, &clipped);
-            let next_data = FrameData::Rgba(Arc::new(next_buf), gamut);
+            let next_data = FrameData::Rgba(Arc::new(LeasedRgba::new(next_buf)), gamut);
             let replaced = {
                 let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
                 if frame.generation != cow_snapshot.0 {
@@ -294,6 +400,8 @@ impl Pixels {
         let replaced = {
             let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             self.advance_ticket();
+            frame.clear_reload();
+            self.inner.gpu_only_released.store(false, Ordering::Release);
             frame.width = width;
             frame.height = height;
             frame.bump_full(&self.inner.generation);
@@ -322,6 +430,8 @@ impl Pixels {
         let replaced = {
             let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             self.advance_ticket();
+            frame.clear_reload();
+            self.inner.gpu_only_released.store(false, Ordering::Release);
             frame.width = width;
             frame.height = height;
             frame.bump_full(&self.inner.generation);

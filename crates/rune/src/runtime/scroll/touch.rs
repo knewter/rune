@@ -278,7 +278,7 @@ pub(in crate::runtime) fn goes_across(dx: f32, dy: f32, held: bool) -> bool {
 }
 
 /// A critically damped edge return, integrated exactly for variable frame times.
-fn rebound(offset: f64, velocity: f32, target: f64, dt: f32) -> (f64, f32) {
+pub(in crate::runtime) fn rebound(offset: f64, velocity: f32, target: f64, dt: f32) -> (f64, f32) {
     let dt = f64::from(dt);
     let displacement = offset - target;
     let b = f64::from(velocity) + 14.0 * displacement;
@@ -445,11 +445,21 @@ impl RuntimeCore {
         for effect in effects {
             match effect {
                 TouchEffect::Halt(id) => {
-                    if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.halt(); }
+                    if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                        st.halt();
+                        st.clear_fling_axis(1);
+                    }
                     self.cancel_glide_reveal_for(id);
                 }
                 TouchEffect::StopAcross(id) => {
-                    if let Some(st) = self.scroll.scrolls.get_mut(&id) && matches!(st.x.motion, XMotion::Momentum(_) | XMotion::Wheel(_) | XMotion::Glide { snap: true, .. }) { st.x.motion = XMotion::Rest; }
+                    if let Some(st) = self.scroll.scrolls.get_mut(&id)
+                        && (matches!(st.x.motion, XMotion::Momentum(_) | XMotion::Wheel(_) | XMotion::Glide { snap: true, .. })
+                            || st.coast_elastic[0]
+                            || st.fling_snap[0])
+                    {
+                        st.x.motion = XMotion::Rest;
+                        st.clear_fling_axis(0);
+                    }
                 }
                 TouchEffect::Fling { id, horizontal, velocity, touch_origin } => {
                     if self.is_touch_viewport_hidden(id) { continue; }
@@ -477,7 +487,7 @@ impl RuntimeCore {
                         self.snap_at_rest(id, horizontal);
                         continue;
                     }
-                    if self.start_snap_fling_with_stop(id, horizontal, offset_vel, coast_stop_vel(touch_origin)) {
+                    if self.start_snap_fling_with_stop(id, horizontal, offset_vel, coast_stop_vel(touch_origin), false) {
                         *self.pointer.touch_scroll_mut() = None;
                         continue;
                     }
@@ -497,6 +507,8 @@ impl RuntimeCore {
                     let clamped = raw.clamp(0.0, max);
                     *offset = if allow_rubber { rubber_band(raw, max) } else { clamped };
                     let moved = (*offset - before).abs() > 1e-6;
+                    let axis = if horizontal { 0 } else { 1 };
+                    st.clear_fling_axis(axis);
                     if !horizontal { st.mode = st.mode.to_rest(); }
                     st.moved();
                     if moved {

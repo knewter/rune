@@ -238,7 +238,7 @@ impl RuntimeCore {
                         let exact = *size * s;
                         if exact > 1e-4 {
                             let origin = [cap[0] + ((cap[2] - exact) * 0.5).round(), cap[1] + ((cap[3] - exact) * 0.5).round()];
-                            self.draw_tip_icon(icon, exact, at_k(origin), k, key.ink, alpha);
+                            crate::runtime::hooks::draw_tip_icon(self, icon, exact, at_k(origin), k, key.ink, alpha);
                         }
                     }
                 }
@@ -255,7 +255,15 @@ impl RuntimeCore {
         let srgb = self.paint.srgb_blend;
         self.paint.glyph_scratch.clear();
         self.text.set_glyph_inks(ink, &[]);
+        let prev_emit = self.text.emit();
+        let outline_scaled = (k - 1.0).abs() > 1e-4 && self.text.draws_outlines();
+        if outline_scaled {
+            self.text.set_emit(self.text.moving_emit());
+        }
         self.text.glyphs_for_layout_scaled(layout, origin, k, false, &mut self.paint.glyph_scratch);
+        if outline_scaled {
+            self.text.set_emit(prev_emit);
+        }
         for q in &self.paint.glyph_scratch {
             self.instances.extend(glyph_or_image(q, &self.text, &mut self.images, premul(ink, alpha, srgb), NO_CLIP, [0.0; 4]));
         }
@@ -263,7 +271,7 @@ impl RuntimeCore {
 
     /// Draws an icon keycap's vector icon `exact` device pixels across with its top left at
     /// `pos`, scaled by `k` and at `alpha`.
-    fn draw_tip_icon(&mut self, icon: &'static crate::Icon, exact: f32, pos: [f32; 2], k: f32, ink: Color, alpha: f32) {
+    pub(in crate::runtime) fn draw_tip_icon_impl(&mut self, icon: &'static crate::Icon, exact: f32, pos: [f32; 2], k: f32, ink: Color, alpha: f32) {
         let srgb = self.paint.srgb_blend;
         if self.text.icon_kind(icon) == crate::text::IconKind::Color {
             let px = exact.round().max(1.0) as u32;

@@ -18,6 +18,7 @@ mod wakes;
 pub(in crate::runtime) struct EndOfFrameRequests {
     pub open_urls: Vec<crate::open_url::Link>,
     pub open_paths: Vec<crate::open_path::PathRequest>,
+    pub look_ups: Vec<crate::look_up::PendingLookUp>,
     pub haptics: Vec<crate::Haptic>,
 }
 
@@ -30,6 +31,7 @@ impl EndOfFrameRequests {
         Self {
             open_urls: std::mem::take(&mut cold.open_urls),
             open_paths: std::mem::take(&mut cold.open_paths),
+            look_ups: std::mem::take(&mut cold.look_ups),
             haptics: std::mem::take(&mut cold.haptics),
         }
     }
@@ -41,22 +43,29 @@ impl EndOfFrameRequests {
         };
         self.open_urls.extend(std::mem::take(&mut cold.open_urls));
         self.open_paths.extend(std::mem::take(&mut cold.open_paths));
+        self.look_ups.extend(std::mem::take(&mut cold.look_ups));
         self.haptics.extend(std::mem::take(&mut cold.haptics));
     }
 
     pub(in crate::runtime) fn extend(&mut self, other: Self) {
         self.open_urls.extend(other.open_urls);
         self.open_paths.extend(other.open_paths);
+        self.look_ups.extend(other.look_ups);
         self.haptics.extend(other.haptics);
     }
 
     pub(in crate::runtime) fn restore_into(self, tx: &mut Tx) {
-        if self.open_urls.is_empty() && self.open_paths.is_empty() && self.haptics.is_empty() {
+        if self.open_urls.is_empty()
+            && self.open_paths.is_empty()
+            && self.look_ups.is_empty()
+            && self.haptics.is_empty()
+        {
             return;
         }
         let cold = tx.cold_mut();
         cold.open_urls.extend(self.open_urls);
         cold.open_paths.extend(self.open_paths);
+        cold.look_ups.extend(self.look_ups);
         cold.haptics.extend(self.haptics);
     }
 }
@@ -71,6 +80,95 @@ impl RuntimeCore {
             || self.commit.retained.has_pending_live()
     }
 
+    /// Like [`Self::needs_commit`], excluding pending pure instant vertical `scroll_offsets` so
+    /// an armed `PoseOnly` scrollport can pre-verify and route in-certificate `Tx::scroll_to_y`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn needs_commit_excluding_pose_scroll(&self) -> bool {
+        self.commit.dirty
+            || (self.frame.pending.frame_work()
+                && !self.frame.pending.is_only_instant_vertical_scroll_offsets())
+            || self.patch_pending()
+            || self.commit.retained.has_pending_live()
+    }
+
+    /// Attempts to route pending pure instant vertical `Tx::scroll_to_y` requests in
+    /// `self.frame.pending` directly into the armed `PoseOnly` `VirtualWindowCertificate` without
+    /// forcing a full rebuild. Leaves `self.frame.pending` untouched and returns `false`
+    /// (fail-closed) whenever any mutation, stale extent, or out-of-certificate offset is present.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn try_route_pending_pose_scroll(&mut self, app: &mut dyn AppDriver) -> bool {
+        if self.needs_commit_excluding_pose_scroll()
+            || self.commit.relayout
+            || self.has_pending_input()
+            || self.live_pending()
+            || !self.frame.pending.is_only_instant_vertical_scroll_offsets()
+        {
+            return false;
+        }
+        let Some(armed) = self
+            .paint
+            .present
+            .as_deref()
+            .and_then(crate::present::PresentBridge::armed_pose_layer)
+            .copied()
+        else {
+            return false;
+        };
+        let Some(cert) = armed.virtual_window else {
+            return false;
+        };
+        if cert.commit_gen != self.commit.commit_gen()
+            || self.commit.virtuals.values().any(|v| v.has_stale_extents())
+        {
+            return false;
+        }
+        let Some(st) = self.scroll.scrolls.get(&armed.root_node) else {
+            return false;
+        };
+        let (sx, mut sim_y, max_y) = (st.x.offset, st.offset, st.max.max(0.0));
+        let Some(cold) = self.frame.pending.cold() else {
+            return false;
+        };
+        for r in &cold.scroll_offsets {
+            let Some(vi) = self.scroll_viewport_on(&r.key, false, true) else {
+                return false;
+            };
+            if self.tree.nodes[vi].id != armed.root_node {
+                return false;
+            }
+            let Some(raw_y) = r.y else { return false };
+            if !raw_y.is_finite() {
+                return false;
+            }
+            sim_y = if r.relative {
+                let n = sim_y + raw_y;
+                if !n.is_finite() {
+                    return false;
+                }
+                n.clamp(0.0, max_y)
+            } else {
+                raw_y.clamp(0.0, max_y)
+            };
+        }
+        if self.verify_armed_virtual_window_live(&armed, Some((sx, sim_y))).is_err()
+            || self.commit.eager_scroll_cull.needs_materialize_at(armed.root_node, sim_y as f32)
+            || !self.viewport_allows_pose_only_scroll(armed.root_node)
+            || !armed.painted_coverage.covers_scroll_offset(
+                rune_motion::Vec2::new(sx as f32, sim_y as f32),
+                armed.base_bounds.size(),
+            )
+        {
+            return false;
+        }
+        let reqs = self.frame.pending.take_cold(|cold| &mut cold.scroll_offsets);
+        self.scroll_to_offsets(app, reqs);
+        self.paint
+            .present
+            .as_deref()
+            .is_some_and(|b| b.armed_pose_layer().is_some() && b.has_pending_pose_wheel())
+    }
+
     /// The last frame no longer shows the window: state, its size or queued input changed since.
     pub(crate) fn stale(&self) -> bool {
         self.needs_commit()
@@ -81,6 +179,7 @@ impl RuntimeCore {
 
     /// Whether layout callbacks, a drawn-rect live write, or a pending commit/relayout are
     /// waiting for another pass. Used by headless `--settle` to stop early once layout settles.
+    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(crate) fn layout_settle_pending(&self) -> bool {
         self.needs_commit()
             || self.commit.relayout
@@ -109,6 +208,7 @@ impl RuntimeCore {
 
     /// Runs up to `max_passes` zero-dt passes while [`Self::layout_settle_pending`] holds,
     /// returning the passes run and the latest animating flag.
+    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(crate) fn settle_layout_passes(
         &mut self,
         app: &mut dyn AppDriver,
@@ -162,19 +262,58 @@ impl RuntimeCore {
     pub(crate) fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] {
         self.paint.backdrop_filters()
     }
+    #[inline]
+    pub(crate) fn presence_blur_cohort(&self) -> &[crate::render::BlurCohortSlot] {
+        self.paint.presence_blur_cohort()
+    }
 
     /// Marks app state changed outside a handler (the next frame re-runs the view).
     pub fn invalidate(&mut self) {
         self.commit.dirty = true;
     }
 
+    /// Enables recording `Tracked` and `Selector` reads during each committing root `view()`
+    /// rebuild so shared-state web islands skip unrelated mutations without a manual selector.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn enable_view_reads(&mut self) {
+        self.commit.record_view_reads = true;
+    }
+
+    /// Whether the last committing root `view()` recorded at least one `Tracked` cell or
+    /// `Selector` dependency and every recorded dependency still holds.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn view_reads_unchanged(&self) -> bool {
+        self.commit
+            .view_reads
+            .as_ref()
+            .is_some_and(|reads| reads.has_tracked() && reads.hold())
+    }
+
+    /// Invalidates retained text/paint caches alongside commit dirty state so a mid-frame or
+    /// post-paint glyph atlas eviction rebuilds fresh glyph quads on the next frame.
+    pub(crate) fn invalidate_rendered_text(&mut self) {
+        self.paint.keep.cycles.bump_paint();
+        self.paint.keep.invalidate();
+        self.paint.fast.invalidate_idle();
+        self.invalidate();
+    }
+
     /// Invalidates the text atlas for a recreated renderer/surface, also invalidating cached
-    /// runtime instances when GPU-backed outlines had to reset.
+    /// runtime instances and retained paint caches when the atlas or GPU-backed outlines reset.
     pub(crate) fn invalidate_text_atlas(&mut self) {
-        let outlines_before = self.text.atlas.outlines.generation();
+        let before = (
+            self.text.atlas.clock(),
+            self.text.atlas.outlines.generation(),
+            self.text.atlas.resets(),
+        );
         self.text.atlas.invalidate();
-        if self.text.atlas.outlines.generation() != outlines_before {
-            self.invalidate();
+        if (
+            self.text.atlas.clock(),
+            self.text.atlas.outlines.generation(),
+            self.text.atlas.resets(),
+        ) != before
+        {
+            self.invalidate_rendered_text();
         }
     }
 
@@ -291,6 +430,157 @@ impl RuntimeCore {
         self.frame.cache_counts
     }
 
+    /// Cumulative paint-keep reuse, build-path, and gated miss-reason totals tagged with this
+    /// runtime's internal producer identity.
+    #[cfg_attr(not(any(test, not(target_arch = "wasm32"))), allow(dead_code))]
+    #[inline]
+    pub(crate) fn fast_path_paint_keep_snapshot(&self) -> crate::frame::stage::PaintKeepFastPathSnapshot {
+        self.paint
+            .keep
+            .stats
+            .with_producer(self.host.companion.runtime_id())
+    }
+
+    /// Cumulative GPU pose-only scroll telemetry tagged with this runtime's internal producer identity.
+    #[cfg_attr(not(any(test, not(target_arch = "wasm32"))), allow(dead_code))]
+    #[inline]
+    pub(crate) fn fast_path_pose_snapshot(&self) -> crate::frame::stage::PoseFastPathSnapshot {
+        crate::frame::stage::PoseFastPathSnapshot::new(
+            self.host.companion.runtime_id(),
+            self.present_pose_telemetry(),
+        )
+    }
+
+    /// Canonical execution path recorded by the latest runtime frame step.
+    #[cfg_attr(not(any(test, not(target_arch = "wasm32"))), allow(dead_code))]
+    #[inline]
+    pub(crate) fn last_frame_exec_path(&self) -> crate::frame::stage::FrameExecPath {
+        self.paint.keep.frame_exec_path
+    }
+
+    /// Number of paint passes (`build()`) executed by the latest runtime frame step (`0` on idle
+    /// paint skips and shape splices, `1` on normal builds, `2+` on double builds or retries).
+    #[cfg_attr(not(any(test, not(target_arch = "wasm32"))), allow(dead_code))]
+    #[inline]
+    pub(crate) fn last_frame_paint_passes(&self) -> u8 {
+        self.paint.keep.frame_paint_passes
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn keep_track_reasons(&self) -> bool {
+        self.paint.keep.track_reasons
+    }
+
+    /// Brackets `FrameStage::Poll` around the initial app `poll()` pass.
+    pub(super) fn poll_frame_staged(
+        &mut self,
+        app: &mut dyn AppDriver,
+        tx: &mut Tx,
+        frame_had_input: bool,
+        ran: &mut bool,
+        ran_shared: &mut bool,
+        why: &mut u16,
+    ) {
+        let _poll = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Poll);
+        self.run_frame_poll(app, tx, frame_had_input, ran, ran_shared, why);
+    }
+
+    /// Brackets `FrameStage::Poll` around the playground `poll()` pass.
+    pub(super) fn poll_playground_staged(
+        &mut self,
+        app: &mut dyn AppDriver,
+        tx: &mut Tx,
+        ran: &mut bool,
+        ran_shared: &mut bool,
+        why: &mut u16,
+    ) {
+        let _poll = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Poll);
+        let mut one = self.transaction(app);
+        let clock = self.clock;
+        if self.poll_playground(app, clock, &mut one) {
+            *ran = true;
+            if !one.stays_local() {
+                *ran_shared = true;
+            }
+            *why |= CommitWhy::POLL;
+        }
+        merge(tx, one);
+    }
+
+    /// Brackets `FrameStage::Poll` around follow-up app `poll()` rounds when a follow-up poll is due.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn poll_follow_ups_staged(
+        &mut self,
+        app: &mut dyn AppDriver,
+        tx: &mut Tx,
+        ran: &mut bool,
+        ran_shared: &mut bool,
+        ran_layout: &mut bool,
+        why: &mut u16,
+        pointer_hover: &mut bool,
+        handler_ran: &mut bool,
+        frame_had_input: &mut bool,
+        #[cfg(debug_assertions)] ran_other: &mut bool,
+    ) {
+        let _poll = if !self.commit.panic.caught_in_frame() && (*handler_ran || tx.request_poll) {
+            crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Poll)
+        } else {
+            crate::frame::stage::StageGuard::default()
+        };
+        self.run_poll_follow_ups(
+            app,
+            tx,
+            ran,
+            ran_shared,
+            ran_layout,
+            why,
+            pointer_hover,
+            handler_ran,
+            frame_had_input,
+            #[cfg(debug_assertions)]
+            ran_other,
+        );
+    }
+
+    /// Finalizes cumulative `PaintKeepFastPathSnapshot` totals and fills default execution-path
+    /// classification (`RetainedSplice`, `Commit`, or `PaintKeep`) when no specialized producer
+    /// (`ShapeSplice`, `IdlePaintSkip`, `DoubleBuildShape`, `RetainedRetry`) already claimed it.
+    pub(super) fn finish_keep_frame_telemetry(
+        &mut self,
+        committed: bool,
+        retained_spliced: bool,
+        paint_hits: u32,
+        paint_misses: u32,
+    ) {
+        let passes = self.paint.keep.frame_paint_passes;
+        let hits = u64::from(paint_hits);
+        let misses = u64::from(paint_misses);
+        let unshifted = if passes == 0 {
+            hits
+        } else {
+            self.paint.keep.frame_unshifted_hits.min(hits)
+        };
+        let shifted = hits.saturating_sub(unshifted);
+        let k = &mut self.paint.keep;
+        k.stats.hits = k.stats.hits.saturating_add(hits);
+        k.stats.unshifted_hits = k.stats.unshifted_hits.saturating_add(unshifted);
+        k.stats.shifted_hits = k.stats.shifted_hits.saturating_add(shifted);
+        k.stats.misses = k.stats.misses.saturating_add(misses);
+        if passes > 0 {
+            k.stats.frames_built = k.stats.frames_built.saturating_add(1);
+            if k.frame_exec_path == crate::frame::stage::FrameExecPath::Unknown {
+                k.frame_exec_path = if retained_spliced {
+                    crate::frame::stage::FrameExecPath::RetainedSplice
+                } else if committed {
+                    crate::frame::stage::FrameExecPath::Commit
+                } else {
+                    crate::frame::stage::FrameExecPath::PaintKeep
+                };
+            }
+        }
+    }
+
     /// Carries out a deferred `Tx::cancel_pointer` once its calling handler or poll has
     /// returned: ends pointer capture/hover without re-entrancy and delivers the cancelled
     /// `Phase::Up` drag and hover-leave actions in this same frame. Returns whether a held
@@ -368,8 +658,7 @@ impl RuntimeCore {
         deferred.restore_into(tx);
         let tracing = self.tracing();
         self.motion.capture_flights(
-            &self.tree.nodes,
-            &self.tree.tables,
+            &self.tree,
             &mut self.paint,
             &mut self.text,
             self.env.scale,

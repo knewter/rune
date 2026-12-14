@@ -17,6 +17,17 @@ pub trait IntoMemoKey {
     fn memo_key_str(&self) -> &str;
     /// Converts the key into a shared `Rc<str>` on a cache miss.
     fn into_rc_str(self) -> Rc<str>;
+    /// Extracts an already-owned/shared `Rc<str>` without copying so [`El::key`](crate::El::key)
+    /// preserves pointer identity; other key types return `Err(self)` so short keys are stored
+    /// inline inside `ElKey` with zero heap allocations.
+    #[doc(hidden)]
+    #[inline]
+    fn try_into_rc_str(self) -> Result<Rc<str>, Self>
+    where
+        Self: Sized,
+    {
+        Err(self)
+    }
 }
 
 /// Implements [`IntoMemoKey`] for each `$ty`: `memo_key_str` derefs to `&str`, and
@@ -45,11 +56,43 @@ into_memo_key! {
     &String => |k| Rc::from(k.as_str());
     Cow<'_, str> => |k| Rc::from(k);
     &Cow<'_, str> => |k| Rc::from(&**k);
-    Rc<str> => |k| k;
-    &Rc<str> => |k| Rc::clone(k);
     Arc<str> => |k| Rc::from(&*k);
     &Arc<str> => |k| Rc::from(&**k);
     Box<str> => |k| Rc::from(k);
+}
+
+impl IntoMemoKey for Rc<str> {
+    #[inline]
+    fn memo_key_str(&self) -> &str {
+        self
+    }
+
+    #[inline]
+    fn into_rc_str(self) -> Rc<str> {
+        self
+    }
+
+    #[inline]
+    fn try_into_rc_str(self) -> Result<Rc<str>, Self> {
+        Ok(self)
+    }
+}
+
+impl IntoMemoKey for &Rc<str> {
+    #[inline]
+    fn memo_key_str(&self) -> &str {
+        self
+    }
+
+    #[inline]
+    fn into_rc_str(self) -> Rc<str> {
+        Rc::clone(self)
+    }
+
+    #[inline]
+    fn try_into_rc_str(self) -> Result<Rc<str>, Self> {
+        Ok(Rc::clone(self))
+    }
 }
 
 /// Type-erased one-shot key slot so `memo_inner` / `region_inner` / `prepare_step` stay
@@ -88,6 +131,11 @@ pub(super) struct DigestKey {
 
 /// Identifies an entry in either `MemoCache::entries` (named `memo` / `region`) or
 /// `MemoCache::digest_entries` (numeric `cached`).
+///
+/// `Named` keys carry internal `\0`-prefixed scope segments for enclosing `RetainedRegion`s
+/// (`\0r<id>/`), `virtual_rows` / `virtual_items` rows (`\0v<row>/`), and `cached()` scopes so
+/// unprefixed named memos inside distinct virtual rows or tabs never collide; `public_memo_id`
+/// strips those internal segments before exposing `ElementInfo::memo`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum EntryKey {
     Named(Rc<str>),

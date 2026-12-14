@@ -9,16 +9,81 @@ fn build_indexed_row(
     path: &str,
     key: &str,
     i: usize,
+    enclosing_region: Option<u64>,
     key_diagnostics: &mut crate::input::key_diagnostics::KeyDiagnostics,
 ) -> El {
     let tag = crate::memo::virtual_row_tag(path, key);
-    let mut row = crate::memo::in_virtual_row(tag, || rows.build_row(state, i)).key(key.to_owned());
+    let build_row = || crate::memo::in_virtual_row(tag, || rows.build_row(state, i));
+    let mut row = match enclosing_region {
+        Some(region_id) => crate::memo::in_retained_region(region_id, build_row),
+        None => build_row(),
+    }
+    .key(key.to_owned());
     if crate::input::key_diagnostics::clean(&row) {
         return row;
     }
     let duplicates = crate::input::key_diagnostics::repair_at(&mut row, &format!("{path}/{key}"));
     key_diagnostics.record_duplicates(duplicates);
     row
+}
+
+/// Restores authored unclamped styles for previously clamped `anchored_fit` overlays (reindexed
+/// through `old_to_new`) before a full-root remount `solve()` so `fit_anchored` re-evaluates them
+/// against current anchor positions and re-records `above_fit_styles` for future `Relayout`s.
+fn restore_above_fit_for_full_solve(
+    taffy: &mut LayoutEngine,
+    nodes: &[Node],
+    old_to_new: &[u32],
+    above_fit_styles: &[(usize, CompactStyle)],
+) {
+    for &(old_idx, ref orig_style) in above_fit_styles {
+        let Some(&new_idx_u32) = old_to_new.get(old_idx) else { continue };
+        if new_idx_u32 == u32::MAX { continue; }
+        let Some(n) = nodes.get(new_idx_u32 as usize) else { continue };
+        taffy.set_style_and_mark_ancestors(
+            n.taffy,
+            orig_style.clone(),
+            std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
+        );
+    }
+}
+
+const EMPTY_ROLE_IN_SCOPE: u8 = 1 << 0;
+const EMPTY_ROLE_ANCESTOR: u8 = 1 << 1;
+const EMPTY_ROLE_PORTAL: u8 = 1 << 2;
+
+/// Marks nodes that belong to a protected role during `finish_empty_remount`: any scrollport or
+/// virtual container, every interior descendant inside one, every ancestor on their spine to the
+/// root, and any portal/overlay node (plus its descendants). Only unmarked nodes are proven
+/// exterior and eligible for resting `live_width` / `live_height` admission.
+fn empty_remount_protected_roles(nodes: &[Node]) -> Vec<u8> {
+    let mut roles = vec![0u8; nodes.len()];
+    for (i, n) in nodes.iter().enumerate() {
+        let is_scope_root = n.scroll.is_some() || n.virtual_list() || n.virtual_items();
+        if is_scope_root
+            || n.parent()
+                .is_some_and(|p| (roles[p] & EMPTY_ROLE_IN_SCOPE) != 0)
+        {
+            roles[i] |= EMPTY_ROLE_IN_SCOPE;
+        }
+        if n.has_portal_state()
+            || n.parent()
+                .is_some_and(|p| (roles[p] & EMPTY_ROLE_PORTAL) != 0)
+        {
+            roles[i] |= EMPTY_ROLE_PORTAL;
+        }
+        if is_scope_root {
+            let mut cur = n.parent();
+            while let Some(p) = cur {
+                if (roles[p] & EMPTY_ROLE_ANCESTOR) != 0 {
+                    break;
+                }
+                roles[p] |= EMPTY_ROLE_ANCESTOR;
+                cur = nodes[p].parent();
+            }
+        }
+    }
+    roles
 }
 
 impl Measurement<'_> {
@@ -54,14 +119,33 @@ impl Measurement<'_> {
 
         let mut any_kept = false;
         let mut relayout_text: Vec<usize> = Vec::new();
+        let mut protected_roles: Option<Vec<u8>> = None;
         if can_skip_solve {
             for (i, n) in self.nodes.iter().enumerate() {
                 if n.is_secure()
-                    || n.cold.get().is_some_and(|c| c.pixel_aspect.is_some())
-                    || boundary::node_has_boundary_hazard(n)
+                    || boundary::node_has_blocking_pixel_aspect(n, Some(self.layout.style(n.taffy)))
                 {
                     can_skip_solve = false;
                     break;
+                }
+                if boundary::node_has_boundary_hazard(n) {
+                    let roles = protected_roles
+                        .get_or_insert_with(|| empty_remount_protected_roles(self.nodes));
+                    if roles[i] != 0
+                        || boundary::node_has_exterior_hazard(
+                            n,
+                            true,
+                            boundary_env.has_active_live_sizes,
+                            self.live_clock,
+                            self.clock,
+                        )
+                    {
+                        can_skip_solve = false;
+                        break;
+                    }
+                }
+                if n.deferred_offscreen() {
+                    continue;
                 }
                 if let Some(spec) = n.text_spec() {
                     if text_layout::needs_inline_placement(spec)
@@ -70,7 +154,12 @@ impl Measurement<'_> {
                         can_skip_solve = false;
                         break;
                     }
-                    if n.input.is_some() || spec.cold.advance_in.is_some() {
+                    let mid_reflow = self
+                        .reflow_widths
+                        .filter(|m| !m.is_empty())
+                        .and_then(|m| m.get(&n.id))
+                        .is_some_and(|r| r.live || r.width != n.local.w);
+                    if n.input.is_some() || spec.cold.advance_in.is_some() || mid_reflow {
                         if spec.redacted {
                             can_skip_solve = false;
                             break;
@@ -119,13 +208,11 @@ impl Measurement<'_> {
             None,
             None,
         );
-        old_to_new.clear();
-        self.memo.remount_old_to_new = old_to_new;
         taffy.finish_flatten();
 
         let root_id = nodes[0].taffy;
         let mut skipped_solve = false;
-        let (layout, mut nodes, above_fit_styles) = if can_skip_solve {
+        let (layout, mut nodes, above_fit_styles, carried_non_reused) = if can_skip_solve {
             for (old, n) in self.nodes.iter().zip(nodes.iter_mut()) {
                 n.local = old.local;
                 n.target = old.target;
@@ -148,9 +235,7 @@ impl Measurement<'_> {
                 }
             }
             if text.text_epoch() == start_text_epoch {
-                if any_kept && self.committing {
-                    text.touch_kept_layouts();
-                }
+                let _ = any_kept;
                 self.stats.layout_nodes = nodes.len();
                 if self.committing {
                     self.stats.layout_total_nodes = nodes.len();
@@ -160,7 +245,7 @@ impl Measurement<'_> {
                         .saturating_add(text_visited);
                 }
                 skipped_solve = true;
-                (taffy, nodes, Vec::new())
+                (taffy, nodes, Vec::new(), false)
             } else {
                 for n in nodes.iter().filter(|n| n.text().is_some()) {
                     taffy.mark_dirty_and_ancestors(
@@ -169,11 +254,15 @@ impl Measurement<'_> {
                             .map(|p| nodes[p].taffy),
                     );
                 }
+                restore_above_fit_for_full_solve(&mut taffy, &nodes, &old_to_new, &boundary_env.above_fit_styles);
                 self.solve(text, taffy, root_id, nodes, &reused)
             }
         } else {
+            restore_above_fit_for_full_solve(&mut taffy, &nodes, &old_to_new, &boundary_env.above_fit_styles);
             self.solve(text, taffy, root_id, nodes, &reused)
         };
+        old_to_new.clear();
+        self.memo.remount_old_to_new = old_to_new;
 
         if self.measure_virtuals(&nodes, false, None) {
             memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
@@ -188,10 +277,12 @@ impl Measurement<'_> {
             self.memo.pending_scratch = pending;
             self.memo.reused_scratch = reused;
             self.virtual_items.clear_staged();
+            self.memo.remount_clean_scrollport = None;
             *self.layout = layout;
             return RemountOutcome::Retry;
         }
         if self.committing {
+            self.memo.remount_clean_scrollport = None;
             if skipped_solve {
                 self.stats.layout_commit_kind = Some("remount_empty");
             } else {
@@ -215,6 +306,7 @@ impl Measurement<'_> {
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
             network_status_read: Some(self.network_status_read),
+            clock_generation_read: Some(self.clock_generation_read),
             view_wall_wake: Some(self.view_wall_wake),
             app_drag_read: None,
             layout_reads: self.layout_reads,
@@ -223,7 +315,11 @@ impl Measurement<'_> {
             selection: Vec::new(),
             above_fit_styles,
             root_authored_height: None,
+            carried_non_reused,
             retained_rebuilt: 0,
+            retained_region_reads: Vec::new(),
+            eager_scroll_culls: self.eager_scroll_culls.take(),
+            virtual_splice_rollback: None,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
         })
@@ -235,6 +331,7 @@ impl Measurement<'_> {
         boundary_env: RemountBoundaryEnv,
         mut plans: Vec<Plan>,
         skipped: &SkippedVirtuals,
+        allow_retry_preserve: bool,
     ) -> RemountOutcome {
         if plans.is_empty() {
             return self.finish_empty_remount(text, &boundary_env);
@@ -253,7 +350,7 @@ impl Measurement<'_> {
                 }
                 Plan::Items(plan) => {
                     for key in &plan.next_mounted {
-                        if plan.mounted_items.contains_key(key) {
+                        if emit::can_reuse_item(self.nodes, self.layout, plan, key) {
                             kept_rows.insert(crate::memo::virtual_row_tag(&plan.path, key));
                         }
                     }
@@ -301,13 +398,14 @@ impl Measurement<'_> {
                 active_plan_idx.set(Some(plan_idx));
                 match plan {
                     Plan::List(plan) => {
+                        let enclosing = self.retained.enclosing_id(&plan.path);
                         let v = self.virtuals.get_mut(&plan.path).unwrap();
                         if let Some(i) = plan.focused {
-                            let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, self.key_diagnostics);
+                            let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, enclosing, self.key_diagnostics);
                             measure::collect_virtual_inputs(&row, &plan.path, i, plan.inert, self.virtual_inputs);
                             if plan.pinned.contains(&i) {
                                 let before = v.selection.pins.texts().len();
-                                selectable::virtual_selection::collect_row_into_pins(
+                                selectable::virtual_selection::collect_row_into_pins_with_state(
                                     &mut v.selection.pins,
                                     &row,
                                     &plan.path,
@@ -316,9 +414,10 @@ impl Measurement<'_> {
                                     plan.list_group.as_deref(),
                                     plan.inert,
                                     plan.selection_off,
+                                    state,
                                 );
                                 if let Some(fm) = self.frozen_texts && let Some((texts, _)) = v.selection.pins.text_buffers() {
-                                    selectable::freeze::apply_frozen_offscreen(&row, &plan.path, &v.keys[i], plan.freeze_while_selected, plan.in_secure, fm, &mut texts[before..]);
+                                    crate::runtime::hooks::apply_frozen_offscreen(&row, &plan.path, &v.keys[i], plan.freeze_while_selected, plan.in_secure, fm, &mut texts[before..]);
                                 }
                             }
                         }
@@ -326,9 +425,9 @@ impl Measurement<'_> {
                             if Some(i) == plan.focused {
                                 continue;
                             }
-                            let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, self.key_diagnostics);
+                            let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, enclosing, self.key_diagnostics);
                             let before = v.selection.pins.texts().len();
-                            selectable::virtual_selection::collect_row_into_pins(
+                            selectable::virtual_selection::collect_row_into_pins_with_state(
                                 &mut v.selection.pins,
                                 &row,
                                 &plan.path,
@@ -337,9 +436,10 @@ impl Measurement<'_> {
                                 plan.list_group.as_deref(),
                                 plan.inert,
                                 plan.selection_off,
+                                state,
                             );
                             if let Some(fm) = self.frozen_texts && let Some((texts, _)) = v.selection.pins.text_buffers() {
-                                selectable::freeze::apply_frozen_offscreen(&row, &plan.path, &v.keys[i], plan.freeze_while_selected, plan.in_secure, fm, &mut texts[before..]);
+                                crate::runtime::hooks::apply_frozen_offscreen(&row, &plan.path, &v.keys[i], plan.freeze_while_selected, plan.in_secure, fm, &mut texts[before..]);
                             }
                         }
                         let mounted_iter = plan.mounted_indices();
@@ -350,7 +450,7 @@ impl Measurement<'_> {
                                 v.check_append_row_key(&plan.path, row_i, self.commits, &plan.rows, state);
                                 let p_before = crate::el::portal::portal_gen();
                                 let t_before = crate::el::portal::overlay_target_gen();
-                                let mut row = build_indexed_row(&plan.rows, state, &plan.path, key, row_i, self.key_diagnostics);
+                                let mut row = build_indexed_row(&plan.rows, state, &plan.path, key, row_i, enclosing, self.key_diagnostics);
                                 if Measurement::may_have_retained_in(&row) {
                                     retained_blocker = Some(plan.path.clone());
                                     break;
@@ -379,11 +479,16 @@ impl Measurement<'_> {
                         }
                     }
                     Plan::Items(plan) => {
+                        let enclosing = self.retained.enclosing_id(&plan.path);
                         for (pos, key) in plan.next_mounted.iter().enumerate() {
-                            if !plan.mounted_items.contains_key(key) {
+                            if !emit::can_reuse_item(self.nodes, self.layout, plan, key) {
                                 let p_before = crate::el::portal::portal_gen();
                                 let t_before = crate::el::portal::overlay_target_gen();
-                                let item = virtual_items::build_item_el(&*plan.source, &plan.path, key, self.key_diagnostics);
+                                let mut build_item = || virtual_items::build_item_el(&*plan.source, &plan.path, key, self.key_diagnostics);
+                                let item = match enclosing {
+                                    Some(region_id) => crate::memo::in_retained_region(region_id, build_item),
+                                    None => build_item(),
+                                };
                                 if Measurement::may_have_retained_in(&item) {
                                     retained_blocker = Some(plan.path.clone());
                                     break;
@@ -433,12 +538,13 @@ impl Measurement<'_> {
             return RemountOutcome::Fallback;
         }
         self.caret_read |= replayed.caret;
-        self.window_size_read |= replayed.window_size;
+        self.window_size_read = self.window_size_read.merge(replayed.window_size);
         self.edr_headroom_read |= replayed.edr_headroom;
         for hash in replayed.shader_statuses {
             cx::shader_status::note_shader_read(&mut self.shader_status_reads, hash);
         }
         self.network_status_read |= replayed.network_status;
+        self.clock_generation_read |= replayed.clock_generation;
         if let Some(replayed_wake) = replayed.wall_wake {
             self.view_wall_wake = Some(match self.view_wall_wake {
                 Some(cur) => cur.min(replayed_wake),
@@ -548,8 +654,8 @@ impl Measurement<'_> {
         self.memo.path_scratch = path_buf;
         taffy.finish_flatten();
         let root_id = nodes[0].taffy;
-        let mut solved_boundary_idx: Option<usize> = None;
-        let (mut layout, mut nodes, above_fit_styles) = if let Some(eb) = emit_boundary {
+        let mut solved_boundary: Option<(usize, crate::memo::CleanScrollport)> = None;
+        let (mut layout, mut nodes, above_fit_styles, carried_non_reused) = if let Some(eb) = emit_boundary {
             let (old_scroll_idx, old_scroll_end) = (eb.old_scroll_idx, eb.old_scroll_end);
             match self.try_solve_remount_boundary(
                 text,
@@ -559,8 +665,8 @@ impl Measurement<'_> {
                 eb,
                 &boundary_env,
             ) {
-                Ok(b_idx) => {
-                    solved_boundary_idx = Some(b_idx);
+                Ok((b_idx, clean)) => {
+                    solved_boundary = Some((b_idx, clean));
                     let mut preserved_above_fit = Vec::new();
                     for (old_idx, orig_style) in boundary_env.above_fit_styles {
                         if !(old_scroll_idx..old_scroll_end).contains(&old_idx)
@@ -573,7 +679,7 @@ impl Measurement<'_> {
                             }
                         }
                     }
-                    (taffy, nodes, preserved_above_fit)
+                    (taffy, nodes, preserved_above_fit, false)
                 }
                 Err((blocker, b_idx_opt)) => {
                     pre_blocker = Some(blocker);
@@ -589,16 +695,20 @@ impl Measurement<'_> {
                             );
                         }
                     }
+                    restore_above_fit_for_full_solve(&mut taffy, &nodes, &old_to_new, &boundary_env.above_fit_styles);
                     self.solve(text, taffy, root_id, nodes, &reused)
                 }
             }
         } else {
+            restore_above_fit_for_full_solve(&mut taffy, &nodes, &old_to_new, &boundary_env.above_fit_styles);
             self.solve(text, taffy, root_id, nodes, &reused)
         };
         old_to_new.clear();
         self.memo.remount_old_to_new = old_to_new;
         if self.measure_virtuals(&nodes, false, None) {
-            if let Some(b_idx) = solved_boundary_idx {
+            if !allow_retry_preserve
+                && let Some((b_idx, _)) = solved_boundary
+            {
                 boundary::dirty_boundary_ancestors_to_root(&mut layout, &nodes, b_idx);
             }
             memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
@@ -613,14 +723,18 @@ impl Measurement<'_> {
             self.memo.pending_scratch = pending;
             self.memo.reused_scratch = reused;
             self.virtual_items.clear_staged();
+            self.memo.remount_clean_scrollport = None;
             *self.layout = layout;
             return RemountOutcome::Retry;
         }
         if self.committing {
-            if solved_boundary_idx.is_some() {
+            if let Some((_, clean)) = solved_boundary {
+                self.memo.remount_clean_scrollport =
+                    (clean.scroll_id != NodeId(0)).then_some(clean);
                 self.stats.bounded_remounts += 1;
                 self.stats.layout_commit_kind = Some("remount_bounded");
             } else {
+                self.memo.remount_clean_scrollport = None;
                 if let Some(blocker) = pre_blocker {
                     blocker.record(self.stats);
                 }
@@ -644,6 +758,7 @@ impl Measurement<'_> {
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
             network_status_read: Some(self.network_status_read),
+            clock_generation_read: Some(self.clock_generation_read),
             view_wall_wake: Some(self.view_wall_wake),
             app_drag_read: None,
             layout_reads: self.layout_reads,
@@ -652,7 +767,11 @@ impl Measurement<'_> {
             selection: Vec::new(),
             above_fit_styles,
             root_authored_height: None,
+            carried_non_reused,
             retained_rebuilt: 0,
+            retained_region_reads: Vec::new(),
+            eager_scroll_culls: self.eager_scroll_culls.take(),
+            virtual_splice_rollback: None,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
         })

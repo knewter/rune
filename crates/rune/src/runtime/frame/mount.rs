@@ -9,6 +9,7 @@ pub(in crate::runtime) const MAX_MOUNT_ROUNDS: usize = 4;
 impl RuntimeCore {
     /// Whether any live, non-exiting, non-unmounted element with `El::on_mount` has not fired yet
     /// (for example after hitting [`MAX_MOUNT_ROUNDS`] in a chained mount).
+    #[cfg_attr(not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     pub(in crate::runtime) fn mounts_pending(&self) -> bool {
         if !self.tree.has_mount || self.commit.mounted_gen() == self.commit.commit_gen() {
             return false;
@@ -82,10 +83,7 @@ impl RuntimeCore {
                 }
                 if node_local { one.local_only = true; }
                 if std::mem::take(&mut one.live_only) {
-                    one.commit = Commit::Animate;
-                    one.motion = None;
-                    one.follow_edge = false;
-                    one.color_motion = None;
+                    one.strip_live_only_motion();
                 } else {
                     dirty = true;
                     if !one.local_only { any_shared = true; }
@@ -140,8 +138,7 @@ impl RuntimeCore {
             if self.tree.built && follow_tx.cold().is_some_and(|cold| !cold.text_flights.is_empty() || !cold.launches.is_empty()) {
                 let tracing = self.tracing();
                 self.motion.capture_flights(
-                    &self.tree.nodes,
-                    &self.tree.tables,
+                    &self.tree,
                     &mut self.paint,
                     &mut self.text,
                     self.env.scale,

@@ -10,8 +10,7 @@ use super::query::live_line_str;
 use super::types::line_ending_from_flags;
 use super::{
     CompactFloor, EditError, EditReport, Engine, HighlightSession, LineBytePos, LineChange,
-    LineEnding, PendingCursor, SessionEdit, init_engine, mem_slice_mut, read_pending,
-    should_compact,
+    LineEnding, PendingCursor, SessionEdit, init_engine, read_pending, should_compact,
 };
 
 mod live;
@@ -33,6 +32,12 @@ impl HighlightSession {
     ///
     /// No-op batches leave [`revision`](Self::revision) unchanged and report `changed: false`.
     pub fn apply_edits(&mut self, edits: &[SessionEdit<'_>]) -> Result<EditReport, EditError> {
+        let res = self.apply_edits_inner(edits);
+        self.sync_gauge();
+        res
+    }
+
+    fn apply_edits_inner(&mut self, edits: &[SessionEdit<'_>]) -> Result<EditReport, EditError> {
         self.maybe_upgrade_web_engine();
         if let Engine::Compact(doc) = &self.engine {
             if !has_effective_edits(doc, edits)? {
@@ -123,8 +128,7 @@ impl HighlightSession {
 
                 let staged = catch_unwind(AssertUnwindSafe(|| {
                     let ptr = wasm.live_stage(total as i32) as u32 as usize;
-                    let stage = mem_slice_mut(&mut wasm.mem, ptr, total)
-                        .unwrap_or_else(|| crate::rt::trap());
+                    let stage = wasm.stage_slice_mut(ptr, total);
                     stage[0..4].copy_from_slice(&(merged.len() as u32).to_le_bytes());
                     let mut text_off = header;
                     for (i, e) in merged.iter().enumerate() {
@@ -142,6 +146,7 @@ impl HighlightSession {
                             text_off += e.new_text.len();
                         }
                     }
+                    wasm.commit_staged(ptr, total);
                     wasm.live_apply_edits(ptr as i32, 0);
                     let new_lc = wasm.live_line_count() as u32 as usize;
                     let next_pending = read_pending(wasm);
@@ -173,7 +178,7 @@ impl HighlightSession {
                             CompactFloor::Settled { .. } => true,
                         };
                         let need_compact = should_compact(
-                            wasm.mem.capacity(),
+                            wasm.memory_bytes(),
                             next_byte_len,
                             new_lc,
                             *compact_floor,

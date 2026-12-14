@@ -11,6 +11,8 @@ pub mod mask_cache;
 mod shelf;
 mod sparse;
 #[cfg(test)]
+mod evict_gen_tests;
+#[cfg(test)]
 mod tests;
 mod trim;
 
@@ -271,6 +273,12 @@ pub struct Atlas {
     /// `GpuMask`), so a CPU row upload has nothing to refill or evict (`rows_uploaded`). Set by
     /// `reserve`, the one way an entry becomes one; cleared when a scan finds none.
     pub(super) outline_fills: bool,
+    /// CoreGraphics pipeline that rasterized CG-hinted GPU masks in `map`, or `Mixed` if more
+    /// than one pipeline contributed before the atlas cleared.
+    pub(super) cg_hint_pipeline: fill::CgHintPipeline,
+    /// Per-page count of GPU-only entries (`Residency::Pending`, `Filled`, or `GpuMask`) in
+    /// `map`, maintained in O(1) so `rows_uploaded` and `has_gpu_masks_on_page` skip clean pages.
+    pub(super) gpu_only_counts: [u32; MAX_OVERFLOW_PAGES],
     /// Text draws subpixel masks this frame: the renderer blends by channel
     /// (`FontSmoothing::lcd`).
     #[doc(hidden)]
@@ -470,8 +478,9 @@ impl Atlas {
     }
 
     /// Steady-state shelf page budget for the current smoothing mode.
+    #[doc(hidden)]
     #[inline]
-    pub(super) fn steady_pages(&self) -> usize {
+    pub fn steady_pages(&self) -> usize {
         if self.lcd { MAX_STEADY_PAGES_LCD } else { MAX_STEADY_PAGES }
     }
 
@@ -530,6 +539,8 @@ impl Atlas {
             page_clock: 0,
             map: GlyphMap::default(),
             outline_fills: false,
+            cg_hint_pipeline: fill::CgHintPipeline::None,
+            gpu_only_counts: [0; MAX_OVERFLOW_PAGES],
             lcd: false,
             lcd_wanted: false,
             fills: Vec::new(),
@@ -635,6 +646,28 @@ impl TextSystem {
         (
             self.atlas.global_clock(),
             self.color_epoch,
+            self.shaped_epoch,
+            self.smoothing,
+            self.apple.pipeline(),
+            self.atlas.lcd,
+            self.subpixel_order(),
+            self.outline_gliding,
+        )
+            .hash(&mut h);
+        self.glide.map(f32::to_bits).hash(&mut h);
+        self.glyph_effect.map(GlyphEffect::key_bits).hash(&mut h);
+        h.finish()
+    }
+
+    /// Like [`Self::emit_key_global`], omitting `color_epoch` for pure alpha-mask caches
+    /// (`TextQuads`) that never store colour glyphs (`q.color != 0`) and validate per-page
+    /// generations separately.
+    #[doc(hidden)]
+    pub fn emit_key_alpha_atlas(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = rune_motion::Fx::default();
+        (
+            self.atlas.global_clock(),
             self.shaped_epoch,
             self.smoothing,
             self.apple.pipeline(),

@@ -7,14 +7,18 @@
 //! render passes, slab slots, and `Feature::Isolation` pipeline compilation while leaving
 //! `shader.wgsl` and all precompiled `.metallib` / `.dxbc` blobs untouched.
 
+mod pipelines;
 mod wgsl;
 
 use std::mem::{offset_of, size_of};
-use std::num::NonZeroU64;
 
 use bytemuck::{Pod, Zeroable};
 
 use super::*;
+pub use pipelines::{InlineCutoutPipelines, bind_entries};
+#[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
+pub use pipelines::cutout_abi_hash;
+pub(crate) use pipelines::compile_wgsl_now;
 
 /// Maximum nested circular cutouts folded into one inline leaf draw.
 pub const MAX_INLINE_CUTOUT_HOLES: usize = 4;
@@ -88,182 +92,6 @@ pub fn source() -> String {
     format!("{}\n{}", crate::uber_wgsl::CLIP, wgsl::WGSL)
 }
 
-fn make_uniform_slab(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    stride: u32,
-    capacity: usize,
-) -> (rune_staging::OwnedBuffer, wgpu::BindGroup) {
-    let size = (u64::from(stride) * capacity.max(1) as u64).max(size_of::<InlineCutoutUniforms>() as u64);
-    let buffer = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("inline cutout uniforms"),
-        size,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    }));
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("inline cutout bind group"),
-        layout,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: &buffer,
-                offset: 0,
-                size: NonZeroU64::new(size_of::<InlineCutoutUniforms>() as u64),
-            }),
-        }],
-    });
-    (buffer, bind_group)
-}
-
-/// Lazily compiled per-format pipelines and dynamic-offset uniform slab for inline leaf cutouts.
-pub struct InlineCutoutPipelines {
-    layout: wgpu::PipelineLayout,
-    cutout_layout: wgpu::BindGroupLayout,
-    shader: Option<crate::dxbc::TrackedShader>,
-    entries: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
-    stride: u32,
-    capacity: usize,
-    uniforms: rune_staging::OwnedBuffer,
-    pub bind_group: wgpu::BindGroup,
-    upload_meta: super::descriptor::SlotMeta,
-}
-
-impl InlineCutoutPipelines {
-    #[inline]
-    pub fn uniform_bytes(&self) -> u64 {
-        self.uniforms.size()
-    }
-
-    pub fn new(device: &wgpu::Device, bind_layout: &wgpu::BindGroupLayout) -> Self {
-        let cutout_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("inline cutout bind layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: true,
-                    min_binding_size: NonZeroU64::new(size_of::<InlineCutoutUniforms>() as u64),
-                },
-                count: None,
-            }],
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("inline cutout leaf"),
-            bind_group_layouts: &[Some(bind_layout), Some(&cutout_layout)],
-            immediate_size: 0,
-        });
-        let align = device.limits().min_uniform_buffer_offset_alignment.max(1);
-        let stride = (size_of::<InlineCutoutUniforms>() as u32).next_multiple_of(align);
-        let capacity = 32;
-        let (uniforms, bind_group) = make_uniform_slab(device, &cutout_layout, stride, capacity);
-        Self {
-            layout,
-            cutout_layout,
-            shader: None,
-            entries: Vec::new(),
-            stride,
-            capacity,
-            uniforms,
-            bind_group,
-            upload_meta: super::descriptor::SlotMeta::new(),
-        }
-    }
-
-    #[inline]
-    pub fn forget_descriptors(&mut self) {
-        self.upload_meta.invalidate();
-    }
-
-    #[inline]
-    pub fn is_confirmed_for(&self, ctx: super::descriptor::DescriptorCtx) -> bool {
-        self.upload_meta.is_confirmed_for(ctx)
-    }
-
-    pub fn drop_shader_module(&mut self) {
-        self.shader = None;
-    }
-
-    pub fn ensure(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        if self.entries.iter().any(|(f, _)| *f == format) {
-            return;
-        }
-        let shader = self.shader.get_or_insert_with(|| {
-            let wgsl = source();
-            crate::dxbc::TrackedShader::from_wgsl(device, Some("inline cutout leaf"), &wgsl)
-        });
-        let pipeline_cache = super::super::pipelines::cache::borrow_pipeline_cache(device);
-        let pipeline = shader.create_render_pipeline(
-            device,
-            &crate::dxbc::RenderPipelineSpec {
-                label: Some("inline cutout leaf"),
-                layout: Some(&self.layout),
-                vertex_entry: Some("vs"),
-                vertex_buffers: &[Some(super::super::metallib::uber_vertex_layout())],
-                primitive: super::super::metallib::uber_primitive(),
-                fragment_entry: Some("fs"),
-                fragment_constants: &[],
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(super::super::blend_state(Blend::SourceOver)),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                cache: pipeline_cache.as_deref(),
-            },
-        );
-        super::super::pipelines::cache::note_pipeline_compiled(device);
-        self.entries.push((format, pipeline));
-    }
-
-    pub fn ensure_for_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        self.ensure(device, format);
-    }
-
-    pub fn upload(
-        &mut self,
-        device: &wgpu::Device,
-        staging: &rune_staging::Staging,
-        draws: &[InlineCutoutDraw],
-        ctx: super::descriptor::DescriptorCtx,
-        commit: &mut super::descriptor::DescriptorCommit,
-    ) {
-        if draws.is_empty() {
-            return;
-        }
-        if draws.len() > self.capacity {
-            let new_cap = draws.len().next_power_of_two().max(32);
-            let (uniforms, bind_group) = make_uniform_slab(device, &self.cutout_layout, self.stride, new_cap);
-            self.uniforms = uniforms;
-            self.bind_group = bind_group;
-            self.capacity = new_cap;
-            self.upload_meta.on_new_buffer();
-            self.upload_meta.reset();
-        }
-        for (idx, draw) in draws.iter().enumerate() {
-            let u = draw.to_uniforms();
-            let offset = u64::from(self.stride) * (idx as u64);
-            staging.write_buffer(&self.uniforms, offset, bytemuck::bytes_of(&u));
-        }
-        if !ctx.device_lost {
-            self.upload_meta.stage_new_value(ctx);
-            self.upload_meta.record_flushed_write(ctx, commit);
-        } else {
-            self.upload_meta.invalidate();
-        }
-    }
-
-    #[inline]
-    pub fn get(&self, format: wgpu::TextureFormat) -> Option<&wgpu::RenderPipeline> {
-        self.entries.iter().find(|(f, _)| *f == format).map(|(_, p)| p)
-    }
-
-    #[inline]
-    pub fn dynamic_offset(&self, idx: usize) -> u32 {
-        (idx as u32) * self.stride
-    }
-}
-
 #[inline]
 fn layer_is_plain_cutout(l: &Layer) -> bool {
     l.planned == Planned::Inline
@@ -279,6 +107,7 @@ fn layer_is_plain_cutout(l: &Layer) -> bool {
         && l.opacity == 1.0
         && l.blend == Blend::SourceOver
         && l.blend_mode.is_normal()
+        && !l.isolated
         && l.blur == 0.0
         && l.turn.is_none()
 }
@@ -407,7 +236,7 @@ impl Renderer {
         let cache = self
             .layers
             .cutout
-            .get_or_insert_with(|| InlineCutoutPipelines::new(device, &self.bind_layout));
+            .get_or_insert_with(|| InlineCutoutPipelines::new_with_key(device, &self.bind_layout, Some(self.uber_key)));
         cache.ensure(device, main_fmt);
         cache.ensure(device, layer_fmt);
         for fmt in self
@@ -513,6 +342,40 @@ impl Renderer {
         pass.set_vertex_buffer(0, self.instances.slice(..));
         pass.draw(0..4, draw.leaf_instance..draw.leaf_instance + 1);
     }
+
+    /// Draws an inline leaf cutout inside a blur-atlas Pass 0 capture using the hosting tile's
+    /// `TileCaptureSlot` projection.
+    pub(crate) fn draw_inline_cutout_into_atlas(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        format: wgpu::TextureFormat,
+        slot: u32,
+        tile: &super::blur_atlas::TileCaptureSlot,
+    ) {
+        let Some(cache) = self.layers.cutout.as_ref() else {
+            return;
+        };
+        let Some(pipeline) = cache.get(format) else {
+            return;
+        };
+        let Some(draw) = self.layers.inline_cutouts.get(slot as usize) else {
+            return;
+        };
+        let bind = if draw.leaf_is_image {
+            tile.images
+                .get(draw.image_page as usize)
+                .and_then(Option::as_ref)
+                .unwrap_or(&tile.base)
+        } else {
+            &tile.base
+        };
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind, &[]);
+        pass.set_bind_group(1, &cache.bind_group, &[cache.dynamic_offset(slot as usize)]);
+        pass.set_vertex_buffer(0, self.instances.slice(..));
+        self.frame_draw_counters.add_draws(1);
+        pass.draw(0..4, draw.leaf_instance..draw.leaf_instance + 1);
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -532,6 +395,7 @@ mod tests {
             opacity: 1.0,
             blend: Blend::SourceOver,
             blend_mode: BlendMode::Normal,
+            isolated: false,
             blur: 0.0,
             blur_atlas: false,
             shader: None,

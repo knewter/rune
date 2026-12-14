@@ -1,25 +1,35 @@
 //! In-place patching of cached units for loop-stepped frames.
 
-use super::{Instance, Kind, Units, effect_pixel_bounds, rect_union, unit_bounds, units, units_into};
+use super::bounds::{collapsed_layer_scope_bounds, is_plain_inline_layer};
+use super::{Instance, Kind, Units, rect_union, unit_bounds, units, units_into};
 
 #[inline]
 pub(in crate::damaged) fn is_layer_marker(inst: &Instance) -> bool {
     matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd))
 }
 
-/// Whether `a` and `b` differ in any field that can change `units` bounds (`rect`, `clip`,
-/// `params`, `uv`, or for `Kind::Layer`, transform fields `border` and `fill[..3]`, while keeping
-/// `fill[3]` opacity-only cycles on the geometry-unchanged fast path).
+/// Whether `a` and `b` differ in any field that can change `units` bounds or inline/collapsed
+/// layer topology (`rect`, `clip`, `params`, `uv`, or for `Kind::Layer`, transform fields
+/// `border` and `fill[..3]`, or a plain-inline classification flip such as `opacity` crossing
+/// `1.0` or `fade`/`radii[3]` changing, while keeping strictly non-inline `fill[3]` opacity-only
+/// cycles on the geometry-unchanged fast path).
 #[inline]
 pub fn loop_instance_geom_changed(a: &Instance, b: &Instance) -> bool {
     if a.rect != b.rect || a.clip != b.clip || a.params != b.params || a.uv != b.uv {
         return true;
     }
     (a.kind() == Some(Kind::Layer) || b.kind() == Some(Kind::Layer))
-        && (a.border != b.border || a.fill[..3] != b.fill[..3])
+        && (a.border != b.border
+            || a.fill[..3] != b.fill[..3]
+            || is_plain_inline_layer(a) != is_plain_inline_layer(b))
 }
 
 pub(super) fn layer_scope_bounds(instances: &[Instance], start: usize, end: usize, w: i32, h: i32) -> [i32; 4] {
+    if let Some((matched_end, b)) = collapsed_layer_scope_bounds(instances, start, w, h)
+        && matched_end == end
+    {
+        return b;
+    }
     let mut b = [0; 4];
     for inst in &instances[start..end] {
         if inst.kind() != Some(Kind::LayerEnd) { b = rect_union(b, unit_bounds(inst, w, h)); }
@@ -28,19 +38,11 @@ pub(super) fn layer_scope_bounds(instances: &[Instance], start: usize, end: usiz
 }
 
 fn layer_scope_bounds_checked(instances: &[Instance], start: usize, end: usize, w: i32, h: i32) -> Option<[i32; 4]> {
-    let first = instances.get(start)?;
-    if first.kind() != Some(Kind::Layer) || end > instances.len() || end - start < 2 { return None; }
-    let (mut b, mut depth) = (first.pixel_bounds(w, h), 1u32);
-    for inst in &instances[start + 1..end] {
-        if depth == 0 { return None; }
-        match inst.kind() {
-            Some(Kind::Layer) => { depth += 1; b = rect_union(b, inst.pixel_bounds(w, h)); }
-            Some(Kind::LayerEnd) => depth -= 1,
-            Some(Kind::Effect | Kind::BackdropBlur) => b = rect_union(b, effect_pixel_bounds(inst, w, h)),
-            _ => b = rect_union(b, inst.pixel_bounds(w, h)),
-        }
+    if end > instances.len() || end.saturating_sub(start) < 2 {
+        return None;
     }
-    (depth == 0).then_some(b)
+    let (matched_end, b) = collapsed_layer_scope_bounds(instances, start, w, h)?;
+    (matched_end == end).then_some(b)
 }
 
 /// Patches cached `units` in place for loop-stepped `patched` instance indices (updating each

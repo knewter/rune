@@ -74,10 +74,10 @@ impl<S: 'static> App<S> {
         /// `DWMWA_SYSTEMBACKDROP_TYPE` attribute. Views read [`Cx::window_backdrop`](crate::Cx::window_backdrop)
         /// to see whether the OS accepted the backdrop attribute.
         ///
-        /// By Microsoft design, Windows draws Mica, Mica Alt, and Desktop Acrylic only while the window
-        /// is the foreground window and shows its own solid neutral fallback when unfocused (so a
-        /// non-activating window or overlay that never takes focus never shows the live material, even
-        /// while `cx.window_backdrop().is_active()` is `true`). Pair `cx.window_backdrop()` with
+        /// By Microsoft design, Windows draws Mica, Mica Alt, and Desktop Acrylic on regular windows
+        /// only while the window is the foreground window and shows its own solid neutral fallback
+        /// when unfocused (so a non-activating regular window that never takes focus never shows the
+        /// live material, even while `cx.window_backdrop().is_active()` is `true`). Pair `cx.window_backdrop()` with
         /// [`App::on_focus`](Self::on_focus) or [`El::on_window_focus`](crate::El::on_window_focus)
         /// when a view needs to distinguish "backdrop active and focused" from "backdrop active".
         /// Update at runtime with [`Tx::set_window_backdrop`](crate::Tx::set_window_backdrop) or
@@ -214,6 +214,37 @@ impl<S: 'static> App<S> {
     pub fn window_options(mut self, options: crate::WindowOptions) -> Self {
         options.apply_to(&mut self.window_options, &mut self.macos_window, &mut self.windows_window, &mut self.resize_edges, &mut self.transient);
         self.placement.override_from_options(&self.window_options);
+        self
+    }
+
+    /// Sets the key identifying this app's primary window (defaults to `"main"`).
+    ///
+    /// Flows to [`Runtime::window_key`](crate::Runtime::window_key),
+    /// [`Cx::window_key`](crate::Cx::window_key), [`Tx::window_key`](crate::Tx::window_key),
+    /// [`WindowHandle::key`](crate::WindowHandle::key),
+    /// [`FrameStageEvent::window`](crate::FrameStageEvent::window),
+    /// [`FrameEncoded::window`](crate::FrameEncoded::window),
+    /// [`FramePresented::window`](crate::FramePresented::window), and per-window diagnostics.
+    /// Useful on web when an app mounts onto a `<canvas id="…">` via [`Self::canvas_id`] and
+    /// shares code with sibling [`WebIsland`](crate::WebIsland) canvases keyed by their canvas id.
+    ///
+    /// Passing an empty or whitespace-only string clears the override and falls back to `"main"`.
+    /// When wrapping an `App` in [`WindowSpec::from_app`](crate::WindowSpec::from_app), that
+    /// spec's explicit key takes precedence.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Island", (480.0, 320.0), || (), |_, _| el()))
+    ///     .canvas_id("island")
+    ///     .window_key("island")
+    ///     .run();
+    /// ```
+    pub fn window_key(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        self.window_key = (!key.trim().is_empty()).then_some(key);
+        let resolved = self.window_key.as_deref().unwrap_or(crate::app::DEFAULT_WINDOW_KEY);
+        self.saved_state.rebind_staged_key(resolved);
         self
     }
 

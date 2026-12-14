@@ -96,7 +96,10 @@ pub(super) struct Shelf {
     pub(super) live_texels: u32,
     /// Previous frame's `live_texels` so mid-frame eviction prefers colder pages over active UI chrome.
     prev_live_texels: u32,
-    packed_texels: u32,
+    /// Most recent active frame's non-zero `live_texels`, retained across `Use::Idle` so idle
+    /// page-0 density checks distinguish densely populated pages from genuinely sparse tall pages.
+    last_active_live_texels: u32,
+    pub(super) packed_texels: u32,
 }
 
 impl Shelf {
@@ -112,6 +115,7 @@ impl Shelf {
             age,
             live_texels: 0,
             prev_live_texels: 0,
+            last_active_live_texels: 0,
             packed_texels: 0,
         }
     }
@@ -131,6 +135,7 @@ impl Shelf {
         self.age = age;
         self.live_texels = 0;
         self.prev_live_texels = 0;
+        self.last_active_live_texels = 0;
         self.packed_texels = 0;
     }
 
@@ -142,6 +147,11 @@ impl Shelf {
 
     pub(super) fn non_empty(&self) -> bool {
         self.x > 1 || self.y > 1 || self.h > 0
+    }
+
+    #[inline]
+    pub(super) fn last_active_live_texels(&self) -> u32 {
+        self.last_active_live_texels
     }
 
     /// Rows `[0, y1)` holding every glyph placed since the last reset, with the gutter below.
@@ -198,9 +208,13 @@ impl Shelf {
         } else {
             self.live_texels = self.live_texels.min(self.packed_texels);
         }
+        self.last_active_live_texels = self.last_active_live_texels.min(self.packed_texels);
     }
 
     pub(super) fn end_frame(&mut self) {
+        if self.live_texels != 0 {
+            self.last_active_live_texels = self.live_texels;
+        }
         self.prev_live_texels = self.live_texels;
         self.used = match self.used {
             Use::ThisFrame => Use::LastFrame,
@@ -258,6 +272,28 @@ impl Atlas {
         next_page_gen()
     }
 
+    /// Advances `resets` once and assigns fresh per-page eviction generations to every page set in
+    /// `page_mask` without advancing `page_clock`, so callers tracking either `page_gen`/`page_gens`
+    /// (`PaintKeep`, `TextQuads`) or `resets` / `global_clock` observe slot-level GPU mask eviction.
+    pub(in crate::atlas) fn note_evicted_slots_on_pages(&mut self, page_mask: u32) {
+        if page_mask == 0 {
+            return;
+        }
+        self.resets += 1;
+        let limit = self.page_count().min(MAX_OVERFLOW_PAGES);
+        for p in 0..limit {
+            if (page_mask & (1u32 << p)) == 0 {
+                continue;
+            }
+            let next_gen = self.alloc_page_gen();
+            if p == 0 {
+                self.page0_gen = next_gen;
+            } else if let Some(page) = self.pages.get_mut(p - 1) {
+                page.epoch = next_gen;
+            }
+        }
+    }
+
     pub(crate) fn evict_page(&mut self, page: usize) {
         let (mut blanks, mut outline_fills) = (0, false);
         self.map.retain(|_, v| {
@@ -271,7 +307,11 @@ impl Atlas {
         if blanks > MAX_BLANKS {
             self.map.retain(|_, v| !matches!(v, Residency::Blank));
         }
-        self.outline_fills = outline_fills;
+        self.clear_page_gpu_only(page);
+        if !outline_fills {
+            self.gpu_only_counts = [0; MAX_OVERFLOW_PAGES];
+            self.set_outline_fills(false);
+        }
         if let Some(queue) = self.fills.get_mut(page) {
             queue.clear();
         }

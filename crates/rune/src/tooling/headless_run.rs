@@ -309,13 +309,13 @@ thread_local! {
 
 /// Scopes [`headless_run`] updates to the current thread and restores the previous slot on drop
 /// (including during unwind).
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
 #[must_use = "hold the guard for the duration of the scoped headless run"]
 pub(crate) struct ScopedRunGuard {
     prev: Option<Option<&'static HeadlessRun>>,
 }
 
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
 impl ScopedRunGuard {
     pub(crate) fn enter() -> Self {
         let prev = SCOPED_RUN.with(|slot| slot.replace(Some(None)));
@@ -332,6 +332,16 @@ impl Drop for ScopedRunGuard {
     fn drop(&mut self) {
         SCOPED_RUN.with(|slot| slot.set(self.prev));
     }
+}
+
+/// Whether the current thread is inside a scoped fallible `try_run*` headless call rather than a
+/// process-level headless invocation.
+#[cfg_attr(
+    any(target_arch = "wasm32", test, not(any(feature = "tooling", all(debug_assertions, feature = "json")))),
+    allow(dead_code)
+)]
+pub(crate) fn is_scoped() -> bool {
+    SCOPED_RUN.with(std::cell::Cell::get).is_some()
 }
 
 /// The headless run this process is rendering, or None in a window. Set before the app's
@@ -351,6 +361,7 @@ pub fn headless_run() -> Option<&'static HeadlessRun> {
 /// Makes `run` the current headless run (thread-local inside a scoped `try_run*`, process-wide
 /// otherwise). Each run leaks its small description so earlier references stay valid; a process
 /// renders one run, or a few in tests.
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub(crate) fn publish(run: HeadlessRun) {
     let leaked: &'static HeadlessRun = Box::leak(Box::new(run));
     let scoped = SCOPED_RUN.with(|slot| {

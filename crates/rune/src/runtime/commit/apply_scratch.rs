@@ -9,11 +9,126 @@ pub(in crate::runtime) fn take_cleared<T>(v: &mut Vec<T>) -> Vec<T> {
     out
 }
 
+/// True when a brand-new `Mount::Initial` node carries no transform, blur, scale, rotation,
+/// group-opacity, live binding, loop, border-bottom, icon-turn, transition-motion override, or
+/// streaming text reveal, so `apply` can mount it directly via `Scene::insert_resting_child`
+/// without probing per-channel tracks.
+#[inline]
+pub(in crate::runtime::commit) fn is_plain_resting_mount(n: &Node) -> bool {
+    let cold_ok = n.cold.get().is_none_or(|c| {
+        c.static_scale == 1.0
+            && c.rare.get().is_none_or(|r| {
+                r.transition_motion.is_none()
+                    && r.transition_opacity_motion.is_none()
+                    && r.looping.is_none()
+                    && r.live.is_empty()
+            })
+    });
+    if !cold_ok {
+        return false;
+    }
+    let vis_ok = n.vis.cold.get().is_none_or(|vc| {
+        vc.group_opacity.is_none()
+            && vc.rare.get().is_none_or(|vr| {
+                vr.offset == [0.0; 2]
+                    && vr.rotate == 0.0
+                    && vr.rotate_y == 0.0
+                    && vr.rotate_x == 0.0
+                    && vr.blur == 0.0
+                    && vr.border_bottom.is_none()
+                    && vr.icon_turn == 0.0
+                    && vr.enter_delay == 0.0
+            })
+    });
+    vis_ok && n.text().is_none_or(|t| t.reveal < 0.0)
+}
+
+/// Resolves `parent_idx`'s `Scene` slot from the preorder `stack`, falling back to one
+/// `Scene::slot_of` lookup (and caching it on `stack`) when `parent_idx` was skipped.
+#[inline]
+pub(in crate::runtime::commit) fn resolve_parent_slot(
+    stack: &mut Vec<(usize, u32)>,
+    nodes: &[Node],
+    scene: &Scene,
+    parent_idx: Option<usize>,
+) -> Option<u32> {
+    let Some(p) = parent_idx else {
+        stack.clear();
+        return None;
+    };
+    while stack.last().is_some_and(|&(idx, _)| idx > p) {
+        stack.pop();
+    }
+    if let Some(&(_, slot)) = stack.last().filter(|&&(idx, _)| idx == p) {
+        return Some(slot);
+    }
+    let slot = scene.slot_of(nodes[p].id)?;
+    stack.push((p, slot));
+    Some(slot)
+}
+
+/// Pushes `(i, slot)` onto `stack` only when the next preorder node is a direct child of `i`.
+#[inline]
+pub(in crate::runtime::commit) fn push_parent_slot_if_needed(
+    stack: &mut Vec<(usize, u32)>,
+    nodes: &[Node],
+    i: usize,
+    slot: u32,
+) {
+    if nodes.get(i + 1).and_then(Node::parent) == Some(i) {
+        while stack.last().is_some_and(|&(idx, _)| idx >= i) {
+            stack.pop();
+        }
+        stack.push((i, slot));
+    }
+}
+
+/// Fast-path mount of a brand-new resting node in `apply`, clearing any stale transition-motion
+/// override, resolving its parent slot from `parent_slots`, inserting lazily via
+/// `Scene::insert_lazy_resting`, and recording its slot if its next preorder sibling is a child.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime::commit) fn mount_resting_child(
+    scene: &mut Scene,
+    parent_slots: &mut Vec<(usize, u32)>,
+    nodes: &[Node],
+    i: usize,
+    scene_rect: MRect,
+    fit_ride: f32,
+    rides_y: &[bool],
+) {
+    let n = &nodes[i];
+    let id = n.id;
+    scene.clear_transition_motion(id);
+    scene.clear_transition_opacity_motion(id);
+    let parent_idx = n.parent();
+    let parent_id = parent_idx.map(|p| nodes[p].id);
+    let pslot = resolve_parent_slot(parent_slots, nodes, scene, parent_idx);
+    let rv = if fit_ride != 0.0 && rides_y.get(i).copied().unwrap_or(false) { fit_ride } else { 0.0 };
+    let tr = n.cold.get().and_then(|c| c.transition.as_deref().copied());
+    let slot = scene.insert_lazy_resting(
+        id,
+        parent_id,
+        pslot,
+        scene_rect,
+        n.vis.opacity,
+        Corners(n.vis.radii()),
+        rune_motion::Color::TRANSPARENT,
+        tr,
+        n.vis_flags.ride_trailing(),
+        rv,
+    );
+    push_parent_slot_if_needed(parent_slots, nodes, i, slot);
+}
+
 /// Identity of a text layout released by `release_kept_layouts` before measuring, so `apply`
 /// can preserve paint epochs for rebuilt text nodes that kept the exact same cached layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::runtime) enum ReleasedLayoutId {
-    Single(crate::text::LayoutId),
+    Single {
+        id: Option<std::num::NonZeroU64>,
+        addr: usize,
+    },
     Paragraphs(std::num::NonZeroU64),
 }
 
@@ -26,6 +141,7 @@ pub(crate) struct ApplyScratch {
     pub(in crate::runtime) new_set: HashSet<NodeId>,
     pub(in crate::runtime) order: Vec<NodeId>,
     pub(in crate::runtime) order_seen: HashSet<NodeId>,
+    pub(in crate::runtime) resolved_margins: Vec<(f32, f32)>,
     pub(in crate::runtime) live_by_id: HashMap<NodeId, row_reorder::LiveRow>,
     pub(in crate::runtime) exit_parents: HashSet<NodeId>,
     pub(in crate::runtime) opened: Vec<NodeId>,
@@ -63,6 +179,12 @@ pub(crate) struct ApplyScratch {
     /// Reusable buffer for removed nodes needing `hover_pruned` notification; always cleared
     /// before `apply` returns so no old `Node`s or references are retained between commits.
     pub(in crate::runtime) pruned: Vec<Node>,
+    /// Reusable per-node `drew_nothing` flags for `apply` and `retire_removed_nodes`.
+    pub(in crate::runtime) drew_nothing: Vec<bool>,
+    /// Reusable set of previously unseen `NodeId`s for virtual-list re-entry.
+    pub(in crate::runtime) unseen_ids: HashSet<NodeId>,
+    /// Reusable preorder stack of `(node_idx, scene_slot)` for O(1) parent-slot resolution in `apply`.
+    pub(in crate::runtime) parent_slots: Vec<(usize, u32)>,
     /// What `unseen_before_and_after` works in.
     pub(in crate::runtime) unseen: crate::runtime::motion::unseen_presence::UnseenScratch,
     /// Sparse feature indices of the previously committed present tree, reused across memo spans.
@@ -79,18 +201,31 @@ pub(crate) struct ApplyScratch {
     pub(in crate::runtime) last_apply_scene_gen: Option<u64>,
     /// Commit-registered virtual-list ownership per enclosing scroll viewport (`scroll_path`).
     pub(in crate::runtime) virtual_scroll_owners: HashMap<NodeId, VirtualScrollOwner>,
+    /// Reusable per-commit map of removed node -> next surviving sibling for `plan_exit_slots`.
+    pub(in crate::runtime) exit_live_slots: HashMap<NodeId, NodeId>,
+    /// Double-buffer swap map for `finish_exit_slots` so `TreeState::exit_slots` retains capacity.
+    pub(in crate::runtime) exit_slots_prev: HashMap<NodeId, NodeId>,
+    /// Reusable `(old_parent_idx, new_parent_idx)` list for `plan_exit_slots`.
+    pub(in crate::runtime) exit_slot_parents: Vec<(usize, usize)>,
+    /// Reusable non-default sibling rank slots for single-parent `plan_exit_slots`.
+    pub(in crate::runtime) exit_next_ranked: Vec<((i16, u8), NodeId)>,
+    /// Reusable `old_parent_idx -> new_parent_idx` map for multi-parent `plan_exit_slots`.
+    pub(in crate::runtime) exit_parent_map: HashMap<usize, usize>,
+    /// Reusable `(old_parent_idx, rank) -> next_live_id` map for multi-parent `plan_exit_slots`.
+    pub(in crate::runtime) exit_next_by_parent: HashMap<(usize, (i16, u8)), NodeId>,
 }
 
 /// Registered virtual-list ownership for a scroll viewport (`scroll_path`), populated at commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::runtime) enum VirtualScrollOwner {
-    /// Exactly one live non-nested `virtual_rows` / `virtualize` child list is owned by this viewport.
+    /// Exactly one live non-nested `virtual_rows` / `virtualize` child list is directly owned by
+    /// this nearest enclosing viewport.
     Single {
         list_id: NodeId,
         list_path: Rc<str>,
     },
-    /// Multiple virtual lists, a nested virtual list, or a `virtual_items` container share or sit
-    /// beneath this scroll viewport (fail-closed against `PoseOnly`).
+    /// Multiple direct virtual lists, a nested virtual list sharing this viewport, or a
+    /// `virtual_items` container sit beneath this scroll viewport (fail-closed against `PoseOnly`).
     Invalid,
 }
 
@@ -141,6 +276,12 @@ impl CommitState {
     pub(crate) fn set_has_revealed(&mut self, revealed: bool) {
         self.apply_scratch.has_revealed = revealed;
     }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn unseen_sweep_runs(&self) -> u64 {
+        self.apply_scratch.unseen.sweep_runs
+    }
 }
 
 impl ApplyScratch {
@@ -155,6 +296,7 @@ impl ApplyScratch {
         shrink_clear(&mut self.order, 64);
         self.order_seen.clear();
         shrink_set(&mut self.order_seen, 64);
+        shrink_clear(&mut self.resolved_margins, 64);
         self.live_by_id.clear();
         crate::runtime::rest::shrink_map(&mut self.live_by_id, 64);
         self.exit_parents.clear();
@@ -181,11 +323,25 @@ impl ApplyScratch {
         shrink_clear(&mut self.released_layouts, 64);
         self.old_finder.rest();
         shrink_clear(&mut self.pruned, 16);
+        shrink_clear(&mut self.drew_nothing, 64);
+        self.unseen_ids.clear();
+        shrink_set(&mut self.unseen_ids, 64);
+        shrink_clear(&mut self.parent_slots, 64);
         self.unseen.rest();
         self.prev_summary.rest();
         self.next_summary.rest_clear();
         shrink_set(&mut self.entering_ids, 16);
         crate::runtime::rest::shrink_map(&mut self.virtual_scroll_owners, 16);
+        self.exit_live_slots.clear();
+        crate::runtime::rest::shrink_map(&mut self.exit_live_slots, 16);
+        self.exit_slots_prev.clear();
+        crate::runtime::rest::shrink_map(&mut self.exit_slots_prev, 16);
+        shrink_clear(&mut self.exit_slot_parents, 16);
+        shrink_clear(&mut self.exit_next_ranked, 16);
+        self.exit_parent_map.clear();
+        crate::runtime::rest::shrink_map(&mut self.exit_parent_map, 16);
+        self.exit_next_by_parent.clear();
+        crate::runtime::rest::shrink_map(&mut self.exit_next_by_parent, 16);
     }
 
     pub(in crate::runtime) fn estimated_bytes(&self) -> usize {
@@ -196,6 +352,7 @@ impl ApplyScratch {
             + self.new_set.capacity() * size_of::<NodeId>()
             + self.order.capacity() * size_of::<NodeId>()
             + self.order_seen.capacity() * size_of::<NodeId>()
+            + self.resolved_margins.capacity() * size_of::<(f32, f32)>()
             + self.live_by_id.capacity() * (size_of::<(NodeId, row_reorder::LiveRow)>() + 1)
             + self.exit_parents.capacity() * (size_of::<NodeId>() + 1)
             + self.opened.capacity() * size_of::<NodeId>()
@@ -219,9 +376,18 @@ impl ApplyScratch {
             + self.remap.capacity() * size_of::<Option<usize>>()
             + self.released_layouts.capacity() * size_of::<Option<(NodeId, ReleasedLayoutId)>>()
             + self.pruned.capacity() * size_of::<Node>()
+            + self.drew_nothing.capacity() * size_of::<bool>()
+            + self.unseen_ids.capacity() * (size_of::<NodeId>() + 1)
+            + self.parent_slots.capacity() * size_of::<(usize, u32)>()
             + self.entering_ids.capacity() * size_of::<NodeId>()
             + self.virtual_scroll_owners.capacity()
                 * (size_of::<(NodeId, VirtualScrollOwner)>() + 1)
+            + self.exit_live_slots.capacity() * (size_of::<(NodeId, NodeId)>() + 1)
+            + self.exit_slots_prev.capacity() * (size_of::<(NodeId, NodeId)>() + 1)
+            + self.exit_slot_parents.capacity() * size_of::<(usize, usize)>()
+            + self.exit_next_ranked.capacity() * size_of::<((i16, u8), NodeId)>()
+            + self.exit_parent_map.capacity() * (size_of::<(usize, usize)>() + 1)
+            + self.exit_next_by_parent.capacity() * (size_of::<((usize, (i16, u8)), NodeId)>() + 1)
             + self.prev_summary.estimated_bytes()
             + self.next_summary.estimated_bytes()
     }
@@ -274,8 +440,12 @@ impl RuntimeCore {
                                 *e.get_mut() = VirtualScrollOwner::Invalid;
                             }
                         }
-                    } else {
-                        owners.insert(sid, VirtualScrollOwner::Invalid);
+                        break;
+                    }
+                    owners.insert(sid, VirtualScrollOwner::Invalid);
+                    if idx != li && Some(sid) == resolved_scroll {
+                        saw_resolved_ancestor = true;
+                        break;
                     }
                 }
                 cur = nodes[idx].parent();
@@ -373,3 +543,163 @@ pub(in crate::runtime) fn clear_old_nodes(
     }
     old_nodes
 }
+
+/// True when `nodes[i]` has an immediately preceding in-flow sibling whose `prop::FRAME` is
+/// actively animating under matching reflow motion at a shared vertical edge, so `apply` must take
+/// the full mount path and call `scan::join_reflow_edge` instead of the resting fast path.
+#[inline]
+pub(in crate::runtime::commit) fn precedes_reflowing_sibling(
+    nodes: &[Node],
+    i: usize,
+    scene: &Scene,
+) -> bool {
+    let row = &nodes[i];
+    let Some(parent) = row.parent() else {
+        return false;
+    };
+    if i == parent + 1 || row.frame_motion.is_none() {
+        return false;
+    }
+    let mut j = i - 1;
+    while let Some(p) = nodes[j].parent().filter(|&p| p > parent) {
+        j = p;
+    }
+    let prev = &nodes[j];
+    prev.in_flow()
+        && prev.vis.reflow_motion
+        && prev.frame_motion == row.frame_motion
+        && (prev.local.bottom() - row.local.y).abs() <= 1e-3
+        && scene.store().is_animating(prev.id, prop::FRAME)
+}
+
+pub(in crate::runtime::commit) struct OffsetApply {
+    pub(in crate::runtime::commit) id: NodeId,
+    pub(in crate::runtime::commit) idx: usize,
+    pub(in crate::runtime::commit) node_count: usize,
+    pub(in crate::runtime::commit) tracing: bool,
+    pub(in crate::runtime::commit) first: bool,
+    pub(in crate::runtime::commit) was_present: bool,
+    pub(in crate::runtime::commit) was_exiting: bool,
+    pub(in crate::runtime::commit) riding: bool,
+    pub(in crate::runtime::commit) transform_quiet: bool,
+    pub(in crate::runtime::commit) rest_base_quiet: bool,
+    pub(in crate::runtime::commit) row_jump: f32,
+    pub(in crate::runtime::commit) reorder_jump: f32,
+    pub(in crate::runtime::commit) turn: Option<[[Spring; 2]; 2]>,
+    pub(in crate::runtime::commit) spring_l: Spring,
+    pub(in crate::runtime::commit) anim_l: Anim,
+}
+
+impl RuntimeCore {
+    /// Updates `prop::OFFSET` (including sequence resting lift, row-reorder slides, and landing
+    /// holds) and returns `(sequence_rest, sequence_playing)` for the rotation pass.
+    pub(in crate::runtime::commit) fn apply_node_offset(
+        &mut self,
+        node: &Node,
+        p: OffsetApply,
+        holds: &[(usize, f32)],
+        slid: &mut Vec<bool>,
+    ) -> (Option<rune_motion::Beat>, bool) {
+        let shift = node.vis.offset;
+        // A moving sequence plays on top of `El::offset` and `El::rotate`; between plays they
+        // aim at its resting pose so a change still springs (`step_loops_into_scene`). While
+        // the sequence actively plays, `step_loops_into_scene` owns both channels so an
+        // unrelated commit doesn't start a spring back toward `rest`.
+        let sequence_rest = match node.looping.as_deref().map(|l| l.kind) {
+            Some(rune_motion::LoopKind::Sequence(q)) if q.moves() => Some(q.rest()),
+            _ => None,
+        };
+        let sequence_playing = sequence_rest.is_some()
+            && !node.looping.as_deref().is_some_and(|l| l.held(self.reduced_motion))
+            && self.motion.loop_active(p.id, self.scene.store().node_time(p.id));
+        if p.tracing && !p.first && p.was_present && !p.was_exiting && node.instant_changes() && !p.riding {
+            self.note_landed_transforms(node, sequence_rest.map(|b| (b.translate, b.rotate)), sequence_playing, p.reorder_jump);
+        }
+        if (node.looping.is_none() || (sequence_rest.is_some() && !sequence_playing))
+            && !node.live.iter().any(|b| b.property == crate::live::Property::Offset)
+            && (shift != [0.0; 2] || p.reorder_jump != 0.0 || (p.was_present && self.scene.store().has(p.id, prop::OFFSET)))
+        {
+            let lift = sequence_rest.map_or([0.0; 2], |b| b.translate);
+            let to = rune_motion::Vec2::new(shift[0] + lift[0], shift[1] + lift[1]);
+            if (p.transform_quiet || self.reduced_motion) && p.reorder_jump == 0.0 {
+                if p.rest_base_quiet {
+                    self.scene.set(p.id, prop::OFFSET, to);
+                } else {
+                    self.set_or_complete_reduced(p.id, prop::OFFSET, to, rune_motion::Vec2::ZERO, node.vis.offset_motion.as_deref().copied());
+                }
+            } else if self.scene.store().target(p.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO) != to {
+                if p.row_jump != 0.0 {
+                    // The row starts from where it was drawn: a reordered row that drops its
+                    // offset slides into its new place.
+                    let now = self.scene.get(p.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+                    self.scene.set(p.id, prop::OFFSET, rune_motion::Vec2::new(now.x, now.y + p.row_jump));
+                    if slid.is_empty() { slid.resize(p.node_count, false); }
+                    slid[p.idx] = true;
+                }
+                if let Some([_, axes]) = p.turn {
+                    self.scene.animate_offset_axes(p.id, to, axes);
+                } else {
+                    self.scene.animate(p.id, prop::OFFSET, to, node.vis.offset_motion.as_deref().copied().unwrap_or_else(|| p.spring_l.into()));
+                }
+            } else if p.reorder_jump != 0.0 {
+                self.slide_reordered(p.id, p.reorder_jump, to, p.anim_l);
+                if slid.is_empty() { slid.resize(p.node_count, false); }
+                slid[p.idx] = true;
+            }
+        }
+        // Held at its landing width, it starts where its anchor child was drawn.
+        if let Some(&(_, dx)) = holds.iter().find(|h| h.0 == p.idx)
+            && node.looping.is_none()
+            && !node.live.iter().any(|b| b.property == crate::live::Property::Offset)
+        {
+            let now = self.scene.get(p.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+            self.scene.set(p.id, prop::OFFSET, rune_motion::Vec2::new(now.x + dx, now.y));
+            self.scene.animate(p.id, prop::OFFSET, rune_motion::Vec2::new(shift[0], shift[1]), node.vis.offset_motion.as_deref().copied().unwrap_or_else(|| p.spring_l.into()));
+            if slid.is_empty() { slid.resize(p.node_count, false); }
+            slid[p.idx] = true;
+        }
+        (sequence_rest, sequence_playing)
+    }
+}
+
+/// True when `i` is owned by an active vertical `GrowTrack` row (either as that in-flow row
+/// itself or as a descendant with no intervening out-of-flow or non-vertical virtual boundary),
+/// matching `apply_growth_stacks`:
+/// - excludes `.growth(...)` stacks backed by horizontal strips or 2D grids (`!v.uses_growth_rows()`);
+/// - excludes out-of-flow direct children of `.growth(...)` (`!nodes[row].in_flow()`);
+/// - excludes anchored overlays (`.above(...)`) and subtrees beneath an intervening out-of-flow
+///   or non-vertical virtual ancestor, while preserving a pinned backdrop leaf (such as Markdown's
+///   `tb` card background) inside an in-flow growth row.
+#[inline]
+pub(in crate::runtime::commit) fn in_vertical_growth_row(
+    nodes: &[Node],
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    i: usize,
+) -> bool {
+    let mut cur = i;
+    while let Some(p) = nodes[cur].parent() {
+        if nodes[cur].above.is_some() || (cur != i && !nodes[cur].in_flow()) {
+            return false;
+        }
+        if nodes[p].growth.is_some() {
+            let uses_growth = !nodes[p].virtual_list()
+                || virtuals
+                    .get(nodes[p].path.as_str())
+                    .is_none_or(crate::el::virtual_list::VirtualList::uses_growth_rows);
+            return nodes[cur].in_flow() && uses_growth;
+        }
+        if nodes[p].virtual_list()
+            && virtuals
+                .get(nodes[p].path.as_str())
+                .is_some_and(|v| !v.uses_growth_rows())
+        {
+            return false;
+        }
+        cur = p;
+    }
+    false
+}
+
+#[cfg(test)]
+#[path = "apply_scratch_tests.rs"]
+mod tests;

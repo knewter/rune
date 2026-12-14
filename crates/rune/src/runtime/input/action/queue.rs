@@ -88,13 +88,13 @@ impl RuntimeCore {
             | Action::SelectionChange(p, _)
             | Action::Press(p, ..)
             | Action::DoublePress(p, ..)
-            | Action::MiddlePress(p, _)
+            | Action::MiddlePress(p, ..)
             | Action::ModifiedPress(p, ..)
             | Action::AnyPress(p, ..)
             | Action::Link(p, ..)
             | Action::LinkSecondary(p, ..)
             | Action::LinkHover(p, ..)
-            | Action::SecondaryPress(p, _)
+            | Action::SecondaryPress(p, ..)
             | Action::Drag(p, ..)
             | Action::DragRepeat(p, ..)
             | Action::DragStart(p)
@@ -456,7 +456,17 @@ impl IntoIterator for ActionQueue {
 
 /// The handler an event goes to, when its `Tx::live_only` can keep the event from committing.
 /// Events Rune does its own work for (focus, editing, pastes, file drops) always commit.
+#[allow(dead_code)]
 pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static str> {
+    live_only_handler_for(action, false)
+}
+
+/// Like [`live_only_handler`], additionally returning `Some("on_ime")` when `app_ime` marks an
+/// IME action as targeting [`App::on_ime`](crate::App::on_ime) rather than a focused text field.
+pub(in crate::runtime) fn live_only_handler_for(
+    action: &Action,
+    app_ime: bool,
+) -> Option<&'static str> {
     Some(match action {
         Action::WindowFocus(_) => "on_window_focus",
         Action::AnimComplete { .. } => "on_anim_complete",
@@ -511,6 +521,12 @@ pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static 
         {
             "on_payload_hover"
         }
+        Action::Ime(_) | Action::FinishIme { .. } if app_ime => "on_ime",
+        Action::KeyboardEdit {
+            target: app_ime::KeyboardTarget::App { .. },
+            edit: app_ime::KeyboardEdit::Ime(_) | app_ime::KeyboardEdit::FinishComposition,
+        }
+        | Action::KeyboardClosed(app_ime::KeyboardTarget::App { .. }) => "on_ime",
         _ => return None,
     })
 }
@@ -534,7 +550,7 @@ pub(in crate::runtime) fn action_path(action: &Action) -> Option<&str> {
         | Action::Link(path, ..)
         | Action::LinkSecondary(path, ..)
         | Action::LinkHover(path, ..)
-        | Action::SecondaryPress(path, _)
+        | Action::SecondaryPress(path, ..)
         | Action::Drag(path, ..)
         | Action::DragRepeat(path, ..)
         | Action::DragStart(path)
@@ -560,9 +576,16 @@ pub(in crate::runtime) fn action_path(action: &Action) -> Option<&str> {
 }
 
 /// The handler an action runs, for the stall warning.
-#[cfg_attr(not(any(debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn handler_name(action: &Action) -> &'static str {
-    live_only_handler(action).unwrap_or(match action {
+    handler_name_for(action, false)
+}
+
+/// Like [`handler_name`], additionally naming [`App::on_ime`](crate::App::on_ime) when `app_ime`
+/// marks an IME action as targeting the app rather than a focused text field.
+#[cfg_attr(not(any(debug_assertions, test)), allow(dead_code))]
+pub(super) fn handler_name_for(action: &Action, app_ime: bool) -> &'static str {
+    live_only_handler_for(action, app_ime).unwrap_or(match action {
         Action::Physical(..) => "on_key",
         Action::FocusControl(_) | Action::HoverFocus(_) | Action::Focus(..) | Action::Blur | Action::HostBlur(_) => {
             "a focus change"

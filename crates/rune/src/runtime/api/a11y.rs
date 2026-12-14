@@ -52,6 +52,12 @@ impl<S: 'static> Runtime<S> {
 
     #[cfg(test)]
     #[inline(always)]
+    pub(crate) fn set_system_screen_reader(&mut self, active: bool) {
+        self.core_mut().set_system_screen_reader(active);
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
     pub(crate) fn a11y_changes(&self) -> crate::a11y::tree::Changes { self.core().a11y_changes() }
 
     #[cfg(test)]
@@ -65,9 +71,11 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn accessibility_tree(&self) -> accesskit::TreeUpdate { self.core().accessibility_tree() }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     #[inline(always)]
     pub fn accessibility_json(&self) -> serde_json::Value { self.core().accessibility_json() }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     #[inline(always)]
     pub fn a11y_json(&self) -> String { self.core().a11y_json() }
 

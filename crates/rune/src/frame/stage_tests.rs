@@ -354,6 +354,7 @@ fn headless_run_emits_correlated_frame_stages_and_frame_encoded() {
     let s_sink = stages.clone();
     let e_sink = encoded.clone();
     let app = App::new(AppSpec::new("stage-headless", (32.0, 24.0), || (), |_, _| el().child(text("hi"))))
+        .cpu_first(crate::CpuFirst::Off)
         .on_frame_stage(move |e| s_sink.borrow_mut().push(e.clone()))
         .on_frame_encoded(move |f| e_sink.borrow_mut().push((f.seq(), f.outcome())));
     let snap = std::env::temp_dir().join(format!("rune-stage-headless-{}.png", std::process::id()));
@@ -367,14 +368,23 @@ fn headless_run_emits_correlated_frame_stages_and_frame_encoded() {
     assert!(!encoded.is_empty());
     let stages = stages.borrow();
     assert!(stages.iter().any(|e| e.stage() == FrameStage::TextWarm && e.seq().is_none()));
+    assert!(encoded.iter().any(|&(seq, _)| seq == 2), "expected captured snap frame seq=2: {encoded:?}");
     for &(seq, outcome) in encoded.iter() {
         assert_eq!(outcome, FrameOutcome::Drawn);
         let frame_events: Vec<_> = stages.iter().filter(|e| e.seq() == Some(seq)).cloned().collect();
         assert_balanced(&frame_events, Some(seq));
-        for required in [FrameStage::Redraw, FrameStage::Runtime, FrameStage::Upload, FrameStage::Encode, FrameStage::Submit] {
+        let required: &[FrameStage] = if seq == 0 {
+            &[FrameStage::Redraw, FrameStage::Runtime, FrameStage::Paint]
+        } else if seq < 2 {
+            &[FrameStage::Redraw, FrameStage::Runtime]
+        } else {
+            // Settled capture frame takes IdlePaintSkip (Paint already ran on seq=0).
+            &[FrameStage::Redraw, FrameStage::Runtime, FrameStage::Motion, FrameStage::Upload, FrameStage::Encode, FrameStage::Submit]
+        };
+        for &stage in required {
             assert!(
-                frame_events.iter().any(|e| e.stage() == required && e.boundary() == StageBoundary::Begin),
-                "headless frame {seq} missing {required:?}: {frame_events:?}"
+                frame_events.iter().any(|e| e.stage() == stage && e.boundary() == StageBoundary::Begin),
+                "headless frame {seq} missing {stage:?}: {frame_events:?}"
             );
         }
     }
@@ -769,6 +779,140 @@ fn runtime_sub_stages_nest_cleanly_without_spurious_idle_input() {
                 .iter()
                 .any(|e| e.stage() == required && e.boundary() == StageBoundary::Begin),
             "interactive frame must emit {required:?}: {active:?}"
+        );
+    }
+}
+
+#[test]
+fn poll_stage_brackets_app_poll_and_non_committing_interaction_skips_commit_stage() {
+    let events = Rc::new(RefCell::new(Vec::<FrameStageEvent>::new()));
+    let sink = events.clone();
+    let mut app = App::new(spec()).on_frame_stage(move |e| sink.borrow_mut().push(e.clone()));
+    let obs = new_host_observability(app.observability.take(), Some("poll-test"));
+
+    fn noop_poll(_s: &mut u32, _t: f64, _tx: &mut crate::Tx) -> bool {
+        false
+    }
+    let mut rt = Runtime::new(
+        0u32,
+        |count, _| {
+            el().key("btn")
+                .size(80.0, 30.0)
+                .child(text(format!("count {count}")))
+        },
+        (160.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(noop_poll);
+
+    // Frame 0: initial commit + poll inside Runtime.
+    events.borrow_mut().clear();
+    {
+        let _scope = obs.scope_stages(Some(0));
+        let _rt = StageGuard::enter(FrameStage::Runtime);
+        rt.frame(0.0);
+    }
+    let frame0 = events.borrow().clone();
+    assert_balanced(&frame0, Some(0));
+    assert!(
+        frame0
+            .iter()
+            .any(|e| e.stage() == FrameStage::Poll && e.boundary() == StageBoundary::Begin),
+        "app poll must emit FrameStage::Poll: {frame0:?}"
+    );
+
+    // Frame 1: pointer hover over non-interactive box triggers interaction check without commit ->
+    // Poll must fire, and FrameStage::Commit must NOT fire when commits == commits0.
+    rt.pointer_move(10.0, 10.0);
+    events.borrow_mut().clear();
+    {
+        let _scope = obs.scope_stages(Some(1));
+        let _rt = StageGuard::enter(FrameStage::Runtime);
+        rt.frame(1.0 / 60.0);
+    }
+    let frame1 = events.borrow().clone();
+    assert_balanced(&frame1, Some(1));
+    assert!(
+        frame1
+            .iter()
+            .any(|e| e.stage() == FrameStage::Poll && e.boundary() == StageBoundary::Begin),
+        "poll frame must emit FrameStage::Poll: {frame1:?}"
+    );
+    assert!(
+        !frame1.iter().any(|e| e.stage() == FrameStage::Commit),
+        "non-committing interaction frame must not emit spurious FrameStage::Commit: {frame1:?}"
+    );
+}
+
+#[test]
+fn upload_decomposes_damage_occlude_and_layers_stages_cleanly() {
+    let events = Rc::new(RefCell::new(Vec::<FrameStageEvent>::new()));
+    let sink = events.clone();
+    let mut app = App::new(spec()).on_frame_stage(move |e| sink.borrow_mut().push(e.clone()));
+    let obs = new_host_observability(app.observability.take(), Some("upload-stages"));
+
+    // Explicit nesting contract: Damage, Occlude, and Layers nest cleanly inside Upload.
+    events.borrow_mut().clear();
+    {
+        let _scope = obs.scope_stages(Some(5));
+        let _up = StageGuard::enter(FrameStage::Upload);
+        {
+            let _dmg = StageGuard::enter(FrameStage::Damage);
+        }
+        {
+            let _occ = StageGuard::enter(FrameStage::Occlude);
+        }
+        {
+            let _lay = StageGuard::enter(FrameStage::Layers);
+        }
+    }
+    let staged = events.borrow().clone();
+    assert_balanced(&staged, Some(5));
+    for required in [
+        FrameStage::Upload,
+        FrameStage::Damage,
+        FrameStage::Occlude,
+        FrameStage::Layers,
+    ] {
+        assert!(
+            staged
+                .iter()
+                .any(|e| e.stage() == required && e.boundary() == StageBoundary::Begin),
+            "expected {required:?} in {staged:?}"
+        );
+    }
+
+    // Exercise real Renderer::prepare_ui when a headless wgpu adapter is available.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(gpu) = crate::render::Gpu::test_headless_wgpu() {
+        let mut renderer = crate::render::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+        let mut rt = Runtime::new(
+            (),
+            |_, _| el().size(80.0, 40.0).fill(crate::Color::WHITE),
+            (160.0, 120.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        events.borrow_mut().clear();
+        {
+            let _scope = obs.scope_stages(Some(6));
+            let _up = StageGuard::enter(FrameStage::Upload);
+            let paint = rt.core_mut().paint_buffers_mut();
+            renderer.prepare_ui(&gpu.device, &gpu.queue, paint.atlas, paint.instances, (160, 120));
+        }
+        let real_events = events.borrow().clone();
+        assert_balanced(&real_events, Some(6));
+        assert!(
+            real_events
+                .iter()
+                .any(|e| e.stage() == FrameStage::Occlude && e.boundary() == StageBoundary::Begin),
+            "Renderer::prepare_ui must emit FrameStage::Occlude: {real_events:?}"
+        );
+        assert!(
+            real_events
+                .iter()
+                .any(|e| e.stage() == FrameStage::Layers && e.boundary() == StageBoundary::Begin),
+            "Renderer::prepare_ui must emit FrameStage::Layers: {real_events:?}"
         );
     }
 }

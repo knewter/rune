@@ -191,6 +191,21 @@ impl requests::ScrollTables {
         self.wheel_lock.delta(now, dx, dy, mods, pending)
     }
 
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[inline]
+    pub(in crate::runtime) fn web_wheel_delta(
+        &mut self,
+        now: f64,
+        dx: f32,
+        dy: f32,
+        mods: crate::Mods,
+        pending: Option<Attempt>,
+        allow_flip: bool,
+    ) -> bool {
+        self.drop_holds();
+        self.wheel_lock.delta_with_flip(now, dx, dy, mods, pending, allow_flip)
+    }
+
     #[inline]
     pub(super) fn wheel_began_at(&mut self, now: f64, queued: bool, pending: Option<Attempt>) {
         let active = !matches!(self.wheel_lock.owner(), WheelOwner::Unpicked { .. });
@@ -204,9 +219,21 @@ impl requests::ScrollTables {
         self.wheel_lock.ended_at(now, cancelled);
     }
 
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[inline]
+    pub(in crate::runtime) fn restart_wheel_unphased(
+        &mut self,
+        now: f64,
+        mods: crate::Mods,
+        pending: Option<Attempt>,
+    ) {
+        self.wheel_lock.restart_unphased(now, mods, pending);
+    }
+
     #[inline]
     pub(super) fn wheel_lost(&mut self, pending: Option<Attempt>) {
         self.wheel_lock.lost(pending);
+        self.clear_web_wheel_claim();
         for st in self.scrolls.values_mut() {
             st.hand.clear();
         }
@@ -566,6 +593,8 @@ impl RuntimeCore {
                 rune_motion::Vec2::new(delta as f32, 0.0),
                 moved,
             );
+        } else if moved && self.paint.has_presenter() {
+            self.request_lazy_pose_arm_for_passthrough_wheel(id);
         }
     }
 
@@ -581,6 +610,10 @@ impl RuntimeCore {
         let Some(id) = self.scroll_at_axis(x, y, true) else {
             return;
         };
+        self.interrupt_scroll_coast(Some((id, true)));
+        if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+            st.clear_fling_axis(0);
+        }
         if let Some(v) = self
             .scroll
             .scrolls
@@ -591,6 +624,20 @@ impl RuntimeCore {
                 && let Some(st) = self.scroll.scrolls.get_mut(&id)
             {
                 st.x.motion = XMotion::Momentum(v);
+            }
+            if vx != 0.0
+                && let Some(bridge) = self.paint.present.as_deref_mut()
+                && bridge
+                    .pose_state()
+                    .armed_or_pending()
+                    .is_some_and(|armed| armed.root_node != id)
+            {
+                bridge.clear_lazy_pose_arm();
+                let _ = bridge.invalidate_pose(
+                    crate::present::PoseRejectReason::ScrollChainHandoff,
+                    None,
+                    rune_motion::Vec2::ZERO,
+                );
             }
             if vx != 0.0 && self.tracks_hand_scroll_hover() {
                 let now = self.now_clock();

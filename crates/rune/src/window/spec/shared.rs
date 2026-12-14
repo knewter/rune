@@ -67,6 +67,8 @@ pub struct SharedWindowSpec<S: 'static> {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) vsync: Option<bool>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) present_mode: Option<wgpu::PresentMode>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) ambient_period: Option<Option<std::time::Duration>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) unfocused_period: Option<Option<std::time::Duration>>,
@@ -178,7 +180,7 @@ impl<S: 'static> SharedWindowSpec<S> {
             windows_window: WindowsWindowOptions::default(), resize_edges: ResizeEdges::Auto,
             transient: TransientSpec::default(), chrome: Chrome::DEFAULT, titlebar: None,
             color_scheme: ColorScheme::System, window_backdrop: WindowBackdrop::None,
-            srgb_blend: None, font_smoothing: None, vsync: None, ambient_period: None,
+            srgb_blend: None, font_smoothing: None, vsync: None, present_mode: None, ambient_period: None,
             unfocused_period: None, prewarm_shaders: None, resize_anchor: ResizeAnchor::TopLeft, aspect_ratio: None,
             fit_content_height: false, open_inactive: false, keep_running: false,
             on_created: None, on_ready: None, on_frame_encoded: None, on_frame_presented: None,
@@ -188,6 +190,28 @@ impl<S: 'static> SharedWindowSpec<S> {
 
     /// This window's unique key.
     pub fn key(&self) -> &str { &self.key }
+
+    /// Controls swap-chain vsync on desktop platforms (macOS, Windows, Linux/BSD), like
+    /// [`App::vsync`](crate::App::vsync) (defaults to the primary app's setting). Clears any
+    /// inherited or earlier [`Self::present_mode`] override for this window. Ignored on iOS,
+    /// Android, and the web.
+    pub fn vsync(mut self, enabled: bool) -> Self {
+        self.vsync = Some(enabled);
+        self.present_mode = None;
+        self
+    }
+
+    /// Requests an explicit swap-chain presentation mode (`wgpu::PresentMode`) for this window,
+    /// like [`App::present_mode`](crate::App::present_mode) (defaults to the primary app's
+    /// setting). Updates [`Self::vsync`] to stay consistent.
+    pub fn present_mode(mut self, mode: wgpu::PresentMode) -> Self {
+        self.present_mode = Some(mode);
+        self.vsync = Some(!matches!(
+            mode,
+            wgpu::PresentMode::AutoNoVsync | wgpu::PresentMode::Immediate
+        ));
+        self
+    }
 
     spec_setters! { @set
         /// Replaces this window's initial logical content size.
@@ -214,10 +238,7 @@ impl<S: 'static> SharedWindowSpec<S> {
         srgb_blend(enabled: bool) => srgb_blend;
         /// Overrides font smoothing for this window (defaults to the primary app's setting).
         font_smoothing(mode: FontSmoothing) => font_smoothing;
-        /// Controls swap-chain vsync on desktop platforms (macOS, Windows, Linux/BSD), like
-        /// [`App::vsync`](crate::App::vsync) (defaults to the primary app's setting). Ignored on
-        /// iOS, Android, and the web.
-        vsync(enabled: bool) => vsync;
+
         /// Locks the content aspect ratio during user and programmatic resizes.
         aspect_ratio(ratio: (f32, f32)) => aspect_ratio;
         /// Optional per-frame poll callback for this window. Returning `true` rebuilds every window
@@ -241,8 +262,17 @@ impl<S: 'static> SharedWindowSpec<S> {
         /// Runs when the system wall clock, time zone, or sleep/wake boundary changes, like
         /// [`App::on_clock_change`](crate::App::on_clock_change).
         on_clock_change(f: fn(&mut S, crate::ClockChangeKind, &mut Tx)) => on_clock_change;
-        /// Handles IME events for a custom editor in this window.
-        on_ime(f: fn(&mut S, &Ime, &mut Tx) -> bool) => on_ime;
+    }
+
+    /// Handles IME events for a custom editor in this window.
+    #[inline]
+    pub fn on_ime(mut self, f: fn(&mut S, &Ime, &mut Tx) -> bool) -> Self {
+        crate::runtime::hooks::register_edit();
+        self.on_ime = Some(f);
+        self
+    }
+
+    spec_setters! { @opt
         /// Handles predictive back gesture events in this window, like [`App::on_back_gesture`](crate::App::on_back_gesture).
         on_back_gesture(f: fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool) => on_back_gesture;
         /// Intercepts user-initiated close requests on this window.
@@ -294,19 +324,24 @@ impl<S: 'static> SharedWindowSpec<S> {
         /// (`Runtime::window_key` identifies this window), like
         /// [`App::on_frame_drawn`](crate::App::on_frame_drawn).
         on_frame_drawn(f: impl FnMut(&crate::Runtime<S>) + Send + 'static) => on_frame_drawn;
-        /// Draws every frame of this shared window (and headless / virtual-desktop renders) through
-        /// `compositor` instead of Rune's default pass, sharing the app's `wgpu` device when its
-        /// requested [`Compositor::features`](crate::Compositor::features) and surface alpha mode are
-        /// satisfied (see [`compose`](crate::compose)).
-        ///
-        /// Closing an ephemeral shared window (without [`Self::keep_running`]) calls
-        /// [`Compositor::release_gpu`](crate::Compositor::release_gpu) on this window's compositor and
-        /// drops it without affecting the primary window's compositor or shared GPU device.
-        ///
-        /// Requires `Send` so [`SharedWindowSpec`] stays `Send` for
-        /// [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window). On `wasm32`,
-        /// shared native windows are unsupported.
-        compositor(compositor: impl crate::compose::Compositor<S> + Send) => compositor;
+    }
+
+    /// Draws every frame of this shared window (and headless / virtual-desktop renders) through
+    /// `compositor` instead of Rune's default pass, sharing the app's `wgpu` device when its
+    /// requested [`Compositor::features`](crate::Compositor::features) and surface alpha mode are
+    /// satisfied (see [`compose`](crate::compose)).
+    ///
+    /// Closing an ephemeral shared window (without [`Self::keep_running`]) calls
+    /// [`Compositor::release_gpu`](crate::Compositor::release_gpu) on this window's compositor and
+    /// drops it without affecting the primary window's compositor or shared GPU device.
+    ///
+    /// Requires `Send` so [`SharedWindowSpec`] stays `Send` for
+    /// [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window). On `wasm32`,
+    /// shared native windows are unsupported.
+    pub fn compositor(mut self, compositor: impl crate::compose::Compositor<S> + Send) -> Self {
+        crate::gpu::register_metal_wgsl_compiler();
+        self.compositor = Some(Box::new(compositor));
+        self
     }
 
     spec_setters! { @map
@@ -411,6 +446,7 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// their first use, overriding the list inherited from [`App::prewarm_shaders`](crate::App::prewarm_shaders). Ignored on
     /// `wasm32`.
     pub fn prewarm_shaders(mut self, specs: impl IntoIterator<Item = crate::ShaderSpec>) -> Self {
+        crate::runtime::hooks::register_shader();
         self.prewarm_shaders = Some(rune_render::element_shader::dedup_prewarm_specs(specs));
         self
     }

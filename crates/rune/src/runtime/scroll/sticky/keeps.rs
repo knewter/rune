@@ -52,6 +52,10 @@ pub(in crate::runtime) struct Hold {
     /// `follow_keeps` consumes that step so subsequent stationary compensations still record
     /// `SnapPhase::AnchorShift`.
     pub just_finished_give: bool,
+    /// Countdown (2 -> 1 -> 0) set when a shutting fold lands (`GrowTrack::moving()` flips
+    /// `true -> false`), covering the landing frame plus at most 1 post-landing frame for a
+    /// `-1/64 pt` snapped residual before unconditionally dropping to `0`.
+    pub just_finished_shut_frames: u8,
 }
 
 /// One `Tx::scroll_into_view` or `Tx::scroll_center` request that follows its target while the
@@ -109,6 +113,7 @@ impl RuntimeCore {
             path: self.tree.nodes[h].path.to_string(),
             inset: keep_y(&self.paint.drawn, &self.paint.drawn_scale, h, s),
             just_finished_give: false,
+            just_finished_shut_frames: 0,
         });
         Keep {
             path: self.tree.nodes[i].path.to_string(),
@@ -153,7 +158,7 @@ impl RuntimeCore {
         let v = self.commit.virtuals.get(v_path)?;
         if v.horizontal { return None; }
         let idx = v.index_of(row_key)?;
-        Some(f64::from(v.top) + f64::from(v.pad_top) + v.item_offset(idx) + f64::from(*in_row))
+        Some(v.top + f64::from(v.pad_top) + v.item_offset(idx) + f64::from(*in_row))
     }
 
     fn resolve_keep_target(&self, k: &mut Keep, s: usize) -> ResolvedKeep {
@@ -255,6 +260,22 @@ impl RuntimeCore {
             if self.paint.drawn_scale_at(s) <= 1e-4 { continue; }
             let delta = keep_y(&self.paint.drawn, &self.paint.drawn_scale, i, s) - k.was;
             let giving = k.hold.as_ref().is_some_and(|h| h.just_finished_give || self.fold_header_giving(&h.path));
+            let hold_clamped = delta < 0.0
+                && k.hold.as_ref().is_some_and(|h| {
+                    if h.just_finished_shut_frames >= 2 {
+                        delta.abs() <= 1.0 / 32.0
+                            || self.live_index(&h.path).is_some_and(|hi| {
+                                keep_y(&self.paint.drawn, &self.paint.drawn_scale, hi, s) <= h.inset - 1.0 / 64.0
+                            })
+                    } else if h.just_finished_shut_frames == 1 {
+                        delta.abs() <= 1.0 / 32.0
+                    } else {
+                        self.fold_header_shut(&h.path)
+                            && self.live_index(&h.path).is_some_and(|hi| {
+                                keep_y(&self.paint.drawn, &self.paint.drawn_scale, hi, s) <= h.inset - 1.0 / 64.0
+                            })
+                    }
+                });
             if delta.abs() < 1.0 / 64.0 {
                 // An explicit `Tx::keep_on_screen` whose fold gave way has exhausted all slack
                 // below the viewport; re-arm `stick_bottom` if `step_scroll` already clamped
@@ -288,16 +309,20 @@ impl RuntimeCore {
             }
             st.kept += actual;
             st.offset = to;
-            if !giving {
+            if !giving && !hold_clamped {
                 st.note_anchor_shift(actual);
+            } else {
+                st.frame_keep_y += actual;
             }
             st.keep_land(stick && (!growing || end_clamped) && (delta >= 0.0 || (k.explicit && giving)));
             st.keep_moved();
             st.note_source(crate::ScrollSource::Programmatic);
             moved = true;
         }
-        // Clear one-shot final give_way descent markers once this pass has consumed them so any
-        // subsequent stationary anchor shifts while another animation holds the keep stay anchored.
+        // Clear one-shot final give_way marker once this pass has consumed it so subsequent
+        // stationary anchor shifts while another animation holds the keep stay anchored.
+        // `just_finished_shut_frames` stays unchanged across same-frame `follow_keeps` retries and
+        // is decremented once per frame by `clear_finished_shut_holds()` once the loop exits.
         for k in self.scroll.requests.keeps_mut() {
             if let Some(h) = &mut k.hold {
                 h.just_finished_give = false;
@@ -383,6 +408,25 @@ impl RuntimeCore {
         moved
     }
 
+    /// Decrements `Hold::just_finished_shut_frames` once per frame after the `follow_keeps`
+    /// compensation loop finishes, bounding post-landing suppression to at most 1 frame.
+    #[inline]
+    pub(in crate::runtime) fn clear_finished_shut_holds(&mut self) {
+        if !self.scroll.requests.has_keeps() {
+            return;
+        }
+        let mut requests = std::mem::take(&mut self.scroll.requests);
+        for k in requests.keeps_mut() {
+            if let Some(h) = &mut k.hold
+                && h.just_finished_shut_frames > 0
+                && !self.fold_hold_spine_moving(&h.path, &k.viewport)
+            {
+                h.just_finished_shut_frames = h.just_finished_shut_frames.saturating_sub(1);
+            }
+        }
+        self.scroll.requests = requests;
+    }
+
     /// A user or explicit scroll ends the holds and reveals that would pull the view back.
     #[inline]
     pub(in crate::runtime) fn drop_scroll_holds(&mut self) {
@@ -391,22 +435,85 @@ impl RuntimeCore {
 
     /// Colour, hover or decorative motion must not extend the anchor's lifetime.
     pub(in crate::runtime) fn finish_keeps(&mut self) {
-        if self.scroll.requests.is_empty() { return; }
+        if self.scroll.requests.is_empty() {
+            return;
+        }
         let mut requests = std::mem::take(&mut self.scroll.requests);
-        let animating = |viewport: &str| self.tree.nodes.iter().any(|n| {
-            let within = n.path == viewport || (n.path.starts_with(viewport)
-                && n.path.as_bytes().get(viewport.len()) == Some(&b'/'));
-            within && (self.scene.store().is_animating(n.id, prop::FRAME)
-                || self.scene.store().is_animating(n.id, prop::TRAVEL)
-                || self.motion.grows.get(&n.id).is_some_and(|g| g.moving())
-                || self.scroll.scrolls.get(&n.id).is_some_and(|st| st.slack.height() != 0.0 || st.slack.moving()))
-        });
-        let gliding = |viewport: &str| self.tree.path_ids.get(viewport)
-            .and_then(|id| self.scroll.scrolls.get(id))
-            .is_some_and(|st| st.glide().is_some());
+        let store = self.scene.store();
+        let nodes = &self.tree.nodes;
+        let node_index = &self.tree.node_index;
+        let index_valid = node_index.len() == nodes.len();
+        let has_scene_active = store.active_len() > 0;
+        let has_moving_grows = self.motion.grows.values().any(|g| g.moving());
+        let has_slack_scrolls = self
+            .scroll
+            .scrolls
+            .values()
+            .any(|st| st.slack.height() != 0.0 || st.slack.moving());
+        let path_within = |path: &str, viewport: &str| {
+            path == viewport
+                || (path.starts_with(viewport)
+                    && path.as_bytes().get(viewport.len()) == Some(&b'/'))
+        };
+        let animating = |viewport: &str| {
+            if !has_scene_active && !has_moving_grows && !has_slack_scrolls {
+                return false;
+            }
+            if !index_valid {
+                return nodes.iter().any(|n| {
+                    path_within(n.path.as_str(), viewport)
+                        && (store.is_animating(n.id, prop::FRAME)
+                            || store.is_animating(n.id, prop::TRAVEL)
+                            || self.motion.grows.get(&n.id).is_some_and(|g| g.moving())
+                            || self
+                                .scroll
+                                .scrolls
+                                .get(&n.id)
+                                .is_some_and(|st| st.slack.height() != 0.0 || st.slack.moving()))
+                });
+            }
+            let vp_id = self.tree.path_ids.get(viewport).copied();
+            let id_within = |id: NodeId| {
+                if vp_id == Some(id) {
+                    return node_index
+                        .get(&id)
+                        .and_then(|&idx| nodes.get(idx))
+                        .is_some_and(|n| n.path == viewport);
+                }
+                node_index
+                    .get(&id)
+                    .and_then(|&idx| nodes.get(idx))
+                    .is_some_and(|n| path_within(n.path.as_str(), viewport))
+            };
+            (has_scene_active
+                && store.active().any(|(id, prop_id)| {
+                    (prop_id == prop::FRAME.id || prop_id == prop::TRAVEL.id) && id_within(id)
+                }))
+                || (has_moving_grows
+                    && self
+                        .motion
+                        .grows
+                        .iter()
+                        .any(|(&id, g)| g.moving() && id_within(id)))
+                || (has_slack_scrolls
+                    && self.scroll.scrolls.iter().any(|(&id, st)| {
+                        (st.slack.height() != 0.0 || st.slack.moving()) && id_within(id)
+                    }))
+        };
+        let gliding = |viewport: &str| {
+            self.tree
+                .path_ids
+                .get(viewport)
+                .and_then(|id| self.scroll.scrolls.get(id))
+                .is_some_and(|st| st.glide().is_some())
+        };
         // A glide keeps its reveal until it lands; otherwise a reveal lasts while its viewport's
         // subtree moves with its target in it.
-        requests.step(requests::Finish { animating, gliding, mounted: |r: &Reveal| self.reveal_mounted(r) });
+        requests.step(requests::Finish {
+            animating,
+            gliding,
+            mounted: |r: &Reveal| self.reveal_mounted(r),
+        });
         self.scroll.requests = requests;
     }
 

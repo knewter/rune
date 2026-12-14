@@ -127,9 +127,7 @@ impl Layers {
                 mix_words(&mut h1, &mut h2, &words);
                 depth += 1;
             } else if let Disposition::InlineCutout(slot) = disp {
-                let Some(draw) = self.inline_cutouts.get(slot as usize) else {
-                    return None;
-                };
+                let draw = self.inline_cutouts.get(slot as usize)?;
                 if !draw.layer_clip.iter().all(|v| v.is_finite()) {
                     return None;
                 }
@@ -205,7 +203,7 @@ impl Layers {
         false
     }
 
-    fn layer_effect_sig(&self, index: usize, l: &Layer, is_sfb: bool) -> Option<(u64, u64)> {
+    pub(crate) fn layer_effect_sig(&self, index: usize, l: &Layer, is_sfb: bool) -> Option<(u64, u64)> {
         use crate::damaged::{f32_bits, f32x4_bits, mix_words};
         let has_any = l.shader.is_some()
             || l.mask.is_some()

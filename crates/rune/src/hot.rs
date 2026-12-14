@@ -8,6 +8,24 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+mod library;
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+mod slot;
+
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+pub use library::{
+    CDYLIB_CONTROL_ENV, CDYLIB_DIR_ENV, HOT_DESCRIPTOR_SYMBOL, HOT_VIEW_SYMBOL, HotLibrary,
+    HotLibraryError, KEEP_GENERATIONS, StagedCdylib, cdylib_extension, cleanup_stale_generations,
+    latest_staged_cdylib, parse_shadow_generation, send_restart_required, shadow_filename,
+    shadow_filename_for, take_staged_cdylib,
+};
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+pub use slot::{
+    HOT_ABI_VERSION, HotAbiDescriptor, HotAbiMismatch, HotViewSlot, HotViewTable,
+    RUNE_DYLIB_ABI_FINGERPRINT, RUNE_DYLIB_ABI_HASH, ReloadOutcome, dylib_abi_hash,
+};
+
 use crate::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
 use crate::runtime::{AppDriver, Env, RuntimeCore, Waker};
 use crate::tooling::{AppSpec, Args, path_error, runtime_for_configured, tree_json_core};
@@ -190,13 +208,17 @@ fn hub() -> &'static Hub {
     let hub = HUB.get_or_init(|| { fresh = true; Hub::default() });
     if fresh {
         subsecond::register_handler(Arc::new(|| hub.patched()));
-        connect();
+        connect(hub);
     }
     hub
 }
 
 #[allow(unsafe_code)]
-fn connect() {
+fn connect(hub: &'static Hub) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if library::connect_cdylib_listener(hub) {
+        return;
+    }
     // dioxus-devtools reads the same variables and connects silently, or not at all.
     let var = rune_core::env::var;
     let Some(addr) = var("DIOXUS_DEVSERVER_IP").zip(var("DIOXUS_DEVSERVER_PORT"))
@@ -282,12 +304,21 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 fn publish_snapshot(png: &Path, pixels: &[u8], tree: &Value, (w, h): (u32, u32)) -> Result<(), String> {
     let temp = png.with_extension("tmp.png");
     if let Some(parent) = temp.parent() { std::fs::create_dir_all(parent).map_err(|e| path_error(parent, &e))?; }
-    let file = std::fs::File::create(&temp).map_err(|e| path_error(&temp, &e))?;
-    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w, h);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder.set_compression(png::Compression::Fastest);
-    encoder.write_header().map_err(|e| path_error(&temp, &e))?.write_image_data(pixels).map_err(|e| path_error(&temp, &e))?;
+    #[cfg(feature = "png")]
+    {
+        let file = std::fs::File::create(&temp).map_err(|e| path_error(&temp, &e))?;
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fastest);
+        encoder.write_header().map_err(|e| path_error(&temp, &e))?.write_image_data(pixels).map_err(|e| path_error(&temp, &e))?;
+    }
+    #[cfg(not(feature = "png"))]
+    {
+        let bytes = rune_transfer::drag_out::encode_png_stored(w, h, pixels)
+            .ok_or_else(|| path_error(&temp, &"invalid PNG dimensions or RGBA buffer"))?;
+        std::fs::write(&temp, bytes).map_err(|e| path_error(&temp, &e))?;
+    }
     std::fs::rename(&temp, png).map_err(|e| path_error(png, &e))?;
     let json = serde_json::to_vec_pretty(tree).map_err(|e| path_error(png, &e))?;
     let json_path = png.with_extension("json");
@@ -411,6 +442,7 @@ fn headless_core(
             renderer.set_layer_motion_blurs(core.layer_motion_blurs());
             renderer.set_layer_scroll_fade_blurs(core.layer_scroll_fade_blurs());
             renderer.set_layer_drop_shadows(core.layer_drop_shadows());
+            renderer.set_presence_blur_cohort(core.presence_blur_cohort());
             renderer.set_backdrop_filters(core.backdrop_filters());
             renderer.prepare_ui(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, (w, h));
             let mut enc = gpu.device.create_command_encoder(&Default::default());

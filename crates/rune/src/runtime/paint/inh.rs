@@ -458,8 +458,8 @@ pub(in crate::runtime::paint) fn quantize_px_f64(v: f64) -> f32 {
 }
 
 /// Quantizes `(rigid_y + err) * scale + snap_phase + snap_phase_err` onto the 1/64 px grid,
-/// keeping the exact legacy `f32` expression when both residuals are zero so `PaintKeep`
-/// scroll-shift agrees bit-for-bit.
+/// keeping the exact legacy `f32` expression when all phase and error terms are zero so
+/// `PaintKeep` scroll-shift agrees bit-for-bit.
 #[inline]
 pub(in crate::runtime::paint) fn quantize_rigid_y(
     rigid_y: f32,
@@ -468,8 +468,8 @@ pub(in crate::runtime::paint) fn quantize_rigid_y(
     snap_phase_err: f64,
     scale: f32,
 ) -> f32 {
-    if err == 0.0 && snap_phase_err == 0.0 {
-        pixel_snap::quantize_px(rigid_y * scale + snap_phase)
+    if err == 0.0 && snap_phase == 0.0 && snap_phase_err == 0.0 {
+        pixel_snap::quantize_px(rigid_y * scale)
     } else {
         quantize_px_f64(
             (f64::from(rigid_y) + err) * f64::from(scale)
@@ -599,6 +599,7 @@ pub(in crate::runtime) fn inh_keys(
     let base_default = is_default_cold || {
         let mut b = *c;
         (b.snap_steady[0], b.snap_contain[0]) = (0.0, 0.0);
+        (b.group_rect, b.fade_origin, b.paint_fade_origin) = (DEFAULT_GROUP_RECT, NO_CLIP, NO_CLIP);
         b.eq_sans_clip_spill(&InhCold::DEFAULT)
     };
     if base_default {
@@ -770,15 +771,15 @@ impl state::PaintState {
         }
     }
 
-    /// Stores `cold` in `self.inh_cold` (1-based), returning `0` when equal to `InhCold::DEFAULT`
-    /// and reusing `parent_cold` when unchanged from the parent.
+    /// Stores `cold` in `self.inh_cold` (1-based), returning `0` for `DEFAULT` and reusing
+    /// `parent_cold` or a recent matching tail entry.
     #[inline]
     pub(in crate::runtime) fn store_inh_cold(&mut self, parent_cold: u32, cold: InhCold) -> u32 {
-        if cold == InhCold::DEFAULT {
-            return 0;
-        }
-        if parent_cold != 0 && self.inh_cold.get(parent_cold as usize - 1) == Some(&cold) {
-            return parent_cold;
+        if cold == InhCold::DEFAULT { return 0; }
+        if parent_cold != 0 && self.inh_cold.get(parent_cold as usize - 1) == Some(&cold) { return parent_cold; }
+        let start = self.inh_cold.len().saturating_sub(8);
+        if let Some(off) = self.inh_cold[start..].iter().rposition(|c| *c == cold) {
+            return (start + off) as u32 + 1;
         }
         let idx = self.inh_cold.len() as u32 + 1;
         self.inh_cold.push(cold);

@@ -112,6 +112,7 @@ struct LayerHostCore {
     wide_color: bool,
     wide_color_blend: crate::WideColorBlend,
     wide_color_depth: crate::WideColorDepth,
+    frame_latency: Option<u32>,
     surface_health: EmbedSurfaceHealth,
     #[cfg(target_os = "android")]
     has_presented: bool,
@@ -157,11 +158,13 @@ impl LayerHostCore {
         wide_color_blend: crate::WideColorBlend,
         wide_color_depth: crate::WideColorDepth,
         transparent: bool,
+        frame_latency: Option<u32>,
         unsupported_msg: &'static str,
     ) -> Result<(wgpu::SurfaceConfiguration, embed_frame::EmbedViewport, bool), EmbedError> {
         let vp = embed_frame::sanitize_embed_viewport(viewport, scale, gpu.device.limits().max_texture_dimension_2d);
-        let (mut config, _) = crate::window::surface_config_with_blend(
-            surface, &gpu.adapter, vp.px, requested_srgb_blend, false, wide_color, wide_color_blend, true,
+        let resolved_latency = crate::window::frame_latency(frame_latency);
+        let (mut config, _) = crate::window::surface_config_with_latency(
+            surface, &gpu.adapter, vp.px, requested_srgb_blend, false, wide_color, wide_color_blend, true, resolved_latency,
         )
         .ok_or_else(|| EmbedError::Surface(unsupported_msg.to_owned()))?;
         #[cfg(target_vendor = "apple")]
@@ -191,7 +194,8 @@ impl LayerHostCore {
         wide_color_blend: crate::WideColorBlend,
         wide_color_depth: crate::WideColorDepth,
         transparent: bool,
-    ) -> Result<(Self, (f32, f32), f32, Instant), EmbedError> {
+        frame_latency: Option<u32>,
+    ) -> Result<(Box<Self>, (f32, f32), f32, Instant), EmbedError> {
         let target_format = crate::window::blend_target(config.format, srgb_blend);
         #[cfg(target_os = "android")]
         let mut renderer = match crate::platform::android::prewarm::take_renderer(&gpu, target_format) {
@@ -203,7 +207,7 @@ impl LayerHostCore {
         renderer.attach_gpu(&gpu);
         renderer.set_srgb_blend(srgb_blend);
         let now = crate::time::now();
-        let core = Self {
+        let core = Box::new(Self {
             gpu,
             surface: Some(AttachedSurface { surface, config, #[cfg(target_vendor = "apple")] copy_src: Default::default() }),
             renderer,
@@ -214,6 +218,7 @@ impl LayerHostCore {
             wide_color,
             wide_color_blend,
             wide_color_depth,
+            frame_latency,
             surface_health: EmbedSurfaceHealth::default(),
             #[cfg(target_os = "android")]
             has_presented: false,
@@ -231,7 +236,7 @@ impl LayerHostCore {
             #[cfg(target_os = "android")]
             translucent: false,
             presented: None,
-        };
+        });
         Ok((core, vp.logical, vp.scale, now))
     }
 
@@ -246,7 +251,8 @@ impl LayerHostCore {
         wide_color_blend: crate::WideColorBlend,
         wide_color_depth: crate::WideColorDepth,
         transparent: bool,
-    ) -> Result<(Self, (f32, f32), f32, Instant), EmbedError> {
+        frame_latency: Option<u32>,
+    ) -> Result<(Box<Self>, (f32, f32), f32, Instant), EmbedError> {
         let (config, vp, srgb_blend) = Self::configure_embed_surface(
             &gpu,
             &surface,
@@ -257,10 +263,11 @@ impl LayerHostCore {
             wide_color_blend,
             wide_color_depth,
             transparent,
+            frame_latency,
             "embedded native surface has no supported wgpu surface configuration",
         )?;
         Self::finish_from_configured(
-            gpu, surface, config, vp, srgb_blend, wide_color, wide_color_blend, wide_color_depth, transparent,
+            gpu, surface, config, vp, srgb_blend, wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency,
         )
     }
 
@@ -433,6 +440,7 @@ impl LayerHostCore {
             self.wide_color_blend,
             wide_color_depth,
             self.transparent,
+            self.frame_latency,
             unsupported_msg,
         )
         .map_err(String::from)?;
@@ -568,15 +576,18 @@ impl LayerHostCore {
 /// Metal forbids drawable acquisition after `didEnterBackground`, and Android destroys the
 /// underlying `ANativeWindow` across `surfaceDestroyed` / `surfaceCreated`.
 pub struct LayerHost<S: 'static> {
-    core: LayerHostCore,
+    core: Box<LayerHostCore>,
     compositor: Option<Box<dyn Compositor<S>>>,
     clipboard: Option<crate::clipboard::Client>,
     frame_capture: crate::frame::capture::CaptureClient,
     observability: crate::frame::stage::HostObservability,
     stage_seq: u64,
     wake: Waker,
-    rt: Runtime<S>,
+    rt: Box<Runtime<S>>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<LayerHost<[u8; 65_536]>>() <= 256);
 
 impl<S: 'static> LayerHost<S> {
     /// Whether frames keep their alpha, for a window Android shows over another app (a sheet
@@ -675,23 +686,29 @@ impl<S: 'static> LayerHost<S> {
 
     /// Attaches a custom [`Compositor`] (e.g. for [`El::effect`](crate::El::effect) shader passes)
     /// and turns on `Runtime::track_marks` so `rt.marks` aligns with `rt.instances`.
-    pub fn with_compositor(self, compositor: impl Compositor<S>) -> Self {
-        self.with_boxed_compositor(Box::new(compositor))
+    pub fn with_compositor(mut self, compositor: impl Compositor<S>) -> Self {
+        self.set_boxed_compositor(Box::new(compositor));
+        self
     }
 
-    pub(crate) fn with_boxed_compositor(mut self, compositor: Box<dyn Compositor<S>>) -> Self {
+    pub(crate) fn set_boxed_compositor(&mut self, compositor: Box<dyn Compositor<S>>) {
+        crate::gpu::register_metal_wgsl_compiler();
         self.rt.track_marks = true;
         self.compositor = Some(compositor);
-        self
     }
 
-    pub(crate) fn with_observability(
-        mut self,
+    pub(crate) fn set_observability(
+        &mut self,
         obs: crate::frame::stage::WindowObservability,
         window: Option<&str>,
-    ) -> Self {
+    ) {
         self.observability = crate::frame::stage::new_host_observability(obs, window);
-        self
+    }
+
+    pub(crate) fn enable_system_clipboard(&mut self) {
+        let mut client = crate::clipboard::Client::default();
+        client.connect(self.wake.clone());
+        self.clipboard = Some(client);
     }
 
     /// Connects this embedded host to the OS clipboard (`NSPasteboard` on macOS, `UIPasteboard`
@@ -703,9 +720,7 @@ impl<S: 'static> LayerHost<S> {
     /// [`MemoryClipboard`](crate::clipboard::MemoryClipboard) installed continue to route through
     /// that memory clipboard.
     pub fn with_system_clipboard(mut self) -> Self {
-        let mut client = crate::clipboard::Client::default();
-        client.connect(self.wake.clone());
-        self.clipboard = Some(client);
+        self.enable_system_clipboard();
         self
     }
 
@@ -977,3 +992,6 @@ mod desktop;
 #[cfg(all(test, target_os = "macos"))]
 #[path = "embed_tests.rs"]
 mod tests;
+
+#[cfg(all(test, target_os = "macos"))]
+mod framebuffer_tests;

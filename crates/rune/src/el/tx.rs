@@ -23,6 +23,7 @@ mod keymap;
 mod keys;
 mod pick;
 mod press;
+mod quit;
 mod rects;
 mod scroll;
 #[cfg(any(test, feature = "test-support"))]
@@ -41,7 +42,7 @@ pub(crate) use hover::{HoverSnapshot, innermost_key as innermost_hover_key};
 pub(crate) use keymap::{KeymapSnapshot, KeymapTxOp};
 pub(crate) use keys::{InputVisualSnapshot, InputVisualSource};
 pub use press::PressActivation;
-pub use scroll::ScrollGlide;
+pub use scroll::{ScrollFling, ScrollGlide};
 pub use wake::WakeKey;
 pub(crate) use wake::{KeyedWake, KeyedWakeOp, normalize_wake_deadline};
 pub(crate) use window::FullScreenRequest;
@@ -186,6 +187,10 @@ pub struct Tx {
     pub(crate) t: f64,
     /// `Tx::scale` (0 when unset on `Tx::default()`, which reads as 1.0).
     pub(crate) scale: f32,
+    /// `Tx::press_clicks` (1-based consecutive pointer press count; 0 outside pointer presses).
+    pub(crate) press_clicks: u32,
+    /// `Tx::double_click_interval` (0 when unset on `Tx::default()`, which reads as 0.5).
+    pub(crate) double_click_interval: f64,
     /// Requests few handlers make, boxed the first time one is asked for ([`Tx::cold_mut`]).
     /// `None` on `Tx::default()`, and on the `Tx` the runtime hands a handler unless a motion or
     /// tooling trace is attached (its trace calls live here).
@@ -244,6 +249,42 @@ impl Tx {
                 || !cold.keep_on_screen.is_empty() || !cold.text_flights.is_empty() || !cold.launches.is_empty()
                 || !cold.pick_reads.is_empty() || !cold.highlight_reads.is_empty() || !cold.subtree_captures.is_empty() || !cold.haptics.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || cold.select.is_some() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.recover_panic || !cold.retained_invalidations.is_empty()
         })
+    }
+
+    /// Whether `self` carries only instant vertical `scroll_offsets` requests with no other
+    /// `frame_work` items (allowing in-certificate programmatic `Tx::scroll_to_y` to route
+    /// through `PoseOnly` without forcing a full commit).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn is_only_instant_vertical_scroll_offsets(&self) -> bool {
+        let Some(cold) = self.cold() else { return false };
+        !cold.scroll_offsets.is_empty()
+            && cold.scroll_offsets.iter().all(|r| {
+                r.x.is_none()
+                    && r.y.is_some()
+                    && r.glide.is_none()
+                    && r.anchor == crate::runtime::ScrollKeyAnchor::None
+            })
+            && cold.scroll_to.is_empty()
+            && cold.scroll_bottom.is_empty()
+            && cold.scroll_pages.is_empty()
+            && cold.scroll_flings.is_empty()
+            && cold.scroll_stops.is_empty()
+            && cold.scroll_releases.is_empty()
+            && cold.keep_on_screen.is_empty()
+            && cold.text_flights.is_empty()
+            && cold.launches.is_empty()
+            && cold.pick_reads.is_empty()
+            && cold.highlight_reads.is_empty()
+            && cold.subtree_captures.is_empty()
+            && cold.haptics.is_empty()
+            && cold.frame_captures.is_empty()
+            && cold.after_presented.is_empty()
+            && cold.select.is_none()
+            && cold.field_menu_resolution.is_none()
+            && cold.popup_menu_resolution.is_none()
+            && cold.drop_finishes.is_empty()
+            && !cold.recover_panic
+            && cold.retained_invalidations.is_empty()
     }
 
     /// Rows this change asked to reveal or centre (`Tx::scroll_into_view` and kin).
@@ -464,9 +505,9 @@ impl Tx {
     /// re-run the view or lay it out. The frame still draws the new live values, hit tests
     /// against where they put elements, and reports [`El::on_drawn_layout`]. Whatever else the
     /// handler asked of its `Tx` (a scroll, a copy, `wake_after`) still happens. It works in
-    /// pointer, gesture, key, press and hover handlers, in [`El::on_layout_tx`] and
-    /// [`El::on_drawn_layout_tx`], and in pick and read callbacks such as [`Tx::element_at`] and
-    /// [`Tx::read_layout`].
+    /// pointer, gesture, key, press and hover handlers, in [`App::on_ime`](crate::App::on_ime),
+    /// in [`El::on_layout_tx`] and [`El::on_drawn_layout_tx`], and in pick and read callbacks
+    /// such as [`Tx::element_at`] and [`Tx::read_layout`].
     /// Editing, paste and file-drop actions still commit Rune's own changes. A handler that
     /// declines its event (returns false) takes it back, and an event several handlers take is
     /// live-only only if each says so. It's the handler form of
@@ -618,5 +659,16 @@ impl Tx {
     #[inline]
     pub fn active_app_drag(&self) -> Option<crate::ActiveAppDragInfo> {
         crate::app_drag::active_info_at(self.cold().and_then(|cold| cold.app_drag_pointer))
+    }
+
+    /// Clears motion and commit-mode fields on a `Tx::live_only` transaction so a handler that
+    /// asks for no commit cannot alter another handler's animation or commit mode when merged.
+    #[inline]
+    pub(crate) fn strip_live_only_motion(&mut self) {
+        self.commit = Commit::Animate;
+        self.asked_motion = false;
+        self.motion = None;
+        self.follow_edge = false;
+        self.color_motion = None;
     }
 }

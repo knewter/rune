@@ -321,7 +321,7 @@ pub fn pick_quiet_with_requirement(
         presented,
         hardware_only,
         || {
-            let adapters = pollster::block_on(instance.enumerate_adapters(crate::backend::default_wgpu_backends()));
+            let adapters = rune_core::task::block_on(instance.enumerate_adapters(crate::backend::default_wgpu_backends()));
             let infos: Vec<_> = adapters.iter().map(|a| (a.get_info(), usable(a))).collect();
             (adapters, infos)
         },
@@ -360,7 +360,7 @@ pub fn pick_software_quiet(instance: &wgpu::Instance, surface: Option<&wgpu::Sur
     if let Some(picked) = dxgi::pick_software(instance, surface) {
         return Ok(log(picked?, None));
     }
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::LowPower,
         force_fallback_adapter: true,
         compatible_surface: surface,
@@ -390,7 +390,7 @@ fn request(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, power
     if let Some(adapter) = crate::fallback::pick_linux_ranked(instance, surface, power_preference) {
         return Ok(adapter);
     }
-    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+    rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference, force_fallback_adapter: false, compatible_surface: surface, apply_limit_buckets: false,
     }))
     .map_err(|error| format!("no GPU adapter: {error}"))
@@ -439,12 +439,18 @@ pub const WARP_VENDOR_ID: u32 = 0x1414;
 pub const WARP_DEVICE_ID: u32 = 0x008C;
 
 /// Whether a DXGI adapter description (`vendor_id`, `device_id`, `software_flag`) represents a
-/// hardware GPU rather than WARP or another software adapter.
+/// hardware GPU rather than WARP, another software adapter, or a D3D12-rejected Intel Haswell
+/// (Gen7.5) iGPU.
 ///
-/// Excludes both adapters marked with `DXGI_ADAPTER_FLAG_SOFTWARE` and headless non-software
-/// WARP entries (`0x1414:0x008C`) that Windows exposes on headless / RDP sessions.
+/// Excludes adapters marked with `DXGI_ADAPTER_FLAG_SOFTWARE`, headless non-software WARP
+/// entries (`0x1414:0x008C`) that Windows exposes on headless / RDP sessions, and Intel Haswell
+/// (`0x8086` + [`crate::present_policy::is_intel_haswell_device_id`]) adapters rejected by
+/// `wgpu-hal`'s `dxgi::factory::should_keep_adapter`.
 pub(crate) const fn is_hardware_dxgi_adapter(vendor_id: u32, device_id: u32, software_flag: bool) -> bool {
-    !software_flag && !(vendor_id == WARP_VENDOR_ID && device_id == WARP_DEVICE_ID)
+    !software_flag
+        && !(vendor_id == WARP_VENDOR_ID && device_id == WARP_DEVICE_ID)
+        && !(vendor_id == crate::present_policy::INTEL_VENDOR_ID
+            && crate::present_policy::is_intel_haswell_device_id(device_id))
 }
 
 /// Whether a slice of DXGI adapter descriptors `(vendor_id, device_id, software_flag)` contains

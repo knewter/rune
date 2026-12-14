@@ -500,7 +500,8 @@ fn dropped_or_held_encoder_with_unrelated_submit_and_detached_renderer_fail_clos
     );
     drop(enc_held);
 
-    // Once held encoders drop and a fresh frame submits cleanly, pipelined reuse recovers.
+    // Once held encoders drop and a fresh frame prepares and submits cleanly, pipelined reuse recovers.
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &layer_frame(0.88, [0.1, 0.8, 0.2, 1.0]), (w, h));
     let mut enc_ok = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc_ok, &target.view, [0.0; 4]);
     renderer.submit(&gpu.queue, enc_ok);
@@ -769,7 +770,7 @@ fn draw_layer_range_binary_search_matches_linear_scan_across_nested_and_culled_r
     let mk_layer = |begin: u32, end: u32, parent: Option<usize>| Layer {
         begin, end, parent,
         edges: [0.0, 0.0, 10.0, 10.0], vis: [0.0, 0.0, 10.0, 10.0], clip: NO_CLIP, limit: NO_CLIP,
-        fade: [0; 4], opacity: 1.0, blend: Blend::SourceOver, blend_mode: BlendMode::Normal,
+        fade: [0; 4], opacity: 1.0, blend: Blend::SourceOver, blend_mode: BlendMode::Normal, isolated: false,
         blur: 0.0, blur_atlas: false, shader: None, mask: None, motion_blur: None, motion_blur_reach: [0.0; 2], drop_shadow: None, drop_shadow_reach: [0.0; 4],
         scroll_fade_blur: None, fade_stops: None, support: 0.0, cache: None, cached_hit: false,
         planned: Planned::Inline, turn: None, free: false, hw_bilinear: false,

@@ -24,7 +24,7 @@ use crate::types::{
 
 mod patch;
 
-type FallbackEntry = (
+pub(super) type FallbackEntry = (
     RetainedLayerId,
     LayerTraits,
     FallbackReason,
@@ -40,6 +40,17 @@ impl PresentBridge {
             .iter()
             .find(|c| c.layer_id == id)
             .or_else(|| self.prev_contents.get(&id))
+    }
+
+    /// Recomputes the aggregate pinned glyph-atlas page mask from live `contents` after an
+    /// in-place `loop_step` icon-slot mirror updates `content.glyph_pages_mask`.
+    #[inline]
+    pub fn refresh_glyph_pages(&mut self) {
+        let mut mask = 0u32;
+        for content in &self.contents {
+            mask |= content.glyph_pages_mask;
+        }
+        self.glyph_pages = mask;
     }
 
     /// Allocates a fresh monotonic non-zero [`LayerContentKey`].
@@ -90,9 +101,8 @@ impl PresentBridge {
         now_s: f64,
     ) -> Option<Arc<PresentedFrame>> {
         let scale = sanitize_scale(dpi_scale);
-        let captures = core::mem::take(&mut self.frame_captures);
         let (mut eligible_count, mut want_threaded) = (0usize, false);
-        for cap in &captures {
+        for cap in &self.frame_captures {
             if let CapturedLayer::Eligible { spec, .. } = cap {
                 eligible_count += 1;
                 want_threaded |= spec.prefer_threaded;
@@ -111,13 +121,15 @@ impl PresentBridge {
             self.capture_pool.recycle_content(old);
         }
 
-        let mut eligible: Vec<(RetainedLayerSpec, RetainedLayerContent)> =
-            Vec::with_capacity(eligible_count);
-        let mut fallbacks: Vec<FallbackEntry> =
-            Vec::with_capacity(captures.len().saturating_sub(eligible_count));
-        let mut next_fallback_poses: FxHashMap<RetainedLayerId, FallbackPose> =
-            FxHashMap::default();
-        for cap in captures {
+        let mut eligible = core::mem::take(&mut self.capture_pool.scratch_eligible);
+        eligible.clear();
+        eligible.reserve(eligible_count);
+        let mut fallbacks = core::mem::take(&mut self.capture_pool.scratch_fallbacks);
+        fallbacks.clear();
+        fallbacks.reserve(self.frame_captures.len().saturating_sub(eligible_count));
+        let mut next_fallback_poses = core::mem::take(&mut self.capture_pool.scratch_fallback_poses);
+        next_fallback_poses.clear();
+        for cap in self.frame_captures.drain(..) {
             match cap {
                 CapturedLayer::Eligible { spec, content } => eligible.push((*spec, *content)),
                 CapturedLayer::Fallback {
@@ -134,17 +146,32 @@ impl PresentBridge {
                 }
             }
         }
-        for old in self.contents.drain(..) {
-            if eligible.iter().any(|(s, _)| s.id == old.layer_id) {
+        let replaced_same_owner = self.contents.len() == 1
+            && eligible.len() == 1
+            && self.contents[0].painted_coverage.fixed_viewport_box
+            && eligible[0].1.painted_coverage.fixed_viewport_box;
+        for (owner_slot, old) in self.contents.drain(..).enumerate() {
+            let still_eligible = eligible.iter().any(|(s, _)| s.id == old.layer_id);
+            let same_root_replaced = eligible.iter().any(|(_, c)| c.root_node == old.root_node);
+            let displaced_timeline = owner_slot == 0
+                && (replaced_same_owner
+                    || (old.painted_coverage.fixed_viewport_box
+                        && !next_fallback_poses.contains_key(&old.layer_id)));
+            if still_eligible || same_root_replaced || displaced_timeline {
                 self.capture_pool.recycle_content(old);
             } else {
                 self.prev_contents.insert(old.layer_id, old);
             }
         }
-        self.last_fallback_poses = next_fallback_poses;
+        let mut old_fallback_poses =
+            core::mem::replace(&mut self.last_fallback_poses, next_fallback_poses);
+        old_fallback_poses.clear();
+        self.capture_pool.scratch_fallback_poses = old_fallback_poses;
 
         let mut mask = 0u32;
-        let mut next_order = Vec::with_capacity(eligible.len());
+        let mut next_order = core::mem::take(&mut self.capture_pool.scratch_next_order);
+        next_order.clear();
+        next_order.reserve(eligible.len());
         for (_, content) in &eligible {
             mask |= content.glyph_pages_mask;
             next_order.push(content.layer_id);
@@ -156,18 +183,24 @@ impl PresentBridge {
         }
 
         let emitted = if self.needs_snapshot {
-            self.commit_as_snapshot(eligible, fallbacks, viewport, scale, now_s)
+            self.commit_as_snapshot(&mut eligible, &mut fallbacks, viewport, scale, now_s)
         } else {
             self.commit_as_patch(
-                eligible,
-                fallbacks,
+                &mut eligible,
+                &mut fallbacks,
                 viewport,
                 scale,
                 viewport_changed,
                 now_s,
             )
         };
-        self.committed_order = next_order;
+        eligible.clear();
+        fallbacks.clear();
+        self.capture_pool.scratch_eligible = eligible;
+        self.capture_pool.scratch_fallbacks = fallbacks;
+        let mut old_order = core::mem::replace(&mut self.committed_order, next_order);
+        old_order.clear();
+        self.capture_pool.scratch_next_order = old_order;
         self.built_this_frame = true;
         self.prune_retired_generations(false);
         self.update_gauge();
@@ -233,12 +266,13 @@ impl PresentBridge {
 
     fn commit_as_snapshot(
         &mut self,
-        eligible: Vec<(RetainedLayerSpec, RetainedLayerContent)>,
-        fallbacks: Vec<FallbackEntry>,
+        eligible: &mut Vec<(RetainedLayerSpec, RetainedLayerContent)>,
+        fallbacks: &mut Vec<FallbackEntry>,
         viewport: PresentRect,
         dpi_scale: f32,
         now_s: f64,
     ) -> Option<Arc<PresentedFrame>> {
+        self.last_commit_had_ops = true;
         self.scene_gen = self.scene_gen.next();
         let mut descs = Vec::with_capacity(eligible.len());
         let mut old_committed = core::mem::take(&mut self.committed);
@@ -246,7 +280,7 @@ impl PresentBridge {
             FxHashMap::with_capacity_and_hasher(eligible.len(), Default::default());
         let mut pending_impulses: Vec<(RetainedLayerId, Vec2)> = Vec::new();
 
-        for (spec, content) in eligible {
+        for (spec, content) in eligible.drain(..) {
             let (generation, prev_impulse_seq, mut hit_regions) =
                 match old_committed.remove(&spec.id) {
                     Some(old) => (old.generation, old.last_scroll_impulse_seq, old.hit_regions),
@@ -280,12 +314,14 @@ impl PresentBridge {
             let _ = self.layer_generation_for(id, true);
         }
 
-        for (id, _, reason, _, _) in fallbacks {
-            push_feedback_bounded(
-                &mut self.local_feedback,
-                PresenterFeedback::LayerFallback(FallbackRejection { layer: id, reason }),
-                MAX_FEEDBACK_QUEUE,
-            );
+        for (id, traits, reason, _, _) in fallbacks.drain(..) {
+            if !traits.is_eligible() {
+                push_feedback_bounded(
+                    &mut self.local_feedback,
+                    PresenterFeedback::LayerFallback(FallbackRejection { layer: id, reason }),
+                    MAX_FEEDBACK_QUEUE,
+                );
+            }
         }
 
         let snap = SceneSnapshot::new(
@@ -316,6 +352,7 @@ impl PresentBridge {
     }
 
     fn rebuild_snapshot_from_live(&mut self, now_s: f64) -> Option<Arc<PresentedFrame>> {
+        self.last_commit_had_ops = true;
         self.scene_gen = self.scene_gen.next();
         let mut descs = Vec::with_capacity(self.contents.len());
         for content in &self.contents {

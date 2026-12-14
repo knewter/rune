@@ -173,7 +173,8 @@ impl RuntimeCore {
     pub(in crate::runtime) fn can_drop_text_into_input(&self, i: usize) -> bool {
         let Some(n) = self.tree.nodes.get(i) else { return false };
         let Some(inp) = n.input.as_deref() else { return false };
-        inp.access.is_some()
+        inp.accepts_text_drop
+            && inp.access.is_some()
             && !self.subtree_exiting(i)
             && self.allowed(i)
             && !self.node_disabled(i)
@@ -238,8 +239,9 @@ impl RuntimeCore {
         direct: bool,
         clicks: u8,
         shift: bool,
+        additive: bool,
     ) -> bool {
-        if shift || clicks != 1 {
+        if shift || additive || clicks != 1 {
             return false;
         }
         self.fill_text_near_node(ji);
@@ -306,7 +308,7 @@ impl RuntimeCore {
     /// Advances a pending or active text selection drag on pointer movement to `(x, y)`.
     /// When `allow_start_and_handoff` is `false` (during a button release), pending presses stay
     /// pending for plain-click collapse and active drags never start a new OS drag-out.
-    pub(in crate::runtime) fn step_text_drag_move(
+    pub(in crate::runtime) fn step_text_drag_move_impl(
         &mut self,
         x: f32,
         y: f32,
@@ -383,7 +385,7 @@ impl RuntimeCore {
     /// Hands an active in-window text selection drag off to an OS `drag_out` session carrying
     /// `DragItem::text(selected_text)` (plus `text/html` for rich fields, and `allow_move` when
     /// not read-only). Never starts on secure fields or when the host does not support OS drags.
-    pub(in crate::runtime) fn handoff_text_drag_to_drag_out(&mut self, at: (f32, f32)) -> bool {
+    pub(in crate::runtime) fn handoff_text_drag_to_drag_out_impl(&mut self, at: (f32, f32)) -> bool {
         if !self.pointer.os_drag {
             return false;
         }
@@ -471,7 +473,7 @@ impl RuntimeCore {
     /// Finishes a pending or active text selection drag on primary button release at `(x, y)`.
     /// Returns `true` when the release belonged to a text drag state (either collapsing a plain
     /// click inside the selection or committing/cancelling an active drag).
-    pub(in crate::runtime) fn finish_text_drag_on_release(&mut self, x: f32, y: f32) -> bool {
+    pub(in crate::runtime) fn finish_text_drag_on_release_impl(&mut self, x: f32, y: f32) -> bool {
         match std::mem::take(&mut self.edit.text_drag.phase) {
             TextDragPhase::Idle => false,
             TextDragPhase::Pending { source_path, direct, .. } => {
@@ -533,6 +535,7 @@ impl RuntimeCore {
         }
         if !self.edit.input_click.captured()
             && !self.kbd.held_mods.shift
+            && !self.is_additive_multi_caret_down(i, false)
             && self.point_in_input_selection(i, x, y).is_some()
         {
             return Some(crate::el::Cursor::Default);

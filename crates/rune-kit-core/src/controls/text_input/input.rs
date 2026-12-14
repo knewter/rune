@@ -2,7 +2,7 @@ use rune::{Color, El, Icon, RichStyle, Span, TextEdit, TextStyle, Tx, el, icon, 
 
 use crate::{Acts, Kit, State, headless};
 
-use super::{ActionButton, EditActs, action_button, editor_input, field_shell, trailing_slot};
+use super::{ActionButton, EditActs, action_button, editor_input_owned, field_shell, trailing_slot};
 
 enum Leading {
     Icon(&'static Icon),
@@ -24,7 +24,7 @@ pub struct TextInput {
     large: bool,
     style: Option<TextStyle>,
     height: Option<f32>,
-    width: Option<f32>,
+    width: Option<Option<f32>>,
     leading: Option<Leading>,
     leading_size: Option<f32>,
     plain: bool,
@@ -44,7 +44,7 @@ pub struct TextInput {
 impl TextInput {
     pub fn new(edit: &TextEdit) -> TextInput {
         TextInput {
-            edit: edit.clone(),
+            edit: edit.view_snapshot(),
             secure: false,
             label: None,
             description: None,
@@ -52,7 +52,7 @@ impl TextInput {
             large: false,
             style: None,
             height: None,
-            width: Some(280.0),
+            width: None,
             leading: None,
             leading_size: None,
             plain: false,
@@ -100,8 +100,9 @@ impl TextInput {
         /// The box's height in points, in place of 28 (32 with [`Self::large`]) or the fit to
         /// [`Self::text_style`]. Clamped to at least the text style's line height.
         [val] height(points: f32) => height = Some(points.max(1.0));
-        /// Width in points (default 280); `None` fills the parent.
-        [set] width(w: Option<f32>) => width;
+        /// Width in points (default 280, or full parent width when [`Kit::fill_fields`] is `true`);
+        /// `None` always fills the parent.
+        [some] width(w: Option<f32>) => width;
         /// Leading static vector icon before the editor. Replaces any prior [`Self::leading`] element.
         [val] leading_icon(i: &'static Icon) => leading = Some(Leading::Icon(i));
         /// The leading icon's side in points (default 16 at the kit's [`Kit::text_scale`](crate::Kit::text_scale)).
@@ -186,8 +187,9 @@ impl TextInput {
         let m = k.field_metrics();
         let base: f32 = if self.large { m.large_height } else { m.height };
         let height = self.height.map_or_else(|| base.max(style.line_px() + 12.0), |h| h.max(style.line_px()));
+        let (edit_secure, edit_focused) = (self.edit.is_secure(), self.edit.focused);
         // The theme's caret (`Kit::caret`), unless the text is red with an error.
-        let raw = editor_input(k, &self.edit, style, ink, self.placeholder.clone(), hint)
+        let raw = editor_input_owned(k, self.edit, style, ink, self.placeholder.clone(), hint)
             .caret_color(if red { ink } else { k.caret_or(ink) })
             .grow(1.0)
             .shrink()
@@ -229,14 +231,15 @@ impl TextInput {
         value = value.child(field);
         // The editor inside carries the name; the box only routes presses to it.
         let mut e = headless::TextField::textbox_container(row()).h(height).pr(m.padding_x).gap(8.0).child(value);
-        e = match self.width {
+        let width = self.width.unwrap_or_else(|| (!k.fill_fields()).then_some(280.0));
+        e = match width {
             Some(w) => e.w(w),
             None => e.w_full(),
         };
         if let Some(t) = self.trailing {
             e = e.child(trailing_slot(t));
         }
-        if (self.copy && !(self.secure || self.edit.is_secure())) || self.clear {
+        if (self.copy && !(self.secure || edit_secure)) || self.clear {
             let (label, help, glyph, side, radius) = if self.clear {
                 let (label, help) = match self.clear_label.filter(|l| !l.trim().is_empty()) {
                     Some(label) => (label.clone(), Some(label)),
@@ -260,6 +263,6 @@ impl TextInput {
             }
             e = e.child(b);
         }
-        field_shell(k, e, self.plain, self.state, self.invalid, self.edit.focused)
+        field_shell(k, e, self.plain, self.state, self.invalid, edit_focused)
     }
 }

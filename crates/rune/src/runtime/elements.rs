@@ -4,12 +4,14 @@ use super::*;
 
 pub(crate) mod inspect;
 mod occluders;
+mod overflow;
 mod queries;
 mod role_query;
 pub use inspect::{FlexAlign, FlexInfo, FlexJustify, FrameDamage, PresentedDamage};
 pub(in crate::runtime) use inspect::LastDamage;
 pub(in crate::runtime) use occluders::tooltip_occluder;
 pub use occluders::Occluder;
+pub use overflow::{OverflowKind, OverflowWarning};
 pub use queries::ClickError;
 pub use role_query::RoleQueryError;
 
@@ -288,25 +290,10 @@ impl RuntimeCore {
     }
 
     /// Per-viewport vertical scroll snapshots for `motion_gate` recording.
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    #[inline]
     pub(crate) fn scroll_samples(&self) -> Vec<crate::motion_gate::check::ScrollSample> {
-        let mut out = Vec::new();
-        for (i, n) in self.tree.nodes.iter().enumerate() {
-            if n.scroll.is_none() || !n.scroll_axes.y() || self.subtree_exiting(i) {
-                continue;
-            }
-            let Some(st) = self.scroll.scrolls.get(&n.id) else { continue };
-            let offset_y = match st.drawn {
-                PixelHold::Unseen => st.offset as f32 + st.slack.height(),
-                other => other.y() as f32,
-            };
-            out.push(crate::motion_gate::check::ScrollSample {
-                path: n.path.to_string(),
-                offset_y,
-                max_y: st.max as f32,
-                pinned: st.pinned(),
-            });
-        }
-        out
+        self.rich_scroll_samples()
     }
 
     pub fn elements(&self) -> Vec<ElementInfo> {
@@ -625,7 +612,7 @@ impl RuntimeCore {
                     P::Presented { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.presented(&key); f(app.states(), v, out); },
                     P::RevealCaret { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.reveal_caret(&key); f(app.states(), v, out); },
                     P::Anchor { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.virtual_anchor(&key); f(app.states(), v, out); },
-                    P::StaticHtml { opts, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.snapshot_static_html(opts); f(app.states(), v, out); },
+                    P::StaticHtml { opts, f } => if let Some(f) = f.take() { ran_cb = true; let v = crate::runtime::web_export::dispatch_static_html_snapshot(this, opts); f(app.states(), v, out); },
                 }
             });
             let (cb_live, stayed_local) = (tx.live_only, tx.stays_local());

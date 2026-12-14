@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 
 #[cfg(target_os = "linux")]
 mod primary;
+mod requests;
 pub(crate) mod tx;
 pub(crate) mod watch;
 #[cfg(target_arch = "wasm32")]
@@ -45,6 +46,7 @@ pub(crate) use rune_transfer::clipboard::{
 };
 #[allow(unused_imports)]
 pub(crate) use rune_transfer::clipboard::{mime, uri_list};
+pub use requests::{ClipboardReadKind, ClipboardReadRequest};
 pub use watch::on_changed;
 
 #[cfg(target_arch = "wasm32")]
@@ -101,17 +103,66 @@ pub(crate) fn ensure_host_hooks() {
 }
 
 /// Browser file-handle helper ensuring the host JS bridge is registered before claiming handles.
+#[cfg(target_arch = "wasm32")]
 pub(crate) mod web_file {
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn from_event(files: &serde_json::Value) -> Vec<super::WebFile> {
         super::ensure_host_hooks();
         rune_transfer::clipboard::web_file::from_event(files)
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct ClipboardHooks {
+    flush_native: fn(&Client, &mut crate::runtime::RuntimeCore),
+    shutdown: fn(),
+    #[cfg(target_os = "windows")]
+    clear_secret_now: fn(),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static CLIPBOARD_HOOK: crate::runtime::hooks::HookSlot<ClipboardHooks> =
+    crate::runtime::hooks::HookSlot::new();
+
+#[cfg(not(target_arch = "wasm32"))]
+fn shutdown_impl() {
+    ensure_host_hooks();
+    rune_transfer::clipboard::shutdown();
+}
+
+/// Registers the native OS clipboard hooks on first clipboard API, `text_input`,
+/// `El::selectable`, or `El::on_paste*` use.
+#[inline]
+pub(crate) fn register_clipboard() {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if CLIPBOARD_HOOK.get().is_some() {
+            return;
+        }
+        register_clipboard_cold();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+fn register_clipboard_cold() {
+    CLIPBOARD_HOOK.register(ClipboardHooks {
+        flush_native: Client::flush_native_impl,
+        shutdown: shutdown_impl,
+        #[cfg(target_os = "windows")]
+        clear_secret_now: rune_transfer::clipboard::clear_secret_now,
+    });
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn clipboard_hook_registered() -> bool {
+    CLIPBOARD_HOOK.get().is_some()
+}
+
 /// The OS clipboard's current change counter, when the platform exposes one without reading
 /// the clipboard's contents.
 pub fn revision() -> Option<u64> {
+    register_clipboard();
     ensure_host_hooks();
     rune_transfer::clipboard::revision()
 }
@@ -122,6 +173,7 @@ pub fn revision() -> Option<u64> {
 /// handlers so the event thread never waits on OS clipboard I/O.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn clipboard_write_formats(offer: ClipboardOffer) -> Result<(), CopyError> {
+    register_clipboard();
     ensure_host_hooks();
     rune_transfer::clipboard::clipboard_write_formats(offer)
 }
@@ -131,6 +183,7 @@ pub fn clipboard_write_formats(offer: ClipboardOffer) -> Result<(), CopyError> {
 /// thread never waits on OS clipboard I/O.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn clipboard_available_formats() -> Vec<String> {
+    register_clipboard();
     ensure_host_hooks();
     rune_transfer::clipboard::clipboard_available_formats()
 }
@@ -140,6 +193,7 @@ pub fn clipboard_available_formats() -> Vec<String> {
 /// the event thread never waits on OS clipboard I/O.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn clipboard_read_format(mime: &str) -> Option<Vec<u8>> {
+    register_clipboard();
     ensure_host_hooks();
     rune_transfer::clipboard::clipboard_read_format(mime)
 }
@@ -150,6 +204,7 @@ pub fn clipboard_read_format(mime: &str) -> Option<Vec<u8>> {
 /// the event thread never waits on OS clipboard I/O.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn clipboard_read_primary() -> Option<String> {
+    register_clipboard();
     ensure_host_hooks();
     rune_transfer::clipboard::clipboard_read_primary()
 }
@@ -160,6 +215,7 @@ pub fn clipboard_read_primary() -> Option<String> {
 /// handlers so the event thread never waits on OS clipboard I/O.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn clipboard_read_primary_format(mime: &str) -> Option<Vec<u8>> {
+    register_clipboard();
     ensure_host_hooks();
     rune_transfer::clipboard::clipboard_read_primary_format(mime)
 }
@@ -168,6 +224,7 @@ pub fn clipboard_read_primary_format(mime: &str) -> Option<Vec<u8>> {
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub fn set_keep_alive(keep_alive: Option<Duration>) {
+    register_clipboard();
     ensure_host_hooks();
     rune_transfer::clipboard::set_keep_alive(keep_alive);
 }
@@ -183,14 +240,17 @@ pub fn keep_alive() -> Option<Duration> {
 /// (the session locking, `platform::win32::session_lock`). Nothing was copied yet: nothing to do.
 #[cfg(target_os = "windows")]
 pub(crate) fn clear_secret_now() {
-    rune_transfer::clipboard::clear_secret_now();
+    if let Some(h) = CLIPBOARD_HOOK.get() {
+        (h.clear_secret_now)();
+    }
 }
 
 /// Called by the shared event-loop exit path, including overlay-only applications.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn shutdown() {
-    ensure_host_hooks();
-    rune_transfer::clipboard::shutdown();
+    if let Some(h) = CLIPBOARD_HOOK.get() {
+        (h.shutdown)();
+    }
 }
 
 #[cfg(all(
@@ -259,6 +319,7 @@ impl Client {
 
     #[cfg(test)]
     pub(crate) fn read_core(&self, rt: &crate::runtime::RuntimeCore) {
+        register_clipboard();
         let purpose = paste_purpose(rt, rt.paste_target());
         let mem = rt.memory_clipboard();
         #[cfg(test)]
@@ -293,6 +354,14 @@ impl Client {
         if let Some(m) = &self.memory {
             return flush_to_memory(rt, m);
         }
+        let Some(h) = CLIPBOARD_HOOK.get() else {
+            return;
+        };
+        (h.flush_native)(self, rt);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn flush_native_impl(&self, rt: &mut crate::runtime::RuntimeCore) {
         ensure_host_hooks();
         #[cfg(target_os = "linux")]
         self.flush_primary(rt);
@@ -335,70 +404,81 @@ impl Client {
         for paste in pending.pastes {
             self.read_for(paste_queued_purpose(rt, paste));
         }
-        for id in pending.reads {
-            self.read_for(Purpose::Read(id));
-        }
-        for id in pending.format_lists {
-            rune_transfer::clipboard::native::send_request(Request::Formats {
-                id,
-                reply: self.sender.clone(),
-                wake: self.wake.clone(),
-            });
-        }
-        for (id, mime) in pending.format_reads {
-            rune_transfer::clipboard::native::send_request(Request::ReadFormat {
-                id,
-                mime,
-                reply: self.sender.clone(),
-                wake: self.wake.clone(),
-            });
-        }
-        #[cfg(target_os = "linux")]
-        {
-            for id in pending.primary_reads {
-                rune_transfer::clipboard::native::send_request(Request::ReadPrimary {
-                    id,
-                    reply: self.sender.clone(),
-                    wake: self.wake.clone(),
-                });
-            }
-            for (id, mime) in pending.primary_format_reads {
-                if !is_valid_mime(&mime) {
-                    if self
-                        .sender
-                        .send(Reply::FormatData { id, data: None })
-                        .is_ok()
-                    {
-                        (self.wake)();
-                    }
-                } else {
-                    rune_transfer::clipboard::native::send_request(Request::ReadPrimaryFormat {
-                        id,
+        for req in pending.reads {
+            match req.kind {
+                ClipboardReadKind::Content => self.read_for(Purpose::Read(req.id)),
+                ClipboardReadKind::Formats => {
+                    rune_transfer::clipboard::native::send_request(Request::Formats {
+                        id: req.id,
+                        reply: self.sender.clone(),
+                        wake: self.wake.clone(),
+                    });
+                }
+                ClipboardReadKind::Format { mime } => {
+                    rune_transfer::clipboard::native::send_request(Request::ReadFormat {
+                        id: req.id,
                         mime,
                         reply: self.sender.clone(),
                         wake: self.wake.clone(),
                     });
                 }
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            for id in pending.primary_reads {
-                if self
-                    .sender
-                    .send(Reply::PrimaryText { id, text: None })
-                    .is_ok()
-                {
-                    (self.wake)();
+                #[cfg(target_os = "linux")]
+                ClipboardReadKind::PrimarySelection => {
+                    rune_transfer::clipboard::native::send_request(Request::ReadPrimary {
+                        id: req.id,
+                        reply: self.sender.clone(),
+                        wake: self.wake.clone(),
+                    });
                 }
-            }
-            for (id, _mime) in pending.primary_format_reads {
-                if self
-                    .sender
-                    .send(Reply::FormatData { id, data: None })
-                    .is_ok()
-                {
-                    (self.wake)();
+                #[cfg(not(target_os = "linux"))]
+                ClipboardReadKind::PrimarySelection => {
+                    if self
+                        .sender
+                        .send(Reply::PrimaryText {
+                            id: req.id,
+                            text: None,
+                        })
+                        .is_ok()
+                    {
+                        (self.wake)();
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                ClipboardReadKind::PrimarySelectionFormat { mime } => {
+                    if !is_valid_mime(&mime) {
+                        if self
+                            .sender
+                            .send(Reply::FormatData {
+                                id: req.id,
+                                data: None,
+                            })
+                            .is_ok()
+                        {
+                            (self.wake)();
+                        }
+                    } else {
+                        rune_transfer::clipboard::native::send_request(
+                            Request::ReadPrimaryFormat {
+                                id: req.id,
+                                mime,
+                                reply: self.sender.clone(),
+                                wake: self.wake.clone(),
+                            },
+                        );
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                ClipboardReadKind::PrimarySelectionFormat { mime: _ } => {
+                    if self
+                        .sender
+                        .send(Reply::FormatData {
+                            id: req.id,
+                            data: None,
+                        })
+                        .is_ok()
+                    {
+                        (self.wake)();
+                    }
                 }
             }
         }
@@ -435,23 +515,11 @@ fn deliver(rt: &mut crate::runtime::RuntimeCore, reply: Reply) -> bool {
         Reply::Content {
             purpose: Purpose::Read(id),
             content,
-        } => {
-            rt.read_result(id, content);
-            true
-        }
-        Reply::PrimaryText { id, text } => {
-            rt.primary_read_result(id, text);
-            true
-        }
+        } => rt.read_result(id, content),
+        Reply::PrimaryText { id, text } => rt.primary_read_result(id, text),
         Reply::CopyImage { id, result } => rt.copy_image_result(id, result),
-        Reply::Formats { id, formats } => {
-            rt.formats_result(id, formats);
-            true
-        }
-        Reply::FormatData { id, data } => {
-            rt.format_read_result(id, data);
-            true
-        }
+        Reply::Formats { id, formats } => rt.formats_result(id, formats),
+        Reply::FormatData { id, data } => rt.format_read_result(id, data),
     }
 }
 
@@ -487,51 +555,55 @@ fn flush_to_memory(rt: &mut crate::runtime::RuntimeCore, m: &MemoryClipboard) {
             }
         }
     }
-    let pastes = pending
-        .pastes
-        .into_iter()
-        .map(|req| paste_queued_purpose(rt, req));
-    let reads = pastes.chain(pending.reads.into_iter().map(Purpose::Read));
-    for purpose in reads.collect::<Vec<_>>() {
-        if let Some(reply) = m.answer(purpose) {
+    for paste in pending.pastes {
+        if let Some(reply) = m.answer(paste_queued_purpose(rt, paste)) {
             let _ = deliver(rt, reply);
         }
     }
-    for id in pending.format_lists {
-        let _ = deliver(
-            rt,
-            Reply::Formats {
-                id,
-                formats: m.available_formats(),
-            },
-        );
-    }
-    for (id, mime) in pending.format_reads {
-        let _ = deliver(
-            rt,
-            Reply::FormatData {
-                id,
-                data: m.read_format(&mime),
-            },
-        );
-    }
-    for id in pending.primary_reads {
-        let _ = deliver(
-            rt,
-            Reply::PrimaryText {
-                id,
-                text: m.primary_text(),
-            },
-        );
-    }
-    for (id, mime) in pending.primary_format_reads {
-        let _ = deliver(
-            rt,
-            Reply::FormatData {
-                id,
-                data: m.read_primary_format(&mime),
-            },
-        );
+    for req in pending.reads {
+        match req.kind {
+            ClipboardReadKind::Content => {
+                if let Some(reply) = m.answer(Purpose::Read(req.id)) {
+                    let _ = deliver(rt, reply);
+                }
+            }
+            ClipboardReadKind::Formats => {
+                let _ = deliver(
+                    rt,
+                    Reply::Formats {
+                        id: req.id,
+                        formats: m.available_formats(),
+                    },
+                );
+            }
+            ClipboardReadKind::Format { mime } => {
+                let _ = deliver(
+                    rt,
+                    Reply::FormatData {
+                        id: req.id,
+                        data: m.read_format(&mime),
+                    },
+                );
+            }
+            ClipboardReadKind::PrimarySelection => {
+                let _ = deliver(
+                    rt,
+                    Reply::PrimaryText {
+                        id: req.id,
+                        text: m.primary_text(),
+                    },
+                );
+            }
+            ClipboardReadKind::PrimarySelectionFormat { mime } => {
+                let _ = deliver(
+                    rt,
+                    Reply::FormatData {
+                        id: req.id,
+                        data: m.read_primary_format(&mime),
+                    },
+                );
+            }
+        }
     }
 }
 

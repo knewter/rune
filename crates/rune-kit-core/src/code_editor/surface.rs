@@ -3,7 +3,7 @@ use std::panic::Location;
 use rune::{Color, LineFill, SelectionStyle, Span, TextHighlight, TextStyle};
 
 use super::fold::{FoldLabelsFn, FoldToggleFn};
-use super::gutter::resolve_gutter_width_with_folds;
+use super::gutter::{GutterPressFn, resolve_gutter_width_with_folds};
 use super::highlight::{HighlightSource, resolve_spans};
 use super::{CodeLayoutHandle, FoldRange, PAD_X, PAD_Y};
 use crate::syntax::{SyntaxTheme, hash_of};
@@ -45,6 +45,7 @@ pub(crate) struct CodeSurfaceOpts {
     pub(crate) folds: Vec<FoldRange>,
     pub(crate) on_fold_toggle: Option<FoldToggleFn>,
     pub(crate) fold_labels: Option<FoldLabelsFn>,
+    pub(crate) on_gutter_press: Option<GutterPressFn>,
     pub(crate) layout_handle: Option<CodeLayoutHandle>,
 }
 
@@ -77,6 +78,7 @@ impl CodeSurfaceOpts {
             folds: Vec::new(),
             on_fold_toggle: None,
             fold_labels: None,
+            on_gutter_press: None,
             layout_handle: None,
         }
     }
@@ -130,27 +132,6 @@ impl CodeSurfaceOpts {
             EditorScrollBar::None => None,
             EditorScrollBar::Kit => Some(ScrollBarStyle::from_kit(k)),
             EditorScrollBar::Styled(s) => Some(s),
-        }
-    }
-
-    pub(super) fn take_merged_spans(
-        &mut self,
-        k: &Kit,
-        highlighter: Option<&HighlightSource>,
-        highlight_key: Option<u64>,
-        language: Option<&str>,
-        text: &str,
-    ) -> Vec<Span> {
-        let extra = std::mem::take(&mut self.extra_spans);
-        if highlighter.is_some() || language.is_some() {
-            let theme = self.syntax_theme.take().unwrap_or_else(|| SyntaxTheme::from_kit(k));
-            let syntax_spans = resolve_spans(highlighter, highlight_key, language, &theme, text);
-            let mut combined = Vec::with_capacity(syntax_spans.len() + extra.len());
-            combined.extend_from_slice(&syntax_spans);
-            combined.extend(extra);
-            combined
-        } else {
-            extra
         }
     }
 
@@ -464,6 +445,21 @@ macro_rules! impl_code_surface_builders {
             f: impl Fn(crate::code_editor::FoldLabel) -> Option<String> + 'static,
         ) -> Self {
             self.surface.fold_labels = Some(std::rc::Rc::new(f));
+            self
+        }
+
+        /// Intercepts primary pointer gestures on the gutter (`Down`, deduplicated `Move`, `Up`,
+        /// and `Cancel`).
+        ///
+        /// Return `true` on [`GutterPhase::Down`](crate::code_editor::GutterPhase::Down) to claim
+        /// the gesture and suppress [`CodeEditor`](crate::code_editor::CodeEditor)'s built-in
+        /// gutter line selection and focus changes for the entire gesture; return `false` to fall
+        /// through.
+        pub fn on_gutter_press<S: 'static>(
+            mut self,
+            f: impl Fn(&mut S, crate::code_editor::GutterEvent, &mut rune::Tx) -> bool + 'static,
+        ) -> Self {
+            self.surface.on_gutter_press = Some(crate::code_editor::gutter::erase_gutter_press(f));
             self
         }
 

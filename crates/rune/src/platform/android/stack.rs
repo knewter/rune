@@ -13,7 +13,6 @@ use crate::runtime::Waker;
 #[cfg(test)]
 use crate::runtime::RuntimeCore;
 use crate::window::WakeEvent;
-use crate::windows::AnyWindowSpec;
 #[cfg(target_os = "android")]
 use super::editor::EditorSnapshot;
 #[cfg(target_os = "android")]
@@ -37,7 +36,7 @@ use super::presence::PresenceStep;
 #[cfg(target_os = "android")]
 use super::surface::AndroidSurface;
 
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
 pub(crate) mod inspect;
 mod lifecycle;
 mod saved_state;
@@ -65,6 +64,8 @@ pub(crate) struct PageStack {
     handle_events: Arc<Mutex<Vec<WakeEvent>>>,
     waker: Waker,
     env: StackEnv,
+    #[cfg(any(target_os = "android", test))]
+    refresh_hz: Option<f64>,
     host_visible: bool,
     host_focused: bool,
     pending_saved_states: std::collections::HashMap<String, Vec<u8>>,
@@ -82,6 +83,8 @@ impl PageStack {
             handle_events: Arc::new(Mutex::new(Vec::new())),
             waker,
             env: StackEnv::default(),
+            #[cfg(any(target_os = "android", test))]
+            refresh_hz: None,
             host_visible: false,
             host_focused: false,
             pending_saved_states: std::collections::HashMap::new(),
@@ -114,13 +117,6 @@ impl PageStack {
     #[cfg(test)]
     pub(crate) fn has_live_key(&self, key: &str) -> bool {
         self.slots.iter().flatten().any(|p| p.key() == key)
-    }
-
-    /// Replaces the stack with the initial windows from `App::run` or `run_windows`.
-    /// The first window becomes the root page (slot `0`); any additional windows from
-    /// `App::window` or the factory are registered behind or above it according to visibility.
-    pub(crate) fn set_initial(&mut self, specs: Vec<AnyWindowSpec>) {
-        self.set_initial_with_saved_state(specs, None);
     }
 
     fn sync_top_env(&mut self) {
@@ -186,6 +182,7 @@ impl PageStack {
         self.sync_top_env();
     }
 
+    #[cfg(target_os = "android")]
     pub(crate) fn set_network_status(&mut self, status: crate::NetworkStatus) {
         self.env.network_status = Some(status.sanitized());
         self.sync_top_env();
@@ -274,6 +271,10 @@ impl PageStack {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) fn top_cursor(&self) -> crate::el::Cursor {
         self.top_page().map_or(crate::el::Cursor::Default, AndroidPage::cursor)
+    }
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn top_touch_gesture_active(&self) -> bool {
+        self.top_page().is_some_and(AndroidPage::touch_gesture_active)
     }
 
     #[cfg(target_os = "android")]
@@ -374,8 +375,21 @@ impl PageStack {
     }
 
     #[cfg(any(target_os = "android", test))]
-    pub(crate) fn top_transparent(&self) -> bool {
-        self.top_page().is_some_and(AndroidPage::transparent)
+    pub(crate) fn top_transparent(&self) -> bool { self.top_page().is_some_and(AndroidPage::transparent) }
+    #[cfg(target_os = "android")]
+    pub(crate) fn top_present_mode(&self) -> Option<wgpu::PresentMode> { self.top_page().and_then(AndroidPage::present_mode) }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn set_refresh_hz(&mut self, hz: f32) {
+        if hz.is_finite() && hz > 0.0 {
+            self.refresh_hz = Some(f64::from(hz));
+        }
+    }
+
+    /// Whether the top visible page has an active gated observation consumer requesting GPU timing.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn top_wants_gpu_timing(&self) -> bool {
+        self.top_page().is_some_and(AndroidPage::wants_gpu_timing)
     }
 
     /// Whether Rune currently wants Android 13+ / 14+ to intercept system Back / predictive back
@@ -570,10 +584,12 @@ impl PageStack {
         target: Option<crate::time::Instant>,
     ) -> Option<(EmbedFrame, Vec<Haptic>, PickStep, PresenceStep, (EditorSnapshot, WindowSync))> {
         let top_slot = *self.visible_stack.last()?;
+        surface.note_active_page(top_slot);
         let env = self.env.clone();
         let wake = self.waker.clone();
+        let refresh_hz = self.refresh_hz;
         let (result, haptics, pick_step, presence_step) = match self.slots.get_mut(top_slot).and_then(Option::as_mut) {
-            Some(page) => (page.draw(surface, env, &wake, target), page.take_haptics(), page.take_file_pick(), page.take_user_presence()),
+            Some(page) => (page.draw(surface, env, &wake, target, refresh_hz), page.take_haptics(), page.take_file_pick(), page.take_user_presence()),
             None => return None,
         };
         if let PickStep::Start(ref req) = pick_step {
@@ -651,6 +667,7 @@ impl PageStack {
     }
 
     /// Delivers a system wall-clock or time-zone change notification to every initialized page.
+    #[cfg(target_os = "android")]
     pub(crate) fn notify_clock_change(&mut self, kind: crate::ClockChangeKind) {
         for page in self.slots.iter_mut().flatten() {
             page.notify_clock_change(kind);
@@ -706,17 +723,23 @@ impl PageStack {
 
     #[cfg(test)]
     pub(crate) fn step_top_frame(&mut self, dt: f64) -> bool {
+        self.step_top_frame_at(dt, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn step_top_frame_at(&mut self, dt: f64, target: Option<crate::time::Instant>) -> bool {
         let _ = self.pump();
         let Some(&top_slot) = self.visible_stack.last() else {
             return false;
         };
         let env = self.env.clone();
         let wake = self.waker.clone();
+        let refresh_hz = self.refresh_hz;
         let mut animating = self
             .slots
             .get_mut(top_slot)
             .and_then(Option::as_mut)
-            .is_some_and(|p| p.step_headless_frame(dt, env, &wake));
+            .is_some_and(|p| p.step_headless_frame(dt, env, &wake, target, refresh_hz));
         if self.pump() {
             animating = true;
         }

@@ -17,6 +17,9 @@ use crate::el::virtual_list::{VirtualList, VirtualParkEnv};
 use crate::runtime::HashMap;
 
 /// Maximum number of recently-unmounted virtual tables retained across tabs.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(in crate::runtime) const RECENT_VIRTUALS_CAP: usize = 64;
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub(in crate::runtime) const RECENT_VIRTUALS_CAP: usize = 16;
 
 /// Upper bound on total row keys held across all parked virtual tables.
@@ -41,6 +44,7 @@ impl ParkedAt {
     }
 }
 
+#[derive(Clone)]
 struct ParkedVirtual {
     path: Box<str>,
     list: VirtualList,
@@ -49,7 +53,7 @@ struct ParkedVirtual {
 
 /// Small oldest-first LRU cache of recently-unmounted [`VirtualList`] tables (newest at back),
 /// plus temporary non-committing probe paths rolled back in `CommitState::discard_measured`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct RecentVirtuals {
     entries: VecDeque<ParkedVirtual>,
     total_keys: usize,
@@ -179,6 +183,19 @@ impl RecentVirtuals {
         self.total_keys = self.total_keys.saturating_sub(entry.list.keys.len());
         entry.list.mark_restored(horizontal, env);
         Some(entry.list)
+    }
+
+    /// Snapshots all parked entries if at least one matches `matches`, so an isolated
+    /// `RetainedRegion` splice that restores a parked list can roll back atomically on fallback.
+    pub(in crate::runtime) fn snapshot_if_any_under(
+        &self,
+        mut matches: impl FnMut(&str) -> bool,
+    ) -> Option<Self> {
+        if self.entries.iter().any(|e| matches(&e.path)) {
+            Some(self.clone())
+        } else {
+            None
+        }
     }
 
     /// Records a temporary `VirtualList` inserted into `CommitState::virtuals` by a

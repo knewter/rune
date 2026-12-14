@@ -1,5 +1,5 @@
 use super::*;
-use crate::{ImageLimits, RasterInfo, probe_raster};
+use crate::{ImageLimits, RasterFormat, RasterInfo, probe_raster, probe_raster_with_format};
 
 fn push_attr(out: &mut Vec<u8>, name: &str, kind: &str, value: &[u8]) {
     out.extend_from_slice(name.as_bytes());
@@ -184,6 +184,16 @@ fn probe_raster_reports_openexr_size_and_web_header_check_refuses_exr() {
         }),
     );
     assert_eq!(
+        probe_raster_with_format(&hdr, ImageLimits::new()),
+        Ok((
+            RasterInfo {
+                encoded_size: [320, 180],
+                upright_size: Some([320, 180]),
+            },
+            RasterFormat::Exr,
+        )),
+    );
+    assert_eq!(
         crate::header::probe_dimensions_with_limits(&hdr, ImageLimits::new()),
         Ok((320, 180)),
     );
@@ -238,8 +248,8 @@ fn manifest_declares_opt_in_exr_feature_and_forwards_from_rune() {
     let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../rune/Cargo.toml"))
         .expect("read crates/rune/Cargo.toml");
     assert!(
-        image_manifest.lines().any(|l| l.trim() == r#"exr = ["image?/exr"]"#),
-        "rune-image Cargo.toml must declare opt-in `exr = [\"image?/exr\"]`"
+        image_manifest.lines().any(|l| l.trim() == r#"exr = ["dep:image", "image?/exr"]"#),
+        "rune-image Cargo.toml must declare opt-in `exr = [\"dep:image\", \"image?/exr\"]`"
     );
     assert!(
         rune_manifest.lines().any(|l| l.trim() == r#"exr = ["rune-image/exr"]"#),

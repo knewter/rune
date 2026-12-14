@@ -25,14 +25,14 @@ use crate::windows::{WindowOptions, WindowSpec};
 use super::PacingConfig;
 use super::app::{TypedWindowApp, WindowApp};
 use super::{Host, SpecGeometry, any_host, gpu_loss, setup_waker};
-#[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
 use super::window_script;
 
 pub(super) struct HostWaker {
     app_woken: WakeGate,
     pub(super) waker: Waker,
     live_proxy: EventLoopProxy<WakeEvent>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     frame_proxy: EventLoopProxy<WakeEvent>,
 }
 
@@ -46,7 +46,7 @@ impl HostWaker {
         extract_startup_token: bool,
     ) -> (Self, WindowHandle, usize, Rc<RefCell<Weak<Gpu>>>, bool) {
         #[cfg(feature = "media")]
-        crate::video::enable_playback();
+        crate::runtime::hooks::enable_video_playback();
         cx.overlays.append(overlays);
         let native_handle = handle.unwrap_or_else(|| WindowHandle::new(key));
         let crate::window::Start { proxy, slot, gpu: gpu_pool, wayland, .. } = cx;
@@ -57,7 +57,7 @@ impl HostWaker {
         let _ = standard_menus;
         native_handle.bind(proxy.clone(), slot, extract_startup_token);
         let live_proxy = proxy.clone();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         let frame_proxy = proxy.clone();
         let app_woken = WakeGate::new();
         let waker = app_woken.waker(move || proxy.send_event(WakeEvent::App(slot)).is_ok());
@@ -65,7 +65,7 @@ impl HostWaker {
             app_woken,
             waker,
             live_proxy,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             frame_proxy,
         };
         (prepared, native_handle, slot, gpu_pool, wayland)
@@ -96,6 +96,7 @@ pub(super) struct HostInit {
     pub(super) wide_color_blend: crate::WideColorBlend,
     pub(super) wide_color_depth: crate::WideColorDepth,
     pub(super) vsync: bool,
+    pub(super) present_mode: Option<wgpu::PresentMode>,
     pub(super) native_handle: WindowHandle,
     pub(super) hooks: crate::window::geometry::WindowHooks,
     pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
@@ -109,14 +110,14 @@ pub(super) struct HostInit {
     pub(super) args: Args,
     pub(super) keep_running: bool,
     pub(super) dynamic: bool,
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub(super) inspect_socket: bool,
     pub(super) release_gpu: bool,
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     pub(super) cpu_first: crate::CpuFirst,
     pub(super) keyboard_dispatch: crate::KeyboardDispatch,
     pub(super) pointer_dispatch: crate::PointerDispatch,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(super) resize_sync: crate::ResizeSync,
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
     pub(super) gpu_loss_latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>,
@@ -170,7 +171,7 @@ impl Host {
             app.runtime.respect_user_font_smoothing = false;
         }
         let dynamic = cx.dynamic;
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         let inspect_socket = cx.inspect_socket;
         let (prepared, native_handle, slot, gpu_pool, wayland) =
             HostWaker::prepare(&key, handle, &mut app.overlays, cx, app.standard_menus, !(cfg!(target_os = "macos") && app.macos_window.launcher) && app.open && options.visible);
@@ -207,13 +208,14 @@ impl Host {
         let wide_color_blend = app.wide_color_blend;
         let wide_color_depth = app.wide_color_depth;
         let vsync = app.vsync;
+        let present_mode = app.present_mode;
         let gpu_loss_policy = app.gpu_loss_policy;
         let gpu_loss_latch = app.gpu_loss_latch.take();
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         let cpu_first = app.cpu_first;
         let keyboard_dispatch = app.keyboard_dispatch;
         let pointer_dispatch = app.pointer_dispatch;
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         let resize_sync = app.resize_sync;
         let (open, keep_running, release_gpu, prewarm_effects, fit_height, float_on_open) = (
             app.open, app.keep_running, app.release_gpu, app.prewarm_effects, app.fit_content_height, app.float_on_open,
@@ -259,6 +261,10 @@ impl Host {
             gpu_loss_latch.clone(),
         )
         .with_prewarm_shaders(prewarm_shaders.clone());
+        let interactive = args.script.is_none()
+            && args.window_script.is_none()
+            && args.trace.is_none()
+            && args.frames.is_none();
         #[cfg(all(debug_assertions, not(target_os = "android")))]
         let (spec, mut rt, shared, dev_state) = {
             let _startup_stages = observability.scope_stages(None);
@@ -267,7 +273,15 @@ impl Host {
             let size = args.size.unwrap_or(spec.size);
             // The window reports the system appearance and scale when it opens.
             let env = Env::new(args.theme.as_deref() != Some("light"), 1.0);
-            let rt = runtime_for_configured(&spec, state, size, env, setup_waker(&shared.core), Some(runtime));
+            let build_rt = || runtime_for_configured(&spec, state, size, env, setup_waker(&shared.core), Some(runtime));
+            let rt = if interactive {
+                rune_text::fonts::face_weights::with_boot_async_system_fallbacks(
+                    prepared.waker.clone(),
+                    build_rt,
+                )
+            } else {
+                build_rt()
+            };
             (spec, rt, shared, dev_state)
         };
         #[cfg(not(all(debug_assertions, not(target_os = "android"))))]
@@ -277,7 +291,15 @@ impl Host {
             let size = args.size.unwrap_or(spec.size);
             // The window reports the system appearance and scale when it opens.
             let env = Env::new(args.theme.as_deref() != Some("light"), 1.0);
-            let rt = runtime_for_configured(&spec, state, size, env, setup_waker(&shared.core), Some(runtime));
+            let build_rt = || runtime_for_configured(&spec, state, size, env, setup_waker(&shared.core), Some(runtime));
+            let rt = if interactive {
+                rune_text::fonts::face_weights::with_boot_async_system_fallbacks(
+                    prepared.waker.clone(),
+                    build_rt,
+                )
+            } else {
+                build_rt()
+            };
             (spec, rt, shared)
         };
         rt.core_mut().set_window_key(Some(&key));
@@ -340,6 +362,7 @@ impl Host {
             wide_color_blend,
             wide_color_depth,
             vsync,
+            present_mode,
             native_handle,
             hooks,
             on_frame_encoded,
@@ -353,14 +376,14 @@ impl Host {
             args,
             keep_running,
             dynamic,
-            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             inspect_socket,
             release_gpu,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             cpu_first,
             keyboard_dispatch,
             pointer_dispatch,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             resize_sync,
             gpu_loss_policy,
             gpu_loss_latch,
@@ -390,7 +413,7 @@ impl Host {
                 app_woken,
                 waker,
                 live_proxy,
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
                 frame_proxy,
             },
             shared,
@@ -415,6 +438,7 @@ impl Host {
             wide_color_blend,
             wide_color_depth,
             vsync,
+            present_mode,
             native_handle,
             hooks,
             on_frame_encoded,
@@ -428,14 +452,14 @@ impl Host {
             mut args,
             keep_running,
             dynamic,
-            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             inspect_socket,
             release_gpu,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             cpu_first,
             keyboard_dispatch,
             pointer_dispatch,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             resize_sync,
             gpu_loss_policy,
             gpu_loss_latch,
@@ -505,7 +529,7 @@ impl Host {
         let has_comp = app.has_compositor();
         let meter = SurfaceMeter::new(native_handle.key(), native_handle.native.stats.clone());
         // One window replays: the one `--window` names, else the first window the app opens.
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         let window_script = {
             let replays = args.window_script.is_some() && match args.window.as_deref() {
                 Some(key) => native_handle.key() == key,
@@ -551,11 +575,11 @@ impl Host {
         let mut frame_capture = crate::frame::capture::CaptureClient::default();
         frame_capture.connect(waker.clone());
         let popup = crate::popup_menu::Presenter::new(waker.clone());
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         let inspect_active = inspect_socket || args.inspect_socket.is_some();
-        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
         let inspect_active = false;
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         let inspect_background_lock =
             inspect_active && args.inspect_background && crate::tooling::dev_tooling_enabled();
         let virtual_file_dialogs = crate::file_dialog::Presenter::virtual_dialogs_for(
@@ -606,6 +630,7 @@ impl Host {
             wide_color_blend,
             wide_color_depth,
             vsync,
+            present_mode,
             applied_theme: None,
             native_handle,
             hooks,
@@ -615,6 +640,7 @@ impl Host {
             frame_presented,
             #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
             pacing_config: PacingConfig { ambient_period, unfocused_period, focused: true },
+            slot,
             life: Life::Unopened,
             keeps_loop,
             geometry,
@@ -626,16 +652,19 @@ impl Host {
             dynamic,
             #[cfg(target_os = "windows")]
             chores: Default::default(),
+            #[cfg(target_os = "macos")]
+            mac_chores: Default::default(),
             ends_app: false,
             closed_for_quit_cleanup: false,
             turn: any_host::Turn::Between,
+            a11y_turn: super::events::A11yTurnState::default(),
             _incoming: incoming,
             release_gpu,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             cpu_first,
             keyboard_dispatch,
             pointer_dispatch,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             resize_sync,
             terminal_loss,
             recover_wake,
@@ -667,6 +696,9 @@ impl Host {
             started: false,
             clock: FrameClock::new(crate::time::now()),
             idle: true,
+            in_draw: false,
+            #[cfg(target_os = "macos")]
+            in_sync_resize_draw: false,
             frame_hold: Default::default(),
             rest: Rest::default(),
             retire: Default::default(),
@@ -688,15 +720,15 @@ impl Host {
             frame_move: None,
             opacity: super::super::opacity::WindowOpacity::new(),
             opacity_zero_hittest: false,
-            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             trace: None,
-            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             trace_start: None,
-            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             trace_frames: 0,
-            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             window_script,
-            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             inspect: crate::tooling::inspect_socket::HostInspectState {
                 background_lock: inspect_background_lock,
                 ..Default::default()
@@ -705,7 +737,7 @@ impl Host {
             idle_inhibit: crate::platform::idle_inhibit::IdleInhibit::new(keep_awake, geometry.title),
             #[cfg(target_os = "macos")]
             present_log,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             frame_wake: Arc::new(move || { frame_proxy.send_event(WakeEvent::DisplayTick(slot)).ok(); }),
         }
     }

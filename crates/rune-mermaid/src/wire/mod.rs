@@ -6,6 +6,8 @@ mod decode;
 mod encode;
 #[cfg(test)]
 mod tests;
+#[allow(dead_code)]
+pub(crate) mod worker;
 
 use rune::Color;
 
@@ -15,13 +17,18 @@ use crate::canvas::model::Hover;
 use crate::error::MermaidError;
 use crate::steady_mem::SteadyMemory;
 
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 pub(crate) use decode::{decode_scene_result, decode_style_request, decode_svg_result};
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 pub(crate) use encode::{encode_scene_result, encode_style_request, encode_svg_result};
 
 /// Magic prefix identifying version 1 of the Mermaid binary wire format.
 pub(crate) const WIRE_MAGIC: [u8; 4] = *b"MD01";
+/// Magic prefix identifying version 2 style requests with custom `FlowchartGeometry` or scenes with route cuts.
+pub(crate) const WIRE_MAGIC_V2: [u8; 4] = *b"MD02";
+
+/// Scene with exact routed ports and shaft provenance.
+pub(crate) const WIRE_MAGIC_V3: [u8; 4] = *b"MD03";
 
 pub(crate) const KIND_STYLE_REQ: u8 = 1;
 pub(crate) const KIND_SCENE_RES: u8 = 2;
@@ -34,6 +41,14 @@ pub(crate) const FLAG_GROWING: u32 = 1 << 0;
 /// normal browser `wasm32` render path to avoid duplicating geometry already stored in `pieces`).
 #[allow(dead_code)]
 pub(crate) const FLAG_INCLUDE_OPS: u32 = 1 << 1;
+/// `render_scene` flag: retain and reuse `SteadyMemory` inside the guest's 8-slot LRU cache
+/// keyed by `(FenceKey, font_epoch)` instead of round-tripping `SteadyMemory` over the wire.
+#[allow(dead_code)]
+pub(crate) const FLAG_USE_FENCE_SLOT: u32 = 1 << 2;
+/// `render_scene` flag: clear any existing guest `SteadyMemory` slot for `FenceKey` before
+/// running this growing build (used when a fence's source was rewritten rather than appended).
+#[allow(dead_code)]
+pub(crate) const FLAG_RESET_FENCE_SLOT: u32 = 1 << 3;
 /// `render_svg` flag: wrap the emitted SVG in the rounded surface card frame.
 #[allow(dead_code)]
 pub(crate) const FLAG_SVG_FRAMED: u32 = 1 << 0;

@@ -39,21 +39,27 @@ pub(in crate::runtime) fn shrink_set<K: Eq + std::hash::Hash, S: std::hash::Buil
 }
 
 impl paint_state::PaintState {
+    /// Retained CPU heap bytes of paint instances, marks, `PaintKeep`, and paint scratch.
+    #[inline]
+    pub(in crate::runtime) fn retained_bytes(&self, inst_cap: usize, marks_cap: usize) -> usize {
+        inst_cap
+            .saturating_mul(size_of::<Instance>())
+            .saturating_add(marks_cap.saturating_mul(size_of::<u32>()))
+            .saturating_add(self.keep.retained_bytes())
+            .saturating_add(self.scratch_retained_bytes())
+    }
+
     /// Syncs `rune.runtime.paint` (`RuntimeCore.instances`/`marks` + `PaintKeep` + paint scratch).
     #[inline]
     pub(in crate::runtime) fn sync_paint_gauge(&mut self, inst_cap: usize, marks_cap: usize) {
         if procwatch::gauges_enabled() {
-            let bytes = inst_cap * size_of::<Instance>()
-                + marks_cap * size_of::<u32>()
-                + self.keep.retained_bytes()
-                + self.scratch_retained_bytes();
-            self.paint_gauge.set(bytes);
+            self.paint_gauge.set(self.retained_bytes(inst_cap, marks_cap));
         }
     }
 }
 
 impl types::TreeState {
-    pub(super) fn rest(&mut self, drop_spare: bool, memo_active: bool) {
+    pub(super) fn rest(&mut self, drop_spare: bool, memo: Option<&crate::memo::MemoCache>) {
         let live = self.nodes.len();
         let input_fresh = self.fresh_input_indices().is_some();
         shrink_vec(&mut self.nodes, 64);
@@ -84,7 +90,7 @@ impl types::TreeState {
         self.key_index.rest();
         self.lists.rest();
         self.report_gates.rest();
-        self.sync_nodes_gauge(memo_active);
+        self.sync_nodes_gauge(memo);
     }
 }
 
@@ -178,6 +184,8 @@ impl RuntimeCore {
                     input.clear_pixel_closures();
                 }
             }
+            self.tree.nodes_changed();
+            self.tree.lists.forget();
             dropped = true;
         }
         if has_virtual_pixels {
@@ -207,6 +215,7 @@ impl RuntimeCore {
         self.motion.clear_flights();
         self.text.release_masks();
         self.paint.text_quads.clear();
+        self.paint.clear_isolated_caches();
         self.paint.gradient_glyphs.clear();
     }
 
@@ -235,7 +244,7 @@ impl RuntimeCore {
         self.motion.clear_flights();
         self.motion.launches_mut().clear_recent_sources();
         self.text.release_hidden();
-        paint::shape::clear_stroke_cache();
+        hooks::clear_stroke_cache();
         self.paint.release_hidden();
         self.hit.release_hidden();
         self.commit.clear_memo();
@@ -243,15 +252,24 @@ impl RuntimeCore {
         self.commit.rest();
         self.commit.dirty = true;
         self.commit.relayout = true;
-        self.tree.sync_nodes_gauge(false);
+        self.tree.sync_nodes_gauge(None);
+        self.tree.clear_seen_scratch();
         self.commit.sync_scene_gauge(&self.scene);
         self.sync_interaction_gauge();
+        rune_core::shrink_tracked_slab();
+        types::sync_tracked_slab_gauge();
     }
 
     fn shrink_frame_tables(&mut self, idle_rest: bool) {
         let live_nodes = self.tree.nodes.len();
         let live_inst = self.instances.len();
-        let live_hits = (self.hit.hits.len(), self.hit.wheel_hits.len());
+        let live_hits = [
+            self.hit.hits.len(),
+            self.hit.wheel_hits.len(),
+            self.hit.overlay_hits.len(),
+            self.hit.help_hits.len(),
+            self.hit.drop_hits.len(),
+        ];
         paint_keep::shrink_live_vec(&mut self.instances, 64, idle_rest);
         if self.track_marks && !self.marks.is_empty() {
             paint_keep::shrink_live_vec(&mut self.marks, 64, idle_rest);
@@ -270,9 +288,9 @@ impl RuntimeCore {
         }
         self.scroll.rest(idle_rest);
         if idle_rest {
-            paint::shape::clear_stroke_cache();
+            hooks::clear_stroke_cache();
         } else {
-            paint::shape::trim_stroke_cache();
+            hooks::trim_stroke_cache();
         }
         let live_sticky_frames = self.scroll.sticky_frame.frames_len();
         self.paint.rest(live_nodes, live_inst, live_hits, live_marks, live_sticky_frames, idle_rest, &self.tree);
@@ -284,6 +302,8 @@ impl RuntimeCore {
         self.scene.shrink_to_live();
         self.commit.sync_scene_gauge(&self.scene);
         self.sync_interaction_gauge();
+        rune_core::shrink_tracked_slab();
+        types::sync_tracked_slab_gauge();
         if let Some(a11y) = self.host.a11y_mut() {
             a11y.rest();
         }
@@ -306,6 +326,37 @@ impl RuntimeCore {
         }
     }
 
+    /// Skips rebuilding `pinned_unmounted_paths` when `path_ids` is already pruned and every
+    /// tracked unmounted pin still holds scroll, growth, or reveal state, keeping repeated
+    /// `rest()` calls allocation-free while preserving `prune_path_ids` postconditions.
+    fn prune_path_ids_if_needed(&mut self) {
+        let already_pruned = !self.tree.parked_paths_exact
+            && self.commit.memo.parked.parked_id_count() == 0
+            && self.tree.retired_paths.is_empty()
+            && self.tree.path_ids.len()
+                == self
+                    .tree
+                    .node_index
+                    .len()
+                    .saturating_add(self.tree.pinned_unmounted_paths.len())
+            && self.tree.pinned_unmounted_paths.iter().all(|path| {
+                self.tree.path_ids.get(path.as_str()).is_some_and(|id| {
+                    !self.tree.node_index.contains_key(id)
+                        && (self.scroll.scrolls.contains_key(id)
+                            || self.motion.stacks.contains_key(id)
+                            || self.motion.grows.contains_key(id)
+                            || self.motion.has_reveal(*id))
+                })
+            });
+        if already_pruned {
+            self.commit.memo.parked.mark_path_ids_pruned();
+            self.tree.retired_paths = Vec::new();
+            types::NodePath::without_retired_tracking(types::NodePath::clear_retired);
+            return;
+        }
+        self.prune_path_ids();
+    }
+
     /// Periodic soft trim during sustained continuous drawing (`RestEffect::TrimUnused`): releases
     /// stale text layouts (keeping the last commit and every layout or elision still held by a
     /// live node), unshown image atlas slots and empty pages (preserving `shown` slots, deferred
@@ -324,10 +375,10 @@ impl RuntimeCore {
         // references from prior commits drop their strong counts on this pass; if zero view
         // commits occurred in the last 30 s window, drop `spare_nodes`'s backing buffer too.
         let drop_spare = self.host.companion.record_trim_commits(self.commit.commits);
-        self.prune_path_ids();
-        self.tree.rest(drop_spare, !self.commit.memo.is_empty());
+        self.prune_path_ids_if_needed();
         let now_s = self.now_clock();
         self.commit.trim_unused(now_s);
+        self.tree.rest(drop_spare, Some(&self.commit.memo));
         self.touch_visible_glyph_cache();
         self.text.trim_unused();
         self.images.trim_unused();
@@ -335,6 +386,9 @@ impl RuntimeCore {
         #[cfg(not(target_arch = "wasm32"))]
         self.motion.trim_unused();
         self.shrink_frame_tables(false);
+        if let Some(bridge) = self.paint.present.as_deref_mut() {
+            bridge.trim_unused();
+        }
         self.host.companion.trim_unused(self.commit.commits);
         run_thread_trim_hooks();
     }
@@ -347,16 +401,24 @@ impl RuntimeCore {
     /// dirty or disturbing mounted views or active loops.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn trim_after_view_close(&mut self) {
-        self.prune_path_ids();
-        self.tree.rest(false, !self.commit.memo.is_empty());
+        self.prune_path_ids_if_needed();
         self.commit.trim_after_view_close();
+        self.tree.rest(true, Some(&self.commit.memo));
         self.touch_visible_glyph_cache();
-        self.text.trim_after_view_close();
+        if self.text.trim_after_view_close() {
+            self.paint.keep.cycles.bump_paint();
+            self.paint.keep.invalidate();
+            self.paint.fast.invalidate_idle();
+            self.invalidate();
+        }
         self.images.trim_unused();
         self.motion.rest(&self.tree.node_index);
         #[cfg(not(target_arch = "wasm32"))]
         self.motion.trim_unused();
         self.shrink_frame_tables(false);
+        if let Some(bridge) = self.paint.present.as_deref_mut() {
+            bridge.trim_unused();
+        }
         self.host.companion.trim_unused(self.commit.commits);
         run_thread_trim_hooks();
     }
@@ -396,11 +458,16 @@ impl RuntimeCore {
 
     fn rest_inner(&mut self, unseen_budgeted: bool) {
         self.host.companion.note_rest_commits(self.commit.commits);
-        self.prune_path_ids();
-        self.tree.rest(true, !self.commit.memo.is_empty());
+        self.prune_path_ids_if_needed();
         self.commit.rest();
+        self.tree.rest(true, Some(&self.commit.memo));
         self.touch_visible_glyph_cache();
-        self.text.rest();
+        if self.text.rest() {
+            self.paint.keep.cycles.bump_paint();
+            self.paint.keep.invalidate();
+            self.paint.fast.invalidate_idle();
+            self.invalidate();
+        }
         if unseen_budgeted {
             self.images.rest_unseen();
         } else {
@@ -413,9 +480,7 @@ impl RuntimeCore {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(rewind) = self.motion.rewind() {
-            rewind.rest();
-        }
+        self.motion.rest_rewind();
         self.motion.rest(&self.tree.node_index);
         self.shrink_frame_tables(true);
         self.host.companion.rest(self.commit.commits);
@@ -445,7 +510,6 @@ impl RuntimeCore {
     }
 
     /// Stable per-runtime window identifier used to key [`crate::render::WindowResidency`].
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn residency_window_id(&self) -> u64 {
         self.host.companion.runtime_id()
@@ -453,7 +517,6 @@ impl RuntimeCore {
 
     /// Stores the latest GPU residency snapshot published by this window's renderer (or `None`
     /// after GPU teardown/loss).
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn set_gpu_residency(&self, snapshot: Option<crate::render::WindowResidency>) {
         self.host.companion.set_gpu_residency(snapshot);
@@ -481,7 +544,6 @@ impl RuntimeCore {
 
     /// Stores the latest per-kind GPU resource snapshot published by this window's renderer (or
     /// `None` after GPU teardown/loss).
-    #[cfg(any(test, not(target_arch = "wasm32")))]
     #[inline]
     pub(crate) fn set_gpu_resource_usage(&self, usage: Option<crate::render::GpuResourceUsage>) {
         self.host.companion.set_gpu_resources(usage);
@@ -489,14 +551,12 @@ impl RuntimeCore {
 
     /// Marks whether a live window host fulfills queued [`Tx::read_gpu_resources`] requests directly
     /// against its GPU renderer.
-    #[cfg(any(test, not(target_arch = "wasm32")))]
     #[inline]
     pub(crate) fn set_gpu_resources_hosted(&self, hosted: bool) {
         self.host.companion.set_gpu_resources_hosted(hosted);
     }
 
     /// Returns `true` and clears the flag when a handler requested [`Tx::release_damage_copy`].
-    #[cfg(any(test, not(target_arch = "wasm32")))]
     #[inline]
     pub(crate) fn take_release_damage_copy(&self) -> bool {
         self.host.companion.take_release_damage_copy()
@@ -510,7 +570,6 @@ impl RuntimeCore {
     }
 
     /// Whether any [`Tx::read_gpu_resources`] callback is queued for host fulfillment.
-    #[cfg(any(test, not(target_arch = "wasm32")))]
     #[inline]
     pub(crate) fn has_pending_gpu_resource_reads(&self) -> bool {
         self.host.companion.has_pending_gpu_resource_reads()
@@ -567,7 +626,6 @@ impl RuntimeCore {
 
     /// Delivers queued [`Tx::read_gpu_resources`] callbacks on a live host with a freshly sampled
     /// `usage` snapshot. Returns `true` when at least one callback ran.
-    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn deliver_gpu_resource_reads(
         &mut self,
         app: &mut dyn AppDriver,

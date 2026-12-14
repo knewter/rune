@@ -8,15 +8,26 @@ mod options;
 mod values;
 
 pub use options::is_headless;
-pub(crate) use values::{
-    Length, LivePrefs, PreferPrefs, TreeTime, parse_prefer, parse_size, parse_stage,
-};
+pub(crate) use values::{Length, PreferPrefs, TreeTime};
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+pub(crate) use values::LivePrefs;
+#[cfg(any(
+    not(all(target_arch = "wasm32", not(feature = "tooling"))),
+    feature = "devtools",
+    all(debug_assertions, feature = "json"),
+    test,
+))]
+pub(crate) use values::{parse_prefer, parse_size, parse_stage};
 #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) use values::{
     mark_time, parse_font_smoothing, parse_scale, parse_scroll_bars, parse_text_scale,
     parse_tree_at, try_num,
 };
 
+#[cfg_attr(
+    not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)),
+    allow(dead_code)
+)]
 #[derive(Clone, Default, Debug)]
 pub struct Args {
     #[cfg(feature = "hot")]
@@ -144,7 +155,7 @@ pub struct Args {
 /// and in release builds compiled with Rune's `tooling` (or `hot`) feature.
 #[inline]
 pub(crate) const fn dev_tooling_enabled() -> bool {
-    cfg!(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions)))
+    cfg!(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -257,7 +268,8 @@ impl Args {
     /// flags and leaves every argument untouched for the app (`extra_args`).
     #[cfg(all(test, not(all(target_arch = "wasm32", not(feature = "tooling")))))]
     pub(crate) fn parse_process_argv(argv: Vec<String>, dev_tooling: bool) -> (Args, Vec<String>) {
-        unwrap_parsed(Args::try_parse_process_argv(argv, dev_tooling))
+        Args::try_parse_process_argv(argv, dev_tooling)
+            .unwrap_or_else(|e| panic!("unexpected tooling args error: {}", e.message()))
     }
 
     #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
@@ -402,7 +414,7 @@ impl Args {
         }
         a.validate().map_err(|e| StartError::Headless(e.into()))?;
         // Parsed here, before any window opens: an unreadable or malformed file ends the run now.
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         if a.window_script.is_some() {
             super::try_read_window_script(&a).map_err(StartError::Headless)?;
         }
@@ -410,27 +422,7 @@ impl Args {
     }
 }
 
-/// The flags an app started again never carries over, each with its value (the next argument, or
-/// after `=`): they drive input or act for the person, so a relaunch (`Tx::relaunch`, an updater's
-/// restart) takes the real pointer and keys instead of repeating them. Flags that isolate a run
-/// (`--harness-writes`, `--dirs-root`) or trace it stay. A program that restarts the app itself
-/// strips them with [`without_relaunch_drops`] rather than keeping its own list.
-pub const RELAUNCH_DROPS: &[&str] = &["--window-script", "--inspect-socket"];
-
-/// `args` without each [`RELAUNCH_DROPS`] flag and its value, given as `--flag VALUE` or
-/// `--flag=VALUE`, wherever it stands (a bare `--` ends nothing, as Rune's parser reads it). Every
-/// other argument stays, byte for byte and in order.
-pub fn without_relaunch_drops(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
-    let mut out = Vec::with_capacity(args.len());
-    let mut it = args.into_iter();
-    while let Some(a) = it.next() {
-        if RELAUNCH_DROPS.iter().any(|f| a == *f) { it.next(); continue; }
-        if a == "--inspect-background" { continue; }
-        if a.to_str().is_some_and(|a| RELAUNCH_DROPS.iter().any(|f| a.strip_prefix(f).is_some_and(|rest| rest.starts_with('=')))) { continue; }
-        out.push(a);
-    }
-    out
-}
+pub use rune_core::handoff::{RELAUNCH_DROPS, without_relaunch_drops};
 
 /// Applies opt-in `RUNE_INSPECT_SOCKET` and `RUNE_INSPECT_BACKGROUND` environment variables when
 /// `dev_tooling` is enabled. Strictly a no-op in non-tooling release builds.
@@ -473,7 +465,7 @@ pub(super) fn unwrap_parsed<T>(result: Result<T, StartError>) -> T {
         Ok(value) => value,
         Err(StartError::Help) => {
             eprintln!("{}", *HELP);
-            std::process::exit(0);
+            exit_process(0, "--help")
         }
         Err(error) => die(&error.message()),
     }
@@ -481,5 +473,41 @@ pub(super) fn unwrap_parsed<T>(result: Result<T, StartError>) -> T {
 
 pub(crate) fn die(msg: &str) -> ! {
     eprintln!("{msg}");
-    std::process::exit(2)
+    exit_process(2, msg)
+}
+
+#[cfg(test)]
+thread_local! {
+    static ALLOW_PROCESS_EXIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Temporarily lets [`exit_process`] call `std::process::exit` on the current test thread.
+///
+/// Only explicit child-process exit-code test entry points enter this guard so an inherited
+/// environment variable can never cause unrelated in-process unit tests to terminate the runner.
+#[cfg(test)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn with_process_exit_allowed<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ALLOW_PROCESS_EXIT.with(|flag| flag.set(self.0));
+        }
+    }
+    let prev = ALLOW_PROCESS_EXIT.with(|flag| flag.replace(true));
+    let _guard = Guard(prev);
+    f()
+}
+
+#[cfg(test)]
+fn exit_process(code: i32, msg: &str) -> ! {
+    if ALLOW_PROCESS_EXIT.with(std::cell::Cell::get) {
+        std::process::exit(code);
+    }
+    panic!("tooling args exit({code}): {msg}")
+}
+
+#[cfg(not(test))]
+fn exit_process(code: i32, _msg: &str) -> ! {
+    std::process::exit(code)
 }

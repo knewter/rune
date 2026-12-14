@@ -8,9 +8,9 @@ use super::{
     KIND_SCENE_RES, KIND_STYLE_REQ, KIND_SVG_RES, MAX_CODE_RANGES, MAX_HOVER_LABELS, MAX_HOVERS,
     MAX_LABELS, MAX_OPS, MAX_PATH_COMMANDS, MAX_PIECES, MAX_POINTS_PER_OP, MAX_STEADY_LAYOUTS,
     MAX_STEADY_NODES, MAX_STEADY_RANK, MAX_STR_BYTES, MAX_STYLE_BYTES, MAX_TOTAL_POINTS,
-    MAX_WIRE_BYTES, WIRE_MAGIC, WireError,
+    MAX_WIRE_BYTES, WIRE_MAGIC, WIRE_MAGIC_V2, WIRE_MAGIC_V3, WireError,
 };
-use crate::DiagramStyle;
+use crate::{DiagramStyle, FlowchartGeometry};
 use crate::canvas::model::{Hover, Kind, Label, Op, Piece, Scene, Spot};
 use crate::error::MermaidError;
 use crate::steady_mem::{SteadyMemo, SteadyMemory};
@@ -75,6 +75,17 @@ impl<'a> Writer<'a> {
     fn push_f32(&mut self, v: f32) -> Result<(), WireError> {
         if !v.is_finite() {
             return Err(WireError::NonFiniteFloat);
+        }
+        self.push_f32_raw(v)
+    }
+
+    #[inline]
+    fn push_nonneg_f32(&mut self, v: f32) -> Result<(), WireError> {
+        if !v.is_finite() {
+            return Err(WireError::NonFiniteFloat);
+        }
+        if v < 0.0 {
+            return Err(WireError::NegativeDimension);
         }
         self.push_f32_raw(v)
     }
@@ -412,6 +423,7 @@ impl<'a> Writer<'a> {
         self.push_color(scene.lit)?;
         self.push_color(scene.pill)?;
         self.push_pt(scene.ops_offset)?;
+        if self.out.starts_with(&WIRE_MAGIC_V3) { self.push_bool(scene.turned)?; }
 
         let mut total_ops = 0usize;
         let mut total_pts = 0usize;
@@ -425,6 +437,8 @@ impl<'a> Writer<'a> {
             size,
             shape,
             analytic,
+            far,
+            route,
         } in &scene.pieces
         {
             self.push_str(key, MAX_STR_BYTES)?;
@@ -433,6 +447,25 @@ impl<'a> Writer<'a> {
             self.push_pt(*size)?;
             self.push_bool(*analytic)?;
             self.push_shape(shape, &mut total_ops, &mut total_pts, &mut total_cmds)?;
+            if !self.out.starts_with(&WIRE_MAGIC) && *kind == Some(Kind::Edge) {
+                self.push_bool(far.is_some())?;
+                if let Some(range) = far {
+                    if range.start > range.end || range.end >= shape.ops.len() {
+                        return Err(WireError::InvalidLabelIndex);
+                    }
+                    self.push_usize_u32(range.start)?;
+                    self.push_usize_u32(range.end)?;
+                }
+            }
+            if self.out.starts_with(&WIRE_MAGIC_V3) && *kind == Some(Kind::Edge) {
+                self.push_bool(route.is_some())?;
+                if let Some(r) = route {
+                    self.push_usize_u32(r.end_head.start)?;
+                    self.push_usize_u32(r.end_head.end)?;
+                    for (p, d) in r.tips { self.push_pt(p)?; self.push_pt(d)?; }
+                    for p in r.joins { self.push_pt(p)?; }
+                }
+            }
         }
 
         self.push_usize_u32(scene.labels.len())?;
@@ -571,9 +604,10 @@ pub(crate) fn encode_style_request(
     prev_steady: Option<&SteadyMemory>,
     out: &mut Vec<u8>,
 ) -> Result<(), WireError> {
+    let has_custom_flowchart = style.flowchart != FlowchartGeometry::default();
     let mut w = Writer::new(out, MAX_STYLE_BYTES);
     w.check_extra(5)?;
-    w.out.extend_from_slice(&WIRE_MAGIC);
+    w.out.extend_from_slice(if has_custom_flowchart { &WIRE_MAGIC_V2 } else { &WIRE_MAGIC });
     w.out.push(KIND_STYLE_REQ);
     for c in [
         style.text,
@@ -634,6 +668,15 @@ pub(crate) fn encode_style_request(
             w.push_steady(mem)?;
         }
     }
+    if has_custom_flowchart {
+        w.push_nonneg_f32(style.flowchart.rect_min_size[0])?;
+        w.push_nonneg_f32(style.flowchart.rect_min_size[1])?;
+        w.push_nonneg_f32(style.flowchart.rect_padding[0])?;
+        w.push_nonneg_f32(style.flowchart.rect_padding[1])?;
+        w.push_nonneg_f32(style.flowchart.rect_radius)?;
+        w.push_nonneg_f32(style.flowchart.node_spacing)?;
+        w.push_nonneg_f32(style.flowchart.rank_spacing)?;
+    }
     Ok(())
 }
 
@@ -647,7 +690,9 @@ pub(crate) fn encode_scene_result(
 ) -> Result<(), WireError> {
     let mut w = Writer::new(out, MAX_WIRE_BYTES);
     w.check_extra(5)?;
-    w.out.extend_from_slice(&WIRE_MAGIC);
+    let cuts = result.as_ref().is_ok_and(|s| s.pieces.iter().any(|p| p.far.is_some()));
+    let routes = result.as_ref().is_ok_and(|s| s.turned || s.pieces.iter().any(|p| p.route.is_some()));
+    w.out.extend_from_slice(if routes { &WIRE_MAGIC_V3 } else if cuts { &WIRE_MAGIC_V2 } else { &WIRE_MAGIC });
     w.out.push(KIND_SCENE_RES);
     match steady {
         None => w.push_u8(0)?,

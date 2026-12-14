@@ -1,4 +1,4 @@
-use super::{IME_WINDOW_BYTES, Ime, splits_crlf};
+use super::{Clause, IME_WINDOW_BYTES, Ime, splits_crlf};
 use crate::TextEdit;
 
 #[test]
@@ -160,4 +160,103 @@ fn exact_budget_crlf_boundary_and_shrink_no_ping_pong() {
     grow.insert("");
     let back = grow.ime_text_window(Some(over.start), IME_WINDOW_BYTES).unwrap();
     assert_eq!(back.start, over.start);
+}
+
+#[test]
+fn preedit_cursor_is_clamped_to_char_boundaries_and_ordered() {
+    let mut edit = TextEdit::new("");
+
+    // Non-char-boundary offsets inside 3-byte Japanese scalars floor to char boundaries (0, 3).
+    let _ = edit.ime(&Ime::Preedit("日本語".into(), Some((1, 4)), Vec::new()));
+    assert_eq!(edit.preedit(), Some(("日本語", Some((0, 3)))));
+    assert_eq!(edit.preedit_target(), Some((0, 3)));
+    let clauses = edit.preedit_clauses();
+    assert_eq!(clauses, vec![Clause::new(0..3).target(), Clause::new(3..9)]);
+    for c in &clauses {
+        assert!("日本語".is_char_boundary(c.range().start));
+        assert!("日本語".is_char_boundary(c.range().end));
+    }
+
+    // Reversed mid-char range is clamped and ordered into (lo, hi).
+    let _ = edit.ime(&Ime::Preedit("日本語".into(), Some((5, 1)), Vec::new()));
+    assert_eq!(edit.preedit(), Some(("日本語", Some((0, 3)))));
+    assert_eq!(edit.preedit_target(), Some((0, 3)));
+
+    // Both offsets inside the same scalar collapse to an empty cursor with no target clause.
+    let _ = edit.ime(&Ime::Preedit("日本語".into(), Some((1, 2)), Vec::new()));
+    assert_eq!(edit.preedit(), Some(("日本語", Some((0, 0)))));
+    assert_eq!(edit.preedit_target(), None);
+    assert_eq!(edit.preedit_clauses(), vec![Clause::new(0..9)]);
+
+    // Out-of-bounds offsets clamp to text.len() without panicking.
+    let _ = edit.ime(&Ime::Preedit("日本語".into(), Some((50, 99)), Vec::new()));
+    assert_eq!(edit.preedit(), Some(("日本語", Some((9, 9)))));
+    assert_eq!(edit.preedit_target(), None);
+    assert_eq!(edit.preedit_clauses(), vec![Clause::new(0..9)]);
+
+    // Invalid platform clauses are dropped and fallback still uses the sanitized cursor.
+    let _ = edit.ime(&Ime::Preedit(
+        "日本語".into(),
+        Some((1, 4)),
+        vec![Clause::new(1..4).target()],
+    ));
+    assert_eq!(edit.preedit_target(), Some((0, 3)));
+    assert_eq!(edit.preedit_clauses(), vec![Clause::new(0..3).target(), Clause::new(3..9)]);
+}
+
+#[test]
+fn certified_preedit_display_matches_full_fx_hash_and_exact_box_capacity_across_alignments_and_selections() {
+    // 1. Returns None when no preedit, when secure (hidden or revealed), or when display transforms are active.
+    let mut plain = TextEdit::new("hello world\nsecond line");
+    assert_eq!(plain.certified_preedit_display(), None);
+
+    let mut sec = TextEdit::new("secret text").secure();
+    assert_eq!(sec.certified_preedit_display(), None);
+    sec.set_revealed(true);
+    assert_eq!(sec.certified_preedit_display(), None);
+
+    let mut concealed = TextEdit::new("0123456789abcdef");
+    concealed.set_concealed([0..2]);
+    concealed.set_caret(6);
+    let _ = concealed.ime(&Ime::Preedit("に".into(), Some((0, 3)), Vec::new()));
+    assert_eq!(concealed.certified_preedit_display(), None);
+
+    let mut replaced = TextEdit::new("0123456789abcdef");
+    replaced.set_replacements([(0..2, "XX")]);
+    replaced.set_caret(6);
+    let _ = replaced.ime(&Ime::Preedit("に".into(), Some((0, 3)), Vec::new()));
+    assert_eq!(replaced.certified_preedit_display(), None);
+
+    // 2. Sweep all 8-byte alignment remainders across empty, shrinking, and growing selections
+    //    (including multi-byte UTF-8 and CRLF), verifying exact FxHash parity and exact Box/String capacity.
+    let base = "0123456789abcdef😀é日\r\nsecond line 0123456789";
+    let boundaries: Vec<usize> = base.char_indices().map(|(i, _)| i).chain([base.len()]).collect();
+    for &a in &boundaries {
+        for &b in &[a, *boundaries.iter().find(|&&x| x > a).unwrap_or(&a), base.len()] {
+            for pre in ["n", "に", "日本語変換"] {
+                let mut edit = TextEdit::new(base);
+                edit.set_selection(a, b);
+                let _ = edit.ime(&Ime::Preedit(pre.into(), Some((0, pre.len())), Vec::new()));
+                let (disp_str, disp_range) = edit.display();
+                assert_eq!(
+                    disp_str.len(),
+                    disp_str.capacity(),
+                    "display() preedit String must be exact-capacity at {a}..{b} pre={pre:?}"
+                );
+                assert_eq!(disp_range, Some((a, a + pre.len())));
+
+                let cert = edit
+                    .certified_preedit_display()
+                    .expect("non-secure untransformed active preedit must certify");
+                assert_eq!(cert.text.as_ref(), disp_str.as_str());
+                assert_eq!(cert.base_hash, TextEdit::hash_bytes(edit.text.as_bytes()));
+                assert_eq!(cert.display_hash, TextEdit::hash_bytes(cert.text.as_bytes()));
+                assert_eq!(edit.certified_text_hash(), Some(cert.base_hash));
+                assert_eq!(
+                    (cert.at, cert.removed, cert.inserted),
+                    (a as u32, (b - a) as u32, pre.len() as u32)
+                );
+            }
+        }
+    }
 }

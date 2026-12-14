@@ -8,8 +8,6 @@
 //! construction. Any unknown or cross-boundary dependency fails closed to a full-root solve with
 //! ancestor layout caches dirtied before publish.
 
-use taffy::style::CoreStyle;
-
 use super::emit::{ListPlan, Plan};
 use super::*;
 
@@ -18,7 +16,8 @@ mod reads;
 mod solve;
 mod validation;
 pub(super) use solve::dirty_boundary_ancestors_to_root;
-pub(super) use validation::validate_interior_subtree;
+use validation::{fixed_box_edges_ok, is_auto_or_fixed_lpa, is_fixed_lpa};
+pub(super) use validation::{node_has_blocking_pixel_aspect, validate_interior_subtree};
 
 /// Runtime-level cross-boundary state captured before `Measurement` borrows `RuntimeCore`.
 #[derive(Clone, Debug, Default)]
@@ -27,6 +26,7 @@ pub(in crate::runtime) struct RemountBoundaryEnv {
     pub(in crate::runtime) has_focus_or_ime_pending: bool,
     pub(in crate::runtime) has_active_flights: bool,
     pub(in crate::runtime) above_fit_styles: Vec<(usize, CompactStyle)>,
+    pub(in crate::runtime) has_active_live_sizes: bool,
     pub(in crate::runtime) spine_motion_scrolls: Vec<NodeId>,
     #[cfg(test)]
     pub(in crate::runtime) force_full_solve: bool,
@@ -105,6 +105,9 @@ pub(super) struct BoundaryCandidate {
     pub(super) projected_plan_positions: Vec<usize>,
     pub(super) start_text_epoch: u64,
     pub(super) scale_bits: u32,
+    pub(super) has_active_live_sizes: bool,
+    pub(super) clock: f64,
+    pub(super) live_clock: Arc<()>,
     pub(super) exterior_overlay_targets: Vec<overlay::ExteriorOverlayTarget>,
     deferred_above_keys: Vec<String>,
     layout_reads: reads::BoundaryReads,
@@ -120,6 +123,9 @@ pub(super) struct EmitBoundary {
     pub(super) projected_plan_positions: Vec<usize>,
     pub(super) start_text_epoch: u64,
     pub(super) scale_bits: u32,
+    has_active_live_sizes: bool,
+    clock: f64,
+    live_clock: Arc<()>,
     pub(super) blocker: Option<RemountBoundaryBlocker>,
     pub(super) any_kept_exterior_text: bool,
     pub(super) exterior_relayout_text: Vec<usize>,
@@ -140,6 +146,9 @@ impl EmitBoundary {
             projected_plan_positions: c.projected_plan_positions,
             start_text_epoch: c.start_text_epoch,
             scale_bits: c.scale_bits,
+            has_active_live_sizes: c.has_active_live_sizes,
+            clock: c.clock,
+            live_clock: c.live_clock,
             blocker: None,
             any_kept_exterior_text: false,
             exterior_relayout_text: Vec::new(),
@@ -211,14 +220,25 @@ impl EmitBoundary {
             ));
             return;
         }
-        if n.is_secure() || node_has_exterior_hazard(n) {
+        if n.is_secure()
+            || node_has_exterior_hazard(
+                n,
+                false,
+                self.has_active_live_sizes,
+                &self.live_clock,
+                self.clock,
+            )
+        {
             self.set_blocker(RemountBoundaryBlocker::CrossBoundary(
                 CrossBoundarySubreason::ExteriorHazard,
             ));
             return;
         }
-        if n.cold.get().is_some_and(|c| c.pixel_aspect.is_some()) {
+        if validation::node_has_blocking_pixel_aspect(n, None) {
             self.set_blocker(RemountBoundaryBlocker::SizingOrEpoch);
+            return;
+        }
+        if n.deferred_offscreen() {
             return;
         }
         if let Some(spec) = n.text_spec() {
@@ -276,6 +296,24 @@ pub(super) fn has_live_size(live: &[crate::live::Bound]) -> bool {
 }
 
 #[inline]
+fn has_active_or_dirty_live_size(
+    live: &[crate::live::Bound],
+    has_active_live_sizes: bool,
+    live_clock: &Arc<()>,
+    clock: f64,
+) -> bool {
+    if has_active_live_sizes {
+        return has_live_size(live);
+    }
+    live.iter().any(|b| {
+        b.property.is_layout_size() && {
+            let (op, active) = b.peek_read(live_clock, clock);
+            op.is_some() || active
+        }
+    })
+}
+
+#[inline]
 pub(super) fn node_has_boundary_hazard(n: &Node) -> bool {
     n.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| {
         r.above.is_some()
@@ -285,62 +323,27 @@ pub(super) fn node_has_boundary_hazard(n: &Node) -> bool {
     })
 }
 
+/// Exterior moved nodes tolerate resting `live_width` / `live_height` bindings because full-root
+/// `Measurement::solve` never reads or mutates `r.live` and `move_slice` preserves every exterior
+/// node's Taffy `SlotId`, `CompactStyle`, cached `BoxLayout`, and `Bound::seen` state verbatim.
+/// `block_above` is `false` once `validate_exterior_above_nodes` has proven exterior `above`
+/// overlays invariant, and `true` in `finish_empty_remount`.
 #[inline]
-fn node_has_exterior_hazard(n: &Node) -> bool {
+pub(super) fn node_has_exterior_hazard(
+    n: &Node,
+    block_above: bool,
+    has_active_live_sizes: bool,
+    live_clock: &Arc<()>,
+    clock: f64,
+) -> bool {
     n.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| {
-        r.span_y_of.is_some() || r.aspect_fit.is_some() || has_live_size(&r.live)
+        (block_above && r.above.is_some())
+            || r.span_y_of.is_some()
+            || r.aspect_fit.is_some()
+            || has_active_or_dirty_live_size(&r.live, has_active_live_sizes, live_clock, clock)
     })
 }
 
-#[inline]
-fn is_fixed_lp(d: LengthPercentage) -> bool {
-    let raw = d.into_raw();
-    raw.tag() == CompactLength::LENGTH_TAG && raw.value().is_finite()
-}
-
-#[inline]
-fn is_fixed_lpa(d: LengthPercentageAuto) -> bool {
-    let raw = d.into_raw();
-    raw.tag() == CompactLength::LENGTH_TAG && raw.value().is_finite()
-}
-
-#[inline]
-fn is_auto_or_fixed_lpa(d: LengthPercentageAuto) -> bool {
-    let raw = d.into_raw();
-    raw.tag() == CompactLength::AUTO_TAG
-        || (raw.tag() == CompactLength::LENGTH_TAG && raw.value().is_finite())
-}
-
-fn fixed_box_edges_ok(st: &CompactStyle) -> Option<(f32, f32)> {
-    let pad = st.padding();
-    let bdr = CoreStyle::border(st);
-    let mrg = CoreStyle::margin(st);
-    let ins = st.inset();
-    let all_ok = [pad.left, pad.right, pad.top, pad.bottom]
-        .into_iter()
-        .all(is_fixed_lp)
-        && [bdr.left, bdr.right, bdr.top, bdr.bottom]
-            .into_iter()
-            .all(is_fixed_lp)
-        && [mrg.left, mrg.right, mrg.top, mrg.bottom]
-            .into_iter()
-            .all(is_fixed_lpa)
-        && [ins.left, ins.right, ins.top, ins.bottom]
-            .into_iter()
-            .all(is_auto_or_fixed_lpa);
-    if !all_ok {
-        return None;
-    }
-    let hx = pad.left.into_raw().value()
-        + pad.right.into_raw().value()
-        + bdr.left.into_raw().value()
-        + bdr.right.into_raw().value();
-    let hy = pad.top.into_raw().value()
-        + pad.bottom.into_raw().value()
-        + bdr.top.into_raw().value()
-        + bdr.bottom.into_raw().value();
-    Some((hx, hy))
-}
 
 impl Measurement<'_> {
     pub(super) fn admit_pre_emit(
@@ -391,7 +394,13 @@ impl Measurement<'_> {
                     let Some(v) = self.virtuals.get(path) else {
                         return Err(Some(RemountBoundaryBlocker::MultiOrItems));
                     };
-                    if v.is_grid() {
+                    if v.is_grid()
+                        && !validation::grid_width_invariant_for_boundary(
+                            self.nodes,
+                            v,
+                            *old_list_idx,
+                        )
+                    {
                         return Err(Some(RemountBoundaryBlocker::MultiOrItems));
                     }
                     if *horizontal || v.horizontal {
@@ -615,6 +624,9 @@ impl Measurement<'_> {
             projected_plan_positions,
             start_text_epoch,
             scale_bits: self.env.scale.to_bits(),
+            has_active_live_sizes: env.has_active_live_sizes,
+            clock: self.clock,
+            live_clock: Arc::clone(self.live_clock),
             exterior_overlay_targets,
             deferred_above_keys,
             layout_reads,

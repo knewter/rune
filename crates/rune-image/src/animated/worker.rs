@@ -15,7 +15,8 @@ use std::time::Duration;
 use rune_core::HashMap;
 
 use super::stream::{BeginDecision, FinishOutcome, SlotEffect, StreamMotion};
-use super::{CodecFrames, decode_frame_mips, open_frames};
+#[cfg(any(feature = "gif", feature = "webp", feature = "png"))]
+use super::{CodecFrames, RawAnimFrame, decode_frame_mips, open_frames};
 use crate::{ImageError, Mip};
 
 /// Maximum frames decoded in one turn while another animation is waiting in the queue.
@@ -30,6 +31,7 @@ pub(crate) const MAX_DECODERS: usize = 32;
 pub(crate) const MAX_DECODER_BYTES: usize = 64 * 1024 * 1024;
 /// Full-canvas RGBA buffers a codec keeps between frames: the composited canvas, and the
 /// previous one an APNG `dispose_op` restores.
+#[cfg(any(feature = "gif", feature = "webp", feature = "png"))]
 const CODEC_CANVASES: usize = 2;
 
 /// Command sent to the `rune-anim` worker.
@@ -54,29 +56,51 @@ pub(crate) trait FrameSource {
     fn open(&self, stream: &StreamMotion) -> Result<Self::Cursor, ImageError>;
 }
 
+#[cfg(any(feature = "gif", feature = "webp", feature = "png"))]
 struct RealCursor {
     frames: CodecFrames,
     retained: usize,
 }
 
+#[cfg(any(feature = "gif", feature = "webp", feature = "png"))]
 impl FrameCursor for RealCursor {
-    type RawFrame = image::Frame;
+    type RawFrame = RawAnimFrame;
 
     fn next_raw(&mut self) -> Result<Option<Self::RawFrame>, ImageError> {
         match self.frames.next() {
             Some(Ok(frame)) => Ok(Some(frame)),
-            Some(Err(e)) => Err(ImageError(e.to_string())),
+            Some(Err(e)) => Err(e),
             None => Ok(None),
         }
     }
 
     fn finish_raw(&self, stream: &StreamMotion, raw: Self::RawFrame) -> Result<Arc<[Mip]>, ImageError> {
-        let mips = decode_frame_mips(raw.into_buffer(), stream.transform.as_ref(), stream.max_px, stream.limits)?;
+        let mips = decode_frame_mips(raw, stream.transform.as_ref(), stream.max_px, stream.limits)?;
         Ok(Arc::from(mips))
     }
 
     fn retained_bytes(&self) -> usize {
         self.retained
+    }
+}
+
+#[cfg(not(any(feature = "gif", feature = "webp", feature = "png")))]
+struct RealCursor;
+
+#[cfg(not(any(feature = "gif", feature = "webp", feature = "png")))]
+impl FrameCursor for RealCursor {
+    type RawFrame = ();
+
+    fn next_raw(&mut self) -> Result<Option<Self::RawFrame>, ImageError> {
+        Ok(None)
+    }
+
+    fn finish_raw(&self, _stream: &StreamMotion, _raw: Self::RawFrame) -> Result<Arc<[Mip]>, ImageError> {
+        Err(ImageError("no animated image codecs enabled".into()))
+    }
+
+    fn retained_bytes(&self) -> usize {
+        0
     }
 }
 
@@ -86,9 +110,17 @@ impl FrameSource for RealFrameSource {
     type Cursor = RealCursor;
 
     fn open(&self, stream: &StreamMotion) -> Result<Self::Cursor, ImageError> {
-        let (frames, (w, h)) = open_frames(stream.kind, Arc::clone(&stream.bytes), stream.limits, stream.max_px.is_some())?;
-        let retained = (w as usize).saturating_mul(h as usize).saturating_mul(4 * CODEC_CANVASES);
-        Ok(RealCursor { frames, retained })
+        #[cfg(any(feature = "gif", feature = "webp", feature = "png"))]
+        {
+            let (frames, (w, h)) = open_frames(stream.kind, Arc::clone(&stream.bytes), stream.limits, stream.max_px.is_some())?;
+            let retained = (w as usize).saturating_mul(h as usize).saturating_mul(4 * CODEC_CANVASES);
+            Ok(RealCursor { frames, retained })
+        }
+        #[cfg(not(any(feature = "gif", feature = "webp", feature = "png")))]
+        {
+            let _ = stream;
+            Err(ImageError("no animated image codecs enabled".into()))
+        }
     }
 }
 
@@ -118,12 +150,14 @@ impl<S: FrameSource> WorkerEngine<S> {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn has_decoder(&self, id: u64) -> bool {
         self.decoders.contains_key(&id)
     }
 
     /// Open decoders and the decoded bytes they hold, checked against the per-decoder sum.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn decoder_load(&self) -> (usize, usize) {
         assert_eq!(self.bytes, self.decoders.values().map(|d| d.bytes).sum::<usize>());
         (self.decoders.len(), self.bytes)
@@ -158,6 +192,7 @@ impl<S: FrameSource> WorkerEngine<S> {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn decoder_next_index(&self, id: u64) -> Option<usize> {
         self.decoders.get(&id).map(|d| d.next_index)
     }

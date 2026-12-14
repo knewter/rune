@@ -27,6 +27,9 @@ use super::{hash, inline_fit, justify, line_break};
 /// better; this is the one place to change.
 const LINE_BREAK: parley::LineBreak = parley::LineBreak::Strict;
 
+/// Cache key discriminator mixed in when `text-wrap: pretty` is active.
+const PRETTY_KEY_MASK: u64 = 0x7072_6574_7479_0001;
+
 /// Invisible zero-width Unicode formatting controls (all 12 bidi controls plus sibling
 /// standalone `Cf` default-ignorable controls that form their own grapheme cluster).
 /// Excludes `Extend`/`ZWJ` controls such as U+200C (ZWNJ) and U+200D (ZWJ), which attach to
@@ -422,6 +425,79 @@ impl TextSystem {
         self.layout_input_mode(spec, scale, max_width, align, keep, false, true, true)
     }
 
+    /// Computes `(has_indented_blocks, fit, pretty)` flags shared across `layouts` and
+    /// `grid_layouts` key construction.
+    #[inline]
+    pub(super) fn layout_mode_flags(
+        spec: &TextInput<'_>,
+        max_width: Option<f32>,
+        align: Alignment,
+    ) -> (bool, bool, bool) {
+        let has_indented_blocks = spec.blocks.iter().any(|&b| b != crate::Block::Paragraph);
+        // Total-fit text shapes its spaces narrower (`justify`), so it keys apart.
+        let fit = spec.total_fit
+            && align == Alignment::Justify
+            && justify::eligible(spec.content, spec.blocks, spec.style, spec.base());
+        // Pretty wrapping breaks only wrapped proportional text again.
+        let pretty = spec.pretty
+            && max_width.is_some()
+            && !matches!(spec.style.family, Family::Mono | Family::SystemMono);
+        (has_indented_blocks, fit, pretty)
+    }
+
+    /// Computes the canonical `(shape_key, layout_key)` pair shared by `layout_input_mode`
+    /// (`layouts`) and `layout_grid_spec` (`grid_layouts`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn compute_layout_keys(
+        &self,
+        spec: &TextInput<'_>,
+        scale: f32,
+        max_width: Option<f32>,
+        align: Alignment,
+        has_indented_blocks: bool,
+        fit: bool,
+        pretty: bool,
+    ) -> (u64, u64) {
+        let base = spec.base();
+        let byte_order = spec.is_byte_order();
+        let sk = spec.shape_key.unwrap_or_else(|| {
+            let k = shape_key(
+                spec.content,
+                spec.spans,
+                spec.style,
+                scale,
+                spec.wrap_anywhere,
+                spec.pills,
+            );
+            let k = hash::mix_span_boxes(k, spec.span_boxes);
+            let k = hash::mix_inline_boxes(k, spec.inline_boxes);
+            let k = hash::mix_no_wrap_ranges(k, spec.no_wrap_ranges);
+            let k = hash::mix_span_styles(k, spec.span_styles);
+            let k = hash::mix_element_features(k, spec.element_features);
+            let k = hash::mix_mono_tab_columns(k, spec.mono_tab_columns);
+            let k = hash::mix_line_height_mode(k, spec.line_height_mode);
+            hash::byte_ordered(hash::directed(k, base), byte_order)
+        });
+        let sk = hash::mix_family_features_hash(sk, self.family_features_hash);
+        let sk = if fit { sk ^ justify::KEY } else { sk };
+        let k = hash::mix_line_layouts(
+            hash::mix_code_block(
+                hash::break_key(
+                    sk,
+                    max_width,
+                    align,
+                    has_indented_blocks.then_some(spec.blocks),
+                    spec.text_indent,
+                    spec.hanging_indent,
+                ),
+                spec.code_block,
+                has_indented_blocks.then_some(spec.blocks),
+            ),
+            spec.line_layouts,
+        ) ^ if pretty { PRETTY_KEY_MASK } else { 0 };
+        (sk, k)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn layout_input_mode(
         &mut self,
@@ -436,105 +512,57 @@ impl TextSystem {
     ) -> Rc<Layout<Ink>> {
         let byte_order = spec.is_byte_order();
         let (
-            shape,
-            text,
-            spans,
-            blocks,
             text_indent,
             hanging_indent,
             pills,
             span_boxes,
             inline_boxes,
             no_wrap_ranges,
-            span_styles,
-            element_features,
-            style,
-            wrap_anywhere,
-            pretty,
             base,
         ) = (
-            spec.shape_key,
-            spec.content,
-            spec.spans,
-            spec.blocks,
             spec.text_indent,
             spec.hanging_indent,
             spec.pills,
             spec.span_boxes,
             spec.inline_boxes,
             spec.no_wrap_ranges,
-            spec.span_styles,
-            spec.element_features,
-            spec.style,
-            spec.wrap_anywhere,
-            spec.pretty,
             spec.base(),
         );
-        self.follow_language();
-        self.follow_script_fonts();
-        self.follow_family_features();
-        self.follow_lazy_pua_registration();
-        self.follow_on_demand();
+        self.follow_global_epochs();
         let cache = keep == Keep::Cached;
         let shared = (keep == Keep::Secret)
             .then(|| std::mem::replace(&mut *self.layout_cx, LayoutContext::new()));
-        let has_indented_blocks = blocks.iter().any(|&b| b != crate::Block::Paragraph);
-        // Total-fit text shapes its spaces narrower (`justify`), so it keys apart.
-        let fit = spec.total_fit
-            && align == Alignment::Justify
-            && justify::eligible(text, blocks, style, base);
-        // Pretty wrapping breaks only wrapped proportional text again.
-        let pretty = pretty
-            && max_width.is_some()
-            && !matches!(style.family, Family::Mono | Family::SystemMono);
+        let (has_indented_blocks, fit, pretty) = Self::layout_mode_flags(spec, max_width, align);
         let (shape_key, key) = if cache {
-            let sk = shape.unwrap_or_else(|| {
-                let k = shape_key(text, spans, style, scale, wrap_anywhere, pills);
-                let k = hash::mix_span_boxes(k, span_boxes);
-                let k = hash::mix_inline_boxes(k, inline_boxes);
-                let k = hash::mix_no_wrap_ranges(k, no_wrap_ranges);
-                let k = hash::mix_span_styles(k, span_styles);
-                let k = hash::mix_element_features(k, element_features);
-                let k = hash::mix_mono_tab_columns(k, spec.mono_tab_columns);
-                let k = hash::mix_line_height_mode(k, spec.line_height_mode);
-                hash::byte_ordered(hash::directed(k, base), byte_order)
-            });
-            let sk = hash::mix_family_features_hash(sk, self.family_features_hash);
-            let sk = if fit { sk ^ justify::KEY } else { sk };
-            let k = hash::mix_line_layouts(
-                hash::mix_code_block(
-                    hash::break_key(
-                        sk,
-                        max_width,
-                        align,
-                        has_indented_blocks.then_some(blocks),
-                        text_indent,
-                        hanging_indent,
-                    ),
-                    spec.code_block,
-                    has_indented_blocks.then_some(blocks),
-                ),
-                spec.line_layouts,
-            ) ^ if pretty { 0x7072_6574_7479_0001 } else { 0 };
-            (sk, k)
+            self.compute_layout_keys(
+                spec,
+                scale,
+                max_width,
+                align,
+                has_indented_blocks,
+                fit,
+                pretty,
+            )
         } else {
             (0, 0)
         };
         let g = self.generation;
-        if cache && let Some(Entry { value: l, used, .. }) = self.layouts.get_mut(&key) {
-            *used = g;
-            // A width change re-breaks the newest layout, not one measured since at another.
-            self.shapes.entry(shape_key).or_insert(key);
-            return l.clone();
+        if cache && let Some(l) = self.layouts.get_hit_rc(key, g) {
+            if self.shapes.evict_debt() > 0 {
+                // A width change re-breaks the newest layout, not one measured since at another.
+                self.shapes.entry(shape_key).or_insert(key);
+            }
+            return l;
         }
         // Check the cached re-break fast path before allocating or borrowing scratch when the
         // input carries no pills, padded span boxes, or no-wrap ranges.
         let no_inline_extras =
             pills.is_empty() && span_boxes.is_empty() && no_wrap_ranges.is_empty();
         if cache && no_inline_extras {
+            // `pretty::paragraph` is a no-op for `lines.len() < 2`, and `single_line_advance`
+            // already restricts reuse to single-line layouts, so `pretty` stays eligible here.
             let plain_single = align == Alignment::Start
                 && !fit
-                && !pretty
                 && !has_indented_blocks
                 && inline_boxes.is_empty()
                 && spec.line_layouts.is_empty()
@@ -547,6 +575,7 @@ impl TextSystem {
                 align,
                 fit,
                 pretty,
+                has_indented_blocks || spec.code_block != crate::CodeBlockLayout::default(),
                 has_indented_blocks,
                 plain_single,
                 &[],
@@ -591,6 +620,8 @@ impl TextSystem {
         if let Some(shared) = shared {
             *self.layout_cx = shared;
             super::shaper_gauge::sync_shaper_gauge();
+        } else {
+            super::shaper_gauge::sync_shaper_gauge_if_changed();
         }
         l
     }
@@ -604,6 +635,7 @@ impl TextSystem {
         align: Alignment,
         fit: bool,
         pretty: bool,
+        has_indented_blocks: bool,
         indented: bool,
         plain_single: bool,
         no_wrap: &[(usize, usize)],
@@ -613,17 +645,22 @@ impl TextSystem {
     ) -> Option<Rc<Layout<Ink>>> {
         enum Source {
             Intrinsic,
-            Moved(u32),
-            Shared,
+            Moved(u32, bool, usize, bool),
+            Shared(bool),
         }
         let (mut l, source) = if let Some(&prev) = self.shapes.get(&shape_key) {
             let entry = self.layouts.get_mut(&prev)?;
             if plain_single && entry.fits_single_line(max_width) {
-                entry.used = g;
+                let (was_used, was_promoted, cost) = (entry.used, entry.is_promoted(), entry.cost);
+                entry.touch(g);
                 if max_width.is_some() {
                     entry.clear_unconstrained();
                 }
-                return Some(entry.value.clone());
+                let hit = entry.value.clone();
+                if was_used != g {
+                    self.layouts.note_used_touch(g, cost, was_promoted);
+                }
+                return Some(hit);
             }
             // Keep both definite widths used by distinct nodes this commit.
             // When the current width is held, try the previous frame's freed
@@ -631,21 +668,22 @@ impl TextSystem {
             let source = if entry.can_rebreak_in_place(g, max_width, || {
                 // Unlike a second positive width, zero is a min-content probe.
                 // Compare the complete key for simple, unindented layout only.
-                !indented
+                !has_indented_blocks
                     && spec.line_layouts.is_empty()
-                    && !pretty
                     && !fit
                     && spec.text_indent == 0.0
                     && spec.hanging_indent == crate::HangingIndent::None
-                    && prev
-                        == hash::break_key(
+                    && {
+                        let min_key = hash::break_key(
                             shape_key,
                             Some(0.0),
                             align,
                             None,
                             0.0,
                             crate::HangingIndent::None,
-                        )
+                        );
+                        prev == min_key || prev == (min_key ^ PRETTY_KEY_MASK)
+                    }
             }) {
                 Some(prev)
             } else if max_width.is_some() {
@@ -657,9 +695,14 @@ impl TextSystem {
                 let old = self.layouts.remove(&source)?;
                 self.glyph_cache.forget(&old.value);
                 let pass = old.prepared_pass();
-                (old.value, Source::Moved(pass))
+                let promoted = old.is_promoted() || old.used != g;
+                let min_cost = old.cost as usize;
+                let repeat_probe = max_width.is_none() && old.used != g;
+                (old.value, Source::Moved(pass, promoted, min_cost, repeat_probe))
             } else {
-                (self.layouts.get(&prev)?.value.clone(), Source::Shared)
+                let prev_entry = self.layouts.get(&prev)?;
+                let promoted = prev_entry.is_promoted() || prev_entry.used != g;
+                (prev_entry.value.clone(), Source::Shared(promoted))
             };
             if max_width.is_some() && source != Some(prev) {
                 self.layouts.remember_width(shape_key, prev);
@@ -705,7 +748,7 @@ impl TextSystem {
             Source::Intrinsic => Entry::new(l.clone(), g, spec.content.len(), shape_key)
                 .with_single_line_adv(adv)
                 .with_unconstrained(max_width.is_none()),
-            Source::Moved(pass) => Entry::rebroken(
+            Source::Moved(pass, promoted, min_cost, repeat_probe) => Entry::rebroken(
                 l.clone(),
                 g,
                 spec.content.len(),
@@ -713,8 +756,11 @@ impl TextSystem {
                 adv,
                 max_width,
                 pass,
+                promoted,
+                min_cost,
+                repeat_probe,
             ),
-            Source::Shared => Entry::rebroken(
+            Source::Shared(promoted) => Entry::rebroken(
                 l.clone(),
                 g,
                 spec.content.len(),
@@ -722,10 +768,14 @@ impl TextSystem {
                 adv,
                 max_width,
                 0,
+                promoted,
+                0,
+                max_width.is_none(),
             ),
         };
         self.layouts.insert(key, entry);
-        if max_width.is_some() || !matches!(source, Source::Shared) {
+        self.layouts.prime_l1(key, g, &l);
+        if max_width.is_some_and(|w| w > 0.0) || !matches!(source, Source::Shared(_)) {
             self.shapes.insert(shape_key, key);
         }
         Some(l)
@@ -733,7 +783,7 @@ impl TextSystem {
 }
 
 mod cold;
-mod prepare;
+pub(crate) mod prepare;
 
 #[cfg(test)]
 #[path = "rebreak_tests.rs"]

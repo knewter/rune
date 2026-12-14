@@ -203,7 +203,9 @@ fn a_timer_frame_that_draws_the_same_still_draws_while_a_poll_steps() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn launch_frames_hold_two_drawables_until_the_window_rests() {
+fn drawable_count_policy_holds_two_until_motion_and_demotes_on_idle_rest() {
+    use crate::window::surface::launch_drawables::DrawableCountPolicy;
+
     let mut config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format: wgpu::TextureFormat::Bgra8UnormSrgb,
@@ -215,53 +217,47 @@ fn launch_frames_hold_two_drawables_until_the_window_rests() {
         view_formats: vec![],
         color_space: Default::default(),
     };
-    let t0 = crate::time::now();
-    let mut launch = LaunchDrawables::cap(&mut config);
-    assert!(launch.is_capped());
+    let mut policy = LaunchDrawables::cap(&mut config);
+    assert_eq!(policy, DrawableCountPolicy::Two);
     assert_eq!(config.desired_maximum_frame_latency, 1, "Metal makes latency + 1 drawables");
-    assert_eq!(launch.settle(false, t0), None);
-    assert_eq!(launch.settle(false, t0 + Duration::from_millis(500)), None, "frames back to back stay capped");
-    assert_eq!(launch.settle(true, t0 + Duration::from_millis(600)), Some(2), "resting restores the configured latency");
-    assert!(!launch.is_capped());
-    assert_eq!(launch.settle(true, t0 + Duration::from_millis(700)), None, "once");
-    assert_eq!(launch.settle(false, t0 + Duration::from_secs(5)), None);
 
-    // A window that never rests gets its third drawable after its first second on screen.
-    config.desired_maximum_frame_latency = 2;
-    let mut launch = LaunchDrawables::cap(&mut config);
-    let shown = t0 + Duration::from_secs(3);
-    assert_eq!(launch.settle(false, shown), None, "the second counts from the first frame on screen");
-    assert_eq!(launch.settle(false, shown + Duration::from_millis(999)), None);
-    assert_eq!(launch.settle(false, shown + LaunchDrawables::LAUNCH), Some(2));
+    // Frame 1 settling idle and isolated 1-frame wakes stay at Two (no Frame-1 uncap).
+    assert_eq!(policy.settle_frame(false, false), None);
+    assert_eq!(policy, DrawableCountPolicy::Two);
 
-    // Nothing to restore when the configuration already asks for two (explicit `.frame_latency(1)`).
+    // Continuous motion (>= 2 consecutive active frames) promotes Two -> TwoWarm -> Three.
+    assert_eq!(policy.settle_frame(true, false), None);
+    assert_eq!(policy, DrawableCountPolicy::TwoWarm);
+    assert_eq!(policy.settle_frame(true, false), Some(2));
+    assert_eq!(policy, DrawableCountPolicy::Three);
+    assert_eq!(policy.settle_frame(true, false), None, "promotion fires once");
+
+    // Idle rest (GiveBackUnused) demotes Three -> Two once GPU work has drained.
+    assert_eq!(policy.idle_rest(true, true), Some(1));
+    assert_eq!(policy, DrawableCountPolicy::Two);
+    assert_eq!(policy.idle_rest(true, true), None, "demotion is idempotent");
+
+    // Active trackpad/wheel gesture promotes Two -> Three immediately on the first gesture frame.
+    assert_eq!(policy.settle_frame(false, true), Some(2));
+    assert_eq!(policy, DrawableCountPolicy::Three);
+
+    // Explicit `.frame_latency(1)` stays FixedTwo permanently and never promotes.
     config.desired_maximum_frame_latency = 1;
-    let mut launch = LaunchDrawables::cap(&mut config);
-    assert!(!launch.is_capped());
+    let mut fixed = LaunchDrawables::cap(&mut config);
+    assert_eq!(fixed, DrawableCountPolicy::FixedTwo);
     assert_eq!(config.desired_maximum_frame_latency, 1);
-    assert_eq!(launch.settle(true, t0), None);
+    assert_eq!(fixed.settle_frame(true, true), None);
 
-    // Lowering target to 1 during launch cancels the pending bump without reconfiguring.
-    config.desired_maximum_frame_latency = 2;
-    let mut launch = LaunchDrawables::cap(&mut config);
-    assert_eq!(launch.sync_target(1, 1), None, "already capped at 1 drawable latency");
-    assert!(!launch.is_capped());
-    assert_eq!(launch.settle(true, t0), None, "does not bump to 3 drawables after target drops to 1");
-
-    // Changing target once steady requests a single reconfigure only on change.
-    assert_eq!(launch.sync_target(1, 1), None, "same latency is a no-op");
-    assert_eq!(launch.sync_target(2, 1), Some(2), "target 1 -> 2 bumps to 3 drawables");
-    assert_eq!(launch.sync_target(2, 2), None, "steady target 2 is a no-op");
-    assert_eq!(launch.sync_target(1, 2), Some(1), "target 2 -> 1 drops back to 2 drawables");
-    assert_eq!(launch.sync_target(0, 2), Some(1), "clamps below 1");
-    assert_eq!(launch.sync_target(9, 1), Some(2), "clamps above 2");
-
-    // Keeping target 2 during launch preserves the temporary cap until settle.
-    config.desired_maximum_frame_latency = 2;
-    let mut launch = LaunchDrawables::cap(&mut config);
-    assert_eq!(launch.sync_target(2, 1), None);
-    assert!(launch.is_capped());
-    assert_eq!(launch.settle(true, t0), Some(2));
+    // Lowering display target to 1 clamps to FixedTwo; raising target to 2 unlocks dynamic
+    // promotion without eagerly allocating a 3rd drawable while idle.
+    assert_eq!(policy.sync_target(1, 2), Some(1));
+    assert_eq!(policy, DrawableCountPolicy::FixedTwo);
+    assert_eq!(policy.sync_target(2, 1), None);
+    assert_eq!(policy, DrawableCountPolicy::Two);
+    assert_eq!(policy.sync_target(0, 1), None);
+    assert_eq!(policy, DrawableCountPolicy::FixedTwo);
+    assert_eq!(policy.sync_target(9, 1), None);
+    assert_eq!(policy, DrawableCountPolicy::Two);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -274,17 +270,18 @@ fn a_requested_frame_latency_only_lowers_the_default() {
 
     let expected_allow = cfg!(any(
         target_os = "macos",
+        target_os = "ios",
         target_os = "windows",
-        all(unix, not(target_os = "ios"), not(target_os = "android")),
+        all(unix, not(target_os = "android")),
     ));
     assert_eq!(
         ALLOW_FRAME_LATENCY, expected_allow,
-        "ALLOW_FRAME_LATENCY must be true on macOS, Windows, and desktop Unix/Linux and false on mobile",
+        "ALLOW_FRAME_LATENCY must be true on macOS, iOS, Windows, and desktop Unix/Linux and false on Android",
     );
 
-    // Desktop platforms that honour frame_latency (macOS, Windows, and desktop Unix/Linux) keep
+    // Platforms that honour frame_latency (macOS, iOS, Windows, and desktop Unix/Linux) keep
     // default_latency (2) when unset across every refresh rate, including 60 Hz, so ordinary
-    // windows and animating overlays never regress to 2-buffer serialization cliffs.
+    // windows, iOS views, and animating overlays never regress to 2-buffer serialization cliffs.
     for hz in [24.0, 48.0, 59.94, 60.0, 65.0, 75.0, 90.0, 120.0, 144.0, 240.0] {
         assert_eq!(effective_frame_latency(None, true, 2, Some(hz)), 2, "unset at {hz} Hz keeps default 2");
     }
@@ -292,7 +289,7 @@ fn a_requested_frame_latency_only_lowers_the_default() {
         assert_eq!(effective_frame_latency(None, true, 2, unknown), 2, "unset at {unknown:?} keeps default 2");
     }
 
-    // Explicit requests are honoured on all desktop platforms (clamped to 1..=2).
+    // Explicit requests are honoured on macOS, iOS, Windows, and desktop Unix/Linux (clamped to 1..=2).
     for refresh in [None, Some(60.0), Some(120.0)] {
         assert_eq!(effective_frame_latency(Some(0), true, 2, refresh), 1, "clamps 0 up to 1 ({refresh:?})");
         assert_eq!(effective_frame_latency(Some(1), true, 2, refresh), 1, "Some(1) honours 1 ({refresh:?})");
@@ -301,10 +298,10 @@ fn a_requested_frame_latency_only_lowers_the_default() {
         assert_eq!(effective_frame_latency(Some(u32::MAX), true, 2, refresh), 2);
     }
 
-    // Platforms that ignore frame_latency (mobile) keep default_latency for every request.
+    // Platforms that ignore frame_latency (Android) keep default_latency for every request.
     for refresh in [None, Some(60.0), Some(120.0)] {
         for req in [None, Some(0), Some(1), Some(2), Some(3), Some(u32::MAX)] {
-            assert_eq!(effective_frame_latency(req, false, 2, refresh), 2, "mobile ignores ({req:?}, {refresh:?})");
+            assert_eq!(effective_frame_latency(req, false, 2, refresh), 2, "Android ignores ({req:?}, {refresh:?})");
             assert_eq!(effective_frame_latency(req, false, 1, refresh), 1, "honours_request=false keeps default ({req:?}, {refresh:?})");
         }
     }
@@ -320,7 +317,7 @@ fn a_requested_frame_latency_only_lowers_the_default() {
     assert_eq!(frame_latency(Some(2)), FRAME_LATENCY);
     assert_eq!(frame_latency(Some(9)), FRAME_LATENCY);
 
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "windows"))]
     {
         assert_eq!(FRAME_LATENCY, 2);
         assert!(ALLOW_FRAME_LATENCY);

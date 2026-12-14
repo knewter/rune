@@ -48,7 +48,7 @@ impl Elision {
 
     /// The content byte at drawn byte `i`. Past the ellipsis is the end of what it hides.
     pub(crate) fn content(self, i: usize) -> usize {
-        if i <= self.head { i } else if i < self.after() { self.tail } else { self.tail + (i - self.after()) }
+        if i <= self.head { i } else if i < self.after() { self.tail } else { self.tail.saturating_add(i - self.after()) }
     }
 
     /// The drawn byte at content byte `i`. A hidden byte lands before the ellipsis, or after it
@@ -111,20 +111,20 @@ impl Elision {
         } else if start < after {
             self.head
         } else {
-            self.tail + (start - after)
+            self.tail.saturating_add(start - after)
         };
         let b = if end <= self.head {
             end
         } else if end <= after {
             self.tail
         } else {
-            self.tail + (end - after)
+            self.tail.saturating_add(end - after)
         };
         (a, b.max(a))
     }
 
     /// The ellipsis string inserted between `content[..head]` and `content[tail..]`.
-    pub(crate) fn ellipsis_str<'a>(self, spec: &'a TextSpec) -> &'a str {
+    pub(crate) fn ellipsis_str(self, spec: &TextSpec) -> &str {
         if self.ellipsis_len == 0 {
             ""
         } else if self.ascii_ellipsis {
@@ -505,7 +505,7 @@ impl CutScratch {
         if spec.cold.live.is_some() {
             text.layout_cut_live_rich(input, &self.text, &self.spans, &self.pills, &self.span_boxes, &self.inline_boxes, &self.no_wrap_ranges, &self.span_styles, scale, max_w, align)
         } else {
-            text.layout_cut_rich(input, &self.text, &self.spans, &self.pills, &self.span_boxes, &self.inline_boxes, &self.no_wrap_ranges, &self.span_styles, scale, max_w, align, true)
+            text.layout_cut_rich(input, &self.text, &self.spans, &self.pills, &self.span_boxes, &self.inline_boxes, &self.no_wrap_ranges, &self.span_styles, scale, max_w, align, false)
         }
     }
 }
@@ -549,8 +549,7 @@ pub(super) fn cut_bounds(content: &str, start: usize, end: usize, pills: &[crate
         push_checked(end);
         return out;
     }
-    use unicode_segmentation::UnicodeSegmentation;
-    let iter = slice.grapheme_indices(true).map(|(i, _)| start + i).chain([end]);
+    let iter = rune_text::segmenter::grapheme_indices(slice).map(|(i, _)| start + i).chain([end]);
     let mut out = Vec::with_capacity(slice.len() / 2 + 1);
     if pills.is_empty() {
         out.extend(iter);

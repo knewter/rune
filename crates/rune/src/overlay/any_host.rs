@@ -37,6 +37,7 @@ impl AnyHost for OverlayHost {
         if self.core.closed || self.core.poll_terminal_gpu_loss(&mut *self.app) { return; }
         self.core.after_hidden_new_turn(&mut *self.app);
         self.core.after_presented_new_turn();
+        self.core.after_committed_new_turn();
         self.core.meter.turn(matches!(cause, StartCause::ResumeTimeReached { .. } | StartCause::Poll), crate::frame::surface_stats::slept(cause));
         self.core.turn_frame.step(frame::TurnEvent::NewEvents);
         #[cfg(target_os = "macos")]
@@ -50,6 +51,16 @@ impl AnyHost for OverlayHost {
 
     fn wake_deadline(&self) -> Option<Instant> {
         self.core.wake_deadline(self.app.rt())
+    }
+
+    fn wants_clock_watch(&self) -> bool {
+        !self.core.closed && !self.core.shared.is_closed() && self.app.rt().wants_clock_watch()
+    }
+
+    fn invalidate_dormant_clock_memos(&mut self) {
+        if !self.core.closed && !self.core.shared.is_closed() {
+            self.app.rt_mut().invalidate_dormant_clock_memos();
+        }
     }
 
     fn clock_change(&mut self, _event_loop: &ActiveEventLoop, kind: crate::ClockChangeKind) {
@@ -114,12 +125,18 @@ impl AnyHost for OverlayHost {
         self.app.close_updates();
         self.core.close_after_hidden(&mut *self.app);
         self.core.close_after_presented(&mut *self.app);
+        self.core.close_after_committed(&mut *self.app);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn stop_pacing(&mut self) {
+        #[cfg(target_os = "macos")]
         if let Some(pacing) = self.core.surface.live_mut().and_then(|l| l.pacing.as_mut()) {
             pacing.stop();
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(live) = self.core.surface.live_mut() {
+            live.compositor_pace.stop();
         }
     }
 
@@ -165,6 +182,7 @@ impl AnyHost for OverlayHost {
             self.core.close_tokens();
             self.core.close_after_hidden(&mut *self.app);
             self.core.close_after_presented(&mut *self.app);
+            self.core.close_after_committed(&mut *self.app);
             return;
         }
         self.core.meter.waited();
@@ -191,6 +209,23 @@ impl AnyHost for OverlayHost {
                 self.core.draw(&mut *self.app, Some(event_loop));
             } else if let Some(pacing) = self.core.surface.live_mut().and_then(|l| l.pacing.as_mut()) {
                 pacing.stop_expired();
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if matches!(event, WakeEvent::DisplayTick(_)) {
+            let fallback_draw = self
+                .core
+                .surface
+                .live_mut()
+                .is_some_and(|live| live.compositor_pace.poll_clock_health());
+            if fallback_draw
+                || self
+                    .core
+                    .surface
+                    .live()
+                    .is_some_and(|l| l.compositor_pace.paced())
+            {
+                self.core.draw(&mut *self.app, Some(event_loop));
             }
         }
         if let WakeEvent::App(_) = event {
@@ -253,11 +288,22 @@ impl AnyHost for OverlayHost {
             if core.panel.as_ref().is_some_and(|p| p.is_key() != *focused) { return; }
             app.window_focus(*focused);
             if !*focused {
+                core.mods &= winit::keyboard::ModifiersState::CAPS_LOCK
+                    | winit::keyboard::ModifiersState::NUM_LOCK
+                    | winit::keyboard::ModifiersState::SCROLL_LOCK;
                 core.control_click = false;
+                let rt = app.rt_mut();
+                let next_ext = rt
+                    .key_modifier_state()
+                    .with_alt_graph(false)
+                    .with_hyper(false)
+                    .with_xkb_meta(false);
+                rt.set_key_modifier_state(next_ext);
                 if core.options.keys.takes_keys()
                     && let Some(window) = core.live_window().cloned()
                 {
                     crate::platform::ime::cancel(&window);
+                    crate::platform::ime::sync_cursor_area(&window, None);
                     window.set_ime_allowed(false);
                     core.ime.clear();
                 }
@@ -364,6 +410,7 @@ impl AnyHost for OverlayHost {
         }
         if core.poll_terminal_gpu_loss(app) {
             core.close_tokens();
+            core.close_after_committed(app);
             return false;
         }
         #[cfg(target_os = "macos")]
@@ -382,6 +429,7 @@ impl AnyHost for OverlayHost {
                 core.refuse_hidden_file_dialog(app);
             }
             core.poll_after_presented(app);
+            core.poll_after_committed(app);
             core.hidden_input(app);
             #[cfg(target_os = "windows")]
             let more = if core.has_cpu() { core.draw_cpu(app, Some(_event_loop)) } else { core.draw(app, Some(_event_loop)) };
@@ -389,7 +437,7 @@ impl AnyHost for OverlayHost {
             let more = core.draw(app, Some(_event_loop));
             core.poll_activation_tokens(crate::time::now());
             core.poll_after_hidden(app);
-            return core.a11y_turn(app.rt_mut()) || more;
+            return core.a11y_turn(app.rt_mut()) || more || core.after_committed.has_pending_next_turn();
         }
         #[cfg(x11)]
         if let Some(live) = core.surface.live()
@@ -461,6 +509,7 @@ impl AnyHost for OverlayHost {
         }
         core.flush_files(app);
         core.poll_after_presented(app);
+        core.poll_after_committed(app);
         #[cfg(target_os = "windows")]
         let more = if core.has_cpu() { core.draw_cpu(app, Some(_event_loop)) } else { core.draw(app, Some(_event_loop)) };
         #[cfg(not(target_os = "windows"))]
@@ -475,7 +524,7 @@ impl AnyHost for OverlayHost {
         let a11y = core.a11y_turn(app.rt_mut());
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         core.sync_layer_secure_focus(app.rt());
-        a11y || more
+        a11y || more || core.after_committed.has_pending_next_turn()
     }
 
     fn has_live_wayland_layer(&self) -> bool {
@@ -540,12 +589,12 @@ impl AnyHost for OverlayHost {
         self.core.sync_file_dialog_suspension(&mut *self.app, event_loop, active);
     }
 
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn as_inspect_overlay(&mut self) -> Option<&mut OverlayHost> {
         Some(self)
     }
 
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn as_inspect_overlay_ref(&self) -> Option<&OverlayHost> {
         Some(self)
     }

@@ -1,20 +1,23 @@
 //! Bounded raster image decoding to upright, center-cropped (`object-fit: cover`) square
 //! straight-alpha sRGB RGBA8 pixels.
 
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cfg(feature = "png")]
 use std::io::Cursor;
 
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cfg(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp"))
+))]
 use crate::animated;
 use crate::avif;
 use crate::decode;
 use crate::heif;
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cfg(feature = "png")]
 use crate::icc;
 use crate::jxl;
 use crate::ktx2;
 use crate::mips;
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cfg(feature = "png")]
 use crate::scaled;
 use crate::{ColorGamut, ImageError, ImageLimits};
 
@@ -82,7 +85,67 @@ pub fn raster_rgba_cover(
     finish_cover(w, h, rgba, gamut, px, limits)
 }
 
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[allow(unused_variables)]
+fn decode_other_raster(
+    bytes: &[u8],
+    px: u32,
+    limits: ImageLimits,
+) -> Result<decode::DecodedRgba, ImageError> {
+    let bytes = if bytes.starts_with(b"icns") {
+        decode::icns_png_with_limits(bytes, limits.for_source_decode())?
+    } else {
+        bytes
+    };
+
+    if let Some(err) = decode::disabled_codec_error(bytes) {
+        return Err(err);
+    }
+
+    #[cfg(any(feature = "gif", feature = "webp", feature = "png"))]
+    match animated::decode_first_frame_rgba(bytes, limits) {
+        animated::AnimatedFirstFrame::Done(res) => return res,
+        animated::AnimatedFirstFrame::NotAnimated => {}
+    }
+
+    #[cfg(feature = "png")]
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        match decode_png_for_cover(bytes, px, limits) {
+            scaled::ScaledDecodeOutcome::Decoded(res) => return res,
+            scaled::ScaledDecodeOutcome::Cancelled => unreachable!(),
+            scaled::ScaledDecodeOutcome::Fallback => {}
+        }
+    }
+
+    #[cfg(any(
+        feature = "png",
+        feature = "jpeg",
+        feature = "gif",
+        feature = "webp",
+        feature = "bmp",
+        feature = "ico",
+        feature = "exr"
+    ))]
+    {
+        decode::decode_still_raster(bytes, limits.for_source_decode(), None)
+    }
+    #[cfg(not(any(
+        feature = "png",
+        feature = "jpeg",
+        feature = "gif",
+        feature = "webp",
+        feature = "bmp",
+        feature = "ico",
+        feature = "exr"
+    )))]
+    {
+        Err(ImageError(
+            "unsupported image format (no raster image codecs enabled)".into(),
+        ))
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "png"))]
 fn decode_other_raster(
     bytes: &[u8],
     px: u32,
@@ -99,15 +162,6 @@ fn decode_other_raster(
         animated::AnimatedFirstFrame::NotAnimated => {}
     }
 
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    if bytes.starts_with(&[0xff, 0xd8]) {
-        match decode_jpeg_for_cover(bytes, px, limits) {
-            scaled::ScaledDecodeOutcome::Decoded(res) => return res,
-            scaled::ScaledDecodeOutcome::Cancelled => unreachable!(),
-            scaled::ScaledDecodeOutcome::Fallback => {}
-        }
-    }
-
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         match decode_png_for_cover(bytes, px, limits) {
             scaled::ScaledDecodeOutcome::Decoded(res) => return res,
@@ -116,7 +170,7 @@ fn decode_other_raster(
         }
     }
 
-    decode::decode_still_raster_image_crate(bytes, limits.for_source_decode(), None)
+    decode::decode_still_raster(bytes, limits.for_source_decode(), None)
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")))]
@@ -130,151 +184,16 @@ fn decode_other_raster(
     ))
 }
 
-/// DCT pre-scaled JPEG decode preserving at least `px` pixels on the shorter side before EXIF
-/// orientation and center-cropping.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn decode_jpeg_for_cover(
-    bytes: &[u8],
-    px: u32,
-    limits: ImageLimits,
-) -> scaled::ScaledDecodeOutcome {
-    let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(bytes));
-    if decoder.read_info().is_err() {
-        return scaled::ScaledDecodeOutcome::Fallback;
-    }
-    let Some(info) = decoder.info() else {
-        return scaled::ScaledDecodeOutcome::Fallback;
-    };
-    let (src_w, src_h) = (u32::from(info.width), u32::from(info.height));
-    if !limits.source_fits_dimensions(src_w, src_h) {
-        return scaled::ScaledDecodeOutcome::Decoded(Err(over_budget()));
-    }
-    if info.coding_process == jpeg_decoder::CodingProcess::Lossless
-        || !matches!(
-            info.pixel_format,
-            jpeg_decoder::PixelFormat::RGB24 | jpeg_decoder::PixelFormat::L8
-        )
-    {
-        return scaled::ScaledDecodeOutcome::Fallback;
-    }
-    let short = src_w.min(src_h);
-    let Some(scale_eighths) = [1u32, 2, 4]
-        .into_iter()
-        .find(|&s| scaled::dct_scaled_side(short, s) >= px)
-    else {
-        return scaled::ScaledDecodeOutcome::Fallback;
-    };
-
-    let req_w = scaled::dct_scaled_side(src_w, scale_eighths).min(u32::from(u16::MAX)) as u16;
-    let req_h = scaled::dct_scaled_side(src_h, scale_eighths).min(u32::from(u16::MAX)) as u16;
-    let (dw, dh) = match decoder.scale(req_w, req_h) {
-        Ok(dims) => (u32::from(dims.0), u32::from(dims.1)),
-        Err(_) => return scaled::ScaledDecodeOutcome::Fallback,
-    };
-    if dw.min(dh) < px {
-        return scaled::ScaledDecodeOutcome::Fallback;
-    }
-
-    let bpp = info.pixel_format.pixel_bytes() as u64;
-    let Some(dct_bytes) = u64::from(dw).checked_mul(u64::from(dh)).and_then(|n| n.checked_mul(bpp))
-    else {
-        return scaled::ScaledDecodeOutcome::Decoded(Err(over_budget()));
-    };
-    let Some(rgba_bytes) = u64::from(dw).checked_mul(u64::from(dh)).and_then(|n| n.checked_mul(4))
-    else {
-        return scaled::ScaledDecodeOutcome::Decoded(Err(over_budget()));
-    };
-    let max_alloc = limits.max_source_alloc();
-    if dct_bytes > max_alloc || rgba_bytes > max_alloc {
-        return scaled::ScaledDecodeOutcome::Decoded(Err(over_budget()));
-    }
-    if info.coding_process == jpeg_decoder::CodingProcess::DctProgressive {
-        let mcu_w = u64::from(src_w).div_ceil(8).saturating_mul(8);
-        let mcu_h = u64::from(src_h).div_ceil(8).saturating_mul(8);
-        let coeff_bytes = mcu_w
-            .checked_mul(mcu_h)
-            .and_then(|n| n.checked_mul(bpp))
-            .and_then(|n| n.checked_mul(2));
-        if coeff_bytes.is_none_or(|b| b > max_alloc) {
-            return scaled::ScaledDecodeOutcome::Decoded(Err(over_budget()));
-        }
-    }
-
-    let mut raw = match decoder.decode() {
-        Ok(raw) => raw,
-        Err(e) => return scaled::ScaledDecodeOutcome::Decoded(Err(ImageError(e.to_string()))),
-    };
-    let orientation = decoder
-        .exif_data()
-        .and_then(image::metadata::Orientation::from_exif_chunk)
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
-    let icc = decoder.icc_profile();
-
-    let expected_raw = (dw as usize)
-        .checked_mul(dh as usize)
-        .and_then(|n| n.checked_mul(bpp as usize));
-    if expected_raw != Some(raw.len()) {
-        return scaled::ScaledDecodeOutcome::Decoded(Err(ImageError(
-            "JPEG decoded buffer length mismatch".into(),
-        )));
-    }
-    let Ok(rgba_len) = usize::try_from(rgba_bytes) else {
-        return scaled::ScaledDecodeOutcome::Decoded(Err(over_budget()));
-    };
-    let (rgba, gamut) = match info.pixel_format {
-        jpeg_decoder::PixelFormat::RGB24 => {
-            let gamut = icc::apply_rgb(icc.as_deref(), None, &mut raw);
-            let mut rgba = Vec::new();
-            if rgba.try_reserve_exact(rgba_len).is_err() {
-                return scaled::ScaledDecodeOutcome::Decoded(Err(over_budget()));
-            }
-            for p in raw.as_chunks::<3>().0 {
-                rgba.extend_from_slice(&[p[0], p[1], p[2], 255]);
-            }
-            (rgba, gamut)
-        }
-        jpeg_decoder::PixelFormat::L8 => {
-            let Some(rgb_len) = (dw as usize).checked_mul(dh as usize).and_then(|n| n.checked_mul(3))
-            else {
-                return scaled::ScaledDecodeOutcome::Decoded(Err(over_budget()));
-            };
-            let mut rgb = Vec::new();
-            if rgb.try_reserve_exact(rgb_len).is_err() {
-                return scaled::ScaledDecodeOutcome::Decoded(Err(over_budget()));
-            }
-            for &g in &raw {
-                rgb.extend_from_slice(&[g, g, g]);
-            }
-            drop(raw);
-            let gamut = icc::apply_rgb(icc.as_deref(), None, &mut rgb);
-            let mut rgba = Vec::new();
-            if rgba.try_reserve_exact(rgba_len).is_err() {
-                return scaled::ScaledDecodeOutcome::Decoded(Err(over_budget()));
-            }
-            for p in rgb.as_chunks::<3>().0 {
-                rgba.extend_from_slice(&[p[0], p[1], p[2], 255]);
-            }
-            (rgba, gamut)
-        }
-        jpeg_decoder::PixelFormat::L16 | jpeg_decoder::PixelFormat::CMYK32 => unreachable!(),
-    };
-
-    match scaled::apply_orientation_rgba(dw, dh, rgba, orientation) {
-        Ok((ow, oh, rgba)) => scaled::ScaledDecodeOutcome::Decoded(Ok((ow, oh, rgba, gamut))),
-        Err(e) => scaled::ScaledDecodeOutcome::Decoded(Err(e)),
-    }
-}
-
 /// Maps upright center-crop `(x0, y0, s, s)` back into sensor coordinates `(sx0, sy0)` so
 /// row-streamed PNG decoding can crop and resample the exact centered square in a single pass
 /// before applying `orientation` to the small `px × px` output.
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cfg(feature = "png")]
 fn sensor_center_crop_origin(
     dw: u32,
     dh: u32,
-    orientation: image::metadata::Orientation,
+    orientation: crate::decode::orient::Orientation,
 ) -> (u32, u32) {
-    use image::metadata::Orientation;
+    use crate::decode::orient::Orientation;
     if dw == dh {
         return (0, 0);
     }
@@ -306,7 +225,7 @@ fn sensor_center_crop_origin(
 /// Row-streamed pre-scaled decode for large non-interlaced 8-bit PNGs, cropping the exact
 /// centered sensor square `(sx0, sy0, s, s)` directly into `RowDownsampler` (`s × s -> px × px`)
 /// while staying within `limits.max_source_*` and applying pre- or post-IDAT `eXIf` orientation.
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cfg(feature = "png")]
 fn decode_png_for_cover(
     bytes: &[u8],
     px: u32,
@@ -651,6 +570,6 @@ fn upsample_rgba_bilinear(
     Ok(out)
 }
 
-#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png", feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "icc"))]
 #[path = "cover_tests.rs"]
 mod tests;

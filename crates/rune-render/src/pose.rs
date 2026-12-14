@@ -30,7 +30,20 @@ pub use types::{ArmedGpuLayout, ArmedPoseDraw, PoseArmInput, PoseGpuState, Stage
 
 use super::residency::OwnerResidency;
 use super::upload::image_fast;
-use super::{Instance, Renderer};
+use super::{Instance, Kind, LAYER_SCROLL_FADE_BLUR_PARAM, Renderer};
+
+/// Returns `true` if any slice contains a pose-incompatible `Kind::Effect`, `Kind::BackdropBlur`,
+/// or scroll-fade-blur `Kind::Layer` marker (checked before clearing side tables or uploading).
+pub(super) fn slices_have_pose_incompatible_markers(
+    prefix: &[Instance],
+    retained: &[Instance],
+    suffix: &[Instance],
+) -> bool {
+    prefix.iter().chain(retained).chain(suffix).any(|inst| {
+        matches!(inst.kind(), Some(Kind::Effect | Kind::BackdropBlur))
+            || (inst.kind() == Some(Kind::Layer) && inst.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM)
+    })
+}
 
 impl Renderer {
     /// Returns `(atlas_epoch, binding_epoch)` validated before admitting a `PoseOnly` GPU draw.
@@ -40,6 +53,26 @@ impl Renderer {
             self.layers.atlas_content_gen,
             self.layers.binding_generation(),
         )
+    }
+
+    /// Hash of `image_structural_gen` plus per-page `image_bind_version(page)` for every image
+    /// page referenced by the currently armed `PoseGpuState::image_binds`. Advances whenever any
+    /// armed page texture is recreated, replaced, unbound, or rotated in `page_rings`, while
+    /// staying unchanged across in-place disjoint shelf writes and unrelated offscreen page appends.
+    #[inline]
+    pub fn armed_pose_image_binding_hash(&self) -> u64 {
+        let Some(pose) = self.pose.as_deref() else {
+            return 0;
+        };
+        let mut h = 0xcbf2_9ce4_8422_2325_u64 ^ self.layers.image_structural_gen;
+        for (page, bind) in pose.image_binds.iter().enumerate() {
+            if bind.is_some() {
+                let ver = self.layers.page_bindings.image_bind_version(page);
+                h = ((h ^ (page as u64)).wrapping_mul(0x0000_0100_0000_01b3) ^ ver)
+                    .wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        h
     }
 
     /// Charges the lazily allocated 16-byte pose projection uniform buffer (when present) to the
@@ -125,7 +158,8 @@ impl Renderer {
         };
         let (atlas_epoch, binding_epoch) = self.pose_epochs();
         let [tw, th] = self.target_frame(None).1;
-        armed.layer_id == plan.layer_id
+        pose.targets_encoded
+            && armed.layer_id == plan.layer_id
             && armed.content_key == plan.content_key
             && armed.prefix_end == plan.prefix_end
             && armed.retained_start == plan.retained_start
@@ -137,7 +171,14 @@ impl Renderer {
             && armed.srgb_blend == self.srgb_blend
             && armed.atlas_epoch == atlas_epoch
             && armed.binding_epoch == binding_epoch
-            && self.layers.plan_is_empty()
+            && self
+                .layers
+                .plan_disjoint_from_pose_range(plan.retained_start as usize, plan.retained_end as usize)
+            && self
+                .layers
+                .has_ready_pose_targets(self.format, self.count, true)
+            && !self.layers.has_pending_cache_renders()
+            && self.layers.chrome_quads_outside_isolated_layers(plan)
             && self.effects.is_empty()
             && !self.has_backdrop_blur()
             && !self.has_active_surfaces()
@@ -145,7 +186,8 @@ impl Renderer {
     }
 
     /// Preflights whether this renderer has a live armed GPU layout for `(layer_id, content_key, viewport)`
-    /// with zero active layers, effects, backdrop blurs, or native surfaces before stepping runtime pose.
+    /// with pose-disjoint stationary layers (when present) and zero active effects, backdrop blurs,
+    /// or native surfaces before stepping runtime pose.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn can_preflight_pose(
         &self,
@@ -153,12 +195,16 @@ impl Renderer {
         content_key: LayerContentKey,
         viewport: (u32, u32),
     ) -> bool {
-        let Some(armed) = self.pose.as_deref().and_then(|p| p.armed) else {
+        let Some(pose) = self.pose.as_deref() else {
+            return false;
+        };
+        let Some(armed) = pose.armed else {
             return false;
         };
         let (atlas_epoch, binding_epoch) = self.pose_epochs();
         let [tw, th] = self.target_frame(None).1;
-        armed.layer_id == layer_id
+        pose.targets_encoded
+            && armed.layer_id == layer_id
             && armed.content_key == content_key
             && armed.total_instances == self.count
             && armed.viewport == viewport
@@ -167,7 +213,14 @@ impl Renderer {
             && armed.srgb_blend == self.srgb_blend
             && armed.atlas_epoch == atlas_epoch
             && armed.binding_epoch == binding_epoch
-            && self.layers.plan_is_empty()
+            && self.layers.plan_disjoint_from_pose_range(
+                armed.retained_start as usize,
+                armed.retained_end as usize,
+            )
+            && self
+                .layers
+                .has_ready_pose_targets(self.format, self.count, true)
+            && !self.layers.has_pending_cache_renders()
             && self.effects.is_empty()
             && !self.has_backdrop_blur()
             && !self.has_active_surfaces()
@@ -196,6 +249,8 @@ impl Renderer {
             || prefix.len() != plan.prefix_end as usize
             || plan.retained_start != plan.prefix_end
             || plan.retained_end as usize != prefix.len().saturating_add(retained.len())
+            || self.has_active_surfaces()
+            || slices_have_pose_incompatible_markers(prefix, retained, suffix)
         {
             self.disarm_pose();
             return false;
@@ -223,6 +278,28 @@ impl Renderer {
         self.uploads.next = None;
         self.forget_instances();
         let _ = self.prepare_inner_for_pose_arm(device, queue, atlas, &all, viewport, byte_source);
+        all.clear();
+        self.uploads.lists = all;
+        self.uploads.occlusion.invalidate();
+        self.uploads.invalidate_run_bounds();
+
+        if !self.layers.plan_disjoint_from_pose_range(
+            plan.retained_start as usize,
+            plan.retained_end as usize,
+        ) || !self
+            .layers
+            .has_ready_pose_targets(self.format, self.count, false)
+            || !self.layers.chrome_quads_outside_isolated_layers(&plan)
+            || !self.effects.is_empty()
+            || self.has_backdrop_blur()
+            || self.has_active_surfaces()
+        {
+            self.disarm_pose();
+            self.forget_instances();
+            self.uploads.next_prefix = None;
+            return false;
+        }
+
         // Preserve exact bilinear filtering on retained `Kind::Image` records under fractional-DPI
         // pose translation by restoring un-promoted raw retained instances when any image inside
         // the retained slice was promoted to `IMAGE_FLAG_NEAREST`.
@@ -236,27 +313,17 @@ impl Renderer {
                 bytemuck::cast_slice(retained),
             );
         }
-        all.clear();
-        self.uploads.lists = all;
-        self.uploads.occlusion.invalidate();
         self.uploads.invalidate_ui_baseline();
         self.uploads.sync_gauge();
-
-        if !self.layers.plan_is_empty()
-            || !self.effects.is_empty()
-            || self.has_backdrop_blur()
-            || self.has_active_surfaces()
-        {
-            self.disarm_pose();
-            return false;
-        }
 
         let (atlas_epoch, binding_epoch) = self.pose_epochs();
         let format = self.format;
         let srgb_blend = self.srgb_blend;
+        let targets_encoded = self.layers.plan_is_empty();
         self.rebuild_pose_binds_for_range(device, plan.retained_start..plan.retained_end);
         let pose = self.ensure_pose_state(device);
         pose.chrome_resident = chrome_resident;
+        pose.targets_encoded = targets_encoded;
         pose.armed = Some(ArmedGpuLayout {
             layer_id: plan.layer_id,
             content_key: plan.content_key,
@@ -335,3 +402,7 @@ impl Renderer {
         self.uploads.frame_writes_stats_any()
     }
 }
+
+#[cfg(test)]
+#[path = "pose_tests.rs"]
+mod pose_tests;

@@ -28,7 +28,7 @@ pub(crate) use display::native_bounds_for;
 #[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) use erased::flatten;
 pub(crate) use erased::{has_opened, take_opened, validate};
-#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(unused_imports))]
+#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(unused_imports))]
 pub(crate) use erased::flatten_with_overlays;
 pub(crate) use limits::WindowSizeLimits;
 #[cfg(not(target_arch = "wasm32"))]
@@ -57,6 +57,7 @@ macro_rules! forward_app_builders {
     );* $(;)?) => {
         $(
             $(#[$meta])*
+            #[inline]
             pub fn $name(mut self, $($arg: $ty),*) -> Self {
                 self.app = forward_app_builders!(@call self.app, $name $(, $target)?, ($($arg),*));
                 self
@@ -573,16 +574,21 @@ impl<S: 'static> WindowSpec<S> {
         /// .unfocused_fps(30.0);
         /// ```
         unfocused_fps(fps: f32);
-        /// Cap the swap chain's frame latency on desktop platforms — macOS, Windows, and desktop
-        /// Unix/Linux (`1` = 2 drawables / swapchain buffers, `2` = 3; clamped to `1..=2`; steady
-        /// default `2` across all refresh rates, with explicit `.frame_latency(1)` opt-in for
-        /// auxiliary or rarely-presenting surfaces), like [`App::frame_latency`]. On Wayland
+        /// Cap the swap chain's frame latency on macOS, iOS, Windows, and desktop Unix/Linux
+        /// (`1` = 2 drawables / swapchain buffers, `2` = 3; clamped to `1..=2`; steady default `2`
+        /// across all refresh rates, with explicit `.frame_latency(1)` opt-in for auxiliary or
+        /// rarely-presenting surfaces), like [`App::frame_latency`]. On Wayland
         /// frame-callback-paced surfaces with vsync enabled, `.frame_latency(1)` pairs with
-        /// `PresentMode::Fifo` instead of `Mailbox`. Ignored on mobile and the web.
+        /// `PresentMode::Fifo` instead of `Mailbox`. Ignored on Android and the web.
         ///
-        /// With two drawables a frame that runs late waits instead of overlapping the next; at
-        /// 120 Hz that can show as a dropped frame during fast animation, whereas for a rarely
-        /// animating window it is the right trade. Applied at surface creation rather than live.
+        /// On Apple `CAMetalLayer` (iOS and macOS), `.frame_latency(1)` configures double-buffering
+        /// (`maximumDrawableCount = 2`). Under sustained drawable contention during continuous
+        /// animation or scrolling, Core Animation holds the front drawable across display scanout
+        /// past the next vsync boundary, which can halve presentation rate (for example, 60 Hz on a
+        /// 120 Hz ProMotion display or 30 Hz on 60 Hz). Keep `.frame_latency(2)` (the default, 3
+        /// drawables) for smooth continuous animation or scrolling, and reserve `.frame_latency(1)`
+        /// for static or rarely-animating surfaces.
+        /// Applied at surface creation rather than live.
         ///
         /// ```no_run
         /// use rune::{AppSpec, WindowSpec, el};
@@ -617,6 +623,9 @@ impl<S: 'static> WindowSpec<S> {
         /// .vsync(false);
         /// ```
         vsync(enabled: bool);
+        /// Requests an explicit swap-chain presentation mode (`wgpu::PresentMode`), like
+        /// [`App::present_mode`].
+        present_mode(mode: wgpu::PresentMode);
         /// Keep this window's layout reads across launches, like `App::layout_seed`.
         layout_seed(seed: Option<crate::LayoutSeed>, keep: impl FnMut(crate::LayoutSeed) + 'static);
         /// Render this window on an app-owned `Gpu`, like [`App::with_gpu`].
@@ -626,8 +635,10 @@ impl<S: 'static> WindowSpec<S> {
         /// This window's own counters for native trace summaries, like `App::dev_stats`.
         dev_stats(stats: fn() -> String);
         /// This window's playground, like `App::playground`.
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         playground(playground: crate::Playground<S>);
     }
+    #[inline]
     fn flush_pending_options(&mut self) {
         self.options.apply_pending_extra(
             &mut self.app.macos_window,
@@ -645,6 +656,7 @@ impl<S: 'static> WindowSpec<S> {
     ///     .macos_window(MacWindowOptions::default().accepts_first_mouse(false).show_title(true));
     /// let _ = spec;
     /// ```
+    #[inline]
     pub fn macos_window(mut self, options: crate::MacWindowOptions) -> Self {
         self.flush_pending_options();
         self.app = self.app.macos_window(options);
@@ -659,6 +671,7 @@ impl<S: 'static> WindowSpec<S> {
     ///     .windows_window(WindowsWindowOptions::default().tool_window(true));
     /// let _ = spec;
     /// ```
+    #[inline]
     pub fn windows_window(mut self, options: crate::WindowsWindowOptions) -> Self {
         self.flush_pending_options();
         self.app = self.app.windows_window(options);
@@ -674,6 +687,7 @@ impl<S: 'static> WindowSpec<S> {
     ///     .resize_edges(ResizeEdges::Never);
     /// let _ = spec;
     /// ```
+    #[inline]
     pub fn resize_edges(mut self, edges: crate::ResizeEdges) -> Self {
         self.flush_pending_options();
         self.app = self.app.resize_edges(edges);
@@ -681,18 +695,21 @@ impl<S: 'static> WindowSpec<S> {
     }
     /// Makes this window transient for `parent`, applied before it maps on Linux/BSD, like
     /// [`App::transient_for`].
+    #[inline]
     pub fn transient_for(mut self, parent: impl Into<crate::TransientParent>) -> Self {
         self.flush_pending_options();
         self.app = self.app.transient_for(parent);
         self
     }
     /// Marks this window as modal to its transient parent on Linux/BSD, like [`App::modal`].
+    #[inline]
     pub fn modal(mut self, modal: bool) -> Self {
         self.flush_pending_options();
         self.app = self.app.modal(modal);
         self
     }
     /// Configure the underlying `App` directly for any per-window builder not forwarded here.
+    #[inline]
     pub fn map_app(mut self, f: impl FnOnce(App<S>) -> App<S>) -> Self {
         self.flush_pending_options();
         self.app = f(self.app);
@@ -701,6 +718,7 @@ impl<S: 'static> WindowSpec<S> {
     /// Replaces this window's portable and platform options (including presets such as
     /// `WindowOptions::launcher_panel()`), preserving prior `resize_edges` and `transient_for` /
     /// `modal` settings unless `options` sets them explicitly.
+    #[inline]
     pub fn options(mut self, options: WindowOptions) -> Self {
         options.apply_to(
             &mut self.options,

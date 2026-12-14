@@ -16,6 +16,10 @@ pub(crate) enum SurfaceHealth {
     WaitingRetry { failures: u8, attempt: crate::machine::Attempt },
     /// Exhausted retries; no further configures or draws run until a resize arrives.
     GaveUp,
+    /// Intentionally unconfigured while the WebGPU canvas is hidden, occluded, or zero-sized so
+    /// the browser releases its swap-buffer pool (`GPUCanvasContext.unconfigure()`). Blocks draws
+    /// until the canvas becomes visible again and reconfigures.
+    Unconfigured,
 }
 
 impl Default for SurfaceHealth {
@@ -34,14 +38,21 @@ pub(crate) enum SurfaceHealthEvent {
     RetryDue(crate::machine::Attempt),
     /// A frame presented cleanly, ending any run of failures.
     Presented,
-    /// The canvas resized to a non-zero extent, allowing a fresh configure.
+    /// The canvas resized to a non-zero extent while visible, allowing a fresh configure.
     Resized,
+    /// A covered WebGPU canvas resized to a non-zero extent while hidden or occluded, clearing
+    /// `GaveUp` into `Unconfigured` so reveal reconfigures at the new size.
+    CoveredResized,
+    /// The WebGPU canvas became hidden, occluded, zero-sized, or closed; release its swap buffers.
+    Unconfigure,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SurfaceHealthEffect {
     /// Issue a new surface configure now.
     Configure,
+    /// Call `GPUCanvasContext.unconfigure()` to release Chromium's swap-buffer pool.
+    Unconfigure,
     /// Schedule a `RetryDue(attempt)` wake after `delay`.
     ScheduleRetry { attempt: crate::machine::Attempt, delay: std::time::Duration },
     /// Log the first failure in a run.
@@ -54,6 +65,12 @@ impl SurfaceHealth {
     /// Whether the surface can currently acquire and draw frames.
     pub(crate) fn can_draw(&self) -> bool {
         matches!(self, Self::Ready { .. } | Self::Configuring { .. } | Self::ConfiguringPresented { .. })
+    }
+
+    /// Whether the surface was intentionally unconfigured while hidden, occluded, or zero-sized.
+    #[inline]
+    pub(crate) const fn is_unconfigured(&self) -> bool {
+        matches!(self, Self::Unconfigured)
     }
 
     /// Consumes a due retry attempt when not suspended and returns whether to reconfigure now.
@@ -81,7 +98,7 @@ impl SurfaceHealth {
                 *self = Self::Configuring { failures, attempt };
                 Effects::none()
             }
-            (Self::GaveUp, SurfaceHealthEvent::Begin(attempt)) => {
+            (Self::GaveUp | Self::Unconfigured, SurfaceHealthEvent::Begin(attempt)) => {
                 *self = Self::Configuring { failures: 0, attempt };
                 Effects::none()
             }
@@ -131,12 +148,191 @@ impl SurfaceHealth {
                 *self = Self::ConfiguringPresented { failures, attempt };
                 Effects::none()
             }
-            (Self::GaveUp | Self::WaitingRetry { .. }, SurfaceHealthEvent::Resized) => {
+            (Self::GaveUp | Self::WaitingRetry { .. } | Self::Unconfigured, SurfaceHealthEvent::Resized) => {
                 *self = Self::Ready { failures: 0 };
                 Effects::none()
             }
+            (Self::GaveUp, SurfaceHealthEvent::CoveredResized) => {
+                *self = Self::Unconfigured;
+                Effects::none()
+            }
+            (
+                Self::Ready { .. }
+                | Self::Configuring { .. }
+                | Self::ConfiguringPresented { .. }
+                | Self::WaitingRetry { .. },
+                SurfaceHealthEvent::Unconfigure,
+            ) => {
+                *self = Self::Unconfigured;
+                Effects::one(SurfaceHealthEffect::Unconfigure)
+            }
             _ => Effects::none(),
         }
+    }
+}
+
+/// Whether a hidden, occluded, zero-sized, or closing web canvas should call `unconfigure()` to
+/// release browser swap buffers.
+///
+/// Only `BrowserWebGpu` canvases own a `GPUCanvasContext` backed by Chromium's
+/// `WebGPUSwapBufferProvider` pool. WebGL2 canvases (`wgpu::Backend::Gl`) must never call
+/// `getContext("webgpu")` or drop their GL context on hide.
+#[inline]
+pub(crate) const fn should_unconfigure_web_surface(backend: wgpu::Backend) -> bool {
+    matches!(backend, wgpu::Backend::BrowserWebGpu)
+}
+
+/// GOB-aligned fallback dimension used by the detached WebGPU swapchain probe only when a canvas
+/// starts hidden, detached, or `0x0` (both 128-byte pitch and 128-row Vulkan GOB aligned).
+pub(crate) const WEBGPU_PROBE_FALLBACK_DIM: u32 = 128;
+
+/// Computes a document page's `(view, band)` CSS heights from `view` (CSS points), clamping the
+/// overscan `skirt` so the physical band height stays within `max_dim` unless `view` itself exceeds
+/// it.
+#[inline]
+pub(crate) fn band_css_for_view(view: f32, scale: f32, skirt: f32, max_dim: u32) -> (f32, f32) {
+    let scale = scale.max(1e-3);
+    let max = max_dim as f32 / scale;
+    let band = (view + 2.0 * skirt).min(max.max(view));
+    (view, band)
+}
+
+/// Inputs for resolving the physical `(width, height)` that the detached WebGPU swapchain probe
+/// should test before locking the host `<canvas>` to `"webgpu"`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WebGpuProbeSizeInput {
+    pub(crate) known_physical: Option<(u32, u32)>,
+    pub(crate) hidden_or_detached: bool,
+    pub(crate) css: (f32, f32),
+    pub(crate) inner: (u32, u32),
+    pub(crate) spec: (f32, f32),
+    pub(crate) scale: f32,
+    pub(crate) fit_height: bool,
+    pub(crate) document_view_css: Option<f32>,
+    pub(crate) document_skirt: f32,
+    pub(crate) max_dim: u32,
+}
+
+/// Resolves the physical canvas dimensions to probe on a detached WebGPU `<canvas>` before locking
+/// the host `<canvas>` to `"webgpu"`, mirroring `setup::start_app` without mutating DOM styles.
+///
+/// Checks `initial_web_suspended` first (before both document band sizing and `known_physical`)
+/// so any hidden, detached, or connected `0x0` canvas (or `0`-width document canvas) always probes
+/// GOB-aligned `128x128` instead of stale cached dimensions. Otherwise resolves live physical
+/// dimensions from fresh CSS/DPR/document band geometry, using `known_physical` only as height
+/// fallback for a visible `fit_height` canvas whose reported height is still `0`.
+pub(crate) fn resolve_webgpu_probe_size(input: WebGpuProbeSizeInput) -> (u32, u32) {
+    let limit = input.max_dim.max(1);
+    let fallback = WEBGPU_PROBE_FALLBACK_DIM.min(limit);
+    let suspended = initial_web_suspended(
+        input.hidden_or_detached,
+        input.css,
+        input.fit_height || input.document_view_css.is_some(),
+    );
+    if suspended {
+        return (fallback, fallback);
+    }
+    if let Some(view) = input.document_view_css {
+        let (_, band) = band_css_for_view(view, input.scale, input.document_skirt, limit);
+        let (w, h) = super::fix_canvas_size(
+            (input.css.0, band),
+            (input.inner.0, 0),
+            (input.spec.0, band),
+            input.scale,
+            false,
+        );
+        return (w.clamp(1, limit), h.clamp(1, limit));
+    }
+    let inner = if input.fit_height && input.inner.1 == 0 {
+        (input.inner.0, input.known_physical.map_or(0, |(_, h)| h))
+    } else {
+        input.inner
+    };
+    let (w, h) = super::fix_canvas_size(
+        input.css,
+        inner,
+        input.spec,
+        input.scale,
+        input.fit_height,
+    );
+    (w.clamp(1, limit), h.clamp(1, limit))
+}
+
+/// Whether a web canvas starts suspended (`display: none`, detached, or `0x0` CSS layout box)
+/// so zero-sized hidden canvases never configure WebGPU swap buffers on startup.
+#[inline]
+pub(crate) fn initial_web_suspended(
+    hidden_or_detached: bool,
+    css_size: (f32, f32),
+    fit_height: bool,
+) -> bool {
+    hidden_or_detached || css_size.0 <= 0.0 || (!fit_height && css_size.1 <= 0.0)
+}
+
+/// Returns the final `is_intersecting` state from a chronologically ordered
+/// `IntersectionObserverEntry` batch (so rapid `[hide, reveal]` batches observe `reveal`).
+#[cfg(test)]
+#[inline]
+pub(crate) fn latest_intersection_is_intersecting(entries: &[bool]) -> Option<bool> {
+    let last = entries.len().checked_sub(1)?;
+    entries.get(last).copied()
+}
+
+/// Whether a web canvas is currently covered (tab hidden, `0x0` / `display: none` suspended, or
+/// `IntersectionObserver` occluded) and should keep its WebGPU surface unconfigured rather than
+/// retaining swap buffers.
+#[inline]
+pub(crate) const fn web_surface_covered(hidden: bool, suspended: bool, occluded: bool) -> bool {
+    hidden || suspended || occluded
+}
+
+/// Whether revealing a GPU canvas after `WindowEvent::Occluded(false)` needs a catch-up
+/// reconfigure and full repaint in addition to `step_web_occluded`'s `reveal_redraw`.
+///
+/// An unconfigured WebGPU surface has released its swap-buffer pool, so revealing it while
+/// `!hidden && !suspended` must always reconfigure and force a full repaint even if `Rest` was
+/// already `Rested` or no cached layers were evicted.
+#[inline]
+pub(crate) const fn gpu_reveal_needs_redraw(
+    base_reveal_redraw: bool,
+    surface_unconfigured: bool,
+    hidden: bool,
+    suspended: bool,
+) -> bool {
+    base_reveal_redraw || (!hidden && !suspended && surface_unconfigured)
+}
+
+/// Action `resize_surface` should take for a GPU-backed web canvas on a non-zero resize.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebResizeSurfaceAction {
+    /// Size did not change and the surface is already configured and healthy.
+    Keep,
+    /// Update `config` to `size` and configure the surface now.
+    Configure { size: (u32, u32) },
+    /// Canvas is a covered WebGPU surface (`hidden || occluded`): update `config` to `size` and
+    /// keep it unconfigured until revealed so background/offscreen resizes never allocate swap
+    /// buffers.
+    DeferConfigureWhileCovered { size: (u32, u32) },
+}
+
+/// Decides how `resize_surface` updates and configures a web GPU surface for non-zero `next`.
+pub(crate) fn plan_web_surface_resize(
+    backend: wgpu::Backend,
+    current: (u32, u32),
+    next: (u32, u32),
+    document: bool,
+    hidden: bool,
+    occluded: bool,
+    health: SurfaceHealth,
+) -> WebResizeSurfaceAction {
+    let (kept, reconfigure) = super::should_reconfigure_surface(current, next, document);
+    if should_unconfigure_web_surface(backend) && (hidden || occluded) {
+        return WebResizeSurfaceAction::DeferConfigureWhileCovered { size: kept };
+    }
+    if reconfigure || !health.can_draw() {
+        WebResizeSurfaceAction::Configure { size: kept }
+    } else {
+        WebResizeSurfaceAction::Keep
     }
 }
 

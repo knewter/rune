@@ -4,7 +4,9 @@ use super::*;
 
 mod drop_shadow;
 mod motion_blur;
+mod presence_blur;
 mod scroll_fade_blur;
+pub(super) use presence_blur::record_presence_blur_cohort_node;
 pub(super) use scroll_fade_blur::maybe_isolate_flight_fade_stops;
 
 #[derive(Clone, Copy)]
@@ -83,6 +85,7 @@ pub(super) struct NodeLayers<'a> {
     pub(super) is_flight: bool,
     pub(super) allow_cache: bool,
     pub(super) own_turn: Option<crate::render::LayerTransform>,
+    pub(super) gpu_presence_k: Option<f32>,
     pub(super) turned_layer_idx: Option<usize>,
     pub(super) node_turn: Option<&'a Turn>,
     pub(super) next: Option<usize>,
@@ -210,7 +213,7 @@ impl RuntimeCore {
         let NodeLayers {
             i, s, now, p, pinh, pinh_clips, pcold, r, r_exact, radii, w, h, sc, scale_target, m,
             base_own, base_opacity, effective_opacity, paint_own, loop_value, loop_vis, hairline_alpha, mark, visible, dissolve,
-            additive_parent, is_flight, allow_cache, own_turn, turned_layer_idx, node_turn, next, scale_motion, vp,
+            additive_parent, is_flight, allow_cache, own_turn, gpu_presence_k, turned_layer_idx, node_turn, next, scale_motion, vp,
             paint_state_hash, glyph_count, clip, fade, fade_origin, rounded, isolate,
             mixed_mask_fade, layers, active_cache,
         } = node;
@@ -388,7 +391,7 @@ impl RuntimeCore {
             self.instances.push(marker);
             *clip = NO_CLIP; *fade = [0.0; 4]; *fade_origin = NO_CLIP;
         }
-        self.maybe_open_drop_shadow_layer(i, [r[0], r[1], w, h], sc * s, skip_paint, paint_visible_alpha, clip, fade, fade_origin, rounded, layers);
+        let drop_shadow_layer_idx = self.maybe_open_drop_shadow_layer(i, pcold, [r[0], r[1], w, h], sc * s, skip_paint, paint_visible_alpha, clip, fade, fade_origin, rounded, layers);
         let n = &self.tree.nodes[i];
         let had_outer_round = rounded.is_some();
         if let Some(mask) = own_round { *rounded = Some(mask); }
@@ -499,7 +502,7 @@ impl RuntimeCore {
         let soft_fade_isolate = visible && effective_opacity > 0.001 && fade.iter().any(|&f| f != 0.0)
             && in_fade([r[0], r[1], r[0] + w, r[1] + h], *clip, *fade, *fade_origin)
             && {
-                let paints = own_paints(n) + usize::from(n.vis.shadows.is_empty() && self.motion.has_retreating_shadows(n.id));
+                let paints = self.live_own_paints(i, pinh.group) + usize::from(n.vis.shadows.is_empty() && self.motion.has_retreating_shadows(n.id));
                 let parent = next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i));
                 paints >= 2 || (paints == 1 && parent)
             };
@@ -537,25 +540,25 @@ impl RuntimeCore {
             }
         }
         if !paint_visible_alpha || !clip_non_empty { *isolate = false; open_cache = false; }
-        let o = if *isolate { 1.0 } else { (paint_own * pinh.paint_opacity).clamp(0.0, 1.0) };
-        let folded_turn_opacity = !skip_paint
-            && *isolate
-            && !own_layer_is_non_opacity
-            && !effect_emitted
-            && blur_hole.is_none()
-            && rounded.is_none()
-            && *fade == [0.0; 4]
-            && turned_layer_idx.is_some_and(|t_idx| {
-                layers.last().is_some_and(|&(owner, idx, _)| owner == i && idx == t_idx)
-            });
-        if folded_turn_opacity {
-            let t_idx = turned_layer_idx.unwrap();
-            self.instances[t_idx].fill[3] = (paint_own * pinh.paint_opacity).clamp(0.0, 1.0);
-        } else if !skip_paint && *isolate {
+        let mut o = if *isolate { 1.0 } else { (paint_own * pinh.paint_opacity).clamp(0.0, 1.0) };
+        let non_opacity_except_blur = dissolve || additive_parent || open_cache || rounded_isolate || soft_fade_isolate || text_fade_isolate || shader_isolate || blend_mode_isolate;
+        let folded_turn = presence_blur::try_fold_turn_layer(
+            &mut self.instances, layers, i, skip_paint, *isolate, gpu_presence_k, p.blur, p.blur * sc * s,
+            paint_own * pinh.paint_opacity, non_opacity_except_blur, effect_emitted, blur_hole,
+            rounded.is_some(), *fade != [0.0; 4], turned_layer_idx,
+        );
+        let ds_absorbs_opacity = !folded_turn && !skip_paint && paint_visible_alpha && clip_non_empty
+            && !effect_emitted && drop_shadow_layer_idx.is_some();
+        if ds_absorbs_opacity && let Some(ds_idx) = drop_shadow_layer_idx {
+            self.instances[ds_idx].fill[3] = (paint_own * pinh.paint_opacity).clamp(0.0, 1.0);
+            *isolate = true;
+            o = 1.0;
+        }
+        if !folded_turn && !skip_paint && if ds_absorbs_opacity { p.blur > 0.0 || non_opacity_except_blur } else { *isolate } {
             let start_idx = self.instances.len();
             layers.push((i, start_idx, self.surfaces.len()));
             let mut marker = Instance::begin_layer([r[0], r[1], w, h], *clip,
-                crate::render::LayerSpec { opacity: paint_own * pinh.paint_opacity,
+                crate::render::LayerSpec { opacity: if ds_absorbs_opacity { 1.0 } else { paint_own * pinh.paint_opacity },
                     blend: if dissolve { crate::render::Blend::PlusLighter } else { crate::render::Blend::SourceOver },
                     blur: p.blur * sc * s, clip_radius: 0.0, clip_curve: crate::render::ClipCurve::Circular });
             if blend_mode_isolate { marker = marker.with_blend_mode(own_blend_mode); }
@@ -575,39 +578,20 @@ impl RuntimeCore {
                     (n.vis.surface_place, n.vis.image_filter, snap_u)
                 });
             if shader_isolate && let Some(shader) = own_shader.as_ref() {
-                let eff_scale = (sc * s).max(1e-4);
-                let (params, param_count) = shader.uniform_data().resolve();
-                let time = if shader.uses_clock() { self.t as f32 } else { 0.0 };
-                if shader.uses_clock() && visible {
-                    self.paint.shader_clocks_active = true;
-                }
-                let mut draw = crate::render::ElementShaderDraw::new(
-                    start_idx as u32,
-                    shader.spec().clone(),
-                    [w / eff_scale, h / eff_scale],
-                    [r[0], r[1], w, h],
-                    eff_scale,
-                    time,
-                    params,
-                    param_count,
-                )
-                .with_pending(shader.pending_mode());
-                if let Some((surface_place, image_filter, snap_u)) = shader_tex_ctx {
-                    let exact_size = [(r_exact[2] - r_exact[0]).max(0.0), (r_exact[3] - r_exact[1]).max(0.0)];
-                    let textures = self.resolve_element_shader_textures(
-                        shader,
-                        [r[0], r[1], w, h],
-                        exact_size,
-                        surface_place,
-                        image_filter,
-                        snap_u,
+                crate::runtime::hooks::emit_element_shader_layer(
+                    self,
+                    shader,
+                    crate::runtime::paint::content::shader::ShaderLayerArgs {
+                        start_idx,
+                        rect: [r[0], r[1], w, h],
+                        r_exact,
+                        eff_scale: (sc * s).max(1e-4),
+                        visible,
                         now,
-                    );
-                    draw = draw.with_textures(textures);
-                }
-                marker.params[3] = crate::render::LAYER_SHADER_PARAM;
-                marker.uv = crate::render::pack_u64_f32(draw.state_hash);
-                self.paint.element_shaders.push(draw);
+                        tex_ctx: shader_tex_ctx,
+                    },
+                    &mut marker,
+                );
             }
             let marker_rect = marker.rect;
             self.instances.push(marker);
@@ -624,7 +608,7 @@ impl RuntimeCore {
                 loop_vis,
                 blocked_layer: open_cache || in_cache || pinh.in_cache() || pinh.skip_paint()
                     || pinh.turn != 0 || own_turn.is_some() || p.blur > 0.0 || dissolve
-                    || additive_parent || shader_isolate || blend_mode_isolate || is_flight,
+                    || additive_parent || shader_isolate || blend_mode_isolate || is_flight || ds_absorbs_opacity,
             });
             // Clip the completed layer, never its inputs (including off-wall blur taps).
             (*fade, *fade_origin) = ([0.0; 4], NO_CLIP);
@@ -661,6 +645,12 @@ impl RuntimeCore {
                     (hit_clip[2] + m).min(vp[2] + m).ceil(),
                     (hit_clip[3] + m).min(vp[3] + m).ceil(),
                 ];
+                let in_scroll_fade_blur = layers.iter().any(|&(_, idx, _)| {
+                    self.instances
+                        .get(idx)
+                        .is_some_and(|inst| inst.params[3] == crate::render::LAYER_SCROLL_FADE_BLUR_PARAM)
+                });
+                let allow_tiled = !self.host.renderer_kind.is_cpu() && !in_scroll_fade_blur;
                 let (scale, pass, frame) =
                     if let Some(entry) = self.paint.node_caches.get(&node_id) {
                         let est_edges = [
@@ -673,8 +663,8 @@ impl RuntimeCore {
                             || (est_edges[3] - est_edges[1]) > crate::render::MAX_CACHE_DIM as f32;
                         let is_tiled = oversized || self.text.atlas.resident_cache_tiles.contains_key(&node_id.0);
                         let is_resident = self.text.atlas.resident_caches.get(&node_id.0) == Some(&entry.signature)
-                            && (!is_tiled || crate::render::tiled_cache_resident(
-                                &self.text.atlas.resident_cache_tiles, node_id.0, entry.signature, est_edges, outer_vis));
+                            && (!is_tiled || (allow_tiled && crate::render::tiled_cache_resident(
+                                &self.text.atlas.resident_cache_tiles, node_id.0, entry.signature, est_edges, outer_vis)));
                         let allow_scale_elide = !is_tiled && !entry.has_screen_units && !has_screen_units;
                         entry.open(eff_scale, s, self.settled, now, self.commit.commit_gen(), is_resident,
                             scale_motion, allow_scale_elide, paint_hash, || self.paint.cache_check_scratch[i], glyph_count)
@@ -693,7 +683,7 @@ impl RuntimeCore {
                     size: [w, h],
                     outer_clip: hit_clip,
                     outer_vis,
-                    allow_tiled: !self.host.renderer_kind.is_cpu(),
+                    allow_tiled,
                     vp,
                     outer_turn: node_turn.copied(),
                     cur_scale: eff_scale,
@@ -738,54 +728,6 @@ impl RuntimeCore {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn resolve_element_shader_textures(
-        &mut self,
-        shader: &crate::el::ElementShader,
-        el_rect: [f32; 4],
-        exact_size: [f32; 2],
-        surface_place: crate::SurfacePlace,
-        image_filter: crate::ImageFilter,
-        snap_u: f32,
-        now: f64,
-    ) -> [crate::render::ElementShaderTexture; crate::render::MAX_SHADER_TEXTURES] {
-        let mut out = [crate::render::ElementShaderTexture::default(); crate::render::MAX_SHADER_TEXTURES];
-        for (slot_idx, tex) in shader.textures().iter().enumerate().take(crate::render::MAX_SHADER_TEXTURES) {
-            let src_size = tex.pixels().size();
-            if src_size.0 == 0 || src_size.1 == 0 {
-                continue;
-            }
-            let (drawn_rect, crop) = crate::pixels::fit_in_exact(tex.fit(), surface_place, el_rect, exact_size, src_size, snap_u);
-            let span = [crop[2] - crop[0], crop[3] - crop[1]];
-            let mip_size = if span[0] > 0.0 && span[1] > 0.0 { [drawn_rect[2] / span[0], drawn_rect[3] / span[1]] } else { [0.0; 2] };
-            if drawn_rect[2] > 0.0 && drawn_rect[3] > 0.0 && span[0] > 0.0 && span[1] > 0.0
-                && let Some((image, next, _held)) = self.images.place_at_filtered_held(tex.pixels(), mip_size, Some(now), image_filter)
-            {
-                if let Some(at) = next {
-                    self.wake_clock(now).arm_image_wake(&mut self.paint, &mut self.motion, at);
-                }
-                let [ax, ay, aw, ah] = image.rect.map(|v| v as f32);
-                let ox = (crop[0] * aw).round().clamp(0.0, (aw - 1.0).max(0.0));
-                let oy = (crop[1] * ah).round().clamp(0.0, (ah - 1.0).max(0.0));
-                let sw = (span[0] * aw).clamp(0.0, aw - ox);
-                let sh = (span[1] * ah).clamp(0.0, ah - oy);
-                let mut flags = crate::runtime::paint::helpers::placed_image_flags(&image);
-                if image_filter == crate::ImageFilter::Nearest {
-                    flags |= crate::render::shader_consts::IMAGE_FLAG_NEAREST;
-                }
-                let content_tag = self.images.placed_version(tex.pixels(), &image);
-                out[slot_idx] = crate::render::ElementShaderTexture {
-                    page: Some(image.page as u32),
-                    atlas_uv: [ax + ox, ay + oy, sw, sh],
-                    place_rect: [drawn_rect[0] - el_rect[0], drawn_rect[1] - el_rect[1], drawn_rect[2], drawn_rect[3]],
-                    size: [src_size.0 as f32, src_size.1 as f32],
-                    flags,
-                    content_tag,
-                };
-            }
-        }
-        out
-    }
 }
 
 #[cfg(test)]

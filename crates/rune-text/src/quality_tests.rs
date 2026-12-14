@@ -180,52 +180,66 @@ fn a_view_shown_again_after_a_while_does_not_reshape() {
     assert_eq!(text.shaped, shaped);
 }
 
+fn stale_budget_entry_count(style: TextStyle, pad: &str) -> usize {
+    let mut probe = TextSystem::default();
+    probe.layout_rich(&format!("label 0000 {pad}"), &[], style, 2.0, None);
+    let entry_bytes = probe.layouts.heap_bytes().max(1);
+    (STALE_BYTES / entry_bytes + 64).max(600)
+}
+
 #[test]
 fn stale_layouts_stay_within_their_budget_newest_kept() {
+    let _lang = ThreadLanguageGuard::new();
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
     let pad = "x".repeat(440);
-    // Each 451-byte entry costs 451 * 40 + 1280 = 19,320 B; 600 entries = ~11.05 MiB > 1 MiB.
-    let labels: Vec<String> = (0..600).map(|i| format!("label {i:04} {pad}")).collect();
+    let count = stale_budget_entry_count(style, &pad);
+    let labels: Vec<String> = (0..count).map(|i| format!("label {i:04} {pad}")).collect();
     for label in &labels {
         text.layout_rich(label, &[], style, 2.0, None);
         text.end_commit();
+        // Second commit hit promotes the entry into the protected SLRU working set.
+        text.layout_rich(label, &[], style, 2.0, None);
+        text.end_commit();
     }
-    // Two more, so even the last label is stale.
-    for _ in 0..2 { text.end_commit(); }
-    let cost: usize = text.layouts.values().map(|e| e.cost as usize).sum();
-    assert!(cost <= STALE_BYTES, "{cost}");
-    assert!(cost > STALE_BYTES * 9 / 10, "{cost}");
+    // One more commit so even the last label is stale (age >= 1).
+    text.end_commit();
+    let heap = text.layouts.heap_bytes();
+    assert!(heap <= STALE_BYTES, "{heap}");
+    assert!(heap > STALE_BYTES * 9 / 10, "{heap}");
     let key = |label: &str| text_hash(label, &[], style, 2.0, None);
-    assert!(text.layouts.contains_key(&key(&labels[599])));
+    assert!(text.layouts.contains_key(&key(&labels[count - 1])));
     assert!(!text.layouts.contains_key(&key(&labels[0])));
 }
 
 /// A view's labels all share the commit it was last shown in.
 #[test]
 fn a_view_over_the_budget_keeps_a_budget_of_its_layouts() {
+    let _lang = ThreadLanguageGuard::new();
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
     let pad = "x".repeat(440);
-    let labels: Vec<String> = (0..600).map(|i| format!("label {i:04} {pad}")).collect();
+    let count = stale_budget_entry_count(style, &pad);
+    let labels: Vec<String> = (0..count).map(|i| format!("label {i:04} {pad}")).collect();
     let show = |text: &mut TextSystem| for label in &labels { text.layout_rich(label, &[], style, 2.0, None); };
     show(&mut text);
-    for _ in 0..2 {
-        text.end_commit();
-        assert_eq!(text.layouts.len(), 600, "the current and previous commits are never evicted");
-    }
     text.end_commit();
-    let cost: usize = text.layouts.values().map(|e| e.cost as usize).sum();
-    assert!(cost <= STALE_BYTES, "{cost}");
-    assert!(cost > STALE_BYTES * 9 / 10, "{cost}");
+    assert_eq!(text.layouts.len(), count, "the current commit is never evicted");
+    // Second commit hit promotes the viewed working set into the protected SLRU segment.
+    show(&mut text);
+    text.end_commit();
+    assert_eq!(text.layouts.len(), count, "the current commit is never evicted");
+    // On the next commit (age == 1), the outgoing view enters the STALE_BYTES SLRU immediately.
+    text.end_commit();
+    let heap = text.layouts.heap_bytes();
+    assert!(heap <= STALE_BYTES, "{heap}");
+    assert!(heap > STALE_BYTES * 9 / 10, "{heap}");
     let kept = text.layouts.len();
     let shaped = text.shaped;
     show(&mut text);
-    assert_eq!((text.shaped - shaped) as usize, 600 - kept, "shown again, only what was dropped reshapes");
-    for _ in 0..2 {
-        text.end_commit();
-        assert_eq!(text.layouts.len(), 600, "the current and previous commits are never evicted");
-    }
+    assert_eq!((text.shaped - shaped) as usize, count - kept, "shown again, only what was dropped reshapes");
+    text.end_commit();
+    assert_eq!(text.layouts.len(), count, "the current commit is never evicted");
 }
 
 #[test]

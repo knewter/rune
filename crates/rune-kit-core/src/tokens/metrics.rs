@@ -56,6 +56,12 @@ pub struct ButtonMetrics {
     /// Padding left and right of the label.
     pub padding_x: f32,
     pub radius: f32,
+    /// Square icon view-box size, in points.
+    ///
+    /// Built-in kit icons include ~2–4 units of optical padding on their 16-unit grid, so their
+    /// visible strokes sit well inside the view box. Themes using custom edge-to-edge icon sets
+    /// should override `icon` to smaller values (~60% of button size, e.g. `10 / 12 / 14 / 16 / 20`
+    /// across `Mini`–`ExtraLarge`).
     pub icon: f32,
 }
 
@@ -95,7 +101,12 @@ pub struct IconButtonMetrics {
     /// Width and height of the square button, in points.
     pub size: f32,
     pub radius: f32,
-    /// Glyph size, in points.
+    /// Square icon view-box size, in points.
+    ///
+    /// Built-in kit icons include ~2–4 units of optical padding on their 16-unit grid, so the
+    /// default `12 / 16 / 16 / 16 / 18` pt view boxes leave visual margin around the drawn
+    /// strokes. Themes using custom edge-to-edge icon sets should override `icon` to smaller
+    /// values (~60% of button `size`, e.g. `10 / 12 / 14 / 16 / 20` across `Mini`–`ExtraLarge`).
     pub icon: f32,
 }
 
@@ -242,28 +253,56 @@ pub struct Metrics {
     /// Active 12/24-hour preference stored by [`Kit::with_hour_cycle`] or propagated from
     /// [`KitEnv::hour_cycle`](crate::KitEnv::hour_cycle); `None` means [`HourCycle::H24`](crate::HourCycle::H24).
     pub(crate) hour_cycle: Option<crate::HourCycle>,
+    /// Whether the 280 pt-default form controls ([`TextInput`](crate::TextInput),
+    /// [`TextArea`](crate::TextArea), [`Select`](crate::Select) with
+    /// [`SelectAppearance::Field`](crate::SelectAppearance::Field), and
+    /// [`Combobox`](crate::Combobox)) fill their parent container width when no explicit width is
+    /// set. Set by [`Kit::with_fill_fields`]; `false` by default.
+    pub(crate) fill_fields: bool,
 }
 
 impl Kit {
     pub(crate) fn button_metrics(&self, size: ControlSize) -> ButtonMetrics {
-        self.metrics.button.unwrap_or_else(|| ButtonMetrics::kit(self)).get(size)
+        let m = self.metrics.button.unwrap_or_else(|| ButtonMetrics::kit(self)).get(size);
+        ButtonMetrics {
+            height: non_neg(m.height),
+            padding_x: non_neg(m.padding_x),
+            radius: non_neg(m.radius),
+            icon: non_neg(m.icon),
+        }
     }
     pub(crate) fn icon_button_metrics(&self, size: ControlSize) -> IconButtonMetrics {
         let m = self.metrics.icon_button.unwrap_or_else(|| IconButtonMetrics::kit(self)).get(size);
         IconButtonMetrics { size: non_neg(m.size), radius: non_neg(m.radius), icon: non_neg(m.icon) }
     }
     pub(crate) fn switch_metrics(&self, size: ControlSize) -> SwitchMetrics {
-        self.metrics.switch.unwrap_or(SwitchMetrics::NS_SWITCH).get(size)
+        let m = self.metrics.switch.unwrap_or(SwitchMetrics::NS_SWITCH).get(size);
+        SwitchMetrics {
+            track_width: non_neg(m.track_width),
+            track_height: non_neg(m.track_height),
+            knob_width: non_neg(m.knob_width),
+            knob_height: non_neg(m.knob_height),
+            inset: non_neg(m.inset),
+        }
     }
     pub(crate) fn switch_look(&self) -> SwitchLook {
         let look = self.metrics.switch_look.unwrap_or_else(|| SwitchLook::kit(self));
         SwitchLook { track_border: non_neg(look.track_border), ..look }
     }
     pub(crate) fn field_metrics(&self) -> FieldMetrics {
-        self.metrics.field.unwrap_or_else(|| FieldMetrics::kit(self))
+        let m = self.metrics.field.unwrap_or_else(|| FieldMetrics::kit(self));
+        FieldMetrics {
+            height: non_neg(m.height),
+            large_height: non_neg(m.large_height),
+            padding_x: non_neg(m.padding_x),
+            radius: non_neg(m.radius),
+            focus_width: non_neg(m.focus_width),
+            focus_offset: if m.focus_offset.is_finite() { m.focus_offset } else { 0.0 },
+        }
     }
     pub(crate) fn text_area_metrics(&self) -> TextAreaMetrics {
-        self.metrics.text_area.unwrap_or_else(|| TextAreaMetrics::kit(self))
+        let m = self.metrics.text_area.unwrap_or_else(|| TextAreaMetrics::kit(self));
+        TextAreaMetrics { padding: non_neg(m.padding), ..m }
     }
     pub(crate) fn checkbox_colors(&self) -> CheckboxColors {
         let m = self.metrics.checkbox.unwrap_or_else(|| CheckboxColors::kit(self));

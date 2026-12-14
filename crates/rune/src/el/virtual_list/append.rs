@@ -140,9 +140,9 @@ impl VirtualList {
         for key in new {
             let index = self.keys.len();
             self.places.insert(&self.keys, &key, index);
-            self.keys.push(key);
+            self.keys.push_back(key);
             if track_no_anchor { self.row_no_anchor.push(false); }
-            self.born.push(commit);
+            self.born.push_back(commit);
         }
         if partial_grid_row {
             let last_row = prev_rows - 1;
@@ -199,33 +199,40 @@ impl VirtualList {
     }
 
     /// The list's own scroll offset, and whether its window is pinned to its end, for its
-    /// viewport scrolled to `scroll` (`pinned`: the viewport holds its end). A nested list
+    /// viewport scrolled to `scroll` (`pinned`: the viewport holds its end). A nested list, or a
+    /// shared-viewport list with trailing content below it (`!sole_scroll_child && tail > 0.0`),
     /// is never pinned itself: it stands where the viewport's end leaves it.
     pub fn at(&self, scroll: f64, pinned: bool) -> (f64, bool) {
-        let top = f64::from(self.top);
-        if !self.nested {
+        let top = self.top;
+        if !self.nested && (self.sole_scroll_child || self.tail <= 0.0) {
             return ((scroll - top).max(0.0), pinned);
         }
         let offset = if pinned {
-            self.extent() + f64::from(self.tail) - f64::from(self.viewport)
+            self.extent() + self.tail - f64::from(self.viewport)
         } else {
             scroll - top
         };
         (offset.max(0.0), false)
     }
 
-    /// [`VirtualList::at`], noting whether a nested list lies wholly above the viewport's top
-    /// and so anchors nothing (`select`, `hold` and the commits that anchor the reader).
+    /// [`VirtualList::at`], noting whether a nested or shared-viewport list lies wholly above the
+    /// viewport's top and so anchors nothing (`select`, `hold` and the commits that anchor the
+    /// reader).
     pub fn locate(&mut self, scroll: f64, pinned: bool) -> (f64, bool) {
         let at = self.at(scroll, pinned);
-        self.passed = self.nested && at.0 >= self.extent();
+        self.passed = !at.1 && (self.nested || !self.sole_scroll_child) && at.0 >= self.extent();
         at
     }
 
-    /// Whether the list is nested and wholly above the viewport's top, so it anchors nothing
-    /// ([`VirtualList::locate`]).
+    /// Whether the list is nested or shares its viewport and lies wholly above the viewport's top,
+    /// so it anchors nothing and unmounts once scrolled past overscan ([`VirtualList::locate`]).
     pub fn passed(&self) -> bool {
         self.passed
+    }
+
+    #[inline]
+    pub(crate) fn set_passed(&mut self, passed: bool) {
+        self.passed = passed;
     }
 
     /// Row `row`'s `(start, end)` bounds (including `pad_start`, excluding trailing gap) relative

@@ -13,14 +13,19 @@
 //! rejected submissions, detached renderers, device loss, rebinds, `give_back`, and spare/tile
 //! recycling all fail closed and upload unconditionally.
 
+mod registry;
 mod slot;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::super::{Instance, LayerSpec, LayerTransform, Renderer};
 use super::{CompositeGlobalsState, Layers, Target};
 
+pub(crate) use registry::{
+    TrackedDescriptorRegistry, confirm_tracked_encoder, drop_tracked_encoder,
+    register_tracked_encoder,
+};
 pub use slot::{DescriptorSlot, SlotMeta, SlotSync};
 
 pub const PROJECTION_BYTES: usize = 16;
@@ -127,22 +132,58 @@ impl Drop for PendingBatch {
     }
 }
 
+static NEXT_RENDERER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) type TrackedDescriptorTable =
+    Arc<Mutex<TrackedDescriptorRegistry<super::encode::EncoderKey>>>;
+
 /// Per-renderer batch tracker for staged layer descriptor writes.
 ///
 /// Pending entries stay intact across trims and invalidations while `Staging` still retains their
 /// copies, and drain only when flushed onto a `CommandEncoder` (via [`Self::attach_to_encoder`])
 /// or when the owning `Renderer` drops.
-#[derive(Default)]
 pub struct DescriptorCommit {
+    renderer_id: u64,
     has_pending: AtomicBool,
     pending: Mutex<PendingBatch>,
+    tracked: std::sync::OnceLock<TrackedDescriptorTable>,
     #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
     pub writes: u64,
     #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
     pub skips: u64,
 }
 
+impl Default for DescriptorCommit {
+    fn default() -> Self {
+        Self {
+            renderer_id: NEXT_RENDERER_ID.fetch_add(1, Ordering::Relaxed),
+            has_pending: AtomicBool::new(false),
+            pending: Mutex::new(PendingBatch::default()),
+            tracked: std::sync::OnceLock::new(),
+            #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+            writes: 0,
+            #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+            skips: 0,
+        }
+    }
+}
+
 impl DescriptorCommit {
+    /// Process-unique monotonic identity of the `Renderer` owning this descriptor commit tracker.
+    #[inline]
+    pub(crate) fn renderer_id(&self) -> u64 {
+        self.renderer_id
+    }
+
+    /// Returns this renderer's isolated tracked-encoder descriptor table, creating it lazily on
+    /// first use so independent `wgpu::Instance`s / renderers can never collide on `EncoderKey`.
+    #[inline]
+    pub(crate) fn tracked_table(&self) -> TrackedDescriptorTable {
+        Arc::clone(
+            self.tracked
+                .get_or_init(|| Arc::new(Mutex::new(TrackedDescriptorRegistry::default()))),
+        )
+    }
     /// Records one staged slot write into the current unflushed batch without locking (`&mut self`).
     #[inline]
     pub fn record_write(&mut self, sync: &Arc<SlotSync>, epoch: u32) {
@@ -185,14 +226,88 @@ impl DescriptorCommit {
         wrote
     }
 
+    /// Synchronously drains and confirms any staged descriptor batch without attaching an
+    /// `encoder.on_submitted_work_done` callback.
+    ///
+    /// Sound on `wasm32` (where `Staging::write_buffer` dispatches straight to
+    /// `GPUQueue.writeBuffer` in submission order ahead of `submit_tracked`) and whenever
+    /// synchronous queue submission order already guarantees write visibility.
+    #[inline]
+    pub fn confirm_pending(&self) -> bool {
+        if let Some(mut guard) = self.take_pending() {
+            guard.complete();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Drains any staged descriptor batch, stamps monotonic `submit_seq` + `last_submitted_epoch`
-    /// synchronously, and attaches a [`BatchGuard`] to `encoder.on_submitted_work_done`.
+    /// synchronously, and settles it without redundant completion callbacks:
+    /// - On `wasm32`, confirms synchronously (writes already landed in queue order via
+    ///   `GPUQueue.writeBuffer`), emitting zero `GPUQueue.onSubmittedWorkDone` JS Promises.
+    /// - On native, parks the [`BatchGuard`] on the active `TrackedEncoder` so
+    ///   `Renderer::submit_tracked` confirms it synchronously after `Queue::submit` (and
+    ///   `TrackedEncoder::drop` aborts it if dropped unsubmitted), avoiding per-frame
+    ///   `on_submitted_work_done` callbacks for `clear_quad` and layer slab writes. Unregistered
+    ///   raw `wgpu::CommandEncoder`s record a `Weak` handle alongside their
+    ///   `encoder.on_submitted_work_done` callback so `Renderer::submit` still confirms them
+    ///   synchronously after `Queue::submit`, while dropping the encoder unsubmitted runs
+    ///   `BatchGuard::drop` immediately.
+    ///
     /// Steady frames with zero staged descriptor writes return after one atomic load.
     #[inline]
     pub fn attach_to_encoder(&self, encoder: &mut wgpu::CommandEncoder) {
-        if let Some(mut guard) = self.take_pending() {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = encoder;
+            self.confirm_pending();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(guard) = self.take_pending() {
+            let key = super::encode::EncoderKey::from_encoder(encoder);
+            let table = self
+                .tracked
+                .get_or_init(|| Arc::new(Mutex::new(TrackedDescriptorRegistry::default())));
+            let shared = {
+                let mut reg = table.lock().unwrap_or_else(|e| e.into_inner());
+                match reg.try_park(&key, guard) {
+                    Ok(()) => None,
+                    Err(guard) => Some(reg.park_raw(key, guard)),
+                }
+            };
+            if let Some(arc) = shared {
+                encoder.on_submitted_work_done(move || {
+                    arc.lock().unwrap_or_else(|e| e.into_inner()).complete();
+                });
+            }
+        }
+    }
+
+    /// Tracks `encoder` in `counter` until submitted (`Renderer::submit*` /
+    /// `on_submitted_work_done`) or dropped unsubmitted so `Renderer::prepare` rotates GPU vertex
+    /// and style buffers whenever any drawn encoder is still held unsubmitted.
+    #[inline]
+    pub fn track_outstanding_encoder(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        counter: &Arc<AtomicUsize>,
+    ) {
+        let key = super::encode::EncoderKey::from_encoder(encoder);
+        let table = self
+            .tracked
+            .get_or_init(|| Arc::new(Mutex::new(TrackedDescriptorRegistry::default())));
+        let shared = {
+            let mut reg = table.lock().unwrap_or_else(|e| e.into_inner());
+            if reg.try_park_outstanding(&key, counter) {
+                None
+            } else {
+                reg.park_raw_outstanding(key, counter)
+            }
+        };
+        if let Some(arc) = shared {
             encoder.on_submitted_work_done(move || {
-                guard.complete();
+                arc.lock().unwrap_or_else(|e| e.into_inner()).release();
             });
         }
     }
@@ -261,7 +376,7 @@ impl Layers {
     /// Resets all layer content, reuse, blur-uniform, and descriptor caches after `Staging::lost()` grows.
     pub fn on_upload_loss(&mut self) {
         self.bump_atlas_structural_gen();
-        self.bump_image_content_gen();
+        self.bump_image_structural_gen();
         self.invalidate_all_render_reuse();
         self.forget_blur_uniforms();
         self.forget_descriptors();
@@ -290,6 +405,34 @@ impl Renderer {
     #[inline]
     pub fn descriptor_ctx(&self, staging: &rune_staging::Staging) -> DescriptorCtx {
         DescriptorCtx::from_renderer(self, staging)
+    }
+
+    /// Lock-free descriptor validity context sampled from `&self` during draw/encode.
+    #[inline]
+    pub(crate) fn live_descriptor_ctx(&self) -> DescriptorCtx {
+        let lost_gen = self.uploads.staging.as_ref().map_or(0, rune_staging::Staging::lost);
+        match &self.host_hooks {
+            Some(hooks) => DescriptorCtx {
+                lost_gen,
+                error_gen: hooks.error_gen(),
+                device_lost: hooks.is_lost(),
+            },
+            None => DescriptorCtx {
+                lost_gen,
+                error_gen: 0,
+                device_lost: true,
+            },
+        }
+    }
+
+    /// Residency check tuple `(lost_gen, error_gen, device_lost)` for partial-damage blur reuse.
+    #[inline]
+    pub(crate) fn partial_blur_residency_ctx(&self) -> (u64, u64, bool) {
+        let lost_gen = self.uploads.staging.as_ref().map_or(0, rune_staging::Staging::lost);
+        match &self.host_hooks {
+            Some(hooks) => (lost_gen, hooks.error_gen(), hooks.is_lost()),
+            None => (lost_gen, 0, false),
+        }
     }
 
     /// Builds and stages the composite quad descriptor for layer `index` (`Cached` or `Render`).
@@ -339,3 +482,8 @@ impl Renderer {
         );
     }
 }
+
+
+#[cfg(test)]
+#[path = "descriptor_tests.rs"]
+mod descriptor_tests;

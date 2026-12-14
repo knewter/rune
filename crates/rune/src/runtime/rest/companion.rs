@@ -78,6 +78,7 @@ pub(in crate::runtime) struct CompanionStore {
     commits_at_last_trim: std::cell::Cell<u64>,
     gpu_resource_reads: RefCell<Vec<crate::el::GpuResourcesRead>>,
     prewarm_shaders: RefCell<Vec<crate::ShaderSpec>>,
+    callback_scratch: RefCell<Vec<(std::rc::Rc<dyn std::any::Any>, SlotCallback)>>,
 }
 
 impl CompanionStore {
@@ -93,6 +94,7 @@ impl CompanionStore {
             commits_at_last_trim: std::cell::Cell::new(0),
             gpu_resource_reads: RefCell::new(Vec::new()),
             prewarm_shaders: RefCell::new(Vec::new()),
+            callback_scratch: RefCell::new(Vec::new()),
         }
     }
 
@@ -106,7 +108,6 @@ impl CompanionStore {
         self.gpu_residency.get()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(in crate::runtime) fn set_gpu_residency(&self, snapshot: Option<crate::render::WindowResidency>) {
         self.gpu_residency.set(snapshot);
@@ -117,7 +118,6 @@ impl CompanionStore {
         self.gpu_resources.get()
     }
 
-    #[cfg(any(test, not(target_arch = "wasm32")))]
     #[inline]
     pub(in crate::runtime) fn set_gpu_resources(&self, usage: Option<crate::render::GpuResourceUsage>) {
         self.gpu_resources.set(usage);
@@ -128,7 +128,6 @@ impl CompanionStore {
         self.gpu_resources_hosted.get()
     }
 
-    #[cfg(any(test, not(target_arch = "wasm32")))]
     #[inline]
     pub(in crate::runtime) fn set_gpu_resources_hosted(&self, hosted: bool) {
         self.gpu_resources_hosted.set(hosted);
@@ -139,7 +138,6 @@ impl CompanionStore {
         self.release_damage_copy.set(true);
     }
 
-    #[cfg(any(test, not(target_arch = "wasm32")))]
     #[inline]
     pub(in crate::runtime) fn take_release_damage_copy(&self) -> bool {
         self.release_damage_copy.replace(false)
@@ -160,13 +158,11 @@ impl CompanionStore {
         self.gpu_resource_reads.borrow_mut().extend(reads);
     }
 
-    #[cfg(any(test, not(target_arch = "wasm32")))]
     #[inline]
     pub(in crate::runtime) fn has_pending_gpu_resource_reads(&self) -> bool {
         !self.gpu_resource_reads.borrow().is_empty()
     }
 
-    #[cfg(any(test, not(target_arch = "wasm32")))]
     #[inline]
     pub(in crate::runtime) fn take_gpu_resource_reads(&self) -> Vec<crate::el::GpuResourcesRead> {
         std::mem::take(&mut *self.gpu_resource_reads.borrow_mut())
@@ -207,19 +203,23 @@ impl CompanionStore {
         runtime_commit_gen: u64,
         pick: fn(&CompanionSlot) -> Option<&SlotCallback>,
     ) {
-        let callbacks: Vec<(std::rc::Rc<dyn std::any::Any>, SlotCallback)> = {
+        let mut callbacks = std::mem::take(&mut *self.callback_scratch.borrow_mut());
+        callbacks.clear();
+        {
             let inner = self.inner.borrow();
             inner.commit_gen.set(runtime_commit_gen);
-            inner
-                .slots
-                .values()
-                .filter_map(|s| {
-                    pick(s).map(|cb| (std::rc::Rc::clone(&s.value), std::rc::Rc::clone(cb)))
-                })
-                .collect()
-        };
-        for (value, cb) in callbacks {
+            for s in inner.slots.values() {
+                if let Some(cb) = pick(s) {
+                    callbacks.push((std::rc::Rc::clone(&s.value), std::rc::Rc::clone(cb)));
+                }
+            }
+        }
+        for (value, cb) in callbacks.drain(..) {
             cb(value.as_ref(), runtime_commit_gen);
+        }
+        let mut scratch = self.callback_scratch.borrow_mut();
+        if callbacks.capacity() > scratch.capacity() {
+            *scratch = callbacks;
         }
     }
 

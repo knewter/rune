@@ -6,11 +6,18 @@ use super::{Blend, Disposition, Instance, Kind, LayerRenderSig, Layers, Renderer
 use crate::damaged;
 
 impl Target {
+    /// Clears uncached `Disposition::Render` skip-render metadata while preserving
+    /// `encode_sync` residency confirmation for already-baked `Disposition::Cached` targets.
     #[inline]
-    pub fn invalidate_render_reuse(&mut self) {
+    pub fn clear_uncached_render_reuse(&mut self) {
         self.rendered_sig = None;
         self.rendered_image_mask = 0;
         self.skip_render = false;
+    }
+
+    #[inline]
+    pub fn invalidate_render_reuse(&mut self) {
+        self.clear_uncached_render_reuse();
         self.encode_sync.invalidate();
     }
 }
@@ -55,6 +62,26 @@ impl Layers {
             }
         }
         self.scroll_fade_blur.invalidate_image_reuse();
+    }
+
+    /// Advances only `image_structural_gen` when a structural image-atlas page mutation
+    /// (drop, unbind, resize/recreate, compaction, relocation, or ring rotation) already updates
+    /// per-page `image_content_gen` separately.
+    #[inline]
+    pub fn bump_image_structural_gen_only(&mut self) {
+        self.image_structural_gen = self.image_structural_gen.wrapping_add(1);
+        if self.image_structural_gen == 0 {
+            self.image_structural_gen = 1;
+        }
+    }
+
+    /// Bumps both `image_structural_gen` and `image_content_gen` when the image atlas undergoes a
+    /// structural mutation (page drop, unbind, resize/recreate, compaction, relocation, clear, or
+    /// prune) that invalidates existing UVs or bind groups.
+    #[inline]
+    pub fn bump_image_structural_gen(&mut self) {
+        self.bump_image_structural_gen_only();
+        self.bump_image_content_gen();
     }
 
     #[inline]
@@ -157,9 +184,16 @@ impl Renderer {
         }
         let slice = &instances[start..end];
         let mut image_mask = 0u64;
+        let mut has_glyph = false;
         for inst in slice {
-            if inst.kind() == Some(Kind::Image) {
-                image_mask |= 1u64 << (inst.params[0] as usize).min(63);
+            match inst.kind() {
+                Some(Kind::Image) => {
+                    image_mask |= 1u64 << (inst.params[0] as usize).min(63);
+                }
+                Some(Kind::Glyph) | None => {
+                    has_glyph = true;
+                }
+                _ => {}
             }
         }
         let (mut h1, mut h2) = damaged::hash_instances(slice);
@@ -188,7 +222,7 @@ impl Renderer {
                     damaged::f32_bits(self.fade_stops[1]),
                 ],
                 bindings: self.layers.bindings,
-                atlas_gen: self.layers.atlas_content_gen,
+                atlas_gen: if has_glyph { self.layers.atlas_content_gen } else { 0 },
                 image_gen: self
                     .layers
                     .page_bindings
@@ -245,13 +279,20 @@ impl Renderer {
         self.layers.encode_tracker.prune_finished();
         let unsubmitted_flush = self.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire);
         for index in 0..self.layers.plan.len() {
-            let Some(Disposition::Render { rect, cache: None }) =
-                self.layers.planner.dispositions.get(index).copied()
-            else {
-                if let Some(t) = self.layers.targets.get_mut(index).and_then(Option::as_mut) {
-                    t.invalidate_render_reuse();
+            let rect = match self.layers.planner.dispositions.get(index).copied() {
+                Some(Disposition::Render { rect, cache: None }) => rect,
+                Some(Disposition::Cached { .. }) => {
+                    if let Some(t) = self.layers.targets.get_mut(index).and_then(Option::as_mut) {
+                        t.clear_uncached_render_reuse();
+                    }
+                    continue;
                 }
-                continue;
+                _ => {
+                    if let Some(t) = self.layers.targets.get_mut(index).and_then(Option::as_mut) {
+                        t.invalidate_render_reuse();
+                    }
+                    continue;
+                }
             };
             if self.ancestor_skip_render(index) {
                 if let Some(t) = self.layers.targets[index].as_mut() { t.skip_render = true; }
@@ -316,7 +357,7 @@ impl Renderer {
                             sig.matches_format_and_srgb(format, srgb_blend)
                                 && sig.fade_stops == fade_stops
                                 && sig.bindings == bindings
-                                && sig.atlas_gen == atlas_gen
+                                && (sig.atlas_gen == 0 || sig.atlas_gen == atlas_gen)
                                 && sig.image_gen == expected_img
                         });
                         if valid && confirmed {
@@ -343,7 +384,7 @@ impl Renderer {
             let slot_idx = self.layers.blur_atlas.pages[page_idx].capture.slab_slot.index();
             let proj_ok = self.layers.slabs.projection_is_submitted(slot_idx, ctx);
             let page = &mut self.layers.blur_atlas.pages[page_idx];
-            let valid = page.rendered_sig.is_some()
+            let valid = page.capture_valid
                 && page.rendered_fade_stops == fade_stops
                 && page.composite_binding == bindings;
             let confirmed = valid
@@ -354,9 +395,11 @@ impl Renderer {
                 && page.encoded_lost_gen == ctx.lost_gen
                 && page.encoded_error_gen == ctx.error_gen;
             if confirmed {
-                page.skip_render = true;
+                page.capture_mode = super::blur_atlas::PageCaptureMode::Skip;
+                page.skip_blur = true;
             } else if valid {
-                page.skip_render = false;
+                page.capture_mode = super::blur_atlas::PageCaptureMode::Full;
+                page.skip_blur = false;
                 page.encoded_lost_gen = ctx.lost_gen;
                 page.encoded_error_gen = ctx.error_gen;
                 page.encode_sync.invalidate();
@@ -373,7 +416,20 @@ impl Renderer {
                     &mut self.layers.descriptor_commit,
                 );
             }
+            for ts in self.layers.blur_atlas.pages[page_idx].tile_slots.iter().flatten() {
+                if self.layers.blur_atlas.pages[page_idx].capture_mode != super::blur_atlas::PageCaptureMode::Skip {
+                    self.layers.slabs.reupload_projection_if_unconfirmed(
+                        ts.slab_slot.index(),
+                        ctx,
+                        &mut self.layers.descriptor_commit,
+                    );
+                }
+            }
         }
         self.layers.slabs.flush_cached(staging, ctx, &mut self.layers.descriptor_commit);
     }
 }
+
+#[cfg(test)]
+#[path = "reuse_tests.rs"]
+mod tests;

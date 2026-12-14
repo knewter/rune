@@ -226,6 +226,16 @@ impl OverlayCore {
             let _ = live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Configured);
             crate::platform::macos::sync_contents_scale(&live.surface, scale);
         }
+        #[cfg(target_os = "windows")]
+        {
+            let hz = live
+                .backing
+                .window()
+                .and_then(|w| w.current_monitor())
+                .and_then(|m| m.refresh_rate_millihertz())
+                .map(|mhz| mhz as f64 / 1000.0);
+            live.compositor_pace.on_surface_reconfigured(hz);
+        }
         live.reset_damage();
         if let Some(alpha) = &mut live.alpha {
             alpha.resize(&gpu.device, (live.config.width, live.config.height));
@@ -326,6 +336,7 @@ impl OverlayCore {
         self.drain_tokens_none();
         self.hide(app);
         self.discard_after_presented_on_hide(app);
+        self.fail_after_committed(app);
         self.release();
         clear_detached_render_tier(app.rt_mut());
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -344,6 +355,7 @@ impl OverlayCore {
             let Some(mut live) = self.surface.take_live() else { return };
             #[cfg(feature = "windows-system-material")]
             live.materials.teardown(live.handover.as_mut());
+            live.compositor_pace.stop();
             live.slot.reset();
             let scale = live.scale;
             // Drop every owner of the old surface before leaving this block (including `a11y` so
@@ -381,16 +393,16 @@ impl OverlayCore {
         // The surface must disappear before returning the adopted view or removing subclasses.
         // Keep winit's Window alive until after those native owners have unwound, too.
         let backing = match self.surface.release() {
-            #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+            #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(unused_mut))]
             Some(SurfaceEffect::Live(mut live)) => {
                 // The present worker joins, and the display link stops, before the surface goes.
                 #[cfg(target_os = "macos")]
                 { live.present.take(); live.pacing.take(); }
                 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
                 live.materials.teardown(live.handover.as_mut());
-                // The wait for the swap chain's room is unregistered before the surface drops.
+                // The compositor-clock subscription and swap-chain wait stop before the surface drops.
                 #[cfg(target_os = "windows")]
-                live.slot.reset();
+                { live.compositor_pace.stop(); live.slot.reset(); }
                 let Live {
                     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                     wayland_backdrop,

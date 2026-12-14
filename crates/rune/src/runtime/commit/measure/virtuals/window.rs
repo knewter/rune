@@ -16,14 +16,14 @@ impl Measurement<'_> {
     /// offset its anchor keeps and the rows it culls. Reads `el` only: the caller applies the
     /// padding, the renamed keys and the rows.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn window(&mut self, el: &El, path: &str, estimate: f32, scroll: Option<ScrollCtx<'_>>, el_bound_w: f32, tx: &Tx, force_all: bool, flow: crate::el::Flow) -> Window {
+    pub(super) fn window(&mut self, el: &El, path: &str, estimate: f32, scroll: AxisScrollCtx<'_>, el_bound_w: f32, tx: &Tx, force_all: bool, flow: crate::el::Flow) -> Window {
         let grid_spec = el.cold.virtual_grid.filter(|g| g.is_active());
-        let horizontal = crate::el::virtual_list::resolve_horizontal(el, scroll.map(|s| s.axes));
+        let horizontal = crate::el::virtual_list::resolve_horizontal(el, scroll.effective_axes());
         if !horizontal && grid_spec.is_none() {
             assert!(el.cold.growth.is_some(), "`.virtualize(..)` at {path:?} needs `.growth(GrowthSpec)` on the same element");
         }
-        let (has_scroll, scroll_ctx) = ScrollCtx::resolve_for_window(scroll, path, horizontal, self.viewport, &mut self.key_diagnostics.warnings);
-        let ScrollCtx { path: scroll_path, sticky, bound_w: scroll_bound_w, bound: scroll_bound, nested, no_anchor: scroll_no_anchor, .. } = scroll_ctx;
+        let (has_scroll, scroll_ctx) = scroll.resolve_for_window(path, horizontal, self.viewport, &mut self.key_diagnostics.warnings);
+        let ScrollCtx { path: scroll_path, sticky, bound_w: scroll_bound_w, bound: scroll_bound, nested, no_anchor: scroll_no_anchor, enclosing_growth, .. } = scroll_ctx;
         let old_scroll = self.path_ids.get(scroll_path).and_then(|id| self.scrolls.get(id));
         let kept = self.scroll_requests.keeps().any(|k| k.viewport == scroll_path);
         let pinned = if horizontal {
@@ -32,7 +32,7 @@ impl Measurement<'_> {
             sticky && (tx.commit.pins_bottom() || (!kept && old_scroll.is_none_or(|s| s.pinned())))
         };
         let has_old_scroll = old_scroll.is_some();
-        let mut offset = if horizontal {
+        let raw_scroll_offset = if horizontal {
             old_scroll.map_or(0.0, |s| s.x.offset)
         } else {
             old_scroll.map_or(0.0, |s| s.offset)
@@ -72,7 +72,27 @@ impl Measurement<'_> {
         let park_env = keeps::park_env(self);
         let restored = keeps::ensure_virtual(self, path, horizontal, park_env);
         let v = self.virtuals.get_mut(path).expect("inserted above");
-        let whole_rows = !horizontal && grid_spec.is_none() && el.style.whole_rows_column();
+        let exact_extent = if horizontal { scroll_ctx.exact_w } else { scroll_ctx.exact_h };
+        let restored_viewport = (prev_scroll.is_none()
+            && exact_extent.is_none()
+            && v.horizontal == horizontal
+            && v.last_measured_viewport.is_finite()
+            && v.last_measured_viewport > 0.0
+            && v.measured_env() == Some(park_env))
+            .then(|| {
+                let win_extent = if horizontal { self.viewport.0 } else { self.viewport.1 };
+                v.last_measured_viewport.min(first.min(win_extent))
+            });
+        let inherited_whole_rows = scroll.in_whole_rows
+            && el.cold.growth.is_some()
+            && el.cold.above.is_none()
+            && el.cold.scroll.is_none()
+            && el.style.display() == taffy::style::Display::Flex
+            && el.style.flex_direction() == taffy::style::FlexDirection::Column
+            && el.style.flex_wrap() == taffy::style::FlexWrap::NoWrap;
+        let whole_rows = !horizontal
+            && grid_spec.is_none()
+            && (el.style.whole_rows_column() || inherited_whole_rows);
         let estimate = if whole_rows { (estimate + 0.5).floor() } else { estimate };
         if v.scroll_path != scroll_path {
             v.scroll_path.clear();
@@ -80,7 +100,9 @@ impl Measurement<'_> {
         }
         // A retry keeps the viewport the last pass measured; `self.nodes` is the last commit's.
         // While hidden, preserve the last measured non-zero viewport instead of clamping to `0`.
-        if self.pass.trusts_estimates() && !(prev_scroll_hidden && v.viewport > 0.0) { v.viewport = extent; }
+        if self.pass.trusts_estimates() && !(prev_scroll_hidden && v.viewport > 0.0) {
+            v.viewport = restored_viewport.unwrap_or(extent);
+        }
         v.horizontal = horizontal;
         let el_pad = el.style.padding();
         if horizontal {
@@ -97,6 +119,11 @@ impl Measurement<'_> {
         let prev_full_row_w = v.grid_full_row_width();
         let (target_grid_cols, target_full_rows) = if let Some(gs) = grid_spec {
             let (col_gap, row_gap) = crate::el::virtual_list::grid_gaps(&el.style);
+            if let Some(undo) = self.splice_undo.as_mut()
+                && v.gap_val() != row_gap
+            {
+                undo.promote_full(path, v);
+            }
             v.set_gap(row_gap);
             v.grid_cell_w = gs.cell_w;
             v.grid_col_gap = col_gap;
@@ -121,11 +148,17 @@ impl Measurement<'_> {
             }
             (cols, full_rows)
         } else {
-            v.set_gap(if horizontal {
+            let next_gap = if horizontal {
                 crate::el::virtual_list::gap_x(&el.style)
             } else {
                 crate::el::virtual_list::gap_y(&el.style)
-            });
+            };
+            if let Some(undo) = self.splice_undo.as_mut()
+                && v.gap_val() != next_gap
+            {
+                undo.promote_full(path, v);
+            }
+            v.set_gap(next_gap);
             v.grid_cell_w = 0.0;
             v.grid_col_gap = 0.0;
             v.grid_fixed_cols = None;
@@ -145,12 +178,20 @@ impl Measurement<'_> {
         v.selection.skip_eager_selection = el.cold.virtual_selection_skip_eager;
         v.unpaced = el.cold.virtual_overscan_unpaced;
         let overscan_changed = v.set_overscan(el.cold.virtual_overscan);
+        let fill_changed = v.set_fill_mode(el.cold.virtual_fill);
         let sticky_changed = v.set_sticky_headers(el.cold.virtual_sticky_headers.clone());
         v.set_visible_inset(el.cold.virtual_visible_inset);
         // The viewport's own pin moves its offset; the list windows where that leaves it.
         let held = pinned;
-        let (list_offset, pinned) = v.locate(offset, held);
-        offset = list_offset;
+        let prior_list_extent = v.extent();
+        let (mut offset, mut pinned) = virtual_list::enclosing_growth::locate_prelayout(
+            enclosing_growth, path, list, prev_scroll, prior_list_extent, self.pass.trusts_estimates(),
+            self.nodes, self.path_ids, self.node_index, self.motion, self.virtuals, raw_scroll_offset, held,
+            tx, self.commits == 0, self.reduced_motion, self.viewport,
+        );
+        let top_known = list.is_some() || !self.pass.trusts_estimates();
+        let can_anchor = nested_anchor::list_may_own_anchor(self.virtuals, path, top_known, raw_scroll_offset);
+        let v = self.virtuals.get_mut(path).expect("inserted above");
         let source = el.cold.virtual_rows.as_ref();
         let state = self.app.states_ref();
         if source.is_some() {
@@ -165,23 +206,101 @@ impl Measurement<'_> {
         { v.append_source = el.cold.virtual_append_source; }
         let version = el.cold.virtual_rows_version.filter(|_| source.is_some());
         let prev_version = v.keys_version;
+        let prefix_version = el.cold.virtual_rows_prefix_version.filter(|_| source.is_some());
+        let prev_prefix_version = v.keys_prefix_version;
+        let mut probed_prefix: Option<usize> = None;
         let same = match source {
-            Some(rows) => rows.count == v.keys.len()
-                && ((!restored && self.state_unchanged)
+            Some(rows) => {
+                if rows.count != v.keys.len() {
+                    false
+                } else if (!restored && self.state_unchanged)
                     || (version.is_some() && version == prev_version)
-                    || rows.all_keys_match(state, &v.keys)),
+                {
+                    true
+                } else {
+                    let prefix = rows.common_prefix_len(state, &v.keys);
+                    if prefix == rows.count {
+                        true
+                    } else {
+                        probed_prefix = Some(prefix);
+                        false
+                    }
+                }
+            }
             None => v.same_keys(el.children.iter().map(|c| c.key.as_deref())),
         };
         v.keys_version = version;
+        v.keys_prefix_version = prefix_version;
         let mut renamed_children = Vec::new();
         let prev_len = v.keys.len();
+        let prefix_invariant = version == prev_version
+            || (prefix_version.is_some() && prefix_version == prev_prefix_version);
         let appended = source
-            .filter(|_| el.cold.virtual_rows_append_only && version == prev_version)
-            .and_then(|rows| v.try_append_rows(path, rows, state, self.commits, (!pinned && !v.passed()).then_some(offset)));
+            .filter(|_| el.cold.virtual_rows_append_only && prefix_invariant)
+            .and_then(|rows| {
+                if v.grid_cols > 0
+                    && let Some(undo) = self.splice_undo.as_mut()
+                {
+                    undo.promote_full(path, v);
+                }
+                v.try_append_rows(path, rows, state, self.commits, (!held && !pinned && !v.passed() && can_anchor).then_some(offset))
+            });
         let appended_from = appended.as_ref().map(|_| prev_len);
+        let anchor_offset = (!held && !pinned && !v.passed() && can_anchor).then_some(offset);
+        let spliced = if !same
+            && appended.is_none()
+            && (!el.cold.virtual_rows_append_only || prefix_invariant)
+            && v.grid_cols == 0
+            && !v.keys.is_empty()
+            && let Some(rows) = source
+        {
+            let prefix = probed_prefix.unwrap_or_else(|| rows.common_prefix_len(state, &v.keys));
+            let suffix = rows.common_suffix_len(state, &v.keys, prefix);
+            let old_hi = v.keys.len() - suffix;
+            let new_hi = rows.count - suffix;
+            let old_mid = old_hi - prefix;
+            let new_mid = new_hi - prefix;
+            let max_len = v.keys.len().max(rows.count);
+            if (prefix > 0 || suffix > 0) && old_mid.saturating_add(new_mid) <= (max_len / 4).max(64) {
+                let slides = !tx.commit.snaps() && !tx.commit.lands() && !tx.relayout && !self.reduced_motion;
+                let skip_anchor_on_reorder = anchor_offset.is_some()
+                    && rows.count == v.keys.len()
+                    && (slides || list.is_some_and(|list| self.nodes.iter().any(|n| n.vis.offset != [0.0; 2] && n.parent() == Some(list))));
+                if let Some(undo) = self.splice_undo.as_mut() {
+                    undo.promote_full(path, v);
+                }
+                let mut mid_keys = v.take_splice_mid_keys();
+                rows.collect_keys_range_into(state, prefix..new_hi, &mut mid_keys);
+                let memo = &mut *self.memo;
+                let committing = self.committing;
+                let res = v.try_splice_rekey_with_buf(
+                    prefix..old_hi,
+                    &mut mid_keys,
+                    self.commits,
+                    anchor_offset,
+                    skip_anchor_on_reorder,
+                    |dropped_key| {
+                        if committing {
+                            crate::memo::note_dropped_virtual_row_active(
+                                memo,
+                                crate::memo::virtual_row_tag(path, dropped_key),
+                            );
+                        }
+                    },
+                );
+                v.return_splice_mid_keys(mid_keys);
+                res
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let anchor = if same {
-            if pinned || v.passed() || v.no_anchor || (restored && !has_old_scroll) { None } else { v.first_visible(offset, |_| true) }
+            if held || pinned || v.passed() || v.no_anchor || !can_anchor || (restored && !has_old_scroll) { None } else { v.first_visible(offset, |_| true) }
         } else if let Some(anchor) = appended {
+            anchor
+        } else if let Some(anchor) = spliced {
             anchor
         } else {
             let mut had_unkeyed = false;
@@ -206,12 +325,29 @@ impl Measurement<'_> {
             // (`row_reorder.rs`). Anchoring to the formerly first row as it changes slots
             // would scroll the entire list a second time. Inserts/removals still preserve
             // the reader's anchor, and so does a reorder that lands at once.
-            let anchor_offset = (!pinned && !v.passed()).then_some(offset);
             let slides = !tx.commit.snaps() && !tx.commit.lands() && !tx.relayout && !self.reduced_motion;
             let skip_anchor_on_reorder = anchor_offset.is_some() && keys.len() == v.keys.len()
                 && (slides || list.is_some_and(|list| self.nodes.iter().any(|n| n.vis.offset != [0.0; 2] && n.parent() == Some(list))));
             // Deduplicate and index in one pass so unique lists pay no extra duplicate set.
-            let (anchor, renamed) = v.set_keys_deduping(keys, self.commits, anchor_offset, skip_anchor_on_reorder);
+            if let Some(undo) = self.splice_undo.as_mut() {
+                undo.promote_full(path, v);
+            }
+            let memo = &mut *self.memo;
+            let notify_dropped = self.committing && source.is_some();
+            let (anchor, renamed) = v.set_keys_deduping_notifying(
+                keys,
+                self.commits,
+                anchor_offset,
+                skip_anchor_on_reorder,
+                |dropped_key| {
+                    if notify_dropped {
+                        crate::memo::note_dropped_virtual_row_active(
+                            memo,
+                            crate::memo::virtual_row_tag(path, dropped_key),
+                        );
+                    }
+                },
+            );
             if !renamed.is_empty() {
                 let sibling_count = v.keys.len();
                 let duplicates: Vec<_> = renamed.iter().map(|(_, key)| {
@@ -238,9 +374,19 @@ impl Measurement<'_> {
         };
         // Apply the new estimate, known heights and grid column count after finding the anchor
         // against the previous layout, so `anchor_delta` compensates the scroll offset for reflow.
+        if let Some(undo) = self.splice_undo.as_mut()
+            && (v.grid_cols != target_grid_cols || v.grid_full_rows != target_full_rows)
+        {
+            undo.promote_full(path, v);
+        }
         let grid_cols_changed = v.set_grid_layout(target_grid_cols, target_full_rows)
             || crate::el::virtual_list::norm_f32_bits(v.grid_full_row_width())
                 != crate::el::virtual_list::norm_f32_bits(prev_full_row_w);
+        if let Some(undo) = self.splice_undo.as_mut()
+            && v.estimate_val() != estimate
+        {
+            undo.promote_full(path, v);
+        }
         v.set_estimate(estimate);
         let committed_cross = list.map(|li| if horizontal { self.nodes[li].local.h } else { self.nodes[li].local.w });
         let heights_key = keeps::known_heights_key(park_env, el.cold.virtual_row_heights_version, whole_rows, horizontal, el_bound_w, scroll_bound_w, scroll_bound, committed_cross);
@@ -249,11 +395,25 @@ impl Measurement<'_> {
             || scroll_ctx.rtl
             || matches!(el.style.flex_direction(), taffy::style::FlexDirection::RowReverse | taffy::style::FlexDirection::ColumnReverse);
         let exact_need = exact_need_for_virtual(v, path, scroll_path, tx, self.scroll_requests);
+        let estimates_key = crate::el::virtual_list::KnownHeightsKey { version: el.cold.virtual_row_estimates_version, ..heights_key };
+        if let Some(undo) = self.splice_undo.as_mut()
+            && v.will_sync_touch_prefix(
+                el.cold.virtual_row_heights.as_ref(),
+                heights_key,
+                el.cold.virtual_row_estimates.as_ref(),
+                estimates_key,
+                same,
+                appended_from,
+                allow_skip,
+            )
+        {
+            undo.promote_full(path, v);
+        }
         let (heights_changed, estimates_changed) = v.sync_extents_checked(
             el.cold.virtual_row_heights.as_ref(),
             heights_key,
             el.cold.virtual_row_estimates.as_ref(),
-            crate::el::virtual_list::KnownHeightsKey { version: el.cold.virtual_row_estimates_version, ..heights_key },
+            estimates_key,
             state,
             crate::el::virtual_list::SyncContext {
                 offset,
@@ -267,7 +427,20 @@ impl Measurement<'_> {
                 exact_need,
             },
         );
-        v.anchor = anchor;
+        let (post_offset, post_pinned) = virtual_list::enclosing_growth::locate_prelayout(
+            enclosing_growth, path, list, prev_scroll, prior_list_extent, self.pass.trusts_estimates(),
+            self.nodes, self.path_ids, self.node_index, self.motion, self.virtuals, raw_scroll_offset, held,
+            tx, self.commits == 0, self.reduced_motion, self.viewport,
+        );
+        let v = self.virtuals.get_mut(path).expect("inserted above");
+        offset = post_offset;
+        pinned = post_pinned;
+        if held || !can_anchor {
+            v.anchor = None;
+            v.anchor_offset = None;
+        } else {
+            v.anchor = anchor;
+        }
         let owned = self.scroll_requests.owns(scroll_path);
         let anchor_owned = self.scroll_requests.owns_anchor(scroll_path);
         let rescaled = if !self.resize_proportions.is_empty() && let Some(&scroll_id) = self.path_ids.get(scroll_path)
@@ -296,15 +469,37 @@ impl Measurement<'_> {
         let shown = std::mem::take(&mut v.shown);
         // Keep early retries on fresh windows viewport-first so viewport-height discovery or modest
         // row-height overestimates do not dump full overscan on Frame 1; later retries widen before Forced.
-        let budgets_fresh_retry = matches!(self.pass, Pass::Retry { n: ..=4 });
-        let budget = crate::el::virtual_list::SelectBudget::for_window(v.indexed, self.pass.spreads_rows(), budgets_fresh_retry, rescaled, pinned, v.no_anchor, tx.commit.lands(), self.committing, force_all, shown.is_empty() || restored || v.replaced_view(), v.has_deferred_overscan_fill(), &shown);
+        let full_virtual_window = tx.cold.as_deref().is_some_and(|c| c.full_virtual_window);
+        let eager_fill = full_virtual_window || v.fill_mode() == crate::el::VirtualFill::Eager;
+        let self_covered_retry = matches!(self.pass, Pass::Retry { .. })
+            && !v.range.is_empty()
+            && !v.viewport_uncovered(offset, pinned);
+        let spreads = (self.pass.spreads_rows() || self_covered_retry) && !eager_fill;
+        let budgets_fresh_retry = (matches!(self.pass, Pass::Retry { n: ..=4 }) || self_covered_retry) && !eager_fill;
+        let fresh_window = (shown.is_empty() || restored || v.replaced_view())
+            && (!pinned || v.fill_mode() == crate::el::VirtualFill::Lazy || tx.commit.lands() || self.commits > 0);
+        let budget = if held
+            && self.commits == 0
+            && !tx.commit.lands()
+            && !eager_fill
+            && v.fill_mode() != crate::el::VirtualFill::Lazy
+            && !v.has_deferred_overscan_fill()
+        {
+            crate::el::virtual_list::SelectBudget::None
+        } else {
+            crate::el::virtual_list::SelectBudget::for_window(v.indexed, spreads, budgets_fresh_retry, rescaled, pinned, v.no_anchor || held, tx.commit.lands(), self.committing, force_all, fresh_window, v.has_deferred_overscan_fill(), v.fill_mode(), &shown)
+        };
         // A live-only check's commit keeps the rows mounted now while they still cover the
         // viewport, as skipping the commit would: re-picking the overscan for a viewport that
         // changed since would build rows the handler had nothing to do with.
-        if self.hold_windows && !restored && same && !sole_changed && !overscan_changed && !sticky_changed && !grid_cols_changed && !heights_changed && !estimates_changed && self.pass.spreads_rows() && !force_all && !v.needs_window(offset, pinned) {
+        if self.hold_windows && !restored && same && !sole_changed && !overscan_changed && !fill_changed && !sticky_changed && !grid_cols_changed && !heights_changed && !estimates_changed && self.pass.spreads_rows() && !force_all && !v.needs_window(offset, pinned) {
             v.hold(offset, pinned);
         } else {
             v.select_with(offset, pinned, budget, self.committing);
+        }
+        if held || !can_anchor {
+            v.anchor = None;
+            v.anchor_offset = None;
         }
         if force_all { v.range = 0..v.keys.len(); v.before = 0.0; v.after = 0.0; v.before_f64 = 0.0; v.after_f64 = 0.0; v.layout_origin = 0.0; v.tail_omitted = 0.0; v.pinned_header = None; }
         // Keys are unique, so a key is mounted when its row's index is in the window or pinned header.

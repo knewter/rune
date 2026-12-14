@@ -5,9 +5,31 @@ use crate::markdown::render::chunks::{BlockCursor, note_memo_lookup};
 use crate::markdown::render::{Flow, Lead, Renderer, collapsed};
 use crate::markdown::{Block, BlockMap, MarkdownStyle, QuoteFrame, TaskState, bidi, memo, plain};
 use rune::{El, col, el, row};
+use std::borrow::Cow;
 use std::rc::Rc;
 
 type PendingItem = (usize, f32, Option<(TaskState, usize)>, bool);
+
+/// Static item keys `"i0"`..`"i63"` to avoid `format!("i{k}")` heap allocations for unmemoised
+/// list items and memo cache misses.
+const ITEM_KEYS: [&str; 64] = [
+    "i0", "i1", "i2", "i3", "i4", "i5", "i6", "i7",
+    "i8", "i9", "i10", "i11", "i12", "i13", "i14", "i15",
+    "i16", "i17", "i18", "i19", "i20", "i21", "i22", "i23",
+    "i24", "i25", "i26", "i27", "i28", "i29", "i30", "i31",
+    "i32", "i33", "i34", "i35", "i36", "i37", "i38", "i39",
+    "i40", "i41", "i42", "i43", "i44", "i45", "i46", "i47",
+    "i48", "i49", "i50", "i51", "i52", "i53", "i54", "i55",
+    "i56", "i57", "i58", "i59", "i60", "i61", "i62", "i63",
+];
+
+#[inline]
+fn item_key(k: usize) -> Cow<'static, str> {
+    match ITEM_KEYS.get(k) {
+        Some(&s) => Cow::Borrowed(s),
+        None => Cow::Owned(format!("i{k}")),
+    }
+}
 
 fn finish_block_el(
     child_el: El,
@@ -73,7 +95,7 @@ pub(super) enum RenderFrame<'a> {
 
 impl<'a> RenderFrame<'a> {
     /// A block list frame at its start, with no pending block.
-    fn blocks(
+    pub(super) fn blocks(
         blocks: &'a [Block],
         pre: Option<&'a [Rc<memo::PreBlock>]>,
         maps: &'a [BlockMap],
@@ -104,7 +126,7 @@ impl<'a> RenderFrame<'a> {
         }
     }
 
-    fn quote(
+    pub(super) fn quote(
         quote_block: &'a Block,
         quote_dir: Option<rune::Direction>,
         inner: &'a [Block],
@@ -115,7 +137,7 @@ impl<'a> RenderFrame<'a> {
         RenderFrame::Quote { quote_block, quote_dir, inner, inner_maps, saved_flow, first_task }
     }
 
-    fn list(
+    pub(super) fn list(
         s: &MarkdownStyle,
         list_dir: Option<rune::Direction>,
         start: Option<u64>,
@@ -146,7 +168,7 @@ impl<'a> RenderFrame<'a> {
 }
 
 impl Renderer<'_> {
-    fn unmemoised_block(
+    pub(super) fn unmemoised_block(
         &self,
         b: &Block,
         pb: Option<&memo::PreBlock>,
@@ -226,7 +248,7 @@ impl Renderer<'_> {
                         let b = &blocks_slice[i];
                         if self.streaming && matches!(b, Block::Code(c) if c.is_empty()) {
                             let n = self.next_source.get();
-                            if self.sources.get(n).is_some_and(|s| s.open && s.len == 0) {
+                            if self.source_at(n).is_some_and(|s| s.open && s.len == 0) {
                                 self.next_source.set(n + 1);
                                 continue;
                             }
@@ -389,7 +411,7 @@ impl Renderer<'_> {
                             .map_or_else(|| dirs.of_slice(&items[k]), |p| p.dir);
                         if is_deep_tail {
                             *list_col = std::mem::replace(list_col, el()).child(bidi::directed(
-                                row().key(format!("i{k}")).w_full().mt(gap_mt).pl(*indent).child(item_body.shrink()),
+                                row().key(item_key(k)).w_full().mt(gap_mt).pl(*indent).child(item_body.shrink()),
                                 item_dir,
                             ));
                         } else if let Some((state, marker_offset)) = task {
@@ -401,7 +423,7 @@ impl Renderer<'_> {
                             let marker = self.with_reveal(self.list_marker(*start, k, *indent, space));
                             let marker = if start.is_some() { marker.role("list-marker") } else { marker.a11y_hidden() };
                             *list_col = std::mem::replace(list_col, el()).child(bidi::directed(
-                                row().key(format!("i{k}")).role("listitem").position_in_set(k + 1, real_n).w_full().mt(gap_mt)
+                                row().key(item_key(k)).role("listitem").position_in_set(k + 1, real_n).w_full().mt(gap_mt)
                                     .child(marker)
                                     .child(item_body.shrink()),
                                 item_dir,
@@ -432,7 +454,7 @@ impl Renderer<'_> {
                             *pending_item = Some((k, gap_mt, None, true));
                             stack.push(RenderFrame::blocks(item, ipre.map(|p| &*p.inner), imap, false, true, item_open_tail, false, col().w_full()));
                         } else {
-                            let task = self.tasks.get(task_idx).copied().flatten();
+                            let task = self.task_at(task_idx).flatten();
                             let lead = match (task, st) {
                                 (Some((state, _)), _) => Lead::Task(state),
                                 (None, Some(num)) => Lead::Number(num.saturating_add(k as u64)),
@@ -444,40 +466,59 @@ impl Renderer<'_> {
                                 ind
                             };
                             self.flow.set(Flow { lists: sf.lists + 1, inset: sf.inset + item_inset, cols: sf.cols + lead.width(), lead: Some((sf.cols, lead, if k == 0 && sf.lists == 0 { 2 } else { 1 })), ..sf });
-                            if task.is_none() && am && !item_open_tail {
+                            let task_memo_ok = task.is_none() || self.on_task.is_none() || self.tasks_read_only;
+                            if task_memo_ok && am && !item_open_tail {
                                 let (src_at, src_n) = (self.next_source.get(), ipre.map_or_else(|| item.iter().map(memo::source_count).sum::<usize>(), |p| p.src_n() as usize));
                                 let (diff_at, diff_n) = (self.next_diff.get(), ipre.map_or_else(|| item.iter().map(memo::diff_count).sum::<usize>(), |p| p.diff_n() as usize));
                                 let (task_at, task_n) = (self.next_task.get(), ipre.map_or_else(|| item.iter().map(memo::task_count).sum::<usize>(), |p| p.task_n() as usize));
-                                if let Some(digest) = self.settled_item_digest(item, ipre, imap, (src_at, src_n), (task_at, task_n)) {
-                                    let body = rune::memo::cached(digest, || {
+                                if let Some(body_digest) = self.settled_item_digest(item, ipre, imap, (src_at, src_n), (task_at, task_n)) {
+                                    let item_dir = ipre.map_or_else(|| dirs.of_slice(item), |p| p.dir);
+                                    let row_digest = rune::memo::digest(&(
+                                        4u8,
+                                        body_digest,
+                                        k,
+                                        gap_mt.to_bits(),
+                                        ind.to_bits(),
+                                        item_dir,
+                                        st,
+                                        task.map(|(state, _)| state),
+                                    ));
+                                    let item_el = rune::memo::cached(row_digest, || {
                                         memo::note_block_build();
                                         self.next_source.set(src_at);
                                         self.next_diff.set(diff_at);
                                         self.next_task.set(task_at);
                                         let mut sub_qpc = plain::QuotePlainCache::default();
-                                        let b = self.run_frames(
+                                        let body = self.run_frames(
                                             vec![RenderFrame::blocks(item, ipre.map(|p| &*p.inner), imap, false, true, false, false, col().w_full())],
                                             dirs,
                                             &mut sub_qpc,
                                             None,
-                                        ).shrink();
+                                        );
                                         debug_assert_eq!(self.next_source.get(), src_at + src_n);
                                         debug_assert_eq!(self.next_diff.get(), diff_at + diff_n);
                                         debug_assert_eq!(self.next_task.get(), task_at + task_n);
-                                        b
-                                    });
+                                        if let Some((state, marker_offset)) = task {
+                                            bidi::directed(
+                                                self.task_item_body((k, 0), ind, item, body, marker_offset, state).mt(gap_mt),
+                                                item_dir,
+                                            )
+                                        } else {
+                                            let marker = self.with_reveal(self.list_marker(st, k, ind, space));
+                                            let marker = if st.is_some() { marker.role("list-marker") } else { marker.a11y_hidden() };
+                                            bidi::directed(
+                                                row().key(item_key(k)).role("listitem").w_full().mt(gap_mt)
+                                                    .child(marker)
+                                                    .child(body.shrink()),
+                                                item_dir,
+                                            )
+                                        }
+                                    })
+                                    .position_in_set(k + 1, real_n);
                                     self.next_source.set(src_at + src_n);
                                     self.next_diff.set(diff_at + diff_n);
                                     self.next_task.set(task_at + task_n);
-                                    let item_dir = ipre.map_or_else(|| dirs.of_slice(item), |p| p.dir);
-                                    let marker = self.with_reveal(self.list_marker(st, k, ind, space));
-                                    let marker = if st.is_some() { marker.role("list-marker") } else { marker.a11y_hidden() };
-                                    *list_col = std::mem::replace(list_col, el()).child(bidi::directed(
-                                        row().key(format!("i{k}")).role("listitem").position_in_set(k + 1, real_n).w_full().mt(gap_mt)
-                                            .child(marker)
-                                            .child(body),
-                                        item_dir,
-                                    ));
+                                    *list_col = std::mem::replace(list_col, el()).child(item_el);
                                     continue;
                                 }
                             }

@@ -246,16 +246,25 @@ pub(super) fn verify_shift(
 pub(super) fn visible_safe_bounds(
     sr: ShiftRec,
     pcold: &InhCold,
-    vp: [f32; 4],
+    (prev_vp, cur_vp): ([f32; 4], [f32; 4]),
     (old_outer_clip, old_outer_paint_clip): ([f32; 4], [f32; 4]),
     (pinh_clip, vis_clip): ([f32; 4], [f32; 4]),
     (old_fade_origin, old_paint_fade_origin): ([f32; 4], [f32; 4]),
-    (clip_changed, fade_origin_changed, check_axes): (bool, bool, u8),
+    (clip_changed, fade_origin_changed, check_edges): (bool, bool, u8),
     (ddx, ddy, ddx_px, ddy_px, shift_x, shift_y): (f32, f32, f32, f32, f32, f32),
 ) -> bool {
-    let mut new_safe = intersect(intersect(pinh_clip, vis_clip), vp);
+    let vp_changed = prev_vp.map(f32::to_bits) != cur_vp.map(f32::to_bits);
+    if vp_changed
+        && (!(prev_vp[2] > prev_vp[0] && prev_vp[3] > prev_vp[1])
+            || !(cur_vp[2] > cur_vp[0] && cur_vp[3] > cur_vp[1]))
+    {
+        return false;
+    }
+    let mut new_safe = intersect(intersect(pinh_clip, vis_clip), cur_vp);
     let mut old_safe = if clip_changed {
-        safe_with_old(vp, old_outer_clip, old_outer_paint_clip)
+        safe_with_old(prev_vp, old_outer_clip, old_outer_paint_clip)
+    } else if vp_changed {
+        intersect(intersect(pinh_clip, vis_clip), prev_vp)
     } else {
         new_safe
     };
@@ -272,31 +281,141 @@ pub(super) fn visible_safe_bounds(
     if let Some((mask, radii)) = pcold.rounded {
         let e = radii.map(crate::render::corner_extent);
         for safe in [&mut old_safe, &mut new_safe] {
-            if ddx != 0.0 {
+            if ddx != 0.0 || (check_edges & 0b0101) != 0 {
                 safe[0] = safe[0].max(mask[0] + e[0].max(e[3]));
                 safe[2] = safe[2].min(mask[2] - e[1].max(e[2]));
             }
-            if ddy != 0.0 {
+            if ddy != 0.0 || (check_edges & 0b1010) != 0 {
                 safe[1] = safe[1].max(mask[1] + e[0].max(e[1]));
                 safe[3] = safe[3].min(mask[3] - e[2].max(e[3]));
             }
         }
     }
     let pad = 3.0;
-    for (axis, moved, dpx, sh) in [
-        (1usize, ddy != 0.0 || (check_axes & 2) != 0, ddy_px, shift_y),
-        (0, ddx != 0.0 || (check_axes & 1) != 0, ddx_px, shift_x),
+    for (axis, axis_moved, dpx, sh) in [
+        (1usize, ddy != 0.0, ddy_px, shift_y),
+        (0, ddx != 0.0, ddx_px, shift_x),
     ] {
-        if moved {
-            let (old_lo, old_hi) = (old_safe[axis] + pad, old_safe[axis + 2] - pad);
-            let (new_lo, new_hi) = (new_safe[axis] + pad, new_safe[axis + 2] - pad);
-            if sr.bounds[axis] < old_lo
-                || sr.bounds[axis + 2] > old_hi
-                || sr.bounds[axis] + dpx.min(sh) < new_lo
-                || sr.bounds[axis + 2] + dpx.max(sh) > new_hi
-            {
-                return false;
-            }
+        let lo_moved = axis_moved || (check_edges & (1 << axis)) != 0;
+        let hi_moved = axis_moved || (check_edges & (1 << (axis + 2))) != 0;
+        if lo_moved
+            && (sr.bounds[axis] < old_safe[axis] + pad
+                || sr.bounds[axis] + dpx.min(sh) < new_safe[axis] + pad)
+        {
+            return false;
+        }
+        if hi_moved
+            && (sr.bounds[axis + 2] > old_safe[axis + 2] - pad
+                || sr.bounds[axis + 2] + dpx.max(sh) > new_safe[axis + 2] - pad)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Allows flat, non-layered, non-rounded, non-faded, non-hit, non-text subtrees without inner
+/// clips to scroll-shift while straddling a rectangular outer clip edge, provided every node in
+/// the subtree was visible on the previous frame and remains strictly visible (with a `3.0 px`
+/// safety margin inside both `snaps` and `visible` cull bounds) on both the old and new frames.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn edge_clip_flat_rect_ok(
+    rt: &RuntimeCore,
+    i: usize,
+    o: usize,
+    sr: ShiftRec,
+    pcold: &InhCold,
+    (prev_vp, cur_vp): ([f32; 4], [f32; 4]),
+    (old_outer_clip, old_outer_paint_clip): ([f32; 4], [f32; 4]),
+    (pinh_clip, vis_clip): ([f32; 4], [f32; 4]),
+    (clip_changed, fade_origin_changed): (bool, bool),
+    (ddx_px, ddy_px, shift_x, shift_y): (f32, f32, f32, f32),
+) -> bool {
+    const DISALLOWED_FLAGS: u16 = super::HAS_LAYER
+        | super::INNER_ROUND
+        | super::INNER_CLIP
+        | super::HAS_TEXT_FADE
+        | super::HAS_HIT
+        | super::HAS_ATLAS_GLYPH
+        | super::HAS_OUTLINE_GLYPH;
+    if (sr.flags & DISALLOWED_FLAGS) != 0
+        || sr.contain != 0
+        || pcold.snap_layer != 0
+        || pcold.rounded.is_some()
+        || pcold.fade != [0.0; 4]
+        || pcold.paint_fade != [0.0; 4]
+        || fade_origin_changed
+    {
+        return false;
+    }
+    if clip_changed
+        && (old_outer_clip.map(f32::to_bits) != old_outer_paint_clip.map(f32::to_bits)
+            || pinh_clip.map(f32::to_bits) != vis_clip.map(f32::to_bits))
+    {
+        return false;
+    }
+    let old_clip = if clip_changed {
+        old_outer_paint_clip
+    } else {
+        vis_clip
+    };
+    if !(old_clip[2] > old_clip[0] && old_clip[3] > old_clip[1])
+        || !(vis_clip[2] > vis_clip[0] && vis_clip[3] > vis_clip[1])
+    {
+        return false;
+    }
+    let old_vis = intersect(old_clip, prev_vp);
+    let new_vis = intersect(vis_clip, cur_vp);
+    if !(old_vis[2] > old_vis[0] && old_vis[3] > old_vis[1])
+        || !(new_vis[2] > new_vis[0] && new_vis[3] > new_vis[1])
+    {
+        return false;
+    }
+    let k = &rt.paint.keep;
+    let len = (k.end[i] as usize).saturating_sub(i);
+    if len == 0 || o + len > k.drawn.len() || o + len > k.seen.len() {
+        return false;
+    }
+    let s = rt.env.scale;
+    let pad = 3.0;
+    let dx_lo = ddx_px.min(shift_x);
+    let dx_hi = ddx_px.max(shift_x);
+    let dy_lo = ddy_px.min(shift_y);
+    let dy_hi = ddy_px.max(shift_y);
+    for d in 0..len {
+        let idx = i + d;
+        let old_idx = o + d;
+        if !k.seen.get(old_idx).copied().unwrap_or(false) {
+            return false;
+        }
+        let n = &rt.tree.nodes[idx];
+        // Outer shadow bands (`bands::push_shadow_rel`) clamp their skipped hole against
+        // `inst.clip`, so shadow-bearing subtrees must repaint when straddling a clip edge.
+        if n.text().is_some()
+            || !n.vis.shadows.is_empty()
+            || rt.motion.has_retreating_shadows(n.id)
+            || n.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some())
+        {
+            return false;
+        }
+        let dr = k.drawn[old_idx];
+        let rx0 = dr[0] * s;
+        let ry0 = dr[1] * s;
+        let rx1 = (dr[0] + dr[2]) * s;
+        let ry1 = (dr[1] + dr[3]) * s;
+        if !rx0.is_finite() || !ry0.is_finite() || !rx1.is_finite() || !ry1.is_finite() {
+            return false;
+        }
+        if rx1 <= old_vis[0] + pad
+            || rx0 >= old_vis[2] - pad
+            || ry1 <= old_vis[1] + pad
+            || ry0 >= old_vis[3] - pad
+            || rx1 + dx_lo <= new_vis[0] + pad
+            || rx0 + dx_hi >= new_vis[2] - pad
+            || ry1 + dy_lo <= new_vis[1] + pad
+            || ry0 + dy_hi >= new_vis[3] - pad
+        {
+            return false;
         }
     }
     true

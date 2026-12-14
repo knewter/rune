@@ -9,11 +9,11 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use winit::event::WindowEvent;
-use winit::event_loop::EventLoopProxy;
+use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::platform::web::WindowExtWebSys;
 use winit::window::{Window, WindowId};
 
-use crate::app::{IslandControl, SharedCore};
+use crate::app::{IslandControl, SharedCore, WebWindowEventTarget, classify_web_window_event};
 use crate::time::Instant;
 
 use super::web_math::islands::IslandRegistry;
@@ -28,36 +28,38 @@ pub(crate) use pending::{PendingIsland, pending_from_app};
 pub(super) use pending::pending_from_shared;
 
 /// Shares an already-acquired WebGPU device with another `<canvas>` by creating a new
-/// `wgpu::Surface` from the same `wgpu::Instance` and reusing the same adapter, device, and queue.
+/// `wgpu::Surface` from the same `wgpu::Instance` and reusing the same adapter, device, and queue
+/// with the target-sized `profile` negotiated by `health::probe_webgpu_canvas`.
 fn share_webgpu_canvas(
-    shared: &crate::render::Gpu,
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    profile: web_math::WebGpuCanvasProfile,
     canvas: &web_sys::HtmlCanvasElement,
 ) -> Result<gpu::ReadyGpu, String> {
-    let surface = shared
-        .instance
+    let surface = instance
         .create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone()))
         .map_err(|e| e.to_string())?;
-    let gpu = crate::render::Gpu::from_device(
-        shared.instance.clone(),
-        shared.adapter.clone(),
-        shared.device.clone(),
-        shared.queue.clone(),
-    );
+    let gpu = crate::render::Gpu::from_device(instance, adapter, device, queue);
+    gpu.set_web_canvas_profile(profile);
     Ok(gpu::ReadyGpu { gpu, surface, renderer: None })
 }
 
 /// Clones the WebGPU handles from `gpu` when its backend is `BrowserWebGpu` so sibling islands
 /// can create surfaces on the same device without requesting a second adapter or device.
-pub(super) fn clone_shared_webgpu(gpu: &crate::render::Gpu) -> Option<crate::render::Gpu> {
+pub(super) fn clone_shared_webgpu(gpu: &crate::render::Gpu) -> Option<super::SharedWebGpu> {
     if gpu.adapter.get_info().backend != wgpu::Backend::BrowserWebGpu {
         return None;
     }
-    Some(crate::render::Gpu::from_device(
+    let cloned = crate::render::Gpu::from_device(
         gpu.instance.clone(),
         gpu.adapter.clone(),
         gpu.device.clone(),
         gpu.queue.clone(),
-    ))
+    );
+    cloned.set_web_canvas_profile(gpu.web_canvas_profile());
+    Some(super::SharedWebGpu::new(cloned))
 }
 
 struct IslandSlot {
@@ -71,12 +73,16 @@ struct IslandSlot {
     independent_quit_unmounts: bool,
     running: Rc<RefCell<Option<Running>>>,
     resize_redraw: frame::ResizeRedraw,
+    start: super::Start,
+    adopted_gpu: bool,
+    shared_gpu_device: bool,
     fonts: Rc<RefCell<Option<Vec<Vec<u8>>>>>,
     pending_gpu: Rc<RefCell<Option<Result<gpu::ReadyGpu, String>>>>,
     pending: Option<PendingIsland>,
+    on_gpu_fallback: Option<crate::app::OnGpuFallback>,
     occluded: bool,
     lost: Rc<RefCell<Option<gpu::Loss>>>,
-    _panic_target: super::panic_hook::TargetGuard,
+    panic_target: super::panic_hook::TargetGuard,
 }
 
 impl IslandSlot {
@@ -110,17 +116,18 @@ impl IslandSlot {
         );
     }
 
-    fn close(self) {
+    fn close(self, mark_invisible: bool) {
         self.control.mark_mounted(false);
         let running = self.running.borrow_mut().take();
         if let Some(mut r) = running {
             r.app.cancel_frame_captures(crate::CaptureError::WindowClosed);
             r.app.cancel_after_presented();
-            r.close();
+            r.close(mark_invisible);
         }
         let pending = self.pending_gpu.borrow_mut().take();
         if let Some(Ok(ready)) = pending {
-            let own_device = ready.gpu.adapter.get_info().backend != wgpu::Backend::BrowserWebGpu;
+            let own_device = !self.adopted_gpu
+                && ready.gpu.adapter.get_info().backend != wgpu::Backend::BrowserWebGpu;
             drop(ready.renderer);
             if own_device {
                 ready.gpu.device.destroy();
@@ -234,7 +241,43 @@ impl IslandManager {
         if let Some(pos) = self.slots.iter().position(|s| s.id == id) {
             let slot = self.slots.swap_remove(pos);
             self.registry.borrow_mut().unregister(slot.id);
-            slot.close();
+            let other_slots_sharing_core = self
+                .slots
+                .iter()
+                .any(|other| Arc::ptr_eq(&other.shared, &slot.shared));
+            let mark_invisible = web_math::islands::should_mark_shared_invisible_on_close(
+                other_slots_sharing_core,
+                !slot.independent_shared,
+                self.registry.borrow().primary_alive(),
+            );
+            slot.close(mark_invisible);
+        }
+    }
+
+    /// Routes `event` for `window_id`: dispatches live sibling-island events (exiting the loop if
+    /// the last island unmounts with no live primary), drops stale events from closed islands or
+    /// retired primary windows, and returns `Some(event)` only when `window_id` matches the active
+    /// primary window.
+    pub(super) fn filter_primary_window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        primary_window_id: Option<WindowId>,
+        window_id: WindowId,
+        event: WindowEvent,
+        proxy: &EventLoopProxy<Wake>,
+        shared_webgpu: &mut Option<super::SharedWebGpu>,
+    ) -> Option<WindowEvent> {
+        match classify_web_window_event(self.has_window(window_id), primary_window_id, window_id) {
+            WebWindowEventTarget::Island => {
+                self.drain_lost_devices(shared_webgpu);
+                self.window_event(window_id, event, proxy);
+                if self.should_exit_loop() {
+                    event_loop.exit();
+                }
+                None
+            }
+            WebWindowEventTarget::Stale => None,
+            WebWindowEventTarget::Primary => Some(event),
         }
     }
 
@@ -247,20 +290,22 @@ impl IslandManager {
         }
         if let WindowEvent::Occluded(occluded) = event {
             self.slots[idx].occluded = occluded;
-            if let Some(r) = &mut *self.slots[idx].running.borrow_mut() {
-                let had_deferred = r.frame_cap.deferred();
-                if occluded {
-                    r.frame_cap.clear_deferred();
-                } else {
-                    r.frame_cap.reset_timing();
-                }
-                let reveal_redraw = r.note_occluded(occluded);
-                if occluded && had_deferred {
-                    r.note_covered_dirty();
-                }
-                if reveal_redraw {
+            let should_unmount = if let Some(r) = &mut *self.slots[idx].running.borrow_mut() {
+                let (reveal_redraw, should_end) = r.handle_occluded(
+                    occluded,
+                    !self.slots[idx].shared.is_visible(),
+                    &self.slots[idx].window,
+                );
+                if reveal_redraw && !should_end {
                     r.request_redraw_uncapped(&self.slots[idx].window);
                 }
+                should_end
+            } else {
+                false
+            };
+            if should_unmount {
+                let id = self.slots[idx].id;
+                self.unmount_island(id);
             }
             return true;
         }
@@ -284,7 +329,10 @@ impl IslandManager {
             r.frame_reports.note_input_dispatch(at);
             r.note_frame_cap_input(&slot.window, at);
         }
-        if r.window_input(&event, &slot.window) {
+        if frame::run_with_island_recovery(r, &slot.window, crate::PanicPhase::Handler, |r| {
+            r.window_input(&event, &slot.window)
+        }) == Some(true)
+        {
             r.request_redraw(&slot.window);
             return true;
         }
@@ -326,7 +374,11 @@ impl IslandManager {
         let (fatal, should_unmount) = {
             let mut running = slot.running.borrow_mut();
             let Some(r) = &mut *running else { return };
-            frame::redraw_island(r, &slot.window, proxy)
+            if let Some(why) = r.draw.gpu_mut().and_then(|side| side.renderer.poll_uber_check()) {
+                (Some(format!("The GPU rejected Rune's shader ({why}).")), false)
+            } else {
+                frame::redraw_island(r, &slot.window, proxy)
+            }
         };
         if let Some(msg) = fatal {
             error(&msg, slot.window.canvas().as_ref(), true, false);
@@ -349,32 +401,50 @@ impl IslandManager {
     }
 
     pub(super) fn poll_gpu_checks(&mut self) {
+        let mut failed = Vec::new();
         for slot in &self.slots {
             let mut running = slot.running.borrow_mut();
             let Some(r) = &mut *running else { continue };
             let mut needs_redraw = false;
             if let Some(side) = r.draw.gpu_mut() {
-                let settled = side.renderer.poll_breaker_checks(&side.gpu.device);
+                if let Some(why) = side.renderer.poll_uber_check() {
+                    failed.push((slot.id, format!("The GPU rejected Rune's shader ({why}).")));
+                    continue;
+                }
+                let settled = side.renderer.poll_breaker_checks(&side.gpu.device)
+                    | r.in_canvas.poll_gpu_checks(&side.gpu);
                 let shaders_changed = crate::frame::host_step::flush_element_shader_statuses(
                     &mut side.renderer,
                     &side.gpu,
                     r.app.rt_mut(),
                 );
-                if settled || shaders_changed {
-                    r.frame_touch.mark_full();
-                    needs_redraw = true;
-                }
+                let mut subtree_resolved = false;
                 if !side.subtree_readbacks.is_empty() {
                     let completed = side.subtree_readbacks.poll(Some(&side.gpu.device), side.gpu.is_lost());
                     if r.app.rt_mut().resolve_subtree_captures(completed) {
-                        r.frame_touch.mark_full();
-                        needs_redraw = true;
+                        subtree_resolved = true;
                     }
                 }
+                if settled || shaders_changed || subtree_resolved {
+                    r.frame_touch.mark_full();
+                }
+                needs_redraw = shaders_changed
+                    || subtree_resolved
+                    || web_math::handover_machine::should_redraw_after_gpu_check(
+                        side.renderer.checking_gpu(),
+                        settled,
+                        r.last_presented.is_some(),
+                    );
             }
             if needs_redraw {
                 r.request_redraw(&slot.window);
             }
+        }
+        for (id, msg) in failed {
+            if let Some(slot) = self.slots.iter().find(|s| s.id == id) {
+                error(&msg, slot.window.canvas().as_ref(), true, false);
+            }
+            self.unmount_island(id);
         }
     }
 
@@ -388,24 +458,34 @@ impl IslandManager {
             {
                 let Ok(mut running) = slot.running.try_borrow_mut() else { continue };
                 let Some(r) = &mut *running else { continue };
+                let _island = r.panic_target.enter();
                 let now = Instant::now();
                 let hidden = !slot.shared.is_visible();
-                if !web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended)
-                    && r.step_rest(crate::window::RestEvent::Woke { now })
-                {
-                    r.note_redraw_requested();
-                    needs_redraw = true;
+                let covered = web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended);
+                if !covered {
+                    r.reset_covered_trim();
+                    if r.step_rest(crate::window::RestEvent::Woke { now }) {
+                        r.note_redraw_requested();
+                        needs_redraw = true;
+                    }
+                } else {
+                    let _ = r.flush_pending_unseen_rest(&slot.window);
+                    if r.step_covered_trim_tick(now) {
+                        r.commit_requests(&slot.window);
+                    }
                 }
                 let rt = r.app.rt();
                 let Some(wall_start) = rt.wall_start else { continue };
                 let elapsed = now.saturating_duration_since(wall_start).as_secs_f64();
+                let wake_deadline = if covered { r.covered_wake_deadline() } else { r.merged_wake_deadline() };
                 let action = web_math::raf_wake::plan_canvas_wake_with_cap(
                     r.raf_wake,
                     hidden,
                     r.suspended,
-                    r.merged_wake_deadline(),
+                    wake_deadline,
                     r.frame_cap_deadline_s(now),
                     r.rest_wake_deadline_s(now),
+                    r.covered_trim_deadline_s(),
                     r.frame_cap_next_allowed_s(now),
                     elapsed,
                     rt.polled_at(),
@@ -444,19 +524,10 @@ impl IslandManager {
                 !slot.shared.is_visible(),
                 r.suspended,
             );
+            let _island = r.panic_target.enter();
+            let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Poll);
             if covered {
-                let rt = r.app.rt();
-                let Some(wall_start) = rt.wall_start else { continue };
-                let Some(deadline) = r.merged_wake_deadline() else { continue };
-                let target = web_math::web_hidden_timer_target(deadline, rt.polled_at());
-                if target > now.saturating_duration_since(wall_start).as_secs_f64() + 1e-4 {
-                    continue;
-                }
-                if r.app.covered_wake() || r.app.rt().needs_commit() {
-                    r.note_covered_dirty();
-                }
-                r.commit_requests(&slot.window);
-                if r.app.rt_mut().shell_request.take().is_some() {
+                if r.handle_covered_timer_wake(&slot.window, now) {
                     to_unmount.push(slot.id);
                 }
             } else if r.handle_visible_timer_wake(&slot.window, now) {
@@ -473,7 +544,7 @@ impl IslandManager {
         self.queued.borrow_mut().clear();
         for slot in std::mem::take(&mut self.slots) {
             self.registry.borrow_mut().unregister(slot.id);
-            slot.close();
+            slot.close(true);
         }
     }
 }

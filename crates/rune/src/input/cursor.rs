@@ -200,6 +200,7 @@ pub enum Cursor {
 impl Cursor {
     /// The CSS name of this shape (`default`, `pointer`, `col-resize`, ...), which the tree dump
     /// (`--tree`) writes: `none` for [`Cursor::Hidden`] and `image` for an app's own picture.
+    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(crate) fn css_name(self) -> &'static str {
         match self {
             Cursor::Default => "default",
@@ -321,11 +322,12 @@ impl CursorImage {
         self.bytes
     }
 
+    #[cfg_attr(not(any(target_arch = "wasm32", feature = "png", test)), allow(dead_code))]
     pub(crate) fn hot(&self) -> [f32; 2] {
         self.hot
     }
 
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(not(all(not(target_arch = "wasm32"), feature = "png")), allow(dead_code))]
     pub(crate) fn crisp(&self) -> bool {
         self.crisp
     }

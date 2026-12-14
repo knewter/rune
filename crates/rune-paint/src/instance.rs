@@ -10,11 +10,9 @@ use rune_core::{Blend, BlendMode, Color};
 mod pack;
 
 pub use pack::{
-    STOP_FADE_BIAS, f16_bits_to_f32, pack_clip_radii, pack_fade, pack_u64_f32, unpack_clip_radii,
-    unpack_fade, unpack_u64_f32,
+    STOP_FADE_BIAS, pack_clip_radii, pack_fade, pack_u64_f32, unpack_clip_radii, unpack_fade,
+    unpack_u64_f32,
 };
-#[cfg(test)]
-use pack::{f16_bits_to_f32_scalar, f32_to_f16_bits_scalar};
 
 use crate::layer::{ClipCurve, LayerSpec, encode_signed_clip_radius, layer_blur_sigma};
 use crate::shader_consts;
@@ -414,20 +412,50 @@ impl Instance {
         if self.layer_flags().is_some_and(|f| f & 1 != 0) { Blend::PlusLighter } else { Blend::SourceOver }
     }
 
-    /// Decodes the composite [`BlendMode`] (`params[0]` bits `1..`) from a `Kind::Layer` record.
+    /// Decodes the composite [`BlendMode`] (`params[0]` bits `1..=7`) from a `Kind::Layer` record.
     #[inline]
     pub fn layer_blend_mode(&self) -> BlendMode {
-        self.layer_flags().and_then(|f| BlendMode::from_u8((f >> 1) as u8)).unwrap_or(BlendMode::Normal)
+        self.layer_flags()
+            .and_then(|f| BlendMode::from_u8(((f >> 1) & LAYER_BLEND_MODE_MASK) as u8))
+            .unwrap_or(BlendMode::Normal)
     }
 
-    /// Attaches a composite [`BlendMode`] to a `Kind::Layer` record, preserving inner `PlusLighter`.
+    /// Attaches a composite [`BlendMode`] to a `Kind::Layer` record, preserving inner `PlusLighter`
+    /// and explicit isolation flags.
     #[inline]
     pub fn with_blend_mode(mut self, mode: BlendMode) -> Self {
         if matches!(self.kind(), Some(Kind::Layer)) {
-            let add = u32::from(self.layer_blend() == Blend::PlusLighter);
-            self.params[0] = (add | (u32::from(mode.as_u8()) << 1)) as f32;
+            let preserve = self.layer_flags().unwrap_or(0) & (1 | LAYER_ISOLATE_BIT);
+            self.params[0] = (preserve | (u32::from(mode.as_u8()) << 1)) as f32;
         }
         self
+    }
+
+    /// Returns `true` when this `Kind::Layer` record explicitly opts into offscreen isolation
+    /// (`params[0]` bit 8, equivalent to CSS `isolation: isolate`), preventing the planner from
+    /// flattening an otherwise integer-aligned opaque scope into its parent pass.
+    #[inline]
+    pub fn layer_isolated(&self) -> bool {
+        self.layer_flags().is_some_and(|f| f & LAYER_ISOLATE_BIT != 0)
+    }
+
+    /// Sets or clears explicit offscreen isolation (`params[0]` bit 8, CSS `isolation: isolate`)
+    /// on a `Kind::Layer` record, preserving inner `PlusLighter` and composite [`BlendMode`].
+    #[inline]
+    pub fn with_isolated(mut self, isolated: bool) -> Self {
+        if matches!(self.kind(), Some(Kind::Layer)) {
+            let flags = self.layer_flags().unwrap_or(0);
+            let next = if isolated { flags | LAYER_ISOLATE_BIT } else { flags & !LAYER_ISOLATE_BIT };
+            self.params[0] = next as f32;
+        }
+        self
+    }
+
+    /// Opts this `Kind::Layer` record into explicit offscreen isolation (shorthand for
+    /// [`Self::with_isolated(true)`](Self::with_isolated)).
+    #[inline]
+    pub fn isolated(self) -> Self {
+        self.with_isolated(true)
     }
 
     /// Attaches an explicit per-layer `ScrollFade::stops` curve (`fill[0..2]`) to a `Kind::Layer`
@@ -618,6 +646,11 @@ impl Instance {
     }
 }
 
+/// Mask for the 7-bit [`BlendMode`] discriminant stored in `Kind::Layer` `params[0]` bits `1..=7`.
+const LAYER_BLEND_MODE_MASK: u32 = 0x7F;
+/// Bit 8 of `Kind::Layer` `params[0]` marking explicit offscreen isolation (CSS `isolation: isolate`).
+const LAYER_ISOLATE_BIT: u32 = 1 << 8;
+
 /// Sentinel tag in bits `16..24` of `fill[2]` on `KIND_EFFECT` records carrying a CPU fallback
 /// (`0x00A5_0000..=0x00A5_FFFF < 2^24`, exact in `f32`). Prevents normalized `0.0..=1.0` floats
 /// in synthetic `KIND_EFFECT` test fixtures from being misread as a fallback.
@@ -642,9 +675,6 @@ pub const fn effect_mark(i: &Instance) -> u32 {
     (i.border[0] as u32 & 0xFFFF) | ((i.border[1] as u32 & 0xFFFF) << 16)
 }
 
-#[cfg(test)]
-#[path = "f16_tests.rs"]
-mod f16_tests;
 #[cfg(test)]
 #[path = "clip_radii_tests.rs"]
 mod clip_radii_tests;

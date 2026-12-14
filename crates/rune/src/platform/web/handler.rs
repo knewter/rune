@@ -153,10 +153,9 @@ impl ApplicationHandler<Wake> for Browser {
         let canvas = window.canvas().expect("winit web canvas");
         // The app's own canvas, for pages and tests to find beside the CPU-first one (`data-rune-cpu`).
         canvas.remove_attribute(web_math::panic::PANIC_DOM_ATTR).ok();
+        canvas.remove_attribute(web_math::panic::PANIC_SOURCE_DOM_ATTR).ok();
         canvas.set_attribute("data-rune-canvas", "").ok();
-        if let Some(target) = &self.panic_target {
-            panic_hook::set_target_canvas(target, Some(canvas.clone()));
-        }
+        if let Some(target) = &mut self.panic_target { panic_hook::set_target_canvas(target, Some(canvas.clone())); }
         if !canvas.has_attribute("tabindex") {
             canvas.set_attribute("tabindex", "0").ok();
         }
@@ -186,7 +185,7 @@ impl ApplicationHandler<Wake> for Browser {
                 document.set_title(app.title);
                 if let Some(body) = document.body() {
                     let style = body.style();
-                    for (name, value) in [("margin", "0"), ("overflow", "hidden"), ("overscroll-behavior", "none")] {
+                    for (name, value) in [("margin", "0"), ("overflow", "hidden"), ("overscroll-behavior-y", "none")] {
                         style.set_property(name, value).ok();
                     }
                 }
@@ -195,40 +194,45 @@ impl ApplicationHandler<Wake> for Browser {
         // A full-window app starts on the CPU, under the GPU's canvas, which stays see-through
         // (and takes the input) until the GPU's first frame is done; one with a compositor too:
         // its effect slots draw from the hand-over on, and never where the browser has no GPU
-        // (starting on the GPU would leave such a page with nothing at all). A page that is the
-        // document or sits inline starts on the GPU.
+        // (starting on the GPU would leave such a page with nothing at all). Inline canvases honor
+        // `CpuFirst::Only` by painting directly onto their own 2D canvas without an underlay or
+        // opacity hand-off; document pages and inline canvases under Auto/Gpu/Off start on the GPU.
         let asked = cpu_first_asked();
-        self.start = if self.gpu_loss_policy == crate::GpuLossPolicy::Terminal || app.gpu.is_some() {
-            Start::GpuFirst
+        let (web_cpu_first, web_asked) = if cfg!(feature = "cpu-boot") {
+            (app.cpu_first, asked.as_deref())
         } else {
-            app.cpu_first.resolve(asked.as_deref()).web_start(self.document, self.embedded)
+            (crate::CpuFirst::Off, None)
         };
-        if self.start != Start::GpuFirst { canvas.style().set_property("opacity", "0").ok(); }
+        self.start = web_math::cpu_canvas::resolve_web_start(
+            web_cpu_first,
+            web_asked,
+            self.document,
+            self.embedded,
+            self.gpu_loss_policy,
+            app.gpu.is_some(),
+        );
+        if web_math::cpu_canvas::hide_host_canvas_for_underlay(self.start, self.embedded) {
+            canvas.style().set_property("opacity", "0").ok();
+        }
         // The fonts download while the GPU starts; the CPU's first frame needs only them. When no
         // font URLs were requested, mark fonts ready synchronously to avoid an extra microtask and
         // `Wake::Start` event-loop turn before Frame 1.
         let fonts_empty = app.font_urls.is_empty();
         let fonts = (!fonts_empty)
             .then(|| app.font_urls.iter().map(|url| (url.clone(), platform::fetch_bytes(url))).collect::<Vec<_>>());
+        let font_key = (!fonts_empty).then(|| app.window_key.clone());
         self.window = Some(window);
+        let eager_gen = super::page_fonts::begin_eager_batch();
         if let Some(fonts) = fonts {
-            let (slot, proxy) = (self.fonts.clone(), self.proxy.clone());
+            let (slot, proxy, shared) = (self.fonts.clone(), self.proxy.clone(), self.shared.clone());
+            let share = !self.document;
             wasm_bindgen_futures::spawn_local(async move {
-                let mut loaded = Vec::new();
-                for (url, font) in fonts {
-                    match wasm_bindgen_futures::JsFuture::from(font).await {
-                        Ok(bytes) => loaded.extend(super::page_fonts::decode_fetched_font(&url, js_sys::Uint8Array::new(&bytes).to_vec(), None)),
-                        Err(e) => {
-                            web_sys::console::warn_2(&format!("rune: font {url} did not load:").into(), &e);
-                            rune_core::diagnostic::emit(
-                                rune_core::diagnostic::DiagnosticSubsystem::Image,
-                                rune_core::diagnostic::DiagnosticSeverity::Degraded,
-                                rune_core::diagnostic::DiagnosticCode::ImageFontLoadFailed,
-                                None,
-                                format!("font {url} did not load: {e:?}"),
-                            );
-                        }
-                    }
+                let Some(loaded) = super::page_fonts::load_eager_fonts(fonts, share, eager_gen, &shared.quitting, font_key.as_deref()).await else {
+                    return;
+                };
+                if shared.quitting.load(Ordering::Acquire) {
+                    super::page_fonts::clear_eager_batch(eager_gen);
+                    return;
                 }
                 *slot.borrow_mut() = Some(loaded);
                 proxy.send_event(Wake::Start).ok();
@@ -279,8 +283,9 @@ impl ApplicationHandler<Wake> for Browser {
                     let mut running = self.running.borrow_mut();
                     if let Some(r) = &mut *running
                         && r.app.state_group() == Some(group_id)
-                        && r.app.sync_shared_state()
                     {
+                        let _island = r.panic_target.enter();
+                        if r.app.sync_shared_state() {
                         r.frame_touch.mark_full();
                         if web_math::raf_wake::web_canvas_wake_covered(
                             r.raf_wake,
@@ -290,10 +295,12 @@ impl ApplicationHandler<Wake> for Browser {
                             if r.app.covered_wake() || r.app.rt().needs_commit() {
                                 r.note_covered_dirty();
                             }
+                            let _ = r.note_covered_trim_wake(Instant::now());
                             r.commit_requests(window);
-                            should_end = r.app.rt_mut().shell_request.take().is_some();
+                            should_end = r.take_quit_or_consent();
                         } else {
                             needs_redraw = true;
+                        }
                         }
                     }
                 }
@@ -334,8 +341,12 @@ impl ApplicationHandler<Wake> for Browser {
             return;
         }
         if self.window.is_none() {
+            if matches!(event, Wake::App) { self.islands.wake_configure_retries(); }
             if matches!(event, Wake::Live) { self.islands.wake_live(); }
-            if matches!(event, Wake::GpuCheck) { self.islands.poll_gpu_checks(); }
+            if matches!(event, Wake::GpuCheck) {
+                self.islands.poll_gpu_checks();
+                if self.islands.should_exit_loop() { event_loop.exit(); }
+            }
             return;
         }
         self.maybe_restore_webgl();
@@ -350,11 +361,17 @@ impl ApplicationHandler<Wake> for Browser {
             Wake::WebGpuFailed => { self.webgpu_probe_failed(); return; }
             Wake::WebGpuRecover(attempt) => { self.on_webgpu_recover_due(attempt); return; }
             Wake::WebGpuRecovered(attempt) => { let _ = self.on_webgpu_recovered(event_loop, attempt); return; }
-            Wake::GpuCheck => { self.on_gpu_check(); self.islands.poll_gpu_checks(); return; }
+            Wake::GpuCheck => {
+                self.on_gpu_check();
+                self.islands.poll_gpu_checks();
+                if self.islands.should_exit_loop() { event_loop.exit(); }
+                return;
+            }
             Wake::HandoverBuilt => { self.on_handover_built(); return; }
             Wake::HandoverDone(attempt) => { self.on_handover_done(attempt); return; }
             Wake::HandoverTimeout(attempt) => { self.on_handover_timeout(attempt); return; }
             Wake::App => {
+                self.islands.wake_configure_retries();
                 self.poll_handover_timeout();
                 let mut running = self.running.borrow_mut();
                 if let Some(r) = &mut *running
@@ -399,7 +416,7 @@ impl ApplicationHandler<Wake> for Browser {
                 let captured = r.frame_capture.receive_core(r.app.rt_mut());
                 let share_answered = r.app.rt_mut().take_share_answers();
                 newly_queued = r.app.take_queued_web_islands();
-                let requests = self.shared.take_window();
+                let mut requests = self.shared.take_window();
                 let color_changed = requests.color_scheme.is_some();
                 if let Some(scheme) = requests.color_scheme {
                     crate::window::set_app_color_scheme_state(scheme);
@@ -408,13 +425,21 @@ impl ApplicationHandler<Wake> for Browser {
                     r.frame_cap.arm_urgent();
                     urgent_redraw = true;
                 }
-                if requests.quit.is_some() {
-                    should_end = true;
+                if let Some(after) = requests.quit {
+                    should_end = r.take_programmatic_quit(after);
+                    if !should_end && r.app.rt().needs_commit() {
+                        r.frame_touch.mark_full();
+                        needs_redraw = true;
+                    }
                 } else {
+                    if let Some(consent) = requests.quit_consent.take() {
+                        should_end |= r.apply_handle_quit_consent(consent);
+                    }
                     warn_native_window(&requests);
                     let (in_canvas_changed, in_canvas_quit) = r.drain_in_canvas();
                     let stale_before = r.app.rt().stale();
                     let (had_updates, any_updated) = {
+                        let _no_island = panic_hook::enter_no_island();
                         let _phase = panic_hook::enter_phase(crate::PanicPhase::Update);
                         let _receiving = r.shortcuts.receiving();
                         r.app.drain_updates_checked()
@@ -462,15 +487,17 @@ impl ApplicationHandler<Wake> for Browser {
                     match plan {
                         web_math::raf_wake::WebAppWakePlan::QuietNoOp => {
                             r.commit_requests(window);
-                            should_end |= r.app.rt_mut().shell_request.take().is_some();
+                            should_end |= r.take_quit_or_consent();
                             r.app.rt_mut().schedule_pending_wakes();
                         }
                         web_math::raf_wake::WebAppWakePlan::TryQuietAppPoll => {
+                            let _island = r.panic_target.enter();
+                            let _phase = panic_hook::enter_phase(crate::PanicPhase::Poll);
                             r.app.rt_mut().cancel_timer_frame();
                             match r.app.app_wake() {
                                 Some(false) => {
                                     r.commit_requests(window);
-                                    should_end |= r.app.rt_mut().shell_request.take().is_some();
+                                    should_end |= r.take_quit_or_consent();
                                 }
                                 Some(true) | None => {
                                     if r.app.rt_mut().take_urgent_frame() {
@@ -491,8 +518,9 @@ impl ApplicationHandler<Wake> for Browser {
                                 if r.app.covered_wake() || in_canvas_changed || r.app.rt().needs_commit() {
                                     r.note_covered_dirty();
                                 }
+                                let _ = r.note_covered_trim_wake(Instant::now());
                                 r.commit_requests(window);
-                                should_end |= r.app.rt_mut().shell_request.take().is_some();
+                                should_end |= r.take_quit_or_consent();
                             } else {
                                 needs_redraw = true;
                             }
@@ -519,30 +547,22 @@ impl ApplicationHandler<Wake> for Browser {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
         if panic_hook::is_panicked() { event_loop.exit(); return; }
-        if self.islands.has_window(window_id) {
-            self.islands.drain_lost_devices(&mut self.shared_webgpu);
-            self.islands.window_event(window_id, event, &self.proxy);
-            if self.islands.should_exit_loop() { event_loop.exit(); }
-            return;
-        }
+        let primary_id = self.window.as_deref().map(Window::id);
+        let Some(event) = self.islands.filter_primary_window_event(event_loop, primary_id, window_id, event, &self.proxy, &mut self.shared_webgpu) else { return };
         if matches!(event, WindowEvent::Focused(_)) { return; }
         if let WindowEvent::Occluded(occluded) = event {
             self.occluded = occluded;
-            let needs_redraw = if let Some(r) = &mut *self.running.borrow_mut() {
-                let had_deferred = r.frame_cap.deferred();
-                if occluded {
-                    r.frame_cap.clear_deferred();
-                } else {
-                    r.frame_cap.reset_timing();
-                }
-                let reveal_redraw = r.note_occluded(occluded);
-                if occluded && had_deferred {
-                    r.note_covered_dirty();
-                }
-                reveal_redraw
+            let (needs_redraw, should_end) = if let Some(window) = self.window.as_ref()
+                && let Some(r) = &mut *self.running.borrow_mut()
+            {
+                r.handle_occluded(occluded, !self.shared.is_visible(), window)
             } else {
-                false
+                (false, false)
             };
+            if should_end {
+                self.retire_primary_or_end(event_loop);
+                return;
+            }
             if needs_redraw {
                 self.request_primary_redraw();
             }
@@ -568,10 +588,9 @@ impl ApplicationHandler<Wake> for Browser {
             r.frame_reports.note_input_dispatch(at);
             r.note_frame_cap_input(window, at);
         }
-        {
-            let _phase = panic_hook::enter_phase(crate::PanicPhase::Handler);
-            if r.window_input(&event, window) { r.request_redraw(window); return; }
-        }
+        if super::frame::run_with_island_recovery(r, window, crate::PanicPhase::Handler, |r| {
+            r.window_input(&event, window)
+        }) == Some(true) { r.request_redraw(window); return; }
         match event {
             // Reconfiguring the surface clears the canvas. These arrive from winit's
             // ResizeObserver, after this frame's rAF and before it paints, so a requested redraw
@@ -623,50 +642,69 @@ impl ApplicationHandler<Wake> for Browser {
         crate::task::pump();
         let mut earliest: Option<Instant> = None;
         let mut needs_redraw = false;
+        let mut should_end = false;
         {
             let running = self.running.try_borrow_mut();
             if let Ok(mut running) = running
                 && let Some(r) = &mut *running
             {
+                let _island = r.panic_target.enter();
                 let now = Instant::now();
                 let hidden = !self.shared.is_visible();
-                let rest_redraw = if !web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended) {
+                let covered = web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended);
+                let rest_redraw = if !covered {
+                    r.reset_covered_trim();
                     r.step_rest(crate::window::RestEvent::Woke { now })
                 } else {
+                    if let Some(window) = self.window.as_ref() {
+                        should_end |= r.flush_pending_unseen_rest(window);
+                        if !should_end && r.step_covered_trim_tick(now) {
+                            r.commit_requests(window);
+                            should_end |= r.take_quit_or_consent();
+                        }
+                    }
                     false
                 };
-                if rest_redraw && self.window.is_some() {
+                if rest_redraw && !should_end && self.window.is_some() {
                     r.note_redraw_requested();
                     needs_redraw = true;
                 }
-                let rt = r.app.rt();
-                let wall_start = rt.wall_start.unwrap();
-                let elapsed = now.saturating_duration_since(wall_start).as_secs_f64();
-                let action = web_math::raf_wake::plan_canvas_wake_with_cap(
-                    r.raf_wake,
-                    hidden,
-                    r.suspended,
-                    r.merged_wake_deadline(),
-                    r.frame_cap_deadline_s(now),
-                    r.rest_wake_deadline_s(now),
-                    r.frame_cap_next_allowed_s(now),
-                    elapsed,
-                    rt.polled_at(),
-                );
-                match action {
-                    web_math::raf_wake::CanvasWakeAction::WaitOnly => {}
-                    web_math::raf_wake::CanvasWakeAction::RequestRedraw => {
-                        if self.window.is_some() {
-                            let _ = r.frame_cap.take_due(now);
-                            r.note_redraw_requested();
-                            needs_redraw = true;
+                if !should_end {
+                    let rt = r.app.rt();
+                    let wall_start = rt.wall_start.unwrap();
+                    let elapsed = now.saturating_duration_since(wall_start).as_secs_f64();
+                    let wake_deadline = if covered { r.covered_wake_deadline() } else { r.merged_wake_deadline() };
+                    let action = web_math::raf_wake::plan_canvas_wake_with_cap(
+                        r.raf_wake,
+                        hidden,
+                        r.suspended,
+                        wake_deadline,
+                        r.frame_cap_deadline_s(now),
+                        r.rest_wake_deadline_s(now),
+                        r.covered_trim_deadline_s(),
+                        r.frame_cap_next_allowed_s(now),
+                        elapsed,
+                        rt.polled_at(),
+                    );
+                    match action {
+                        web_math::raf_wake::CanvasWakeAction::WaitOnly => {}
+                        web_math::raf_wake::CanvasWakeAction::RequestRedraw => {
+                            if self.window.is_some() {
+                                let _ = r.frame_cap.take_due(now);
+                                r.note_redraw_requested();
+                                needs_redraw = true;
+                            }
                         }
-                    }
-                    web_math::raf_wake::CanvasWakeAction::WaitUntil(target) => {
-                        earliest = Some(wall_start + Duration::from_secs_f64(target.max(0.0)));
+                        web_math::raf_wake::CanvasWakeAction::WaitUntil(target) => {
+                            earliest = Some(wall_start + Duration::from_secs_f64(target.max(0.0)));
+                        }
                     }
                 }
             }
+        }
+        if should_end {
+            self.retire_primary_or_end(event_loop);
+            return;
         }
         if needs_redraw && let Some(window) = &self.window { window.request_redraw(); }
         if let Some(at) = self.islands.earliest_deadline()
@@ -688,18 +726,34 @@ impl ApplicationHandler<Wake> for Browser {
         if panic_hook::is_panicked() { event_loop.exit(); return; }
         if self.terminal.failed() { return; }
         if matches!(cause, winit::event::StartCause::ResumeTimeReached { .. }) {
-            let covered = self.running.borrow().as_ref().is_some_and(|r| {
-                web_math::raf_wake::web_timer_wake_covered(r.raf_wake, !self.shared.is_visible(), r.suspended)
+            let now = Instant::now();
+            let (covered, primary_due) = self.running.borrow().as_ref().map_or((false, false), |r| {
+                let covered = web_math::raf_wake::web_timer_wake_covered(
+                    r.raf_wake,
+                    !self.shared.is_visible(),
+                    r.suspended,
+                );
+                (covered, covered && r.covered_primary_timer_due(now))
             });
             if covered {
-                self.covered_wake(event_loop);
-                if let Some(r) = &mut *self.running.borrow_mut()
-                    && (r.app.rt().needs_commit() || r.app.rt().live_pending())
+                if primary_due {
+                    self.covered_wake(event_loop);
+                    if event_loop.exiting() {
+                        return;
+                    }
+                }
+                let should_end = if let Some(window) = self.window.as_ref()
+                    && let Some(r) = &mut *self.running.borrow_mut()
                 {
-                    r.note_covered_dirty();
+                    r.finish_covered_timer_wake(window, now, primary_due)
+                } else {
+                    false
+                };
+                if should_end {
+                    self.retire_primary_or_end(event_loop);
+                    return;
                 }
             } else {
-                let now = Instant::now();
                 let should_end = if let Some(window) = self.window.as_ref()
                     && let Some(r) = &mut *self.running.borrow_mut()
                 {
@@ -724,21 +778,20 @@ impl ApplicationHandler<Wake> for Browser {
         self.webgl_watch = None;
         self.islands.close_all();
         let running = self.running.borrow_mut().take();
-        if let Some(r) = running { r.close(); }
+        if let Some(r) = running { r.close(true); }
         let pending = self.pending.borrow_mut().take();
         if let Some(Ok(ready)) = pending {
             drop(ready.renderer);
             ready.gpu.device.destroy();
         }
-        if let Some(gpu) = self.shared_webgpu.take() {
-            gpu.device.destroy();
-        }
+        if let Some(shared) = self.shared_webgpu.take() { shared.gpu.device.destroy(); }
         if let Some(window) = self.window.take() && self.owns_canvas && let Some(canvas) = window.canvas() { canvas.remove(); }
         std::mem::take(&mut self.borrowed).give_back();
         INSETS.set([0.0; 4]);
         LARGE_VIEWPORT.set(0.0);
         PRIMARY_POINTER.set(PrimaryPointer::Hover);
         super::windows::clear_wake();
+        super::memory::clear_all();
         page::vacate();
     }
 }

@@ -49,7 +49,7 @@ fn non_virtual_79_7_logical_threshold_o1_far_cut_same_gesture_rearm_and_wheel_ro
         m - cut.next_down() > t,
         "every y < cut must satisfy m - y > t"
     );
-    assert!(!(m - cut > t), "y == cut must satisfy !(m - y > t)");
+    assert!(m - cut <= t, "y == cut must satisfy m - y <= t");
 
     // 2. Non-virtual scroller at logical `st.offset = 79.7` whose snapped `base_scroll_offset.y`
     //    is `80.0` with `on_near_top_if(80.0)` returning `false`.
@@ -190,12 +190,22 @@ fn non_virtual_79_7_logical_threshold_o1_far_cut_same_gesture_rearm_and_wheel_ro
     // 3. Active `WheelEase` hitting read-only preflight `OutsidePaintedCoverage` at host gate
     //    records `OutsidePaintedCoverage` once and requests same-gesture re-arm; late
     //    `step_retained_pose_only` failure rolls back exact presenter delta without double-counting.
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(100.0, 80.0).phase(GesturePhase::Ended).precise(true));
+    let _ = rt.frame(0.6);
+    if rt.core().paint.present.as_deref().is_some_and(|p| p.armed_pose_layer().is_none()) {
+        let _ = rt.present_arm_pose_headless([240, 190]).unwrap();
+    }
     rt.wheel_event(
-        WheelEvent::new(0.0, 24.0)
-            .at(100.0, 80.0)
+        WheelEvent::new(0.0, 360.0)
+            .at(110.0, 90.0)
             .precise(false)
             .notch(true),
     );
+    if rt.core().can_pose_only_frame().is_ok() {
+        // Bezier `WheelCurve::Chromium` consumes its fresh frame with zero displacement before
+        // stepping on the next tick; advance past that fresh tick so preflight observes motion.
+        let _ = rt.present_step_pose_headless([240, 190]).unwrap();
+    }
     let preflight = rt.core().can_pose_only_frame();
     assert_eq!(preflight, Err(PoseRejectReason::OutsidePaintedCoverage));
     let rej0 = rt
@@ -546,5 +556,418 @@ fn cx_zoom_125_wheel_ease_and_pose_only_match_device_pixel_grid() {
     assert!(
         (final_x - expected).abs() <= 1e-5,
         "horizontal WheelEase must snap to 1.25x device-pixel grid ({expected}), got {final_x}"
+    );
+}
+
+#[test]
+fn horizontal_inner_scroller_admits_vertical_pose_preserves_upload_prefix_loop_step_and_dedups_gate()
+{
+    fn view(tick: &u32, _: &mut Cx<u32>) -> El {
+        let mut prefix = col().key("prefix").w_full();
+        for i in 0..72usize {
+            prefix = prefix.child(
+                el().key(format!("p-{i}"))
+                    .size(200.0, 2.0)
+                    .fill(if i % 2 == 0 { CARD_A } else { CARD_B }),
+            );
+        }
+        let list = col()
+            .key("vlist")
+            .w_full()
+            .growth(crate::GrowthSpec::default())
+            .virtual_rows(
+                40,
+                32.0,
+                |_: &u32, i| format!("vr-{i}").into(),
+                |_: &u32, i| {
+                    let inner = col()
+                        .key(format!("code-{i}"))
+                        .w(180.0)
+                        .h(24.0)
+                        .scroll_x()
+                        .scroll_edge_fade(24.0)
+                        .child(el().size(480.0, 24.0).fill(CARD_A));
+                    let mut row_el = col().key(format!("r-{i}")).size(180.0, 32.0).child(inner);
+                    if i == 0 {
+                        row_el = row_el.child(
+                            el().key("spin")
+                                .size(6.0, 6.0)
+                                .fill(CARD_B)
+                                .a11y_hidden()
+                                .cycle(crate::Cycle {
+                                    period: 1.0,
+                                    phase: 0.0,
+                                    stops: &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)],
+                                    still: 0.5,
+                                    fps: crate::Cycle::DISPLAY_RATE,
+                                }),
+                        );
+                    }
+                    row_el
+                },
+            );
+        let spec = RetainedLayerSpec::new(RetainedLayerId(41))
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::default(), 0.0));
+        el().w_full()
+            .h_full()
+            .fill(BG)
+            .child(prefix)
+            .child(
+                col()
+                    .key("vscroll")
+                    .absolute(10.0, 10.0)
+                    .size(200.0, 150.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(list)
+                    .retained_layer(spec),
+            )
+            .child(
+                el().key("tail")
+                    .absolute(10.0, 165.0)
+                    .size(16.0 + (*tick as f32), 10.0)
+                    .fill(CARD_A),
+            )
+    }
+
+    let mut rt = Runtime::new(0u32, view, (240.0, 190.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    // 1. Horizontal `.scroll_x()` inside vertical `virtual_rows` must NOT block PoseOnly.
+    assert!(
+        rt.present_layer_content(RetainedLayerId(41)).is_some(),
+        "horizontal inner scroller inside vertical virtual_rows must stay Eligible"
+    );
+
+    // 2. Stationary Direct retained layer preserves `upload_prefix_proof` over the unshifted prefix.
+    rt.update(|t, tx| {
+        *t += 1;
+        tx.instant();
+    });
+    let _ = rt.frame(1.0 / 60.0);
+    let proof = rt
+        .core()
+        .upload_prefix_proof(false)
+        .expect("stationary retained layer must preserve upload_prefix_proof");
+    assert!(
+        proof.prefix_len >= 64,
+        "unshifted base prefix must certify >= 64 instances, got {}",
+        proof.prefix_len
+    );
+
+    // 3. `loop_step` patches in-place inside a stationary Direct retained layer and mirrors into
+    //    `content.instances` instead of aborting with `retained present`.
+    rt.wall_start = Some(crate::time::now());
+    let _ = rt.frame(0.0);
+    rt.wall_start = Some(crate::time::now() - std::time::Duration::from_secs_f64(0.25));
+    let patched = rt
+        .core_mut()
+        .loop_step(1.0 / 20.0)
+        .expect("stationary Direct retained layer must allow loop_step inside layer");
+    assert!(!patched.is_empty());
+
+    // 4. Duplicate `NoArmedLayer` gate logging on `wheel_only` frames is suppressed.
+    rt.wall_start = None;
+    rt.wheel_event(
+        WheelEvent::new(0.0, -16.0)
+            .at(100.0, 80.0)
+            .phase(GesturePhase::Began)
+            .precise(true),
+    );
+    let no_armed_after_wheel = rt
+        .present_pose_telemetry()
+        .rejection_count(PoseRejectReason::NoArmedLayer);
+    assert_eq!(no_armed_after_wheel, 1);
+    rt.core_mut().record_pose_gate_rejection(
+        true,
+        false,
+        Err(PoseRejectReason::NoArmedLayer),
+        false,
+        false,
+    );
+    assert_eq!(
+        rt.present_pose_telemetry()
+            .rejection_count(PoseRejectReason::NoArmedLayer),
+        no_armed_after_wheel,
+        "wheel_only gate must not double-count NoArmedLayer already logged by route_wheel_*"
+    );
+
+    // 5. After arming, vertical PoseOnly succeeds even with horizontal `.scroll_x().scroll_edge_fade(24.0)`.
+    let _ = rt.frame(1.0 / 60.0);
+    let _ = rt
+        .present_arm_pose_headless([240, 190])
+        .expect("vertical virtual_rows with horizontal .scroll_x().scroll_edge_fade() must arm PoseOnly");
+
+    // 6. An invisible (`opacity == 0.0`) retained layer containing a cycle must refuse `loop_step`
+    //    instead of patching unrelated base instances when `bridge.shifts` is empty.
+    fn hidden_retained_view(_: &(), _: &mut Cx<()>) -> El {
+        el().w_full()
+            .h_full()
+            .fill(BG)
+            .child(el().key("base-a").size(40.0, 40.0).fill(CARD_A))
+            .child(
+                el().key("hidden-ret")
+                    .size(40.0, 40.0)
+                    .fill(CARD_B)
+                    .child(
+                        el().key("hidden-spin")
+                            .size(8.0, 8.0)
+                            .fill(CARD_A)
+                            .a11y_hidden()
+                            .cycle(crate::Cycle {
+                                period: 1.0,
+                                phase: 0.0,
+                                stops: &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)],
+                                still: 0.5,
+                                fps: crate::Cycle::DISPLAY_RATE,
+                            }),
+                    )
+                    .retained_layer(
+                        RetainedLayerSpec::new(RetainedLayerId(42)).with_opacity(0.0),
+                    ),
+            )
+            .child(el().key("base-b").size(40.0, 40.0).fill(CARD_B))
+    }
+    let mut rt_hidden = Runtime::new((), hidden_retained_view, (200.0, 120.0), Env::new(true, 1.0));
+    rt_hidden.wall_start = Some(crate::time::now());
+    let _ = rt_hidden.frame(0.0);
+    rt_hidden.wall_start = Some(crate::time::now() - std::time::Duration::from_secs_f64(0.25));
+    assert_eq!(
+        rt_hidden.core_mut().loop_step(1.0 / 20.0),
+        Err("retained present"),
+        "invisible retained layer with captured cycle must fail closed on loop_step"
+    );
+}
+
+#[test]
+fn notch1_up_from_stick_bottom_requests_lazy_pose_arm_immediately() {
+    fn chat_view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("transcript")
+            .w_full()
+            .growth(crate::GrowthSpec::default())
+            .virtual_rows(
+                80,
+                30.0,
+                |_: &(), i| format!("msg-{i}").into(),
+                |_: &(), i| {
+                    el().key(format!("msg-{i}"))
+                        .size(180.0, 30.0)
+                        .fill(if i % 2 == 0 { CARD_A } else { CARD_B })
+                },
+            );
+        let spec = RetainedLayerSpec::new(RetainedLayerId(51))
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::default(), 0.0));
+        el().w_full().h_full().fill(BG).child(
+            col()
+                .key("chat-scroll")
+                .absolute(10.0, 10.0)
+                .size(200.0, 150.0)
+                .scroll(ScrollSpec { stick_bottom: true })
+                .child(list)
+                .retained_layer(spec),
+        )
+    }
+
+    // 1. Stationary pinned `stick_bottom` viewport routes to pass-through (`!has_active_layers()`)
+    //    and Notch 1 UP immediately requests `lazy_pose_arm` against target `aim_y`.
+    let mut rt = Runtime::new((), chat_view, (240.0, 190.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    assert_eq!(rt.scroll_pinned("chat-scroll"), Some(true));
+    assert!(
+        rt.present_layer_content(RetainedLayerId(51)).is_none(),
+        "stationary pinned stick_bottom viewport must route to pass-through",
+    );
+    let b = rt.core().paint.present.as_deref().unwrap();
+    assert!(!b.has_active_layers() && b.armed_pose_layer().is_none() && !b.wants_lazy_pose_arm());
+
+    rt.wheel_event(
+        WheelEvent::new(0.0, 120.0)
+            .at(100.0, 80.0)
+            .precise(false)
+            .notch(true),
+    );
+    assert_eq!(rt.scroll_pinned("chat-scroll"), Some(false));
+    assert!(
+        rt.core()
+            .paint
+            .present
+            .as_deref()
+            .unwrap()
+            .wants_lazy_pose_arm(),
+        "passthrough Notch 1 UP from stick_bottom must request lazy_pose_arm against aim_y",
+    );
+
+    // 2. Active unarmed retained layer (`bridge.has_active_layers()`) pinned at `stick_bottom`:
+    //    Notch 1 UP evaluates target `aim_offset` and requests `lazy_pose_arm` immediately.
+    let mut rt_act = Runtime::new((), chat_view, (240.0, 190.0), Env::new(true, 1.0));
+    settle(&mut rt_act);
+    rt_act.wheel_event(
+        WheelEvent::new(0.0, 120.0)
+            .at(100.0, 80.0)
+            .precise(true)
+            .notch(false),
+    );
+    settle(&mut rt_act);
+    assert!(
+        rt_act.present_layer_content(RetainedLayerId(51)).is_some(),
+        "detached stick_bottom viewport must capture active retained layer",
+    );
+    let chat_id = rt_act
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("chat-scroll"))
+        .expect("chat-scroll")
+        .id;
+    {
+        let st = rt_act.core_mut().scroll.scrolls.get_mut(&chat_id).unwrap();
+        st.offset = st.max;
+        st.pin();
+    }
+    rt_act
+        .core_mut()
+        .paint
+        .present
+        .as_deref_mut()
+        .unwrap()
+        .clear_lazy_pose_arm();
+    assert_eq!(rt_act.scroll_pinned("chat-scroll"), Some(true));
+    let ba = rt_act.core().paint.present.as_deref().unwrap();
+    assert!(ba.has_active_layers() && ba.armed_pose_layer().is_none() && !ba.wants_lazy_pose_arm());
+    rt_act.wheel_event(
+        WheelEvent::new(0.0, 120.0)
+            .at(100.0, 80.0)
+            .precise(false)
+            .notch(true),
+    );
+    assert_eq!(rt_act.scroll_pinned("chat-scroll"), Some(false));
+    assert!(
+        rt_act
+            .core()
+            .paint
+            .present
+            .as_deref()
+            .unwrap()
+            .wants_lazy_pose_arm(),
+        "active-layer Notch 1 UP from stick_bottom must request lazy_pose_arm before st.offset steps",
+    );
+}
+
+#[test]
+fn non_retained_viewport_wheel_does_not_record_no_armed_layer_or_wheel_frame() {
+    fn split_view(_: &(), _: &mut Cx<()>) -> El {
+        let sidebar_rows = (0..24usize).map(|i| {
+            el().key(format!("sb-{i}"))
+                .size(90.0, 28.0)
+                .fill(if i % 2 == 0 { CARD_A } else { CARD_B })
+        });
+        let main_rows = (0..24usize).map(|i| {
+            el().key(format!("mn-{i}"))
+                .size(90.0, 28.0)
+                .fill(if i % 2 == 0 { CARD_B } else { CARD_A })
+        });
+        let spec = RetainedLayerSpec::new(RetainedLayerId(52)).with_scroll(ScrollConfig::vertical(
+            PopulatedRange::vertical(0.0, 720.0),
+            0.0,
+        ));
+        el().w_full()
+            .h_full()
+            .fill(BG)
+            .child(
+                col()
+                    .key("sidebar")
+                    .absolute(10.0, 10.0)
+                    .size(100.0, 150.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .children(sidebar_rows),
+            )
+            .child(
+                col()
+                    .key("main")
+                    .absolute(120.0, 10.0)
+                    .size(100.0, 150.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .children(main_rows)
+                    .retained_layer(spec),
+            )
+    }
+
+    let mut rt = Runtime::new((), split_view, (240.0, 190.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    assert!(rt.present_layer_content(RetainedLayerId(52)).is_some());
+    assert!(
+        rt.core()
+            .paint
+            .present
+            .as_deref()
+            .unwrap()
+            .armed_pose_layer()
+            .is_none()
+    );
+
+    let tel0 = rt.present_pose_telemetry();
+
+    // Scrolling the non-retained sidebar (both notched and precise wheel) must not attribute
+    // `wheel_frames_total` or `PoseRejectReason::NoArmedLayer` to the unarmed retained layer.
+    rt.wheel_event(
+        WheelEvent::new(0.0, -40.0)
+            .at(60.0, 80.0)
+            .precise(false)
+            .notch(true),
+    );
+    rt.wheel_event(
+        WheelEvent::new(0.0, -16.0)
+            .at(60.0, 80.0)
+            .phase(GesturePhase::Began)
+            .precise(true)
+            .notch(false),
+    );
+    let tel_after_sidebar = rt.present_pose_telemetry();
+    assert_eq!(
+        tel_after_sidebar.wheel_frames_total, tel0.wheel_frames_total,
+        "non-retained sidebar wheel must not increment wheel_frames_total",
+    );
+    assert_eq!(
+        tel_after_sidebar.rejection_count(PoseRejectReason::NoArmedLayer),
+        tel0.rejection_count(PoseRejectReason::NoArmedLayer),
+        "non-retained sidebar wheel must not record PoseRejectReason::NoArmedLayer",
+    );
+    assert!(
+        !rt.core()
+            .paint
+            .present
+            .as_deref()
+            .unwrap()
+            .wants_lazy_pose_arm(),
+    );
+
+    // Scrolling the retained main viewport still records `NoArmedLayer` once and requests arming.
+    rt.wheel_event(
+        WheelEvent::new(0.0, -16.0)
+            .at(170.0, 80.0)
+            .phase(GesturePhase::Began)
+            .precise(true)
+            .notch(false),
+    );
+    let tel_after_main = rt.present_pose_telemetry();
+    assert_eq!(tel_after_main.wheel_frames_total, tel0.wheel_frames_total + 1);
+    assert_eq!(
+        tel_after_main.rejection_count(PoseRejectReason::NoArmedLayer),
+        tel0.rejection_count(PoseRejectReason::NoArmedLayer) + 1,
+    );
+    assert!(
+        rt.core()
+            .paint
+            .present
+            .as_deref()
+            .unwrap()
+            .wants_lazy_pose_arm(),
     );
 }

@@ -198,6 +198,15 @@ impl Renderer {
         #[cfg(not(feature = "media"))]
         let (surface_count, mut h1, mut h2) = (0u32, 0u64, 0u64);
         let layers = &self.layers;
+        let ba_bits = match self.breakers.blur_atlas {
+            breaker::Health::Untried => 0u64,
+            breaker::Health::Checking { .. } => 1,
+            breaker::Health::Working => 2,
+            breaker::Health::Broken => 3,
+        };
+        if ba_bits != 0 {
+            mix_u64(&mut h1, &mut h2, 0x4241_5f48 ^ ba_bits);
+        }
         let has_retained_effects = !layers.pending_masks.is_empty()
             || !layers.pending_scroll_fade_blurs.is_empty()
             || !layers.tiled.active.is_empty()
@@ -489,6 +498,7 @@ impl Renderer {
                 opacity,
                 blend: i.layer_blend(),
                 blend_mode: i.layer_blend_mode(),
+                isolated: i.layer_isolated(),
                 blur,
                 blur_atlas: false,
                 shader,
@@ -546,6 +556,7 @@ impl Renderer {
                         (e[2] + grow).min(l.frame[2] + grow + rx + dsl),
                         (e[3] + grow).min(l.frame[3] + grow + ry + dst),
                     ];
+                    let pad = super::plan::BUCKET as f32;
                     if clamped[2] > clamped[0]
                         && clamped[3] > clamped[1]
                         && grow == 0.0
@@ -555,10 +566,10 @@ impl Renderer {
                         && dst == 0.0
                         && dsr == 0.0
                         && dsb == 0.0
-                        && e[0] >= 0.0
-                        && e[1] >= 0.0
-                        && e[2] <= viewport.0 as f32
-                        && e[3] <= viewport.1 as f32
+                        && e[0] >= -pad
+                        && e[1] >= -pad
+                        && e[2] <= viewport.0 as f32 + pad
+                        && e[3] <= viewport.1 as f32 + pad
                     {
                         e
                     } else {

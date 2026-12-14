@@ -205,7 +205,10 @@ impl Renderer {
         draws: &[rune_media::native_surface::SurfaceDraw],
         done: impl FnOnce() + Send + 'static,
     ) {
-        if draws.is_empty() || self.surfaces.is_some() || self.surfaces_building.is_some() {
+        if !draws.iter().any(|d| d.surface.latest().is_some())
+            || self.surfaces.is_some()
+            || self.surfaces_building.is_some()
+        {
             return;
         }
         let mut extra = Vec::new();
@@ -264,8 +267,14 @@ impl Renderer {
     #[cfg(target_os = "windows")]
     pub fn set_punched_surfaces(&mut self, keys: Vec<usize>) {
         #[cfg(feature = "media")]
-        if let Some(s) = &mut self.surfaces {
-            s.set_punched(keys);
+        {
+            self.surface_content_gen = self.surface_content_gen.wrapping_add(1);
+            if let Some(blur) = &mut self.backdrop_blur {
+                blur.prepared_prefix_sig = None;
+            }
+            if let Some(s) = &mut self.surfaces {
+                s.set_punched(keys);
+            }
         }
         #[cfg(not(feature = "media"))]
         let _ = keys;
@@ -300,11 +309,16 @@ impl Renderer {
         };
         if built.is_some() {
             self.surfaces_building = None;
+            self.surface_content_gen = self.surface_content_gen.wrapping_add(1);
+            if let Some(blur) = &mut self.backdrop_blur {
+                blur.prepared_prefix_sig = None;
+            }
         }
         if self.surfaces.is_none() && self.surfaces_building.is_some() {
             return;
         }
-        if (!draws.is_empty() || built.is_some()) && self.surfaces.is_none() {
+        let any_frame = draws.iter().any(|d| d.surface.latest().is_some());
+        if (any_frame || built.is_some()) && self.surfaces.is_none() {
             let mut surfaces = built.unwrap_or_else(|| {
                 rune_media::native_surface::SurfaceRenderer::new(device, self.format)
             });
@@ -337,6 +351,12 @@ impl Renderer {
                 s.add_plus_lighter(device, layer_fmt);
             }
             s.prepare(device, queue, draws, viewport);
+            if !s.changed_before_instances().is_empty() {
+                self.surface_content_gen = self.surface_content_gen.wrapping_add(1);
+                if let Some(blur) = &mut self.backdrop_blur {
+                    blur.prepared_prefix_sig = None;
+                }
+            }
             self.invalidate_layers_for_changed_surfaces();
         } else if let Some(importer) = &mut self.surface_importer {
             importer.prune_stale();
@@ -619,8 +639,10 @@ fn batch_tables_tail(
     mut start: u32,
     mut bind: BatchBind,
 ) {
-    kinds.extend(instances[from..].iter().map(RunKind::of));
-    for (offset, instance) in instances[from..].iter().enumerate() {
+    let tail = &instances[from..];
+    kinds.reserve(tail.len());
+    for (offset, instance) in tail.iter().enumerate() {
+        kinds.push(RunKind::of(instance));
         let i = from + offset;
         let Some(kind) = instance.kind() else {
             continue;
@@ -632,14 +654,20 @@ fn batch_tables_tail(
             | Kind::Gradient
             | Kind::Segment
             | Kind::Triangle
-            | Kind::LayerEnd
             | Kind::Dashed
             | Kind::Radial => continue,
+            Kind::LayerEnd => match bind {
+                BatchBind::Glyph(_) => Some(BatchBind::Image(0)),
+                BatchBind::Image(_) => continue,
+            },
             Kind::Layer => {
                 if first_layer.is_none() {
                     *first_layer = Some(i as u32);
                 }
-                continue;
+                match bind {
+                    BatchBind::Glyph(_) => Some(BatchBind::Image(0)),
+                    BatchBind::Image(_) => continue,
+                }
             }
             Kind::Effect | Kind::BackdropBlur => {
                 effects.push((i as u32, *instance));

@@ -11,6 +11,16 @@ static NEXT_ISLAND_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) type OnIslandReady = Box<dyn FnMut(&crate::WindowHandle) + Send>;
 pub(crate) type OnIslandFrameDrawn<S> = Box<dyn FnMut(&crate::Runtime<S>) + Send>;
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) type OnIslandFrameEncoded = Box<dyn FnMut(&crate::FrameEncoded) + Send>;
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) type OnIslandFrameStage =
+    (Option<crate::FrameGate>, Box<dyn FnMut(&crate::FrameStageEvent) + Send>);
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) type OnIslandFrameObservation =
+    (crate::FrameGate, Box<dyn FnMut(crate::FrameObservation<'_>) + Send>);
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) type RedrawKey<S> = Box<dyn Fn(&S) -> u64 + Send>;
 
 pub(crate) struct IslandControl {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -57,13 +67,16 @@ impl IslandControl {
     pub(crate) fn mark_mounted(&self, mounted: bool) {
         if mounted {
             *crate::sync::lock_unpoisoned(&self.error) = None;
+        } else {
+            *self.wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
         self.mounted.store(mounted, Ordering::Release);
     }
 
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown"), test)), allow(dead_code))]
     pub(crate) fn fail(&self, err: impl Into<String>) {
         *crate::sync::lock_unpoisoned(&self.error) = Some(err.into());
+        *self.wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.mounted.store(false, Ordering::Release);
     }
 
@@ -146,6 +159,29 @@ impl IslandHandle {
         self.inner.notify();
     }
 
+    /// Samples this web island's memory footprint on demand (GPU resources, configured canvas
+    /// surface, per-island CPU runtime estimate, and sharing flags).
+    ///
+    /// App-wide shared resources (`IslandMemory::shared`) are reported once on
+    /// [`crate::AppHandle::memory`] and omitted (`None`) here so summing the primary app and its
+    /// sibling islands never double-counts. Returns `None` on native targets, before this island
+    /// mounts, or after [`Self::unmount`]. Costs nothing on frames where it is not called. If
+    /// called re-entrantly while a frame is actively drawing, falls back to the last published
+    /// snapshot (if any).
+    pub fn memory(&self) -> Option<super::IslandMemory> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            if !self.is_mounted() {
+                return None;
+            }
+            crate::platform::web::sample_island_memory(self.inner.id())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            None
+        }
+    }
+
     /// Unmounts this island from its `<canvas>`, releasing its listeners, `ResizeObserver`,
     /// frame wakes, surface, and `[data-rune-a11y]` mirror while leaving sibling islands alive.
     /// Safe to call multiple times or before the island finishes mounting.
@@ -170,6 +206,7 @@ pub struct WebIsland<S: 'static> {
     pub(crate) size: (f32, f32),
     pub(crate) fit_content_height: bool,
     pub(crate) transparent: bool,
+    pub(crate) cpu_first: Option<crate::CpuFirst>,
     pub(crate) click_through_empty: bool,
     pub(crate) preserve_host_focus: bool,
     pub(crate) on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
@@ -177,6 +214,10 @@ pub struct WebIsland<S: 'static> {
     pub(crate) on_focus_exit: Option<fn(&mut S, crate::FocusExit, &mut Tx)>,
     pub(crate) on_ready: Option<OnIslandReady>,
     pub(crate) on_frame_drawn: Option<OnIslandFrameDrawn<S>>,
+    pub(crate) on_frame_encoded: Option<OnIslandFrameEncoded>,
+    pub(crate) on_frame_stage: Option<OnIslandFrameStage>,
+    pub(crate) on_frame_observation: Option<OnIslandFrameObservation>,
+    pub(crate) redraw_key: Option<RedrawKey<S>>,
 }
 
 impl<S: 'static> WebIsland<S> {
@@ -189,6 +230,7 @@ impl<S: 'static> WebIsland<S> {
             size: (640.0, 480.0),
             fit_content_height: false,
             transparent: false,
+            cpu_first: None,
             click_through_empty: false,
             preserve_host_focus: false,
             on_key: None,
@@ -196,6 +238,10 @@ impl<S: 'static> WebIsland<S> {
             on_focus_exit: None,
             on_ready: None,
             on_frame_drawn: None,
+            on_frame_encoded: None,
+            on_frame_stage: None,
+            on_frame_observation: None,
+            redraw_key: None,
         }
     }
 
@@ -219,6 +265,19 @@ impl<S: 'static> WebIsland<S> {
     /// Composite the island's canvas transparently over the page.
     pub fn transparent(mut self, transparent: bool) -> Self {
         self.transparent = transparent;
+        self
+    }
+
+    /// Controls whether this island uses Rune's CPU 2D canvas renderer ([`crate::CpuFirst::Only`])
+    /// instead of starting on WebGPU/WebGL2.
+    ///
+    /// When unset, inherits the owning [`crate::App`]'s [`crate::App::cpu_first`] setting;
+    /// `globalThis.RUNE_CPU_FIRST` overrides both without a rebuild. Because HTML permanently locks
+    /// a `<canvas>` to its first context type (`2d` vs `webgpu`/`webgl2`) and `2d` `alpha` mode,
+    /// remounting an island with a different renderer or transparency mode requires a fresh
+    /// `<canvas>` element.
+    pub fn cpu_first(mut self, mode: crate::CpuFirst) -> Self {
+        self.cpu_first = Some(mode);
         self
     }
 
@@ -270,4 +329,137 @@ impl<S: 'static> WebIsland<S> {
         self.on_frame_drawn = Some(Box::new(f));
         self
     }
+
+    /// Runs on the UI thread after each drawn frame of this island with its frame report
+    /// (`FrameEncoded::window` identifies this island's `canvas_id`), like
+    /// [`crate::App::on_frame_encoded`].
+    pub fn on_frame_encoded(
+        mut self,
+        f: impl FnMut(&crate::FrameEncoded) + Send + 'static,
+    ) -> Self {
+        self.on_frame_encoded = Some(Box::new(f));
+        self
+    }
+
+    /// Runs on the UI thread at each CPU wall-time stage boundary of this island's startup and
+    /// frames (`FrameStageEvent::window` identifies this island's `canvas_id`), like
+    /// [`crate::App::on_frame_stage`].
+    ///
+    /// Replaces any prior `on_frame_stage` or `on_frame_stage_when` callback on this island
+    /// without affecting [`Self::on_frame_observation_when`].
+    pub fn on_frame_stage(
+        mut self,
+        f: impl FnMut(&crate::FrameStageEvent) + Send + 'static,
+    ) -> Self {
+        self.on_frame_stage = Some((None, Box::new(f)));
+        self
+    }
+
+    /// Like [`Self::on_frame_stage`], but only activates when `gate` is enabled at scope entry,
+    /// like [`crate::App::on_frame_stage_when`].
+    ///
+    /// Replaces any prior `on_frame_stage` or `on_frame_stage_when` callback on this island
+    /// without affecting [`Self::on_frame_observation_when`].
+    pub fn on_frame_stage_when(
+        mut self,
+        gate: crate::FrameGate,
+        f: impl FnMut(&crate::FrameStageEvent) + Send + 'static,
+    ) -> Self {
+        self.on_frame_stage = Some((Some(gate), Box::new(f)));
+        self
+    }
+
+    /// Runs on the UI thread for both stage boundaries and finished frame reports of this island
+    /// whenever `gate` is enabled at redraw entry, like
+    /// [`crate::App::on_frame_observation_when`].
+    ///
+    /// Keeps any independent [`Self::on_frame_encoded`] / [`Self::on_frame_stage`] callbacks on
+    /// this island unaffected.
+    pub fn on_frame_observation_when(
+        mut self,
+        gate: crate::FrameGate,
+        f: impl FnMut(crate::FrameObservation<'_>) + Send + 'static,
+    ) -> Self {
+        self.on_frame_observation = Some((gate, Box::new(f)));
+        self
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn take_frame_encoded(&mut self) -> Option<crate::frame::encoded::OnFrameEncoded> {
+        self.on_frame_encoded.take().map(|mut f| {
+            Box::new(move |e: &crate::FrameEncoded| f(e)) as crate::frame::encoded::OnFrameEncoded
+        })
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn take_window_observability(&mut self) -> crate::frame::stage::WindowObservability {
+        let on_frame_stage = self.on_frame_stage.take().map(|(gate, mut f)| {
+            crate::frame::stage::StageRegistration {
+                gate,
+                hook: Box::new(move |e: &crate::FrameStageEvent| f(e)),
+            }
+        });
+        let on_frame_observation = self.on_frame_observation.take().map(|(gate, mut f)| {
+            crate::frame::stage::ObservationRegistration {
+                gate,
+                hook: Box::new(move |e: crate::FrameObservation<'_>| f(e)),
+            }
+        });
+        crate::frame::stage::WindowObservability {
+            on_frame_stage,
+            on_frame_observation,
+            ..Default::default()
+        }
+    }
+
+    /// Redraw this island on shared-state changes only when the hashed value returned by `f`
+    /// changes (selector-style).
+    ///
+    /// When configured, mutations to shared state `S` from sibling islands or
+    /// [`crate::AppHandle::update`] skip invalidating and redrawing this island whenever `f(&S)`
+    /// hashes to the same value it had at this island's last committed frame. Local input,
+    /// resizes, animations, and explicit [`IslandHandle::request_redraw`] calls still redraw
+    /// normally. When unset, any shared-state mutation re-evaluates the view and skips
+    /// presentation when the drawn frame is unchanged.
+    pub fn redraw_when<K: std::hash::Hash>(
+        mut self,
+        f: impl Fn(&S) -> K + Send + 'static,
+    ) -> Self {
+        self.redraw_key = Some(Box::new(move |s| crate::memo::hash_of(&f(s))));
+        self
+    }
 }
+
+/// Routing target for an incoming browser `WindowEvent` identified by its `WindowId`.
+///
+/// Distinguishes live sibling islands, the active primary window, and stale events arriving for a
+/// closed island or retired primary window so stale events are never misrouted to the primary
+/// canvas.
+#[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown"), test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebWindowEventTarget {
+    Island,
+    Primary,
+    Stale,
+}
+
+/// Classifies an incoming browser `WindowEvent` by whether its `window_id` belongs to a live
+/// sibling island, the active primary window, or a closed/stale window.
+#[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown"), test)), allow(dead_code))]
+pub(crate) fn classify_web_window_event<Id: Copy + Eq>(
+    is_live_island: bool,
+    primary_window_id: Option<Id>,
+    event_window_id: Id,
+) -> WebWindowEventTarget {
+    if is_live_island {
+        WebWindowEventTarget::Island
+    } else if primary_window_id == Some(event_window_id) {
+        WebWindowEventTarget::Primary
+    } else {
+        WebWindowEventTarget::Stale
+    }
+}
+
+#[cfg(test)]
+#[path = "web_island_tests.rs"]
+mod tests;

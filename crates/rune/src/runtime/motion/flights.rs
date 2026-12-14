@@ -5,13 +5,26 @@ pub(in crate::runtime) use super::launches::{Launches, VisibleRect};
 use super::launches::{Airborne, LaunchEffect, LaunchPhase, Launched};
 use super::*;
 
+/// A poll can insert or remove rows before input commits in the same frame.
+/// Layout belongs to the current nodes, but the source's rect and its parent's
+/// clip still belong to the last paint. Never borrow a different node's slot.
+fn painted_source(tree: &types::TreeState, paint: &paint_state::PaintState, i: usize, scale: f32) -> Option<([f32; 4], [f32; 4])> {
+    let built = |j: usize| {
+        let id = tree.nodes[j].id;
+        if tree.built_ids.get(j) == Some(&id) { Some(j) } else { tree.built_ids.iter().position(|&old| old == id) }
+    };
+    let rect = *paint.drawn.get(built(i)?)?;
+    let parent = tree.nodes[i].parent().and_then(built);
+    let clip = screen_clip_of(parent, &paint.inh_scratch, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch);
+    Some((rect, clip.map(|v| v / scale)))
+}
+
 impl tracks::MotionState {
     /// Starts the text flights and launches handlers asked for this frame.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn capture_flights(
         &mut self,
-        nodes: &[Node],
-        tables: &types::NodeTables,
+        tree: &types::TreeState,
         paint: &mut paint_state::PaintState,
         text: &mut TextSystem,
         scale: f32,
@@ -21,10 +34,10 @@ impl tracks::MotionState {
         tx: &mut Tx,
     ) {
         for (source, target) in tx.take_cold(|cold| &mut cold.text_flights) {
-            self.capture_text_flight(nodes, tables, paint, text, scale, viewport, t, source, target);
+            self.capture_text_flight(tree, paint, text, scale, viewport, t, source, target);
         }
         for (source, target, gate) in tx.take_cold(|cold| &mut cold.launches) {
-            self.capture_launch(nodes, tables, paint, scale, viewport, source, target, gate, tracing);
+            self.capture_launch(tree, paint, scale, viewport, source, target, gate, tracing);
         }
     }
 
@@ -109,7 +122,18 @@ impl tracks::MotionState {
         let old = std::mem::replace(&mut self.matched, current);
         // Under Reduce Motion the old one exits and the new one enters, each by its own
         // transition (a crossfade in place) and with the parents it leaves or enters with.
-        if instant || tx.commit.lands() || reduced_motion { return; }
+        if instant || tx.commit.lands() { return; }
+        if reduced_motion {
+            for (key, from) in old.into_iter().rev() {
+                if let Some(i) = matched_arrival_index(&by_id, &key, from, nodes, tree, scene) {
+                    let token = matched_flight_anim(&nodes[i], tx).token;
+                    if token != 0 {
+                        scene.bind_reduced_match_completion(nodes[i].id, token);
+                    }
+                }
+            }
+            return;
+        }
         // While both trees are available, a pending input launch whose source left with a paired
         // element moves its placeholder receiver to the arriving input (committing at takeoff), and
         // an already-airborne launch whose bubble stays live carries its guard across card re-matches.
@@ -166,13 +190,7 @@ impl tracks::MotionState {
                 None
             };
             let row = built.get(&from).and_then(|&k| paint.row_dy.get(k)).copied().unwrap_or(0.0);
-            let flight_anim: Anim = nodes[i]
-                .matched_motion
-                .as_deref()
-                .copied()
-                .or_else(|| tx.motion.map(MotionSource::anim))
-                .or_else(|| nodes[i].matched.as_ref().and_then(|m| m.1).map(Anim::from))
-                .unwrap_or_else(|| Anim::from(crate::tok::motion::REFLOW));
+            let flight_anim = matched_flight_anim(&nodes[i], tx);
             let rest_fill = tree.nodes[from_i].vis.fill;
             let fill = if scene.store().is_animating(from, P_FILL) { scene.get(from, P_FILL).unwrap_or(rest_fill) } else { rest_fill };
             let opacity = scene.get(from, prop::OPACITY);
@@ -242,11 +260,11 @@ impl tracks::MotionState {
             let live = |p: crate::live::Property| nodes[i].live.iter().any(|b| b.property == p);
             if fill != nodes[i].vis.fill && !live(crate::live::Property::Fill) {
                 scene.set(to, P_FILL, fill);
-                scene.animate(to, P_FILL, nodes[i].vis.fill, flight_anim);
+                scene.animate(to, P_FILL, nodes[i].vis.fill, Anim { token: 0, ..flight_anim });
             }
             if let Some(o) = opacity.filter(|&o| o != nodes[i].vis.opacity) && !live(crate::live::Property::Opacity) {
                 scene.set(to, prop::OPACITY, o);
-                scene.animate(to, prop::OPACITY, nodes[i].vis.opacity, flight_anim);
+                scene.animate(to, prop::OPACITY, nodes[i].vis.opacity, Anim { token: 0, ..flight_anim });
             }
             // Its content mounted with it and flies as part of what was seen, so none of it fades
             // in on its own (each fresh level under a present parent otherwise would).
@@ -270,8 +288,7 @@ impl tracks::MotionState {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn capture_text_flight(
         &mut self,
-        nodes: &[Node],
-        tables: &types::NodeTables,
+        tree: &types::TreeState,
         paint: &mut paint_state::PaintState,
         text: &mut TextSystem,
         scale: f32,
@@ -280,11 +297,12 @@ impl tracks::MotionState {
         source: String,
         target: String,
     ) {
+        let nodes = &tree.nodes;
         let Some((i, n)) = nodes.iter().enumerate().find(|(_, n)| crate::flight::selects(&source, &n.path, n.key.as_deref())) else { return };
-        let (Some(spec), Some(laid), Some(r)) = (&n.text(), &n.text_layout(), paint.drawn.get(i)) else { return };
+        let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return };
+        let Some((r, clip)) = painted_source(tree, paint, i, scale) else { return };
         if spec.redacted || spec.display_str(n.input.as_deref()).is_empty() { return; }
-        let (rect, origin) = text_extent(tables.node_inset(n), spec, laid.view(), *r, scale);
-        let clip = screen_clip_of(n.parent(), &paint.inh_scratch, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch).map(|v| v / scale);
+        let (rect, origin) = text_extent(tree.tables.node_inset(n), spec, laid.view(), r, scale);
         let clip = [rect.x.max(clip[0]).max(0.0), rect.y.max(clip[1]).max(0.0),
             (rect.x + rect.w).min(clip[2]).min(viewport.0), (rect.y + rect.h).min(clip[3]).min(viewport.1)];
         if rect.w <= 0.0 || clip[2] <= clip[0] || clip[3] <= clip[1] { return; }
@@ -317,8 +335,7 @@ impl tracks::MotionState {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn capture_launch(
         &mut self,
-        nodes: &[Node],
-        tables: &types::NodeTables,
+        tree: &types::TreeState,
         paint: &paint_state::PaintState,
         scale: f32,
         viewport: (f32, f32),
@@ -327,6 +344,7 @@ impl tracks::MotionState {
         gate: Option<crate::Live<f32>>,
         tracing: bool,
     ) {
+        let nodes = &tree.nodes;
         let Some((i, n)) = nodes.iter().enumerate().find(|(_, n)| crate::flight::selects(&source, &n.path, n.key.as_deref())) else {
             self.launches.push_trace(tracing, LaunchTraceEvent {
                 ev: "miss",
@@ -350,10 +368,10 @@ impl tracks::MotionState {
             }
         };
         let found = (i..nodes.len()).take_while(|&j| j == i || within(j)).find_map(|j| {
-            let (Some(spec), Some(laid), Some(r)) = (&nodes[j].text(), &nodes[j].text_layout(), paint.drawn.get(j)) else { return None };
+            let (Some(spec), Some(laid)) = (&nodes[j].text(), &nodes[j].text_layout()) else { return None };
+            let (r, raw_clip) = painted_source(tree, paint, j, scale)?;
             if r[2] <= 0.0 || r[3] <= 0.0 { return None; }
-            let (_, origin) = text_extent(tables.node_inset(&nodes[j]), spec, laid.view(), *r, scale);
-            let raw_clip = screen_clip_of(nodes[j].parent(), &paint.inh_scratch, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch).map(|v| v / scale);
+            let (_, origin) = text_extent(tree.tables.node_inset(&nodes[j]), spec, laid.view(), r, scale);
             let has_clip = raw_clip[0] > -1e4 || raw_clip[1] > -1e4 || raw_clip[2] < 1e4 || raw_clip[3] < 1e4;
             let from_clip = has_clip.then_some([
                 raw_clip[0].max(0.0),
@@ -382,7 +400,8 @@ impl tracks::MotionState {
             }
             return;
         };
-        self.launches.wait(if n.text().is_some() { n.id } else { src_id }, target, origin, from_clip, source_rect, gate, tracing);
+        // The keyed source owns the fill even when its text lives in a child.
+        self.launches.wait(if n.text().is_some() { n.id } else { src_id }, target, origin, from_clip, source_rect, n.vis.launch_fill, gate, tracing);
     }
 
     /// `Tx::launch`, in the commit: each destination that just mounted starts with its first
@@ -411,7 +430,7 @@ impl tracks::MotionState {
         let index: HashMap<NodeId, usize> = tree.nodes.iter().enumerate().map(|(k, n)| (n.id, k)).collect();
         let built: HashMap<NodeId, usize> = tree.built_ids.iter().enumerate().map(|(k, &id)| (id, k)).collect();
         for mount in mounts {
-            let LaunchEffect::Mount { attempt, source, receiver, target, from, from_clip, source_rect, gate } = mount;
+            let LaunchEffect::Mount { attempt, source, receiver, target, from, from_clip, source_rect, from_fill, gate } = mount;
             let Some(i) = nodes.iter().position(|n| crate::flight::selects(&target, &n.path, n.key.as_deref())) else {
                 self.launches.miss(attempt, "target_not_found", tracing);
                 continue;
@@ -469,10 +488,10 @@ impl tracks::MotionState {
             let start = MRect::new(at(0), at(1), w, h);
             let spring = tx.motion.map_or(crate::tok::motion::REFLOW, MotionSource::spring);
             scene.launch(to, start, LayoutAnim::new(spring).screen());
-            // Its own fill fades in on the flight's spring: the words lead, the box follows.
+            // By default the words lead and the box fades in behind them.
             let fill = nodes[i].vis.fill;
             if fill.a > 0.0 {
-                scene.set(to, P_FILL, fill.alpha(0.0));
+                scene.set(to, P_FILL, from_fill.unwrap_or_else(|| fill.alpha(0.0)));
                 scene.animate(to, P_FILL, fill, spring);
             }
             self.flying.retain(|f| f.0 != to);
@@ -743,6 +762,15 @@ fn keyed_path(nodes: &[Node], ancestor: usize, node: usize) -> Vec<Option<&str>>
     }
     keys.reverse();
     keys
+}
+
+fn matched_flight_anim(node: &Node, tx: &Tx) -> Anim {
+    node.matched_motion
+        .as_deref()
+        .copied()
+        .or_else(|| tx.motion.map(MotionSource::anim))
+        .or_else(|| node.matched.as_ref().and_then(|m| m.1).map(Anim::from))
+        .unwrap_or_else(|| Anim::from(crate::tok::motion::REFLOW))
 }
 
 #[cfg(test)]

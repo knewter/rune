@@ -10,7 +10,7 @@ impl VirtualList {
     /// The item index range intersecting the scroll viewport (`offset .. offset + viewport`).
     pub fn visible_range(&self, offset: f64, pinned: bool) -> Range<usize> {
         if self.row_count() == 0 { return 0..0; }
-        let max = self.max_offset();
+        let max = self.camera_max_offset();
         let offset = if pinned { max } else { offset.clamp(0.0, max) };
         let pad = self.pad_start_f64();
         let start = self.extents.first_ending_after_with_pad(pad, offset);
@@ -41,13 +41,13 @@ impl VirtualList {
         if lead + trail >= vp {
             return crate::el::VisibleRows::default();
         }
-        let top = f64::from(self.top);
+        let top = self.top;
         // Preserve negative top rubber-band overscroll offsets so `[vis_start, vis_end]` tracks
         // the true visible content window instead of over-reporting clipped trailing rows.
         let scroll = if scroll_offset.is_finite() { scroll_offset } else { 0.0 };
-        let raw_list_start = if self.nested {
+        let raw_list_start = if self.nested || (!self.sole_scroll_child && self.tail > 0.0) {
             if pinned {
-                self.extent() + f64::from(self.tail) - vp
+                self.extent() + self.tail - vp
             } else {
                 scroll - top
             }
@@ -89,15 +89,15 @@ impl VirtualList {
     /// keys shown last commit), unpinned lists mount at most [`INDEXED_BUDGET`] of new rows per
     /// side beyond the viewport while pinned lists mount their full end window; see
     /// [`Self::select_with`] for freshly mounted/restored pinned overscan deferral.
-    #[cfg(test)] pub fn select(&mut self, offset: f64, pinned: bool, budget: Option<&HashSet<String>>) {
+    #[cfg(test)] pub fn select(&mut self, offset: f64, pinned: bool, budget: Option<&HashSet<RowKey>>) {
         self.select_with(offset, pinned, budget.map_or(SelectBudget::None, SelectBudget::Scroll), true);
     }
 
     /// Keeps the items mounted now (clamped to the list), sets the anchor for `offset` as
     /// [`select_with`](Self::select_with) does, and re-derives the space before and after them.
     pub fn hold(&mut self, offset: f64, pinned: bool) {
-        let max = self.max_offset();
-        let offset = if pinned { max } else { offset.min(max) };
+        let max = self.camera_max_offset();
+        let offset = if pinned { max } else if self.passed { offset } else { offset.min(max) };
         let disable = pinned || self.passed || self.no_anchor;
         self.anchor_offset = (!disable).then_some(offset);
         self.anchor = if disable { None } else { self.anchor_at(offset) };
@@ -136,7 +136,7 @@ impl VirtualList {
 
     /// The rows within the overscan around `offset`: rows ending at or before its start go,
     /// rows starting before its end stay.
-    pub(super) fn overscan(&self, offset: f64) -> (usize, usize) {
+    pub(crate) fn overscan(&self, offset: f64) -> (usize, usize) {
         let (pad, vp) = (self.pad_start_f64(), f64::from(self.viewport));
         let overscan = f64::from(self.overscan_vp());
         let lo = offset - vp * overscan;
@@ -150,7 +150,9 @@ impl VirtualList {
     pub(crate) fn spare(&self, offset: f64, pinned: bool) -> f32 {
         if pinned || self.keys.is_empty() { return 0.0; }
         let cur = self.mounted_row_range();
-        let (start, end) = self.overscan(offset.min(self.max_offset()));
+        let passed = self.passed || (!self.sole_scroll_child && offset >= self.extent());
+        let clamped = if passed { offset } else { offset.min(self.camera_max_offset()) };
+        let (start, end) = self.overscan(clamped);
         let above = self.prefix(start.min(cur.end)) - self.prefix(cur.start.min(start));
         let below = self.row_end(cur.end) - self.row_end(end.max(cur.start).min(cur.end));
         (above.max(0.0) + below.max(0.0)) as f32
@@ -172,6 +174,17 @@ impl VirtualList {
         if self.viewport > 0.0 && self.has_deferred_overscan_fill() {
             return true;
         }
+        // A shared-viewport list scrolled past its trailing overscan still holding mounted rows
+        // (or a pinned header) must request a window pass so those offscreen rows evict cleanly.
+        if !self.sole_scroll_child
+            && (self.passed || offset >= self.extent())
+            && (cur.start < cur.end || self.pinned_header.is_some())
+        {
+            let (want_start, want_end) = self.overscan(offset);
+            if want_start >= want_end {
+                return true;
+            }
+        }
         let (pad, vp) = (f64::from(self.pad_start()), f64::from(self.viewport));
         let edge = vp * f64::from(self.edge_vp());
         let top = pad + self.row_end(cur.start.min(rows));
@@ -186,7 +199,8 @@ impl VirtualList {
         let rows = self.row_count();
         if rows == 0 { return false; }
         let cur = self.mounted_row_range();
-        let offset = if pinned { self.max_offset() } else { offset.min(self.max_offset()) };
+        let passed = self.passed || (!self.sole_scroll_child && offset >= self.extent());
+        let offset = if pinned { self.camera_max_offset() } else if passed { offset } else { offset.min(self.camera_max_offset()) };
         let (pad, vp) = (f64::from(self.pad_start()), f64::from(self.viewport));
         let prev_end = pad + self.row_end(cur.start.min(rows));
         (cur.start > 0 && offset < prev_end)
@@ -204,10 +218,12 @@ impl VirtualList {
         if self.keys.is_empty() { return 0; }
         let cur = self.mounted_row_range();
         let (start, end) = if pinned {
-            let (start, end) = self.overscan(self.max_offset());
+            let (start, end) = self.overscan(self.camera_max_offset());
             (self.pinned_window_start(start, end), end)
         } else {
-            self.overscan(offset.min(self.max_offset()))
+            let passed = self.passed || (!self.sole_scroll_child && offset >= self.extent());
+            let clamped = if passed { offset } else { offset.min(self.camera_max_offset()) };
+            self.overscan(clamped)
         };
         let mounted = cur.end.min(end).saturating_sub(cur.start.max(start));
         end.saturating_sub(start) - mounted

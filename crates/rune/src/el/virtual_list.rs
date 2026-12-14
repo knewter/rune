@@ -1,5 +1,6 @@
 //! Virtual row bookkeeping. Only geometry outside the mounted window is estimated.
 
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -21,18 +22,39 @@ mod reconcile;
 mod rekey;
 mod row_key;
 mod sections;
+mod splice;
 mod sticky;
+mod undo;
 mod window;
 pub use anchor::ScrollAnchor;
-pub(crate) use axis::{VirtualAxis, VirtualGridSpec, child_bounds, child_bounds_x, gap_x, gap_y, grid_gaps, height_bound, resolve_horizontal, width_bound};
+pub(crate) use axis::{VirtualAxis, VirtualGridSpec, child_bounds, child_bounds_styles, child_bounds_x, child_bounds_x_styles, gap_x, gap_y, grid_gaps, height_bound, resolve_horizontal, width_bound};
 pub(crate) use sections::{GridFullRow, GridRowMap};
 pub(crate) use extent_index::RowExtentIndex;
-pub(crate) use heights::{KnownHeightsKey, VirtualParkEnv, norm_f32_bits};
+pub(crate) use heights::{KnownHeightsKey, VirtualParkEnv, norm_f32_bits, norm_f64_bits};
 pub(crate) use mounted::{OverscanFill, SelectBudget};
 use opt_extent::OptExtent;
 use places::Places;
 pub(crate) use reconcile::{ExactNeed, SyncContext};
-pub(crate) use row_key::RowKey;
+pub(crate) use row_key::{RowKey, RowKeySet};
+pub(crate) use undo::VirtualListUndo;
+
+/// How an index-built virtual list ([`El::virtual_rows`](crate::El::virtual_rows),
+/// [`El::virtual_cols`](crate::El::virtual_cols), or [`El::virtual_grid`](crate::El::virtual_grid))
+/// fills its offscreen overscan window after mounting the visible viewport.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum VirtualFill {
+    /// Mount the full target window (viewport plus overscan) in one commit with no follow-up
+    /// fill frames. Best for short or inexpensive lists that should settle in a single frame.
+    Eager,
+    /// Mount the visible viewport plus a small guard on the first frame, then progressively fill
+    /// offscreen overscan over follow-up frames until the target window is populated (default).
+    #[default]
+    Budgeted,
+    /// Mount the visible viewport plus a small guard on the first frame and stop, scheduling zero
+    /// idle fill frames. Offscreen overscan tops up within budget on subsequent scroll, input, or
+    /// animation frames and commits whenever scrolling reaches the overscan edge.
+    Lazy,
+}
 
 /// Logical offset / spacer threshold (points, `2^17`) beyond which non-nested vertical
 /// growth-row virtual lists rebase Taffy padding to window-local coordinates and cancel wide
@@ -47,13 +69,13 @@ pub(crate) const VIRTUAL_REBASE_THRESHOLD: f64 = 131_072.0;
 /// overscan above the viewport.
 pub(crate) const SCENE_ORIGIN_SPAN: f64 = 4_096.0;
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct VirtualList {
     /// Row keys in order; replace them with [`VirtualList::set_keys_deduping`].
-    pub keys: Vec<RowKey>,
+    pub keys: VecDeque<RowKey>,
     places: Places,
     /// Each row's measured height, once it has been laid out, in `keys` order.
-    measured: Vec<OptExtent>,
+    measured: VecDeque<OptExtent>,
     /// Each row's app-supplied known height (`El::virtual_row_heights`), in `keys` order; stays
     /// empty (zero allocations) when no known heights are supplied.
     known: Vec<OptExtent>,
@@ -65,14 +87,16 @@ pub(crate) struct VirtualList {
     /// (zero allocations) until a row opts out.
     row_no_anchor: Vec<bool>,
     /// The commit each row in `keys` first appeared in.
-    born: Vec<u64>,
+    born: VecDeque<u64>,
+    /// Pooled scratch buffers for bounded [`Self::try_splice_rekey`] edits.
+    splice_scratch: splice::SpliceScratch,
     /// `keys` changed since the frame began ([`VirtualList::frame_begins`]).
     keys_fresh: bool,
     /// The last change to `keys` kept a row the reader could see.
     held: bool,
     /// Rows mounted with their insertion transition and not yet drawn; the runtime lands the
     /// ones that drew nothing (`runtime/unseen_presence.rs`).
-    pub entering: HashSet<String>,
+    pub entering: RowKeySet,
     /// Chunked order-statistic B-tree storing per-row extents and exact `f64` cumulative sums.
     extents: RowExtentIndex,
     pub range: Range<usize>,
@@ -111,9 +135,13 @@ pub(crate) struct VirtualList {
     grid_row_map: GridRowMap,
     /// Available outer container width (points) used for full-width grid headers on the last pass.
     pub grid_avail_w: f32,
+    /// Cached `Display::Grid` `CompactStyle` keyed by `(base_style, cols, cell_w_bits, pad_start_bits, pad_end_bits)`.
+    grid_style_cache: GridStyleCacheSlot,
     /// Opt-in `(overscan, edge)` in viewports (`El::virtual_overscan`), already clamped;
     /// `None` keeps `OVERSCAN` and `INDEXED_EDGE` (or `EAGER_EDGE` for `virtualize`).
     overscan_override: Option<(f32, f32)>,
+    /// Offscreen overscan fill policy (`El::virtual_fill`); defaults to [`VirtualFill::Budgeted`].
+    fill_mode: VirtualFill,
     /// App-supplied accessibility set position callback (`El::virtual_row_set_pos`), invoked
     /// only for mounted rows during a11y passes.
     pub(crate) set_pos: Option<crate::el::virtual_rows::RowSetPos>,
@@ -125,9 +153,9 @@ pub(crate) struct VirtualList {
     pub(crate) eager_set_items: Option<crate::el::virtual_rows::EagerSetItems>,
     /// The rows the last applied commit mounted. Every measurement of a commit compares with
     /// these, not with the pass before it.
-    pub shown: HashSet<String>,
+    pub shown: HashSet<RowKey>,
     /// The rows drawn inside the viewport on the last frame (`Runtime::note_drawn_rows`).
-    pub drawn: Vec<String>,
+    pub drawn: Vec<RowKey>,
     /// The row holding the focused element, kept while that row is scrolled out.
     pub focused_row: Option<String>,
     /// Offscreen row state for text selection: the rows its anchor and focus pin, their texts
@@ -138,7 +166,11 @@ pub(crate) struct VirtualList {
     pub reveal_selected: Option<String>,
     pub scroll_path: String,
     pub viewport: f32,
-    pub top: f32,
+    /// Last committed non-zero scroll viewport main-axis extent (points), preserved across
+    /// [`VirtualList::prepare_for_park`] alongside `heights_cache.measured_env` so returning to
+    /// a parked tab seeds the scrollport extent before layout instead of the full window extent.
+    pub(crate) last_measured_viewport: f32,
+    pub top: f64,
     /// The list lies in a row of another virtual list with the same scroll viewport (an open
     /// section of a long list, itself long): it windows against that viewport where the row
     /// places it ([`VirtualList::top`]), and only that viewport, not this list, is pinned to its
@@ -146,7 +178,7 @@ pub(crate) struct VirtualList {
     pub nested: bool,
     /// How far the viewport's content runs on under a nested list, as last laid out: where its
     /// window stands while the viewport is pinned to its end.
-    pub tail: f32,
+    pub tail: f64,
     /// A nested list wholly above the viewport's top holds no reader, so it anchors nothing:
     /// its rows changing height move the rows under it, which the list around it anchors.
     passed: bool,
@@ -166,6 +198,8 @@ pub(crate) struct VirtualList {
     pub(crate) anchor_offset: Option<f64>,
     /// The `El::virtual_rows_version` that `keys` came with.
     pub keys_version: Option<u64>,
+    /// The `El::virtual_rows_prefix_version` that `keys` came with.
+    pub keys_prefix_version: Option<u64>,
     /// Explicit `(start, end)` occlusion inset in points (`El::visible_rows_inset`).
     pub(crate) visible_inset: (f32, f32),
     /// The visible row range last sent to `El::on_visible_rows`.
@@ -180,9 +214,12 @@ pub(crate) struct VirtualList {
     overscan_fill: OverscanFill,
     /// `El::virtual_overscan_paced(false)`: a covered scroll refills at `INDEXED_BUDGET`.
     pub(crate) unpaced: bool,
+    /// Per-list one-shot hint set by `scroll_to_offsets` on the jumped viewport's virtual list(s)
+    /// so `remount` can fill small indexed overscans without overriding unrelated sibling lists.
+    instant_pose_fill: bool,
     keys_gen: u64,
     layout_gen: u64,
-    last_committed_geom: Option<(u32, u32, u32, u32)>,
+    last_committed_geom: Option<(u32, u64, u32, u32)>,
     /// What the last pass that built the rows read building them.
     pub row_reads: crate::memo::Reads,
     /// Debug-only: this list took the `virtual_rows_append_only` fast path since its last full
@@ -240,13 +277,13 @@ const INDEXED_EDGE: f32 = 1.75;
 /// An eager `El::virtualize` list moves its window once the viewport comes this close to its edge.
 const EAGER_EDGE: f32 = 0.5;
 /// How much of an index-built list's overscan, in viewports per side, may be new in one commit
-/// when the viewport reaches unmounted rows (fast drags, PageDown, jumps) or during pinned fill.
-/// Rows past it mount over the next frames, so a jump or a prepended page doesn't shape it all
-/// in one frame.
+/// when the viewport reaches unmounted rows (fast drags, PageDown, jumps) or while a deferred
+/// overscan fill (pinned or unpinned) is still completing. Rows past it mount over the next
+/// frames, so a jump or a prepended page doesn't shape it all in one frame.
 const INDEXED_BUDGET: f32 = 0.5;
-/// Paced overscan budget, in viewports per side, for [`SelectBudget::Scroll`] when every visible
-/// row is already covered (`!viewport_uncovered`): spreads proactive offscreen overscan refill
-/// across frames (~1–2 rows/frame) while plenty of overscan buffer remains ahead of the reader.
+/// Paced overscan budget, in viewports per side, for [`SelectBudget::Scroll`] when an already
+/// settled list has every visible row covered (`!viewport_uncovered`) and ample buffer ahead:
+/// spreads steady-state proactive lookahead refill across frames (~1–2 rows/frame).
 const INDEXED_PACED_BUDGET: f32 = 0.15;
 /// Initial offscreen overscan guard above the viewport (in viewports) on a freshly mounted or
 /// restored bottom-pinned indexed list; remaining overscan fills on subsequent frames.
@@ -305,8 +342,8 @@ impl VirtualList {
     /// replaces leave with their exits. Rows mounting with their transition are noted in
     /// `entering`, and the runtime lands the ones that drew out of view, so only what shows fades.
     pub fn mounts_quietly(&mut self, i: usize, commit: u64) -> bool {
-        let quiet = self.born[i] < commit && !(self.replaced_view() && !self.shown.contains(self.keys[i].as_str()));
-        if !quiet { self.entering.insert(self.keys[i].as_str().to_owned()); }
+        let quiet = self.born[i] < commit && !(self.replaced_view() && !self.shown.contains(&self.keys[i]));
+        if !quiet { self.entering.insert(self.keys[i].clone()); }
         quiet
     }
 
@@ -354,6 +391,18 @@ impl VirtualList {
         changed
     }
 
+    pub(crate) fn set_fill_mode(&mut self, mode: VirtualFill) -> bool {
+        let changed = self.fill_mode != mode;
+        self.fill_mode = mode;
+        if changed { self.layout_gen = self.layout_gen.wrapping_add(1); }
+        changed
+    }
+
+    #[inline]
+    pub(crate) fn fill_mode(&self) -> VirtualFill {
+        self.fill_mode
+    }
+
     pub(crate) fn set_visible_inset(&mut self, inset: Option<(f32, f32)>) {
         let next = inset.unwrap_or((0.0, 0.0));
         if self.visible_inset.0.to_bits() != next.0.to_bits()
@@ -398,6 +447,7 @@ impl VirtualList {
         if self.overscan_override.is_some() { 0 } else { PINNED_ROWS }
     }
 
+    #[cfg(test)]
     pub fn set_height(&mut self, key: &str, height: f32) {
         let Some(i) = self.index_of(key) else { return };
         self.set_measured_slot(i, Some(height));
@@ -414,12 +464,144 @@ impl VirtualList {
         (self.extent() - f64::from(self.viewport)).max(0.0)
     }
 
+    /// The furthest camera offset along this list's axis that keeps content in view: includes
+    /// trailing scrollport content (`self.tail`) for nested or shared-viewport lists so window
+    /// queries and anchors do not clamp short nested lists to `0.0`.
+    #[inline]
+    pub(crate) fn camera_max_offset(&self) -> f64 {
+        let tail = if self.nested || !self.sole_scroll_child { self.tail } else { 0.0 };
+        (self.extent() + tail - f64::from(self.viewport)).max(0.0)
+    }
+
     /// The item index whose row span contains `pos_in_list` (points from the list's start,
     /// including `pad_start`), clamped to `0..keys.len()`. `None` when the list is empty.
     pub fn row_at(&self, pos_in_list: f64) -> Option<usize> {
         if self.row_count() == 0 { return None; }
         let (idx, _) = self.extents.index_at_offset_with_pad(self.pad_start_f64(), pos_in_list);
         Some(self.first_item_of_row(idx).min(self.keys.len() - 1))
+    }
+
+    /// Releases pooled splice scratch buffers and the cached grid style while idle or parked.
+    pub(crate) fn rest(&mut self) {
+        self.splice_scratch.rest();
+        self.grid_style_cache.0 = None;
+    }
+
+    /// Applies `Display::Grid` column tracks and vertical window padding to `style`, reusing the
+    /// cached `Rc<ColdStyle::Full>` across frames whenever `(base_style, cols, cell_w, pad_start,
+    /// pad_end)` matches so `LayoutStore::sync_node` hits `Rc::ptr_eq` with zero allocation.
+    pub(crate) fn apply_grid_style(
+        &mut self,
+        style: &mut rune_taffy::CompactStyle,
+        cols: usize,
+        cell_w: f32,
+        pad_start: f32,
+        pad_end: f32,
+    ) {
+        let cell_w_bits = cell_w.to_bits();
+        let pad_start_bits = pad_start.to_bits();
+        let pad_end_bits = pad_end.to_bits();
+        if let Some(cache) = self.grid_style_cache.0.as_mut()
+            && cache.cols == cols
+            && cache.cell_w_bits == cell_w_bits
+            && cache.base == *style
+        {
+            if cache.pad_start_bits != pad_start_bits || cache.pad_end_bits != pad_end_bits {
+                cache.resolved.set_pad_top(pad_start);
+                cache.resolved.set_pad_bottom(pad_end);
+                cache.pad_start_bits = pad_start_bits;
+                cache.pad_end_bits = pad_end_bits;
+            }
+            *style = cache.resolved.clone();
+            return;
+        }
+        let base = style.clone();
+        let tracks = vec![(cell_w, 0.0); cols];
+        style.set_grid_columns(&tracks);
+        style.set_pad_top(pad_start);
+        style.set_pad_bottom(pad_end);
+        self.grid_style_cache.0 = Some(Box::new(GridStyleCache {
+            base,
+            cols,
+            cell_w_bits,
+            pad_start_bits,
+            pad_end_bits,
+            resolved: style.clone(),
+        }));
+    }
+
+    /// Hashes `self.keys[range]` identically to `<[RowKey] as Hash>::hash`.
+    #[inline]
+    pub(crate) fn hash_key_range(
+        &self,
+        range: std::ops::RangeInclusive<usize>,
+        hasher: &mut impl std::hash::Hasher,
+    ) {
+        use std::hash::Hash as _;
+        let (start, end) = (*range.start(), *range.end());
+        if start > end {
+            hasher.write_usize(0);
+            return;
+        }
+        hasher.write_usize(end - start + 1);
+        for i in start..=end {
+            self.keys[i].hash(hasher);
+        }
+    }
+
+    /// Computes an `FxHasher` digest of `self.keys[range]`, matching `hash_keys(&keys[range])`.
+    #[inline]
+    pub(crate) fn hash_keys_range(&self, range: std::ops::RangeInclusive<usize>) -> u64 {
+        use std::hash::Hasher as _;
+        let mut h = rustc_hash::FxHasher::default();
+        self.hash_key_range(range, &mut h);
+        h.finish()
+    }
+
+    #[inline]
+    pub(crate) fn take_splice_mid_keys(&mut self) -> Vec<RowKey> {
+        let mut buf = std::mem::take(&mut self.splice_scratch.mid_keys);
+        buf.clear();
+        buf
+    }
+
+    #[inline]
+    pub(crate) fn return_splice_mid_keys(&mut self, mut buf: Vec<RowKey>) {
+        buf.clear();
+        if buf.capacity() > 4096 {
+            buf.shrink_to(256);
+        }
+        self.splice_scratch.mid_keys = buf;
+    }
+}
+
+#[derive(Debug)]
+struct GridStyleCache {
+    base: rune_taffy::CompactStyle,
+    cols: usize,
+    cell_w_bits: u32,
+    pad_start_bits: u32,
+    pad_end_bits: u32,
+    resolved: rune_taffy::CompactStyle,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct GridStyleCacheSlot(Option<Box<GridStyleCache>>);
+
+impl Clone for GridStyleCacheSlot {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(None)
+    }
+}
+
+impl GridStyleCacheSlot {
+    /// Counts only the uniquely owned `Box<GridStyleCache>` wrapper: `resolved`'s shared
+    /// `Rc<ColdStyle>` is already accounted by `LayoutStore::storage_stats` (`rune.runtime.layout`),
+    /// and `base` is either inline or shared with the originating element/memo.
+    #[inline]
+    pub(super) fn estimated_bytes(&self) -> usize {
+        self.0.as_ref().map_or(0, |_| size_of::<GridStyleCache>())
     }
 }
 

@@ -112,6 +112,21 @@ impl MotionState {
     }
 
     #[inline]
+    pub(in crate::runtime) fn raw_loop_wake(&self) -> Option<(f64, f64)> {
+        self.loop_wake
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn image_wake(&self) -> Option<(f64, f64)> {
+        self.image_wake
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn scroll_hold_wake(&self) -> Option<(f64, f64)> {
+        self.scroll_hold_wake
+    }
+
+    #[inline]
     pub(in crate::runtime) fn set_scroll_hold_wake(&mut self, wake: Option<(f64, f64)>) {
         self.scroll_hold_wake = wake;
     }
@@ -171,7 +186,7 @@ impl MotionState {
                         .loops
                         .entry(n.id)
                         .and_modify(|l| {
-                            l.retime_with_times(spec, times, t);
+                            l.retime_with_times_at(spec, times, t, start);
                             l.set_enabled(true, t, lands || l.held(reduced_motion));
                         })
                         .or_insert_with(|| match times {
@@ -214,6 +229,7 @@ impl MotionState {
             }
             let now = scene.store().node_time(*id);
             if let Some([x, y]) = track.offset(now, reduced_motion) {
+                let x = if x != 0.0 && n.flow() == crate::el::Flow::Rtl && n.vis.mirror_rtl { -x } else { x };
                 let offset = rune_motion::Vec2::new(x * n.local.w, y * n.local.h);
                 if scene.get(*id, prop::OFFSET) != Some(offset) {
                     scene.set(*id, prop::OFFSET, offset);

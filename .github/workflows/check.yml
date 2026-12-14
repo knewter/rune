@@ -30,7 +30,7 @@ jobs:
         with:
           shared-key: check
           cache-on-failure: true
-      - run: cargo check -p rune -p rune-headless -p rune-kit
+      - run: cargo check -p rune -p rune-headless -p rune-kit -p rune-speech
       - name: Check lean rune-kit-core (studio off) and no-default-features facade
         run: |
           cargo check -p rune-kit-core -p rune-theme-opencode
@@ -55,6 +55,11 @@ jobs:
           cargo check --locked -p rune-spell --target wasm32-unknown-unknown --lib
           cargo check --locked -p rune-spell --no-default-features --target wasm32-unknown-unknown --lib
           cargo check --locked --manifest-path tools/spell-wasm/Cargo.toml --target wasm32-unknown-unknown --lib
+      - name: Check and test rune-speech (native + wasm32 + rune/speech feature)
+        run: |
+          cargo test --locked -p rune-speech --no-fail-fast
+          cargo check --locked -p rune-speech --target wasm32-unknown-unknown --lib
+          cargo check -p rune --features speech --lib --tests
       - name: Check browser wasm32 without svg feature
         run: cargo check --locked -p rune-image -p rune-text --no-default-features --target wasm32-unknown-unknown --lib
       - name: Check hot feature
@@ -70,6 +75,11 @@ jobs:
           cargo test --locked -p rune-psychoscript --no-default-features --features runtime,serde --no-fail-fast
           cargo test --locked -p rune-psychoscript --no-default-features --features compiler --no-fail-fast
           cargo test --locked -p rune-psychoscript --all-features --no-fail-fast -- sources::tests::precompile_module_stripped
+      - name: Check and test rune-update (all-features, no-default-features, wasm32)
+        run: |
+          cargo test --locked -p rune-update --all-features --no-fail-fast
+          cargo check --locked -p rune-update --no-default-features --lib
+          cargo check --locked -p rune-update --target wasm32-unknown-unknown --lib
 
   windows-check:
     runs-on: windows-latest
@@ -82,7 +92,9 @@ jobs:
         with:
           shared-key: windows-check
           cache-on-failure: true
-      - run: cargo check -p rune -p rune-headless -p rune-kit -p rune-notify
+      - run: |
+          cargo check -p rune -p rune-headless -p rune-kit -p rune-notify -p rune-speech
+          cargo check -p rune --features speech --lib --tests
       - name: Check lean rune-kit-core (studio off) and no-default-features facade
         run: |
           cargo check -p rune-kit-core -p rune-theme-opencode
@@ -91,6 +103,10 @@ jobs:
           cargo check -p rune-kit --no-default-features --tests
       - name: Check rune-perf-monitor ui feature
         run: cargo check -p rune-perf-monitor --features ui --all-targets
+      - name: Check and test rune-update (all-features, no-default-features)
+        run: |
+          cargo test --locked -p rune-update --all-features --no-fail-fast
+          cargo check --locked -p rune-update --no-default-features --lib
 
   # A lexical coding-convention check (seconds, no Rust toolchain), not a proof of alias safety:
   # no raw-pointer cast of, or reference through, an lParam in the production files of

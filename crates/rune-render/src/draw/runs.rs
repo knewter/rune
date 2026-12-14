@@ -1,5 +1,13 @@
-//! Per-instance pipeline classification, short-triangle island coalescing, and run splitting for
-//! frame-pass draw dispatch.
+//! Per-instance pipeline classification, short-triangle island coalescing, run splitting, and
+//! disjoint `Rect`/`Glyph` draw-run hoisting for frame-pass draw dispatch.
+
+pub mod hoist;
+
+pub use hoist::{
+    BoundsSource, DisjointHoistScheduler, HOIST_AA_APRON_PX, HOIST_LOOKAHEAD, HoistKey, RunBound,
+    ScheduledDraw, ScheduledDrawPayload, boxes_strictly_disjoint, build_run_bounds,
+    hoist_instance_bounds,
+};
 
 use super::super::variant;
 use super::super::{Instance, Kind, shader_consts, unpack_clip_radii};
@@ -250,6 +258,35 @@ fn is_opaque_flat_rect_tail(inst: &Instance) -> bool {
         && inst.clip.iter().all(|&c| is_exact_int_coord(c))
 }
 
+/// Whether `kinds[span]` contains any glyph instance (`Kind::Glyph`).
+#[inline]
+pub(crate) fn span_has_glyph(kinds: &[RunKind], span: std::ops::Range<u32>) -> bool {
+    kinds
+        .get(span.start as usize..span.end as usize)
+        .is_some_and(|ks| ks.iter().any(|k| k.is_glyph()))
+}
+
+/// Resolves a `BatchBind::Glyph(page)` bind group safely: returns `Some(bind)` when bound,
+/// `Some(base)` when `has_glyph` is `false` (non-glyph primitives inheriting a preceding glyph
+/// batch do not sample the glyph atlas), or emits a `debug_assert!` and returns `None` so callers
+/// skip a stale glyph batch instead of silently binding page 0.
+#[inline]
+pub(crate) fn resolve_glyph_bind<'a>(
+    bound: Option<&'a wgpu::BindGroup>,
+    base: &'a wgpu::BindGroup,
+    has_glyph: bool,
+    page: usize,
+) -> Option<&'a wgpu::BindGroup> {
+    if let Some(bind) = bound {
+        Some(bind)
+    } else if has_glyph {
+        debug_assert!(false, "missing glyph atlas bind group for page {}", page + 1);
+        None
+    } else {
+        Some(base)
+    }
+}
+
 /// Whether `inst` is an integer-aligned, fully opaque (`fill[3] == 1.0`), unrounded, borderless,
 /// non-feathered, plain, hard-clipped `Kind::Rect` whose edge AA coverage is strictly `1.0`
 /// inside and `0.0` outside — eligible for write-only `rect_opaque.wgsl` (`blend: None`).
@@ -276,6 +313,15 @@ impl RunKind {
                 | Self::RectFastLarge
                 | Self::RectOpaqueFlat
                 | Self::RectOpaqueFlatLarge
+        )
+    }
+
+    /// Whether this instance class represents any `Kind::Glyph` variant.
+    #[inline]
+    pub(crate) const fn is_glyph(self) -> bool {
+        matches!(
+            self,
+            Self::AtlasGlyph | Self::OutlineGlyph | Self::LcdGlyph | Self::LcdOutlineGlyph
         )
     }
 
@@ -509,6 +555,7 @@ const fn rect_opaque_coalesce_target(pinned: [bool; variant::PINNED_SLOTS]) -> R
 /// - short contiguous small `RunPipeline::PinnedRectOpaque` islands (`len < MIN_OPAQUE_RECT_RUN`
 ///   with no `RunKind::RectOpaqueFlatLarge`) coalesce into the blended fast-rect fallback
 ///   (`PinnedRectFast` / `PinnedRect` / `General`),
+///
 /// and adjacent runs with identical slots merge before run counting or draw emission.
 pub fn coalesced_pipeline_runs(
     kinds: &[RunKind],

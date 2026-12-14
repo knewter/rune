@@ -44,9 +44,11 @@ fn with_tooling_parses_rune_flags_and_keeps_extras() {
 
 #[test]
 fn explicit_parse_from_still_parses_flags() {
-    let args = Args::parse_from(vec_s(&["--size", "640x480", "--theme", "light", "--doc", "b.txt"]));
+    let (args, extra) = Args::try_parse_from(vec_s(&["--size", "640x480", "--theme", "light", "--doc", "b.txt"]))
+        .unwrap_or_else(|e| panic!("expected valid explicit args: {}", e.message()));
     assert_eq!(args.size, Some((640.0, 480.0)));
     assert_eq!(args.theme.as_deref(), Some("light"));
+    assert_eq!(extra, vec_s(&["--doc", "b.txt"]));
 }
 
 #[test]
@@ -62,19 +64,23 @@ fn settle_flag_requires_capture_target() {
         &["--strip", "strip.png", "--settle"][..],
         &["--frames", "4", "--settle"][..],
     ] {
-        let parsed = Args::parse_from(vec_s(argv));
+        let (parsed, _) = Args::try_parse_from(vec_s(argv))
+            .unwrap_or_else(|e| panic!("expected valid headless --settle for {argv:?}: {}", e.message()));
         assert!(parsed.settle && parsed.headless(), "expected valid headless --settle for {argv:?}");
     }
 
-    let default = Args::parse_from(vec_s(&["--snap", "out.png"]));
+    let (default, _) = Args::try_parse_from(vec_s(&["--snap", "out.png"]))
+        .unwrap_or_else(|e| panic!("--snap out.png: {}", e.message()));
     assert!(!default.settle);
 
     let expected = Err("--settle needs --snap, --tree, --video, --out, --strip or --frames");
     let alone = Args { settle: true, ..Args::defaults() };
     assert_eq!(alone.validate(), expected);
+    assert!(Args::try_parse_from(vec_s(&["--settle"])).is_err());
 
     let with_trace = Args { settle: true, trace: Some(PathBuf::from("t.jsonl")), ..Args::defaults() };
     assert_eq!(with_trace.validate(), expected);
+    assert!(Args::try_parse_from(vec_s(&["--settle", "--trace", "t.jsonl"])).is_err());
 
     let raw = vec_s(&["--snap", "out.png", "--settle"]);
     let (off, extra) = Args::parse_process_argv(raw.clone(), false);
@@ -140,7 +146,7 @@ fn experimental_flags_are_identified_in_metadata_and_help() {
     let experimental = [
         "--stage-only", "--seekable", "--video-fps", "--until-idle",
         "--max-duration", "--clip-out", "--json", "--list-stories",
-        "--inspect-socket",
+        "--inspect-socket", "--inspect-background",
     ];
     let all = flags_for(true);
     for name in experimental {
@@ -221,6 +227,7 @@ fn flags_and_parser_stay_synchronized() {
             "--trace" => (vec![], Some("trace.jsonl")),
             "--window-script" => (vec![], Some(script_str.as_str())),
             "--inspect-socket" => (vec![], Some("inspect.sock")),
+            "--inspect-background" => (vec!["--inspect-socket", "inspect.sock"], None),
             "--window" => (vec![], Some("main")),
             "--cpu-boot" => (vec!["--snap", "out.png"], Some("cpu-boot")),
             _ => (vec![], None),
@@ -336,9 +343,9 @@ fn flags_feature_gating() {
 #[test]
 fn flags_empty_without_dev_tooling() {
     assert!(flags_for(false).is_empty());
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     assert_eq!(flags(), flags_for(true));
-    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     assert!(flags().is_empty());
 }
 
@@ -368,7 +375,8 @@ fn font_smoothing_flag_parses_all_modes_and_rejects_unknown() {
     ];
     for (raw, expected) in cases {
         assert_eq!(parse_font_smoothing(raw), Ok(expected), "parse {raw:?}");
-        let args = Args::parse_from(vec_s(&["--font-smoothing", raw]));
+        let (args, _) = Args::try_parse_from(vec_s(&["--font-smoothing", raw]))
+            .unwrap_or_else(|e| panic!("argv {raw:?}: {}", e.message()));
         assert_eq!(args.font_smoothing, Some(expected), "argv {raw:?}");
     }
     // Every FontSmoothing::ALL variant is reachable by its Debug name.
@@ -691,7 +699,7 @@ fn non_tooling_release_builds_gate_overlay_vtable_and_live_tooling_hooks() {
     let erased = include_str!("../window/spec/erased.rs").replace("\r\n", "\n");
     assert!(
         erased.contains(
-            "#[cfg(not(any(feature = \"tooling\", feature = \"hot\", debug_assertions, test)))]\n    fn take_overlays(&mut self) -> Vec<AnyWindowSpec> { Vec::new() }"
+            "#[cfg(not(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test)))]\n    fn take_overlays(&mut self) -> Vec<AnyWindowSpec> { Vec::new() }"
         ),
         "Erased<S>::take_overlays must stub out without tooling so ErasedOverlay is never instantiated"
     );
@@ -700,23 +708,26 @@ fn non_tooling_release_builds_gate_overlay_vtable_and_live_tooling_hooks() {
             && erased.contains("DesktopOverlay::try_new"),
         "ErasedOverlay headless/desktop methods must remain present under tooling"
     );
+    assert!(
+        erased.contains(
+            "fn without_tooling_error() -> crate::tooling::StartError {\n    crate::tooling::StartError::Window(crate::tooling::WITHOUT_TOOLING.into())\n}"
+        ),
+        "window/spec/erased.rs must keep without_tooling_error() returning StartError::Window(WITHOUT_TOOLING)"
+    );
     let erased_overlay_pos = erased.find("impl ErasedWindow for ErasedOverlay").expect("ErasedOverlay impl");
     let erased_overlay = &erased[erased_overlay_pos..];
     assert!(
-        erased_overlay
-            .matches("Err(crate::tooling::StartError::Window(crate::tooling::WITHOUT_TOOLING.into()))")
-            .count()
-            >= 3,
-        "ErasedOverlay::headless, into_headless, and desktop must return Err(WITHOUT_TOOLING) without tooling"
+        erased_overlay.matches("Err(without_tooling_error())").count() >= 3,
+        "ErasedOverlay::headless, into_headless, and desktop must return Err(without_tooling_error()) without tooling"
     );
 
     let host = include_str!("../window/host.rs").replace("\r\n", "\n");
     for gated in [
-        "#[cfg(any(feature = \"tooling\", feature = \"hot\", debug_assertions, test))]\npub(in crate::window) mod inspect;",
-        "#[cfg(any(feature = \"tooling\", feature = \"hot\", debug_assertions, test))]\npub(in crate::window) mod window_script;",
-        "#[cfg(any(feature = \"tooling\", feature = \"hot\", debug_assertions, test))]\n    pub(in crate::window) trace: Option<crate::tooling::Trace>,",
-        "#[cfg(any(feature = \"tooling\", feature = \"hot\", debug_assertions, test))]\n    pub(in crate::window) window_script: Option<window_script::WindowScript>,",
-        "#[cfg(any(feature = \"tooling\", feature = \"hot\", debug_assertions, test))]\n    pub(in crate::window) inspect: crate::tooling::inspect_socket::HostInspectState,",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\npub(in crate::window) mod inspect;",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\npub(in crate::window) mod window_script;",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(in crate::window) trace: Option<crate::tooling::Trace>,",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(in crate::window) window_script: Option<window_script::WindowScript>,",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(in crate::window) inspect: crate::tooling::inspect_socket::HostInspectState,",
     ] {
         assert!(host.contains(gated), "missing release gate in window/host.rs: {gated}");
     }
@@ -724,7 +735,7 @@ fn non_tooling_release_builds_gate_overlay_vtable_and_live_tooling_hooks() {
     let startup = include_str!("../window/startup.rs").replace("\r\n", "\n");
     assert!(
         startup.contains(
-            "#[cfg(any(feature = \"tooling\", feature = \"hot\", debug_assertions, test))]\n    pub(super) inspect: Option<host::inspect::InspectBridge>,"
+            "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(super) inspect: Option<host::inspect::InspectBridge>,"
         ),
         "Windows::inspect must be gated out of non-tooling release builds"
     );
@@ -738,7 +749,7 @@ fn non_tooling_release_builds_gate_overlay_vtable_and_live_tooling_hooks() {
     let args = include_str!("args.rs").replace("\r\n", "\n");
     assert!(
         args.contains(
-            "#[cfg(any(feature = \"tooling\", feature = \"hot\", debug_assertions, test))]\n        if a.window_script.is_some()"
+            "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n        if a.window_script.is_some()"
         ),
         "Args::try_parse_split must gate try_read_window_script out of non-tooling release builds"
     );

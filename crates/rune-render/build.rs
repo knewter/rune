@@ -53,9 +53,11 @@ fn main() {
     let surface_alpha_wgsl = read("src/shaders/surface_alpha.wgsl");
     let image_fast_wgsl = read("src/shaders/image_fast.wgsl");
     let glyph_compact_wgsl = read("src/shaders/glyph_compact.wgsl");
+    let glyph_compact_unfaded_wgsl = read("src/shaders/glyph_compact_unfaded.wgsl");
     let rect_opaque_wgsl = read("src/shaders/rect_opaque.wgsl");
     let rect_fast_wgsl = read("src/shaders/rect_fast.wgsl");
     let glyph_compact_lcd_wgsl = read("src/shaders/glyph_compact_lcd.wgsl");
+    let glyph_compact_lcd_unfaded_wgsl = read("src/shaders/glyph_compact_lcd_unfaded.wgsl");
     let glyph_lcd_atlas_wgsl = read("src/shaders/glyph_lcd_atlas.wgsl");
 
 
@@ -69,8 +71,8 @@ fn main() {
         classic.replacen(GLYPH_BRANCH, OUTLINE_BRANCH, 1)
     );
     let (classic_hash, windfoil_hash) = (
-        blake3::hash(classic.as_bytes()).to_hex(),
-        blake3::hash(windfoil.as_bytes()).to_hex(),
+        blake3_hex(classic.as_bytes()),
+        blake3_hex(windfoil.as_bytes()),
     );
 
     let recorded = |path: &str, name: &str| {
@@ -107,7 +109,7 @@ fn main() {
                 base.matches(pinned_off.as_str()).count() == 1,
                 "src/shaders/shader.wgsl must hold `{pinned_off}` exactly once"
             );
-            blake3::hash(
+            blake3_hex(
                 base.replacen(
                     pinned_off.as_str(),
                     &format!("const PINNED_KIND: f32 = {kind}.0;"),
@@ -115,15 +117,11 @@ fn main() {
                 )
                 .as_bytes(),
             )
-            .to_hex()
-            .to_string()
         })
         .collect();
     let file = |path: &str| {
         println!("cargo::rerun-if-changed={path}");
-        blake3::hash(&std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}")))
-            .to_hex()
-            .to_string()
+        blake3_hex(&std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}")))
     };
     let mut pinned_fs = Vec::with_capacity(DXBC_PINNED_SPECS.len());
     let mut pinned_bytes = Vec::with_capacity(DXBC_PINNED_SPECS.len());
@@ -132,7 +130,7 @@ fn main() {
         println!("cargo::rerun-if-changed={path}");
         match std::fs::read(&path) {
             Ok(bytes) if !bytes.is_empty() => {
-                pinned_fs.push(blake3::hash(&bytes).to_hex().to_string());
+                pinned_fs.push(blake3_hex(&bytes));
                 pinned_bytes.push(format!(
                     "include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/{path}\"))"
                 ));
@@ -152,7 +150,7 @@ fn main() {
         println!("cargo::rerun-if-changed={path}");
         match std::fs::read(path) {
             Ok(bytes) if !bytes.is_empty() => (
-                blake3::hash(&bytes).to_hex().to_string(),
+                blake3_hex(&bytes),
                 format!(
                     "include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/{path}\"))"
                 ),
@@ -166,41 +164,116 @@ fn main() {
         opt_dxbc("shaders/dxbc/glyph_compact.vs.dxbc");
     let (glyph_compact_fs_hash, glyph_compact_fs_bytes) =
         opt_dxbc("shaders/dxbc/glyph_compact.fs.dxbc");
+    let (glyph_compact_lcd_gray_fs_hash, glyph_compact_lcd_gray_fs_bytes) =
+        opt_dxbc("shaders/dxbc/glyph_compact_lcd_gray.fs.dxbc");
+    let (glyph_compact_unfaded_vs_hash, glyph_compact_unfaded_vs_bytes) =
+        opt_dxbc("shaders/dxbc/glyph_compact_unfaded.vs.dxbc");
+    let (glyph_compact_unfaded_fs_hash, glyph_compact_unfaded_fs_bytes) =
+        opt_dxbc("shaders/dxbc/glyph_compact_unfaded.fs.dxbc");
+    let glyph_compact_unfaded_wgsl_hash = blake3_hex(glyph_compact_unfaded_wgsl.as_bytes());
     let (rect_opaque_vs_hash, rect_opaque_vs_bytes) =
         opt_dxbc("shaders/dxbc/rect_opaque.vs.dxbc");
     let (rect_opaque_fs_hash, rect_opaque_fs_bytes) =
         opt_dxbc("shaders/dxbc/rect_opaque.fs.dxbc");
-    let rect_opaque_wgsl_hash = blake3::hash(rect_opaque_wgsl.as_bytes()).to_hex();
+    let rect_opaque_wgsl_hash = blake3_hex(rect_opaque_wgsl.as_bytes());
     let (rect_fast_vs_hash, rect_fast_vs_bytes) =
         opt_dxbc("shaders/dxbc/rect_fast.vs.dxbc");
     let (rect_fast_fs_hash, rect_fast_fs_bytes) =
         opt_dxbc("shaders/dxbc/rect_fast.fs.dxbc");
-    let rect_fast_wgsl_hash = blake3::hash(rect_fast_wgsl.as_bytes()).to_hex();
+    let rect_fast_wgsl_hash = blake3_hex(rect_fast_wgsl.as_bytes());
+    let (image_fast_vs_hash, image_fast_vs_bytes) =
+        opt_dxbc("shaders/dxbc/image_fast.vs.dxbc");
+    let (image_fast_fs_hash, image_fast_fs_bytes) =
+        opt_dxbc("shaders/dxbc/image_fast.fs.dxbc");
+    let image_fast_wgsl_hash = blake3_hex(image_fast_wgsl.as_bytes());
     let glyph_compact_full = format!("{clip_wgsl}\n{glyph_compact_wgsl}");
-    let glyph_compact_wgsl_hash = blake3::hash(glyph_compact_full.as_bytes()).to_hex();
+    let glyph_compact_wgsl_hash = blake3_hex(glyph_compact_full.as_bytes());
     let (glyph_compact_lcd_vs_hash, glyph_compact_lcd_vs_bytes) =
         opt_dxbc("shaders/dxbc/glyph_compact_lcd.vs.dxbc");
     let (glyph_compact_lcd_fs_hash, glyph_compact_lcd_fs_bytes) =
         opt_dxbc("shaders/dxbc/glyph_compact_lcd.fs.dxbc");
     let glyph_compact_lcd_full =
         format!("enable dual_source_blending;\n{clip_wgsl}\n{glyph_compact_lcd_wgsl}");
-    let glyph_compact_lcd_wgsl_hash = blake3::hash(glyph_compact_lcd_full.as_bytes()).to_hex();
+    let glyph_compact_lcd_wgsl_hash = blake3_hex(glyph_compact_lcd_full.as_bytes());
+    let (glyph_compact_lcd_unfaded_vs_hash, glyph_compact_lcd_unfaded_vs_bytes) =
+        opt_dxbc("shaders/dxbc/glyph_compact_lcd_unfaded.vs.dxbc");
+    let (glyph_compact_lcd_unfaded_fs_hash, glyph_compact_lcd_unfaded_fs_bytes) =
+        opt_dxbc("shaders/dxbc/glyph_compact_lcd_unfaded.fs.dxbc");
+    let glyph_compact_lcd_unfaded_full =
+        format!("enable dual_source_blending;\n{glyph_compact_lcd_unfaded_wgsl}");
+    let glyph_compact_lcd_unfaded_wgsl_hash = blake3_hex(glyph_compact_lcd_unfaded_full.as_bytes());
     let (glyph_lcd_atlas_vs_hash, glyph_lcd_atlas_vs_bytes) =
         opt_dxbc("shaders/dxbc/glyph_lcd_atlas.vs.dxbc");
     let (glyph_lcd_atlas_fs_hash, glyph_lcd_atlas_fs_bytes) =
         opt_dxbc("shaders/dxbc/glyph_lcd_atlas.fs.dxbc");
     let glyph_lcd_atlas_full =
         format!("enable dual_source_blending;\n{clip_wgsl}\n{glyph_lcd_atlas_wgsl}");
-    let glyph_lcd_atlas_wgsl_hash = blake3::hash(glyph_lcd_atlas_full.as_bytes()).to_hex();
+    let glyph_lcd_atlas_wgsl_hash = blake3_hex(glyph_lcd_atlas_full.as_bytes());
     let (blur_atlas_vs_hash, blur_atlas_vs_bytes) = opt_dxbc("shaders/dxbc/blur_atlas.vs.dxbc");
     let (blur_atlas_fs_hash, blur_atlas_fs_bytes) = opt_dxbc("shaders/dxbc/blur_atlas.fs.dxbc");
-    let blur_atlas_wgsl_hash = blake3::hash(blur_atlas_wgsl.as_bytes()).to_hex();
+    let blur_atlas_wgsl_hash = blake3_hex(blur_atlas_wgsl.as_bytes());
     let (blur_atlas_comp_vs_hash, blur_atlas_comp_vs_bytes) =
         opt_dxbc("shaders/dxbc/blur_atlas_composite.vs.dxbc");
     let (blur_atlas_comp_fs_hash, blur_atlas_comp_fs_bytes) =
         opt_dxbc("shaders/dxbc/blur_atlas_composite.fs.dxbc");
     let blur_atlas_comp_full = format!("{clip_wgsl}\n{blur_atlas_composite_wgsl}");
-    let blur_atlas_comp_wgsl_hash = blake3::hash(blur_atlas_comp_full.as_bytes()).to_hex();
+    let blur_atlas_comp_wgsl_hash = blake3_hex(blur_atlas_comp_full.as_bytes());
+    let pass_hashes = read("src/uber/pass_dxbc_hash.rs");
+    let ds_wgsl_rs = read("src/layers/drop_shadow/wgsl.rs");
+    let cutout_wgsl_rs = read("src/layers/cutout/wgsl.rs");
+    let mb_wgsl_rs = read("src/layers/motion_blur/wgsl.rs");
+    let ds_blur_wgsl_hash = blake3_hex(extract_raw_const(&ds_wgsl_rs, "ALPHA_BLUR_WGSL").as_bytes());
+    let ds_comp_wgsl_hash = blake3_hex(
+        format!("{clip_wgsl}\n{}", extract_raw_const(&ds_wgsl_rs, "COMPOSITE_WGSL")).as_bytes(),
+    );
+    let cutout_wgsl_hash = blake3_hex(
+        format!("{clip_wgsl}\n{}", extract_raw_const(&cutout_wgsl_rs, "WGSL")).as_bytes(),
+    );
+    let mb_wgsl_hash = blake3_hex(
+        format!("{clip_wgsl}\n{}", extract_raw_const(&mb_wgsl_rs, "WGSL")).as_bytes(),
+    );
+    let mut inline_dxbc_decls = String::new();
+    let mut stale_inline_passes = Vec::new();
+    for (stem, ident, wgsl_hash) in [
+        ("backdrop_filter_composite", "BACKDROP_FILTER_COMPOSITE", None),
+        ("affine", "AFFINE", None),
+        ("layer_mask", "LAYER_MASK", None),
+        ("scroll_fade_blur_pass1", "SCROLL_FADE_BLUR_PASS1", None),
+        ("scroll_fade_blur_composite", "SCROLL_FADE_BLUR_COMPOSITE", None),
+        ("drop_shadow_alpha_blur", "DROP_SHADOW_ALPHA_BLUR", Some(ds_blur_wgsl_hash.as_str())),
+        ("drop_shadow_composite", "DROP_SHADOW_COMPOSITE", Some(ds_comp_wgsl_hash.as_str())),
+        ("cutout", "CUTOUT", Some(cutout_wgsl_hash.as_str())),
+        ("motion_blur", "MOTION_BLUR", Some(mb_wgsl_hash.as_str())),
+    ] {
+        let (vs_hash, vs_bytes) = opt_dxbc(&format!("shaders/dxbc/{stem}.vs.dxbc"));
+        let (fs_hash, fs_bytes) = opt_dxbc(&format!("shaders/dxbc/{stem}.fs.dxbc"));
+        let rec_vs = recorded_in(&pass_hashes, &format!("{ident}_DXBC_VS_BLAKE3"));
+        let rec_fs = recorded_in(&pass_hashes, &format!("{ident}_DXBC_FS_BLAKE3"));
+        let wgsl_stale = wgsl_hash.is_some_and(|now| {
+            recorded_in(&pass_hashes, &format!("{ident}_DXBC_WGSL_BLAKE3")) != now
+        });
+        if vs_hash.is_empty()
+            || fs_hash.is_empty()
+            || rec_vs != vs_hash
+            || rec_fs != fs_hash
+            || wgsl_stale
+        {
+            stale_inline_passes.push(stem);
+        }
+        inline_dxbc_decls.push_str(&format!(
+            "#[cfg(target_os = \"windows\")]\n\
+             pub(crate) const {ident}_DXBC_BYTES: [&[u8]; 2] = [{vs_bytes}, {fs_bytes}];\n\
+             #[cfg(target_os = \"windows\")]\n\
+             pub(crate) const {ident}_VS_BLAKE3: &str = \"{vs_hash}\";\n\
+             #[cfg(target_os = \"windows\")]\n\
+             pub(crate) const {ident}_FS_BLAKE3: &str = \"{fs_hash}\";\n"
+        ));
+    }
+    if !stale_inline_passes.is_empty() {
+        println!(
+            "cargo::warning=The precompiled DX12 layer passes {stale_inline_passes:?} ({{stem}}.{{vs,fs}}.dxbc) are missing or stale against src/uber/pass_dxbc_hash.rs, so Windows falls back to runtime WGSL compilation until `cargo run -p rune --example regen_dxbc` is run on Windows"
+        );
+    }
 
     let pinned_vs = file("shaders/dxbc/uber.vs.dxbc");
     // What regen_dxbc recorded, in `DXBC_PINNED` order: a list's quoted entries, in place.
@@ -274,9 +347,11 @@ fn main() {
     let surface_alpha_embed = embed(&surface_alpha_wgsl);
     let image_fast_embed = embed(&image_fast_wgsl);
     let glyph_compact_embed = embed(&glyph_compact_wgsl);
+    let glyph_compact_unfaded_embed = embed(&glyph_compact_unfaded_wgsl);
     let rect_opaque_embed = embed(&rect_opaque_wgsl);
     let rect_fast_embed = embed(&rect_fast_wgsl);
     let glyph_compact_lcd_embed = embed(&glyph_compact_lcd_wgsl);
+    let glyph_compact_lcd_unfaded_embed = embed(&glyph_compact_lcd_unfaded_wgsl);
     let glyph_lcd_atlas_embed = embed(&glyph_lcd_atlas_wgsl);
 
     let glyph_branch = if is_wasm {
@@ -314,9 +389,11 @@ fn main() {
     write("surface_alpha.wgsl", &surface_alpha_embed);
     write("image_fast.wgsl", &image_fast_embed);
     write("glyph_compact.wgsl", &glyph_compact_embed);
+    write("glyph_compact_unfaded.wgsl", &glyph_compact_unfaded_embed);
     write("rect_opaque.wgsl", &rect_opaque_embed);
     write("rect_fast.wgsl", &rect_fast_embed);
     write("glyph_compact_lcd.wgsl", &glyph_compact_lcd_embed);
+    write("glyph_compact_lcd_unfaded.wgsl", &glyph_compact_lcd_unfaded_embed);
     write("glyph_lcd_atlas.wgsl", &glyph_lcd_atlas_embed);
 
     write(
@@ -340,11 +417,13 @@ fn main() {
          pub(crate) const BACKDROP_COMPOSITE: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/backdrop_composite.wgsl\"));\n\
          /// Surface alpha shader (`surface_alpha.wgsl`), embedded once.\n\
          pub(crate) const SURFACE_ALPHA: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/surface_alpha.wgsl\"));\n\
-         /// Specialized fast-path `Kind::Image` shader (`image_fast.wgsl`), embedded on Vulkan and test targets.\n\
-         #[cfg(any(target_os = \"android\", target_os = \"linux\", test, feature = \"test-hooks\"))]\n\
+         /// Specialized fast-path `Kind::Image` shader (`image_fast.wgsl`), embedded on pinned-pipeline and test targets.\n\
+         #[cfg(any(target_os = \"windows\", target_os = \"android\", target_os = \"linux\", test, feature = \"test-hooks\"))]\n\
          pub(crate) const IMAGE_FAST: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/image_fast.wgsl\"));\n\
          /// Specialized 24 B compact gray-glyph shader body (`glyph_compact.wgsl`), embedded on all targets.\n\
          pub(crate) const GLYPH_COMPACT: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/glyph_compact.wgsl\"));\n\
+         /// Standalone SIMD32 unfaded 24 B compact gray-glyph shader (`glyph_compact_unfaded.wgsl`), embedded on all targets.\n\
+         pub(crate) const GLYPH_COMPACT_UNFADED: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/glyph_compact_unfaded.wgsl\"));\n\
          /// Write-only flat opaque `Kind::Rect` shader (`rect_opaque.wgsl`), embedded on pinned-pipeline and test targets.\n\
          #[cfg(any(target_os = \"windows\", target_os = \"android\", target_os = \"linux\", test, feature = \"test-hooks\"))]\n\
          pub(crate) const RECT_OPAQUE: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/rect_opaque.wgsl\"));\n\
@@ -353,9 +432,10 @@ fn main() {
          pub(crate) const RECT_FAST: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/rect_fast.wgsl\"));\n\
          /// Specialized 24 B compact LCD-glyph shader body (`glyph_compact_lcd.wgsl`), embedded on all targets.\n\
          pub(crate) const GLYPH_COMPACT_LCD: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/glyph_compact_lcd.wgsl\"));\n\
+         /// Standalone SIMD32 unfaded 24 B compact LCD-glyph shader body (`glyph_compact_lcd_unfaded.wgsl`), embedded on all targets.\n\
+         pub(crate) const GLYPH_COMPACT_LCD_UNFADED: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/glyph_compact_lcd_unfaded.wgsl\"));\n\
          /// Specialized outline-free dual-source LCD atlas shader body (`glyph_lcd_atlas.wgsl`), embedded on all targets.\n\
          pub(crate) const GLYPH_LCD_ATLAS: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/glyph_lcd_atlas.wgsl\"));\n\
-
          /// Anchor inside [`SHADER`] replaced by [`OUTLINE_BRANCH`] when assembling Windfoil.\n\
          pub(crate) const GLYPH_BRANCH: &str = {glyph_branch:?};\n\
          pub(crate) const OUTLINE_BRANCH: &str = {outline_branch:?};\n\
@@ -442,6 +522,39 @@ fn main() {
          pub(crate) const BLUR_ATLAS_COMPOSITE_VS_BLAKE3: &str = \"{blur_atlas_comp_vs_hash}\";\n\
          #[cfg(target_os = \"windows\")]\n\
          pub(crate) const BLUR_ATLAS_COMPOSITE_FS_BLAKE3: &str = \"{blur_atlas_comp_fs_hash}\";\n\
+         /// Embedded DXBC bytes for `glyph_compact_unfaded.wgsl` (`vs_glyph_compact_unfaded`, `fs_glyph_compact_unfaded`).\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const GLYPH_COMPACT_UNFADED_DXBC_BYTES: [&[u8]; 2] = [{glyph_compact_unfaded_vs_bytes}, {glyph_compact_unfaded_fs_bytes}];\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const GLYPH_COMPACT_UNFADED_WGSL_BLAKE3: &str = \"{glyph_compact_unfaded_wgsl_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const GLYPH_COMPACT_UNFADED_VS_BLAKE3: &str = \"{glyph_compact_unfaded_vs_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const GLYPH_COMPACT_UNFADED_FS_BLAKE3: &str = \"{glyph_compact_unfaded_fs_hash}\";\n\
+         /// Embedded DXBC bytes for `glyph_compact_lcd_unfaded.wgsl` (`vs_glyph_compact_lcd_unfaded`, `fs_glyph_compact_lcd_unfaded`).\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const GLYPH_COMPACT_LCD_UNFADED_DXBC_BYTES: [&[u8]; 2] = [{glyph_compact_lcd_unfaded_vs_bytes}, {glyph_compact_lcd_unfaded_fs_bytes}];\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const GLYPH_COMPACT_LCD_UNFADED_WGSL_BLAKE3: &str = \"{glyph_compact_lcd_unfaded_wgsl_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const GLYPH_COMPACT_LCD_UNFADED_VS_BLAKE3: &str = \"{glyph_compact_lcd_unfaded_vs_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const GLYPH_COMPACT_LCD_UNFADED_FS_BLAKE3: &str = \"{glyph_compact_lcd_unfaded_fs_hash}\";\n\
+         /// Embedded DXBC bytes for `fs_glyph_compact_lcd_gray` (sharing `glyph_compact.vs.dxbc`).\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const GLYPH_COMPACT_LCD_GRAY_FS_DXBC_BYTES: &[u8] = {glyph_compact_lcd_gray_fs_bytes};\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const GLYPH_COMPACT_LCD_GRAY_FS_BLAKE3: &str = \"{glyph_compact_lcd_gray_fs_hash}\";\n\
+         /// Embedded DXBC bytes for `image_fast.wgsl` (`vs`, `fs`).\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const IMAGE_FAST_DXBC_BYTES: [&[u8]; 2] = [{image_fast_vs_bytes}, {image_fast_fs_bytes}];\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const IMAGE_FAST_WGSL_BLAKE3: &str = \"{image_fast_wgsl_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const IMAGE_FAST_VS_BLAKE3: &str = \"{image_fast_vs_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const IMAGE_FAST_FS_BLAKE3: &str = \"{image_fast_fs_hash}\";\n\
+         {inline_dxbc_decls}\
          /// BLAKE3 of the shipped `uber.vs.dxbc`.\n\
          #[cfg_attr(not(target_os = \"windows\"), allow(dead_code))]\n\
          pub(crate) const PINNED_VS_BLAKE3: &str = \"{pinned_vs}\";\n",
@@ -459,6 +572,32 @@ fn main() {
             pinned_bytes_lit = pinned_bytes.join(", ")
         ),
     );
+}
+
+/// Extracts the quoted value of `<name>: &str = "..."` from a generated hash file.
+fn recorded_in<'a>(file: &'a str, name: &str) -> &'a str {
+    let at = file
+        .find(&format!("{name}: &str = \""))
+        .unwrap_or_else(|| panic!("pass_dxbc_hash.rs records no {name}"));
+    file[at..].split('"').nth(1).unwrap_or_default()
+}
+
+/// Extracts the body of `pub const <name>: &str = r#*"..."#*;` from an inline WGSL Rust module.
+fn extract_raw_const<'a>(src: &'a str, name: &str) -> &'a str {
+    let needle = format!("pub const {name}: &str = r");
+    let at = src
+        .find(&needle)
+        .unwrap_or_else(|| panic!("inline WGSL source missing `{needle}`"));
+    let rest = &src[at + needle.len()..];
+    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+    let body = rest[hashes..]
+        .strip_prefix('"')
+        .unwrap_or_else(|| panic!("inline WGSL `{name}` missing opening quote"));
+    let end = format!("\"{};", "#".repeat(hashes));
+    let len = body
+        .find(&end)
+        .unwrap_or_else(|| panic!("inline WGSL `{name}` missing closing `{end}`"));
+    &body[..len]
 }
 
 /// Finds the unique top-level `const PINNED_KIND: f32 = ...;` declaration in `shader.wgsl`.
@@ -503,4 +642,144 @@ fn parse_pinned_kind_decl(src: &str) -> String {
         unreachable!()
     };
     val
+}
+
+/// Pure-Rust single-pass BLAKE3 implementation (standard 32-byte digest as 64 lowercase hex chars),
+/// avoiding a `[build-dependencies] blake3` + host `cc` C/ASM build just to hash WGSL/DXBC files.
+fn blake3_hex(input: &[u8]) -> String {
+    const IV: [u32; 8] = [
+        0x6A09_E667,
+        0xBB67_AE85,
+        0x3C6E_F372,
+        0xA54F_F53A,
+        0x510E_527F,
+        0x9B05_688C,
+        0x1F83_D9AB,
+        0x5BE0_CD19,
+    ];
+    const MSG_PERMUTATION: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+    const CHUNK_START: u32 = 1 << 0;
+    const CHUNK_END: u32 = 1 << 1;
+    const PARENT: u32 = 1 << 2;
+    const ROOT: u32 = 1 << 3;
+    const BLOCK_LEN: usize = 64;
+    const CHUNK_LEN: usize = 1024;
+
+    fn g(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
+        s[a] = s[a].wrapping_add(s[b]).wrapping_add(mx);
+        s[d] = (s[d] ^ s[a]).rotate_right(16);
+        s[c] = s[c].wrapping_add(s[d]);
+        s[b] = (s[b] ^ s[c]).rotate_right(12);
+        s[a] = s[a].wrapping_add(s[b]).wrapping_add(my);
+        s[d] = (s[d] ^ s[a]).rotate_right(8);
+        s[c] = s[c].wrapping_add(s[d]);
+        s[b] = (s[b] ^ s[c]).rotate_right(7);
+    }
+
+    fn compress(cv: &[u32; 8], words: &[u32; 16], counter: u64, block_len: u32, flags: u32) -> [u32; 8] {
+        let mut s = [
+            cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+            IV[0], IV[1], IV[2], IV[3],
+            counter as u32, (counter >> 32) as u32, block_len, flags,
+        ];
+        let mut m = *words;
+        for r in 0..7 {
+            g(&mut s, 0, 4, 8, 12, m[0], m[1]);
+            g(&mut s, 1, 5, 9, 13, m[2], m[3]);
+            g(&mut s, 2, 6, 10, 14, m[4], m[5]);
+            g(&mut s, 3, 7, 11, 15, m[6], m[7]);
+            g(&mut s, 0, 5, 10, 15, m[8], m[9]);
+            g(&mut s, 1, 6, 11, 12, m[10], m[11]);
+            g(&mut s, 2, 7, 8, 13, m[12], m[13]);
+            g(&mut s, 3, 4, 9, 14, m[14], m[15]);
+            if r < 6 {
+                let mut next = [0u32; 16];
+                for i in 0..16 {
+                    next[i] = m[MSG_PERMUTATION[i]];
+                }
+                m = next;
+            }
+        }
+        let mut out = [0u32; 8];
+        for i in 0..8 {
+            out[i] = s[i] ^ s[i + 8];
+        }
+        out
+    }
+
+    fn hash_chunk(chunk: &[u8], counter: u64, is_root: bool) -> [u32; 8] {
+        let mut cv = IV;
+        let mut pos = 0;
+        loop {
+            let end = (pos + BLOCK_LEN).min(chunk.len());
+            let mut block = [0u8; BLOCK_LEN];
+            block[..end - pos].copy_from_slice(&chunk[pos..end]);
+            let mut words = [0u32; 16];
+            for (i, w) in words.iter_mut().enumerate() {
+                let off = i * 4;
+                *w = u32::from_le_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
+            }
+            let is_last = end == chunk.len();
+            let mut flags = 0u32;
+            if pos == 0 {
+                flags |= CHUNK_START;
+            }
+            if is_last {
+                flags |= CHUNK_END;
+                if is_root {
+                    flags |= ROOT;
+                }
+            }
+            cv = compress(&cv, &words, counter, (end - pos) as u32, flags);
+            if is_last {
+                return cv;
+            }
+            pos = end;
+        }
+    }
+
+    fn parent_cv(left: &[u32; 8], right: &[u32; 8], is_root: bool) -> [u32; 8] {
+        let mut words = [0u32; 16];
+        words[..8].copy_from_slice(left);
+        words[8..].copy_from_slice(right);
+        let flags = PARENT | if is_root { ROOT } else { 0 };
+        compress(&IV, &words, 0, BLOCK_LEN as u32, flags)
+    }
+
+    let root = if input.len() <= CHUNK_LEN {
+        hash_chunk(input, 0, true)
+    } else {
+        let mut stack: Vec<[u32; 8]> = Vec::with_capacity(54);
+        let n_chunks = input.len().div_ceil(CHUNK_LEN);
+        let mut final_cv = IV;
+        for (idx, chunk) in input.chunks(CHUNK_LEN).enumerate() {
+            let mut cv = hash_chunk(chunk, idx as u64, false);
+            if idx + 1 < n_chunks {
+                let mut total = (idx + 1) as u64;
+                while (total & 1) == 0 {
+                    if let Some(left) = stack.pop() {
+                        cv = parent_cv(&left, &cv, false);
+                    }
+                    total >>= 1;
+                }
+                stack.push(cv);
+            } else {
+                while let Some(left) = stack.pop() {
+                    cv = parent_cv(&left, &cv, stack.is_empty());
+                }
+                final_cv = cv;
+            }
+        }
+        final_cv
+    };
+
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = String::with_capacity(64);
+    for word in root {
+        for byte in word.to_le_bytes() {
+            hex.push(HEX[(byte >> 4) as usize] as char);
+            hex.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    hex
 }

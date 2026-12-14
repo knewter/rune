@@ -8,13 +8,13 @@ mod node_pack;
 mod tables;
 mod tree_state;
 
-pub(crate) use flags::NodeFlags;
+pub(crate) use flags::{NodeFlags, NodeLayoutFlags};
 pub(crate) use node_cold::{NodeCold, NodeRare};
-pub(crate) use node_pack::{NodeColdSlot, NodePath, NodeText, ParentIdx};
+pub(crate) use node_pack::{NodeColdSlot, NodeKey, NodePath, NodeText, ParentIdx};
 pub(crate) use rune_present::timing::fast_paths::CrossBoundaryCounts;
 pub(crate) use tables::NodeTables;
 pub(crate) use tree_state::TreeState;
-pub(in crate::runtime) use tree_state::{HitGeomMeta, InputIndices};
+pub(in crate::runtime) use tree_state::{HitGeomMeta, InputIndices, sync_tracked_slab_gauge};
 
 /// A node's place under a growth stack's row. The row's height carries vertical motion there.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,7 +49,7 @@ pub(in crate::runtime) struct LivePlaceholder {
 pub(crate) struct Node {
     pub id: NodeId,
     pub path: NodePath,
-    pub key: Option<Rc<str>>,
+    pub key: NodeKey,
     pub(crate) handlers: crate::cold::Cold<crate::el::Handlers>,
     /// Combined text + cold metadata slot (`8 B` inline on 64-bit).
     pub(super) cold: NodeColdSlot,
@@ -78,6 +78,8 @@ pub(crate) struct Node {
     /// Per-tree table index for padding + border inset (`0` = `[0.0; 4]`, `255` =
     /// `NodeRare::inset_overflow`).
     pub(super) inset_idx: u8,
+    /// Bit-packed layout-axis metadata captured from Taffy's `CompactStyle` (`NodeLayoutFlags`).
+    pub(super) layout_flags: NodeLayoutFlags,
 }
 
 // Keep `Node` packed at 144 bytes on 64-bit (down from 160 B, saving 16 B per node across
@@ -228,6 +230,44 @@ pub(crate) struct ScrollState {
     /// A direct/user or explicit scroll (or vertical coast) was active on the last scroll step;
     /// cleared on every `step_scroll` independently of scroll observers.
     pub(super) user_scrolling: bool,
+    /// Net keep/anchor/fold-hold vertical scroll shift (points) committed during the current frame.
+    pub(crate) frame_keep_y: f64,
+    /// Whether any hand, wheel, glide, momentum, or touch scroll moved this viewport on the frame.
+    pub(crate) frame_scroll_motion: bool,
+    /// Whether an in-flight `Tx::fling` momentum or elastic edge return owns `[x, y]` with
+    /// touch-parity `TOUCH_END_COAST_VEL` stop cutoff and rubber-band rebound
+    /// (`runtime/scroll/fling.rs`).
+    pub(super) coast_elastic: [bool; 2],
+    /// Per-axis constant deceleration (`pt/s²`) for an in-flight `Tx::fling_with` linear coast
+    /// (`0.0` = touch-parity exponential `SCROLL_DECAY`, `> 0.0` = constant linear deceleration
+    /// until exact rest `v == 0.0`).
+    pub(super) coast_decel: [f32; 2],
+    /// Whether an in-flight `Tx::fling_with` coast (or its pending same-frame post-coast snap
+    /// settle) on `[x, y]` keeps gliding under reduced motion.
+    pub(super) coast_keep_reduced: [bool; 2],
+    /// Whether an in-flight CSS Scroll Snap glide on `[x, y]` was launched by `Tx::fling` so a
+    /// new mouse press (`interrupt_scroll_coast(None)`) halts it cleanly.
+    pub(super) fling_snap: [bool; 2],
+    /// Last committed layout overflow (points, negative while content fits), updated at the end of
+    /// commit layout/scroll sync so `apply_growth_stack` knows pre-commit spare/available room.
+    pub(super) prev_layout_overflow: Option<f64>,
+    /// Drawn vertical scroll offset (points) painted for this viewport on the current frame.
+    pub(super) paint_drawn_y: f64,
+    /// Exact unquantized vertical scroll offset (points) painted for this viewport on this frame.
+    pub(super) paint_exact_y: f64,
+    /// Tree node index of this viewport during the current paint walk (`None` when concealed/unpainted).
+    pub(super) paint_scroll_idx: Option<usize>,
+}
+
+impl ScrollState {
+    /// Clears all per-axis `Tx::fling` / `Tx::fling_with` runtime flags on `axis` (`0 = x`, `1 = y`).
+    #[inline]
+    pub(in crate::runtime) fn clear_fling_axis(&mut self, axis: usize) {
+        self.coast_elastic[axis] = false;
+        self.coast_decel[axis] = 0.0;
+        self.coast_keep_reduced[axis] = false;
+        self.fling_snap[axis] = false;
+    }
 }
 
 /// What moves a viewport's horizontal offset, one motion at a time.
@@ -317,6 +357,66 @@ impl AxisScroll {
     }
 }
 
+/// Per-row vertical margins owned by a growth [`Stack`], interpolated linearly from
+/// `(start_top, start_bottom)` at `start_h` to `(top, bottom)` at `scale_ref_h` while opening,
+/// resurrecting, or closing (`scale_ref_h == 0.0` = full margins held steady).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct RowMargin {
+    pub(super) top: f32,
+    pub(super) bottom: f32,
+    pub(super) start_top: f32,
+    pub(super) start_bottom: f32,
+    pub(super) start_h: f32,
+    /// Reference height for opening/resurrecting/closing margin scaling (`0.0` = full margins).
+    pub(super) scale_ref_h: f32,
+}
+
+impl RowMargin {
+    #[inline]
+    pub(in crate::runtime) fn settled(top: f32, bottom: f32) -> Self {
+        Self { top, bottom, start_top: 0.0, start_bottom: 0.0, start_h: 0.0, scale_ref_h: 0.0 }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn scaling(
+        top: f32,
+        bottom: f32,
+        start_top: f32,
+        start_bottom: f32,
+        start_h: f32,
+        scale_ref_h: f32,
+    ) -> Self {
+        Self { top, bottom, start_top, start_bottom, start_h, scale_ref_h }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn scale(self, h: f32) -> f32 {
+        let span = self.scale_ref_h - self.start_h;
+        if self.scale_ref_h > 1e-4 && span > 1e-4 {
+            ((h - self.start_h) / span).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn effective(self, h: f32) -> (f32, f32) {
+        let k = self.scale(h);
+        (
+            self.start_top + (self.top - self.start_top) * k,
+            self.start_bottom + (self.bottom - self.start_bottom) * k,
+        )
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn settle(&mut self) {
+        self.start_top = 0.0;
+        self.start_bottom = 0.0;
+        self.start_h = 0.0;
+        self.scale_ref_h = 0.0;
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct Stack {
     /// Row ids in presented order, including rows still closing after removal.
@@ -325,6 +425,11 @@ pub(super) struct Stack {
     pub(super) closing: HashMap<NodeId, f64>,
     /// Last known target top (container-relative) per row, for rows that left.
     pub(super) tops: HashMap<NodeId, f32>,
+    /// Per-row vertical margins; empty (zero allocation) for stacks whose rows have zero margin.
+    pub(super) margins: HashMap<NodeId, RowMargin>,
+    /// Per-row signed height deficit (`layout_h - presented_h`, points) delegated to descendant
+    /// growth stacks; empty (zero allocation) for flat stacks.
+    pub(super) nested_deficits: HashMap<NodeId, f64>,
     pub(super) pad_top: f32,
     pub(super) pad_bottom: f32,
     pub(super) gap: f32,
@@ -348,9 +453,52 @@ pub(super) struct Stack {
     pub(super) slides: content_slide::ContentSlides,
     /// Fold rows opening or shutting together as one block.
     pub(super) runs: Vec<growth_runs::GrowthRun>,
+    /// Last committed Taffy vertical slot extent per live row (`layout_h + mt + mb`), for causal
+    /// pinned-growth delta accounting across commits.
+    pub(super) layout_slots: HashMap<NodeId, f64>,
+    /// Stack row gap at the previous commit, for gap delta accounting when rows enter `closing`.
+    pub(super) prev_gap: f32,
+    /// Causal pinned-growth phase (points) folded from rows that retired ahead of `order[0]`.
+    pub(super) pinned_lead: f64,
+    /// Causal pinned-growth scroll-absorbed phase (points) accumulated strictly after each row.
+    pub(super) pinned_after: HashMap<NodeId, f64>,
+    /// Effective display scale `pinned_lead` / `pinned_after` were accumulated at; scale change resets them.
+    pub(super) pinned_scale: f32,
+    /// Exiting rows whose growth height collapsed to zero while their presence fade still runs.
+    pub(super) shut_exits: Vec<NodeId>,
 }
 
 impl Stack {
+    /// Folds a retiring row's `pinned_after` shift into its immediate surviving predecessor in
+    /// `order`, or into `pinned_lead` if none precedes it.
+    #[inline]
+    pub(in crate::runtime) fn fold_retired_pinned_after(
+        pinned_after: &mut HashMap<NodeId, f64>,
+        pinned_lead: &mut f64,
+        old: NodeId,
+        prev_surviving: Option<NodeId>,
+    ) {
+        if let Some(v) = pinned_after.remove(&old)
+            && v != 0.0
+        {
+            match prev_surviving {
+                Some(prev) => {
+                    let entry = pinned_after.entry(prev).or_insert(0.0);
+                    *entry += v;
+                    if entry.abs() < 1e-9 {
+                        pinned_after.remove(&prev);
+                    }
+                }
+                None => {
+                    *pinned_lead += v;
+                    if pinned_lead.abs() < 1e-9 {
+                        *pinned_lead = 0.0;
+                    }
+                }
+            }
+        }
+    }
+
     /// Whether row `id` currently has an active or deferred target taller than its height.
     #[inline]
     pub(in crate::runtime) fn row_growing(&self, id: &NodeId, g: &GrowTrack) -> bool {
@@ -359,6 +507,81 @@ impl Stack {
                 .pending_heights
                 .get(id)
                 .is_some_and(|&h| h > g.h + 1.0 / 128.0)
+    }
+
+    /// Effective `(top, bottom)` vertical margins for row `id` at presented height `h`.
+    #[inline]
+    pub(in crate::runtime) fn row_margin(&self, id: &NodeId, h: f32) -> (f32, f32) {
+        if self.margins.is_empty() {
+            return (0.0, 0.0);
+        }
+        self.margins.get(id).map_or((0.0, 0.0), |m| m.effective(h))
+    }
+
+    /// Whether row `id`'s effective vertical margins still differ from its settled margins.
+    #[inline]
+    pub(in crate::runtime) fn row_margin_unsettled(&self, id: &NodeId, h: f32) -> bool {
+        if self.margins.is_empty() {
+            return false;
+        }
+        self.margins.get(id).is_some_and(|m| {
+            let (mt, mb) = m.effective(h);
+            (mt - m.top).abs() > 1e-4 || (mb - m.bottom).abs() > 1e-4
+        })
+    }
+
+    /// Signed difference `(effective_top + effective_bottom) - (top + bottom)` for row `id` at `h`.
+    #[inline]
+    pub(in crate::runtime) fn row_margin_delta(&self, id: &NodeId, h: f32) -> f32 {
+        if self.margins.is_empty() {
+            return 0.0;
+        }
+        self.margins.get(id).map_or(0.0, |m| {
+            let (mt, mb) = m.effective(h);
+            (mt + mb) - (m.top + m.bottom)
+        })
+    }
+
+    /// Container-relative presented top edge of `target_id` along `order` (points), including
+    /// `pad_top`, inter-row `gap`, preceding rows' heights and margins, and `target_id`'s own
+    /// effective top margin. Returns `None` when `target_id` is not in `order`.
+    #[inline]
+    pub(in crate::runtime) fn presented_row_top(
+        &self,
+        order: &[NodeId],
+        grows: &HashMap<NodeId, GrowTrack>,
+        target_id: NodeId,
+    ) -> Option<f64> {
+        let mut y = f64::from(self.pad_top);
+        let mut first_row = true;
+        for id in order {
+            let Some(g) = grows.get(id) else {
+                if *id == target_id {
+                    if !first_row {
+                        y += f64::from(self.gap);
+                    }
+                    let (mt, _) = self.row_margin(id, 0.0);
+                    return Some(y + f64::from(mt));
+                }
+                continue;
+            };
+            if !first_row {
+                y += f64::from(self.gap);
+            }
+            first_row = false;
+            let (mt, mb) = self.row_margin(id, g.h);
+            y += f64::from(mt);
+            if *id == target_id {
+                return Some(y);
+            }
+            let nested = if self.nested_deficits.is_empty() {
+                0.0
+            } else {
+                self.nested_deficits.get(id).copied().unwrap_or(0.0)
+            };
+            y += (f64::from(g.h) - nested).max(0.0) + f64::from(mb);
+        }
+        None
     }
 }
 

@@ -196,6 +196,12 @@ pub(crate) trait EmbedSurface {
     /// so CPU layout/paint overlaps drawable-pool backpressure and in-frame blend or `COPY_SRC`
     /// switches reconfigure before a single acquisition.
     fn steps_before_acquire(&self) -> bool { false }
+    /// Whether this surface steps the runtime before acquiring a drawable (`Gate::QuietTimer`)
+    /// and skips swapchain acquisition + presentation when [`Self::is_unchanged`] returns `true`.
+    fn skips_unchanged_before_acquire(&self) -> bool { false }
+    /// Whether the just-stepped pre-acquire frame produced zero visual change and can skip
+    /// swapchain acquisition and presentation cleanly.
+    fn is_unchanged(&mut self, _info: &StepInfo) -> bool { false }
     fn surface_health_mut(&mut self) -> &mut EmbedSurfaceHealth;
     fn renderer_srgb_blend(&self) -> bool;
     fn rt_srgb_blend(&self) -> bool;
@@ -258,13 +264,18 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
         }
         let (_, rt) = self.surface.clock_and_rt_mut();
         let _ = rt.follow_font_families();
-        if self.surface.quiet() {
+        // A frame resting on one it presented steps first and presents nothing when it built
+        // the same (`EmbedSurface::quiet`), as does a surface that skips unchanged frames.
+        if self.surface.quiet() && !self.needs_reblend() {
             return Gate::QuietTimer;
         }
-        if self.surface.steps_before_acquire()
-            && *self.surface.surface_health_mut() != EmbedSurfaceHealth::GaveUp
-        {
-            return Gate::PreStepped(self.step_runtime());
+        if *self.surface.surface_health_mut() != EmbedSurfaceHealth::GaveUp {
+            if self.surface.skips_unchanged_before_acquire() && !self.needs_reblend() {
+                return Gate::QuietTimer;
+            }
+            if self.surface.steps_before_acquire() {
+                return Gate::PreStepped(self.step_runtime());
+            }
         }
         Gate::Draw
     }
@@ -276,6 +287,12 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
 
     #[inline]
     fn is_unchanged(&mut self, info: &StepInfo) -> bool {
+        if self.needs_reblend() {
+            return false;
+        }
+        if self.surface.is_unchanged(info) {
+            return true;
+        }
         let animating = info.animating || self.surface.compositor_animating();
         self.surface.unchanged(animating)
     }
@@ -285,9 +302,16 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
         let t0 = self.t0.unwrap_or_else(crate::time::now);
         let comp_animating = self.surface.compositor_animating();
         let (_, rt) = self.surface.clock_and_rt_mut();
+        let keep_ticking = info.animating
+            || comp_animating
+            || rt.stale()
+            || rt.has_pending_input()
+            || rt.has_pending_frame_captures()
+            || rt.live_pending()
+            || rt.text.async_fallbacks_ready();
         self.summary = FrameSummary {
             drew: false,
-            animating: info.animating || comp_animating || rt.stale() || rt.has_pending_input() || rt.has_pending_frame_captures() || rt.live_pending() || rt.text.async_fallbacks_ready(),
+            animating: keep_ticking,
             wake_after_secs: wake_after_secs(rt),
             cpu_us: t0.elapsed().as_micros() as u64,
             composing_only: false,
@@ -361,7 +385,7 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
     fn prepare_reacquire(&mut self, reason: ReacquireReason, _info: &mut StepInfo) -> bool {
         match reason {
             ReacquireReason::Reblend => self.surface.reblend(),
-            #[cfg(any(test, target_os = "macos", all(target_os = "windows", feature = "windows-system-material")))]
+            #[cfg(any(test, target_os = "macos", target_os = "windows"))]
             ReacquireReason::NativeMaterials => true,
             #[cfg(not(target_arch = "wasm32"))]
             ReacquireReason::ContentResize => true,
@@ -658,6 +682,52 @@ impl EmbedDamageTarget {
     }
 }
 
+/// Resolved per-frame damage fraction and whole-frame reason from [`EmbedDamage`].
+#[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple", target_os = "android", desktop_embed))]
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EmbedDamageReport {
+    pub(crate) damage_pct: u8,
+    pub(crate) whole_why: Option<&'static str>,
+}
+
+#[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple", target_os = "android", desktop_embed))]
+impl Default for EmbedDamageReport {
+    fn default() -> Self {
+        Self { damage_pct: 100, whole_why: Some("whole") }
+    }
+}
+
+#[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple", target_os = "android", desktop_embed))]
+#[inline]
+pub(crate) fn resolve_embed_damage_report(
+    was_armed: bool,
+    planned_damage_pct: u8,
+    planned_whole_why: Option<&'static str>,
+    drawn: Result<crate::render::KeptDraw, &'static str>,
+) -> EmbedDamageReport {
+    if !was_armed {
+        return EmbedDamageReport {
+            damage_pct: 100,
+            whole_why: Some(planned_whole_why.unwrap_or("whole")),
+        };
+    }
+    match drawn {
+        Ok(crate::render::KeptDraw::Partial) => EmbedDamageReport {
+            damage_pct: planned_damage_pct,
+            whole_why: None,
+        },
+        Ok(crate::render::KeptDraw::Whole) => EmbedDamageReport {
+            damage_pct: 100,
+            whole_why: Some("kept behind"),
+        },
+        Err(why) => EmbedDamageReport {
+            damage_pct: 100,
+            whole_why: Some(why),
+        },
+    }
+}
+
 /// Per-renderer partial-damage tracker shared by embedded [`super::embed::LayerHost`] surfaces
 /// (iOS, macOS, Android embedders) and stacked Android `AndroidSurface` pages.
 #[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple", target_os = "android", desktop_embed))]
@@ -666,6 +736,9 @@ pub(crate) struct EmbedDamage {
     damage: crate::window::damage::Damage,
     armed: bool,
     pending: bool,
+    planned_damage_pct: u8,
+    planned_whole_why: Option<&'static str>,
+    last_report: EmbedDamageReport,
     #[cfg(test)]
     last_drawn: Option<Result<crate::render::KeptDraw, &'static str>>,
 }
@@ -705,6 +778,7 @@ impl EmbedDamage {
         let dirty_images = rt.images.dirty_images();
         host_step::prepare_gpu_resources(renderer, gpu, rt, target.size, true);
         let prefix_proof = rt.upload_prefix_proof(false);
+        rt.note_upload_prefix_submitted(rt.paint_count(), prefix_proof, rt.instances.len());
         renderer.next_instances_with_prefix(rt.paint_count(), None, prefix_proof, &rt.instances);
         renderer.arm_for_compositor(false);
         let in_place = !target.has_alpha
@@ -715,7 +789,12 @@ impl EmbedDamage {
         let atlas = crate::window::damage::GlyphAtlas::of(&rt.text.atlas);
         let copy_dst = crate::render::damage_restore_via_copy(target.usage, gpu.backend());
         let skip_prefix = renderer.damage_skip_prefix(prefix_proof, &rt.instances);
-        let allow_scroll = copy_dst && crate::render::scroll_blit_fits(target.size, target.format);
+        let allow_scroll = crate::render::damage_supports_scroll_blit(
+            target.usage,
+            gpu.backend(),
+            renderer.supports_first_instance(),
+            renderer.format(),
+        ) && crate::render::scroll_blit_fits(target.size, target.format);
         let planned = self.damage.plan_with_images_inline(
             renderer.last_instances(),
             &rt.instances,
@@ -729,9 +808,9 @@ impl EmbedDamage {
             skip_prefix,
             allow_scroll,
         );
-        self.armed = match planned.plan {
-            crate::window::damage::InlinePlan::All(_) => false,
-            crate::window::damage::InlinePlan::Part { draw, .. } => {
+        let (armed, planned_pct, planned_why) = match planned.plan {
+            crate::window::damage::InlinePlan::All(why) => (false, 100, Some(why)),
+            crate::window::damage::InlinePlan::Part { draw, present } => {
                 renderer.arm_damage_culled(
                     &gpu.device,
                     &gpu.queue,
@@ -743,10 +822,10 @@ impl EmbedDamage {
                     copy_dst,
                 );
                 renderer.note_armed_dirty_image(&rt.instances, planned.first_dirty_image);
-                true
+                (true, crate::damage_area_pct(&present, target.size), None)
             }
-            crate::window::damage::InlinePlan::ScrollBlit { blit, draw, .. } => {
-                renderer.arm_damage_scroll_culled(
+            crate::window::damage::InlinePlan::ScrollBlit { blit, draw, present } => {
+                let armed = renderer.arm_damage_scroll_culled(
                     &gpu.device,
                     &gpu.queue,
                     &rt.instances,
@@ -756,9 +835,17 @@ impl EmbedDamage {
                     target.size,
                     target.format,
                     copy_dst,
-                )
+                );
+                if armed {
+                    (true, crate::damage_area_pct(&present, target.size), None)
+                } else {
+                    (false, 100, Some("scroll blit"))
+                }
             }
         };
+        self.armed = armed;
+        self.planned_damage_pct = planned_pct;
+        self.planned_whole_why = planned_why;
     }
 
     /// Consumes `renderer.damage_drawn()` after every rendered frame (including custom compositor
@@ -771,10 +858,22 @@ impl EmbedDamage {
         if was_armed && drawn.is_err() {
             self.damage.reset();
         }
+        self.last_report = resolve_embed_damage_report(
+            was_armed,
+            self.planned_damage_pct,
+            self.planned_whole_why,
+            drawn,
+        );
         #[cfg(test)]
         {
             self.last_drawn = Some(drawn);
         }
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn last_report(&self) -> EmbedDamageReport {
+        self.last_report
     }
 
     #[cfg(test)]

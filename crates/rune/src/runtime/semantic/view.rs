@@ -43,6 +43,11 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
+    pub(crate) fn drawn_gen(self) -> u64 {
+        self.core.paint.drawn_gen()
+    }
+
+    #[inline(always)]
     pub(crate) fn scrolls(self) -> &'a HashMap<NodeId, ScrollState> {
         &self.core.scroll.scrolls
     }
@@ -108,8 +113,39 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
+    pub(crate) fn live_layout_gen(self) -> u64 {
+        self.core.frame.live_layout_gen
+    }
+
+    #[inline(always)]
     pub(crate) fn nodes_gen(self) -> u64 {
         self.core.tree.nodes_gen()
+    }
+
+    #[inline(always)]
+    pub(crate) fn text_fill_gen(self) -> u64 {
+        self.core.tree.text_fill_gen
+    }
+
+    #[inline(always)]
+    pub(crate) fn present_len(self) -> usize {
+        self.core.commit.memo.present_len.min(self.core.tree.nodes.len())
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_preorder(self) -> bool {
+        self.core.commit.memo.present_len == self.core.tree.nodes.len()
+    }
+
+    #[inline(always)]
+    pub(crate) fn a11y_reused_spans(
+        self,
+        prev_nodes_gen: u64,
+    ) -> &'a [crate::runtime::memo_reuse::A11yReusedSpan] {
+        self.core
+            .commit
+            .a11y_reused
+            .spans_for(prev_nodes_gen, self.core.tree.nodes_gen())
     }
 
     #[inline(always)]
@@ -155,6 +191,16 @@ impl<'a> SemanticView<'a> {
     #[inline(always)]
     pub(crate) fn has_exiting(self) -> bool {
         !self.core.scene.exiting().is_empty()
+    }
+
+    #[inline(always)]
+    pub(crate) fn exiting_len(self) -> usize {
+        self.core.scene.exiting().len()
+    }
+
+    #[inline(always)]
+    pub(crate) fn exiting_ids(self) -> &'a [NodeId] {
+        self.core.scene.exiting()
     }
 
     #[inline(always)]
@@ -251,6 +297,11 @@ impl<'a> SemanticView<'a> {
     #[inline(always)]
     pub(crate) fn takes_focus(self, n: &Node) -> bool {
         self.core.takes_focus(n)
+    }
+
+    #[inline(always)]
+    pub(crate) fn locally_focusable(self, n: &Node) -> bool {
+        self.core.locally_focusable(n)
     }
 
     #[inline(always)]
@@ -405,12 +456,12 @@ impl<'a> SemanticView<'a> {
 
     #[inline(always)]
     pub(crate) fn spell_pause_caret(self, path: &str, range: (usize, usize)) -> Option<usize> {
-        crate::spell::pause::waiting_for(self.core.edit.spell_watch.as_ref(), path, range)
+        crate::runtime::hooks::spell_pause_waiting_for(self.core.edit.spell_watch.as_ref(), path, range)
     }
 
     #[inline(always)]
     pub(crate) fn spell_pause_sig(self) -> u64 {
-        crate::spell::pause::state_sig(self.core.edit.spell_watch.as_ref())
+        crate::runtime::hooks::spell_pause_state_sig(self.core.edit.spell_watch.as_ref())
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -420,5 +471,26 @@ impl<'a> SemanticView<'a> {
             || self.core.pointer_captured()
             || self.core.is_app_dragging()
             || self.core.has_active_drag_out()
+            || self.core.animating
+            || self.core.frame.live_size_springs
+            || self.core.host.window_motion_moving()
+    }
+
+    /// Whether non-streaming motion is active (scroll, pointer/app drag, layout springs,
+    /// window move, or any animation source other than pure `GROWTH | REVEAL` streaming).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline(always)]
+    pub(crate) fn non_streaming_motion_active(self) -> bool {
+        const STREAMING: u16 =
+            crate::runtime::AnimSource::GROWTH | crate::runtime::AnimSource::REVEAL;
+        self.core.a11y_scroll_active()
+            || self.core.pointer_captured()
+            || self.core.is_app_dragging()
+            || self.core.has_active_drag_out()
+            || self.core.frame.live_size_springs
+            || self.core.host.window_motion_moving()
+            || (self.core.animating
+                && (self.core.motion.anim_sources() == 0
+                    || (self.core.motion.anim_sources() & !STREAMING) != 0))
     }
 }

@@ -15,7 +15,7 @@ pub(in crate::runtime) struct LinkState {
 /// Where node `n`'s text starts inside its border box `rect` (points, x0 y0 x1 y1), its text
 /// drawn `k` times its size.
 pub(crate) fn origin(inset: [f32; 4], spec: &TextSpec, flow: TextFlow<'_>, rect: [f32; 4], s: f32, k: f32) -> [f32; 2] {
-    let x = text_x(spec, rect[0] + inset[0] * k, rect[2] - inset[2] * k, text_width(flow.full_width() * k) / s, flow.flow());
+    let x = text_x_flow(spec, rect[0] + inset[0] * k, rect[2] - inset[2] * k, text_width(flow.full_width() * k) / s, flow, k / s);
     let y = text_y(spec, rect[1] + inset[1] * k, rect[3] - inset[3] * k, text_height(spec, flow, s) * k / s);
     [x, y]
 }
@@ -568,10 +568,12 @@ impl RuntimeCore {
 
     /// Pointer up on text `path` of a press with `button` that began on its link `k`: ending on
     /// the same link activates it.
-    pub(in crate::runtime) fn link_up(&mut self, path: &str, k: usize, x: f32, y: f32, button: crate::PointerButton, activation: Option<crate::PressActivation>) {
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn link_up(&mut self, path: &str, k: usize, x: f32, y: f32, button: crate::PointerButton, touch: bool, clicks: u32, activation: Option<crate::PressActivation>) {
         let Some(i) = self.tree.find_path(path, |_| true) else { return };
         if self.link_at(i, x, y) == Some(k) {
-            self.frame.queue.push_press(Action::Link(path.to_owned(), k, button), activation);
+            let point = Some(self.pointer_event(i, x, y).with_touch(touch));
+            self.frame.queue.push_press(Action::Link(path.to_owned(), k, button, touch, point, clicks), activation);
         }
     }
 

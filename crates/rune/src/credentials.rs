@@ -314,23 +314,27 @@ static ACTIVE_SCOPED_HEADLESS: AtomicUsize = AtomicUsize::new(0);
 
 /// Scopes headless runtime and headless audio flags to the current thread, restoring both on drop
 /// (including during unwind) without latching the process-wide atomics.
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
 #[must_use = "hold the guard for the duration of the scoped headless run"]
 pub(crate) struct HeadlessRuntimeGuard {
     prev_runtime: Option<bool>,
+    prev_core: Option<bool>,
     #[cfg(feature = "media")]
     prev_audio: Option<bool>,
 }
 
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
 impl HeadlessRuntimeGuard {
     pub(crate) fn enter() -> Self {
         let prev_runtime = SCOPED_HEADLESS_RUNTIME.with(|slot| slot.replace(Some(true)));
+        let prev_core = rune_core::headless::swap_headless_for_thread(Some(true));
+        rune_core::headless::enter_scoped_headless();
         #[cfg(feature = "media")]
         let prev_audio = crate::audio::swap_headless_audio_for_thread(Some(true));
         ACTIVE_SCOPED_HEADLESS.fetch_add(1, Ordering::Relaxed);
         Self {
             prev_runtime,
+            prev_core,
             #[cfg(feature = "media")]
             prev_audio,
         }
@@ -341,6 +345,8 @@ impl Drop for HeadlessRuntimeGuard {
     fn drop(&mut self) {
         #[cfg(feature = "media")]
         crate::audio::set_headless_audio_for_thread(self.prev_audio);
+        rune_core::headless::set_headless_for_thread(self.prev_core);
+        rune_core::headless::exit_scoped_headless();
         SCOPED_HEADLESS_RUNTIME.with(|slot| slot.set(self.prev_runtime));
         ACTIVE_SCOPED_HEADLESS.fetch_sub(1, Ordering::Relaxed);
     }
@@ -357,12 +363,14 @@ pub(crate) fn note_headless_runtime() {
     #[cfg(not(test))]
     {
         HEADLESS_RUNTIME.store(true, Ordering::Relaxed);
+        rune_core::headless::set_headless(true);
         #[cfg(feature = "media")]
         crate::audio::set_headless_audio(true);
     }
     #[cfg(test)]
     {
         HEADLESS_RUNTIME.with(|h| h.set(true));
+        rune_core::headless::set_headless_for_thread(Some(true));
         #[cfg(feature = "media")]
         crate::audio::set_headless_audio_for_thread(Some(true));
     }

@@ -3,7 +3,10 @@
 use super::*;
 
 mod piece;
+mod pool;
 pub(super) use piece::{inside, no_wrap_ranges_in, pills_in, shaped, span_boxes_in, span_styles_in, spans_in};
+pub(crate) use pool::clear_paragraph_vec_pool;
+pub(super) use pool::{recycle_paragraph_vec, take_paragraph_vec};
 
 /// A text node's layout: one paragraph layout, a multi-column flow over one layout, or a
 /// by-paragraph field's stack of them.
@@ -86,6 +89,111 @@ pub struct PlacedLineWidget {
     pub height: f32,
 }
 
+/// Top-two paragraph width summary (`max`, strictly narrower `second`, and `max_count` holders of
+/// `max`) so shrinking the widest paragraph on Backspace resolves the new document max in O(1)
+/// without scanning every paragraph.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Top2Width {
+    pub(super) max: f32,
+    pub(super) second: f32,
+    pub(super) max_count: u32,
+}
+
+impl Top2Width {
+    #[inline]
+    pub(super) fn push(&mut self, w: f32) {
+        if w > self.max {
+            self.second = self.max;
+            self.max = w;
+            self.max_count = 1;
+        } else if w == self.max {
+            self.max_count = self.max_count.saturating_add(1);
+        } else if w > self.second {
+            self.second = w;
+        }
+    }
+
+    pub(super) fn scan_paragraphs(paragraphs: &[Paragraph]) -> (Self, Self) {
+        let (mut w, mut fw) = (Self::default(), Self::default());
+        for p in paragraphs {
+            w.push(p.widths[0]);
+            fw.push(p.widths[1]);
+        }
+        (w, fw)
+    }
+
+    pub(super) fn try_update(
+        self,
+        old_max_hits: u32,
+        old_touched_second: bool,
+        new_mid: Self,
+    ) -> Option<Self> {
+        if self.max_count == u32::MAX {
+            return None;
+        }
+        if self.max == 0.0 {
+            return if new_mid.max > 0.0 { Some(new_mid) } else { None };
+        }
+        let rem_max_count = self.max_count.checked_sub(old_max_hits)?;
+        if rem_max_count > 0 {
+            if !old_touched_second {
+                let mut out = Self {
+                    max: self.max,
+                    second: self.second,
+                    max_count: rem_max_count,
+                };
+                if new_mid.max_count > 0 {
+                    if new_mid.max > out.max {
+                        out.second = out.max.max(new_mid.second);
+                        out.max = new_mid.max;
+                        out.max_count = new_mid.max_count;
+                    } else if new_mid.max == out.max {
+                        out.max_count = out.max_count.saturating_add(new_mid.max_count);
+                        if new_mid.second > out.second {
+                            out.second = new_mid.second;
+                        }
+                    } else if new_mid.max > out.second {
+                        out.second = new_mid.max;
+                    }
+                }
+                return Some(out);
+            }
+            if new_mid.max_count > 0 {
+                if new_mid.max > self.max {
+                    return Some(Self {
+                        max: new_mid.max,
+                        second: self.max.max(new_mid.second),
+                        max_count: new_mid.max_count,
+                    });
+                }
+                if new_mid.max < self.max && new_mid.max >= self.second {
+                    return Some(Self {
+                        max: self.max,
+                        second: new_mid.max,
+                        max_count: rem_max_count,
+                    });
+                }
+                if new_mid.max == self.max && new_mid.second >= self.second {
+                    return Some(Self {
+                        max: self.max,
+                        second: new_mid.second,
+                        max_count: rem_max_count.saturating_add(new_mid.max_count),
+                    });
+                }
+            }
+            return None;
+        }
+        if !old_touched_second && new_mid.max_count > 0 && new_mid.max > self.second {
+            return Some(Self {
+                max: new_mid.max,
+                second: self.second.max(new_mid.second),
+                max_count: new_mid.max_count,
+            });
+        }
+        None
+    }
+}
+
 /// Process-monotonic non-zero identity of a [`ParagraphLayout`], preventing heap-address ABA
 /// across commits without pinning an `Rc` in per-commit scratch buffers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -153,7 +261,62 @@ pub struct ParagraphLayout {
     pub(super) lazy: Option<Rc<Lazy>>,
 }
 
+
 impl ParagraphLayout {
+    /// Records the most recent `TextEdit` model id, revision, content hash, and single-range
+    /// splice bounds for a live direct-display buffer `(ptr, len)` so the upcoming layout pass
+    /// can verify document identity and compute unchanged prefix/suffix bounds in O(1) without
+    /// cloning the document string into `Keyed`.
+    #[doc(hidden)]
+    pub fn note_edit_hint(
+        ptr: usize,
+        len: usize,
+        model_id: u64,
+        rev: u64,
+        text_hash: u64,
+        last_edit: Option<(u64, u64, u64, u64, u32, u32, u32)>,
+    ) {
+        super::keying::note_edit_hint(ptr, len, model_id, rev, text_hash, last_edit);
+    }
+
+    /// Records an active IME preedit display buffer `(ptr, len)` alongside its model identity,
+    /// committed revision, committed base hash, preedit splice `(display_hash, at, removed, inserted)`,
+    /// and optional `last_edit` splice so incremental layout preserves unchanged paragraphs without
+    /// retaining a duplicate `Rc<str>` copy.
+    #[doc(hidden)]
+    pub fn note_preedit_hint(
+        ptr: usize,
+        len: usize,
+        model_id: u64,
+        rev: u64,
+        text_hash: u64,
+        preedit: (u64, u32, u32, u32),
+        last_edit: Option<(u64, u64, u64, u64, u32, u32, u32)>,
+    ) {
+        super::keying::note_preedit_hint(ptr, len, model_id, rev, text_hash, preedit, last_edit);
+    }
+
+    /// Binds a commit-certified `shape_key` to a previously noted edit or preedit hint for
+    /// `(ptr, len, content_hash)` so `reuse_bounds` verifies document identity in O(1).
+    #[doc(hidden)]
+    pub fn certify_edit_hint_shape(ptr: usize, len: usize, content_hash: u64, shape_key: u64) {
+        super::keying::certify_edit_hint_shape(ptr, len, content_hash, shape_key);
+    }
+
+    /// Returns the registered content hash (committed base hash for direct buffers, spliced
+    /// display hash for active preedit buffers) when an edit hint matches `content`'s `(ptr, len)`.
+    #[doc(hidden)]
+    pub fn hint_content_hash(content: &str) -> Option<u64> {
+        super::keying::hint_content_hash(content)
+    }
+
+    /// Evicts any cached edit/preedit hints belonging to `model_id` (for example when a field
+    /// transitions to `.secure()`).
+    #[doc(hidden)]
+    pub fn evict_model_edit_hints(model_id: u64) {
+        super::keying::evict_model_edit_hints(model_id);
+    }
+
     /// Process-monotonic non-zero identity of this layout, stamped whenever a layout is built,
     /// filled (`fill_paragraphs`), or updated (`with_span_proof`).
     #[inline]
@@ -161,6 +324,9 @@ impl ParagraphLayout {
     pub const fn id(&self) -> std::num::NonZeroU64 {
         self.id.get()
     }
+
+    /// Wrap width (device px) this layout was broken at, for single-width ownership transfer.
+    #[inline] #[doc(hidden)] pub const fn max_width(&self) -> Option<f32> { self.max_width }
 
     /// Whether some of its paragraphs wait to be shaped.
     pub fn waiting(&self) -> bool {
@@ -221,9 +387,12 @@ impl ParagraphLayout {
         self.line_layouts.get(para_idx).map_or(0.0, |ll| line_break::indent_px(ll.first_line_x, self.scale))
     }
 
-    pub(super) fn with_filled(&self, paragraphs: Vec<Paragraph>, width: f32, full_width: f32, height: f32, shaped_epoch: u64, lazy: Option<Rc<Lazy>>) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn with_filled(&self, id: ParagraphLayoutId, paragraphs: Vec<Paragraph>, width_top2: Top2Width, full_width_top2: Top2Width, exact_int_y: bool, height: f32, shaped_epoch: u64, lazy: Option<Rc<Lazy>>) -> Self {
         let Self { id: _, paragraphs: _, line_widgets, width: _, full_width: _, height: _, shaped_epoch: _, lazy: _, max_width, align, text_indent, text_indent_px, hanging_indent, line_layouts, scale, code_block, whole, newline, blank_box, disjoint_spans, span_proof, keyed } = self;
-        Self { id: ParagraphLayoutId::next(), paragraphs, line_widgets: line_widgets.clone(), width, full_width, height, shaped_epoch, lazy, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, newline: *newline, blank_box: *blank_box, disjoint_spans: *disjoint_spans, span_proof: *span_proof, keyed: keyed.clone() }
+        let mut next_keyed = keyed.clone();
+        if let Some(k) = next_keyed.as_mut() { k.set_metrics(width_top2, full_width_top2, exact_int_y); }
+        Self { id, paragraphs, line_widgets: line_widgets.clone(), width: width_top2.max, full_width: full_width_top2.max, height, shaped_epoch, lazy, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, newline: *newline, blank_box: *blank_box, disjoint_spans: *disjoint_spans, span_proof: *span_proof, keyed: next_keyed }
     }
 
     pub(super) fn with_span_proof(&self, disjoint_spans: bool, span_proof: SpanProof) -> Self {
@@ -231,17 +400,40 @@ impl ParagraphLayout {
         Self { id: ParagraphLayoutId::next(), paragraphs: paragraphs.clone(), line_widgets: line_widgets.clone(), width: *width, full_width: *full_width, height: *height, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, shaped_epoch: *shaped_epoch, newline: *newline, blank_box: *blank_box, disjoint_spans, span_proof, keyed: keyed.clone(), lazy: lazy.clone() }
     }
 
+    #[inline]
+    pub(super) fn cache_cost_from_stats(para_len: usize, shaped_bytes: usize, shaped_count: usize) -> usize {
+        shaped_bytes + shaped_count.saturating_sub(1) * 32 + (para_len * size_of::<Paragraph>()).div_ceil(64)
+    }
+
+    /// O(1) cache cost when `self.lazy` tracks exact `cost_stats` for `self.id`.
+    pub(super) fn cache_cost_fast(&self) -> usize {
+        if let Some(lazy) = self.lazy.as_deref() && lazy.cost_stats.0 == self.id {
+            let cost = Self::cache_cost_from_stats(self.paragraphs.len(), lazy.cost_stats.1, lazy.cost_stats.2);
+            #[cfg(debug_assertions)]
+            if self.paragraphs.len() <= 1024 { debug_assert_eq!(cost, self.cache_cost()); }
+            return cost;
+        }
+        self.cache_cost()
+    }
+
     /// Cache cost in `LAYOUT_PER_BYTE` units: shaped text bytes plus one `LAYOUT_BASE` (`32`)
-    /// per extra shaped paragraph plus the `Paragraph` vec and any boxed `ParagraphExtra` metadata.
+    /// per extra unique shaped paragraph plus the `Paragraph` vec and boxed `ParagraphExtra`.
     pub(super) fn cache_cost(&self) -> usize {
-        let (bytes, n, extra_bytes) = self.paragraphs.iter().fold((0usize, 0usize, 0usize), |(b, n, ex), p| {
-            let p_ex = p.extra_bytes();
-            if p.is_shaped() {
-                (b + (p.end_byte() - p.start_byte()), n + 1, ex + p_ex)
-            } else {
-                (b, n, ex + p_ex)
+        let (mut seen_buf, mut seen_len) = ([0usize; 4], 0usize);
+        let mut seen_overflow: Option<rustc_hash::FxHashSet<usize>> = None;
+        let (mut bytes, mut n, mut extra_bytes) = (0usize, 0usize, 0usize);
+        for p in &self.paragraphs {
+            extra_bytes += p.extra_bytes();
+            if !p.is_shaped() { continue; }
+            bytes += p.end_byte() - p.start_byte();
+            if p.start == p.end {
+                let addr = Rc::as_ptr(&p.layout).addr();
+                if seen_buf[..seen_len].contains(&addr) { continue; }
+                if seen_len < seen_buf.len() { seen_buf[seen_len] = addr; seen_len += 1; }
+                else if !seen_overflow.get_or_insert_with(rustc_hash::FxHashSet::default).insert(addr) { continue; }
             }
-        });
+            n += 1;
+        }
         let meta_bytes = self.paragraphs.len() * size_of::<Paragraph>() + extra_bytes;
         bytes + n.saturating_sub(1) * 32 + meta_bytes.div_ceil(64)
     }

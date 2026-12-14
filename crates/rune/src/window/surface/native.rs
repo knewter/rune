@@ -53,6 +53,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) hidden_drawable: super::HiddenDrawable,
     /// Lazy `COPY_SRC` upgrade state preserving `CAMetalLayer.framebufferOnly` (AFBC) at rest.
     pub(in crate::window) copy_src: super::MetalCopySrc,
+    /// Dynamic `CompositeAlphaMode::PostMultiplied` state for `El::native_view_under` on opaque windows.
+    pub(in crate::window) metal_alpha: super::MetalAlpha,
     /// Coalesced, generation-scoped completion wake for native Metal GPU-slot backpressure.
     pub(in crate::window) slot_wake: super::MetalSlotWake,
     /// Whether the GPU or the CPU renderer draws this window's frames (`window::macos`).
@@ -191,6 +193,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) drag_sync: crate::platform::win32::DragHitSync,
     /// Whether other windows cover it whole, as the last frame that looked found (`look`).
     pub(in crate::window) look: crate::window::win32::look::Look,
+    /// Opt-in Win11 `DCompositionWaitForCompositorClock` pacer and `FlipSequentialGuard`.
+    pub(in crate::window) compositor_pace: crate::window::win32::compositor_pace::CompositorPace,
     /// Whether its swap chain can take the next frame (`slot`).
     pub(in crate::window) slot: crate::window::win32::slot::Slot,
     /// DXGI swap-chain presentation timestamp tracker for `App::on_frame_presented`.
@@ -205,8 +209,12 @@ pub(in crate::window) struct Native {
     /// `mode` so `DesktopWindowTarget` closes before `Handover` drops.
     #[cfg(feature = "windows-system-material")]
     pub(in crate::window) materials: crate::system_material::windows::Materials,
-    /// Hosted `El::native_view` child `HWND` containers above the window's surface.
+    /// Hosted `El::native_view` child `HWND` containers and DirectComposition under-visuals.
+    /// Declared before `mode` so child `IDCompositionVisual` handles drop before `Handover` drops.
     pub(in crate::window) native_views: crate::native_view::windows::NativeViews,
+    /// Dynamic `CompositeAlphaMode::PreMultiplied` state for `El::native_view_under` on opaque
+    /// DirectComposition windows.
+    pub(in crate::window) under_alpha: crate::window::win32::alpha::WinUnderAlpha,
     /// Playing clips shown on their own layer under the UI (`video_layer`). Declared before
     /// `mode` so child `IDCompositionVisual` handles drop before `Handover` drops.
     #[cfg(feature = "media")]

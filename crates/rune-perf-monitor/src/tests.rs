@@ -582,8 +582,8 @@ fn latest_frame_tracks_drawn_samples_wraps_and_clears() {
 }
 
 #[test]
-fn stage_times_80b_saturation_and_roundtrip_parity() {
-    assert_eq!(std::mem::size_of::<StageTimes>(), 80);
+fn stage_times_100b_saturation_and_roundtrip_parity() {
+    assert_eq!(std::mem::size_of::<StageTimes>(), 100);
 
     let mut st = StageTimes::default();
     st.add_stage(FrameStage::View, Duration::from_nanos(123_456));
@@ -632,13 +632,19 @@ fn stage_times_80b_saturation_and_roundtrip_parity() {
 }
 
 #[test]
-fn input_and_motion_stages_group_under_host_and_nest_text_without_double_count() {
-    assert_eq!(EXPORT_STAGE_COUNT, 20);
+fn input_motion_and_a11y_stages_group_under_host_and_nest_text_without_double_count() {
+    assert_eq!(EXPORT_STAGE_COUNT, 25);
     assert_eq!(STAGE_NAMES[17], "input");
     assert_eq!(STAGE_NAMES[18], "motion");
-    assert_eq!(STAGE_NAMES[19], "other");
+    assert_eq!(STAGE_NAMES[19], "a11y");
+    assert_eq!(STAGE_NAMES[20], "poll");
+    assert_eq!(STAGE_NAMES[21], "damage");
+    assert_eq!(STAGE_NAMES[22], "occlude");
+    assert_eq!(STAGE_NAMES[23], "layers");
+    assert_eq!(STAGE_NAMES[24], "other");
     assert_eq!(default_stage_group(FrameStage::Input), StageGroup::Host);
     assert_eq!(default_stage_group(FrameStage::Motion), StageGroup::Host);
+    assert_eq!(default_stage_group(FrameStage::A11y), StageGroup::Host);
 
     let mut reducer = crate::stages::AttemptReducer::default();
     let base = rune::time::now();
@@ -668,7 +674,7 @@ fn input_and_motion_stages_group_under_host_and_nest_text_without_double_count()
     for (us, stage, boundary) in events {
         reducer.on_stage_parts(t(base, us), stage, boundary, Some(7));
     }
-    let (stages, _) = reducer.take_for_encoded(7);
+    let (stages, _, _) = reducer.take_for_encoded(7);
     let stages = stages.expect("balanced nested Input/Motion/Text attempt");
     assert_eq!(stages.get(FrameStage::Redraw), Duration::from_micros(200));
     assert_eq!(stages.get(FrameStage::Runtime), Duration::from_micros(1_000));
@@ -678,4 +684,183 @@ fn input_and_motion_stages_group_under_host_and_nest_text_without_double_count()
     assert_eq!(stages.get(FrameStage::Paint), Duration::from_micros(1_000));
     assert_eq!(stages.group(StageGroup::Host), Duration::from_micros(2_900));
     assert_eq!(stages.total_exclusive_nanos(), 5_000_000);
+
+    // FrameStage::A11y records under StageGroup::Host and reports pretty label "A11y".
+    let mut a11y_reducer = crate::stages::AttemptReducer::default();
+    a11y_reducer.on_stage_parts(t(base, 0), FrameStage::Redraw, StageBoundary::Begin, Some(8));
+    a11y_reducer.on_stage_parts(t(base, 100), FrameStage::A11y, StageBoundary::Begin, Some(8));
+    a11y_reducer.on_stage_parts(t(base, 850), FrameStage::A11y, StageBoundary::End, Some(8));
+    a11y_reducer.on_stage_parts(t(base, 1_000), FrameStage::Redraw, StageBoundary::End, Some(8));
+    let (a11y_stages, _, _) = a11y_reducer.take_for_encoded(8);
+    let a11y_stages = a11y_stages.expect("balanced A11y attempt");
+    assert_eq!(a11y_stages.get(FrameStage::A11y), Duration::from_micros(750));
+    assert_eq!(a11y_stages.get(FrameStage::Redraw), Duration::from_micros(250));
+    assert_eq!(a11y_stages.group(StageGroup::Host), Duration::from_micros(1_000));
+    assert_eq!(a11y_stages.largest_non_pacing_stage(), Some(FrameStage::A11y));
+}
+
+#[test]
+fn post_frame_a11y_stage_records_in_monitor_snapshots_and_export_ring() {
+    let base = rune::time::now();
+    let mut mon = WindowMonitor::new(MonitorConfig {
+        work_budget: Duration::from_millis(5),
+        export_capacity: 16,
+        ..Default::default()
+    })
+    .unwrap();
+    mon.set_visible(true);
+    mon.set_export_recording(true);
+
+    // Frame 1: Redraw + Layout closes and emits Encoded(1), THEN Host::a11y_turn emits
+    // FrameStage::A11y with seq = Some(1) (matching frame_reports.last_seq()).
+    mon.observe_stage_parts(t(base, 0), FrameStage::Redraw, StageBoundary::Begin, Some(1));
+    mon.observe_stage_parts(t(base, 100), FrameStage::Layout, StageBoundary::Begin, Some(1));
+    mon.observe_stage_parts(t(base, 1_100), FrameStage::Layout, StageBoundary::End, Some(1));
+    mon.observe_stage_parts(t(base, 1_200), FrameStage::Redraw, StageBoundary::End, Some(1));
+    mon.observe_encoded_parts(
+        t(base, 1_250),
+        1,
+        FrameOutcome::Drawn,
+        Some(4.0),
+        Some(2.0),
+        None,
+        None,
+    );
+    mon.observe_stage_parts(t(base, 1_300), FrameStage::A11y, StageBoundary::Begin, Some(1));
+    mon.observe_stage_parts(t(base, 4_800), FrameStage::A11y, StageBoundary::End, Some(1));
+
+    let latest1 = mon.latest_frame().expect("frame 1 recorded");
+    let snap1 = mon.snapshot(t(base, 5_000));
+    let st1 = latest1.stages.expect("frame 1 has StageTimes");
+    assert_eq!(st1.get(FrameStage::A11y), Duration::from_micros(3_500));
+    assert_eq!(st1.get(FrameStage::Layout), Duration::from_micros(1_000));
+    assert_eq!(
+        snap1.mean_stages().expect("mean stages").get(FrameStage::A11y),
+        Duration::from_micros(3_500)
+    );
+    assert_eq!(snap1.dominant_breach_stage(), Some(FrameStage::A11y));
+
+    // Frame 2: post-frame A11y emitted with seq = None also attaches to the latest drawn frame.
+    mon.observe_stage_parts(t(base, 10_000), FrameStage::Redraw, StageBoundary::Begin, Some(2));
+    mon.observe_stage_parts(t(base, 10_500), FrameStage::Redraw, StageBoundary::End, Some(2));
+    mon.observe_encoded_parts(
+        t(base, 10_550),
+        2,
+        FrameOutcome::Drawn,
+        Some(1.0),
+        Some(0.5),
+        None,
+        None,
+    );
+    mon.observe_stage_parts(t(base, 10_600), FrameStage::A11y, StageBoundary::Begin, None);
+    mon.observe_stage_parts(t(base, 12_100), FrameStage::A11y, StageBoundary::End, None);
+
+    let latest2 = mon.latest_frame().expect("frame 2 recorded");
+    let snap2 = mon.snapshot(t(base, 13_000));
+    assert_eq!(
+        latest2.stages.expect("frame 2 stages").get(FrameStage::A11y),
+        Duration::from_micros(1_500)
+    );
+    assert_eq!(
+        snap2.mean_stages().expect("mean stages").get(FrameStage::A11y),
+        Duration::from_micros(2_500)
+    );
+
+    let export = mon.capture_export_at(
+        t(base, 13_000),
+        crate::ExportMeta::default(),
+        None,
+        "active",
+    );
+    let a11y_idx = crate::stages::stage_index(FrameStage::A11y).expect("a11y index");
+    assert_eq!(export.frames.len(), 2);
+    assert_eq!(export.frames[0].stage_us(a11y_idx), 3_500);
+    assert_eq!(export.frames[1].stage_us(a11y_idx), 1_500);
+}
+
+#[test]
+fn post_frame_a11y_accounts_in_frame_work_max_ms_and_breach() {
+    let base = rune::time::now();
+    let mut mon = WindowMonitor::new(MonitorConfig {
+        work_budget: Duration::from_millis(5),
+        export_capacity: 16,
+        ..Default::default()
+    })
+    .unwrap();
+    mon.set_visible(true);
+    mon.set_export_recording(true);
+
+    // Frame 1: calm update+encode (1.5 ms < 5.0 ms budget), followed by a 55.0 ms post-frame A11y
+    // stall on the same frame sequence.
+    mon.observe_stage_parts(t(base, 0), FrameStage::Redraw, StageBoundary::Begin, Some(1));
+    mon.observe_stage_parts(t(base, 100), FrameStage::Layout, StageBoundary::Begin, Some(1));
+    mon.observe_stage_parts(t(base, 900), FrameStage::Layout, StageBoundary::End, Some(1));
+    mon.observe_stage_parts(t(base, 1_500), FrameStage::Redraw, StageBoundary::End, Some(1));
+    mon.observe_encoded_parts(
+        t(base, 1_550),
+        1,
+        FrameOutcome::Drawn,
+        Some(1.0),
+        Some(0.5),
+        None,
+        None,
+    );
+    assert_eq!(mon.snapshot(t(base, 1_600)).latency().breaches(), 0);
+    assert_eq!(mon.snapshot(t(base, 1_600)).recent_breaches().count(), 0);
+
+    mon.observe_stage_parts(t(base, 2_000), FrameStage::A11y, StageBoundary::Begin, Some(1));
+    mon.observe_stage_parts(t(base, 57_000), FrameStage::A11y, StageBoundary::End, Some(1));
+
+    let expected_work = Duration::from_micros(56_500);
+    let latest = mon.latest_frame().expect("frame 1 recorded");
+    let snap = mon.snapshot(t(base, 58_000));
+    assert_eq!(latest.work, Some(expected_work));
+    assert_eq!(
+        latest.stages.expect("stages").get(FrameStage::A11y),
+        Duration::from_millis(55),
+    );
+    assert_eq!(snap.latency().max(), Some(expected_work));
+    assert_eq!(snap.latency().breaches(), 1);
+    assert_eq!(snap.recent_breaches().count(), 1);
+    assert_eq!(
+        snap.held_peak().expect("held peak").work,
+        Some(expected_work),
+    );
+    assert_eq!(snap.dominant_breach_stage(), Some(FrameStage::A11y));
+
+    let export = mon.capture_export_at(
+        t(base, 58_000),
+        crate::ExportMeta::default(),
+        None,
+        "active",
+    );
+    let a11y_idx = crate::stages::stage_index(FrameStage::A11y).expect("a11y index");
+    assert_eq!(export.rolling.max_us, Some(56_500));
+    assert_eq!(export.rolling.breaches, 1);
+    assert_eq!(export.frames.len(), 1);
+    assert_eq!(export.frames[0].work_us(), Some(56_500));
+    assert!(export.frames[0].is_breach());
+    assert_eq!(export.frames[0].stage_us(a11y_idx), 55_000);
+
+    // Armed trigger freezes on an A11y-induced breach and sets EXPORT_FLAG_TRIGGER_HIT.
+    let mut armed = WindowMonitor::new(MonitorConfig {
+        work_budget: Duration::from_millis(5),
+        export_capacity: 16,
+        ..Default::default()
+    })
+    .unwrap();
+    armed.set_visible(true);
+    armed.set_export_recording(true);
+    armed.control(Control::Arm, t(base, 0));
+    armed.observe_encoded_parts(t(base, 1_000), 1, FrameOutcome::Drawn, Some(1.0), Some(0.5), None, None);
+    assert_eq!(armed.snapshot(t(base, 1_100)).capture(), Capture::ArmedTrigger);
+    armed.observe_stage_parts(t(base, 2_000), FrameStage::A11y, StageBoundary::Begin, Some(1));
+    armed.observe_stage_parts(t(base, 12_000), FrameStage::A11y, StageBoundary::End, Some(1));
+    assert_eq!(armed.snapshot(t(base, 13_000)).capture(), Capture::Frozen);
+    let armed_export = armed.capture_export_at(t(base, 13_000), crate::ExportMeta::default(), None, "active");
+    assert_ne!(
+        armed_export.frames[0].flags & crate::export_ring::EXPORT_FLAG_TRIGGER_HIT,
+        0,
+        "A11y-induced armed trigger breach must set EXPORT_FLAG_TRIGGER_HIT",
+    );
 }

@@ -26,6 +26,12 @@ impl HighlightSession {
     /// - When the next pending line exceeds the remaining byte budget, `step` preempts mid-line
     ///   via the live engine's sub-line budget so a single multi-megabyte line cannot stall a tick.
     pub fn step(&mut self, viewport_lines: Range<usize>, budget: StepBudget) -> StepResult {
+        let res = self.step_inner(viewport_lines, budget);
+        self.sync_gauge();
+        res
+    }
+
+    fn step_inner(&mut self, viewport_lines: Range<usize>, budget: StepBudget) -> StepResult {
         self.maybe_upgrade_web_engine();
         let rev = self.revision;
         if let Engine::Auto(doc) = &mut self.engine {
@@ -129,7 +135,7 @@ impl HighlightSession {
             Ok((next_pending, lines_processed, bytes_processed)) => {
                 *pending = next_pending;
                 if next_pending.is_none() {
-                    record_settled_floor(compact_floor, wasm.mem.capacity(), *byte_len);
+                    record_settled_floor(compact_floor, wasm.memory_bytes(), *byte_len);
                 }
                 let after_cursor = next_pending.map_or(lc, |c| c.next_line);
                 let settled_lines =
@@ -162,6 +168,12 @@ impl HighlightSession {
 
     /// Synchronously finishes all pending lines before `end_line`.
     pub fn flush_through(&mut self, end_line: usize) -> StepResult {
+        let res = self.flush_through_inner(end_line);
+        self.sync_gauge();
+        res
+    }
+
+    fn flush_through_inner(&mut self, end_line: usize) -> StepResult {
         self.maybe_upgrade_web_engine();
         let rev = self.revision;
         if let Engine::Auto(doc) = &mut self.engine {
@@ -230,7 +242,7 @@ impl HighlightSession {
             Ok((next_pending, lines_processed, bytes_processed)) => {
                 *pending = next_pending;
                 if next_pending.is_none() {
-                    record_settled_floor(compact_floor, wasm.mem.capacity(), *byte_len);
+                    record_settled_floor(compact_floor, wasm.memory_bytes(), *byte_len);
                 }
                 let after_cursor = next_pending.map_or(lc, |c| c.next_line);
                 StepResult {

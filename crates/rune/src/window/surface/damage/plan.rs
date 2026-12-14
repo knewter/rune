@@ -2,6 +2,29 @@
 
 use super::*;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod continuity;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) use continuity::ScrollContinuity;
+
+/// Resolves [`images::collect_image_damage`] at most once per `plan_inline_inner` call.
+#[inline]
+fn cached_image_damage<'a>(
+    cache: &'a mut Option<images::ImageDamage>,
+    instances: &[Instance],
+    dirty_images: &[DirtyAtlasRect],
+    size: (u32, u32),
+    clip_stack: &mut Vec<[u32; 4]>,
+) -> &'a images::ImageDamage {
+    cache.get_or_insert_with(|| {
+        if dirty_images.is_empty() {
+            images::ImageDamage::None
+        } else {
+            images::collect_image_damage(instances, dirty_images, size, clip_stack)
+        }
+    })
+}
+
 impl Damage {
     /// Whether a loop-only frame (`Renderer::arm_loop` / `Renderer::arm_cycle`) may patch only
     /// `patched` instead of going through `plan`: the swap chain, size and clear colour still
@@ -192,7 +215,111 @@ impl Damage {
         skip_prefix: usize,
         allow_scroll: bool,
     ) -> InlineImagePlan {
-        self.plan_with_images_surfaces_and_whole_prefix_scroll_inline(
+        self.plan_with_images_surfaces_and_scroll_hint_inline(
+            prev,
+            instances,
+            size,
+            clear,
+            swap,
+            atlas,
+            fade_stops,
+            in_place,
+            dirty_images,
+            surface_rects,
+            skip_prefix,
+            allow_scroll,
+            false,
+        )
+    }
+
+    /// Resolves and caches the adapter-aware partial-damage integer percentage cap
+    /// ([`LOW_UMA_MOST_PCT`] on `LowFillRateUma`, else [`MOST_PCT`]), keyed by `gpu.device_key()`
+    /// so per-frame checks avoid `wgpu::Adapter::get_info()` heap allocations.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn most_pct_for_gpu(&mut self, gpu: &crate::render::Gpu) -> u32 {
+        let key = gpu.device_key();
+        if let Some((cached_key, pct)) = self.most_pct_cache
+            && cached_key == key
+        {
+            return pct;
+        }
+        let pct = most_pct_for_policy(
+            rune_render::damaged::RetainedDamagePolicy::for_adapter(Some(&gpu.adapter)),
+        );
+        self.most_pct_cache = Some((key, pct));
+        pct
+    }
+
+    /// Like [`Self::plan_with_images_and_surfaces_inline`], also accepting a runtime
+    /// `scrolling_hint` so active scroll frames can probe and validate [`scroll::plan_scroll_hinted`]
+    /// before running the full multiset diff.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(
+        any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
+        allow(dead_code)
+    )]
+    pub(crate) fn plan_with_images_surfaces_and_scroll_hint_inline(
+        &mut self,
+        prev: Option<&[Instance]>,
+        instances: &[Instance],
+        size: (u32, u32),
+        clear: [f32; 4],
+        swap: u64,
+        atlas: GlyphAtlas,
+        fade_stops: [f32; 2],
+        in_place: bool,
+        dirty_images: &[DirtyAtlasRect],
+        surface_rects: &[[u32; 4]],
+        skip_prefix: usize,
+        allow_scroll: bool,
+        scrolling_hint: bool,
+    ) -> InlineImagePlan {
+        self.plan_with_images_surfaces_scroll_hint_and_most_inline(
+            prev,
+            instances,
+            size,
+            clear,
+            swap,
+            atlas,
+            fade_stops,
+            in_place,
+            dirty_images,
+            surface_rects,
+            skip_prefix,
+            allow_scroll,
+            scrolling_hint,
+            MOST_PCT,
+        )
+    }
+
+    /// Like [`Self::plan_with_images_surfaces_and_scroll_hint_inline`], using an explicit
+    /// adapter-aware partial-damage integer percentage cap `most_pct` ([`LOW_UMA_MOST_PCT`] on
+    /// `LowFillRateUma` adapters, [`MOST_PCT`] everywhere else).
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(
+        any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
+        allow(dead_code)
+    )]
+    pub(crate) fn plan_with_images_surfaces_scroll_hint_and_most_inline(
+        &mut self,
+        prev: Option<&[Instance]>,
+        instances: &[Instance],
+        size: (u32, u32),
+        clear: [f32; 4],
+        swap: u64,
+        atlas: GlyphAtlas,
+        fade_stops: [f32; 2],
+        in_place: bool,
+        dirty_images: &[DirtyAtlasRect],
+        surface_rects: &[[u32; 4]],
+        skip_prefix: usize,
+        allow_scroll: bool,
+        scrolling_hint: bool,
+        most_pct: u32,
+    ) -> InlineImagePlan {
+        self.plan_inline_inner(
             prev,
             instances,
             size,
@@ -206,6 +333,8 @@ impl Damage {
             surface_rects,
             skip_prefix,
             allow_scroll,
+            scrolling_hint,
+            most_pct,
         )
     }
 
@@ -244,161 +373,52 @@ impl Damage {
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn plan_with(
-        &mut self,
-        prev: Option<&[Instance]>,
-        instances: &[Instance],
-        size: (u32, u32),
-        clear: [f32; 4],
-        swap: u64,
-        atlas: GlyphAtlas,
-        fade_stops: [f32; 2],
-        in_place: bool,
+        &mut self, prev: Option<&[Instance]>, instances: &[Instance], size: (u32, u32),
+        clear: [f32; 4], swap: u64, atlas: GlyphAtlas, fade_stops: [f32; 2], in_place: bool,
         whole_frames: bool,
     ) -> Plan {
-        self.plan_with_images_and_whole(
-            prev,
-            instances,
-            size,
-            clear,
-            swap,
-            atlas,
-            fade_stops,
-            in_place,
-            whole_frames,
-            &[],
-        )
-        .plan
+        self.plan_with_images_and_whole(prev, instances, size, clear, swap, atlas, fade_stops, in_place, whole_frames, &[]).plan
     }
 
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn plan_with_images_and_whole(
-        &mut self,
-        prev: Option<&[Instance]>,
-        instances: &[Instance],
-        size: (u32, u32),
-        clear: [f32; 4],
-        swap: u64,
-        atlas: GlyphAtlas,
-        fade_stops: [f32; 2],
-        in_place: bool,
-        whole_frames: bool,
-        dirty_images: &[DirtyAtlasRect],
+        &mut self, prev: Option<&[Instance]>, instances: &[Instance], size: (u32, u32),
+        clear: [f32; 4], swap: u64, atlas: GlyphAtlas, fade_stops: [f32; 2], in_place: bool,
+        whole_frames: bool, dirty_images: &[DirtyAtlasRect],
     ) -> ImagePlan {
-        self.plan_with_images_and_whole_prefix(
-            prev,
-            instances,
-            size,
-            clear,
-            swap,
-            atlas,
-            fade_stops,
-            in_place,
-            whole_frames,
-            dirty_images,
-            0,
-        )
+        self.plan_with_images_and_whole_prefix(prev, instances, size, clear, swap, atlas, fade_stops, in_place, whole_frames, dirty_images, 0)
     }
 
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn plan_with_images_and_whole_prefix(
-        &mut self,
-        prev: Option<&[Instance]>,
-        instances: &[Instance],
-        size: (u32, u32),
-        clear: [f32; 4],
-        swap: u64,
-        atlas: GlyphAtlas,
-        fade_stops: [f32; 2],
-        in_place: bool,
-        whole_frames: bool,
-        dirty_images: &[DirtyAtlasRect],
-        skip_prefix: usize,
+        &mut self, prev: Option<&[Instance]>, instances: &[Instance], size: (u32, u32),
+        clear: [f32; 4], swap: u64, atlas: GlyphAtlas, fade_stops: [f32; 2], in_place: bool,
+        whole_frames: bool, dirty_images: &[DirtyAtlasRect], skip_prefix: usize,
     ) -> ImagePlan {
-        let inline = self.plan_with_images_and_whole_prefix_inline(
-            prev,
-            instances,
-            size,
-            clear,
-            swap,
-            atlas,
-            fade_stops,
-            in_place,
-            whole_frames,
-            dirty_images,
-            skip_prefix,
-        );
-        ImagePlan {
-            plan: inline.plan.into_plan(),
-            first_dirty_image: inline.first_dirty_image,
-        }
+        let inline = self.plan_with_images_and_whole_prefix_inline(prev, instances, size, clear, swap, atlas, fade_stops, in_place, whole_frames, dirty_images, skip_prefix);
+        ImagePlan { plan: inline.plan.into_plan(), first_dirty_image: inline.first_dirty_image }
     }
 
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn plan_with_images_and_whole_prefix_inline(
-        &mut self,
-        prev: Option<&[Instance]>,
-        instances: &[Instance],
-        size: (u32, u32),
-        clear: [f32; 4],
-        swap: u64,
-        atlas: GlyphAtlas,
-        fade_stops: [f32; 2],
-        in_place: bool,
-        whole_frames: bool,
-        dirty_images: &[DirtyAtlasRect],
-        skip_prefix: usize,
+        &mut self, prev: Option<&[Instance]>, instances: &[Instance], size: (u32, u32),
+        clear: [f32; 4], swap: u64, atlas: GlyphAtlas, fade_stops: [f32; 2], in_place: bool,
+        whole_frames: bool, dirty_images: &[DirtyAtlasRect], skip_prefix: usize,
     ) -> InlineImagePlan {
-        self.plan_with_images_and_whole_prefix_scroll_inline(
-            prev,
-            instances,
-            size,
-            clear,
-            swap,
-            atlas,
-            fade_stops,
-            in_place,
-            whole_frames,
-            dirty_images,
-            skip_prefix,
-            true,
-        )
+        self.plan_with_images_and_whole_prefix_scroll_inline(prev, instances, size, clear, swap, atlas, fade_stops, in_place, whole_frames, dirty_images, skip_prefix, true)
     }
 
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn plan_with_images_and_whole_prefix_scroll_inline(
-        &mut self,
-        prev: Option<&[Instance]>,
-        instances: &[Instance],
-        size: (u32, u32),
-        clear: [f32; 4],
-        swap: u64,
-        atlas: GlyphAtlas,
-        fade_stops: [f32; 2],
-        in_place: bool,
-        whole_frames: bool,
-        dirty_images: &[DirtyAtlasRect],
-        skip_prefix: usize,
-        allow_scroll: bool,
+        &mut self, prev: Option<&[Instance]>, instances: &[Instance], size: (u32, u32),
+        clear: [f32; 4], swap: u64, atlas: GlyphAtlas, fade_stops: [f32; 2], in_place: bool,
+        whole_frames: bool, dirty_images: &[DirtyAtlasRect], skip_prefix: usize, allow_scroll: bool,
     ) -> InlineImagePlan {
-        self.plan_with_images_surfaces_and_whole_prefix_scroll_inline(
-            prev,
-            instances,
-            size,
-            clear,
-            swap,
-            atlas,
-            fade_stops,
-            in_place,
-            whole_frames,
-            dirty_images,
-            &[],
-            skip_prefix,
-            allow_scroll,
-        )
+        self.plan_with_images_surfaces_and_whole_prefix_scroll_inline(prev, instances, size, clear, swap, atlas, fade_stops, in_place, whole_frames, dirty_images, &[], skip_prefix, allow_scroll)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -418,11 +438,51 @@ impl Damage {
         skip_prefix: usize,
         allow_scroll: bool,
     ) -> InlineImagePlan {
+        self.plan_inline_inner(
+            prev,
+            instances,
+            size,
+            clear,
+            swap,
+            atlas,
+            fade_stops,
+            in_place,
+            whole_frames,
+            dirty_images,
+            surface_rects,
+            skip_prefix,
+            allow_scroll,
+            false,
+            MOST_PCT,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_inline_inner(
+        &mut self,
+        prev: Option<&[Instance]>,
+        instances: &[Instance],
+        size: (u32, u32),
+        clear: [f32; 4],
+        swap: u64,
+        atlas: GlyphAtlas,
+        fade_stops: [f32; 2],
+        in_place: bool,
+        whole_frames: bool,
+        dirty_images: &[DirtyAtlasRect],
+        surface_rects: &[[u32; 4]],
+        skip_prefix: usize,
+        allow_scroll: bool,
+        scrolling_hint: bool,
+        most_pct: u32,
+    ) -> InlineImagePlan {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.synthetic_present = false;
         }
         if size.0 == 0 || size.1 == 0 {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.scroll_continuity.clear();
             self.shape = None;
             return InlineImagePlan {
                 plan: InlinePlan::All("empty"),
@@ -446,12 +506,17 @@ impl Damage {
         #[cfg(not(target_arch = "wasm32"))]
         let mut scroll_plan = None;
         #[cfg(target_arch = "wasm32")]
-        let _ = allow_scroll;
+        let _ = (allow_scroll, scrolling_hint);
+        let same_surface = prev_shape.is_some_and(|s| s.size == size && s.clear == clear && s.swap == swap);
+        #[cfg(not(target_arch = "wasm32"))]
+        if prev.is_none() || !same_surface {
+            self.scroll_continuity.clear();
+        }
         let (now, why) = match (
             in_place && !whole_frames,
             crate::render::supports_clear(clear),
             prev,
-            prev_shape.is_some_and(|s| s.size == size && s.clear == clear && s.swap == swap),
+            same_surface,
             prev_shape.is_some_and(|s| s.fade_stops == fade_bits),
             prev_shape.is_some_and(|s| s.atlas_resets == atlas.resets),
             !glyph_refill,
@@ -471,6 +536,27 @@ impl Damage {
             (_, _, _, _, _, false, _) => (InlineArea::All, "glyph atlas reset"),
             (_, _, _, _, _, _, false) => (InlineArea::All, "glyph atlas fill"),
             (_, _, Some(last), _, _, _, _) => {
+                let mut image_damage_cache: Option<images::ImageDamage> = None;
+                #[cfg(not(target_arch = "wasm32"))]
+                let preplan_state = match continuity::preplan_scroll_for_frame(
+                    self,
+                    last,
+                    instances,
+                    dirty_images,
+                    surface_rects,
+                    size,
+                    swap,
+                    shape,
+                    atlas,
+                    prev_rasterized,
+                    skip_prefix,
+                    allow_scroll,
+                    scrolling_hint,
+                    &mut image_damage_cache,
+                ) {
+                    Ok(fast_plan) => return fast_plan,
+                    Err(state) => state,
+                };
                 let (now, why, mut seen) = classify_changed_from_inline(
                     last,
                     instances,
@@ -479,10 +565,12 @@ impl Damage {
                     prev_rasterized,
                     &mut self.scratch,
                     skip_prefix,
+                    most_pct,
                 );
                 let (now, why) = match now {
                     InlineArea::Rects(existing) if !dirty_images.is_empty() => {
-                        match images::collect_image_damage(
+                        match cached_image_damage(
+                            &mut image_damage_cache,
                             instances,
                             dirty_images,
                             size,
@@ -494,12 +582,13 @@ impl Damage {
                             }
                             images::ImageDamage::None => (InlineArea::Rects(existing), why),
                             images::ImageDamage::Rects { rects, first_idx } => {
-                                first_dirty_image = Some(first_idx);
+                                first_dirty_image = Some(*first_idx);
                                 let (merged, merged_why) = images::merge_image_rects(
                                     existing.to_vec(),
-                                    rects,
+                                    rects.clone(),
                                     size,
                                     &mut seen,
+                                    most_pct,
                                 );
                                 (InlineArea::from_area(merged), merged_why)
                             }
@@ -514,6 +603,7 @@ impl Damage {
                             surface_rects.to_vec(),
                             size,
                             &mut seen,
+                            most_pct,
                         );
                         let reason = if merged_why == "most of it changed" {
                             "most of it changed"
@@ -525,53 +615,25 @@ impl Damage {
                     other => (other, why),
                 };
                 #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let inplace_atlas = atlas.dirty_rows && atlas.rasterized == prev_rasterized;
-                    if allow_scroll
-                        && matches!(now, InlineArea::All | InlineArea::Many)
-                        && surface_rects.is_empty()
-                        && !inplace_atlas
-                        && why != "glyph atlas"
-                        && why != "image"
-                    {
-                        let image_damage = if dirty_images.is_empty() {
-                            Some((Vec::new(), None))
-                        } else {
-                            match images::collect_image_damage(
-                                instances,
-                                dirty_images,
-                                size,
-                                &mut self.scratch.clip_stack,
-                            ) {
-                                images::ImageDamage::Whole => None,
-                                images::ImageDamage::None => Some((Vec::new(), None)),
-                                images::ImageDamage::Rects { rects, first_idx } => {
-                                    Some((rects, Some(first_idx)))
-                                }
-                            }
-                        };
-                        if let Some((extra_dirty, img_first_idx)) = image_damage {
-                            scroll_plan = scroll::plan_scroll(
-                                last,
-                                instances,
-                                size,
-                                &extra_dirty,
-                                &mut self.scroll,
-                            );
-                            if let Some(sp) = scroll_plan {
-                                if img_first_idx.is_some() {
-                                    first_dirty_image = img_first_idx;
-                                }
-                                seen = Some([
-                                    sp.blit.dst_x,
-                                    sp.blit.dst_y,
-                                    sp.blit.dst_x + sp.blit.width,
-                                    sp.blit.dst_y + sp.blit.height,
-                                ]);
-                            }
-                        }
-                    }
-                }
+                continuity::postplan_scroll_for_frame(
+                    self,
+                    preplan_state,
+                    &now,
+                    why,
+                    last,
+                    instances,
+                    dirty_images,
+                    surface_rects,
+                    size,
+                    atlas,
+                    prev_rasterized,
+                    skip_prefix,
+                    allow_scroll,
+                    &mut image_damage_cache,
+                    &mut first_dirty_image,
+                    &mut seen,
+                    &mut scroll_plan,
+                );
                 self.seen = seen;
                 (now, why)
             }
@@ -579,11 +641,27 @@ impl Damage {
         #[cfg(not(target_arch = "wasm32"))]
         if scroll_plan.is_none() {
             self.scroll.note_unused();
+            match now {
+                // Whole-frame redraws (tab/content switch, whole-image invalidation, full reset)
+                // invalidate prior scroll continuity immediately.
+                InlineArea::All | InlineArea::Many => self.scroll_continuity.clear(),
+                // Settled stationary frame with no active scroll hint clears continuity immediately.
+                InlineArea::Rects(r) if r.is_empty() && !scrolling_hint => {
+                    self.scroll_continuity.clear();
+                }
+                InlineArea::Rects(_) if scrolling_hint => {
+                    self.scroll_continuity.note_scroll(swap, size, (0, 0));
+                }
+                InlineArea::Rects(_) => {
+                    self.scroll_continuity.note_non_scroll(swap, size);
+                }
+            }
         }
         self.shape = Some(shape);
         self.atlas_rasterized = atlas.rasterized;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(sp) = scroll_plan {
+            self.scroll_continuity.note_scroll(swap, size, sp.blit.delta());
             return InlineImagePlan {
                 plan: InlinePlan::ScrollBlit {
                     blit: sp.blit,
@@ -615,10 +693,42 @@ impl Damage {
         }
     }
 
+    /// Records a whole-frame baseline in O(1) without diffing instances (used when unfocused
+    /// retained-damage suppression short-circuits planning before arming).
+    #[cfg_attr(
+        any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
+        allow(dead_code)
+    )]
+    pub(crate) fn note_whole(
+        &mut self,
+        size: (u32, u32),
+        clear: [f32; 4],
+        swap: u64,
+        atlas: GlyphAtlas,
+        fade_stops: [f32; 2],
+    ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.scroll_continuity.clear();
+            self.synthetic_present = false;
+            self.scroll.note_unused();
+        }
+        self.seen = None;
+        self.atlas_rasterized = atlas.rasterized;
+        self.shape = (size.0 > 0 && size.1 > 0).then_some(Shape {
+            size,
+            clear,
+            swap,
+            atlas_resets: atlas.resets,
+            fade_stops: fade_stops_bits(fade_stops),
+        });
+    }
+
     /// A new swap chain: the next frame draws whole.
     pub(crate) fn reset(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.scroll_continuity.clear();
             self.synthetic_present = false;
         }
         self.shape = None;

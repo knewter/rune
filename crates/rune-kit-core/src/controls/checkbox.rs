@@ -33,6 +33,7 @@ impl Checkbox {
         self.label = Some(l.into());
         self
     }
+    /// The visible label stays for accessibility only.
     pub fn hide_label(mut self) -> Self {
         self.hide_label = true;
         self
@@ -99,22 +100,23 @@ impl Checkbox {
             control = k.apply_hover_motion(control.hover(if custom_hover { c.hover } else { c.surface_hover }));
         }
         let disabled = self.state == State::Disabled;
+        let visible_label = self.label.as_deref().filter(|l| !self.hide_label && !l.is_empty());
+        let visible_description = self.description.as_deref().filter(|d| !d.is_empty());
         let mut root = row()
-            .gap(12.0 - RING_ROOM)
             .center_y()
             .child(k.ring_frame(control, cb.radius, self.state == State::Focus).a11y_hidden());
-        if let Some(l) = self.label.as_deref() {
+        if visible_label.is_some() || visible_description.is_some() {
             // The label and description above say it.
             let mut content = col().key("content").shrink().a11y_hidden();
-            if !self.hide_label {
+            if let Some(l) = visible_label {
                 content = content.child(text(l).key("label").font(k.ty.text_small.lh(k.text_size(24.0))).color(c.std_text));
             }
-            if let Some(d) = self.description.as_deref() {
+            if let Some(d) = visible_description {
                 content = content.child(
                     text(d).key("description").font(k.ty.text_xsmall.lh(k.text_size(15.6))).color(c.std_text).wrap(),
                 );
             }
-            root = root.child(content);
+            root = root.gap(12.0 - RING_ROOM).child(content);
         }
         let mut cb = headless::Checkbox::new(self.checked, root)
             .indeterminate(self.indeterminate)

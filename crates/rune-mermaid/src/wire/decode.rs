@@ -8,12 +8,12 @@ use super::{
     KIND_SCENE_RES, KIND_STYLE_REQ, KIND_SVG_RES, MAX_CODE_RANGES, MAX_HOVER_LABELS, MAX_HOVERS,
     MAX_LABELS, MAX_OPS, MAX_PATH_COMMANDS, MAX_PIECES, MAX_POINTS_PER_OP, MAX_STEADY_LAYOUTS,
     MAX_STEADY_NODES, MAX_STEADY_RANK, MAX_STR_BYTES, MAX_STYLE_BYTES, MAX_TOTAL_POINTS,
-    MAX_WIRE_BYTES, SceneWireResponse, StyleRequest, WIRE_MAGIC, WireError,
+    MAX_WIRE_BYTES, SceneWireResponse, StyleRequest, WIRE_MAGIC, WIRE_MAGIC_V2, WIRE_MAGIC_V3, WireError,
 };
 use crate::canvas::model::{Code, Hover, Kind, Label, LabelKey, Op, Piece, Scene, Spot};
 use crate::error::MermaidError;
 use crate::steady_mem::{SteadyMemo, SteadyMemory};
-use crate::{DiagramStyle, MAX_ITEMS_CEILING};
+use crate::{DiagramStyle, FlowchartGeometry, MAX_ITEMS_CEILING};
 
 struct Reader<'a> {
     bytes: &'a [u8],
@@ -28,13 +28,33 @@ impl<'a> Reader<'a> {
         if bytes.len() < 5 {
             return Err(WireError::Truncated);
         }
-        if bytes[..4] != WIRE_MAGIC {
+        if bytes[..4] != WIRE_MAGIC && !(expected_kind == KIND_SCENE_RES && (bytes[..4] == WIRE_MAGIC_V2 || bytes[..4] == WIRE_MAGIC_V3)) {
             return Err(WireError::BadMagic);
         }
         if bytes[4] != expected_kind {
             return Err(WireError::BadKind);
         }
         Ok(Self { bytes, at: 5 })
+    }
+
+    fn new_style_req(bytes: &'a [u8], max_len: usize) -> Result<(Self, bool), WireError> {
+        if bytes.len() > max_len {
+            return Err(WireError::LimitExceeded);
+        }
+        if bytes.len() < 5 {
+            return Err(WireError::Truncated);
+        }
+        let is_v2 = if bytes[..4] == WIRE_MAGIC {
+            false
+        } else if bytes[..4] == WIRE_MAGIC_V2 {
+            true
+        } else {
+            return Err(WireError::BadMagic);
+        };
+        if bytes[4] != KIND_STYLE_REQ {
+            return Err(WireError::BadKind);
+        }
+        Ok((Self { bytes, at: 5 }, is_v2))
     }
 
     fn finish(self) -> Result<(), WireError> {
@@ -397,6 +417,7 @@ impl<'a> Reader<'a> {
         let lit = self.read_color()?;
         let pill = self.read_color()?;
         let ops_offset = self.read_pt()?;
+        let turned = self.bytes.starts_with(&WIRE_MAGIC_V3) && self.read_bool()?;
 
         let mut total_ops = 0usize;
         let mut total_pts = 0usize;
@@ -411,7 +432,32 @@ impl<'a> Reader<'a> {
             let psize = self.read_size()?;
             let analytic = self.read_bool()?;
             let shape = self.read_shape(&mut total_ops, &mut total_pts, &mut total_cmds)?;
+            let far = if !self.bytes.starts_with(&WIRE_MAGIC) && kind == Some(Kind::Edge) && self.read_bool()? {
+                let end_cap = shape.ops.len().checked_sub(1).ok_or(WireError::InvalidLabelIndex)?;
+                let start = self.read_count(end_cap)?;
+                let end = self.read_count(end_cap)?;
+                if start > end { return Err(WireError::InvalidLabelIndex); }
+                Some(start..end)
+            } else {
+                None
+            };
+            let route = if self.bytes.starts_with(&WIRE_MAGIC_V3) && kind == Some(Kind::Edge) && self.read_bool()? {
+                let start = self.read_count(shape.ops.len())?;
+                let end = self.read_count(shape.ops.len())?;
+                if start > end || far.as_ref().is_some_and(|r| r.start > start || r.end != end) {
+                    return Err(WireError::InvalidLabelIndex);
+                }
+                Some(crate::canvas::model::RouteInk {
+                    tips: [(self.read_pt()?, self.read_pt()?), (self.read_pt()?, self.read_pt()?)],
+                    end_head: start..end,
+                    joins: [self.read_pt()?, self.read_pt()?, self.read_pt()?, self.read_pt()?],
+                }.into())
+            } else {
+                None
+            };
             pieces.push(Piece {
+                route,
+                far,
                 key,
                 kind,
                 at,
@@ -538,6 +584,7 @@ impl<'a> Reader<'a> {
         }
 
         Ok(Scene {
+            turned,
             title,
             title_size,
             size,
@@ -586,7 +633,7 @@ fn decode_align(tag: u8) -> Result<Align, WireError> {
 /// Decodes an `MD01` style + hover + optional previous streaming [`SteadyMemory`] request.
 #[allow(dead_code)]
 pub(crate) fn decode_style_request(bytes: &[u8]) -> Result<StyleRequest, WireError> {
-    let mut r = Reader::new(bytes, MAX_STYLE_BYTES, KIND_STYLE_REQ)?;
+    let (mut r, is_v2) = Reader::new_style_req(bytes, MAX_STYLE_BYTES)?;
     let text = r.read_color()?;
     let muted = r.read_color()?;
     let surface = r.read_color()?;
@@ -650,6 +697,16 @@ pub(crate) fn decode_style_request(bytes: &[u8]) -> Result<StyleRequest, WireErr
         1 => Some(r.read_steady()?),
         _ => return Err(WireError::InvalidTag),
     };
+    let flowchart = if is_v2 {
+        FlowchartGeometry::default()
+            .rect_min_size([r.read_nonneg_f32()?, r.read_nonneg_f32()?])
+            .rect_padding([r.read_nonneg_f32()?, r.read_nonneg_f32()?])
+            .rect_radius(r.read_nonneg_f32()?)
+            .node_spacing(r.read_nonneg_f32()?)
+            .rank_spacing(r.read_nonneg_f32()?)
+    } else {
+        FlowchartGeometry::default()
+    };
     r.finish()?;
 
     let font = TextStyle {
@@ -680,6 +737,7 @@ pub(crate) fn decode_style_request(bytes: &[u8]) -> Result<StyleRequest, WireErr
         max_items,
         analytic_fills,
         path_budget,
+        flowchart,
     };
     Ok(StyleRequest {
         style,

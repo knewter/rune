@@ -118,7 +118,7 @@ fn place_inline_children_inner(
     let x1 = (nodes[parent_idx].local.w - pins[2]).max(x0);
     let y0 = pins[1];
     let y1 = (nodes[parent_idx].local.h - pins[3]).max(y0);
-    let ox = text_x(spec, x0, x1, text_width(flow.full_width()) / scale, flow.flow());
+    let ox = text_x_flow(spec, x0, x1, text_width(flow.full_width()) / scale, flow, 1.0 / scale);
     let oy = text_y(spec, y0, y1, text_height(spec, flow, scale) / scale);
     let parent_target = [nodes[parent_idx].target[0], nodes[parent_idx].target[1]];
 
@@ -412,5 +412,15 @@ pub(in crate::runtime) fn place_inline_children_live(
             scene.land_frame(nodes[d].id, nodes[d].local);
         }
         nodes[d].epoch = crate::runtime::paint_keep::next_epoch();
+    }
+}
+
+/// Bumps `epoch` on every descendant in `parent_idx`'s subtree after a reused mid-reflow parent
+/// re-placed its inline children during commit measurement.
+pub(in crate::runtime) fn bump_inline_descendant_epochs(nodes: &mut [Node], parent_idx: usize) {
+    let mut sub_end = parent_idx + 1;
+    while sub_end < nodes.len() && nodes[sub_end].parent().is_some_and(|p| p >= parent_idx) {
+        nodes[sub_end].epoch = crate::runtime::paint_keep::next_epoch();
+        sub_end += 1;
     }
 }

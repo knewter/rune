@@ -59,6 +59,17 @@ impl std::fmt::Debug for ClipboardFormatRead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("ClipboardFormatRead") }
 }
 
+/// One pending general clipboard or Linux primary-selection read queued on `Tx`, stored in a
+/// single FIFO vector so mixed read kinds keep exact call order through latching and `Tx` merges.
+#[derive(Clone, Debug)]
+pub(crate) enum PendingClipboardRead {
+    Content(ClipboardRead),
+    Formats(ClipboardFormatsRead),
+    Format { mime: String, cb: ClipboardFormatRead },
+    PrimarySelection(PrimarySelectionRead),
+    PrimarySelectionFormat { mime: String, cb: ClipboardFormatRead },
+}
+
 /// A `Tx::copy_image_then` callback. `Tx` is `Clone`; clones share it and the runtime takes it once.
 #[derive(Clone)]
 pub(crate) struct CopyImageCallback(Rc<std::cell::Cell<Option<CopyImageFn>>>);
@@ -71,6 +82,7 @@ impl std::fmt::Debug for CopyImageCallback {
 
 impl Tx {
     fn set_copy(&mut self, write: crate::ClipboardWrite, cb: Option<CopyImageCallback>) {
+        super::register_clipboard();
         let cold = self.cold_mut();
         if let Some(old_copy) = cold.copy.take() {
             old_copy.fire_lost();
@@ -109,6 +121,8 @@ impl Tx {
     /// # }
     /// ```
     pub fn offer_primary_selection<S: 'static>(&mut self, text: impl Fn(&S) -> String + 'static) {
+        crate::runtime::hooks::register_selection();
+        super::register_clipboard();
         let provider = PrimaryProvider(Rc::new(move |states| states.cast::<S>().map(|s| text(s))));
         self.cold_mut().primary_selection = Some(provider);
     }
@@ -321,6 +335,7 @@ impl Tx {
     /// Clear the secret Rune copied last, from any window, if the clipboard still holds it
     /// (on lock, say). A secret copy asked for earlier in this handler is dropped.
     pub fn clear_secret_clipboard(&mut self) {
+        super::register_clipboard();
         let cold = self.cold_mut();
         if cold.copy.as_ref().is_some_and(crate::ClipboardWrite::is_secret) { cold.copy = None; }
         cold.clear_secret = true;
@@ -328,22 +343,11 @@ impl Tx {
 
     /// Read the OS clipboard asynchronously and paste into the focused field or root `on_paste`.
     pub fn request_paste(&mut self) {
+        super::register_clipboard();
         let paste = &mut self.cold_mut().paste;
         *paste = paste.saturating_add(1);
     }
 
-    /// Read the clipboard off the event thread and hand what it holds to `f`, as an update,
-    /// once it arrives: an empty [`ClipboardContent`](crate::ClipboardContent) when it holds
-    /// nothing readable. HTML is sanitised, and on macOS made from RTF when that's all there
-    /// is. Nothing is pasted anywhere. The web asks the browser, which may prompt or refuse.
-    ///
-    /// ```
-    /// # use rune::Tx;
-    /// # struct Composer { preview: Option<String> }
-    /// # fn _read(tx: &mut Tx) {
-    /// tx.read_clipboard(|s: &mut Composer, content, _| s.preview = content.html().map(Into::into));
-    /// # }
-    /// ```
     /// Copy a multi-MIME [`ClipboardOffer`](crate::ClipboardOffer) in one atomic clipboard write
     /// (custom MIME types, lazy providers, and optional `on_lost` ownership notice).
     ///
@@ -392,11 +396,30 @@ impl Tx {
         self.set_copy(crate::ClipboardWrite::offer(offer), Some(cb));
     }
 
+    fn push_clipboard_read(&mut self, read: PendingClipboardRead) {
+        super::register_clipboard();
+        self.cold_mut().clipboard_reads.push(read);
+    }
+
+    /// Read the clipboard off the event thread and hand what it holds to `f`, as an update,
+    /// once it arrives: an empty [`ClipboardContent`](crate::ClipboardContent) when it holds
+    /// nothing readable. HTML is sanitised, and on macOS made from RTF when that's all there
+    /// is. Nothing is pasted anywhere. The web asks the browser, which may prompt or refuse.
+    ///
+    /// ```
+    /// # use rune::Tx;
+    /// # struct Composer { preview: Option<String> }
+    /// # fn _read(tx: &mut Tx) {
+    /// tx.read_clipboard(|s: &mut Composer, content, _| s.preview = content.html().map(Into::into));
+    /// # }
+    /// ```
     pub fn read_clipboard<S: 'static>(&mut self, f: impl FnOnce(&mut S, &crate::ClipboardContent, &mut Tx) + 'static) {
         let f: ReadFn = Box::new(move |s, content, tx| {
             if let Some(s) = s.cast::<S>() { f(s, content, tx); }
         });
-        self.cold_mut().clipboard_reads.push(ClipboardRead(Rc::new(std::cell::Cell::new(Some(f)))));
+        self.push_clipboard_read(PendingClipboardRead::Content(
+            ClipboardRead(Rc::new(std::cell::Cell::new(Some(f)))),
+        ));
     }
 
     /// [`Self::read_clipboard`] delivering the active state via [`StateAccess`] so non-generic
@@ -408,7 +431,9 @@ impl Tx {
         f: impl FnOnce(StateAccess<'_>, &crate::ClipboardContent, &mut Tx) + 'static,
     ) {
         let f: ReadFn = Box::new(move |s, content, tx| f(StateAccess::new(s), content, tx));
-        self.cold_mut().clipboard_reads.push(ClipboardRead(Rc::new(std::cell::Cell::new(Some(f)))));
+        self.push_clipboard_read(PendingClipboardRead::Content(
+            ClipboardRead(Rc::new(std::cell::Cell::new(Some(f)))),
+        ));
     }
 
     /// Inspects the MIME types currently offered by the OS clipboard off the event thread and
@@ -417,7 +442,9 @@ impl Tx {
         let f: FormatsFn = Box::new(move |s, formats, tx| {
             if let Some(s) = s.cast::<S>() { f(s, formats, tx); }
         });
-        self.cold_mut().clipboard_formats_reads.push(ClipboardFormatsRead(Rc::new(std::cell::Cell::new(Some(f)))));
+        self.push_clipboard_read(PendingClipboardRead::Formats(
+            ClipboardFormatsRead(Rc::new(std::cell::Cell::new(Some(f)))),
+        ));
     }
 
     /// [`Self::clipboard_formats`] delivering the active state via [`StateAccess`] so non-generic
@@ -429,7 +456,9 @@ impl Tx {
         f: impl FnOnce(StateAccess<'_>, Vec<String>, &mut Tx) + 'static,
     ) {
         let f: FormatsFn = Box::new(move |s, formats, tx| f(StateAccess::new(s), formats, tx));
-        self.cold_mut().clipboard_formats_reads.push(ClipboardFormatsRead(Rc::new(std::cell::Cell::new(Some(f)))));
+        self.push_clipboard_read(PendingClipboardRead::Formats(
+            ClipboardFormatsRead(Rc::new(std::cell::Cell::new(Some(f)))),
+        ));
     }
 
     /// Reads raw bytes for a specific `mime` type from the OS clipboard off the event thread and
@@ -442,10 +471,10 @@ impl Tx {
         let f: FormatReadFn = Box::new(move |s, data, tx| {
             if let Some(s) = s.cast::<S>() { f(s, data, tx); }
         });
-        self.cold_mut().clipboard_format_reads.push((
-            mime.into(),
-            ClipboardFormatRead(Rc::new(std::cell::Cell::new(Some(f)))),
-        ));
+        self.push_clipboard_read(PendingClipboardRead::Format {
+            mime: mime.into(),
+            cb: ClipboardFormatRead(Rc::new(std::cell::Cell::new(Some(f)))),
+        });
     }
 
     /// [`Self::read_clipboard_format`] delivering the active state via [`StateAccess`] so
@@ -458,10 +487,10 @@ impl Tx {
         f: impl FnOnce(StateAccess<'_>, Option<Vec<u8>>, &mut Tx) + 'static,
     ) {
         let f: FormatReadFn = Box::new(move |s, data, tx| f(StateAccess::new(s), data, tx));
-        self.cold_mut().clipboard_format_reads.push((
-            mime.into(),
-            ClipboardFormatRead(Rc::new(std::cell::Cell::new(Some(f)))),
-        ));
+        self.push_clipboard_read(PendingClipboardRead::Format {
+            mime: mime.into(),
+            cb: ClipboardFormatRead(Rc::new(std::cell::Cell::new(Some(f)))),
+        });
     }
 
     /// Reads the Linux primary selection (Wayland's `PRIMARY` / X11's `PRIMARY`) off the event
@@ -486,9 +515,9 @@ impl Tx {
         let f: PrimaryReadFn = Box::new(move |s, text, tx| {
             if let Some(s) = s.cast::<S>() { f(s, text, tx); }
         });
-        self.cold_mut()
-            .primary_selection_reads
-            .push(PrimarySelectionRead(Rc::new(std::cell::Cell::new(Some(f)))));
+        self.push_clipboard_read(PendingClipboardRead::PrimarySelection(
+                PrimarySelectionRead(Rc::new(std::cell::Cell::new(Some(f)))),
+            ));
     }
 
     /// [`Self::read_primary_selection`] delivering the active state via [`StateAccess`] so
@@ -500,9 +529,9 @@ impl Tx {
         f: impl FnOnce(StateAccess<'_>, Option<String>, &mut Tx) + 'static,
     ) {
         let f: PrimaryReadFn = Box::new(move |s, text, tx| f(StateAccess::new(s), text, tx));
-        self.cold_mut()
-            .primary_selection_reads
-            .push(PrimarySelectionRead(Rc::new(std::cell::Cell::new(Some(f)))));
+        self.push_clipboard_read(PendingClipboardRead::PrimarySelection(
+                PrimarySelectionRead(Rc::new(std::cell::Cell::new(Some(f)))),
+            ));
     }
 
     /// Reads raw bytes for a specific `mime` type from the Linux primary selection off the event
@@ -526,10 +555,10 @@ impl Tx {
         let f: FormatReadFn = Box::new(move |s, data, tx| {
             if let Some(s) = s.cast::<S>() { f(s, data, tx); }
         });
-        self.cold_mut().primary_format_reads.push((
-            mime.into(),
-            ClipboardFormatRead(Rc::new(std::cell::Cell::new(Some(f)))),
-        ));
+        self.push_clipboard_read(PendingClipboardRead::PrimarySelectionFormat {
+                mime: mime.into(),
+                cb: ClipboardFormatRead(Rc::new(std::cell::Cell::new(Some(f)))),
+            });
     }
 
     /// [`Self::read_primary_selection_format`] delivering the active state via [`StateAccess`] so
@@ -542,9 +571,9 @@ impl Tx {
         f: impl FnOnce(StateAccess<'_>, Option<Vec<u8>>, &mut Tx) + 'static,
     ) {
         let f: FormatReadFn = Box::new(move |s, data, tx| f(StateAccess::new(s), data, tx));
-        self.cold_mut().primary_format_reads.push((
-            mime.into(),
-            ClipboardFormatRead(Rc::new(std::cell::Cell::new(Some(f)))),
-        ));
+        self.push_clipboard_read(PendingClipboardRead::PrimarySelectionFormat {
+                mime: mime.into(),
+                cb: ClipboardFormatRead(Rc::new(std::cell::Cell::new(Some(f)))),
+            });
     }
 }

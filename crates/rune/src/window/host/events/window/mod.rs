@@ -12,6 +12,9 @@ pub(in crate::window) use keys::window_key_fallback;
 #[cfg(test)]
 pub(in crate::window) use keys::{is_windows_close_chord, resolve_window_key_fallback};
 #[cfg(test)]
+#[path = "geometry_tests.rs"]
+mod geometry_tests;
+#[cfg(test)]
 #[path = "ime_tests.rs"]
 mod ime_tests;
 mod pointer;
@@ -20,6 +23,14 @@ mod pointer;
 /// `loop_frame.touched` until the event's handler confirms a redraw is needed.
 pub(in crate::window) fn defers_input_wake(event: &WindowEvent) -> bool {
     matches!(event, WindowEvent::CursorMoved { .. } | WindowEvent::Ime(_))
+}
+
+/// Returns `true` only when a cover update genuinely transitioned a window from covered to
+/// uncovered. A no-op `Occluded(false)` confirming visibility already drawn under `PresumeShown`
+/// returns `false` so Frame 1's `Damage` baseline is preserved.
+#[inline]
+pub(super) fn cover_transition_uncovered(was_covered: bool, now_covered: bool) -> bool {
+    was_covered && !now_covered
 }
 
 impl Host {
@@ -32,18 +43,20 @@ impl Host {
         if self.win.as_ref().is_none_or(|w| w.window.id() != id) {
             return;
         }
+        if matches!(event, WindowEvent::Destroyed) {
+            #[cfg(all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            ))]
+            self.cancel_wayland_flash();
+            self.destroyed(event_loop);
+            return;
+        }
         // A window replaying `--window-script` takes its pointer from the script alone.
         if self.drops_window_script_event(&event) {
             return;
-        }
-        #[cfg(all(
-            unix,
-            not(target_os = "macos"),
-            not(target_os = "ios"),
-            not(target_os = "android")
-        ))]
-        if matches!(event, WindowEvent::Destroyed) {
-            self.cancel_wayland_flash();
         }
         if self.poll_gpu_loss() {
             match crate::window::host::gpu_loss::classify_latched_window_event(&event) {
@@ -220,18 +233,24 @@ impl Host {
             } else {
                 "window.uncovered"
             });
-            if !occluded && let Some(w) = self.win.as_mut() {
-                w.damage.reset();
-            }
             // Alpha-zero launcher panels remain renderable on explicit invalidation.
             // Their native occlusion transitions must not settle or redraw a reveal.
             if !(self.macos_window.launcher && cfg!(target_os = "macos")) {
+                let was_covered = self.life.covered();
                 let rest_before = self.rest;
                 self.set_cover(Cover::System, occluded);
+                if cover_transition_uncovered(was_covered, self.life.covered())
+                    && let Some(w) = self.win.as_mut()
+                {
+                    w.damage.reset();
+                }
                 if occluded && self.flush_rest_if_ran(event_loop, rest_before) {
                     return;
                 }
             } else {
+                if !occluded && let Some(w) = self.win.as_mut() {
+                    w.damage.reset();
+                }
                 #[cfg(target_os = "macos")]
                 if !occluded
                     && let Some(w) = self.win.as_mut()

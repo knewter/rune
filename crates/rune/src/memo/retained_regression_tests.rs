@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::memo::retained::MAX_CLEANUPS_PER_MOUNT;
 use crate::{
-    Color, Cx, El, Env, RetainedFallbackReason, RetainedRegion, Runtime, ScrollSpec, col, el,
-    memo, region, row, text,
+    Color, Cx, El, Env, GrowthSpec, RetainedFallbackReason, RetainedRegion, Runtime, ScrollSpec,
+    col, el, memo, region, row, text,
 };
 
 fn find_live<'a>(els: &'a [crate::ElementInfo], key: &str) -> Option<&'a crate::ElementInfo> {
@@ -131,12 +131,12 @@ fn virtual_region_view(s: &VirtualRegionState, _: &mut Cx<VirtualRegionState>) -
     s.root_views.fetch_add(1, Ordering::Relaxed);
     let r0b = Arc::clone(&s.row0_builds);
     let r40b = Arc::clone(&s.row40_builds);
-    region("vlist-wrap", || {
+    region("vp", || {
         col()
             .key("vp")
             .size(300.0, 200.0)
             .scroll(ScrollSpec::default())
-            .child(col().key("list").w(300.0).virtual_rows(
+            .child(col().key("list").w(300.0).growth(GrowthSpec::default()).virtual_rows(
                 s.rows,
                 40.0,
                 |_: &VirtualRegionState, i| Cow::Owned(format!("row-{i}")),
@@ -247,7 +247,7 @@ fn scrolled_sibling_view(s: &ScrolledSiblingState, _: &mut Cx<ScrolledSiblingSta
                 .key("transcript-vp")
                 .size(300.0, 208.0)
                 .scroll(ScrollSpec::default())
-                .child(col().key("transcript").w(300.0).virtual_rows(
+                .child(col().key("transcript").w(300.0).growth(GrowthSpec::default()).virtual_rows(
                     80,
                     28.0, // deliberately differs from actual 44/52 px heights
                     |_: &ScrolledSiblingState, i| Cow::Owned(format!("m-{i}")),
@@ -280,10 +280,12 @@ fn scrolled_virtual_rows_anchor_does_not_jump_across_isolated_splice() {
         tx.scroll_to_y("transcript-vp", 600.0);
         false
     });
-    for _ in 0..4 {
-        rt.frame(1.0 / 60.0);
+    for _ in 0..16 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
     }
-    let y0 = find_live(&rt.elements(), "transcript-vp").unwrap().scrolled[1];
+    let y0 = find_live(&rt.elements(), "transcript").unwrap().scrolled[1];
     assert!(y0 > 0.0, "expected scrolled viewport, got {y0}");
     let views0 = root_views.load(Ordering::Relaxed);
 
@@ -294,7 +296,7 @@ fn scrolled_virtual_rows_anchor_does_not_jump_across_isolated_splice() {
             s.status.invalidate();
         });
         rt.frame(1.0 / 60.0);
-        let y_now = find_live(&rt.elements(), "transcript-vp").unwrap().scrolled[1];
+        let y_now = find_live(&rt.elements(), "transcript").unwrap().scrolled[1];
         assert!(
             (y_now - y0).abs() <= 0.01,
             "isolated splice step {step} shifted scrolled sibling from {y0} to {y_now}"
@@ -860,7 +862,7 @@ fn cloned_and_moved_prebuilt_retained_region_mounts_without_virtual_rows() {
 fn cloned_prebuilt_retained_region_mounts_in_virtual_items_and_portal_virtual_rows() {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
-    use crate::{GrowthSpec, VirtualItems};
+    use crate::VirtualItems;
 
     struct PrebuiltItems {
         version: Cell<u64>,

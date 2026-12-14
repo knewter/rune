@@ -101,21 +101,33 @@ impl RuntimeCore {
         self.motion.arm_loop_wake(due, at);
     }
 
-    /// Wakes for one frame at clock time `due` and draws nothing before it, as a delayed start
-    /// does: an instant scroll's hover hold asks for the frame it lets go on this way, so a
-    /// resting window draws no frame while the hold waits.
-    pub(in crate::runtime) fn wake_for_clock(&mut self, due: f64) {
-        let at = self.t + (due - self.clock).max(0.0) * self.time_scale as f64;
-        self.wake_for_motion(at);
+    /// Wakes for the next frame of a tooltip fade on the independent runtime clock `due`, even
+    /// when `time_scale == 0.0`, without inserting an unkeyed poll timer into `frame.wake_deadlines`.
+    pub(in crate::runtime) fn wake_for_tooltip_fade(&mut self, due: f64) {
+        self.paint.note_cycle_other_deadline();
+        if !self.frame.live.visible() {
+            return;
+        }
+        let at = self.t + (due - self.clock).max(0.0) * self.time_scale.max(0.0) as f64;
+        self.motion.arm_loop_wake(due, at);
     }
 
     /// Earliest pending post-`PoseOnly` overlay scrollbar fade-out deadline (`hold_until > now`)
     /// across all mounted `scroll_chrome` drivers (`None` when none are waiting).
     pub(in crate::runtime) fn earliest_chrome_hold_wake_at(&mut self, now: f64) -> Option<f64> {
-        let indices = self.node_lists().on_scroll_offset.clone();
-        indices
-            .into_iter()
-            .filter_map(|i| {
+        let commit_gen = self.commit.commit_gen();
+        let kept = if self.tree.fresh_node_lists(commit_gen).is_none() {
+            Some(self.node_lists())
+        } else {
+            None
+        };
+        let lists = kept
+            .as_deref()
+            .or_else(|| self.tree.fresh_node_lists(commit_gen))?;
+        lists
+            .on_scroll_offset
+            .iter()
+            .filter_map(|&i| {
                 self.tree
                     .nodes
                     .get(i)?
@@ -137,7 +149,6 @@ impl RuntimeCore {
             self.motion.set_scroll_hold_wake(None);
             return;
         };
-        self.paint.note_cycle_other_deadline();
         if !self.frame.live.visible() || self.time_scale <= 0.0 {
             self.motion.set_scroll_hold_wake(None);
             return;
@@ -178,6 +189,38 @@ impl RuntimeCore {
             *sources |= AnimSource::TRACKS;
         }
         res.relaid_out || res.needs_virtual_commit
+    }
+
+    fn sync_scroll_updates(
+        &mut self,
+        app: &mut dyn AppDriver,
+        completions_queued: bool,
+        sources: &mut u16,
+        waits: &mut Option<f64>,
+        animating: &mut bool,
+    ) {
+        let took = self.take_live_wake();
+        if self.latch_live(took) {
+            *sources |= AnimSource::LIVE;
+        }
+        let scroll_size = self.apply_live_sizes(app);
+        if scroll_size.needs_virtual_commit {
+            self.commit_virtual_scroll(app, &Tx::default());
+        }
+        if scroll_size.relaid_out || scroll_size.layout_reads_moved {
+            *sources |= AnimSource::LIVE;
+        }
+        let running = self.scene.store().running();
+        *waits = running
+            .then(|| self.scene.store().waiting_until())
+            .flatten();
+        if running && waits.is_none() {
+            *sources |= AnimSource::TRACKS;
+        } else {
+            *sources &= !AnimSource::TRACKS;
+        }
+        *animating = (*sources != 0) || completions_queued;
+        self.scene.present();
     }
 
     pub(in crate::runtime) fn step_motion(
@@ -291,6 +334,14 @@ impl RuntimeCore {
         let mut scroll_anim = self.step_scroll(step as f32);
         self.settle_stick_bottom_stops(app);
         scroll_anim |= self.step_glide_reveal(app);
+        if (growth_anim || scroll_anim)
+            && !self.commit.virtuals.is_empty()
+            && self.virtual_viewport_uncovered()
+        {
+            self.commit_virtual_scroll(app, &Tx::default());
+            self.scene.present();
+            self.commit.sync_scene_gauge(&self.scene);
+        }
         let (snap_anim, snap_moved) = self.settle_scroll_snaps();
         animating |= source(growth_anim, AnimSource::GROWTH);
         animating |= source(scroll_anim || snap_anim, AnimSource::SCROLL);
@@ -306,33 +357,21 @@ impl RuntimeCore {
         // Values set from `on_scroll_offset` show in the frame that scrolled.
         let told_scroll = self.tell_scroll_offsets(instant_scroll);
         if told_scroll {
-            let took = self.take_live_wake();
-            let live = self.latch_live(took);
-            if live {
-                sources |= AnimSource::LIVE;
-            }
-            let scroll_size = self.apply_live_sizes(app);
-            if scroll_size.needs_virtual_commit {
-                self.commit_virtual_scroll(app, &Tx::default());
-            }
-            if scroll_size.relaid_out || scroll_size.layout_reads_moved {
-                sources |= AnimSource::LIVE;
-            }
-            let running = self.scene.store().running();
-            waits = running
-                .then(|| self.scene.store().waiting_until())
-                .flatten();
-            if running && waits.is_none() {
-                sources |= AnimSource::TRACKS;
-            } else {
-                sources &= !AnimSource::TRACKS;
-            }
-            animating = sources != 0;
-            self.scene.present();
+            self.sync_scroll_updates(
+                app,
+                completions_queued,
+                &mut sources,
+                &mut waits,
+                &mut animating,
+            );
         }
+        let materialized_scroll = self.materialize_eager_scroll_culls();
+        let wrapped_text = self.wrap_presented_text();
         self.paint
             .record_moved(self.scene.paint_changed().iter().copied());
         let filled_text = self.fill_text();
+        self.project_shape_links();
+        let mut non_text_fill = animating;
         if filled_text {
             animating = true;
             sources |= AnimSource::TEXT_FILL;
@@ -358,12 +397,23 @@ impl RuntimeCore {
             && hold_wake.is_none()
             && !reveals
             && !told_scroll
+            && !materialized_scroll
             && !filled_text
+            && !wrapped_text
             && shadow_landed.is_empty();
         let chrome_hold_wake = self.earliest_chrome_hold_wake_at(self.now_clock().max(self.clock));
+        if self.tree.has_cache
+            && self.paint.node_caches.iter().any(|(id, c)| {
+                c.awaiting_elision
+                    && self.text.atlas.resident_caches.get(&id.0) == Some(&c.signature)
+            })
+        {
+            self.paint.fast.clear_idle_stamp();
+        }
         if let idle_paint::IdleBuildSkip::Skipped { animating } =
             self.try_skip_idle_build(motion_clean)
         {
+            self.motion.set_non_text_fill_animating(animating);
             let phased_hold_wake = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
                 .then(|| self.scroll.wheel_phased_hover_hold_due(self.clock))
                 .flatten();
@@ -374,22 +424,30 @@ impl RuntimeCore {
             if scroll_hold_wake.is_some() {
                 self.wake_for_scroll_hold(scroll_hold_wake);
             }
+            self.commit.sync_scene_gauge(&self.scene);
             return animating;
         }
         self.paint.begin_frame();
-        let mut source = |on: bool, bit: u16| {
-            if on {
-                sources |= bit;
-            }
-            on
-        };
         self.begin_exit_mask();
         let forced_off = self.paint.keep_off_once();
         let mut build_anim = self.build();
         // Compensate drawn motion, leaving unrelated layout and growth springs alone.
+        let mut chrome_projected = false;
         for _ in 0..3 {
             if !self.follow_keeps() {
                 break;
+            }
+            if self.project_kept_chrome(instant_scroll) {
+                chrome_projected = true;
+                self.sync_scroll_updates(
+                    app,
+                    completions_queued,
+                    &mut sources,
+                    &mut waits,
+                    &mut animating,
+                );
+                self.paint
+                    .record_moved(self.scene.paint_changed().iter().copied());
             }
             // Preserve `PaintKeep` reuse across same-frame scroll compensation when the frame was
             // not forced fresh (`off_once`) and the prior pass did not mutate interaction tracks or
@@ -400,33 +458,54 @@ impl RuntimeCore {
             }
             build_anim |= self.build();
         }
+        self.clear_finished_shut_holds();
         self.finish_keeps();
         self.paint.drawn_rect_wrote = self.write_drawn_rects();
         self.step_placeholder_clearance();
-        animating |= build_anim | self.paint.drawn_rect_wrote;
+        let mut post_anim = build_anim | self.paint.drawn_rect_wrote;
         // A selection's edge scroll stepped: it follows the pointer over this layout, and shows.
         let edge = self.laid_edge_scroll(app);
         if edge.repaint {
+            if self.tell_scroll_offsets(instant_scroll) {
+                chrome_projected = true;
+                self.sync_scroll_updates(
+                    app,
+                    completions_queued,
+                    &mut sources,
+                    &mut waits,
+                    &mut animating,
+                );
+                self.paint
+                    .record_moved(self.scene.paint_changed().iter().copied());
+            }
             if !forced_off && self.paint.fast.can_reuse_keep_same_frame() {
                 self.paint.advance_keep_frame();
             }
             let repaint_anim = self.build();
             build_anim |= repaint_anim;
-            animating |= repaint_anim;
+            post_anim |= repaint_anim;
         }
-        animating |= edge.queued;
-        animating |= self.laid_drag_edge_scroll();
+        post_anim |= edge.queued;
+        post_anim |= self.laid_drag_edge_scroll();
         self.laid_autoscroll();
-        animating |= self.has_due_scroll_snap();
+        post_anim |= self.has_due_scroll_snap();
         self.report_at_bottom();
         self.report_near_top();
-        animating |= self.report_scroll_snap();
-        animating |= self.report_visible_rows();
+        post_anim |= self.report_scroll_snap();
+        post_anim |= self.report_visible_rows();
         self.report_layout();
         let lock_changed = self.sync_pointer_lock();
         // A report waits for the next frame: draw one to deliver it.
-        animating |= self.report_drawn() | self.report_visible() | lock_changed;
+        post_anim |= self.report_drawn() | self.report_visible() | lock_changed;
+        animating |= post_anim;
+        non_text_fill |= post_anim;
         self.end_exit_mask();
+        let mut source = |on: bool, bit: u16| {
+            if on {
+                sources |= bit;
+            }
+            on
+        };
         // A track that `build` itself started (such as a hover let go by landing layout) is in the
         // store now even though the tick ran before `build`: fold it into `sources` / `waits` so
         // traces, `reveal_fps`, and `loop_step` see it before the next frame.
@@ -505,7 +584,11 @@ impl RuntimeCore {
         }
         // An instant scroll's hold draws nothing until it ends: wake for the one frame that
         // resolves hover then, taken from the state each frame so a re-arm moves it on.
-        let chrome_hold_wake = self.earliest_chrome_hold_wake_at(self.now_clock().max(self.clock));
+        let chrome_hold_wake = if !told_scroll && !chrome_projected {
+            chrome_hold_wake
+        } else {
+            self.earliest_chrome_hold_wake_at(self.now_clock().max(self.clock))
+        };
         let phased_hold_wake = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
             .then(|| self.scroll.wheel_phased_hover_hold_due(self.clock))
             .flatten();
@@ -521,7 +604,10 @@ impl RuntimeCore {
         if self.track_marks {
             self.marks.resize(self.instances.len(), 0);
         }
+        self.commit.sync_scene_gauge(&self.scene);
         self.motion.set_anim_sources(sources);
+        self.motion
+            .set_non_text_fill_animating(non_text_fill || (sources & !AnimSource::TEXT_FILL) != 0);
         self.record_idle_paint_stamp(other_anim, animating, build_anim);
         animating
     }
@@ -538,6 +624,27 @@ impl RuntimeCore {
             self.schedule_wakes([std::time::Duration::ZERO]);
         }
         self.paint.fast.prev_frame_missed_glyphs = missed_now;
+    }
+
+    /// Whether any scroll viewport has active coasting animation (`AnimSource::SCROLL`,
+    /// `WheelEase`, `Momentum`, `Glide`, horizontal wheel/momentum/glide, or elastic edge-return)
+    /// that will advance on the next display tick.
+    #[cfg_attr(
+        any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(crate) fn has_active_scroll_coast(&self) -> bool {
+        (self.motion.anim_sources() & AnimSource::SCROLL) != 0
+            || self.scroll.scrolls.values().any(|st| {
+                st.mode.wheel().is_some()
+                    || st.glide().is_some()
+                    || st.coast().abs() > 1.0
+                    || st.x.coast().abs() > 1.0
+                    || st.x.carried()
+                    || st.coast_elastic[0]
+                    || st.coast_elastic[1]
+            })
     }
 
     /// Whether a pending or scheduled poll wake is already due at the current clock.
@@ -574,8 +681,7 @@ impl RuntimeCore {
                 .set_state_unchanged(!self.commit.dirty && self.commit.commits > 0);
             let tracing = self.tracing();
             self.motion.capture_flights(
-                &self.tree.nodes,
-                &self.tree.tables,
+                &self.tree,
                 &mut self.paint,
                 &mut self.text,
                 self.env.scale,
@@ -604,16 +710,16 @@ impl RuntimeCore {
         if self.paint.fast.can_reuse_keep_same_frame() {
             self.paint.advance_keep_frame();
         }
-        let mut animating = self.step_motion(app, 0.0, aspect_snaps)
-            || live_animating
-            || live_size.layout_reads_moved;
-        if self.paint.has_presenter() {
-            animating |= self.step_retained_present_after_motion();
-        }
+        let prev_non_text_fill = self.motion.non_text_fill_animating();
+        let motion_anim = self.step_motion(app, 0.0, aspect_snaps);
+        let retained_anim = self.paint.has_presenter() && self.step_retained_present_after_motion();
+        let extra = live_animating || live_size.layout_reads_moved || retained_anim;
+        self.motion
+            .or_non_text_fill_animating(prev_non_text_fill || extra);
         if live_animating {
             self.motion.add_anim_sources(AnimSource::LIVE);
         }
-        let animating = animating && self.time_scale > 0.0;
+        let animating = (motion_anim || extra) && self.time_scale > 0.0;
         self.animating |= animating;
         animating
     }

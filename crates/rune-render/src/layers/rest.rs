@@ -1,6 +1,7 @@
 //! Layer pool memory reporting, rest/trim reclamation, backdrop sizing, and cache stats.
 
 mod hazards;
+mod purge;
 mod residency;
 mod spare;
 
@@ -117,6 +118,9 @@ impl Renderer {
         self.layers.scroll_fade_blur.pipelines = None;
         self.layers.drop_shadow.pipelines = None;
         self.layers.blur_atlas.pipelines = None;
+        if self.breakers.blur_atlas.working() {
+            self.breakers.blur_atlas = breaker::Health::Untried;
+        }
         if targets {
             self.layers.targets.clear();
             self.layers.retained.clear();
@@ -150,6 +154,9 @@ impl Renderer {
     pub fn drop_layer_blur(&mut self) {
         self.layers.blur = None;
         self.layers.blur_atlas.clear_all();
+        if self.breakers.blur_atlas.working() {
+            self.breakers.blur_atlas = breaker::Health::Untried;
+        }
         self.layers.release_blur_pool();
         for t in self.layers.targets.iter_mut().flatten().chain(&mut self.layers.retained).chain(&mut self.layers.spare)
         {
@@ -258,16 +265,15 @@ impl Renderer {
     /// steps so a region that grows or moves by a few pixels makes no texture, and a texture
     /// stays while it holds them and isn't four times their area. (A frosted pill in a
     /// 2560x1440 window keeps kilobytes where two copies of the window were 43 MB.)
-    pub fn backdrop_frame(&self, (vw, vh): (u32, u32)) -> ([u32; 2], [u32; 2]) {
+    pub fn backdrop_frame(&self, (vw, vh): (u32, u32), cull_root_blurs: bool) -> ([u32; 2], [u32; 2]) {
         let mut reads: Option<[u32; 4]> = None;
         for (at, i) in &self.effects {
             let is_blur = i.kind() == Some(Kind::BackdropBlur);
             if !is_blur && i.params[0] == 0.0 {
                 continue;
             }
-            if self.effect_target(*at).is_none() {
-                continue;
-            }
+            let Some((target, _)) = self.effect_target(*at) else { continue };
+            if is_blur && target.is_none() && self.root_blur_occluded(*at, cull_root_blurs) { continue; }
             let rect = if is_blur {
                 let Some(plan) = backdrop_blur::plan_region(i, (vw, vh)) else { continue };
                 let r = plan.region;
@@ -314,7 +320,7 @@ impl Renderer {
     /// it via `add_format` / `set_format` — not merely because an isolated layer ran earlier and
     /// left it in `self.extra`. Unused copies age out via [`pass::BackdropRetention`], unbinding
     /// their `BackdropBlur` source bind groups so `wgpu` releases the GPU textures.
-    pub fn prepare_backdrops(&mut self, device: &wgpu::Device, viewport: (u32, u32)) {
+    pub fn prepare_backdrops(&mut self, device: &wgpu::Device, viewport: (u32, u32), cull_root_blurs: bool) {
         let mut main_used = false;
         let mut layer_used = false;
         for &(at, ref i) in &self.effects {
@@ -327,8 +333,8 @@ impl Renderer {
             }
             match self.effect_target(at) {
                 Some((Some(_), _)) => layer_used = true,
-                Some((None, _)) => main_used = true,
-                None => {}
+                Some((None, _)) if !(is_blur && self.root_blur_occluded(at, cull_root_blurs)) => main_used = true,
+                _ => {}
             }
         }
         self.backdrop_used = main_used || layer_used;
@@ -338,7 +344,7 @@ impl Renderer {
         if self.backdrop_used {
             // Every active pooled copy holds the same part of the window, so a backdrop reads the
             // same texels whichever format its pass draws in.
-            let (origin, size) = self.backdrop_frame(viewport);
+            let (origin, size) = self.backdrop_frame(viewport, cull_root_blurs);
             if main_used {
                 self.ensure_backdrop(device, main_format, origin, size);
                 for index in 0..self.extra.len() {
@@ -491,11 +497,16 @@ impl Renderer {
             self.layers.drop_shadow.release_targets();
             self.layers.blur_atlas.release_targets();
             self.layers.release_blur_pool();
-            if rune_image::gpu_budget_active() {
+            if images.is_gpu_budget_active() {
                 let _ = self.reset_drawn_frame_buffers_for_give_back();
                 self.prune_images(images);
             } else {
                 self.clear_images();
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let empty = std::collections::HashSet::new();
+                    let _ = crate::upload::worker::evict_stale_for_device(self.device_key.as_u64(), &empty, rune_core::time::now(), crate::upload::worker::REST_EVICT_STALE_AGE);
+                }
             }
             #[cfg(not(target_arch = "wasm32"))]
             self.cancel_lcd_build();
@@ -503,7 +514,13 @@ impl Renderer {
             self.uploads.give_back_instances();
         } else {
             self.prune_images(images);
+            #[cfg(not(target_arch = "wasm32"))]
+            if !images.is_gpu_budget_active() {
+                let keep = images.active_gpu_slot_ptrs();
+                let _ = crate::upload::worker::evict_stale_for_device(self.device_key.as_u64(), &keep, rune_core::time::now(), crate::upload::worker::REST_EVICT_STALE_AGE);
+            }
             self.uploads.shrink_idle();
+            self.layers.blur_atlas.scratch.clear_and_shrink();
             #[cfg(not(target_arch = "wasm32"))]
             self.clear_damage_loop_units();
         }
@@ -513,21 +530,15 @@ impl Renderer {
             self.layers.release_blur_pool();
         }
         self.layers.forget_descriptors();
-        // The backdrop copies and the blur pyramid: out of sight, or when the last frame read
-        // none (a session's jump button had blurred what was under it, and Home doesn't). When
-        // only a subset of formats stayed active (for example a layer-scoped blur closed while a
-        // root blur remained), drop the inactive format copies and any unused blur pyramid.
-        if all || !self.backdrop_used {
-            self.backdrops.clear();
-            if let Some(blur) = &mut self.backdrop_blur {
-                blur.give_back();
-            }
-        } else {
-            self.drop_inactive_backdrops();
+        // Drop backdrop copies and blur pyramid on both visible idle rest (`all == false`) and
+        // hidden rest (`all == true`) so idle windows hold 0 backdrop/pyramid texture bytes. Keep
+        // the lightweight `BackdropBlur` shell when a blur was active on screen (two-step contract).
+        let had_active_blur = self.has_backdrop_blur();
+        self.backdrops.clear();
+        if let Some(blur) = &mut self.backdrop_blur {
+            blur.give_back();
         }
-        // Release hidden or idle BackdropBlur persistent handles (white/dummy textures + uniforms
-        // buffer) outside any lock; compiled pipelines stay warm in the device pipeline cache.
-        if all || self.backdrop_blur.as_ref().is_some_and(backdrop_blur::BackdropBlur::is_idle) {
+        if all || (!had_active_blur && self.backdrop_blur.as_ref().is_some_and(backdrop_blur::BackdropBlur::is_idle)) {
             drop(self.backdrop_blur.take());
         }
         crate::upload::drain_pending_head_drops();
@@ -603,7 +614,7 @@ impl Renderer {
     /// at idle rest (`give_back`) or park (`clear_for_park`), never during active `trim_unused`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn release_pipeline_cache(&mut self) {
-        #[cfg(any(target_os = "android", target_os = "linux"))]
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
         if let Some(cache) = self.pipeline_cache.as_ref().and_then(std::sync::Weak::upgrade) {
             cache.release_disk_cache();
         }
@@ -611,6 +622,7 @@ impl Renderer {
         if let Some(device) = self.live_device_for_trim() {
             rune_gpu::metal::drop_builtin_shader_library(&device);
         }
+        self.trim_metal_spares_at_rest();
     }
 
     /// Periodic soft trim during sustained active drawing (`RestEffect::TrimUnused`): drops
@@ -650,10 +662,20 @@ impl Renderer {
         }
         let now = rune_core::time::now();
         let bpp = self.layer_format().block_copy_size(None).map_or(4, u64::from);
+        self.trim_damage_active_at(now);
         if !self.trim_unfocused_resources(now) {
-            self.layers.trim_spare_aged(stamp, SPARE_TRIM_GRACE_FRAMES, WARM_SPARE_TARGETS, warm_spare_bytes(bpp));
+            self.layers.trim_spare_aged(
+                stamp,
+                self.layers.spare_policy.trim_grace_frames,
+                WARM_SPARE_TARGETS,
+                warm_spare_bytes(bpp),
+            );
         }
         self.prune_images(images);
+        #[cfg(not(target_arch = "wasm32"))]
+        if !images.is_gpu_budget_active() && !self.uploads.block_images.standalone_textures.is_empty() {
+            crate::upload::worker::touch_active_for_device(self.device_key.as_u64(), &images.active_gpu_slot_ptrs(), now);
+        }
         self.trim_layer_slabs();
         self.layers.forget_descriptors();
         if !self.backdrop_used {
@@ -693,6 +715,7 @@ impl Renderer {
         self.reap_lcd_workers();
         #[cfg(not(target_arch = "wasm32"))]
         self.reap_compact_glyph_workers();
+        self.trim_unused_volatile_at_rest();
         self.sync_layers_and_staging_gauges();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();

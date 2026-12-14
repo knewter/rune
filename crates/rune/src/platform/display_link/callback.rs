@@ -17,6 +17,13 @@ pub(super) struct Callback {
     target: AtomicU64,
     fired_at: AtomicU64,
     pub(super) period_ns: AtomicU64,
+    /// Actual delivered `CADisplayLink` cadence (`targetTimestamp - timestamp`, in nanoseconds),
+    /// drained once per consumed tick for `ProMotionWatchdog`.
+    pub(super) actual_period_ns: AtomicU64,
+    /// Whether the latest `CADisplayLink` callback arrived with
+    /// `targetTimestamp <= CACurrentMediaTime()`, drained once per consumed tick for
+    /// `ProMotionWatchdog`.
+    pub(super) target_lagged: AtomicBool,
     /// `MODE_ACTIVE` (0) = active wakes; `MODE_STOPPED` (1) = link stopped/paused, ignore stray
     /// callbacks; `MODE_EXPIRED` (2) = coasting expired, stop pending; `n + 2` = coasting with
     /// `n` ticks left.
@@ -35,6 +42,8 @@ impl Callback {
             target: AtomicU64::new(0),
             fired_at: AtomicU64::new(0),
             period_ns: AtomicU64::new(INITIAL_PERIOD_NS),
+            actual_period_ns: AtomicU64::new(0),
+            target_lagged: AtomicBool::new(false),
             coast: AtomicU8::new(MODE_STOPPED),
             wake_pending: AtomicBool::new(false),
             wake,
@@ -125,6 +134,20 @@ impl Callback {
         self.wake_pending.store(false, Ordering::SeqCst);
     }
 
+    /// Drains the most recent `CADisplayLink` delivered interval (`targetTimestamp - timestamp`,
+    /// in nanoseconds) once per consumed tick so retries never double-count a single tick.
+    pub(super) fn take_actual_period_ns(&self) -> Option<u64> {
+        let ns = self.actual_period_ns.swap(0, Ordering::Relaxed);
+        (ns > 0).then_some(ns)
+    }
+
+    /// Drains whether the latest `CADisplayLink` tick arrived with
+    /// `targetTimestamp <= CACurrentMediaTime()` once per consumed tick so retries never
+    /// double-count a single tick.
+    pub(super) fn take_target_lagged(&self) -> bool {
+        self.target_lagged.swap(false, Ordering::Relaxed)
+    }
+
     /// Disarms the callback for a hard-stopped or detached link so stray in-flight callbacks emit
     /// no wakes and no tick target survives across stop/detach boundaries.
     pub(super) fn reset(&self) {
@@ -133,6 +156,8 @@ impl Callback {
         self.consumed_seq.store(cur, Ordering::Relaxed);
         self.target.store(0, Ordering::Relaxed);
         self.fired_at.store(0, Ordering::Relaxed);
+        self.actual_period_ns.store(0, Ordering::Relaxed);
+        self.target_lagged.store(false, Ordering::Relaxed);
     }
 
     /// Sets `wake_pending` if clear, returning `true` when the caller should wake the main thread.

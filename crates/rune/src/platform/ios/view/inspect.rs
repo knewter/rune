@@ -18,7 +18,7 @@ use crate::runtime::Waker;
 
 use super::ViewInner;
 
-#[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
 mod active {
     use std::collections::VecDeque;
     use std::sync::Arc;
@@ -43,11 +43,14 @@ mod active {
 
     pub(super) struct IosInspectController {
         endpoint: Option<LoopbackEndpoint>,
+        window_key: String,
         bridge: Option<MobileInspectBridge>,
     }
 
     impl IosInspectController {
-        pub(super) fn from_launch(explicit: Option<String>, waker: &Waker) -> Self {
+        pub(super) fn from_launch(app: &mut dyn IosApp, waker: &Waker) -> Self {
+            let explicit = app.take_inspect_socket();
+            let window_key = app.inspect_key().to_owned();
             let env_var = crate::env::var("RUNE_INSPECT_SOCKET");
             let resolved = resolve_mobile_inspect_endpoint(
                 crate::tooling::dev_tooling_enabled(),
@@ -57,6 +60,7 @@ mod active {
             );
             let mut ctrl = Self {
                 endpoint: None,
+                window_key,
                 bridge: None,
             };
             match resolved {
@@ -83,7 +87,7 @@ mod active {
                 endpoint,
                 crate::tooling::dev_tooling_enabled(),
                 waker.clone(),
-                Some("main".to_owned()),
+                Some(self.window_key.clone()),
             ) {
                 Ok(bridge) => {
                     let label = bridge
@@ -275,47 +279,47 @@ mod active {
 }
 
 pub(super) struct IosInspectController {
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     inner: active::IosInspectController,
 }
 
 impl IosInspectController {
-    pub(super) fn from_launch(explicit: Option<String>, waker: &Waker) -> Self {
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    pub(super) fn from_launch(app: &mut dyn IosApp, waker: &Waker) -> Self {
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         {
             Self {
-                inner: active::IosInspectController::from_launch(explicit, waker),
+                inner: active::IosInspectController::from_launch(app, waker),
             }
         }
-        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
         {
-            _ = (explicit, waker);
+            _ = (app.take_inspect_socket(), waker);
             Self {}
         }
     }
 
     pub(super) fn ensure_bound(&mut self, waker: &Waker) {
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         self.inner.ensure_bound(waker);
-        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
         {
             _ = waker;
         }
     }
 
     pub(super) fn detach(&mut self, app: &mut dyn IosApp) {
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         self.inner.detach(app);
-        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
         {
             _ = app;
         }
     }
 
     pub(super) fn shutdown(&mut self, app: &mut dyn IosApp) {
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         self.inner.shutdown(app);
-        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
         {
             _ = app;
         }
@@ -328,9 +332,9 @@ pub(super) fn pump(
     queue: &mut VecDeque<Event>,
     push_wake_on_redraw: bool,
 ) {
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     active::pump(inner, slot, queue, push_wake_on_redraw);
-    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     {
         _ = (slot, queue, push_wake_on_redraw);
         _ = inner.app.receive_frame_captures();

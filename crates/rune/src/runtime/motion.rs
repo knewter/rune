@@ -20,12 +20,15 @@ pub(super) mod motion_elements;
 pub(super) mod props;
 pub(super) mod reveal_phase;
 pub(super) mod rewind;
+mod shape_links;
 pub(super) mod timer_wake;
 pub(super) mod tracks;
 pub(super) mod unseen_presence;
 
 #[cfg(test)]
 mod completion_tests;
+#[cfg(test)]
+mod shape_links_tests;
 #[cfg(test)]
 mod rest_within_tests;
 #[cfg(test)]

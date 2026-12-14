@@ -201,11 +201,10 @@ impl RuntimeCore {
             }
         };
         let blink_alpha = self.caret_blink_alpha(target, allow_blink, style.and_then(|st| st.pulse));
-        if blink_alpha <= 0.0 { self.paint.extra_carets_scratch.clear(); return None; }
         Some((c, blink_alpha, style))
     }
 
-    pub(super) fn paint_text_field(&mut self, leaf: &mut TextLeaf) {
+    pub(in crate::runtime) fn paint_text_field_impl(&mut self, leaf: &mut TextLeaf) {
         self.paint.extra_carets_scratch.clear();
         let TextLeaf {
             i, s, srgb, now, r, o, color, tk, raster, scale_motion, gliding, ins, x0, x1, y0, y1, origin, rest_origin, glide, off, clip, fade, shown, input_caret, ..
@@ -229,9 +228,21 @@ impl RuntimeCore {
             let wraps = crate::runtime::commit::text_layout::placeholder_wraps(spec, inp);
             let wrap = wraps.then(|| (x1 - x0 - pl_indent).max(0.0) / tk.max(1e-4) + FIT_SLACK);
             let own = !inp.single_line && spec.by_paragraph_for(spec.display_str(Some(inp)), true);
-            let options = crate::runtime::commit::text_layout::placeholder_options(spec, inp, wraps);
             let pl_style = inp.placeholder_style.unwrap_or(spec.style);
-            let pl = self.text.layout_rich_with(&inp.placeholder, &[], pl_style, s, wrap, options);
+            let pl = if e.is_secure() || spec.redacted || self.tree.node_is_secure(i) {
+                crate::runtime::commit::text_layout::layout_secure_placeholder(
+                    &mut self.text,
+                    inp,
+                    spec,
+                    pl_style,
+                    s,
+                    wrap,
+                    wraps,
+                )
+            } else {
+                let options = crate::runtime::commit::text_layout::placeholder_options(spec, inp, wraps);
+                self.text.layout_rich_with(&inp.placeholder, &[], pl_style, s, wrap, options)
+            };
             let pl_flow = crate::el::Flow::of_layout(&pl);
             let pl_w = pl.full_width() * tk;
             let (pl_x, pl_clip) = Self::placeholder_x_and_clip(
@@ -341,7 +352,7 @@ impl RuntimeCore {
         }
     }
 
-    pub(super) fn paint_selectable_text(
+    pub(in crate::runtime) fn paint_selectable_text_impl(
         &mut self,
         leaf: &mut TextLeaf,
         sel_ranges: &[(usize, usize, usize)],
@@ -459,7 +470,15 @@ impl RuntimeCore {
         let Some((c, blink_alpha, style)) = self.resolve_caret_paint(i, color, clip, caret) else {
             return;
         };
-        let cc = premul(c, o * blink_alpha, srgb);
+        if blink_alpha <= 0.0 && !loop_vis {
+            self.paint.extra_carets_scratch.clear();
+            return;
+        }
+        let cc = if blink_alpha <= 0.0 {
+            [0.0; 4]
+        } else {
+            premul(c, o * blink_alpha, srgb)
+        };
         let emitted_start = self.instances.len();
         let push = |instances: &mut Vec<Instance>, rect: [f32; 4]| {
             if Self::caret_rect_in_clip(rect, clip) {
@@ -475,20 +494,33 @@ impl RuntimeCore {
         }
         self.paint.extra_carets_scratch.clear();
         let emitted_end = self.instances.len();
-        if loop_vis
-            && emitted_end > emitted_start
-            && let Some((target, started, period)) = self.edit.caret_blink.pulsing_state()
-        {
-            self.maybe_record_caret_pulse_slot(
-                i,
-                emitted_start..emitted_end,
-                target,
-                started,
-                period,
-                c,
-                o,
-                srgb,
-            );
+        if loop_vis && emitted_end > emitted_start {
+            let slot = if let Some((target, started, period)) = self.edit.caret_blink.pulsing_state() {
+                Some((
+                    target,
+                    crate::runtime::paint::keep::cycle::CaretSlotMode::Pulse { started, period },
+                ))
+            } else if let (Some((target, started)), Some(timing)) =
+                (self.edit.caret_blink.hard_state(), self.host.system_caret_blink)
+            {
+                Some((
+                    target,
+                    crate::runtime::paint::keep::cycle::CaretSlotMode::Hard { started, timing },
+                ))
+            } else {
+                None
+            };
+            if let Some((target, mode)) = slot {
+                self.maybe_record_caret_pulse_slot(
+                    i,
+                    emitted_start..emitted_end,
+                    target,
+                    mode,
+                    c,
+                    o,
+                    srgb,
+                );
+            }
         }
     }
 
@@ -498,8 +530,7 @@ impl RuntimeCore {
         i: usize,
         inst_range: std::ops::Range<usize>,
         target: crate::runtime::selection::blink::CaretFingerprint,
-        started: f64,
-        period: f64,
+        mode: crate::runtime::paint::keep::cycle::CaretSlotMode,
         ink: Color,
         opacity: f32,
         srgb: bool,
@@ -543,8 +574,7 @@ impl RuntimeCore {
             node: i,
             node_id: n.id,
             target,
-            started,
-            period,
+            mode,
             ink,
             opacity,
             srgb,

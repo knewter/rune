@@ -7,6 +7,56 @@ use crate::el::Pin;
 use super::*;
 
 #[inline]
+fn is_fixed_lp(d: LengthPercentage) -> bool {
+    let raw = d.into_raw();
+    raw.tag() == CompactLength::LENGTH_TAG && raw.value().is_finite()
+}
+
+#[inline]
+pub(super) fn is_fixed_lpa(d: LengthPercentageAuto) -> bool {
+    let raw = d.into_raw();
+    raw.tag() == CompactLength::LENGTH_TAG && raw.value().is_finite()
+}
+
+#[inline]
+pub(super) fn is_auto_or_fixed_lpa(d: LengthPercentageAuto) -> bool {
+    let raw = d.into_raw();
+    raw.tag() == CompactLength::AUTO_TAG
+        || (raw.tag() == CompactLength::LENGTH_TAG && raw.value().is_finite())
+}
+
+pub(super) fn fixed_box_edges_ok(st: &CompactStyle) -> Option<(f32, f32)> {
+    let pad = st.padding();
+    let bdr = CoreStyle::border(st);
+    let mrg = CoreStyle::margin(st);
+    let ins = st.inset();
+    let all_ok = [pad.left, pad.right, pad.top, pad.bottom]
+        .into_iter()
+        .all(is_fixed_lp)
+        && [bdr.left, bdr.right, bdr.top, bdr.bottom]
+            .into_iter()
+            .all(is_fixed_lp)
+        && [mrg.left, mrg.right, mrg.top, mrg.bottom]
+            .into_iter()
+            .all(is_fixed_lpa)
+        && [ins.left, ins.right, ins.top, ins.bottom]
+            .into_iter()
+            .all(is_auto_or_fixed_lpa);
+    if !all_ok {
+        return None;
+    }
+    let hx = pad.left.into_raw().value()
+        + pad.right.into_raw().value()
+        + bdr.left.into_raw().value()
+        + bdr.right.into_raw().value();
+    let hy = pad.top.into_raw().value()
+        + pad.bottom.into_raw().value()
+        + bdr.top.into_raw().value()
+        + bdr.bottom.into_raw().value();
+    Some((hx, hy))
+}
+
+#[inline]
 fn inner_content_size(bl: BoxLayout) -> Option<(f32, f32)> {
     if !bl.w.is_finite()
         || bl.w < 0.0
@@ -495,13 +545,132 @@ pub(super) fn validate_boundary_style_and_spine(
     Ok(())
 }
 
+/// Returns `true` when a node carrying `pixel_aspect` depends on intrinsic image aspect ratio
+/// for layout sizing. Only boxes where BOTH `width` and `height` are explicitly definite
+/// (`Length` or `Percent`) keep layout geometry invariant of decoded image aspect ratio and do
+/// not block `LayoutBoundary`.
+#[inline]
+pub(in crate::runtime::commit::remount) fn node_has_blocking_pixel_aspect(
+    n: &Node,
+    st: Option<&CompactStyle>,
+) -> bool {
+    if !n.cold.get().is_some_and(|c| c.pixel_aspect.is_some()) {
+        return false;
+    }
+    if let Some(st) = st {
+        let sz = st.size();
+        if is_definite_dim(sz.width) && is_definite_dim(sz.height) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` when a vertical `virtual_grid`'s column layout is width-invariant under its
+/// owning scrollport (which `validate_boundary_style_and_spine` proves keeps a fixed inner
+/// border-box width across the remount).
+#[inline]
+pub(super) fn grid_width_invariant_for_boundary(
+    nodes: &[Node],
+    v: &crate::el::virtual_list::VirtualList,
+    old_list_idx: usize,
+) -> bool {
+    let Some(list_node) = nodes.get(old_list_idx) else {
+        return false;
+    };
+    !list_node.hidden()
+        && list_node.local.w.is_finite()
+        && list_node.local.w > 0.0
+        && v.grid_cols > 0
+        && (!v.has_grid_full_rows()
+            || (v.grid_avail_w.is_finite() && (list_node.local.w - v.grid_avail_w).abs() <= 0.5))
+}
+
+#[inline]
+fn validate_interior_node(
+    taffy: &LayoutEngine,
+    nodes: &[Node],
+    new_scroll_idx: usize,
+    n: &Node,
+) -> Result<(), RemountBoundaryBlocker> {
+    if n.scroll.is_some()
+        || n.input.is_some()
+        || n.ime_cursor()
+        || n.is_secure()
+        || (!n.virtual_list() && n.growth.is_some())
+    {
+        return Err(RemountBoundaryBlocker::CrossBoundary(
+            CrossBoundarySubreason::InteriorHazard,
+        ));
+    }
+    if n.has_portal_state() {
+        return Err(RemountBoundaryBlocker::InteriorHazard);
+    }
+    if let Some(c) = n.cold.get() {
+        if node_has_blocking_pixel_aspect(n, Some(taffy.style(n.taffy))) {
+            return Err(RemountBoundaryBlocker::SizingOrEpoch);
+        }
+        if let Some(r) = c.rare.get() {
+            if r.above.is_some() || r.span_y_of.is_some() || r.aspect_fit.is_some() {
+                return Err(RemountBoundaryBlocker::InteriorHazard);
+            }
+            if has_live_size(&r.live) {
+                return Err(RemountBoundaryBlocker::CrossBoundary(
+                    CrossBoundarySubreason::InteriorHazard,
+                ));
+            }
+        }
+    }
+    if n.text_spec().is_some_and(|spec| {
+        spec.cold.trailing_last_line.is_some() || inline::has_auto_line_widgets(spec)
+    }) {
+        return Err(RemountBoundaryBlocker::InteriorHazard);
+    }
+    match taffy.style(n.taffy).position() {
+        Position::Fixed => {
+            return Err(RemountBoundaryBlocker::InteriorHazard);
+        }
+        Position::Absolute => {
+            // `admit_pre_emit` already proves `nodes[new_scroll_idx].clips_both_axes()` and
+            // `try_solve_remount_boundary` solves the full subtree under `scroll_taffy`, so any
+            // positioned containing block `p >= new_scroll_idx` stays contained inside the
+            // remounted boundary without requiring an inner wrapper to also clip both axes.
+            let mut cur = n.parent();
+            let mut contained = false;
+            while let Some(p) = cur {
+                if p < new_scroll_idx {
+                    break;
+                }
+                if taffy.style(nodes[p].taffy).position().is_positioned() {
+                    contained = true;
+                    break;
+                }
+                if p == new_scroll_idx {
+                    break;
+                }
+                cur = nodes[p].parent();
+            }
+            if !contained {
+                return Err(RemountBoundaryBlocker::InteriorHazard);
+            }
+        }
+        Position::Relative | Position::Static | Position::Sticky if n.pin() != Pin::Flowing => {
+            return Err(RemountBoundaryBlocker::InteriorHazard);
+        }
+        Position::Relative | Position::Static | Position::Sticky => {}
+    }
+    Ok(())
+}
+
 pub(in crate::runtime::commit::remount) fn validate_interior_subtree(
     taffy: &LayoutEngine,
     nodes: &[Node],
     new_scroll_idx: usize,
     new_scroll_end: usize,
     new_plan_indices: &[usize],
-) -> Result<(), RemountBoundaryBlocker> {
+    reused: &[memo_reuse::ReusedSpan],
+    clean_prev_range: Option<(usize, usize)>,
+) -> Result<usize, RemountBoundaryBlocker> {
     if new_plan_indices.is_empty() {
         return Err(RemountBoundaryBlocker::MultiOrItems);
     }
@@ -510,70 +679,34 @@ pub(in crate::runtime::commit::remount) fn validate_interior_subtree(
             return Err(RemountBoundaryBlocker::Scrollport);
         }
     }
-    for n in &nodes[(new_scroll_idx + 1)..new_scroll_end] {
-        if n.scroll.is_some()
-            || n.input.is_some()
-            || n.ime_cursor()
-            || n.is_secure()
-            || (!n.virtual_list() && n.growth.is_some())
-        {
-            return Err(RemountBoundaryBlocker::CrossBoundary(
-                CrossBoundarySubreason::InteriorHazard,
-            ));
-        }
-        if n.has_portal_state() {
-            return Err(RemountBoundaryBlocker::InteriorHazard);
-        }
-        if let Some(c) = n.cold.get() {
-            if c.pixel_aspect.is_some() {
-                return Err(RemountBoundaryBlocker::SizingOrEpoch);
+    let mut visited = 0usize;
+    let mut span_idx = 0usize;
+    let mut idx = new_scroll_idx + 1;
+    while idx < new_scroll_end {
+        if let Some((prev_scroll_idx, prev_scroll_end)) = clean_prev_range {
+            while span_idx < reused.len()
+                && reused[span_idx].new_start + reused[span_idx].len <= idx
+            {
+                span_idx += 1;
             }
-            if let Some(r) = c.rare.get() {
-                if r.above.is_some() || r.span_y_of.is_some() || r.aspect_fit.is_some() {
-                    return Err(RemountBoundaryBlocker::InteriorHazard);
-                }
-                if has_live_size(&r.live) {
-                    return Err(RemountBoundaryBlocker::CrossBoundary(
-                        CrossBoundarySubreason::InteriorHazard,
-                    ));
-                }
+            if let Some(span) = reused.get(span_idx)
+                && span.new_start == idx
+                && span.same_path
+                && span.len > 0
+                && span.new_start + span.len <= new_scroll_end
+                && span.old_start > prev_scroll_idx
+                && span.old_start + span.len <= prev_scroll_end
+            {
+                idx = span.new_start + span.len;
+                span_idx += 1;
+                continue;
             }
         }
-        if n.text_spec().is_some_and(|spec| {
-            spec.cold.trailing_last_line.is_some() || inline::has_auto_line_widgets(spec)
-        }) {
-            return Err(RemountBoundaryBlocker::InteriorHazard);
-        }
-        match taffy.style(n.taffy).position() {
-            Position::Fixed => {
-                return Err(RemountBoundaryBlocker::InteriorHazard);
-            }
-            Position::Absolute => {
-                let mut cur = n.parent();
-                let mut contained = false;
-                while let Some(p) = cur {
-                    if p <= new_scroll_idx || nodes[p].virtual_list() || nodes[p].virtual_items() {
-                        break;
-                    }
-                    if nodes[p].clips_both_axes()
-                        && taffy.style(nodes[p].taffy).position().is_positioned()
-                    {
-                        contained = true;
-                        break;
-                    }
-                    cur = nodes[p].parent();
-                }
-                if !contained {
-                    return Err(RemountBoundaryBlocker::InteriorHazard);
-                }
-            }
-            Position::Relative | Position::Static | Position::Sticky if n.pin() != Pin::Flowing => {
-                return Err(RemountBoundaryBlocker::InteriorHazard);
-            }
-            Position::Relative | Position::Static | Position::Sticky => {}
-        }
+        visited += 1;
+        validate_interior_node(taffy, nodes, new_scroll_idx, &nodes[idx])?;
+        idx += 1;
     }
-    Ok(())
+    Ok(visited)
 }
 
 #[cfg(test)]

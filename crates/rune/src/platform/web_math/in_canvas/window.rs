@@ -38,6 +38,8 @@ impl PendingInCanvasWindow {
         let on_ready = app.on_ready.take();
         let on_close_request = app.on_close_request;
         let on_close = app.on_close;
+        let on_rest = app.on_rest;
+        let on_active_trim = app.on_active_trim;
         let keep_awake = app.keep_awake;
         handle.seed_keep_awake(keep_awake);
         let default_size = app.spec.size;
@@ -84,6 +86,9 @@ impl PendingInCanvasWindow {
             on_ready,
             on_close_request,
             on_close,
+            on_rest,
+            on_active_trim,
+            rest: crate::window::Rest::default(),
             pending: Some(PendingState { spec: app_spec, state, runtime_config }),
             rt: None,
             outer: [0.0, 0.0, 1.0, 1.0],
@@ -126,7 +131,14 @@ pub(super) trait InCanvasWindow {
     fn set_resize_anchor(&mut self, anchor: ResizeAnchor);
     fn resolve_initial_frame(&mut self, canvas: (f32, f32), scale: f32, cascade: u32) -> bool;
     fn connect_shared(&mut self, wake: Waker);
-    fn ensure_started(&mut self, canvas: (f32, f32), env: Env, wake: Waker, live_wake: Waker);
+    fn ensure_started(
+        &mut self,
+        canvas: (f32, f32),
+        env: Env,
+        wake: Waker,
+        live_wake: Waker,
+        wall_start: crate::time::Instant,
+    );
     fn is_started(&self) -> bool;
     fn rt(&self) -> Option<&RuntimeCore>;
     fn rt_mut(&mut self) -> Option<&mut RuntimeCore>;
@@ -135,6 +147,10 @@ pub(super) trait InCanvasWindow {
     fn take_window_requests(&mut self) -> WindowRequests;
     fn run_on_close_request(&mut self) -> Option<CloseResponse>;
     fn run_on_close(&mut self);
+    fn rest(&self) -> crate::window::Rest;
+    fn rest_mut(&mut self) -> &mut crate::window::Rest;
+    fn run_on_rest(&mut self) -> bool;
+    fn run_on_active_trim(&mut self) -> bool;
     fn mark_presented(&mut self, canvas: (f32, f32), scale: f32) -> Option<(WindowHandle, OnWindow)>;
     fn sync_handle_placement(&self, canvas: (f32, f32), scale: f32);
     fn finish_close(&mut self, reason: Option<String>);
@@ -167,6 +183,9 @@ struct TypedInCanvasWindow<S: 'static> {
     on_ready: Option<OnWindow>,
     on_close_request: Option<fn(&mut S, &mut Tx) -> CloseResponse>,
     on_close: Option<fn(&mut S, &mut Tx)>,
+    on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
+    on_active_trim: Option<fn(&mut S, &mut Tx) -> bool>,
+    rest: crate::window::Rest,
     pending: Option<PendingState<S>>,
     rt: Option<Box<Runtime<S>>>,
     outer: [f32; 4],
@@ -281,7 +300,14 @@ impl<S: 'static> InCanvasWindow for TypedInCanvasWindow<S> {
         self.shared.core.connect(wake);
     }
 
-    fn ensure_started(&mut self, canvas: (f32, f32), env: Env, wake: Waker, live_wake: Waker) {
+    fn ensure_started(
+        &mut self,
+        canvas: (f32, f32),
+        env: Env,
+        wake: Waker,
+        live_wake: Waker,
+        wall_start: crate::time::Instant,
+    ) {
         if self.rt.is_some() {
             return;
         }
@@ -305,6 +331,7 @@ impl<S: 'static> InCanvasWindow for TypedInCanvasWindow<S> {
             core.set_live_waker(live_wake);
             core.host.open_urls_natively = true;
             core.enable_live_page_url();
+            core.wall_start = Some(wall_start);
             core.frame.set_record_events(false);
             let _ = core.set_window_origin((content[0], content[1]));
             crate::render::cpu_boot::attach_text(&mut core.text.atlas);
@@ -364,6 +391,22 @@ impl<S: 'static> InCanvasWindow for TypedInCanvasWindow<S> {
         }
     }
 
+    fn rest(&self) -> crate::window::Rest { self.rest }
+
+    fn rest_mut(&mut self) -> &mut crate::window::Rest { &mut self.rest }
+
+    fn run_on_rest(&mut self) -> bool {
+        let Some(f) = self.on_rest else { return false };
+        let Some(rt) = &mut self.rt else { return false };
+        rt.update_if(f)
+    }
+
+    fn run_on_active_trim(&mut self) -> bool {
+        let Some(f) = self.on_active_trim else { return false };
+        let Some(rt) = &mut self.rt else { return false };
+        rt.update_if(f)
+    }
+
     fn mark_presented(&mut self, canvas: (f32, f32), scale: f32) -> Option<(WindowHandle, OnWindow)> {
         if !self.visible || self.presented {
             return None;
@@ -389,6 +432,7 @@ impl<S: 'static> InCanvasWindow for TypedInCanvasWindow<S> {
     fn finish_close(&mut self, reason: Option<String>) {
         self.visible = false;
         self.presented = false;
+        self.rest = crate::window::Rest::Rested;
         self.handle.set_non_winit_scale(None);
         self.handle.set_non_winit_placement(None, None);
         self.handle.mark_closed(reason.clone());

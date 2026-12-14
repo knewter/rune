@@ -19,10 +19,10 @@
 //! are no-ops.
 
 /// Seconds a proven-cold memo entry stays cached before the `TrimUnused` sweep drops it.
-/// Desktop keeps recently visited tabs warm for 360 s across active 30 s sweeps; `wasm32` and
+/// Desktop keeps recently visited tabs warm for 120 s across active 30 s sweeps; `wasm32` and
 /// mobile (`ios`, `android`) keep the tighter 15 s ceiling.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub(crate) const COLD_MAX_AGE_SECS: f64 = 360.0;
+pub(crate) const COLD_MAX_AGE_SECS: f64 = 120.0;
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub(crate) const COLD_MAX_AGE_SECS: f64 = 15.0;
 
@@ -61,7 +61,7 @@ fn proven_cold(e: &super::Entry, live_since: u64) -> bool {
 
 impl super::MemoCache {
     /// Seconds an unmounted cold memo or parked virtual table stays cached before age expiry drops
-    /// it (360 s on desktop; 15 s on `wasm32`, `ios`, and `android`).
+    /// it (120 s on desktop; 15 s on `wasm32`, `ios`, and `android`).
     pub(crate) const COLD_MAX_AGE_SECS: f64 = self::COLD_MAX_AGE_SECS;
 
     /// Whether a clock stamp `stamped_s` is at least `max_age_s` old at `now_s`.
@@ -177,5 +177,73 @@ impl super::MemoCache {
             }
         }
         reached
+    }
+
+    /// Seeds `seen` with every shared `Rc` address already accounted inside this `MemoCache`'s
+    /// entries (`entries` and `digest_entries`, both live and cold) — keys, `Handlers`,
+    /// `HandlersRare`, captured handler closures, `VisualCold` / `VisualRare`, `TextSpec`
+    /// (including `TextCold` / `TextRare` / `copy_prefix`), and `ElCold::focus`.
+    ///
+    /// Used by `TreeState::retained_bytes` and `ParkedSubtrees` snapshots so `Rc` boxes shared
+    /// with any cached `memo(...)` / `region(...)` / digest `cached(...)` entry are never
+    /// double-counted across `rune.runtime.nodes`, `rune.runtime.memo.live`, and
+    /// `rune.runtime.memo.cold`, while `Rc`s shared solely with non-memo owners (such as
+    /// `FrozenMap`, `ParkedKey::List`, or sibling clones) remain accurately counted once.
+    pub(crate) fn seed_owned_rc_addrs(&self, seen: &mut crate::runtime::HashSet<usize>) {
+        fn visit_el(el: &crate::El, seen: &mut crate::runtime::HashSet<usize>) {
+            if let Some(k) = el.key.shared_str() {
+                seen.insert(std::ptr::from_ref(k).cast::<u8>().addr());
+            }
+            if let Some(h) = el.handlers.get()
+                && seen.insert(std::ptr::from_ref(h).addr())
+            {
+                let _ = h.inline_closure_heap_bytes_dedup(seen);
+                if let Some(r) = h.rare.get()
+                    && seen.insert(std::ptr::from_ref(r).addr())
+                {
+                    let _ = r.closure_heap_bytes_dedup(seen);
+                }
+            }
+            if let Some(ex) = el.vis.cold.extra_get()
+                && seen.insert(std::ptr::from_ref(ex).addr())
+                && let Some(vc) = ex.cold.get()
+                && seen.insert(std::ptr::from_ref(vc).addr())
+                && let Some(vr) = vc.rare.get()
+            {
+                seen.insert(std::ptr::from_ref(vr).addr());
+            }
+            if let Some(spec) = el.text.as_deref()
+                && seen.insert(std::ptr::from_ref(spec).addr())
+            {
+                let _ = spec.retained_bytes(seen);
+            }
+            if let Some(c) = el.cold.get()
+                && let Some(f) = c.focus.get()
+            {
+                seen.insert(std::ptr::from_ref(f).addr());
+            }
+            if let Some(shared) = el.memo_children()
+                && seen.insert(std::ptr::from_ref(shared.as_ref()).addr())
+            {
+                for child in &shared.children {
+                    visit_el(child, seen);
+                }
+            }
+            for child in &el.children {
+                visit_el(child, seen);
+            }
+        }
+
+        for e in self.entries.values().chain(self.digest_entries.values()) {
+            if let Some(k) = e.key.as_ref() {
+                seen.insert(std::ptr::from_ref(k.as_ref()).cast::<u8>().addr());
+            }
+            visit_el(&e.built.root, seen);
+            if seen.insert(std::ptr::from_ref(e.built.children.as_ref()).addr()) {
+                for child in &e.built.children.children {
+                    visit_el(child, seen);
+                }
+            }
+        }
     }
 }

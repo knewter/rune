@@ -13,8 +13,14 @@ pub(in crate::platform::web) fn reblend(side: &mut GpuSide, rt: &mut RuntimeCore
     }
     let caps = side.surface.get_capabilities(&side.gpu.adapter);
     let backend = side.gpu.adapter.get_info().backend;
-    let chosen = web_math::select_surface_formats(
+    let preferred = web_math::resolve_preferred_surface_format(
         side.config.format,
+        &caps.formats,
+        backend,
+        side.gpu.web_canvas_profile(),
+    );
+    let chosen = web_math::select_surface_formats(
+        preferred,
         &caps.formats,
         backend,
         rt.srgb_blend(),
@@ -32,7 +38,9 @@ pub(in crate::platform::web) fn reblend(side: &mut GpuSide, rt: &mut RuntimeCore
     }
     if reconfigure {
         side.renderer.disarm_pose();
-        configure_surface(side);
+        if !is_unconfigured(side) {
+            configure_surface(side);
+        }
     }
     if side.renderer.format() != chosen.render {
         side.renderer.disarm_pose();
@@ -120,15 +128,52 @@ pub(in crate::platform::web) fn configure_surface(side: &GpuSide) {
                         proxy.send_event(Wake::App).ok();
                     });
                 }
-                SurfaceHealthEffect::Configure => {}
+                SurfaceHealthEffect::Configure | SurfaceHealthEffect::Unconfigure => {}
             }
         }
     });
 }
 
+/// Current [`web_math::SurfaceHealth`] of `side`.
+pub(in crate::platform::web) fn surface_health(side: &GpuSide) -> web_math::SurfaceHealth {
+    side.health.borrow().1
+}
+
+/// Whether `side` was intentionally unconfigured while hidden, occluded, or zero-sized.
+pub(in crate::platform::web) fn is_unconfigured(side: &GpuSide) -> bool {
+    side.health.borrow().1.is_unconfigured()
+}
+
+/// Releases Chromium's WebGPU swap-buffer pool (`GPUCanvasContext.unconfigure()`) when `side` is a
+/// configured WebGPU surface. No-op on WebGL2 or when already `Unconfigured` / `GaveUp`.
+/// Returns `true` when the surface transitioned to `Unconfigured`.
+pub(in crate::platform::web) fn unconfigure_surface(side: &mut GpuSide) -> bool {
+    if !web_math::should_unconfigure_web_surface(side.backend) {
+        return false;
+    }
+    let should_unconfigure = {
+        let mut h = side.health.borrow_mut();
+        let (seq, state) = &mut *h;
+        state
+            .step(seq, web_math::SurfaceHealthEvent::Unconfigure)
+            .into_iter()
+            .any(|e| matches!(e, web_math::SurfaceHealthEffect::Unconfigure))
+    };
+    if !should_unconfigure {
+        return false;
+    }
+    side.retry_due.set(None);
+    side.damage.reset();
+    side.renderer.disarm_pose();
+    if let Some(canvas) = side.canvas.as_ref() {
+        super::super::health::unconfigure_webgpu_canvas(canvas);
+    }
+    true
+}
+
 /// Whether a scheduled surface-configure retry is ready to run on the next frame.
 pub(in crate::platform::web) fn has_configure_retry_due(side: &GpuSide) -> bool {
-    side.retry_due.get().is_some()
+    side.retry_due.get().is_some() && !is_unconfigured(side)
 }
 
 /// Runs a due configure retry if the surface is not suspended. Returns `true` when it
@@ -157,13 +202,20 @@ pub(in crate::platform::web) fn on_presented(side: &GpuSide) {
     state.step(seq, web_math::SurfaceHealthEvent::Presented);
 }
 
-/// Wakes a surface that was retrying or had given up so a resize can reconfigure it.
-pub(in crate::platform::web) fn on_resized(side: &GpuSide) -> bool {
-    let was_blocked = !can_draw(side);
+/// Wakes a surface that was unconfigured, retrying, or had given up so a resize can reconfigure it.
+pub(in crate::platform::web) fn on_resized(side: &GpuSide) {
     let mut h = side.health.borrow_mut();
     let (seq, state) = &mut *h;
     state.step(seq, web_math::SurfaceHealthEvent::Resized);
-    was_blocked
+}
+
+/// Records a non-zero resize on a covered WebGPU surface: releases any configured swap buffers
+/// and transitions `GaveUp` into `Unconfigured` so reveal reconfigures at the updated size.
+pub(in crate::platform::web) fn on_covered_resized(side: &mut GpuSide) {
+    let _ = unconfigure_surface(side);
+    let mut h = side.health.borrow_mut();
+    let (seq, state) = &mut *h;
+    let _ = state.step(seq, web_math::SurfaceHealthEvent::CoveredResized);
 }
 
 /// Acquires the next canvas texture, reconfiguring and retrying once on `Outdated`/`Lost`.
@@ -176,7 +228,37 @@ pub(in crate::platform::web) fn acquire_texture(
     use web_math::{WebAcquireAction, WebAcquireStatus, web_acquire_action};
     let mut retries = 1u8;
     loop {
-        let (frame, status) = match side.surface.get_current_texture() {
+        let cur_gen = side.configure_gen.get();
+        let scopes = if side.backend == wgpu::Backend::BrowserWebGpu
+            && side.checked_acquire_gen.get() != cur_gen
+        {
+            side.checked_acquire_gen.set(cur_gen);
+            super::super::health::Scopes::push(&side.gpu.device)
+        } else {
+            None
+        };
+        let current = side.surface.get_current_texture();
+        if let Some(scopes) = scopes {
+            let error_gen = side.gpu.error_gen_flag();
+            let gpu_lost = side.gpu.lost_flag();
+            let configure_gen = side.configure_gen.clone();
+            let lost = side.lost.clone();
+            let proxy = side.proxy.clone();
+            scopes.pop(move |err| {
+                let Some(err) = err else { return };
+                if configure_gen.get() != cur_gen {
+                    return;
+                }
+                error_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
+                if !gpu_lost.load(std::sync::atomic::Ordering::Acquire)
+                    && lost.borrow().is_none()
+                {
+                    *lost.borrow_mut() = Some(super::Loss::SwapchainError(err));
+                    proxy.send_event(Wake::App).ok();
+                }
+            });
+        }
+        let (frame, status) = match current {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
                 (Some(frame), WebAcquireStatus::Ready)

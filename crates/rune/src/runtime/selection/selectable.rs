@@ -151,7 +151,7 @@ impl RuntimeCore {
     }
 
     /// Every text the selection covers with its selected bytes, in tree order, none empty.
-    pub(in crate::runtime) fn selection_ranges(&self) -> Vec<(usize, usize, usize)> {
+    pub(in crate::runtime) fn selection_ranges_impl(&self) -> Vec<(usize, usize, usize)> {
         use virtual_selection::EndRef;
         if self.is_host_selection() { return self.host_selection_ranges(); }
         let Some(h) = self.selection_holder_end() else { return Vec::new() };
@@ -319,17 +319,47 @@ impl RuntimeCore {
         (!drawn.is_empty()).then(|| (drawn, self.copy_html()))
     }
 
-    /// The texts of `ranges` joined as copying joins them.
-    fn joined(&self, ranges: &[(usize, usize, usize)]) -> String {
+    /// Joins mounted selected `ranges` in tree order, preserving intervening empty text nodes in
+    /// the same selection group as line breaks without including them in `on_piece`.
+    pub(in crate::runtime) fn join_mounted_ranges(
+        &self,
+        ranges: &[(usize, usize, usize)],
+        max_bytes: usize,
+        mut on_piece: impl FnMut(usize, Range<usize>, &str),
+    ) -> (String, bool) {
+        if ranges.is_empty() {
+            return (String::new(), false);
+        }
+        let (first_i, last_i) = (ranges[0].0, ranges[ranges.len() - 1].0);
+        let g = self.group_of(first_i);
         let mut out = CopyJoin::default();
         let mut prev: Option<usize> = None;
-        for &(i, a, b) in ranges {
-            let Some(spec) = self.tree.nodes[i].text() else { continue };
-            let Some(piece) = spec.copy_slice(a as u32, b as u32) else { continue };
-            out.push(spec, a..b, &piece, prev.is_some_and(|p| self.beside(p, i)), usize::MAX);
-            prev = Some(i);
+        let mut rk = 0usize;
+        let mut capped = false;
+        for j in first_i..=last_i {
+            if ranges.get(rk).is_some_and(|r| r.0 == j) {
+                let (_, a, b) = ranges[rk];
+                rk += 1;
+                let Some(spec) = self.tree.nodes[j].text() else { continue };
+                let Some(piece) = spec.copy_slice(a as u32, b as u32) else { continue };
+                capped = out.push(spec, a..b, &piece, prev.is_some_and(|p| self.beside(p, j)), max_bytes);
+                on_piece(j, a..b, &piece);
+                prev = Some(j);
+                if capped {
+                    break;
+                }
+            } else if g.is_some_and(|g| self.member(j, g)) && self.content_of(j).is_empty() {
+                let Some(spec) = self.tree.nodes[j].text() else { continue };
+                out.push_empty(spec, prev.is_some_and(|p| self.beside(p, j)));
+                prev = Some(j);
+            }
         }
-        out.finish()
+        (out.finish(), capped)
+    }
+
+    /// The texts of `ranges` joined as copying joins them.
+    fn joined(&self, ranges: &[(usize, usize, usize)]) -> String {
+        self.join_mounted_ranges(ranges, usize::MAX, |_, _, _| {}).0
     }
 
     /// Text `i` was drawn beside text `p` on the same line, past it on either side: a table row's
@@ -351,7 +381,7 @@ impl RuntimeCore {
         self.edit.selectable.phase.dragging() && self.pointer.press_held().is_some_and(|h| h.moved) && (!self.selection_ranges().is_empty() || self.has_nonempty_selection())
     }
 
-    pub(in crate::runtime) fn clear_text_selection(&mut self) {
+    pub(in crate::runtime) fn clear_text_selection_impl(&mut self) {
         self.select_step(phase::Event::Clear);
     }
 
@@ -465,7 +495,7 @@ impl RuntimeCore {
     /// The held press moved: extend the selection it started to the pointer, by its unit, into
     /// the other texts of its selection group. The press itself may belong to an ancestor (a
     /// clickable row), so this follows the selection's own text.
-    pub(in crate::runtime) fn selection_drag(&mut self, x: f32, y: f32) {
+    pub(in crate::runtime) fn selection_drag_impl(&mut self, x: f32, y: f32) {
         use virtual_selection::EndRef;
         let Some((selection, unit, armed)) = self.edit.selectable.phase.drag_selection() else { return };
         match armed {
@@ -518,11 +548,26 @@ impl RuntimeCore {
     /// Cmd+C (Ctrl+C elsewhere) copies a non-empty selection and Cmd+A selects all of the text
     /// holding it, or all of its selection group (a click on it makes it the holder, as it makes
     /// an AppKit text view first responder), unless a text field has the keyboard. Only the plain
-    /// chord: with Shift, Option (Alt) or Control added it's the app's shortcut.
-    pub(in crate::runtime) fn selection_key(&mut self, app: &dyn ViewDriver, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    /// chord: with Shift, Option (Alt), Control, Hyper or XKB Meta added it's the app's shortcut.
+    pub(in crate::runtime) fn selection_key_impl(&mut self, app: &dyn ViewDriver, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if tx.key_modifier_state.hyper() || tx.key_modifier_state.xkb_meta() {
+            return false;
+        }
         let key_platform = self.kbd.key_platform;
         let Some(c @ ('c' | 'a')) = ev.edit_command_on(key_platform) else { return false };
         if crate::edit::held(ev.mods, key_platform) != crate::edit::PRIMARY || self.focused_input().is_some() || (c == 'c' && self.edit.selectable.phase.selection().is_none()) { return false; }
+        if c == 'c' && self.is_host_selection() {
+            if !self.has_nonempty_host_selection() {
+                return false;
+            }
+            let Some((text, html)) = self.copy_host_content(app) else { return false };
+            if let Some(list_path) = self.host_selection_list_path() {
+                let list_path = list_path.to_owned();
+                log_event!(self, "copy {list_path}");
+            }
+            tx.copy_text_or_html(text, html);
+            return true;
+        }
         let holder = self.selection_holder_end();
         if holder.is_none() { self.clear_text_selection(); }
         if c == 'a' { return self.select_all_key(app); }
@@ -540,7 +585,7 @@ impl RuntimeCore {
     /// (`from_touch`) it selects the word under the pointer first when the press is outside the
     /// selection; desktop mouse right-clicks on Windows, Linux and web leave the selection as it
     /// is, as Chromium does. False when the app's handler should run instead.
-    pub(in crate::runtime) fn selection_menu(&mut self, app: &dyn ViewDriver, path: &str, x: f32, y: f32, from_touch: bool) -> bool {
+    pub(in crate::runtime) fn selection_menu_impl(&mut self, app: &dyn ViewDriver, path: &str, x: f32, y: f32, from_touch: bool) -> bool {
         let Some(i) = self.live(path) else { return false };
         if !self.is_selectable(i) || self.tree.nodes[i].handlers.on_secondary_press.is_some() { return false; }
         if (SECONDARY_SELECTS_WORD || self.host.text_menus || from_touch)
@@ -559,40 +604,48 @@ impl RuntimeCore {
         if from_touch && (!self.selection_ranges().is_empty() || self.has_nonempty_selection()) {
             self.pointer.set_touch_hold_selected_text(true);
         }
-        self.queue_selection_copy_menu(app, Some(path), x, y)
+        !matches!(
+            self.queue_selection_copy_menu(app, Some(path), x, y),
+            menu::SelectionMenuOutcome::Empty
+        )
     }
 
-    /// Queues the standard selectable-text Copy pop-up menu at view point `(x, y)`.
+    /// Queues the selectable-text Copy pop-up menu (customized by any enclosing
+    /// [`El::selection_menu`]) at view point `(x, y)`.
     pub(in crate::runtime) fn queue_selection_copy_menu(
         &mut self,
         app: &dyn ViewDriver,
         path: Option<&str>,
         x: f32,
         y: f32,
-    ) -> bool {
+    ) -> menu::SelectionMenuOutcome {
         let (text, html) = self.copy_content(app).map_or((None, None), |(t, h)| (Some(t), h));
-        let Some(menu) = link_menu::build_context_menu(link_menu::ContextMenuTarget {
+        let Some(built) = link_menu::build_context_menu(link_menu::ContextMenuTarget {
             has_link: false,
             has_on_link: false,
             image: None,
             selectable: true,
             copy_enabled: text.is_some(),
-        }) else { return false };
+        }) else { return menu::SelectionMenuOutcome::Empty };
         if let Some(path) = path {
             log_event!(self, "selection menu {path}");
         }
-        self.host.popups.push_back(crate::popup_menu::Request {
-            menu,
-            anchor: crate::PopupAnchor::Point(x, y),
-            on_pick: Box::new(move |_, picked, tx| {
-                if picked == Some("copy") && let Some(text) = text {
+        let target_i = path.and_then(|p| self.live(p));
+        let copy_text = text.clone();
+        self.queue_selection_menu(
+            app,
+            target_i,
+            built,
+            (x, y),
+            None,
+            true,
+            copy_text,
+            move |_, picked, tx| {
+                if picked == "copy" && let Some(text) = text {
                     tx.copy_text_or_html(text, html);
                 }
-            }),
-            field: None,
-            text_menu: true,
-        });
-        true
+            },
+        )
     }
 
     /// Transitions a touch long-press selection from `Mode::Menu` into live word-granular drag

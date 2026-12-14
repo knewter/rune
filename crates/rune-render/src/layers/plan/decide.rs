@@ -7,7 +7,9 @@ use super::{
 use crate::Blend;
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::layers::MAX_RETAINED_TARGETS;
-use crate::layers::{MAX_SPARE_TARGETS, spare_bytes_for_bpp};
+#[cfg(test)]
+use crate::layers::spare_bytes_for_bpp;
+use crate::layers::SparePolicy;
 
 /// Whether a target of `size` fits a layer drawing `width`×`height` (bucket `bucket`), used alike
 /// when keeping a slot's target, handing one to a later layer, and claiming a parked spare.
@@ -53,6 +55,7 @@ impl Planner {
             pools,
             budget,
             MAX_RETAINED_TARGETS,
+            SparePolicy::STANDARD,
             isolate,
             max_dim,
             max_target,
@@ -66,11 +69,14 @@ impl Planner {
         pools: &Pools<'_, T>,
         budget: u64,
         max_caches: usize,
+        spare_policy: SparePolicy,
         isolate: bool,
         max_dim: u32,
         max_target: u32,
     ) {
         let bpp = pools.bpp;
+        let spare_cap = spare_policy.max_bytes_for_bpp(bpp);
+        let max_spare_targets = spare_policy.max_targets;
         self.dispositions.clear();
         self.dispositions.resize(plan.len(), Disposition::Skip);
         self.slots.clear();
@@ -118,6 +124,28 @@ impl Planner {
                 from: Kept::Retained(at),
             });
         }
+        // Any layer directly scoping a visible non-normal `BlendMode` child must keep its own
+        // transparent offscreen backing instead of inlining into an opaque parent pass. Allocate
+        // the flag table only when at least one visible layer uses a non-normal blend mode.
+        let mut scopes_blend: Option<Vec<bool>> = None;
+        for layer in plan {
+            if layer.blend_mode.is_normal() || layer.planned == Planned::Hidden {
+                continue;
+            }
+            let r = rect_of(layer.edges);
+            if r[2] == 0.0 || r[3] == 0.0 {
+                continue;
+            }
+            if let Some(p) = layer.parent {
+                let flags = scopes_blend.get_or_insert_with(|| vec![false; plan.len()]);
+                flags[p] = true;
+            }
+        }
+        // Tracks isolation layers that scoped a non-normal `BlendMode` child but still exceeded
+        // `max_target` even after clamping to `vis` and had to fall back to `Disposition::Inline`.
+        // Their direct non-normal blend children are skipped rather than leaking onto the opaque
+        // backdrop. Allocated only on that rare overflow path.
+        let mut overflowed_blend_parent: Option<Vec<bool>> = None;
         // Settle every remaining layer's disposition and retained cache claims before assigning
         // targets, so an outgrown slot knows which later layers render offscreen and can take it.
         for (index, layer) in plan.iter().enumerate() {
@@ -126,11 +154,16 @@ impl Planner {
             }
             let rect = rect_of(layer.edges);
             let parent = layer.parent.map(|p| self.dispositions[p]);
+            let parent_overflowed_blend = !layer.blend_mode.is_normal()
+                && layer
+                    .parent
+                    .is_some_and(|p| overflowed_blend_parent.as_ref().is_some_and(|f| f[p]));
             // A layer inside a cache that composites from its texture, or inside a transparent one,
             // draws nothing: what a cache kept comes from its texture.
             if layer.planned == Planned::Hidden
                 || rect[2] == 0.0
                 || rect[3] == 0.0
+                || parent_overflowed_blend
                 || matches!(
                     parent,
                     Some(
@@ -161,8 +194,19 @@ impl Planner {
                 continue;
             }
             if layer.scroll_fade_blur.is_some() {
-                self.dispositions[index] = Disposition::ScrollFadeBlur { rect };
-                continue;
+                let mut ancestor_sfb = false;
+                let mut p = layer.parent;
+                while let Some(pi) = p {
+                    if matches!(self.dispositions[pi], Disposition::ScrollFadeBlur { .. }) {
+                        ancestor_sfb = true;
+                        break;
+                    }
+                    p = plan[pi].parent;
+                }
+                if !ancestor_sfb {
+                    self.dispositions[index] = Disposition::ScrollFadeBlur { rect };
+                    continue;
+                }
             }
             if layer.blur_atlas {
                 self.dispositions[index] = Disposition::BlurAtlas { rect };
@@ -205,9 +249,9 @@ impl Planner {
                                     || prev_kept_bytes
                                         <= needed.saturating_add(budget.saturating_sub(active)));
                             let slot_empty_or_oversized = self.slots[index]
-                                .is_none_or(|s| pools.held(s).bytes > spare_bytes_for_bpp(bpp));
+                                .is_none_or(|s| pools.held(s).bytes > spare_cap);
                             if prev_fits || slot_empty_or_oversized {
-                                if self.park_slot_untrimmed(index, pools) {
+                                if self.park_slot_untrimmed(index, spare_cap, pools) {
                                     parked_needs_trim = true;
                                 }
                                 self.slots[index] = Some(self.kept.swap_remove(at));
@@ -238,6 +282,7 @@ impl Planner {
             // group draws straight into its parent too (`Renderer::draw_layer_range`). That keeps a
             // clipped pane's video in the window's own pass, where its own layer can show it.
             let scissor_clip = is_scissor_clip(layer.clip, layer.fade);
+            let has_blend_child = scopes_blend.as_ref().is_some_and(|flags| flags[index]);
             if cache.is_none()
                 && layer.shader.is_none()
                 && layer.mask.is_none()
@@ -245,6 +290,8 @@ impl Planner {
                 && layer.opacity == 1.0
                 && layer.blend == Blend::SourceOver
                 && layer.blend_mode.is_normal()
+                && !layer.isolated
+                && !has_blend_child
                 && !additive_parent
                 && layer.blur == 0.0
                 && layer.fade[3] == 0
@@ -255,7 +302,19 @@ impl Planner {
                 self.dispositions[index] = Disposition::Inline;
                 continue;
             }
-            let (_, width, height) = clamped_bucket_of(bounds, max_target);
+            let (_, mut width, mut height) = clamped_bucket_of(bounds, max_target);
+            // If an uncached layer's full bounds exceed `max_target` while its visible/clipped
+            // rect fits, clamp to `vis` so isolation (especially for Porter-Duff children) stays
+            // intact instead of falling back to `Disposition::Inline`.
+            if cache.is_none() && (width > max_target || height > max_target) {
+                let vis_bounds = rect_of(layer.vis);
+                let (_, vw, vh) = clamped_bucket_of(vis_bounds, max_target);
+                if vw > 0 && vh > 0 && vw <= max_target && vh <= max_target {
+                    bounds = vis_bounds;
+                    width = vw;
+                    height = vh;
+                }
+            }
             self.dispositions[index] = if width == 0 || height == 0 {
                 Disposition::Skip
             } else if width > max_target || height > max_target {
@@ -294,6 +353,10 @@ impl Planner {
                         );
                     }
                 }
+                if has_blend_child {
+                    let flags = overflowed_blend_parent.get_or_insert_with(|| vec![false; plan.len()]);
+                    flags[index] = true;
+                }
                 Disposition::Inline
             } else {
                 Disposition::Render {
@@ -311,7 +374,7 @@ impl Planner {
             let (bounds, is_cached) = match self.dispositions[index] {
                 Disposition::Cached { .. } | Disposition::Tiled { .. } => continue,
                 Disposition::Skip | Disposition::Inline | Disposition::InlineCutout(_) | Disposition::ScrollFadeBlur { .. } | Disposition::BlurAtlas { .. } => {
-                    if self.park_slot_untrimmed(index, pools) {
+                    if self.park_slot_untrimmed(index, spare_cap, pools) {
                         parked_needs_trim = true;
                     }
                     continue;
@@ -385,7 +448,6 @@ impl Planner {
                     // oscillating targets whose combined size exceeds `spare_cap`, while each
                     // fits on its own). Defer `trim_parked` until before any `Move::Create` or
                     // end of Pass 3 so later layers can still claim their spares first.
-                    let spare_cap = spare_bytes_for_bpp(bpp);
                     if held.bytes <= spare_cap {
                         let at = self
                             .parked
@@ -420,7 +482,7 @@ impl Planner {
                             }
                             parked_needs_trim = true;
                         } else {
-                            if self.park_slot_untrimmed(index, pools) {
+                            if self.park_slot_untrimmed(index, spare_cap, pools) {
                                 parked_needs_trim = true;
                             }
                             spare_missed = true;
@@ -469,7 +531,7 @@ impl Planner {
                     }
                     None => {
                         if parked_needs_trim {
-                            self.trim_parked(spare_bytes_for_bpp(bpp), pools);
+                            self.trim_parked(spare_cap, max_spare_targets, pools);
                             parked_needs_trim = false;
                         }
                         self.slots[index] = Some(Source::New(bucket));
@@ -489,7 +551,7 @@ impl Planner {
             }
         }
         if parked_needs_trim {
-            self.trim_parked(spare_bytes_for_bpp(bpp), pools);
+            self.trim_parked(spare_cap, max_spare_targets, pools);
         }
     }
 
@@ -526,13 +588,17 @@ impl Planner {
     }
 
     /// Parks slot `index`'s target into `self.parked` without running spare-pool LRU eviction yet
-    /// (dropping it directly if it exceeds `spare_bytes_for_bpp(pools.bpp)`). Returns `true` when
-    /// a target was pushed onto `self.parked` and a subsequent `trim_parked` is required.
-    fn park_slot_untrimmed<T: Describe>(&mut self, index: usize, pools: &Pools<'_, T>) -> bool {
+    /// (dropping it directly if it exceeds `spare_cap`). Returns `true` when a target was pushed
+    /// onto `self.parked` and a subsequent `trim_parked` is required.
+    fn park_slot_untrimmed<T: Describe>(
+        &mut self,
+        index: usize,
+        spare_cap: u64,
+        pools: &Pools<'_, T>,
+    ) -> bool {
         let Some(source) = self.slots[index].take() else {
             return false;
         };
-        let spare_cap = spare_bytes_for_bpp(pools.bpp);
         if pools.held(source).bytes > spare_cap {
             self.moves.push(Move::DropSlot(index));
             return false;
@@ -543,10 +609,15 @@ impl Planner {
     }
 
     /// Evicts least recently used spares until `self.parked` fits within `spare_cap` and
-    /// `MAX_SPARE_TARGETS`.
-    fn trim_parked<T: Describe>(&mut self, spare_cap: u64, pools: &Pools<'_, T>) {
+    /// `max_spare_targets`.
+    fn trim_parked<T: Describe>(
+        &mut self,
+        spare_cap: u64,
+        max_spare_targets: usize,
+        pools: &Pools<'_, T>,
+    ) {
         let mut bytes = self.parked.bytes(pools);
-        while bytes > spare_cap || self.parked.len as usize > MAX_SPARE_TARGETS {
+        while bytes > spare_cap || self.parked.len as usize > max_spare_targets {
             let oldest = self.parked.oldest(pools);
             bytes -= self.parked.held(oldest, pools).bytes;
             self.parked.swap_remove(oldest);
@@ -577,456 +648,5 @@ impl Planner {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::{Arc, Mutex};
-
-    use super::*;
-    use crate::NO_CLIP;
-
-    enum TestTarget {}
-
-    impl Describe for TestTarget {
-        fn held(&self) -> super::super::Held {
-            match *self {}
-        }
-    }
-
-    fn oversized_layer() -> Layer {
-        let rect = [0.0, 0.0, 256.0, 256.0];
-        Layer {
-            begin: 0,
-            end: 2,
-            parent: None,
-            edges: rect,
-            vis: rect,
-            clip: NO_CLIP,
-            limit: NO_CLIP,
-            fade: [0; 4],
-            opacity: 0.5,
-            blend: Blend::SourceOver,
-            blend_mode: rune_core::BlendMode::Normal,
-            blur: 0.0,
-            blur_atlas: false,
-            shader: None,
-            mask: None,
-            motion_blur: None,
-            motion_blur_reach: [0.0; 2], drop_shadow: None, drop_shadow_reach: [0.0; 4],
-            scroll_fade_blur: None, fade_stops: None,
-            support: 0.0,
-            cache: None,
-            cached_hit: false,
-            planned: Planned::Inline,
-            turn: None,
-            free: false,
-            hw_bilinear: false,
-            frame: rect,
-            hole: [0.0; 4],
-            inline_cutout: super::super::cutout::InlineCutout::None,
-        }
-    }
-
-    #[test]
-    fn inline_fallback_diagnostic_reemits_for_newly_installed_tap() {
-        let plan = [oversized_layer()];
-        let pools: Pools<'_, TestTarget> = Pools {
-            slots: &[None],
-            retained: &[],
-            spare: &[],
-            bpp: 4,
-        };
-        let mut planner = Planner::default();
-        let tid = std::thread::current().id();
-
-        let first_seen = Arc::new(Mutex::new(Vec::new()));
-        let first_sink = Arc::clone(&first_seen);
-        let first_guard = rune_core::diagnostic::tap_diagnostics(move |diag| {
-            if std::thread::current().id() == tid
-                && diag.code() == rune_core::diagnostic::DiagnosticCode::ShaderLayerInlineFallback
-            {
-                rune_core::sync::lock_unpoisoned(&first_sink).push(diag.message().to_owned());
-            }
-        });
-        planner.decide(&plan, &pools, 64 * 1024, true, 128, 128);
-        assert_eq!(planner.dispositions[0], Disposition::Inline);
-        planner.decide(&plan, &pools, 64 * 1024, true, 128, 128);
-        drop(first_guard);
-        assert_eq!(
-            rune_core::sync::lock_unpoisoned(&first_seen).len(),
-            1,
-            "first tap must receive ShaderLayerInlineFallback once",
-        );
-
-        let second_seen = Arc::new(Mutex::new(Vec::new()));
-        let second_sink = Arc::clone(&second_seen);
-        let second_guard = rune_core::diagnostic::tap_diagnostics(move |diag| {
-            if std::thread::current().id() == tid
-                && diag.code() == rune_core::diagnostic::DiagnosticCode::ShaderLayerInlineFallback
-            {
-                rune_core::sync::lock_unpoisoned(&second_sink).push(diag.message().to_owned());
-            }
-        });
-        planner.decide(&plan, &pools, 64 * 1024, true, 128, 128);
-        planner.decide(&plan, &pools, 64 * 1024, true, 128, 128);
-        drop(second_guard);
-        assert_eq!(
-            rune_core::sync::lock_unpoisoned(&second_seen).len(),
-            1,
-            "newly installed tap must still receive ShaderLayerInlineFallback once",
-        );
-    }
-
-    #[derive(Clone, Copy)]
-    struct HeldTarget(super::super::Held);
-
-    impl Describe for HeldTarget {
-        fn held(&self) -> super::super::Held {
-            self.0
-        }
-    }
-
-    fn layer_with(w: f32, h: f32, opacity: f32, blur: f32, cache: Option<(u64, u64)>) -> Layer {
-        let rect = [0.0, 0.0, w, h];
-        Layer {
-            edges: rect,
-            vis: rect,
-            frame: rect,
-            opacity,
-            blur,
-            cache,
-            ..oversized_layer()
-        }
-    }
-
-    #[test]
-    fn cached_older_sig_does_not_evict_needed_spare_under_sdr_cap() {
-        let mk = |size: [u32; 2], cache: Option<(u64, u64)>, last_used: u64| {
-            HeldTarget(super::super::Held {
-                size,
-                bytes: u64::from(size[0]) * u64::from(size[1]) * 4,
-                cache,
-                last_used,
-                content: [0.0; 2],
-            })
-        };
-        let mut planner = Planner::default();
-        let budget = crate::layers::default_cache_budget_for_bpp(4);
-
-        // 1. Older-signature retained target (1536x1024, 6 MiB) does NOT fit new 1024x1536 bounds,
-        //    slot 0 holds a 6 MiB target, and spare[0] holds the exact 1024x1536 (6 MiB) target.
-        //    Pass 2 must not park-and-trim slot 0 before Pass 3 claims spare[0] (6+6 > 8 MiB cap).
-        let slots = [Some(mk([1536, 1024], None, 2))];
-        let retained = [mk([1536, 1024], Some((7, 1)), 1)];
-        let spare = [mk([1024, 1536], None, 1)];
-        let pools = Pools {
-            slots: &slots,
-            retained: &retained,
-            spare: &spare,
-            bpp: 4,
-        };
-        let plan = [layer_with(1024.0, 1536.0, 1.0, 0.0, Some((7, 2)))];
-        planner.decide(&plan, &pools, budget, true, 4096, 16384);
-        assert!(
-            planner.moves.contains(&Move::Drop(Kept::Retained(0))),
-            "stale non-fitting retained target drops: {:?}",
-            planner.moves,
-        );
-        assert!(
-            planner.moves.contains(&Move::Park(0))
-                && planner.moves.contains(&Move::Set {
-                    slot: 0,
-                    from: Kept::Spare(0),
-                }),
-            "slot 0 parks and reclaims exact 1024x1536 spare: {:?}",
-            planner.moves,
-        );
-        assert!(
-            !planner
-                .moves
-                .iter()
-                .any(|m| matches!(m, Move::Create { .. } | Move::Drop(Kept::Spare(_)))),
-            "must neither recreate nor evict needed spare: {:?}",
-            planner.moves,
-        );
-
-        // 2. Older-signature retained target (64x64) DOES fit layer 0 while slot 0 holds a 6 MiB
-        //    target and layer 1 needs spare[0] (6 MiB): deferred spare trim keeps spare[0] alive.
-        let slots = [Some(mk([1536, 1024], None, 2)), None];
-        let retained = [mk([64, 64], Some((7, 1)), 1)];
-        let spare = [mk([1024, 1536], None, 1)];
-        let pools = Pools {
-            slots: &slots,
-            retained: &retained,
-            spare: &spare,
-            bpp: 4,
-        };
-        let plan = [
-            layer_with(64.0, 64.0, 1.0, 0.0, Some((7, 2))),
-            layer_with(1024.0, 1536.0, 0.5, 0.0, None),
-        ];
-        planner.decide(&plan, &pools, budget, true, 4096, 16384);
-        assert!(
-            planner.moves.contains(&Move::Set {
-                slot: 0,
-                from: Kept::Retained(0),
-            }) && planner.moves.contains(&Move::Set {
-                slot: 1,
-                from: Kept::Spare(0),
-            }),
-            "layer 0 takes retained and layer 1 reclaims spare[0]: {:?}",
-            planner.moves,
-        );
-        assert!(
-            !planner
-                .moves
-                .iter()
-                .any(|m| matches!(m, Move::Create { .. } | Move::Drop(Kept::Spare(_)))),
-            "deferred spare trim avoids evicting spare[0]: {:?}",
-            planner.moves,
-        );
-    }
-
-    #[test]
-    fn blurred_cached_layer_accounts_retained_blur_scratch_in_cache_budget() {
-        let mut planner = Planner::default();
-        // 128x64 HDR texture (64 KiB) + same-size blur scratch (64 KiB) = 128 KiB total.
-        let blurred_spare = [HeldTarget(super::super::Held {
-            size: [128, 64],
-            bytes: 128 * 1024,
-            cache: None,
-            last_used: 1,
-            content: [0.0; 2],
-        })];
-        let empty_slots = [None];
-
-        // 1. Blurred 64x64 cached layer under 64 KiB budget must skip 128 KiB blurred spare.
-        let pools = Pools {
-            slots: &empty_slots,
-            retained: &[],
-            spare: &blurred_spare,
-            bpp: 8,
-        };
-        let blurred_cache = [layer_with(64.0, 64.0, 1.0, 2.0, Some((9, 1)))];
-        planner.decide(&blurred_cache, &pools, 64 * 1024, true, 4096, 16384);
-        assert!(
-            planner.moves.contains(&Move::Create {
-                slot: 0,
-                size: [64, 64],
-            }) && !planner.moves.iter().any(|m| matches!(
-                m,
-                Move::Set {
-                    from: Kept::Spare(_),
-                    ..
-                }
-            )),
-            "blurred 64x64 cache must not claim 128 KiB blurred spare past 64 KiB budget: {:?}",
-            planner.moves,
-        );
-
-        // 2. Unblurred 64x64 cached layer under 64 KiB budget drops the blur scratch (`Move::Unblur`),
-        //    leaving 64 KiB texture bytes which fits the 64 KiB budget.
-        let unblurred_cache = [layer_with(64.0, 64.0, 1.0, 0.0, Some((9, 1)))];
-        planner.decide(&unblurred_cache, &pools, 64 * 1024, true, 4096, 16384);
-        assert!(
-            planner.moves.contains(&Move::Set {
-                slot: 0,
-                from: Kept::Spare(0),
-            }) && planner.moves.contains(&Move::Unblur(0))
-                && !planner
-                    .moves
-                    .iter()
-                    .any(|m| matches!(m, Move::Create { .. })),
-            "unblurred cache reclaims spare and unblurs to 64 KiB: {:?}",
-            planner.moves,
-        );
-
-        // 3. Blurred 64x64 cached layer under 128 KiB budget claims the 128 KiB blurred spare and
-        //    charges the full 96 KiB extra so an existing 32 KiB retained cache is trimmed.
-        let retained = [HeldTarget(super::super::Held {
-            size: [64, 64],
-            bytes: 32 * 1024,
-            cache: Some((8, 1)),
-            last_used: 1,
-            content: [0.0; 2],
-        })];
-        let pools_roomy = Pools {
-            slots: &empty_slots,
-            retained: &retained,
-            spare: &blurred_spare,
-            bpp: 8,
-        };
-        planner.decide(&blurred_cache, &pools_roomy, 128 * 1024, true, 4096, 16384);
-        assert!(
-            planner.moves.contains(&Move::Set {
-                slot: 0,
-                from: Kept::Spare(0),
-            }) && planner.moves.contains(&Move::Drop(Kept::Retained(0))),
-            "claiming 128 KiB blurred spare under 128 KiB budget must trim retained cache: {:?}",
-            planner.moves,
-        );
-
-        // 4. Exact-bucket 64x64 HDR blurred target (64 KiB = 32 KiB tex + 32 KiB blur scratch)
-        //    under a 64 KiB budget charges its extra 32 KiB scratch and trims another 32 KiB
-        //    retained entry so active + retained stays <= 64 KiB.
-        let exact_blurred_spare = [HeldTarget(super::super::Held {
-            size: [64, 64],
-            bytes: 64 * 1024,
-            cache: None,
-            last_used: 1,
-            content: [0.0; 2],
-        })];
-        let pools_exact = Pools {
-            slots: &empty_slots,
-            retained: &retained,
-            spare: &exact_blurred_spare,
-            bpp: 8,
-        };
-        planner.decide(&blurred_cache, &pools_exact, 64 * 1024, true, 4096, 16384);
-        assert!(
-            planner.moves.contains(&Move::Set {
-                slot: 0,
-                from: Kept::Spare(0),
-            }) && planner.moves.contains(&Move::Drop(Kept::Retained(0))),
-            "exact-bucket 64x64 blurred spare must charge 32 KiB scratch and trim retained: {:?}",
-            planner.moves,
-        );
-
-        // 5. Active 32 KiB cache (layer 0) + exact-bucket 64x64 HDR blurred target (layer 1,
-        //    64 KiB with blur scratch) under a 64 KiB budget: layer 1 reuses the exact-bucket
-        //    spare without recreating, and declines cache retention (`cache: None`) so active
-        //    caches stay at 32 KiB <= 64 KiB instead of committing 96 KiB > 64 KiB.
-        let two_slots = [None, None];
-        let pools_active = Pools {
-            slots: &two_slots,
-            retained: &retained,
-            spare: &exact_blurred_spare,
-            bpp: 8,
-        };
-        let two_cached = [
-            layer_with(64.0, 64.0, 1.0, 0.0, Some((8, 1))),
-            layer_with(64.0, 64.0, 1.0, 2.0, Some((9, 1))),
-        ];
-        planner.decide(&two_cached, &pools_active, 64 * 1024, true, 4096, 16384);
-        assert!(
-            matches!(
-                planner.dispositions[0],
-                Disposition::Cached {
-                    cache: Some((8, 1)),
-                    ..
-                }
-            ),
-            "active layer 0 cache stays retained: {:?}",
-            planner.dispositions,
-        );
-        assert!(
-            matches!(
-                planner.dispositions[1],
-                Disposition::Render { cache: None, .. }
-            ),
-            "layer 1 must decline cache retention rather than exceed 64 KiB active budget: {:?}",
-            planner.dispositions,
-        );
-        assert!(
-            planner.moves.contains(&Move::Set {
-                slot: 1,
-                from: Kept::Spare(0),
-            }) && !planner
-                .moves
-                .iter()
-                .any(|m| matches!(m, Move::Create { .. })),
-            "layer 1 reuses exact-bucket blurred spare without recreating: {:?}",
-            planner.moves,
-        );
-    }
-
-    #[test]
-    fn oversized_slot_drop_preserves_pending_spare_trim_to_sdr_cap() {
-        let mk = |size: [u32; 2], cache: Option<(u64, u64)>, last_used: u64| {
-            HeldTarget(super::super::Held {
-                size,
-                bytes: u64::from(size[0]) * u64::from(size[1]) * 4,
-                cache,
-                last_used,
-                content: [0.0; 2],
-            })
-        };
-        let mut planner = Planner::default();
-        let budget = crate::layers::default_cache_budget_for_bpp(4);
-        let spare_cap = spare_bytes_for_bpp(4);
-
-        // Pass 2 parks slot 0 (1536x1024 = 6 MiB, last_used=2) beside spare[0] (1024x1536 = 6 MiB,
-        // last_used=1) while putting retained[0] (64x64) into slot 0 -> 12 MiB parked (> 8 MiB).
-        // Slot 1 holds an oversized 2048x2048 SDR target (16 MiB > 8 MiB cap) and resizes to 128x64
-        // (claiming small spare[1], so no Move::Create runs). End-of-pass trim MUST still evict
-        // spare[0] so final parked bytes stay <= 8 MiB!
-        let slots = [
-            Some(mk([1536, 1024], None, 2)),
-            Some(mk([2048, 2048], None, 3)),
-        ];
-        let retained = [mk([64, 64], Some((7, 1)), 1)];
-        let spare = [mk([1024, 1536], None, 1), mk([128, 64], None, 2)];
-        let pools = Pools {
-            slots: &slots,
-            retained: &retained,
-            spare: &spare,
-            bpp: 4,
-        };
-        let plan = [
-            layer_with(64.0, 64.0, 1.0, 0.0, Some((7, 2))),
-            layer_with(128.0, 64.0, 0.5, 0.0, None),
-        ];
-        planner.decide(&plan, &pools, budget, true, 4096, 16384);
-        assert!(
-            planner.moves.contains(&Move::DropSlot(1)),
-            "oversized slot 1 drops directly: {:?}",
-            planner.moves,
-        );
-        assert!(
-            planner.moves.contains(&Move::Set {
-                slot: 1,
-                from: Kept::Spare(1),
-            }),
-            "slot 1 claims fitting small spare: {:?}",
-            planner.moves,
-        );
-        assert!(
-            planner.moves.contains(&Move::Drop(Kept::Spare(0))),
-            "end-of-pass trim must still evict oldest 6 MiB spare to stay <= 8 MiB: {:?}",
-            planner.moves,
-        );
-
-        // Replay moves and assert final spare pool stays strictly within `spare_cap`.
-        let mut live_slots = slots.to_vec();
-        let mut live_retained = retained.to_vec();
-        let mut live_spare = spare.to_vec();
-        for &m in &planner.moves {
-            match m {
-                Move::Park(s) => {
-                    if let Some(t) = live_slots[s].take() {
-                        live_spare.push(t);
-                    }
-                }
-                Move::DropSlot(s) => live_slots[s] = None,
-                Move::Set {
-                    slot,
-                    from: Kept::Retained(at),
-                } => live_slots[slot] = Some(live_retained.swap_remove(at)),
-                Move::Set {
-                    slot,
-                    from: Kept::Spare(at),
-                } => live_slots[slot] = Some(live_spare.swap_remove(at)),
-                Move::Drop(Kept::Spare(at)) => {
-                    live_spare.swap_remove(at);
-                }
-                Move::Drop(Kept::Retained(at)) => {
-                    live_retained.swap_remove(at);
-                }
-                _ => {}
-            }
-        }
-        let final_spare_bytes: u64 = live_spare.iter().map(|t| t.0.bytes).sum();
-        assert!(
-            final_spare_bytes <= spare_cap,
-            "final spare bytes {final_spare_bytes} must be <= {spare_cap}",
-        );
-    }
-}
+#[path = "decide_tests.rs"]
+mod tests;

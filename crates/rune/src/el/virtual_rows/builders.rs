@@ -35,6 +35,7 @@ impl El {
     /// ```
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn virtualize(mut self, estimated_row_height: f32) -> Self {
+        crate::runtime::hooks::register_virtual();
         self.cold_mut().virtual_estimate = Some(estimated_row_height.max(1.0));
         self.flags.set(ElFlags::HAS_VIRTUAL, true);
         #[cfg(debug_assertions)]
@@ -224,6 +225,18 @@ impl El {
         self
     }
 
+    /// Explicitly versions the existing prefix `[0..prev_len)` of a
+    /// [`El::virtual_rows_append_only`] list separately from [`El::virtual_rows_version`].
+    ///
+    /// When `count` grows and `virtual_rows_version` bumps on append, layout still fails closed to
+    /// full key reconciliation unless `virtual_rows_prefix_version` is set and unchanged (proving
+    /// `[0..prev_len)` keys remained invariant while only tail rows were appended). Bump this
+    /// version whenever existing prefix keys are filtered, sorted, replaced, or reset.
+    pub fn virtual_rows_prefix_version(mut self, version: impl std::hash::Hash) -> Self {
+        self.cold_mut().virtual_rows_prefix_version = Some(crate::memo::hash_of(&version));
+        self
+    }
+
     /// Promises [`El::virtual_rows`] that when `count` grows (and [`El::virtual_rows_version`],
     /// if set, is unchanged), the existing rows keep their keys in order and the extra rows are
     /// appended at the end. Layout then reads only the new keys and updates row bookkeeping in
@@ -302,6 +315,42 @@ impl El {
     /// unmounted is filled at once either way.
     pub fn virtual_overscan_paced(mut self, paced: bool) -> Self {
         self.cold_mut().virtual_overscan_unpaced = !paced;
+        self
+    }
+
+    /// Sets how an index-built virtual list ([`El::virtual_rows`], [`El::virtual_cols`], or
+    /// [`El::virtual_grid`]) fills its offscreen overscan window after mounting the visible
+    /// viewport.
+    ///
+    /// - [`VirtualFill::Budgeted`](crate::VirtualFill::Budgeted) (default): mounts visible rows
+    ///   plus a small guard on the first frame, then progressively fills offscreen overscan over
+    ///   follow-up frames.
+    /// - [`VirtualFill::Lazy`](crate::VirtualFill::Lazy): mounts visible rows plus a small guard
+    ///   on the first frame and stops — scheduling zero idle fill frames. Offscreen overscan
+    ///   still tops up within budget on subsequent scroll, input, or animation frames and commits
+    ///   whenever scrolling reaches the overscan edge.
+    /// - [`VirtualFill::Eager`](crate::VirtualFill::Eager): mounts the full target window
+    ///   (viewport plus overscan) in one commit with no follow-up fill frames.
+    ///
+    /// ```
+    /// # use rune::{GrowthSpec, ScrollSpec, VirtualFill, col, text};
+    /// # struct App { rows: Vec<String> }
+    /// # let s = App { rows: vec!["row-0".into()] };
+    /// # let _ =
+    /// col().scroll(ScrollSpec { stick_bottom: false }).grow(1.0).child(
+    ///     col().key("rows").growth(GrowthSpec::default())
+    ///         .virtual_rows(
+    ///             s.rows.len(),
+    ///             58.0,
+    ///             |s: &App, i| s.rows[i].as_str().into(),
+    ///             |s: &App, i| text(&s.rows[i]),
+    ///         )
+    ///         .virtual_fill(VirtualFill::Lazy),
+    /// )
+    /// # ;
+    /// ```
+    pub fn virtual_fill(mut self, fill: crate::VirtualFill) -> Self {
+        self.cold_mut().virtual_fill = fill;
         self
     }
 

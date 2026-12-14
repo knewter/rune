@@ -1,11 +1,4 @@
-pub(crate) fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
-    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-    (dx * dx + dy * dy).sqrt()
-}
-
-pub(crate) fn lerp(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
-    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
-}
+pub(crate) use super::model::cut::{dist, lerp};
 
 /// The point at `t` along the cubic from `a` to `b` with controls `c1` and `c2`.
 pub(crate) fn bezier(a: [f32; 2], c1: [f32; 2], c2: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
@@ -33,7 +26,11 @@ pub(crate) fn unit(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
 
 /// A rectangle with corners of radius `r`, as a polygon.
 pub(crate) fn rounded_rect(x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> Vec<[f32; 2]> {
-    let r = r.min((x1 - x0) / 2.0).min((y1 - y0) / 2.0).max(0.0);
+    let r = if r.is_finite() {
+        r.min((x1 - x0) / 2.0).min((y1 - y0) / 2.0).max(0.0)
+    } else {
+        0.0
+    };
     if r < 0.5 {
         return vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
     }

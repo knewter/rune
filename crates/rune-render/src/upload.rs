@@ -8,6 +8,7 @@
 
 use std::sync::atomic::Ordering;
 
+use rune_present::timing::stage::{FrameStage, StageGuard};
 use rune_staging::Staging;
 
 use super::*;
@@ -57,6 +58,117 @@ fn pack((w, h): (u32, u32)) -> u64 {
     u64::from(w) << 32 | u64::from(h)
 }
 
+/// Whether `device_type` is a software GPU adapter (`wgpu::DeviceType::Cpu`, e.g. Windows WARP
+/// or Mesa `llvmpipe`/`lavapipe`) whose Windfoil atlas masks must fill on CPU instead of GPU
+/// `FillPass`.
+#[inline]
+pub(crate) const fn is_software_device_type(device_type: wgpu::DeviceType) -> bool {
+    matches!(device_type, wgpu::DeviceType::Cpu)
+}
+
+/// Flushes queued Windfoil masks that must be rasterized on CPU before `sync_glyph_atlas_pages`:
+/// all pending fills on software adapters (`is_software_adapter == true`), or CPU-only BGR fills
+/// on hardware GPUs.
+#[inline]
+pub(crate) fn flush_pre_upload_fills(atlas: &mut Atlas, is_software_adapter: bool) -> bool {
+    if is_software_adapter {
+        let flushed = atlas.flush_all_fills_on_cpu();
+        atlas.ensure_cpu_outlines();
+        flushed
+    } else {
+        atlas.flush_cpu_only_fills()
+    }
+}
+
+/// How dirty `Globals` fields are uploaded to the GPU uniform buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GlobalsWritePlan {
+    None,
+    ViewportOnly,
+    ModeOnly,
+    /// Single 32-byte write (`viewport` + `pad` + `flags`) cutting one JS/WebIDL
+    /// `GPUQueue.writeBuffer` crossing on `wasm32` when both halves change together.
+    Combined,
+    /// Separate `viewport` (`8 B`) and `pad`/`flags` (`24 B`) writes into a mapped native chunk.
+    Separate,
+}
+
+#[inline]
+pub(crate) const fn plan_globals_write(
+    viewport_changed: bool,
+    mode_changed: bool,
+    coalesce_combined: bool,
+) -> GlobalsWritePlan {
+    match (viewport_changed, mode_changed) {
+        (false, false) => GlobalsWritePlan::None,
+        (true, false) => GlobalsWritePlan::ViewportOnly,
+        (false, true) => GlobalsWritePlan::ModeOnly,
+        (true, true) if coalesce_combined => GlobalsWritePlan::Combined,
+        (true, true) => GlobalsWritePlan::Separate,
+    }
+}
+
+/// Maximum single skipped compact-glyph hole (in instances) bridged between adjacent dirty wide
+/// sub-spans on `wasm32` (`64 * 128 B = 8 KiB`) to cut `GPUQueue.writeBuffer` WebIDL crossings.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) const WASM_WIDE_HOLE_COALESCE_MAX: usize = 64;
+
+/// Maximum single skipped compact-glyph hole (in instances) bridged between adjacent dirty wide
+/// sub-spans on native backends (`32 * 128 B = 4 KiB`) to cut fragmented staging copies.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(crate) const NATIVE_WIDE_HOLE_COALESCE_MAX: usize = 32;
+
+/// Active per-target maximum compact-glyph hole bridged between adjacent dirty wide sub-spans.
+#[cfg(target_arch = "wasm32")]
+pub(crate) const WIDE_HOLE_COALESCE_MAX: usize = WASM_WIDE_HOLE_COALESCE_MAX;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+pub(crate) const WIDE_HOLE_COALESCE_MAX: usize = NATIVE_WIDE_HOLE_COALESCE_MAX;
+/// Unified-memory mobile GPUs bridge holes of up to
+/// [`WIDE_MERGE_MAX_HOLE`](draw::compact_glyph::WIDE_MERGE_MAX_HOLE) slots (64 KiB) with no
+/// cumulative cap: each staged copy there is its own transfer job, and a scrolling transcript
+/// fragments its wide span at every message's text run (Pixel 10: 3 copies a frame, was 12-14).
+#[cfg(all(not(target_arch = "wasm32"), any(target_os = "android", target_os = "ios")))]
+pub(crate) const WIDE_HOLE_COALESCE_MAX: usize = draw::compact_glyph::WIDE_MERGE_MAX_HOLE;
+
+/// Maximum cumulative skipped compact-glyph slots bridged across one dirty wide span
+/// (`256 * 128 B = 32 KiB`), further capped to 25% of `span.len()`. Unbounded on Android and
+/// iOS (see [`WIDE_HOLE_COALESCE_MAX`]).
+pub(crate) const WIDE_COALESCE_MAX_SKIPPED: usize = 256;
+
+/// Whether the cumulative cap ([`WIDE_COALESCE_MAX_SKIPPED`]) applies on this target.
+const WIDE_COALESCE_CAPPED: bool = !cfg!(any(target_os = "android", target_os = "ios"));
+
+#[cfg(test)]
+pub(crate) const WASM_WIDE_COALESCE_MAX_SKIPPED: usize = WIDE_COALESCE_MAX_SKIPPED;
+
+pub(crate) fn for_each_excluding_coalesced(
+    span: std::ops::Range<usize>,
+    excluded: &[std::ops::Range<u32>],
+    max_hole: usize,
+    mut emit: impl FnMut(std::ops::Range<usize>),
+) {
+    let max_total_skipped =
+        if WIDE_COALESCE_CAPPED { WIDE_COALESCE_MAX_SKIPPED.min(span.len() / 4) } else { usize::MAX };
+    let mut total_skipped = 0usize;
+    let mut open: Option<std::ops::Range<usize>> = None;
+    draw::compact_glyph::for_each_excluding(span, excluded, |sub| match &mut open {
+        Some(prev) => {
+            let hole = sub.start.saturating_sub(prev.end);
+            if hole <= max_hole && total_skipped.saturating_add(hole) <= max_total_skipped {
+                total_skipped += hole;
+                prev.end = sub.end;
+            } else {
+                let finished = std::mem::replace(prev, sub);
+                emit(finished);
+            }
+        }
+        None => open = Some(sub),
+    });
+    if let Some(prev) = open {
+        emit(prev);
+    }
+}
+
 impl Renderer {
     /// Test-only: forces `Globals.pad.x = 0.0` so shaders stay on the non-plain-view fallback path
     /// (matching `wgpu::Backend::Gl` / WebGL2 where `DownlevelFlags::VIEW_FORMATS` is absent).
@@ -78,6 +190,7 @@ impl Renderer {
         if let Some(s) = &self.uploads.staging {
             s.flush(encoder);
         }
+        self.layers.descriptor_commit.track_outstanding_encoder(encoder, &self.uploads.outstanding_encoders);
         self.layers.descriptor_commit.attach_to_encoder(encoder);
         self.encode_fills(encoder);
         #[cfg(feature = "media")]
@@ -145,7 +258,10 @@ impl Renderer {
             .frame_writes
             .get_or_insert_with(|| Staging::new(device, queue));
         staging.write_buffer(buffer, offset, data);
+        #[cfg(not(target_arch = "wasm32"))]
         staging.record(encoder);
+        #[cfg(target_arch = "wasm32")]
+        let _ = encoder;
     }
 
     /// Uploads several instance lists back to back (one buffer, one glyph upload) and returns
@@ -352,7 +468,8 @@ impl Renderer {
         self.maybe_drop_startup_shader_modules(device);
         #[cfg(feature = "frame-profile")]
         super::report_pinned();
-        let unsubmitted_flush = self.uploads.unsubmitted_flush.swap(false, Ordering::AcqRel);
+        let unsubmitted_flush = self.uploads.unsubmitted_flush.swap(false, Ordering::AcqRel)
+            || self.uploads.outstanding_encoders.load(Ordering::Acquire) > 0;
         #[cfg(not(target_arch = "wasm32"))]
         let host_lost = self.is_host_lost_or_terminal_failed();
         #[cfg(target_arch = "wasm32")]
@@ -378,11 +495,9 @@ impl Renderer {
                     .any(|(i, (t, _))| atlas.page_rows(i + 1) > t.height())
                 || self.outlines_need_upload(&atlas.outlines, staging_lost));
         let mut glyph_atlas_stage = if atlas_work {
-            rune_present::timing::stage::StageGuard::enter(
-                rune_present::timing::stage::FrameStage::GlyphAtlas,
-            )
+            StageGuard::enter(FrameStage::GlyphAtlas)
         } else {
-            rune_present::timing::stage::StageGuard::default()
+            StageGuard::default()
         };
         let atlas_structural_gen_before = self.layers.atlas_structural_gen;
         let bindings_before = self.layers.binding_generation();
@@ -392,9 +507,11 @@ impl Renderer {
             self.uploads.atlas_resets = atlas.resets();
             self.uploads.atlas_external_rows.clear();
         }
-        // Flush pending CPU-only masks (`COVERAGE_LCD_BGR`) into their atlas pages strictly before
-        // glyph atlas page uploads so touched pages are dirty and reach the GPU on this frame.
-        atlas.flush_cpu_only_fills();
+        // Flush pending CPU-only masks (`COVERAGE_LCD_BGR`), or all queued Windfoil masks when
+        // running on a software GPU adapter (`wgpu::DeviceType::Cpu`, e.g. WARP), into their atlas
+        // pages strictly before glyph atlas page uploads so touched pages reach the GPU without
+        // invoking GPU `FillPass`.
+        flush_pre_upload_fills(atlas, self.is_software_adapter);
         let (atlas_mutated, glyph_dropped_or_replaced, atlas_changed) =
             self.adopt_windfoil_for_atlas(device, atlas);
         let pages::GlyphPageSync {
@@ -402,6 +519,7 @@ impl Renderer {
             atlas_overwrote,
             glyph_dropped_or_replaced,
             atlas_changed,
+            existing_atlas_changed,
             pre_pages,
         } = self.sync_glyph_atlas_pages(
             device,
@@ -422,31 +540,33 @@ impl Renderer {
             self.layers.prune_stale_glyph_bindings();
         }
         let outlines_mutated = self.upload_outlines(device, &staging, atlas);
-        let fills_mutated =
-            atlas.has_pending_fills() && self.fill_atlas(device, queue, &staging, atlas);
+        let fills_mutated = !self.is_software_adapter
+            && atlas.has_pending_fills()
+            && self.fill_atlas(device, queue, &staging, atlas);
         self.sync_atlas_page_epochs(atlas, &pre_pages);
-        // Sample and persist `atlas.clock()` strictly AFTER uploads and fills complete because
-        // `rows_uploaded()` can evict overlapping `GpuMask` entries mid-frame.
-        let atlas_clock_after = atlas.clock();
+        // Sample `atlas.global_clock()` strictly AFTER uploads/fills complete so real evictions
+        // trip `atlas_evicted` while pure overflow-page appends keep existing glyph pages intact.
+        let atlas_clock_after = atlas.global_clock();
         let atlas_evicted = atlas_clock_after != prev_atlas_clock;
         if atlas_evicted {
             self.uploads.atlas_clock = atlas_clock_after;
         }
         let atlas_rebound = atlas_reset
             || atlas_evicted
-            || atlas_changed
+            || existing_atlas_changed
             || glyph_dropped_or_replaced
             || atlas_overwrote
             || self.layers.binding_generation() != bindings_before;
         if atlas_rebound {
             self.layers.bump_atlas_structural_gen();
-        } else if atlas_mutated || outlines_mutated || fills_mutated {
+        } else if atlas_mutated || atlas_changed || outlines_mutated || fills_mutated {
             self.layers.bump_atlas_content_gen();
         }
-        Self::release_cpu_outlines(atlas, retain_cpu);
+        Self::release_cpu_outlines(atlas, retain_cpu || self.is_software_adapter);
         glyph_atlas_stage.end();
-        let buffer_reallocated = self.instances.ensure(device, instances.len());
+        let buffer_reallocated = self.instances.ensure_or_recreate(device, instances.len(), unsubmitted_flush);
         if buffer_reallocated {
+            if unsubmitted_flush { self.rotate_compact_glyphs(); }
             self.forget_instances();
             crate::damaged::lock(&self.damage)
                 .scratch
@@ -491,108 +611,187 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         self.sync_damage_loop_units_after_prepare(self.uploads.patched);
         // Geometry uploads must preserve a presentation timestamp already latched this frame.
-        if self
+        let viewport_changed = self
             .uploads
             .viewport
             .swap(pack(viewport), Ordering::Relaxed)
-            != pack(viewport)
-        {
-            staging.write_buffer(
-                &self.globals,
-                std::mem::offset_of!(Globals, viewport) as u64,
-                bytemuck::cast_slice(&[viewport.0 as f32, viewport.1 as f32]),
-            );
-            #[cfg(any(test, feature = "test-hooks"))]
-            {
-                self.uploads.globals_writes += 1;
-            }
-        }
-        if self.uploads.srgb.replace(mode) != Some(mode) {
-            #[cfg(any(test, feature = "test-hooks"))]
-            let plain_enabled = !self.uploads.disable_plain_image_view
-                && crate::pipelines::descriptors::supports_plain_image_view(device);
-            #[cfg(not(any(test, feature = "test-hooks")))]
-            let plain_enabled = crate::pipelines::descriptors::supports_plain_image_view(device);
+            != pack(viewport);
+        let mode_changed = self.uploads.srgb.replace(mode) != Some(mode);
+        let globals_plan =
+            plan_globals_write(viewport_changed, mode_changed, cfg!(target_arch = "wasm32"));
+        if globals_plan != GlobalsWritePlan::None {
             const _: () = {
-                assert!(
-                    std::mem::offset_of!(Globals, pad) + 8
-                        == std::mem::offset_of!(Globals, flags)
-                );
+                assert!(std::mem::size_of::<Globals>() == 32);
+                assert!(std::mem::offset_of!(Globals, viewport) == 0);
+                assert!(std::mem::offset_of!(Globals, pad) == 8);
+                assert!(std::mem::offset_of!(Globals, flags) == 16);
             };
-            let tail: [f32; 6] = [
-                plain_enabled as u8 as f32,
-                0.0,
-                self.srgb_blend as u8 as f32,
-                byte_source as u8 as f32,
-                self.fade_stops[0],
-                self.fade_stops[1],
-            ];
-            staging.write_buffer(
-                &self.globals,
-                std::mem::offset_of!(Globals, pad) as u64,
-                bytemuck::cast_slice(&tail),
-            );
-            #[cfg(any(test, feature = "test-hooks"))]
-            {
-                self.uploads.globals_writes += 1;
+            let vp = [viewport.0 as f32, viewport.1 as f32];
+            let build_tail = || -> [f32; 6] {
+                #[cfg(any(test, feature = "test-hooks"))]
+                let plain_enabled = !self.uploads.disable_plain_image_view
+                    && crate::pipelines::descriptors::supports_plain_image_view(device);
+                #[cfg(not(any(test, feature = "test-hooks")))]
+                let plain_enabled =
+                    crate::pipelines::descriptors::supports_plain_image_view(device);
+                [
+                    plain_enabled as u8 as f32,
+                    0.0,
+                    self.srgb_blend as u8 as f32,
+                    byte_source as u8 as f32,
+                    self.fade_stops[0],
+                    self.fade_stops[1],
+                ]
+            };
+            match globals_plan {
+                GlobalsWritePlan::None => {}
+                GlobalsWritePlan::ViewportOnly => {
+                    staging.write_buffer(
+                        &self.globals,
+                        std::mem::offset_of!(Globals, viewport) as u64,
+                        bytemuck::cast_slice(&vp),
+                    );
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    {
+                        self.uploads.globals_writes += 1;
+                    }
+                }
+                GlobalsWritePlan::ModeOnly => {
+                    let tail = build_tail();
+                    staging.write_buffer(
+                        &self.globals,
+                        std::mem::offset_of!(Globals, pad) as u64,
+                        bytemuck::cast_slice(&tail),
+                    );
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    {
+                        self.uploads.globals_writes += 1;
+                    }
+                }
+                GlobalsWritePlan::Combined => {
+                    let tail = build_tail();
+                    let all: [f32; 8] =
+                        [vp[0], vp[1], tail[0], tail[1], tail[2], tail[3], tail[4], tail[5]];
+                    staging.write_buffer(&self.globals, 0, bytemuck::cast_slice(&all));
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    {
+                        self.uploads.globals_writes += 1;
+                    }
+                }
+                GlobalsWritePlan::Separate => {
+                    let tail = build_tail();
+                    staging.write_buffer(
+                        &self.globals,
+                        std::mem::offset_of!(Globals, viewport) as u64,
+                        bytemuck::cast_slice(&vp),
+                    );
+                    staging.write_buffer(
+                        &self.globals,
+                        std::mem::offset_of!(Globals, pad) as u64,
+                        bytemuck::cast_slice(&tail),
+                    );
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    {
+                        self.uploads.globals_writes += 2;
+                    }
+                }
             }
         }
         self.count = instances.len() as u32;
         self.ground = draw::ground::ground_of(instances.first(), viewport, self.srgb_blend);
-        if !self.uploads.batched {
-            if let Some((fc, prev_len)) = write_out.batch_resume {
-                self.batch_from(fc, prev_len, instances);
+        {
+            let _occlude = StageGuard::enter(FrameStage::Occlude);
+            let was_batched = self.uploads.batched;
+            if !was_batched {
+                if let Some((fc, prev_len)) = write_out.batch_resume {
+                    self.batch_from(fc, prev_len, instances);
+                } else {
+                    self.batch(instances);
+                }
             } else {
-                self.batch(instances);
+                // Same batches: only the effects' copies of their instances can be out of date.
+                for (at, effect) in &mut self.effects {
+                    *effect = instances[*at as usize];
+                }
             }
-        } else {
-            // Same batches: only the effects' copies of their instances can be out of date.
-            for (at, effect) in &mut self.effects {
-                *effect = instances[*at as usize];
+            if self.uploads.shadow_instances().is_some() {
+                if self.uploads.run_bounds_valid || !self.uploads.run_bounds.is_empty() {
+                    self.uploads.invalidate_run_bounds();
+                }
+            } else if !was_batched
+                || write_out.uploaded_any
+                || !self.uploads.run_bounds_valid_for(instances.len())
+            {
+                draw::runs::build_run_bounds(&self.kinds, instances, &mut self.uploads.run_bounds);
+                self.uploads.run_bounds_len = instances.len();
+                self.uploads.run_bounds_valid = true;
             }
-        }
-        let occ_before = self.uploads.occlusion.heap_bytes();
-        #[cfg(feature = "media")]
-        self.uploads
-            .occlusion
-            .ensure(instances, self.surfaces.as_ref());
-        #[cfg(not(feature = "media"))]
-        self.uploads.occlusion.ensure(instances);
-        if self.uploads.occlusion.heap_bytes() != occ_before {
-            self.uploads.sync_gauge();
-        }
-        let has_layers = self.uploads.has_layers;
-        // A loop-only frame that draws no layer, or a same-length diff that leaves every layer
-        // scope untouched under matching renderer state, keeps the last frame's layer plan.
-        let layers_kept = (self.uploads.patched && self.cycle_leaves_layers())
-            || (has_layers
-                && !write_out.layers_touched
-                && self.can_keep_unchanged_layers(instances.len(), viewport, &staging));
-        if !layers_kept {
-            let scoped = has_layers && write_out.same_layer_structure;
-            self.prepare_layers_inner(
-                device,
-                queue,
-                if has_layers { instances } else { &[] },
-                viewport,
-                scoped,
-            );
-        } else {
-            self.tick_retained_age_and_expire_spares(device);
-            if atlas_changed || self.layers.binding_generation() != bindings_before {
-                self.refresh_layer_bindings(device);
-            }
+            let occ_before = self.uploads.occlusion.heap_bytes();
             #[cfg(feature = "media")]
-            if self.surfaces.is_some() {
-                self.position_layer_surfaces(queue);
+            self.uploads
+                .occlusion
+                .ensure(instances, self.surfaces.as_ref());
+            #[cfg(not(feature = "media"))]
+            self.uploads.occlusion.ensure(instances);
+            if self.uploads.occlusion.heap_bytes() != occ_before {
+                self.uploads.sync_gauge();
             }
-            self.sync_kept_layer_reuse(&staging);
         }
-        self.sync_resident_caches(&mut atlas.resident_caches);
-        self.sync_resident_cache_tiles(&mut atlas.resident_cache_tiles);
-        self.prepare_backdrops(device, viewport);
-        // Requires `prepare_surfaces` to have run before `prepare` so native-surface draw boundaries are current.
-        self.prepare_backdrop_blur(device, queue, instances, viewport);
+        {
+            let _layers = StageGuard::enter(FrameStage::Layers);
+            let has_layers = self.uploads.has_layers;
+            // A loop-only frame that draws no layer, or a same-length diff that leaves every layer
+            // scope untouched under matching renderer state, keeps the last frame's layer plan.
+            let layers_kept = (self.uploads.patched && self.cycle_leaves_layers())
+                || (has_layers
+                    && if !write_out.layers_touched {
+                        self.can_keep_unchanged_layers(instances.len(), viewport, &staging)
+                    } else {
+                        write_out.same_layer_structure
+                            && self.try_keep_inline_only_layers(
+                                instances,
+                                viewport,
+                                &staging,
+                                write_out.first_changed.unwrap_or(0),
+                            )
+                    });
+            if !layers_kept {
+                let scoped = has_layers && write_out.same_layer_structure;
+                self.prepare_layers_inner(
+                    device,
+                    queue,
+                    if has_layers { instances } else { &[] },
+                    viewport,
+                    scoped,
+                );
+            } else {
+                self.tick_retained_age_and_expire_spares(device);
+                if atlas_changed || self.layers.binding_generation() != bindings_before {
+                    self.refresh_layer_bindings(device);
+                }
+                #[cfg(feature = "media")]
+                if self.surfaces.is_some() {
+                    self.position_layer_surfaces(queue);
+                }
+                self.sync_kept_layer_reuse(&staging);
+            }
+            self.sync_resident_caches(&mut atlas.resident_caches);
+            self.sync_resident_cache_tiles(&mut atlas.resident_cache_tiles);
+            let cull_root_blurs = is_ui && !self.layer_has_shader(None) && self.layer_blend(None) != Blend::PlusLighter;
+            // Harvest any in-flight `BACKDROP_BLUR` worker (including its `BackdropBlit` publish)
+            // before `prepare_backdrops` constructs `BackdropBlit` synchronously.
+            if self.backdrop_blur.is_none() && self.has_active_backdrop_blur(viewport, cull_root_blurs) {
+                let layer_fmt = self.layer_format();
+                if let Some(warmed) = self.harvest_warmed_backdrop_blur()
+                    && warmed.format == layer_fmt
+                {
+                    self.backdrop_blur = Some(backdrop_blur::BackdropBlur::from_warmed(device, warmed));
+                }
+            }
+            self.prepare_backdrops(device, viewport, cull_root_blurs);
+            // Requires `prepare_surfaces` to have run before `prepare` so native-surface draw boundaries are current.
+            self.prepare_backdrop_blur(device, queue, instances, viewport, byte_source, unsubmitted_flush, cull_root_blurs);
+        }
         self.finalize_shadow_prefix_stamp(write_out.installed_proof, viewport, mode);
         if self.first_frame_submitted.load(Ordering::Acquire) {
             self.warm_effects(device);

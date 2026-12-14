@@ -12,6 +12,35 @@ use crate::platform::web_math;
 
 impl Running {
     pub(in crate::platform::web) fn window_input(&mut self, event: &WindowEvent, window: &Arc<Window>) -> bool {
+        // Safari/WebKit trackpad GestureEvent forwarding wakes `window_input` via a zero-delta
+        // synthetic `wheel` event without polluting `wheelMetaQueue`.
+        if matches!(
+            event,
+            WindowEvent::MouseWheel { delta: MouseScrollDelta::PixelDelta(pos), .. }
+                if pos.x == 0.0 && pos.y == 0.0
+        ) && let Some(first) = pointer_telemetry::take_web_gesture(&self.input.handle)
+        {
+            let mut redraw = false;
+            let mut next = Some(first);
+            while let Some(mut ev) = next {
+                ev.point = ev.point.and_then(|(x, y)| self.app.map_window_point(x, y));
+                if crate::input::host_events::web_gesture(self.app.rt_mut(), ev) {
+                    redraw = true;
+                }
+                next = pointer_telemetry::take_web_gesture(&self.input.handle);
+            }
+            return self.frame_touch.mark_full_if(redraw);
+        }
+        // Prevent double-zooming on Safari/WebKit when a trackpad pinch also emits `Ctrl+wheel`.
+        if matches!(event, WindowEvent::MouseWheel { .. })
+            && crate::input::host_events::web_wheel_suppressed_by_gesture(
+                crate::window::map_mods(self.input.mods),
+                pointer_telemetry::is_web_gesture_active(&self.input.handle),
+            )
+        {
+            sync_wheel(&self.input.handle, true);
+            return false;
+        }
         let wheel_meta = match event {
             WindowEvent::MouseWheel { delta: MouseScrollDelta::PixelDelta(pos), .. } => {
                 let scale = window.scale_factor();
@@ -31,7 +60,12 @@ impl Running {
                 return self.frame_touch.mark_full_if(self.app.sync_modifiers(&mut self.input.mods, mods.state()));
             }
             WindowEvent::CursorMoved { position, .. } if !self.app.rt().touching() => {
-                let changed = pointer_telemetry::observe_cursor(&mut *self.app, &self.input.handle, position.x, position.y);
+                let (x, y) = web_math::viewport_keyboard::scale_winit_physical_point(
+                    (position.x, position.y),
+                    window.scale_factor(),
+                    self.app.rt().window_scale(),
+                );
+                let changed = pointer_telemetry::observe_cursor(&mut *self.app, &self.input.handle, x, y);
                 if !self.app.rt().pointer_locked() {
                     let on = self.app.rt().pointer().is_some() && !self.app.rt().pointer_left();
                     self.cursor.apply(window, if on { self.app.rt().cursor() } else { crate::el::Cursor::Default }, on);
@@ -156,7 +190,7 @@ impl Running {
             WindowEvent::Touch(touch) => {
                 let was_touch_pan = matches!(touch.phase, TouchPhase::Moved)
                     && self.app.rt().touch_pan_active_for(touch.id);
-                let (ts_ms, telemetry) = pointer_telemetry::take_touch(&self.input.handle, touch.id as f64, self.app.rt().zoom());
+                let (ts_ms, telemetry) = pointer_telemetry::take_touch(&self.input.handle, touch.id as f64, touch.phase, self.app.rt().zoom());
                 let is_finger = telemetry.as_ref().is_none_or(|t| t.kind == crate::PointerKind::Touch);
                 let (rt_now, perf_now_ms) = match crate::input::time::current()
                     .and_then(|at| crate::time::instant_page_ms(at).map(|ms| (self.app.rt().input_clock(), ms)))
@@ -175,7 +209,16 @@ impl Running {
                     touch_end_range_before = Some((had_range, before.map(|s| s.revision), was_select_drag));
                 }
                 let suppress_activate = matches!(touch.phase, TouchPhase::Ended) && self.app.rt().touch_suppresses_activation();
-                self.app.touch_at_with(touch, event_time, telemetry);
+                let (tx, ty) = web_math::viewport_keyboard::scale_winit_physical_point(
+                    (touch.location.x, touch.location.y),
+                    window.scale_factor(),
+                    self.app.rt().window_scale(),
+                );
+                let scaled_touch = winit::event::Touch {
+                    location: winit::dpi::PhysicalPosition::new(tx, ty),
+                    ..*touch
+                };
+                self.app.touch_at_with(&scaled_touch, event_time, telemetry);
                 self.sync_touch_hold();
                 let now_select_drag = self.app.rt().touch_in_select_drag();
                 if !was_select_drag && now_select_drag {

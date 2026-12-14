@@ -123,6 +123,9 @@ fn overlay_rest_deadline_fires_once_and_idle_overlay_has_zero_wakes_and_frames()
 #[test]
 fn visible_overlay_gives_back_spare_layer_targets_at_rest_and_reuses_them_across_swaps() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    // Detach from process-global off-thread image upload broadcast so parallel ImageCache tests
+    // cannot inject standalone textures onto this test's device while checking HAL counters.
+    rune_image::unregister_gpu_uploader(gpu.device_key().as_u64());
     let gpu = Arc::new(gpu);
     let app = AppSpec::new("overlay-swap-rest", (440.0, 208.0), || SwapState { flips: 0 }, swap_view);
     let (mut overlay, _) = Overlay::new(
@@ -133,7 +136,9 @@ fn visible_overlay_gives_back_spare_layer_targets_at_rest_and_reuses_them_across
     overlay.rt.set_system_reduced_motion(false);
     overlay.presence = Presence::Shown { occluded: false };
     overlay.core.gpu = Some(gpu.clone());
-    overlay.core.renderer = Some(Renderer::new(&gpu.device, OFFSCREEN_FORMAT));
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.layers.spare_policy = rune_render::layers::SparePolicy::STANDARD;
+    overlay.core.renderer = Some(renderer);
     let target = Offscreen::new(&gpu.device, 440, 208);
 
     let render_once = |overlay: &mut Overlay<SwapState>| {
@@ -167,6 +172,7 @@ fn visible_overlay_gives_back_spare_layer_targets_at_rest_and_reuses_them_across
         }
         #[cfg(feature = "test-gpu-counters")]
         if flip == 10 {
+            gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("settle baseline HAL counters");
             let c = gpu.device.get_internal_counters().hal;
             base_hal = Some((
                 c.textures.read(),
@@ -185,6 +191,7 @@ fn visible_overlay_gives_back_spare_layer_targets_at_rest_and_reuses_them_across
 
     #[cfg(feature = "test-gpu-counters")]
     {
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("settle post-swap HAL counters");
         let c = gpu.device.get_internal_counters().hal;
         let now_hal = (
             c.textures.read(),

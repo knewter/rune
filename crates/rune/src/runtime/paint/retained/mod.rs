@@ -15,6 +15,8 @@ use crate::present::{
 use crate::runtime::RuntimeCore;
 use crate::runtime::rect::intersect;
 
+#[cfg(test)]
+mod auto_pose_tests;
 mod chrome;
 #[cfg(test)]
 mod chrome_tests;
@@ -26,9 +28,14 @@ mod fallback;
 pub(in crate::runtime::paint) mod keep;
 #[cfg(test)]
 mod keep_tests;
+mod passthrough;
 mod pose;
 #[cfg(test)]
 mod pose_focus_hold_tests;
+#[cfg(test)]
+mod side_table_tests;
+#[cfg(test)]
+mod sticky_pose_tests;
 #[cfg(test)]
 mod timeline_pose_tests;
 mod touch_pose;
@@ -213,17 +220,10 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime::paint) fn begin_retained_paint(&mut self) {
         self.paint.keep.retained.clear_drawn_rects();
-        let mut swapped_base = false;
+        self.record_retained_upload_prefix_baseline();
+        self.sync_auto_pose_scrollport_for_paint();
         if let Some(bridge) = self.paint.present.as_deref_mut() {
-            swapped_base = bridge.has_base_stream();
-            bridge.begin_paint(
-                &mut self.instances,
-                &mut self.marks,
-                &mut self.hit.overlay_hits,
-            );
-        }
-        if swapped_base {
-            self.paint.fast.invalidate_upload_prefix();
+            bridge.begin_paint(&mut self.instances, &mut self.marks, &mut self.hit.overlay_hits);
         }
     }
 
@@ -260,14 +260,7 @@ impl RuntimeCore {
             return;
         }
         let i = args.node_index;
-        let Some(spec) = self.tree.nodes[i]
-            .cold
-            .get()
-            .and_then(|c| c.retained_layer.as_deref())
-            .cloned()
-        else {
-            return;
-        };
+        let Some(spec) = self.retained_layer_spec_for_node(i) else { return };
         if self.subtree_exiting(i) {
             return;
         }
@@ -320,8 +313,16 @@ impl RuntimeCore {
         let scroll_axes = self.tree.nodes[i]
             .scroll
             .map(|_| self.tree.nodes[i].scroll_axes);
+        let virtual_window_y = self.virtual_capture_window_y(i);
         let (proven_interval, cull_rect_px, scroll_axes_mask) =
-            Self::compute_bounded_capture_window(&spec, base_bounds, baked_offset, scroll_axes, s);
+            Self::compute_bounded_capture_window(
+                &spec,
+                base_bounds,
+                baked_offset,
+                scroll_axes,
+                virtual_window_y,
+                s,
+            );
 
         let identity_box_pose = spec.translation == rune_motion::Vec2::ZERO
             && spec.translation_spring.is_none()
@@ -372,6 +373,12 @@ impl RuntimeCore {
         let early_fallback = detected
             .first_unsupported()
             .or_else(|| baked.and_then(|b| b.reason_override));
+        if self.try_passthrough_ineligible_scrollport_open(
+            i, &spec, baked_offset, stationary_scrollport, has_pose_blocking_descendants,
+            args.layer_depth, duplicate_id, detected, early_fallback, baked.is_some(),
+        ) {
+            return;
+        }
         // Keep a stationary scroll viewport's own background, border, shadows, and root wheel/hit
         // targets in the fixed non-posed prefix so scrolling content never slides the viewport box.
         let fixed_viewport_box = early_fallback.is_none() && stationary_scrollport;
@@ -403,6 +410,9 @@ impl RuntimeCore {
                     *visible = true;
                     self.paint.seen.set(i, true);
                 }
+            }
+            if early_fallback.is_none() {
+                self.paint.keep.retained.begin_open_capture();
             }
             self.paint.keep.cycles.begin_retained_capture();
         }
@@ -527,18 +537,14 @@ impl RuntimeCore {
     /// Finalizes the open retained capture right after its own inner `Kind::Layer` scopes closed
     /// and right before any enclosing ancestor `Kind::Layer` closes.
     pub(in crate::runtime::paint) fn close_open_retained_capture(&mut self) {
-        let Some(cap) = self
-            .paint
-            .present
-            .as_deref_mut()
-            .and_then(|p| p.open_capture.take())
-        else {
+        let Some(cap) = self.paint.present.as_deref_mut().and_then(|p| p.open_capture.take()) else {
             return;
         };
+        self.close_retained_capture_slide(&cap);
         let mut traits = cap.early_traits;
         if let Some(reason) = cap.early_fallback {
             if cap.cycles_active {
-                self.paint.keep.cycles.end_retained_capture();
+                self.paint.keep.cycles.end_retained_capture(false);
             }
             self.invalidate_retained_keep_capture(&cap);
             self.apply_retained_fallback(cap, traits, reason);
@@ -558,11 +564,9 @@ impl RuntimeCore {
         }
         if self.paint.element_shaders.len() > cap.shader_start
             || self.paint.layer_masks.len() > cap.mask_start
-            || self
-                .paint
-                .layer_drop_shadows
-                .iter()
-                .any(|ds| ds.layer_instance as usize >= inst_start)
+            || self.paint.layer_drop_shadows.iter().any(|d| d.layer_instance as usize >= inst_start)
+            || self.paint.layer_motion_blurs.iter().any(|d| d.layer_instance as usize >= inst_start)
+            || self.paint.layer_scroll_fade_blurs.iter().any(|d| d.layer_instance as usize >= inst_start)
         {
             traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
         }
@@ -594,15 +598,16 @@ impl RuntimeCore {
             }
         }
         if let Some(reason) = traits.first_unsupported() {
+            if cap.fixed_viewport_box && self.retained_presenter_scroll_idle(&cap.spec) {
+                self.close_passthrough_ineligible_scrollport(cap, traits, reason, true);
+                return;
+            }
             if cap.cycles_active {
-                self.paint.keep.cycles.end_retained_capture();
+                self.paint.keep.cycles.end_retained_capture(false);
             }
             self.invalidate_retained_keep_capture(&cap);
             self.apply_retained_fallback(cap, traits, reason);
             return;
-        }
-        if cap.cycles_active {
-            self.paint.keep.cycles.end_retained_capture();
         }
 
         // Outer ancestor clip entered as NO_CLIP, so every closed clip edge here is a real inner
@@ -612,6 +617,22 @@ impl RuntimeCore {
             self.compute_painted_coverage(&cap, base_scroll_offset, &self.instances[inst_start..]);
         let virtual_window =
             self.build_virtual_window_certificate(&cap, base_scroll_offset, &mut painted_coverage);
+        if self.should_passthrough_ineligible_scrollport_close(&cap, &painted_coverage) {
+            let memoize = painted_coverage.has_inner_layers_or_effects
+                || painted_coverage.enclosing_layer_depth > 0
+                || painted_coverage.clip_provenance
+                    != crate::present::ClipProvenance::ProvenFixedRect;
+            self.close_passthrough_ineligible_scrollport(
+                cap,
+                LayerTraits::SUPPORTED_2D,
+                crate::present::FallbackReason::StickyOverlap,
+                memoize,
+            );
+            return;
+        }
+        if cap.cycles_active {
+            self.paint.keep.cycles.end_retained_capture(true);
+        }
         let content_hash = hash_retained_content(
             cap.dpi_scale,
             cap.base_bounds,
