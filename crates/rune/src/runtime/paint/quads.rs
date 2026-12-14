@@ -788,5 +788,9 @@ mod tests;
 mod fractional_tests;
 
 #[cfg(test)]
+#[path = "quads_scaled_tests.rs"]
+mod scaled_tests;
+
+#[cfg(test)]
 #[path = "quads/glide_tests.rs"]
 mod glide_tests;
