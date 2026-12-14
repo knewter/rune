@@ -104,7 +104,12 @@ impl Renderer {
             if i.kind() != Some(Kind::BackdropBlur) { continue; }
             let Some((target, _)) = self.effect_target(*at) else { continue };
             if target.is_none() && self.root_blur_occluded(*at, cull_root_blurs) { continue; }
-            let Some(plan) = plan_region(i, (vw, vh)) else { continue };
+            let Some(mut plan) = plan_region(i, (vw, vh)) else { continue };
+            if let Some(cap) = self.backdrop_max_levels
+                && plan.levels > cap
+            {
+                (plan.levels, plan.share) = (cap.max(1), 1.0);
+            }
             let batchable = match target {
                 None => true,
                 Some(_) => {
@@ -170,6 +175,14 @@ impl Renderer {
         let Some(blur) = &mut self.backdrop_blur else { return };
         blur.prev_unsubmitted_flush = unsubmitted_flush;
         blur.prepared_prefix_sig = None;
+        if blur.gauss != self.backdrop_gauss {
+            // The composite's source changes level: rebuild the pyramid and its result binds.
+            blur.gauss = self.backdrop_gauss;
+            blur.drop_pyramid();
+        }
+        if blur.gauss {
+            blur.warmed.ensure_gauss(device);
+        }
         if !blur.white_uploaded {
             staging.write_texture_rect(&blur.white, 0, 0, 1, 1, &[255, 255, 255, 255]);
             blur.white_uploaded = true;
@@ -320,6 +333,7 @@ impl Renderer {
             blur.batches.push(Batch { end: blur.batch_members.len() as u32 });
         }
         if !filtered.is_empty() {
+            let gauss = blur.gauss;
             let filter_gpu = blur.filter.get_or_insert_with(|| {
                 filter::BackdropFilterGpu::new(device, bind_layout, blur.warmed.uber_key)
             });
@@ -329,7 +343,7 @@ impl Renderer {
             for (format, _) in extra { filter_gpu.ensure_composite(device, *format); }
             if any_layer_target { filter_gpu.ensure_composite(device, layer_fmt); }
             if let Some(pyr) = &blur.pyramid {
-                filter_gpu.ensure_result(device, pyr.generation, &pyr.up[0], &blur.warmed.sampler);
+                filter_gpu.ensure_result(device, pyr.generation, if gauss { &pyr.down[1] } else { &pyr.up[0] }, &blur.warmed.sampler);
             }
             filter_gpu.scratch.clear();
             filter_gpu.scratch.resize(filtered.len() * SLOT as usize, 0);
@@ -595,7 +609,7 @@ impl Renderer {
             }
         } else if target.is_none() && pass.is_opaque() {
             pass.set_pipeline(&composite.source_over);
-            pass.set_bind_group(1, &pyramid.result, &offset);
+            pass.set_bind_group(1, blur.result_bind(pyramid), &offset);
             pass.draw(0..4, at..at + 1);
         } else {
             // Translucent targets (transparent windows, isolated layers, loaded surfaces):
@@ -606,7 +620,7 @@ impl Renderer {
             pass.set_bind_group(1, &pyramid.mask, &offset);
             pass.draw(0..4, at..at + 1);
             pass.set_pipeline(&composite.add);
-            pass.set_bind_group(1, &pyramid.result, &offset);
+            pass.set_bind_group(1, blur.result_bind(pyramid), &offset);
             pass.draw(0..4, at..at + 1);
         }
         pass.set_scissor(scope, size);
