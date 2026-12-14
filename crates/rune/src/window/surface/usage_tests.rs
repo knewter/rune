@@ -81,11 +81,19 @@ fn non_metal_initial_usage_preserves_advertised_copy_bits() {
         wgpu::Backend::BrowserWebGpu,
         wgpu::Backend::Noop,
     ] {
+        // Vulkan also takes an advertised TEXTURE_BINDING, so a backdrop blur samples the
+        // drawable instead of copying it.
+        let sampled = if backend == wgpu::Backend::Vulkan {
+            wgpu::TextureUsages::TEXTURE_BINDING
+        } else {
+            wgpu::TextureUsages::empty()
+        };
         assert_eq!(
             initial_surface_usage(all, backend),
             wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::COPY_DST,
+                | wgpu::TextureUsages::COPY_DST
+                | sampled,
             "{backend:?} retains advertised COPY_SRC | COPY_DST",
         );
         assert_eq!(

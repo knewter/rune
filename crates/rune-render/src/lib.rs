@@ -372,6 +372,7 @@ macro_rules! def_renderer {
             $vis is_software_adapter: bool,
             $vis prefer_backdrop_blit: bool,
             $vis supports_first_instance: bool,
+            $vis backdrop_reads_target: bool,
             $vis host_hooks: Option<Arc<dyn host::HostDeviceHooks>>,
             $vis max_texture_dim: u32,
             $vis clear_quad: std::sync::OnceLock<rune_staging::OwnedBuffer>,
@@ -431,6 +432,15 @@ impl Renderer {
     #[inline]
     pub fn set_prefer_backdrop_blit(&mut self, prefer: bool) {
         self.prefer_backdrop_blit = prefer;
+    }
+
+    /// Whether the window's frame targets can be sampled (`TEXTURE_BINDING`) at the prepared
+    /// viewport's size: then a backdrop blur in the window's frame pass reads the target itself
+    /// at its split, and no texture is copied (`ActivePass::split_direct`). A host sets it when
+    /// its surface (or offscreen target) is made with that usage.
+    #[inline]
+    pub fn set_backdrop_reads_target(&mut self, reads: bool) {
+        self.backdrop_reads_target = reads;
     }
 
     #[doc(hidden)]

@@ -43,6 +43,9 @@ pub(in crate::window::host) fn prepare_window_render(
         format: (target_format != l.config.format).then_some(target_format),
         ..Default::default()
     });
+    // A drawable the driver lets be sampled is read by the frame's backdrop blurs in place of a
+    // copy of it.
+    renderer.core.set_backdrop_reads_target(drawable.texture.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING));
     // A client-side frame's rounded bottom corners: the content outside them is cleared off
     // this drawable, right after everything else that draws there.
     if corners > 0. {

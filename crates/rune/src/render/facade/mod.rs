@@ -244,6 +244,14 @@ impl Renderer {
         crate::frame::host_step::sync_effect_slices(self, rt.core());
     }
 
+    /// Whether the frame targets it draws into can be sampled at the viewport's size (a window's
+    /// drawable made with `TEXTURE_BINDING`, an [`Offscreen`](crate::render::Offscreen)): then
+    /// its backdrop blurs read the target in place of copying it. A window sets this itself; a
+    /// caller driving a compositor into its own targets sets it for them.
+    pub fn set_backdrop_reads_target(&mut self, reads: bool) {
+        self.core.set_backdrop_reads_target(reads);
+    }
+
     pub(crate) fn set_backdrop_filters(&mut self, filters: &[BackdropFilterDraw]) {
         self.core.set_backdrop_filters(filters);
     }

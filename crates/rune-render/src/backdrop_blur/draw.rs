@@ -153,15 +153,20 @@ impl Renderer {
         let bind_layout = &self.bind_layout;
         let extra = &self.extra;
         let main_format = self.format;
-        let (corner, held) = self
-            .backdrops
+        // A blur reading the target itself maps the whole target; the pooled copies (an effect's,
+        // a layer's blur) then hold the whole target too (`backdrop_frame`).
+        let (corner, held) = if self.backdrop_reads_target {
+            ([0.0; 2], [vw as f32, vh as f32])
+        } else {
+            self.backdrops
             .iter()
             .find(|b| b.format == main_format && b.retention == pass::BackdropRetention::Active)
             .or_else(|| self.backdrops.iter().find(|b| b.retention == pass::BackdropRetention::Active))
             .or_else(|| self.backdrops.first())
             .map_or(([0.0; 2], [vw as f32, vh as f32]), |b| {
                 ([b.origin[0] as f32, b.origin[1] as f32], [b.texture.width() as f32, b.texture.height() as f32])
-            });
+            })
+        };
         let Some(blur) = &mut self.backdrop_blur else { return };
         blur.prev_unsubmitted_flush = unsubmitted_flush;
         blur.prepared_prefix_sig = None;
@@ -458,7 +463,32 @@ impl Renderer {
             };
             let ctx = self.live_descriptor_ctx();
             let mut encoded = false;
-            if pass
+            // This frame's shared tile may be kept for the next: another batch keeps it.
+            let keep = !record.shared && blur.shared_now.is_some();
+            // A target the blur can read itself: the pass ends and the chain reads it, no copy.
+            let (vw, vh) = self.layers.viewport;
+            let direct = self.backdrop_reads_target
+                && target.is_none()
+                && pass
+                    .split_direct(self, [vw, vh], |encoder, texture| {
+                        let source = blur.target_bind(texture, format);
+                        // Read in place, the pyramid is not keyed for whole-frame reuse (no prefix
+                        // signature): it is encoded again whenever this batch splits.
+                        encoded = blur.encode_batch(
+                            encoder,
+                            &self.layers.encode_tracker,
+                            format,
+                            false,
+                            members,
+                            clear_bits,
+                            None,
+                            ctx,
+                            keep,
+                            Some(&source),
+                        );
+                    })
+                    .is_some();
+            if !direct && pass
                 .split_raw(
                     self,
                     format,
@@ -467,8 +497,6 @@ impl Renderer {
                     target.is_some(),
                     Some(regions),
                     |encoder, backdrop| {
-                        // This frame's shared tile may be kept for the next: another batch keeps it.
-                        let keep = !record.shared && blur.shared_now.is_some();
                         encoded = blur.encode_batch(
                             encoder,
                             &self.layers.encode_tracker,
@@ -479,6 +507,7 @@ impl Renderer {
                             prefix_sig,
                             ctx,
                             keep,
+                            None,
                         );
                     },
                 )

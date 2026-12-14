@@ -3,6 +3,9 @@
 //! once, and live: the glass follows a backdrop that changes. The planner's own tests are
 //! `rune-render`'s `backdrop_blur/plan/batches_shared_tests.rs`.
 //!
+//! The scenes draw into a target the blur reads itself (`Renderer::set_backdrop_reads_target`),
+//! as a phone's sampleable drawable is: no texture is copied, which each test checks.
+//!
 //! These tests are the drawn form of the two ordering rules on `plan_batches`: the first
 //! shared record is a barrier nothing crosses (what was drawn before it is in every card's
 //! glass, what was drawn after it is in none), and a card stays under its own words. A change
@@ -60,6 +63,11 @@ impl Scene<'_> {
         self.target.read(device)
     }
 
+    /// Whether any blur this scene drew copied a texture.
+    fn copied(&self) -> bool {
+        self.renderer.backdrops.iter().any(|b| b.last_copy.get().is_some())
+    }
+
     fn px(&self, buf: &[u8], x: u32, y: u32) -> [u8; 4] {
         let i = ((y * self.size.0 + x) * 4) as usize;
         [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
@@ -67,6 +75,13 @@ impl Scene<'_> {
 }
 
 fn scene(gpu: &Gpu) -> Scene<'_> {
+    let mut s = copying_scene(gpu);
+    s.renderer.set_backdrop_reads_target(true);
+    s
+}
+
+/// A scene whose blurs copy the target at each split, as before the target could be read.
+fn copying_scene(gpu: &Gpu) -> Scene<'_> {
     let size = (320u32, 240u32);
     Scene {
         gpu,
@@ -90,6 +105,7 @@ fn gpu_shared_cards_blur_the_backdrop_once_and_not_each_others_words() {
     assert_eq!(bb.batch_count(), 1, "one split for three cards");
     let tiles = bb.encoded_tiles.load(std::sync::atomic::Ordering::Relaxed) - before;
     assert_eq!(tiles, 1, "one tile blurred, not one a card");
+    assert!(!s.copied(), "the blur read the target; nothing was copied");
     // At the seam inside the middle card, the glass mixes red and blue.
     let seam = s.px(&px, 160, 100);
     assert!(seam[0] > 60 && seam[2] > 60, "the backdrop blurred across the seam: {seam:?}");
@@ -158,6 +174,7 @@ fn gpu_a_still_backdrop_is_blurred_once_while_the_cards_scroll_over_it() {
         assert_eq!(px, fresh.draw(&scrolled(dy)), "the kept glass is the glass a fresh frame draws ({dy} px)");
     }
     assert_eq!(counts(&s).1, reused + 3, "three frames drew from the kept pyramid");
+    assert!(!s.copied(), "nothing was copied");
     // The backdrop under the cards changes: blurred again.
     let mut moved = scrolled(12.0);
     moved[1].fill = [0.0, 1.0, 0.0, 1.0];
@@ -165,11 +182,12 @@ fn gpu_a_still_backdrop_is_blurred_once_while_the_cards_scroll_over_it() {
     assert_eq!(counts(&s).0, tiles + 1, "a changed backdrop is blurred again");
 }
 
-/// A page bar's own (unshared) glass, drawn over the cards and blurred again every frame the
-/// page scrolls, does not cost the cards their kept glass: the bar's tile is laid clear of the
-/// shared one, and its blur keeps what the pyramid holds.
+/// A page bar's own glass, over the cards, blurs what was drawn beneath it: the rows passing
+/// under it smear through it. It is a second split after the cards' one, its own chain; neither
+/// copies. While the cards' backdrop is still, their kept tile survives the bar's blur (laid
+/// below it, the pyramid loaded rather than cleared), and every frame is what a fresh one draws.
 #[test]
-fn gpu_a_bar_blurred_each_frame_over_the_cards_keeps_their_still_glass() {
+fn gpu_a_bar_over_the_rows_blurs_them_and_keeps_the_cards_still_glass() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut s = scene(&gpu);
     let counts = |s: &Scene<'_>| {
@@ -179,20 +197,43 @@ fn gpu_a_bar_blurred_each_frame_over_the_cards_keeps_their_still_glass() {
             b.reused_shared.load(std::sync::atomic::Ordering::Relaxed),
         )
     };
-    let scrolled = |dy: f32| {
+    let scrolled = |dy: f32, row: bool| {
         let mut v = column(true);
         for i in v.iter_mut().skip(2) { i.rect[1] -= dy; }
+        if row {
+            // A row of words passing under the bar, drawn after the cards.
+            v.push(rect_inst([40.0, 14.0, 240.0, 8.0], [1.0, 1.0, 1.0, 1.0]));
+        }
         v.push(blur_inst([0.0, 0.0, 320.0, 30.0], 8.0, false));
         v
     };
-    s.draw(&scrolled(0.0));
+    let bare = s.draw(&scrolled(0.0, false));
     let (tiles, reused) = counts(&s);
     for (k, dy) in [3.0, 7.0, 12.0].into_iter().enumerate() {
-        let px = s.draw(&scrolled(dy));
+        let px = s.draw(&scrolled(dy, true));
         let (now_tiles, now_reused) = counts(&s);
         assert_eq!(now_tiles, tiles + k as u64 + 1, "only the bar is blurred again ({dy} px)");
         assert_eq!(now_reused, reused + k as u64 + 1, "the cards drew from the kept pyramid ({dy} px)");
         let mut fresh = scene(&gpu);
-        assert_eq!(px, fresh.draw(&scrolled(dy)), "the kept glass is the glass a fresh frame draws ({dy} px)");
+        assert_eq!(px, fresh.draw(&scrolled(dy, true)), "the glass a fresh frame draws ({dy} px)");
+        // Beside the row, inside the bar: the row's white is in the bar's glass.
+        let (with, without) = (s.px(&px, 160, 26), s.px(&bare, 160, 26));
+        assert!(with[1] > without[1] + 20, "the row smears through the bar ({with:?} vs {without:?})");
     }
+    assert!(!s.copied(), "neither the cards nor the bar copied a texture");
+}
+
+/// Reading the target draws the same glass as copying it did.
+#[test]
+fn gpu_glass_read_from_the_target_is_the_glass_a_copy_gave() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut insts = column(true);
+    insts.push(rect_inst([40.0, 14.0, 240.0, 8.0], [1.0, 1.0, 1.0, 1.0]));
+    insts.push(blur_inst([0.0, 0.0, 320.0, 30.0], 8.0, false));
+    let mut read = scene(&gpu);
+    let mut copying = copying_scene(&gpu);
+    let (a, b) = (read.draw(&insts), copying.draw(&insts));
+    assert!(copying.copied() && !read.copied(), "one copied, one read the target");
+    let worst = a.iter().zip(&b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0);
+    assert!(worst <= 1, "the same glass either way (worst channel {worst})");
 }
