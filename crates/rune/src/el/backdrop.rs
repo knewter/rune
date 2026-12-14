@@ -26,12 +26,13 @@ use crate::color_matrix::ColorMatrix;
 pub struct BackdropBlur {
     sigma: f32,
     matrix: ColorMatrix,
+    shared: bool,
 }
 
 impl Default for BackdropBlur {
     #[inline]
     fn default() -> Self {
-        Self { sigma: 0.0, matrix: ColorMatrix::IDENTITY }
+        Self { sigma: 0.0, matrix: ColorMatrix::IDENTITY, shared: false }
     }
 }
 
@@ -49,7 +50,7 @@ impl BackdropBlur {
     #[inline]
     pub fn new(sigma: f32) -> Self {
         let s = if sigma.is_finite() { sigma.max(0.0) } else { 0.0 };
-        Self { sigma: s, matrix: ColorMatrix::IDENTITY }
+        Self { sigma: s, matrix: ColorMatrix::IDENTITY, shared: false }
     }
 
     /// Returns the Gaussian blur standard deviation in logical points (`>= 0.0`).
@@ -62,6 +63,30 @@ impl BackdropBlur {
     #[inline]
     pub fn matrix(self) -> ColorMatrix {
         self.matrix
+    }
+
+    /// Blurs the pass's one shared backdrop instead of its own: every shared blur drawn in the
+    /// window's frame pass (not inside an isolated layer) samples one copy of the frame, taken
+    /// where the first of them is drawn, over the union of their regions, and blurred by one
+    /// pyramid. N cards each cost one composite, not one pass split, copy and pyramid apiece.
+    ///
+    /// What that copy holds is what was drawn before the first shared blur: a backdrop of
+    /// wallpaper, shaders and patterns drawn under a list of cards, live every frame. What is
+    /// drawn between two shared blurs (one card's words under the next card's blur) is not in
+    /// it, which is what cards over one backdrop want and what a blur that must see everything
+    /// under it (a bar over scrolled content) must not use. Shared blurs should share a `sigma`;
+    /// they are blurred at the widest of them. Inside an isolated layer a shared blur is an
+    /// ordinary one.
+    #[inline]
+    pub fn shared(mut self) -> Self {
+        self.shared = true;
+        self
+    }
+
+    /// Whether this blur samples the pass's shared backdrop ([`BackdropBlur::shared`]).
+    #[inline]
+    pub fn is_shared(self) -> bool {
+        self.shared
     }
 
     /// Appends a 5×4 straight-sRGB [`ColorMatrix`] stage via [`ColorMatrix::then`].
@@ -267,6 +292,7 @@ impl El {
         if s != 0.0 || matrix.is_some() || self.vis.cold.rare_get().is_some() {
             let cold = self.vis.cold_mut();
             cold.backdrop_blur = s;
+            cold.backdrop_shared = s > 0.0 && blur.shared;
             match (cold.backdrop_color_matrix.as_deref_mut(), matrix) {
                 (Some(slot), Some(m)) => *slot = m,
                 (None, Some(m)) => cold.backdrop_color_matrix = Some(Box::new(m)),

@@ -109,6 +109,25 @@ pub fn plan_region(i: &Instance, viewport: (u32, u32)) -> Option<Plan> {
     Some(Plan { levels: n, share, region, origin, size })
 }
 
+/// One plan over the union of `plans`' regions at the deepest of their levels: the tile a pass's
+/// shared backdrop blurs (`BackdropBlur::shared`) once for every shared record in it, each of
+/// which composites its own part. `None` when `plans` is empty.
+pub fn union_plan(plans: impl IntoIterator<Item = Plan>) -> Option<Plan> {
+    let mut plans = plans.into_iter();
+    let first = plans.next()?;
+    let (mut levels, mut share, mut region) = (first.levels, first.share, first.region);
+    for p in plans {
+        if p.levels > levels || (p.levels == levels && p.share > share) {
+            (levels, share) = (p.levels, p.share);
+        }
+        region = [region[0].min(p.region[0]), region[1].min(p.region[1]), region[2].max(p.region[2]), region[3].max(p.region[3])];
+    }
+    let align = (2u32 << levels) as f32;
+    let origin = [(region[0] / align).floor() * align, (region[1] / align).floor() * align];
+    let size = [0, 1].map(|k| ((((region[k + 2] - origin[k]) / 2.0).ceil() as u32).next_multiple_of(STEP)).max(STEP));
+    Some(Plan { levels, share, region, origin, size })
+}
+
 /// Inclusive-start, exclusive-end texel bounds `(x0, y0, x1, y1)` of pyramid level `m` covering
 /// `region` plus two texels on each side (the reach of its taps into the next level), clamped to
 /// the level's dimensions.
@@ -186,6 +205,10 @@ pub struct PreparedInput {
     /// `false` when the record must stay in its own singleton batch (e.g. an isolated-layer
     /// composite extending outside the viewport).
     pub batchable: bool,
+    /// Samples the pass's shared backdrop (`BackdropBlur::shared`): its `plan` is the union of
+    /// every shared record's in the frame pass ([`union_plan`]), and [`plan_batches`] puts them
+    /// all in one batch over one tile, whatever is drawn between them.
+    pub shared: bool,
     pub plan: Plan,
 }
 

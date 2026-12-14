@@ -342,7 +342,7 @@ impl RuntimeCore {
         let mut blur_hole = (n.vis.backdrop_blur > 0.0 && !self.host.system_reduced_transparency
             && !skip_paint && visible && clip[2] > clip[0] && clip[3] > clip[1]
             && effective_opacity > 0.001 && paint_own * pinh.paint_opacity * n.vis.paint_alpha > 0.001)
-            .then(|| paint_slots::push_backdrop_blur(&mut self.instances, &mut self.paint.backdrop_filters, n.vis.backdrop_blur, n.vis.backdrop_color_matrix.as_deref().copied(), ([r[0], r[1], w, h], radii, n.vis_flags.continuous_corners()),
+            .then(|| paint_slots::push_backdrop_blur(&mut self.instances, &mut self.paint.backdrop_filters, (n.vis.backdrop_blur, n.vis.backdrop_shared), n.vis.backdrop_color_matrix.as_deref().copied(), ([r[0], r[1], w, h], radii, n.vis_flags.continuous_corners()),
                 (*clip, *fade, *fade_origin), *rounded, sc * s, (paint_own * pinh.paint_opacity * n.vis.paint_alpha).clamp(0.0, 1.0)));
         let paint_visible_alpha = (paint_own * pinh.paint_opacity) > 0.001;
         if mixed_mask_fade.is_some() || is_flight {

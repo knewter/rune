@@ -138,6 +138,10 @@ fn gap_touches_region(
 /// Groups eligible `BackdropBlur` records by render pass (`target`) and merges consecutive
 /// records into shared split batches whenever no intervening draw in that pass touches the
 /// candidate's copied blur region and the packed tiles fit within `(max_dim, max_area)`.
+///
+/// Shared records (`PreparedInput::shared`, all in the frame pass, each planned as the union of
+/// their regions) are one batch whatever is drawn between them: one split where the first is
+/// drawn, one tile, one pyramid, and a composite apiece.
 pub fn plan_batches(
     inputs: &[PreparedInput],
     instances: &[Instance],
@@ -165,7 +169,12 @@ pub fn plan_batches(
     }
     // Preserve ascending `at` order within each distinct target pass.
     let mut by_target: Vec<(Option<usize>, Vec<usize>)> = Vec::with_capacity(inputs.len().min(4));
+    let mut shared: Vec<usize> = Vec::new();
     for (idx, inp) in inputs.iter().enumerate() {
+        if inp.shared {
+            shared.push(idx);
+            continue;
+        }
         if let Some((_, list)) = by_target.iter_mut().find(|(t, _)| *t == inp.target) {
             list.push(idx);
         } else {
@@ -259,6 +268,15 @@ pub fn plan_batches(
             total_size: cur_pack.total_size,
         });
     }
+    if let Some(&first) = shared.first() {
+        let p = inputs[first].plan;
+        let tile = PackedTile { origin: p.origin, tile_origin: [0, 0], tile_size: p.size };
+        out.push(BatchGroup { tiles: vec![tile; shared.len()], members: shared, total_size: p.size });
+    }
     out.sort_unstable_by_key(|g| inputs[g.members[0]].at);
     out
 }
+
+#[cfg(test)]
+#[path = "batches_shared_tests.rs"]
+mod shared_tests;

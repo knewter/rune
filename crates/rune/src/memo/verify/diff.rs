@@ -276,6 +276,7 @@ fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRar
         shader,
         backdrop_blur,
         backdrop_color_matrix,
+        backdrop_shared,
         hover_motion,
         hover_motion_default,
         hover_within,
@@ -412,6 +413,7 @@ fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRar
         && (opt_rc_eq(&a.shader, shader) || a.shader == *shader)
         && f32_eq(a.backdrop_blur, *backdrop_blur)
         && opt_box_eq(&a.backdrop_color_matrix, backdrop_color_matrix)
+        && a.backdrop_shared == *backdrop_shared
         && match (&a.hover_motion, hover_motion) {
             (None, None) => true,
             (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y,

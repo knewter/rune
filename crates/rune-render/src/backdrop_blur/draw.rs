@@ -108,7 +108,13 @@ impl Renderer {
                     plan::composite_within_viewport(i, origin, size, (vw, vh))
                 }
             };
-            inputs.push(plan::PreparedInput { at: *at, target, batchable, plan });
+            // A shared blur shares only in the window's frame pass; in a layer it is its own.
+            let shared = target.is_none() && super::is_shared(i);
+            inputs.push(plan::PreparedInput { at: *at, target, batchable, shared, plan });
+        }
+        // The shared records blur one tile over all their regions.
+        if let Some(union) = plan::union_plan(inputs.iter().filter(|inp| inp.shared).map(|inp| inp.plan)) {
+            for inp in inputs.iter_mut().filter(|inp| inp.shared) { inp.plan = union; }
         }
         let mut surface_positions = self
             .backdrop_blur
@@ -222,7 +228,8 @@ impl Renderer {
         let pending_filters = &layers.pending_backdrop_filters;
         let mut filtered: Vec<(usize, BackdropCompositeUniform)> = Vec::new();
         for (batch_idx, group) in groups.iter().enumerate() {
-            let batched = group.members.len() > 1;
+            // A shared batch's members are one tile, laid out as a single record's.
+            let batched = group.members.len() > 1 && !inputs[group.members[0]].shared;
             for (&input_idx, &tile) in group.members.iter().zip(&group.tiles) {
                 let inp = inputs[input_idx];
                 let batch_pos = blur.batch_members.len() as u32;

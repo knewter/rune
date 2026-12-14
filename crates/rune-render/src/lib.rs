@@ -95,7 +95,7 @@ pub(crate) use frame_profile::{
 use pass::{ActivePass, Backdrop};
 
 pub use Renderer as RendererCore;
-pub use backdrop_blur::{BACKDROP_FILTER_PARAM, BackdropCompositeUniform, BackdropFilterDraw, MAX_BACKDROP_BLURS};
+pub use backdrop_blur::{BACKDROP_FILTER_PARAM, BACKDROP_SHARED_FILL, BackdropCompositeUniform, BackdropFilterDraw, MAX_BACKDROP_BLURS};
 pub use layers::blur_atlas::BlurCohortSlot;
 pub use blend::{blend_mode_state, blend_state};
 pub use damaged::KeptDraw;
