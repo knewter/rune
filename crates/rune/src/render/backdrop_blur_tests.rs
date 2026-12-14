@@ -43,7 +43,7 @@ fn collect_inputs(instances: &[Instance], viewport: (u32, u32)) -> Vec<PreparedI
         .enumerate()
         .filter_map(|(i, inst)| {
             if inst.params[1] != KIND_BACKDROP_BLUR { return None; }
-            Some(PreparedInput { at: i as u32, target: None, batchable: true, plan: plan_region(inst, viewport)? })
+            Some(PreparedInput { at: i as u32, target: None, batchable: true, shared: false, plan: plan_region(inst, viewport)? })
         })
         .collect()
 }
@@ -371,9 +371,9 @@ fn diagonal_fast_reject_fallback_and_isolated_layer_steps() {
         blur_inst([20.0, 700.0, 60.0, 40.0], 4.0),
     ];
     let inputs = vec![
-        PreparedInput { at: 0, target: None, batchable: true, plan: plan_region(&with_layer[0], vp).unwrap() },
-        PreparedInput { at: 3, target: Some(0), batchable: true, plan: plan_region(&with_layer[3], vp).unwrap() },
-        PreparedInput { at: 5, target: None, batchable: true, plan: plan_region(&with_layer[5], vp).unwrap() },
+        PreparedInput { at: 0, target: None, batchable: true, shared: false, plan: plan_region(&with_layer[0], vp).unwrap() },
+        PreparedInput { at: 3, target: Some(0), batchable: true, shared: false, plan: plan_region(&with_layer[3], vp).unwrap() },
+        PreparedInput { at: 5, target: None, batchable: true, shared: false, plan: plan_region(&with_layer[5], vp).unwrap() },
     ];
     let disjoint_layer = plan_batches(&inputs, &with_layer, &[], true, max_dim, max_area, |b| {
         (b == 1).then_some(LayerStep::Composite { end: 4, bounds: [19.0, 19.0, 81.0, 61.0] })
@@ -525,12 +525,14 @@ fn isolated_layer_blur_extending_past_viewport_stays_singleton() {
             at: 0,
             target: Some(0),
             batchable: composite_within_viewport(&blur_a, layer_origin, layer_size, vp),
+            shared: false,
             plan: plan_region(&blur_a, vp).unwrap(),
         },
         PreparedInput {
             at: 1,
             target: Some(0),
             batchable: composite_within_viewport(&blur_b, layer_origin, layer_size, vp),
+            shared: false,
             plan: plan_region(&blur_b, vp).unwrap(),
         },
     ];
@@ -553,8 +555,8 @@ fn isolated_layer_blur_extending_past_viewport_stays_singleton() {
     let blur_in = blur_inst([10.0, 40.0, 60.0, 60.0], 6.0);
     let in_insts = [blur_a, blur_in];
     let in_inputs = vec![
-        PreparedInput { at: 0, target: Some(0), batchable: true, plan: plan_region(&blur_a, vp).unwrap() },
-        PreparedInput { at: 1, target: Some(0), batchable: true, plan: plan_region(&blur_in, vp).unwrap() },
+        PreparedInput { at: 0, target: Some(0), batchable: true, shared: false, plan: plan_region(&blur_a, vp).unwrap() },
+        PreparedInput { at: 1, target: Some(0), batchable: true, shared: false, plan: plan_region(&blur_in, vp).unwrap() },
     ];
     assert_eq!(plan_batches(&in_inputs, &in_insts, &[], true, max_dim, max_area, |_| None).len(), 1);
 }

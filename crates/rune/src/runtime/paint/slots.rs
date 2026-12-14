@@ -88,8 +88,10 @@ pub(in crate::runtime) fn push_backdrop_effect(
 /// Pushes a backdrop blur record (`El::backdrop_blur`) of `sigma` points over `rect` with corner
 /// `radii` (continuous when `continuous`), cut by `clip`, the soft edges `fade` from
 /// `fade_origin` and an ancestor's rounded clip `rounded`, at `k_px` device pixels per point and
-/// opacity `o`. Returns the signed corner radius an outer shadow leaves clear over the blur.
-pub(in crate::runtime) fn push_backdrop_blur(instances: &mut Vec<Instance>, backdrop_filters: &mut Vec<crate::render::BackdropFilterDraw>, sigma: f32, filter: Option<crate::color_matrix::ColorMatrix>, (rect, radii, continuous): ([f32; 4], [f32; 4], bool),
+/// opacity `o`; `shared` marks it as sampling the pass's shared backdrop
+/// (`BackdropBlur::shared`, `BACKDROP_SHARED_FILL`). Returns the signed corner radius an outer
+/// shadow leaves clear over the blur.
+pub(in crate::runtime) fn push_backdrop_blur(instances: &mut Vec<Instance>, backdrop_filters: &mut Vec<crate::render::BackdropFilterDraw>, (sigma, shared): (f32, bool), filter: Option<crate::color_matrix::ColorMatrix>, (rect, radii, continuous): ([f32; 4], [f32; 4], bool),
     (clip, fade, fade_origin): ([f32; 4], [f32; 4], [f32; 4]), rounded: Option<([f32; 4], [f32; 4])>, k_px: f32, o: f32) -> f32 {
     // One clip rectangle fits the packed ABI: a rounded clip cut by `clip` keeps only the cut.
     let (clip, round) = match rounded {
@@ -109,7 +111,7 @@ pub(in crate::runtime) fn push_backdrop_blur(instances: &mut Vec<Instance>, back
     let mut record = Instance {
         rect,
         radii: if continuous { radii.map(|v| -v) } else { radii },
-        fill: [0.0, 0.0, 0.0, o],
+        fill: [if shared { crate::render::BACKDROP_SHARED_FILL } else { 0.0 }, 0.0, 0.0, o],
         border: [0.0; 4],
         params: [sigma * k_px, KIND_BACKDROP_BLUR, filter_param, k_px],
         uv,

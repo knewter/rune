@@ -20,6 +20,18 @@ pub use plan::{LayerStep, Plan, level_scissor, plan_region};
 #[cfg(any(test, feature = "test-hooks"))]
 pub use plan::{levels, pyramid_target_size, target_capacity};
 
+/// `Instance::fill[0]` of a backdrop blur record that samples its pass's shared backdrop
+/// (`BackdropBlur::shared`): the composite reads only `fill.a`, so the red channel is free.
+/// Every shared record of the window's frame pass is one batch with one tile over the union of
+/// their regions, copied where the first is drawn and blurred once ([`plan::plan_batches`]).
+pub const BACKDROP_SHARED_FILL: f32 = 1.0;
+
+/// Whether `instance`, a backdrop blur record, samples its pass's shared backdrop.
+#[inline]
+pub fn is_shared(instance: &Instance) -> bool {
+    instance.fill[0] == BACKDROP_SHARED_FILL
+}
+
 /// Initial uniform-slot capacity for backdrop blurs in a frame. Frames with more blurred
 /// elements grow the buffer so every blurred element blurs, matching CSS `backdrop-filter`.
 pub const MAX_BACKDROP_BLURS: usize = 4;
@@ -202,6 +214,9 @@ pub struct BackdropBlur {
     pub filter: Option<filter::BackdropFilterGpu>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub encoded_passes: std::sync::atomic::AtomicU64,
+    /// Tiles blurred by encoded batches, for tests: a shared batch blurs one.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub encoded_tiles: std::sync::atomic::AtomicU64,
 }
 
 impl BackdropBlur {
@@ -257,6 +272,8 @@ impl BackdropBlur {
             filter: None,
             #[cfg(any(test, feature = "test-hooks"))]
             encoded_passes: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
+            encoded_tiles: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -531,6 +548,19 @@ impl BackdropBlur {
                 multiview_mask: None,
             })
         }
+        // A shared batch's members are one tile: it is blurred once, not once a member.
+        let mut tiles: Vec<u32> = Vec::with_capacity(members.len());
+        for &idx in members {
+            let r = &self.records[idx as usize];
+            let same = |&k: &u32| {
+                let o = &self.records[k as usize];
+                (o.tile_origin, o.tile_size, o.levels) == (r.tile_origin, r.tile_size, r.levels)
+                    && o.region == r.region && o.origin == r.origin
+            };
+            if !tiles.iter().any(same) { tiles.push(idx); }
+        }
+        let members_all = members;
+        let members = &tiles[..];
         for m in 0..=max_n {
             let mut pass = open_pass(encoder, &pyramid.down[m]);
             pass.set_pipeline(&self.warmed.down);
@@ -568,7 +598,9 @@ impl BackdropBlur {
         #[cfg(any(test, feature = "test-hooks"))]
         self.encoded_passes.fetch_add(plan::batch_pyramid_passes(max_n) as u64, std::sync::atomic::Ordering::Relaxed);
         let epoch = NEXT_PYRAMID_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let keys = members
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.encoded_tiles.fetch_add(members.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let keys = members_all
             .iter()
             .map(|&idx| self.records[idx as usize].cache_key());
         let mut encoded = pyramid.encoded.lock().unwrap_or_else(|e| e.into_inner());

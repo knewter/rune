@@ -146,6 +146,8 @@ pub struct VisualRare {
     pub(crate) backdrop_blur: f32,
     /// Optional 5×4 sRGB vibrancy colour matrix applied to the blurred backdrop sample.
     pub(crate) backdrop_color_matrix: Option<Box<crate::color_matrix::ColorMatrix>>,
+    /// The backdrop blur is the pass's shared one (`BackdropBlur::shared`).
+    pub(crate) backdrop_shared: bool,
     /// The hover track's enter and exit curves (default: snappy spring both ways).
     pub hover_motion: Option<Rc<(Anim, Anim)>>,
     /// True when `hover_motion` came from a theme/token default (`El::token_hover_motion`), so
@@ -429,6 +431,7 @@ impl Empty for VisualRare {
         shader: None,
         backdrop_blur: 0.0,
         backdrop_color_matrix: None,
+        backdrop_shared: false,
         hover_motion: None,
         hover_motion_default: false,
         hover_within: None,

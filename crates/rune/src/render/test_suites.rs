@@ -18,6 +18,8 @@ mod backdrop_blur_suite {
     mod filter_tests;
     #[path = "backdrop_blur_tests.rs"]
     mod tests;
+    #[path = "backdrop_blur_shared_tests.rs"]
+    mod shared_tests;
 }
 
 #[path = "."]

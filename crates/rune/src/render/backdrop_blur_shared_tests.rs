@@ -1,0 +1,120 @@
+//! Shared backdrop blurs (`BackdropBlur::shared`) drawn: every shared record of the frame pass
+//! blurs one copy of the frame, taken where the first is drawn, over the union of their regions,
+//! once, and live: the glass follows a backdrop that changes. The planner's own tests are
+//! `rune-render`'s `backdrop_blur/plan/batches_shared_tests.rs`.
+use bytemuck::Zeroable;
+
+use super::BACKDROP_SHARED_FILL;
+use crate::render::{Gpu, Instance, KIND_BACKDROP_BLUR, NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer};
+
+fn rect_inst(rect: [f32; 4], fill: [f32; 4]) -> Instance {
+    Instance { rect, fill, clip: NO_CLIP, ..Zeroable::zeroed() }
+}
+
+fn blur_inst(rect: [f32; 4], sigma: f32, shared: bool) -> Instance {
+    Instance {
+        rect,
+        fill: [if shared { BACKDROP_SHARED_FILL } else { 0.0 }, 0.0, 0.0, 1.0],
+        clip: NO_CLIP,
+        params: [sigma, KIND_BACKDROP_BLUR, 0.0, 1.0],
+        ..Zeroable::zeroed()
+    }
+}
+
+/// Three cards down a column, each with words drawn over it before the next card: the words
+/// lie in the next card's blur region, so ordinary blurs each split the pass.
+fn column(shared: bool) -> Vec<Instance> {
+    let mut v = vec![
+        rect_inst([0.0, 0.0, 160.0, 240.0], [1.0, 0.0, 0.0, 1.0]),
+        rect_inst([160.0, 0.0, 160.0, 240.0], [0.0, 0.0, 1.0, 1.0]),
+    ];
+    for k in 0..3 {
+        let y = 10.0 + k as f32 * 76.0;
+        v.push(blur_inst([0.0, y, 320.0, 66.0], 8.0, shared));
+        v.push(rect_inst([20.0, y + 50.0, 280.0, 14.0], [1.0, 1.0, 1.0, 1.0]));
+    }
+    v
+}
+
+struct Scene<'g> {
+    gpu: &'g Gpu,
+    renderer: Renderer,
+    target: Offscreen,
+    text: crate::text::TextSystem,
+    size: (u32, u32),
+}
+
+impl Scene<'_> {
+    fn draw(&mut self, insts: &[Instance]) -> Vec<u8> {
+        let (device, queue) = (&self.gpu.device, &self.gpu.queue);
+        self.renderer.prepare(device, queue, &mut self.text.atlas, insts, self.size);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        self.renderer.draw(&mut encoder, &self.target.view, [0.0, 0.0, 0.0, 1.0]);
+        self.target.copy(&mut encoder);
+        queue.submit([encoder.finish()]);
+        self.target.read(device)
+    }
+
+    fn px(&self, buf: &[u8], x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * self.size.0 + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    }
+}
+
+fn scene(gpu: &Gpu) -> Scene<'_> {
+    let size = (320u32, 240u32);
+    Scene {
+        gpu,
+        renderer: Renderer::new(&gpu.device, OFFSCREEN_FORMAT),
+        target: Offscreen::new(&gpu.device, size.0, size.1),
+        text: crate::text::TextSystem::new(&[], ("Inter", "Inter")),
+        size,
+    }
+}
+
+/// Three shared cards blur one tile once; each card's glass is the backdrop blurred (red into
+/// blue across the seam), and the words drawn over one card are not in the next card's glass.
+#[test]
+fn gpu_shared_cards_blur_the_backdrop_once_and_not_each_others_words() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut s = scene(&gpu);
+    let cards = column(true);
+    let before = s.renderer.backdrop_blur.as_ref().map_or(0, |b| b.encoded_tiles.load(std::sync::atomic::Ordering::Relaxed));
+    let px = s.draw(&cards);
+    let bb = s.renderer.backdrop_blur.as_ref().unwrap();
+    assert_eq!(bb.batch_count(), 1, "one split for three cards");
+    let tiles = bb.encoded_tiles.load(std::sync::atomic::Ordering::Relaxed) - before;
+    assert_eq!(tiles, 1, "one tile blurred, not one a card");
+    // At the seam inside the middle card, the glass mixes red and blue.
+    let seam = s.px(&px, 160, 100);
+    assert!(seam[0] > 60 && seam[2] > 60, "the backdrop blurred across the seam: {seam:?}");
+    // Just above the second card's words, inside it: the first card's words (y 60..74) sit
+    // within its reach but are not in its glass. An ordinary blur sees them.
+    let near = s.px(&px, 80, 88);
+    assert!(near[1] < 40, "no white from the card above in the shared glass: {near:?}");
+    let plain = s.draw(&column(false));
+    let seen = s.px(&plain, 80, 88);
+    assert!(seen[1] > near[1], "an ordinary blur sees the words above ({seen:?} vs {near:?})");
+}
+
+/// The shared glass is live: a backdrop that changes between two frames (a shader animating
+/// under the cards) changes the glass with it, frame by frame.
+#[test]
+fn gpu_an_animated_backdrop_shows_through_the_shared_glass_changed() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut s = scene(&gpu);
+    let frame = |t: f32| {
+        let mut v = vec![rect_inst([0.0, 0.0, 320.0, 240.0], [t, 0.2, 1.0 - t, 1.0])];
+        v.push(blur_inst([20.0, 60.0, 280.0, 80.0], 8.0, true));
+        v.push(rect_inst([40.0, 120.0, 200.0, 10.0], [1.0, 1.0, 1.0, 1.0]));
+        v.push(blur_inst([20.0, 150.0, 280.0, 60.0], 8.0, true));
+        v
+    };
+    let a = s.draw(&frame(0.0));
+    let b = s.draw(&frame(1.0));
+    for (x, y) in [(160, 80), (160, 180)] {
+        let (pa, pb) = (s.px(&a, x, y), s.px(&b, x, y));
+        assert!(pa[2] > 200 && pa[0] < 30, "frame one's glass is the blue backdrop: {pa:?}");
+        assert!(pb[0] > 200 && pb[2] < 30, "frame two's glass is the red backdrop: {pb:?}");
+    }
+}
