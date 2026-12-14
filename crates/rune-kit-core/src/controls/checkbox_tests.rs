@@ -377,14 +377,17 @@ fn hide_label_omits_empty_content_column_and_keeps_a11y_name() {
     let cb_bare = by_key("cb-bare");
     let after_bare = by_key("after-bare");
 
+    // The fork frames the box in its focus ring's room (`Kit::ring_frame`, `RING_ROOM` a side)
+    // and takes that room off the 12pt label gap, so each size below is the box plus the ring.
+    let ring = crate::tokens::kit::RING_ROOM;
     // Exact 16×16 box width/height with no phantom 12pt gap or empty content column.
-    assert!((cb_hidden.rect[2] - 16.0).abs() < 0.01, "cb-hidden width: {:?}", cb_hidden.rect);
-    assert!((cb_hidden.rect[3] - 16.0).abs() < 0.01, "cb-hidden height: {:?}", cb_hidden.rect);
-    assert_eq!(cb_hidden.rect[2], ctrl_hidden.rect[2], "root width matches control box");
-    assert_eq!(cb_hidden.rect[3], ctrl_hidden.rect[3], "root height matches control box");
+    assert!((cb_hidden.rect[2] - (16.0 + 2.0 * ring)).abs() < 0.01, "cb-hidden width: {:?}", cb_hidden.rect);
+    assert!((cb_hidden.rect[3] - (16.0 + 2.0 * ring)).abs() < 0.01, "cb-hidden height: {:?}", cb_hidden.rect);
+    assert_eq!(cb_hidden.rect[2], ctrl_hidden.rect[2] + 2.0 * ring, "root width matches control box and ring");
+    assert_eq!(cb_hidden.rect[3], ctrl_hidden.rect[3] + 2.0 * ring, "root height matches control box and ring");
     assert_eq!(cb_hidden.rect[2], cb_bare.rect[2], "hide_label matches bare checkbox width");
     assert!(
-        (after_hidden.rect[0] - (cb_hidden.rect[0] + 16.0 + 8.0)).abs() < 0.01,
+        (after_hidden.rect[0] - (cb_hidden.rect[0] + 16.0 + 2.0 * ring + 8.0)).abs() < 0.01,
         "adjacent sibling sits right after 8pt row gap: {:?} vs {:?}",
         cb_hidden.rect,
         after_hidden.rect,
@@ -396,24 +399,25 @@ fn hide_label_omits_empty_content_column_and_keeps_a11y_name() {
     // Empty label and hidden label + empty description also omit the empty content column.
     for key in ["cb-empty-label", "cb-empty-desc"] {
         let e = by_key(key);
-        assert!((e.rect[2] - 16.0).abs() < 0.01, "{key} width: {:?}", e.rect);
-        assert!((e.rect[3] - 16.0).abs() < 0.01, "{key} height: {:?}", e.rect);
+        assert!((e.rect[2] - (16.0 + 2.0 * ring)).abs() < 0.01, "{key} width: {:?}", e.rect);
+        assert!((e.rect[3] - (16.0 + 2.0 * ring)).abs() < 0.01, "{key} height: {:?}", e.rect);
         assert!(child_under(key, "content").is_none(), "{key} omits content column");
     }
 
     // Custom box size is respected with no extra width.
     let cb_custom = by_key("cb-custom");
-    assert!((cb_custom.rect[2] - 20.0).abs() < 0.01, "cb-custom width: {:?}", cb_custom.rect);
-    assert!((cb_custom.rect[3] - 20.0).abs() < 0.01, "cb-custom height: {:?}", cb_custom.rect);
+    assert!((cb_custom.rect[2] - (20.0 + 2.0 * ring)).abs() < 0.01, "cb-custom width: {:?}", cb_custom.rect);
+    assert!((cb_custom.rect[3] - (20.0 + 2.0 * ring)).abs() < 0.01, "cb-custom height: {:?}", cb_custom.rect);
     assert!(child_under("cb-custom", "content").is_none());
 
     // All visual states stay exact box size with control aligned to root.
     for key in ["cb-checked", "cb-mixed", "cb-disabled", "cb-hover", "cb-focus"] {
         let root = by_key(key);
         let ctrl = child_under(key, "control").unwrap_or_else(|| panic!("missing control in {key}"));
-        assert!((root.rect[2] - 16.0).abs() < 0.01, "{key} width: {:?}", root.rect);
-        assert!((root.rect[3] - 16.0).abs() < 0.01, "{key} height: {:?}", root.rect);
-        assert_eq!(ctrl.rect, root.rect, "{key} control fills root without shift");
+        assert!((root.rect[2] - (16.0 + 2.0 * ring)).abs() < 0.01, "{key} width: {:?}", root.rect);
+        assert!((root.rect[3] - (16.0 + 2.0 * ring)).abs() < 0.01, "{key} height: {:?}", root.rect);
+        let inset = [root.rect[0] + ring, root.rect[1] + ring, root.rect[2] - 2.0 * ring, root.rect[3] - 2.0 * ring];
+        assert_eq!(ctrl.rect, inset, "{key} control fills root's ring frame without shift");
     }
 
     // Accessible name and role are preserved when label is hidden.
@@ -504,6 +508,9 @@ fn hide_label_with_description_and_visible_label_layouts() {
 
     // Hidden label + description: renders description in content column without label text,
     // keeps 12pt gap, and preserves both accessible name and description.
+    // The fork takes its focus ring's room (`RING_ROOM`) off the label gap and adds it round
+    // the box (`Kit::ring_frame`): a root is one `RING_ROOM` wider than box + 12pt + content.
+    let ring = crate::tokens::kit::RING_ROOM;
     let hidden_desc = by_key("cb-hidden-with-desc");
     let hidden_desc_ctrl = child_under("cb-hidden-with-desc", "control").expect("control");
     let hidden_desc_content = child_under("cb-hidden-with-desc", "content").expect("content");
@@ -517,7 +524,7 @@ fn hide_label_with_description_and_visible_label_layouts() {
         hidden_desc_content.rect,
     );
     assert!(
-        (hidden_desc.rect[2] - (16.0 + 12.0 + hidden_desc_content.rect[2])).abs() < 0.5,
+        (hidden_desc.rect[2] - (16.0 + 12.0 + ring + hidden_desc_content.rect[2])).abs() < 0.5,
         "root width equals box + gap + description: {:?} vs {:?}",
         hidden_desc.rect,
         hidden_desc_content.rect,
@@ -542,7 +549,7 @@ fn hide_label_with_description_and_visible_label_layouts() {
         vis_content.rect,
     );
     assert!(
-        (vis.rect[2] - (16.0 + 12.0 + vis_content.rect[2])).abs() < 0.5,
+        (vis.rect[2] - (16.0 + 12.0 + ring + vis_content.rect[2])).abs() < 0.5,
         "visible root width equals box + gap + content: {:?} vs {:?}",
         vis.rect,
         vis_content.rect,
