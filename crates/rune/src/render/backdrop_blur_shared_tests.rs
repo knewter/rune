@@ -164,3 +164,35 @@ fn gpu_a_still_backdrop_is_blurred_once_while_the_cards_scroll_over_it() {
     s.draw(&moved);
     assert_eq!(counts(&s).0, tiles + 1, "a changed backdrop is blurred again");
 }
+
+/// A page bar's own (unshared) glass, drawn over the cards and blurred again every frame the
+/// page scrolls, does not cost the cards their kept glass: the bar's tile is laid clear of the
+/// shared one, and its blur keeps what the pyramid holds.
+#[test]
+fn gpu_a_bar_blurred_each_frame_over_the_cards_keeps_their_still_glass() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut s = scene(&gpu);
+    let counts = |s: &Scene<'_>| {
+        let b = s.renderer.backdrop_blur.as_ref().unwrap();
+        (
+            b.encoded_tiles.load(std::sync::atomic::Ordering::Relaxed),
+            b.reused_shared.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    };
+    let scrolled = |dy: f32| {
+        let mut v = column(true);
+        for i in v.iter_mut().skip(2) { i.rect[1] -= dy; }
+        v.push(blur_inst([0.0, 0.0, 320.0, 30.0], 8.0, false));
+        v
+    };
+    s.draw(&scrolled(0.0));
+    let (tiles, reused) = counts(&s);
+    for (k, dy) in [3.0, 7.0, 12.0].into_iter().enumerate() {
+        let px = s.draw(&scrolled(dy));
+        let (now_tiles, now_reused) = counts(&s);
+        assert_eq!(now_tiles, tiles + k as u64 + 1, "only the bar is blurred again ({dy} px)");
+        assert_eq!(now_reused, reused + k as u64 + 1, "the cards drew from the kept pyramid ({dy} px)");
+        let mut fresh = scene(&gpu);
+        assert_eq!(px, fresh.draw(&scrolled(dy)), "the kept glass is the glass a fresh frame draws ({dy} px)");
+    }
+}

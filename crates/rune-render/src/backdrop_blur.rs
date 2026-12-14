@@ -190,14 +190,16 @@ pub struct Pyramid {
 }
 
 /// The shared backdrop last blurred whole into the pyramid: what was drawn under it
-/// ([`BackdropBlur::shared_now`]'s key), the plan it was laid out on, and the pyramid epoch that
-/// holds it. A later frame whose key matches and whose shared records fit inside `plan` samples
+/// ([`BackdropBlur::shared_now`]'s key), the plan it was laid out on, and the pyramid (its
+/// generation) and format that hold it. No other batch blurs over the shared tile (they are laid
+/// below it), so it holds until the pyramid is rebuilt. A later frame whose key matches and whose shared records fit inside `plan` samples
 /// it again with no copy and no pyramid: a transcript scrolling over a still wallpaper.
 #[derive(Clone, Copy, Debug)]
 pub struct SharedCache {
     pub key: u64,
     pub plan: plan::Plan,
-    pub epoch: u64,
+    pub generation: u64,
+    pub format: wgpu::TextureFormat,
 }
 
 pub struct BackdropBlur {
@@ -546,19 +548,18 @@ impl BackdropBlur {
         let Some((_, true)) = self.shared_now else { return false };
         let Some(pyramid) = &self.pyramid else { return false };
         let Some(cache) = *self.shared_cache.lock().unwrap_or_else(|e| e.into_inner()) else { return false };
-        let guard = pyramid.encoded.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().is_some_and(|enc| !enc.in_layer && enc.format == format && enc.epoch == cache.epoch)
+        cache.generation == pyramid.generation && cache.format == format
     }
 
     /// After a shared batch was blurred whole into the pyramid: remember what it holds, so a
     /// frame with the same backdrop draws from it again ([`SharedCache`]). A batch blurred for
     /// part of the window (a damaged frame) or without a key is not kept.
-    fn note_shared_encoded(&self, whole: bool) {
-        let epoch = self.pyramid.as_ref().and_then(|p| {
-            p.encoded.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|e| e.epoch)
-        });
-        let cache = match (whole, self.shared_now, self.shared_plan, epoch) {
-            (true, Some((key, _)), Some(plan), Some(epoch)) => Some(SharedCache { key, plan, epoch }),
+    fn note_shared_encoded(&self, whole: bool, format: wgpu::TextureFormat) {
+        let generation = self.pyramid.as_ref().map(|p| p.generation);
+        let cache = match (whole, self.shared_now, self.shared_plan, generation) {
+            (true, Some((key, _)), Some(plan), Some(generation)) => {
+                Some(SharedCache { key, plan, generation, format })
+            }
             _ => None,
         };
         *self.shared_cache.lock().unwrap_or_else(|e| e.into_inner()) = cache;
@@ -567,7 +568,16 @@ impl BackdropBlur {
     /// Records one down pass and one up pass per mip level across all `members` of a batch,
     /// scissoring each member to its disjoint tile inside the shared pyramid texture.
     /// Returns `true` when the batch was encoded, or `false` when encoding was skipped.
-    fn encode_batch(&self, encoder: &mut wgpu::CommandEncoder, format: wgpu::TextureFormat, in_layer: bool, members: &[u32]) -> bool {
+    /// `keep` loads what the pyramid holds instead of clearing it, so a shared tile kept for the
+    /// next frame survives another batch's blur (laid below it).
+    fn encode_batch(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        format: wgpu::TextureFormat,
+        in_layer: bool,
+        members: &[u32],
+        keep: bool,
+    ) -> bool {
         let Some(pyramid) = &self.pyramid else {
             if crate::gpu_log_enabled() {
                 log_encode_batch_fallback("missing pyramid", format, in_layer, &self.first, members.len());
@@ -586,15 +596,21 @@ impl BackdropBlur {
             }
             return false;
         };
-        fn open_pass<'e>(encoder: &'e mut wgpu::CommandEncoder, dst: &wgpu::TextureView) -> wgpu::RenderPass<'e> {
+        let load = if keep { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) };
+        fn open_pass<'e>(
+            encoder: &'e mut wgpu::CommandEncoder,
+            dst: &wgpu::TextureView,
+            load: wgpu::LoadOp<wgpu::Color>,
+        ) -> wgpu::RenderPass<'e> {
             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("backdrop blur"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: dst,
                     depth_slice: None,
                     resolve_target: None,
-                    // Taps never read past each tile's scissor, so nothing outside needs loading.
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    // Taps never read past each tile's scissor, so nothing outside needs loading,
+                    // unless another tile in the pyramid is kept (`keep`).
+                    ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -616,7 +632,7 @@ impl BackdropBlur {
         let members_all = members;
         let members = &tiles[..];
         for m in 0..=max_n {
-            let mut pass = open_pass(encoder, &pyramid.down[m]);
+            let mut pass = open_pass(encoder, &pyramid.down[m], load);
             pass.set_pipeline(&self.warmed.down);
             let bind = if m == 0 { first } else { &pyramid.down_binds[m - 1] };
             let uniform = if m == 0 { MIPS as usize } else { m };
@@ -634,7 +650,7 @@ impl BackdropBlur {
         }
         for m in (0..max_n).rev() {
             let (from_down, from_up) = &pyramid.up_binds[m];
-            let mut pass = open_pass(encoder, &pyramid.up[m]);
+            let mut pass = open_pass(encoder, &pyramid.up[m], load);
             pass.set_pipeline(&self.warmed.up);
             for &idx in members {
                 let record = &self.records[idx as usize];
