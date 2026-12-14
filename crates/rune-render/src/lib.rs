@@ -434,6 +434,13 @@ impl Renderer {
         self.prefer_backdrop_blit = prefer;
     }
 
+    /// The texture of image page `page` (`ImageAtlas`'s `Placed::page`), as last uploaded: an
+    /// effect samples a picture from it rather than from a copy of the frame. `None` before it
+    /// is uploaded.
+    pub fn image_page_texture(&self, page: usize) -> Option<wgpu::Texture> {
+        self.images.get(page)?.as_ref().map(|(texture, _)| AsRef::<wgpu::Texture>::as_ref(texture).clone())
+    }
+
     /// Whether the window's frame targets can be sampled (`TEXTURE_BINDING`) at the prepared
     /// viewport's size: then a backdrop blur in the window's frame pass reads the target itself
     /// at its split, and no texture is copied (`ActivePass::split_direct`). A host sets it when

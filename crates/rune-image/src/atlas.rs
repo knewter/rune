@@ -240,6 +240,25 @@ impl ImageAtlas {
         self.gpu_device_key
     }
 
+    /// Where `pixels` lies for the frame being drawn -- its page and texel rect, the largest of
+    /// its levels this frame's own placing drew -- for a caller that samples the page itself (an
+    /// effect reading the picture beneath it, in place of a copy of the frame). Places nothing.
+    /// `None` when it was not drawn.
+    pub fn placed_now(&self, pixels: &Pixels) -> Option<Placed> {
+        (0..16)
+            .filter_map(|level| self.slots.get(&(pixels.id, level)))
+            .filter(|s| (s.touched || s.shown) && s.generation != 0)
+            .max_by_key(|s| s.area())
+            .map(|s| Placed {
+                rect: [s.x, s.y, s.w, s.h],
+                page: s.page,
+                premultiplied: false,
+                gamut: s.gamut,
+                linear: false,
+                opaque: false,
+            })
+    }
+
     /// The atlas origin and size of `pixels`, copying a new frame in when it changed. None while
     /// it's empty or doesn't fit.
     pub fn place(&mut self, pixels: &Pixels, drawn: [f32; 2]) -> Option<Placed> {

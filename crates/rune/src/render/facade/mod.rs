@@ -252,6 +252,12 @@ impl Renderer {
         self.core.set_backdrop_reads_target(reads);
     }
 
+    /// The texture of image page `page` (`ImageAtlas::placed_now`'s page): an effect samples a
+    /// picture from it in place of a copy of the frame. `None` before it is uploaded.
+    pub fn image_page_texture(&self, page: usize) -> Option<wgpu::Texture> {
+        self.core.image_page_texture(page)
+    }
+
     pub(crate) fn set_backdrop_filters(&mut self, filters: &[BackdropFilterDraw]) {
         self.core.set_backdrop_filters(filters);
     }
