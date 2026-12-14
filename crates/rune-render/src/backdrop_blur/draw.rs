@@ -202,7 +202,7 @@ impl Renderer {
         }
         blur.shared_now = shared_key.map(|key| (key, kept.is_some()));
         blur.shared_plan = kept.or(union);
-        let groups = plan::plan_batches(
+        let mut groups = plan::plan_batches(
             &inputs,
             instances,
             &surface_positions,
@@ -211,6 +211,28 @@ impl Renderer {
             max_area,
             |begin| layers.layer_step_at(begin),
         );
+        // The shared tile is kept from frame to frame, so no other batch may blur over it: every
+        // other batch's tiles are laid below it (a page bar's own glass, blurred every frame it
+        // scrolls, would otherwise overwrite it). A layer's batch keeps its tiles at the origin
+        // (`composite_within_viewport`), so with one the shared backdrop is not kept that frame.
+        let shared_group = groups.iter().position(|g| inputs[g.members[0]].shared);
+        let mut shifted = false;
+        if let Some(si) = shared_group {
+            let shift = groups[si].total_size[1] + STEP;
+            let fits = groups.iter().enumerate().all(|(gi, g)| {
+                gi == si || (inputs[g.members[0]].target.is_none() && g.total_size[1] + shift <= max_dim)
+            });
+            if fits {
+                for (gi, g) in groups.iter_mut().enumerate() {
+                    if gi == si { continue; }
+                    for t in &mut g.tiles { t.tile_origin[1] += shift; }
+                    g.total_size[1] += shift;
+                }
+                shifted = groups.len() > 1;
+            } else {
+                blur.shared_now = None;
+            }
+        }
         let mut need = [STEP; 2];
         for g in &groups {
             need[0] = need[0].max(g.total_size[0]);
@@ -255,7 +277,8 @@ impl Renderer {
         let mut filtered: Vec<(usize, BackdropCompositeUniform)> = Vec::new();
         for (batch_idx, group) in groups.iter().enumerate() {
             // A shared batch's members are one tile, laid out as a single record's.
-            let batched = group.members.len() > 1 && !inputs[group.members[0]].shared;
+            // Laid below the shared tile, a batch of one honours its tile's place too.
+            let batched = !inputs[group.members[0]].shared && (group.members.len() > 1 || shifted);
             for (&input_idx, &tile) in group.members.iter().zip(&group.tiles) {
                 let inp = inputs[input_idx];
                 let batch_pos = blur.batch_members.len() as u32;
@@ -444,6 +467,8 @@ impl Renderer {
                     target.is_some(),
                     Some(regions),
                     |encoder, backdrop| {
+                        // This frame's shared tile may be kept for the next: another batch keeps it.
+                        let keep = !record.shared && blur.shared_now.is_some();
                         encoded = blur.encode_batch(
                             encoder,
                             &self.layers.encode_tracker,
@@ -453,6 +478,7 @@ impl Renderer {
                             clear_bits,
                             prefix_sig,
                             ctx,
+                            keep,
                         );
                     },
                 )
@@ -491,7 +517,7 @@ impl Renderer {
                 return;
             }
             if record.shared {
-                blur.note_shared_encoded(target.is_none() && pass.bound().is_none());
+                blur.note_shared_encoded(target.is_none() && pass.bound().is_none(), format);
             }
             pass.set_blur_batch(Some(record.batch));
         }

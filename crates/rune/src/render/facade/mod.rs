@@ -235,6 +235,15 @@ impl Renderer {
     }
 
     #[inline]
+    /// Hands the renderer what `rt`'s last frame painted beside its instances -- element
+    /// shaders, layer masks, motion and scroll-fade blurs, drop shadows and backdrop colour
+    /// filters -- as a window's frame loop does before its compositor runs. For a caller that
+    /// drives a [`Compositor`](crate::Compositor) itself (an offscreen capture): without it,
+    /// those draw as if the frame had none.
+    pub fn sync_runtime_slices<S: 'static>(&mut self, rt: &crate::Runtime<S>) {
+        crate::frame::host_step::sync_effect_slices(self, rt.core());
+    }
+
     pub(crate) fn set_backdrop_filters(&mut self, filters: &[BackdropFilterDraw]) {
         self.core.set_backdrop_filters(filters);
     }
