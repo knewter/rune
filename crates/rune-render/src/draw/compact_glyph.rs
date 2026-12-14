@@ -469,6 +469,39 @@ pub fn should_coalesce_wide_span(span: &Range<usize>, excluded: &[Range<u32>]) -
     holes >= WIDE_COALESCE_MIN_HOLES && fragments >= WIDE_COALESCE_MIN_HOLES
 }
 
+/// Most skipped compact slots a wide write spans to join the fragments either side of them
+/// ([`for_each_wide_write`]): `512 * 128 B = 64 KiB` on unified-memory mobile GPUs, none elsewhere.
+///
+/// There each staged buffer copy is its own transfer job (on PowerVR a transfer-queue kick the
+/// kernel takes at `vkQueueSubmit`), costing about what staging and copying 64 KiB more does. A
+/// scrolling transcript of bubbles fragments its wide span at every message's text run, a dozen
+/// copies a frame; joined, it is one or two.
+pub const WIDE_MERGE_MAX_HOLE: usize = if cfg!(any(target_os = "android", target_os = "ios")) { 512 } else { 0 };
+
+/// Emits the wide writes of `range` around sorted, disjoint `excluded` ranges: each
+/// non-excluded subrange, joined with the next across a hole of at most `max_hole` slots, whose
+/// stale wide bytes are written along (nothing draws a skipped slot from the wide buffer).
+/// `max_hole == 0` emits exactly [`for_each_excluding`]'s subranges.
+pub fn for_each_wide_write(
+    range: Range<usize>,
+    excluded: &[Range<u32>],
+    max_hole: usize,
+    mut emit: impl FnMut(Range<usize>),
+) {
+    let mut open: Option<Range<usize>> = None;
+    for_each_excluding(range, excluded, |sub| match &mut open {
+        Some(o) if max_hole > 0 && sub.start - o.end <= max_hole => o.end = sub.end,
+        _ => {
+            if let Some(done) = open.replace(sub) {
+                emit(done);
+            }
+        }
+    });
+    if let Some(done) = open {
+        emit(done);
+    }
+}
+
 /// Emits every non-excluded subrange of `range` against sorted, disjoint `excluded` ranges.
 pub fn for_each_excluding(
     range: Range<usize>,

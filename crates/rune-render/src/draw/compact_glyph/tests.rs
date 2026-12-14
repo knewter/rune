@@ -744,3 +744,23 @@ fn compact_lifecycle_state_machine_transitions_and_cancels_in_flight_builds() {
         "WorkerDrain::drop must join queued threads"
     );
 }
+
+#[test]
+fn wide_writes_join_fragments_across_small_holes_only() {
+    use super::for_each_wide_write;
+    let excluded = [10u32..20, 22..600, 610..615];
+    let collect = |max_hole| {
+        let mut out = Vec::new();
+        for_each_wide_write(0..700, &excluded, max_hole, |r| out.push(r));
+        out
+    };
+    // No joining: exactly the fragments around every hole.
+    assert_eq!(collect(0), vec![0..10, 20..22, 600..610, 615..700]);
+    // A 10-slot hole joins, the 578-slot one does not.
+    assert_eq!(collect(10), vec![0..22, 600..700]);
+    assert_eq!(collect(578), vec![0..700]);
+    // A range inside one fragment is emitted unchanged.
+    let mut inner = Vec::new();
+    for_each_wide_write(601..605, &excluded, 512, |r| inner.push(r));
+    assert_eq!(inner, vec![601..605]);
+}
