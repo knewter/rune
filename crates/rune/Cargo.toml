@@ -29,6 +29,9 @@ cpu-boot = []
 # compressed vs ~1.19 MiB raw) and inflated lazily on first use. Disable when AppSpec::fonts
 # supplies the app's own fonts to omit the bytes completely.
 embedded-fonts = ["rune-text/embedded-fonts"]
+# Test probes an app's own GPU tests read, such as `Renderer::take_backdrop_copies`. Never for a
+# shipped build.
+test-hooks = ["rune-render/test-hooks"]
 # Web (`wasm32`): enable JS Promise Integration (JSPI) task fibers (`rune::task::start_runners`,
 # `rune::task::wait`, `rune::task::sleep`). Automatically compiled out when building with
 # `target_feature = "atomics"`, where `js-sys` omits `jspi_block_on_promise`. Off (for example with

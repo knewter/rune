@@ -13,7 +13,7 @@
 use bytemuck::Zeroable;
 
 use super::BACKDROP_SHARED_FILL;
-use crate::render::{Gpu, Instance, KIND_BACKDROP_BLUR, NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer};
+use crate::render::{Gpu, Instance, KIND_BACKDROP_BLUR, KIND_EFFECT, NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer};
 
 fn rect_inst(rect: [f32; 4], fill: [f32; 4]) -> Instance {
     Instance { rect, fill, clip: NO_CLIP, ..Zeroable::zeroed() }
@@ -180,6 +180,46 @@ fn gpu_a_still_backdrop_is_blurred_once_while_the_cards_scroll_over_it() {
     moved[1].fill = [0.0, 1.0, 0.0, 1.0];
     s.draw(&moved);
     assert_eq!(counts(&s).0, tiles + 1, "a changed backdrop is blurred again");
+}
+
+/// An effect slot under the cards (a shader's grid over the wallpaper) keeps their tile only on
+/// its compositor's word (`Renderer::set_effect_generation`): with none it is blurred again each
+/// frame; while the generation holds (a grid at rest, a kept still, motion reduced) the cards
+/// scroll over the one tile; a new generation (the grid moved) blurs it again.
+#[test]
+fn gpu_an_effect_under_the_cards_lets_their_tile_be_kept_only_while_it_is_still() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut s = scene(&gpu);
+    let tiles = |s: &Scene<'_>| s.renderer.backdrop_blur.as_ref().map_or(0, |b| b.encoded_tiles.load(std::sync::atomic::Ordering::Relaxed));
+    let scrolled = |dy: f32| {
+        let mut v = column(true);
+        let effect = Instance {
+            rect: [0.0, 0.0, 320.0, 240.0],
+            fill: [0.0, 0.0, 0.0, 1.0],
+            clip: NO_CLIP,
+            border: [7.0, 0.0, 0.0, 0.0],
+            params: [0.0, KIND_EFFECT, 0.0, 1.0],
+            ..Zeroable::zeroed()
+        };
+        v.insert(2, effect);
+        for i in v.iter_mut().skip(3) { i.rect[1] -= dy; }
+        v
+    };
+    s.draw(&scrolled(0.0));
+    let first = tiles(&s);
+    s.draw(&scrolled(3.0));
+    assert_eq!(tiles(&s), first + 1, "an effect that gave no word is blurred again");
+    s.renderer.set_effect_generation(Some(1));
+    s.draw(&scrolled(5.0));
+    let still = tiles(&s);
+    for dy in [7.0, 9.0] {
+        s.draw(&scrolled(dy));
+        assert_eq!(tiles(&s), still, "a still effect's tile is kept while the cards scroll ({dy} px)");
+    }
+    s.renderer.set_effect_generation(Some(2));
+    s.draw(&scrolled(11.0));
+    assert_eq!(tiles(&s), still + 1, "an effect that moved is blurred again");
+    assert!(!s.copied(), "nothing was copied");
 }
 
 /// A page bar's own glass, over the cards, blurs what was drawn beneath it: the rows passing
