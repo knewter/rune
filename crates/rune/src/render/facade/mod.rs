@@ -246,10 +246,24 @@ impl Renderer {
         self.core.set_backdrop_reads_target(reads);
     }
 
+    /// The compositor's change signal for its effect slots (`rune_render`'s
+    /// `Renderer::set_effect_generation`): the same number, the same pixels for the same
+    /// instances, so a still effect lets a shared backdrop blur over it be reused.
+    pub fn set_effect_generation(&mut self, generation: Option<u64>) {
+        self.core.set_effect_generation(generation);
+    }
+
     /// The texture of image page `page` (`ImageAtlas::placed_now`'s page): an effect samples a
     /// picture from it in place of a copy of the frame. `None` before it is uploaded.
     pub fn image_page_texture(&self, page: usize) -> Option<wgpu::Texture> {
         self.core.image_page_texture(page)
+    }
+
+    /// How many backdrop textures a frame target was copied into since the last call.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn take_backdrop_copies(&self) -> usize {
+        self.core.take_backdrop_copies()
     }
 
     pub(crate) fn set_backdrop_filters(&mut self, filters: &[BackdropFilterDraw]) {

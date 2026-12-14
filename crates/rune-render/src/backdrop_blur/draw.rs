@@ -638,7 +638,7 @@ impl Renderer {
                         | Kind::Dashed
                         | Kind::Radial
                 )
-            )
+            ) || (i.kind() == Some(Kind::Effect) && self.effect_generation.is_some())
         };
         if !prefix.iter().all(still) || surface_positions.iter().any(|&p| p <= first) {
             return None;
@@ -646,6 +646,11 @@ impl Renderer {
         let mut h = rune_motion::Fx::default();
         bytemuck::cast_slice::<Instance, u8>(prefix).hash(&mut h);
         (vw, vh, self.layers.image_content_gen, self.uploads.atlas_resets, self.layers.binding_generation()).hash(&mut h);
+        // An effect in the prefix is the same pixels only while its compositor's generation
+        // holds (`Renderer::set_effect_generation`).
+        if prefix.iter().any(|i| i.kind() == Some(Kind::Effect)) {
+            self.effect_generation.hash(&mut h);
+        }
         Some(h.finish())
     }
 }

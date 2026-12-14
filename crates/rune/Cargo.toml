@@ -12,6 +12,9 @@ default = ["accessibility", "dbus", "embedded-fonts", "hunspell", "jspi", "macos
 # to when the app registers none. Disable when AppSpec::fonts supplies the app's own fonts to omit
 # the bytes (about 1.25 MB native).
 embedded-fonts = ["rune-text/embedded-fonts"]
+# Test probes an app's own GPU tests read, such as `Renderer::take_backdrop_copies`. Never for a
+# shipped build.
+test-hooks = ["rune-render/test-hooks"]
 # Web (`wasm32`): enable JS Promise Integration (JSPI) task fibers (`rune::task::start_runners`,
 # `rune::task::wait`, `rune::task::sleep`). Automatically compiled out when building with
 # `target_feature = "atomics"`, where `js-sys` omits `jspi_block_on_promise`. Off (for example with

@@ -370,6 +370,7 @@ macro_rules! def_renderer {
             $vis device_key: DeviceKey,
             $vis prefer_backdrop_blit: bool,
             $vis backdrop_reads_target: bool,
+            $vis effect_generation: Option<u64>,
             $vis host_hooks: Option<Arc<dyn host::HostDeviceHooks>>,
             $vis max_texture_dim: u32,
             $vis clear_quad: std::sync::OnceLock<rune_staging::OwnedBuffer>,
@@ -412,6 +413,18 @@ impl Renderer {
         self.images.get(page)?.as_ref().map(|(texture, _)| AsRef::<wgpu::Texture>::as_ref(texture).clone())
     }
 
+    /// How many backdrop textures were filled by a copy of a frame target since the last call,
+    /// forgetting them: a test proves a frame drew its glass and effects without one.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn take_backdrop_copies(&self) -> usize {
+        self.backdrops
+            .iter()
+            .filter(|backdrop| backdrop.last_copy.get().is_some())
+            .inspect(|backdrop| backdrop.last_copy.clear())
+            .count()
+    }
+
     /// Whether the window's frame targets can be sampled (`TEXTURE_BINDING`) at the prepared
     /// viewport's size: then a backdrop blur in the window's frame pass reads the target itself
     /// at its split, and no texture is copied (`ActivePass::split_direct`). A host sets it when
@@ -419,6 +432,16 @@ impl Renderer {
     #[inline]
     pub fn set_backdrop_reads_target(&mut self, reads: bool) {
         self.backdrop_reads_target = reads;
+    }
+
+    /// The app's word that every effect slot its compositor paints draws the same pixels, for
+    /// the same instances and the same frame beneath, for as long as `generation` holds; the
+    /// compositor moves it on whenever its output may change (time, uniforms, inputs). With one,
+    /// a frame's effect stops refusing the reuse of a shared backdrop blur laid over it
+    /// (`shared_backdrop_key`); `None`, the default, says nothing and every effect refuses it.
+    #[inline]
+    pub fn set_effect_generation(&mut self, generation: Option<u64>) {
+        self.effect_generation = generation;
     }
 
     #[doc(hidden)]
