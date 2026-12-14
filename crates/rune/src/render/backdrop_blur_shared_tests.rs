@@ -2,6 +2,11 @@
 //! blurs one copy of the frame, taken where the first is drawn, over the union of their regions,
 //! once, and live: the glass follows a backdrop that changes. The planner's own tests are
 //! `rune-render`'s `backdrop_blur/plan/batches_shared_tests.rs`.
+//!
+//! These tests are the drawn form of the two ordering rules on `plan_batches`: the first
+//! shared record is a barrier nothing crosses (what was drawn before it is in every card's
+//! glass, what was drawn after it is in none), and a card stays under its own words. A change
+//! that reorders instances (grouping them by pipeline kind, say) keeps them green.
 use bytemuck::Zeroable;
 
 use super::BACKDROP_SHARED_FILL;
@@ -90,6 +95,9 @@ fn gpu_shared_cards_blur_the_backdrop_once_and_not_each_others_words() {
     assert!(seam[0] > 60 && seam[2] > 60, "the backdrop blurred across the seam: {seam:?}");
     // Just above the second card's words, inside it: the first card's words (y 60..74) sit
     // within its reach but are not in its glass. An ordinary blur sees them.
+    // A card precedes its own words: the first card's words (y 60..74) stand on its glass.
+    let words = s.px(&px, 80, 67);
+    assert!(words.iter().take(3).all(|c| *c > 240), "the first card's words are over its glass: {words:?}");
     let near = s.px(&px, 80, 88);
     assert!(near[1] < 40, "no white from the card above in the shared glass: {near:?}");
     let plain = s.draw(&column(false));
