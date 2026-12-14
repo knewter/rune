@@ -1,3 +1,5 @@
+use std::hash::{Hash, Hasher};
+
 use super::*;
 
 impl Renderer {
@@ -68,6 +70,8 @@ impl Renderer {
             b.batch_regions.clear();
             b.prepared_prefix_sig = None;
             b.prev_unsubmitted_flush = unsubmitted_flush;
+            b.shared_now = None;
+            b.shared_plan = None;
         }
         let any = vw > 0
             && vh > 0
@@ -125,6 +129,7 @@ impl Renderer {
         if let Some(s) = &self.surfaces {
             surface_positions.extend((0..s.len()).map(|i| s.before_instance(i)));
         }
+        let shared_key = self.shared_backdrop_key(&inputs, instances, &surface_positions, (vw, vh));
         let staging = self.uploads.staging(device, queue);
         let layer_fmt = self.layer_format();
         if self.backdrop_blur.is_none() {
@@ -177,6 +182,26 @@ impl Renderer {
             blur.sync_cpu_gauge();
             return;
         }
+        // A shared backdrop an earlier frame blurred, with the same picture under it and room for
+        // every shared record this frame: lay them out on its plan and sample it again.
+        let union = inputs.iter().find(|inp| inp.shared).map(|inp| inp.plan);
+        let kept = shared_key.zip(union).and_then(|(key, now)| {
+            let cache = (*blur.shared_cache.get_mut().unwrap_or_else(|e| e.into_inner()))?;
+            let (was, r) = (cache.plan, now.region);
+            (cache.key == key
+                && was.levels == now.levels
+                && was.share.to_bits() == now.share.to_bits()
+                && was.region[0] <= r[0]
+                && was.region[1] <= r[1]
+                && was.region[2] >= r[2]
+                && was.region[3] >= r[3])
+                .then_some(was)
+        });
+        if let Some(plan) = kept {
+            for inp in inputs.iter_mut().filter(|inp| inp.shared) { inp.plan = plan; }
+        }
+        blur.shared_now = shared_key.map(|key| (key, kept.is_some()));
+        blur.shared_plan = kept.or(union);
         let groups = plan::plan_batches(
             &inputs,
             instances,
@@ -221,6 +246,7 @@ impl Renderer {
                 batched: false,
                 filter_slot: None,
                 filter_preserves_alpha: true,
+                shared: false,
             },
         );
         blur.levels.clear();
@@ -249,6 +275,7 @@ impl Renderer {
                     batched,
                     filter_slot: None,
                     filter_preserves_alpha: true,
+                    shared: inp.shared,
                 };
                 blur.records[input_idx] = rec;
                 let place = write_record_uniforms(&mut blur.levels, &rec, inp.plan.share, pyramid_size, corner, held);
@@ -384,7 +411,18 @@ impl Renderer {
                 return;
             }
         }
-        if !reuse_cached && pass.blur_batch() != Some(record.batch) {
+        if !reuse_cached
+            && pass.blur_batch() != Some(record.batch)
+            && record.shared
+            && target.is_none()
+            && pass.bound().is_none()
+            && blur.shared_pyramid_current(format)
+        {
+            // The shared backdrop under this frame is the one the pyramid holds: no split.
+            #[cfg(any(test, feature = "test-hooks"))]
+            blur.reused_shared.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            pass.set_blur_batch(Some(record.batch));
+        } else if !reuse_cached && pass.blur_batch() != Some(record.batch) {
             let batch_end = blur.batches[record.batch as usize].end as usize;
             let start = record.batch_pos as usize;
             let members = &blur.batch_members[start..batch_end];
@@ -451,6 +489,9 @@ impl Renderer {
             }
             if !encoded {
                 return;
+            }
+            if record.shared {
+                blur.note_shared_encoded(target.is_none() && pass.bound().is_none());
             }
             pass.set_blur_batch(Some(record.batch));
         }
@@ -610,4 +651,46 @@ fn log_draw_filter_fallback(
             "rune: backdrop_blur degraded to fill-only ({reason}: at={at}, format={format:?}, in_layer={in_layer}, filter_slot={filter_slot})"
         )
     });
+}
+
+impl Renderer {
+    /// The key of what is drawn under this frame's shared backdrop blurs: every instance before
+    /// the first of them, byte for byte, with the image and glyph atlases' generations and the
+    /// viewport. `None` when it cannot stand for the picture: something before the first shared
+    /// record draws what its bytes do not hold (an effect slot, a layer, another backdrop blur,
+    /// a media surface), so that frame copies and blurs as it always did.
+    fn shared_backdrop_key(
+        &self,
+        inputs: &[plan::PreparedInput],
+        instances: &[Instance],
+        surface_positions: &[u32],
+        (vw, vh): (u32, u32),
+    ) -> Option<u64> {
+        let first = inputs.iter().filter(|inp| inp.shared).map(|inp| inp.at).min()?;
+        let prefix = instances.get(..first as usize)?;
+        let still = |i: &Instance| {
+            matches!(
+                i.kind(),
+                Some(
+                    Kind::Rect
+                        | Kind::Shadow
+                        | Kind::Glyph
+                        | Kind::Inset
+                        | Kind::Gradient
+                        | Kind::Segment
+                        | Kind::Triangle
+                        | Kind::Image
+                        | Kind::Dashed
+                        | Kind::Radial
+                )
+            )
+        };
+        if !prefix.iter().all(still) || surface_positions.iter().any(|&p| p <= first) {
+            return None;
+        }
+        let mut h = rune_motion::Fx::default();
+        bytemuck::cast_slice::<Instance, u8>(prefix).hash(&mut h);
+        (vw, vh, self.layers.image_content_gen, self.uploads.atlas_resets, self.layers.binding_generation()).hash(&mut h);
+        Some(h.finish())
+    }
 }

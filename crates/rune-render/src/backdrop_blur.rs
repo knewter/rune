@@ -138,6 +138,8 @@ pub struct Record {
     pub filter_slot: Option<usize>,
     /// Whether the active colour matrix leaves alpha unchanged (`a' == a`).
     pub filter_preserves_alpha: bool,
+    /// A shared record (`BackdropBlur::shared`) of the frame pass.
+    pub shared: bool,
 }
 
 impl Record {
@@ -216,6 +218,17 @@ pub struct Pyramid {
     pub encoded: std::sync::Mutex<Option<EncodedBatch>>,
 }
 
+/// The shared backdrop last blurred whole into the pyramid: what was drawn under it
+/// ([`BackdropBlur::shared_now`]'s key), the plan it was laid out on, and the pyramid epoch that
+/// holds it. A later frame whose key matches and whose shared records fit inside `plan` samples
+/// it again with no copy and no pyramid: a transcript scrolling over a still wallpaper.
+#[derive(Clone, Copy, Debug)]
+pub struct SharedCache {
+    pub key: u64,
+    pub plan: plan::Plan,
+    pub epoch: u64,
+}
+
 pub struct BackdropBlur {
     pub warmed: WarmedBackdropBlur,
     pub _dummy_texture: rune_staging::OwnedTexture,
@@ -248,6 +261,17 @@ pub struct BackdropBlur {
     /// Lazily allocated colour-matrix composite pipelines and uniforms (none on plain blurs).
     pub filter: Option<filter::BackdropFilterGpu>,
     pub cpu_gauge: procwatch::Lease,
+    /// This frame's shared backdrop: the key of what is drawn under it (`None` when it cannot be
+    /// keyed, e.g. an effect, layer or media surface is drawn before it) and whether
+    /// [`Self::shared_cache`] already holds it.
+    pub shared_now: Option<(u64, bool)>,
+    /// The plan this frame's shared records are laid out on.
+    pub shared_plan: Option<plan::Plan>,
+    /// The shared backdrop the pyramid holds, if any (set by the draw that blurred it).
+    pub shared_cache: std::sync::Mutex<Option<SharedCache>>,
+    /// Shared batches drawn from the pyramid as it was, with no copy and no blur, for tests.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub reused_shared: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "test-hooks"))]
     pub encoded_passes: std::sync::atomic::AtomicU64,
     /// Tiles blurred by encoded batches, for tests: a shared batch blurs one.
@@ -293,6 +317,9 @@ impl BackdropBlur {
             batch_regions: Vec::new(), inputs: Vec::new(), surface_positions: Vec::new(), levels: Vec::new(),
             prepared_prefix_sig: None, prepared_image_gen: 0, prev_unsubmitted_flush: false, filter: None,
             cpu_gauge: procwatch::Lease::empty(&BACKDROP_BLUR_CPU_GAUGE),
+            shared_now: None, shared_plan: None, shared_cache: std::sync::Mutex::new(None),
+            #[cfg(any(test, feature = "test-hooks"))]
+            reused_shared: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
             encoded_passes: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -331,6 +358,7 @@ impl BackdropBlur {
     /// bindings intact.
     pub fn drop_pyramid(&mut self) {
         self.pyramid = None;
+        *self.shared_cache.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(f) = &mut self.filter { f.drop_result(); }
         self.pyramid_retention = pass::BackdropRetention::Active;
         self.records = Vec::new();
@@ -608,6 +636,30 @@ impl BackdropBlur {
         }
         let key = record.cache_key();
         enc.records.binary_search_by_key(&key.at, |r| r.at).ok().is_some_and(|i| enc.records[i] == key)
+    }
+
+    /// Whether the pyramid still holds this frame's shared backdrop, blurred by an earlier frame
+    /// in `format` in the frame pass: then the shared batch is drawn from it with no split.
+    fn shared_pyramid_current(&self, format: wgpu::TextureFormat) -> bool {
+        let Some((_, true)) = self.shared_now else { return false };
+        let Some(pyramid) = &self.pyramid else { return false };
+        let Some(cache) = *self.shared_cache.lock().unwrap_or_else(|e| e.into_inner()) else { return false };
+        let guard = pyramid.encoded.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().is_some_and(|enc| !enc.in_layer && enc.format == format && enc.epoch == cache.epoch)
+    }
+
+    /// After a shared batch was blurred whole into the pyramid: remember what it holds, so a
+    /// frame with the same backdrop draws from it again ([`SharedCache`]). A batch blurred for
+    /// part of the window (a damaged frame) or without a key is not kept.
+    fn note_shared_encoded(&self, whole: bool) {
+        let epoch = self.pyramid.as_ref().and_then(|p| {
+            p.encoded.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|e| e.epoch)
+        });
+        let cache = match (whole, self.shared_now, self.shared_plan, epoch) {
+            (true, Some((key, _)), Some(plan), Some(epoch)) => Some(SharedCache { key, plan, epoch }),
+            _ => None,
+        };
+        *self.shared_cache.lock().unwrap_or_else(|e| e.into_inner()) = cache;
     }
 
     /// Records one down pass and one up pass per mip level across all `members` of a batch,

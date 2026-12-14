@@ -118,11 +118,49 @@ fn gpu_an_animated_backdrop_shows_through_the_shared_glass_changed() {
         v.push(blur_inst([20.0, 150.0, 280.0, 60.0], 8.0, true));
         v
     };
+    let reused = |s: &Scene<'_>| {
+        s.renderer.backdrop_blur.as_ref().map_or(0, |b| b.reused_shared.load(std::sync::atomic::Ordering::Relaxed))
+    };
     let a = s.draw(&frame(0.0));
     let b = s.draw(&frame(1.0));
+    assert_eq!(reused(&s), 0, "a backdrop that changed is copied and blurred again, never reused");
     for (x, y) in [(160, 80), (160, 180)] {
         let (pa, pb) = (s.px(&a, x, y), s.px(&b, x, y));
         assert!(pa[2] > 200 && pa[0] < 30, "frame one's glass is the blue backdrop: {pa:?}");
         assert!(pb[0] > 200 && pb[2] < 30, "frame two's glass is the red backdrop: {pb:?}");
     }
+}
+
+/// Cards scrolling over a still backdrop: the frame after the first blurs nothing. The pyramid
+/// the first frame made is sampled again, and the glass is what a fresh renderer draws.
+#[test]
+fn gpu_a_still_backdrop_is_blurred_once_while_the_cards_scroll_over_it() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut s = scene(&gpu);
+    let counts = |s: &Scene<'_>| {
+        let b = s.renderer.backdrop_blur.as_ref().unwrap();
+        (
+            b.encoded_tiles.load(std::sync::atomic::Ordering::Relaxed),
+            b.reused_shared.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    };
+    let scrolled = |dy: f32| {
+        let mut v = column(true);
+        for i in v.iter_mut().skip(2) { i.rect[1] -= dy; }
+        v
+    };
+    s.draw(&scrolled(0.0));
+    let (tiles, reused) = counts(&s);
+    for dy in [3.0, 7.0, 12.0] {
+        let px = s.draw(&scrolled(dy));
+        assert_eq!(counts(&s).0, tiles, "no blur while only the cards move ({dy} px)");
+        let mut fresh = scene(&gpu);
+        assert_eq!(px, fresh.draw(&scrolled(dy)), "the kept glass is the glass a fresh frame draws ({dy} px)");
+    }
+    assert_eq!(counts(&s).1, reused + 3, "three frames drew from the kept pyramid");
+    // The backdrop under the cards changes: blurred again.
+    let mut moved = scrolled(12.0);
+    moved[1].fill = [0.0, 1.0, 0.0, 1.0];
+    s.draw(&moved);
+    assert_eq!(counts(&s).0, tiles + 1, "a changed backdrop is blurred again");
 }
