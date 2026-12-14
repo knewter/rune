@@ -142,6 +142,20 @@ fn gap_touches_region(
 /// Shared records (`PreparedInput::shared`, all in the frame pass, each planned as the union of
 /// their regions) are one batch whatever is drawn between them: one split where the first is
 /// drawn, one tile, one pyramid, and a composite apiece.
+///
+/// Anything that reorders instances before or while they are drawn (grouping by pipeline kind
+/// to cut draw calls, say) must keep two rules for shared records, or the glass shows the wrong
+/// picture:
+///
+/// 1. The first shared record is a barrier. The one copy is taken where it is drawn, so every
+///    instance before it stays before it (the glass must see everything under every card) and
+///    every instance after it stays after it (a card's glass must not see words drawn over the
+///    card above it). Nothing crosses that point in either direction.
+/// 2. A shared record's composite samples the blurred copy, not the live target, so it may move
+///    among later instances whose rects it does not overlap, but it must stay before every
+///    instance drawn over it: a card precedes its own words.
+///
+/// `rune`'s `render/backdrop_blur_shared_tests.rs` draws both rules on the GPU.
 pub fn plan_batches(
     inputs: &[PreparedInput],
     instances: &[Instance],
