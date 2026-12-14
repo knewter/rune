@@ -347,7 +347,12 @@ impl Occlusion {
         {
             self.rebuilds += 1;
         }
-        if instances.len() < 2 || instances.len() >= VISIBLE as usize {
+        // Mobile culls nothing: on a tiled GPU the scan of every instance each scroll frame cost
+        // the UI thread more than the fragments it saved.
+        if cfg!(any(target_os = "android", target_os = "ios"))
+            || instances.len() < 2
+            || instances.len() >= VISIBLE as usize
+        {
             return;
         }
 
