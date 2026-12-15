@@ -231,9 +231,14 @@ impl RuntimeCore {
                     } else {
                         0.0
                     };
-                    let nested_deficit = if self.motion.stacks.is_empty() {
-                        0.0
-                    } else {
+                    // Fork divergence from upstream #7230: the walk visits the scroll child's
+                    // whole subtree, and `scroll_overflow` runs up to three times a frame, so a
+                    // resting growth list (Dozer's chat list keeps one alive) paid for it on every
+                    // scrolled frame. A stack's presented height differs from its laid-out height
+                    // only while it moves or grows, so with every stack at rest the walk can only
+                    // return zero. Checking all stacks rather than those under `c` is the cheap
+                    // superset: finding which stacks sit under `c` is the walk itself.
+                    let walk = || {
                         crate::runtime::commit::apply::compute_nested_growth_deficit(
                             &self.tree.nodes,
                             self.commit.memo.present_len,
@@ -244,6 +249,18 @@ impl RuntimeCore {
                             c,
                         )
                         .0
+                    };
+                    let nested_deficit = if self.motion.stacks.is_empty() {
+                        0.0
+                    } else if self.motion.stacks.values().any(|s| s.moving || s.growing) {
+                        let d = walk();
+                        #[cfg(test)]
+                        overflow_probe::walked(d);
+                        d
+                    } else {
+                        #[cfg(test)]
+                        overflow_probe::skipped(walk());
+                        0.0
                     };
                     (f64::from(n.target[3] - n.target[1]) + extra - nested_deficit).max(0.0)
                 });
@@ -608,3 +625,30 @@ impl RuntimeCore {
         moving
     }
 }
+
+/// Test-only counters for `scroll_overflow`'s nested growth-deficit walk.
+#[cfg(test)]
+pub(in crate::runtime) mod overflow_probe {
+    use std::cell::Cell;
+    thread_local! {
+        /// Times `scroll_overflow` walked a scroll child's subtree for nested growth deficits.
+        pub(in crate::runtime) static WALKS: Cell<u64> = const { Cell::new(0) };
+        /// The largest deficit (absolute, points) a walk found.
+        pub(in crate::runtime) static WALKED_MAX: Cell<f64> = const { Cell::new(0.0) };
+        /// The largest deficit (absolute, points) a skipped walk would have found.
+        pub(in crate::runtime) static SKIPPED_MAX: Cell<f64> = const { Cell::new(0.0) };
+    }
+
+    pub(in crate::runtime) fn walked(d: f64) {
+        WALKS.with(|w| w.set(w.get() + 1));
+        WALKED_MAX.with(|m| m.set(m.get().max(d.abs())));
+    }
+
+    pub(in crate::runtime) fn skipped(d: f64) {
+        SKIPPED_MAX.with(|m| m.set(m.get().max(d.abs())));
+    }
+}
+
+#[cfg(test)]
+#[path = "scrolling_overflow_tests.rs"]
+mod overflow_tests;
