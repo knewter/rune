@@ -767,3 +767,40 @@ fn fold_limit_is_unbounded_for_pinned_stick_bottom_and_tolerates_one_pixel_snap_
         "truly offscreen row must cut to 70.0, got {lim_cut}"
     );
 }
+
+/// Fork pin (divergence from upstream #7230): an opening fold in a pinned stick_bottom scroll is
+/// still cut at its clip's bottom, so a tall opening at a pinned end carries at most the end
+/// sweep on its spring instead of lurching the whole fold past the reader. Shutting or reversing
+/// stays unbounded, as upstream requires.
+#[test]
+fn fold_limit_cuts_an_opening_fold_at_a_pinned_stick_bottom_end() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let stack = col()
+            .key("stack")
+            .w_full()
+            .growth(crate::GrowthSpec::default())
+            .child(el().key("spacer").w_full().h(300.0).fill(Color::WHITE))
+            .child(
+                el().key("fold")
+                    .w_full()
+                    .h(80.0)
+                    .fill(Color::WHITE)
+                    .fold_glide(Spring::new(0.20, 0.0)),
+            )
+            .child(el().key("after").w_full().h(100.0).fill(Color::WHITE));
+        col().key("vp").size(200.0, 280.0).scroll(ScrollSpec::stick_bottom()).child(stack)
+    }
+    let mut rt = Runtime::new((), view, (200.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("fold")).unwrap();
+    let id = rt.tree.nodes[idx].id;
+    let clip_bottom = rt.core().screen_clip_of_parent(rt.tree.nodes[idx].parent())[3] / rt.core().env.scale;
+    // The fold drew 30 pt past its clip's bottom: an opening is cut to the 50 pt that shows.
+    rt.core_mut().paint.drawn[idx] = [0.0, clip_bottom - 50.0, 200.0, 80.0];
+    let mut finder = paint_tracks::Finder::default();
+    let opening = rt.core().fold_limit_toward(id, idx, false, true, &mut finder);
+    assert!((opening - 50.0).abs() <= 1e-4, "an opening fold at a pinned end is cut at the clip, got {opening}");
+    let mut finder = paint_tracks::Finder::default();
+    let shutting = rt.core().fold_limit_toward(id, idx, false, false, &mut finder);
+    assert!(shutting.is_infinite(), "a shutting fold at a pinned end stays unbounded, got {shutting}");
+}

@@ -85,10 +85,24 @@ impl RuntimeCore {
         for (seen, h) in nothing.iter_mut().zip(&self.paint.inh_scratch) { *seen = !*seen || h.opacity < 1.0 / 512.0; }
     }
 
+    /// `fold_limit_toward` for a fold that is not opening (shutting, reversing or holding).
+    #[cfg(test)]
+    pub(in crate::runtime) fn fold_limit(&self, id: NodeId, hint: usize, held: bool, last: &mut paint_tracks::Finder) -> f32 {
+        self.fold_limit_toward(id, hint, held, false, last)
+    }
+
     /// How tall growth row `id` can be, in its own points, before its bottom passes the bottom
     /// of its clip (a scroll's viewport, the window), from where and how big it last drew
-    /// (`El::fold_glide`); unbounded before it draws.
-    pub(in crate::runtime) fn fold_limit(&self, id: NodeId, hint: usize, held: bool, last: &mut paint_tracks::Finder) -> f32 {
+    /// (`El::fold_glide`); unbounded before it draws. `opening`: its new height is above its
+    /// current target.
+    ///
+    /// Fork divergence from upstream #7230: upstream leaves every unheld fold in a pinned
+    /// stick_bottom scroll unbounded, so a tall fold opening at a pinned end sweeps its whole
+    /// height past the reader in a fifth of a second (a 7,000 pt turn lurches the transcript by
+    /// over 1,000 pt in a frame). The fork keeps upstream's guarantee for shutting and reversing
+    /// folds, which must never be cut at `dt = 0`, but still cuts an opening one at its clip's
+    /// bottom, so the spring carries at most the end sweep and the rest lands offscreen.
+    pub(in crate::runtime) fn fold_limit_toward(&self, id: NodeId, hint: usize, held: bool, opening: bool, last: &mut paint_tracks::Finder) -> f32 {
         if !self.tree.built || self.paint.drawn.len() != self.tree.nodes.len() { return f32::INFINITY; }
         let Some(h) = self.motion.grows.get(&id).map(|g| g.h).filter(|&h| h > 0.5) else { return f32::INFINITY };
         // During `apply`, `self.tree.nodes` holds the previous commit (matching `paint.drawn`)
@@ -117,7 +131,7 @@ impl RuntimeCore {
                         && self.scroll.scrolls.get(&self.tree.nodes[a].id)
                             .is_some_and(|st| st.pinned() && st.slack.height() == 0.0)
                 });
-            if pinned_scroll { return f32::INFINITY; }
+            if pinned_scroll && !opening { return f32::INFINITY; }
         }
         let d = self.paint.drawn[i];
         let k = d[3] / h;

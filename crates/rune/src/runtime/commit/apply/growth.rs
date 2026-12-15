@@ -355,7 +355,8 @@ impl RuntimeCore {
             }
             let duration = tx.motion.map_or(0.0, |m| m.spring().duration * 1.15);
             let hidden = nodes[j].glide.and_then(|_| self.fold_hidden_above(nodes, j, h));
-            let glide = nodes[j].glide.map(|s| (s, self.fold_limit(id, j, hidden.is_some(), &mut scratch.old_finder)));
+            let opening = self.motion.grows.get(&id).is_some_and(|g| h > g.target + 1e-4);
+            let glide = nodes[j].glide.map(|s| (s, self.fold_limit_toward(id, j, hidden.is_some(), opening, &mut scratch.old_finder)));
             if existed && !cut && !nodes[j].virtual_mount() && nodes[j].glide.is_some() && !self.motion.grows.contains_key(&id) { opened.push(id); }
             let node_k = if self.motion.time_scaled() { f64::from(self.scene.store().node_time_scale(id).max(0.0)) } else { 1.0 };
             let eff_k = f64::from(self.time_scale.max(0.0)) * node_k;
