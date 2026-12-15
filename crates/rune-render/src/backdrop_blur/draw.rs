@@ -104,8 +104,13 @@ impl Renderer {
         for (at, i) in &self.effects {
             if i.kind() != Some(Kind::BackdropBlur) { continue; }
             let Some((target, _)) = self.effect_target(*at) else { continue };
+            // An occluded blur is culled like any other; a shared one culled draws no glass, and
+            // the shared tile is planned and captured over the shared records still drawn.
             if target.is_none() && self.root_blur_occluded(*at, cull_root_blurs) { continue; }
-            let Some(mut plan) = plan_region(i, (vw, vh)) else { continue };
+            // A shared blur shares only in the window's frame pass; in a layer it is its own.
+            let shared = target.is_none() && super::is_shared(i);
+            let planned = if shared { plan::shared_plan(i, (vw, vh)) } else { plan_region(i, (vw, vh)) };
+            let Some(mut plan) = planned else { continue };
             if let Some(cap) = self.backdrop_max_levels
                 && plan.levels > cap
             {
@@ -118,8 +123,6 @@ impl Renderer {
                     plan::composite_within_viewport(i, origin, size, (vw, vh))
                 }
             };
-            // A shared blur shares only in the window's frame pass; in a layer it is its own.
-            let shared = target.is_none() && super::is_shared(i);
             inputs.push(plan::PreparedInput { at: *at, target, batchable, shared, plan });
         }
         // The shared records blur one tile over all their regions.

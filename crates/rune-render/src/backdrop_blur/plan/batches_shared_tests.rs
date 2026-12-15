@@ -2,7 +2,7 @@
 //! the frame pass is one batch over one tile, whatever is drawn between them.
 use bytemuck::Zeroable;
 
-use super::super::{PreparedInput, pack_area_limit, plan_region, union_plan};
+use super::super::{PreparedInput, pack_area_limit, plan_region, shared_plan, union_plan};
 use super::plan_batches;
 use crate::backdrop_blur::{BACKDROP_SHARED_FILL, is_shared};
 use crate::{Instance, KIND_BACKDROP_BLUR, NO_CLIP};
@@ -89,4 +89,25 @@ fn a_shared_blur_beside_an_ordinary_one_keeps_both() {
     assert_eq!(groups[0].members, vec![0, 1, 2]);
     assert_eq!(groups[1].members, vec![3]);
     assert!(!ins[3].shared);
+}
+
+/// Glass cards scrolling inside a transcript: the shared tile is the room their clip gives
+/// them, not where they are this frame, so a frame that only scrolls them keeps the tile it
+/// blurred (15 Dec, the Pixel 10: 22 re-blurs in one second of a transcript scroll, each
+/// because the cards' union had moved past the kept tile).
+#[test]
+fn scrolling_shared_blurs_inside_their_clip_keeps_one_tile() {
+    let vp = (320, 640);
+    let clip = [0.0, 80.0, 320.0, 560.0];
+    let tile = |scroll: f32| {
+        let cards = (0..4).map(|k| Instance { clip, ..blur_inst([16.0, 60.0 + k as f32 * 150.0 - scroll, 288.0, 120.0], 8.0, true) });
+        let plan = union_plan(cards.map(|c| shared_plan(&c, vp).unwrap())).unwrap();
+        (plan.levels, plan.region.map(f32::to_bits), plan.origin.map(f32::to_bits), plan.size)
+    };
+    for scroll in [3.0, 37.0, 75.0, 140.0] {
+        assert_eq!(tile(scroll), tile(0.0), "scrolled {scroll} px");
+    }
+    // A shared blur with no clip is planned on its own rectangle, as before.
+    let free = blur_inst([16.0, 60.0, 288.0, 120.0], 8.0, true);
+    assert_eq!(shared_plan(&free, vp).unwrap().region.map(f32::to_bits), plan_region(&free, vp).unwrap().region.map(f32::to_bits));
 }

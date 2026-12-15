@@ -109,6 +109,17 @@ pub fn plan_region(i: &Instance, viewport: (u32, u32)) -> Option<Plan> {
     Some(Plan { levels: n, share, region, origin, size })
 }
 
+/// The plan a shared backdrop blur (`BackdropBlur::shared`) adds to its pass's tile: the room
+/// its clip gives it (with the blur's reach, inside the viewport), not where it is this frame,
+/// so glass cards scrolling inside a transcript leave the tile where it was and the pass keeps
+/// it ([`union_plan`]). A record with no clip is planned on its own rectangle.
+pub fn shared_plan(i: &Instance, viewport: (u32, u32)) -> Option<Plan> {
+    let [x0, y0, x1, y1] = i.clip;
+    let clipped = [x0, y0, x1, y1].iter().all(|v| v.is_finite() && v.abs() < 1e5) && x1 > x0 && y1 > y0;
+    if !clipped { return plan_region(i, viewport); }
+    plan_region(&Instance { rect: [x0, y0, x1 - x0, y1 - y0], ..*i }, viewport)
+}
+
 /// One plan over the union of `plans`' regions at the deepest of their levels: the tile a pass's
 /// shared backdrop blurs (`BackdropBlur::shared`) once for every shared record in it, each of
 /// which composites its own part. `None` when `plans` is empty.
