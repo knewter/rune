@@ -158,10 +158,16 @@ pub fn rect_opaque_wgsl() -> &'static str { super::uber_wgsl::RECT_OPAQUE }
 pub fn rect_fast_wgsl() -> &'static str { super::uber_wgsl::RECT_FAST }
 
 /// Whether Vulkan pinned pipelines compile asynchronously for this adapter (hardware Vulkan on
-/// Android/Linux backed by `wgpu::PipelineCache`; skipped on CPU rasterizers and non-Vulkan).
+/// Linux backed by `wgpu::PipelineCache`; skipped on CPU rasterizers and non-Vulkan).
+///
+/// Android draws with the general pipeline: splitting spans by kind for pinned pipelines cost a
+/// Pixel 10 (PowerVR) four times the draws of a transcript scroll and 0.3 ms of main-thread time a
+/// frame, and the driver's high-priority workers preempted the UI thread three times as often.
 #[cfg_attr(not(any(target_os = "android", target_os = "linux", any(test, feature = "test-hooks"))), allow(dead_code))]
 pub const fn should_build_vulkan_pinned(backend: wgpu::Backend, device_type: wgpu::DeviceType) -> bool {
-    matches!(backend, wgpu::Backend::Vulkan) && !matches!(device_type, wgpu::DeviceType::Cpu)
+    !cfg!(target_os = "android")
+        && matches!(backend, wgpu::Backend::Vulkan)
+        && !matches!(device_type, wgpu::DeviceType::Cpu)
 }
 
 /// shader.wgsl's marker for the kind a fragment draws: -1, every kind.

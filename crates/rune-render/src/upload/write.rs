@@ -118,7 +118,7 @@ impl Renderer {
                     *scan,
                 );
             } else {
-                draw::compact_glyph::for_each_excluding(span.clone(), &new_skipped, |sub| {
+                draw::compact_glyph::for_each_wide_write(span.clone(), &new_skipped, draw::compact_glyph::WIDE_MERGE_MAX_HOLE, |sub| {
                     let sub_scan = if sub == *span {
                         *scan
                     } else if matches!(scan, SpanImageScan::ProvenNone) {

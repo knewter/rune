@@ -64,7 +64,12 @@ impl Renderer {
         if !self.compact_glyphs_enabled {
             return false;
         }
-        self.vertex_entry == "vs" && !self.compact_glyphs.is_unsupported()
+        // Mobile keeps glyphs in the wide stream: repacking the compact stream every scroll frame
+        // cost more main-thread time than its smaller upload saved, and its own buffer added a
+        // transfer per frame.
+        !cfg!(any(target_os = "android", target_os = "ios"))
+            && self.vertex_entry == "vs"
+            && !self.compact_glyphs.is_unsupported()
     }
 
     #[inline]

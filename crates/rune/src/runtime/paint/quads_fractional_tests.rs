@@ -14,7 +14,7 @@ fn instance_bytes<S>(rt: &Runtime<S>) -> Vec<u8> {
 
 /// Bit-exact comparison of all geometric and visual instance fields (excluding atlas shelf UV/page
 /// placement order, which may differ when `whole_piece` pre-rasterizes ahead of `vis_lines`).
-fn assert_instances_draw_bits_eq<S>(cached: &Runtime<S>, uncached: &Runtime<S>, ctx: &str) {
+pub(super) fn assert_instances_draw_bits_eq<S>(cached: &Runtime<S>, uncached: &Runtime<S>, ctx: &str) {
     assert_eq!(
         cached.instances.len(),
         uncached.instances.len(),

@@ -477,11 +477,18 @@ fn x_half_dist(origin_x: f32, rel: f32, gx: f32, ppem: f32, quarter_pens: bool) 
 /// `origin`:
 /// - `lead`: minimum `[x, y]` origin needed to keep every glyph pen in `lo..hi` non-negative;
 /// - `min_half_dist`: minimum `[x, y]` device-pixel clearance from any subpixel or half-integer
-///   rounding boundary (or `[0.0, 0.0]` when `tk != 1.0`, `raster != 1.0`, `quarter_pens` is
-///   unknown, or no visible glyphs exist);
+///   rounding boundary (or `[0.0, 0.0]` when the text is drawn magnified (`tk != raster`), its
+///   raster factor is not a finite positive number, `quarter_pens` is unknown, or no visible
+///   glyphs exist);
 /// - `dyadic_pens`: whether every emitted pen on `[x, y]` sits strictly on the exact `1/256`
 ///   dyadic grid within safe magnitude so exact `1/256`-grid integer shifts have zero `f32`
-///   addition rounding even if a pen lands on `.5`.
+///   addition rounding even if a pen lands on `.5` (only at `raster == 1.0`).
+///
+/// A text at rest in a scaled subtree (`tk == raster != 1.0`, a window drawn at a compact
+/// density) rasterizes at that factor, so its glyphs land where `rune_text`'s emitter puts them
+/// for `k = raster`: `origin_x + (rel + x) * k` and `round(origin_y + baseline * k) + y * k`.
+/// The clearances are measured on those same pens, so a whole-pixel scroll translates its cached
+/// quads exactly as it does at `k = 1`.
 pub(in crate::runtime::paint) fn band_pen_metrics(
     layout: &parley::Layout<crate::text::Ink>,
     (lo, hi): (usize, usize),
@@ -491,10 +498,12 @@ pub(in crate::runtime::paint) fn band_pen_metrics(
     quarter_pens: Option<bool>,
 ) -> ([f32; 2], [f32; 2], [bool; 2]) {
     let (mut min_x, mut min_y) = (0.0f32, 0.0f32);
-    let track_dist = tk == 1.0 && raster == 1.0 && quarter_pens.is_some();
+    let k = raster;
+    let unit = k == 1.0;
+    let track_dist = tk == raster && k.is_finite() && k > 0.0 && quarter_pens.is_some();
     let quarters = quarter_pens.unwrap_or(false);
     let (mut dist_x, mut dist_y) = (f64::INFINITY, f64::INFINITY);
-    let (mut dyadic_x, mut dyadic_y) = (track_dist, track_dist);
+    let (mut dyadic_x, mut dyadic_y) = (track_dist && unit, track_dist && unit);
     let mut any_glyph = false;
     for li in lo..hi {
         let Some(line) = layout.get(li) else {
@@ -504,11 +513,13 @@ pub(in crate::runtime::paint) fn band_pen_metrics(
             let parley::PositionedLayoutItem::GlyphRun(gr) = item else {
                 continue;
             };
-            let ppem = gr.run().font_size();
-            if crate::text::is_hidden_size(ppem) {
+            let run_ppem = gr.run().font_size();
+            if crate::text::is_hidden_size(run_ppem) {
                 continue;
             }
-            let base = gr.baseline();
+            // Pens, baseline and size as the emitter scales them for `k` (exact at `k = 1`).
+            let ppem = if unit { run_ppem } else { run_ppem * k };
+            let base = if unit { gr.baseline() } else { gr.baseline() * k };
             min_y = min_y.min(base - 0.5);
             let mut run_has_glyph = false;
             let mut rel = gr.offset();
@@ -523,13 +534,18 @@ pub(in crate::runtime::paint) fn band_pen_metrics(
             }
             let max_dx_pen = if ct_steps == 3.0 { 4_096.0 } else { 16_384.0 };
             for g in gr.glyphs() {
-                min_x = min_x.min(rel + g.x);
-                min_y = min_y.min(base + g.y - 0.5);
+                let (pen_x, gy) = if unit { (rel + g.x, g.y) } else { ((rel + g.x) * k, g.y * k) };
+                min_x = min_x.min(pen_x);
+                min_y = min_y.min(base + gy - 0.5);
                 if track_dist {
                     run_has_glyph = true;
                     any_glyph = true;
                     if dist_x > 0.0 {
-                        dist_x = dist_x.min(x_half_dist(origin[0], rel, g.x, ppem, quarters));
+                        dist_x = dist_x.min(if unit {
+                            x_half_dist(origin[0], rel, g.x, ppem, quarters)
+                        } else {
+                            x_half_dist(origin[0], 0.0, pen_x, ppem, quarters)
+                        });
                     }
                     if dyadic_x
                         && ((rel * 256.0).fract() != 0.0
@@ -539,9 +555,9 @@ pub(in crate::runtime::paint) fn band_pen_metrics(
                     {
                         dyadic_x = false;
                     }
-                    if g.y != 0.0 && g.y.fract() != 0.0 {
+                    if gy != 0.0 && gy.fract() != 0.0 {
                         if dist_y > 0.0 {
-                            dist_y = dist_y.min(y_half_dist(baseline + g.y));
+                            dist_y = dist_y.min(y_half_dist(baseline + gy));
                         }
                         if dyadic_y && ((g.y * 256.0).fract() != 0.0 || g.y.abs() >= 16_384.0) {
                             dyadic_y = false;
@@ -678,7 +694,10 @@ pub(super) fn translation_delta(
     if same_x && same_y && dc == [0.0, 0.0] {
         return Some([0.0, 0.0]);
     }
-    if instances.is_empty() || tk != 1.0 || raster != 1.0 {
+    // A text drawn magnified (`tk != raster`) places its glyphs by `tk / raster` about the
+    // origin: no translation keeps those. At rest under a scale (`tk == raster`) the pens were
+    // measured at that factor (`band_pen_metrics`).
+    if instances.is_empty() || tk != raster {
         return None;
     }
     let m = meta.margin;
