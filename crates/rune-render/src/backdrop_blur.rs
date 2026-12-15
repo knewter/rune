@@ -233,6 +233,19 @@ pub struct SharedCache {
     pub format: wgpu::TextureFormat,
 }
 
+/// An own (unshared) blur last blurred whole into the pyramid: the key of what was drawn under
+/// it and of its place in the pyramid ([`BackdropBlur::own_now`]), and the pyramid (its
+/// generation) and format that hold it. A later frame drawing the same picture under it, with
+/// the same layout, samples it again with no split and no pyramid: a composer's glass over a
+/// transcript at rest. A shader frame under it changes the key (`Renderer::set_effect_generation`),
+/// so what moved is blurred again.
+#[derive(Clone, Copy, Debug)]
+pub struct OwnCache {
+    pub key: u64,
+    pub generation: u64,
+    pub format: wgpu::TextureFormat,
+}
+
 pub struct BackdropBlur {
     pub warmed: WarmedBackdropBlur,
     pub _dummy_texture: rune_staging::OwnedTexture,
@@ -278,6 +291,16 @@ pub struct BackdropBlur {
     pub shared_plan: Option<plan::Plan>,
     /// The shared backdrop the pyramid holds, if any (set by the draw that blurred it).
     pub shared_cache: std::sync::Mutex<Option<SharedCache>>,
+    /// This frame's one own blur in the frame pass whose tile may be kept: its batch, the key of
+    /// what is drawn under it and where its tile lies, and whether [`Self::own_cache`] already
+    /// holds it. `None` when it cannot be keyed, or another batch's tile could overlap its tile
+    /// (two own blurs, or a layer's blur, which keeps its tiles at the origin).
+    pub own_now: Option<(u32, u64, bool)>,
+    /// The own blur the pyramid holds, if any (set by the draw that blurred it).
+    pub own_cache: std::sync::Mutex<Option<OwnCache>>,
+    /// Own batches drawn from the pyramid as it was, with no split and no blur, for tests.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub reused_own: std::sync::atomic::AtomicU64,
     /// Shared batches drawn from the pyramid as it was, with no copy and no blur, for tests.
     #[cfg(any(test, feature = "test-hooks"))]
     pub reused_shared: std::sync::atomic::AtomicU64,
@@ -338,6 +361,9 @@ impl BackdropBlur {
             prepared_prefix_sig: None, prepared_image_gen: 0, prev_unsubmitted_flush: false, filter: None,
             cpu_gauge: procwatch::Lease::empty(&BACKDROP_BLUR_CPU_GAUGE),
             shared_now: None, shared_plan: None, shared_cache: std::sync::Mutex::new(None),
+            own_now: None, own_cache: std::sync::Mutex::new(None),
+            #[cfg(any(test, feature = "test-hooks"))]
+            reused_own: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
             reused_shared: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -380,6 +406,7 @@ impl BackdropBlur {
     pub fn drop_pyramid(&mut self) {
         self.pyramid = None;
         *self.shared_cache.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.own_cache.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(f) = &mut self.filter { f.drop_result(); }
         self.pyramid_retention = pass::BackdropRetention::Active;
         self.records = Vec::new();
@@ -709,6 +736,27 @@ impl BackdropBlur {
             _ => None,
         };
         *self.shared_cache.lock().unwrap_or_else(|e| e.into_inner()) = cache;
+    }
+
+    /// Whether the pyramid still holds this frame's own blur of `batch`, blurred by an earlier
+    /// frame in `format` in the frame pass: then it is drawn from it with no split.
+    fn own_pyramid_current(&self, batch: u32, format: wgpu::TextureFormat) -> bool {
+        let Some((b, key, true)) = self.own_now else { return false };
+        let Some(pyramid) = &self.pyramid else { return false };
+        let Some(cache) = *self.own_cache.lock().unwrap_or_else(|e| e.into_inner()) else { return false };
+        b == batch && cache.key == key && cache.generation == pyramid.generation && cache.format == format
+    }
+
+    /// After this frame's keyed own batch was blurred into the pyramid: remember what it holds,
+    /// so a frame drawing the same picture under it draws from it again ([`OwnCache`]). A batch
+    /// blurred for part of the window (a damaged frame) is not kept.
+    fn note_own_encoded(&self, whole: bool, format: wgpu::TextureFormat) {
+        let generation = self.pyramid.as_ref().map(|p| p.generation);
+        let cache = match (whole, self.own_now, generation) {
+            (true, Some((_, key, _)), Some(generation)) => Some(OwnCache { key, generation, format }),
+            _ => None,
+        };
+        *self.own_cache.lock().unwrap_or_else(|e| e.into_inner()) = cache;
     }
 
     /// Records one down pass and one up pass per mip level across all `members` of a batch,
