@@ -371,13 +371,14 @@ impl<S: 'static> LayerHost<S> {
                 crate::WideColorBlend::Linear,
                 crate::WideColorDepth::Float16,
                 false,
+                None,
             )
         }
         .map_err(String::from)?;
         let mut host = Self::finish_android_host(
             core,
             spec,
-            state,
+            Box::new(state),
             size,
             scale,
             dark,

@@ -491,6 +491,9 @@ impl<S: 'static> FrameHost for PageDraw<'_, S> {
             animating: keep_ticking,
             wake_after_secs: embed_frame::wake_after_secs(rt),
             cpu_us: t0.elapsed().as_micros() as u64,
+            composing_only: false,
+            // Nothing was acquired or presented: the surface still shows this frame.
+            unchanged: true,
         };
         self.frame_scope.end();
         self.frame_reports.unchanged(self.target);
@@ -795,11 +798,15 @@ impl<S: 'static> FrameHost for PageDraw<'_, S> {
             || rt.has_pending_frame_captures()
             || rt.live_pending()
             || rt.text.async_fallbacks_ready();
+        // As `embed_frame`'s `settle`: only the compositor's own motion asked for the next frame.
+        let runtime_ticking = info.runtime_animating || rt.stale() || rt.has_pending_input() || rt.live_pending();
         self.summary = FrameSummary {
             drew: true,
             animating: keep_ticking,
             wake_after_secs: embed_frame::wake_after_secs(rt),
             cpu_us,
+            composing_only: info.animating && !runtime_ticking,
+            unchanged: false,
         };
     }
 }
