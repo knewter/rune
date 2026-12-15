@@ -429,15 +429,19 @@ fn hide_label_omits_empty_content_column_and_keeps_a11y_name() {
     assert_eq!(empty_desc_a11y["role"], "check-box");
     assert_eq!(empty_desc_a11y["name"], "Complete task");
 
-    // Hit area covers the 16×16 box and does not extend into the old 12pt phantom gap.
+    // Hit area covers the 16×16 box in its ring frame and does not extend into the old 12pt
+    // phantom gap: 4pt past the frame is inside that gap.
     let r = cb_hidden.rect;
-    rt.pointer_down(r[0] + 20.0, r[1] + 8.0);
-    rt.pointer_up(r[0] + 20.0, r[1] + 8.0);
+    let past = r[0] + r[2] + 4.0;
+    let mid = r[1] + r[3] / 2.0;
+    rt.pointer_down(past, mid);
+    rt.pointer_up(past, mid);
     rt.frame(2.0 / 60.0);
     assert_eq!(rt.state.toggles, 0, "click past 16pt box must not toggle checkbox");
 
-    rt.pointer_down(r[0] + 8.0, r[1] + 8.0);
-    rt.pointer_up(r[0] + 8.0, r[1] + 8.0);
+    let centre = r[0] + r[2] / 2.0;
+    rt.pointer_down(centre, mid);
+    rt.pointer_up(centre, mid);
     rt.frame(3.0 / 60.0);
     assert_eq!(rt.state.toggles, 1, "click on 16pt box toggles checkbox");
 }
