@@ -98,14 +98,19 @@ pub struct Level {
     /// Where the pyramid sits, in window device pixels: origin xy, extent zw. Level 0 of each
     /// slot carries it for the composite.
     pub place: [f32; 4],
+    /// The premultiplied tint a shared record's composite lays over its glass in the same draw
+    /// (level 0 only; zero draws the glass alone): the plain fill drawn right after it, folded
+    /// in by `prepare_backdrop_blur` (`folded_tint`) so the card is one draw, not two.
+    pub tint: [f32; 4],
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<Level>() == 64);
+    assert!(std::mem::size_of::<Level>() == 80);
     assert!(std::mem::offset_of!(Level, w) == 0);
     assert!(std::mem::offset_of!(Level, region) == 16);
     assert!(std::mem::offset_of!(Level, map) == 32);
     assert!(std::mem::offset_of!(Level, place) == 48);
+    assert!(std::mem::offset_of!(Level, tint) == 64);
 };
 
 static NEXT_PYRAMID_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -140,6 +145,9 @@ pub struct Record {
     pub filter_preserves_alpha: bool,
     /// A shared record (`BackdropBlur::shared`) of the frame pass.
     pub shared: bool,
+    /// Its composite also draws the plain fill right after it (`Level::tint`), so drawing it
+    /// skips that fill.
+    pub tinted: bool,
 }
 
 impl Record {
@@ -304,6 +312,9 @@ pub struct BackdropBlur {
     /// Shared batches drawn from the pyramid as it was, with no copy and no blur, for tests.
     #[cfg(any(test, feature = "test-hooks"))]
     pub reused_shared: std::sync::atomic::AtomicU64,
+    /// Shared records drawn with the fill after them folded in, one draw a card, for tests.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub folded_fills: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "test-hooks"))]
     pub encoded_passes: std::sync::atomic::AtomicU64,
     /// Tiles blurred by encoded batches, for tests: a shared batch blurs one.
@@ -366,6 +377,8 @@ impl BackdropBlur {
             reused_own: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
             reused_shared: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
+            folded_fills: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
             encoded_passes: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -1022,6 +1035,7 @@ pub(crate) fn write_record_uniforms(dst: &mut [u8], record: &Record, share: f32,
             region,
             map,
             place,
+            tint: [0.0; 4],
         };
         let at = (record.slot * SLOTS + m) * SLOT as usize;
         dst[at..at + std::mem::size_of::<Level>()].copy_from_slice(bytemuck::bytes_of(&level));

@@ -293,7 +293,7 @@ fn filter_composite_wgsl_validates_with_naga_and_matches_uniform_abi() {
         valid::{Capabilities, ValidationFlags, Validator},
     };
 
-    assert_eq!(size_of::<BackdropCompositeUniform>(), 96);
+    assert_eq!(size_of::<BackdropCompositeUniform>(), 112);
     assert!(align_of::<BackdropCompositeUniform>() <= 16);
 
     // Check packing & alpha-preservation classification.
@@ -344,6 +344,7 @@ fn filter_composite_wgsl_validates_with_naga_and_matches_uniform_abi() {
         ("b_row", offset_of!(BackdropCompositeUniform, b_row)),
         ("a_row", offset_of!(BackdropCompositeUniform, a_row)),
         ("bias", offset_of!(BackdropCompositeUniform, bias)),
+        ("tint", offset_of!(BackdropCompositeUniform, tint)),
     ]);
 
     // Verify vertex input @location(N) bindings agree with shader_consts.

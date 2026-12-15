@@ -20,6 +20,8 @@ mod backdrop_blur_suite {
     mod tests;
     #[path = "backdrop_blur_shared_tests.rs"]
     mod shared_tests;
+    #[path = "backdrop_blur_fold_tests.rs"]
+    mod fold_tests;
 }
 
 #[path = "."]

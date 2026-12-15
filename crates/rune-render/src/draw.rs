@@ -68,7 +68,10 @@ impl Renderer {
             self.draw_instances_inner(pass, format, cursor..*at + 1, target, range.end, unscaled);
             cursor = *at + 1;
             if instance.kind() == Some(Kind::BackdropBlur) {
-                self.draw_backdrop_blur(pass, format, *at, instance, target, range.end);
+                // A shared card's composite that drew its fill too: that fill is not drawn again.
+                if self.draw_backdrop_blur(pass, format, *at, instance, target, range.end, *at + 1 < range.end) {
+                    cursor = *at + 2;
+                }
                 continue;
             }
             let (origin, size) = self.target_frame(target);

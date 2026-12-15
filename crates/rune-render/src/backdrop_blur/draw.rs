@@ -305,6 +305,7 @@ impl Renderer {
                 filter_slot: None,
                 filter_preserves_alpha: true,
                 shared: false,
+                tinted: false,
             },
         );
         blur.levels.clear();
@@ -335,16 +336,27 @@ impl Renderer {
                     filter_slot: None,
                     filter_preserves_alpha: true,
                     shared: inp.shared,
+                    tinted: false,
                 };
+                let tint = inp
+                    .shared
+                    .then(|| folded_tint(instances.get(inp.at as usize)?, instances.get(inp.at as usize + 1)?))
+                    .flatten();
+                let rec = Record { tinted: tint.is_some(), ..rec };
                 blur.records[input_idx] = rec;
                 let place = write_record_uniforms(&mut blur.levels, &rec, inp.plan.share, pyramid_size, corner, held);
+                if let Some(tint) = tint {
+                    let at = rec.slot * SLOTS * SLOT as usize + std::mem::offset_of!(Level, tint);
+                    blur.levels[at..at + 16].copy_from_slice(bytemuck::bytes_of(&tint));
+                }
                 if !pending_filters.is_empty()
                     && instances.get(inp.at as usize).is_some_and(|inst| inst.params[2] == BACKDROP_FILTER_PARAM)
                     && let Ok(fi) = pending_filters.binary_search_by_key(&inp.at, |f| f.instance)
                 {
                     let draw = pending_filters[fi];
                     if draw.matrix.is_finite() && !draw.matrix.is_identity() {
-                        filtered.push((input_idx, BackdropCompositeUniform::from_matrix(place, draw.matrix)));
+                        let uniform = BackdropCompositeUniform::from_matrix(place, draw.matrix);
+                        filtered.push((input_idx, BackdropCompositeUniform { tint: tint.unwrap_or_default(), ..uniform }));
                     }
                 }
             }
@@ -417,7 +429,9 @@ impl Renderer {
     /// splits the pass once to copy and blur the remaining members of its batch, then composites
     /// this record inside its rounded rect and clip. Draws nothing (the element shows only its
     /// fill) when the pass can't be split, the record is fully occluded in this pass, or the record
-    /// wasn't prepared.
+    /// wasn't prepared. Returns whether it drew the plain fill right after the record as well
+    /// (`Record::tinted`), which the caller then skips; `fold_room` says that fill lies inside the
+    /// range being drawn.
     pub fn draw_backdrop_blur(
         &self,
         pass: &mut ActivePass<'_, '_>,
@@ -426,13 +440,15 @@ impl Renderer {
         instance: &Instance,
         target: Option<usize>,
         cull_end: u32,
-    ) {
+        fold_room: bool,
+    ) -> bool {
         if target.is_none()
             && !self.layer_has_shader(None)
             && self.layer_blend(None) != Blend::PlusLighter
             && self.uploads.occlusion.is_occluded_within(at, cull_end)
         {
-            return;
+            // Culled: the record's fill, folded or not, is drawn by the caller as a plain fill.
+            return false;
         }
         let Some(blur) = &self.backdrop_blur else {
             if crate::gpu_log_enabled()
@@ -441,7 +457,7 @@ impl Renderer {
             {
                 log_draw_fallback("backdrop_blur state missing", at, format, target.is_some());
             }
-            return;
+            return false;
         };
         let Ok(k) = blur.records.binary_search_by_key(&at, |r| r.at) else {
             if crate::gpu_log_enabled()
@@ -450,35 +466,42 @@ impl Renderer {
             {
                 log_draw_record_missing(at, format, target.is_some(), blur.records.len());
             }
-            return;
+            return false;
         };
         let record = &blur.records[k];
+        if record.tinted && !fold_room {
+            // The fill it folds in lies past this range: drawing it would lay its tint twice.
+            if crate::gpu_log_enabled() {
+                log_draw_fallback("folded fill outside the drawn range", at, format, target.is_some());
+            }
+            return false;
+        }
         let Some((_, composite)) = blur.warmed.composites.iter().find(|(f, _)| *f == format) else {
             if crate::gpu_log_enabled() {
                 log_draw_missing_composite(at, format, target.is_some(), &blur.warmed.composites);
             }
-            return;
+            return false;
         };
         let Some(pyramid) = &blur.pyramid else {
             if crate::gpu_log_enabled() {
                 log_draw_fallback("missing blur pyramid", at, format, target.is_some());
             }
-            return;
+            return false;
         };
         let (origin, size) = self.target_frame(target);
         let (r, c) = (instance.rect, instance.clip);
         let (rx0, ry0) = (r[0].max(c[0]), r[1].max(c[1]));
         let (rx1, ry1) = ((r[0] + r[2]).min(c[2]), (r[1] + r[3]).min(c[3]));
-        if !(rx1 > rx0 && ry1 > ry0) { return; }
+        if !(rx1 > rx0 && ry1 > ry0) { return false; }
         let edge = |v: f32, o: f32, max: u32| (v - o).clamp(0.0, max as f32) as u32;
         let (mut x0, mut y0) = (edge(rx0.floor(), origin[0], size[0]), edge(ry0.floor(), origin[1], size[1]));
         let (mut x1, mut y1) = (edge(rx1.ceil(), origin[0], size[0]), edge(ry1.ceil(), origin[1], size[1]));
-        if x1 <= x0 || y1 <= y0 { return; }
+        if x1 <= x0 || y1 <= y0 { return false; }
         let scope = pass.scissor();
         for [sx, sy, sw, sh] in [scope, pass.bound()].into_iter().flatten() {
             (x0, y0, x1, y1) = (x0.max(sx), y0.max(sy), x1.min(sx + sw), y1.min(sy + sh));
         }
-        if x1 <= x0 || y1 <= y0 { return; }
+        if x1 <= x0 || y1 <= y0 { return false; }
         let mut reuse_cached = false;
         if let Some(epoch) = pass.cached_blur_epoch() {
             let residency = if pass.is_owned() {
@@ -494,7 +517,7 @@ impl Renderer {
                 if crate::gpu_log_enabled() {
                     log_draw_epoch_mismatch(at, format, target.is_some(), epoch, blur);
                 }
-                return;
+                return false;
             }
         }
         if !reuse_cached
@@ -610,10 +633,10 @@ impl Renderer {
                         &self.backdrops,
                     );
                 }
-                return;
+                return false;
             }
             if !encoded {
-                return;
+                return false;
             }
             if record.shared {
                 blur.note_shared_encoded(target.is_none() && pass.bound().is_none(), format);
@@ -637,21 +660,21 @@ impl Renderer {
                     log_draw_filter_fallback("missing filter gpu state", at, format, target.is_some(), fslot);
                 }
                 pass.set_scissor(scope, size);
-                return;
+                return false;
             };
             let Some((_, fcomp)) = filter_gpu.composites.iter().find(|(f, _)| *f == format) else {
                 if crate::gpu_log_enabled() {
                     log_draw_filter_fallback("missing filter composite pipeline", at, format, target.is_some(), fslot);
                 }
                 pass.set_scissor(scope, size);
-                return;
+                return false;
             };
             let Some(fresult) = &filter_gpu.result else {
                 if crate::gpu_log_enabled() {
                     log_draw_filter_fallback("missing filter result bind", at, format, target.is_some(), fslot);
                 }
                 pass.set_scissor(scope, size);
-                return;
+                return false;
             };
             let foffset = [(fslot as u64 * SLOT) as u32];
             if target.is_none() && pass.is_opaque() && record.filter_preserves_alpha {
@@ -683,7 +706,33 @@ impl Renderer {
             pass.draw(0..4, at..at + 1);
         }
         pass.set_scissor(scope, size);
+        #[cfg(any(test, feature = "test-hooks"))]
+        if record.tinted {
+            blur.folded_fills.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        record.tinted
     }
+}
+
+/// The plain fill drawn right after a shared record over exactly its rounded rect, clip and
+/// fade, which the record's composite lays over its glass in the same draw (`Level::tint`): an
+/// upright, unsoftened, borderless rect of one premultiplied colour, returned; `None` for
+/// anything else, which keeps its own draw.
+pub(crate) fn folded_tint(record: &Instance, next: &Instance) -> Option<[f32; 4]> {
+    let fill = next.fill;
+    (next.kind() == Some(Kind::Rect)
+        && next.params[0] == 0.0
+        && next.params[2] == 0.0
+        && next.border == [0.0; 4]
+        && next.uv == [0.0; 4]
+        && next.rect == record.rect
+        && next.radii == record.radii
+        && next.clip == record.clip
+        && next.fade == record.fade
+        && fill.iter().all(|v| (0.0..=1.0).contains(v))
+        && fill[3] > 0.0
+        && fill[..3].iter().all(|&c| c <= fill[3]))
+    .then_some(fill)
 }
 
 #[cold]
