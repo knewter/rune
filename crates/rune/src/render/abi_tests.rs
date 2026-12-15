@@ -99,6 +99,7 @@ fn wgsl_uniform_and_storage_layouts_match_rust() {
         ("region", offset_of!(backdrop_blur::Level, region)),
         ("map", offset_of!(backdrop_blur::Level, map)),
         ("place", offset_of!(backdrop_blur::Level, place)),
+        ("tint", offset_of!(backdrop_blur::Level, tint)),
     ];
     let layer_blur_fields: &[(&str, usize)] = &[
         ("config", offset_of!(layer_blur::Uniforms, meta)),

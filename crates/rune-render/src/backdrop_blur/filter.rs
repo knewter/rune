@@ -44,7 +44,8 @@ impl BackdropFilterDraw {
 
 /// Uniform block bound at `@group(1) @binding(2)` by [`FILTER_COMPOSITE_WGSL`]:
 /// pyramid placement plus the 5×4 sRGB [`ColorMatrix`](rune_core::ColorMatrix) packed as six
-/// 16-byte std140/WGSL `vec4<f32>` fields (96 bytes total, fits inside one 256-byte [`SLOT`]).
+/// 16-byte std140/WGSL `vec4<f32>` fields and the folded fill (112 bytes total, fits inside one
+/// 256-byte [`SLOT`]).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable, PartialEq)]
 pub struct BackdropCompositeUniform {
@@ -60,10 +61,12 @@ pub struct BackdropCompositeUniform {
     pub a_row: [f32; 4],
     /// Constant offsets `[m04, m14, m24, m34]`.
     pub bias: [f32; 4],
+    /// The fill folded over the glass, premultiplied; zero for none (`Level::tint`).
+    pub tint: [f32; 4],
 }
 
 const _: () = {
-    assert!(size_of::<BackdropCompositeUniform>() == 96);
+    assert!(size_of::<BackdropCompositeUniform>() == 112);
     assert!(size_of::<BackdropCompositeUniform>() <= SLOT as usize);
     assert!(align_of::<BackdropCompositeUniform>() <= 16);
     assert!(offset_of!(BackdropCompositeUniform, place) == 0);
@@ -72,6 +75,7 @@ const _: () = {
     assert!(offset_of!(BackdropCompositeUniform, b_row) == 48);
     assert!(offset_of!(BackdropCompositeUniform, a_row) == 64);
     assert!(offset_of!(BackdropCompositeUniform, bias) == 80);
+    assert!(offset_of!(BackdropCompositeUniform, tint) == 96);
 };
 
 impl BackdropCompositeUniform {
@@ -87,6 +91,7 @@ impl BackdropCompositeUniform {
             b_row: [m[10], m[11], m[12], m[13]],
             a_row: [m[15], m[16], m[17], m[18]],
             bias: [m[4], m[9], m[14], m[19]],
+            tint: [0.0; 4],
         }
     }
 
@@ -123,8 +128,27 @@ struct BackdropCompositeUniform {
     b_row: vec4<f32>,
     a_row: vec4<f32>,
     bias: vec4<f32>,
+    tint: vec4<f32>,
 };
 @group(1) @binding(2) var<uniform> u: BackdropCompositeUniform;
+
+// The card's glass `col` (premultiplied) at shape coverage `c` and opacity `o`, with the plain
+// fill `t` (premultiplied, `Level::tint`) laid over it as its own draw would lay it: SourceOver
+// of the glass, then SourceOver of the fill, folded into one source whose alpha also gives the
+// erase pass (`1 - out.a`) the destination share both left. A zero `t` is the glass alone, bit
+// for bit. A translucent flat fill rounds to bytes as `shader.wgsl` rounds it.
+fn tinted_glass(col: vec4<f32>, c: f32, o: f32, t: vec4<f32>) -> vec4<f32> {
+    if (all(t == vec4<f32>(0.0))) {
+        return col * (c * o);
+    }
+    var tc = t * c;
+    if (g.flags.y > 0.5 && projection.z == 0.0 && t.a < 1.0) {
+        tc = round(clamp(tc, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0) / 255.0;
+    }
+    let keep = 1.0 - tc.a;
+    let glass = col * (c * o);
+    return vec4<f32>(glass.rgb * keep + tc.rgb, 1.0 - (1.0 - glass.a) * keep);
+}
 
 struct In {
     @builtin(vertex_index) vi: u32,
@@ -241,10 +265,10 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     let screen = i.pos.xy + projection.xy;
     let half = i.rect.zw * 0.5;
     let d = sd_rounded(screen - (i.rect.xy + half), half, i.radii);
-    let cov = clamp(0.5 - d, 0.0, 1.0) * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * i.alpha;
+    let c = clamp(0.5 - d, 0.0, 1.0) * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw);
     let raw = textureSampleLevel(blurred, smp, (screen - u.place.xy) / u.place.zw, 0.0);
     let col = apply_color_matrix_premul(raw, g.flags.x > 0.5);
-    return col * cov;
+    return tinted_glass(col, c, i.alpha, u.tint);
 }
 "#;
 

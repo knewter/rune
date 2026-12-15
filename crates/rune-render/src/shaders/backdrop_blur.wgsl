@@ -16,6 +16,8 @@ struct Level {
     // Source uv from target uv: uv * xy + zw.
     map: vec4<f32>,
     place: vec4<f32>,
+    // The composite's folded fill (`Level::tint`); unread here.
+    tint: vec4<f32>,
 };
 @group(0) @binding(3) var<uniform> u: Level;
 

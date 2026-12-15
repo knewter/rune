@@ -20,8 +20,29 @@ struct Level {
     map: vec4<f32>,
     // The pyramid's window origin xy and extent zw, in device pixels.
     place: vec4<f32>,
+    // The fill folded over the glass (premultiplied; zero for none): `Level::tint`.
+    tint: vec4<f32>,
 };
 @group(1) @binding(2) var<uniform> u: Level;
+
+// The card's glass `col` (premultiplied) at shape coverage `c` and opacity `o`, with the plain
+// fill `t` (premultiplied, `Level::tint`) laid over it as its own draw would lay it: SourceOver
+// of the glass, then SourceOver of the fill, folded into one source whose alpha also gives the
+// erase pass (`1 - out.a`) the destination share both left. A zero `t` is the glass alone, bit
+// for bit. A translucent flat fill rounds to bytes as `shader.wgsl` rounds it.
+fn tinted_glass(col: vec4<f32>, c: f32, o: f32, t: vec4<f32>) -> vec4<f32> {
+    if (all(t == vec4<f32>(0.0))) {
+        return col * (c * o);
+    }
+    var tc = t * c;
+    if (g.flags.y > 0.5 && projection.z == 0.0 && t.a < 1.0) {
+        tc = round(clamp(tc, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0) / 255.0;
+    }
+    let keep = 1.0 - tc.a;
+    let glass = col * (c * o);
+    return vec4<f32>(glass.rgb * keep + tc.rgb, 1.0 - (1.0 - glass.a) * keep);
+}
+
 
 struct In {
     @builtin(vertex_index) vi: u32,
@@ -81,7 +102,7 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     let screen = i.pos.xy + projection.xy;
     let half = i.rect.zw * 0.5;
     let d = sd_rounded(screen - (i.rect.xy + half), half, i.radii);
-    let cov = clamp(0.5 - d, 0.0, 1.0) * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * i.alpha;
+    let c = clamp(0.5 - d, 0.0, 1.0) * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw);
     let col = textureSampleLevel(blurred, smp, (screen - u.place.xy) / u.place.zw, 0.0);
-    return col * cov;
+    return tinted_glass(col, c, i.alpha, u.tint);
 }
