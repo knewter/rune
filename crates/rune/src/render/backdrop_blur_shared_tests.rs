@@ -326,5 +326,27 @@ fn gpu_the_four_pass_chain_draws_the_dual_filters_glass_in_four_passes() {
     }
 }
 
+/// A frame with no shared backdrop -- a page leaving in a fade, whose glass is blurred in its
+/// layer at the pyramid's origin -- blurs over the tile the cards kept, so the cards drawn again
+/// over the same picture blur it again, not the tile another frame overwrote (15 December 2026,
+/// the phone: back from a chat, its cards cleared, then stayed black).
+#[test]
+fn gpu_a_frame_without_the_cards_does_not_leave_them_a_tile_it_blurred_over() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut s = scene(&gpu);
+    let between = vec![
+        rect_inst([0.0, 0.0, 320.0, 240.0], [0.0, 1.0, 0.0, 1.0]),
+        blur_inst([0.0, 10.0, 320.0, 66.0], 8.0, false),
+        rect_inst([20.0, 60.0, 280.0, 14.0], [1.0, 1.0, 1.0, 1.0]),
+        blur_inst([0.0, 40.0, 320.0, 66.0], 8.0, false),
+    ];
+    s.draw(&column(true));
+    s.draw(&column(true));
+    s.draw(&between);
+    let px = s.draw(&column(true));
+    let mut fresh = scene(&gpu);
+    assert_eq!(px, fresh.draw(&column(true)), "the cards' glass is a fresh frame's, not the tile blurred over");
+}
+
 #[path = "backdrop_blur_own_tests.rs"]
 mod own;

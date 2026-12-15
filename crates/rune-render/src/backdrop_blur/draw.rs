@@ -364,6 +364,11 @@ impl Renderer {
                 .is_some_and(|c| c.key == key && Some(c.generation) == generation);
             Some((rec.batch, key, held))
         });
+        if blur.shared_now.is_none() {
+            // No shared tile is kept this frame, so its batches may be laid over the one an
+            // earlier frame kept (a fading page's glass, blurred in its layer at the origin).
+            *blur.shared_cache.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+        }
         if !matches!(blur.own_now, Some((_, _, true))) {
             // What the pyramid held for an own blur may be blurred over this frame.
             *blur.own_cache.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
