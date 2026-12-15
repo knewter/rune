@@ -56,6 +56,7 @@ impl Renderer {
             b.batch_regions.clear();
             b.shared_now = None;
             b.shared_plan = None;
+            b.own_now = None;
         }
         let any = vw > 0
             && vh > 0
@@ -113,6 +114,17 @@ impl Renderer {
             surface_positions.extend((0..s.len()).map(|i| s.before_instance(i)));
         }
         let shared_key = self.shared_backdrop_key(&inputs, instances, &surface_positions, (vw, vh));
+        // The one own blur of a frame whose blurs are all in the frame pass (a composer's glass
+        // over the cards): the key of what is drawn under it, so a frame at rest keeps its tile.
+        let own_prefix = {
+            let mut own = inputs.iter().filter(|inp| !inp.shared);
+            match (own.next(), own.next()) {
+                (Some(inp), None) if inputs.iter().all(|i| i.target.is_none()) => {
+                    self.backdrop_prefix_key(inp.at, instances, &surface_positions, (vw, vh), shared_key)
+                }
+                _ => None,
+            }
+        };
         let staging = self.uploads.staging(device, queue);
         let layer_fmt = self.layer_format();
         if self.backdrop_blur.is_none() {
@@ -210,6 +222,8 @@ impl Renderer {
         // (`composite_within_viewport`), so with one the shared backdrop is not kept that frame.
         let shared_group = groups.iter().position(|g| inputs[g.members[0]].shared);
         let mut shifted = false;
+        // Whether every batch's tiles lie apart from every other's in the pyramid.
+        let mut laid_apart = groups.len() <= 1;
         if let Some(si) = shared_group {
             let shift = groups[si].total_size[1] + STEP;
             let fits = groups.iter().enumerate().all(|(gi, g)| {
@@ -222,6 +236,7 @@ impl Renderer {
                     g.total_size[1] += shift;
                 }
                 shifted = groups.len() > 1;
+                laid_apart = groups.len() <= 2;
             } else {
                 blur.shared_now = None;
             }
@@ -300,6 +315,27 @@ impl Renderer {
                 }
             }
             blur.batches.push(Batch { end: blur.batch_members.len() as u32 });
+        }
+        // The own blur's tile is kept only while no other batch's tile can overlap it: alone, or
+        // laid below the shared one. Its key holds what is drawn under it and where it lies.
+        blur.own_now = own_prefix.filter(|_| laid_apart).and_then(|prefix| {
+            let rec = blur.records.iter().find(|r| !r.shared)?;
+            let mut h = rune_motion::Fx::default();
+            prefix.hash(&mut h);
+            let place = (rec.region.map(f32::to_bits), rec.origin.map(f32::to_bits), rec.tile_origin, rec.tile_size);
+            (rec.levels, rec.share.to_bits(), rec.batched, place).hash(&mut h);
+            if let Some(p) = blur.shared_plan {
+                (p.levels, p.share.to_bits(), p.region.map(f32::to_bits), p.origin.map(f32::to_bits), p.size).hash(&mut h);
+            }
+            let key = h.finish();
+            let generation = blur.pyramid.as_ref().map(|p| p.generation);
+            let held = (*blur.own_cache.get_mut().unwrap_or_else(|e| e.into_inner()))
+                .is_some_and(|c| c.key == key && Some(c.generation) == generation);
+            Some((rec.batch, key, held))
+        });
+        if !matches!(blur.own_now, Some((_, _, true))) {
+            // What the pyramid held for an own blur may be blurred over this frame.
+            *blur.own_cache.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
         }
         if !filtered.is_empty() {
             let gauss = blur.gauss;
@@ -403,6 +439,15 @@ impl Renderer {
             #[cfg(any(test, feature = "test-hooks"))]
             blur.reused_shared.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             pass.set_blur_batch(Some(record.batch));
+        } else if pass.blur_batch() != Some(record.batch)
+            && target.is_none()
+            && pass.bound().is_none()
+            && blur.own_pyramid_current(record.batch, format)
+        {
+            // What is drawn under this own blur is what the pyramid holds: no split.
+            #[cfg(any(test, feature = "test-hooks"))]
+            blur.reused_own.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            pass.set_blur_batch(Some(record.batch));
         } else if pass.blur_batch() != Some(record.batch) {
             let batch_end = blur.batches[record.batch as usize].end as usize;
             let start = record.batch_pos as usize;
@@ -410,7 +455,9 @@ impl Renderer {
             let regions = &blur.batch_regions[start..batch_end];
             let mut encoded = false;
             // This frame's shared tile may be kept for the next: another batch keeps it.
-            let keep = !record.shared && blur.shared_now.is_some();
+            // So may this frame's own tile, when this batch is another.
+            let keep = (!record.shared && blur.shared_now.is_some())
+                || blur.own_now.is_some_and(|(b, _, _)| b != record.batch);
             // A target the blur can read itself: the pass ends and the chain reads it, no copy.
             let (vw, vh) = self.layers.viewport;
             let direct = self.backdrop_reads_target
@@ -461,6 +508,9 @@ impl Renderer {
             }
             if record.shared {
                 blur.note_shared_encoded(target.is_none() && pass.bound().is_none(), format);
+            }
+            if blur.own_now.is_some_and(|(b, _, _)| b == record.batch) {
+                blur.note_own_encoded(target.is_none() && pass.bound().is_none(), format);
             }
             pass.set_blur_batch(Some(record.batch));
         }
@@ -633,9 +683,24 @@ impl Renderer {
         inputs: &[plan::PreparedInput],
         instances: &[Instance],
         surface_positions: &[u32],
-        (vw, vh): (u32, u32),
+        viewport: (u32, u32),
     ) -> Option<u64> {
         let first = inputs.iter().filter(|inp| inp.shared).map(|inp| inp.at).min()?;
+        self.backdrop_prefix_key(first, instances, surface_positions, viewport, None)
+    }
+
+    /// The key of every instance before `first`, as [`Self::shared_backdrop_key`] keys the
+    /// shared backdrop's. With `shared`, the key of this frame's shared backdrop, the shared
+    /// blurs drawn before `first` are drawn from it and keyed by it; without, one is a blur the
+    /// bytes do not hold and the prefix has no key.
+    fn backdrop_prefix_key(
+        &self,
+        first: u32,
+        instances: &[Instance],
+        surface_positions: &[u32],
+        (vw, vh): (u32, u32),
+        shared: Option<u64>,
+    ) -> Option<u64> {
         let prefix = instances.get(..first as usize)?;
         let still = |i: &Instance| {
             matches!(
@@ -653,6 +718,7 @@ impl Renderer {
                         | Kind::Radial
                 )
             ) || (i.kind() == Some(Kind::Effect) && self.effect_generation.is_some())
+                || (i.kind() == Some(Kind::BackdropBlur) && super::is_shared(i) && shared.is_some())
         };
         if !prefix.iter().all(still) || surface_positions.iter().any(|&p| p <= first) {
             return None;
@@ -664,6 +730,9 @@ impl Renderer {
         // holds (`Renderer::set_effect_generation`).
         if prefix.iter().any(|i| i.kind() == Some(Kind::Effect)) {
             self.effect_generation.hash(&mut h);
+        }
+        if prefix.iter().any(|i| i.kind() == Some(Kind::BackdropBlur)) {
+            shared.hash(&mut h);
         }
         Some(h.finish())
     }

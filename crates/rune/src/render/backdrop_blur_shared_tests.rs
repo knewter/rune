@@ -325,3 +325,6 @@ fn gpu_the_four_pass_chain_draws_the_dual_filters_glass_in_four_passes() {
         assert!(!dual.copied() && !gauss.copied(), "nothing was copied");
     }
 }
+
+#[path = "backdrop_blur_own_tests.rs"]
+mod own;
