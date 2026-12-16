@@ -482,3 +482,92 @@ fn device_key_zero_and_u64_max_report_residency_handle_and_pending_reload() {
         assert_eq!(slot.take_pending_reload_device(), Some(None));
     }
 }
+
+/// Opening a chat on a phone: the Home picture has been drawn for many frames from a page whose
+/// texture the off-thread worker uploaded; the chat's picture arrives and fades in over it. The
+/// worker keeps 32 MiB of textures on a phone and a 2560x1440 picture with its mips is about
+/// 19.7 MB, so publishing the chat's picture evicts the Home picture's handle, while the renderer
+/// keeps the texture it adopted bound to the Home page. When the page content swaps, new images
+/// arrive and both pictures are placed again in one frame. A picture drawn last frame and asked
+/// for again must keep its place that frame: neither vanishes while another is uploaded.
+#[test]
+fn a_picture_drawn_last_frame_keeps_its_place_when_new_images_arrive() {
+    const DEV_KEY: u64 = 0x7000_0009;
+    const SIZE: [f32; 2] = [2560.0, 1440.0];
+    let (uploader, _rx) = MockUploader::register(DEV_KEY);
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let image = |w: u32, h: u32, shade: u8| {
+        let img = cache.rgba(w, h, [shade, 90, 160, 255].repeat(w as usize * h as usize));
+        assert_eq!(img.wait(), Ok([w, h]));
+        img
+    };
+    let publish = |want: usize| {
+        let payloads = uploader.take_payloads();
+        assert_eq!(payloads.len(), want, "uploads dispatched this frame");
+        payloads
+            .iter()
+            .map(|p| {
+                p.publish(DEV_KEY, Arc::downgrade(&uploader.alive), Arc::new(1u32))
+                    .expect("slot alive")
+            })
+            .collect::<Vec<_>>()
+    };
+    let (home, chat) = (image(2560, 1440, 40), image(2560, 1440, 200));
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    atlas.set_gpu_device_key(Some(DEV_KEY));
+
+    // Home's first frame dispatches its upload; once published it is drawn from its own page.
+    assert!(atlas.place(home.pixels(), SIZE).is_none());
+    let home_slot = publish(1).remove(0);
+    atlas.end_frame();
+    let home_page = atlas
+        .place(home.pixels(), SIZE)
+        .expect("Home placed once uploaded")
+        .page;
+    assert!(atlas.pages[home_page].gpu_uploaded);
+    atlas.end_frame();
+
+    // The chat's picture arrives under a drawn Home picture; publishing it evicts Home's handle.
+    assert_eq!(
+        atlas.place(home.pixels(), SIZE).map(|p| p.page),
+        Some(home_page)
+    );
+    assert!(atlas.place(chat.pixels(), SIZE).is_none());
+    publish(1);
+    home_slot
+        .upgrade()
+        .expect("Home's slot")
+        .evict_device(DEV_KEY);
+    atlas.end_frame();
+
+    // The page content swaps: four new images arrive, and both pictures are asked for again.
+    let arriving: Vec<_> = (0..4u8)
+        .map(|i| image(STANDALONE_IMAGE_THRESHOLD + 100, 400, i))
+        .collect();
+    for img in &arriving {
+        assert!(
+            atlas.place(img.pixels(), [700.0, 400.0]).is_none(),
+            "a new image waits for its upload"
+        );
+    }
+    let home_now = atlas.place(home.pixels(), SIZE);
+    let chat_now = atlas.place(chat.pixels(), SIZE);
+    assert_eq!(
+        home_now.map(|p| p.page),
+        Some(home_page),
+        "the Home picture drawn last frame keeps its page while other images upload"
+    );
+    assert!(
+        chat_now.is_some(),
+        "the chat's picture is drawn once uploaded"
+    );
+    for page in [home_now, chat_now].map(|p| p.unwrap().page) {
+        assert!(
+            atlas.pages[page].is_active() && atlas.pages[page].gpu_uploaded,
+            "page {page} drawable"
+        );
+    }
+    publish(arriving.len());
+    atlas.end_frame();
+}
