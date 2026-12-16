@@ -268,6 +268,46 @@ fn gpu_a_bar_over_the_rows_blurs_them_and_keeps_the_cards_still_glass() {
     assert!(!s.copied(), "neither the cards nor the bar copied a texture");
 }
 
+/// A bar blurred again every frame while the cards' tile is kept is blurred into a pyramid of
+/// its own, sized to it and cleared: none of its passes loads or stores the levels holding the
+/// kept tile. Laid below the cards' tile in one pyramid, the page bar's eleven passes each loaded
+/// and stored a 576 by 2496 level on the Pixel 10, against master's 576 by 256, cleared (a
+/// logged scroll, 16 December 2026).
+#[test]
+fn gpu_a_bar_blurred_beside_kept_cards_clears_a_pyramid_of_its_own() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut s = scene(&gpu);
+    let scrolled = |dy: f32| {
+        let mut v = column(true);
+        for i in v.iter_mut().skip(2) { i.rect[1] -= dy; }
+        v.push(rect_inst([40.0, 14.0, 240.0, 8.0], [1.0, 1.0, 1.0, 1.0]));
+        v.push(blur_inst([0.0, 0.0, 320.0, 30.0], 8.0, false));
+        v
+    };
+    let take = |s: &Scene<'_>| {
+        std::mem::take(&mut *s.renderer.backdrop_blur.as_ref().unwrap().encode_log.lock().unwrap())
+    };
+    s.draw(&scrolled(0.0));
+    take(&s);
+    for dy in [3.0, 7.0, 12.0] {
+        s.draw(&scrolled(dy));
+        let b = s.renderer.backdrop_blur.as_ref().unwrap();
+        let kept = b.shared_cache.lock().unwrap().expect("the cards' tile is kept").generation;
+        let log = take(&s);
+        let [bar] = log[..] else { panic!("only the bar is blurred again ({dy} px): {log:?}") };
+        assert!(!bar.shared, "the bar is the batch blurred again ({dy} px): {bar:?}");
+        assert_ne!(bar.generation, kept, "the bar is blurred beside the kept tile, not over its levels ({dy} px)");
+        assert!(!bar.loaded, "the bar's passes clear its pyramid, not load it ({dy} px)");
+        let tile = b.records.iter().find(|r| !r.shared).unwrap().tile_size;
+        assert!(
+            bar.size[0] <= 2 * tile[0] && bar.size[1] <= 2 * tile[1],
+            "the bar's pyramid {:?} is sized to the bar's tile {tile:?} ({dy} px)",
+            bar.size,
+        );
+    }
+    assert!(!s.copied(), "neither the cards nor the bar copied a texture");
+}
+
 /// Reading the target draws the same glass as copying it did.
 #[test]
 fn gpu_glass_read_from_the_target_is_the_glass_a_copy_gave() {

@@ -244,6 +244,19 @@ pub struct SharedCache {
     pub residency: (u64, u64),
 }
 
+/// One encoded batch, for tests ([`BackdropBlur::encode_log`]).
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncodeNote {
+    /// The generation and level-0 size of the pyramid the batch was blurred into.
+    pub generation: u64,
+    pub size: [u32; 2],
+    /// Whether its passes loaded the levels they drew into (`LoadOp::Load`), not cleared them.
+    pub loaded: bool,
+    /// Whether the batch was the shared one.
+    pub shared: bool,
+}
+
 /// An own (unshared) blur last blurred whole into the pyramid: the key of what was drawn under
 /// it and of its place in the pyramid ([`BackdropBlur::own_now`]), and the pyramid (its
 /// generation) and format that hold it. A later frame drawing the same picture under it, with
@@ -329,6 +342,10 @@ pub struct BackdropBlur {
     /// per word the hash mixes.
     #[cfg(any(test, feature = "test-hooks"))]
     pub key_steps: std::sync::atomic::AtomicU64,
+    /// Every batch encoded, for tests: the pyramid it was blurred into and whether its passes
+    /// loaded that pyramid's levels.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub encode_log: std::sync::Mutex<Vec<EncodeNote>>,
     /// The encoder that last recorded a blur into the pyramid and the sequence it holds, so a
     /// later batch in the same encoder joins its token (`encode_batch`).
     pub tracked: std::sync::Mutex<Option<(crate::layers::encode::EncoderKey, u64)>>,
@@ -397,6 +414,8 @@ impl BackdropBlur {
             encoded_tiles: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
             key_steps: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
+            encode_log: std::sync::Mutex::new(Vec::new()),
             tracked: std::sync::Mutex::new(None),
             gauss: false,
         };
@@ -837,6 +856,13 @@ impl BackdropBlur {
             return false;
         };
         let load = if keep { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) };
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.encode_log.lock().unwrap_or_else(|e| e.into_inner()).push(EncodeNote {
+            generation: pyramid.generation,
+            size: pyramid.size,
+            loaded: keep,
+            shared: members.iter().any(|&i| self.records[i as usize].shared),
+        });
         fn open_pass<'e>(
             encoder: &'e mut wgpu::CommandEncoder,
             dst: &wgpu::TextureView,
