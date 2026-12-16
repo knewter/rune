@@ -239,6 +239,9 @@ pub struct SharedCache {
     pub plan: plan::Plan,
     pub generation: u64,
     pub format: wgpu::TextureFormat,
+    /// The staging-loss and uncaptured-error generations it was blurred under: either moving
+    /// fails it closed, as the whole-frame reuse does.
+    pub residency: (u64, u64),
 }
 
 /// An own (unshared) blur last blurred whole into the pyramid: the key of what was drawn under
@@ -252,6 +255,8 @@ pub struct OwnCache {
     pub key: u64,
     pub generation: u64,
     pub format: wgpu::TextureFormat,
+    /// As [`SharedCache::residency`].
+    pub residency: (u64, u64),
 }
 
 pub struct BackdropBlur {
@@ -320,6 +325,9 @@ pub struct BackdropBlur {
     /// Tiles blurred by encoded batches, for tests: a shared batch blurs one.
     #[cfg(any(test, feature = "test-hooks"))]
     pub encoded_tiles: std::sync::atomic::AtomicU64,
+    /// The encoder that last recorded a blur into the pyramid and the sequence it holds, so a
+    /// later batch in the same encoder joins its token (`encode_batch`).
+    pub tracked: std::sync::Mutex<Option<(crate::layers::encode::EncoderKey, u64)>>,
     /// Blur with the four-pass chain (`Renderer::set_backdrop_gauss`): two down passes to quarter
     /// resolution and one separable Gaussian there, in place of the dual filter's down and up
     /// chain. The composite then samples down level 1 (`Pyramid::result_quarter`).
@@ -383,6 +391,7 @@ impl BackdropBlur {
             encoded_passes: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
             encoded_tiles: std::sync::atomic::AtomicU64::new(0),
+            tracked: std::sync::Mutex::new(None),
             gauss: false,
         };
         out.sync_cpu_gauge();
@@ -730,24 +739,25 @@ impl BackdropBlur {
 
     /// Whether the pyramid still holds this frame's shared backdrop, blurred by an earlier frame
     /// in `format` in the frame pass: then the shared batch is drawn from it with no split.
-    fn shared_pyramid_current(&self, format: wgpu::TextureFormat) -> bool {
+    fn shared_pyramid_current(&self, format: wgpu::TextureFormat, (lost_gen, error_gen, device_lost): (u64, u64, bool)) -> bool {
         let Some((_, true)) = self.shared_now else { return false };
+        if device_lost { return false; }
         let Some(pyramid) = &self.pyramid else { return false };
         // Only a blur whose encoder was submitted is held: a dropped or held-back encoder, an
         // unsubmitted flush or a detached renderer fails closed, as the whole-frame reuse does.
         if self.prev_unsubmitted_flush || !pyramid.encode_sync.is_confirmed() { return false; }
         let Some(cache) = *self.shared_cache.lock().unwrap_or_else(|e| e.into_inner()) else { return false };
-        cache.generation == pyramid.generation && cache.format == format
+        cache.generation == pyramid.generation && cache.format == format && cache.residency == (lost_gen, error_gen)
     }
 
     /// After a shared batch was blurred whole into the pyramid: remember what it holds, so a
     /// frame with the same backdrop draws from it again ([`SharedCache`]). A batch blurred for
     /// part of the window (a damaged frame) or without a key is not kept.
-    fn note_shared_encoded(&self, whole: bool, format: wgpu::TextureFormat) {
+    fn note_shared_encoded(&self, whole: bool, format: wgpu::TextureFormat, (lost_gen, error_gen, device_lost): (u64, u64, bool)) {
         let generation = self.pyramid.as_ref().map(|p| p.generation);
-        let cache = match (whole, self.shared_now, self.shared_plan, generation) {
+        let cache = match (whole && !device_lost, self.shared_now, self.shared_plan, generation) {
             (true, Some((key, _)), Some(plan), Some(generation)) => {
-                Some(SharedCache { key, plan, generation, format })
+                Some(SharedCache { key, plan, generation, format, residency: (lost_gen, error_gen) })
             }
             _ => None,
         };
@@ -756,21 +766,28 @@ impl BackdropBlur {
 
     /// Whether the pyramid still holds this frame's own blur of `batch`, blurred by an earlier
     /// frame in `format` in the frame pass: then it is drawn from it with no split.
-    fn own_pyramid_current(&self, batch: u32, format: wgpu::TextureFormat) -> bool {
+    fn own_pyramid_current(&self, batch: u32, format: wgpu::TextureFormat, (lost_gen, error_gen, device_lost): (u64, u64, bool)) -> bool {
         let Some((b, key, true)) = self.own_now else { return false };
+        if device_lost { return false; }
         let Some(pyramid) = &self.pyramid else { return false };
         if self.prev_unsubmitted_flush || !pyramid.encode_sync.is_confirmed() { return false; }
         let Some(cache) = *self.own_cache.lock().unwrap_or_else(|e| e.into_inner()) else { return false };
-        b == batch && cache.key == key && cache.generation == pyramid.generation && cache.format == format
+        b == batch
+            && cache.key == key
+            && cache.generation == pyramid.generation
+            && cache.format == format
+            && cache.residency == (lost_gen, error_gen)
     }
 
     /// After this frame's keyed own batch was blurred into the pyramid: remember what it holds,
     /// so a frame drawing the same picture under it draws from it again ([`OwnCache`]). A batch
     /// blurred for part of the window (a damaged frame) is not kept.
-    fn note_own_encoded(&self, whole: bool, format: wgpu::TextureFormat) {
+    fn note_own_encoded(&self, whole: bool, format: wgpu::TextureFormat, (lost_gen, error_gen, device_lost): (u64, u64, bool)) {
         let generation = self.pyramid.as_ref().map(|p| p.generation);
-        let cache = match (whole, self.own_now, generation) {
-            (true, Some((_, key, _)), Some(generation)) => Some(OwnCache { key, generation, format }),
+        let cache = match (whole && !device_lost, self.own_now, generation) {
+            (true, Some((_, key, _)), Some(generation)) => {
+                Some(OwnCache { key, generation, format, residency: (lost_gen, error_gen) })
+            }
             _ => None,
         };
         *self.own_cache.lock().unwrap_or_else(|e| e.into_inner()) = cache;
@@ -928,9 +945,22 @@ impl BackdropBlur {
         self.encoded_passes.fetch_add(plan::batch_pyramid_passes(max_n) as u64, std::sync::atomic::Ordering::Relaxed);
         }
         let prefix_sig = (!pyramid.encode_sync.has_unsubmitted_readers()).then_some(prefix_sig).flatten();
-        let seq = encode_tracker.alloc_seq();
-        pyramid.encode_sync.on_record(seq);
-        encode_tracker.record_encoder(encoder, vec![(std::sync::Arc::clone(&pyramid.encode_sync), seq)]);
+        // A second batch blurred into the pyramid by the same encoder (the shared cards' tile and
+        // an own blur in one frame) joins the first batch's token. Two tokens would submit in
+        // order, and the older one, no longer the pyramid's latest write, would read as an
+        // out-of-order submit and leave the pyramid unconfirmed, so nothing could be kept.
+        let key = crate::layers::encode::EncoderKey::from_encoder(encoder);
+        let mut tracked = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
+        let joined = tracked.as_ref().is_some_and(|(k, seq)| {
+            *k == key && pyramid.encode_sync.has_unsubmitted() && pyramid.encode_sync.latest_seq() == *seq
+        });
+        if !joined {
+            let seq = encode_tracker.alloc_seq();
+            pyramid.encode_sync.on_record(seq);
+            encode_tracker.record_encoder(encoder, vec![(std::sync::Arc::clone(&pyramid.encode_sync), seq)]);
+            *tracked = Some((key, seq));
+        }
+        drop(tracked);
         let epoch = NEXT_PYRAMID_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(any(test, feature = "test-hooks"))]
         self.encoded_tiles.fetch_add(members.len() as u64, std::sync::atomic::Ordering::Relaxed);

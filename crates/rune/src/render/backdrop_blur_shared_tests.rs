@@ -59,7 +59,8 @@ impl Scene<'_> {
         let mut encoder = device.create_command_encoder(&Default::default());
         self.renderer.draw(&mut encoder, &self.target.view, [0.0, 0.0, 0.0, 1.0]);
         self.target.copy(&mut encoder);
-        queue.submit([encoder.finish()]);
+        // Through the renderer, as a window submits: only a confirmed blur is kept.
+        self.renderer.submit(queue, encoder);
         self.target.read(device)
     }
 
@@ -83,9 +84,13 @@ fn scene(gpu: &Gpu) -> Scene<'_> {
 /// A scene whose blurs copy the target at each split, as before the target could be read.
 fn copying_scene(gpu: &Gpu) -> Scene<'_> {
     let size = (320u32, 240u32);
+    // Attached as a window's renderer is: a detached one cannot see a lost device or an
+    // uncaptured error, so it keeps no blur from one frame to the next.
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(gpu);
     Scene {
         gpu,
-        renderer: Renderer::new(&gpu.device, OFFSCREEN_FORMAT),
+        renderer,
         target: Offscreen::new(&gpu.device, size.0, size.1),
         text: crate::text::TextSystem::new(&[], ("Inter", "Inter")),
         size,

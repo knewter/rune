@@ -503,13 +503,15 @@ impl Renderer {
         }
         if x1 <= x0 || y1 <= y0 { return false; }
         let mut reuse_cached = false;
+        // A detached renderer, a lost device or a moved loss or error generation fails every
+        // reuse below closed: the whole-frame pyramid and the kept shared and own tiles alike.
+        let residency = if pass.is_owned() {
+            let c = self.live_descriptor_ctx();
+            (c.lost_gen, c.error_gen, c.device_lost)
+        } else {
+            self.partial_blur_residency_ctx()
+        };
         if let Some(epoch) = pass.cached_blur_epoch() {
-            let residency = if pass.is_owned() {
-                let c = self.live_descriptor_ctx();
-                (c.lost_gen, c.error_gen, c.device_lost)
-            } else {
-                self.partial_blur_residency_ctx()
-            };
             if target.is_none() && blur.record_matches_pyramid(record, format, epoch, residency) {
                 reuse_cached = true;
                 pass.mark_reused_blur();
@@ -525,7 +527,7 @@ impl Renderer {
             && record.shared
             && target.is_none()
             && pass.bound().is_none()
-            && blur.shared_pyramid_current(format)
+            && blur.shared_pyramid_current(format, residency)
         {
             // The shared backdrop under this frame is the one the pyramid holds: no split.
             #[cfg(any(test, feature = "test-hooks"))]
@@ -538,7 +540,7 @@ impl Renderer {
             && pass.blur_batch() != Some(record.batch)
             && target.is_none()
             && pass.bound().is_none()
-            && blur.own_pyramid_current(record.batch, format)
+            && blur.own_pyramid_current(record.batch, format, residency)
         {
             // What is drawn under this own blur is what the pyramid holds: no split.
             #[cfg(any(test, feature = "test-hooks"))]
@@ -645,10 +647,10 @@ impl Renderer {
                 return false;
             }
             if record.shared {
-                blur.note_shared_encoded(target.is_none() && pass.bound().is_none(), format);
+                blur.note_shared_encoded(target.is_none() && pass.bound().is_none(), format, residency);
             }
             if blur.own_now.is_some_and(|(b, _, _)| b == record.batch) {
-                blur.note_own_encoded(target.is_none() && pass.bound().is_none(), format);
+                blur.note_own_encoded(target.is_none() && pass.bound().is_none(), format, residency);
             }
             pass.set_blur_batch(Some(record.batch));
         }

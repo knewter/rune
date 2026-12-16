@@ -116,6 +116,12 @@ impl TargetEncodeSync {
         latest != 0 && self.confirmed_seq.load(Ordering::Acquire) == latest
     }
 
+    /// The sequence of the latest pass recorded into this target (`0` = none or invalidated).
+    #[inline]
+    pub fn latest_seq(&self) -> u64 {
+        self.latest_seq.load(Ordering::Acquire)
+    }
+
     #[inline]
     pub fn has_unsubmitted(&self) -> bool {
         self.unsubmitted.load(Ordering::Acquire) != 0
