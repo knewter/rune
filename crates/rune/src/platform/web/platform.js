@@ -561,20 +561,29 @@ export async function readClipboard(rich, image, maxImage) {
     const clipboard = navigator.clipboard;
     if (!clipboard) throw new Error('Clipboard requires HTTPS.');
     clipboardReads += 1;
+    let read = false;
     try {
-        return await readClipboardForms(clipboard, rich, image, maxImage);
+        const content = await readClipboardForms(clipboard, rich, image, maxImage);
+        read = true;
+        return content;
     } finally {
         clipboardReads -= 1;
-        if (clipboardReads === 0) for (const report of [...afterClipboardReads]) report();
+        if (clipboardReads === 0) {
+            const held = [...afterClipboardReads];
+            afterClipboardReads.clear();
+            if (!read) for (const report of held) report();
+        }
     }
 }
 
-// Clipboard reads in flight, and the window-focus reports held back until they settle. The first
-// read on a site puts up the browser's own permission prompt ("wants to see text and images
-// copied to the clipboard"), which takes focus from the window; reported, that blur ends the
-// paste the person asked for (`keys_lost` cancels pending pastes), and the text the read returns
-// once they allow it is dropped. So a blur while a read waits is reported after it settles, and
-// only if the window is still without focus then.
+// Clipboard reads in flight, and the window-focus reports they hold. The first read on a site puts
+// up the browser's own permission prompt ("wants to see text and images copied to the
+// clipboard"), which takes focus from the window; reported, that blur ends the paste the person
+// asked for (`keys_lost` cancels pending pastes), and the text the read returns once they allow
+// it is dropped. Android Chrome leaves the window without focus after the prompt until the next
+// touch, so the blur is not reported when the read returns: the paste lands, and the window's
+// next focus or blur reports where focus is. A read that fails (the person chose Block) reports
+// the blur it held.
 let clipboardReads = 0;
 const afterClipboardReads = new Set();
 

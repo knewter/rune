@@ -1237,7 +1237,7 @@ test('styleInlineCanvas sets AppSpec height when page gave none and preserves pa
     }
 });
 
-test('a window blur while a clipboard read waits on the permission prompt is held until the read settles', async () => {
+test('a window blur while a clipboard read waits on the permission prompt does not end the paste', async () => {
     // The first Paste on a site: Chrome's clipboard-permission prompt takes focus from the window
     // while readText() waits on it. Reported then, the blur ends the paste the person asked for.
     const { doc, win, body } = installDom({ width: 390, height: 844 });
@@ -1271,24 +1271,29 @@ test('a window blur while a clipboard read waits on the permission prompt is hel
         focused = false;
         win.dispatchEvent({ type: 'blur' });
         assert.deepEqual(events, [], 'the blur is held while the read waits');
-        // Allowed: the window has focus again, and the read returns the text.
-        focused = true;
-        win.dispatchEvent({ type: 'focus' });
+        // Allowed: the read returns the text. Android Chrome leaves the window without focus
+        // until the next touch; the paste must land all the same.
         allow('ticket');
         assert.deepEqual(await read, { text: 'ticket' });
-        assert.deepEqual(events, [{ kind: 'focus', focused: true }], 'Rune never hears a blur');
+        assert.deepEqual(events, [], 'Rune never hears the prompt\'s blur');
+        // The next touch gives the window focus back, reported as ever.
+        focused = true;
+        win.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(events, [{ kind: 'focus', focused: true }]);
 
-        // Left for another window while the prompt is up: the blur is reported once the read settles.
+        // Blocked: the read fails, and the blur it held is reported.
         events.length = 0;
-        const left = platform.readClipboard(false, false, 0);
+        let block;
+        globalThis.navigator.clipboard.readText = () => new Promise((_, reject) => { block = reject; });
+        const blocked = platform.readClipboard(false, false, 0);
         focused = false;
         win.dispatchEvent({ type: 'blur' });
         assert.deepEqual(events, []);
-        allow('ticket');
-        await left;
+        block(new Error('NotAllowedError'));
+        await assert.rejects(blocked);
         assert.deepEqual(events, [{ kind: 'focus', focused: false }]);
 
-        // With no read waiting, a blur is reported at once, as before.
+        // With no read waiting, focus and blur are reported at once, as before.
         events.length = 0;
         focused = true;
         win.dispatchEvent({ type: 'focus' });
