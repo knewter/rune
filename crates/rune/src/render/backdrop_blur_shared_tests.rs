@@ -13,7 +13,10 @@
 use bytemuck::Zeroable;
 
 use super::BACKDROP_SHARED_FILL;
-use crate::render::{Gpu, Instance, KIND_BACKDROP_BLUR, KIND_EFFECT, NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer};
+use crate::render::{
+    BACKDROP_FILTER_PARAM, BackdropFilterDraw, Gpu, Instance, KIND_BACKDROP_BLUR, KIND_EFFECT, NO_CLIP, OFFSCREEN_FORMAT,
+    Offscreen, Renderer, pack_u64_f32,
+};
 
 fn rect_inst(rect: [f32; 4], fill: [f32; 4]) -> Instance {
     Instance { rect, fill, clip: NO_CLIP, ..Zeroable::zeroed() }
@@ -304,6 +307,62 @@ fn gpu_a_bar_blurred_beside_kept_cards_clears_a_pyramid_of_its_own() {
             "the bar's pyramid {:?} is sized to the bar's tile {tile:?} ({dy} px)",
             bar.size,
         );
+    }
+    assert!(!s.copied(), "neither the cards nor the bar copied a texture");
+}
+
+/// A bar whose glass is colour-filtered, blurred again every frame beside the cards' kept tile,
+/// still takes the layout before side pyramids: its tile is laid beside the kept one in the
+/// same pyramid and its passes load the levels they draw into, since the filter's composite
+/// reads that pyramid's finest level. It draws the glass a fresh frame draws, filtered, and the
+/// cards still draw from their kept tile. Moving it to a pyramid of its own must move its
+/// filter's read with it: this test fails first on either half.
+#[test]
+#[ignore = "red: beside shared cards the bar's grey filter is not drawn (60,6 reads [114, 69, 69], the bar alone reads grey); the layout half passes"]
+fn gpu_a_colour_filtered_bar_beside_kept_cards_keeps_the_shared_layout_and_its_filter() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let grey = crate::ColorMatrix::grayscale(1.0);
+    let scrolled = |dy: f32| {
+        let mut v = column(true);
+        for i in v.iter_mut().skip(2) { i.rect[1] -= dy; }
+        v.push(rect_inst([40.0, 14.0, 240.0, 8.0], [1.0, 1.0, 1.0, 1.0]));
+        let mut bar = blur_inst([0.0, 0.0, 320.0, 30.0], 8.0, false);
+        let draw = BackdropFilterDraw::new(v.len() as u32, grey);
+        bar.params[2] = BACKDROP_FILTER_PARAM;
+        bar.uv = pack_u64_f32(draw.state_hash);
+        v.push(bar);
+        (v, draw)
+    };
+    let frame = |s: &mut Scene<'_>, dy: f32| {
+        let (v, draw) = scrolled(dy);
+        s.renderer.set_backdrop_filters(&[draw]);
+        s.draw(&v)
+    };
+    let take = |s: &Scene<'_>| {
+        std::mem::take(&mut *s.renderer.backdrop_blur.as_ref().unwrap().encode_log.lock().unwrap())
+    };
+    let reused = |s: &Scene<'_>| {
+        s.renderer.backdrop_blur.as_ref().unwrap().reused_shared.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let mut s = scene(&gpu);
+    frame(&mut s, 0.0);
+    take(&s);
+    for dy in [3.0, 7.0, 12.0] {
+        let before = reused(&s);
+        let px = frame(&mut s, dy);
+        assert_eq!(reused(&s), before + 1, "the cards drew from their kept tile ({dy} px)");
+        let b = s.renderer.backdrop_blur.as_ref().unwrap();
+        let kept = b.shared_cache.lock().unwrap().expect("the cards' tile is kept").generation;
+        let log = take(&s);
+        let [bar] = log[..] else { panic!("only the bar is blurred again ({dy} px): {log:?}") };
+        assert!(!bar.shared, "the bar is the batch blurred again ({dy} px): {bar:?}");
+        assert_eq!(bar.generation, kept, "the filtered bar is laid in the kept tile's pyramid ({dy} px)");
+        assert!(bar.loaded, "its passes load the levels they share with the kept tile ({dy} px)");
+        let mut fresh = scene(&gpu);
+        assert_eq!(px, frame(&mut fresh, dy), "the glass a fresh frame draws ({dy} px)");
+        // Inside the bar over the red half: the grey filter leaves no red cast.
+        let [r, g, bl, _] = s.px(&px, 60, 6);
+        assert!(r.abs_diff(g) <= 3 && g.abs_diff(bl) <= 3, "the bar's glass is grey ({dy} px): {:?}", [r, g, bl]);
     }
     assert!(!s.copied(), "neither the cards nor the bar copied a texture");
 }
