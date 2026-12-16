@@ -127,7 +127,32 @@ fn webgpu_surface_usage_always_includes_copy_src_for_backdrop_blur() {
     let render_only = TextureUsages::RENDER_ATTACHMENT;
     assert_eq!(
         surface_usage(render_only, Backend::BrowserWebGpu),
-        TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
+        TextureUsages::RENDER_ATTACHMENT
+            | TextureUsages::COPY_DST
+            | TextureUsages::COPY_SRC
+            | TextureUsages::TEXTURE_BINDING,
+    );
+}
+
+/// A backdrop blur reads the frame where it is drawn (`Renderer::set_backdrop_reads_target`):
+/// the canvas's frame texture must be sampleable, on WebGL2 and WebGPU alike, or the blur asks
+/// for a copy the surface cannot give and draws no glass (the mobile-web drawer, flat).
+#[test]
+fn web_surfaces_keep_sampling_so_a_backdrop_blur_reads_the_frame_in_place() {
+    use wgpu::{Backend, TextureUsages};
+    let sampled = TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING;
+    assert!(
+        surface_usage(sampled, Backend::Gl).contains(TextureUsages::TEXTURE_BINDING),
+        "WebGL2 keeps the sampling its frame texture offers",
+    );
+    assert_eq!(
+        surface_usage(TextureUsages::RENDER_ATTACHMENT, Backend::Gl),
+        TextureUsages::RENDER_ATTACHMENT,
+        "and asks for none it does not offer",
+    );
+    assert!(
+        surface_usage(TextureUsages::RENDER_ATTACHMENT, Backend::BrowserWebGpu).contains(TextureUsages::TEXTURE_BINDING),
+        "a WebGPU canvas is asked for sampling",
     );
 }
 
@@ -993,7 +1018,7 @@ fn webgpu_canvas_profile_overrides_format_and_usage_on_webgpu_only() {
     assert_eq!(resolve_preferred_surface_format(TextureFormat::Bgra8Unorm, &[TextureFormat::Bgra8Unorm], Backend::BrowserWebGpu, alt_no_copy), TextureFormat::Bgra8Unorm);
     assert_eq!(resolve_preferred_surface_format(TextureFormat::Bgra8Unorm, &caps, Backend::Gl, alt_no_copy), TextureFormat::Bgra8Unorm);
     let with_copy_src = TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC;
-    assert_eq!(surface_usage_with_profile(TextureUsages::RENDER_ATTACHMENT, Backend::BrowserWebGpu, default_p), with_copy_src | TextureUsages::COPY_DST);
+    assert_eq!(surface_usage_with_profile(TextureUsages::RENDER_ATTACHMENT, Backend::BrowserWebGpu, default_p), with_copy_src | TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING);
     assert_eq!(surface_usage_with_profile(with_copy_src, Backend::BrowserWebGpu, alt_no_copy), TextureUsages::RENDER_ATTACHMENT);
     assert_eq!(surface_usage_with_profile(with_copy_src, Backend::Gl, alt_no_copy), with_copy_src);
 }
