@@ -733,6 +733,9 @@ impl BackdropBlur {
     fn shared_pyramid_current(&self, format: wgpu::TextureFormat) -> bool {
         let Some((_, true)) = self.shared_now else { return false };
         let Some(pyramid) = &self.pyramid else { return false };
+        // Only a blur whose encoder was submitted is held: a dropped or held-back encoder, an
+        // unsubmitted flush or a detached renderer fails closed, as the whole-frame reuse does.
+        if self.prev_unsubmitted_flush || !pyramid.encode_sync.is_confirmed() { return false; }
         let Some(cache) = *self.shared_cache.lock().unwrap_or_else(|e| e.into_inner()) else { return false };
         cache.generation == pyramid.generation && cache.format == format
     }
@@ -756,6 +759,7 @@ impl BackdropBlur {
     fn own_pyramid_current(&self, batch: u32, format: wgpu::TextureFormat) -> bool {
         let Some((b, key, true)) = self.own_now else { return false };
         let Some(pyramid) = &self.pyramid else { return false };
+        if self.prev_unsubmitted_flush || !pyramid.encode_sync.is_confirmed() { return false; }
         let Some(cache) = *self.own_cache.lock().unwrap_or_else(|e| e.into_inner()) else { return false };
         b == batch && cache.key == key && cache.generation == pyramid.generation && cache.format == format
     }
@@ -920,13 +924,13 @@ impl BackdropBlur {
                 pass.draw(0..3, 0..1);
             }
         }
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.encoded_passes.fetch_add(plan::batch_pyramid_passes(max_n) as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         let prefix_sig = (!pyramid.encode_sync.has_unsubmitted_readers()).then_some(prefix_sig).flatten();
         let seq = encode_tracker.alloc_seq();
         pyramid.encode_sync.on_record(seq);
         encode_tracker.record_encoder(encoder, vec![(std::sync::Arc::clone(&pyramid.encode_sync), seq)]);
-        #[cfg(any(test, feature = "test-hooks"))]
-        self.encoded_passes.fetch_add(plan::batch_pyramid_passes(max_n) as u64, std::sync::atomic::Ordering::Relaxed);
-        }
         let epoch = NEXT_PYRAMID_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(any(test, feature = "test-hooks"))]
         self.encoded_tiles.fetch_add(members.len() as u64, std::sync::atomic::Ordering::Relaxed);

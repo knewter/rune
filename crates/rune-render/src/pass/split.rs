@@ -332,7 +332,20 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         {
             return None;
         }
-        let OpenPass { pass, encoder, view, scissor, timestamps, opaque, unscaled_viewport, blur_batch: _ } = self.take()?;
+        let OpenPass {
+            pass,
+            encoder,
+            view,
+            scissor,
+            timestamps,
+            opaque,
+            unscaled_viewport,
+            blur_batch: _,
+            cached_blur_epoch: _,
+            root_clear_bits: _,
+            reused_blur,
+            render_state: _,
+        } = self.take()?;
         drop(pass);
         then(&mut *encoder, view.texture());
         renderer.frame_draw_counters.add_pass();
@@ -354,14 +367,26 @@ impl<'a, 'p> ActivePass<'a, 'p> {
             multiview_mask: None,
         }).forget_lifetime();
         let [vw, vh] = size;
-        if vw > 0 && vh > 0 {
+        let mut render_state = PassRenderState::default();
+        if let Some(applied) = reopen_scissor(scissor, size) {
             next.set_viewport(0.0, 0.0, vw as f32, vh as f32, 0.0, 1.0);
-            match scissor {
-                Some([x, y, w, h]) => next.set_scissor_rect(x, y, w, h),
-                None => next.set_scissor_rect(0, 0, vw, vh),
-            }
+            next.set_scissor_rect(applied[0], applied[1], applied[2], applied[3]);
+            render_state.set_scissor(applied);
         }
-        *self = ActivePass::Owned(OpenPass { pass: next, encoder, view, scissor, timestamps, opaque, unscaled_viewport, blur_batch: None });
+        *self = ActivePass::Owned(OpenPass {
+            pass: next,
+            encoder,
+            view,
+            scissor,
+            timestamps,
+            opaque,
+            unscaled_viewport,
+            blur_batch: None,
+            cached_blur_epoch: None,
+            root_clear_bits: None,
+            reused_blur,
+            render_state,
+        });
         Some(())
     }
 

@@ -530,6 +530,9 @@ impl Renderer {
             // The shared backdrop under this frame is the one the pyramid holds: no split.
             #[cfg(any(test, feature = "test-hooks"))]
             blur.reused_shared.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Sampled again, not encoded: the frame's encoder reads the pyramid, as a reused
+            // whole-frame pyramid is read (`Renderer::record_backdrop_blur_read`).
+            pass.mark_reused_blur();
             pass.set_blur_batch(Some(record.batch));
         } else if !reuse_cached
             && pass.blur_batch() != Some(record.batch)
@@ -540,6 +543,9 @@ impl Renderer {
             // What is drawn under this own blur is what the pyramid holds: no split.
             #[cfg(any(test, feature = "test-hooks"))]
             blur.reused_own.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Sampled again, not encoded: the frame's encoder reads the pyramid, as a reused
+            // whole-frame pyramid is read (`Renderer::record_backdrop_blur_read`).
+            pass.mark_reused_blur();
             pass.set_blur_batch(Some(record.batch));
         } else if !reuse_cached && pass.blur_batch() != Some(record.batch) {
             let batch_end = blur.batches[record.batch as usize].end as usize;
@@ -882,7 +888,11 @@ impl Renderer {
             return None;
         }
         let mut h = rune_motion::Fx::default();
-        bytemuck::cast_slice::<Instance, u8>(prefix).hash(&mut h);
+        // The damage hash (`damaged::hash_instances`, two lanes a word at a time), as the
+        // whole-frame prefix signature keys it: `rune_motion::Fx` takes a byte a step, and keying a
+        // scrolling transcript's prefix byte by byte cost a quarter of a millisecond a frame on
+        // the Pixel 10 (simpleperf, 15 December 2026).
+        crate::damaged::hash_instances(prefix).hash(&mut h);
         (vw, vh, self.layers.image_content_gen, self.uploads.atlas_resets, self.layers.binding_generation()).hash(&mut h);
         // An effect in the prefix is the same pixels only while its compositor's generation
         // holds (`Renderer::set_effect_generation`).
@@ -893,5 +903,32 @@ impl Renderer {
             shared.hash(&mut h);
         }
         Some(h.finish())
+    }
+}
+
+#[cfg(test)]
+mod prefix_key_tests {
+    use super::*;
+
+    #[test]
+    fn every_word_of_a_prefix_moves_its_key() {
+        let base: Vec<Instance> = (0..9u32)
+            .map(|i| {
+                let mut inst = Instance::zeroed();
+                inst.rect = [i as f32, 2.0 * i as f32, 30.0, 40.0];
+                inst.fill = [0.1 * i as f32, 0.2, 0.3, 1.0];
+                inst
+            })
+            .collect();
+        let key = |p: &[Instance]| crate::damaged::hash_instances(p);
+        let k = key(&base);
+        assert_eq!(k, key(&base.clone()));
+        let words = bytemuck::cast_slice::<Instance, u32>(&base).len();
+        for at in 0..words {
+            let mut p = base.clone();
+            bytemuck::cast_slice_mut::<Instance, u32>(&mut p)[at] ^= 1;
+            assert_ne!(key(&p), k, "a change in word {at} kept the key");
+        }
+        assert_ne!(key(&base[..8]), k, "a shorter prefix kept the key");
     }
 }
