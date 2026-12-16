@@ -325,6 +325,10 @@ pub struct BackdropBlur {
     /// Tiles blurred by encoded batches, for tests: a shared batch blurs one.
     #[cfg(any(test, feature = "test-hooks"))]
     pub encoded_tiles: std::sync::atomic::AtomicU64,
+    /// Steps the shared and own keys took hashing what lies under their blurs, for tests: one
+    /// per word the hash mixes.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub key_steps: std::sync::atomic::AtomicU64,
     /// The encoder that last recorded a blur into the pyramid and the sequence it holds, so a
     /// later batch in the same encoder joins its token (`encode_batch`).
     pub tracked: std::sync::Mutex<Option<(crate::layers::encode::EncoderKey, u64)>>,
@@ -391,6 +395,8 @@ impl BackdropBlur {
             encoded_passes: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
             encoded_tiles: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
+            key_steps: std::sync::atomic::AtomicU64::new(0),
             tracked: std::sync::Mutex::new(None),
             gauss: false,
         };

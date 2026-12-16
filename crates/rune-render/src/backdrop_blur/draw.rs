@@ -890,11 +890,17 @@ impl Renderer {
             return None;
         }
         let mut h = rune_motion::Fx::default();
-        // The damage hash (`damaged::hash_instances`, two lanes a word at a time), as the
-        // whole-frame prefix signature keys it: `rune_motion::Fx` takes a byte a step, and keying a
-        // scrolling transcript's prefix byte by byte cost a quarter of a millisecond a frame on
-        // the Pixel 10 (simpleperf, 15 December 2026).
-        crate::damaged::hash_instances(prefix).hash(&mut h);
+        // Eight bytes a step ([`prefix_bytes_into`]): keyed byte by byte through `Fx::write` it
+        // cost a quarter of a millisecond a frame on the Pixel 10 (simpleperf, 15 December 2026),
+        // and four bytes a step through the damage hash (`damaged::hash_instances`, two
+        // multiplies a word) about a tenth (16 December 2026).
+        let bytes: &[u8] = bytemuck::cast_slice(prefix);
+        prefix_bytes_into(bytes, &mut h);
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(blur) = &self.backdrop_blur {
+            let steps = 1 + bytes.len() as u64 / 8 + bytes.len() as u64 % 8;
+            blur.key_steps.fetch_add(steps, std::sync::atomic::Ordering::Relaxed);
+        }
         (vw, vh, self.layers.image_content_gen, self.uploads.atlas_resets, self.layers.binding_generation()).hash(&mut h);
         // An effect in the prefix is the same pixels only while its compositor's generation
         // holds (`Renderer::set_effect_generation`).
@@ -905,6 +911,19 @@ impl Renderer {
             shared.hash(&mut h);
         }
         Some(h.finish())
+    }
+}
+
+/// The prefix's bytes into a backdrop key, eight at a time: `rune_motion::Fx` takes a byte a
+/// step through `write`, and one per `write_u64`.
+fn prefix_bytes_into(bytes: &[u8], h: &mut impl Hasher) {
+    h.write_usize(bytes.len());
+    let mut words = bytes.chunks_exact(8);
+    for word in &mut words {
+        h.write_u64(u64::from_ne_bytes(word.try_into().expect("chunks_exact gives eight bytes")));
+    }
+    for &byte in words.remainder() {
+        h.write_u64(u64::from(byte));
     }
 }
 
@@ -922,7 +941,11 @@ mod prefix_key_tests {
                 inst
             })
             .collect();
-        let key = |p: &[Instance]| crate::damaged::hash_instances(p);
+        let key = |p: &[Instance]| {
+            let mut h = rune_motion::Fx::default();
+            prefix_bytes_into(bytemuck::cast_slice(p), &mut h);
+            h.finish()
+        };
         let k = key(&base);
         assert_eq!(k, key(&base.clone()));
         let words = bytemuck::cast_slice::<Instance, u32>(&base).len();
