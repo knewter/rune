@@ -778,7 +778,7 @@ impl Renderer {
             return None;
         }
         let mut h = rune_motion::Fx::default();
-        bytemuck::cast_slice::<Instance, u8>(prefix).hash(&mut h);
+        prefix_bytes_into(bytemuck::cast_slice::<Instance, u8>(prefix), &mut h);
         (vw, vh, self.layers.image_content_gen, self.uploads.atlas_resets, self.layers.binding_generation()).hash(&mut h);
         // An effect in the prefix is the same pixels only while its compositor's generation
         // holds (`Renderer::set_effect_generation`).
@@ -789,5 +789,63 @@ impl Renderer {
             shared.hash(&mut h);
         }
         Some(h.finish())
+    }
+}
+
+/// The prefix's bytes into a backdrop key, eight at a time. `rune_motion::Fx` takes a byte a
+/// step through `write`, and a scrolling transcript's prefix (every instance under the bar,
+/// keyed again each frame) cost about a quarter of a millisecond of each frame that way on the
+/// Pixel 10 (simpleperf, 15 December 2026).
+fn prefix_bytes_into(bytes: &[u8], h: &mut impl Hasher) {
+    h.write_usize(bytes.len());
+    let mut words = bytes.chunks_exact(8);
+    for word in &mut words {
+        h.write_u64(u64::from_ne_bytes(word.try_into().expect("chunks_exact gives eight bytes")));
+    }
+    for &byte in words.remainder() {
+        h.write_u64(u64::from(byte));
+    }
+}
+
+#[cfg(test)]
+mod prefix_key_tests {
+    use std::hash::Hasher;
+
+    /// Counts the steps `rune_motion::Fx` takes: one per byte through `write`, one per word.
+    #[derive(Default)]
+    struct Steps(u64);
+    impl Hasher for Steps {
+        fn write(&mut self, bytes: &[u8]) { self.0 += bytes.len() as u64; }
+        fn write_u64(&mut self, _: u64) { self.0 += 1; }
+        fn write_usize(&mut self, _: usize) { self.0 += 1; }
+        fn finish(&self) -> u64 { self.0 }
+    }
+
+    #[test]
+    fn a_frames_prefix_is_keyed_a_word_at_a_time() {
+        // A transcript frame's prefix runs to thousands of instances; a step a byte cost a
+        // quarter of a millisecond a frame on the Pixel 10 (simpleperf, 15 December 2026).
+        let bytes = vec![7u8; 4003];
+        let mut h = Steps::default();
+        super::prefix_bytes_into(&bytes, &mut h);
+        assert!(h.0 <= 4003 / 8 + 8, "{} steps for 4003 bytes", h.0);
+    }
+
+    #[test]
+    fn every_byte_still_moves_the_key() {
+        let base: Vec<u8> = (0..203u32).map(|i| (i * 31 % 251) as u8).collect();
+        let key = |b: &[u8]| {
+            let mut h = rune_motion::Fx::default();
+            super::prefix_bytes_into(b, &mut h);
+            h.finish()
+        };
+        let k = key(&base);
+        assert_eq!(k, key(&base.clone()));
+        for at in 0..base.len() {
+            let mut b = base.clone();
+            b[at] ^= 1;
+            assert_ne!(key(&b), k, "a change at byte {at} kept the key");
+        }
+        assert_ne!(key(&base[..202]), k, "a shorter prefix kept the key");
     }
 }
