@@ -1996,8 +1996,11 @@ test('showMenu blocks activate while open and restores focus and selection to ac
     bridge.activate(h);
     assert.equal(doc.activeElement, menu);
 
-    // Viewport resize dismisses the menu and must return DOM focus + selection to h.textarea.
+    // A window that changes size dismisses the menu and must return DOM focus + selection to
+    // h.textarea.
+    globalThis.innerWidth = 700;
     win.dispatchEvent({ type: 'resize' });
+    globalThis.innerWidth = 800;
     assert.equal(body.children.find(el => el.getAttribute('data-rune-menu') !== null), undefined);
     assert.deepEqual(events, [{ kind: 'menu', id: null }]);
     assert.equal(doc.activeElement, h.textarea);
@@ -2031,6 +2034,54 @@ test('showMenu blocks activate while open and restores focus and selection to ac
     assert.equal(doc.activeElement, h.password);
     assert.equal(h.password.inputMode, 'text');
 
+    bridge.destroy(h);
+});
+
+test('a field menu opened by a long press stays while the on-screen keyboard comes and goes', () => {
+    // Android Chrome, long press in a field: the field's menu takes focus from the field, the
+    // keyboard comes or goes, and Chrome fires `resize` on the window though only the visual
+    // viewport moved (innerWidth and innerHeight unchanged). The menu, and its Paste, must stay.
+    const { doc, win, body, events, h } = setup({ coarse: true });
+    const spec = JSON.stringify({ items: [{ id: 'paste', title: 'Paste' }, { id: 'select-all', title: 'Select All' }] });
+    bridge.sync(h, 'ticket', '', 0, 0, 0, false);
+    bridge.activate(h);
+    assert.equal(doc.activeElement, h.textarea);
+
+    bridge.showMenu(h, spec, 20, 600, 160, false);
+    const menu = () => body.children.find(el => el.getAttribute('data-rune-menu') !== null);
+    assert.ok(menu(), 'the menu is shown');
+    assert.equal(doc.activeElement, menu());
+
+    const placed = menu();
+    placed.getBoundingClientRect = () => {
+        const left = parseFloat(placed.style.left), top = parseFloat(placed.style.top);
+        return { left, top, right: left + 160, bottom: top + 80, width: 160, height: 80 };
+    };
+    assert.equal(parseFloat(placed.style.top), 600, 'opened at the press');
+    const vv = Object.assign(new FakeNode('visualViewport'), { width: 800, height: 520, offsetLeft: 0, offsetTop: 0, scale: 1 });
+    win.visualViewport = vv;
+    globalThis.visualViewport = vv;
+    try {
+        win.dispatchEvent({ type: 'resize' });
+        assert.ok(menu(), 'a keyboard-only resize keeps the menu');
+        assert.deepEqual(events, [], 'nothing is answered');
+        assert.equal(doc.activeElement, menu(), 'focus stays in the menu');
+        const top = parseFloat(menu().style.top);
+        assert.equal(top, 520 - 4 - 80, 'the menu is moved above the keyboard');
+
+        vv.height = 844;
+        win.dispatchEvent({ type: 'resize' });
+        assert.ok(menu(), 'the keyboard going keeps it too');
+
+        // Picking Paste answers it and gives the field its focus back.
+        menu().children[0].dispatchEvent({ type: 'click', preventDefault() {} });
+        assert.deepEqual(events, [{ kind: 'menu', id: 'paste' }]);
+        assert.equal(menu(), undefined);
+        assert.equal(doc.activeElement, h.textarea);
+    } finally {
+        delete win.visualViewport;
+        delete globalThis.visualViewport;
+    }
     bridge.destroy(h);
 });
 

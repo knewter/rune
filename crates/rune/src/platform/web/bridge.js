@@ -3426,7 +3426,28 @@ export function showMenu(h, json, x, y, minWidth, dark) {
         }
     };
     const onWindowBlur = () => answer(null, !h.preserveHostFocus);
-    const onResize = () => answer(null, true);
+    // A window that changes size takes the menu down, as a native menu goes when its window
+    // resizes. A phone's on-screen keyboard coming or going is not one: it moves only the visual
+    // viewport, yet Android Chrome fires `resize` on the window for it, and a menu opened by a long
+    // press in a field moves focus off the field, which is what brings the keyboard or sends it
+    // away. Taking the menu down there took Paste away the moment it was shown (long press in a
+    // field on mobile web). The layout viewport is unchanged then, so the menu stays, kept inside
+    // what is still visible.
+    const openedAt = [globalThis.innerWidth, globalThis.innerHeight];
+    const onResize = () => {
+        if (globalThis.innerWidth !== openedAt[0] || globalThis.innerHeight !== openedAt[1]) {
+            answer(null, true);
+            return;
+        }
+        const vp = visualViewportBox();
+        for (const m of menus) {
+            const r = m.menu.getBoundingClientRect();
+            const l = Math.max(vp.left + 4, Math.min(r.left, vp.right - 4 - r.width));
+            const t = Math.max(vp.top + 4, Math.min(r.top, vp.bottom - 4 - r.height));
+            if (l !== r.left) m.menu.style.left = `${l}px`;
+            if (t !== r.top) m.menu.style.top = `${t}px`;
+        }
+    };
     document.addEventListener('keydown', onKey, true);
     document.addEventListener('pointerdown', onDown, true);
     window.addEventListener('blur', onWindowBlur);
