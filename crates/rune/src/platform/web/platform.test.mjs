@@ -1237,6 +1237,70 @@ test('styleInlineCanvas sets AppSpec height when page gave none and preserves pa
     }
 });
 
+test('a window blur while a clipboard read waits on the permission prompt is held until the read settles', async () => {
+    // The first Paste on a site: Chrome's clipboard-permission prompt takes focus from the window
+    // while readText() waits on it. Reported then, the blur ends the paste the person asked for.
+    const { doc, win, body } = installDom({ width: 390, height: 844 });
+    Object.defineProperty(globalThis, 'matchMedia', {
+        value: () => Object.assign(new FakeEventTarget(), { matches: false }),
+        configurable: true,
+    });
+    Object.defineProperty(globalThis, 'getComputedStyle', {
+        value: () => ({ paddingTop: '0', paddingRight: '0', paddingBottom: '0', paddingLeft: '0', color: 'rgb(0, 0, 0)' }),
+        configurable: true,
+    });
+    doc.hidden = false;
+    let focused = true;
+    doc.hasFocus = () => focused;
+    const canvas = doc.createElement('canvas');
+    body.append(canvas);
+    const events = [];
+    const dispose = platform.viewport(canvas, msg => events.push(JSON.parse(msg)), false);
+    await Promise.resolve();
+    events.length = 0;
+
+    const origNav = globalThis.navigator;
+    let allow;
+    Object.defineProperty(globalThis, 'navigator', {
+        value: { clipboard: { readText: () => new Promise(resolve => { allow = resolve; }) } },
+        configurable: true,
+    });
+    try {
+        const read = platform.readClipboard(false, false, 0);
+        // The prompt comes up: the window loses focus.
+        focused = false;
+        win.dispatchEvent({ type: 'blur' });
+        assert.deepEqual(events, [], 'the blur is held while the read waits');
+        // Allowed: the window has focus again, and the read returns the text.
+        focused = true;
+        win.dispatchEvent({ type: 'focus' });
+        allow('ticket');
+        assert.deepEqual(await read, { text: 'ticket' });
+        assert.deepEqual(events, [{ kind: 'focus', focused: true }], 'Rune never hears a blur');
+
+        // Left for another window while the prompt is up: the blur is reported once the read settles.
+        events.length = 0;
+        const left = platform.readClipboard(false, false, 0);
+        focused = false;
+        win.dispatchEvent({ type: 'blur' });
+        assert.deepEqual(events, []);
+        allow('ticket');
+        await left;
+        assert.deepEqual(events, [{ kind: 'focus', focused: false }]);
+
+        // With no read waiting, a blur is reported at once, as before.
+        events.length = 0;
+        focused = true;
+        win.dispatchEvent({ type: 'focus' });
+        focused = false;
+        win.dispatchEvent({ type: 'blur' });
+        assert.deepEqual(events, [{ kind: 'focus', focused: true }, { kind: 'focus', focused: false }]);
+    } finally {
+        Object.defineProperty(globalThis, 'navigator', { value: origNav, configurable: true });
+        dispose();
+    }
+});
+
 test('readClipboard and pngBytes transcode non-PNG raster images via createImageBitmap and prefer PNG when present', async () => {
     const origNav = globalThis.navigator;
     const origCreateBitmap = globalThis.createImageBitmap;

@@ -560,6 +560,25 @@ async function transcodeImageToPng(blob, max) {
 export async function readClipboard(rich, image, maxImage) {
     const clipboard = navigator.clipboard;
     if (!clipboard) throw new Error('Clipboard requires HTTPS.');
+    clipboardReads += 1;
+    try {
+        return await readClipboardForms(clipboard, rich, image, maxImage);
+    } finally {
+        clipboardReads -= 1;
+        if (clipboardReads === 0) for (const report of [...afterClipboardReads]) report();
+    }
+}
+
+// Clipboard reads in flight, and the window-focus reports held back until they settle. The first
+// read on a site puts up the browser's own permission prompt ("wants to see text and images
+// copied to the clipboard"), which takes focus from the window; reported, that blur ends the
+// paste the person asked for (`keys_lost` cancels pending pastes), and the text the read returns
+// once they allow it is dropped. So a blur while a read waits is reported after it settles, and
+// only if the window is still without focus then.
+let clipboardReads = 0;
+const afterClipboardReads = new Set();
+
+async function readClipboardForms(clipboard, rich, image, maxImage) {
     if (rich && clipboard.read) {
         try {
             let text, html, png;
@@ -1139,7 +1158,15 @@ export function viewport(canvas, callback, embedded) {
         lastTextScale = next;
         callback(JSON.stringify({ kind: 'text_scale', scale: next }));
     };
-    const focus = () => callback(JSON.stringify({ kind: 'focus', focused: document.hasFocus() }));
+    const reportFocus = () => {
+        afterClipboardReads.delete(reportFocus);
+        if (!disposed) callback(JSON.stringify({ kind: 'focus', focused: document.hasFocus() }));
+    };
+    const focus = () => {
+        // The browser's clipboard-permission prompt (`readClipboard`): held until the read settles.
+        if (clipboardReads > 0 && !document.hasFocus()) { afterClipboardReads.add(reportFocus); return; }
+        reportFocus();
+    };
     let lastHourCycle = null;
     const languageChange = () => {
         if (disposed) return;
@@ -1330,6 +1357,7 @@ export function viewport(canvas, callback, embedded) {
         moreContrast.removeEventListener('change', contrast);
         window.removeEventListener('focus', focus);
         window.removeEventListener('blur', focus);
+        afterClipboardReads.delete(reportFocus);
         window.removeEventListener('languagechange', languageChange);
         document.removeEventListener('visibilitychange', visibility);
         document.removeEventListener('freeze', hidePage);
