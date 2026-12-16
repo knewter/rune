@@ -478,6 +478,7 @@ test('probeWebGpuCanvas fast-path passes candidate 1 at target dimensions, uncon
         format: 'bgra8unorm',
         formatOverride: null,
         allowCopyUsage: true,
+        allowSampling: true,
         error: null,
     });
     assert.equal(h.canvases.length, 1);
@@ -487,7 +488,7 @@ test('probeWebGpuCanvas fast-path passes candidate 1 at target dimensions, uncon
     assert.equal(h.canvases[0].width, 0);
     assert.equal(h.canvases[0].height, 0);
     assert.equal(h.configures[0].cfg.format, 'bgra8unorm');
-    assert.equal(h.configures[0].cfg.usage, 0x10 | 0x01 | 0x02);
+    assert.equal(h.configures[0].cfg.usage, 0x10 | 0x01 | 0x02 | 0x04);
     assert.equal(h.configures[0].cfg.alphaMode, 'opaque');
     assert.equal('viewFormats' in h.configures[0].cfg, false);
     assert.deepEqual(h.viewCalls, [null]);
@@ -498,7 +499,24 @@ test('probeWebGpuCanvas fast-path passes candidate 1 at target dimensions, uncon
 test('probeWebGpuCanvas negotiates fallback format and RENDER_ATTACHMENT-only usage when earlier candidates fail', async () => {
     class GPUValidationError { constructor(message) { this.message = message; } }
 
-    // 1. bgra8unorm + COPY fails -> negotiates rgba8unorm + COPY (candidate 2).
+    // 1. TEXTURE_BINDING refused -> keeps the preferred format and the copy usages (candidate 2).
+    const hNoSampling = makeProbeHarness({
+        fail: (cfg) => ((cfg.usage & 0x04) !== 0 ? new GPUValidationError('texture binding rejected') : null),
+    });
+    const resNoSampling = await withNavigatorPreferred('bgra8unorm', () => probeWebGpuCanvas(hNoSampling.device, hNoSampling.sourceCanvas, 1600, 1000, true, false));
+    assert.deepEqual(resNoSampling, {
+        ok: true,
+        format: 'bgra8unorm',
+        formatOverride: null,
+        allowCopyUsage: true,
+        allowSampling: false,
+        error: null,
+    });
+    assert.equal(hNoSampling.canvases.length, 2);
+    assert.equal(hNoSampling.configures[1].cfg.usage, 0x10 | 0x01 | 0x02);
+    assert.deepEqual(hNoSampling.stats(), { unconfigures: 2, pushedScopes: 6, poppedScopes: 6 });
+
+    // 2. bgra8unorm fails -> negotiates rgba8unorm + COPY + TEXTURE_BINDING (candidate 3).
     const hAlt = makeProbeHarness({
         fail: (cfg) => (cfg.format === 'bgra8unorm' ? new GPUValidationError('GOB mismatch') : null),
     });
@@ -508,12 +526,13 @@ test('probeWebGpuCanvas negotiates fallback format and RENDER_ATTACHMENT-only us
         format: 'rgba8unorm',
         formatOverride: 'rgba8unorm',
         allowCopyUsage: true,
+        allowSampling: true,
         error: null,
     });
-    assert.equal(hAlt.canvases.length, 2);
-    assert.deepEqual(hAlt.stats(), { unconfigures: 2, pushedScopes: 6, poppedScopes: 6 });
+    assert.equal(hAlt.canvases.length, 3);
+    assert.deepEqual(hAlt.stats(), { unconfigures: 3, pushedScopes: 9, poppedScopes: 9 });
 
-    // 2. COPY usages fail on both formats -> negotiates preferred + RENDER_ATTACHMENT-only (candidate 3).
+    // 3. COPY usages fail on both formats -> negotiates preferred + RENDER_ATTACHMENT-only (candidate 5).
     const hNoCopy = makeProbeHarness({
         fail: (cfg) => ((cfg.usage & (0x01 | 0x02)) !== 0 ? new GPUValidationError('copy usage rejected') : null),
     });
@@ -523,13 +542,14 @@ test('probeWebGpuCanvas negotiates fallback format and RENDER_ATTACHMENT-only us
         format: 'bgra8unorm',
         formatOverride: null,
         allowCopyUsage: false,
+        allowSampling: false,
         error: null,
     });
-    assert.equal(hNoCopy.canvases.length, 3);
-    assert.equal(hNoCopy.configures[2].cfg.usage, 0x10);
-    assert.deepEqual(hNoCopy.stats(), { unconfigures: 3, pushedScopes: 9, poppedScopes: 9 });
+    assert.equal(hNoCopy.canvases.length, 5);
+    assert.equal(hNoCopy.configures[4].cfg.usage, 0x10);
+    assert.deepEqual(hNoCopy.stats(), { unconfigures: 5, pushedScopes: 15, poppedScopes: 15 });
 
-    // 3. Only candidate 4 (alt format + RENDER_ATTACHMENT-only) passes.
+    // 4. Only candidate 6 (alt format + RENDER_ATTACHMENT-only) passes.
     const hBoth = makeProbeHarness({
         fail: (cfg) => (
             cfg.format === 'bgra8unorm' || (cfg.usage & (0x01 | 0x02)) !== 0
@@ -543,13 +563,14 @@ test('probeWebGpuCanvas negotiates fallback format and RENDER_ATTACHMENT-only us
         format: 'rgba8unorm',
         formatOverride: 'rgba8unorm',
         allowCopyUsage: false,
+        allowSampling: false,
         error: null,
     });
-    assert.equal(hBoth.canvases.length, 4);
-    assert.deepEqual(hBoth.stats(), { unconfigures: 4, pushedScopes: 12, poppedScopes: 12 });
+    assert.equal(hBoth.canvases.length, 6);
+    assert.deepEqual(hBoth.stats(), { unconfigures: 6, pushedScopes: 18, poppedScopes: 18 });
 });
 
-test('probeWebGpuCanvas rejects when all 4 candidates fail while keeping scopes balanced and host canvas untouched', async () => {
+test('probeWebGpuCanvas rejects when all 6 candidates fail while keeping scopes balanced and host canvas untouched', async () => {
     class GPUValidationError { constructor(message) { this.message = message; } }
     const h = makeProbeHarness({
         fail: () => new GPUValidationError('ImportMemory failed'),
@@ -560,16 +581,17 @@ test('probeWebGpuCanvas rejects when all 4 candidates fail while keeping scopes 
         format: null,
         formatOverride: null,
         allowCopyUsage: false,
+        allowSampling: false,
         error: 'GPUValidationError: ImportMemory failed',
     });
-    assert.equal(h.canvases.length, 4);
-    for (let i = 0; i < 4; i += 1) {
+    assert.equal(h.canvases.length, 6);
+    for (let i = 0; i < 6; i += 1) {
         assert.equal(h.configures[i].width, 1200);
         assert.equal(h.configures[i].height, 900);
         assert.equal(h.canvases[i].width, 0);
         assert.equal(h.canvases[i].height, 0);
     }
-    assert.deepEqual(h.stats(), { unconfigures: 4, pushedScopes: 12, poppedScopes: 12 });
+    assert.deepEqual(h.stats(), { unconfigures: 6, pushedScopes: 18, poppedScopes: 18 });
 });
 
 test('probeWebGpuCanvas matches NVIDIA/Vulkan GOB alignment: healthy viewports pass, misaligned viewports fail closed, invalid dims use 128x128 and clamp', async () => {
@@ -600,14 +622,14 @@ test('probeWebGpuCanvas matches NVIDIA/Vulkan GOB alignment: healthy viewports p
         const h = makeProbeHarness({ fail: gobFail, maxTextureDimension2D: 8192 });
         const res = await withNavigatorPreferred('bgra8unorm', () => probeWebGpuCanvas(h.device, h.sourceCanvas, w, hDim, true, false));
         assert.equal(res.ok, false, `expected ${w}x${hDim} to fail closed under GOB mock`);
-        assert.equal(h.configures.length, 4);
-        for (let i = 0; i < 4; i += 1) {
+        assert.equal(h.configures.length, 6);
+        for (let i = 0; i < 6; i += 1) {
             assert.equal(h.configures[i].width, w);
             assert.equal(h.configures[i].height, hDim);
             assert.equal(h.canvases[i].width, 0);
             assert.equal(h.canvases[i].height, 0);
         }
-        assert.deepEqual(h.stats(), { unconfigures: 4, pushedScopes: 12, poppedScopes: 12 });
+        assert.deepEqual(h.stats(), { unconfigures: 6, pushedScopes: 18, poppedScopes: 18 });
     }
 
     // Invalid / non-positive / NaN / omitted dimensions fall back to 128x128 (GOB-aligned).
@@ -639,6 +661,7 @@ test('probeWebGpuCanvas configures srgb viewFormats when srgbBlend is false and 
         format: 'rgba8unorm',
         formatOverride: null,
         allowCopyUsage: true,
+        allowSampling: true,
         error: null,
     });
     assert.equal(h.configures.length, 1);

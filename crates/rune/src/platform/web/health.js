@@ -188,11 +188,15 @@ function resolveProbeDim(value, maxDim) {
 // SharedImage GOB-alignment failures without rejecting healthy viewports, and falls back to
 // 128x128 (128B-pitch and 128-row GOB-aligned) only on invalid/non-positive dimensions.
 //
-// Tries up to 4 `(format, usage)` candidates inside error scopes:
-//   1. `(preferred, RENDER_ATTACHMENT | COPY_SRC | COPY_DST)`
-//   2. `(alt8BitFormat, RENDER_ATTACHMENT | COPY_SRC | COPY_DST)`
-//   3. `(preferred, RENDER_ATTACHMENT)`
-//   4. `(alt8BitFormat, RENDER_ATTACHMENT)`
+// Tries up to 6 `(format, usage)` candidates inside error scopes:
+//   1. `(preferred, RENDER_ATTACHMENT | COPY_SRC | COPY_DST | TEXTURE_BINDING)`
+//   2. `(preferred, RENDER_ATTACHMENT | COPY_SRC | COPY_DST)`
+//   3. `(alt8BitFormat, RENDER_ATTACHMENT | COPY_SRC | COPY_DST | TEXTURE_BINDING)`
+//   4. `(alt8BitFormat, RENDER_ATTACHMENT | COPY_SRC | COPY_DST)`
+//   5. `(preferred, RENDER_ATTACHMENT)`
+//   6. `(alt8BitFormat, RENDER_ATTACHMENT)`
+// `TEXTURE_BINDING` lets a backdrop blur sample the frame where it is drawn rather than copy it
+// (`allowSampling`); a canvas refusing it keeps the copy usages, and the blur copies.
 //
 // Releases each detached probe canvas immediately via `ctx.unconfigure()` and `0x0` sizing, and
 // never touches `sourceCanvas.getContext()`, leaving the host canvas unlocked for WebGL2 or
@@ -217,6 +221,7 @@ export async function probeWebGpuCanvas(
             format: null,
             formatOverride: null,
             allowCopyUsage: false,
+            allowSampling: false,
             error: 'WebGPU device lacks error-scope or command-submission APIs for swapchain probe',
         };
     }
@@ -234,12 +239,16 @@ export async function probeWebGpuCanvas(
     const renderAttachment = globalThis.GPUTextureUsage?.RENDER_ATTACHMENT ?? 0x10;
     const copySrc = globalThis.GPUTextureUsage?.COPY_SRC ?? 0x01;
     const copyDst = globalThis.GPUTextureUsage?.COPY_DST ?? 0x02;
+    const textureBinding = globalThis.GPUTextureUsage?.TEXTURE_BINDING ?? 0x04;
     const withCopy = renderAttachment | copySrc | copyDst;
+    const withSampling = withCopy | textureBinding;
     const candidates = [
-        { format: preferred, allowCopyUsage: true, usage: withCopy },
-        { format: altFormat, allowCopyUsage: true, usage: withCopy },
-        { format: preferred, allowCopyUsage: false, usage: renderAttachment },
-        { format: altFormat, allowCopyUsage: false, usage: renderAttachment },
+        { format: preferred, allowCopyUsage: true, allowSampling: true, usage: withSampling },
+        { format: preferred, allowCopyUsage: true, allowSampling: false, usage: withCopy },
+        { format: altFormat, allowCopyUsage: true, allowSampling: true, usage: withSampling },
+        { format: altFormat, allowCopyUsage: true, allowSampling: false, usage: withCopy },
+        { format: preferred, allowCopyUsage: false, allowSampling: false, usage: renderAttachment },
+        { format: altFormat, allowCopyUsage: false, allowSampling: false, usage: renderAttachment },
     ];
     let lastError = null;
     for (const candidate of candidates) {
@@ -250,6 +259,7 @@ export async function probeWebGpuCanvas(
                 format: null,
                 formatOverride: null,
                 allowCopyUsage: false,
+                allowSampling: false,
                 error: 'document cannot create detached <canvas> for WebGPU swapchain probe',
             };
         }
@@ -317,6 +327,7 @@ export async function probeWebGpuCanvas(
                 format: candidate.format,
                 formatOverride: candidate.format === preferred ? null : candidate.format,
                 allowCopyUsage: candidate.allowCopyUsage,
+                allowSampling: candidate.allowSampling,
                 error: null,
             };
         }
@@ -327,6 +338,7 @@ export async function probeWebGpuCanvas(
         format: null,
         formatOverride: null,
         allowCopyUsage: false,
+        allowSampling: false,
         error: lastError ?? 'WebGPU canvas swapchain probe failed',
     };
 }

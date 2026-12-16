@@ -14,6 +14,9 @@ pub mod filter;
 pub mod pipelines;
 pub mod plan;
 mod prefix;
+#[cfg(test)]
+#[path = "backdrop_blur/levels_apart_tests.rs"]
+mod levels_apart_tests;
 
 pub use filter::{BACKDROP_FILTER_PARAM, BackdropCompositeUniform, BackdropFilterDraw, FILTER_COMPOSITE_WGSL, filter_composite_wgsl};
 pub use pipelines::WarmedBackdropBlur;
@@ -43,6 +46,17 @@ pub const MAX_BACKDROP_BLURS: usize = 4;
 
 /// Pyramid levels below the backdrop, the first at half resolution.
 pub const MIPS: u32 = 7;
+
+/// Whether the blur pyramid's levels are textures of their own rather than mips of one texture
+/// a chain. Each pass reads one level and draws into the next: as mips of one texture, a pass
+/// samples the texture it draws into, at another level. GL allows that, but Chrome's GLES command
+/// validator (Android Chrome's WebGL2) refuses any draw sampling a texture its framebuffer has
+/// attached, whatever the level ("Source and destination textures of the draw are the same"):
+/// every pass after the first was dropped, the pyramid stayed empty, and the glass drew a flat
+/// tint. On GL, levels apart; elsewhere mips, one allocation a chain.
+pub fn levels_apart(backend: wgpu::Backend) -> bool {
+    backend == wgpu::Backend::Gl
+}
 /// Uniform slot stride: the largest `min_uniform_buffer_offset_alignment` WebGPU allows.
 pub const SLOT: u64 = 256;
 /// Uniform slots per record: one per level for passes that read the pyramid, then the first
@@ -209,8 +223,12 @@ pub struct Pyramid {
     /// Level 0 in texels; level m is `size >> m`.
     pub size: [u32; 2],
     /// Backing multi-mip textures kept so `wasm32` destroys them immediately when rebuilt/dropped.
+    /// Where the levels are textures of their own ([`levels_apart`]), these hold level 0.
     pub _down_texture: rune_staging::OwnedTexture,
     pub _up_texture: rune_staging::OwnedTexture,
+    /// Levels 1 and on of each chain where they are textures of their own ([`levels_apart`]);
+    /// empty where they are mips of `_down_texture` and `_up_texture`.
+    pub _levels: Box<[rune_staging::OwnedTexture]>,
     /// Frozen at build: `MIPS` down views and `(MIPS - 1).max(1)` up views.
     pub down: Box<[wgpu::TextureView]>,
     pub up: Box<[wgpu::TextureView]>,
@@ -579,7 +597,7 @@ impl BackdropBlur {
         let (pyr_bytes, pyr_allocs) = self.pyramid.iter().chain(&self.side).fold((0u64, 0u32), |(bytes, allocs), p| {
             let down = super::residency::mip_chain_bytes(p.size[0], p.size[1], p.down.len() as u32, 1, bpp);
             let up = super::residency::mip_chain_bytes(p.size[0], p.size[1], p.up.len() as u32, 1, bpp);
-            (bytes.saturating_add(down).saturating_add(up), allocs + 2)
+            (bytes.saturating_add(down).saturating_add(up), allocs + 2 + p._levels.len() as u32)
         });
         let (filter_bytes, filter_allocs) = self.filter.as_ref().map_or((0, 0), |f| (f.uniforms.size(), 1));
         (pyr_bytes, pyr_allocs, super::residency::texture_logical_bytes(&self.white).saturating_add(bpp), self.uniforms.size().saturating_add(filter_bytes), filter_allocs)
@@ -716,26 +734,45 @@ impl BackdropBlur {
     #[cold]
     #[inline(never)]
     fn build_pyramid(&self, device: &wgpu::Device, size: [u32; 2]) -> Pyramid {
-        let chain = |label, mips: u32| {
-            let t = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
+        self.build_pyramid_with(device, size, levels_apart(device.adapter_info().backend))
+    }
+
+    /// The pyramid at `size`, its levels textures of their own when `apart` ([`levels_apart`]),
+    /// else mips of one texture a chain.
+    pub(crate) fn build_pyramid_with(&self, device: &wgpu::Device, size: [u32; 2], apart: bool) -> Pyramid {
+        let texture = |label, [width, height]: [u32; 2], mips: u32| {
+            rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
-                size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
                 mip_level_count: mips,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: self.warmed.format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
-            }));
+            }))
+        };
+        let mut kept = Vec::new();
+        let mut chain = |label, mips: u32| {
+            if apart {
+                let mut levels = (0..mips).map(|m| texture(label, size.map(|s| (s >> m).max(1)), 1));
+                let first = levels.next().expect("a chain has a level");
+                let mut views = vec![first.create_view(&wgpu::TextureViewDescriptor::default())];
+                for level in levels {
+                    views.push(level.create_view(&wgpu::TextureViewDescriptor::default()));
+                    kept.push(level);
+                }
+                return (first, views.into_boxed_slice());
+            }
+            let t = texture(label, size, mips);
             let views = (0..mips)
                 .map(|m| t.create_view(&wgpu::TextureViewDescriptor { base_mip_level: m, mip_level_count: Some(1), ..Default::default() }))
                 .collect::<Box<[_]>>();
             (t, views)
         };
-        let ((_down_texture, down), (_up_texture, up)) = (
-            chain("backdrop blur down", MIPS),
-            chain("backdrop blur up", (MIPS - 1).max(1)),
-        );
+        let (_down_texture, down) = chain("backdrop blur down", MIPS);
+        let (_up_texture, up) = chain("backdrop blur up", (MIPS - 1).max(1));
+        let _levels = kept.into_boxed_slice();
         let m = down.len();
         let down_binds = (1..m).map(|k| self.level_bind(device, &down[k - 1], &self.dummy)).collect();
         let up_binds = (0..m.saturating_sub(1))
@@ -759,6 +796,7 @@ impl BackdropBlur {
             size,
             _down_texture,
             _up_texture,
+            _levels,
             down,
             up,
             down_binds,

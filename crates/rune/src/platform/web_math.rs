@@ -160,11 +160,14 @@ pub(crate) fn select_surface_alpha(
 pub(crate) struct WebGpuCanvasProfile {
     pub format_override: Option<wgpu::TextureFormat>,
     pub allow_copy_usage: bool,
+    /// The probe configured the canvas with `TEXTURE_BINDING` too: a backdrop blur samples the
+    /// frame where it is drawn rather than copying it.
+    pub allow_sampling: bool,
 }
 
 impl Default for WebGpuCanvasProfile {
     fn default() -> Self {
-        Self { format_override: None, allow_copy_usage: true }
+        Self { format_override: None, allow_copy_usage: true, allow_sampling: true }
     }
 }
 
@@ -185,12 +188,13 @@ pub(crate) fn resolve_preferred_surface_format(
     default_format
 }
 
-/// Surface texture usages for a web canvas, honoring `profile.allow_copy_usage` on WebGPU.
+/// Surface texture usages for a web canvas, honoring the probe's `profile` on WebGPU.
 ///
 /// WebGPU canvases normally accept `COPY_DST` (retained loop-only frames), `COPY_SRC` (drift
-/// readback) and `TEXTURE_BINDING` even though wgpu's capabilities report only
-/// `RENDER_ATTACHMENT`. When the detached-canvas probe only passed without those usages,
-/// `allow_copy_usage == false` restricts WebGPU to `RENDER_ATTACHMENT`. WebGL2 runs through
+/// readback and backdrop copies) and `TEXTURE_BINDING` even though wgpu's capabilities report
+/// only `RENDER_ATTACHMENT`. When the detached-canvas probe passed only without sampling,
+/// `allow_sampling == false` drops `TEXTURE_BINDING` (a blur then copies the frame); when it passed
+/// only without copy usages, `allow_copy_usage == false` restricts WebGPU to `RENDER_ATTACHMENT`. WebGL2 runs through
 /// `wgpu-core`, which rejects any usage absent from `caps_usages`; its frame is an ordinary
 /// texture blitted to the canvas at present, which the GL backend offers to sample.
 ///
@@ -204,9 +208,10 @@ pub(crate) fn surface_usage_with_profile(
     let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
     if backend == wgpu::Backend::BrowserWebGpu {
         if profile.allow_copy_usage {
-            usage |= wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::TEXTURE_BINDING;
+            usage |= wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC;
+            if profile.allow_sampling {
+                usage |= wgpu::TextureUsages::TEXTURE_BINDING;
+            }
         }
     } else {
         usage |= caps_usages & (wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING);

@@ -166,7 +166,12 @@ pub(super) async fn probe_webgpu_canvas(
         .ok()
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    Ok(super::web_math::WebGpuCanvasProfile { format_override, allow_copy_usage })
+    // Absent from an older probe's answer: no sampling, the blur copies as it did.
+    let allow_sampling = js_sys::Reflect::get(&res, &JsValue::from_str("allowSampling"))
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    Ok(super::web_math::WebGpuCanvasProfile { format_override, allow_copy_usage, allow_sampling })
 }
 
 /// Validation, out-of-memory and internal error scopes on the JS device.

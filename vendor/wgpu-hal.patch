@@ -6086,7 +6086,7 @@ index 89c7dc4..f50410e 100644
 +    }
 +}
 diff --git a/src/gles/adapter.rs b/src/gles/adapter.rs
-index 47b8115..de2a31c 100644
+index 47b8115..f1593a0 100644
 --- a/src/gles/adapter.rs
 +++ b/src/gles/adapter.rs
 @@ -1,5 +1,5 @@
@@ -6214,7 +6214,7 @@ index 47b8115..de2a31c 100644
              features,
              capabilities: crate::Capabilities {
                  limits,
-@@ -1373,7 +1434,14 @@ impl crate::Adapter for super::Adapter {
+@@ -1373,10 +1434,24 @@ impl crate::Adapter for super::Adapter {
                  } else {
                      vec![wgt::PresentMode::Fifo] //TODO
                  },
@@ -6229,8 +6229,19 @@ index 47b8115..de2a31c 100644
 +                },
                  maximum_frame_latency: 2..=2, //TODO, unused currently
                  current_extent: None,
-                 usage: wgt::TextureUses::COLOR_TARGET,
-@@ -1467,4 +1535,105 @@ mod tests {
+-                usage: wgt::TextureUses::COLOR_TARGET,
++                // A WebGL surface's frame is an ordinary texture, blitted to the canvas at
++                // present (`web.rs`), so it can be sampled as well as drawn into. Elsewhere
++                // the frame is the window system's renderbuffer.
++                usage: if cfg!(webgl) {
++                    wgt::TextureUses::COLOR_TARGET | wgt::TextureUses::RESOURCE
++                } else {
++                    wgt::TextureUses::COLOR_TARGET
++                },
+             })
+         } else {
+             None
+@@ -1467,4 +1542,105 @@ mod tests {
              (3, 0)
          );
      }

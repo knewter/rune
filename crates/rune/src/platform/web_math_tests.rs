@@ -156,6 +156,21 @@ fn web_surfaces_keep_sampling_so_a_backdrop_blur_reads_the_frame_in_place() {
     );
 }
 
+/// A WebGPU canvas is asked for sampling only where the probe configured one with it: a canvas
+/// that refused it keeps its copy usages, so a blur copies the frame rather than drawing none.
+#[test]
+fn webgpu_surface_asks_for_sampling_only_where_the_probe_configured_it() {
+    use wgpu::{Backend, TextureUsages};
+    let render_only = TextureUsages::RENDER_ATTACHMENT;
+    let copies = render_only | TextureUsages::COPY_SRC | TextureUsages::COPY_DST;
+    let sampling = WebGpuCanvasProfile { format_override: None, allow_copy_usage: true, allow_sampling: true };
+    assert_eq!(surface_usage_with_profile(render_only, Backend::BrowserWebGpu, sampling), copies | TextureUsages::TEXTURE_BINDING);
+    let copy_only = WebGpuCanvasProfile { allow_sampling: false, ..sampling };
+    assert_eq!(surface_usage_with_profile(render_only, Backend::BrowserWebGpu, copy_only), copies);
+    let neither = WebGpuCanvasProfile { allow_copy_usage: false, allow_sampling: false, ..sampling };
+    assert_eq!(surface_usage_with_profile(render_only, Backend::BrowserWebGpu, neither), render_only);
+}
+
 #[test]
 fn only_non_webgpu_backends_need_device_polling() {
     use wgpu::Backend;
@@ -1012,7 +1027,7 @@ fn webgpu_canvas_profile_overrides_format_and_usage_on_webgpu_only() {
     use wgpu::{Backend, TextureFormat, TextureUsages};
     let caps = [TextureFormat::Bgra8Unorm, TextureFormat::Rgba8Unorm];
     let default_p = WebGpuCanvasProfile::default();
-    let alt_no_copy = WebGpuCanvasProfile { format_override: Some(TextureFormat::Rgba8Unorm), allow_copy_usage: false };
+    let alt_no_copy = WebGpuCanvasProfile { format_override: Some(TextureFormat::Rgba8Unorm), allow_copy_usage: false, allow_sampling: false };
     assert_eq!(resolve_preferred_surface_format(TextureFormat::Bgra8Unorm, &caps, Backend::BrowserWebGpu, default_p), TextureFormat::Bgra8Unorm);
     assert_eq!(resolve_preferred_surface_format(TextureFormat::Bgra8Unorm, &caps, Backend::BrowserWebGpu, alt_no_copy), TextureFormat::Rgba8Unorm);
     assert_eq!(resolve_preferred_surface_format(TextureFormat::Bgra8Unorm, &[TextureFormat::Bgra8Unorm], Backend::BrowserWebGpu, alt_no_copy), TextureFormat::Bgra8Unorm);
