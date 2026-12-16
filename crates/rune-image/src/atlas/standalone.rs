@@ -77,6 +77,19 @@ impl ImageAtlas {
         })
     }
 
+    /// Whether any head slot of `source_id` at `generation` was drawn last frame or this one.
+    fn drawn_lately(&self, source_id: u64, generation: u64) -> bool {
+        self.head_slots_by_source
+            .get(&source_id)
+            .is_some_and(|levels| {
+                levels.iter().any(|&lv| {
+                    self.slots
+                        .get(&(source_id, lv))
+                        .is_some_and(|s| s.generation == generation && (s.shown || s.touched))
+                })
+            })
+    }
+
     /// Defers a non-resident standalone image upload to a live off-UI-thread worker when possible.
     pub(super) fn defer_standalone_upload(
         &mut self,
@@ -93,7 +106,13 @@ impl ImageAtlas {
         if !crate::gpu_upload::has_live_uploader(device_key) {
             return false;
         }
-        if pixels.image_state().is_none()
+        // An image drawn last frame (or already this frame) from an uploaded page keeps that
+        // page: the renderer holds the texture it adopted even after the worker evicts its own
+        // handle to stay under its cap, which a second large picture or a page of new images can
+        // do. Sending it back to the worker would leave it out of the frame until the upload
+        // publishes. An image not drawn lately goes back to the worker, since a renderer at
+        // rest may have let its texture go.
+        if (pixels.image_state().is_none() || self.drawn_lately(pixels.id, generation))
             && self.has_uploaded_standalone_sibling(pixels.id, generation)
         {
             return false;
