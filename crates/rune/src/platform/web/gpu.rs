@@ -379,6 +379,14 @@ pub(super) struct PreparedGpu {
     capture: Option<(crate::frame::capture::GpuCaptureBatch, Option<wgpu::Device>)>,
 }
 
+/// A canvas frame the browser lets be sampled (`web_math::surface_usage_with_profile` keeps
+/// `TEXTURE_BINDING`) is read by the frame's backdrop blurs in place of a copy of it, as a
+/// window's drawable is (`window/host/render/prepare.rs`). Without this the web frame took the
+/// copy path, which a WebGL2 canvas cannot give, and every blur drew its tint alone.
+fn reads_frame_in_place(side: &mut GpuSide, frame: &wgpu::SurfaceTexture) {
+    side.renderer.set_backdrop_reads_target(frame.texture.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING));
+}
+
 /// Prepares a 16-byte GPU pose-only frame without image uploads, damage diffing, or instance
 /// re-upload (`StagedPoseOp::PoseOnly` was already staged on `side.renderer`).
 pub(super) fn prepare_gpu_pose_frame(
@@ -387,6 +395,7 @@ pub(super) fn prepare_gpu_pose_frame(
     encoded_present_frame_id: Option<crate::present::FrameId>,
 ) -> PreparedGpu {
     let size = (side.config.width, side.config.height);
+    reads_frame_in_place(side, &frame);
     side.damage.reset();
     let encoder = side.renderer.core.create_command_encoder(&side.gpu.device, &Default::default());
     PreparedGpu {
@@ -418,6 +427,7 @@ pub(super) fn prepare_gpu_frame(
     stage_pose_arm: impl FnOnce(&mut GpuSide, &mut RuntimeCore, (u32, u32), bool, bool) -> bool,
 ) -> PreparedGpu {
     let size = (side.config.width, side.config.height);
+    reads_frame_in_place(side, &frame);
     let images_changed = rt.images.pages.iter().any(|p| p.dirty.is_some());
     side.renderer.upload_images(&side.gpu.device, &side.gpu.queue, &mut rt.images);
     #[cfg(feature = "web-video")]
