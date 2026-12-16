@@ -542,7 +542,7 @@ impl Renderer {
     /// submission overwrites.
     #[inline]
     pub(crate) fn record_backdrop_blur_read(&self, encoder: &mut wgpu::CommandEncoder) {
-        if let Some(pyr) = self.backdrop_blur.as_ref().and_then(|b| b.pyramid.as_ref()) {
+        for pyr in self.backdrop_blur.iter().flat_map(|b| b.pyramid.iter().chain(&b.side)) {
             self.layers
                 .encode_tracker
                 .record_reader(encoder, std::sync::Arc::clone(&pyr.encode_sync));

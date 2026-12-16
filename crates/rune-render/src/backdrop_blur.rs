@@ -145,6 +145,9 @@ pub struct Record {
     pub filter_preserves_alpha: bool,
     /// A shared record (`BackdropBlur::shared`) of the frame pass.
     pub shared: bool,
+    /// Blurred into the side pyramid ([`BackdropBlur::side`]): an own record drawn in a frame
+    /// whose shared tile is kept, so its passes never touch the levels holding that tile.
+    pub side: bool,
     /// Its composite also draws the plain fill right after it (`Level::tint`), so drawing it
     /// skips that fill.
     pub tinted: bool,
@@ -282,6 +285,12 @@ pub struct BackdropBlur {
     pub uniforms: rune_staging::OwnedBuffer,
     pub capacity: usize,
     pub pyramid: Option<Pyramid>,
+    /// The pyramid an own blur is blurred into while the shared tile is kept in [`Self::pyramid`]
+    /// (`Record::side`): sized to the own batches and cleared by their passes. Laid below the
+    /// shared tile in one pyramid, a page bar blurred every scrolled frame loaded and stored all
+    /// of its levels, the tile's included: on the Pixel 10 a 576 by 2496 level eleven times a
+    /// frame, against 576 by 256 cleared without glass cards (16 December 2026).
+    pub side: Option<Pyramid>,
     /// Releases `pyramid` after `BACKDROP_IDLE_FRAMES` consecutive prepared frames with no blur.
     pub pyramid_retention: pass::BackdropRetention,
     /// The down pass into level 0, reading the pooled backdrop of each format.
@@ -394,7 +403,7 @@ impl BackdropBlur {
         }));
         let mut out = BackdropBlur {
             warmed, _dummy_texture, dummy, white, white_view, white_uploaded: false, uniforms, capacity,
-            pyramid: None, pyramid_retention: pass::BackdropRetention::Active,
+            pyramid: None, side: None, pyramid_retention: pass::BackdropRetention::Active,
             first: Vec::new(), target_binds: std::sync::Mutex::new(Vec::new()), device: device.clone(),
             records: Vec::new(), batches: Vec::new(), batch_members: Vec::new(),
             batch_regions: Vec::new(), inputs: Vec::new(), surface_positions: Vec::new(), levels: Vec::new(),
@@ -452,6 +461,7 @@ impl BackdropBlur {
     /// bindings intact.
     pub fn drop_pyramid(&mut self) {
         self.pyramid = None;
+        self.side = None;
         *self.shared_cache.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
         *self.own_cache.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(f) = &mut self.filter { f.drop_result(); }
@@ -566,10 +576,10 @@ impl BackdropBlur {
 
     fn gpu_parts(&self) -> (u64, u32, u64, u64, u32) {
         let bpp = u64::from(self.warmed.format.block_copy_size(None).unwrap_or(4));
-        let (pyr_bytes, pyr_allocs) = self.pyramid.as_ref().map_or((0, 0), |p| {
+        let (pyr_bytes, pyr_allocs) = self.pyramid.iter().chain(&self.side).fold((0u64, 0u32), |(bytes, allocs), p| {
             let down = super::residency::mip_chain_bytes(p.size[0], p.size[1], p.down.len() as u32, 1, bpp);
             let up = super::residency::mip_chain_bytes(p.size[0], p.size[1], p.up.len() as u32, 1, bpp);
-            (down.saturating_add(up), 2)
+            (bytes.saturating_add(down).saturating_add(up), allocs + 2)
         });
         let (filter_bytes, filter_allocs) = self.filter.as_ref().map_or((0, 0), |f| (f.uniforms.size(), 1));
         (pyr_bytes, pyr_allocs, super::residency::texture_logical_bytes(&self.white).saturating_add(bpp), self.uniforms.size().saturating_add(filter_bytes), filter_allocs)
@@ -651,6 +661,7 @@ impl BackdropBlur {
         // Pyramid and backdrop bind groups reference `self.uniforms`; drop the pyramid so
         // `ensure_pyramid` recreates it, and rebind every pooled backdrop against the new buffer.
         self.pyramid = None;
+        self.side = None;
         self.first.clear();
         self.target_binds.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         for bd in backdrops {
@@ -674,6 +685,37 @@ impl BackdropBlur {
     #[cold]
     #[inline(never)]
     fn rebuild_pyramid_cold(&mut self, device: &wgpu::Device, size: [u32; 2]) {
+        let pyramid = self.build_pyramid(device, size);
+        if let Some(f) = &mut self.filter { f.drop_result(); }
+        self.pyramid = Some(pyramid);
+    }
+
+    /// Makes the side pyramid ([`Self::side`]) fit `need`, as [`Self::ensure_pyramid`] fits
+    /// the main one; a side pyramid an unsubmitted encoder still reads is not blurred over.
+    pub(crate) fn ensure_side(&mut self, device: &wgpu::Device, need: [u32; 2], cap: [u32; 2]) {
+        let have = self.side.as_ref().map(|p| p.size);
+        let busy = self.side.as_ref().is_some_and(|p| p.encode_sync.has_unsubmitted_readers());
+        let size = plan::pyramid_target_size(have, need, cap);
+        if have == Some(size) && !busy {
+            return;
+        }
+        self.side = Some(self.build_pyramid(device, size));
+    }
+
+    /// The pyramid a record is blurred into and composited from: the side one for a
+    /// [`Record::side`] record, else the main one.
+    pub(crate) fn pyramid_for(&self, side: bool) -> Option<&Pyramid> {
+        if side { self.side.as_ref() } else { self.pyramid.as_ref() }
+    }
+
+    /// Whether batch `batch` is blurred into the side pyramid.
+    fn batch_on_side(&self, batch: u32) -> bool {
+        self.records.iter().any(|r| r.batch == batch && r.side)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn build_pyramid(&self, device: &wgpu::Device, size: [u32; 2]) -> Pyramid {
         let chain = |label, mips: u32| {
             let t = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -712,8 +754,7 @@ impl BackdropBlur {
         let result_quarter = result_bind("backdrop blur quarter result", &down[1]);
         let mask = result_bind("backdrop blur mask", &self.white_view);
         let generation = NEXT_PYRAMID_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if let Some(f) = &mut self.filter { f.drop_result(); }
-        self.pyramid = Some(Pyramid {
+        Pyramid {
             generation,
             size,
             _down_texture,
@@ -727,7 +768,7 @@ impl BackdropBlur {
             mask,
             encode_sync: std::sync::Arc::new(crate::layers::encode::TargetEncodeSync::default()),
             encoded: std::sync::Mutex::new(None),
-        });
+        }
     }
 
     fn record_matches_pyramid(
@@ -794,7 +835,7 @@ impl BackdropBlur {
     fn own_pyramid_current(&self, batch: u32, format: wgpu::TextureFormat, (lost_gen, error_gen, device_lost): (u64, u64, bool)) -> bool {
         let Some((b, key, true)) = self.own_now else { return false };
         if device_lost { return false; }
-        let Some(pyramid) = &self.pyramid else { return false };
+        let Some(pyramid) = self.pyramid_for(self.batch_on_side(b)) else { return false };
         if self.prev_unsubmitted_flush || !pyramid.encode_sync.is_confirmed() { return false; }
         let Some(cache) = *self.own_cache.lock().unwrap_or_else(|e| e.into_inner()) else { return false };
         b == batch
@@ -808,7 +849,8 @@ impl BackdropBlur {
     /// so a frame drawing the same picture under it draws from it again ([`OwnCache`]). A batch
     /// blurred for part of the window (a damaged frame) is not kept.
     fn note_own_encoded(&self, whole: bool, format: wgpu::TextureFormat, (lost_gen, error_gen, device_lost): (u64, u64, bool)) {
-        let generation = self.pyramid.as_ref().map(|p| p.generation);
+        let side = self.own_now.is_some_and(|(b, _, _)| self.batch_on_side(b));
+        let generation = self.pyramid_for(side).map(|p| p.generation);
         let cache = match (whole && !device_lost, self.own_now, generation) {
             (true, Some((_, key, _)), Some(generation)) => {
                 Some(OwnCache { key, generation, format, residency: (lost_gen, error_gen) })
@@ -837,7 +879,10 @@ impl BackdropBlur {
         keep: bool,
         source: Option<&wgpu::BindGroup>,
     ) -> bool {
-        let Some(pyramid) = &self.pyramid else {
+        // An own batch beside a kept shared tile has a pyramid of its own, which it clears.
+        let side = members.first().is_some_and(|&i| self.records[i as usize].side);
+        let keep = keep && !side;
+        let Some(pyramid) = self.pyramid_for(side) else {
             if crate::gpu_log_enabled() {
                 log_encode_batch_fallback("missing pyramid", format, in_layer, &self.first, members.len());
             }

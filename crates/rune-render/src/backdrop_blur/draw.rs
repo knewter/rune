@@ -244,20 +244,35 @@ impl Renderer {
             max_area,
             |begin| layers.layer_step_at(begin),
         );
-        // The shared tile is kept from frame to frame, so no other batch may blur over it: every
-        // other batch's tiles are laid below it (a page bar's own glass, blurred every frame it
-        // scrolls, would otherwise overwrite it). A layer's batch keeps its tiles at the origin
+        // The shared tile is kept from frame to frame, so no other batch may blur over it. Every
+        // other batch is blurred into a pyramid of its own, sized to it and cleared by its passes
+        // (`BackdropBlur::side`): a page bar's own glass, blurred every frame it scrolls, would
+        // otherwise overwrite the tile, and laid below it in one pyramid its passes would load and
+        // store the tile's levels. One whose composite is filtered reads the main pyramid's result
+        // (`BackdropFilterGpu::ensure_result`), so with one the others are laid below the tile in
+        // the main pyramid instead. A layer's batch keeps its tiles at the origin
         // (`composite_within_viewport`), so with one the shared backdrop is not kept that frame.
         let shared_group = groups.iter().position(|g| inputs[g.members[0]].shared);
         let mut shifted = false;
+        let mut on_side = false;
         // Whether every batch's tiles lie apart from every other's in the pyramid.
         let mut laid_apart = groups.len() <= 1;
         if let Some(si) = shared_group {
             let shift = groups[si].total_size[1] + STEP;
+            let unlaid = groups.iter().enumerate().all(|(gi, g)| gi == si || inputs[g.members[0]].target.is_none());
+            let filtered = groups.iter().enumerate().any(|(gi, g)| {
+                gi != si
+                    && g.members.iter().any(|&m| {
+                        instances.get(inputs[m].at as usize).is_some_and(|i| i.params[2] == BACKDROP_FILTER_PARAM)
+                    })
+            });
             let fits = groups.iter().enumerate().all(|(gi, g)| {
                 gi == si || (inputs[g.members[0]].target.is_none() && g.total_size[1] + shift <= max_dim)
             });
-            if fits {
+            if unlaid && !filtered && groups.len() > 1 {
+                on_side = true;
+                laid_apart = groups.len() <= 2;
+            } else if fits {
                 for (gi, g) in groups.iter_mut().enumerate() {
                     if gi == si { continue; }
                     for t in &mut g.tiles { t.tile_origin[1] += shift; }
@@ -269,10 +284,12 @@ impl Renderer {
                 blur.shared_now = None;
             }
         }
-        let mut need = [STEP; 2];
-        for g in &groups {
-            need[0] = need[0].max(g.total_size[0]);
-            need[1] = need[1].max(g.total_size[1]);
+        let side_of = |gi: usize| on_side && Some(gi) != shared_group;
+        let (mut need, mut side_need) = ([STEP; 2], [STEP; 2]);
+        for (gi, g) in groups.iter().enumerate() {
+            let n = if side_of(gi) { &mut side_need } else { &mut need };
+            n[0] = n[0].max(g.total_size[0]);
+            n[1] = n[1].max(g.total_size[1]);
         }
         let cap = plan::pyramid_cap(need, max_dim);
         let _retention = blur.pyramid_retention.step(pass::BackdropRetentionEvent::Used);
@@ -282,7 +299,13 @@ impl Renderer {
         } else {
             blur.ensure_pyramid(device, need, cap);
         }
-        let Some(pyramid_size) = blur.pyramid.as_ref().map(|p| p.size) else {
+        if on_side {
+            blur.ensure_side(device, side_need, plan::pyramid_cap(side_need, max_dim));
+        }
+        let (Some(pyramid_size), Some(side_size)) = (
+            blur.pyramid.as_ref().map(|p| p.size),
+            if on_side { blur.side.as_ref().map(|p| p.size) } else { Some([0; 2]) },
+        ) else {
             blur.inputs = inputs;
             blur.surface_positions = surface_positions;
             blur.sync_cpu_gauge();
@@ -305,6 +328,7 @@ impl Renderer {
                 filter_slot: None,
                 filter_preserves_alpha: true,
                 shared: false,
+                side: false,
                 tinted: false,
             },
         );
@@ -316,6 +340,7 @@ impl Renderer {
             // A shared batch's members are one tile, laid out as a single record's.
             // Laid below the shared tile, a batch of one honours its tile's place too.
             let batched = !inputs[group.members[0]].shared && (group.members.len() > 1 || shifted);
+            let side = side_of(batch_idx);
             for (&input_idx, &tile) in group.members.iter().zip(&group.tiles) {
                 let inp = inputs[input_idx];
                 let batch_pos = blur.batch_members.len() as u32;
@@ -336,6 +361,7 @@ impl Renderer {
                     filter_slot: None,
                     filter_preserves_alpha: true,
                     shared: inp.shared,
+                    side,
                     tinted: false,
                 };
                 let tint = inp
@@ -344,7 +370,8 @@ impl Renderer {
                     .flatten();
                 let rec = Record { tinted: tint.is_some(), ..rec };
                 blur.records[input_idx] = rec;
-                let place = write_record_uniforms(&mut blur.levels, &rec, inp.plan.share, pyramid_size, corner, held);
+                let size = if side { side_size } else { pyramid_size };
+                let place = write_record_uniforms(&mut blur.levels, &rec, inp.plan.share, size, corner, held);
                 if let Some(tint) = tint {
                     let at = rec.slot * SLOTS * SLOT as usize + std::mem::offset_of!(Level, tint);
                     blur.levels[at..at + 16].copy_from_slice(bytemuck::bytes_of(&tint));
@@ -374,7 +401,7 @@ impl Renderer {
                 (p.levels, p.share.to_bits(), p.region.map(f32::to_bits), p.origin.map(f32::to_bits), p.size).hash(&mut h);
             }
             let key = h.finish();
-            let generation = blur.pyramid.as_ref().map(|p| p.generation);
+            let generation = blur.pyramid_for(rec.side).map(|p| p.generation);
             let held = (*blur.own_cache.get_mut().unwrap_or_else(|e| e.into_inner()))
                 .is_some_and(|c| c.key == key && Some(c.generation) == generation);
             Some((rec.batch, key, held))
@@ -482,7 +509,7 @@ impl Renderer {
             }
             return false;
         };
-        let Some(pyramid) = &blur.pyramid else {
+        let Some(pyramid) = blur.pyramid_for(record.side) else {
             if crate::gpu_log_enabled() {
                 log_draw_fallback("missing blur pyramid", at, format, target.is_some());
             }
