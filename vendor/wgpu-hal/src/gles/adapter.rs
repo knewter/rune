@@ -1444,7 +1444,14 @@ impl crate::Adapter for super::Adapter {
                 },
                 maximum_frame_latency: 2..=2, //TODO, unused currently
                 current_extent: None,
-                usage: wgt::TextureUses::COLOR_TARGET,
+                // A WebGL surface's frame is an ordinary texture, blitted to the canvas at
+                // present (`web.rs`), so it can be sampled as well as drawn into. Elsewhere
+                // the frame is the window system's renderbuffer.
+                usage: if cfg!(webgl) {
+                    wgt::TextureUses::COLOR_TARGET | wgt::TextureUses::RESOURCE
+                } else {
+                    wgt::TextureUses::COLOR_TARGET
+                },
             })
         } else {
             None
