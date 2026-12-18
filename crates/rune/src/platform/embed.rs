@@ -975,6 +975,11 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
 /// Whether a frame a timer alone woke, built over `presented`, can go without a drawable: it
 /// draws what the surface already shows. `compositor` is the attached compositor's answer to
 /// [`Compositor::redraws_same`], `None` when none is attached.
+///
+/// A compositor that says it would draw the same vouches for the instances it marked, which a
+/// frame with no compositor's word never rests on (`Presented::unchanged_core_vouched`): an
+/// effect drawn over marked instances would otherwise present a whole frame on every timer wake
+/// while nothing on screen moved. One that says it would draw differently always presents.
 pub(crate) fn quiet_frame_unchanged(
     presented: &Presented,
     rt: &RuntimeCore,
@@ -982,7 +987,11 @@ pub(crate) fn quiet_frame_unchanged(
     animating: bool,
     compositor: Option<bool>,
 ) -> bool {
-    presented.unchanged_core(rt, config, animating, None) && compositor.unwrap_or(true)
+    match compositor {
+        None => presented.unchanged_core(rt, config, animating, None),
+        Some(false) => false,
+        Some(true) => presented.unchanged_core_vouched(rt, config, animating, None),
+    }
 }
 
 mod options;

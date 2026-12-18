@@ -134,6 +134,17 @@ impl Layer {
         self.frame(true)
     }
 
+    /// Wakes until one presents nothing (a change may animate first); then whether two more
+    /// present nothing either.
+    fn settles(&mut self) -> bool {
+        for _ in 0..240 {
+            if !self.timer_wake() {
+                return self.wakes(2) == 0;
+            }
+        }
+        false
+    }
+
     fn wakes(&mut self, n: u32) -> u32 {
         let before = self.presents;
         for _ in 0..n {
@@ -191,7 +202,10 @@ fn a_marked_compositor_that_would_draw_the_same_still_presents_changed_instances
     assert_eq!(layer.wakes(2), 0);
     layer.rt.update(|s, _| s.wide = 120.0);
     assert!(layer.timer_wake(), "a changed instance presents");
-    assert_eq!(layer.wakes(2), 0, "and rests after");
+    assert!(
+        layer.settles(),
+        "and the layer rests again once the change has played"
+    );
     let instances = layer.rt.instances.clone();
     layer.rt.update(|s, _| s.mark = 9);
     assert!(
@@ -203,7 +217,7 @@ fn a_marked_compositor_that_would_draw_the_same_still_presents_changed_instances
         bytemuck::cast_slice::<_, u8>(&instances),
         "only the mark changed"
     );
-    assert_eq!(layer.wakes(2), 0, "and rests after");
+    assert!(layer.settles(), "and rests after");
 }
 
 #[test]

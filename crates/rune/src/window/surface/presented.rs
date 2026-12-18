@@ -168,6 +168,9 @@ pub(crate) struct Presented {
     shown: bool,
     instances_len: usize,
     instances_digest: [u64; 2],
+    /// The instances' compositor marks, kept only while the frame has any: a compositor that
+    /// vouches for what it draws over them ([`Self::unchanged_core_vouched`]) vouches for these.
+    marks: Vec<u32>,
     /// Single-entry per-frame digest cache keyed on `(build_gen, paint_count, loop_steps, len)` so
     /// `unchanged_tick_surface` and `settle_surface` hash each built frame's `rt.instances` at most once.
     digest_cache: std::cell::Cell<Option<(DigestKey, [u64; 2])>>,
@@ -300,6 +303,7 @@ impl Presented {
 
     #[inline]
     fn clear_stamps(&mut self) {
+        self.marks.clear();
         #[cfg(feature = "media")]
         self.surfaces.clear();
         self.materials.clear();
@@ -551,6 +555,7 @@ impl Presented {
             shown: true,
             instances_len: 0,
             instances_digest: [0; 2],
+            marks: Vec::new(),
             digest_cache: std::cell::Cell::new(None),
             #[cfg(test)]
             digest_computations: std::cell::Cell::new(0),
@@ -576,6 +581,9 @@ impl Presented {
         } else {
             p.instances_len = rt.instances.len();
             p.instances_digest = p.digest_for(rt);
+            if rt.paint.has_compositor_markers() {
+                p.marks.extend_from_slice(&rt.marks);
+            }
             #[cfg(feature = "media")]
             p.surfaces.extend(
                 rt.surfaces
@@ -633,6 +641,28 @@ impl Presented {
         )
     }
 
+    /// [`Self::unchanged_core`] for a frame whose compositor said it would draw the same over
+    /// these instances ([`crate::compose::Compositor::redraws_same`]): compositor marks no longer
+    /// refuse it, so long as they are the marks this frame was presented with. Everything else is
+    /// compared as for any quiet frame. Only a caller holding the compositor's answer passes it.
+    #[inline(always)]
+    pub(crate) fn unchanged_core_vouched(
+        &self,
+        rt: &RuntimeCore,
+        config: &wgpu::SurfaceConfiguration,
+        animating: bool,
+        next_tick: Option<crate::time::Instant>,
+    ) -> bool {
+        self.unchanged_surface_with(
+            rt,
+            config,
+            PresentedSurface::default(),
+            animating,
+            next_tick,
+            true,
+        )
+    }
+
     pub(crate) fn unchanged_surface(
         &self,
         rt: &RuntimeCore,
@@ -640,6 +670,19 @@ impl Presented {
         surface: PresentedSurface,
         animating: bool,
         next_tick: Option<crate::time::Instant>,
+    ) -> bool {
+        self.unchanged_surface_with(rt, config, surface, animating, next_tick, false)
+    }
+
+    /// `vouched`: the compositor drawing over marked instances said it would draw the same.
+    fn unchanged_surface_with(
+        &self,
+        rt: &RuntimeCore,
+        config: &wgpu::SurfaceConfiguration,
+        surface: PresentedSurface,
+        animating: bool,
+        next_tick: Option<crate::time::Instant>,
+        vouched: bool,
     ) -> bool {
         self.valid
             && !animating
@@ -655,7 +698,7 @@ impl Presented {
             && !rt.has_pending_after_presented()
             && !rt.wants_pending_pose_arm()
             && !super::pacing::timer_wants_frame_core(rt, next_tick)
-            && self.same_surface(rt, config, surface)
+            && self.same_shown_surface_with(rt, config, surface, vouched)
     }
 
     /// Whether an active `DisplayTick` frame stepped before acquiring a drawable produced the exact
@@ -728,11 +771,22 @@ impl Presented {
         config: &wgpu::SurfaceConfiguration,
         surface: PresentedSurface,
     ) -> bool {
+        self.same_shown_surface_with(rt, config, surface, false)
+    }
+
+    /// `vouched`: see [`Self::unchanged_core_vouched`]. Unvouched, any compositor mark refuses.
+    fn same_shown_surface_with(
+        &self,
+        rt: &RuntimeCore,
+        config: &wgpu::SurfaceConfiguration,
+        surface: PresentedSurface,
+        vouched: bool,
+    ) -> bool {
         let atlas = &rt.text.atlas;
+        let marked = self.meta.has_compositor_markers || rt.paint.has_compositor_markers();
         self.shown
             && !self.meta.composed
-            && !self.meta.has_compositor_markers
-            && !rt.paint.has_compositor_markers()
+            && (!marked || (vouched && self.marks.as_slice() == rt.marks.as_slice()))
             && self.meta == PresentedMeta::sample(rt, config, surface, false)
             && !rt.paint.shader_clocks_active()
             && !rt.paint.videos_active()
