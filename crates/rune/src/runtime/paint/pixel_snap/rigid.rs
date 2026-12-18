@@ -123,6 +123,16 @@ pub(in crate::runtime) fn rigid_shift_px(
     core::array::from_fn(|a| if rigid_gliding[a] { rigid[a] + rigid_corr[a] } else { round(rigid[a]) })
 }
 
+/// The correction that puts a gliding axis's painted position `raw + corr` on the 1/64 px grid.
+///
+/// The painter hands the glide an already quantized `raw`, so the result is itself a multiple of
+/// 1/64 px and is moved by at most 1/128 px. A zero correction stays zero: it is the axis's
+/// resting position, whose grid is the caller's.
+#[inline]
+fn grid_corr(raw: f32, corr: f32) -> f32 {
+    if corr == 0.0 { 0.0 } else { super::quantize_px(raw + corr) - raw }
+}
+
 impl Glides {
     /// Updates the rigid-translation glide state for owner `id` (a scroll viewport or growth
     /// stack) at quantized rigid device-pixel position `raw`.
@@ -192,8 +202,32 @@ impl Glides {
     /// `false` so `snap_rigid` still snaps discrete notches and `wake_direct` still wakes
     /// settling, while a direct user scroll interrupting a held growth axis keeps gliding even
     /// when it lands on the same pixel grid phase).
+    ///
+    /// A gliding axis's correction is snapped so its painted position `raw + corr` sits on the
+    /// 1/64 px grid ([`grid_corr`]). The correction is inherited into every descendant's paint
+    /// key and `shift` reuses a row under it only on that grid, so a correction blended or eased
+    /// to an arbitrary `f32` repainted rows that did not change on every frame of a glide.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn rigid_glide_scroll(
+        &mut self,
+        id: NodeId,
+        raw: [f32; 2],
+        moving_hint: [bool; 2],
+        direct_hint: [bool; 2],
+        reflow_only: [bool; 2],
+        hold_corr: [bool; 2],
+        target_raw: [Option<f32>; 2],
+        wake_direct: bool,
+    ) -> ([f32; 2], [bool; 2]) {
+        let (corr, gliding) =
+            self.rigid_glide_exact(id, raw, moving_hint, direct_hint, reflow_only, hold_corr, target_raw, wake_direct);
+        (core::array::from_fn(|a| if gliding[a] { grid_corr(raw[a], corr[a]) } else { corr[a] }), gliding)
+    }
+
+    /// [`Self::rigid_glide_scroll`]'s correction before it is snapped to the 1/64 px grid: the
+    /// track itself keeps the exact blend so its release, retargeting and settling are unchanged.
+    #[allow(clippy::too_many_arguments)]
+    fn rigid_glide_exact(
         &mut self,
         id: NodeId,
         raw: [f32; 2],
