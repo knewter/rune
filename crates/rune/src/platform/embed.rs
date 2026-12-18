@@ -946,9 +946,9 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
         let (Some(presented), Some(attached)) = (&self.core.presented, &self.core.surface) else {
             return false;
         };
+        let compositor = self.compositor.as_ref().map(|comp| comp.redraws_same(&self.rt));
         self.core.renderer.srgb_blend() == self.rt.core().srgb_blend()
-            && presented.unchanged_core(self.rt.core(), &attached.config, animating, None)
-            && self.compositor.as_ref().is_none_or(|comp| comp.redraws_same(&self.rt))
+            && quiet_frame_unchanged(presented, self.rt.core(), &attached.config, animating, compositor)
     }
 
     fn record_presented(&mut self, moving: bool) {
@@ -972,6 +972,19 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
     }
 }
 
+/// Whether a frame a timer alone woke, built over `presented`, can go without a drawable: it
+/// draws what the surface already shows. `compositor` is the attached compositor's answer to
+/// [`Compositor::redraws_same`], `None` when none is attached.
+pub(crate) fn quiet_frame_unchanged(
+    presented: &Presented,
+    rt: &RuntimeCore,
+    config: &wgpu::SurfaceConfiguration,
+    animating: bool,
+    compositor: Option<bool>,
+) -> bool {
+    presented.unchanged_core(rt, config, animating, None) && compositor.unwrap_or(true)
+}
+
 mod options;
 pub use options::{EmbedError, LayerHostOptions};
 use options::select_embed_alpha_mode;
@@ -992,6 +1005,10 @@ mod desktop;
 #[cfg(all(test, target_os = "macos"))]
 #[path = "embed_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "embed_quiet_tests.rs"]
+mod quiet_tests;
 
 #[cfg(all(test, target_os = "macos"))]
 mod framebuffer_tests;
