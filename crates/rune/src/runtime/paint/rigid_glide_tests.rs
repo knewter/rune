@@ -422,7 +422,12 @@ fn rigid_glide_unit_release_and_settle_timing() {
     g.begin_frame(1.0 / 120.0, [800.0, 600.0]);
     let (c1, gl1) = g.rigid_glide(id, [0.0, 10.75], [false, true], [false, false], true);
     assert_eq!(gl1, [false, true]);
-    assert!((c1[1] - (-0.35 * 0.6)).abs() < 1e-3, "smooth release over first 1 px: {c1:?}");
+    // The glide paints on the 1/64 px grid: the unsnapped release (-0.35 -> -0.21) lands on the
+    // nearest 1/64 px (-13/64 = -0.203125), within 1/128 px of the exact blend.
+    let blend = -0.35_f32 * 0.6;
+    assert_eq!(c1[1], (blend * 64.0).round() / 64.0, "smooth release over first 1 px, on the 1/64 px grid: {c1:?}");
+    assert_eq!(c1[1], -0.203125, "smooth release over first 1 px, on the 1/64 px grid: {c1:?}");
+    assert!((c1[1] - blend).abs() <= 1.0 / 128.0, "within 1/128 px of the unsnapped release: {c1:?}");
 
     // Move another 0.80 px (cumulative travel >= 1.0 px): corr reaches 0.0 -> pure continuous f32.
     g.begin_frame(2.0 / 120.0, [800.0, 600.0]);

@@ -94,7 +94,7 @@ fn reply_view(s: &Reply, _: &mut Cx<Reply>) -> El {
 }
 
 #[test]
-fn a_streaming_reply_glides_on_the_grid_and_keeps_its_settled_rows() {
+fn a_streaming_reply_glides_on_the_grid() {
     // A reply grows at the foot of a stick-bottom list on a 2.625x phone with outline glides,
     // the shape of the web app's streaming reply on a Pixel 10.
     let mut rt = Runtime::new(Reply { tail: "Frames are".into() }, reply_view, (412.0, 800.0), Env::new(true, 2.625));

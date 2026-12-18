@@ -392,7 +392,12 @@ fn rigid_glide_held_axis_lands_at_rest_while_preserving_direct_scroll() {
     g.begin_frame(4.0 + 2.0 / 60.0, [800.0, 600.0]);
     let (ct2, glt2) = g.rigid_glide_targeted(id_target, [0.0, -1380.25], [false, true], [false, false], [false, true], [None, Some(-1168.51)], true);
     assert_eq!(glt2, [false, true]);
-    assert!((ct2[1] - (-0.49)).abs() < 1e-3);
+    // The glide paints on the 1/64 px grid: the held -0.49 px target phase lands on the nearest
+    // 1/64 px (-31/64 = -0.484375), within 1/128 px of the unsnapped phase.
+    let blend = -0.49_f32;
+    assert_eq!(ct2[1], (blend * 64.0).round() / 64.0, "held target phase on the 1/64 px grid: {ct2:?}");
+    assert_eq!(ct2[1], -0.484375, "held target phase on the 1/64 px grid: {ct2:?}");
+    assert!((ct2[1] - blend).abs() <= 1.0 / 128.0, "within 1/128 px of the unsnapped phase: {ct2:?}");
     g.begin_frame(4.0 + 3.0 / 60.0, [800.0, 600.0]);
     let (_, glt3) = g.rigid_glide_targeted(id_target, [0.0, -1168.51], [false, false], [false, false], [false, false], [None, None], true);
     assert_eq!(glt3, [false, false], "target-locked held final step must land at Rest even when reflow_only is false");
