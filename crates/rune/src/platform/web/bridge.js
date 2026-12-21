@@ -4570,6 +4570,13 @@ function applyA11yItem(h, el, item, tag, origin) {
     } else if (el.getAttribute('aria-live') !== item.lv) {
         el.setAttribute('aria-live', item.lv);
     }
+    // An open modal dialog (`md`): a reader keeps to it, as AccessKit's modal node says on the
+    // desktop. Never on a popup widget (`menu`, `listbox`); the mirror sends it only for dialogs.
+    if (item.md) {
+        if (el.getAttribute('aria-modal') !== 'true') el.setAttribute('aria-modal', 'true');
+    } else if (el.getAttribute('aria-modal') !== null) {
+        el.removeAttribute('aria-modal');
+    }
     const rangeAttrs = [
         ['aria-valuemin', item.rg ? String(item.rg[0]) : undefined],
         ['aria-valuemax', item.rg ? String(item.rg[1]) : undefined],

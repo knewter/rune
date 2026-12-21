@@ -173,6 +173,9 @@ pub(super) fn item_json_fields(it: &A11yItem, parent: Option<usize>) -> serde_js
     if it.secure {
         obj.insert("sec".into(), json!(true));
     }
+    if it.modal {
+        obj.insert("md".into(), json!(true));
+    }
     if !it.runs.is_empty() {
         let out: Vec<Value> = it.runs.iter().map(|r| {
             let mut ro = serde_json::Map::new();

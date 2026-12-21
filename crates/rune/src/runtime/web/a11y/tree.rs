@@ -79,6 +79,20 @@ impl RuntimeCore {
         out
     }
 
+    /// Whether node `i` is an open modal dialog, by the rule AccessKit's node uses
+    /// (`a11y/node.rs`, `set_modal`): a dialog or alert dialog holding a modal that is not
+    /// scoped to a host, or an element `El::a11y_modal` marks. Popup widgets (`menu`,
+    /// `listbox`, `tree`, `grid`) are never modal here, as there.
+    pub(crate) fn mirror_modal(&self, i: usize) -> bool {
+        let n = &self.tree.nodes[i];
+        let modal = n.handlers.get().is_some_and(|h| h.modal.is_some());
+        let dialog = self
+            .a11y_role(i)
+            .is_some_and(|r| matches!(r, accesskit::Role::Dialog | accesskit::Role::AlertDialog));
+        (modal && dialog && !self.is_scoped_modal(i))
+            || n.a11y.more.as_deref().is_some_and(|m| m.proxy.modal)
+    }
+
     pub(crate) fn descendant_label(&self, root: usize, end: usize) -> String {
         self.descendant_label_with_mask(root, end, None)
     }
@@ -330,6 +344,7 @@ impl RuntimeCore {
                 item.expanded = n.a11y.expanded;
                 item.id = self.mirror_node_id(i);
                 item.set = self.mirror_set_pos(i);
+                item.modal = self.mirror_modal(i);
                 let pres_text = keep_pres_group
                     .then(|| n.text_spec().filter(|t| !t.redacted).map(|t| clean_slice(t, 0, t.content_str().len())))
                     .flatten();
