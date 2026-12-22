@@ -65,7 +65,7 @@ fn leaf_for(i: usize, origin: [f32; 2], shown: [f32; 2]) -> TextLeaf {
         caret: None,
         selected_ink: None,
         rows: 0.0..0.0,
-        inline_image_wake: None,
+        inline_image_wake: None, ca_caret_eligible: false, caret_mark: 0,
     }
 }
 
@@ -252,7 +252,7 @@ fn glyph_x_bounds<S: 'static>(rt: &Runtime<S>, key: &str, scale: f32) -> (f32, f
     let mut hi = f32::NEG_INFINITY;
     let mut count = 0usize;
     for inst in &rt.instances {
-        if inst.params[1] != crate::render::KIND_GLYPH || inst.fill[3] <= 0.0 {
+        if inst.kind() != Some(crate::render::Kind::Glyph) || inst.fill[3] <= 0.0 {
             continue;
         }
         let cy = inst.rect[1] + inst.rect[3] * 0.5;
@@ -337,7 +337,7 @@ fn render_align_pair(case: AlignPairCase, scale: f32) -> ((f32, f32), (f32, f32)
     let filled_bounds = glyph_x_bounds(&rt, "filled", scale);
     let rect = rt.presented("empty").expect("empty rect").0;
     let empty_idx = find_field_node(&rt, "empty");
-    let inset = rt.tree.tables.node_inset(&rt.tree.nodes[empty_idx]);
+    let inset = rt.node_inset(&rt.tree.nodes[empty_idx]);
     let filled_idx = find_field_node(&rt, "filled");
     let flow = rt.tree.nodes[filled_idx]
         .text_layout()

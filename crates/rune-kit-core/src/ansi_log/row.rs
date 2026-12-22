@@ -1,7 +1,6 @@
 //! Shared row-look, styling, gutter, scroll-wrapper, and frame helpers for
 //! [`AnsiLogView`](super::AnsiLogView) and [`LogView`](super::LogView).
 
-use std::collections::hash_map::DefaultHasher;
 use std::fmt::Write as _;
 use std::hash::Hasher as _;
 
@@ -9,9 +8,9 @@ use rune::{
     Align, Color, El, ScrollSpec, SelectionStyle, TextHighlight, TextStyle, col, rich, row, text,
 };
 
-use super::palette::{AnsiPalette, AnsiResolved, DEFAULT_BOLD_WEIGHT, f32_hash_bits};
-use super::{AnsiLine, AnsiLog, find_in_line};
-use crate::search::Fold;
+use super::palette::{AnsiPalette, AnsiResolved, f32_hash_bits};
+use super::{AnsiLine, AnsiLog};
+use crate::search::{Fold, FoldScratch, FoldSearcher};
 use crate::syntax::hash_of;
 use crate::{FindHighlightColors, GUTTER_PAD_X, Kit, ScrollBar, ScrollBarStyle, gutter_width_for_digits};
 
@@ -34,6 +33,7 @@ pub(super) struct RowLook {
     pub(super) style: TextStyle,
     pub(super) line_px: f32,
     pub(super) bold_weight: f32,
+    pub(super) span_budget: Option<usize>,
     pub(super) palette: AnsiPalette,
     pub(super) wrap: bool,
     pub(super) wrap_anywhere: bool,
@@ -49,6 +49,7 @@ pub(super) struct RowLook {
     pub(super) pad_x: f32,
     pub(super) search_query: Option<String>,
     pub(super) search_case_sensitive: bool,
+    searcher: Option<FoldSearcher>,
     pub(super) active_match_at: Option<(usize, usize)>,
     pub(super) highlight_colors: FindHighlightColors,
     pub(super) hash: u64,
@@ -59,6 +60,8 @@ impl RowLook {
     pub(super) fn new(
         k: &Kit,
         style: TextStyle,
+        bold_weight: f32,
+        span_budget: Option<usize>,
         palette: AnsiPalette,
         wrap: bool,
         wrap_anywhere: bool,
@@ -75,7 +78,6 @@ impl RowLook {
         highlight_colors: FindHighlightColors,
     ) -> Self {
         let line_px = style.line_px();
-        let bold_weight = DEFAULT_BOLD_WEIGHT.max(style.weight);
         let gutter_bg = k.c.layer_01;
         let gutter_border = k.c.border_muted;
         let gutter_fg = k.c.text_faint;
@@ -84,6 +86,7 @@ impl RowLook {
             (
                 style,
                 f32_hash_bits(bold_weight),
+                span_budget,
                 palette,
                 wrap,
                 wrap_anywhere,
@@ -104,10 +107,15 @@ impl RowLook {
                 highlight_colors,
             ),
         ));
+        let searcher = search_query
+            .as_deref()
+            .filter(|q| !search_case_sensitive && !q.is_empty())
+            .map(|q| FoldSearcher::new(Fold::default(), q));
         Self {
             style,
             line_px,
             bold_weight,
+            span_budget,
             palette,
             wrap,
             wrap_anywhere,
@@ -123,6 +131,7 @@ impl RowLook {
             pad_x,
             search_query,
             search_case_sensitive,
+            searcher,
             active_match_at,
             highlight_colors,
             hash,
@@ -130,17 +139,44 @@ impl RowLook {
     }
 
     pub(super) fn build_row(&self, line: &AnsiLine, index: usize, extra_highlights: Vec<TextHighlight>) -> El {
-        let resolved = line.resolve_with_bold(&self.palette, self.bold_weight);
+        let mut remaining = self.span_budget;
+        self.build_row_with_budget(line, index, extra_highlights, &mut remaining)
+    }
+
+    pub(super) fn build_row_with_budget(
+        &self,
+        line: &AnsiLine,
+        index: usize,
+        extra_highlights: Vec<TextHighlight>,
+        remaining: &mut Option<usize>,
+    ) -> El {
+        let resolved = line.resolve_with_options(&self.palette, self.bold_weight, *remaining);
+        if let Some(rem) = remaining.as_mut() {
+            *rem = rem.saturating_sub(resolved.entry_count());
+        }
         let highlights = if let Some(query) = self.search_query.as_deref().filter(|q| !q.is_empty()) {
-            let fold = Fold::default();
-            let ranges = find_in_line(line.text(), query, self.search_case_sensitive, fold);
-            let mut out = Vec::with_capacity(ranges.len() + extra_highlights.len());
-            for range in ranges {
-                let is_active = self.active_match_at == Some((index, range.start));
-                out.push(self.highlight_colors.highlight(range, is_active));
+            let text = line.text();
+            let mut out = Vec::new();
+            if !text.is_empty() {
+                if self.search_case_sensitive {
+                    for (at, m) in text.match_indices(query) {
+                        let is_active = self.active_match_at == Some((index, at));
+                        out.push(self.highlight_colors.highlight(at..at + m.len(), is_active));
+                    }
+                } else if let Some(searcher) = &self.searcher {
+                    let mut scratch = FoldScratch::new();
+                    searcher.for_each_match(text, &mut scratch, |range| {
+                        let is_active = self.active_match_at == Some((index, range.start));
+                        out.push(self.highlight_colors.highlight(range, is_active));
+                    });
+                }
             }
-            out.extend(extra_highlights);
-            out
+            if out.is_empty() {
+                extra_highlights
+            } else {
+                out.extend(extra_highlights);
+                out
+            }
         } else {
             extra_highlights
         };
@@ -190,7 +226,7 @@ impl RowLook {
             .fill(self.gutter_bg)
             .border_sides([0.0, 1.0, 0.0, 0.0], self.gutter_border)
             .a11y_hidden()
-            .child(text(display_num.to_string()).font(self.style).color(self.gutter_fg));
+            .child(text(format_args!("{display_num}")).font(self.style).color(self.gutter_fg));
         if !self.wrap {
             gutter = gutter.sticky_left(0.0);
         }
@@ -306,6 +342,7 @@ pub(super) fn wrap_static_scroll(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn finish_root(
     content: El,
     k: &Kit,
@@ -314,6 +351,7 @@ pub(super) fn finish_root(
     label: Option<String>,
     description: Option<String>,
     flex_grow: bool,
+    clip_rounded: bool,
 ) -> El {
     let mut root = col().role("log").child(content);
     if flex_grow {
@@ -327,7 +365,10 @@ pub(super) fn finish_root(
     }
     if !plain {
         let radius = k.field_metrics().radius;
-        root = root.radius(radius).clip_rounded(radius).fill(k.c.bg_base);
+        root = root.radius(radius).fill(k.c.bg_base);
+        if clip_rounded {
+            root = root.clip_rounded(radius);
+        }
         root = if k.forced.is_some() {
             root.border(1.0, k.c.text_base)
         } else {
@@ -367,14 +408,14 @@ pub(super) fn compute_gutter_width(
 }
 
 fn hash_debug<T: std::fmt::Debug>(value: &T) -> u64 {
-    struct HashWriter(DefaultHasher);
+    struct HashWriter(rune_motion::Fx);
     impl std::fmt::Write for HashWriter {
         fn write_str(&mut self, s: &str) -> std::fmt::Result {
             self.0.write(s.as_bytes());
             Ok(())
         }
     }
-    let mut writer = HashWriter(DefaultHasher::new());
+    let mut writer = HashWriter(rune_motion::Fx::default());
     write!(writer, "{value:?}").ok();
     writer.0.finish()
 }
@@ -387,4 +428,66 @@ fn decimal_digits(mut n: u64) -> usize {
         d += 1;
     }
     d
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::TextStr;
+
+    use super::{AnsiLog, AnsiPalette, Color, FindHighlightColors, Kit, RowLook};
+
+    #[test]
+    fn row_gutter_line_numbers_match_decimal_across_boundaries() {
+        let k = Kit::neutral(true);
+        let mut log = AnsiLog::new();
+        log.push("hello\n");
+        log.finish();
+        let line = log.lines().next().expect("parsed line");
+        let make_look = |first_line| {
+            RowLook::new(
+                &k,
+                k.ty.mono,
+                600.0,
+                None,
+                AnsiPalette::neutral(true),
+                false,
+                false,
+                false,
+                Color::WHITE,
+                None,
+                true,
+                first_line,
+                48.0,
+                8.0,
+                None,
+                false,
+                None,
+                FindHighlightColors::from_kit(&k),
+            )
+        };
+
+        let default_row = make_look(None).build_row(line, 0, Vec::new());
+        assert_eq!(default_row.children[0].key_ref(), Some("gutter"));
+        let default_text = &default_row.children[0].children[0].text.as_deref().expect("gutter text").content;
+        assert_eq!(default_text.as_str(), "1");
+        assert!(matches!(default_text, TextStr::Inline(_)));
+
+        let zero_based = make_look(Some(0));
+        for idx in (0..=200usize).chain([1000, usize::MAX]) {
+            let built = zero_based.build_row(line, idx, Vec::new());
+            let gutter = &built.children[0];
+            assert_eq!(gutter.key_ref(), Some("gutter"));
+            let content = &gutter.children[0].text.as_deref().expect("gutter line text").content;
+            assert_eq!(content.as_str(), idx.to_string());
+            assert!(matches!(content, TextStr::Inline(_)), "idx={idx} must stay inline");
+        }
+
+        for num in [0u64, 1, 63, 64, 65, 200, 1000, u64::MAX] {
+            let built = make_look(Some(num)).build_row(line, 0, Vec::new());
+            let content = &built.children[0].children[0].text.as_deref().expect("gutter line text").content;
+            assert_eq!(content.as_str(), num.to_string());
+            #[cfg(target_pointer_width = "64")]
+            assert!(matches!(content, TextStr::Inline(_)), "num={num} must stay inline on 64-bit");
+        }
+    }
 }

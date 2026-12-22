@@ -1,7 +1,9 @@
 //! Live-region suppression across modal open/close cycles in `A11yTree`.
 
-use accesskit::{Live, Node, NodeId, Role, TreeUpdate};
-use rustc_hash::{FxHashMap, FxHashSet};
+#[allow(unused_imports)]
+use crate::a11y::a11y_ext::*;
+use rune_a11y::{Live, Node, NodeId, Role, TreeUpdate};
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use crate::{AccessibilityLink, Cx, El, Env, LiveRegion, Runtime, col, row, text};
 
@@ -192,6 +194,50 @@ fn closing_modal_does_not_reannounce_unchanged_live_region() {
 }
 
 #[test]
+fn toggling_invalid_behind_modal_keeps_live_sig_and_stays_muted() {
+    struct S { open: bool, invalid: bool, touched: bool }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let base = text("Synced").key("status").role("status");
+        let status = if s.touched { base.invalid(true).invalid(s.invalid) } else { base.invalid(false) };
+        let mut root = col().size(400.0, 400.0).child(status);
+        if s.open {
+            root = root.child(
+                col().key("sheet").role("dialog").label("Options").size(200.0, 100.0)
+                    .modal(true, |s: &mut S| s.open = false)
+                    .child(row().key("close").role("button").label("Close").size(60.0, 30.0)),
+            );
+        }
+        root
+    }
+    let sig_of = |rt: &Runtime<S>| {
+        let core = rt.core();
+        let i = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some("status")).unwrap();
+        let rels = super::key_index::Relations::lazy();
+        (core.tree.nodes[i].a11y.more.is_some(), super::node::live_sig(core.semantic_view(), i, 0, &rels))
+    };
+    let mut rt = Runtime::new(S { open: false, invalid: false, touched: false }, view, (400.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (before_some, before_sig) = sig_of(&rt);
+    assert!(!before_some && before_sig.is_some());
+    let mut link = AccessibilityLink::new();
+    link.activate();
+    let mut mirror = AdapterMirror::default();
+    mirror.init(link.service(&mut rt, "Window").expect("initial tree"));
+
+    rt.update(|s, _| { s.open = true; s.touched = true; s.invalid = true; });
+    rt.frame(1.0 / 60.0);
+    assert!(mirror.apply(link.service(&mut rt, "Window").expect("modal open")).is_empty());
+    assert_eq!(sig_of(&rt), (true, before_sig));
+
+    rt.update(|s, _| { s.open = false; s.invalid = false; });
+    rt.frame(2.0 / 60.0);
+    assert_eq!(sig_of(&rt), (true, before_sig));
+    let close_heard = mirror.apply(link.service(&mut rt, "Window").expect("modal close"));
+    assert_eq!(mirror.by_key("status").unwrap().1.live(), Some(Live::Off));
+    assert!(close_heard.is_empty(), "toggling invalid must not re-announce: {close_heard:?}");
+}
+
+#[test]
 fn closing_modal_announces_live_region_whose_text_changed_while_modal_open() {
     let mut rt = Runtime::new(
         StatusModal { open: false, status: "Synced".into(), pad: 0.0 },
@@ -357,7 +403,7 @@ fn activating_while_modal_open_does_not_announce_unchanged_background_on_close()
     assert!(heard.is_empty(), "unchanged status must stay quiet on close after mid-modal activation: {heard:?}");
 }
 
-fn find_json<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_json<'a>(v: &'a rune_json::Value, key: &str) -> Option<&'a rune_json::Value> {
     if v["key"] == key { return Some(v); }
     v["children"].as_array()?.iter().find_map(|c| find_json(c, key))
 }
@@ -745,7 +791,7 @@ fn virtual_articles_in_log_region_and_feed_report_set_size_and_update_incrementa
     assert_eq!(rows["role"], "log");
     assert!(rows["setSize"].is_null(), "log must not carry container setSize: {rows}");
     let r0 = find_json(&json, "row-0").unwrap();
-    assert_eq!((&r0["role"], r0["position"].as_u64(), r0["setSize"].as_u64()), (&serde_json::json!("article"), Some(1), Some(400)));
+    assert_eq!((&r0["role"], r0["position"].as_u64(), r0["setSize"].as_u64()), (&rune_json::json!("article"), Some(1), Some(400)));
     assert_eq!(mirror.by_key("row-0").unwrap().1.size_of_set(), Some(400));
     assert_eq!(mirror.by_key("row-0").unwrap().1.position_in_set(), Some(0));
 
@@ -869,4 +915,79 @@ fn a11y_gauge_tracks_activation_and_releases_on_drop() {
     }
     rt.a11y_deactivate();
     assert!(rt.core().host.a11y().is_none(), "a11y_deactivate drops A11yTree and releases its lease");
+}
+
+#[test]
+fn shared_a11y_tree_in_place_sync_delivers_bridge_callbacks_without_shadow_map() {
+    use rune_a11y::{A11yTree as CanonicalTree, BridgeChangeHandler, ChangeFlags, NodeRef, SharedA11yTree};
+
+    #[derive(Default)]
+    struct CountingHandler {
+        added: usize,
+        updated: usize,
+        removed: usize,
+        focus_moves: usize,
+    }
+    impl BridgeChangeHandler for CountingHandler {
+        fn node_added(&mut self, _node: &NodeRef<'_>) { self.added += 1; }
+        fn node_updated(&mut self, _old: &NodeRef<'_>, _new: &NodeRef<'_>, _flags: ChangeFlags) { self.updated += 1; }
+        fn focus_moved(&mut self, _old: Option<&NodeRef<'_>>, _new: Option<&NodeRef<'_>>) { self.focus_moves += 1; }
+        fn node_removed(&mut self, _node: &NodeRef<'_>) { self.removed += 1; }
+    }
+
+    struct TestTarget {
+        adopted: Option<SharedA11yTree>,
+        handler: CountingHandler,
+    }
+    impl crate::a11y::tree::TreeCommitTarget for TestTarget {
+        fn commit_full(
+            &mut self,
+            shared: &mut SharedA11yTree,
+            apply_reset: &mut dyn FnMut(&mut CanonicalTree),
+            _apply_diff: &mut dyn FnMut(&mut CanonicalTree, &mut dyn BridgeChangeHandler),
+        ) {
+            apply_reset(&mut shared.write());
+            shared.write().set_host_focused(true);
+            self.adopted = Some(shared.clone());
+        }
+        fn commit_delta(
+            &mut self,
+            shared: &mut SharedA11yTree,
+            apply: &mut dyn FnMut(&mut CanonicalTree, &mut dyn BridgeChangeHandler),
+        ) {
+            assert!(self.adopted.as_ref().is_some_and(|a| a.ptr_eq(shared)));
+            apply(&mut shared.write(), &mut self.handler);
+        }
+    }
+
+    #[derive(Default)]
+    struct S { label: &'static str, show_extra: bool }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().size(300.0, 200.0).child(
+            crate::el().key("btn").role("button").label(s.label).size(80.0, 32.0),
+        );
+        if s.show_extra {
+            root = root.child(crate::el().key("extra").role("button").label("Extra").size(80.0, 32.0));
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(S { label: "Save", show_extra: true }, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut link = AccessibilityLink::new();
+    link.activate();
+    assert!(!link.receive_core(rt.core_mut(), "Window"));
+
+    let mut target = TestTarget { adopted: None, handler: CountingHandler::default() };
+    assert!(link.sync_in_place(rt.core_mut(), &mut target));
+    let adopted = target.adopted.clone().expect("full build adopted SharedA11yTree");
+    assert!(adopted.ptr_eq(&rt.core().host.a11y().expect("active").shared));
+
+    // Incremental update mutates the single shared tree in place and fires callbacks.
+    rt.update(|s, _| { s.label = "Saved"; s.show_extra = false; });
+    rt.frame(1.0 / 60.0);
+    assert!(link.sync_in_place(rt.core_mut(), &mut target));
+    assert!(target.handler.updated >= 1, "expected node_updated callback");
+    assert!(target.handler.removed >= 1, "expected node_removed callback for unmounted button");
+    assert!(adopted.ptr_eq(&rt.core().host.a11y().expect("active").shared));
 }

@@ -73,7 +73,7 @@ impl P995Scratch {
     }
 }
 
-thread_local! {
+rune::tls::thread_local! {
     // Reusable UI-thread scratch for histogram rolling-P99.5 polyline runs (bounded by PLOT_CAPACITY).
     static P995_SCRATCH: RefCell<P995Scratch> = const { RefCell::new(P995Scratch::new()) };
 }
@@ -246,7 +246,7 @@ pub fn build_live_shape(
             let count = ring.len().min(grid.visible);
             render_vertical_bars(
                 shape.with_fixed_arity(),
-                ring.iter_tail(count),
+                &mut ring.iter_tail(count),
                 count,
                 grid,
                 [budget, ceil],
@@ -261,7 +261,7 @@ pub fn build_live_shape(
             let count = ring.len().min(grid.visible);
             render_alloc_bars(
                 shape.with_fixed_arity(),
-                ring.iter_tail(count),
+                &mut ring.iter_tail(count),
                 count,
                 ring.max_alloc_bytes(),
                 grid,
@@ -275,7 +275,7 @@ pub fn build_live_shape(
             let count = ring.len().min(grid.visible);
             render_tape_v_bars(
                 shape.with_fixed_arity(),
-                ring.iter_tail(count),
+                &mut ring.iter_tail(count),
                 count,
                 grid,
                 [budget, ceil],
@@ -330,7 +330,7 @@ pub(crate) fn build_shape_with_budget(
             let tail = tail_slice(&snap.window.frames, grid.visible);
             render_vertical_bars(
                 Shape::new(),
-                tail.iter().map(LiveBar::from_point),
+                &mut tail.iter().map(LiveBar::from_point),
                 tail.len(),
                 grid,
                 range,
@@ -351,7 +351,7 @@ pub(crate) fn build_shape_with_budget(
             let tail = tail_slice(retained, grid.visible);
             render_alloc_bars(
                 Shape::new(),
-                tail.iter().map(LiveBar::from_point),
+                &mut tail.iter().map(LiveBar::from_point),
                 tail.len(),
                 max_bytes,
                 grid,
@@ -366,7 +366,7 @@ pub(crate) fn build_shape_with_budget(
             let tail = tail_slice(&snap.window.frames, grid.visible);
             render_tape_v_bars(
                 Shape::new(),
-                tail.iter().map(LiveBar::from_point),
+                &mut tail.iter().map(LiveBar::from_point),
                 tail.len(),
                 grid,
                 range,
@@ -376,12 +376,26 @@ pub(crate) fn build_shape_with_budget(
             )
         }
         PerfChartKind::StageRing => build_stage_ring(&snap.window, theme, w, h, opts),
-        PerfChartKind::MemorySpark => {
-            build_memory_spark(snap, theme, w, h, sc, false, cfg!(target_os = "windows"))
-        }
-        PerfChartKind::MemorySparkMini => {
-            build_memory_spark(snap, theme, w, h, sc, true, cfg!(target_os = "windows"))
-        }
+        PerfChartKind::MemorySpark => build_memory_spark(
+            Shape::new(),
+            snap,
+            theme,
+            w,
+            h,
+            sc,
+            false,
+            cfg!(target_os = "windows"),
+        ),
+        PerfChartKind::MemorySparkMini => build_memory_spark(
+            Shape::new(),
+            snap,
+            theme,
+            w,
+            h,
+            sc,
+            true,
+            cfg!(target_os = "windows"),
+        ),
     }
 }
 
@@ -417,7 +431,7 @@ pub(crate) fn hairline(px: f32, limit: f32) -> f32 {
 #[allow(clippy::too_many_arguments)]
 fn render_vertical_bars(
     mut shape: Shape,
-    bars: impl Iterator<Item = LiveBar>,
+    bars: &mut dyn Iterator<Item = LiveBar>,
     count: usize,
     grid: PixelGrid,
     [budget, ceil]: [f32; 2],
@@ -524,7 +538,7 @@ fn render_vertical_bars(
     let line_h = hairline(px, h);
     let p995_color = opaque_over(theme.p995, theme.surface_1);
     let slots = grid.visible.min(PLOT_CAPACITY);
-    let emit_bars = |mut shape: Shape, mut scratch: Option<&mut P995Scratch>| -> Shape {
+    let mut emit_bars = |mut shape: Shape, mut scratch: Option<&mut P995Scratch>| -> Shape {
         let mut run_start = 0usize;
         if let Some(sc) = scratch.as_deref_mut() {
             sc.pts.clear();
@@ -549,7 +563,6 @@ fn render_vertical_bars(
         if fixed_arity {
             let used = count.min(slots);
             let empty_prefix = slots - used;
-            let mut bars = bars;
             for slot_idx in 0..slots {
                 let bar = if slot_idx < empty_prefix {
                     None
@@ -628,7 +641,7 @@ fn render_vertical_bars(
 #[allow(clippy::too_many_arguments)]
 fn render_alloc_bars(
     mut shape: Shape,
-    bars: impl Iterator<Item = LiveBar>,
+    bars: &mut dyn Iterator<Item = LiveBar>,
     count: usize,
     max_bytes: u64,
     grid: PixelGrid,
@@ -650,7 +663,6 @@ fn render_alloc_bars(
         } else {
             0.0
         };
-        let mut bars = bars;
         for slot_idx in 0..slots {
             let bar = if slot_idx < empty_prefix {
                 None
@@ -699,7 +711,7 @@ fn render_alloc_bars(
 #[allow(clippy::too_many_arguments)]
 fn render_tape_v_bars(
     mut shape: Shape,
-    bars: impl Iterator<Item = LiveBar>,
+    bars: &mut dyn Iterator<Item = LiveBar>,
     count: usize,
     grid: PixelGrid,
     [budget, ceil]: [f32; 2],
@@ -770,7 +782,6 @@ fn render_tape_v_bars(
     if fixed_arity {
         let slots = grid.visible.min(PLOT_CAPACITY);
         let empty_prefix = slots - count.min(slots);
-        let mut bars = bars;
         for slot_idx in 0..slots {
             let bar = if slot_idx >= empty_prefix {
                 bars.next()

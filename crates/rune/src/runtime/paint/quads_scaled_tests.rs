@@ -52,7 +52,7 @@ fn text_at_rest_under_a_scale_translates_cached_quads_across_whole_pixel_scrolls
                 Runtime::new(40usize, transcript, (440.0, 300.0), Env::new(true, scale));
             cached.set_font_smoothing(mode);
             uncached.set_font_smoothing(mode);
-            uncached.paint.text_quads.set_limits(0, 0);
+            uncached.paint.text_quads.or_insert().set_limits(0, 0);
             for r in [&mut cached, &mut uncached] {
                 for _ in 0..20 {
                     if !r.frame(1.0 / 120.0) {
@@ -75,7 +75,7 @@ fn text_at_rest_under_a_scale_translates_cached_quads_across_whole_pixel_scrolls
                 let before = cached.paint.quads_copied();
                 for r in [&mut cached, &mut uncached] {
                     r.wheel(100.0, 60.0, px / (scale * ZOOM));
-                    r.paint.keep.off_once = true;
+                    r.paint.keep.or_insert().off_once = true;
                     r.frame(1.0 / 120.0);
                 }
                 hits += cached.paint.quads_copied() - before;

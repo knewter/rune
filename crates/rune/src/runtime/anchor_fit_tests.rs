@@ -407,6 +407,7 @@ fn anchored_margin_sanitizes_negative_non_finite_and_extreme_values() {
     // Defensive read-side sanitization for a manually constructed Anchor with non-finite/negative margin.
     let mut raw = crate::el::Anchor {
         key: String::new(),
+        rect: None,
         side: Side::Bottom,
         align: Align::Start,
         gap: 2.0,
@@ -415,6 +416,9 @@ fn anchored_margin_sanitizes_negative_non_finite_and_extreme_values() {
         unscaled: false,
         round: false,
         backdrop: false,
+        flip: true,
+        flip_align: true,
+        shift: true,
     };
     let (x, y, _, _) = anchor::anchor_position(&raw, [0.0, 0.0, 40.0, 0.0], (100.0, 40.0), [0.0, 0.0, 300.0, 200.0]);
     assert_eq!((x, y), (8.0, 8.0));
@@ -425,10 +429,11 @@ fn anchored_margin_sanitizes_negative_non_finite_and_extreme_values() {
 
 #[test]
 fn anchored_margin_builder_edges_and_abi_invariants() {
-    // ABI invariants: El stays exactly 192 bytes, Tx <= 400, Anchor stays 40 bytes (uses padding).
+    // ABI invariants: El stays 160 bytes, Node stays <= 104 bytes, Tx <= 400, Anchor stays 64 bytes.
     assert_eq!(std::mem::size_of::<El>(), 160);
+    assert!(std::mem::size_of::<crate::runtime::Node>() <= 104);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
-    assert_eq!(std::mem::size_of::<crate::el::Anchor>(), 40);
+    assert_eq!(std::mem::size_of::<crate::el::Anchor>(), 64);
 
     // Unanchored element: no-op, does not allocate ElCold.
     let plain = el().anchored_margin(0.0);

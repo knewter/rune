@@ -10,7 +10,7 @@ use crate::el::ScreenUnitOverride;
 #[cfg(target_pointer_width = "64")]
 use crate::el::Visual;
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
-use crate::render::{Instance, KIND_GLYPH, KIND_LAYER, KIND_RECT, KIND_SEGMENT, KIND_SHADOW, NO_CLIP};
+use crate::render::{Instance, NO_CLIP};
 use crate::runtime::commit::memo_reuse::same_visual;
 #[cfg(target_pointer_width = "64")]
 use crate::runtime::types::Node;
@@ -47,7 +47,7 @@ fn normalize_glyph_atlas_origin(instances: &[Instance]) -> Vec<Instance> {
         .iter()
         .copied()
         .map(|mut inst| {
-            if inst.params[1] == KIND_GLYPH && inst.radii[3] == 0.0 {
+            if inst.kind() == Some(crate::render::Kind::Glyph) && inst.radii[3] == 0.0 {
                 inst.uv[0] = 0.0;
                 inst.uv[1] = 0.0;
             }
@@ -109,7 +109,7 @@ fn screen_box_sizes_zero_alloc_and_same_visual() {
     #[cfg(target_pointer_width = "64")]
     assert_eq!(size_of::<Visual>(), 32);
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(size_of::<Node>(), 144);
+    assert!(size_of::<Node>() <= 104);
     assert!(size_of::<Tx>() <= 400, "Tx grew past 400 bytes: {}", size_of::<Tx>());
     assert!(size_of::<Inh>() <= 96, "Inh grew past 96 bytes: {}", size_of::<Inh>());
     assert_eq!(size_of::<ScreenUnitOverride>(), 1);
@@ -149,9 +149,9 @@ fn screen_box_pill_placement_size_and_instances_at_025x_and_2x() {
     let pill_1x_drawn = rt.core().paint.drawn[idx_of(&rt, "pill")];
     assert!((pill_1x_drawn[0] - 200.0).abs() <= 1e-3 && (pill_1x_drawn[1] - 80.0).abs() <= 1e-3);
     let pill_1x_insts = marked_instances(&rt.core().instances, &rt.core().marks, 1);
-    assert!(pill_1x_insts.iter().any(|i| i.params[1] == KIND_SHADOW), "pill must emit shadow");
-    assert!(pill_1x_insts.iter().any(|i| i.params[1] == KIND_RECT), "pill must emit rects");
-    assert!(pill_1x_insts.iter().any(|i| i.params[1] == KIND_GLYPH), "pill must emit glyphs");
+    assert!(pill_1x_insts.iter().any(|i| i.kind() == Some(crate::render::Kind::Shadow)), "pill must emit shadow");
+    assert!(pill_1x_insts.iter().any(|i| i.kind() == Some(crate::render::Kind::Rect)), "pill must emit rects");
+    assert!(pill_1x_insts.iter().any(|i| i.kind() == Some(crate::render::Kind::Glyph)), "pill must emit glyphs");
 
     for z in [0.25_f32, 2.0_f32] {
         zoom.set(z);
@@ -346,7 +346,7 @@ fn screen_box_ancestor_el_cache_pan_reuse_and_zoom_reraster() {
         .core()
         .instances
         .iter()
-        .find(|i| i.params[1] == KIND_LAYER && i.params[3] == 1.0)
+        .find(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[3] == 1.0)
         .expect("cache marker");
     assert!(
         marker.rect[0] <= pill_d[0] + 0.5
@@ -618,7 +618,7 @@ fn screen_box_preserves_screen_text_strokes_flights_scaled_paint_and_keep() {
     // Stroke stays 2 pt; screen_text stays 1x; screen_box pill stays 1x.
     let seg = marked_instances(&rt.core().instances, &rt.core().marks, 2)
         .into_iter()
-        .find(|i| i.params[1] == KIND_SEGMENT)
+        .find(|i| i.kind() == Some(crate::render::Kind::Segment))
         .expect("non-scaling stroke");
     assert!((seg.params[0] * 2.0 - 2.0).abs() <= 1e-4, "non_scaling_strokes width drifted");
     assert_eq!(rt.core().paint.drawn_scale_at(idx_of(&rt, "lbl")), 1.0);
@@ -629,7 +629,7 @@ fn screen_box_preserves_screen_text_strokes_flights_scaled_paint_and_keep() {
     let pill_1x_w = rt.core().paint.drawn[idx_of(&rt, "pill")][2];
     let pill_3x_rect = marked_instances(&scaled.instances, &scaled.marks, 1)
         .into_iter()
-        .find(|i| i.params[1] == KIND_RECT && i.border[3] > 0.5)
+        .find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.border[3] > 0.5)
         .expect("3x pill border box");
     assert!(
         (pill_3x_rect.rect[2] - pill_1x_w * 3.0).abs() <= 1.5,
@@ -688,8 +688,8 @@ fn screen_box_preserves_screen_text_strokes_flights_scaled_paint_and_keep() {
     rt_fly.frame(4.0 / 60.0);
     let chip_idx = idx_of(&rt_fly, "chip_b");
     let lbl_idx = idx_of(&rt_fly, "lbl_b");
-    let fly_box_scale = rt_fly.core().paint.inh_scratch[chip_idx].scale;
-    let fly_text_scale = rt_fly.core().paint.inh_scratch[lbl_idx].scale;
+    let fly_box_scale = rt_fly.core().paint.inh_mod_of(&rt_fly.core().paint.inh_scratch[chip_idx]).scale;
+    let fly_text_scale = rt_fly.core().paint.inh_mod_of(&rt_fly.core().paint.inh_scratch[lbl_idx]).scale;
     let fly_box_w_scale = rt_fly.core().paint.drawn[chip_idx][2] / 60.0;
     let fly_text_w_scale = rt_fly.core().paint.drawn[lbl_idx][2] / 60.0;
     assert!(

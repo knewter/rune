@@ -16,6 +16,7 @@ use crate::monitor::WindowMonitor;
 use crate::spans::nanos_to_us_round_u64;
 use crate::stages::{EXPORT_STAGE_COUNT, MAX_STACK_DEPTH, stage_index};
 
+mod build_events;
 mod json;
 
 /// Default bounded event capacity for opt-in Chrome Trace recording (~500–1,000 frames of nested
@@ -72,6 +73,12 @@ pub(crate) enum TraceEventKind {
         render_passes: Option<u8>,
         damage_pct: Option<u8>,
     },
+    /// Pipeline compilation span (`"ph":"X"`, UI or `EffectWarm` track, `cat: "gpu.pipeline"`).
+    PipelineBuild(build_events::PipelineBuildTrace),
+    /// Offscreen layer-target allocation/reuse marker (`"ph":"i"`, UI track, `cat: "gpu.layer"`).
+    LayerTargetAlloc(build_events::LayerTargetAllocTrace),
+    /// Acquire-wait sub-span (UI track) or off-thread `PresentWorker` span (`"PresentWorker"`).
+    PresentWait(build_events::PresentWaitTrace),
     /// Nested host interruption marker (`"ph":"i"`, `"s":"t"`, UI track, `cat: "stage"`).
     Interrupted,
 }
@@ -81,8 +88,10 @@ impl TraceEvent {
     fn sort_key(&self) -> (u64, u8, Reverse<u64>, u64) {
         let (phase_rank, dur_ns) = match self.kind {
             TraceEventKind::Stage { dur_ns, .. } => (0, dur_ns),
+            TraceEventKind::PipelineBuild(pb) => (0, pb.dur_ns),
+            TraceEventKind::PresentWait(pw) => (0, pw.dur_ns),
             TraceEventKind::GpuFrame { gpu_us, .. } => (0, u64::from(gpu_us).saturating_mul(1_000)),
-            TraceEventKind::Encoded { .. } | TraceEventKind::Interrupted => (1, 0),
+            TraceEventKind::Encoded { .. } | TraceEventKind::LayerTargetAlloc(_) | TraceEventKind::Interrupted => (1, 0),
         };
         (self.ts_ns, phase_rank, Reverse(dur_ns), self.order)
     }
@@ -381,7 +390,7 @@ impl ChromeTraceRecorder {
                 );
             }
             FrameObservation::GpuTime(gt) => {
-                let Some((anchor_ns, stats)) = self.lookup_encoded(gt.seq) else {
+                let Some((anchor_ns, stats)) = self.take_encoded(gt.seq) else {
                     self.unmatched_gpu_times = self.unmatched_gpu_times.saturating_add(1);
                     return;
                 };
@@ -399,6 +408,10 @@ impl ChromeTraceRecorder {
             FrameObservation::GpuMeta(meta) => {
                 self.gpu_meta = Some(Box::new((*meta).clone()));
             }
+            FrameObservation::PipelineBuilt(ev) => self.record_pipeline_build(ev),
+            FrameObservation::LayerTargetAllocated(ev) => self.record_layer_target_alloc(ev),
+            FrameObservation::Acquire(ev) => self.record_frame_acquire(ev),
+            FrameObservation::PresentWorker(ev) => self.record_present_worker(ev),
             FrameObservation::Interrupted => {
                 self.open_len = 0;
                 self.push_event(self.last_ts_ns, TraceEventKind::Interrupted);
@@ -477,13 +490,16 @@ impl ChromeTraceRecorder {
         self.recent_encoded_next = (self.recent_encoded_next + 1) % RECENT_ENCODED_CAP;
     }
 
-    fn lookup_encoded(&self, seq: u64) -> Option<(u64, Option<FrameGpuStats>)> {
-        self.recent_encoded
-            .iter()
-            .copied()
-            .flatten()
-            .rev()
-            .find_map(|(s, ts, gs)| (s == seq).then_some((ts, gs)))
+    fn take_encoded(&mut self, seq: u64) -> Option<(u64, Option<FrameGpuStats>)> {
+        let mut found = None;
+        for k in 0..RECENT_ENCODED_CAP {
+            let idx = (self.recent_encoded_next + RECENT_ENCODED_CAP - 1 - k) % RECENT_ENCODED_CAP;
+            if self.recent_encoded[idx].is_some_and(|(s, _, _)| s == seq) {
+                let entry = self.recent_encoded[idx].take().map(|(_, ts, gs)| (ts, gs));
+                found = found.or(entry);
+            }
+        }
+        found
     }
 
     #[inline]
@@ -568,7 +584,7 @@ impl ChromeTraceRecorder {
             return;
         }
         let ts_ns = self.rel_ns(at);
-        if outcome == FrameOutcome::Drawn {
+        if outcome == FrameOutcome::Drawn && gpu_stats.and_then(|g| g.gpu_us).is_none() {
             self.record_encoded_ts(seq, ts_ns, gpu_stats);
         }
         let input_to_frame_us = input_to_frame.map(|d| nanos_to_us_round_u64(d.as_nanos()));

@@ -195,7 +195,7 @@ fn try_run_windows_with_args_returns_err_for_outer_and_per_window_arg_errors() {
 #[test]
 fn scoped_extra_args_and_headless_state_isolate_runs_and_restore_on_unwind() {
     std::thread::spawn(|| {
-        let _turn = crate::tooling::headless_run::test_turn();
+        let _turn = crate::app::headless_run::test_turn();
         let dir = TempDir::new("scoped");
         rune_core::headless::set_headless_for_thread(Some(false));
         #[cfg(feature = "media")]
@@ -204,7 +204,7 @@ fn scoped_extra_args_and_headless_state_isolate_runs_and_restore_on_unwind() {
         assert!(!rune_core::headless::is_headless());
         #[cfg(feature = "media")]
         assert!(!crate::audio::is_headless_audio());
-        assert!(crate::tooling::headless_run().is_none());
+        assert!(crate::app::headless_run().is_none());
         assert!(crate::displays().is_empty());
 
         let run_html = |name: &str, extra: &[&str]| -> (Vec<String>, bool, bool) {
@@ -234,7 +234,7 @@ fn scoped_extra_args_and_headless_state_isolate_runs_and_restore_on_unwind() {
             assert!(!crate::credentials::headless_runtime_noted(), "headless runtime flag must restore");
             #[cfg(feature = "media")]
             assert!(!crate::audio::is_headless_audio(), "headless audio override must restore to Some(false)");
-            assert!(crate::tooling::headless_run().is_none(), "headless_run must restore");
+            assert!(crate::app::headless_run().is_none(), "headless_run must restore");
             assert!(crate::displays().is_empty(), "virtual displays must restore");
             observed
         };
@@ -252,7 +252,7 @@ fn scoped_extra_args_and_headless_state_isolate_runs_and_restore_on_unwind() {
         assert!(!crate::credentials::headless_runtime_noted());
         #[cfg(feature = "media")]
         assert!(!crate::audio::is_headless_audio());
-        assert!(crate::tooling::headless_run().is_none());
+        assert!(crate::app::headless_run().is_none());
         assert!(crate::displays().is_empty());
 
         // Panic inside init unwinds cleanly and restores every guard.
@@ -275,7 +275,7 @@ fn scoped_extra_args_and_headless_state_isolate_runs_and_restore_on_unwind() {
         assert!(!rune_core::headless::is_headless(), "rune_core headless must restore after unwind");
         #[cfg(feature = "media")]
         assert!(!crate::audio::is_headless_audio(), "headless audio must restore after unwind");
-        assert!(crate::tooling::headless_run().is_none(), "headless_run must restore after unwind");
+        assert!(crate::app::headless_run().is_none(), "headless_run must restore after unwind");
         assert!(crate::displays().is_empty(), "virtual displays must restore after unwind");
 
         // Next run sees its own extra args, not the unwound run's args.
@@ -331,7 +331,7 @@ fn parallel_try_run_threads_isolate_extra_args() {
 
 #[test]
 fn finish_try_start_maps_help_to_ok_and_errors_to_err() {
-    use crate::tooling::{StartError, finish_try_start};
+    use crate::app::{StartError, finish_try_start};
     assert_eq!(finish_try_start(Ok(())), Ok(()));
     assert_eq!(finish_try_start(Err(StartError::Help)), Ok(()));
     assert_eq!(
@@ -349,12 +349,13 @@ fn finish_try_start_maps_help_to_ok_and_errors_to_err() {
 }
 
 const CHILD_MODE_ENV: &str = "RUNE_TRY_RUN_CHILD_MODE";
+const CHILD_SCRIPT_ENV: &str = "RUNE_TRY_RUN_CHILD_SCRIPT";
 
 #[test]
 fn child_app_run_exit_codes() {
     let Some(mode) = std::env::var_os(CHILD_MODE_ENV) else { return };
-    let _turn = crate::tooling::headless_run::test_turn();
-    crate::tooling::with_process_exit_allowed(|| match mode.to_string_lossy().as_ref() {
+    let _turn = crate::app::headless_run::test_turn();
+    crate::app::with_process_exit_allowed(|| match mode.to_string_lossy().as_ref() {
         "help" => scene_app(None).args(["--help".into()]).run(),
         "bad-flag" => scene_app(None).args(["--size".into(), "bad".into()]).run(),
         "bad-scene" => {
@@ -364,8 +365,29 @@ fn child_app_run_exit_codes() {
                 .args(["--scene", "typo", "--tree", tree.to_str().unwrap()].map(String::from))
                 .run();
         }
+        "script-timeout" => {
+            struct LoggedState;
+            impl Drop for LoggedState {
+                fn drop(&mut self) {
+                    eprintln!("QUIT_LOG:drop");
+                }
+            }
+            let script = std::env::var_os(CHILD_SCRIPT_ENV).expect("script path env");
+            let script = script.to_string_lossy().into_owned();
+            App::new(AppSpec::new("child-timeout", (100.0, 60.0), || LoggedState, |_, _| el().key("root")))
+                .on_quit(|_, _| eprintln!("QUIT_LOG:on_quit"))
+                .on_quit_cleanup(std::time::Duration::from_secs(5), |_, tok, _| {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        eprintln!("QUIT_LOG:cleanup_done");
+                        tok.finish();
+                    });
+                })
+                .args(["--script", &script, "--at", "0.1", "--fps", "10", "--scale", "1"].map(String::from))
+                .run();
+        }
         "check-failed" => {
-            crate::tooling::finish_start(Err(crate::tooling::StartError::CheckFailed(
+            crate::app::finish_start(Err(crate::app::StartError::CheckFailed(
                 "loop check failed: synthetic".into(),
             )));
         }
@@ -376,27 +398,44 @@ fn child_app_run_exit_codes() {
 #[test]
 fn app_run_preserves_exit_codes_in_child_process() {
     let exe = std::env::current_exe().expect("test binary path");
-    let run_mode = |mode: &str| {
-        std::process::Command::new(&exe)
-            .args(["app::try_run_tests::child_app_run_exit_codes", "--exact", "--nocapture"])
-            .env(CHILD_MODE_ENV, mode)
-            .output()
-            .expect("spawn child test")
+    let run_mode = |mode: &str, script: Option<&std::path::Path>| {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(["app::try_run_tests::child_app_run_exit_codes", "--exact", "--nocapture"])
+            .env(CHILD_MODE_ENV, mode);
+        if let Some(path) = script {
+            cmd.env(CHILD_SCRIPT_ENV, path);
+        }
+        cmd.output().expect("spawn child test")
     };
 
-    let help = run_mode("help");
+    let help = run_mode("help", None);
     assert_eq!(help.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&help.stderr));
     assert!(String::from_utf8_lossy(&help.stderr).contains("--snap"));
 
-    let bad_flag = run_mode("bad-flag");
+    let bad_flag = run_mode("bad-flag", None);
     assert_eq!(bad_flag.status.code(), Some(2), "stderr: {}", String::from_utf8_lossy(&bad_flag.stderr));
     assert!(String::from_utf8_lossy(&bad_flag.stderr).contains("--size is WxH"));
 
-    let bad_scene = run_mode("bad-scene");
+    let bad_scene = run_mode("bad-scene", None);
     assert_eq!(bad_scene.status.code(), Some(2), "stderr: {}", String::from_utf8_lossy(&bad_scene.stderr));
     assert!(String::from_utf8_lossy(&bad_scene.stderr).contains(r#"no scene "typo""#));
 
-    let check_failed = run_mode("check-failed");
+    if crate::render::Gpu::test_adapter_available() {
+        let dir = TempDir::new("child-timeout");
+        let script = dir.join("script.json");
+        std::fs::write(&script, r#"[{"t": 0.0, "type": "tap", "key": "missing", "wait_s": 0.05}]"#).unwrap();
+        let timeout = run_mode("script-timeout", Some(&script));
+        let stderr = String::from_utf8_lossy(&timeout.stderr);
+        assert_eq!(timeout.status.code(), Some(2), "stderr: {stderr}");
+        assert!(stderr.contains(r#"no element with key "missing" after 0.05 s"#), "stderr: {stderr}");
+        let events: Vec<&str> = stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("QUIT_LOG:"))
+            .collect();
+        assert_eq!(events, vec!["on_quit", "cleanup_done", "drop"], "stderr: {stderr}");
+    }
+
+    let check_failed = run_mode("check-failed", None);
     assert_eq!(check_failed.status.code(), Some(3), "stderr: {}", String::from_utf8_lossy(&check_failed.stderr));
     assert!(
         !String::from_utf8_lossy(&check_failed.stderr).contains("synthetic"),

@@ -113,6 +113,34 @@ pub(crate) enum HoverAction {
     Exit,
 }
 
+/// Raw Android `MotionEvent` touch/hover sample forwarded over JNI.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RawAndroidTouch {
+    pub action: i32,
+    pub flags: i32,
+    pub pointer_id: i32,
+    pub x_px: f32,
+    pub y_px: f32,
+    pub time_ms: i64,
+    /// `MotionEvent` event timestamp in `CLOCK_MONOTONIC` nanoseconds (`getEventTimeNanos` on
+    /// API 34+, else `time_ms * 1_000_000` when in range, or `-1` when unavailable).
+    pub time_ns: i64,
+    pub telemetry: RawAndroidTouchTelemetry,
+}
+
+/// Decoded Android finger/stylus touch sample in logical dp and seconds, plus raw event-time ns.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DecodedAndroidTouch {
+    pub id: u64,
+    pub phase: TouchPhase,
+    pub x: f32,
+    pub y: f32,
+    pub time_secs: f64,
+    /// Raw `CLOCK_MONOTONIC` event timestamp in nanoseconds (`<= 0` when unavailable).
+    pub time_ns: i64,
+    pub telemetry: PointerTelemetry,
+}
+
 /// Raw stylus/touch telemetry forwarded per Android `MotionEvent` sample over JNI.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct RawAndroidTouchTelemetry {
@@ -292,7 +320,7 @@ pub(crate) struct AndroidWheel {
     pub dx: f32,
     /// Vertical content delta in logical dp (positive moves content down, matching `WheelEvent::dy`).
     pub dy: f32,
-    /// Raw horizontal axis units in Rune sign convention (`-AXIS_HSCROLL`).
+    /// Raw horizontal axis units in Rune sign convention (`-AXIS_HSCROLL`), preserved in `WheelEvent::ticks_x`.
     pub raw_h_ticks: f32,
     /// Raw vertical axis units in Rune sign convention (`+AXIS_VSCROLL`), preserved in `WheelEvent::ticks`.
     pub raw_v_ticks: f32,
@@ -361,6 +389,7 @@ pub(crate) const fn cursor_to_android_pointer_icon(cursor: crate::el::Cursor) ->
         Cursor::Help => POINTER_ICON_HELP,
         Cursor::Progress | Cursor::Wait => POINTER_ICON_WAIT,
         Cursor::Hidden => POINTER_ICON_NULL,
+        _ => POINTER_ICON_ARROW,
     }
 }
 
@@ -413,15 +442,19 @@ fn safe_zoom(core: &crate::runtime::RuntimeCore) -> f32 {
     if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 }
 }
 
-/// Applies a decoded [`AndroidWheel`] to `core`, honoring `RuntimeCore::wheel_line()` overrides,
-/// desktop-matching `Ctrl+wheel` pinch-to-zoom, and pointer position sync.
+/// Applies a decoded [`AndroidWheel`] to `core`, mapping window dp coordinates through the
+/// installed pointer map (or `core.zoom()`), dividing scroll deltas by `core.zoom()`, and
+/// honoring `RuntimeCore::wheel_line()` overrides, desktop-matching `Ctrl+wheel` pinch-to-zoom,
+/// and pointer position sync.
 pub(crate) fn apply_android_wheel(
     core: &mut crate::runtime::RuntimeCore,
     app: &dyn crate::runtime::ViewDriver,
     wheel: AndroidWheel,
 ) {
+    let Some((vx, vy)) = core.map_window_point(app, wheel.x, wheel.y) else {
+        return;
+    };
     let zoom = safe_zoom(core);
-    let (vx, vy) = (wheel.x / zoom, wheel.y / zoom);
     if core.pointer() != Some((vx, vy)) {
         core.with_pointer_telemetry(PointerTelemetry::mouse(), |rt| rt.pointer_move(app, vx, vy));
     }
@@ -447,12 +480,13 @@ pub(crate) fn apply_android_wheel(
             .precise(false)
             .notch(wheel.notch)
             .ticks(Some(wheel.raw_v_ticks))
+            .ticks_x(Some(wheel.raw_h_ticks))
             .unrouted_dy(unrouted_dy.map(|d| d / zoom)),
     );
 }
 
-/// Applies a decoded Android hover move in window dp to `core`, scaling into logical view
-/// points by `core.zoom()`.
+/// Applies a decoded Android hover move in window dp to `core`, mapping into logical view points
+/// through the installed pointer map (or `core.zoom()`).
 pub(crate) fn apply_android_hover(
     core: &mut crate::runtime::RuntimeCore,
     app: &dyn crate::runtime::ViewDriver,
@@ -460,12 +494,12 @@ pub(crate) fn apply_android_hover(
     y: f32,
     telemetry: PointerTelemetry,
 ) {
-    let zoom = safe_zoom(core);
-    core.dispatch_platform_hover(app, x / zoom, y / zoom, telemetry);
+    let _ = core.dispatch_window_hover(app, x, y, telemetry);
 }
 
-/// Applies a decoded Android mouse drag move in window dp to `core`, scaling into logical view
-/// points by `core.zoom()`.
+/// Applies a decoded Android mouse drag move in window dp to `core`, mapping into logical view
+/// points through the installed pointer map (or `core.zoom()`), and leaving hover when mapped
+/// off-plane (`None`).
 pub(crate) fn apply_android_pointer_move(
     core: &mut crate::runtime::RuntimeCore,
     app: &dyn crate::runtime::ViewDriver,
@@ -473,14 +507,19 @@ pub(crate) fn apply_android_pointer_move(
     y: f32,
     telemetry: PointerTelemetry,
 ) {
-    let zoom = safe_zoom(core);
-    let (vx, vy) = (x / zoom, y / zoom);
-    core.with_pointer_telemetry(telemetry, |rt| rt.pointer_move(app, vx, vy));
+    let mapped = core.map_window_point(app, x, y);
+    core.with_pointer_telemetry(telemetry, |rt| match mapped {
+        Some((vx, vy)) => rt.pointer_move(app, vx, vy),
+        None => {
+            let _ = rt.observe_pointer_leave();
+        }
+    });
 }
 
-/// Applies a decoded Android mouse button press or release in window dp to `core`, scaling into
-/// logical view points by `core.zoom()` and syncing pointer position before delivering the button
-/// transition through `RuntimeCore::button_down` / `button_up`.
+/// Applies a decoded Android mouse button press or release in window dp to `core`, mapping into
+/// logical view points through the installed pointer map (or `core.zoom()`), syncing pointer
+/// position before delivering `RuntimeCore::button_down` / `button_up`, and releasing any active
+/// capture cleanly when mapped off-plane (`None`).
 pub(crate) fn apply_android_mouse_button(
     core: &mut crate::runtime::RuntimeCore,
     app: &mut dyn crate::runtime::AppDriver,
@@ -490,16 +529,21 @@ pub(crate) fn apply_android_mouse_button(
     pressed: bool,
     telemetry: PointerTelemetry,
 ) {
-    let zoom = safe_zoom(core);
-    let (vx, vy) = (x / zoom, y / zoom);
-    core.with_pointer_telemetry(telemetry, |rt| {
-        if rt.pointer() != Some((vx, vy)) {
-            rt.pointer_move(app, vx, vy);
+    let mapped = core.map_window_point(app, x, y);
+    core.with_pointer_telemetry(telemetry, |rt| match mapped {
+        Some((vx, vy)) => {
+            if rt.pointer() != Some((vx, vy)) {
+                rt.pointer_move(app, vx, vy);
+            }
+            if pressed {
+                rt.button_down(app, vx, vy, button);
+            } else {
+                rt.button_up(app, vx, vy, button);
+            }
         }
-        if pressed {
-            rt.button_down(app, vx, vy, button);
-        } else {
-            rt.button_up(app, vx, vy, button);
+        None if pressed => rt.pointer_leave(),
+        None => {
+            let _ = rt.release_off_plane(app, button);
         }
     });
 }
@@ -507,20 +551,23 @@ pub(crate) fn apply_android_mouse_button(
 /// Decodes one `Event::Touch` sample for `machine::step`, routing hover, mouse buttons/moves,
 /// and finger/stylus touch cleanly while deduplicating mouse button state against
 /// `ACTION_BUTTON_PRESS` / `ACTION_BUTTON_RELEASE`. Returns `true` when a frame should be scheduled.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn step_touch(
     mouse_buttons: &mut i32,
     scale: f32,
-    action: i32,
-    flags: i32,
-    pointer_id: i32,
-    x_px: f32,
-    y_px: f32,
-    time_ms: i64,
-    raw: RawAndroidTouchTelemetry,
+    sample: RawAndroidTouch,
     effects: &mut crate::machine::Effects<super::machine::Effect>,
 ) -> bool {
     use super::machine::Effect;
+    let RawAndroidTouch {
+        action,
+        flags,
+        pointer_id,
+        x_px,
+        y_px,
+        time_ms,
+        time_ns,
+        telemetry: raw,
+    } = sample;
     let id = pointer_id_to_u64(pointer_id);
     let telemetry = raw_telemetry_to_pointer(id, raw, scale);
     if let Some(hover) = action_to_hover(action) {
@@ -590,14 +637,15 @@ pub(crate) fn step_touch(
     let Some((x, y)) = px_to_dp_point(x_px, y_px, scale) else {
         return false;
     };
-    effects.push(Effect::Touch {
+    effects.push(Effect::Touch(DecodedAndroidTouch {
         id,
         phase,
         x,
         y,
         time_secs: event_time_ms_to_secs(time_ms),
+        time_ns,
         telemetry,
-    });
+    }));
     true
 }
 

@@ -554,4 +554,409 @@ fn append_only_prefix_version_stays_incremental_and_unverified_version_bump_fail
     );
 }
 
+#[test]
+fn frame0_prefix_bootstrap_versioned_update_skips_full_key_scan_until_version_or_count_changes() {
+    struct S {
+        tick: u32,
+        version: u32,
+        prefix: &'static str,
+        count: usize,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().key("scroll").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(
+            col().key("rows-prefix-ver").w_full().growth(GrowthSpec::default())
+                .virtual_rows(
+                    s.count,
+                    20.0,
+                    |s: &S, i| {
+                        KEY_CALLS.set(KEY_CALLS.get() + 1);
+                        Cow::Owned(format!("{}{i}", s.prefix))
+                    },
+                    |s: &S, i| text(format!("{} {i}", s.tick)).h(20.0),
+                )
+                .virtual_rows_version(s.version),
+        )
+    }
 
+    let mut rt = Runtime::new(
+        S { tick: 0, version: 0, prefix: "a", count: 10_000 },
+        view,
+        (300.0, 400.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+    let v0 = &rt.commit.virtuals()["scroll/rows-prefix-ver"];
+    assert!(v0.has_unhydrated_prefix() && v0.keys.len() < 64);
+
+    // Same version + same count on a state update lazily extends only the needed window slice.
+    KEY_CALLS.set(0);
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        KEY_CALLS.get() < 200,
+        "same-version update on prefix-bootstrapped list must skip full key scan (got {})",
+        KEY_CALLS.get(),
+    );
+    assert!(rt.find("a0").is_some());
+    assert!(rt.commit.virtuals()["scroll/rows-prefix-ver"].has_unhydrated_prefix());
+
+    // A second same-version update once overscan keys are hydrated makes zero key calls.
+    KEY_CALLS.set(0);
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(KEY_CALLS.get(), 0, "covered prefix window should make zero key calls");
+
+    // Bumping version hydrates and refreshes all keys cleanly.
+    rt.update(|s, _| {
+        s.prefix = "b";
+        s.version += 1;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("b0").is_some() && rt.find("a0").is_none());
+    assert!(!rt.commit.virtuals()["scroll/rows-prefix-ver"].has_unhydrated_prefix());
+    assert_eq!(rt.commit.virtuals()["scroll/rows-prefix-ver"].keys.len(), 10_000);
+
+    // Count change without a version bump also refreshes keys cleanly.
+    rt.update(|s, _| {
+        s.prefix = "c";
+        s.count = 10_001;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("c0").is_some() && rt.find("b0").is_none());
+    assert_eq!(rt.commit.virtuals()["scroll/rows-prefix-ver"].keys.len(), 10_001);
+
+    // Shrinking logical count to equal the hydrated Frame-0 prefix length without bumping version
+    // must refresh keys instead of hitting the same-version shortcut on stale keys.
+    let mut rt_shrink = Runtime::new(
+        S { tick: 0, version: 0, prefix: "a", count: 10_000 },
+        view,
+        (300.0, 400.0),
+        Env::default(),
+    );
+    rt_shrink.frame(0.0);
+    let hydrated_len = rt_shrink.commit.virtuals()["scroll/rows-prefix-ver"].keys.len();
+    assert!(
+        rt_shrink.commit.virtuals()["scroll/rows-prefix-ver"].has_unhydrated_prefix()
+            && hydrated_len < 64
+    );
+    rt_shrink.update(|s, _| {
+        s.prefix = "s";
+        s.count = hydrated_len;
+    });
+    rt_shrink.frame(1.0 / 60.0);
+    assert!(
+        rt_shrink.find("s0").is_some() && rt_shrink.find("a0").is_none(),
+        "shrinking logical count to hydrated prefix length must refresh keys without a version bump",
+    );
+    let v_shrunk = &rt_shrink.commit.virtuals()["scroll/rows-prefix-ver"];
+    assert!(!v_shrunk.has_unhydrated_prefix());
+    assert_eq!(v_shrunk.keys.len(), hydrated_len);
+}
+
+#[test]
+fn frame0_prefix_bootstrap_append_only_hydrates_cleanly_and_detects_middle_row_mutation() {
+    #[cfg(debug_assertions)]
+    crate::tooling::perf_warn::take_log();
+
+    struct S {
+        tick: u32,
+        list_key: &'static str,
+        keys: Vec<String>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().key("scroll").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(
+            col().key(s.list_key).w_full().growth(GrowthSpec::default())
+                .virtual_rows(
+                    s.keys.len(),
+                    20.0,
+                    |s: &S, i| Cow::Borrowed(s.keys[i].as_str()),
+                    |s: &S, i| text(format!("{} {}", s.tick, s.keys[i])).h(20.0),
+                )
+                .virtual_rows_version(0u32)
+                .virtual_rows_append_only(),
+        )
+    }
+
+    // 1. Clean Frame-1 append directly after Frame-0 prefix bootstrap hydrates 0..1000 and appends 1000.
+    let keys = (0..1_000).map(|i| format!("r{i}")).collect();
+    let mut ok_rt = Runtime::new(
+        S { tick: 0, list_key: "rows-prefix-append-ok", keys },
+        view,
+        (300.0, 200.0),
+        Env::default(),
+    );
+    ok_rt.frame(0.0);
+    assert!(ok_rt.commit.virtuals()["scroll/rows-prefix-append-ok"].has_unhydrated_prefix());
+    ok_rt.update(|s, _| s.keys.push("r1000".into()));
+    ok_rt.frame(1.0 / 60.0);
+    let v_ok = &ok_rt.commit.virtuals()["scroll/rows-prefix-append-ok"];
+    assert!(!v_ok.has_unhydrated_prefix());
+    assert_eq!(v_ok.keys.len(), 1_001);
+    assert_eq!(v_ok.index_of("r500"), Some(500));
+    assert_eq!(v_ok.index_of("r1000"), Some(1_000));
+    #[cfg(debug_assertions)]
+    {
+        let log: Vec<_> = crate::tooling::perf_warn::take_log()
+            .into_iter()
+            .filter(|m| m.contains("rows-prefix-append-ok"))
+            .collect();
+        assert!(log.is_empty(), "valid append after prefix bootstrap must not warn: {log:?}");
+    }
+
+    // 2. Same-version tick while prefix-bootstrapped followed by middle-row mutation + append still warns.
+    let keys = (0..1_000).map(|i| format!("r{i}")).collect();
+    let mut broken_rt = Runtime::new(
+        S { tick: 0, list_key: "rows-prefix-append-broken", keys },
+        view,
+        (300.0, 200.0),
+        Env::default(),
+    );
+    broken_rt.frame(0.0);
+    broken_rt.update(|s, _| s.tick += 1);
+    broken_rt.frame(1.0 / 60.0);
+    assert!(broken_rt.commit.virtuals()["scroll/rows-prefix-append-broken"].has_unhydrated_prefix());
+
+    broken_rt.update(|s, _| {
+        s.keys[500] = "broken-500".into();
+        s.keys.push("r1000".into());
+    });
+    broken_rt.frame(1.0 / 60.0);
+    let v_broken = &broken_rt.commit.virtuals()["scroll/rows-prefix-append-broken"];
+    assert_eq!(v_broken.keys.len(), 1_001);
+    assert_eq!(v_broken.index_of("broken-500"), Some(500));
+    assert_eq!(v_broken.index_of("r1000"), Some(1_000));
+    #[cfg(debug_assertions)]
+    {
+        let log: Vec<_> = crate::tooling::perf_warn::take_log()
+            .into_iter()
+            .filter(|m| m.contains("rows-prefix-append-broken"))
+            .collect();
+        assert_eq!(log.len(), 1, "expected one debug warning: {log:?}");
+        assert!(
+            log[0].contains("row 500")
+                && log[0].contains("r500")
+                && log[0].contains("broken-500"),
+            "{}",
+            log[0],
+        );
+    }
+}
+
+#[test]
+fn evict_append_shifts_capped_list_in_sublinear_key_calls_and_fails_closed() {
+    use std::collections::VecDeque;
+
+    struct S {
+        list_key: &'static str,
+        keys: VecDeque<String>,
+        stream_id: u64,
+        evicted: u64,
+        version: u64,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().key("scroll").w_full().h_full().scroll(ScrollSpec { stick_bottom: true }).child(
+            col().key(s.list_key).w_full().growth(GrowthSpec::default())
+                .virtual_rows(
+                    s.keys.len(),
+                    20.0,
+                    |s: &S, i| {
+                        KEY_CALLS.set(KEY_CALLS.get() + 1);
+                        Cow::Borrowed(s.keys[i].as_str())
+                    },
+                    |s: &S, i| text(s.keys[i].clone()).h(20.0),
+                )
+                .virtual_rows_version(s.version)
+                .virtual_rows_append_only()
+                .virtual_rows_evicted(s.stream_id, s.evicted),
+        )
+    }
+
+    // 1. 65,536-line capped list: 1-line and multi-line evicting appends stay O(1) in release
+    //    (and O(mounted) in debug) instead of revisiting every surviving key.
+    const CAP: usize = 65_536;
+    const MULTI: usize = 4;
+    let keys = (0..CAP).map(|i| format!("r{i}")).collect();
+    let mut rt = Runtime::new(
+        S { list_key: "rows-evict-64k", keys, stream_id: 1, evicted: 0, version: 0 },
+        view,
+        (300.0, 400.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[cfg(debug_assertions)]
+    let mounted = rt.commit.virtuals()["scroll/rows-evict-64k"].range.len();
+    KEY_CALLS.set(0);
+    rt.update(|s, _| {
+        s.keys.pop_front();
+        s.keys.push_back(format!("r{CAP}"));
+        s.evicted += 1;
+        s.version += 1;
+    });
+    rt.frame(1.0 / 60.0);
+    let calls_1 = KEY_CALLS.get();
+    #[cfg(not(debug_assertions))]
+    assert!(calls_1 <= 8, "1-line evict-append must stay <= 8 key calls in release, got {calls_1}");
+    #[cfg(debug_assertions)]
+    assert!(
+        calls_1 <= mounted + 8,
+        "1-line evict-append must stay <= mounted ({mounted}) + 8 key calls in debug, got {calls_1}",
+    );
+    let v1 = &rt.commit.virtuals()["scroll/rows-evict-64k"];
+    assert_eq!(v1.keys.len(), CAP);
+    assert_eq!(v1.keys_evicted, Some((1, 1)));
+    assert_eq!(v1.index_of("r0"), None);
+    assert_eq!(v1.index_of("r1"), Some(0));
+    assert_eq!(v1.index_of(&format!("r{CAP}")), Some(CAP - 1));
+    assert!(rt.find(&format!("r{CAP}")).is_some());
+
+    #[cfg(debug_assertions)]
+    let mounted = rt.commit.virtuals()["scroll/rows-evict-64k"].range.len();
+    KEY_CALLS.set(0);
+    rt.update(|s, _| {
+        for k in 0..MULTI {
+            s.keys.pop_front();
+            s.keys.push_back(format!("r{}", CAP + 1 + k));
+        }
+        s.evicted += MULTI as u64;
+        s.version += 1;
+    });
+    rt.frame(1.0 / 60.0);
+    let calls_multi = KEY_CALLS.get();
+    #[cfg(not(debug_assertions))]
+    assert!(
+        calls_multi <= 8,
+        "{MULTI}-line evict-append must stay <= 8 key calls in release, got {calls_multi}",
+    );
+    #[cfg(debug_assertions)]
+    assert!(
+        calls_multi <= mounted + 8,
+        "{MULTI}-line evict-append must stay <= mounted ({mounted}) + 8 key calls in debug, got {calls_multi}",
+    );
+    let vm = &rt.commit.virtuals()["scroll/rows-evict-64k"];
+    assert_eq!(vm.keys.len(), CAP);
+    assert_eq!(vm.keys_evicted, Some((1, 1 + MULTI as u64)));
+    assert_eq!(vm.index_of(&format!("r{}", 1 + MULTI)), Some(0));
+    assert_eq!(vm.index_of(&format!("r{}", CAP + MULTI)), Some(CAP - 1));
+    assert!(rt.find(&format!("r{}", CAP + MULTI)).is_some());
+
+    // 2. Fail-closed paths on a smaller list: stream_id change with identical evicted count,
+    //    probe mismatch, duplicate tail key, and drop_front >= logical_len.
+    #[cfg(debug_assertions)]
+    crate::tooling::perf_warn::take_log();
+    const N: usize = 128;
+    let small_keys = (0..N).map(|i| format!("a{i}")).collect();
+    let mut small = Runtime::new(
+        S { list_key: "rows-evict-fail", keys: small_keys, stream_id: 1, evicted: 1, version: 0 },
+        view,
+        (300.0, 200.0),
+        Env::default(),
+    );
+    small.frame(0.0);
+    for _ in 0..4 {
+        small.frame(1.0 / 60.0);
+    }
+
+    // 2a. Changing stream_id while keeping evicted equal fails closed to full rekey.
+    KEY_CALLS.set(0);
+    small.update(|s, _| {
+        s.stream_id = 2;
+        s.version += 1;
+        s.keys = (0..N).map(|i| format!("b{i}")).collect();
+    });
+    small.frame(1.0 / 60.0);
+    assert!(KEY_CALLS.get() >= N, "stream_id change must trigger full rekey, got {}", KEY_CALLS.get());
+    assert_eq!(small.commit.virtuals()["scroll/rows-evict-fail"].index_of("b0"), Some(0));
+    assert_eq!(small.commit.virtuals()["scroll/rows-evict-fail"].keys_evicted, Some((2, 1)));
+
+    // 2b. Probe mismatch on a supposedly evicted append fails closed to full rekey.
+    KEY_CALLS.set(0);
+    small.update(|s, _| {
+        s.keys.pop_front();
+        s.keys.push_back(format!("b{N}"));
+        s.keys[0] = "corrupt-0".into();
+        s.evicted += 1;
+        s.version += 1;
+    });
+    small.frame(1.0 / 60.0);
+    assert!(KEY_CALLS.get() >= N, "probe mismatch must fail closed to full rekey, got {}", KEY_CALLS.get());
+    assert_eq!(small.commit.virtuals()["scroll/rows-evict-fail"].index_of("corrupt-0"), Some(0));
+    #[cfg(debug_assertions)]
+    let _ = crate::tooling::perf_warn::take_log();
+
+    // 2c. Duplicate tail key fails closed so #dupN renaming runs cleanly.
+    KEY_CALLS.set(0);
+    small.update(|s, _| {
+        s.keys.pop_front();
+        let dup = s.keys[10].clone();
+        s.keys.push_back(dup);
+        s.evicted += 1;
+        s.version += 1;
+    });
+    small.frame(1.0 / 60.0);
+    assert!(KEY_CALLS.get() >= N, "duplicate tail key must fail closed to full rekey, got {}", KEY_CALLS.get());
+    let vd = &small.commit.virtuals()["scroll/rows-evict-fail"];
+    assert_eq!(vd.keys.len(), N);
+    assert!(vd.keys.back().is_some_and(|k| k.as_str().ends_with("#dup1")));
+
+    // 2d. drop_front >= logical_len fails closed to full rekey.
+    KEY_CALLS.set(0);
+    small.update(|s, _| {
+        s.keys = (0..N).map(|i| format!("z{i}")).collect();
+        s.evicted += N as u64;
+        s.version += 1;
+    });
+    small.frame(1.0 / 60.0);
+    assert!(KEY_CALLS.get() >= N, "full eviction must fail closed to full rekey, got {}", KEY_CALLS.get());
+    assert_eq!(small.commit.virtuals()["scroll/rows-evict-fail"].index_of("z0"), Some(0));
+
+    // 2e. Rotating/reusing a just-evicted key in the tail fails closed to full rekey and preserves
+    //     existing measured height and birth commit (even when the rotated row lands offscreen).
+    struct Rot { keys: VecDeque<String>, evicted: u64, version: u64 }
+    fn rot_view(s: &Rot, _: &mut Cx<Rot>) -> El {
+        col().key("scroll").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(
+            col().key("rows-evict-rot").w_full().growth(GrowthSpec::default())
+                .virtual_rows(
+                    s.keys.len(),
+                    20.0,
+                    |s: &Rot, i| Cow::Borrowed(s.keys[i].as_str()),
+                    |s: &Rot, i| el().w_full().h(if s.keys[i] == "r0" { 37.0 } else { 20.0 }),
+                )
+                .virtual_rows_version(s.version)
+                .virtual_rows_append_only()
+                .virtual_rows_evicted(7, s.evicted),
+        )
+    }
+    const ROT_N: usize = 60;
+    let mut rot = Runtime::new(
+        Rot { keys: (0..ROT_N).map(|i| format!("r{i}")).collect(), evicted: 0, version: 0 },
+        rot_view,
+        (300.0, 200.0),
+        Env::default(),
+    );
+    rot.frame(0.0);
+    for _ in 0..4 { rot.frame(1.0 / 60.0); }
+    let born0 = rot.commit.virtuals()["scroll/rows-evict-rot"].born[0];
+    assert_eq!(rot.commit.virtuals()["scroll/rows-evict-rot"].height("r0"), 37.0);
+    rot.update(|s, _| s.keys.push_back(format!("r{ROT_N}")));
+    rot.frame(1.0 / 60.0);
+    #[cfg(debug_assertions)]
+    assert!(rot.commit.virtuals()["scroll/rows-evict-rot"].append_only_fast);
+    rot.update(|s, _| {
+        let front = s.keys.pop_front().unwrap();
+        s.keys.push_back(front);
+        s.evicted += 1;
+        s.version += 1;
+    });
+    rot.frame(1.0 / 60.0);
+    let vr = &rot.commit.virtuals()["scroll/rows-evict-rot"];
+    #[cfg(debug_assertions)]
+    assert!(!vr.append_only_fast, "reusing an evicted key must fail closed to full rekey");
+    assert_eq!(vr.index_of("r0"), Some(ROT_N));
+    assert!(!vr.is_mounted(ROT_N));
+    assert_eq!(vr.born[ROT_N], born0, "reused evicted key must preserve birth commit");
+    assert_eq!(vr.height("r0"), 37.0, "reused evicted key must preserve measured height");
+}

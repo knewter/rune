@@ -2,6 +2,10 @@
 //! half-pixel retarget convergence, observer-independent user-scroll detection, and one-shot
 //! `give_way` final-step `AnchorShift` scoping.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::{Glides, RIGID_EPS};
 use crate::el::{GrowthSpec, ScrollSpec};
 use crate::{Color, Cx, El, Env, Runtime, WheelEvent, col, el, row, text};
@@ -435,11 +439,11 @@ fn matching_phase_direct_wheel_during_held_collapse_stays_gliding() {
 
     let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
     let scroll_id = rt.tree.nodes[scroll_idx].id;
-    assert!(rt.core().paint.pixel_snap.has_active_rigid(scroll_id), "pinned collapse must activate held RigidGlide");
+    assert!(rt.core().paint.pixel_snap.or_init().has_active_rigid(scroll_id), "pinned collapse must activate held RigidGlide");
 
-    // Interrupt with a non-notched direct wheel scroll of 80.0 pt (exact 100.0 px @ 1.25x,
+    // Interrupt with a non-notched direct wheel scroll of 160.0 pt (exact 200.0 px @ 1.25x,
     // preserving the sub-pixel phase) while unpinning the viewport: direct_hint keeps it gliding.
-    rt.wheel(150.0, 160.0, 80.0);
+    rt.wheel(150.0, 160.0, 160.0);
     rt.frame(1.0 / 60.0);
     let st = rt.core().scroll.scrolls.get(&scroll_id).unwrap();
     assert!(!st.pinned(), "upward wheel delta must unpin stick_bottom");
@@ -447,7 +451,7 @@ fn matching_phase_direct_wheel_during_held_collapse_stays_gliding() {
     let (y_driven, reflow_only_y, hold_corr_y, _) = rt.core().debug_scroll_rigid_motion_y(scroll_idx, st);
     assert!(!y_driven && !reflow_only_y && !hold_corr_y, "direct wheel clears hold_corr_y without setting y_driven");
     assert!(
-        rt.core().paint.pixel_snap.has_active_rigid(scroll_id),
+        rt.core().paint.pixel_snap.or_init().has_active_rigid(scroll_id),
         "matching-phase direct wheel interrupting held collapse must keep RigidGlide active"
     );
 }
@@ -560,7 +564,7 @@ fn bottom_clamped_shutting_fold_hold_skips_anchor_shift_and_target_locks_settle(
         let final_offset = rt.core().scroll.scrolls[&scroll_id].offset;
         assert!((final_offset - 489.0).abs() < 0.05, "scale={scale}: landed at {final_offset}");
         assert!(
-            !rt.core().paint.pixel_snap.easing(),
+            !rt.core().paint.pixel_snap.or_init().easing(),
             "scale={scale}: target-locked bottom-clamped settle must not schedule RIGID_SETTLE easing"
         );
     }
@@ -568,7 +572,6 @@ fn bottom_clamped_shutting_fold_hold_skips_anchor_shift_and_target_locks_settle(
 
 #[test]
 fn bottom_clamped_fold_lifted_interior_and_following_glyphs_stay_bit_exact() {
-    use crate::render::{KIND_GLYPH, KIND_RECT};
 
     #[derive(Clone, Copy)]
     struct State {
@@ -589,7 +592,7 @@ fn bottom_clamped_fold_lifted_interior_and_following_glyphs_stay_bit_exact() {
             .sticky_top(0.0)
             .child(text("Header").color(Color::BLACK));
         let steps = col().key("steps").w_full().children([
-            el().w_full().h(572.0),
+            el().w_full().h(424.0),
             row()
                 .key("lifted-last")
                 .w_full()
@@ -597,6 +600,7 @@ fn bottom_clamped_fold_lifted_interior_and_following_glyphs_stay_bit_exact() {
                 .center_y()
                 .fill(BLUE)
                 .child(text("Lifted line").color(GREEN)),
+            el().w_full().h(148.0),
         ]);
         let body = col()
             .key("steps-box")
@@ -694,13 +698,13 @@ fn bottom_clamped_fold_lifted_interior_and_following_glyphs_stay_bit_exact() {
                     let lifted_rects: Vec<f32> = rt
                         .instances
                         .iter()
-                        .filter(|i| i.params[1] == KIND_RECT && is_blue(i.fill))
+                        .filter(|i| i.kind() == Some(crate::render::Kind::Rect) && is_blue(i.fill))
                         .map(|i| i.rect[1])
                         .collect();
                     let lifted_glyphs: Vec<f32> = rt
                         .instances
                         .iter()
-                        .filter(|i| i.params[1] == KIND_GLYPH && is_green(i.fill))
+                        .filter(|i| i.kind() == Some(crate::render::Kind::Glyph) && is_green(i.fill))
                         .map(|i| i.rect[1])
                         .collect();
                     if rt.core().motion.grows[&fold_id].moving()
@@ -729,13 +733,13 @@ fn bottom_clamped_fold_lifted_interior_and_following_glyphs_stay_bit_exact() {
                     let after_rects: Vec<f32> = rt
                         .instances
                         .iter()
-                        .filter(|i| i.params[1] == KIND_RECT && is_red(i.fill))
+                        .filter(|i| i.kind() == Some(crate::render::Kind::Rect) && is_red(i.fill))
                         .map(|i| i.rect[1])
                         .collect();
                     let after_glyphs: Vec<f32> = rt
                         .instances
                         .iter()
-                        .filter(|i| i.params[1] == KIND_GLYPH && is_red(i.fill))
+                        .filter(|i| i.kind() == Some(crate::render::Kind::Glyph) && is_red(i.fill))
                         .map(|i| i.rect[1])
                         .collect();
                     assert!(!after_rects.is_empty() && !after_glyphs.is_empty(), "scale={scale} hz={hz} f={f}: missing after instances");
@@ -760,7 +764,7 @@ fn bottom_clamped_fold_lifted_interior_and_following_glyphs_stay_bit_exact() {
                 if settle_frame.is_none() && !rt.animating && f > 5 {
                     settle_frame = Some(f);
                     assert!(
-                        !rt.core().paint.pixel_snap.easing(),
+                        !rt.core().paint.pixel_snap.or_init().easing(),
                         "scale={scale} hz={hz} f={f}: settle must not schedule RIGID_SETTLE"
                     );
                 }
@@ -830,5 +834,165 @@ fn targeted_rigid_release_is_monotone_and_lands_at_rest_without_settling_tail() 
         assert_eq!(gl_land, [false, false], "case {idx}: must land directly at Rest");
         assert!(!g.easing(), "case {idx}: must not schedule RIGID_SETTLE tail");
         assert!(!g.has_active_rigid(id), "case {idx}: rigid track must be idle at Rest");
+    }
+}
+
+#[test]
+fn glides_under_subpixel_rigid_shift_stay_bit_exact_without_double_phase_ease() {
+    let rest = [0.0, 517.0, 240.0, 545.0];
+    let r0 = [0.0, 35.0, 300.0, 70.0];
+
+    // 1. Explicit active RigidGlide starting directly on an integer-aligned first moving frame
+    //    (by_y = 10.0 -> rigid_y = -621.25, eff_y = -621.0 == round(-621.25)): must stay bit-exact
+    //    at [35.0, 70.0] with zero +0.25 * (10.0 / 13.75) drift and zero follow residual for children.
+    let id = NodeId(950);
+    let mut g = Glides::default();
+    g.begin_frame(0.0, [300.0, 320.0]);
+    let m0 = super::Motion { by: [0.0, 13.75, 0.0, 13.75], rest, k: 1.0 };
+    let (out0, _) = g.glide(id, m0, r0, super::RigidSnap::rigid_only([0.0, -625.0]), None);
+    assert_eq!(out0, r0);
+
+    for (step, &by_y) in [10.0_f32, 7.25, 4.0, 2.25, 0.5, 0.0].iter().enumerate() {
+        g.begin_frame((step as f64 + 1.0) / 60.0, [300.0, 320.0]);
+        let rigid_y = -611.25 - by_y;
+        let eff_y = rigid_y + 0.25;
+        let m = super::Motion { by: [0.0, by_y, 0.0, by_y], rest, k: 1.0 };
+        let ctx = super::RigidSnap { rigid_gliding: [false, true], ..super::RigidSnap::with_shift([0.0, rigid_y], [0.0, eff_y]) };
+        let (out, parent) = g.glide(id, m, r0, ctx, None);
+        assert_eq!(out[1], 35.0, "step={step} by_y={by_y}: top edge drifted from 35.0 to {}", out[1]);
+        assert_eq!(out[3], 70.0, "step={step} by_y={by_y}: bottom edge drifted from 70.0 to {}", out[3]);
+        assert_eq!([parent.left[1], parent.left[3]], [0.0, 0.0], "step={step}: rigid-owned axis must not leak phase follow");
+    }
+    // Settle frame after rigid_gliding flips false keeps the exact same landing pixels.
+    g.begin_frame(7.0 / 60.0, [300.0, 320.0]);
+    let m_end = super::Motion { by: [0.0; 4], rest, k: 1.0 };
+    let (out_end, _) = g.glide(id, m_end, r0, super::RigidSnap::rigid_only([0.0, -611.25]), None);
+    assert_eq!([out_end[1], out_end[3]], [35.0, 70.0]);
+
+    // 2. Fallback residual detection when callers pass only a fractional shift via RigidSnap::with_shift.
+    let id_fb = NodeId(951);
+    g.begin_frame(8.0 / 60.0, [300.0, 320.0]);
+    let (fb0, _) = g.glide(id_fb, m0, r0, super::RigidSnap::rigid_only([0.0, -625.0]), None);
+    assert_eq!(fb0, r0);
+    for (step, &by_y) in [10.5_f32, 4.0, 0.0].iter().enumerate() {
+        g.begin_frame((step as f64 + 9.0) / 60.0, [300.0, 320.0]);
+        let rigid_y = -611.25 - by_y;
+        let eff_y = rigid_y + 0.25;
+        let m = super::Motion { by: [0.0, by_y, 0.0, by_y], rest, k: 1.0 };
+        let (out, _) = g.glide(id_fb, m, r0, super::RigidSnap::with_shift([0.0, rigid_y], [0.0, eff_y]), None);
+        assert_eq!(out[1], 35.0, "fallback step={step} by_y={by_y}: top edge drifted to {}", out[1]);
+        assert_eq!(out[3], 70.0, "fallback step={step} by_y={by_y}: bottom edge drifted to {}", out[3]);
+    }
+}
+
+#[test]
+fn keep_deadband_scales_with_device_quantum_and_preserves_unit_floor() {
+    use crate::runtime::scroll::sticky::keeps::keep_deadband_pt;
+
+    let unit = 1.0_f32 / 64.0;
+    for scale in [
+        f32::NAN,
+        f32::NEG_INFINITY,
+        -1.0,
+        0.0,
+        0.5,
+        0.75,
+        1.0,
+        f32::INFINITY,
+    ] {
+        assert_eq!(
+            keep_deadband_pt(scale).to_bits(),
+            unit.to_bits(),
+            "scale={scale}"
+        );
+    }
+    let max_db = keep_deadband_pt(f32::MAX);
+    assert!(
+        max_db.is_finite() && max_db > 0.0,
+        "max scale deadband must be finite positive: {max_db}"
+    );
+
+    for scale in [
+        1.1_f32, 1.25, 1.333, 1.5, 1.667, 1.75, 1.8, 1.8125, 2.0, 3.0,
+    ] {
+        let db = keep_deadband_pt(scale);
+        let q = 64.0 * scale;
+        assert!(
+            db > 0.5 / q && db < 1.0 / q,
+            "scale={scale}: db={db} outside (0.5/q, 1/q)"
+        );
+        for vp in [0.0_f32, 54.0] {
+            let vp_drawn = (vp * q).round() / 64.0 / scale;
+            for inset in [0.0_f32, 28.0, 100.0] {
+                let base_q = ((vp + inset) * q).round();
+                let was = base_q / 64.0 / scale - vp_drawn;
+                for step in [-1.0_f32, 1.0] {
+                    let next_drawn = (base_q + step) / 64.0 / scale;
+                    let delta = (next_drawn - vp_drawn - was).abs();
+                    assert!(
+                        delta >= db,
+                        "scale={scale} vp={vp} inset={inset} step={step}: {delta} < {db}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fractional_growth_row_in_animating_scroll_keeps_scaled_height() {
+    use crate::Live;
+
+    struct State {
+        lead_h: f32,
+        open: bool,
+        frac: Live<f32>,
+    }
+    const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut fold = col().key("fold").w_full().fold_glide(rune_motion::Spring::new(0.20, 0.0))
+            .child(el().key("hdr").w_full().h(20.0));
+        if s.open {
+            fold = fold.child(el().key("body").w_full().h(40.0));
+        }
+        let target = el().key("frac-row").w_full().h(100.0).live_h_frac(&s.frac).fill(RED);
+        let stack = col().key("stack").w_full().growth(GrowthSpec::default()).children([fold, target]);
+        let content = col().w_full().child(el().key("lead").w_full().h(s.lead_h)).child(stack);
+        col().key("scroll").size(200.0, 400.0).scroll(ScrollSpec::stick_bottom()).child(content)
+    }
+
+    for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+        let mut rt = Runtime::new(
+            State { lead_h: 20.0, open: true, frac: Live::new(0.5) },
+            view,
+            (200.0, 400.0),
+            Env::new(true, scale),
+        );
+        rt.set_system_reduced_motion(false);
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            s.lead_h = 80.0;
+            s.open = false;
+            tx.animated();
+        });
+        let mut saw_moving_growth_row = false;
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+            let row_idx = rt.tree.nodes.iter().position(|n| n.named("frac-row")).unwrap();
+            let row_id = rt.tree.nodes[row_idx].id;
+            if rt.core().paint.row_h_at(row_idx) >= 0.0 && rt.core().scene.rest(row_id).is_some() {
+                saw_moving_growth_row = true;
+            }
+            let rect = rt.instances.iter().find(|i| {
+                i.kind() == Some(crate::render::Kind::Rect) && i.fill[0] > 0.99 && i.fill[1] < 0.01 && i.fill[2] < 0.01
+            }).unwrap_or_else(|| panic!("scale={scale}: missing frac-row rect instance"));
+            let want_h_px = 50.0 * scale;
+            assert!(
+                (rect.rect[3] - want_h_px).abs() <= 1.0 + 1e-3,
+                "scale={scale}: expected painted height ~{want_h_px} px (50 pt), got {} px",
+                rect.rect[3]
+            );
+        }
+        assert!(saw_moving_growth_row, "scale={scale}: expected animating growth_row in scroll");
     }
 }

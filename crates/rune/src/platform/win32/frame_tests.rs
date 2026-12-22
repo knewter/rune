@@ -1,5 +1,5 @@
-use windows_sys::Win32::Foundation::{POINT, RECT, WPARAM};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::Foundation::{POINT, RECT, WPARAM};
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     HTCAPTION, HTCLIENT, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTTOP, HTTOPLEFT, HTTOPRIGHT,
     WM_ERASEBKGND, WM_GETOBJECT, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST,
 };
@@ -10,12 +10,12 @@ use crate::runtime::{DragHit, DragHitKind};
 
 use super::{
     CaptionDoubleClickGuard, DragHitSync, HitWindow, UnframedAction, adjust_track_height,
-    client_hit, custom_borders, dpi_scaled_outer_size, drag_hit_code, nccalcsize_restored,
-    outer_size, owned_button, suppress_caption_double_click, unframed_action,
+    client_hit, custom_borders, dpi_scaled_outer_size, drag_hit_code, frame_thickness, nccalcsize_restored,
+    outer_size, owned_button, suppress_caption_double_click, top_resize_thickness, unframed_action,
 };
 
 fn caption() -> Caption {
-    Caption { height: 36.0, state: CaptionState::Idle, maximized: false, minimizable: true, maximizable: true, hidden: false, mirrored: false, layout: None, edges: crate::titlebar::linux::Sides::NONE }
+    Caption { height: 36.0, state: CaptionState::Idle, maximized: false, minimizable: true, maximizable: true, hidden: false, mirrored: false, layout: None, edges: crate::titlebar::linux::Sides::NONE, system_bar: false, csd_radius: 0.0 }
 }
 
 /// An 800 px wide restored window at 96 dpi with an 8 px top resize edge, the point in client pixels.
@@ -65,6 +65,27 @@ fn the_client_hit_test_finds_the_top_edge_and_the_buttons() {
     assert_eq!(client_hit(&at(caption(), 400, 18), &[]), HTCLIENT);
     let fixed = HitWindow { resizable: false, ..at(caption(), 775, 2) };
     assert_eq!(client_hit(&fixed, &[]), HTCLOSE, "no top resize edge on a window that doesn't resize");
+}
+
+#[test]
+fn top_resize_thickness_omits_padded_border_so_compact_titlebar_controls_stay_clickable() {
+    for dpi in [96u32, 120, 144, 192] {
+        let top = top_resize_thickness(dpi);
+        let full = frame_thickness(dpi);
+        assert!(top >= 1, "dpi {dpi}: top resize band must remain at least 1 px");
+        assert!(top <= full, "dpi {dpi}: top resize band ({top}) must not exceed full frame thickness ({full})");
+    }
+    let edge = top_resize_thickness(96);
+    assert_eq!(edge, 4, "96 DPI SM_CYFRAME is 4 px");
+    let hits = [
+        DragHit { rect: [20.0, 4.0, 100.0, 32.0], drag: false, double_click: false },
+        DragHit { rect: [0.0, 0.0, 800.0, 36.0], drag: true, double_click: true },
+    ];
+    let with_edge = |x, y| HitWindow { edge, ..at(caption(), x, y) };
+    assert_eq!(client_hit(&with_edge(400, edge - 1), &hits), HTTOP);
+    assert_eq!(client_hit(&with_edge(50, edge), &hits), HTCLIENT, "button top clears SM_CYFRAME");
+    assert_eq!(client_hit(&with_edge(400, edge), &hits), HTCAPTION, "bare titlebar clears SM_CYFRAME");
+    assert_eq!(client_hit(&with_edge(775, edge), &hits), HTCLOSE, "close button clears SM_CYFRAME");
 }
 
 fn standard_96() -> RECT {
@@ -365,7 +386,7 @@ fn unframed_fullscreen_subclass_still_suppresses_erase_and_ncactivate_while_forw
 
 #[test]
 fn standard_frame_borders_include_menu_bar_height_when_attached() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW};
+    use rune_win32::Win32::UI::WindowsAndMessaging::{WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW};
 
     for dpi in [96u32, 144u32] {
         let without = super::borders_for_styles(WS_OVERLAPPEDWINDOW, WS_EX_APPWINDOW, false, dpi);
@@ -447,6 +468,63 @@ fn window_drag_only_answers_htcaption_and_suppresses_caption_double_click() {
 }
 
 #[test]
+fn window_drag_thresholded_stays_htclient_and_syncs_with_drag_hit_sync() {
+    use crate::{Cx, El, Env, Runtime, el, row};
+
+    #[derive(Clone, Copy)]
+    enum Mode { Thresholded, Drag, DragOnly }
+    struct S { mode: Mode }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let left = row().key("left").size(300.0, 36.0)
+            .child(el().key("btn").size(60.0, 36.0).on_press(|_: &mut S| {}));
+        let left = match s.mode {
+            Mode::Thresholded => left.window_drag_thresholded(),
+            Mode::Drag => left.window_drag(),
+            Mode::DragOnly => left.window_drag_only(),
+        };
+        el().key("bar").size(600.0, 36.0)
+            .child(
+                row().key("split").size(600.0, 36.0)
+                    .child(left)
+                    .child(el().key("right").size(300.0, 36.0).window_drag()),
+            )
+            .child(el().key("overlay").absolute(350.0, 0.0).size(100.0, 36.0).window_drag_thresholded())
+    }
+
+    let mut rt = Runtime::new(S { mode: Mode::Thresholded }, view, (600.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut sync = DragHitSync::default();
+    let needs = |sync: &mut DragHitSync, rt: &Runtime<S>| {
+        sync.needs_update(rt.core().commit_generation(), rt.core().drag_hit_gen(), rt.core().zoom(), rt.core().env.scale, rt.core().viewport, false)
+    };
+    assert!(needs(&mut sync, &rt));
+    let hits = rt.core().window_drag_hits();
+    assert_eq!(crate::runtime::drag_hit_at(&hits, 200.0, 18.0), DragHitKind::Client);
+    assert_eq!(rt.core().window_drag_hit_at(200.0, 18.0), DragHitKind::Client);
+    assert_eq!(drag_hit_code(96, POINT { x: 200, y: 18 }, &hits), HTCLIENT);
+    assert_eq!(client_hit(&at(caption(), 200, 18), &hits), HTCLIENT, "thresholded bar stays HTCLIENT");
+    assert_eq!(client_hit(&at(caption(), 200, 2), &hits), HTTOP, "top resize edge still beats thresholded bar");
+    assert_eq!(client_hit(&at(caption(), 400, 18), &hits), HTCLIENT, "thresholded overlay shadows window_drag");
+    assert_eq!(rt.core().window_drag_hit_at(400.0, 18.0), DragHitKind::Client);
+    assert_eq!(client_hit(&at(caption(), 520, 18), &hits), HTCAPTION, "uncovered window_drag stays HTCAPTION");
+
+    for (t, mode, expected, code) in [
+        (0.016, Mode::Drag, DragHitKind::Caption { double_click: true }, HTCAPTION),
+        (0.032, Mode::Thresholded, DragHitKind::Client, HTCLIENT),
+        (0.048, Mode::DragOnly, DragHitKind::Caption { double_click: false }, HTCAPTION),
+        (0.064, Mode::Thresholded, DragHitKind::Client, HTCLIENT),
+    ] {
+        rt.update(|s, _| s.mode = mode);
+        rt.frame(t);
+        assert!(needs(&mut sync, &rt), "mode toggle at {t} must refresh DragHitSync");
+        let h = rt.core().window_drag_hits();
+        assert_eq!(crate::runtime::drag_hit_at(&h, 200.0, 18.0), expected);
+        assert_eq!(rt.core().window_drag_hit_at(200.0, 18.0), expected);
+        assert_eq!(drag_hit_code(96, POINT { x: 200, y: 18 }, &h), code);
+    }
+}
+
+#[test]
 fn caption_double_click_guard_suppresses_cross_region_drag_only_to_drag() {
     let hits = [
         DragHit { rect: [0.0, 0.0, 300.0, 36.0], drag: true, double_click: false },
@@ -509,97 +587,80 @@ mod live_hwnd_tests {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
-    use windows_sys::Win32::Foundation::{E_NOINTERFACE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-    use windows_sys::Win32::UI::Accessibility::UiaRootObjectId;
-    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, GWL_STYLE, GetWindowLongPtrW, IsWindowVisible, IsZoomed,
+    use rune_win32::Win32::Foundation::{E_NOINTERFACE, HWND, LPARAM, LRESULT, RECT};
+    use rune_win32::Win32::UI::Accessibility::UiaRootObjectId;
+    use rune_win32::Win32::UI::HiDpi::GetDpiForWindow;
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, GWL_STYLE, GetWindowLongPtrW, IsWindowVisible, IsZoomed,
         NCCALCSIZE_PARAMS, OBJID_CLIENT, OBJID_TITLEBAR, SendMessageW, SetWindowLongPtrW,
-        WINDOWPOS, WM_GETOBJECT, WM_NCCALCSIZE, WM_NCDESTROY, WS_CAPTION, WS_MAXIMIZE,
-        WS_OVERLAPPEDWINDOW,
+        WINDOWPOS, WM_GETOBJECT, WM_NCCALCSIZE, WS_CAPTION, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW,
+    };
+    use winit::platform::windows::{
+        Win32A11yHook, Win32HookOutcome, Win32Next, Win32ResizeModalHook, create_standalone_hwnd,
+        set_hwnd_a11y_hook, set_hwnd_chrome_hook, set_hwnd_resize_modal_hook,
     };
 
     use super::super::{
-        CaptionDoubleClickGuard, FRAMED, SUBCLASS, State, SubclassRef, borders, frame_thickness,
-        framed, installed, subclass,
+        CaptionDoubleClickGuard, CustomFrameHook, FRAMED, State, borders, frame_thickness, framed,
+        installed,
     };
     use crate::titlebar::CaptionState;
 
-    const PROBE_SUBCLASS: usize = 0x5255_4e54;
-
     #[derive(Default)]
     struct GetObjectProbe {
+        a11y_handled: RefCell<Vec<LPARAM>>,
         forwarded: RefCell<Vec<LPARAM>>,
     }
 
-    unsafe extern "system" fn probe_subclass(
-        hwnd: HWND,
-        message: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-        id: usize,
-        data: usize,
-    ) -> LRESULT {
-        if message == WM_NCDESTROY {
-            // SAFETY: removes this test subclass before window destruction finishes.
-            unsafe {
-                RemoveWindowSubclass(hwnd, Some(probe_subclass), id);
-                return DefSubclassProc(hwnd, message, wparam, lparam);
+    struct A11yGetObjectProbe(Rc<GetObjectProbe>);
+
+    impl Win32A11yHook for A11yGetObjectProbe {
+        fn on_message(&self, _hwnd: isize, message: u32, _wparam: usize, lparam: isize) -> Win32HookOutcome {
+            if message == WM_GETOBJECT && (lparam as i32 == OBJID_CLIENT || lparam as i32 == UiaRootObjectId) {
+                self.0.a11y_handled.borrow_mut().push(lparam);
+                self.0.forwarded.borrow_mut().push(lparam);
+                return Win32HookOutcome::Handled(0);
             }
+            Win32HookOutcome::Pass
         }
-        if message == WM_GETOBJECT {
-            // SAFETY: `data` points to `LiveCustomFrameHwnd::probe` (`Box<GetObjectProbe>`),
-            // which stays pinned on the heap until after `DestroyWindow` removes this subclass.
-            let probe = unsafe { &*(data as *const GetObjectProbe) };
-            probe.forwarded.borrow_mut().push(lparam);
-            return 0;
+    }
+
+    struct LowerGetObjectProbe(Rc<GetObjectProbe>);
+
+    impl Win32ResizeModalHook for LowerGetObjectProbe {
+        fn around_message(
+            &self,
+            _hwnd: isize,
+            message: u32,
+            _wparam: usize,
+            lparam: isize,
+            next: &mut Win32Next<'_>,
+        ) -> isize {
+            if message == WM_GETOBJECT {
+                self.0.forwarded.borrow_mut().push(lparam);
+                return 0;
+            }
+            next.call()
         }
-        // SAFETY: forwards all other messages unchanged to the default window procedure.
-        unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
     }
 
     struct LiveCustomFrameHwnd {
         hwnd: HWND,
         _state: Rc<State>,
-        probe: Box<GetObjectProbe>,
+        probe: Rc<GetObjectProbe>,
     }
 
     impl LiveCustomFrameHwnd {
         fn new(style: u32) -> Self {
-            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
-            // SAFETY: hidden top-level STATIC window owned and destroyed by this thread.
-            let hwnd = unsafe {
-                CreateWindowExW(
-                    0,
-                    class.as_ptr(),
-                    std::ptr::null(),
-                    style,
-                    100,
-                    60,
-                    820,
-                    620,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                )
-            };
-            assert!(!hwnd.is_null(), "CreateWindowExW failed");
+            let raw = create_standalone_hwnd(style, 0, [100, 60, 820, 620], false)
+                .expect("create_standalone_hwnd failed");
+            let hwnd = raw as HWND;
             // SAFETY: read-only visibility query on the live window just created on this thread.
             assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0, "test window must remain hidden");
 
-            // Install the probe subclass first so `CustomFrame`'s subclass (LIFO) runs before it
-            // and forwarded messages land in `probe_subclass`.
-            let probe = Box::new(GetObjectProbe::default());
-            let probe_data = (&*probe as *const GetObjectProbe) as usize;
-            // SAFETY: `hwnd` is live on this thread; `probe` lives on the heap until `Drop`
-            // destroys `hwnd` (removing `probe_subclass` at `WM_NCDESTROY`).
-            assert_ne!(
-                unsafe { SetWindowSubclass(hwnd, Some(probe_subclass), PROBE_SUBCLASS, probe_data) },
-                0,
-                "SetWindowSubclass(probe) failed",
-            );
+            let probe = Rc::new(GetObjectProbe::default());
+            assert!(set_hwnd_a11y_hook(raw, Some(Rc::new(A11yGetObjectProbe(Rc::clone(&probe))))));
+            assert!(set_hwnd_resize_modal_hook(raw, Some(Rc::new(LowerGetObjectProbe(Rc::clone(&probe))))));
 
             let state = Rc::new(State {
                 height: Cell::new(36.0),
@@ -609,13 +670,7 @@ mod live_hwnd_tests {
                 drag_hits: RefCell::new(Vec::new()),
                 caption_dblclk: CaptionDoubleClickGuard::new(),
             });
-            // SAFETY: `hwnd` is live on this thread and `subclass` reclaims its `Rc<State>` ref
-            // on `WM_NCDESTROY`.
-            assert!(
-                unsafe { SubclassRef::<State>::install(hwnd, Some(subclass), SUBCLASS, &state) }
-                    .is_some(),
-                "SubclassRef::install(CustomFrame) failed",
-            );
+            assert!(set_hwnd_chrome_hook(raw, Some(Rc::new(CustomFrameHook(Rc::clone(&state))))));
             FRAMED.with(|f| f.borrow_mut().push(hwnd as usize));
             Self { hwnd, _state: state, probe }
         }
@@ -623,8 +678,7 @@ mod live_hwnd_tests {
 
     impl Drop for LiveCustomFrameHwnd {
         fn drop(&mut self) {
-            // SAFETY: destroys the test window on this thread; `WM_NCDESTROY` removes both
-            // subclasses and cleans `FRAMED` before `self.probe` is dropped.
+            // SAFETY: destroys the test window on this thread; `WM_NCDESTROY` cleans `FRAMED`.
             unsafe {
                 DestroyWindow(self.hwnd);
             }
@@ -708,7 +762,7 @@ mod live_hwnd_tests {
         let zero_ext = (OBJID_TITLEBAR as u32) as usize as LPARAM;
 
         // 1. Framed custom window: both sign-extended (-2) and zero-extended (0xFFFF_FFFE)
-        //    OBJID_TITLEBAR return E_NOINTERFACE without forwarding to DefSubclassProc.
+        //    OBJID_TITLEBAR pass through Win32A11yHook and return E_NOINTERFACE from CustomFrame.
         // SAFETY: `win.hwnd` is live on this thread; `WM_GETOBJECT` takes scalar object IDs.
         unsafe {
             assert_eq!(
@@ -724,10 +778,10 @@ mod live_hwnd_tests {
         }
         assert!(
             win.probe.forwarded.borrow().is_empty(),
-            "framed OBJID_TITLEBAR must not forward to DefSubclassProc",
+            "framed OBJID_TITLEBAR must not forward past CustomFrame",
         );
 
-        // 2. Framed custom window: OBJID_CLIENT (-4) and UiaRootObjectId (-25) forward cleanly.
+        // 2. Framed custom window: OBJID_CLIENT (-4) and UiaRootObjectId (-25) are handled by Win32A11yHook.
         let client_id = OBJID_CLIENT as LPARAM;
         let uia_root_id = UiaRootObjectId as LPARAM;
         // SAFETY: `win.hwnd` is live on this thread; `WM_GETOBJECT` takes scalar object IDs.
@@ -744,9 +798,9 @@ mod live_hwnd_tests {
             );
         }
         assert_eq!(
-            *win.probe.forwarded.borrow(),
+            *win.probe.a11y_handled.borrow(),
             vec![client_id, uia_root_id],
-            "OBJID_CLIENT and UiaRootObjectId must reach DefSubclassProc",
+            "OBJID_CLIENT and UiaRootObjectId must reach Win32A11yHook",
         );
 
         // 3. Unframed fullscreen mode (WS_CAPTION stripped): WM_GETOBJECT forwards cleanly.
@@ -773,7 +827,7 @@ mod live_hwnd_tests {
         assert_eq!(
             *win.probe.forwarded.borrow(),
             vec![sign_ext, zero_ext],
-            "unframed fullscreen must forward WM_GETOBJECT to DefSubclassProc",
+            "unframed fullscreen must forward WM_GETOBJECT past CustomFrame",
         );
     }
 }

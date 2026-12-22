@@ -1,7 +1,8 @@
 //! Resident CPU buffer storage and `rune.image.caches` lease deduplication for GPU-only [`super::Pixels`].
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+use rune_core::FxHashMap;
 
 use super::FrameInner;
 
@@ -21,9 +22,9 @@ struct SharedRgbaLease {
 }
 
 impl SharedRgbaLease {
-    fn table() -> &'static Mutex<HashMap<usize, SharedLeaseEntry>> {
-        static TABLE: OnceLock<Mutex<HashMap<usize, SharedLeaseEntry>>> = OnceLock::new();
-        TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+    fn table() -> &'static Mutex<FxHashMap<usize, SharedLeaseEntry>> {
+        static TABLE: OnceLock<Mutex<FxHashMap<usize, SharedLeaseEntry>>> = OnceLock::new();
+        TABLE.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     fn acquire(rgba: &Arc<[u8]>) -> Self {
@@ -127,10 +128,10 @@ impl GpuOnlyRgbaBytes {
 
     /// Drops this uploaded buffer from its owning [`super::Pixels`] handle if that handle still
     /// points to this exact allocation, freeing the CPU bytes and gauge lease outside locks.
-    pub(crate) fn release(self: &Arc<Self>) {
-        if let Some(inner) = self.owner.upgrade() {
-            inner.release_gpu_only_rgba(self);
-        }
+    pub(crate) fn release(self: &Arc<Self>) -> Option<Arc<FrameInner>> {
+        let inner = self.owner.upgrade()?;
+        inner.release_gpu_only_rgba(self);
+        Some(inner)
     }
 
     #[cfg(test)]

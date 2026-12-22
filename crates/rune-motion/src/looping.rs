@@ -70,6 +70,11 @@ impl LoopSpec {
     pub const fn scale(period: f64, delay: f64, low: f32, high: f32) -> Self {
         Self { period, delay, kind: LoopKind::Scale { low, high }, essential: false, follow_clock: false }
     }
+    /// Turns any element clockwise by `TAU` radians every `period` seconds on top of
+    /// `El::rotate` (or `El::icon_rotation` on an icon leaf via the glyph fast path).
+    ///
+    /// Holds `0.0` under Reduce Motion unless [`Self::essential`] is set, and supports
+    /// [`Self::fps`].
     pub const fn rotation(period: f64) -> Self {
         Self { period, delay: 0.0, kind: LoopKind::Rotation, essential: false, follow_clock: false }
     }
@@ -283,11 +288,18 @@ enum Phase {
     Done,
 }
 
+#[inline]
+fn playing_since(now: f64, delay: f64) -> f64 {
+    let now = if now.is_finite() { now } else { 0.0 };
+    let since = now + delay;
+    if since.is_finite() { since } else { now }
+}
+
 impl LoopTrack {
     pub fn new(spec: LoopSpec, now: f64) -> Self {
         assert!(spec.period.is_finite() && spec.period > 0.0);
         assert!(spec.delay.is_finite() && spec.delay >= 0.0);
-        Self { spec, times: None, phase: Phase::Playing { since: now + spec.delay }, phase0: 0.0,
+        Self { spec, times: None, phase: Phase::Playing { since: playing_since(now, spec.delay) }, phase0: 0.0,
             amplitude: Animated::new(1.0).with_class(PropClass::Opacity) }
     }
     /// Starts a track whose slide loop (`LoopKind::Slide`, `LoopKind::SlideEased`, or `LoopKind::SlidePaced`) plays
@@ -311,7 +323,7 @@ impl LoopTrack {
         assert!(spec.period.is_finite() && spec.period > 0.0);
         assert!(spec.delay.is_finite() && spec.delay >= 0.0);
         let times = supports_times(spec.kind).then_some(times);
-        let phase = if times == Some(0) { Phase::Done } else { Phase::Playing { since: now + spec.delay } };
+        let phase = if times == Some(0) { Phase::Done } else { Phase::Playing { since: playing_since(now, spec.delay) } };
         Self { spec, times, phase, phase0: 0.0,
             amplitude: Animated::new(1.0).with_class(PropClass::Opacity) }
     }
@@ -354,7 +366,7 @@ impl LoopTrack {
             LoopKind::Shadow(frames) => !frames.is_repeating(),
             _ => false,
         };
-        self.held(reduced_motion) && (ignores_envelope || self.amplitude.is_settled(now))
+        self.held(reduced_motion) && (ignores_envelope || !now.is_finite() || self.amplitude.is_settled(now))
     }
     /// The finite repetition count for a slide track, or `None` when the loop repeats forever.
     ///
@@ -392,6 +404,13 @@ impl LoopTrack {
             // A played-out finite track rests at its end pose.
             Phase::Done => return 1.0,
         };
+        if !now.is_finite() {
+            return if self.is_finite() {
+                if now == f64::INFINITY { 1.0 } else { 0.0 }
+            } else {
+                self.phase0
+            };
+        }
         if self.is_finite() {
             if supports_times(self.spec.kind) {
                 let n = self.times.unwrap_or(0);
@@ -399,11 +418,17 @@ impl LoopTrack {
                 let elapsed = now - since;
                 if elapsed <= 0.0 { return 0.0; }
                 let total = self.spec.period * f64::from(n);
-                return if elapsed >= total { 1.0 } else { (elapsed / self.spec.period).rem_euclid(1.0) };
+                if elapsed >= total {
+                    return 1.0;
+                }
+                let cycles = elapsed / self.spec.period;
+                return if cycles.is_finite() { cycles.rem_euclid(1.0) } else { 0.0 };
             }
-            return ((now - since) / self.spec.period).clamp(0.0, 1.0);
+            let frac = (now - since) / self.spec.period;
+            return if frac.is_nan() { 0.0 } else { frac.clamp(0.0, 1.0) };
         }
-        (self.phase0 + (now - since).max(0.0) / self.spec.period).rem_euclid(1.0)
+        let total = self.phase0 + (now - since).max(0.0) / self.spec.period;
+        if total.is_finite() { total.rem_euclid(1.0) } else { self.phase0 }
     }
     /// Preserve the presented phase when changing speed. An unchanged spec is a no-op.
     pub fn retime(&mut self, spec: LoopSpec, now: f64) {
@@ -446,10 +471,10 @@ impl LoopTrack {
             return;
         }
         self.phase0 = self.phase(now);
-        match &mut self.phase {
-            Phase::Playing { since } => *since = now.max(*since),
-            // Only finite tracks reach `Done`, and those restarted above.
-            Phase::Done => {}
+        if now.is_finite()
+            && let Phase::Playing { since } = &mut self.phase
+        {
+            *since = now.max(*since);
         }
         self.spec = spec;
         self.times = None;
@@ -457,6 +482,11 @@ impl LoopTrack {
     /// Cool to rest without stopping or resetting phase. Reversal inherits envelope velocity.
     /// A finite track that cooled mid-play carries on from where its phase had reached; one
     /// that played out stays `Done` and does not replay.
+    /// Whether this track is currently enabled (`amplitude.target() > 0.0`).
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.amplitude.target() > 0.0
+    }
     pub fn enabled(&mut self, enabled: bool, now: f64) {
         self.set_enabled(enabled, now, false);
     }
@@ -465,21 +495,24 @@ impl LoopTrack {
     /// or freezes mid-pose when loop wakes are suppressed).
     pub fn set_enabled(&mut self, enabled: bool, now: f64, snap: bool) {
         let target = if enabled { 1.0 } else { 0.0 };
-        if snap {
+        if snap || !now.is_finite() {
             self.amplitude.set(target);
         } else {
             self.amplitude.animate_to(target, Spring::new(0.18, 0.0), now);
         }
     }
     /// Moves the track onto a clock reading `delta` more, at the same place.
+    /// Non-finite offsets are ignored.
     pub fn shift(&mut self, delta: f64) {
+        if !delta.is_finite() { return; }
         if let Phase::Playing { since } = &mut self.phase { *since += delta; }
         self.amplitude.shift(delta);
     }
     /// Moves a periodic loop — or a finite track opted in via [`LoopSpec::follow_clock`] — `dt`
     /// further along its timeline for time its clock didn't see; a loop still waiting starts `dt`
-    /// sooner. Other finite tracks keep their place.
+    /// sooner. Other finite tracks keep their place. Non-finite steps are ignored.
     pub fn advance(&mut self, dt: f64) {
+        if !dt.is_finite() { return; }
         if (!self.is_finite() || self.spec.follow_clock)
             && let Phase::Playing { since } = &mut self.phase
         {
@@ -492,6 +525,9 @@ impl LoopTrack {
         if self.is_finite() { self.phase = Phase::Done; }
     }
     pub fn active(&self, now: f64) -> bool {
+        if !now.is_finite() {
+            return false;
+        }
         match self.phase {
             Phase::Done => false,
             // A cooled finite track keeps its phase clock but draws nothing, so it asks for no
@@ -506,6 +542,9 @@ impl LoopTrack {
     }
     /// The animation-clock instant to wake at; no frames are needed before it.
     pub fn pending_start(&self, now: f64) -> Option<f64> {
+        if !now.is_finite() {
+            return None;
+        }
         match self.phase {
             Phase::Playing { since } if self.amplitude.target() > 0.0 && now < since => Some(since),
             _ => None,
@@ -671,6 +710,17 @@ impl LoopTrack {
         let LoopKind::Sequence(frames) = self.spec.kind else { return None };
         if !frames.moves() || self.amplitude.target() <= 0.0 { return None; }
         self.pose(now, reduced).map(|p| (p.translate, p.rotate))
+    }
+    /// A `Rotation` or `RotationPaced` loop's clockwise turn (radians) now; `None` for other
+    /// kinds or once the element drops the loop (`amplitude.target() <= 0.0`), so commit can
+    /// spring the element's rotation back home.
+    pub fn rotation(&self, now: f64, reduced: bool) -> Option<f32> {
+        if !matches!(self.spec.kind, LoopKind::Rotation | LoopKind::RotationPaced { .. })
+            || self.amplitude.target() <= 0.0
+        {
+            return None;
+        }
+        Some(self.sample(now, reduced))
     }
     pub fn pose(&self, now: f64, reduced: bool) -> Option<Beat> {
         let LoopKind::Sequence(frames) = self.spec.kind else { return None };

@@ -15,7 +15,7 @@ public final class RuneViewController: UIViewController {
     public let handle: RuneViewHandle
 
     private let factory: ViewFactory
-    private var keyboardObservers: [NSObjectProtocol] = []
+    private var lifecycle = RuneHostLifecycle()
     private var systemChrome = RuneIosSystemChrome(
         orientation_mask: 0,
         has_orientations: false,
@@ -34,12 +34,6 @@ public final class RuneViewController: UIViewController {
     @available(*, unavailable)
     public required init?(coder: NSCoder) {
         fatalError("RuneViewController must be initialized in code with a Rune view factory")
-    }
-
-    deinit {
-        for observer in keyboardObservers {
-            NotificationCenter.default.removeObserver(observer)
-        }
     }
 
     public override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
@@ -74,22 +68,18 @@ public final class RuneViewController: UIViewController {
         let runeView = Unmanaged<UIView>.fromOpaque(raw).takeRetainedValue()
         handle.attach(runeView)
         self.view = runeView
+        apply(lifecycle.viewDidLoad())
         syncSystemChrome(notifyUIKit: false)
-    }
-
-    public override func viewDidLoad() {
-        super.viewDidLoad()
-        installKeyboardObservers()
     }
 
     public override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        handle.resume()
+        apply(lifecycle.viewWillAppear())
     }
 
     public override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        handle.pause()
+        apply(lifecycle.viewDidDisappear())
     }
 
     public override func didReceiveMemoryWarning() {
@@ -97,8 +87,28 @@ public final class RuneViewController: UIViewController {
         handle.memoryWarning()
     }
 
+    internal func setSceneActive(_ isActive: Bool) {
+        apply(lifecycle.setSceneActive(isActive))
+    }
+
+    internal func dismantle() {
+        apply(lifecycle.dismantle())
+        handle.detach()
+    }
+
     @objc internal func runeSystemChromeDidChange() {
         syncSystemChrome(notifyUIKit: true)
+    }
+
+    private func apply(_ action: RuneHostLifecycle.Action?) {
+        switch action {
+        case .pause:
+            handle.pause()
+        case .resume:
+            handle.resume()
+        case nil:
+            break
+        }
     }
 
     private func syncSystemChrome(notifyUIKit: Bool) {
@@ -132,46 +142,6 @@ public final class RuneViewController: UIViewController {
                 UIViewController.attemptRotationToDeviceOrientation()
             }
         }
-    }
-
-    private func installKeyboardObservers() {
-        let center = NotificationCenter.default
-        let changeObserver = center.addObserver(
-            forName: UIResponder.keyboardWillChangeFrameNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] notification in
-            Task { @MainActor [weak self] in
-                self?.updateKeyboardOverlap(from: notification)
-            }
-        }
-        let hideObserver = center.addObserver(
-            forName: UIResponder.keyboardWillHideNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handle.setKeyboardInset(0)
-            }
-        }
-        keyboardObservers = [changeObserver, hideObserver]
-    }
-
-    private func updateKeyboardOverlap(from notification: Notification) {
-        guard
-            let window = view.window,
-            let endFrame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
-        else {
-            handle.setKeyboardInset(0)
-            return
-        }
-        let frameInWindow = view.convert(view.bounds, to: window)
-        let frameInScreen = window.convert(frameInWindow, to: nil)
-        let overlap = RuneKeyboardInset.overlapPoints(
-            viewFrameInScreen: frameInScreen,
-            keyboardEndFrame: endFrame
-        )
-        handle.setKeyboardInset(overlap)
     }
 }
 #endif

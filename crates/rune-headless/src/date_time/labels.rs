@@ -6,10 +6,19 @@ use std::borrow::Cow;
 use std::fmt;
 use std::rc::Rc;
 
+use rune::locale::DateLocaleSource;
+
 use super::calendar::CalendarMonth;
 use super::machine::{DateSegment, DateTimeSegment, TimeSegment};
 use super::picker::CalendarNavAction;
 use super::value::{DateValue, Weekday};
+
+mod range;
+pub use range::{
+    RangeAnchorAnnouncementFormatter, RangeCellDescriptionFormatter,
+    RangeCommitAnnouncementFormatter, RangeGridStatusFormatter,
+};
+pub(crate) use range::{DEFAULT_RANGE_CANCELLED, default_range_cell_description};
 
 /// Formatter producing a localized month-and-year heading (e.g. `"April 2026"` or `"2026年4月"`).
 pub type MonthTitleFormatter = Rc<dyn Fn(CalendarMonth, &DateLabels) -> String>;
@@ -68,6 +77,7 @@ pub struct DateLabels {
     format_month_title: Option<MonthTitleFormatter>,
     format_day_label: Option<DayLabelFormatter>,
     format_grid_label: Option<GridLabelFormatter>,
+    range: Option<Box<range::RangeLabels>>,
 }
 
 impl Default for DateLabels {
@@ -142,6 +152,7 @@ impl Default for DateLabels {
             format_month_title: None,
             format_day_label: None,
             format_grid_label: None,
+            range: None,
         }
     }
 }
@@ -176,6 +187,7 @@ impl fmt::Debug for DateLabels {
             .field("format_month_title", &self.format_month_title.as_ref().map(|_| ".."))
             .field("format_day_label", &self.format_day_label.as_ref().map(|_| ".."))
             .field("format_grid_label", &self.format_grid_label.as_ref().map(|_| ".."))
+            .field("range", &self.range)
             .finish()
     }
 }
@@ -184,6 +196,58 @@ impl DateLabels {
     /// Creates default English labels matching the built-in date and time strings verbatim.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates localized calendar month names, weekday names, AM/PM labels, and heading/day
+    /// formatters from a [`DateLocaleSource`] (such as `rune_i18n::I18n` or
+    /// `rune_i18n::LocaleFormats`).
+    ///
+    /// Navigation button labels, segment accessible names, and placeholders retain their English
+    /// defaults so callers can chain `.prev_month(...)`, `.next_month(...)`, etc. from their
+    /// application's message catalog.
+    pub fn from_locale(source: &(impl DateLocaleSource + ?Sized)) -> Self {
+        let data = source.date_locale_data();
+        let mut labels = Self::default()
+            .months(data.months)
+            .months_short(data.months_short)
+            .weekdays_short(data.weekdays_short)
+            .weekdays_full(data.weekdays_full)
+            .am(data.am)
+            .pm(data.pm);
+        if let Some(fmt_title) = data.format_month_title {
+            labels = labels
+                .format_month_title(move |month, _labels| fmt_title(month.year, month.month));
+        } else if !data.month_title_pattern.is_empty() {
+            labels = labels.month_title_pattern(data.month_title_pattern);
+        }
+        if let Some(fmt_day) = data.format_day_label {
+            labels = labels.format_day_label(move |date, _labels| {
+                fmt_day(date.year(), date.month(), date.day())
+            });
+        } else if !data.day_label_pattern.is_empty() {
+            if let Some(fmt_months) = data.months_format {
+                let pattern = data.day_label_pattern;
+                labels = labels.format_day_label(move |date, labels| {
+                    let year = format!("{:04}", date.year());
+                    let day = date.day().to_string();
+                    let month_name = date
+                        .month()
+                        .checked_sub(1)
+                        .and_then(|idx| fmt_months.get(usize::from(idx)))
+                        .map_or("", |m| m.as_ref());
+                    pattern
+                        .replace("{weekday}", labels.weekday_full(date.weekday()))
+                        .replace("{weekday_short}", labels.weekday_short(date.weekday()))
+                        .replace("{month}", month_name)
+                        .replace("{month_short}", labels.month_short_name(date.month()))
+                        .replace("{day}", &day)
+                        .replace("{year}", &year)
+                });
+            } else {
+                labels = labels.day_label_pattern(data.day_label_pattern);
+            }
+        }
+        labels
     }
 
     /// Sets full month names in January-to-December order (`1..=12`).

@@ -139,9 +139,14 @@ fn current_epoch() -> u64 {
     }
 }
 
-/// Registers a weak device uploader handle, pruning any dead entries.
-pub fn register_gpu_uploader(uploader: Weak<dyn GpuImageUploader>) {
-    let key = uploader.upgrade().map(|u| u.device_key());
+/// Registers a weak device uploader handle without flushing deferred pre-device tails, returning
+/// `true` when a live uploader was inserted so callers can invoke
+/// [`flush_pending_pre_device_tails`] outside locks that completion wakers could re-enter.
+pub fn register_gpu_uploader_no_flush(uploader: Weak<dyn GpuImageUploader>) -> bool {
+    let key = uploader
+        .upgrade()
+        .filter(|u| u.is_live())
+        .map(|u| u.device_key());
     {
         let mut list = UPLOADERS.lock().unwrap_or_else(|e| e.into_inner());
         list.retain(|w| {
@@ -154,6 +159,15 @@ pub fn register_gpu_uploader(uploader: Weak<dyn GpuImageUploader>) {
     }
     if key.is_some() {
         UPLOADER_GEN.fetch_add(1, Ordering::AcqRel);
+        true
+    } else {
+        false
+    }
+}
+
+/// Registers a weak device uploader handle, pruning any dead entries.
+pub fn register_gpu_uploader(uploader: Weak<dyn GpuImageUploader>) {
+    if register_gpu_uploader_no_flush(uploader) {
         flush_pending_pre_device_tails();
     }
 }
@@ -226,26 +240,42 @@ pub(crate) fn has_any_live_uploader() -> bool {
 
 /// Parks `state` in `PENDING_PRE_DEVICE_TAILS` without immediately flushing (used when every
 /// currently registered uploader rejected tail publication so we wait for a new/recovered uploader
-/// or budget clear instead of busy-spinning).
+/// or budget clear instead of busy-spinning). Returns `false` when `state` already has no live
+/// strong references.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn park_pending_tail_no_flush(state: Weak<State>) {
+fn park_pending_tail_no_flush(state: Weak<State>) -> bool {
+    if state.strong_count() == 0 {
+        return false;
+    }
+    // Register before enqueueing (outside the mutex) so later flushes always find `DECODE_HOOKS`,
+    // including direct `finish_from_worker` / `run_publish_tail_job` callers without `ImageCache`.
+    rune_core::render_used::mark_image();
+    crate::decode::register_decode_hooks();
     let mut pending = PENDING_PRE_DEVICE_TAILS.lock().unwrap_or_else(|e| e.into_inner());
     pending.retain(|w| w.strong_count() > 0);
+    if state.strong_count() == 0 {
+        return false;
+    }
     if !pending.iter().any(|w| Weak::ptr_eq(w, &state)) {
         pending.push(state);
     }
+    true
 }
 
 /// Records `state` as awaiting device tail publication after observing no eligible live uploader,
 /// unconditionally rechecking after parking so a concurrent uploader registration, allowlist
 /// update, or budget clear can never leave `state` stranded without a wake-up.
+///
+/// Callers must drop all worker-held strong `Arc<State>` references (including followers) before
+/// calling this, because an immediate synchronous flush invokes completion wakers inline.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn defer_pre_device_tail(state: Weak<State>) {
-    park_pending_tail_no_flush(state.clone());
-    let should_flush = state.upgrade().map_or(
-        !crate::residency::gpu_budget_active(),
-        |s| !s.gpu_budget_active() || s.has_any_live_uploader(),
-    );
+    if !park_pending_tail_no_flush(state.clone()) {
+        return;
+    }
+    let should_flush = state
+        .upgrade()
+        .is_some_and(|s| !s.gpu_budget_active() || s.has_any_live_uploader());
     if should_flush {
         flush_pending_pre_device_tails();
     }
@@ -254,13 +284,18 @@ pub(crate) fn defer_pre_device_tail(state: Weak<State>) {
 /// Records `state` after every live uploader rejected tail publication, flushing only if the
 /// budget cleared or uploader eligibility changed (`UPLOADER_GEN != rejected_gen`) since the
 /// attempt so a perpetually rejecting uploader never busy-spins.
+///
+/// Callers must drop all worker-held strong `Arc<State>` references (including followers) before
+/// calling this, because an immediate synchronous flush invokes completion wakers inline.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn defer_rejected_tail(state: Weak<State>, rejected_gen: u64) {
-    park_pending_tail_no_flush(state.clone());
-    let budget_still_on = state
+    if !park_pending_tail_no_flush(state.clone()) {
+        return;
+    }
+    let should_flush = state
         .upgrade()
-        .map_or(crate::residency::gpu_budget_active(), |s| s.gpu_budget_active());
-    if !budget_still_on || UPLOADER_GEN.load(Ordering::Acquire) != rejected_gen {
+        .is_some_and(|s| !s.gpu_budget_active() || UPLOADER_GEN.load(Ordering::Acquire) != rejected_gen);
+    if should_flush {
         flush_pending_pre_device_tails();
     }
 }
@@ -280,12 +315,16 @@ pub(crate) fn schedule_tail_publish_or_defer(state: Weak<State>) {
             return;
         };
         if !st.gpu_budget_active() {
-            finalize_ready_without_tail(&st);
+            finalize_ready_without_tail(st);
             return;
         }
-        if st.has_any_live_uploader() {
-            if !crate::decode::publish_tail_later(state) {
-                finalize_ready_without_tail(&st);
+        let has_uploader = st.has_any_live_uploader();
+        drop(st);
+        if has_uploader {
+            if !crate::decode::publish_tail_later(state.clone())
+                && let Some(st) = state.upgrade()
+            {
+                finalize_ready_without_tail(st);
             }
         } else {
             defer_pre_device_tail(state);
@@ -295,8 +334,19 @@ pub(crate) fn schedule_tail_publish_or_defer(state: Weak<State>) {
     let _ = state;
 }
 
-fn flush_pending_pre_device_tails() {
+/// Flushes any deferred pre-device GPU tail publications once a live uploader is registered.
+#[inline]
+pub fn flush_pending_pre_device_tails() {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    if rune_core::render_used::image_used() {
+        flush_pending_pre_device_tails_cold();
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cold]
+#[inline(never)]
+fn flush_pending_pre_device_tails_cold() {
     loop {
         let batch = {
             let mut pending = PENDING_PRE_DEVICE_TAILS.lock().unwrap_or_else(|e| e.into_inner());
@@ -311,15 +361,19 @@ fn flush_pending_pre_device_tails() {
                 continue;
             };
             if !state.gpu_budget_active() {
-                finalize_ready_without_tail(&state);
+                finalize_ready_without_tail(state);
                 continue;
             }
             if !state.has_any_live_uploader() {
+                drop(state);
                 requeue.push(weak);
                 continue;
             }
-            if !crate::decode::publish_tail_later(weak) {
-                finalize_ready_without_tail(&state);
+            drop(state);
+            if !crate::decode::publish_tail_later(weak.clone())
+                && let Some(state) = weak.upgrade()
+            {
+                finalize_ready_without_tail(state);
             }
         }
         if requeue.is_empty() {
@@ -346,21 +400,20 @@ fn flush_pending_pre_device_tails() {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn finalize_ready_without_tail(state: &Arc<State>) {
-    if !state.mark_ready() {
+fn finalize_ready_without_tail(state: Arc<State>) {
+    let Some(notify) = state.begin_ready_notify() else {
         return;
-    }
+    };
     let has_mips = matches!(state.decoded.get(), Some(Ok(_)));
-    if has_mips {
-        state.pixels.notify_all();
-        if state.gpu.warm_requested() {
-            let _queued = dispatch_gpu_upload(state, None);
-        }
+    if has_mips && state.gpu.warm_requested() {
+        let _queued = dispatch_gpu_upload(&state, None);
     }
-    crate::Image::new(Arc::clone(state)).drain_followers();
-    if let Some(waker) = &state.waker {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
-    }
+    let pixels = has_mips.then(|| crate::image::PendingPixels::from_state(&state));
+    let (followers, first_panic) = crate::Image::new(Arc::clone(&state)).drain_followers_pending();
+    let waker = state.waker.clone();
+    drop(state);
+    crate::image::PendingReady::new(notify, pixels, followers, first_panic)
+        .complete(waker.as_ref());
 }
 
 /// Runs off the UI thread on a decode worker to publish a deferred image's device-shared tail,
@@ -371,51 +424,64 @@ pub(crate) fn run_publish_tail_job(state: Arc<State>) {
         return;
     }
     if !state.gpu_budget_active() {
-        finalize_ready_without_tail(&state);
+        finalize_ready_without_tail(state);
         return;
     }
-    let Some(Ok(slot)) = state.decoded.get() else {
-        finalize_ready_without_tail(&state);
-        return;
-    };
-    let (decoded, gpu_only) = match slot {
-        DecodedSlot::Retained(d) if d.motion.is_none() && d.is_non_empty() => (Arc::clone(d), None),
-        DecodedSlot::GpuOnly(h) => match h.snapshot() {
-            Some(d) if d.motion.is_none() && d.is_non_empty() => (d, Some(Arc::clone(h))),
-            _ => {
-                finalize_ready_without_tail(&state);
-                return;
-            }
-        },
-        _ => {
-            finalize_ready_without_tail(&state);
-            return;
+    let snapshot = match state.decoded.get() {
+        Some(Ok(DecodedSlot::Retained(d))) if d.motion.is_none() && d.is_non_empty() => {
+            Some((Arc::clone(d), None))
         }
+        Some(Ok(DecodedSlot::Swappable(s))) => {
+            let d = s.current();
+            (d.motion.is_none() && d.is_non_empty()).then_some((d, None))
+        }
+        Some(Ok(DecodedSlot::GpuOnly(h))) => h
+            .snapshot()
+            .filter(|d| d.motion.is_none() && d.is_non_empty())
+            .map(|d| (d, Some(Arc::clone(h)))),
+        _ => None,
+    };
+    let Some((decoded, gpu_only)) = snapshot else {
+        finalize_ready_without_tail(state);
+        return;
     };
     let plan = match publish_budget_tails_on_decode(&state, &decoded, gpu_only.as_ref()) {
         BudgetTailPublish::Published(plan) => plan,
         BudgetTailPublish::NotBudgeted => {
-            finalize_ready_without_tail(&state);
+            drop(gpu_only);
+            drop(decoded);
+            finalize_ready_without_tail(state);
             return;
         }
         BudgetTailPublish::NoUploader => {
-            defer_pre_device_tail(Arc::downgrade(&state));
+            let weak = Arc::downgrade(&state);
+            drop(gpu_only);
+            drop(decoded);
+            drop(state);
+            defer_pre_device_tail(weak);
             return;
         }
         BudgetTailPublish::Rejected(rejected_gen) => {
-            defer_rejected_tail(Arc::downgrade(&state), rejected_gen);
+            let weak = Arc::downgrade(&state);
+            drop(gpu_only);
+            drop(decoded);
+            drop(state);
+            defer_rejected_tail(weak, rejected_gen);
             return;
         }
     };
-    if !state.mark_ready() {
+    let Some(notify) = state.begin_ready_notify() else {
         return;
-    }
-    state.pixels.notify_all();
+    };
     start_budget_heads_after_decode(&state, plan);
-    crate::Image::new(Arc::clone(&state)).drain_followers();
-    if let Some(waker) = &state.waker {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
-    }
+    let pixels = Some(crate::image::PendingPixels::from_state(&state));
+    let (followers, first_panic) = crate::Image::new(Arc::clone(&state)).drain_followers_pending();
+    let waker = state.waker.clone();
+    drop(gpu_only);
+    drop(decoded);
+    drop(state);
+    crate::image::PendingReady::new(notify, pixels, followers, first_panic)
+        .complete(waker.as_ref());
 }
 
 /// Returns `true` when `device_key` currently has a live registered off-thread GPU uploader.
@@ -589,6 +655,13 @@ fn dispatch_gpu_upload_inner(
             }
             (Arc::clone(decoded), None)
         }
+        DecodedSlot::Swappable(swappable) => {
+            let decoded = swappable.current();
+            if decoded.motion.is_some() || !decoded.is_non_empty() {
+                return any_active;
+            }
+            (decoded, None)
+        }
         DecodedSlot::GpuOnly(handle) => match handle.snapshot() {
             Some(decoded) if decoded.motion.is_none() && decoded.is_non_empty() => {
                 (decoded, Some(Arc::clone(handle)))
@@ -660,6 +733,13 @@ pub(crate) fn dispatch_gpu_tail_level_for_pixels(
                 return false;
             }
             (Arc::clone(decoded), None)
+        }
+        DecodedSlot::Swappable(swappable) => {
+            let decoded = swappable.current();
+            if decoded.motion.is_some() || !decoded.is_non_empty() {
+                return false;
+            }
+            (decoded, None)
         }
         DecodedSlot::GpuOnly(handle) => match handle.snapshot() {
             Some(decoded) if decoded.motion.is_none() && decoded.is_non_empty() => {

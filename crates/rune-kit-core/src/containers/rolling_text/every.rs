@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 use rune::text::Run;
 use rune::{Color, Edge, El, Spring, SpringPair, TextStyle, Transition, row, text};
-use unicode_segmentation::UnicodeSegmentation;
+use rune_unicode::{grapheme_indices, graphemes};
 
 /// The step between neighbours of a short label, in seconds.
 const STAGGER: f32 = 0.03;
@@ -66,7 +66,7 @@ pub(crate) fn keys(key: &str, text: &str) -> Vec<Glyph> {
     let previous = rune::memo::snapshot(key, mem);
     let mut next = (*previous).clone();
     next.used = tick;
-    let new: Vec<&str> = text.graphemes(true).collect();
+    let new: Vec<&str> = graphemes(text).collect();
     let same = previous.clusters.len() == new.len() && previous.clusters.iter().zip(&new).all(|(a, b)| a == b);
     let fresh = previous.clusters.is_empty() && previous.next == 0;
     let glyphs: Vec<Glyph> = if same {
@@ -138,7 +138,7 @@ pub(crate) fn build(o: Every<'_>) -> El {
     // run's kerned, fractional advances and the width of the same string set as one text.
     let run = Run::new(o.text);
     let mut rank = 0;
-    for (place, (g, (at, _))) in glyphs.into_iter().zip(o.text.grapheme_indices(true)).enumerate() {
+    for (place, (g, (at, _))) in glyphs.into_iter().zip(grapheme_indices(o.text)).enumerate() {
         let leave = Spring::new(o.spring.duration * LEAVE + wave * place as f32, 0.0);
         let springs = SpringPair::new(o.spring, leave);
         let (tr, delay) = if g.entered {

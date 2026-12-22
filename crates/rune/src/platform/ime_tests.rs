@@ -33,7 +33,7 @@ fn full_width_punctuation_without_marked_text_commits() {
         (" ", "\u{3000}"),
     ] {
         assert!(
-            should_direct_commit(&key(Some(ascii)), false, fullwidth),
+            should_direct_commit(&key(Some(ascii)), false, fullwidth, false),
             "expected {ascii:?} -> {fullwidth:?} to direct-commit"
         );
     }
@@ -43,21 +43,48 @@ fn full_width_punctuation_without_marked_text_commits() {
 fn plain_typing_and_marked_text_and_shortcuts_stay_unchanged() {
     // Plain Latin and half-width punctuation match the key event's characters.
     for ch in ["a", "A", ",", ".", "?", " ", "ü", "й"] {
-        assert!(!should_direct_commit(&key(Some(ch)), false, ch), "{ch:?}");
+        assert!(!should_direct_commit(&key(Some(ch)), false, ch, false), "{ch:?}");
     }
+    // Explicit replacementRange (e.g. PressAndHold replacing the last char) commits even on match.
+    assert!(should_direct_commit(&key(Some("e")), false, "e", true));
     // Marked text is already committed by winit's own insertText: path.
-    assert!(!should_direct_commit(&key(Some(",")), true, "，"));
+    assert!(!should_direct_commit(&key(Some(",")), true, "，", false));
     // Empty and control characters are never direct commits.
     for bad in ["", "\r", "\n", "\t", "\u{1b}", "\u{7f}", "，\n"] {
-        assert!(!should_direct_commit(&key(Some(",")), false, bad), "{bad:?}");
+        assert!(!should_direct_commit(&key(Some(",")), false, bad, false), "{bad:?}");
     }
-    // Cmd and Ctrl chords never turn into IME commits.
+    // Cmd chords never turn into IME commits, and Ctrl chords only commit non-alphabetic,
+    // non-whitespace text whose base key (`chars_ignoring_mods`) is present and differs.
     let mut cmd = key(Some("c"));
     cmd.cmd = true;
-    assert!(!should_direct_commit(&cmd, false, "ç"));
+    assert!(!should_direct_commit(&cmd, false, "ç", false));
     let mut ctrl = key(Some("c"));
     ctrl.ctrl = true;
-    assert!(!should_direct_commit(&ctrl, false, "ç"));
+    assert!(!should_direct_commit(&ctrl, false, "ç", false));
+    let ctrl_kd = |chars: Option<&str>, ign: Option<&str>, alt: bool, cmd: bool, option_as_alt: bool| {
+        KeyDown {
+            view: 1,
+            chars: chars.map(str::to_owned),
+            chars_ignoring_mods: ign.map(str::to_owned),
+            ctrl: true,
+            cmd,
+            alt,
+            option_as_alt,
+        }
+    };
+    assert!(should_direct_commit(&ctrl_kd(Some(","), Some("б"), true, false, false), false, ",", false));
+    assert!(should_direct_commit(&ctrl_kd(Some("."), Some("ю"), true, false, false), false, ".", false));
+    assert!(should_direct_commit(&ctrl_kd(Some(","), Some("б"), false, false, false), false, ",", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), Some("б"), true, false, true), false, ",", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), Some("б"), true, true, false), false, ",", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), Some(","), true, false, false), false, ",", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some(" "), Some(" "), true, false, false), false, " ", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some(" "), Some("б"), true, false, false), false, " ", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some("\u{01}"), Some("a"), false, false, false), false, "\u{01}", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some("\u{03}"), Some("c"), false, false, false), false, "\u{03}", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some("t"), Some("е"), true, false, false), false, "t", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), None, true, false, false), false, ",", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), None, false, false, false), false, ",", false));
     // Option text whose characters already match the NSEvent stays on KeyboardInput.
     let mut opt = KeyDown {
         view: 1,
@@ -68,11 +95,11 @@ fn plain_typing_and_marked_text_and_shortcuts_stay_unchanged() {
         alt: true,
         option_as_alt: false,
     };
-    assert!(!should_direct_commit(&opt, false, "å"));
-    assert!(!should_direct_commit(&opt, false, "a"));
+    assert!(!should_direct_commit(&opt, false, "å", false));
+    assert!(!should_direct_commit(&opt, false, "a", false));
     // With Option-as-Alt enabled, Option chords stay on KeyboardInput even if IME inserts text.
     opt.option_as_alt = true;
-    assert!(!should_direct_commit(&opt, false, "α"));
+    assert!(!should_direct_commit(&opt, false, "α", false));
 }
 
 #[test]
@@ -298,7 +325,7 @@ fn direct_commit_keeps_unselected_option_key_composing_when_left_or_right_is_alt
         alt: true,
         option_as_alt: option_as_alt_matches(OptionAsAlt::Left, true, NX_DEVICELALTKEYMASK),
     };
-    assert!(!should_direct_commit(&left_kd, false, "「"));
+    assert!(!should_direct_commit(&left_kd, false, "「", false));
 
     let right_kd = KeyDown {
         view: 1,
@@ -310,9 +337,9 @@ fn direct_commit_keeps_unselected_option_key_composing_when_left_or_right_is_alt
         option_as_alt: option_as_alt_matches(OptionAsAlt::Left, true, NX_DEVICERALTKEYMASK),
     };
     assert!(!right_kd.option_as_alt);
-    assert!(should_direct_commit(&right_kd, false, "「"));
+    assert!(should_direct_commit(&right_kd, false, "「", false));
     // Layout character matching NSEvent.characters stays on KeyboardInput (types '[').
-    assert!(!should_direct_commit(&right_kd, false, "["));
+    assert!(!should_direct_commit(&right_kd, false, "[", false));
 }
 
 #[cfg(target_os = "macos")]
@@ -449,74 +476,6 @@ fn rtl_primary_lang_ids_match_windows_rtl_layouts() {
     for hkl in [0x0000u16, 0x0409, 0x0809, 0x0407, 0x0419, 0x0422, 0x0411, 0x0804] {
         assert!(!is_rtl_primary_lang_id(hkl & 0x03ff), "expected LTR for HKL {hkl:#06x}");
     }
-}
-
-/// Structural seam guard for #2746: vendored winit's Wayland `SeatHandler` must not destroy
-/// `zwp_text_input_v3` in `remove_capability` (e.g. when a virtual touch device disappears),
-/// and must detach it from windows and destroy it only in `remove_seat`.
-#[test]
-fn vendored_winit_wayland_seat_keeps_text_input_across_capability_removal() {
-    let seat_rs = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../vendor/winit/src/platform_impl/linux/wayland/seat/mod.rs"
-    ))
-    .expect("read vendor/winit Wayland seat/mod.rs");
-
-    let handler = seat_rs
-        .split("impl SeatHandler for WinitState")
-        .nth(1)
-        .and_then(|s| s.split("impl WinitState").next())
-        .expect("SeatHandler impl in vendor/winit Wayland seat/mod.rs");
-
-    let new_cap = handler
-        .split("fn new_capability")
-        .nth(1)
-        .and_then(|s| s.split("fn remove_capability").next())
-        .expect("new_capability body");
-    let remove_cap = handler
-        .split("fn remove_capability")
-        .nth(1)
-        .and_then(|s| s.split("fn new_seat").next())
-        .expect("remove_capability body");
-    let remove_seat = handler
-        .split("fn remove_seat")
-        .nth(1)
-        .expect("remove_seat body");
-
-    assert!(
-        new_cap.contains("seat_state.text_input.is_none()"),
-        "new_capability must still lazily bind zwp_text_input_v3 when absent",
-    );
-    assert!(
-        !remove_cap.contains("text_input"),
-        "remove_capability must never take or destroy zwp_text_input_v3: {remove_cap}",
-    );
-    assert!(
-        remove_seat.contains("self.seats.remove(&seat.id()).and_then(|seat| seat.text_input)"),
-        "remove_seat must extract the removed seat's zwp_text_input_v3",
-    );
-    assert!(
-        remove_seat.contains("self.on_text_input_destroy(&text_input)")
-            && remove_seat.contains("text_input.destroy()"),
-        "remove_seat must detach text_input from windows and destroy it",
-    );
-    assert!(
-        seat_rs.contains("fn on_text_input_destroy")
-            && seat_rs.contains(".text_input_left(text_input)"),
-        "WinitState::on_text_input_destroy must remove the destroyed proxy from windows",
-    );
-
-    let patch = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../vendor/winit.patch"
-    ))
-    .expect("read vendor/winit.patch");
-    assert!(
-        patch.contains("diff --git a/src/platform_impl/linux/wayland/seat/mod.rs")
-            && patch.contains("-        if let Some(text_input) = seat_state.text_input.take() {")
-            && patch.contains("+        if let Some(text_input) = self.seats.remove(&seat.id()).and_then(|seat| seat.text_input) {"),
-        "vendor/winit.patch must record the Wayland seat text_input lifecycle fix",
-    );
 }
 
 #[test]
@@ -762,107 +721,6 @@ fn macos_ime_telex_commit_with_space_and_cjk_commits_without_space_end_to_end() 
     assert_eq!(rt.state.edit.text, "việt 你好日本강，");
 }
 
-/// Structural seam guard for #2763: vendored winit's macOS `WinitView` must clear
-/// `marked_text` immediately inside `insertText:replacementRange:`, delegate IME key-down
-/// state transitions to `platform_impl::macos_ime::MacosIme`, and record both in
-/// `vendor/winit.patch`.
-#[test]
-fn vendored_winit_macos_view_uses_macos_ime_and_clears_marked_text_on_commit() {
-    let view_rs = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../vendor/winit/src/platform_impl/macos/view.rs"
-    ))
-    .expect("read vendor/winit macOS view.rs");
-
-    assert!(
-        view_rs.contains("use crate::platform_impl::macos_ime::{ImeState, InsertTextAction, MacosIme, MouseDownAction};"),
-        "WinitView must import MacosIme state machine",
-    );
-    let insert_body = view_rs
-        .split("fn insert_text")
-        .nth(1)
-        .and_then(|s| s.split("fn do_command_by_selector").next())
-        .expect("insert_text body");
-    assert!(
-        insert_body.contains("InsertTextAction::CommitMarked")
-            && insert_body.contains("*self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();"),
-        "insert_text must clear marked_text immediately on CommitMarked: {insert_body}",
-    );
-    let cmd_body = view_rs
-        .split("fn do_command_by_selector")
-        .nth(1)
-        .and_then(|s| s.split("fn key_down").next())
-        .expect("do_command_by_selector body");
-    assert!(
-        cmd_body.contains("ime.do_command_by_selector(has_marked_text, command == sel!(noop:))"),
-        "do_command_by_selector must delegate to MacosIme with noop guard: {cmd_body}",
-    );
-    let key_down_body = view_rs
-        .split("fn key_down")
-        .nth(1)
-        .and_then(|s| s.split("fn key_up").next())
-        .expect("key_down body");
-    assert!(
-        key_down_body.contains("MacosIme::begin_key_down")
-            && key_down_body.contains("ime.finish_key_down(old_ime_state)"),
-        "key_down must bracket interpretKeyEvents with begin_key_down / finish_key_down",
-    );
-
-    let patch = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../vendor/winit.patch"
-    ))
-    .expect("read vendor/winit.patch");
-    assert!(
-        patch.contains("diff --git a/src/platform_impl/macos_ime.rs b/src/platform_impl/macos_ime.rs")
-            && patch.contains("InsertTextAction::CommitMarked"),
-        "vendor/winit.patch must record the macOS IME commit + follow-up key fix",
-    );
-}
-
-/// Structural seam guard for #3090: vendored winit's macOS `WinitView::keyDown:` must not
-/// disable IME on an input-source change while marked text is active, and `vendor/winit.patch`
-/// must record the guard.
-#[test]
-fn vendored_winit_macos_key_down_guards_input_source_change_while_marked_text_active() {
-    let view_rs = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../vendor/winit/src/platform_impl/macos/view.rs"
-    ))
-    .expect("read vendor/winit macOS view.rs");
-
-    let key_down_body = view_rs
-        .split("fn key_down")
-        .nth(1)
-        .and_then(|s| s.split("fn key_up").next())
-        .expect("key_down body");
-    let before_interpret = key_down_body
-        .split("MacosIme::begin_key_down")
-        .next()
-        .expect("key_down before begin_key_down");
-
-    assert!(
-        before_interpret.contains("self.hasMarkedText()")
-            && before_interpret.contains("ime.on_input_source_changed(has_marked_text)"),
-        "key_down must guard input-source-change IME disabling with hasMarkedText(): {before_interpret}",
-    );
-    assert!(
-        !before_interpret.contains("MacosIme::disable"),
-        "key_down must not unconditionally disable IME before interpretKeyEvents: {before_interpret}",
-    );
-
-    let patch = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../vendor/winit.patch"
-    ))
-    .expect("read vendor/winit.patch");
-    assert!(
-        patch.contains("ime.on_input_source_changed(has_marked_text)")
-            && patch.contains("pub(crate) fn on_input_source_changed(&mut self, has_marked_text: bool) -> bool"),
-        "vendor/winit.patch must record the macOS input-source-change marked-text guard",
-    );
-}
-
 #[test]
 fn macos_emoji_picker_insert_reaches_focused_text_field_and_honors_replacement_range() {
     #[derive(Default)]
@@ -941,40 +799,4 @@ fn macos_emoji_picker_insert_reaches_focused_text_field_and_honors_replacement_r
     ime_core(rt.core_mut(), None, Ime::Commit("🔑".into()));
     rt.frame(0.0);
     assert_eq!(rt.state.edit.text, "👍👍🏽❤️👨‍👩‍👧🎉");
-}
-
-/// Structural seam guard for #3401: vendored winit's macOS `WinitView::insert_text` must
-/// commit direct inserts outside `keyDown:` (`InsertTextAction::CommitDirect`), honor
-/// `replacement_range` via `super::ime_text::REPLACEMENT`, and record both in
-/// `vendor/winit.patch`.
-#[test]
-fn vendored_winit_macos_insert_text_commits_direct_and_honors_replacement_range() {
-    let view_rs = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../vendor/winit/src/platform_impl/macos/view.rs"
-    ))
-    .expect("read vendor/winit macOS view.rs");
-
-    let insert_body = view_rs
-        .split("fn insert_text")
-        .nth(1)
-        .and_then(|s| s.split("fn do_command_by_selector").next())
-        .expect("insert_text body");
-    assert!(
-        insert_body.contains("InsertTextAction::CommitDirect")
-            && insert_body.contains("replacement_range.location != NSNotFound as NSUInteger")
-            && insert_body.contains("super::ime_text::REPLACEMENT.with_borrow_mut(|r| *r = Some(a..b))"),
-        "insert_text must handle CommitDirect and replacement_range: {insert_body}",
-    );
-
-    let patch = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../vendor/winit.patch"
-    ))
-    .expect("read vendor/winit.patch");
-    assert!(
-        patch.contains("CommitDirect")
-            && patch.contains("fn insert_text(&self, string: &AnyObject, replacement_range: NSRange)"),
-        "vendor/winit.patch must record macOS external insertText: and replacement_range handling",
-    );
 }

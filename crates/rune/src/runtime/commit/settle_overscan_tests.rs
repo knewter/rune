@@ -18,7 +18,7 @@ fn assert_bit_exact<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, ste
     for (idx, (a, b)) in memo_rt.tree.nodes.iter().zip(&fresh_rt.tree.nodes).enumerate() {
         assert_eq!(a.id, b.id, "{step}: node[{idx}] id");
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
-        assert_eq!(a.local, b.local, "{step}: node[{idx}] local ({})", a.path);
+        assert_eq!(memo_rt.node_local(idx), fresh_rt.node_local(idx), "{step}: node[{idx}] local ({})", a.path);
         assert_eq!(a.scale_track(), b.scale_track(), "{step}: node[{idx}] scale_track ({})", a.path);
         assert_eq!(a.group_fade(), b.group_fade(), "{step}: node[{idx}] group_fade ({})", a.path);
     }
@@ -161,6 +161,7 @@ fn settle_skips_clean_resting_memo_spans_and_snaps_animating_and_entering_spans(
             &core.motion,
             &HashMap::default(),
             nodes,
+            core.geom(),
             &reused,
             true,
             |_| 0.0,
@@ -333,7 +334,7 @@ fn pinned_virtual_rows_fresh_settle_defers_offscreen_overscan_to_frame_2_without
     let list_path = "scroll-1/rows-1";
     let (_, pinned1, range1, uncovered1, needs1) = {
         let v = &rt.core().commit.virtuals[list_path];
-        let (off, pin) = rt.core().tree.virtual_window_offset(&rt.core().scroll.scrolls, &rt.core().motion, list_path, v);
+        let (off, pin) = rt.core().tree.virtual_window_offset(rt.core().geom(), &rt.core().scroll.scrolls, &rt.core().motion, list_path, v);
         (off, pin, v.range.clone(), v.viewport_uncovered(off, pin), v.needs_window(off, pin))
     };
     let vis_f1 = visible_rows(&rt, 1);
@@ -365,7 +366,7 @@ fn pinned_virtual_rows_fresh_settle_defers_offscreen_overscan_to_frame_2_without
 
     let (range2, needs2, unfilled2) = {
         let v = &rt.core().commit.virtuals[list_path];
-        let (off, pin) = rt.core().tree.virtual_window_offset(&rt.core().scroll.scrolls, &rt.core().motion, list_path, v);
+        let (off, pin) = rt.core().tree.virtual_window_offset(rt.core().geom(), &rt.core().scroll.scrolls, &rt.core().motion, list_path, v);
         (v.range.clone(), v.needs_window(off, pin), v.unfilled(off, pin))
     };
     assert!(range2.len() > range1.len(), "Frame 2 expanded overscan: {range1:?} -> {range2:?}");
@@ -391,7 +392,7 @@ fn pinned_virtual_rows_fresh_settle_defers_offscreen_overscan_to_frame_2_without
     let path0 = "scroll-0/rows-0";
     let (range_r1, uncovered_r1, needs_r1) = {
         let v = &rt.core().commit.virtuals[path0];
-        let (off, pin) = rt.core().tree.virtual_window_offset(&rt.core().scroll.scrolls, &rt.core().motion, path0, v);
+        let (off, pin) = rt.core().tree.virtual_window_offset(rt.core().geom(), &rt.core().scroll.scrolls, &rt.core().motion, path0, v);
         (v.range.clone(), v.viewport_uncovered(off, pin), v.needs_window(off, pin))
     };
     let vis_r1 = visible_rows(&rt, 0);
@@ -596,7 +597,7 @@ fn pinned_virtual_rows_fresh_settle_retries_when_visible_rows_measure_short() {
     rt.frame(1.0 / 120.0);
 
     let v = &rt.core().commit.virtuals["scroll-1/rows-1"];
-    let (off, pin) = rt.core().tree.virtual_window_offset(&rt.core().scroll.scrolls, &rt.core().motion, "scroll-1/rows-1", v);
+    let (off, pin) = rt.core().tree.virtual_window_offset(rt.core().geom(), &rt.core().scroll.scrolls, &rt.core().motion, "scroll-1/rows-1", v);
     assert!(pin);
     assert!(!v.viewport_uncovered(off, pin), "short-measuring rows must retry on Frame 1 with zero blank gap");
     let vis: Vec<_> = rt
@@ -683,11 +684,12 @@ fn pinned_virtual_rows_tall_rows_cap_floor_and_fill_incrementally_with_zero_scro
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let tab = s.tab;
         let built = s.built.clone();
-        // Default overscan (no override): pixel floor ceiling caps tall rows far below 32.
+        // Explicit 2.0 vp overscan keeps 2 tall deferred rows beyond the 0.5 vp PinnedFill budget.
         let list = col()
             .key(format!("rows-{tab}"))
             .w_full()
             .growth(GrowthSpec::default())
+            .virtual_overscan(2.0, 1.75)
             .virtual_rows(
                 COUNT,
                 EST,

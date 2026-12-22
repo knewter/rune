@@ -1,7 +1,7 @@
 //! Regression tests for per-child vertical margins in growth stacks (`#6834`).
 use super::*;
 use crate::{ElementInfo, TextEdit, TextStyle, text, text_input};
-use rune_taffy::prelude::{CompactStyle, auto, percent};
+use rune_layout::prelude::{CompactStyle, auto, percent};
 
 fn find_el<'a>(els: &'a [ElementInfo], key: &str) -> &'a ElementInfo {
     els.iter()
@@ -137,7 +137,8 @@ fn static_growth_child_margins_match_plain_column_across_dpi() {
             let stack_id = grown.tree.nodes[stack_idx].id;
             let stack = &grown.motion.stacks[&stack_id];
             let presented_h = tracks::MotionState::stack_presented_h(stack, &stack.order, &grown.motion.grows);
-            let target_h = f64::from(grown.tree.nodes[stack_idx].target[3] - grown.tree.nodes[stack_idx].target[1]);
+            let st = grown.node_target(stack_idx);
+            let target_h = f64::from(st[3] - st[1]);
             assert!(
                 (presented_h - target_h).abs() < 1e-3,
                 "case={} scale={scale}: stack_presented_h={presented_h} != target_h={target_h}",
@@ -260,7 +261,8 @@ fn justify_end_between_and_auto_margins_reconcile_presented_positions() {
         let s_id = grown.tree.nodes[s_idx].id;
         let stack = &grown.motion.stacks[&s_id];
         let presented_h = tracks::MotionState::stack_presented_h(stack, &stack.order, &grown.motion.grows);
-        let target_h = f64::from(grown.tree.nodes[s_idx].target[3] - grown.tree.nodes[s_idx].target[1]);
+        let st = grown.node_target(s_idx);
+        let target_h = f64::from(st[3] - st[1]);
         assert!((presented_h - target_h).abs() < 1e-2, "presented_h={presented_h} != target_h={target_h}");
     }
 }

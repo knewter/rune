@@ -25,6 +25,7 @@ pub struct FloatingPlacement {
     round: bool,
     fit: bool,
     boundary: Option<String>,
+    scope: Option<String>,
 }
 
 /// The resolved position and collision outcome returned by [`FloatingPlacement::compute`].
@@ -66,6 +67,7 @@ impl FloatingPlacement {
             round: false,
             fit: true,
             boundary: None,
+            scope: None,
         }
     }
 
@@ -119,8 +121,17 @@ impl FloatingPlacement {
         self
     }
 
+    /// Associates [`Self::apply_rect`] overlays with the element keyed `scope_key` via
+    /// [`El::anchored_scope`] for modal hit/focus scoping and stacking order without anchoring
+    /// position to that element. Passing an empty string clears any previously configured scope.
+    pub fn scope(mut self, scope_key: impl Into<String>) -> Self {
+        let key = scope_key.into();
+        self.scope = (!key.is_empty()).then_some(key);
+        self
+    }
+
     /// Updates the preferred [`Placement`] while preserving gap, margin, collision flags, fit,
-    /// rounding, and boundary.
+    /// rounding, boundary, and scope.
     pub(crate) fn set_placement(mut self, placement: Placement) -> Self {
         self.placement = placement;
         self
@@ -136,6 +147,16 @@ impl FloatingPlacement {
         self.gap
     }
 
+    /// Returns the configured viewport/boundary margin in points.
+    pub const fn margin_points(&self) -> f32 {
+        self.margin
+    }
+
+    /// Returns the configured anchor scope key, if any.
+    pub fn scope_key(&self) -> Option<&str> {
+        self.scope.as_deref()
+    }
+
     /// Computes the floating rectangle against a window of `(width, height)`.
     pub fn compute(&self, anchor: [f32; 4], size: (f32, f32), window: (f32, f32)) -> FloatingRect {
         self.compute_in(anchor, size, [0.0, 0.0, window.0, window.1])
@@ -143,13 +164,22 @@ impl FloatingPlacement {
 
     /// Computes the floating rectangle bounded inside `bounds` (`[x0, y0, x1, y1]`).
     pub fn compute_in(&self, anchor: [f32; 4], size: (f32, f32), bounds: [f32; 4]) -> FloatingRect {
-        let (w, h) = (size.0.max(0.0), size.1.max(0.0));
+        let finite_or_zero = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let anchor = anchor.map(finite_or_zero);
+        let bounds = bounds.map(finite_or_zero);
+        let (w, h) = (finite_or_zero(size.0).max(0.0), finite_or_zero(size.1).max(0.0));
         let (orig_side, orig_align) = self.placement.split();
-        let (left_min, top_min) = (bounds[0] + self.margin, bounds[1] + self.margin);
-        let (right_max, bottom_max) = (bounds[2] - self.margin, bounds[3] - self.margin);
+        let (left_min, top_min) = (
+            (bounds[0] + self.margin).clamp(-f32::MAX, f32::MAX),
+            (bounds[1] + self.margin).clamp(-f32::MAX, f32::MAX),
+        );
+        let (right_max, bottom_max) = (
+            (bounds[2] - self.margin).clamp(-f32::MAX, f32::MAX),
+            (bounds[3] - self.margin).clamp(-f32::MAX, f32::MAX),
+        );
         let along = |lo: f32, hi: f32, len: f32, align: Align| match align {
             Align::Start => lo,
-            Align::Center => (lo + hi - len) * 0.5,
+            Align::Center => ((f64::from(lo) + f64::from(hi) - f64::from(len)) * 0.5) as f32,
             Align::End => hi - len,
         };
 
@@ -241,15 +271,17 @@ impl FloatingPlacement {
         }
     }
 
-    /// Attaches Rune's live anchor positioning ([`El::anchored_fit`] or [`El::anchored`],
-    /// optional [`El::anchored_round`], and optional [`El::anchored_in`]) to `content`.
-    pub fn apply(&self, content: El, anchor_key: &str) -> El {
-        let (side, align) = self.placement.split();
-        let mut el = if self.fit {
-            content.anchored_fit(anchor_key, side, align, self.gap)
-        } else {
-            content.anchored(anchor_key, side, align, self.gap)
-        };
+    fn apply_options(&self, mut el: El) -> El {
+        el = el.anchored_margin(self.margin);
+        if !self.flip {
+            el = el.anchored_flip(false);
+        }
+        if !self.flip_align {
+            el = el.anchored_flip_align(false);
+        }
+        if !self.shift {
+            el = el.anchored_shift(false);
+        }
         if self.round {
             el = el.anchored_round();
         }
@@ -258,4 +290,40 @@ impl FloatingPlacement {
         }
         el
     }
+
+    /// Attaches Rune's live anchor positioning ([`El::anchored_fit`] or [`El::anchored`],
+    /// [`El::anchored_margin`], `flip` / `flip_align` / `shift`, optional [`El::anchored_round`],
+    /// and optional [`El::anchored_in`]) to `content`. Keyed anchors already scope modal stacking
+    /// to `anchor_key` (use [`Self::apply_rect`] for an explicit [`El::anchored_scope`]).
+    pub fn apply(&self, content: El, anchor_key: &str) -> El {
+        let (side, align) = self.placement.split();
+        let el = if self.fit {
+            content.anchored_fit(anchor_key, side, align, self.gap)
+        } else {
+            content.anchored(anchor_key, side, align, self.gap)
+        };
+        self.apply_options(el)
+    }
+
+    /// Attaches Rune's live explicit-rect anchor positioning ([`El::anchored_rect_fit`] or
+    /// [`El::anchored_rect`], [`El::anchored_margin`], `flip` / `flip_align` / `shift`, optional
+    /// [`El::anchored_round`], optional [`El::anchored_in`], and optional [`El::anchored_scope`])
+    /// to `content` against window-point rect `anchor_rect = [x, y, w, h]`.
+    pub fn apply_rect(&self, content: El, anchor_rect: [f32; 4]) -> El {
+        let (side, align) = self.placement.split();
+        let el = if self.fit {
+            content.anchored_rect_fit(anchor_rect, side, align, self.gap)
+        } else {
+            content.anchored_rect(anchor_rect, side, align, self.gap)
+        };
+        let mut el = self.apply_options(el);
+        if let Some(scope) = &self.scope {
+            el = el.anchored_scope(scope.clone());
+        }
+        el
+    }
 }
+
+#[cfg(test)]
+#[path = "floating_tests.rs"]
+mod floating_tests;

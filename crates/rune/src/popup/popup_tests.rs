@@ -1,13 +1,10 @@
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::rc::Rc;
 
-use crate::WindowHandle;
-use crate::runtime::RuntimeCore;
-
-use super::host::{BackendEvent, BackendOpenRequest, PopupBackend, PresentOutcome};
+use super::host::BackendEvent;
 use super::{
-    CommitOrigin, DismissPhase, MAX_NOTIFICATIONS_PER_HOST, MAX_POPUP_DEPTH, MAX_POPUPS_PER_HOST,
+    CommitOrigin, DismissPhase, MAX_NOTIFICATIONS_PER_HOST, MAX_POPUP_DEPTH,
+    MAX_POPUP_SHADOW_INSETS, MAX_POPUPS_PER_HOST,
     PopupAnchorEdge, PopupAnchorRect, PopupConstraintAdjustment, PopupDismissReason, PopupEffect,
     PopupEvent, PopupFallbackReason, PopupGrabPolicy, PopupGravity, PopupHost, PopupId,
     PopupInputKind, PopupNotification, PopupOutcome, PopupParent, PopupPlacement, PopupSerial,
@@ -15,305 +12,9 @@ use super::{
     step,
 };
 
-#[derive(Clone, Debug, PartialEq)]
-enum MockOp {
-    Open {
-        id: PopupId,
-        parent_popup: Option<PopupId>,
-        scale: f32,
-        grab: Option<(u32, u32)>,
-        passive: bool,
-    },
-    CommitConfigured {
-        id: PopupId,
-        serial: u32,
-        width: f32,
-        height: f32,
-        scale: f32,
-        instances: usize,
-    },
-    PresentFrame {
-        id: PopupId,
-        width: f32,
-        height: f32,
-        scale: f32,
-        instances: usize,
-    },
-    Reposition {
-        id: PopupId,
-        token: u32,
-        size: (f32, f32),
-        scale: f32,
-    },
-    SetBufferScale {
-        id: PopupId,
-        scale: f32,
-    },
-    ReleaseSerialGuard,
-    SurfaceDropped(PopupId),
-    Destroy(PopupId),
-    Shutdown,
-}
-
-#[derive(Default)]
-struct MockShared {
-    supported: bool,
-    needs_runtime: bool,
-    ops: Vec<MockOp>,
-    destroyed: Vec<PopupId>,
-    pending_events: VecDeque<BackendEvent>,
-    latest_wire_serial: Option<(u32, u32, PopupInputKind)>,
-    peek_wire_serial: Option<(u32, u32, PopupInputKind)>,
-    force_open_error: Option<PopupFallbackReason>,
-    force_commit_error: Option<PopupFallbackReason>,
-    force_present_error: Option<PopupFallbackReason>,
-    force_scale_error: Option<PopupFallbackReason>,
-    defer_commit: bool,
-    defer_present: bool,
-    defer_for_frame_cb: bool,
-    last_families: Option<(String, String)>,
-    last_system_dark: Option<bool>,
-    last_srgb_blend: Option<bool>,
-    last_env_scale: Option<f32>,
-    last_instances: usize,
-    last_first_rect: Option<[f32; 4]>,
-    drop_grab_on_open: bool,
-    reposition_error: Option<PopupFallbackReason>,
-    waker_set_count: usize,
-    has_waker: bool,
-    serial_guard_held: bool,
-    serial_guard_releases: usize,
-}
-
-struct MockBackend {
-    shared: Rc<RefCell<MockShared>>,
-}
-
-impl MockBackend {
-    fn create() -> (Box<dyn PopupBackend>, Rc<RefCell<MockShared>>) {
-        let shared = Rc::new(RefCell::new(MockShared {
-            supported: true,
-            ..Default::default()
-        }));
-        (
-            Box::new(Self {
-                shared: shared.clone(),
-            }),
-            shared,
-        )
-    }
-}
-
-impl PopupBackend for MockBackend {
-    fn is_supported(&self, _: Option<&WindowHandle>, _: f32) -> bool {
-        self.shared.borrow().supported
-    }
-    fn needs_runtime(&self) -> bool {
-        self.shared.borrow().needs_runtime
-    }
-    fn attach_parent(&mut self, _: &WindowHandle) {
-        self.shared.borrow_mut().serial_guard_held = false;
-    }
-    fn release_serial_guard(&mut self) {
-        let mut s = self.shared.borrow_mut();
-        s.serial_guard_held = false;
-        s.serial_guard_releases += 1;
-        s.ops.push(MockOp::ReleaseSerialGuard);
-    }
-    fn set_waker(&mut self, _: Option<&WindowHandle>, waker: Option<Rc<dyn Fn()>>) {
-        let mut s = self.shared.borrow_mut();
-        s.waker_set_count += 1;
-        s.has_waker = waker.is_some();
-    }
-    fn peek_input_serial(&self, _: Option<&WindowHandle>) -> Option<(u32, u32, PopupInputKind)> {
-        self.shared.borrow().peek_wire_serial
-    }
-    fn latest_input_serial(
-        &mut self,
-        _: Option<&WindowHandle>,
-    ) -> Option<(u32, u32, PopupInputKind)> {
-        let mut s = self.shared.borrow_mut();
-        if s.latest_wire_serial.is_some() {
-            s.serial_guard_held = true;
-        }
-        s.latest_wire_serial
-    }
-    fn open(
-        &mut self,
-        _: Option<&WindowHandle>,
-        req: BackendOpenRequest<'_>,
-    ) -> Result<bool, PopupFallbackReason> {
-        let mut s = self.shared.borrow_mut();
-        s.ops.push(MockOp::Open {
-            id: req.id,
-            parent_popup: req.parent_popup,
-            scale: req.scale_factor,
-            grab: req.grab,
-            passive: req.passive,
-        });
-        if let Some(err) = s.force_open_error {
-            return Err(err);
-        }
-        if req.grab.is_some() {
-            s.serial_guard_held = true;
-        }
-        Ok(req.grab.is_some() && !s.drop_grab_on_open)
-    }
-    fn commit_configured(
-        &mut self,
-        id: PopupId,
-        serial: u32,
-        rect: PopupAnchorRect,
-        scale_factor: f32,
-        rt: Option<&mut RuntimeCore>,
-    ) -> Result<PresentOutcome, PopupFallbackReason> {
-        let mut s = self.shared.borrow_mut();
-        let instances = if let Some(r) = rt {
-            let (sans, mono) = r.text.families();
-            s.last_families = Some((sans.to_owned(), mono.to_owned()));
-            s.last_system_dark = Some(r.env.system_dark);
-            s.last_srgb_blend = Some(r.srgb_blend());
-            s.last_env_scale = Some(r.env.scale);
-            s.last_instances = r.instances.len();
-            s.last_first_rect = r.instances.first().map(|i| i.rect);
-            r.instances.len()
-        } else {
-            0
-        };
-        s.ops.push(MockOp::CommitConfigured {
-            id,
-            serial,
-            width: rect.width(),
-            height: rect.height(),
-            scale: scale_factor,
-            instances,
-        });
-        if let Some(err) = s.force_commit_error {
-            return Err(err);
-        }
-        if s.defer_commit {
-            return Ok(if s.defer_for_frame_cb {
-                PresentOutcome::DeferredForFrameCallback
-            } else {
-                PresentOutcome::Deferred
-            });
-        }
-        Ok(PresentOutcome::Presented)
-    }
-    fn present_frame(
-        &mut self,
-        id: PopupId,
-        rect: PopupAnchorRect,
-        scale_factor: f32,
-        rt: Option<&mut RuntimeCore>,
-    ) -> Result<PresentOutcome, PopupFallbackReason> {
-        let mut s = self.shared.borrow_mut();
-        let instances = if let Some(r) = rt {
-            let (sans, mono) = r.text.families();
-            s.last_families = Some((sans.to_owned(), mono.to_owned()));
-            s.last_system_dark = Some(r.env.system_dark);
-            s.last_srgb_blend = Some(r.srgb_blend());
-            s.last_env_scale = Some(r.env.scale);
-            s.last_instances = r.instances.len();
-            s.last_first_rect = r.instances.first().map(|i| i.rect);
-            r.instances.len()
-        } else {
-            0
-        };
-        s.ops.push(MockOp::PresentFrame {
-            id,
-            width: rect.width(),
-            height: rect.height(),
-            scale: scale_factor,
-            instances,
-        });
-        if let Some(err) = s.force_present_error {
-            return Err(err);
-        }
-        if s.defer_present {
-            return Ok(if s.defer_for_frame_cb {
-                PresentOutcome::DeferredForFrameCallback
-            } else {
-                PresentOutcome::Deferred
-            });
-        }
-        Ok(PresentOutcome::Presented)
-    }
-    fn reposition(
-        &mut self,
-        _: Option<&WindowHandle>,
-        id: PopupId,
-        placement: &PopupPlacement,
-        scale_factor: f32,
-        token: u32,
-    ) -> Result<(), PopupFallbackReason> {
-        let mut s = self.shared.borrow_mut();
-        s.ops.push(MockOp::Reposition {
-            id,
-            token,
-            size: placement.size(),
-            scale: scale_factor,
-        });
-        if let Some(err) = s.reposition_error {
-            return Err(err);
-        }
-        Ok(())
-    }
-    fn set_buffer_scale(
-        &mut self,
-        id: PopupId,
-        scale_factor: f32,
-    ) -> Result<(), PopupFallbackReason> {
-        let mut s = self.shared.borrow_mut();
-        s.ops.push(MockOp::SetBufferScale {
-            id,
-            scale: scale_factor,
-        });
-        if let Some(err) = s.force_scale_error {
-            return Err(err);
-        }
-        Ok(())
-    }
-    fn destroy(&mut self, id: PopupId) {
-        let mut s = self.shared.borrow_mut();
-        s.ops.push(MockOp::SurfaceDropped(id));
-        s.ops.push(MockOp::Destroy(id));
-        s.destroyed.push(id);
-    }
-    fn drain_events(&mut self) -> Vec<BackendEvent> {
-        self.shared.borrow_mut().pending_events.drain(..).collect()
-    }
-    fn shutdown(&mut self) {
-        self.shared.borrow_mut().ops.push(MockOp::Shutdown);
-    }
-}
-
-fn sample_placement() -> PopupPlacement {
-    PopupPlacement::below(
-        PopupAnchorRect::new(40.0, 20.0, 120.0, 32.0),
-        (180.0, 120.0),
-        4.0,
-    )
-}
-
-fn host_with_mock() -> (PopupHost, Rc<RefCell<MockShared>>) {
-    let (backend, shared) = MockBackend::create();
-    (PopupHost::with_mock_backend(backend), shared)
-}
-
-fn map_popup(
-    host: &mut PopupHost,
-    shared: &Rc<RefCell<MockShared>>,
-    id: PopupId,
-    rect: PopupAnchorRect,
-    serial: u32,
-) {
-    shared
-        .borrow_mut()
-        .pending_events
-        .push_back(BackendEvent::Configured { id, serial, rect });
-    let _ = host.poll_events();
-}
+#[path = "mock_backend_tests.rs"]
+mod mock_backend_tests;
+use mock_backend_tests::*;
 
 #[test]
 fn state_machine_full_lifecycle_gates_mapped_on_buffer_commit() {
@@ -980,8 +681,177 @@ fn host_notifications_bounded_limits_focus_bubbling_and_default_fallback() {
     );
 }
 
+#[test]
+fn pointer_cancel_clears_runtime_capture_without_activating_button() {
+    use super::PopupAction;
+    use crate::{PointerButton, el};
+
+    let (mut host, shared) = host_with_mock();
+    let popup = host
+        .open_interactive(&PopupSpec::new(sample_placement()), |ctx| {
+            let sender = ctx.sender();
+            el().key("btn")
+                .size(120.0, 40.0)
+                .on_press(sender.on_press("run"))
+        })
+        .into_handle()
+        .expect("open_interactive");
+    let id = popup.id();
+    map_popup(
+        &mut host,
+        &shared,
+        id,
+        PopupAnchorRect::new(0.0, 0.0, 120.0, 40.0),
+        1,
+    );
+    let push = |ev| shared.borrow_mut().pending_events.push_back(ev);
+    let btn = |serial, pressed| BackendEvent::PointerButton {
+        id,
+        seat: 1,
+        serial,
+        button: PointerButton::Primary,
+        pressed,
+        x: 20.0,
+        y: 20.0,
+    };
+
+    // `PointerLeave` preserves held capture; `PointerCancel` clears it without firing `on_press`,
+    // including when a stray release arrives afterward.
+    push(BackendEvent::PointerEnter { id, x: 20.0, y: 20.0 });
+    push(btn(10, true));
+    let _ = host.poll_events();
+    assert!(host.content_pressing(id));
+    push(BackendEvent::PointerLeave { id });
+    let _ = host.poll_events();
+    assert!(host.content_pressing(id));
+    push(BackendEvent::PointerCancel { id });
+    let _ = host.poll_events();
+    assert!(!host.content_pressing(id));
+    assert_eq!(host.content_pointer(id), None);
+    assert!(host.drain_actions().is_empty());
+    push(btn(11, false));
+    let _ = host.poll_events();
+    assert!(host.drain_actions().is_empty());
+
+    // Direct `PointerCancel` while hovered clears both capture and hover, and later clicks work.
+    push(BackendEvent::PointerEnter { id, x: 20.0, y: 20.0 });
+    push(btn(12, true));
+    let _ = host.poll_events();
+    assert!(host.content_pressing(id));
+    push(BackendEvent::PointerCancel { id });
+    let _ = host.poll_events();
+    assert!(!host.content_pressing(id));
+    assert_eq!(host.content_pointer(id), None);
+    assert!(host.drain_actions().is_empty());
+
+    push(BackendEvent::PointerEnter { id, x: 20.0, y: 20.0 });
+    push(btn(13, true));
+    push(btn(14, false));
+    let _ = host.poll_events();
+    assert_eq!(host.drain_actions(), vec![PopupAction::new(id, "run")]);
+}
+
+#[test]
+fn popup_spec_native_shadow_and_shadow_insets_defaults_clamping_and_round_trip() {
+    let default_spec = PopupSpec::new(sample_placement());
+    assert!(default_spec.has_native_shadow());
+    assert_eq!(default_spec.get_shadow_insets(), 0.0);
+
+    let custom = PopupSpec::new(sample_placement())
+        .native_shadow(false)
+        .shadow_insets(18.5);
+    assert!(!custom.has_native_shadow());
+    assert_eq!(custom.get_shadow_insets(), 18.5);
+
+    // Non-finite and non-positive values clamp to 0.0; values above MAX clamp to MAX.
+    for zeroed in [
+        0.0_f32,
+        -0.0,
+        -12.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ] {
+        let spec = PopupSpec::new(sample_placement()).shadow_insets(zeroed);
+        assert_eq!(spec.get_shadow_insets(), 0.0, "input={zeroed:?}");
+    }
+    let capped = PopupSpec::new(sample_placement()).shadow_insets(MAX_POPUP_SHADOW_INSETS + 50.0);
+    assert_eq!(capped.get_shadow_insets(), MAX_POPUP_SHADOW_INSETS);
+}
+
+#[test]
+fn host_threads_native_shadow_and_syncs_content_viewport_to_effective_shadow_insets() {
+    let (mut host, shared) = host_with_mock();
+    shared.borrow_mut().needs_runtime = true;
+
+    let observed_translucent = Rc::new(RefCell::new(None));
+    let observed_ref = Rc::clone(&observed_translucent);
+    let spec = PopupSpec::new(sample_placement())
+        .passive(true)
+        .native_shadow(false)
+        .shadow_insets(16.0);
+    let h = host
+        .open_with(&spec, move |rect, _| {
+            *observed_ref.borrow_mut() = Some(rect);
+            crate::el().w(rect.width()).h(rect.height())
+        })
+        .into_handle()
+        .expect("translucent popup");
+
+    assert!(host.popup_supports_transparency(h.id()));
+    assert_eq!(host.effective_shadow_insets(h.id()), 16.0);
+    assert!(shared.borrow().ops.iter().any(|op| {
+        matches!(
+            op,
+            MockOp::Open {
+                id,
+                passive: true,
+                native_shadow: false,
+                shadow_insets,
+                ..
+            } if *id == h.id() && (*shadow_insets - 16.0).abs() <= f32::EPSILON
+        )
+    }));
+
+    // Configured rect stays strictly the logical card bounds; PopupContent receives the expanded
+    // surface rect (logical + 2*bleed) so client-drawn .padding(bleed) + .elevate() renders cleanly.
+    let logical = PopupAnchorRect::new(40.0, 56.0, 180.0, 120.0);
+    map_popup(&mut host, &shared, h.id(), logical, 1);
+    assert_eq!(host.configured_rect(h.id()), Some(logical));
+    assert_eq!(
+        *observed_translucent.borrow(),
+        Some(PopupAnchorRect::new(24.0, 40.0, 212.0, 152.0))
+    );
+
+    // On an opaque WSI fallback, transparency is false, effective insets clamp to 0.0, and
+    // PopupContent stays at the exact logical card size with zero black border padding.
+    shared.borrow_mut().supports_transparency = false;
+    let observed_opaque = Rc::new(RefCell::new(None));
+    let observed_opaque_ref = Rc::clone(&observed_opaque);
+    let h_opaque = host
+        .open_with(&spec, move |rect, _| {
+            *observed_opaque_ref.borrow_mut() = Some(rect);
+            crate::el().w(rect.width()).h(rect.height())
+        })
+        .into_handle()
+        .expect("opaque popup");
+    assert!(!host.popup_supports_transparency(h_opaque.id()));
+    assert_eq!(host.effective_shadow_insets(h_opaque.id()), 0.0);
+    map_popup(&mut host, &shared, h_opaque.id(), logical, 2);
+    assert_eq!(host.configured_rect(h_opaque.id()), Some(logical));
+    assert_eq!(*observed_opaque.borrow(), Some(logical));
+
+    // Dismissed popups report no transparency and 0.0 effective insets.
+    host.dismiss(h.id(), PopupDismissReason::Programmatic);
+    assert!(!host.popup_supports_transparency(h.id()));
+    assert_eq!(host.effective_shadow_insets(h.id()), 0.0);
+}
+
 #[path = "host_input_tests.rs"]
 mod host_input_tests;
 
 #[path = "host_surface_tests.rs"]
 mod host_surface_tests;
+
+#[path = "host_motion_tests.rs"]
+mod host_motion_tests;

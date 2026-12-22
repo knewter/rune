@@ -12,8 +12,8 @@ mod backdrop_blur_suite {
     use bytemuck::{Pod, Zeroable};
 
     use crate::render::*;
-    use rune_render::backdrop_blur::*;
-    use rune_render::pass;
+    use rune_render_fx::backdrop_blur::*;
+    use rune_render_core::pass;
     #[path = "backdrop_blur_filter_tests.rs"]
     mod filter_tests;
     #[path = "backdrop_blur_tests.rs"]
@@ -30,7 +30,7 @@ mod breaker_suite {
 
     use crate::machine::{Attempt, Effects, Seq};
     use crate::render::*;
-    use rune_render::breaker::*;
+    use rune_render_core::breaker::*;
     #[path = "breaker_tests.rs"]
     mod tests;
 }
@@ -38,7 +38,7 @@ mod breaker_suite {
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "."]
 mod csd_corners_suite {
-    use rune_render::csd_corners::*;
+    use rune_render_core::csd_corners::*;
     #[path = "csd_corners_tests.rs"]
     mod tests;
 }
@@ -48,7 +48,7 @@ mod damaged_suite {
     use crate::pixels::ImageAtlas;
     use crate::render::*;
     use crate::text::Atlas;
-    use rune_render::damaged::*;
+    use rune_render_core::damaged::*;
 
     #[path = "damaged_effect_tests.rs"]
     mod effect_tests;
@@ -58,8 +58,8 @@ mod damaged_suite {
     #[path = "damaged"]
     mod cull_mod {
         use crate::render::*;
-        use rune_render::damaged::cull::*;
-        use rune_render::damaged::*;
+        use rune_render_core::damaged::cull::*;
+        use rune_render_core::damaged::*;
         #[path = "cull_tests.rs"]
         mod tests;
     }
@@ -67,11 +67,11 @@ mod damaged_suite {
     #[path = "damaged"]
     mod hazards_mod {
         use crate::render::*;
-        use rune_render::damaged::cull::{
+        use rune_render_core::damaged::cull::{
             effect_pixel_bounds, rect_empty, rect_union, u32_rect_to_i32,
         };
-        use rune_render::damaged::hazards::*;
-        use rune_render::damaged::*;
+        use rune_render_core::damaged::hazards::*;
+        use rune_render_core::damaged::*;
         #[path = "blur_cache_tests.rs"]
         mod blur_cache_tests;
         #[path = "layer_hazards_tests.rs"]
@@ -85,8 +85,8 @@ mod damaged_suite {
     #[path = "damaged"]
     mod restore_mod {
         use crate::render::*;
-        use rune_render::damaged::restore::*;
-        use rune_render::damaged::*;
+        use rune_render_core::damaged::restore::*;
+        use rune_render_core::damaged::*;
         #[path = "restore_tests.rs"]
         mod tests;
     }
@@ -94,9 +94,9 @@ mod damaged_suite {
     #[path = "damaged"]
     mod retained_mod {
         use crate::render::*;
-        use rune_render::damaged::hazards::RetainedHazards;
-        use rune_render::damaged::retained::*;
-        use rune_render::damaged::*;
+        use rune_render_core::damaged::hazards::RetainedHazards;
+        use rune_render_core::damaged::retained::*;
+        use rune_render_core::damaged::*;
         #[path = "retained_tests.rs"]
         mod tests;
     }
@@ -105,7 +105,7 @@ mod damaged_suite {
     #[path = "damaged"]
     mod scroll_blit_mod {
         use crate::render::*;
-        use rune_render::damaged::*;
+        use rune_render_core::damaged::*;
         #[path = "scroll_blit_tests.rs"]
         mod tests;
     }
@@ -114,7 +114,7 @@ mod damaged_suite {
 #[path = "draw"]
 mod draw_suite {
     use crate::render::*;
-    use rune_render::draw::*;
+    use rune_render_core::draw::*;
     mod compact_glyph_lcd_tests;
     mod compact_glyph_tests;
     #[cfg(not(target_arch = "wasm32"))]
@@ -125,7 +125,7 @@ mod draw_suite {
 
     #[path = "."]
     mod ground_mod {
-        use rune_render::draw::ground::*;
+        use rune_render_core::draw::ground::*;
         #[path = "ground_tests.rs"]
         mod ground_tests;
     }
@@ -135,7 +135,8 @@ mod draw_suite {
 #[path = "."]
 mod dxbc_suite {
     use crate::render::*;
-    use rune_render::dxbc::*;
+    use rune_render_core::dxbc::*;
+    use rune_render_fx::fx_passes::*;
     #[path = "dxbc_layers_tests.rs"]
     mod layers_tests;
     #[path = "dxbc_tests.rs"]
@@ -151,7 +152,7 @@ mod effect_warm_suite {
 
     use crate::machine::Effects;
     use crate::render::*;
-    use rune_render::effect_warm::*;
+    use rune_render_fx::effect_warm::*;
     #[path = "effect_warm_tests.rs"]
     mod tests;
 }
@@ -161,8 +162,8 @@ mod element_shader_suite {
     use std::mem::size_of;
 
     use crate::render::*;
-    use rune_render::element_shader::abi::{UniformBlock, build_base, build_pipeline};
-    use rune_render::element_shader::*;
+    use rune_render_core::element_shader::abi::{UniformBlock, build_base, build_pipeline};
+    use rune_render_core::element_shader::*;
     mod prewarm_pending_tests;
     mod tests;
     mod textures_tests;
@@ -173,7 +174,7 @@ mod element_shader_suite {
 #[path = "."]
 mod instance_suite {
     use crate::render::*;
-    use rune_render::instance::*;
+    use rune_render_core::instance::*;
     #[path = "instance/place_tests.rs"]
     mod place_tests;
 }
@@ -185,7 +186,7 @@ mod layers_suite {
     use crate::pixels::ImageAtlas;
     use crate::render::*;
     use crate::text::Atlas;
-    use rune_render::layers::*;
+    use rune_render_fx::layers::*;
 
     #[path = "../runtime/layer_cache_tests.rs"]
     mod cache_tests;
@@ -222,8 +223,8 @@ mod layers_suite {
     #[path = "layers"]
     mod descriptor_mod {
         use crate::render::*;
-        use rune_render::layers::descriptor::*;
-        use rune_render::layers::*;
+        use rune_render_fx::layers::descriptor::*;
+        use rune_render_fx::layers::*;
         #[path = "descriptor_tests.rs"]
         mod tests;
     }
@@ -233,8 +234,8 @@ mod layers_suite {
         use crate::pixels::ImageAtlas;
         use crate::render::*;
         use crate::text::Atlas;
-        use rune_render::layers::scan::*;
-        use rune_render::layers::*;
+        use rune_render_fx::layers::scan::*;
+        use rune_render_fx::layers::*;
         #[path = "scan_tests.rs"]
         mod tests;
     }
@@ -245,9 +246,9 @@ mod layers_suite {
         use std::ops::Range;
 
         use crate::render::*;
-        use rune_render::layers::plan::{Layer, Planned, bucket_of, rect_of};
-        use rune_render::layers::tiles::*;
-        use rune_render::layers::*;
+        use rune_render_fx::layers::plan::{Layer, Planned, bucket_of, rect_of};
+        use rune_render_fx::layers::tiles::*;
+        use rune_render_fx::layers::*;
         #[path = "tiles_tests.rs"]
         mod tests;
     }
@@ -256,7 +257,7 @@ mod layers_suite {
 #[path = "."]
 pub(crate) mod metallib_suite {
     use crate::render::*;
-    use rune_render::metallib::*;
+    use rune_render_core::metallib::*;
     #[path = "metallib_tests.rs"]
     pub(crate) mod tests;
 }
@@ -265,7 +266,7 @@ pub(crate) mod metallib_suite {
 mod outlines_suite {
     use crate::render::*;
     use crate::text::Atlas;
-    use rune_render::outlines::*;
+    use rune_render_core::outlines::*;
     use rune_staging::Staging;
     #[path = "texture_limit_tests.rs"]
     mod texture_limit_tests;
@@ -274,13 +275,13 @@ mod outlines_suite {
 #[path = "pass"]
 mod pass_suite {
     use crate::render::*;
-    use rune_render::pass::*;
+    use rune_render_core::pass::*;
 
     #[path = "."]
     mod blit_mod {
         use crate::render::*;
-        use rune_render::pass::blit::*;
-        use rune_render::pass::*;
+        use rune_render_core::pass::blit::*;
+        use rune_render_core::pass::*;
         #[path = "blit_tests.rs"]
         mod tests;
     }
@@ -289,8 +290,8 @@ mod pass_suite {
     #[path = "."]
     mod split_mod {
         use crate::render::*;
-        use rune_render::pass::blit::{BackdropCopyMode, BackdropCopyPath};
-        use rune_render::pass::*;
+        use rune_render_core::pass::blit::{BackdropCopyMode, BackdropCopyPath};
+        use rune_render_core::pass::*;
         #[path = "split_tests.rs"]
         mod tests;
     }
@@ -299,7 +300,7 @@ mod pass_suite {
 #[path = "pipelines"]
 mod pipelines_suite {
     use crate::render::*;
-    use rune_render::pipelines::*;
+    use rune_render_core::pipelines::*;
 
     #[path = "."]
     mod cache_mod {
@@ -310,7 +311,7 @@ mod pipelines_suite {
         };
 
         use crate::render::*;
-        use rune_render::pipelines::cache::*;
+        use rune_render_core::pipelines::cache::*;
         #[path = "cache_tests.rs"]
         mod tests;
     }
@@ -322,7 +323,7 @@ mod pipelines_suite {
         use std::time::Duration;
 
         use crate::render::*;
-        use rune_render::pipelines::vulkan_cache::*;
+        use rune_render_core::pipelines::vulkan_cache::*;
         #[path = "vulkan_cache_tests.rs"]
         mod tests;
     }
@@ -338,7 +339,7 @@ mod residency_suite {
     use crate::pixels::ImageAtlas;
     use crate::render::*;
     use crate::text::Atlas;
-    use rune_render::residency::*;
+    use rune_render_core::residency::*;
     #[path = "residency/gpu_resources_tests.rs"]
     mod gpu_resources_tests;
     #[path = "residency/layer_pools_tests.rs"]
@@ -351,7 +352,7 @@ mod shader_check_suite {
 
     use crate::machine::{Attempt, Effects, Seq};
     use crate::render::*;
-    use rune_render::shader_check::*;
+    use rune_render_core::shader_check::*;
     #[path = "shader_check_tests.rs"]
     mod tests;
 }
@@ -365,8 +366,8 @@ mod upload_suite {
     use crate::pixels::ImageAtlas;
     use crate::render::*;
     use crate::text::{ATLAS_SIZE, Atlas};
-    use rune_render::BatchBind;
-    use rune_render::upload::*;
+    use rune_render_core::BatchBind;
+    use rune_render_core::upload::*;
     use rune_staging::Staging;
     #[cfg(not(target_arch = "wasm32"))]
     mod atlas_growth_tests;

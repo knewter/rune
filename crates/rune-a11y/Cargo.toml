@@ -1,0 +1,34 @@
+[package]
+name = "rune-a11y"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Rune's owned accessibility tree, text navigation, long-text range model, and native macOS, Windows, Linux, and Android accessibility bridges."
+
+[features]
+default = []
+# Native Android TalkBack (`AccessibilityNodeProvider`) bridge (`rune_a11y::android`),
+# compiled only on Android directly over `rune_core::android_ffi` JNI 1.6 bindings.
+android = []
+# Native Linux/Unix AT-SPI2 D-Bus bridge (`rune_a11y::linux`), compiled on desktop Unix targets.
+linux = ["dep:rune-dbus"]
+# Native macOS NSAccessibility bridge (`rune_a11y::macos`), compiled only on macOS.
+macos = ["dep:rune-objc"]
+# Native Windows UI Automation bridge (`rune_a11y::windows`), compiled only on Windows.
+windows = ["dep:rune-win32"]
+
+[dependencies]
+rune-core = { workspace = true }
+rune-text-types = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rune-objc = { workspace = true, features = ["app-kit", "foundation"], optional = true }
+
+[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
+rune-dbus = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rune-win32 = { workspace = true, optional = true }
+
+[lints]
+workspace = true

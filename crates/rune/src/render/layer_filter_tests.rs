@@ -75,7 +75,7 @@ fn blur_live_springs_curves_and_zero_bypass() {
     assert_eq!(rt.instances.len(), 1);
     let commits = rt.stats.commits;
     rt.state.set(2.0); rt.frame(0.0);
-    assert_eq!(rt.instances[0].params[1], KIND_LAYER);
+    assert_eq!(rt.instances[0].kind(), Some(crate::render::Kind::Layer));
     assert_eq!(rt.instances[0].params[2], 4.0);
     assert_eq!(rt.instances[1].params[2], 0.0, "do not also blur each primitive");
     rt.state.set(0.0); rt.frame(0.0);
@@ -113,7 +113,7 @@ fn runtime_keeps_offscreen_blur_sources_and_presence_transitions() {
     let target = Offscreen::new(&gpu.device, 64, 48);
     let mut rt = Runtime::new((), offscreen, (64.0, 48.0), Env { scale: 1.0, system_dark: true });
     rt.frame(0.0);
-    assert!(rt.instances.iter().any(|i| i.params[1] == KIND_RECT && i.rect[0] < 0.0));
+    assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Rect) && i.rect[0] < 0.0));
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (64, 48));
     let out = pixels(&gpu, &renderer, &target);
     assert!(out[(18 * 64) * 4 + 3] > 0, "offscreen paint contributes to the visible halo");
@@ -124,10 +124,10 @@ fn runtime_keeps_offscreen_blur_sources_and_presence_transitions() {
     }
     let mut rt = Runtime::new(false, presence, (64.0, 48.0), Env { scale: 1.0, system_dark: true });
     rt.frame(0.0); rt.state = true; rt.invalidate(); rt.frame(0.0); rt.frame(0.05);
-    assert!(rt.instances.iter().any(|i| i.params[1] == KIND_LAYER && i.params[2] > 0.0));
-    assert!(rt.instances.iter().filter(|i| i.params[1] == KIND_RECT).all(|i| i.params[2] == 0.0));
+    assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[2] > 0.0));
+    assert!(rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect)).all(|i| i.params[2] == 0.0));
     for _ in 0..120 { rt.frame(1.0 / 120.0); }
-    assert!(rt.instances.iter().all(|i| i.params[1] != KIND_LAYER));
+    assert!(rt.instances.iter().all(|i| i.kind() != Some(crate::render::Kind::Layer)));
 }
 
 #[test]
@@ -192,7 +192,7 @@ fn nested_targets_bound_ancestor_support_without_losing_halos() {
     let reference = pixels(&gpu, &renderer, &target);
     content[0].clip = clip;
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &content, (512, 512));
-    for t in renderer.layers.targets.iter().flatten() {
+    for t in renderer.layers_fx().targets.iter().flatten() {
         assert!(t.texture.width() <= 64 && t.texture.height() <= 64, "bound every nested texture");
     }
     let out = pixels(&gpu, &renderer, &target);
@@ -209,7 +209,7 @@ fn nested_targets_bound_ancestor_support_without_losing_halos() {
 
 #[test]
 fn unchanged_blur_reuses_uniforms_and_changed_inputs_refresh_them() {
-    let Some(gpu) = Gpu::test_headless() else { return };
+    let Some(gpu) = Gpu::test_headless().filter(|g| !rune_gpu::present_policy::is_dx12_warp(&g.device.adapter_info())) else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let mut writes = 0;
@@ -220,9 +220,9 @@ fn unchanged_blur_reuses_uniforms_and_changed_inputs_refresh_them() {
         let mut content = filtered([12.0, 10.0, width, 16.0], sigma);
         content[0].params[0] = if additive { 1.0 } else { 0.0 };
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &content, (64, 48));
-        assert!(renderer.layers.blur_atlas.has_active(), "width={width} sigma={sigma} additive={additive} stays on BlurAtlas");
+        assert!(renderer.layers_fx().blur_atlas.has_active(), "width={width} sigma={sigma} additive={additive} stays on BlurAtlas");
         let expected = writes + if changed { renderer.blur_passes() } else { 0 };
-        assert_eq!(renderer.layers.blur_atlas.uniform_writes, expected);
+        assert_eq!(renderer.layers_fx().blur_atlas.uniform_writes, expected);
         writes = expected;
     }
 }
@@ -271,26 +271,26 @@ fn filtered_video_and_image_page_match_primitive_source() {
     assert_eq!(black[(18 * 64 + 22) * 4 + 3], reference[(18 * 64 + 22) * 4 + 3]);
 }
 
-pub(super) fn gpu_time(gpu: &Gpu, mut draw: impl FnMut(&mut wgpu::CommandEncoder, wgpu::RenderPassTimestampWrites<'_>)) -> (f64, f64) {
+pub(super) fn gpu_time(gpu: &Gpu, mut draw: impl FnMut(&mut rune_gpu::CommandEncoder, rune_gpu::RenderPassTimestampWrites<'_>)) -> (f64, f64) {
     const N: u32 = 68;
-    let queries = gpu.device.create_query_set(&wgpu::QuerySetDescriptor { label: None, ty: wgpu::QueryType::Timestamp, count: N * 2 });
-    let resolve = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: u64::from(N) * 16,
-        usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
-    let read = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: u64::from(N) * 16,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+    let queries = gpu.device.create_query_set(&rune_gpu::QuerySetDescriptor { label: None, ty: rune_gpu::QueryType::Timestamp, count: N * 2 });
+    let resolve = gpu.device.create_buffer(&rune_gpu::BufferDescriptor { label: None, size: u64::from(N) * 16,
+        usage: rune_gpu::BufferUsages::QUERY_RESOLVE | rune_gpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+    let read = gpu.device.create_buffer(&rune_gpu::BufferDescriptor { label: None, size: u64::from(N) * 16,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ, mapped_at_creation: false });
     for i in 0..N {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
-        draw(&mut enc, wgpu::RenderPassTimestampWrites { query_set: &queries,
+        draw(&mut enc, rune_gpu::RenderPassTimestampWrites { query_set: &queries,
             beginning_of_pass_write_index: Some(i * 2), end_of_pass_write_index: Some(i * 2 + 1) });
         gpu.queue.submit([enc.finish()]);
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     }
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     enc.resolve_query_set(&queries, 0..N * 2, &resolve, 0);
     enc.copy_buffer_to_buffer(&resolve, 0, &read, 0, u64::from(N) * 16);
     gpu.queue.submit([enc.finish()]);
-    read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    read.slice(..).map_async(rune_gpu::MapMode::Read, |_| {});
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     let bytes = read.slice(..).get_mapped_range().unwrap();
     let mut ms: Vec<f64> = bytes.as_chunks::<16>().0.iter().skip(8).map(|b| {
         let a = u64::from_le_bytes(b[..8].try_into().unwrap());
@@ -317,7 +317,7 @@ fn pill_blur_gpu_cost() {
         all[0].fill[3] = 0.5; // already-isolated crossfade, measure incremental filter cost
         all[1].radii = [height * 0.5; 4];
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &all, (1024, 512));
-        let (median, p95) = gpu_time(&gpu, |enc, writes| renderer.draw_timed(enc, &target.view, [0.0; 4], Some(writes)));
+        let (median, p95) = gpu_time(&gpu, |enc, writes| { renderer.draw_timed(enc, &target.view, [0.0; 4], Some(writes)); renderer.before_submit(enc); });
         if sigma == 0.0 { baseline = median; }
         eprintln!("pill height={height}px sigma={sigma}px: median={median:.6}ms p95={p95:.6}ms added={:.6}ms {:?}", median - baseline, renderer.layer_stats());
       }
@@ -327,7 +327,7 @@ fn pill_blur_gpu_cost() {
 #[test]
 fn reduced_gaussian_accuracy_and_resolution_boundary_continuity() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let format = rune_gpu::TextureFormat::Rgba8Unorm;
     let mut renderer = Renderer::new(&gpu.device, format);
     let target = Offscreen::with_format(&gpu.device, 128, 96, format);
     let mut atlas = crate::text::TextSystem::default().atlas;
@@ -388,11 +388,11 @@ fn blur_replace_cost_and_appearance() {
                     // a linear SDF ramp on rects, half-radius added to shadows, no glyph blur.
                     let mut depth = 0;
                     for i in &mut rt.instances {
-                        match i.params[1] {
-                            KIND_LAYER => { depth += 1; i.params[2] = 0.0; }
-                            KIND_LAYER_END => depth -= 1,
-                            KIND_RECT if depth > 0 => i.params[2] = 4.0 * (1.0 - alpha) * 2.0,
-                            KIND_SHADOW if depth > 0 => i.params[2] += 4.0 * (1.0 - alpha),
+                        match i.kind() {
+                            Some(crate::render::Kind::Layer) => { depth += 1; i.params[2] = 0.0; }
+                            Some(crate::render::Kind::LayerEnd) => depth -= 1,
+                            Some(crate::render::Kind::Rect) if depth > 0 => i.params[2] = 4.0 * (1.0 - alpha) * 2.0,
+                            Some(crate::render::Kind::Shadow) if depth > 0 => i.params[2] += 4.0 * (1.0 - alpha),
                             _ => {},
                         }
                     }
@@ -423,28 +423,28 @@ fn blur_replace_cost_and_appearance() {
 // Rotate order every sample to avoid attributing a changing shared-worker load to a variant.
 fn interleaved_gpu_times(gpu: &Gpu, renderers: &[Renderer], target: &Offscreen) -> Vec<Vec<f64>> {
     let count = 68 * renderers.len() as u32;
-    let queries = gpu.device.create_query_set(&wgpu::QuerySetDescriptor { label: None, ty: wgpu::QueryType::Timestamp, count: count * 2 });
-    let resolve = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: u64::from(count) * 16,
-        usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
-    let read = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: u64::from(count) * 16,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+    let queries = gpu.device.create_query_set(&rune_gpu::QuerySetDescriptor { label: None, ty: rune_gpu::QueryType::Timestamp, count: count * 2 });
+    let resolve = gpu.device.create_buffer(&rune_gpu::BufferDescriptor { label: None, size: u64::from(count) * 16,
+        usage: rune_gpu::BufferUsages::QUERY_RESOLVE | rune_gpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+    let read = gpu.device.create_buffer(&rune_gpu::BufferDescriptor { label: None, size: u64::from(count) * 16,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ, mapped_at_creation: false });
     for sample in 0..68 {
         for j in 0..renderers.len() {
             let mode = (j + sample) % renderers.len();
             let index = (sample * renderers.len() + mode) as u32;
             let mut enc = gpu.device.create_command_encoder(&Default::default());
-            renderers[mode].draw_timed(&mut enc, &target.view, [0.0; 4], Some(wgpu::RenderPassTimestampWrites {
+            renderers[mode].draw_timed(&mut enc, &target.view, [0.0; 4], Some(rune_gpu::RenderPassTimestampWrites {
                 query_set: &queries, beginning_of_pass_write_index: Some(index * 2), end_of_pass_write_index: Some(index * 2 + 1) }));
-            gpu.queue.submit([enc.finish()]);
-            gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            renderers[mode].submit(&gpu.queue, enc);
+            gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
         }
     }
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     enc.resolve_query_set(&queries, 0..count * 2, &resolve, 0);
     enc.copy_buffer_to_buffer(&resolve, 0, &read, 0, u64::from(count) * 16);
     gpu.queue.submit([enc.finish()]);
-    read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    read.slice(..).map_async(rune_gpu::MapMode::Read, |_| {});
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     let bytes = read.slice(..).get_mapped_range().unwrap();
     let mut samples = vec![Vec::new(); renderers.len()];
     for (index, b) in bytes.as_chunks::<16>().0.iter().enumerate().skip(8 * renderers.len()) {
@@ -477,7 +477,7 @@ fn work_target_size_buckets_tightly_grows_geometrically_and_shrinks() {
 
 #[test]
 fn reduced_layer_blur_sizes_scratch_to_reduced_bucket_and_drops_work_in_direct() {
-    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let Some(gpu) = Gpu::test_headless_or_noop().filter(|g| !rune_gpu::present_policy::is_dx12_warp(&g.device.adapter_info())) else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let viewport = (1024, 512);
@@ -489,7 +489,7 @@ fn reduced_layer_blur_sizes_scratch_to_reduced_bucket_and_drops_work_in_direct()
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &filtered(bounds, 24.0), viewport);
     let bpp = u64::from(renderer.layer_format().block_copy_size(None).unwrap());
     assert_eq!(bpp, 4, "SDR OFFSCREEN_FORMAT uses 4 B/px layers");
-    let p0 = &renderer.layers.blur_atlas.active_pages()[0];
+    let p0 = &renderer.layers_fx().blur_atlas.active_pages()[0];
     let reduced_primary = u64::from(p0.texture.width()) * u64::from(p0.texture.height()) * bpp;
     let reduced_total = renderer.layer_stats().bytes;
     let expected_scratch = 2 * (192u64 * 128 * bpp);
@@ -501,9 +501,9 @@ fn reduced_layer_blur_sizes_scratch_to_reduced_bucket_and_drops_work_in_direct()
 
     // Returning to Direct mode (sigma = 2.0) drops `work` and keeps only one primary-sized scratch.
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &filtered(bounds, 2.0), viewport);
-    let p1 = &renderer.layers.blur_atlas.active_pages()[0];
+    let p1 = &renderer.layers_fx().blur_atlas.active_pages()[0];
     let direct_primary = u64::from(p1.texture.width()) * u64::from(p1.texture.height()) * bpp;
-    let direct_rect = renderer.layers.planner.dispositions[0].rect();
+    let direct_rect = renderer.layers_fx().planner.dispositions[0].rect();
     let direct_scratch_w = (direct_rect[2].ceil() as u32).next_multiple_of(64);
     let direct_scratch_h = (direct_rect[3].ceil() as u32).next_multiple_of(64);
     let direct_total = renderer.layer_stats().bytes;

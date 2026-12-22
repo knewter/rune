@@ -12,11 +12,11 @@ mod lost {
         let _prewarm = crate::render::lock_prewarm_for_test();
         discard();
         let gpu = Gpu::test_noop();
-        let renderer = Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+        let renderer = Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
         assert!(!gpu.is_lost());
         gpu.device.destroy();
         // wgpu loses a destroyed device once its queues drain, when the device next maintains itself.
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).ok();
         assert!(gpu.is_lost(), "the device's lost callback marks it");
         park(gpu, renderer, PARKED);
         assert!(take().is_none(), "a lost device waits for no surface");
@@ -31,18 +31,18 @@ mod warm_renderer {
     fn warm_renderer_transfers_across_threads_and_rejects_surfaces() {
         let Some(gpu) = Gpu::test_headless_or_noop() else { return };
         let device = gpu.device.clone();
-        let warm = std::thread::spawn(move || Renderer::new_warm(&device, wgpu::TextureFormat::Bgra8Unorm))
+        let warm = std::thread::spawn(move || Renderer::new_warm(&device, rune_gpu::TextureFormat::Bgra8Unorm))
             .join()
             .expect("warm thread");
         let renderer = Renderer::from_warm(warm);
-        assert_eq!(renderer.format(), wgpu::TextureFormat::Bgra8Unorm);
+        assert_eq!(renderer.format(), rune_gpu::TextureFormat::Bgra8Unorm);
 
         #[cfg(not(target_os = "macos"))]
         {
             let warm = renderer.into_warm().expect("new renderer has no native surface renderer");
-            #[cfg_attr(not(feature = "media"), allow(unused_mut))]
+            #[cfg_attr(not(feature = "native-surface"), allow(unused_mut))]
             let mut renderer = std::thread::spawn(move || Renderer::from_warm(warm)).join().expect("attach thread");
-            #[cfg(feature = "media")]
+            #[cfg(feature = "native-surface")]
             {
                 use crate::native_surface::{ByteFrame, ColorInfo, Format, ImageFilter, NativeSurface, SurfaceDraw, SurfaceFit, SurfacePlace};
                 let surface = NativeSurface::new();
@@ -60,11 +60,11 @@ mod warm_renderer {
                     .unwrap();
                 renderer.prepare_surfaces(&gpu.device, &gpu.queue, &[draw], (16, 16));
                 assert!(renderer.into_warm().is_none(), "renderer with native surfaces must not convert to WarmRenderer");
-                let mut direct = Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+                let mut direct = Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
                 assert!(direct.surface_texture(&gpu.device, &gpu.queue, &NativeSurface::new()).unwrap().is_none());
                 assert!(direct.into_warm().is_none(), "renderer with surface_importer must not convert to WarmRenderer");
             }
-            #[cfg(not(feature = "media"))]
+            #[cfg(not(feature = "native-surface"))]
             assert!(renderer.into_warm().is_some(), "renderer without media stays convertible to WarmRenderer");
         }
     }
@@ -544,7 +544,7 @@ mod shutdown_machine {
             }
         }
     }
-    impl Clock for Arc<WatchedClock> {
+    impl Clock for WatchedClock {
         fn now(&self) -> Instant {
             let mut at = self.at.lock().unwrap();
             at.1 = true;

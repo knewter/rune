@@ -9,16 +9,16 @@ fn naive_merge(old_order: &[NodeId], new_ids: &[NodeId], keep_removed: &HashSet<
     let mut ni = 0;
     for &old in old_order {
         if new_set.contains(&old) {
-            while ni < new_ids.len() && new_ids[ni] != old {
-                if !order.contains(&new_ids[ni]) {
-                    order.push(new_ids[ni]);
+            if !order.contains(&old) {
+                while ni < new_ids.len() && new_ids[ni] != old {
+                    if !order.contains(&new_ids[ni]) {
+                        order.push(new_ids[ni]);
+                    }
+                    ni += 1;
                 }
+                order.push(old);
                 ni += 1;
             }
-            if !order.contains(&old) {
-                order.push(old);
-            }
-            ni += 1;
         } else if keep_removed.contains(&old) {
             order.push(old);
         }
@@ -252,7 +252,7 @@ fn parallel_horizontal_container_caps_nested_deficit_by_tallest_sibling() {
     let (deficit, moving, _) = nested::compute_nested_growth_deficit(
         &rt.tree.nodes,
         rt.core().commit.memo.present_len,
-        &rt.commit.layout,
+        rt.geom(),
         &rt.commit.virtuals,
         &rt.motion,
         |nid| rt.core().is_exiting(nid),
@@ -410,7 +410,7 @@ fn exiting_scroll_subtree_with_active_nested_growth_survives_layout_compaction_t
     let (deficit_before, moving_before, _) = nested::compute_nested_growth_deficit(
         &rt.tree.nodes,
         rt.core().commit.memo.present_len,
-        &rt.commit.layout,
+        rt.geom(),
         &rt.commit.virtuals,
         &rt.motion,
         |nid| rt.core().is_exiting(nid),
@@ -447,7 +447,7 @@ fn exiting_scroll_subtree_with_active_nested_growth_survives_layout_compaction_t
     let (deficit_after, moving_after, _) = nested::compute_nested_growth_deficit(
         &rt.tree.nodes,
         present_len,
-        &rt.commit.layout,
+        rt.geom(),
         &rt.commit.virtuals,
         &rt.motion,
         |nid| rt.core().is_exiting(nid),
@@ -515,7 +515,7 @@ fn panel_switch_nested_outer_and_inner_growth_survives_slot_recycling_and_preser
             1 => row()
                 .key("panel-b")
                 .w_full()
-                .children((0..300).map(|i| row().key(format!("pb{i}")).size(10.0, 1.0))),
+                .children((0..360).map(|i| row().key(format!("pb{i}")).size(10.0, 1.0))),
             _ => row()
                 .key("panel-c")
                 .w_full()
@@ -538,8 +538,8 @@ fn panel_switch_nested_outer_and_inner_growth_survives_slot_recycling_and_preser
     });
     rt.frame(0.0);
 
-    // Switch panel A (~400 nodes) -> panel B (300 horizontal rows, keeping live*4 > 1024 so
-    // sparse compaction does not clear the free list after freeing panel A's slots) ->
+    // Switch panel A (~400 nodes) -> panel B (360 horizontal rows, keeping live*3 > 1024 and
+    // peak 400 + 361 <= 1024 so active compaction does not clear the free list after freeing panel A's slots) ->
     // panel C (420 horizontal rows, guaranteeing panel A's retired `col()` SlotIds are recycled
     // by live `row()` nodes under both LayoutStore and baseline-taffy while panel A still fades).
     for next_panel in [1u8, 2] {
@@ -573,13 +573,13 @@ fn panel_switch_nested_outer_and_inner_growth_survives_slot_recycling_and_preser
     assert!(!nested::node_stacks_vertically(&rt.commit.layout, h_node), "retired row() must preserve horizontal axis");
 
     let (v_def, v_mv, _) = nested::compute_nested_growth_deficit(
-        &rt.tree.nodes, present_len, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), v_idx,
+        &rt.tree.nodes, present_len, rt.geom(), &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), v_idx,
     );
     let (h_def, h_mv, _) = nested::compute_nested_growth_deficit(
-        &rt.tree.nodes, present_len, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), h_idx,
+        &rt.tree.nodes, present_len, rt.geom(), &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), h_idx,
     );
     let (outer_def, _, _) = nested::compute_nested_growth_deficit(
-        &rt.tree.nodes, present_len, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), outer_row_idx,
+        &rt.tree.nodes, present_len, rt.geom(), &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), outer_row_idx,
     );
     assert!(v_mv && (v_def - 100.0).abs() <= 1e-3, "retired col() must sum 60+40=100, not horizontal max 60, got {v_def}");
     assert!(h_mv && h_def.abs() <= 1e-3, "retired row() must cap parallel deficit at 0, got {h_def}");
@@ -640,10 +640,10 @@ fn nested_growth_deficit_exact_after_rest_trim_and_release_hidden_zero_capacity(
     let measure = |rt: &Runtime<State>| {
         let present = rt.core().commit.memo.present_len;
         let v = nested::compute_nested_growth_deficit(
-            &rt.tree.nodes, present, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), v_idx,
+            &rt.tree.nodes, present, rt.geom(), &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), v_idx,
         ).0;
         let h = nested::compute_nested_growth_deficit(
-            &rt.tree.nodes, present, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), h_idx,
+            &rt.tree.nodes, present, rt.geom(), &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), h_idx,
         ).0;
         (v, h)
     };
@@ -739,17 +739,221 @@ fn live_root_nested_growth_deficit_ignores_retired_tail_nodes() {
     // Even with `is_exiting = |_| false`, live-root clamping to `present_len` must exclude the
     // retired tail (`+80 pt`) and report only the live child stack (`+30 pt`).
     let (live_only, _, _) = nested::compute_nested_growth_deficit(
-        &rt.tree.nodes, present_len, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |_| false, live_wrap_idx,
+        &rt.tree.nodes, present_len, rt.geom(), &rt.commit.virtuals, &rt.motion, |_| false, live_wrap_idx,
     );
     assert!((live_only - 30.0).abs() <= 1e-3, "live root must ignore retired tail nodes, got {live_only}");
 
     let (unclamped, _, _) = nested::compute_nested_growth_deficit(
-        &rt.tree.nodes, rt.tree.nodes.len(), &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |_| false, live_wrap_idx,
+        &rt.tree.nodes, rt.tree.nodes.len(), rt.geom(), &rt.commit.virtuals, &rt.motion, |_| false, live_wrap_idx,
     );
     assert!((unclamped - 110.0).abs() <= 1e-3, "unclamped control must see retired tail under live-wrap, got {unclamped}");
 
     let (retired_own, _, _) = nested::compute_nested_growth_deficit(
-        &rt.tree.nodes, present_len, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |_| false, retired_stack_idx,
+        &rt.tree.nodes, present_len, rt.geom(), &rt.commit.virtuals, &rt.motion, |_| false, retired_stack_idx,
     );
     assert!((retired_own - 80.0).abs() <= 1e-3, "retired root must still scan its own retired subtree, got {retired_own}");
+}
+
+#[test]
+fn assume_old_present_drew_nothing_and_reenter_unseen_row_work_with_exiting_growth_rows() {
+    use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, Transition, col, el, text};
+    const ROW_FILL: Color = Color { r: 0.2, g: 0.4, b: 0.8, a: 1.0 };
+    struct State {
+        rows: Vec<u32>,
+        badge: u32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let fade = Transition::opacity().springs(rune_motion::SpringPair {
+            enter: Spring::new(0.4, 0.0),
+            exit: Spring::new(0.4, 0.0),
+        });
+        col()
+            .key("root")
+            .size(300.0, 200.0)
+            .child(text(format!("badge {}", s.badge)).key("badge").h(20.0))
+            .child(
+                col()
+                    .key("vp")
+                    .size(300.0, 180.0)
+                    .scroll(ScrollSpec::default())
+                    .child(
+                        col()
+                            .key("list")
+                            .w_full()
+                            .growth(GrowthSpec::default())
+                            .virtualize(30.0)
+                            .children(s.rows.iter().map(|&id| {
+                                el().key(format!("r{id}"))
+                                    .w_full()
+                                    .h(30.0)
+                                    .fill(ROW_FILL)
+                                    .transition(fade)
+                                    .child(text(format!("Row {id}")))
+                            })),
+                    ),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        State { rows: (0..40).collect(), badge: 0 },
+        view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_system_reduced_motion(false);
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let list_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let r1_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("r1")).unwrap().id;
+    // Collect two mounted offscreen overscan rows that drew nothing last frame:
+    // one to remove on a non-replacing churn commit, one to re-enter on a view-replacing filter.
+    let mut dn = Vec::new();
+    rt.core().drew_nothing_into(&mut dn);
+    let offscreen: Vec<(NodeId, u32)> = rt
+        .tree
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|&(i, n)| {
+            dn.get(i).copied().unwrap_or(false)
+                && n.key.as_deref().is_some_and(|k| k.starts_with('r'))
+        })
+        .map(|(_, n)| (n.id, n.key.as_deref().unwrap()[1..].parse::<u32>().unwrap()))
+        .collect();
+    assert!(offscreen.len() >= 2, "expected at least 2 mounted offscreen overscan rows, got {offscreen:?}");
+    let (off_drop_id, off_drop_num) = offscreen[0];
+    let (off_keep_id, off_keep_num) = offscreen[1];
+
+    // 1. Non-replacing churn: remove visible r1 and unseen offscreen row.
+    rt.update(|s, tx| {
+        s.rows.retain(|&id| id != 1 && id != off_drop_num);
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+
+    assert!(!rt.scene.exiting().is_empty(), "visible removed row r1 must keep scene.exiting() non-empty");
+    let stack = rt.motion.stacks.get(&list_id).expect("growth stack present");
+    assert!(stack.closing.contains_key(&r1_id), "visible leaving row r1 must enter stack.closing");
+    assert!(
+        !stack.closing.contains_key(&off_drop_id),
+        "unseen offscreen leaving row must not hold closing space via drew_nothing"
+    );
+    assert_eq!(
+        rt.core().commit.apply_scratch.unseen_ids.capacity(),
+        0,
+        "non-replaced churn commit must never allocate unseen_ids HashSet"
+    );
+
+    // 2. Follow-up commit while scene.exiting() is active exercises assume_old_present on staying spans.
+    rt.update(|s, tx| {
+        s.badge = 1;
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.scene.exiting().is_empty(), "exit still active across follow-up commit");
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    assert_eq!(rt.core().commit.apply_scratch.unseen_ids.capacity(), 0);
+
+    // 3. View-replacing filter drops every visible row while keeping mounted unseen row `off_keep_num`:
+    // `any_replaced` populates `unseen_ids` and `reenter_unseen_row` transitions `off_keep_id` to Entering.
+    assert_eq!(rt.scene.phase(off_keep_id), Some(PresencePhase::Present));
+    rt.update(|s, tx| {
+        s.rows = (off_keep_num..40).collect();
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        matches!(rt.scene.phase(off_keep_id), Some(PresencePhase::Entering)),
+        "surviving previously-unseen row must re-enter as Entering on replaced_view(), got {:?}",
+        rt.scene.phase(off_keep_id)
+    );
+    assert!(
+        rt.core().commit.apply_scratch.entering_ids.contains(&off_keep_id),
+        "re-entered row must be tracked in entering_ids"
+    );
+}
+
+#[test]
+fn merge_growth_order_keeps_closing_row_in_place_after_upward_reorder() {
+    let ids = |xs: &[u64]| xs.iter().copied().map(NodeId).collect::<Vec<_>>();
+    let mut order = Vec::new();
+    let mut order_seen = HashSet::default();
+    let mut check = |label: &str,
+                     old_raw: &[u64],
+                     new_raw: &[u64],
+                     kept_raw: &[u64],
+                     want_raw: &[u64],
+                     want_prev: &[(u64, Option<u64>)]| {
+        let old_order = ids(old_raw);
+        let new_ids = ids(new_raw);
+        let new_set: HashSet<NodeId> = new_ids.iter().copied().collect();
+        let keep_set: HashSet<NodeId> = kept_raw.iter().copied().map(NodeId).collect();
+        let mut seen_prev = Vec::new();
+        merge_growth_order(&old_order, &new_ids, &new_set, &mut order, &mut order_seen, |id, prev| {
+            seen_prev.push((id, prev));
+            keep_set.contains(&id)
+        });
+        let want = ids(want_raw);
+        let want_prev: Vec<_> = want_prev.iter().map(|&(id, prev)| (NodeId(id), prev.map(NodeId))).collect();
+        assert_eq!(order, want, "{label}");
+        assert_eq!(seen_prev, want_prev, "{label}: on_removed predecessor");
+        assert_eq!(naive_merge(&old_order, &new_ids, &keep_set), want, "{label}: naive oracle");
+        assert!(order_seen.is_empty(), "{label}: scratch set cleared");
+    };
+    check("below threshold: upward swap before removed row", &[1, 2, 3, 4], &[2, 1, 4], &[3], &[2, 1, 3, 4], &[(3, Some(1))]);
+    check("below threshold: interleaved upward reorder", &[1, 3, 2, 4], &[2, 1, 4], &[3], &[2, 1, 3, 4], &[(3, Some(1))]);
+    check("boundary (old + new == 8) with duplicate in new_ids", &[1, 2, 3, 4], &[2, 1, 2, 4], &[3], &[2, 1, 3, 4], &[(3, Some(1))]);
+    check("above threshold (> 8): upward swap before removed row", &[1, 2, 3, 4, 5], &[2, 1, 4, 5], &[3], &[2, 1, 3, 4, 5], &[(3, Some(1))]);
+    check("above threshold (> 8): interleaved with two removed rows", &[1, 3, 2, 5, 4, 6], &[2, 1, 4, 6], &[3, 5], &[2, 1, 3, 5, 4, 6], &[(3, Some(1)), (5, Some(3))]);
+}
+
+#[test]
+fn growth_stack_upward_reorder_with_removal_keeps_closing_gap_above_tail_rows() {
+    use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, Transition, col, el};
+    use rune_motion::SpringPair;
+
+    struct State {
+        rows: Vec<u32>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let fade = Transition::opacity().springs(SpringPair {
+            enter: Spring::new(0.4, 0.0),
+            exit: Spring::new(0.4, 0.0),
+        });
+        col().key("root").size(300.0, 240.0).child(
+            col().key("list").w_full().growth(GrowthSpec::default()).children(s.rows.iter().map(|&id| {
+                el().key(format!("r{id}")).w_full().h(30.0).fill(Color::WHITE).transition(fade)
+            })),
+        )
+    }
+
+    let mut rt = Runtime::new(State { rows: vec![1, 2, 3, 4, 5] }, view, (300.0, 240.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+
+    let key_id = |rt: &Runtime<State>, k: &str| {
+        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id
+    };
+    let list_id = key_id(&rt, "list");
+    let [r1, r2, r3, r4, r5] = ["r1", "r2", "r3", "r4", "r5"].map(|k| key_id(&rt, k));
+
+    rt.update(|s, tx| {
+        s.rows = vec![2, 1, 4, 5];
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+
+    let motion = &rt.core().motion;
+    let stack = motion.stacks.get(&list_id).expect("growth stack present");
+    assert!(stack.closing.contains_key(&r3), "removed row r3 must stay in stack.closing");
+    assert_eq!(stack.order, [r2, r1, r3, r4, r5], "closing row r3 must remain above tail rows");
+    let top = |id| stack.presented_row_top(&stack.order, &motion.grows, id).expect("row in stack order");
+    assert!((top(r1) - 30.0).abs() <= 1e-3, "expected r1 at y=30, got {}", top(r1));
+    assert!((top(r3) - 60.0).abs() <= 1e-3, "expected closing r3 at y=60, got {}", top(r3));
+    assert!((top(r4) - 90.0).abs() <= 1e-3, "expected tail r4 below closing r3 at y=90, got {}", top(r4));
+    assert!((top(r5) - 120.0).abs() <= 1e-3, "expected tail r5 at y=120, got {}", top(r5));
 }

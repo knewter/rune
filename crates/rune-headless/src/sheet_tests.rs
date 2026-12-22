@@ -238,3 +238,129 @@ fn upward_drag_above_large_applies_rubber_band() {
     let visual = s.visual_drag_dy(m);
     assert!(visual < 0.0 && visual > -MAX_RUBBER_BAND, "expected top rubber band, got {visual}");
 }
+
+#[test]
+fn horizontal_safe_area_insets_and_sanitization() {
+    let cfg = SheetConfig::default();
+    let m = SheetMetrics::new((844.0, 390.0), [0.0, 18.0, 21.0, 59.0], 0.0);
+    assert_eq!(m.safe_top, 0.0);
+    assert_eq!(m.safe_right, 18.0);
+    assert_eq!(m.safe_bottom, 21.0);
+    assert_eq!(m.safe_left, 59.0);
+
+    let layout = m.layout(SheetDetent::Medium, &cfg);
+    assert_eq!(layout.content_left_padding, 59.0);
+    assert_eq!(layout.content_right_padding, 18.0);
+    assert_eq!(layout.content_bottom_padding, 21.0);
+
+    let bad = SheetMetrics::new((844.0, 390.0), [f32::INFINITY, f32::NAN, -5.0, -12.0], 0.0);
+    assert_eq!((bad.safe_top, bad.safe_right, bad.safe_bottom, bad.safe_left), (0.0, 0.0, 0.0, 0.0));
+    let bad_layout = bad.layout(SheetDetent::Medium, &cfg);
+    assert_eq!(
+        (bad_layout.content_left_padding, bad_layout.content_right_padding, bad_layout.content_bottom_padding),
+        (0.0, 0.0, 0.0)
+    );
+}
+
+#[test]
+fn directly_mutated_config_and_metrics_never_panic_or_invert() {
+    // `large_fraction` guards against corrupted `medium_fraction` and preserves `large >= lo`.
+    let mut cfg_nan = SheetConfig::default();
+    cfg_nan.medium_fraction = f32::NAN;
+    let cfg_nan = cfg_nan.large_fraction(0.2);
+    assert_eq!(cfg_nan.large_fraction, DEFAULT_MEDIUM_FRACTION);
+
+    let mut cfg_hi = SheetConfig::default();
+    cfg_hi.medium_fraction = 1.5;
+    let cfg_hi = cfg_hi.large_fraction(f32::NAN);
+    assert_eq!(cfg_hi.large_fraction, 0.95);
+
+    // Directly mutated non-finite / negative metrics and inverted fractions stay ordered and finite.
+    let mut bad_cfg = SheetConfig::default();
+    bad_cfg.medium_fraction = 0.9;
+    bad_cfg.large_fraction = 0.2;
+    bad_cfg.top_margin = f32::NAN;
+    let bad_metrics = SheetMetrics {
+        viewport_width: f32::NAN,
+        viewport_height: 800.0,
+        safe_top: f32::INFINITY,
+        safe_right: -10.0,
+        safe_bottom: f32::NAN,
+        safe_left: f32::NEG_INFINITY,
+        keyboard_inset: -20.0,
+    };
+    let layout = bad_metrics.layout(SheetDetent::Large, &bad_cfg);
+    assert_eq!(layout.max_height, 800.0);
+    assert!((layout.medium_height - 720.0).abs() < 0.01);
+    assert!((layout.large_height - 720.0).abs() < 0.01);
+    assert_eq!(layout.bottom_offset, 0.0);
+    assert_eq!(layout.content_left_padding, 0.0);
+    assert_eq!(layout.content_right_padding, 0.0);
+    assert_eq!(layout.content_bottom_padding, 0.0);
+    assert_eq!(SheetDetent::Medium.height(bad_metrics, &bad_cfg), layout.medium_height);
+    assert_eq!(SheetDetent::Large.height(bad_metrics, &bad_cfg), layout.large_height);
+
+    let nan_metrics = SheetMetrics {
+        viewport_width: 0.0,
+        viewport_height: f32::NAN,
+        safe_top: f32::MAX,
+        safe_right: 0.0,
+        safe_bottom: 0.0,
+        safe_left: 0.0,
+        keyboard_inset: f32::MAX,
+    };
+    let mut nan_cfg = SheetConfig::default();
+    nan_cfg.medium_fraction = f32::NAN;
+    nan_cfg.large_fraction = f32::INFINITY;
+    assert_eq!(nan_metrics.max_sheet_height(f32::MAX), 0.0);
+    assert_eq!(SheetDetent::Large.height(nan_metrics, &nan_cfg), 0.0);
+    let nan_layout = nan_metrics.layout(SheetDetent::Medium, &nan_cfg);
+    assert_eq!(nan_layout.medium_height, 0.0);
+    assert_eq!(nan_layout.large_height, 0.0);
+    assert_eq!(nan_layout.max_height, 0.0);
+}
+
+#[test]
+fn record_velocity_ignores_non_monotonic_timestamps() {
+    let mut s = SheetState::new();
+    let m = phone_metrics();
+    drop(s.open());
+    drop(s.step(SheetEvent::DragStart { metrics: m, now: 1.0 }));
+    drop(s.step(SheetEvent::DragMove { dy: 20.0, metrics: m, now: 1.02 }));
+    let v_before = match s.phase() {
+        SheetPhase::Dragging { velocity_y, .. } => velocity_y,
+        other => panic!("expected dragging, got {other:?}"),
+    };
+    assert!((v_before - 1000.0).abs() < 1e-2);
+    assert_eq!(s.last_time, 1.02);
+    assert_eq!(s.last_dy, 20.0);
+
+    // Backward and NaN timestamps (mapped to 0.0) must not rewind `last_time` or corrupt velocity.
+    drop(s.step(SheetEvent::DragMove { dy: 35.0, metrics: m, now: 0.5 }));
+    drop(s.step(SheetEvent::DragMove { dy: 40.0, metrics: m, now: f64::NAN }));
+    assert_eq!(s.last_time, 1.02);
+    assert_eq!(s.last_dy, 20.0);
+    let v_after = match s.phase() {
+        SheetPhase::Dragging { velocity_y, .. } => velocity_y,
+        other => panic!("expected dragging, got {other:?}"),
+    };
+    assert_eq!(v_after, v_before);
+    assert_eq!(s.record_velocity(50.0, f64::NAN, v_before), v_before);
+    assert_eq!(s.last_time, 1.02);
+}
+#[test]
+fn sheet_records_last_release_velocity_and_clears_on_cancel_or_open() {
+    let m = SheetMetrics::new((400.0, 800.0), [0.0; 4], 0.0);
+    let mut s = SheetState::new();
+    drop(s.open());
+    drop(s.step(SheetEvent::DragStart { metrics: m, now: 1.0 }));
+    drop(s.step(SheetEvent::DragMove { dy: 20.0, metrics: m, now: 1.04 }));
+    drop(s.step(SheetEvent::DragEnd { dy: 25.0, metrics: m, now: 1.06 }));
+    assert!(s.last_release_velocity() > 100.0 && s.last_release_velocity().is_finite());
+
+    drop(s.step(SheetEvent::DragStart { metrics: m, now: 2.0 }));
+    assert_eq!(s.last_release_velocity(), 0.0);
+    drop(s.step(SheetEvent::DragMove { dy: 20.0, metrics: m, now: 2.02 }));
+    drop(s.step(SheetEvent::DragCancel));
+    assert_eq!(s.last_release_velocity(), 0.0);
+}

@@ -1,15 +1,18 @@
 //! Keyboard reorder and cancel transitions for [`SortableState`].
 
 use rune::machine::Effects;
+use rune::{Key, KeyEvent};
 
 use super::announce::{
     format_cancel_announcement, format_direct_move_announcement, format_drop_announcement, format_kept_announcement,
     format_move_preview_announcement,
 };
 use super::labels::LabelsFn;
-use super::layout::{KeyboardStep, SortableLayout, reveal_for_target, step_keyboard_target};
+use super::layout::{KeyboardStep, SortableLayout, reveal_for_target, step_keyboard_target_allowed};
 use super::machine::SortableState;
-use super::types::{ReleaseGuard, SortableEffect, SortableMove, SortablePhase, SortableReveal, SortableTarget};
+use super::types::{
+    ReleaseGuard, SortableEffect, SortableKeyboardMode, SortableMove, SortablePhase, SortableReveal, SortableTarget,
+};
 
 impl SortableState {
     pub(super) fn step_keyboard_move(
@@ -17,11 +20,14 @@ impl SortableState {
         step: KeyboardStep,
         layout: &SortableLayout,
         labels: Option<&LabelsFn>,
+        allowed_groups: Option<&[bool]>,
     ) -> Effects<SortableEffect> {
         let SortablePhase::KeyboardLifted { item_label, from_group, from_index, target, .. } = &mut self.phase else {
             return Effects::none();
         };
-        let Some(next) = step_keyboard_target(layout, from_group.as_deref(), *from_index, target, step) else {
+        let Some(next) =
+            step_keyboard_target_allowed(layout, from_group.as_deref(), *from_index, target, step, allowed_groups)
+        else {
             return Effects::none();
         };
         if next == *target {
@@ -48,9 +54,12 @@ impl SortableState {
         step: KeyboardStep,
         layout: &SortableLayout,
         labels: Option<&LabelsFn>,
+        allowed_groups: Option<&[bool]>,
     ) -> Effects<SortableEffect> {
         let current = SortableTarget { group: group.clone(), index, gap: index, on_header: false };
-        let Some(next) = step_keyboard_target(layout, group.as_deref(), index, &current, step) else {
+        let Some(next) =
+            step_keyboard_target_allowed(layout, group.as_deref(), index, &current, step, allowed_groups)
+        else {
             return Effects::none();
         };
         let mv = SortableMove {
@@ -73,6 +82,7 @@ impl SortableState {
         &mut self,
         layout: &SortableLayout,
         labels: Option<&LabelsFn>,
+        allowed_groups: Option<&[bool]>,
     ) -> Effects<SortableEffect> {
         self.reset_drag_tracking();
         let prev = std::mem::replace(&mut self.phase, SortablePhase::Idle);
@@ -88,6 +98,18 @@ impl SortableState {
         };
         if mv.is_noop() {
             let msg = format_kept_announcement(&item_label, &target, layout, from_group.as_deref(), labels);
+            self.set_announcement(&msg);
+            return Effects::one(SortableEffect::Announce(msg));
+        }
+        let target_allowed = allowed_groups.is_none_or(|mask| {
+            layout
+                .groups
+                .iter()
+                .position(|g| g.id == target.group)
+                .is_some_and(|idx| mask.get(idx).copied().unwrap_or(false))
+        });
+        if !target_allowed {
+            let msg = format_cancel_announcement(&item_label, labels);
             self.set_announcement(&msg);
             return Effects::one(SortableEffect::Announce(msg));
         }
@@ -120,4 +142,62 @@ impl SortableState {
             }
         }
     }
+}
+
+pub(crate) enum LiftedKey {
+    Step(KeyboardStep),
+    PageUp,
+    PageDown,
+    Commit,
+    Cancel,
+}
+
+pub(crate) fn decode_lifted_key(ev: &KeyEvent, key_repeat: bool) -> Option<LiftedKey> {
+    let no_cmd_ctrl = !ev.mods.cmd && !ev.mods.ctrl;
+    let is_activate = ev.key == Key::Enter || matches!(&ev.key, Key::Text(t) if t == " ");
+    match &ev.key {
+        Key::Up if no_cmd_ctrl => Some(LiftedKey::Step(KeyboardStep::Up)),
+        Key::Down if no_cmd_ctrl => Some(LiftedKey::Step(KeyboardStep::Down)),
+        Key::PageUp if no_cmd_ctrl => Some(LiftedKey::PageUp),
+        Key::PageDown if no_cmd_ctrl => Some(LiftedKey::PageDown),
+        Key::Home => Some(LiftedKey::Step(KeyboardStep::Start)),
+        Key::End => Some(LiftedKey::Step(KeyboardStep::End)),
+        Key::Escape => Some(LiftedKey::Cancel),
+        _ if is_activate && !key_repeat => Some(LiftedKey::Commit),
+        _ => None,
+    }
+}
+
+pub(crate) fn alt_arrow_step(ev: &KeyEvent) -> Option<KeyboardStep> {
+    let alt_only = ev.mods.alt && !ev.mods.cmd && !ev.mods.ctrl;
+    match ev.key {
+        Key::Up if alt_only => Some(KeyboardStep::Up),
+        Key::Down if alt_only => Some(KeyboardStep::Down),
+        _ => None,
+    }
+}
+
+pub(crate) fn direct_arrow_step(ev: &KeyEvent, mode: SortableKeyboardMode, self_focused: bool) -> Option<KeyboardStep> {
+    if let Some(step) = alt_arrow_step(ev) {
+        return Some(step);
+    }
+    let bare = !ev.mods.alt && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.shift && !ev.mods.logo;
+    if mode == SortableKeyboardMode::DirectArrows && self_focused && bare {
+        return match ev.key {
+            Key::Up => Some(KeyboardStep::Up),
+            Key::Down => Some(KeyboardStep::Down),
+            _ => None,
+        };
+    }
+    None
+}
+
+pub(crate) fn is_lift_trigger(ev: &KeyEvent, mode: SortableKeyboardMode, key_repeat: bool) -> bool {
+    mode == SortableKeyboardMode::Standard
+        && !key_repeat
+        && !ev.mods.alt
+        && !ev.mods.cmd
+        && !ev.mods.ctrl
+        && !ev.mods.shift
+        && (ev.key == Key::Enter || matches!(&ev.key, Key::Text(t) if t == " "))
 }

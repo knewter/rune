@@ -38,9 +38,13 @@ fn raster_codec_features_are_default_on_and_opt_out_cleanly_across_manifests() {
 
     assert!(
         rune_manifest.contains(
-            r#"png = ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:png"]"#
+            r#"png = ["text-full", "rune-image/png", "rune-text/png", "rune-transfer/png", "dep:rune-codecs", "rune-host/png", "rune-shell/png", "rune-devtools/png"]"#
         ),
-        "rune `png` feature must forward to rune-image, rune-text, rune-transfer, and optional dep:png"
+        "rune `png` feature must forward to text-full, rune-image, rune-text, rune-transfer, and optional dep:rune-codecs"
+    );
+    assert!(
+        !rune_manifest.contains("dep:png"),
+        "rune manifest must not reintroduce optional dep:png"
     );
     assert!(
         !rune_manifest.contains("dep:image"),
@@ -48,14 +52,40 @@ fn raster_codec_features_are_default_on_and_opt_out_cleanly_across_manifests() {
     );
     for feat in ["jpeg", "gif", "webp", "bmp", "ico", "icc"] {
         assert!(
-            rune_manifest.contains(&format!(r#"{feat} = ["rune-image/{feat}"]"#)),
-            "rune `{feat}` feature must forward to `rune-image/{feat}`"
+            rune_manifest.contains(&format!(r#"{feat} = ["rune-image?/{feat}"]"#)),
+            "rune `{feat}` feature must forward to `rune-image?/{feat}`"
         );
     }
+    assert!(
+        !rune_default.contains(r#""jpeg-encode""#),
+        "rune default must not enable opt-in `jpeg-encode`: {rune_default}"
+    );
+    assert!(
+        !image_default.contains(r#""jpeg-encode""#),
+        "rune-image default must not enable opt-in `jpeg-encode`: {image_default}"
+    );
+    assert!(
+        rune_manifest.contains(r#"jpeg-encode = ["rune-image?/jpeg-encode"]"#),
+        "rune `jpeg-encode` feature must forward to `rune-image?/jpeg-encode`"
+    );
+    assert!(
+        rune_default.contains(r#""animated""#),
+        "rune default must include `animated`: {rune_default}"
+    );
+    assert!(
+        image_default.contains(r#""animated""#),
+        "rune-image default must include `animated`: {image_default}"
+    );
+    assert!(
+        rune_manifest
+            .lines()
+            .any(|line| line.trim() == r#"animated = ["rune-image?/animated"]"#),
+        "rune `animated` feature must forward to `rune-image?/animated`"
+    );
 
     assert!(
-        transfer_manifest.contains(r#"png = ["rune-image/png", "dep:png"]"#),
-        "rune-transfer `png` feature must wire directly to rune-image/png and dep:png without dep:image or arboard/image-data"
+        transfer_manifest.contains(r#"png = ["rune-image/png", "dep:rune-codecs"]"#),
+        "rune-transfer `png` feature must wire directly to rune-image/png and dep:rune-codecs without dep:png, dep:image, or arboard/image-data"
     );
     assert!(
         !transfer_manifest.contains("image-data"),
@@ -106,6 +136,48 @@ fn png_disabled_returns_unsupported_errors_for_tray_and_image_decode() {
     let contain_err = rune::raster_rgba_contain(&png, 16, 16, rune::ImageLimits::new())
         .expect_err("contain PNG must fail without `png` feature");
     assert!(contain_err.0.contains("`png`"), "expected `png` feature hint: {contain_err}");
+}
+
+#[cfg(feature = "png")]
+#[test]
+fn encode_png_rgba8_roundtrips_through_rune_reexport() {
+    let rgba: Vec<u8> = [
+        [255u8, 0, 128, 255],
+        [10, 20, 30, 128],
+        [0, 0, 0, 0],
+        [200, 150, 50, 0],
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let png = rune::encode_png_rgba8(2, 2, &rgba).expect("encode PNG RGBA8");
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let (info, format) = rune::probe_raster_with_format(&png, rune::ImageLimits::new())
+        .expect("probe encoded PNG");
+    assert_eq!(format, rune::RasterFormat::Png);
+    assert_eq!(info.encoded_size, [2, 2]);
+    assert_eq!(info.upright_size, Some([2, 2]));
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let (cw, ch, contain) =
+            rune::raster_rgba_contain(&png, 4, 4, rune::ImageLimits::new())
+                .expect("contain decode encoded PNG");
+        assert_eq!((cw, ch), (2, 2));
+        assert_eq!(contain, rgba);
+
+        let cover = rune::raster_rgba_cover(&png, 2, rune::ImageLimits::new())
+            .expect("cover decode encoded PNG");
+        assert_eq!(cover, rgba);
+    }
+}
+
+#[cfg(not(feature = "png"))]
+#[test]
+fn png_disabled_returns_feature_error_for_encode_png_rgba8() {
+    let err = rune::encode_png_rgba8(1, 1, &[255, 0, 0, 255])
+        .expect_err("encode_png_rgba8 must fail without `png` feature");
+    assert!(err.0.contains("`png`"), "expected `png` feature hint: {err}");
 }
 
 #[cfg(feature = "webp")]
@@ -167,7 +239,7 @@ fn encode_webp_lossless_roundtrips_through_rune_reexport() {
             rune::raster_rgba_contain(&rect_webp, 2, 2, rune::ImageLimits::new())
                 .expect("contain downsample non-square lossless WebP");
         assert_eq!((dw, dh), (2, 1));
-        assert_eq!(contain_down.len(), 2 * 1 * 4);
+        assert_eq!(contain_down.len(), 2 * 4);
     }
 }
 
@@ -177,4 +249,26 @@ fn webp_disabled_returns_feature_error_for_encode_webp_lossless() {
     let err = rune::encode_webp_lossless(1, 1, &[255, 0, 0, 255])
         .expect_err("encode_webp_lossless must fail without `webp` feature");
     assert!(err.0.contains("`webp`"), "expected `webp` feature hint: {err}");
+}
+
+#[cfg(feature = "jpeg-encode")]
+#[test]
+fn encode_jpeg_rgb8_roundtrips_through_rune_reexport() {
+    let rgb = [210u8, 45, 90, 210, 45, 90, 210, 45, 90, 210, 45, 90];
+    let jpg = rune::encode_jpeg_rgb8(2, 2, &rgb, 95).expect("encode JPEG");
+    assert!(jpg.starts_with(&[0xFF, 0xD8, 0xFF, 0xE0]));
+    assert!(jpg.ends_with(&[0xFF, 0xD9]));
+    let (info, format) = rune::probe_raster_with_format(&jpg, rune::ImageLimits::new())
+        .expect("probe encoded JPEG");
+    assert_eq!(format, rune::RasterFormat::Jpeg);
+    assert_eq!(info.encoded_size, [2, 2]);
+    assert_eq!(info.upright_size, Some([2, 2]));
+}
+
+#[cfg(not(feature = "jpeg-encode"))]
+#[test]
+fn jpeg_encode_disabled_returns_feature_error_for_encode_jpeg_rgb8() {
+    let err = rune::encode_jpeg_rgb8(1, 1, &[255, 0, 0], 85)
+        .expect_err("encode_jpeg_rgb8 must fail without `jpeg-encode` feature");
+    assert!(err.0.contains("`jpeg-encode`"), "expected `jpeg-encode` feature hint: {err}");
 }

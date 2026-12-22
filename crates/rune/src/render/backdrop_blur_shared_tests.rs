@@ -1,7 +1,7 @@
 //! Shared backdrop blurs (`BackdropBlur::shared`) drawn: every shared record of the frame pass
 //! blurs one copy of the frame, taken where the first is drawn, over the union of their regions,
 //! once, and live: the glass follows a backdrop that changes. The planner's own tests are
-//! `rune-render`'s `backdrop_blur/plan/batches_shared_tests.rs`.
+//! `rune-render-fx`'s `backdrop_blur/plan/batches_shared_tests.rs`.
 //!
 //! The scenes draw into a target the blur reads itself (`Renderer::set_backdrop_reads_target`),
 //! as a phone's sampleable drawable is: no texture is copied, which each test checks.
@@ -13,6 +13,7 @@
 use bytemuck::Zeroable;
 
 use super::BACKDROP_SHARED_FILL;
+use rune_render_fx::backdrop_blur::BackdropBlurFxExt as _;
 use crate::render::{Gpu, Instance, KIND_BACKDROP_BLUR, KIND_EFFECT, NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer};
 
 fn rect_inst(rect: [f32; 4], fill: [f32; 4]) -> Instance {
@@ -104,9 +105,9 @@ fn gpu_shared_cards_blur_the_backdrop_once_and_not_each_others_words() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut s = scene(&gpu);
     let cards = column(true);
-    let before = s.renderer.backdrop_blur.as_ref().map_or(0, |b| b.encoded_tiles.load(std::sync::atomic::Ordering::Relaxed));
+    let before = s.renderer.backdrop_blur.blur_ref().map_or(0, |b| b.encoded_tiles.load(std::sync::atomic::Ordering::Relaxed));
     let px = s.draw(&cards);
-    let bb = s.renderer.backdrop_blur.as_ref().unwrap();
+    let bb = s.renderer.backdrop_blur.blur_ref().unwrap();
     assert_eq!(bb.batch_count(), 1, "one split for three cards");
     let tiles = bb.encoded_tiles.load(std::sync::atomic::Ordering::Relaxed) - before;
     assert_eq!(tiles, 1, "one tile blurred, not one a card");
@@ -140,7 +141,7 @@ fn gpu_an_animated_backdrop_shows_through_the_shared_glass_changed() {
         v
     };
     let reused = |s: &Scene<'_>| {
-        s.renderer.backdrop_blur.as_ref().map_or(0, |b| b.reused_shared.load(std::sync::atomic::Ordering::Relaxed))
+        s.renderer.backdrop_blur.blur_ref().map_or(0, |b| b.reused_shared.load(std::sync::atomic::Ordering::Relaxed))
     };
     let a = s.draw(&frame(0.0));
     let b = s.draw(&frame(1.0));
@@ -159,7 +160,7 @@ fn gpu_a_still_backdrop_is_blurred_once_while_the_cards_scroll_over_it() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut s = scene(&gpu);
     let counts = |s: &Scene<'_>| {
-        let b = s.renderer.backdrop_blur.as_ref().unwrap();
+        let b = s.renderer.backdrop_blur.blur_ref().unwrap();
         (
             b.encoded_tiles.load(std::sync::atomic::Ordering::Relaxed),
             b.reused_shared.load(std::sync::atomic::Ordering::Relaxed),
@@ -195,7 +196,7 @@ fn gpu_a_still_backdrop_is_blurred_once_while_the_cards_scroll_over_it() {
 fn gpu_an_effect_under_the_cards_lets_their_tile_be_kept_only_while_it_is_still() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut s = scene(&gpu);
-    let tiles = |s: &Scene<'_>| s.renderer.backdrop_blur.as_ref().map_or(0, |b| b.encoded_tiles.load(std::sync::atomic::Ordering::Relaxed));
+    let tiles = |s: &Scene<'_>| s.renderer.backdrop_blur.blur_ref().map_or(0, |b| b.encoded_tiles.load(std::sync::atomic::Ordering::Relaxed));
     let scrolled = |dy: f32| {
         let mut v = column(true);
         let effect = Instance {
@@ -236,7 +237,7 @@ fn gpu_a_bar_over_the_rows_blurs_them_and_keeps_the_cards_still_glass() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut s = scene(&gpu);
     let counts = |s: &Scene<'_>| {
-        let b = s.renderer.backdrop_blur.as_ref().unwrap();
+        let b = s.renderer.backdrop_blur.blur_ref().unwrap();
         (
             b.encoded_tiles.load(std::sync::atomic::Ordering::Relaxed),
             b.reused_shared.load(std::sync::atomic::Ordering::Relaxed),
@@ -285,13 +286,13 @@ fn gpu_a_bar_blurred_beside_kept_cards_clears_a_pyramid_of_its_own() {
         v
     };
     let take = |s: &Scene<'_>| {
-        std::mem::take(&mut *s.renderer.backdrop_blur.as_ref().unwrap().encode_log.lock().unwrap())
+        std::mem::take(&mut *s.renderer.backdrop_blur.blur_ref().unwrap().encode_log.lock().unwrap())
     };
     s.draw(&scrolled(0.0));
     take(&s);
     for dy in [3.0, 7.0, 12.0] {
         s.draw(&scrolled(dy));
-        let b = s.renderer.backdrop_blur.as_ref().unwrap();
+        let b = s.renderer.backdrop_blur.blur_ref().unwrap();
         let kept = b.shared_cache.lock().unwrap().expect("the cards' tile is kept").generation;
         let log = take(&s);
         let [bar] = log[..] else { panic!("only the bar is blurred again ({dy} px): {log:?}") };
@@ -341,7 +342,7 @@ fn gpu_the_four_pass_chain_draws_the_dual_filters_glass_in_four_passes() {
         v
     };
     let passes = |s: &Scene<'_>| {
-        s.renderer.backdrop_blur.as_ref().map_or(0, |b| b.encoded_passes.load(std::sync::atomic::Ordering::Relaxed))
+        s.renderer.backdrop_blur.blur_ref().map_or(0, |b| b.encoded_passes.load(std::sync::atomic::Ordering::Relaxed))
     };
     for sigma in [63.0_f32, 31.5] {
         let mut dual = scene(&gpu);

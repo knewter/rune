@@ -1,4 +1,4 @@
-use rune::accesskit::{Action, ActionData};
+use rune::a11y::{Action, ActionData};
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextStyle, el, row, text_input};
 
 use super::{
@@ -7,14 +7,14 @@ use super::{
     format_number, parse_commit_number, parse_draft, round_to_decimals, step_draft, step_scrub,
 };
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
     v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn has_state(node: &serde_json::Value, state: &str) -> bool {
+fn has_state(node: &rune::rune_json::Value, state: &str) -> bool {
     node["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
 }
 
@@ -185,7 +185,7 @@ fn headless_number_field_aria_keys_steppers_scrub_and_disabled() {
     let spin = find_a11y(&tree, "input").expect("spinbutton node");
     assert_eq!(spin["role"], "spin-button");
     assert_eq!(spin["name"], "Quantity");
-    assert_eq!(spin["range"], serde_json::json!([5.0, 0.0, 20.0, 1.0]));
+    assert_eq!(spin["range"], rune::rune_json::json!([5.0, 0.0, 20.0, 1.0]));
 
     // Click to focus and step with Up/Down/PageUp/PageDown.
     let ir = rect_of(&rt, "input");
@@ -564,4 +564,255 @@ fn headless_number_field_decimal_separator_and_exact_enter_end_to_end() {
     assert_eq!(rt.state.nf.value(), Some(25.75));
     assert_eq!(rt.state.nf.text(), "25,75");
     assert_eq!(rt.state.nf.committed_text(), Some("25,75"));
+}
+
+#[test]
+fn headless_number_field_forwards_required_budget_mode_autofill_and_dir_when_disabled() {
+    use rune::{Autofill, Direction, InputBudget, InputMode, col};
+
+    struct App {
+        en: NumberFieldState,
+        dis: NumberFieldState,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        col()
+            .gap(4.0)
+            .child(
+                NumberField::new(&s.en)
+                    .label("Postal")
+                    .required(true)
+                    .input_budget(InputBudget::chars(4))
+                    .input_mode(InputMode::Numeric)
+                    .autofill(Autofill::PostalCode)
+                    .dir(Direction::Rtl)
+                    .input(
+                        text_input(s.en.edit(), TextStyle::new(14.0, 400.0))
+                            .single_line()
+                            .key("en")
+                            .size(140.0, 28.0),
+                    )
+                    .on_edit(|s: &mut App| &mut s.en)
+                    .build(),
+            )
+            .child(
+                NumberField::new(&s.dis)
+                    .label("Locked")
+                    .required(true)
+                    .disabled(true)
+                    .input_budget(InputBudget::chars(3))
+                    .input_mode(InputMode::Decimal)
+                    .autofill(Autofill::Off)
+                    .dir(Direction::Ltr)
+                    .input(
+                        text_input(s.dis.edit(), TextStyle::new(14.0, 400.0))
+                            .single_line()
+                            .key("dis")
+                            .size(140.0, 28.0),
+                    )
+                    .on_edit(|s: &mut App| &mut s.dis)
+                    .build(),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        App { en: NumberFieldState::empty(), dis: NumberFieldState::new(Some(12.0)) },
+        view,
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let tree = rt.accessibility_json();
+    assert!(has_state(find_a11y(&tree, "en").unwrap(), "required"));
+    let dis = find_a11y(&tree, "dis").unwrap();
+    assert!(has_state(dis, "required"));
+    assert!(has_state(dis, "disabled"));
+
+    rt.update(|_, tx| tx.focus("en", true));
+    rt.frame(0.0);
+    for ch in "123456".chars() {
+        rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: Mods::default() });
+    }
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.en.text(), "1234", "input_budget(chars(4)) caps typed input");
+}
+
+#[test]
+fn headless_number_field_f64_escape_reverts_after_on_key_without_commit() {
+    struct App {
+        nf: NumberFieldState,
+        consume_escape: bool,
+        commits: Vec<Option<f64>>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        NumberField::new(&s.nf)
+            .label("Amount")
+            .range(0.0..=2000.0)
+            .grouping_separator(Some(','))
+            .input(
+                text_input(s.nf.edit(), TextStyle::new(14.0, 400.0))
+                    .single_line()
+                    .key("input")
+                    .size(140.0, 28.0),
+            )
+            .on_edit(|s: &mut App| &mut s.nf)
+            .on_key(|s: &mut App, ev, _| ev.key == Key::Escape && s.consume_escape)
+            .on_commit(|s: &mut App, v| s.commits.push(v))
+            .build()
+    }
+
+    let mut rt = Runtime::new(
+        App { nf: NumberFieldState::new(Some(1000.0)), consume_escape: true, commits: vec![] },
+        view,
+        (200.0, 60.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    rt.update(|_, tx| tx.focus("input", true));
+    rt.frame(0.0);
+    rt.update(|s, _| s.nf.edit_mut().replace_text(""));
+    rt.frame(0.0);
+    // Single invalid paste replacement keeps committed_text at "1,000".
+    rt.paste("9999");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.nf.is_invalid());
+
+    // Caller on_key returning true intercepts Escape before the built-in revert.
+    press_key(&mut rt, Key::Escape);
+    assert_eq!(rt.state.nf.text(), "9999");
+    assert!(rt.state.nf.is_invalid());
+
+    // Once caller on_key returns false, plain Escape reverts to committed_text without committing.
+    rt.update(|s, _| s.consume_escape = false);
+    rt.frame(0.0);
+    press_key(&mut rt, Key::Escape);
+    assert_eq!(rt.state.nf.text(), "1,000");
+    assert_eq!(rt.state.nf.value(), Some(1000.0));
+    assert!(!rt.state.nf.is_invalid());
+    assert!(rt.state.commits.is_empty());
+}
+
+#[test]
+fn headless_number_field_preserve_invalid_draft_f64_codec_and_controlled() {
+    use rune::col;
+    use super::{FixedDecimalCodec, codec::commit_codec_with_options};
+
+    // 1. f64 spec commit_with_options preserves invalid, disallowed-empty, out-of-bounds,
+    // excess-decimals, and non-committable intermediate ("-", ".") drafts.
+    let spec = NumberFieldSpec::normalized(Some(1.0), Some(10.0), 1.0, None, Some(2), false, false);
+    for bad in ["abc", "", "99", "1.234", "-", "."] {
+        let mut s = NumberFieldState::new(Some(5.0));
+        s.edit_mut().replace_text(bad);
+        spec.apply_input_change(&mut s);
+        let out = spec.commit_with_options(&mut s, false, None, true);
+        assert_eq!(out.changed, None, "bad={bad:?}");
+        assert_eq!(out.committed, None, "bad={bad:?}");
+        assert_eq!(s.text(), bad, "bad={bad:?} text untouched");
+        assert!(s.is_invalid(), "bad={bad:?} marked invalid");
+        assert_eq!(s.value(), Some(5.0), "bad={bad:?} value untouched");
+    }
+
+    // 2. Codec commit_codec_with_options preserves invalid / disallowed-empty / out-of-bounds /
+    // excess-decimals / non-committable intermediates.
+    let codec = FixedDecimalCodec::new(2).range_scaled(100..=1000).allow_empty(false);
+    for bad in ["abc", "", "99", "1.234", "-", "."] {
+        let mut s = NumberFieldState::with_codec(Some("5"), &codec);
+        s.edit_mut().replace_text(bad);
+        super::apply_codec_input_change(&codec, &mut s);
+        let out = commit_codec_with_options(&codec, &mut s, true, true);
+        assert_eq!(out.changed_text, None, "codec bad={bad:?}");
+        assert_eq!(out.committed_text, None, "codec bad={bad:?}");
+        assert_eq!(s.text(), bad, "codec bad={bad:?} text untouched");
+        assert!(s.is_invalid(), "codec bad={bad:?} marked invalid");
+        assert_eq!(s.committed_text(), Some("5"));
+    }
+
+    // 3. Controlled value preserves invalid draft across unfocused frames while unchanged, and
+    // syncs once the external controlled value changes.
+    struct App {
+        nf: NumberFieldState,
+        ext: Option<f64>,
+        commits: Vec<Option<f64>>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        col()
+            .child(
+                NumberField::new(&s.nf)
+                    .label("Qty")
+                    .range(0.0..=50.0)
+                    .allow_empty(false)
+                    .preserve_invalid_draft(true)
+                    .controlled_value(s.ext)
+                    .input(
+                        text_input(s.nf.edit(), TextStyle::new(14.0, 400.0))
+                            .single_line()
+                            .key("qty")
+                            .size(140.0, 28.0),
+                    )
+                    .on_edit(|s: &mut App| &mut s.nf)
+                    .on_commit(|s: &mut App, v| s.commits.push(v))
+                    .build(),
+            )
+            .child(el().key("other").focusable(true).size(40.0, 20.0))
+    }
+
+    let mut rt = Runtime::new(
+        App { nf: NumberFieldState::new(Some(10.0)), ext: Some(10.0), commits: vec![] },
+        view,
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    rt.update(|_, tx| tx.focus("qty", true));
+    rt.frame(0.0);
+    rt.update(|s, _| s.nf.edit_mut().replace_text(""));
+    rt.frame(0.0);
+    // Sequential typing "9" (locally valid in 0..=50), then "9", "9" (out of bounds "999"):
+    // state.value becomes Some(9.0) != ext Some(10.0), yet ext itself never changed.
+    for ch in ["9", "9", "9"] {
+        rt.key(KeyEvent { key: Key::Text(ch.into()), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.nf.value(), Some(9.0));
+    assert_eq!(rt.state.nf.text(), "999");
+    assert!(rt.state.nf.is_invalid());
+
+    // Blur to another element: invalid draft "999" stays intact across unfocused frames while
+    // external controlled value stays 10.
+    rt.update(|_, tx| tx.focus("other", true));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.nf.text(), "999");
+    assert!(rt.state.nf.is_invalid());
+    assert!(rt.state.commits.is_empty());
+    assert!(has_state(find_a11y(&rt.accessibility_json(), "qty").unwrap(), "invalid"));
+
+    // External controlled value changes 10 -> 20 -> syncs cleanly and clears invalid state.
+    rt.update(|s, _| s.ext = Some(20.0));
+    rt.frame(1.0 / 60.0);
+    assert!(!has_state(find_a11y(&rt.accessibility_json(), "qty").unwrap(), "invalid"));
+    rt.update(|_, tx| tx.focus("qty", true));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.nf.text(), "20");
+    assert!(!rt.state.nf.is_invalid());
+}
+
+#[test]
+fn scrub_active_ignores_non_finite_moves_without_poisoning_last_x() {
+    let spec = NumberFieldSpec::normalized(Some(0.0), Some(100.0), 1.0, None, Some(1), false, true);
+    let ctx = ScrubContext { spec, rate: DEFAULT_SCRUB_RATE, current_value: Some(10.0), current_text: "10" };
+    let mut st = ScrubState::Idle;
+    assert!(st.step(ScrubEvent::Down { point: [20.0, 10.0] }, ctx).is_empty());
+    let started: Vec<_> = st.step(ScrubEvent::Move { point: [28.0, 10.0], shift: false, alt: false }, ctx).into_iter().collect();
+    assert_eq!(started, vec![ScrubEffect::Began(10.0), ScrubEffect::Changed(12.0)]);
+    for bad_x in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(st.step(ScrubEvent::Move { point: [bad_x, 10.0], shift: false, alt: false }, ctx).is_empty());
+    }
+    let next: Vec<_> = st.step(ScrubEvent::Move { point: [32.0, 10.0], shift: false, alt: false }, ctx).into_iter().collect();
+    assert_eq!(next, vec![ScrubEffect::Changed(13.0)]);
 }

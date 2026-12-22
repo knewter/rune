@@ -9,16 +9,16 @@
 
 use std::ffi::{CString, c_void};
 use std::io;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use objc2::msg_send;
-use objc2::rc::{Retained, autoreleasepool};
-use objc2_app_kit::{NSRunningApplication, NSWorkspace};
-use objc2_foundation::{NSArray, NSString, NSURL};
+use rune_objc::app_kit::{NSRunningApplication, NSWorkspace};
+use rune_objc::foundation::{NSArray, NSURL};
+use rune_objc::{NSString, Retained, autoreleasepool, msg_send};
 
 use crate::model::UpdateError;
 
@@ -113,11 +113,11 @@ pub fn ls_register_url(dest: &Path) -> i32 {
     let Some(path_str) = dest.to_str() else {
         return -50;
     };
-    autoreleasepool(|_| {
-        let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(path_str), true);
+    autoreleasepool(|| {
+        let url = NSURL::file_url_with_path_is_directory(&NSString::from_str(path_str), true);
         // SAFETY: `NSURL` is toll-free bridged to `CFURLRef`; `in_update = 1` forces Launch
         // Services to re-index the swapped bundle immediately.
-        unsafe { LSRegisterURL(std::ptr::from_ref(&*url).cast::<c_void>(), 1) }
+        unsafe { LSRegisterURL(url.as_ptr().cast_const().cast::<c_void>(), 1) }
     })
 }
 
@@ -130,25 +130,31 @@ pub fn normalize_bundle_path(path: &Path) -> PathBuf {
 #[allow(unsafe_code)]
 pub fn running_bundle_pids(bundle_path: &Path) -> Vec<i32> {
     let target = normalize_bundle_path(bundle_path);
-    autoreleasepool(|_| {
-        let workspace = NSWorkspace::sharedWorkspace();
-        // SAFETY: `runningApplications` returns a live `NSArray<NSRunningApplication>`.
-        let apps: Retained<NSArray<NSRunningApplication>> =
-            unsafe { msg_send![&*workspace, runningApplications] };
+    autoreleasepool(|| {
+        let workspace = NSWorkspace::shared_workspace();
+        // SAFETY: `runningApplications` returns an autoreleased `NSArray<NSRunningApplication>`.
+        let apps_raw: *mut NSArray = unsafe { msg_send![&workspace, runningApplications] };
+        // SAFETY: `apps_raw` is null or a live `NSArray` returned by `NSWorkspace`.
+        let apps = unsafe { Retained::retain_raw(apps_raw) };
+        let Some(apps) = apps else {
+            return Vec::new();
+        };
         let mut pids = Vec::new();
-        for app in apps.iter() {
-            // SAFETY: standard `NSRunningApplication` getters on a live Objective-C object.
-            let pid: i32 = unsafe { msg_send![&*app, processIdentifier] };
+        for idx in 0..apps.count() {
+            let Some(raw_app) = apps.object_at_index(idx) else {
+                continue;
+            };
+            // SAFETY: `NSWorkspace.runningApplications` contains only `NSRunningApplication` items.
+            let app: Retained<NSRunningApplication> = unsafe { raw_app.cast() };
+            let pid = app.process_identifier();
             if pid <= 0 {
                 continue;
             }
-            // SAFETY: `bundleURL` returns nil or a live `NSURL`.
-            let url: Option<Retained<NSURL>> = unsafe { msg_send![&*app, bundleURL] };
-            let Some(url) = url else { continue };
-            // SAFETY: `path` returns nil or a live `NSString`.
-            let path: Option<Retained<NSString>> = unsafe { msg_send![&*url, path] };
-            let Some(path) = path else { continue };
-            if normalize_bundle_path(Path::new(&path.to_string())) == target {
+            let Some(url) = app.bundle_url() else {
+                continue;
+            };
+            let Some(path) = url.path() else { continue };
+            if normalize_bundle_path(Path::new(&path.to_string_utf8())) == target {
                 pids.push(pid);
             }
         }
@@ -161,42 +167,85 @@ pub fn is_bundle_running(bundle_path: &Path) -> bool {
     !running_bundle_pids(bundle_path).is_empty()
 }
 
-/// Polls `ready_dir` for a `$RUNE_READY_DIR/<bundle_id>.<pid>` readiness receipt written by a
-/// newly launched Rune app within `timeout`.
+#[allow(unsafe_code)]
+fn open_ready_watch(dir: &Path) -> Option<(OwnedFd, OwnedFd)> {
+    let c_path = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let oflag = libc::O_EVTONLY | libc::O_CLOEXEC;
+    // SAFETY: `c_path` is NUL-terminated; `O_EVTONLY | O_CLOEXEC` takes no mode argument.
+    let raw_dir = retry_libc_eintr(|| unsafe { libc::open(c_path.as_ptr(), oflag) }).ok()?;
+    // SAFETY: `raw_dir >= 0` is uniquely owned; `kqueue(2)` returns a new fd or `-1`.
+    let (dir_fd, kq) = unsafe {
+        let dir_fd = OwnedFd::from_raw_fd(raw_dir);
+        let raw_kq = libc::kqueue();
+        if raw_kq < 0 { return None; }
+        (dir_fd, OwnedFd::from_raw_fd(raw_kq))
+    };
+    let change = libc::kevent {
+        ident: dir_fd.as_raw_fd() as libc::uintptr_t, filter: libc::EVFILT_VNODE,
+        flags: libc::EV_ADD | libc::EV_CLEAR | libc::EV_RECEIPT,
+        fflags: libc::NOTE_WRITE | libc::NOTE_EXTEND | libc::NOTE_RENAME
+            | libc::NOTE_ATTRIB | libc::NOTE_DELETE | libc::NOTE_REVOKE,
+        data: 0, udata: std::ptr::null_mut(),
+    };
+    let mut receipt = change;
+    // SAFETY: `kq` is open; `change` and `receipt` are distinct valid `kevent` entries.
+    let n = retry_libc_eintr(|| unsafe {
+        libc::kevent(kq.as_raw_fd(), &raw const change, 1, &raw mut receipt, 1, std::ptr::null())
+    }).ok()?;
+    (n > 0 && ((receipt.flags & libc::EV_ERROR) == 0 || receipt.data == 0)).then_some((kq, dir_fd))
+}
+
+#[allow(unsafe_code)]
+fn wait_ready_watch(kq: &OwnedFd, rem_ns: u64) -> bool {
+    const DROP: u32 = libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE;
+    let ts = libc::timespec {
+        tv_sec: (rem_ns / 1_000_000_000).min(libc::time_t::MAX as u64) as libc::time_t,
+        tv_nsec: (rem_ns % 1_000_000_000) as libc::c_long,
+    };
+    // SAFETY: `libc::kevent` is a plain C struct; `kq` is open and `ev`/`ts` are valid.
+    let (n, ev) = unsafe {
+        let mut ev: libc::kevent = std::mem::zeroed();
+        let n = libc::kevent(kq.as_raw_fd(), std::ptr::null(), 0, &raw mut ev, 1, &raw const ts);
+        (n, ev)
+    };
+    if n < 0 { return io::Error::last_os_error().raw_os_error() == Some(libc::EINTR); }
+    n == 0 || ((ev.flags & libc::EV_ERROR) == 0 && (ev.fflags & DROP) == 0)
+}
+
+/// Waits on `ready_dir` via `kqueue` (`EVFILT_VNODE`) for a `$RUNE_READY_DIR/<bundle_id>.<pid>`
+/// readiness receipt within `timeout`, falling back to 5 ms sleeps on setup/watch failure.
 pub fn poll_ready_receipt(
     ready_dir: &Path,
     bundle_id: &str,
     expected_pid: Option<u32>,
     timeout: Duration,
 ) -> Option<PathBuf> {
-    let safe_id = bundle_id.replace(['/', '\\'], "_");
-    let prefix = format!("{safe_id}.");
+    let prefix = format!("{}.", bundle_id.replace(['/', '\\'], "_"));
     let start_ns = monotonic_now_ns();
     let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
-
+    // Arm the watch before scanning so receipts created during registration cannot be missed.
+    let mut watch = if timeout_ns > 0 { open_ready_watch(ready_dir) } else { None };
     loop {
         if let Some(pid) = expected_pid {
             let candidate = ready_dir.join(format!("{prefix}{pid}"));
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+            if candidate.is_file() { return Some(candidate); }
         } else if let Ok(entries) = std::fs::read_dir(ready_dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 if let Some(name_str) = name.to_str()
                     && let Some(pid_part) = name_str.strip_prefix(&prefix)
-                    && !pid_part.is_empty()
-                    && pid_part.bytes().all(|b| b.is_ascii_digit())
+                    && !pid_part.is_empty() && pid_part.bytes().all(|b| b.is_ascii_digit())
                     && entry.file_type().is_ok_and(|ft| ft.is_file())
-                {
-                    return Some(entry.path());
-                }
+                { return Some(entry.path()); }
             }
         }
-        if monotonic_now_ns().saturating_sub(start_ns) >= timeout_ns {
-            return None;
+        let rem_ns = timeout_ns.saturating_sub(monotonic_now_ns().saturating_sub(start_ns));
+        if rem_ns == 0 { return None; }
+        if let Some((kq, _)) = watch.as_ref() {
+            if !wait_ready_watch(kq, rem_ns) { watch = None; }
+        } else {
+            std::thread::sleep(Duration::from_millis(5).min(Duration::from_nanos(rem_ns)));
         }
-        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -569,35 +618,59 @@ fn dest_lock_filename(
     parent_id: Option<(u64, u64)>,
     dest_name: &std::ffi::OsStr,
 ) -> String {
-    use sha2::{Digest as _, Sha256};
+    #[cfg(feature = "sha")]
+    {
+        use rune_sha::Sha256;
 
-    let mut hasher = Sha256::new();
-    hasher.update(b"rune-macos-dest-lock-v1\0");
-    if let Some((dev, ino)) = parent_id {
-        hasher.update(b"id\0");
-        hasher.update(dev.to_le_bytes());
-        hasher.update(ino.to_le_bytes());
-    } else {
-        hasher.update(b"path\0");
-        hasher.update(canon_parent.as_os_str().as_bytes());
+        let mut hasher = Sha256::new();
+        hasher.update(b"rune-macos-dest-lock-v1\0");
+        if let Some((dev, ino)) = parent_id {
+            hasher.update(b"id\0");
+            hasher.update(dev.to_le_bytes());
+            hasher.update(ino.to_le_bytes());
+        } else {
+            hasher.update(b"path\0");
+            hasher.update(canon_parent.as_os_str().as_bytes());
+        }
+        hasher.update(b"\0");
+        hasher.update(dest_name.as_bytes());
+        let digest = hasher.finalize();
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut hex16 = String::with_capacity(16);
+        for &b in &digest[..8] {
+            hex16.push(HEX[(b >> 4) as usize] as char);
+            hex16.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        format!("rune-install-{hex16}.lock")
     }
-    hasher.update(b"\0");
-    hasher.update(dest_name.as_bytes());
-    let digest = hasher.finalize();
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut hex16 = String::with_capacity(16);
-    for &b in &digest[..8] {
-        hex16.push(HEX[(b >> 4) as usize] as char);
-        hex16.push(HEX[(b & 0x0f) as usize] as char);
+    #[cfg(not(feature = "sha"))]
+    {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(&mut hash, b"rune-macos-dest-lock-v1\0");
+        if let Some((dev, ino)) = parent_id {
+            mix(&mut hash, b"id\0");
+            mix(&mut hash, &dev.to_le_bytes());
+            mix(&mut hash, &ino.to_le_bytes());
+        } else {
+            mix(&mut hash, b"path\0");
+            mix(&mut hash, canon_parent.as_os_str().as_bytes());
+        }
+        mix(&mut hash, b"\0");
+        mix(&mut hash, dest_name.as_bytes());
+        format!("rune-install-{hash:016x}.lock")
     }
-    format!("rune-install-{hex16}.lock")
 }
 
 #[allow(unsafe_code)]
 fn open_verified_parent_dir(
     dest: &Path,
 ) -> Result<(PathBuf, std::fs::File, (u64, u64)), UpdateError> {
-    use std::os::fd::{FromRawFd as _, OwnedFd};
     use std::os::unix::fs::MetadataExt as _;
 
     let parent = dest
@@ -675,8 +748,6 @@ fn flock_file(
     blocking: bool,
     path: &Path,
 ) -> Result<(), UpdateError> {
-    use std::os::fd::AsRawFd as _;
-
     let mode = if exclusive {
         libc::LOCK_EX
     } else {
@@ -695,8 +766,6 @@ fn flock_file(
 
 #[allow(unsafe_code)]
 fn unlock_file(file: &std::fs::File, path: &Path) -> Result<(), UpdateError> {
-    use std::os::fd::AsRawFd as _;
-
     // SAFETY: `file` owns the live directory descriptor passed to `flock(LOCK_UN)`.
     retry_libc_eintr(|| unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) }).map_err(|e| {
         UpdateError::io(format!(

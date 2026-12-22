@@ -3,26 +3,23 @@
 //! [`crate::PresentedFrameRing`].
 
 use std::collections::hash_map::Entry;
+use std::sync::Arc;
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use super::query::HitRejectReason;
 use super::types::{HitRegion, ResourceFence, RetainedLayerId, TargetGeneration, TargetId};
 
-/// Deduplicates resource fence slices into a compact sorted `Box<[ResourceFence]>`.
-pub(crate) fn dedup_fences(fences: &[ResourceFence]) -> Box<[ResourceFence]> {
-    if fences.is_empty() {
-        return Box::default();
-    }
-    // Most layers pass at most a few fences already in strictly ascending order: copy them
-    // straight into one exact-size allocation without sorting.
-    if fences.windows(2).all(|w| w[0] < w[1]) {
-        return Box::from(fences);
+/// Deduplicates resource fence slices into a sorted `Arc<[ResourceFence]>`, reusing the incoming
+/// allocation with zero copies when already empty or strictly ascending.
+pub(crate) fn dedup_fences(fences: Arc<[ResourceFence]>) -> Arc<[ResourceFence]> {
+    if fences.is_empty() || fences.windows(2).all(|w| w[0] < w[1]) {
+        return fences;
     }
     let mut out = fences.to_vec();
-    out.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut out, |a, b| a < b);
     out.dedup();
-    out.into_boxed_slice()
+    Arc::from(out)
 }
 
 /// Reference-counted resource lifetime tracker shared across committed layers and retained
@@ -62,7 +59,7 @@ impl FenceTracker {
         for (fence, _) in self.counts.drain() {
             released.push(fence);
         }
-        released.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(released, |a, b| a < b);
         released.dedup();
         if self.counts.capacity() > 64 {
             self.counts.shrink_to(16);
@@ -86,6 +83,7 @@ impl FenceTracker {
 pub struct TargetRegistry {
     live_layers: FxHashMap<RetainedLayerId, TargetGeneration>,
     live_targets: FxHashMap<TargetId, TargetGeneration>,
+    stationary_targets: FxHashSet<TargetId>,
 }
 
 impl TargetRegistry {
@@ -121,9 +119,37 @@ impl TargetRegistry {
         }
     }
 
+    /// Returns `true` when `(target, expected)` is live and registered with `stationary == true`.
+    #[inline]
+    pub fn is_target_stationary(&self, target: TargetId, expected: TargetGeneration) -> bool {
+        !self.stationary_targets.is_empty()
+            && self.live_targets.get(&target) == Some(&expected)
+            && self.stationary_targets.contains(&target)
+    }
+
     pub(crate) fn clear(&mut self) {
+        self.clear_with_capacity(0, 0, 0);
+    }
+
+    pub(crate) fn clear_with_capacity(&mut self, layers: usize, targets: usize, stationary: usize) {
         self.live_layers.clear();
+        if self.live_layers.capacity() > 64 && layers <= 16 {
+            self.live_layers.shrink_to(16);
+        } else {
+            self.live_layers.reserve(layers);
+        }
         self.live_targets.clear();
+        if self.live_targets.capacity() > 64 && targets <= 16 {
+            self.live_targets.shrink_to(16);
+        } else {
+            self.live_targets.reserve(targets);
+        }
+        self.stationary_targets.clear();
+        if self.stationary_targets.capacity() > 64 && stationary <= 16 {
+            self.stationary_targets.shrink_to(16);
+        } else {
+            self.stationary_targets.reserve(stationary);
+        }
     }
 
     pub(crate) fn register_layer(
@@ -135,6 +161,11 @@ impl TargetRegistry {
         self.live_layers.insert(id, generation);
         for region in hit_regions {
             self.live_targets.insert(region.target, region.generation);
+            if region.stationary {
+                self.stationary_targets.insert(region.target);
+            } else if !self.stationary_targets.is_empty() {
+                self.stationary_targets.remove(&region.target);
+            }
         }
     }
 
@@ -150,6 +181,9 @@ impl TargetRegistry {
         for region in hit_regions {
             if self.live_targets.get(&region.target) == Some(&region.generation) {
                 self.live_targets.remove(&region.target);
+                if !self.stationary_targets.is_empty() {
+                    self.stationary_targets.remove(&region.target);
+                }
             }
         }
     }
@@ -159,5 +193,6 @@ impl TargetRegistry {
             * (core::mem::size_of::<RetainedLayerId>() + core::mem::size_of::<TargetGeneration>())
             + self.live_targets.capacity()
                 * (core::mem::size_of::<TargetId>() + core::mem::size_of::<TargetGeneration>())
+            + self.stationary_targets.capacity() * core::mem::size_of::<TargetId>()
     }
 }

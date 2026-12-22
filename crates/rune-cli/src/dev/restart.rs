@@ -2,7 +2,6 @@
 
 use std::fmt;
 use std::process::Command;
-use std::thread;
 
 use crate::CliError;
 use crate::args::error_fmt;
@@ -104,7 +103,7 @@ where
         })?;
 
         let cargo_args = build_cargo_run_args(&cfg);
-        let mut cmd = Command::new("cargo");
+        let mut cmd = Command::new(crate::cargo_program());
         cmd.args(&cargo_args).current_dir(&cfg.meta.crate_dir);
         if let Some(target_dir) = &cfg.target_dir {
             cmd.env("CARGO_TARGET_DIR", target_dir);
@@ -136,7 +135,7 @@ where
             }
 
             if retry_scan {
-                thread::sleep(SETTLE_WINDOW);
+                let _changed = watcher.wait_for_change(SETTLE_WINDOW);
                 retry_scan = false;
             } else if watcher.wait_for_change(IDLE_LIVENESS_INTERVAL) == WatchWait::Timeout {
                 continue;

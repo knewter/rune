@@ -153,9 +153,7 @@ fn auto_fit_and_auto_fill_rows_behave_symmetrically() {
 #[test]
 fn grid_auto_flow_column_and_dense_packing_place_items_at_exact_cells() {
     use crate::{GridAutoFlow, el};
-    use taffy::geometry::Line;
-    use taffy::style::GridPlacement;
-    use taffy::style_helpers::span;
+    use rune_layout::prelude::{GridPlacement, Line, span};
 
     fn span_cols(mut e: El, n: u16) -> El {
         e.style.modify_cold(|s| s.grid_column = Line { start: GridPlacement::Auto, end: span(n) });
@@ -389,7 +387,7 @@ fn intrinsic_min_content_max_content_and_fit_content_columns() {
 fn intrinsic_grid_rows_minmax_and_sanitization() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain 144 bytes");
+    assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
     assert_eq!(GridTrack::default(), GridTrack::fixed(0.0));
     assert_eq!(GridTrack::fixed(40.0), GridTrack::new(40.0, 0.0));
     assert_ne!(GridTrack::auto(), GridTrack::fixed(0.0));

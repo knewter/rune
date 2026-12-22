@@ -23,14 +23,14 @@ fn approx_color(inst: &[f32; 4], c: Color) -> bool {
 fn rects_of_color<S: 'static>(rt: &Runtime<S>, c: Color) -> Vec<[f32; 4]> {
     rt.instances
         .iter()
-        .filter(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, c))
+        .filter(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, c))
         .map(|q| q.rect)
         .collect()
 }
 
 fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
     let mut px = vec![0u8; (w * h * 4) as usize];
-    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0; 4]);
+    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0; 4]).spatial_nodes(rt.spatial_nodes());
     cpu_boot::paint(&scene, &mut Target::new(&mut px, w, h), 1).expect("cpu_boot paints");
     px
 }

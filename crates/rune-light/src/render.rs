@@ -1,5 +1,7 @@
 //! `LightRenderer::render`: upload a scene and record its lighting passes.
 
+#![forbid(unsafe_code)]
+
 use super::*;
 
 impl LightRenderer {
@@ -10,29 +12,37 @@ impl LightRenderer {
     #[allow(clippy::too_many_arguments)] // A pass's inputs, spelled out: base, text, and where they land.
     pub fn render(
         &mut self,
-        device: &wgpu::Device,
-        _queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
+        device: &rune_gpu::Device,
+        _queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
         scene: &Scene<'_>,
-        base: &wgpu::TextureView,
-        text: &wgpu::TextureView,
-        target: &wgpu::TextureView,
+        base: &rune_gpu::TextureView,
+        text: &rune_gpu::TextureView,
+        target: &rune_gpu::TextureView,
     ) -> bool {
         let any_emit = scene.prims.iter().any(|p| p.flags() & FLAG_EMISSIVE != 0) || scene.emission.is_some();
         if scene.lights.is_empty() && !(any_emit && scene.settings.gi.is_some()) {
+            self.release_gi_targets();
             return false;
         }
         let s = &scene.settings;
         if self.prims.ensure(device, scene.prims.len()) {
             self.rebind_prims(device);
         }
-        if !scene.prims.is_empty() {
-            self.staging.write_buffer(self.prims.buffer(), 0, bytemuck::cast_slice(scene.prims));
-        }
+        self.t.uploads.sync_lost(self.staging.lost());
+        targets::upload_slice_if_changed(
+            &self.staging,
+            self.prims.buffer(),
+            bytemuck::cast_slice(scene.prims),
+            &mut self.t.uploads.a,
+        );
         let nl = scene.lights.len().min(MAX_LIGHTS);
-        if nl > 0 {
-            self.staging.write_buffer(&self.lights, 0, bytemuck::cast_slice(&scene.lights[..nl]));
-        }
+        targets::upload_slice_if_changed(
+            &self.staging,
+            &self.lights,
+            bytemuck::cast_slice(&scene.lights[..nl]),
+            &mut self.t.uploads.b,
+        );
         let zmax = scene.prims.iter().filter(|p| p.flags() & FLAG_OCCLUDER != 0).fold(0.0f32, |m, p| m.max(p.z[1]));
         let shafts = scene.lights.iter().any(|l| l.extra[0] > 0.0);
         let gi = s.gi.filter(|g| any_emit || (g.bounce > 0.0 && nl > 0));
@@ -47,7 +57,11 @@ impl LightRenderer {
             self.gi_targets(device);
             if self.inspect {
                 self.own_targets(device);
+            } else {
+                self.release_own_targets();
             }
+        } else {
+            self.release_gi_targets();
         }
         self.timed = self.timing() && self.timestamps;
         if self.timed && self.query.is_none() {
@@ -66,12 +80,13 @@ impl LightRenderer {
             bg: [s.background_gloss, s.background_roughness, s.contact_ao, s.rim],
             ext: [s.albedo_floor, g.emission, packed.headroom, 0.0],
         };
-        self.staging.write_buffer(&self.frame, 0, bytemuck::bytes_of(&fu));
+        let words = fu.to_words();
+        self.t.uploads.write_uniform(&self.staging, &self.uniforms, bytemuck::bytes_of(&words));
         self.staging.flush(encoder);
 
         let query = self.query.as_ref().filter(|_| self.timed);
         let ts = |i: u32| {
-            query.map(|(qs, _, _)| wgpu::ComputePassTimestampWrites {
+            query.map(|(qs, _, _)| rune_gpu::ComputePassTimestampWrites {
                 query_set: qs,
                 beginning_of_pass_write_index: Some(i),
                 end_of_pass_write_index: Some(i + 1),
@@ -79,12 +94,12 @@ impl LightRenderer {
         };
         // Render-pass timestamps are unreliable on tile GPUs, so the two render passes are timed between the end of
         // an empty marker pass before them and the start of the compute pass (or marker) after them.
-        let marker = |encoder: &mut wgpu::CommandEncoder, passes: &mut u32, begin: Option<u32>, end: Option<u32>| {
+        let marker = |encoder: &mut rune_gpu::CommandEncoder, passes: &mut u32, begin: Option<u32>, end: Option<u32>| {
             if let Some((qs, _, _)) = query {
                 *passes += 1;
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                let mut pass = encoder.begin_compute_pass(&rune_gpu::ComputePassDescriptor {
                     label: Some("light ts marker"),
-                    timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                    timestamp_writes: Some(rune_gpu::ComputePassTimestampWrites {
                         query_set: qs,
                         beginning_of_pass_write_index: begin,
                         end_of_pass_write_index: end,
@@ -98,17 +113,17 @@ impl LightRenderer {
         marker(encoder, &mut passes, None, Some(0));
 
         {
-            fn clear(v: &wgpu::TextureView, c: wgpu::Color) -> wgpu::RenderPassColorAttachment<'_> {
-                wgpu::RenderPassColorAttachment {
+            fn clear(v: &rune_gpu::TextureView, c: rune_gpu::Color) -> rune_gpu::RenderPassColorAttachment<'_> {
+                rune_gpu::RenderPassColorAttachment {
                     view: v,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(c), store: wgpu::StoreOp::Store },
+                    ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(c), store: rune_gpu::StoreOp::Store },
                 }
             }
-            let gb0 = clear(&self.t.gb0, wgpu::Color { r: 1e4, g: 0.0, b: 0.0, a: 0.0 });
-            let gb1 = clear(&self.t.gb1, wgpu::Color::TRANSPARENT);
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let gb0 = clear(&self.t.gb0, rune_gpu::Color { r: 1e4, g: 0.0, b: 0.0, a: 0.0 });
+            let gb1 = clear(&self.t.gb1, rune_gpu::Color::TRANSPARENT);
+            let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: Some("light surface"),
                 color_attachments: &[Some(gb0), Some(gb1)],
                 depth_stencil_attachment: None,
@@ -125,24 +140,24 @@ impl LightRenderer {
         let wg = |w: u32, h: u32| (w.div_ceil(8), h.div_ceil(8));
         passes += 2;
         {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("light field"), timestamp_writes: ts(1) });
+            let mut pass = encoder.begin_compute_pass(&rune_gpu::ComputePassDescriptor { label: Some("light field"), timestamp_writes: ts(1) });
             pass.set_pipeline(&self.field_pipe);
             pass.set_bind_group(0, &self.t.field_bg, &[]);
             let (x, y) = (self.field_size.0.div_ceil(16), self.field_size.1.div_ceil(16));
             pass.dispatch_workgroups(x, y, 1);
         }
         {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("light shadows"), timestamp_writes: ts(3) });
+            let mut pass = encoder.begin_compute_pass(&rune_gpu::ComputePassDescriptor { label: Some("light shadows"), timestamp_writes: ts(3) });
             pass.set_pipeline(&self.shadow_pipe);
             pass.set_bind_group(0, &self.t.shadow_bg, &[]);
             let (x, y) = wg(self.field_size.0, self.field_size.1);
             pass.dispatch_workgroups(x, y, 1);
         }
         // GI: media, then each cascade top down, then fluence, each in its own timed pass.
-        let smp = wgpu::BindingResource::Sampler(&self.sampler);
+        let smp = rune_gpu::BindingResource::Sampler(&self.sampler);
         if let (Some(_), Some(gt)) = (gi, self.t.gi.as_ref()) {
-            let gi_pass = |encoder: &mut wgpu::CommandEncoder, label: &str, q: u32, f: &dyn Fn(&mut wgpu::ComputePass<'_>)| {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: ts(q) });
+            let gi_pass = |encoder: &mut rune_gpu::CommandEncoder, label: &str, q: u32, f: &dyn Fn(&mut rune_gpu::ComputePass<'_>)| {
+                let mut pass = encoder.begin_compute_pass(&rune_gpu::ComputePassDescriptor { label: Some(label), timestamp_writes: ts(q) });
                 pass.set_bind_group(0, &self.gi_bg0, &[]);
                 f(&mut pass);
             };
@@ -185,7 +200,7 @@ impl LightRenderer {
             });
             passes += 2 + CASCADES;
             if self.inspect && !gt.own_bgs.is_empty() {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("gi inspect"), timestamp_writes: None });
+                let mut pass = encoder.begin_compute_pass(&rune_gpu::ComputePassDescriptor { label: Some("gi inspect"), timestamp_writes: None });
                 pass.set_bind_group(0, &self.gi_bg0, &[]);
                 pass.set_pipeline(&self.cascade_pipe);
                 for bg in &gt.own_bgs {
@@ -205,7 +220,7 @@ impl LightRenderer {
                 device,
                 &self.comp_bgl,
                 [
-                    self.frame.as_entire_binding(),
+                    frame_binding(&self.uniforms),
                     self.prims.as_entire_binding(),
                     self.lights.as_entire_binding(),
                     tv(base),
@@ -221,13 +236,13 @@ impl LightRenderer {
             )
         });
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: Some("light composite"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: target,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK), store: rune_gpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,

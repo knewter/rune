@@ -2,73 +2,19 @@
 //! `WindowFlags::apply_diff` must never run activating `ShowWindow(SW_MAXIMIZE / SW_RESTORE)` on
 //! hidden windows or inactive shows, while keeping normal active visible maximize intact.
 
-fn read_repo_lf(rel: &str) -> String {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(rel);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        panic!("failed to read {}", path.display());
-    };
-    text.replace("\r\n", "\n")
-}
-
-#[test]
-fn vendored_winit_apply_diff_guards_hidden_and_inactive_maximize_and_patch_parity() {
-    let window_state = read_repo_lf("vendor/winit/src/platform_impl/windows/window_state.rs");
-    let patch = read_repo_lf("vendor/winit.patch");
-
-    // The buggy unconditional maximize/restore branch must be gone from `window_state.rs`
-    // and recorded as removed in `vendor/winit.patch`.
-    let old_bug = "if diff.contains(WindowFlags::MAXIMIZED) || new.contains(WindowFlags::MAXIMIZED) {";
-    assert!(
-        !window_state.contains(old_bug),
-        "vendor/winit window_state.rs must not run unconditional ShowWindow(SW_MAXIMIZE/SW_RESTORE)",
-    );
-    assert!(
-        patch.contains(&format!("-        {old_bug}")),
-        "vendor/winit.patch must record removal of the unconditional maximize branch",
-    );
-
-    let required = [
-        "fn plan_apply_diff_show(",
-        "MaximizeAction::ShowMaximizedNoActivate",
-        "MaximizeAction::RestoreNoActivate",
-        "unsafe fn show_window_maximized_no_activate(window: HWND)",
-        "struct NoActivateShowGuard",
-        "HCBT_ACTIVATE",
-        "HCBT_SETFOCUS",
-        "WS_EX_NOACTIVATE",
-        "WPF_RESTORETOMAXIMIZED",
-        "placement.showCmd = SW_HIDE as u32;",
-        "SetWindowPlacement(window, &placement);",
-        "ShowWindow(window, SW_SHOWNOACTIVATE);",
-        "apply_diff_plan_never_shows_or_activates_hidden_or_inactive_maximized_windows",
-    ];
-    for needle in required {
-        assert!(
-            window_state.contains(needle),
-            "vendor/winit window_state.rs must contain `{needle}` for #5053",
-        );
-        assert!(
-            patch.contains(needle),
-            "vendor/winit.patch must record `{needle}` so scripts/vendor-winit.sh preserves #5053",
-        );
-    }
-}
-
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 mod live_hwnd_tests {
     use std::cell::{Cell, RefCell};
 
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::{
+    use rune_win32::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use rune_win32::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
-    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetActiveWindow};
-    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
+    use rune_win32::Win32::System::Threading::GetCurrentThreadId;
+    use rune_win32::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetActiveWindow};
+    use rune_win32::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GWL_STYLE,
         GetForegroundWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect, HCBT_ACTIVATE,
         HCBT_SETFOCUS, HHOOK, IsWindowVisible, IsZoomed, SW_HIDE, SW_MAXIMIZE, SW_SHOW,

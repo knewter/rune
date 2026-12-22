@@ -28,7 +28,7 @@ Metadata & assets:
   --id <bundle-id>                Reverse-DNS application ID (e.g. com.example.app)
   --version <semver>              Application version (default: Cargo.toml version)
   --build-version <ver>           Platform build version / CFBundleVersion (default: --version)
-  --icon <file>                   Application icon file (.icns, .ico, .png, or .svg)
+  --icon <path>                   Application icon (.icon, .icns, .ico, .png, or .svg)
   --resource <src[:dst]>          Extra asset file or directory to bundle (repeatable)
   --scheme <scheme>               Custom URL scheme to register (repeatable or comma-separated)
   --file-type <ext:mime[:uti[:role]]>
@@ -46,13 +46,17 @@ macOS options:
   --notarize                      Submit to Apple notarization (`xcrun notarytool`) and staple
 
 Windows & Linux options:
-  --sign                          Sign Windows binaries/MSIX (or require signing on macOS)
-  --publisher <dn>                MSIX Publisher DN (e.g. CN=Example Corp)
+  --sign                          Sign Windows binaries/setup/MSIX (or require signing on macOS)
+  --publisher <dn>                Windows publisher / MSIX DN (e.g. CN=Example Corp)
+  --shortcut-basename <name>      Custom Windows Start menu/Desktop shortcut stem (without .lnk)
+  --appinstaller-url <uri>        Emit a companion `.appinstaller` XML beside `.msix` from this URI
+  --appimagetool <path>           Path or name of the `appimagetool` executable (default: appimagetool)
+  --appimage-runtime-file <file>  Offline AppImage type-2 runtime passed via `--runtime-file`
 
 Output options:
   --format <fmt>                  Output format (repeatable or comma-separated):
                                   macOS:   app, app-zip, dmg
-                                  Windows: win-dir, win-zip, msix
+                                  Windows: win-dir, win-zip, win-setup, msix
                                   Linux:   linux-dir, tar-gz, deb, appimage
   --dry-run                       Resolve plan and emit receipt without building or writing files
   --json                          Print the bundle receipt as pretty JSON to stdout
@@ -61,8 +65,12 @@ Output options:
 Environment (credentials are never read from TOML):
   APPLE_SIGN_IDENTITY / RUNE_BUNDLE_SIGN_IDENTITY
   APPLE_NOTARY_PROFILE  (or APPLE_NOTARY_KEY + APPLE_NOTARY_KEY_ID + APPLE_NOTARY_ISSUER_ID)
+  WINDOWS_SIGN_TOOL (signtool|osslsigncode|jsign) / WINDOWS_SIGN_CMD (argv template; {file})
   WINDOWS_SIGN_SHA1 / WINDOWS_SIGN_PFX + WINDOWS_SIGN_PFX_PASS
   WINDOWS_SIGN_DLIB + WINDOWS_SIGN_DMDF + WINDOWS_SIGN_TIMESTAMP_URL
+  APPIMAGETOOL / RUNE_APPIMAGETOOL (path or name of appimagetool)
+  APPIMAGE_RUNTIME_FILE / RUNE_APPIMAGE_RUNTIME_FILE (forwarded as --runtime-file)
+  APPIMAGETOOL_ARGS / RUNE_APPIMAGETOOL_ARGS (extra whitespace/quote-split flags; no shell)
 
 Configuration:
   Defaults can be placed in `Cargo.toml` under `[package.metadata.rune.bundle]` or in
@@ -102,8 +110,25 @@ pub struct BundleArgs {
     pub notarize: bool,
     pub sign: bool,
     pub publisher: Option<String>,
+    pub shortcut_basename: Option<String>,
     pub dry_run: bool,
     pub json: bool,
+}
+
+/// Sidecar CLI flags for Linux AppImage packaging (`--appimagetool`,
+/// `--appimage-runtime-file`), kept outside [`BundleArgs`] to preserve struct-literal
+/// compatibility for library callers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppImageArgs {
+    pub appimagetool: Option<PathBuf>,
+    pub appimage_runtime_file: Option<PathBuf>,
+}
+
+/// Sidecar CLI flags for Windows MSIX packaging (`--appinstaller-url`), kept outside
+/// [`BundleArgs`] to preserve struct-literal compatibility for library callers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MsixArgs {
+    pub appinstaller_url: Option<String>,
 }
 
 fn reject_inline(flag: &str, inline: Option<&str>) -> Result<(), CliError> {
@@ -137,15 +162,31 @@ fn parse_usage_pair(raw: &str) -> Result<(String, String), CliError> {
     Ok((key.to_string(), desc.to_string()))
 }
 
-pub(crate) fn parse_bundle(args: &[String]) -> Result<Command, CliError> {
+/// Parses `rune bundle` flags, returning [`AppImageArgs`] alongside the parsed [`Command`].
+pub fn parse_bundle_with_appimage(args: &[String]) -> Result<(Command, AppImageArgs), CliError> {
+    parse_bundle_with_extras(args).map(|(cmd, appimage, _)| (cmd, appimage))
+}
+
+/// Parses `rune bundle` flags, returning [`AppImageArgs`] and [`MsixArgs`] alongside [`Command`].
+pub fn parse_bundle_with_extras(
+    args: &[String],
+) -> Result<(Command, AppImageArgs, MsixArgs), CliError> {
     let mut opts = BundleArgs::default();
+    let mut appimage = AppImageArgs::default();
+    let mut msix = MsixArgs::default();
     let mut i = 0;
 
     while i < args.len() {
         let raw = args[i].as_str();
         let (flag, inline) = split_flag(raw);
         match flag {
-            "-h" | "--help" => return Ok(Command::Help(Some("bundle".to_string()))),
+            "-h" | "--help" => {
+                return Ok((
+                    Command::Help(Some("bundle".to_string())),
+                    AppImageArgs::default(),
+                    MsixArgs::default(),
+                ));
+            }
             "--manifest-path" => {
                 let v = value_or_next(args, &mut i, "--manifest-path", inline)?;
                 opts.manifest_path = Some(PathBuf::from(v));
@@ -274,6 +315,31 @@ pub(crate) fn parse_bundle(args: &[String]) -> Result<Command, CliError> {
                 let v = value_or_next(args, &mut i, "--publisher", inline)?;
                 opts.publisher = Some(v.to_string());
             }
+            "--shortcut-basename" => {
+                let v = value_or_next(args, &mut i, "--shortcut-basename", inline)?;
+                opts.shortcut_basename = Some(v.to_string());
+            }
+            "--appinstaller-url" => {
+                let v = value_or_next(args, &mut i, "--appinstaller-url", inline)?;
+                if v.trim().is_empty() {
+                    return Err(CliError::usage("--appinstaller-url must not be empty"));
+                }
+                msix.appinstaller_url = Some(v.to_string());
+            }
+            "--appimagetool" => {
+                let v = value_or_next(args, &mut i, "--appimagetool", inline)?;
+                if v.trim().is_empty() {
+                    return Err(CliError::usage("--appimagetool must not be empty"));
+                }
+                appimage.appimagetool = Some(PathBuf::from(v));
+            }
+            "--appimage-runtime-file" => {
+                let v = value_or_next(args, &mut i, "--appimage-runtime-file", inline)?;
+                if v.trim().is_empty() {
+                    return Err(CliError::usage("--appimage-runtime-file must not be empty"));
+                }
+                appimage.appimage_runtime_file = Some(PathBuf::from(v));
+            }
             "--dry-run" => {
                 reject_inline("--dry-run", inline)?;
                 opts.dry_run = true;
@@ -291,5 +357,5 @@ pub(crate) fn parse_bundle(args: &[String]) -> Result<Command, CliError> {
         i += 1;
     }
 
-    Ok(Command::Bundle(opts))
+    Ok((Command::Bundle(opts), appimage, msix))
 }

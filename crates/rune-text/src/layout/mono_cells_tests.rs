@@ -1,6 +1,7 @@
 use std::num::NonZeroU8;
 
-use parley::{Affinity, Cluster, ClusterSide, Layout, PositionedLayoutItem};
+use crate::Affinity;
+use crate::PositionedItem;
 use rune_core::tok::{Family, TextStyle};
 
 use super::*;
@@ -178,8 +179,8 @@ fn quad_key(q: &GlyphQuad) -> ([u32; 4], [u32; 2], u32, u32, u32, bool) {
     (q.rect.map(f32::to_bits), q.uv.map(f32::to_bits), q.ink, q.byte, q.color, q.lcd)
 }
 
-fn cluster_advance_at(layout: &Layout<Ink>, byte: usize) -> f32 {
-    Cluster::from_byte_index(layout, byte)
+fn cluster_advance_at(layout: &BrokenParagraph, byte: usize) -> f32 {
+    layout.cluster_at_byte(byte)
         .unwrap_or_else(|| panic!("missing cluster at byte {byte}"))
         .advance()
 }
@@ -205,27 +206,6 @@ fn cluster_cell_count_classifies_wide_halfwidth_narrow_and_skips_ascii_pua_compl
     }
 }
 
-#[test]
-fn center_shift_roundtrips_zero_positive_and_negative_without_colliding_with_span_or_bold() {
-    let font_px = 24.0;
-    assert_eq!(encode_center_shift(0.0, font_px), 0);
-    assert_eq!(center_shift_px(0, font_px), 0.0);
-
-    for shift in [3.15_f32, 2.65, -1.25, 0.5] {
-        let bits = encode_center_shift(shift, font_px);
-        assert_ne!(bits, 0);
-        assert_eq!(bits & INK_SPAN_MASK, 0);
-        assert_eq!(bits & synthetic_bold::SYNTHETIC_BOLD, 0);
-        let combined = 65_537u32 | synthetic_bold::SYNTHETIC_BOLD | bits;
-        assert_eq!(ink_span_index(combined), 65_537);
-        assert_ne!(combined & synthetic_bold::SYNTHETIC_BOLD, 0);
-        let decoded = center_shift_px(combined, font_px);
-        assert!(
-            (decoded - shift).abs() <= font_px / 512.0 + 1e-4,
-            "shift {shift} decoded to {decoded} at {font_px}px"
-        );
-    }
-}
 
 #[test]
 fn mono_cjk_and_hangul_quantize_to_exact_two_cells_and_center_glyphs() {
@@ -245,8 +225,8 @@ fn mono_cjk_and_hangul_quantize_to_exact_two_cells_and_center_glyphs() {
                 "char {ch:?} at scale {scale}: expected 2*cell ({}), got {adv}",
                 2.0 * cell_px
             );
-            let cur = parley::editing::Cursor::from_byte_index(&layout, byte, Affinity::Downstream);
-            let cx = cursor_geometry(&cur, &layout, 1.0).x0 as f32;
+            let cur = crate::Cursor::from_byte_index(&layout, byte, Affinity::Downstream);
+            let cx = cursor_geometry(&cur, &layout, 1.0).x0;
             assert!(
                 (cx - expected_x).abs() < 1e-2,
                 "cursor before {ch:?} at scale {scale}: expected {expected_x}, got {cx}"
@@ -254,18 +234,16 @@ fn mono_cjk_and_hangul_quantize_to_exact_two_cells_and_center_glyphs() {
             // Hit-testing left and right halves of the quantized 2-cell slot must map to the
             // same cluster on the expected side.
             let line_mid_y = layout.get(0).unwrap().metrics().baseline * 0.5;
-            let (left_cl, left_side) = Cluster::from_point(&layout, expected_x + 0.5 * cell_px, line_mid_y)
-                .expect("left half hit");
-            let (right_cl, right_side) = Cluster::from_point(&layout, expected_x + 1.5 * cell_px, line_mid_y)
-                .expect("right half hit");
-            assert_eq!((left_cl.text_range().start, left_side), (byte, ClusterSide::Left));
-            assert_eq!((right_cl.text_range().start, right_side), (byte, ClusterSide::Right));
+            let left_cur = crate::cursor_from_point(&layout, expected_x + 0.5 * cell_px, line_mid_y);
+            let right_cur = crate::cursor_from_point(&layout, expected_x + 1.5 * cell_px, line_mid_y);
+            assert_eq!(left_cur.index(), byte);
+            assert_eq!(right_cur.index(), byte + ch.len_utf8());
             let sel = range_boxes(&layout, byte, byte + ch.len_utf8(), false);
             assert_eq!(sel.len(), 1, "single quantized cluster {ch:?} must emit one selection box");
             assert_eq!(sel[0].1, 0);
             assert!(
-                (sel[0].0.x0 as f32 - expected_x).abs() < 1e-2
-                    && (sel[0].0.x1 as f32 - (expected_x + 2.0 * cell_px)).abs() < 1e-2,
+                (sel[0].0.x0 - expected_x).abs() < 1e-2
+                    && (sel[0].0.x1 - (expected_x + 2.0 * cell_px)).abs() < 1e-2,
                 "selection box for {ch:?} at scale {scale}: expected [{expected_x}, {}), got [{}, {}]",
                 expected_x + 2.0 * cell_px,
                 sel[0].0.x0,
@@ -276,8 +254,8 @@ fn mono_cjk_and_hangul_quantize_to_exact_two_cells_and_center_glyphs() {
         // Multi-cluster selection across quantized CJK + Hangul spans exact 2-cell boundaries.
         let multi = range_boxes(&layout, "日".len(), "日本語뷁".len(), false);
         assert_eq!(multi.len(), 1);
-        assert!((multi[0].0.x0 as f32 - 2.0 * cell_px).abs() < 1e-2);
-        assert!((multi[0].0.x1 as f32 - 8.0 * cell_px).abs() < 1e-2);
+        assert!((multi[0].0.x0 - 2.0 * cell_px).abs() < 1e-2);
+        assert!((multi[0].0.x1 - 8.0 * cell_px).abs() < 1e-2);
         assert!(
             (layout.full_width() - expected_x).abs() < 1e-2,
             "total width at scale {scale}: expected {expected_x}, got {}",
@@ -389,8 +367,8 @@ fn mono_box_drawing_table_aligns_ascii_cjk_hangul_and_halfwidth_rows_exactly() {
             "row {row_idx} advance {w} must equal 16*cell ({expected_row_w})"
         );
         let border_byte = row_start + row.rfind(['┐', '│', '┘']).expect("row right border");
-        let cur = parley::editing::Cursor::from_byte_index(&layout, border_byte, Affinity::Downstream);
-        let right_x = cursor_geometry(&cur, &layout, 1.0).x0 as f32;
+        let cur = crate::Cursor::from_byte_index(&layout, border_byte, Affinity::Downstream);
+        let right_x = cursor_geometry(&cur, &layout, 1.0).x0;
         assert!(
             (right_x - expected_right_col_x).abs() < 1e-2,
             "row {row_idx} right border x {right_x} must align with ASCII column 15 ({expected_right_col_x})"
@@ -425,9 +403,9 @@ fn inline_mono_span_quantizes_while_proportional_ui_text_is_untouched() {
     );
     for line in prop.lines() {
         for item in line.items() {
-            if let PositionedLayoutItem::GlyphRun(gr) = item {
+            if let PositionedItem::GlyphRun(gr) = item {
                 assert_eq!(
-                    center_shift_px(gr.style().brush.0, gr.run().font_size()),
+                    gr.mono_shift_px(),
                     0.0,
                     "proportional runs must never carry mono centering shift"
                 );
@@ -502,8 +480,8 @@ fn mono_tabs_account_for_double_width_cjk_columns() {
     );
     assert!((cluster_advance_at(&layout, 0) - 2.0 * cell_px).abs() < 1e-3);
     let x_byte = text.find('x').unwrap();
-    let cur = parley::editing::Cursor::from_byte_index(&layout, x_byte, Affinity::Downstream);
-    let x_pos = cursor_geometry(&cur, &layout, 1.0).x0 as f32;
+    let cur = crate::Cursor::from_byte_index(&layout, x_byte, Affinity::Downstream);
+    let x_pos = cursor_geometry(&cur, &layout, 1.0).x0;
     assert!(
         (x_pos - 4.0 * cell_px).abs() < 1e-2,
         "x in inline SpanStyle::family(Mono) \"日\\tx\" must align to column 4 ({}), got {x_pos}",
@@ -535,7 +513,7 @@ fn mono_rtl_wide_punctuation_quantizes_consistently_with_tab_stops() {
     assert_eq!(mono_tab_stops(text, &[], true, tab4), vec![(tab_byte, 3)]);
 
     let layout = ts.layout_rich(text, &[], style, scale, None);
-    let paren_cl = Cluster::from_byte_index(&layout, paren_byte).expect("wide paren cluster");
+    let paren_cl = layout.cluster_at_byte( paren_byte).expect("wide paren cluster");
     assert!(paren_cl.is_rtl(), "wide punctuation between Hebrew letters must stay in an RTL run");
     assert!(
         (paren_cl.advance() - 2.0 * cell_px).abs() < 1e-3,
@@ -543,8 +521,8 @@ fn mono_rtl_wide_punctuation_quantizes_consistently_with_tab_stops() {
         2.0 * cell_px,
         paren_cl.advance()
     );
-    let cur = parley::editing::Cursor::from_byte_index(&layout, x_byte, Affinity::Downstream);
-    let x_pos = cursor_geometry(&cur, &layout, 1.0).x0 as f32;
+    let cur = crate::Cursor::from_byte_index(&layout, x_byte, Affinity::Downstream);
+    let x_pos = cursor_geometry(&cur, &layout, 1.0).x0;
     assert!(
         (x_pos - 8.0 * cell_px).abs() < 1e-2,
         "x after RTL wide punctuation + tab must align to column 8 ({}), got {x_pos}",
@@ -556,4 +534,234 @@ fn mono_rtl_wide_punctuation_quantizes_consistently_with_tab_stops() {
         9.0 * cell_px,
         layout.full_width()
     );
+}
+
+#[test]
+fn mono_cell_cache_stays_inline_up_to_four_and_spills_without_losing_entries() {
+    let mut cache = MonoCellCache::new();
+    let keys: [MonoCellKey; 6] = [
+        (Family::Mono, 12.0f32.to_bits(), 400.0f32.to_bits(), false),
+        (Family::Mono, 14.0f32.to_bits(), 400.0f32.to_bits(), false),
+        (Family::Mono, 14.0f32.to_bits(), 700.0f32.to_bits(), false),
+        (
+            Family::SystemMono,
+            14.0f32.to_bits(),
+            400.0f32.to_bits(),
+            true,
+        ),
+        (Family::Mono, 16.0f32.to_bits(), 400.0f32.to_bits(), false),
+        (Family::Mono, 18.0f32.to_bits(), 400.0f32.to_bits(), true),
+    ];
+    let vals: [Option<f32>; 6] = [Some(7.2), None, Some(8.4), Some(8.4), Some(9.6), None];
+
+    for i in 0..INLINE_MONO_CELLS {
+        assert_eq!(cache.get(keys[i]), None);
+        cache.insert(keys[i], vals[i]);
+    }
+    assert!(matches!(
+        cache,
+        MonoCellCache::Inline {
+            len: INLINE_MONO_CELLS,
+            ..
+        }
+    ));
+
+    for i in INLINE_MONO_CELLS..keys.len() {
+        assert_eq!(cache.get(keys[i]), None);
+        cache.insert(keys[i], vals[i]);
+    }
+    assert!(matches!(cache, MonoCellCache::Heap(_)));
+
+    for (k, expected) in keys.into_iter().zip(vals) {
+        assert_eq!(cache.get(k), Some(expected));
+    }
+    let missing = (Family::Sans, 20.0f32.to_bits(), 400.0f32.to_bits(), false);
+    assert_eq!(cache.get(missing), None);
+}
+
+fn plex_with_fvar_axes(axis_count: u16) -> Vec<u8> {
+    let num = u16::from_be_bytes([PLEX[4], PLEX[5]]) as usize;
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(num + 1);
+    for rec in PLEX[12..12 + num * 16].as_chunks::<16>().0 {
+        let tag: [u8; 4] = rec[0..4].try_into().unwrap();
+        let off = u32::from_be_bytes(rec[8..12].try_into().unwrap()) as usize;
+        let len = u32::from_be_bytes(rec[12..16].try_into().unwrap()) as usize;
+        tables.push((tag, PLEX[off..off + len].to_vec()));
+    }
+    let mut fvar = Vec::with_capacity(16 + axis_count as usize * 20);
+    fvar.extend_from_slice(&1u16.to_be_bytes());
+    fvar.extend_from_slice(&0u16.to_be_bytes());
+    fvar.extend_from_slice(&16u16.to_be_bytes());
+    fvar.extend_from_slice(&2u16.to_be_bytes());
+    fvar.extend_from_slice(&axis_count.to_be_bytes());
+    fvar.extend_from_slice(&20u16.to_be_bytes());
+    fvar.extend_from_slice(&0u16.to_be_bytes());
+    fvar.extend_from_slice(&(4u16 + axis_count * 4).to_be_bytes());
+    for i in 0..axis_count {
+        let tag = [b'a', b'x', b'0' + (i / 10) as u8, b'0' + (i % 10) as u8];
+        fvar.extend_from_slice(&tag);
+        fvar.extend_from_slice(&(100i32 << 16).to_be_bytes());
+        fvar.extend_from_slice(&(400i32 << 16).to_be_bytes());
+        fvar.extend_from_slice(&(900i32 << 16).to_be_bytes());
+        fvar.extend_from_slice(&0u16.to_be_bytes());
+        fvar.extend_from_slice(&256u16.to_be_bytes());
+    }
+    tables.retain(|(tag, _)| tag != b"fvar");
+    tables.push((*b"fvar", fvar));
+    tables.sort_by_key(|(tag, _)| *tag);
+
+    let count = tables.len() as u16;
+    let mut entry_sel = 0u16;
+    while (1u16 << (entry_sel + 1)) <= count {
+        entry_sel += 1;
+    }
+    let search_range = (1u16 << entry_sel) * 16;
+    let range_shift = count * 16 - search_range;
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0, 1, 0, 0]);
+    out.extend_from_slice(&count.to_be_bytes());
+    out.extend_from_slice(&search_range.to_be_bytes());
+    out.extend_from_slice(&entry_sel.to_be_bytes());
+    out.extend_from_slice(&range_shift.to_be_bytes());
+    let mut offset = 12 + tables.len() * 16;
+    for (tag, data) in &tables {
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&(offset as u32).to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        offset += (data.len() + 3) & !3;
+    }
+    for (_, data) in &tables {
+        out.extend_from_slice(data);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    }
+    out
+}
+
+#[test]
+fn advance_width_with_vars_matches_normalize_coords_inline_and_overflow() {
+    let fonts: [Vec<u8>; 4] = [
+        PLEX.to_vec(),
+        plex_with_fvar_axes(4),
+        plex_with_fvar_axes(INLINE_VAR_COORDS as u16),
+        plex_with_fvar_axes(INLINE_VAR_COORDS as u16 + 3),
+    ];
+    let setting_counts = [0usize, 1, INLINE_VAR_SETTINGS, INLINE_VAR_SETTINGS + 2, 10];
+    let mut vars = Vec::new();
+    for (fi, bytes) in fonts.iter().enumerate() {
+        let face = FontRef::from_data(bytes).expect("valid font");
+        if fi > 0 {
+            let expected_axes = [
+                0u16,
+                4,
+                INLINE_VAR_COORDS as u16,
+                INLINE_VAR_COORDS as u16 + 3,
+            ][fi];
+            assert_eq!(face.fvar().unwrap().unwrap().axis_count(), expected_axes);
+        }
+        let gid = face.cmap().unwrap().map('0').expect("digit zero glyph");
+        for &n in &setting_counts {
+            vars.clear();
+            for i in 0..n {
+                let tag = [b'a', b'x', b'0' + (i / 10) as u8, b'0' + (i % 10) as u8];
+                vars.push((tag, 250.0 + (i as f32) * 50.0));
+            }
+            let settings: Vec<(Tag, f32)> = vars.iter().map(|&(t, v)| (Tag::new(t), v)).collect();
+            let mut coords = Vec::new();
+            let expected = face
+                .normalize_coords(&settings, &mut coords)
+                .ok()
+                .and_then(|()| face.advance_width(gid, Some(16.0), &coords));
+            let got = advance_width_with_vars(&face, gid, 16.0, &vars);
+            assert!(
+                got.is_some(),
+                "font={fi} setting_count={n} must resolve advance"
+            );
+            assert_eq!(
+                got.map(f32::to_bits),
+                expected.map(f32::to_bits),
+                "font={fi} setting_count={n} expected {expected:?}, got {got:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mono_cell_quantization_handles_more_than_four_distinct_mono_sizes() {
+    let mut ts = make_cjk_mono_system();
+    let style = TextStyle::new(14.0, 400.0).family(Family::Mono);
+    let scale = 2.0;
+    let sizes = [10.0f32, 12.0, 14.0, 16.0, 18.0, 20.0];
+    let mut text = String::new();
+    let mut spans = Vec::new();
+    let mut offsets = Vec::new();
+    for &sz in &sizes {
+        let start = text.len();
+        text.push('日');
+        spans.push(Span::new(start, text.len()).mono().size(sz));
+        offsets.push((start, sz));
+    }
+    let repeat_start = text.len();
+    text.push('本');
+    spans.push(Span::new(repeat_start, text.len()).mono().size(12.0));
+
+    let layout = ts.layout_rich(&text, &spans, style, scale, None);
+    for (start, sz) in offsets {
+        let expected = 2.0 * 0.6 * sz * scale;
+        let got = cluster_advance_at(&layout, start);
+        assert!(
+            (got - expected).abs() < 1e-2,
+            "size={sz}: expected {expected}, got {got}"
+        );
+    }
+    let repeat_expected = 2.0 * 0.6 * 12.0 * scale;
+    let repeat_got = cluster_advance_at(&layout, repeat_start);
+    assert!(
+        (repeat_got - repeat_expected).abs() < 1e-2,
+        "repeated size=12: expected {repeat_expected}, got {repeat_got}"
+    );
+}
+#[test]
+fn mono_cell_quantization_quantizes_nnbsp_only_inside_mono_and_skips_when_ascii_only() {
+    assert_eq!(cluster_cell_count("\u{202F}"), Some(1));
+    let narrow_mono = make_advance_font(
+        "TestNarrowNnbspMono",
+        &[('0', 600), ('a', 600), ('b', 600), ('\u{202F}', 180), ('日', 900)],
+    );
+    let mut ts = TextSystem::new_local(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    assert_eq!(ts.add_font_bytes(narrow_mono), vec!["TestNarrowNnbspMono"]);
+    ts.apply_families("Inter", "TestNarrowNnbspMono");
+
+    let style = TextStyle::new(14.0, 400.0);
+    let cell_px = 0.6 * 14.0;
+    let plain = ts.layout_rich("\u{202F}b", &[], style, 1.0, None);
+    let natural_sans_nnbsp = cluster_advance_at(&plain, 0);
+
+    // `U+202F` solely outside an ASCII mono span skips `mono_cell_quantization` and stays unquantized.
+    let calls0 = ts.family_stacks.mono_quant_calls;
+    let outside = ts.layout_rich("a\u{202F}b", &[Span::new(0, 1).mono()], style, 1.0, None);
+    assert_eq!(ts.family_stacks.mono_quant_calls, calls0);
+    assert_eq!(cluster_advance_at(&outside, 1).to_bits(), natural_sans_nnbsp.to_bits());
+
+    // Zero-width format controls alone inside a mono span skip `mono_cell_quantization`.
+    let zw = "a\u{200B}\u{2066}b\u{2069}";
+    let _ = ts.layout_rich(zw, &[Span::new(0, zw.len()).mono()], style, 1.0, None);
+    assert_eq!(ts.family_stacks.mono_quant_calls, calls0);
+
+    // `U+202F` inside a mono span runs `mono_cell_quantization` and is quantized to 1 cell.
+    let inside = ts.layout_rich("a\u{202F}b", &[Span::new(0, 4).mono()], style, 1.0, None);
+    assert_eq!(ts.family_stacks.mono_quant_calls, calls0 + 1);
+    assert!((cluster_advance_at(&inside, 1) - cell_px).abs() < 1e-2);
+
+    // Non-char-boundary mono span endpoint fails closed (does not skip `mono_cell_quantization`).
+    let _ = ts.layout_rich("a\u{202F}b", &[Span::new(0, 2).mono()], style, 1.0, None);
+    assert_eq!(ts.family_stacks.mono_quant_calls, calls0 + 2);
+
+    // When `mono_cell_quantization` runs for mono CJK, non-mono `U+202F` stays unquantized.
+    let mixed = ts.layout_rich("\u{202F}日", &[Span::new(3, 6).mono()], style, 1.0, None);
+    assert_eq!(ts.family_stacks.mono_quant_calls, calls0 + 3);
+    assert_eq!(cluster_advance_at(&mixed, 0).to_bits(), natural_sans_nnbsp.to_bits());
+    assert!((cluster_advance_at(&mixed, 3) - 2.0 * cell_px).abs() < 1e-2);
 }

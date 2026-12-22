@@ -5,8 +5,8 @@
 
 use std::ops::Range;
 
-use accesskit::{Node as AkNode, NodeId as AkId, Role};
-use serde_json::Value;
+use rune_a11y::{Node as AkNode, NodeId as AkId, Role};
+use rune_json::Value;
 
 use super::runs;
 use crate::a11y::dump;
@@ -35,7 +35,7 @@ fn fake_checker(s: &str) -> Vec<(usize, usize)> {
 }
 
 fn text_runs_for<'a>(
-    tree: &'a accesskit::TreeUpdate,
+    tree: &'a rune_a11y::TreeUpdate,
     key: &str,
 ) -> (&'a AkNode, Vec<(AkId, &'a AkNode)>) {
     let (_, node) = tree
@@ -209,7 +209,7 @@ fn spellcheck_skip_and_pills_filter_paint_and_accesskit_runs() {
     // `accessibility_json()` surfaces `spellingErrors` for the field; full run dump marks the run.
     let json = rt.accessibility_json();
     let field_json = find_json(&json, "composer").expect("composer in accessibility_json");
-    assert_eq!(field_json["spellingErrors"], serde_json::json!(["wrnog"]));
+    assert_eq!(field_json["spellingErrors"], rune_json::json!(["wrnog"]));
 
     let full_json = dump::json(&tree, true);
     let full_field = find_json(&full_json, "composer").expect("composer in full dump");
@@ -292,7 +292,7 @@ fn spellcheck_skip_builder_normalization_multiline_and_incremental_a11y_update()
     assert_split_run_invariants(&rt, "notes", "First mispelled line\nSecond anotherr line");
     assert_eq!(
         find_json(&rt.accessibility_json(), "notes").unwrap()["spellingErrors"],
-        serde_json::json!(["mispelled", "anotherr"])
+        rune_json::json!(["mispelled", "anotherr"])
     );
 
     // Skipping the second misspelled word updates both snapshot and incremental AccessKit update.
@@ -304,7 +304,7 @@ fn spellcheck_skip_builder_normalization_multiline_and_incremental_a11y_update()
     assert_eq!(spelling_fill_count(&snap2, "notes"), 1);
     assert_eq!(
         find_json(&rt.accessibility_json(), "notes").unwrap()["spellingErrors"],
-        serde_json::json!(["mispelled"])
+        rune_json::json!(["mispelled"])
     );
 
     // Turning spellcheck off clears all spelling-error runs cleanly.
@@ -533,7 +533,7 @@ fn spellcheck_typing_pause_suppresses_a11y_until_settled() {
     assert_eq!(spelling_fill_count(&snap_settled, "draft"), 1);
     assert_eq!(
         find_json(&rt.accessibility_json(), "draft").unwrap()["spellingErrors"],
-        serde_json::json!(["wrnog"])
+        rune_json::json!(["wrnog"])
     );
 }
 
@@ -601,7 +601,7 @@ fn spellcheck_field_menu_skips_excluded_ranges_and_pills() {
 }
 
 fn long_field_line_nodes<'a>(
-    tree: &'a accesskit::TreeUpdate,
+    tree: &'a rune_a11y::TreeUpdate,
     key: &str,
 ) -> (&'a AkNode, Vec<(AkId, &'a AkNode)>) {
     let (_, node) = tree
@@ -683,7 +683,7 @@ fn spellcheck_long_field_over_64kib_and_elided_field_stay_in_sync() {
     assert!(err_segs[0].0.next_on_line().is_some());
     assert_eq!(
         find_json(&rt.accessibility_json(), "big").unwrap()["spellingErrors"],
-        serde_json::json!(["wrnog"])
+        rune_json::json!(["wrnog"])
     );
 
     // Skipping "wrnog" invalidates `lines_box_print` incrementally and clears marks + a11y error.
@@ -743,38 +743,41 @@ fn spellcheck_long_field_over_64kib_and_elided_field_stay_in_sync() {
     assert_eq!(e_errs, vec!["wrnog"]);
     assert_eq!(
         find_json(&ert.accessibility_json(), "trunc").unwrap()["spellingErrors"],
-        serde_json::json!(["wrnog"])
+        rune_json::json!(["wrnog"])
     );
 }
 
 #[test]
 fn vendored_adapters_map_is_spelling_error_and_preserve_size_budgets() {
-    const MACOS_NODE: &str = include_str!("../../../../../vendor/accesskit_macos/src/node.rs");
-    const MACOS_PATCH: &str = include_str!("../../../../../vendor/accesskit_macos.patch");
-    const WIN_TEXT: &str = include_str!("../../../../../vendor/accesskit_windows/src/text.rs");
-    const WIN_UTIL: &str = include_str!("../../../../../vendor/accesskit_windows/src/util.rs");
-    const WIN_PATCH: &str = include_str!("../../../../../vendor/accesskit_windows.patch");
-    const ATSPI_ATTRS: &str =
-        include_str!("../../../../../vendor/accesskit_atspi_common/src/text_attributes.rs");
-    const ATSPI_NODE: &str =
-        include_str!("../../../../../vendor/accesskit_atspi_common/src/node.rs");
-    const ATSPI_PATCH: &str =
-        include_str!("../../../../../vendor/accesskit_atspi_common.patch");
+    const MACOS_NODE_TEXT: &str = include_str!("../../../../rune-a11y/src/macos/node/text.rs");
+    const WIN_TEXT: &str = include_str!("../../../../rune-a11y/src/windows/text.rs");
+    const WIN_UTIL: &str = include_str!("../../../../rune-a11y/src/windows/util.rs");
+    const LINUX_NODE_TEXT: &str =
+        include_str!("../../../../rune-a11y/src/linux/node_text.rs");
 
-    for (src, patch, needle) in [
-        (MACOS_NODE, MACOS_PATCH, "NSAccessibilityMarkedMisspelledTextAttribute"),
-        (MACOS_NODE, MACOS_PATCH, "NSAccessibilityMisspelledTextAttribute"),
-        (WIN_TEXT, WIN_PATCH, "UIA_AnnotationTypesAttributeId"),
-        (WIN_TEXT, WIN_PATCH, "AnnotationType_SpellingError"),
-        (WIN_UTIL, WIN_PATCH, "pub(crate) struct AnnotationTypes"),
-        (ATSPI_ATTRS, ATSPI_PATCH, "\"invalid\" => invalid"),
-        (ATSPI_NODE, ATSPI_PATCH, "want_spelling"),
+    for (src, needle) in [
+        (WIN_TEXT, "UIA_AnnotationTypesAttributeId"),
+        (WIN_TEXT, "AnnotationType_SpellingError"),
+        (WIN_UTIL, "pub(crate) struct AnnotationTypes"),
     ] {
-        assert!(src.contains(needle), "vendored adapter missing `{needle}`");
-        assert!(patch.contains(needle), "vendored patch missing `{needle}`");
+        assert!(src.contains(needle), "crates/rune-a11y/src/windows missing `{needle}`");
+    }
+
+    for needle in [
+        "\"invalid\" => node.data().is_spelling_error().then(|| \"spelling\".into())",
+        "want_spelling",
+    ] {
+        assert!(LINUX_NODE_TEXT.contains(needle), "crates/rune-a11y/src/linux/node_text.rs missing `{needle}`");
+    }
+
+    for needle in [
+        "NSAccessibilityMarkedMisspelledTextAttribute",
+        "NSAccessibilityMisspelledTextAttribute",
+    ] {
+        assert!(MACOS_NODE_TEXT.contains(needle), "crates/rune-a11y/src/macos/node/text.rs missing `{needle}`");
     }
 
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
-    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 144, "Node must remain strictly 144 bytes");
+    assert!(std::mem::size_of::<crate::runtime::Node>() <= 104, "Node must remain <= 104 bytes");
     assert!(std::mem::size_of::<crate::Tx>() <= 400, "Tx must remain <= 400 bytes");
 }

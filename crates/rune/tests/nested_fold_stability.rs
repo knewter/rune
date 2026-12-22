@@ -544,3 +544,130 @@ fn give_way_fractional_height_125x_no_post_settle_jump() {
         }
     }
 }
+
+#[test]
+fn folding_card_keeps_its_inset_and_only_feathers_hidden_content() {
+    use rune::Spring;
+    use rune::render::{KIND_RECT, unpack_fade};
+
+    fn view(open: &bool, _: &mut Cx<bool>) -> El {
+        let content = el().w_full().h(320.0).fill(Color::WHITE);
+        let viewport = col().key("viewport").w_full().h(120.0).scroll(ScrollSpec { stick_bottom: false })
+            .growth_card(7.0, 0.0).clip_fade(4.0, 0.0, 4.0, 10.0).clip_fade_while_moving().child(content);
+        let card = col().key("card").w_full().h(122.0).padding(1.0).radius(6.0).fill(Color::BLACK)
+            .growth_card(6.0, 0.0).child(viewport);
+        let slot = col().w_full().h(if *open { 162.0 } else { 0.0 }).child(col().w_full().pt(10.0).child(card));
+        let row = col().key("fold").w_full().fold_glide(Spring::new(0.2, 0.0)).fold_feather(24.0)
+            .clip_soft(0.0).child(el().w_full().h(28.0)).child(slot);
+        col().w_full().growth(GrowthSpec::default()).child(row)
+    }
+    let mut rt = Runtime::new(true, view, (260.0, 320.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let mut moving = [0; 2];
+    for (open, ticks) in [(false, 9), (true, 60), (false, 55), (true, 60)] {
+        rt.update(move |s, _| *s = open);
+        for tick in 0..ticks {
+            rt.frame(1.0 / 120.0);
+            let rows = rt.elements();
+            let at = |key: &str| rows.iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+            let row = at("fold");
+            let card = at("card");
+            let available = row[3] - 28.0 - 10.0 - 6.0;
+            if available < 5.0 { continue; }
+            let ink = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.fill[0] > 0.95).unwrap();
+            let rim = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.radii[0] > 0.0).unwrap();
+            assert_eq!(unpack_fade(rim.fade).0[3], 0.0, "faded rim at {tick}");
+            assert!(rim.clip[3] <= 2.0 * (row[1] + row[3]) + 0.5 || available >= 122.0);
+            let [left, _, right, bottom_fade] = unpack_fade(ink.fade).0;
+            assert_eq!([left, right], [8.0, 8.0]);
+            let fade = bottom_fade / 2.0;
+            let bottom = (row[1] + row[3] - 6.0).min(card[1] + 122.0);
+            assert!((card[1] + card[3] - bottom).abs() <= 0.51, "open={open} tick={tick}: {card:?} vs {row:?}");
+            assert!((ink.clip[3] / 2.0 - (bottom - 1.0)).abs() <= 0.51);
+            let expected = (122.0 - available).clamp(0.0, 10.0);
+            assert!((fade - expected).abs() <= 0.51, "open={open} tick={tick}: {fade} vs {expected}");
+            if expected >= 8.0 { moving[usize::from(open)] += 1; }
+            if tick == 59 { assert_eq!(fade, 0.0); }
+        }
+    }
+    assert!(moving.iter().all(|&ticks| ticks >= 4), "{moving:?}");
+}
+
+#[test]
+fn a_new_step_rides_the_group_while_it_is_opening() {
+    fn view(count: &usize, _: &mut Cx<usize>) -> El {
+        let spring = rune::Spring::new(0.20, 0.0);
+        let mut group = col().key("group").w_full().fold_glide(spring)
+            .child(el().w_full().h(39.0));
+        if *count > 0 {
+            let mut steps = col().key("steps").w_full().growth(GrowthSpec::default());
+            for i in 0..*count {
+                steps = steps.child(col().key(format!("step-{i}")).w_full().fold_glide(spring)
+                    .child(el().w_full().h(32.0)));
+            }
+            group = group.child(steps);
+        }
+        col().size(360.0, 440.0).scroll(ScrollSpec::stick_bottom()).child(
+            col().w_full().growth(GrowthSpec::default())
+                .child(group).child(el().key("status").w_full().h(24.0)),
+        )
+    }
+
+    // A third step arrives 13 ticks into a two-step disclosure. The group
+    // must keep opening while the step grows, not reveal it all at once.
+    let mut rt = Runtime::new(0, view, (360.0, 440.0), Env::new(true, 2.0));
+    rt.set_system_reduced_motion(false);
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+    rt.update(|count, tx| { *count = 2; tx.animated(); });
+    let mut last = 39.0;
+    let mut peak = (0.0_f32, 0);
+    for tick in 0..100 {
+        if tick == 13 {
+            rt.update(|count, tx| { *count = 3; tx.animated(); });
+        }
+        rt.frame(1.0 / 120.0);
+        let shown = find_el(&rt.elements(), "status").rect[1];
+        assert!(shown >= last - 0.01, "tick {tick}: {last} -> {shown}");
+        if shown - last > peak.0 { peak = (shown - last, tick); }
+        assert_eq!(rt.paint_keep_mismatches(), 0);
+        last = shown;
+    }
+    assert!((last - 135.0).abs() < 0.01, "group ended at {last}");
+    assert!(peak.0 < 8.0, "group jumped {} pt at tick {}", peak.0, peak.1);
+}
+
+#[test]
+fn shrinking_a_step_inside_an_opening_group_does_not_reveal_the_group() {
+    fn view(height: &u32, _: &mut Cx<u32>) -> El {
+        let spring = rune::Spring::new(0.20, 0.0);
+        let mut group = col().key("group").w_full().fold_glide(spring)
+            .child(el().w_full().h(30.0));
+        if *height > 0 {
+            let step = col().key("step").w_full().fold_glide(spring)
+                .child(el().w_full().h(*height as f32));
+            group = group.child(col().key("steps").w_full().growth(GrowthSpec::default()).child(step));
+        }
+        col().size(360.0, 440.0).scroll(ScrollSpec::stick_bottom()).child(
+            col().w_full().growth(GrowthSpec::default())
+                .child(group).child(el().key("status").w_full().h(24.0)),
+        )
+    }
+
+    // The step's placeholder is taller than the result. It shrinks by 80 pt
+    // while less than 80 pt of the enclosing disclosure has been revealed.
+    let mut rt = Runtime::new(0, view, (360.0, 440.0), Env::new(true, 2.0));
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+    rt.update(|h, tx| { *h = 160; tx.animated(); });
+    for _ in 0..3 { rt.frame(1.0 / 120.0); }
+    let before = find_el(&rt.elements(), "status").rect[1];
+    assert!((30.0..80.0).contains(&before), "group at {before}");
+    rt.update(|h, tx| { *h = 80; tx.animated(); });
+    rt.frame(0.0);
+    let after = find_el(&rt.elements(), "status").rect[1];
+    assert!((after - before).abs() < 0.1, "zero-time group jump: {before} -> {after}");
+    for _ in 0..120 { rt.frame(1.0 / 120.0); }
+    let end = find_el(&rt.elements(), "status").rect[1];
+    assert!((end - 110.0).abs() < 0.1, "group landed at {end}");
+}

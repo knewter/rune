@@ -369,3 +369,181 @@ fn copy_text_preserves_blank_lines_across_mounted_and_unmounted_paths() {
     assert_eq!(vrt.copy_text().as_deref(), Some(expected_virt));
     assert_eq!(finish_copy(&vrt), expected_virt);
 }
+
+#[test]
+fn trim_uncopied_in_and_with_trailing_space_if_stay_on_utf8_char_boundaries() {
+    let padded = "\u{202f}café\u{202f}";
+    assert_eq!(super::trim_uncopied_in(padded, &[(0, 2), (9, 11)], (0, padded.len())), (3, 8));
+    assert_eq!(super::trim_uncopied_in(padded, &[(1, 3), (8, 10)], (0, padded.len())), (3, 8));
+    assert_eq!(&padded[3..8], "café");
+
+    assert_eq!(super::trim_uncopied_in("éa", &[(0, 1)], (0, 3)), (2, 3));
+    assert_eq!(super::trim_uncopied_in("éa", &[(1, 2)], (0, 3)), (2, 3));
+    assert_eq!(super::trim_uncopied_in("café", &[(4, 5)], (0, 5)), (0, 3));
+    assert_eq!(super::trim_uncopied_in("café", &[(3, 4)], (0, 5)), (0, 3));
+    assert_eq!(super::trim_uncopied_in("é", &[(0, 1)], (0, 2)), (0, 2));
+    assert_eq!(super::trim_uncopied_in("é", &[(0, 1)], (0, 1)), (0, 0));
+    assert_eq!(super::trim_uncopied_in("éa", &[], (1, 3)), (0, 3));
+    assert_eq!(super::trim_uncopied_in("aé", &[], (0, 2)), (0, 1));
+    assert_eq!(super::trim_uncopied_in("aé", &[(0, 1)], (3, 1)), (3, 1));
+    assert_eq!(super::trim_uncopied_in("éa", &[(1, 1), (2, 1)], (0, 3)), (0, 3));
+    assert_eq!(super::trim_uncopied_in("abXcd", &[(1, 2), (0, 1), (3, 4), (4, 5)], (0, 5)), (2, 3));
+    assert_eq!(super::trim_uncopied_in("café", &[(4, u32::MAX)], (0, 99)), (0, 3));
+
+    let mut wrapped = crate::el::TextSpec::new("éhelloé".into());
+    wrapped.cold.uncopied = vec![(0, 1), (8, 9)];
+    assert_eq!(super::copy_slice_aligned(&wrapped, 0, wrapped.content.len()).as_deref(), Some("hello"));
+    assert_eq!(super::copy_slice_aligned(&wrapped, 0, 2).as_deref(), Some(""));
+    assert_eq!(super::copy_slice_aligned(&wrapped, 2, 7).as_deref(), Some("hello"));
+    let mut mid = crate::el::TextSpec::new("aéb".into());
+    mid.cold.uncopied = vec![(1, 2)];
+    assert_eq!(super::copy_slice_aligned(&mid, 0, mid.content.len()).as_deref(), Some("ab"));
+    wrapped.redacted = true;
+    assert_eq!(super::copy_slice_aligned(&wrapped, 0, wrapped.content.len()), None);
+
+    let mut srt = crate::Runtime::new(
+        (),
+        |_: &(), _| {
+            crate::col().size(200.0, 40.0).child(
+                crate::text("éhelloé")
+                    .key("wrapped")
+                    .font(crate::TextStyle::new(14.0, 400.0))
+                    .selectable(true)
+                    .uncopied(0..1)
+                    .uncopied(8..9),
+            )
+        },
+        (200.0, 40.0),
+        crate::Env::new(true, 1.0),
+    );
+    srt.frame(0.0);
+    srt.update(|_, tx| tx.select_all_text("wrapped"));
+    srt.frame(0.016);
+    let sel = srt.selection().expect("selection");
+    assert!(sel.texts()[0].is_whole());
+    assert_eq!(sel.texts()[0].text(), "hello");
+    assert_eq!(sel.text(), "hello");
+
+    let sample = "aé🦀";
+    let span_sets: [&[(u32, u32)]; 4] = [&[], &[(0, 1), (4, 5)], &[(1, 2), (2, 3)], &[(0, 100)]];
+    for spans in span_sets {
+        for raw_a in 0..=sample.len() + 2 {
+            for raw_b in 0..=sample.len() + 2 {
+                let (a, b) = super::trim_uncopied_in(sample, spans, (raw_a, raw_b));
+                assert!(
+                    sample.is_char_boundary(a) && sample.is_char_boundary(b),
+                    "spans={spans:?} raw=({raw_a}, {raw_b}) -> ({a}, {b})"
+                );
+                if raw_a <= raw_b {
+                    assert!(a <= b && sample.get(a..b).is_some());
+                }
+            }
+        }
+    }
+
+    let line = "café  —";
+    assert_eq!(super::units::with_trailing_space_if(line, (0, 5), true), (0, 7));
+    assert_eq!(super::units::with_trailing_space_if(line, (0, 5), false), (0, 5));
+    assert_eq!(super::units::with_trailing_space_if(line, (0, 4), true), (0, 4));
+    assert_eq!(super::units::with_trailing_space_if(line, (4, 5), true), (4, 5));
+    assert_eq!(super::units::with_trailing_space_if(line, (4, 8), true), (4, 8));
+    assert_eq!(super::units::with_trailing_space_if(line, (7, 8), true), (7, 8));
+    assert_eq!(super::units::with_trailing_space_if(line, (5, 2), true), (5, 2));
+    assert_eq!(super::units::with_trailing_space_if(line, (0, 99), true), (0, 99));
+    assert_eq!(super::units::with_trailing_space_if(line, (99, 100), true), (99, 100));
+
+    for a in 0..=line.len() + 2 {
+        for b in 0..=line.len() + 2 {
+            let got = super::units::with_trailing_space_if(line, (a, b), true);
+            if !line.is_char_boundary(a) || !line.is_char_boundary(b) || a > b {
+                assert_eq!(got, (a, b), "invalid range ({a}, {b}) must be returned unchanged");
+            }
+        }
+    }
+}
+
+#[test]
+fn group_point_cache_invalidates_on_opacity_snap_and_bypasses_modal_scope() {
+    use super::phase::TextSel;
+    use super::virtual_selection::EndRef;
+
+    // `TextSel` remains constructible with struct-update syntax outside `rune-runtime`.
+    let sel = TextSel { shift: true, ..Default::default() };
+    assert!(sel.shift);
+
+    let mut rt = crate::Runtime::new(
+        (),
+        |_: &(), _| {
+            let style = crate::TextStyle::new(14.0, 400.0).lh(20.0);
+            crate::col()
+                .key("grp")
+                .size(200.0, 100.0)
+                .gap(8.0)
+                .selection_group(true)
+                .child(crate::text("top line").key("a").font(style).selectable(true))
+                .child(crate::text("bottom line").key("b").font(style).selectable(true))
+        },
+        (200.0, 100.0),
+        crate::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let core = rt.core_mut();
+    assert!(core.tree.built);
+    let g = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some("grp")).unwrap();
+    let a = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some("a")).unwrap();
+    let b = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some("b")).unwrap();
+    let b_id = core.tree.node(b).id;
+    let a_box = core.shown_box(a).expect("a visible");
+    let b_box = core.shown_box(b).expect("b visible");
+    assert!(b_box[1] > a_box[3], "expected gap between a={a_box:?} and b={b_box:?}");
+    let (x, y) = ((b_box[0] + b_box[2]) * 0.5, (b_box[1] + b_box[3]) * 0.5);
+    let anchor = EndRef::Mounted(a);
+    let fresh = |core: &mut crate::runtime::RuntimeCore| {
+        core.edit.rest();
+        core.group_point(g, anchor, x, y)
+    };
+
+    // Warm cache: pointer on bottom line picks `b`.
+    let initial = core.group_point(g, anchor, x, y);
+    assert_eq!(initial.map(|(j, _)| j), Some(b));
+
+    // Snap opacity to 0.0 and drain via `scene.frame()` without spatial touch or `build()`.
+    let touch_before = core.scene.store().touch_seq();
+    let any_before = core.scene.store().any_touch_seq();
+    core.scene.snap(b_id, rune_motion::prop::OPACITY, 0.0);
+    core.scene.frame();
+    assert_eq!(core.scene.store().active_len(), 0);
+    assert!(!core.scene.has_pending_present());
+    assert_eq!(core.scene.store().touch_seq(), touch_before);
+    assert_ne!(core.scene.store().any_touch_seq(), any_before);
+    let hidden_cached = core.group_point(g, anchor, x, y);
+    assert_eq!(hidden_cached, fresh(core));
+    assert_eq!(hidden_cached, Some((a, "top line".len())));
+
+    // Restore opacity to 1.0 and drain via `scene.frame()`; cache must see `b` again.
+    core.scene.snap(b_id, rune_motion::prop::OPACITY, 1.0);
+    core.scene.frame();
+    assert!(!core.scene.has_pending_present());
+    let restored_cached = core.group_point(g, anchor, x, y);
+    assert_eq!(restored_cached, fresh(core));
+    assert_eq!(restored_cached.map(|(j, _)| j), Some(b));
+
+    // Installing a `ModalScope` without bumping tree/commit gens must bypass the cache.
+    let mut members = vec![false; core.tree.nodes.len()].into_boxed_slice();
+    members[a] = true;
+    core.kbd.set_modal_scope(Some(crate::runtime::input::focus::ModalScope {
+        layers: Vec::new(),
+        members,
+        outer_non_menu_blocked: None,
+        has_window_modal: false,
+        exempt: None,
+        exempt_surface_nodes: Vec::new(),
+        nodes_gen: core.tree.nodes_gen(),
+    }));
+    let modal_cached = core.group_point(g, anchor, x, y);
+    assert_eq!(modal_cached, fresh(core));
+    assert_eq!(modal_cached, Some((a, "top line".len())));
+
+    core.kbd.set_modal_scope(None);
+    assert_eq!(core.group_point(g, anchor, x, y).map(|(j, _)| j), Some(b));
+}

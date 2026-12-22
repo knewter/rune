@@ -8,40 +8,34 @@
 use std::borrow::Cow;
 
 use oxc_ast::ast::{
-    Expression, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXChild, JSXElement,
-    JSXElementName, JSXFragment, JSXMemberExpression, JSXMemberExpressionObject,
+    Expression, JSXAttribute, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXChild,
+    JSXElement, JSXElementName, JSXFragment, JSXMemberExpression, JSXMemberExpressionObject,
 };
 use oxc_ast_visit::Visit;
 use oxc_span::{GetSpan, Span};
+use oxc_syntax::operator::UnaryOperator;
 
 use super::Collector;
-use super::text::{apply_edits, is_ident_continue, is_ident_start, js_string_literal, str_lit};
+use super::text::{apply_edits_into, is_ident_continue, is_ident_start, js_string_literal, str_lit};
 
 impl Collector<'_> {
-    /// Lowers a single JS/TS/JSX expression into a standalone source string while preserving its
-    /// internal line breaks and running all TypeScript erasure and nested JSX lowering inside it.
-    fn lower_expression(&mut self, expr: &Expression<'_>) -> String {
+    /// Streams a single JS/TS/JSX expression into `out` while preserving its internal line breaks
+    /// and running all TypeScript erasure and nested JSX lowering inside it.
+    fn lower_expression_into(&mut self, expr: &Expression<'_>, out: &mut String) {
         let span = expr.span();
         let base = span.start as usize;
         let end = span.end as usize;
-        let saved = std::mem::take(&mut self.edits);
+        let mark = self.edits.len();
+        // `Collector` only appends to `self.edits` during traversal, so nested JSX expressions
+        // strictly push, apply, and truncate above `mark` in LIFO order without touching `..mark`.
         self.visit_expression(expr);
-        let mut local = std::mem::replace(&mut self.edits, saved);
         let slice = &self.source[base..end];
-        if local.is_empty() {
-            return slice.to_owned();
+        if self.edits.len() == mark {
+            out.push_str(slice);
+            return;
         }
-        for edit in &mut local {
-            debug_assert!(
-                edit.start >= base && edit.end <= end,
-                "expression edit {}..{} outside {base}..{end}",
-                edit.start,
-                edit.end,
-            );
-            edit.start -= base;
-            edit.end -= base;
-        }
-        apply_edits(slice, local)
+        apply_edits_into(slice, base, &mut self.edits[mark..], out);
+        self.edits.truncate(mark);
     }
 }
 
@@ -113,27 +107,34 @@ impl<'c, 's> Emitter<'c, 's> {
         let wrap_parens = matches!(expr, Expression::SequenceExpression(_));
         let span = expr.span();
         self.sync_line(span.start as usize);
-        let lowered = self.collector.lower_expression(expr);
-        let lowered_nl = lowered.bytes().filter(|&b| b == b'\n').count();
+        if wrap_parens {
+            self.out.push('(');
+        }
+        #[cfg(debug_assertions)]
+        let out_start = self.out.len();
+        self.collector.lower_expression_into(expr, &mut self.out);
         let end = (span.end as usize).clamp(self.scanned_pos, self.collector.source.len());
         let orig_nl = self.collector.source[self.scanned_pos..end]
             .bytes()
             .filter(|&b| b == b'\n')
             .count();
-        debug_assert_eq!(
-            lowered_nl, orig_nl,
-            "lowered JSX expression changed line count"
-        );
+        #[cfg(debug_assertions)]
+        {
+            let lowered_nl = self.out[out_start..]
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count();
+            debug_assert_eq!(
+                lowered_nl, orig_nl,
+                "lowered JSX expression changed line count"
+            );
+        }
+        if wrap_parens {
+            self.out.push(')');
+        }
         self.scanned_pos = end;
         self.scanned_newlines += orig_nl;
-        self.emitted_newlines += lowered_nl;
-        if wrap_parens {
-            self.out.push('(');
-            self.out.push_str(&lowered);
-            self.out.push(')');
-        } else {
-            self.out.push_str(&lowered);
-        }
+        self.emitted_newlines += orig_nl;
     }
 
     fn emit_element(&mut self, el: &JSXElement<'_>) {
@@ -141,10 +142,36 @@ impl<'c, 's> Emitter<'c, 's> {
             return;
         }
         self.sync_line(el.span.start as usize);
+        let attrs = &el.opening_element.attributes;
+        if is_hoistable_tag(&el.opening_element.name)
+            && let Some(split) = split_static_attrs(attrs)
+        {
+            let tmpl = self.collector.intern_template(split.template);
+            self.out.push_str("__rune_jsx_s(");
+            emit_element_name(&el.opening_element.name, &mut self.out);
+            self.out.push_str(", ");
+            self.out.push_str(&tmpl);
+            if split.dynamic.is_empty() {
+                self.out.push_str(", null");
+            } else {
+                self.out.push_str(", { ");
+                for (out_i, &attr_i) in split.dynamic.iter().enumerate() {
+                    if out_i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.emit_attribute_item(&attrs[attr_i]);
+                }
+                self.out.push_str(" }");
+            }
+            self.emit_children(&el.children);
+            self.sync_line(el.span.end as usize);
+            self.out.push(')');
+            return;
+        }
         self.out.push_str("__rune_jsx(");
         emit_element_name(&el.opening_element.name, &mut self.out);
         self.out.push_str(", ");
-        self.emit_attributes(&el.opening_element.attributes);
+        self.emit_attributes(attrs);
         self.emit_children(&el.children);
         self.sync_line(el.span.end as usize);
         self.out.push(')');
@@ -171,40 +198,44 @@ impl<'c, 's> Emitter<'c, 's> {
             if i > 0 {
                 self.out.push_str(", ");
             }
-            self.sync_line(item.span().start as usize);
-            match item {
-                JSXAttributeItem::SpreadAttribute(spread) => {
-                    self.out.push_str("...");
-                    self.push_lowered_expr(&spread.argument);
-                }
-                JSXAttributeItem::Attribute(attr) => {
-                    emit_attr_key(&attr.name, &mut self.out);
-                    self.out.push_str(": ");
-                    match &attr.value {
-                        None => self.out.push_str("true"),
-                        Some(JSXAttributeValue::StringLiteral(s)) => {
-                            let lit = str_lit(s);
-                            let decoded = decode_jsx_entities(&lit);
-                            self.out.push_str(&js_string_literal(&decoded));
+            self.emit_attribute_item(item);
+        }
+        self.out.push_str(" }");
+    }
+
+    fn emit_attribute_item(&mut self, item: &JSXAttributeItem<'_>) {
+        self.sync_line(item.span().start as usize);
+        match item {
+            JSXAttributeItem::SpreadAttribute(spread) => {
+                self.out.push_str("...");
+                self.push_lowered_expr(&spread.argument);
+            }
+            JSXAttributeItem::Attribute(attr) => {
+                emit_attr_key(&attr.name, &mut self.out);
+                self.out.push_str(": ");
+                match &attr.value {
+                    None => self.out.push_str("true"),
+                    Some(JSXAttributeValue::StringLiteral(s)) => {
+                        let lit = str_lit(s);
+                        let decoded = decode_jsx_entities(&lit);
+                        self.out.push_str(&js_string_literal(&decoded));
+                    }
+                    Some(JSXAttributeValue::ExpressionContainer(c)) => {
+                        if let Some(expr) = c.expression.as_expression() {
+                            self.push_lowered_expr(expr);
+                        } else {
+                            self.out.push_str("undefined");
                         }
-                        Some(JSXAttributeValue::ExpressionContainer(c)) => {
-                            if let Some(expr) = c.expression.as_expression() {
-                                self.push_lowered_expr(expr);
-                            } else {
-                                self.out.push_str("undefined");
-                            }
-                        }
-                        Some(JSXAttributeValue::Element(child_el)) => {
-                            self.emit_element(child_el);
-                        }
-                        Some(JSXAttributeValue::Fragment(child_frag)) => {
-                            self.emit_fragment(child_frag);
-                        }
+                    }
+                    Some(JSXAttributeValue::Element(child_el)) => {
+                        self.emit_element(child_el);
+                    }
+                    Some(JSXAttributeValue::Fragment(child_frag)) => {
+                        self.emit_fragment(child_frag);
                     }
                 }
             }
         }
-        self.out.push_str(" }");
     }
 
     fn emit_children(&mut self, children: &[JSXChild<'_>]) {
@@ -285,21 +316,198 @@ fn emit_member_expr(mem: &JSXMemberExpression<'_>, out: &mut String) {
 }
 
 fn emit_attr_key(name: &JSXAttributeName<'_>, out: &mut String) {
-    match name {
-        JSXAttributeName::Identifier(id) => {
-            let s = id.name.as_str();
-            let b = s.as_bytes();
-            if !b.is_empty() && is_ident_start(b[0]) && b[1..].iter().all(|&c| is_ident_continue(c))
-            {
-                out.push_str(s);
-            } else {
-                out.push_str(&js_string_literal(s));
+    emit_key_str(&attr_key_str(name), out);
+}
+
+fn is_hoistable_tag(name: &JSXElementName<'_>) -> bool {
+    matches!(
+        name,
+        JSXElementName::Identifier(id)
+            if !matches!(
+                id.name.as_str(),
+                "virtualList" | "h" | "Fragment" | "each" | "hex"
+            )
+    )
+}
+
+struct SplitAttrs {
+    template: String,
+    dynamic: Vec<usize>,
+}
+
+fn split_static_attrs(attrs: &[JSXAttributeItem<'_>]) -> Option<SplitAttrs> {
+    if attrs.is_empty() {
+        return None;
+    }
+    let mut parsed: Vec<(&JSXAttribute<'_>, Cow<'_, str>)> = Vec::with_capacity(attrs.len());
+    for item in attrs {
+        let JSXAttributeItem::Attribute(attr) = item else {
+            return None;
+        };
+        let key = attr_key_str(&attr.name);
+        if key == "__proto__" {
+            return None;
+        }
+        parsed.push((attr, key));
+    }
+    let mut static_entries: Vec<(&str, String)> = Vec::new();
+    let mut dynamic: Vec<usize> = Vec::new();
+    let mut dynamic_aliases = 0u16;
+    for (i, (attr, key)) in parsed.iter().enumerate() {
+        let key = key.as_ref();
+        let mask = alias_mask(key);
+        let duplicated = parsed
+            .iter()
+            .enumerate()
+            .any(|(j, (_, other))| j != i && other.as_ref() == key);
+        if !duplicated
+            && mask & dynamic_aliases == 0
+            && let Some(val) = static_attr_value(attr.value.as_ref())
+        {
+            static_entries.push((key, val));
+        } else {
+            dynamic.push(i);
+            dynamic_aliases |= mask;
+        }
+    }
+    if static_entries.is_empty() {
+        return None;
+    }
+    let mut seen_aliases = 0u16;
+    let mut alias_overlap = false;
+    for &(key, _) in &static_entries {
+        let mask = alias_mask(key);
+        if seen_aliases & mask != 0 {
+            alias_overlap = true;
+            break;
+        }
+        seen_aliases |= mask;
+    }
+    if !alias_overlap {
+        static_entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    }
+    let mut template = String::from("{ ");
+    for (i, (key, val)) in static_entries.iter().enumerate() {
+        if i > 0 {
+            template.push_str(", ");
+        }
+        emit_key_str(key, &mut template);
+        template.push_str(": ");
+        template.push_str(val);
+    }
+    template.push_str(" }");
+    Some(SplitAttrs { template, dynamic })
+}
+
+/// Bitmask of order-sensitive shorthand slots mutated eagerly by `ui::props::decode`.
+fn alias_mask(key: &str) -> u16 {
+    const PL: u16 = 1 << 0;
+    const PR: u16 = 1 << 1;
+    const PT: u16 = 1 << 2;
+    const PB: u16 = 1 << 3;
+    const ML: u16 = 1 << 4;
+    const MR: u16 = 1 << 5;
+    const MT: u16 = 1 << 6;
+    const MB: u16 = 1 << 7;
+    const WRAP: u16 = 1 << 8;
+    match key {
+        "pl" => PL,
+        "pr" => PR,
+        "px" => PL | PR,
+        "pt" => PT,
+        "pb" => PB,
+        "py" => PT | PB,
+        "ml" => ML,
+        "mr" => MR,
+        "mx" => ML | MR,
+        "mt" => MT,
+        "mb" => MB,
+        "my" => MT | MB,
+        "m" => ML | MR | MT | MB,
+        "wrap" | "noWrap" => WRAP,
+        _ => 0,
+    }
+}
+
+fn static_attr_value(value: Option<&JSXAttributeValue<'_>>) -> Option<String> {
+    match value {
+        None => Some("true".to_owned()),
+        Some(JSXAttributeValue::StringLiteral(s)) => {
+            let lit = str_lit(s);
+            let decoded = decode_jsx_entities(&lit);
+            Some(js_string_literal(&decoded))
+        }
+        Some(JSXAttributeValue::ExpressionContainer(c)) => {
+            let mut expr = c.expression.as_expression()?;
+            while let Expression::ParenthesizedExpression(p) = expr {
+                expr = &p.expression;
             }
+            static_expr_value(expr)
         }
+        Some(JSXAttributeValue::Element(_) | JSXAttributeValue::Fragment(_)) => None,
+    }
+}
+
+fn static_expr_value(expr: &Expression<'_>) -> Option<String> {
+    match expr {
+        Expression::StringLiteral(s) => Some(js_string_literal(&str_lit(s))),
+        Expression::BooleanLiteral(b) => Some(if b.value { "true" } else { "false" }.to_owned()),
+        Expression::NullLiteral(_) => Some("null".to_owned()),
+        Expression::NumericLiteral(n) => format_js_number(n.value),
+        Expression::UnaryExpression(u)
+            if matches!(
+                u.operator,
+                UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus
+            ) =>
+        {
+            let mut arg = &u.argument;
+            while let Expression::ParenthesizedExpression(p) = arg {
+                arg = &p.expression;
+            }
+            let Expression::NumericLiteral(n) = arg else {
+                return None;
+            };
+            let val = if u.operator == UnaryOperator::UnaryNegation {
+                -n.value
+            } else {
+                n.value
+            };
+            format_js_number(val)
+        }
+        _ => None,
+    }
+}
+
+fn format_js_number(n: f64) -> Option<String> {
+    if !n.is_finite() {
+        return None;
+    }
+    if n == 0.0 {
+        return Some(if n.is_sign_negative() { "-0" } else { "0" }.to_owned());
+    }
+    let abs = n.abs();
+    if (1e-6..1e21).contains(&abs) {
+        Some(n.to_string())
+    } else {
+        Some(format!("{n:e}"))
+    }
+}
+
+fn attr_key_str<'a>(name: &'a JSXAttributeName<'a>) -> Cow<'a, str> {
+    match name {
+        JSXAttributeName::Identifier(id) => Cow::Borrowed(id.name.as_str()),
         JSXAttributeName::NamespacedName(ns) => {
-            let full = [ns.namespace.name.as_str(), ":", ns.name.name.as_str()].concat();
-            out.push_str(&js_string_literal(&full));
+            Cow::Owned([ns.namespace.name.as_str(), ":", ns.name.name.as_str()].concat())
         }
+    }
+}
+
+fn emit_key_str(s: &str, out: &mut String) {
+    let b = s.as_bytes();
+    if !b.is_empty() && is_ident_start(b[0]) && b[1..].iter().all(|&c| is_ident_continue(c)) {
+        out.push_str(s);
+    } else {
+        out.push_str(&js_string_literal(s));
     }
 }
 
@@ -430,3 +638,7 @@ fn decode_entity(name: &str) -> Option<char> {
 #[cfg(all(test, feature = "runtime"))]
 #[path = "jsx_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "runtime"))]
+#[path = "jsx_hoist_tests.rs"]
+mod hoist_tests;

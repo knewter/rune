@@ -1,0 +1,108 @@
+[package]
+name = "rune-text-raster"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Glyph atlas, Windfoil outline storage and filling, SVG icon rasterization, platform glyph rasterizers, and RasterState for Rune."
+
+[lib]
+# Re-exported doc examples reference `rune_text::` / `rune::`, which `rune-text-raster` cannot
+# depend on without a cycle.
+doctest = false
+
+[features]
+default = ["aat", "autohint", "icons", "png", "svg", "tt-hinting", "web-browser"]
+# Apple Advanced Typography (AAT) layout tables (`rune-font/aat`). Enabled by `default` so
+# standalone `rune-text-raster` builds keep `rune-font`'s default feature set while
+# `default-features = false` builds can opt out.
+aat = ["rune-font/aat"]
+# Light vertical-only autohinting (`rune-font/autohint`) on native and WASI targets; automatically
+# compiled out on browser `wasm32-unknown-unknown`, where Rune's outline policy never selects it.
+# Enabled by `default`; omit under `default-features = false` for scaled unhinted outlines.
+autohint = ["rune-font/autohint"]
+# TrueType v40 bytecode hinting interpreter (`rune-font/tt-hinting`). Enabled by `default`; omit
+# under `default-features = false` to emit scaled unhinted outlines instead.
+tt-hinting = ["rune-font/tt-hinting"]
+# Monochrome analytic-AA and SMIL-animated SVG icon rasterization (`icon.rs` / `icon/**`, plus
+# browser `wasm32` Canvas 2D colour icons when `web-color-icons` is also enabled). Enabled by
+# `default`, `svg`, `web-browser`, and `test-hooks` (as well as `cfg(test)`). Off (for example
+# with `default-features = false`), `icon` mounts the inert `icon/stub.rs` counterpart (keeping
+# `stroke_scale` and the bounded `DynamicIconCache` intact) and omits the icon rasterizer.
+icons = []
+# Decode PNG-encoded embedded bitmap glyphs (`sbix`/`CBDT`) through `rune-image/png`.
+# Off, PNG bitmap strikes are skipped and no Rust PNG codec is linked.
+png = ["rune-image/png"]
+# Colour SVG icons rasterized directly via pure-Rust `rune-svg`. Implies `icons`. Off, icons
+# draw monochrome (when `icons` is on) unless `web-color-icons` is enabled on browser `wasm32`,
+# which rasterizes restricted colour SVG icons synchronously via Canvas 2D (`Path2D` + 2D
+# context) driven by `rune-svg/svg`.
+svg = ["icons", "rune-image/svg", "rune-svg/svg"]
+# Web (`wasm32-unknown-unknown`): enable browser JS bindings (`raster/browser_platform.js`),
+# optional browser `wasm-bindgen`/`web-sys` deps (implies `icons`), and browser platform glyph
+# faces without pulling `rune-svg/svg`. Enable `web-color-icons` (or `svg`) for browser Canvas
+# 2D colour SVG icons. Off (for example with `default-features = false`), `rune-text-raster`
+# emits no `wasm-bindgen` JS snippets on `wasm32-unknown-unknown`. No effect on native or WASI
+# targets.
+web-browser = [
+    "icons",
+    "rune-image/web-browser",
+    "rune-text-fonts/web-browser",
+    "rune-text-types/web-browser",
+    "dep:js-sys",
+    "dep:wasm-bindgen",
+    "dep:web-sys",
+]
+# Web (`wasm32-unknown-unknown`): opt-in synchronous browser Canvas 2D (`Path2D` + 2D context)
+# rasterization of restricted colour SVG icons via `rune-svg/svg` when `svg` is disabled. Kept
+# out of `web-browser` so lean browser builds without `svg` omit `rune-svg`'s SVG/CSS/XML stack.
+# No effect when `svg` is enabled or on native or WASI targets.
+web-color-icons = ["web-browser", "rune-svg/svg"]
+# Internal test hooks consumed by `rune-text`'s `[dev-dependencies]` integration tests. Implies
+# `icons` so `rune-text`'s icon, atlas, cache-gauge, and quality tests keep running the real
+# icon module even under `--no-default-features --features text-full`.
+test-hooks = ["icons"]
+
+[dependencies]
+bytemuck = { workspace = true }
+procwatch = { workspace = true }
+rune-core = { workspace = true }
+rune-font = { workspace = true }
+rune-image = { workspace = true, features = ["runtime"] }
+rune-motion = { workspace = true }
+rune-paint = { workspace = true }
+rune-shape = { workspace = true }
+rune-svg = { workspace = true }
+rune-text-fonts = { workspace = true }
+rune-text-types = { workspace = true, features = ["full-raster"] }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+js-sys = { workspace = true, optional = true }
+wasm-bindgen = { workspace = true, optional = true }
+# Synchronous browser Canvas 2D rasterization of restricted colour SVG icons when `web-color-icons` is on and `svg` is off.
+web-sys = { workspace = true, optional = true, features = [
+    "CanvasGradient",
+    "CanvasRenderingContext2d",
+    "CanvasWindingRule",
+    "Document",
+    "Element",
+    "HtmlCanvasElement",
+    "ImageData",
+    "OffscreenCanvas",
+    "OffscreenCanvasRenderingContext2d",
+    "Path2d",
+    "Window",
+] }
+
+[target.'cfg(all(target_vendor = "apple", not(target_family = "wasm")))'.dependencies]
+# CoreGraphics and CoreText rasterization for Apple `hvgl`-only fonts (macOS/iOS) and
+# Apple Color Emoji `emjc`-compressed `sbix` strikes (iOS).
+rune-objc = { workspace = true, features = ["core-graphics", "core-text"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rune-win32 = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[lints]
+workspace = true

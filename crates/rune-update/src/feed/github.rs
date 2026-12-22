@@ -5,7 +5,7 @@
 
 use std::cmp::Ordering;
 
-use serde_json::Value;
+use rune_json::Node;
 
 use crate::model::{DeliveryMode, UpdateError, UpdateOffer};
 
@@ -135,24 +135,24 @@ impl GitHubReleasesFeed {
         }
 
         let fetched = ctx.fetch_manifest_cached(&api_url, &headers)?;
-        let rel: Value = serde_json::from_str(&fetched.body)
+        let doc = rune_json::parse(&fetched.body)
             .map_err(|e| UpdateError::format(format!("malformed GitHub API release JSON: {e}")))?;
+        let rel = doc.root();
 
         let tag = rel
             .get("tag_name")
-            .and_then(Value::as_str)
+            .and_then(Node::as_str)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| UpdateError::format("GitHub release missing tag_name"))?;
         let version = tag.strip_prefix('v').unwrap_or(tag);
-        let notes = rel.get("body").and_then(Value::as_str).map(str::to_owned);
+        let notes = rel.get("body").and_then(Node::as_str).map(str::to_owned);
 
         // If the release attaches a manifest asset (default `latest.json`), fetch and parse it
         // with full checksum/signature metadata.
-        if let Some(assets) = rel.get("assets").and_then(Value::as_array)
-            && let Some(asset) = assets
-                .iter()
-                .find(|a| a.get("name").and_then(Value::as_str) == Some(manifest_asset))
-            && let Some(raw_dl) = asset.get("browser_download_url").and_then(Value::as_str)
+        if let Some(mut assets) = rel.get("assets").and_then(Node::iter_array)
+            && let Some(asset) =
+                assets.find(|a| a.get("name").and_then(Node::as_str) == Some(manifest_asset))
+            && let Some(raw_dl) = asset.get("browser_download_url").and_then(Node::as_str)
         {
             let dl_url = resolve_asset_url(&api_url, raw_dl, false)?;
             let feed = StaticJsonFeed::new(dl_url)
@@ -179,7 +179,7 @@ impl GitHubReleasesFeed {
 
         let html_url = rel
             .get("html_url")
-            .and_then(Value::as_str)
+            .and_then(Node::as_str)
             .ok_or_else(|| UpdateError::format("GitHub release missing html_url"))?;
         let safe_html = resolve_asset_url(&api_url, html_url, false)?;
 
@@ -202,6 +202,45 @@ impl GitHubReleasesFeed {
             required: false,
             rollout_percent: 100,
         })))
+    }
+    fn external_artifact_url_rest_api(
+        &self,
+        api_base: &str,
+        token: Option<&str>,
+        manifest_asset: &str,
+        ctx: &CheckCtx<'_>,
+        target_slug: &str,
+    ) -> Option<String> {
+        let api_url = format!(
+            "{api_base}/repos/{}/{}/releases/latest",
+            self.owner, self.repo
+        );
+        let body = if let Some(cached) = ctx.cache.and_then(|c| c.get(&api_url)) {
+            cached.body
+        } else {
+            let mut headers = vec![
+                (
+                    "Accept".to_owned(),
+                    "application/vnd.github+json".to_owned(),
+                ),
+                ("User-Agent".to_owned(), "rune-update/0.1".to_owned()),
+            ];
+            if let Some(tok) = token.filter(|t| !t.is_empty()) {
+                headers.push(("Authorization".to_owned(), format!("Bearer {tok}")));
+            }
+            ctx.fetch_manifest_cached(&api_url, &headers).ok()?.body
+        };
+        let doc = rune_json::parse(&body).ok()?;
+        let rel = doc.root();
+        let mut assets = rel.get("assets")?.iter_array()?;
+        let asset =
+            assets.find(|a| a.get("name").and_then(Node::as_str) == Some(manifest_asset))?;
+        let raw_dl = asset.get("browser_download_url")?.as_str()?;
+        let dl_url = resolve_asset_url(&api_url, raw_dl, false).ok()?;
+        let feed = StaticJsonFeed::new(dl_url)
+            .with_id(self.id.clone())
+            .with_version_policy(self.version_policy);
+        feed.external_artifact_url(ctx, target_slug)
     }
 }
 
@@ -227,6 +266,32 @@ impl Feed for GitHubReleasesFeed {
                 token,
                 manifest_asset,
             } => self.check_rest_api(api_base, token.as_deref(), manifest_asset, ctx),
+        }
+    }
+
+    fn external_artifact_url(&self, ctx: &CheckCtx<'_>, target_slug: &str) -> Option<String> {
+        match &self.mode {
+            GitHubMode::LatestDownload { asset_name } => {
+                let url = format!(
+                    "{}/{}/{}/releases/latest/download/{}",
+                    self.web_base, self.owner, self.repo, asset_name
+                );
+                let feed = StaticJsonFeed::new(url)
+                    .with_id(self.id.clone())
+                    .with_version_policy(self.version_policy);
+                feed.external_artifact_url(ctx, target_slug)
+            }
+            GitHubMode::RestApi {
+                api_base,
+                token,
+                manifest_asset,
+            } => self.external_artifact_url_rest_api(
+                api_base,
+                token.as_deref(),
+                manifest_asset,
+                ctx,
+                target_slug,
+            ),
         }
     }
 }

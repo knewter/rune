@@ -2,7 +2,6 @@ use super::{Overlay, OverlayHost};
 use crate::window::DriverBridge;
 use crate::compose::{Compositor, Frame};
 use crate::overlay::OverlaySpec;
-use crate::render::KIND_EFFECT;
 use crate::{App, AppSpec, Cx, El, FontSmoothing, WindowSpec, col, effect};
 
 #[test]
@@ -33,7 +32,7 @@ fn overlay_runtime_tracks_marks_only_when_compositor_is_attached() {
         .instances
         .iter()
         .enumerate()
-        .filter(|(_, inst)| inst.params[1] == KIND_EFFECT)
+        .filter(|(_, inst)| inst.kind() == Some(crate::render::Kind::Effect))
         .map(|(i, _)| overlay_with.rt.marks[i])
         .collect();
     assert_eq!(effect_marks, [42]);
@@ -57,7 +56,7 @@ fn overlay_runtime_tracks_marks_only_when_compositor_is_attached() {
         .instances
         .iter()
         .enumerate()
-        .filter(|(_, inst)| inst.params[1] == KIND_EFFECT)
+        .filter(|(_, inst)| inst.kind() == Some(crate::render::Kind::Effect))
         .map(|(i, _)| host_with.app.rt().marks[i])
         .collect();
     assert_eq!(host_marks, [42]);
@@ -297,6 +296,32 @@ fn overlay_app_forwards_release_compositor_gpu() {
 }
 
 #[test]
+fn overlay_app_forwards_trim_compositor_caches() {
+    use std::sync::{Arc, Mutex};
+    use crate::compose::CacheTrim;
+
+    struct TrimComp(Arc<Mutex<Vec<CacheTrim>>>);
+    impl Compositor<()> for TrimComp {
+        fn render(&mut self, f: &mut Frame<'_, ()>) { f.draw_ui(); }
+        fn trim_caches(&mut self, trim: CacheTrim) -> bool {
+            self.0.lock().unwrap().push(trim);
+            matches!(trim, CacheTrim::Rest { all: true })
+        }
+    }
+
+    fn view(_: &(), _: &mut Cx<()>) -> El { col().size(120.0, 80.0) }
+    let app = AppSpec::new("overlay-trim-caches", (120.0, 80.0), || (), view);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let spec = OverlaySpec::new("overlay-trim-caches", app.size, view)
+        .options(Default::default())
+        .compositor(TrimComp(seen.clone()));
+    let (mut host, _) = OverlayHost::new(spec, (), &app, Default::default());
+    assert!(!host.app.trim_compositor_caches(CacheTrim::Active));
+    assert!(host.app.trim_compositor_caches(CacheTrim::Rest { all: true }));
+    assert_eq!(*seen.lock().unwrap(), vec![CacheTrim::Active, CacheTrim::Rest { all: true }]);
+}
+
+#[test]
 fn overlay_compositor_exposes_instance_and_adapter_when_gpu_is_attached() {
     use std::sync::{Arc, Mutex};
     use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
@@ -304,15 +329,15 @@ fn overlay_compositor_exposes_instance_and_adapter_when_gpu_is_attached() {
     #[derive(Default)]
     struct Seen {
         has_instance: bool,
-        adapter_info: Option<wgpu::AdapterInfo>,
-        device_info: Option<wgpu::AdapterInfo>,
+        adapter_info: Option<rune_gpu::AdapterInfo>,
+        device_info: Option<rune_gpu::AdapterInfo>,
     }
     struct Probe(Arc<Mutex<Seen>>);
     impl Compositor<()> for Probe {
         fn render(&mut self, f: &mut Frame<'_, ()>) {
             let mut seen = self.0.lock().unwrap();
             seen.has_instance = f.instance().is_some();
-            seen.adapter_info = f.adapter().map(wgpu::Adapter::get_info);
+            seen.adapter_info = f.adapter().map(rune_gpu::Adapter::get_info);
             seen.device_info = Some(f.device.adapter_info());
             f.restore_device_callbacks();
             f.draw_ui();
@@ -490,7 +515,7 @@ fn overlay_vsync_defaults_true_and_retains_opt_out() {
 
 #[test]
 fn overlay_present_mode_defaults_none_and_coordinates_with_vsync() {
-    use wgpu::PresentMode::{AutoNoVsync, FifoRelaxed, Immediate, Mailbox};
+    use rune_gpu::PresentMode::{AutoNoVsync, FifoRelaxed, Immediate, Mailbox};
 
     fn view(_: &(), _: &mut Cx<()>) -> El { col().size(120.0, 80.0) }
     let app = AppSpec::new("overlay-pm", (120.0, 80.0), || (), view);
@@ -530,6 +555,13 @@ fn overlay_present_mode_defaults_none_and_coordinates_with_vsync() {
     assert_eq!((cleared.present_mode, cleared.vsync), (None, true));
     let (cleared_overlay, _) = Overlay::new(cleared, (), &app);
     assert_eq!((cleared_overlay.core.present_mode, cleared_overlay.core.vsync), (None, true));
+    assert!(!cleared_overlay.core.retain_large_damage);
+    let large_cfg = OverlaySpec::new("large", app.size, view)
+        .options(Default::default())
+        .retain_large_damage(true);
+    assert!(large_cfg.retain_large_damage);
+    let (large_host, _) = OverlayHost::new(large_cfg, (), &app, Default::default());
+    assert!(large_host.core.retain_large_damage);
 }
 
 #[test]
@@ -552,7 +584,9 @@ fn overlay_setup_measures_use_overlay_text_system_and_stay_warm_for_first_frame(
         col().size(240.0, 80.0).child(crate::text(LABEL).font(STYLE))
     }
 
-    // Run on a clean thread so no ambient `with_families` override bypasses `lend`.
+    // Run each overlay path on a clean thread so no ambient `with_families` override bypasses
+    // `lend` and the thread-local `MeasureCache` (`MeasureScope::Shared`) does not satisfy the
+    // second setup's `measure(LABEL, ...)` before shaping into `host.app.rt().text`.
     std::thread::spawn(|| {
         let app = AppSpec::new("overlay-setup-measure", (240.0, 80.0), State::default, view);
         let cfg = OverlaySpec::new("overlay-setup-measure", app.size, view)
@@ -574,8 +608,13 @@ fn overlay_setup_measures_use_overlay_text_system_and_stay_warm_for_first_frame(
             "overlay's first frame must reuse the layout shaped during setup",
         );
         assert_eq!(overlay.rt.state.setup_width, overlay.rt.state.view_width.get());
+    })
+    .join()
+    .unwrap();
 
+    std::thread::spawn(|| {
         // Live host path (`TypedOverlayApp::run_setup`).
+        let app = AppSpec::new("overlay-setup-measure", (240.0, 80.0), State::default, view);
         let host_cfg = OverlaySpec::new("overlay-host-setup-measure", app.size, view)
             .options(Default::default())
             .setup(|s, _| {

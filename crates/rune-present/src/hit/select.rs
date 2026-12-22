@@ -1,3 +1,4 @@
+#[cfg(any(feature = "retained-layers", test))]
 use std::sync::Arc;
 
 use rune_motion::Vec2;
@@ -9,11 +10,65 @@ use crate::query::{
     HitTimestampTrust, PointerQueryKind,
 };
 use crate::registry::TargetRegistry;
+use crate::types::RetainedLayerId;
+
+/// Resolves a non-captured pointer query against `frame.hit_order`, checking target/layer
+/// staleness against `targets` and skipping entries blocked by `is_occluded`.
+pub(crate) fn hit_test_frame_entries(
+    frame: &PresentedFrame,
+    trust: HitTimestampTrust,
+    query: &HitQuery,
+    targets: &TargetRegistry,
+    mut is_occluded: impl FnMut(RetainedLayerId, Vec2) -> bool,
+) -> HitOutcome {
+    let reject_stale = query.staleness == HitStalenessPolicy::RejectStaleTargets;
+    if reject_stale
+        && let Some((target, expected)) = query.expected_target
+        && let Err(reason) = targets.check_target(target, expected)
+    {
+        return HitOutcome::Rejected(reason);
+    }
+    for entry in &frame.hit_order {
+        if !entry.clipped_rect.contains(query.point) || is_occluded(entry.layer, query.point) {
+            continue;
+        }
+        if reject_stale
+            && let Err(reason) = targets
+                .check_layer(entry.layer, entry.layer_generation)
+                .and_then(|()| targets.check_target(entry.target, entry.target_generation))
+        {
+            return HitOutcome::Rejected(reason);
+        }
+        return HitOutcome::Hit(HitResult {
+            target: entry.target,
+            target_generation: entry.target_generation,
+            layer: entry.layer,
+            layer_generation: entry.layer_generation,
+            frame_id: frame.frame_id,
+            scene_gen: frame.scene_gen,
+            surface_gen: frame.surface_gen,
+            device_gen: frame.device_gen,
+            dpi_scale: frame.dpi_scale,
+            window_point: query.point,
+            local_point: Vec2::new(
+                query.point.x - entry.local_origin.x,
+                query.point.y - entry.local_origin.y,
+            ),
+            trust,
+            stationary: entry.stationary,
+        });
+    }
+    HitOutcome::Miss {
+        frame_id: frame.frame_id,
+        trust,
+    }
+}
 
 impl PresentedFrameRing {
     /// Resolves `query` against the frame actually shown to the user at `query.event_time_s`.
     /// Selects the exact eligible [`PresentedFrame`] and timestamp trust for `query` using the
     /// same rules as [`Self::hit_test`], without running target iteration.
+    #[cfg(any(feature = "retained-layers", test))]
     pub(crate) fn select_frame_for_query(
         &self,
         query: &HitQuery,
@@ -74,43 +129,16 @@ impl PresentedFrameRing {
 
         let slot = self.select_slot(query)?;
         if let PointerQueryKind::CapturedMove { capture } = query.kind {
-            return Ok(self.resolve_captured_move(slot, query, capture));
+            return Ok(self.resolve_captured_move(slot, query, capture, targets));
         }
 
-        let frame = &slot.frame;
-        let trust = slot.trust();
-
-        for entry in &frame.hit_order {
-            if !entry.clipped_rect.contains(query.point) {
-                continue;
-            }
-            if reject_stale {
-                targets.check_layer(entry.layer, entry.layer_generation)?;
-                targets.check_target(entry.target, entry.target_generation)?;
-            }
-            return Ok(HitOutcome::Hit(HitResult {
-                target: entry.target,
-                target_generation: entry.target_generation,
-                layer: entry.layer,
-                layer_generation: entry.layer_generation,
-                frame_id: frame.frame_id,
-                scene_gen: frame.scene_gen,
-                surface_gen: frame.surface_gen,
-                device_gen: frame.device_gen,
-                dpi_scale: frame.dpi_scale,
-                window_point: query.point,
-                local_point: Vec2::new(
-                    query.point.x - entry.local_origin.x,
-                    query.point.y - entry.local_origin.y,
-                ),
-                trust,
-            }));
-        }
-
-        Ok(HitOutcome::Miss {
-            frame_id: frame.frame_id,
-            trust,
-        })
+        Ok(hit_test_frame_entries(
+            &slot.frame,
+            slot.trust(),
+            query,
+            targets,
+            |_, _| false,
+        ))
     }
 
     fn resolve_captured_move(
@@ -118,12 +146,13 @@ impl PresentedFrameRing {
         slot: &RingSlot,
         query: &HitQuery,
         capture: CapturedGesture,
+        targets: &TargetRegistry,
     ) -> HitOutcome {
         let frame = &slot.frame;
         let base_confirmed = slot.is_confirmed();
         let base_trust = slot.trust();
 
-        let base_origin = if let Some(entry) = frame
+        let (base_origin, stationary) = if let Some(entry) = frame
             .hit_order
             .iter()
             .find(|e| e.layer == capture.layer && e.target == capture.target)
@@ -142,7 +171,7 @@ impl PresentedFrameRing {
                     current: entry.target_generation,
                 });
             }
-            entry.local_origin
+            (entry.local_origin, entry.stationary)
         } else if let Some(local_rect) = query.captured_local_rect
             && let Some(ls) = frame.layer(capture.layer)
         {
@@ -153,10 +182,20 @@ impl PresentedFrameRing {
                     current: ls.generation,
                 });
             }
-            Vec2::new(
-                ls.screen_bounds.x - ls.snapped_scroll_offset.x + local_rect.x,
-                ls.screen_bounds.y - ls.snapped_scroll_offset.y + local_rect.y,
-            )
+            let stationary = capture.stationary
+                || targets.is_target_stationary(capture.target, capture.target_generation);
+            let origin = if stationary {
+                Vec2::new(
+                    ls.screen_bounds.x + local_rect.x,
+                    ls.screen_bounds.y + local_rect.y,
+                )
+            } else {
+                Vec2::new(
+                    ls.screen_bounds.x - ls.snapped_scroll_offset.x + local_rect.x,
+                    ls.screen_bounds.y - ls.snapped_scroll_offset.y + local_rect.y,
+                )
+            };
+            (origin, stationary)
         } else {
             return HitOutcome::Miss {
                 frame_id: frame.frame_id,
@@ -176,7 +215,9 @@ impl PresentedFrameRing {
             let dt = clamped_dt as f32;
             let trans_dx = ls.translation_velocity.x * dt;
             let trans_dy = ls.translation_velocity.y * dt;
-            let (scroll_dx, scroll_dy) = if let Some(pop) = ls.populated_scroll {
+            let (scroll_dx, scroll_dy) = if !stationary
+                && let Some(pop) = ls.populated_scroll
+            {
                 let raw_scroll = Vec2::new(
                     ls.scroll_offset.x + ls.scroll_velocity.x * dt,
                     ls.scroll_offset.y + ls.scroll_velocity.y * dt,
@@ -224,6 +265,7 @@ impl PresentedFrameRing {
                 query.point.y - extrapolated_origin.y,
             ),
             trust,
+            stationary,
         })
     }
 

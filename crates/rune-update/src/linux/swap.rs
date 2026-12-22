@@ -7,11 +7,11 @@
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
+use std::os::fd::AsFd as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
-use rustix::fs::Mode;
-use sha2::{Digest as _, Sha256};
+use crate::crypto::{DigestProvider, finish_sha256};
 
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::tx::linux::FAULT_ROLLBACK_RENAME;
@@ -359,11 +359,8 @@ pub(super) fn prewarm_and_swap_unpacked(
         .map_err(|e| SwapError::RetireStage(format!("could not open staged binary: {e}")))?;
     let target_mode = appimage::sanitize_exec_mode(bin_stat.mode);
     if (bin_stat.mode & 0o7777) != target_mode {
-        rustix::fs::fchmod(&bin_file, Mode::from_raw_mode(target_mode)).map_err(|e| {
-            SwapError::RetireStage(format!(
-                "could not set mode on staged binary: {}",
-                io::Error::from(e)
-            ))
+        crate::tx::sys::fchmod(bin_file.as_fd(), target_mode).map_err(|e| {
+            SwapError::RetireStage(format!("could not set mode on staged binary: {e}"))
         })?;
     }
     if do_prewarm {
@@ -483,6 +480,7 @@ pub(super) fn prewarm_and_swap(
     updates_dir: &Path,
     prewarm_data_files: &[String],
     do_prewarm: bool,
+    digest: &dyn DigestProvider,
 ) -> Result<SwapRecord, SwapError> {
     if let Some(msg) = fault_before_swap() {
         return Err(SwapError::RetireStage(format!(
@@ -548,11 +546,8 @@ pub(super) fn prewarm_and_swap(
         .open_regular_ro(&staged_name)
         .map_err(|e| SwapError::RetireStage(format!("could not open staged AppImage: {e}")))?;
     if (staged_stat.mode & 0o7777) != target_mode {
-        rustix::fs::fchmod(&staged_file, Mode::from_raw_mode(target_mode)).map_err(|e| {
-            SwapError::RetireStage(format!(
-                "could not set mode on staged AppImage: {}",
-                io::Error::from(e)
-            ))
+        crate::tx::sys::fchmod(staged_file.as_fd(), target_mode).map_err(|e| {
+            SwapError::RetireStage(format!("could not set mode on staged AppImage: {e}"))
         })?;
     }
     if do_prewarm {
@@ -595,6 +590,7 @@ pub(super) fn prewarm_and_swap(
                 target_mode,
                 expected_sha256,
                 install_lock,
+                digest,
             );
         }
         Err(e)
@@ -684,6 +680,7 @@ fn swap_cross_device(
     target_mode: u32,
     expected_sha256: &str,
     install_lock: crate::tx::InstallLock,
+    digest: &dyn DigestProvider,
 ) -> Result<SwapRecord, SwapError> {
     let tmp_str = format!(
         ".{}.update-{}-xdev.tmp",
@@ -698,7 +695,9 @@ fn swap_cross_device(
     })?;
 
     let copy_res = (|| -> Result<(), SwapError> {
-        let mut hasher = Sha256::new();
+        let mut hasher = digest.sha256().map_err(|e| {
+            SwapError::Verification(format!("could not initialize SHA-256 hasher: {e}"))
+        })?;
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             let n = staged_file.read(&mut buf).map_err(|e| {
@@ -712,7 +711,10 @@ fn swap_cross_device(
                 SwapError::RetireStage(format!("could not write sibling temp: {e}"))
             })?;
         }
-        if !encode_hex(&hasher.finalize()).eq_ignore_ascii_case(expected_sha256) {
+        let actual = finish_sha256(hasher).map_err(|e| {
+            SwapError::Verification(format!("staged AppImage SHA-256 failed: {e}"))
+        })?;
+        if !encode_hex(&actual).eq_ignore_ascii_case(expected_sha256) {
             return Err(SwapError::Verification(
                 "staged AppImage SHA-256 mismatch during cross-device swap".into(),
             ));

@@ -8,7 +8,7 @@ use crate::gpu_upload::{GpuImageHandle, StandalonePageMeta};
 use crate::pixels::{FrameData, Pixels};
 use crate::place::ImageFilter;
 use crate::shelf::{PendingData, PendingWrite};
-use crate::slots::Slot;
+use crate::slots::{Slot, SlotExposure};
 use crate::{ColorGamut, Decoded, GpuOnlyImage};
 
 /// Snapshot of a standalone RGBA8 still image's CPU mip chain handed to the renderer when no
@@ -33,11 +33,62 @@ impl StandaloneUpload {
         self.decoded.mip_count()
     }
 
+    /// Dimensions `(width, height)` of mip `level` without materializing CPU pixel buffers.
+    #[inline]
+    pub fn mip_dimensions(&self, level: usize) -> Option<(u32, u32)> {
+        self.decoded.mips.mip_dimensions(level)
+    }
+
     /// Borrows `(width, height, premul_rgba8_bytes)` for mip `level`.
     #[inline]
     pub fn mip(&self, level: usize) -> Option<(u32, u32, &[u8])> {
         let mip = self.decoded.mips.get(level)?;
         Some((mip.width, mip.height, mip.pixels.as_ref()))
+    }
+
+    /// Returns `true` when this standalone upload currently holds a live external `ImageBitmap`
+    /// that can be acquired after destination texture creation without pre-allocating a staging
+    /// canvas.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    #[inline]
+    pub fn has_external_gpu_source(&self) -> bool {
+        #[cfg(all(feature = "web-browser", not(target_feature = "atomics")))]
+        {
+            self.decoded.mips.web_bitmap().is_some_and(|w| w.has_live_bitmap())
+        }
+        #[cfg(not(all(feature = "web-browser", not(target_feature = "atomics"))))]
+        {
+            false
+        }
+    }
+
+    /// Returns a boxed `JsValue` (`ImageBitmap`, or a temporary GPU-accelerated scaled canvas when
+    /// clamped below mip 0) for `Queue::copy_external_image_to_texture` without reading pixels back
+    /// to CPU memory. Call [`Self::release_external_gpu_source`] immediately after the copy.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub fn take_external_gpu_source(
+        &self,
+        target_w: u32,
+        target_h: u32,
+    ) -> Option<Box<dyn std::any::Any>> {
+        #[cfg(all(feature = "web-browser", not(target_feature = "atomics")))]
+        {
+            self.decoded.mips.web_bitmap()?.take_external_gpu_source(target_w, target_h)
+        }
+        #[cfg(not(all(feature = "web-browser", not(target_feature = "atomics"))))]
+        {
+            let _ = (target_w, target_h);
+            None
+        }
+    }
+
+    /// Releases any temporary clamped canvas allocated by [`Self::take_external_gpu_source`].
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub fn release_external_gpu_source(&self) {
+        #[cfg(all(feature = "web-browser", not(target_feature = "atomics")))]
+        if let Some(web) = self.decoded.mips.web_bitmap() {
+            web.release_external_gpu_source();
+        }
     }
 }
 
@@ -172,7 +223,7 @@ impl ImageAtlas {
                     .is_some_and(ImagePage::is_standalone_rgba)
         }) && let Some(old) = self.remove_indexed_slot(&key)
         {
-            if old.touched {
+            if old.exposure.is_touched() {
                 self.deferred_this_frame.push((old.page, old.x, old.y, old.w));
             } else {
                 self.pages[old.page].free_rect(old.x, old.y, old.w);
@@ -196,12 +247,12 @@ impl ImageAtlas {
                     upload_rev: 0,
                     frame: 0,
                     live: Arc::downgrade(&pixels.inner),
-                    shown: false,
-                    touched: false,
+                    exposure: SlotExposure::Cold,
                     last_frame: self.frame,
                     relocate: false,
                     gamut,
                     static_rgba: false,
+                    gpu_only_reloadable: false,
                 },
             );
         }
@@ -463,7 +514,15 @@ impl ImageAtlas {
         let page = self.pages.get(index)?;
         let meta = page.standalone_meta()?;
         let (decoded, _) = self.find_standalone_decoded(index)?;
-        let mip = decoded.mips.get(meta.mip_level as usize)?;
+        let level = meta.mip_level as usize;
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
+        if let Some(web) = decoded.mips.web_bitmap()
+            && decoded.mips.mip_dimensions(level) == Some((page.width, page.height))
+            && let Some(rgba) = web.read_scaled_premul_rgba(level, page.width, page.height)
+        {
+            return Some(rgba);
+        }
+        let mip = decoded.mips.get(level)?;
         if mip.width != page.width || mip.height != page.height {
             return None;
         }

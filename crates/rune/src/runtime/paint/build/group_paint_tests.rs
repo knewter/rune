@@ -1,6 +1,8 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::color::{Color, hex};
 use crate::motion_gate::check::paint::{C_BORDER, C_FILL, C_GRADIENT};
-use crate::render::{Instance, KIND_GRADIENT, KIND_LAYER, KIND_RADIAL, KIND_RECT};
+use crate::render::Instance;
 use crate::runtime::commit::memo_reuse;
 use crate::runtime::paint::{helpers, pixel_snap};
 use crate::{Anim, Curve, Cx, Easing, El, Env, Key, KeyEvent, Mods, Runtime, Tx, col, el, row};
@@ -15,7 +17,7 @@ fn find_rect<S: 'static>(rt: &Runtime<S>, x: f32, y: f32, w: f32) -> Option<Inst
     rt.instances
         .iter()
         .find(|inst| {
-            inst.params[1] == KIND_RECT
+            inst.kind() == Some(crate::render::Kind::Rect)
                 && (inst.rect[0] - x).abs() < 0.5
                 && (inst.rect[1] - y).abs() < 0.5
                 && (inst.rect[2] - w).abs() < 0.5
@@ -39,7 +41,7 @@ fn tab<S: 'static>(rt: &mut Runtime<S>) {
 fn cache_sig<S: 'static>(rt: &Runtime<S>) -> [u32; 4] {
     rt.instances
         .iter()
-        .find(|i| i.params[1] == KIND_LAYER && i.params[3] == 1.0)
+        .find(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[3] == 1.0)
         .expect("cached layer marker")
         .uv
         .map(f32::to_bits)
@@ -509,8 +511,8 @@ fn group_motion_midpoint_fade_gradients_and_cache_invalidation() {
     rt.set_srgb_blend(false);
     rt.frame(0.0);
     let sig_rest = cache_sig(&rt);
-    assert!(rt.instances.iter().any(|i| (i.rect[0] - 80.0).abs() < 0.5 && i.params[1] == KIND_GRADIENT));
-    assert!(rt.instances.iter().any(|i| (i.rect[0] - 150.0).abs() < 0.5 && i.params[1] == KIND_RADIAL));
+    assert!(rt.instances.iter().any(|i| (i.rect[0] - 80.0).abs() < 0.5 && i.kind() == Some(crate::render::Kind::Gradient)));
+    assert!(rt.instances.iter().any(|i| (i.rect[0] - 150.0).abs() < 0.5 && i.kind() == Some(crate::render::Kind::Radial)));
 
     // Hover group: group track cuts immediately, fader fades linearly over 0.2 s.
     rt.pointer_move(310.0, 30.0);
@@ -523,10 +525,10 @@ fn group_motion_midpoint_fade_gradients_and_cache_invalidation() {
         mid.fill
     );
     // Gradient & radial suppressed on instant group track; probe reports 0 gradient alpha.
-    assert!(!rt.instances.iter().any(|i| (i.rect[0] - 80.0).abs() < 0.5 && i.params[1] == KIND_GRADIENT));
-    assert!(!rt.instances.iter().any(|i| (i.rect[0] - 150.0).abs() < 0.5 && i.params[1] == KIND_RADIAL));
+    assert!(!rt.instances.iter().any(|i| (i.rect[0] - 80.0).abs() < 0.5 && i.kind() == Some(crate::render::Kind::Gradient)));
+    assert!(!rt.instances.iter().any(|i| (i.rect[0] - 150.0).abs() < 0.5 && i.kind() == Some(crate::render::Kind::Radial)));
     let grad_rects: Vec<_> = rt.instances.iter()
-        .filter(|i| (i.rect[0] - 80.0).abs() < 0.5 && i.params[1] == KIND_RECT)
+        .filter(|i| (i.rect[0] - 80.0).abs() < 0.5 && i.kind() == Some(crate::render::Kind::Rect))
         .copied()
         .collect();
     assert!(grad_rects.iter().any(|i| approx4(i.fill, solid_g.premul(1.0), 1e-4)), "replacement group_fill painted");
@@ -591,7 +593,7 @@ fn group_focus_within_lights_fill_and_border_with_paint_keep_parity() {
     let mut fresh = Runtime::new((), view, (320.0, 120.0), Env::new(true, 1.0));
     copy.set_srgb_blend(false);
     fresh.set_srgb_blend(false);
-    copy.core_mut().paint.keep.force_copy = true;
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
     for rt in [&mut copy, &mut fresh] {
         rt.frame(0.0);
         rt.frame(DT);
@@ -603,11 +605,11 @@ fn group_focus_within_lights_fill_and_border_with_paint_keep_parity() {
         tab(rt);
         rt.frame(DT);
     }
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(DT);
     copy.frame(DT);
     assert_eq!(copy.focused_key().as_deref(), Some("btn-a"));
-    assert!(copy.core().paint.keep.last_kept >= 1, "PaintKeep kept unchanged sibling nodes");
+    assert!(copy.core().paint.keep.or_init().last_kept >= 1, "PaintKeep kept unchanged sibling nodes");
     assert_instances_eq(&copy, &fresh, "group_focus_within enter");
     let div = find_rect(&copy, 120.0, 0.0, 20.0).expect("div rect");
     assert!(approx4(div.fill, lit.premul(1.0), 1e-4));
@@ -625,7 +627,7 @@ fn group_focus_within_lights_fill_and_border_with_paint_keep_parity() {
     for rt in [&mut copy, &mut fresh] {
         tab(rt);
     }
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(DT);
     copy.frame(DT);
     assert_eq!(copy.focused_key().as_deref(), Some("outside"));

@@ -95,9 +95,11 @@ fn non_virtual_79_7_logical_threshold_o1_far_cut_same_gesture_rearm_and_wheel_ro
         (240.0, 190.0),
         Env::new(true, 1.0),
     );
-    // Frame 0 queues initial `Action::NearTop(true)`: `has_pending_input()` / `stale()` is true!
+    // Frame 0 dispatches initial `Action::NearTop(true)` synchronously via
+    // `sync_scroll_observers_before_build` (`commits0 == 0`), leaving the queue drained.
     let _ = rt.frame(0.0);
-    assert!(rt.core().has_pending_input() && rt.core().stale());
+    assert!(!rt.core().has_pending_input() && !rt.core().stale());
+    assert_eq!(rt.state.near_events, vec![true]);
     let _ = rt.frame(1.0 / 120.0);
     assert_eq!(rt.state.near_events, vec![true]);
 
@@ -155,33 +157,19 @@ fn non_virtual_79_7_logical_threshold_o1_far_cut_same_gesture_rearm_and_wheel_ro
         "threshold crossing on non-virtual scroller must request same-gesture re-arm"
     );
 
-    // Frame A paints at `80.2` and queues `Action::NearTop(false)`: `wants_pending_pose_arm()`
-    // waits while `Action::NearTop` is queued without burning `last_arm_attempted_rev`!
-    let _ = rt.frame(1.0 / 120.0);
-    assert!(rt.core().has_pending_input() && rt.core().stale());
-    assert!(!rt.core().wants_pending_pose_arm());
-    let rev_after_a = rt
-        .core()
-        .paint
-        .present
-        .as_deref()
-        .unwrap()
-        .base_stream_rev();
-
-    // Frame B drains `Action::NearTop(false)` (returning `false` -> 0 rebuilds, same `base_stream_rev`):
-    // `wants_pending_pose_arm()` becomes `true` so unchanged-frame host skip does not lock out arming!
+    // Frame A delivers `Action::NearTop(false)` BEFORE `build()` (returning `false` -> 0 rebuilds):
+    // `frame.queue` stays empty and `wants_pending_pose_arm()` is immediately ready on Frame A!
     let _ = rt.frame(1.0 / 120.0);
     assert_eq!(rt.state.near_events, vec![true, false]);
+    assert!(!rt.core().has_pending_input() && !rt.core().stale());
     assert_eq!(rt.state.views.get(), views0, "0 view rebuilds");
-    assert_eq!(
-        rt.core()
-            .paint
-            .present
-            .as_deref()
-            .unwrap()
-            .base_stream_rev(),
-        rev_after_a
-    );
+    assert!(rt.core().wants_pending_pose_arm());
+    let rev_after_a = rt.core().paint.present.as_deref().unwrap().base_stream_rev();
+
+    // Frame B stays idle with zero double-firing and preserves the exact `base_stream_rev`.
+    let _ = rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.near_events, vec![true, false]);
+    assert_eq!(rt.core().paint.present.as_deref().unwrap().base_stream_rev(), rev_after_a);
     assert!(rt.core().wants_pending_pose_arm());
     let _ = rt.present_arm_pose_headless([240, 190]).expect(
         "must re-arm on [80.0, +inf) on same base_stream_rev after false-returning observer",
@@ -202,8 +190,7 @@ fn non_virtual_79_7_logical_threshold_o1_far_cut_same_gesture_rearm_and_wheel_ro
             .notch(true),
     );
     if rt.core().can_pose_only_frame().is_ok() {
-        // Bezier `WheelCurve::Chromium` consumes its fresh frame with zero displacement before
-        // stepping on the next tick; advance past that fresh tick so preflight observes motion.
+        // Advance once if the first fresh step still stays inside painted coverage.
         let _ = rt.present_step_pose_headless([240, 190]).unwrap();
     }
     let preflight = rt.core().can_pose_only_frame();

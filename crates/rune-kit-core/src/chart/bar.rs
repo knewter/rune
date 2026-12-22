@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use rune::{Color, El, Shape, canvas, col, row, text};
 
-use super::{Format, Frame, Hover, Scale, VIEW, band_x, hover, label_font, plain, series_color, show};
+use super::{Format, Frame, Hover, Scale, VIEW, band_x, cold, hover, label_font, plain, series_color, show};
 use crate::Kit;
 
 /// Categories compared by one value each: upright bars over a value axis (the default), or
@@ -28,7 +28,7 @@ pub struct BarChart {
     bars: Vec<(String, f32)>,
     horizontal: bool,
     range: Option<[f32; 2]>,
-    height: f32,
+    pub(super) height: f32,
     color: Option<Color>,
     format: Format,
     hovered: Option<usize>,
@@ -79,7 +79,9 @@ impl BarChart {
     /// Upright: the plot's height in points (160 by default). Horizontal: ignored, each row
     /// is a label line tall.
     pub fn height(mut self, h: f32) -> Self {
-        self.height = h.max(1.0);
+        if h.is_finite() {
+            self.height = h.max(1.0);
+        }
         self
     }
     /// The bars' colour; the theme's accent by default.
@@ -109,7 +111,7 @@ impl BarChart {
         let hovered = self.hovered.filter(|&i| i < self.bars.len());
         let tint = |i: usize| if hovered.is_some_and(|h| h != i) { ink.alpha(ink.a * 0.45) } else { ink };
         let scale = Scale::new(self.bars.iter().map(|b| b.1), self.range);
-        let mut root = col().key(self.key.clone()).role("group").w_full().gap(6.0);
+        let mut root = col().key(self.key.as_str()).role("group").w_full().gap(6.0);
         if let Some(l) = &self.label {
             root = root.label(l.clone());
         }
@@ -180,8 +182,7 @@ impl BarChart {
                 shape = shape.fill(vec![[zero, 15.0], [x, 15.0], [x, 85.0], [zero, 85.0]], tint(i));
             }
             let value = show(&self.format, *v);
-            let mut line = row()
-                .key(format!("{}-band-{i}", self.key))
+            let mut line = cold::with_key_index(row(), self.key.as_str(), "-band-", i)
                 .role("listitem")
                 .label(format!("{name}: {value}"))
                 .position_in_set(i + 1, self.bars.len())
@@ -195,7 +196,7 @@ impl BarChart {
             }
             bars = bars.child(line);
         }
-        let mut body = row().key(format!("{}-plot", self.key)).w_full().gap(8.0).items_start().child(names).child(bars);
+        let mut body = cold::with_key_joined(row(), self.key.as_str(), "-plot", "").w_full().gap(8.0).items_start().child(names).child(bars);
         if let Some(h) = &self.hover {
             body = h(body, None);
         }

@@ -10,8 +10,7 @@ pub fn main() { mac::main() }
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use objc2::msg_send;
-    use objc2::runtime::{AnyObject, Bool};
+    use rune_objc::{AnyObject, BOOL, from_objc_bool, msg_send};
     use rune::*;
     use std::sync::{Mutex, OnceLock, mpsc};
     use std::time::Duration;
@@ -70,7 +69,7 @@ mod mac {
     }
 
     fn view_ptr(window: &WindowHandle) -> *mut AnyObject {
-        use winit::raw_window_handle::RawWindowHandle;
+        use raw_window_handle::RawWindowHandle;
         window.with_raw_handle(|raw| {
             let RawWindowHandle::AppKit(handle) = raw.as_raw() else { panic!("not AppKit") };
             handle.ns_view.as_ptr().cast::<AnyObject>()
@@ -111,8 +110,8 @@ mod mac {
                         let tree = walk(view, 0, &mut presses);
                         if press {
                             // SAFETY: AccessKit's element for the button, on the main thread.
-                            let ok: Bool = unsafe { msg_send![presses[0], accessibilityPerformPress] };
-                            assert!(ok.as_bool(), "accessibilityPerformPress");
+                            let ok: BOOL = unsafe { msg_send![presses[0], accessibilityPerformPress] };
+                            assert!(from_objc_bool(ok), "accessibilityPerformPress");
                         }
                         tx.send(tree).ok();
                     });

@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use accesskit::{Action as Ak, ActionData, ActionRequest, Node as AkNode, Role, TextPosition, TextSelection as AkSel, TreeId};
+use rune_a11y::{Action as Ak, ActionData, ActionRequest, Node as AkNode, Role, TextPosition, TextSelection as AkSel, TreeId};
 
 use super::runs;
 use super::{has_replaced_labels, spoken_slice, spoken_text};
@@ -56,7 +56,7 @@ fn mount_single<S: 'static>(state: S, view: fn(&S, &mut Cx<S>) -> El) -> Runtime
     rt
 }
 
-fn text_runs_for<'a>(tree: &'a accesskit::TreeUpdate, key: &str) -> (&'a AkNode, Vec<(accesskit::NodeId, &'a AkNode)>) {
+fn text_runs_for<'a>(tree: &'a rune_a11y::TreeUpdate, key: &str) -> (&'a AkNode, Vec<(rune_a11y::NodeId, &'a AkNode)>) {
     let (_, node) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some(key)).expect("node keyed so");
     let runs = node
         .children()
@@ -341,7 +341,7 @@ fn plain_selectable_text_without_uncopied_stays_unmodified_and_toggling_uncopied
     );
     assert_run_invariants(&rt, "plain", "ab");
 }
-fn assert_tree_free_of(tree: &accesskit::TreeUpdate, forbidden: &str) {
+fn assert_tree_free_of(tree: &rune_a11y::TreeUpdate, forbidden: &str) {
     for (id, node) in &tree.nodes {
         for s in [node.label(), node.value(), node.description()].into_iter().flatten() {
             assert!(
@@ -711,7 +711,7 @@ fn long_text_run_over_255_chars_chunks_with_links_and_local_word_starts() {
     assert_eq!(runs[2].1.next_on_line(), Some(runs[3].0));
     assert_eq!(runs[3].1.previous_on_line(), Some(runs[2].0));
     assert_eq!(runs[3].1.next_on_line(), None);
-    assert_eq!(runs[3].1.word_starts(), &[0, 5, 6]);
+    assert_eq!(runs[3].1.word_starts(), &[0, 6]);
 
     // Contraction spanning the 255-char split ("...acan" | "'t") must not get a bogus break at 't'.
     let contraction = format!("{}can't", "a".repeat(252));
@@ -764,12 +764,12 @@ fn geometry_lines_multibyte_utf8_word_starts_and_over_255_chunking() {
     let accent = "é alpha beta";
     let accent_lines = runs::geometry_lines(&make_geo(accent), accent, [10.0, 20.0], 1.0);
     assert_eq!(accent_lines.len(), 1);
-    assert_eq!(accent_lines[0].word_starts, vec![1, 2, 7, 8]);
+    assert_eq!(accent_lines[0].word_starts, vec![2, 8]);
 
     let emoji = "🚀 hello world";
     let emoji_lines = runs::geometry_lines(&make_geo(emoji), emoji, [0.0, 0.0], 1.0);
     assert_eq!(emoji_lines.len(), 1);
-    assert_eq!(emoji_lines[0].word_starts, vec![1, 2, 7, 8]);
+    assert_eq!(emoji_lines[0].word_starts, vec![2, 8]);
 
     // >255-char multi-byte line splits cleanly with valid local word_starts and contiguous ranges.
     let long = format!("{} alpha beta", "é".repeat(254));
@@ -777,10 +777,10 @@ fn geometry_lines_multibyte_utf8_word_starts_and_over_255_chunking() {
     assert_eq!(long_lines.len(), 2);
     assert_eq!(long_lines[0].lengths.len(), 255);
     assert!(!long_lines[0].continues_line);
-    assert_eq!(long_lines[0].word_starts, vec![254]);
+    assert!(long_lines[0].word_starts.is_empty());
     assert_eq!(long_lines[1].lengths.len(), 10);
     assert!(long_lines[1].continues_line);
-    assert_eq!(long_lines[1].word_starts, vec![0, 5, 6]);
+    assert_eq!(long_lines[1].word_starts, vec![0, 6]);
     assert_eq!(long_lines[0].range.start, 0);
     assert_eq!(long_lines[0].range.end, long_lines[1].range.start);
     assert_eq!(long_lines[1].range.end, long.len());
@@ -819,7 +819,7 @@ fn grid_rows_300_col_chunks_at_255_without_duplicate_word_starts_and_maps_caret(
     let (node, runs) = text_runs_for(&tree, "term");
     assert_eq!(runs.len(), 3, "300-col row splits into 2 chunks plus 1 chunk for row 1");
     for (idx, (_, run)) in runs.iter().enumerate() {
-        assert_eq!(run.text_direction(), Some(accesskit::TextDirection::LeftToRight));
+        assert_eq!(run.text_direction(), Some(rune_a11y::TextDirection::LeftToRight));
         let lengths = run.character_lengths();
         assert!(lengths.len() <= 255, "run {idx} exceeded 255 chars: {}", lengths.len());
         assert_eq!(run.character_positions().unwrap().len(), lengths.len());
@@ -842,10 +842,149 @@ fn grid_rows_300_col_chunks_at_255_without_duplicate_word_starts_and_maps_caret(
     assert_eq!(runs[0].1.value(), Some(format!("{} ", "a".repeat(254)).as_str()));
     assert_eq!(runs[1].1.value(), Some(format!("alpha beta gamma {}\n", "z".repeat(28)).as_str()));
     assert_eq!(runs[2].1.value(), Some("second row"));
-    assert_eq!(runs[1].1.word_starts(), &[0, 5, 6, 10, 11, 16, 17]);
-    assert_eq!(runs[2].1.word_starts(), &[0, 6, 7]);
+    assert_eq!(runs[1].1.word_starts(), &[0, 6, 11, 17]);
+    assert_eq!(runs[2].1.word_starts(), &[0, 7]);
 
     let sel = node.text_selection().expect("grid caret selection");
     assert_eq!(sel.anchor, TextPosition { node: runs[1].0, character_index: 11 });
     assert_eq!(sel.focus, sel.anchor);
+}
+
+fn mount_grid_tree(
+    cols: u16,
+    rows: Vec<std::rc::Rc<crate::el::GridRow>>,
+    caret: Option<(u16, u16)>,
+) -> rune_a11y::TreeUpdate {
+    struct State {
+        cols: u16,
+        rows: Vec<std::rc::Rc<crate::el::GridRow>>,
+        caret: Option<(u16, u16)>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let (w, h) = (f32::from(s.cols.max(1)) * 8.0, s.rows.len().max(1) as f32 * 16.0);
+        let mut g = crate::el::grid(s.cols, 8.0, 16.0, s.rows.clone()).size(w, h).key("term");
+        if let Some((c, r)) = s.caret { g = g.grid_caret(c, r); }
+        col().size(w, h).child(g)
+    }
+    let vp = (f32::from(cols.max(1)) * 8.0, rows.len().max(1) as f32 * 16.0);
+    let mut rt = Runtime::new(State { cols, rows, caret }, view, vp, Env::new(true, 1.0));
+    rt.a11y_activate("Test");
+    rt.frame(0.0);
+    let _ = rt.a11y_update();
+    rt.accessibility_tree()
+}
+
+#[test]
+fn grid_rows_reading_line_exposes_vector_box_drawing_and_preserves_pinned_cells() {
+    use crate::{Color, Shape, TextStyle, el::GridRow};
+    let style = TextStyle::new(14.0, 400.0);
+    let box_shape = || Shape::new().stroke([[4.0, 0.0], [4.0, 8.0], [24.0, 8.0]], 1.0, Color::WHITE);
+    let rows = vec![
+        GridRow::new("    ", Vec::new(), style).shape(box_shape()).into(),
+        GridRow::new("    ", Vec::new(), style).shape(box_shape()).reading_line("├── ").into(),
+        GridRow::new("      hi  ", Vec::new(), style)
+            .shape(box_shape())
+            .reading_line(String::from("├──   hi"))
+            .cell(4, 2, "漢", style, Color::WHITE)
+            .into(),
+        GridRow::new("visible", Vec::new(), style).reading_line("").cell(2, 1, "x", style, Color::WHITE).into(),
+        GridRow::new("visible", Vec::new(), style).reading_line("").into(),
+    ];
+    let tree = mount_grid_tree(10, rows, Some((5, 2)));
+    let (node, runs) = text_runs_for(&tree, "term");
+    assert_eq!(runs.len(), 5);
+    assert_eq!(runs[0].1.value(), Some("\n"));
+    assert_eq!(runs[1].1.value(), Some("├──\n"));
+    assert_eq!(runs[1].1.character_lengths(), &[3, 3, 3, 1]);
+    assert_eq!(runs[1].1.character_positions(), Some([0.0, 8.0, 16.0, 24.0].as_slice()));
+    assert_eq!(runs[1].1.character_widths(), Some([8.0, 8.0, 8.0, 0.0].as_slice()));
+    assert_eq!(runs[2].1.value(), Some("├── 漢hi\n"));
+    assert_eq!(runs[2].1.character_positions(), Some([0.0, 8.0, 16.0, 24.0, 32.0, 48.0, 56.0, 64.0].as_slice()));
+    assert_eq!(runs[2].1.character_widths(), Some([8.0, 8.0, 8.0, 8.0, 16.0, 8.0, 8.0, 0.0].as_slice()));
+    assert_eq!(runs[3].1.value(), Some("  x\n"));
+    assert_eq!(runs[4].1.value(), Some(""));
+    assert!(runs[4].1.character_lengths().is_empty());
+    let sel = node.text_selection().expect("caret on pinned wide cell");
+    assert_eq!(sel.anchor, TextPosition { node: runs[2].0, character_index: 4 });
+    assert_eq!(sel.focus, sel.anchor);
+}
+
+#[test]
+fn grid_rows_wrapped_wide_combining_mark_trailing_spaces_caret_and_wrap_spacer() {
+    use crate::{Color, TextStyle, el::GridRow};
+    let style = TextStyle::new(14.0, 400.0);
+
+    // Subcase A: wide cell + combining mark at margin, before margin, and unwrapped `\n` position.
+    let tree_a = mount_grid_tree(
+        10,
+        vec![
+            GridRow::new("abcdefgh  ", Vec::new(), style).cell(8, 2, "漢\u{0301}", style, Color::WHITE).wraps(true).into(),
+            GridRow::new("abcdefgh  ", Vec::new(), style).cell(8, 2, "漢\u{0301}", style, Color::WHITE).into(),
+            GridRow::new("ab  ", Vec::new(), style).cell(2, 2, "漢\u{0301}", style, Color::WHITE).wraps(true).into(),
+            GridRow::new("next", Vec::new(), style).into(),
+        ],
+        None,
+    );
+    let (_, runs_a) = text_runs_for(&tree_a, "term");
+    assert_eq!(runs_a[0].1.value(), Some("abcdefgh漢\u{0301}"));
+    assert_eq!(runs_a[0].1.character_positions(), Some([0.0, 8.0, 16.0, 24.0, 32.0, 40.0, 48.0, 56.0, 64.0, 64.0].as_slice()));
+    assert_eq!(runs_a[0].1.character_widths(), Some([8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 16.0, 0.0].as_slice()));
+    assert_eq!(runs_a[1].1.value(), Some("abcdefgh漢\u{0301}\n"));
+    assert_eq!(runs_a[1].1.character_positions().unwrap()[10], 80.0);
+    assert_eq!(runs_a[1].1.character_widths().unwrap()[10], 0.0);
+    assert_eq!(runs_a[2].1.value(), Some("ab漢\u{0301}      "));
+    assert_eq!(runs_a[2].1.character_positions().unwrap()[4], 32.0);
+    assert_eq!(runs_a[2].1.character_widths().unwrap()[4], 8.0);
+
+    // Subcase B: caret in wrapped trailing spaces, unwrapped caret clamped before `\n`, and `char_at`.
+    let make_b = || vec![
+        GridRow::new("echo    ", Vec::new(), style).wraps(true).into(),
+        GridRow::new("echo    ", Vec::new(), style).into(),
+        GridRow::new("z", Vec::new(), style).into(),
+    ];
+    let tree_bw = mount_grid_tree(8, make_b(), Some((6, 0)));
+    let (node_bw, runs_bw) = text_runs_for(&tree_bw, "term");
+    assert_eq!(runs_bw[0].1.value(), Some("echo    "));
+    let sel_bw = node_bw.text_selection().expect("wrapped trailing-space caret");
+    assert_eq!(sel_bw.anchor, TextPosition { node: runs_bw[0].0, character_index: 6 });
+    assert_eq!(sel_bw.focus, sel_bw.anchor);
+
+    let tree_bu = mount_grid_tree(8, make_b(), Some((6, 1)));
+    let (node_bu, runs_bu) = text_runs_for(&tree_bu, "term");
+    assert_eq!(runs_bu[1].1.value(), Some("echo\n"));
+    let sel_bu = node_bu.text_selection().expect("unwrapped clamped caret");
+    assert_eq!(sel_bu.anchor, TextPosition { node: runs_bu[1].0, character_index: 4 });
+    assert_eq!(sel_bu.focus, sel_bu.anchor);
+
+    assert_eq!(GridRow::char_at(&[(0, 1), (8, 2), (8, 0), (10, 1)], 8), 1);
+    assert_eq!(GridRow::char_at(&[(0, 1), (8, 2), (8, 0), (10, 1)], 9), 1);
+    assert_eq!(GridRow::char_at(&[(0, 1), (8, 2), (8, 0), (10, 1)], 10), 3);
+    assert_eq!(GridRow::char_at(&[(u16::MAX, 2)], u16::MAX), 1);
+
+    // Subcase C: `wrap_spacer` omits col `cols - 1` while keeping `2..cols-1`, plus full-row & 0-col.
+    let tree_c = mount_grid_tree(
+        5,
+        vec![
+            GridRow::new("ab", Vec::new(), style).wraps(true).wrap_spacer().into(),
+            GridRow::new("abcde", Vec::new(), style).wraps(true).wrap_spacer().into(),
+            GridRow::new("  ", Vec::new(), style).cell(0, 2, "漢", style, Color::WHITE).into(),
+        ],
+        Some((4, 0)),
+    );
+    let (node_c, runs_c) = text_runs_for(&tree_c, "term");
+    assert_eq!(runs_c[0].1.value(), Some("ab  "));
+    assert_eq!(runs_c[0].1.character_positions(), Some([0.0, 8.0, 16.0, 24.0].as_slice()));
+    assert_eq!(runs_c[0].1.character_widths(), Some([8.0, 8.0, 8.0, 8.0].as_slice()));
+    assert_eq!(runs_c[1].1.value(), Some("abcde"));
+    assert_eq!(runs_c[2].1.value(), Some("漢"));
+    let sel_c = node_c.text_selection().expect("wrap_spacer caret");
+    assert_eq!(sel_c.anchor, TextPosition { node: runs_c[0].0, character_index: 4 });
+    assert_eq!(sel_c.focus, sel_c.anchor);
+
+    let tree_z = mount_grid_tree(0, vec![GridRow::new("", Vec::new(), style).wraps(true).wrap_spacer().into()], Some((0, 0)));
+    let (node_z, runs_z) = text_runs_for(&tree_z, "term");
+    assert_eq!(runs_z.len(), 1);
+    assert_eq!(runs_z[0].1.value(), Some(""));
+    let sel_z = node_z.text_selection().expect("0-col caret");
+    assert_eq!(sel_z.anchor, TextPosition { node: runs_z[0].0, character_index: 0 });
 }

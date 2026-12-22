@@ -8,6 +8,17 @@ use super::{Highlight, Paint, Syntax};
 use crate::Kit;
 use crate::tokens::legible::{legible_on_all, opaque_over};
 
+const _: () = assert!(Syntax::COUNT <= u32::BITS as usize);
+
+/// Bit for `p`'s [`Syntax`] kind (`1u32 << (kind as usize)`), or `0` for direct colours.
+#[inline]
+pub(super) fn paint_mask(p: Paint) -> u32 {
+    match p {
+        Paint::Kind(k) => 1u32 << (k as usize),
+        Paint::Color(_) => 0,
+    }
+}
+
 /// A colour per kind of token, and optionally a weight. [`SyntaxTheme::from_kit`] follows the
 /// kit's light or dark theme; [`SyntaxTheme::with`] overrides one kind's colour.
 ///
@@ -75,9 +86,11 @@ impl SyntaxTheme {
         self
     }
 
-    /// Draws one kind of token at font weight `weight` (100 to 900).
+    /// Draws one kind of token at font weight `weight` (100 to 900), ignoring non-finite values.
     pub fn with_weight(mut self, kind: Syntax, weight: f32) -> SyntaxTheme {
-        self.weights[kind as usize] = weight.clamp(1.0, 1000.0) as u16;
+        if weight.is_finite() {
+            self.weights[kind as usize] = weight.clamp(1.0, 1000.0) as u16;
+        }
         self
     }
 
@@ -94,6 +107,32 @@ impl SyntaxTheme {
     #[inline]
     pub fn has_weights(&self) -> bool {
         self.weights.iter().any(|&w| w > 0)
+    }
+
+    /// Bitmask of [`Syntax`] kinds (`1u32 << (kind as usize)`) that set an explicit font weight.
+    #[inline]
+    pub(crate) fn weight_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for (i, &w) in self.weights.iter().enumerate() {
+            if w > 0 {
+                mask |= 1u32 << i;
+            }
+        }
+        mask
+    }
+
+    /// Whether any highlight in `highlights` uses a [`Syntax`] kind with an explicit font weight
+    /// override in this theme.
+    ///
+    /// Returns `false` immediately when [`Self::has_weights`] is `false` (all default themes), or
+    /// when every weighted kind (such as [`Syntax::Heading`]) is absent from `highlights`.
+    #[inline]
+    pub fn has_weights_in(&self, highlights: &[Highlight]) -> bool {
+        let mask = self.weight_mask();
+        if mask == 0 {
+            return false;
+        }
+        highlights.iter().any(|(_, p)| (mask & paint_mask(*p)) != 0)
     }
 
     pub fn paint(&self, p: Paint) -> Color {
@@ -147,8 +186,8 @@ impl SyntaxTheme {
 
     /// Compact 24-byte [`ColorSpan`]s for `highlights`, each range moved `offset` bytes on.
     ///
-    /// Intended for unweighted themes (`!self.has_weights()`); any per-kind font weights are not
-    /// represented in [`ColorSpan`].
+    /// Intended for highlights with `!self.has_weights_in(highlights)`; any per-kind font weights
+    /// are not represented in [`ColorSpan`].
     pub fn color_spans(&self, highlights: &[Highlight], offset: usize) -> Vec<ColorSpan> {
         let mut out = Vec::with_capacity(highlights.len());
         self.append_color_spans(highlights, offset, &mut out);
@@ -170,10 +209,10 @@ impl SyntaxTheme {
         }
     }
 
-    /// Shared `Rc<[ColorSpan]>` for `highlights` when [`Self::has_weights`] is `false`, or `None`
-    /// when this theme configures per-kind font weights.
+    /// Shared `Rc<[ColorSpan]>` for `highlights` when [`Self::has_weights_in`] is `false`, or
+    /// `None` when `highlights` contains a token whose kind configures a font weight.
     pub fn color_spans_shared(&self, highlights: &[Highlight], offset: usize) -> Option<Rc<[ColorSpan]>> {
-        if self.has_weights() {
+        if self.has_weights_in(highlights) {
             return None;
         }
         Some(self.color_spans(highlights, offset).into())

@@ -27,7 +27,7 @@ use crate::{MAX_ALLOC, MAX_PIXELS, MAX_SIDE};
 /// limits (`max_side`, `max_pixels`, `max_alloc`).
 ///
 /// For native AVIF decoding (`avif` feature), the effective pixel budget is enforced inside
-/// `rav1d` (`Dav1dSettings::frame_size_limit`), in pre-decode ISO-BMFF/AV1 header preflight, and
+/// the native AVIF decoder (`Dav1dSettings::frame_size_limit` / OS bounds), in pre-decode ISO-BMFF/AV1 header preflight, and
 /// again before allocating the RGBA8 conversion buffer. For native JPEG XL decoding (`jxl`
 /// feature), dimensions and decoded RGBA8 size are enforced in header preflight, after
 /// `ImageHeader` parsing, and before RGBA8 allocation, while `jxl-oxide`'s working-plane tracker
@@ -42,6 +42,7 @@ pub struct ImageLimits {
     max_side: u32,
     max_pixels: u64,
     max_alloc: u64,
+    max_encoded_bytes: u64,
     max_source_side: Option<u32>,
     max_source_pixels: Option<u64>,
     max_source_alloc: Option<u64>,
@@ -58,6 +59,7 @@ impl ImageLimits {
             max_side: MAX_SIDE,
             max_pixels: MAX_PIXELS,
             max_alloc: MAX_ALLOC,
+            max_encoded_bytes: MAX_ALLOC,
             max_source_side: None,
             max_source_pixels: None,
             max_source_alloc: None,
@@ -84,6 +86,27 @@ impl ImageLimits {
     /// Caps output decoded raster buffer bytes to at most `max_alloc` (clamped to 256 MiB).
     pub const fn with_max_alloc(mut self, max_alloc: u64) -> Self {
         self.max_alloc = if max_alloc < MAX_ALLOC { max_alloc } else { MAX_ALLOC };
+        self
+    }
+
+    /// Caps encoded input payload bytes accepted by background fetchers
+    /// ([`crate::ImageCache::fetch_keyed_with_limits`],
+    /// [`crate::ImageCache::fetch_keyed_scaled_with_limits`]) to at most `max_bytes` (clamped to
+    /// 256 MiB).
+    ///
+    /// Defaults to 256 MiB (`MAX_ALLOC`). The effective cap is passed to the fetcher closure and
+    /// enforced again on the returned `Arc<[u8]>` before decoding.
+    ///
+    /// # Example
+    /// ```
+    /// use rune_image::ImageLimits;
+    ///
+    /// let limits = ImageLimits::new().with_max_encoded_bytes(512 * 1024);
+    /// assert_eq!(limits.max_encoded_bytes(), 512 * 1024);
+    /// assert_eq!(limits.with_max_encoded_bytes(u64::MAX), ImageLimits::new());
+    /// ```
+    pub const fn with_max_encoded_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_encoded_bytes = if max_bytes < MAX_ALLOC { max_bytes } else { MAX_ALLOC };
         self
     }
 
@@ -239,6 +262,9 @@ impl ImageLimits {
     /// Maximum allowed output decoded buffer allocation in bytes.
     pub const fn max_alloc(self) -> u64 { self.max_alloc }
 
+    /// Maximum allowed encoded input payload size in bytes for background-fetched images.
+    pub const fn max_encoded_bytes(&self) -> u64 { self.max_encoded_bytes }
+
     /// Maximum allowed source width or height in pixels for scaled loads (inherits
     /// [`Self::max_side`] when unset).
     pub const fn max_source_side(self) -> u32 {
@@ -285,6 +311,7 @@ impl ImageLimits {
         self.max_side == MAX_SIDE
             && self.max_pixels == MAX_PIXELS
             && self.max_alloc == MAX_ALLOC
+            && self.max_encoded_bytes == MAX_ALLOC
             && self.max_source_side() == MAX_SIDE
             && self.max_source_pixels() == MAX_PIXELS
             && self.max_source_alloc() == MAX_ALLOC
@@ -302,12 +329,12 @@ impl ImageLimits {
         if a < alloc_px { a } else { alloc_px }
     }
 
-    /// Pixel count limit for `rav1d`'s `Dav1dSettings::frame_size_limit`.
+    /// Pixel count limit for `libdav1d`'s `Dav1dSettings::frame_size_limit` and native AVIF decoders.
     ///
     /// Returns `None` when the effective pixel budget is zero, because `0` disables the limit in
-    /// `rav1d`; callers must reject the decode before opening `rav1d`.
+    /// `libdav1d`; callers must reject the decode before invoking the decoder.
     #[cfg_attr(not(any(test, all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))), allow(dead_code))]
-    pub(crate) const fn rav1d_frame_size_limit(self) -> Option<u32> {
+    pub(crate) const fn avif_frame_size_limit(self) -> Option<u32> {
         let px = self.effective_max_pixels();
         if px == 0 {
             None
@@ -364,6 +391,7 @@ impl ImageLimits {
             max_side: self.max_source_side(),
             max_pixels: self.max_source_pixels(),
             max_alloc: self.max_source_alloc(),
+            max_encoded_bytes: self.max_encoded_bytes,
             max_source_side: self.max_source_side,
             max_source_pixels: self.max_source_pixels,
             max_source_alloc: self.max_source_alloc,
@@ -392,6 +420,7 @@ impl ImageLimits {
             max_side: self.max_source_side(),
             max_pixels: self.max_source_pixels(),
             max_alloc,
+            max_encoded_bytes: self.max_encoded_bytes,
             max_source_side: self.max_source_side,
             max_source_pixels: self.max_source_pixels,
             max_source_alloc: self.max_source_alloc,
@@ -411,6 +440,7 @@ impl ImageLimits {
             max_side: self.max_source_side(),
             max_pixels: self.max_source_pixels(),
             max_alloc: u64::MAX,
+            max_encoded_bytes: self.max_encoded_bytes,
             max_source_side: self.max_source_side,
             max_source_pixels: self.max_source_pixels,
             max_source_alloc: self.max_source_alloc,

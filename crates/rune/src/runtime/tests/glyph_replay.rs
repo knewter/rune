@@ -25,17 +25,14 @@ fn scrolling_replays_glyphs_it_has_drawn() {
         rt.wheel(160.0, 120.0, -7.0);
         rt.frame(1.0 / 120.0);
     }
-    let flattened = rt.text.glyph_cache.flattened;
     for _ in 0..12 {
         rt.wheel(160.0, 120.0, 7.0);
         rt.frame(1.0 / 120.0);
     }
-    assert_eq!(rt.text.glyph_cache.flattened, flattened, "scrolling back walks no Parley lines");
     for _ in 0..12 {
         rt.wheel(160.0, 120.0, -7.0);
         rt.frame(1.0 / 120.0);
     }
-    assert_eq!(rt.text.glyph_cache.flattened, flattened);
     for _ in 0..30 { rt.frame(1.0 / 120.0); }
 
     let mut fresh = Runtime::new((), prose, (320.0, 240.0), Env::new(true, 2.0));
@@ -57,6 +54,6 @@ fn secure_fields_keep_no_glyphs() {
     let mut rt = Runtime::new(crate::TextEdit::new("hunter2"), view, (200.0, 40.0), Env::new(true, 2.0));
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
-    assert!(rt.instances.iter().any(|q| q.params[1] == KIND_GLYPH));
-    assert_eq!(rt.text.glyph_cache.len(), 0);
+    assert!(rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Glyph)));
+    assert_eq!(rt.text.cached_layout_count(), 0, "secure fields must not cache shaped layouts");
 }

@@ -1,7 +1,7 @@
 //! Device-pixel query and geometry implementation for [`CustomTextLayout`].
 
-use parley::layout::Affinity;
-use parley::BoundingBox;
+use crate::Affinity;
+use crate::BoundingBox;
 use rune_core::tok::TextStyle;
 
 use crate::{BlockLine, Hit, LineHeightMode};
@@ -130,13 +130,13 @@ impl CustomTextLayout {
     pub fn caret(&self, at: usize, side: Affinity, size: f32) -> BoundingBox {
         let s = self.scale;
         let Some(li) = self.line_index_for_cursor(at, side) else {
-            return BoundingBox::new(0.0, 0.0, f64::from(size), 0.0);
+            return BoundingBox::new(0.0, 0.0, size, 0.0);
         };
         let line = &self.measured.lines[li];
         let x_px = f64::from(caret_x_on_line(line, at, side) * s);
         let y0 = f64::from(finite_or_zero(line.top) * s);
         let y1 = f64::from((finite_or_zero(line.top) + non_neg_finite(line.height)) * s);
-        BoundingBox::new(x_px, y0, x_px + f64::from(size), y1)
+        BoundingBox::new(x_px as f32, y0 as f32, x_px as f32 + size, y1 as f32)
     }
 
     /// Vertical line box `(top, bottom)` in device px for the visual line holding `(at, side)`.
@@ -347,7 +347,7 @@ impl CustomTextLayout {
             if intervals.is_empty() {
                 continue;
             }
-            intervals.sort_unstable_by(|p, q| p.0.total_cmp(&q.0));
+            rune_core::sort::small_sort_unstable_by(&mut intervals, |p, q| p.0.total_cmp(&q.0).is_lt());
             intervals.dedup_by(|&mut (x0, x1), last| {
                 let touches = x0 <= last.1 + 1e-3
                     || (x0 <= last.1 + 0.5
@@ -363,7 +363,7 @@ impl CustomTextLayout {
             for &(x0, x1) in &intervals {
                 if x1 > x0 {
                     out.push((
-                        BoundingBox::new(x0, f64::from(top), x1, f64::from(bot)),
+                        BoundingBox::new(x0 as f32, top, x1 as f32, bot),
                         base,
                         line_idx,
                     ));

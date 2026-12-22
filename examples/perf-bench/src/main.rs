@@ -43,6 +43,7 @@ const BENCHMARKS: &[(&str, BenchFn)] = &[
     ("grid_13k_eager", run_grid_eager),
     ("resize_10k_virt", run_resize_virt),
     ("resize_10k_eager", run_resize_eager),
+    ("side_spring_split", lists::run_side_spring_split),
     ("editor_typing", editor::run_editor_typing),
     ("micro_point_hit", micro::run_micro_point_hit),
     ("micro_point_hit_all", micro::run_micro_point_hit_all),
@@ -204,7 +205,7 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        let payload = serde_json::to_string_pretty(&json_value).expect("serialize JSON") + "\n";
+        let payload = rune_json::to_string_pretty(&json_value).expect("serialize JSON") + "\n";
         if let Err(err) = std::fs::write(out_path, payload) {
             eprintln!("perf-bench: failed to write {}: {err}", out_path.display());
             std::process::exit(1);
@@ -212,7 +213,7 @@ fn main() {
     }
 
     if cli.json {
-        let payload = serde_json::to_string_pretty(&json_value).expect("serialize JSON");
+        let payload = rune_json::to_string_pretty(&json_value).expect("serialize JSON");
         println!("{payload}");
     } else if let Some(base) = baseline.as_deref() {
         print!("{}", render_comparison(&scorecard, base));

@@ -1,3 +1,5 @@
+use rune_font::FontRef;
+
 use super::*;
 
 fn glyph_ids(text: &str) -> Vec<u32> {
@@ -6,7 +8,7 @@ fn glyph_ids(text: &str) -> Vec<u32> {
     let mut ids = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            if let PositionedLayoutItem::GlyphRun(run) = item {
+            if let PositionedItem::GlyphRun(run) = item {
                 ids.extend(run.glyphs().map(|g| g.id));
             }
         }
@@ -58,14 +60,14 @@ fn han_text_falls_back_to_the_languages_font() {
     }
     let fonts = |tag: &str| {
         let mut ts = TextSystem::default();
-        ts.set_language(parley::fontique::Language::parse(tag).ok());
+        ts.set_language(crate::Language::parse(tag).ok());
         let layout = ts.layout_rich("直骨", &[], TextStyle::new(13.0, 400.0), 2.0, None);
         let mut fonts = Vec::new();
         for line in layout.lines() {
             for item in line.items() {
-                if let PositionedLayoutItem::GlyphRun(run) = item {
+                if let PositionedItem::GlyphRun(run) = item {
                     let font = run.run().font();
-                    fonts.push((font.data.id(), font.index));
+                    fonts.push((font.blob.id(), font.index));
                 }
             }
         }
@@ -101,11 +103,11 @@ fn mono_tabs_fill_to_four_column_stops() {
     let (a, b) = (width(&mut ts, tabbed, &span(tabbed, 4), sans), width(&mut ts, spaced, &span(spaced, 4), sans));
     assert!((a - b).abs() < 0.01, "{a} vs {b}");
     let layout = ts.layout_rich("x\n\ty", &span("x\n\ty", 0), sans, 2.0, None);
-    let y = parley::Cluster::from_byte_index(&layout, 3).unwrap();
     let spaced = ts.layout_rich("x\n    y", &span("x\n    y", 0), sans, 2.0, None);
-    let y_spaced = parley::Cluster::from_byte_index(&spaced, 6).unwrap();
-    let x = |c: &parley::Cluster<'_, Ink>| c.visual_offset().unwrap_or_default();
-    assert!((x(&y) - x(&y_spaced)).abs() < 0.01, "{} vs {}", x(&y), x(&y_spaced));
+    let x_at = |l: &BrokenParagraph, b: usize| {
+        l.lines().flat_map(|ln| ln.visual_clusters()).find(|vc| vc.cluster.text_range().start == b).unwrap().x0
+    };
+    assert!((x_at(&layout, 3) - x_at(&spaced, 6)).abs() < 0.01, "{} vs {}", x_at(&layout, 3), x_at(&spaced, 6));
     // Proportional text keeps a tab one space wide.
     assert_eq!(ts.measure("\tx", sans, 2.0), ts.measure(" x", sans, 2.0));
 }
@@ -121,7 +123,7 @@ fn mono_text_has_no_ligatures() {
             .lines()
             .flat_map(|line| line.items())
             .filter_map(|item| match item {
-                PositionedLayoutItem::GlyphRun(run) => Some(run.glyphs().map(|g| g.id).collect::<Vec<_>>()),
+                PositionedItem::GlyphRun(run) => Some(run.glyphs().map(|g| g.id).collect::<Vec<_>>()),
                 _ => None,
             })
             .flatten()
@@ -169,7 +171,7 @@ fn ui_monospace_in_the_mono_slot_is_system_mono() {
         let mut ids = Vec::new();
         runs(ts, text, spans, style, |run, _| {
             let f = run.run().font();
-            ids.push((f.data.id(), f.index));
+            ids.push((f.blob.id(), f.index));
         });
         ids
     };
@@ -207,21 +209,21 @@ fn ui_monospace_with_no_mono_font_falls_back_to_sans() {
 fn default_mono_slot_is_monospaced_and_lazy() {
     let mut ts = TextSystem::default();
     assert_eq!(ts.families(), ("Inter", "ui-monospace"));
-    assert!(ts.system_mono.is_none(), "launch must not load system monospace fonts");
-    assert!(ts.font_files.is_empty(), "launch must not open system font files");
-    assert!(ts.installed.is_empty(), "launch must not query installed fonts for ui-monospace");
+    assert!(ts.font_state.system_mono.is_none(), "launch must not load system monospace fonts");
+    assert!(ts.font_state.font_files.is_empty(), "launch must not open system font files");
+    assert!(ts.font_state.installed.is_empty(), "launch must not query installed fonts for ui-monospace");
 
     let sans = TextStyle::new(13.0, 400.0);
     let _ = ts.measure("Hello world 0123", sans, 2.0);
-    assert!(ts.system_mono.is_none(), "sans-only layout must not load system monospace fonts");
-    assert!(ts.font_files.is_empty(), "sans-only layout must not open system font files");
-    assert!(ts.installed.is_empty(), "sans-only layout must not query installed fonts");
+    assert!(ts.font_state.system_mono.is_none(), "sans-only layout must not load system monospace fonts");
+    assert!(ts.font_state.font_files.is_empty(), "sans-only layout must not open system font files");
+    assert!(ts.font_state.installed.is_empty(), "sans-only layout must not query installed fonts");
 
     let mono = sans.mono();
     let width = |ts: &mut TextSystem, text: &str, style: TextStyle| ts.layout_rich(text, &[], style, 2.0, None).full_width();
     let narrow = width(&mut ts, "iiiiiiii", mono);
     let wide = width(&mut ts, "MMMMMMMM", mono);
-    assert!(ts.system_mono.is_some(), "mono layout loads system monospace lazily");
+    assert!(ts.font_state.system_mono.is_some(), "mono layout loads system monospace lazily");
     if !ts.system_mono().is_empty() {
         assert!((narrow - wide).abs() < 0.5, "default mono slot must be fixed-pitch: {narrow} vs {wide}");
         assert!(width(&mut ts, "iiiiiiii", sans) < narrow * 0.7, "sans slot stays proportional");
@@ -230,29 +232,41 @@ fn default_mono_slot_is_monospaced_and_lazy() {
     // Inline mono spans also trigger lazy loading without loading during earlier sans layouts.
     let mut span_ts = TextSystem::default();
     let _ = span_ts.layout_rich("plain sans text", &[], sans, 2.0, None);
-    assert!(span_ts.system_mono.is_none());
+    assert!(span_ts.font_state.system_mono.is_none());
     let _ = span_ts.layout_rich("see code", &[Span::new(4, 8).mono()], sans, 2.0, None);
-    assert!(span_ts.system_mono.is_some());
+    assert!(span_ts.font_state.system_mono.is_some());
 }
 
 /// Each glyph run of `text` with the font it shaped with.
-fn runs(ts: &mut TextSystem, text: &str, spans: &[Span], style: TextStyle, mut f: impl FnMut(&parley::GlyphRun<'_, Ink>, &FontRef<'_>)) {
+fn runs(ts: &mut TextSystem, text: &str, spans: &[Span], style: TextStyle, mut f: impl FnMut(&crate::GlyphRunView<'_>, &FontRef<'_>)) {
     let layout = ts.layout_rich(text, spans, style, 2.0, None);
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(run) = item else { continue };
+            let PositionedItem::GlyphRun(run) = item else { continue };
             let font = run.run().font();
-            f(&run, &FontRef::from_index(font.data.as_ref(), font.index).unwrap());
+            f(&run, &FontRef::from_index(font.blob.as_ref(), font.index).unwrap());
         }
     }
 }
 
 /// `(text range, synthetic skew, face style)` of each glyph run of `text`.
 fn run_skews(ts: &mut TextSystem, text: &str, spans: &[Span], style: TextStyle) -> Vec<(std::ops::Range<usize>, Option<f32>, String)> {
-    use skrifa::MetadataProvider;
     let mut out = Vec::new();
     runs(ts, text, spans, style, |run, font| {
-        out.push((run.run().text_range(), run.run().synthesis().skew(), format!("{:?}", font.attributes().style)));
+        let style_name = if let Ok(os2) = font.os2() {
+            if os2.is_italic() {
+                "Italic"
+            } else if os2.is_oblique() {
+                "Oblique"
+            } else {
+                "Normal"
+            }
+        } else if let Ok(head) = font.head() {
+            if head.mac_style & 0x0002 != 0 { "Italic" } else { "Normal" }
+        } else {
+            "Normal"
+        };
+        out.push((run.run().text_range(), run.run().synthesis().skew(), style_name.to_owned()));
     });
     out
 }
@@ -280,7 +294,7 @@ fn italic_uses_the_real_face_or_a_synthetic_oblique() {
     assert!(b.rect[2] >= a.rect[2] + 3.0, "upright {:?}, oblique {:?}", a.rect, b.rect);
 
     let real = if cfg!(target_os = "macos") { "System Font" } else { "DejaVu Sans" };
-    if ts.font_cx.collection.family_id(real).is_none() {
+    if ts.font_state.fonts.family_id(real).is_none() {
         eprintln!("skipping real italic: {real} not loaded");
         return;
     }
@@ -290,27 +304,40 @@ fn italic_uses_the_real_face_or_a_synthetic_oblique() {
     }
 }
 
-/// Hebrew, Arabic, Devanagari, Bengali and Thai load their system fonts on first use and
+/// Hebrew, Arabic, Devanagari, Bengali, Tamil, and Thai load their system fonts on first use and
 /// shape with real glyphs; Latin text loads none of them.
 #[test]
 fn scripts_load_their_system_fonts_on_first_use() {
     let mut ts = TextSystem::default();
     ts.layout_rich("Hello, “café” — naïve…", &[], TextStyle::new(13.0, 400.0), 2.0, None);
-    assert_eq!(ts.scripts, 0, "Latin text must not load script fallbacks");
-    let samples = ["שלום עולם", "مرحبا بالعالم", "नमस्ते दुनिया", "ওহে বিশ্ব", "สวัสดีชาวโลก"];
+    assert_eq!(ts.font_state.scripts, 0, "Latin text must not load script fallbacks");
+    let samples: &[(&[u8; 4], &str)] = &[
+        (b"Hebr", "שלום עולם"),
+        (b"Arab", "مرحبا بالعالم"),
+        (b"Deva", "नमस्ते दुनिया"),
+        (b"Beng", "ওহে বিশ্ব"),
+        (b"Taml", "வணக்கம் உலகம்"),
+        (b"Thai", "สวัสดีชาวโลก"),
+    ];
     let mut tested = 0usize;
-    for (fonts, sample) in fallback::SCRIPT_FONTS.iter().zip(samples) {
-        assert!(sample.chars().any(|ch| fonts.covers(ch)), "{sample} is not {:?}", fonts.script);
+    for fonts in fallback::SCRIPT_FONTS {
+        let tag = String::from_utf8_lossy(fonts.script);
+        let sample = samples
+            .iter()
+            .find_map(|&(script, text)| (script == fonts.script).then_some(text))
+            .unwrap_or_else(|| panic!("missing sample for SCRIPT_FONTS entry {tag}"));
+        assert!(sample.chars().any(|ch| fonts.covers(ch)), "{sample} is not {tag}");
         if system_font_files(fonts.files).is_empty() {
-            eprintln!("skipping {}: no font installed", String::from_utf8_lossy(fonts.script));
+            eprintln!("skipping {tag}: no font installed");
             continue;
         }
         let glyphs = faces(&mut ts, &format!("a {sample}"), &[], TextStyle::new(13.0, 400.0));
         assert!(glyphs.iter().all(|(_, id)| *id != 0), "tofu in {sample}: {glyphs:?}");
         tested += 1;
-        assert_eq!(ts.scripts.count_ones() as usize, tested, "{:?} should mark its script bit on first use", fonts.script);
+        assert_eq!(ts.font_state.scripts.count_ones() as usize, tested, "{tag} should mark its script bit on first use");
     }
-    assert_eq!(ts.scripts.count_ones() as usize, tested);
+    assert_eq!(samples.len(), fallback::SCRIPT_FONTS.len(), "sample list should match SCRIPT_FONTS");
+    assert_eq!(ts.font_state.scripts.count_ones() as usize, tested);
 }
 
 /// Fonts fontconfig knows outside the scanned directories (NixOS keeps them in its store) are
@@ -334,13 +361,13 @@ fn plex_keyboard_symbols_use_real_glyphs() {
     const PLEX: &[u8] = include_bytes!("../../../themes/opencode/assets/fonts/IBMPlexMono-Regular.ttf");
     let mut ts = TextSystem::new(&[PLEX], ("IBM Plex Mono", "IBM Plex Mono"));
     ts.load_symbol_fonts();
-    if ts.symbol_families.is_empty() {
+    if ts.font_state.symbol_families.is_empty() {
         eprintln!("skipping: no symbol font installed");
         return;
     }
-    use skrifa::MetadataProvider;
     let plex = FontRef::from_index(PLEX, 0).unwrap();
-    assert!(plex.charmap().map('⌘').is_none_or(|g| g.to_u32() == 0), "fixture must need fallback");
+    let plex_cmap = plex.cmap().unwrap();
+    assert!(plex_cmap.map('⌘').is_none_or(|g| g.to_u16() == 0), "fixture must need fallback");
     // Exercise standalone Common script, surrounding Latin and a mono rich-text span.
     for text in ["⌘⇧⏎⌥⌃⎋⌫←↑→↓↵", "Copy ⌘K ⇧⏎ ⌥⌃⎋⌫←↑→↓↵"] {
         for style in [TextStyle::new(13.0, 400.0), TextStyle::new(13.0, 400.0).mono()] {
@@ -350,7 +377,7 @@ fn plex_keyboard_symbols_use_real_glyphs() {
                 let mut count = 0;
                 for line in layout.lines() {
                     for item in line.items() {
-                        if let PositionedLayoutItem::GlyphRun(run) = item {
+                        if let PositionedItem::GlyphRun(run) = item {
                             for glyph in run.glyphs() {
                                 assert_ne!(glyph.id, 0, "missing symbol in {text:?}");
                                 count += 1;
@@ -367,20 +394,23 @@ fn plex_keyboard_symbols_use_real_glyphs() {
         .lines()
         .flat_map(|line| line.items())
         .filter_map(|item| match item {
-            PositionedLayoutItem::GlyphRun(run) => Some(run.glyphs().map(|glyph| glyph.id).collect::<Vec<_>>()),
+            PositionedItem::GlyphRun(run) => Some(run.glyphs().map(|glyph| glyph.id).collect::<Vec<_>>()),
             _ => None,
         })
         .flatten()
         .collect();
-    assert_eq!(ids, "Hello".chars().map(|ch| plex.charmap().map(ch).map_or(0, |g| g.to_u32())).collect::<Vec<_>>());
+    assert_eq!(ids, "Hello".chars().map(|ch| plex_cmap.map(ch).map_or(0, |g| u32::from(g.to_u16()))).collect::<Vec<_>>());
 }
 
 /// `(family, glyph id)` for every glyph of `text`, in visual order.
 fn faces(ts: &mut TextSystem, text: &str, spans: &[Span], style: TextStyle) -> Vec<(String, u32)> {
     let mut out = Vec::new();
     runs(ts, text, spans, style, |run, font| {
-        use skrifa::MetadataProvider;
-        let family = font.localized_strings(skrifa::string::StringId::FAMILY_NAME).next().map(|s| s.to_string()).unwrap_or_default();
+        let family = font
+            .name()
+            .ok()
+            .and_then(|n| n.localized_strings(rune_font::name_id::FAMILY).next().map(|s| s.to_string()))
+            .unwrap_or_default();
         out.extend(run.glyphs().map(|g| (family.clone(), g.id)));
     });
     out
@@ -392,7 +422,7 @@ fn faces(ts: &mut TextSystem, text: &str, spans: &[Span], style: TextStyle) -> V
 fn math_alphanumerics_use_one_math_font() {
     let mut ts = TextSystem::default();
     ts.layout_rich("Hello, “café” — naïve…", &[], TextStyle::new(13.0, 400.0), 2.0, None);
-    assert!(ts.math.is_none(), "Latin text must not load the math fallback");
+    assert!(ts.font_state.math.is_none(), "Latin text must not load the math fallback");
     if system_font_files(fallback::MATH_FONT_FILES).is_empty() {
         eprintln!("skipping: no math font installed");
         return;
@@ -406,7 +436,7 @@ fn math_alphanumerics_use_one_math_font() {
     ] {
         let text = format!("Let {formula}");
         let glyphs = faces(&mut ts, &text, &spans, style);
-        assert!(ts.math.as_ref().is_some_and(|m| !m.is_empty()));
+        assert!(ts.font_state.math.as_ref().is_some_and(|m| !m.is_empty()));
         assert!(glyphs.iter().all(|(_, id)| *id != 0), "tofu in {text:?}: {glyphs:?}");
         if spans.is_empty() && style.family == Family::Sans {
             assert_eq!(glyphs[..4], latin[..], "Latin before a formula keeps the app font");
@@ -433,7 +463,7 @@ fn routes_merge_math_and_emoji_presentation() {
 fn emoji_presentation_selector_draws_in_colour() {
     let mut ts = TextSystem::default();
     ts.load_symbol_fonts();
-    if ts.emoji.is_none() {
+    if ts.font_state.emoji.is_none() {
         eprintln!("skipping: no colour emoji font installed");
         return;
     }
@@ -450,14 +480,12 @@ fn emoji_presentation_selector_draws_in_colour() {
 
 /// Each glyph's ink top and bottom in px above the baseline, with its run's weight axis.
 fn ink_extents(ts: &mut TextSystem, text: &str, style: TextStyle) -> Vec<(f32, f32)> {
-    use skrifa::MetadataProvider;
-    use skrifa::instance::{LocationRef, NormalizedCoord, Size};
-    use skrifa::outline::{DrawSettings, OutlinePen};
+    use rune_font::{F2Dot14, GlyphId, GlyphScratch, OutlineSink};
     struct YBounds(f32, f32);
     impl YBounds {
         fn add(&mut self, y: f32) { self.0 = self.0.max(y); self.1 = self.1.min(y); }
     }
-    impl OutlinePen for YBounds {
+    impl OutlineSink for YBounds {
         fn move_to(&mut self, _x: f32, y: f32) { self.add(y); }
         fn line_to(&mut self, _x: f32, y: f32) { self.add(y); }
         fn quad_to(&mut self, _cx0: f32, cy0: f32, _x: f32, y: f32) { self.add(cy0); self.add(y); }
@@ -466,17 +494,19 @@ fn ink_extents(ts: &mut TextSystem, text: &str, style: TextStyle) -> Vec<(f32, f
     }
     let layout = ts.layout_rich(text, &[], style, 2.0, None);
     let mut out = Vec::new();
+    let mut scratch = GlyphScratch::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
+            let PositionedItem::GlyphRun(glyph_run) = item else { continue };
             let run = glyph_run.run();
             let font = run.font();
-            let font_ref = FontRef::from_index(font.data.as_ref(), font.index).unwrap();
-            let coords: Vec<NormalizedCoord> = run.normalized_coords().iter().map(|c| NormalizedCoord::from_bits(c.to_bits())).collect();
-            let outlines = font_ref.outline_glyphs();
+            let font_ref = FontRef::from_index(font.blob.as_ref(), font.index).unwrap();
+            let upem = font_ref.head().unwrap().units_per_em;
+            let scale = run.font_size() / f32::from(upem);
+            let coords: Vec<F2Dot14> = run.normalized_coords().iter().map(|&c| F2Dot14::from_raw(c)).collect();
             for g in glyph_run.glyphs() {
                 let mut pen = YBounds(f32::NEG_INFINITY, f32::INFINITY);
-                outlines.get(skrifa::GlyphId::new(g.id)).unwrap().draw(DrawSettings::unhinted(Size::new(run.font_size()), LocationRef::new(&coords)), &mut pen).unwrap();
+                font_ref.outline_glyph_scaled(GlyphId::new(g.id as u16), &coords, scale, &mut scratch, &mut pen).unwrap();
                 out.push((pen.0, pen.1));
             }
         }
@@ -510,7 +540,7 @@ fn keyboard_symbol_fallbacks_match_cap_height() {
 fn emoji_draw_as_colour_images_beside_text() {
     let mut ts = TextSystem::default();
     ts.load_symbol_fonts();
-    if ts.emoji.is_none() {
+    if ts.font_state.emoji.is_none() {
         eprintln!("skipping: no colour emoji font installed");
         return;
     }
@@ -536,7 +566,7 @@ fn emoji_draw_as_colour_images_beside_text() {
     let mut again = Vec::new();
     ts.glyphs_for_layout(&layout, 2.0, [0.0, 0.0], false, &mut again);
     assert_eq!(again.iter().filter(|q| q.color != 0).map(|q| q.color).collect::<Vec<_>>(), vec![e.color]);
-    assert_eq!(ts.color_pixels.len(), 1);
+    assert_eq!(ts.raster.color_pixels.len(), 1);
 }
 
 #[test]
@@ -546,8 +576,9 @@ fn run_cells_draw_the_run_glyphs_and_marks_stay_with_their_base() {
     // No precomposed x-acute, so the accent is its own zero-advance glyph after "x".
     let run = Run::new("x\u{301}yAV");
     let r = ts.run_layout(&run, style, 2.0);
+    let whole_layout = ts.layout_rich(run.as_str(), &[], style, 2.0, None);
     let mut whole = Vec::new();
-    ts.glyphs_for_layout(&r.layout, 2.0, [0.0, 0.0], false, &mut whole);
+    ts.glyphs_for_layout(&whole_layout, 2.0, [0.0, 0.0], false, &mut whole);
     let mut cells = Vec::new();
     for at in [0, 3, 4, 5] {
         let mut one = Vec::new();
@@ -579,16 +610,16 @@ fn run_lookups_off_a_grapheme_start_find_nothing() {
 /// names match Linux's symbol fallback list and resolve before colour emoji.
 #[test]
 fn linux_symbol_fallbacks_include_noto_sans_symbols_2() {
-    use std::sync::Arc;
-    use parley::fontique::{Blob, FontInfoOverride};
+    use crate::fonts::blob::FontBlob as Blob;
+    use crate::fonts::collection::FontInfoOverride;
 
     const FONT: &[u8] = include_bytes!("../../rune/assets/IBMPlexMono-Regular.ttf");
 
     let aliases = fonts::aliases::FamilyAliases::default();
     for family in ["Noto Sans Symbols 2", "Noto Sans Symbols2"] {
-        let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
-        collection.register_fonts(Blob::new(Arc::new(FONT)), Some(FontInfoOverride { family_name: Some(family), ..Default::default() }));
-        assert_eq!(system_fonts::present_families(&mut collection, &aliases, system_fonts::LINUX_SYMBOL_FAMILIES), vec![family]);
+        let mut collection = Collection::new();
+        collection.register_fonts(Blob::from_static(FONT), Some(FontInfoOverride { family_name: Some(family.to_owned()), ..Default::default() }));
+        assert_eq!(system_fonts::present_families(&collection, &aliases, system_fonts::LINUX_SYMBOL_FAMILIES), vec![family]);
     }
     let pos = |name: &str| system_fonts::LINUX_SYMBOL_FAMILIES.iter().position(|f| *f == name);
     assert!(pos("Noto Sans Symbols 2") < pos("Noto Color Emoji"));
@@ -599,29 +630,29 @@ fn linux_symbol_fallbacks_include_noto_sans_symbols_2() {
 /// Inter lacks (U+0322, U+0335, U+0336) resolve on Noto-only systems without DejaVu Sans.
 #[test]
 fn linux_symbol_fallbacks_include_noto_sans_after_dejavu() {
-    use std::sync::Arc;
-    use parley::fontique::{Blob, FontInfoOverride};
+    use crate::fonts::blob::FontBlob as Blob;
+    use crate::fonts::collection::FontInfoOverride;
 
     const FONT: &[u8] = include_bytes!("../../rune/assets/IBMPlexMono-Regular.ttf");
 
     // Noto-only system (no DejaVu Sans): Noto Sans resolves ahead of symbol and emoji fonts.
-    let mut noto_only = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+    let mut noto_only = Collection::new();
     for family in ["Noto Sans", "Noto Sans Symbols 2", "Noto Color Emoji"] {
-        noto_only.register_fonts(Blob::new(Arc::new(FONT)), Some(FontInfoOverride { family_name: Some(family), ..Default::default() }));
+        noto_only.register_fonts(Blob::from_static(FONT), Some(FontInfoOverride { family_name: Some(family.to_owned()), ..Default::default() }));
     }
     let aliases = fonts::aliases::FamilyAliases::default();
     assert_eq!(
-        system_fonts::present_families(&mut noto_only, &aliases, system_fonts::LINUX_SYMBOL_FAMILIES),
+        system_fonts::present_families(&noto_only, &aliases, system_fonts::LINUX_SYMBOL_FAMILIES),
         vec!["Noto Sans", "Noto Sans Symbols 2", "Noto Color Emoji"],
     );
 
     // When DejaVu Sans is also installed, it stays ahead of Noto Sans.
-    let mut both = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+    let mut both = Collection::new();
     for family in ["Noto Sans", "DejaVu Sans"] {
-        both.register_fonts(Blob::new(Arc::new(FONT)), Some(FontInfoOverride { family_name: Some(family), ..Default::default() }));
+        both.register_fonts(Blob::from_static(FONT), Some(FontInfoOverride { family_name: Some(family.to_owned()), ..Default::default() }));
     }
     assert_eq!(
-        system_fonts::present_families(&mut both, &aliases, system_fonts::LINUX_SYMBOL_FAMILIES),
+        system_fonts::present_families(&both, &aliases, system_fonts::LINUX_SYMBOL_FAMILIES),
         vec!["DejaVu Sans", "Noto Sans"],
     );
 
@@ -693,34 +724,34 @@ fn non_emoji_named_color_emoji_stays_last_in_symbol_families() {
     // even though "Twemoji" does not contain "Emoji". Use `TextSystem::empty()` so host
     // slot/symbol fallbacks (e.g. Apple Color Emoji on macOS) do not pre-populate `emoji`.
     let mut ts = TextSystem::empty();
-    ts.symbol_families = vec!["DejaVu Sans", "Twemoji"];
-    ts.emoji = Some("Twemoji");
+    ts.font_state.symbol_families = vec!["DejaVu Sans", "Twemoji"];
+    ts.font_state.emoji = Some("Twemoji");
     ts.add_symbol_files(vec![mono_path.clone()]);
-    assert_eq!(ts.symbol_families, vec!["DejaVu Sans", "IBM Plex Mono", "Twemoji"]);
-    assert_eq!(ts.emoji, Some("Twemoji"));
+    assert_eq!(ts.font_state.symbol_families, vec!["DejaVu Sans", "IBM Plex Mono", "Twemoji"]);
+    assert_eq!(ts.font_state.emoji, Some("Twemoji"));
 
     // A colour font file whose family name does not contain "Emoji" is recognised as the emoji
     // family and placed at the end.
     let mut ts_color = TextSystem::empty();
-    ts_color.symbol_families = vec!["DejaVu Sans"];
+    ts_color.font_state.symbol_families = vec!["DejaVu Sans"];
     ts_color.add_symbol_files(vec![color_path.clone()]);
-    assert_eq!(ts_color.emoji, Some("IBM Plex Mono"));
-    assert_eq!(ts_color.symbol_families, vec!["DejaVu Sans", "IBM Plex Mono"]);
+    assert_eq!(ts_color.font_state.emoji, Some("IBM Plex Mono"));
+    assert_eq!(ts_color.font_state.symbol_families, vec!["DejaVu Sans", "IBM Plex Mono"]);
 
     // `add_fallback_emoji` loads the generic emoji family when none is set, and keeps
     // Noto Color Emoji first when it is already installed.
     let mut ts_fallback = TextSystem::empty();
-    ts_fallback.symbol_families = vec!["DejaVu Sans"];
+    ts_fallback.font_state.symbol_families = vec!["DejaVu Sans"];
     ts_fallback.add_fallback_emoji("Twemoji", vec![color_path.clone()]);
-    assert_eq!(ts_fallback.emoji, Some("IBM Plex Mono"));
-    assert_eq!(ts_fallback.symbol_families, vec!["DejaVu Sans", "IBM Plex Mono"]);
+    assert_eq!(ts_fallback.font_state.emoji, Some("IBM Plex Mono"));
+    assert_eq!(ts_fallback.font_state.symbol_families, vec!["DejaVu Sans", "IBM Plex Mono"]);
 
     let mut ts_noto = TextSystem::empty();
-    ts_noto.symbol_families = vec!["DejaVu Sans", "Noto Color Emoji"];
-    ts_noto.emoji = Some("Noto Color Emoji");
+    ts_noto.font_state.symbol_families = vec!["DejaVu Sans", "Noto Color Emoji"];
+    ts_noto.font_state.emoji = Some("Noto Color Emoji");
     ts_noto.add_fallback_emoji("Twemoji", vec![color_path]);
-    assert_eq!(ts_noto.emoji, Some("Noto Color Emoji"));
-    assert_eq!(ts_noto.symbol_families, vec!["DejaVu Sans", "Noto Color Emoji"]);
+    assert_eq!(ts_noto.font_state.emoji, Some("Noto Color Emoji"));
+    assert_eq!(ts_noto.font_state.symbol_families, vec!["DejaVu Sans", "Noto Color Emoji"]);
 
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -731,8 +762,6 @@ fn non_emoji_named_color_emoji_stays_last_in_symbol_families() {
 #[test]
 fn generic_emoji_lookup_picks_first_color_font() {
     use std::io::Cursor;
-    use std::sync::Arc;
-    use parley::fontique::{Blob, FontInfoOverride, GenericFamily};
 
     const FONT: &[u8] = include_bytes!("../../rune/assets/IBMPlexMono-Regular.ttf");
 
@@ -767,35 +796,36 @@ fn generic_emoji_lookup_picks_first_color_font() {
     assert!(system_fonts::reader_has_color_table(&mut Cursor::new(ttc.as_slice()), None));
     assert!(!system_fonts::reader_has_color_table(&mut Cursor::new(ttc.as_slice()), Some(2)));
 
-    let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+    let mut collection = Collection::new();
     let dejavu = collection.register_fonts(
-        Blob::new(Arc::new(FONT)),
-        Some(FontInfoOverride { family_name: Some("DejaVu Sans"), ..Default::default() }),
+        crate::fonts::blob::FontBlob::from_static(FONT),
+        Some(crate::fonts::collection::FontInfoOverride { family_name: Some("DejaVu Sans".into()), ..Default::default() }),
     )[0].0;
     let noto_mono = collection.register_fonts(
-        Blob::new(Arc::new(FONT)),
-        Some(FontInfoOverride { family_name: Some("Noto Emoji"), ..Default::default() }),
+        crate::fonts::blob::FontBlob::from_static(FONT),
+        Some(crate::fonts::collection::FontInfoOverride { family_name: Some("Noto Emoji".into()), ..Default::default() }),
     )[0].0;
     let twemoji = collection.register_fonts(
-        Blob::new(Arc::new(colr)),
-        Some(FontInfoOverride { family_name: Some("Twemoji"), ..Default::default() }),
+        crate::fonts::blob::FontBlob::from_vec(colr),
+        Some(crate::fonts::collection::FontInfoOverride { family_name: Some("Twemoji".into()), ..Default::default() }),
     )[0].0;
     let joypixels = collection.register_fonts(
-        Blob::new(Arc::new(cbdt)),
-        Some(FontInfoOverride { family_name: Some("JoyPixels"), ..Default::default() }),
+        crate::fonts::blob::FontBlob::from_vec(cbdt),
+        Some(crate::fonts::collection::FontInfoOverride { family_name: Some("JoyPixels".into()), ..Default::default() }),
     )[0].0;
 
+    let emoji = crate::fonts::locale::GenericFamily::Emoji;
     // Skips monochrome families (DejaVu Sans, Noto Emoji) to find Twemoji.
-    collection.set_generic_families(GenericFamily::Emoji, [dejavu, noto_mono, twemoji, joypixels].into_iter());
-    assert_eq!(system_fonts::first_color_emoji_family(&mut collection), Some((twemoji, "Twemoji".into())));
+    collection.set_generic_families(emoji, [dejavu, noto_mono, twemoji, joypixels]);
+    assert_eq!(system_fonts::first_color_emoji_family(&collection), Some((twemoji, "Twemoji".into())));
 
     // Finds JoyPixels when it is first among colour emoji families.
-    collection.set_generic_families(GenericFamily::Emoji, [joypixels, twemoji].into_iter());
-    assert_eq!(system_fonts::first_color_emoji_family(&mut collection), Some((joypixels, "JoyPixels".into())));
+    collection.set_generic_families(emoji, [joypixels, twemoji]);
+    assert_eq!(system_fonts::first_color_emoji_family(&collection), Some((joypixels, "JoyPixels".into())));
 
     // Returns None when only monochrome families are installed.
-    collection.set_generic_families(GenericFamily::Emoji, [dejavu, noto_mono].into_iter());
-    assert_eq!(system_fonts::first_color_emoji_family(&mut collection), None);
+    collection.set_generic_families(emoji, [dejavu, noto_mono]);
+    assert_eq!(system_fonts::first_color_emoji_family(&collection), None);
 }
 
 /// On Windows, static system fonts use DirectWrite's weight pick for ASCII text too, so adding
@@ -806,7 +836,7 @@ fn generic_emoji_lookup_picks_first_color_font() {
 fn windows_system_font_weight_matches_for_ascii_and_unicode() {
     let mut ts = TextSystem::default();
     ts.load_installed("Segoe UI");
-    if ts.font_cx.collection.family_id("Segoe UI").is_none() {
+    if ts.font_state.fonts.family_id("Segoe UI").is_none() {
         eprintln!("skipping: Segoe UI not installed");
         return;
     }
@@ -814,9 +844,14 @@ fn windows_system_font_weight_matches_for_ascii_and_unicode() {
         let mut found = None;
         runs(ts, text, spans, style, |run, font| {
             if found.is_none() && run.run().text_range().contains(&at) {
-                use skrifa::MetadataProvider;
                 let raw = run.run().font();
-                found = Some((raw.data.id(), raw.index, font.attributes().weight.value().round() as u16));
+                let weight = font
+                    .os2()
+                    .ok()
+                    .map(|os2| os2.weight_class)
+                    .or_else(|| font.head().ok().map(|h| if h.mac_style & 0x0001 != 0 { 700 } else { 400 }))
+                    .unwrap_or(400);
+                found = Some((raw.blob.id(), raw.index, weight));
             }
         });
         found.expect("run covering byte offset")

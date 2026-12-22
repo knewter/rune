@@ -127,13 +127,16 @@ pub(crate) fn step_covered_trim(
     }
 }
 
-/// Combined per-canvas rAF wake pacing, covered-wake sustained-trim, and unseen-rest hook state
-/// held on `Running`.
+/// Combined per-canvas rAF wake pacing, covered-wake sustained-trim, unseen-rest hook, and
+/// same-turn draw-latch state held on `Running`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WebRafState {
     pub(crate) phase: WebRafPhase,
     pub(crate) covered_trim: CoveredTrim,
     pub(crate) unseen_rest_hook: UnseenRestHook,
+    /// Set when [`RestEvent::Drew`] stepped during the current event-loop turn so the trailing
+    /// `about_to_wait` skips emitting [`RestEvent::Woke`] on that same turn.
+    pub(crate) rest_drew_this_turn: bool,
 }
 
 impl WebRafState {
@@ -167,7 +170,40 @@ pub(crate) const fn initial_web_raf_state(occluded: bool, hidden: bool) -> WebRa
         },
         covered_trim: CoveredTrim::Idle,
         unseen_rest_hook: UnseenRestHook::Rested,
+        rest_drew_this_turn: false,
     }
+}
+
+/// Records a [`RestEvent`] in `raf`: [`RestEvent::Drew`] marks the DOM-first unseen `on_rest` hook
+/// pending and sets the same-turn draw latch so the trailing `about_to_wait` skips emitting
+/// [`RestEvent::Woke`] on the same event-loop turn (preventing immediate
+/// [`RestEffect::GiveBackUnused`] when `rest_after` is `Duration::ZERO`), while
+/// [`RestEvent::Woke`] and [`RestEvent::Unseen`] clear the latch.
+#[inline]
+pub(crate) fn note_web_rest_event(raf: &mut WebRafState, event: RestEvent) {
+    match event {
+        RestEvent::Drew { .. } => {
+            raf.unseen_rest_hook = UnseenRestHook::Pending;
+            raf.rest_drew_this_turn = true;
+        }
+        RestEvent::AmbientDrew { .. } => {
+            raf.unseen_rest_hook = UnseenRestHook::Pending;
+        }
+        RestEvent::CheckSustainedTrim { .. } => {}
+        RestEvent::Woke { .. } | RestEvent::Unseen => {
+            raf.rest_drew_this_turn = false;
+        }
+    }
+}
+
+/// Consumes the same-turn post-draw latch during `about_to_wait`, returning `true` when the canvas
+/// should emit [`RestEvent::Woke`] (it did not already step [`RestEvent::Drew`] during this turn).
+///
+/// Call unconditionally once per canvas before branching on `covered` or `should_end` so a canvas
+/// that became occluded after drawing never carries a stale latch into a later turn.
+#[inline]
+pub(crate) fn take_about_to_wait_rest_wake(raf: &mut WebRafState) -> bool {
+    !std::mem::replace(&mut raf.rest_drew_this_turn, false)
 }
 
 /// Consumes a pending unseen `App::on_rest` obligation when `Rest` is already `Rest::Rested`
@@ -323,6 +359,7 @@ pub(crate) fn step_web_occluded(
     let had_deferred = cap.deferred();
     if occluded {
         cap.clear_deferred();
+        raf.rest_drew_this_turn = false;
         let _ = step_web_raf(raf, WebRafEvent::Occluded(true));
         if had_deferred {
             let _ = step_web_raf(raf, WebRafEvent::CoveredDirty);
@@ -569,6 +606,103 @@ pub(crate) const fn plan_web_app_wake(input: WebAppWakeInput) -> WebAppWakePlan 
         return WebAppWakePlan::Redraw { invalidate: false };
     }
     WebAppWakePlan::TryQuietAppPoll
+}
+
+/// Outcome of applying one classified `Wake::App` turn to a [`crate::runtime::RuntimeCore`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WebAppWakeOutcome {
+    /// Plan selected by [`plan_web_app_wake`].
+    pub(crate) plan: WebAppWakePlan,
+    /// Return value of `RuntimeCore::app_wake` when `plan` was [`WebAppWakePlan::TryQuietAppPoll`].
+    pub(crate) app_wake: Option<Option<bool>>,
+    /// Whether the host should request a browser `rAF` redraw (`needs_redraw`).
+    pub(crate) needs_redraw: bool,
+    /// Whether a covered wake dirtied view/commit state for catch-up paint on reveal.
+    pub(crate) covered_dirty: bool,
+    /// Whether the host should mark `frame_touch` full for the upcoming redraw or covered wake.
+    pub(crate) mark_frame_full: bool,
+    /// Whether a non-quiet `TryQuietAppPoll` triggered an urgent frame (`take_urgent_frame`).
+    pub(crate) urgent_frame: bool,
+}
+
+/// Applies the runtime side of [`plan_web_app_wake`] to `(rt, app)`, running `poll_scope` around
+/// any pre-`rAF` quiet poll (`RuntimeCore::app_wake`).
+///
+/// Shared by `platform::web::handler`, both independent and shared island paths in
+/// `platform::web::islands::control`, and native tests so wake-plan cancellation and dispatch
+/// stay in one place.
+pub(crate) fn apply_web_app_wake_with(
+    rt: &mut crate::runtime::RuntimeCore,
+    app: &mut dyn crate::runtime::AppDriver,
+    input: WebAppWakeInput,
+    poll_scope: impl FnOnce(&mut dyn FnMut() -> Option<bool>) -> Option<bool>,
+) -> WebAppWakeOutcome {
+    let plan = plan_web_app_wake(input);
+    if input.is_app_wake && !matches!(plan, WebAppWakePlan::QuietNoOp) {
+        rt.cancel_timer_frame();
+    }
+    match plan {
+        WebAppWakePlan::QuietNoOp => {
+            rt.schedule_pending_wakes();
+            WebAppWakeOutcome {
+                plan,
+                app_wake: None,
+                needs_redraw: false,
+                covered_dirty: false,
+                mark_frame_full: false,
+                urgent_frame: false,
+            }
+        }
+        WebAppWakePlan::TryQuietAppPoll => {
+            let mut run = || rt.app_wake(&mut *app);
+            let poll = poll_scope(&mut run);
+            let needs_redraw = !matches!(poll, Some(false));
+            let urgent_frame = needs_redraw && rt.take_urgent_frame();
+            WebAppWakeOutcome {
+                plan,
+                app_wake: Some(poll),
+                needs_redraw,
+                covered_dirty: false,
+                mark_frame_full: needs_redraw,
+                urgent_frame,
+            }
+        }
+        WebAppWakePlan::Redraw { invalidate } => {
+            if invalidate {
+                rt.invalidate();
+            }
+            if input.covered {
+                let covered_dirty = rt.covered_wake(app) || rt.needs_commit();
+                WebAppWakeOutcome {
+                    plan,
+                    app_wake: None,
+                    needs_redraw: false,
+                    covered_dirty,
+                    mark_frame_full: true,
+                    urgent_frame: false,
+                }
+            } else {
+                WebAppWakeOutcome {
+                    plan,
+                    app_wake: None,
+                    needs_redraw: true,
+                    covered_dirty: false,
+                    mark_frame_full: true,
+                    urgent_frame: false,
+                }
+            }
+        }
+    }
+}
+
+/// Calls [`apply_web_app_wake_with`] without an extra host panic/phase guard.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn apply_web_app_wake(
+    rt: &mut crate::runtime::RuntimeCore,
+    app: &mut dyn crate::runtime::AppDriver,
+    input: WebAppWakeInput,
+) -> WebAppWakeOutcome {
+    apply_web_app_wake_with(rt, app, input, |poll| poll())
 }
 
 #[cfg(test)]

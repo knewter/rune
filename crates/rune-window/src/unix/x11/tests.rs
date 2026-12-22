@@ -1,0 +1,469 @@
+use std::sync::Mutex;
+
+use rune_x11::{
+    Event as XrbEvent, ExtensionSet,
+    xproto::{
+        AtomEnum, CONFIGURE_NOTIFY_EVENT, ConfigureNotifyEvent, GetPropertyReply, MAP_NOTIFY_EVENT,
+        MapNotifyEvent, REPARENT_NOTIFY_EVENT, ReparentNotifyEvent,
+    },
+};
+
+use crate::cursor::Cursor;
+use crate::dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Size};
+use crate::platform::x11::{
+    X11_SEND_EVENT_MASK, X11MapOrVisibleAction, X11NetWmStateAtoms, X11NetWmStateTransport,
+    build_initial_net_wm_state_atoms, should_defer_x11_fullscreen,
+    sync_unmapped_net_wm_state_atoms, x11_net_wm_state_transport,
+};
+use crate::window::{CursorGrabMode, Fullscreen, WindowButtons, WindowLevel};
+
+use super::connection::{bounded_property_long_length, take_bounded_property_bytes};
+use super::cursor::plan_put_image_row_band;
+use super::dnd::MAX_DND_URI_LIST_BYTES;
+use super::event_loop::{restore_scratch, should_drain_ime};
+use super::events::{
+    apply_configure_notify_state, apply_map_notify_state, apply_reparent_notify_state,
+};
+use super::window::inner::{clamp_hint_size, parse_net_wm_state_reply};
+use super::window::{
+    Visibility, X11WindowInner, X11WindowState, clamp_x11_coord_i16, clamp_x11_dim_u16,
+    ime_spot_coords, outer_pos_from_extents, pack_net_wm_moveresize, window_center_point,
+};
+
+fn wire_configure_notify(ev: &ConfigureNotifyEvent) -> [u8; 32] {
+    ev.serialize()
+}
+
+fn make_window_state(
+    parent: u32,
+    size: PhysicalSize<u32>,
+    pos: PhysicalPosition<i32>,
+    visibility: Visibility,
+    pending_focus: bool,
+    desired_fullscreen: Option<Option<Fullscreen>>,
+) -> Mutex<X11WindowState> {
+    Mutex::new(X11WindowState {
+        parent,
+        inner_size: size,
+        inner_position: pos,
+        scale_factor: 1.0,
+        title: String::new(),
+        resizable: true,
+        decorated: true,
+        enabled_buttons: WindowButtons::all(),
+        min_inner_size: None,
+        max_inner_size: None,
+        resize_increments: None,
+        base_size: None,
+        aspect_ratio: None,
+        visibility,
+        has_focus: false,
+        pending_focus,
+        desired_fullscreen,
+        theme: None,
+        cursor: Cursor::default(),
+        cursor_visible: true,
+        transient_cursor: None,
+        cursor_grab: CursorGrabMode::None,
+    })
+}
+
+#[test]
+fn x11rb_configure_notify_dispatch_handles_reparented_synthetic_and_root_parent() {
+    let root: u32 = 1;
+    let wm_frame: u32 = 42;
+    let client: u32 = 100;
+    let state = make_window_state(
+        root,
+        PhysicalSize::new(800, 600),
+        PhysicalPosition::new(250, 150),
+        Visibility::Yes,
+        false,
+        None,
+    );
+
+    // Reparent the window into the WM frame via the production ReparentNotify helper.
+    let reparent = ReparentNotifyEvent {
+        response_type: REPARENT_NOTIFY_EVENT,
+        sequence: 1,
+        event: client,
+        window: client,
+        parent: wm_frame,
+        x: 0,
+        y: 0,
+        override_redirect: false,
+    };
+    assert!(!apply_reparent_notify_state(&state, &reparent));
+    assert_eq!(state.lock().unwrap().parent, wm_frame);
+
+    // Non-synthetic server ConfigureNotify with parent-relative (0, 0): parsed from 32-byte wire
+    // format, translated OUTSIDE `state` mutex, and bogus (0, 0) move is suppressed.
+    let raw_non_synthetic = ConfigureNotifyEvent {
+        response_type: CONFIGURE_NOTIFY_EVENT,
+        sequence: 7,
+        event: client,
+        window: client,
+        above_sibling: 0,
+        x: 0,
+        y: 0,
+        width: 1024,
+        height: 768,
+        border_width: 0,
+        override_redirect: false,
+    };
+    let wire_real = wire_configure_notify(&raw_non_synthetic);
+    let parsed_real = match XrbEvent::parse(&wire_real, &ExtensionSet::default()).expect("parse real event") {
+        XrbEvent::ConfigureNotify(ev) => ev,
+        other => panic!("expected ConfigureNotify, got {other:?}"),
+    };
+    assert_eq!(parsed_real.response_type, CONFIGURE_NOTIFY_EVENT);
+    assert_eq!(ConfigureNotifyEvent::try_parse(&wire_real).expect("try_parse").0.x, 0);
+
+    let suppressed = apply_configure_notify_state(&state, root, &parsed_real, || {
+        assert!(
+            state.try_lock().is_ok(),
+            "translate_coordinates must execute outside win.state mutex"
+        );
+        Some((250, 150))
+    });
+    assert!(suppressed.resized);
+    assert!(!suppressed.moved);
+    assert_eq!(suppressed.new_pos, PhysicalPosition::new(250, 150));
+    assert_eq!(state.lock().unwrap().inner_size, PhysicalSize::new(1024, 768));
+    assert_eq!(state.lock().unwrap().inner_position, PhysicalPosition::new(250, 150));
+
+    // Real top-left resize move on reparented window emits Moved with translated root origin.
+    let top_left = apply_configure_notify_state(&state, root, &parsed_real, || Some((210, 130)));
+    assert!(!top_left.resized);
+    assert!(top_left.moved);
+    assert_eq!(top_left.new_pos, PhysicalPosition::new(210, 130));
+    assert_eq!(state.lock().unwrap().inner_position, PhysicalPosition::new(210, 130));
+
+    // Synthetic WM ConfigureNotify (22 | 0x80) parses as ConfigureNotify and trusts (ev.x, ev.y).
+    let raw_synthetic = ConfigureNotifyEvent {
+        response_type: CONFIGURE_NOTIFY_EVENT | X11_SEND_EVENT_MASK,
+        x: 400,
+        y: 260,
+        ..raw_non_synthetic
+    };
+    let wire_synth = wire_configure_notify(&raw_synthetic);
+    let parsed_synth = match XrbEvent::parse(&wire_synth, &ExtensionSet::default()).expect("parse synthetic") {
+        XrbEvent::ConfigureNotify(ev) => ev,
+        other => panic!("expected ConfigureNotify, got {other:?}"),
+    };
+    assert_eq!(parsed_synth.response_type, CONFIGURE_NOTIFY_EVENT | X11_SEND_EVENT_MASK);
+    let moved = apply_configure_notify_state(&state, root, &parsed_synth, || {
+        panic!("synthetic event must trust (ev.x, ev.y) directly")
+    });
+    assert!(!moved.resized);
+    assert!(moved.moved);
+    assert_eq!(moved.new_pos, PhysicalPosition::new(400, 260));
+
+    // Reparenting back to root makes non-synthetic ConfigureNotify trust (ev.x, ev.y) directly.
+    let unreparent = ReparentNotifyEvent { parent: root, ..reparent };
+    apply_reparent_notify_state(&state, &unreparent);
+    let direct = apply_configure_notify_state(&state, root, &parsed_real, || {
+        panic!("root-parented window must trust (ev.x, ev.y) directly")
+    });
+    assert_eq!(direct.new_pos, PhysicalPosition::new(0, 0));
+}
+
+#[test]
+fn reparent_map_and_visibility_dispatch_preserve_focus_and_flush_once() {
+    let root: u32 = 1;
+    let frame: u32 = 55;
+    let client: u32 = 99;
+    let state = make_window_state(
+        root,
+        PhysicalSize::new(800, 600),
+        PhysicalPosition::new(0, 0),
+        Visibility::YesWait,
+        true,
+        Some(Some(Fullscreen::Borderless(None))),
+    );
+
+    let reparent = ReparentNotifyEvent {
+        response_type: REPARENT_NOTIFY_EVENT,
+        sequence: 1,
+        event: client,
+        window: client,
+        parent: frame,
+        x: 0,
+        y: 0,
+        override_redirect: false,
+    };
+    assert!(!apply_reparent_notify_state(&state, &reparent));
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.parent, frame);
+        assert!(st.pending_focus, "ReparentNotify must not steal pending_focus");
+        assert!(should_defer_x11_fullscreen(st.visibility));
+    }
+
+    // Substructure MapNotify (event != window) is ignored by production dispatch.
+    let child_map = MapNotifyEvent {
+        response_type: MAP_NOTIFY_EVENT,
+        sequence: 2,
+        event: frame,
+        window: client,
+        override_redirect: false,
+    };
+    assert_eq!(apply_map_notify_state(&state, &child_map), None);
+    assert_eq!(state.lock().unwrap().visibility, Visibility::YesWait);
+    assert!(state.lock().unwrap().pending_focus);
+
+    // Matching MapNotify (event == window) transitions YesWait -> Yes and drains both.
+    let self_map = MapNotifyEvent { event: client, ..child_map };
+    let mapped = apply_map_notify_state(&state, &self_map);
+    assert_eq!(
+        mapped,
+        Some(X11MapOrVisibleAction::Apply {
+            fullscreen: Some(Some(Fullscreen::Borderless(None))),
+            focus: true,
+        })
+    );
+    assert_eq!(state.lock().unwrap().visibility, Visibility::Yes);
+    assert!(!state.lock().unwrap().pending_focus);
+
+    // Subsequent VisibilityNotify is idempotent once visibility is Yes.
+    let second = X11WindowInner::apply_mapped_or_visible_state(&state);
+    assert_eq!(second, X11MapOrVisibleAction::Apply { fullscreen: None, focus: false });
+}
+
+#[test]
+fn net_wm_state_reply_parser_and_unmapped_sync_guard_unrelated_atoms() {
+    let missing = GetPropertyReply {
+        format: 0,
+        sequence: 1,
+        length: 0,
+        type_: u32::from(AtomEnum::NONE),
+        bytes_after: 0,
+        value_len: 0,
+        value: Vec::new(),
+    };
+    assert_eq!(parse_net_wm_state_reply(&missing), Some(Vec::new()));
+
+    let mut value = Vec::new();
+    value.extend_from_slice(&90u32.to_ne_bytes());
+    value.extend_from_slice(&91u32.to_ne_bytes());
+    let valid = GetPropertyReply {
+        format: 32,
+        sequence: 2,
+        length: 2,
+        type_: u32::from(AtomEnum::ATOM),
+        bytes_after: 0,
+        value_len: 2,
+        value,
+    };
+    let existing = parse_net_wm_state_reply(&valid).expect("valid ATOM[] reply");
+    assert_eq!(existing, vec![90, 91]);
+    assert_eq!(sync_unmapped_net_wm_state_atoms(&existing, &[13], &[12]), vec![90, 91, 13]);
+
+    // Truncated or mismatched replies return None so callers bail out without replacing atoms.
+    let truncated = GetPropertyReply { bytes_after: 4, ..valid.clone() };
+    assert_eq!(parse_net_wm_state_reply(&truncated), None);
+    let wrong_type = GetPropertyReply { type_: u32::from(AtomEnum::CARDINAL), ..valid };
+    assert_eq!(parse_net_wm_state_reply(&wrong_type), None);
+
+    let atoms = X11NetWmStateAtoms {
+        maximized_horz: 10,
+        maximized_vert: 11,
+        above: 12,
+        below: 13,
+        fullscreen: 14,
+    };
+    assert_eq!(
+        build_initial_net_wm_state_atoms(&atoms, true, WindowLevel::AlwaysOnTop, true),
+        vec![10, 11, 12, 14]
+    );
+    assert_eq!(x11_net_wm_state_transport(Visibility::No), X11NetWmStateTransport::Property);
+    assert_eq!(x11_net_wm_state_transport(Visibility::Yes), X11NetWmStateTransport::ClientMessage);
+}
+
+#[test]
+fn moveresize_sign_extends_negative_root_coords_and_window_coord_math_never_overflows() {
+    assert_eq!(pack_net_wm_moveresize(-1, -42, 8), [0xFFFF_FFFF, 0xFFFF_FFD6, 8, 1, 1]);
+    assert_eq!(pack_net_wm_moveresize(i16::MIN, i16::MAX, 4), [0xFFFF_8000, 0x0000_7FFF, 4, 1, 1]);
+    assert_eq!(pack_net_wm_moveresize(0, 120, 0), [0, 120, 0, 1, 1]);
+
+    assert_eq!(clamp_x11_coord_i16(i32::MIN), i16::MIN);
+    assert_eq!(clamp_x11_coord_i16(i32::MAX), i16::MAX);
+    assert_eq!(clamp_x11_coord_i16(-32_769), i16::MIN);
+    assert_eq!(clamp_x11_coord_i16(32_768), i16::MAX);
+    assert_eq!(clamp_x11_coord_i16(-123), -123);
+
+    assert_eq!(clamp_x11_dim_u16(0), 1);
+    assert_eq!(clamp_x11_dim_u16(1), 1);
+    assert_eq!(clamp_x11_dim_u16(1920), 1920);
+    assert_eq!(clamp_x11_dim_u16(u32::from(u16::MAX) + 1), u32::from(u16::MAX));
+    assert_eq!(clamp_x11_dim_u16(u32::MAX), u32::from(u16::MAX));
+
+    assert_eq!(
+        clamp_hint_size(Size::Physical(PhysicalSize::new(u32::MAX, 600))),
+        Size::Physical(PhysicalSize::new(i32::MAX as u32, 600))
+    );
+    assert_eq!(
+        clamp_hint_size(Size::Logical(LogicalSize::new(800.0, 600.0))),
+        Size::Logical(LogicalSize::new(800.0, 600.0))
+    );
+
+    let pos = PhysicalPosition::new(100, 200);
+    assert_eq!(outer_pos_from_extents(pos, &[8, 8, 32, 8]), PhysicalPosition::new(92, 168));
+    assert_eq!(outer_pos_from_extents(pos, &[8, 8, 32]), pos);
+    assert_eq!(
+        outer_pos_from_extents(pos, &[u32::MAX, 0, 0x8000_0000, 0]),
+        PhysicalPosition::new(100 - i32::MAX, 200 - i32::MAX)
+    );
+    assert_eq!(
+        outer_pos_from_extents(PhysicalPosition::new(-100, i32::MIN), &[u32::MAX, 0, 1, 0]),
+        PhysicalPosition::new(i32::MIN, i32::MIN)
+    );
+
+    assert_eq!(
+        ime_spot_coords(PhysicalPosition::new(50, 100), PhysicalSize::new(2, 20)),
+        (50, 120)
+    );
+    assert_eq!(
+        ime_spot_coords(PhysicalPosition::new(50, 100), PhysicalSize::new(2, -20)),
+        (50, 100)
+    );
+    assert_eq!(
+        ime_spot_coords(PhysicalPosition::new(i32::MAX, i32::MAX), PhysicalSize::new(0, 50)),
+        (i16::MAX, i16::MAX)
+    );
+    assert_eq!(
+        ime_spot_coords(PhysicalPosition::new(i32::MIN, i32::MIN), PhysicalSize::new(0, i32::MIN)),
+        (i16::MIN, i16::MIN)
+    );
+
+    assert_eq!(
+        window_center_point(PhysicalPosition::new(100, 200), PhysicalSize::new(800, 600)),
+        (500, 500)
+    );
+    assert_eq!(
+        window_center_point(
+            PhysicalPosition::new(i32::MAX, i32::MAX - 1),
+            PhysicalSize::new(u32::MAX, 10)
+        ),
+        (i32::MAX, i32::MAX)
+    );
+    assert_eq!(
+        window_center_point(PhysicalPosition::new(i32::MIN, -10), PhysicalSize::new(0, 20)),
+        (i32::MIN, 0)
+    );
+}
+
+#[test]
+fn plan_put_image_row_band_splits_large_cursors_and_rejects_unfit_inputs() {
+    assert_eq!(plan_put_image_row_band(0, 16, 262_140), None);
+    assert_eq!(plan_put_image_row_band(16, 0, 262_140), None);
+    assert_eq!(plan_put_image_row_band(0, 0, 4_194_300), None);
+
+    assert_eq!(plan_put_image_row_band(1, 1, 0), None);
+    assert_eq!(plan_put_image_row_band(1, 1, 24), None);
+    assert_eq!(plan_put_image_row_band(1, 1, 27), None);
+    assert_eq!(plan_put_image_row_band(1, 1, 28), Some(1));
+    assert_eq!(plan_put_image_row_band(1024, 1024, 24 + 4095), None);
+    assert_eq!(plan_put_image_row_band(1024, 1024, 24 + 4096), Some(1));
+
+    // Core X11 maximum request size (u16::MAX * 4 = 262_140 bytes, no BIG-REQUESTS word).
+    assert_eq!(plan_put_image_row_band(1024, 1024, 262_140), Some(63));
+    assert_eq!(plan_put_image_row_band(2048, 2048, 262_140), Some(31));
+    assert_eq!(plan_put_image_row_band(32, 32, 262_140), Some(32));
+    assert_eq!(plan_put_image_row_band(65_529, 2, 262_140), Some(1));
+    assert_eq!(plan_put_image_row_band(65_530, 2, 262_140), None);
+
+    // BIG-REQUESTS limit (4_194_300 bytes) and exact 4-byte extended-length word boundary.
+    assert_eq!(plan_put_image_row_band(1024, 1024, 4_194_300), Some(1023));
+    assert_eq!(plan_put_image_row_band(2048, 2048, 4_194_300), Some(511));
+    assert_eq!(plan_put_image_row_band(1024, 64, 262_144 + 24), Some(63));
+    assert_eq!(plan_put_image_row_band(1024, 64, 262_144 + 28), Some(64));
+    assert_eq!(plan_put_image_row_band(1024, 1024, 4_194_304 + 24), Some(1023));
+    assert_eq!(plan_put_image_row_band(1024, 1024, 4_194_304 + 28), Some(1024));
+    assert_eq!(plan_put_image_row_band(4, 7, 4_194_300), Some(7));
+
+    for (w, h, max_req) in [(1024u16, 1024u16, 4_194_300usize), (2048, 2048, 262_140)] {
+        let band = plan_put_image_row_band(w, h, max_req).expect("band must fit");
+        let total = 24 + usize::from(w) * usize::from(band) * 4;
+        let wire = if total > 262_140 { total + 4 } else { total };
+        assert!(wire <= max_req);
+        assert!(band < h);
+        let next_total = 24 + usize::from(w) * usize::from(band + 1) * 4;
+        let next_wire = if next_total > 262_140 { next_total + 4 } else { next_total };
+        assert!(next_wire > max_req);
+    }
+}
+
+#[test]
+fn bounded_property_helpers_enforce_exact_cap_and_reject_trailing_bytes() {
+    assert_eq!(bounded_property_long_length(0), Some(1));
+    assert_eq!(bounded_property_long_length(1), Some(2));
+    assert_eq!(bounded_property_long_length(4), Some(2));
+    assert_eq!(bounded_property_long_length(5), Some(3));
+    assert_eq!(
+        bounded_property_long_length(MAX_DND_URI_LIST_BYTES),
+        Some((1024 * 1024 / 4) + 1),
+    );
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(bounded_property_long_length((u32::MAX as usize) * 4), Some(u32::MAX));
+        assert_eq!(bounded_property_long_length(usize::MAX), None);
+    }
+
+    let make_reply = |len: usize, bytes_after: u32| GetPropertyReply {
+        format: 8,
+        sequence: 1,
+        length: len.div_ceil(4) as u32,
+        type_: u32::from(AtomEnum::STRING),
+        bytes_after,
+        value_len: len as u32,
+        value: vec![b'a'; len],
+    };
+
+    assert_eq!(take_bounded_property_bytes(make_reply(0, 0), 0), Some(Vec::new()));
+    assert_eq!(take_bounded_property_bytes(make_reply(3, 0), 8), Some(vec![b'a'; 3]));
+    assert_eq!(take_bounded_property_bytes(make_reply(8, 0), 8), Some(vec![b'a'; 8]));
+    assert_eq!(take_bounded_property_bytes(make_reply(9, 0), 8), None);
+    assert_eq!(take_bounded_property_bytes(make_reply(8, 1), 8), None);
+    assert_eq!(take_bounded_property_bytes(make_reply(0, 4), 8), None);
+}
+
+#[test]
+fn scratch_restore_reuses_caps_at_64_and_preserves_reentrant_slot() {
+    let mut slot: Vec<u32> = Vec::new();
+    let mut taken = core::mem::take(&mut slot);
+    taken.extend(0..12);
+    let (warm_ptr, warm_cap) = (taken.as_ptr(), taken.capacity());
+    restore_scratch(&mut slot, taken);
+    assert!(slot.is_empty());
+    assert_eq!((slot.as_ptr(), slot.capacity()), (warm_ptr, warm_cap));
+
+    // Oversized bursts shrink back to the 64-element retention ceiling.
+    let mut burst = core::mem::take(&mut slot);
+    burst.extend(0..200);
+    assert!(burst.capacity() >= 200);
+    restore_scratch(&mut slot, burst);
+    assert!(slot.is_empty());
+    assert!(slot.capacity() <= 64);
+    assert!(slot.capacity() > 0);
+
+    // Re-entrant slots with larger empty capacity or live entries are never clobbered.
+    let mut outer = Vec::with_capacity(8);
+    outer.push(1);
+    let mut reentrant: Vec<u32> = Vec::with_capacity(32);
+    let reentrant_cap = reentrant.capacity();
+    restore_scratch(&mut reentrant, outer);
+    assert!(reentrant.is_empty());
+    assert_eq!(reentrant.capacity(), reentrant_cap);
+
+    let mut non_empty = vec![99];
+    restore_scratch(&mut non_empty, Vec::with_capacity(48));
+    assert_eq!(non_empty, [99]);
+
+    // `should_drain_ime` skips snapshotting only when XIM is absent and both queues are empty.
+    assert!(!should_drain_ime(false, 0, 0));
+    assert!(should_drain_ime(true, 0, 0));
+    assert!(should_drain_ime(false, 1, 0));
+    assert!(should_drain_ime(false, 0, 1));
+    assert!(should_drain_ime(true, 2, 3));
+}

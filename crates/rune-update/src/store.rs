@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -59,16 +59,13 @@ fn shared_file_store_lock(path: &Path) -> Arc<Mutex<()>> {
         .clone()
 }
 
-use serde::{Deserialize, Serialize};
-
 use crate::model::UpdateError;
 use crate::trust::SequenceState;
 
 /// Classified cause of a failed update apply attempt, persisted across launches to drive
 /// crash quarantine (`ReplacementCrashed`) and the 2-strike installer escape hatch
 /// (`MechanismBlocked`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ApplyFailureKind {
     #[default]
     MechanismBlocked,
@@ -78,13 +75,11 @@ pub enum ApplyFailureKind {
 }
 
 /// Persisted counter and classification for the most recent failed apply target.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FailedApply {
     pub version: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
     pub count: u8,
-    #[serde(default)]
     pub kind: ApplyFailureKind,
 }
 
@@ -125,30 +120,23 @@ impl FailedApply {
 }
 
 /// Metadata recording the release currently installed at the target path.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstalledRelease {
     pub version: String,
     pub sha256: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequence: Option<u64>,
 }
 
 /// Persisted updater key-value state shared across launches.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct StoreData {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout_bucket: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_release: Option<InstalledRelease>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sequence: Option<SequenceState>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub staged_bundle: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub installed_bundle: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequences_by_channel: BTreeMap<String, SequenceState>,
+    pub staged_bundle: Option<rune_json::Value>,
+    pub installed_bundle: Option<rune_json::Value>,
     pub failed_apply: Option<FailedApply>,
 }
 
@@ -160,6 +148,63 @@ impl StoreData {
             .as_ref()
             .filter(|r| r.version == current_version && !r.sha256.is_empty())
             .map(|r| r.sha256.as_str())
+    }
+
+    /// Returns the monotonic sequence high-water mark for `channel`, falling back to legacy
+    /// [`Self::last_sequence`] only when `sequences_by_channel` is still empty and `channel`
+    /// matches `startup_channel`.
+    pub fn sequence_for_channel(
+        &self,
+        channel: &str,
+        startup_channel: &str,
+    ) -> Option<&SequenceState> {
+        if let Some(seq) = self.sequences_by_channel.get(channel) {
+            return Some(seq);
+        }
+        if self.sequences_by_channel.is_empty() && channel == startup_channel {
+            return self.last_sequence.as_ref();
+        }
+        None
+    }
+
+    /// Migrates a legacy top-level [`Self::last_sequence`] into [`Self::sequences_by_channel`] for
+    /// `startup_channel` when `sequences_by_channel` is still empty. Returns `true` if persisted
+    /// state changed.
+    pub fn seed_legacy_sequence(&mut self, startup_channel: &str) -> bool {
+        let ch = startup_channel.trim();
+        if ch.is_empty() || !self.sequences_by_channel.is_empty() {
+            return false;
+        }
+        let Some(legacy) = self.last_sequence.clone() else {
+            return false;
+        };
+        self.sequences_by_channel.insert(ch.to_owned(), legacy);
+        true
+    }
+
+    /// Records a verified monotonic sequence high-water mark for `channel`.
+    ///
+    /// When upgrading from a legacy store (`sequences_by_channel` empty and `last_sequence` set),
+    /// seeds `startup_channel` from `last_sequence` first so anti-rollback protection is retained
+    /// on the original channel even after switching to another channel. Returns `true` if any
+    /// persisted field changed.
+    pub fn record_channel_sequence(
+        &mut self,
+        channel: &str,
+        startup_channel: &str,
+        seq: SequenceState,
+    ) -> bool {
+        let mut dirty = self.seed_legacy_sequence(startup_channel);
+        if self.sequences_by_channel.get(channel) != Some(&seq) {
+            self.sequences_by_channel
+                .insert(channel.to_owned(), seq.clone());
+            dirty = true;
+        }
+        if channel == startup_channel && self.last_sequence.as_ref() != Some(&seq) {
+            self.last_sequence = Some(seq);
+            dirty = true;
+        }
+        dirty
     }
 
     /// Records or increments `failed_apply` for `(version, digest, kind)`, resetting `count` to
@@ -362,7 +407,7 @@ impl FileUpdateStore {
 
     fn load_unlocked(&self) -> Result<StoreData, UpdateError> {
         match std::fs::read_to_string(&self.path) {
-            Ok(text) => serde_json::from_str(&text)
+            Ok(text) => crate::json::from_str(&text)
                 .map_err(|e| UpdateError::format(format!("corrupt updater store JSON: {e}"))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(StoreData::default()),
             Err(e) => Err(UpdateError::io(format!(
@@ -383,7 +428,7 @@ impl FileUpdateStore {
             UpdateError::io(format!("creating store dir {}: {e}", parent.display()))
         })?;
 
-        let bytes = serde_json::to_vec_pretty(data)
+        let bytes = crate::json::to_vec_pretty(data)
             .map_err(|e| UpdateError::format(format!("serializing updater store: {e}")))?;
 
         let seq = STORE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);

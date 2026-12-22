@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use accesskit::{Node as AkNode, Role, TextDirection};
+use rune_a11y::{Node as AkNode, Role, TextDirection};
 
 use super::RUN_MAX_BYTES;
 use super::runs;
@@ -133,9 +133,9 @@ fn text_system_with(m: Rc<dyn TextMeasurer>) -> TextSystem {
 }
 
 fn text_runs_for<'a>(
-    tree: &'a accesskit::TreeUpdate,
+    tree: &'a rune_a11y::TreeUpdate,
     key: &str,
-) -> (&'a AkNode, Vec<(accesskit::NodeId, &'a AkNode)>) {
+) -> (&'a AkNode, Vec<(rune_a11y::NodeId, &'a AkNode)>) {
     let (_, node) = ak_node(tree, key);
     let runs = node
         .children()
@@ -328,13 +328,12 @@ fn custom_multibyte_word_starts_use_char_indices_not_byte_limits() {
     rt.frame(0.0);
     let tree = rt.accessibility_tree();
 
-    // "éé x": char 0='é'(2B), 1='é'(2B), 2=' '(1B), 3='x'(1B) -> word starts at char 2 and 3.
+    // "éé x": char 0='é'(2B), 1='é'(2B), 2=' '(1B), 3='x'(1B) -> word start at char 3 only (space skipped).
     let (_, accent_runs) = text_runs_for(&tree, "accent");
     assert_eq!(accent_runs.len(), 1);
     let accent = accent_runs[0].1;
     assert_eq!(accent.character_lengths(), &[2, 2, 1, 1]);
-    assert!(accent.word_starts().contains(&2), "space boundary at char 2: {:?}", accent.word_starts());
-    assert!(accent.word_starts().contains(&3), "'x' word start at char 3: {:?}", accent.word_starts());
+    assert_eq!(accent.word_starts(), &[3], "space at char 2 skipped, 'x' at char 3");
     for &ws in accent.word_starts() {
         assert!((ws as usize) < accent.character_lengths().len(), "word_start {ws} out of bounds");
     }
@@ -502,7 +501,7 @@ fn single_custom_line(
     )
 }
 
-fn drawn_line_ids(tree: &accesskit::TreeUpdate) -> Vec<String> {
+fn drawn_line_ids(tree: &rune_a11y::TreeUpdate) -> Vec<String> {
     let (_, bx) = tree
         .nodes
         .iter()
@@ -574,7 +573,7 @@ fn custom_long_field_full_512_viewport_reserves_offscreen_caret_and_honors_soft_
     let mut wedit = TextEdit::new("a".repeat(RUN_MAX_BYTES + 100));
     wedit.focused = true;
     wedit.set_selection(10, 10);
-    wedit.affinity = parley::Affinity::Downstream;
+    wedit.affinity = rune_core::Affinity::Downstream;
 
     let ts2 = text_system_with(GridMeasurer::new(10.0, 20.0));
     let mut rt2 = Runtime::with_text(State { edit: wedit }, view_wrapped, (400.0, 120.0), Env::new(true, 1.0), ts2);
@@ -588,7 +587,7 @@ fn custom_long_field_full_512_viewport_reserves_offscreen_caret_and_honors_soft_
 
     rt2.update(|s, _| {
         s.edit.set_selection(10, 10);
-        s.edit.affinity = parley::Affinity::Upstream;
+        s.edit.affinity = rune_core::Affinity::Upstream;
     });
     rt2.frame(1.0 / 60.0);
     let upstream_ids = drawn_line_ids(&rt2.accessibility_tree());

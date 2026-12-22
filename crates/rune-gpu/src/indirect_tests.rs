@@ -1,15 +1,16 @@
 use std::mem::{align_of, offset_of, size_of};
 
-use wgpu::BufferUsages;
+use crate::types::{BufferUsages, IndexFormat};
 
 use super::{
     DISPATCH_ARGS_SIZE, DISPATCH_OFFSET_ALIGNMENT, DRAW_ARGS_SIZE, DRAW_INDEXED_ARGS_SIZE,
     INDIRECT_OFFSET_ALIGNMENT, IndirectDrawKind, validate_dispatch, validate_draw,
+    validate_index_buffer, validate_indirect_index_slice,
 };
 
 #[test]
 fn dispatch_indirect_args_matches_metal_layout() {
-    type Args = wgpu::wgt::DispatchIndirectArgs;
+    type Args = crate::types::wgt::DispatchIndirectArgs;
     assert_eq!(DISPATCH_OFFSET_ALIGNMENT, 4);
     assert_eq!(INDIRECT_OFFSET_ALIGNMENT, 4);
     assert_eq!(DISPATCH_ARGS_SIZE, 12);
@@ -22,7 +23,7 @@ fn dispatch_indirect_args_matches_metal_layout() {
 
 #[test]
 fn draw_indirect_args_match_metal_layouts() {
-    type Draw = wgpu::wgt::DrawIndirectArgs;
+    type Draw = crate::types::wgt::DrawIndirectArgs;
     assert_eq!(DRAW_ARGS_SIZE, 16);
     assert_eq!(IndirectDrawKind::Draw.stride(), 16);
     assert_eq!(size_of::<Draw>(), 16);
@@ -32,7 +33,7 @@ fn draw_indirect_args_match_metal_layouts() {
     assert_eq!(offset_of!(Draw, first_vertex), 8);
     assert_eq!(offset_of!(Draw, first_instance), 12);
 
-    type DrawIndexed = wgpu::wgt::DrawIndexedIndirectArgs;
+    type DrawIndexed = crate::types::wgt::DrawIndexedIndirectArgs;
     assert_eq!(DRAW_INDEXED_ARGS_SIZE, 20);
     assert_eq!(IndirectDrawKind::DrawIndexed.stride(), 20);
     assert_eq!(size_of::<DrawIndexed>(), 20);
@@ -215,4 +216,26 @@ fn out_of_bounds_and_overflow_ranges_are_rejected() {
     )
     .unwrap_err();
     assert!(err.contains("overflows"), "indexed overflow: {err}");
+}
+
+#[test]
+fn index_buffer_and_indirect_slice_validation() {
+    let idx = BufferUsages::INDEX;
+    assert_eq!(validate_index_buffer("set_index", idx, IndexFormat::Uint16, 2, 4, 8), Ok((2, 2)));
+    assert_eq!(validate_index_buffer("set_index", idx, IndexFormat::Uint32, 4, 4, 8), Ok((4, 4)));
+    assert_eq!(validate_index_buffer("set_index", idx, IndexFormat::Uint32, 8, 0, 8), Ok((8, 4)));
+    assert!(validate_index_buffer("set_index", BufferUsages::VERTEX, IndexFormat::Uint16, 0, 4, 8).is_err());
+    assert!(validate_index_buffer("set_index", idx, IndexFormat::Uint16, 1, 2, 8).is_err());
+    assert!(validate_index_buffer("set_index", idx, IndexFormat::Uint32, 2, 4, 8).is_err());
+    assert!(validate_index_buffer("set_index", idx, IndexFormat::Uint16, 6, 4, 8).is_err());
+    assert!(validate_index_buffer("set_index", idx, IndexFormat::Uint32, u64::MAX - 3, 8, u64::MAX).is_err());
+
+    assert_eq!(validate_indirect_index_slice("draw", 2, 2, 2, 8), Ok(2));
+    assert_eq!(validate_indirect_index_slice("draw", 4, 4, 4, 8), Ok(4));
+    assert!(validate_indirect_index_slice("draw", 0, 0, 2, 8).is_err());
+    assert!(validate_indirect_index_slice("draw", 0, 1, 2, 8).is_err());
+    assert!(validate_indirect_index_slice("draw", 0, 2, 4, 8).is_err());
+    assert!(validate_indirect_index_slice("draw", 2, 4, 4, 8).is_err());
+    assert!(validate_indirect_index_slice("draw", 6, 4, 2, 8).is_err());
+    assert!(validate_indirect_index_slice("draw", 8, 2, 2, 8).is_err());
 }

@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use crate::feed::FeedCandidate;
-use crate::model::{DeltaPatch, Payload, PayloadFormat, UpdateError};
+use crate::model::{DeltaPatch, Payload, PayloadFormat, UpdateError, UpdateErrorKind};
 
 use super::UpdateEngine;
 
@@ -35,6 +35,24 @@ impl UpdateEngine {
         staged_base: Option<DeltaBase<'_>>,
         mut stage_one: impl FnMut(&Payload, Option<(&DeltaPatch, &Path)>) -> Result<T, UpdateError>,
     ) -> Result<T, UpdateError> {
+        let mut out = None;
+        self.stage_candidate_inner(cand, running_root, staged_base, &mut |payload, delta| {
+            out = Some(stage_one(payload, delta)?);
+            Ok(())
+        })?;
+        Ok(out.expect("stage_candidate_inner returns Ok only after stage_one succeeds"))
+    }
+
+    #[inline(never)]
+    fn stage_candidate_inner(
+        &self,
+        cand: &FeedCandidate,
+        running_root: Option<&Path>,
+        staged_base: Option<DeltaBase<'_>>,
+        stage_one: &mut dyn FnMut(&Payload, Option<(&DeltaPatch, &Path)>) -> Result<(), UpdateError>,
+    ) -> Result<(), UpdateError> {
+        let cancel_gen = self.cancellation_generation();
+        self.check_cancelled(cancel_gen)?;
         let primary =
             cand.offer.payload.as_ref().ok_or_else(|| {
                 UpdateError::format("update candidate has no downloadable payload")
@@ -46,8 +64,16 @@ impl UpdateEngine {
             && self.verify_delta(cand, patch).is_ok()
         {
             match stage_one(primary, Some((patch, base.root))) {
-                Ok(staged) => return Ok(staged),
+                Ok(()) => {
+                    self.check_cancelled(cancel_gen)?;
+                    return Ok(());
+                }
                 Err(err) => {
+                    if matches!(err.kind(), UpdateErrorKind::Cancelled(_))
+                        || self.is_cancelled(cancel_gen)
+                    {
+                        return Err(UpdateError::cancelled("update operation cancelled"));
+                    }
                     eprintln!(
                         "updater: staged-base delta from {} failed ({err}); continuing",
                         base.version
@@ -55,6 +81,7 @@ impl UpdateEngine {
                 }
             }
         }
+        self.check_cancelled(cancel_gen)?;
 
         // Step 2: Delta from the currently running installation, then primary full archive.
         let installed_sha256 = self.store.load().ok().and_then(|d| {
@@ -70,8 +97,16 @@ impl UpdateEngine {
             });
             if !same_as_staged && self.verify_delta(cand, patch).is_ok() {
                 match stage_one(primary, Some((patch, root))) {
-                    Ok(staged) => return Ok(staged),
+                    Ok(()) => {
+                        self.check_cancelled(cancel_gen)?;
+                        return Ok(());
+                    }
                     Err(err) => {
+                        if matches!(err.kind(), UpdateErrorKind::Cancelled(_))
+                            || self.is_cancelled(cancel_gen)
+                        {
+                            return Err(UpdateError::cancelled("update operation cancelled"));
+                        }
                         eprintln!(
                             "updater: running-install delta from {} failed ({err}); falling back to full archive",
                             self.config.current_version
@@ -80,10 +115,19 @@ impl UpdateEngine {
                 }
             }
         }
+        self.check_cancelled(cancel_gen)?;
 
         match stage_one(primary, None) {
-            Ok(staged) => Ok(staged),
+            Ok(()) => {
+                self.check_cancelled(cancel_gen)?;
+                Ok(())
+            }
             Err(primary_err) => {
+                if matches!(primary_err.kind(), UpdateErrorKind::Cancelled(_))
+                    || self.is_cancelled(cancel_gen)
+                {
+                    return Err(UpdateError::cancelled("update operation cancelled"));
+                }
                 // Step 3: `.tar.zst` runtime fallback to Ed25519-verified `cand.fallback`.
                 if primary.format == PayloadFormat::TarZst
                     && let Some(ref fallback) = cand.fallback
@@ -139,10 +183,13 @@ impl UpdateEngine {
         use crate::platform::StageStep;
         use crate::transport::{VerifiedBodyReader, map_verified_io_err};
 
+        let cancel_gen = self.cancellation_generation();
+        self.check_cancelled(cancel_gen)?;
         let resp = self
             .transport
             .get(&self.download_request(&patch.url))
             .map_err(UpdateError::from)?;
+        self.check_cancelled(cancel_gen)?;
         if resp.status != 200 {
             return Err(UpdateError::io(format!(
                 "delta patch download failed with HTTP status {}",
@@ -151,8 +198,10 @@ impl UpdateEngine {
         }
 
         let download_done = AtomicBool::new(false);
-        let mut verified = VerifiedBodyReader::with_progress(
-            resp.body,
+        let body = self.wrap_cancellable(resp.body, cancel_gen);
+        let digest = self.digest_provider().as_ref();
+        let mut verified = VerifiedBodyReader::with_progress_and_digest(
+            body,
             patch.size,
             patch.checksum,
             |done, tot| {
@@ -161,6 +210,7 @@ impl UpdateEngine {
                     download_done.store(true, Ordering::Release);
                 }
             },
+            digest,
         );
 
         let mut on_patch_progress = |written: u64, total: u64| {
@@ -169,7 +219,7 @@ impl UpdateEngine {
             }
         };
 
-        let stats = crate::delta::apply_patch_reader_with(
+        let stats = crate::delta::apply_patch_reader_with_digest(
             base_dir,
             &mut verified,
             out_dir,
@@ -179,8 +229,16 @@ impl UpdateEngine {
                 on_progress: Some(&mut on_patch_progress),
                 clone_file,
             },
+            digest,
         )
-        .map_err(UpdateError::verification)?;
+        .map_err(|e| {
+            if self.is_cancelled(cancel_gen) {
+                UpdateError::cancelled("update operation cancelled")
+            } else {
+                UpdateError::verification(e)
+            }
+        })?;
+        self.check_cancelled(cancel_gen)?;
 
         verified.finish().map_err(map_verified_io_err)?;
         report(StageStep::Patching, stats.total_bytes, stats.total_bytes);
@@ -202,6 +260,29 @@ impl UpdateEngine {
         unpack_zip: impl FnOnce(&Path, &Path) -> Result<(), UpdateError>,
         report: crate::platform::Report<'_>,
     ) -> Result<(), UpdateError> {
+        let mut unpack_zip = Some(unpack_zip);
+        self.stream_or_unpack_archive_inner(
+            payload,
+            out_dir,
+            policy,
+            &mut |src, dst| unpack_zip.take().expect("unpack_zip called once")(src, dst),
+            report,
+        )
+    }
+
+    #[cfg(all(
+        feature = "tar-zst",
+        not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+    ))]
+    #[inline(never)]
+    fn stream_or_unpack_archive_inner(
+        &self,
+        payload: &Payload,
+        out_dir: &Path,
+        policy: crate::tar_zst::Policy<'_>,
+        unpack_zip: &mut dyn FnMut(&Path, &Path) -> Result<(), UpdateError>,
+        report: crate::platform::Report<'_>,
+    ) -> Result<(), UpdateError> {
         use crate::model::StagePhase;
         use crate::platform::StageStep;
         use crate::transport::{VerifiedBodyReader, map_verified_io_err};
@@ -213,10 +294,13 @@ impl UpdateEngine {
             PayloadFormat::TarZst => {
                 use std::sync::atomic::{AtomicBool, Ordering};
 
+                let cancel_gen = self.cancellation_generation();
+                self.check_cancelled(cancel_gen)?;
                 let resp = self
                     .transport
                     .get(&self.download_request(&payload.url))
                     .map_err(UpdateError::from)?;
+                self.check_cancelled(cancel_gen)?;
                 if resp.status != 200 {
                     return Err(UpdateError::io(format!(
                         "archive download failed with HTTP status {}",
@@ -224,8 +308,9 @@ impl UpdateEngine {
                     )));
                 }
                 let download_done = AtomicBool::new(false);
-                let mut verified = VerifiedBodyReader::with_progress(
-                    resp.body,
+                let body = self.wrap_cancellable(resp.body, cancel_gen);
+                let mut verified = VerifiedBodyReader::with_progress_and_digest(
+                    body,
                     payload.size,
                     payload.checksum,
                     |done, total| {
@@ -234,6 +319,7 @@ impl UpdateEngine {
                             download_done.store(true, Ordering::Release);
                         }
                     },
+                    self.digest_provider().as_ref(),
                 );
                 let mut on_unpack_progress = |read_bytes: u64| {
                     if download_done.load(Ordering::Acquire) {
@@ -249,11 +335,13 @@ impl UpdateEngine {
                         ..crate::tar_zst::Hooks::default()
                     },
                 );
+                self.check_cancelled(cancel_gen)?;
                 let verify_res = verified.finish().map_err(map_verified_io_err);
                 // Prefer surfacing verification/digest errors over downstream decode noise when
                 // the wire stream itself was truncated, over-length, or bit-flipped.
                 verify_res?;
                 unpack_res.map_err(|e| UpdateError::verification(e.to_string()))?;
+                self.check_cancelled(cancel_gen)?;
                 report(StageStep::Unpacking, payload.size, payload.size);
                 Ok(())
             }

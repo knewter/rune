@@ -2,6 +2,14 @@ use std::rc::Rc;
 
 use crate::{Color, Cx, El, Env, GridRow, Runtime, Span, TextStyle, col, grid};
 
+fn laid_row(row: &GridRow) -> std::cell::Ref<'_, crate::runtime::paint::grid::LaidRow> {
+    std::cell::Ref::map(row.laid.borrow(), |opt| {
+        opt.as_deref()
+            .and_then(|l| l.as_any().downcast_ref::<crate::runtime::paint::grid::LaidRow>())
+            .expect("cached LaidRow kept")
+    })
+}
+
 struct Screen {
     rows: Vec<Rc<GridRow>>,
 }
@@ -67,7 +75,7 @@ fn zero_size_grid_cells_emit_no_row_fill_rects() {
     for (cw, ch) in [(0.0, 18.0), (8.0, 0.0), (0.0, 0.0), (-8.0, 18.0), (8.0, -18.0)] {
         let mut rt = Runtime::new((cw, ch), view, (240.0, 40.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        let rect_count = rt.instances.iter().filter(|i| i.params[1] == crate::render::KIND_RECT).count();
+        let rect_count = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect)).count();
         assert_eq!(rect_count, 0, "zero/negative cell ({cw}, {ch}) emitted fill rects: {:?}", rt.instances);
     }
 }
@@ -87,8 +95,7 @@ fn laid_row_reuses_cached_layout_when_text_epoch_is_unchanged() {
 
     let epoch0 = rt.text.text_epoch();
     let (line0, cell0) = {
-        let laid = retained.laid.borrow();
-        let laid = laid.as_ref().expect("row laid out on first paint");
+        let laid = laid_row(&retained);
         assert_eq!(laid.epoch, epoch0);
         (laid.line.clone(), laid.cells[0].clone())
     };
@@ -100,8 +107,7 @@ fn laid_row_reuses_cached_layout_when_text_epoch_is_unchanged() {
 
     assert_eq!(rt.text.text_epoch(), epoch0);
     assert_eq!(rt.stats.shaped, 0, "laid_row must hit cache when text_epoch is unchanged");
-    let laid = retained.laid.borrow();
-    let laid = laid.as_ref().expect("cached LaidRow kept");
+    let laid = laid_row(&retained);
     assert_eq!(laid.epoch, epoch0);
     assert!(Rc::ptr_eq(&laid.line, &line0), "line layout must be reused at same text_epoch");
     assert!(Rc::ptr_eq(&laid.cells[0], &cell0), "pinned cell layout must be reused at same text_epoch");
@@ -116,8 +122,7 @@ fn laid_row_invalidates_and_drops_stale_layout_on_text_epoch_bump() {
 
     let epoch0 = rt.text.text_epoch();
     let (weak_line, weak_cell) = {
-        let laid = retained.laid.borrow();
-        let laid = laid.as_ref().expect("row laid out on first paint");
+        let laid = laid_row(&retained);
         assert_eq!(laid.epoch, epoch0);
         (Rc::downgrade(&laid.line), Rc::downgrade(&laid.cells[0]))
     };
@@ -125,7 +130,7 @@ fn laid_row_invalidates_and_drops_stale_layout_on_text_epoch_bump() {
     // Trigger `TextSystem::drop_shaped()` on this runtime (same `text_epoch()` bump path as async
     // font arrival via `follow_async_fallbacks` / `follow_full_faces`) without rebuilding `GridRow`
     // or manually clearing `row.laid` / `row.drawn`.
-    let ja = parley::fontique::Language::parse("ja").ok();
+    let ja = crate::text::Language::parse("ja").ok();
     assert!(rt.core_mut().text.set_language(ja));
     let epoch1 = rt.text.text_epoch();
     assert_ne!(epoch1, epoch0, "set_language must advance text_epoch via drop_shaped");
@@ -141,8 +146,7 @@ fn laid_row_invalidates_and_drops_stale_layout_on_text_epoch_bump() {
     assert!(weak_cell.upgrade().is_none(), "stale cell layout must be dropped on epoch mismatch");
 
     let (line1, cell1) = {
-        let laid = retained.laid.borrow();
-        let laid = laid.as_ref().expect("row re-laid after text_epoch bump");
+        let laid = laid_row(&retained);
         assert_eq!(laid.epoch, epoch_after);
         (laid.line.clone(), laid.cells[0].clone())
     };
@@ -152,8 +156,7 @@ fn laid_row_invalidates_and_drops_stale_layout_on_text_epoch_bump() {
     rt.invalidate();
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.stats.shaped, 0, "laid_row must hit cache again once refreshed to new text_epoch");
-    let laid = retained.laid.borrow();
-    let laid = laid.as_ref().expect("refreshed LaidRow kept");
+    let laid = laid_row(&retained);
     assert_eq!(laid.epoch, epoch_after);
     assert!(Rc::ptr_eq(&laid.line, &line1));
     assert!(Rc::ptr_eq(&laid.cells[0], &cell1));
@@ -175,7 +178,7 @@ fn laid_row_repaints_fresh_glyphs_after_font_change_without_rebuilding_row() {
 
     rt.frame(0.0);
     let epoch0 = rt.text.text_epoch();
-    let weak_line = Rc::downgrade(&retained.laid.borrow().as_ref().expect("initial laid row").line);
+    let weak_line = Rc::downgrade(&laid_row(&retained).line);
 
     let next_sans = if orig_sans == "monospace" { "sans-serif" } else { "monospace" };
     assert!(rt.core_mut().text.set_families(next_sans, &orig_mono));
@@ -183,7 +186,7 @@ fn laid_row_repaints_fresh_glyphs_after_font_change_without_rebuilding_row() {
 
     rt.frame(1.0 / 60.0);
     assert!(weak_line.upgrade().is_none(), "font family change must replace cached LaidRow");
-    assert_eq!(retained.laid.borrow().as_ref().expect("re-laid row").epoch, rt.text.text_epoch());
+    assert_eq!(laid_row(&retained).epoch, rt.text.text_epoch());
 
     let fresh_row = Rc::new(GridRow::new("iiiWWW iiiWWW", vec![], style));
     let mut fresh = Runtime::new(Screen { rows: vec![fresh_row] }, view, (240.0, 60.0), Env::new(true, 1.0));
@@ -199,9 +202,9 @@ fn placed_full<S: 'static>(rt: &Runtime<S>) -> Vec<String> {
         .iter()
         .map(|i| {
             let k = i.params[1];
-            let extra = if k == crate::render::KIND_SEGMENT {
+            let extra = if i.kind() == Some(crate::render::Kind::Segment) {
                 (i.radii, [0.0; 2])
-            } else if k == crate::render::KIND_TRIANGLE {
+            } else if i.kind() == Some(crate::render::Kind::Triangle) {
                 (i.radii, [i.uv[0], i.uv[1]])
             } else {
                 ([0.0; 4], [0.0; 2])
@@ -458,7 +461,7 @@ fn drawn_row_invalidates_on_subpixel_phase_scale_clip_and_text_epoch() {
     assert_eq!(placed_full(&rt), placed_full(&fresh), "scale change must match fresh paint");
 
     // 6. text_epoch() advance: must invalidate DrawnRow and LaidRow without rebuilding GridRow.
-    let ja = parley::fontique::Language::parse("ja").ok();
+    let ja = crate::text::Language::parse("ja").ok();
     assert!(rt.core_mut().text.set_language(ja));
     rt.invalidate();
     rt.frame(8.0 / 60.0);
@@ -469,7 +472,7 @@ fn drawn_row_invalidates_on_subpixel_phase_scale_clip_and_text_epoch() {
         rt.frame(9.0 / 60.0);
         assert_eq!(r.drawn.borrow().as_ref().unwrap().hits.get(), 0, "settled DrawnRow must start fresh");
     }
-    assert_eq!(r.laid.borrow().as_ref().unwrap().epoch, rt.text.text_epoch());
+    assert_eq!(laid_row(&r).epoch, rt.text.text_epoch());
 
     // 7. Fractional DPI alternating snapped row height (scale=1.5, ch=15.0 => 22.5 px alternating 22/23).
     let alt = make();
@@ -528,8 +531,7 @@ fn grid_row_owned_layout_does_not_churn_shared_text_cache_or_layout_ids() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.text.cached_layout_count(), before, "GridRow must use Keep::Owned and not populate TextSystem::layouts");
     for r in &rows {
-        let laid = r.laid.borrow();
-        let laid = laid.as_ref().expect("GridRow caches its own LaidRow");
+        let laid = laid_row(r);
         assert!(rt.text.layout_id(&laid.line).is_none(), "GridRow must not churn LayoutIds");
     }
 }
@@ -689,7 +691,7 @@ fn render_grid_pixels_and_masks<S: 'static>(
     let stride = crate::text::ATLAS_SIZE as usize;
     let mut masks = Vec::new();
     for inst in &rt.instances {
-        if inst.params[1] != crate::render::KIND_GLYPH || inst.radii[3] > 0.0 {
+        if inst.kind() != Some(crate::render::Kind::Glyph) || inst.radii[3] > 0.0 {
             continue;
         }
         let page = inst.params[2].round() as usize;
@@ -850,4 +852,53 @@ fn grid_row_pinned_cells_match_el_in_ltr_and_rtl_and_byte_order_is_order_indepen
         pixels_by_dir[1],
         "LTR and RTL container renders with bidi-sensitive cells must produce distinct pixels",
     );
+}
+
+#[test]
+fn grid_row_reading_line_accounts_for_retained_bytes_without_changing_painted_pixels() {
+    let style = TextStyle::new(14.0, 400.0).lh(18.0);
+    let make_row = |reading: Option<&str>| {
+        let over = crate::Shape::new().stroke([[4.0, 0.0], [4.0, 9.0], [20.0, 9.0]], 1.0, Color::WHITE);
+        let row = GridRow::new("    alpha  ", Vec::new(), style)
+            .shape(over)
+            .cell(9, 2, "漢", style, Color::WHITE);
+        Rc::new(match reading {
+            Some(text) => row.reading_line(text),
+            None => row,
+        })
+    };
+    let make_grid = |row: Rc<GridRow>| crate::el::grid::Grid {
+        cols: 24,
+        cell: [8.0, 18.0],
+        rows: vec![row],
+        caret: None,
+    };
+
+    let base = make_row(None);
+    let empty_override = make_row(Some(""));
+    let reading_text = "├── alpha  ";
+    let with_reading = make_row(Some(reading_text));
+
+    let base_bytes = make_grid(Rc::clone(&base)).retained_bytes();
+    assert_eq!(
+        make_grid(Rc::clone(&empty_override)).retained_bytes(),
+        base_bytes,
+        "empty reading_line(\"\") override must contribute +0 retained bytes",
+    );
+    assert_eq!(empty_override.reading_line.as_deref(), Some(""));
+    assert_eq!(
+        make_grid(Rc::clone(&with_reading)).retained_bytes(),
+        base_bytes + reading_text.len(),
+        "reading_line must add its exact UTF-8 byte length to retained_bytes",
+    );
+
+    let vp = (192.0, 18.0);
+    let mut rt_base = Runtime::new(Screen { rows: vec![base] }, view, vp, Env::new(true, 1.0));
+    let (px_base, masks_base) = render_grid_pixels_and_masks(&mut rt_base, vp, 1.0);
+    let mut rt_read = Runtime::new(Screen { rows: vec![with_reading] }, view, vp, Env::new(true, 1.0));
+    let (px_read, masks_read) = render_grid_pixels_and_masks(&mut rt_read, vp, 1.0);
+    assert!(!masks_base.is_empty(), "test row must emit glyph instances");
+    assert_eq!(placed_full(&rt_read), placed_full(&rt_base));
+    assert_eq!(masks_read, masks_base);
+    assert_eq!(px_read, px_base);
 }

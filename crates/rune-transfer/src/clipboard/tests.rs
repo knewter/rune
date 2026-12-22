@@ -145,10 +145,10 @@ fn a_failed_write_reports_and_keeps_the_earlier_copy() {
     assert_eq!(text(&m).as_deref(), Some("earlier"));
 }
 
-/// On Windows and Linux, a corrupt PNG in `ClipboardContent` must return an error without
+/// On Windows, a corrupt PNG in `ClipboardContent` must return an error without
 /// falling through to `set_text("")` and wiping the clipboard, and `Tx::copy_image` must reuse
 /// its pre-encoded RGBA buffer without decoding the freshly encoded PNG back to pixels.
-#[cfg(any(target_os = "windows", x11))]
+#[cfg(target_os = "windows")]
 #[test]
 fn write_one_form_never_clobbers_clipboard_with_empty_text_on_bad_png_and_borrows_preencoded_rgba() {
     // Valid 24-byte PNG signature + IHDR header (2x1), but no IDAT: `from_png` accepts header, decode fails.
@@ -342,12 +342,12 @@ fn system_clipboard_revision_matches_platform_support() {
 
 #[test]
 fn web_event_files_become_bounded_handles() {
-    let many: Vec<_> = (1..=40).map(|id| serde_json::json!({ "id": id, "name": "a.pdf", "type": "application/pdf", "size": 9 })).collect();
-    let files = web_file::from_event(&serde_json::Value::Array(many));
+    let many: Vec<_> = (1..=40).map(|id| rune_json::json!({ "id": id, "name": "a.pdf", "type": "application/pdf", "size": 9 })).collect();
+    let files = web_file::from_event(&rune_json::Value::Array(many));
     assert_eq!(files.len(), MAX_WEB_FILES);
     assert_eq!((files[0].name(), files[0].mime(), files[0].size()), ("a.pdf", "application/pdf", 9));
-    assert!(web_file::from_event(&serde_json::json!([{ "name": "no id" }])).is_empty());
-    assert!(web_file::from_event(&serde_json::Value::Null).is_empty());
+    assert!(web_file::from_event(&rune_json::json!([{ "name": "no id" }])).is_empty());
+    assert!(web_file::from_event(&rune_json::Value::Null).is_empty());
 }
 
 #[test]

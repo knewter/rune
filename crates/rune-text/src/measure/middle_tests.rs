@@ -1,9 +1,9 @@
 use std::borrow::Cow;
 
 use rune_core::tok::TextStyle;
-use unicode_segmentation::UnicodeSegmentation;
+use crate::segmenter::{grapheme_indices, graphemes};
 
-use super::{MiddleFit, MiddleTruncate, fit_middle, fit_middle_by};
+use super::{MiddleFit, MiddleTruncate, MiddleTruncateOptions, fit_middle, fit_middle_by, fit_middle_options_by, fit_middle_with};
 use crate::{advance, with_fonts};
 
 fn style() -> TextStyle {
@@ -11,7 +11,7 @@ fn style() -> TextStyle {
 }
 
 fn unit_measure(s: &str) -> f32 {
-    s.graphemes(true).count() as f32 * 10.0
+    graphemes(s).count() as f32 * 10.0
 }
 
 #[test]
@@ -100,7 +100,7 @@ fn fit_middle_ascii_preserves_requested_tail_and_shrinks_prefix() {
     // Path tail preservation (`src/components/.../Button.tsx`).
     let path = "src/components/navigation/sidebar/Button.tsx";
     let leaf = "/Button.tsx";
-    let path_opts = MiddleTruncate::tail(leaf.graphemes(true).count()).ellipsis("...");
+    let path_opts = MiddleTruncate::tail(graphemes(leaf).count()).ellipsis("...");
     let mid_w = (advance(".../Button.tsx", s) + advance(path, s)) * 0.5;
     let fit = fit_middle(path, s, mid_w, &path_opts);
     assert!(fit.truncated);
@@ -146,7 +146,7 @@ fn fit_middle_falls_back_to_end_truncation_when_narrower_than_ellipsis_plus_tail
 #[test]
 fn fit_middle_tail_longer_than_or_equal_to_string() {
     let text = "report.pdf";
-    let n = text.graphemes(true).count();
+    let n = graphemes(text).count();
     for tail_g in [n, n + 1, n + 100, usize::MAX] {
         let opts = MiddleTruncate::tail(tail_g).ellipsis("...");
         // Fits whole string -> uncut.
@@ -238,8 +238,7 @@ fn fit_middle_multibyte_utf8_cjk_combining_and_emoji_respect_grapheme_boundaries
 
     // ZWJ family emoji and flag sequences are single grapheme clusters.
     let emoji = "alpha_👨‍👩‍👧‍👦_beta_🇯🇵_👩‍👩‍👧‍👦.png";
-    let bounds: Vec<usize> = emoji
-        .grapheme_indices(true)
+    let bounds: Vec<usize> = grapheme_indices(emoji)
         .map(|(i, _)| i)
         .chain([emoji.len()])
         .collect();
@@ -250,8 +249,7 @@ fn fit_middle_multibyte_utf8_cjk_combining_and_emoji_respect_grapheme_boundaries
 
     // Real shaper sweep across mixed scripts (ZWJ emoji, combining, RTL, flags, Devanagari, CJK).
     let mixed = "👩‍👩‍👧‍👦 cafe\u{301} 東京 שלום 🇯🇵 नमस्ते e\u{301}e\u{301} 👩‍👩‍👧‍👦.pdf";
-    let mixed_bounds: Vec<usize> = mixed
-        .grapheme_indices(true)
+    let mixed_bounds: Vec<usize> = grapheme_indices(mixed)
         .map(|(i, _)| i)
         .chain([mixed.len()])
         .collect();
@@ -288,8 +286,8 @@ fn fit_middle_even_split_and_explicit_tail_whitespace() {
     let text = "abcdefghijklmnopqrstuvwxyz";
     let fit = fit_middle_by(text, 100.0, &MiddleTruncate::default(), unit_measure);
     assert!(fit.truncated);
-    let h = fit.prefix(text).graphemes(true).count();
-    let t = fit.suffix(text).graphemes(true).count();
+    let h = graphemes(fit.prefix(text)).count();
+    let t = graphemes(fit.suffix(text)).count();
     assert!(h.abs_diff(t) <= 1, "head={h} tail={t}");
     assert_eq!(fit.format(text, "…"), "abcde…wxyz");
 
@@ -314,4 +312,98 @@ fn fit_middle_single_grapheme_overflow_and_fit() {
     assert!(fit_cut.truncated);
     assert_eq!((fit_cut.head, fit_cut.tail), (0, "👨‍👩‍👧‍👦".len()));
     assert_eq!(fit_cut.format("👨‍👩‍👧‍👦", "..."), "...");
+}
+
+#[test]
+fn middle_truncate_min_graphemes_min_head_and_separators() {
+    // Non-positive and non-finite min_head_width normalize to disabled (0.0).
+    for bad in [0.0_f32, -0.0, -12.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let opts = MiddleTruncateOptions::new().min_head_width(bad);
+        assert_eq!(opts.min_head_width_points(), 0.0);
+        assert!(opts.is_default());
+    }
+    assert!(!MiddleTruncateOptions::new().min_graphemes(1).is_default());
+    assert!(!MiddleTruncateOptions::new().min_head_graphemes(1).is_default());
+    assert!(!MiddleTruncateOptions::new().min_head_width(12.0).is_default());
+    assert!(!MiddleTruncateOptions::new().path().is_default());
+
+    // min_graphemes leaves short ASCII, CJK, and ZWJ emoji strings uncut even when overflowing.
+    let min_opts = MiddleTruncateOptions::new().min_graphemes(6);
+    for short in ["", "ok", "12345", "日本語", "👨‍👩‍👧‍👦ab"] {
+        let fit = fit_middle_options_by(short, 10.0, &min_opts, unit_measure);
+        assert!(!fit.truncated, "expected {short:?} uncut");
+        assert_eq!((fit.head, fit.tail), (short.len(), short.len()));
+    }
+    assert!(!fit_middle_with("ok", style(), 10.0, &min_opts).truncated);
+    let long = fit_middle_options_by("123456", 30.0, &min_opts, unit_measure);
+    assert!(long.truncated);
+
+    // min_head_graphemes(1) rejects `...tail` (head == 0) and falls back to end truncation.
+    let text = "abcdefghij_v3.pdf";
+    let no_guard = MiddleTruncateOptions::tail(7).ellipsis("...");
+    assert_eq!(MiddleTruncateOptions::from(MiddleTruncate::tail(7).ellipsis("...")), no_guard);
+    let guarded = no_guard.clone().min_head_graphemes(1);
+    // Width 100 fits "..._v3.pdf" (10 graphemes) exactly, leaving 0 head graphemes.
+    let f_no = fit_middle_options_by(text, 100.0, &no_guard, unit_measure);
+    assert_eq!(f_no.format(text, "..."), "..._v3.pdf");
+    let f_yes = fit_middle_options_by(text, 100.0, &guarded, unit_measure);
+    assert_eq!(f_yes.tail, text.len());
+    assert_eq!(f_yes.format(text, "..."), "abcdefg...");
+    // Width 110 fits 1 head grapheme + "..._v3.pdf".
+    let f_one = fit_middle_options_by(text, 110.0, &guarded, unit_measure);
+    assert_eq!(f_one.format(text, "..."), "a..._v3.pdf");
+    // Leading whitespace trimmed to empty head also triggers the guard.
+    let f_ws = fit_middle_options_by("  bcdefgh_v3.pdf", 120.0, &guarded, unit_measure);
+    assert_eq!(f_ws.tail, "  bcdefgh_v3.pdf".len());
+
+    // min_head_width falls back to end truncation when prefix is narrower than threshold.
+    let w_guard = MiddleTruncateOptions::tail(7).ellipsis("...").min_head_width(30.0);
+    let f_narrow = fit_middle_options_by(text, 120.0, &w_guard, unit_measure); // 2 head chars = 20 < 30
+    assert_eq!(f_narrow.tail, text.len());
+    let f_ok = fit_middle_options_by(text, 130.0, &w_guard, unit_measure); // 3 head chars = 30
+    assert_eq!(f_ok.format(text, "..."), "abc..._v3.pdf");
+
+    // Path-segment mode preserves final `/segment` and snaps head to an earlier separator.
+    let path_opts = MiddleTruncateOptions::new().path();
+    let posix = "src/components/sidebar/Button.tsx";
+    let fp = fit_middle_options_by(posix, 200.0, &path_opts, unit_measure);
+    assert_eq!(fp.format(posix, "…"), "src/…/Button.tsx");
+    let win = "C:\\work\\project\\main.rs";
+    let fw = fit_middle_options_by(win, 180.0, &path_opts, unit_measure);
+    assert_eq!(fw.format(win, "…"), "C:\\work\\…\\main.rs");
+    // When no separator fits in the prefix, keep the unsnapped prefix rather than empty head.
+    let flat = "verylongprefix/Button.tsx";
+    let ff = fit_middle_options_by(flat, 170.0, &path_opts, unit_measure);
+    assert_eq!(ff.format(flat, "…"), "veryl…/Button.tsx");
+    // Trailing slash, leading-only slash, all separators, and Unicode paths never panic.
+    let trailing = fit_middle_options_by("aa/bb/cc/", 80.0, &path_opts, unit_measure);
+    assert_eq!(trailing.format("aa/bb/cc/", "…"), "aa/…/cc/");
+    assert!(fit_middle_options_by("/Button.tsx", 60.0, &path_opts, unit_measure).truncated);
+    assert!(fit_middle_options_by("///", 10.0, &path_opts, unit_measure).truncated);
+    let uni = "日本語/テスト/長い名前/🎉.txt";
+    let fu = fit_middle_options_by(uni, 110.0, &path_opts, unit_measure);
+    assert!(fu.truncated && fu.format(uni, "…").ends_with("/🎉.txt"));
+    // Custom Unicode separator.
+    let crumb = "Home›Docs›Guides›Intro";
+    let fc = fit_middle_options_by(crumb, 150.0, &MiddleTruncateOptions::new().separators("›"), unit_measure);
+    assert_eq!(fc.format(crumb, "…"), "Home›…›Intro");
+    // Explicit tail + separators preserves exact tail while snapping head.
+    let combo = MiddleTruncateOptions::tail(4).path();
+    let fcomb = fit_middle_options_by("src/components/Button.tsx", 120.0, &combo, unit_measure);
+    assert_eq!(fcomb.format("src/components/Button.tsx", "…"), "src/….tsx");
+}
+
+#[test]
+fn separator_helpers_ignore_invalid_and_mid_utf8_bounds() {
+    let opts = MiddleTruncateOptions::new().path();
+    let s = "a/é/b"; // 'é' occupies bytes 2..4 (len 6)
+    assert_eq!(opts.last_segment_separator(s, &[0, 1, 2, 4, 5, 6]), Some(3));
+    assert_eq!(opts.snap_head_separator(s, &[0, 1, 2, 4, 5, 6], 3), Some(2));
+    // Mid-UTF-8-char, out-of-bounds, and inverted offsets return None without panicking.
+    assert_eq!(opts.last_segment_separator("a/é", &[0, 1, 2, 3]), None);
+    assert_eq!(opts.last_segment_separator(s, &[0, 1, 2, 3, 6]), None);
+    assert_eq!(opts.snap_head_separator(s, &[0, 1, 2, 3, 5, 6], 3), None);
+    assert_eq!(opts.snap_head_separator(s, &[0, 1, 2, 3, 5, 6], 5), None);
+    assert_eq!(opts.last_segment_separator(s, &[0, 1, 2, 4, 5, 99]), None);
+    assert_eq!(opts.snap_head_separator("a/b/c", &[0, 1, 3, 2, 4, 5], 5), None);
 }

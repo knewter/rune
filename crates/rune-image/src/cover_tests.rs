@@ -1,5 +1,3 @@
-use image::ImageEncoder;
-
 use crate::{ImageLimits, raster_rgba_cover};
 
 fn pixel_at(rgba: &[u8], side: u32, x: u32, y: u32) -> [u8; 4] {
@@ -8,38 +6,24 @@ fn pixel_at(rgba: &[u8], side: u32, x: u32, y: u32) -> [u8; 4] {
 }
 
 fn encode_png_rgba(w: u32, h: u32, rgba: &[u8], icc: Option<Vec<u8>>) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut enc = image::codecs::png::PngEncoder::new(&mut out);
-    if let Some(profile) = icc {
-        enc.set_icc_profile(profile).unwrap();
-    }
-    enc.write_image(rgba, w, h, image::ExtendedColorType::Rgba8).unwrap();
-    out
+    crate::test_fixtures::encode_png_rgba(w, h, rgba, icc.as_deref())
 }
 
 fn encode_fast_rgb_png(w: u32, h: u32, row_fn: impl Fn(u32) -> Vec<u8>) -> Vec<u8> {
-    use std::io::Write;
-    let mut out = Vec::new();
-    let mut enc = png::Encoder::new(&mut out, w, h);
-    enc.set_color(png::ColorType::Rgb);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.set_compression(png::Compression::Fast);
-    enc.set_filter(png::Filter::NoFilter);
-    let mut writer = enc.write_header().unwrap();
-    let mut stream = writer.stream_writer().unwrap();
+    let mut raw = Vec::with_capacity(w as usize * h as usize * 3);
     for y in 0..h {
-        stream.write_all(&row_fn(y)).unwrap();
+        raw.extend_from_slice(&row_fn(y));
     }
-    stream.finish().unwrap();
-    drop(writer);
-    out
+    let opts = rune_codecs::png::EncodeOptions {
+        compression: 1,
+        filter: rune_codecs::png::FilterStrategy::None,
+        ..rune_codecs::png::EncodeOptions::default()
+    };
+    rune_codecs::png::encode_rgb8_with_options(w, h, &raw, &opts).unwrap()
 }
 
 fn encode_rgb_jpeg(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95);
-    enc.encode(rgb, w, h, image::ExtendedColorType::Rgb8).unwrap();
-    out
+    crate::test_fixtures::encode_jpeg_rgb(w, h, rgb, 95, None)
 }
 
 fn crc32_ieee(kind: &[u8; 4], body: &[u8]) -> u32 {
@@ -120,9 +104,7 @@ fn push_riff_chunk(out: &mut Vec<u8>, fourcc: &[u8; 4], payload: &[u8]) {
 }
 
 fn encode_webp_vp8l_chunk(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
-    let mut still = Vec::new();
-    let enc = image::codecs::webp::WebPEncoder::new_lossless(&mut still);
-    enc.write_image(rgba, w, h, image::ExtendedColorType::Rgba8).unwrap();
+    let still = crate::test_fixtures::encode_webp_rgba(w, h, rgba, None);
     assert_eq!(&still[12..16], b"VP8L");
     still[12..].to_vec()
 }
@@ -174,16 +156,7 @@ fn build_animated_webp(w: u32, h: u32, frame0: &[u8], frame1: &[u8], icc: Option
 }
 
 fn encode_two_frame_gif(w: u32, h: u32, f0: &[u8], f1: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut enc = image::codecs::gif::GifEncoder::new(&mut out);
-    enc.set_repeat(image::codecs::gif::Repeat::Infinite).unwrap();
-    let delay = image::Delay::from_numer_denom_ms(100, 1);
-    for frame in [f0, f1] {
-        let img = image::RgbaImage::from_raw(w, h, frame.to_vec()).unwrap();
-        enc.encode_frame(image::Frame::from_parts(img, 0, 0, delay)).unwrap();
-    }
-    drop(enc);
-    out
+    crate::test_fixtures::encode_gif_frames(w as u16, h as u16, &[(f0, 100), (f1, 100)], true)
 }
 
 fn encode_two_frame_apng(w: u32, h: u32, f0: &[u8], f1: &[u8]) -> Vec<u8> {
@@ -371,7 +344,11 @@ fn avif_quarter_turn_orientation_applied_before_crop() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../www/public/img/hello-320.avif");
     let orig = std::fs::read(&path).unwrap();
-    let (w, h, base_pixels) = crate::avif::rgba(&orig).unwrap();
+    let (w, h, base_pixels) = match crate::avif::rgba(&orig) {
+        Ok(decoded) => decoded,
+        Err(err) if crate::avif::is_codec_unavailable(&err) => return,
+        Err(err) => panic!("unexpected AVIF decode error: {err}"),
+    };
     assert_ne!(w, h);
 
     // Inject irot(1) (90° CCW = Rotate270) and verify cover crops after applying orientation.
@@ -437,8 +414,8 @@ fn animated_gif_apng_and_webp_decode_frame_zero_only() {
 
 #[test]
 fn wide_gamut_display_p3_and_adobe_rgb_convert_to_clamped_srgb() {
-    let p3_icc = moxcms::ColorProfile::new_display_p3().encode().unwrap();
-    let adobe_icc = moxcms::ColorProfile::new_adobe_rgb().encode().unwrap();
+    let p3_icc = crate::test_fixtures::icc_display_p3();
+    let adobe_icc = crate::test_fixtures::icc_adobe_rgb();
     let raw: Vec<u8> = [
         [200u8, 120, 60, 255],
         [0, 200, 0, 255],
@@ -703,7 +680,7 @@ fn large_jpeg_dct_and_large_png_streamed_pre_scaled_cover_decodes() {
         }
     }
     let big_jpg = inject_jpeg_exif_orientation(&encode_rgb_jpeg(1024, 512, &jpg_rgb), 6);
-    // Tight output max_alloc (512 KiB) with raised max_source_alloc (2 MiB) decodes via zune-jpeg!
+    // Tight output max_alloc (512 KiB) with raised max_source_alloc (2 MiB) decodes via rune-jpeg!
     let jpg_limits = ImageLimits::new()
         .with_max_side(64)
         .with_max_source_side(1024)
@@ -773,4 +750,188 @@ fn large_jpeg_dct_and_large_png_streamed_pre_scaled_cover_decodes() {
     icns.extend_from_slice(&icon_png);
     let icns_cover = raster_rgba_cover(&icns, 4, ImageLimits::new()).unwrap();
     assert!(icns_cover.chunks_exact(4).all(|p| p == [33, 144, 210, 255]));
+}
+
+fn extract_png_idat_payload(png: &[u8]) -> Vec<u8> {
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let mut pos = 8usize;
+    let mut idat = Vec::new();
+    while pos + 12 <= png.len() {
+        let len = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
+        let kind = &png[pos + 4..pos + 8];
+        if kind == b"IDAT" {
+            idat.extend_from_slice(&png[pos + 8..pos + 8 + len]);
+        }
+        pos += 12 + len;
+    }
+    assert!(!idat.is_empty());
+    idat
+}
+
+fn rebuild_png_with_idat_chunks(png: &[u8], chunks: &[&[u8]], include_iend: bool) -> Vec<u8> {
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let mut pos = 8usize;
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut wrote_idat = false;
+    while pos + 12 <= png.len() {
+        let len = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
+        let kind: [u8; 4] = png[pos + 4..pos + 8].try_into().unwrap();
+        let body = &png[pos + 8..pos + 8 + len];
+        pos += 12 + len;
+        if &kind == b"IDAT" {
+            if !wrote_idat {
+                for chunk in chunks {
+                    push_png_chunk(&mut out, b"IDAT", chunk);
+                }
+                wrote_idat = true;
+            }
+        } else if &kind == b"IEND" {
+            if include_iend {
+                push_png_chunk(&mut out, b"IEND", body);
+            }
+        } else {
+            push_png_chunk(&mut out, &kind, body);
+        }
+    }
+    assert!(wrote_idat);
+    out
+}
+
+#[test]
+fn streamed_portrait_png_rejects_corrupt_or_truncated_trailing_idat_and_missing_iend() {
+    let cases = [
+        (
+            "400x600 tight max_alloc",
+            400u32,
+            600u32,
+            64u32,
+            ImageLimits::new()
+                .with_max_side(64)
+                .with_max_source_side(600)
+                .with_max_source_pixels(400 * 600)
+                .with_max_alloc(256 * 1024),
+        ),
+        ("64x2048 huge_shrink", 64u32, 2048u32, 16u32, ImageLimits::new()),
+    ];
+
+    let stored_opts = rune_codecs::png::EncodeOptions {
+        compression: 0,
+        filter: rune_codecs::png::FilterStrategy::None,
+        ..rune_codecs::png::EncodeOptions::default()
+    };
+
+    for (label, w, h, px, limits) in cases {
+        let mut raw = Vec::with_capacity(w as usize * h as usize * 3);
+        for y in 0..h {
+            for x in 0..w {
+                let v = ((x.wrapping_mul(73) ^ y.wrapping_mul(151)) & 0xff) as u8;
+                raw.extend_from_slice(&[v, v.wrapping_add(y as u8), (x ^ y) as u8]);
+            }
+        }
+        let png = rune_codecs::png::encode_rgb8_with_options(w, h, &raw, &stored_opts).unwrap();
+        let baseline = raster_rgba_cover(&png, px, limits).unwrap();
+        assert_eq!(baseline.len(), (px * px * 4) as usize, "{label}: baseline");
+
+        let idat = extract_png_idat_payload(&png);
+        assert!(idat.len() >= w as usize * h as usize * 3, "{label}: stored IDAT length");
+
+        let trunc_quarter =
+            rebuild_png_with_idat_chunks(&png, &[&idat[..idat.len() * 3 / 4]], true);
+        let trunc_trailer = rebuild_png_with_idat_chunks(&png, &[&idat[..idat.len() - 4]], true);
+
+        let mut bad_quarter_payload = idat.clone();
+        let quarter_idx = idat.len() - idat.len() / 8;
+        bad_quarter_payload[quarter_idx] ^= 0xff;
+        let bad_quarter = rebuild_png_with_idat_chunks(&png, &[&bad_quarter_payload], true);
+
+        let mut bad_adler_payload = idat.clone();
+        *bad_adler_payload.last_mut().unwrap() ^= 0xff;
+        let bad_adler = rebuild_png_with_idat_chunks(&png, &[&bad_adler_payload], true);
+
+        // Split into 16 IDAT chunks so the corrupt CRC lands strictly below the cropped square.
+        let parts: Vec<&[u8]> = idat.chunks(idat.len().div_ceil(16)).collect();
+        let mut bad_tail_crc = rebuild_png_with_idat_chunks(&png, &parts, true);
+        assert_eq!(&bad_tail_crc[bad_tail_crc.len() - 8..bad_tail_crc.len() - 4], b"IEND");
+        let crc_idx = bad_tail_crc.len() - 13;
+        bad_tail_crc[crc_idx] ^= 0xff;
+
+        let missing_iend = &png[..png.len() - 12];
+        let trunc_raw = &png[..png.len() - 12 - idat.len() / 4];
+
+        for (kind, bytes) in [
+            ("truncated bottom IDAT quarter", trunc_quarter.as_slice()),
+            ("truncated zlib trailer", trunc_trailer.as_slice()),
+            ("corrupt bottom IDAT quarter payload", bad_quarter.as_slice()),
+            ("corrupt zlib Adler-32 trailer", bad_adler.as_slice()),
+            ("corrupt trailing IDAT chunk CRC", bad_tail_crc.as_slice()),
+            ("missing IEND", missing_iend),
+            ("truncated raw PNG", trunc_raw),
+        ] {
+            assert!(
+                raster_rgba_cover(bytes, px, limits).is_err(),
+                "{label}: expected error for {kind}"
+            );
+        }
+    }
+}
+
+#[test]
+fn streamed_wide_gamut_png_cover_matches_unstreamed_bit_exact() {
+    let (w, h, px) = (600u32, 400u32, 100u32);
+    let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+    let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
+    for y in 0..h {
+        for x in 0..w {
+            let p = if (x + y) % 2 == 0 { [255u8, 0, 0, 255] } else { [0, 180, 180, 255] };
+            rgba.extend_from_slice(&p);
+            rgb.extend_from_slice(&p[..3]);
+        }
+    }
+
+    let fast_opts = rune_codecs::png::EncodeOptions {
+        compression: 1,
+        filter: rune_codecs::png::FilterStrategy::None,
+        ..rune_codecs::png::EncodeOptions::default()
+    };
+    let p3_icc = crate::test_fixtures::icc_display_p3();
+    let p3_icc_opts =
+        rune_codecs::png::EncodeOptions { iccp: Some(("ICC", &p3_icc)), ..fast_opts };
+
+    let base_rgba = rune_codecs::png::encode_rgba8_with_options(w, h, &rgba, &fast_opts).unwrap();
+    let base_rgb = rune_codecs::png::encode_rgb8_with_options(w, h, &rgb, &fast_opts).unwrap();
+
+    // 600x400x4 = 960 KiB > 256 KiB forces `decode_png_for_cover`; default limits stay unstreamed.
+    let streamed_limits = ImageLimits::new()
+        .with_max_side(px)
+        .with_max_source_side(w)
+        .with_max_source_pixels(u64::from(w) * u64::from(h))
+        .with_max_alloc(256 * 1024);
+    let unstreamed_limits = ImageLimits::new();
+
+    let untagged = raster_rgba_cover(&base_rgba, px, unstreamed_limits).unwrap();
+    let mut p3_post = untagged.clone();
+    crate::mips::convert_straight_p3_to_srgb(&mut p3_post);
+    let mut bt2020_post = untagged.clone();
+    crate::mips::convert_straight_bt2020_to_srgb(&mut bt2020_post);
+
+    let variants = [
+        ("rgba cICP Display P3", inject_png_chunk_after_ihdr(&base_rgba, b"cICP", &[12, 13, 0, 1]), &p3_post),
+        ("rgba iCCP Display P3", rune_codecs::png::encode_rgba8_with_options(w, h, &rgba, &p3_icc_opts).unwrap(), &p3_post),
+        ("rgba cICP BT.2020", inject_png_chunk_after_ihdr(&base_rgba, b"cICP", &[9, 13, 0, 1]), &bt2020_post),
+        ("rgb cICP Display P3", inject_png_chunk_after_ihdr(&base_rgb, b"cICP", &[12, 13, 0, 1]), &p3_post),
+        ("rgb iCCP Display P3", rune_codecs::png::encode_rgb8_with_options(w, h, &rgb, &p3_icc_opts).unwrap(), &p3_post),
+        ("rgb cICP BT.2020", inject_png_chunk_after_ihdr(&base_rgb, b"cICP", &[9, 13, 0, 1]), &bt2020_post),
+    ];
+
+    for (label, png, post_downsample_conv) in variants {
+        let streamed = raster_rgba_cover(&png, px, streamed_limits).unwrap();
+        let unstreamed = raster_rgba_cover(&png, px, unstreamed_limits).unwrap();
+        assert_eq!(streamed.len(), (px * px * 4) as usize, "{label}: length");
+        assert_eq!(streamed, unstreamed, "{label}: streamed must match unstreamed bit-for-bit");
+        assert_ne!(streamed, untagged, "{label}: expected wide-gamut conversion");
+        assert_ne!(
+            streamed, *post_downsample_conv,
+            "{label}: gamut conversion must happen before downsampling"
+        );
+    }
 }

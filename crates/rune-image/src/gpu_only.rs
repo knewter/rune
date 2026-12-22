@@ -153,6 +153,7 @@ impl ReloadInput {
 
 pub(crate) struct ReloadSpec {
     pub(crate) input: ReloadInput,
+    pub(crate) svg_fonts: crate::cache::SvgFontSnapshot,
     pub(crate) waker: rune_core::Waker,
 }
 
@@ -230,6 +231,8 @@ pub(crate) struct GpuOnlyImage {
 
 impl GpuOnlyImage {
     pub(crate) fn new(decoded: Arc<Decoded>, reload: ReloadSpec, state: Weak<State>) -> Arc<Self> {
+        rune_core::render_used::mark_image();
+        crate::decode::register_decode_hooks();
         let meta = GpuOnlyMeta::from_decoded(&decoded);
         Arc::new(Self {
             meta,
@@ -374,43 +377,38 @@ impl GpuOnlyImage {
             if !crate::decode::decode_later(crate::decode::Job {
                 target: crate::decode::JobTarget::Reload(Arc::clone(self)),
                 input,
+                svg_fonts: self.reload.svg_fonts.clone(),
                 waker: self.reload.waker.clone(),
                 ktx2_register: None,
             }) {
                 self.clear_reloading();
             }
         }
-        #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
-            let handle = Arc::clone(self);
-            wasm_bindgen_futures::spawn_local(async move {
-                let guard = ReloadGuard::new(Arc::clone(&handle));
-                let weak = handle.state.clone();
-                let alive = || crate::decode::wanted(&weak);
-                if !alive() {
-                    return;
-                }
-                let decoded = crate::cache::decode_input_web(input, &weak, &alive).await;
-                if let Some(Ok(decoded)) = decoded
-                    && decoded.motion.is_none()
-                    && decoded.is_non_empty()
-                {
-                    let wake = handle.reload.waker.clone();
-                    guard.finish(Arc::new(decoded));
-                    wake();
-                }
-            });
+            if !crate::decode::reload_gpu_only_later(Arc::clone(self), input) {
+                self.clear_reloading();
+            }
         }
-        #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), not(feature = "web-browser")))]
-        {
-            let handle = Arc::clone(self);
+    }
+}
+
+/// Runs a `wasm32` `with_gpu_only(true)` reload when invoked via `decode::DECODE_HOOKS` so
+/// `request_reload` never statically roots `decode_input_web` or `Input::decode`.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) fn run_reload_wasm(handle: Arc<GpuOnlyImage>, input: Input) {
+    #[cfg(feature = "web-browser")]
+    {
+        rune_core::web_promise::spawn_local(async move {
             let guard = ReloadGuard::new(Arc::clone(&handle));
             let weak = handle.state.clone();
             let alive = || crate::decode::wanted(&weak);
             if !alive() {
                 return;
             }
-            if let Some(Ok(decoded)) = input.decode(&alive)
+            let svg_fonts = handle.reload.svg_fonts.clone();
+            let decoded = crate::cache::decode_input_web(input, svg_fonts, &weak, &alive).await;
+            if let Some(Ok(decoded)) = decoded
                 && decoded.motion.is_none()
                 && decoded.is_non_empty()
             {
@@ -418,6 +416,23 @@ impl GpuOnlyImage {
                 guard.finish(Arc::new(decoded));
                 wake();
             }
+        });
+    }
+    #[cfg(not(feature = "web-browser"))]
+    {
+        let guard = ReloadGuard::new(Arc::clone(&handle));
+        let weak = handle.state.clone();
+        let alive = || crate::decode::wanted(&weak);
+        if !alive() {
+            return;
+        }
+        if let Some(Ok(decoded)) = input.decode(&handle.reload.svg_fonts, &alive)
+            && decoded.motion.is_none()
+            && decoded.is_non_empty()
+        {
+            let wake = handle.reload.waker.clone();
+            guard.finish(Arc::new(decoded));
+            wake();
         }
     }
 }

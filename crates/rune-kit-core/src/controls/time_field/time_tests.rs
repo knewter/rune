@@ -1,4 +1,4 @@
-use rune::accesskit::{Action, ActionData};
+use rune::a11y::{Action, ActionData};
 use rune::{Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, col};
 
 use super::*;
@@ -85,7 +85,7 @@ fn focused_key<S: 'static>(rt: &Runtime<S>) -> Option<String> {
     rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key)
 }
 
-fn find_a11y<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(node: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if node.get("key").and_then(|v| v.as_str()) == Some(key) {
         return Some(node);
     }

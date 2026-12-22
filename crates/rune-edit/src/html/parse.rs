@@ -2,14 +2,64 @@
 
 mod marks;
 
-use super::{HtmlPill, ListKind, decode_entities, extract_attr};
+use std::borrow::Borrow;
+use std::hash::{Hash, Hasher};
+
+use super::{HtmlPill, ListKind, decode_entities_cow, extract_attr};
 use crate::{Block, MAX_LIST_LEVEL, TextEdit};
 use marks::{InlineMarks, TagMarks};
 
 const MAX_DEPTH: usize = 512;
 
+/// Lowercased HTML tag name with inline storage for ASCII names up to 16 bytes.
+///
+/// `PartialEq` and `Hash` delegate to [`Self::as_str`] so `Borrow<str>` lookups on
+/// `HashMap<TagName, usize>` stay consistent with `str`.
+#[derive(Clone, Eq)]
+enum TagName {
+    Inline([u8; 16], u8),
+    Heap(String),
+}
+
+impl TagName {
+    fn new(tag: &str) -> Self {
+        if tag.len() <= 16 && tag.is_ascii() {
+            let mut buf = [0u8; 16];
+            buf[..tag.len()].copy_from_slice(tag.as_bytes());
+            Self::Inline(buf, tag.len() as u8)
+        } else {
+            Self::Heap(tag.to_owned())
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Inline(buf, len) => std::str::from_utf8(&buf[..usize::from(*len)]).unwrap_or(""),
+            Self::Heap(s) => s.as_str(),
+        }
+    }
+}
+
+impl PartialEq for TagName {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Hash for TagName {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl Borrow<str> for TagName {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
 struct TagFrame {
-    tag: String,
+    tag: TagName,
     marks: TagMarks,
 }
 
@@ -59,7 +109,7 @@ pub(crate) fn parse_html_with(
 
     let mut stack: Vec<TagFrame> = Vec::new();
     // Open frames per tag name, so a stray closing tag never scans the whole stack.
-    let mut open_tags: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut open_tags: std::collections::HashMap<TagName, usize> = std::collections::HashMap::new();
     let mut list_stack: Vec<ListKind> = Vec::new();
     let mut in_pre: usize = 0;
     let mut in_quote: usize = 0;
@@ -153,7 +203,7 @@ pub(crate) fn parse_html_with(
             }
             let Some(close_angle) = find_tag_end(&html[i + 1..]) else {
                 // Unclosed `<`, treat as literal text
-                let decoded = decode_entities(&html[i..]);
+                let decoded = decode_entities_cow(&html[i..]);
                 text.push_str(&decoded);
                 break;
             };
@@ -164,7 +214,11 @@ pub(crate) fn parse_html_with(
                 continue;
             }
             let is_closing = raw_tag.starts_with('/');
-            let body = raw_tag.trim_start_matches('/').trim_end_matches('/').trim();
+            let body = if is_closing {
+                raw_tag.trim_start_matches('/').trim_end_matches('/').trim()
+            } else {
+                raw_tag
+            };
             let tag_end = body
                 .find(|c: char| c.is_whitespace() || c == '/')
                 .unwrap_or(body.len());
@@ -182,33 +236,39 @@ pub(crate) fn parse_html_with(
                 tag_owned = raw_name.to_ascii_lowercase();
                 &tag_owned
             };
-            let attrs = &body[tag_end..];
-            let self_closing = raw_tag.ends_with('/')
-                || matches!(
-                    tag,
-                    "area" | "base" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "source" | "track" | "wbr"
-                );
+            let is_void = matches!(
+                tag,
+                "area" | "base" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "source" | "track" | "wbr"
+            );
+            let raw_attrs = &body[tag_end..];
+            let (attrs, has_trailing_slash) = if is_closing {
+                (raw_attrs, false)
+            } else {
+                split_trailing_slash(raw_attrs)
+            };
+            let self_closing = is_void || has_trailing_slash;
 
             if !is_closing
                 && let Some(pat) = match tag {
-                    "script" => Some("</script"),
-                    "style" => Some("</style"),
-                    "head" => Some("</head"),
+                    "script" => Some(&b"</script"[..]),
+                    "style" => Some(&b"</style"[..]),
+                    "head" => Some(&b"</head"[..]),
                     _ => None,
                 }
             {
                 if !self_closing {
-                    // Skip until matching `</tag>` (case-insensitive)
+                    // Skip until matching `</tag>` (case-insensitive) on raw bytes so multi-byte
+                    // UTF-8 inside rawtext is never sliced mid-character, requiring a tag delimiter
+                    // immediately after `pat` so `</scripture>` / `</stylex>` do not close early.
                     let mut search = i;
                     let mut found = None;
-                    while search + pat.len() <= bytes.len() {
-                        if html[search..].len() >= pat.len()
-                            && html.is_char_boundary(search)
-                            && html.is_char_boundary(search + pat.len())
-                            && html[search..search + pat.len()].eq_ignore_ascii_case(pat)
+                    while search + pat.len() < bytes.len() {
+                        let after = search + pat.len();
+                        if bytes[search..after].eq_ignore_ascii_case(pat)
+                            && (matches!(bytes[after], b'>' | b'/') || bytes[after].is_ascii_whitespace())
                         {
                             // No `>` after this means none after any later match either.
-                            found = html[search + pat.len()..].find('>').map(|gt| search + pat.len() + gt + 1);
+                            found = bytes[after..].iter().position(|&b| b == b'>').map(|gt| after + gt + 1);
                             break;
                         }
                         search += 1;
@@ -286,9 +346,32 @@ pub(crate) fn parse_html_with(
                 continue;
             }
 
+            // Self-closing and void tags never push a closing frame, so skip block-counter changes
+            // and `marks.open` (preserving `<hr>`/`<hr/>` outside `<pre>`; `<br>`, `<img>`,
+            // `<script>`, `<style>`, and `<head>` already returned above).
+            if !is_closing && self_closing {
+                if tag == "hr" && in_pre == 0 {
+                    deferred_br = None;
+                    start_new_paragraph(
+                        &mut text,
+                        &mut blocks,
+                        &mut marks,
+                        &mut line_has_block,
+                        &mut line_open,
+                        &mut line_has_content,
+                        Block::Rule,
+                        in_pre,
+                    );
+                    line_has_block = true;
+                    line_open = false;
+                    line_has_content = true;
+                }
+                continue;
+            }
+
             // Deeper nesting than any real document keeps its text but not its tags, so a flood of
             // opening tags can't grow the stack without bound.
-            if !is_closing && !self_closing && stack.len() >= MAX_DEPTH {
+            if !is_closing && stack.len() >= MAX_DEPTH {
                 continue;
             }
 
@@ -324,10 +407,6 @@ pub(crate) fn parse_html_with(
                         let level = tag.as_bytes()[1] - b'0';
                         Some(if in_pre > 0 { Block::Code } else { Block::Heading(level) })
                     }
-                    "hr" if in_pre == 0 => {
-                        deferred_br = None;
-                        Some(Block::Rule)
-                    }
                     _ => None,
                 };
                 if let Some(block) = block {
@@ -341,30 +420,24 @@ pub(crate) fn parse_html_with(
                         block,
                         in_pre,
                     );
-                    if block == Block::Rule {
-                        line_has_block = true;
-                        line_open = false;
-                        line_has_content = true;
-                    }
                 }
 
                 let tag_marks = marks.open(tag, attrs, text.len(), in_pre, keep_data_pills);
-                if !self_closing {
-                    if let Some(count) = open_tags.get_mut(tag) {
-                        *count += 1;
-                    } else {
-                        open_tags.insert(tag.to_owned(), 1);
-                    }
-                    stack.push(TagFrame {
-                        tag: tag.to_owned(),
-                        marks: tag_marks,
-                    });
+                let tag_name = TagName::new(tag);
+                if let Some(count) = open_tags.get_mut(tag) {
+                    *count += 1;
+                } else {
+                    open_tags.insert(tag_name.clone(), 1);
                 }
+                stack.push(TagFrame {
+                    tag: tag_name,
+                    marks: tag_marks,
+                });
             } else {
                 // Closing tag
                 let pos = text.len();
                 let open = open_tags.get(tag).is_some_and(|&n| n > 0);
-                if let Some(frame_idx) = open.then(|| stack.iter().rposition(|f| f.tag == tag)).flatten() {
+                if let Some(frame_idx) = open.then(|| stack.iter().rposition(|f| f.tag.as_str() == tag)).flatten() {
                     while stack.len() > frame_idx {
                         let frame = stack.pop().unwrap();
                         if let Some(n) = open_tags.get_mut(&frame.tag) {
@@ -401,7 +474,7 @@ pub(crate) fn parse_html_with(
             let next_lt = html[i..].find('<').map_or(bytes.len(), |off| i + off);
             let raw_slice = &html[i..next_lt];
             i = next_lt;
-            let decoded = decode_entities(raw_slice);
+            let decoded = decode_entities_cow(raw_slice);
             if in_pre > 0 {
                 // Inside `<pre>`, preserve whitespace and split newlines into `Block::Code` paragraphs.
                 let mut chars = decoded.chars().peekable();
@@ -529,4 +602,70 @@ pub(crate) fn parse_html_with(
     }
 
     TextEdit::from_parsed_html(text, marks, blocks, soft_breaks)
+}
+
+/// Splits a trailing self-closing `/` (outside quoted or unquoted attribute values) from `attrs`.
+/// Follows HTML5 §13.2.5.38: a `/` at the end of an unquoted attribute value (such as
+/// `<a href=https://example.com/>`) stays part of the attribute value instead of closing the tag.
+fn split_trailing_slash(attrs: &str) -> (&str, bool) {
+    if !attrs.ends_with('/') {
+        return (attrs, false);
+    }
+    let bytes = attrs.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut trailing_slash = None;
+    while i < len {
+        trailing_slash = None;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        if bytes[i] == b'/' {
+            let start = i;
+            while i < len && bytes[i] == b'/' {
+                i += 1;
+            }
+            if i == len {
+                trailing_slash = Some(start);
+            }
+            continue;
+        }
+        while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' {
+            i += 1;
+        }
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i += 1;
+            while i < len && bytes[i] != quote {
+                i += 1;
+            }
+            if i < len {
+                i += 1;
+            }
+        } else {
+            while i < len && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+        }
+    }
+    match trailing_slash {
+        Some(start) => (attrs[..start].trim_end(), true),
+        None => (attrs, false),
+    }
 }

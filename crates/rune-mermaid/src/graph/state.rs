@@ -62,6 +62,7 @@ pub(crate) fn parse(header: SourceLine<'_>, body: &[SourceLine<'_>], max_items: 
         stack: Vec::new(),
         mode: Mode::Reading,
         pseudo_seq: 0,
+        descs: 0,
         styles: StyleSheet::default(),
         max_items,
         limit: None,
@@ -90,9 +91,11 @@ struct Parser {
     /// Whether the parser is reading statements or inside a multi-line note.
     mode: Mode,
     pseudo_seq: usize,
+    descs: usize,
     styles: StyleSheet,
     max_items: usize,
-    /// Set once the source goes past `max_items` or [`MAX_DEPTH`].
+    /// Set once the source goes past `max_items` (or four times that in descriptions) or
+    /// [`MAX_DEPTH`].
     limit: Option<ParseFail>,
 }
 
@@ -117,9 +120,15 @@ impl Lenient for Parser {
         (self.d.states.len(), self.d.edges.len())
     }
     fn undo(&mut self, (states, edges): (usize, usize)) {
-        self.d.states.truncate(states);
         self.d.edges.truncate(edges);
-        self.ids.retain(|_, &mut i| i < states);
+        if self.d.states.len() <= states {
+            return;
+        }
+        for (off, state) in self.d.states.drain(states..).enumerate() {
+            if self.ids.get(&state.id) == Some(&(states + off)) {
+                self.ids.remove(&state.id);
+            }
+        }
     }
     fn read_statement(&mut self, s: &str) -> Option<()> {
         self.statement(s)
@@ -337,6 +346,12 @@ impl Parser {
         let idx = self.ensure_state(&id)?;
         let text = clean_quoted(desc);
         if !text.is_empty() {
+            let max_descs = self.max_items.saturating_mul(4);
+            if self.descs >= max_descs {
+                self.limit = Some(ParseFail::ItemLimit { limit: max_descs, kind: "members" });
+                return None;
+            }
+            self.descs += 1;
             self.d.states[idx].desc.push(text);
         }
         Some(())

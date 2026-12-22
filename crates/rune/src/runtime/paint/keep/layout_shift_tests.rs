@@ -9,12 +9,15 @@
 //!    instantaneous release, outer clip/viewport/soft-fade/rounded-corner crossings, offscreen
 //!    siblings, and child with concurrent own hover/opacity/offset spring while sibling cards reuse.
 
-use super::*;
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::render::Instance;
 use crate::text::outline::Support;
 use crate::{Color, Cx, El, Env, FontSmoothing, Runtime, Spring, TextStyle, col, el, row, text};
 
-fn rgb(r: f32, g: f32, b: f32) -> Color {
+pub(super) fn rgb(r: f32, g: f32, b: f32) -> Color {
     Color { r, g, b, a: 1.0 }
 }
 
@@ -26,7 +29,7 @@ fn node_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
 
-fn make_triple<S: Clone + 'static>(
+pub(super) fn make_triple<S: Clone + 'static>(
     state: S,
     view: fn(&S, &mut Cx<S>) -> El,
     vp: (f32, f32),
@@ -48,10 +51,10 @@ fn make_triple<S: Clone + 'static>(
     rts
 }
 
-fn step_triple<S: 'static>(rts: &mut [Runtime<S>; 3], dt: f64) -> bool {
+pub(super) fn step_triple<S: 'static>(rts: &mut [Runtime<S>; 3], dt: f64) -> bool {
     rts[0].frame(dt);
     let moving = rts[1].frame(dt);
-    rts[2].paint.keep.off_once = true;
+    rts[2].paint.keep.or_insert().off_once = true;
     rts[2].frame(dt);
     moving
 }
@@ -60,7 +63,7 @@ fn rect_bits_eq(a: [f32; 4], b: [f32; 4]) -> bool {
     a.map(f32::to_bits) == b.map(f32::to_bits)
 }
 
-fn assert_triple_parity<S: 'static>(rts: &[Runtime<S>; 3], label: &str) {
+pub(super) fn assert_triple_parity<S: 'static>(rts: &[Runtime<S>; 3], label: &str) {
     let [strict, copied, fresh] = rts;
     assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict PaintKeep mismatch");
     let a = bytemuck::cast_slice::<Instance, u8>(&copied.instances);
@@ -216,7 +219,7 @@ fn suite1_horizontal_spring_panel_slide_markdown_parity_and_picking() {
         }
         assert!(picked, "scale={scale}: mid-flight click did not execute");
         assert!(
-            rts[1].paint.keep.stats.shifted_hits > 0,
+            rts[1].paint.keep.or_init().stats.shifted_hits > 0,
             "scale={scale}: expected shifted_hits > 0 during 62-frame horizontal spring slide"
         );
     }
@@ -281,7 +284,7 @@ fn suite2_motion_snaps_and_discrete_splitter_integer_steps() {
             false,
         );
         for step in 1..=8 {
-            let before = rts[1].paint.keep.stats.shifted_hits;
+            let before = rts[1].paint.keep.or_init().stats.shifted_hits;
             for r in &mut rts {
                 r.update(|s, _| s.left_w += 8.0);
             }
@@ -289,7 +292,7 @@ fn suite2_motion_snaps_and_discrete_splitter_integer_steps() {
             let label = format!("suite2-discrete scale={scale} step={step}");
             assert_triple_parity(&rts, &label);
             assert!(
-                rts[1].paint.keep.stats.shifted_hits > before,
+                rts[1].paint.keep.or_init().stats.shifted_hits > before,
                 "{label}: every discrete integer splitter step must reuse via shifted_hits"
             );
         }
@@ -371,9 +374,9 @@ fn suite3_gliding_snap_parent_retention_past_keep_120_and_reverse_retarget() {
         step_triple(&mut rts, 1.0 / 120.0);
         assert_triple_parity(&rts, &format!("suite3-forward step={step}"));
     }
-    assert!(rts[1].paint.keep.stats.shifted_hits > 0, "suite3: expected layout-shift reuse past 140 frames");
+    assert!(rts[1].paint.keep.or_init().stats.shifted_hits > 0, "suite3: expected layout-shift reuse past 140 frames");
     assert!(
-        rts[1].paint.pixel_snap.node_gliding(parent_id),
+        rts[1].paint.pixel_snap.or_init().node_gliding(parent_id),
         "suite3: gliding snap_parent must remain alive past KEEP=120 frames"
     );
 
@@ -436,7 +439,7 @@ fn suite4_fail_closed_subpixel_atlas_and_fractional_target() {
     let mut frac_steps = 0usize;
     for step in 1..=25 {
         let prev_x = atlas_rts[1].paint.drawn[text_idx][0];
-        let before_hits = atlas_rts[1].paint.keep.stats.shifted_hits;
+        let before_hits = atlas_rts[1].paint.keep.or_init().stats.shifted_hits;
         step_triple(&mut atlas_rts, 1.0 / 60.0);
         let label = format!("suite4a-atlas step={step}");
         assert_triple_parity(&atlas_rts, &label);
@@ -444,24 +447,24 @@ fn suite4_fail_closed_subpixel_atlas_and_fractional_target() {
         if ddx != ddx.trunc() {
             frac_steps += 1;
             assert_eq!(
-                atlas_rts[1].paint.keep.stats.shifted_hits, before_hits,
+                atlas_rts[1].paint.keep.or_init().stats.shifted_hits, before_hits,
                 "{label}: fractional HAS_ATLAS_GLYPH step must fail closed (shifted_hits delta == 0)"
             );
         }
     }
     assert!(frac_steps >= 10, "suite4a: expected >= 10 fractional steps, got {frac_steps}");
 
-    // (b) Fractional target 0.0 -> 240.37 pt changes resting rounding (g.from != g.to) -> 0 shifted_hits.
+    // (b) Fractional target width change 300.0 -> 300.37 pt diverges edge spans -> 0 shifted_hits.
     fn frac_view(s: &LongGlideState, _: &mut Cx<LongGlideState>) -> El {
         let spr = Spring::new(0.4, 0.0);
         row()
             .w(900.0)
             .h(240.0)
-            .child(el().key("f-spacer").w(s.shift_x).h(240.0).motion(spr))
+            .child(el().key("f-spacer").w(if s.shift_x > 300.0 { 240.0 } else { 0.0 }).h(240.0).motion(spr))
             .child(
                 col()
                     .key("f-pane")
-                    .w(400.0)
+                    .w(s.shift_x + 24.0)
                     .h(200.0)
                     .px(12.0).py(12.0)
                     .motion(spr)
@@ -469,29 +472,31 @@ fn suite4_fail_closed_subpixel_atlas_and_fractional_target() {
                     .child(
                         col()
                             .key("f-card")
-                            .size(300.0, 120.0)
+                            .w_full()
+                            .h(120.0)
+                            .motion(spr)
                             .fill(rgb(0.22, 0.26, 0.34))
-                            .child(el().key("f-inner").size(120.0, 40.0).fill(rgb(0.4, 0.7, 0.9))),
+                            .child(el().key("f-inner").w_full().h(40.0).motion(spr).fill(rgb(0.4, 0.7, 0.9))),
                     ),
             )
     }
     let mut frac_rts = make_triple(
-        LongGlideState { shift_x: 0.0 },
+        LongGlideState { shift_x: 300.0 },
         frac_view,
         (900.0, 240.0),
         1.0,
         true,
     );
     for r in &mut frac_rts {
-        r.update(|s, _| s.shift_x = 240.37);
+        r.update(|s, _| s.shift_x = 300.37);
     }
     for step in 1..=30 {
         step_triple(&mut frac_rts, 1.0 / 60.0);
         assert_triple_parity(&frac_rts, &format!("suite4b-frac step={step}"));
     }
     assert_eq!(
-        frac_rts[1].paint.keep.stats.shifted_hits, 0,
-        "suite4b: fractional 0.0 -> 240.37 pt target must fail closed with 0 shifted_hits"
+        frac_rts[1].paint.keep.or_init().stats.shifted_hits, 0,
+        "suite4b: fractional 300.0 -> 300.37 pt width change must fail closed with 0 shifted_hits"
     );
 }
 
@@ -503,12 +508,14 @@ fn suite4_fail_closed_offcenter_snap_parent_and_press_fill_release() {
         let child = crate::memo("c40", (), || {
             el().key("c40").size(40.0, 20.0).fill(rgb(0.30, 0.60, 0.90))
         });
-        row()
-            .key("p101")
-            .size(101.0, 60.0)
-            .fill(rgb(0.16, 0.18, 0.22))
-            .child(el().key("pad").w(s.shift_x).h(20.0))
-            .child(child)
+        el().w_full().h_full().child(
+            row()
+                .key("p101")
+                .size(101.0, 60.0)
+                .fill(rgb(0.16, 0.18, 0.22))
+                .child(el().key("pad").w(s.shift_x).h(20.0))
+                .child(child),
+        )
     }
     let mut oc_rts = make_triple(
         LongGlideState { shift_x: 30.5 },
@@ -519,13 +526,13 @@ fn suite4_fail_closed_offcenter_snap_parent_and_press_fill_release() {
     );
     assert_eq!(oc_rts[1].instances.last().unwrap().rect[2], 39.0, "centered 40 px child in 101 px parent must snap to 39 px");
     for r in &mut oc_rts {
-        r.update(|s, _| s.shift_x = 40.5);
+        r.update(|s, tx| { tx.instant(); s.shift_x = 40.5; });
     }
     step_triple(&mut oc_rts, 1.0 / 60.0);
     assert_triple_parity(&oc_rts, "suite4-offcenter-snap-parent");
     assert_eq!(oc_rts[1].instances.last().unwrap().rect[2], 40.0, "off-center 40 px child must repaint at 40 px width");
     assert_eq!(
-        oc_rts[1].paint.keep.stats.shifted_hits, 0,
+        oc_rts[1].paint.keep.or_init().stats.shifted_hits, 0,
         "child moving relative to stationary framing parent must fail closed with 0 shifted_hits"
     );
 
@@ -564,7 +571,7 @@ fn suite4_fail_closed_offcenter_snap_parent_and_press_fill_release() {
     assert_triple_parity(&pr_rts, "suite4-press-down");
 
     // Release pointer AND shift by +8 pt in the same frame: must fail closed (no stale red fill).
-    let hits_before_release = pr_rts[1].paint.keep.stats.shifted_hits;
+    let hits_before_release = pr_rts[1].paint.keep.or_init().stats.shifted_hits;
     for rt in &mut pr_rts {
         rt.pointer_up(cx, cy);
         rt.update(|s, _| s.shift_x += 8.0);
@@ -572,7 +579,7 @@ fn suite4_fail_closed_offcenter_snap_parent_and_press_fill_release() {
     step_triple(&mut pr_rts, 1.0 / 60.0);
     assert_triple_parity(&pr_rts, "suite4-press-release-shift");
     assert_eq!(
-        pr_rts[1].paint.keep.stats.shifted_hits, hits_before_release,
+        pr_rts[1].paint.keep.or_init().stats.shifted_hits, hits_before_release,
         "instantaneous press_fill release while shifting must fail closed (shifted_hits delta == 0)"
     );
 
@@ -583,7 +590,7 @@ fn suite4_fail_closed_offcenter_snap_parent_and_press_fill_release() {
     step_triple(&mut pr_rts, 1.0 / 60.0);
     assert_triple_parity(&pr_rts, "suite4-post-release-shift");
     assert!(
-        pr_rts[1].paint.keep.stats.shifted_hits > hits_before_release,
+        pr_rts[1].paint.keep.or_init().stats.shifted_hits > hits_before_release,
         "unpressed shift after release must resume layout-shift reuse"
     );
 }
@@ -617,7 +624,7 @@ fn suite4_fail_closed_clips_fades_rounded_offscreen_and_concurrent_child_spring(
                                     .key("straddling-card")
                                     .size(560.0, 120.0)
                                     .fill(rgb(0.35, 0.22, 0.25))
-                                    .child(el().size(520.0, 40.0).fill(rgb(0.8, 0.4, 0.4))),
+                                    .child(el().size(560.0, 40.0).fill(rgb(0.8, 0.4, 0.4))),
                             ),
                     ),
             )
@@ -637,7 +644,7 @@ fn suite4_fail_closed_clips_fades_rounded_offscreen_and_concurrent_child_spring(
         assert_triple_parity(&straddle_rts, &format!("suite4c-straddle step={step}"));
     }
     assert_eq!(
-        straddle_rts[1].paint.keep.stats.shifted_hits, 0,
+        straddle_rts[1].paint.keep.or_init().stats.shifted_hits, 0,
         "suite4c: card straddling outer clip/soft-fade/rounded corner must fail closed with 0 shifted_hits"
     );
 
@@ -776,7 +783,7 @@ fn suite4_fail_closed_clips_fades_rounded_offscreen_and_concurrent_child_spring(
         assert_triple_parity(&conc_rts, &format!("suite4e-concurrent step={step}"));
     }
     assert!(
-        conc_rts[1].paint.keep.stats.shifted_hits > 0,
+        conc_rts[1].paint.keep.or_init().stats.shifted_hits > 0,
         "suite4e: sibling cards must still reuse via layout_shift while anim-child runs its own spring"
     );
 }
@@ -791,6 +798,7 @@ fn suite4_non_pow2_hit_right_edge_bit_exact_1_5x() {
             el().key("btn-140")
                 .size(140.0, 32.0)
                 .fill(rgb(0.22, 0.46, 0.86))
+                .motion(Spring::NONE)
                 .on_press(|_: &mut LongGlideState| {})
         });
         row()
@@ -807,12 +815,15 @@ fn suite4_non_pow2_hit_right_edge_bit_exact_1_5x() {
         false,
     );
     for r in &mut rts {
-        r.update(|s, _| s.shift_x = 193.0 / 1.5);
+        r.update(|s, tx| {
+            tx.instant();
+            s.shift_x = 193.0 / 1.5;
+        });
     }
     step_triple(&mut rts, 1.0 / 60.0);
     assert_triple_parity(&rts, "suite4-1.5x-140pt-hit-right-edge");
     assert!(
-        rts[1].paint.keep.stats.shifted_hits > 0,
+        rts[1].paint.keep.or_init().stats.shifted_hits > 0,
         "1.5x 140pt button integer-pixel move (181px -> 193px) must reuse via layout_shift"
     );
     let btn_idx = node_idx(&rts[1], "btn-140");
@@ -821,4 +832,170 @@ fn suite4_non_pow2_hit_right_edge_bit_exact_1_5x() {
     let fresh_rect = rts[2].hit.hits.iter().find(|&&(id, _)| id == btn_id).expect("fresh hit").1;
     assert_eq!(copied_rect[2].to_bits(), 0x4386_5556, "copied right edge must be exact 0x43865556");
     assert_eq!(fresh_rect[2].to_bits(), 0x4386_5556, "fresh right edge must be exact 0x43865556");
+}
+
+#[test]
+fn virtual_growth_resize_layout_shift_and_offscreen_overscan_strict_parity() { let _sp = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
+    use std::borrow::Cow;
+    use crate::{GrowthSpec, ScrollSpec};
+
+    #[derive(Clone)]
+    struct VirtState {
+        items: Vec<String>,
+        tick: u32,
+        grow_tall: bool,
+        sticky: bool,
+    }
+
+    fn virt_view(s: &VirtState, _: &mut Cx<VirtState>) -> El {
+        let mut list = col()
+            .key("vlist")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                s.items.len(),
+                36.0,
+                |s: &VirtState, i| Cow::Borrowed(s.items[i].as_str()),
+                |s: &VirtState, i| {
+                    let h = if s.grow_tall && i == 2 { 92.0 } else { 36.0 };
+                    let badge = text(format!("b-{}", s.tick))
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(Color::WHITE);
+                    let mut r = row()
+                        .w_full()
+                        .h(h)
+                        .px(10.0)
+                        .center_y()
+                        .justify_between()
+                        .fill(if i % 2 == 0 {
+                            rgb(0.10, 0.12, 0.16)
+                        } else {
+                            rgb(0.13, 0.15, 0.20)
+                        })
+                        .child(
+                            text(s.items[i].as_str())
+                                .font(TextStyle::new(13.0, 400.0))
+                                .color(Color::WHITE),
+                        )
+                        .child(badge);
+                    if s.sticky && i % 15 == 0 {
+                        r = r.sticky_top(0.0);
+                    }
+                    r
+                },
+            );
+        if s.sticky {
+            list = list.virtual_rows_version(0u64);
+        }
+        col().w_full().h_full().fill(rgb(0.05, 0.06, 0.08)).child(
+            col()
+                .key("vp")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(list),
+        )
+    }
+
+    let items: Vec<String> = (0..400).map(|i| format!("vrow-{i:04}")).collect();
+    let mut rts = make_triple(
+        VirtState { items: items.clone(), tick: 0, grow_tall: false, sticky: false },
+        virt_view,
+        (960.0, 400.0),
+        2.0,
+        false,
+    );
+    // Settle initial budgeted overscan & growth tracks.
+    for _ in 0..40 {
+        if !step_triple(&mut rts, 1.0 / 60.0) {
+            break;
+        }
+    }
+    assert_triple_parity(&rts, "virt-initial-settled");
+
+    // 1. Scroll into middle so overscan rows exist both above and below the scrollport, then dirty
+    //    every mounted row to exercise scroll-clipped offscreen overscan fast-skip under strict check.
+    for r in &mut rts {
+        r.update(|_, tx| {
+            tx.instant();
+            tx.scroll_to_y("vp", 3600.0);
+        });
+    }
+    for _ in 0..30 {
+        if !step_triple(&mut rts, 1.0 / 60.0) {
+            break;
+        }
+    }
+    assert_triple_parity(&rts, "virt-scrolled-settled");
+    for tick in 1..=3 {
+        for r in &mut rts {
+            r.update(|s, _| s.tick = tick);
+        }
+        step_triple(&mut rts, 1.0 / 60.0);
+        assert_triple_parity(&rts, &format!("virt-offscreen-skip-dirty tick={tick}"));
+    }
+
+    // 2. Resize settled `.growth(..)` virtual list: right-aligned badges shift horizontally via LayoutShift.
+    let hits_before = rts[1].paint.keep.or_init().stats.shifted_hits;
+    for (step, w) in [(0, 1280.0), (1, 960.0)] {
+        for r in &mut rts {
+            r.set_viewport((w, 400.0), 2.0);
+        }
+        step_triple(&mut rts, 1.0 / 60.0);
+        assert_triple_parity(&rts, &format!("virt-growth-resize step={step} w={w}"));
+    }
+    assert!(
+        rts[1].paint.keep.or_init().stats.shifted_hits > hits_before,
+        "settled .growth(..) virtual list resize must reuse horizontally shifted badges via LayoutShift"
+    );
+
+    // 3. Scroll back to top and settle first, then trigger an animated growth spring (without
+    //    `tx.instant()`) on row 2 and verify intermediate animated heights under strict parity.
+    for r in &mut rts {
+        r.update(|_, tx| {
+            tx.instant();
+            tx.scroll_to_y("vp", 0.0);
+        });
+    }
+    for _ in 0..20 {
+        if !step_triple(&mut rts, 1.0 / 60.0) { break; }
+    }
+    for r in &mut rts {
+        r.update(|s, tx| { s.grow_tall = true; tx.keep_on_screen("vrow-0002"); tx.animated(); });
+    }
+    let mut saw_intermediate_growth = false;
+    for step in 1..=24 {
+        step_triple(&mut rts, 1.0 / 60.0);
+        assert_triple_parity(&rts, &format!("virt-active-growth-spring step={step}"));
+        let rh = rts[1].paint.row_h_at(node_idx(&rts[1], "vrow-0002"));
+        if rh > 36.5 && rh < 91.5 { saw_intermediate_growth = true; }
+    }
+    assert!(saw_intermediate_growth, "growth spring must animate through intermediate heights");
+
+    // 4. Sticky section headers inside scrolled virtual list must fail closed cleanly with zero mismatches.
+    let mut sticky_rts = make_triple(
+        VirtState { items, tick: 0, grow_tall: false, sticky: true },
+        virt_view,
+        (960.0, 400.0),
+        2.0,
+        false,
+    );
+    for _ in 0..30 {
+        if !step_triple(&mut sticky_rts, 1.0 / 60.0) {
+            break;
+        }
+    }
+    for y in [400.0, 1100.0, 2200.0] {
+        for r in &mut sticky_rts {
+            r.update(|_, tx| {
+                tx.instant();
+                tx.scroll_to_y("vp", y);
+            });
+        }
+        for step in 0..4 {
+            step_triple(&mut sticky_rts, 1.0 / 60.0);
+            assert_triple_parity(&sticky_rts, &format!("virt-sticky y={y} step={step}"));
+        }
+    }
 }

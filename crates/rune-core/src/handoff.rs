@@ -28,6 +28,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::atomic::AtomicI32;
+#[cfg(windows)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Environment variable naming the directory where a Rune process writes its atomic readiness
@@ -48,15 +50,13 @@ pub const CANONICAL_ENV_PREFIX: &str = "RUNE_UPDATE";
 /// strips them with [`without_relaunch_drops`] rather than keeping its own list.
 pub const RELAUNCH_DROPS: &[&str] = &["--window-script", "--inspect-socket"];
 
-/// `<sys/fcntl.h>`: `#define F_SETNOSIGPIPE 73` (omitted from `libc 0.2`).
-#[cfg(target_os = "macos")]
-const F_SETNOSIGPIPE: libc::c_int = 73;
-
 static ENTERED: AtomicBool = AtomicBool::new(false);
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 static READY_FD: AtomicI32 = AtomicI32::new(-1);
 static PREV_PID: AtomicU32 = AtomicU32::new(0);
 static UPDATE_WARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static WARMED_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static READY_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 /// Reads update-handoff environment variables while single-threaded at process startup, caches
@@ -260,6 +260,25 @@ pub fn is_update_warmed() -> bool {
         || crate::env::var_os("RUNE_UPDATE_WARMED").is_some_and(|v| v == "1")
 }
 
+/// Records the mapped base address of a Windows PE module already queued for standby
+/// `PrefetchVirtualMemory` in this process so `rune-update` skips prefetching it a second time.
+/// Returns `true` for the first caller that claims `base`.
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn mark_image_base_warmed(base: usize) -> bool {
+    base != 0
+        && WARMED_IMAGE_BASE
+            .compare_exchange(0, base, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+}
+
+/// Returns `true` if `base` was previously registered with [`mark_image_base_warmed`].
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn is_image_base_warmed(base: usize) -> bool {
+    base != 0 && WARMED_IMAGE_BASE.load(Ordering::Acquire) == base
+}
+
 /// Atomically takes and clears the previous process's PID recorded from `*_PREV_PID` (`0` if
 /// absent or already taken).
 pub fn take_prev_pid() -> u32 {
@@ -349,7 +368,7 @@ fn secure_handoff_fds(fd: libc::c_int, #[cfg(target_os = "linux")] wait_fd: Opti
             let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
         #[cfg(target_os = "macos")]
-        let _ = libc::fcntl(fd, F_SETNOSIGPIPE, 1);
+        let _ = libc::fcntl(fd, libc::F_SETNOSIGPIPE, 1);
         #[cfg(target_os = "linux")]
         if let Some(wfd) = wait_fd {
             let _ = libc::fcntl(wfd, libc::F_SETFD, libc::FD_CLOEXEC);
@@ -436,26 +455,60 @@ fn redirect_fd_to_devnull(target_fd: libc::c_int, cloexec: bool) -> bool {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(unsafe_code)]
 fn write_ready_byte(fd: libc::c_int, byte: u8) -> bool {
+    const MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(8);
+    const ERROR_EVENTS: libc::c_short = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+
     let buf = [byte];
-    let mut again_retries = 0u8;
+    let mut wait_started = None;
     loop {
         // SAFETY: `fd` is the owned readiness pipe write descriptor and `buf` is a 1-byte buffer.
         let n = unsafe { libc::write(fd, buf.as_ptr().cast(), 1) };
         if n == 1 {
             return true;
         }
-        if n < 0 {
-            match io::Error::last_os_error().raw_os_error() {
-                Some(libc::EINTR) => continue,
-                Some(libc::EAGAIN) if again_retries < 8 => {
-                    again_retries += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                    continue;
-                }
-                _ => return false,
-            }
+        if n >= 0 {
+            return false;
         }
-        return false;
+        match io::Error::last_os_error().raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EAGAIN) => {
+                let mut now = crate::time::now();
+                let started = *wait_started.get_or_insert(now);
+                let mut pollfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                loop {
+                    let remaining = MAX_WAIT.saturating_sub(now.saturating_duration_since(started));
+                    if remaining.is_zero() {
+                        return false;
+                    }
+                    let timeout_ms = remaining
+                        .as_nanos()
+                        .div_ceil(1_000_000)
+                        .clamp(1, i32::MAX as u128) as libc::c_int;
+                    pollfd.revents = 0;
+                    // SAFETY: `pollfd` is a valid 1-element `pollfd` referencing the owned open `fd`.
+                    let rc = unsafe { libc::poll(&raw mut pollfd, 1, timeout_ms) };
+                    if rc < 0 {
+                        if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                            now = crate::time::now();
+                            continue;
+                        }
+                        return false;
+                    }
+                    if rc == 0
+                        || (pollfd.revents & ERROR_EVENTS) != 0
+                        || (pollfd.revents & libc::POLLOUT) == 0
+                    {
+                        return false;
+                    }
+                    break;
+                }
+            }
+            _ => return false,
+        }
     }
 }
 
@@ -486,11 +539,36 @@ impl ReadyReceipt {
     }
 
     /// Writes the single-line JSON object (without trailing newline) to `out`.
+    #[inline]
     pub fn write_json(&self, out: &mut impl Write) -> io::Result<()> {
+        self.write_json_with_source_inner(out, None)
+    }
+
+    /// Writes the single-line JSON object (without trailing newline) to `out`, appending an
+    /// optional `"source"` field when `source` is `Some`.
+    #[inline]
+    pub fn write_json_with_source(
+        &self,
+        out: &mut impl Write,
+        source: Option<&str>,
+    ) -> io::Result<()> {
+        self.write_json_with_source_inner(out, source)
+    }
+
+    #[inline(never)]
+    fn write_json_with_source_inner(
+        &self,
+        out: &mut dyn Write,
+        source: Option<&str>,
+    ) -> io::Result<()> {
         write!(out, r#"{{"pid":{},"bundle_id":"#, self.pid)?;
         write_json_str(out, &self.bundle_id)?;
         write!(out, r#","ready_ms":{},"rune":"#, self.ready_ms)?;
         write_json_str(out, &self.rune_version)?;
+        if let Some(source) = source {
+            out.write_all(br#","source":"#)?;
+            write_json_str(out, source)?;
+        }
         out.write_all(b"}")
     }
 
@@ -523,45 +601,43 @@ impl ReadyReceipt {
     /// missing) through a temporary file renamed into place. Returns `None` when `dir` is `None`
     /// or empty.
     pub fn write_in(&self, dir: Option<&OsStr>) -> Option<io::Result<PathBuf>> {
+        self.write_in_with_source(dir, None)
+    }
+
+    /// Like [`Self::write_in`], appending an optional `"source"` field when `source` is `Some`.
+    pub fn write_in_with_source(
+        &self,
+        dir: Option<&OsStr>,
+        source: Option<&str>,
+    ) -> Option<io::Result<PathBuf>> {
         let dir = Path::new(dir.filter(|d| !d.is_empty())?);
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
-            let _ = dir;
+            let _ = (dir, source);
             Some(Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "filesystem readiness receipts are unsupported on browser wasm32",
             )))
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        Some(self.write_atomic(dir))
+        Some(self.write_atomic(dir, source))
     }
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    fn write_atomic(&self, dir: &Path) -> io::Result<PathBuf> {
+    fn write_atomic(&self, dir: &Path, source: Option<&str>) -> io::Result<PathBuf> {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(dir)?;
 
-        let name = self.file_name();
-        let path = dir.join(&name);
-        let temp = dir.join([".", name.as_str(), ".tmp"].concat());
-        let mut file = io::BufWriter::with_capacity(256, std::fs::File::create(&temp)?);
-        let write_res = (|| -> io::Result<()> {
-            self.write_json(&mut file)?;
-            file.write_all(b"\n")?;
-            file.flush()
-        })();
-        drop(file);
-        if let Err(err) = write_res {
-            std::fs::remove_file(&temp).ok();
-            return Err(err);
-        }
-        if let Err(err) = std::fs::rename(&temp, &path) {
-            std::fs::remove_file(&temp).ok();
-            return Err(err);
-        }
+        let path = dir.join(self.file_name());
+        crate::fs::write_atomic_with(&path, false, |file| {
+            let mut writer = io::BufWriter::with_capacity(256, file);
+            self.write_json_with_source(&mut writer, source)?;
+            writer.write_all(b"\n")?;
+            writer.flush()
+        })?;
         Ok(path)
     }
 }
@@ -665,8 +741,8 @@ pub fn is_inside_install_dir(candidate: &Path, install_dir: &Path) -> bool {
     target.len() >= base.len() && target[..base.len()] == base[..]
 }
 
-/// Writes `s` as an RFC 8259 JSON string literal without requiring `serde_json`.
-fn write_json_str(out: &mut impl Write, s: &str) -> io::Result<()> {
+/// Writes `s` as an RFC 8259 JSON string literal without requiring the optional `json` feature.
+fn write_json_str(out: &mut dyn Write, s: &str) -> io::Result<()> {
     out.write_all(b"\"")?;
     let bytes = s.as_bytes();
     let mut start = 0;

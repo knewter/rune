@@ -9,20 +9,20 @@ use crate::platform::embed_frame::{EmbedSurfaceEvent, OwedConfiguration};
 use crate::render::Renderer;
 use crate::runtime::{Env, RuntimeCore, Waker};
 use crate::time::Instant;
-use crate::tooling::{AppSpec, runtime_for_configured};
+use crate::app::{AppSpec, runtime_for_configured};
 
 use super::{AttachedSurface, EmbedError, LayerHost, LayerHostCore, LayerHostOptions};
 
 pub(crate) unsafe fn create_android_surface(
-    instance: &wgpu::Instance,
+    instance: &rune_gpu::Instance,
     native_window: *mut c_void,
-) -> Result<wgpu::Surface<'static>, String> {
-    use winit::raw_window_handle::{
+) -> Result<rune_gpu::Surface<'static>, String> {
+    use raw_window_handle::{
         AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle,
     };
     let window = NonNull::new(native_window)
         .ok_or_else(|| "null ANativeWindow pointer".to_owned())?;
-    let target = wgpu::SurfaceTargetUnsafe::RawHandle {
+    let target = rune_gpu::SurfaceTargetUnsafe::RawHandle {
         raw_display_handle: Some(RawDisplayHandle::Android(AndroidDisplayHandle::new())),
         raw_window_handle: RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(window)),
     };
@@ -108,7 +108,7 @@ impl LayerHostCore {
         // Drop any previous swapchain before creating a new surface.
         self.detach_surface();
         // The old window's last frames may still be on the GPU, and configuring the new surface
-        // waits for them (wgpu-core's `GpuWaitTimeout` on a PowerVR Pixel 10, inside Android's
+        // waits for them (a wait that timed out on a PowerVR Pixel 10, inside Android's
         // `surfaceCreated`): give them a bounded moment to land first.
         let _ = super::gpu_idle(&self.gpu.device);
         let (srgb_blend, wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency) = (
@@ -168,7 +168,7 @@ impl LayerHostCore {
             crate::window::rebuild_renderer_core(&self.gpu.device, &mut self.renderer, target_format, rt);
         }
         self.wide_color_depth = wide_color_depth;
-        self.surface = Some(AttachedSurface { surface: acquired.surface, config });
+        self.surface = Some(AttachedSurface { surface: acquired.surface, config, pending_resize_px: None });
         self.window = native_window as usize;
         self.presented = None;
         self.configuration = OwedConfiguration::default();

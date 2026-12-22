@@ -11,18 +11,15 @@
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
-
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags};
-use rustix::io::{Errno, retry_on_intr};
+use std::time::{Duration, Instant};
 
 use crate::model::UpdateError;
 
-use super::SwapHandle;
+use super::{SwapHandle, sys};
 
 /// Custom [`crate::fault::FaultSite::Custom`] key forcing `renameat2(RENAME_EXCHANGE)` to report
 /// `ENOSYS` so fallback strategies execute deterministically.
@@ -71,18 +68,13 @@ fn check_rollback_fault() -> Option<String> {
 }
 
 fn open_dir_nofollow(path: &Path) -> Result<OwnedFd, UpdateError> {
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    retry_on_intr(|| rustix::fs::open(path, flags, Mode::empty())).map_err(|e| {
-        UpdateError::io(format!(
-            "opening directory {}: {}",
-            path.display(),
-            io::Error::from(e)
-        ))
-    })
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    sys::open(path, flags, 0)
+        .map_err(|e| UpdateError::io(format!("opening directory {}: {e}", path.display())))
 }
 
 fn sync_dir_fd(fd: &OwnedFd) {
-    retry_on_intr(|| rustix::fs::fsync(fd)).ok();
+    sys::fsync(fd.as_fd()).ok();
 }
 
 fn split_parent_and_cname(path: &Path, label: &str) -> Result<(PathBuf, CString), UpdateError> {
@@ -120,11 +112,11 @@ fn try_exchange(
     a_name: &CStr,
     b_dir: &OwnedFd,
     b_name: &CStr,
-) -> Result<(), Errno> {
+) -> io::Result<()> {
     if check_custom_fault(FAULT_SWAP_EXCHANGE).is_some() {
-        return Err(Errno::NOSYS);
+        return Err(io::Error::from_raw_os_error(libc::ENOSYS));
     }
-    rustix::fs::renameat_with(a_dir, a_name, b_dir, b_name, RenameFlags::EXCHANGE)
+    sys::renameat_exchange(a_dir.as_fd(), a_name, b_dir.as_fd(), b_name)
 }
 
 fn copy_regular_backup(
@@ -133,32 +125,23 @@ fn copy_regular_backup(
     bak_name: &CStr,
     mode: u32,
 ) -> Result<(), UpdateError> {
-    rustix::fs::unlinkat(dir_fd, bak_name, AtFlags::empty()).ok();
-    let src_fd = retry_on_intr(|| {
-        rustix::fs::openat(
-            dir_fd,
-            src_name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-    })
-    .map_err(|e| {
-        UpdateError::io(format!(
-            "opening live file for backup: {}",
-            io::Error::from(e)
-        ))
-    })?;
+    sys::unlinkat(dir_fd.as_fd(), bak_name).ok();
+    let src_fd = sys::openat(
+        dir_fd.as_fd(),
+        src_name,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        0,
+    )
+    .map_err(|e| UpdateError::io(format!("opening live file for backup: {e}")))?;
     let mut src = File::from(src_fd);
 
-    let dst_fd = retry_on_intr(|| {
-        rustix::fs::openat(
-            dir_fd,
-            bak_name,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o600),
-        )
-    })
-    .map_err(|e| UpdateError::io(format!("creating backup file: {}", io::Error::from(e))))?;
+    let dst_fd = sys::openat(
+        dir_fd.as_fd(),
+        bak_name,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        0o600,
+    )
+    .map_err(|e| UpdateError::io(format!("creating backup file: {e}")))?;
     let mut dst = File::from(dst_fd);
 
     let res = (|| -> io::Result<()> {
@@ -176,7 +159,7 @@ fn copy_regular_backup(
     })();
     drop(dst);
     if let Err(err) = res {
-        rustix::fs::unlinkat(dir_fd, bak_name, AtFlags::empty()).ok();
+        sys::unlinkat(dir_fd.as_fd(), bak_name).ok();
         return Err(UpdateError::io(format!(
             "copying live backup failed: {err}"
         )));
@@ -192,42 +175,38 @@ pub fn swap(live_path: &Path, staged_path: &Path) -> Result<SwapHandle, UpdateEr
     let live_dir = open_dir_nofollow(&live_parent)?;
     let staged_dir = open_dir_nofollow(&staged_parent)?;
 
-    let staged_st = rustix::fs::statat(&staged_dir, &staged_cname, AtFlags::SYMLINK_NOFOLLOW)
-        .map_err(|e| {
-            UpdateError::io(format!(
-                "stat staged {}: {}",
-                staged_path.display(),
-                io::Error::from(e)
-            ))
-        })?;
-    let staged_ft = FileType::from_raw_mode(staged_st.st_mode);
-    if staged_ft != FileType::Directory && staged_ft != FileType::RegularFile {
+    let staged_st = sys::fstatat_nofollow(staged_dir.as_fd(), &staged_cname)
+        .map_err(|e| UpdateError::io(format!("stat staged {}: {e}", staged_path.display())))?;
+    let staged_is_dir = sys::is_dir(staged_st.st_mode);
+    let staged_is_reg = sys::is_regular(staged_st.st_mode);
+    if !staged_is_dir && !staged_is_reg {
         return Err(UpdateError::verification(format!(
             "staged bundle {} is neither a directory nor a regular file",
             staged_path.display()
         )));
     }
 
-    let live_st = match rustix::fs::statat(&live_dir, &live_cname, AtFlags::SYMLINK_NOFOLLOW) {
+    let live_st = match sys::fstatat_nofollow(live_dir.as_fd(), &live_cname) {
         Ok(st) => Some(st),
-        Err(Errno::NOENT) => None,
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => None,
         Err(e) => {
             return Err(UpdateError::io(format!(
-                "stat live {}: {}",
-                live_path.display(),
-                io::Error::from(e)
+                "stat live {}: {e}",
+                live_path.display()
             )));
         }
     };
 
     // Initial install when `live_path` does not exist yet.
     let Some(live_st) = live_st else {
-        rustix::fs::renameat(&staged_dir, &staged_cname, &live_dir, &live_cname).map_err(|e| {
-            UpdateError::handoff(format!(
-                "initial rename into {}: {}",
-                live_path.display(),
-                io::Error::from(e)
-            ))
+        sys::renameat(
+            staged_dir.as_fd(),
+            &staged_cname,
+            live_dir.as_fd(),
+            &live_cname,
+        )
+        .map_err(|e| {
+            UpdateError::handoff(format!("initial rename into {}: {e}", live_path.display()))
         })?;
         sync_dir_fd(&live_dir);
         sync_dir_fd(&staged_dir);
@@ -249,8 +228,9 @@ pub fn swap(live_path: &Path, staged_path: &Path) -> Result<SwapHandle, UpdateEr
         )));
     }
 
-    let live_ft = FileType::from_raw_mode(live_st.st_mode);
-    if live_ft != staged_ft {
+    if sys::is_dir(live_st.st_mode) != staged_is_dir
+        || sys::is_regular(live_st.st_mode) != staged_is_reg
+    {
         return Err(UpdateError::verification(format!(
             "bundle type mismatch between {} and {}",
             live_path.display(),
@@ -263,7 +243,7 @@ pub fn swap(live_path: &Path, staged_path: &Path) -> Result<SwapHandle, UpdateEr
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "bundle".to_owned());
 
-    if staged_ft == FileType::Directory {
+    if staged_is_dir {
         match try_exchange(&staged_dir, &staged_cname, &live_dir, &live_cname) {
             Ok(()) => {
                 sync_dir_fd(&live_dir);
@@ -275,11 +255,14 @@ pub fn swap(live_path: &Path, staged_path: &Path) -> Result<SwapHandle, UpdateEr
                     strategy: "dir_rename_exchange",
                 });
             }
-            Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {}
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+                ) => {}
             Err(e) => {
                 return Err(UpdateError::handoff(format!(
-                    "dir RENAME_EXCHANGE failed: {}",
-                    io::Error::from(e)
+                    "dir RENAME_EXCHANGE failed: {e}"
                 )));
             }
         }
@@ -294,20 +277,26 @@ pub fn swap(live_path: &Path, staged_path: &Path) -> Result<SwapHandle, UpdateEr
                 backup_path.display()
             )));
         }
-        rustix::fs::renameat(&live_dir, &live_cname, &live_dir, &bak_cname).map_err(|e| {
-            UpdateError::handoff(format!(
-                "moving live directory aside failed: {}",
-                io::Error::from(e)
-            ))
-        })?;
+        sys::renameat(live_dir.as_fd(), &live_cname, live_dir.as_fd(), &bak_cname).map_err(
+            |e| UpdateError::handoff(format!("moving live directory aside failed: {e}")),
+        )?;
         let place_res = if let Some(msg) = check_custom_fault(FAULT_SWAP_THREE_STEP_PLACE_NEW) {
             Err(io::Error::other(msg))
         } else {
-            rustix::fs::renameat(&staged_dir, &staged_cname, &live_dir, &live_cname)
-                .map_err(io::Error::from)
+            sys::renameat(
+                staged_dir.as_fd(),
+                &staged_cname,
+                live_dir.as_fd(),
+                &live_cname,
+            )
         };
         if let Err(err) = place_res {
-            return match rustix::fs::renameat(&live_dir, &bak_cname, &live_dir, &live_cname) {
+            return match sys::renameat(
+                live_dir.as_fd(),
+                &bak_cname,
+                live_dir.as_fd(),
+                &live_cname,
+            ) {
                 Ok(()) => {
                     sync_dir_fd(&live_dir);
                     Err(UpdateError::handoff(format!(
@@ -315,8 +304,7 @@ pub fn swap(live_path: &Path, staged_path: &Path) -> Result<SwapHandle, UpdateEr
                     )))
                 }
                 Err(rb_err) => Err(UpdateError::handoff(format!(
-                    "placing staged directory failed ({err}); restore also failed ({})",
-                    io::Error::from(rb_err)
+                    "placing staged directory failed ({err}); restore also failed ({rb_err})"
                 ))),
             };
         }
@@ -342,11 +330,14 @@ pub fn swap(live_path: &Path, staged_path: &Path) -> Result<SwapHandle, UpdateEr
                 strategy: "rename_exchange",
             });
         }
-        Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {}
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+            ) => {}
         Err(e) => {
             return Err(UpdateError::handoff(format!(
-                "file RENAME_EXCHANGE failed: {}",
-                io::Error::from(e)
+                "file RENAME_EXCHANGE failed: {e}"
             )));
         }
     }
@@ -358,18 +349,22 @@ pub fn swap(live_path: &Path, staged_path: &Path) -> Result<SwapHandle, UpdateEr
     let link_ok = if check_custom_fault(FAULT_SWAP_HARDLINK_BACKUP).is_some() {
         false
     } else {
-        rustix::fs::unlinkat(&staged_dir, &bak_cname, AtFlags::empty()).ok();
-        rustix::fs::linkat(
-            &live_dir,
+        sys::unlinkat(staged_dir.as_fd(), &bak_cname).ok();
+        sys::linkat(
+            live_dir.as_fd(),
             &live_cname,
-            &staged_dir,
+            staged_dir.as_fd(),
             &bak_cname,
-            AtFlags::empty(),
         )
         .is_ok()
     };
     if link_ok {
-        match rustix::fs::renameat(&staged_dir, &staged_cname, &live_dir, &live_cname) {
+        match sys::renameat(
+            staged_dir.as_fd(),
+            &staged_cname,
+            live_dir.as_fd(),
+            &live_cname,
+        ) {
             Ok(()) => {
                 sync_dir_fd(&live_dir);
                 sync_dir_fd(&staged_dir);
@@ -381,22 +376,23 @@ pub fn swap(live_path: &Path, staged_path: &Path) -> Result<SwapHandle, UpdateEr
                 });
             }
             Err(e) => {
-                rustix::fs::unlinkat(&staged_dir, &bak_cname, AtFlags::empty()).ok();
-                return Err(UpdateError::handoff(format!(
-                    "linkat_renameat failed: {}",
-                    io::Error::from(e)
-                )));
+                sys::unlinkat(staged_dir.as_fd(), &bak_cname).ok();
+                return Err(UpdateError::handoff(format!("linkat_renameat failed: {e}")));
             }
         }
     }
 
     // 3) Copy-backup-before-rename fallback (FAT/exFAT without RENAME_EXCHANGE or linkat).
     copy_regular_backup(&live_dir, &live_cname, &bak_cname, live_st.st_mode)?;
-    if let Err(e) = rustix::fs::renameat(&staged_dir, &staged_cname, &live_dir, &live_cname) {
-        rustix::fs::unlinkat(&live_dir, &bak_cname, AtFlags::empty()).ok();
+    if let Err(e) = sys::renameat(
+        staged_dir.as_fd(),
+        &staged_cname,
+        live_dir.as_fd(),
+        &live_cname,
+    ) {
+        sys::unlinkat(live_dir.as_fd(), &bak_cname).ok();
         return Err(UpdateError::handoff(format!(
-            "copy_backup_renameat failed: {}",
-            io::Error::from(e)
+            "copy_backup_renameat failed: {e}"
         )));
     }
     sync_dir_fd(&live_dir);
@@ -474,19 +470,13 @@ pub fn rollback(handle: &SwapHandle) -> Result<(), UpdateError> {
             let (bak_parent, bak_cname) =
                 split_parent_and_cname(&handle.backup_path, "backup_path")?;
             let bak_dir = open_dir_nofollow(&bak_parent)?;
-            rustix::fs::renameat_with(
-                &bak_dir,
+            sys::renameat_exchange(
+                bak_dir.as_fd(),
                 &bak_cname,
-                &live_dir,
+                live_dir.as_fd(),
                 &live_cname,
-                RenameFlags::EXCHANGE,
             )
-            .map_err(|e| {
-                UpdateError::handoff(format!(
-                    "rollback RENAME_EXCHANGE failed: {}",
-                    io::Error::from(e)
-                ))
-            })?;
+            .map_err(|e| UpdateError::handoff(format!("rollback RENAME_EXCHANGE failed: {e}")))?;
             sync_dir_fd(&live_dir);
             sync_dir_fd(&bak_dir);
         }
@@ -497,19 +487,25 @@ pub fn rollback(handle: &SwapHandle) -> Result<(), UpdateError> {
                 split_parent_and_cname(&handle.backup_path, "backup_path")?;
             let staged_dir = open_dir_nofollow(&staged_parent)?;
             let bak_dir = open_dir_nofollow(&bak_parent)?;
-            rustix::fs::renameat(&live_dir, &live_cname, &staged_dir, &staged_cname).map_err(
-                |e| {
-                    UpdateError::handoff(format!(
-                        "rollback moving failed live dir aside failed: {}",
-                        io::Error::from(e)
-                    ))
-                },
-            )?;
-            rustix::fs::renameat(&bak_dir, &bak_cname, &live_dir, &live_cname).map_err(|e| {
+            sys::renameat(
+                live_dir.as_fd(),
+                &live_cname,
+                staged_dir.as_fd(),
+                &staged_cname,
+            )
+            .map_err(|e| {
                 UpdateError::handoff(format!(
-                    "rollback restoring backup dir failed: {}",
-                    io::Error::from(e)
+                    "rollback moving failed live dir aside failed: {e}"
                 ))
+            })?;
+            sys::renameat(
+                bak_dir.as_fd(),
+                &bak_cname,
+                live_dir.as_fd(),
+                &live_cname,
+            )
+            .map_err(|e| {
+                UpdateError::handoff(format!("rollback restoring backup dir failed: {e}"))
             })?;
             sync_dir_fd(&live_dir);
             sync_dir_fd(&staged_dir);
@@ -518,12 +514,14 @@ pub fn rollback(handle: &SwapHandle) -> Result<(), UpdateError> {
             let (bak_parent, bak_cname) =
                 split_parent_and_cname(&handle.backup_path, "backup_path")?;
             let bak_dir = open_dir_nofollow(&bak_parent)?;
-            rustix::fs::renameat(&bak_dir, &bak_cname, &live_dir, &live_cname).map_err(|e| {
-                UpdateError::handoff(format!(
-                    "rollback rename failed ({}): {}",
-                    handle.strategy,
-                    io::Error::from(e)
-                ))
+            sys::renameat(
+                bak_dir.as_fd(),
+                &bak_cname,
+                live_dir.as_fd(),
+                &live_cname,
+            )
+            .map_err(|e| {
+                UpdateError::handoff(format!("rollback rename failed ({}): {e}", handle.strategy))
             })?;
             sync_dir_fd(&live_dir);
             sync_dir_fd(&bak_dir);
@@ -532,14 +530,13 @@ pub fn rollback(handle: &SwapHandle) -> Result<(), UpdateError> {
             let (staged_parent, staged_cname) =
                 split_parent_and_cname(&handle.staged_path, "staged_path")?;
             let staged_dir = open_dir_nofollow(&staged_parent)?;
-            rustix::fs::renameat(&live_dir, &live_cname, &staged_dir, &staged_cname).map_err(
-                |e| {
-                    UpdateError::handoff(format!(
-                        "rollback initial rename failed: {}",
-                        io::Error::from(e)
-                    ))
-                },
-            )?;
+            sys::renameat(
+                live_dir.as_fd(),
+                &live_cname,
+                staged_dir.as_fd(),
+                &staged_cname,
+            )
+            .map_err(|e| UpdateError::handoff(format!("rollback initial rename failed: {e}")))?;
             sync_dir_fd(&live_dir);
             sync_dir_fd(&staged_dir);
         }
@@ -552,8 +549,17 @@ pub fn rollback(handle: &SwapHandle) -> Result<(), UpdateError> {
     Ok(())
 }
 
-/// Polls `$RUNE_READY_DIR/<bundle_id>.<pid>` until a valid JSON readiness receipt matching `pid`
-/// and `bundle_id` appears, returning its raw JSON payload or timing out after `timeout`.
+#[allow(clippy::disallowed_methods)] // `local-tx` does not depend on `rune-core`
+fn monotonic_now() -> Instant {
+    Instant::now()
+}
+
+/// Waits for `$RUNE_READY_DIR/<bundle_id>.<pid>` until a valid JSON readiness receipt matching
+/// `pid` and `bundle_id` appears, returning its raw JSON payload or timing out after `timeout`.
+///
+/// Uses a non-blocking `inotify` directory watch armed before the initial read when `ready_dir`
+/// can be watched, falling back to a bounded 10 ms sleep if `ready_dir` does not exist yet or
+/// `inotify` is unavailable or invalidated.
 pub fn verify_ready_receipt(
     ready_dir: &Path,
     bundle_id: &str,
@@ -562,25 +568,186 @@ pub fn verify_ready_receipt(
 ) -> Result<String, UpdateError> {
     let safe_id = bundle_id.replace(['/', '\\'], "_");
     let receipt_path = ready_dir.join(format!("{safe_id}.{pid}"));
-    let max_ms = timeout.as_millis().min(u64::MAX as u128) as u64;
-    let mut waited_ms: u64 = 0;
+    // Arm the watch before the first read so a receipt written between the read and
+    // `inotify_add_watch` cannot be missed.
+    let mut watch = if timeout.is_zero() {
+        None
+    } else {
+        sys::InotifyDirWatch::new(ready_dir)
+    };
+    let start = monotonic_now();
 
     loop {
         if let Ok(text) = fs::read_to_string(&receipt_path)
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(text.trim())
-            && val.get("pid").and_then(|v| v.as_u64()) == Some(u64::from(pid))
-            && val.get("bundle_id").and_then(|v| v.as_str()) == Some(bundle_id)
+            && let Ok(doc) = rune_json::parse(text.trim())
+            && doc.root().get("pid").and_then(rune_json::Node::as_u64) == Some(u64::from(pid))
+            && doc.root().get("bundle_id").and_then(rune_json::Node::as_str) == Some(bundle_id)
         {
             return Ok(text.trim().to_owned());
         }
-        if waited_ms >= max_ms {
+        let rem = timeout.saturating_sub(monotonic_now().saturating_duration_since(start));
+        if rem.is_zero() {
             return Err(UpdateError::verification(format!(
                 "timed out waiting for readiness receipt {}",
                 receipt_path.display()
             )));
         }
-        let step = (max_ms - waited_ms).min(10);
-        std::thread::sleep(Duration::from_millis(step));
-        waited_ms = waited_ms.saturating_add(step);
+        if let Some(active) = watch.as_ref() {
+            if !active.wait(rem) {
+                watch = None;
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(10).min(rem));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    use super::{monotonic_now, sys, verify_ready_receipt};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_ready_dir(tag: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "rune-update-ready-{tag}-{}-{seq}",
+            std::process::id()
+        ))
+    }
+
+    fn receipt_json(pid: u32, bundle_id: &str) -> String {
+        format!(r#"{{"pid":{pid},"bundle_id":"{bundle_id}"}}"#)
+    }
+
+    #[test]
+    fn inotify_watch_rejects_nul_and_missing_dir() {
+        let nul_path = Path::new(OsStr::from_bytes(b"ready\0dir"));
+        assert!(sys::InotifyDirWatch::new(nul_path).is_none());
+        let missing = temp_ready_dir("missing-watch");
+        fs::remove_dir_all(&missing).ok();
+        assert!(sys::InotifyDirWatch::new(&missing).is_none());
+    }
+
+    #[test]
+    fn verify_ready_receipt_zero_timeout_checks_once() {
+        let dir = temp_ready_dir("zero");
+        fs::create_dir_all(&dir).unwrap();
+        let pid = std::process::id();
+        assert!(verify_ready_receipt(&dir, "app.test", pid, Duration::ZERO).is_err());
+
+        let payload = receipt_json(pid, "app.test");
+        fs::write(dir.join(format!("app.test.{pid}")), &payload).unwrap();
+        let got = verify_ready_receipt(&dir, "app.test", pid, Duration::ZERO).unwrap();
+        assert_eq!(got, payload);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn verify_ready_receipt_wakes_on_delayed_atomic_rename() {
+        let dir = temp_ready_dir("rename");
+        fs::create_dir_all(&dir).unwrap();
+        let pid = std::process::id();
+        let payload = receipt_json(pid, "app.test");
+        let writer_dir = dir.clone();
+        let writer_payload = payload.clone();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            let tmp = writer_dir.join(format!(".app.test.{pid}.tmp"));
+            fs::write(&tmp, writer_payload).unwrap();
+            fs::rename(&tmp, writer_dir.join(format!("app.test.{pid}"))).unwrap();
+        });
+
+        let got = verify_ready_receipt(&dir, "app.test", pid, Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+        assert_eq!(got, payload);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn verify_ready_receipt_waits_for_valid_payload_after_partial_write() {
+        let dir = temp_ready_dir("partial");
+        fs::create_dir_all(&dir).unwrap();
+        let pid = std::process::id();
+        let path = dir.join(format!("app.test.{pid}"));
+        fs::write(&path, r#"{"pid":"#).unwrap();
+        let payload = receipt_json(pid, "app.test");
+        let writer_payload = payload.clone();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            fs::write(&path, writer_payload).unwrap();
+        });
+
+        let got = verify_ready_receipt(&dir, "app.test", pid, Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+        assert_eq!(got, payload);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn verify_ready_receipt_falls_back_when_dir_created_late() {
+        let dir = temp_ready_dir("late-dir");
+        fs::remove_dir_all(&dir).ok();
+        let pid = std::process::id();
+        let payload = receipt_json(pid, "app.test");
+        let writer_dir = dir.clone();
+        let writer_payload = payload.clone();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            fs::create_dir_all(&writer_dir).unwrap();
+            fs::write(writer_dir.join(format!("app.test.{pid}")), writer_payload).unwrap();
+        });
+
+        let got = verify_ready_receipt(&dir, "app.test", pid, Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+        assert_eq!(got, payload);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn verify_ready_receipt_handles_replaced_dir() {
+        let dir = temp_ready_dir("replaced");
+        fs::create_dir_all(&dir).unwrap();
+        let pid = std::process::id();
+        let payload = receipt_json(pid, "app.test");
+        let writer_dir = dir.clone();
+        let writer_payload = payload.clone();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            fs::remove_dir_all(&writer_dir).unwrap();
+            fs::create_dir_all(&writer_dir).unwrap();
+            fs::write(writer_dir.join(format!("app.test.{pid}")), writer_payload).unwrap();
+        });
+
+        let got = verify_ready_receipt(&dir, "app.test", pid, Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+        assert_eq!(got, payload);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn verify_ready_receipt_times_out_when_missing() {
+        let dir = temp_ready_dir("timeout");
+        fs::create_dir_all(&dir).unwrap();
+        let t0 = monotonic_now();
+        let err =
+            verify_ready_receipt(&dir, "app.test", std::process::id(), Duration::from_millis(30))
+                .unwrap_err();
+        let elapsed = monotonic_now().saturating_duration_since(t0);
+        assert!(
+            err.to_string()
+                .contains("timed out waiting for readiness receipt"),
+            "unexpected error: {err}"
+        );
+        assert!(elapsed >= Duration::from_millis(20), "elapsed: {elapsed:?}");
+        fs::remove_dir_all(&dir).ok();
     }
 }

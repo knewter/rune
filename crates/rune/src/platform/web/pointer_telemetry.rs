@@ -1,5 +1,6 @@
 //! Thin `wasm_bindgen` bridge reading W3C Pointer Events Level 3 telemetry captured in `bridge.js`.
 
+use crate::platform::web::app::WebAppExt as _;
 use wasm_bindgen::{JsValue, prelude::*};
 
 use super::app::WebApp;
@@ -35,7 +36,7 @@ pub(super) fn take_cursor(handle: &JsValue, is_move: bool, zoom: f32) -> Option<
 pub(super) fn take_touch(
     handle: &JsValue,
     id: f64,
-    phase: winit::event::TouchPhase,
+    phase: rune_window::event::TouchPhase,
     zoom: f32,
 ) -> (f64, Option<PointerTelemetry>) {
     let mut buf = [f64::NAN; TELEMETRY_LEN];

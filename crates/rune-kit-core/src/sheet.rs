@@ -8,9 +8,8 @@
 //! every menu it has into a sheet in one place.
 
 use std::cell::Cell;
-use std::rc::Rc;
 
-use rune::{Drag, El, Phase, Transition, Tx, col, el, row, text};
+use rune::{DragHandler, El, Phase, Transition, Tx, TxHandler, col, el, row, text};
 use rune_motion::Edge;
 
 use crate::Kit;
@@ -51,13 +50,7 @@ pub struct Sheet {
     open: bool,
     insets: [f32; 4],
     focus_return: Option<String>,
-    close: Option<Close>,
-}
-
-struct Close {
-    scrim: Box<dyn FnOnce(El) -> El>,
-    modal: Box<dyn FnOnce(El) -> El>,
-    grab: Box<dyn FnOnce(El) -> El>,
+    close: Option<TxHandler>,
 }
 
 impl Sheet {
@@ -114,22 +107,12 @@ impl Sheet {
     }
     /// Like [`Self::on_close`], also passing the change's [`Tx`], so closing can move focus or
     /// land at once in the same commit.
-    pub fn on_close_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        let (outside, escape, drag) = {
-            let f = Rc::new(f);
-            (f.clone(), f.clone(), f)
-        };
-        self.close = Some(Close {
-            scrim: Box::new(move |e| e.on_press(move |s: &mut S, tx: &mut Tx| outside(s, tx))),
-            modal: Box::new(move |e| e.modal_tx(true, move |s: &mut S, tx: &mut Tx| escape(s, tx))),
-            grab: Box::new(move |e| {
-                e.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
-                    if d.phase == Phase::Up && !d.cancelled() && d.dy >= DISMISS_TRAVEL {
-                        drag(s, tx);
-                    }
-                })
-            }),
-        });
+    pub fn on_close_tx<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.on_close_handler(TxHandler::new(f))
+    }
+    /// Like [`Self::on_close_tx`], from a handler already made (a menu's own close request).
+    pub fn on_close_handler(mut self, close: TxHandler) -> Self {
+        self.close = Some(close);
         self
     }
 
@@ -141,16 +124,20 @@ impl Sheet {
         let c = &k.c;
         let [top, right, bottom, left] = self.insets;
         // The grabber: a pill a finger drags down, in a band tall enough to take hold of.
-        let grabber = (close.grab)(
-            row()
-                .key("grabber")
-                .role("none")
-                .w_full()
-                .h(24.0)
-                .center()
-                .child(el().size(32.0, 4.0).radius(2.0).fill(c.border_base))
-                .a11y_hidden(),
-        );
+        let drag = close.clone();
+        let grabber = row()
+            .key("grabber")
+            .role("none")
+            .w_full()
+            .h(24.0)
+            .center()
+            .child(el().size(32.0, 4.0).radius(2.0).fill(c.border_base))
+            .a11y_hidden()
+            .on_drag_handler(DragHandler::from_erased(move |s, d, tx| {
+                if d.phase == Phase::Up && !d.cancelled() && d.dy >= DISMISS_TRAVEL {
+                    drag.call(s, tx);
+                }
+            }));
         let mut head = col().key("head").w_full().child(grabber);
         if let Some(title) = &self.title {
             head = head.child(
@@ -186,8 +173,8 @@ impl Sheet {
         if let Some(key) = self.focus_return {
             panel = panel.focus_return(key);
         }
-        let panel = (close.modal)(panel);
-        layer.push((close.scrim)(
+        let panel = panel.modal_handler(true, close.clone());
+        layer.push(
             el().key(scrim_key(&self.key))
                 .role("none")
                 .absolute(0.0, 0.0)
@@ -196,8 +183,9 @@ impl Sheet {
                 .fill(c.scrim)
                 .transition(Transition::opacity())
                 .token_motion(k.motion.overlay)
-                .a11y_hidden(),
-        ));
+                .a11y_hidden()
+                .on_press(close),
+        );
         layer.push(
             col().key(format!("{}-layer", self.key))
                 .absolute(0.0, 0.0)

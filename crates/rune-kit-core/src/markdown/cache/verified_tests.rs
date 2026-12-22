@@ -6,7 +6,7 @@ use rune::{Env, Key, KeyEvent, Mods, Runtime, col};
 use super::super::key::{HASHED_SRC_BYTES, PREFIX_COMPARED_BYTES, SOURCE_COPIED_BYTES};
 use super::super::ref_def::REF_DEF_SCAN_BYTES;
 use super::super::{
-    PARSES, STREAMS, bytes, doc_cached_verified, stream_cached_verified, stream_cached_with_meta,
+    CACHE, PARSES, STREAMS, bytes, doc_cached_verified, stream_cached_verified, stream_cached_with_meta,
     stream_cached_with_transform,
 };
 use super::{MAX_VERIFIED_ENTRIES, StreamResolution, VerifiedCache, VerifiedEntry, VerifiedSlotKey, resolve_stream};
@@ -520,7 +520,7 @@ fn streaming_newline_variants_copy_source_selection_and_input_transform() {
 
     // 2. Non-streaming `doc_cached_verified` + `Markdown::from_shared(Arc<str>)` parity.
     let shared: Arc<str> = Arc::from("# Shared\n\nParagraph with [link](https://example.com) and `code`.");
-    let (dd, dm, _) =
+    let (dd, dm, _, _) =
         doc_cached_verified(&shared, StreamSourceKey::new(0xC42A_0041, 1, shared.len()), dialect, None, false);
     assert_doc_matches_whole(&dd, &dm, &shared, dialect, false, None);
 
@@ -643,7 +643,7 @@ fn verified_cache_bounds_active_rest_eviction_and_exact_gauge_accounting() {
     let dialect = Dialect::default();
     let make_entry = |src: &str, epoch: u64| -> VerifiedEntry {
         let parsed =
-            super::super::parse_full(src, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None);
+            super::super::parse_full(src, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None, true);
         VerifiedEntry { epoch, len: src.len(), parsed, backing: None }
     };
 
@@ -722,22 +722,23 @@ fn verified_cache_rest_and_trim_shrink_buffer_slack_while_keeping_active_entries
     let dialect = Dialect::default();
     let mut cache = VerifiedCache::new(MAX_VERIFIED_ENTRIES, 4 << 20);
 
-    // Seed 12 cold streams to expand the hash table.
-    for i in 0..12u64 {
+    // Seed 15 cold streams (above `hash_usable_cap`'s 14-slot floor, leaving room for 1 live
+    // stream inside `MAX_VERIFIED_ENTRIES = 16`) so the table expands to 32 buckets before rest.
+    for i in 0..15u64 {
         let s = format!("# Cold {i}\n\nParagraph {i}.");
         let parsed =
-            super::super::parse_full(&s, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None);
+            super::super::parse_full(&s, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None, true);
         let sk = VerifiedSlotKey { source_id: 1000 + i, dialect, transform_id: None };
         cache.insert(sk, VerifiedEntry { epoch: 1, len: s.len(), parsed, backing: None });
     }
     let cap_before = cache.capacity();
 
-    // Advance commit so the 12 cold streams are no longer live, then insert 1 live stream with
+    // Advance commit so the 15 cold streams are no longer live, then insert 1 live stream with
     // deliberate spare Vec + EpochBacking capacity (simulating geometric streaming growth).
     commit();
     let live_src = "# Active Stream\n\nStill visible at rest.";
     let mut parsed =
-        super::super::parse_full(live_src, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None);
+        super::super::parse_full(live_src, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None, true);
     Rc::get_mut(&mut parsed.doc.0).unwrap().reserve(512);
     Rc::get_mut(&mut parsed.doc.4).unwrap().reserve(512);
     Rc::get_mut(&mut parsed.meta).unwrap().reserve(512);
@@ -754,7 +755,7 @@ fn verified_cache_rest_and_trim_shrink_buffer_slack_while_keeping_active_entries
     cache.insert(live_sk, live_entry_init);
     assert_eq!(cache.bytes(), cache.gauge_bytes());
 
-    // `rest()` drops the 12 cold streams, shrinks the map AND the surviving entry's own vector
+    // `rest()` drops the 15 cold streams, shrinks the map AND the surviving entry's own vector
     // and backing capacities, preserves `CopySourceSnap`, and keeps byte + gauge accounting exact.
     cache.rest();
     assert_eq!(cache.len(), 1, "active entry must stay warm on rest()");
@@ -780,7 +781,7 @@ fn verified_cache_rest_and_trim_shrink_buffer_slack_while_keeping_active_entries
     // `SWEEP_INTERVAL` commits while keeping the entry warm and gauge accounting exact.
     let quiet_src = "# Quiet Stream\n\nFinished streaming but still within TTL.";
     let mut q_parsed =
-        super::super::parse_full(quiet_src, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None);
+        super::super::parse_full(quiet_src, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None, true);
     Rc::get_mut(&mut q_parsed.doc.0).unwrap().reserve(512);
     Rc::get_mut(&mut q_parsed.doc.4).unwrap().reserve(512);
     Rc::get_mut(&mut q_parsed.meta).unwrap().reserve(512);
@@ -832,7 +833,7 @@ fn verified_cache_wall_clock_trim_evicts_abandoned_trims_quiet_slack_and_protect
         let dialect = Dialect::default();
         let make_entry = |src: &str, reserve: usize| -> (VerifiedEntry, Option<CopySourceSnap>) {
             let mut parsed =
-                super::super::parse_full(src, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None);
+                super::super::parse_full(src, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None, true);
             let (backing, snap) = if reserve > 0 {
                 Rc::get_mut(&mut parsed.doc.0).unwrap().reserve(reserve);
                 Rc::get_mut(&mut parsed.meta).unwrap().reserve(reserve);
@@ -908,4 +909,61 @@ fn verified_cache_wall_clock_trim_evicts_abandoned_trims_quiet_slack_and_protect
     })
     .join()
     .unwrap();
+}
+
+#[test]
+fn doc_cached_verified_populates_chunks_and_skips_trailing_block() {
+    let dialect = Dialect::default();
+    let make_paras = |range: std::ops::Range<usize>, tag: &str| -> String {
+        range.map(|i| format!("{tag}{i:04} paragraph body.\n\n")).collect()
+    };
+
+    // 1. Small documents (<= LEAF_SIZE) leave `ChunkIndex` empty without allocating.
+    let small = make_paras(0..5, "VSmall");
+    let (_, _, small_chunks, _) =
+        doc_cached_verified(&small, StreamSourceKey::new(0xC42A_0090, 1, small.len()), dialect, None, false);
+    assert!(small_chunks.leaves().is_empty());
+
+    // 2. 33 blocks -> 1 settled leaf (0..32); verified append to 65 -> 2 leaves, zero prefix compare/copy.
+    let mut buf = AppendableSource::with_text(0xC42A_0091, &make_paras(0..33, "VChunk"));
+    let (doc1, meta1, chunks1, _) = doc_cached_verified(buf.as_str(), buf.stream_key(), dialect, None, false);
+    assert_eq!(doc1.0.len(), 33);
+    assert_eq!(chunks1.leaves().len(), 1);
+    assert_doc_matches_whole(&doc1, &meta1, buf.as_str(), dialect, false, None);
+
+    let before = snap_counters();
+    buf.append(&make_paras(33..65, "VChunk"));
+    let (doc2, meta2, chunks2, _) = doc_cached_verified(buf.as_str(), buf.stream_key(), dialect, None, false);
+    let counts = diff_counters(before, snap_counters());
+    assert_eq!(counts.prefix_compared, 0);
+    assert_eq!(counts.source_copied, 0);
+    assert_eq!(doc2.0.len(), 65);
+    assert_eq!(chunks2.leaves().len(), 2);
+    assert_doc_matches_whole(&doc2, &meta2, buf.as_str(), dialect, false, None);
+
+    // Late reference definition falls back to full parse and resyncs chunks cleanly.
+    buf.append("[late-ref]: https://verified-chunks.example.test\n");
+    let (doc3, meta3, chunks3, _) = doc_cached_verified(buf.as_str(), buf.stream_key(), dialect, None, false);
+    assert_eq!(chunks3.leaves().len(), 2);
+    assert_doc_matches_whole(&doc3, &meta3, buf.as_str(), dialect, false, None);
+
+    // 3. Unclosed trailing code fence stays outside settled leaves and matches `parse_doc_with`.
+    let mut unclosed = make_paras(0..32, "VOpen");
+    unclosed.push_str("```rust\nfn unclosed_tail() {\n");
+    let (ud, um, uc, _) =
+        doc_cached_verified(&unclosed, StreamSourceKey::new(0xC42A_0092, 1, unclosed.len()), dialect, None, false);
+    assert_eq!(ud.0.len(), 33);
+    assert_eq!(uc.leaves().len(), 1);
+    assert_doc_matches_whole(&ud, &um, &unclosed, dialect, false, None);
+
+    // 4. Adopting an unkeyed `CACHE.docs` hit populates chunks on the verified copy without mutating `CACHE.docs`.
+    let warm = make_paras(0..35, "VWarm");
+    assert_eq!(crate::markdown::parse_cached(&warm).len(), 35);
+    let (wd, wm, wc, _) =
+        doc_cached_verified(&warm, StreamSourceKey::new(0xC42A_0093, 1, warm.len()), dialect, None, false);
+    assert_eq!(wc.leaves().len(), 1);
+    assert_doc_matches_whole(&wd, &wm, &warm, dialect, false, None);
+    CACHE.with_borrow(|c| {
+        assert!(c.peek(&warm, dialect).expect("warm docs entry").chunks.leaves().is_empty());
+    });
 }

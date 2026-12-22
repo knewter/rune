@@ -705,6 +705,17 @@ export function replaceUrl(url) {
     return updateHistory(url, true);
 }
 
+// Steps back one entry in browser history via `history.back()`.
+export function historyBack() {
+    const hist = globalThis.window?.history ?? globalThis.history;
+    if (!hist || typeof hist.back !== 'function') return;
+    try {
+        hist.back();
+    } catch {
+        // Ignore sandboxed or unavailable history rejections cleanly.
+    }
+}
+
 // Synchronizes active `watchLocation` deduplication state with the current `window.location.href`
 // (e.g. after `App::same_tab_router` mutated `history` directly) and returns it.
 export function syncLocation() {
@@ -713,30 +724,38 @@ export function syncLocation() {
     return href;
 }
 
-// Subscribes to `popstate` and `hashchange` on `window`, deduplicating consecutive identical URLs
-// (such as a browser firing both `popstate` and `hashchange` for one hash navigation). Returns a
-// dispose callback that removes both listeners.
+// Subscribes to `popstate` and `hashchange` on `window`. Every non-empty `popstate` is forwarded
+// with `isPopstate = true` even when the URL string is unchanged (for same-URL modal Back-guards),
+// while `hashchange` is deduplicated against `lastHref` (so a `popstate` + `hashchange` pair for
+// one hash navigation delivers once). Returns a dispose callback that removes both listeners.
 export function watchLocation(callback) {
     let disposed = false;
     let lastHref = currentUrl();
     const sync = href => { lastHref = href; };
     locationWatchers.add(sync);
-    const notify = () => {
+    const onPopstate = () => {
+        if (disposed) return;
+        const href = currentUrl();
+        if (!href) return;
+        lastHref = href;
+        callback(href, true);
+    };
+    const onHashchange = () => {
         if (disposed) return;
         const href = currentUrl();
         if (!href || href === lastHref) return;
         lastHref = href;
-        callback(href);
+        callback(href, false);
     };
     const target = globalThis.window ?? globalThis;
-    target.addEventListener('popstate', notify);
-    target.addEventListener('hashchange', notify);
+    target.addEventListener('popstate', onPopstate);
+    target.addEventListener('hashchange', onHashchange);
     return () => {
         if (disposed) return;
         disposed = true;
         locationWatchers.delete(sync);
-        target.removeEventListener('popstate', notify);
-        target.removeEventListener('hashchange', notify);
+        target.removeEventListener('popstate', onPopstate);
+        target.removeEventListener('hashchange', onHashchange);
     };
 }
 
@@ -769,7 +788,105 @@ export function nextIdle(timeout) {
     return new Promise((resolve) => globalThis.requestIdleCallback ? requestIdleCallback(() => resolve(), { timeout }) : setTimeout(resolve, timeout));
 }
 
-// Matches `MAX_FONT_BYTES` in `rune-text` (`crates/rune-text/src/fonts/full_faces.rs`).
+const activeIdleTaskCancels = new Set();
+
+// Cancels every pending one-shot idle task registered via `scheduleIdleTask`.
+export function disposeAllIdleTasks() {
+    for (const cancel of Array.from(activeIdleTaskCancels)) {
+        try { cancel(); } catch {}
+    }
+    activeIdleTaskCancels.clear();
+}
+
+// Schedules a one-shot idle callback. When `requestIdleCallback` is available, pairs it with a
+// `timeout + 50` ms `setTimeout` backstop (250 ms for the default 200 ms timeout) so throttled
+// idle queues cannot stall warmup; whichever fires first cancels its twin before invoking `cb`.
+// When `requestIdleCallback` is unavailable (e.g. Safari), falls back to `setTimeout(due, fallbackMs)`.
+export function scheduleIdleTask(cb, timeoutMs = 200, fallbackMs = 50) {
+    const timeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs >= 0 ? timeoutMs : 200;
+    const fallback = typeof fallbackMs === 'number' && Number.isFinite(fallbackMs) && fallbackMs >= 0 ? fallbackMs : 50;
+    let done = false;
+    let idleId = null;
+    let idleCancel = null;
+    let timerId = null;
+    let timerCancel = null;
+
+    const clearTimers = () => {
+        if (idleId !== null) {
+            const id = idleId;
+            const cancelFn = idleCancel;
+            idleId = null;
+            idleCancel = null;
+            if (typeof cancelFn === 'function') {
+                try { cancelFn.call(globalThis, id); } catch {}
+            }
+        }
+        if (timerId !== null) {
+            const id = timerId;
+            const cancelFn = timerCancel;
+            timerId = null;
+            timerCancel = null;
+            if (typeof cancelFn === 'function') {
+                try { cancelFn.call(globalThis, id); } catch {}
+            }
+        }
+    };
+
+    const cancel = () => {
+        if (done) return;
+        done = true;
+        activeIdleTaskCancels.delete(cancel);
+        clearTimers();
+    };
+
+    const finish = () => {
+        if (done) return;
+        done = true;
+        activeIdleTaskCancels.delete(cancel);
+        clearTimers();
+        if (typeof cb === 'function') cb();
+    };
+
+    const onIdle = () => {
+        idleId = null;
+        idleCancel = null;
+        finish();
+    };
+
+    const onTimer = () => {
+        timerId = null;
+        timerCancel = null;
+        finish();
+    };
+
+    const armTimeout = (delay) => {
+        const setFn = globalThis.setTimeout;
+        const cancelFn = typeof globalThis.clearTimeout === 'function' ? globalThis.clearTimeout : null;
+        timerCancel = cancelFn;
+        timerId = setFn.call(globalThis, onTimer, delay);
+        if (done && timerId !== null) clearTimers();
+    };
+
+    activeIdleTaskCancels.add(cancel);
+    if (typeof globalThis.requestIdleCallback === 'function') {
+        try {
+            const ricFn = globalThis.requestIdleCallback;
+            idleCancel = typeof globalThis.cancelIdleCallback === 'function' ? globalThis.cancelIdleCallback : null;
+            idleId = ricFn.call(globalThis, onIdle, { timeout });
+            if (!done) armTimeout(timeout + 50);
+            else if (idleId !== null) clearTimers();
+        } catch {
+            idleId = null;
+            idleCancel = null;
+            if (!done) armTimeout(fallback);
+        }
+    } else {
+        armTimeout(fallback);
+    }
+    return cancel;
+}
+
+// Matches `MAX_FONT_BYTES` in `rune-text-fonts` (`crates/rune-text-fonts/src/fonts/full_faces.rs`).
 export const DEFAULT_MAX_FETCH_BYTES = 64 * 1024 * 1024;
 export const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
 
@@ -840,20 +957,35 @@ export async function fetchBytes(
     const abortPromise = new Promise((_, reject) => {
         abortReject = reject;
     });
-    abortPromise.catch(() => {});
+    const abortSettled = abortPromise.catch(() => {});
+
+    // Avoid hanging on a stuck ReadableStream/body cancel after timeout or external abort.
+    const settleCancel = (cancel) => {
+        let pending;
+        try {
+            pending = cancel();
+        } catch {
+            return Promise.resolve();
+        }
+        const safe = Promise.resolve(pending).catch(() => {});
+        if (aborted) return Promise.resolve();
+        return Promise.race([safe, abortSettled]);
+    };
 
     const triggerAbort = (reason) => {
         if (aborted) return;
         aborted = true;
         const reader = activeReader;
         activeReader = null;
+        // Reject before cancelling/aborting so a native ReadableStream cannot resolve a pending
+        // read() with { done: true } ahead of abortPromise and return truncated bytes.
+        abortReject(reason);
         if (reader) {
-            try { reader.cancel(reason).catch(() => {}); } catch {}
+            try { Promise.resolve(reader.cancel(reason)).catch(() => {}); } catch {}
         }
         if (controller && !controller.signal.aborted) {
             controller.abort(reason);
         }
-        abortReject(reason);
     };
 
     const raceAbort = (promise) => {
@@ -884,14 +1016,14 @@ export async function fetchBytes(
         }, () => {});
         const response = await raceAbort(fetchPromise);
         if (!response.ok) {
-            await cancelFetchBody(response.body);
+            await settleCancel(() => cancelFetchBody(response.body));
             throw new Error(`HTTP ${response.status}`);
         }
         const declared = parseFetchContentLength(response.headers);
         if (declared !== null && declared > cap) {
             const err = fetchSizeLimitError(cap);
-            await cancelFetchBody(response.body);
             if (controller && !controller.signal.aborted) controller.abort(err);
+            await settleCancel(() => cancelFetchBody(response.body));
             throw err;
         }
         if (response.body && typeof response.body.getReader === 'function') {
@@ -923,11 +1055,15 @@ export async function fetchBytes(
                     total += chunk.byteLength;
                 }
             } finally {
-                if (activeReader === reader) activeReader = null;
-                if (!completed) {
-                    try { await reader.cancel(); } catch {}
+                const wasActive = activeReader === reader;
+                if (wasActive) activeReader = null;
+                try {
+                    if (!completed && wasActive) {
+                        await settleCancel(() => reader.cancel());
+                    }
+                } finally {
+                    try { reader.releaseLock(); } catch {}
                 }
-                try { reader.releaseLock(); } catch {}
             }
             if (chunks.length === 0) return new Uint8Array(0);
             if (chunks.length === 1) {
@@ -1167,9 +1303,21 @@ export function viewport(canvas, callback, embedded) {
         lastTextScale = next;
         callback(JSON.stringify({ kind: 'text_scale', scale: next }));
     };
+    let focusRetry = false;
     const reportFocus = () => {
         afterClipboardReads.delete(reportFocus);
-        if (!disposed) callback(JSON.stringify({ kind: 'focus', focused: document.hasFocus() }));
+        if (disposed) return;
+        if (callback(JSON.stringify({ kind: 'focus', focused: document.hasFocus() })) !== false) {
+            focusRetry = false;
+            return;
+        }
+        if (disposed || focusRetry) return;
+        focusRetry = true;
+        queueMicrotask(() => {
+            if (!focusRetry || disposed) return;
+            focusRetry = false;
+            callback(JSON.stringify({ kind: 'focus', focused: document.hasFocus() }));
+        });
     };
     const focus = () => {
         // The browser's clipboard-permission prompt (`readClipboard`): held until the read settles.
@@ -1344,6 +1492,7 @@ export function viewport(canvas, callback, embedded) {
     const dispose = () => {
         if (disposed) return;
         disposed = true;
+        focusRetry = false;
         cancelVisualRaf();
         activeViewportDisposers.delete(dispose);
         dprMedia?.removeEventListener('change', onDpr);
@@ -1396,6 +1545,8 @@ export function styleInlineCanvas(canvas, specHeight, fitHeight) {
         ['outline', 'none'],
         ['user-select', 'none'],
         ['-webkit-user-select', 'none'],
+        ['-webkit-touch-callout', 'none'],
+        ['-webkit-tap-highlight-color', 'transparent'],
     ];
     for (const [name, value] of props) style.setProperty(name, value);
     if (fitHeight || !Number.isFinite(specHeight) || specHeight <= 0) return;
@@ -1447,14 +1598,49 @@ export function styleInlineCanvas(canvas, specHeight, fitHeight) {
 }
 
 const ownedFontFaces = typeof WeakSet === 'function' ? new WeakSet() : null;
+const ownedFontFaceKeys = typeof WeakMap === 'function' ? new WeakMap() : null;
+const FONT_LOAD_HOOKS = Symbol.for('rune.fontLoadHooks');
+
+function fontFaceKey(family, bytes, weight, style) {
+    const len = bytes?.byteLength ?? bytes?.length ?? 0;
+    let h1 = 2166136261 ^ len;
+    let h2 = 374761393 ^ len;
+    if (bytes && len > 0) {
+        const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes.buffer ?? bytes, bytes.byteOffset ?? 0, len);
+        for (let i = 0; i < len; i++) {
+            const b = view[i];
+            h1 = Math.imul(h1 ^ b, 16777619);
+            h2 = Math.imul(h2 ^ b, 668265263);
+        }
+    }
+    return `${family}\0${weight ?? ''}\0${style ?? ''}\0${len}\0${h1 >>> 0}:${h2 >>> 0}`;
+}
 
 // One face of an app font as the page's own, so the semantic mirror's text sets in it.
 export function addFontFace(family, bytes, weight, style) {
-    if (typeof FontFace !== 'function' || !globalThis.document?.fonts) return;
+    const fonts = globalThis.document?.fonts;
+    if (typeof FontFace !== 'function' || !fonts) return;
+    const key = ownedFontFaceKeys ? fontFaceKey(family, bytes, weight, style) : null;
+    let byKey = key ? ownedFontFaceKeys.get(fonts) : null;
+    const existing = byKey?.get(key);
+    if (existing && (typeof fonts.has !== 'function' || fonts.has(existing))) return;
     const face = new FontFace(family, bytes.slice(), { weight, style });
     ownedFontFaces?.add(face);
-    globalThis.document.fonts.add(face);
-    face.load().catch(() => {});
+    if (key) {
+        if (!byKey) { byKey = new Map(); ownedFontFaceKeys.set(fonts, byKey); }
+        byKey.set(key, face);
+    }
+    fonts.add(face);
+    face.load().then(() => {
+        const hooks = globalThis[FONT_LOAD_HOOKS];
+        if (!hooks) return;
+        for (const fn of hooks) {
+            try { fn(); } catch {}
+        }
+    }, () => {
+        if (byKey?.get(key) === face) byKey.delete(key);
+        if (typeof fonts.delete === 'function') fonts.delete(face);
+    });
 }
 
 // Watches `document.fonts` for external host-page CSS `@font-face` completions (skipping faces
@@ -1777,5 +1963,22 @@ export function readStaticSnapshot(key) {
 export function clearStaticSnapshot(key) {
     try {
         globalThis.localStorage?.removeItem(key);
+    } catch {}
+}
+
+export function keyboardLockSupported() {
+    const kb = globalThis.navigator?.keyboard;
+    return !!(kb && typeof kb.lock === 'function');
+}
+
+export function lockKeyboard() {
+    const kb = globalThis.navigator?.keyboard;
+    if (!kb || typeof kb.lock !== 'function') return Promise.reject(new Error('unsupported'));
+    return Promise.resolve(kb.lock());
+}
+
+export function unlockKeyboard() {
+    try {
+        globalThis.navigator?.keyboard?.unlock?.();
     } catch {}
 }

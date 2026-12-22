@@ -6,11 +6,11 @@ fn base_inputs() -> MaterialInputs {
     MaterialInputs {
         transparent: true,
         build: Some(22000),
-        swapchain: wgpu::Dx12SwapchainKind::DxgiFromVisual,
-        alpha_mode: Some(wgpu::CompositeAlphaMode::PreMultiplied),
+        swapchain: rune_gpu::Dx12SwapchainKind::DxgiFromVisual,
+        alpha_mode: Some(rune_gpu::CompositeAlphaMode::PreMultiplied),
         cpu_painter: false,
         renderer_kind: crate::RendererKind::Gpu,
-        device_type: Some(wgpu::DeviceType::DiscreteGpu),
+        device_type: Some(rune_gpu::DeviceType::DiscreteGpu),
         window_backdrop: WindowBackdrop::None,
         mode: Mode::Synced,
         has_handover: true,
@@ -21,7 +21,7 @@ fn base_inputs() -> MaterialInputs {
 }
 
 fn draw(id: u64, material: SystemMaterial, rect: [f32; 4], radius: f32, opacity: f32) -> MaterialDraw {
-    MaterialDraw { id: NodeId(id), material, rect, radius, continuous: false, opacity, params: MaterialParams::new() }
+    MaterialDraw::new(NodeId(id), material, rect, radius, false, opacity, MaterialParams::new())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -161,7 +161,7 @@ fn eligibility_matrix_requires_all_preconditions() {
     let ok = base_inputs();
     assert!(eligible(ok));
     assert!(eligible(MaterialInputs { build: Some(26300), ..ok }));
-    assert!(eligible(MaterialInputs { device_type: Some(wgpu::DeviceType::IntegratedGpu), ..ok }));
+    assert!(eligible(MaterialInputs { device_type: Some(rune_gpu::DeviceType::IntegratedGpu), ..ok }));
     assert!(eligible(MaterialInputs { mode: Mode::Legacy, ..ok }));
     assert!(eligible(MaterialInputs { mode: Mode::Unsynced, ..ok }));
 
@@ -169,14 +169,14 @@ fn eligibility_matrix_requires_all_preconditions() {
     assert!(!eligible(MaterialInputs { transparent: false, ..ok }), "opaque windows rejected");
     assert!(!eligible(MaterialInputs { build: None, ..ok }), "unknown build rejected");
     assert!(!eligible(MaterialInputs { build: Some(21999), ..ok }), "Windows 10 / pre-22000 rejected");
-    assert!(!eligible(MaterialInputs { swapchain: wgpu::Dx12SwapchainKind::DxgiFromHwnd, ..ok }), "DxgiFromHwnd rejected");
+    assert!(!eligible(MaterialInputs { swapchain: rune_gpu::Dx12SwapchainKind::DxgiFromHwnd, ..ok }), "DxgiFromHwnd rejected");
     assert!(!eligible(MaterialInputs { alpha_mode: None, ..ok }), "unconfigured surface rejected");
-    assert!(!eligible(MaterialInputs { alpha_mode: Some(wgpu::CompositeAlphaMode::Opaque), ..ok }), "opaque alpha rejected");
-    assert!(!eligible(MaterialInputs { alpha_mode: Some(wgpu::CompositeAlphaMode::PostMultiplied), ..ok }), "post-multiplied rejected");
+    assert!(!eligible(MaterialInputs { alpha_mode: Some(rune_gpu::CompositeAlphaMode::Opaque), ..ok }), "opaque alpha rejected");
+    assert!(!eligible(MaterialInputs { alpha_mode: Some(rune_gpu::CompositeAlphaMode::PostMultiplied), ..ok }), "post-multiplied rejected");
     assert!(!eligible(MaterialInputs { cpu_painter: true, ..ok }), "CPU painter rejected");
     assert!(!eligible(MaterialInputs { renderer_kind: crate::RendererKind::Cpu, ..ok }), "CPU renderer overlay rejected");
     assert!(!eligible(MaterialInputs { device_type: None, ..ok }), "missing GPU rejected");
-    assert!(!eligible(MaterialInputs { device_type: Some(wgpu::DeviceType::Cpu), ..ok }), "WARP software adapter rejected");
+    assert!(!eligible(MaterialInputs { device_type: Some(rune_gpu::DeviceType::Cpu), ..ok }), "WARP software adapter rejected");
     assert!(!eligible(MaterialInputs { window_backdrop: WindowBackdrop::Mica, ..ok }), "active Mica rejected");
     assert!(!eligible(MaterialInputs { window_backdrop: WindowBackdrop::MicaAlt, ..ok }), "active MicaAlt rejected");
     assert!(!eligible(MaterialInputs { window_backdrop: WindowBackdrop::Acrylic, ..ok }), "active Acrylic rejected");
@@ -422,7 +422,7 @@ fn teardown_on_window_close_and_device_loss_recovery() {
     seam.clear();
 
     // If replacement GPU is WARP software, stays inactive with zero calls.
-    let warp = MaterialInputs { device_type: Some(wgpu::DeviceType::Cpu), ..base_inputs() };
+    let warp = MaterialInputs { device_type: Some(rune_gpu::DeviceType::Cpu), ..base_inputs() };
     assert!(!ctrl.update(Some(hwnd), warp, true, &mut seam));
     assert!(!ctrl.native());
     assert!(seam.calls().is_empty());
@@ -856,7 +856,7 @@ fn present_runs_before_visual_update_and_commit_across_fractional_scales() {
                         let pres = rt.presented("overlay-pill").unwrap().0;
                         let pres_px = [pres[0] * scale, pres[1] * scale, pres[2] * scale, pres[3] * scale];
                         let border_rects: Vec<[f32; 4]> = rt.instances.iter()
-                            .filter(|inst| inst.params[0] > 0.0 && inst.params[1] == 0.0)
+                            .filter(|inst| inst.params[0] > 0.0 && inst.kind() == Some(crate::render::Kind::Rect))
                             .map(|inst| inst.rect)
                             .collect();
                         assert!(!border_rects.is_empty());
@@ -881,7 +881,7 @@ fn present_runs_before_visual_update_and_commit_across_fractional_scales() {
                             assert_eq!(*br, m.rect, "scale={scale} cycle={cycle} exp={target_expanded} frame={frame}: border rect != mat rect");
                         }
                         // Every glyph instance must be clipped inside the springing pill's right edge.
-                        for inst in rt.instances.iter().filter(|inst| inst.params[1] == 2.0) {
+                        for inst in rt.instances.iter().filter(|inst| inst.kind() == Some(crate::render::Kind::Glyph)) {
                             assert!(
                                 inst.clip[2] <= m.rect[0] + m.rect[2] + 0.5,
                                 "scale={scale} cycle={cycle} exp={target_expanded} frame={frame}: glyph clip right ({}) exceeds pill right ({})",

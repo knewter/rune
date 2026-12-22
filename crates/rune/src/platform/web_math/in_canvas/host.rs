@@ -368,11 +368,11 @@ impl InCanvasManager {
 
     pub(super) fn resort_z_order(&mut self) {
         let slots = &self.slots;
-        self.z_order.sort_by_key(|&idx| {
+        rune_core::sort::sort_by_u64_key_stable(&mut self.z_order, |&idx| {
             slots
                 .get(idx)
                 .and_then(Option::as_ref)
-                .map_or(ZBand::NormalWindow, Slot::z_band)
+                .map_or(ZBand::NormalWindow, Slot::z_band) as u64
         });
         self.dirty_composite = true;
     }
@@ -718,24 +718,28 @@ impl InCanvasManager {
                     if let Some(cb) = w.mark_presented(canvas, scale) {
                         ready.push(cb);
                     }
-                    if let Some(rt) = w.rt_mut() {
-                        for id in rt.take_after_presented() {
-                            rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None));
-                        }
-                    }
                 }
-                Slot::Overlay(o) => {
-                    o.mark_presented();
-                    let rt = o.rt_mut();
-                    for id in rt.take_after_presented() {
-                        rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None));
-                    }
-                }
+                Slot::Overlay(o) => o.mark_presented(),
             }
         }
         self.had_visible_last_draw = any_visible;
         self.dirty_composite = false;
         ready
+    }
+
+    /// Syncs live GPU adapter identity on each live in-canvas window's [`WindowHandle`], setting
+    /// `info` only when `has_gpu(idx)` is true and clearing unattached/failed handles to `None`.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn sync_window_gpu_adapter_info(
+        &self,
+        info: Option<&std::sync::Arc<rune_gpu::AdapterInfo>>,
+        has_gpu: impl Fn(usize) -> bool,
+    ) {
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if let Some(Slot::Window(w)) = slot {
+                w.handle().set_gpu_adapter_info(info.filter(|_| has_gpu(idx)).cloned());
+            }
+        }
     }
 
     /// Invokes `f` on every live runtime's [`RuntimeCore`] (e.g. reattaching CPU/GPU text masks).

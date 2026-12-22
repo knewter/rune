@@ -8,10 +8,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use toml_edit::{Item, TableLike};
+use rune_toml::Value;
 
 use crate::CliError;
-use crate::android::{AndroidAbi, AndroidBuildArgs};
+use crate::android::{AndroidAbi, AndroidBuildArgs, StripMode};
 use crate::args::error_fmt;
 use crate::config::{find_manifest, load_crate_meta, parse_toml};
 use workspace::resolve_target_manifest;
@@ -102,6 +102,7 @@ pub struct FileAndroidConfig {
     pub features: Option<Vec<String>>,
     pub no_default_features: Option<bool>,
     pub release: Option<bool>,
+    pub strip: Option<StripMode>,
     pub keep_debug_symbols: Option<bool>,
     pub compress_native_libs: Option<bool>,
     pub minify: Option<bool>,
@@ -132,6 +133,7 @@ pub struct ResolvedAndroidConfig {
     pub features: Vec<String>,
     pub no_default_features: bool,
     pub release: bool,
+    pub strip: StripMode,
     pub keep_debug_symbols: bool,
     pub compress_native_libs: bool,
     pub minify: bool,
@@ -181,6 +183,7 @@ pub fn resolve_android_config_with_env(
     if let Some(rune_cfg) = load_rune_toml_android(&meta.crate_dir, &meta.workspace_root)? {
         apply_overlay(&mut merged, rune_cfg);
     }
+    let file_strip = effective_file_strip(&merged);
 
     let package = args
         .package
@@ -197,7 +200,20 @@ pub fn resolve_android_config_with_env(
 
     let no_default_features = args.no_default_features || merged.no_default_features.unwrap_or(false);
     let release = args.release || merged.release.unwrap_or(false);
-    let keep_debug_symbols = args.keep_debug_symbols || merged.keep_debug_symbols.unwrap_or(false);
+    if args.keep_debug_symbols
+        && let Some(strip) = args.strip
+        && strip != StripMode::None
+    {
+        return Err(error_fmt(format_args!(
+            "`--keep-debug-symbols` conflicts with `--strip {}`",
+            strip.as_str()
+        )));
+    }
+    let cli_strip = args
+        .strip
+        .or_else(|| args.keep_debug_symbols.then_some(StripMode::None));
+    let strip = cli_strip.or(file_strip).unwrap_or_default();
+    let keep_debug_symbols = strip == StripMode::None;
     let compress_native_libs =
         args.compress_native_libs || args.compact || merged.compress_native_libs.unwrap_or(false);
     let minify = args.minify || args.compact || merged.minify.unwrap_or(false);
@@ -296,6 +312,7 @@ pub fn resolve_android_config_with_env(
         features,
         no_default_features,
         release,
+        strip,
         keep_debug_symbols,
         compress_native_libs,
         minify,
@@ -335,14 +352,8 @@ fn load_cargo_android_metadata(
     })?;
     let doc = parse_toml(&text, manifest_path)?;
     let Some(table) = doc
-        .get("package")
-        .and_then(Item::as_table_like)
-        .and_then(|p| p.get("metadata"))
-        .and_then(Item::as_table_like)
-        .and_then(|m| m.get("rune"))
-        .and_then(Item::as_table_like)
-        .and_then(|r| r.get("android"))
-        .and_then(Item::as_table_like)
+        .get(&["package", "metadata", "rune", "android"])
+        .filter(|v| v.is_table())
     else {
         return Ok(FileAndroidConfig::default());
     };
@@ -367,14 +378,14 @@ pub(super) fn load_rune_toml_android(
     };
 
     let doc = parse_toml(&text, &path)?;
-    let Some(table) = doc.get("android").and_then(Item::as_table_like) else {
+    let Some(table) = doc.get_key("android").filter(|v| v.is_table()) else {
         return Ok(None);
     };
     parse_android_table(table, &path, base_dir).map(Some)
 }
 
 fn parse_android_table(
-    table: &dyn TableLike,
+    table: &Value,
     path: &Path,
     base_dir: &Path,
 ) -> Result<FileAndroidConfig, CliError> {
@@ -392,8 +403,34 @@ fn parse_android_table(
     if let Some(item) = table.get("release") {
         cfg.release = Some(expect_bool(item, "release", path)?);
     }
+    if let Some(item) = table.get("strip") {
+        let raw = expect_string(item, "strip", path)?;
+        cfg.strip = Some(StripMode::parse(&raw).map_err(|_| {
+            invalid_field(
+                path,
+                "strip",
+                "must be one of: \"none\", \"debuginfo\", \"symbols\"",
+            )
+        })?);
+    }
     if let Some(item) = table.get("keep_debug_symbols") {
         cfg.keep_debug_symbols = Some(expect_bool(item, "keep_debug_symbols", path)?);
+    }
+    if let (Some(keep), Some(strip)) = (cfg.keep_debug_symbols, cfg.strip) {
+        if keep && strip != StripMode::None {
+            return Err(invalid_field(
+                path,
+                "strip",
+                "conflicts with `keep_debug_symbols = true` in the same table",
+            ));
+        }
+        if !keep && strip == StripMode::None {
+            return Err(invalid_field(
+                path,
+                "strip",
+                "cannot be \"none\" when `keep_debug_symbols = false` is set in the same table",
+            ));
+        }
     }
     if let Some(item) = table.get("compress_native_libs") {
         cfg.compress_native_libs = Some(expect_bool(item, "compress_native_libs", path)?);
@@ -481,7 +518,10 @@ fn apply_overlay(dst: &mut FileAndroidConfig, src: FileAndroidConfig) {
     if src.features.is_some() { dst.features = src.features; }
     if src.no_default_features.is_some() { dst.no_default_features = src.no_default_features; }
     if src.release.is_some() { dst.release = src.release; }
-    if src.keep_debug_symbols.is_some() { dst.keep_debug_symbols = src.keep_debug_symbols; }
+    if src.strip.is_some() || src.keep_debug_symbols.is_some() {
+        dst.strip = src.strip;
+        dst.keep_debug_symbols = src.keep_debug_symbols;
+    }
     if src.compress_native_libs.is_some() { dst.compress_native_libs = src.compress_native_libs; }
     if src.minify.is_some() { dst.minify = src.minify; }
     if src.compact.is_some() { dst.compact = src.compact; }
@@ -499,6 +539,18 @@ fn apply_overlay(dst: &mut FileAndroidConfig, src: FileAndroidConfig) {
     if src.activity.is_some() { dst.activity = src.activity; }
     if src.keystore.is_some() { dst.keystore = src.keystore; }
     if src.key_alias.is_some() { dst.key_alias = src.key_alias; }
+}
+
+fn effective_file_strip(cfg: &FileAndroidConfig) -> Option<StripMode> {
+    cfg.strip.or_else(|| {
+        cfg.keep_debug_symbols.map(|keep| {
+            if keep {
+                StripMode::None
+            } else {
+                StripMode::Debuginfo
+            }
+        })
+    })
 }
 
 fn dedup_abis(abis: &[AndroidAbi]) -> Vec<AndroidAbi> {
@@ -544,18 +596,18 @@ fn invalid_field(path: &Path, key: &str, rule: &str) -> CliError {
     error_fmt(format_args!("{}: `{key}` {rule}", path.display()))
 }
 
-fn expect_string(item: &Item, key: &str, path: &Path) -> Result<String, CliError> {
+fn expect_string(item: &Value, key: &str, path: &Path) -> Result<String, CliError> {
     item.as_str()
         .map(ToString::to_string)
         .ok_or_else(|| invalid_field(path, key, "must be a string"))
 }
 
-fn expect_bool(item: &Item, key: &str, path: &Path) -> Result<bool, CliError> {
+fn expect_bool(item: &Value, key: &str, path: &Path) -> Result<bool, CliError> {
     item.as_bool()
         .ok_or_else(|| invalid_field(path, key, "must be a boolean"))
 }
 
-fn expect_positive_u32(item: &Item, key: &str, path: &Path) -> Result<u32, CliError> {
+fn expect_positive_u32(item: &Value, key: &str, path: &Path) -> Result<u32, CliError> {
     let n = item
         .as_integer()
         .ok_or_else(|| invalid_field(path, key, "must be a positive integer"))?;
@@ -565,7 +617,7 @@ fn expect_positive_u32(item: &Item, key: &str, path: &Path) -> Result<u32, CliEr
         .ok_or_else(|| invalid_field(path, key, "must be a positive integer"))
 }
 
-pub(super) fn expect_string_array(item: &Item, key: &str, path: &Path) -> Result<Vec<String>, CliError> {
+pub(super) fn expect_string_array(item: &Value, key: &str, path: &Path) -> Result<Vec<String>, CliError> {
     let arr = item
         .as_array()
         .ok_or_else(|| invalid_field(path, key, "must be an array of strings"))?;

@@ -42,7 +42,7 @@ fn obu(obu_type: u8, payload: &[u8]) -> Vec<u8> {
 }
 
 /// Minimal AV1 sequence header OBU with `reduced_still_picture_header = true`.
-fn seq_hdr_reduced(w: u32, h: u32, high_bit_depth: bool, monochrome: bool) -> Vec<u8> {
+pub(super) fn seq_hdr_reduced(w: u32, h: u32, high_bit_depth: bool, monochrome: bool) -> Vec<u8> {
     let mut bw = BitWriter::new();
     bw.push_bits(0, 3); // seq_profile = 0 (Main)
     bw.push_bit(true); // still_picture
@@ -138,79 +138,108 @@ fn full_box(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
 /// An alpha item: its optional `ispe` and its bytes.
 type AlphaItem<'a> = Option<(Option<(u32, u32)>, &'a [u8])>;
 
-/// Builds a minimal ISO-BMFF AVIF container with optional `ispe` and optional alpha item.
+/// Derives a 4-byte `av1C` record from the first reduced still-picture sequence header OBU.
+fn av1c_for_obus(mut obus: &[u8]) -> [u8; 4] {
+    while let Some(&hdr) = obus.first() {
+        obus = &obus[1..];
+        if (hdr & 0x04) != 0 {
+            let Some(rest) = obus.get(1..) else { break };
+            obus = rest;
+        }
+        let size = if (hdr & 0x02) != 0 {
+            let (mut n, mut shift) = (0usize, 0u32);
+            loop {
+                let Some(&b) = obus.first() else { return [0x81, 0x00, 0x0c, 0x00] };
+                if shift >= 28 { return [0x81, 0x00, 0x0c, 0x00]; }
+                obus = &obus[1..];
+                n |= usize::from(b & 0x7f) << shift;
+                if (b & 0x80) == 0 { break n; }
+                shift += 7;
+            }
+        } else {
+            obus.len()
+        };
+        let Some(p) = obus.get(..size) else { break };
+        obus = &obus[size..];
+        if ((hdr >> 3) & 0x0f) == 1 && p.len() >= 2 && (p[0] & 0x08) != 0 {
+            let profile = p[0] >> 5;
+            let level = ((p[0] & 0x07) << 2) | (p[1] >> 6);
+            let read = |bit: usize| ((p.get(bit / 8).copied().unwrap_or(0) >> (7 - (bit % 8))) & 1) != 0;
+            let bits_n = |off: usize| (0..4).fold(0usize, |a, i| (a << 1) | usize::from(read(off + i))) + 1;
+            let off = 18 + bits_n(10) + bits_n(14) + 6;
+            let high_bd = read(off);
+            let twelve = profile == 2 && high_bd && read(off + 1);
+            let mono = profile != 1 && read(off + 1 + usize::from(profile == 2 && high_bd));
+            let (sx, sy) = if profile == 1 { (false, false) } else { (true, true) };
+            let b2 = (u8::from(high_bd) << 6) | (u8::from(twelve) << 5) | (u8::from(mono) << 4)
+                | (u8::from(sx) << 3) | (u8::from(sy) << 2);
+            return [0x81, (profile << 5) | level, b2, 0x00];
+        }
+    }
+    [0x81, 0x00, 0x0c, 0x00]
+}
+
+/// Builds a standards-compliant ISO-BMFF AVIF container with optional `ispe` and optional alpha item.
 fn build_avif(
     ispe: Option<(u32, u32)>,
     primary_av1: &[u8],
     alpha: AlphaItem<'_>,
 ) -> Vec<u8> {
-    let ftyp = bmff_box(b"ftyp", b"avif\0\0\0\0mif1avif");
+    build_avif_with_prem(ispe, primary_av1, alpha, false)
+}
+
+fn build_avif_with_prem(
+    ispe: Option<(u32, u32)>,
+    primary_av1: &[u8],
+    alpha: AlphaItem<'_>,
+    premultiplied: bool,
+) -> Vec<u8> {
+    let ftyp = bmff_box(b"ftyp", b"avif\0\0\0\0mif1avifmiaf");
+    let hdlr = full_box(b"hdlr", 0, 0, &[&0u32.to_be_bytes()[..], b"pict", &[0u8; 13]].concat());
     let pitm = full_box(b"pitm", 0, 0, &1u16.to_be_bytes());
-
-    let mut infe1 = Vec::new();
-    infe1.extend_from_slice(&1u16.to_be_bytes());
-    infe1.extend_from_slice(&0u16.to_be_bytes());
-    infe1.extend_from_slice(b"av01");
-    infe1.push(0);
-    let infe1 = full_box(b"infe", 2, 0, &infe1);
-
-    let mut iinf_body = Vec::new();
+    let infe = |id: u16| full_box(b"infe", 2, 0, &[&id.to_be_bytes()[..], &[0, 0], b"av01", &[0]].concat());
     let count: u16 = if alpha.is_some() { 2 } else { 1 };
-    iinf_body.extend_from_slice(&count.to_be_bytes());
-    iinf_body.extend_from_slice(&infe1);
-    if alpha.is_some() {
-        let mut infe2 = Vec::new();
-        infe2.extend_from_slice(&2u16.to_be_bytes());
-        infe2.extend_from_slice(&0u16.to_be_bytes());
-        infe2.extend_from_slice(b"av01");
-        infe2.push(0);
-        iinf_body.extend_from_slice(&full_box(b"infe", 2, 0, &infe2));
-    }
+    let mut iinf_body = [count.to_be_bytes().as_slice(), &infe(1)].concat();
+    if alpha.is_some() { iinf_body.extend_from_slice(&infe(2)); }
     let iinf = full_box(b"iinf", 0, 0, &iinf_body);
 
-    let mut ipco_body = Vec::new();
-    let mut assocs: Vec<(u16, u8)> = Vec::new();
-    let mut prop_idx = 0u8;
-    if let Some((w, h)) = ispe {
-        let mut d = Vec::new();
-        d.extend_from_slice(&w.to_be_bytes());
-        d.extend_from_slice(&h.to_be_bytes());
-        ipco_body.extend_from_slice(&full_box(b"ispe", 0, 0, &d));
+    let (mut ipco_body, mut p_assocs, mut a_assocs, mut prop_idx) = (Vec::new(), Vec::new(), Vec::new(), 0u8);
+    let mut add_prop = |prop: &[u8], assocs: &mut Vec<u8>, essential: bool| {
+        ipco_body.extend_from_slice(prop);
         prop_idx += 1;
-        assocs.push((1, prop_idx));
+        assocs.push(if essential { 0x80 | prop_idx } else { prop_idx });
+    };
+    let ispe_box = |(w, h): (u32, u32)| full_box(b"ispe", 0, 0, &[w.to_be_bytes(), h.to_be_bytes()].concat());
+    let pixi_box = |av1c: [u8; 4]| {
+        let bpc = if (av1c[2] & 0x20) != 0 { 12 } else if (av1c[2] & 0x40) != 0 { 10 } else { 8 };
+        if (av1c[2] & 0x10) != 0 { full_box(b"pixi", 0, 0, &[1, bpc]) } else { full_box(b"pixi", 0, 0, &[3, bpc, bpc, bpc]) }
+    };
+    let p_av1c = av1c_for_obus(primary_av1);
+    add_prop(&bmff_box(b"av1C", &p_av1c), &mut p_assocs, true);
+    if let Some(dim) = ispe { add_prop(&ispe_box(dim), &mut p_assocs, false); }
+    add_prop(&pixi_box(p_av1c), &mut p_assocs, false);
+    if let Some((alpha_ispe, alpha_av1)) = alpha {
+        let a_av1c = av1c_for_obus(alpha_av1);
+        add_prop(&bmff_box(b"av1C", &a_av1c), &mut a_assocs, true);
+        if let Some(dim) = alpha_ispe { add_prop(&ispe_box(dim), &mut a_assocs, false); }
+        add_prop(&pixi_box(a_av1c), &mut a_assocs, false);
+        add_prop(&full_box(b"auxC", 0, 0, &[ALPHA_AUX_URN, &[0]].concat()), &mut a_assocs, true);
     }
-    if let Some((alpha_ispe, _)) = alpha {
-        let mut auxc = ALPHA_AUX_URN.to_vec();
-        auxc.push(0);
-        ipco_body.extend_from_slice(&full_box(b"auxC", 0, 0, &auxc));
-        prop_idx += 1;
-        assocs.push((2, prop_idx));
-        if let Some((w, h)) = alpha_ispe {
-            let mut d = Vec::new();
-            d.extend_from_slice(&w.to_be_bytes());
-            d.extend_from_slice(&h.to_be_bytes());
-            ipco_body.extend_from_slice(&full_box(b"ispe", 0, 0, &d));
-            prop_idx += 1;
-            assocs.push((2, prop_idx));
-        }
+    let mut ipma_body = u32::from(count).to_be_bytes().to_vec();
+    for (id, assocs) in [(1u16, &p_assocs), (2u16, &a_assocs)].into_iter().take(usize::from(count)) {
+        ipma_body.extend_from_slice(&id.to_be_bytes());
+        ipma_body.push(assocs.len() as u8);
+        ipma_body.extend_from_slice(assocs);
     }
-    let mut ipma_body = Vec::new();
-    ipma_body.extend_from_slice(&(assocs.len() as u32).to_be_bytes());
-    for (item_id, idx) in assocs {
-        ipma_body.extend_from_slice(&item_id.to_be_bytes());
-        ipma_body.push(1);
-        ipma_body.push(idx);
-    }
-    let mut iprp_body = bmff_box(b"ipco", &ipco_body);
-    iprp_body.extend_from_slice(&full_box(b"ipma", 0, 0, &ipma_body));
-    let iprp = bmff_box(b"iprp", &iprp_body);
+    let iprp = bmff_box(b"iprp", &[bmff_box(b"ipco", &ipco_body), full_box(b"ipma", 0, 0, &ipma_body)].concat());
 
+    let iref_ref = |kind: &[u8; 4], from: u16, to: u16| {
+        bmff_box(kind, &[from.to_be_bytes(), 1u16.to_be_bytes(), to.to_be_bytes()].concat())
+    };
     let iref = if alpha.is_some() {
-        let mut auxl = Vec::new();
-        auxl.extend_from_slice(&2u16.to_be_bytes()); // from alpha item 2
-        auxl.extend_from_slice(&1u16.to_be_bytes()); // reference_count = 1
-        auxl.extend_from_slice(&1u16.to_be_bytes()); // to primary item 1
-        full_box(b"iref", 0, 0, &bmff_box(b"auxl", &auxl))
+        let mut iref_body = iref_ref(b"auxl", 2, 1);
+        if premultiplied { iref_body.extend_from_slice(&iref_ref(b"prem", 1, 2)); }
+        full_box(b"iref", 0, 0, &iref_body)
     } else {
         Vec::new()
     };
@@ -218,17 +247,8 @@ fn build_avif(
     let build_iloc = |primary_offset: u32, alpha_offset: u32| {
         let mut d = vec![0x44, 0x00]; // offset_size=4, length_size=4, base_offset_size=0
         d.extend_from_slice(&count.to_be_bytes());
-        d.extend_from_slice(&1u16.to_be_bytes()); // item_id = 1
-        d.extend_from_slice(&0u16.to_be_bytes()); // data_reference_index = 0
-        d.extend_from_slice(&1u16.to_be_bytes()); // extent_count = 1
-        d.extend_from_slice(&primary_offset.to_be_bytes());
-        d.extend_from_slice(&(primary_av1.len() as u32).to_be_bytes());
-        if let Some((_, alpha_av1)) = alpha {
-            d.extend_from_slice(&2u16.to_be_bytes());
-            d.extend_from_slice(&0u16.to_be_bytes());
-            d.extend_from_slice(&1u16.to_be_bytes());
-            d.extend_from_slice(&alpha_offset.to_be_bytes());
-            d.extend_from_slice(&(alpha_av1.len() as u32).to_be_bytes());
+        for (id, off, len) in [(1u16, primary_offset, primary_av1.len()), (2u16, alpha_offset, alpha.map_or(0, |(_, b)| b.len()))].into_iter().take(usize::from(count)) {
+            d.extend_from_slice(&[&id.to_be_bytes()[..], &[0, 0], &1u16.to_be_bytes(), &off.to_be_bytes(), &(len as u32).to_be_bytes()].concat());
         }
         full_box(b"iloc", 0, 0, &d)
     };
@@ -239,23 +259,11 @@ fn build_avif(
 
     // Compute exact mdat payload offset using a placeholder iloc of the same length.
     let placeholder_iloc = build_iloc(0, 0);
-    let mut meta_body = Vec::new();
-    meta_body.extend_from_slice(&pitm);
-    meta_body.extend_from_slice(&iinf);
-    meta_body.extend_from_slice(&iprp);
-    meta_body.extend_from_slice(&iref);
-    meta_body.extend_from_slice(&placeholder_iloc);
+    let mut meta_body = [hdlr, pitm, iinf, iprp, iref, placeholder_iloc.clone()].concat();
     let mdat_payload_offset = (ftyp.len() + 12 + meta_body.len() + 8) as u32;
-
-    let iloc = build_iloc(mdat_payload_offset, mdat_payload_offset + primary_av1.len() as u32);
     meta_body.truncate(meta_body.len() - placeholder_iloc.len());
-    meta_body.extend_from_slice(&iloc);
-    let meta = full_box(b"meta", 0, 0, &meta_body);
-
-    let mut out = ftyp;
-    out.extend_from_slice(&meta);
-    out.extend_from_slice(&mdat);
-    out
+    meta_body.extend_from_slice(&build_iloc(mdat_payload_offset, mdat_payload_offset + primary_av1.len() as u32));
+    [ftyp, full_box(b"meta", 0, 0, &meta_body), mdat].concat()
 }
 
 #[test]
@@ -423,13 +431,29 @@ fn preflight_enforces_caller_supplied_image_limits() {
 }
 
 #[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
+pub(super) fn try_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    match super::rgba(bytes) {
+        Ok(decoded) => Some(decoded),
+        Err(err) if super::is_codec_unavailable(&err) => None,
+        Err(err) => panic!("unexpected AVIF decode error: {err}"),
+    }
+}
+
+#[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
 #[test]
-fn rav1d_enforces_frame_size_limit_and_conversion_budget_directly() {
+fn avif_enforces_frame_size_limit_and_conversion_budget() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../www/public/img/hello-320.avif");
     let bytes = std::fs::read(&path).unwrap();
     assert_eq!(check_limits(&bytes), Ok(()));
 
-    let (w, h, pixels) = super::rgba(&bytes).unwrap();
+    // Zero pixel budgets are always rejected before invoking any OS or runtime decoder.
+    assert_eq!(super::codec::decode_avif(&bytes, ImageLimits::new().with_max_pixels(0), false), Err(too_large()));
+    assert_eq!(super::codec::decode_avif(&bytes, ImageLimits::new().with_max_side(0), false), Err(too_large()));
+    assert_eq!(super::codec::decode_avif(&bytes, ImageLimits::new().with_max_alloc(3), false), Err(too_large()));
+
+    let Some((w, h, pixels)) = try_rgba(&bytes) else {
+        return;
+    };
     assert!(w > 0 && h > 0);
     let total_px = u64::from(w) * u64::from(h);
     let expected_bytes = w as usize * h as usize * 4;
@@ -437,36 +461,28 @@ fn rav1d_enforces_frame_size_limit_and_conversion_budget_directly() {
     assert_eq!(pixels.capacity(), expected_bytes, "RGBA conversion buffer should pre-allocate exact capacity");
     assert!(pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 255), "opaque AVIF must decode with alpha = 255");
 
-    // Extract the raw AV1 primary bitstream and invoke rav1d directly (bypassing ISO-BMFF/AV1
-    // preflight) to prove `Dav1dSettings::frame_size_limit` rejects oversized frames inside rav1d.
-    let mut reader = bytes.as_slice();
-    let parsed = avif_parse::read_avif(&mut reader).unwrap();
-    let av1 = &parsed.primary_item;
-
-    // Exact pixel budget succeeds through rav1d.
     let exact_px = ImageLimits::new().with_max_pixels(total_px);
-    let (dw, dh, dpixels) = super::codec::decode_av1_frame_with_limit(av1, exact_px).unwrap();
-    assert_eq!((dw, dh), (w, h));
-    assert_eq!(dpixels, pixels);
-    assert_eq!(dpixels.capacity(), expected_bytes);
+    #[cfg(all(any(unix, windows), not(target_vendor = "apple")))]
+    if super::codec::dav1d_available() {
+        // Extract the raw AV1 primary bitstream and invoke libdav1d directly (bypassing ISO-BMFF/AV1
+        // preflight) to prove `Dav1dSettings::frame_size_limit` rejects oversized frames in-decoder.
+        let parsed = rune_avif_parse::read_avif(&bytes).unwrap();
+        let av1 = &parsed.primary_item;
+        let (dw, dh, dpixels) = super::codec::decode_av1_frame_with_limit(av1, exact_px).unwrap();
+        assert_eq!((dw, dh), (w, h));
+        assert_eq!(dpixels, pixels);
+        assert_eq!(dpixels.capacity(), expected_bytes);
 
-    // One pixel tighter is rejected by rav1d itself with ERANGE -> too_large().
-    let too_tight_px = ImageLimits::new().with_max_pixels(total_px - 1);
-    assert_eq!(super::codec::decode_av1_frame_with_limit(av1, too_tight_px), Err(too_large()));
+        assert_eq!(super::codec::decode_av1_frame_with_limit(av1, ImageLimits::new().with_max_pixels(total_px - 1)), Err(too_large()));
+        assert_eq!(super::codec::decode_av1_frame_with_limit(av1, ImageLimits::new().with_max_pixels(0)), Err(too_large()));
+        assert_eq!(super::codec::decode_av1_frame_with_limit(av1, ImageLimits::new().with_max_side(0)), Err(too_large()));
+        assert_eq!(super::codec::decode_av1_frame_with_limit(av1, ImageLimits::new().with_max_alloc(3)), Err(too_large()));
+        assert_eq!(super::codec::decode_av1_frame_with_limit(av1, ImageLimits::new().with_max_alloc(expected_bytes as u64 - 1)), Err(too_large()));
+    }
 
-    // Zero pixel budget is rejected before opening rav1d (never passing 0 to frame_size_limit).
-    assert_eq!(super::codec::decode_av1_frame_with_limit(av1, ImageLimits::new().with_max_pixels(0)), Err(too_large()));
-    assert_eq!(super::codec::decode_av1_frame_with_limit(av1, ImageLimits::new().with_max_side(0)), Err(too_large()));
-    assert_eq!(super::codec::decode_av1_frame_with_limit(av1, ImageLimits::new().with_max_alloc(3)), Err(too_large()));
-
-    // Tight byte budget (implied pixel budget = total_px - 1) is rejected inside rav1d as well.
-    let too_tight_alloc = ImageLimits::new().with_max_alloc(expected_bytes as u64 - 1);
-    assert_eq!(super::codec::decode_av1_frame_with_limit(av1, too_tight_alloc), Err(too_large()));
-
-    // When total pixels fit `frame_size_limit` (w*h <= max_side^2 if non-square, or side cap on
-    // the long edge) the post-decode check still rejects before allocating the RGBA buffer.
+    // Tighter side cap rejects even when bypassing preflight via `decode_avif`.
     let tighter_side = ImageLimits::new().with_max_side(w.max(h) - 1);
-    assert_eq!(super::codec::decode_avif(&bytes, tighter_side), Err(too_large()));
+    assert_eq!(super::codec::decode_avif(&bytes, tighter_side, false), Err(too_large()));
 
     // End-to-end through ImageCache::load_with_limits and load_scaled_with_limits, including
     // cache-key isolation between tighter preview limits and full-budget loads.
@@ -486,7 +502,7 @@ fn rav1d_enforces_frame_size_limit_and_conversion_budget_directly() {
 }
 
 /// Builds a minimal AVIF container with arbitrary `colr` boxes associated to given item IDs.
-fn build_avif_with_colr(colr_entries: &[(u16, &[u8])]) -> Vec<u8> {
+pub(super) fn build_avif_with_colr(colr_entries: &[(u16, &[u8])]) -> Vec<u8> {
     let ftyp = bmff_box(b"ftyp", b"avif\0\0\0\0mif1avif");
     let pitm = full_box(b"pitm", 0, 0, &1u16.to_be_bytes());
     let primary_av1 = seq_hdr_reduced(16, 16, false, false);
@@ -568,8 +584,8 @@ fn avif_inspect_extracts_primary_colr_prof_and_ricc_profiles() {
     assert_eq!(inspect(&build_avif_with_colr(&[(1, b"pr")])), Ok(None));
 }
 
-#[cfg(all(feature = "avif", feature = "icc", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
-fn inject_colr_into_hello_avif(orig: &[u8], fourcc: &[u8; 4], icc: &[u8]) -> Vec<u8> {
+#[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
+pub(super) fn inject_colr_into_hello_avif(orig: &[u8], fourcc: &[u8; 4], icc: &[u8]) -> Vec<u8> {
     let u32_be = |b: &[u8]| u32::from_be_bytes(b.try_into().unwrap()) as usize;
     let ftyp_len = u32_be(&orig[0..4]);
     let meta_start = ftyp_len;
@@ -665,9 +681,23 @@ fn inject_colr_into_hello_avif(orig: &[u8], fourcc: &[u8; 4], icc: &[u8]) -> Vec
 fn avif_rgba_converts_display_p3_colr_prof_and_ricc_and_falls_back_on_srgb_or_corrupt() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../www/public/img/hello-320.avif");
     let untagged = std::fs::read(&path).unwrap();
-    let (w, h, base_pixels) = super::rgba(&untagged).unwrap();
+    let Some((w, h, base_pixels)) = try_rgba(&untagged) else {
+        return;
+    };
 
-    let p3_icc = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    let tol: u8 = if cfg!(target_vendor = "apple") { 1 } else { 0 };
+    let assert_close = |got: &[u8], want: &[u8], label: &str| {
+        assert_eq!(got.len(), want.len(), "{label}: length mismatch");
+        if tol == 0 {
+            assert_eq!(got, want, "{label}");
+        } else {
+            for (i, (&g, &e)) in got.iter().zip(want).enumerate() {
+                assert!(g.abs_diff(e) <= tol, "{label}: byte {i} got {g}, expected {e} (tol {tol})");
+            }
+        }
+    };
+
+    let p3_icc = crate::test_fixtures::icc_display_p3();
     let mut expected = base_pixels.clone();
     crate::icc::convert_rgba_to_srgb(Some(&p3_icc), &mut expected);
     assert_ne!(expected, base_pixels, "hello-320.avif must have non-grey pixels that shift under Display P3");
@@ -677,17 +707,17 @@ fn avif_rgba_converts_display_p3_colr_prof_and_ricc_and_falls_back_on_srgb_or_co
         assert_eq!(inspect(&tagged), Ok(Some(p3_icc.as_slice())));
         let (tw, th, tpixels) = super::rgba(&tagged).unwrap();
         assert_eq!((tw, th), (w, h));
-        assert_eq!(tpixels, expected, "AVIF colr {:?} must convert to sRGB", std::str::from_utf8(fourcc));
+        assert_close(&tpixels, &expected, std::str::from_utf8(fourcc).unwrap());
     }
 
-    // sRGB-tagged AVIF stays byte-identical to untagged.
-    let srgb_icc = moxcms::ColorProfile::new_srgb().encode().unwrap();
+    // sRGB-tagged AVIF stays byte-identical (or within <= 1 LSB under Apple ColorSync) to untagged.
+    let srgb_icc = crate::test_fixtures::icc_srgb();
     let srgb_avif = inject_colr_into_hello_avif(&untagged, b"rICC", &srgb_icc);
-    assert_eq!(super::rgba(&srgb_avif).unwrap().2, base_pixels);
+    assert_close(&super::rgba(&srgb_avif).unwrap().2, &base_pixels, "sRGB rICC");
 
     // Corrupt ICC profile in colr does not fail decode and leaves pixels unchanged.
     let corrupt_avif = inject_colr_into_hello_avif(&untagged, b"prof", b"corrupt-icc-data");
-    assert_eq!(super::rgba(&corrupt_avif).unwrap().2, base_pixels);
+    assert_close(&super::rgba(&corrupt_avif).unwrap().2, &base_pixels, "corrupt prof");
 }
 
 #[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
@@ -695,11 +725,12 @@ fn avif_rgba_converts_display_p3_colr_prof_and_ricc_and_falls_back_on_srgb_or_co
 fn avif_rgba_decodes_real_alpha_plane_and_enforces_budget_on_alpha_too() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../www/public/img/hello-320.avif");
     let orig = std::fs::read(&path).unwrap();
-    let (w, h, base_pixels) = super::rgba(&orig).unwrap();
+    let Some((w, h, base_pixels)) = try_rgba(&orig) else {
+        return;
+    };
 
     // Reuse hello-320.avif's real AV1 bitstream as both primary and auxiliary alpha items.
-    let mut reader = orig.as_slice();
-    let parsed = avif_parse::read_avif(&mut reader).unwrap();
+    let parsed = rune_avif_parse::read_avif(&orig).unwrap();
     let av1 = &parsed.primary_item;
     let with_alpha = build_avif(Some((w, h)), av1, Some((Some((w, h)), av1)));
 
@@ -709,12 +740,31 @@ fn avif_rgba_decodes_real_alpha_plane_and_enforces_budget_on_alpha_too() {
     // RGB channels match the opaque decode; alpha channel now carries the decoded luma plane.
     assert!(alpha_pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 255), "alpha plane must populate pixel alpha");
     for (orig_px, alpha_px) in base_pixels.as_chunks::<4>().0.iter().zip(alpha_pixels.as_chunks::<4>().0) {
+        #[cfg(target_vendor = "apple")]
+        {
+            let a = u16::from(alpha_px[3]);
+            if a == 0 {
+                assert_eq!(&alpha_px[..3], &[0, 0, 0]);
+            } else if a == 255 {
+                for c in 0..3 {
+                    assert!(alpha_px[c].abs_diff(orig_px[c]) <= 1, "c={c}");
+                }
+            } else {
+                // CGBitmapContext renders premultiplied RGBA8 before unpremultiplying.
+                for c in 0..3 {
+                    let got_p = ((u16::from(alpha_px[c]) * a + 127) / 255) as u8;
+                    let want_p = ((u16::from(orig_px[c]) * a + 127) / 255) as u8;
+                    assert!(got_p.abs_diff(want_p) <= 1, "c={c}, a={a}");
+                }
+            }
+        }
+        #[cfg(not(target_vendor = "apple"))]
         assert_eq!(&orig_px[..3], &alpha_px[..3]);
     }
 
-    // Tighter pixel budget rejects the alpha AVIF inside rav1d too.
+    // Tighter pixel budget rejects the alpha AVIF inside the native decoder too.
     let too_tight = ImageLimits::new().with_max_pixels(u64::from(w) * u64::from(h) - 1);
-    assert_eq!(super::codec::decode_avif(&with_alpha, too_tight), Err(too_large()));
+    assert_eq!(super::codec::decode_avif(&with_alpha, too_tight, false), Err(too_large()));
 }
 
 #[test]
@@ -742,16 +792,21 @@ fn avif_brand_sniffing_includes_compatible_brands() {
     beyond[0..4].copy_from_slice(&(8u32 + 8 + 32 * 4).to_be_bytes());
     assert!(!is_avif(&beyond), "the ftyp's declared size bounds its brands");
 
-    // `avis` wins over `avif`: an image sequence is not a still.
+    // `avis` wins over `avif`: an image sequence is not a still, even with `avif` major brand.
     let sequence = bmff_box(b"ftyp", b"mif1\0\0\0\0avifavis");
     assert!(is_avif(&sequence));
     assert!(check_limits(&sequence).is_err(), "an image sequence stays refused");
+    let mut avif_with_compat_avis = avif.clone();
+    avif_with_compat_avis[16..20].copy_from_slice(b"avis");
+    assert_eq!(check_limits(&avif_with_compat_avis).err().map(|e| e.0.contains("animated")), Some(true));
+    #[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
+    assert_eq!(super::rgba(&avif_with_compat_avis).err().map(|e| e.0.contains("animated")), Some(true));
 }
 
 #[test]
 fn rejects_high_bit_depth_alpha_budgeted_by_the_planes_it_allocates() {
     // An alpha item is coded monochrome, but a malformed one can declare 4:2:0/4:2:2/4:4:4:
-    // rav1d then allocates three 16-bit planes (6 B/px), not the 2 B/px its samples suggest.
+    // the AV1 decoder then allocates three 16-bit planes (6 B/px), not the 2 B/px its samples suggest.
     // 8192x8192 passes at the RGBA budget (4 B/px) and at 2 B/px, but not at 6 B/px.
     let primary = seq_hdr_reduced(8192, 8192, false, false);
     let alpha_444 = seq_hdr_reduced(8192, 8192, true, false);
@@ -772,7 +827,7 @@ fn rejects_high_bit_depth_alpha_budgeted_by_the_planes_it_allocates() {
 }
 
 #[test]
-fn avif_container_probing_works_without_rav1d() {
+fn avif_container_probing_works_without_decoder() {
     let seq = seq_hdr_reduced(64, 32, false, false);
     let avif = build_avif(Some((64, 32)), &seq, None);
     assert!(is_avif(&avif));
@@ -790,4 +845,119 @@ fn avif_decode_returns_unsupported_error_on_32bit_arm() {
     let avif = build_avif(Some((16, 16)), &seq, None);
     let err = super::rgba(&avif).unwrap_err();
     assert!(err.0.contains("32-bit ARM"), "unexpected error: {err}");
+}
+
+#[test]
+fn unpremultiply_row_zeros_transparent_rgb_rounds_translucent_and_never_overflows() {
+    let mut row = vec![
+        200, 150, 100, 0,   // transparent: zero RGB
+        12, 34, 56, 255,    // opaque: unchanged
+        1, 0, 2, 2,         // (255+1)/2=128, 0, 255
+        64, 1, 128, 128,    // 128, 2, 255
+        1, 2, 3, 100,       // 3, 5, 8
+        127, 254, 255, 254, // 128, 255, clamped 255 (max u16 numerator 65152)
+        255, 1, 0, 1,       // clamped 255, 255, 0
+        0xaa, 0xbb, 0xcc,   // trailing partial pixel: untouched
+    ];
+    super::unpremultiply_row(&mut row);
+    assert_eq!(
+        row,
+        vec![
+            0, 0, 0, 0,
+            12, 34, 56, 255,
+            128, 0, 255, 2,
+            128, 2, 255, 128,
+            3, 5, 8, 100,
+            128, 255, 255, 254,
+            255, 255, 0, 1,
+            0xaa, 0xbb, 0xcc,
+        ],
+    );
+
+    let mut empty = Vec::new();
+    super::unpremultiply_row(&mut empty);
+    assert!(empty.is_empty());
+
+    // Exhaustively match widened u32 arithmetic across every (channel, alpha) pair.
+    for a in 0u8..=255 {
+        for c in 0u8..=255 {
+            let mut px = [c, c, c, a];
+            super::unpremultiply_row(&mut px);
+            let want = match a {
+                0 => 0,
+                255 => c,
+                _ => ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8,
+            };
+            assert_eq!(px, [want, want, want, a], "c={c}, a={a}");
+        }
+    }
+}
+
+#[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
+#[test]
+fn prem_avif_container_unpremultiplies_and_zeros_transparent_rgb_end_to_end() {
+    // Pair two matching 560x359 full-range BT.601 AV1 frames so the alpha plane covers both
+    // `a == 0` pixels (under nonzero RGB) and translucent pixels where rounding differs from truncation.
+    let img_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../www/public/img");
+    let color_orig = std::fs::read(img_dir.join("opencode-home-560.avif")).unwrap();
+    let alpha_orig = std::fs::read(img_dir.join("opencode-streaming-560.avif")).unwrap();
+    let Some((w, h, opaque)) = try_rgba(&color_orig) else {
+        return;
+    };
+    let parsed_color = rune_avif_parse::read_avif(&color_orig).unwrap();
+    let parsed_alpha = rune_avif_parse::read_avif(&alpha_orig).unwrap();
+    let alpha = Some((Some((w, h)), parsed_alpha.primary_item.as_slice()));
+
+    let straight_avif = build_avif_with_prem(Some((w, h)), &parsed_color.primary_item, alpha, false);
+    let prem_avif = build_avif_with_prem(Some((w, h)), &parsed_color.primary_item, alpha, true);
+    assert!(!rune_avif_parse::read_avif(&straight_avif).unwrap().premultiplied_alpha);
+    assert!(rune_avif_parse::read_avif(&prem_avif).unwrap().premultiplied_alpha);
+
+    let (sw, sh, straight) = super::rgba(&straight_avif).unwrap();
+    let (pw, ph, prem) = super::rgba(&prem_avif).unwrap();
+    assert_eq!((sw, sh), (w, h));
+    assert_eq!((pw, ph), (w, h));
+
+    let mut saw_zero_alpha_nonzero_rgb = false;
+    let mut saw_translucent_rounding_diff = false;
+    let reference = if cfg!(target_vendor = "apple") { &opaque } else { &straight };
+    for ((s, r), p) in straight.as_chunks::<4>().0.iter().zip(reference.as_chunks::<4>().0).zip(prem.as_chunks::<4>().0) {
+        let a = s[3];
+        if cfg!(target_vendor = "apple") {
+            assert!(p[3].abs_diff(a) <= 1);
+        } else {
+            assert_eq!(p[3], a);
+        }
+        if a == 0 {
+            if r[0] != 0 || r[1] != 0 || r[2] != 0 {
+                saw_zero_alpha_nonzero_rgb = true;
+            }
+            if p[3] == 0 {
+                assert_eq!(&p[..3], &[0, 0, 0], "prem decode must zero RGB when alpha is 0");
+            }
+        } else if a < 255 {
+            let a32 = u32::from(a);
+            for c in 0..3 {
+                let trunc = (u32::from(r[c]) * 255 / a32).min(255) as u8;
+                let round = ((u32::from(r[c]) * 255 + a32 / 2) / a32).min(255) as u8;
+                if trunc != round {
+                    saw_translucent_rounding_diff = true;
+                }
+                if cfg!(target_vendor = "apple") {
+                    let got_p = ((u32::from(p[c]) * a32 + 127) / 255) as u8;
+                    assert!(got_p.abs_diff(r[c].min(a)) <= 1, "c={c}, r={}, a={a}", r[c]);
+                } else {
+                    assert_eq!(p[c], round, "c={c}, s={}, a={a}", r[c]);
+                }
+            }
+        } else if cfg!(target_vendor = "apple") {
+            for c in 0..3 {
+                assert!(p[c].abs_diff(r[c]) <= 1, "c={c}");
+            }
+        } else {
+            assert_eq!(&p[..3], &r[..3]);
+        }
+    }
+    assert!(saw_zero_alpha_nonzero_rgb, "fixture must exercise transparent pixels with nonzero RGB");
+    assert!(saw_translucent_rounding_diff, "fixture must exercise translucent rounding vs truncation");
 }

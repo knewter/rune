@@ -43,6 +43,25 @@ impl MathAsset {
             Self::Fonts => 1,
         }
     }
+
+    pub(super) const fn expected_sha256(self) -> &'static str {
+        match self {
+            Self::Wasm => super::wasm_hash::WASM_DEFLATE_SHA256,
+            Self::Fonts => super::wasm_hash::KATEX_FONTS_SHA256,
+        }
+    }
+}
+
+/// Returns `true` iff `bytes` matches the pinned 64-character lowercase SHA-256 digest for
+/// `asset` in `wasm_hash.rs`, using constant-time byte comparison.
+pub(super) fn verify_asset_sha256(asset: MathAsset, bytes: &[u8]) -> bool {
+    matches_sha256_hex(bytes, asset.expected_sha256())
+}
+
+fn matches_sha256_hex(bytes: &[u8], expected_hex: &str) -> bool {
+    let digest = rune_sha::sha256(bytes);
+    let actual_hex = rune_sha::hex_lower_32(&digest);
+    rune_sha::constant_time_eq(&actual_hex, expected_hex.as_bytes())
 }
 
 /// Explicit per-asset lazy-fetch state (`Unloaded | Loading | Ready | Failed`).
@@ -89,6 +108,14 @@ pub(super) enum AssetEffect {
     AssetsFailed,
 }
 
+fn join_asset_url(base_url: &str, asset: MathAsset) -> String {
+    let file = asset.file_name();
+    let mut url = String::with_capacity(base_url.len() + file.len());
+    url.push_str(base_url);
+    url.push_str(file);
+    url
+}
+
 /// Normalizes a caller-supplied base URL: trims surrounding whitespace and ensures non-empty
 /// paths end with `'/'` so asset filenames join cleanly.
 pub(super) fn normalize_base_url(raw: &str) -> String {
@@ -108,6 +135,8 @@ pub(super) fn normalize_base_url(raw: &str) -> String {
 #[derive(Clone, Debug)]
 pub(super) struct AssetMachine {
     base_url: Box<str>,
+    custom_base_url: bool,
+    stamped_urls: [Option<Box<str>>; 2],
     wasm: AssetState,
     fonts: AssetState,
     seq: Seq,
@@ -117,6 +146,8 @@ impl Default for AssetMachine {
     fn default() -> Self {
         Self {
             base_url: Box::from(DEFAULT_BASE_URL),
+            custom_base_url: false,
+            stamped_urls: [None, None],
             wasm: AssetState::Unloaded,
             fonts: AssetState::Unloaded,
             seq: Seq::default(),
@@ -125,16 +156,45 @@ impl Default for AssetMachine {
 }
 
 impl AssetMachine {
+    #[cfg(test)]
     pub(super) fn base_url(&self) -> &str {
         &self.base_url
     }
 
+    /// Returns `true` iff configuring `normalized` as the explicit base URL changes either
+    /// asset's effective fetch URL.
+    pub(super) fn base_url_changes_effective_urls(&self, normalized: &str) -> bool {
+        self.asset_url(MathAsset::Wasm) != join_asset_url(normalized, MathAsset::Wasm)
+            || self.asset_url(MathAsset::Fonts) != join_asset_url(normalized, MathAsset::Fonts)
+    }
+
+    pub(super) fn can_apply_stamped_urls(&self) -> bool {
+        !self.custom_base_url && self.is_unloaded()
+    }
+
+    pub(super) fn apply_stamped_urls(&mut self, wasm: Option<&str>, fonts: Option<&str>) -> bool {
+        if !self.can_apply_stamped_urls() {
+            return false;
+        }
+        let mut changed = false;
+        for (idx, raw) in [(MathAsset::Wasm.index(), wasm), (MathAsset::Fonts.index(), fonts)] {
+            if let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty())
+                && self.stamped_urls[idx].as_deref() != Some(trimmed)
+            {
+                self.stamped_urls[idx] = Some(Box::from(trimmed));
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub(super) fn asset_url(&self, asset: MathAsset) -> String {
-        let file = asset.file_name();
-        let mut url = String::with_capacity(self.base_url.len() + file.len());
-        url.push_str(&self.base_url);
-        url.push_str(file);
-        url
+        if !self.custom_base_url
+            && let Some(stamped) = &self.stamped_urls[asset.index()]
+        {
+            return stamped.as_ref().to_owned();
+        }
+        join_asset_url(&self.base_url, asset)
     }
 
     #[cfg(test)]
@@ -215,13 +275,16 @@ impl AssetMachine {
             }
             AssetEvent::SetBaseUrl(raw) => {
                 let normalized = normalize_base_url(&raw);
-                if normalized == self.base_url.as_ref() {
+                let url_changed = self.base_url_changes_effective_urls(&normalized);
+                self.base_url = normalized.into_boxed_str();
+                self.custom_base_url = true;
+                self.stamped_urls = [None, None];
+                if !url_changed {
                     return fx;
                 }
                 let was_waiting_on_load = !self.is_failed()
                     && (matches!(self.wasm, AssetState::Loading { .. })
                         || matches!(self.fonts, AssetState::Loading { .. }));
-                self.base_url = normalized.into_boxed_str();
                 self.wasm = AssetState::Unloaded;
                 self.fonts = AssetState::Unloaded;
                 if was_waiting_on_load {

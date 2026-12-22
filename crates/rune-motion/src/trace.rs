@@ -2,6 +2,7 @@
 //! exact "this was animated on purpose" intent bits. Same format apps write
 //! and `motion-lint analyze` reads.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -9,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::props::{NodeId, PropId, prop};
 use crate::scene::Presented;
 use crate::store::{FxMap, MotionEvent};
+use crate::value::Rect;
 
 /// Delta-encoded motion-lint scalar channels. Values hold until sampled again or removed.
 #[derive(Default)]
@@ -195,6 +197,17 @@ impl Write for SharedBuffer {
     }
 }
 
+/// Retained byte-capacity target for reused `metas` and `elems` scratch strings, trimmed back with
+/// 2x hysteresis (`> 2 * MAX_SCRATCH_CAP`) after spike frames.
+const MAX_SCRATCH_CAP: usize = 256 * 1024;
+/// Retained entry-capacity target for the reused `intent_rects` lookup map, trimmed back with 2x
+/// hysteresis (`> 8192`, above `hashbrown`'s 7168-entry rounding for 4096) after spike frames.
+const MAX_INTENT_RECTS_CAP: usize = 4096;
+/// Minimum `intents` count before indexing `presented` rects in `intent_rects`.
+const INTENT_INDEX_MIN_INTENTS: usize = 4;
+/// Minimum `presented` count before indexing `presented` rects in `intent_rects`.
+const INTENT_INDEX_MIN_PRESENTED: usize = 16;
+
 /// A traced element's name and namespace, both optional and static.
 type Described = (Option<&'static str>, Option<(&'static str, &'static str)>);
 
@@ -209,6 +222,9 @@ pub struct MotionTrace {
     hz: f64,
     time_scale: f32,
     line: String,
+    metas: String,
+    elems: String,
+    intent_rects: HashMap<u64, Rect>,
     names: FxMap<u64, &'static str>,
     described: FxMap<u64, Described>,
     namespaces: FxMap<u64, (&'static str, &'static str)>,
@@ -224,14 +240,18 @@ pub struct MotionTrace {
 impl MotionTrace {
     pub fn new(out: impl Write + Send + 'static, header: &TraceHeader) -> io::Result<MotionTrace> {
         let mut out: Box<dyn Write + Send> = Box::new(io::BufWriter::new(out));
+        let width = finite_f32(header.width, 0.0);
+        let height = finite_f32(header.height, 0.0);
+        let hz = if header.hz.is_finite() && header.hz > 0.0 { header.hz } else { 60.0 };
+        let scale = finite_f32(header.scale, 1.0);
         writeln!(
             out,
             r#"{{"type":"header","launch":{},"width":{},"height":{},"hz":{},"scale":{},"platform":"rune","units":"pt","clock":"virtual"}}"#,
             JsonStr(&header.launch),
-            header.width,
-            header.height,
-            header.hz,
-            header.scale
+            width,
+            height,
+            hz,
+            scale
         )?;
         Ok(MotionTrace {
             out,
@@ -239,9 +259,12 @@ impl MotionTrace {
             ids: FxMap::default(),
             states: FxMap::default(),
             last_t: None,
-            hz: header.hz.max(1.0) as f64,
+            hz: f64::from(hz).max(1.0),
             time_scale: 1.0,
             line: String::new(),
+            metas: String::new(),
+            elems: String::new(),
+            intent_rects: HashMap::new(),
             names: FxMap::default(),
             described: FxMap::default(),
             namespaces: FxMap::default(),
@@ -267,8 +290,9 @@ impl MotionTrace {
     }
 
     /// The clock's time scale, written as `sc` so motion-lint counts the app's own frames.
+    /// Non-finite values fall back to `1.0`.
     pub fn set_time_scale(&mut self, sc: f32) {
-        self.time_scale = sc;
+        self.time_scale = finite_f32(sc, 1.0);
     }
 
     /// Set before the first frame when comparing against another host (for example `pill`).
@@ -328,8 +352,13 @@ impl MotionTrace {
         events: &[MotionEvent],
         intents: &[(NodeId, u32, f32)],
     ) {
-        let t_ms = t * 1000.0;
-        let n = self.last_t.map_or(1, |last| (((t_ms - last) / (1000.0 / self.hz)).round().max(1.0)) as u64);
+        let raw_t_ms = t * 1000.0;
+        let t_ms = if raw_t_ms.is_finite() { raw_t_ms } else { 0.0 };
+        let step_ms = 1000.0 / self.hz;
+        let n = self.last_t.map_or(1, |last| {
+            let frames = (t_ms - last) / step_ms;
+            if frames.is_finite() { frames.round().max(1.0) as u64 } else { 1 }
+        });
         self.last_t = Some(t_ms);
         let mut line = std::mem::take(&mut self.line);
         line.clear();
@@ -366,8 +395,10 @@ impl MotionTrace {
             self.event_ends.clear();
             line.push(']');
         }
-        let mut metas = String::new();
-        let mut elems = String::new();
+        let mut metas = std::mem::take(&mut self.metas);
+        metas.clear();
+        let mut elems = std::mem::take(&mut self.elems);
+        elems.clear();
         for (idx, p) in presented.iter().enumerate() {
             let id = self.id(p.node);
             let name = self.names.get(&p.node.0).copied();
@@ -430,21 +461,33 @@ impl MotionTrace {
         }
         if !intents.is_empty() {
             line.push_str(r#","ai":["#);
-            for (k, &(node, bits, secs)) in intents.iter().enumerate() {
-                let id = self.id(node);
-                let rect = presented.iter().find(|p| p.node == node).map(|p| p.rect).unwrap_or_default();
-                if k > 0 {
-                    line.push(',');
+            if intents.len() >= INTENT_INDEX_MIN_INTENTS
+                && presented.len() >= INTENT_INDEX_MIN_PRESENTED
+            {
+                self.intent_rects.clear();
+                self.intent_rects.reserve(presented.len());
+                for p in presented {
+                    self.intent_rects.entry(p.node.0).or_insert(p.rect);
                 }
-                write!(
-                    line,
-                    "[{id},{},{},{},{},{bits},{}]",
-                    r2(rect.x),
-                    r2(rect.y),
-                    r2(rect.w),
-                    r2(rect.h),
-                    (secs * 1000.0).round()
-                ).ok();
+                for (k, &(node, bits, secs)) in intents.iter().enumerate() {
+                    let id = self.id(node);
+                    let rect = self.intent_rects.get(&node.0).copied().unwrap_or_default();
+                    write_intent(&mut line, k, id, rect, bits, secs);
+                }
+                self.intent_rects.clear();
+                if self.intent_rects.capacity() > MAX_INTENT_RECTS_CAP * 2 {
+                    self.intent_rects.shrink_to(MAX_INTENT_RECTS_CAP);
+                }
+            } else {
+                for (k, &(node, bits, secs)) in intents.iter().enumerate() {
+                    let id = self.id(node);
+                    let rect = presented
+                        .iter()
+                        .find(|p| p.node == node)
+                        .map(|p| p.rect)
+                        .unwrap_or_default();
+                    write_intent(&mut line, k, id, rect, bits, secs);
+                }
             }
             line.push(']');
         }
@@ -454,6 +497,8 @@ impl MotionTrace {
         if !elems.is_empty() {
             write!(line, r#","e":[{elems}]"#).ok();
         }
+        restore_scratch(&mut self.metas, metas);
+        restore_scratch(&mut self.elems, elems);
         if !gone.is_empty() {
             let mut wrote = false;
             for node in gone {
@@ -491,16 +536,52 @@ impl Drop for MotionTrace {
     }
 }
 
+fn restore_scratch(slot: &mut String, mut buf: String) {
+    buf.clear();
+    if buf.capacity() > MAX_SCRATCH_CAP * 2 {
+        buf.shrink_to(MAX_SCRATCH_CAP);
+    }
+    *slot = buf;
+}
+
+fn write_intent(line: &mut String, k: usize, id: u32, rect: Rect, bits: u32, secs: f32) {
+    if k > 0 {
+        line.push(',');
+    }
+    let dur_ms = finite_f32((secs * 1000.0).round(), 0.0);
+    write!(
+        line,
+        "[{id},{},{},{},{},{bits},{}]",
+        r2(rect.x),
+        r2(rect.y),
+        r2(rect.w),
+        r2(rect.h),
+        dur_ms
+    )
+    .ok();
+}
+
 fn same(a: &[f32; 12], b: &[f32; 12]) -> bool {
     a.iter().zip(b).all(|(x, y)| x == y || (x.is_nan() && y.is_nan()))
 }
 
+fn finite_f32(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
 fn r2(v: f32) -> f64 {
-    (v as f64 * 100.0).round() / 100.0
+    if !v.is_finite() {
+        return 0.0;
+    }
+    (f64::from(v) * 100.0).round() / 100.0
 }
 
 fn r3(v: f64) -> f64 {
-    (v * 1000.0).round() / 1000.0
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let out = (v * 1000.0).round() / 1000.0;
+    if out.is_finite() { out } else { v }
 }
 
 struct JsonStr<'a>(&'a str);

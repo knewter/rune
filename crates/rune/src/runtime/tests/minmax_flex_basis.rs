@@ -5,7 +5,7 @@
 use super::{Node, Runtime};
 use crate::el::{col, el, row};
 use crate::{Cx, El, Env, memo};
-use rune_taffy::prelude::{CompactStyle, Dimension, LengthPercentageAuto, length, percent};
+use rune_layout::prelude::{CompactStyle, Dimension, LengthPercentageAuto, length, percent};
 
 fn rect_of<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
     rt.elements()
@@ -288,12 +288,12 @@ fn non_finite_and_negative_inputs_sanitize_to_zero() {
 #[test]
 fn memo_and_commit_diff_percent_vs_point_transitions_and_preserve_struct_sizes() {
     assert!(std::mem::size_of::<El>() <= 160);
-    assert!(std::mem::size_of::<Node>() <= 144);
+    assert!(std::mem::size_of::<Node>() <= 104);
     assert!(std::mem::size_of::<CompactStyle>() <= 48);
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160);
-        assert_eq!(std::mem::size_of::<Node>(), 144);
+        assert!(std::mem::size_of::<Node>() <= 104);
         assert_eq!(std::mem::size_of::<CompactStyle>(), 48);
     }
 

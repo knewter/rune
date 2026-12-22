@@ -33,7 +33,7 @@ fn maybe_memo(
 fn settle<S: 'static>(rt: &mut Runtime<S>) {
     rt.frame(0.0);
     for _ in 0..80 {
-        if !rt.frame(1.0 / 60.0) {
+        if !rt.frame(1.0 / 60.0) && rt.wake_deadline().is_none() {
             break;
         }
     }
@@ -60,11 +60,11 @@ fn assert_parity<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: 
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
         assert_eq!(a.key, b.key, "{step}: node[{idx}] key");
         assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
-        assert_eq!(a.local, b.local, "{step}: node[{idx}] local ({})", a.path);
-        assert_eq!(a.target, b.target, "{step}: node[{idx}] target ({})", a.path);
+        assert_eq!(memo_rt.node_local(idx), fresh_rt.node_local(idx), "{step}: node[{idx}] local ({})", a.path);
+        assert_eq!(memo_rt.node_target(idx), fresh_rt.node_target(idx), "{step}: node[{idx}] target ({})", a.path);
         assert_eq!(
-            memo_rt.tree.tables.node_inset(a),
-            fresh_rt.tree.tables.node_inset(b),
+            memo_rt.node_inset(a),
+            fresh_rt.node_inset(b),
             "{step}: node[{idx}] inset ({})",
             a.path
         );
@@ -164,8 +164,8 @@ fn warm_parked_splice_preserves_node_ids_hits_compact_cache_and_reflows_on_resiz
         rt.frame(1.0 / 60.0);
     }
     assert_parity(&rt_m, &rt_f, "switch-to-tab-1");
-    assert_eq!(rt_m.commit.memo.parked.len(), 1);
-    assert_eq!(rt_m.commit.memo.parked.retained_text_layout_count(), 0);
+    assert_eq!(rt_m.commit.memo_reuse.parked.len(), 1);
+    assert_eq!(rt_m.commit.memo_reuse.parked.retained_text_layout_count(), 0);
     for (path, id) in &tab0_ids {
         assert_eq!(
             rt_m.tree.path_ids.get(path.as_str()).map(|n| n.0),
@@ -184,13 +184,12 @@ fn warm_parked_splice_preserves_node_ids_hits_compact_cache_and_reflows_on_resiz
         rt.frame(1.0 / 60.0);
     }
     assert_parity(&rt_m, &rt_f, "warm-return-tab-0");
-    assert_eq!(rt_m.commit.memo.parked.splice_count(), 1);
+    assert_eq!(rt_m.commit.memo_reuse.parked.splice_count(), 1);
     assert_eq!(
         snapshot_ids(&rt_m, "warm-tab-0"),
         tab0_ids,
         "warm parked restore must preserve every NodeId"
     );
-    #[cfg(not(feature = "baseline-taffy"))]
     assert!(
         rt_m.stats.layout_solver_visits < rt_f.stats.layout_solver_visits / 2,
         "warm parked splice must hit CompactCache (memo visits={} vs fresh visits={})",
@@ -208,7 +207,7 @@ fn warm_parked_splice_preserves_node_ids_hits_compact_cache_and_reflows_on_resiz
     }
     assert_parity(&rt_m, &rt_f, "re-depart-tab-0");
     assert!(
-        rt_m.commit.memo.parked.core_reuse_count() >= 1,
+        rt_m.commit.memo_reuse.parked.core_reuse_count() >= 1,
         "clean re-departure must reuse Arc<ParkedFlatCore>"
     );
 
@@ -233,7 +232,7 @@ fn warm_parked_splice_preserves_node_ids_hits_compact_cache_and_reflows_on_resiz
         });
         rt.frame(1.0 / 60.0);
     }
-    let splices_before_scale = rt_m.commit.memo.parked.splice_count();
+    let splices_before_scale = rt_m.commit.memo_reuse.parked.splice_count();
     for rt in [&mut rt_m, &mut rt_f] {
         rt.set_viewport((220.0, 360.0), 2.0);
         rt.update(|s, tx| {
@@ -244,7 +243,7 @@ fn warm_parked_splice_preserves_node_ids_hits_compact_cache_and_reflows_on_resiz
     }
     assert_parity(&rt_m, &rt_f, "return-after-scale-change");
     assert_eq!(
-        rt_m.commit.memo.parked.splice_count(),
+        rt_m.commit.memo_reuse.parked.splice_count(),
         splices_before_scale,
         "scale change must bypass stale parked snapshot"
     );
@@ -337,7 +336,7 @@ fn scroll_chrome_and_scroll_x_children_park_and_splice_cleanly() {
     }
     assert_parity(&rt_m, &rt_f, "chrome-switch-1");
     assert_eq!(
-        rt_m.commit.memo.parked.len(),
+        rt_m.commit.memo_reuse.parked.len(),
         2,
         "both scroll_x direct child memo and same-path scroll_chrome memo must park"
     );
@@ -350,12 +349,13 @@ fn scroll_chrome_and_scroll_x_children_park_and_splice_cleanly() {
         rt.frame(1.0 / 60.0);
     }
     assert_parity(&rt_m, &rt_f, "chrome-return-0");
-    assert_eq!(rt_m.commit.memo.parked.splice_count(), 2);
+    assert_eq!(rt_m.commit.memo_reuse.parked.splice_count(), 2);
     assert_eq!(snapshot_ids(&rt_m, "chrome-tab-0"), ids0);
 }
 
 #[test]
 fn virtual_window_region_parks_splices_with_zero_row_builds_and_fails_closed() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct State {
         use_region: bool,
         tab: usize,
@@ -443,7 +443,7 @@ fn virtual_window_region_parks_splices_with_zero_row_builds_and_fails_closed() {
         settle(rt);
     }
     assert_parity(&rt_m, &rt_f, "vtab-switch-1");
-    assert_eq!(rt_m.commit.memo.parked.len(), 1, "settled virtual region must park");
+    assert_eq!(rt_m.commit.memo_reuse.parked.len(), 1, "settled virtual region must park");
 
     // Warm return Tab 1 -> Tab 0 at identical state/viewport: ZERO build_row() calls!
     builds_m.set(0);
@@ -456,7 +456,7 @@ fn virtual_window_region_parks_splices_with_zero_row_builds_and_fails_closed() {
     }
     assert_parity(&rt_m, &rt_f, "vtab-warm-return-0");
     assert_eq!(builds_m.get(), 0, "warm parked virtual region must skip build_row()");
-    assert!(rt_m.commit.memo.parked.splice_count() >= 1);
+    assert!(rt_m.commit.memo_reuse.parked.splice_count() >= 1);
     assert_eq!(snapshot_ids(&rt_m, "vtab-0"), row_ids0);
 
     // Fail-closed: mutate Tracked read by rows while Tab 0 is parked -> must rebuild cleanly.
@@ -541,8 +541,8 @@ fn rest_flushes_parked_bytes_live_cores_and_parked_path_ids() {
         });
         rt.frame(1.0 / 60.0);
     }
-    assert_eq!(rt.commit.memo.parked.len(), 1);
-    assert!(rt.commit.memo.parked.parked_id_count() >= tab0_paths.len());
+    assert_eq!(rt.commit.memo_reuse.parked.len(), 1);
+    assert!(rt.commit.memo_reuse.parked.parked_id_count() >= tab0_paths.len());
     for p in &tab0_paths {
         assert!(
             rt.tree.path_ids.contains_key(p.as_str()),
@@ -551,12 +551,12 @@ fn rest_flushes_parked_bytes_live_cores_and_parked_path_ids() {
     }
 
     rt.rest();
-    assert_eq!(rt.commit.memo.parked.len(), 0, "rest() drops cold parked entries");
-    assert_eq!(rt.commit.memo.parked.live_core_len(), 0, "rest() drops live cores");
-    assert_eq!(rt.commit.memo.parked.total_nodes(), 0);
-    assert_eq!(rt.commit.memo.parked.total_bytes(), 0);
-    assert_eq!(rt.commit.memo.parked.lease_bytes(), 0);
-    assert_eq!(rt.commit.memo.parked.parked_id_count(), 0);
+    assert_eq!(rt.commit.memo_reuse.parked.len(), 0, "rest() drops cold parked entries");
+    assert_eq!(rt.commit.memo_reuse.parked.live_core_len(), 0, "rest() drops live cores");
+    assert_eq!(rt.commit.memo_reuse.parked.total_nodes(), 0);
+    assert_eq!(rt.commit.memo_reuse.parked.total_bytes(), 0);
+    assert_eq!(rt.commit.memo_reuse.parked.lease_bytes(), 0);
+    assert_eq!(rt.commit.memo_reuse.parked.parked_id_count(), 0);
     for p in &tab0_paths {
         assert!(
             !rt.tree.path_ids.contains_key(p.as_str()),
@@ -566,6 +566,7 @@ fn rest_flushes_parked_bytes_live_cores_and_parked_path_ids() {
 }
 #[test]
 fn same_size_edit_on_mounted_virtual_tab_never_resurrects_stale_text() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct State {
         use_region: bool,
         tab: usize,
@@ -634,7 +635,7 @@ fn same_size_edit_on_mounted_virtual_tab_never_resurrects_stale_text() {
         }
     }
     assert_parity(&rt_m, &rt_f, "same-size-edit-after-splice");
-    assert_eq!(rt_m.commit.memo.parked.live_core_len(), 1);
+    assert_eq!(rt_m.commit.memo_reuse.parked.live_core_len(), 1);
 
     // Same-size text edit while Tab 0 is live (`11` -> `22`, identical width/height/layout).
     // Must evict stale `live_cores` so switching away and back NEVER resurrects `note=11`.
@@ -647,7 +648,7 @@ fn same_size_edit_on_mounted_virtual_tab_never_resurrects_stale_text() {
     }
     assert_parity(&rt_m, &rt_f, "same-size-edit-live");
     assert_eq!(
-        rt_m.commit.memo.parked.live_core_len(),
+        rt_m.commit.memo_reuse.parked.live_core_len(),
         0,
         "rebuilt same-size virtual tab must evict stale live_core"
     );
@@ -759,8 +760,8 @@ fn different_virtual_list_same_path_and_geometry_fails_closed_on_row_key_mismatc
         });
         settle(rt);
     }
-    assert_eq!(rt_m.commit.memo.parked.len(), 1);
-    let splices_before = rt_m.commit.memo.parked.splice_count();
+    assert_eq!(rt_m.commit.memo_reuse.parked.len(), 1);
+    let splices_before = rt_m.commit.memo_reuse.parked.splice_count();
     for rt in [&mut rt_m, &mut rt_f] {
         rt.update(|s, tx| {
             tx.instant();
@@ -771,7 +772,7 @@ fn different_virtual_list_same_path_and_geometry_fails_closed_on_row_key_mismatc
     }
     assert_parity(&rt_m, &rt_f, "same-path-vlist-beta");
     assert_eq!(
-        rt_m.commit.memo.parked.splice_count(),
+        rt_m.commit.memo_reuse.parked.splice_count(),
         splices_before,
         "different row keys at the same path/geometry must fail closed"
     );
@@ -854,7 +855,7 @@ fn selected_row_reveal_fails_closed_on_warm_virtual_list_return() {
         });
         settle(rt);
     }
-    let splices_before = rt_m.commit.memo.parked.splice_count();
+    let splices_before = rt_m.commit.memo_reuse.parked.splice_count();
     for rt in [&mut rt_m, &mut rt_f] {
         rt.update(|s, tx| {
             tx.instant();
@@ -864,8 +865,70 @@ fn selected_row_reveal_fails_closed_on_warm_virtual_list_return() {
     }
     assert_parity(&rt_m, &rt_f, "sel-reveal-return-0");
     assert_eq!(
-        rt_m.commit.memo.parked.splice_count(),
+        rt_m.commit.memo_reuse.parked.splice_count(),
         splices_before,
         "reveal_selected virtual list must fail closed so note_selected_row runs"
+    );
+}
+
+#[test]
+fn overflowing_scroll_panel_preserves_cold_final_compact_cache_across_park_and_splice() {
+    struct State {
+        use_memo: bool,
+        tab: usize,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let tab = s.tab;
+        let pane = maybe_memo(s.use_memo, format!("cold-final-tab-{tab}"), tab, || {
+            let cards = (0..18).map(|i| {
+                row()
+                    .key(format!("row-{i}"))
+                    .w_full()
+                    .h(48.0)
+                    .padding(6.0)
+                    .child(text(format!("Overflow tab {tab} row {i}")).key("lbl"))
+            });
+            col()
+                .w_full()
+                .h(180.0)
+                .scroll(ScrollSpec::default())
+                .children(cards)
+        });
+        col().key("root").w_full().h_full().child(pane)
+    }
+
+    let mut rt_m = Runtime::new(
+        State { use_memo: true, tab: 0 },
+        view,
+        (360.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    let mut rt_f = Runtime::new(
+        State { use_memo: false, tab: 0 },
+        view,
+        (360.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    rt_m.frame(0.0);
+    rt_f.frame(0.0);
+    assert_parity(&rt_m, &rt_f, "cold-final-init");
+
+    for next_tab in [1usize, 0usize] {
+        for rt in [&mut rt_m, &mut rt_f] {
+            rt.update(|s, tx| {
+                tx.instant();
+                s.tab = next_tab;
+            });
+            rt.frame(1.0 / 60.0);
+        }
+    }
+    assert_parity(&rt_m, &rt_f, "cold-final-return");
+    assert_eq!(rt_m.commit.memo_reuse.parked.splice_count(), 1);
+    assert!(
+        rt_m.stats.layout_solver_visits < rt_f.stats.layout_solver_visits / 2,
+        "overflowing scroll panel must retain cold_final CompactCache (memo={} vs fresh={})",
+        rt_m.stats.layout_solver_visits,
+        rt_f.stats.layout_solver_visits
     );
 }

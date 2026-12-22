@@ -8,7 +8,10 @@ use rune_motion::{NodeId, Spring, Vec2};
 use rune_paint::Instance;
 
 use super::geom::PresentRect;
-use super::pose::{ArmedScrollChrome, PaintedCoverage};
+use super::pose::{
+    ArmedScrollChrome, POSE_MAX_FADE_QUADS, POSE_MAX_STATIONARY_SPANS, PaintedCoverage,
+    RetainedScrollFadeSpec, StationaryTargetSpans,
+};
 use super::types::{
     LayerTraits, ResourceFence, RetainedLayerId, ScrollConfig, TargetGeneration, TargetId,
     sanitize_opacity, sanitize_scale, sanitize_vec2,
@@ -67,6 +70,9 @@ pub struct RetainedLayerSpec {
     /// On native targets, prefer the dedicated background `ThreadedPresenter` executor; on
     /// `wasm32` (and when `false`), runs synchronously through `InlinePresenter`.
     pub prefer_threaded: bool,
+    /// Opt into single-direct-layer off-UI-thread `PoseOnly` presentation leasing on supported
+    /// native hosts (macOS direct Metal) while the app thread is busy. Defaults to `false`.
+    pub independent_present: bool,
 }
 
 /// Generates by-value builder setters that assign the listed fields in order and return `self`.
@@ -99,6 +105,7 @@ impl RetainedLayerSpec {
             resource_fences: Vec::new(),
             pinned_for_composition: false,
             prefer_threaded: false,
+            independent_present: false,
         }
     }
 
@@ -133,6 +140,10 @@ impl RetainedLayerSpec {
         [const] with_pinned_for_composition(pinned: bool) => { pinned_for_composition = pinned }
         /// Opts into the native dedicated-thread `ThreadedPresenter` executor when available.
         [const] with_threaded(threaded: bool) => { prefer_threaded = threaded }
+        /// Opts into single-direct-layer off-UI-thread `PoseOnly` presentation leasing while the
+        /// app thread is busy (effective only when paired with `with_threaded(true)` on eligible
+        /// direct-Metal windows).
+        [const] with_independent_present(independent: bool) => { independent_present = independent }
     }
 
     /// Pins a GPU/atlas resource lifetime token for this retained layer.
@@ -166,6 +177,7 @@ impl RetainedLayerSpec {
             && self.resource_fences == other.resource_fences
             && self.pinned_for_composition == other.pinned_for_composition
             && self.prefer_threaded == other.prefer_threaded
+            && self.independent_present == other.independent_present
     }
 }
 
@@ -176,6 +188,7 @@ pub struct RetainedTargetBinding {
     pub generation: TargetGeneration,
     pub node_id: NodeId,
     pub local_rect: PresentRect,
+    pub stationary: bool,
 }
 
 /// Captured base-frame GPU instance slice and z-order metadata for one eligible retained layer.
@@ -238,11 +251,33 @@ pub struct RetainedLayerContent {
     pub virtual_window: Option<VirtualWindowCertificate>,
     /// Optional certified declarative vertical native scrollbar bound to this viewport.
     pub scroll_chrome: Option<ArmedScrollChrome>,
-    /// Content hash over scale, base bounds, base clip, and raw instance bytes.
+    /// Optional certified root 1D vertical `.scroll_fade(...)` scrim specification.
+    pub scroll_fade: Option<RetainedScrollFadeSpec>,
+    /// Number of active stationary sub-spans in [`Self::stationary_spans`].
+    pub stationary_span_count: u8,
+    /// Relative instance sub-spans `[start, end)` inside `instances` drawn without scroll pose.
+    pub stationary_spans: [[u32; 2]; POSE_MAX_STATIONARY_SPANS],
+    /// Relative stationary target spans (wheel/help/overlay) and sticky root node IDs.
+    pub stationary_targets: StationaryTargetSpans,
+    /// `true` when at least one entry in `targets` carries `stationary == true` (bypasses `LayerTargetGrid`).
+    pub has_stationary_targets: bool,
+    /// Content hash over scale, base bounds, base clip, stationary spans, and raw instance bytes.
     pub content_hash: u64,
 }
 
 impl RetainedLayerContent {
+    /// Fixed GPU fade-scrim slot count appended after `instances` (`0` or `2`).
+    #[inline]
+    pub const fn fade_count(&self) -> u8 {
+        if self.scroll_fade.is_some() { POSE_MAX_FADE_QUADS as u8 } else { 0 }
+    }
+
+    /// Active stationary sub-spans relative to `instances` (`&[]` when none).
+    #[inline]
+    pub fn stationary_spans(&self) -> &[[u32; 2]] {
+        &self.stationary_spans[..(self.stationary_span_count as usize).min(POSE_MAX_STATIONARY_SPANS)]
+    }
+
     /// Returns `true` when any higher-z normal UI / overlay occluder rect covers `point`, or
     /// when higher-z occluders overflowed `MAX_OVERLAY_OCCLUDERS` (fail-closed against click-through).
     #[inline]
@@ -263,24 +298,96 @@ impl RetainedLayerContent {
     }
 }
 
-/// Computes a fast deterministic hash for normalized retained instances and capture geometry so
-/// unchanged commits reuse the existing `Arc<Vec<Instance>>` without cloning or reallocating.
-pub fn hash_retained_content(
+#[inline]
+fn hash_retained_header(
     dpi_scale: f32,
     base_bounds: PresentRect,
     base_clip: PresentRect,
     base_scroll_offset: Vec2,
-    instances: &[Instance],
-) -> u64 {
+    inst_len: usize,
+    stationary_spans: &[[u32; 2]],
+    scroll_fade: Option<&RetainedScrollFadeSpec>,
+) -> rune_motion::Fx {
     let mut h = rune_motion::Fx::default();
     sanitize_scale(dpi_scale).to_bits().hash(&mut h);
     let (b, c, o) = (base_bounds, base_clip, base_scroll_offset);
     for v in [b.x, b.y, b.w, b.h, c.x, c.y, c.w, c.h, o.x, o.y] {
         v.to_bits().hash(&mut h);
     }
-    instances.len().hash(&mut h);
-    bytemuck::cast_slice::<Instance, u8>(instances).hash(&mut h);
+    inst_len.hash(&mut h);
+    stationary_spans.len().hash(&mut h);
+    for &[s, e] in stationary_spans {
+        s.hash(&mut h);
+        e.hash(&mut h);
+    }
+    RetainedScrollFadeSpec::opt_hash_into(scroll_fade, &mut h);
+    h
+}
+
+#[inline]
+fn mix_instance_words(h: &mut rune_motion::Fx, inst: &Instance) {
+    let bytes = bytemuck::cast_slice::<Instance, u8>(core::slice::from_ref(inst));
+    for chunk in bytes.chunks_exact(8) {
+        h.write_u64(u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]));
+    }
+}
+
+/// Computes a fast deterministic hash for normalized retained instances, capture geometry, and
+/// stationary sub-spans so unchanged commits reuse `Arc<Vec<Instance>>` without reallocating.
+pub fn hash_retained_content(
+    dpi_scale: f32,
+    base_bounds: PresentRect,
+    base_clip: PresentRect,
+    base_scroll_offset: Vec2,
+    instances: &[Instance],
+    stationary_spans: &[[u32; 2]],
+    scroll_fade: Option<&RetainedScrollFadeSpec>,
+) -> u64 {
+    let mut h = hash_retained_header(
+        dpi_scale,
+        base_bounds,
+        base_clip,
+        base_scroll_offset,
+        instances.len(),
+        stationary_spans,
+        scroll_fade,
+    );
+    for inst in instances {
+        mix_instance_words(&mut h, inst);
+    }
     h.finish()
+}
+
+/// Computes both [`hash_retained_content`] and [`glyph_pages_mask`] in a single pass over
+/// `instances`, eliminating a second scan across retained instance streams.
+pub fn hash_and_scan_retained_content(
+    dpi_scale: f32,
+    base_bounds: PresentRect,
+    base_clip: PresentRect,
+    base_scroll_offset: Vec2,
+    instances: &[Instance],
+    stationary_spans: &[[u32; 2]],
+    scroll_fade: Option<&RetainedScrollFadeSpec>,
+) -> (u64, u32) {
+    let mut h = hash_retained_header(
+        dpi_scale,
+        base_bounds,
+        base_clip,
+        base_scroll_offset,
+        instances.len(),
+        stationary_spans,
+        scroll_fade,
+    );
+    let mut mask = 0u32;
+    for inst in instances {
+        mix_instance_words(&mut h, inst);
+        if inst.kind() == Some(rune_paint::Kind::Glyph) {
+            mask |= 1u32 << (inst.params[2].max(0.0) as u32).min(31);
+        }
+    }
+    (h.finish(), mask)
 }
 
 /// Computes the 32-bit glyph atlas page mask sampled by `instances` so `TextSystem` pins them
@@ -289,7 +396,7 @@ pub fn glyph_pages_mask(instances: &[Instance]) -> u32 {
     let mut mask = 0u32;
     for inst in instances
         .iter()
-        .filter(|i| i.params[1] == rune_paint::KIND_GLYPH)
+        .filter(|i| i.kind() == Some(rune_paint::Kind::Glyph))
     {
         mask |= 1u32 << (inst.params[2].max(0.0) as u32).min(31);
     }
@@ -301,4 +408,34 @@ pub fn glyph_pages_mask(instances: &[Instance]) -> u32 {
 pub fn instances_bytes_eq(a: &[Instance], b: &[Instance]) -> bool {
     a.len() == b.len()
         && bytemuck::cast_slice::<Instance, u8>(a) == bytemuck::cast_slice::<Instance, u8>(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use rune_paint::{Instance, KIND_GLYPH, KIND_RECT, NO_CLIP};
+
+    use super::{PresentRect, Vec2, glyph_pages_mask, hash_and_scan_retained_content};
+
+    #[test]
+    fn glyph_pages_mask_decodes_spatial_tagged_glyphs() {
+        let tagged = Instance {
+            params: [0.0, KIND_GLYPH, 7.0, 1.0],
+            clip: NO_CLIP,
+            ..bytemuck::Zeroable::zeroed()
+        }
+        .with_spatial_id(3);
+        let rect = Instance {
+            params: [0.0, KIND_RECT, 2.0, 0.0],
+            clip: NO_CLIP,
+            ..bytemuck::Zeroable::zeroed()
+        }
+        .with_spatial_id(3);
+        let instances = [tagged, rect];
+        let r = PresentRect::new(0.0, 0.0, 100.0, 100.0);
+        assert_eq!(glyph_pages_mask(&instances), 1 << 7);
+        assert_eq!(
+            hash_and_scan_retained_content(1.0, r, r, Vec2::ZERO, &instances, &[], None).1,
+            1 << 7
+        );
+    }
 }

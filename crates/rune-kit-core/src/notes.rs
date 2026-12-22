@@ -66,7 +66,7 @@ impl<'a> Note<'a> {
     }
 
     pub fn gap(mut self, gap: f32) -> Self {
-        self.gap = gap;
+        self.gap = if gap.is_finite() { gap.max(0.0) } else { 12.0 };
         self
     }
 
@@ -277,7 +277,14 @@ fn parse_size(lines: &[&str]) -> SizeBar {
 /// only a grouped number pays for the copy without commas.
 fn parse_grouped(s: &str) -> i64 {
     let digits: Cow<'_, str> = if s.contains(',') { Cow::Owned(s.replace(',', "")) } else { Cow::Borrowed(s) };
-    digits.parse().unwrap_or(0)
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return 0;
+    }
+    match digits.parse::<u64>() {
+        Ok(v) => i64::try_from(v).unwrap_or(i64::MAX),
+        Err(e) if *e.kind() == std::num::IntErrorKind::PosOverflow => i64::MAX,
+        Err(_) => 0,
+    }
 }
 
 fn parse_code_meta(info: &str) -> (Option<String>, Vec<RangeInclusive<usize>>) {
@@ -399,7 +406,7 @@ fn draw_compare(key: &str, sides: &[(String, String)], k: &Kit) -> El {
         let pane = col()
             .key(format!("side-{idx}"))
             .role("group")
-            .label(label.clone())
+            .label(label.as_str())
             .grow(1.0)
             .shrink()
             .padding(12.0)
@@ -428,14 +435,14 @@ fn draw_steps(key: &str, steps: &[StepRow], k: &Kit) -> El {
     let mut wrap = col()
         .key(key)
         .role("list")
-        .label(summary.clone())
+        .label(summary.as_str())
         .w_full()
         .padding(12.0)
         .gap(8.0)
         .radius(8.0)
         .fill(c.layer_02)
         .border(1.0, c.border_weak)
-        .child(text(summary).font(k.text(CAPS)).color(c.text_muted).a11y_hidden());
+        .child(text(summary.as_str()).font(k.text(CAPS)).color(c.text_muted).a11y_hidden());
     for (idx, step) in steps.iter().enumerate() {
         let tone = status_color(&step.status, k);
         let done = is_done_status(&step.status);
@@ -469,8 +476,9 @@ fn draw_steps(key: &str, steps: &[StepRow], k: &Kit) -> El {
 
 fn draw_size(key: &str, size: &SizeBar, k: &Kit) -> El {
     let c = &k.c;
-    let totals: Vec<i64> = size.parts.iter().map(|(_, a, d)| (*a + *d).max(1)).collect();
-    let grand: i64 = totals.iter().sum::<i64>().max(1);
+    let totals: Vec<u128> =
+        size.parts.iter().map(|(_, a, d)| ((*a).max(0) as u128).saturating_add((*d).max(0) as u128).max(1)).collect();
+    let grand: u128 = totals.iter().copied().fold(0_u128, u128::saturating_add).max(1);
     let kind_color = |name: &str| {
         if eq_any_ascii_ci(name, &["app", "core", "render"]) {
             c.info.fg
@@ -487,14 +495,14 @@ fn draw_size(key: &str, size: &SizeBar, k: &Kit) -> El {
     let mut allocated = 0usize;
     for (idx, ((name, _, _), &part)) in size.parts.iter().zip(&totals).enumerate() {
         let count = if idx + 1 == size.parts.len() {
-            10usize.saturating_sub(allocated).max(1)
+            10usize.saturating_sub(allocated)
         } else {
             ((part as f64 / grand as f64) * 10.0).round() as usize
         }
-        .max(1);
-        allocated += count;
+        .clamp(1, 10);
+        allocated = allocated.saturating_add(count);
         let fill = kind_color(name);
-        for b in 0..count.min(10) {
+        for b in 0..count {
             blocks = blocks.child(el().key(format!("b-{idx}-{b}")).grow(1.0).h(8.0).radius(2.5).fill(fill));
         }
     }
@@ -505,7 +513,7 @@ fn draw_size(key: &str, size: &SizeBar, k: &Kit) -> El {
         legend =
             legend.child(
                 row().gap(5.0).center_y().child(el().w(k.text_size(7.0)).h(k.text_size(7.0)).radius(2.0).fill(fill)).child(
-                    text(format!("{name} +{adds} −{dels}")).font(k.text(TextStyle::new(12.0, 480.0))).color(c.text_base),
+                    text(format_args!("{name} +{adds} −{dels}")).font(k.text(TextStyle::new(12.0, 480.0))).color(c.text_base),
                 ),
             );
     }
@@ -564,7 +572,7 @@ fn draw_code(key: &str, title: Option<&str>, marks: &[RangeInclusive<usize>], li
                 .center_y()
                 .fill(bg)
                 .child(el().w(2.5).h(k.text_size(15.0)).radius(1.0).fill(bar))
-                .child(text(format!("{line_no:>2}")).font(k.text(CODE)).color(c.text_muted).a11y_hidden())
+                .child(text(format_args!("{line_no:>2}")).font(k.text(CODE)).color(c.text_muted).a11y_hidden())
                 .child(text(raw).font(k.text(CODE)).color(ink)),
         );
     }

@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use super::MAX_INPUT_EVENTS;
 use super::protocol::{ERR_INVALID_PARAMS, Method, ParseOutcome, parse_line};
@@ -103,17 +103,20 @@ fn record_start_rejects_url_schemes_and_ffmpeg_args_escape_schemes_and_dashes() 
     }
 
     // Core record::ffmpeg_args also escapes URL schemes while preserving ordinary relative paths.
-    let url_args =
-        crate::tooling::record::ffmpeg_args(Path::new("file:/tmp/out.mp4"), (64, 64), 30.0, false)
-            .expect("ffmpeg_args");
-    assert_eq!(
-        url_args.last().map(String::as_str),
-        Some("./file:/tmp/out.mp4")
-    );
-    let plain_args =
-        crate::tooling::record::ffmpeg_args(Path::new("out.mp4"), (64, 64), 30.0, false)
-            .expect("ffmpeg_args");
-    assert_eq!(plain_args.last().map(String::as_str), Some("out.mp4"));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let url_args =
+            crate::tooling::record::ffmpeg_args(Path::new("file:/tmp/out.mp4"), (64, 64), 30.0, false)
+                .expect("ffmpeg_args");
+        assert_eq!(
+            url_args.last().map(String::as_str),
+            Some("./file:/tmp/out.mp4")
+        );
+        let plain_args =
+            crate::tooling::record::ffmpeg_args(Path::new("out.mp4"), (64, 64), 30.0, false)
+                .expect("ffmpeg_args");
+        assert_eq!(plain_args.last().map(String::as_str), Some("out.mp4"));
+    }
 }
 
 #[test]
@@ -454,7 +457,7 @@ fn client_notification_flood_is_bounded_and_overflow_gets_overloaded() {
         writer.flush().ok();
         let mut line = String::new();
         reader.read_line(&mut line).expect("read hello 1");
-        let r1: Value = serde_json::from_str(&line).expect("json 1");
+        let r1: Value = rune_json::parse_owned(&line).expect("json 1");
         assert_eq!(r1["id"], 1);
         assert_eq!(r1["result"]["ok"], true);
 
@@ -471,7 +474,7 @@ fn client_notification_flood_is_bounded_and_overflow_gets_overloaded() {
         writer.flush().ok();
         line.clear();
         reader.read_line(&mut line).expect("read overload");
-        let r2: Value = serde_json::from_str(&line).expect("json 2");
+        let r2: Value = rune_json::parse_owned(&line).expect("json 2");
         assert_eq!(r2["id"], 2);
         assert_eq!(r2["error"]["code"], ERR_OVERLOADED);
 
@@ -486,7 +489,7 @@ fn client_notification_flood_is_bounded_and_overflow_gets_overloaded() {
         writer.flush().ok();
         line.clear();
         reader.read_line(&mut line).expect("read hello 3");
-        let r3: Value = serde_json::from_str(&line).expect("json 3");
+        let r3: Value = rune_json::parse_owned(&line).expect("json 3");
         assert_eq!(r3["id"], 3);
         assert_eq!(r3["result"]["ok"], true);
     });
@@ -753,4 +756,34 @@ fn snap_writer_encodes_png_off_ui_thread() {
     assert_eq!(resp["result"]["height"], 2);
     let bytes = std::fs::read(&png_path).expect("png written");
     assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+}
+
+#[test]
+fn inspect_input_clipboard_and_custom_paste_formats_enforce_hardening() {
+    // Valid clipboard and custom-format paste payloads parse over --inspect-socket.
+    for ok in [
+        r#"{"jsonrpc":"2.0","id":1,"method":"input","params":{"clipboard":{"text":"hi","formats":{"application/x-app":"v1","application/octet-stream":[0,255]}}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"input","params":{"type":"clipboard","text":"t","formats":{"text/csv":{"text":"a,b"}}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"input","params":{"type":"paste","text":"p","formats":{"application/x-bin":{"bytes":[1,2,3]}}}}"#,
+    ] {
+        let ParseOutcome::Request(req) = parse_line(ok) else {
+            panic!("expected valid input request for {ok}");
+        };
+        assert!(matches!(req.method, Method::Input(_)));
+    }
+
+    // Invalid MIME keys, out-of-range byte entries, and filesystem "png" paths must be rejected.
+    for bad in [
+        r#"{"jsonrpc":"2.0","id":10,"method":"input","params":{"clipboard":{"png":"/etc/passwd"}}}"#,
+        r#"{"jsonrpc":"2.0","id":11,"method":"input","params":{"type":"clipboard","png":"secret.png"}}"#,
+        r#"{"jsonrpc":"2.0","id":12,"method":"input","params":{"paste":{"png":"secret.png"}}}"#,
+        r#"{"jsonrpc":"2.0","id":13,"method":"input","params":{"paste":{"formats":{"bad mime":"x"}}}}"#,
+        r#"{"jsonrpc":"2.0","id":14,"method":"input","params":{"clipboard":{"formats":{"application/x-bad":[256]}}}}"#,
+        r#"{"jsonrpc":"2.0","id":15,"method":"input","params":{"clipboard":{"formats":{"application/x-bad":{"text":"a","bytes":[1]}}}}}"#,
+    ] {
+        let ParseOutcome::Error(Some(resp)) = parse_line(bad) else {
+            panic!("expected invalid params error for {bad}");
+        };
+        assert_eq!(resp["error"]["code"], ERR_INVALID_PARAMS, "bad={bad}");
+    }
 }

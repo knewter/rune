@@ -35,34 +35,36 @@ mod modal_tests;
 #[cfg(test)]
 mod press_tests;
 #[cfg(test)]
+mod radio_keybind_tests;
+mod state;
+#[cfg(test)]
+mod state_tests;
+#[cfg(test)]
 mod tests;
 mod wiring;
 
 pub use item::MenuItem;
 pub use menubar::{Menubar, MenubarMenu, MenubarState, native_menu_bar};
+pub use state::{MenuEvent, MenuPhase, MenuState};
 
 use rune::{Color, El, PointerPress, Tx, TxHandler, col, el, row, text};
 
-use super::overlay::{Modal, Placement, anchor_trigger, push_anchored_modal, scrim_key, trigger_key};
-use super::popover::{anchored, fit_scroll_bar};
+use super::overlay::{Placement, anchor_trigger, push_anchored_modal, scrim_key, trigger_key};
+use super::popover::fit_scroll_bar;
 use crate::{Kit, MenuCheckPlacement, headless};
-use crate::sheet::Sheet;
 use wiring::{
-    AnyState, Bind, Closers, Dismiss, HoverFn, KeyFn, Look, MenuStyle, RowHover, SetOpen,
-    close_submenus, note_trigger_built, open_submenus, plain, push_virtual_anchor, shield_surface,
+    Closers, Look, MenuStyle, RowHover, SetOpen, close_submenus, note_trigger_built,
+    open_submenus, plain, push_non_modal_overlay, resolve_anchor, shield_surface,
     submenu_arrows, trigger_built_this_commit,
 };
-
-/// The same close request given to the sheet a menu is under a finger in a narrow window.
-type SheetClose = Box<dyn FnOnce(Closers, Sheet) -> Sheet>;
 
 /// A menu's rows and what a surface around them wires: what a popover's surface and a bottom
 /// sheet both hold.
 struct Rows {
     list: El,
-    aim: Option<Rc<RefCell<aim::MenuAimStore>>>,
+    /// The safe-triangle store, and what holds this menu's place in it while it is mounted.
+    aim: Option<(Rc<RefCell<aim::MenuAimStore>>, Rc<()>)>,
     mnemonics: Vec<access_key::MnemonicTarget>,
-    mnemonic_bind: Option<Bind<KeyFn>>,
 }
 
 /// A menu at a secondary-press position. Store the point from `El::on_secondary_press`
@@ -97,7 +99,10 @@ pub struct Menu {
     pub(super) label: Option<String>,
     pub(super) trigger: Option<El>,
     pub(super) entries: Vec<MenuEntry>,
-    open: bool,
+    pub(super) open: bool,
+    pub(super) state_lens: Option<crate::headless::Lens<MenuState>>,
+    pub(super) open_submenu: Vec<String>,
+    pub(super) toggle: Option<TxHandler>,
     standard: bool,
     pub(super) placement: Placement,
     pub(super) gutter: f32,
@@ -112,10 +117,7 @@ pub struct Menu {
     context: bool,
     modal: bool,
     modal_wheel_outside: bool,
-    dismiss: Option<Dismiss>,
-    /// [`Self::dismiss`]'s close request, for the bottom sheet the menu is where
-    /// [`crate::sheet::present_menus`] says so.
-    sheet: Option<SheetClose>,
+    dismiss: Option<TxHandler>,
     /// Override for `El::modal_secondary_repost` when the menu's modal closes on an outside
     /// secondary press (`None` keeps Rune's per-OS policy).
     secondary_repost: Option<bool>,
@@ -141,6 +143,9 @@ impl Menu {
             trigger: None,
             entries: Vec::new(),
             open: false,
+            state_lens: None,
+            open_submenu: Vec::new(),
+            toggle: None,
             standard: false,
             placement: Placement::BottomStart,
             gutter: 6.0,
@@ -153,7 +158,6 @@ impl Menu {
             modal: true,
             modal_wheel_outside: false,
             dismiss: None,
-            sheet: None,
             secondary_repost: None,
             look: Look::default(),
             sep_keys: Vec::new(),
@@ -296,6 +300,12 @@ impl Menu {
         self.look.selected_fill = Some(fill);
         self
     }
+    /// Renders item shortcuts as styled [`crate::Keybind`] chips instead of plain text for this
+    /// menu and its open submenus (default `false`).
+    pub fn keybind_shortcuts(mut self, enabled: bool) -> Self {
+        self.look.keybind_shortcuts = Some(enabled);
+        self
+    }
     pub fn group_label(mut self, l: impl Into<String>) -> Self {
         self.entries.push(MenuEntry::Label(l.into()));
         self
@@ -314,8 +324,12 @@ impl Menu {
         self.entries.push(MenuEntry::Custom(row));
         self
     }
+    /// Controls whether the menu overlay is mounted manually (clears any prior
+    /// [`Self::open_state`] / [`Self::open_state_lens`] binding; last call wins).
     pub fn open(mut self, o: bool) -> Self {
         self.open = o;
+        self.state_lens = None;
+        self.open_submenu.clear();
         self
     }
     /// The older bordered look (`appearance="standard"`).
@@ -391,23 +405,7 @@ impl Menu {
     /// });
     /// ```
     pub fn on_close_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        let f = Rc::new(f);
-        let sheet = f.clone();
-        // Escape and an outside press also close the open controlled submenus, so the menu
-        // reopens with them closed.
-        self.dismiss = Some(Box::new(move |closers: Closers| {
-            TxHandler::new(move |s: &mut S, tx: &mut Tx| {
-                close_submenus(&closers, s, tx);
-                f(s, tx)
-            })
-        }));
-        // As a sheet, its scrim, Escape and a drag down on its grabber ask the same.
-        self.sheet = Some(Box::new(move |closers: Closers, s: Sheet| {
-            s.on_close_tx(move |state: &mut S, tx: &mut Tx| {
-                close_submenus(&closers, state, tx);
-                sheet(state, tx)
-            })
-        }));
+        self.dismiss = Some(TxHandler::new(f));
         self
     }
     /// Controls whether the open menu mounts as a modal focus trap (`true`, the default) or a
@@ -507,7 +505,7 @@ impl Menu {
     }
 
     pub(super) fn surface(self, k: &Kit, tree: &Closers, layer: &mut Vec<El>) -> El {
-        self.surface_inner(k, tree, layer, None)
+        self.surface_inner(k, tree, layer, None, None)
     }
 
     pub(super) fn surface_inner(
@@ -516,6 +514,7 @@ impl Menu {
         tree: &Closers,
         layer: &mut Vec<El>,
         parent_menu_key: Option<&str>,
+        menu_closer: Option<&state::MenuCloser>,
     ) -> El {
         let c = &k.c;
         let standard = self.standard;
@@ -545,15 +544,16 @@ impl Menu {
         let frame = if border > 0.0 && border_color.a > 0.0 { frame.border(border, border_color) } else { frame };
         let frame = k.elevate(frame, if standard { &k.elevation.md } else { &k.elevation.floating });
         let key = self.key.clone();
-        let Rows { list, aim, mnemonics, mnemonic_bind } = self.rows(k, k.touch_target, tree, layer, parent_menu_key);
+        let Rows { list, aim, mnemonics } = self.rows(k, k.touch_target, tree, layer, parent_menu_key, menu_closer);
         let mut frame = frame.child(fit_scroll_bar(k, &key, list));
-        if let Some(aim) = aim {
+        if let Some((aim, aim_hold)) = aim {
             let layout_aim = aim.clone();
             let layout_key = key.clone();
             let move_key = key;
             let parent_key = parent_menu_key.map(str::to_owned);
             frame = frame
                 .on_layout_any(move |rect, tx| {
+                    let _keep = &aim_hold;
                     layout_aim.borrow_mut().record_layout(&layout_key, rect);
                     tx.live_only();
                 })
@@ -567,12 +567,20 @@ impl Menu {
                     tx.live_only();
                 });
         }
-        access_key::wire_menu_mnemonics(frame, mnemonics, mnemonic_bind)
+        access_key::wire_menu_mnemonics(frame, mnemonics)
     }
 
     /// The menu's rows, each at least `reach` tall where that is not 0 (a finger's
     /// [`Kit::touch_target`], or a sheet's [`crate::sheet::ROW`]).
-    fn rows(self, k: &Kit, reach: f32, tree: &Closers, layer: &mut Vec<El>, parent_menu_key: Option<&str>) -> Rows {
+    fn rows(
+        self,
+        k: &Kit,
+        reach: f32,
+        tree: &Closers,
+        layer: &mut Vec<El>,
+        parent_menu_key: Option<&str>,
+        menu_closer: Option<&state::MenuCloser>,
+    ) -> Rows {
         let c = &k.c;
         let standard = self.standard;
         let look = self.look;
@@ -594,7 +602,7 @@ impl Menu {
         // 16 pt accessory column on every row whenever any item in this menu has a check indicator
         // or submenu chevron, so shortcuts end on one vertical edge across rows.
         let check_leading = look.check_placement.unwrap_or(mm.check_placement) == MenuCheckPlacement::Leading;
-        let mut bind: Option<Bind<HoverFn>> = None;
+        let mut has_controlled_sub = false;
         let mut open_closers_vec: Vec<(usize, String, SetOpen)> = Vec::new();
         let mut has_checked_item = false;
         let mut trailing_slots = 0u8;
@@ -605,79 +613,90 @@ impl Menu {
                 }
                 trailing_slots = trailing_slots.max(item.trailing_slots(check_leading));
                 if let Some((_, open)) = &item.sub
-                    && let Some(t) = &item.sub_toggle
+                    && let Some(toggle) = &item.sub_toggle
                 {
-                    if bind.is_none() {
-                        bind = Some(t.hover.clone());
-                    }
+                    has_controlled_sub = true;
                     if *open {
                         let sub_key = [item.resolved_key(&self.key, i).as_str(), "-sub"].concat();
-                        open_closers_vec.push((i, sub_key, t.set.clone()));
+                        open_closers_vec.push((i, sub_key, toggle.clone()));
                     }
                 }
             }
         }
         let leading_check = check_leading && has_checked_item;
-        let aim = (bind.is_some() || parent_menu_key.is_some()).then(aim::aim_store);
+        let (aim, aim_hold) =
+            (has_controlled_sub || parent_menu_key.is_some()).then(aim::aim_store).unzip();
         if let Some(aim) = &aim
-            && bind.is_some()
+            && has_controlled_sub
         {
             let active_sub = open_closers_vec.first().map(|(_, sub_key, _)| sub_key.as_str());
             aim.borrow_mut().sync_open_sub(&self.key, active_sub);
         }
         let open_closers: Rc<[(usize, String, SetOpen)]> = open_closers_vec.into();
         let show_cues = self.show_access_keys.unwrap_or_else(rune::runtime::keyboard_cues_visible);
+        // Defer `role("group")` until an item follows so empty labels never emit empty groups.
+        enum PendingGroup {
+            Label(usize, String, El),
+            Active(El),
+        }
+        let flush = |list: El, pending: Option<PendingGroup>| match pending {
+            Some(PendingGroup::Label(_, _, label_row)) => list.child(label_row),
+            Some(PendingGroup::Active(g)) => list.child(g),
+            None => list,
+        };
         let mut mnemonics = Vec::new();
-        let mut mnemonic_bind: Option<Bind<KeyFn>> = None;
+        let mut group: Option<PendingGroup> = None;
         for (i, entry) in self.entries.into_iter().enumerate() {
-            list = list.child(match entry {
+            match entry {
                 MenuEntry::Item(item) => {
-                    if let Some((target, key_bind)) = item.mnemonic_target(&self.key, i, tree) {
-                        if mnemonic_bind.is_none() {
-                            mnemonic_bind = key_bind;
-                        }
+                    if let Some(target) = item.mnemonic_target(&self.key, i, tree, menu_closer) {
                         mnemonics.push(target);
                     }
-                    let hover = match (&bind, &aim) {
-                        (Some(bind), Some(aim)) => Some(RowHover {
-                            bind: bind.clone(),
-                            index: i,
-                            close: open_closers.clone(),
-                            menu_key: self.key.clone(),
-                            aim: aim.clone(),
-                        }),
-                        _ => None,
-                    };
-                    item.build(
-                        k,
-                        MenuStyle { standard, look, leading_check, trailing_slots, show_cues, reach },
-                        &self.key,
-                        i,
-                        hover,
-                        tree,
-                        layer,
-                    )
-                }
-                MenuEntry::Separator => {
-                    let color = if standard { c.border_weak } else { c.border_muted };
-                    let key = match self.sep_keys.iter().find(|(at, _)| *at == i) {
-                        Some((_, key)) => key.clone(),
-                        None => format!("sep{i}"),
-                    };
-                    el().key(key).h(1.0).mt(sep_above).mb(sep_below).ml(-pad).mr(-pad).fill(color).a11y_hidden()
-                }
-                MenuEntry::Label(l) => {
-                    let e = row().key(format!("label{i}")).center_y();
-                    if standard {
-                        e.px(8.0).py(4.0).child(text(l).font(k.ty.text_xsmall_medium).color(c.text_weak))
-                    } else {
-                        e.h(row_m.height).px(12.0).child(text(l).font(k.ty.small_medium).color(c.text_faint))
+                    let hover = has_controlled_sub
+                        .then_some(aim.as_ref())
+                        .flatten()
+                        .map(|aim| RowHover { index: i, close: open_closers.clone(), menu_key: self.key.clone(), aim: aim.clone() });
+                    let built = item.build(k, MenuStyle { standard, look, leading_check, trailing_slots, show_cues, reach }, &self.key, i, hover, tree, menu_closer, layer);
+                    match group.take() {
+                        Some(PendingGroup::Label(index, name, label_row)) => {
+                            let g = col()
+                                .key(format!("group{index}"))
+                                .items_stretch()
+                                .role("group")
+                                .label(name);
+                            group = Some(PendingGroup::Active(g.child(label_row).child(built)));
+                        }
+                        Some(PendingGroup::Active(g)) => {
+                            group = Some(PendingGroup::Active(g.child(built)));
+                        }
+                        None => list = list.child(built),
                     }
                 }
-                MenuEntry::Custom(e) => e,
-            });
+                MenuEntry::Separator => {
+                    list = flush(list, group.take());
+                    let color = if standard { c.border_weak } else { c.border_muted };
+                    let key = self.sep_keys.iter().find(|(at, _)| *at == i).map_or_else(|| format!("sep{i}"), |(_, key)| key.clone());
+                    list = list.child(el().key(key).h(1.0).mt(sep_above).mb(sep_below).ml(-pad).mr(-pad).fill(color).role("separator"));
+                }
+                MenuEntry::Label(l) => {
+                    list = flush(list, group.take());
+                    let e = row().key(format!("label{i}")).center_y();
+                    let label_row = if standard {
+                        e.px(8.0).py(4.0).child(text(l.clone()).font(k.ty.text_xsmall_medium).color(c.text_weak))
+                    } else {
+                        e.h(row_m.height).px(12.0).child(text(l.clone()).font(k.ty.small_medium).color(c.text_faint))
+                    }
+                    .a11y_hidden();
+                    group = Some(PendingGroup::Label(i, l, label_row));
+                }
+                MenuEntry::Custom(e) => {
+                    list = flush(list, group.take());
+                    list = list.child(e);
+                }
+            }
         }
-        Rows { list, aim, mnemonics, mnemonic_bind }
+        list = flush(list, group);
+        Rows { list, aim: aim.zip(aim_hold), mnemonics }
     }
 
     fn trigger_el(&mut self) -> El {
@@ -686,9 +705,22 @@ impl Menu {
         let open = self.open;
         let pointer = self.context || self.at.is_some();
         let h_menu = headless::Menu::new(&self.key).open(open);
+        let toggle = (!pointer)
+            .then(|| state::compose_toggle(self.state_lens.clone(), self.toggle.take()))
+            .flatten();
         anchor_trigger(
             anchor_key,
-            self.trigger.take().map(|t| if pointer { t } else { h_menu.wire_trigger(t) }),
+            self.trigger.take().map(|t| {
+                if pointer {
+                    t
+                } else {
+                    let t = h_menu.wire_trigger(t);
+                    match toggle {
+                        Some(handler) => t.chain_on_press(handler),
+                        None => t,
+                    }
+                }
+            }),
         )
     }
 
@@ -715,11 +747,14 @@ impl Menu {
         if !self.open {
             return;
         }
+        if let Some(lens) = &self.state_lens {
+            state::hydrate_auto_submenus(&self.key, &mut self.entries, &self.open_submenu, lens);
+        }
         let anchor_key = trigger_key(&self.key);
         // A touched, narrow window: the same rows in a bottom sheet, inside the safe area, where
         // a popover would hang off its trigger. A menu nothing can close stays a popover.
         if let Some(insets) = crate::sheet::menus()
-            && let Some(close) = self.sheet.take()
+            && (self.state_lens.is_some() || self.dismiss.is_some())
         {
             let mut subs = Vec::new();
             let mut open_subs = Vec::new();
@@ -730,10 +765,16 @@ impl Menu {
             // Focus goes back to a dropdown's trigger; a context menu has none of its own.
             let pointer = self.context || self.at.is_some();
             let return_to = self.focus_return.take().or((!pointer).then_some(anchor_key));
-            let Rows { list, mnemonics, mnemonic_bind, .. } =
-                self.rows(k, crate::sheet::ROW.max(k.touch_target), &tree, &mut subs, None);
-            let rows = access_key::wire_menu_mnemonics(list.px(6.0), mnemonics, mnemonic_bind);
-            let mut sheet = close(tree.clone(), Sheet::new(key).role("menu").insets(insets).open(true).child(rows));
+            // Its scrim, Escape and a drag down on its grabber ask the menu's own close.
+            let menu_closer = state::state_closer(self.state_lens.as_ref());
+            let dismiss = state::compose_dismiss(self.state_lens.take(), self.dismiss.take(), tree.clone());
+            let Rows { list, mnemonics, .. } =
+                self.rows(k, crate::sheet::ROW.max(k.touch_target), &tree, &mut subs, None, menu_closer.as_ref());
+            let rows = access_key::wire_menu_mnemonics(list.px(6.0), mnemonics);
+            let mut sheet = crate::sheet::Sheet::new(key).role("menu").insets(insets).open(true).child(rows);
+            if let Some(dismiss) = dismiss {
+                sheet = sheet.on_close_handler(dismiss);
+            }
             if let Some(label) = label {
                 sheet = sheet.label(label);
             }
@@ -753,80 +794,54 @@ impl Menu {
                 || trigger_built_this_commit(&self.key)
                 || rune::memo::window_layout_with(&anchor_key, |_| true).is_some()))
             .then_some(anchor_key.as_str());
-        let (placement, gutter, key) = match (self.anchor_rect, self.at) {
-            (Some([x, y, w, h]), _) => {
-                let rect_key = [self.key.as_str(), "-anchor"].concat();
-                push_virtual_anchor(
-                    layer,
-                    &self.key,
-                    scope_key,
-                    el().key(rect_key.clone()).absolute(x, y).size(w, h).unmirrored().a11y_hidden(),
-                );
-                (self.placement, self.gutter, rect_key)
-            }
-            (None, Some((x, y))) => {
-                let point = [self.key.as_str(), "-point"].concat();
-                push_virtual_anchor(
-                    layer,
-                    &self.key,
-                    scope_key,
-                    el().key(point.clone()).absolute(x, y).size(0.0, 0.0).unmirrored().a11y_hidden(),
-                );
-                (Placement::BottomStart, 0.0, point)
-            }
-            (None, None) => (self.placement, self.gutter, anchor_key.clone()),
-        };
+        let (placement, gutter, key) = resolve_anchor(
+            layer,
+            &self.key,
+            &anchor_key,
+            scope_key,
+            self.anchor_rect,
+            self.at,
+            self.placement,
+            self.gutter,
+        );
         // Submenus anchor to items inside this surface, so they mount after it.
         let mut subs = Vec::new();
         let mut open_subs = Vec::new();
         open_submenus(&self.entries, &mut open_subs);
         let tree: Closers = open_subs.into();
         let secondary_repost = self.secondary_repost;
-        let dismiss = self.dismiss.take().map(|d| d(tree.clone()));
+        let menu_closer = state::state_closer(self.state_lens.as_ref());
+        let dismiss = state::compose_dismiss(self.state_lens.take(), self.dismiss.take(), tree.clone());
+        let surface_keys = (is_modal && dismiss.is_some())
+            .then(|| state::open_menu_surface_keys(&self.key, &self.entries));
         let explicit_focus_return = self.focus_return.take();
         let return_to = explicit_focus_return.clone().unwrap_or(anchor_key);
         let wheel_outside = self.modal_wheel_outside;
         let boundary = self.boundary.take();
         let scrim = scrim_key(&self.key);
-        let surface = self.surface(k, &tree, &mut subs).focus_return(return_to.as_str());
+        let surface = self
+            .surface_inner(k, &tree, &mut subs, None, menu_closer.as_ref())
+            .focus_return(return_to.as_str());
         let shield_subs = !is_modal && dismiss.is_some();
         if is_modal {
             let dismiss = dismiss.map(|close| {
-                let (scrim_el, modal) = headless::dismissal_handler(scrim, close);
-                let modal: Modal = match secondary_repost {
-                    Some(repost) => Box::new(move |e| modal(e).modal_secondary_repost(repost)),
-                    None => modal,
-                };
-                (scrim_el, modal)
+                state::modal_dismissal(scrim, close, secondary_repost, surface_keys)
             });
             push_anchored_modal(k, layer, dismiss, surface, &key, placement, gutter, wheel_outside);
         } else {
-            let surface = match dismiss {
-                Some(close) => {
-                    let middle = close.clone();
-                    let mut scrim_el = headless::scrim_handler(scrim, close.clone())
-                        .hover_passes_below()
-                        .anchored_backdrop(key.as_str())
-                        .on_middle_press(middle);
-                    if wheel_outside {
-                        scrim_el = scrim_el.wheel_dismiss_below(true);
-                    }
-                    if let Some(repost) = secondary_repost {
-                        scrim_el = scrim_el.modal_secondary_repost(repost);
-                    }
-                    layer.push(scrim_el);
-                    let escape_close = match explicit_focus_return {
-                        Some(target) => TxHandler::from_erased(move |s, tx| {
-                            close.call(s, tx);
-                            tx.return_focus(target.clone(), true);
-                        }),
-                        None => close,
-                    };
-                    shield_surface(surface).on_escape_handler(escape_close)
-                }
-                None => surface,
-            };
-            layer.push(anchored(k, surface, &key, placement, gutter));
+            push_non_modal_overlay(
+                k,
+                layer,
+                scrim,
+                dismiss,
+                explicit_focus_return,
+                surface,
+                &key,
+                placement,
+                gutter,
+                wheel_outside,
+                secondary_repost,
+            );
         }
         if let Some(boundary) = boundary
             && let Some(surface) = layer.pop()

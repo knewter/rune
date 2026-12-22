@@ -23,7 +23,7 @@ use super::parser::{ParsedDoc, Scope, Tail, parse_doc_with_refs, probe_doc_tail}
 /// views (`kept + closers`, `cut + "|"`) without per-token heap allocations.
 const STREAM_SCRATCH_CAP: usize = 64 * 1024;
 
-thread_local! {
+rune_core::tls::thread_local! {
     static STREAM_SCRATCH: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
@@ -526,7 +526,9 @@ impl super::Markdown {
 
     /// Streaming word reveal in seconds (see [`rune::El::reveal`]); 0 shows words at once.
     pub fn reveal(mut self, word_fade: f32) -> Self {
-        self.reveal = word_fade.max(0.0);
+        if word_fade.is_finite() {
+            self.reveal = word_fade.max(0.0);
+        }
         self
     }
     /// Selects whether [`Self::reveal`] schedules fade starts per word (default) or per Unicode
@@ -539,7 +541,9 @@ impl super::Markdown {
     /// Streaming grapheme-cluster reveal for Markdown prose (shorthand for
     /// `.reveal(grapheme_fade).reveal_unit(rune::RevealUnit::Grapheme)`).
     pub fn reveal_graphemes(mut self, grapheme_fade: f32) -> Self {
-        self.reveal = grapheme_fade.max(0.0);
+        if grapheme_fade.is_finite() {
+            self.reveal = grapheme_fade.max(0.0);
+        }
         self.reveal_unit = rune::RevealUnit::Grapheme;
         self
     }

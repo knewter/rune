@@ -1,8 +1,10 @@
 //! Text shaping, line breaking, caching, spans, decorations, cursors and runs.
 
+#[cfg(test)]
+mod analysis_ascii_tests;
 pub(crate) mod box_decos;
 pub(crate) mod cache;
-pub(crate) mod case;
+pub(crate) use rune_text_types::case;
 pub(crate) mod columns;
 pub(crate) mod cursor;
 pub(crate) mod decorations;
@@ -35,7 +37,7 @@ mod shaper_tests;
 pub(crate) mod span;
 #[cfg(test)]
 mod span_style_tests;
-pub(crate) mod span_map;
+pub(crate) use rune_text_types::span::map as span_map;
 pub(crate) mod symbol_spacing;
 pub(crate) mod tabular;
 #[cfg(test)]

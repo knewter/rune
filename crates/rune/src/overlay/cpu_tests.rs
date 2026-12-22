@@ -156,7 +156,7 @@ fn overlay_spec_renderer_defaults_to_gpu_and_builder_sets_cpu() {
 
 #[test]
 fn default_gpu_overlay_makes_zero_layered_setup_and_leaves_core_gpu_path_unchanged() {
-    let spec = crate::tooling::AppSpec::new("host", (300.0, 200.0), || (), |_, _| el());
+    let spec = crate::app::AppSpec::new("host", (300.0, 200.0), || (), |_, _| el());
     let (overlay, handle) = crate::overlay::app::Overlay::new(
         OverlaySpec::new("gpu-default", (240.0, 80.0), |_: &(), _| el()),
         (),
@@ -521,7 +521,7 @@ fn overlay_surface_attach_and_detach_sync_render_tier() {
     use crate::RenderTier;
     use crate::overlay::surface::{apply_attached_cpu_renderer, apply_attached_gpu_renderer};
 
-    let host_spec = crate::tooling::AppSpec::new("host", (300.0, 200.0), || (), |_, _| el());
+    let host_spec = crate::app::AppSpec::new("host", (300.0, 200.0), || (), |_, _| el());
     let (mut overlay, _handle) = crate::overlay::app::Overlay::new(
         OverlaySpec::new("tier-hud", (240.0, 80.0), |_: &(), _| el())
             .options(OverlayOptions::default())
@@ -532,9 +532,9 @@ fn overlay_surface_attach_and_detach_sync_render_tier() {
     assert_eq!(overlay.rt.render_tier(), None);
 
     // Hardware GPU surface attachment sets both RendererKind::Gpu and RenderTier::HardwareGpu.
-    let hw_info = wgpu::AdapterInfo {
+    let hw_info = rune_gpu::AdapterInfo {
         name: "NVIDIA GeForce RTX".into(),
-        ..wgpu::AdapterInfo::new(wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Dx12)
+        ..rune_gpu::AdapterInfo::new(rune_gpu::DeviceType::DiscreteGpu, rune_gpu::Backend::Dx12)
     };
     apply_attached_gpu_renderer(overlay.rt.core_mut(), &hw_info);
     assert_eq!(overlay.rt.core().renderer_kind(), RendererKind::Gpu);
@@ -546,9 +546,9 @@ fn overlay_surface_attach_and_detach_sync_render_tier() {
     assert_eq!(overlay.rt.render_tier(), None);
 
     // Software GPU adapter attachment reports RenderTier::SoftwareGpu; surface_refused clears it.
-    let sw_info = wgpu::AdapterInfo {
+    let sw_info = rune_gpu::AdapterInfo {
         name: "Microsoft Basic Render Driver".into(),
-        ..wgpu::AdapterInfo::new(wgpu::DeviceType::Cpu, wgpu::Backend::Dx12)
+        ..rune_gpu::AdapterInfo::new(rune_gpu::DeviceType::Cpu, rune_gpu::Backend::Dx12)
     };
     apply_attached_gpu_renderer(overlay.rt.core_mut(), &sw_info);
     assert_eq!(overlay.rt.core().renderer_kind(), RendererKind::Gpu);

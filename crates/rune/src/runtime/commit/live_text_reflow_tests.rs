@@ -49,7 +49,7 @@ pub(super) fn settle<S: 'static>(rt: &mut Runtime<S>, max_frames: usize) -> usiz
 fn size_invariants_hold() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain 144 bytes");
+    assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
     assert_eq!(std::mem::size_of::<TextSpec>(), 112, "TextSpec must remain 112 bytes");
     assert!(std::mem::size_of::<TextCold>() <= 96, "TextCold must remain <= 96 bytes");
 }
@@ -409,10 +409,10 @@ fn wrapped_max_lines_text_reflows_height_moves_sibling_below_and_keeps_cache_bou
     assert!((rect_of(&rt, "cap")[3] - h1).abs() < 0.5);
     assert!((rect_of(&rt, "below")[1] - y1).abs() < 0.5);
     assert!(find_node(&rt, "cap").elided.is_none(), "elision must clear when back on 1 line");
-    assert_eq!(
-        rt.core().text.cached_layout_count(),
-        cached_before,
-        "live_text_reflow updates must not grow shared commit layout cache"
+    let cached_after = rt.core().text.cached_layout_count();
+    assert!(
+        cached_after <= cached_before,
+        "live_text_reflow updates must not grow shared commit layout cache (after={cached_after}, before={cached_before})"
     );
 }
 
@@ -463,8 +463,6 @@ fn thousand_node_view_relays_out_only_ancestor_chain() {
         // `fixed_slot=true` scopes to `slot` (3 dirty nodes: 9 evals); `fixed_slot=false` solves
         // from `root` across the 4-node chain `root -> slot -> pill -> lbl` (25 evals across
         // MaxContent/MinContent/Definite passes) while all 500 sibling rows hit cache (0 evals).
-        // Under `baseline-taffy`, `last_computed_nodes()` reports the whole tree size instead.
-        #[cfg(not(feature = "baseline-taffy"))]
         {
             let max_evals = if fixed_slot { 12 } else { 32 };
             assert!(

@@ -79,6 +79,7 @@ fn main() {
     }
 
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR must be set"));
+    println!("cargo:rerun-if-env-changed=RUSTC");
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
     let target = std::env::var_os("TARGET").expect("TARGET must be set");
 
@@ -103,8 +104,9 @@ fn main() {
         .arg("2024")
         .arg("--target")
         .arg(&target)
+        // Keep at opt-level=0 (opt-level=1 is banned on aarch64 under rustc 1.99.1).
         .arg("-C")
-        .arg("opt-level=1")
+        .arg("opt-level=0")
         .arg("-C")
         .arg(&link_arg)
         .arg(&shim_src)

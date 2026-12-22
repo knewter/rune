@@ -6,6 +6,8 @@
 //! runtime permission rules, payload roundtrips, and FIFO deduplication are deterministically
 //! verified without an Android device or emulator.
 
+#[cfg(test)]
+use std::ffi::c_char;
 use std::time::Duration;
 
 use super::{Permission, Urgency};
@@ -65,7 +67,8 @@ pub(crate) const PERMISSION_GRANTED: i32 = 0;
 pub(crate) const PERMISSION_DENIED: i32 = -1;
 /// Default `Activity.requestPermissions` request code for `POST_NOTIFICATIONS`
 /// (`0x5257`, following `RuneActivity`'s `0x5255` document picker and `0x5256` user presence codes).
-pub const REQUEST_CODE_POST_NOTIFICATIONS: i32 = 0x5257;
+pub const REQUEST_CODE_POST_NOTIFICATIONS: i32 =
+    rune_core::android_jni::REQUEST_CODE_POST_NOTIFICATIONS;
 
 /// Stable channel ID for silent notifications (`Notification::sound(false)`, the default).
 pub const CHANNEL_ID_SILENT: &str = "rune.notifications.silent";
@@ -116,7 +119,8 @@ pub(crate) const INTENT_FLAG_ACTIVITY_NEW_TASK: i32 = 0x1000_0000;
 /// `android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP` (`0x2000_0000`).
 pub(crate) const INTENT_FLAG_ACTIVITY_SINGLE_TOP: i32 = 0x2000_0000;
 /// `android.content.Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY` (`0x0010_0000`).
-pub(crate) const FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY: u32 = 0x0010_0000;
+pub(crate) const FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY: u32 =
+    rune_core::android_jni::FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY;
 
 /// `android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND` (`100`).
 pub(crate) const IMPORTANCE_FOREGROUND: i32 = 100;
@@ -147,11 +151,11 @@ pub const EXTRA_NOTIFICATION_NONCE: &str = "dev.rune.notify.NOTIFICATION_NONCE";
 /// Wire-format prefix for [`encode_payload`] / [`decode_payload`].
 pub(crate) const PAYLOAD_VERSION_PREFIX: &str = "rn1:";
 /// Upper bound on encoded `Intent` tap payload size (64 KiB, well under Android's 1 MiB Binder cap).
-pub(crate) const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_PAYLOAD_BYTES: usize = rune_core::android_jni::MAX_NOTIFY_PAYLOAD_BYTES;
 /// Upper bound on `user_info` key/value entries decoded from a tap payload.
 pub(crate) const MAX_INFO_ENTRIES: usize = 256;
 /// Maximum notification taps buffered before [`super::on_click`] is installed.
-pub(crate) const PENDING_CLICKS_MAX: usize = 32;
+pub(crate) const PENDING_CLICKS_MAX: usize = rune_core::android_jni::MAX_PENDING_NOTIFY_TAPS;
 /// Maximum concurrent in-flight `request_permission` callbacks queued for one system dialog.
 pub(crate) const PENDING_PERMISSION_CBS_MAX: usize = 32;
 /// Maximum Unicode scalar characters kept in a sanitized notification channel display name.
@@ -516,4 +520,17 @@ pub(crate) fn is_interrupted_permission_result(
 /// Whether `ActivityManager.RunningAppProcessInfo.importance` indicates a foreground process.
 pub(crate) const fn is_process_foreground(importance: i32) -> bool {
     importance == IMPORTANCE_FOREGROUND
+}
+
+/// Encodes a raw 16-byte `prctl(PR_GET_NAME)` buffer into `out` as a NUL-terminated Modified
+/// UTF-8 C string suitable for `JavaVMAttachArgs::name`.
+///
+/// Delegates to [`rune_core::android_jni::encode_modified_utf8_thread_name`] so `rune` and
+/// `rune-notify` share one canonical encoder.
+#[cfg(test)]
+pub(crate) fn encode_modified_utf8_thread_name(
+    raw_comm: &[u8; 16],
+    out: &mut [u8; 32],
+) -> Option<*mut c_char> {
+    rune_core::android_jni::encode_modified_utf8_thread_name(raw_comm, out)
 }

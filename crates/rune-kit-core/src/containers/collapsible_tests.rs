@@ -3,13 +3,15 @@
 
 use std::f32::consts::FRAC_PI_2;
 
-use rune::accesskit::{Action, Node, NodeId};
+use rune::a11y::{Action, Node, NodeId};
 use rune::{Cx, Direction, El, Env, Key, KeyEvent, Mods, PaintCommand, Runtime, Spring, col, row, text};
-use serde_json::{Value, json};
+use rune::rune_json::{Value, json};
 
 use super::Collapsible;
 use crate::headless::{Disclosure, DisclosureEffect, DisclosureEvent, DisclosureState};
-use crate::{Accordion, AccordionItem, Button, Kit};
+#[cfg(feature = "extra-widgets")]
+use crate::{Accordion, AccordionItem};
+use crate::{Button, Kit};
 
 fn settle<S: 'static>(rt: &mut Runtime<S>) {
     rt.frame(0.0);
@@ -345,6 +347,7 @@ fn collapsible_trailing_stays_outside_trigger_button_and_controls_stays_scoped()
     assert_eq!(node_of(second_trig_id).controls(), &[second_content_id]);
 }
 
+#[cfg(feature = "extra-widgets")]
 #[test]
 fn accordion_consumes_disclosure_and_preserves_golden_without_controls() {
     #[derive(Default)]
@@ -386,7 +389,7 @@ fn accordion_consumes_disclosure_and_preserves_golden_without_controls() {
     let content = req_a11y(item0, "content");
     assert_eq!(trig["role"], "button");
     assert!(states(trig).contains(&"expanded"));
-    assert!(trig.get("controls").is_none(), "Accordion omits controls to keep disclosures-open.json unchanged: {trig}");
+    assert_eq!(trig["controls"], json!(["content"]));
     assert_eq!(content["role"], "region");
     assert_eq!(content["name"], "General");
 
@@ -399,7 +402,7 @@ fn accordion_consumes_disclosure_and_preserves_golden_without_controls() {
     let dis_trig = req_a11y(item1, "trigger");
     assert!(states(dis_trig).contains(&"disabled"));
     assert!(actions(dis_trig).is_empty());
-    let dis_rect = find_el(&rt, "acc/item1/trigger").rect;
+    let dis_rect = find_el(&rt, "acc/item1/heading/trigger").rect;
     click_rect(&mut rt, dis_rect);
     assert_eq!(rt.state.disabled_toggles, 0);
 }

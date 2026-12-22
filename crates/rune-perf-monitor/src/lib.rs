@@ -49,6 +49,7 @@ pub use fast_paths::PacingFastPathsReport;
 pub use fast_paths::PaintKeepFastPathsReport;
 pub use fast_paths::PoseFastPathsReport;
 pub use fast_paths::RemountFastPathsReport;
+pub use fast_paths::SpatialFastPathsReport;
 pub use fast_paths::UploadFastPathsReport;
 pub use monitor::APP_CACHE_SLOTS;
 pub use monitor::Capture;
@@ -56,6 +57,7 @@ pub use monitor::Control;
 pub use monitor::FrameCacheSummary;
 pub use monitor::FrameSample;
 pub use monitor::Readiness;
+pub use monitor::RetiredInputSkipCounts;
 pub use monitor::WindowMonitor;
 pub use monitor::WindowSnapshot;
 pub use process::EXPORT_MEMORY_CAPACITY;
@@ -93,6 +95,7 @@ pub use rune_present::PoseFastPathSnapshot;
 pub use rune_present::PoseNoArmedReason;
 pub use rune_present::PoseRejectReason;
 pub use rune_present::PoseTelemetry;
+pub use rune_present::SpatialFastPathSnapshot;
 pub use spans::EXPORT_TOP_SPANS;
 pub use spans::HostAttribution;
 pub use spans::HostSpanEntry;
@@ -123,6 +126,8 @@ mod fast_paths_tests;
 mod gpu_export_tests;
 #[cfg(test)]
 mod layer_pools_tests;
+#[cfg(test)]
+mod present_wait_trace_tests;
 #[cfg(test)]
 mod span_tests;
 #[cfg(test)]

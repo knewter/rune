@@ -4,8 +4,10 @@
 use rune::{Align, Color, TextStyle};
 
 use super::connector::{self, label_box, title_box};
+use super::grid::Grid;
 use super::layered::{GCluster, GEdge, Graph, Spacing, layout};
 use super::route::Ctx;
+use crate::canvas::model::sanitize_font;
 use crate::canvas::parts::{Kind, Part};
 use crate::canvas::shape;
 pub(crate) use crate::canvas::shape::{NodeShape, RECT_RADIUS, boundary, node_size, outline, outline_with_radius};
@@ -82,6 +84,9 @@ const TURN_BELOW: f32 = 0.78;
 const TITLE_INSET: [f32; 2] = [12.0, 7.0];
 /// Subgraph titles wider than this wrap; shorter ones keep one line and widen their box.
 const TITLE_WRAP: f32 = 420.0;
+/// Titled-cluster and segment counts at or below which [`CrossingsIndex`] scans linearly.
+const CROSSING_CLUSTER_THRESHOLD: usize = 3;
+const CROSSING_SEG_THRESHOLD: usize = 32;
 
 pub(crate) struct ClusterSpec {
     pub title: String,
@@ -267,7 +272,12 @@ fn draw_in(dir: Dir, p: &Parts, turned: bool) -> Option<Canvas> {
             .zip(labels)
             .map(|(e, l)| {
                 let (from, to) = if flip { (e.to, e.from) } else { (e.from, e.to) };
-                GEdge { from, to, label: l.as_ref().map(|m| ax(label_box(m))), minlen: e.minlen }
+                let on_cluster = if flip {
+                    [e.on_cluster[1].is_some(), e.on_cluster[0].is_some()]
+                } else {
+                    [e.on_cluster[0].is_some(), e.on_cluster[1].is_some()]
+                };
+                GEdge { from, to, label: l.as_ref().map(|m| ax(label_box(m))), minlen: e.minlen, invisible: e.line == Line::Invisible, on_cluster }
             })
             .collect(),
         node_cluster: nodes.iter().map(DrawNode::cluster).collect(),
@@ -287,40 +297,27 @@ fn draw_in(dir: Dir, p: &Parts, turned: bool) -> Option<Canvas> {
             .collect(),
         ids: ids.to_vec(),
         across,
+        flip,
         turned,
     };
     let placed = layout(&graph, spacing)?;
     let pt = |p: [f32; 2]| if across { [p[1], p[0]] } else { p };
     let mut c = Canvas { hover, ..Canvas::default() };
 
-    let chain_of = |mut c_opt: Option<usize>| {
-        let mut v = Vec::new();
-        while let Some(i) = c_opt {
-            if v.len() > clusters.len() {
-                break;
-            }
-            v.push(i);
-            c_opt = clusters[i].parent;
-        }
-        v.reverse();
-        v
-    };
+    let chains = ClusterChains::build(clusters);
     let cluster_border = crate::canvas::group_border(paint);
-    let paths: Vec<Vec<[f32; 2]>> = placed.paths.iter().map(|p| p.iter().map(|&q| pt(q)).collect()).collect();
-    let depth_of = |mut c_opt: Option<usize>| {
-        let mut d = 0;
-        while let Some(i) = c_opt {
-            if d > clusters.len() {
-                break;
-            }
-            d += 1;
-            c_opt = clusters[i].parent;
-        }
-        d
-    };
     let mut title_boxes = Vec::with_capacity(clusters.len());
     let mut order: Vec<usize> = (0..clusters.len()).collect();
-    order.sort_by_key(|&i| depth_of(Some(i)));
+    crate::sort::small_sort_unstable_by(&mut order, |&a, &b| {
+        chains.depth(a).cmp(&chains.depth(b)).then_with(|| a.cmp(&b)).is_lt()
+    });
+    let titled = order
+        .iter()
+        .filter(|&&i| placed.clusters[i] != [0.0; 4] && !titles[i].text.is_empty())
+        .take(CROSSING_CLUSTER_THRESHOLD + 1)
+        .count();
+    let mut crossing_index = CrossingsIndex::new(&placed.paths, across, titled > CROSSING_CLUSTER_THRESHOLD);
+    let mut xs = Vec::new();
     for i in order {
         let b = placed.clusters[i];
         if b == [0.0; 4] {
@@ -329,11 +326,12 @@ fn draw_in(dir: Dir, p: &Parts, turned: bool) -> Option<Canvas> {
         let (p0, p1) = (pt([b[0], b[1]]), pt([b[2], b[3]]));
         c.part(Some(Part::Index(Kind::Frame, i)));
         c.shape(rounded_rect(p0[0], p0[1], p1[0], p1[1], 6.0), paint.cluster_fill, cluster_border, 1.0);
-        // Titles sit at the top left, as a panel's header does, or past the edges through it.
-        let band = p0[1] + TITLE_INSET[1] + titles[i].size[1] / 2.0;
-        let at = [title_x(p0[0], p1[0], titles[i].size[0], &crossings(&paths, band, p0[0], p1[0])), p0[1] + TITLE_INSET[1]];
-        c.label_at(&titles[i], at, title_font, paint.text.alpha(paint.text.a * 0.74), Align::Start);
         if !titles[i].text.is_empty() {
+            // Titles sit at the top left, as a panel's header does, or past the edges through it.
+            let band = p0[1] + TITLE_INSET[1] + titles[i].size[1] / 2.0;
+            crossing_index.query(band, p0[0], p1[0], &mut xs);
+            let at = [title_x(p0[0], p1[0], titles[i].size[0], &xs), p0[1] + TITLE_INSET[1]];
+            c.label_at(&titles[i], at, title_font, paint.text.alpha(paint.text.a * 0.74), Align::Start);
             title_boxes.push(title_box(&titles[i], at));
         }
     }
@@ -346,14 +344,13 @@ fn draw_in(dir: Dir, p: &Parts, turned: bool) -> Option<Canvas> {
     let ctx = Ctx::new(&placed, &sizes, nodes.iter().map(DrawNode::shape).collect(), boxes, across, ends, rect_radius)
         .titles(title_boxes.iter().copied())
         .cluster_ends(&on_cluster)
-        .homes(nodes.iter().map(|n| chain_of(n.cluster())), &(0..clusters.len()).map(|c| chain_of(Some(c))).collect::<Vec<_>>())
+        .homes(&graph.node_cluster, &chains)
         .fanned(flip);
     // A label pill takes the colour of the innermost subgraph holding both its ends.
     let backs: Vec<Color> = edges
         .iter()
         .map(|e| {
-            let (ca, cb) = (chain_of(nodes[e.from].cluster()), chain_of(nodes[e.to].cluster()));
-            let common = ca.iter().zip(&cb).take_while(|(x, y)| x == y).count();
+            let common = chains.common_depth(clusters, nodes[e.from].cluster(), nodes[e.to].cluster());
             (0..common).fold(paint.surface, |bg, _| over_color(paint.cluster_fill, bg))
         })
         .collect();
@@ -368,17 +365,239 @@ fn draw_in(dir: Dir, p: &Parts, turned: bool) -> Option<Canvas> {
     Some(c)
 }
 
-/// Where edges' layout paths cross the line `y` between `x0` and `x1`, left to right.
-fn crossings(paths: &[Vec<[f32; 2]>], y: f32, x0: f32, x1: f32) -> Vec<f32> {
-    let mut xs: Vec<f32> = paths
-        .iter()
-        .flat_map(|p| p.windows(2))
-        .filter(|w| (w[0][1] - y) * (w[1][1] - y) <= 0.0 && (w[0][1] - w[1][1]).abs() > 1e-3)
-        .map(|w| w[0][0] + (w[1][0] - w[0][0]) * (y - w[0][1]) / (w[1][1] - w[0][1]))
-        .filter(|x| (x0..=x1).contains(x))
-        .collect();
-    xs.sort_unstable_by(f32::total_cmp);
-    xs
+/// Flat CSR table of each cluster's outermost-to-innermost ancestor chain plus its depth.
+pub(crate) struct ClusterChains {
+    offsets: Vec<usize>,
+    items: Vec<usize>,
+    depths: Vec<usize>,
+}
+
+impl ClusterChains {
+    fn build(clusters: &[ClusterSpec]) -> Self {
+        let len = clusters.len();
+        if len == 0 {
+            return Self { offsets: Vec::new(), items: Vec::new(), depths: Vec::new() };
+        }
+        // `0` = unvisited, `usize::MAX` = active on the current walk (cycle), `len + 1` = cycle
+        // or stem into a cycle (matching a `chain.len() > clusters.len()` guard).
+        let mut depths = vec![0usize; len];
+        let mut trail = Vec::new();
+        for start in 0..len {
+            if depths[start] != 0 {
+                continue;
+            }
+            trail.clear();
+            let mut cur = Some(start);
+            let base = loop {
+                let Some(i) = cur else { break 0 };
+                if depths[i] != 0 {
+                    break depths[i];
+                }
+                depths[i] = usize::MAX;
+                trail.push(i);
+                cur = clusters[i].parent;
+            };
+            if base == usize::MAX || base == len + 1 {
+                for &i in &trail {
+                    depths[i] = len + 1;
+                }
+            } else {
+                let mut d = base;
+                for &i in trail.iter().rev() {
+                    d += 1;
+                    depths[i] = d;
+                }
+            }
+        }
+        let mut offsets = Vec::with_capacity(len + 1);
+        offsets.push(0);
+        let mut total = 0usize;
+        for &d in &depths {
+            total += d;
+            offsets.push(total);
+        }
+        let mut items = Vec::with_capacity(total);
+        for (c, &d) in depths.iter().enumerate() {
+            let start = items.len();
+            let mut cur = Some(c);
+            for _ in 0..d {
+                let Some(i) = cur else { break };
+                items.push(i);
+                cur = clusters[i].parent;
+            }
+            items[start..].reverse();
+        }
+        Self { offsets, items, depths }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.depths.is_empty()
+    }
+
+    pub(crate) fn of(&self, c: usize) -> &[usize] {
+        &self.items[self.offsets[c]..self.offsets[c + 1]]
+    }
+
+    fn depth(&self, c: usize) -> usize {
+        self.depths[c]
+    }
+
+    /// Number of shared outermost ancestors between clusters `a` and `b`.
+    fn common_depth(&self, clusters: &[ClusterSpec], a: Option<usize>, b: Option<usize>) -> usize {
+        let (Some(mut a), Some(mut b)) = (a, b) else { return 0 };
+        if a == b {
+            return self.depths[a];
+        }
+        let (sa, sb) = (self.of(a), self.of(b));
+        if sa.is_empty() || sb.is_empty() || sa[0] != sb[0] {
+            return 0;
+        }
+        let cycle = clusters.len() + 1;
+        if self.depths[a] == cycle || self.depths[b] == cycle {
+            return sa.iter().zip(sb).take_while(|(x, y)| x == y).count();
+        }
+        let (mut da, mut db) = (self.depths[a], self.depths[b]);
+        while da > db {
+            let Some(p) = clusters[a].parent else { return 0 };
+            a = p;
+            da -= 1;
+        }
+        while db > da {
+            let Some(p) = clusters[b].parent else { return 0 };
+            b = p;
+            db -= 1;
+        }
+        while a != b {
+            let (Some(pa), Some(pb)) = (clusters[a].parent, clusters[b].parent) else { return 0 };
+            a = pa;
+            b = pb;
+            da -= 1;
+        }
+        da
+    }
+}
+
+/// Spatial index over non-horizontal edge-path segments in screen axes, returning the exact same
+/// `f32::total_cmp`-sorted crossings as [`crossings`] for each cluster title band.
+struct CrossingsIndex<'a> {
+    paths: &'a [Vec<[f32; 2]>],
+    across: bool,
+    segs: Vec<[f32; 4]>,
+    grid: Option<Grid>,
+    seen: Vec<u32>,
+    stamp: u32,
+}
+
+impl<'a> CrossingsIndex<'a> {
+    fn linear(paths: &'a [Vec<[f32; 2]>], across: bool) -> Self {
+        Self { paths, across, segs: Vec::new(), grid: None, seen: Vec::new(), stamp: 0 }
+    }
+
+    fn new(paths: &'a [Vec<[f32; 2]>], across: bool, enable: bool) -> Self {
+        if !enable {
+            return Self::linear(paths, across);
+        }
+        let raw: usize = paths.iter().map(|p| p.len().saturating_sub(1)).sum();
+        if raw <= CROSSING_SEG_THRESHOLD {
+            return Self::linear(paths, across);
+        }
+        let (x_ax, y_ax) = if across { (1, 0) } else { (0, 1) };
+        let mut segs = Vec::with_capacity(raw);
+        for path in paths {
+            for w in path.windows(2) {
+                let (ax, ay, bx, by) = (w[0][x_ax], w[0][y_ax], w[1][x_ax], w[1][y_ax]);
+                if (ay - by).abs() > 1e-3 {
+                    if !ax.is_finite() || !ay.is_finite() || !bx.is_finite() || !by.is_finite() {
+                        return Self::linear(paths, across);
+                    }
+                    segs.push([ax, ay, bx, by]);
+                }
+            }
+        }
+        if segs.len() <= CROSSING_SEG_THRESHOLD {
+            return Self::linear(paths, across);
+        }
+        let Some(grid) = Grid::try_new_indexed(segs.len(), |idx| seg_bounds(segs[idx])) else {
+            return Self::linear(paths, across);
+        };
+        let seen = vec![0; segs.len()];
+        Self { paths, across, segs, grid: Some(grid), seen, stamp: 0 }
+    }
+
+    fn query(&mut self, y: f32, x0: f32, x1: f32, xs: &mut Vec<f32>) {
+        let valid = y.is_finite() && x0.is_finite() && x1.is_finite() && x0 <= x1;
+        if valid && let Some(grid) = &self.grid {
+            let q = [x0, y, x1, y];
+            let span = grid.query_span(q);
+            xs.clear();
+            if span.entries == 0 {
+                return;
+            }
+            if span.rows.saturating_add(span.entries) < self.segs.len() {
+                self.stamp = self.stamp.wrapping_add(1);
+                if self.stamp == 0 {
+                    self.seen.fill(0);
+                    self.stamp = 1;
+                }
+                let stamp = self.stamp;
+                let segs = &self.segs;
+                let seen = &mut self.seen;
+                grid.query(q, |idx| {
+                    if seen[idx] == stamp {
+                        return;
+                    }
+                    seen[idx] = stamp;
+                    if let Some(x) = crossing_x(segs[idx], y, x0, x1) {
+                        xs.push(x);
+                    }
+                });
+            } else {
+                for &seg in &self.segs {
+                    if let Some(x) = crossing_x(seg, y, x0, x1) {
+                        xs.push(x);
+                    }
+                }
+            }
+            crate::sort::small_sort_unstable_by(xs, |a, b| a.total_cmp(b).is_lt());
+            return;
+        }
+        crossings(self.paths, self.across, y, x0, x1, xs);
+    }
+}
+
+/// Padded `[x0, y0, x1, y1]` envelope covering `seg`'s endpoints plus `f32` interpolation rounding
+/// in [`crossing_x`] and subnormal `(ay - y) * (by - y)` underflow to zero.
+#[inline]
+fn seg_bounds(seg: [f32; 4]) -> [f32; 4] {
+    let [ax, ay, bx, by] = seg;
+    let pad_x = ax.abs().max(bx.abs()) * (8.0 * f32::EPSILON) + 1.0e-3;
+    [ax.min(bx) - pad_x, ay.min(by) - 1.0e-3, ax.max(bx) + pad_x, ay.max(by) + 1.0e-3]
+}
+
+#[inline]
+fn crossing_x(seg: [f32; 4], y: f32, x0: f32, x1: f32) -> Option<f32> {
+    let [ax, ay, bx, by] = seg;
+    if (ay - y) * (by - y) <= 0.0 && (ay - by).abs() > 1e-3 {
+        let x = ax + (bx - ax) * (y - ay) / (by - ay);
+        if (x0..=x1).contains(&x) {
+            return Some(x);
+        }
+    }
+    None
+}
+
+/// Where edges' layout paths (swapped to screen axes when `across`) cross `y` between `x0` and `x1`, left to right.
+fn crossings(paths: &[Vec<[f32; 2]>], across: bool, y: f32, x0: f32, x1: f32, xs: &mut Vec<f32>) {
+    xs.clear();
+    let (x_ax, y_ax) = if across { (1, 0) } else { (0, 1) };
+    for path in paths {
+        for w in path.windows(2) {
+            if let Some(x) = crossing_x([w[0][x_ax], w[0][y_ax], w[1][x_ax], w[1][y_ax]], y, x0, x1) {
+                xs.push(x);
+            }
+        }
+    }
+    crate::sort::small_sort_unstable_by(xs, |a, b| a.total_cmp(b).is_lt());
 }
 
 /// Where a title `w` wide starts in a box from `x0` to `x1`: at the left inset, or else just past
@@ -491,8 +710,18 @@ fn draw_node(c: &mut Canvas, node: &DrawNode, ctr: [f32; 2], paint: &DiagramStyl
 pub(crate) const PERSON: f32 = 30.0;
 
 fn class_fonts(paint: &DiagramStyle) -> (TextStyle, TextStyle, TextStyle) {
-    let stereo = TextStyle { size: paint.font.size - 2.0, line_height: paint.font.line_height - 4.0, italic: true, ..paint.font };
-    (bold(paint.font), small(paint), stereo)
+    let base = sanitize_font(paint.font);
+    let stereo = TextStyle {
+        size: (base.size - 2.0).max(0.5),
+        line_height: if base.line_height > 0.0 {
+            (base.line_height - 4.0).max(0.5)
+        } else {
+            0.0
+        },
+        italic: true,
+        ..base
+    };
+    (bold(base), small(paint), stereo)
 }
 
 /// A box of a stereotype, a name and two sections of rows (class members, requirement fields).

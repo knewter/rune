@@ -1,5 +1,7 @@
 //! Headless Runtime and CPU-boot pixel tests for `El::align_y` and `El::set_align_y`.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use std::cell::RefCell;
 
 use super::*;
@@ -10,7 +12,7 @@ use crate::{Align, Direction, Env, Ime, Link, TextEdit, TextStyle};
 
 fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
     let mut px = vec![0u8; (w * h * 4) as usize];
-    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0; 4]);
+    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0; 4]).spatial_nodes(rt.spatial_nodes());
     cpu_boot::paint(&scene, &mut Target::new(&mut px, w, h), 1).expect("cpu_boot paints");
     px
 }
@@ -216,7 +218,7 @@ fn single_line_input_align_y_centres_glyphs_caret_ime_selection_and_hit_test() {
             let n = &rt.tree.nodes[i];
             let spec = n.text().unwrap();
             let flow = n.text_layout().unwrap().view();
-            links::origin(rt.tree.tables.node_inset(n), spec, flow, rt.drawn_box(i), dpi, 1.0)
+            links::origin(rt.node_inset(n), spec, flow, rt.drawn_box(i), dpi, 1.0)
         };
         assert!((origin_of("auto")[1] - ar[1]).abs() < 0.5, "auto-height field has 0 shift");
         assert!((origin_of("manual-py")[1] - (mr[1] + 18.0)).abs() < 0.5, "manual .py(18) field has 0 extra shift");
@@ -441,7 +443,7 @@ fn accessibility_tree_web_mirror_html_export_and_idle_frame_respect_align_y() {
     let tree = rt.accessibility_tree();
     let run_y = |prefix: &str| -> f64 {
         tree.nodes.iter()
-            .find(|(_, n)| n.role() == accesskit::Role::TextRun && n.value().is_some_and(|v| v.starts_with(prefix)))
+            .find(|(_, n)| n.role() == rune_a11y::Role::TextRun && n.value().is_some_and(|v| v.starts_with(prefix)))
             .and_then(|(_, n)| n.bounds())
             .expect("TextRun bounds")
             .y0

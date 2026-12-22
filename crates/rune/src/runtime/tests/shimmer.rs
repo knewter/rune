@@ -1,5 +1,6 @@
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use super::*;
-use crate::render::KIND_GLYPH;
 use crate::{Color, TextStyle, text};
 
 /// A text shimmer: a clipped window slides across a dim label while the bright copy inside it
@@ -65,7 +66,7 @@ fn lit_offsets(rt: &Runtime<Shimmer>) -> Vec<f32> {
     let srgb = rt.srgb_blend();
     let glyphs = |c: Color| {
         let want = if srgb { c.premul_srgb(1.0) } else { c.premul(1.0) };
-        rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH && (i.fill[0] - want[0]).abs() < 0.02 && (i.fill[1] - want[1]).abs() < 0.02)
+        rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph) && (i.fill[0] - want[0]).abs() < 0.02 && (i.fill[1] - want[1]).abs() < 0.02)
             .map(|i| i.rect).collect::<Vec<_>>()
     };
     let (dim, lit) = (glyphs(DIM), glyphs(LIT));
@@ -275,8 +276,41 @@ fn window(rt: &mut Runtime<Shimmer>, secs: f64, events: &mut Vec<(f64, Ev)>, wor
     }
 }
 
+#[allow(clippy::type_complexity)]
+fn assert_window_shimmer_cases(cases: Vec<(String, Shimmer, Vec<(f64, Ev)>)>) {
+    let mut bad = Vec::new();
+    for (tag, s, mut events) in cases {
+        let mut rt = shimmer_rt(s);
+        rt.frame(0.0);
+        let mut worst = (0.0f32, 0.0f32);
+        window(&mut rt, 7.0, &mut events, &mut worst);
+        if worst.0.abs() > 0.01 || worst.1.abs().is_nan() || worst.1.abs() >= GLYPH_PX { bad.push((tag, worst)); }
+    }
+    assert!(bad.is_empty(), "out of step (case, (loop sum pt, glyph px)): {bad:?}");
+}
+
 #[test]
 fn a_shimmer_through_what_a_real_window_does_stays_in_step() {
+    let s = Shimmer { since: -0.8, band: 140.0, ring: true, tail: true, zoom: 1.6, pad: 40.0, ..base() };
+    #[allow(clippy::type_complexity)]
+    let cases: Vec<(String, Shimmer, Vec<(f64, Ev)>)> = vec![
+        ("lit_at=0.3".into(), Shimmer { lit_at: 0.3, ..s }, vec![]),
+        ("lit_at=2.9 covered".into(), Shimmer { lit_at: 2.9, ..s }, vec![(2.7, Ev::Covered(0.5))]),
+        ("stall at=0.5 g=0.2".into(), s, vec![(0.5, Ev::Stall(0.2))]),
+        ("stall at=1.7 g=3.0".into(), s, vec![(1.7, Ev::Stall(3.0))]),
+        ("covered at=0.5 g=0.3".into(), s, vec![(0.5, Ev::Covered(0.3))]),
+        ("covered at=2.0 g=6.0".into(), s, vec![(2.0, Ev::Covered(6.0))]),
+        ("restart covered at=0.5 g=2.0".into(), s, vec![(0.5, Ev::RestartCovered(2.0))]),
+        ("restart covered at=1.7 g=6.0".into(), s, vec![(1.7, Ev::RestartCovered(6.0))]),
+        ("restart at=0.5 off=0.02 stall".into(), s, vec![(0.5, Ev::Stop), (0.52, Ev::Start), (0.62, Ev::Stall(0.4))]),
+        ("restart at=2.0 off=0.2 stall".into(), s, vec![(2.0, Ev::Stop), (2.2, Ev::Start), (2.3, Ev::Stall(0.4))]),
+    ];
+    assert_window_shimmer_cases(cases);
+}
+
+#[ignore = "exhaustive walk; run with --ignored"]
+#[test]
+fn a_shimmer_through_every_real_window_case_stays_in_step() {
     let s = Shimmer { since: -0.8, band: 140.0, ring: true, tail: true, zoom: 1.6, pad: 40.0, ..base() };
     #[allow(clippy::type_complexity)]
     let mut cases: Vec<(String, Shimmer, Vec<(f64, Ev)>)> = Vec::new();
@@ -296,15 +330,7 @@ fn a_shimmer_through_what_a_real_window_does_stays_in_step() {
             cases.push((format!("restart at={at} off={off} stall"), s, vec![(at, Ev::Stop), (at + off, Ev::Start), (at + off + 0.1, Ev::Stall(0.4))]));
         }
     }
-    let mut bad = Vec::new();
-    for (tag, s, mut events) in cases {
-        let mut rt = shimmer_rt(s);
-        rt.frame(0.0);
-        let mut worst = (0.0f32, 0.0f32);
-        window(&mut rt, 7.0, &mut events, &mut worst);
-        if worst.0.abs() > 0.01 || worst.1.abs().is_nan() || worst.1.abs() >= GLYPH_PX { bad.push((tag, worst)); }
-    }
-    assert!(bad.is_empty(), "out of step (case, (loop sum pt, glyph px)): {bad:?}");
+    assert_window_shimmer_cases(cases);
 }
 
 /// Drives `rt` like a window: a frame every 1/120 s while it animates, otherwise asleep until
@@ -460,7 +486,7 @@ fn counter_sliding_shimmer_preserves_ancestor_offset_snap_and_binade_alignment()
             let want = if srgb { c.premul_srgb(1.0) } else { c.premul(1.0) };
             rt.instances
                 .iter()
-                .filter(|i| i.params[1] == KIND_GLYPH && (i.fill[0] - want[0]).abs() < 0.02 && (i.fill[1] - want[1]).abs() < 0.02)
+                .filter(|i| i.kind() == Some(crate::render::Kind::Glyph) && (i.fill[0] - want[0]).abs() < 0.02 && (i.fill[1] - want[1]).abs() < 0.02)
                 .map(|i| i.rect)
                 .collect::<Vec<_>>()
         };

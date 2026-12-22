@@ -33,11 +33,16 @@
 //! drop(AnsiLogView::new(&log).build(&k));
 //! ```
 
+#[cfg(test)]
+mod copy_tests;
+mod filter;
 mod palette;
 mod parser;
 mod row;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod virtual_view_tests;
 mod view;
 mod virtual_view;
 
@@ -47,10 +52,11 @@ use std::ops::Range;
 
 use rune::{Span, VirtualDocumentCopyRange};
 
-use self::palette::DEFAULT_BOLD_WEIGHT;
+use self::palette::{DEFAULT_BOLD_WEIGHT, clamp_bold_weight};
 use self::parser::StreamParser;
-use crate::search::Fold;
+use crate::search::{Fold, FoldScratch, FoldSearcher};
 
+pub use self::filter::{AnsiLink, FilePathSpan, LogLevel, detect_file_paths, detect_log_level, detect_timestamp};
 pub use self::palette::{AnsiColor, AnsiPalette, AnsiResolved, AnsiStyle, AnsiUnderline};
 pub use self::parser::DEFAULT_MAX_ESCAPE_BYTES;
 pub use self::view::AnsiLogView;
@@ -81,11 +87,12 @@ pub struct AnsiLine {
     revision: u64,
     text: String,
     runs: Vec<AnsiRun>,
+    links: Vec<AnsiLink>,
 }
 
 impl AnsiLine {
     fn new(seq: u64) -> Self {
-        Self { seq, revision: 0, text: String::new(), runs: Vec::new() }
+        Self { seq, revision: 0, text: String::new(), runs: Vec::new(), links: Vec::new() }
     }
 
     /// Monotonic 0-based sequence ID assigned when this line was created (stable across
@@ -120,6 +127,24 @@ impl AnsiLine {
         &self.runs
     }
 
+    /// Non-overlapping, coalesced OSC 8 hyperlinks within [`Self::text`].
+    #[inline]
+    pub fn links(&self) -> &[AnsiLink] {
+        &self.links
+    }
+
+    /// First detected [`LogLevel`] in [`Self::text`], if any.
+    #[inline]
+    pub fn level(&self) -> Option<LogLevel> {
+        detect_log_level(&self.text)
+    }
+
+    /// Leading (optionally bracketed) timestamp byte range in [`Self::text`], if any.
+    #[inline]
+    pub fn timestamp(&self) -> Option<Range<usize>> {
+        detect_timestamp(&self.text)
+    }
+
     /// Returns `true` if [`Self::text`] has zero bytes.
     #[inline]
     pub fn is_empty(&self) -> bool {
@@ -129,7 +154,7 @@ impl AnsiLine {
     /// Returns `true` if this line carries no ANSI style runs (enabling plain-text fast paths).
     #[inline]
     pub fn is_plain(&self) -> bool {
-        self.runs.is_empty()
+        self.runs.is_empty() && self.links.is_empty()
     }
 
     /// Resolves this line's runs into Rune [`Span`]s and text decorations using `palette`.
@@ -144,18 +169,36 @@ impl AnsiLine {
 
     /// Resolves this line's runs using `palette` and an explicit bold font weight (`100.0..=900.0`).
     pub fn resolve_with_bold(&self, palette: &AnsiPalette, bold_weight: f32) -> AnsiResolved {
+        self.resolve_with_options(palette, bold_weight, None)
+    }
+
+    /// Resolves this line's runs using `palette`, an explicit bold font weight (`100.0..=900.0`),
+    /// and an optional cap `span_budget` on total emitted style and decoration entries
+    /// ([`AnsiResolved::entry_count`]).
+    pub fn resolve_with_options(
+        &self,
+        palette: &AnsiPalette,
+        bold_weight: f32,
+        span_budget: Option<usize>,
+    ) -> AnsiResolved {
         let mut out = AnsiResolved::default();
-        if self.runs.is_empty() {
+        let mut remaining = span_budget;
+        if remaining == Some(0) || self.runs.is_empty() {
             return out;
         }
-        out.spans.reserve(self.runs.len());
+        let bold_weight = clamp_bold_weight(bold_weight);
+        let reserve = remaining.map_or(self.runs.len(), |cap| self.runs.len().min(cap));
+        out.spans.reserve(reserve);
         for run in &self.runs {
-            palette.push_run(run, 0, bold_weight, &mut out);
+            if remaining == Some(0) {
+                break;
+            }
+            palette.push_run_bounded(run, 0, bold_weight, &mut remaining, &mut out);
         }
         out
     }
 
-    fn append(&mut self, slice: &str, style: AnsiStyle) {
+    fn append(&mut self, slice: &str, style: AnsiStyle, link: Option<&str>) {
         let start = self.text.len();
         self.text.push_str(slice);
         let end = self.text.len();
@@ -169,13 +212,26 @@ impl AnsiLine {
                 self.runs.push(AnsiRun { start, end, style });
             }
         }
+        if let Some(uri) = link
+            && start < end
+        {
+            if let Some(last) = self.links.last_mut()
+                && last.end == start
+                && last.uri == uri
+            {
+                last.end = end;
+            } else {
+                self.links.push(AnsiLink { start, end, uri: uri.to_owned() });
+            }
+        }
         self.revision = self.revision.wrapping_add(1);
     }
 
     fn clear_contents(&mut self) {
-        if !self.text.is_empty() || !self.runs.is_empty() {
+        if !self.text.is_empty() || !self.runs.is_empty() || !self.links.is_empty() {
             self.text.clear();
             self.runs.clear();
+            self.links.clear();
             self.revision = self.revision.wrapping_add(1);
         }
     }
@@ -190,6 +246,7 @@ pub(super) struct LogBuffer {
     evicted: u64,
     line_open: bool,
     trailing_newline: bool,
+    stream_id: virtual_view::StreamId,
     structure_version: u64,
     content_revision: u64,
 }
@@ -226,15 +283,15 @@ impl LogBuffer {
         self.lines.back_mut()
     }
 
-    pub(super) fn append_text(&mut self, slice: &str, style: AnsiStyle) {
+    pub(super) fn append_text(&mut self, slice: &str, style: AnsiStyle, link: Option<&str>) {
         self.trailing_newline = false;
         if !self.line_open {
             self.line_open = true;
             if let Some(line) = self.push_new_line() {
-                line.append(slice, style);
+                line.append(slice, style, link);
             }
         } else if let Some(line) = self.lines.back_mut() {
-            line.append(slice, style);
+            line.append(slice, style, link);
         }
         self.bump_content();
     }
@@ -278,6 +335,7 @@ impl LogBuffer {
             self.evicted = 0;
             self.line_open = false;
             self.trailing_newline = false;
+            self.stream_id = virtual_view::StreamId::default();
             self.bump_structure();
             self.bump_content();
         }
@@ -356,9 +414,12 @@ impl AnsiLog {
         self.buf.max_lines
     }
 
-    /// Appends a UTF-8 chunk incrementally in `O(chunk.len())` time without re-parsing prior text.
+    /// Appends a UTF-8 chunk incrementally in `O(chunk.len())` time without re-parsing prior text,
+    /// flushing any incomplete trailing UTF-8 sequence left by [`Self::push_bytes`] as U+FFFD first
+    /// when `chunk` is non-empty.
     pub fn push(&mut self, chunk: &str) {
         if !chunk.is_empty() {
+            self.parser.flush_incomplete_utf8(&mut self.buf);
             self.parser.push(chunk, &mut self.buf);
         }
     }
@@ -444,6 +505,11 @@ impl AnsiLog {
         self.buf.structure_version
     }
 
+    #[inline]
+    pub(super) const fn stream_id(&self) -> u64 {
+        self.buf.stream_id.get()
+    }
+
     /// Monotonic revision bumped on every visible content change.
     #[inline]
     pub const fn revision(&self) -> u64 {
@@ -493,16 +559,38 @@ impl AnsiLog {
 
     /// Like [`Self::resolve`], using an explicit bold font weight (`100.0..=900.0`).
     pub fn resolve_with_bold(&self, palette: &AnsiPalette, bold_weight: f32) -> (String, AnsiResolved) {
+        self.resolve_with_options(palette, bold_weight, None)
+    }
+
+    /// Like [`Self::resolve`], using an explicit bold font weight (`100.0..=900.0`) and an optional
+    /// cap `span_budget` on total emitted style and decoration entries
+    /// ([`AnsiResolved::entry_count`]).
+    ///
+    /// Always preserves 100% of decoded plain text even when `span_budget` is exhausted; runs past
+    /// the budget fall back to default foreground styling.
+    pub fn resolve_with_options(
+        &self,
+        palette: &AnsiPalette,
+        bold_weight: f32,
+        span_budget: Option<usize>,
+    ) -> (String, AnsiResolved) {
+        let bold_weight = clamp_bold_weight(bold_weight);
         let mut text = String::with_capacity(self.estimated_plain_bytes());
         let mut resolved = AnsiResolved::default();
+        let mut remaining = span_budget;
         for (i, line) in self.buf.lines.iter().enumerate() {
             if i > 0 {
                 text.push('\n');
             }
             let offset = text.len();
             text.push_str(&line.text);
-            for run in &line.runs {
-                palette.push_run(run, offset, bold_weight, &mut resolved);
+            if remaining != Some(0) {
+                for run in &line.runs {
+                    if remaining == Some(0) {
+                        break;
+                    }
+                    palette.push_run_bounded(run, offset, bold_weight, &mut remaining, &mut resolved);
+                }
             }
         }
         if self.buf.trailing_newline && !self.buf.lines.is_empty() {
@@ -584,8 +672,8 @@ impl AnsiLog {
             }
             return out;
         }
-        let fold = Fold::default();
         let ascii_needle = query.is_ascii().then_some(query.as_bytes());
+        let mut folded = None;
         for (line_idx, line) in self.buf.lines.iter().enumerate() {
             if line.text.is_empty() {
                 continue;
@@ -607,9 +695,9 @@ impl AnsiLog {
                 }
                 continue;
             }
-            for range in fold.find(&line.text, query) {
-                out.push(AnsiMatch { line: line_idx, range });
-            }
+            let (searcher, scratch) =
+                folded.get_or_insert_with(|| (FoldSearcher::new(Fold::default(), query), FoldScratch::new()));
+            searcher.for_each_match(&line.text, scratch, |range| out.push(AnsiMatch { line: line_idx, range }));
         }
         out
     }
@@ -632,7 +720,49 @@ impl From<String> for AnsiLog {
     }
 }
 
-#[inline]
+impl AnsiLog {
+    /// Returns retained 0-based line indices matching `min_level` (if `Some`) and `substring`
+    /// (if `Some` and non-empty).
+    pub fn matching_lines(
+        &self,
+        min_level: Option<LogLevel>,
+        substring: Option<&str>,
+        case_sensitive: bool,
+    ) -> Vec<usize> {
+        let query = substring.filter(|s| !s.is_empty());
+        let ascii_needle = query.filter(|q| !case_sensitive && q.is_ascii()).map(str::as_bytes);
+        let mut folded = None;
+        let mut out = Vec::new();
+        for (idx, line) in self.buf.lines.iter().enumerate() {
+            if let Some(min) = min_level
+                && line.level().is_none_or(|lvl| lvl < min)
+            {
+                continue;
+            }
+            if let Some(q) = query {
+                let matched = if line.text.is_empty() {
+                    false
+                } else if case_sensitive {
+                    line.text.contains(q)
+                } else if let Some(needle) = ascii_needle
+                    && line.text.is_ascii()
+                {
+                    line.text.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+                } else {
+                    let (searcher, scratch) =
+                        folded.get_or_insert_with(|| (FoldSearcher::new(Fold::default(), q), FoldScratch::new()));
+                    searcher.contains(&line.text, scratch)
+                };
+                if !matched {
+                    continue;
+                }
+            }
+            out.push(idx);
+        }
+        out
+    }
+}
+
 pub(super) fn format_row_key(seq: u64) -> String {
     let mut out = String::with_capacity(22);
     out.push_str("l-");

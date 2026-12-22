@@ -1,8 +1,10 @@
 //! Order-independence tests for `El::disabled` / `El::aria_disabled` / `El::focusable(false)`
 //! combined with builders that enable focus (`El::link`, `El::on_step`, `El::focusable(true)`,
 //! `El::dir_by_paragraph`).
-use accesskit::Action as Ak;
-use serde_json::{Value, json};
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
+use rune_a11y::Action as Ak;
+use rune_json::{Value, json};
 
 use super::*;
 use crate::runtime::web_a11y::A11yMirror;
@@ -13,7 +15,7 @@ fn press_key<S: 'static>(rt: &mut Runtime<S>, key: Key) {
     rt.frame(0.0);
 }
 
-fn ak_node<'a>(tree: &'a accesskit::TreeUpdate, id: &str) -> &'a accesskit::Node {
+fn ak_node<'a>(tree: &'a rune_a11y::TreeUpdate, id: &str) -> &'a rune_a11y::Node {
     tree.nodes
         .iter()
         .find(|(_, n)| n.author_id() == Some(id))
@@ -23,7 +25,7 @@ fn ak_node<'a>(tree: &'a accesskit::TreeUpdate, id: &str) -> &'a accesskit::Node
 
 fn mirror_items<S>(rt: &Runtime<S>) -> Vec<Value> {
     let mut mirror = A11yMirror::default();
-    serde_json::from_str(rt.web_a11y(&mut mirror).expect("web a11y mirror")).unwrap()
+    rune_json::parse_owned(rt.web_a11y(&mut mirror).expect("web a11y mirror")).unwrap().into_array().unwrap()
 }
 
 fn find_mirror_by_key<'a>(items: &'a [Value], key: &str) -> &'a Value {

@@ -1,11 +1,23 @@
 //! Shared document inputs for rendering a complete document or one table at a time.
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
+
 use super::*;
+
+#[inline]
+fn default_block_key() -> Rc<str> {
+    rune_core::tls::thread_local! {
+        static DEFAULT_BLOCK_KEY: Rc<str> = Rc::from("b0");
+    }
+    DEFAULT_BLOCK_KEY.try_with(Rc::clone).unwrap_or_else(|_| Rc::from("b0"))
+}
 
 impl Markdown {
     pub(in crate::markdown) fn prepare_document(
         &self,
         src_ref: &str,
         need_copy_backing: bool,
+        need_meta: bool,
     ) -> (cache::Doc, cache::Meta, Option<cache::Chunks>, Option<CopySourceOwner>, Vec<String>) {
         let transform = self.input_transform.as_ref();
         let ((blocks, sources, tasks, starts, maps), orig_meta, orig_chunks, copy_snap) =
@@ -16,16 +28,16 @@ impl Markdown {
                     (doc, meta, Some(chunks), snap)
                 }
                 (false, Some(key)) => {
-                    let (doc, meta, snap) =
+                    let (doc, meta, chunks, snap) =
                         doc_cached_verified(src_ref, key, self.dialect, transform, need_copy_backing);
-                    (doc, meta, None, snap)
+                    (doc, meta, Some(chunks), snap)
                 }
                 (true, None) => {
                     let (doc, meta, chunks) = stream_cached_with_transform(src_ref, self.dialect, transform);
                     (doc, meta, Some(chunks), None)
                 }
                 (false, None) => {
-                    let (doc, meta) = doc_cached_with_transform(src_ref, self.dialect, transform);
+                    let (doc, meta) = doc_cached_for_render(src_ref, self.dialect, transform, need_meta);
                     (doc, meta, None, None)
                 }
             };
@@ -37,7 +49,8 @@ impl Markdown {
         let keys = if self.block_keys.is_empty() {
             Vec::new()
         } else {
-            let mut by_start = std::collections::HashMap::with_capacity(self.block_keys.len());
+            let mut by_start: HashMap<usize, &str, BuildHasherDefault<rune_motion::Fx>> =
+                HashMap::with_capacity_and_hasher(self.block_keys.len(), BuildHasherDefault::default());
             for (offset, key) in &self.block_keys {
                 by_start.entry(*offset).or_insert(key.as_str());
             }
@@ -72,13 +85,30 @@ impl Markdown {
             tasks,
             task_base: 0,
             next_task: Cell::new(0),
-            current_block_key: RefCell::new("b0".into()),
+            current_block_key: RefCell::new(default_block_key()),
             current_top_block: Cell::new(0),
             doc_id: None,
             fence_doc: None,
+            verified_stream: None,
             code_frame,
             flow: Cell::default(),
             settled_greedy_tail: false,
+            allow_inner_memo: true,
+            pad_cache: Default::default(),
+            code_cell_tpl: Default::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_block_key_reuses_thread_local_rc() {
+        let a = default_block_key();
+        let b = default_block_key();
+        assert_eq!(&*a, "b0");
+        assert!(Rc::ptr_eq(&a, &b));
     }
 }

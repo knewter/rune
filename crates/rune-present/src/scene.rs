@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use rune_motion::Vec2;
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::frame::PresentedFrame;
 use super::geom::{ClampedEdges, PresentRect};
@@ -83,8 +83,9 @@ pub struct CommittedScene {
     next_content_rev: u64,
     layers: Vec<RetainedLayer>,
     index_by_id: FxHashMap<RetainedLayerId, usize>,
-    prev_visuals: FxHashMap<RetainedLayerId, PrevLayerVisual>,
-    scratch_visuals: FxHashMap<RetainedLayerId, PrevLayerVisual>,
+    /// Previous visuals of layers removed since the last `sample_frame`, drained to emit
+    /// `DamageReason::LayerRemoved` (or restored onto a same-patch re-inserted layer).
+    removed_visuals: Vec<(RetainedLayerId, PrevLayerVisual)>,
     full_damage_pending: bool,
     targets: Arc<TargetRegistry>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -112,8 +113,7 @@ impl CommittedScene {
             next_content_rev: 1,
             layers: Vec::new(),
             index_by_id: FxHashMap::default(),
-            prev_visuals: FxHashMap::default(),
-            scratch_visuals: FxHashMap::default(),
+            removed_visuals: Vec::new(),
             full_damage_pending: true,
             targets: Arc::new(TargetRegistry::default()),
             targets_gen: 0,
@@ -220,13 +220,27 @@ impl CommittedScene {
 
         let mut next_layers = Vec::with_capacity(seen.len());
         let mut next_index = FxHashMap::with_capacity_and_hasher(seen.len(), Default::default());
-        let mut next_targets = TargetRegistry::default();
+        let mut target_cap = 0usize;
+        let mut stationary_cap = 0usize;
+        for desc in accepted.iter().flatten() {
+            target_cap = target_cap.saturating_add(desc.hit_regions.len());
+            stationary_cap = stationary_cap
+                .saturating_add(desc.hit_regions.iter().filter(|r| r.stationary).count());
+        }
         let mut next_epoch = self.next_scroll_epoch;
         let mut alloc_epoch = || bump_nonzero(&mut next_epoch);
+        // `self.targets` is never read while building the incoming snapshot; reuse it in place
+        // when uniquely owned, and replace with a fresh registry instead of cloning stale maps
+        // when a reader still holds the previous `Arc`.
+        if Arc::get_mut(&mut self.targets).is_none() {
+            self.targets = Arc::new(TargetRegistry::default());
+        }
+        let next_targets = Arc::make_mut(&mut self.targets);
+        next_targets.clear_with_capacity(seen.len(), target_cap, stationary_cap);
 
         for desc in accepted.into_iter().flatten() {
             let old = old_index.get(&desc.id).and_then(|&idx| old_layers.get(idx));
-            let content_rev = self.alloc_content_rev();
+            let content_rev = bump_nonzero(&mut self.next_content_rev);
             let (layer, report, clamped) = RetainedLayer::from_snapshot_carrying_over(
                 desc,
                 old,
@@ -247,10 +261,8 @@ impl CommittedScene {
         }
 
         (self.layers, self.index_by_id) = (next_layers, next_index);
-        self.targets = Arc::new(next_targets);
         self.targets_gen = self.targets_gen.wrapping_add(1);
-        self.prev_visuals.clear();
-        self.scratch_visuals.clear();
+        self.removed_visuals.clear();
         (self.scene_gen, self.surface_gen, self.device_gen) = (
             snapshot.scene_gen,
             snapshot.surface_gen,
@@ -312,7 +324,7 @@ impl CommittedScene {
                     if old_idx != clamped {
                         let layer = self.layers.remove(old_idx);
                         self.layers.insert(clamped, layer);
-                        self.rebuild_indices();
+                        self.reindex_range(old_idx.min(clamped), old_idx.max(clamped) + 1);
                     }
                 }
             }
@@ -335,7 +347,7 @@ impl CommittedScene {
                 fences: next_fences,
             } => {
                 if let Some(&idx) = self.index_by_id.get(&id) {
-                    let deduped = dedup_fences(&next_fences);
+                    let deduped = dedup_fences(next_fences);
                     fences.pin_many(&deduped);
                     let rev = self.alloc_content_rev();
                     let old = core::mem::replace(&mut self.layers[idx].resource_fences, deduped);
@@ -382,7 +394,7 @@ impl CommittedScene {
     ) {
         let rev = self.alloc_content_rev();
         let mut next_epoch = self.next_scroll_epoch;
-        let layer = RetainedLayer::from_desc(desc, rev, &mut || bump_nonzero(&mut next_epoch));
+        let mut layer = RetainedLayer::from_desc(desc, rev, &mut || bump_nonzero(&mut next_epoch));
         self.next_scroll_epoch = next_epoch;
 
         // Pin incoming fences BEFORE removing any replaced layer sharing the same ID.
@@ -390,15 +402,28 @@ impl CommittedScene {
         if self.index_by_id.contains_key(&layer.id) {
             self.remove_layer_inner(layer.id, fences, released);
         }
+        if let Some(pos) = self
+            .removed_visuals
+            .iter()
+            .position(|(rid, _)| *rid == layer.id)
+        {
+            let (_, prev) = self.removed_visuals.swap_remove(pos);
+            layer.prev_visual = Some(prev);
+        }
         Arc::make_mut(&mut self.targets).register_layer(
             layer.id,
             layer.generation,
             &layer.hit_regions,
         );
         self.targets_gen = self.targets_gen.wrapping_add(1);
+        let id = layer.id;
         let at = index.map_or(self.layers.len(), |i| i.min(self.layers.len()));
         self.layers.insert(at, layer);
-        self.rebuild_indices();
+        if at + 1 == self.layers.len() {
+            self.index_by_id.insert(id, at);
+        } else {
+            self.reindex_range(at, self.layers.len());
+        }
     }
 
     fn remove_layer_inner(
@@ -407,8 +432,14 @@ impl CommittedScene {
         fences: &mut FenceTracker,
         released: &mut Vec<ResourceFence>,
     ) {
-        if let Some(&idx) = self.index_by_id.get(&id) {
+        if let Some(idx) = self.index_by_id.remove(&id) {
             let removed = self.layers.remove(idx);
+            if let Some(prev) = removed.prev_visual
+                && !self.full_damage_pending
+                && !self.removed_visuals.iter().any(|(rid, _)| *rid == removed.id)
+            {
+                self.removed_visuals.push((removed.id, prev));
+            }
             Arc::make_mut(&mut self.targets).unregister_layer(
                 removed.id,
                 removed.generation,
@@ -416,14 +447,13 @@ impl CommittedScene {
             );
             self.targets_gen = self.targets_gen.wrapping_add(1);
             fences.unpin_many(&removed.resource_fences, released);
-            self.rebuild_indices();
+            self.reindex_range(idx, self.layers.len());
         }
     }
 
-    fn rebuild_indices(&mut self) {
-        self.index_by_id.clear();
-        for (idx, layer) in self.layers.iter().enumerate() {
-            self.index_by_id.insert(layer.id, idx);
+    fn reindex_range(&mut self, start: usize, end: usize) {
+        for (offset, layer) in self.layers[start..end].iter().enumerate() {
+            self.index_by_id.insert(layer.id, start + offset);
         }
     }
 
@@ -446,17 +476,22 @@ impl CommittedScene {
             fences.unpin_many(&layer.resource_fences, released);
         }
         self.index_by_id.clear();
-        Arc::make_mut(&mut self.targets).clear();
+        if self.index_by_id.capacity() > 64 {
+            self.index_by_id.shrink_to(16);
+        }
+        if let Some(targets) = Arc::get_mut(&mut self.targets) {
+            targets.clear();
+        } else {
+            self.targets = Arc::new(TargetRegistry::default());
+        }
         self.targets_gen = self.targets_gen.wrapping_add(1);
         self.full_damage_pending = true;
         if self.layers.capacity() > 64 {
             self.layers.shrink_to(16);
         }
-        for m in [&mut self.prev_visuals, &mut self.scratch_visuals] {
-            m.clear();
-            if m.capacity() > 64 {
-                m.shrink_to(16);
-            }
+        self.removed_visuals.clear();
+        if self.removed_visuals.capacity() > 64 {
+            self.removed_visuals.shrink_to(16);
         }
         self.update_gauge();
     }
@@ -473,7 +508,7 @@ impl CommittedScene {
         super::layer::scene_heap_bytes(
             &self.layers,
             self.index_by_id.capacity(),
-            self.prev_visuals.capacity() + self.scratch_visuals.capacity(),
+            self.removed_visuals.capacity(),
             self.targets.approx_heap_bytes(),
         )
     }

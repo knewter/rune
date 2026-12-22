@@ -654,3 +654,310 @@ fn color_spans_survive_pills_dir_by_paragraph_and_keep_custom_measurer_parity() 
     assert_eq!(run_kind(2), 0, "rich_certified must match rich on custom TextMeasurer");
     assert_eq!(run_kind(3), 0, "color_spans_shared must match rich on custom TextMeasurer");
 }
+
+#[test]
+fn text_input_zero_copy_shared_spans_fast_path_and_slow_path_parity() {
+    use crate::text::{CertifiedSpans, ColorSpan};
+    use crate::{Ime, PaintCommand, TextEdit, text_input};
+
+    let kw = crate::color::hex("#c792ea").unwrap();
+    let ident = crate::color::hex("#82aaff").unwrap();
+    let src = "fn main() { let x = 1; }";
+    let color_rc: Rc<[ColorSpan]> = Rc::from([ColorSpan::new(0, 2, kw), ColorSpan::new(3, 7, ident)]);
+    let span_rc: Rc<[Span]> = Rc::from([Span::new(0, 2).color(kw), Span::new(3, 7).color(ident)]);
+    let edit = TextEdit::new(src);
+    let style = TextStyle::new(14.0, 400.0);
+
+    // 1. Plain direct-display text_input shares `ColorShared` zero-copy across InputSpec and TextSpec.
+    let el_color = text_input(&edit, style).color_spans_shared(Rc::clone(&color_rc));
+    let inp_color = el_color.cold.get().and_then(|c| c.input.as_deref()).expect("input spec");
+    let txt_color = el_color.text.as_deref().expect("text spec");
+    assert!(inp_color.decorations.is_color_shared());
+    assert!(txt_color.spans.is_color_shared());
+    assert!(
+        Rc::ptr_eq(inp_color.decorations.as_color_shared().unwrap(), &color_rc)
+            && Rc::ptr_eq(txt_color.spans.as_color_shared().unwrap(), &color_rc),
+        "color_spans_shared on plain direct-display text_input must share Rc<[ColorSpan]> zero-copy"
+    );
+
+    // 2. `spans_shared` and `spans_certified` also share / preserve proof on plain direct-display fields.
+    let el_shared = text_input(&edit, style).spans_shared(Rc::clone(&span_rc));
+    let txt_shared = el_shared.text.as_deref().expect("text spec");
+    assert!(
+        Rc::ptr_eq(txt_shared.spans.as_shared().unwrap(), &span_rc),
+        "spans_shared on plain direct-display text_input must share Rc<[Span]> zero-copy"
+    );
+
+    let cert: CertifiedSpans = [Span::new(0, 2).color(kw), Span::new(3, 7).color(ident)].into_iter().collect();
+    let el_cert = text_input(&edit, style).spans_certified(cert);
+    let txt_cert = el_cert.text.as_deref().expect("text spec");
+    assert!(txt_cert.spans.proof().is_paint_only_and_disjoint());
+
+    // 3. `InputSpec::decorations` PartialEq matches across ColorShared and full Span forms in O(1) for ptr_eq.
+    let el_color2 = text_input(&edit, style).color_spans_shared(Rc::clone(&color_rc));
+    let inp_color2 = el_color2.cold.get().and_then(|c| c.input.as_deref()).unwrap();
+    let inp_shared = el_shared.cold.get().and_then(|c| c.input.as_deref()).unwrap();
+    assert_eq!(inp_color.decorations, inp_color2.decorations);
+    assert_eq!(inp_color.decorations, inp_shared.decorations);
+
+    // 4. Slow path: `.conceal(...)` after `.color_spans_shared(...)` maps ColorSpan through DisplayMap.
+    let el_concealed = text_input(&edit, style).color_spans_shared(Rc::clone(&color_rc)).conceal([0..3]);
+    let txt_concealed = el_concealed.text.as_deref().expect("text spec");
+    assert_eq!(
+        txt_concealed.spans.color_at(0),
+        Some(ident),
+        "concealed fallback must remap ColorSpan offsets onto displayed bytes"
+    );
+
+    // 5. Transparent placeholder underline still resolves on plain direct-display fields.
+    let el_ul = text_input(&edit, style).color(kw).spans(vec![Span::new(0, 2).underline(Color::TRANSPARENT)]);
+    let ul_span = &el_ul.text.as_deref().unwrap().spans.as_slice()[0];
+    assert_eq!(ul_span.underline, Some(kw));
+
+    // 6. Runtime frame_snapshot parity: plain and IME preedit both paint `kw` on `text_input`.
+    struct S {
+        edit: TextEdit,
+        spans: Rc<[ColorSpan]>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().size(240.0, 80.0).child(
+            text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                .key("inp")
+                .w_full()
+                .on_edit(|s: &mut S| &mut s.edit)
+                .color_spans_shared(Rc::clone(&s.spans)),
+        )
+    }
+    let mut rt = Runtime::new(S { edit: TextEdit::new(src), spans: Rc::clone(&color_rc) }, view, (240.0, 80.0), Env::new(true, 1.0));
+    let snap = rt.frame_snapshot(0.0).snapshot;
+    assert!(
+        snap.commands.iter().any(|c| matches!(c, PaintCommand::Text(run) if run.color == kw)),
+        "text_input with ColorShared must paint syntax color"
+    );
+    let rect = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("inp")).unwrap().rect;
+    rt.pointer_down(rect[0] + 4.0, rect[1] + 4.0);
+    rt.pointer_up(rect[0] + 4.0, rect[1] + 4.0);
+    rt.frame(1.0 / 60.0);
+    rt.ime(Ime::Preedit("X".into(), Some((1, 1)), Vec::new()));
+    let snap_ime = rt.frame_snapshot(1.0 / 60.0).snapshot;
+    assert!(
+        snap_ime.commands.iter().any(|c| matches!(c, PaintCommand::Text(run) if run.color == kw)),
+        "text_input with ColorShared must keep syntax color during IME preedit"
+    );
+}
+
+#[test]
+fn text_str_from_args_and_text_fmt_cover_empty_inline_pooled_and_owned_tiers() {
+    use crate::el::pool::{clear_pool, pool_stats, reset_pool_stats};
+    use crate::el::text_fmt;
+
+    clear_pool();
+    reset_pool_stats();
+
+    // 1. Static literal `format_args!` stays zero-alloc `TextStr::Static` regardless of length.
+    let before = allocs();
+    let lit = TextStr::from_args(format_args!(
+        "static literal well beyond inline capacity of 22 bytes"
+    ));
+    let empty_lit = TextStr::from_args(format_args!(""));
+    let empty_dyn = TextStr::from_args(format_args!("{}", std::hint::black_box("")));
+    assert_eq!(
+        allocs() - before,
+        0,
+        "literal and empty TextStr::from_args must allocate 0 bytes",
+    );
+    assert!(lit.is_static() && lit.heap_bytes() == 0);
+    assert!(empty_lit.is_static() && empty_lit.is_empty());
+    assert!(empty_dyn.is_static() && empty_dyn.is_empty());
+
+    // 2. Dynamic `<= INLINE_CAP` (22 B on 64-bit, 10 B on 32-bit) writes directly into
+    //    `InlineTextStr` on the stack with 0 heap allocations.
+    let slot = "slot-4";
+    let tick = 12u64;
+    let max_inline_str = "a".repeat(INLINE_CAP - 1);
+    let dyn_seven = std::hint::black_box(7u8);
+    let before = allocs();
+    let short_dyn = TextStr::from_args(format_args!("{slot} #{tick}"));
+    let exact_cap = TextStr::from_args(format_args!("{max_inline_str}Z"));
+    let utf8_inline = TextStr::from_args(format_args!("é{dyn_seven}"));
+    assert_eq!(
+        allocs() - before,
+        0,
+        "<= INLINE_CAP TextStr::from_args must allocate 0 bytes on heap",
+    );
+    assert!(short_dyn.is_inline() && short_dyn == "slot-4 #12" && short_dyn.heap_bytes() == 0);
+    assert!(exact_cap.is_inline() && exact_cap.len() == INLINE_CAP && exact_cap.heap_bytes() == 0);
+    assert!(utf8_inline.is_inline() && utf8_inline == "é7");
+
+    // 2b. A `Display` impl returning `Err(fmt::Error)` returns `TextStr::EMPTY` without panicking.
+    struct FailingDisplay;
+    impl fmt::Display for FailingDisplay {
+        fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+            Err(fmt::Error)
+        }
+    }
+    let failed = TextStr::from_args(format_args!("prefix {}", FailingDisplay));
+    assert_eq!(failed, "");
+    assert!(failed.is_static() && failed.is_empty() && failed.heap_bytes() == 0);
+
+    // 3. Dynamic `23..=96 B` (11..=96 B on 32-bit) formats on stack and reuses `EL_POOL.exact_str_bufs`.
+    let mid_prefix = "x".repeat(30);
+    let mid_el = text_fmt(format_args!("{mid_prefix}#1"));
+    assert_eq!(mid_el.text.as_deref().unwrap().content.as_str().len(), 32);
+    drop(mid_el); // parks the exact 32-byte buffer + TextSpec in EL_POOL
+
+    reset_pool_stats();
+    let before = allocs();
+    let mid_reused = text_fmt(format_args!("{mid_prefix}#2"));
+    assert_eq!(
+        allocs() - before,
+        0,
+        "warm pooled 23..=96 B text_fmt must reuse exact_str_bufs + TextSpec with 0 heap allocs",
+    );
+    assert_eq!(mid_reused.text.as_deref().unwrap().content.as_str(), format!("{mid_prefix}#2"));
+    let stats = pool_stats();
+    assert_eq!(stats.exact_str_hits, 1);
+    assert_eq!(stats.exact_str_misses, 0);
+    drop(mid_reused);
+
+    // Exact 96-byte boundary uses the exact-str pool rather than overflowing to `String`.
+    let edge96_prefix = "y".repeat(94);
+    let edge96 = text_fmt(format_args!("{edge96_prefix}#9"));
+    assert_eq!(edge96.text.as_deref().unwrap().content.as_str().len(), 96);
+    drop(edge96);
+    reset_pool_stats();
+    let before = allocs();
+    let edge96_reused = text_fmt(format_args!("{edge96_prefix}#8"));
+    assert_eq!(allocs() - before, 0);
+    assert_eq!(pool_stats().exact_str_hits, 1);
+    drop(edge96_reused);
+
+    // 4. Dynamic `> 96 B` falls back cleanly to owned exact-fit `Box<str>` (including UTF-8).
+    let long_prefix = "α".repeat(55); // 110 bytes > 96
+    let long_str = TextStr::from_args(format_args!("{long_prefix} #{tick}"));
+    let expected_long = format!("{long_prefix} #{tick}");
+    assert_eq!(long_str.as_str(), expected_long);
+    assert_eq!(long_str.capacity(), expected_long.len());
+    assert!(!long_str.is_inline() && !long_str.is_static());
+
+    // 5. `IntoTextStr` / `From<fmt::Arguments>` parity with `el::text_fmt`.
+    let via_fmt = text_fmt(format_args!("{slot} #{tick}"));
+    let via_text = text(format_args!("{slot} #{tick}"));
+    assert_eq!(
+        via_fmt.text.as_deref().unwrap().content,
+        via_text.text.as_deref().unwrap().content,
+    );
+}
+
+#[test]
+fn text_str_bytes_ord_hash_and_content_eq_across_variants() {
+    use std::borrow::{Borrow, Cow};
+    use std::cmp::Ordering;
+    use std::collections::HashMap;
+
+    use crate::PositionedText;
+
+    assert_eq!(TextStr::EMPTY.as_bytes(), b"");
+    assert_eq!(TextStr::EMPTY.len(), 0);
+    assert!(TextStr::EMPTY.is_empty());
+
+    // Multi-byte UTF-8 <= 10 B stays inline on both 32-bit and 64-bit targets.
+    let raw = "café🦀";
+    assert_eq!(raw.len(), 9);
+    let v_static = TextStr::from_static(raw);
+    let v_inline = TextStr::from(raw);
+    let v_shared = TextStr::from(Rc::<str>::from(raw));
+    let v_owned = TextStr::owned_from_str(raw);
+    assert!(v_static.is_static() && v_inline.is_inline() && v_shared.is_shared());
+    assert!(!v_owned.is_static() && !v_owned.is_inline() && !v_owned.is_shared());
+
+    let TextStr::Inline(inline) = &v_inline else {
+        panic!("expected Inline variant for {raw:?}");
+    };
+    assert_eq!(inline.as_bytes(), raw.as_bytes());
+    assert_eq!(inline.len(), raw.len());
+    assert!(!inline.is_empty());
+    assert_eq!(inline.as_str(), raw);
+
+    let owned_string = String::from(raw);
+    let other_string = String::from("other");
+    let cow_b: Cow<'_, str> = Cow::Borrowed(raw);
+    let cow_o: Cow<'_, str> = Cow::Owned(owned_string.clone());
+    let rc_eq: Rc<str> = Rc::from(raw);
+    let rc_ne: Rc<str> = Rc::from("other");
+    let all = [&v_static, &v_inline, &v_shared, &v_owned];
+
+    #[derive(Default)]
+    struct LogHasher(Vec<u8>);
+    impl Hasher for LogHasher {
+        fn finish(&self) -> u64 { 0 }
+        fn write(&mut self, bytes: &[u8]) { self.0.extend_from_slice(bytes); }
+    }
+    fn recorded_hash<T: Hash + ?Sized>(v: &T) -> Vec<u8> {
+        let mut h = LogHasher::default();
+        v.hash(&mut h);
+        h.0
+    }
+    let expected_str_bytes = recorded_hash(raw);
+    let slice_hash_bytes = recorded_hash(raw.as_bytes());
+    assert_ne!(expected_str_bytes, slice_hash_bytes);
+
+    for s in all {
+        assert_eq!(s.as_bytes(), raw.as_bytes());
+        assert_eq!(s.len(), raw.len());
+        assert!(!s.is_empty());
+        assert_eq!(AsRef::<[u8]>::as_ref(s), raw.as_bytes());
+
+        assert!(<TextStr as PartialEq<str>>::eq(s, raw));
+        assert!(<str as PartialEq<TextStr>>::eq(raw, s));
+        assert!(!<TextStr as PartialEq<str>>::eq(s, "other"));
+        assert!(*s == raw && raw == *s && *s != "other" && "other" != *s);
+        assert!(*s == owned_string && owned_string == *s && *s != other_string);
+        assert!(*s == cow_b && cow_b == *s && *s == cow_o && cow_o == *s);
+        assert!(*s == rc_eq && rc_eq == *s && *s != rc_ne);
+
+        let borrowed: &str = s.borrow();
+        assert_eq!(borrowed, raw);
+        assert_eq!(hash_val(s), hash_val(&raw));
+        assert_eq!(recorded_hash(s), expected_str_bytes, "TextStr::hash must preserve str::hash for Borrow<str>");
+
+        let mut map = HashMap::new();
+        map.insert(s.clone(), 42usize);
+        assert_eq!(map.get(raw), Some(&42));
+        for t in all {
+            assert_eq!(s, t);
+        }
+    }
+
+    let ordered: [TextStr; 9] = [
+        TextStr::EMPTY,
+        TextStr::from("R0C0"),
+        TextStr::from_static("R0C1"),
+        TextStr::from(Rc::<str>::from("a")),
+        TextStr::from("café"),
+        TextStr::owned_from_str("z"),
+        TextStr::from("é"),
+        TextStr::from("中"),
+        TextStr::from("🦀"),
+    ];
+    for a in &ordered {
+        for b in &ordered {
+            let expected: Ordering = a.as_str().cmp(b.as_str());
+            assert_eq!(a.cmp(b), expected);
+            assert_eq!(a.partial_cmp(b), Some(expected));
+        }
+    }
+
+    let sp_inline = TextSpec::new(TextStr::from("AB"));
+    let sp_static = TextSpec::new(TextStr::from_static("AB"));
+    let sp_diff = TextSpec::new(TextStr::from("AC"));
+    let mut sp_cold = TextSpec::new(TextStr::owned_from_str("AB"));
+    sp_cold.cold.text_indent = 4.0;
+    let sp_pos = TextSpec::new_positioned(PositionedText::new("AB", vec![[0.0, 0.0, 8.0, 12.0]; 2]));
+    for sp in [&sp_inline, &sp_static, &sp_cold, &sp_pos] {
+        assert_eq!(sp.content_bytes(), b"AB");
+        assert!(sp.content_eq(&sp_inline) && sp_inline.content_eq(sp));
+        assert!(!sp.content_eq(&sp_diff));
+    }
+    assert!(sp_cold.content_eq(&sp_pos) && sp_pos.content_eq(&sp_static));
+}

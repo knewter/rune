@@ -54,7 +54,7 @@ fn other_windows_reconfigure_on_every_size_change() {
 
 #[test]
 fn webgl_picks_non_srgb_surface_format_directly_for_srgb_blend() {
-    use wgpu::{Backend, TextureFormat};
+    use rune_gpu::{Backend, TextureFormat};
     // wgpu-core sorts sRGB formats first, so WebGL2's default config prefers Rgba8UnormSrgb
     // while advertising both Rgba8UnormSrgb and Rgba8Unorm.
     let caps = [TextureFormat::Rgba8UnormSrgb, TextureFormat::Rgba8Unorm];
@@ -78,7 +78,7 @@ fn webgl_picks_non_srgb_surface_format_directly_for_srgb_blend() {
 
 #[test]
 fn webgpu_uses_view_format_for_linear_blend_and_direct_for_srgb_blend() {
-    use wgpu::{Backend, TextureFormat};
+    use rune_gpu::{Backend, TextureFormat};
     let caps = [TextureFormat::Bgra8Unorm, TextureFormat::Rgba8Unorm];
     let srgb_on = select_surface_formats(TextureFormat::Bgra8Unorm, &caps, Backend::BrowserWebGpu, true);
     assert_eq!(srgb_on, SurfaceFormats {
@@ -99,7 +99,7 @@ fn webgpu_uses_view_format_for_linear_blend_and_direct_for_srgb_blend() {
 
 #[test]
 fn webgl_without_srgb_twin_keeps_supported_format_without_view_formats() {
-    use wgpu::{Backend, TextureFormat};
+    use rune_gpu::{Backend, TextureFormat};
     let caps = [TextureFormat::Rgba8Unorm];
     let linear_asked = select_surface_formats(TextureFormat::Rgba8Unorm, &caps, Backend::Gl, false);
     assert_eq!(linear_asked, SurfaceFormats {
@@ -112,7 +112,7 @@ fn webgl_without_srgb_twin_keeps_supported_format_without_view_formats() {
 
 #[test]
 fn webgl_surface_usage_never_adds_unsupported_copy_flags() {
-    use wgpu::{Backend, TextureUsages};
+    use rune_gpu::{Backend, TextureUsages};
     let render_only = TextureUsages::RENDER_ATTACHMENT;
     assert_eq!(surface_usage(render_only, Backend::Gl), TextureUsages::RENDER_ATTACHMENT);
     assert_eq!(
@@ -123,7 +123,7 @@ fn webgl_surface_usage_never_adds_unsupported_copy_flags() {
 
 #[test]
 fn webgpu_surface_usage_always_includes_copy_src_for_backdrop_blur() {
-    use wgpu::{Backend, TextureUsages};
+    use rune_gpu::{Backend, TextureUsages};
     let render_only = TextureUsages::RENDER_ATTACHMENT;
     assert_eq!(
         surface_usage(render_only, Backend::BrowserWebGpu),
@@ -135,21 +135,10 @@ fn webgpu_surface_usage_always_includes_copy_src_for_backdrop_blur() {
 }
 
 /// A backdrop blur reads the frame where it is drawn (`Renderer::set_backdrop_reads_target`):
-/// the canvas's frame texture must be sampleable, on WebGL2 and WebGPU alike, or the blur asks
-/// for a copy the surface cannot give and draws no glass (the mobile-web drawer, flat).
+/// the canvas's frame texture is asked to be sampleable, so no glass copies the frame.
 #[test]
 fn web_surfaces_keep_sampling_so_a_backdrop_blur_reads_the_frame_in_place() {
-    use wgpu::{Backend, TextureUsages};
-    let sampled = TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING;
-    assert!(
-        surface_usage(sampled, Backend::Gl).contains(TextureUsages::TEXTURE_BINDING),
-        "WebGL2 keeps the sampling its frame texture offers",
-    );
-    assert_eq!(
-        surface_usage(TextureUsages::RENDER_ATTACHMENT, Backend::Gl),
-        TextureUsages::RENDER_ATTACHMENT,
-        "and asks for none it does not offer",
-    );
+    use rune_gpu::{Backend, TextureUsages};
     assert!(
         surface_usage(TextureUsages::RENDER_ATTACHMENT, Backend::BrowserWebGpu).contains(TextureUsages::TEXTURE_BINDING),
         "a WebGPU canvas is asked for sampling",
@@ -160,7 +149,7 @@ fn web_surfaces_keep_sampling_so_a_backdrop_blur_reads_the_frame_in_place() {
 /// that refused it keeps its copy usages, so a blur copies the frame rather than drawing none.
 #[test]
 fn webgpu_surface_asks_for_sampling_only_where_the_probe_configured_it() {
-    use wgpu::{Backend, TextureUsages};
+    use rune_gpu::{Backend, TextureUsages};
     let render_only = TextureUsages::RENDER_ATTACHMENT;
     let copies = render_only | TextureUsages::COPY_SRC | TextureUsages::COPY_DST;
     let sampling = WebGpuCanvasProfile { format_override: None, allow_copy_usage: true, allow_sampling: true };
@@ -173,7 +162,7 @@ fn webgpu_surface_asks_for_sampling_only_where_the_probe_configured_it() {
 
 #[test]
 fn only_non_webgpu_backends_need_device_polling() {
-    use wgpu::Backend;
+    use rune_gpu::Backend;
     assert!(!needs_device_poll(Backend::BrowserWebGpu));
     assert!(needs_device_poll(Backend::Gl));
 }
@@ -300,7 +289,6 @@ fn rtl_scroll_x_normalizes_all_browser_models_and_round_trips() {
 fn web_runtime_tracks_marks_only_when_compositor_is_attached() {
     use std::sync::Arc;
     use crate::compose::{Compositor, Frame};
-    use crate::render::KIND_EFFECT;
     use crate::{App, AppSpec, Cx, El, Env, col, effect};
 
     struct NoopCompositor;
@@ -330,7 +318,7 @@ fn web_runtime_tracks_marks_only_when_compositor_is_attached() {
         .instances
         .iter()
         .enumerate()
-        .filter(|(_, inst)| inst.params[1] == KIND_EFFECT)
+        .filter(|(_, inst)| inst.kind() == Some(crate::render::Kind::Effect))
         .map(|(i, _)| rt_with.marks[i])
         .collect();
     assert_eq!(effect_marks, [42]);
@@ -489,7 +477,7 @@ fn surface_health_drain_retry_and_async_present_ordering() {
 
 #[test]
 fn web_surface_alpha_mode_follows_transparent_option_and_backend() {
-    use wgpu::{Backend, CompositeAlphaMode};
+    use rune_gpu::{Backend, CompositeAlphaMode};
 
     // Opaque default must stay Opaque on both WebGPU and WebGL2 even when PreMultiplied is offered.
     assert_eq!(
@@ -582,7 +570,7 @@ fn start_web_runtime_honors_window_options_transparent() {
     assert_eq!(opaque.clear_color()[3], 1.0, "opaque web runtime clears with alpha 1");
 
     let via_options = start(
-        crate::App::new(spec()).window_options(crate::WindowOptions { transparent: true, ..Default::default() }),
+        crate::App::new(spec()).window_options({ let mut __o: crate::WindowOptions = Default::default(); __o.transparent = true; __o }),
     );
     assert!(via_options.core().transparent, "WindowOptions::transparent propagates to web runtime");
     assert_eq!(via_options.clear_color(), [0.0; 4], "transparent web runtime clears to transparent black");
@@ -689,8 +677,8 @@ fn drain_web_startup_updates_applies_pre_start_state_and_latches_wake_after_befo
         srgb_blend: false,
         test_id_attribute: None,
         web_automation: false,
-        keep_awake: false,
-        cpu_first: crate::CpuFirst::Auto,
+        keep_awake: false, inhibit_shortcuts: false,
+        cpu_first: crate::CpuFirst::Auto, web_idle_surface_reconfigure: None, whole_frames: false, prewarm_effects: crate::PrewarmEffects::NONE,
     };
     let mut primary = islands::SharedIslandRuntime::from_primary(
         rt,
@@ -887,8 +875,8 @@ fn web_turn_scope_vault_swap_stays_symmetric_across_drivers_updates_islands_and_
             srgb_blend: false,
             test_id_attribute: None,
             web_automation: false,
-            keep_awake: false,
-            cpu_first: crate::CpuFirst::Auto,
+            keep_awake: false, inhibit_shortcuts: false,
+            cpu_first: crate::CpuFirst::Auto, web_idle_surface_reconfigure: None, whole_frames: false, prewarm_effects: crate::PrewarmEffects::NONE,
         };
         let mut primary = islands::SharedIslandRuntime::from_primary(
             rt,
@@ -1024,7 +1012,7 @@ fn web_turn_scope_vault_swap_stays_symmetric_across_drivers_updates_islands_and_
 
 #[test]
 fn webgpu_canvas_profile_overrides_format_and_usage_on_webgpu_only() {
-    use wgpu::{Backend, TextureFormat, TextureUsages};
+    use rune_gpu::{Backend, TextureFormat, TextureUsages};
     let caps = [TextureFormat::Bgra8Unorm, TextureFormat::Rgba8Unorm];
     let default_p = WebGpuCanvasProfile::default();
     let alt_no_copy = WebGpuCanvasProfile { format_override: Some(TextureFormat::Rgba8Unorm), allow_copy_usage: false, allow_sampling: false };

@@ -1,5 +1,5 @@
 //! Desktop raw-window-handle attachment for [`LayerHost`]: Win32 `HWND` on Windows, and Xlib,
-//! Xcb, or Wayland surfaces on Linux and the BSDs (`cfg(desktop_embed)`).
+//! Xcb, or Wayland surfaces on Linux and the BSDs.
 //!
 //! Designed for hosts that own both the native window and the OS event loop (such as CLAP and
 //! VST3 audio plugin editors): Rune never starts or blocks on an event loop, shares a single
@@ -12,7 +12,7 @@ use crate::raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use crate::render::Gpu;
 use crate::runtime::{Env, RuntimeCore, Waker};
 use crate::time::Instant;
-use crate::tooling::{AppSpec, runtime_for_configured};
+use crate::app::{AppSpec, runtime_for_configured};
 
 use super::{EmbedError, LayerHost, LayerHostCore, LayerHostOptions};
 
@@ -205,12 +205,12 @@ pub(super) fn acquire_or_create_gpu<G, S>(
 /// `display` and `window` must name a live native window that outlives the returned surface, and
 /// must be called from a thread permitted by the windowing system (the window's UI thread).
 unsafe fn create_desktop_surface(
-    instance: &wgpu::Instance,
+    instance: &rune_gpu::Instance,
     display: RawDisplayHandle,
     window: RawWindowHandle,
-) -> Result<wgpu::Surface<'static>, String> {
+) -> Result<rune_gpu::Surface<'static>, String> {
     validate_desktop_handles(display, window)?;
-    let target = wgpu::SurfaceTargetUnsafe::RawHandle {
+    let target = rune_gpu::SurfaceTargetUnsafe::RawHandle {
         raw_display_handle: Some(display),
         raw_window_handle: window,
     };
@@ -230,7 +230,7 @@ unsafe fn create_desktop_surface(
 unsafe fn desktop_gpu_and_surface(
     display: RawDisplayHandle,
     window: RawWindowHandle,
-) -> Result<(Arc<Gpu>, wgpu::Surface<'static>), String> {
+) -> Result<(Arc<Gpu>, rune_gpu::Surface<'static>), String> {
     validate_desktop_handles(display, window)?;
     acquire_or_create_gpu(
         &DESKTOP_SHARED_GPU,

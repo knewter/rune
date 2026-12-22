@@ -1,5 +1,5 @@
 //! Unit tests for platform segmenter helpers and Windows lazy-loader state machine
-//! (cross-platform), Apple `libicucore` delegation (`#[cfg(target_vendor = "apple")]`), and Windows
+//! (cross-platform), Apple `CFStringTokenizer` / `libicucore` delegation (`#[cfg(target_vendor = "apple")]`), and Windows
 //! `icu.dll` delegation (`#[cfg(target_os = "windows")]`).
 
 use super::*;
@@ -68,6 +68,36 @@ fn utf16_to_utf8_surrogate_pairs_and_invalid_offsets() {
         utf16_to_utf8_offsets(emoji, &[flag_units, flag_units + 1, fam_end_units, total_units]),
         vec!["🇯🇵".len(), "🇯🇵a".len(), "🇯🇵a👩‍👩‍👧‍👦".len(), emoji.len()]
     );
+}
+
+#[test]
+fn push_cf_token_boundaries_handles_contiguous_gaps_invalid_and_surrogates() {
+    let collect = |ranges: &[(isize, isize)], max_unit: usize| -> Vec<usize> {
+        let mut units = Vec::new();
+        let mut last = 0usize;
+        for &(loc, len) in ranges {
+            push_cf_token_boundaries(loc, len, max_unit, &mut last, &mut units);
+        }
+        if last < max_unit {
+            units.push(max_unit);
+        }
+        units
+    };
+
+    // Contiguous Thai tokens ("ภาษาไทย" = 7 UTF-16 units).
+    assert_eq!(collect(&[(0, 4), (4, 3)], 7), vec![4, 7]);
+    // Gap between tokens and trailing gap are both separated.
+    assert_eq!(collect(&[(0, 2), (3, 2)], 6), vec![2, 3, 5, 6]);
+    // Invalid (kCFNotFound = -1), empty, negative, overlapping, and overflowing ranges.
+    assert_eq!(
+        collect(&[(-1, 2), (0, 0), (1, -3), (0, 4), (2, 1), (2, 3), (isize::MAX, isize::MAX)], 6),
+        vec![4, 5, 6]
+    );
+    // Surrogate pairs mapped through `utf16_to_utf8_offsets`: "😀日𠮷a" (6 UTF-16 units, 12 bytes).
+    let text = "😀日𠮷a";
+    let units = collect(&[(0, 2), (2, 1), (3, 2), (5, 1)], 6);
+    assert_eq!(utf16_to_utf8_offsets(text, &units), vec![4, 7, 11, 12]);
+    assert_eq!(slices(text, &[4, 7, 11, 12]), vec!["😀", "日", "𠮷", "a"]);
 }
 
 #[test]
@@ -210,6 +240,24 @@ fn word_ends_cross_platform_tailoring() {
     );
     let emoji = "😀😀 hi";
     assert_eq!(slices(emoji, &word_ends(emoji)), vec!["😀", "😀", " ", "hi"]);
+}
+
+#[test]
+fn word_ends_public_reexport_matches_module_path() {
+    let text = "can't foo.bar 1.5 1,000.50 a:b";
+    let via_root = crate::word_ends(text);
+    let via_mod = crate::segmenter::word_ends(text);
+    assert_eq!(via_root, via_mod);
+    assert_eq!(
+        slices(text, &via_root),
+        vec!["can't", " ", "foo", ".", "bar", " ", "1.5", " ", "1,000.50", " ", "a", ":", "b"]
+    );
+    assert!(crate::word_ends("").is_empty());
+    assert!(crate::segmenter::word_ends("").is_empty());
+    assert_eq!(
+        slices("hello world", &crate::segmenter::words("hello world")),
+        vec!["hello", " ", "world"]
+    );
 }
 
 #[test]
@@ -504,7 +552,7 @@ fn win32_lang_load_table_defers_warm_until_first_frame_presented() {
     assert_eq!(table.encounter(ComplexLang::Ja), LangLoadEffect::UseIcu);
 }
 
-#[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
+#[cfg(target_os = "windows")]
 mod win32_live {
     use super::*;
     use std::time::Duration;
@@ -691,24 +739,31 @@ mod win32_live {
                     dict_out.contains(&genitive_start) && dict_out.contains(&genitive_end),
                     "Burmese dictionary_words must preserve word boundaries around U+104F ({genitive_start}, {genitive_end}): {dict_out:?}",
                 );
-                let mut analyzer = parley_engine::Analyzer::new();
-                let mut analysis = parley_engine::Analysis::new();
-                analyzer.analyze(text, &parley_engine::AnalysisOptions::default(), &mut analysis);
-                let parley_words: Vec<usize> = text
+                let mut analyzer = crate::engine::Analyzer::default();
+                let mut analysis = crate::engine::Analysis::default();
+                analyzer.analyze(
+                    text,
+                    crate::engine::BaseDirection::Auto,
+                    crate::engine::AnalysisMode::default(),
+                    crate::engine::LineBreakConfig::default(),
+                    &[],
+                    &mut analysis,
+                );
+                let engine_words: Vec<usize> = text
                     .char_indices()
-                    .zip(analysis.char_info())
+                    .zip(analysis.info.iter())
                     .filter_map(|((byte, _), info)| info.is_word_boundary().then_some(byte))
                     .collect();
                 assert!(
-                    parley_words.contains(&genitive_start) && parley_words.contains(&genitive_end),
-                    "Parley word navigation must preserve Burmese boundaries around U+104F ({genitive_start}, {genitive_end}): {parley_words:?}",
+                    engine_words.contains(&genitive_start) && engine_words.contains(&genitive_end),
+                    "Engine word navigation must preserve Burmese boundaries around U+104F ({genitive_start}, {genitive_end}): {engine_words:?}",
                 );
             }
         }
     }
 
     #[test]
-    fn parley_wraps_spaceless_sea_paragraphs_at_narrow_width() {
+    fn engine_wraps_spaceless_sea_paragraphs_at_narrow_width() {
         let mut ts = crate::TextSystem::default();
         let style = rune_core::tok::TextStyle::new(15.0, 400.0).lh(22.0);
         for (lang, label, text) in [
@@ -729,7 +784,7 @@ mod win32_live {
                 style,
                 1.0,
                 Some(60.0),
-                parley::Alignment::Start,
+                crate::Alignment::Start,
                 false,
                 true,
             );
@@ -755,9 +810,10 @@ fn manifest_omits_windows_baked_line_dictionaries_by_default() {
     let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
         .expect("read crates/rune-text/Cargo.toml");
     assert!(
-        manifest.contains(r#"segmenter-dictionaries = ["parley/complex-scripts"]"#),
-        "segmenter-dictionaries must remain opt-in and forward parley/complex-scripts"
+        manifest.contains("segmenter-dictionaries = []"),
+        "segmenter-dictionaries must remain opt-in without parley"
     );
+    assert!(!manifest.contains("parley"), "rune-text manifest must not depend on parley");
     let win_section = manifest
         .split(r#"[target.'cfg(target_os = "windows")'.dependencies]"#)
         .nth(1)
@@ -765,7 +821,7 @@ fn manifest_omits_windows_baked_line_dictionaries_by_default() {
         .expect("windows target dependency table");
     assert!(
         !win_section.contains("line-dictionaries"),
-        "default Windows build must delegate SEA line breaks to icu.dll instead of linking parley_engine/line-dictionaries"
+        "default Windows build must delegate SEA line breaks to icu.dll instead of linking baked line dictionaries"
     );
 }
 
@@ -801,9 +857,20 @@ mod macos_live {
 
     #[test]
     fn japanese_and_chinese_word_boundaries() {
-        // Matches `rune-edit`'s `TextEdit` expectation (`日本語` is a single word).
         let jp_single = "xx 日本語 yy";
+        #[cfg(feature = "apple-private-apis")]
         assert_eq!(slices(jp_single, &words(jp_single)), vec!["xx", " ", "日本語", " ", "yy"]);
+        #[cfg(not(feature = "apple-private-apis"))]
+        {
+            // `CFStringTokenizer` uses Apple's MeCab splitter for Japanese, which splits
+            // compounds such as `日本語` into `["日本", "語"]`.
+            let parts = slices(jp_single, &words(jp_single));
+            assert!(
+                parts == ["xx", " ", "日本語", " ", "yy"]
+                    || parts == ["xx", " ", "日本", "語", " ", "yy"],
+                "unexpected Japanese word split for {jp_single:?}: {parts:?}"
+            );
+        }
 
         assert_dictionary_segments("私は日本語を話します", "Japanese");
         assert_dictionary_segments("東京大阪名古屋の天気予報", "Japanese CJK+kana");
@@ -847,7 +914,6 @@ mod macos_live {
         }
     }
 
-    #[cfg(not(feature = "segmenter-dictionaries"))]
     #[test]
     fn dictionary_words_filters_uax14_no_break_cases() {
         let mut out = Vec::new();
@@ -877,7 +943,7 @@ mod macos_live {
     }
 
     #[test]
-    fn parley_wraps_spaceless_sea_paragraphs_at_narrow_width() {
+    fn engine_wraps_spaceless_sea_paragraphs_at_narrow_width() {
         let mut ts = crate::TextSystem::default();
         let style = rune_core::tok::TextStyle::new(15.0, 400.0).lh(22.0);
         for (label, text) in [
@@ -894,7 +960,7 @@ mod macos_live {
                 style,
                 1.0,
                 Some(60.0),
-                parley::Alignment::Start,
+                crate::Alignment::Start,
                 false,
                 true,
             );

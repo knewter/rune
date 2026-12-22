@@ -9,8 +9,8 @@ fn counter() -> (Waker, Arc<AtomicUsize>) {
     (Arc::new(move || { count.fetch_add(1, Ordering::SeqCst); }), wakes)
 }
 
-fn pool() -> Arc<Pool> {
-    Pool::new(4, Duration::from_millis(50))
+fn pool() -> Arc<Limiter> {
+    Limiter::new(4)
 }
 
 fn latest<T: Send + 'static>() -> (Latest<T>, Arc<AtomicUsize>) {
@@ -240,35 +240,75 @@ fn dropping_it_cancels_and_nothing_wakes_after() {
 
 #[test]
 fn a_panicking_request_settles_and_the_worker_carries_on() {
-    let pool = Pool::new(1, Duration::from_millis(50));
+    let limiter = Limiter::new(1);
     let (waker, wakes) = counter();
-    let search = Latest::on(pool.clone(), Some(waker));
+    let search = Latest::on(limiter.clone(), Some(waker));
     search.request((), |_| -> u32 { panic!("search failed") });
     eventually("the panic settles it", || !search.is_pending());
     search.request((), |_| 7);
     eventually("the next lands", || wakes.load(Ordering::SeqCst) == 1);
     assert_eq!(search.take(), Some(7));
-    assert_eq!(pool.threads().1, 1, "on the same worker");
+    eventually("active slot drains", || limiter.active() == 0);
 }
 
-/// One request per keystroke across several lists, some slow: the pool never grows past its
-/// cap, and its threads all exit once idle.
+/// One request per keystroke across several lists, some slow: concurrency never grows past the
+/// limiter cap, and all active slots drain to zero once idle.
 #[test]
-fn requests_reuse_a_few_threads_that_exit_when_idle() {
-    let pool = Pool::new(2, Duration::from_millis(500));
-    let lists: Vec<_> = (0..3).map(|_| Latest::on(pool.clone(), None)).collect();
+fn requests_respect_concurrency_cap_and_drain_when_idle() {
+    let limiter = Limiter::new(2);
+    let lists: Vec<_> = (0..3).map(|_| Latest::on(limiter.clone(), None)).collect();
     for key in 0..200u64 {
         let list = &lists[key as usize % 3];
         list.request(key, move |k| {
             if k % 50 == 0 { std::thread::sleep(Duration::from_millis(5)); }
             k
         });
-        assert!(pool.threads().0 <= 2);
+        assert!(limiter.active() <= 2);
     }
     eventually("every list settles", || lists.iter().all(|l| !l.is_pending()));
     assert_eq!(lists[197 % 3].take(), Some(197));
-    assert!(pool.threads().1 <= 2, "started {} threads", pool.threads().1);
-    eventually("the workers exit", || pool.threads().0 == 0);
+    eventually("all active slots drain", || limiter.active() == 0);
+}
+
+/// Debounced requests wait on the shared lazy timer without occupying concurrency slots.
+#[test]
+fn debounced_requests_do_not_hold_concurrency_slots_while_waiting() {
+    let limiter = Limiter::new(1);
+    let slow = Latest::<u32>::on(limiter.clone(), None).debounce(Duration::from_secs(60));
+    slow.request(1, |n| n);
+    assert!(slow.is_pending());
+    assert_eq!(limiter.active(), 0, "debouncing must not occupy a worker slot");
+
+    let (waker, wakes) = counter();
+    let immediate = Latest::<u32>::on(limiter.clone(), Some(waker));
+    immediate.request(9, |n| n);
+    eventually("immediate request runs unblocked", || wakes.load(Ordering::SeqCst) == 1);
+    assert_eq!(immediate.take(), Some(9));
+    slow.cancel();
+}
+
+/// Cancelling a long-debounced request and switching to a zero (or shorter) debounce invalidates
+/// the stale 60 s timer and executes the new request immediately.
+#[test]
+fn cancel_long_debounce_then_zero_debounce_runs_immediately() {
+    let (waker, wakes) = counter();
+    let search = Latest::<u32>::on(pool(), Some(waker)).debounce(Duration::from_secs(60));
+    search.request(1, |n| n);
+    assert!(search.is_pending());
+    search.cancel();
+
+    let search = search.debounce(Duration::ZERO);
+    let started = crate::time::now();
+    search.request(42, |n| n);
+    eventually("zero-debounce request runs without waiting for stale 60 s timer", || {
+        wakes.load(Ordering::SeqCst) == 1
+    });
+    assert_eq!(search.take(), Some(42));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "request must not wait behind stale 60 s timer: {:?}",
+        started.elapsed()
+    );
 }
 
 #[test]
@@ -417,16 +457,19 @@ fn a_debounce_past_the_clock_waits_instead_of_panicking() {
 
 #[test]
 fn a_refused_worker_leaves_the_request_for_the_next_submit() {
-    let pool = Pool::new(1, Duration::from_millis(50));
-    pool.refuse_workers(true);
+    let limiter = Limiter::new(1);
+    limiter.refuse_workers(true);
     let (waker, wakes) = counter();
-    let search = Latest::on(pool.clone(), Some(waker));
+    let search = Latest::on(limiter.clone(), Some(waker));
     search.request((), |_| 7);
-    assert!(search.is_pending(), "no worker ran the request");
+    assert!(
+        !search.is_pending() && !search.has_ready() && !search.is_busy(),
+        "refused worker settles the request instead of leaving it pending"
+    );
     assert_eq!(wakes.load(Ordering::SeqCst), 0);
-    assert_eq!(pool.threads(), (0, 0), "no thread started");
+    assert_eq!((limiter.active(), limiter.dispatched()), (0, 0), "no task dispatched");
 
-    pool.refuse_workers(false);
+    limiter.refuse_workers(false);
     search.request((), |_| 8);
     eventually("the retry lands", || wakes.load(Ordering::SeqCst) == 1);
     assert_eq!(search.take(), Some(8));
@@ -615,7 +658,7 @@ fn superseded_answer_drops_outside_the_slot_lock() {
 
 #[test]
 fn panicking_waker_does_not_leak_pool_workers() {
-    let pool = Pool::new(2, Duration::from_millis(50));
+    let limiter = Limiter::new(2);
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_c = calls.clone();
     let waker: Waker = Arc::new(move || {
@@ -624,12 +667,12 @@ fn panicking_waker_does_not_leak_pool_workers() {
             panic!("waker panic {n}");
         }
     });
-    let search = Latest::on(pool.clone(), Some(waker));
+    let search = Latest::on(limiter.clone(), Some(waker));
     for i in 0..5u32 {
         search.request(i, |v| v);
         let deadline = crate::time::now() + Duration::from_millis(500);
         while search.take() != Some(i) {
-            assert!(crate::time::now() < deadline, "pool stalled on request {i} after panicking waker");
+            assert!(crate::time::now() < deadline, "limiter stalled on request {i} after panicking waker");
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -640,16 +683,16 @@ fn panicking_waker_does_not_leak_pool_workers() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(search.take(), Some(99));
-    assert!(pool.threads().0 <= 2, "live threads stayed bounded: {:?}", pool.threads());
+    assert!(limiter.active() <= 2, "active slots stayed bounded: {}", limiter.active());
 }
 
 #[test]
 fn refused_scale_up_spawn_keeps_request_queued_for_live_worker() {
-    let pool = Pool::new(2, Duration::from_millis(50));
+    let limiter = Limiter::new(2);
     let (waker_a, _wakes_a) = counter();
     let (waker_b, wakes_b) = counter();
-    let a = Latest::on(pool.clone(), Some(waker_a));
-    let b = Latest::on(pool.clone(), Some(waker_b));
+    let a = Latest::on(limiter.clone(), Some(waker_a));
+    let b = Latest::on(limiter.clone(), Some(waker_b));
 
     let (open_a, wait_a) = gate();
     a.request((), move |_| {
@@ -657,51 +700,55 @@ fn refused_scale_up_spawn_keeps_request_queued_for_live_worker() {
         1u32
     });
     open_a.wait_started();
-    assert_eq!(pool.threads().0, 1, "one live busy worker");
+    assert_eq!(limiter.active(), 1, "one active busy slot");
 
-    // Refuse spawning a second worker while Worker 1 is alive and busy.
-    pool.refuse_workers(true);
+    // Refuse spawning a second task while slot 1 is alive and busy.
+    limiter.refuse_workers(true);
     b.request((), |_| 42u32);
     assert!(b.is_pending());
 
-    // Release Worker 1; it must drain `b`'s queued request even though scale-up spawn failed.
+    // Release slot 1; it must drain `b`'s queued request even though scale-up spawn failed.
     open_a.open();
     let deadline = crate::time::now() + Duration::from_millis(500);
     while wakes_b.load(Ordering::SeqCst) == 0 {
         assert!(
             crate::time::now() < deadline,
-            "second request stranded when scale-up spawn failed while a live worker existed"
+            "second request stranded when scale-up spawn failed while an active drainer existed"
         );
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(b.take(), Some(42));
-    pool.refuse_workers(false);
+    limiter.refuse_workers(false);
 }
 
 #[test]
 fn unwinding_pool_drive_decrements_threads_and_respawns_for_queued_work() {
     struct PanicDrive;
-    impl pool::Drive for PanicDrive {
-        fn drive(&self) {
+    impl Drive for PanicDrive {
+        fn drive(self: Arc<Self>, _: &Arc<Limiter>) {
             panic!("direct Drive unwind");
         }
+        fn on_debounce(self: Arc<Self>, _: u64, _: &Arc<Limiter>) {}
+        fn abort_queued(self: Arc<Self>) {}
     }
     struct SignalDrive(mpsc::Sender<()>);
-    impl pool::Drive for SignalDrive {
-        fn drive(&self) {
+    impl Drive for SignalDrive {
+        fn drive(self: Arc<Self>, _: &Arc<Limiter>) {
             self.0.send(()).ok();
         }
+        fn on_debounce(self: Arc<Self>, _: u64, _: &Arc<Limiter>) {}
+        fn abort_queued(self: Arc<Self>) {}
     }
 
-    let p = Pool::new(1, Duration::from_millis(20));
+    let limiter = Limiter::new(1);
     let (tx, rx) = mpsc::channel();
-    assert!(p.submit(Arc::new(PanicDrive)));
-    assert!(p.submit(Arc::new(SignalDrive(tx))));
+    assert!(limiter.submit_now(1, Arc::new(PanicDrive)));
+    assert!(limiter.submit_now(2, Arc::new(SignalDrive(tx))));
     assert!(
         rx.recv_timeout(Duration::from_secs(2)).is_ok(),
-        "WorkerGuard must respawn to drain queued task after Drive unwind"
+        "DrainGuard must respawn to drain queued task after Drive unwind"
     );
-    eventually("pool worker exits cleanly when idle", || p.threads().0 == 0);
+    eventually("active slots drain cleanly when idle", || limiter.active() == 0);
 }
 
 #[test]
@@ -870,4 +917,69 @@ fn is_busy_never_flickers_false_across_worker_landing_or_supersede() {
         assert!(!search.has_ready());
         assert!(!search.is_busy());
     }
+}
+
+#[test]
+fn bounded_reaper_offloads_drops_and_falls_back_inline_when_full() {
+    type Log = (&'static str, std::thread::ThreadId);
+    struct Tracked { tag: &'static str, hold: bool, log: mpsc::SyncSender<Log> }
+    impl Drop for Tracked {
+        fn drop(&mut self) { self.log.send((self.tag, std::thread::current().id())).ok(); }
+    }
+    struct Reap { inner: Option<Tracked>, tx: mpsc::SyncSender<Tracked> }
+    impl Drop for Reap {
+        fn drop(&mut self) { if let Some(v) = self.inner.take() { drop(self.tx.try_send(v)); } }
+    }
+
+    let (main_tid, t) = (std::thread::current().id(), Duration::from_secs(5));
+    let ((reap_tx, reap_rx), (drop_tx, drop_rx)) = (mpsc::sync_channel(1), mpsc::sync_channel(8));
+    let ((ent_tx, ent_rx), (rel_tx, rel_rx)) = (mpsc::sync_channel(1), mpsc::sync_channel(1));
+    crate::task::serve("latest-reap-test", reap_rx, move |item: Tracked| {
+        if item.hold { ent_tx.send(()).ok(); rel_rx.recv().ok(); }
+        drop(item);
+        std::ops::ControlFlow::Continue(())
+    }).expect("spawn reaper");
+    let mk = |tag, hold| Reap { inner: Some(Tracked { tag, hold, log: drop_tx.clone() }), tx: reap_tx.clone() };
+    let off_main = |expected| {
+        let (tag, tid) = drop_rx.recv_timeout(t).expect(expected);
+        assert_eq!((tag, tid != main_tid), (expected, true), "{expected} dropped on caller");
+    };
+    let (wake_tx, wake_rx) = mpsc::sync_channel(8);
+    let search = Latest::<Reap>::on(pool(), Some(Arc::new(move || { wake_tx.try_send(()).ok(); })));
+
+    // 1. Cancelling an unread landed answer drops off the calling thread.
+    search.request(mk("unread", false), |r| r);
+    wake_rx.recv_timeout(t).expect("unread lands");
+    assert!(search.has_ready());
+    search.cancel();
+    off_main("unread");
+
+    // 2. Superseding an already-running job drops its stale answer off the calling thread.
+    let ((started_tx, started_rx), (go_tx, go_rx)) = (mpsc::sync_channel(0), mpsc::sync_channel(0));
+    let stale = mk("stale", false);
+    search.request((), move |_| { started_tx.send(()).ok(); go_rx.recv().ok(); stale });
+    started_rx.recv_timeout(t).expect("stale starts");
+    search.request(mk("fresh", false), |r| r);
+    wake_rx.recv_timeout(t).expect("fresh lands");
+    go_tx.send(()).ok();
+    off_main("stale");
+
+    // 3. Replacing a taken wrapped answer drops the old value off the calling thread.
+    let mut active = search.take().expect("fresh ready");
+    assert_eq!(active.inner.as_ref().unwrap().tag, "fresh");
+    active = mk("next", false);
+    off_main("fresh");
+
+    // 4. When blocked and the cap-1 buffer is full, cancel drops inline without deadlocking.
+    drop(mk("hold", true));
+    ent_rx.recv_timeout(t).expect("reaper blocked");
+    drop(mk("queued", false));
+    search.request(mk("overflow", false), |r| r);
+    wake_rx.recv_timeout(t).expect("overflow lands");
+    search.cancel();
+    assert_eq!(drop_rx.try_recv(), Ok(("overflow", main_tid)));
+    rel_tx.send(()).ok();
+    for tag in ["hold", "queued"] { off_main(tag); }
+    drop((active, search));
+    off_main("next");
 }

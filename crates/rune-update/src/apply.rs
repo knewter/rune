@@ -4,8 +4,115 @@
 
 #![forbid(unsafe_code)]
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::crypto::DigestProvider;
+
+/// Environment variable carrying the Unix-epoch microsecond timestamp when the user (or a
+/// benchmark harness) triggered an update install. Consumed at most once per process and scrubbed
+/// before spawning the replacement app.
+pub const CLICK_EPOCH_US_ENV: &str = "RUNE_UPDATE_CLICK_EPOCH_US";
+
+/// Environment variable carrying the pre-handoff verification duration in microseconds to the
+/// `--apply-update` helper without adding CLI flags before `--` (`R-02`).
+pub const VERIFY_QUICK_US_ENV: &str = "RUNE_UPDATE_VERIFY_QUICK_US";
+
+static CLICK_EPOCH_ENV_CONSUMED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn parse_optional_u64_env(raw: Option<&OsStr>, nonzero_only: bool) -> Option<u64> {
+    let val = raw?.to_str()?.trim().parse::<u64>().ok()?;
+    if nonzero_only && val == 0 {
+        return None;
+    }
+    Some(val)
+}
+
+pub(crate) fn click_epoch_us_from_env() -> Option<u64> {
+    parse_optional_u64_env(rune_core::env::var_os(CLICK_EPOCH_US_ENV).as_deref(), true)
+}
+
+pub(crate) fn take_click_epoch_us_with(
+    consumed: &AtomicBool,
+    read_env: impl FnOnce() -> Option<u64>,
+) -> Option<u64> {
+    if consumed.swap(true, Ordering::AcqRel) {
+        None
+    } else {
+        read_env()
+    }
+}
+
+pub(crate) fn take_click_epoch_us_from_env() -> Option<u64> {
+    take_click_epoch_us_with(&CLICK_EPOCH_ENV_CONSUMED, click_epoch_us_from_env)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn handoff_click_epoch_us(relaunch: bool) -> Option<u64> {
+    relaunch.then(take_click_epoch_us_from_env).flatten()
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn verify_quick_us_from_env() -> Option<u64> {
+    parse_optional_u64_env(
+        rune_core::env::var_os(VERIFY_QUICK_US_ENV).as_deref(),
+        false,
+    )
+}
+
+pub(crate) fn now_epoch_us() -> u64 {
+    rune_core::time::system_now()
+        .duration_since(rune_core::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+}
+
+pub(crate) fn resolve_click_epoch_us_with(
+    consumed: &AtomicBool,
+    read_env: impl FnOnce() -> Option<u64>,
+    now_us: impl FnOnce() -> u64,
+) -> Option<u64> {
+    take_click_epoch_us_with(consumed, read_env).or_else(|| {
+        let us = now_us();
+        (us != 0).then_some(us)
+    })
+}
+
+pub(crate) fn resolve_click_epoch_us() -> Option<u64> {
+    resolve_click_epoch_us_with(
+        &CLICK_EPOCH_ENV_CONSUMED,
+        click_epoch_us_from_env,
+        now_epoch_us,
+    )
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn elapsed_us_since(start: rune_core::time::Instant) -> u64 {
+    u64::try_from(
+        rune_core::time::now()
+            .saturating_duration_since(start)
+            .as_micros(),
+    )
+    .unwrap_or(u64::MAX)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn set_telemetry_env(
+    cmd: &mut std::process::Command,
+    click_epoch_us: Option<u64>,
+    verify_quick_us: Option<u64>,
+) {
+    if let Some(us) = click_epoch_us {
+        cmd.env(CLICK_EPOCH_US_ENV, us.to_string());
+    } else {
+        cmd.env_remove(CLICK_EPOCH_US_ENV);
+    }
+    if let Some(us) = verify_quick_us {
+        cmd.env(VERIFY_QUICK_US_ENV, us.to_string());
+    } else {
+        cmd.env_remove(VERIFY_QUICK_US_ENV);
+    }
+}
 
 /// Frozen `v1`-compatible Windows `--apply-update` helper arguments.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -306,6 +413,11 @@ fn skip_unknown_val<'a>(it: &mut std::iter::Peekable<std::slice::Iter<'a, OsStri
 /// Preserves compiled-in host configuration (`companion_dll`, `ProductSpec`, `LinuxUpdateConfig`,
 /// `SupervisorOptions`, `WarmConfig`, legacy env prefixes) across `v1 -> v2` handoffs where the
 /// older parent process passes no `RUNE_UPDATE_*` environment variables.
+///
+/// To forward a custom [`DigestProvider`] without changing this struct's layout, call
+/// [`run_if_asked_with_digest`]. Manifest signature verification runs inside
+/// [`crate::engine::UpdateEngine`] before spawning the supervisor; the supervisor only swaps
+/// pre-verified staged artifacts.
 pub struct ApplyHostConfig<D> {
     pub data_dir: D,
     #[cfg(target_os = "linux")]
@@ -361,6 +473,26 @@ impl<D> ApplyHostConfig<D> {
 /// Intercepts `--apply-update` (and Linux `--install-linux`/`--uninstall-linux`) early in `main`
 /// before GUI/storage initialization, preserving compiled-in host configuration.
 pub fn run_if_asked_with<D: FnOnce() -> Option<PathBuf>>(cfg: ApplyHostConfig<D>) {
+    run_if_asked_inner(cfg, None);
+}
+
+/// Like [`run_if_asked_with`], forwarding `digest` to the `--apply-update` supervisor (Linux
+/// cross-device AppImage copy and Windows bundle identity checks) while keeping [`ApplyHostConfig`]
+/// and `SupervisorConfig` struct-literal-compatible.
+///
+/// The macOS supervisor verifies staged bundles through OS `codesign` and does not compute
+/// payload digests.
+pub fn run_if_asked_with_digest<D: FnOnce() -> Option<PathBuf>>(
+    cfg: ApplyHostConfig<D>,
+    digest: &dyn DigestProvider,
+) {
+    run_if_asked_inner(cfg, Some(digest));
+}
+
+fn run_if_asked_inner<D: FnOnce() -> Option<PathBuf>>(
+    cfg: ApplyHostConfig<D>,
+    digest: Option<&dyn DigestProvider>,
+) {
     #[cfg(target_os = "linux")]
     {
         let first = std::env::args_os().nth(1);
@@ -373,15 +505,19 @@ pub fn run_if_asked_with<D: FnOnce() -> Option<PathBuf>>(cfg: ApplyHostConfig<D>
         if !is_cli {
             return;
         }
-        if let Some(make_linux) = cfg.linux {
-            let linux_cfg = make_linux();
-            crate::linux::run_if_asked_with_config(cfg.data_dir, &linux_cfg);
+        let linux_cfg = cfg.linux.map(|make| make());
+        if let Some(digest) = digest {
+            crate::linux::xdg::run_if_asked_with_digest(cfg.data_dir, linux_cfg.as_ref(), digest);
+        } else if let Some(linux_cfg) = linux_cfg.as_ref() {
+            crate::linux::run_if_asked_with_config(cfg.data_dir, linux_cfg);
         } else {
             crate::linux::run_if_asked(cfg.data_dir);
         }
     }
     #[cfg(target_os = "macos")]
     {
+        // macOS's supervisor delegates bundle integrity checks to OS `codesign`.
+        let _ = digest;
         let args: Vec<OsString> = std::env::args_os().skip(1).collect();
         if args.first().and_then(|s| s.to_str()) != Some("--apply-update") {
             return;
@@ -403,37 +539,55 @@ pub fn run_if_asked_with<D: FnOnce() -> Option<PathBuf>>(cfg: ApplyHostConfig<D>
     #[cfg(windows)]
     {
         let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-        if args.first().and_then(|s| s.to_str()) != Some("--apply-update") {
+        if args.first().and_then(|s| s.to_str()) == Some("--apply-update") {
+            if let Some(make_win) = cfg.windows {
+                let Some(parsed) = parse_windows_apply_argv(&args) else {
+                    std::process::exit(2);
+                };
+                let mut win_cfg = make_win();
+                if let Some(dll) = std::env::var_os(crate::windows::supervisor::COMPANION_DLL_ENV)
+                    .and_then(|v| v.into_string().ok())
+                    .filter(|s| !s.is_empty())
+                {
+                    win_cfg.companion_dll = Some(dll);
+                }
+                #[cfg(all(feature = "win-install", any(test, feature = "test-hooks")))]
+                if let Some(base) =
+                    std::env::var_os(crate::windows::supervisor::TEST_UNINSTALL_KEY_ENV)
+                        .and_then(|v| v.into_string().ok())
+                        .filter(|s| !s.is_empty())
+                {
+                    win_cfg.registry_base = Some(base);
+                }
+                let code = match digest {
+                    Some(digest) => crate::windows::supervisor::run_apply_args_with_digest(
+                        &parsed, &win_cfg, digest,
+                    ),
+                    None => crate::windows::supervisor::run_apply_args(&parsed, &win_cfg),
+                };
+                std::process::exit(code);
+            } else if let Some(digest) = digest {
+                crate::windows::run_if_asked_with_digest(
+                    crate::windows::supervisor::SupervisorConfig::default,
+                    digest,
+                );
+            } else {
+                crate::windows::run_if_asked(cfg.data_dir);
+            }
             return;
         }
-        if let Some(make_win) = cfg.windows {
-            let Some(parsed) = parse_windows_apply_argv(&args) else {
-                std::process::exit(2);
-            };
-            let mut win_cfg = make_win();
-            if let Some(dll) = std::env::var_os(crate::windows::supervisor::COMPANION_DLL_ENV)
-                .and_then(|v| v.into_string().ok())
-                .filter(|s| !s.is_empty())
-            {
-                win_cfg.companion_dll = Some(dll);
-            }
-            #[cfg(all(feature = "win-install", any(test, feature = "test-hooks")))]
-            if let Some(base) = std::env::var_os(crate::windows::supervisor::TEST_UNINSTALL_KEY_ENV)
-                .and_then(|v| v.into_string().ok())
-                .filter(|s| !s.is_empty())
-            {
-                win_cfg.registry_base = Some(base);
-            }
-            std::process::exit(crate::windows::supervisor::run_apply_args(
-                &parsed, &win_cfg,
-            ));
-        } else {
-            crate::windows::run_if_asked(cfg.data_dir);
+        #[cfg(feature = "win-install")]
+        {
+            let make_win = cfg.windows;
+            crate::win_install::run_if_asked_with_product(
+                move || make_win.and_then(|make| make().product),
+                cfg.data_dir,
+            );
         }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
-        let _ = cfg.data_dir;
+        let _ = (cfg.data_dir, digest);
     }
 }
 

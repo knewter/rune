@@ -1,12 +1,14 @@
 //! [`MarkdownStyle`]: how markdown looks, and its builders.
 
+use std::sync::OnceLock;
+
 use rune::Anim;
 
 use super::*;
 use crate::tokens::palette::tint;
 
 mod builders;
-mod hash;
+pub(in crate::markdown) mod hash;
 
 /// How markdown looks. [`MarkdownStyle::from_kit`] takes every colour and font from the kit's
 /// tokens, [`MarkdownStyle::neutral`] needs no kit; each builder
@@ -26,10 +28,21 @@ pub struct MarkdownStyle {
     pub(super) quote: QuoteLook,
     pub(super) rule: Color,
     pub(super) body: TextStyle,
-    /// Levels 1 to 3, then 4 and deeper.
-    pub(super) headings: [TextStyle; 4],
+    /// Heading text styles for levels 1 through 6.
+    pub(super) headings: [TextStyle; 6],
     /// Heading text colour for all levels (levels 1 to 3 use `text` and 4+ use `muted` by default).
     pub(super) heading_color: Option<Color>,
+    /// Per-level heading text colour overrides (levels 1 through 6), taking precedence over
+    /// `heading_color`.
+    pub(super) heading_level_colors: [Option<Color>; 6],
+    /// Optional 1 pt bottom rule `(color, pad)` under headings of levels 1 through 6.
+    pub(super) heading_rule: [Option<(Color, f32)>; 6],
+    /// Whether a heading opening the document keeps its top margin (`false` by default).
+    pub(super) lead_heading_margin: bool,
+    /// Optional line height in points for list item paragraphs (and markers/tasks).
+    pub(super) list_item_line_height: Option<f32>,
+    /// Optional background chip behind [`Markdown::code_link`] spans.
+    pub(super) linked_code_chip: Option<LinkedCodeChip>,
     pub(super) code_block: TextStyle,
     /// Code blocks' text where the highlighter leaves it (the body text colour by default).
     pub(super) code_text: Option<Color>,
@@ -76,9 +89,11 @@ pub struct MarkdownStyle {
     /// Header cell padding (x, y) when it differs from the body's.
     pub(super) table_head_pad: Option<[f32; 2]>,
     pub(super) table_full_width: bool,
-    /// Space above and below paragraphs, headings (levels 1 to 3, then 4+) and images.
+    /// Corner radius in points of a table's outer outline or frame (`6.0` by default).
+    pub(super) table_radius: f32,
+    /// Space above and below paragraphs, headings (levels 1 through 6) and images.
     pub(super) paragraph_margin: [f32; 2],
-    pub(super) heading_margin: [[f32; 2]; 4],
+    pub(super) heading_margin: [[f32; 2]; 6],
     pub(super) image_margin: [f32; 2],
     /// Space above and below a table (collapsed with its neighbours' like CSS margins).
     pub(super) table_margin: [f32; 2],
@@ -88,6 +103,8 @@ pub struct MarkdownStyle {
     pub(super) block_margin: [[f32; 2]; 3],
     /// A wide table's scroll bar thumb, at rest and under the pointer (`None`: no bar).
     pub(super) table_bar: Option<[Color; 2]>,
+    /// Horizontal scroll bar style for wide fenced code blocks (`None`: no bar).
+    pub(super) code_bar: Option<crate::ScrollBarStyle>,
     /// The text column's width, when the app knows it (see [`MarkdownStyle::text_width`]).
     pub(super) text_width: Option<f32>,
     /// Maximum width of top-level prose blocks (see [`MarkdownStyle::prose_width`]).
@@ -122,6 +139,9 @@ pub struct MarkdownStyle {
     pub(crate) diagram: DiagramPaint,
     #[cfg(feature = "mermaid")]
     pub(crate) diagram_flowchart: rune_mermaid::FlowchartGeometry,
+    /// Cached 128-bit `PairHasher` digest with `include_text_width == false`, cleared by every
+    /// mutator via [`Self::invalidate_digest`].
+    pub(super) cached_digest: OnceLock<(u64, u64)>,
 }
 
 /// A block quote's rule and text (see [`MarkdownStyle::quote`]).
@@ -130,6 +150,14 @@ pub(super) struct QuoteLook {
     pub(super) width: f32,
     pub(super) pad: f32,
     pub(super) text: Option<Color>,
+}
+
+/// Background chip behind a [`Markdown::code_link`] span (see [`MarkdownStyle::linked_code_chip`]).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LinkedCodeChip {
+    pub(super) fill: Color,
+    pub(super) vpad: f32,
+    pub(super) radius: f32,
 }
 
 /// Shell fences' frame and text (see [`MarkdownStyle::shell_code`]).
@@ -156,9 +184,10 @@ pub(super) struct TableBody {
     pub(super) shadows: Vec<rune::Shadow>,
 }
 
-/// Default and hard-ceiling item caps for Mermaid diagrams (mirroring `rune-mermaid`).
-const DEFAULT_DIAGRAM_MAX_ITEMS: usize = 400;
-const MAX_DIAGRAM_ITEMS: usize = 1_500;
+/// Default maximum parsed items for Mermaid diagrams (mirroring `rune-mermaid`).
+pub const DEFAULT_DIAGRAM_MAX_ITEMS: usize = 400;
+/// Hard-ceiling maximum parsed items for Mermaid diagrams (mirroring `rune-mermaid`).
+pub const MAX_DIAGRAM_ITEMS: usize = 1_500;
 
 /// Colours and sizes diagrams draw with (see [`MarkdownStyle::diagram`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -203,8 +232,20 @@ impl MarkdownStyle {
             quote: QuoteLook { width: 2.0, pad: 12.0, text: None },
             rule: c.border_base,
             body,
-            headings: [heading(17.0, 24.0), heading(15.0, 24.0), heading(13.0, 20.0), heading(13.0, 20.0)],
+            headings: [
+                heading(17.0, 24.0),
+                heading(15.0, 24.0),
+                heading(13.0, 20.0),
+                heading(13.0, 20.0),
+                heading(13.0, 20.0),
+                heading(13.0, 20.0),
+            ],
             heading_color: None,
+            heading_level_colors: [None; 6],
+            heading_rule: [None; 6],
+            lead_heading_margin: false,
+            list_item_line_height: None,
+            linked_code_chip: None,
             code_block: TextStyle { size: k.text_size(13.0), line_height: k.text_size(20.0), ..k.ty.mono },
             code_text: None,
             plain_code_text: None,
@@ -243,13 +284,22 @@ impl MarkdownStyle {
             table_body: None,
             table_head_pad: None,
             table_full_width: false,
+            table_radius: 6.0,
             paragraph_margin: [0.0, 12.0],
-            heading_margin: [[28.0, 12.0], [24.0, 10.0], [20.0, 8.0], [20.0, 8.0]],
+            heading_margin: [
+                [28.0, 12.0],
+                [24.0, 10.0],
+                [20.0, 8.0],
+                [20.0, 8.0],
+                [20.0, 8.0],
+                [20.0, 8.0],
+            ],
             image_margin: [24.0, 24.0],
             table_margin: [12.0, 16.0],
             code_margin: [12.0, 24.0],
             block_margin: [[8.0, 12.0], [16.0, 16.0], [32.0, 32.0]],
             table_bar: None,
+            code_bar: None,
             text_width: None,
             prose_width: None,
             prose_center: false,
@@ -279,7 +329,7 @@ impl MarkdownStyle {
                 border_off: c.border_weak,
                 fill_off: Color::TRANSPARENT,
                 hover: c.surface_hover,
-                focus_ring: c.border_active,
+                focus_ring: c.border_focus,
                 mark: c.std_icon,
                 check: k.glyph.check,
                 radius: k.radius.sm,
@@ -312,7 +362,13 @@ impl MarkdownStyle {
             },
             #[cfg(feature = "mermaid")]
             diagram_flowchart: rune_mermaid::FlowchartGeometry::default(),
+            cached_digest: OnceLock::new(),
         }
+    }
+    /// Clears the cached style digest after mutating any field.
+    #[inline]
+    pub(super) fn invalidate_digest(&mut self) {
+        self.cached_digest = OnceLock::new();
     }
     /// Rune's neutral light or dark look ([`Kit::neutral`]'s tokens), for apps without a kit.
     pub fn neutral(dark: bool) -> MarkdownStyle {
@@ -361,6 +417,24 @@ impl MarkdownStyle {
         (base.max((marker_w + pad).ceil()), Some(sp))
     }
 
+    /// Resolved heading ink colour for heading `level` (1 to 6).
+    #[inline]
+    pub(super) fn heading_ink(&self, level: u8) -> Color {
+        let idx = (level.clamp(1, 6) - 1) as usize;
+        self.heading_level_colors[idx]
+            .or(self.heading_color)
+            .unwrap_or(if level >= 4 { self.muted } else { self.text })
+    }
+
+    /// Resolved body font for paragraphs and markers inside lists.
+    #[inline]
+    pub(super) fn list_body(&self) -> TextStyle {
+        match self.list_item_line_height {
+            Some(lh) => TextStyle { line_height: lh, ..self.body },
+            None => self.body,
+        }
+    }
+
     /// Resolved diagram palette, font, and layout limits (for runtime diagram renderers).
     #[inline]
     pub fn diagram_paint(&self) -> &DiagramPaint {
@@ -399,6 +473,8 @@ impl MarkdownStyle {
     }
 }
 
+#[cfg(test)]
+mod css_parity_tests;
 #[cfg(test)]
 mod list_marker_tests;
 #[cfg(test)]

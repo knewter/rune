@@ -4,8 +4,8 @@
 
 use super::instance::OpacityFields;
 use super::{
-    Gpu, Instance, KIND_IMAGE, KIND_LAYER, Kind, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT,
-    OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, cpu_boot, end_layer,
+    Gpu, Instance, Kind, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen,
+    Renderer, cpu_boot, end_layer,
 };
 
 #[test]
@@ -45,9 +45,9 @@ fn faded_wrapped_and_tiled_images_keep_exact_placement_in_end_layer_and_cpu_boot
     rt_half.frame(0.0);
 
     // Every single-child opacity layer must flatten via `end_layer` with no `KIND_LAYER` left.
-    assert!(rt_half.instances.iter().all(|i| i.params[1] != KIND_LAYER), "single-child layers must flatten");
-    let full_imgs: Vec<_> = rt_full.instances.iter().filter(|i| i.params[1] == KIND_IMAGE).collect();
-    let half_imgs: Vec<_> = rt_half.instances.iter().filter(|i| i.params[1] == KIND_IMAGE).collect();
+    assert!(rt_half.instances.iter().all(|i| i.kind() != Some(crate::render::Kind::Layer)), "single-child layers must flatten");
+    let full_imgs: Vec<_> = rt_full.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Image)).collect();
+    let half_imgs: Vec<_> = rt_half.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Image)).collect();
     assert_eq!(full_imgs.len(), 4);
     assert_eq!(half_imgs.len(), 4);
     for (idx, (a, b)) in full_imgs.iter().zip(&half_imgs).enumerate() {
@@ -102,11 +102,11 @@ fn faded_wrapped_and_tiled_images_keep_exact_placement_in_end_layer_and_cpu_boot
 
     // CPU boot painter parity on the flattened 0.5-opacity wrapped/tiled scene.
     let scene = cpu_boot::Scene::new(&rt_half.instances, &rt_half.text.atlas, &rt_half.images, (w, h), clear)
-        .srgb_blend(true);
+        .srgb_blend(true).spatial_nodes(rt_half.spatial_nodes());
     let mut cpu_px = vec![0u8; (w * h * 4) as usize];
     cpu_boot::paint(&scene, &mut cpu_boot::Target::new(&mut cpu_px, w, h), 1).expect("cpu_boot paints");
 
-    let bgra = wgpu::TextureFormat::Bgra8Unorm;
+    let bgra = rune_gpu::TextureFormat::Bgra8Unorm;
     let mut r_bgra = Renderer::new(&gpu.device, bgra);
     r_bgra.upload_images(&gpu.device, &gpu.queue, &mut rt_half.images);
     r_bgra.prepare(&gpu.device, &gpu.queue, &mut rt_half.text.atlas, &rt_half.instances, (w, h));
@@ -156,7 +156,9 @@ fn every_kind_declares_opacity_fields_and_end_layer_preserves_non_colour_payload
             radii: [4.0, 5.0, 6.0, 7.0],
             fill: [0.2, 0.4, 0.6, 0.8],
             border: [4172.0, 128.0, 64.0, 48.0],
-            params: [2.0, kind.as_f32(), 5.0, 3.0],
+            // Plain `Kind::Layer` uses `params[3] = 0.0`; `3.0` is `LAYER_AFFINE_PARAM`,
+            // whose `fill[0]` carries the hardware-bilinear flag rather than colour.
+            params: [2.0, kind.as_f32(), 5.0, if kind == Kind::Layer { 0.0 } else { 3.0 }],
             uv: [16.0, 24.0, 32.0, 40.0],
             clip: NO_CLIP,
             fade: [0; 4],
@@ -247,7 +249,7 @@ fn rgba16float_linear_pipeline_preserves_display_p3_channels_unclamped() {
     rt.set_srgb_blend(false);
     rt.frame(0.0);
 
-    let format = wgpu::TextureFormat::Rgba16Float;
+    let format = rune_gpu::TextureFormat::Rgba16Float;
     let mut renderer = Renderer::new(&gpu.device, format);
     assert!(!renderer.srgb_blend(), "Rgba16Float defaults to linear blending");
     let target = Offscreen::with_format(&gpu.device, w, h, format);
@@ -258,10 +260,10 @@ fn rgba16float_linear_pipeline_preserves_display_p3_channels_unclamped() {
     let sample = |x: u32, y: u32| -> [f32; 4] {
         let at = ((y * w + x) * 8) as usize;
         [
-            half::f16::from_le_bytes([bytes[at], bytes[at + 1]]).to_f32(),
-            half::f16::from_le_bytes([bytes[at + 2], bytes[at + 3]]).to_f32(),
-            half::f16::from_le_bytes([bytes[at + 4], bytes[at + 5]]).to_f32(),
-            half::f16::from_le_bytes([bytes[at + 6], bytes[at + 7]]).to_f32(),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([bytes[at], bytes[at + 1]])),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([bytes[at + 2], bytes[at + 3]])),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([bytes[at + 4], bytes[at + 5]])),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([bytes[at + 6], bytes[at + 7]])),
         ]
     };
 

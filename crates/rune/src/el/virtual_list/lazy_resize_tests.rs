@@ -135,7 +135,7 @@ fn fifty_thousand_row_continuous_mixed_width_resize_is_viewport_bounded_with_zer
 
     // Initial load at 800pt (eager populate, Clean).
     let mut v = build_large_list(N, VIEWPORT_H, (0.5, 0.25));
-    let sticky: Rc<[usize]> = Rc::from((0..N).step_by(500).collect::<Vec<_>>());
+    let sticky: Rc<[(usize, u8)]> = Rc::from((0..N).step_by(500).map(|i| (i, 0)).collect::<Vec<_>>());
     v.set_sticky_headers(Some(sticky));
     let _ = v.sync_extents_checked(
         Some(&heights),
@@ -149,6 +149,7 @@ fn fifty_thousand_row_continuous_mixed_width_resize_is_viewport_bounded_with_zer
             anchor_key: None,
             same_keys: false,
             appended_from: None,
+            prepended: 0,
             allow_unchanged_skip: false,
             force_eager: false,
             allow_offscreen_step: false,
@@ -199,6 +200,7 @@ fn fifty_thousand_row_continuous_mixed_width_resize_is_viewport_bounded_with_zer
                 anchor_key: Some(anchor_key.as_str()),
                 same_keys: true,
                 appended_from: None,
+                prepended: 0,
                 allow_unchanged_skip: false,
                 force_eager: false,
                 allow_offscreen_step: true,
@@ -238,7 +240,7 @@ fn fifty_thousand_row_continuous_mixed_width_resize_is_viewport_bounded_with_zer
         for r in v.range.clone() {
             assert_eq!(v.height(&format!("r{r}")), mixed_width_height(w, r));
         }
-        let pinned_h = v.pinned_header.expect("active sticky header at row 25,000");
+        let pinned_h = *v.pinned_headers.as_slice().first().expect("active sticky header at row 25,000");
         assert!(!v.extent_index().is_row_stale(pinned_h));
         assert_eq!(
             v.height(&format!("r{pinned_h}")),
@@ -267,6 +269,7 @@ fn fifty_thousand_row_continuous_mixed_width_resize_is_viewport_bounded_with_zer
             anchor_key: None,
             same_keys: true,
             appended_from: None,
+            prepended: 0,
             allow_unchanged_skip: false,
             force_eager: false,
             allow_offscreen_step: true,
@@ -311,6 +314,7 @@ fn stationary_width_fling_zero_spurious_invalidation_and_bounded_pending_work() 
             anchor_key: None,
             same_keys: false,
             appended_from: None,
+            prepended: 0,
             allow_unchanged_skip: false,
             force_eager: false,
             allow_offscreen_step: false,
@@ -336,6 +340,7 @@ fn stationary_width_fling_zero_spurious_invalidation_and_bounded_pending_work() 
                 anchor_key: None,
                 same_keys: true,
                 appended_from: None,
+                prepended: 0,
                 allow_unchanged_skip: true,
                 force_eager: false,
                 allow_offscreen_step: true,
@@ -369,6 +374,7 @@ fn stationary_width_fling_zero_spurious_invalidation_and_bounded_pending_work() 
             anchor_key: None,
             same_keys: true,
             appended_from: None,
+            prepended: 0,
             allow_unchanged_skip: false,
             force_eager: false,
             allow_offscreen_step: true,
@@ -393,6 +399,7 @@ fn stationary_width_fling_zero_spurious_invalidation_and_bounded_pending_work() 
                 anchor_key: None,
                 same_keys: true,
                 appended_from: None,
+                prepended: 0,
                 allow_unchanged_skip: true,
                 force_eager: false,
                 allow_offscreen_step: true,
@@ -442,6 +449,7 @@ fn restore_to_anchor_then_fling_and_large_list_measured_invalidation() {
             anchor_key: None,
             same_keys: false,
             appended_from: None,
+            prepended: 0,
             allow_unchanged_skip: false,
             force_eager: false,
             allow_offscreen_step: false,
@@ -470,6 +478,7 @@ fn restore_to_anchor_then_fling_and_large_list_measured_invalidation() {
             anchor_key: Some(saved.key()),
             same_keys: true,
             appended_from: None,
+            prepended: 0,
             allow_unchanged_skip: false,
             force_eager: false,
             allow_offscreen_step: true,
@@ -503,6 +512,7 @@ fn restore_to_anchor_then_fling_and_large_list_measured_invalidation() {
                 anchor_key: anchor_k.as_deref(),
                 same_keys: true,
                 appended_from: None,
+                prepended: 0,
                 allow_unchanged_skip: true,
                 force_eager: false,
                 allow_offscreen_step: true,
@@ -535,6 +545,7 @@ fn restore_to_anchor_then_fling_and_large_list_measured_invalidation() {
             anchor_key: None,
             same_keys: true,
             appended_from: None,
+            prepended: 0,
             allow_unchanged_skip: false,
             force_eager: false,
             allow_offscreen_step: false,
@@ -688,6 +699,7 @@ fn prepend_row_keys_selection_pins_held_landing_width_and_tracked_invalidation()
             anchor_key: None,
             same_keys: false,
             appended_from: None,
+            prepended: 0,
             allow_unchanged_skip: false,
             force_eager: false,
             allow_offscreen_step: false,
@@ -720,6 +732,7 @@ fn prepend_row_keys_selection_pins_held_landing_width_and_tracked_invalidation()
             anchor_key: Some("r500"),
             same_keys: true,
             appended_from: None,
+            prepended: 0,
             allow_unchanged_skip: false,
             force_eager: false,
             allow_offscreen_step: false,
@@ -755,6 +768,7 @@ fn prepend_row_keys_selection_pins_held_landing_width_and_tracked_invalidation()
             anchor_key: Some("r500"),
             same_keys: true,
             appended_from: None,
+            prepended: 0,
             allow_unchanged_skip: true,
             force_eager: false,
             allow_offscreen_step: false,
@@ -813,6 +827,7 @@ fn tiny_lists_grid_and_rtl_fallback_match_eager_oracle() {
                     anchor_key: None,
                     same_keys: w != 800.0,
                     appended_from: None,
+                    prepended: 0,
                     allow_unchanged_skip: false,
                     force_eager: false,
                     allow_offscreen_step: true,
@@ -868,6 +883,7 @@ fn tiny_lists_grid_and_rtl_fallback_match_eager_oracle() {
             anchor_key: None,
             same_keys: false,
             appended_from: None,
+            prepended: 0,
             allow_unchanged_skip: false,
             force_eager: false,
             allow_offscreen_step: true,
@@ -887,6 +903,7 @@ fn tiny_lists_grid_and_rtl_fallback_match_eager_oracle() {
             anchor_key: None,
             same_keys: true,
             appended_from: None,
+            prepended: 0,
             allow_unchanged_skip: false,
             force_eager: false,
             allow_offscreen_step: true,

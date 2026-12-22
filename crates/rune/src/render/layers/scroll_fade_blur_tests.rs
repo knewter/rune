@@ -3,7 +3,7 @@
 
 use super::scroll_fade_blur::{
     LAYER_SCROLL_FADE_BLUR_PARAM, LayerScrollFadeBlurDraw, ScrollFadeBlurEdge,
-    ScrollFadeBlurUniforms, composite_source, compute_strip_layout, pass1_source,
+    ScrollFadeBlurUniforms, StripLayout, composite_source, compute_strip_layout, pass1_source,
 };
 use crate::color::srgb_decode;
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene as CpuScene, Target as CpuTarget};
@@ -28,7 +28,7 @@ fn approx(a: f32, b: f32, eps: f32) -> bool {
 fn scroll_fade_blur_size_invariants_preserved() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain strictly 144 bytes");
+    assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
     assert_eq!(std::mem::size_of::<Instance>(), 128, "Instance ABI must remain 128 bytes");
     assert_eq!(std::mem::size_of::<LayerSpec>(), 16, "LayerSpec must remain 16 bytes");
@@ -42,15 +42,11 @@ fn scroll_fade_blur_size_invariants_preserved() {
 #[test]
 fn scroll_fade_blur_wgsl_validates_with_naga() {
     for (label, wgsl) in [("pass1", pass1_source()), ("composite", composite_source())] {
-        let module = naga::front::wgsl::parse_str(&wgsl)
-            .unwrap_or_else(|e| panic!("scroll_fade_blur {label} WGSL parse failed:\n{}", e.emit_to_string(&wgsl)));
-        let mut validator = naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::empty(),
-        );
-        validator
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("scroll_fade_blur {label} WGSL validation failed: {e:?}"));
+        rune_wgsl::parse_and_validate_with_caps(
+            &wgsl,
+            rune_wgsl::WgslCapabilities::empty(),
+        )
+        .unwrap_or_else(|e| panic!("scroll_fade_blur {label} WGSL validation failed: {e}"));
     }
 }
 
@@ -82,7 +78,7 @@ fn scroll_fade_blur_api_clamping_quadratic_curve_and_strip_partition() {
     assert!(approx(draw.eval_sigma(1, [50.0, 100.0]), 0.0, 1e-5), "d=0 past inner end");
 
     // Strip layout: disjoint integer partition with strip-sized capture bounds.
-    let layout = draw.strip_layout();
+    let layout = StripLayout::from_draw(&draw);
     assert_eq!(layout.active_count(), 1);
     let top = layout.strips[1].expect("top strip");
     assert_eq!(top.vis_rect, [10.0, 20.0, 210.0, 68.0]);
@@ -272,7 +268,7 @@ fn scroll_fade_blur_cpu_fallback_hit_testing_and_captures() {
         (200, 200),
         [0.0, 0.0, 0.0, 1.0],
     )
-    .fade_stops(rt_blur.fade_stops());
+    .fade_stops(rt_blur.fade_stops()).spatial_nodes(rt_blur.spatial_nodes());
     assert_eq!(scene.needs_gpu(), Some(NeedsGpu::ScrollFadeBlur));
     let mut painter = CpuPainter::new(1);
     let mut buf = vec![0u8; 200 * 200 * 4];
@@ -589,30 +585,30 @@ fn scroll_fade_blur_give_back_all_releases_strips_and_slabs() {
     renderer.set_layer_scroll_fade_blurs(core.layer_scroll_fade_blurs());
     renderer.prepare(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, (W, H));
 
-    assert!(renderer.layers.scroll_fade_blur.has_targets(), "scrolled blur edge allocates strip targets");
+    assert!(renderer.layers_fx().scroll_fade_blur.has_targets(), "scrolled blur edge allocates strip targets");
     assert_eq!(renderer.layer_stats().targets, 1);
-    assert_ne!(renderer.layers.slabs.buffer_bytes(), (0, 0));
+    assert_ne!(renderer.layers_fx().slabs.buffer_bytes(), (0, 0));
 
     // Visible idle rest (`all = false`) keeps active strip targets resident.
     renderer.give_back(false, &mut core.text.atlas.resident_caches, &core.images);
-    assert!(renderer.layers.scroll_fade_blur.has_targets(), "visible idle rest keeps active strips");
+    assert!(renderer.layers_fx().scroll_fade_blur.has_targets(), "visible idle rest keeps active strips");
     assert!(renderer.residency().check_invariants());
 
     // Hidden/minimized rest (`all = true`) releases strip targets and unpins LayerSlabs.
     renderer.give_back(true, &mut core.text.atlas.resident_caches, &core.images);
-    assert!(!renderer.layers.scroll_fade_blur.has_targets(), "give_back(true) must release strip targets");
+    assert!(!renderer.layers_fx().scroll_fade_blur.has_targets(), "give_back(true) must release strip targets");
     assert_eq!(renderer.layer_stats().targets, 0);
     assert_eq!(renderer.layer_stats().bytes, 0);
-    assert_eq!(renderer.layers.slabs.buffer_bytes(), (0, 0));
-    assert_eq!(renderer.layers.slabs.capacity(), 0);
+    assert_eq!(renderer.layers_fx().slabs.buffer_bytes(), (0, 0));
+    assert_eq!(renderer.layers_fx().slabs.capacity(), 0);
     assert!(renderer.residency().check_invariants());
 
     // Resuming after give_back(true) recreates strip targets and slabs cleanly.
     renderer.set_layer_scroll_fade_blurs(core.layer_scroll_fade_blurs());
     renderer.prepare(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, (W, H));
-    assert!(renderer.layers.scroll_fade_blur.has_targets());
+    assert!(renderer.layers_fx().scroll_fade_blur.has_targets());
     assert_eq!(renderer.layer_stats().targets, 1);
-    assert_ne!(renderer.layers.slabs.buffer_bytes(), (0, 0));
+    assert_ne!(renderer.layers_fx().slabs.buffer_bytes(), (0, 0));
 }
 
 #[test]
@@ -674,7 +670,10 @@ fn scroll_fade_blur_gpu_child_drop_shadow_and_reach_only_halo_visible_in_strip()
     );
 
     // Updating the child drop shadow must invalidate strip reuse rather than keeping a stale strip.
-    rt.update(|a, _| *a = 0.0);
+    rt.update(|a, tx| {
+        tx.instant();
+        *a = 0.0;
+    });
     rt.frame(2.0 / 60.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
     let img2 = target.read(&gpu.device);
@@ -728,7 +727,7 @@ fn scroll_fade_blur_gpu_nested_scroll_fade_blur_stays_visible_with_inner_fade() 
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
 
     let sfb_count = renderer
-        .layers
+        .layers_fx()
         .planner
         .dispositions
         .iter()
@@ -737,17 +736,17 @@ fn scroll_fade_blur_gpu_nested_scroll_fade_blur_stays_visible_with_inner_fade() 
     assert_eq!(
         sfb_count, 1,
         "only outer scroll viewport may take Disposition::ScrollFadeBlur: {:?}",
-        renderer.layers.planner.dispositions,
+        renderer.layers_fx().planner.dispositions,
     );
     assert!(
         renderer
-            .layers
+            .layers_fx()
             .planner
             .dispositions
             .iter()
             .any(|d| matches!(d, super::plan::Disposition::Render { .. })),
         "downgraded inner scroll_fade_blur must render offscreen to preserve its fade: {:?}",
-        renderer.layers.planner.dispositions,
+        renderer.layers_fx().planner.dispositions,
     );
 
     let img = target.read(&gpu.device);

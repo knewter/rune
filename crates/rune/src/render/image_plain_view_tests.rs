@@ -92,13 +92,14 @@ fn region_max_diff(a: &[u8], b: &[u8], stride_w: u32, r: [u32; 4]) -> u8 {
 }
 
 fn install_image_fast_pipeline(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     renderer: &mut Renderer,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
 ) {
-    let shader = dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    crate::gpu::register_wgsl_compiler();
+    let shader = dxbc::Shaders::one(device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some("test plain_view image_fast"),
-        source: wgpu::ShaderSource::Wgsl(variant::image_fast_wgsl().into()),
+        source: rune_gpu::ShaderSource::Wgsl(variant::image_fast_wgsl().into()),
     }));
     let pipe = Renderer::pipeline_with(
         device,
@@ -117,25 +118,40 @@ fn install_image_fast_pipeline(
 #[test]
 fn bind_group_layout_includes_plain_image_binding_6() {
     let classic = metallib::uber_bind_entries();
-    assert_eq!(classic.len(), 6);
+    assert_eq!(classic.len(), 7);
     let plain_classic = classic
         .iter()
         .find(|e| e.binding == 6)
         .expect("classic uber bind layout must expose binding 6 (images_plain)");
-    assert_eq!(plain_classic.visibility, wgpu::ShaderStages::FRAGMENT);
+    assert_eq!(plain_classic.visibility, rune_gpu::ShaderStages::FRAGMENT);
     assert_eq!(
         plain_classic.ty,
-        wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension: wgpu::TextureViewDimension::D2,
+        rune_gpu::BindingType::Texture {
+            sample_type: rune_gpu::TextureSampleType::Float { filterable: true },
+            view_dimension: rune_gpu::TextureViewDimension::D2,
             multisampled: false,
         }
     );
 
+    let spatial_classic = classic
+        .iter()
+        .find(|e| e.binding == 7)
+        .expect("classic uber bind layout must expose binding 7 (spatial)");
+    assert_eq!(spatial_classic.visibility, rune_gpu::ShaderStages::VERTEX_FRAGMENT);
+    assert_eq!(
+        spatial_classic.ty,
+        rune_gpu::BindingType::Buffer {
+            ty: rune_gpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: std::num::NonZeroU64::new(rune_paint::SPATIAL_TABLE_BYTES as u64),
+        }
+    );
+
     let windfoil = variant::windfoil_bind_entries();
-    assert_eq!(windfoil.len(), 7);
+    assert_eq!(windfoil.len(), 8);
     assert!(windfoil.iter().any(|e| e.binding == 5));
     assert!(windfoil.iter().any(|e| e.binding == 6 && e.ty == plain_classic.ty));
+    assert!(windfoil.iter().any(|e| e.binding == 7 && e.ty == spatial_classic.ty));
 }
 
 #[test]
@@ -386,7 +402,7 @@ fn plain_view_gpu_srgb_and_linear_equivalence_across_all_image_modes() {
         .expect("cpu_boot paints srgb parity scene");
 
     let draw_with = |ren: &mut Renderer,
-                     format: wgpu::TextureFormat,
+                     format: rune_gpu::TextureFormat,
                      size: (u32, u32),
                      disable_plain: bool,
                      use_image_fast: bool,

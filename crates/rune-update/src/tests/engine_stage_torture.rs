@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(all(feature = "tar-zst", feature = "delta", feature = "packaging"))]
-use sha2::{Digest as _, Sha256};
+use rune_sha::Sha256;
 
 use crate::apply::{
     LinuxApplyArgs, MacosApplyArgs, WindowsApplyArgs, build_linux_apply_argv,
@@ -27,7 +27,7 @@ use crate::model::Checksum;
 
 #[cfg(all(feature = "tar-zst", feature = "delta", feature = "packaging"))]
 fn sha256_of(bytes: &[u8]) -> Checksum {
-    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    let digest: [u8; 32] = Sha256::digest(bytes);
     Checksum::Sha256(digest)
 }
 
@@ -236,15 +236,15 @@ fn engine_stage_candidate_chaining_from_version_streaming_and_verified_fallback(
     .unwrap();
 
     // Inject `from_version: "1.0.0"` on the second patch to test from_version fallback matching.
-    let mut doc: serde_json::Value = serde_json::from_str(&manifest_json).unwrap();
+    let mut doc: rune_json::Value = rune_json::parse_owned(&manifest_json).unwrap();
     doc["release"]["targets"]["linux-x64-zst"]["patches"][1]["from_version"] =
-        serde_json::json!("1.0.0");
+        rune_json::Value::from("1.0.0");
     srv.route(
         "/release/acme/desktop/stable.json",
         FaultBehavior::Normal {
             status: 200,
             headers: Vec::new(),
-            body: doc.to_string().into_bytes(),
+            body: rune_json::to_vec(&doc).unwrap(),
         },
     );
 
@@ -632,26 +632,26 @@ fn win_install_checked_path_for_accepted_artifacts_and_allowed_existing_exes() {
     assert!(checked_path_for(&spec, &clean_install).is_ok());
 
     // 3. has_receipt accepts legacy artifact listed in `spec.accepted_artifacts` and rejects unknown.
-    let receipt_v1 = serde_json::json!({
+    let receipt_v1 = rune_json::json!({
         "app": "acme",
         "artifact": "desktop-v1",
         "channel": "beta",
         "method": "direct",
-        "root": clean_install.to_string_lossy(),
+        "root": clean_install.to_string_lossy().into_owned(),
     });
-    std::fs::write(clean_install.join("install.json"), receipt_v1.to_string()).unwrap();
+    std::fs::write(clean_install.join("install.json"), rune_json::to_vec(&receipt_v1).unwrap()).unwrap();
     assert!(
         has_receipt(&spec, &clean_install),
         "accepted_artifacts entry must validate"
     );
-    let receipt_bad = serde_json::json!({
+    let receipt_bad = rune_json::json!({
         "app": "acme",
         "artifact": "other-artifact",
         "channel": "beta",
         "method": "direct",
-        "root": clean_install.to_string_lossy(),
+        "root": clean_install.to_string_lossy().into_owned(),
     });
-    std::fs::write(clean_install.join("install.json"), receipt_bad.to_string()).unwrap();
+    std::fs::write(clean_install.join("install.json"), rune_json::to_vec(&receipt_bad).unwrap()).unwrap();
     assert!(!has_receipt(&spec, &clean_install));
 
     // 4. check_install_contents allows non-empty directory containing an `allowed_existing_exes` entry.
@@ -669,4 +669,61 @@ fn win_install_checked_path_for_accepted_artifacts_and_allowed_existing_exes() {
     );
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn parse_optional_u64_env_handles_absent_zero_and_valid_values() {
+    use std::ffi::OsStr;
+
+    use crate::apply::parse_optional_u64_env;
+
+    assert_eq!(parse_optional_u64_env(None, true), None);
+    assert_eq!(parse_optional_u64_env(Some(OsStr::new("")), false), None);
+    assert_eq!(parse_optional_u64_env(Some(OsStr::new("   ")), true), None);
+    assert_eq!(parse_optional_u64_env(Some(OsStr::new("abc")), false), None);
+    assert_eq!(parse_optional_u64_env(Some(OsStr::new("-1")), false), None);
+    assert_eq!(parse_optional_u64_env(Some(OsStr::new("0")), true), None);
+    assert_eq!(parse_optional_u64_env(Some(OsStr::new("0")), false), Some(0));
+    assert_eq!(
+        parse_optional_u64_env(Some(OsStr::new(" 1700000000123456 ")), true),
+        Some(1_700_000_000_123_456)
+    );
+}
+
+#[test]
+fn resolve_click_epoch_us_consumes_env_override_once() {
+    use std::sync::atomic::AtomicBool;
+
+    use crate::apply::resolve_click_epoch_us_with;
+
+    let consumed = AtomicBool::new(false);
+    let mut env_reads = 0usize;
+    let first = resolve_click_epoch_us_with(
+        &consumed,
+        || {
+            env_reads += 1;
+            Some(1_700_000_000_111_222)
+        },
+        || 2_000_000_000_000_000,
+    );
+    let second = resolve_click_epoch_us_with(
+        &consumed,
+        || {
+            env_reads += 1;
+            Some(1_700_000_000_111_222)
+        },
+        || 2_000_000_000_000_000,
+    );
+    assert_eq!(first, Some(1_700_000_000_111_222));
+    assert_eq!(second, Some(2_000_000_000_000_000));
+    assert_eq!(env_reads, 1);
+
+    assert_eq!(
+        resolve_click_epoch_us_with(&AtomicBool::new(false), || None, || 42),
+        Some(42)
+    );
+    assert_eq!(
+        resolve_click_epoch_us_with(&AtomicBool::new(false), || None, || 0),
+        None
+    );
 }

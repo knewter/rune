@@ -390,12 +390,12 @@ fn font_epoch_bump_and_dpi_resize_transitions_fail_closed_and_recover_cleanly() 
     if rt_cand.core().commit.layout.supports_subtree_layout() {
         let epoch_before = rt_cand.text.text_epoch();
         rt_cand.arm_remount_mid_pass_epoch_bump();
-        let ja = parley::fontique::Language::parse("ja").ok();
+        let ja = crate::text::Language::parse("ja").ok();
         if !rt_ref.core_mut().text.set_language(ja) {
             let _ = rt_ref
                 .core_mut()
                 .text
-                .set_language(parley::fontique::Language::parse("ko").ok());
+                .set_language(crate::text::Language::parse("ko").ok());
         }
         rt_ref.core_mut().commit.text_epoch = rt_ref.text.text_epoch();
         for n in &mut rt_ref.core_mut().tree.nodes {
@@ -497,9 +497,9 @@ fn multi_pass_solver_and_placement_telemetry_sums_all_passes_preserving_layout_n
     assert_eq!(rt.stats.layout_nodes, total);
     assert_eq!(rt.stats.layout_total_nodes, total);
     assert_eq!(rt.stats.layout_commit_kind, Some("rebuild"));
-    assert_eq!(rt.stats.layout_placed_nodes, total * 2);
+    // The second placement pass only re-places the single clamped `clamped-pop` overlay node.
+    assert_eq!(rt.stats.layout_placed_nodes, total + 1);
     assert_eq!(rt.stats.layout_text_visited_nodes, 1);
-    #[cfg(not(feature = "baseline-taffy"))]
     assert!(rt.stats.layout_solver_visits > total);
 }
 
@@ -615,7 +615,11 @@ fn untouched_sibling_virtual_list_and_settled_items_admit_bounded_remount_with_e
     rt_ref.set_remount_layout_boundary(false);
     rt_cand.frame(0.0);
     rt_ref.frame(0.0);
-    while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+    while rt_cand.frame(DT)
+        | rt_ref.frame(DT)
+        | rt_cand.wake_deadline().is_some()
+        | rt_ref.wake_deadline().is_some()
+    {}
 
     rt_cand.stats.bounded_remounts = 0;
     rt_cand.stats.remount_blocked_multi_or_items = 0;

@@ -15,14 +15,18 @@ use rune_headless::split_drag::{SplitKeyConfig, SplitKeyOutcome, step_key};
 use super::narrow::{
     NarrowToggleCtx, ResizePolicy, apply_main_min_resize, apply_narrow_toggle,
 };
+use crate::shell::pane::Peek;
 use super::{
     DEFAULT_INSPECTOR_GRIP_LABEL, DEFAULT_SIDEBAR_GRIP_LABEL, GRIP, GripStep, Pane, PaneMotion,
-    PaneState, Peek, PeekHover, SidebarPeek, grip_direction,
+    PaneState, PeekHover, SidebarPeek, grip_direction,
 };
-use crate::Kit;
+use crate::{FocusRingMetrics, Kit};
 
 /// Type-erased mutable projection to a pane's [`PaneState`] inside the app's state.
 pub(super) type ErasedPaneAccess = Rc<dyn for<'a> Fn(StateAccess<'a>) -> &'a mut PaneState>;
+
+/// Type-erased callback fired after a pane's width changes via user resize interaction.
+pub(super) type ErasedWidthHandler = Rc<dyn Fn(StateAccess<'_>, f32, &mut Tx)>;
 
 /// Wraps a typed pane accessor in a non-generic [`ErasedPaneAccess`] so `SplitView` handlers can
 /// coordinate sidebar and inspector states regardless of registration order.
@@ -30,6 +34,13 @@ pub(super) fn erase_access<S: 'static>(
     access: impl for<'a> Fn(&'a mut S) -> &'a mut PaneState + 'static,
 ) -> ErasedPaneAccess {
     Rc::new(move |s: StateAccess<'_>| access(s.downcast::<S>()))
+}
+
+/// Wraps a typed width-change callback in a non-generic [`ErasedWidthHandler`].
+pub(super) fn erase_width_handler<S: 'static>(
+    f: impl Fn(&mut S, f32, &mut Tx) + 'static,
+) -> ErasedWidthHandler {
+    Rc::new(move |s: StateAccess<'_>, width: f32, tx: &mut Tx| f(s.downcast::<S>(), width, tx))
 }
 
 /// Optional `main_min_width` context passed into a pane's resize grip handlers.
@@ -66,6 +77,13 @@ pub(super) struct Dock<'a> {
     pub(super) grip: GripStep,
     pub(super) sidebar_grip_label: Option<&'a str>,
     pub(super) inspector_grip_label: Option<&'a str>,
+    pub(super) sidebar_region_label: Option<&'a str>,
+    pub(super) inspector_region_label: Option<&'a str>,
+    pub(super) main_pane_key: &'a str,
+    pub(super) sidebar_grip_key: &'a str,
+    pub(super) inspector_grip_key: &'a str,
+    pub(super) sidebar_toggle_key: &'a str,
+    pub(super) surface_bg: Color,
 }
 
 /// How one pane holds its contents.
@@ -77,6 +95,7 @@ pub(super) struct Contents {
     pub(super) hold: Option<Box<dyn FnOnce(El) -> El>>,
     pub(super) effective_open: bool,
     pub(super) narrow: NarrowResizeCfg,
+    pub(super) on_width_change: Option<ErasedWidthHandler>,
 }
 
 /// Attaches the sidebar toggle button's press handler, honoring `main_min_width` and
@@ -171,11 +190,18 @@ fn bind_grip(
     leading: bool,
     step: GripStep,
     narrow: NarrowResizeCfg,
+    on_width_change: Option<ErasedWidthHandler>,
 ) -> El {
     let (a_drag, a_dbl, a_step, a_val) =
         (Rc::clone(&access), Rc::clone(&access), Rc::clone(&access), Rc::clone(&access));
     let (n_drag, n_dbl, n_step, n_val) =
         (narrow.clone(), narrow.clone(), narrow.clone(), narrow.clone());
+    let (cb_drag, cb_dbl, cb_step, cb_val) = (
+        on_width_change.as_ref().map(Rc::clone),
+        on_width_change.as_ref().map(Rc::clone),
+        on_width_change.as_ref().map(Rc::clone),
+        on_width_change.as_ref().map(Rc::clone),
+    );
     let mut e = e
         .on_drag_handler(DragHandler::from_erased(
             move |mut s: StateAccess<'_>, d: &mut Drag, tx: &mut Tx| match d.phase {
@@ -204,11 +230,11 @@ fn bind_grip(
                             a_drag(s.reborrow()).note_collapsed_other();
                         }
                     }
+                    let after = {
+                        let p = a_drag(s.reborrow());
+                        (p.width(), p.is_open(), p.is_peeking())
+                    };
                     let changed = if n_drag.main_min.is_some() {
-                        let after = {
-                            let p = a_drag(s);
-                            (p.width(), p.is_open(), p.is_peeking())
-                        };
                         after != before || collapsed_now
                     } else {
                         moved
@@ -218,43 +244,82 @@ fn bind_grip(
                     } else {
                         tx.live_only();
                     }
+                    if (after.0 - before.0).abs() > f32::EPSILON
+                        && let Some(cb) = &cb_drag
+                    {
+                        cb(s, after.0, tx);
+                    }
                 }
                 Phase::Up => {
+                    let before_w = a_drag(s.reborrow()).width();
                     let restore_other = a_drag(s.reborrow()).release_grip(d.cancelled());
                     if restore_other && let Some(other) = &n_drag.other {
-                        other(s).set_open(true);
+                        other(s.reborrow()).set_open(true);
+                    }
+                    let after_w = a_drag(s.reborrow()).width();
+                    if (after_w - before_w).abs() > f32::EPSILON
+                        && let Some(cb) = &cb_drag
+                    {
+                        cb(s, after_w, tx);
                     }
                 }
             },
         ))
-        .on_double_press(TxHandler::from_erased(move |mut s: StateAccess<'_>, _: &mut Tx| {
+        .on_double_press(TxHandler::from_erased(move |mut s: StateAccess<'_>, tx: &mut Tx| {
+            let before_w = a_dbl(s.reborrow()).width();
             a_dbl(s.reborrow()).reset_width();
             if let Some(policy) = n_dbl.policy(leading) {
-                apply_main_min_resize(s, &a_dbl, n_dbl.other.as_ref(), policy);
+                apply_main_min_resize(s.reborrow(), &a_dbl, n_dbl.other.as_ref(), policy);
+            }
+            let after_w = a_dbl(s.reborrow()).width();
+            if (after_w - before_w).abs() > f32::EPSILON
+                && let Some(cb) = &cb_dbl
+            {
+                cb(s, after_w, tx);
             }
         }))
         .on_step_handler(StepHandler::from_erased(
-            move |mut s: StateAccess<'_>, steps: i32, _: &mut Tx| {
-                {
+            move |mut s: StateAccess<'_>, steps: i32, tx: &mut Tx| {
+                let before_w = {
                     let p = a_step(s.reborrow());
-                    p.set_width(p.width() + steps as f32 * step.fine);
-                }
+                    let b = p.width();
+                    p.set_width(b + steps as f32 * step.fine);
+                    b
+                };
                 if let Some(policy) = n_step.policy(leading) {
-                    apply_main_min_resize(s, &a_step, n_step.other.as_ref(), policy);
+                    apply_main_min_resize(s.reborrow(), &a_step, n_step.other.as_ref(), policy);
+                }
+                let after_w = a_step(s.reborrow()).width();
+                if (after_w - before_w).abs() > f32::EPSILON
+                    && let Some(cb) = &cb_step
+                {
+                    cb(s, after_w, tx);
                 }
             },
         ))
         .on_set_value_handler(ValueHandler::from_erased(
-            move |mut s: StateAccess<'_>, value: f64, _: &mut Tx| {
-                a_val(s.reborrow()).set_width(value as f32);
+            move |mut s: StateAccess<'_>, value: f64, tx: &mut Tx| {
+                let before_w = {
+                    let p = a_val(s.reborrow());
+                    let b = p.width();
+                    p.set_width(value as f32);
+                    b
+                };
                 if let Some(policy) = n_val.policy(leading) {
-                    apply_main_min_resize(s, &a_val, n_val.other.as_ref(), policy);
+                    apply_main_min_resize(s.reborrow(), &a_val, n_val.other.as_ref(), policy);
+                }
+                let after_w = a_val(s.reborrow()).width();
+                if (after_w - before_w).abs() > f32::EPSILON
+                    && let Some(cb) = &cb_val
+                {
+                    cb(s, after_w, tx);
                 }
             },
         ));
     if step.tab_stop {
         let a_key = access;
         let n_key = narrow;
+        let cb_key = on_width_change;
         e = e.on_key_handler(KeyHandler::from_erased(
             move |mut s: StateAccess<'_>, ev: &KeyEvent, tx: &mut Tx| {
                 let before = {
@@ -303,11 +368,16 @@ fn bind_grip(
                     );
                 }
                 let after = {
-                    let p = a_key(s);
+                    let p = a_key(s.reborrow());
                     (p.width(), p.is_open(), p.is_peeking())
                 };
                 if after == before && !collapsed {
                     tx.live_only();
+                }
+                if (after.0 - before.0).abs() > f32::EPSILON
+                    && let Some(cb) = &cb_key
+                {
+                    cb(s, after.0, tx);
                 }
                 true
             },
@@ -319,7 +389,7 @@ fn bind_grip(
 /// The pane's slot: its width springs between 0 and the pane's width while the content keeps
 /// its full width, clipped, pinned to the leading edge (or the trailing one, sliding). The
 /// content fades as the motion says. A peeking sidebar's content slides out past the slot's
-/// edge, unclipped and raised over the main pane, on a floating surface.
+/// edge, unclipped and ordered above its split siblings, on a floating surface.
 pub(super) fn dock(d: &Dock, key: &str, p: Pane, leading: bool, content: Contents) -> El {
     let (k, spring) = (d.k, d.spring);
     let s = p.state;
@@ -375,15 +445,12 @@ pub(super) fn dock(d: &Dock, key: &str, p: Pane, leading: bool, content: Content
         let surface = el()
             .key("pane-surface")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .fill(k.c.bg_deep)
+            .fill(d.surface_bg)
             .opacity(if shown { 1.0 } else { 0.0 })
             .opacity_motion(surface_motion)
             // Its size only changes while it's hidden (a resize of the open pane).
             .motion(Spring::NONE);
         body = body.offset(x, 0.0).offset_motion(slide).child(k.elevate(surface, &k.elevation.floating));
-    }
-    if floating {
-        body = body.raise();
     }
     if let Some(hold) = content.hold {
         body = hold(body);
@@ -392,15 +459,22 @@ pub(super) fn dock(d: &Dock, key: &str, p: Pane, leading: bool, content: Content
         .children(content.band)
         .child(col().key("pane-body").w_full().grow(1.0).min_h(0.0).child(p.content.w_full().h_full()));
     let shown_w = if open { w } else { 0.0 };
+    let region_label = if leading {
+        d.sidebar_region_label.unwrap_or("Sidebar")
+    } else {
+        d.inspector_region_label.unwrap_or("Inspector")
+    };
     let mut slot = el()
         .key(key)
         .role("region")
-        .label(if leading { "Sidebar" } else { "Inspector" })
+        .label(region_label)
         .w(shown_w)
         .h_full()
         .motion(spring)
         .child(body);
-    if !floating {
+    if floating {
+        slot = slot.paint_order(1);
+    } else {
         slot = slot.clip_soft(0.0);
     }
     if !open && !floating && !s.is_resizing() {
@@ -411,11 +485,11 @@ pub(super) fn dock(d: &Dock, key: &str, p: Pane, leading: bool, content: Content
         if leading {
             slot = slot
                 .child(el().key("pane-open-main").size(0.0, 0.0).a11y_hidden().transition(instant).focus_return("main-column"))
-                .child(el().key("pane-open").size(0.0, 0.0).a11y_hidden().transition(instant).focus_return("sidebar-toggle"));
+                .child(el().key("pane-open").size(0.0, 0.0).a11y_hidden().transition(instant).focus_return(d.sidebar_toggle_key));
         } else {
             slot = slot
-                .child(el().key("pane-open").size(0.0, 0.0).a11y_hidden().transition(instant).focus_return("sidebar-toggle"))
-                .child(el().key("pane-open-main").size(0.0, 0.0).a11y_hidden().transition(instant).focus_return("main-pane"));
+                .child(el().key("pane-open").size(0.0, 0.0).a11y_hidden().transition(instant).focus_return(d.sidebar_toggle_key))
+                .child(el().key("pane-open-main").size(0.0, 0.0).a11y_hidden().transition(instant).focus_return(d.main_pane_key));
         }
     }
     if open || s.is_resizing() {
@@ -424,8 +498,9 @@ pub(super) fn dock(d: &Dock, key: &str, p: Pane, leading: bool, content: Content
         } else {
             d.inspector_grip_label.unwrap_or(DEFAULT_INSPECTOR_GRIP_LABEL)
         };
+        let grip_key = if leading { d.sidebar_grip_key } else { d.inspector_grip_key };
         let mut grip = el()
-            .key(if leading { "sidebar-grip" } else { "inspector-grip" })
+            .key(grip_key)
             .role("separator")
             .label(grip_label)
             // Its value is the pane's width; a reader's increment and decrement step it.
@@ -440,13 +515,11 @@ pub(super) fn dock(d: &Dock, key: &str, p: Pane, leading: bool, content: Content
         } else {
             grip.pin(Some(0.0), Some(0.0), None, Some(0.0))
         };
-        if floating {
-            grip = grip.raise();
-        }
-        grip = bind_grip(grip, p.access, leading, d.grip, content.narrow);
+        grip = bind_grip(grip, p.access, leading, d.grip, content.narrow, content.on_width_change);
         grip = if d.grip.tab_stop {
             // Inset inside the 6pt grip so the pane's clip_soft(0.0) never trims the ring.
-            grip.focusable(true).focus_ring(2.0, -2.0, k.c.border_focus)
+            let fr = k.focus_ring_metrics_or(FocusRingMetrics::inset(2.0));
+            grip.focusable(true).focus_ring(fr.width, fr.offset, k.c.border_focus)
         } else {
             // Not a Tab stop by default: AppKit's dividers aren't either.
             grip.opacity(0.02).focusable(false)

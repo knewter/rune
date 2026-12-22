@@ -66,11 +66,16 @@ fn physical_keys_and_their_releases_can_be_live_only() {
     assert_eq!((rt.stats.commits - before, rt.frame.live_only_skips), (0, 2), "on_key, then on_key_up");
     assert_eq!(camera_x(&rt), 20.0, "the frames drew both");
 
-    // A key the app declines goes on to Rune's own handling and commits as before.
+    // A key the app declines goes on to Rune's own handling; Tab onto a non-input control
+    // moves focus locally via KeyOutcome::Local without running a view commit.
     let (ev, fallback) = key(PhysicalKeyCode::Tab, Key::Tab, true);
     rt.physical_with_fallback(ev, fallback);
     rt.frame(1.0 / 120.0);
-    assert_eq!(rt.stats.commits - before, 1);
+    assert_eq!(rt.stats.commits - before, 0);
+    assert!(
+        rt.elements().into_iter().any(|e| e.key.as_deref() == Some("recorder") && e.focused),
+        "declined Tab must still move focus to recorder"
+    );
 }
 
 #[test]
@@ -206,7 +211,7 @@ fn debug_check_does_not_blame_live_only_for_layout_feedback_before_a_key() {
     // forces the queue's mid-frame commit rather than the final commit.
     rt.tree.nodes[0].handlers.on_layout = Some(Rc::new(|s, _, _| s.cast::<S>().unwrap().count += 1));
     rt.core_mut().nodes_replaced();
-    rt.frame.queue.push(Action::Layout(rt.tree.nodes[0].path.to_string(), [0.0; 4]));
+    rt.frame.queue.push(Action::Layout(rt.tree.nodes[0].path.clone(), [0.0; 4]));
     rt.key_up(KeyEvent { key: Key::Right, mods: Mods::default() });
     rt.key(KeyEvent { key: Key::Left, mods: Mods::default() });
     rt.frame(0.0);

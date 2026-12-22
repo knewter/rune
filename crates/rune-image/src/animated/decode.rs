@@ -1,5 +1,5 @@
 //! Rust decoding of animated GIF, WebP and PNG (APNG) into eager frames, or frame 0 plus a
-//! streamed `StreamMotion` on native, using direct format crates (`gif`, `image-webp`, `png`)
+//! streamed `StreamMotion` on native, using first-party format crates (`rune-codecs`, `rune-webp`)
 //! without `dep:image`.
 
 use std::sync::Arc;
@@ -11,8 +11,8 @@ use super::{AnimatedDecode, BUDGET, Kind, Motion, eager_frame_bytes, fits_eager_
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::Mip;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use crate::mips::{build_mip0, mip_chain_eager};
-use crate::mips::{maybe_downsample_rgba_with_max_source, mip_chain_with_options};
+use crate::mips::{build_mip0_owned_alive, mip_chain_eager};
+use crate::mips::{maybe_downsample_rgba_with_max_source, mip_chain_from_owned_alive};
 use crate::{ColorGamut, Decoded, ImageError, ImageLimits, MipChain, icc, scaled_dimensions};
 
 fn sniff(bytes: &[u8]) -> Option<Kind> {
@@ -85,7 +85,7 @@ fn decode_frame_chain(
         max_px,
         max_source_side,
     )?;
-    Ok(mip_chain_with_options(w, h, &raw, None, ColorGamut::Srgb, limits.mips())?.mips)
+    Ok(mip_chain_from_owned_alive(w, h, raw, None, ColorGamut::Srgb, limits.mips(), &|| true).expect("always alive")?.mips)
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -107,7 +107,7 @@ pub(crate) fn decode_frame_mips(
         max_source_side,
     )?;
     if !limits.mips() {
-        let (mip0, _) = build_mip0(w, h, &raw)?;
+        let (mip0, _) = build_mip0_owned_alive(w, h, raw, &|| true).expect("always alive")?;
         return Ok(vec![mip0]);
     }
     mip_chain_eager(w, h, &raw)
@@ -126,26 +126,128 @@ pub(crate) enum AnimatedFirstFrame {
 /// RGBA8 without building a premultiplied mip chain or decoding later frames.
 pub(crate) fn decode_first_frame_rgba(bytes: &[u8], limits: ImageLimits) -> AnimatedFirstFrame {
     let Some(kind) = sniff(bytes) else { return AnimatedFirstFrame::NotAnimated; };
-    let shared: Arc<[u8]> = Arc::from(bytes);
     #[allow(unreachable_patterns)]
-    let (size, icc_profile, orientation, mut frames) = match kind {
+    match kind {
         #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
-        Kind::Gif => match super::frames::GifFrames::open(shared, limits, true) {
-            Ok((f, size, icc, _)) => (size, icc, crate::decode::orient::Orientation::NoTransforms, CodecFrames::Gif(f)),
-            Err(_) => return AnimatedFirstFrame::NotAnimated,
-        },
+        Kind::Gif => {
+            let Ok((frames, size, icc, _)) =
+                super::frames::GifFrames::open(Arc::from(bytes), limits, true)
+            else {
+                return AnimatedFirstFrame::NotAnimated;
+            };
+            decode_first_iter_frame(
+                CodecFrames::Gif(frames),
+                size,
+                icc,
+                None,
+                crate::decode::orient::Orientation::NoTransforms,
+                limits,
+            )
+        }
         #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
-        Kind::WebP => match super::frames::WebPFrames::open(shared, limits, true) {
-            Ok(Some((f, size, icc, orient, _))) => (size, icc, orient, CodecFrames::WebP(f)),
-            Ok(None) | Err(_) => return AnimatedFirstFrame::NotAnimated,
-        },
+        Kind::WebP => decode_webp_first_frame(bytes, limits),
         #[cfg(feature = "png")]
-        Kind::Png => match super::frames::ApngFrames::open(shared, limits, true) {
-            Ok(Some((f, size, icc, orient, _))) => (size, icc, orient, CodecFrames::Apng(f)),
-            Ok(None) | Err(_) => return AnimatedFirstFrame::NotAnimated,
-        },
-        _ => return AnimatedFirstFrame::NotAnimated,
+        Kind::Png => {
+            if !has_png_actl(bytes) {
+                return AnimatedFirstFrame::NotAnimated;
+            }
+            let Ok(Some((frames, size, icc, orient, _))) = super::frames::ApngFrames::open(
+                Arc::from(bytes),
+                limits.with_first_frame_only(true),
+                true,
+            ) else {
+                return AnimatedFirstFrame::NotAnimated;
+            };
+            decode_first_iter_frame(
+                CodecFrames::Apng(frames),
+                size,
+                icc,
+                Some(bytes),
+                orient,
+                limits,
+            )
+        }
+        _ => AnimatedFirstFrame::NotAnimated,
+    }
+}
+
+/// Returns `true` when `bytes` begins with an extended WebP `VP8X` header (at least 30 bytes)
+/// whose animation flag (`0x02`) is set, without copying the payload.
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
+pub(super) fn has_vp8x_anim(bytes: &[u8]) -> bool {
+    bytes.len() >= 30
+        && &bytes[..4] == b"RIFF"
+        && &bytes[8..12] == b"WEBP"
+        && &bytes[12..16] == b"VP8X"
+        && (bytes[20] & 0x02) != 0
+}
+
+/// Returns `true` when PNG `bytes` carries a complete `acTL` chunk before the first `IDAT` or
+/// `IEND` chunk, without copying or decompressing the payload.
+#[cfg(feature = "png")]
+pub(super) fn has_png_actl(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return false;
+    }
+    let mut pos = 8usize;
+    while let Some(hdr_end) = pos.checked_add(8).filter(|&e| e <= bytes.len()) {
+        let len =
+            u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                as usize;
+        let kind = &bytes[pos + 4..hdr_end];
+        let Some(next) = hdr_end
+            .checked_add(len)
+            .and_then(|e| e.checked_add(4))
+            .filter(|&n| n <= bytes.len())
+        else {
+            return false;
+        };
+        if kind == b"acTL" {
+            return true;
+        }
+        if kind == b"IDAT" || kind == b"IEND" {
+            return false;
+        }
+        pos = next;
+    }
+    false
+}
+
+fn finish_first_frame_rgba(
+    size: (u32, u32),
+    mut raw: Vec<u8>,
+    icc_profile: Option<&[u8]>,
+    cicp: Option<ColorGamut>,
+    orientation: crate::decode::orient::Orientation,
+    limits: ImageLimits,
+) -> AnimatedFirstFrame {
+    let (fw, fh) = size;
+    if !limits.source_fits_alloc(fw, fh, 4) {
+        return AnimatedFirstFrame::Done(Err(too_large()));
+    }
+    let gamut = icc::apply_rgba(icc_profile, cicp, &mut raw);
+    let (fw, fh, raw) = match orientation.apply_rgba(fw, fh, raw) {
+        Ok(v) => v,
+        Err(e) => return AnimatedFirstFrame::Done(Err(e)),
     };
+    if !limits.source_fits_alloc(fw, fh, 4) {
+        return AnimatedFirstFrame::Done(Err(too_large()));
+    }
+    AnimatedFirstFrame::Done(Ok((fw, fh, raw, gamut)))
+}
+
+#[cfg(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif")
+))]
+fn decode_first_iter_frame(
+    mut frames: CodecFrames,
+    size: (u32, u32),
+    icc_profile: Option<Vec<u8>>,
+    cicp_bytes: Option<&[u8]>,
+    orientation: crate::decode::orient::Orientation,
+    limits: ImageLimits,
+) -> AnimatedFirstFrame {
     let (w, h) = size;
     if !limits.source_fits_alloc(w, h, 4) {
         return AnimatedFirstFrame::Done(Err(too_large()));
@@ -155,21 +257,55 @@ pub(crate) fn decode_first_frame_rgba(bytes: &[u8], limits: ImageLimits) -> Anim
         Some(Err(e)) => return AnimatedFirstFrame::Done(Err(e)),
         None => return AnimatedFirstFrame::NotAnimated,
     };
-    let (fw, fh) = (first.width, first.height);
-    if !limits.source_fits_alloc(fw, fh, 4) {
-        return AnimatedFirstFrame::Done(Err(too_large()));
+    let cicp = cicp_bytes.and_then(icc::png_cicp_gamut);
+    finish_first_frame_rgba(
+        (first.width, first.height),
+        first.rgba,
+        icc_profile.as_deref(),
+        cicp,
+        orientation,
+        limits,
+    )
+}
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
+fn decode_webp_first_frame(bytes: &[u8], limits: ImageLimits) -> AnimatedFirstFrame {
+    if !has_vp8x_anim(bytes) {
+        return AnimatedFirstFrame::NotAnimated;
     }
-    let mut raw = first.rgba;
-    let cicp = if kind == Kind::Png { icc::png_cicp_gamut(bytes) } else { None };
-    let gamut = icc::apply_rgba(icc_profile.as_deref(), cicp, &mut raw);
-    let (fw, fh, raw) = match orientation.apply_rgba(fw, fh, raw) {
-        Ok(v) => v,
-        Err(e) => return AnimatedFirstFrame::Done(Err(e)),
+    let max_side = limits.max_source_side();
+    let max_pixels = limits.max_source_pixels();
+    let max_alloc = limits.max_source_alloc();
+    if max_alloc == 0 {
+        return AnimatedFirstFrame::NotAnimated;
+    }
+    let webp_limits = super::frames::webp_decode_limits(max_side, max_pixels, max_alloc);
+    let Ok(info) = rune_webp::decode_info(bytes, webp_limits) else {
+        return AnimatedFirstFrame::NotAnimated;
     };
-    if !limits.source_fits_alloc(fw, fh, 4) {
+    if !info.is_animated {
+        return AnimatedFirstFrame::NotAnimated;
+    }
+    let (w, h) = info.dimensions();
+    if w == 0 || h == 0 || w > max_side || h > max_side {
+        return AnimatedFirstFrame::NotAnimated;
+    }
+    if !limits.source_fits_alloc(w, h, 4) {
         return AnimatedFirstFrame::Done(Err(too_large()));
     }
-    AnimatedFirstFrame::Done(Ok((fw, fh, raw, gamut)))
+    let mut orientation = info
+        .exif
+        .as_deref()
+        .and_then(crate::decode::orient::Orientation::from_exif_chunk)
+        .unwrap_or(crate::decode::orient::Orientation::NoTransforms);
+    if orientation == crate::decode::orient::Orientation::NoTransforms {
+        orientation = crate::scaled::webp_exif_orientation(bytes);
+    }
+    let raw = match rune_webp::decode_first_frame_rgba8(bytes, [0, 0, 0, 0], webp_limits) {
+        Ok(raw) => raw,
+        Err(e) => return AnimatedFirstFrame::Done(Err(super::frames::map_webp_err(e))),
+    };
+    finish_first_frame_rgba((w, h), raw, info.icc_profile.as_deref(), None, orientation, limits)
 }
 
 /// The size refusal [`decode_with_limits`] returns, outlined off it.

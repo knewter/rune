@@ -14,8 +14,6 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use serde::{Deserialize, Serialize};
-
 use crate::store::{InstalledRelease, UpdateStore};
 
 pub const INSTALLED_RECEIPT: &str = "installed-bundle.json";
@@ -221,7 +219,7 @@ pub fn sweep_swap_leftovers(app: &Path) {
 }
 
 /// Persisted `installed-bundle.json` receipt (`v1`-compatible schema).
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstalledBundle {
     pub version: String,
     pub sha256: String,
@@ -241,28 +239,33 @@ pub struct StagedMeta {
 }
 
 /// Persisted `staged-bundle.json` receipt (`v1`-compatible schema).
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StagedBundle {
     pub version: String,
     pub sha256: String,
     pub dir: String,
     /// Optional target-volume staging root (e.g. `.{bundle_slug}.updates-<uid>` or legacy
     /// `.OpenCode-Rune.updates-<uid>`) when the bundle lives on a different volume than `updates`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
+    pub channel: Option<String>,
     pub exe_dev: u64,
     pub exe_ino: u64,
-    #[serde(default)]
     pub exe_size: u64,
-    #[serde(default)]
     pub exe_ctime_nsec: i64,
-    #[serde(default)]
     pub app_dev: u64,
-    #[serde(default)]
     pub app_ino: u64,
 }
 
 impl StagedBundle {
+    /// Returns `true` when this receipt is compatible with `active_channel` (accepting legacy
+    /// receipts with `channel: None` and refusing any receipt tagged for a different channel).
+    pub fn matches_channel(&self, active_channel: &str) -> bool {
+        match self.channel.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => true,
+            Some(ch) => ch == active_channel.trim(),
+        }
+    }
+
     /// Returns full O(1) verification metadata, or `None` for pre-O(1) `v1` receipts where
     /// `app_ino == 0` or `exe_size == 0` (triggering full `verify_bundle`).
     pub fn meta(&self) -> Option<StagedMeta> {
@@ -291,14 +294,19 @@ impl StagedBundle {
 }
 
 /// Persisted `apply-error.json` receipt (`v1 <-> v2` backward-compatible).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ApplyError {
     pub version: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
-    #[serde(default)]
     pub kind: crate::store::ApplyFailureKind,
     pub message: String,
+}
+
+impl ApplyError {
+    /// Serializes this apply-error receipt to compact UTF-8 JSON.
+    pub fn to_json_string(&self) -> Result<String, String> {
+        crate::json::to_string(self)
+    }
 }
 
 /// Alias matching the cross-platform `ApplyFailure` receipt name.
@@ -363,7 +371,7 @@ fn write_json_atomic(
 
 pub fn read_staged_receipt(updates: &Path) -> Option<StagedBundle> {
     let text = std::fs::read_to_string(updates.join(STAGED_RECEIPT)).ok()?;
-    let r: StagedBundle = serde_json::from_str(&text).ok()?;
+    let r: StagedBundle = crate::json::from_str(&text).ok()?;
     (r.sha256.len() == 64 && is_valid_ready_dir_name(&r.dir, &r.sha256)).then_some(r)
 }
 
@@ -375,14 +383,31 @@ pub fn write_staged_receipt(
     version: &str,
     sha256: &str,
 ) -> Result<(), String> {
+    write_staged_receipt_with_channel(updates, stage_root, dir_name, meta, version, sha256, None)
+}
+
+pub fn write_staged_receipt_with_channel(
+    updates: &Path,
+    stage_root: &Path,
+    dir_name: &str,
+    meta: StagedMeta,
+    version: &str,
+    sha256: &str,
+    channel: Option<&str>,
+) -> Result<(), String> {
     let root = (!same_dir(stage_root, updates))
         .then(|| stage_root.to_str().map(str::to_owned))
         .flatten();
-    let json = serde_json::to_vec(&StagedBundle {
+    let channel = channel
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let json = crate::json::to_vec(&StagedBundle {
         version: version.to_owned(),
         sha256: sha256.to_owned(),
         dir: dir_name.to_owned(),
         root,
+        channel,
         exe_dev: meta.exe_dev,
         exe_ino: meta.exe_ino,
         exe_size: meta.exe_size,
@@ -400,7 +425,7 @@ pub fn clear_staged_receipt(updates: &Path) {
 
 pub fn read_installed_receipt(updates: &Path) -> Option<InstalledBundle> {
     let text = std::fs::read_to_string(updates.join(INSTALLED_RECEIPT)).ok()?;
-    let r: InstalledBundle = serde_json::from_str(&text).ok()?;
+    let r: InstalledBundle = crate::json::from_str(&text).ok()?;
     (r.sha256.len() == 64).then_some(r)
 }
 
@@ -460,7 +485,7 @@ pub fn write_installed_receipt(updates: &Path, placed_exe: &Path, version: &str,
     let Some((dev, ino)) = file_id(placed_exe) else {
         return;
     };
-    let Ok(json) = serde_json::to_vec(&InstalledBundle {
+    let Ok(json) = crate::json::to_vec(&InstalledBundle {
         version: version.to_owned(),
         sha256: sha256.to_owned(),
         dev,
@@ -490,7 +515,7 @@ pub fn record_apply_failure_classified(
     kind: crate::store::ApplyFailureKind,
     message: &str,
 ) {
-    let Ok(json) = serde_json::to_vec(&ApplyError {
+    let Ok(json) = crate::json::to_vec(&ApplyError {
         version: version.to_owned(),
         digest: digest
             .map(str::trim)
@@ -510,7 +535,7 @@ pub fn clear_apply_failure(updates: &Path) {
 
 pub fn peek_apply_failure_info(updates: &Path) -> Option<crate::platform::LastApplyFailure> {
     let text = std::fs::read_to_string(updates.join(APPLY_ERROR_RECEIPT)).ok()?;
-    let r: ApplyError = serde_json::from_str(&text).ok()?;
+    let r: ApplyError = crate::json::from_str(&text).ok()?;
     Some(crate::platform::LastApplyFailure {
         message: format!("Could not install {}: {}", r.version, r.message),
         version: r.version,
@@ -523,7 +548,7 @@ pub fn take_apply_failure_info(updates: &Path) -> Option<crate::platform::LastAp
     let path = updates.join(APPLY_ERROR_RECEIPT);
     let text = std::fs::read_to_string(&path).ok()?;
     std::fs::remove_file(&path).ok();
-    let r: ApplyError = serde_json::from_str(&text).ok()?;
+    let r: ApplyError = crate::json::from_str(&text).ok()?;
     Some(crate::platform::LastApplyFailure {
         message: format!("Could not install {}: {}", r.version, r.message),
         version: r.version,
@@ -607,7 +632,8 @@ pub fn resolve_stage_root(app: &Path, updates_dir: &Path, app_slug: &str) -> Pat
 
 /// O(1) receipt-backed pre-handoff check (zero subprocesses): confirms `ready_dir` is `0700`
 /// user-owned, `(dev, ino, size, ctime_nsec)` matches `expected`, and `Info.plist` (XML or
-/// binary `bplist00`) carries `(expected_bundle_id, expected_version)`.
+/// binary `bplist00`) carries `(expected_bundle_id, expected_version)` under
+/// [`super::bundle::DEFAULT_VERSION_KEY`].
 pub fn verify_quick_stage(
     ready_dir: &Path,
     app: &Path,
@@ -615,6 +641,27 @@ pub fn verify_quick_stage(
     expected: Option<StagedMeta>,
     expected_bundle_id: &str,
     expected_version: &str,
+) -> Result<(), String> {
+    verify_quick_stage_with_key(
+        ready_dir,
+        app,
+        exe_rel,
+        expected,
+        expected_bundle_id,
+        expected_version,
+        super::bundle::DEFAULT_VERSION_KEY,
+    )
+}
+
+/// Like [`verify_quick_stage`], reading the staged bundle version from `version_key`.
+pub fn verify_quick_stage_with_key(
+    ready_dir: &Path,
+    app: &Path,
+    exe_rel: &Path,
+    expected: Option<StagedMeta>,
+    expected_bundle_id: &str,
+    expected_version: &str,
+    version_key: &str,
 ) -> Result<(), String> {
     let Some(expected) = expected else {
         return Err("staged bundle has no O(1) metadata receipt".to_owned());
@@ -630,7 +677,7 @@ pub fn verify_quick_stage(
     if actual != expected {
         return Err("staged bundle inode, size, or ctime changed since verification".to_owned());
     }
-    let (id, version) = super::bundle::read_plist_identity(app)?;
+    let (id, version) = super::bundle::read_plist_identity_with_key(app, version_key)?;
     if id != expected_bundle_id {
         return Err(format!(
             "staged Info.plist bundle ID {id} did not match {expected_bundle_id}"

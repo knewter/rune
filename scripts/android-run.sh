@@ -9,8 +9,11 @@
 #   --minify                     Shrink/optimize DEX with R8 (falls back to d8 if unavailable)
 #   --proguard-rules <file>      Extra R8/ProGuard keep rules file (repeatable)
 #   --compact                    Shorthand enabling --compress-native-libs and --minify
-#   --keep-debug-symbols         Keep DWARF debug symbols in the packaged .so instead of
-#                                stripping the staged copy with llvm-strip --strip-debug
+#   --strip <none|debuginfo|symbols>
+#                                Native .so strip mode for the packaged APK (default: debuginfo;
+#                                symbols runs llvm-strip --strip-all, none keeps symbols)
+#   --keep-debug-symbols         Shorthand for --strip none; keep DWARF debug symbols in the
+#                                packaged .so instead of stripping the staged copy
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -20,6 +23,8 @@ CARGO_PROFILE_ARGS=()
 ABI="x86_64"
 COMPRESS_NATIVE_LIBS=0
 MINIFY=0
+STRIP_MODE=""
+STRIP_SET=0
 KEEP_DEBUG_SYMBOLS=0
 USER_PROGUARD_RULES=()
 EXAMPLE_DIR="examples/android-hello"
@@ -43,6 +48,19 @@ while [ "$#" -gt 0 ]; do
       COMPRESS_NATIVE_LIBS=1
       MINIFY=1
       ;;
+    --strip)
+      if [ "$#" -lt 2 ]; then
+        echo "missing value for --strip" >&2
+        exit 2
+      fi
+      shift
+      STRIP_MODE="$1"
+      STRIP_SET=1
+      ;;
+    --strip=*)
+      STRIP_MODE="${1#--strip=}"
+      STRIP_SET=1
+      ;;
     --keep-debug-symbols) KEEP_DEBUG_SYMBOLS=1 ;;
     --proguard-rules)
       if [ "$#" -lt 2 ]; then
@@ -54,7 +72,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --proguard-rules=*) USER_PROGUARD_RULES+=("${1#--proguard-rules=}") ;;
     --help|-h)
-      sed -n '2,13p' "$0"
+      sed -n '2,16p' "$0"
       exit 0
       ;;
     -*)
@@ -65,6 +83,24 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+
+if [ "$STRIP_SET" -eq 1 ]; then
+  case "$STRIP_MODE" in
+    none|debuginfo|symbols) ;;
+    *)
+      echo "invalid --strip '$STRIP_MODE' (expected none, debuginfo, or symbols)" >&2
+      exit 2
+      ;;
+  esac
+  if [ "$KEEP_DEBUG_SYMBOLS" -eq 1 ] && [ "$STRIP_MODE" != "none" ]; then
+    echo "--keep-debug-symbols conflicts with --strip $STRIP_MODE" >&2
+    exit 2
+  fi
+elif [ "$KEEP_DEBUG_SYMBOLS" -eq 1 ]; then
+  STRIP_MODE="none"
+else
+  STRIP_MODE="debuginfo"
+fi
 
 case "$ABI" in
   arm64-v8a)
@@ -259,14 +295,24 @@ export "CARGO_TARGET_${TARGET_UPPER}_LINKER=$CC_PATH"
 PKG="$(awk -F'"' '/^name[[:space:]]*=/{print $2; exit}' "$ROOT/$EXAMPLE_DIR/Cargo.toml")"
 LIB_STEM="${PKG//-/_}"
 
+if [ -n "${CARGO_TARGET_DIR+x}" ] && [ -z "$CARGO_TARGET_DIR" ]; then
+  unset CARGO_TARGET_DIR
+fi
+
 echo "Building $PKG ($TARGET, $PROFILE)..."
-if [ "$PROFILE" = "release" ] && [ "$KEEP_DEBUG_SYMBOLS" -eq 1 ]; then
+if [ "$PROFILE" = "release" ] && [ "$STRIP_MODE" = "none" ]; then
   CARGO_PROFILE_RELEASE_STRIP=none cargo build --manifest-path "$ROOT/Cargo.toml" --target "$TARGET" -p "$PKG" ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
 else
   cargo build --manifest-path "$ROOT/Cargo.toml" --target "$TARGET" -p "$PKG" ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
 fi
 
-SO_PATH="$ROOT/target/$TARGET/$PROFILE/lib${LIB_STEM}.so"
+# Cargo resolves a relative CARGO_TARGET_DIR against the invocation cwd, not --manifest-path.
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+case "$TARGET_DIR" in
+  /*) ;;
+  *) TARGET_DIR="${PWD%/}/$TARGET_DIR" ;;
+esac
+SO_PATH="$TARGET_DIR/$TARGET/$PROFILE/lib${LIB_STEM}.so"
 if [ ! -f "$SO_PATH" ]; then
   echo "expected shared library not found: $SO_PATH" >&2
   exit 1
@@ -277,7 +323,8 @@ python3 "$ROOT/scripts/check_android_so.py" \
   --clang "$CC_PATH" \
   --nm "$NDK_BIN/llvm-nm" \
   --readelf "$NDK_BIN/llvm-readelf" \
-  --require-symbol JNI_OnLoad
+  --require-symbol JNI_OnLoad \
+  --max-tls-keys 24
 
 OUT="$ROOT/target/android/$PKG/$ABI"
 rm -rf "$OUT"
@@ -361,17 +408,21 @@ cp "$OUT"/dex/classes*.dex "$OUT/apk/"
 STAGED_SO="$OUT/apk/lib/$ABI/lib${LIB_STEM}.so"
 OVERSIZED_UNSTRIPPED_SO_BYTES=$((250 * 1024 * 1024))
 UNSTRIPPED_SO_BYTES="$(wc -c < "$SO_PATH" | tr -d '[:space:]')"
-if [ "$KEEP_DEBUG_SYMBOLS" -eq 1 ]; then
+if [ "$STRIP_MODE" = "none" ]; then
   cp "$SO_PATH" "$STAGED_SO"
 else
+  STRIP_FLAG="--strip-debug"
+  if [ "$STRIP_MODE" = "symbols" ]; then
+    STRIP_FLAG="--strip-all"
+  fi
   WAS_STRIPPED=0
   LLVM_STRIP="$NDK_BIN/llvm-strip"
   if [ -x "$LLVM_STRIP" ]; then
-    if "$LLVM_STRIP" --strip-debug -o "$STAGED_SO" "$SO_PATH" && [ -f "$STAGED_SO" ]; then
+    if "$LLVM_STRIP" "$STRIP_FLAG" -o "$STAGED_SO" "$SO_PATH" && [ -f "$STAGED_SO" ]; then
       WAS_STRIPPED=1
     else
       rm -f "$STAGED_SO"
-      echo "warning: llvm-strip --strip-debug failed for $SO_PATH; packaging unstripped $SO_PATH" >&2
+      echo "warning: llvm-strip $STRIP_FLAG failed for $SO_PATH; packaging unstripped $SO_PATH" >&2
       cp "$SO_PATH" "$STAGED_SO"
     fi
   else
@@ -381,9 +432,9 @@ else
   if [ "$UNSTRIPPED_SO_BYTES" -gt "$OVERSIZED_UNSTRIPPED_SO_BYTES" ]; then
     UNSTRIPPED_MIB="$((UNSTRIPPED_SO_BYTES / (1024 * 1024)))"
     if [ "$WAS_STRIPPED" -eq 1 ]; then
-      OVERSIZED_SUMMARY="before stripping (debug symbols were stripped from the packaged APK while the unstripped copy stays in target/ for lldb/ndk-stack). To cut target/ disk usage and link time while keeping app file:line host symbolication"
+      OVERSIZED_SUMMARY="before stripping (debug symbols were stripped from the packaged APK while the unstripped copy stays in the Cargo target directory for lldb/ndk-stack). To cut Cargo target directory disk usage and link time while keeping app file:line host symbolication"
     else
-      OVERSIZED_SUMMARY="and was packaged unstripped because llvm-strip was unavailable or failed. To shrink both target/ and the packaged APK while keeping app file:line host symbolication"
+      OVERSIZED_SUMMARY="and was packaged unstripped because llvm-strip was unavailable or failed. To shrink both the Cargo target directory and the packaged APK while keeping app file:line host symbolication"
     fi
     cat >&2 <<EOF
 note: $SO_PATH is ${UNSTRIPPED_MIB} MiB ${OVERSIZED_SUMMARY}, add to Cargo.toml:

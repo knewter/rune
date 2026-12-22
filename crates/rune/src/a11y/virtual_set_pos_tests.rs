@@ -5,8 +5,8 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use accesskit::{Node, NodeId, TreeUpdate};
-use rustc_hash::FxHashMap;
+use rune_a11y::{Node, NodeId, TreeUpdate};
+use rune_core::fx::FxHashMap;
 
 use crate::{AccessibilityLink, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el, memo, row, text};
 
@@ -30,7 +30,7 @@ impl Mirror {
     }
 }
 
-fn find_json<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_json<'a>(v: &'a rune_json::Value, key: &str) -> Option<&'a rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }

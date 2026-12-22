@@ -24,6 +24,7 @@ fn maybe_memo(use_memo: bool, id: impl Into<String>, ver: impl std::hash::Hash, 
 }
 
 fn assert_same_state<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: &str) {
+    let scale = fresh_rt.env().scale;
     assert_eq!(memo_rt.tree.nodes.len(), fresh_rt.tree.nodes.len(), "{step}: node count");
     for (idx, (a, b)) in memo_rt.tree.nodes.iter().zip(&fresh_rt.tree.nodes).enumerate() {
         assert_eq!(a.id, b.id, "{step}: node[{idx}] ({}) id", a.path);
@@ -32,9 +33,9 @@ fn assert_same_state<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, st
         assert_eq!(a.role(), b.role(), "{step}: node[{idx}] role");
         assert_eq!(a.label, b.label, "{step}: node[{idx}] label");
         assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
-        assert_eq!(a.local, b.local, "{step}: node[{idx}] local ({})", a.path);
-        assert_eq!(a.target, b.target, "{step}: node[{idx}] target ({})", a.path);
-        assert_eq!(memo_rt.tree.tables.node_inset(a), fresh_rt.tree.tables.node_inset(b), "{step}: node[{idx}] inset ({})", a.path);
+        assert_eq!(memo_rt.node_local(idx), fresh_rt.node_local(idx), "{step}: node[{idx}] local ({})", a.path);
+        assert_eq!(memo_rt.node_target(idx), fresh_rt.node_target(idx), "{step}: node[{idx}] target ({})", a.path);
+        assert_eq!(memo_rt.node_inset(a), fresh_rt.node_inset(b), "{step}: node[{idx}] inset ({})", a.path);
         assert_eq!(a.inert(), b.inert(), "{step}: node[{idx}] inert ({})", a.path);
         assert_eq!(a.scale_track(), b.scale_track(), "{step}: node[{idx}] scale_track ({})", a.path);
         assert_eq!(a.group_fade(), b.group_fade(), "{step}: node[{idx}] group_fade ({})", a.path);
@@ -43,12 +44,15 @@ fn assert_same_state<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, st
         assert_eq!(a.vis.paint_alpha.to_bits(), b.vis.paint_alpha.to_bits(), "{step}: node[{idx}] paint_alpha ({})", a.path);
         assert_eq!(a.vis.fill, b.vis.fill, "{step}: node[{idx}] fill ({})", a.path);
         assert_eq!(a.vis.radii(), b.vis.radii(), "{step}: node[{idx}] radius ({})", a.path);
-        assert_eq!(
-            a.text().map(|t| (&t.content, t.color, t.shape())),
-            b.text().map(|t| (&t.content, t.color, t.shape())),
-            "{step}: node[{idx}] text ({})",
-            a.path,
-        );
+        assert_eq!(a.deferred_offscreen(), b.deferred_offscreen(), "{step}: node[{idx}] deferred ({})", a.path);
+        assert_eq!(a.text_spec().map(|t| (&t.content, t.color)), b.text_spec().map(|t| (&t.content, t.color)), "{step}: node[{idx}] text ({})", a.path);
+        if let (Some(ta), Some(tb)) = (a.text_spec(), b.text_spec()) {
+            let expected = match (ta.shape(), tb.shape()) {
+                (Some(_), None) if a.deferred_offscreen() && !tb.redacted && b.input.is_none() => Some((scale.to_bits(), tb.fresh_shape_key_for(tb.content_str(), scale))),
+                (_, sb) => sb,
+            };
+            assert_eq!(ta.shape(), expected, "{step}: node[{idx}] text shape ({})", a.path);
+        }
     }
 
     assert_eq!(memo_rt.hit.hits, fresh_rt.hit.hits, "{step}: hit rects");

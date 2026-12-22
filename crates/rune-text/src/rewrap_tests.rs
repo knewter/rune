@@ -2,7 +2,7 @@ use super::*;
 use crate::Block;
 
 /// Every line's range and metrics, and every glyph and inline box with its position, as bits.
-fn geometry(l: &Layout<Ink>) -> Vec<Vec<u32>> {
+fn geometry(l: &BrokenParagraph) -> Vec<Vec<u32>> {
     let mut out = vec![vec![l.full_width().to_bits(), l.width().to_bits(), l.height().to_bits(), l.len() as u32]];
     for line in l.lines() {
         let m = line.metrics();
@@ -10,12 +10,12 @@ fn geometry(l: &Layout<Ink>) -> Vec<Vec<u32>> {
         out.push(vec![r.start as u32, r.end as u32, m.offset.to_bits(), m.baseline.to_bits(), m.advance.to_bits(), m.inline_min_coord.to_bits()]);
         for item in line.items() {
             match item {
-                PositionedLayoutItem::GlyphRun(run) => {
+                PositionedItem::GlyphRun(run) => {
                     let mut g = vec![run.run().font().index, run.run().font_size().to_bits(), run.baseline().to_bits(), run.offset().to_bits()];
                     g.extend(run.positioned_glyphs().flat_map(|p| [p.id, p.x.to_bits(), p.y.to_bits()]));
                     out.push(g);
                 }
-                PositionedLayoutItem::InlineBox(b) => out.push(vec![b.id as u32, b.x.to_bits(), b.y.to_bits()]),
+                PositionedItem::InlineBox(b) => out.push(vec![b.id as u32, b.x.to_bits(), b.y.to_bits()]),
             }
         }
     }
@@ -73,38 +73,73 @@ fn cases() -> Vec<Case> {
     ]
 }
 
-fn lay(ts: &mut TextSystem, c: &Case, width: Option<f32>) -> Rc<Layout<Ink>> {
+fn lay(ts: &mut TextSystem, c: &Case, width: Option<f32>) -> Rc<BrokenParagraph> {
     ts.layout_blocks_inner(&c.text, &c.spans, &c.blocks, &c.pills, c.style, 2.0, width, c.align, c.wrap_anywhere, true)
 }
 
-/// A text shaped once is re-broken, not reshaped, at every other width, and lands every
-/// line, glyph and box where laying it out from scratch at that width does.
+/// A text shaped once is re-broken, not reshaped, at every other width (or reuses the preceding
+/// single-line `Rc` untouched when it still fits with margin), and lands every line, glyph and box
+/// where laying it out from scratch at that width does.
 #[test]
 fn a_new_width_rebreaks_without_shaping_and_matches_a_fresh_layout() {
     let (mut ts, mut fresh) = (TextSystem::default(), TextSystem::default());
     let widths = [Some(1200.0), Some(601.0), Some(433.5), Some(210.0), Some(80.0), Some(0.0), None, Some(900.0)];
     for c in cases() {
+        let plain_single = c.align == Alignment::Start && c.blocks.is_empty() && c.pills.is_empty();
         let wide = lay(&mut ts, &c, Some(1800.0));
         let wide_geom = geometry(&wide);
+        // Tracks the entry currently referenced by `ts.shape_index` (the layout `try_rebreak_cached`
+        // consults for single-line reuse). Because `indexed` stays held within the same commit,
+        // `can_rebreak_in_place` and `spare_width` both stay false, so every rebreak here uses
+        // `Source::Pooled` and `shape.rs:725-727` updates `shape_index` only for positive widths.
+        let mut indexed = Rc::clone(&wide);
+        let mut total_rebreaks = 0usize;
         for width in widths {
             let (shaped, rebroken) = (ts.shaped, ts.rebroken);
+            // Mirrors `Entry::fits_single_line` (`SINGLE_LINE_MARGIN = 1/64`) and multi-line
+            // break-width interval reuse in `layout/cache.rs`.
+            let indexed_adv = crate::layout::cache::single_line_advance(&indexed, &c.text, plain_single);
+            let indexed_fits_single_line = indexed_adv.is_finite() && width.is_none_or(|mw| mw >= indexed_adv + 1.0_f32 / 64.0);
+            let indexed_fits_interval = plain_single && width.is_some_and(|mw| ts.fits_cached_width(&indexed, mw));
             let l = lay(&mut ts, &c, width);
-            assert_eq!((ts.shaped, ts.rebroken), (shaped, rebroken + 1), "{} at {width:?}: re-broken, not shaped", c.name);
+            assert_eq!(ts.shaped, shaped, "{} at {width:?}: must not re-shape", c.name);
+            if Rc::ptr_eq(&l, &indexed) {
+                assert!(
+                    (indexed_fits_single_line && indexed.len() == 1)
+                        || (indexed_fits_interval && indexed.len() >= 2),
+                    "{} at {width:?}: reused indexed Rc outside single-line fit and break interval (len={}, adv={indexed_adv})",
+                    c.name,
+                    indexed.len(),
+                );
+                assert_eq!(ts.rebroken, rebroken, "{} at {width:?}: cached Rc reuse must not re-break", c.name);
+            } else {
+                assert!(
+                    !indexed_fits_single_line && !indexed_fits_interval,
+                    "{} at {width:?}: expected cached Rc reuse when indexed layout fit (adv={indexed_adv}, interval={indexed_fits_interval})",
+                    c.name,
+                );
+                assert_eq!(ts.rebroken, rebroken + 1, "{} at {width:?}: re-broken, not shaped", c.name);
+                total_rebreaks += 1;
+            }
             assert_eq!(geometry(&wide), wide_geom, "{}: re-breaking a new width must not mutate an earlier layout in place", c.name);
             // The same text shaped from scratch at this width, both in `ts` and in a separate TextSystem.
-            let cached = (std::mem::take(&mut ts.layouts), std::mem::take(&mut ts.shapes));
+            let cached = (std::mem::take(&mut ts.layouts), std::mem::take(&mut ts.shape_index));
             let f = lay(&mut ts, &c, width);
             assert_eq!(ts.shaped, shaped + 1);
-            (ts.layouts, ts.shapes) = cached;
+            (ts.layouts, ts.shape_index) = cached;
             fresh.layouts.clear();
-            fresh.shapes.clear();
+            fresh.shape_index.clear();
             let f_other = lay(&mut fresh, &c, width);
             let (a, b, b_other) = (geometry(&l), geometry(&f), geometry(&f_other));
             let first = a.iter().zip(&b).position(|(x, y)| x != y);
             assert!(a == b, "{} at {width:?}: row {first:?} of {}: {:?} vs {:?}", c.name, a.len(),
                 first.map(|i| &a[i]), first.map(|i| &b[i]));
             assert!(a == b_other, "{} at {width:?}: fresh TextSystem chose different fallback fonts", c.name);
+            if width.is_some_and(|w| w > 0.0) {
+                indexed = l;
+            }
         }
+        assert!(total_rebreaks > 0, "{}: expected at least one width change to re-break", c.name);
         // An earlier width from the same commit is still in `layouts` and hits without re-breaking.
         let (shaped, rebroken) = (ts.shaped, ts.rebroken);
         assert!(lay(&mut ts, &c, Some(210.0)).len() > 1, "{} wraps", c.name);
@@ -152,8 +187,8 @@ fn the_rebreak_index_keeps_to_the_layout_cache() {
         ts.layout_rich(&format!("filler label {i} with a few words"), &[], style, 2.0, Some(300.0));
         ts.end_commit();
     }
-    assert!(ts.shapes.len() <= ts.layouts.len());
-    assert!(ts.shapes.values().all(|k| ts.layouts.contains_key(k)));
+    assert!(ts.shape_index.len() <= ts.layouts.len());
+    assert!(ts.shape_index.values().all(|k| ts.layouts.contains_key(k)));
 }
 
 /// A width change re-breaks a layout no one holds, from an earlier commit, in place: it moves
@@ -186,4 +221,21 @@ fn a_layout_nothing_holds_rebreaks_in_place_at_a_new_width() {
     let other = ts.layout_rich(text, &[], style, 2.0, Some(150.0));
     assert!(!Rc::ptr_eq(&other, &narrower));
     assert_eq!(geometry(&narrower), before);
+}
+
+#[test]
+fn weak_reference_held_across_resize_does_not_panic() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(15.0, 400.0);
+    let text = "a paragraph long enough to wrap cleanly when resized while an external Weak survives";
+    let wide = ts.layout_rich(text, &[], style, 2.0, Some(400.0));
+    let weak = Rc::downgrade(&wide);
+    drop(wide);
+    ts.end_commit();
+
+    // Resizing while an external `Weak` is alive must fall back to a fresh Stage-2 target instead
+    // of panicking inside `Rc::get_mut`.
+    let narrow = ts.layout_rich(text, &[], style, 2.0, Some(220.0));
+    assert!(narrow.len() >= 2);
+    assert!(weak.upgrade().is_none());
 }

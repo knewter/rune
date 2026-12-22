@@ -3,7 +3,7 @@
 //! panes during drags, double-press balance callback, fine/coarse keyboard stepping and opt-in
 //! `tab_stop`, `separator` accessibility role/orientation/label/range, and lost-release recovery.
 
-use rune::accesskit::{Action, ActionData};
+use rune::a11y::{Action, ActionData};
 use rune::{Color, Cursor, Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, el};
 use rune_kit::{Kit, SplitAxis, SplitPane};
 
@@ -107,7 +107,7 @@ fn mount(s: App) -> Runtime<App> {
     rt
 }
 
-fn find_a11y<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(node: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if node.get("key").and_then(|v| v.as_str()) == Some(key) {
         return Some(node);
     }

@@ -16,6 +16,7 @@ pub(crate) use events::{Attach, Event, attach, run_press};
 #[cfg(feature = "compiler")]
 pub(crate) use colors::{COLOR_CACHE_CAP, MAX_COLOR_KEY_BYTES};
 pub(crate) mod host;
+pub(crate) mod jsx;
 pub(crate) mod motion;
 pub(crate) mod nodes;
 pub(crate) mod props;
@@ -33,7 +34,7 @@ use std::rc::{Rc, Weak};
 
 use crate::bridge::{FnHandle, HostCtx, Val};
 use rune::{Color, El};
-use rustc_hash::FxHashSet;
+use rune_core::fx::FxHashSet;
 
 use crate::handle::PinGuard;
 use crate::script::Inner;
@@ -146,7 +147,7 @@ pub(crate) struct Frame {
     pub(crate) env: Rc<Env>,
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
     static GENERATION: Cell<u64> = const { Cell::new(0) };
     static POOL: RefCell<Vec<Vec<Option<El>>>> = const { RefCell::new(Vec::new()) };

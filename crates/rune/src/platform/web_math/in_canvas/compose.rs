@@ -1,6 +1,8 @@
 //! Shared GPU (`Renderer::draw_over`) and CPU (`CpuPainter`) instance staging and premultiplied
 //! BGRA8 compositing for in-canvas web windows and overlays.
 
+use rune_paint::{MAX_SPATIAL_NODES, SpatialNode};
+
 use crate::render::{Instance, KIND_RECT, KIND_SEGMENT, KIND_SHADOW, Kind, NO_CLIP};
 
 use super::{CORNER_RADIUS, FrameMetrics, sanitize_scale};
@@ -93,30 +95,66 @@ fn shadow_params(focused: bool, scale: f32) -> (f32, f32, f32) {
     ((sigma_pt * scale * 0.5).max(0.5), offset_pt * scale, opacity)
 }
 
-/// Clamps `clip` inside `bounds`, preserving closed rounded/faded clip boxes (`fade != [0; 4]`)
-/// by clamping only open edges (`>= OPEN_EDGE`).
+/// Returns the rounded device-pixel content rect `[x, y, w, h]` (`w, h >= 1`) used by
+/// [`build_window_instances`], so callers shifting [`SpatialNode`] clips share the exact box.
 #[inline]
-fn clamp_instance_clip(inst: &mut Instance, bounds: [f32; 4]) {
-    if inst.fade == [0; 4] {
-        inst.clip = [
-            inst.clip[0].max(bounds[0]),
-            inst.clip[1].max(bounds[1]),
-            inst.clip[2].min(bounds[2]),
-            inst.clip[3].min(bounds[3]),
-        ];
+pub(crate) fn content_rect_px(style: ChromeStyle) -> [f32; 4] {
+    let s = sanitize_scale(style.scale);
+    [
+        (style.content[0] * s).round(),
+        (style.content[1] * s).round(),
+        (style.content[2] * s).round().max(1.0),
+        (style.content[3] * s).round().max(1.0),
+    ]
+}
+
+/// Clamps `clip` inside `bounds`, preserving closed rounded/faded clip boxes (`fade != [0; 4]`)
+/// by clamping only open edges (`<= -OPEN_EDGE` / `>= OPEN_EDGE`) and leaving `NaN` edges empty.
+#[inline]
+fn clamp_clip(clip: &mut [f32; 4], fade: [u32; 4], bounds: [f32; 4]) {
+    if fade == [0; 4] {
+        if !clip[0].is_nan() { clip[0] = clip[0].max(bounds[0]); }
+        if !clip[1].is_nan() { clip[1] = clip[1].max(bounds[1]); }
+        if !clip[2].is_nan() { clip[2] = clip[2].min(bounds[2]); }
+        if !clip[3].is_nan() { clip[3] = clip[3].min(bounds[3]); }
     } else {
-        if inst.clip[0].abs() >= OPEN_EDGE {
-            inst.clip[0] = bounds[0];
+        if clip[0] <= -OPEN_EDGE { clip[0] = bounds[0]; }
+        if clip[1] <= -OPEN_EDGE { clip[1] = bounds[1]; }
+        if clip[2] >= OPEN_EDGE { clip[2] = bounds[2]; }
+        if clip[3] >= OPEN_EDGE { clip[3] = bounds[3]; }
+    }
+}
+
+/// Copies `nodes` (up to [`MAX_SPATIAL_NODES`]) into `out`, shifting each active (`sid >= 1`)
+/// node's finite closed window-space `clip` edge (`|edge| < OPEN_EDGE`, matching
+/// `Instance::translate` and `rune-cpu-boot::shift_spatial_nodes_clips`) by
+/// `(content_px[0], content_px[1])` and clamping it to `content_px` via [`clamp_clip`].
+///
+/// Clears `out` with no work when `nodes` is empty. Slot `0` (identity), `offset` (content
+/// instances are already translated by [`build_window_instances`]), `opacity`, `meta`, and
+/// `fade` (translation-invariant packed widths, relative origin offsets, and clip radii) stay
+/// unchanged.
+pub(crate) fn shift_window_spatial_nodes(
+    nodes: &[SpatialNode],
+    content_px: [f32; 4],
+    out: &mut Vec<SpatialNode>,
+) {
+    out.clear();
+    if nodes.is_empty() {
+        return;
+    }
+    let len = nodes.len().min(MAX_SPATIAL_NODES);
+    out.extend_from_slice(&nodes[..len]);
+    let (dx, dy) = (content_px[0], content_px[1]);
+    let bounds = [dx, dy, dx + content_px[2], dy + content_px[3]];
+    for node in out.iter_mut().skip(1) {
+        for (k, edge) in node.clip.iter_mut().enumerate() {
+            let delta = if k & 1 == 0 { dx } else { dy };
+            if delta != 0.0 && edge.is_finite() && edge.abs() < OPEN_EDGE {
+                *edge += delta;
+            }
         }
-        if inst.clip[1].abs() >= OPEN_EDGE {
-            inst.clip[1] = bounds[1];
-        }
-        if inst.clip[2].abs() >= OPEN_EDGE {
-            inst.clip[2] = bounds[2];
-        }
-        if inst.clip[3].abs() >= OPEN_EDGE {
-            inst.clip[3] = bounds[3];
-        }
+        clamp_clip(&mut node.clip, node.fade, bounds);
     }
 }
 
@@ -138,12 +176,7 @@ pub(crate) fn build_window_instances(
         (style.outer[2] * s).round().max(1.0),
         (style.outer[3] * s).round().max(1.0),
     ];
-    let content_px = [
-        (style.content[0] * s).round(),
-        (style.content[1] * s).round(),
-        (style.content[2] * s).round().max(1.0),
-        (style.content[3] * s).round().max(1.0),
-    ];
+    let content_px = content_rect_px(style);
     let radius = if style.titled {
         (CORNER_RADIUS * s).min(outer_px[2] * 0.5).min(outer_px[3] * 0.5)
     } else {
@@ -251,7 +284,11 @@ pub(crate) fn build_window_instances(
         }
         let mut inst = *src;
         inst.translate(dx, dy);
-        clamp_instance_clip(&mut inst, content_clip);
+        // Spatially tagged instances store `clip` in content-local space; `shift_window_spatial_nodes`
+        // shifts and clamps the window-space `SpatialNode::clip` applied after `offset`.
+        if inst.spatial_id() == 0 {
+            clamp_clip(&mut inst.clip, inst.fade, content_clip);
+        }
         out.push(inst);
     }
 
@@ -321,14 +358,20 @@ pub(crate) fn composite_bgra_over(
     }
     let copy_w = sw.min(dw - ox);
     let copy_h = sh.min(dh - oy);
-    if dst.len() < dw * dh * 4 || src.len() < sw * sh * 4 {
+    let Some(dst_stride) = dw.checked_mul(4) else { return };
+    let Some(dst_need) = dst_stride.checked_mul(dh) else { return };
+    let Some(src_stride) = sw.checked_mul(4) else { return };
+    let Some(src_need) = src_stride.checked_mul(sh) else { return };
+    let Some(copy_bytes) = copy_w.checked_mul(4) else { return };
+    if dst.len() < dst_need || src.len() < src_need {
         return;
     }
+    let ox_bytes = ox * 4;
     for row in 0..copy_h {
-        let d_off = ((oy + row) * dw + ox) * 4;
-        let s_off = row * sw * 4;
-        let d_row = &mut dst[d_off..d_off + copy_w * 4];
-        let s_row = &src[s_off..s_off + copy_w * 4];
+        let d_off = (oy + row) * dst_stride + ox_bytes;
+        let s_off = row * src_stride;
+        let d_row = &mut dst[d_off..d_off + copy_bytes];
+        let s_row = &src[s_off..s_off + copy_bytes];
         for (dp, sp) in d_row.chunks_exact_mut(4).zip(s_row.chunks_exact(4)) {
             let sa = sp[3];
             if sa == 0 {

@@ -5,7 +5,9 @@ use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use parley::fontique::{Blob, Collection, CollectionOptions, Language, SourceCache};
+use crate::fonts::blob::FontBlob as Blob;
+use crate::fonts::collection::FontCollection as Collection;
+use crate::fonts::locale::Language;
 
 use crate::fonts::aliases::FamilyAliases;
 use crate::fonts::default_fonts;
@@ -243,10 +245,9 @@ impl TextSystem {
     /// font collection and zero mutation of process-wide or thread-local font/measurement state.
     pub fn with_config(config: FontConfig) -> Self {
         let _warm = crate::profile::TextStageScope::enter(crate::profile::TextStage::Warm);
-        #[cfg(all(any(target_os = "windows", target_vendor = "apple", target_os = "linux"), not(feature = "segmenter-dictionaries")))]
-        crate::segmenter::install();
 
-        let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+
+        let mut collection = Collection::new();
         let mut family_aliases = FamilyAliases::default();
         let mut registered = Vec::new();
         let include_bundled = config.bundled_fonts.unwrap_or(config.fonts.is_empty());
@@ -255,11 +256,11 @@ impl TextSystem {
             let mut added = match font {
                 FontData::Static(bytes) => face_weights::register(&mut collection, &mut family_aliases, bytes),
                 FontData::Owned(arc) => {
-                    let blob = Blob::new(Arc::new(Arc::clone(arc)));
+                    let blob = Blob::from_arc_slice(Arc::clone(arc));
                     face_weights::register_blob(&mut collection, &mut family_aliases, blob, arc.as_ref())
                 }
             };
-            added.sort_unstable();
+            rune_core::sort::small_sort_unstable_by(&mut added, |a, b| a < b);
             registered.extend(added);
         }
 
@@ -271,12 +272,13 @@ impl TextSystem {
         }
 
         #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-        crate::fonts::platform_face::register(&mut collection);
+        if include_bundled || config.system_fonts != Some(false) {
+            crate::fonts::platform_face::register(&mut collection);
+        }
 
         let is_default_fonts = config.fonts.is_empty() && include_bundled && config.sans == "Inter" && config.mono == "ui-monospace";
         let mut text = Self::finish_new_configured(
             collection,
-            SourceCache::default(),
             registered,
             family_aliases,
             LoadedFiles::new(),
@@ -297,7 +299,7 @@ impl TextSystem {
                 &mut state,
                 crate::fonts::lazy_pua::LazyPuaEvent::Register(&config.lazy_pua_fonts),
             );
-            text.local_lazy_pua = Some(Box::new(state));
+            text.font_state.local_lazy_pua = Some(Box::new(state));
         }
         text.load_installed(&config.sans);
         text.load_installed(&config.mono);
@@ -323,55 +325,21 @@ impl TextSystem {
     /// registered family names in registration order without mutating process-wide measurement or
     /// epoch state.
     pub fn add_static_font_bytes(&mut self, bytes: &'static [u8]) -> Vec<String> {
-        let Some(blob) = crate::fonts::woff2::normalize_static_font(bytes) else {
-            return Vec::new();
-        };
-        self.register_local_blob(blob)
+        let names = self.font_state.add_static_font_bytes((&self.sans, &self.mono), bytes);
+        self.flush_font_effects();
+        names
     }
 
     fn add_font_bytes_inner(&mut self, bytes: Arc<[u8]>) -> Vec<String> {
-        let Some(arc) =
-            crate::fonts::woff2::decode_if_woff2(bytes, crate::fonts::full_faces::MAX_FONT_BYTES)
-        else {
-            return Vec::new();
-        };
-        self.register_local_blob(Blob::new(Arc::new(arc)))
-    }
-
-    fn register_local_blob(&mut self, blob: Blob<u8>) -> Vec<String> {
-        let ids = face_weights::register_blob_normalized(
-            &mut self.font_cx.collection,
-            &mut self.family_aliases,
-            blob,
-        );
-        let mut names = Vec::with_capacity(ids.len());
-        for id in ids {
-            if !self.fallbacks.own_families.contains(&id) {
-                self.fallbacks.own_families.push(id);
-            }
-            if let Some(name) = self.font_cx.collection.family_name(id) {
-                let owned = name.to_owned();
-                if !names.contains(&owned) {
-                    names.push(owned);
-                }
-            }
-        }
-        if !names.is_empty() {
-            if let Some(shared) = &self.shared_fonts {
-                shared.bump_mutation_epoch();
-            }
-            self.fallbacks.clear_color_family_cache();
-            self.sync_cjk_fallbacks();
-            self.drop_shaped();
-            self.sync_fonts_gauge();
-        }
+        let names = self.font_state.add_font_bytes_inner((&self.sans, &self.mono), bytes);
+        self.flush_font_effects();
         names
     }
 
     /// Whether this `TextSystem` was built isolated via [`Self::with_config`].
     #[inline]
     pub fn is_isolated(&self) -> bool {
-        self.isolated
+        self.font_state.isolated
     }
 
     /// Whether OS system-font discovery is permitted for this `TextSystem` instance.
@@ -382,9 +350,6 @@ impl TextSystem {
 
     #[inline]
     pub(crate) fn allows_system_fonts(&self) -> bool {
-        match self.system_fonts {
-            Some(false) => false,
-            Some(true) | None => crate::system_fonts_enabled(),
-        }
+        self.font_state.allows_system_fonts()
     }
 }

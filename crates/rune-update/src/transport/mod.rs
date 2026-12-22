@@ -1,13 +1,26 @@
 //! HTTP transport abstraction, exact-size streaming [`VerifiedBodyReader`], and optional
-//! `ureq`/`rustls` backend (`feature = "net"` on desktop).
-
-#![forbid(unsafe_code)]
+//! `rune-http` + OS-native TLS backend (`feature = "net"` on desktop).
 
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
+pub use crate::crypto::{DigestHasher, DigestProvider, ShaDigestProvider};
+use crate::crypto::{ct_eq, digest_err_to_io, for_checksum};
 use crate::model::{Checksum, UpdateError};
+
+#[cfg(all(
+    debug_assertions,
+    feature = "net",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod loopback;
+
+#[cfg(all(
+    feature = "net",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod tls;
 
 #[cfg(all(
     feature = "net",
@@ -94,55 +107,9 @@ impl From<TransportError> for UpdateError {
 }
 
 /// Pluggable HTTP GET transport. Apps with an existing TLS stack (such as `net-trust`) disable
-/// `feature = "net"` and inject their own [`Transport`] with zero duplicate `rustls` roots.
+/// `feature = "net"` and inject their own [`Transport`] with zero duplicate TLS roots.
 pub trait Transport: Send + Sync {
     fn get(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError>;
-}
-
-#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
-enum StreamingHasher {
-    Sha256(sha2::Sha256),
-    Sha512(sha2::Sha512),
-}
-
-#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
-impl StreamingHasher {
-    fn for_checksum(expected: &Checksum) -> Self {
-        use sha2::Digest as _;
-        match expected {
-            Checksum::Sha256(_) => Self::Sha256(sha2::Sha256::new()),
-            Checksum::Sha512(_) => Self::Sha512(sha2::Sha512::new()),
-        }
-    }
-
-    fn update(&mut self, data: &[u8]) {
-        use sha2::Digest as _;
-        match self {
-            Self::Sha256(h) => h.update(data),
-            Self::Sha512(h) => h.update(data),
-        }
-    }
-
-    fn matches(self, expected: &Checksum) -> bool {
-        use sha2::Digest as _;
-        match (self, expected) {
-            (Self::Sha256(h), Checksum::Sha256(exp)) => ct_eq(&h.finalize(), exp),
-            (Self::Sha512(h), Checksum::Sha512(exp)) => ct_eq(&h.finalize(), exp),
-            _ => false,
-        }
-    }
-}
-
-#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 /// Streaming reader wrapper that enforces exact byte length (`size`) and cryptographic checksum
@@ -154,69 +121,38 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 ///   with `InvalidData` on any bitflip before the caller can mark a file executable or promote it.
 pub struct VerifiedBodyReader<R, F = fn(u64, u64)> {
     inner: R,
+    on_progress: Option<F>,
+    core: VerifiedBodyCore,
+}
+
+struct VerifiedBodyCore {
     expected_size: u64,
     expected_checksum: Checksum,
     bytes_read: u64,
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
-    hasher: Option<StreamingHasher>,
-    on_progress: Option<F>,
+    hasher: Option<io::Result<Box<dyn DigestHasher>>>,
     verified: bool,
     failed: bool,
 }
 
-impl<R: Read> VerifiedBodyReader<R> {
-    pub fn new(inner: R, expected_size: u64, expected_checksum: Checksum) -> Self {
+impl VerifiedBodyCore {
+    #[inline(never)]
+    fn new(expected_size: u64, expected_checksum: Checksum, digest: &dyn DigestProvider) -> Self {
         Self {
-            inner,
             expected_size,
             expected_checksum,
             bytes_read: 0,
-            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
-            hasher: Some(StreamingHasher::for_checksum(&expected_checksum)),
-            on_progress: None,
-            verified: false,
-            failed: false,
-        }
-    }
-}
-
-impl<R: Read, F: FnMut(u64, u64)> VerifiedBodyReader<R, F> {
-    /// Creates a verified reader invoking `on_progress(bytes_read, expected_size)` as chunks arrive.
-    pub fn with_progress(
-        inner: R,
-        expected_size: u64,
-        expected_checksum: Checksum,
-        on_progress: F,
-    ) -> Self {
-        Self {
-            inner,
-            expected_size,
-            expected_checksum,
-            bytes_read: 0,
-            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
-            hasher: Some(StreamingHasher::for_checksum(&expected_checksum)),
-            on_progress: Some(on_progress),
+            hasher: Some(for_checksum(digest, &expected_checksum).map_err(digest_err_to_io)),
             verified: false,
             failed: false,
         }
     }
 
-    pub fn bytes_read(&self) -> u64 {
-        self.bytes_read
-    }
-
-    pub fn expected_checksum(&self) -> Checksum {
-        self.expected_checksum
-    }
-
-    pub fn is_verified(&self) -> bool {
-        self.verified
-    }
-
-    /// Drains any remaining declared bytes (for consumers that stop at framing EOF markers before
-    /// reading byte `expected_size`), probes for trailing bytes past `expected_size`, and verifies
-    /// the exact cryptographic digest.
-    pub fn finish(mut self) -> io::Result<()> {
+    #[inline(never)]
+    fn finish(
+        &mut self,
+        inner: &mut dyn Read,
+        mut on_progress: Option<&mut dyn FnMut(u64, u64)>,
+    ) -> io::Result<()> {
         if self.failed {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -228,15 +164,18 @@ impl<R: Read, F: FnMut(u64, u64)> VerifiedBodyReader<R, F> {
         }
         let mut drain = [0u8; 8 * 1024];
         while self.bytes_read < self.expected_size {
-            let n = self.read(&mut drain)?;
+            let n = self.read(inner, &mut drain)?;
             if n == 0 {
                 break;
             }
+            if let Some(cb) = on_progress.as_deref_mut() {
+                cb(self.bytes_read, self.expected_size);
+            }
         }
-        self.verify_trailing_and_digest()
+        self.verify_trailing_and_digest(inner)
     }
 
-    fn verify_trailing_and_digest(&mut self) -> io::Result<()> {
+    fn verify_trailing_and_digest(&mut self, inner: &mut dyn Read) -> io::Result<()> {
         if self.verified {
             return Ok(());
         }
@@ -253,7 +192,7 @@ impl<R: Read, F: FnMut(u64, u64)> VerifiedBodyReader<R, F> {
         // Probe for byte `size + 1`: any trailing byte is an immediate integrity violation.
         let mut probe = [0u8; 1];
         loop {
-            match self.inner.read(&mut probe) {
+            match inner.read(&mut probe) {
                 Ok(0) => break,
                 Ok(_) => {
                     self.failed = true;
@@ -272,38 +211,48 @@ impl<R: Read, F: FnMut(u64, u64)> VerifiedBodyReader<R, F> {
                 }
             }
         }
-        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
-        {
-            let matched = self
-                .hasher
-                .take()
-                .is_some_and(|h| h.matches(&self.expected_checksum));
-            if !matched {
+        let hasher = match self.hasher.take() {
+            Some(Ok(h)) => h,
+            Some(Err(e)) => {
+                self.failed = true;
+                return Err(e);
+            }
+            None => {
                 self.failed = true;
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!(
-                        "checksum mismatch (expected {})",
-                        self.expected_checksum.to_tagged_string()
-                    ),
+                    "verified body reader hasher already consumed",
                 ));
             }
-            self.verified = true;
-            Ok(())
-        }
-        #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
-        {
+        };
+        let actual = match hasher.finalize() {
+            Ok(cs) => cs,
+            Err(e) => {
+                self.failed = true;
+                return Err(digest_err_to_io(e));
+            }
+        };
+        let matched = match (&actual, &self.expected_checksum) {
+            (Checksum::Sha256(a), Checksum::Sha256(b)) => ct_eq(a, b),
+            (Checksum::Sha512(a), Checksum::Sha512(b)) => ct_eq(a, b),
+            _ => false,
+        };
+        if !matched {
             self.failed = true;
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "streaming digest verification is unavailable on this target",
-            ))
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "checksum mismatch (expected {})",
+                    self.expected_checksum.to_tagged_string()
+                ),
+            ));
         }
+        self.verified = true;
+        Ok(())
     }
-}
 
-impl<R: Read, F: FnMut(u64, u64)> Read for VerifiedBodyReader<R, F> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    #[inline(never)]
+    fn read(&mut self, inner: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
         if self.failed {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -318,14 +267,14 @@ impl<R: Read, F: FnMut(u64, u64)> Read for VerifiedBodyReader<R, F> {
         }
         let remaining = self.expected_size.saturating_sub(self.bytes_read);
         if remaining == 0 {
-            self.verify_trailing_and_digest()?;
+            self.verify_trailing_and_digest(inner)?;
             return Ok(0);
         }
         // Read up to `remaining + 1` bytes when `buf` is large enough so an over-length payload
         // fails immediately on byte `size + 1` without waiting for another read call.
         let want = (remaining.saturating_add(1)).min(buf.len() as u64) as usize;
         let n = loop {
-            match self.inner.read(&mut buf[..want]) {
+            match inner.read(&mut buf[..want]) {
                 Ok(n) => break n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => {
@@ -354,13 +303,97 @@ impl<R: Read, F: FnMut(u64, u64)> Read for VerifiedBodyReader<R, F> {
                 ),
             ));
         }
-        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
-        if let Some(ref mut hasher) = self.hasher {
+        if let Some(Ok(hasher)) = self.hasher.as_mut() {
             hasher.update(&buf[..n]);
         }
         self.bytes_read += n as u64;
-        if let Some(ref mut cb) = self.on_progress {
-            cb(self.bytes_read, self.expected_size);
+        Ok(n)
+    }
+}
+
+impl<R: Read> VerifiedBodyReader<R> {
+    pub fn new(inner: R, expected_size: u64, expected_checksum: Checksum) -> Self {
+        Self::with_digest(inner, expected_size, expected_checksum, &ShaDigestProvider)
+    }
+
+    /// Creates a verified reader hashing the stream with `digest`.
+    pub fn with_digest(
+        inner: R,
+        expected_size: u64,
+        expected_checksum: Checksum,
+        digest: &dyn DigestProvider,
+    ) -> Self {
+        Self {
+            inner,
+            on_progress: None,
+            core: VerifiedBodyCore::new(expected_size, expected_checksum, digest),
+        }
+    }
+}
+
+impl<R: Read, F: FnMut(u64, u64)> VerifiedBodyReader<R, F> {
+    /// Creates a verified reader invoking `on_progress(bytes_read, expected_size)` as chunks arrive.
+    pub fn with_progress(
+        inner: R,
+        expected_size: u64,
+        expected_checksum: Checksum,
+        on_progress: F,
+    ) -> Self {
+        Self::with_progress_and_digest(
+            inner,
+            expected_size,
+            expected_checksum,
+            on_progress,
+            &ShaDigestProvider,
+        )
+    }
+
+    /// Creates a verified reader invoking `on_progress` and hashing the stream with `digest`.
+    pub fn with_progress_and_digest(
+        inner: R,
+        expected_size: u64,
+        expected_checksum: Checksum,
+        on_progress: F,
+        digest: &dyn DigestProvider,
+    ) -> Self {
+        Self {
+            inner,
+            on_progress: Some(on_progress),
+            core: VerifiedBodyCore::new(expected_size, expected_checksum, digest),
+        }
+    }
+
+    pub fn bytes_read(&self) -> u64 {
+        self.core.bytes_read
+    }
+
+    pub fn expected_checksum(&self) -> Checksum {
+        self.core.expected_checksum
+    }
+
+    pub fn is_verified(&self) -> bool {
+        self.core.verified
+    }
+
+    /// Drains any remaining declared bytes (for consumers that stop at framing EOF markers before
+    /// reading byte `expected_size`), probes for trailing bytes past `expected_size`, and verifies
+    /// the exact cryptographic digest.
+    pub fn finish(mut self) -> io::Result<()> {
+        let on_progress = self
+            .on_progress
+            .as_mut()
+            .map(|cb| cb as &mut dyn FnMut(u64, u64));
+        self.core.finish(&mut self.inner, on_progress)
+    }
+}
+
+impl<R: Read, F: FnMut(u64, u64)> Read for VerifiedBodyReader<R, F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.core.read(&mut self.inner, buf)?;
+        if n > 0
+            && let Some(cb) = self.on_progress.as_mut()
+        {
+            cb(self.core.bytes_read, self.core.expected_size);
         }
         Ok(n)
     }
@@ -369,33 +402,71 @@ impl<R: Read, F: FnMut(u64, u64)> Read for VerifiedBodyReader<R, F> {
 /// Streams `reader` into `writer` through [`VerifiedBodyReader`], invoking `on_progress(read, total)`
 /// as chunks arrive and verifying exact byte count + digest before returning `Ok(total)`.
 pub fn copy_verified<R: Read, W: Write>(
-    reader: R,
+    mut reader: R,
     writer: &mut W,
     expected_size: u64,
     expected_checksum: Checksum,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<u64, UpdateError> {
-    let mut verified = VerifiedBodyReader::new(reader, expected_size, expected_checksum);
+    copy_verified_inner(
+        &mut reader,
+        writer,
+        expected_size,
+        expected_checksum,
+        &ShaDigestProvider,
+        &mut on_progress,
+    )
+}
+
+/// Like [`copy_verified`], hashing the stream with `digest`.
+pub fn copy_verified_with_digest<R: Read, W: Write>(
+    mut reader: R,
+    writer: &mut W,
+    expected_size: u64,
+    expected_checksum: Checksum,
+    digest: &dyn DigestProvider,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<u64, UpdateError> {
+    copy_verified_inner(
+        &mut reader,
+        writer,
+        expected_size,
+        expected_checksum,
+        digest,
+        &mut on_progress,
+    )
+}
+
+#[inline(never)]
+fn copy_verified_inner(
+    reader: &mut dyn Read,
+    writer: &mut dyn Write,
+    expected_size: u64,
+    expected_checksum: Checksum,
+    digest: &dyn DigestProvider,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<u64, UpdateError> {
+    let mut core = VerifiedBodyCore::new(expected_size, expected_checksum, digest);
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = verified.read(&mut buf).map_err(map_verified_io_err)?;
+        let n = core.read(reader, &mut buf).map_err(map_verified_io_err)?;
         if n == 0 {
             break;
         }
         writer
             .write_all(&buf[..n])
             .map_err(|e| UpdateError::io(format!("writing verified payload: {e}")))?;
-        on_progress(verified.bytes_read(), expected_size);
+        on_progress(core.bytes_read, expected_size);
     }
-    let total = verified.bytes_read();
-    verified.finish().map_err(map_verified_io_err)?;
+    let total = core.bytes_read;
+    core.finish(reader, None).map_err(map_verified_io_err)?;
     Ok(total)
 }
 
 pub(crate) fn map_verified_io_err(e: io::Error) -> UpdateError {
-    if e.kind() == io::ErrorKind::InvalidData {
-        UpdateError::verification(e.to_string())
-    } else {
-        UpdateError::io(e.to_string())
+    match e.kind() {
+        io::ErrorKind::InvalidData => UpdateError::verification(e.to_string()),
+        io::ErrorKind::Unsupported => UpdateError::unsupported(e.to_string()),
+        _ => UpdateError::io(e.to_string()),
     }
 }

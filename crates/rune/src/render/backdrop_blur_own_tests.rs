@@ -8,7 +8,7 @@ use bytemuck::Zeroable;
 use super::*;
 
 fn counts(s: &Scene<'_>) -> (u64, u64) {
-    let b = s.renderer.backdrop_blur.as_ref().unwrap();
+    let b = s.renderer.backdrop_blur.blur_ref().unwrap();
     (b.encoded_tiles.load(std::sync::atomic::Ordering::Relaxed), b.reused_own.load(std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -108,5 +108,5 @@ fn gpu_a_frames_keys_take_a_step_per_eight_bytes() {
 }
 
 fn s_steps(s: &Scene<'_>) -> u64 {
-    s.renderer.backdrop_blur.as_ref().map_or(0, |b| b.key_steps.load(std::sync::atomic::Ordering::Relaxed))
+    s.renderer.backdrop_blur.blur_ref().map_or(0, |b| b.key_steps.load(std::sync::atomic::Ordering::Relaxed))
 }

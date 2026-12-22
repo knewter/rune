@@ -19,7 +19,7 @@ use crate::{
     HighlightLayoutQuery, Key, KeyEvent, MagnifyEvent, MagnifyHandler, Mods, PhysicalInput,
     PhysicalInputHandler, PhysicalKeyCode, PointerEvent, PointerHandler, PointerPress, PopupItem,
     PopupMenu, PopupMenuError, PresentedOutcome, Runtime, ScrollSpec, StateAccess, TextEdit,
-    TextHighlight, TextStyle, Tx, TxHandler, WheelEvent, WheelHandler, accesskit, col, el, text,
+    TextHighlight, TextStyle, Tx, TxHandler, WheelEvent, WheelHandler, col, el, text,
     text_input,
 };
 
@@ -95,7 +95,7 @@ fn constructors_call_and_physical_input_checked_cast_decline() {
         assert_eq!(p.window(), PointerPress { x: 13.0, y: 14.0 });
         s.downcast::<Good>().log.push("ptr-erased");
     });
-    let ev = PointerEvent { x: 3.0, y: 4.0, window_x: 13.0, window_y: 14.0, ..PointerEvent::default() };
+    let ev = { let mut _v = PointerEvent::default(); _v.x = 3.0; _v.y = 4.0; _v.window_x = 13.0; _v.window_y = 14.0; _v };
     ptr_new.call(StateAccess::new(States::one(&mut good)), ev, &mut tx);
     ptr_erased.call(StateAccess::new(States::one(&mut good)), ev, &mut tx);
 
@@ -124,7 +124,7 @@ fn constructors_call_and_physical_input_checked_cast_decline() {
     });
     assert!(wheel_h.call(
         StateAccess::new(States::one(&mut good)),
-        WheelEvent { dy: -10.0, ..WheelEvent::default() },
+        { let mut _v = WheelEvent::default(); _v.dy = -10.0; _v },
         &mut tx,
     ));
 
@@ -140,14 +140,14 @@ fn constructors_call_and_physical_input_checked_cast_decline() {
 
     let a11y_h = A11yActionHandler::from_erased(|s, key, action, _| {
         assert_eq!(key, "row-1");
-        assert_eq!(action, accesskit::Action::Click);
+        assert_eq!(action, rune_a11y::Action::Click);
         s.downcast::<Good>().log.push("a11y");
         true
     });
     assert!(a11y_h.call(
         StateAccess::new(States::one(&mut good)),
         "row-1",
-        accesskit::Action::Click,
+        rune_a11y::Action::Click,
         &mut tx,
     ));
 
@@ -235,7 +235,7 @@ struct SurfaceLog {
     outer_wheels: usize,
     magnifies: Vec<(f32, bool)>,
     outer_magnifies: usize,
-    a11y: Vec<(String, accesskit::Action, bool)>,
+    a11y: Vec<(String, rune_a11y::Action, bool)>,
     outer_a11y: usize,
 }
 
@@ -399,17 +399,17 @@ fn exercise_surface<S: 'static>(
     assert_eq!(read(&rt.state).magnifies.len(), 2);
 
     // 6. on_a11y_action_handler consume vs decline bubbling to outer container.
-    assert!(rt.accessibility_action("item-1", accesskit::Action::Click, None));
+    assert!(rt.accessibility_action("item-1", rune_a11y::Action::Click, None));
     rt.frame(0.0);
     assert_eq!(read(&rt.state).outer_a11y, 0);
-    assert!(rt.accessibility_action("item-2", accesskit::Action::Click, None));
+    assert!(rt.accessibility_action("item-2", rune_a11y::Action::Click, None));
     rt.frame(0.0);
     assert_eq!(read(&rt.state).outer_a11y, 1);
     assert_eq!(
         read(&rt.state).a11y,
         [
-            ("item-1".to_owned(), accesskit::Action::Click, true),
-            ("item-2".to_owned(), accesskit::Action::Click, false),
+            ("item-1".to_owned(), rune_a11y::Action::Click, true),
+            ("item-2".to_owned(), rune_a11y::Action::Click, false),
         ]
     );
 }
@@ -543,7 +543,7 @@ fn new_chains_preserve_order_reborrow_and_live_local_meet_semantics() {
     }
 
     let edit = TextEdit::default();
-    let ev = PointerEvent { x: 7.0, y: 9.0, window_x: 17.0, window_y: 19.0, ..PointerEvent::default() };
+    let ev = { let mut _v = PointerEvent::default(); _v.x = 7.0; _v.y = 9.0; _v.window_x = 17.0; _v.window_y = 19.0; _v };
 
     for (first, second, want_live, want_local) in [
         (0, 0, true, false),

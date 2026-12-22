@@ -1,9 +1,11 @@
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)] use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::el::{El, PassiveShapeMode, col, el, icon};
-use crate::render::KIND_RECT;
 use crate::rewind::Rewind;
 use rune_motion::AnimExt;
 
@@ -69,12 +71,12 @@ fn rotation_icon_loop_step_matches_ordinary_frames_across_scales_and_wraps() {
                 .unwrap_or_else(|why| panic!("scale {scale} frame {frame}: loop_step refused: {why}"));
             assert_eq!(patched.len(), 1, "scale {scale} frame {frame}: patches only the spinner glyph");
             let idx = patched[0] as usize;
-            assert_eq!(stepped.instances[idx].params[1], KIND_GLYPH);
+            assert_eq!(stepped.instances[idx].kind(), Some(crate::render::Kind::Glyph));
             if stepped.instances[idx].params[0] > 0.0 {
                 saw_nonzero = true;
             }
             // Keep ordinary frame's clock identical to the stepped runtime's.
-            ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+            ordinary.core_mut().paint.keep.or_insert().cycles.check_clock = Some(stepped.clock);
             ordinary.frame(dt);
             assert_instances_identical(&stepped.instances, &ordinary.instances, &format!("scale {scale} frame {frame}"));
         }
@@ -128,7 +130,7 @@ fn rotation_slot_preserves_base_icon_rotation_time_scale_and_cycles_beside_it() 
             .loop_step(dt)
             .unwrap_or_else(|why| panic!("frame {frame}: loop_step refused: {why}"));
         assert_eq!(patched.len(), 2, "frame {frame}: patches both dot and rotating icon");
-        ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+        ordinary.core_mut().paint.keep.or_insert().cycles.check_clock = Some(stepped.clock);
         ordinary.frame(dt);
         assert_instances_identical(&stepped.instances, &ordinary.instances, &format!("combined frame {frame}"));
     }
@@ -227,7 +229,7 @@ fn reduced_motion_keeps_rotating_icon_resting_and_unfiltered() {
     rt.set_system_reduced_motion(true);
     rt.wall_start = Some(crate::time::now());
     assert!(!rt.frame(0.0), "reduced motion stops rotation loop");
-    let glyph = rt.instances.iter().find(|i| i.params[1] == KIND_GLYPH).expect("icon glyph");
+    let glyph = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Glyph)).expect("icon glyph");
     assert_eq!(glyph.params[0], 0.0, "holds calm 0-radian pose");
     assert_eq!(glyph.uv[2], 0.0, "stays on crisp 1:1 resting icon path");
     // A loop reduced motion holds still is not one a step has to draw.
@@ -296,7 +298,7 @@ fn paced_rotation_loop_step_advances_timer_and_matches_ordinary_frames() {
             .loop_step(dt)
             .unwrap_or_else(|why| panic!("paced wake {frame}: loop_step refused: {why}"));
         assert_eq!(patched.len(), 1);
-        ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+        ordinary.core_mut().paint.keep.or_insert().cycles.check_clock = Some(stepped.clock);
         assert!(!ordinary.frame(dt));
         assert_instances_identical(&stepped.instances, &ordinary.instances, &format!("paced wake {frame}"));
         let next_due = stepped.wake_deadline().expect("next wake armed");
@@ -349,7 +351,7 @@ fn rotation_spinner_in_faded_parent_steps_when_layer_folds_and_when_it_stays_ope
 
         assert!(stepped.frame(0.0), "{label}: rotation loop animates");
         assert!(ordinary.frame(0.0));
-        let has_layer = stepped.instances.iter().any(|q| q.params[1] == crate::render::KIND_LAYER);
+        let has_layer = stepped.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Layer));
         assert_eq!(has_layer, expect_layer, "{label}: layer fold expectation");
         assert_instances_identical(&stepped.instances, &ordinary.instances, &format!("{label} frame 0"));
 
@@ -360,7 +362,7 @@ fn rotation_spinner_in_faded_parent_steps_when_layer_folds_and_when_it_stays_ope
                 .loop_step(dt)
                 .unwrap_or_else(|why| panic!("{label} frame {frame}: loop_step refused: {why}"));
             assert_eq!(patched.len(), 1, "{label} frame {frame}: patches only the spinner glyph");
-            ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+            ordinary.core_mut().paint.keep.or_insert().cycles.check_clock = Some(stepped.clock);
             ordinary.frame(dt);
             assert_instances_identical(&stepped.instances, &ordinary.instances, &format!("{label} frame {frame}"));
         }
@@ -398,7 +400,7 @@ fn rotation_spinner_alone_in_faded_box_under_same_sized_spinner_turns_the_right_
             .loop_step(dt)
             .unwrap_or_else(|why| panic!("stacked frame {frame}: loop_step refused: {why}"));
         assert_eq!(patched.len(), 2, "stacked frame {frame}: both spinners patched");
-        ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+        ordinary.core_mut().paint.keep.or_insert().cycles.check_clock = Some(stepped.clock);
         ordinary.frame(dt);
         assert_instances_identical(&stepped.instances, &ordinary.instances, &format!("stacked frame {frame}"));
     }
@@ -508,13 +510,13 @@ fn cycle_dot_in_faded_parent_steps_when_layer_folds_and_when_it_stays_open() {
         ordinary.wall_start = stepped.wall_start;
 
         assert!(stepped.frame(0.0), "{label}: cycle animates");
-        ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+        ordinary.core_mut().paint.keep.or_insert().cycles.check_clock = Some(stepped.clock);
         assert!(ordinary.frame(0.0));
-        let has_layer = stepped.instances.iter().any(|q| q.params[1] == crate::render::KIND_LAYER);
+        let has_layer = stepped.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Layer));
         assert_eq!(has_layer, expect_layer, "{label}: layer fold expectation");
         assert_instances_identical(&stepped.instances, &ordinary.instances, &format!("{label} frame 0"));
 
-        let dot_node = stepped.core().paint.keep.cycles.slots[0].node;
+        let dot_node = stepped.core().paint.keep.or_init().cycles.slots[0].node;
         let dt = 1.0 / 20.0;
         for frame in 1..=12 {
             let wall_t = frame as f64 * dt;
@@ -524,18 +526,18 @@ fn cycle_dot_in_faded_parent_steps_when_layer_folds_and_when_it_stays_open() {
                 .loop_step(dt)
                 .unwrap_or_else(|why| panic!("{label} frame {frame}: loop_step refused: {why}"));
             assert_eq!(patched.len(), 1, "{label} frame {frame}: patches only the cycle dot");
-            ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+            ordinary.core_mut().paint.keep.or_insert().cycles.check_clock = Some(stepped.clock);
             ordinary.frame(dt);
             assert_instances_close(&stepped.instances, &ordinary.instances, &format!("{label} frame {frame}"));
-            let s_inh = stepped.core().paint.inh_scratch[dot_node];
-            let o_inh = ordinary.core().paint.inh_scratch[dot_node];
+            let (s_inh, o_inh) = (stepped.core().paint.inh_scratch[dot_node], ordinary.core().paint.inh_scratch[dot_node]);
+            let (s_mod, o_mod) = (stepped.core().paint.inh_mod_of(&s_inh), ordinary.core().paint.inh_mod_of(&o_inh));
             assert!(
                 (s_inh.opacity - o_inh.opacity).abs() <= 1e-5
-                    && (s_inh.paint_opacity - o_inh.paint_opacity).abs() <= 1e-5
-                    && (s_inh.hit_opacity - o_inh.hit_opacity).abs() <= 1e-5,
+                    && (s_mod.paint_opacity - o_mod.paint_opacity).abs() <= 1e-5
+                    && (s_mod.hit_opacity - o_mod.hit_opacity).abs() <= 1e-5,
                 "{label} frame {frame}: inh_scratch mismatch: stepped=({}, {}, {}) ordinary=({}, {}, {})",
-                s_inh.opacity, s_inh.paint_opacity, s_inh.hit_opacity,
-                o_inh.opacity, o_inh.paint_opacity, o_inh.hit_opacity,
+                s_inh.opacity, s_mod.paint_opacity, s_mod.hit_opacity,
+                o_inh.opacity, o_mod.paint_opacity, o_mod.hit_opacity,
             );
         }
 
@@ -609,7 +611,7 @@ fn cycle_dot_alone_in_faded_box_under_like_dot_steps_the_right_instance() {
             .loop_step(dt)
             .unwrap_or_else(|why| panic!("stacked dot frame {frame}: loop_step refused: {why}"));
         assert_eq!(patched, vec![0, 1], "stacked dot frame {frame}: patches both dots");
-        ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+        ordinary.core_mut().paint.keep.or_insert().cycles.check_clock = Some(stepped.clock);
         ordinary.frame(dt);
         assert_instances_close(&stepped.instances, &ordinary.instances, &format!("stacked dot frame {frame}"));
     }
@@ -666,7 +668,7 @@ fn single_primitive_slide_in_faded_box_steps_when_layer_folds() {
         let mut rt = Runtime::new((), view, (100.0, 40.0), Env::new(true, 1.0));
         assert!(rt.frame(0.0));
         assert!(
-            !rt.instances.iter().any(|q| q.params[1] == crate::render::KIND_LAYER),
+            !rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Layer)),
             "{label}: single-primitive slide inside faded box should fold its layer"
         );
         // Settle anchor on a second frame, then check loop_step_checked parity.
@@ -899,7 +901,7 @@ fn arm_shape_tick(rt: &mut Runtime<ShapeTickState>) {
 fn bar_index(rt: &Runtime<ShapeTickState>, w: f32) -> usize {
     rt.instances
         .iter()
-        .position(|q| q.params[1] == KIND_RECT && (q.rect[2] - w).abs() < 0.01)
+        .position(|q| q.kind() == Some(crate::render::Kind::Rect) && (q.rect[2] - w).abs() < 0.01)
         .unwrap_or_else(|| panic!("a {w} wide bar"))
 }
 
@@ -963,18 +965,18 @@ fn paint_cycle_tick_declines_length_changing_shape_rev_without_mutating() {
 }
 
 #[test]
-fn paint_cycle_tick_declines_passive_shape_bump_with_rewind_attached() {
+fn paint_cycle_tick_splices_passive_shape_bump_with_rewind_attached() {
     let (mut web, rev) = shape_tick_runtime(true);
-    assert!(web.core().motion.rewind().is_some(), "the test attaches Rewind");
-    assert!(web.core().motion.rewind_can_record_unchanged(web.viewport), "the tick would otherwise record Rewind unchanged");
+    let frames0 = web.state.rewind.as_ref().expect("the test attaches Rewind").frames();
+    assert!(frames0 >= 1 && web.core().motion.rewind_can_record_unchanged(web.viewport));
     rev.set(1);
     arm_shape_tick(&mut web);
-    assert!(
-        !web.core_mut().paint_cycle_tick(),
-        "a Rewind-attached tick leaves a shape bump to an ordinary frame"
-    );
-    assert!(!web.core().cycle_shape_spliced(), "a declined tick splices nothing");
-    assert!(web.core().has_dirty_versioned_shape(), "the declined revision stays dirty");
+    assert!(web.core_mut().paint_cycle_tick(), "a Rewind-attached tick splices a fixed-arity shape bump");
+    assert!(web.core().cycle_shape_spliced() && !web.core().has_dirty_versioned_shape());
+    let rewind = web.state.rewind.as_ref().expect("the test attaches Rewind");
+    assert_eq!(rewind.frames(), frames0 + 1, "paint_cycle_tick must append an unchanged Rewind frame");
+    let clip = rewind.freeze();
+    assert_eq!((clip.frame(frames0 - 1), clip.changes(frames0).is_empty()), (clip.frame(frames0), true));
 }
 
 #[test]

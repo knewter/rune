@@ -1,4 +1,4 @@
-//! Markdown source to blocks: the pulldown-cmark event walk, code spans, GFM tables, and the
+//! Markdown source to blocks: the rune-markdown event walk, code spans, GFM tables, and the
 //! maps from source bytes to rendered text.
 
 use super::*;
@@ -16,13 +16,66 @@ use map::{code_span_content_range, map_code_span};
 use table::pending_table;
 use text::{push_html_text, push_inline_html, push_plain_inline_text, should_break_before_code};
 
-pub(super) use builder::{MAX_TABLE_COLUMNS, build_deep_tail, line_indent_cols};
+pub(super) use builder::{MAX_TABLE_COLUMNS, MAX_TABLE_PARSED_CELLS, build_deep_tail, line_indent_cols};
 pub(super) use map::{BlockMap, SpanMap};
 #[cfg(test)]
 pub(super) use map::SpanMapEntry;
 pub(super) use probe::probe_doc_tail;
 #[cfg(test)]
 pub(in crate::markdown) use text::{backward_scan_steps, reset_backward_scan_steps};
+
+/// Block-container depth limit passed to `Parser::new_ext_with_max_block_depth`: covers
+/// `builder::MAX_ELEMENT_DEPTH` (`511`) plus the nested-list (`256+` lists = `512+` containers)
+/// and blockquote (`515+`) inputs that enter `DeepTail` collapsing, while staying bounded.
+const PARSER_MAX_BLOCK_DEPTH: usize = 1024;
+
+#[inline]
+pub(super) fn parser_ext(src: &str, opts: Options) -> Parser<'_> {
+    // `Table` tracks column count via `align`/`head` and omits absent trailing cells, so skipping
+    // synthetic trailing `TableCell` padding avoids `O(rows * cols)` event amplification on sparse
+    // wide tables while preserving interior empty cells.
+    Parser::new_ext_with_max_block_depth(
+        src,
+        opts | Options::NO_TABLE_CELL_PADDING | Options::TABLES_INTERRUPT_PARAGRAPH,
+        PARSER_MAX_BLOCK_DEPTH,
+    )
+}
+
+/// True when a top-level table starting at `at` directly follows a non-blank line and its
+/// delimiter row has not yet ended with `\n` or `\r`. While the delimiter line is still open at
+/// EOF, appending text (for example `x` or an extra `|---`) can turn the table back into lines of
+/// the preceding paragraph, so the incremental cache must hold its cut at the preceding block.
+fn unclosed_interrupting_table(src: &str, at: usize) -> bool {
+    if at == 0 {
+        return false;
+    }
+    let bytes = src.as_bytes();
+    let prev_end = if bytes[at - 1] == b'\n' && at >= 2 && bytes[at - 2] == b'\r' {
+        at - 2
+    } else {
+        at - 1
+    };
+    let prev_start = bytes[..prev_end]
+        .iter()
+        .rposition(|&b| matches!(b, b'\n' | b'\r'))
+        .map_or(0, |i| i + 1);
+    if bytes[prev_start..prev_end]
+        .iter()
+        .all(|&b| matches!(b, b' ' | b'\t'))
+    {
+        return false;
+    }
+    let Some(rel_hdr_eol) = bytes[at..].iter().position(|&b| matches!(b, b'\n' | b'\r')) else {
+        return true;
+    };
+    let mut delim_start = at + rel_hdr_eol + 1;
+    if bytes[at + rel_hdr_eol] == b'\r' && bytes.get(delim_start) == Some(&b'\n') {
+        delim_start += 1;
+    }
+    !bytes[delim_start..]
+        .iter()
+        .any(|&b| matches!(b, b'\n' | b'\r'))
+}
 
 /// What the source ends inside, from the last block-level start the walk met.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -78,6 +131,9 @@ pub(super) struct Source {
     pub(super) coloured: usize,
     /// The fence's closing line hasn't arrived.
     pub(super) open: bool,
+    /// Whether every text chunk appended to this block matched `&src[range]` byte-for-byte
+    /// (no tab expansion, CRLF/CR normalization, or NUL replacement).
+    pub(super) verbatim: bool,
 }
 
 pub(super) const PAD: &str = "\u{202f}\u{202f}";
@@ -158,7 +214,7 @@ pub(super) fn parse_doc_with(src: &str, dialect: Dialect) -> ParsedDoc {
     parse_doc_tail(src, dialect).0
 }
 
-/// [`parse_doc_with`], plus whether `pulldown-cmark` registered any link reference definition
+/// [`parse_doc_with`], plus whether `rune-markdown` registered any link reference definition
 /// and a `None` streaming patch offset (non-streaming parses never patch the tail).
 pub(super) fn parse_doc_with_refs(src: &str, dialect: Dialect) -> (ParsedDoc, bool, Option<usize>) {
     let (doc, _, has_ref_def) = parse_doc_tail(src, dialect);
@@ -196,7 +252,7 @@ impl SkipMode {
     }
 }
 
-/// [`parse_doc_with`], what the source ends inside, and whether `pulldown-cmark` registered any
+/// [`parse_doc_with`], what the source ends inside, and whether `rune-markdown` registered any
 /// link reference definition.
 pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, bool) {
     #[cfg(test)]
@@ -205,7 +261,7 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
     let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     let (parse_src, mut math) = math::Math::prepare(src, opts, dialect.math_allow_suffix);
     let parse_src: &str = &parse_src;
-    let parser = Parser::new_ext(parse_src, opts);
+    let parser = parser_ext(parse_src, opts);
     let has_ref_def = parser.reference_definitions().iter().next().is_some();
     let mut events = super::interrupt::list_interrupts(parse_src, parser.into_offset_iter());
     let mut skip: Option<SkipMode> = None;
@@ -243,9 +299,11 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
         if starts_block && b.stack.len() == 1 && b.code.is_none() {
             b.past_bound_items = 0;
             b.flush_inline();
-            let at = src[..range.start].rfind('\n').map_or(0, |i| i + 1);
+            let at = src[..range.start].rfind(['\n', '\r']).map_or(0, |i| i + 1);
             b.root_start = at;
-            let hold_cut = math.holds_cut(at);
+            let hold_cut = math.holds_cut(at)
+                || (matches!(ev, Event::Start(Tag::Table(_)))
+                    && unclosed_interrupting_table(src, at));
             top_list_cut = None;
             top_list_loose = false;
             if !events.made() && !hold_cut {
@@ -334,7 +392,7 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
             Event::Start(Tag::Table(_)) | Event::Rule => Tail::None,
             _ => b.tail,
         };
-        if b.code.is_none() && math.claim(&mut b, src, &ev, &range) {
+        if b.code.is_none() && math.claim(&mut b, src, parse_src, &ev, &range) {
             continue;
         }
         match ev {
@@ -347,12 +405,17 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
                     Some(0) => (range, &*t),
                     Some(cut) => (range.start + cut..range.end, &t[cut..]),
                 };
-                if let Some((code, _, map)) = &mut b.code {
+                if let Some((code, _, map, verbatim)) = &mut b.code {
                     let start = code.len();
+                    if *verbatim {
+                        *verbatim = src.get(range.clone()).is_some_and(|s| {
+                            s.len() == t.len() && (std::ptr::eq(s.as_ptr(), t.as_ptr()) || s == t)
+                        });
+                    }
                     code.push_str(t);
-                    map.push(range, start..code.len());
+                    map.push_checked(range, start..code.len(), src.as_bytes(), code.as_bytes());
                 } else {
-                    push_plain_inline_text(&mut b, t, range);
+                    push_plain_inline_text(&mut b, src, t, range);
                 }
             }
             Event::InlineHtml(t) if dialect.html_as_text => {
@@ -362,13 +425,13 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
                     Some(cut) => (range.start + cut..range.end, &t[cut..]),
                 };
                 if b.code.is_none() {
-                    push_inline_html(&mut b, t, range, dialect.hard_breaks);
+                    push_inline_html(&mut b, src, t, range, dialect.hard_breaks);
                 }
             }
             Event::Html(t) if dialect.html_as_text => {
                 if b.code.is_none() {
                     let inl = b.inline();
-                    push_html_text(&mut inl.1.text, &mut inl.3, &t, range, '\n');
+                    push_html_text(src, &mut inl.1.text, &mut inl.3, &t, range, '\n');
                 }
             }
             Event::Code(t) => {
@@ -398,7 +461,7 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
                 }
                 let start = inl.1.text.len();
                 inl.1.text.push(' ');
-                inl.3.push(range, start..inl.1.text.len());
+                inl.3.push_checked(range, start..inl.1.text.len(), src.as_bytes(), inl.1.text.as_bytes());
             }
             Event::HardBreak | Event::SoftBreak => {
                 let inl = b.inline();
@@ -408,7 +471,7 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
                 }
                 let start = inl.1.text.len();
                 inl.1.text.push('\n');
-                inl.3.push(range, start..inl.1.text.len());
+                inl.3.push_checked(range, start..inl.1.text.len(), src.as_bytes(), inl.1.text.as_bytes());
             }
             Event::TaskListMarker(checked) => {
                 if let Some((Container::Item(idx), _, _)) = b.stack.last() {
@@ -426,8 +489,8 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
         b.emit_deep_tail(src, start..src.len());
     }
     b.flush_inline();
-    if let Some((text, fence, map)) = b.code.take() {
-        b.push_code(text, fence, map, true);
+    if let Some((text, fence, map, verbatim)) = b.code.take() {
+        b.push_code(text, fence, map, true, verbatim);
     }
     // Unwind containers left open by a partial stream.
     while b.stack.len() > 1 {

@@ -242,8 +242,8 @@ fn default_and_custom_controls_and_overlays_honor_theme_parity() {
 
     let btn_r = by_key(&els, "btn-focus").rect;
     let ib_r = by_key(&els, "ib-focus").rect;
-    assert!(has_outline_ring(&rt_def, btn_r, 2.0, 4.0), "default Button keeps (2.0, 2.0) focus ring");
-    assert!(has_outline_ring(&rt_def, ib_r, 2.0, 4.0), "default IconButton keeps (2.0, 2.0) focus ring");
+    assert!(has_outline_ring(&rt_def, btn_r, 2.0, 0.0), "default Button rings inside its edge (2.0, -2.0)");
+    assert!(has_outline_ring(&rt_def, ib_r, 2.0, 0.0), "default IconButton rings inside its edge (2.0, -2.0)");
 
     let kb = under(&els, "kb-neutral", "key0");
     assert_eq!(kb.fill, base.c.layer_03);
@@ -298,7 +298,7 @@ fn default_and_custom_controls_and_overlays_honor_theme_parity() {
     let ib_r = by_key(&els, "ib-focus").rect;
     assert!(has_outline_ring(&rt_sq, btn_r, 1.0, 0.0), "custom Button draws 1px inset focus ring");
     assert!(has_outline_ring(&rt_sq, ib_r, 1.0, 0.0), "custom IconButton draws 1px inset focus ring");
-    assert!(!has_outline_ring(&rt_sq, btn_r, 2.0, 4.0), "legacy outward button ring replaced");
+    assert!(!has_outline_ring(&rt_sq, btn_r, 2.0, 0.0), "the default 2px ring is replaced");
 
     let kb = under(&els, "kb-neutral", "key0");
     assert_eq!((kb.radius, kb.fill), (0.0, CUSTOM_SURFACE));
@@ -562,15 +562,15 @@ fn text_scale_preserves_radio_offset_dialog_close_roundtrip_and_callout_border_i
     let els_2x = render(base.with_text_scale(2.0));
     let els_rt = render(base.with_text_scale(2.0).with_text_scale(1.0));
 
-    // 1. RadioGroup preserves legacy y = 2.0 vertical offset at 1x and 2x text scale.
-    for (label, els, expected_stack_h) in [("1x", &els_1x, 20.0), ("2x", &els_2x, 40.0)] {
+    // 1. The radio circle stands in its focus ring's frame (4pt a side) at 1x and 2x text scale.
+    for (label, els) in [("1x", &els_1x), ("2x", &els_2x)] {
         let stack = under(els, "radio", "stack");
         let ctrl = under(els, "radio", "control");
-        assert_eq!(stack.rect[3], expected_stack_h, "{label}: radio stack height");
+        assert_eq!(stack.rect[3], 24.0, "{label}: radio stack height");
         assert_eq!((ctrl.rect[2], ctrl.rect[3]), (16.0, 16.0), "{label}: radio circle size");
         assert!(
-            (ctrl.rect[1] - stack.rect[1] - 2.0).abs() < 1e-3,
-            "{label}: expected y=2.0 offset, got {}",
+            (ctrl.rect[1] - stack.rect[1] - 4.0).abs() < 1e-3,
+            "{label}: expected y=4.0 offset, got {}",
             ctrl.rect[1] - stack.rect[1]
         );
     }

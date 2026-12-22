@@ -2,9 +2,9 @@
 //! narrow-space padding, isolate marks, any bidirectional format character), while each
 //! character a reader moves to still names the drawn bytes it stands for.
 
-use accesskit::{NodeId, Role};
+use rune_a11y::{NodeId, Role};
 
-use super::text::{byte_at, position};
+use super::text::{byte_at, runs::position};
 use crate::{Cx, Direction, El, Env, Runtime, col, text};
 
 /// "Run `npm i` now" as Markdown draws it: the code inside two narrow no-break spaces and an

@@ -1,11 +1,14 @@
 //! Rest, shutdown, generation pruning, and heap accounting for [`PresentBridge`].
 
+use std::sync::Arc;
+
 use rune_core::time::now;
 use rune_paint::Instance;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use rune_motion::NodeId;
 
+use super::super::latch::used;
 use super::super::{
     CapturedLayer, CommittedLayerMeta, Executor, FallbackPose, PendingHostFrame, PresentBridge,
 };
@@ -26,6 +29,13 @@ fn drop_empty_vec<T>(v: &mut Vec<T>, cap: usize) {
 fn shrink_vec_to_zero<T>(v: &mut Vec<T>, cap: usize) {
     if v.capacity() > cap {
         v.shrink_to(0);
+    }
+}
+
+fn shrink_vec_hysteresis<T>(v: &mut Vec<T>, floor: usize) {
+    let target = v.len().max(floor);
+    if v.capacity() > target.saturating_mul(2) {
+        v.shrink_to(target);
     }
 }
 
@@ -51,7 +61,17 @@ fn prune_gen_table<K: Eq + core::hash::Hash>(
 impl PresentBridge {
     /// Soft-trims transient pool and staging buffers during active 30 s `TrimUnused` without
     /// disturbing live retained layers, armed pose state, or active presenter springs.
+    #[inline]
     pub fn trim_unused(&mut self) {
+        if !used() {
+            return;
+        }
+        self.trim_unused_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn trim_unused_cold(&mut self) {
         self.prev_contents.clear();
         if self.prev_contents.capacity() > 16 {
             self.prev_contents.shrink_to(0);
@@ -63,6 +83,7 @@ impl PresentBridge {
         self.chrome_paint_spans.clear();
         shrink_vec_to_zero(&mut self.chrome_paint_spans, 16);
         if !self.has_base_stream {
+            self.invalidate_base_fingerprint();
             if self.base_instances.capacity() > 256 {
                 self.base_instances = Vec::new();
             }
@@ -70,14 +91,39 @@ impl PresentBridge {
                 self.base_overlay_hits = Vec::new();
             }
         }
+        self.shrink_live_instance_buffers();
         self.prune_retired_generations(false);
         self.update_gauge();
+    }
+
+    fn shrink_live_instance_buffers(&mut self) {
+        if self.open_capture.is_some() {
+            return;
+        }
+        if self.has_base_stream {
+            shrink_vec_hysteresis(&mut self.base_instances, 256);
+        }
+        for content in &mut self.contents {
+            if let Some(instances) = Arc::get_mut(&mut content.instances) {
+                shrink_vec_hysteresis(instances, 256);
+            }
+        }
     }
 
     /// Trims transient buffers during rest; returns `true` when the bridge is completely idle and
     /// holds zero retained layers, pending confirmations, or undrained feedback/fences so
     /// `PaintState::present` can drop back to `None` (joining any background thread cleanly).
+    #[inline]
     pub fn rest(&mut self, idle_rest: bool) -> bool {
+        if !used() {
+            return false;
+        }
+        self.rest_cold(idle_rest)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rest_cold(&mut self, idle_rest: bool) -> bool {
         self.clear_lazy_pose_arm();
         self.reset_pose_to_full_quiet();
         self.prev_contents.clear();
@@ -91,6 +137,7 @@ impl PresentBridge {
         self.chrome_paint_spans.clear();
         shrink_vec_to_zero(&mut self.chrome_paint_spans, 16);
         if !self.has_base_stream {
+            self.invalidate_base_fingerprint();
             if self.base_instances.capacity() > 256 {
                 self.base_instances = Vec::new();
             }
@@ -117,17 +164,33 @@ impl PresentBridge {
         {
             self.manual_active = false;
             self.local_feedback.clear();
-            self.shutdown();
+            self.shutdown_cold();
             return true;
+        }
+        if idle_rest {
+            self.shrink_live_instance_buffers();
         }
         self.update_gauge();
         false
     }
 
     /// Shuts down the active executor, joining any native presenter thread cleanly.
+    #[inline]
     pub fn shutdown(&mut self) {
+        if !used() {
+            return;
+        }
+        self.shutdown_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(in super::super) fn shutdown_cold(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.set_frame_hook(None);
         self.shutdown_executor_only();
         self.pending_present.clear();
+        self.has_confirmed_frame = false;
         self.open_capture = None;
         self.frame_captures.clear();
         self.drained_z_slots.clear();
@@ -146,6 +209,11 @@ impl PresentBridge {
         self.clear_lazy_pose_arm();
         self.reset_pose_to_full_quiet();
         self.has_base_stream = false;
+        self.saved_base_fingerprint = None;
+        self.prev_base_fingerprint = None;
+        self.saved_composited_valid = false;
+        self.pose_baseline_diverged = false;
+        self.saved_composited_lens = None;
         self.last_composited_frame_id = None;
         self.last_target_stamped_frame_id = None;
         self.glyph_pages = 0;
@@ -192,6 +260,9 @@ impl PresentBridge {
     #[doc(hidden)]
     #[inline]
     pub fn gen_table_lens(&self) -> (usize, usize) {
+        if !used() {
+            return (0, 0);
+        }
         (self.layer_gens.len(), self.target_gens.len())
     }
 
@@ -200,7 +271,17 @@ impl PresentBridge {
     }
 
     /// Approximate Rust heap bytes held directly by this bridge.
+    #[inline]
     pub fn approx_heap_bytes(&self) -> usize {
+        if !used() {
+            return 0;
+        }
+        self.approx_heap_bytes_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn approx_heap_bytes_cold(&self) -> usize {
         let contents: usize = self
             .contents
             .iter()
@@ -220,12 +301,21 @@ impl PresentBridge {
                 .committed
                 .values()
                 .map(|m| {
-                    m.hit_regions
-                        .capacity()
-                        .saturating_mul(size_of::<HitRegion>())
-                        + m.resource_fences
-                            .capacity()
+                    // Shared `Arc<[T]>` buffers live in `CommittedScene`'s `SCENE_GAUGE`; only
+                    // charge here when uniquely owned by the bridge so gauges never double-count.
+                    let hit_bytes = if Arc::strong_count(&m.hit_regions) == 1 {
+                        m.hit_regions.len().saturating_mul(size_of::<HitRegion>())
+                    } else {
+                        0
+                    };
+                    let fence_bytes = if Arc::strong_count(&m.resource_fences) == 1 {
+                        m.resource_fences
+                            .len()
                             .saturating_mul(size_of::<ResourceFence>())
+                    } else {
+                        0
+                    };
+                    hit_bytes.saturating_add(fence_bytes)
                 })
                 .sum::<usize>();
         let base = self.base_instances.capacity() * size_of::<Instance>()
@@ -255,6 +345,9 @@ impl PresentBridge {
     /// Current wall clock seconds relative to `epoch` when not running under a virtual clock.
     #[inline]
     pub fn wall_now_s(&self) -> f64 {
+        if !used() {
+            return 0.0;
+        }
         now().saturating_duration_since(self.epoch).as_secs_f64()
     }
 }

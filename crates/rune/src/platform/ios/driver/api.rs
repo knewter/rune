@@ -9,7 +9,7 @@ use std::sync::Arc;
 use rune_transfer::drag_out::{DragOperation, DragOperations, DragOutStart, DragOutcome};
 
 use crate::file_dialog::DialogOutcome;
-use crate::platform::embed::EmbedFrame;
+use crate::platform::embed_frame::FrameSummary;
 use crate::popup_menu::Show as PopupShow;
 #[cfg(feature = "accessibility")]
 use crate::runtime::RuntimeCore;
@@ -24,7 +24,8 @@ use crate::platform::ios::drag_drop::DropSessionKind;
 use crate::platform::ios::edit_actions::EditAction;
 use crate::platform::ios::keys::MappedKey;
 use crate::platform::ios::picker::IosModalPick;
-use crate::platform::ios::text::session::SessionSnapshot;
+use crate::platform::ios::text::session::{ActiveSession, SessionSnapshot};
+use crate::platform::ios::trackpad::TrackpadOutput;
 
 /// Type-erased interface held by `RuneView` so Objective-C callbacks drive any `App<S>` without
 /// knowing `S`.
@@ -39,6 +40,8 @@ pub(in crate::platform::ios) trait IosApp {
         dark: bool,
         safe_area: [f32; 4],
         keyboard_inset: f32,
+        visible: bool,
+        active: bool,
         wake: Waker,
     ) -> Result<(), String>;
     fn detach_layer(&mut self);
@@ -66,9 +69,11 @@ pub(in crate::platform::ios) trait IosApp {
     fn take_keyboard_dismiss_request(&mut self) -> bool;
     fn set_display_features(&mut self, features: Vec<crate::DisplayFeature>);
     fn set_network_status(&mut self, status: crate::NetworkStatus) -> bool;
+    fn notify_network_path_change(&mut self);
     fn sync_edr_headroom(&mut self, headroom: crate::EdrHeadroom);
     fn set_visible(&mut self, visible: bool);
     fn set_active(&mut self, active: bool);
+    fn set_keep_awake_lifecycle(&mut self, signal: crate::platform::idle_inhibit::ios::LifecycleSignal);
     /// Releases caches and invokes `on_rest` (and `on_memory_warning` when `memory_warning` is
     /// true). Returns `true` when the runtime is stale and should redraw once visible.
     fn trim_memory(&mut self, all: bool, memory_warning: bool) -> bool;
@@ -92,6 +97,7 @@ pub(in crate::platform::ios) trait IosApp {
         telemetry: crate::el::PointerTelemetry,
     ) -> bool;
     fn pointer_leave(&mut self) -> bool;
+    fn trackpad(&mut self, output: TrackpadOutput, mods: Mods);
     fn pointer_target_at(&self, x: f32, y: f32) -> crate::runtime::PointerTarget;
     fn current_pointer_target(&self) -> crate::runtime::PointerTarget;
     fn system_context_menu_at(&self, x: f32, y: f32) -> Option<crate::SystemContextMenuTarget>;
@@ -127,6 +133,8 @@ pub(in crate::platform::ios) trait IosApp {
     fn keys_lost(&mut self);
     fn can_perform_edit_action(&mut self, action: EditAction) -> bool;
     fn perform_edit_action(&mut self, action: EditAction) -> bool;
+    fn perform_responder_paste(&mut self, from_open_popup: bool) -> bool;
+    fn wants_system_paste_shortcut(&mut self) -> bool;
     fn touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot>;
     fn touch_handle_grab(&mut self, handle: Handle, x: f32, y: f32) -> bool;
     fn touch_handle_drag(&mut self, x: f32, y: f32) -> bool;
@@ -135,10 +143,14 @@ pub(in crate::platform::ios) trait IosApp {
     fn has_open_text_menu(&self) -> bool;
     fn open_selection_text_menu(&mut self) -> bool;
     fn resolve_text_menu(&mut self, picked: Option<&str>);
-    fn sample_text_session(&mut self) -> Option<SessionSnapshot>;
+    fn sample_text_session(&mut self, previous: Option<&ActiveSession>) -> Option<SessionSnapshot>;
+    fn rebind_text_session(&self, _sessions: &crate::platform::ios::text::session::SessionManager, _id: crate::platform::ios::text::session::SessionId) {}
     fn queue_keyboard_edit(&mut self, target: KeyboardTarget, edit: KeyboardEdit);
     fn queue_keyboard_closed(&mut self, target: KeyboardTarget);
-    fn frame_at(&mut self, at: Instant) -> Option<EmbedFrame>;
+    fn frame_at(&mut self, at: Instant) -> Option<FrameSummary>;
+    /// Runs a non-drawing background `poll` turn (zero Metal / layout work) and returns
+    /// `(dirty, wake_after_secs)` from `poll_wake_deadline`.
+    fn background_tick(&mut self) -> (bool, Option<f64>);
     /// Drains queued remote-notification callbacks without drawing or touching Metal (used when
     /// UIKit wakes the app in the background for a silent push or APNs token callback).
     fn drain_background_remote_notifications(&mut self);
@@ -156,7 +168,7 @@ pub(in crate::platform::ios) trait IosApp {
     #[cfg(feature = "accessibility")]
     fn send_escape(&mut self) -> bool;
     #[cfg(feature = "accessibility")]
-    fn perform_magic_tap(&mut self, target: Option<accesskit::NodeId>) -> bool;
+    fn perform_magic_tap(&mut self, target: Option<rune_a11y::NodeId>) -> bool;
     fn take_file_dialog(&mut self) -> Option<IosModalPick>;
     fn answer_file_dialog(&mut self, id: u64, outcome: DialogOutcome);
     fn cancel_file_dialogs(&mut self);

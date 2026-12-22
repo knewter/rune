@@ -5,6 +5,8 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 
 use super::labels::DateLabels;
+use super::picker_state::DatePickerEvent;
+use super::range::{DateRange, RangeRole};
 use super::value::{DateValue, MAX_YEAR, MIN_YEAR, Weekday};
 
 /// Predicate for disabling individual dates (for example weekends or holidays).
@@ -195,12 +197,21 @@ pub const fn end_of_week(date: DateValue, first_day_of_week: Weekday) -> DateVal
     }
 }
 
+/// Maximum inclusive span (in days, ~10 years) scanned synchronously when
+/// `allow_disabled_in_range(false)` is paired with a custom [`DisabledDateFn`] predicate.
+/// Wider spans fail closed so hover and keyboard previews cannot stall the UI thread; when no
+/// custom predicate is set (only `min`/`max` bounds), spans of any length validate in `O(1)`.
+pub(crate) const MAX_DISABLED_SCAN_DAYS: u32 = 3_660;
+
 /// Normalized inclusive `min`/`max` bounds and optional custom disabled-date predicate.
 #[derive(Clone, Default)]
 pub(crate) struct DateConstraints {
     pub min: Option<DateValue>,
     pub max: Option<DateValue>,
     pub disabled: Option<DisabledDateFn>,
+    pub min_span: Option<u32>,
+    pub max_span: Option<u32>,
+    pub disallow_disabled_in_range: bool,
 }
 
 impl DateConstraints {
@@ -213,7 +224,62 @@ impl DateConstraints {
             (Some(lo), Some(hi)) if lo > hi => (Some(lo), Some(lo)),
             other => other,
         };
-        DateConstraints { min, max, disabled }
+        DateConstraints {
+            min,
+            max,
+            disabled,
+            min_span: None,
+            max_span: None,
+            disallow_disabled_in_range: false,
+        }
+    }
+
+    pub(crate) fn with_range_rules(
+        mut self,
+        min_span: Option<u32>,
+        max_span: Option<u32>,
+        allow_disabled_in_range: bool,
+    ) -> DateConstraints {
+        let (min_span, max_span) = match (min_span.map(|n| n.max(1)), max_span.map(|n| n.max(1))) {
+            (Some(lo), Some(hi)) if lo > hi => (Some(lo), Some(lo)),
+            other => other,
+        };
+        self.min_span = min_span;
+        self.max_span = max_span;
+        self.disallow_disabled_in_range = !allow_disabled_in_range;
+        self
+    }
+
+    pub(crate) fn is_valid_range_end(&self, anchor: DateValue, end: DateValue) -> bool {
+        if !self.in_bounds(anchor) || !self.in_bounds(end) {
+            return false;
+        }
+        let range = DateRange::new(anchor, end);
+        let span = range.len_days();
+        if self.min_span.is_some_and(|lo| span < lo) || self.max_span.is_some_and(|hi| span > hi) {
+            return false;
+        }
+        let Some(f) = &self.disabled else {
+            return true;
+        };
+        if self.disallow_disabled_in_range && span > MAX_DISABLED_SCAN_DAYS {
+            return false;
+        }
+        if f(anchor) || (end != anchor && f(end)) {
+            return false;
+        }
+        if self.disallow_disabled_in_range && span > 2 {
+            let mut cur = range.start;
+            while let Some(next) = cur.add_days(1)
+                && next < range.end
+            {
+                if f(next) {
+                    return false;
+                }
+                cur = next;
+            }
+        }
+        true
     }
 
     pub(crate) fn is_bounded(&self) -> bool {
@@ -267,5 +333,134 @@ impl DateConstraints {
 /// Deterministic element key for a day cell inside a calendar keyed `prefix`.
 pub fn day_key(prefix: &str, date: DateValue) -> String {
     format!("{prefix}-day-{:04}-{:02}-{:02}", date.year(), date.month(), date.day())
+}
+
+/// Which header navigation button is being rendered by [`DatePicker::render_nav`](super::DatePicker::render_nav).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CalendarNavAction {
+    PrevYear,
+    PrevMonth,
+    NextMonth,
+    NextYear,
+}
+
+impl CalendarNavAction {
+    /// Key suffix appended after the calendar prefix (`"prev-year"`, `"prev-month"`, etc.).
+    pub const fn key_suffix(self) -> &'static str {
+        match self {
+            CalendarNavAction::PrevYear => "prev-year",
+            CalendarNavAction::PrevMonth => "prev-month",
+            CalendarNavAction::NextMonth => "next-month",
+            CalendarNavAction::NextYear => "next-year",
+        }
+    }
+
+    /// Accessible label (`"Previous year"`, `"Previous month"`, `"Next month"`, `"Next year"`).
+    pub const fn label(self) -> &'static str {
+        match self {
+            CalendarNavAction::PrevYear => "Previous year",
+            CalendarNavAction::PrevMonth => "Previous month",
+            CalendarNavAction::NextMonth => "Next month",
+            CalendarNavAction::NextYear => "Next year",
+        }
+    }
+
+    /// Plain fallback text label used when no custom [`DatePicker::render_nav`](super::DatePicker::render_nav) slot is set.
+    pub const fn default_text(self) -> &'static str {
+        match self {
+            CalendarNavAction::PrevYear => "<<",
+            CalendarNavAction::PrevMonth => "<",
+            CalendarNavAction::NextMonth => ">",
+            CalendarNavAction::NextYear => ">>",
+        }
+    }
+
+    pub(super) const fn event(self) -> DatePickerEvent {
+        match self {
+            CalendarNavAction::PrevYear => {
+                DatePickerEvent::MoveYears { delta: -1, focus_cell: false }
+            }
+            CalendarNavAction::PrevMonth => {
+                DatePickerEvent::MoveMonths { delta: -1, focus_cell: false }
+            }
+            CalendarNavAction::NextMonth => {
+                DatePickerEvent::MoveMonths { delta: 1, focus_cell: false }
+            }
+            CalendarNavAction::NextYear => {
+                DatePickerEvent::MoveYears { delta: 1, focus_cell: false }
+            }
+        }
+    }
+}
+
+/// Snapshot passed to [`DatePicker::render_nav`](super::DatePicker::render_nav).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalendarNavState<'a> {
+    /// Navigation action (`PrevYear`, `PrevMonth`, `NextMonth`, or `NextYear`).
+    pub action: CalendarNavAction,
+    /// Accessible button label.
+    pub label: &'a str,
+    /// Whether the target month/year lies within configured `min`/`max` bounds.
+    pub enabled: bool,
+    /// Whether the whole calendar widget is disabled.
+    pub widget_disabled: bool,
+    /// Effective interactivity (`enabled && !widget_disabled`).
+    pub active: bool,
+}
+
+/// Snapshot passed to [`DatePicker::render_weekday`](super::DatePicker::render_weekday).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalendarWeekdayState {
+    /// Weekday represented by this column.
+    pub weekday: Weekday,
+    /// Zero-based column index (`0..7`).
+    pub col_index: usize,
+    /// One-based ARIA column index (`1..=7`).
+    pub aria_col_index: usize,
+}
+
+/// Snapshot passed to [`DatePicker::render_day`](super::DatePicker::render_day).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalendarDayState {
+    /// Civil date and `in_month` flag for this cell.
+    pub day: CalendarDay,
+    /// One-based ARIA row index (`2..=7`, row `1` is the weekday header row).
+    pub row_index: usize,
+    /// One-based ARIA column index (`1..=7`).
+    pub column_index: usize,
+    /// Whether `day.date` is selected (single selected date, committed range member, or pending
+    /// range anchor).
+    pub selected: bool,
+    /// Position of `day.date` within the committed or previewed [`DateRange`](super::DateRange) (`RangeRole::None`
+    /// in single-date mode or outside any active range).
+    pub range_role: RangeRole,
+    /// `true` when `range_role` represents a live hover/focus preview before the second pick
+    /// commits the range.
+    pub range_preview: bool,
+    /// Whether `day.date` equals the configured `today` date (`aria-current="date"`).
+    pub today: bool,
+    /// Whether this individual day is out of bounds or rejected by `is_disabled`.
+    pub day_disabled: bool,
+    /// Whether the entire calendar widget is disabled.
+    pub widget_disabled: bool,
+    /// Whether this day is the roving `tabindex="0"` stop inside the grid.
+    pub roving: bool,
+}
+
+impl CalendarDayState {
+    /// Whether this day falls inside the committed or previewed range (`range_role != None`).
+    pub const fn in_range(self) -> bool {
+        self.range_role.is_in_range()
+    }
+
+    /// Whether this day starts the active range (`Start` or `Single`).
+    pub const fn is_range_start(self) -> bool {
+        self.range_role.is_start()
+    }
+
+    /// Whether this day ends the active range (`End` or `Single`).
+    pub const fn is_range_end(self) -> bool {
+        self.range_role.is_end()
+    }
 }
 

@@ -11,7 +11,7 @@ use super::host::build_parts;
 use super::{
     AfterCommittedSlot, AfterHiddenSlot, AfterPresentedSlot, AppOverlayDefaults, OverlayApp,
     OverlayDefaults, TypedOverlayApp, close_shared_updates, drain_shared_updates, notify_callback,
-    run_setup_hook,
+    impl_overlay_app, run_setup_hook,
 };
 use crate::OverlaySpec;
 use crate::compose::Compositor;
@@ -19,20 +19,23 @@ use crate::el::Tx;
 use crate::overlay::frame::{self, OverlayRenderArgs};
 use crate::overlay::requests::Update;
 use crate::overlay::{
-    Availability, OverlayCore, OverlayHandle, Shared, input, lifetime, pointer_inject, presence,
+    Availability, OverlayCore, OverlayHandle, Shared, lifetime, pointer_inject, presence,
 };
 use crate::runtime::{AppDriver, Runtime, RuntimeCore, Waker};
 use crate::time::Instant;
-use crate::tooling::AppSpec;
+use crate::app::AppSpec;
 use crate::window::DriverBridge;
 
-pub(in crate::overlay) struct Overlay<T: 'static> {
+pub(crate) struct Overlay<T: 'static> {
     pub(in crate::overlay) core: OverlayCore,
     pub(in crate::overlay) rt: Runtime<T>,
     pub(in crate::overlay) compositor: Option<Box<dyn Compositor<T>>>,
     pub(in crate::overlay) setup: Option<fn(&mut T, Waker)>,
     pub(in crate::overlay) on_availability: Option<fn(&mut T, Availability, &mut Tx)>,
     pub(in crate::overlay) on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut Tx)>,
+    pub(in crate::overlay) on_displays: Option<fn(&mut T, &crate::DisplayEvent, &[crate::Display], &mut Tx)>,
+    pub(in crate::overlay) on_active_space: Option<fn(&mut T, &mut Tx)>,
+    pub(in crate::overlay) on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<T>>,
     pub(in crate::overlay) shared: Arc<Shared<T>>,
     pub(in crate::overlay) after_hidden_slot: AfterHiddenSlot<T>,
     pub(in crate::overlay) after_presented_slot: AfterPresentedSlot<T>,
@@ -58,6 +61,9 @@ struct BorrowOverlayApp<'a, T: 'static> {
     setup: &'a mut Option<fn(&mut T, Waker)>,
     on_availability: Option<fn(&mut T, Availability, &mut Tx)>,
     on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut Tx)>,
+    on_displays: Option<fn(&mut T, &crate::DisplayEvent, &[crate::Display], &mut Tx)>,
+    on_active_space: Option<fn(&mut T, &mut Tx)>,
+    on_frame_drawn: &'a mut Option<crate::frame::encoded::OnFrameDrawn<T>>,
     shared: &'a Arc<Shared<T>>,
     after_hidden_slot: &'a mut AfterHiddenSlot<T>,
     after_presented_slot: &'a mut AfterPresentedSlot<T>,
@@ -78,6 +84,9 @@ macro_rules! with_app {
             setup: &mut $self.setup,
             on_availability: $self.on_availability,
             on_outside_press: $self.on_outside_press,
+            on_displays: $self.on_displays,
+            on_active_space: $self.on_active_space,
+            on_frame_drawn: &mut $self.on_frame_drawn,
             shared: &$self.shared,
             after_hidden_slot: &mut $self.after_hidden_slot,
             after_presented_slot: &mut $self.after_presented_slot,
@@ -125,6 +134,9 @@ impl<T: 'static> Overlay<T> {
             setup,
             on_availability,
             on_outside_press,
+            on_displays,
+            on_active_space,
+            on_frame_drawn,
             shared,
             after_hidden_slot,
             after_presented_slot,
@@ -139,6 +151,9 @@ impl<T: 'static> Overlay<T> {
                 setup,
                 on_availability,
                 on_outside_press,
+                on_displays,
+                on_active_space,
+                on_frame_drawn,
                 shared,
                 after_hidden_slot,
                 after_presented_slot,
@@ -161,6 +176,8 @@ impl<T: 'static> Overlay<T> {
         fn hide();
         fn hide_for_suspend();
         fn file_dialog_due() -> bool;
+        fn open_popup();
+        fn apply_window_focus(focused: bool);
         fn open_file_dialog() -> bool;
         fn refuse_hidden_file_dialog() -> bool;
         fn ready(showing: bool);
@@ -324,9 +341,17 @@ impl<T: 'static> Overlay<T> {
         &mut self,
         commit_layer: impl FnOnce(&mut OverlayCore),
     ) -> bool {
+        self.unchanged_frame_with_commit_flag(true, commit_layer)
+    }
+
+    pub(in crate::overlay) fn unchanged_frame_with_commit_flag(
+        &mut self,
+        force_regions_changed: bool,
+        commit_layer: impl FnOnce(&mut OverlayCore),
+    ) -> bool {
         with_app!(self, |core, app| core.unchanged_frame_with_commit(
             &mut app,
-            true,
+            force_regions_changed,
             commit_layer
         ))
     }
@@ -336,19 +361,7 @@ impl<T: 'static> Overlay<T> {
     }
 
     pub(in crate::overlay) fn touch_event(&mut self, touch: &winit::event::Touch) {
-        with_app!(self, |core, app| {
-            let app: &mut dyn OverlayApp = &mut app;
-            app.touch(touch);
-            core.take_titlebar_action(app);
-            core.begin_drag_out(app.rt_mut());
-            if matches!(
-                touch.phase,
-                winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled
-            ) {
-                core.position_owner.step(input::PositionEvent::LeftReleased);
-            }
-            core.dirty = true;
-        });
+        with_app!(self, |core, app| core.handle_touch(&mut app, touch));
     }
 
     pub(in crate::overlay) fn apply_wake(&mut self, woken: bool, updates: Vec<Update<T>>) {
@@ -411,7 +424,7 @@ impl<T: 'static> Overlay<T> {
     pub(in crate::overlay) fn quiet_step_frame(
         &mut self,
         presented: &crate::window::Presented,
-        config: &wgpu::SurfaceConfiguration,
+        config: &rune_gpu::SurfaceConfiguration,
         now: Instant,
         next_tick: Option<Instant>,
     ) -> Option<(bool, f64)> {
@@ -436,9 +449,9 @@ impl<T: 'static> Overlay<T> {
     pub(in crate::overlay) fn render_offscreen(
         &mut self,
         gpu: &crate::render::Gpu,
-        enc: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
-        format: wgpu::TextureFormat,
+        enc: &mut rune_gpu::CommandEncoder,
+        target: &rune_gpu::TextureView,
+        format: rune_gpu::TextureFormat,
         size: (u32, u32),
         dt: f64,
     ) -> bool {

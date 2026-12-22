@@ -2,6 +2,10 @@
 //! stationary nested `.virtual_rows` inside outer retained `PoseOnly` scrollports while still
 //! failing closed on active inner scroll motion or wheel targeting an inner scroller.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -31,10 +35,10 @@ const CARD_B: Color = Color {
     a: 1.0,
 };
 
-fn settle<S>(rt: &mut Runtime<S>) {
+fn settle<S: 'static>(rt: &mut Runtime<S>) {
     let _ = rt.frame(0.0);
-    for _ in 0..16 {
-        if !rt.frame(1.0 / 120.0) {
+    for _ in 0..40 {
+        if !rt.frame(1.0 / 120.0) && rt.wake_deadline().is_none() {
             break;
         }
     }
@@ -620,8 +624,8 @@ fn rounded_clip_inner_layer_scrollport_routes_to_passthrough_and_preserves_paint
         .iter()
         .position(|n| n.key.as_deref() == Some("plain-row-2"))
         .expect("plain-row-2");
-    assert_eq!(pre.core().paint.keep.recs[r2].capture_slot, BASE_CAPTURE_SLOT);
-    assert!(pre.core().paint.keep.recs[r2].keep);
+    assert_eq!(pre.core().paint.keep.or_init().recs[r2].capture_slot(), BASE_CAPTURE_SLOT);
+    assert!(pre.core().paint.keep.or_init().recs[r2].keep());
 
     pre.pointer_move(100.0, 100.0);
     let _ = pre.frame(1.0 / 60.0);
@@ -739,12 +743,12 @@ fn rounded_clip_inner_layer_scrollport_routes_to_passthrough_and_preserves_paint
         .position(|n| n.key.as_deref() == Some("interior-row-2"))
         .expect("interior-row-2");
     assert_eq!(
-        cut.core().paint.keep.recs[int_row].capture_slot,
+        cut.core().paint.keep.or_init().recs[int_row].capture_slot(),
         BASE_CAPTURE_SLOT,
         "unclipped interior row must be re-tagged to BASE_CAPTURE_SLOT on close passthrough"
     );
     assert!(
-        cut.core().paint.keep.recs[int_row].keep,
+        cut.core().paint.keep.or_init().recs[int_row].keep(),
         "unclipped interior row must preserve rec.keep = true on stationary close passthrough"
     );
 

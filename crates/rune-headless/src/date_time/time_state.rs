@@ -6,6 +6,7 @@ use super::machine::{
     apply_no_effect, next_field_id, step_segment,
 };
 use super::value::{HourCycle, TimeValue};
+use super::wiring::PasteSlot;
 
 /// State for an editable [`TimeField`](super::TimeField): holds the validated [`TimeValue`]
 /// (`None` when empty or incomplete), partial segment drafts, and the active segment / digit-entry
@@ -21,7 +22,9 @@ pub struct TimeFieldState {
     pub(crate) minute: Option<u8>,
     pub(crate) second: Option<u8>,
     pub(crate) pm: Option<bool>,
+    pm_explicit: bool,
     pub(crate) phase: SegmentEditPhase<TimeSegment>,
+    pub(crate) paste: PasteSlot,
     out_of_range: bool,
 }
 
@@ -41,7 +44,9 @@ impl TimeFieldState {
             minute: None,
             second: None,
             pm: None,
+            pm_explicit: false,
             phase: SegmentEditPhase::Idle,
+            paste: PasteSlot::default(),
             out_of_range: false,
         };
         s.set_value(value);
@@ -62,6 +67,54 @@ impl TimeFieldState {
     /// The last accepted valid [`TimeValue`] (`None` when empty or incomplete).
     pub fn value(&self) -> Option<TimeValue> {
         self.value
+    }
+
+    /// Current draft value stored in `segment`, or `None` if that segment is still empty
+    /// (`TimeSegment::Period` returns `Some(0)` for AM and `Some(1)` for PM; hours use canonical
+    /// 24-hour form `0..=23`).
+    pub fn draft(&self, segment: TimeSegment) -> Option<u32> {
+        match segment {
+            TimeSegment::Hour => self.hour.map(u32::from),
+            TimeSegment::Minute => self.minute.map(u32::from),
+            TimeSegment::Second => self.second.map(u32::from),
+            TimeSegment::Period => self.pm.map(u32::from),
+        }
+    }
+
+    /// Current draft hour slot in canonical 24-hour form (`0..=23`), if entered.
+    pub fn hour(&self) -> Option<u8> {
+        self.hour
+    }
+
+    /// Current draft minute slot (`0..=59`), if entered.
+    pub fn minute(&self) -> Option<u8> {
+        self.minute
+    }
+
+    /// Current draft second slot (`0..=59`), if entered.
+    pub fn second(&self) -> Option<u8> {
+        self.second
+    }
+
+    /// Current draft AM/PM period (`Some(false)` for AM, `Some(true)` for PM), if entered.
+    pub fn is_pm(&self) -> Option<bool> {
+        self.pm
+    }
+
+    /// Returns `self.pm` only when explicitly selected (or loaded from a full `TimeValue` / H24
+    /// entry), excluding the implicit AM default applied on the first H12 hour digit.
+    #[inline]
+    pub(crate) const fn explicit_pm(&self) -> Option<bool> {
+        if self.pm_explicit { self.pm } else { None }
+    }
+
+    /// Whether any segment currently holds a draft value or an active in-progress digit buffer.
+    pub fn has_draft(&self) -> bool {
+        self.hour.is_some()
+            || self.minute.is_some()
+            || self.second.is_some()
+            || self.pm.is_some()
+            || matches!(self.phase, SegmentEditPhase::Typing { .. })
     }
 
     /// Whether the accepted value is empty (`None`).
@@ -122,6 +175,7 @@ impl TimeFieldState {
         self.minute = t.map(TimeValue::minute);
         self.second = t.map(TimeValue::second);
         self.pm = t.map(TimeValue::is_pm);
+        self.pm_explicit = t.is_some();
     }
 
     /// Assembles a complete [`TimeValue`] from the current segment slots if all required parts
@@ -196,6 +250,7 @@ impl TimeFieldState {
                     let h = val.min(23) as u8;
                     self.hour = Some(h);
                     self.pm = Some(h >= 12);
+                    self.pm_explicit = true;
                 }
                 HourCycle::H12 => {
                     let h12 = val.clamp(1, 12) as u8;
@@ -227,6 +282,7 @@ impl TimeFieldState {
             self.hour = Some(shifted);
         }
         self.pm = Some(pm);
+        self.pm_explicit = true;
     }
 
     /// Clears a single segment (`Backspace`/`Delete`).
@@ -245,7 +301,10 @@ impl TimeFieldState {
             }
             TimeSegment::Minute => self.minute = (!allow_empty).then_some(0),
             TimeSegment::Second => self.second = (!allow_empty).then_some(0),
-            TimeSegment::Period if allow_empty => self.pm = None,
+            TimeSegment::Period if allow_empty => {
+                self.pm = None;
+                self.pm_explicit = false;
+            }
             TimeSegment::Period => self.set_period(false),
         }
     }
@@ -274,6 +333,7 @@ impl TimeFieldState {
                         };
                         self.hour = Some(next);
                         self.pm = Some(next >= 12);
+                        self.pm_explicit |= spec.cycle == HourCycle::H24;
                     }
                     (HourCycle::H12, false) => {
                         let pm = self.pm.unwrap_or(false);

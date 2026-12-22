@@ -53,6 +53,9 @@ fn map_entries<S: 'static>(
                 if let Some(shortcut) = item.key_equivalent_shortcut() {
                     row = row.shortcut(shortcut.menu_keycaps().join(if cfg!(target_os = "macos") { "" } else { "+" }));
                 }
+                if let Some(badge) = item.badge_text() {
+                    row = row.badge(badge);
+                }
                 let resolve = Rc::clone(on_resolve);
                 let clear_open = Rc::clone(open_path);
                 row = row.on_select_tx(move |s: &mut S, tx: &mut Tx| {
@@ -68,11 +71,7 @@ fn map_entries<S: 'static>(
                 let is_open = *enabled && current_open.starts_with(&path);
                 let sub_entries = map_entries(menu_key, menu.entries(), &path, current_open, open_path, on_resolve);
                 let sub_key = sub_menu_key(menu_key, &path);
-                let path: Rc<[usize]> = Rc::from(path);
                 let toggle_open = Rc::clone(open_path);
-                let toggle_path = Rc::clone(&path);
-                let click_open = Rc::clone(open_path);
-                let click_path = path;
                 let mut row = MenuItem::new(title)
                     .key(sub_key)
                     .disabled(!*enabled);
@@ -85,18 +84,9 @@ fn map_entries<S: 'static>(
                         let mut cur = toggle_open.borrow_mut();
                         if open {
                             cur.clear();
-                            cur.extend_from_slice(&toggle_path);
-                        } else if cur.starts_with(&toggle_path) {
-                            cur.truncate(toggle_path.len() - 1);
-                        }
-                    })
-                    .on_select(move |_: &mut S| {
-                        let mut cur = click_open.borrow_mut();
-                        if cur.starts_with(&click_path) {
-                            cur.truncate(click_path.len() - 1);
-                        } else {
-                            cur.clear();
-                            cur.extend_from_slice(&click_path);
+                            cur.extend_from_slice(&path);
+                        } else if cur.starts_with(&path) {
+                            cur.truncate(path.len() - 1);
                         }
                     });
                 MenuEntry::item(row)
@@ -111,7 +101,7 @@ impl Menu {
     /// [`rune::App::on_popup_menu`], ready to mount into `layer` with [`.build(&kit, &mut layer)`](Self::build).
     ///
     /// Maps every [`rune::PopupEntry`] (items, separators, disabled and checked states,
-    /// shortcut hints, and arbitrarily nested submenus), anchors at `request.anchor_rect()`
+    /// shortcut hints, badges, and arbitrarily nested submenus), anchors at `request.anchor_rect()`
     /// (dropping below the element, or covering it when `request.positioned()` is set) or at
     /// `request.point()`, flips/clamps and scrolls inside small windows via `El::anchored_fit`,
     /// invokes `on_resolve(state, Some(id), tx)` on pick or `on_resolve(state, None, tx)` on

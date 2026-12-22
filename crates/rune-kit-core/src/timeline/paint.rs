@@ -1,14 +1,15 @@
 //! Semantic theme snapshots and viewport-culled GPU [`Shape`] builders for the timeline ruler,
 //! virtualized clip lanes, and playhead/snap overlay.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashMap};
 
 use rune::{Color, LineCap, Shape};
+use rune_core::SmallVec;
 
 use super::math::{RulerTick, frame_to_x, visible_frame_range};
 use super::types::{
     ClipId, ClipTone, Frame, TimelineClip, TimelineDragPreview, TimelineMarker, TimelineTrack,
-    TrackId,
+    TrackId, sanitize_track_height,
 };
 use crate::Kit;
 
@@ -127,7 +128,7 @@ pub(crate) fn visible_track_bands(
     let mut bands = Vec::with_capacity(tracks.len().min(32));
     let mut cursor_y = -sy;
     for (idx, track) in tracks.iter().enumerate() {
-        let h = track.height.max(16.0);
+        let h = sanitize_track_height(track.height);
         let bottom = cursor_y + h;
         if bottom >= 0.0 && cursor_y <= viewport_height {
             bands.push(TrackBand { track_index: idx, y: cursor_y, height: h });
@@ -206,6 +207,9 @@ pub(crate) fn build_ruler_shape(mut buf: Shape, input: &RulerPaintInput<'_>) -> 
 pub(crate) struct LanesPaintInput<'a> {
     pub tracks: &'a [TimelineTrack],
     pub clips: &'a [TimelineClip],
+    pub clip_index: &'a HashMap<ClipId, usize>,
+    pub track_index: &'a HashMap<TrackId, usize>,
+    pub track_clips: &'a [Vec<usize>],
     pub ticks: &'a [RulerTick],
     pub selected_clips: &'a BTreeSet<ClipId>,
     pub hovered_clip: Option<&'a ClipId>,
@@ -226,39 +230,219 @@ pub(crate) fn build_lanes_shape(mut buf: Shape, input: &LanesPaintInput<'_>) -> 
     }
 
     let bands = visible_track_bands(input.tracks, input.scroll_y, vh);
-    let mut track_bands: BTreeMap<&TrackId, (f32, f32)> = BTreeMap::new();
 
     for band in &bands {
         let track = &input.tracks[band.track_index];
-        let bg = if band.track_index.is_multiple_of(2) {
-            input.theme.lane_even
-        } else {
-            input.theme.lane_odd
-        };
+        let bg = if band.track_index.is_multiple_of(2) { input.theme.lane_even } else { input.theme.lane_odd };
         buf = buf.rect([0.0, band.y, vw, band.height], bg);
         if track.locked {
             buf = buf.rect([0.0, band.y, vw, band.height], input.theme.lane_locked);
         }
         buf = buf.rect([0.0, band.y + band.height - 1.0, vw, 1.0], input.theme.lane_divider);
-        track_bands.insert(&track.id, (band.y, band.height));
     }
 
     for tick in input.ticks {
         let x = tick.x.round();
-        if x < -1.0 || x > vw + 1.0 {
-            continue;
-        }
+        if x < -1.0 || x > vw + 1.0 { continue; }
         let color = if tick.major { input.theme.grid_major } else { input.theme.grid_minor };
         buf = buf.line([x, 0.0], [x, vh], 1.0, LineCap::Butt, color);
     }
 
-    let (vis_start, vis_end) =
-        visible_frame_range(input.scroll_frame, input.px_per_frame, vw, 8.0);
+    if bands.is_empty() || input.clips.is_empty() {
+        return buf;
+    }
 
-    let mut overrides: BTreeMap<&ClipId, (&TrackId, Frame, Frame, bool)> = BTreeMap::new();
+    let (vis_start, vis_end) = visible_frame_range(input.scroll_frame, input.px_per_frame, vw, 8.0);
+    let overrides = ClipOverrides::from_preview(input.preview);
     let preview_invalid = input.preview.is_some_and(|p| p.rejection.is_some());
-    if let Some(prev) = input.preview {
-        overrides.insert(
+    let incoming = collect_incoming_cross_track(input, &bands, &overrides);
+    let unique_tracks = input.track_index.len() == input.tracks.len();
+    let mut inc_pos = 0usize;
+
+    for (band_pos, &band) in bands.iter().enumerate() {
+        let track_id = &input.tracks[band.track_index].id;
+        if !unique_tracks
+            && bands[band_pos + 1..].iter().any(|b| &input.tracks[b.track_index].id == track_id)
+        {
+            continue;
+        }
+        let bucket = if unique_tracks {
+            band.track_index
+        } else {
+            let Some(&ti) = input.track_index.get(track_id) else { continue };
+            ti
+        };
+        let inc_start = inc_pos;
+        while inc_pos < incoming.len() && incoming[inc_pos].0 == band_pos { inc_pos += 1; }
+        let band_inc = &incoming.as_slice()[inc_start..inc_pos];
+        let own = &input.track_clips[bucket];
+        let ctx = BandPaintCtx { band, track_id, vis_start, vis_end, vw, preview_invalid };
+        let (mut oi, mut ii, mut last_ci) = (0usize, 0usize, None);
+        while oi < own.len() || ii < band_inc.len() {
+            let ci = if oi < own.len() && (ii == band_inc.len() || own[oi] <= band_inc[ii].1) {
+                oi += 1;
+                own[oi - 1]
+            } else {
+                ii += 1;
+                band_inc[ii - 1].1
+            };
+            if last_ci == Some(ci) { continue; }
+            last_ci = Some(ci);
+            let clip = &input.clips[ci];
+            buf = paint_clip_in_band(buf, input, clip, &ctx, overrides.get(&clip.id));
+        }
+    }
+
+    buf
+}
+
+struct BandPaintCtx<'a> {
+    band: TrackBand,
+    track_id: &'a TrackId,
+    vis_start: Frame,
+    vis_end: Frame,
+    vw: f32,
+    preview_invalid: bool,
+}
+
+fn collect_incoming_cross_track(
+    input: &LanesPaintInput<'_>,
+    bands: &[TrackBand],
+    overrides: &ClipOverrides<'_>,
+) -> SmallVec<(usize, usize), 4> {
+    let mut incoming = SmallVec::new();
+    let Some(prev) = input.preview else { return incoming };
+    let unique_clips = input.clip_index.len() == input.clips.len();
+    let unique_tracks = input.track_index.len() == input.tracks.len();
+    let band_for = |tid: &TrackId| {
+        if unique_tracks {
+            let &ti = input.track_index.get(tid)?;
+            bands.binary_search_by_key(&ti, |b| b.track_index).ok()
+        } else {
+            bands.iter().rposition(|b| &input.tracks[b.track_index].id == tid)
+        }
+    };
+    for diff in std::iter::once(&prev.primary_diff).chain(prev.ripple_diffs.iter()) {
+        if unique_clips {
+            let Some(&ci) = input.clip_index.get(&diff.clip_id) else { continue };
+            if diff.after_track_id == input.clips[ci].track_id { continue; }
+            if let Some(ov) = overrides.get(&diff.clip_id)
+                && ov.0 != &input.clips[ci].track_id
+                && let Some(bp) = band_for(ov.0)
+            {
+                incoming.push((bp, ci));
+            }
+        } else if let Some(ov) = overrides.get(&diff.clip_id) && let Some(bp) = band_for(ov.0) {
+            for (ci, clip) in input.clips.iter().enumerate() {
+                if clip.id == diff.clip_id && &clip.track_id != ov.0 { incoming.push((bp, ci)); }
+            }
+        }
+    }
+    if incoming.len() > 1 {
+        rune_core::sort::small_sort_unstable_by(incoming.as_mut_slice(), |a, b| a < b);
+    }
+    incoming
+}
+
+fn paint_clip_in_band(
+    mut buf: Shape,
+    input: &LanesPaintInput<'_>,
+    clip: &TimelineClip,
+    ctx: &BandPaintCtx<'_>,
+    ov: Option<ClipOverride<'_>>,
+) -> Shape {
+    // Paint original ghost when clip belongs to this band and is actively previewed.
+    if ov.is_some() && &clip.track_id == ctx.track_id && clip.end() >= ctx.vis_start && clip.start <= ctx.vis_end {
+        let (orig_y, orig_h) = (ctx.band.y, ctx.band.height);
+        let gx0 = frame_to_x(clip.start as f64, input.scroll_frame, input.px_per_frame).max(-2.0);
+        let gx1 = frame_to_x(clip.end() as f64, input.scroll_frame, input.px_per_frame).min(ctx.vw + 2.0);
+        let gw = (gx1 - gx0).max(2.0);
+        let pad = 4.0_f32.min(orig_h * 0.15);
+        buf = buf.rounded_rect([gx0, orig_y + pad, gw, (orig_h - pad * 2.0).max(4.0)], 4.0, input.theme.clip_ghost);
+    }
+
+    let (eff_track, eff_start, eff_dur, is_ripple) =
+        ov.unwrap_or((&clip.track_id, clip.start, clip.duration, false));
+    if eff_track != ctx.track_id { return buf; }
+    let eff_end = eff_start.saturating_add(eff_dur.max(0));
+    if eff_end < ctx.vis_start || eff_start > ctx.vis_end { return buf; }
+
+    let (lane_y, lane_h) = (ctx.band.y, ctx.band.height);
+    let raw_x0 = frame_to_x(eff_start as f64, input.scroll_frame, input.px_per_frame);
+    let raw_x1 = frame_to_x(eff_end as f64, input.scroll_frame, input.px_per_frame);
+    let x0 = raw_x0.max(-2.0);
+    let x1 = raw_x1.min(ctx.vw + 2.0);
+    let w = (x1 - x0).max(2.0);
+    let pad = 4.0_f32.min(lane_h * 0.15);
+    let y = lane_y + pad;
+    let h = (lane_h - pad * 2.0).max(4.0);
+    let radius = 4.0_f32.min(w * 0.25).min(h * 0.25);
+
+    let is_affected = ov.is_some();
+    let selected = input.selected_clips.contains(&clip.id);
+    let hovered = input.hovered_clip == Some(&clip.id);
+    let fill = if is_affected && ctx.preview_invalid {
+        input.theme.clip_invalid_fill
+    } else {
+        clip.color.unwrap_or_else(|| input.theme.clip_tone(clip.tone))
+    };
+    let border = if is_affected && ctx.preview_invalid {
+        input.theme.clip_invalid_border
+    } else if is_ripple {
+        input.theme.clip_ripple_outline
+    } else if selected {
+        input.theme.clip_selected_border
+    } else if hovered {
+        input.theme.clip_hover_border
+    } else {
+        input.theme.clip_border
+    };
+    let border_w = if selected || (is_affected && ctx.preview_invalid) || is_ripple { 1.5 } else { 1.0 };
+
+    buf = buf.rounded_rect([x0, y, w, h], radius, border);
+    if w > border_w * 2.0 && h > border_w * 2.0 {
+        buf = buf.rounded_rect(
+            [x0 + border_w, y + border_w, w - border_w * 2.0, h - border_w * 2.0],
+            (radius - border_w).max(0.0),
+            fill,
+        );
+    }
+
+    // Trim handle accent bars on clips wide enough to display them.
+    if (raw_x1 - raw_x0) >= 14.0 {
+        let handle_h = (h - 10.0).max(4.0);
+        let hy = y + (h - handle_h) * 0.5;
+        if raw_x0 >= -2.0 && raw_x0 <= ctx.vw {
+            buf = buf.rounded_rect([raw_x0 + 3.0, hy, 2.0, handle_h], 1.0, input.theme.clip_handle);
+        }
+        if raw_x1 >= 0.0 && raw_x1 <= ctx.vw + 2.0 {
+            buf = buf.rounded_rect([raw_x1 - 5.0, hy, 2.0, handle_h], 1.0, input.theme.clip_handle);
+        }
+    }
+    buf
+}
+
+/// Upper bound on linear-scan entries before promoting a per-frame ID lookup to SipHash `HashMap`.
+const SMALL_LOOKUP_LIMIT: usize = 16;
+
+type ClipOverride<'a> = (&'a TrackId, Frame, Frame, bool);
+
+enum ClipOverrides<'a> {
+    None,
+    Inline(&'a TimelineDragPreview),
+    Map(HashMap<&'a ClipId, ClipOverride<'a>>),
+}
+
+impl<'a> ClipOverrides<'a> {
+    fn from_preview(preview: Option<&'a TimelineDragPreview>) -> Self {
+        let Some(prev) = preview else {
+            return Self::None;
+        };
+        if prev.ripple_diffs.len() < SMALL_LOOKUP_LIMIT {
+            return Self::Inline(prev);
+        }
+        let mut map = HashMap::with_capacity(prev.ripple_diffs.len() + 1);
+        map.insert(
             &prev.primary_diff.clip_id,
             (
                 &prev.primary_diff.after_track_id,
@@ -268,99 +452,30 @@ pub(crate) fn build_lanes_shape(mut buf: Shape, input: &LanesPaintInput<'_>) -> 
             ),
         );
         for d in &prev.ripple_diffs {
-            overrides.insert(&d.clip_id, (&d.after_track_id, d.after_start, d.after_duration, true));
+            map.insert(&d.clip_id, (&d.after_track_id, d.after_start, d.after_duration, true));
         }
+        Self::Map(map)
     }
 
-    for clip in input.clips {
-        let ov = overrides.get(&clip.id).copied();
-
-        // Paint original ghost when clip is actively previewed at a different position/duration.
-        if ov.is_some()
-            && clip.end() >= vis_start
-            && clip.start <= vis_end
-            && let Some(&(orig_y, orig_h)) = track_bands.get(&clip.track_id)
-        {
-            let gx0 = frame_to_x(clip.start as f64, input.scroll_frame, input.px_per_frame).max(-2.0);
-            let gx1 = frame_to_x(clip.end() as f64, input.scroll_frame, input.px_per_frame).min(vw + 2.0);
-            let gw = (gx1 - gx0).max(2.0);
-            let pad = 4.0_f32.min(orig_h * 0.15);
-            buf = buf.rounded_rect([gx0, orig_y + pad, gw, (orig_h - pad * 2.0).max(4.0)], 4.0, input.theme.clip_ghost);
-        }
-
-        let (eff_track, eff_start, eff_dur, is_ripple) =
-            ov.unwrap_or((&clip.track_id, clip.start, clip.duration, false));
-        let eff_end = eff_start.saturating_add(eff_dur.max(0));
-
-        // Strict horizontal and vertical viewport culling.
-        if eff_end < vis_start || eff_start > vis_end {
-            continue;
-        }
-        let Some(&(lane_y, lane_h)) = track_bands.get(eff_track) else {
-            continue;
-        };
-
-        let raw_x0 = frame_to_x(eff_start as f64, input.scroll_frame, input.px_per_frame);
-        let raw_x1 = frame_to_x(eff_end as f64, input.scroll_frame, input.px_per_frame);
-        let x0 = raw_x0.max(-2.0);
-        let x1 = raw_x1.min(vw + 2.0);
-        let w = (x1 - x0).max(2.0);
-        let pad = 4.0_f32.min(lane_h * 0.15);
-        let y = lane_y + pad;
-        let h = (lane_h - pad * 2.0).max(4.0);
-        let radius = 4.0_f32.min(w * 0.25).min(h * 0.25);
-
-        let is_affected = ov.is_some();
-        let selected = input.selected_clips.contains(&clip.id);
-        let hovered = input.hovered_clip == Some(&clip.id);
-
-        let fill = if is_affected && preview_invalid {
-            input.theme.clip_invalid_fill
-        } else {
-            clip.color.unwrap_or_else(|| input.theme.clip_tone(clip.tone))
-        };
-
-        let border = if is_affected && preview_invalid {
-            input.theme.clip_invalid_border
-        } else if is_ripple {
-            input.theme.clip_ripple_outline
-        } else if selected {
-            input.theme.clip_selected_border
-        } else if hovered {
-            input.theme.clip_hover_border
-        } else {
-            input.theme.clip_border
-        };
-
-        let border_w = if selected || (is_affected && preview_invalid) || is_ripple {
-            1.5
-        } else {
-            1.0
-        };
-
-        buf = buf.rounded_rect([x0, y, w, h], radius, border);
-        if w > border_w * 2.0 && h > border_w * 2.0 {
-            buf = buf.rounded_rect(
-                [x0 + border_w, y + border_w, w - border_w * 2.0, h - border_w * 2.0],
-                (radius - border_w).max(0.0),
-                fill,
-            );
-        }
-
-        // Trim handle accent bars on clips wide enough to display them.
-        if (raw_x1 - raw_x0) >= 14.0 {
-            let handle_h = (h - 10.0).max(4.0);
-            let hy = y + (h - handle_h) * 0.5;
-            if raw_x0 >= -2.0 && raw_x0 <= vw {
-                buf = buf.rounded_rect([raw_x0 + 3.0, hy, 2.0, handle_h], 1.0, input.theme.clip_handle);
+    #[inline]
+    fn get(&self, id: &ClipId) -> Option<ClipOverride<'a>> {
+        match self {
+            Self::None => None,
+            Self::Inline(prev) => {
+                // Reverse scan preserves last-wins parity with inserting `primary_diff` then `ripple_diffs`.
+                if let Some(d) = prev.ripple_diffs.iter().rev().find(|d| &d.clip_id == id) {
+                    return Some((&d.after_track_id, d.after_start, d.after_duration, true));
+                }
+                (&prev.primary_diff.clip_id == id).then_some((
+                    &prev.primary_diff.after_track_id,
+                    prev.primary_diff.after_start,
+                    prev.primary_diff.after_duration,
+                    false,
+                ))
             }
-            if raw_x1 >= 0.0 && raw_x1 <= vw + 2.0 {
-                buf = buf.rounded_rect([raw_x1 - 5.0, hy, 2.0, handle_h], 1.0, input.theme.clip_handle);
-            }
+            Self::Map(map) => map.get(id).copied(),
         }
     }
-
-    buf
 }
 
 /// Inputs for building the overlay GPU [`Shape`] (markers, playhead line, active snap guide).

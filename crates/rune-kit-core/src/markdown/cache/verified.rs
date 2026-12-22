@@ -281,7 +281,7 @@ impl VerifiedCache {
             .filter(|&(&k, s)| k != keep && !(now > 0 && s.commit + 1 >= now))
             .map(|(&k, s)| (s.used, k))
             .collect();
-        cold.sort_unstable_by_key(|&(used, _)| used);
+        rune_core::sort::small_sort_unstable_by(&mut cold, |a, b| a.0 < b.0);
         for (_, k) in cold {
             if self.map.len() <= self.max_entries && self.bytes <= byte_target {
                 break;
@@ -295,7 +295,7 @@ impl VerifiedCache {
         if self.map.len() > self.max_entries || (self.bytes > self.max_bytes && self.map.len() > 1) {
             let mut rest: Vec<(u64, VerifiedSlotKey)> =
                 self.map.iter().filter(|&(&k, _)| k != keep).map(|(&k, s)| (s.used, k)).collect();
-            rest.sort_unstable_by_key(|&(used, _)| used);
+            rune_core::sort::small_sort_unstable_by(&mut rest, |a, b| a.0 < b.0);
             for (_, k) in rest {
                 if self.map.len() <= self.max_entries && self.bytes <= self.max_bytes {
                     break;
@@ -369,7 +369,7 @@ impl VerifiedCache {
             }
         } else {
             let cap = (self.map.len().saturating_mul(2)).max(4);
-            if self.map.capacity() > cap {
+            if self.map.capacity() > crate::budget::hash_usable_cap(cap) {
                 self.map.shrink_to(cap);
             }
         }
@@ -415,8 +415,8 @@ pub(in crate::markdown) fn doc_cached_verified(
     dialect: Dialect,
     transform: Option<&InputTransform>,
     need_copy_backing: bool,
-) -> (Doc, Meta, Option<CopySourceSnap>) {
-    let (doc, meta, _, snap) = cached_verified_in(
+) -> (Doc, Meta, Chunks, Option<CopySourceSnap>) {
+    cached_verified_in(
         &CACHE,
         src,
         key,
@@ -425,8 +425,7 @@ pub(in crate::markdown) fn doc_cached_verified(
         dialect,
         transform,
         need_copy_backing,
-    );
-    (doc, meta, snap)
+    )
 }
 
 pub(in crate::markdown) fn stream_cached_verified(
@@ -455,9 +454,21 @@ enum BorrowOutcome {
     Fresh { docs_hit: Option<Parsed> },
 }
 
+/// Synchronizes `ChunkIndex` summaries for non-streaming verified entries (`doc_cached_verified`)
+/// from `valid_blocks` onward, skipping `Rc::make_mut` when no full settled leaf exists yet.
+#[inline]
+fn sync_verified_chunks(parsed: &mut Parsed, valid_blocks: usize) {
+    let (blocks, sources, tasks, _, maps) = &parsed.doc;
+    let settled = blocks.len().min(parsed.meta.len()).saturating_sub(1);
+    if settled < super::super::render::LEAF_SIZE && parsed.chunks.leaves().is_empty() {
+        return;
+    }
+    Rc::make_mut(&mut parsed.chunks).sync(valid_blocks, blocks, &parsed.meta, sources, tasks, maps);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cached_verified_in(
-    tls: &'static std::thread::LocalKey<RefCell<Cache>>,
+    tls: &'static rune_core::tls::LocalKey<RefCell<Cache>>,
     src: &str,
     key: StreamSourceKey,
     parse: fn(&str, Dialect) -> (ParsedDoc, bool, Option<usize>),
@@ -517,7 +528,7 @@ fn cached_verified_in(
     match outcome {
         BorrowOutcome::Hit(hit) => hit,
         BorrowOutcome::InvalidProof => {
-            let (doc, meta, chunks) = cached_in(tls, src, parse, streaming, dialect, transform);
+            let (doc, meta, chunks) = cached_in(tls, src, parse, streaming, dialect, transform, true);
             (doc, meta, chunks, None)
         }
         BorrowOutcome::Extend { mut entry, prev_len, plan } => {
@@ -535,48 +546,63 @@ fn cached_verified_in(
                 (None, None)
             };
 
-            let parsed = plan
-                .and_then(|plan| match plan {
-                    ExtendPlan::DeepTail { base_len, cut_start, min_cols, .. } => {
-                        if transform.is_some_and(|t| !t.is_identity(&src[cut_start..])) {
-                            None
-                        } else {
-                            #[cfg(test)]
-                            REPARSED_BLOCKS.with(|n| n.set(n.get() + 1));
-                            Some(extend_eof_deep_tail_owned(
+            let base_last_idx = entry.parsed.doc.0.len().saturating_sub(1);
+            let (mut parsed, valid_blocks) = plan
+                .and_then(|plan| {
+                    entry.parsed.ensure_meta();
+                    match plan {
+                        ExtendPlan::DeepTail { base_len, cut_start, min_cols, .. } => {
+                            if transform.is_some_and(|t| !t.is_identity(&src[cut_start..])) {
+                                None
+                            } else {
+                                #[cfg(test)]
+                                REPARSED_BLOCKS.with(|n| n.set(n.get() + 1));
+                                Some((
+                                    extend_eof_deep_tail_owned(
+                                        entry.parsed,
+                                        base_len,
+                                        (cut_start, min_cols),
+                                        src,
+                                        streaming,
+                                    ),
+                                    base_last_idx,
+                                ))
+                            }
+                        }
+                        ExtendPlan::TableTail { base_len, open, eof_scan } => table_tail::extend_table_tail_owned(
+                            entry.parsed,
+                            base_len,
+                            open,
+                            eof_scan,
+                            src,
+                            parse,
+                            streaming,
+                            dialect,
+                        )
+                        .map(|p| (p, base_last_idx)),
+                        ExtendPlan::Cut { base_len, cut_idx, cut, eof_scan } => {
+                            let valid = cut.blocks;
+                            extend_owned(
                                 entry.parsed,
                                 base_len,
-                                (cut_start, min_cols),
+                                cut_idx,
+                                cut,
+                                eof_scan,
                                 src,
+                                parse,
                                 streaming,
-                            ))
+                                dialect,
+                                transform,
+                                transform.is_some(),
+                            )
+                            .map(|p| (p, valid))
                         }
                     }
-                    ExtendPlan::TableTail { base_len, open, eof_scan } => table_tail::extend_table_tail_owned(
-                        entry.parsed,
-                        base_len,
-                        open,
-                        eof_scan,
-                        src,
-                        parse,
-                        streaming,
-                        dialect,
-                    ),
-                    ExtendPlan::Cut { base_len, cut_idx, cut, eof_scan } => extend_owned(
-                        entry.parsed,
-                        base_len,
-                        cut_idx,
-                        cut,
-                        eof_scan,
-                        src,
-                        parse,
-                        streaming,
-                        dialect,
-                        transform,
-                        transform.is_some(),
-                    ),
                 })
-                .unwrap_or_else(|| parse_full(src, parse, streaming, dialect, transform));
+                .unwrap_or_else(|| (parse_full(src, parse, streaming, dialect, transform, true), 0));
+            if !streaming {
+                sync_verified_chunks(&mut parsed, valid_blocks);
+            }
 
             let out = (parsed.doc.clone(), parsed.meta.clone(), parsed.chunks.clone(), snap);
             let next_entry = VerifiedEntry { epoch: key.epoch, len: src.len(), parsed, backing };
@@ -584,7 +610,16 @@ fn cached_verified_in(
             out
         }
         BorrowOutcome::Fresh { docs_hit } => {
-            let parsed = docs_hit.unwrap_or_else(|| parse_full(src, parse, streaming, dialect, transform));
+            let mut parsed = match docs_hit {
+                Some(mut p) => {
+                    p.ensure_meta();
+                    p
+                }
+                None => parse_full(src, parse, streaming, dialect, transform, true),
+            };
+            if !streaming {
+                sync_verified_chunks(&mut parsed, 0);
+            }
             let (backing, snap) = if need_copy_backing {
                 let b = EpochBacking::from_str(src);
                 let snap = CopySourceSnap::new(&b, src.len());

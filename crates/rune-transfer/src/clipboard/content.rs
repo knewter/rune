@@ -3,9 +3,9 @@
 //! What a copy writes and a paste reads: [`ClipboardContent`] and its [`ClipboardImage`].
 use std::path::PathBuf;
 use std::sync::Arc;
-use zeroize::Zeroizing;
 
-use rune_edit::Wiped;
+use rune_core::Wiped;
+use rune_core::zeroize::Zeroizing;
 use super::{WebFile, sanitize_html};
 
 /// What a copy puts on the clipboard, or what a paste found there: plain text, and optionally
@@ -44,13 +44,52 @@ struct ClipboardExtras {
 }
 
 #[derive(Clone, Default)]
+struct ExtrasSlot(Option<Box<ClipboardExtras>>);
+
+const _: () = assert!(std::mem::size_of::<ExtrasSlot>() == std::mem::size_of::<Option<Box<ClipboardExtras>>>());
+
+impl ExtrasSlot {
+    #[inline(always)]
+    fn as_deref(&self) -> Option<&ClipboardExtras> {
+        self.0.as_deref()
+    }
+
+    #[inline(always)]
+    fn as_deref_mut(&mut self) -> Option<&mut ClipboardExtras> {
+        self.0.as_deref_mut()
+    }
+
+    #[inline(always)]
+    fn get_or_insert_with(&mut self, f: impl FnOnce() -> Box<ClipboardExtras>) -> &mut Box<ClipboardExtras> {
+        self.0.get_or_insert_with(f)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn drop_extras(extras: Box<ClipboardExtras>) {
+    drop(extras);
+}
+
+impl Drop for ExtrasSlot {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(extras) = self.0.take() {
+            drop_extras(extras);
+        }
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct ClipboardContent {
     // Wiped as they go, eight bytes a write: a 1.7 MB paste's text is gone in a tenth of a
     // millisecond, where `Zeroizing`'s byte at a time took most of one in the paste's frame.
     pub(super) text: Wiped,
     // Cold rich/metadata tail boxed lazily so plain-text copy/paste allocates nothing and
     // `ClipboardContent` stays 32 B inline inside `Action` / `ActionQueue`.
-    extras: Option<Box<ClipboardExtras>>,
+    // Wrapped in `ExtrasSlot` (instead of `impl Drop for ClipboardContent`) so `text` stays
+    // wiped first in declaration order before `extras` drops.
+    extras: ExtrasSlot,
 }
 impl PartialEq for ClipboardContent {
     fn eq(&self, other: &Self) -> bool {
@@ -429,7 +468,7 @@ impl ClipboardImage {
         Self::from_png(crate::drag_out::encode_png(width, height, rgba)?)
     }
     /// Decodes the PNG to 8-bit RGBA, for clipboards that take pixels.
-    #[cfg(all(any(target_os = "windows", x11), feature = "png"))]
+    #[cfg(all(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")), feature = "png"))]
     pub fn to_rgba(&self) -> Option<rune_image::RgbaImage> {
         rune_image::png_rgba8(&self.png).ok()
     }

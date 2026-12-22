@@ -1,7 +1,9 @@
 //! Deterministic unit tests for `LoopSpec::slide` `.fps()` pacing, flat `Easing::Piecewise`
 //! dwell sleep, and the translating marquee `CyclePaint::loop_step` fast path (`#4316`).
 
-use crate::render::{Instance, KIND_GLYPH, KIND_RECT};
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+use crate::render::Instance;
 use crate::{Color, Cx, Easing, El, Env, LoopSpec, Runtime, TextStyle, Tx, el, row, text};
 
 fn inst_bytes(instances: &[Instance]) -> &[u8] {
@@ -266,8 +268,8 @@ fn marquee_loop_step_matches_ordinary_paint_bit_for_bit_and_preserves_clip_fade(
             .iter()
             .map(|q| (q.clip, q.fade))
             .collect();
-        assert!(stepped.instances.iter().any(|q| q.params[1] == KIND_GLYPH));
-        assert!(stepped.instances.iter().any(|q| q.params[1] == KIND_RECT));
+        assert!(stepped.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Glyph)));
+        assert!(stepped.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect)));
         assert!(initial_clips.iter().any(|(_, fade)| fade[0] != 0 || fade[1] != 0), "clip_fade active");
 
         let dt = 1.0 / 30.0;
@@ -679,15 +681,15 @@ fn arm_loop_rebuilds_loop_units_so_overlapping_cycle_does_not_erase_moved_marque
     let size = (128u32, 48u32);
     let render_whole = |rt: &mut Runtime<u8>, copy_dst: bool| -> Vec<u8> {
         let mut fresh = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
-            | if copy_dst { wgpu::TextureUsages::COPY_DST } else { wgpu::TextureUsages::empty() };
-        let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_SRC
+            | if copy_dst { rune_gpu::TextureUsages::COPY_DST } else { rune_gpu::TextureUsages::empty() };
+        let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("mq-whole"),
-            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: OFFSCREEN_FORMAT,
             usage,
             view_formats: &[],
@@ -711,15 +713,15 @@ fn arm_loop_rebuilds_loop_units_so_overlapping_cycle_does_not_erase_moved_marque
         let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
 
         let draw = |renderer: &mut Renderer, rt: &mut Runtime<u8>, looped: Option<&Vec<u32>>| {
-            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_SRC
-                | if copy_dst { wgpu::TextureUsages::COPY_DST } else { wgpu::TextureUsages::empty() };
-            let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            let usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT
+                | rune_gpu::TextureUsages::COPY_SRC
+                | if copy_dst { rune_gpu::TextureUsages::COPY_DST } else { rune_gpu::TextureUsages::empty() };
+            let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
                 label: Some("mq-loop"),
-                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
+                dimension: rune_gpu::TextureDimension::D2,
                 format: OFFSCREEN_FORMAT,
                 usage,
                 view_formats: &[],
@@ -849,13 +851,13 @@ fn counter_slide_short_label_sweeps_via_loop_step_with_parity_and_long_text_stay
         let initial_glyphs = fast
             .instances
             .iter()
-            .filter(|q| q.params[1] == KIND_GLYPH)
+            .filter(|q| q.kind() == Some(crate::render::Kind::Glyph))
             .count();
         assert!(
             initial_glyphs >= 30,
             "scale={scale}: short counter-slide label must emit all visible outer-clipped glyphs (got {initial_glyphs})"
         );
-        for q in fast.instances.iter().filter(|q| q.params[1] == KIND_GLYPH) {
+        for q in fast.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)) {
             assert!(
                 q.clip[2] - q.clip[0] <= 60.0 * scale + 1.0,
                 "scale={scale}: emitted glyph must still carry the narrow moving sheen clip: {:?}",
@@ -907,7 +909,7 @@ fn counter_slide_short_label_sweeps_via_loop_step_with_parity_and_long_text_stay
     let long_glyphs = long_rt
         .instances
         .iter()
-        .filter(|q| q.params[1] == KIND_GLYPH)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Glyph))
         .count();
     assert!(
         long_glyphs > 0 && long_glyphs < 100,

@@ -31,7 +31,9 @@ pub(crate) fn view_memo(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<V
     if !ctx.is_fn(build_fn) {
         return Err(ctx.error("view.Memo needs a build function"));
     }
-    let Some((salt, prefix, event_tag)) = top(|f| {
+    // Format the key into an owned `MemoKeyBuf` before leaving `top` so the frame borrow ends
+    // before `memo_with_hash` or any nested user JS runs, and without cloning `f.env.prefix`.
+    let Some((salt, memo_key)) = top(|f| {
         (
             mix_salt(
                 f.env.salt,
@@ -39,20 +41,15 @@ pub(crate) fn view_memo(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<V
                 f.env.reduced_motion,
                 f.env.event_tag,
             ),
-            f.env.prefix.clone(),
-            f.env.event_tag,
+            prefixed_val_key(ctx, key_val, &f.env.prefix, f.env.event_tag),
         )
     }) else {
         return Err(ctx.error("view.Memo can only be called while rendering"));
     };
-
-    let memo_key = prefixed_val_id(ctx, key_val, &prefix, event_tag)
-        .map_err(|what| memo_key_err(ctx, what))?;
+    let memo_key = memo_key.map_err(|what| memo_key_err(ctx, what))?;
     let mut failed: Option<String> = None;
-    let el = rune::memo::memo_with_hash(memo_key, mix(version, salt), || {
-        // `key_val` is `args.get(0)` (rooted on the JS call stack) and read before invoking JS.
-        let id = prefixed_val_id(ctx, key_val, &prefix, event_tag).unwrap_or_default();
-        build_el(ctx, build_fn, &[], &mut failed, "view.Memo build").key(id)
+    let el = rune::memo::memo_with_hash(memo_key.as_str(), mix(version, salt), || {
+        build_el(ctx, build_fn, &[], &mut failed, "view.Memo build").key(memo_key.as_str())
     });
     if let Some(message) = failed {
         top(|f| f.env.memo_failed.set(true));
@@ -86,9 +83,18 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
             "ui.each needs items (array), a key and a version (field names or functions) and a build function",
         ));
     }
-    let Some((salt, prefix, surface, each_seq, event_tag)) = top(|f| {
+    const MAX_ITEMS: usize = 100_000;
+    let len = ctx.array_len(items).unwrap_or(0);
+    // Advance `each_seq` even for empty or rejected lists so sibling list prefixes stay stable,
+    // and format `<prefix><surface>:each:<seq>:` before releasing the frame borrow.
+    let Some((salt, event_tag, mut id_buf)) = top(|f| {
         let seq = f.env.each_seq.get();
         f.env.each_seq.set(seq.wrapping_add(1));
+        let id_buf = if len > 0 && len <= MAX_ITEMS {
+            format_each_prefix(&f.env.prefix, &f.env.surface, seq)
+        } else {
+            MemoKeyBuf::new()
+        };
         (
             mix_salt(
                 f.env.salt,
@@ -96,27 +102,25 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
                 f.env.reduced_motion,
                 f.env.event_tag,
             ),
-            f.env.prefix.clone(),
-            f.env.surface.clone(),
-            seq,
             f.env.event_tag,
+            id_buf,
         )
     }) else {
         return Err(ctx.error("ui.each can only be called while rendering"));
     };
-
-    const MAX_ITEMS: usize = 100_000;
-    let len = ctx.array_len(items).unwrap_or(0);
     if len > MAX_ITEMS {
         return Err(each_too_many_err(ctx, len, MAX_ITEMS));
     }
     if len == 0 {
         return Ok(ctx.new_array(0));
     }
-    let key_field = ctx.as_str(key_by);
-    let ver_field = ctx.as_str(ver_by);
-    let each_prefix = format!("{prefix}{surface}:each:{each_seq}:");
-    let mut id_buf = String::with_capacity(each_prefix.len() + 32);
+    let each_prefix_len = id_buf.len();
+    let key_field = FieldName::from_val(ctx, key_by);
+    let ver_field = FieldName::from_val(ctx, ver_by);
+    let key_field = key_field.as_ref().map(FieldName::as_str);
+    let ver_field = ver_field.as_ref().map(FieldName::as_str);
+    let mut tag_buf = [0u8; MAX_EVENT_TAG_BYTES];
+    let tag = format_event_tag(&mut tag_buf, event_tag);
     // `wrap_handle` produces a NaN-boxed `Val::Token` (zero JS heap objects or GC work), so
     // handles stay safely in `out` while user JS runs, then move into one pre-sized JS array.
     let mut out: Vec<Val> = Vec::with_capacity(len.min(1024));
@@ -125,18 +129,16 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
     for i in 0..len {
         let mark = ctx.slot_mark();
         let item = ctx.try_array_get(items, i)?;
-        let key_val =
-            eval_picker(ctx, item, i, key_by, key_field.as_deref()).map_err(|m| ctx.error(&m))?;
-        write_prefixed_val_id(&mut id_buf, ctx, key_val, &each_prefix, event_tag)
+        let key_val = eval_picker(ctx, item, i, key_by, key_field).map_err(|m| ctx.error(&m))?;
+        id_buf.truncate(each_prefix_len);
+        append_val_id(&mut id_buf, ctx, key_val, tag)
             .map_err(|what| each_key_err(ctx, i, what))?;
-        let ver_val =
-            eval_picker(ctx, item, i, ver_by, ver_field.as_deref()).map_err(|m| ctx.error(&m))?;
+        let ver_val = eval_picker(ctx, item, i, ver_by, ver_field).map_err(|m| ctx.error(&m))?;
         let version = version_hash_budget(ctx, ver_val, &mut total_budget)
             .map_err(|e| each_item_err(ctx, i, &e))?;
 
         let mut failed: Option<String> = None;
         let el = rune::memo::memo_with_hash(id_buf.as_str(), mix(version, salt), || {
-            let id = String::from(id_buf.as_str());
             build_el(
                 ctx,
                 build_fn,
@@ -144,7 +146,7 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
                 &mut failed,
                 "ui.each build",
             )
-            .key(id)
+            .key(id_buf.as_str())
         });
         if let Some(message) = failed {
             top(|f| f.env.memo_failed.set(true));
@@ -426,28 +428,200 @@ fn hash_version(
 }
 
 pub(crate) fn mix(version: u64, salt: u64) -> u64 {
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     (version, salt).hash(&mut h);
     h.finish()
 }
 
 pub(crate) fn mix_version(version: u64, salt: u64, generation: u64) -> u64 {
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     (version, salt, generation).hash(&mut h);
     h.finish()
 }
 
 pub(crate) fn mix_salt(salt: u64, dark: bool, reduced_motion: bool, event_tag: Option<u64>) -> u64 {
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     (salt, dark, reduced_motion, event_tag).hash(&mut h);
     h.finish()
+}
+
+/// Inline stack capacity for formatted memo keys before spilling to a heap `String`.
+pub(super) const INLINE_KEY_BYTES: usize = 128;
+/// Inline stack capacity for `ui.each` field-name pickers before spilling to a heap `String`.
+const INLINE_FIELD_BYTES: usize = 64;
+/// Maximum formatted byte length of a `u32` (`4294967295`).
+const MAX_U32_BYTES: usize = 10;
+/// Maximum formatted byte length of an optional event tag (`'@'` + up to 20 digits for `u64::MAX`).
+const MAX_EVENT_TAG_BYTES: usize = 21;
+
+/// Stack-backed UTF-8 copy of a `ui.each` field-name picker, freeing `HostCtx`'s shared string
+/// borrow before `obj_get_str` mutably borrows the VM context.
+enum FieldName {
+    Inline {
+        buf: [u8; INLINE_FIELD_BYTES],
+        len: usize,
+    },
+    Heap(String),
+}
+
+impl FieldName {
+    #[inline]
+    fn from_val(ctx: &HostCtx<'_>, v: Val) -> Option<Self> {
+        ctx.with_str(v, Self::from_str_slice)
+    }
+
+    #[inline]
+    fn from_str_slice(s: &str) -> Self {
+        if s.len() <= INLINE_FIELD_BYTES {
+            let mut buf = [0u8; INLINE_FIELD_BYTES];
+            buf[..s.len()].copy_from_slice(s.as_bytes());
+            Self::Inline { buf, len: s.len() }
+        } else {
+            Self::Heap(s.to_owned())
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { buf, len } => {
+                std::str::from_utf8(&buf[..*len]).expect("FieldName only stores valid UTF-8")
+            }
+            Self::Heap(owned) => owned.as_str(),
+        }
+    }
+}
+
+/// Stack-backed UTF-8 buffer for `<prefix><key>[@<tag>]` memo keys, spilling to `String` only
+/// past [`INLINE_KEY_BYTES`]. Owned on the caller's stack (never in thread-local storage), so
+/// nested memo builds can format keys concurrently without reentrancy conflicts.
+pub(crate) enum MemoKeyBuf {
+    Inline {
+        buf: [u8; INLINE_KEY_BYTES],
+        len: usize,
+    },
+    Heap(String),
+}
+
+impl MemoKeyBuf {
+    #[inline]
+    const fn new() -> Self {
+        Self::Inline {
+            buf: [0; INLINE_KEY_BYTES],
+            len: 0,
+        }
+    }
+
+    /// Builds `<prefix>/<suffix>` inline on the stack, spilling losslessly to a single-allocation
+    /// `String` only when the combined byte length exceeds [`INLINE_KEY_BYTES`].
+    #[inline]
+    pub(super) fn from_row_key(prefix: &str, suffix: &str) -> Self {
+        let p = prefix.len();
+        let s = suffix.len();
+        if let Some(total) = p.checked_add(1).and_then(|n| n.checked_add(s))
+            && total <= INLINE_KEY_BYTES
+        {
+            let mut buf = [0u8; INLINE_KEY_BYTES];
+            buf[..p].copy_from_slice(prefix.as_bytes());
+            buf[p] = b'/';
+            buf[p + 1..total].copy_from_slice(suffix.as_bytes());
+            Self::Inline { buf, len: total }
+        } else {
+            Self::row_key_heap(prefix, suffix)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn row_key_heap(prefix: &str, suffix: &str) -> Self {
+        let mut owned =
+            String::with_capacity(prefix.len().saturating_add(1).saturating_add(suffix.len()));
+        owned.push_str(prefix);
+        owned.push('/');
+        owned.push_str(suffix);
+        Self::Heap(owned)
+    }
+
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        let bytes = s.as_bytes();
+        match self {
+            Self::Inline { buf, len } if bytes.len() <= INLINE_KEY_BYTES - *len => {
+                let end = *len + bytes.len();
+                buf[*len..end].copy_from_slice(bytes);
+                *len = end;
+            }
+            Self::Inline { .. } => self.spill_and_push(s),
+            Self::Heap(owned) => owned.push_str(s),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill_and_push(&mut self, extra: &str) {
+        let Self::Inline { buf, len } = self else {
+            return;
+        };
+        let existing =
+            std::str::from_utf8(&buf[..*len]).expect("MemoKeyBuf only appends valid UTF-8");
+        let mut owned = String::with_capacity(existing.len().saturating_add(extra.len()));
+        owned.push_str(existing);
+        owned.push_str(extra);
+        *self = Self::Heap(owned);
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len,
+            Self::Heap(owned) => owned.len(),
+        }
+    }
+
+    #[inline]
+    fn truncate(&mut self, new_len: usize) {
+        match self {
+            Self::Inline { buf, len } => {
+                if new_len < *len {
+                    assert!(
+                        buf[new_len] & 0xC0 != 0x80,
+                        "MemoKeyBuf::truncate index is not a UTF-8 char boundary"
+                    );
+                    *len = new_len;
+                }
+            }
+            Self::Heap(owned) => owned.truncate(new_len),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { buf, len } => {
+                std::str::from_utf8(&buf[..*len]).expect("MemoKeyBuf only appends valid UTF-8")
+            }
+            Self::Heap(owned) => owned.as_str(),
+        }
+    }
+}
+
+impl std::fmt::Write for MemoKeyBuf {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.push_str(s);
+        Ok(())
+    }
 }
 
 /// Builds `<prefix><name>` (plus `@<tag>` when `event_tag` is active) in a single allocation
 /// without `format!` overhead, so rendering the same surface or memo key under two different tags
 /// in the same frame never collides in `rune::memo`.
 pub(crate) fn prefixed_id(prefix: &str, name: &str, event_tag: Option<u64>) -> String {
-    let extra = if event_tag.is_some() { 21 } else { 0 };
+    let extra = if event_tag.is_some() {
+        MAX_EVENT_TAG_BYTES
+    } else {
+        0
+    };
     let mut out = String::with_capacity(prefix.len() + name.len() + extra);
     out.push_str(prefix);
     out.push_str(name);
@@ -455,50 +629,101 @@ pub(crate) fn prefixed_id(prefix: &str, name: &str, event_tag: Option<u64>) -> S
     out
 }
 
+/// Builds `<prefix><name>` (plus `@<tag>` when `event_tag` is active) in a stack-backed
+/// [`MemoKeyBuf`], allocating only when the formatted key exceeds [`INLINE_KEY_BYTES`].
+pub(crate) fn prefixed_key(prefix: &str, name: &str, event_tag: Option<u64>) -> MemoKeyBuf {
+    let mut tag_buf = [0u8; MAX_EVENT_TAG_BYTES];
+    let tag = format_event_tag(&mut tag_buf, event_tag);
+    if let Some(total) = prefix
+        .len()
+        .checked_add(name.len())
+        .and_then(|n| n.checked_add(tag.len()))
+        && total <= INLINE_KEY_BYTES
+    {
+        let mut buf = [0u8; INLINE_KEY_BYTES];
+        let p = prefix.len();
+        let n = name.len();
+        buf[..p].copy_from_slice(prefix.as_bytes());
+        buf[p..p + n].copy_from_slice(name.as_bytes());
+        buf[p + n..total].copy_from_slice(tag.as_bytes());
+        MemoKeyBuf::Inline { buf, len: total }
+    } else {
+        MemoKeyBuf::Heap(prefixed_id(prefix, name, event_tag))
+    }
+}
+
 /// Builds `<prefix><key>` (plus optional `@<tag>`) directly from a borrowed JS string or number
-/// in a single allocation, without intermediate `String` copies.
-fn prefixed_val_id(
+/// into a stack-backed [`MemoKeyBuf`], spilling to the heap only past [`INLINE_KEY_BYTES`].
+fn prefixed_val_key(
     ctx: &HostCtx<'_>,
     key_val: Val,
     prefix: &str,
     event_tag: Option<u64>,
-) -> Result<String, &'static str> {
+) -> Result<MemoKeyBuf, &'static str> {
     props::with_value(ctx, key_val, |val| match val {
-        Value::Str(s) => Ok(prefixed_id(prefix, s, event_tag)),
+        Value::Str(s) => Ok(prefixed_key(prefix, s, event_tag)),
         Value::Num(n) => {
-            let extra = if event_tag.is_some() { 21 } else { 0 };
-            let mut out = String::with_capacity(prefix.len() + 24 + extra);
-            out.push_str(prefix);
-            props::push_num(&mut out, n);
-            append_event_tag(&mut out, event_tag);
+            let mut tag_buf = [0u8; MAX_EVENT_TAG_BYTES];
+            let tag = format_event_tag(&mut tag_buf, event_tag);
+            let mut out = if prefix.len().saturating_add(tag.len()) < INLINE_KEY_BYTES {
+                let mut buf = MemoKeyBuf::new();
+                buf.push_str(prefix);
+                buf
+            } else {
+                let mut s = String::with_capacity(
+                    prefix.len().saturating_add(24).saturating_add(tag.len()),
+                );
+                s.push_str(prefix);
+                MemoKeyBuf::Heap(s)
+            };
+            super::values::write_num(&mut out, n);
+            out.push_str(tag);
             Ok(out)
         }
         other => Err(props::name(other)),
     })
 }
 
-/// Writes `<prefix><key>` (plus optional `@<tag>`) into a reusable scratch buffer from a borrowed
-/// JS string or number.
-fn write_prefixed_val_id(
-    out: &mut String,
+/// Builds `<prefix><surface>:each:<seq>:` in a [`MemoKeyBuf`], pre-sizing a heap `String` once
+/// when the prefix itself exceeds [`INLINE_KEY_BYTES`].
+fn format_each_prefix(prefix: &str, surface: &str, seq: u32) -> MemoKeyBuf {
+    let mut seq_buf = [0u8; MAX_U32_BYTES];
+    let seq_str = format_u32(&mut seq_buf, seq);
+    let total = prefix
+        .len()
+        .saturating_add(surface.len())
+        .saturating_add(7)
+        .saturating_add(seq_str.len());
+    let mut out = if total <= INLINE_KEY_BYTES {
+        MemoKeyBuf::new()
+    } else {
+        MemoKeyBuf::Heap(String::with_capacity(total.saturating_add(32)))
+    };
+    out.push_str(prefix);
+    out.push_str(surface);
+    out.push_str(":each:");
+    out.push_str(seq_str);
+    out.push_str(":");
+    out
+}
+
+/// Appends `<key><tag>` from a borrowed JS string or number to a [`MemoKeyBuf`] whose prefix has
+/// already been written.
+fn append_val_id(
+    out: &mut MemoKeyBuf,
     ctx: &HostCtx<'_>,
     key_val: Val,
-    prefix: &str,
-    event_tag: Option<u64>,
+    tag: &str,
 ) -> Result<(), &'static str> {
     props::with_value(ctx, key_val, |val| match val {
         Value::Str(s) => {
-            out.clear();
-            out.push_str(prefix);
             out.push_str(s);
-            append_event_tag(out, event_tag);
+            out.push_str(tag);
             Ok(())
         }
         Value::Num(n) => {
-            out.clear();
-            out.push_str(prefix);
-            props::push_num(out, n);
-            append_event_tag(out, event_tag);
+            super::values::write_num(out, n);
+            out.push_str(tag);
             Ok(())
         }
         other => Err(props::name(other)),
@@ -506,11 +731,43 @@ fn write_prefixed_val_id(
 }
 
 #[inline]
+fn format_u32(buf: &mut [u8; MAX_U32_BYTES], mut n: u32) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[i..]).expect("ASCII digits")
+}
+
+#[inline]
+fn format_event_tag(buf: &mut [u8; MAX_EVENT_TAG_BYTES], event_tag: Option<u64>) -> &str {
+    let Some(mut tag) = event_tag else {
+        return "";
+    };
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (tag % 10) as u8;
+        tag /= 10;
+        if tag == 0 {
+            break;
+        }
+    }
+    i -= 1;
+    buf[i] = b'@';
+    std::str::from_utf8(&buf[i..]).expect("ASCII event tag")
+}
+
+#[inline]
 fn append_event_tag(out: &mut String, event_tag: Option<u64>) {
-    use std::fmt::Write as _;
-    if let Some(tag) = event_tag {
-        out.push('@');
-        write!(out, "{tag}").ok();
+    if event_tag.is_some() {
+        let mut buf = [0u8; MAX_EVENT_TAG_BYTES];
+        out.push_str(format_event_tag(&mut buf, event_tag));
     }
 }
 

@@ -1,14 +1,16 @@
 //! A dialog's modality in the web mirror: an open modal `dialog` or `alertdialog` carries
-//! `md` (`aria-modal="true"`) exactly when AccessKit's node for it is modal, and a popup
+//! `mo` (`aria-modal="true"`) exactly when the accessibility node for it is modal, and a popup
 //! widget opened modally (`menu`) never does.
 
-use serde_json::Value;
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
+use rune_json::Value;
 
 use crate::runtime::web_a11y::A11yMirror;
 use crate::{Cx, El, Env, Runtime, col, row};
 
 fn items_json<S: 'static>(rt: &Runtime<S>) -> Vec<Value> {
-    serde_json::from_str(&rt.a11y_json()).expect("valid a11y_json")
+    rune_json::parse_owned(&rt.a11y_json()).expect("valid a11y_json").into_array().expect("a11y_json array")
 }
 
 fn find_key<'a>(items: &'a [Value], key: &str) -> Option<&'a Value> {
@@ -16,7 +18,7 @@ fn find_key<'a>(items: &'a [Value], key: &str) -> Option<&'a Value> {
     items.iter().find(|v| v["p"].as_str().is_some_and(|p| p.ends_with(&suffix)))
 }
 
-fn accesskit_modal<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<bool> {
+fn tree_modal<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<bool> {
     let tree = rt.accessibility_tree();
     tree.nodes.iter().find(|(_, n)| n.author_id() == Some(key)).map(|(_, n)| n.is_modal())
 }
@@ -53,12 +55,12 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 }
 
 #[test]
-fn an_open_modal_dialog_says_it_is_modal_as_accesskit_does() {
+fn an_open_modal_dialog_says_it_is_modal_as_its_node_is() {
     let mut rt = Runtime::new(State { open: Open::None }, view, (480.0, 400.0), Env::default());
     rt.frame(0.0);
     let mut mirror = A11yMirror::default();
     let _ = rt.core().web_a11y_patch(&mut mirror).expect("initial patch");
-    assert!(items_json(&rt).iter().all(|v| v.get("md").is_none()), "nothing is modal while closed");
+    assert!(items_json(&rt).iter().all(|v| v.get("mo").is_none()), "nothing is modal while closed");
 
     for (open, key, role) in [(Open::Dialog, "dlg", "dialog"), (Open::Alert, "alert", "alertdialog")] {
         rt.update(|s, _| s.open = open);
@@ -66,10 +68,10 @@ fn an_open_modal_dialog_says_it_is_modal_as_accesskit_does() {
         let items = items_json(&rt);
         let item = find_key(&items, key).unwrap_or_else(|| panic!("{key} is mirrored: {items:?}"));
         assert_eq!(item["o"], role, "{key}'s role: {item}");
-        assert_eq!(item["md"], true, "{key} is modal in the mirror: {item}");
-        assert_eq!(accesskit_modal(&rt, key), Some(true), "{key} is modal in AccessKit's tree");
+        assert_eq!(item["mo"], true, "{key} is modal in the mirror: {item}");
+        assert_eq!(tree_modal(&rt, key), Some(true), "{key} is modal in the accessibility tree");
         let patch = rt.core().web_a11y_patch(&mut mirror).expect("open patch").to_owned();
-        assert!(patch.contains("\"md\":true"), "the patch that opens {key} carries md: {patch}");
+        assert!(patch.contains("\"mo\":true"), "the patch that opens {key} carries mo: {patch}");
         rt.update(|s, _| s.open = Open::None);
         rt.frame(0.0);
         let _ = rt.core().web_a11y_patch(&mut mirror);
@@ -82,7 +84,7 @@ fn a_modally_opened_menu_is_never_aria_modal() {
     rt.frame(0.0);
     let items = items_json(&rt);
     if let Some(menu) = find_key(&items, "menu") {
-        assert!(menu.get("md").is_none(), "a menu is not aria-modal: {menu}");
+        assert!(menu.get("mo").is_none(), "a menu is not aria-modal: {menu}");
     }
-    assert_ne!(accesskit_modal(&rt, "menu"), Some(true), "nor is it modal in AccessKit's tree");
+    assert_ne!(tree_modal(&rt, "menu"), Some(true), "nor is it modal in the accessibility tree");
 }

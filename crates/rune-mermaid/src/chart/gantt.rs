@@ -1,13 +1,13 @@
 //! Gantt charts (`gantt`): sections of tasks as bars on a time axis, with `done`, `active`,
 //! `crit`, `milestone` and `vert` tags, `after`/`until` links, durations and `excludes`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use rune::Align;
 
 use super::date::{self, DAY, Span, Step};
-use super::{axis_x, bold, ink, small, soft, strong};
-use crate::canvas::{Canvas, Measured, Scene, measure, measure_wrap, over_color, room, rounded_rect};
+use super::{axis_x, bold, chart_room, ink, sanitize_fit_paint, small, soft, strong};
+use crate::canvas::{Canvas, Measured, Scene, measure, measure_wrap, over_color, rounded_rect};
 use crate::error::{ParseFail, Skipped, SourceLine};
 use crate::{DiagramStyle, clean, clean_quoted, oklab_mix, statements};
 
@@ -204,43 +204,84 @@ fn from_spec(s: &str, format: &str) -> Option<From> {
 /// without one (a link to nothing, a loop) is dropped.
 fn resolve(raws: &[Raw], excludes: &Excludes) -> Vec<Task> {
     let ids: HashMap<&str, usize> = raws.iter().enumerate().filter_map(|(i, r)| Some((r.id.as_deref()?, i))).collect();
-    let mut times: Vec<Option<(f64, f64)>> = vec![None; raws.len()];
-    for _ in 0..=raws.len() {
-        let mut changed = false;
-        for (i, r) in raws.iter().enumerate() {
-            if times[i].is_some() {
-                continue;
-            }
-            let linked = |names: &[String], pick: fn(&(f64, f64)) -> f64, best: fn(f64, f64) -> f64| -> Option<f64> {
-                let mut acc: Option<f64> = None;
-                for n in names {
-                    let Some(&k) = ids.get(n.as_str()) else { continue };
-                    let v = pick(times[k].as_ref()?);
-                    acc = Some(match acc {
-                        Some(cur) => best(cur, v),
-                        None => v,
-                    });
+    let mut deps_of: Vec<Vec<usize>> = vec![Vec::new(); raws.len()];
+    let mut rem_deps: Vec<usize> = vec![0; raws.len()];
+    let mut ready: VecDeque<usize> = VecDeque::new();
+    for (i, r) in raws.iter().enumerate() {
+        let mut deps = 0usize;
+        let mut possible = true;
+        let from_links = match &r.from {
+            From::At(_) => None,
+            From::Prev => {
+                if let Some(p) = i.checked_sub(1) {
+                    deps_of[p].push(i);
+                    deps += 1;
+                } else {
+                    possible = false;
                 }
-                acc
-            };
-            let start = match &r.from {
-                From::At(t) => Some(*t),
-                From::Prev => i.checked_sub(1).and_then(|p| times[p]).map(|t| t.1),
-                From::After(names) => linked(names, |t| t.1, f64::max),
-            };
-            let Some(start) = start else { continue };
-            let end = match &r.to {
-                To::At(t) => Some(*t),
-                To::Span(s) => Some(skip_excluded(start, s.after(start), excludes)),
-                To::Until(names) => linked(names, |t| t.0, f64::min),
-            };
-            if let Some(end) = end {
-                times[i] = Some((start, end.max(start)));
-                changed = true;
+                None
+            }
+            From::After(names) => Some(names.as_slice()),
+        };
+        let to_links = match &r.to {
+            To::At(_) | To::Span(_) => None,
+            To::Until(names) => Some(names.as_slice()),
+        };
+        if possible {
+            for names in [from_links, to_links].into_iter().flatten() {
+                let mut any = false;
+                for name in names {
+                    if let Some(&k) = ids.get(name.as_str()) {
+                        deps_of[k].push(i);
+                        deps += 1;
+                        any = true;
+                    }
+                }
+                if !any {
+                    possible = false;
+                    break;
+                }
             }
         }
-        if !changed {
-            break;
+        // Keep one unreachable count when a link names nothing so `i` never reaches zero.
+        rem_deps[i] = deps + usize::from(!possible);
+        if possible && deps == 0 {
+            ready.push_back(i);
+        }
+    }
+    let mut times: Vec<Option<(f64, f64)>> = vec![None; raws.len()];
+    while let Some(i) = ready.pop_front() {
+        let r = &raws[i];
+        let linked = |names: &[String], pick: fn(&(f64, f64)) -> f64, best: fn(f64, f64) -> f64| -> Option<f64> {
+            let mut acc: Option<f64> = None;
+            for n in names {
+                let Some(&k) = ids.get(n.as_str()) else { continue };
+                let v = pick(times[k].as_ref()?);
+                acc = Some(match acc {
+                    Some(cur) => best(cur, v),
+                    None => v,
+                });
+            }
+            acc
+        };
+        let start = match &r.from {
+            From::At(t) => Some(*t),
+            From::Prev => i.checked_sub(1).and_then(|p| times[p]).map(|t| t.1),
+            From::After(names) => linked(names, |t| t.1, f64::max),
+        };
+        let Some(start) = start else { continue };
+        let end = match &r.to {
+            To::At(t) => Some(*t),
+            To::Span(s) => Some(skip_excluded(start, s.after(start), excludes)),
+            To::Until(names) => linked(names, |t| t.0, f64::min),
+        };
+        let Some(end) = end else { continue };
+        times[i] = Some((start, end.max(start)));
+        for &dep in &deps_of[i] {
+            rem_deps[dep] -= 1;
+            if rem_deps[dep] == 0 {
+                ready.push_back(dep);
+            }
         }
     }
     raws.iter()
@@ -251,14 +292,46 @@ fn resolve(raws: &[Raw], excludes: &Excludes) -> Vec<Task> {
 
 /// `end` pushed back a day for each excluded day from `start` up to it.
 fn skip_excluded(start: f64, mut end: f64, excludes: &Excludes) -> f64 {
+    const MAX_DAYS: usize = 3660;
+    const FAST_BOUND: f64 = 1.0e18;
     if !excludes.any() {
         return end;
     }
-    for day in ((start / DAY).floor() as i64..).take(3660) {
-        if day as f64 * DAY >= end {
+    let mut day = (start / DAY).floor() as i64;
+    let mut limit = MAX_DAYS;
+    // Below `2^60`, `DAY` (`2^10 * 84_375`) is an even multiple of every crossed ULP; requiring
+    // an integer ms value or `|end| >= MAX_DAYS * DAY` avoids multi-exponent double rounding.
+    let exact_jump = end.fract() == 0.0 || end.abs() >= MAX_DAYS as f64 * DAY;
+    if excludes.days.is_empty() && start.abs() < FAST_BOUND && end.abs() < FAST_BOUND && exact_jump {
+        let day_ms = day as f64 * DAY;
+        if day_ms >= end {
+            return end;
+        }
+        let excluded = excludes.weekdays.iter().filter(|&&b| b).count();
+        if excluded == 7 {
+            // Only jump when `end` is at least one full day past `day_ms`: otherwise crossing a
+            // power-of-two boundary (such as 2^39 or 2^53) can round `end + DAY` down onto
+            // `(day + 1) * DAY` and stop the loop early instead of stepping all `MAX_DAYS` days.
+            if end >= (day + 1) as f64 * DAY {
+                return end + MAX_DAYS as f64 * DAY;
+            }
+        } else {
+            let kept = 7 - excluded;
+            let whole_days = ((end - day_ms) / DAY).floor().clamp(0.0, MAX_DAYS as f64) as usize;
+            // Leave at least one non-excluded day so the tail loop stops on the exact boundary day.
+            let weeks = (whole_days.saturating_sub(1) / kept).min(MAX_DAYS / 7);
+            if weeks > 0 {
+                day += (weeks * 7) as i64;
+                end += (weeks * excluded) as f64 * DAY;
+                limit -= weeks * 7;
+            }
+        }
+    }
+    for d in (day..).take(limit) {
+        if d as f64 * DAY >= end {
             break;
         }
-        if excludes.has(day) {
+        if excludes.has(d) {
             end += DAY;
         }
     }
@@ -279,11 +352,11 @@ const PITCH: f32 = 28.0;
 pub(crate) fn draw(g: &Gantt, paint: &DiagramStyle) -> Option<Scene> {
     let small = small(paint);
     let bold = bold(small);
-    let w = room(paint);
+    let w = chart_room(paint, 120.0);
     // One pass splits vertical markers from bar rows, keeping each side in source order.
     let (marks, rows): (Vec<&Task>, Vec<&Task>) = g.tasks.iter().partition(|t| t.tags.vert);
     let side = (w * 0.28).floor();
-    let titles: Vec<Measured> = g.sections.iter().map(|s| measure_wrap(s, bold, side - 16.0)).collect();
+    let titles: Vec<Measured> = g.sections.iter().map(|s| measure_wrap(s, bold, (side - 16.0).max(24.0))).collect();
     let left = rows.iter().filter_map(|t| t.section)
         .map(|s| titles[s].size[0] + 16.0)
         .fold(0.0, f32::max)
@@ -369,7 +442,7 @@ pub(crate) fn draw(g: &Gantt, paint: &DiagramStyle) -> Option<Scene> {
         };
         c.label_at(&m, [at.0, mid - m.size[1] / 2.0], small, at.1, Align::Start);
     }
-    c.finish_fit(paint)
+    c.finish_fit(&sanitize_fit_paint(paint))
 }
 
 #[cfg(test)]

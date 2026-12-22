@@ -28,6 +28,7 @@ fn canvas_ready_starts_early_async_webgpu_probe_and_completes_before_first_frame
                 has_navigator_gpu: true,
                 compiles_async: true,
                 webgl_enabled: true,
+                is_mobile: false,
             },
         ),
         Some(GpuStartupEffect::AskWebGpu),
@@ -83,6 +84,7 @@ fn canvas_ready_does_not_probe_early_without_async_webgpu_compilation() {
                     has_navigator_gpu,
                     compiles_async,
                     webgl_enabled,
+                    is_mobile: false,
                 },
             ),
             None,
@@ -105,6 +107,7 @@ fn early_probe_in_flight_at_first_frame_does_not_reprobe_and_defers_webgl2_until
                 has_navigator_gpu: true,
                 compiles_async: true,
                 webgl_enabled: true,
+                is_mobile: false,
             },
         ),
         Some(GpuStartupEffect::AskWebGpu),
@@ -167,6 +170,7 @@ fn early_webgpu_failure_before_first_frame_waits_for_first_presented_before_webg
                 has_navigator_gpu: true,
                 compiles_async: true,
                 webgl_enabled: true,
+                is_mobile: false,
             },
         ),
         Some(GpuStartupEffect::AskWebGpu),
@@ -223,6 +227,7 @@ fn early_webgpu_failure_before_first_frame_waits_for_first_presented_before_webg
                 has_navigator_gpu: true,
                 compiles_async: true,
                 webgl_enabled: false,
+                is_mobile: false,
             },
         ),
         Some(GpuStartupEffect::AskWebGpu),
@@ -281,6 +286,7 @@ fn early_probe_and_early_failure_escalate_urgently_on_needs_gpu() {
                 has_navigator_gpu: true,
                 compiles_async: true,
                 webgl_enabled: true,
+                is_mobile: false,
             },
         ),
         Some(GpuStartupEffect::AskWebGpu),
@@ -328,6 +334,7 @@ fn early_probe_and_early_failure_escalate_urgently_on_needs_gpu() {
             has_navigator_gpu: true,
             compiles_async: true,
             webgl_enabled: true,
+            is_mobile: false,
         },
     );
     let _ = step_one(
@@ -371,8 +378,8 @@ fn webgpu_surface_unconfigures_on_hide_skips_draw_and_reconfigures_on_reveal() {
         should_unconfigure_web_surface, web_surface_covered,
     };
 
-    assert!(should_unconfigure_web_surface(wgpu::Backend::BrowserWebGpu));
-    assert!(!should_unconfigure_web_surface(wgpu::Backend::Gl));
+    assert!(should_unconfigure_web_surface(rune_gpu::Backend::BrowserWebGpu));
+    assert!(!should_unconfigure_web_surface(rune_gpu::Backend::Gl));
     assert!(!web_surface_covered(false, false, false));
     assert!(web_surface_covered(true, false, false));
     assert!(web_surface_covered(false, true, false));
@@ -472,7 +479,7 @@ fn webgpu_surface_unconfigure_preserves_gave_up_and_webgl2_behavior() {
     let ready = SurfaceHealth::default();
     assert_eq!(
         plan_web_surface_resize(
-            wgpu::Backend::Gl,
+            rune_gpu::Backend::Gl,
             (1800, 2072),
             (1800, 2072),
             false,
@@ -484,7 +491,7 @@ fn webgpu_surface_unconfigure_preserves_gave_up_and_webgl2_behavior() {
     );
     assert_eq!(
         plan_web_surface_resize(
-            wgpu::Backend::Gl,
+            rune_gpu::Backend::Gl,
             (1800, 2072),
             (1200, 900),
             false,
@@ -503,7 +510,7 @@ fn webgpu_resize_while_covered_defers_configure_and_reconfigures_same_size_on_re
     // Covered WebGPU resize updates target size without allocating swap buffers.
     assert_eq!(
         plan_web_surface_resize(
-            wgpu::Backend::BrowserWebGpu,
+            rune_gpu::Backend::BrowserWebGpu,
             (1800, 2072),
             (1200, 800),
             false,
@@ -515,7 +522,7 @@ fn webgpu_resize_while_covered_defers_configure_and_reconfigures_same_size_on_re
     );
     assert_eq!(
         plan_web_surface_resize(
-            wgpu::Backend::BrowserWebGpu,
+            rune_gpu::Backend::BrowserWebGpu,
             (1800, 2072),
             (1200, 800),
             false,
@@ -529,7 +536,7 @@ fn webgpu_resize_while_covered_defers_configure_and_reconfigures_same_size_on_re
     // Document canvas shrinking vertically while covered still keeps its band height.
     assert_eq!(
         plan_web_surface_resize(
-            wgpu::Backend::BrowserWebGpu,
+            rune_gpu::Backend::BrowserWebGpu,
             (1179, 2556),
             (1179, 2400),
             true,
@@ -544,7 +551,7 @@ fn webgpu_resize_while_covered_defers_configure_and_reconfigures_same_size_on_re
     // because SurfaceHealth is Unconfigured.
     assert_eq!(
         plan_web_surface_resize(
-            wgpu::Backend::BrowserWebGpu,
+            rune_gpu::Backend::BrowserWebGpu,
             (1800, 2072),
             (1800, 2072),
             false,
@@ -558,7 +565,7 @@ fn webgpu_resize_while_covered_defers_configure_and_reconfigures_same_size_on_re
     // Once configured and Ready at the same size, duplicate resizes are no-ops.
     assert_eq!(
         plan_web_surface_resize(
-            wgpu::Backend::BrowserWebGpu,
+            rune_gpu::Backend::BrowserWebGpu,
             (1800, 2072),
             (1800, 2072),
             false,
@@ -621,7 +628,7 @@ fn hidden_island_display_none_and_reveal_both_observer_orders_reconfigure_once_a
     suspended = false;
     assert_eq!(
         plan_web_surface_resize(
-            wgpu::Backend::BrowserWebGpu,
+            rune_gpu::Backend::BrowserWebGpu,
             config_size,
             (1800, 2072),
             false,
@@ -666,7 +673,7 @@ fn hidden_island_display_none_and_reveal_both_observer_orders_reconfigure_once_a
     suspended = false;
     assert!(!super::web_surface_covered(false, suspended, raf.is_occluded()));
     match plan_web_surface_resize(
-        wgpu::Backend::BrowserWebGpu,
+        rune_gpu::Backend::BrowserWebGpu,
         config_size,
         (1280, 720),
         false,
@@ -728,7 +735,7 @@ fn gave_up_surface_recovers_on_reveal_after_covered_nonzero_resize() {
     // Non-zero resize arrives while occluded -> defers configure, clears GaveUp -> Unconfigured.
     assert_eq!(
         plan_web_surface_resize(
-            wgpu::Backend::BrowserWebGpu,
+            rune_gpu::Backend::BrowserWebGpu,
             (1800, 2072),
             (1280, 720),
             false,
@@ -787,16 +794,7 @@ fn intersection_observer_batch_reads_latest_entry_for_rapid_hide_reveal() {
     assert_eq!(latest_intersection_is_intersecting(&[true, false]), Some(false));
     assert_eq!(latest_intersection_is_intersecting(&[true, false, true]), Some(true));
 
-    // Verify vendored winit's IntersectionObserverHandle reads the latest entry, not index 0.
-    let src = include_str!("../../../../../vendor/winit/src/platform_impl/web/web_sys/intersection_handle.rs");
-    assert!(
-        src.contains("entries.length().checked_sub(1)"),
-        "vendor/winit IntersectionObserverHandle must read the latest entry"
-    );
-    assert!(
-        !src.contains("entries.get(0)"),
-        "vendor/winit IntersectionObserverHandle must not read only entries.get(0)"
-    );
+
 }
 
 #[test]
@@ -958,4 +956,38 @@ fn resolve_webgpu_probe_size_tracks_target_css_known_physical_suspended_and_docu
         }),
         (128, 128),
     );
+}
+
+#[test]
+fn mobile_defers_early_webgpu_until_first_frame_or_needs_gpu() {
+    let t0 = crate::time::now();
+    let mut seq = Seq::default();
+    let ready = |is_mobile| GpuStartupEvent::CanvasReady { has_navigator_gpu: true, compiles_async: true, webgl_enabled: true, is_mobile };
+    let mut desktop = GpuStartup::default();
+    assert_eq!(step_one(&mut desktop, &mut seq, ready(false)), Some(GpuStartupEffect::AskWebGpu));
+    assert_eq!(desktop, GpuStartup::ProbingEarly { webgl_enabled: true });
+
+    let mut mobile = GpuStartup::default();
+    assert_eq!(step_one(&mut mobile, &mut seq, ready(true)), None);
+    assert_eq!(mobile, GpuStartup::Idle);
+    let Some(GpuStartupEffect::ScheduleCheck { attempt, delay }) = step_one(
+        &mut mobile, &mut seq,
+        GpuStartupEvent::FirstPresented { at: t0, has_navigator_gpu: true, compiles_async: true, webgl_enabled: true },
+    ) else { panic!("expected post-frame-0 WebGPU probe") };
+    assert_eq!(delay, Duration::ZERO);
+    assert_eq!(step_one(&mut mobile, &mut seq, GpuStartupEvent::CheckDue { attempt, now: t0 }), Some(GpuStartupEffect::AskWebGpu));
+
+    let mut urgent = GpuStartup::default();
+    assert_eq!(step_one(&mut urgent, &mut seq, ready(true)), None);
+    let Some(GpuStartupEffect::ScheduleCheck { attempt, delay }) = step_one(
+        &mut urgent, &mut seq,
+        GpuStartupEvent::NeedsGpu { at: t0, has_navigator_gpu: true, webgl_enabled: true },
+    ) else { panic!("expected immediate WebGPU probe on NeedsGpu") };
+    assert_eq!(delay, Duration::ZERO);
+    assert_eq!(step_one(&mut urgent, &mut seq, GpuStartupEvent::CheckDue { attempt, now: t0 }), Some(GpuStartupEffect::AskWebGpu));
+    let Some(GpuStartupEffect::ScheduleCheck { attempt: gl, delay }) = step_one(&mut urgent, &mut seq, GpuStartupEvent::WebGpuFailed { now: t0 }) else {
+        panic!("expected urgent WebGL2 fallback after NeedsGpu probe failure");
+    };
+    assert_eq!(delay, Duration::ZERO);
+    assert_eq!(step_one(&mut urgent, &mut seq, GpuStartupEvent::CheckDue { attempt: gl, now: t0 }), Some(GpuStartupEffect::AskWebGl2));
 }

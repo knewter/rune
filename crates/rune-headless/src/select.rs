@@ -6,7 +6,7 @@
 
 use std::rc::Rc;
 
-use rune::{El, HasPopup, Key, KeyHandler, Mods, Tx, TxHandler, col, row, text};
+use rune::{El, HasPopup, Key, KeyHandler, Mods, Transition, Tx, TxHandler, col, row, text};
 
 use crate::popover::{apply_opt, builder_setters, floating_builder_setters, tx_handler_setters};
 use crate::{
@@ -239,6 +239,11 @@ pub struct Select {
     state_lens: Option<Lens<SelectState>>,
     disabled: bool,
     step_closed: bool,
+    key_repeat: bool,
+    press_on_return: bool,
+    autofocus: bool,
+    popup_autofocus: bool,
+    emit_position_in_set: bool,
     has_popup: bool,
     key_options_by_index: bool,
     emit_active_descendant: bool,
@@ -248,6 +253,7 @@ pub struct Select {
     surface: Option<El>,
     rows_container: Option<El>,
     wrap_rows: Option<WrapElFn>,
+    transition: Option<Transition>,
     wrap_anchored: Option<WrapElFn>,
     render_option: Option<RenderOptionFn>,
     render_group: Option<RenderGroupFn>,
@@ -281,6 +287,11 @@ impl Select {
             state_lens: None,
             disabled: false,
             step_closed: false,
+            key_repeat: true,
+            press_on_return: false,
+            autofocus: false,
+            popup_autofocus: false,
+            emit_position_in_set: true,
             has_popup: true,
             key_options_by_index: false,
             emit_active_descendant: true,
@@ -290,6 +301,7 @@ impl Select {
             surface: None,
             rows_container: None,
             wrap_rows: None,
+            transition: None,
             wrap_anchored: None,
             render_option: None,
             render_group: None,
@@ -379,10 +391,11 @@ impl Select {
     floating_builder_setters!(trigger_floating:);
     builder_setters!(
         (opt_str: current, highlighted)
-        (set(bool): match_current_by_id, disabled, step_closed, has_popup, key_options_by_index, emit_active_descendant, modal_wheel_outside)
+        (set(bool): match_current_by_id, disabled, step_closed, key_repeat, press_on_return, autofocus, popup_autofocus, emit_position_in_set, has_popup, key_options_by_index, emit_active_descendant, modal_wheel_outside)
         (some_into(String): label)
         (into(String): placeholder)
         (some(El): surface, rows_container)
+        (some(Transition): transition)
         (some: on_toggle_handler => toggle: TxHandler, on_choose_handler => choose: StrHandler)
         (boxed:
             wrap_rows: impl FnOnce(El) -> El + 'static,
@@ -438,20 +451,20 @@ impl Select {
         }
     }
 
-    fn resolve_active_key(&self) -> Option<String> {
+    fn resolve_active_idx(&self) -> Option<usize> {
         let find = |t: Option<&str>| {
             t.and_then(|id| self.options.iter().position(|o| !o.disabled && o.id == id))
         };
-        let idx = find(self.highlighted.as_deref())
+        find(self.highlighted.as_deref())
             .or_else(|| find(self.current.as_deref()))
-            .or_else(|| self.options.iter().position(|o| !o.disabled))?;
-        Some(self.option_row_key(idx, &self.options[idx].id))
+            .or_else(|| self.options.iter().position(|o| !o.disabled))
     }
 
     fn build_trigger_part(&mut self) -> El {
         let anchor_key = trigger_key(&self.key);
         let current_label = self.resolve_current_label();
         let name = self.accessible_name();
+        let open = self.open && !self.disabled;
         let mut trigger = self
             .trigger
             .take()
@@ -459,7 +472,7 @@ impl Select {
             .key(anchor_key)
             .role("combobox")
             .label(name)
-            .expanded(self.open)
+            .expanded(open)
             .disabled(self.disabled)
             .focusable(!self.disabled);
         apply_opt!(trigger; current_label => a11y_value);
@@ -469,9 +482,30 @@ impl Select {
                 .controls(content_key(&self.key));
         }
         if !self.disabled {
-            apply_opt!(trigger; compose_state_tx(self.state_lens.clone(), self.toggle.take(), SelectEvent::Toggle) => on_press);
+            if self.press_on_return {
+                trigger = trigger.press_on_return();
+            }
+            if self.autofocus {
+                trigger = trigger.autofocus();
+            }
+            if let Some(toggle) =
+                compose_state_tx(self.state_lens.clone(), self.toggle.take(), SelectEvent::Toggle)
+            {
+                let handler = if self.key_repeat {
+                    toggle
+                } else {
+                    TxHandler::from_erased(move |s, tx| {
+                        if tx.key_repeat() {
+                            tx.live_only();
+                            return;
+                        }
+                        toggle.call(s, tx);
+                    })
+                };
+                trigger = trigger.on_press(handler);
+            }
             if self.step_closed
-                && !self.open
+                && !open
                 && let Some(step) = self.choose.clone()
             {
                 let options: Vec<(String, bool)> = self
@@ -479,10 +513,16 @@ impl Select {
                     .iter()
                     .map(|opt| (opt.id.clone(), opt.disabled))
                     .collect();
+                let focus_key = trigger_key(&self.key);
                 let current = self.current.clone();
+                let allow_repeat = self.key_repeat;
                 trigger = trigger.on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
                     if ev.mods != Mods::default() || !matches!(ev.key, Key::Up | Key::Down) {
                         return false;
+                    }
+                    if !allow_repeat && tx.key_repeat() {
+                        tx.live_only();
+                        return true;
                     }
                     let Some(next) =
                         step_select_option(&options, current.as_deref(), ev.key == Key::Down)
@@ -491,6 +531,9 @@ impl Select {
                     };
                     if current.as_deref() != Some(next) {
                         step(s, next, tx);
+                        if tx.by_keys() && !tx.blur && tx.cold().is_none_or(|c| c.focus_to.is_none()) {
+                            tx.focus(focus_key.clone(), true);
+                        }
                     }
                     true
                 }));
@@ -516,20 +559,22 @@ impl Select {
     /// `wrap_rows` closure (for wrapping in a scroll viewport using a borrowed theme handle).
     #[inline]
     pub fn build_overlay_with(mut self, layer: &mut Vec<El>, wrap_rows: impl FnOnce(El) -> El) {
-        let Some((active_key, name, rows)) = self.build_overlay_rows() else {
+        let Some((reveal_key, active_key, name, rows)) = self.build_overlay_rows() else {
             return;
         };
         let wrapped = wrap_rows(rows);
-        self.finish_overlay(layer, active_key, name, wrapped);
+        self.finish_overlay(layer, reveal_key, active_key, name, wrapped);
     }
 
-    fn build_overlay_rows(&mut self) -> Option<(Option<String>, String, El)> {
+    fn build_overlay_rows(&mut self) -> Option<(Option<String>, Option<String>, String, El)> {
         if self.disabled || !self.open {
             return None;
         }
+        let active_idx = self.resolve_active_idx();
+        let reveal_key = active_idx.map(|idx| self.option_row_key(idx, &self.options[idx].id));
         let active_key = self
             .emit_active_descendant
-            .then(|| self.resolve_active_key())
+            .then(|| reveal_key.clone())
             .flatten();
         let name = self.accessible_name();
         let count = self.options.len();
@@ -573,19 +618,29 @@ impl Select {
                 }),
                 None => row().child(text(opt.label.clone()).a11y_hidden()),
             };
+            let is_active = active_idx == Some(i);
             let mut h_item = ListboxItem::new(&opt.id, &opt.label)
                 .disabled(opt.disabled)
+                .selected(selected)
                 .visual(visual);
             apply_opt!(h_item; detail => description);
             let mut item = h_item
-                .build_virtual_option(i, count, selected)
+                .build_option_selected(self.emit_position_in_set.then_some((i, count)), is_active)
                 .key(row_key)
                 .focusable(!opt.disabled);
+            if self.popup_autofocus && is_active && !opt.disabled {
+                item = item.autofocus();
+            }
             if !opt.disabled && (self.state_lens.is_some() || self.choose.is_some()) {
                 let lens = self.state_lens.clone();
                 let cb = self.choose.clone();
                 let id = opt.id.clone();
+                let allow_repeat = self.key_repeat;
                 item = item.chain_on_press(TxHandler::from_erased(move |mut s, tx| {
+                    if !allow_repeat && tx.key_repeat() {
+                        tx.live_only();
+                        return;
+                    }
                     if let Some(lens) = &lens {
                         lens(s.reborrow()).close();
                     }
@@ -601,18 +656,36 @@ impl Select {
             Some(w) => w(rows),
             None => rows,
         };
-        Some((active_key, name, rows))
+        Some((reveal_key, active_key, name, rows))
     }
 
     fn finish_overlay(
         self,
         layer: &mut Vec<El>,
+        reveal_key: Option<String>,
         active_key: Option<String>,
         name: String,
         rows: El,
     ) {
         let mut surface = self.surface.unwrap_or_else(col).label(name).focus_group();
         apply_opt!(surface; active_key => active_descendant);
+        if let Some(target_key) = reveal_key {
+            let scope_key = content_key(&self.key);
+            surface = surface.child(
+                rune::el()
+                    .key("reveal")
+                    .role("none")
+                    .size(0.0, 0.0)
+                    .pin(Some(0.0), None, None, Some(0.0))
+                    .transition(Transition::none())
+                    .inert()
+                    .a11y_hidden()
+                    .on_mount_handler(TxHandler::any(move |tx| {
+                        tx.scroll_into_view_in(scope_key.clone(), target_key.clone());
+                        tx.live_only();
+                    })),
+            );
+        }
         surface = surface.child(rows);
 
         let mut pop = Popover::new(&self.key)
@@ -627,13 +700,12 @@ impl Select {
             compose_state_tx(self.state_lens, self.close, SelectEvent::Close)
                 .map(|handler| Dismiss::modal_handler(scrim_key(&self.key), handler))
         });
-        apply_opt!(pop; dismiss => dismiss);
+        apply_opt!(pop;
+            dismiss => dismiss,
+            self.transition => transition,
+            self.wrap_anchored => wrap_anchored_boxed,
+        );
         let _anchor = pop.build(layer);
-        if let Some(wrap) = self.wrap_anchored
-            && let Some(anchored) = layer.pop()
-        {
-            layer.push(wrap(anchored));
-        }
     }
 
     /// Builds the keyed trigger in place and, while open and enabled, pushes the anchored modal
@@ -653,3 +725,6 @@ impl Select {
 #[cfg(test)]
 #[path = "select_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "select_focus_tests.rs"]
+mod focus_tests;

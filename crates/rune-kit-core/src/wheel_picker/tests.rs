@@ -1,4 +1,4 @@
-use rune::accesskit::{Action, ActionData};
+use rune::a11y::{Action, ActionData};
 use rune::{
     Color, Cx, El, Env, GesturePhase, Haptic, Key, KeyEvent, Mods, Runtime, ScrollSpec, TouchPhase,
     WheelEvent, col,
@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{DateOrder, DateValue, HourCycle, Kit, TimeValue};
 
-fn find_a11y<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(node: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if node.get("key").and_then(|v| v.as_str()) == Some(key) {
         return Some(node);
     }
@@ -640,4 +640,133 @@ fn time_wheel_12h_24h_minute_step_and_rollover() {
     click_key(&mut rt, "alarm-hour");
     send_key(&mut rt, Key::Down);
     assert_eq!(rt.state.time.value(), TimeValue::hm(4, 0).unwrap());
+}
+
+#[test]
+fn wheel_picker_shared_reuses_rc_options_and_steps_selection() {
+    struct App {
+        wheel: WheelPickerState,
+        items: std::rc::Rc<[WheelOption<u32>]>,
+        selected: u32,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        WheelPicker::shared(&s.wheel, std::rc::Rc::clone(&s.items))
+            .key("shared-wheel")
+            .value(Some(s.selected))
+            .on_edit(|a: &mut App| &mut a.wheel)
+            .on_change(|a: &mut App, v| a.selected = v)
+            .build(&k)
+    }
+
+    let items: std::rc::Rc<[WheelOption<u32>]> = std::rc::Rc::from([
+        WheelOption::new(10, "Ten"),
+        WheelOption::new(20, "Twenty"),
+        WheelOption::new(30, "Thirty"),
+    ]);
+    let mut rt = Runtime::new(
+        App { wheel: WheelPickerState::at(0), items, selected: 10 },
+        view,
+        (200.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    click_key(&mut rt, "shared-wheel");
+    send_key(&mut rt, Key::Down);
+    assert_eq!(rt.state.selected, 20);
+}
+
+#[test]
+fn wheel_picker_math_and_picker_guard_extreme_deltas_and_non_finite_offsets() {
+    use super::math::apply_bounds;
+
+    assert_eq!(step_enabled_index(Some(0), i32::MIN, 5, true, |_| false), Some(2));
+    assert_eq!(step_enabled_index(Some(0), i32::MAX, 5, true, |_| false), Some(2));
+    assert_eq!(step_enabled_index(Some(2), i32::MIN, 5, false, |_| false), Some(0));
+    assert_eq!(step_enabled_index(Some(2), i32::MAX, 5, false, |_| false), Some(4));
+
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for looping in [false, true] {
+            for rubber in [false, true] {
+                assert_eq!(apply_bounds(bad, 5, looping, rubber), 0.0);
+                assert_eq!(apply_bounds(bad, 0, looping, rubber), 0.0);
+            }
+        }
+    }
+
+    let k = Kit::neutral(true);
+    let items = [WheelOption::new(0, "Zero"), WheelOption::new(1, "One"), WheelOption::new(2, "Two")];
+    let mut st = WheelPickerState::new();
+    st.set_offset(1.0e308);
+    st.scroll_to_index(0, items.len(), false, true);
+    let (moving, _, settled) = st.step_motion(0.0);
+    assert!(!moving);
+    assert_eq!(settled, Some(0));
+    assert_eq!(st.phase(), WheelPhase::Idle);
+    assert_eq!(st.offset(), 0.0);
+    assert_eq!(st.step_motion(1.0 / 60.0), (false, false, None));
+
+    let mut poll_rt = Runtime::new(
+        WheelPickerState::new(),
+        |_: &WheelPickerState, _: &mut Cx<WheelPickerState>| col(),
+        (100.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    poll_rt.frame(0.0);
+    poll_rt.update(|s, tx| {
+        s.set_offset(1.0e308);
+        s.scroll_to_index(0, items.len(), false, true);
+        assert_eq!(s.poll(0.0, tx), Some(0));
+    });
+    assert_eq!(poll_rt.state.phase(), WheelPhase::Idle);
+    assert_eq!(poll_rt.state.offset(), 0.0);
+
+    for extreme in [1.0e30, -1.0e30, f64::MAX, f64::MIN] {
+        for looping in [false, true] {
+            let mut drag_st = WheelPickerState::new();
+            drag_st.begin_drag(extreme, Some(0));
+            let (sel, off) = WheelPicker::new(&drag_st, &items).looping(looping).resolve_selection_and_offset();
+            assert!(sel.is_some());
+            assert!(off.is_finite());
+            if looping {
+                assert!(0.0 <= off && off < items.len() as f64);
+            }
+            drop(WheelPicker::new(&drag_st, &items).looping(looping).build(&k));
+        }
+    }
+}
+
+#[test]
+fn option_caches_reuse_entries_and_evict_fifo() {
+    use std::rc::Rc;
+
+    use super::date::cached_year_options;
+    use super::time::cached_minutes;
+
+    for step in 40..=55 {
+        drop(cached_minutes(step));
+    }
+    for step in 20..=35 {
+        drop(cached_minutes(step));
+    }
+    let m20 = cached_minutes(20);
+    let m21 = cached_minutes(21);
+    assert!(Rc::ptr_eq(&m20, &cached_minutes(20)));
+    drop(cached_minutes(36));
+    assert!(Rc::ptr_eq(&m21, &cached_minutes(21)));
+    assert!(!Rc::ptr_eq(&m20, &cached_minutes(20)));
+
+    for year in 4000..4008 {
+        drop(cached_year_options(year, year));
+    }
+    for year in 5000..5008 {
+        drop(cached_year_options(year, year));
+    }
+    let y0 = cached_year_options(5000, 5000);
+    let y1 = cached_year_options(5001, 5001);
+    assert!(Rc::ptr_eq(&y0, &cached_year_options(5000, 5000)));
+    drop(cached_year_options(5008, 5008));
+    assert!(Rc::ptr_eq(&y1, &cached_year_options(5001, 5001)));
+    assert!(!Rc::ptr_eq(&y0, &cached_year_options(5000, 5000)));
 }

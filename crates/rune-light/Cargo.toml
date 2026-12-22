@@ -7,32 +7,40 @@ description = "Real-time lighting for Rune UIs: SDF soft shadows, bevel normals,
 autotests = false
 
 [features]
+default = ["metal-backend", "metal-wgsl-compiler", "wgsl-compiler"]
+# macOS and iOS: interoperate with Rune's native Metal backend.
+metal-backend = ["rune-gpu/metal-backend"]
+# Runtime WGSL shader compiler support on direct native backends. Off (`default-features = false`),
+# lean direct-backend builds emit pre-hashed `"b3:<64-hex>"` sentinels resolved from the precompiled
+# shader archives (`light_native*.metallib`, `light_dx12.dxbc`, `light_vulkan.spv`).
+wgsl-compiler = ["rune-gpu/wgsl-compiler"]
+# macOS and iOS: runtime WGSL->MSL translation on Rune's native Metal backend (preserves
+# `RUNE_DISABLE_METALLIB=1` and MSL < 3.0 fallback). Off (with `metal-backend` on), Apple builds
+# emit pre-hashed `"b3:<64-hex>"` sentinels resolved from `light_native*.metallib`.
+metal-wgsl-compiler = ["wgsl-compiler", "rune-gpu/metal-wgsl-compiler"]
 # Live GPU resource counters (`Device::get_internal_counters`) for the bind-group test and `frame_bench`.
-test-gpu-counters = ["wgpu/counters"]
+test-gpu-counters = ["rune-gpu/test-gpu-counters"]
 
 [dependencies]
+rune-gpu = { workspace = true }
 rune-staging = { workspace = true }
-wgpu = { workspace = true, features = ["std", "wgsl"] }
 bytemuck = { workspace = true }
 
-[target.'cfg(target_vendor = "apple")'.dependencies]
-rune-gpu = { workspace = true, features = ["metal-ray-query"] }
-wgpu = { workspace = true, features = ["metal", "custom"] }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-wgpu = { workspace = true, features = ["dx12"] }
-
-[target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies]
-wgpu = { workspace = true, features = ["vulkan"] }
-
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-wgpu = { workspace = true, features = ["webgpu"] }
 
 [dev-dependencies]
 rune = { workspace = true, default-features = true }
 rune-fx = { workspace = true }
+rune-gpu = { workspace = true, features = ["test-shader-archives"] }
 rune-core = { workspace = true }
-winit = { workspace = true, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
+rune-wgsl = { workspace = true }
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+rune-window = { workspace = true, features = ["macos"] }
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+rune-window = { workspace = true, features = ["windows"] }
+
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dev-dependencies]
+rune-window = { workspace = true, features = ["wayland", "wayland-dlopen", "x11"] }
 
 [[example]]
 name = "frame_bench"

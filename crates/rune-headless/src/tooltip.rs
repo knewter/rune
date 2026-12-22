@@ -4,6 +4,9 @@
 //! Zero default visual chrome or design tokens, and zero wall-clock calls:
 //! callers drive [`TooltipState::step`] with their own monotonic clock in seconds (`now: f64`).
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use rune::machine::Effects;
 use rune::{BoolHandler, El, Tx, TxHandler};
 
@@ -230,12 +233,12 @@ impl TooltipState {
                 Effects::none()
             }
             TooltipPhase::Open => {
-                if self.close_delay <= 0.0 {
+                let due = now + self.close_delay;
+                if self.close_delay <= 0.0 || !due.is_finite() {
                     self.phase = TooltipPhase::Closed;
                     self.last_closed = Some(now);
                     Effects::one(TooltipEffect::Closed)
                 } else {
-                    let due = now + self.close_delay;
                     self.phase = TooltipPhase::Closing { due };
                     Effects::one(TooltipEffect::WakeAt(due))
                 }
@@ -281,11 +284,11 @@ impl TooltipState {
                 self.trigger_hovered = true;
                 match self.phase {
                     TooltipPhase::Closed => {
-                        if self.should_skip_open_delay(now) {
+                        let due = now + self.open_delay;
+                        if self.should_skip_open_delay(now) || !due.is_finite() {
                             self.phase = TooltipPhase::Open;
                             Effects::one(TooltipEffect::Opened)
                         } else {
-                            let due = now + self.open_delay;
                             self.phase = TooltipPhase::Opening { due };
                             Effects::one(TooltipEffect::WakeAt(due))
                         }
@@ -348,11 +351,11 @@ impl TooltipState {
                 }
             }
             TooltipEvent::Tick { now } => match self.phase {
-                TooltipPhase::Opening { due } if now + TICK_EPS >= due => {
+                TooltipPhase::Opening { due } if !due.is_finite() || now + TICK_EPS >= due => {
                     self.phase = TooltipPhase::Open;
                     Effects::one(TooltipEffect::Opened)
                 }
-                TooltipPhase::Closing { due } if now + TICK_EPS >= due => {
+                TooltipPhase::Closing { due } if !due.is_finite() || now + TICK_EPS >= due => {
                     self.phase = TooltipPhase::Closed;
                     self.last_closed = Some(now);
                     Effects::one(TooltipEffect::Closed)
@@ -363,9 +366,18 @@ impl TooltipState {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+enum HintAnchor {
+    #[default]
+    Trigger,
+    Key(String),
+    Rect([f32; 4]),
+}
+
 #[derive(Default)]
 struct FloatingHintCore {
     key: String,
+    anchor: HintAnchor,
     trigger: Option<El>,
     content: Option<El>,
     open: bool,
@@ -378,6 +390,7 @@ struct FloatingHintCore {
     trigger_hover: Option<BoolHandler>,
     trigger_focus: Option<BoolHandler>,
     content_hover: Option<BoolHandler>,
+    content_focus: Option<BoolHandler>,
     escape: Option<TxHandler>,
 }
 
@@ -392,27 +405,10 @@ impl FloatingHintCore {
         }
     }
 
-    fn build(self, surface_key: String, default_surface: fn() -> El, layer: &mut Vec<El>) -> El {
-        let anchor_key = trigger_key(&self.key);
-        let open = self.open;
-        let described = (open && self.describe_trigger)
-            .then(|| self.label.clone())
-            .flatten();
-        let link_describedby = open && self.described_by;
-
-        let trigger = self.trigger.map(|mut t| {
-            apply_opt!(t; described => description);
-            if link_describedby {
-                t = t.described_by(surface_key.clone());
-            }
-            t
-        });
-        let mut anchor = anchor_trigger(anchor_key.clone(), trigger);
-        apply_opt!(anchor; self.trigger_hover => on_hover_change_handler, self.trigger_focus => on_focus_within_change_handler);
-        if !open {
-            return anchor;
+    fn build_overlay(self, surface_key: String, default_surface: fn() -> El, layer: &mut Vec<El>) {
+        if !self.open {
+            return;
         }
-
         let mut surface = self
             .content
             .unwrap_or_else(default_surface)
@@ -422,9 +418,63 @@ impl FloatingHintCore {
             self.label => label,
             self.description => description,
             self.content_hover => on_hover_change_handler,
+            self.content_focus => chain_on_focus_within_change_handler,
             self.escape => on_escape_handler,
         );
-        layer.push(self.floating.apply(surface, &anchor_key));
+        let positioned = match &self.anchor {
+            HintAnchor::Trigger => self.floating.apply(surface, &trigger_key(&self.key)),
+            HintAnchor::Key(key) => self.floating.apply(surface, key),
+            HintAnchor::Rect(rect) => self.floating.apply_rect(surface, *rect),
+        };
+        layer.push(positioned);
+    }
+
+    fn build(mut self, surface_key: String, default_surface: fn() -> El, layer: &mut Vec<El>) -> El {
+        let anchor_key = trigger_key(&self.key);
+        let open = self.open;
+        let described = (open && self.describe_trigger)
+            .then(|| self.label.clone())
+            .flatten();
+        let link_describedby = open && self.described_by;
+        let trigger_hover = self.trigger_hover.take();
+        let trigger_focus = self.trigger_focus.take();
+
+        let trigger = self.trigger.take().map(|mut t| {
+            apply_opt!(t; described => description);
+            if link_describedby {
+                t = t.described_by(surface_key.clone());
+            }
+            t
+        });
+        let mut anchor = anchor_trigger(anchor_key.clone(), trigger);
+        apply_opt!(anchor; trigger_hover => on_hover_change_handler);
+        if let Some(handler) = trigger_focus {
+            if open {
+                let transferring = Rc::new(Cell::new(false));
+                let wrap = |handler: BoolHandler, other: String, flag: Rc<Cell<bool>>| {
+                    BoolHandler::from_erased(move |state, focused, tx| {
+                        if focused {
+                            if flag.replace(false) {
+                                return;
+                            }
+                        } else if tx.focus_within(&other) {
+                            flag.set(true);
+                            return;
+                        }
+                        handler.call(state, focused, tx);
+                    })
+                };
+                anchor = anchor.chain_on_focus_within_change_handler(wrap(
+                    handler.clone(),
+                    surface_key.clone(),
+                    Rc::clone(&transferring),
+                ));
+                self.content_focus = Some(wrap(handler, anchor_key, transferring));
+            } else {
+                anchor = anchor.chain_on_focus_within_change_handler(handler);
+            }
+        }
+        self.build_overlay(surface_key, default_surface, layer);
         anchor
     }
 }
@@ -435,6 +485,19 @@ macro_rules! impl_hint_common {
             /// Creates a headless floating hint keyed `key` (closed, `Bottom` placement, 4 pt gap).
             pub fn new(key: impl Into<String>) -> Self { Self { core: FloatingHintCore::new(key, $role, $describe) } }
             floating_builder_setters!(surface: core.);
+            /// Anchors the floating surface to an independently keyed element instead of `{key}-trigger`.
+            /// Passing an empty string restores `{key}-trigger`. Replaces any prior [`Self::anchor_rect`].
+            pub fn anchor_key(mut self, key: impl Into<String>) -> Self {
+                let key = key.into();
+                self.core.anchor = if key.is_empty() { HintAnchor::Trigger } else { HintAnchor::Key(key) };
+                self
+            }
+            /// Anchors the floating surface to an explicit window-point rect `[x, y, w, h]` via
+            /// [`El::anchored_rect`] / [`El::anchored_rect_fit`]. Replaces any prior [`Self::anchor_key`].
+            pub fn anchor_rect(mut self, rect: [f32; 4]) -> Self {
+                self.core.anchor = HintAnchor::Rect(rect);
+                self
+            }
             /// Accessible name (`aria-label`) on the floating surface.
             pub fn label(mut self, label: impl Into<String>) -> Self { self.core.label = nonblank(label); self }
             /// Whether the trigger sets `aria-describedby` pointing to the open surface (`false` by default).
@@ -445,6 +508,9 @@ macro_rules! impl_hint_common {
             pub fn on_escape<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self { self.on_escape_handler(TxHandler::new(f)) }
             /// Installs a pre-erased `Escape` dismissal [`TxHandler`].
             pub fn on_escape_handler(mut self, handler: TxHandler) -> Self { self.core.escape = Some(handler); self }
+            /// Pushes only the open floating surface into `layer` without rendering a trigger wrapper,
+            /// for surfaces anchored via [`Self::anchor_key`] or [`Self::anchor_rect`]. Does nothing while closed.
+            pub fn build_overlay(self, layer: &mut Vec<El>) { let key = $key_fn(&self.core.key); self.core.build_overlay(key, $default_surface, layer); }
             /// Returns the keyed trigger wrapper (`{key}-trigger`) and, when open, pushes the anchored surface into `layer`.
             pub fn build(self, layer: &mut Vec<El>) -> El { let key = $key_fn(&self.core.key); self.core.build(key, $default_surface, layer) }
         }
@@ -536,11 +602,18 @@ impl HoverCard {
     impl_bool_handlers!(pair:
         on_hover, on_hover_tx => on_hover_handler;
         on_trigger_hover, on_trigger_hover_tx => on_trigger_hover_handler;
+        on_trigger_focus, on_trigger_focus_tx => on_trigger_focus_handler;
     );
 
     /// Installs a pre-erased card hover [`BoolHandler`].
     pub fn on_hover_handler(mut self, handler: BoolHandler) -> Self {
         self.core.content_hover = Some(handler);
+        self
+    }
+
+    /// Installs a pre-erased trigger focus-within [`BoolHandler`].
+    pub fn on_trigger_focus_handler(mut self, handler: BoolHandler) -> Self {
+        self.core.trigger_focus = Some(handler);
         self
     }
 }

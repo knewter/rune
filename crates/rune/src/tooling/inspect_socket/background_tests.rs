@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use serde_json::json;
+use rune_json::json;
 
 use super::protocol::{
     ERR_INVALID_PARAMS, Method, ParseOutcome, SUPPORTED_METHODS, WaitCondition,
@@ -19,7 +19,7 @@ use super::{
 use crate::el::{El, Tx};
 use crate::runtime::{Cx, Env, Node, Runtime};
 use super::super::args::{Args, apply_inspect_env, without_relaunch_drops};
-use crate::windows::{MacWindowOptions, ResizeEdges, TransientSpec, WindowOptions, WindowsWindowOptions};
+use crate::windows::{LinuxWindowOptions, MacWindowOptions, ResizeEdges, TransientSpec, WindowOptions, WindowsWindowOptions};
 
 #[test]
 fn parse_new_methods_and_safety_guards() {
@@ -510,7 +510,7 @@ fn secure_node_and_container_descendants_redact_tree_find_wait_and_semantic() {
         assert_eq!(el["secure"], true, "{key} must set secure: true: {el}");
         for field in [
             "text", "value", "label", "help", "description", "selected", "textSize", "textCut",
-            "baseline", "caret", "selection",
+            "baseline", "inkBounds", "caret", "selection",
         ] {
             assert!(el.get(field).is_none(), "{key} leaked {field:?} in tree: {el}");
         }
@@ -520,7 +520,7 @@ fn secure_node_and_container_descendants_redact_tree_find_wait_and_semantic() {
         "links under a secure container must not emit synthetic #link- elements"
     );
 
-    let full_tree_json = serde_json::to_string(&tree).expect("serialize full tree");
+    let full_tree_json = rune_json::to_string(&tree).expect("serialize full tree");
     for secret in SECRETS {
         assert!(!full_tree_json.contains(secret), "full tree leaked {secret:?}: {full_tree_json}");
     }
@@ -585,7 +585,7 @@ fn secure_node_and_container_descendants_redact_tree_find_wait_and_semantic() {
     assert_eq!(public_el["label"], "PUBLIC_LABEL");
     assert_eq!(public_el["help"], "PUBLIC_HELP");
     assert_eq!(public_el["description"], "PUBLIC_DESCRIPTION");
-    let a11y_json = serde_json::to_string(&tree["accessibility"]).expect("serialize a11y");
+    let a11y_json = rune_json::to_string(&tree["accessibility"]).expect("serialize a11y");
     assert!(a11y_json.contains("PUBLIC_LABEL") && a11y_json.contains("PUBLIC_DESCRIPTION"));
     assert!(a11y_json.contains("\"public-ref-secret\""));
 
@@ -602,7 +602,7 @@ fn window_options_inspect_deny_input_survives_apply_pending_extra_and_size_invar
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160);
-        assert_eq!(std::mem::size_of::<Node>(), 144);
+        assert!(std::mem::size_of::<Node>() <= 104);
         assert!(std::mem::size_of::<Tx>() <= 400);
         assert!(std::mem::size_of::<WindowOptions>() <= 64);
     }
@@ -618,9 +618,10 @@ fn window_options_inspect_deny_input_survives_apply_pending_extra_and_size_invar
 
     let mut mac = MacWindowOptions::default();
     let mut win = WindowsWindowOptions::default();
+    let mut linux = LinuxWindowOptions::default();
     let mut edges = ResizeEdges::default();
     let mut tr = TransientSpec::default();
-    denied.apply_pending_extra(&mut mac, &mut win, &mut edges, &mut tr);
+    denied.apply_pending_extra(&mut mac, &mut win, &mut linux, &mut edges, &mut tr);
     assert_eq!(mac.shadow, Some(false));
     assert!(
         denied.is_inspect_input_denied(),

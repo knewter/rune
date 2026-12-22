@@ -5,6 +5,7 @@ use crate::el::{col, el};
 mod a11y_visual_traits;
 mod amend_text;
 mod app_ime;
+mod blur_policy;
 mod child_exit_motion;
 mod click_key;
 mod context_menu_key;
@@ -19,6 +20,7 @@ mod essential_loops;
 mod event_markers;
 mod find_key;
 mod fold_glide;
+mod fold_glide_handoff;
 mod fold_preserve;
 mod fractional_insets;
 mod glyph_replay;
@@ -36,7 +38,9 @@ mod icon_stroke_scale;
 mod id_pruning;
 mod inline_box;
 mod input_clipboard;
+mod input_ctrl_insert;
 mod instant_entrances;
+mod lang;
 mod layout_hover;
 mod layout_reads;
 mod layout_rows;
@@ -46,6 +50,7 @@ mod live_conic_dash;
 mod live_pointer_hover;
 mod live_size_frac;
 mod live_velocity;
+mod loop_rotation;
 mod loop_sleep;
 mod loop_step_cycle;
 mod loop_step_icons;
@@ -74,6 +79,7 @@ mod positioned_text;
 mod press_activation;
 mod press_moving;
 mod press_pointer;
+mod press_scale_xy;
 mod read_only_input;
 mod relayout;
 mod remount;
@@ -136,11 +142,7 @@ mod walk_support;
 mod animated_image_pause;
 mod window_wake;
 
-thread_local! {
-    /// Runs once inside the next frame, after layout and just before live values latch: a
-    /// publication from another thread landing at the worst moment.
-    pub(super) static MID_FRAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
-}
+pub(super) use rune_runtime::runtime::frame::step::MID_FRAME;
 
 fn duplicate_view(_: &(), _: &mut Cx<()>) -> El {
     col().children([el().key("card"), el().key("card")])

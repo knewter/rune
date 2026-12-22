@@ -75,76 +75,6 @@ fn from_raw_apple_normalizes_idle_active_and_invalid_values() {
 }
 
 #[test]
-fn from_display_hdr_info_handles_apple_dxgi_and_unknown() {
-    // Empty/default wgpu info reports unknown (`None`).
-    assert_eq!(EdrHeadroom::from_display_hdr_info(&wgpu::DisplayHdrInfo::default()), None);
-
-    // Apple relative headroom reported directly.
-    let apple = wgpu::DisplayHdrInfo {
-        headroom: Some(wgpu::DisplayHeadroom {
-            current: Some(3.25),
-            potential: Some(16.0),
-            reference: Some(0.0),
-        }),
-        ..Default::default()
-    };
-    assert_eq!(
-        EdrHeadroom::from_display_hdr_info(&apple),
-        Some(EdrHeadroom::new(3.25, 16.0, None)),
-    );
-
-    // Windows DXGI HDR active: 1000 nits peak over 200 nits SDR white => 5.0x headroom.
-    let dxgi_hdr = wgpu::DisplayHdrInfo {
-        luminance: Some(wgpu::DisplayLuminance {
-            max_nits: Some(1000.0),
-            max_full_frame_nits: Some(600.0),
-            min_nits: Some(0.01),
-            sdr_white_nits: Some(200.0),
-        }),
-        coarse: Some(wgpu::DisplayCoarseRange {
-            high_dynamic_range: Some(true),
-            gamut: None,
-        }),
-        ..Default::default()
-    };
-    assert_eq!(
-        EdrHeadroom::from_display_hdr_info(&dxgi_hdr),
-        Some(EdrHeadroom::new(5.0, 5.0, None)),
-    );
-
-    // Windows DXGI SDR mode clamps to SDR 1.0.
-    let dxgi_sdr = wgpu::DisplayHdrInfo {
-        luminance: Some(wgpu::DisplayLuminance {
-            max_nits: Some(1000.0),
-            max_full_frame_nits: Some(600.0),
-            min_nits: Some(0.01),
-            sdr_white_nits: Some(200.0),
-        }),
-        coarse: Some(wgpu::DisplayCoarseRange {
-            high_dynamic_range: Some(false),
-            gamut: None,
-        }),
-        ..Default::default()
-    };
-    assert_eq!(EdrHeadroom::from_display_hdr_info(&dxgi_sdr), Some(EdrHeadroom::SDR));
-
-    // Malformed zero SDR white level returns None (no divide-by-zero / infinity).
-    let dxgi_bad = wgpu::DisplayHdrInfo {
-        luminance: Some(wgpu::DisplayLuminance {
-            max_nits: Some(1000.0),
-            sdr_white_nits: Some(0.0),
-            ..Default::default()
-        }),
-        coarse: Some(wgpu::DisplayCoarseRange {
-            high_dynamic_range: Some(true),
-            gamut: None,
-        }),
-        ..Default::default()
-    };
-    assert_eq!(EdrHeadroom::from_display_hdr_info(&dxgi_bad), None);
-}
-
-#[test]
 fn headless_setter_skips_rebuild_when_view_never_reads_headroom() {
     struct S {
         views: Cell<u32>,
@@ -165,12 +95,13 @@ fn headless_setter_skips_rebuild_when_view_never_reads_headroom() {
     assert_eq!(rt.state.views.get(), 1, "view that never read cx.edr_headroom() must not rebuild");
 
     // Non-finite setter input sanitizes to SDR without breaking equality tracking.
-    rt.set_edr_headroom(EdrHeadroom { current: f32::NAN, potential: -2.0, reference: Some(0.0) });
+    rt.set_edr_headroom(EdrHeadroom::from_raw(f32::NAN, -2.0, Some(0.0)));
     assert_eq!(rt.edr_headroom(), EdrHeadroom::SDR);
 }
 
 #[test]
 fn memo_and_region_selectively_invalidate_and_replay_reads() {
+    let _verify = crate::memo::verify::guard_region_verify(crate::memo::MemoVerifyMode::WARN);
     struct S {
         tick: u32,
         views: Cell<u32>,

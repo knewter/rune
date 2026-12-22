@@ -3,7 +3,7 @@
 use rune::render::{Gpu, Offscreen};
 use rune_fx::*;
 
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const FORMAT: rune_gpu::TextureFormat = rune_gpu::TextureFormat::Rgba8Unorm;
 const SIZE: u32 = 96;
 
 fn frame(layers: &[FxLayer]) -> FxFrame<'_> {
@@ -34,7 +34,7 @@ fn the_blur_pyramid_lives_only_while_a_frame_has_a_frosted_layer() {
     assert!(!fx.has_blur_pyramid());
     fx.prepare(&gpu.device, &gpu.queue, &frame(&[frosted()]));
     assert!(fx.has_blur_pyramid(), "made again when frost comes back");
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
 }
 
 #[test]
@@ -50,6 +50,7 @@ fn an_idle_frame_submits_nothing() {
     }
     let idle = fx.upload_stats().unwrap();
     assert_eq!((idle.writes, idle.submits), (first.writes, first.submits), "frames with nothing to upload submit nothing");
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
 }
 
 /// Draws `layers` into a fresh target, preparing them with `prepare` or `prepare_with_encoder`.
@@ -63,13 +64,13 @@ fn draw(gpu: &Gpu, fx: &mut FxRenderer, layers: &[FxLayer], into_encoder: bool) 
     };
     assert_eq!(stats.drawn as usize, layers.len());
     {
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &target.view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK), store: rune_gpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
@@ -103,31 +104,31 @@ fn uploads_recorded_into_the_frame_encoder_draw_the_same_without_a_submission_of
 }
 
 /// Vertical cyan and dark stripes, `cell` px a pair, for frost to smear.
-fn stripes(gpu: &Gpu, w: u32, h: u32, cell: u32) -> (wgpu::Texture, wgpu::TextureView) {
-    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+fn stripes(gpu: &Gpu, w: u32, h: u32, cell: u32) -> (rune_gpu::Texture, rune_gpu::TextureView) {
+    let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("lifecycle stripes"),
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: FORMAT,
-        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
     let row: Vec<u8> = (0..w).flat_map(|x| if x % cell < cell / 2 { [0u8, 229, 255, 255] } else { [20, 20, 20, 255] }).collect();
     let pixels: Vec<u8> = (0..h).flat_map(|_| row.iter().copied()).collect();
     gpu.queue.write_texture(
-        wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        rune_gpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: rune_gpu::Origin3d::ZERO, aspect: rune_gpu::TextureAspect::All },
         &pixels,
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
-        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+        rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     );
     let view = tex.create_view(&Default::default());
     (tex, view)
 }
 
 /// Frosts `layers` over `bd`, blurring each just before drawing it, or all before drawing any.
-fn frost(gpu: &Gpu, layers: &[FxLayer], bd: &wgpu::TextureView, [w, h]: [u32; 2], blur_all_first: bool) -> Vec<u8> {
+fn frost(gpu: &Gpu, layers: &[FxLayer], bd: &rune_gpu::TextureView, [w, h]: [u32; 2], blur_all_first: bool) -> Vec<u8> {
     let mut fx = FxRenderer::new(&gpu.device, FORMAT, FxOptions::default());
     let target = Offscreen::with_format(&gpu.device, w, h, FORMAT);
     fx.prepare(&gpu.device, &gpu.queue, &FxFrame { viewport: [w, h], scale: 1.0, layers, backdrop: None, sources: &[] });
@@ -141,15 +142,15 @@ fn frost(gpu: &Gpu, layers: &[FxLayer], bd: &wgpu::TextureView, [w, h]: [u32; 2]
         if !blur_all_first {
             assert!(fx.blur_backdrop(&gpu.device, &gpu.queue, &mut enc, bd, i));
         }
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &target.view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
-                    load: if i == 0 { wgpu::LoadOp::Clear(wgpu::Color::BLACK) } else { wgpu::LoadOp::Load },
-                    store: wgpu::StoreOp::Store,
+                ops: rune_gpu::Operations {
+                    load: if i == 0 { rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK) } else { rune_gpu::LoadOp::Load },
+                    store: rune_gpu::StoreOp::Store,
                 },
             })],
             depth_stencil_attachment: None,
@@ -177,4 +178,119 @@ fn layers_blurred_before_any_is_drawn_keep_their_own_frost() {
     let batched = frost(&gpu, &layers, &bd, [w, h], true);
     let worst = interleaved.iter().zip(&batched).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
     assert!(worst <= 2, "the first lens lost its frost to the second's blur (max channel diff {worst})");
+}
+
+#[test]
+fn uniform_slab_stride_and_slot_layout_parity() {
+    for (align, want_stride) in [
+        (0u32, 256u64),
+        (16, 256),
+        (256, 256),
+        (300, 512),
+        (512, 512),
+        (1024, 1024),
+        (4096, 4096),
+        (u32::MAX, 1u64 << 32),
+    ] {
+        let stride = u64::from(align.max(256)).next_power_of_two();
+        assert_eq!(stride, want_stride, "align={align}");
+        assert!(stride.is_power_of_two() && stride >= 256 && stride >= u64::from(align));
+        let total = 7 * stride;
+        let mut prev_end = 0u64;
+        for slot in 0..7u64 {
+            let offset = slot * stride;
+            assert!(offset.is_multiple_of(stride));
+            assert!(offset >= prev_end);
+            assert!(offset + 16 <= total);
+            prev_end = offset + 16;
+        }
+        let blur_base = 5 * stride;
+        assert!(blur_base + 16 <= total);
+        assert!(blur_base + stride + 16 <= total);
+        if align == 256 {
+            assert_eq!(total, 1_792);
+            assert_eq!(256 * stride, 65_536);
+        }
+    }
+}
+
+#[test]
+fn packed_uniform_slab_keeps_encodings_fade_stops_and_blur_weights_distinct() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let align = u64::from(gpu.device.limits().min_uniform_buffer_offset_alignment.max(1));
+    let stride = u64::from(gpu.device.limits().min_uniform_buffer_offset_alignment.max(256)).next_power_of_two();
+    assert!(stride.is_multiple_of(align));
+
+    let (w, h, cell) = (128u32, 128u32, 16u32);
+    let (_tex, bd) = stripes(&gpu, w, h, cell);
+    let clear_lens = || Fx::lens(LensParams { frost: 0.0, ..Default::default() }).on(Shape::rounded(24.0, 24.0, 48.0, 48.0, 8.0)).at(0.5);
+    let layers = [glow(), glow(), clear_lens(), clear_lens()];
+    let slots = [
+        FxSlot::default().backdrop_srgb(false),
+        FxSlot::default().backdrop_srgb(true),
+        FxSlot::default().backdrop_srgb(false),
+        FxSlot::default().backdrop_srgb(true),
+    ];
+    let mut fx = FxRenderer::new(&gpu.device, FORMAT, FxOptions::default());
+    let fx_frame = FxFrame { viewport: [w, h], scale: 1.0, layers: &layers, backdrop: Some(&bd), sources: &[] };
+    fx.prepare_with_slots(&gpu.device, &gpu.queue, &fx_frame, &slots);
+    let first_bgs: Vec<_> = (0..4).map(|i| fx.layer_bind_group(i).cloned()).collect();
+    assert!(first_bgs.iter().all(Option::is_some));
+    for (i, a) in first_bgs.iter().enumerate() {
+        for b in &first_bgs[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
+    fx.prepare_with_slots(&gpu.device, &gpu.queue, &fx_frame, &slots);
+    let second_bgs: Vec<_> = (0..4).map(|i| fx.layer_bind_group(i).cloned()).collect();
+    assert_eq!(first_bgs, second_bgs);
+
+    let idle = FxFrame { viewport: [w, h], scale: 1.0, layers: &[], backdrop: None, sources: &[] };
+    fx.prepare(&gpu.device, &gpu.queue, &idle);
+    let Some(before) = fx.upload_stats() else { panic!("missing upload stats") };
+    fx.set_fade_stops([0.2, 0.8]);
+    fx.prepare(&gpu.device, &gpu.queue, &idle);
+    let Some(after) = fx.upload_stats() else { panic!("missing upload stats") };
+    assert_eq!(after.writes, before.writes + 4, "fade_stops updates all 4 encoding slots");
+    fx.prepare(&gpu.device, &gpu.queue, &idle);
+    let Some(again) = fx.upload_stats() else { panic!("missing upload stats") };
+    assert_eq!(again.writes, after.writes, "unchanged fade_stops skips re-upload");
+
+    let make_lens = |sigma| {
+        Fx::lens(LensParams { frost: 1.0, frost_sigma: sigma, depth: 0.0, magnification: 1.0, shadow: 0.0, rim: 0.0, ..Default::default() })
+            .on(Shape::rounded(24.0, 24.0, 80.0, 80.0, 8.0))
+            .at(1.0)
+    };
+    let fine = frost(&gpu, &[make_lens(2.0)], &bd, [w, h], false);
+    let coarse = frost(&gpu, &[make_lens(4.0)], &bd, [w, h], false);
+    let mid = frost(&gpu, &[make_lens(6.0)], &bd, [w, h], false);
+    assert_ne!(fine, coarse, "static blur weights 0.0 and 1.0 must stay distinct");
+    assert_ne!(coarse, mid, "fractional blur promotion must stay distinct");
+
+    let mut fx_stops = FxRenderer::new(&gpu.device, FORMAT, FxOptions::default());
+    fx_stops.set_fade_stops([0.2, 0.8]);
+    let target = Offscreen::with_format(&gpu.device, w, h, FORMAT);
+    let lens_layers = [make_lens(2.0), make_lens(4.0)];
+    fx_stops.prepare(&gpu.device, &gpu.queue, &FxFrame { viewport: [w, h], scale: 1.0, layers: &lens_layers, backdrop: None, sources: &[] });
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    assert!(fx_stops.blur_backdrop(&gpu.device, &gpu.queue, &mut enc, &bd, 1));
+    {
+        let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
+                view: &target.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK), store: rune_gpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        fx_stops.draw_layer(&mut pass, 1);
+    }
+    target.copy(&mut enc);
+    gpu.queue.submit([enc.finish()]);
+    assert_eq!(target.read(&gpu.device), coarse, "fade_stops update must not clobber globals or static blur slots");
 }

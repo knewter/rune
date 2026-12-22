@@ -264,13 +264,13 @@ fn own_clip_rounded_on_opaque_caster_keeps_crisp_offset_shadow_unbanded() {
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    let banded: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_RECT && i.uv[2] < 0.0).collect();
+    let banded: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.uv[2] < 0.0).collect();
     assert!(banded.is_empty(), "caster's own clip_rounded must keep crisp offset shadow unbanded");
 
     let atlas = Atlas::new();
     let images = ImageAtlas::default();
     let mut bgra = vec![0u8; 240 * 200 * 4];
-    let scene = CpuScene::new(&rt.instances, &atlas, &images, (240, 200), rt.clear_color());
+    let scene = CpuScene::new(&rt.instances, &atlas, &images, (240, 200), rt.clear_color()).spatial_nodes(rt.spatial_nodes());
     assert_eq!(scene.needs_gpu(), None);
     cpu_boot::paint(&scene, &mut CpuTarget::new(&mut bgra, 240, 200), 1).expect("cpu_boot paints");
     let px = (11 * 240 + 11) * 4;

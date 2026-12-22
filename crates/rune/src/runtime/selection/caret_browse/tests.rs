@@ -1,8 +1,10 @@
 //! Headless runtime tests for opt-in keyboard caret browsing (`El::caret_browsing(true)`) on
 //! mounted `El::selectable(true)` text and `El::selection_group(true)` containers.
 
-use accesskit::{Action as Ak, ActionData, Role, TextPosition, TextSelection as AkSel};
-use serde_json::Value;
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
+use rune_a11y::{Action as Ak, ActionData, Role, TextPosition, TextSelection as AkSel};
+use rune_json::Value;
 
 use crate::runtime::ElementInfo;
 use crate::{
@@ -228,7 +230,7 @@ fn caret_browsing_selection_group_navigation_selection_collapse_and_copy() {
     let caret_c = Color { r: 0.2, g: 0.7, b: 1.0, a: 1.0 };
     let caret_rgb = if rt.core().paint.srgb_blend { caret_c.premul_srgb(1.0) } else { caret_c.premul(1.0) };
     let has_painted_caret = rt.instances.iter().any(|inst| {
-        inst.params[1] == crate::render::KIND_RECT
+        inst.kind() == Some(crate::render::Kind::Rect)
             && (inst.fill[0] - caret_rgb[0]).abs() < 0.02
             && (inst.fill[1] - caret_rgb[1]).abs() < 0.02
             && (inst.fill[2] - caret_rgb[2]).abs() < 0.02
@@ -292,7 +294,7 @@ fn caret_browsing_selection_group_navigation_selection_collapse_and_copy() {
     assert_eq!(rt.selected_text().as_deref(), Some("hello"));
     assert!(elem(&rt, "p1").caret.is_some());
     let has_painted_caret_during_sel = rt.instances.iter().any(|inst| {
-        inst.params[1] == crate::render::KIND_RECT
+        inst.kind() == Some(crate::render::Kind::Rect)
             && (inst.fill[0] - caret_rgb[0]).abs() < 0.02
             && (inst.fill[1] - caret_rgb[1]).abs() < 0.02
             && (inst.fill[2] - caret_rgb[2]).abs() < 0.02
@@ -603,7 +605,7 @@ fn accessibility_tree_and_web_mirror_publish_caret_and_selection() {
     assert_eq!(role_of(sel0.anchor.node), Some(Role::TextRun));
 
     // Web mirror focus proxy publishes read-only flag and collapsed selection at p1:0.
-    let f0: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut web_mirror).expect("web focus 0")).unwrap();
+    let f0: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut web_mirror).expect("web focus 0")).unwrap();
     assert_eq!(f0["ro"], Value::Bool(true));
     assert_eq!(f0["sel"]["a"], Value::from(0));
     assert_eq!(f0["sel"]["f"], Value::from(0));
@@ -634,7 +636,7 @@ fn accessibility_tree_and_web_mirror_publish_caret_and_selection() {
         (Some(Role::TextRun), Some(Role::TextRun)),
     );
 
-    let f1: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut web_mirror).expect("web focus updated")).unwrap();
+    let f1: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut web_mirror).expect("web focus updated")).unwrap();
     assert_eq!(f1["sel"]["a"], Value::from(5));
     assert!(f1["sel"]["ap"].as_str().unwrap().ends_with("/p1"));
     assert!(f1["sel"]["fp"].as_str().unwrap().ends_with("/p2"));

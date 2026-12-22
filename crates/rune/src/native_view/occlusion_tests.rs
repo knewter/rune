@@ -3,6 +3,7 @@
 //! higher `paint_order` / `.raise()` elements, `Presented` invalidation, cutout geometry,
 //! rounded-corner hit testing, and overlapping boolean subtraction.
 
+use crate::native_view::NativeViewTestExt;
 use crate::{
     Align, BlendMode, Color, Cx, El, Env, NativeView, NativeViewPlacement, Occluder, Runtime, Side,
     el,
@@ -136,6 +137,7 @@ fn non_modal_anchored_popover_occludes_native_view_and_closing_restores_it() {
         Some(WinClipRegion {
             width: 400,
             height: 280,
+            rounded: None,
             cutouts: vec![WinCutout {
                 left: 20,
                 top: -4,
@@ -303,14 +305,14 @@ fn help_tooltip_overlapping_native_view_occludes_and_dismissal_restores() {
 fn presented_detects_non_modal_occlusion_open_move_and_close() {
     use crate::window::Presented;
 
-    let cfg = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+    let cfg = rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
         width: 240,
         height: 160,
-        present_mode: wgpu::PresentMode::Fifo,
+        present_mode: rune_gpu::PresentMode::Fifo,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: Vec::new(),
         color_space: Default::default(),
     };
@@ -377,12 +379,12 @@ fn presented_detects_non_modal_occlusion_open_move_and_close() {
 
 #[test]
 fn cutout_geometry_hit_testing_and_overlapping_boolean_subtraction() {
-    let occ = Occluder {
-        rect: [40.0, 40.0, 100.0, 80.0],
-        radii: [20.0; 4],
-        alpha: 1.0,
-        color: Some(rgb(0.2, 0.2, 0.2)),
-    };
+    let occ = Occluder::from_parts(
+        [40.0, 40.0, 100.0, 80.0],
+        [20.0; 4],
+        1.0,
+        Some(rgb(0.2, 0.2, 0.2)),
+    );
     let cutouts = clip_cutouts_from_draw([10.0, 10.0, 100.0, 80.0], &[occ], 2.0);
     assert_eq!(cutouts.len(), 1);
     let c = cutouts[0];
@@ -547,7 +549,6 @@ fn subtract_rects_enforces_strict_1024_rect_cap_without_uncovering_holes() {
 #[test]
 fn native_view_under_degrades_by_target_and_handles_modal_isolation_and_hole_punch() {
     use crate::render::cpu_boot::{self, Scene as CpuScene, Target as CpuTarget};
-    use crate::render::KIND_LAYER;
 
     // 1. Public API degrades gracefully to `Above` where `!NativeView::under_supported()`.
     let api_slot = NativeView::new();
@@ -642,7 +643,7 @@ fn native_view_under_degrades_by_target_and_handles_modal_isolation_and_hole_pun
         !rt_iso
             .instances
             .iter()
-            .any(|q| q.params[1] == KIND_LAYER && q.layer_blend_mode() == BlendMode::DstOut),
+            .any(|q| q.kind() == Some(crate::render::Kind::Layer) && q.layer_blend_mode() == BlendMode::DstOut),
         "isolated under-host must not emit a DstOut hole punch"
     );
 
@@ -681,7 +682,7 @@ fn native_view_under_degrades_by_target_and_handles_modal_isolation_and_hole_pun
         &rt_punch.images,
         (w, h),
         rt_punch.clear_color_for([w as f32, h as f32]),
-    );
+    ).spatial_nodes(rt_punch.spatial_nodes());
     assert_eq!(scene.needs_gpu(), None);
     cpu_boot::paint(&scene, &mut CpuTarget::new(&mut bgra, w, h), 1).expect("cpu_boot paint");
     let px = |x: u32, y: u32| -> [u8; 4] {
@@ -704,7 +705,6 @@ fn native_view_under_degrades_by_target_and_handles_modal_isolation_and_hole_pun
 #[test]
 fn duplicate_under_native_view_slots_only_punch_the_winning_last_placement() {
     use crate::render::cpu_boot::{self, Scene as CpuScene, Target as CpuTarget};
-    use crate::render::KIND_LAYER;
 
     let slot = NativeView::new();
     let mut rt = Runtime::new(
@@ -734,7 +734,7 @@ fn duplicate_under_native_view_slots_only_punch_the_winning_last_placement() {
     let punch_layers = rt
         .instances
         .iter()
-        .filter(|q| q.params[1] == KIND_LAYER && q.layer_blend_mode() == BlendMode::DstOut)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Layer) && q.layer_blend_mode() == BlendMode::DstOut)
         .count();
     assert_eq!(punch_layers, 1, "duplicate Under slot must emit exactly one DstOut hole punch");
 
@@ -746,7 +746,7 @@ fn duplicate_under_native_view_slots_only_punch_the_winning_last_placement() {
         &rt.images,
         (w, h),
         rt.clear_color_for([w as f32, h as f32]),
-    );
+    ).spatial_nodes(rt.spatial_nodes());
     cpu_boot::paint(&scene, &mut CpuTarget::new(&mut bgra, w, h), 1).expect("cpu_boot paint");
     let px = |x: u32, y: u32| -> [u8; 4] {
         let at = ((y * w + x) * 4) as usize;
@@ -785,7 +785,7 @@ fn duplicate_under_native_view_slots_only_punch_the_winning_last_placement() {
         !rt_override
             .instances
             .iter()
-            .any(|q| q.params[1] == KIND_LAYER && q.layer_blend_mode() == BlendMode::DstOut),
+            .any(|q| q.kind() == Some(crate::render::Kind::Layer) && q.layer_blend_mode() == BlendMode::DstOut),
         "Above winner must neutralize an earlier Under punch for the same NativeView slot"
     );
 }
@@ -858,7 +858,6 @@ fn under_host_descendant_controls_produce_hit_test_cutouts_while_above_excludes_
 #[test]
 fn suppress_under_punch_paints_fill_preserves_draw_and_invalidates_keep() {
     use crate::render::cpu_boot::{self, Scene as CpuScene, Target as CpuTarget};
-    use crate::render::KIND_LAYER;
 
     let slot = NativeView::new();
     let mut rt = Runtime::new(
@@ -885,7 +884,7 @@ fn suppress_under_punch_paints_fill_preserves_draw_and_invalidates_keep() {
     assert!(
         !rt.instances
             .iter()
-            .any(|q| q.params[1] == KIND_LAYER && q.layer_blend_mode() == BlendMode::DstOut),
+            .any(|q| q.kind() == Some(crate::render::Kind::Layer) && q.layer_blend_mode() == BlendMode::DstOut),
         "suppress_under_punch(true) must omit DstOut hole punch"
     );
 
@@ -897,7 +896,7 @@ fn suppress_under_punch_paints_fill_preserves_draw_and_invalidates_keep() {
         &rt.images,
         (w, h),
         rt.clear_color_for([w as f32, h as f32]),
-    );
+    ).spatial_nodes(rt.spatial_nodes());
     cpu_boot::paint(&scene, &mut CpuTarget::new(&mut bgra, w, h), 1).expect("cpu_boot suppressed");
     let at = ((22 * w + 28) * 4) as usize;
     assert_eq!(bgra[at + 3], 255, "suppressed under-host must paint opaque fill");
@@ -909,7 +908,7 @@ fn suppress_under_punch_paints_fill_preserves_draw_and_invalidates_keep() {
     assert!(
         rt.instances
             .iter()
-            .any(|q| q.params[1] == KIND_LAYER && q.layer_blend_mode() == BlendMode::DstOut),
+            .any(|q| q.kind() == Some(crate::render::Kind::Layer) && q.layer_blend_mode() == BlendMode::DstOut),
         "clearing suppress_under_punch must emit DstOut hole punch"
     );
     bgra.fill(0);
@@ -919,7 +918,58 @@ fn suppress_under_punch_paints_fill_preserves_draw_and_invalidates_keep() {
         &rt.images,
         (w, h),
         rt.clear_color_for([w as f32, h as f32]),
-    );
+    ).spatial_nodes(rt.spatial_nodes());
     cpu_boot::paint(&scene2, &mut CpuTarget::new(&mut bgra, w, h), 1).expect("cpu_boot punched");
     assert_eq!(&bgra[at..at + 4], &[0, 0, 0, 0], "unsuppressed under-host must punch alpha to 0");
+}
+
+#[test]
+fn el_occludes_false_excludes_overlay_from_native_view_occluders() {
+    struct State {
+        slot: NativeView,
+        bezel_occludes: bool,
+    }
+
+    let slot = NativeView::new();
+    let mut rt = Runtime::new(
+        State {
+            slot: slot.clone(),
+            bezel_occludes: false,
+        },
+        |s, _| {
+            el().size(240.0, 180.0)
+                .child(
+                    el().key("host")
+                        .absolute(10.0, 10.0)
+                        .size(200.0, 140.0)
+                        .native_view(&s.slot),
+                )
+                .child(
+                    el().key("bezel")
+                        .absolute(10.0, 10.0)
+                        .size(200.0, 140.0)
+                        .fill(rgb(0.1, 0.1, 0.1))
+                        .occludes(s.bezel_occludes),
+                )
+        },
+        (240.0, 180.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.native_views()[0].occluders.is_empty(),
+        "occludes(false) must skip native_view cutout"
+    );
+
+    rt.update(|s, tx| {
+        s.bezel_occludes = true;
+        tx.instant();
+    });
+    rt.frame(0.016);
+    assert_eq!(
+        rt.native_views()[0].occluders.len(),
+        1,
+        "re-enabling occludes(true) must record occluder"
+    );
+    assert!(rt.native_views()[0].occluders[0].is_opaque());
 }

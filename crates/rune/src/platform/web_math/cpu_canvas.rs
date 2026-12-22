@@ -7,10 +7,25 @@ use crate::window::WebStart;
 
 use super::draw_mode::{CpuReason, WebDrawMode};
 
+mod swizzle;
+
+pub(crate) use swizzle::swizzle_bgra_strip_to_rgba;
+
 /// Maximum height (in device pixels) of the reusable JS-heap `ImageData` strip held by
-/// `CpuCanvas`. At `1290 px` width (3x phone viewport), `1290 * 256 * 4 = 1.26 MiB` instead of
-/// `13.76 MiB` for a full `1290 x 2796` viewport `ImageData`.
+/// `CpuCanvas` on mobile/tablet (and unknown) hosts. At `1290 px` width (3x phone viewport),
+/// `1290 * 256 * 4 = 1.26 MiB` instead of `13.76 MiB` for a full `1290 x 2796` viewport
+/// `ImageData`.
 pub(crate) const CPU_IMAGE_STRIP_MAX_ROWS: u32 = 256;
+
+/// Maximum height (in device pixels) of the reusable JS-heap `ImageData` strip on desktop hosts,
+/// still bounded by [`CPU_IMAGE_STRIP_MAX_BYTES`] so wide viewports never exceed 4 MiB while
+/// cutting `putImageData` calls (e.g. `485` rows / 3 strips instead of 6 at `2160 x 1290`).
+pub(crate) const CPU_IMAGE_STRIP_DESKTOP_MAX_ROWS: u32 = 512;
+
+/// Maximum byte size of a single reusable `CpuCanvas` RGBA strip (`ImageData` and Wasm
+/// `rgba_strip` each stay `<= 4 MiB` when `canvas_w * 4 <= 4 MiB`), preserving bounded mobile and
+/// high-resolution memory usage.
+pub(crate) const CPU_IMAGE_STRIP_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum device-pixel ratio used for a temporary `CpuReason::PendingGpu` boot canvas backing
 /// buffer. High-DPR displays (such as `2x`/`3x` phones, tablets, or Retina screens) keep CSS
@@ -22,71 +37,107 @@ pub(crate) const CPU_BOOT_MAX_DPR: f32 = 1.25;
 /// Maximum physical pixel area for a temporary `CpuReason::PendingGpu` boot canvas backing
 /// buffer (`2,000,000` px => `<= 7.63 MiB` BGRA framebuffer in Wasm linear memory), preventing
 /// permanent `22–59 MiB` Safari Wasm memory spikes on iPad Pro, 4K, and 5K displays until WebGPU
-/// hands over or permanent CPU fallback upgrades to full native DPR.
+/// hands over or permanent CPU fallback upgrades to its steady-state backing cap.
 pub(crate) const CPU_BOOT_MAX_PIXELS: u64 = 2_000_000;
 
-/// Whether `reason` permits capping `CpuCanvas`'s physical backing buffer at [`CPU_BOOT_MAX_DPR`]
-/// and [`CPU_BOOT_MAX_PIXELS`]. Only the temporary initial boot state (`CpuReason::PendingGpu`)
-/// caps backing resolution; `CpuOnly` and permanent fallback or recovery modes render at full
-/// native DPR.
-pub(crate) const fn cpu_reason_caps_boot_dpr(reason: CpuReason) -> bool {
-    reason.awaits_initial_gpu()
+/// Maximum device-pixel ratio used for permanent or recovery CPU canvas backing buffers. Caps
+/// `3x` mobile viewports at `2.0x` (~56% fewer pixels per frame) while keeping `1x` and `2x`
+/// Retina displays crisp.
+pub(crate) const CPU_PERMANENT_MAX_DPR: f32 = 2.0;
+
+/// Soft physical pixel area target for permanent or recovery CPU canvas backing buffers
+/// (`8,300,000` px, matching [`CPU_PERMANENT_HARD_MAX_PIXELS`]; covers `4K` = `8,294,400` px at
+/// `1x`–`2x` DPR and `3456 x 2234` 16" MacBook Pro at `2.0x`). High-DPR displays above this area
+/// scale down toward `min(native_scale, 1.0)` before applying the hard ceiling.
+pub(crate) const CPU_PERMANENT_SOFT_MAX_PIXELS: u64 = 8_300_000;
+
+/// Hard physical pixel area ceiling for permanent or recovery CPU canvas backing buffers
+/// (`8,300,000` px, covering full `4K` = `8,294,400` px) so `5K`/`8K` viewports never blow up
+/// Wasm linear memory or software frame upload latency.
+pub(crate) const CPU_PERMANENT_HARD_MAX_PIXELS: u64 = 8_300_000;
+
+/// Backing resolution capping tier for `CpuCanvas`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CpuBackingCap {
+    /// Temporary `CpuReason::PendingGpu` boot surface (`<= 1.25x` DPR, `<= 2.0M` px).
+    Boot,
+    /// Permanent or recovery CPU surface (`<= 2.0x` DPR, `<= 8.3M` soft px floored at
+    /// `min(native_scale, 1.0)`, `<= 8.3M` hard px).
+    Permanent,
+    /// Uncapped native physical resolution (used when a CPU compositor or visible in-canvas
+    /// window requires 1:1 native pixels).
+    Native,
 }
 
-/// Effective device-pixel ratio for `CpuCanvas` given `native_scale` and whether the temporary
-/// boot DPR cap is active.
-pub(crate) fn cpu_backing_scale(native_scale: f32, cap_boot_dpr: bool) -> f32 {
-    if cap_boot_dpr && native_scale.is_finite() && native_scale > CPU_BOOT_MAX_DPR {
-        CPU_BOOT_MAX_DPR
-    } else {
-        native_scale
+impl CpuBackingCap {
+    /// Selects the backing resolution cap for `reason`: [`Self::Boot`] for temporary
+    /// `PendingGpu`, and [`Self::Permanent`] for `CpuOnly` and all permanent fallback or recovery
+    /// modes.
+    pub(crate) const fn for_reason(reason: CpuReason) -> Self {
+        if reason.awaits_initial_gpu() {
+            Self::Boot
+        } else {
+            Self::Permanent
+        }
+    }
+
+    /// Resolves the effective cap given whether scaled backing is allowed (`allow_scaled`).
+    /// Returns [`Self::Native`] when `allow_scaled` is `false`.
+    pub(crate) const fn effective(self, allow_scaled: bool) -> Self {
+        if allow_scaled {
+            self
+        } else {
+            Self::Native
+        }
     }
 }
 
-/// Effective device-pixel ratio for `CpuCanvas` given physical `native_size`, `native_scale`, and
-/// whether the temporary `CpuReason::PendingGpu` boot cap is active.
-///
-/// While `cap_boot_dpr` is true, enforces both [`CPU_BOOT_MAX_DPR`] (`<= 1.25x`) and
-/// [`CPU_BOOT_MAX_PIXELS`] (`<= 2.0M` physical pixels) so Frame 0 never permanently inflates
-/// `WebAssembly.Memory` on iPad Pro, 4K, or 5K screens. When `cap_boot_dpr` is false (permanent
-/// CPU fallback or `CpuOnly`), returns `native_scale` unchanged so the canvas upgrades cleanly
-/// to full target DPR.
-pub(crate) fn cpu_backing_scale_for_size(
+/// Effective device-pixel ratio for `CpuCanvas` given `native_scale` and `cap` (before pixel-area
+/// clamping).
+pub(crate) fn cpu_backing_scale(native_scale: f32, cap: CpuBackingCap) -> f32 {
+    if !native_scale.is_finite() {
+        return native_scale;
+    }
+    match cap {
+        CpuBackingCap::Boot => native_scale.min(CPU_BOOT_MAX_DPR),
+        CpuBackingCap::Permanent => native_scale.min(CPU_PERMANENT_MAX_DPR),
+        CpuBackingCap::Native => native_scale,
+    }
+}
+
+fn fit_scale_to_max_pixels(
     native_size: (u32, u32),
     native_scale: f32,
-    cap_boot_dpr: bool,
+    max_scale: f32,
+    max_pixels: u64,
 ) -> f32 {
-    let dpr_scale = cpu_backing_scale(native_scale, cap_boot_dpr);
-    if !cap_boot_dpr || !native_scale.is_finite() || native_scale <= 0.0 {
-        return dpr_scale;
-    }
     let nw_u32 = native_size.0.max(1);
     let nh_u32 = native_size.1.max(1);
     let view_w = nw_u32 as f32 / native_scale;
     let view_h = nh_u32 as f32 / native_scale;
     // Check both `cpu_backing_size` and `RuntimeCore::paint_at_scale`'s `(viewport * scale).round()`
-    // so rounding never pushes either computed target above `CPU_BOOT_MAX_PIXELS`.
+    // so rounding never pushes either computed target above `max_pixels`.
     let fits = |s: f32| {
         let (rw, rh) = cpu_backing_size(native_size, native_scale, s);
-        if u64::from(rw) * u64::from(rh) > CPU_BOOT_MAX_PIXELS {
+        if u64::from(rw) * u64::from(rh) > max_pixels {
             return false;
         }
         let pw = (view_w * s).round().max(1.0) as u32;
         let ph = (view_h * s).round().max(1.0) as u32;
-        u64::from(pw) * u64::from(ph) <= CPU_BOOT_MAX_PIXELS
+        u64::from(pw) * u64::from(ph) <= max_pixels
     };
-    if fits(dpr_scale) {
-        return dpr_scale;
+    if fits(max_scale) {
+        return max_scale;
     }
     let est = (f64::from(native_scale)
-        * (CPU_BOOT_MAX_PIXELS as f64 / (f64::from(nw_u32) * f64::from(nh_u32))).sqrt()) as f32;
-    let mut hi = (est * 1.01).min(dpr_scale);
+        * (max_pixels as f64 / (f64::from(nw_u32) * f64::from(nh_u32))).sqrt()) as f32;
+    let mut hi = (est * 1.01).min(max_scale);
     if !hi.is_finite() || hi <= 0.0 || fits(hi) {
-        hi = dpr_scale;
+        hi = max_scale;
     }
     let mut lo = (est * 0.99).min(hi);
     if !lo.is_finite() || lo <= 0.0 {
-        lo = dpr_scale * 0.5;
+        lo = max_scale * 0.5;
     }
     while lo > f32::MIN_POSITIVE && !fits(lo) {
         lo *= 0.5;
@@ -107,8 +158,75 @@ pub(crate) fn cpu_backing_scale_for_size(
     best
 }
 
+/// Effective device-pixel ratio for `CpuCanvas` given physical `native_size`, `native_scale`, and
+/// backing resolution cap `cap`.
+///
+/// - [`CpuBackingCap::Boot`]: enforces `<= 1.25x` DPR and `<= 2.0M` physical pixels so Frame 0
+///   never permanently inflates `WebAssembly.Memory` before WebGPU hand-over.
+/// - [`CpuBackingCap::Permanent`]: enforces `<= 2.0x` DPR and `<= 8.3M` soft pixels (floored at
+///   `min(native_scale, 1.0)`, matching the `8.3M` hard ceiling so full `4K` at `1x`–`2x` and
+///   16" MacBook Pro stay native 1:1), then caps `5K`/`8K` viewports at `<= 8.3M` hard pixels.
+/// - [`CpuBackingCap::Native`]: returns `native_scale` unchanged.
+pub(crate) fn cpu_backing_scale_for_size(
+    native_size: (u32, u32),
+    native_scale: f32,
+    cap: CpuBackingCap,
+) -> f32 {
+    let dpr_scale = cpu_backing_scale(native_scale, cap);
+    if !native_scale.is_finite() || native_scale <= 0.0 {
+        return dpr_scale;
+    }
+    match cap {
+        CpuBackingCap::Native => dpr_scale,
+        CpuBackingCap::Boot => {
+            fit_scale_to_max_pixels(native_size, native_scale, dpr_scale, CPU_BOOT_MAX_PIXELS)
+        }
+        CpuBackingCap::Permanent => {
+            let soft = fit_scale_to_max_pixels(
+                native_size,
+                native_scale,
+                dpr_scale,
+                CPU_PERMANENT_SOFT_MAX_PIXELS,
+            );
+            let floored = soft.max(native_scale.min(1.0)).min(dpr_scale);
+            fit_scale_to_max_pixels(
+                native_size,
+                native_scale,
+                floored,
+                CPU_PERMANENT_HARD_MAX_PIXELS,
+            )
+        }
+    }
+}
+
+/// Computes the effective native pixel dimensions to feed into backing-scale caps by taking the
+/// component-wise max of the host's reported backing `size` and the runtime's unclamped
+/// `(viewport * native_scale).round()` paint dimensions.
+///
+/// Prevents tall or wide islands whose host `size` was clamped (for example to a texture limit)
+/// from bypassing pixel caps when `RuntimeCore::paint_at_scale` renders against unclamped
+/// `rt.viewport`.
+pub(crate) fn cpu_effective_native_size(
+    size: (u32, u32),
+    viewport: (f32, f32),
+    native_scale: f32,
+) -> (u32, u32) {
+    let mut w = size.0.max(1);
+    let mut h = size.1.max(1);
+    if native_scale.is_finite() && native_scale > 0.0 {
+        if viewport.0.is_finite() && viewport.0 > 0.0 {
+            w = w.max((viewport.0 * native_scale).round().max(1.0) as u32);
+        }
+        if viewport.1.is_finite() && viewport.1 > 0.0 {
+            h = h.max((viewport.1 * native_scale).round().max(1.0) as u32);
+        }
+    }
+    (w, h)
+}
+
 /// Physical pixel backing dimensions for `CpuCanvas` when scaling `native_size` from
-/// `native_scale` to `backing_scale`.
+/// `native_scale` to `backing_scale`, matching `RuntimeCore::paint_at_scale`'s
+/// `((native / native_scale) * backing_scale).round()` rounding.
 pub(crate) fn cpu_backing_size(
     native_size: (u32, u32),
     native_scale: f32,
@@ -124,30 +242,63 @@ pub(crate) fn cpu_backing_size(
     {
         return (w, h);
     }
-    let ratio = backing_scale / native_scale;
+    let view_w = (w as f32) / native_scale;
+    let view_h = (h as f32) / native_scale;
     (
-        ((w as f32) * ratio).round().max(1.0) as u32,
-        ((h as f32) * ratio).round().max(1.0) as u32,
+        (view_w * backing_scale).round().max(1.0) as u32,
+        (view_h * backing_scale).round().max(1.0) as u32,
     )
 }
 
-/// Whether leaving `CpuReason::PendingGpu` for permanent CPU rendering needs an immediate redraw
-/// to upgrade a boot-capped `CpuCanvas` backing buffer (`cpu_size`) to full `native_size`.
-pub(crate) const fn cpu_needs_dpr_upgrade_redraw(
+/// Whether transitioning `CpuCanvas` to `cap` needs an immediate redraw to resize its backing
+/// buffer (`cpu_size`) to the target dimensions for `(native_size, native_scale, cap)`.
+pub(crate) fn cpu_needs_backing_resize(
     cpu_size: (u32, u32),
     native_size: (u32, u32),
+    native_scale: f32,
+    cap: CpuBackingCap,
 ) -> bool {
-    let nw = if native_size.0 > 0 { native_size.0 } else { 1 };
-    let nh = if native_size.1 > 0 { native_size.1 } else { 1 };
-    cpu_size.0 > 0 && cpu_size.1 > 0 && (cpu_size.0 != nw || cpu_size.1 != nh)
+    if cpu_size.0 == 0 || cpu_size.1 == 0 {
+        return false;
+    }
+    let target_scale = cpu_backing_scale_for_size(native_size, native_scale, cap);
+    let target_size = cpu_backing_size(native_size, native_scale, target_scale);
+    cpu_size != target_size
 }
 
-/// Reusable strip `ImageData` height for a canvas of height `canvas_h`: `min(canvas_h, 256)`.
-pub(crate) const fn cpu_strip_height(canvas_h: u32) -> u32 {
-    if canvas_h < CPU_IMAGE_STRIP_MAX_ROWS {
+/// Maximum strip height (in rows) for a canvas of width `canvas_w`, bounded by
+/// [`CPU_IMAGE_STRIP_MAX_ROWS`] (`256`) when `is_mobile` is `true` or
+/// [`CPU_IMAGE_STRIP_DESKTOP_MAX_ROWS`] (`512`) on desktop, and by
+/// [`CPU_IMAGE_STRIP_MAX_BYTES`] (always at least `1` row so an ultra-wide canvas still makes
+/// forward progress).
+pub(crate) const fn strip_max_rows(canvas_w: u32, is_mobile: bool) -> u32 {
+    let cap = if is_mobile {
+        CPU_IMAGE_STRIP_MAX_ROWS
+    } else {
+        CPU_IMAGE_STRIP_DESKTOP_MAX_ROWS
+    };
+    let row_bytes = (canvas_w as u64) * 4;
+    if row_bytes == 0 {
+        return cap;
+    }
+    let by_bytes = (CPU_IMAGE_STRIP_MAX_BYTES as u64) / row_bytes;
+    if by_bytes <= 1 {
+        1
+    } else if by_bytes >= cap as u64 {
+        cap
+    } else {
+        by_bytes as u32
+    }
+}
+
+/// Reusable strip `ImageData` height for a `canvas_w x canvas_h` canvas:
+/// `min(canvas_h, strip_max_rows(canvas_w, is_mobile))`.
+pub(crate) const fn cpu_strip_height(canvas_w: u32, canvas_h: u32, is_mobile: bool) -> u32 {
+    let max_rows = strip_max_rows(canvas_w, is_mobile);
+    if canvas_h < max_rows {
         canvas_h
     } else {
-        CPU_IMAGE_STRIP_MAX_ROWS
+        max_rows
     }
 }
 
@@ -329,7 +480,7 @@ pub(crate) struct DirtyRectUpload {
 }
 
 /// Clamps `rect` (`[x0, y0, x1, y1)`) to `(canvas_w, canvas_h)` and computes the tight row-aligned
-/// byte range passed to `cpu_canvas.js::putCpuRect`. Returns `None` when the clamped rectangle is
+/// byte range passed to `swizzle_bgra_strip_to_rgba`. Returns `None` when the clamped rectangle is
 /// empty or overflows `usize`.
 pub(crate) fn dirty_rect_row_slice(
     canvas_w: u32,
@@ -501,6 +652,85 @@ pub(crate) const fn can_take_pending_gpu(
     webgl_restoring: bool,
 ) -> bool {
     mode.can_take_pending_gpu(presented, cpu_blocked_on_gpu, start, webgl_restoring)
+}
+
+/// Whether a `CpuCanvas::paint` `Err(NeedsGpu)` before Frame 0 must surface as a fatal error
+/// instead of waiting silently for a GPU backend that will never arrive.
+///
+/// Waits while initial GPU startup (`PendingGpu`), bounded WebGPU recovery (`WebGpuRecovering`),
+/// or WebGL2 context restore (`WebGlLost`) is still active, and skips once presented or while the
+/// canvas is suspended, covered, or zero-sized (waiting for `ResizeObserver` or reveal).
+#[inline]
+pub(crate) const fn should_fail_cpu_pre_present(
+    presented: bool,
+    suspended: bool,
+    covered: bool,
+    size: (u32, u32),
+    reason: super::draw_mode::CpuReason,
+) -> bool {
+    use super::draw_mode::CpuReason;
+    !presented
+        && !suspended
+        && !covered
+        && size.0 > 0
+        && size.1 > 0
+        && matches!(
+            reason,
+            CpuReason::CpuOnly
+                | CpuReason::InitFailed
+                | CpuReason::ShaderFailed
+                | CpuReason::HandoverTimedOut
+                | CpuReason::WebGpuExhausted
+        )
+}
+
+/// Whether a fatal pre-Frame-0 `CpuCanvas::paint` error should emit `runegpufallback` /
+/// `App::on_gpu_fallback` for `reason`.
+///
+/// Always `false`: `CpuOnly` explicitly excludes GPU fallback notifications, and every permanent
+/// fallback reason (`InitFailed`, `ShaderFailed`, `HandoverTimedOut`, `WebGpuExhausted`) already
+/// emitted `runegpufallback` when transitioning onto the CPU canvas.
+#[inline]
+pub(crate) const fn cpu_fatal_notifies_gpu_fallback(reason: super::draw_mode::CpuReason) -> bool {
+    use super::draw_mode::CpuReason;
+    match reason {
+        CpuReason::CpuOnly
+        | CpuReason::InitFailed
+        | CpuReason::ShaderFailed
+        | CpuReason::HandoverTimedOut
+        | CpuReason::WebGpuExhausted
+        | CpuReason::PendingGpu
+        | CpuReason::WebGpuRecovering
+        | CpuReason::WebGlLost => false,
+    }
+}
+
+/// Whether a canvas's live DOM layout box has collapsed to zero physical pixels before Frame 0.
+///
+/// Matches `surface.rs::resize_surface_changed` (`resolve_web_surface_geometry`) and
+/// `ResizeObserver`'s rounded physical-pixel threshold: a fractional CSS box whose rounded
+/// `rect * dpr` is `>= 1` physical pixel (for example `0.4px` at DPR `3`, even when integer
+/// `clientWidth` rounds to `0`) clears `suspended` in `surface.rs` and is therefore NOT collapsed.
+///
+/// Pure visual transforms such as `transform: scale(0)` with `clientWidth > 0 && clientHeight > 0`
+/// are also NOT treated as collapsed: `CpuCanvas::paint` targets the untransformed backing store,
+/// and neither `ResizeObserver` nor `IntersectionObserver` is guaranteed to fire when returning to
+/// `scale(1)`.
+#[inline]
+pub(crate) fn canvas_live_box_collapsed(
+    hidden_or_detached: bool,
+    client: (i32, i32),
+    bounding: (f64, f64),
+    dpr: f64,
+) -> bool {
+    if hidden_or_detached {
+        return true;
+    }
+    let scale = if dpr.is_finite() && dpr > 0.0 { dpr } else { 1.0 };
+    let axis_collapsed = |client_px: i32, rect_css: f64| {
+        client_px <= 0 && (!rect_css.is_finite() || (rect_css * scale).round() < 1.0)
+    };
+    axis_collapsed(client.0, bounding.0) || axis_collapsed(client.1, bounding.1)
 }
 
 #[cfg(test)]

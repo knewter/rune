@@ -230,6 +230,13 @@ pub enum NavigationEffect<Id> {
     FocusTop,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct TxNavFocus(Option<(u64, bool)>);
+
+impl PartialEq for TxNavFocus {
+    fn eq(&self, _other: &Self) -> bool { true }
+}
+
 /// App-owned, pure navigation stack state machine holding at least one root page (`depth() >= 1`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct NavigationStackState<Id> {
@@ -238,6 +245,7 @@ pub struct NavigationStackState<Id> {
     last_direction: Option<NavigationDirection>,
     seq: Seq,
     focus_generation: u64,
+    tx_nav_focus: TxNavFocus,
     swipe: NavigationSwipeConfig,
     transition_secs: f64,
     reduced_motion: bool,
@@ -252,6 +260,7 @@ impl<Id> NavigationStackState<Id> {
             last_direction: None,
             seq: Seq::default(),
             focus_generation: 0,
+            tx_nav_focus: TxNavFocus::default(),
             swipe: NavigationSwipeConfig::default(),
             transition_secs: DEFAULT_TRANSITION_SECS,
             reduced_motion: false,
@@ -266,6 +275,7 @@ impl<Id> NavigationStackState<Id> {
             last_direction: None,
             seq: Seq::default(),
             focus_generation: 0,
+            tx_nav_focus: TxNavFocus::default(),
             swipe: NavigationSwipeConfig::default(),
             transition_secs: DEFAULT_TRANSITION_SECS,
             reduced_motion: false,
@@ -307,6 +317,21 @@ impl<Id> NavigationStackState<Id> {
     /// Monotonic counter incremented whenever the active top page changes (push, pop, or replace)
     /// and [`NavigationEffect::FocusTop`] applies.
     pub const fn focus_generation(&self) -> u64 { self.focus_generation }
+    /// Records that the current [`Self::focus_generation`] ran through a `Tx`-aware navigation
+    /// helper with focus-ring visibility `ring`.
+    #[doc(hidden)]
+    pub fn mark_tx_nav_focus(&mut self, ring: bool) {
+        self.tx_nav_focus.0 = Some((self.focus_generation, ring));
+    }
+    /// Returns the captured focus-ring visibility when the current [`Self::focus_generation`] was
+    /// marked via [`Self::mark_tx_nav_focus`].
+    #[doc(hidden)]
+    pub const fn tx_nav_focus(&self) -> Option<bool> {
+        match self.tx_nav_focus.0 {
+            Some((generation, ring)) if generation == self.focus_generation => Some(ring),
+            _ => None,
+        }
+    }
     pub const fn due(&self) -> Option<(Attempt, f64)> { self.phase.due() }
 
     pub fn swipe_progress(&self) -> f32 {
@@ -353,7 +378,9 @@ impl<Id> NavigationStackState<Id> {
     /// when the phase changed.
     pub fn poll(&mut self, now: f64) -> bool {
         let now = finite_time(now);
-        self.phase.due().is_some_and(|(a, due)| now >= due && self.finish_transition(a))
+        self.phase
+            .due()
+            .is_some_and(|(a, due)| (!due.is_finite() || now >= due) && self.finish_transition(a))
     }
 
     /// Immediately settles any active transition or swipe to [`NavigationPhase::Idle`].
@@ -388,31 +415,34 @@ impl<Id> NavigationStackState<Id> {
         } = &mut self.phase else {
             return Effects::none();
         };
-        let w = if width.is_finite() && width > 0.0 { width } else { *cur_width };
-        let clamped = if offset.is_finite() { offset.clamp(0.0, w) } else { *prev_offset };
-        let now = finite_time(now);
-        let delta = clamped - *prev_offset;
-        if delta.abs() >= 1e-4 {
-            let dt = now - *last_time;
-            if dt >= MIN_VELOCITY_DT {
-                let instant = delta / (dt as f32);
-                *cur_velocity = if *has_velocity {
-                    *cur_velocity * (1.0 - VELOCITY_EMA_ALPHA) + instant * VELOCITY_EMA_ALPHA
-                } else {
-                    instant
-                };
-                *has_velocity = true;
+        // Preserve the velocity baseline (`prev_offset` and `last_time`) on backward/non-finite
+        // timestamps so stale out-of-order samples cannot spike velocity on the next update.
+        let dt = if now.is_finite() { now - *last_time } else { f64::NAN };
+        if dt >= 0.0 {
+            let w = if width.is_finite() && width > 0.0 { width } else { *cur_width };
+            let clamped = if offset.is_finite() { offset.clamp(0.0, w) } else { prev_offset.clamp(0.0, w) };
+            let delta = clamped - *prev_offset;
+            if delta.abs() >= 1e-4 {
+                if dt >= MIN_VELOCITY_DT {
+                    let instant = delta / (dt as f32);
+                    *cur_velocity = if *has_velocity {
+                        *cur_velocity * (1.0 - VELOCITY_EMA_ALPHA) + instant * VELOCITY_EMA_ALPHA
+                    } else {
+                        instant
+                    };
+                    *has_velocity = true;
+                }
+                *last_move_time = now;
+            } else if now - *last_move_time > STALE_VELOCITY_DT {
+                *cur_velocity = 0.0;
+                *has_velocity = false;
             }
-            *last_move_time = now;
-        } else if now - *last_move_time > STALE_VELOCITY_DT {
-            *cur_velocity = 0.0;
-            *has_velocity = false;
+            *prev_offset = clamped;
+            *cur_width = w;
+            *cur_progress = (clamped / w).clamp(0.0, 1.0);
+            *last_time = now;
         }
-        *prev_offset = clamped;
-        *cur_width = w;
-        *cur_progress = (clamped / w).clamp(0.0, 1.0);
-        *last_time = now;
-        Effects::one(NavigationEffect::SwipeLiveChanged { offset: clamped, progress: *cur_progress })
+        Effects::one(NavigationEffect::SwipeLiveChanged { offset: *prev_offset, progress: *cur_progress })
     }
 
     fn effective_transition_secs(&self) -> f64 {
@@ -432,9 +462,9 @@ impl<Id: Clone> NavigationStackState<Id> {
         self.focus_generation = self.focus_generation.wrapping_add(1);
         let mut effects = Effects::one(NavigationEffect::Pushed(id));
         let dur = self.effective_transition_secs();
-        if dur > 0.0 {
+        let due = finite_time(now) + dur;
+        if dur > 0.0 && due.is_finite() {
             let attempt = self.seq.next();
-            let due = finite_time(now) + dur;
             self.phase = NavigationPhase::Pushing { from, attempt, due };
             effects.push(NavigationEffect::WakeAt { attempt, due });
         } else {
@@ -514,9 +544,9 @@ impl<Id: Clone> NavigationStackState<Id> {
             from_progress: progress, velocity: resolved_v,
         });
         let dur = self.effective_transition_secs();
-        if dur > 0.0 && progress > 1e-4 {
+        let due = now + (progress as f64).clamp(MIN_SETTLE_FRACTION, 1.0) * dur;
+        if dur > 0.0 && progress > 1e-4 && due.is_finite() {
             let attempt = self.seq.next();
-            let due = now + (progress as f64).clamp(MIN_SETTLE_FRACTION, 1.0) * dur;
             self.phase = NavigationPhase::CancellingSwipe {
                 from_progress: progress, velocity: resolved_v, attempt, due,
             };
@@ -544,10 +574,10 @@ impl<Id: Clone> NavigationStackState<Id> {
         }
         effects.push(NavigationEffect::Popped(removed.clone()));
         let dur = self.effective_transition_secs();
-        if dur > 0.0 {
+        let frac = if from_swipe { ((1.0 - start_progress) as f64).clamp(MIN_SETTLE_FRACTION, 1.0) } else { 1.0 };
+        let due = finite_time(now) + frac * dur;
+        if dur > 0.0 && due.is_finite() {
             let attempt = self.seq.next();
-            let frac = if from_swipe { ((1.0 - start_progress) as f64).clamp(MIN_SETTLE_FRACTION, 1.0) } else { 1.0 };
-            let due = finite_time(now) + frac * dur;
             self.phase = NavigationPhase::Popping { removed, start_progress, velocity, attempt, due };
             effects.push(NavigationEffect::WakeAt { attempt, due });
         } else {

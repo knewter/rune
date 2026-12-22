@@ -8,14 +8,14 @@
 //! layer's edges.
 
 mod along;
+mod loops;
 mod ranking;
 
 use super::order::{order_layers, positions};
 use super::steady::{self, Memo};
-#[cfg(test)]
-use along::isotonic;
-use along::isotonic_above;
-use ranking::Ranked;
+pub use loops::{LoopSide, LoopSlot};
+pub(crate) use loops::{label_center, loop_span};
+use ranking::{FlatChains, Ranked};
 
 /// The most ranks one edge asks to span (`minlen`); longer links draw this long.
 pub const MAX_MINLEN: usize = 8;
@@ -35,6 +35,8 @@ pub struct Graph {
     /// Whether the layout's cross-rank axis is vertical on screen (`LR`/`RL`), where single ports
     /// stay centred instead of sliding across the node face.
     pub across: bool,
+    /// Whether flow runs opposite the layout's rank axis (`BT`/`RL`), so `edges` were reversed.
+    pub flip: bool,
     /// A horizontal diagram rotated a quarter turn to fit its card.
     pub turned: bool,
 }
@@ -46,6 +48,10 @@ pub struct GEdge {
     pub label: Option<[f32; 2]>,
     /// Ranks the edge spans at least (`-->` 1, `--->` 2, …).
     pub minlen: usize,
+    /// Whether the edge is hidden (`~~~` or a layout-only constraint).
+    pub invisible: bool,
+    /// `[from, to]`: whether that end terminates on a cluster border rather than the node itself.
+    pub on_cluster: [bool; 2],
 }
 
 pub struct GCluster {
@@ -69,6 +75,9 @@ pub struct Placed {
     /// direction), through dummy nodes.
     pub paths: Vec<Vec<[f32; 2]>>,
     pub labels: Vec<Option<[f32; 2]>>,
+    /// Per edge: screen-space self-loop placement (empty when the graph has no visible self-loops;
+    /// `None` for inter-node and invisible edges).
+    pub loops: Vec<Option<LoopSlot>>,
     /// Per cluster: `[x0, y0, x1, y1]`.
     pub clusters: Vec<[f32; 4]>,
 }
@@ -85,8 +94,14 @@ pub(super) struct LNode {
     pub(super) rank: usize,
     size: [f32; 2],
     cluster: Option<usize>,
-    pub(super) preds: Vec<usize>,
-    pub(super) succs: Vec<usize>,
+}
+
+/// Borrowed view of the ranked layered graph shared by ordering and coordinate assignment.
+#[derive(Clone, Copy)]
+pub(super) struct LGraph<'a> {
+    pub(super) nodes: &'a [LNode],
+    pub(super) preds: &'a Csr<usize>,
+    pub(super) succs: &'a Csr<usize>,
 }
 
 /// `None` when long edges would need more than [`MAX_DUMMIES`] points: such a chart is too
@@ -99,48 +114,39 @@ pub fn layout(g: &Graph, sp: &Spacing) -> Option<Placed> {
     steady::layout(&g.ids, |held| place(g, sp, held))
 }
 
-fn cluster_chain(chains: &[Vec<usize>], cluster: Option<usize>) -> &[usize] {
-    cluster.map_or(&[], |c| chains[c].as_slice())
-}
-
 /// [`layout`], holding to `held` while a diagram streams in (see [`steady`]).
 fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)> {
     let n = g.sizes.len();
-    let chain = |mut c: Option<usize>| {
-        let mut v = Vec::new();
-        while let Some(i) = c {
-            if v.len() > g.clusters.len() {
-                break;
-            }
-            v.push(i);
-            c = g.clusters[i].parent;
-        }
-        v.reverse();
-        v
-    };
-    let chains: Vec<Vec<usize>> = (0..g.clusters.len()).map(|c| chain(Some(c))).collect();
+    let chains = FlatChains::build(&g.clusters);
     let Ranked {
         nodes,
+        preds,
+        succs,
         rank,
         reversed,
         edge_chain,
-    } = ranking::build(g, &chains, held)?;
+    } = ranking::build_with_chains(g, &chains, held)?;
+    let graph = LGraph {
+        nodes: &nodes,
+        preds: &preds,
+        succs: &succs,
+    };
     let ranks = nodes.iter().map(|v| v.rank).max().map_or(0, |r| r + 1);
 
     // 4. Order within layers: DFS for a start, then barycentre sweeps; keep the fewest crossings.
-    let node_chains: Vec<&[usize]> = nodes
-        .iter()
-        .map(|v| cluster_chain(&chains, v.cluster))
-        .collect();
+    let node_chains: Vec<&[usize]> = nodes.iter().map(|v| chains.get(v.cluster)).collect();
     let parents: Vec<Option<usize>> = g.clusters.iter().map(|c| c.parent).collect();
-    let layers = order_layers(&nodes, n, ranks, &node_chains, &parents, g.turned, held);
+    let layers = order_layers(graph, n, ranks, &node_chains, &parents, g.turned, held);
+    let (loops, pad) = loops::assign(g, &nodes, &reversed, &layers, &node_chains);
+    let pad_of = |v: usize| pad.get(v).copied().unwrap_or([0.0; 4]);
 
     // Streaming nodes keep their previous position as a floor during both placement and collision resolution.
     let floor = |v: usize| {
         held.filter(|_| v < n)
             .and_then(|m| m.along.get(v).copied().flatten())
     };
-    let (mut x, seps) = along::positions(g, sp, &nodes, &layers, &node_chains, floor);
+    let mut solver = along::Solver::default();
+    let (mut x, seps) = along::positions(g, sp, graph, &layers, &node_chains, &pad, floor, &mut solver);
 
     // 6. Layer depths, with room at each cluster's top and bottom.
     let mut first = vec![usize::MAX; g.clusters.len()];
@@ -151,29 +157,46 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
             last[c] = last[c].max(node.rank);
         }
     }
-    let heights: Vec<f32> = layers
-        .iter()
-        .map(|l| l.iter().map(|&v| nodes[v].size[1]).fold(0.0, f32::max))
-        .collect();
+    let mut half_up = vec![0.0f32; ranks];
+    let mut half_dn = vec![0.0f32; ranks];
+    for (r, layer) in layers.iter().enumerate() {
+        for &v in layer {
+            let p = pad_of(v);
+            let h = nodes[v].size[1] / 2.0;
+            half_up[r] = half_up[r].max(h + p[1]);
+            half_dn[r] = half_dn[r].max(h + p[3]);
+        }
+    }
+    // Per-rank `(opening_margin, closing_count)`, accumulated in ascending cluster order so the
+    // `f32` sum matches a per-rank scan bit-for-bit.
+    let rank_margins = if g.clusters.is_empty() {
+        Vec::new()
+    } else {
+        let mut margins = vec![(-0.0_f32, 0usize); ranks];
+        for (c, cluster) in g.clusters.iter().enumerate() {
+            let start = first[c];
+            if start < ranks {
+                margins[start].0 += sp.cluster + cluster.lead[1];
+                if let Some(slot) = margins.get_mut(last[c]) {
+                    slot.1 += 1;
+                }
+            }
+        }
+        margins
+    };
     let mut y = vec![0.0f32; ranks];
     let mut at = 0.0;
     for r in 0..ranks {
-        let opening: f32 = (0..g.clusters.len())
-            .filter(|&c| first[c] == r)
-            .map(|c| sp.cluster + g.clusters[c].lead[1])
-            .sum();
+        let open = rank_margins.get(r).map_or(-0.0_f32, |m| m.0);
         if r > 0 {
-            let closing = (0..g.clusters.len())
-                .filter(|&c| last[c] == r - 1 && first[c] != usize::MAX)
-                .count() as f32
-                * sp.cluster;
-            at += heights[r - 1] / 2.0 + sp.rank / 2.0 + closing;
+            let close = rank_margins.get(r - 1).map_or(0, |m| m.1) as f32 * sp.cluster;
+            at += half_dn[r - 1] + sp.rank / 2.0 + close;
         }
-        at += opening;
-        if r > 0 || opening > 0.0 {
-            at += heights[r] / 2.0;
+        at += open;
+        if r > 0 || open > 0.0 {
+            at += half_up[r];
         } else {
-            at = heights[0] / 2.0;
+            at = half_up[0];
         }
         y[r] = at;
     }
@@ -196,7 +219,7 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
     for r in 1..ranks {
         let mut need = 0.0f32;
         for &v in layers[r].iter().filter(|&&v| drawn(v)) {
-            for &u in nodes[v].preds.iter().filter(|&&u| drawn(u)) {
+            for &u in preds[v].iter().filter(|&&u| drawn(u)) {
                 let dx = (x[u] - x[v]).abs() - slide(u) - slide(v);
                 let dy =
                     (base[r] - nodes[v].size[1] / 2.0) - (base[r - 1] + nodes[u].size[1] / 2.0);
@@ -220,22 +243,12 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
 
     // 7. Cluster boxes from their members (nested ones included).
     let mut depth_order: Vec<usize> = (0..g.clusters.len()).collect();
-    depth_order.sort_unstable_by_key(|&c| std::cmp::Reverse(chains[c].len()));
-    let rect = |x: &[f32], v: usize| {
-        let (node, cx) = (&nodes[v], x[v]);
-        let cy = y[node.rank];
-        [
-            cx - node.size[0] / 2.0,
-            cy - node.size[1] / 2.0,
-            cx + node.size[0] / 2.0,
-            cy + node.size[1] / 2.0,
-        ]
-    };
-    let boxes_of = |x: &[f32]| {
-        let mut boxes = vec![[f32::MAX, f32::MAX, f32::MIN, f32::MIN]; g.clusters.len()];
-        for (v, node) in nodes.iter().enumerate() {
+    crate::sort::small_sort_unstable_by(&mut depth_order, |&a, &b| chains.depth(b) < chains.depth(a));
+    let fill_boxes = |rects: &[[f32; 4]], boxes: &mut [[f32; 4]]| {
+        boxes.fill([f32::MAX, f32::MAX, f32::MIN, f32::MIN]);
+        for (node, r) in nodes.iter().zip(rects) {
             if let (Kind::Real(_) | Kind::Dummy(_, true), Some(c)) = (node.kind, node.cluster) {
-                let (r, b) = (rect(x, v), &mut boxes[c]);
+                let b = &mut boxes[c];
                 *b = [
                     b[0].min(r[0]),
                     b[1].min(r[1]),
@@ -276,17 +289,17 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
                 ];
             }
         }
-        boxes
     };
 
     // 8. Push overlapping sibling clusters and loose nodes apart across layers.
-    if !g.clusters.is_empty() {
-        let mut members: Vec<Vec<usize>> = vec![Vec::new(); g.clusters.len()];
-        for (v, ch) in node_chains.iter().enumerate() {
-            for &c in *ch {
-                members[c].push(v);
+    let (boxes, node_rects) = if !g.clusters.is_empty() {
+        let members: Csr<usize> = Csr::build(g.clusters.len(), |w| {
+            for (v, ch) in node_chains.iter().enumerate() {
+                for &c in *ch {
+                    w.push(c, v);
+                }
             }
-        }
+        });
         let pos = positions(&layers, nodes.len());
         #[derive(Clone, Copy)]
         enum Item {
@@ -294,7 +307,7 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
             Node(usize),
         }
         let item_nodes = |it: Item| match it {
-            Item::Cluster(c) => members[c].as_slice(),
+            Item::Cluster(c) => &members[c],
             Item::Node(v) => std::slice::from_ref(&layers[nodes[v].rank][pos[v]]),
         };
         // Each cluster's first member on each rank it spans, packed into one dense table: cluster
@@ -302,7 +315,8 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
         // no member on that rank). One allocation, and a lookup is an index, not a hash probe.
         let mut rank_spans: Vec<(usize, usize, usize)> = Vec::with_capacity(members.len());
         let mut first_on_rank: Vec<usize> = Vec::new();
-        for m in &members {
+        for c in 0..members.len() {
+            let m = &members[c];
             let start = first_on_rank.len();
             let Some((lo, hi)) =
                 m.iter()
@@ -344,20 +358,64 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
         };
         // Sibling nodes grouped by parent cluster (0 = top-level, c + 1 = inside cluster c).
         let bucket = |p: Option<usize>| p.map_or(0, |c| c + 1);
-        let mut nodes_by_parent: Vec<Vec<usize>> = vec![Vec::new(); g.clusters.len() + 1];
-        for v in 0..n {
-            nodes_by_parent[bucket(g.node_cluster[v])].push(v);
-        }
-        for _ in 0..12 {
-            let boxes = boxes_of(&x);
-            let mut clusters_by_parent: Vec<Vec<(usize, [f32; 4])>> =
-                vec![Vec::new(); g.clusters.len() + 1];
-            for c in 0..g.clusters.len() {
-                if boxes[c][0] <= boxes[c][2] {
-                    clusters_by_parent[bucket(g.clusters[c].parent)].push((c, boxes[c]));
-                }
+        let parent_buckets = g.clusters.len() + 1;
+        let nodes_by_parent: Csr<usize> = Csr::build(parent_buckets, |w| {
+            for v in 0..n {
+                w.push(bucket(g.node_cluster[v]), v);
             }
-            let mut shift = vec![0.0f32; nodes.len()];
+        });
+        // Precomputed node bounds in layout axes; only x edges `[0]` and `[2]` refresh when a
+        // pass moves nodes (y ranks, sizes, and self-loop pads stay fixed).
+        let mut node_rects: Vec<[f32; 4]> = nodes
+            .iter()
+            .zip(&x)
+            .enumerate()
+            .map(|(v, (node, &cx))| {
+                let cy = y[node.rank];
+                let p = pad_of(v);
+                [
+                    cx - node.size[0] / 2.0 - p[0],
+                    cy - node.size[1] / 2.0 - p[1],
+                    cx + node.size[0] / 2.0 + p[2],
+                    cy + node.size[1] / 2.0 + p[3],
+                ]
+            })
+            .collect();
+        // Flat CSR of `(node, edge)` dummy nodes per rank in exact `layers[r]` order so box
+        // deflection skips real nodes without scanning full layers.
+        let dummies_by_rank: Csr<(usize, usize)> = if nodes.len() > n && layers.len() > 0 {
+            let mut offsets = Vec::with_capacity(layers.len() + 1);
+            let mut entries = Vec::with_capacity(nodes.len() - n);
+            offsets.push(0);
+            for layer in layers.iter() {
+                for &v in layer {
+                    if v < n {
+                        continue;
+                    }
+                    let Kind::Dummy(e, _) = nodes[v].kind else {
+                        continue;
+                    };
+                    entries.push((v, e));
+                }
+                offsets.push(entries.len());
+            }
+            Csr { offsets, entries }
+        } else {
+            Csr::new()
+        };
+        let mut boxes = vec![[0.0f32; 4]; g.clusters.len()];
+        fill_boxes(&node_rects, &mut boxes);
+        let mut clusters_by_parent: Csr<(usize, [f32; 4])> = Csr::new();
+        let mut shift = vec![0.0f32; nodes.len()];
+        for _ in 0..12 {
+            clusters_by_parent.rebuild(parent_buckets, |w| {
+                for c in 0..g.clusters.len() {
+                    if boxes[c][0] <= boxes[c][2] {
+                        w.push(bucket(g.clusters[c].parent), (c, boxes[c]));
+                    }
+                }
+            });
+            shift.fill(0.0);
             let mut moved = false;
             let mut push_pair = |a: Item, ba: [f32; 4], b: Item, bb: [f32; 4]| {
                 if ba[1] >= bb[3] || bb[1] >= ba[3] {
@@ -381,7 +439,8 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
                     moved = true;
                 }
             };
-            for (p, siblings) in clusters_by_parent.iter().enumerate() {
+            for p in 0..clusters_by_parent.len() {
+                let siblings = &clusters_by_parent[p];
                 if siblings.is_empty() {
                     continue;
                 }
@@ -391,38 +450,43 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
                         push_pair(Item::Cluster(ca), ba, Item::Cluster(cb), bb);
                     }
                     for &v in &nodes_by_parent[p] {
-                        push_pair(Item::Cluster(ca), ba, Item::Node(v), rect(&x, v));
+                        push_pair(Item::Cluster(ca), ba, Item::Node(v), node_rects[v]);
                     }
                 }
             }
             // A long edge passing a subgraph it isn't in goes around its box, as dagre's border
             // nodes make it: its points on the subgraph's ranks, and one rank either side so the
             // curve doesn't cut a corner, move out past the box's nearer side.
-            for (c, b) in boxes.iter().enumerate().filter(|(_, b)| b[0] <= b[2]) {
-                let r_lo = first[c].saturating_sub(1);
-                let r_hi = (last[c] + 1).min(ranks.saturating_sub(1));
-                let (lo, hi) = (b[0] - sp.node / 2.0, b[2] + sp.node / 2.0);
-                for (r, layer) in layers.iter().enumerate().take(r_hi + 1).skip(r_lo) {
-                    for &v in layer {
-                        if v < n || x[v] <= lo || x[v] >= hi {
+            if !dummies_by_rank.entries.is_empty() {
+                for (c, b) in boxes.iter().enumerate().filter(|(_, b)| b[0] <= b[2]) {
+                    let r_lo = first[c].saturating_sub(1);
+                    let r_end = last[c].saturating_add(2).min(dummies_by_rank.len());
+                    let (lo, hi) = (b[0] - sp.node / 2.0, b[2] + sp.node / 2.0);
+                    let mid = (b[0] + b[2]) / 2.0;
+                    for r in r_lo..r_end {
+                        let dummies = &dummies_by_rank[r];
+                        if dummies.is_empty() {
                             continue;
                         }
-                        let Kind::Dummy(e, _) = nodes[v].kind else {
-                            continue;
-                        };
-                        let edge = &g.edges[e];
-                        if [edge.from, edge.to]
-                            .iter()
-                            .any(|&u| node_chains[u].contains(&c))
-                        {
-                            continue;
+                        let anchor = on_rank(Item::Cluster(c), r).map(|w| pos[w]);
+                        for &(v, e) in dummies {
+                            if x[v] <= lo || x[v] >= hi {
+                                continue;
+                            }
+                            let edge = &g.edges[e];
+                            if [edge.from, edge.to]
+                                .iter()
+                                .any(|&u| chains.contains(node_chains[u], c))
+                            {
+                                continue;
+                            }
+                            let left = match anchor {
+                                Some(w) => pos[v] < w,
+                                None => x[v] < mid,
+                            };
+                            shift[v] += if left { lo - x[v] } else { hi - x[v] };
+                            moved = true;
                         }
-                        let left = match on_rank(Item::Cluster(c), r) {
-                            Some(w) => pos[v] < pos[w],
-                            None => x[v] < (b[0] + b[2]) / 2.0,
-                        };
-                        shift[v] += if left { lo - x[v] } else { hi - x[v] };
-                        moved = true;
                     }
                 }
             }
@@ -432,29 +496,40 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
             for (xv, s) in x.iter_mut().zip(&shift) {
                 *xv += s;
             }
-            for (layer, sep) in layers.iter().zip(&seps) {
-                let want: Vec<f32> = layer.iter().map(|&v| x[v]).collect();
-                let placed = isotonic_above(
-                    want,
-                    vec![1.0; layer.len()],
-                    sep,
-                    layer.iter().map(|&v| floor(v)),
-                );
-                for (&v, p) in layer.iter().zip(placed) {
+            for (layer, sep) in layers.iter().zip(seps.iter()) {
+                let targets = layer.iter().map(|&v| (x[v], 1.0, floor(v)));
+                let placed = solver.solve(targets, sep);
+                for (&v, &p) in layer.iter().zip(placed) {
                     x[v] = p;
                 }
             }
+            for (v, ((r, node), &cx)) in node_rects.iter_mut().zip(&nodes).zip(&x).enumerate() {
+                let half_w = node.size[0] / 2.0;
+                let p = pad_of(v);
+                r[0] = cx - half_w - p[0];
+                r[2] = cx + half_w + p[2];
+            }
+            fill_boxes(&node_rects, &mut boxes);
         }
-    }
-    let boxes = boxes_of(&x);
+        (boxes, node_rects)
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     // 9. Normalise to the origin.
     let mut lo = [f32::MAX, f32::MAX];
-    for (v, node) in nodes.iter().enumerate() {
-        lo = [
-            lo[0].min(x[v] - node.size[0] / 2.0),
-            lo[1].min(y[node.rank] - node.size[1] / 2.0),
-        ];
+    if !node_rects.is_empty() {
+        for r in &node_rects {
+            lo = [lo[0].min(r[0]), lo[1].min(r[1])];
+        }
+    } else {
+        for (v, node) in nodes.iter().enumerate() {
+            let p = pad_of(v);
+            lo = [
+                lo[0].min(x[v] - node.size[0] / 2.0 - p[0]),
+                lo[1].min(y[node.rank] - node.size[1] / 2.0 - p[1]),
+            ];
+        }
     }
     for b in boxes.iter().filter(|b| b[0] <= b[2]) {
         lo = [lo[0].min(b[0]), lo[1].min(b[1])];
@@ -474,7 +549,10 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
     for (i, e) in g.edges.iter().enumerate() {
         if e.from == e.to {
             paths.push(vec![at(e.from)]);
-            labels.push(None);
+            let swap = |p: [f32; 2]| if g.across { [p[1], p[0]] } else { p };
+            labels.push(loops.get(i).copied().flatten().zip(e.label).map(|(slot, b)| {
+                swap(label_center(swap(at(e.from)), swap(g.sizes[e.from]), slot, swap(b)))
+            }));
             continue;
         }
         let mut pts: Vec<[f32; 2]> = edge_chain[i].iter().map(|&v| at(v)).collect();
@@ -510,10 +588,104 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
             centers,
             paths,
             labels,
+            loops,
             clusters,
         },
         memo,
     ))
+}
+
+/// Two-array compressed sparse row (CSR) table storing `len()` buckets in exact insertion order
+/// across one `offsets` array (`len() + 1` when non-empty) and one flat `entries` array.
+pub(crate) struct Csr<T> {
+    offsets: Vec<usize>,
+    entries: Vec<T>,
+}
+
+/// Two-pass writer passed to [`Csr::build`] and [`Csr::rebuild`]: counts bucket lengths on the
+/// first pass and scatters entries directly into their final slots on the second.
+pub(crate) struct CsrBuilder<T> {
+    offsets: Vec<usize>,
+    entries: Vec<T>,
+}
+
+impl<T> Csr<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            offsets: Vec::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl<T: Copy + Default> Csr<T> {
+    /// Builds a CSR table with `buckets` rows. `visit` is invoked once to count per-bucket
+    /// lengths and, when at least one entry is emitted, a second time to fill the flat buffer;
+    /// both passes must push the same `(bucket, value)` sequence.
+    pub(crate) fn build(buckets: usize, visit: impl FnMut(&mut CsrBuilder<T>)) -> Self {
+        let mut csr = Self::new();
+        csr.rebuild(buckets, visit);
+        csr
+    }
+
+    /// Replaces `self` with `buckets` rows while reusing the existing `offsets` and `entries`
+    /// allocations. `visit` is called once to count and a second time when any entry is emitted;
+    /// both passes must push the same `(bucket, value)` sequence.
+    pub(crate) fn rebuild(&mut self, buckets: usize, mut visit: impl FnMut(&mut CsrBuilder<T>)) {
+        self.offsets.clear();
+        self.entries.clear();
+        if buckets == 0 {
+            return;
+        }
+        self.offsets.resize(buckets + 1, 0);
+        let mut builder = CsrBuilder {
+            offsets: std::mem::take(&mut self.offsets),
+            entries: std::mem::take(&mut self.entries),
+        };
+        visit(&mut builder);
+        for i in 1..=buckets {
+            builder.offsets[i] += builder.offsets[i - 1];
+        }
+        let total = builder.offsets[buckets];
+        if total > 0 {
+            builder.entries.resize(total, T::default());
+            visit(&mut builder);
+            builder.offsets.copy_within(0..buckets, 1);
+            builder.offsets[0] = 0;
+        }
+        self.offsets = builder.offsets;
+        self.entries = builder.entries;
+    }
+}
+
+impl<T> std::ops::Index<usize> for Csr<T> {
+    type Output = [T];
+
+    #[inline]
+    fn index(&self, bucket: usize) -> &Self::Output {
+        &self.entries[self.offsets[bucket]..self.offsets[bucket + 1]]
+    }
+}
+
+impl<T: Copy> CsrBuilder<T> {
+    #[inline]
+    pub(crate) fn push(&mut self, bucket: usize, value: T) {
+        if self.entries.is_empty() {
+            self.offsets[bucket + 1] += 1;
+        } else {
+            let slot = &mut self.offsets[bucket];
+            self.entries[*slot] = value;
+            *slot += 1;
+        }
+    }
 }
 
 #[cfg(test)]

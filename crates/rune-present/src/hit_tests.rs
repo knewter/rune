@@ -345,6 +345,7 @@ fn never_extrapolates_press_release_and_clamps_captured_move() {
         target_generation: TargetGeneration(3),
         layer: RetainedLayerId(5),
         layer_generation: TargetGeneration(2),
+        stationary: false,
     };
     // Zero velocity -> CapturedMove returns base Confirmed trust (NOT Extrapolated!).
     assert!(matches!(
@@ -462,11 +463,11 @@ fn rejects_stale_removed_recycled_targets_and_generations_and_evicted_history() 
     .with_structural(StructuralOp::ReplaceHitRegions {
         id: RetainedLayerId(1),
         generation: TargetGeneration(1),
-        hit_regions: vec![HitRegion::new(
+        hit_regions: std::sync::Arc::from([HitRegion::new(
             TargetId(10),
             TargetGeneration(2),
             PresentRect::new(0.0, 0.0, 100.0, 80.0),
-        )],
+        )]),
     });
     let f2 = presenter.apply_patch(recycle, 0.020).unwrap().unwrap();
     presenter.confirm_presented(f2.frame_id, 0.020);
@@ -548,4 +549,250 @@ fn rejects_stale_removed_recycled_targets_and_generations_and_evicted_history() 
             actual: DeviceGeneration(1),
         })
     );
+}
+
+#[test]
+fn presented_frame_ring_and_presenter_count_evictions_on_capacity_overflow() {
+    let vp = PresentRect::new(0.0, 0.0, 300.0, 200.0);
+    let cap = 3usize;
+    let mut presenter = InlinePresenter::new(
+        PresenterConfig::default()
+            .with_refresh_hz(60.0)
+            .with_history_capacity(cap),
+        vp,
+        1.0,
+    );
+    let snap = SceneSnapshot::new(
+        SceneGeneration(1),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+        1,
+        vp,
+        1.0,
+        vec![card(1, 1, 10, 1, 0.0, 80.0, vp)],
+    );
+
+    // Harvest every emitted frame and mirror them into a standalone PresentedFrameRing.
+    let mut ring = PresentedFrameRing::new(cap, 0.0, 0.25, true);
+    let f1 = presenter.apply_snapshot(snap, 0.0).unwrap();
+    assert!(ring.push(std::sync::Arc::clone(&f1)).is_none());
+    assert_eq!(ring.evictions(), 0);
+    assert_eq!(presenter.history_evictions(), 0);
+    assert_eq!(presenter.stats().history_evictions, 0);
+
+    let patch = ScenePatch::new(
+        1,
+        SceneGeneration(2),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+    )
+    .with_property(PropertyUpdate::SetTranslation {
+        id: RetainedLayerId(1),
+        target: Vec2::new(150.0, 0.0),
+        spring: Some(Spring::new(0.4, 0.0)),
+    });
+    let f2 = presenter.apply_patch(patch, 0.010).unwrap().unwrap();
+    let t3 = presenter.next_wake_time().unwrap();
+    let f3 = presenter.sample_at(t3).unwrap();
+    assert!(ring.push(std::sync::Arc::clone(&f2)).is_none());
+    assert!(ring.push(std::sync::Arc::clone(&f3)).is_none());
+    assert_eq!(ring.len(), cap);
+    assert_eq!(ring.evictions(), 0);
+    assert_eq!(presenter.history_evictions(), 0);
+    assert_eq!(presenter.stats().history_evictions, 0);
+
+    // Pushing capacity + 1 increments evictions by 1 even though every frame was harvested.
+    let t4 = presenter.next_wake_time().unwrap();
+    let f4 = presenter.sample_at(t4).unwrap();
+    let evicted = ring.push(std::sync::Arc::clone(&f4));
+    assert_eq!(evicted.map(|f| f.frame_id), Some(f1.frame_id));
+    assert_eq!(ring.evictions(), 1);
+    assert_eq!(presenter.history_len(), cap);
+    assert_eq!(presenter.history_evictions(), 1);
+    assert_eq!(presenter.stats().history_evictions, 1);
+
+    let t5 = presenter.next_wake_time().unwrap();
+    let f5 = presenter.sample_at(t5).unwrap();
+    assert_eq!(
+        ring.push(std::sync::Arc::clone(&f5)).map(|f| f.frame_id),
+        Some(f2.frame_id)
+    );
+    assert_eq!(ring.evictions(), 2);
+    assert_eq!(presenter.history_evictions(), 2);
+    assert_eq!(presenter.stats().history_evictions, 2);
+}
+
+#[test]
+fn presented_frame_ring_eviction_priority_prefers_older_confirmed_over_submitted() {
+    let vp = PresentRect::new(0.0, 0.0, 300.0, 200.0);
+    let mut presenter = InlinePresenter::new(
+        PresenterConfig::default()
+            .with_refresh_hz(60.0)
+            .with_history_capacity(16),
+        vp,
+        1.0,
+    );
+    let snap = SceneSnapshot::new(
+        SceneGeneration(1),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+        1,
+        vp,
+        1.0,
+        vec![card(1, 1, 10, 1, 0.0, 80.0, vp)],
+    );
+    let f1 = presenter.apply_snapshot(snap, 0.0).unwrap();
+    let patch = ScenePatch::new(
+        1,
+        SceneGeneration(2),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+    )
+    .with_property(PropertyUpdate::SetTranslation {
+        id: RetainedLayerId(1),
+        target: Vec2::new(200.0, 0.0),
+        spring: Some(Spring::new(0.6, 0.0)),
+    });
+    let f2 = presenter.apply_patch(patch, 0.010).unwrap().unwrap();
+    let mut frames = vec![f1, f2];
+    while frames.len() < 7 {
+        let t = presenter.next_wake_time().unwrap();
+        frames.push(presenter.sample_at(t).unwrap());
+    }
+
+    let mut ring = PresentedFrameRing::new(4, 0.0, 0.25, true);
+    assert!(ring.push(std::sync::Arc::clone(&frames[0])).is_none());
+    assert!(ring.confirm(frames[0].frame_id, 0.010));
+    assert!(ring.push(std::sync::Arc::clone(&frames[1])).is_none());
+    assert!(ring.confirm(frames[1].frame_id, 0.020));
+    assert!(ring.push(std::sync::Arc::clone(&frames[2])).is_none());
+    assert!(ring.push(std::sync::Arc::clone(&frames[3])).is_none());
+    assert!(ring.discard(frames[3].frame_id));
+
+    // 1. Oldest Discarded (f3) is evicted before older Confirmed (f0) and Submitted (f2).
+    assert_eq!(
+        ring.push(std::sync::Arc::clone(&frames[4])).map(|f| f.frame_id),
+        Some(frames[3].frame_id)
+    );
+    // 2. Oldest older Confirmed (f0) is evicted before pending Submitted (f2) or newest Confirmed (f1).
+    assert_eq!(
+        ring.push(std::sync::Arc::clone(&frames[5])).map(|f| f.frame_id),
+        Some(frames[0].frame_id)
+    );
+    assert_eq!(ring.status_of(frames[1].frame_id), Some(FrameStatus::Confirmed));
+    assert_eq!(ring.status_of(frames[2].frame_id), Some(FrameStatus::Submitted));
+    // 3. With only the newest Confirmed (f1) remaining, oldest Submitted (f2) is evicted; f1 survives.
+    assert_eq!(
+        ring.push(std::sync::Arc::clone(&frames[6])).map(|f| f.frame_id),
+        Some(frames[2].frame_id)
+    );
+    assert_eq!(ring.status_of(frames[1].frame_id), Some(FrameStatus::Confirmed));
+    assert_eq!(ring.status_of(frames[4].frame_id), Some(FrameStatus::Submitted));
+    assert_eq!(ring.status_of(frames[5].frame_id), Some(FrameStatus::Submitted));
+    assert_eq!(ring.status_of(frames[6].frame_id), Some(FrameStatus::Submitted));
+    assert!(ring.get(frames[0].frame_id).is_none());
+    assert!(ring.get(frames[2].frame_id).is_none());
+    assert!(ring.get(frames[3].frame_id).is_none());
+}
+
+#[test]
+fn captured_move_on_stationary_target_skips_scroll_offset_and_extrapolation() {
+    let vp = PresentRect::new(0.0, 0.0, 800.0, 400.0);
+    let mut presenter = InlinePresenter::new(
+        PresenterConfig::default()
+            .with_max_extrapolation_s(0.016)
+            .with_snap_policy(SnapPolicy::Unsnapped),
+        vp,
+        1.0,
+    );
+    let header_rect = PresentRect::new(0.0, 0.0, 300.0, 40.0);
+    let clipped_header_rect = PresentRect::new(0.0, 5.0, 300.0, 30.0);
+    let scroll_cfg = ScrollConfig::vertical(PopulatedRange::vertical(0.0, 2000.0), 100.0);
+    let visible_layer = RetainedLayerDesc::new(
+        RetainedLayerId(1),
+        TargetGeneration(1),
+        PresentRect::new(10.0, 20.0, 300.0, 360.0),
+        vp,
+    )
+    .with_scroll(scroll_cfg)
+    .with_hit_region(HitRegion::new(TargetId(10), TargetGeneration(1), header_rect).with_stationary(true))
+    .with_hit_region(HitRegion::new(TargetId(11), TargetGeneration(1), PresentRect::new(0.0, 150.0, 300.0, 60.0)));
+    // Clip starts below `clipped_header_rect` so TargetId(20) is absent from `hit_order` and
+    // exercises the `captured_local_rect` fallback reconstruction path.
+    let clipped_layer = RetainedLayerDesc::new(
+        RetainedLayerId(2),
+        TargetGeneration(1),
+        PresentRect::new(350.0, 20.0, 300.0, 360.0),
+        PresentRect::new(350.0, 80.0, 300.0, 300.0),
+    )
+    .with_scroll(scroll_cfg)
+    .with_hit_region(
+        HitRegion::new(TargetId(20), TargetGeneration(1), clipped_header_rect).with_stationary(true),
+    );
+    let snap = SceneSnapshot::new(
+        SceneGeneration(1), SurfaceGeneration(1), DeviceGeneration(1), 1, vp, 1.0,
+        vec![visible_layer, clipped_layer],
+    );
+    let f0 = presenter.apply_snapshot(snap, 0.0).unwrap();
+    assert!(presenter.confirm_presented(f0.frame_id, 0.0));
+    let press = presenter.hit_test(&HitQuery::press(Vec2::new(25.0, 35.0), 0.0));
+    let HitOutcome::Hit(hit) = press else { panic!("expected stationary press hit, got {press:?}"); };
+    assert!(hit.stationary);
+    assert_eq!(hit.target, TargetId(10));
+
+    let fling = ScenePatch::new(1, SceneGeneration(2), SurfaceGeneration(1), DeviceGeneration(1))
+        .with_property(PropertyUpdate::ScrollImpulse {
+            id: RetainedLayerId(1),
+            velocity: Vec2::new(0.0, 12_000.0),
+            decay: None,
+        })
+        .with_property(PropertyUpdate::ScrollImpulse {
+            id: RetainedLayerId(2),
+            velocity: Vec2::new(0.0, 12_000.0),
+            decay: None,
+        });
+    let f1 = presenter.apply_patch(fling, 0.0).unwrap().unwrap();
+    assert!(presenter.confirm_presented(f1.frame_id, 0.0));
+
+    let stat_cap = CapturedGesture {
+        target: TargetId(10), target_generation: TargetGeneration(1),
+        layer: RetainedLayerId(1), layer_generation: TargetGeneration(1), stationary: true,
+    };
+    match presenter.hit_test(&HitQuery::captured_move(Vec2::new(25.0, 35.0), 0.050, stat_cap)) {
+        HitOutcome::Hit(res) => {
+            assert_eq!(res.trust, HitTimestampTrust::Confirmed);
+            assert!(res.stationary);
+            assert!((res.local_point.y - 15.0).abs() < 1e-3, "got {}", res.local_point.y);
+        }
+        other => panic!("expected stationary hit without scroll extrapolation, got {other:?}"),
+    }
+    let scroll_cap = CapturedGesture {
+        target: TargetId(11), target_generation: TargetGeneration(1),
+        layer: RetainedLayerId(1), layer_generation: TargetGeneration(1), stationary: false,
+    };
+    match presenter.hit_test(&HitQuery::captured_move(Vec2::new(25.0, 80.0), 0.050, scroll_cap)) {
+        HitOutcome::Hit(res) => {
+            assert!(!res.stationary);
+            assert!(matches!(res.trust, HitTimestampTrust::Extrapolated { .. }));
+            assert!((res.local_point.y - (10.0 + 192.0)).abs() < 1e-3, "got {}", res.local_point.y);
+        }
+        other => panic!("expected extrapolated scrolling hit, got {other:?}"),
+    }
+    for flag in [true, false] {
+        let clip_cap = CapturedGesture {
+            target: TargetId(20), target_generation: TargetGeneration(1),
+            layer: RetainedLayerId(2), layer_generation: TargetGeneration(1), stationary: flag,
+        };
+        let q = HitQuery::captured_move(Vec2::new(365.0, 40.0), 0.050, clip_cap)
+            .with_captured_local_rect(clipped_header_rect);
+        match presenter.hit_test(&q) {
+            HitOutcome::Hit(res) => {
+                assert_eq!(res.trust, HitTimestampTrust::Confirmed);
+                assert!(res.stationary);
+                // 40.0 - (screen_bounds.y = 20.0 + local_rect.y = 5.0) = 15.0 (no -100 scroll).
+                assert!((res.local_point.y - 15.0).abs() < 1e-3, "flag={flag}: got {}", res.local_point.y);
+            }
+            other => panic!("flag={flag}: expected stationary fallback hit, got {other:?}"),
+        }
+    }
 }

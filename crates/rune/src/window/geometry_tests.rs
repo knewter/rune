@@ -14,7 +14,7 @@ fn sample_state(
     maximized: bool,
     full_screen: bool,
 ) -> WindowGeometry {
-    WindowGeometry { physical_size, scale_factor, has_output, maximized, full_screen }
+    WindowGeometry::from_parts(physical_size, scale_factor, has_output, maximized, full_screen)
 }
 
 #[test]
@@ -149,7 +149,7 @@ fn every_window_open_path_announces_creation_and_samples_geometry() {
         }
     }
 
-    let window_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/window");
+    let window_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune-host/src/window");
     let mut files = Vec::new();
     walk(&window_dir, &mut files);
 
@@ -247,46 +247,6 @@ fn wayland_duplicate_monitor_insertion_and_destruction() {
     assert_eq!(mixed_dup, vec![59]);
     assert_eq!(select_live_output(&[58], &mixed_dup), None);
     assert_eq!(select_live_output(&[58, 59], &mixed_dup), Some(59));
-}
-
-/// Structural seam guard: vendored winit's Wayland `WinitState` must deduplicate `monitors` on
-/// `new_output` and remove every matching entry with `retain` on `output_destroyed`, so an output
-/// seeded in `WinitState::new` and re-announced by `new_output` can never leave a stale duplicate
-/// behind when Sway destroys the global without `wl_surface.leave`.
-#[test]
-fn vendored_winit_wayland_monitors_dedup_and_retain_on_destroy() {
-    let state_rs = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../vendor/winit/src/platform_impl/linux/wayland/state.rs"
-    ))
-    .expect("read vendor/winit Wayland state.rs");
-
-    let output_handler = state_rs
-        .split("impl OutputHandler for WinitState")
-        .nth(1)
-        .and_then(|s| s.split("impl CompositorHandler for WinitState").next())
-        .expect("OutputHandler impl in vendor/winit Wayland state.rs");
-
-    assert!(
-        !output_handler.contains(".push(MonitorHandle::new(output))"),
-        "WinitState::new_output must deduplicate instead of unconditionally pushing MonitorHandle",
-    );
-    assert!(
-        output_handler.contains("upsert_monitor(&mut monitors, output, same_monitor)"),
-        "WinitState::new_output must route through upsert_monitor",
-    );
-    assert!(
-        output_handler.contains("remove_monitor(&mut monitors, &removed, same_monitor)"),
-        "WinitState::output_destroyed must route through remove_monitor",
-    );
-    assert!(
-        !output_handler.contains("monitors.remove(pos)"),
-        "WinitState::output_destroyed must not remove only the first matching monitor entry",
-    );
-    assert!(
-        state_rs.contains("monitors.retain(|existing| !same(existing, removed))"),
-        "remove_monitor must use Vec::retain so duplicate entries can never survive destruction",
-    );
 }
 
 #[test]
@@ -409,7 +369,7 @@ fn idle_state_only_transition_delivers_geometry_and_syncs_tx_window_maximized() 
 fn announce_created_syncs_chrome_before_creation_geometry() {
     let geometry_rs = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/src/window/geometry.rs"
+        "/../rune-host/src/window/geometry.rs"
     ))
     .expect("read src/window/geometry.rs");
 
@@ -465,8 +425,8 @@ fn windows_window_options_composition_topmost_defaults_false_and_forwards() {
 #[test]
 fn dcomp_handover_plan_selects_topmost_only_for_transparent_dxgi_from_visual() {
     use crate::window::host::create::{DcompHandoverPlan, dcomp_handover_plan};
-    let visual = wgpu::Dx12SwapchainKind::DxgiFromVisual;
-    let hwnd = wgpu::Dx12SwapchainKind::DxgiFromHwnd;
+    let visual = rune_gpu::Dx12SwapchainKind::DxgiFromVisual;
+    let hwnd = rune_gpu::Dx12SwapchainKind::DxgiFromHwnd;
 
     // Transparent + composition_topmost claims topmost = true even without windows-system-material.
     assert_eq!(
@@ -580,7 +540,7 @@ fn every_window_destroy_path_notifies_window_released() {
         }
     }
 
-    let window_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/window");
+    let window_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune-host/src/window");
     let mut files = Vec::new();
     walk(&window_dir, &mut files);
 

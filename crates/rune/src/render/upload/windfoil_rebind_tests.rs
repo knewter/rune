@@ -11,9 +11,12 @@
 //! - device-loss / staging-loss recovery.
 
 use super::*;
+#[cfg(feature = "icons")]
 use crate::Icon;
+#[cfg(feature = "icons")]
 use crate::pixels::Pixels;
 use crate::text::outline::{OutlineStore, Support, WIDTH};
+#[cfg(feature = "icons")]
 use crate::text::{GlyphQuad, TextSystem};
 use rune_present::{
     FrameId, LayerContentKey, POSE_MAX_CHROME_QUADS, PoseChromeQuad, PosePlan, RetainedLayerId,
@@ -21,6 +24,7 @@ use rune_present::{
 
 const SIZE: (u32, u32) = (64, 64);
 
+#[cfg(feature = "icons")]
 const ICON: Icon = Icon {
     name: "box",
     view: 16.0,
@@ -56,6 +60,7 @@ fn isolated_group(bounds: [f32; 4], children: &[Instance]) -> Vec<Instance> {
     out
 }
 
+#[cfg(feature = "icons")]
 fn glyph_from_quad(q: &GlyphQuad, fill: [f32; 4]) -> Instance {
     let [ux, uy] = q.atlas_uv();
     Instance {
@@ -70,6 +75,7 @@ fn glyph_from_quad(q: &GlyphQuad, fill: [f32; 4]) -> Instance {
     }
 }
 
+#[cfg(feature = "icons")]
 fn image_inst(rect: [f32; 4], page: usize, uv: [f32; 4]) -> Instance {
     Instance {
         rect,
@@ -81,26 +87,27 @@ fn image_inst(rect: [f32; 4], page: usize, uv: [f32; 4]) -> Instance {
     }
 }
 
-fn read_page(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Vec<u8> {
+#[cfg(feature = "icons")]
+fn read_page(device: &rune_gpu::Device, queue: &rune_gpu::Queue, texture: &rune_gpu::Texture) -> Vec<u8> {
     let rows = texture.height();
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+    let buffer = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("atlas readback"),
         size: u64::from(ATLAS_SIZE) * u64::from(rows),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut encoder = device.create_command_encoder(&Default::default());
     encoder.copy_texture_to_buffer(
         texture.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
+        rune_gpu::TexelCopyBufferInfo {
             buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
+            layout: rune_gpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(ATLAS_SIZE),
                 rows_per_image: Some(rows),
             },
         },
-        wgpu::Extent3d {
+        rune_gpu::Extent3d {
             width: ATLAS_SIZE,
             height: rows,
             depth_or_array_layers: 1,
@@ -108,19 +115,20 @@ fn read_page(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture
     );
     queue.submit([encoder.finish()]);
     let slice = buffer.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
+    slice.map_async(rune_gpu::MapMode::Read, |_| {});
     device
-        .poll(wgpu::PollType::wait_indefinitely())
+        .poll(rune_gpu::PollType::wait_indefinitely())
         .expect("poll");
     let out = slice.get_mapped_range().expect("mapped").to_vec();
     buffer.unmap();
     out
 }
 
+#[cfg(feature = "icons")]
 fn assert_page_matches(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    texture: &wgpu::Texture,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
+    texture: &rune_gpu::Texture,
     atlas: &Atlas,
     page: usize,
     what: &str,
@@ -142,7 +150,7 @@ fn render_offscreen(
 ) -> Option<Vec<u8>> {
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc, &target.view, clear);
-    let readback = gpu.backend() != wgpu::Backend::Noop;
+    let readback = gpu.backend() != rune_gpu::Backend::Noop;
     if readback {
         target.copy(&mut enc);
     }
@@ -168,6 +176,11 @@ fn test_pose_plan(projection: [f32; 4]) -> PosePlan {
         scissor_px: [0, 12, SIZE.0, 40],
         chrome_count: 0,
         chrome: [PoseChromeQuad::default(); POSE_MAX_CHROME_QUADS],
+        stationary_span_count: 0,
+        stationary_spans: Default::default(),
+        fade_count: 0,
+        fade_quads: PosePlan::ZERO_FADE_QUADS,
+        rows_scissor_top_px: 0,
     }
 }
 
@@ -190,7 +203,7 @@ fn windfoil_lazy_adoption_runs_single_binding_sweep_and_preserves_direct_select(
     let mut direct_atlas = Atlas::new();
     direct.prepare(device, queue, &mut direct_atlas, &layer, SIZE);
     assert_eq!(direct.layers.binding_generation(), 0);
-    let binds_before = direct.layers.binds;
+    let binds_before = direct.layers_fx().binds;
     assert!(direct.select(device, variant::Event::OutlinesWanted));
     assert!(direct.uber.outlines().is_some());
     assert_eq!(
@@ -199,7 +212,7 @@ fn windfoil_lazy_adoption_runs_single_binding_sweep_and_preserves_direct_select(
         "direct Renderer::select must rebind once",
     );
     assert_eq!(
-        direct.layers.binds,
+        direct.layers_fx().binds,
         binds_before + 1,
         "direct Renderer::select must rebind live target once",
     );
@@ -208,7 +221,7 @@ fn windfoil_lazy_adoption_runs_single_binding_sweep_and_preserves_direct_select(
         "second direct select on Windfoil is a no-op",
     );
     assert_eq!(direct.layers.binding_generation(), 1);
-    assert_eq!(direct.layers.binds, binds_before + 1);
+    assert_eq!(direct.layers_fx().binds, binds_before + 1);
 
     // 2. Lazy adoption inside `prepare` replaces pages first and runs one binding sweep,
     //    preserving invalidation (`atlas_content_gen`) even when zero glyph rows upload.
@@ -220,20 +233,21 @@ fn windfoil_lazy_adoption_runs_single_binding_sweep_and_preserves_direct_select(
         !renderer
             .atlas
             .usage()
-            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT)
     );
     let gen_before = renderer.layers.binding_generation();
-    let binds_before = renderer.layers.binds;
+    let binds_before = renderer.layers_fx().binds;
     let atlas_gen_before = renderer.layers.atlas_content_gen;
 
     atlas.outlines = outlines(1);
     renderer.prepare(device, queue, &mut atlas, &layer, SIZE);
     assert!(renderer.uber.outlines().is_some());
-    assert!(
+    assert_eq!(
         renderer
             .atlas
             .usage()
-            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT),
+        !renderer.core.uses_cpu_atlas_fills(),
     );
     assert_eq!(atlas.outlines.support(), Support::Drawn);
     assert_eq!(
@@ -242,7 +256,7 @@ fn windfoil_lazy_adoption_runs_single_binding_sweep_and_preserves_direct_select(
         "lazy Windfoil adoption must run one binding sweep, not two",
     );
     assert_eq!(
-        renderer.layers.binds,
+        renderer.layers_fx().binds,
         binds_before + 1,
         "live layer target must rebind once during Windfoil adoption",
     );
@@ -262,7 +276,7 @@ fn windfoil_lazy_adoption_runs_single_binding_sweep_and_preserves_direct_select(
 
     // 3. An independent later `upload_outlines` growth legitimately rebinds once more.
     let gen_after_adopt = renderer.layers.binding_generation();
-    let binds_after_adopt = renderer.layers.binds;
+    let binds_after_adopt = renderer.layers_fx().binds;
     atlas.outlines = outlines(outlines::MIN_ROWS as usize * 2);
     renderer.prepare(device, queue, &mut atlas, &layer, SIZE);
     assert_eq!(
@@ -270,7 +284,7 @@ fn windfoil_lazy_adoption_runs_single_binding_sweep_and_preserves_direct_select(
         gen_after_adopt + 1,
         "subsequent outline texture growth legitimately rebinds once",
     );
-    assert_eq!(renderer.layers.binds, binds_after_adopt + 1);
+    assert_eq!(renderer.layers_fx().binds, binds_after_adopt + 1);
     let grown_rows = renderer
         .uber
         .outlines()
@@ -278,7 +292,7 @@ fn windfoil_lazy_adoption_runs_single_binding_sweep_and_preserves_direct_select(
         .height();
     assert!(grown_rows >= outlines::MIN_ROWS * 2);
     assert_eq!(
-        renderer.layers.targets[0]
+        renderer.layers_fx().targets[0]
             .as_ref()
             .expect("live target")
             .outline_rows,
@@ -288,6 +302,7 @@ fn windfoil_lazy_adoption_runs_single_binding_sweep_and_preserves_direct_select(
 
 /// Refused Windfoil adoption leaves the renderer Classic (`Unavailable`), skips rebinding and page
 /// replacement, keeps Classic glyph output intact, and stays idle on subsequent frames.
+#[cfg(feature = "icons")]
 #[test]
 fn windfoil_refused_adoption_skips_rebind_and_keeps_classic_output() {
     let Some(gpu) = Gpu::test_headless_or_noop() else {
@@ -303,7 +318,7 @@ fn windfoil_refused_adoption_skips_rebind_and_keeps_classic_output() {
 
     renderer.prepare(device, queue, &mut text.atlas, &scene, SIZE);
     let gen_before = renderer.layers.binding_generation();
-    let binds_before = renderer.layers.binds;
+    let binds_before = renderer.layers_fx().binds;
 
     text.atlas.outlines = outlines(1);
     shader_check::with_windfoil_shader_refused(true, || {
@@ -316,7 +331,7 @@ fn windfoil_refused_adoption_skips_rebind_and_keeps_classic_output() {
         !renderer
             .atlas
             .usage()
-            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT)
     );
     assert_eq!(
         renderer.layers.binding_generation(),
@@ -324,7 +339,7 @@ fn windfoil_refused_adoption_skips_rebind_and_keeps_classic_output() {
         "refused adoption must not bump binding_generation",
     );
     assert_eq!(
-        renderer.layers.binds, binds_before,
+        renderer.layers_fx().binds, binds_before,
         "refused adoption must not rebind targets",
     );
 
@@ -341,12 +356,13 @@ fn windfoil_refused_adoption_skips_rebind_and_keeps_classic_output() {
     renderer.prepare(device, queue, &mut text.atlas, &scene, SIZE);
     assert_eq!(renderer.uber_shader(), "unavailable");
     assert_eq!(renderer.layers.binding_generation(), gen_before);
-    assert_eq!(renderer.layers.binds, binds_before);
+    assert_eq!(renderer.layers_fx().binds, binds_before);
 }
 
 /// Multi-page Windfoil adoption replaces existing pages (and prunes any shrunk overflow pages)
 /// before running a single binding sweep, bumps secondary glyph versions, preserves exact GPU
 /// texels across all pages, and drops stale glyph bindings on parked spares.
+#[cfg(feature = "icons")]
 #[test]
 fn windfoil_adoption_with_multiple_pages_rebinds_once_and_preserves_texels() {
     let Some(gpu) = Gpu::test_headless_or_noop() else {
@@ -403,16 +419,16 @@ fn windfoil_adoption_with_multiple_pages_rebinds_once_and_preserves_texels() {
         !renderer
             .atlas
             .usage()
-            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT)
     );
     assert!(
         !renderer.atlas_pages[0]
             .0
             .usage()
-            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT)
     );
     let gen_before = renderer.layers.binding_generation();
-    let binds_before = renderer.layers.binds;
+    let binds_before = renderer.layers_fx().binds;
     let ver1_before = renderer
         .layers
         .page_bindings
@@ -426,18 +442,20 @@ fn windfoil_adoption_with_multiple_pages_rebinds_once_and_preserves_texels() {
         gen_before + 1,
         "multi-page adoption must run one binding sweep",
     );
-    assert_eq!(renderer.layers.binds, binds_before + 1);
-    assert!(
+    assert_eq!(renderer.layers_fx().binds, binds_before + 1);
+    assert_eq!(
         renderer
             .atlas
             .usage()
-            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT),
+        !renderer.core.uses_cpu_atlas_fills(),
     );
-    assert!(
+    assert_eq!(
         renderer.atlas_pages[0]
             .0
             .usage()
-            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT),
+        !renderer.core.uses_cpu_atlas_fills(),
     );
     let ver1_after = renderer
         .layers
@@ -492,7 +510,7 @@ fn windfoil_adoption_with_multiple_pages_rebinds_once_and_preserves_texels() {
     assert_eq!(shrink_r.atlas_pages.len(), 1);
     // Park the layer target in spares while it still holds a page-1 binding.
     shrink_r.prepare(device, queue, &mut shrink_text.atlas, &[], SIZE);
-    assert_eq!(shrink_r.layers.spare.len(), 1);
+    assert_eq!(shrink_r.layers_fx().spare.len(), 1);
     let shrink_gen_before = shrink_r.layers.binding_generation();
 
     shrink_text.release_masks_keeping_backing();
@@ -514,14 +532,15 @@ fn windfoil_adoption_with_multiple_pages_rebinds_once_and_preserves_texels() {
         "shrink + Windfoil adoption must still run one binding sweep",
     );
     assert!(
-        shrink_r.layers.spare[0].glyphs.is_empty()
-            && shrink_r.layers.spare[0].bound_glyphs.is_empty(),
+        shrink_r.layers_fx().spare[0].glyphs.is_empty()
+            && shrink_r.layers_fx().spare[0].bound_glyphs.is_empty(),
         "stale secondary glyph bindings on parked spare target must be pruned",
     );
 }
 
 /// Page-0 growth without Windfoil adoption (both Classic and already-Windfoil) rebinds once and
 /// resends page 0's texels cleanly without touching secondary pages.
+#[cfg(feature = "icons")]
 #[test]
 fn page_zero_growth_only_rebinds_once_for_classic_and_windfoil() {
     let Some(gpu) = Gpu::test_headless_or_noop() else {
@@ -547,7 +566,7 @@ fn page_zero_growth_only_rebinds_once_for_classic_and_windfoil() {
         !classic
             .atlas
             .usage()
-            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT)
     );
     assert_eq!(classic.atlas.height(), ATLAS_PAGE0_START_ROWS * 2);
     assert_eq!(
@@ -578,7 +597,7 @@ fn page_zero_growth_only_rebinds_once_for_classic_and_windfoil() {
         "Windfoil page-0 growth must rebind once",
     );
     wf.submit_uploads();
-    if gpu.backend() != wgpu::Backend::Noop {
+    if gpu.backend() != rune_gpu::Backend::Noop {
         assert_page_matches(
             device,
             queue,
@@ -600,6 +619,7 @@ fn page_zero_growth_only_rebinds_once_for_classic_and_windfoil() {
 
 /// First draw on a fresh Classic renderer with outlines, page 0 past `ATLAS_START_ROWS`, and an
 /// overflow page 1 allocates final page sizes and runs a single binding sweep (`0 -> 1`).
+#[cfg(feature = "icons")]
 #[test]
 fn first_draw_windfoil_adoption_with_grown_page_zero_and_overflow_rebinds_once() {
     let Some(gpu) = Gpu::test_headless_or_noop() else {
@@ -630,18 +650,20 @@ fn first_draw_windfoil_adoption_with_grown_page_zero_and_overflow_rebinds_once()
         "first draw Windfoil adoption with grown page 0 + overflow must transition 0 -> 1",
     );
     assert!(renderer.atlas.height() >= text.atlas.page_rows(0));
-    assert!(
+    assert_eq!(
         renderer
             .atlas
             .usage()
-            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT),
+        !renderer.core.uses_cpu_atlas_fills(),
     );
     assert_eq!(renderer.atlas_pages.len(), 1);
-    assert!(
+    assert_eq!(
         renderer.atlas_pages[0]
             .0
             .usage()
-            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT),
+        !renderer.core.uses_cpu_atlas_fills(),
     );
 
     let target = Offscreen::new(device, SIZE.0, SIZE.1);
@@ -718,7 +740,7 @@ fn already_armed_pose_disarms_forgets_shadow_and_rearms_cleanly_on_windfoil_adop
         [0.0, 0.0, 0.0, 1.0],
         plan
     ));
-    let readback = gpu.backend() != wgpu::Backend::Noop;
+    let readback = gpu.backend() != rune_gpu::Backend::Noop;
     if readback {
         target.copy(&mut enc);
     }
@@ -804,6 +826,7 @@ fn already_armed_pose_disarms_forgets_shadow_and_rearms_cleanly_on_windfoil_adop
 
 /// Dropped-staging `resend_uploads` and host device-loss recovery preserve a single Windfoil
 /// binding sweep and restore exact atlas texels and rendered output.
+#[cfg(feature = "icons")]
 #[test]
 fn device_loss_and_staging_loss_recovery_preserve_single_windfoil_rebind() {
     let Some(gpu1) = Gpu::test_headless_or_noop() else {
@@ -831,7 +854,7 @@ fn device_loss_and_staging_loss_recovery_preserve_single_windfoil_rebind() {
         "resend_uploads + Windfoil adoption must run one binding sweep",
     );
     renderer1.submit_uploads();
-    if gpu1.backend() != wgpu::Backend::Noop {
+    if gpu1.backend() != rune_gpu::Backend::Noop {
         assert_page_matches(
             &gpu1.device,
             &gpu1.queue,

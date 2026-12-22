@@ -13,8 +13,8 @@ impl AnimationStore {
     /// now on where they would have `secs` sooner: motion they started holds its first pose
     /// that much longer. Each live track moves once, however often `ids` lists it.
     pub fn delay(&mut self, ids: &mut [TrackId], secs: f64) {
-        if secs <= 0.0 { return; }
-        ids.sort_unstable_by_key(|id| id.index);
+        if !secs.is_finite() || secs <= 0.0 { return; }
+        rune_alloc::sort::small_sort_unstable_by(ids, |a, b| a.index < b.index);
         let mut last = NONE;
         for id in ids.iter() {
             let t = id.index_usize();

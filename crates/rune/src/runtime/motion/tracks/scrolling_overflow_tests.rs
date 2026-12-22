@@ -1,6 +1,6 @@
 //! `scroll_overflow`'s nested growth-deficit walk: skipped while every growth stack rests, taken
 //! (and applied) while one moves.
-use super::overflow_probe::{SKIPPED_MAX, WALKED_MAX, WALKS};
+use super::scrolling::overflow_probe::{SKIPPED_MAX, WALKED_MAX, WALKS};
 use crate::el::{col, el};
 use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec};
 

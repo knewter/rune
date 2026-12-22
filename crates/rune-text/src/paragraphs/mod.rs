@@ -22,12 +22,33 @@ use crate::{Direction, Flow, TextInput};
 mod blank_tests;
 #[cfg(test)]
 mod certified_tests;
+#[cfg(test)]
+mod classified_splice_tests;
+mod fallback_retain;
+#[cfg(test)]
+mod fallback_retain_tests;
+#[cfg(test)]
+mod fill_idle_spin_tests;
+#[cfg(test)]
+mod fill_reuse_tests;
+#[cfg(test)]
+mod fill_reuse_wrap_tests;
+#[cfg(test)]
+mod fixed_wrap_evict_tests;
+#[cfg(test)]
+mod fresh_reuse_tests;
+#[cfg(test)]
+mod hanging_wrap_tests;
 mod flow;
-mod keying;
+pub(crate) mod keying;
 mod layout;
 mod lazy;
 #[cfg(test)]
+mod latin1_defer_tests;
+#[cfg(test)]
 mod lazy_burst_tests;
+#[cfg(test)]
+mod lazy_compact_tests;
 #[cfg(test)]
 mod lazy_splice_tests;
 #[cfg(test)]
@@ -35,27 +56,49 @@ mod nowrap_tests;
 #[cfg(test)]
 mod piece_tests;
 #[cfg(test)]
+mod prop_wrap_evict_tests;
+#[cfg(test)]
+mod range_bounds_tests;
+#[cfg(test)]
+mod rebreak_defer_extra_tests;
+#[cfg(test)]
+mod rebreak_defer_tests;
+#[cfg(test)]
+mod rebreak_transfer_tests;
+#[cfg(test)]
 mod rebreak_waiting_tests;
 #[cfg(test)]
 mod reflow_keys_tests;
+#[cfg(test)]
+mod settled_cost_tests;
 #[cfg(test)]
 mod settled_ime_tests;
 mod splice;
 #[cfg(test)]
 mod splice_tests;
 #[cfg(test)]
+mod switch_reuse_tests;
+#[cfg(test)]
 mod tests;
 mod types;
+#[cfg(test)]
+mod two_splice_guard_tests;
+#[cfg(test)]
+mod two_splice_tests;
+#[cfg(test)]
+mod waiting_flow_tests;
 
 use keying::{EditHint, Found, Keyed, ReuseBounds, Runs, count_newlines, flow_of, key_paragraphs, lookup_edit_hint, next_line_start, with_isolates};
 #[cfg(test)]
 use keying::reuse_bounds;
 pub(crate) use keying::LineScan;
-pub(crate) use layout::clear_paragraph_scratch;
-pub(crate) use types::clear_paragraph_vec_pool;
 pub use keying::{common_end, common_start};
 pub use lazy::AsciiLine;
-pub(crate) use lazy::Lazy;
+pub(crate) use lazy::{
+    AsciiFastBreak, FixedWrapCfg, Lazy, scan_printable_or_tab, scan_printable_or_tab_mask,
+};
+#[doc(hidden)] pub use flow::{RangeBoundsCache, RangeEdgeBounds};
+pub(crate) use types::Top2Width;
 pub use types::*;
 use types::{inside, move_line_columns, no_wrap_ranges_in, pills_in, span_boxes_in, spans_in};
 

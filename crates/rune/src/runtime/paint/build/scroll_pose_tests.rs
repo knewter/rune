@@ -32,12 +32,12 @@ fn resolve_scroll_pose_y_single_slot_lookup_matches_override_and_custom_anchor()
         for origin in [None, Some([0.5, 0.25])] {
             let a = resolve_scroll_pose_y(
                 &scene, child, None, r_exact, raw_edges_px, [0.0, -16.5], -1.0, origin,
-                [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, &pcold_scroll, -24.75,
+                [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, 1.0, &pcold_scroll, -24.75,
                 None, 1.0, 1.0, true, snap_disabled, false, 1.5,
             );
             let b = resolve_scroll_pose_y(
                 &scene, child, Some(exact), r_exact, raw_edges_px, [0.0, -16.5], -1.0, origin,
-                [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, &pcold_scroll, -24.75,
+                [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, 1.0, &pcold_scroll, -24.75,
                 None, 1.0, 1.0, true, snap_disabled, false, 1.5,
             );
             assert_eq!(a.r_paint_exact.map(f32::to_bits), b.r_paint_exact.map(f32::to_bits));
@@ -52,12 +52,12 @@ fn resolve_scroll_pose_y_single_slot_lookup_matches_override_and_custom_anchor()
     // Verify custom scene anchor (y = 0.8) actually drives `pivot_y_px` when `origin` is None.
     let sp_custom = resolve_scroll_pose_y(
         &scene, child, None, r_exact, raw_edges_px, [0.0, -16.5], -1.0, None,
-        [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, &pcold_scroll, -24.75,
+        [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, 1.0, &pcold_scroll, -24.75,
         None, 1.0, 1.0, true, false, false, 1.5,
     );
     let sp_mid = resolve_scroll_pose_y(
         &scene, child, None, r_exact, raw_edges_px, [0.0, -16.5], -1.0, Some([0.5, 0.5]),
-        [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, &pcold_scroll, -24.75,
+        [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, 1.0, &pcold_scroll, -24.75,
         None, 1.0, 1.0, true, false, false, 1.5,
     );
     assert_ne!(sp_custom.pivot_y_px, sp_mid.pivot_y_px, "custom scene anchor_frac.y must be preserved");
@@ -79,6 +79,7 @@ impl Drop for ScopedScrollPixelSnap {
 
 #[test]
 fn scroll_pixel_snap_policy_and_override_snap_rigid_scroll_to_integer_pixels() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     assert_eq!(SCROLL_PIXEL_SNAP_ENV, "RUNE_SCROLL_PIXEL_SNAP");
     for truthy in ["1", "true", "TRUE", "on", "yes", "  1 "] {
         assert_eq!(parse_scroll_pixel_snap_override(Some(truthy)), Some(true));
@@ -109,7 +110,6 @@ fn scroll_pixel_snap_policy_and_override_snap_rigid_scroll_to_integer_pixels() {
     // End-to-end runtime check: with `RUNE_SCROLL_PIXEL_SNAP=1` at fractional high-DPI scale
     // (2.625x), fractional scroll deltas produce exact integer physical pixel translations
     // across every frame (ready for `ScrollBlit` and `PaintKeep`).
-    use crate::render::KIND_RECT;
     use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, col, el};
 
     fn grid_view(_: &(), _: &mut Cx<()>) -> El {
@@ -132,7 +132,7 @@ fn scroll_pixel_snap_policy_and_override_snap_rigid_scroll_to_integer_pixels() {
     let card_ys = |rt: &Runtime<()>| -> Vec<f32> {
         rt.instances
             .iter()
-            .filter(|q| q.params[1] == KIND_RECT && q.rect[2] > 500.0)
+            .filter(|q| q.kind() == Some(crate::render::Kind::Rect) && q.rect[2] > 500.0)
             .map(|q| q.rect[1])
             .collect()
     };

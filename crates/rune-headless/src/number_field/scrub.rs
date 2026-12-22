@@ -329,8 +329,14 @@ macro_rules! step_scrub_machine {
                     effects
                 }
                 $State::Active { last_x, grip, $($mfield),+, .. } => {
-                    let _ = grip.moved(point);
+                    if !point[0].is_finite() {
+                        return Effects::none();
+                    }
                     let $mdx = point[0] - *last_x;
+                    if !$mdx.is_finite() {
+                        return Effects::none();
+                    }
+                    let _ = grip.moved(point);
                     *last_x = point[0];
                     let ($mshift, $malt, $rate_m) = (shift, alt, rate);
                     $move_active
@@ -379,13 +385,22 @@ pub fn step(
     event: ScrubEvent,
     ctx: ScrubContext<'_>,
 ) -> Effects<ScrubEffect> {
+    step_with_grouping(state, event, ctx, None)
+}
+
+pub(super) fn step_with_grouping(
+    state: &mut ScrubState,
+    event: ScrubEvent,
+    ctx: ScrubContext<'_>,
+    group: Option<char>,
+) -> Effects<ScrubEffect> {
     step_scrub_machine!(
         state, event, ctx.rate,
         state: ScrubState, effect: ScrubEffect,
         activate: |x, dx, shift, alt, rate, grip| {
             let start_numeric = ctx
                 .spec
-                .effective_number_raw(ctx.current_text, ctx.current_value)
+                .effective_number_raw_with_grouping(ctx.current_text, ctx.current_value, group)
                 .unwrap_or_else(|| ctx.spec.clamp(0.0));
             let (raw, precision, next) = advance_numeric_scrub(
                 ctx.spec,

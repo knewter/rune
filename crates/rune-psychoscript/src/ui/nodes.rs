@@ -5,13 +5,12 @@ mod element;
 use std::rc::Rc;
 
 use crate::bridge::{DirectArgs, HostCtx, Val};
-use rune::{El, col, el, row, spacer, text};
+use rune::{El, TextStr, col, el, row, spacer, text};
 
 use super::host::{HostNode, ui_host};
 use super::props::{self, Value};
 use super::{Env, Frame, Slots, top, unwrap_handle};
-use element::{Base, build};
-pub(crate) use element::{Layers, build_rich};
+pub(crate) use element::{Base, Layers, build, build_rich};
 
 #[cfg(test)]
 #[cfg(feature = "compiler")]
@@ -110,20 +109,25 @@ fn ui_hex(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
     Ok(v)
 }
 
-fn ui_row(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
-    container(ctx, args, row, 0)
+pub(super) const ROW: (fn() -> El, u8) = (row, 0);
+pub(super) const COL: (fn() -> El, u8) = (col, 1);
+pub(super) const BOX: (fn() -> El, u8) = (el, 2);
+pub(super) const SPACER: (fn() -> El, u8) = (spacer, 3);
+
+pub(super) fn ui_row(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
+    container(ctx, args, ROW.0, ROW.1)
 }
 
-fn ui_col(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
-    container(ctx, args, col, 1)
+pub(super) fn ui_col(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
+    container(ctx, args, COL.0, COL.1)
 }
 
-fn ui_box(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
-    container(ctx, args, el, 2)
+pub(super) fn ui_box(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
+    container(ctx, args, BOX.0, BOX.1)
 }
 
-fn ui_spacer(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
-    container(ctx, args, spacer, 3)
+pub(super) fn ui_spacer(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
+    container(ctx, args, SPACER.0, SPACER.1)
 }
 
 /// `ui.row(props?, children?)`, `ui.row(style, props?, children?)`, or `ui.row(children)`.
@@ -148,27 +152,31 @@ fn container(
                 style: Some(a0),
                 props: Some(a1),
             },
-            Some(a2),
+            ChildSource::JsArray(a2),
         ),
-        (true, false, _, false, true) if a1.is_nullish() => (Layers::one(a0), Some(a2)),
+        (true, false, _, false, true) if a1.is_nullish() => {
+            (Layers::one(a0), ChildSource::JsArray(a2))
+        }
         (true, true, _, _, false) => (
             Layers {
                 style: Some(a0),
                 props: Some(a1),
             },
-            None,
+            ChildSource::None,
         ),
-        (true, false, _, true, _) => (Layers::one(a0), Some(a1)),
-        (true, false, _, false, _) => (Layers::one(a0), None),
-        (false, _, true, _, _) => (Layers::NONE, Some(a0)),
-        (false, _, false, true, _) if a0.is_nullish() => (Layers::NONE, Some(a1)),
-        _ => (Layers::NONE, None),
+        (true, false, _, true, _) => (Layers::one(a0), ChildSource::JsArray(a1)),
+        (true, false, _, false, _) => (Layers::one(a0), ChildSource::None),
+        (false, _, true, _, _) => (Layers::NONE, ChildSource::JsArray(a0)),
+        (false, _, false, true, _) if a0.is_nullish() => {
+            (Layers::NONE, ChildSource::JsArray(a1))
+        }
+        _ => (Layers::NONE, ChildSource::None),
     };
     build(ctx, Base::Box(base, kind), layers, children).map_err(|msg| ctx.error(&msg))
 }
 
 /// `ui.text(content, props?, ...values)` or `ui.text(content, style, props?, ...values)`.
-fn ui_text(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
+pub(super) fn ui_text(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
     let a1 = args.get(1);
     let a2 = args.get(2);
     let (layers, values_start) = match (is_props_obj(ctx, a1), is_props_obj(ctx, a2)) {
@@ -186,28 +194,31 @@ fn ui_text(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
         _ => (Layers::NONE, 1),
     };
     let text_str = words(ctx, args, values_start).map_err(|msg| ctx.error(&msg))?;
-    build(ctx, Base::Text(text_str), layers, None).map_err(|msg| ctx.error(&msg))
+    build(ctx, Base::Text(text_str), layers, ChildSource::None).map_err(|msg| ctx.error(&msg))
 }
 
 /// Interpolates `{1}`, `{2}`... placeholders in argument 0 from arguments starting at `values_start`.
-fn words(ctx: &HostCtx<'_>, args: DirectArgs<'_>, values_start: usize) -> Result<String, String> {
+fn words(ctx: &HostCtx<'_>, args: DirectArgs<'_>, values_start: usize) -> Result<TextStr, String> {
     let first = args.get(0);
     if args.len() <= values_start {
-        if let Some(s) = ctx.as_str(first) {
+        if let Some(s) = ctx.with_str(first, text_from_str) {
             return Ok(s);
         }
         if let Some(n) = first.as_f64() {
-            return Ok(props::format_num(n));
+            return Ok(num_text(n));
         }
         return Err(text_needs_string(props::with_value(ctx, first, props::name)));
     }
     if let Some(n) = first.as_f64() {
-        return Ok(props::format_num(n));
+        return Ok(num_text(n));
     }
     if !first.is_str() {
         return Err(text_needs_string(props::with_value(ctx, first, props::name)));
     }
     ctx.with_str(first, |template| {
+        if !template.contains('{') {
+            return Ok(TextStr::from(template));
+        }
         let count = args.len() - values_start;
         let mut out = String::with_capacity(template.len() + 8 * count);
         let mut rest = template;
@@ -247,9 +258,31 @@ fn words(ctx: &HostCtx<'_>, args: DirectArgs<'_>, values_start: usize) -> Result
             rest = &after[digits + 1..];
         }
         out.push_str(rest);
-        Ok(out)
+        Ok(TextStr::from(out))
     })
     .unwrap_or_else(|| Err("ui.text needs a string, got null".into()))
+}
+
+#[inline]
+pub(super) fn text_from_str(s: &str) -> TextStr {
+    TextStr::from(s)
+}
+
+struct NumDisplay(f64);
+
+impl std::fmt::Display for NumDisplay {
+    #[inline]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        super::values::write_num(f, self.0);
+        Ok(())
+    }
+}
+
+/// Formats `n` directly into a compact [`TextStr`] (inline when short, pooled up to 96 bytes,
+/// owned past 96 bytes) using `values::write_num`.
+#[inline]
+fn num_text(n: f64) -> TextStr {
+    TextStr::from_args(format_args!("{}", NumDisplay(n)))
 }
 
 #[cold]
@@ -271,8 +304,8 @@ pub(crate) fn is_props_obj(ctx: &HostCtx<'_>, v: Val) -> bool {
     ctx.is_plain_object(v)
 }
 
-const MAX_CHILDREN: usize = 1_000_000;
-const MAX_CHILD_NEST_DEPTH: usize = 32;
+pub(super) const MAX_CHILDREN: usize = 1_000_000;
+pub(super) const MAX_CHILD_NEST_DEPTH: usize = 32;
 
 /// Takes a rendered root result, keeping `null`/`undefined` distinct (`Ok(None)`) from an
 /// explicitly rendered empty fragment array (`Ok(Some(rune::el()))`).
@@ -322,16 +355,32 @@ pub(crate) fn take_children(
 ) -> Result<Vec<El>, String> {
     let mut failed = None;
     let Frame { arena, env, .. } = frame;
-    let out: Vec<El> = Children::new(ctx, arr, arena.all(), env, &mut failed).collect();
+    let out: Vec<El> =
+        Children::new(ctx, ChildSource::JsArray(arr), arena.all(), env, &mut failed).collect();
     failed.map_or(Ok(out), Err)
+}
+
+/// Child sequence passed into [`build`] without forcing a temporary JS `Array` allocation.
+#[derive(Clone, Copy)]
+pub(crate) enum ChildSource<'a> {
+    None,
+    JsArray(Val),
+    Slice(&'a [Val]),
+    Args(DirectArgs<'a>),
+}
+
+#[derive(Clone, Copy)]
+enum ActiveChildren<'a> {
+    JsArray(Val),
+    Direct(DirectArgs<'a>),
 }
 
 pub(crate) struct Children<'a, 'ctx> {
     ctx: &'a HostCtx<'ctx>,
-    arr: Val,
+    cur: ActiveChildren<'a>,
     next: usize,
     len: usize,
-    stack: Vec<(Val, usize, usize)>,
+    stack: Vec<(ActiveChildren<'a>, usize, usize)>,
     seen: usize,
     slots: Slots<'a>,
     env: &'a Env,
@@ -341,12 +390,26 @@ pub(crate) struct Children<'a, 'ctx> {
 impl<'a, 'ctx> Children<'a, 'ctx> {
     fn new(
         ctx: &'a HostCtx<'ctx>,
-        arr: Val,
+        source: ChildSource<'a>,
         slots: Slots<'a>,
         env: &'a Env,
         failed: &'a mut Option<String>,
     ) -> Self {
-        let raw_len = ctx.array_len(arr).unwrap_or(0);
+        let (cur, raw_len) = match source {
+            ChildSource::None => (
+                ActiveChildren::Direct(DirectArgs::new(Val::UNDEFINED, &[])),
+                0,
+            ),
+            ChildSource::JsArray(arr) => (
+                ActiveChildren::JsArray(arr),
+                ctx.array_len(arr).unwrap_or(0),
+            ),
+            ChildSource::Slice(slice) => (
+                ActiveChildren::Direct(DirectArgs::new(Val::UNDEFINED, slice)),
+                slice.len(),
+            ),
+            ChildSource::Args(args) => (ActiveChildren::Direct(args), args.len()),
+        };
         let len = if raw_len > MAX_CHILDREN {
             *failed = Some(format!("too many children ({raw_len}; max {MAX_CHILDREN})"));
             0
@@ -355,7 +418,7 @@ impl<'a, 'ctx> Children<'a, 'ctx> {
         };
         Children {
             ctx,
-            arr,
+            cur,
             next: 0,
             len,
             stack: Vec::new(),
@@ -373,8 +436,8 @@ impl Iterator for Children<'_, '_> {
     fn next(&mut self) -> Option<El> {
         while self.failed.is_none() {
             while self.next >= self.len {
-                let (arr, next, len) = self.stack.pop()?;
-                self.arr = arr;
+                let (cur, next, len) = self.stack.pop()?;
+                self.cur = cur;
                 self.next = next;
                 self.len = len;
             }
@@ -385,7 +448,12 @@ impl Iterator for Children<'_, '_> {
                 *self.failed = Some(format!("too many children (max {MAX_CHILDREN})"));
                 return None;
             }
-            let item = self.ctx.array_get(self.arr, i).unwrap_or(Val::UNDEFINED);
+            let item = match self.cur {
+                ActiveChildren::JsArray(arr) => {
+                    self.ctx.array_get(arr, i).unwrap_or(Val::UNDEFINED)
+                }
+                ActiveChildren::Direct(args) => args.get(i),
+            };
             if item.is_nullish() || item.as_bool() == Some(false) {
                 continue;
             }
@@ -402,8 +470,8 @@ impl Iterator for Children<'_, '_> {
                     return None;
                 }
                 if nested_len > 0 {
-                    self.stack.push((self.arr, self.next, self.len));
-                    self.arr = item;
+                    self.stack.push((self.cur, self.next, self.len));
+                    self.cur = ActiveChildren::JsArray(item);
                     self.next = 0;
                     self.len = nested_len;
                 }
@@ -422,13 +490,13 @@ impl Iterator for Children<'_, '_> {
                     }
                 }
             }
-            if let Some(s) = self.ctx.as_str(item) {
+            if let Some(s) = self.ctx.with_str(item, text_from_str) {
                 let mut t = text(s);
                 t.set_color(self.env.text_color());
                 return Some(t);
             }
             if let Some(n) = item.as_f64() {
-                let mut t = text(props::format_num(n));
+                let mut t = text(num_text(n));
                 t.set_color(self.env.text_color());
                 return Some(t);
             }
@@ -448,3 +516,8 @@ impl Iterator for Children<'_, '_> {
         }
     }
 }
+
+#[cfg(test)]
+#[cfg(feature = "compiler")]
+#[path = "nodes_tests.rs"]
+mod tests;

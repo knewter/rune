@@ -13,7 +13,8 @@ Fast, opt-in local checks for Rune (no Python required).
 Default steps:
   1. scripts/file-size.sh (includes scripts/folder-shape.sh)
   2. Public-repo hygiene scan on staged + unstaged diff (git diff HEAD)
-  3. cargo clippy --lib --bins (default workspace members; includes full cargo check)
+  3. scripts/check-android-tls.mjs (--self-test + scan, when node is installed)
+  4. cargo clippy --lib --bins (default workspace members; includes full cargo check)
 
 Options:
   --wasm        Also run cargo check-wasm and cargo check-webgl (warnings warn)
@@ -122,8 +123,18 @@ run_step() {
 
 total_start="$SECONDS"
 
+check_android_tls() {
+  if ! command -v node >/dev/null 2>&1; then
+    echo "node not found; skipping scripts/check-android-tls.mjs" >&2
+    return 0
+  fi
+  node scripts/check-android-tls.mjs --self-test
+  node scripts/check-android-tls.mjs
+}
+
 run_step "file-size" bash scripts/file-size.sh
 run_step "public-repo hygiene" check_hygiene
+run_step "android-tls" check_android_tls
 
 if [ "$run_all" -eq 1 ]; then
   run_step "cargo lint-all" cargo lint-all
@@ -149,16 +160,17 @@ if [ "$run_features" -eq 1 ] || [ "$run_all" -eq 1 ]; then
   if [ "$(uname -s)" = "Linux" ]; then
     run_step "cargo check-linux-noop" cargo check-linux-noop
   fi
-  run_step "rune optional features" cargo check -p rune --features tooling,keys-overlay,frame-profile,native-file-dialog,baseline-taffy --tests
+  run_step "rune optional features" cargo check -p rune --features tooling,keys-overlay,frame-profile,native-file-dialog --tests
   run_step "rune-headless node-graph" cargo check -p rune-headless --features node-graph --tests
   run_step "rune-kit-core lean (no studio)" cargo check -p rune-kit-core --tests
   run_step "rune-theme-opencode lean (no studio)" cargo check -p rune-theme-opencode --lib
   run_step "rune-kit-core lean markdown+mermaid+math" cargo check -p rune-kit-core --features syntax,markdown,mermaid,math --tests
-  for feat in ansi-log chart code-editor media-viewer node-graph number-pad sortable swipe-row timeline wheel-picker zoom-pan; do
+  for feat in ansi-log chart code-editor extra-widgets media-viewer menu node-graph number-pad shell-layout sortable swipe-row table timeline wheel-picker zoom-pan; do
     run_step "rune-kit-core feature $feat" cargo check -p rune-kit-core --no-default-features --features "$feat" --tests
   done
   run_step "rune-kit --all-features" cargo check -p rune-kit-core -p rune-kit --all-features --tests
-  run_step "no-default-features tests" cargo check --no-default-features -p rune -p rune-gpu -p rune-image -p rune-media -p rune-text -p rune-spell -p rune-headless -p rune-kit-core --tests
+  run_step "rune-el/rune desktop-shell lean" cargo check --no-default-features --features desktop-shell -p rune-el -p rune --lib
+  run_step "no-default-features tests" cargo check --no-default-features -p rune -p rune-gpu -p rune-image -p rune-media-surface -p rune-media-av -p rune-text -p rune-spell -p rune-headless -p rune-kit-core --tests
   run_step "rune-kit facade no-default-features" cargo check --no-default-features -p rune-kit --tests
 fi
 

@@ -1,5 +1,5 @@
 use super::*;
-use wgpu::{CompositeAlphaMode, DeviceType, Dx12SwapchainKind};
+use rune_gpu::{CompositeAlphaMode, DeviceType, Dx12SwapchainKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DwmCall {
@@ -133,7 +133,7 @@ fn dwm_backdrop_value_matches_microsoft_docs() {
     assert_eq!(dwm_backdrop_value(WindowBackdrop::MicaAlt), 4);
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::Graphics::Dwm::{
+        use rune_win32::Win32::Graphics::Dwm::{
             DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW,
         };
         assert_eq!(dwm_backdrop_value(WindowBackdrop::None), DWMSBT_NONE);
@@ -308,7 +308,7 @@ fn wayland_blur_variant_is_ineligible_on_windows_and_supported_mask_excludes_blu
     // offer backdrops before switching transparency, while activation remains gated on transparent.
     let opaque_gpu = BackdropInputs {
         transparent: false,
-        alpha_mode: Some(wgpu::CompositeAlphaMode::Opaque),
+        alpha_mode: Some(rune_gpu::CompositeAlphaMode::Opaque),
         ..eligible_inputs(WindowBackdrop::Mica)
     };
     assert_eq!(super::windows_supported_mask(opaque_gpu), mask);
@@ -321,21 +321,21 @@ fn wayland_blur_variant_is_ineligible_on_windows_and_supported_mask_excludes_blu
     assert_eq!(super::windows_supported_mask(BackdropInputs { alpha_mode: None, ..opaque_gpu }), 0);
     assert_eq!(
         super::windows_supported_mask(BackdropInputs {
-            device_type: Some(wgpu::DeviceType::Cpu),
+            device_type: Some(rune_gpu::DeviceType::Cpu),
             ..opaque_gpu
         }),
         0,
     );
     assert_eq!(
         super::windows_supported_mask(BackdropInputs {
-            swapchain: wgpu::Dx12SwapchainKind::DxgiFromHwnd,
+            swapchain: rune_gpu::Dx12SwapchainKind::DxgiFromHwnd,
             ..opaque_gpu
         }),
         0,
     );
     assert_eq!(
         super::windows_supported_mask(BackdropInputs {
-            alpha_mode: Some(wgpu::CompositeAlphaMode::Opaque),
+            alpha_mode: Some(rune_gpu::CompositeAlphaMode::Opaque),
             ..blur_inputs
         }),
         0,
@@ -351,7 +351,7 @@ fn dwm_nc_rendering_policy_values_match_microsoft_docs() {
     assert_eq!(NcRenderingPolicy::Disabled.dwm_value(), 1);
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::Graphics::Dwm::{
+        use rune_win32::Win32::Graphics::Dwm::{
             DWMNCRP_DISABLED as SYS_DISABLED,
             DWMNCRP_USEWINDOWSTYLE as SYS_USEWINDOWSTYLE,
             DWMWA_NCRENDERING_POLICY,

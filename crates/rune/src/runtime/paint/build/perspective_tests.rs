@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::el::Visual;
 use crate::render::cpu_boot::{self, NeedsGpu, Scene, Target};
 use crate::render::{
-    Instance, KIND_LAYER, KIND_RECT, LAYER_PERSPECTIVE_PARAM, LayerSpec, LayerTransform, NO_CLIP, end_layer,
+    Instance, KIND_RECT, LAYER_PERSPECTIVE_PARAM, LayerSpec, LayerTransform, NO_CLIP, end_layer,
     invert_homography_3x3, perspective_bounds, translate_homography_3x3, unturn_point_3x3,
 };
 use crate::runtime::Node;
@@ -69,7 +69,7 @@ fn make_rotate_y_homography(ry: f32, d: f32, [px, py]: [f32; 2]) -> [f32; 9] {
 fn size_invariants_preserved() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain strictly 144 bytes");
+    assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
     assert_eq!(std::mem::size_of::<Visual>(), 32, "Visual must remain strictly 32 bytes");
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
     assert_eq!(std::mem::size_of::<Instance>(), 128, "Instance ABI must remain 128 bytes");
@@ -104,7 +104,7 @@ fn zero_and_invalid_inputs_avoid_cold_allocation_and_layer_overhead() {
     );
     rt.frame(0.0);
     assert!(
-        rt.instances.iter().all(|q| q.params[1] != KIND_LAYER),
+        rt.instances.iter().all(|q| q.kind() != Some(crate::render::Kind::Layer)),
         "unrotated element with perspective() must emit zero layers",
     );
 }
@@ -667,10 +667,9 @@ fn paint_keep_and_same_visual_track_rotate_y_and_perspective_without_mismatch() 
 #[test]
 fn perspective_layer_wgsl_validates_in_naga() {
     let src = crate::render::layers::affine::source();
-    let module = naga::front::wgsl::parse_str(&src).expect("parse perspective/affine WGSL");
-    let mut validator = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::empty(),
-    );
-    validator.validate(&module).expect("validate perspective/affine WGSL");
+    rune_wgsl::parse_and_validate_with_caps(
+        &src,
+        rune_wgsl::WgslCapabilities::empty(),
+    )
+    .expect("validate perspective/affine WGSL");
 }

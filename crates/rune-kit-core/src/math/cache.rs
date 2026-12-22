@@ -2,13 +2,13 @@
 //! the rows that wait on them. Each is bounded, and drops its least recently used entries one at a
 //! time with ordered indexes rather than scanning or emptying itself.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
+use std::hash::BuildHasherDefault;
 use std::rc::Rc;
-use std::sync::Arc;
-
 use rune::Color;
 
-use super::{BorrowedMathKey, MathKey, MathKeyRef, MathStatus, RenderedMath};
+use super::{BorrowedMathKey, MathKey, MathKeyRef, MathSrcKey, MathSrcRef, MathStatus, RenderedMath};
 
 /// Rust-heap breakdown gauge for math rendering: cached RGBA bitmaps, live native `wasmi`
 /// sandbox bytes (compiled module + guest linear memory), and the inflated KaTeX font pack.
@@ -40,8 +40,8 @@ pub(super) struct Cached {
     pub(super) entry: CacheEntry,
     /// The UI thread's [`rune::commit_generation`] when a view last drew it.
     pub(super) used: u64,
-    /// Its place in [`MathCache::order`].
-    tick: u64,
+    /// Its stable slot index in [`MathCache::order`].
+    slot: u32,
 }
 
 /// A render the worker queue had no room for, sent when it has.
@@ -52,47 +52,164 @@ pub(super) struct Waiting {
     pub(super) scale: f32,
 }
 
-/// A least-recently-used ring: keys by the tick they were last touched at, plus the next tick.
+/// Sentinel slot index representing no neighbor, an empty end, or the end of the free list.
+const NONE: u32 = u32::MAX;
+
+enum LruSlot<K> {
+    Occupied { key: K, prev: u32, next: u32 },
+    Free { next: u32 },
+}
+
+/// An `O(1)` least-recently-used list backed by a free-list arena (`head` = oldest,
+/// `tail` = newest).
 ///
-/// The cache's entries, the finished-source counts and the waiting rows each keep one, and each
-/// advances it only when it touches or inserts a key.
+/// The cache's entries, the finished-source counts and the waiting rows each keep one. Each
+/// resident entry retains a stable `u32` slot index so touching it only updates neighbor links
+/// with zero allocations and zero key moves.
 struct Lru<K> {
-    order: BTreeMap<u64, K>,
-    tick: u64,
+    slots: Vec<LruSlot<K>>,
+    free_head: u32,
+    head: u32,
+    tail: u32,
+    len: usize,
 }
 
 impl<K> Lru<K> {
     fn new() -> Self {
-        Lru { order: BTreeMap::new(), tick: 0 }
+        Lru { slots: Vec::new(), free_head: NONE, head: NONE, tail: NONE, len: 0 }
     }
 
-    fn push(&mut self, key: K) -> u64 {
-        self.tick += 1;
-        self.order.insert(self.tick, key);
-        self.tick
+    fn push(&mut self, key: K) -> u32 {
+        let prev = self.tail;
+        let entry = LruSlot::Occupied { key, prev, next: NONE };
+        let idx = if self.free_head != NONE {
+            let idx = self.free_head;
+            let LruSlot::Free { next } = std::mem::replace(&mut self.slots[idx as usize], entry) else {
+                unreachable!("LRU free list pointed to an occupied slot");
+            };
+            self.free_head = next;
+            idx
+        } else {
+            assert!(self.slots.len() < NONE as usize, "LRU arena exceeded u32::MAX slots");
+            let idx = self.slots.len() as u32;
+            self.slots.push(entry);
+            idx
+        };
+        if prev == NONE {
+            self.head = idx;
+        } else if let Some(LruSlot::Occupied { next, .. }) = self.slots.get_mut(prev as usize) {
+            *next = idx;
+        }
+        self.tail = idx;
+        self.len += 1;
+        idx
     }
 
-    /// Moves the entry at `old` to the newest tick, reusing its key; `fallback` builds one only
-    /// when the entry is gone, so touching an existing row never allocates.
-    fn move_to(&mut self, old: u64, fallback: impl FnOnce() -> K) -> u64 {
-        let key = self.order.remove(&old).unwrap_or_else(fallback);
-        self.push(key)
+    /// Moves the resident entry at `idx` to `tail` (most recently used) without moving its key.
+    #[inline]
+    fn touch(&mut self, idx: u32) {
+        if idx == self.tail {
+            debug_assert!(
+                idx != NONE && matches!(self.slots.get(idx as usize), Some(LruSlot::Occupied { .. })),
+                "Lru::touch called on invalid or free tail slot {idx}",
+            );
+            return;
+        }
+        let Some(LruSlot::Occupied { prev, next, .. }) = self.slots.get(idx as usize) else {
+            debug_assert!(false, "Lru::touch called on invalid or free slot {idx}");
+            return;
+        };
+        let (prev, next) = (*prev, *next);
+        self.unlink_neighbors(prev, next);
+        let old_tail = self.tail;
+        if old_tail == NONE {
+            self.head = idx;
+        } else if let Some(LruSlot::Occupied { next: tail_next, .. }) = self.slots.get_mut(old_tail as usize) {
+            *tail_next = idx;
+        }
+        if let Some(LruSlot::Occupied { prev: cur_prev, next: cur_next, .. }) = self.slots.get_mut(idx as usize) {
+            *cur_prev = old_tail;
+            *cur_next = NONE;
+        }
+        self.tail = idx;
     }
 
-    fn remove(&mut self, at: u64) -> Option<K> {
-        self.order.remove(&at)
+    fn remove(&mut self, idx: u32) -> Option<K> {
+        let Some(slot) = self.slots.get_mut(idx as usize) else {
+            debug_assert!(false, "Lru::remove called on out-of-bounds slot {idx}");
+            return None;
+        };
+        match std::mem::replace(slot, LruSlot::Free { next: self.free_head }) {
+            LruSlot::Occupied { key, prev, next } => {
+                self.free_head = idx;
+                self.len -= 1;
+                self.unlink_neighbors(prev, next);
+                Some(key)
+            }
+            free @ LruSlot::Free { .. } => {
+                *slot = free;
+                debug_assert!(false, "Lru::remove called on free slot {idx}");
+                None
+            }
+        }
     }
 
-    fn pop_first(&mut self) -> Option<(u64, K)> {
-        self.order.pop_first()
+    fn pop_lru(&mut self) -> Option<K> {
+        if self.head == NONE {
+            return None;
+        }
+        self.remove(self.head)
+    }
+
+    #[inline]
+    fn unlink_neighbors(&mut self, prev: u32, next: u32) {
+        if prev == NONE {
+            self.head = next;
+        } else if let Some(LruSlot::Occupied { next: prev_next, .. }) = self.slots.get_mut(prev as usize) {
+            *prev_next = next;
+        }
+        if next == NONE {
+            self.tail = prev;
+        } else if let Some(LruSlot::Occupied { prev: next_prev, .. }) = self.slots.get_mut(next as usize) {
+            *next_prev = prev;
+        }
     }
 
     fn iter(&self) -> impl Iterator<Item = &K> {
-        self.order.values()
+        let mut cur = self.head;
+        std::iter::from_fn(move || {
+            if cur == NONE {
+                return None;
+            }
+            let LruSlot::Occupied { key, next, .. } = self.slots.get(cur as usize)? else {
+                return None;
+            };
+            cur = *next;
+            Some(key)
+        })
     }
 
+    #[inline]
     fn len(&self) -> usize {
-        self.order.len()
+        self.len
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.free_head = NONE;
+        self.head = NONE;
+        self.tail = NONE;
+        self.len = 0;
+    }
+
+    fn clear_and_shrink(&mut self) {
+        self.clear();
+        self.slots.shrink_to(0);
     }
 }
 
@@ -104,9 +221,9 @@ impl<K> Default for Lru<K> {
 
 pub(super) struct MathCache {
     pub(super) entries: HashMap<MathKey, Cached>,
-    /// Every entry by the tick it was last touched at, least recently used first.
+    /// Every entry in recency order, least recently used first.
     order: Lru<MathKey>,
-    pub(super) rendered_srcs: HashMap<Arc<str>, usize>,
+    pub(super) rendered_srcs: HashMap<MathSrcKey, usize>,
     total_bytes: usize,
     /// The latest commit a view drew math in.
     pub(super) commit: u64,
@@ -145,7 +262,7 @@ impl MathCache {
             CacheEntry::Failed => MathStatus::Failed,
         };
         if matches!(status, MathStatus::Ready(_)) {
-            c.tick = order.move_to(c.tick, || lookup.to_owned_key());
+            order.touch(c.slot);
         }
         Some(status)
     }
@@ -153,19 +270,26 @@ impl MathCache {
     /// Marks `key` most recently used.
     #[cfg(test)]
     pub(super) fn touch(&mut self, key: &MathKey) {
-        let Some(c) = self.entries.get_mut(key) else { return };
-        c.tick = self.order.move_to(c.tick, || (*key).clone());
+        let Some(c) = self.entries.get(key) else { return };
+        self.order.touch(c.slot);
+    }
+
+    #[inline]
+    pub(super) fn is_rendered_styled(&self, src: &str, display: bool) -> bool {
+        let lookup = (src, display);
+        self.rendered_srcs.contains_key(&lookup as &dyn MathSrcRef)
     }
 
     fn take_entry(&mut self, key: &MathKey) -> Option<RenderedMath> {
         let c = self.entries.remove(key)?;
-        let _ = self.order.remove(c.tick);
+        self.order.remove(c.slot);
         if let CacheEntry::Ready(r) = c.entry {
             self.total_bytes = self.total_bytes.saturating_sub(r.byte_len);
-            if let Some(count) = self.rendered_srcs.get_mut(&key.src) {
+            let lookup = (key.src.as_ref(), key.display);
+            if let Some(count) = self.rendered_srcs.get_mut(&lookup as &dyn MathSrcRef) {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
-                    self.rendered_srcs.remove(&key.src);
+                    self.rendered_srcs.remove(&lookup as &dyn MathSrcRef);
                 }
             }
             return Some(r);
@@ -202,10 +326,10 @@ impl MathCache {
         }
         if let CacheEntry::Ready(ref r) = entry {
             self.total_bytes = self.total_bytes.saturating_add(r.byte_len);
-            *self.rendered_srcs.entry(key.src.clone()).or_insert(0) += 1;
+            *self.rendered_srcs.entry(key.src_key()).or_insert(0) += 1;
         }
-        let tick = self.order.push(key.clone());
-        self.entries.insert(key.clone(), Cached { entry, used, tick });
+        let slot = self.order.push(key.clone());
+        self.entries.insert(key.clone(), Cached { entry, used, slot });
         while self.entries.len() > MAX_CACHE_ENTRIES || self.total_bytes > MAX_CACHE_BYTES {
             let Some(oldest) = self.order.iter().find(|k| **k != key && self.evictable(k)).cloned() else { break };
             if let Some(old) = self.take_entry(&oldest) {
@@ -223,13 +347,14 @@ impl MathCache {
             if !matches!(v.entry, CacheEntry::Ready(_)) {
                 return true;
             }
-            let _ = order.remove(v.tick);
+            order.remove(v.slot);
             if let CacheEntry::Ready(r) = std::mem::replace(&mut v.entry, CacheEntry::Failed) {
                 *total_bytes = total_bytes.saturating_sub(r.byte_len);
-                if let Some(count) = rendered_srcs.get_mut(&k.src) {
+                let lookup = (k.src.as_ref(), k.display);
+                if let Some(count) = rendered_srcs.get_mut(&lookup as &dyn MathSrcRef) {
                     *count = count.saturating_sub(1);
                     if *count == 0 {
-                        rendered_srcs.remove(&k.src);
+                        rendered_srcs.remove(&lookup as &dyn MathSrcRef);
                     }
                 }
                 dropped.push(r);
@@ -245,6 +370,9 @@ impl MathCache {
         if self.rendered_srcs.capacity() > src_cap {
             self.rendered_srcs.shrink_to(src_cap);
         }
+        if self.order.is_empty() {
+            self.order.clear_and_shrink();
+        }
         dropped
     }
 
@@ -258,9 +386,12 @@ impl MathCache {
             if !matches!(v.entry, CacheEntry::Failed) {
                 return true;
             }
-            let _ = order.remove(v.tick);
+            order.remove(v.slot);
             false
         });
+        if order.is_empty() {
+            order.clear_and_shrink();
+        }
         entries.len() != before
     }
 
@@ -280,12 +411,17 @@ impl MathCache {
     }
 }
 
-/// The finish count each source last finished at, bounded in sources and bytes, the oldest
-/// finish dropped first.
+struct FinishedEntry {
+    at: u64,
+    slot: u32,
+}
+
+/// The finish count each `(source, display)` pair last finished at, bounded in entries and bytes,
+/// the oldest finish dropped first.
 pub(super) struct Finished {
-    by_src: HashMap<Arc<str>, u64>,
-    /// Sources by the count they last finished at, oldest first.
-    order: Lru<Arc<str>>,
+    by_src: HashMap<MathSrcKey, FinishedEntry>,
+    /// Sources in ascending order of when they last finished, oldest first.
+    order: Lru<MathSrcKey>,
     /// Renders finished so far.
     count: u64,
     /// The newest count dropped: a source no longer listed reads as it, so a row that waited on
@@ -307,55 +443,70 @@ impl Finished {
         Finished { by_src: HashMap::new(), order: Lru::new(), count: 0, floor: 0, bytes: 0, max_entries, max_bytes }
     }
 
-    /// The count `src` last finished at, or the floor when it isn't listed.
-    pub(super) fn get(&self, src: &str) -> u64 {
-        self.by_src.get(src).copied().unwrap_or(self.floor)
+    /// The count `(src, display)` last finished at, or the floor when it isn't listed.
+    pub(super) fn get(&self, src: &str, display: bool) -> u64 {
+        let lookup = (src, display);
+        self.by_src.get(&lookup as &dyn MathSrcRef).map_or(self.floor, |entry| entry.at)
     }
 
-    /// `src` finished: it gets the next count, and the oldest go past the bounds.
-    pub(super) fn record(&mut self, src: Arc<str>) {
+    /// `key` finished: it gets the next count, and the oldest go past the bounds.
+    pub(super) fn record(&mut self, key: MathSrcKey) {
         self.count += 1;
         let n = self.count;
-        match self.by_src.insert(src.clone(), n) {
-            Some(old) => {
-                self.order.move_to(old, || src);
+        match self.by_src.entry(key) {
+            Entry::Occupied(mut entry) => {
+                let state = entry.get_mut();
+                state.at = n;
+                self.order.touch(state.slot);
             }
-            None => {
-                self.bytes += src.len() + FINISHED_OVERHEAD;
-                self.order.push(src);
+            Entry::Vacant(entry) => {
+                let key = entry.key().clone();
+                self.bytes += key.src.len() + FINISHED_OVERHEAD;
+                let slot = self.order.push(key);
+                entry.insert(FinishedEntry { at: n, slot });
             }
         }
         while self.order.len() > 1 && (self.by_src.len() > self.max_entries || self.bytes > self.max_bytes) {
-            let Some((at, oldest)) = self.order.pop_first() else { break };
-            self.drop_src(at, &oldest);
+            let Some(oldest) = self.order.pop_lru() else { break };
+            if let Some(entry) = self.by_src.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(oldest.src.len() + FINISHED_OVERHEAD);
+                self.floor = self.floor.max(entry.at);
+            }
         }
     }
 
-    /// Keeps only the sources `keep` says to.
-    pub(super) fn retain(&mut self, keep: impl Fn(&Arc<str>) -> bool) {
+    /// Advances the finish floor past every prior count and clears per-source entries so rows that
+    /// saw a deferred `Pending` miss while resting re-poll on resume without moving settled rows.
+    pub(super) fn bump_all(&mut self) {
+        self.count += 1;
+        self.floor = self.count;
+        self.by_src.clear();
+        self.order.clear_and_shrink();
+        self.bytes = 0;
+    }
+
+    /// Keeps only the `(src, display)` keys `keep` says to.
+    pub(super) fn retain(&mut self, keep: impl Fn(&MathSrcKey) -> bool) {
         let Finished { by_src, order, floor, bytes, .. } = self;
-        order.order.retain(|&at, src| {
-            if keep(src) {
+        by_src.retain(|sk, entry| {
+            if keep(sk) {
                 return true;
             }
-            by_src.remove(src);
-            *bytes = bytes.saturating_sub(src.len() + FINISHED_OVERHEAD);
-            *floor = (*floor).max(at);
+            order.remove(entry.slot);
+            *bytes = bytes.saturating_sub(sk.src.len() + FINISHED_OVERHEAD);
+            *floor = (*floor).max(entry.at);
             false
         });
+        if order.is_empty() {
+            order.clear_and_shrink();
+        }
     }
 
-    fn drop_src(&mut self, at: u64, src: &Arc<str>) {
-        self.by_src.remove(src);
-        self.bytes = self.bytes.saturating_sub(src.len() + FINISHED_OVERHEAD);
-        self.floor = self.floor.max(at);
-    }
-
-    /// Brings each waiting source's count up to date; true when any moved.
-    pub(super) fn advance(&self, waiting: &mut [(Arc<str>, u64)]) -> bool {
+    /// Brings each waiting `(src, display)` key's count up to date; true when any moved.
+    pub(super) fn advance(&self, waiting: &mut [(MathSrcKey, u64)]) -> bool {
         let mut moved = false;
-        for (src, at) in waiting {
-            let now = self.get(src);
+        for (sk, at) in waiting {
+            let now = self.get(&sk.src, sk.display);
             if now != *at {
                 *at = now;
                 moved = true;
@@ -375,18 +526,20 @@ impl Finished {
     }
 }
 
-/// A row's sources that were still rendering when it last built, each with the finish count it had
-/// then, and how many times one of them has finished since rows began.
+/// A row's `(src, display)` keys that were still rendering when it last built, each with the
+/// finish count it had then, and how many times one of them has finished since rows began.
 struct Row {
-    waiting: Vec<(Arc<str>, u64)>,
+    waiting: Vec<(MathSrcKey, u64)>,
     version: u64,
-    tick: u64,
+    slot: u32,
 }
+
+type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<rune_motion::Fx>>;
 
 /// The rows [`super::collect`] built, keyed per runtime id and row key, with the least recently
 /// built or waiting row dropped first across all runtimes on this thread.
 pub(super) struct Rows {
-    rows: HashMap<u64, HashMap<Rc<str>, Row>>,
+    rows: FxHashMap<u64, FxHashMap<Rc<str>, Row>>,
     order: Lru<(u64, Rc<str>)>,
     count: usize,
     max: usize,
@@ -400,18 +553,18 @@ impl Default for Rows {
 
 impl Rows {
     pub(super) fn with_limit(max: usize) -> Self {
-        Rows { rows: HashMap::new(), order: Lru::new(), count: 0, max: max.max(1) }
+        Rows { rows: FxHashMap::default(), order: Lru::new(), count: 0, max: max.max(1) }
     }
 
     /// Row `(runtime_id, key)` built again, drawing `waiting` while it rendered.
-    pub(super) fn set_waiting(&mut self, runtime_id: u64, key: &str, waiting: Vec<(Arc<str>, u64)>) {
+    pub(super) fn set_waiting(&mut self, runtime_id: u64, key: &str, waiting: Vec<(MathSrcKey, u64)>) {
         if let Some(row) = self.rows.get_mut(&runtime_id).and_then(|by_key| by_key.get_mut(key)) {
             row.waiting = waiting;
-            row.tick = self.order.move_to(row.tick, || (runtime_id, Rc::from(key)));
+            self.order.touch(row.slot);
             return;
         }
         while self.count >= self.max {
-            let Some((_, (old_rt, oldest))) = self.order.pop_first() else { break };
+            let Some((old_rt, oldest)) = self.order.pop_lru() else { break };
             if let Some(by_key) = self.rows.get_mut(&old_rt) {
                 if by_key.remove(&oldest).is_some() {
                     self.count -= 1;
@@ -422,8 +575,8 @@ impl Rows {
             }
         }
         let key: Rc<str> = Rc::from(key);
-        let tick = self.order.push((runtime_id, key.clone()));
-        self.rows.entry(runtime_id).or_default().insert(key, Row { waiting, version: 0, tick });
+        let slot = self.order.push((runtime_id, key.clone()));
+        self.rows.entry(runtime_id).or_default().insert(key, Row { waiting, version: 0, slot });
         self.count += 1;
     }
 
@@ -433,7 +586,7 @@ impl Rows {
         &mut self,
         runtime_id: u64,
         key: &str,
-        advance: impl FnOnce(&mut [(Arc<str>, u64)]) -> bool,
+        advance: impl FnOnce(&mut [(MathSrcKey, u64)]) -> bool,
     ) -> u64 {
         let Some(row) = self.rows.get_mut(&runtime_id).and_then(|by_key| by_key.get_mut(key)) else {
             return 0;
@@ -441,7 +594,7 @@ impl Rows {
         if row.waiting.is_empty() {
             return row.version;
         }
-        row.tick = self.order.move_to(row.tick, || (runtime_id, Rc::from(key)));
+        self.order.touch(row.slot);
         if advance(&mut row.waiting) {
             row.version = row.version.wrapping_add(1);
         }
@@ -462,5 +615,60 @@ impl Rows {
     #[cfg(test)]
     pub(super) fn contains(&self, runtime_id: u64, key: &str) -> bool {
         self.rows.get(&runtime_id).is_some_and(|by_key| by_key.contains_key(key))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Lru;
+
+    #[test]
+    fn lru_arena_touch_remove_pop_reuse_and_clear() {
+        let mut lru = Lru::new();
+        assert!(lru.is_empty());
+        assert_eq!(lru.pop_lru(), None);
+
+        // Singleton touch and removal.
+        let a = lru.push("a");
+        lru.touch(a);
+        assert_eq!(lru.iter().copied().collect::<Vec<_>>(), ["a"]);
+        assert_eq!(lru.remove(a), Some("a"));
+        assert!(lru.is_empty());
+        assert_eq!(lru.slots.len(), 1);
+
+        // Free-list reuse of slot `a`, plus head, middle, and tail touches.
+        let x = lru.push("x");
+        assert_eq!(x, a);
+        let y = lru.push("y");
+        let z = lru.push("z");
+        lru.touch(z);
+        assert_eq!(lru.iter().copied().collect::<Vec<_>>(), ["x", "y", "z"]);
+        lru.touch(x);
+        assert_eq!(lru.iter().copied().collect::<Vec<_>>(), ["y", "z", "x"]);
+        lru.touch(z);
+        assert_eq!(lru.iter().copied().collect::<Vec<_>>(), ["y", "x", "z"]);
+
+        // Remove middle, then tail, then reuse both freed slots without growing `slots`.
+        assert_eq!(lru.remove(x), Some("x"));
+        assert_eq!(lru.iter().copied().collect::<Vec<_>>(), ["y", "z"]);
+        assert_eq!(lru.remove(z), Some("z"));
+        assert_eq!(lru.iter().copied().collect::<Vec<_>>(), ["y"]);
+        let r1 = lru.push("r1");
+        let r2 = lru.push("r2");
+        assert_eq!((r1, r2), (z, x));
+        assert_eq!(lru.slots.len(), 3);
+        assert_eq!(lru.len(), 3);
+
+        // Pop LRU removes head (`y`), and `clear` / `clear_and_shrink` reset the arena.
+        assert_eq!(lru.pop_lru(), Some("y"));
+        assert_eq!(lru.iter().copied().collect::<Vec<_>>(), ["r1", "r2"]);
+        lru.clear();
+        assert!(lru.is_empty());
+        assert_eq!(lru.pop_lru(), None);
+        assert!(lru.iter().next().is_none());
+        assert_eq!(lru.push("fresh"), 0);
+        lru.clear_and_shrink();
+        assert!(lru.is_empty());
+        assert_eq!(lru.slots.capacity(), 0);
     }
 }

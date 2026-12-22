@@ -17,7 +17,7 @@ use rune_core::time::{Instant, now};
 use crate::apply::{LinuxApplyArgs, build_linux_apply_argv};
 
 use super::LinuxUpdateConfig;
-use super::appimage::{self, PidfdOpen, pgid_gone, pidfd_open};
+use super::appimage::{self, PidfdOpen, pidfd_open, wait_child_timeout, wait_pgid_gone};
 use super::env;
 use super::receipt::StagedMeta;
 
@@ -403,15 +403,10 @@ pub(super) fn abort_parked_child(child: &mut SpawnedChild, wait_w: OwnedFd) {
     drop(wait_w);
     let pgid = child.child.id() as libc::pid_t;
     let deadline = now() + REAP_GRACE;
-    let mut leader_reaped = false;
-    while now() < deadline {
-        if !leader_reaped && child.child.try_wait().ok().flatten().is_some() {
-            leader_reaped = true;
-        }
-        if leader_reaped && pgid_gone(pgid) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(5));
+    if matches!(wait_child_timeout(&mut child.child, REAP_GRACE), Ok(Some(_)))
+        && wait_pgid_gone(pgid, deadline)
+    {
+        return;
     }
     let _ = appimage::reap_or_kill_child(&mut child.child, "aborted parked child");
 }
@@ -545,6 +540,16 @@ pub fn spawn_supervisor_with_exe(
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| "staged payload has no valid file name".to_owned())?;
+    let staged_helper = env::stage_helper_outside_appdir(
+        helper_exe,
+        old_appdir.as_deref(),
+        wait_pid,
+        ready_dir,
+        updates,
+        dest,
+        expected_parent,
+        cfg,
+    )?;
 
     // R-02: emit exact frozen v1 CLI argv sequence via `build_linux_apply_argv`.
     let argv = build_linux_apply_argv(&LinuxApplyArgs {
@@ -570,13 +575,18 @@ pub fn spawn_supervisor_with_exe(
         rest: args.to_vec(),
     });
 
-    let mut cmd = Command::new(helper_exe);
+    let mut cmd = Command::new(staged_helper.as_deref().unwrap_or(helper_exe));
     cmd.args(&argv)
         .current_dir(&safe_cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     cfg.apply_supervisor_env(&mut cmd);
+    if let Some(ref helper_path) = staged_helper {
+        cmd.env(env::HELPER_CLEANUP_ENV, helper_path);
+    } else {
+        cmd.env_remove(env::HELPER_CLEANUP_ENV);
+    }
 
     #[cfg(any(test, feature = "test-hooks"))]
     if rune_core::env::var_os(crate::fault::FAULT_PLAN_ENV).is_none()
@@ -602,9 +612,22 @@ pub fn spawn_supervisor_with_exe(
             Ok(())
         });
     }
-    let supervisor = cmd
-        .spawn()
-        .map_err(|e| format!("could not start the update supervisor: {e}"))?;
+    let mut attempt = 0u8;
+    let supervisor = loop {
+        match cmd.spawn() {
+            Ok(child) => break child,
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && attempt < 5 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => {
+                if let Some(ref helper_path) = staged_helper {
+                    std::fs::remove_file(helper_path).ok();
+                }
+                return Err(format!("could not start the update supervisor: {e}"));
+            }
+        }
+    };
 
     let Some((ctrl_r, ctrl_w)) = ctrl_pipe else {
         return Ok(());
@@ -624,12 +647,11 @@ pub fn spawn_supervisor_with_exe(
 /// if a slow filesystem rollback is still in flight, hands `supervisor` to a detached reaper
 /// thread instead of signaling it — preserving 100% rollback ownership with zero zombie leaks.
 fn reap_supervisor_after_failure(mut supervisor: Child) {
-    let rollback_deadline = now() + DEFAULT_SUPERVISOR_ROLLBACK_WAIT;
-    while now() < rollback_deadline {
-        if supervisor.try_wait().ok().flatten().is_some() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(10));
+    if matches!(
+        wait_child_timeout(&mut supervisor, DEFAULT_SUPERVISOR_ROLLBACK_WAIT),
+        Ok(Some(_))
+    ) {
+        return;
     }
     std::thread::Builder::new()
         .name("updater-reap".into())

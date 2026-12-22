@@ -31,7 +31,7 @@ fn headless_tree_json_records_add_to_recent_only_when_opted_out() {
     assert!(!opts.add_to_recent);
     assert_eq!(
         rt.file_dialog_json().unwrap(),
-        serde_json::json!({ "kind": "open", "title": "Pick Subtitle", "filters": [], "addToRecent": false })
+        rune_json::json!({ "kind": "open", "title": "Pick Subtitle", "filters": [], "addToRecent": false })
     );
 }
 
@@ -70,11 +70,11 @@ fn headless_tree_json_records_allow_directories_only_when_enabled() {
     assert!(opts.allow_directories);
     assert_eq!(
         rt.file_dialog_json().unwrap(),
-        serde_json::json!({
+        rune_json::json!({
             "kind": "open",
-            "multiple": true,
             "title": "Attach",
             "filters": [],
+            "multiple": true,
             "allowDirectories": true
         })
     );
@@ -122,7 +122,7 @@ fn a_handlers_dialog_waits_open_and_its_answer_runs_on_a_later_frame() {
     press(&mut rt);
     let (kind, options) = rt.file_dialog().expect("the press asked for a dialog");
     assert_eq!((kind, options.title.as_str(), options.filters.as_slice()), (FileDialogKind::Open, "Import", &[("Export".to_owned(), vec!["json".to_owned()])][..]));
-    assert_eq!(rt.file_dialog_json().unwrap(), serde_json::json!({ "kind": "open", "title": "Import", "filters": [{ "name": "Export", "extensions": ["json"] }] }));
+    assert_eq!(rt.file_dialog_json().unwrap(), rune_json::json!({ "kind": "open", "title": "Import", "filters": [{ "name": "Export", "extensions": ["json"] }] }));
     rt.frame(2.0 / 60.0);
     assert!(rt.state.answers.is_empty() && rt.file_dialog().is_some(), "it stays open across frames");
 
@@ -151,7 +151,7 @@ fn a_folder_dialog_waits_open_as_a_folder_and_answers_with_the_folder() {
     rt.frame(0.0);
     press(&mut rt);
     assert_eq!(rt.file_dialog().map(|(kind, o)| (kind, o.title.clone())), Some((FileDialogKind::Folder, "Open Project".into())));
-    assert_eq!(rt.file_dialog_json().unwrap(), serde_json::json!({ "kind": "folder", "title": "Open Project", "filters": [], "directory": "/work" }));
+    assert_eq!(rt.file_dialog_json().unwrap(), rune_json::json!({ "kind": "folder", "title": "Open Project", "filters": [], "directory": "/work" }));
     rt.resolve_file_dialog(Some("/work/notes".into())).unwrap();
     rt.frame(2.0 / 60.0);
     assert_eq!(rt.state.answers, [Ok(Some("/work/notes".into()))]);
@@ -300,7 +300,7 @@ fn an_open_files_dialog_picks_several_and_a_cancel_picks_none() {
     assert_eq!((kind, rt.file_dialog_multiple(), options.title.as_str()), (FileDialogKind::Open, true, "Import CSVs"));
     assert_eq!(
         rt.file_dialog_json().unwrap(),
-        serde_json::json!({ "kind": "open", "multiple": true, "title": "Import CSVs", "filters": [{ "name": "CSV", "extensions": ["csv"] }] })
+        rune_json::json!({ "kind": "open", "title": "Import CSVs", "filters": [{ "name": "CSV", "extensions": ["csv"] }], "multiple": true })
     );
     rt.frame(2.0 / 60.0);
     assert!(rt.state.answers.is_empty() && rt.file_dialog_multiple(), "it stays open across frames");
@@ -413,7 +413,7 @@ fn an_open_folders_dialog_picks_several_and_a_cancel_picks_none() {
     assert_eq!((kind, rt.file_dialog_multiple(), options.title.as_str()), (FileDialogKind::Folder, true, "Add Folders"));
     assert_eq!(
         rt.file_dialog_json().unwrap(),
-        serde_json::json!({ "kind": "folder", "multiple": true, "title": "Add Folders", "filters": [], "directory": "/work" })
+        rune_json::json!({ "kind": "folder", "title": "Add Folders", "filters": [], "multiple": true, "directory": "/work" })
     );
     rt.frame(2.0 / 60.0);
     assert!(rt.state.answers.is_empty() && rt.file_dialog_multiple(), "it stays open across frames");
@@ -529,7 +529,7 @@ fn filter_label_option_defaults_none_and_serializes_when_set() {
     press(&mut rt);
     assert_eq!(
         rt.file_dialog_json().unwrap(),
-        serde_json::json!({
+        rune_json::json!({
             "kind": "save",
             "title": "Export",
             "filters": [
@@ -575,7 +575,7 @@ fn custom_label_and_message_options_default_none_and_serialize_when_set() {
     press(&mut rt);
     assert_eq!(
         rt.file_dialog_json().unwrap(),
-        serde_json::json!({
+        rune_json::json!({
             "kind": "save",
             "title": "Exporter",
             "filters": [],
@@ -759,4 +759,220 @@ fn tx_save_file_with_filter_and_headless_resolver_cover_index_oob_and_cancel() {
     assert_eq!(saved.clone().into_handle().and_then(|h| h.path().map(PathBuf::from)), Some(PathBuf::from("/tmp/x.dxf")));
     assert_eq!(saved.into_handles().map(|v| v.len()), Some(1));
     assert!(!DialogAnswer::Saved(None).is_some());
+}
+
+#[test]
+fn file_dialog_checkbox_builders_choice_and_headless_round_trip() {
+    use std::pin::pin;
+    use std::task::{Context, Poll};
+
+    fn poll_ready<T>(fut: impl std::future::Future<Output = T>) -> T {
+        let mut fut = pin!(fut);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(val) => val,
+            Poll::Pending => panic!("scripted file dialog must resolve immediately"),
+        }
+    }
+
+    // 1. Builders on FileDialogOptions and FileDialogRequest + FileDialogChoice::is_checked.
+    let opts = FileDialogOptions::new()
+        .checkbox("readonly", "Open read-only", false)
+        .checkbox("hidden", "Include hidden files", true);
+    assert_eq!(opts.checkboxes.len(), 2);
+    assert_eq!(
+        opts.checkboxes[0],
+        FileDialogCheckbox { id: "readonly".into(), label: "Open read-only".into(), checked: false }
+    );
+    let req_open = FileDialogRequest::open(opts.clone()).multiple(true);
+    assert_eq!(req_open.kind, FileDialogKind::Open);
+    assert!(req_open.multiple);
+    let req_files = FileDialogRequest::open_files(FileDialogOptions::new()).checkbox("a", "A", true);
+    assert_eq!((req_files.kind, req_files.multiple, req_files.options.checkboxes.len()), (FileDialogKind::Open, true, 1));
+    let req_folder = FileDialogRequest::open_folder(FileDialogOptions::new());
+    assert_eq!((req_folder.kind, req_folder.multiple), (FileDialogKind::Folder, false));
+    let req_folders = FileDialogRequest::open_folders(FileDialogOptions::new());
+    assert_eq!((req_folders.kind, req_folders.multiple), (FileDialogKind::Folder, true));
+    let req_save = FileDialogRequest::save(FileDialogOptions::new().filter("CSV", &["csv"]))
+        .checkbox("headers", "Include headers", true);
+    assert_eq!((req_save.kind, req_save.multiple), (FileDialogKind::Save, false));
+
+    let sample = FileDialogChoice::new(
+        vec![PathBuf::from("/exports/a.csv")],
+        Some(0),
+        vec!["headers".into()],
+    );
+    assert!(sample.is_checked("headers"));
+    assert!(!sample.is_checked("readonly"));
+
+    // 2. FileDialogs::show with scripted_choices and scripted fallback defaults.
+    let dialogs = FileDialogs::scripted_choices([
+        (
+            FileDialogKind::Save,
+            false,
+            Some(FileDialogChoice::new(
+                vec![PathBuf::from("/exports/out.csv")],
+                Some(0),
+                vec!["headers".into(), "unknown".into()],
+            )),
+        ),
+        (FileDialogKind::Save, false, None),
+    ]);
+    let save_ans = poll_ready(dialogs.show(req_save.clone())).unwrap().expect("choice");
+    assert_eq!(save_ans.paths, vec![PathBuf::from("/exports/out.csv")]);
+    assert_eq!(save_ans.filter_index, Some(0));
+    assert_eq!(save_ans.checked, vec!["headers".to_owned()]);
+    assert!(save_ans.is_checked("headers"));
+    assert!(!save_ans.is_checked("unknown"));
+    assert_eq!(poll_ready(dialogs.show(req_save.clone())).unwrap(), None);
+
+    let fallback = FileDialogs::scripted([ScriptedFileDialog {
+        kind: FileDialogKind::Open,
+        path: Some(PathBuf::from("/work/doc.txt")),
+    }]);
+    let default_ans = poll_ready(fallback.show(FileDialogRequest::open(opts.clone())))
+        .unwrap()
+        .expect("default choice");
+    assert_eq!(default_ans.paths, vec![PathBuf::from("/work/doc.txt")]);
+    assert_eq!(default_ans.checked, vec!["hidden".to_owned()]);
+    assert!(default_ans.is_checked("hidden"));
+    assert!(!default_ans.is_checked("readonly"));
+
+    // 3. Tx::show_file_dialog + --tree JSON checkboxes + Runtime::resolve_file_dialog_choice.
+    struct State {
+        answers: Vec<Result<Option<FileDialogChoice>, String>>,
+    }
+    let mut rt = Runtime::new(State { answers: Vec::new() }, |_: &State, _: &mut Cx<State>| el(), (100.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.resolve_file_dialog_choice(None).is_err(), "no dialog open");
+
+    rt.update(|_, tx| {
+        let req = FileDialogRequest::save(
+            FileDialogOptions { title: "Export".into(), ..Default::default() }
+                .filter("CSV", &["csv"])
+                .filter("JSON", &["json"]),
+        )
+        .checkbox("headers", "Include headers", true)
+        .checkbox("compress", "Compress output", false);
+        tx.show_file_dialog(req, |s: &mut State, res, _| s.answers.push(res.map_err(|e| e.0)));
+    });
+    let tree = rt.file_dialog_json().expect("dialog visible in --tree");
+    assert_eq!(tree["kind"], "save");
+    assert_eq!(
+        tree["checkboxes"],
+        rune_json::json!([
+            { "id": "headers", "label": "Include headers", "checked": true },
+            { "id": "compress", "label": "Compress output", "checked": false },
+        ])
+    );
+
+    rt.resolve_file_dialog_choice(Some(FileDialogChoice::new(
+        vec![PathBuf::from("/exports/report.json")],
+        Some(1),
+        vec!["compress".into(), "bogus".into(), "compress".into()],
+    )))
+    .unwrap();
+    rt.frame(1.0 / 60.0);
+    let choice = rt.state.answers[0].as_ref().unwrap().as_ref().unwrap();
+    assert_eq!(choice.paths, vec![PathBuf::from("/exports/report.json")]);
+    assert_eq!(choice.filter_index, Some(1));
+    assert_eq!(choice.checked, vec!["compress".to_owned()]);
+    assert!(choice.is_checked("compress"));
+    assert!(!choice.is_checked("headers"));
+
+    // 4. Out-of-range filter_index on Open is normalized to None; legacy resolve_file_dialog
+    // preserves initial checkbox defaults; None cancels.
+    rt.update(|_, tx| {
+        tx.show_file_dialog(FileDialogRequest::open(opts.clone()), |s: &mut State, res, _| {
+            s.answers.push(res.map_err(|e| e.0));
+        });
+    });
+    rt.resolve_file_dialog_choice(Some(FileDialogChoice::new(
+        vec![PathBuf::from("/work/a.txt")],
+        Some(0),
+        vec!["readonly".into()],
+    )))
+    .unwrap();
+    rt.frame(2.0 / 60.0);
+    let open_choice = rt.state.answers[1].as_ref().unwrap().as_ref().unwrap();
+    assert_eq!(open_choice.filter_index, None);
+    assert_eq!(open_choice.checked, vec!["readonly".to_owned()]);
+
+    rt.update(|_, tx| {
+        tx.show_file_dialog(FileDialogRequest::open(opts.clone()), |s: &mut State, res, _| {
+            s.answers.push(res.map_err(|e| e.0));
+        });
+    });
+    rt.resolve_file_dialog(Some(PathBuf::from("/work/default.txt"))).unwrap();
+    rt.frame(3.0 / 60.0);
+    let legacy_choice = rt.state.answers[2].as_ref().unwrap().as_ref().unwrap();
+    assert_eq!(legacy_choice.checked, vec!["hidden".to_owned()]);
+
+    rt.update(|_, tx| {
+        tx.show_file_dialog(FileDialogRequest::open_folder(opts.clone()), |s: &mut State, res, _| {
+            s.answers.push(res.map_err(|e| e.0));
+        });
+    });
+    rt.resolve_file_dialog_choice(None).unwrap();
+    rt.frame(4.0 / 60.0);
+    assert_eq!(rt.state.answers[3], Ok(None));
+
+    // 5. Script JSON round-trip with optional "checked" field.
+    let parsed = crate::tooling::try_parse_script(rune_json::json!([
+        { "t": 0.1, "type": "file-dialog", "path": "/work/scripted.txt", "checked": ["readonly", "hidden"] }
+    ])).unwrap();
+    rt.update(|_, tx| {
+        tx.show_file_dialog(FileDialogRequest::open(opts.clone()), |s: &mut State, res, _| {
+            s.answers.push(res.map_err(|e| e.0));
+        });
+    });
+    let crate::tooling::Kind::FileDialogChoice(ref scripted_choice) = parsed[0].kind else {
+        panic!("expected Kind::FileDialogChoice");
+    };
+    rt.resolve_file_dialog_choice(Some(scripted_choice.clone())).unwrap();
+    rt.frame(5.0 / 60.0);
+    let round_trip = rt.state.answers[4].as_ref().unwrap().as_ref().unwrap();
+    assert_eq!(round_trip.paths, vec![PathBuf::from("/work/scripted.txt")]);
+    assert_eq!(round_trip.checked, vec!["readonly".to_owned(), "hidden".to_owned()]);
+
+    // 6. Single-selection normalization (truncate >1 paths, empty paths -> Ok(None)) and
+    // --tree checkbox sanitization (invalid/duplicate checkboxes filtered out).
+    let noisy = FileDialogOptions::new()
+        .checkbox("", "Empty ID", true)
+        .checkbox("blank", "   ", true)
+        .checkbox("bad\0id", "Nul ID", true)
+        .checkbox("readonly", "Open read-only", false)
+        .checkbox("readonly", "Duplicate", true);
+    rt.update(|_, tx| {
+        tx.show_file_dialog(FileDialogRequest::open(noisy.clone()), |s: &mut State, res, _| s.answers.push(res.map_err(|e| e.0)));
+    });
+    assert_eq!(
+        rt.file_dialog_json().unwrap()["checkboxes"],
+        rune_json::json!([{ "id": "readonly", "label": "Open read-only", "checked": false }])
+    );
+    rt.resolve_file_dialog_choice(Some(FileDialogChoice::new(
+        vec![PathBuf::from("/first.txt"), PathBuf::from("/second.txt")],
+        None,
+        vec!["readonly".into()],
+    ))).unwrap();
+    rt.frame(6.0 / 60.0);
+    assert_eq!(rt.state.answers[5].as_ref().unwrap().as_ref().unwrap().paths, vec![PathBuf::from("/first.txt")]);
+
+    rt.update(|_, tx| {
+        tx.show_file_dialog(FileDialogRequest::save(FileDialogOptions::new().checkbox("", "Bad", true)), |s: &mut State, res, _| s.answers.push(res.map_err(|e| e.0)));
+    });
+    assert!(rt.file_dialog_json().unwrap().get("checkboxes").is_none());
+    rt.resolve_file_dialog_choice(Some(FileDialogChoice::new(vec![], Some(0), vec![]))).unwrap();
+    rt.frame(7.0 / 60.0);
+    assert_eq!(rt.state.answers[6], Ok(None));
+
+    let single_scripted = FileDialogs::scripted_choices([
+        (FileDialogKind::Open, false, Some(FileDialogChoice::new(vec![PathBuf::from("/a"), PathBuf::from("/b")], None, vec!["readonly".into()]))),
+        (FileDialogKind::Save, false, Some(FileDialogChoice::new(vec![], Some(0), vec![]))),
+    ]);
+    assert_eq!(
+        poll_ready(single_scripted.show(FileDialogRequest::open(noisy))).unwrap().unwrap().paths,
+        vec![PathBuf::from("/a")]
+    );
+    assert_eq!(poll_ready(single_scripted.show(FileDialogRequest::save(FileDialogOptions::new()))).unwrap(), None);
 }

@@ -2,7 +2,7 @@
 //! AccessKit scroll actions (`SetScrollOffset`, vertical/horizontal `ScrollUnit::Item`, and
 //! `ScrollUnit::Page`) past `2^24` pt (`16_777_216.0` pt).
 
-use accesskit::{Action as Ak, ActionData, Point, ScrollUnit};
+use rune_a11y::{Action as Ak, ActionData, Point, ScrollUnit};
 
 use super::{A11yAct, clamp_scroll_offset};
 use crate::el::Tx;
@@ -399,7 +399,7 @@ fn multi_viewport_runtime() -> Runtime<()> {
 
 #[test]
 fn scroll_viewports_expose_scroll_bounds_actions_and_non_scrollable_omits_them() {
-    use accesskit::Role;
+    use rune_a11y::Role;
 
     let rt = multi_viewport_runtime();
     let tree = rt.accessibility_tree();
@@ -462,7 +462,7 @@ fn scroll_viewports_expose_scroll_bounds_actions_and_non_scrollable_omits_them()
 
 #[test]
 fn runtime_a11y_scroll_actions_and_set_scroll_offset_clamp_and_emit_deltas() {
-    use accesskit::{ActionRequest, TreeId};
+    use rune_a11y::{ActionRequest, TreeId};
 
     let mut rt = multi_viewport_runtime();
     rt.a11y_activate("Scroll");
@@ -528,7 +528,7 @@ fn runtime_a11y_scroll_actions_and_set_scroll_offset_clamp_and_emit_deltas() {
 
 #[test]
 fn batched_two_axis_scroll_applies_both_axes_in_one_frame() {
-    use accesskit::{ActionRequest, TreeId};
+    use rune_a11y::{ActionRequest, TreeId};
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 
     let mut rt = multi_viewport_runtime();
@@ -614,7 +614,7 @@ fn batched_two_axis_scroll_applies_both_axes_in_one_frame() {
 
 #[test]
 fn back_to_back_partial_set_scroll_offset_preserves_untouched_axis() {
-    use accesskit::{ActionRequest, TreeId};
+    use rune_a11y::{ActionRequest, TreeId};
 
     let mut rt = multi_viewport_runtime();
     let mut link = crate::a11y::AccessibilityLink::new();
@@ -668,7 +668,7 @@ fn back_to_back_partial_set_scroll_offset_preserves_untouched_axis() {
 
 #[test]
 fn read_only_scroll_proxy_and_zero_range_scroll_view_do_not_accept_scroll_actions() {
-    use accesskit::{ActionRequest, Role, TreeId};
+    use rune_a11y::{ActionRequest, Role, TreeId};
 
     fn view(_: &(), _: &mut Cx<()>) -> El {
         row()
@@ -735,8 +735,9 @@ fn read_only_scroll_proxy_and_zero_range_scroll_view_do_not_accept_scroll_action
 
 #[test]
 fn vendored_macos_and_windows_adapters_expose_scroll_actions_and_pattern_with_patch_parity() {
-    let macos_node = include_str!("../../../../vendor/accesskit_macos/src/node.rs").replace("\r\n", "\n");
-    let macos_patch = include_str!("../../../../vendor/accesskit_macos.patch").replace("\r\n", "\n");
+    let macos_roles = include_str!("../../../rune-a11y/src/macos/roles.rs").replace("\r\n", "\n");
+    let macos_actions = include_str!("../../../rune-a11y/src/macos/node/actions.rs").replace("\r\n", "\n");
+    let macos_text_tests = include_str!("../../../rune-a11y/src/macos/text_tests.rs").replace("\r\n", "\n");
     for needle in [
         "const SCROLL_UP_BY_PAGE_ACTION: &str = \"AXScrollUpByPage\";",
         "const SCROLL_DOWN_BY_PAGE_ACTION: &str = \"AXScrollDownByPage\";",
@@ -745,17 +746,20 @@ fn vendored_macos_and_windows_adapters_expose_scroll_actions_and_pattern_with_pa
         "fn supports_scroll_page_action(",
         "min.is_none_or(f64::is_finite)",
         "max.is_none_or(f64::is_finite)",
-        "scroll_page_actions_reject_single_non_finite_bound",
-        "ActionData::ScrollUnit(ScrollUnit::Page)",
     ] {
-        assert!(macos_node.contains(needle), "vendor/accesskit_macos/src/node.rs missing `{needle}`");
-        assert!(macos_patch.contains(needle), "vendor/accesskit_macos.patch missing `{needle}`");
+        assert!(macos_roles.contains(needle), "crates/rune-a11y/src/macos/roles.rs missing `{needle}`");
     }
+    assert!(macos_actions.contains("ActionData::ScrollUnit(ScrollUnit::Page)"), "crates/rune-a11y/src/macos/node/actions.rs missing page scroll action");
+    assert!(macos_text_tests.contains("scroll_page_actions_reject_single_non_finite_bound"), "crates/rune-a11y/src/macos/text_tests.rs missing non-finite bound test");
 
-    let win_node = include_str!("../../../../vendor/accesskit_windows/src/node.rs").replace("\r\n", "\n");
-    let win_context = include_str!("../../../../vendor/accesskit_windows/src/context.rs").replace("\r\n", "\n");
-    let win_adapter = include_str!("../../../../vendor/accesskit_windows/src/adapter.rs").replace("\r\n", "\n");
-    let win_patch = include_str!("../../../../vendor/accesskit_windows.patch").replace("\r\n", "\n");
+    let win_node = include_str!("../../../rune-a11y/src/windows/node.rs").replace("\r\n", "\n");
+    let win_table_scroll = include_str!("../../../rune-a11y/src/windows/table_scroll.rs").replace("\r\n", "\n");
+    let win_scroll_tests = include_str!("../../../rune-a11y/src/windows/scroll_tests.rs").replace("\r\n", "\n");
+    let win_patterns = include_str!("../../../rune-a11y/src/windows/patterns.rs").replace("\r\n", "\n");
+    let win_com = include_str!("../../../rune-a11y/src/windows/com.rs").replace("\r\n", "\n");
+    let win_context = include_str!("../../../rune-a11y/src/windows/context.rs").replace("\r\n", "\n");
+    let win_adapter = include_str!("../../../rune-a11y/src/windows/adapter.rs").replace("\r\n", "\n");
+    let win_scroll = format!("{win_node}\n{win_table_scroll}\n{win_scroll_tests}\n{win_patterns}\n{win_com}");
     for needle in [
         "IScrollProvider",
         "UIA_ScrollPatternId",
@@ -769,28 +773,34 @@ fn vendored_macos_and_windows_adapters_expose_scroll_actions_and_pattern_with_pa
         "fn supports_horizontal_scroll_action(&self) -> bool",
         "fn supports_vertical_scroll_action(&self) -> bool",
         "let scale = view.max(span);",
-        "context.do_actions(requests);",
+        "context.submit_actions(tree, requests);",
         "two_axis_scroll_dispatches_single_atomic_batch_via_batch_handler",
         "scroll_view_size_avoids_finite_overflow",
         "set_scroll_percent_partial_handler_leaves_noscroll_axis_untouched",
-        "fn Scroll(&self, horizontal_amount: ScrollAmount, vertical_amount: ScrollAmount) -> Result<()>",
-        "fn SetScrollPercent(&self, horizontal_percent: f64, vertical_percent: f64) -> Result<()>",
+        "IScrollProviderVtbl",
+        "Scroll: unsafe extern \"system\" fn(*mut c_void, ScrollAmount, ScrollAmount) -> HResult,",
+        "SetScrollPercent: unsafe extern \"system\" fn(*mut c_void, f64, f64) -> HResult,",
+        "pub(crate) static VTBL_SCROLL: IScrollProviderVtbl = IScrollProviderVtbl {",
+        "Scroll: scroll_scroll,",
+        "SetScrollPercent: scroll_set_scroll_percent,",
+        "unsafe extern \"system\" fn scroll_scroll(\n    this: *mut c_void,\n    h: ScrollAmount,\n    v: ScrollAmount,\n) -> HResult {",
+        "unsafe extern \"system\" fn scroll_set_scroll_percent(this: *mut c_void, h: f64, v: f64) -> HResult {",
+        "pub(crate) fn scroll(\n        &self,\n        horizontal_amount: ScrollAmount,\n        vertical_amount: ScrollAmount,\n    ) -> ComResult<()> {",
+        "pub(crate) fn set_scroll_percent(\n        &self,\n        horizontal_percent: f64,\n        vertical_percent: f64,\n    ) -> ComResult<()> {",
     ] {
-        assert!(win_node.contains(needle), "vendor/accesskit_windows/src/node.rs missing `{needle}`");
-        assert!(win_patch.contains(needle), "vendor/accesskit_windows.patch missing `{needle}`");
+        assert!(win_scroll.contains(needle), "crates/rune-a11y/src/windows missing `{needle}`");
     }
     for needle in [
         "pub struct PartialScrollOffset",
-        "pub(crate) fn do_actions(&self, requests: Vec<ActionRequest>)",
+        "pub(crate) fn submit_actions(&self, tree: RwLockReadGuard<'_, A11yTree>, requests: Vec<ActionRequest>)",
+        "fn do_actions(&self, requests: Vec<ActionRequest>)",
     ] {
-        assert!(win_context.contains(needle), "vendor/accesskit_windows/src/context.rs missing `{needle}`");
-        assert!(win_patch.contains(needle), "vendor/accesskit_windows.patch missing `{needle}`");
+        assert!(win_context.contains(needle), "crates/rune-a11y/src/windows/context.rs missing `{needle}`");
     }
     for needle in [
         "pub fn with_scroll_offset_handler(",
         "pub fn with_action_batch_handler(",
     ] {
-        assert!(win_adapter.contains(needle), "vendor/accesskit_windows/src/adapter.rs missing `{needle}`");
-        assert!(win_patch.contains(needle), "vendor/accesskit_windows.patch missing `{needle}`");
+        assert!(win_adapter.contains(needle), "crates/rune-a11y/src/windows/adapter.rs missing `{needle}`");
     }
 }

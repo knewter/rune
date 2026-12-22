@@ -7,8 +7,8 @@ impl Source for Fake {
     fn take(&self, out: &mut Vec<Presented>) { out.append(&mut self.0.lock().unwrap()); }
 }
 
-fn written(out: &[u8]) -> Vec<serde_json::Value> {
-    String::from_utf8_lossy(out).lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+fn written(out: &[u8]) -> Vec<rune_json::Value> {
+    String::from_utf8_lossy(out).lines().map(|l| rune_json::parse_owned(l).unwrap()).collect()
 }
 
 #[test]
@@ -29,7 +29,7 @@ fn lines_wait_for_their_present_time_and_keep_their_order() {
     presents.push(r#"{"t":4"#.into(), Some(3), true, &mut out);
     let lines = written(&out);
     assert_eq!(lines.len(), 3, "frames 1–3 complete in order: {lines:?}");
-    assert_eq!(lines[0]["present_ms"], 25.0);
+    assert_eq!(lines[0]["present_ms"].as_f64(), Some(25.0));
     assert!(lines[0].get("present_dt_ms").is_none(), "the first present has no interval");
     assert_eq!(lines[1]["present_ms"], 33.333);
     assert_eq!(lines[1]["present_dt_ms"], 8.333);
@@ -64,7 +64,7 @@ fn idle_gaps_and_lost_presents_do_not_count_as_intervals() {
 /// Frames `(seq, continuous, present ms)` around a gap; `None` present: never reported.
 /// Returns the last line, which presented 508 ms in, right after the frame before it.
 #[allow(clippy::type_complexity)]
-fn after_gap(frames: &[(Option<u64>, bool, Option<Option<u64>>)]) -> serde_json::Value {
+fn after_gap(frames: &[(Option<u64>, bool, Option<Option<u64>>)]) -> rune_json::Value {
     let start = crate::time::now();
     let fake = Arc::new(Fake::default());
     let mut presents = Presents::new(fake.clone(), start);
@@ -102,7 +102,7 @@ fn a_present_that_never_came_breaks_the_interval() {
     let last = after_gap(&[(Some(1), true, None)]);
     assert!(last.get("present_dt_ms").is_none(), "{last}");
     // The interval still spans two presented frames drawn back to back.
-    assert_eq!(after_gap(&[(Some(1), true, Some(Some(500)))])["present_dt_ms"], 8.0);
+    assert_eq!(after_gap(&[(Some(1), true, Some(Some(500)))])["present_dt_ms"].as_f64(), Some(8.0));
 }
 
 const HEADER: &str = r#"{"type":"header","launch":"rune","width":480,"height":120,"hz":120.0,"scale":2,"clock":"wall"}"#;
@@ -121,7 +121,7 @@ fn summary_counts_bunched_and_missed_intervals_and_lag() {
         (58.0, Some(66.7), Some(8.4)),
     ];
     for (k, (target, present, dt)) in frames.into_iter().enumerate() {
-        let mut line = serde_json::json!({ "t": k, "n": 1, "target_ms": target });
+        let mut line = rune_json::json!({ "t": k, "n": 1, "target_ms": target });
         line["present_ms"] = present.into();
         if let Some(dt) = dt { line["present_dt_ms"] = dt.into(); }
         trace.push(line.to_string());
@@ -174,51 +174,90 @@ fn spread_uses_nearest_rank() {
 #[test]
 #[allow(unsafe_code)]
 fn kvo_observed_layer_hook_in_both_orders() {
-    use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
-    use objc2::{class, msg_send};
-    use objc2_foundation::{NSObject, NSString};
+    use std::ffi::CStr;
 
-    let key = NSString::from_str("probe");
-    let observer = NSObject::new();
+    use rune_objc::foundation::{NSKeyValueObservingOptions, NSObject};
+    use rune_objc::runtime::{Class, class_getName, object_getClass};
+    use rune_objc::{AnyObject, NSString, Retained, autoreleasepool};
 
-    // Order 1: LayerHook first, then KVO observes, hook drops, observer comes off, re-hook reuses class.
-    // SAFETY: live `NSObject` instances; KVO selectors match Foundation.
-    unsafe {
-        let below: Retained<AnyObject> = msg_send![class!(NSObject), new];
+    let _hook_lock = super::super::METAL_HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let isa_of = |obj: &NSObject| -> *const Class {
+        // SAFETY: `obj` is a live `NSObject`; `object_getClass` reads the real `isa` pointer
+        // rather than `-[NSObject class]`, which KVO (`NSKVONotifying_*`) overrides.
+        unsafe { object_getClass(obj.as_objc_ptr()) }
+    };
+    let class_name = |cls: *const Class| -> &'static [u8] {
+        // SAFETY: `cls` is a non-null registered Objective-C class returned by `object_getClass`.
+        unsafe { CStr::from_ptr(class_getName(cls)).to_bytes() }
+    };
+    let to_any = |obj: &Retained<NSObject>| -> Retained<AnyObject> {
+        // SAFETY: `NSObject` is an Objective-C object; `cast` preserves the `+1` retain count.
+        unsafe { obj.clone().cast::<AnyObject>() }
+    };
+
+    autoreleasepool(|| {
+        let key = NSString::from_str("probe");
+        let observer = NSObject::new();
+
+        // Order 1: LayerHook first, then KVO observes, hook drops, observer comes off, re-hook reuses class.
+        let below = NSObject::new();
         let log = Arc::new(metal::Log::untraced());
-        let hook = metal::LayerHook::hook_instance(below.clone(), log.clone()).expect("hook plain object");
-        let hooked_class = below.class();
-        assert!(hooked_class.name().to_bytes().starts_with(b"RunePresentTimed_"));
+        let hook =
+            metal::LayerHook::hook_instance(to_any(&below), log.clone()).expect("hook plain object");
+        let hooked_class = isa_of(&below);
+        assert!(class_name(hooked_class).starts_with(b"RunePresentTimed_"));
 
-        let _: () = msg_send![&*below, addObserver: &*observer, forKeyPath: &*key, options: 0usize, context: std::ptr::null_mut::<std::ffi::c_void>()];
-        let kvo_class = below.class();
-        assert!(kvo_class.name().to_bytes().starts_with(b"NSKVONotifying_"));
+        // SAFETY: live `NSObject` instances; observer is removed before either drops.
+        unsafe {
+            below.add_observer_for_key_path(
+                observer.as_any_object(),
+                &key,
+                NSKeyValueObservingOptions::empty(),
+                std::ptr::null_mut(),
+            );
+        }
+        let kvo_class = isa_of(&below);
+        assert!(class_name(kvo_class).starts_with(b"NSKVONotifying_"));
 
         drop(hook);
-        assert!(std::ptr::eq(below.class(), kvo_class), "dropping hook while KVO is on top leaves KVO intact");
-        let _: () = msg_send![&*below, removeObserver: &*observer, forKeyPath: &*key];
+        assert!(
+            std::ptr::eq(isa_of(&below), kvo_class),
+            "dropping hook while KVO is on top leaves KVO intact"
+        );
+        // SAFETY: `observer` was registered on `below` for `key` immediately above.
+        unsafe { below.remove_observer_for_key_path(observer.as_any_object(), &key) };
 
         // After KVO restores our leftover class, re-hooking reuses it rather than stacking a second one.
-        let again = metal::LayerHook::hook_instance(below.clone(), log).expect("re-hook leftover class");
-        assert!(std::ptr::eq(below.class(), hooked_class));
+        let again =
+            metal::LayerHook::hook_instance(to_any(&below), log).expect("re-hook leftover class");
+        assert!(std::ptr::eq(isa_of(&below), hooked_class));
         drop(again);
-        assert!(!below.class().name().to_bytes().starts_with(b"RunePresentTimed_"));
-    }
+        assert!(!class_name(isa_of(&below)).starts_with(b"RunePresentTimed_"));
 
-    // Order 2: KVO observes first, then LayerHook skips it, then observer comes off.
-    // SAFETY: live `NSObject` instances; KVO selectors match Foundation.
-    unsafe {
-        let above: Retained<AnyObject> = msg_send![class!(NSObject), new];
-        let _: () = msg_send![&*above, addObserver: &*observer, forKeyPath: &*key, options: 0usize, context: std::ptr::null_mut::<std::ffi::c_void>()];
-        let kvo_class = above.class();
-        assert!(kvo_class.name().to_bytes().starts_with(b"NSKVONotifying_"));
+        // Order 2: KVO observes first, then LayerHook skips it, then observer comes off.
+        let above = NSObject::new();
+        // SAFETY: live `NSObject` instances; observer is removed before either drops.
+        unsafe {
+            above.add_observer_for_key_path(
+                observer.as_any_object(),
+                &key,
+                NSKeyValueObservingOptions::empty(),
+                std::ptr::null_mut(),
+            );
+        }
+        let kvo_class = isa_of(&above);
+        assert!(class_name(kvo_class).starts_with(b"NSKVONotifying_"));
 
         let log = Arc::new(metal::Log::untraced());
-        assert!(metal::LayerHook::hook_instance(above.clone(), log).is_none(), "skip already KVO-observed object");
-        assert!(std::ptr::eq(above.class(), kvo_class), "KVO's class must stay on top");
-        let _: () = msg_send![&*above, removeObserver: &*observer, forKeyPath: &*key];
-    }
+        assert!(
+            metal::LayerHook::hook_instance(to_any(&above), log).is_none(),
+            "skip already KVO-observed object"
+        );
+        assert!(std::ptr::eq(isa_of(&above), kvo_class), "KVO's class must stay on top");
+        // SAFETY: `observer` was registered on `above` for `key` immediately above.
+        unsafe { above.remove_observer_for_key_path(observer.as_any_object(), &key) };
+    });
 }
 
 #[test]
@@ -345,6 +384,53 @@ fn metal_log_after_presented_active_records_and_clears_without_present_hook() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn metal_log_set_after_presented_inactive_preserves_unread_entries_until_drained_or_cleared() {
+    let _marks = crate::marks::test_scope();
+    let log = metal_log::Log::untraced();
+    let now = crate::time::now();
+
+    log.set_after_presented_active(true);
+    assert!(log.record_presented_with(1, 200.010, || (now, 200.0)));
+    assert!(log.record_presented_with(2, 200.020, || (now, 200.0)));
+
+    // Partial drain leaves seq 2 buffered for a not-yet-registered frame.
+    let mut out = Vec::new();
+    log.poll_and_watch_up_to_with(&mut out, true, 1, || (now, 200.0));
+    assert_eq!(out, vec![(1, Some(now + Duration::from_millis(10)))]);
+    out.clear();
+
+    // Deactivating turns watch and future buffering off immediately (so unrelated completions
+    // cannot keep waking the main loop) while preserving the already-buffered unread seq 2.
+    log.set_after_presented_active(false);
+    assert!(!log.callback_watching());
+    assert!(!log.record_presented_with(3, 200.030, || (now, 200.0)));
+
+    // The preserved unread seq 2 is still readable on the next poll, while seq 3 was ignored.
+    log.poll_and_watch_up_to_with(&mut out, false, 3, || (now, 200.0));
+    assert_eq!(out, vec![(2, Some(now + Duration::from_millis(20)))]);
+    out.clear();
+    assert!(!log.callback_watching());
+    assert!(!log.record_presented_with(4, 200.040, || (now, 200.0)));
+
+    // Explicit teardown clear discards unread entries and disables temporary buffering.
+    log.set_after_presented_active(true);
+    assert!(log.record_presented_with(5, 200.050, || (now, 200.0)));
+    log.clear_callbacks();
+    assert!(!log.callback_watching());
+    assert!(!log.record_presented_with(6, 200.060, || (now, 200.0)));
+    log.poll_and_watch_with(&mut out, false, || (now, 200.0));
+    assert!(out.is_empty());
+
+    // Permanent callback logs (`App::on_frame_presented`) ignore `clear_callbacks`.
+    let permanent = metal_log::Log::new(false, true);
+    assert!(!permanent.record_presented_with(1, 200.010, || (now, 200.0)));
+    permanent.clear_callbacks();
+    permanent.poll_and_watch_with(&mut out, false, || (now, 200.0));
+    assert_eq!(out, vec![(1, Some(now + Duration::from_millis(10)))]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn metal_log_zero_present_time_advances_landed_and_wakes_shadow_without_polluting_timing() {
     let _marks = crate::marks::test_scope();
     let log = metal_log::Log::new(false, true);
@@ -449,4 +535,162 @@ fn metal_log_tracks_scanout_cadence_and_gated_completed_present_times() {
     assert_eq!(sc.bunched_under_2ms, 1);
     assert_eq!(sc.missed_over_1p5x, 1);
     assert_eq!(sc.metal_skipped_drawables, 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn metal_log_poll_up_to_retains_unregistered_completions_for_next_drain() {
+    let _marks = crate::marks::test_scope();
+    let log = metal_log::Log::new(false, true);
+    let now = crate::time::now();
+
+    // Interleaved worker completions (including an out-of-order seq 3 arriving before seq 1 and 2).
+    assert!(!log.record_presented_with(3, 100.375, || (now, 100.0)));
+    assert!(!log.record_presented_with(1, 100.125, || (now, 100.0)));
+    assert!(!log.record_presented_with(2, 100.250, || (now, 100.0)));
+
+    // Below all buffered seqs: nothing drained, clock not called, watch flag still updated.
+    let mut out = Vec::new();
+    let mut clock_calls = 0usize;
+    log.poll_and_watch_up_to_with(&mut out, true, 0, || {
+        clock_calls += 1;
+        (now, 100.0)
+    });
+    assert!(out.is_empty());
+    assert_eq!(clock_calls, 0);
+    assert!(log.callback_watching());
+
+    // Drain up to registered seq 1: keeps 2 and 3 buffered for later passes.
+    log.poll_and_watch_up_to_with(&mut out, true, 1, || (now, 100.0));
+    assert_eq!(out, vec![(1, Some(now + Duration::from_millis(125)))]);
+    out.clear();
+
+    // Register seq 2 and drain: keeps 3 buffered.
+    log.poll_and_watch_up_to_with(&mut out, true, 2, || (now, 100.0));
+    assert_eq!(out, vec![(2, Some(now + Duration::from_millis(250)))]);
+    out.clear();
+
+    // Register seq 3 and drain with watch=false: delivers 3 and clears watch.
+    log.poll_and_watch_up_to_with(&mut out, false, 3, || (now, 100.0));
+    assert_eq!(out, vec![(3, Some(now + Duration::from_millis(375)))]);
+    assert!(!log.callback_watching());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn metal_log_gates_presented_handler_and_tracks_active_count() {
+    let _hook_lock = super::super::METAL_HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _marks = crate::marks::test_scope();
+    let base = metal_log::active_handlers();
+    let now = crate::time::now();
+    let log = metal_log::Log::untraced();
+
+    // Unhooked logs start armed (until first display) without incrementing `active_handlers`.
+    assert!(log.needs_handler());
+    assert!(!log.has_temporary_callbacks());
+    assert_eq!(metal_log::active_handlers(), base);
+
+    // Attaching a hook counts the armed log; a skipped launch frame keeps it armed.
+    log.attach_hook();
+    assert_eq!(metal_log::active_handlers(), base + 1);
+    assert!(!log.record_presented_with(1, 0.0, || (now, 100.0)));
+    assert!(log.needs_handler());
+    assert_eq!(metal_log::active_handlers(), base + 1);
+
+    // First displayed drawable disarms the log and clears its active-handler count.
+    assert!(!log.record_presented_with(2, 100.016, || (now, 100.0)));
+    assert!(!log.needs_handler());
+    assert_eq!(metal_log::active_handlers(), base);
+
+    // Each consumer flag keeps the handler armed until every active flag clears.
+    log.set_obs_active(true);
+    assert!(log.needs_handler());
+    assert_eq!(metal_log::active_handlers(), base + 1);
+    log.watch(true);
+    log.set_obs_active(false);
+    assert!(log.needs_handler());
+    log.watch(false);
+    assert!(!log.needs_handler());
+    assert_eq!(metal_log::active_handlers(), base);
+
+    log.watch_skip(true);
+    assert!(log.needs_handler());
+    log.watch_skip(false);
+    assert!(!log.needs_handler());
+
+    log.set_after_presented_active(true);
+    assert!(log.has_temporary_callbacks());
+    assert!(log.needs_handler());
+    log.set_after_presented_active(false);
+    assert!(!log.has_temporary_callbacks());
+    assert!(!log.needs_handler());
+
+    log.set_after_presented_active(true);
+    log.clear_callbacks();
+    assert!(!log.has_temporary_callbacks());
+    assert!(!log.needs_handler());
+
+    // Sustained FIFO burst detection follows `PresentDrain`'s 7/4 * hw_period threshold.
+    let p60 = Duration::from_nanos(16_666_666);
+    let t0 = now + Duration::from_millis(10);
+    log.note_fifo_acquire(Some(t0), Some(p60));
+    assert!(!log.needs_handler(), "first tick after idle is not a burst");
+    log.note_fifo_acquire(Some(t0), Some(p60));
+    assert!(!log.needs_handler(), "same-target reacquire preserves sparse state");
+    let t30 = t0 + Duration::from_nanos(33_333_333);
+    log.note_fifo_acquire(Some(t30), Some(p60));
+    assert!(!log.needs_handler(), "30 Hz ambient stays below 60 Hz burst rate");
+    let t_edge = t30 + Duration::from_nanos(29_166_665);
+    log.note_fifo_acquire(Some(t_edge), Some(p60));
+    assert!(!log.needs_handler(), "exact 7/4 * hw_period counts as a natural gap");
+    let t_burst = t_edge + p60;
+    log.note_fifo_acquire(Some(t_burst), Some(p60));
+    assert!(log.needs_handler(), "consecutive 60 Hz tick arms burst handler");
+    log.note_fifo_acquire(Some(t_burst), Some(p60));
+    assert!(log.needs_handler(), "same-target reacquire preserves burst state");
+    log.note_fifo_acquire(Some(t_burst + Duration::from_millis(40)), Some(p60));
+    assert!(!log.needs_handler(), "gap disarms burst handler");
+
+    let p120 = Duration::from_nanos(8_333_333);
+    let t_hi = t_burst + Duration::from_millis(100);
+    log.note_fifo_acquire(Some(t_hi), Some(p120));
+    log.note_fifo_acquire(Some(t_hi + p60), Some(p120));
+    assert!(!log.needs_handler(), "60 Hz step on 120 Hz display is a natural gap");
+    log.note_fifo_acquire(Some(t_hi + p60 + p120), Some(p120));
+    assert!(log.needs_handler(), "consecutive 120 Hz tick arms burst handler");
+    log.clear_pacing();
+    assert!(!log.needs_handler(), "clear_pacing disarms burst handler");
+
+    // Overlapping hooks on one log (e.g. surface replacement) stay balanced.
+    log.attach_hook();
+    assert_eq!(metal_log::active_handlers(), base);
+    log.watch(true);
+    assert_eq!(metal_log::active_handlers(), base + 2);
+    log.detach_hook();
+    assert_eq!(metal_log::active_handlers(), base + 1);
+    log.watch(false);
+    assert_eq!(metal_log::active_handlers(), base);
+    log.detach_hook();
+    assert_eq!(metal_log::active_handlers(), base);
+
+    // Permanent traced and callback logs remain armed after first display.
+    let traced = metal_log::Log::new(true, false);
+    assert!(!traced.record_presented_with(1, 100.016, || (now, 100.0)));
+    assert!(traced.needs_handler());
+
+    let permanent = metal_log::Log::new(false, true);
+    assert!(!permanent.record_presented_with(1, 100.016, || (now, 100.0)));
+    permanent.set_after_presented_active(false);
+    permanent.clear_callbacks();
+    assert!(!permanent.has_temporary_callbacks());
+    assert!(permanent.needs_handler());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_wake_main_signals_shared_source_from_any_thread() {
+    super::metal::wake_main();
+    std::thread::spawn(super::metal::wake_main)
+        .join()
+        .expect("wake_main from worker thread must not panic");
 }

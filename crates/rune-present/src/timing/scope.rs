@@ -4,13 +4,19 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::timing::encoded::{CompletedPresentTime, FrameEncoded, FramePacingCode, SavedAttempt};
-use crate::timing::fast_paths::FrameFastPaths;
-use crate::timing::gpu::{CompletedGpuTime, GpuMeta};
+mod slot;
+
+pub use self::slot::ObservationSlot;
+
+use crate::timing::build::{
+    LayerTargetAllocEvent, ObserverSession, PipelineBuildEvent, drain_background_events_for,
+    has_pending_background_events, unregister_observer,
+};
+use crate::timing::encoded::SavedAttempt;
 use crate::timing::stage::{
-    FrameGate, FrameObservation, FrameStage, FrameStageEvent, ObservationRegistration,
-    OnFrameObservation, OnFrameStage, OnWindowFocus, OnWindowKey, StageBoundary, WindowFocusEvent,
-    WindowKeyEvent, WindowObservability,
+    FrameGate, FrameObservation, FrameStage, FrameStageEvent, OnFrameObservation, OnFrameStage,
+    OnWindowFocus, OnWindowKey, StageBoundary, WindowFocusEvent, WindowKeyEvent,
+    WindowObservability,
 };
 use rune_core::time::Instant;
 
@@ -28,115 +34,9 @@ impl StageSlot {
     }
 }
 
-/// Shared handle to a window's gated `on_frame_observation_when` callback.
-#[derive(Clone)]
-pub struct ObservationSlot {
-    instance_id: u64,
-    gate: FrameGate,
-    hook: Rc<RefCell<Option<OnFrameObservation>>>,
-}
-
-impl ObservationSlot {
-    pub fn new(reg: ObservationRegistration) -> Self {
-        Self::with_instance(NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed), reg)
-    }
-
-    pub(super) fn with_instance(instance_id: u64, reg: ObservationRegistration) -> Self {
-        Self {
-            instance_id,
-            gate: reg.gate,
-            hook: Rc::new(RefCell::new(Some(reg.hook))),
-        }
-    }
-
-    #[inline]
-    pub fn gate(&self) -> &FrameGate {
-        &self.gate
-    }
-
-    fn deliver(&self, event: FrameObservation<'_>) {
-        self.deliver_with(event, false);
-    }
-
-    fn deliver_with(&self, event: FrameObservation<'_>, allow_active_frame: bool) {
-        let hook = self.hook.borrow_mut().take();
-        if let Some(hook) = hook {
-            struct Restore<'a>(
-                &'a RefCell<Option<OnFrameObservation>>,
-                Option<OnFrameObservation>,
-            );
-            impl Drop for Restore<'_> {
-                fn drop(&mut self) {
-                    if let Some(hook) = self.1.take() {
-                        *self.0.borrow_mut() = Some(hook);
-                    }
-                }
-            }
-            let mut restore = Restore(&self.hook, Some(hook));
-            if let Some(hook) = restore.1.as_mut() {
-                hook(event);
-            }
-            return;
-        }
-        let outer = SINK.with_borrow_mut(|cur| {
-            cur.take_if(|s| {
-                s.instance_id == self.instance_id
-                    && (allow_active_frame || s.seq.is_none())
-                    && s.obs_hook.is_some()
-            })
-        });
-        if let Some(sink) = outer {
-            ACTIVE.set(false);
-            OBS_ACTIVE.set(false);
-            let mut restore = RestoreSink(Some(sink));
-            if let Some(sink) = restore.0.as_mut()
-                && let Some(hook) = sink.obs_hook.as_mut()
-            {
-                hook(event);
-            }
-        }
-    }
-
-    /// Delivers `FrameObservation::FastPaths(snapshot)` outside any `RefCell` borrow, restoring
-    /// the callback even on panic.
-    pub fn deliver_fast_paths(&self, snapshot: &FrameFastPaths) {
-        self.deliver(FrameObservation::FastPaths(snapshot));
-    }
-
-    /// Delivers `FrameObservation::Encoded(frame)` outside any `RefCell` borrow, restoring the
-    /// callback even on panic. Handles synchronous redraws nested inside a same-window
-    /// `seq == None` scope where the closure is temporarily held in TLS `SINK`.
-    pub fn deliver_encoded(&self, frame: &FrameEncoded) {
-        self.deliver(FrameObservation::Encoded(frame));
-    }
-
-    /// Delivers `FrameObservation::GpuTime(completed)` outside any `RefCell` borrow, including
-    /// when invoked while this window's own `FrameStageScope` is open.
-    pub fn deliver_gpu_time(&self, completed: CompletedGpuTime) {
-        self.deliver_with(FrameObservation::GpuTime(completed), true);
-    }
-
-    /// Delivers `FrameObservation::GpuMeta(meta)` outside any `RefCell` borrow, including
-    /// when invoked while this window's own `FrameStageScope` is open.
-    pub fn deliver_gpu_meta(&self, meta: &GpuMeta) {
-        self.deliver_with(FrameObservation::GpuMeta(meta), true);
-    }
-
-    /// Delivers `FrameObservation::PresentedTime(completed)` outside any `RefCell` borrow,
-    /// including when invoked while this window's own `FrameStageScope` is open.
-    pub fn deliver_presented_time(&self, completed: CompletedPresentTime) {
-        self.deliver_with(FrameObservation::PresentedTime(completed), true);
-    }
-
-    /// Delivers `FrameObservation::GateSkip(code)` outside any `RefCell` borrow, including
-    /// when invoked while this window's own `FrameStageScope` is open.
-    pub fn deliver_gate_skip(&self, code: FramePacingCode) {
-        self.deliver_with(FrameObservation::GateSkip(code), true);
-    }
-}
-
 struct ActiveSink {
     instance_id: u64,
+    obs_epoch: Option<u64>,
     stage_hook: Option<OnFrameStage>,
     obs_hook: Option<OnFrameObservation>,
     window: Option<Rc<str>>,
@@ -144,7 +44,7 @@ struct ActiveSink {
     interrupted: bool,
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     static OBS_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static SINK: RefCell<Option<ActiveSink>> = const { RefCell::new(None) };
@@ -172,6 +72,14 @@ struct HostObservabilityInner {
     on_focus: Option<OnWindowFocus>,
 }
 
+impl Drop for HostObservabilityInner {
+    fn drop(&mut self) {
+        if self.obs.is_some() {
+            unregister_observer(self.instance_id);
+        }
+    }
+}
+
 /// Live per-window observability hooks owned by a window host.
 ///
 /// Cold hooks live behind `Option<Box<_>>` so ordinary windows without observability hooks pay
@@ -182,7 +90,8 @@ pub struct HostObservability(Option<Box<HostObservabilityInner>>);
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(core::mem::size_of::<HostObservability>() == 8);
-    assert!(core::mem::size_of::<StageScopeGuard>() == 8);
+    // Inline `StageScopeInner` avoids boxing unnested scopes; only nested `prev` is boxed.
+    assert!(core::mem::size_of::<StageScopeGuard>() == 32);
 };
 
 impl HostObservability {
@@ -228,6 +137,15 @@ impl HostObservability {
         self.0.as_deref().and_then(|inner| inner.obs.clone())
     }
 
+    /// Monotonic observer ID for this host when `on_frame_observation_when` is registered.
+    #[inline]
+    pub fn observer_id(&self) -> Option<u64> {
+        self.0
+            .as_deref()
+            .filter(|inner| inner.obs.is_some())
+            .map(|inner| inner.instance_id)
+    }
+
     /// Samples gate(s) once at redraw entry, latches encoded demand into `reports`, opens the
     /// thread-local stage scope for `reports.next_seq()`, and enters `FrameStage::Redraw`.
     #[inline]
@@ -237,9 +155,9 @@ impl HostObservability {
     ) -> FrameStageScope {
         let want_stage = self.want_stage();
         let obs_state = self.obs_slot().map(|slot| slot.gate.state());
-        let want_obs = obs_state.is_some_and(|(enabled, _)| enabled);
+        let obs_epoch = obs_state.and_then(|(enabled, epoch)| enabled.then_some(epoch));
         let saved_attempt = reports.begin_attempt(obs_state);
-        let scope = self.scope_stages_with(reports.next_seq(), want_stage, want_obs);
+        let scope = self.scope_stages_with(reports.next_seq(), want_stage, obs_epoch);
         let redraw = StageGuard::enter(FrameStage::Redraw);
         FrameStageScope {
             redraw,
@@ -253,8 +171,11 @@ impl HostObservability {
     #[inline]
     pub fn scope_stages(&self, seq: Option<u64>) -> StageScopeGuard {
         let want_stage = self.want_stage();
-        let want_obs = self.obs_slot().is_some_and(|slot| slot.gate.enabled());
-        self.scope_stages_with(seq, want_stage, want_obs)
+        let obs_epoch = self.obs_slot().and_then(|slot| {
+            let (enabled, epoch) = slot.gate.state();
+            enabled.then_some(epoch)
+        });
+        self.scope_stages_with(seq, want_stage, obs_epoch)
     }
 
     #[inline]
@@ -273,12 +194,12 @@ impl HostObservability {
         &self,
         seq: Option<u64>,
         want_stage: bool,
-        want_obs: bool,
+        obs_epoch: Option<u64>,
     ) -> StageScopeGuard {
-        if !want_stage && !want_obs && !ACTIVE.get() {
+        if !want_stage && obs_epoch.is_none() && !ACTIVE.get() {
             return StageScopeGuard(None);
         }
-        self.scope_stages_slow(seq, want_stage, want_obs)
+        self.scope_stages_slow(seq, want_stage, obs_epoch)
     }
 
     #[cold]
@@ -287,8 +208,9 @@ impl HostObservability {
         &self,
         seq: Option<u64>,
         want_stage: bool,
-        want_obs: bool,
+        obs_epoch: Option<u64>,
     ) -> StageScopeGuard {
+        let want_obs = obs_epoch.is_some();
         let prev = SINK.with_borrow_mut(Option::take);
         ACTIVE.set(false);
         OBS_ACTIVE.set(false);
@@ -303,14 +225,14 @@ impl HostObservability {
                         borrow_or_lend(want_stage, &mut outer.stage_hook, stage_slot_ref);
                     let (obs_hook, obs_slot, return_obs_to_prev) =
                         borrow_or_lend(want_obs, &mut outer.obs_hook, obs_slot_ref);
-                    self.install_if_any(stage_hook, obs_hook, seq);
-                    return StageScopeGuard(Some(Box::new(StageScopeInner {
+                    self.install_if_any(stage_hook, obs_hook, obs_epoch, seq);
+                    return StageScopeGuard(Some(StageScopeInner {
                         stage_slot,
                         obs_slot,
                         return_stage_to_prev,
                         return_obs_to_prev,
-                        prev: Some(outer),
-                    })));
+                        prev: Some(Box::new(outer)),
+                    }));
                 }
                 StageScopeGuard::lend(None, None, Some(notify_interrupted(outer)))
             }
@@ -318,7 +240,7 @@ impl HostObservability {
                 let prev = prev.map(notify_interrupted);
                 let (stage_hook, stage_slot) = take_slot(want_stage, stage_slot_ref);
                 let (obs_hook, obs_slot) = take_slot(want_obs, obs_slot_ref);
-                if !self.install_if_any(stage_hook, obs_hook, seq) && prev.is_none() {
+                if !self.install_if_any(stage_hook, obs_hook, obs_epoch, seq) && prev.is_none() {
                     return StageScopeGuard(None);
                 }
                 StageScopeGuard::lend(stage_slot, obs_slot, prev)
@@ -330,6 +252,7 @@ impl HostObservability {
         &self,
         stage_hook: Option<OnFrameStage>,
         obs_hook: Option<OnFrameObservation>,
+        obs_epoch: Option<u64>,
         seq: Option<u64>,
     ) -> bool {
         let any = stage_hook.is_some() || obs_hook.is_some();
@@ -340,6 +263,7 @@ impl HostObservability {
         SINK.with_borrow_mut(|cur| {
             *cur = Some(ActiveSink {
                 instance_id: inner.instance_id,
+                obs_epoch: obs_epoch.filter(|_| has_obs),
                 stage_hook,
                 obs_hook,
                 window: inner.window.clone(),
@@ -459,12 +383,12 @@ struct StageScopeInner {
     obs_slot: Option<Rc<RefCell<Option<OnFrameObservation>>>>,
     return_stage_to_prev: bool,
     return_obs_to_prev: bool,
-    prev: Option<ActiveSink>,
+    prev: Option<Box<ActiveSink>>,
 }
 
 /// RAII guard restoring the thread-local stage hook and returning borrowed hooks even on panic.
 #[must_use]
-pub struct StageScopeGuard(Option<Box<StageScopeInner>>);
+pub struct StageScopeGuard(Option<StageScopeInner>);
 
 impl StageScopeGuard {
     /// Guard returning lent `stage_slot`/`obs_slot` hooks to their owners and restoring `prev`.
@@ -473,48 +397,73 @@ impl StageScopeGuard {
         obs_slot: Option<HookSlot<OnFrameObservation>>,
         prev: Option<ActiveSink>,
     ) -> Self {
-        Self(Some(Box::new(StageScopeInner {
+        Self(Some(StageScopeInner {
             stage_slot,
             obs_slot,
             return_stage_to_prev: false,
             return_obs_to_prev: false,
-            prev,
-        })))
+            prev: prev.map(Box::new),
+        }))
     }
 }
 
-impl Drop for StageScopeGuard {
+struct RestoreScopeOnExit {
+    inner: StageScopeInner,
+    sink: Option<ActiveSink>,
+}
+
+impl Drop for RestoreScopeOnExit {
     fn drop(&mut self) {
-        let Some(mut inner) = self.0.take() else {
-            return;
-        };
-        let current = SINK.with_borrow_mut(Option::take);
-        if let Some(mut sink) = current {
-            if inner.return_stage_to_prev
-                && let Some(prev) = inner.prev.as_mut()
+        if let Some(mut sink) = self.sink.take() {
+            if self.inner.return_stage_to_prev
+                && let Some(prev) = self.inner.prev.as_mut()
             {
                 prev.stage_hook = sink.stage_hook.take();
-            } else if let Some(slot) = inner.stage_slot.take()
+            } else if let Some(slot) = self.inner.stage_slot.take()
                 && let Some(hook) = sink.stage_hook.take()
             {
                 *slot.borrow_mut() = Some(hook);
             }
-            if inner.return_obs_to_prev
-                && let Some(prev) = inner.prev.as_mut()
+            if self.inner.return_obs_to_prev
+                && let Some(prev) = self.inner.prev.as_mut()
             {
                 prev.obs_hook = sink.obs_hook.take();
-            } else if let Some(slot) = inner.obs_slot.take()
+            } else if let Some(slot) = self.inner.obs_slot.take()
                 && let Some(hook) = sink.obs_hook.take()
             {
                 *slot.borrow_mut() = Some(hook);
             }
         }
-        let prev = inner.prev.take();
+        let prev = self.inner.prev.take().map(|prev| *prev);
         let has_prev = prev.is_some();
         let has_obs = prev.as_ref().is_some_and(|s| s.obs_hook.is_some());
         SINK.with_borrow_mut(|cur| *cur = prev);
         ACTIVE.set(has_prev);
         OBS_ACTIVE.set(has_obs);
+    }
+}
+
+impl Drop for StageScopeGuard {
+    fn drop(&mut self) {
+        let Some(inner) = self.0.take() else {
+            return;
+        };
+        let current = SINK.with_borrow_mut(Option::take);
+        ACTIVE.set(false);
+        OBS_ACTIVE.set(false);
+        let mut restore = RestoreScopeOnExit {
+            inner,
+            sink: current,
+        };
+        if !std::thread::panicking()
+            && has_pending_background_events()
+            && let Some(sink) = restore.sink.as_mut()
+            && sink.seq.is_some()
+            && let Some(epoch) = sink.obs_epoch
+            && let Some(obs) = sink.obs_hook.as_mut()
+        {
+            drain_background_events_for(sink.instance_id, epoch, |ev| obs(ev));
+        }
     }
 }
 
@@ -550,6 +499,89 @@ pub fn active() -> bool {
 #[inline(always)]
 pub fn obs_active() -> bool {
     OBS_ACTIVE.get()
+}
+
+/// Returns the active UI-thread observer's monotonic ID when an observation scope is open on this
+/// thread, or `None` after one TLS `bool` load when inactive.
+#[inline(always)]
+pub fn current_observer_id() -> Option<u64> {
+    if !OBS_ACTIVE.get() {
+        return None;
+    }
+    SINK.with_borrow(|s| s.as_ref().map(|sink| sink.instance_id))
+}
+
+/// Returns the active UI-thread observer's `(observer_id, epoch)` session when an observation
+/// scope is open on this thread, or `None` after one TLS `bool` load when inactive.
+#[inline(always)]
+pub fn current_observer_session() -> Option<ObserverSession> {
+    if !OBS_ACTIVE.get() {
+        return None;
+    }
+    SINK.with_borrow(|s| {
+        s.as_ref().and_then(|sink| {
+            sink.obs_epoch.map(|epoch| ObserverSession {
+                observer_id: sink.instance_id,
+                epoch,
+            })
+        })
+    })
+}
+
+/// Emits `FrameObservation::PipelineBuilt` to the active UI-thread observation sink when one
+/// is open on this thread. Costs one TLS `bool` load when inactive.
+#[inline(always)]
+pub fn emit_pipeline_built(event: PipelineBuildEvent) {
+    if OBS_ACTIVE.get() {
+        emit_pipeline_built_slow(event);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn emit_pipeline_built_slow(mut event: PipelineBuildEvent) {
+    let Some(sink) = SINK.with_borrow_mut(Option::take) else {
+        return;
+    };
+    ACTIVE.set(false);
+    OBS_ACTIVE.set(false);
+    if event.seq.is_none() && !event.warm_thread {
+        event.seq = sink.seq;
+    }
+    let mut restore = RestoreSink(Some(sink));
+    if let Some(sink) = restore.0.as_mut()
+        && let Some(obs) = sink.obs_hook.as_mut()
+    {
+        obs(FrameObservation::PipelineBuilt(&event));
+    }
+}
+
+/// Emits `FrameObservation::LayerTargetAllocated` to the active UI-thread observation sink
+/// when one is open on this thread. Costs one TLS `bool` load when inactive.
+#[inline(always)]
+pub fn emit_layer_target_allocated(event: LayerTargetAllocEvent) {
+    if OBS_ACTIVE.get() {
+        emit_layer_target_allocated_slow(event);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn emit_layer_target_allocated_slow(mut event: LayerTargetAllocEvent) {
+    let Some(sink) = SINK.with_borrow_mut(Option::take) else {
+        return;
+    };
+    ACTIVE.set(false);
+    OBS_ACTIVE.set(false);
+    if event.seq.is_none() {
+        event.seq = sink.seq;
+    }
+    let mut restore = RestoreSink(Some(sink));
+    if let Some(sink) = restore.0.as_mut()
+        && let Some(obs) = sink.obs_hook.as_mut()
+    {
+        obs(FrameObservation::LayerTargetAllocated(&event));
+    }
 }
 
 #[inline(always)]
@@ -610,5 +642,134 @@ impl Drop for StageGuard {
     #[inline(always)]
     fn drop(&mut self) {
         self.end();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::timing::stage::StageRegistration;
+
+    type StageLog = Rc<RefCell<Vec<(FrameStage, StageBoundary, Option<u64>)>>>;
+
+    fn make_obs(name: &str) -> (HostObservability, StageLog) {
+        let log: StageLog = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&log);
+        let obs = HostObservability::new(
+            WindowObservability {
+                on_frame_stage: Some(StageRegistration {
+                    gate: None,
+                    hook: Box::new(move |ev| {
+                        sink.borrow_mut().push((ev.stage(), ev.boundary(), ev.seq()));
+                    }),
+                }),
+                ..Default::default()
+            },
+            Some(name),
+        );
+        (obs, log)
+    }
+
+    #[test]
+    fn stage_scope_guard_unnested_and_nested_restore_hooks() {
+        let (obs_a, log_a) = make_obs("a");
+        let (obs_b, log_b) = make_obs("b");
+
+        let idle = HostObservability::default().scope_stages(None);
+        assert!(idle.0.is_none());
+        assert!(!active());
+        drop(idle);
+
+        // Unnested scope keeps `prev == None` (no boxed `ActiveSink`) and returns its hook on drop.
+        {
+            let guard = obs_a.scope_stages(Some(1));
+            assert!(active());
+            assert!(guard.0.as_ref().is_some_and(|inner| inner.prev.is_none()));
+            let _stage = StageGuard::enter(FrameStage::Redraw);
+        }
+        assert!(!active());
+
+        // Same-window (`None` -> `Some(2)`) and cross-window nesting restore outer sinks in order.
+        {
+            let outer = obs_a.scope_stages(None);
+            assert!(outer.0.as_ref().is_some_and(|inner| inner.prev.is_none()));
+            {
+                let inner = obs_a.scope_stages(Some(2));
+                assert!(inner.0.as_ref().is_some_and(|i| i.prev.is_some()));
+                {
+                    let cross = obs_b.scope_stages(Some(3));
+                    assert!(cross.0.as_ref().is_some_and(|i| i.prev.is_some()));
+                    let _s = StageGuard::enter(FrameStage::A11y);
+                }
+                let _s = StageGuard::enter(FrameStage::Redraw);
+            }
+            let _s = StageGuard::enter(FrameStage::A11y);
+        }
+        assert!(!active());
+        assert!(!obs_active());
+
+        assert_eq!(
+            *log_a.borrow(),
+            vec![
+                (FrameStage::Redraw, StageBoundary::Begin, Some(1)),
+                (FrameStage::Redraw, StageBoundary::End, Some(1)),
+                (FrameStage::Redraw, StageBoundary::Begin, Some(2)),
+                (FrameStage::Redraw, StageBoundary::End, Some(2)),
+                (FrameStage::A11y, StageBoundary::Begin, None),
+                (FrameStage::A11y, StageBoundary::End, None),
+            ],
+        );
+        assert_eq!(
+            *log_b.borrow(),
+            vec![
+                (FrameStage::A11y, StageBoundary::Begin, Some(3)),
+                (FrameStage::A11y, StageBoundary::End, Some(3)),
+            ],
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn stage_scope_guard_restores_outer_and_hooks_on_panic_unwind() {
+        let (obs_a, log_a) = make_obs("a");
+        let (obs_b, log_b) = make_obs("b");
+
+        {
+            let _outer = obs_a.scope_stages(None);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _same = obs_a.scope_stages(Some(7));
+                let _cross = obs_b.scope_stages(Some(8));
+                let _stage = StageGuard::enter(FrameStage::A11y);
+                panic!("unwind inner scope");
+            }));
+            assert!(res.is_err());
+            assert!(active());
+            let _after = StageGuard::enter(FrameStage::Redraw);
+        }
+        assert!(!active());
+
+        // Both hosts' hooks were returned cleanly and remain usable after unwind.
+        {
+            let _reuse_b = obs_b.scope_stages(Some(9));
+            let _stage = StageGuard::enter(FrameStage::Redraw);
+        }
+        assert!(!active());
+
+        assert_eq!(
+            *log_a.borrow(),
+            vec![
+                (FrameStage::Redraw, StageBoundary::Begin, None),
+                (FrameStage::Redraw, StageBoundary::End, None),
+            ],
+        );
+        assert_eq!(
+            *log_b.borrow(),
+            vec![
+                (FrameStage::A11y, StageBoundary::Begin, Some(8)),
+                (FrameStage::A11y, StageBoundary::End, Some(8)),
+                (FrameStage::Redraw, StageBoundary::Begin, Some(9)),
+                (FrameStage::Redraw, StageBoundary::End, Some(9)),
+            ],
+        );
     }
 }

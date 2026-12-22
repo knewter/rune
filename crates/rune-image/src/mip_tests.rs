@@ -5,8 +5,6 @@ use std::cell::Cell;
 
 use super::*;
 
-// The crate's `image` module shadows the `image` crate that `use super::*` brings in.
-use ::image;
 use rune_core::color::{srgb_decode, srgb_encode};
 
 struct Counting;
@@ -206,12 +204,9 @@ fn downsample_rgb_to_rgba_and_decode_scaled_avoid_full_size_rgba_allocation() {
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
-        use image::ImageEncoder;
         // Encode a 1024x1024 opaque RGB8 JPEG (3 MiB RGB8; expanding to RGBA8 alongside it would
         // spike peak live heap past 7 MiB).
-        let mut jpeg = Vec::new();
-        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85);
-        enc.write_image(&rgb, w, h, image::ExtendedColorType::Rgb8).unwrap();
+        let jpeg = crate::test_fixtures::encode_jpeg_rgb(w, h, &rgb, 85, None);
 
         let (dec, scaled_peak) = peak(|| decode_scaled(&jpeg, 64).unwrap());
         assert_eq!((dec.mips[0].width, dec.mips[0].height), (64, 64));
@@ -226,14 +221,8 @@ fn downsample_rgb_to_rgba_and_decode_scaled_avoid_full_size_rgba_allocation() {
         let (pw, ph) = (64u32, 48u32);
         let small_rgb = synthetic_rgb(pw, ph);
         let small_rgba: Vec<u8> = small_rgb.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
-        let mut rgb_png = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut rgb_png)
-            .write_image(&small_rgb, pw, ph, image::ExtendedColorType::Rgb8)
-            .unwrap();
-        let mut rgba_png = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut rgba_png)
-            .write_image(&small_rgba, pw, ph, image::ExtendedColorType::Rgba8)
-            .unwrap();
+        let rgb_png = crate::test_fixtures::encode_png_rgb(pw, ph, &small_rgb, None);
+        let rgba_png = crate::test_fixtures::encode_png_rgba(pw, ph, &small_rgba, None);
         let from_rgb = decode_scaled(&rgb_png, 20).unwrap();
         let from_rgba = decode_scaled(&rgba_png, 20).unwrap();
         assert_eq!((from_rgb.mips[0].width, from_rgb.mips[0].height), (from_rgba.mips[0].width, from_rgba.mips[0].height));
@@ -422,6 +411,7 @@ fn image_mip_accessors_zero_copy_selection_gamut_and_lifecycle() {
     let (gate_tx, gate_rx) = mpsc::channel();
     let pending = cache.request(
         [0x61; 32],
+        crate::cache::SvgFontSnapshot::empty(),
         Input::Gated(Box::new(Input::Rgba(4, 4, Arc::from(vec![255u8; 4 * 4 * 4]))), gate_rx),
     );
     assert_eq!(pending.mip_count(), 0);
@@ -521,10 +511,7 @@ fn image_mip_accessors_zero_copy_selection_gamut_and_lifecycle() {
 
     // Display P3 cICP PNG: with_mip preserves raw P3 primaries, mip_to_rgba converts to clamped sRGB.
     let p3_pixel = [200u8, 120, 60, 255];
-    let mut png = Vec::new();
-    ::image::RgbaImage::from_pixel(4, 4, ::image::Rgba(p3_pixel))
-        .write_to(&mut std::io::Cursor::new(&mut png), ::image::ImageFormat::Png)
-        .unwrap();
+    let png = crate::test_fixtures::encode_png_solid(4, 4, p3_pixel);
     let ihdr_len = u32::from_be_bytes(png[8..12].try_into().unwrap()) as usize;
     let split = 8 + 12 + ihdr_len;
     let cicp = [12u8, 13, 0, 1];
@@ -566,19 +553,12 @@ fn image_mip_accessors_zero_copy_selection_gamut_and_lifecycle() {
     }
 
     // Animated GIF: mip accessors inspect frame 0's mip chain.
-    let mut gif = Vec::new();
-    {
-        let mut enc = ::image::codecs::gif::GifEncoder::new(&mut gif);
-        let delay = ::image::Delay::from_numer_denom_ms(100, 1);
-        enc.encode_frame(::image::Frame::from_parts(
-            ::image::RgbaImage::from_pixel(4, 4, ::image::Rgba([255, 0, 0, 255])),
-            0, 0, delay,
-        )).unwrap();
-        enc.encode_frame(::image::Frame::from_parts(
-            ::image::RgbaImage::from_pixel(4, 4, ::image::Rgba([0, 0, 255, 255])),
-            0, 0, delay,
-        )).unwrap();
-    }
+    let gif = crate::test_fixtures::encode_gif_solid_frames(
+        4,
+        4,
+        &[([255, 0, 0, 255], 100), ([0, 0, 255, 255], 100)],
+        false,
+    );
     let anim = cache.load(gif);
     assert_eq!(anim.wait(), Ok([4, 4]));
     assert!(anim.is_animated());
@@ -928,4 +908,80 @@ fn fixed_point_high_ratio_and_dyadic_linear_u16_avoid_periodic_and_srgb_rounding
         got_pop_rgba.iter().zip(&ref_pop).all(|(a, b)| a.abs_diff(*b) <= 1),
         "16x16 popcount(x) -> 1x1 drifted: got {got_pop_rgba:?}, ref {ref_pop:?}",
     );
+}
+
+#[test]
+fn mip_chain_bytes_public_edge_cases() {
+    assert_eq!(crate::mip_chain_bytes(0, 64), 0);
+    assert_eq!(crate::mip_chain_bytes(64, 0), 0);
+    assert_eq!(crate::mip_chain_bytes(0, 0), 0);
+    assert_eq!(crate::mip_chain_bytes(1, 1), 4);
+    assert_eq!(crate::mip_chain_bytes(4, 2), (4 * 2 + 2 + 1) * 4);
+    assert_eq!(crate::mip_chain_bytes(5, 3), (5 * 3 + 2 + 1) * 4);
+    assert_eq!(crate::mip_chain_bytes(128, 128), mips::mip_chain_bytes(128, 128));
+    assert_eq!(crate::mip_chain_bytes(u32::MAX, u32::MAX), usize::MAX);
+}
+
+#[test]
+fn mip_chain_from_owned_and_premul_readback_match_borrowed_paths() {
+    let (w, h) = (32u32, 32u32);
+    let mut src = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let a = if (x + y) % 5 == 0 { 0 } else if (x + y) % 3 == 0 { 255 } else { ((x * 7 + y * 5) % 253 + 1) as u8 };
+            src.extend_from_slice(&[((x * 8) & 255) as u8, ((y * 8) & 255) as u8, 180, a]);
+        }
+    }
+    let borrowed = mips::mip_chain_with_options_alive(
+        w, h, &src, Some([16.0, 16.0]), crate::ColorGamut::Srgb, true, &|| true,
+    ).unwrap().unwrap();
+    let owned = mips::mip_chain_from_owned_alive(
+        w, h, src.clone(), Some([16.0, 16.0]), crate::ColorGamut::Srgb, true, &|| true,
+    ).unwrap().unwrap();
+    assert_eq!(borrowed.opaque, owned.opaque);
+    assert_eq!(borrowed.mips.first().unwrap().pixels, owned.mips.first().unwrap().pixels);
+
+    // Direct linear-premul readback downsampling matches the replaced straight-alpha round-trip
+    // (mip0 -> straight_rgba_for_gamut -> downsample_rgba_to) within ±2 LSB without a full-res copy.
+    let (rw, rh, direct) = crate::readback::decoded_to_rgba(&owned).expect("readback");
+    assert_eq!((rw, rh), (16, 16));
+    let straight_mip0 = mips::straight_rgba_for_gamut(&owned.mips.first().unwrap().pixels, crate::ColorGamut::Srgb);
+    let (_, _, reference) = mips::downsample_rgba_to(w, h, straight_mip0, 16, 16).unwrap();
+    for (i, (a, b)) in direct.iter().zip(&reference).enumerate() {
+        assert!(a.abs_diff(*b) <= 2, "channel {i}: direct={a}, ref={b}");
+    }
+}
+
+#[test]
+fn halve_2x2_preserves_prefix_and_emits_zero_for_transparent_cells() {
+    let mut src = Vec::with_capacity(8 * 8 * 4);
+    for y in 0..8u32 { for x in 0..8u32 {
+        let px = match y {
+            0 | 1 => [255, 0, 0, 255],
+            2 | 3 if x >= 4 && x % 2 == 0 && y == 2 => [255, 128, 64, 1],
+            2 | 3 => [255, 255, 255, 0],
+            4 if x < 2 => [255, 255, 255, 1],
+            6 | 7 if x >= 4 => [0, 0, 255, 255],
+            _ => [0, 0, 0, 0],
+        };
+        src.extend_from_slice(&px);
+    }}
+    let Ok(whole) = mip_chain(8, 8, &src) else { panic!("mip_chain failed"); };
+    let Ok(mut steps) = mips::MipSteps::new(8, 8, &src) else { panic!("MipSteps failed"); };
+    while !steps.step(1) {}
+    let sliced = steps.finish().mips;
+    for lv in 0..whole.mips.len() { assert_eq!(sliced[lv].pixels.as_ref(), whole.mips[lv].pixels.as_ref(), "lv {lv}"); }
+    assert!(sliced[1].pixels[..16].as_chunks::<4>().0.iter().all(|&p| p == [255, 0, 0, 255]));
+    assert!(sliced[1].pixels[16..32].iter().all(|&b| b == 0));
+    assert_eq!(&sliced[2].pixels[8..12], &[0, 0, 0, 0]);
+    assert!(sliced[2].pixels[15] > 0);
+    // 4x68 -> 2x34 crosses build_sub_mips's 32-row slice boundary with a non-empty `out` prefix.
+    let mut base_px = vec![0u8; 4 * 68 * 4];
+    base_px[..4 * 64 * 4].as_chunks_mut::<4>().0.fill([0, 255, 0, 255]);
+    base_px[4 * 64 * 4..].as_chunks_mut::<4>().0.fill([255, 255, 255, 0]);
+    base_px[4 * 64 * 4..4 * 64 * 4 + 4].copy_from_slice(&[200, 100, 50, 1]);
+    let sub = mips::build_sub_mips(&Mip { width: 4, height: 68, pixels: base_px.into_boxed_slice() });
+    assert_eq!((sub[0].width, sub[0].height, sub[0].pixels.len()), (2, 34, 2 * 34 * 4));
+    assert!(sub[0].pixels[..32 * 2 * 4].as_chunks::<4>().0.iter().all(|&p| p == [0, 255, 0, 255]));
+    assert!(sub[0].pixels[32 * 2 * 4..].iter().all(|&b| b == 0));
 }

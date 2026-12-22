@@ -1,6 +1,8 @@
 //! Pure geometry, port anchor calculation, Bézier/step routing, and distance hit-testing.
 
-use rune::{Color, LineCap, Path, Shape};
+use std::collections::HashMap;
+
+use rune::Path;
 
 use super::types::{
     EdgeStyle, GraphNode, GraphNodeId, GraphPortId, PortEndpoint, PortSide, PortSpec,
@@ -64,6 +66,52 @@ pub fn port_local_anchor(node: &GraphNode, port_id: &GraphPortId) -> Option<[f32
     port_local_anchor_for_size(node, node.size, port_id)
 }
 
+const INLINE_PORT_DEDUP_LIMIT: usize = 8;
+
+#[inline]
+fn port_side_index(side: PortSide) -> usize {
+    match side {
+        PortSide::Left => 0,
+        PortSide::Right => 1,
+        PortSide::Top => 2,
+        PortSide::Bottom => 3,
+    }
+}
+
+#[inline]
+fn port_anchor_from_slot(
+    side: PortSide,
+    offset: Option<f32>,
+    index_on_side: usize,
+    same_side_count: usize,
+    size: [f32; 2],
+) -> [f32; 2] {
+    let [w, h] = size;
+    let fraction = if let Some(explicit) = offset.filter(|v| v.is_finite()) {
+        explicit.clamp(0.0, 1.0)
+    } else if same_side_count == 0 {
+        0.5
+    } else {
+        // Keep auto-placed side ports below the header strip on Left/Right for balanced cards.
+        let raw = (index_on_side as f32 + 1.0) / (same_side_count as f32 + 1.0);
+        match side {
+            PortSide::Left | PortSide::Right if h >= 72.0 => {
+                let top_pad = 36.0 / h;
+                let bottom_pad = 10.0 / h;
+                let span = (1.0 - top_pad - bottom_pad).max(0.15);
+                (top_pad + raw * span).clamp(0.08, 0.92)
+            }
+            _ => raw,
+        }
+    };
+    match side {
+        PortSide::Left => [0.0, h * fraction],
+        PortSide::Right => [w, h * fraction],
+        PortSide::Top => [w * fraction, 0.0],
+        PortSide::Bottom => [w * fraction, h],
+    }
+}
+
 /// Like [`port_local_anchor`], using an explicit `size` (such as a group's live refitted size).
 pub(crate) fn port_local_anchor_for_size(
     node: &GraphNode,
@@ -71,43 +119,86 @@ pub(crate) fn port_local_anchor_for_size(
     port_id: &GraphPortId,
 ) -> Option<[f32; 2]> {
     let spec = node.find_port(port_id)?;
-    let [w, h] = size;
-    let fraction = if let Some(explicit) = spec.offset {
-        explicit.clamp(0.0, 1.0)
-    } else {
-        let mut same_side_count = 0usize;
-        let mut index_on_side = 0usize;
+    let mut same_side_count = 0usize;
+    let mut index_on_side = 0usize;
+    if spec.offset.is_none_or(|v| !v.is_finite()) {
         for p in &node.ports {
-            if p.side == spec.side && p.offset.is_none() {
+            if p.side == spec.side && p.offset.is_none_or(|v| !v.is_finite()) {
                 if &p.id == port_id {
                     index_on_side = same_side_count;
                 }
                 same_side_count += 1;
             }
         }
-        if same_side_count == 0 {
-            0.5
-        } else {
-            // Keep auto-placed side ports below the header strip on Left/Right for balanced cards.
-            let raw = (index_on_side as f32 + 1.0) / (same_side_count as f32 + 1.0);
-            match spec.side {
-                PortSide::Left | PortSide::Right if h >= 72.0 => {
-                    let top_pad = 36.0 / h;
-                    let bottom_pad = 10.0 / h;
-                    let span = (1.0 - top_pad - bottom_pad).max(0.15);
-                    (top_pad + raw * span).clamp(0.08, 0.92)
-                }
-                _ => raw,
+    }
+    Some(port_anchor_from_slot(spec.side, spec.offset, index_on_side, same_side_count, size))
+}
+
+/// Visits every port in `ports` with its local anchor `[x, y]` for `size`, matching
+/// [`port_local_anchor_for_size`] (including first-spec / last-auto-slot parity on duplicate IDs)
+/// in O(P) time while avoiding heap allocation when `ports.len() <= INLINE_PORT_DEDUP_LIMIT` and
+/// IDs are unique.
+pub(super) fn for_each_port_anchor<'a>(
+    ports: &'a [PortSpec],
+    size: [f32; 2],
+    scratch: &mut HashMap<&'a GraphPortId, (&'a PortSpec, usize)>,
+    mut visit: impl FnMut(&'a PortSpec, [f32; 2]),
+) {
+    if ports.is_empty() {
+        return;
+    }
+    let use_map = ports.len() > INLINE_PORT_DEDUP_LIMIT
+        || (0..ports.len()).any(|i| ports[i + 1..].iter().any(|q| q.id == ports[i].id));
+    let mut totals = [0usize; 4];
+    let mut has_dups = false;
+    if use_map {
+        scratch.clear();
+        for port in ports {
+            let is_auto = port.offset.is_none_or(|v| !v.is_finite());
+            let side_idx = port_side_index(port.side);
+            let slot = totals[side_idx];
+            scratch
+                .entry(&port.id)
+                .and_modify(|(first, idx)| {
+                    has_dups = true;
+                    if is_auto
+                        && first.side == port.side
+                        && first.offset.is_none_or(|v| !v.is_finite())
+                    {
+                        *idx = slot;
+                    }
+                })
+                .or_insert((port, slot));
+            if is_auto {
+                totals[side_idx] += 1;
             }
         }
-    };
-    let pos = match spec.side {
-        PortSide::Left => [0.0, h * fraction],
-        PortSide::Right => [w, h * fraction],
-        PortSide::Top => [w * fraction, 0.0],
-        PortSide::Bottom => [w * fraction, h],
-    };
-    Some(pos)
+    } else {
+        for port in ports {
+            if port.offset.is_none_or(|v| !v.is_finite()) {
+                totals[port_side_index(port.side)] += 1;
+            }
+        }
+    }
+    if has_dups {
+        for port in ports {
+            if let Some(&(first, idx)) = scratch.get(&port.id) {
+                let count = totals[port_side_index(first.side)];
+                visit(port, port_anchor_from_slot(first.side, first.offset, idx, count, size));
+            }
+        }
+        return;
+    }
+    let mut cursors = [0usize; 4];
+    for port in ports {
+        let is_auto = port.offset.is_none_or(|v| !v.is_finite());
+        let side_idx = port_side_index(port.side);
+        let idx = cursors[side_idx];
+        if is_auto {
+            cursors[side_idx] += 1;
+        }
+        visit(port, port_anchor_from_slot(port.side, port.offset, idx, totals[side_idx], size));
+    }
 }
 
 /// Returns cubic Bézier control points `(c1, c2)` in world points connecting `from` (exiting
@@ -118,10 +209,15 @@ pub fn cubic_bezier_controls(
     to: [f32; 2],
     to_side: PortSide,
 ) -> ([f32; 2], [f32; 2]) {
+    let finite = |p: [f32; 2]| {
+        [if p[0].is_finite() { p[0] } else { 0.0 }, if p[1].is_finite() { p[1] } else { 0.0 }]
+    };
+    let from = finite(from);
+    let to = finite(to);
     let dx = to[0] - from[0];
     let dy = to[1] - from[1];
     let dist = dx.hypot(dy);
-    let handle = (dist * 0.45).clamp(32.0, 180.0);
+    let handle = if dist.is_finite() { (dist * 0.45).clamp(32.0, 180.0) } else { 32.0 };
     let n1 = from_side.outward_normal();
     let n2 = to_side.outward_normal();
     let c1 = [from[0] + n1[0] * handle, from[1] + n1[1] * handle];
@@ -279,30 +375,36 @@ fn polyline_midpoint(pts: &[[f32; 2]]) -> [f32; 2] {
 
 /// Shortest Euclidean distance from `p` to line segment `a`–`b`.
 pub fn distance_to_segment(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
-    let abx = b[0] - a[0];
-    let aby = b[1] - a[1];
-    let len_sq = abx * abx + aby * aby;
-    if len_sq <= f32::EPSILON {
-        return (p[0] - a[0]).hypot(p[1] - a[1]);
+    if !p[0].is_finite()
+        || !p[1].is_finite()
+        || !a[0].is_finite()
+        || !a[1].is_finite()
+        || !b[0].is_finite()
+        || !b[1].is_finite()
+    {
+        return f32::INFINITY;
     }
-    let t = (((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / len_sq).clamp(0.0, 1.0);
-    let proj_x = a[0] + abx * t;
-    let proj_y = a[1] + aby * t;
-    (p[0] - proj_x).hypot(p[1] - proj_y)
+    let (px, py) = (f64::from(p[0]), f64::from(p[1]));
+    let (ax, ay) = (f64::from(a[0]), f64::from(a[1]));
+    let (bx, by) = (f64::from(b[0]), f64::from(b[1]));
+    let abx = bx - ax;
+    let aby = by - ay;
+    let len_sq = abx * abx + aby * aby;
+    if len_sq == 0.0 {
+        return (px - ax).hypot(py - ay) as f32;
+    }
+    let t = (((px - ax) * abx + (py - ay) * aby) / len_sq).clamp(0.0, 1.0);
+    let proj_x = ax + abx * t;
+    let proj_y = ay + aby * t;
+    (px - proj_x).hypot(py - proj_y) as f32
 }
 
 /// Extracts flattened `(points, closed)` subpaths from a [`Path`].
 pub(crate) fn extract_path_subpaths(path: &Path) -> Vec<(Vec<[f32; 2]>, bool)> {
-    let shape = Shape::new().stroke_path(path, 1.0, LineCap::Butt, Color::TRANSPARENT);
-    shape
-        .ops
-        .into_iter()
-        .filter_map(|op| match op {
-            rune::shape::Op::Stroke { points, closed, .. } if points.len() >= 2 => {
-                Some((points, closed))
-            }
-            _ => None,
-        })
+    path.subpaths
+        .iter()
+        .filter(|sub| sub.points.len() >= 2)
+        .map(|sub| (sub.points.clone(), sub.closed))
         .collect()
 }
 
@@ -310,7 +412,11 @@ pub(crate) fn extract_path_subpaths(path: &Path) -> Vec<(Vec<[f32; 2]>, bool)> {
 /// Returns `f32::INFINITY` when `path` has no finite segments.
 pub fn distance_to_path(point: [f32; 2], path: &Path) -> f32 {
     let mut min_d = f32::INFINITY;
-    for (pts, closed) in extract_path_subpaths(path) {
+    for sub in &path.subpaths {
+        let pts = &sub.points;
+        if pts.len() < 2 {
+            continue;
+        }
         for w in pts.windows(2) {
             if w[0][0].is_finite()
                 && w[0][1].is_finite()
@@ -320,7 +426,7 @@ pub fn distance_to_path(point: [f32; 2], path: &Path) -> f32 {
                 min_d = min_d.min(distance_to_segment(point, w[0], w[1]));
             }
         }
-        if closed && pts.len() >= 2 {
+        if sub.closed {
             let a = pts[pts.len() - 1];
             let b = pts[0];
             if a[0].is_finite() && a[1].is_finite() && b[0].is_finite() && b[1].is_finite() {
@@ -482,6 +588,35 @@ pub(crate) fn has_ancestor_in(
             return false;
         };
         current = parent;
+        hops += 1;
+    }
+    false
+}
+
+/// Like [`has_ancestor_in`], using a precomputed first-match SipHash node index map.
+pub(super) fn has_ancestor_in_indexed(
+    nodes: &[GraphNode],
+    index: &HashMap<&GraphNodeId, usize>,
+    node_id: &GraphNodeId,
+    predicate: impl Fn(&GraphNodeId) -> bool,
+) -> bool {
+    let Some(&start) = index.get(node_id) else {
+        return false;
+    };
+    let mut current = &nodes[start];
+    let mut hops = 0usize;
+    let limit = nodes.len();
+    while let Some(parent_id) = &current.parent {
+        if hops >= limit {
+            return false;
+        }
+        if predicate(parent_id) {
+            return true;
+        }
+        let Some(&parent_idx) = index.get(parent_id) else {
+            return false;
+        };
+        current = &nodes[parent_idx];
         hops += 1;
     }
     false

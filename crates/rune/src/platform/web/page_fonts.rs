@@ -156,13 +156,6 @@ pub(super) fn decode_fetched_font_keep_wire(
     }
 }
 
-/// Validates and decodes a fetched web font payload (TTF, OTF, TTC, or WOFF2) with strict size
-/// bounds, logging a console warning and returning `None` for empty, oversized, or corrupt WOFF2
-/// inputs.
-pub(super) fn decode_fetched_font(url: &str, bytes: Vec<u8>, window: Option<&str>) -> Option<Vec<u8>> {
-    decode_fetched_font_keep_wire(url, bytes, window).map(DecodedFetchedFont::into_sfnt)
-}
-
 /// Guard keeping a `document.fonts` watcher active while a web app is running so browser/system
 /// fallback runs pick up host-page CSS `@font-face` fonts as soon as they finish loading.
 pub(super) struct FontWatch {
@@ -221,7 +214,7 @@ pub(super) async fn load_eager_fonts(
             return None;
         }
         let await_start = super::input::performance_now();
-        let fetched = wasm_bindgen_futures::JsFuture::from(font).await;
+        let fetched = rune_core::web_promise::JsFuture::from(font).await;
         if quitting.load(Ordering::Acquire) {
             clear_eager_batch(generation);
             return None;
@@ -280,7 +273,7 @@ pub(super) fn share_later(fonts: &'static [&'static [u8]], shared: Arc<crate::ap
     if fonts.is_empty() {
         return;
     }
-    wasm_bindgen_futures::spawn_local(async move {
+    rune_core::web_promise::spawn_local(async move {
         for &font in fonts {
             if shared.quitting.load(Ordering::Acquire) {
                 return;
@@ -292,7 +285,7 @@ pub(super) fn share_later(fonts: &'static [&'static [u8]], shared: Arc<crate::ap
                     continue;
                 }
             }
-            wasm_bindgen_futures::JsFuture::from(super::platform::next_idle(1000)).await.ok();
+            rune_core::web_promise::JsFuture::from(super::platform::next_idle(1000)).await.ok();
             if shared.quitting.load(Ordering::Acquire) {
                 return;
             }

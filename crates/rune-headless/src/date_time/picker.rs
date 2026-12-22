@@ -6,161 +6,37 @@
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 
+mod grid;
+
 use rune::{
-    BoolHandler, Current, El, KeyHandler, LiveRegion, PointerHandler, StateAccess, Tx, TxHandler,
-    col, el, row, text,
+    BoolHandler, El, KeyHandler, LiveRegion, PointerHandler, StateAccess, Tx, TxHandler, col, row,
+    text,
 };
 
+use self::grid::{GridBuildCtx, build_month_grid};
 use super::bind::{SelectFn, erase_notify, erase_opt_lens, erase_tx};
-use super::calendar::{
-    CalendarDay, CalendarMonth, DateConstraints, DisabledDateFn, MonthGrid, day_key,
+pub use super::calendar::{
+    CalendarDayState, CalendarNavAction, CalendarNavState, CalendarWeekdayState,
 };
+use super::calendar::{CalendarMonth, DateConstraints, DisabledDateFn, MonthGrid, day_key};
 use super::keys::picker_key_event;
 use super::labels::DateLabels;
 use super::picker_state::{DatePickerEffect, DatePickerEvent, DatePickerState};
 pub(crate) use super::popover::{DatePickerEmbed, DatePickerPopover};
 use super::range::{
-    DateRange, RangeRole, range_anchor_announcement, range_cell_description,
-    range_commit_announcement, range_grid_status,
+    DateRange, range_anchor_announcement, range_cancelled_announcement, range_commit_announcement,
 };
 use super::value::{DateValue, Weekday};
 use crate::{Lens, Notify, OptionalLens, nonblank, pin_opt_lens};
 
 type RenderNav = Box<dyn Fn(CalendarNavState<'_>) -> El>;
 type RenderHeading = Box<dyn Fn(CalendarMonth) -> El>;
-type RenderWeekday = Box<dyn Fn(CalendarWeekdayState) -> El>;
-type RenderDay = Box<dyn Fn(CalendarDayState) -> El>;
-type RenderEmptyCell = Box<dyn Fn() -> El>;
-type RenderWeekRow = Box<dyn Fn(usize) -> El>;
-
-/// Which header navigation button is being rendered by [`DatePicker::render_nav`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CalendarNavAction {
-    PrevYear,
-    PrevMonth,
-    NextMonth,
-    NextYear,
-}
-
-impl CalendarNavAction {
-    /// Key suffix appended after the calendar prefix (`"prev-year"`, `"prev-month"`, etc.).
-    pub const fn key_suffix(self) -> &'static str {
-        match self {
-            CalendarNavAction::PrevYear => "prev-year",
-            CalendarNavAction::PrevMonth => "prev-month",
-            CalendarNavAction::NextMonth => "next-month",
-            CalendarNavAction::NextYear => "next-year",
-        }
-    }
-
-    /// Accessible label (`"Previous year"`, `"Previous month"`, `"Next month"`, `"Next year"`).
-    pub const fn label(self) -> &'static str {
-        match self {
-            CalendarNavAction::PrevYear => "Previous year",
-            CalendarNavAction::PrevMonth => "Previous month",
-            CalendarNavAction::NextMonth => "Next month",
-            CalendarNavAction::NextYear => "Next year",
-        }
-    }
-
-    /// Plain fallback text label used when no custom [`DatePicker::render_nav`] slot is set.
-    pub const fn default_text(self) -> &'static str {
-        match self {
-            CalendarNavAction::PrevYear => "<<",
-            CalendarNavAction::PrevMonth => "<",
-            CalendarNavAction::NextMonth => ">",
-            CalendarNavAction::NextYear => ">>",
-        }
-    }
-
-    const fn event(self) -> DatePickerEvent {
-        match self {
-            CalendarNavAction::PrevYear => {
-                DatePickerEvent::MoveYears { delta: -1, focus_cell: false }
-            }
-            CalendarNavAction::PrevMonth => {
-                DatePickerEvent::MoveMonths { delta: -1, focus_cell: false }
-            }
-            CalendarNavAction::NextMonth => {
-                DatePickerEvent::MoveMonths { delta: 1, focus_cell: false }
-            }
-            CalendarNavAction::NextYear => {
-                DatePickerEvent::MoveYears { delta: 1, focus_cell: false }
-            }
-        }
-    }
-}
-
-/// Snapshot passed to [`DatePicker::render_nav`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CalendarNavState<'a> {
-    /// Navigation action (`PrevYear`, `PrevMonth`, `NextMonth`, or `NextYear`).
-    pub action: CalendarNavAction,
-    /// Accessible button label.
-    pub label: &'a str,
-    /// Whether the target month/year lies within configured `min`/`max` bounds.
-    pub enabled: bool,
-    /// Whether the whole calendar widget is disabled.
-    pub widget_disabled: bool,
-    /// Effective interactivity (`enabled && !widget_disabled`).
-    pub active: bool,
-}
-
-/// Snapshot passed to [`DatePicker::render_weekday`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CalendarWeekdayState {
-    /// Weekday represented by this column.
-    pub weekday: Weekday,
-    /// Zero-based column index (`0..7`).
-    pub col_index: usize,
-    /// One-based ARIA column index (`1..=7`).
-    pub aria_col_index: usize,
-}
-
-/// Snapshot passed to [`DatePicker::render_day`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CalendarDayState {
-    /// Civil date and `in_month` flag for this cell.
-    pub day: CalendarDay,
-    /// One-based ARIA row index (`2..=7`, row `1` is the weekday header row).
-    pub row_index: usize,
-    /// One-based ARIA column index (`1..=7`).
-    pub column_index: usize,
-    /// Whether `day.date` is selected (single selected date, committed range member, or pending
-    /// range anchor).
-    pub selected: bool,
-    /// Position of `day.date` within the committed or previewed [`DateRange`] (`RangeRole::None`
-    /// in single-date mode or outside any active range).
-    pub range_role: RangeRole,
-    /// `true` when `range_role` represents a live hover/focus preview before the second pick
-    /// commits the range.
-    pub range_preview: bool,
-    /// Whether `day.date` equals the configured `today` date (`aria-current="date"`).
-    pub today: bool,
-    /// Whether this individual day is out of bounds or rejected by `is_disabled`.
-    pub day_disabled: bool,
-    /// Whether the entire calendar widget is disabled.
-    pub widget_disabled: bool,
-    /// Whether this day is the roving `tabindex="0"` stop inside the grid.
-    pub roving: bool,
-}
-
-impl CalendarDayState {
-    /// Whether this day falls inside the committed or previewed range (`range_role != None`).
-    pub const fn in_range(self) -> bool {
-        self.range_role.is_in_range()
-    }
-
-    /// Whether this day starts the active range (`Start` or `Single`).
-    pub const fn is_range_start(self) -> bool {
-        self.range_role.is_start()
-    }
-
-    /// Whether this day ends the active range (`End` or `Single`).
-    pub const fn is_range_end(self) -> bool {
-        self.range_role.is_end()
-    }
-}
+pub(super) type RenderWeekday = Box<dyn Fn(CalendarWeekdayState) -> El>;
+pub(super) type RenderDay = Box<dyn Fn(CalendarDayState) -> El>;
+pub(super) type RenderEmptyCell = Box<dyn Fn() -> El>;
+pub(super) type RenderWeekRow = Box<dyn Fn(usize) -> El>;
+type RenderMonthContainer = Box<dyn Fn(CalendarMonth, usize) -> El>;
+type RenderPaneContainer = Box<dyn Fn(usize) -> El>;
 
 /// Headless month-grid calendar builder (`role="grid"` with `role="columnheader"` weekdays and
 /// `role="gridcell"` days) with zero default visual chrome.
@@ -172,18 +48,29 @@ pub struct DatePicker {
     today: Option<DateValue>,
     min: Option<DateValue>,
     max: Option<DateValue>,
-    first_day_of_week: Weekday,
+    explicit_first_day: Option<Weekday>,
+    locale_first_day: Option<Weekday>,
     is_disabled: Option<DisabledDateFn>,
+    min_span: Option<u32>,
+    max_span: Option<u32>,
+    allow_disabled_in_range: bool,
+    months: usize,
+    year_navigation: bool,
     disabled: bool,
     lens: Option<OptionalLens<DatePickerState>>,
     on_select: Option<SelectFn<DateValue>>,
     on_select_range: Option<SelectFn<DateRange>>,
     on_range_anchor: Option<SelectFn<DateValue>>,
+    on_range_cancel: Option<TxHandler>,
     on_escape: Option<TxHandler>,
     root_container: Option<El>,
     header_container: Option<El>,
+    months_container: Option<El>,
+    render_month_container: Option<RenderMonthContainer>,
     grid_container: Option<El>,
+    render_grid_container: Option<RenderPaneContainer>,
     weekdays_row: Option<El>,
+    render_weekdays_row: Option<RenderPaneContainer>,
     render_week_row: Option<RenderWeekRow>,
     render_nav: Option<RenderNav>,
     render_heading: Option<RenderHeading>,
@@ -203,18 +90,29 @@ impl DatePicker {
             today: None,
             min: None,
             max: None,
-            first_day_of_week: Weekday::Sunday,
+            explicit_first_day: None,
+            locale_first_day: None,
             is_disabled: None,
+            min_span: None,
+            max_span: None,
+            allow_disabled_in_range: true,
+            months: 1,
+            year_navigation: true,
             disabled: false,
             lens: None,
             on_select: None,
             on_select_range: None,
             on_range_anchor: None,
+            on_range_cancel: None,
             on_escape: None,
             root_container: None,
             header_container: None,
+            months_container: None,
+            render_month_container: None,
             grid_container: None,
+            render_grid_container: None,
             weekdays_row: None,
+            render_weekdays_row: None,
             render_week_row: None,
             render_nav: None,
             render_heading: None,
@@ -232,8 +130,9 @@ impl DatePicker {
         p.today = embed.today;
         p.min = embed.min;
         p.max = embed.max;
-        p.first_day_of_week = embed.first_day_of_week;
+        p.explicit_first_day = Some(embed.first_day_of_week);
         p.is_disabled = embed.is_disabled;
+        p.year_navigation = embed.year_navigation;
         p.lens = embed.lens;
         p.on_select = embed.on_select;
         p.on_escape = embed.on_escape;
@@ -290,15 +189,70 @@ impl DatePicker {
         self
     }
 
-    /// Sets the first column weekday (default [`Weekday::Sunday`]).
+    /// Sets the first column weekday (overrides any [`Self::locale`]).
     pub fn first_day_of_week(mut self, day: Weekday) -> Self {
-        self.first_day_of_week = day;
+        self.explicit_first_day = Some(day);
+        self
+    }
+
+    /// Derives the first column weekday from a BCP 47 or POSIX locale tag. Explicit
+    /// [`Self::first_day_of_week`] calls take precedence regardless of call order.
+    pub fn locale(mut self, locale: &str) -> Self {
+        self.locale_first_day = Weekday::try_first_day_from_locale(locale);
         self
     }
 
     /// Marks dates matching `f` as disabled (`aria-disabled="true"`, non-selectable).
     pub fn is_disabled(mut self, f: impl Fn(DateValue) -> bool + 'static) -> Self {
         self.is_disabled = Some(Rc::new(f));
+        self
+    }
+
+    /// Sets the inclusive minimum number of calendar days required for a range selection (clamped
+    /// to at least `1`). Candidate end dates that would yield a shorter span are not previewed or
+    /// committed while awaiting the second pick.
+    pub fn min_span(mut self, days: u32) -> Self {
+        self.min_span = Some(days.max(1));
+        self
+    }
+
+    /// Sets the inclusive maximum number of calendar days allowed for a range selection (clamped
+    /// to at least `1`). If both [`Self::min_span`] and `max_span` are set with `min > max`,
+    /// `max_span` is normalized up to `min_span`.
+    pub fn max_span(mut self, days: u32) -> Self {
+        self.max_span = Some(days.max(1));
+        self
+    }
+
+    /// Controls whether a selected or previewed range may span across interior dates rejected by
+    /// [`Self::is_disabled`]. Defaults to `true` (only endpoints are checked). Set to `false` to
+    /// reject ranges containing any disabled day strictly between `start` and `end`. Without a
+    /// custom [`Self::is_disabled`] predicate (only `min`/`max` bounds), validation is `O(1)` for
+    /// any span; with a custom predicate, `min_span`/`max_span` are checked first and interior
+    /// scanning is capped at 3,660 days (~10 years), failing closed for wider spans.
+    pub fn allow_disabled_in_range(mut self, allow: bool) -> Self {
+        self.allow_disabled_in_range = allow;
+        self
+    }
+
+    /// Number of consecutive months to display side by side sharing roving focus and range preview
+    /// (default `1`, clamped to `1..=12`).
+    ///
+    /// When `count > 1`, outside-month padding cells are rendered as hidden empty placeholders so
+    /// every visible day keeps a unique `day_key(prefix, date)`, pane `0` keeps `{prefix}-grid`
+    /// and `{prefix}-heading`, and additional panes use `{prefix}-month-{i}-grid` and
+    /// `{prefix}-month-{i}-heading`.
+    pub fn months(mut self, count: usize) -> Self {
+        self.months = count.clamp(1, 12);
+        self
+    }
+
+    /// Shows or hides the previous/next year header buttons (default `true`).
+    ///
+    /// When `false`, only month navigation buttons are rendered; `Shift+PageUp` /
+    /// `Shift+PageDown` keyboard year paging on day cells remains active.
+    pub fn year_navigation(mut self, show: bool) -> Self {
+        self.year_navigation = show;
         self
     }
 
@@ -340,6 +294,11 @@ impl DatePicker {
     pub fn on_range_anchor_tx<S: 'static>(self, f: impl Fn(&mut S, DateValue, &mut Tx) + 'static) -> Self { self.on_range_anchor_handler(erase_notify(f)) }
     /// Installs a pre-erased range-anchor callback.
     pub fn on_range_anchor_handler(mut self, handler: Notify<DateValue>) -> Self { self.on_range_anchor = Some(handler); self }
+    /// Called when `Escape` cancels an in-progress range anchor (the picker stays open and
+    /// [`Self::on_escape`] is not invoked for that press).
+    pub fn on_range_cancel<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self { self.on_range_cancel_handler(erase_tx(f)) }
+    /// Installs a pre-erased range-cancel [`TxHandler`].
+    pub fn on_range_cancel_handler(mut self, handler: TxHandler) -> Self { self.on_range_cancel = Some(handler); self }
     /// Called when the user presses `Escape` while a calendar cell has focus (and no range anchor is pending).
     pub fn on_escape<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self { self.on_escape_handler(erase_tx(f)) }
     /// Installs a pre-erased `Escape` dismissal [`TxHandler`].
@@ -357,15 +316,48 @@ impl DatePicker {
         self
     }
 
-    /// Supplies a custom grid container [`El`] (defaults to unstyled `col()`).
+    /// Supplies a custom container [`El`] wrapping the side-by-side month panes when
+    /// [`Self::months`] is greater than `1` (defaults to unstyled `row()`).
+    pub fn months_container(mut self, container: El) -> Self {
+        self.months_container = Some(container);
+        self
+    }
+
+    /// Render-prop slot creating each month pane container `(month, pane_index)` when
+    /// [`Self::months`] is greater than `1` (defaults to unstyled `col()`).
+    pub fn render_month_container(
+        mut self,
+        render: impl Fn(CalendarMonth, usize) -> El + 'static,
+    ) -> Self {
+        self.render_month_container = Some(Box::new(render));
+        self
+    }
+
+    /// Supplies a custom grid container [`El`] (defaults to unstyled `col()`). For multi-month
+    /// pickers, prefer [`Self::render_grid_container`].
     pub fn grid_container(mut self, container: El) -> Self {
         self.grid_container = Some(container);
         self
     }
 
-    /// Supplies a custom weekday header row [`El`] (defaults to unstyled `row()`).
+    /// Render-prop slot creating the grid container for month pane `pane_index` (defaults to
+    /// [`Self::grid_container`] on pane `0`, else unstyled `col()`).
+    pub fn render_grid_container(mut self, render: impl Fn(usize) -> El + 'static) -> Self {
+        self.render_grid_container = Some(Box::new(render));
+        self
+    }
+
+    /// Supplies a custom weekday header row [`El`] (defaults to unstyled `row()`). For multi-month
+    /// pickers, prefer [`Self::render_weekdays_row`].
     pub fn weekdays_row(mut self, container: El) -> Self {
         self.weekdays_row = Some(container);
+        self
+    }
+
+    /// Render-prop slot creating the weekday header row for month pane `pane_index` (defaults to
+    /// [`Self::weekdays_row`] on pane `0`, else unstyled `row()`).
+    pub fn render_weekdays_row(mut self, render: impl Fn(usize) -> El + 'static) -> Self {
+        self.render_weekdays_row = Some(Box::new(render));
         self
     }
 
@@ -406,17 +398,36 @@ impl DatePicker {
     }
 
     /// Builds the headless calendar [`El`] with full WAI-ARIA `grid` / `gridcell` wiring.
-    pub fn build(self) -> El {
+    pub fn build(mut self) -> El {
         let disabled = self.disabled;
         let range_mode = self.state.is_range_mode();
-        let constraints = DateConstraints::normalized(self.min, self.max, self.is_disabled);
-        let prefix = self.key.unwrap_or_else(|| format!("date-picker-{}", self.state.id));
-        let month = self.state.view_month();
-        let grid = MonthGrid::build(month, self.first_day_of_week);
-        let roving = if grid.contains(self.state.focused()) {
-            self.state.focused()
+        let constraints = DateConstraints::normalized(self.min, self.max, self.is_disabled.take())
+            .with_range_rules(self.min_span, self.max_span, self.allow_disabled_in_range);
+        let prefix = self.key.take().unwrap_or_else(|| format!("date-picker-{}", self.state.id));
+        let first_day_of_week = self
+            .explicit_first_day
+            .or(self.locale_first_day)
+            .unwrap_or(Weekday::Sunday);
+        let visible_months = self.state.visible_months(self.months);
+        let multi_month = self.months > 1;
+        let first_month = visible_months[0];
+        let last_month = visible_months.last().copied().unwrap_or(first_month);
+        let grids: Vec<(CalendarMonth, MonthGrid)> = visible_months
+            .iter()
+            .copied()
+            .map(|m| (m, MonthGrid::build(m, first_day_of_week)))
+            .collect();
+        let focused = self.state.focused();
+        let roving = if multi_month {
+            if visible_months.iter().any(|&m| m == CalendarMonth::from_date(focused)) {
+                focused
+            } else {
+                first_month.first_day()
+            }
+        } else if grids[0].1.contains(focused) {
+            focused
         } else {
-            month.first_day()
+            first_month.first_day()
         };
 
         let wire = (!disabled)
@@ -427,19 +438,27 @@ impl DatePicker {
                     on_select: self.on_select.clone(),
                     on_select_range: self.on_select_range.clone(),
                     on_range_anchor: self.on_range_anchor.clone(),
+                    on_range_cancel: self.on_range_cancel.clone(),
                     on_escape: self.on_escape.clone(),
-                    first_day_of_week: self.first_day_of_week,
+                    first_day_of_week,
                     constraints: constraints.clone(),
                     labels: self.labels.clone(),
                     prefix: Rc::from(prefix.as_str()),
                     range_mode,
+                    visible_months: self.months,
                 })
             })
             .flatten();
 
         let labels = self.labels.as_ref();
-        let heading_title = labels.map_or_else(|| month.title(), |l| l.month_title(month));
-
+        let make_heading = |m: CalendarMonth, mp: &str| {
+            let title = labels.map_or_else(|| m.title(), |l| l.month_title(m));
+            let visual = match &self.render_heading {
+                Some(f) => f(m),
+                None => row().child(text(title).unselectable()),
+            };
+            visual.key([mp, "-heading"].concat()).live_region(LiveRegion::Polite)
+        };
         let make_nav = |action: CalendarNavAction, enabled: bool| {
             let active = enabled && !disabled;
             let nav_label = labels.map_or(action.label(), |l| l.nav_label(action));
@@ -470,187 +489,165 @@ impl DatePicker {
             btn
         };
 
-        let heading_visual = match &self.render_heading {
-            Some(f) => f(month),
-            None => row().child(text(heading_title.clone()).unselectable()),
-        };
-        let heading = heading_visual
-            .key([prefix.as_str(), "-heading"].concat())
-            .live_region(LiveRegion::Polite);
-
-        let header = self
+        let mut header = self
             .header_container
+            .take()
             .unwrap_or_else(row)
-            .key([prefix.as_str(), "-header"].concat())
-            .child(make_nav(CalendarNavAction::PrevYear, constraints.can_go_prev_year(month)))
-            .child(make_nav(CalendarNavAction::PrevMonth, constraints.can_go_prev_month(month)))
-            .child(heading)
-            .child(make_nav(CalendarNavAction::NextMonth, constraints.can_go_next_month(month)))
-            .child(make_nav(CalendarNavAction::NextYear, constraints.can_go_next_year(month)));
-
-        let has_explicit_label = self.label.is_some();
-        let grid_label = self.label.unwrap_or_else(|| {
-            labels.map_or_else(
-                || ["Calendar, ", heading_title.as_str()].concat(),
-                |l| l.grid_label(month),
-            )
-        });
-        let mut weekday_row = self
-            .weekdays_row
-            .unwrap_or_else(row)
-            .key([prefix.as_str(), "-weekdays"].concat())
-            .role("row")
-            .row_index(1);
-        for (col_idx, wd) in grid.weekdays.into_iter().enumerate() {
-            let info = CalendarWeekdayState {
-                weekday: wd,
-                col_index: col_idx,
-                aria_col_index: col_idx + 1,
-            };
-            let wd_short = labels.map_or(wd.short_name(), |l| l.weekday_short(wd));
-            let wd_full = labels.map_or(wd.full_name(), |l| l.weekday_full(wd));
-            let visual = match &self.render_weekday {
-                Some(f) => f(info),
-                None => row().child(text(wd_short.to_owned()).unselectable().a11y_hidden()),
-            };
-            let mut col_hdr = visual
-                .key(format!("{prefix}-wd-{col_idx}"))
-                .role("columnheader")
-                .row_index(1)
-                .column_index(col_idx + 1);
-            if col_hdr.label_ref().is_none_or(|l| l.trim().is_empty()) {
-                col_hdr = col_hdr.label(wd_full);
-            }
-            weekday_row = weekday_row.child(col_hdr);
+            .key([prefix.as_str(), "-header"].concat());
+        if self.year_navigation {
+            header = header.child(make_nav(
+                CalendarNavAction::PrevYear,
+                constraints.can_go_prev_year(first_month),
+            ));
+        }
+        header = header.child(make_nav(
+            CalendarNavAction::PrevMonth,
+            constraints.can_go_prev_month(first_month),
+        ));
+        if !multi_month {
+            header = header.child(make_heading(first_month, &prefix));
+        }
+        header = header.child(make_nav(
+            CalendarNavAction::NextMonth,
+            constraints.can_go_next_month(last_month),
+        ));
+        if self.year_navigation {
+            header = header.child(make_nav(
+                CalendarNavAction::NextYear,
+                constraints.can_go_next_year(last_month),
+            ));
         }
 
-        let mut grid_col = self
-            .grid_container
+        let explicit_label = self.label.as_deref();
+        let mut grid_container_0 = self.grid_container.take();
+        let mut weekdays_row_0 = self.weekdays_row.take();
+        let mut root = self
+            .root_container
+            .take()
             .unwrap_or_else(col)
-            .key([prefix.as_str(), "-grid"].concat())
-            .role("grid")
-            .row_count(7)
-            .column_count(7)
-            .child(weekday_row);
-        if has_explicit_label || grid_col.label_ref().is_none_or(|l| l.trim().is_empty()) {
-            grid_col = grid_col.label(grid_label);
-        }
-        if range_mode {
-            grid_col = grid_col.multiselectable(true);
-            if let Some(status) = range_grid_status(self.state.range_state(), labels) {
-                grid_col = grid_col.description(status);
-            }
-        }
-
-        for (week_idx, week) in grid.weeks.into_iter().enumerate() {
-            let a11y_row = week_idx + 2;
-            let mut week_row = match &self.render_week_row {
-                Some(f) => f(week_idx),
-                None => row(),
-            }
-            .key(format!("{prefix}-week-{week_idx}"))
-            .role("row")
-            .row_index(a11y_row);
-
-            for (col_idx, cell) in week.into_iter().enumerate() {
-                let Some(day) = cell else {
-                    let empty = match &self.render_empty_cell {
-                        Some(f) => f(),
-                        None => el(),
-                    };
-                    week_row = week_row.child(empty.a11y_hidden());
-                    continue;
-                };
-                let day_disabled = constraints.is_disabled(day.date);
-                let (range_role, range_preview, is_selected) = if range_mode {
-                    let (role, preview) = self.state.range_state().day_role(day.date);
-                    let sel = !day_disabled && self.state.range_state().is_selected(day.date);
-                    (role, preview, sel)
-                } else {
-                    (RangeRole::None, false, self.state.selected() == Some(day.date))
-                };
-                let is_today = self.today == Some(day.date);
-                let is_roving = day.date == roving;
-                let info = CalendarDayState {
-                    day,
-                    row_index: a11y_row,
-                    column_index: col_idx + 1,
-                    selected: is_selected,
-                    range_role,
-                    range_preview,
-                    today: is_today,
-                    day_disabled,
-                    widget_disabled: disabled,
-                    roving: is_roving,
-                };
-                let visual = match &self.render_day {
-                    Some(f) => f(info),
-                    None => row()
-                        .child(text(day.date.day().to_string()).unselectable().a11y_hidden()),
-                };
-                let mut cell_el = visual
-                    .key(day_key(&prefix, day.date))
-                    .role("gridcell")
-                    .row_index(a11y_row)
-                    .column_index(col_idx + 1)
-                    .focus_selected(is_selected);
-                if cell_el.label_ref().is_none_or(|l| l.trim().is_empty()) {
-                    let day_label =
-                        labels.map_or_else(|| day.date.full_label(), |l| l.day_label(day.date));
-                    cell_el = cell_el.label(day_label);
-                }
-                if range_mode
-                    && let Some(desc) = range_cell_description(range_role, range_preview)
-                {
-                    cell_el = cell_el.description_static(desc);
-                }
-                if is_today {
-                    cell_el = cell_el.current(Current::Date);
-                }
-                if disabled {
-                    cell_el = cell_el.disabled(true);
-                } else {
-                    cell_el = cell_el.focusable(true).tab_index(if is_roving { 0 } else { -1 });
-                    if day_disabled {
-                        cell_el = cell_el.aria_disabled(true);
-                    } else {
-                        cell_el = cell_el.hit();
-                    }
-                }
-                if let Some(w) = &wire {
-                    cell_el = w.bind_day(cell_el, day.date, day_disabled);
-                }
-                week_row = week_row.child(cell_el);
-            }
-            grid_col = grid_col.child(week_row);
-        }
-
-        self.root_container
-            .unwrap_or_else(col)
-            .key(prefix)
+            .key(prefix.as_str())
             .disabled(disabled)
-            .child(header)
-            .child(grid_col)
+            .child(header);
+
+        if !multi_month {
+            if let Some((m, grid)) = grids.into_iter().next() {
+                let grid_el = build_month_grid(
+                    GridBuildCtx {
+                        state: &self.state,
+                        prefix: &prefix,
+                        month_prefix: &prefix,
+                        month: m,
+                        roving,
+                        today: self.today,
+                        disabled,
+                        range_mode,
+                        multi_month: false,
+                        attach_status: true,
+                        explicit_label,
+                        labels,
+                        constraints: &constraints,
+                        wire: wire.as_ref(),
+                        grid_container: self
+                            .render_grid_container
+                            .as_ref()
+                            .map(|f| f(0))
+                            .or(grid_container_0),
+                        weekdays_row: self
+                            .render_weekdays_row
+                            .as_ref()
+                            .map(|f| f(0))
+                            .or(weekdays_row_0),
+                        render_week_row: self.render_week_row.as_ref(),
+                        render_weekday: self.render_weekday.as_ref(),
+                        render_day: self.render_day.as_ref(),
+                        render_empty_cell: self.render_empty_cell.as_ref(),
+                    },
+                    grid,
+                );
+                root = root.child(grid_el);
+            }
+        } else {
+            let mut panes = self
+                .months_container
+                .take()
+                .unwrap_or_else(row)
+                .key([prefix.as_str(), "-months"].concat());
+            for (idx, (m, grid)) in grids.into_iter().enumerate() {
+                let mp_owned =
+                    if idx == 0 { prefix.clone() } else { format!("{prefix}-month-{idx}") };
+                let heading = make_heading(m, &mp_owned);
+                let grid_el = build_month_grid(
+                    GridBuildCtx {
+                        state: &self.state,
+                        prefix: &prefix,
+                        month_prefix: &mp_owned,
+                        month: m,
+                        roving,
+                        today: self.today,
+                        disabled,
+                        range_mode,
+                        multi_month: true,
+                        attach_status: idx == 0,
+                        explicit_label: if idx == 0 { explicit_label } else { None },
+                        labels,
+                        constraints: &constraints,
+                        wire: wire.as_ref(),
+                        grid_container: self
+                            .render_grid_container
+                            .as_ref()
+                            .map(|f| f(idx))
+                            .or_else(|| (idx == 0).then(|| grid_container_0.take()).flatten()),
+                        weekdays_row: self
+                            .render_weekdays_row
+                            .as_ref()
+                            .map(|f| f(idx))
+                            .or_else(|| (idx == 0).then(|| weekdays_row_0.take()).flatten()),
+                        render_week_row: self.render_week_row.as_ref(),
+                        render_weekday: self.render_weekday.as_ref(),
+                        render_day: self.render_day.as_ref(),
+                        render_empty_cell: self.render_empty_cell.as_ref(),
+                    },
+                    grid,
+                );
+                let pane = match &self.render_month_container {
+                    Some(f) => f(m, idx),
+                    None => col(),
+                }
+                .key(format!("{prefix}-month-{idx}"))
+                .child(heading)
+                .child(grid_el);
+                panes = panes.child(pane);
+            }
+            root = root.child(panes);
+        }
+        root
     }
 }
 
-struct PickerWiring {
+pub(super) struct PickerWiring {
     lens: OptionalLens<DatePickerState>,
     on_select: Option<SelectFn<DateValue>>,
     on_select_range: Option<SelectFn<DateRange>>,
     on_range_anchor: Option<SelectFn<DateValue>>,
+    on_range_cancel: Option<TxHandler>,
     on_escape: Option<TxHandler>,
     first_day_of_week: Weekday,
     constraints: DateConstraints,
     labels: Option<DateLabels>,
     prefix: Rc<str>,
     range_mode: bool,
+    visible_months: usize,
 }
 
 impl PickerWiring {
     fn dispatch(&self, mut s: StateAccess<'_>, tx: &mut Tx, event: DatePickerEvent) {
         let Some(st) = (self.lens)(s.reborrow()) else { return };
-        let effects = st.step_with_constraints(event, self.first_day_of_week, &self.constraints);
+        let effects = st.step_with_options(
+            event,
+            self.first_day_of_week,
+            &self.constraints,
+            self.visible_months,
+        );
         for eff in effects {
             match eff {
                 DatePickerEffect::FocusDate(d) => tx.focus(day_key(&self.prefix, d), true),
@@ -678,7 +675,13 @@ impl PickerWiring {
                     }
                 }
                 DatePickerEffect::RangeCancelled => {
-                    tx.announce("Cancelled range selection", LiveRegion::Polite);
+                    tx.announce(
+                        range_cancelled_announcement(self.labels.as_ref()),
+                        LiveRegion::Polite,
+                    );
+                    if let Some(cb) = &self.on_range_cancel {
+                        cb.call(s.reborrow(), tx);
+                    }
                 }
                 DatePickerEffect::Dismiss => {
                     if let Some(cb) = &self.on_escape {
@@ -694,7 +697,7 @@ impl PickerWiring {
         e.on_press(TxHandler::from_erased(move |s, tx| w.dispatch(s, tx, event)))
     }
 
-    fn bind_day(&self, mut e: El, date: DateValue, day_disabled: bool) -> El {
+    pub(super) fn bind_day(&self, mut e: El, date: DateValue, day_disabled: bool) -> El {
         let w_focus = self.clone_wire();
         e = e.on_focus_change_handler(BoolHandler::from_erased(move |s, focused, tx| {
             let ev = if focused {
@@ -757,12 +760,14 @@ impl PickerWiring {
             on_select: self.on_select.clone(),
             on_select_range: self.on_select_range.clone(),
             on_range_anchor: self.on_range_anchor.clone(),
+            on_range_cancel: self.on_range_cancel.clone(),
             on_escape: self.on_escape.clone(),
             first_day_of_week: self.first_day_of_week,
             constraints: self.constraints.clone(),
             labels: self.labels.clone(),
             prefix: Rc::clone(&self.prefix),
             range_mode: self.range_mode,
+            visible_months: self.visible_months,
         }
     }
 }

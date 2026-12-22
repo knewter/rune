@@ -386,7 +386,7 @@ fn expand_10_to_16_and_rgb10a2_unpack_are_bit_exact() {
 
     // When srgb_blend is true and straight alpha, decode_readback_to_rgba64le preserves bit-exact unpack.
     assert_eq!(
-        decode_readback_to_rgba64le(&word.to_le_bytes(), wgpu::TextureFormat::Rgb10a2Unorm, false, true, CaptureEncode::Native),
+        decode_readback_to_rgba64le(&word.to_le_bytes(), rune_gpu::TextureFormat::Rgb10a2Unorm, false, true, CaptureEncode::Native),
         unpacked
     );
 }
@@ -406,7 +406,7 @@ fn rgba16float_gradient_preserves_full_10bit_depth_and_hdr_pq_hlg_encoding() {
     }
     let out = decode_readback_to_rgba64le(
         &raw,
-        wgpu::TextureFormat::Rgba16Float,
+        rune_gpu::TextureFormat::Rgba16Float,
         true,
         false,
         CaptureEncode::Native,
@@ -432,7 +432,7 @@ fn rgba16float_gradient_preserves_full_10bit_depth_and_hdr_pq_hlg_encoding() {
     let pq_encode = CaptureEncode::pq(1000.0);
     let pq_out = decode_readback_to_rgba64le(
         &hdr_raw,
-        wgpu::TextureFormat::Rgba16Float,
+        rune_gpu::TextureFormat::Rgba16Float,
         true,
         false,
         pq_encode,
@@ -447,7 +447,7 @@ fn rgba16float_gradient_preserves_full_10bit_depth_and_hdr_pq_hlg_encoding() {
     // HDR HLG maps linear 1.0 -> ~75% HLG (~49152) and linear 4.0 higher.
     let hlg_out = decode_readback_to_rgba64le(
         &hdr_raw,
-        wgpu::TextureFormat::Rgba16Float,
+        rune_gpu::TextureFormat::Rgba16Float,
         true,
         false,
         CaptureEncode::Hlg,
@@ -499,15 +499,16 @@ fn write_png_rgba16le_writes_lossless_16bit_png_with_srgb_and_hdr_cicp_chunks() 
     // SDR 16-bit PNG writes lossless samples + sRGB chunk and omits cICP.
     let sdr_path = dir.join("frame_sdr.png");
     write_png_rgba16le(&sdr_path, 2, 1, &le, sdr).unwrap();
-    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&sdr_path).unwrap()));
-    let mut reader = decoder.read_info().unwrap();
-    assert_eq!(reader.info().color_type, png::ColorType::Rgba);
-    assert_eq!(reader.info().bit_depth, png::BitDepth::Sixteen);
-    assert_eq!(reader.info().srgb, Some(png::SrgbRenderingIntent::Perceptual));
-    assert_eq!(reader.info().coding_independent_code_points, None);
-    let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
-    let info = reader.next_frame(&mut buf).unwrap();
-    let decoded: Vec<u16> = buf[..info.buffer_size()]
+    let raw = rune_codecs::png::decode_raw(
+        &std::fs::read(&sdr_path).unwrap(),
+        rune_codecs::DecodeLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(raw.info.color_type, rune_codecs::png::ColorType::Rgba);
+    assert_eq!(raw.info.bit_depth, rune_codecs::png::BitDepth::Sixteen);
+    assert_eq!(raw.info.srgb, Some(rune_codecs::png::SrgbIntent::Perceptual));
+    assert_eq!(raw.info.cicp, None);
+    let decoded: Vec<u16> = raw.pixels
         .as_chunks::<2>()
         .0
         .iter()
@@ -530,16 +531,19 @@ fn write_png_rgba16le_writes_lossless_16bit_png_with_srgb_and_hdr_cicp_chunks() 
         assert_eq!(chunks[cicp_pos].1, expected_cicp);
         assert!(!chunks.iter().any(|(k, _)| k == b"sRGB"), "{name}: HDR PNG must not emit sRGB");
 
-        let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()));
-        let reader = decoder.read_info().unwrap();
-        assert_eq!(reader.info().srgb, None);
+        let info = rune_codecs::png::read_info(
+            &std::fs::read(&path).unwrap(),
+            rune_codecs::DecodeLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(info.srgb, None);
         assert_eq!(
-            reader.info().coding_independent_code_points,
-            Some(png::CodingIndependentCodePoints {
+            info.cicp,
+            Some(rune_codecs::png::Cicp {
                 color_primaries: expected_cicp[0],
-                transfer_function: expected_cicp[1],
+                transfer_characteristics: expected_cicp[1],
                 matrix_coefficients: expected_cicp[2],
-                is_video_full_range_image: expected_cicp[3] != 0,
+                video_full_range: expected_cicp[3] != 0,
             })
         );
     }
@@ -714,12 +718,12 @@ fn pipelined_readbacks_match_serial_pixels_in_order_across_wraps() {
         actual.extend(ring.make_room(&gpu.device));
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            let _pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target.view, depth_slice: None, resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: i as f64 / 12.0, g: 0.1, b: 0.3, a: 1.0 }),
-                        store: wgpu::StoreOp::Store,
+                    ops: rune_gpu::Operations {
+                        load: rune_gpu::LoadOp::Clear(rune_gpu::Color { r: i as f64 / 12.0, g: 0.1, b: 0.3, a: 1.0 }),
+                        store: rune_gpu::StoreOp::Store,
                     },
                 })],
                 ..Default::default()
@@ -736,12 +740,12 @@ fn pipelined_readbacks_match_serial_pixels_in_order_across_wraps() {
     for i in 0..11 {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            let _pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target.view, depth_slice: None, resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: i as f64 / 12.0, g: 0.1, b: 0.3, a: 1.0 }),
-                        store: wgpu::StoreOp::Store,
+                    ops: rune_gpu::Operations {
+                        load: rune_gpu::LoadOp::Clear(rune_gpu::Color { r: i as f64 / 12.0, g: 0.1, b: 0.3, a: 1.0 }),
+                        store: rune_gpu::StoreOp::Store,
                     },
                 })],
                 ..Default::default()
@@ -793,12 +797,12 @@ fn in_flight_paces_gpu_submissions_before_exceeding_depth() {
     for i in 0..12usize {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            let _pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target.view, depth_slice: None, resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: i as f64 / 12.0, g: 0.2, b: 0.4, a: 1.0 }),
-                        store: wgpu::StoreOp::Store,
+                    ops: rune_gpu::Operations {
+                        load: rune_gpu::LoadOp::Clear(rune_gpu::Color { r: i as f64 / 12.0, g: 0.2, b: 0.4, a: 1.0 }),
+                        store: rune_gpu::StoreOp::Store,
                     },
                 })],
                 ..Default::default()
@@ -816,6 +820,6 @@ fn in_flight_paces_gpu_submissions_before_exceeding_depth() {
             DEPTH - 1
         );
     }
-    rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).unwrap();
+    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).unwrap();
     assert_eq!(completed.load(Ordering::Acquire), 12);
 }

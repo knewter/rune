@@ -1135,6 +1135,8 @@ test('styleInlineCanvas sets AppSpec height when page gave none and preserves pa
         assert.equal(props.get('outline'), 'none');
         assert.equal(props.get('user-select'), 'none');
         assert.equal(props.get('-webkit-user-select'), 'none');
+        assert.equal(props.get('-webkit-touch-callout'), 'none');
+        assert.equal(props.get('-webkit-tap-highlight-color'), 'transparent');
         assert.equal(canvas.getBoundingClientRect().height, 560);
         assert.equal(attributes.has('width'), false, 'probe must not leave width attribute behind');
         assert.equal(attributes.has('height'), false, 'probe must not leave height attribute behind');
@@ -2068,6 +2070,183 @@ test('fetchBytes enforces Content-Length preflight, streaming byte cap, timeout,
         ext.abort();
         await assert.rejects(() => pending, (err) => err.name === 'AbortError');
         assert.equal(extSignalSeen.aborted, true);
+
+        // 6. Stalled reader.cancel() / body.cancel() never hang timeout or external abort.
+        const makeStuckCancelResp = ({ ok = true, status = 200, headers = {} } = {}) => {
+            const headerMap = new Map(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v)]));
+            let bodyCancelCalls = 0;
+            let readerCancelCalls = 0;
+            let lockReleased = false;
+            return {
+                response: {
+                    ok,
+                    status,
+                    headers: { get: (n) => headerMap.get(n.toLowerCase()) ?? null },
+                    body: {
+                        cancel() { bodyCancelCalls += 1; return new Promise(() => {}); },
+                        getReader() {
+                            return {
+                                read() { return new Promise(() => {}); },
+                                cancel() { readerCancelCalls += 1; return new Promise(() => {}); },
+                                releaseLock() { lockReleased = true; },
+                            };
+                        },
+                    },
+                },
+                stats: () => ({ bodyCancelCalls, readerCancelCalls, lockReleased }),
+            };
+        };
+
+        const stuckTimeout = makeStuckCancelResp();
+        Object.defineProperty(globalThis, 'fetch', {
+            value: async () => stuckTimeout.response,
+            configurable: true,
+            writable: true,
+        });
+        await assert.rejects(
+            () => platform.fetchBytes('fonts/stuck-cancel-timeout.woff2', 1024, 25),
+            (err) => err.name === 'TimeoutError',
+        );
+        assert.equal(stuckTimeout.stats().readerCancelCalls, 1);
+        assert.equal(stuckTimeout.stats().lockReleased, true);
+
+        const stuckAbort = makeStuckCancelResp();
+        const ext2 = new AbortController();
+        Object.defineProperty(globalThis, 'fetch', {
+            value: async () => stuckAbort.response,
+            configurable: true,
+            writable: true,
+        });
+        const pendingStuck = platform.fetchBytes('fonts/stuck-cancel-abort.woff2', 1024, 5000, ext2.signal);
+        setTimeout(() => ext2.abort(), 10);
+        await assert.rejects(() => pendingStuck, (err) => err.name === 'AbortError');
+        assert.equal(stuckAbort.stats().readerCancelCalls, 1);
+        assert.equal(stuckAbort.stats().lockReleased, true);
+
+        const stuckHttp = makeStuckCancelResp({ ok: false, status: 500 });
+        Object.defineProperty(globalThis, 'fetch', {
+            value: async () => stuckHttp.response,
+            configurable: true,
+            writable: true,
+        });
+        await assert.rejects(
+            () => platform.fetchBytes('fonts/stuck-http.woff2', 1024, 25),
+            (err) => err.name === 'TimeoutError',
+        );
+        assert.equal(stuckHttp.stats().bodyCancelCalls, 1);
+
+        const stuckHuge = makeStuckCancelResp({ headers: { 'content-length': '9999' } });
+        let hugeSignal = null;
+        Object.defineProperty(globalThis, 'fetch', {
+            value: async (_u, init) => { hugeSignal = init?.signal; return stuckHuge.response; },
+            configurable: true,
+            writable: true,
+        });
+        await assert.rejects(
+            () => platform.fetchBytes('fonts/stuck-huge.woff2', 32, 25),
+            (err) => err.name === 'TimeoutError',
+        );
+        assert.equal(stuckHuge.stats().bodyCancelCalls, 1);
+        assert.equal(hugeSignal.aborted, true);
+    } finally {
+        if (origFetchDesc) Object.defineProperty(globalThis, 'fetch', origFetchDesc);
+        else delete globalThis.fetch;
+        if (origDocDesc) Object.defineProperty(globalThis, 'document', origDocDesc);
+        else delete globalThis.document;
+    }
+});
+
+test('fetchBytes rejects with abort reason on real ReadableStream instead of returning truncated bytes', async () => {
+    const origFetchDesc = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    try {
+        Object.defineProperty(globalThis, 'document', {
+            value: { baseURI: 'https://example.test/app/' },
+            configurable: true,
+            writable: true,
+        });
+        let pulls = 0;
+        let cancelReason = null;
+        let onSecondPull;
+        const secondPull = new Promise((resolve) => { onSecondPull = resolve; });
+        const stream = new ReadableStream({
+            pull(ctrl) {
+                pulls += 1;
+                if (pulls === 1) {
+                    ctrl.enqueue(new Uint8Array([1, 2, 3]));
+                } else {
+                    onSecondPull();
+                }
+            },
+            cancel(reason) {
+                cancelReason = reason;
+            },
+        });
+        Object.defineProperty(globalThis, 'fetch', {
+            value: async () => new Response(stream, { status: 200 }),
+            configurable: true,
+            writable: true,
+        });
+        const ext = new AbortController();
+        const abortReason = new Error('cancelled mid-stream');
+        abortReason.name = 'AbortError';
+        const pending = platform.fetchBytes('fonts/truncated.woff2', 1024, 5000, ext.signal);
+        await secondPull;
+        ext.abort(abortReason);
+        await assert.rejects(() => pending, (err) => err === abortReason);
+        assert.equal(cancelReason, abortReason);
+        assert.equal(stream.locked, false);
+    } finally {
+        if (origFetchDesc) Object.defineProperty(globalThis, 'fetch', origFetchDesc);
+        else delete globalThis.fetch;
+        if (origDocDesc) Object.defineProperty(globalThis, 'document', origDocDesc);
+        else delete globalThis.document;
+    }
+});
+
+test('fetchBytes preserves original read error and releases lock when reader.cancel rejects', async () => {
+    const origFetchDesc = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    try {
+        Object.defineProperty(globalThis, 'document', {
+            value: { baseURI: 'https://example.test/app/' },
+            configurable: true,
+            writable: true,
+        });
+        const stream = new ReadableStream({ pull() {} });
+        const realGetReader = stream.getReader.bind(stream);
+        let cancelCalls = 0;
+        let lockReleased = false;
+        const boom = new Error('boom');
+        stream.getReader = () => {
+            const inner = realGetReader();
+            return {
+                async read() { throw boom; },
+                cancel() {
+                    cancelCalls += 1;
+                    return Promise.reject(new Error('cancel failed'));
+                },
+                releaseLock() {
+                    lockReleased = true;
+                    inner.releaseLock();
+                },
+            };
+        };
+        Object.defineProperty(globalThis, 'fetch', {
+            value: async () => ({
+                ok: true,
+                status: 200,
+                headers: { get: () => null },
+                body: stream,
+                async arrayBuffer() { throw new Error('unexpected arrayBuffer'); },
+            }),
+            configurable: true,
+            writable: true,
+        });
+        await assert.rejects(() => platform.fetchBytes('fonts/boom.woff2', 1024, 5000), (err) => err === boom);
+        assert.equal(cancelCalls, 1);
+        assert.equal(lockReleased, true);
+        assert.equal(stream.locked, false);
     } finally {
         if (origFetchDesc) Object.defineProperty(globalThis, 'fetch', origFetchDesc);
         else delete globalThis.fetch;
@@ -2426,7 +2605,7 @@ test('installPageLifecycle coordinates beforeunload across multiple mounted isla
     assert.equal(win.listeners.get('pageshow')?.length ?? 0, 0);
 });
 
-function installHistoryEnv(initialHref, { pushError = null, replaceError = null } = {}) {
+function installHistoryEnv(initialHref, { pushError = null, replaceError = null, backError = null } = {}) {
     const win = new FakeEventTarget();
     const state = {
         href: initialHref,
@@ -2447,6 +2626,10 @@ function installHistoryEnv(initialHref, { pushError = null, replaceError = null 
             if (replaceError) throw replaceError;
             state.href = new URL(url, state.href).href;
         },
+        back() {
+            state.calls.push({ op: 'back' });
+            if (backError) throw backError;
+        },
     };
     win.location = loc;
     win.history = hist;
@@ -2465,8 +2648,8 @@ test('currentUrl reads startup deep link and watchLocation delivers Back/Forward
     const delivered = [];
     const dispose = platform.watchLocation(href => delivered.push(href));
 
-    // Duplicate event for the initial URL does not fire.
-    win.dispatchEvent({ type: 'popstate' });
+    // Duplicate hashchange for the initial URL does not fire.
+    win.dispatchEvent({ type: 'hashchange' });
     assert.deepEqual(delivered, []);
 
     // Back navigation fires popstate and then hashchange for the same URL: delivered once.
@@ -2549,6 +2732,51 @@ test('pushUrl and replaceUrl reject cross-origin or non-HTTP URLs and catch brow
     sec.win.dispatchEvent({ type: 'popstate' });
     assert.deepEqual(seen, ['https://app.example/back']);
     dispose();
+});
+
+test('watchLocation forwards same-URL popstate while deduplicating hashchange, and historyBack invokes history.back cleanly', () => {
+    const { win, state } = installHistoryEnv('https://app.example/items/42');
+    const events = [];
+    const dispose = platform.watchLocation((href, isPopstate) => events.push([href, isPopstate]));
+
+    // Same-URL pushUrl (modal Back-guard) does not fire callback and leaves history.state null.
+    assert.equal(platform.pushUrl('/items/42'), 'https://app.example/items/42');
+    assert.equal(state.calls[0].data, null);
+    assert.deepEqual(events, []);
+
+    // Same-URL popstate fires with isPopstate=true; trailing hashchange for the same URL is skipped.
+    win.dispatchEvent({ type: 'popstate' });
+    win.dispatchEvent({ type: 'hashchange' });
+    win.dispatchEvent({ type: 'popstate' });
+    assert.deepEqual(events, [
+        ['https://app.example/items/42', true],
+        ['https://app.example/items/42', true],
+    ]);
+
+    // Hashchange to a new fragment delivers with isPopstate=false; duplicate hashchange is skipped.
+    state.href = 'https://app.example/items/42#details';
+    win.dispatchEvent({ type: 'hashchange' });
+    win.dispatchEvent({ type: 'hashchange' });
+    assert.deepEqual(events[2], ['https://app.example/items/42#details', false]);
+    assert.equal(events.length, 3);
+
+    // Empty href is ignored on popstate.
+    state.href = '';
+    win.dispatchEvent({ type: 'popstate' });
+    assert.equal(events.length, 3);
+    dispose();
+
+    // historyBack calls history.back(), swallows errors, and no-ops when unavailable.
+    platform.historyBack();
+    assert.deepEqual(state.calls.at(-1), { op: 'back' });
+
+    const errEnv = installHistoryEnv('https://app.example/home', { backError: new Error('blocked') });
+    assert.doesNotThrow(() => platform.historyBack());
+    assert.deepEqual(errEnv.state.calls, [{ op: 'back' }]);
+
+    errEnv.win.history = null;
+    Object.defineProperty(globalThis, 'history', { value: null, configurable: true });
+    assert.doesNotThrow(() => platform.historyBack());
 });
 
 test('pngBytes downscales >4 MP images, retries once at 0.5x on oversize PNG, and zeroes canvas backing store in finally', async () => {
@@ -3085,6 +3313,112 @@ test('disposeAllViewports detaches active viewport listeners idempotently', () =
     assert.equal(events.length, 0);
 });
 
+test('viewport focus retries dropped reentrant callbacks once in a microtask with live document.hasFocus()', async () => {
+    const { doc, win } = installDom({ width: 800, height: 600 });
+    let focused = false;
+    doc.hasFocus = () => focused;
+    let busy = false;
+    let returnVal = undefined;
+    const seen = [];
+    const delivered = [];
+    const dispose = platform.viewport(
+        doc.createElement('canvas'),
+        (raw) => {
+            const ev = JSON.parse(raw);
+            if (ev.kind !== 'focus') return true;
+            seen.push(ev.focused);
+            if (busy) return false;
+            delivered.push(ev.focused);
+            return returnVal;
+        },
+        false,
+    );
+    await Promise.resolve();
+    try {
+        // (e) Returning undefined or true stays synchronous with no extra microtask.
+        focused = true;
+        returnVal = undefined;
+        win.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(delivered, [true]);
+        returnVal = true;
+        focused = false;
+        win.dispatchEvent({ type: 'blur' });
+        assert.deepEqual(delivered, [true, false]);
+        await Promise.resolve();
+        assert.deepEqual(delivered, [true, false]);
+        assert.deepEqual(seen, [true, false]);
+
+        // (a) Reentrant focus (callback returns false) replays once in a microtask with live hasFocus().
+        seen.length = 0;
+        delivered.length = 0;
+        busy = true;
+        focused = true;
+        win.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(seen, [true]);
+        assert.deepEqual(delivered, []);
+        busy = false;
+        await Promise.resolve();
+        assert.deepEqual(delivered, [true]);
+        await Promise.resolve();
+        assert.deepEqual(delivered, [true]);
+
+        // Bounded to a single retry even if callback stays busy in the microtask.
+        seen.length = 0;
+        busy = true;
+        win.dispatchEvent({ type: 'focus' });
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.deepEqual(seen, [true, true]);
+
+        // (b) Multiple reentrant focus/blur events in the same turn coalesce to final hasFocus().
+        seen.length = 0;
+        delivered.length = 0;
+        focused = true;
+        win.dispatchEvent({ type: 'focus' });
+        focused = false;
+        win.dispatchEvent({ type: 'blur' });
+        focused = true;
+        win.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(delivered, []);
+        focused = false;
+        busy = false;
+        await Promise.resolve();
+        assert.deepEqual(delivered, [false]);
+        await Promise.resolve();
+        assert.deepEqual(delivered, [false]);
+
+        // (c) A synchronous delivery before the microtask cancels the redundant replay.
+        seen.length = 0;
+        delivered.length = 0;
+        busy = true;
+        focused = true;
+        win.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(delivered, []);
+        busy = false;
+        focused = false;
+        win.dispatchEvent({ type: 'blur' });
+        assert.deepEqual(delivered, [false]);
+        await Promise.resolve();
+        assert.deepEqual(delivered, [false]);
+
+        // (d) dispose() before the microtask drops the queued retry, and later events are ignored.
+        seen.length = 0;
+        delivered.length = 0;
+        busy = true;
+        focused = true;
+        win.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(seen, [true]);
+        busy = false;
+        dispose();
+        await Promise.resolve();
+        assert.deepEqual(delivered, []);
+        win.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(delivered, []);
+    } finally {
+        dispose();
+    }
+});
+
 test('disposeAllClipboardWrites cancels deferred writeClipboardImage timers before extract runs', async () => {
     const origNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
     const origClipItem = Object.getOwnPropertyDescriptor(globalThis, 'ClipboardItem');
@@ -3160,4 +3494,316 @@ test('visualViewportScale reads live finite positive scale and defaults to 1', (
 
     win.visualViewport = null;
     assert.equal(platform.visualViewportScale(), 1);
+});
+
+test('scheduleIdleTask pairs requestIdleCallback(timeout: 200) with a 250 ms backstop and cancels its twin', () => {
+    const origRic = Object.getOwnPropertyDescriptor(globalThis, 'requestIdleCallback');
+    const origCancelRic = Object.getOwnPropertyDescriptor(globalThis, 'cancelIdleCallback');
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const idleCallbacks = new Map();
+    const timers = new Map();
+    let nextIdleId = 1;
+    let nextTimerId = 1;
+    let clearedIdle = 0;
+    let clearedTimers = 0;
+    let seenIdleTimeout = null;
+    let seenTimerDelay = null;
+
+    globalThis.requestIdleCallback = (fn, opts) => {
+        seenIdleTimeout = opts?.timeout ?? null;
+        const id = nextIdleId++;
+        idleCallbacks.set(id, fn);
+        return id;
+    };
+    globalThis.cancelIdleCallback = (id) => {
+        if (idleCallbacks.delete(id)) clearedIdle += 1;
+    };
+    globalThis.setTimeout = (fn, delay) => {
+        seenTimerDelay = delay;
+        const id = nextTimerId++;
+        timers.set(id, fn);
+        return id;
+    };
+    globalThis.clearTimeout = (id) => {
+        if (timers.delete(id)) clearedTimers += 1;
+    };
+
+    try {
+        // Case 1: requestIdleCallback fires first -> cancels backstop timer and runs cb once.
+        let calls = 0;
+        const cancel1 = platform.scheduleIdleTask(() => { calls += 1; }, 200, 50);
+        assert.equal(seenIdleTimeout, 200);
+        assert.equal(seenTimerDelay, 250);
+        assert.equal(idleCallbacks.size, 1);
+        assert.equal(timers.size, 1);
+
+        const [[idleId1, idleFn]] = idleCallbacks.entries();
+        const [[, backstopFn]] = timers.entries();
+        idleCallbacks.delete(idleId1);
+        idleFn();
+        assert.equal(calls, 1);
+        assert.equal(clearedTimers, 1, 'requestIdleCallback firing must cancel its setTimeout backstop');
+        assert.equal(clearedIdle, 0, 'requestIdleCallback firing does not call cancelIdleCallback on itself');
+        assert.equal(timers.size, 0);
+        // Even if the twin fired anyway or cancel() is called after, cb never runs twice.
+        backstopFn();
+        cancel1();
+        assert.equal(calls, 1);
+
+        // Case 2: backstop setTimeout fires first -> cancels requestIdleCallback and runs cb once.
+        let calls2 = 0;
+        platform.scheduleIdleTask(() => { calls2 += 1; }, 200, 50);
+        const [[, idleFn2]] = idleCallbacks.entries();
+        const [[timerId2, backstopFn2]] = timers.entries();
+        timers.delete(timerId2);
+        backstopFn2();
+        assert.equal(calls2, 1);
+        assert.equal(clearedIdle, 1, 'setTimeout backstop firing must cancel its requestIdleCallback twin');
+        assert.equal(clearedTimers, 1, 'setTimeout backstop firing does not call clearTimeout on itself');
+        assert.equal(idleCallbacks.size, 0);
+        idleFn2();
+        assert.equal(calls2, 1);
+    } finally {
+        platform.disposeAllIdleTasks();
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        if (origRic) Object.defineProperty(globalThis, 'requestIdleCallback', origRic);
+        else delete globalThis.requestIdleCallback;
+        if (origCancelRic) Object.defineProperty(globalThis, 'cancelIdleCallback', origCancelRic);
+        else delete globalThis.cancelIdleCallback;
+    }
+});
+
+test('scheduleIdleTask falls back to setTimeout(fallbackMs) when requestIdleCallback is absent (Safari)', () => {
+    const origRic = Object.getOwnPropertyDescriptor(globalThis, 'requestIdleCallback');
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const timers = new Map();
+    let nextTimerId = 1;
+    let seenDelay = null;
+
+    delete globalThis.requestIdleCallback;
+    globalThis.setTimeout = (fn, delay) => {
+        seenDelay = delay;
+        const id = nextTimerId++;
+        timers.set(id, fn);
+        return id;
+    };
+    globalThis.clearTimeout = (id) => {
+        timers.delete(id);
+    };
+
+    try {
+        let calls = 0;
+        const cancel = platform.scheduleIdleTask(() => { calls += 1; }, 200, 50);
+        assert.equal(seenDelay, 50);
+        assert.equal(timers.size, 1);
+
+        const [fn] = timers.values();
+        fn();
+        assert.equal(calls, 1);
+        cancel();
+        fn();
+        assert.equal(calls, 1);
+    } finally {
+        platform.disposeAllIdleTasks();
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        if (origRic) Object.defineProperty(globalThis, 'requestIdleCallback', origRic);
+    }
+});
+
+test('scheduleIdleTask cancel and disposeAllIdleTasks are idempotent and prevent invocation', () => {
+    const origRic = Object.getOwnPropertyDescriptor(globalThis, 'requestIdleCallback');
+    const origCancelRic = Object.getOwnPropertyDescriptor(globalThis, 'cancelIdleCallback');
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const idleCallbacks = new Map();
+    const timers = new Map();
+    let nextIdleId = 1;
+    let nextTimerId = 1;
+    let clearedIdle = 0;
+    let clearedTimers = 0;
+
+    globalThis.requestIdleCallback = (fn) => {
+        const id = nextIdleId++;
+        idleCallbacks.set(id, fn);
+        return id;
+    };
+    globalThis.cancelIdleCallback = (id) => {
+        if (idleCallbacks.delete(id)) clearedIdle += 1;
+    };
+    globalThis.setTimeout = (fn) => {
+        const id = nextTimerId++;
+        timers.set(id, fn);
+        return id;
+    };
+    globalThis.clearTimeout = (id) => {
+        if (timers.delete(id)) clearedTimers += 1;
+    };
+
+    try {
+        let calls = 0;
+        const cancelA = platform.scheduleIdleTask(() => { calls += 1; }, 200, 50);
+        const cancelB = platform.scheduleIdleTask(() => { calls += 1; }, 200, 50);
+        assert.equal(idleCallbacks.size, 2);
+        assert.equal(timers.size, 2);
+
+        // Explicit cancel on task A is idempotent.
+        cancelA();
+        cancelA();
+        assert.equal(clearedIdle, 1);
+        assert.equal(clearedTimers, 1);
+        assert.equal(idleCallbacks.size, 1);
+        assert.equal(timers.size, 1);
+
+        // disposeAllIdleTasks cancels remaining task B and is idempotent.
+        platform.disposeAllIdleTasks();
+        platform.disposeAllIdleTasks();
+        cancelB();
+        assert.equal(clearedIdle, 2);
+        assert.equal(clearedTimers, 2);
+        assert.equal(idleCallbacks.size, 0);
+        assert.equal(timers.size, 0);
+        assert.equal(calls, 0);
+    } finally {
+        platform.disposeAllIdleTasks();
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        if (origRic) Object.defineProperty(globalThis, 'requestIdleCallback', origRic);
+        else delete globalThis.requestIdleCallback;
+        if (origCancelRic) Object.defineProperty(globalThis, 'cancelIdleCallback', origCancelRic);
+        else delete globalThis.cancelIdleCallback;
+    }
+});
+
+test('scheduleIdleTask cancels pre-install handles on the original clock after a mid-flight clock swap', () => {
+    const origRic = Object.getOwnPropertyDescriptor(globalThis, 'requestIdleCallback');
+    const origCancelRic = Object.getOwnPropertyDescriptor(globalThis, 'cancelIdleCallback');
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+
+    const makeClock = (startId) => {
+        let nextId = startId;
+        const idle = new Map();
+        const timers = new Map();
+        const clearedIdle = [];
+        const clearedTimers = [];
+        return {
+            idle,
+            timers,
+            clearedIdle,
+            clearedTimers,
+            install() {
+                globalThis.requestIdleCallback = (fn) => { const id = nextId++; idle.set(id, fn); return id; };
+                globalThis.cancelIdleCallback = (id) => { clearedIdle.push(id); idle.delete(id); };
+                globalThis.setTimeout = (fn) => { const id = nextId++; timers.set(id, fn); return id; };
+                globalThis.clearTimeout = (id) => { clearedTimers.push(id); timers.delete(id); };
+            },
+        };
+    };
+
+    try {
+        const nativeClock = makeClock(1);
+        const fakeClock = makeClock(1_000_000_000_001);
+        nativeClock.install();
+
+        let preCalls = 0;
+        const cancelPre = platform.scheduleIdleTask(() => { preCalls += 1; }, 200, 50);
+        assert.equal(nativeClock.idle.size, 1);
+        assert.equal(nativeClock.timers.size, 1);
+        const [preIdleId] = nativeClock.idle.keys();
+        const [preTimerId] = nativeClock.timers.keys();
+
+        // Simulate Playwright `clock.install()` replacing timer globals mid-flight.
+        fakeClock.install();
+        let postCalls = 0;
+        const cancelPost = platform.scheduleIdleTask(() => { postCalls += 1; }, 200, 50);
+        const [postIdleId] = fakeClock.idle.keys();
+        const [postTimerId] = fakeClock.timers.keys();
+        assert.ok(postIdleId >= 1_000_000_000_001);
+        assert.ok(postTimerId >= 1_000_000_000_001);
+
+        // Cancelling the pre-install task must hit the original clock only, leaving fake clock intact.
+        cancelPre();
+        assert.deepEqual(nativeClock.clearedIdle, [preIdleId]);
+        assert.deepEqual(nativeClock.clearedTimers, [preTimerId]);
+        assert.deepEqual(fakeClock.clearedIdle, []);
+        assert.deepEqual(fakeClock.clearedTimers, []);
+        assert.equal(fakeClock.idle.size, 1);
+        assert.equal(fakeClock.timers.size, 1);
+        assert.equal(preCalls, 0);
+
+        // Cancelling the post-install task hits the fake clock with its full >i32::MAX IDs.
+        cancelPost();
+        assert.deepEqual(fakeClock.clearedIdle, [postIdleId]);
+        assert.deepEqual(fakeClock.clearedTimers, [postTimerId]);
+        assert.equal(fakeClock.idle.size, 0);
+        assert.equal(fakeClock.timers.size, 0);
+        assert.equal(postCalls, 0);
+    } finally {
+        platform.disposeAllIdleTasks();
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        if (origRic) Object.defineProperty(globalThis, 'requestIdleCallback', origRic);
+        else delete globalThis.requestIdleCallback;
+        if (origCancelRic) Object.defineProperty(globalThis, 'cancelIdleCallback', origCancelRic);
+        else delete globalThis.cancelIdleCallback;
+    }
+});
+
+test('addFontFace deduplicates identical faces per FontFaceSet while allowing distinct bytes and retries after load failure', async () => {
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    const origFontFaceDesc = Object.getOwnPropertyDescriptor(globalThis, 'FontFace');
+    try {
+        let shouldFail = false;
+        const added = new Set();
+        class MockFontFace {
+            constructor(family, source, descriptors) {
+                this.family = family;
+                this.source = source;
+                this.descriptors = descriptors;
+            }
+            load() {
+                return shouldFail ? Promise.reject(new Error('decode error')) : Promise.resolve(this);
+            }
+        }
+        const mockFonts = {
+            add(face) { added.add(face); },
+            has(face) { return added.has(face); },
+            delete(face) { added.delete(face); },
+        };
+        Object.defineProperty(globalThis, 'FontFace', { value: MockFontFace, configurable: true, writable: true });
+        Object.defineProperty(globalThis, 'document', { value: { fonts: mockFonts }, configurable: true, writable: true });
+
+        const bytesA = new Uint8Array([0x77, 0x4f, 0x46, 0x32, 1, 2, 3, 4]);
+        const bytesB = new Uint8Array([0x77, 0x4f, 0x46, 0x32, 9, 8, 7, 6]);
+
+        platform.addFontFace('Inter', bytesA, '400', 'normal');
+        platform.addFontFace('Inter', new Uint8Array(bytesA), '400', 'normal');
+        assert.equal(added.size, 1, 'identical face bytes must not be registered twice');
+
+        platform.addFontFace('Inter', bytesB, '400', 'normal');
+        assert.equal(added.size, 2, 'distinct bytes (e.g. subset upgrade) still register');
+
+        platform.addFontFace('Inter', bytesA, '700', 'normal');
+        assert.equal(added.size, 3, 'distinct weight descriptor still registers');
+
+        shouldFail = true;
+        const bytesC = new Uint8Array([0x77, 0x4f, 0x46, 0x32, 5, 5, 5, 5]);
+        platform.addFontFace('RetryFont', bytesC, '400', 'normal');
+        assert.equal(added.size, 4);
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(added.size, 3, 'failed FontFace is removed from document.fonts on rejection');
+        shouldFail = false;
+        platform.addFontFace('RetryFont', bytesC, '400', 'normal');
+        assert.equal(added.size, 4, 'failed load clears dedup entry and allows clean retry');
+    } finally {
+        if (origDocDesc) Object.defineProperty(globalThis, 'document', origDocDesc);
+        else delete globalThis.document;
+        if (origFontFaceDesc) Object.defineProperty(globalThis, 'FontFace', origFontFaceDesc);
+        else delete globalThis.FontFace;
+    }
 });

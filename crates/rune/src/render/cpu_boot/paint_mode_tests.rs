@@ -288,7 +288,7 @@ fn missing_or_empty_bitmap_glyph_pages_classify_as_hard_blockers_never_cosmetic(
     let painter = CpuPainter::new(1);
     painter.fill_masks(&mut rt.core_mut().text.atlas);
     assert!(
-        rt.instances.iter().any(|i| i.params[1] == KIND_GLYPH && i.radii[3] <= 0.0),
+        rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Glyph) && i.radii[3] <= 0.0),
         "test must exercise a real bitmap KIND_GLYPH instance",
     );
     let populated = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, rt.clear_color());
@@ -566,7 +566,7 @@ fn transparent_cpu_painter_matches_gpu_corpus_and_premultiplied_bgra_invariant()
     // 3. Compare against Rune's GPU renderer on the exact same instances/atlas/images.
     let Some(gpu) = Gpu::test_headless() else { return };
 
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let mut renderer = Renderer::new(&gpu.device, format);
     renderer.set_srgb_blend(true);
     let rt_core = rt.core_mut();

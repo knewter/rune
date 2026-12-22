@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use crate::render::upload::same;
 use crate::{Color, Cx, El, Env, LiveText, Runtime, TextStyle, col, el, row, text};
 
@@ -909,6 +911,8 @@ fn animating_retained_scroll_certifies_stationary_chrome_and_blockers_fail_close
         has_pose_blocking_descendants: false,
         early_fallback: None,
         duplicate_id: false,
+        stationary: Default::default(),
+        scroll_fade: None,
     });
     assert!(
         rt.core()

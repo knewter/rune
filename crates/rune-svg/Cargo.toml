@@ -1,0 +1,25 @@
+[package]
+name = "rune-svg"
+version = "0.0.1"
+edition.workspace = true
+# Crate code is MIT (`src/path_stroke` is derived from Skia / `tiny-skia-path`, BSD-3-Clause;
+# see `LICENSE-BSD-3-CLAUSE`).
+license = "MIT AND BSD-3-Clause"
+description = "Pure-Rust SVG parser, iterative compiler, software rasterizer, Skia-matched path stroker, and analytic AA scan converter for Rune."
+
+[features]
+default = []
+# Full sandboxed SVG/SVGZ compiler, CSS cascade, gradients, patterns, clips, masks, markers,
+# filters, and iterative software rasterizer.
+svg = ["dep:rune-deflate"]
+# Isolated SFNT/TTC `<text>`/`<tspan>`/`<tref>`/`<foreignObject>` shaping and glyph outline
+# emission via `rune-font` with zero host OS font leakage.
+text = ["svg", "dep:rune-font"]
+
+[dependencies]
+rune-core = { workspace = true }
+rune-deflate = { workspace = true, default-features = false, optional = true }
+rune-font = { workspace = true, optional = true }
+
+[lints]
+workspace = true

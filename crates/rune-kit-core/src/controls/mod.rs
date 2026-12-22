@@ -78,18 +78,39 @@ pub(crate) fn label_block(root: El, key: &'static str, gap: f32, spec: LabelSpec
     (root, block)
 }
 
+/// Returns `Some(points.max(1.0))` for finite values, or `None` for `NaN` / `±inf`.
+#[inline]
+pub(crate) fn finite_pos(points: f32) -> Option<f32> {
+    points.is_finite().then_some(points.max(1.0))
+}
+
+/// Sanitizes an optional point width: finite `Some(w)` clamps to at least `1.0`, non-finite
+/// `Some(w)` falls back to `fallback`, and `None` stays `None` to fill the parent.
+#[inline]
+pub(crate) fn sanitize_opt_width(width: Option<f32>, fallback: Option<f32>) -> Option<f32> {
+    match width {
+        Some(w) => finite_pos(w).or(fallback),
+        None => None,
+    }
+}
+
 pub(crate) mod actions;
 pub(crate) mod checkbox;
+#[cfg(feature = "extra-widgets")]
 pub(crate) mod color_picker;
+#[cfg(feature = "extra-widgets")]
 pub(crate) mod copy_button;
 pub(crate) mod date_picker;
 pub(crate) mod field;
+#[cfg(feature = "extra-widgets")]
 pub(crate) mod find_bar;
 pub(crate) mod link;
 pub(crate) mod number_field;
 pub(crate) mod radio;
+#[cfg(feature = "extra-widgets")]
 pub(crate) mod range_slider;
 pub(crate) mod segmented;
+#[cfg(feature = "extra-widgets")]
 pub(crate) mod shortcut_recorder;
 pub(crate) mod slider;
 pub(crate) mod switch;
@@ -98,3 +119,5 @@ pub(crate) mod time_field;
 
 #[cfg(test)]
 mod disabled_cursor_tests;
+#[cfg(test)]
+mod text_drag_tests;

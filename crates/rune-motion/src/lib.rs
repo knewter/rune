@@ -41,6 +41,8 @@ mod keyframes;
 mod layer;
 mod looping;
 pub mod math;
+#[cfg(test)]
+mod numerical_tests;
 mod playback;
 mod props;
 mod rate;
@@ -48,6 +50,8 @@ mod scene;
 mod sequence;
 pub mod snap;
 mod spring;
+#[cfg(test)]
+mod spring_tests;
 mod store;
 pub mod tokens;
 mod trace;
@@ -76,8 +80,10 @@ pub use cycle::Cycle;
 pub use easing::CubicBezier;
 pub use easing::Easing;
 pub use easing::StepPosition;
+pub use gesture::FlingRule;
 pub use gesture::VelocityTracker;
 pub use gesture::deceleration;
+pub use gesture::fling_commits;
 pub use gesture::project;
 pub use gesture::rubber_band;
 pub use gesture::rubber_band_clamp;
@@ -107,6 +113,8 @@ pub use scene::Mount;
 pub use scene::NodeSpec;
 pub use scene::Phase;
 pub use scene::Presented;
+#[doc(hidden)]
+pub use scene::RigidChildPose;
 pub use scene::Scene;
 pub use scene::Travel;
 pub use scene::WIDTH_LEAD;
@@ -116,6 +124,7 @@ pub use sequence::ShadowBeat;
 pub use sequence::ShadowSequence;
 pub use spring::Spring;
 pub use spring::SpringPair;
+pub use spring::SpringTrack;
 pub use store::AnimationStore;
 #[doc(hidden)]
 pub use store::Fx;
@@ -167,6 +176,7 @@ pub mod prelude {
     pub use crate::Decay;
     pub use crate::Easing;
     pub use crate::Edge;
+    pub use crate::FlingRule;
     pub use crate::Keyframes;
     pub use crate::LayoutAnim;
     pub use crate::ManualClock;
@@ -185,6 +195,7 @@ pub mod prelude {
     pub use crate::Travel;
     pub use crate::Vec2;
     pub use crate::Velocity;
+    pub use crate::fling_commits;
     pub use crate::motion;
     pub use crate::prop;
 }

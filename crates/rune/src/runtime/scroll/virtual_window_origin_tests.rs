@@ -1,4 +1,4 @@
-use crate::render::{KIND_GLYPH, KIND_LAYER, KIND_RECT, KIND_SEGMENT};
+use crate::render::{KIND_GLYPH, KIND_RECT, KIND_SEGMENT};
 use crate::text::Icon;
 use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollPos, ScrollSpec, col, el, icon, text};
 use std::{cell::Cell, rc::Rc};
@@ -122,6 +122,28 @@ fn start(tail: f32, lazy: bool, outer_lazy: bool, snap: bool) -> Runtime<State> 
     let s = State {
         shape: Shape {
             expanded: false,
+            tail: 0.0,
+            overscan: 2.,
+        },
+        lazy,
+        outer_lazy,
+        snap,
+        scroll: Rc::default(),
+    };
+    let mut rt = Runtime::new(s, view, (300., 1030.), Env::new(true, SCALE));
+    rt.frame(0.0);
+    rt.update(move |s, tx| {
+        s.shape.tail = tail;
+        tx.instant();
+    });
+    advance(&mut rt);
+    rt
+}
+
+fn start_cold(tail: f32, lazy: bool, outer_lazy: bool, snap: bool) -> Runtime<State> {
+    let s = State {
+        shape: Shape {
+            expanded: false,
             tail,
             overscan: 2.,
         },
@@ -168,7 +190,7 @@ fn sample(rt: &Runtime<State>, pinned: bool) -> Sample {
         let [x, y, w, h] = element.rect.map(|p| p * SCALE);
         let mut quads = rt.instances.iter().filter(|q| {
             let [a, b, c, d] = q.rect;
-            q.params[1] == kind
+            q.kind() == crate::render::Kind::from_f32(kind)
                 && ((a + c / 2.) - (x + w / 2.)).abs() < 2.
                 && ((b + d / 2.) - (y + h / 2.)).abs() < 2.
         });
@@ -387,7 +409,7 @@ fn direct_virtual_stack_window_slide_preserves_rows_and_sibling() {
                     .iter()
                     .find(|q| {
                         let [a, b, c, d] = q.rect;
-                        q.params[1] == kind
+                        q.kind() == crate::render::Kind::from_f32(kind)
                             && ((a + c / 2.) - (x + w / 2.)).abs() < 2.
                             && ((b + d / 2.) - (y + h / 2.)).abs() < 2.
                     })
@@ -399,7 +421,7 @@ fn direct_virtual_stack_window_slide_preserves_rows_and_sibling() {
             let glyphs: Vec<f32> = rt.instances
                 .iter()
                 .filter(|q| {
-                    q.params[1] == KIND_GLYPH
+                    q.kind() == Some(crate::render::Kind::Glyph)
                         && q.rect[0] >= tx - 2. && q.rect[0] <= tx + tw + 2.
                         && q.rect[1] >= ty - 2. && q.rect[1] <= ty + th + 2.
                 })
@@ -447,7 +469,7 @@ fn virtual_window_slide_invariant_under_scale_change_and_transforms() {
             .iter()
             .find(|q| {
                 let [a, b, c, d] = q.rect;
-                q.params[1] == kind
+                q.kind() == crate::render::Kind::from_f32(kind)
                     && ((a + c / 2.) - (x + w / 2.)).abs() < 2.
                     && ((b + d / 2.) - (y + h / 2.)).abs() < 2.
             })
@@ -540,13 +562,13 @@ fn virtual_window_slide_invariant_under_scale_change_and_transforms() {
             let [x, y, w, h] = e.rect.map(|p| p * SCALE);
             if matches!(mode, TxMode::RotateLayer) {
                 assert!(
-                    rt.instances.iter().any(|q| q.params[1] == KIND_LAYER && (q.border[1] - 0.02).abs() < 1e-4),
+                    rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Layer) && (q.border[1] - 0.02).abs() < 1e-4),
                     "rotated subtree probe must open a turned layer",
                 );
             }
             let qy = rt.instances.iter().find(|q| {
                 let [a, b, c, d] = q.rect;
-                q.params[1] == expected_kind
+                q.kind() == crate::render::Kind::from_f32(expected_kind)
                     && q.fill[0] > 0.5
                     && ((a + c / 2.) - (x + w / 2.)).abs() < 4.
                     && ((b + d / 2.) - (y + h / 2.)).abs() < 4.
@@ -567,25 +589,30 @@ fn virtual_window_slide_invariant_under_scale_change_and_transforms() {
 /// `snap_phase_err` introduced by an enclosing virtual list origin.
 #[test]
 fn virtual_window_remount_and_rebuild_agree_with_eager_control() {
-    for snap in [false, true] {
-        let eager = start(64., false, false, snap);
-        let mut lazy = start(64., true, false, snap);
-        let mut both = start(64., true, true, snap);
-        let se = sample(&eager, true);
-        let sl = sample(&lazy, true);
-        let sb = sample(&both, true);
-        assert_eq!(delta(&se, &sl), [0.; 2], "snap={snap}: lazy must match eager");
-        assert_eq!(delta(&se, &sb), [0.; 2], "snap={snap}: both-lazy must match eager");
-        // Scroll up and back down via remount path (no view version change) and compare with eager.
-        let max = sl.offset;
-        lazy.update(move |_, tx| tx.scroll_to_y("scroll", max - 400.));
-        advance(&mut lazy);
-        lazy.update(move |_, tx| tx.scroll_to_y("scroll", max));
-        advance(&mut lazy);
-        let sl_after = sample(&lazy, true);
-        assert_eq!(delta(&se, &sl_after), [0.; 2], "snap={snap}: remount round trip must match eager");
-        both.update(|s, _| s.shape.overscan = 1.);
-        advance(&mut both);
-        assert_eq!(delta(&se, &sample(&both, true)), [0.; 2], "snap={snap}: rebuild overscan must match eager");
+    for (label, starter) in [
+        ("warm", start as fn(f32, bool, bool, bool) -> Runtime<State>),
+        ("cold", start_cold as fn(f32, bool, bool, bool) -> Runtime<State>),
+    ] {
+        for snap in [false, true] {
+            let eager = starter(64., false, false, snap);
+            let mut lazy = starter(64., true, false, snap);
+            let mut both = starter(64., true, true, snap);
+            let se = sample(&eager, true);
+            let sl = sample(&lazy, true);
+            let sb = sample(&both, true);
+            assert_eq!(delta(&se, &sl), [0.; 2], "{label} snap={snap}: lazy must match eager");
+            assert_eq!(delta(&se, &sb), [0.; 2], "{label} snap={snap}: both-lazy must match eager");
+            // Scroll up and back down via remount path (no view version change) and compare with eager.
+            let max = sl.offset;
+            lazy.update(move |_, tx| tx.scroll_to_y("scroll", max - 400.));
+            advance(&mut lazy);
+            lazy.update(move |_, tx| tx.scroll_to_y("scroll", max));
+            advance(&mut lazy);
+            let sl_after = sample(&lazy, true);
+            assert_eq!(delta(&se, &sl_after), [0.; 2], "{label} snap={snap}: remount round trip must match eager");
+            both.update(|s, _| s.shape.overscan = 1.);
+            advance(&mut both);
+            assert_eq!(delta(&se, &sample(&both, true)), [0.; 2], "{label} snap={snap}: rebuild overscan must match eager");
+        }
     }
 }

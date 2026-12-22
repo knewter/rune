@@ -6,6 +6,7 @@ use std::rc::Rc;
 use super::super::link_icon;
 use super::super::parser::{BlockMap, Source, SpanMap};
 use super::super::render::{Flow, Lead, Renderer};
+use super::super::style::hash::f32_bits;
 use super::super::{Align, Block, Color, Family, Inline, Span, Style, TextStyle};
 use super::{
     HAS_CODE, HAS_DIFF, HAS_IMAGE, HAS_INLINE_CODE, HAS_MATH, HAS_MERMAID, HAS_OPEN_TABLE, HAS_QUOTE, HashFmt,
@@ -72,6 +73,20 @@ fn hash_block_map(root: &BlockMap, h: &mut impl Hasher) {
 }
 
 impl Renderer<'_> {
+    #[inline]
+    pub(in crate::markdown) fn block_reads_text_width(&self, flags: u8, has_table: bool) -> bool {
+        has_table
+            // `InlineTextCtx::style()` exposes `text_width` to memoizable `on_inline_text` hooks.
+            || self.inline_text.is_some()
+            || (flags & HAS_CODE != 0
+                && (self.code_frame.as_ref().is_some_and(|w| w.frame.is_some())
+                    || self.renderers.is_some()
+                    || super::super::renderers::has_any_global_renderer()
+                    || cfg!(feature = "math")))
+            || (flags & HAS_MERMAID != 0
+                && (self.renderers.is_some() || super::super::renderers::has_diagram_hook()))
+    }
+
     pub(in crate::markdown) fn can_memo_flags(&self, flags: u8) -> bool {
         if flags & HAS_MATH != 0 { return false; }
         if flags & HAS_CODE != 0
@@ -162,7 +177,7 @@ impl Renderer<'_> {
         }
     }
 
-    fn hash_pre_content(&self, digest: (u64, u64), flags: u8, links: &[Rc<str>], h: &mut PairHasher) -> bool {
+    fn hash_pre_content(&self, digest: (u64, u64), flags: u8, has_table: bool, links: &[Rc<str>], h: &mut PairHasher) -> bool {
         if !self.can_memo_flags(flags) || !self.can_memo_links(!links.is_empty()) { return false; }
         digest.hash(h);
         if flags & HAS_CODE != 0 {
@@ -178,6 +193,9 @@ impl Renderer<'_> {
                     ready_gen.hash(h);
                 }
             }
+        }
+        if self.block_reads_text_width(flags, has_table) {
+            self.s.text_width.map(f32_bits).hash(h);
         }
         self.hash_pre_links(links, h);
         true
@@ -211,6 +229,7 @@ impl Renderer<'_> {
     fn hash_block_direct(&self, root_b: &Block, root_map: Option<&BlockMap>, h: &mut PairHasher) -> bool {
         enum Step<'a> { Block(&'a Block, Option<&'a BlockMap>), Len(usize) }
         let mut stack = vec![Step::Block(root_b, root_map)];
+        let mut reads_text_width = self.block_reads_text_width(0, false);
         while let Some(step) = stack.pop() {
             match step {
                 Step::Len(n) => n.hash(h),
@@ -220,12 +239,14 @@ impl Renderer<'_> {
                     (Block::Heading(level, inl), _) => { (2u8, *level).hash(h); if !self.hash_inline_direct(inl, h) { return false; } }
                     (Block::Code(code), _) => {
                         if !self.can_memo_flags(HAS_CODE) { return false; }
+                        reads_text_width |= self.block_reads_text_width(HAS_CODE, false);
                         let keys = self.code_frame.as_ref().map(|w| (w.frame_key, w.wrap_key));
                         (3u8, self.wrap_code_default(), keys, code).hash(h);
                     }
                     (Block::Diff(src), map_opt) => { if !self.can_memo_flags(HAS_DIFF) { return false; } let open = matches!(map_opt, Some(BlockMap::Diff { open: true, .. })); (4u8, open, src).hash(h); }
                     (Block::Mermaid(src), _) => {
                         if !self.can_memo_flags(HAS_MERMAID) { return false; }
+                        reads_text_width |= self.block_reads_text_width(HAS_MERMAID, false);
                         (self.diagram_frame_key, super::super::renderers::diagram_generation()).hash(h);
                         #[cfg(feature = "mermaid")]
                         {
@@ -255,6 +276,7 @@ impl Renderer<'_> {
                     }
                     (Block::Table(t), _) => {
                         if t.open && self.streaming { return false; }
+                        reads_text_width = true;
                         (10u8, t.open, t.align.len(), t.head.len(), t.rows.len()).hash(h);
                         for a in &t.align { hash_align(*a, h); }
                         if !t.head.iter().all(|c| self.hash_inline_direct(c, h))
@@ -265,6 +287,9 @@ impl Renderer<'_> {
                     }
                 },
             }
+        }
+        if reads_text_width {
+            self.s.text_width.map(f32_bits).hash(h);
         }
         true
     }
@@ -277,7 +302,7 @@ impl Renderer<'_> {
         self.settled_common_digest(
             |h| (1u8, self.base_hash(), key, top.to_bits(), dir, cap_prose).hash(h),
             |h| match pre.filter(|p| self.can_use_pre(p.flags, p.links())) {
-                Some(p) => self.hash_pre_content(p.digest, p.flags, p.links(), h),
+                Some(p) => self.hash_pre_content(p.digest, p.flags, p.has_table(), p.links(), h),
                 None => self.hash_block_direct(b, Some(map), h),
             },
             |h| if !self.highlights.is_empty() { hash_block_map(map, h); },
@@ -293,7 +318,7 @@ impl Renderer<'_> {
         self.settled_common_digest(
             |h| (2u8, self.base_hash()).hash(h),
             |h| match pre.filter(|p| self.can_use_pre(p.flags, p.links())) {
-                Some(p) => self.hash_pre_content(p.digest, p.flags, p.links(), h),
+                Some(p) => self.hash_pre_content(p.digest, p.flags, p.has_table(), p.links(), h),
                 None => {
                     item.len().hash(h);
                     item.iter().enumerate().all(|(j, b)| self.hash_block_direct(b, imap.get(j), h))
@@ -352,10 +377,19 @@ impl Renderer<'_> {
         Some(h.finish128())
     }
 
-    pub(in crate::markdown) fn settled_code_card_digest(&self, code: &str, source: Option<&Source>, map: Option<&SpanMap>, wrapped: bool) -> Option<(u64, u64)> {
+    pub(in crate::markdown) fn settled_code_card_digest(
+        &self, code: &str, pre_digest: Option<(u64, u64)>, source: Option<&Source>, map: Option<&SpanMap>,
+        wrapped: bool, inline_lang: bool,
+    ) -> Option<(u64, u64)> {
         if !self.highlighter.is_builtin() || source.is_some_and(|s| s.open) { return None; }
+        // Matches `precompute_block` (`(3u8, code)`) so callers with and without `PreBlock` agree.
+        let digest = pre_digest.unwrap_or_else(|| {
+            let mut ch = PairHasher::new();
+            (3u8, code).hash(&mut ch);
+            ch.finish128()
+        });
         let mut h = PairHasher::new();
-        (3u8, self.base_hash(), wrapped, code).hash(&mut h);
+        (3u8, self.base_hash(), wrapped, inline_lang, digest).hash(&mut h);
         match source {
             Some(s) => (1u8, &s.lang, s.len, s.coloured, s.open).hash(&mut h),
             None => 0u8.hash(&mut h),
@@ -364,10 +398,18 @@ impl Renderer<'_> {
         Some(h.finish128())
     }
 
-    pub(in crate::markdown) fn settled_diff_card_digest(&self, src: &str, open: bool, map: Option<&SpanMap>) -> Option<(u64, u64)> {
+    pub(in crate::markdown) fn settled_diff_card_digest(
+        &self, src: &str, pre_digest: Option<(u64, u64)>, open: bool, map: Option<&SpanMap>,
+    ) -> Option<(u64, u64)> {
         if open { return None; }
+        // Matches `precompute_block` (`(4u8, false, src)`) for settled diffs.
+        let digest = pre_digest.unwrap_or_else(|| {
+            let mut dh = PairHasher::new();
+            (4u8, false, src).hash(&mut dh);
+            dh.finish128()
+        });
         let mut h = PairHasher::new();
-        (6u8, self.base_hash(), src).hash(&mut h);
+        (6u8, self.base_hash(), digest).hash(&mut h);
         if !self.highlights.is_empty() && let Some(m) = map { hash_span_map(m, &mut h); }
         Some(h.finish128())
     }
@@ -388,6 +430,9 @@ impl Renderer<'_> {
         if !self.can_memo_inline_text() { return None; }
         let mut h = PairHasher::new();
         (4u8, self.base_hash(), cell_role, key, extra, font, color, pad.map(f32::to_bits), table_dir).hash(&mut h);
+        if self.inline_text.is_some() {
+            self.s.text_width.map(f32_bits).hash(&mut h);
+        }
         match pre.filter(|p| self.can_use_pre(p.flags, &p.links)) {
             Some(p) => {
                 if !self.can_memo_flags(p.flags) || !self.can_memo_links(!p.links.is_empty()) { return None; }
@@ -430,7 +475,7 @@ impl Renderer<'_> {
     }
 
     /// Computes an `O(1)` table-level column-width cache key from `pb.digest` when the table is
-    /// fully settled and no per-URL or custom-inline callbacks require row-level inspection.
+    /// measured in full and no per-URL or custom-inline callbacks require row-level inspection.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::markdown) fn table_widths_fast_key(
         &self,
@@ -441,7 +486,7 @@ impl Renderer<'_> {
         head_font: TextStyle,
         body_font: TextStyle,
         inline_code_key: (u32, u32, u32, u32, bool, Family, &'static str),
-        epoch: u64,
+        metrics: crate::MetricsKey,
         cap: f32,
         head_pad: [f32; 2],
     ) -> Option<(u64, u64)> {
@@ -459,7 +504,8 @@ impl Renderer<'_> {
         (1u8, pb.digest, n, sampled, row_len, head_font, body_font).hash(&mut h);
         (
             inline_code_key,
-            epoch,
+            self.s.linked_code_chip.is_some(),
+            metrics,
             self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),
             cap.to_bits(),
             self.s.table_pad.map(f32::to_bits),
@@ -469,28 +515,31 @@ impl Renderer<'_> {
             .hash(&mut h);
         if self.inline_text.is_some() {
             let flow = self.flow.get();
-            (self.base_hash(), self.s.table_head_text, self.s.text, flow.lists, flow.quoted).hash(&mut h);
+            let tw = self.s.text_width.map(f32_bits);
+            (self.base_hash(), tw, self.s.table_head_text, self.s.text, flow.lists, flow.quoted).hash(&mut h);
         }
         Some(h.finish128())
     }
 
     pub(in crate::markdown) fn table_row_width_key(
         &self, cells: &[Inline], pre: Option<&PreRow>, (n, is_head, cell_color): (usize, bool, Color),
-        fkey: TextStyle, inline_code_key: (u32, u32, u32, u32, bool, Family, &'static str), epoch: u64,
+        fkey: TextStyle, inline_code_key: (u32, u32, u32, u32, bool, Family, &'static str), metrics: crate::MetricsKey,
     ) -> (u64, u64) {
         let mut h = PairHasher::new();
         (
             n,
             fkey,
             inline_code_key,
-            epoch,
+            self.s.linked_code_chip.is_some(),
+            metrics,
             cells.len().min(n),
             self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),
         )
             .hash(&mut h);
         if self.inline_text.is_some() {
             let flow = self.flow.get();
-            (self.base_hash(), is_head, cell_color, flow.lists, flow.quoted).hash(&mut h);
+            let tw = self.s.text_width.map(f32_bits);
+            (self.base_hash(), tw, is_head, cell_color, flow.lists, flow.quoted).hash(&mut h);
         }
         match pre.filter(|p| cells.len() <= n && self.can_use_pre(p.flags, &p.links)) {
             Some(p) => {

@@ -261,9 +261,9 @@ fn tree_scroll_bar_renders_drags_wheels_pages_reveals_with_zero_commits() {
     assert!(thumb.rect[3] >= 20.0 && bar.opacity > 0.5, "thumb={:?} opacity={}", thumb.rect, bar.opacity);
     assert!(bar.rect[0] > 200.0, "LTR bar sits on the right edge: {:?}", bar.rect);
 
-    // Drain Frame-1 budgeted virtual overscan fills before measuring zero-commit scrolling.
-    for _ in 0..20 {
-        if !rt.frame(1.0 / 60.0) {
+    // Drain budgeted virtual overscan fills and pending idle-tail wakes before measuring commits.
+    for _ in 0..60 {
+        if !rt.frame(1.0 / 60.0) && rt.wake_deadline().is_none() {
             break;
         }
     }
@@ -710,4 +710,237 @@ fn empty_branches_respect_rtl_multi_select_mods_and_inert() {
     rt.frame(0.0);
     assert!(!rt.state.files.is_expanded("empty"));
     assert!(rt.state.toggles.is_empty());
+}
+
+#[test]
+fn file_tree_prunes_nested_collisions_before_compacting_folders() {
+    let mut m = FileTree::new().build_entries([
+        ("a/b", Some(1u32)),
+        ("a/b/c", Some(2)),
+        ("a/b/c/d/main.rs", Some(3)),
+    ]);
+    m.expand_all();
+    assert!(m.is_branch("a/b/c/d"), "nested colliding files must not block compaction");
+    assert_eq!(m.get("a/b/c/d").unwrap().name, "a/b/c/d");
+    assert!(m.get("a").is_none() && m.get("a/b").is_none() && m.get("a/b/c").is_none());
+    assert_eq!(m.get("a/b/c/d/main.rs").unwrap().data, Some(3));
+
+    let mut dup = FileTree::new().build_entries([
+        ("x/y/z", None),
+        ("x/y", Some(10u32)),
+        ("x/y", Some(11)),
+    ]);
+    dup.expand_all();
+    assert!(dup.is_branch("x/y/z"));
+    assert_eq!(dup.get("x/y/z").unwrap().name, "x/y/z");
+    assert!(dup.get("x").is_none() && dup.get("x/y").is_none());
+
+    // A non-colliding sibling file still stops compaction above it while the child chain compacts.
+    let mut sibling = FileTree::new().build_entries([
+        ("p/q/r", None),
+        ("p/q", Some(1u32)),
+        ("p/keep.txt", Some(2)),
+    ]);
+    sibling.expand_all();
+    assert!(sibling.is_branch("p") && sibling.get("p").unwrap().name == "p");
+    assert!(sibling.is_branch("p/q/r") && sibling.get("p/q/r").unwrap().name == "q/r");
+    assert!(sibling.get("p/q").is_none());
+    assert_eq!(sibling.get("p/keep.txt").unwrap().data, Some(2));
+}
+
+#[test]
+fn virtualized_tree_begin_edit_reveals_offscreen_row_and_escape_cancels_when_unfocused() {
+    struct EditApp {
+        files: TreeModel<String>,
+        renames: Vec<(String, String)>,
+        cancels: Vec<String>,
+    }
+    fn edit_view(s: &EditApp, _: &mut Cx<EditApp>) -> El {
+        let k = Kit::neutral(true);
+        col().size(260.0, 200.0).child(
+            Tree::new(|a: &EditApp| &a.files, |a: &mut EditApp| &mut a.files, owned_label)
+                .name("Files")
+                .on_rename(|a: &mut EditApp, id, next, _| a.renames.push((id.to_owned(), next.to_owned())))
+                .on_rename_cancel(|a: &mut EditApp, id, _| a.cancels.push(id.to_owned()))
+                .build(s, &k)
+                .h(200.0),
+        )
+    }
+    let make_rt = || {
+        let mut files = TreeModel::new().key("files");
+        for i in 0..120 {
+            files.insert(None, format!("r{i}"), format!("Row {i}"));
+        }
+        let mut rt = Runtime::new(
+            EditApp { files, renames: Vec::new(), cancels: Vec::new() },
+            edit_view,
+            (260.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.window_focus(true);
+        rt.frame(0.0);
+        rt
+    };
+
+    // 1. Direct begin_edit on a virtualized offscreen row scrolls it into view and focuses the editor.
+    let mut rt = make_rt();
+    assert!(find_key(&rt, "r100").is_none(), "target row starts offscreen");
+    rt.update(|s, _| assert!(s.files.begin_edit("r100", "Row 100")));
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.files.editing(), Some("r100"));
+    let target = row_rect(&rt, "r100");
+    assert!(target[1] >= -1.0 && target[1] + target[3] <= 201.0, "row {target:?} revealed");
+    assert!(
+        rt.elements().into_iter().any(|e| !e.exiting && e.key.as_deref() == Some("files-edit")),
+        "inline editor mounted after reveal",
+    );
+    assert!(rt.state.files.editor().unwrap().focused, "inline editor focused after reveal");
+
+    // 2. While the inline editor holds text focus and composes IME preedit, Escape does not cancel.
+    rt.ime(rune::Ime::Preedit("ka".into(), Some((2, 2)), Vec::new()));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.files.editor().unwrap().is_composing());
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.files.editing(), Some("r100"));
+    assert!(rt.state.cancels.is_empty());
+
+    // 3. When the tree root owns focus while an offscreen visible row is editing, plain Escape cancels.
+    let mut rt = make_rt();
+    rt.update(|s, tx| {
+        tx.focus("files", true);
+        assert!(s.files.begin_edit("r110", "Row 110"));
+        assert!(s.files.take_edit_focus_request());
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(find_key(&rt, "files-edit").is_none());
+    assert_eq!(rt.state.files.editing(), Some("r110"));
+
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::SHIFT });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.files.editing(), Some("r110"), "modified Escape must not cancel");
+    assert!(rt.state.cancels.is_empty());
+
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.files.editing(), None);
+    assert_eq!(rt.state.cancels, ["r110"]);
+    assert!(rt.state.renames.is_empty());
+}
+
+#[test]
+fn unrelated_sibling_update_skips_full_key_scan_while_reconciling_order_and_replacement() {
+    use std::cell::Cell;
+
+    const COUNT: usize = 240;
+
+    thread_local! {
+        static GET_CALLS: Cell<usize> = const { Cell::new(0) };
+        static TOP_SELECTED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    struct App {
+        counter: usize,
+        files: TreeModel<String>,
+    }
+
+    fn make_model(prefix: &str, label_prefix: &str) -> TreeModel<String> {
+        let mut files = TreeModel::new().key("files");
+        for i in 0..COUNT {
+            files.insert(None, format!("{prefix}{i:04}"), format!("{label_prefix} {i:04}"));
+        }
+        files
+    }
+
+    fn app_view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .size(260.0, 144.0)
+            .child(rune::text(format!("count {}", s.counter)).h(24.0))
+            .child(
+                Tree::new(
+                    |a: &App| {
+                        GET_CALLS.with(|c| c.set(c.get() + 1));
+                        &a.files
+                    },
+                    |a: &mut App| &mut a.files,
+                    owned_label,
+                )
+                .row_el(|_: &App, _: &String, r: &TreeRow<'_>, e: El| {
+                    if r.id == "r0239" {
+                        TOP_SELECTED.with(|c| c.set(r.selected));
+                    }
+                    e
+                })
+                .name("Files")
+                .build(s, &k)
+                .h(120.0),
+            )
+    }
+
+    let live_row = |rt: &Runtime<App>, id: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.role == "treeitem" && e.key.as_deref() == Some(id))
+    };
+
+    let mut rt = Runtime::new(
+        App { counter: 0, files: make_model("r", "Row") },
+        app_view,
+        (260.0, 144.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let mounted = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.role == "treeitem")
+        .count();
+    assert!(mounted > 0 && mounted < COUNT / 2, "expected virtualized window, got {mounted}");
+    assert!(live_row(&rt, "r0000").is_some());
+    assert!(live_row(&rt, "r0239").is_none());
+
+    // Unrelated sibling update must stay O(mounted) instead of rescanning all row keys.
+    GET_CALLS.with(|c| c.set(0));
+    rt.update(|s, _| s.counter += 1);
+    rt.frame(1.0 / 60.0);
+    let sibling_gets = GET_CALLS.with(Cell::get);
+    assert!(
+        sibling_gets <= mounted * 3 + 16 && sibling_gets < COUNT,
+        "expected O(mounted) getter calls (mounted={mounted}), got {sibling_gets} for {COUNT} rows",
+    );
+
+    // Equal-count reorder still reconciles mounted keys and bounds.
+    rt.update(|s, _| s.files.sort_by(|a, b| b.cmp(a)));
+    rt.frame(1.0 / 60.0);
+    let first = live_row(&rt, "r0239").expect("reordered first row must mount");
+    let second = live_row(&rt, "r0238").expect("reordered second row must mount");
+    assert!(first.target[1] < second.target[1]);
+    assert!(live_row(&rt, "r0000").is_none(), "reordered last row must unmount");
+
+    // Selection and label updates still reach mounted row builders without rescanning all keys.
+    TOP_SELECTED.with(|c| c.set(false));
+    GET_CALLS.with(|c| c.set(0));
+    rt.update(|s, _| {
+        *s.files.get_mut("r0239").unwrap() = "Renamed".into();
+        s.files.select("r0239");
+    });
+    rt.frame(1.0 / 60.0);
+    let edit_gets = GET_CALLS.with(Cell::get);
+    assert!(
+        edit_gets <= mounted * 3 + 16 && edit_gets < COUNT,
+        "expected O(mounted) getter calls on relabel/select (mounted={mounted}), got {edit_gets}",
+    );
+    assert_eq!(live_row(&rt, "r0239").and_then(|e| e.label).as_deref(), Some("Renamed"));
+    assert!(TOP_SELECTED.with(Cell::get), "selected flag must reach mounted row builder");
+
+    // Equal-count replacement with a fresh TreeModel under the same key reconciles mounted rows.
+    rt.update(|s, _| s.files = make_model("n", "New"));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(live_row(&rt, "n0000").and_then(|e| e.label).as_deref(), Some("New 0000"));
+    assert!(live_row(&rt, "r0239").is_none(), "replaced model rows must unmount");
 }

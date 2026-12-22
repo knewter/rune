@@ -48,6 +48,7 @@ impl Scene {
                         self.resting.nodes[r].frame = frame;
                         self.resting.nodes[r].set_edge_frame(!rect_edges_roundtrip_exact(frame));
                     }
+                    self.bump_frame_land_gen();
                     return;
                 }
                 self.promote_resting(r)
@@ -83,6 +84,7 @@ impl Scene {
                 self.end_path(i);
             }
             self.nodes[i].frame = frame;
+            self.bump_frame_land_gen();
             if has_store_frame || self.node_track(i, prop::FRAME.id).is_some() {
                 self.nodes[i].set_edge_frame(false);
                 self.track_set(i, prop::FRAME, frame);
@@ -109,6 +111,7 @@ impl Scene {
         {
             self.intent(id, Intent::POSITION | Intent::SIZE, 0.0);
             self.nodes[i].frame = frame;
+            self.bump_frame_land_gen();
             self.nodes[i].set_edge_frame(!rect_edges_roundtrip_exact(frame));
             self.mark_dirty(i);
             return;
@@ -140,6 +143,7 @@ impl Scene {
                 vel[k] += speed;
             }
             self.nodes[i].frame = frame;
+            self.bump_frame_land_gen();
             self.start_path(i, start, vel, anim);
             return;
         }
@@ -175,6 +179,7 @@ impl Scene {
             }
         }
         self.nodes[i].frame = frame;
+        self.bump_frame_land_gen();
         self.nodes[i].set_edge_frame(false);
         let tid = self.node_track(i, prop::FRAME.id).unwrap();
         self.store.set_scene_owned(tid, true);
@@ -244,7 +249,7 @@ impl Scene {
             let i = slot as usize;
             let n = &self.nodes[i];
             if !n.is_alive() || !n.last.is_presented() { continue; }
-            let shown_rect = snap_rect(Rect::new(n.origin.x, n.origin.y, n.world.w, n.world.h), self.presented_scale);
+            let shown_rect = self.presented_snap.snap_rect(Rect::new(n.origin.x, n.origin.y, n.world.w, n.world.h));
             let w = self.world_dual(i);
             let o = self.origin_dual(i);
             let ideal = [o[0].x, o[1].x, o[0].x + w[2].x - w[0].x, o[1].x + w[3].x - w[1].x];

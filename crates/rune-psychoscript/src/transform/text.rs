@@ -56,21 +56,53 @@ pub(super) fn collect_binding_names<'a>(pat: &BindingPattern<'a>, out: &mut Vec<
 }
 
 pub(super) fn apply_edits(source: &str, mut edits: Vec<Edit>) -> String {
+    let mut out = String::with_capacity(source.len() + 128);
+    apply_edits_into(source, 0, &mut edits, &mut out);
+    out
+}
+
+/// Applies `edits` (whose byte offsets index the full source, with `source` starting at `base`)
+/// and appends the result directly into `out`, sorting `edits` in place if needed.
+pub(super) fn apply_edits_into(source: &str, base: usize, edits: &mut [Edit], out: &mut String) {
     // Zero-width inserts at `pos` sort BEFORE non-empty edits starting at `pos` so
     // trailing `; exports.a = a;` on statement A is never skipped by adjacent statement B.
-    edits.sort_by_key(|e| (e.start, e.start != e.end, Reverse(e.end)));
-    let mut out = String::with_capacity(source.len() + 128);
+    let key = |e: &Edit| (e.start, e.start != e.end, Reverse(e.end));
+    if !edits.is_sorted_by_key(key) {
+        let mut order: Vec<usize> = (0..edits.len()).collect();
+        order
+            .sort_unstable_by(|&a, &b| key(&edits[a]).cmp(&key(&edits[b])).then_with(|| a.cmp(&b)));
+        for start in 0..order.len() {
+            let mut cur = start;
+            while order[cur] != start {
+                let next = order[cur];
+                order[cur] = cur;
+                edits.swap(cur, next);
+                cur = next;
+            }
+            order[cur] = cur;
+        }
+    }
+    out.reserve(source.len());
     let mut cursor = 0usize;
-    for Edit { start, end, text } in edits {
+    for edit in edits.iter() {
+        debug_assert!(
+            edit.start >= base && edit.end <= base + source.len(),
+            "edit {}..{} outside {base}..{}",
+            edit.start,
+            edit.end,
+            base + source.len(),
+        );
+        let start = edit.start - base;
+        let end = edit.end - base;
         if start < cursor {
             debug_assert!(
-                text.is_none(),
+                edit.text.is_none(),
                 "unexpected overlapping replacement/insert edit at {start}..{end} (cursor {cursor})"
             );
             continue;
         }
         out.push_str(&source[cursor..start]);
-        match text {
+        match edit.text.as_deref() {
             None => {
                 for ch in source[start..end].chars() {
                     out.push(if ch == '\n' || ch == '\r' { ch } else { ' ' });
@@ -78,13 +110,13 @@ pub(super) fn apply_edits(source: &str, mut edits: Vec<Edit>) -> String {
                 cursor = end;
             }
             Some(s) if start == end => {
-                out.push_str(&s);
+                out.push_str(s);
                 cursor = start;
             }
             Some(s) => {
                 let orig = source[start..end].bytes().filter(|&b| b == b'\n').count();
                 let next = s.bytes().filter(|&b| b == b'\n').count();
-                out.push_str(&s);
+                out.push_str(s);
                 for _ in next..orig {
                     out.push('\n');
                 }
@@ -93,7 +125,6 @@ pub(super) fn apply_edits(source: &str, mut edits: Vec<Edit>) -> String {
         }
     }
     out.push_str(&source[cursor..]);
-    out
 }
 
 /// Returns `true` when a statement ending at `end` has no trailing `;` and the next significant

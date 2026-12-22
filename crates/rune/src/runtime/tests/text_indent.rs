@@ -9,7 +9,7 @@ use crate::{Direction, Env, Span, TextStyle};
 
 fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
     let mut px = vec![0u8; (w * h * 4) as usize];
-    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0; 4]);
+    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0; 4]).spatial_nodes(rt.spatial_nodes());
     cpu_boot::paint(&scene, &mut Target::new(&mut px, w, h), 1).expect("cpu_boot paints");
     px
 }
@@ -246,10 +246,10 @@ fn accessibility_tree_html_export_and_dir_by_paragraph_respect_text_indent() {
     // Accessibility tree keeps full text content and reflects the indented first run's x0.
     let tree = rt.accessibility_tree();
     let indented_runs: Vec<_> = tree.nodes.iter()
-        .filter(|(_, n)| n.role() == accesskit::Role::TextRun && n.value().is_some_and(|v| v.starts_with("Indented")))
+        .filter(|(_, n)| n.role() == rune_a11y::Role::TextRun && n.value().is_some_and(|v| v.starts_with("Indented")))
         .collect();
     let plain_runs: Vec<_> = tree.nodes.iter()
-        .filter(|(_, n)| n.role() == accesskit::Role::TextRun && n.value().is_some_and(|v| v.starts_with("Plain")))
+        .filter(|(_, n)| n.role() == rune_a11y::Role::TextRun && n.value().is_some_and(|v| v.starts_with("Plain")))
         .collect();
     assert!(!indented_runs.is_empty() && !plain_runs.is_empty());
     let ind_x0 = indented_runs[0].1.bounds().unwrap().x0;

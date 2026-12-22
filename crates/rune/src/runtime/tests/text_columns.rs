@@ -82,7 +82,7 @@ fn balanced_columns_reduce_height_and_preserve_shrink_to_fit_fixed_point() {
     let mut rt = Runtime::new((), view, (500.0, 900.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    let h1 = node_by_key(&rt, "single").local.h;
+    let h1 = rt.geom().h(node_by_key(&rt, "single"));
     let c2_node = node_by_key(&rt, "cols2");
     let c3_node = node_by_key(&rt, "cols3");
     let cl2 = c2_node.text_layout().unwrap().columns().expect("2-col layout");
@@ -90,9 +90,10 @@ fn balanced_columns_reduce_height_and_preserve_shrink_to_fit_fixed_point() {
 
     assert_eq!(cl2.column_count(), 2);
     assert_eq!(cl3.column_count(), 3);
-    assert!(c2_node.local.h < h1, "2-column height {} must be < single-column {h1}", c2_node.local.h);
-    assert!(c2_node.local.h < cl2.layout.height(), "2-column height {} must be < unwrapped-stack {}", c2_node.local.h, cl2.layout.height());
-    assert!(c3_node.local.h <= c2_node.local.h, "3-column height {} must be <= 2-column {}", c3_node.local.h, c2_node.local.h);
+    let (c2_h, c3_h) = (rt.geom().h(c2_node), rt.geom().h(c3_node));
+    assert!(c2_h < h1, "2-column height {} must be < single-column {h1}", c2_h);
+    assert!(c2_h < cl2.layout.height(), "2-column height {} must be < unwrapped-stack {}", c2_h, cl2.layout.height());
+    assert!(c3_h <= c2_h, "3-column height {} must be <= 2-column {}", c3_h, c2_h);
 
     // Shrink-to-fit element matches its laid-out column height (no re-wrap mismatch between measure and layout).
     let s2_node = node_by_key(&rt, "shrink2");
@@ -100,10 +101,11 @@ fn balanced_columns_reduce_height_and_preserve_shrink_to_fit_fixed_point() {
     let scl2 = s2_laid.columns().expect("shrink 2-col layout");
     assert_eq!(scl2.column_count(), 2);
     let s2_h = s2_laid.view().height();
+    let s2_node_h = rt.geom().h(s2_node);
     assert!(
-        (s2_node.local.h - s2_h).abs() <= 1.0,
+        (s2_node_h - s2_h).abs() <= 1.0,
         "shrink-to-fit measured h={} must match laid-out h={s2_h}",
-        s2_node.local.h
+        s2_node_h
     );
 }
 
@@ -232,7 +234,7 @@ fn drag_selection_across_columns_copies_exact_utf8_without_tab_and_never_bridges
     let painted_sel: Vec<[f32; 4]> = rt
         .instances
         .iter()
-        .filter(|inst| inst.params[1] == crate::render::KIND_RECT && inst.fill[3] > 0.0 && inst.fill[2] > inst.fill[0])
+        .filter(|inst| inst.kind() == Some(crate::render::Kind::Rect) && inst.fill[3] > 0.0 && inst.fill[2] > inst.fill[0])
         .map(|inst| inst.rect)
         .collect();
     assert!(painted_sel.len() >= 2, "expected multiple painted selection quads across columns");
@@ -371,7 +373,7 @@ fn a11y_exposes_single_text_node_with_per_column_run_bounds() {
         .children()
         .iter()
         .filter_map(|cid| tree.nodes.iter().find(|(id, _)| id == cid).map(|(_, n)| n))
-        .filter(|n| n.role() == accesskit::Role::TextRun)
+        .filter(|n| n.role() == rune_a11y::Role::TextRun)
         .collect();
     let cl = node_by_key(&rt, "editorial").text_layout().unwrap().columns().unwrap();
     assert_eq!(runs.len(), cl.layout.len(), "one TextRun per visual line across columns");
@@ -488,4 +490,60 @@ fn live_check_and_keep_epoch_detect_text_columns_change() {
         let diff = print_before.first_difference(&rt.core().view_print());
         assert!(diff.is_some(), "live_check must detect text_columns change");
     }
+}
+
+#[test]
+fn toggling_orphans_and_widows_updates_intrinsic_height_in_taffy_cache() {
+    fn view(cols: &TextColumns, _: &mut Cx<TextColumns>) -> El {
+        let mut el = text(ARTICLE)
+            .key("mc")
+            .font(style())
+            .w(340.0)
+            .max_lines(3);
+        el.set_text_columns(*cols);
+        col().size(400.0, 300.0).child(el)
+    }
+
+    let unconstrained = TextColumns::new(2, 20.0);
+    let constrained = unconstrained.orphans(2).widows(2);
+
+    let mut rt = Runtime::new(unconstrained, view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let node0 = node_by_key(&rt, "mc");
+    let h0 = rt.geom().h(node0);
+    let cl0 = node0.text_layout().unwrap().columns().expect("unconstrained 2-col layout");
+    assert_eq!(cl0.column_count(), 2);
+    assert_eq!(cl0.columns[0].lines, 0..2);
+    assert_eq!(cl0.columns[1].lines, 2..3);
+
+    // Toggling only orphans/widows on unchanged text must invalidate Taffy's measure cache and
+    // grow intrinsic height from 2 lines (~40px) to 3 lines (~60px) as the 3-line paragraph stays whole.
+    rt.update(|cols, _| *cols = constrained);
+    rt.frame(1.0 / 60.0);
+
+    let node1 = node_by_key(&rt, "mc");
+    let h1 = rt.geom().h(node1);
+    let cl1 = node1.text_layout().unwrap().columns().expect("constrained layout");
+    assert_eq!(cl1.column_count(), 1);
+    assert_eq!(cl1.columns[0].lines, 0..3);
+    assert!(
+        h1 > h0 + 15.0,
+        "enabling orphans(2).widows(2) must increase measured height ({h0} -> {h1})"
+    );
+
+    // Toggling back restores the 2-column balanced split and original intrinsic height.
+    rt.update(|cols, _| *cols = unconstrained);
+    rt.frame(2.0 / 60.0);
+
+    let node2 = node_by_key(&rt, "mc");
+    let cl2 = node2.text_layout().unwrap().columns().expect("restored 2-col layout");
+    assert_eq!(cl2.column_count(), 2);
+    assert_eq!(cl2.columns[0].lines, 0..2);
+    let node2_h = rt.geom().h(node2);
+    assert!(
+        (node2_h - h0).abs() <= 1.0,
+        "restoring unconstrained columns must restore measured height ({h0} vs {})",
+        node2_h
+    );
 }

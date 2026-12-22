@@ -78,7 +78,7 @@ fn grow_buffer_steps_1_5x_above_512k_instead_of_doubling_to_2m() {
     let mut ramp = GrowBuffer::new(
         &device,
         "1.5x ramp test",
-        wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
         stride,
         256,
         0,
@@ -100,7 +100,7 @@ fn grow_buffer_steps_1_5x_above_512k_instead_of_doubling_to_2m() {
     let mut crossing = GrowBuffer::new(
         &device,
         "1.5x 1mib crossing test",
-        wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
         stride,
         256,
         0,
@@ -118,7 +118,7 @@ fn grow_buffer_steps_1_5x_above_512k_instead_of_doubling_to_2m() {
 
 #[test]
 fn padded_row_bytes_aligns_to_wgpu_copy_alignment() {
-    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let align = rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     assert_eq!(padded_row_bytes(0, 4), 0);
     assert_eq!(padded_row_bytes(1, 4), align);
     assert_eq!(padded_row_bytes(64, 4), 256);
@@ -133,6 +133,26 @@ fn unpad_rows_strips_trailing_padding() {
     assert_eq!(unpad_rows(&data, 4, 2, 8), [1, 2, 3, 4, 5, 6, 7, 8]);
     assert_eq!(unpad_rows(&data[..8], 4, 1, 8), [1, 2, 3, 4]);
     assert!(unpad_rows(&[], 4, 0, 256).is_empty());
+}
+
+#[test]
+fn try_unpad_rows_handles_padding_short_and_overlapping_rows() {
+    let data = [1, 2, 3, 4, 9, 9, 9, 9, 5, 6, 7, 8, 9, 9, 9, 9];
+    assert_eq!(try_unpad_rows(&data, 4, 2, 8).as_deref(), Some(&[1, 2, 3, 4, 5, 6, 7, 8][..]));
+    assert_eq!(try_unpad_rows(&data[..8], 4, 3, 8).as_deref(), Some(&[1, 2, 3, 4][..]));
+    assert_eq!(try_unpad_rows(&data, 0, 3, 8).as_deref(), Some(&[][..]));
+    assert_eq!(try_unpad_rows(&[], 4, 0, 256).as_deref(), Some(&[][..]));
+    assert_eq!(try_unpad_rows(&data[..3], 4, 1, 8).as_deref(), Some(&[][..]));
+    // Overlapping stride (`padded_row < row_bytes`) still reserves exact output capacity.
+    let overlap = [1, 2, 3, 4, 5, 6];
+    assert_eq!(
+        try_unpad_rows(&overlap, 4, 3, 1).as_deref(),
+        Some(&[1, 2, 3, 4, 2, 3, 4, 5, 3, 4, 5, 6][..])
+    );
+    assert_eq!(
+        try_unpad_rows(&overlap, 4, 3, 0).as_deref(),
+        Some(&[1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4][..])
+    );
 }
 
 #[test]
@@ -235,7 +255,7 @@ fn grow_buffer_cooldown_defers_live_2x_shrink_to_ensure_and_resets_on_burst() {
     let mut buf = GrowBuffer::new(
         &device,
         "cooldown shrink test",
-        wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
         stride,
         256,
         0,
@@ -291,4 +311,28 @@ fn grow_buffer_cooldown_defers_live_2x_shrink_to_ensure_and_resets_on_burst() {
     assert_eq!(buf.capacity(), 256);
     assert_eq!(buf.buffer().size(), min_bytes);
     assert_eq!(buf.cooldown_state(), CooldownState::Active);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn readback_row_bytes_saturates_instead_of_overflowing() {
+    let Some((device, _queue)) = crate::tests::gpu() else { return };
+    let make = |width: u32, bytes_per_pixel: u32| Readback {
+        buffer: crate::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
+            label: Some("readback row_bytes test"),
+            size: 4,
+            usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })),
+        width,
+        height: 1,
+        bytes_per_pixel,
+        padded_row: 0,
+    };
+    assert_eq!(make(64, 4).row_bytes(), 256);
+    assert_eq!(make(0, 4).row_bytes(), 0);
+    assert_eq!(
+        make(u32::MAX, u32::MAX).row_bytes(),
+        (u32::MAX as usize).saturating_mul(u32::MAX as usize),
+    );
 }

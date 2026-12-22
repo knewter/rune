@@ -1,8 +1,9 @@
 //! Budgeted GPU image residency placement, O(1) head/tail lookup, rest/unseen demotion, and OS
 //! memory-pressure trimming for [`ImageAtlas`].
 
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+use rune_core::{FxHashMap, FxHashSet};
 
 mod lifecycle;
 
@@ -21,7 +22,7 @@ impl Default for ImageAtlas {
         Self {
             pages: Vec::new(),
             slots: crate::slots::Slots::default(),
-            starts: HashMap::new(),
+            starts: FxHashMap::default(),
             anim_clock: AnimClock::default(),
             frame: 0,
             next_upload_rev: 0,
@@ -41,14 +42,19 @@ impl Default for ImageAtlas {
             shown_slots: Vec::new(),
             touched_pages: Vec::new(),
             shown_pages: Vec::new(),
-            head_slots_by_source: HashMap::new(),
-            tail_slots_by_source: HashMap::new(),
-            shared_tail_pages: HashMap::new(),
-            residency_event_cursor: crate::residency::current_event_seq(),
-            unmanaged_slots: HashSet::new(),
-            unmanaged_pages: HashSet::new(),
+            head_slots_by_source: FxHashMap::default(),
+            tail_slots_by_source: FxHashMap::default(),
+            shared_tail_pages: FxHashMap::default(),
+            residency_event_cursor: if rune_core::render_used::image_used() {
+                crate::residency::current_event_seq()
+            } else {
+                0
+            },
+            unmanaged_slots: FxHashSet::default(),
+            unmanaged_pages: FxHashSet::default(),
             budget_pages_dirty: false,
             budget_indices_dirty: false,
+            budget_scratch: Default::default(),
             gauge: procwatch::Lease::empty(&crate::IMAGE_CACHES_GAUGE),
             copies: 0,
             #[cfg(test)]
@@ -148,7 +154,7 @@ impl ImageAtlas {
         for level in levels {
             let key = (source_id, level);
             if let Some(s) = self.slots.remove(&mut self.pages, &key) {
-                if s.touched {
+                if s.exposure.is_touched() {
                     self.deferred_this_frame.push((s.page, s.x, s.y, s.w));
                 } else {
                     self.pages[s.page].free_rect(s.x, s.y, s.w);

@@ -2,10 +2,10 @@
 //! viewport and its style move them.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{Color, Live, PointerEvent, ScrollPos};
+use rune_core::FxHashMap;
 
 #[cfg(doc)]
 use super::ScrollBar;
@@ -60,6 +60,8 @@ impl HitGate {
 /// share a local key keep independent bars.
 pub(super) struct Bar {
     pub(super) pos: Cell<ScrollPos>,
+    /// During a return the visible slot can differ from the proportional thumb.
+    pub(super) returning: Cell<bool>,
     pub(super) state: Cell<BarState>,
     /// A press on the thumb, the track or an arrow button, until its release.
     pub(super) press: Cell<Grip<BarPress>>,
@@ -109,7 +111,7 @@ pub(super) struct Bar {
 }
 
 #[derive(Default)]
-pub(super) struct BarMap(pub(super) HashMap<String, Rc<Bar>>);
+pub(super) struct BarMap(pub(super) FxHashMap<String, Rc<Bar>>);
 
 pub(super) fn bar_map() -> Rc<RefCell<BarMap>> {
     rune::runtime_slot(BarMap::default, None)
@@ -132,6 +134,7 @@ pub(super) fn kept(area_path: &str) -> Rc<Bar> {
     }
     let created = Rc::new(Bar {
         pos: Cell::new(ScrollPos::default()),
+        returning: Cell::new(false),
         state: Cell::new(BarState::Uninit),
         press: Cell::new(Grip::Idle),
         reach: Cell::new(Reach::Away),
@@ -201,38 +204,28 @@ pub(super) fn offset_along(at: ScrollPos, track: f32, top: f32, min: f32, a: usi
     rune_headless::scroll_bar::offset_along(at, track, top, min, a, px)
 }
 
-/// The thumb track's length for a viewport at `at` leaving `corner` points clear at its far end
-/// (excluding any end arrow buttons), and whether a bar shows on it at all.
+/// The thumb track's length for a viewport at `at` leaving `|corner|` points clear at its far
+/// (`corner > 0`) or start (`corner < 0`) end, and whether a bar shows on it at all.
 pub(super) fn track_len_with(at: ScrollPos, t: &Track, corner: f32) -> (f32, bool) {
-    let a = t.along();
-    let len = at.viewport[a] - t.top - 2.0 * t.inset - corner - 2.0 * t.arrow;
-    rune_headless::scroll_bar::track_length(
-        at.viewport[a],
-        at.max[a],
-        t.top,
-        t.inset,
-        corner,
-        t.arrow,
-        t.min_thumb_for(len),
-    )
+    let (a, c) = (t.along(), corner.abs());
+    let len = at.viewport[a] - t.top - 2.0 * t.inset - c - 2.0 * t.arrow;
+    rune_headless::scroll_bar::track_length(at.viewport[a], at.max[a], t.top, t.inset, c, t.arrow, t.min_thumb_for(len))
 }
 
-/// Corner clearance `(vertical, horizontal)` when both bars on an [`El::scroll_xy`] viewport
-/// sit inside the viewport and overflow at the same time, so the tracks leave the bottom-end
-/// corner clear as browser and macOS scroll bars do.
+/// Signed corner clearance `(vertical, horizontal)` when both bars on an [`El::scroll_xy`]
+/// viewport sit inside and overflow: positive shortens the far end; negative shortens the start
+/// end when the perpendicular bar sits on its start edge.
 pub(super) fn resolve_corners(at: ScrollPos, v: &ScrollBarStyle, h: &ScrollBarStyle) -> (f32, f32) {
-    if v.track.gutter || h.track.gutter {
+    if v.track.gutter || h.track.gutter || !(track_len_with(at, &v.track, 0.0).1 && track_len_with(at, &h.track, 0.0).1) {
         return (0.0, 0.0);
     }
-    if !(track_len_with(at, &v.track, 0.0).1 && track_len_with(at, &h.track, 0.0).1) {
-        return (0.0, 0.0);
-    }
-    let cv = (h.strip() + h.track.end).max(0.0);
+    let cv = (h.strip() + h.track.end - if h.track.start_edge { v.track.top } else { 0.0 }).max(0.0);
     let ch = (v.strip() + v.track.end).max(0.0);
-    match (track_len_with(at, &v.track, cv).1, track_len_with(at, &h.track, ch).1) {
-        (true, true) => (cv, ch),
-        (false, true) => (cv, 0.0),
-        (true, false) | (false, false) => (0.0, ch),
+    let (sv, sh) = (if h.track.start_edge { -cv } else { cv }, if v.track.start_edge { -ch } else { ch });
+    match (track_len_with(at, &v.track, sv).1, track_len_with(at, &h.track, sh).1) {
+        (true, true) => (sv, sh),
+        (false, true) => (sv, 0.0),
+        (true, false) | (false, false) => (0.0, sh),
     }
 }
 
@@ -266,9 +259,11 @@ impl Bar {
         let style = self.style();
         let w = if self.wide() { style.hover_width } else { style.width };
         let (slot, across) = if style.track.thumb_only {
-            (style.strip(), style.strip() - style.track.edge - w)
+            (style.strip(), if style.track.start_edge { style.track.edge } else { style.strip() - style.track.edge - w })
         } else if style.track.centered {
             (style.widest(), (style.widest() - w) * 0.5)
+        } else if style.track.start_edge {
+            (style.widest(), 0.0)
         } else {
             (style.widest(), style.widest() - w)
         };
@@ -298,9 +293,14 @@ impl Bar {
         let style = self.style();
         let t = style.track;
         let a = t.along();
-        let across = at.viewport[1 - a] - t.end;
-        let from = if t.gutter { across } else { across - style.strip() };
-        self.flowed(turned(&t, [from, t.top + t.inset, style.strip(), len]), at.viewport[0])
+        let from = if t.start_edge {
+            if t.gutter { t.end - style.strip() } else { t.end }
+        } else {
+            let across = at.viewport[1 - a] - t.end;
+            if t.gutter { across } else { across - style.strip() }
+        };
+        let along = t.top + t.inset + (-self.corner.get()).max(0.0);
+        self.flowed(turned(&t, [from, along, style.strip(), len]), at.viewport[0])
     }
 
     pub(super) fn thumb_pressed(&self) -> bool {
@@ -426,6 +426,8 @@ impl Bar {
             (0.0, style.strip())
         } else if t.centered {
             ((style.strip() - style.widest()) * 0.5, style.widest())
+        } else if t.start_edge {
+            (t.edge, style.widest())
         } else {
             (style.strip() - t.edge - style.widest(), style.widest())
         };
@@ -582,16 +584,22 @@ impl Bar {
         let (w, h_all) = (at.viewport[1 - a], at.viewport[a]);
         let gutter = if t.gutter { style.strip() } else { 0.0 };
         let track = style.strip();
-        let bar_end = w + gutter - t.end;
+        let (strip_lo, strip_hi) = if t.start_edge {
+            let lo_a = if t.gutter { t.end - track } else { t.end };
+            (lo_a, lo_a + track)
+        } else {
+            let hi_a = w + gutter - t.end;
+            (hi_a - track, hi_a)
+        };
         // Where the strip starts down the viewport.
-        let lo = t.top + t.inset;
+        let lo = t.top + t.inset + (-self.corner.get()).max(0.0);
         // Measured from the viewport's start edge, its right when it runs right to left.
         let p = p.map(|p| (if self.rtl() { at.viewport[0] - p.x } else { p.x }, p.y));
         let p = p.map(|(x, y)| if t.x { (y, x) } else { (x, y) });
         let track_len = len.max(0.0);
         let (top, h) = thumb_along(at, track_len, t.min_thumb_for(track_len), a, t.pixels);
         let in_strip = |across: f32, along: f32| {
-            (bar_end - track..=bar_end).contains(&across) && (lo..=lo + strip_len).contains(&along)
+            (strip_lo..=strip_hi).contains(&across) && (lo..=lo + strip_len).contains(&along)
         };
         let hit_arrow = |(across, along): (f32, f32)| -> ArrowHit {
             if t.arrow <= 0.0 || !shows || !in_strip(across, along) {
@@ -620,9 +628,17 @@ impl Bar {
                 // A scroll-only thumb holds while the pointer is on it as it shows.
                 _ if t.scroll_only => on_thumb((across, along)) && (self.reach.get().near() || seen),
                 (true, _) => on_thumb((across, along)),
-                (false, true) => (0.0..=w + gutter).contains(&across) && (0.0..=h_all).contains(&along),
+                (false, true) => {
+                    let (a_lo, a_hi) = if t.start_edge && t.gutter { (-gutter, w) } else { (0.0, w + gutter) };
+                    (a_lo..=a_hi).contains(&across) && (0.0..=h_all).contains(&along)
+                }
                 (false, false) => {
-                    across >= bar_end - REVEAL.max(track) && across <= bar_end && (lo..=lo + strip_len).contains(&along)
+                    let near_edge = if t.start_edge {
+                        across >= strip_lo && across <= strip_lo + REVEAL.max(track)
+                    } else {
+                        across >= strip_hi - REVEAL.max(track) && across <= strip_hi
+                    };
+                    near_edge && (lo..=lo + strip_len).contains(&along)
                 }
             });
         let arrow_hover = if near || seen { p.map_or(ArrowHit::None, hit_arrow) } else { ArrowHit::None };
@@ -703,12 +719,16 @@ impl Bar {
     pub(super) fn project_slot(&self, mut at: ScrollPos) {
         at.viewport = at.drawn;
         self.pos.set(at);
+        // Keeping a row in place changes the offset without any scroll travel.
+        // Follow from that offset next frame, preserving both visible edges.
+        if self.returning.get() && at.offset[1] < at.max[1] { return; }
+        self.returning.set(false);
         let (len, shows) = self.track_len(at);
         let (top, h) = self.pill_at(at, len, shows);
         self.place_slot(top, h, false, false);
     }
 
-    fn pill_at(&self, at: ScrollPos, len: f32, shows: bool) -> (f32, f32) {
+    pub(super) fn pill_at(&self, at: ScrollPos, len: f32, shows: bool) -> (f32, f32) {
         let t = self.style().track;
         let track_len = len.max(0.0);
         let (top, h) = t.pill(thumb_along(at, track_len, t.min_thumb_for(track_len), t.along(), t.pixels));
@@ -717,7 +737,7 @@ impl Bar {
 
     /// Follows the viewport to `at`, from its `on_scroll_offset`, at the size it's drawn at, so
     /// the track keeps to it every frame a layout spring resizes it.
-    pub(super) fn follow_with_corner(&self, mut at: ScrollPos, overlay: bool, corner: f32) {
+    pub(super) fn follow_with_corner(&self, mut at: ScrollPos, overlay: bool, corner: f32, returning: Option<[f32; 2]>) {
         at.viewport = at.drawn;
         let prev_at = self.pos.replace(at);
         let prev_corner = self.corner.replace(corner);
@@ -754,10 +774,17 @@ impl Bar {
             hold: t.effective_hold(),
             fade_tail: t.fade_tail(),
         }));
-        self.place_slot(top, h, glides, cut);
+        let carried = returning.and_then(|from| self.returning_pill(prev_at, at, len, from))
+            .or_else(|| self.held_pill(prev_at, at, len));
+        self.returning.set(shows && carried.is_some());
+        if shows && let Some((start, size)) = carried {
+            self.place_slot(start, size, false, cut);
+        } else {
+            self.place_slot(top, h, glides, cut);
+        }
     }
 
-    fn place_slot(&self, top: f32, h: f32, glides: bool, cut: bool) {
+    pub(super) fn place_slot(&self, top: f32, h: f32, glides: bool, cut: bool) {
         let slot = self.slot_rect(top, h);
         let to = |live: &Live<[f32; 4]>, rect| if glides { live.set(rect) } else { live.snap(rect) };
         to(&self.slot, slot);

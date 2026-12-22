@@ -1,16 +1,26 @@
 //! Command-buffer retirement, ordered callback dispatch, `Device::poll`, and shared-texture
 //! idle waits.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::thread::ThreadId;
+use std::time::Duration;
 
-use objc2_metal::{MTLCommandBuffer, MTLSharedEvent};
-use wgpu::custom::BufferMapCallback;
+use rune_core::sync::{Condvar, Mutex};
+use rune_core::time::Instant;
+use rune_objc::metal::MTLCommandBuffer;
 
-#[cfg(test)]
-use super::super::Obj;
-use super::super::Shared;
+use crate::retire::{CallbackRetireGuard, CallbackRetireTracker};
+
+use super::BufferMapCallback;
+use super::super::device::Lost;
+use super::super::trim::{IDLE_QUEUE_SHRINK_CAP, TRIM_PENDING_NONE, TRIM_PENDING_REST};
+use super::super::{Obj, Shared};
 use super::{Callback, Keep, Pending, SPARE_KEEPS, State, TextureUses, completed, failed};
+
+const CB_POLL_INITIAL: Duration = Duration::from_micros(50);
+const CB_POLL_MAX: Duration = Duration::from_millis(1);
 
 static SHARED_TEXTURE_WAITS: AtomicU64 = AtomicU64::new(0);
 
@@ -18,14 +28,295 @@ pub(in super::super) fn shared_texture_waits() -> u64 {
     SHARED_TEXTURE_WAITS.load(Ordering::Relaxed)
 }
 
-/// Decrements `State::running` when a dispatched callback returns or unwinds.
-struct RunningCallback<'a>(&'a Shared);
+fn remaining_until(deadline: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(rune_core::time::now())
+        .filter(|rem| !rem.is_zero())
+}
 
-impl Drop for RunningCallback<'_> {
+fn poll_until(mut ready: impl FnMut() -> bool, deadline: Instant) -> bool {
+    let mut sleep_for = CB_POLL_INITIAL;
+    while !ready() {
+        let Some(rem) = remaining_until(deadline) else {
+            return false;
+        };
+        std::thread::sleep(rem.min(sleep_for));
+        sleep_for = sleep_for.saturating_mul(2).min(CB_POLL_MAX);
+    }
+    true
+}
+
+/// Borrowed callback-dispatch fields of [`State`], allowing unit tests to exercise concurrent
+/// dispatch without unrelated fields holding non-`Send` Objective-C pointers.
+struct DispatchView<'a> {
+    retired: u64,
+    callbacks: &'a mut VecDeque<(u64, Callback)>,
+    running: &'a mut usize,
+    dispatch: &'a mut Option<(ThreadId, u64)>,
+}
+
+trait DispatchState {
+    fn dispatch_view(&mut self) -> DispatchView<'_>;
+}
+
+impl DispatchState for State {
+    fn dispatch_view(&mut self) -> DispatchView<'_> {
+        DispatchView {
+            retired: self.retired,
+            callbacks: &mut self.callbacks,
+            running: &mut self.running,
+            dispatch: &mut self.dispatch,
+        }
+    }
+}
+
+/// Wakes lower-serial waiters when an active dispatch turn steps off a higher-serial callback
+/// (onto a prepended priority-0 device-lost callback, or on exit/unwind), so they re-check and
+/// wait on their own `target` in [`CallbackRetireTracker`] rather than the higher serial.
+///
+/// Lock ordering: `state` -> `seq` (strict leaf lock).
+struct DispatchStep {
+    waiters: AtomicUsize,
+    seq: Mutex<u64>,
+    cv: Condvar,
+}
+
+static DISPATCH_STEP: DispatchStep = DispatchStep {
+    waiters: AtomicUsize::new(0),
+    seq: Mutex::new(0),
+    cv: Condvar::new(),
+};
+
+struct StepWaiter {
+    seq: u64,
+}
+
+impl DispatchStep {
+    /// Registers interest in the next dispatch transition while the caller holds `state`.
+    fn begin_wait(&self) -> StepWaiter {
+        self.waiters.fetch_add(1, Ordering::Relaxed);
+        let seq = *self.seq.lock();
+        StepWaiter { seq }
+    }
+
+    /// Signals active [`StepWaiter`]s while the caller holds `state`.
+    fn notify(&self) {
+        if self.waiters.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let mut seq = self.seq.lock();
+        *seq = seq.wrapping_add(1);
+        drop(seq);
+        self.cv.notify_all();
+    }
+}
+
+impl StepWaiter {
+    fn wait(self, deadline: Option<Instant>) -> bool {
+        let mut seq = DISPATCH_STEP.seq.lock();
+        while *seq == self.seq {
+            match deadline {
+                None => seq = DISPATCH_STEP.cv.wait(seq),
+                Some(end) => {
+                    let Some(rem) = remaining_until(end) else {
+                        return false;
+                    };
+                    let (next, res) = DISPATCH_STEP.cv.wait_timeout(seq, rem);
+                    seq = next;
+                    if res.timed_out() {
+                        return *seq != self.seq;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+impl Drop for StepWaiter {
     fn drop(&mut self) {
-        let mut st = self.0.lock();
-        debug_assert!(st.running > 0);
-        st.running -= 1;
+        DISPATCH_STEP.waiters.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Tracks the active single-threaded callback dispatch turn so `State::dispatch`, `State::running`,
+/// and the [`CallbackRetireTracker`] entry always clear cleanly on return or unwind.
+///
+/// Lock ordering: `state` -> `lost` / `tracker` / `DISPATCH_STEP.seq` (leaf locks). `retire` drops
+/// strictly after releasing `state` so waking waiters observe the updated `State` immediately.
+struct DispatchGuard<'a, S: DispatchState> {
+    state: &'a Mutex<S>,
+    active: bool,
+    retire: Option<(u64, CallbackRetireGuard<'a>)>,
+}
+
+impl<'a, S: DispatchState> DispatchGuard<'a, S> {
+    /// Installs or updates the tracker guard while holding `state`, avoiding any window where
+    /// `State::dispatch` is set without a matching active entry covering `serial`.
+    fn track(&mut self, tracker: &'a CallbackRetireTracker, serial: u64) {
+        match &mut self.retire {
+            Some((cur, guard)) if serial > *cur => {
+                guard.advance_min_serial(serial);
+                *cur = serial;
+            }
+            Some((cur, _)) if serial == *cur => {}
+            slot => {
+                // `record_lost` can prepend priority-0 callbacks while a higher-serial callback
+                // is running; register the lower serial before dropping the previous guard so
+                // concurrent waiters never observe an empty tracker between them.
+                let next = tracker.begin(serial);
+                let prev = slot.replace((serial, next));
+                drop(prev);
+            }
+        }
+    }
+}
+
+impl<S: DispatchState> Drop for DispatchGuard<'_, S> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut st = self.state.lock();
+            let view = st.dispatch_view();
+            debug_assert!(*view.running > 0);
+            debug_assert!(view.dispatch.is_some());
+            *view.running = view.running.saturating_sub(1);
+            *view.dispatch = None;
+            DISPATCH_STEP.notify();
+        }
+        // `self.retire` drops after `drop` returns, once `st` is unlocked.
+    }
+}
+
+/// Drains currently ready callbacks in order, outside `state`, on one thread at a time. When
+/// `up_to` is `Some(max)`, stops once the front callback serial exceeds `max`, leaving
+/// higher-serial callbacks queued for their own waiters or `PollType::Poll`.
+///
+/// Claiming and releasing `State::dispatch` under `state` atomically with inspecting `callbacks`
+/// ensures a callback pushed or retired while another thread is finishing its loop is never
+/// stranded.
+fn dispatch_ready<S: DispatchState>(
+    state: &Mutex<S>,
+    lost: &Mutex<Lost>,
+    tracker: &CallbackRetireTracker,
+    up_to: Option<u64>,
+) {
+    let me = std::thread::current().id();
+    let mut guard = DispatchGuard {
+        state,
+        active: false,
+        retire: None,
+    };
+    loop {
+        let next = {
+            let mut st = state.lock();
+            let view = st.dispatch_view();
+            if !guard.active && view.dispatch.is_some() {
+                return;
+            }
+            let is_lost = lost.lock().message.is_some();
+            let ready = view.callbacks.front().is_some_and(|(at, _)| {
+                (is_lost || *at <= view.retired) && up_to.is_none_or(|max| *at <= max)
+            });
+            if ready && let Some((at, callback)) = view.callbacks.pop_front() {
+                if !guard.active {
+                    *view.running += 1;
+                    guard.active = true;
+                }
+                let prev = view.dispatch.replace((me, at));
+                guard.track(tracker, at);
+                if prev.is_some() {
+                    DISPATCH_STEP.notify();
+                }
+                Some((callback, is_lost))
+            } else {
+                if guard.active {
+                    debug_assert!(*view.running > 0);
+                    *view.running = view.running.saturating_sub(1);
+                    *view.dispatch = None;
+                    guard.active = false;
+                    DISPATCH_STEP.notify();
+                }
+                None
+            }
+        };
+        let Some((callback, is_lost)) = next else {
+            // `guard` drops here with `active == false`, releasing `retire` after `state` is
+            // unlocked so waiters immediately observe cleared `State::dispatch` and `running`.
+            break;
+        };
+        match callback {
+            Callback::Map(f) => f(if is_lost {
+                Err(crate::types::BufferAsyncError)
+            } else {
+                Ok(())
+            }),
+            Callback::Done(f) => f(),
+            Callback::Lost(f, reason, message) => f(reason, message),
+        }
+    }
+}
+
+enum CallbackWait {
+    Tracker(u64),
+    Step(StepWaiter),
+    Drain,
+}
+
+/// Waits until no callback through `target` is still executing on another thread (or queued ready
+/// behind an in-flight dispatch turn or a panicked dispatcher), returning `false` on timeout.
+fn wait_callbacks_through<S: DispatchState>(
+    state: &Mutex<S>,
+    lost: &Mutex<Lost>,
+    tracker: &CallbackRetireTracker,
+    target: u64,
+    deadline: Option<Instant>,
+) -> bool {
+    let me = std::thread::current().id();
+    loop {
+        let action = {
+            let mut st = state.lock();
+            let view = st.dispatch_view();
+            let is_lost = lost.lock().message.is_some();
+            let has_ready = view
+                .callbacks
+                .front()
+                .is_some_and(|(at, _)| (is_lost || *at <= view.retired) && *at <= target);
+            match *view.dispatch {
+                Some((owner, _)) if owner == me => return true,
+                Some((_, serial)) if serial <= target => CallbackWait::Tracker(target),
+                // A priority-0 device-lost callback can sit behind a higher-serial callback
+                // already running. Wait only for this single callback step to finish or unwind so
+                // we re-check and wait on `target` instead of blocking on later higher-serial
+                // callbacks.
+                Some(_) if has_ready => {
+                    if deadline.is_some_and(|end| remaining_until(end).is_none()) {
+                        return false;
+                    }
+                    CallbackWait::Step(DISPATCH_STEP.begin_wait())
+                }
+                Some(_) => return true,
+                None if has_ready => CallbackWait::Drain,
+                None => return true,
+            }
+        };
+        match action {
+            CallbackWait::Tracker(serial) => {
+                if !tracker.wait(serial, deadline) {
+                    return false;
+                }
+            }
+            CallbackWait::Step(waiter) => {
+                if !waiter.wait(deadline) {
+                    return false;
+                }
+            }
+            CallbackWait::Drain => {
+                // No thread owns dispatch (for example, after a prior dispatcher panicked
+                // mid-batch); drain ready callbacks through `target` only so higher-serial
+                // callbacks stay queued for their own waiters or `PollType::Poll`.
+                dispatch_ready(state, lost, tracker, Some(target));
+            }
+        }
     }
 }
 
@@ -153,7 +444,7 @@ impl Shared {
         }
         let p = st.retire.pop_front()?;
         if let Some(message) = failed(&p.cb) {
-            self.record_lost(st, wgpu::DeviceLostReason::Unknown, message);
+            self.record_lost(st, crate::types::DeviceLostReason::Unknown, message);
         }
         st.retired = st.retired.max(p.value);
         Some(p)
@@ -165,23 +456,51 @@ impl Shared {
     /// it checks every entry so an errored buffer that skipped its signal still retires. Runs the
     /// callbacks retired work owes only when `run_callbacks` (`reap` leaves them queued).
     pub(super) fn retire_inner(&self, check_unsignaled: bool, run_callbacks: bool) -> u64 {
+        let done = self.retire_completed(check_unsignaled, true).map_or(0, |(retired, _)| retired);
+        if run_callbacks {
+            self.dispatch();
+        }
+        done
+    }
+
+    /// Non-blockingly reaps completed command buffers without running callbacks. Returns `Some`
+    /// with the observed `State::last` once drained, or `None` if `Shared::state` was contended.
+    pub(in super::super) fn try_reap(&self) -> Option<u64> {
+        self.retire_completed(false, false).map(|(_, last)| last)
+    }
+
+    fn retire_completed(&self, check_unsignaled: bool, blocking: bool) -> Option<(u64, u64)> {
         let signaled = if check_unsignaled {
             u64::MAX
         } else {
-            self.event.signaledValue()
+            self.event.signaled_value()
         };
+        // Declare `reap_guard` before `emptied` so an unwind drops `emptied` before
+        // `reap_in_flight` decrements (without running `finish_pending_trim` while unwinding).
+        let mut reap_guard = None;
         let mut emptied: Option<Keep> = None;
-        let done = loop {
+        let result = loop {
             let pending = {
-                let mut st = self.lock();
+                let mut st = if blocking {
+                    self.lock()
+                } else if let Some(st) = self.state.try_lock() {
+                    st
+                } else {
+                    break None;
+                };
                 if let Some(keep) = emptied.take()
                     && st.spare.len() < SPARE_KEEPS
                 {
                     st.spare.push(keep);
                 }
                 match self.pop_completed(&mut st, signaled) {
-                    Some(p) => p,
-                    None => break st.retired,
+                    Some(p) => {
+                        if reap_guard.is_none() {
+                            reap_guard = Some(self.trim.begin_reap());
+                        }
+                        p
+                    }
+                    None => break Some((st.retired, st.last)),
                 }
             };
             let Pending {
@@ -198,10 +517,49 @@ impl Shared {
                 emptied = Some(keep);
             }
         };
-        if run_callbacks {
-            self.dispatch();
+        drop(emptied);
+        if let Some(guard) = reap_guard {
+            self.finish_reap(guard);
         }
-        done
+        result
+    }
+
+    /// Checks queue emptiness under `state.try_lock()` and consumes any armed deferred trim whose
+    /// target serial has retired. Returns `(mode, last, dropped_keeps)` so the caller drops
+    /// `dropped_keeps` outside `state` inside an autoreleasepool.
+    pub(in super::super) fn take_idle_pending_trim(&self) -> Option<(u8, u64, Vec<Keep>)> {
+        if !self.trim.pending.is_armed_seq_cst() {
+            return None;
+        }
+        let mut st = self.state.try_lock()?;
+        if self.trim.active_reaps() != 0
+            || self.recording.load(Ordering::Acquire) != 0
+            || !st.queue_empty()
+            || st.clears.is_some()
+            || st.uploads.is_some()
+        {
+            return None;
+        }
+        let last = st.last;
+        let mode = self.trim.pending.take(st.retired, last);
+        if mode == TRIM_PENDING_NONE {
+            return None;
+        }
+        let dropped_keeps = if mode >= TRIM_PENDING_REST {
+            std::mem::take(&mut st.spare)
+        } else {
+            Vec::new()
+        };
+        if st.retire.capacity() > IDLE_QUEUE_SHRINK_CAP {
+            st.retire.shrink_to_fit();
+        }
+        if st.callbacks.capacity() > IDLE_QUEUE_SHRINK_CAP {
+            st.callbacks.shrink_to_fit();
+        }
+        if st.frames.is_empty() && st.frames.capacity() > IDLE_QUEUE_SHRINK_CAP {
+            st.frames.shrink_to_fit();
+        }
+        Some((mode, last, dropped_keeps))
     }
 
     /// Reaps completed command buffers without running callbacks when at least one pending buffer
@@ -226,50 +584,32 @@ impl Shared {
     /// device every one runs, as WebGPU's "lose the device" completes what waits on it: work-done
     /// callbacks as done, mappings failing (their data can't be right).
     pub(in super::super) fn dispatch(&self) {
-        let Some(_turn) = self.dispatch.try_lock() else {
-            return;
-        };
-        loop {
-            let (next, lost) = {
-                let mut st = self.lock();
-                let (retired, lost) = (st.retired, self.lost.lock().message.is_some());
-                let next = if st
-                    .callbacks
-                    .front()
-                    .is_some_and(|(at, _)| lost || *at <= retired)
-                {
-                    st.running += 1;
-                    st.callbacks.pop_front()
-                } else {
-                    None
-                };
-                (next, lost)
-            };
-            let Some((_, callback)) = next else {
-                break;
-            };
-            let _running = RunningCallback(self);
-            match callback {
-                Callback::Map(f) => f(if lost {
-                    Err(wgpu::BufferAsyncError)
-                } else {
-                    Ok(())
-                }),
-                Callback::Done(f) => f(),
-                #[cfg(feature = "metal-ray-query")]
-                Callback::BlasCompact(blas, generation, f) => {
-                    super::super::ray_query::finish_prepare_compact(&blas, generation, lost, f)
-                }
-                Callback::Lost(f, reason, message) => f(reason, message),
-            }
+        dispatch_ready(&self.state, &self.lost, &self.callback_retires, None);
+    }
+
+    fn wait_callbacks_through(&self, target: u64, deadline: Option<Instant>) -> bool {
+        wait_callbacks_through(&self.state, &self.lost, &self.callback_retires, target, deadline)
+    }
+
+    fn finish_wait(&self, force_idle: bool) -> crate::types::PollStatus {
+        self.trim_spares_guarded(force_idle, force_idle);
+        if force_idle {
+            self.trim_submit_pool();
+        }
+        let empty = self.lock().queue_empty();
+        if empty {
+            self.finish_pending_trim();
+            crate::types::PollStatus::QueueEmpty
+        } else {
+            crate::types::PollStatus::WaitSucceeded
         }
     }
 
     pub(in super::super) fn poll(
         &self,
-        poll: wgpu::wgt::PollType<u64>,
-    ) -> Result<wgpu::PollStatus, wgpu::PollError> {
-        let wgpu::wgt::PollType::Wait {
+        poll: crate::types::PollType<u64>,
+    ) -> Result<crate::types::PollStatus, crate::types::PollError> {
+        let crate::types::PollType::Wait {
             submission_index,
             timeout,
         } = poll
@@ -277,13 +617,18 @@ impl Shared {
             // Empty only as of the value retire ran callbacks up to: work finishing after it
             // still has callbacks to run, so the caller polls again.
             let done = self.retire();
-            self.trim_spares(false);
-            let st = self.lock();
-            let idle = done >= st.last && st.queue_empty();
+            self.trim_spares_guarded(false, false);
+            let idle = {
+                let st = self.lock();
+                done >= st.last && st.queue_empty()
+            };
+            if idle {
+                self.finish_pending_trim();
+            }
             return Ok(if idle {
-                wgpu::PollStatus::QueueEmpty
+                crate::types::PollStatus::QueueEmpty
             } else {
-                wgpu::PollStatus::Poll
+                crate::types::PollStatus::Poll
             });
         };
         let last = {
@@ -293,54 +638,48 @@ impl Shared {
         };
         let target = submission_index.unwrap_or(last);
         if target > last {
-            return Err(wgpu::PollError::WrongSubmissionIndex(target, last));
+            return Err(crate::types::PollError::WrongSubmissionIndex(target, last));
         }
+        let deadline = timeout.and_then(|d| rune_core::time::now().checked_add(d));
         if let Some(t) = timeout {
             if t.is_zero() {
                 let done = self.retire();
-                if done < target {
-                    self.trim_spares(false);
-                    return Err(wgpu::PollError::Timeout);
+                if done < target || !self.wait_callbacks_through(target, deadline) {
+                    self.trim_spares_guarded(false, false);
+                    return Err(crate::types::PollError::Timeout);
                 }
-                let force_idle = submission_index.is_none();
-                self.trim_spares(force_idle);
-                if force_idle {
-                    self.trim_submit_pool();
-                }
-                let st = self.lock();
-                return Ok(if st.queue_empty() {
-                    wgpu::PollStatus::QueueEmpty
-                } else {
-                    wgpu::PollStatus::WaitSucceeded
-                });
+                return Ok(self.finish_wait(submission_index.is_none()));
             }
             let ms = u64::try_from(t.as_millis()).unwrap_or(u64::MAX).max(1);
-            if self.event.signaledValue() < target
-                && !self.event.waitUntilSignaledValue_timeoutMS(target, ms)
+            if self.event.signaled_value() < target
+                && !self.event.wait_until_signaled_value(target, ms)
             {
-                return Err(wgpu::PollError::Timeout);
+                return Err(crate::types::PollError::Timeout);
             }
         }
         // Wait until Metal marks every command buffer through `target` completed: the shared event
         // signals on the GPU before Metal finishes completing the command buffer, so retiring or
         // dropping resources on the event alone frees them while the command buffer still tracks them.
-        self.wait_cbs_through(target);
-        self.retire_inner(true, true);
-        let force_idle = submission_index.is_none();
-        self.trim_spares(force_idle);
-        if force_idle {
-            self.trim_submit_pool();
+        if !self.wait_cbs_through_until(target, deadline) {
+            self.trim_spares_guarded(false, false);
+            return Err(crate::types::PollError::Timeout);
         }
-        let st = self.lock();
-        Ok(if st.queue_empty() {
-            wgpu::PollStatus::QueueEmpty
-        } else {
-            wgpu::PollStatus::WaitSucceeded
-        })
+        self.retire_inner(true, true);
+        if !self.wait_callbacks_through(target, deadline) {
+            self.trim_spares_guarded(false, false);
+            return Err(crate::types::PollError::Timeout);
+        }
+        Ok(self.finish_wait(submission_index.is_none()))
     }
 
     /// Waits until Metal marks every pending command buffer through `target` completed.
     pub(super) fn wait_cbs_through(&self, target: u64) {
+        let _ = self.wait_cbs_through_until(target, None);
+    }
+
+    /// Waits until Metal marks every pending command buffer through `target` completed, returning
+    /// `false` if `deadline` expires first.
+    fn wait_cbs_through_until(&self, target: u64, deadline: Option<Instant>) -> bool {
         loop {
             let cb = {
                 let st = self.lock();
@@ -350,9 +689,18 @@ impl Shared {
                     .map(|p| p.cb.clone())
             };
             let Some(cb) = cb else {
-                break;
+                return true;
             };
-            cb.waitUntilCompleted();
+            let Some(end) = deadline else {
+                cb.wait_until_completed();
+                continue;
+            };
+            // `MTLCommandBuffer` has no timed wait and rejects `addCompletedHandler:` after
+            // commit; poll `status()` in short bounded slices until `cb` completes or `end`
+            // expires.
+            if !poll_until(|| completed(&cb), end) {
+                return false;
+            }
         }
     }
 
@@ -365,8 +713,7 @@ impl Shared {
     }
 
     /// Pending command buffers waiting for completion, for tests.
-    #[cfg(test)]
-    pub(in super::super) fn pending_cbs(&self) -> Vec<(u64, Obj<dyn MTLCommandBuffer>)> {
+    pub(in super::super) fn pending_cbs(&self) -> Vec<(u64, Obj<MTLCommandBuffer>)> {
         self.lock()
             .retire
             .iter()
@@ -374,3 +721,7 @@ impl Shared {
             .collect()
     }
 }
+
+#[cfg(test)]
+#[path = "retire_tests.rs"]
+mod tests;

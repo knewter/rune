@@ -40,7 +40,7 @@ fn sample_tree(edit: &TextEdit, px: &Pixels) -> El {
         .child(text_input(edit, TextStyle::new(14.0, 400.0)).key("field").w(100.0).h(24.0))
 }
 
-fn run_flatten<E: FlattenEl>(el: E, foreground: Option<Color>) -> (Vec<Node>, types::NodeTables, LayoutEngine) {
+pub(super) fn run_flatten<E: FlattenEl>(el: E, foreground: Option<Color>) -> (Vec<Node>, types::NodeTables, LayoutEngine) {
     let mut taffy = LayoutEngine::with_capacity(32);
     taffy.begin_commit();
     let mut nodes = Vec::new();
@@ -67,6 +67,8 @@ fn run_flatten<E: FlattenEl>(el: E, foreground: Option<Color>) -> (Vec<Node>, ty
         path_ids: &mut path_ids,
         next_id: &mut next_id,
         tables: &mut tables,
+        prev_overrides: None,
+        hidden_boxes: &[],
         foreground,
         live_clock: None,
         lands: false,
@@ -80,7 +82,7 @@ fn run_flatten<E: FlattenEl>(el: E, foreground: Option<Color>) -> (Vec<Node>, ty
     (nodes, tables, taffy)
 }
 
-fn assert_nodes_match(
+pub(super) fn assert_nodes_match(
     owned: &[Node],
     tables_owned: &types::NodeTables,
     borrowed: &[Node],
@@ -118,6 +120,9 @@ fn assert_nodes_match(
         assert_eq!(a.ime_option_as_alt(), b.ime_option_as_alt(), "node {i} ime_option_as_alt");
         assert_eq!(a.ime_purpose(), b.ime_purpose(), "node {i} ime_purpose");
         assert_eq!(a.cold.is_empty(), b.cold.is_empty(), "node {i} cold empty");
+        assert_eq!(a.transition(), b.transition(), "node {i} transition");
+        assert_eq!(a.frame_motion(), b.frame_motion(), "node {i} frame_motion");
+        assert_eq!(a.opacity_motion(), b.opacity_motion(), "node {i} opacity_motion");
         assert_eq!(a.trace_namespace, b.trace_namespace, "node {i} trace_namespace");
         assert_eq!(a.above.as_ref().map(|x| (&x.key, x.side, x.align, x.gap)), b.above.as_ref().map(|x| (&x.key, x.side, x.align, x.gap)), "node {i} above");
         assert_eq!(a.matched, b.matched, "node {i} matched");
@@ -130,8 +135,7 @@ fn assert_nodes_match(
         if let (Some(ta), Some(tb)) = (taffy_owned, taffy_borrowed) {
             assert_eq!(ta.style(a.taffy), tb.style(b.taffy), "node {i} style");
         } else {
-            assert_eq!(a.local, b.local, "node {i} local");
-            assert_eq!(a.target, b.target, "node {i} target");
+            assert_eq!(a.geom_flags, b.geom_flags, "node {i} geom_flags");
         }
     }
 }
@@ -173,6 +177,10 @@ fn memo_children_and_plain_children_flatten_to_matching_node_tables() {
     plain.frame(0.0);
     memoed.frame(0.0);
     assert_nodes_match(&plain.tree.nodes, &plain.tree.tables, &memoed.tree.nodes, &memoed.tree.tables, None, None);
+    for i in 0..plain.tree.nodes.len() { assert_eq!(plain.node_target(i), memoed.node_target(i), "node {i} target"); }
+    for i in 0..plain.tree.nodes.len() {
+        assert_eq!(plain.node_local(i), memoed.node_local(i), "node {i} local");
+    }
 }
 
 #[test]
@@ -218,7 +226,8 @@ fn cold_packing_handles_el_only_cold_meta_only_and_shared_clones() {
     assert!(cold_packed.focus.enabled);
     assert_eq!(cold_packed.label.as_deref(), Some("Core"));
     assert_eq!(cold_packed.help.as_deref(), Some("Core tip"));
-    assert!(cold_packed.transition.is_some());
+    assert_eq!(cold_packed.transition(), Some(crate::Transition::opacity()));
+    assert!(cold_packed.cold.transition.is_none(), "preset Transition::opacity must stay inline");
     let disabled_core = by_key(&owned_unique, "disabled-core");
     assert!(!disabled_core.cold.is_empty());
     assert!(disabled_core.cold.rare.is_empty(), "disabled stays in core NodeCold");
@@ -477,7 +486,7 @@ fn prepare_text_sanitizes_secure_decorations_and_rejects_live_text_with_span_sty
     assert!(fspec.cold.double_strikes.is_empty(), "masked secure input must clear double_strikes");
     assert!(fspec.cold.double_underlines.is_empty(), "masked secure input must clear double_underlines");
     assert!(fspec.cold.highlights.is_empty(), "masked secure input must clear highlights");
-    assert!(fspec.cold.isolates.is_empty(), "masked secure input must clear isolates");
+    assert!(fspec.cold.isolates.is_none(), "masked secure input must clear isolates");
 
     // 2. Revealed secure static label keeps highlights while open and clears them on exit conceal.
     struct Card {
@@ -531,7 +540,7 @@ fn prepare_text_sanitizes_secure_decorations_and_rejects_live_text_with_span_sty
 #[test]
 fn node_extra_pool_recycles_across_rebuilds_and_releases_on_rest() {
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain strictly 144 bytes");
+    assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
 
     types::NodeColdSlot::clear_extra_pool();
     fn view(tick: &u32, _: &mut Cx<u32>) -> El {
@@ -633,9 +642,9 @@ fn node_extra_pool_drains_after_parked_memo_drops_on_rest() {
         tx.instant();
     });
     rt.frame(1.0 / 60.0);
-    assert!(rt.commit.memo.parked.parked_id_count() >= 20, "memo tab must park");
+    assert!(rt.commit.memo_reuse.parked.parked_id_count() >= 20, "memo tab must park");
 
-    // `rest()` drops `commit.memo.parked` after `TreeState::rest()`; the post-rest hook must drain
+    // `rest()` drops `commit.memo_reuse.parked` after `TreeState::rest()`; the post-rest hook must drain
     // boxes recycled by parked `Node` destructors back to 0 B and 0 gauge lease.
     rt.rest();
     assert_eq!(types::NodeColdSlot::extra_pool_len(), 0, "rest() must drain post-parked boxes");
@@ -725,7 +734,17 @@ fn assert_instances_bit_identical(
         assert_eq!(ia.fill.map(f32::to_bits), ib.fill.map(f32::to_bits), "{label}[{idx}].fill");
         assert_eq!(ia.border.map(f32::to_bits), ib.border.map(f32::to_bits), "{label}[{idx}].border");
         assert_eq!(ia.params.map(f32::to_bits), ib.params.map(f32::to_bits), "{label}[{idx}].params");
-        assert_eq!(ia.uv.map(f32::to_bits), ib.uv.map(f32::to_bits), "{label}[{idx}].uv");
+        if ia.kind() == Some(crate::render::Kind::Glyph) && ia.radii[3] == 0.0 {
+            // Independent `TextSystem` glyph atlases can pack subpixel glyphs at different shelf
+            // origins (`uv[0..2]`) across frames; compare the glyph mask extent (`uv[2..4]`).
+            assert_eq!(
+                [ia.uv[2], ia.uv[3]].map(f32::to_bits),
+                [ib.uv[2], ib.uv[3]].map(f32::to_bits),
+                "{label}[{idx}].uv[2..4]"
+            );
+        } else {
+            assert_eq!(ia.uv.map(f32::to_bits), ib.uv.map(f32::to_bits), "{label}[{idx}].uv");
+        }
         assert_eq!(ia.clip.map(f32::to_bits), ib.clip.map(f32::to_bits), "{label}[{idx}].clip");
         assert_eq!(ia.fade, ib.fade, "{label}[{idx}].fade");
     }
@@ -810,35 +829,39 @@ fn plain_same_slot_reuse_matches_fresh_commit_and_rejects_mutations() {
     let mut rt = crate::Runtime::new(base_state.clone(), view, (700.0, 640.0), Env::new(true, 2.0));
     rt.frame(0.0);
 
-    // Switch active pair [0, 1] -> [2, 3] (4 cells change fill, 196 unchanged): 196 cells reuse.
+    // Switch active pair [0, 1] -> [2, 3]: 196 untouched cells + 4 unchanged unkeyed text children
+    // + 19 untouched 10-child rows reuse (219 total), while mutated wrappers bump epoch.
+    let epoch_of = |rt: &crate::Runtime<GridS>, k: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().epoch();
+    let epochs_before = [0, 1, 2, 3, 4].map(|i| epoch_of(&rt, &format!("c-{i}")));
     plain_reuse::reset_plain_slot_reuse_hits();
-    rt.update(|s, tx| {
-        tx.instant();
-        s.active = [2, 3];
-    });
+    rt.update(|s, tx| { tx.instant(); s.active = [2, 3]; });
     rt.frame(1.0 / 60.0);
-    let hits = plain_reuse::plain_slot_reuse_hits();
-    assert_eq!(hits, 196, "expected exact 196 reused cells when switching [0, 1] -> [2, 3]");
+    assert_eq!(plain_reuse::plain_slot_reuse_hits(), 219, "196 reused cells + 4 text children + 19 rows");
+    for i in 0..4 { assert_ne!(epoch_of(&rt, &format!("c-{i}")), epochs_before[i], "c-{i} must miss wrapper reuse"); }
+    assert_eq!(epoch_of(&rt, "c-4"), epochs_before[4], "untouched c-4 must keep its epoch");
 
     let mut fresh = crate::Runtime::new(rt.state.clone(), view, (700.0, 640.0), Env::new(true, 2.0));
     fresh.frame(0.0);
     assert_instances_bit_identical(rt.instances(), fresh.instances(), "toggle-2-of-200");
     assert_eq!(rt.a11y_json(), fresh.a11y_json(), "toggle-2-of-200 a11y");
     assert_eq!(rt.tree.nodes.len(), fresh.tree.nodes.len());
-    for (a, b) in rt.tree.nodes.iter().zip(&fresh.tree.nodes) {
+    for (i, (a, b)) in rt.tree.nodes.iter().zip(&fresh.tree.nodes).enumerate() {
         assert_eq!(a.path, b.path);
-        assert_eq!(a.local, b.local, "local rect mismatch at {}", a.path);
-        assert_eq!(a.target.map(f32::to_bits), b.target.map(f32::to_bits), "target mismatch at {}", a.path);
+        assert_eq!(rt.node_local_of(a), fresh.node_local_of(b), "local rect mismatch at {}", a.path);
+        assert_eq!(rt.node_target(i).map(f32::to_bits), fresh.node_target(i).map(f32::to_bits), "target mismatch at {}", a.path);
     }
 
     // Mutating text, padding, opacity, or key must NOT reuse the mutated cell and must match fresh.
-    let mutations: [(&str, fn(&mut GridS)); 4] = [
-        ("mutate-text", |s| s.custom_text = Some((12, "UPDATED"))),
-        ("mutate-padding", |s| s.custom_pad = Some((13, 10.0))),
-        ("mutate-opacity", |s| s.custom_opacity = Some((14, 0.4))),
-        ("mutate-key", |s| s.renamed_key = Some((15, "c-15-renamed"))),
+    // Style/opacity mutations on a wrapper still allow its unchanged unkeyed text child to reuse
+    // (219 hits with 19 untouched rows), whereas text and key mutations invalidate it (218 hits).
+    let mutations: [(&str, &str, u64, fn(&mut GridS)); 4] = [
+        ("mutate-text", "c-12", 218, |s| s.custom_text = Some((12, "UPDATED"))),
+        ("mutate-padding", "c-13", 219, |s| s.custom_pad = Some((13, 10.0))),
+        ("mutate-opacity", "c-14", 219, |s| s.custom_opacity = Some((14, 0.4))),
+        ("mutate-key", "c-15-renamed", 218, |s| s.renamed_key = Some((15, "c-15-renamed"))),
     ];
-    for (step, (label, mutate)) in mutations.into_iter().enumerate() {
+    for (step, (label, target_key, expected_hits, mutate)) in mutations.into_iter().enumerate() {
+        let prev_epoch = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(target_key)).map(Node::epoch);
         plain_reuse::reset_plain_slot_reuse_hits();
         rt.update(|s, tx| {
             tx.instant();
@@ -846,21 +869,28 @@ fn plain_same_slot_reuse_matches_fresh_commit_and_rejects_mutations() {
         });
         rt.frame((step + 2) as f64 / 60.0);
         let hits = plain_reuse::plain_slot_reuse_hits();
-        assert!(hits < 200 && hits >= 190, "{label}: expected mutated cell to miss reuse (hits={hits})");
+        assert_eq!(hits, expected_hits, "{label}: unexpected reuse hit count (hits={hits})");
+        if let Some(before) = prev_epoch && label != "mutate-text" {
+            assert_ne!(epoch_of(&rt, target_key), before, "{label}: mutated wrapper {target_key} must miss reuse");
+        }
         let mut ref_rt = crate::Runtime::new(rt.state.clone(), view, (700.0, 640.0), Env::new(true, 2.0));
         ref_rt.frame(0.0);
         assert_instances_bit_identical(rt.instances(), ref_rt.instances(), label);
         assert_eq!(rt.a11y_json(), ref_rt.a11y_json(), "{label} a11y");
     }
 
-    // Adding an on_click handler must fail closed (no reuse) and deliver real click hits.
+    // Adding an on_click handler must fail closed on the wrapper (unchanged unkeyed text child
+    // still reuses) and deliver real click hits.
+    let c16_epoch_before = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("c-16")).unwrap().epoch();
     plain_reuse::reset_plain_slot_reuse_hits();
     rt.update(|s, tx| {
         tx.instant();
         s.clickable = Some(16);
     });
     rt.frame(7.0 / 60.0);
-    assert!(plain_reuse::plain_slot_reuse_hits() < 200);
+    assert_eq!(plain_reuse::plain_slot_reuse_hits(), 219);
+    let c16_epoch_after = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("c-16")).unwrap().epoch();
+    assert_ne!(c16_epoch_after, c16_epoch_before, "clickable c-16 must miss wrapper reuse");
     rt.click("c-16");
     rt.frame(8.0 / 60.0);
     assert_eq!(rt.state.clicks, 1, "added on_click handler must fire after mutation");
@@ -913,7 +943,11 @@ fn plain_same_slot_reuse_handles_multi_leaf_rows() {
         s.revs[7] = 1;
     });
     rt.frame(1.0 / 60.0);
-    assert_eq!(plain_reuse::plain_slot_reuse_hits(), 39, "39 untouched 2-leaf rows must reuse");
+    assert_eq!(
+        plain_reuse::plain_slot_reuse_hits(),
+        40,
+        "39 untouched 2-leaf rows + 1 unchanged unkeyed label child in r-7 must reuse"
+    );
 
     let mut fresh = crate::Runtime::new(rt.state.clone(), view, (400.0, 600.0), Env::new(true, 2.0));
     fresh.frame(0.0);
@@ -970,4 +1004,160 @@ fn plain_same_slot_reuse_handles_multi_leaf_rows() {
         0,
         "child whose old parent had line_widget must not reuse across parent change"
     );
+}
+
+#[test]
+fn inline_transition_presets_skip_node_cold_and_preserve_semantics() {
+    let custom = crate::Transition::scale(0.9);
+    let tree = col()
+        .key("root")
+        .size(200.0, 120.0)
+        .child(el().key("unset").size(20.0, 20.0))
+        .child(el().key("none").size(20.0, 20.0).transition(crate::Transition::none()))
+        .child(el().key("ident").size(20.0, 20.0).transition(crate::Transition::identity()))
+        .child(el().key("opac").size(20.0, 20.0).transition(crate::Transition::opacity()))
+        .child(el().key("labeled").size(20.0, 20.0).label("L").transition(crate::Transition::none()))
+        .child(el().key("traced").size(20.0, 20.0).transition(crate::Transition::none()).trace_name("row"))
+        .child(el().key("neg-zero").size(20.0, 20.0).transition(crate::Transition::offset(-0.0, 0.0)))
+        .child(el().key("overwritten").size(20.0, 20.0).transition(crate::Transition::none()).transition(custom))
+        .child(el().key("custom").size(20.0, 20.0).transition(custom));
+
+    let cloned = tree.clone();
+    let (borrowed, tb, taffy_b) = run_flatten(&tree, None);
+    let (owned_shared, ts, taffy_s) = run_flatten(cloned, None);
+    let (owned, to, taffy_o) = run_flatten(tree, None);
+    assert_nodes_match(&owned_shared, &ts, &borrowed, &tb, Some(&taffy_s), Some(&taffy_b));
+    assert_nodes_match(&owned, &to, &borrowed, &tb, Some(&taffy_o), Some(&taffy_b));
+
+    let by_key = |k: &str| owned.iter().find(|n| n.key.as_deref() == Some(k)).unwrap();
+    for (k, expected) in [
+        ("none", crate::Transition::none()),
+        ("ident", crate::Transition::identity()),
+        ("opac", crate::Transition::opacity()),
+    ] {
+        let n = by_key(k);
+        assert!(n.cold.0.is_none(), "{k}: preset transition must allocate neither NodeExtra nor NodeCold");
+        assert!(n.has_inline_transition());
+        assert_eq!(n.transition(), Some(expected));
+    }
+    assert!(!by_key("unset").has_inline_transition());
+    assert_eq!(by_key("unset").transition(), None);
+
+    let labeled = by_key("labeled");
+    assert!(!labeled.cold.is_empty());
+    assert!(labeled.cold.transition.is_none(), "preset transition alongside label must not box Transition");
+    assert_eq!(labeled.transition(), Some(crate::Transition::none()));
+
+    let traced = by_key("traced");
+    assert!(!traced.cold.rare.is_empty());
+    assert!(traced.cold.transition.is_none(), "preset transition alongside trace_name must not box Transition");
+    assert_eq!(traced.trace_name, Some("row"));
+    assert_eq!(traced.transition(), Some(crate::Transition::none()));
+
+    let neg_zero_node = by_key("neg-zero");
+    assert!(!neg_zero_node.has_inline_transition(), "signed-zero offset must stay custom");
+    assert_eq!(
+        neg_zero_node.cold.transition.as_deref().unwrap().insertion.offset.x.to_bits(),
+        (-0.0f32).to_bits(),
+    );
+    assert_eq!(
+        neg_zero_node.transition().unwrap().insertion.offset.x.to_bits(),
+        (-0.0f32).to_bits(),
+    );
+
+    let overwritten = by_key("overwritten");
+    assert!(!overwritten.has_inline_transition(), "preset overwritten with custom must reset tag to cold");
+    assert_eq!(overwritten.cold.transition.as_deref(), Some(&custom));
+    assert_eq!(overwritten.transition(), Some(custom));
+
+    let custom_node = by_key("custom");
+    assert!(!custom_node.has_inline_transition());
+    assert_eq!(custom_node.cold.transition.as_deref(), Some(&custom));
+    assert_eq!(custom_node.transition(), Some(custom));
+
+    // Packing a shared preset `ElRare` when `NodeRare` is required (e.g. `trace_name`) must borrow
+    // `ElRare` and allocate no more than `trace_name` alone (zero `ElRare` or `Box<Transition>` clone).
+    let empty_meta = || source::ColdMeta {
+        custom_role: None,
+        trace_namespace: None,
+        memo: None,
+        window_drag: crate::el::WindowDrag::None,
+        ime_purpose: crate::ImePurpose::Normal,
+        motion_overflow: None,
+        hover_within_overflow: None,
+        lang_overflow: None,
+        mirror: false,
+        mirror_shadows: false,
+        pixel_aspect: None,
+        aspect_fit: None,
+        input: None,
+        focus: crate::cold::Cold::NONE,
+        static_scale: 1.0,
+        time_scale: 1.0,
+        scroll_chrome: None,
+    };
+    let mut warm = el().transition(crate::Transition::none()).trace_name("row");
+    drop(cold::pack_cold_owned(std::mem::take(&mut warm.cold), empty_meta()));
+
+    let mut plain_el = el().trace_name("row");
+    let plain_slot = std::mem::take(&mut plain_el.cold);
+    let before = crate::tooling::test_alloc::allocs();
+    let plain_packed = cold::pack_cold_owned(plain_slot, empty_meta());
+    let plain_allocs = crate::tooling::test_alloc::allocs() - before;
+    drop(plain_packed);
+
+    let mut preset_el = el().transition(crate::Transition::none()).trace_name("row");
+    let preset_slot = std::mem::take(&mut preset_el.cold);
+    assert!(preset_slot.rare.strong_count() >= 2, "preset ElRare must remain shared with TLS cache");
+    let before = crate::tooling::test_alloc::allocs();
+    let preset_packed = cold::pack_cold_owned(preset_slot, empty_meta());
+    let preset_allocs = crate::tooling::test_alloc::allocs() - before;
+    assert!(preset_packed.transition.is_none());
+    assert_eq!(preset_packed.trace_name, Some("row"));
+    assert_eq!(
+        preset_allocs, plain_allocs,
+        "shared preset ElRare must borrow instead of cloning ElRare / Box<Transition>",
+    );
+    drop(preset_packed);
+
+    // Toggling between unset and inline presets invalidates paint epoch, skips stale plain_reuse,
+    // and keeps `None` distinct from `Some(Transition::opacity())` (quiet_row in growth stacks).
+    struct S { mode: u8, show_animated: bool }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let item = el().key("item").size(40.0, 20.0).fill(Color::WHITE);
+        let item = match s.mode {
+            1 => item.transition(crate::Transition::none()),
+            2 => item.transition(crate::Transition::identity()),
+            3 => item.transition(crate::Transition::opacity()),
+            _ => item,
+        };
+        let mut stack = col().key("stack").w_full().growth(GrowthSpec::default());
+        if s.show_animated {
+            stack = stack
+                .child(el().key("row-unset").size(40.0, 20.0).fill(Color::WHITE))
+                .child(el().key("row-opac").size(40.0, 20.0).fill(Color::WHITE).transition(crate::Transition::opacity()));
+        }
+        col().key("root").size(200.0, 200.0).child(item).child(stack)
+    }
+    let mut rt = crate::Runtime::new(S { mode: 1, show_animated: false }, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let item_epoch = |rt: &crate::Runtime<S>| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("item")).unwrap().epoch;
+    let e_none = item_epoch(&rt);
+
+    plain_reuse::reset_plain_slot_reuse_hits();
+    rt.update(|s, tx| { tx.instant(); s.mode = 0; });
+    rt.frame(1.0 / 60.0);
+    assert_ne!(item_epoch(&rt), e_none, "clearing inline Transition::none must bump epoch");
+    assert_eq!(plain_reuse::plain_slot_reuse_hits(), 0, "unset node must not plain-reuse inline Transition::none slot");
+    let e_unset = item_epoch(&rt);
+
+    rt.update(|s, tx| { tx.instant(); s.mode = 3; });
+    rt.frame(2.0 / 60.0);
+    assert_ne!(item_epoch(&rt), e_unset, "setting inline Transition::opacity must bump epoch");
+
+    rt.update(|s, tx| { tx.animated(); s.show_animated = true; });
+    rt.frame(3.0 / 60.0);
+    let id_of = |k: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id;
+    assert_eq!(rt.scene.phase(id_of("row-unset")), Some(PresencePhase::Present));
+    assert!(matches!(rt.scene.phase(id_of("row-opac")), Some(PresencePhase::Entering)));
 }

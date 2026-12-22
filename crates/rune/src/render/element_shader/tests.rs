@@ -230,7 +230,7 @@ fn cpu_painter_requests_gpu_handover_and_degraded_falls_back_unshaded() {
     rt.frame(0.0);
     let mut painter = CpuPainter::new(1);
     let mut bgra = vec![0u8; 64 * 64 * 4];
-    let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (64, 64), [0.0, 0.0, 0.0, 1.0]);
+    let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (64, 64), [0.0, 0.0, 0.0, 1.0]).spatial_nodes(rt.spatial_nodes());
     assert!(NeedsGpu::ElementShader.is_degradable());
     assert_eq!(scene.needs_gpu(), Some(NeedsGpu::ElementShader));
     assert_eq!(
@@ -262,7 +262,7 @@ fn cpu_painter_requests_gpu_handover_and_degraded_falls_back_unshaded() {
         Env::new(true, 1.0),
     );
     rt_quarter.frame(0.0);
-    let quarter_scene = CpuScene::new(&rt_quarter.instances, &rt_quarter.text.atlas, &rt_quarter.images, (64, 64), [0.0, 0.0, 0.0, 1.0]);
+    let quarter_scene = CpuScene::new(&rt_quarter.instances, &rt_quarter.text.atlas, &rt_quarter.images, (64, 64), [0.0, 0.0, 0.0, 1.0]).spatial_nodes(rt_quarter.spatial_nodes());
     assert_eq!(quarter_scene.needs_gpu(), Some(NeedsGpu::ElementShader));
 
     // A zero-opacity shader element emits no shader marker and stays CPU-paintable.
@@ -280,7 +280,7 @@ fn cpu_painter_requests_gpu_handover_and_degraded_falls_back_unshaded() {
         Env::new(true, 1.0),
     );
     rt_hidden.frame(0.0);
-    let hidden_scene = CpuScene::new(&rt_hidden.instances, &rt_hidden.text.atlas, &rt_hidden.images, (64, 64), [0.0, 0.0, 0.0, 1.0]);
+    let hidden_scene = CpuScene::new(&rt_hidden.instances, &rt_hidden.text.atlas, &rt_hidden.images, (64, 64), [0.0, 0.0, 0.0, 1.0]).spatial_nodes(rt_hidden.spatial_nodes());
     assert_eq!(hidden_scene.needs_gpu(), None);
 }
 
@@ -458,7 +458,7 @@ fn gpu_invalid_wgsl_falls_back_gracefully_to_unshaded() {
 #[test]
 fn gpu_pipeline_cache_reuses_content_hash_and_bounds_entries() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    let mut cache = Cache::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+    let mut cache = Cache::new(&gpu.device, rune_gpu::TextureFormat::Rgba8Unorm);
     let a = ShaderSpec::new(INVERT_WGSL);
     let b = ShaderSpec::new(INVERT_WGSL.to_string());
     assert!(cache.prepare_pipeline(&gpu.device, &a).is_some());
@@ -510,7 +510,7 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
     ));
     let prev = rt.instances.clone();
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
-    assert!(!renderer.layers.in_place(), "active El::shader layer must not report in_place");
+    assert!(!renderer.layers_fx().in_place(), "active El::shader layer must not report in_place");
     assert_eq!(renderer.redraws_in_place(false), Err("layer"));
     assert_rgba_near(
         pixel_at(&target.read(&gpu.device), size.0, 48, 16),
@@ -551,7 +551,7 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
 }
 
 #[cfg(feature = "test-gpu-counters")]
-fn hal_counters(device: &wgpu::Device) -> (isize, isize) {
+fn hal_counters(device: &rune_gpu::Device) -> (isize, isize) {
     let c = device.get_internal_counters().hal;
     (c.shader_modules.read(), c.render_pipelines.read())
 }
@@ -611,6 +611,8 @@ fn gpu_two_renderers_share_element_shader_pipeline_and_base_on_same_device() {
     rt_plain.transparent = true;
     rt_plain.frame(0.0);
     r2.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &t2, &mut rt_plain);
+    r1.wait_pinned();
+    r2.wait_pinned();
 
     #[cfg(feature = "test-gpu-counters")]
     let before = hal_counters(&gpu.device);
@@ -703,7 +705,7 @@ fn gpu_shared_element_shader_cache_lru_bound_without_cache_and_eviction() {
     use pipeline_cache::ElementShaderPipelineKey;
 
     let Some(gpu) = Gpu::test_headless() else { return };
-    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let format = rune_gpu::TextureFormat::Rgba8Unorm;
     let device_cache = pipeline_cache::for_device(&gpu.device).expect("registered device cache");
     let invert = ShaderSpec::new(INVERT_WGSL);
     let key_of = |spec: &ShaderSpec| ElementShaderPipelineKey {

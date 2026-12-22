@@ -89,7 +89,7 @@ fn wrap_anywhere_wraps_long_tokens_in_paragraphs_headings_code_diffs_and_tables(
         assert!(roles.contains(&expected), "element tree missing role {expected:?}: {roles:?}");
     }
     let a11y = on.a11y_json();
-    for expected in ["\"heading\"", "\"ul\"", "\"li\"", "\"table\"", "\"cell\""] {
+    for expected in ["\"heading\"", "\"ul\"", "\"li\"", "\"blockquote\"", "\"code\"", "\"table\"", "\"cell\""] {
         assert!(a11y.contains(expected), "web a11y mirror missing {expected}: {a11y}");
     }
 }
@@ -658,9 +658,10 @@ fn cjk_inline_code_chains_wrap_between_spans_and_keep_find_copy_and_streaming_cl
             distinct_rows.len() >= 3,
             "wrap_anywhere={wrap_anywhere}: expected chips across >= 3 lines, got {chips:?}"
         );
+        let prefix_w = rune::text::measure("主要源码入口：", &[], MarkdownStyle::neutral(true).body_text_style(), None).0;
         assert!(
-            chips[0][1] < 16.0 && chips[0][0] > 70.0,
-            "wrap_anywhere={wrap_anywhere}: first chip should start on line 1 after `主要源码入口：`, got {:?}",
+            chips[0][1] < 16.0 && chips[0][0] >= (prefix_w - 6.0).max(40.0),
+            "wrap_anywhere={wrap_anywhere}: first chip should start on line 1 after `主要源码入口：` (prefix_w={prefix_w:.2}), got {:?}",
             chips[0]
         );
 

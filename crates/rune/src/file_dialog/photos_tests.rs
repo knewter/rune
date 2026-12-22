@@ -92,7 +92,7 @@ fn pick_photos_tree_json_and_handle_resolution() {
     assert!(!rt.file_dialog_multiple());
     assert_eq!(
         rt.file_dialog_json().unwrap(),
-        serde_json::json!({
+        rune_json::json!({
             "kind": "photos",
             "filter": "images",
             "representation": "compatible",
@@ -126,7 +126,7 @@ fn pick_photos_tree_json_and_handle_resolution() {
     assert!(rt.file_dialog_multiple());
     assert_eq!(
         rt.file_dialog_json().unwrap(),
-        serde_json::json!({
+        rune_json::json!({
             "kind": "photos",
             "filter": "images-and-videos",
             "representation": "current",
@@ -147,7 +147,7 @@ fn pick_photos_tree_json_and_handle_resolution() {
     });
     assert_eq!(
         rt.file_dialog_json().unwrap(),
-        serde_json::json!({
+        rune_json::json!({
             "kind": "photos",
             "filter": "videos",
             "representation": "compatible",
@@ -165,7 +165,7 @@ fn pick_photos_headless_script_file_dialog_paths_and_cancel() {
     let mut rt = new_rt();
 
     // Parse real JSON script events (`file-dialog` with `paths`, empty `paths`, and cancel).
-    let parsed = crate::tooling::try_parse_script(serde_json::json!([
+    let parsed = crate::tooling::try_parse_script(rune_json::json!([
         { "t": 0.1, "type": "file-dialog", "paths": ["/photos/a.jpg", "/photos/b.png", "/photos/c.jpg"] },
         { "t": 0.2, "type": "file-dialog", "paths": [] },
         { "t": 0.3, "type": "file-dialog-cancel" },
@@ -177,7 +177,7 @@ fn pick_photos_headless_script_file_dialog_paths_and_cancel() {
         let opts = PhotoPickerOptions::new().selection_limit(NonZeroUsize::new(3));
         tx.pick_photos(opts, |s: &mut PhotoState, res, _| s.results.push(res));
     });
-    assert_eq!(rt.file_dialog_json().unwrap()["kind"], serde_json::json!("photos"));
+    assert_eq!(rt.file_dialog_json().unwrap()["kind"], rune_json::json!("photos"));
     if let crate::tooling::Kind::FileDialogFiles(paths) = &parsed[0].kind {
         rt.resolve_file_dialog_files(Some(paths.clone())).unwrap();
     } else {
@@ -269,17 +269,58 @@ fn pick_photos_unsupported_on_overlay_embedded_android_and_desktop_host() {
     embedded.frame(1.0 / 60.0);
     assert_eq!(embedded.state.results[0].as_ref().err(), Some(&PhotoPickerError::Unsupported));
 
-    // 3. Android host picker bridge refuses photo picker with Unsupported.
+    // 3. Android host picker bridge starts PickAction::Photos and resolves picked read-only handles.
     let mut android = new_rt();
     android.update(|_, tx| {
         tx.pick_photos(PhotoPickerOptions::default(), |s: &mut PhotoState, res, _| {
             s.results.push(res);
         });
     });
-    let step = crate::platform::android::picker::take_pick(android.core_mut());
-    assert!(matches!(step, crate::platform::android::picker::PickStep::Refused));
+    let crate::platform::android::picker::PickStep::Start(req) =
+        crate::platform::android::picker::take_pick(android.core_mut())
+    else {
+        panic!("expected PickStep::Start for Android photo picker");
+    };
+    assert_eq!(
+        req.action,
+        crate::platform::android::picker::PickAction::Photos {
+            filter: PhotoFilter::Images,
+            selection_limit: Some(NonZeroUsize::MIN),
+            representation: PhotoRepresentation::Compatible,
+        }
+    );
+    struct DummyPhoto(crate::platform::android::picker::PickProviderSpec);
+    impl crate::file_dialog::FileHandleProvider for DummyPhoto {
+        fn reader(&self) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+            Ok(Box::new(std::io::Cursor::new(b"img".to_vec())))
+        }
+        fn mime(&self) -> Option<&str> { self.0.mime.as_deref() }
+        fn size(&self) -> Option<u64> { self.0.size }
+    }
+    crate::platform::android::picker::deliver_pick(
+        android.core_mut(),
+        req.id,
+        crate::platform::android::picker::PickAnswer::Picked(vec![
+            crate::platform::android::picker::PickedDocument {
+                uri: "content://media/picker/0/1".into(),
+                name: "shot.jpg".into(),
+                mime: "image/jpeg".into(),
+                size: Some(3),
+            },
+        ]),
+        |spec| {
+            assert!(spec.read_only, "Android photo picker handles must be read-only");
+            DummyPhoto(spec)
+        },
+    );
     android.frame(1.0 / 60.0);
-    assert_eq!(android.state.results[0].as_ref().err(), Some(&PhotoPickerError::Unsupported));
+    let picked = android.state.results[0].as_ref().unwrap().as_ref().unwrap();
+    assert_eq!(picked.len(), 1);
+    assert_eq!(picked[0].name(), "shot.jpg");
+    assert_eq!(picked[0].mime(), Some("image/jpeg"));
+    assert_eq!(picked[0].size(), Some(3));
+    assert_eq!(picked[0].read_bytes().unwrap(), b"img");
+    assert_eq!(picked[0].write_bytes(b"x").unwrap_err().kind(), std::io::ErrorKind::Unsupported);
 
     // 4. Desktop presenter contract: take_photo_picker claims id once and answers Unsupported.
     let mut desktop = new_rt();

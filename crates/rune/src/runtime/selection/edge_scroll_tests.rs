@@ -30,7 +30,7 @@ fn row(s: &List, i: usize) -> El {
 fn view(s: &List, _: &mut Cx<List>) -> El {
     let list = col().key("list").w_full().growth(GrowthSpec::default()).selection_group(true);
     let list = if s.virtual_rows {
-        list.virtual_rows(s.rows, ROW_H, |_: &List, i| format!("r{i}").into(), |s: &List, i| row(s, i))
+        list.virtual_overscan(0.5, 0.25).virtual_rows(s.rows, ROW_H, |_: &List, i| format!("r{i}").into(), |s: &List, i| row(s, i))
     } else {
         list.children((0..s.rows).map(|i| row(s, i).key(format!("r{i}"))))
     };
@@ -819,12 +819,16 @@ fn text_field_edge_scroll_reaches_end_selects_last_line_and_rests_idle() {
     assert!(!rt.frame(1.0 / 60.0), "idle at end");
     assert!(rt.pointer.pressing() && rt.edit.input_click.dragging_path().is_some(), "still held");
 
-    // Appending lines while still held at the end resumes scrolling to the new end.
+    // Appending lines via `amend_text` while still held at the end keeps and remaps the active
+    // drag anchor (direct out-of-band `edit.text` mutation cancels it), so scrolling resumes to
+    // the new end.
     let prev_max = field_max(&rt);
     rt.update(|s, _| {
+        let mut next = s.edit.text.clone();
         for i in 80..100 {
-            s.edit.text.push_str(&format!("\nline {i:03} words here"));
+            next.push_str(&format!("\nline {i:03} words here"));
         }
+        s.edit.amend_text(next);
     });
     rt.frame(1.0 / 60.0);
     assert!(field_max(&rt) > prev_max, "extent grew");

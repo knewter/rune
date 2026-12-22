@@ -1,6 +1,10 @@
 //! Regression tests for the 7 blockers identified in Wave 10c dual review (Opus 5.5 High +
 //! Gemini 4 Neon High).
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -37,7 +41,7 @@ fn instance_bytes(inst: &[Instance]) -> &[u8] {
 fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
     let mut px = vec![0u8; (w * h * 4) as usize];
     let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0, 0.0, 0.0, 1.0])
-        .srgb_blend(true);
+        .srgb_blend(true).spatial_nodes(rt.spatial_nodes());
     cpu_boot::paint(&scene, &mut Target::new(&mut px, w, h), 1).expect("cpu_boot paints");
     px
 }
@@ -86,7 +90,7 @@ fn cached_subtree_invalidates_on_live_width_and_still_elides_on_live_offset() {
     // Simulate GPU renderer marking the freshly rasterized `card` cache resident.
     let card_id = rt_c.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("card")).unwrap().id;
     let mark_resident = |rt: &mut Runtime<S>| {
-        if let Some(entry) = rt.core().paint.node_caches.get(&card_id) {
+        if let Some(entry) = rt.core().paint.node_caches.or_init().get(&card_id) {
             let sig = entry.signature;
             rt.text.atlas.resident_caches.insert(card_id.0, sig);
         }
@@ -576,6 +580,7 @@ fn scroll_jump_collapsing_live_height_header_clamps_offset_and_idles() {
 ///    MUST refuse visible reuse (exact parity).
 #[test]
 fn paint_keep_reclip_allows_orthogonal_fade_and_refuses_moving_fade_or_ancestor_rounded() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     // 1 & 2: Vertical-only `scroll_fade` viewport with both `live_width` and `live_height`.
     struct FadeS {
         w: Live<f32>,

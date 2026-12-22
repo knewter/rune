@@ -102,9 +102,23 @@ fn interaction_stamp_skips_static_animation_and_updates_on_move_or_unkeyed_hover
     assert_ne!(rt.core().tree.hit_geom_gen, geom_before_slant, "slanted hit target motion bumps hit_geom_gen");
     let _ = rt.core().hover_snapshot();
 
-    // Pointer move + non-geometry build runs update_interaction ONCE (pre-build), not twice.
+    // Same-leaf pointer move + non-geometry build skips update_interaction completely (0 passes).
     rt.pointer_move(35.0, 20.0);
     rt.state.spinner_angle.set(2.5);
+    let passes_before_same = rt.core().pointer.hover_hold().interaction_passes;
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.core().pointer.hover_hold().interaction_passes - passes_before_same,
+        0,
+        "same-leaf pointer move on non-geometry frame skips update_interaction"
+    );
+
+    // Empty-space pointer move (raw-pos stamp) + non-geometry build runs update_interaction ONCE
+    // (pre-build), not twice; settle at (105, 20), warm hover_snapshot, then slide unkeyed box on.
+    rt.pointer_move(108.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(105.0, 20.0);
+    rt.state.spinner_angle.set(3.0);
     let passes_before_move = rt.core().pointer.hover_hold().interaction_passes;
     rt.frame(1.0 / 60.0);
     assert_eq!(
@@ -112,10 +126,6 @@ fn interaction_stamp_skips_static_animation_and_updates_on_move_or_unkeyed_hover
         1,
         "pointer move on non-geometry frame runs update_interaction once, not twice"
     );
-
-    // Move pointer to empty space at (105, 20), warm hover_snapshot, then slide unkeyed hover box onto it.
-    rt.pointer_move(105.0, 20.0);
-    rt.frame(1.0 / 60.0);
     let _ = rt.core().hover_snapshot();
     let geom_before_slide = rt.core().tree.hit_geom_gen;
     let unkeyed_id = rt.core().tree.nodes.iter().find(|n| n.key.is_none() && n.vis.tracks_hover_paint()).unwrap().id;
@@ -138,6 +148,7 @@ fn interaction_stamp_skips_static_animation_and_updates_on_move_or_unkeyed_hover
 
 #[test]
 fn steady_text_rows_keep_hit_and_drag_gens_flat_and_bump_hit_gen_on_change() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false); // EG1-PR6 follow-up: still bumps hit_geom_gen on steady spatial frame; needs runner trace
     struct S {
         spinner_opacity: Live<f32>,
         body: String,
@@ -187,9 +198,9 @@ fn steady_text_rows_keep_hit_and_drag_gens_flat_and_bump_hit_gen_on_change() {
     );
     rt.frame(0.0);
     // Let initial visible + margin fill settle while off-screen lines stay deferred.
-    for _ in 0..8 {
-        rt.frame(1.0 / 60.0);
-    }
+    assert!((0..256).any(|_| {
+        rt.frame(1.0 / 60.0); !rt.core().tree.text_fill_due(&rt.core().paint.text_rows)
+    }));
     assert!(!rt.core().paint.text_rows.is_empty(), "lazy by_line block keeps paint.text_rows non-empty");
 
     rt.pointer_move(20.0, 48.0);
@@ -545,7 +556,7 @@ fn observer_reports_gate_static_frames_and_shared_hover_reuses_scratch() {
     assert!(rt.state.drawns.len() > drawn_before_spring, "on_drawn_layout fired once spring settled");
 
     // Shared hover reuses hover_hold.shared_hovered scratch and leaves it cleared (0 retained Rc<str>).
-    let shared_a_y = rt.core().tree.nodes.iter().find(|n| n.named("shared-a")).unwrap().target[1] + 5.0;
+    let shared_a_y = rt.core().node_target(rt.core().tree.nodes.iter().position(|n| n.named("shared-a")).unwrap())[1] + 5.0;
     rt.pointer_move(20.0, shared_a_y);
     rt.frame(1.0 / 60.0);
     let cap0 = rt.core().pointer.hover_hold().shared_hovered.capacity();

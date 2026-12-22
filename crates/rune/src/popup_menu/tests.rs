@@ -179,7 +179,7 @@ fn a_window_going_away_answers_every_waiting_menu_none_once() {
     rt.open_popup_headless();
     // The menu that was showing gives its answer only after the window went away.
     let showing = Rc::new(Session::default());
-    presenter.session = Some(showing.clone());
+    presenter.session = Some(Box::new(showing.clone()));
     presenter.cancel(&mut rt);
     assert_eq!(rt.state.picks, [None, None, None]);
     assert_eq!(rt.popup_menu(), None);
@@ -380,8 +380,8 @@ fn a_style_reaches_the_menu_json_with_only_what_it_sets() {
         .font_family("  \"Inter, sans-serif ").corner_radius(0.0).padding(-2.0).font_size(f32::NAN).line_height(0.0);
     let inner = PopupMenu::new().item(PopupItem::new("share", "Share")).style(PopupMenuStyle::new().text(Color::BLACK));
     let v = plain.submenu("More", inner).style(style).to_json();
-    assert_eq!(v["style"], serde_json::json!({
-        "bg": "#000000ff", "hover": "#ffffff80", "fontFamily": "\"Inter, sans-serif", "radius": 0.0, "padding": 0.0,
+    assert_eq!(v["style"], rune_json::json!({
+        "bg": "#000000ff", "hover": "#ffffff80", "fontFamily": "\"Inter, sans-serif", "padding": 0.0, "radius": 0.0,
     }));
     // A submenu draws with the top menu's style, so its own isn't sent.
     assert!(v["items"][1]["menu"].get("style").is_none());
@@ -424,4 +424,84 @@ fn popup_menu_dark_scheme_honors_color_scheme_when_root_has_no_opaque_fill() {
     painted.frame(0.0);
     assert_eq!(painted.backdrop_dark(), Some(false));
     assert!(!painted.surface_dark());
+}
+
+#[test]
+fn submenu_open_path_is_shared_across_clones_and_ignored_by_partial_eq() {
+    use crate::{App, AppSpec};
+
+    #[derive(Default)]
+    struct S {
+        requests: Vec<PopupMenuRequest>,
+    }
+
+    let mut rt = App::new(AppSpec::new("submenu-path", (240.0, 160.0), S::default, |_, _| el()))
+        .in_window_popup_menus(true)
+        .on_popup_menu(|s: &mut S, req: PopupMenuRequest, _| s.requests.push(req))
+        .headless_runtime((240.0, 160.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let open_nested = |rt: &mut Runtime<S>| {
+        rt.update(|_, tx| {
+            let menu = PopupMenu::new()
+                .item(PopupItem::new("copy", "Copy"))
+                .submenu(
+                    "Export",
+                    PopupMenu::new().submenu(
+                        "Image",
+                        PopupMenu::new().item(PopupItem::new("png", "PNG")),
+                    ),
+                );
+            tx.popup_menu(menu, (24.0, 24.0), |_: &mut S, _, _| {});
+        });
+        rt.frame(0.0);
+    };
+
+    open_nested(&mut rt);
+    let req1 = rt.state.requests.pop().expect("first request delivered");
+    let clone1 = req1.clone();
+    assert!(req1.submenu_open_path().borrow().is_empty());
+
+    // Mutating through one clone updates the shared path seen by all clones of that request.
+    req1.submenu_open_path().borrow_mut().extend_from_slice(&[1, 0]);
+    assert_eq!(*clone1.submenu_open_path().borrow(), [1, 0]);
+    assert_eq!(req1, clone1, "PartialEq ignores presentation-only submenu_open_path");
+
+    // A separate delivery of the same menu starts with an independent empty path yet compares equal.
+    rt.update(|_, tx| tx.resolve_popup_menu(None));
+    rt.frame(0.0);
+    open_nested(&mut rt);
+    let req2 = rt.state.requests.pop().expect("second request delivered");
+    assert!(req2.submenu_open_path().borrow().is_empty());
+    assert_eq!(req1, req2, "distinct deliveries with different submenu paths still compare equal");
+
+    // Short-lived borrows allow clean sequential reads and updates.
+    let snapshot = req1.submenu_open_path().borrow().clone();
+    assert_eq!(snapshot, [1, 0]);
+    req1.submenu_open_path().borrow_mut().clear();
+    assert!(clone1.submenu_open_path().borrow().is_empty());
+}
+
+#[test]
+fn badge_builder_suppresses_empty_serializes_json_and_formats_fallback() {
+    use std::borrow::Cow;
+
+    assert_eq!(PopupItem::new("plain", "Plain").badge_text(), None);
+    assert_eq!(PopupItem::new("empty", "Empty").badge("").badge_text(), None);
+    assert_eq!(PopupItem::new("host", "prod-db").badge("offline").badge_text(), Some("offline"));
+    assert_eq!(PopupItem::new("cleared", "Cleared").badge("offline").badge("").badge_text(), None);
+
+    let json = PopupMenu::new()
+        .item(PopupItem::new("plain", "Plain"))
+        .item(PopupItem::new("empty", "Empty").badge(""))
+        .item(PopupItem::new("host", "prod-db").badge("offline"))
+        .to_json();
+    let items = json["items"].as_array().expect("items array");
+    assert_eq!(items[0].get("badge"), None);
+    assert_eq!(items[1].get("badge"), None);
+    assert_eq!(items[2]["badge"], "offline");
+
+    assert!(matches!(format_title_with_badge("prod-db", None), Cow::Borrowed("prod-db")));
+    assert!(matches!(format_title_with_badge("prod-db", Some("")), Cow::Borrowed("prod-db")));
+    assert_eq!(format_title_with_badge("prod-db", Some("offline")), "prod-db (offline)");
 }

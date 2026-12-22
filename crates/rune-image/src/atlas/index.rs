@@ -33,7 +33,17 @@ impl ImageAtlas {
 
     /// Drains the page indices changed since the last GPU upload into `out` in O(dirty) time.
     #[doc(hidden)]
+    #[inline]
     pub fn take_dirty_pages(&mut self, out: &mut Vec<usize>) {
+        if !rune_core::render_used::image_used() {
+            out.clear();
+            return;
+        }
+        self.take_dirty_pages_impl(out);
+    }
+
+    #[inline(never)]
+    fn take_dirty_pages_impl(&mut self, out: &mut Vec<usize>) {
         out.clear();
         self.dirty_whole = false;
         for index in self.dirty_pages.drain(..) {
@@ -71,8 +81,7 @@ impl ImageAtlas {
         let frame = self.frame;
         let (was_touched, page_idx) = {
             let slot = self.slots.get_mut(&key)?;
-            let was = slot.touched;
-            slot.touched = true;
+            let was = slot.exposure.touch(true);
             slot.last_frame = frame;
             (was, slot.page)
         };
@@ -130,7 +139,7 @@ impl ImageAtlas {
 
     pub(super) fn insert_indexed_slot(&mut self, key: SlotKey, slot: Slot) {
         let new_page = slot.page;
-        let touched = slot.touched;
+        let touched = slot.exposure.is_touched();
         if let Some(old) = self.slots.remove(&mut self.pages, &key) {
             self.unindex_slot_kind(key, old.page);
         }
@@ -193,6 +202,7 @@ impl ImageAtlas {
     /// Rebuilds the O(1) source/free/shown/unmanaged indices after a full-retain maintenance pass
     /// (`rest`, `trim_unused`, non-budgeted `end_frame`, or event-ring overflow resync).
     pub(super) fn rebuild_budget_indices(&mut self) {
+        self.budget_scratch.invalidate();
         self.head_slots_by_source.clear();
         self.tail_slots_by_source.clear();
         self.shared_tail_pages.clear();
@@ -241,10 +251,10 @@ impl ImageAtlas {
                 self.unmanaged_slots.insert(key);
                 self.unmanaged_pages.insert(slot.page);
             }
-            if slot.shown {
+            if slot.exposure.is_shown() {
                 self.shown_slots.push(key);
             }
-            if slot.touched {
+            if slot.exposure.is_touched() {
                 self.touched_slots.push(key);
             }
         }

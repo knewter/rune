@@ -9,11 +9,15 @@
 #![forbid(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
+use rune_core::time::web_timers::{self, WebTimerCancel};
+use rune_core::web_promise::{JsFuture, spawn_boxed};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
-use wasm_bindgen_futures::{JsFuture, spawn_local};
+
+pub(crate) mod push;
 
 use super::web_format::{self, MAX_TRACKED_NOTIFICATIONS, WebNotificationOptions, WebTracker};
 use super::{DeliveredNotification, Notification, Permission};
@@ -22,12 +26,12 @@ struct WebNotificationHandle {
     instance: JsValue,
     detached: bool,
     object_urls: Vec<String>,
-    expiry_timer_id: Option<JsValue>,
-    // Held alive until `detach` clears `onclick`/`onclose`/`onerror` and `clearTimeout`.
+    expiry_timer: Option<(WebTimerCancel, Rc<Cell<bool>>)>,
+    // Held alive until `detach` clears `onclick`/`onclose`/`onerror` and cancels the expiry timer.
     _on_click: Closure<dyn FnMut(JsValue)>,
     _on_close: Closure<dyn FnMut(JsValue)>,
     _on_error: Closure<dyn FnMut(JsValue)>,
-    _on_expire: Option<Closure<dyn FnMut()>>,
+    on_expire: Option<Closure<dyn FnMut()>>,
 }
 
 impl WebNotificationHandle {
@@ -36,8 +40,12 @@ impl WebNotificationHandle {
             return;
         }
         self.detached = true;
-        if let Some(timer_id) = self.expiry_timer_id.take() {
-            clear_timeout(&timer_id);
+        if let Some((timer, active)) = self.expiry_timer.take()
+            && active.replace(false)
+            && !timer.cancel()
+            && let Some(cb) = self.on_expire.take()
+        {
+            web_timers::drop_or_disarm_closure(false, cb);
         }
         for url in self.object_urls.drain(..) {
             revoke_blob_url(&url);
@@ -98,10 +106,10 @@ fn retire_handle(mut handle: WebNotificationHandle, close: bool) {
             was_empty
         });
         if schedule {
-            spawn_local(async {
+            spawn_boxed(Box::pin(async {
                 let drained = DEFERRED_DROPS.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
                 drop(drained);
-            });
+            }));
         }
     } else {
         drop(handle);
@@ -115,7 +123,7 @@ fn retire_seq(seq: u64, close: bool) {
     }
 }
 
-fn window_object() -> Option<JsValue> {
+pub(super) fn window_object() -> Option<JsValue> {
     let global = js_sys::global();
     let win = Reflect::get(&global, &JsValue::from_str("window")).ok()?;
     if win.is_null() || win.is_undefined() || !win.is_object() {
@@ -124,7 +132,7 @@ fn window_object() -> Option<JsValue> {
     Some(win)
 }
 
-fn notification_ctor() -> Option<Function> {
+pub(super) fn notification_ctor() -> Option<Function> {
     let global = js_sys::global();
     let has_window = window_object().is_some();
     let is_secure_context = Reflect::get(&global, &JsValue::from_str("isSecureContext"))
@@ -139,14 +147,14 @@ fn notification_ctor() -> Option<Function> {
     ctor
 }
 
-fn read_permission(ctor: &Function) -> Permission {
+pub(super) fn read_permission(ctor: &Function) -> Permission {
     let raw = Reflect::get(ctor.as_ref(), &JsValue::from_str("permission"))
         .ok()
         .and_then(|v| v.as_string());
     web_format::permission_from_str(raw.as_deref())
 }
 
-fn permission_now() -> Permission {
+pub(super) fn permission_now() -> Permission {
     notification_ctor().map_or(Permission::Unavailable, |ctor| read_permission(&ctor))
 }
 
@@ -178,26 +186,6 @@ fn revoke_blob_url(url: &str) {
             .and_then(JsCast::dyn_into::<Function>)
     {
         revoke.call1(&url_obj, &JsValue::from_str(url)).ok();
-    }
-}
-
-fn schedule_timeout(cb: &Closure<dyn FnMut()>, ms: u32) -> Option<JsValue> {
-    let global = js_sys::global();
-    let set_timeout = Reflect::get(&global, &JsValue::from_str("setTimeout"))
-        .ok()?
-        .dyn_into::<Function>()
-        .ok()?;
-    set_timeout
-        .call2(&global, cb.as_ref(), &JsValue::from_f64(f64::from(ms)))
-        .ok()
-}
-
-fn clear_timeout(id: &JsValue) {
-    let global = js_sys::global();
-    if let Ok(clear_fn) = Reflect::get(&global, &JsValue::from_str("clearTimeout"))
-        .and_then(JsCast::dyn_into::<Function>)
-    {
-        clear_fn.call1(&global, id).ok();
     }
 }
 
@@ -278,7 +266,7 @@ pub(super) fn request_permission(cb: impl FnOnce(Permission) + Send + 'static) {
         crate::caught("a notification permission callback", (), || cb(now));
         return;
     };
-    spawn_local(async move {
+    spawn_boxed(Box::pin(async move {
         let resolved = match JsFuture::from(promise).await {
             Ok(val) => web_format::permission_from_str(val.as_string().as_deref()),
             Err(_) => permission_now(),
@@ -287,7 +275,7 @@ pub(super) fn request_permission(cb: impl FnOnce(Permission) + Send + 'static) {
             crate::deliver_permission(resolved);
         }
         crate::caught("a notification permission callback", (), || cb(resolved));
-    });
+    }));
 }
 
 pub(super) fn post(n: &Notification) -> bool {
@@ -339,14 +327,21 @@ pub(super) fn post(n: &Notification) -> bool {
     Reflect::set(&instance, &JsValue::from_str("onclose"), on_close.as_ref()).ok();
     Reflect::set(&instance, &JsValue::from_str("onerror"), on_error.as_ref()).ok();
 
-    let (expiry_timer_id, on_expire) =
+    let (expiry_timer, on_expire) =
         if let Some(ms) = web_format::expiry_timeout_ms(n.expires_after) {
+            let active = Rc::new(Cell::new(true));
+            let cb_active = Rc::clone(&active);
             let cb = Closure::<dyn FnMut()>::new(move || {
+                if !cb_active.replace(false) {
+                    return;
+                }
                 let _guard = CallbackGuard::enter();
                 retire_seq(seq, true);
             });
-            match schedule_timeout(&cb, ms) {
-                Some(id) => (Some(id), Some(cb)),
+            let global = js_sys::global();
+            let delay_ms = ms.min(i32::MAX as u32) as i32;
+            match web_timers::set_timeout(global.as_ref(), cb.as_ref(), delay_ms) {
+                Some(timer) => (Some((timer, active)), Some(cb)),
                 None => (None, None),
             }
         } else {
@@ -357,11 +352,11 @@ pub(super) fn post(n: &Notification) -> bool {
         instance,
         detached: false,
         object_urls,
-        expiry_timer_id,
+        expiry_timer,
         _on_click: on_click,
         _on_close: on_close,
         _on_error: on_error,
-        _on_expire: on_expire,
+        on_expire,
     };
 
     let tag = opts.tag.map(str::to_owned);
@@ -389,7 +384,7 @@ pub(super) fn remove(ids: &[&str]) {
     }
 }
 
-fn service_worker_registration_promise() -> Option<Promise> {
+pub(super) fn service_worker_container() -> Option<JsValue> {
     let global = js_sys::global();
     let nav = Reflect::get(&global, &JsValue::from_str("navigator")).ok()?;
     if nav.is_null() || nav.is_undefined() || !nav.is_object() {
@@ -399,6 +394,11 @@ fn service_worker_registration_promise() -> Option<Promise> {
     if sw.is_null() || sw.is_undefined() || !sw.is_object() {
         return None;
     }
+    Some(sw)
+}
+
+fn service_worker_registration_promise() -> Option<Promise> {
+    let sw = service_worker_container()?;
     let get_reg = Reflect::get(&sw, &JsValue::from_str("getRegistration"))
         .ok()?
         .dyn_into::<Function>()
@@ -416,7 +416,7 @@ pub(super) fn remove_group(group: &str) {
     }
     if let Some(reg_promise) = service_worker_registration_promise() {
         let tag_filter = group.to_owned();
-        spawn_local(async move {
+        spawn_boxed(Box::pin(async move {
             let Ok(reg) = JsFuture::from(reg_promise).await else {
                 return;
             };
@@ -447,7 +447,7 @@ pub(super) fn remove_group(group: &str) {
                     close_fn.call0(&item).ok();
                 }
             }
-        });
+        }));
     }
 }
 
@@ -457,7 +457,7 @@ pub(super) fn delivered(cb: impl FnOnce(Vec<DeliveredNotification>) + Send + 'st
         crate::caught("a delivered-notifications callback", (), || cb(list));
         return;
     };
-    spawn_local(async move {
+    spawn_boxed(Box::pin(async move {
         if let Ok(reg) = JsFuture::from(reg_promise).await
             && !reg.is_null()
             && !reg.is_undefined()
@@ -489,7 +489,7 @@ pub(super) fn delivered(cb: impl FnOnce(Vec<DeliveredNotification>) + Send + 'st
             }
         }
         crate::caught("a delivered-notifications callback", (), || cb(list));
-    });
+    }));
 }
 
 pub(super) fn app_focused() -> bool {

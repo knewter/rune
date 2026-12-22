@@ -19,7 +19,7 @@ fn rect_bits(r: rune_motion::Rect) -> [u32; 4] {
 }
 
 #[inline]
-fn box_bits(b: rune_taffy::BoxLayout) -> ([u32; 4], [u32; 4]) {
+fn box_bits(b: rune_layout::BoxLayout) -> ([u32; 4], [u32; 4]) {
     (
         [b.x.to_bits(), b.y.to_bits(), b.w.to_bits(), b.h.to_bits()],
         b.inset.map(f32::to_bits),
@@ -78,18 +78,18 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
             "{label}: flags mismatch at node {i} ({p:?})"
         );
         assert_eq!(
-            rect_bits(a.local),
-            rect_bits(b.local),
+            rect_bits(cand_core.node_local(i)),
+            rect_bits(ref_core.node_local(i)),
             "{label}: local mismatch at {i} ({p:?})"
         );
         assert_eq!(
-            a.target.map(f32::to_bits),
-            b.target.map(f32::to_bits),
+            cand_core.node_target(i).map(f32::to_bits),
+            ref_core.node_target(i).map(f32::to_bits),
             "{label}: target mismatch at {i} ({p:?})"
         );
         assert_eq!(
-            cand_core.tree.tables.node_inset(a).map(f32::to_bits),
-            ref_core.tree.tables.node_inset(b).map(f32::to_bits),
+            cand_core.node_inset(a).map(f32::to_bits),
+            ref_core.node_inset(b).map(f32::to_bits),
             "{label}: inset mismatch at {i} ({p:?})"
         );
         assert_eq!(
@@ -97,7 +97,6 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
             box_bits(ref_core.commit.layout.box_layout(b.taffy)),
             "{label}: taffy box_layout mismatch at {i} ({p:?})"
         );
-        #[cfg(not(feature = "baseline-taffy"))]
         assert_eq!(
             cand_core
                 .commit
@@ -126,12 +125,12 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
                 (
                     a.text_epoch(),
                     a.elided.is_some(),
-                    a.text_cut(&cand_core.tree.tables, scale)
+                    a.text_cut(cand_core.geom(), scale)
                 ),
                 (
                     b.text_epoch(),
                     b.elided.is_some(),
-                    b.text_cut(&ref_core.tree.tables, scale)
+                    b.text_cut(ref_core.geom(), scale)
                 ),
                 "{label}: text state mismatch at {i} ({p:?})"
             );
@@ -150,17 +149,17 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
                 "{label}: text metrics mismatch at {i} ({p:?})"
             );
             let (ea, oa) = text_layout::text_extent(
-                cand_core.tree.tables.node_inset(a),
+                cand_core.node_inset(a),
                 sa,
                 va,
-                [a.target[0], a.target[1], a.local.w, a.local.h],
+                { let (w, h) = cand_core.node_size(a); let [x, y] = cand_core.node_origin(i); [x, y, w, h] },
                 scale,
             );
             let (eb, ob) = text_layout::text_extent(
-                ref_core.tree.tables.node_inset(b),
+                ref_core.node_inset(b),
                 sb,
                 vb,
-                [b.target[0], b.target[1], b.local.w, b.local.h],
+                { let (w, h) = ref_core.node_size(b); let [x, y] = ref_core.node_origin(i); [x, y, w, h] },
                 scale,
             );
             assert_eq!(
@@ -604,12 +603,39 @@ fn fixed_scrollport_inflow_and_pinned_virtual_remounts_match_reference_bit_for_b
                 rt_bounded.stats.bounded_remounts,
                 rt_bounded.stats.remounts,
             );
+            // Track by stable node path rather than `NodeId`: evicted unmemoized virtual rows
+            // drop their `path_ids` entries on commit and receive fresh `NodeId`s on re-entry,
+            // while `VirtualList` retains their measured heights keyed by row index.
+            let scrollport_text_paths =
+                |rt: &Runtime<WorkspaceApp>| -> std::collections::HashSet<String> {
+                    let nodes = &rt.core().tree.nodes;
+                    let Some(vp_idx) = nodes
+                        .iter()
+                        .position(|n| n.key.as_deref() == Some("timeline-vp"))
+                    else {
+                        return std::collections::HashSet::new();
+                    };
+                    let mut vp_end = vp_idx + 1;
+                    while vp_end < nodes.len()
+                        && nodes[vp_end].parent().is_some_and(|p| p >= vp_idx)
+                    {
+                        vp_end += 1;
+                    }
+                    nodes[(vp_idx + 1)..vp_end]
+                        .iter()
+                        .filter(|n| n.text().is_some())
+                        .map(|n| n.path.to_string())
+                        .collect()
+                };
             let (mut max_b_visits, mut max_b_placed, mut max_b_text) = (0usize, 0usize, 0usize);
             let (mut max_r_placed, mut max_r_text) = (0usize, 0usize);
+            let mut seen_vp_text = scrollport_text_paths(&rt_bounded);
+            let mut exact_new_only_remounts = 0usize;
 
             for step in 0..36 {
                 let delta = if step < 24 { -140.0 } else { 140.0 };
                 let c_before = rt_bounded.stats.commits;
+                let prev_vp_text = scrollport_text_paths(&rt_bounded);
 
                 rt_bounded.wheel(450.0, 300.0, delta);
                 rt_bounded.frame(DT);
@@ -624,6 +650,27 @@ fn fixed_scrollport_inflow_and_pinned_virtual_remounts_match_reference_bit_for_b
                         rt_bounded.stats.layout_nodes,
                         rt_bounded.stats.layout_total_nodes
                     );
+                    let cur_vp_text = scrollport_text_paths(&rt_bounded);
+                    let newly_mounted_text = cur_vp_text.difference(&prev_vp_text).count();
+                    let reused_vp_text = cur_vp_text.intersection(&prev_vp_text).count();
+                    let all_previously_measured = cur_vp_text.is_subset(&seen_vp_text);
+                    // On every zero-retry bounded remount where all mounted rows were already
+                    // measured, bounded remount visits strictly the 1 exterior text_input
+                    // (`composer`) plus newly mounted row text nodes, skipping every clean reused
+                    // scrollport row in O(1).
+                    if all_previously_measured
+                        && reused_vp_text >= 8
+                        && rt_bounded.stats.layout_commit_kind == Some("remount_bounded")
+                        && rt_bounded.stats.commits == c_before + 1
+                    {
+                        assert_eq!(
+                            rt_bounded.stats.layout_text_visited_nodes,
+                            newly_mounted_text + 1,
+                            "{mode_name} rtl={rtl} scale={scale} step={step}: bounded remount must visit strictly composer + newly mounted text nodes (reused={reused_vp_text})"
+                        );
+                        exact_new_only_remounts += 1;
+                    }
+                    seen_vp_text.extend(cur_vp_text);
                     max_b_visits = max_b_visits.max(rt_bounded.stats.layout_solver_visits);
                     max_b_placed = max_b_placed.max(rt_bounded.stats.layout_placed_nodes);
                     max_b_text = max_b_text.max(rt_bounded.stats.layout_text_visited_nodes);
@@ -688,7 +735,14 @@ fn fixed_scrollport_inflow_and_pinned_virtual_remounts_match_reference_bit_for_b
                     max_b_placed > 0 && max_b_placed * 4 < max_r_placed,
                     "{max_b_placed} vs {max_r_placed}"
                 );
-                assert!(max_b_text * 4 < max_r_text, "{max_b_text} vs {max_r_text}");
+                assert!(
+                    max_b_text > 0 && max_b_text <= max_r_text,
+                    "{max_b_text} vs {max_r_text}"
+                );
+                assert!(
+                    exact_new_only_remounts > 0,
+                    "{mode_name} rtl={rtl} scale={scale}: expected clean reused scrollport rows skipped in O(1) (max_b_text={max_b_text})"
+                );
             }
 
             rt_bounded.click("composer");

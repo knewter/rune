@@ -1,0 +1,609 @@
+//! Thin `#[inline(always)]` public and crate-internal forwarders on [`Runtime<S>`] delegating
+//! to non-generic [`RuntimeCore`] for pointer, keyboard, gesture, touch, scroll, drop, popup,
+//! file dialog, titlebar, help, and text selection.
+
+use super::*;
+use crate::{MagnifyEvent, PhysicalInput, PointerButton, RotateEvent, WheelEvent};
+
+macro_rules! forward_runtime {
+    (@core $(#[$meta:meta])* $vis:vis fn $name:ident(&self $(, $arg:ident: $ty:ty)*) -> $ret:ty) => {
+        $(#[$meta])*
+        #[inline(always)]
+        $vis fn $name(&self $(, $arg: $ty)*) -> $ret { self.core().$name($($arg),*) }
+    };
+    (@core_mut $(#[$meta:meta])* $vis:vis fn $name:ident(&mut self $(, $arg:ident: $ty:ty)*) -> $ret:ty) => {
+        $(#[$meta])*
+        #[inline(always)]
+        $vis fn $name(&mut self $(, $arg: $ty)*) -> $ret { self.core_mut().$name($($arg),*) }
+    };
+    (@core_mut $(#[$meta:meta])* $vis:vis fn $name:ident(&mut self $(, $arg:ident: $ty:ty)*)) => {
+        $(#[$meta])*
+        #[inline(always)]
+        $vis fn $name(&mut self $(, $arg: $ty)*) { self.core_mut().$name($($arg),*); }
+    };
+    (@driver $(#[$meta:meta])* $vis:vis fn $name:ident(&mut self $(, $arg:ident: $ty:ty)*) -> $ret:ty) => {
+        $(#[$meta])*
+        #[inline(always)]
+        $vis fn $name(&mut self $(, $arg: $ty)*) -> $ret {
+            self.with_scoped_driver(|core, app| core.$name(app $(, $arg)*))
+        }
+    };
+    (@driver $(#[$meta:meta])* $vis:vis fn $name:ident(&mut self $(, $arg:ident: $ty:ty)*)) => {
+        $(#[$meta])*
+        #[inline(always)]
+        $vis fn $name(&mut self $(, $arg: $ty)*) {
+            self.with_scoped_driver(|core, app| core.$name(app $(, $arg)*));
+        }
+    };
+    (@split $(#[$meta:meta])* $vis:vis fn $name:ident(&self) -> $ret:ty) => {
+        $(#[$meta])*
+        #[inline(always)]
+        $vis fn $name(&self) -> $ret {
+            let (core, app) = self.split();
+            core.$name(&app)
+        }
+    };
+    ($($(#[$meta:meta])* $kind:ident $(#[$vmeta:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)?;)*) => {
+        $(forward_runtime!(@$kind $(#[$meta])* $(#[$vmeta])* $vis fn $name($($args)*) $(-> $ret)?);)*
+    };
+}
+
+#[doc(hidden)] pub mod surfaces;
+
+#[allow(dead_code)]
+impl<S: 'static> Runtime<S> {
+    forward_runtime! {
+
+        // ── Pointer & secondary ────────────────────────────────────────────────────────────────────
+
+        driver pub fn pointer_move(&mut self, x: f32, y: f32);
+        driver #[doc(hidden)] pub fn observe_pointer(&mut self, x: f32, y: f32) -> bool;
+        core #[doc(hidden)] pub fn pointer_captured(&self) -> bool;
+        /// Sets the window's content top-left in physical desktop pixels, or `None` when the host
+        /// has no desktop coordinates (headless runs, the web, Wayland).
+        ///
+        /// Used by native window hosts and by headless tests exercising desktop-pixel coordinates
+        /// such as [`Drag::screen_point`](crate::Drag::screen_point) and
+        /// [`PayloadDragOutcome::ReleasedOutside`](crate::PayloadDragOutcome::ReleasedOutside).
+        /// For global screen-point coordinates reported by
+        /// [`El::on_screen_layout`](crate::El::on_screen_layout), see [`Self::set_window_origin`].
+        core_mut pub fn set_window_pixels(&mut self, pixels: Option<(i32, i32)>);
+        core_mut #[doc(hidden)] pub fn window_moved(&mut self, dx: f32, dy: f32);
+        /// Cancel any active pointer capture, drag or hover: ends a held drag with a cancelled
+        /// [`Phase::Up`] ([`Drag::cancelled`]), clears
+        /// press, secondary, tint, touch-hold, drag-out and autoscroll state, and leaves hover.
+        ///
+        /// ```
+        /// # use rune::{Cx, Drag, El, Env, Phase, Runtime, col, el};
+        /// # #[derive(Default)] struct S { phases: Vec<(Phase, bool)> }
+        /// # fn view(_: &S, _: &mut Cx<S>) -> El {
+        /// #     col().size(200.0, 100.0).child(
+        /// #         el().key("tile").size(100.0, 60.0)
+        /// #             .on_drag(|s: &mut S, d: &mut Drag, _| s.phases.push((d.phase, d.cancelled()))),
+        /// #     )
+        /// # }
+        /// let mut rt = Runtime::new(S::default(), view, (200.0, 100.0), Env::new(true, 1.0));
+        /// rt.frame(0.0);
+        /// let (x, y) = rt.find("tile").unwrap();
+        /// rt.pointer_down(x, y);
+        /// rt.pointer_move(x + 12.0, y);
+        /// rt.cancel_pointer();
+        /// rt.frame(0.0);
+        /// assert!(!rt.pressing());
+        /// assert_eq!(rt.state.phases.last(), Some(&(Phase::Up, true)));
+        /// ```
+        core_mut pub fn cancel_pointer(&mut self);
+        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+        core_mut #[doc(hidden)] pub fn disarm_drag_out(&mut self);
+        driver pub fn pointer_down(&mut self, x: f32, y: f32);
+        driver pub fn pointer_up(&mut self, x: f32, y: f32);
+        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+        driver #[doc(hidden)] pub fn pointer_release_lost(&mut self, x: f32, y: f32);
+        core_mut pub fn pointer_leave(&mut self);
+        core pub fn pressing(&self) -> bool;
+        core pub fn pointer(&self) -> Option<(f32, f32)>;
+        /// Whether an element in this runtime currently holds pointer lock
+        /// ([`El::pointer_lock`](crate::El::pointer_lock)).
+        ///
+        /// ```
+        /// # use rune::{Cx, El, Env, Runtime, el};
+        /// # fn view(_: &(), _: &mut Cx<()>) -> El {
+        /// #     el().key("view").size(200.0, 200.0).pointer_lock(|_: &mut (), _, _| {})
+        /// # }
+        /// let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+        /// rt.frame(0.0);
+        /// assert!(!rt.pointer_locked());
+        /// rt.pointer_down(100.0, 100.0);
+        /// assert!(rt.pointer_locked());
+        /// ```
+        core pub fn pointer_locked(&self) -> bool;
+        /// Feeds a relative mouse-motion delta `(dx, dy)` in points (right and down positive) while
+        /// pointer lock is held. Dropped when nothing holds pointer lock or when the delta is zero
+        /// or non-finite; consecutive deltas before a frame coalesce into one handler call.
+        ///
+        /// ```
+        /// # use rune::{Cx, El, Env, Runtime, el};
+        /// # fn view_cam(_: &[f32; 2], _: &mut Cx<[f32; 2]>) -> El {
+        /// #     el().key("view").size(200.0, 200.0)
+        /// #         .pointer_lock(|s: &mut [f32; 2], [dx, dy], _| { s[0] += dx; s[1] += dy; })
+        /// # }
+        /// let mut rt = Runtime::new([0.0f32; 2], view_cam, (200.0, 200.0), Env::new(true, 1.0));
+        /// rt.frame(0.0);
+        /// rt.pointer_down(100.0, 100.0);
+        /// rt.pointer_motion(12.0, -3.0);
+        /// rt.pointer_motion(0.5, 0.0);
+        /// rt.frame(0.0);
+        /// assert_eq!(rt.state, [12.5, -3.0]);
+        /// ```
+        core_mut pub fn pointer_motion(&mut self, dx: f32, dy: f32);
+        /// The programmatic pointer mode currently applied by this runtime
+        /// ([`PointerMode`](crate::PointerMode), requested via
+        /// [`Tx::set_pointer_mode`](crate::Tx::set_pointer_mode)).
+        ///
+        /// Always [`PointerMode::FREE`](crate::PointerMode::FREE) in a headless `Runtime`, while
+        /// unfocused, or on platforms without programmatic pointer grabs.
+        core pub fn pointer_mode(&self) -> crate::PointerMode;
+        /// Drains the summed raw relative mouse motion `[dx, dy]` in logical points accumulated while
+        /// programmatic pointer mode was grabbed or hidden.
+        core_mut pub fn take_raw_pointer_motion(&mut self) -> [f32; 2];
+        /// Drains all raw mouse button press and release events accumulated while programmatic pointer
+        /// mode was grabbed or hidden, in arrival order.
+        core_mut pub fn take_raw_pointer_buttons(&mut self) -> Vec<crate::PointerButtonEvent>;
+        core_mut #[doc(hidden)] pub fn set_pointer_lock_supported(&mut self, supported: bool);
+        /// Native overlay regions from the most recent frame, in logical view points (`[x0, y0, x1, y1]`).
+        /// Map through [`Self::to_window`] before forwarding to a native surface or OS input shape.
+        core pub fn hit_regions(&self) -> &[[f32; 4]];
+        core pub fn cursor(&self) -> crate::el::Cursor;
+        core_mut pub fn wheel(&mut self, x: f32, y: f32, dy: f32);
+        /// Whether whole mouse-wheel notches ease smoothly rather than jumping immediately
+        /// (default `true`, configured by [`App::wheel_glide`](crate::App::wheel_glide) or
+        /// [`OverlaySpec::wheel_glide`](crate::OverlaySpec::wheel_glide)).
+        core pub fn wheel_glide(&self) -> bool;
+        /// Turns mouse-wheel notch easing on or off for this runtime (default `true`).
+        core_mut pub fn set_wheel_glide(&mut self, on: bool);
+        /// Whether phased trackpad scroll gestures synthesize elastic edge rubber-band and release
+        /// momentum coasting (configured by [`App::trackpad_momentum`](crate::App::trackpad_momentum),
+        /// [`OverlaySpec::trackpad_momentum`](crate::OverlaySpec::trackpad_momentum), or
+        /// [`Tx::set_trackpad_momentum`](crate::Tx::set_trackpad_momentum); defaults to `true` on
+        /// native Linux/BSD windows and overlays and `false` on macOS, Windows, web, and headless
+        /// runtimes).
+        core pub fn trackpad_momentum(&self) -> bool;
+        /// Turns synthesized trackpad rubber-band and release momentum on or off for this runtime.
+        core_mut pub fn set_trackpad_momentum(&mut self, on: bool);
+        /// Easing curve used for whole mouse-wheel notches when wheel glide is enabled
+        /// (default [`WheelCurve::Chromium`], configured by
+        /// [`App::wheel_curve`](crate::App::wheel_curve) or
+        /// [`OverlaySpec::wheel_curve`](crate::OverlaySpec::wheel_curve)).
+        core pub fn wheel_curve(&self) -> crate::WheelCurve;
+        /// Sets the easing curve used for whole mouse-wheel notches on this runtime.
+        core_mut pub fn set_wheel_curve(&mut self, curve: crate::WheelCurve);
+        /// Configured window points per mouse-wheel line/notch, or `None` when using the platform
+        /// default (Windows `SPI_GETWHEELSCROLLLINES`, 120 pt on Linux, 40 pt on macOS and web).
+        core pub fn wheel_line(&self) -> Option<f32>;
+        /// Overrides how many window points one mouse-wheel line/notch scrolls for this runtime.
+        /// Positive finite values override the platform default; `None`, zero, negative, or
+        /// non-finite values restore the platform default.
+        core_mut pub fn set_wheel_line(&mut self, points: Option<f32>);
+        core_mut pub fn fling(&mut self, x: f32, y: f32, velocity: f32);
+        core pub fn has_pending_input(&self) -> bool;
+        #[cfg(any(test, feature = "test-helpers"))]
+        core #[doc(hidden)] pub fn has_input_waiting(&self) -> bool;
+        core_mut pub fn secondary_down(&mut self, x: f32, y: f32);
+        #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+        core #[doc(hidden)] pub fn secondary_claim(&self) -> &'static str;
+        #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+        core_mut #[doc(hidden)] pub fn secondary_abandon(&mut self);
+        driver pub fn secondary_up(&mut self, x: f32, y: f32);
+
+        // ── Gestures, touch & scroll ───────────────────────────────────────────────────────────────
+
+        core_mut pub fn wheel_event(&mut self, ev: WheelEvent);
+        core_mut pub fn magnify_event(&mut self, ev: MagnifyEvent);
+        core_mut pub fn rotate_event(&mut self, ev: RotateEvent);
+        core_mut pub fn smart_magnify(&mut self, x: f32, y: f32);
+        core_mut #[doc(hidden)] pub fn pinch_wheel(&mut self, x: f32, y: f32, dy: f32, ticks: Option<f32>) -> bool;
+        driver pub fn button_down(&mut self, x: f32, y: f32, button: PointerButton);
+        driver pub fn button_up(&mut self, x: f32, y: f32, button: PointerButton);
+        driver pub fn key_up(&mut self, ev: KeyEvent) -> bool;
+        core #[doc(hidden)] pub fn hears_wheel(&self) -> bool;
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn wants_key_up(&self) -> bool {
+        self.core().wants_key_up() || self.hooks.on_key_up_capture.is_some()
+    }
+    forward_runtime! {
+        driver pub fn touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time: f64);
+        core pub fn touching(&self) -> bool;
+        /// Sets how long a still finger must be held (in seconds) before firing a long-press
+        /// secondary click (for example Android's `ViewConfiguration.getLongPressTimeout()`).
+        /// Positive finite values override the `0.5` s default; zero, negative, or non-finite values
+        /// restore the default.
+        ///
+        /// ```
+        /// use rune::{Env, Runtime, el};
+        ///
+        /// let mut rt = Runtime::new((), |_: &(), _| el(), (200.0, 120.0), Env::default());
+        /// assert_eq!(rt.touch_long_press(), 0.5);
+        /// rt.set_touch_long_press(0.4);
+        /// assert_eq!(rt.touch_long_press(), 0.4);
+        /// rt.set_touch_long_press(0.0);
+        /// assert_eq!(rt.touch_long_press(), 0.5);
+        /// ```
+        core_mut pub fn set_touch_long_press(&mut self, secs: f64);
+        /// Active touch long-press delay in seconds (defaults to `0.5` s).
+        core pub fn touch_long_press(&self) -> f64;
+        core_mut pub fn wheel_xy(&mut self, x: f32, y: f32, dx: f32, dy: f32);
+        core_mut pub fn wheel_began(&mut self);
+        core_mut pub fn wheel_ended(&mut self);
+        core_mut pub fn fling_xy(&mut self, x: f32, y: f32, vx: f32, vy: f32);
+        #[cfg(target_os = "windows")]
+        core #[doc(hidden)] pub fn windows_wheel_points(&self, delta: crate::runtime::WheelScrollDelta, shift: bool) -> (f32, f32, bool);
+        core pub fn scroll_at_bottom(&self, key: &str) -> Option<bool>;
+        /// Whether the vertical scroll viewport keyed `key` (or the nearest one containing it) is
+        /// currently following its content's bottom (`stick_bottom` pinned), as of the last frame.
+        core pub fn scroll_pinned(&self, key: &str) -> Option<bool>;
+        /// Authoritative wide `f64` `(x, y)` scroll offset of the viewport keyed `key` (or the
+        /// nearest scroll viewport containing it), preserving precision past `2^24` points.
+        core pub fn scroll_offset_f64(&self, key: &str) -> Option<(f64, f64)>;
+        /// Authoritative wide `f64` `(max_x, max_y)` scroll range of the viewport keyed `key` (or the
+        /// nearest scroll viewport containing it), preserving precision past `2^24` points.
+        core pub fn scroll_max_f64(&self, key: &str) -> Option<(f64, f64)>;
+        /// Scrolls the focused element's enclosing vertical scroll container (or, when no focused
+        /// ancestor is scrolled down, the largest visible scrolled-down vertical scroll container)
+        /// back to `y = 0`, gliding smoothly unless reduced motion is active (such as an iOS
+        /// status-bar tap). Returns `true` when a container moved or started gliding.
+        driver pub fn scroll_to_top(&mut self) -> bool;
+        /// Dispatches an iOS VoiceOver Magic Tap (two-finger double tap,
+        /// `accessibilityPerformMagicTap`) starting from the currently focused element, bubbling
+        /// through live, enabled, modal-allowed [`El::on_magic_tap`](crate::El::on_magic_tap)
+        /// ancestors and falling back to [`App::on_magic_tap`](crate::App::on_magic_tap).
+        ///
+        /// Returns `true` only when a handler handled the gesture; returns `false` when unhandled
+        /// (so iOS runs its system default) or called re-entrantly. On Android, desktop, and web
+        /// this gesture is never sent by the host; tests may call this method directly.
+        ///
+        /// ```
+        /// # use rune::{App, AppSpec, Env, el};
+        /// let spec = AppSpec::new("Player", (200.0, 120.0), || false, |_, _| el());
+        /// let mut rt = App::new(spec)
+        ///     .on_magic_tap(|playing, _| { *playing = !*playing; true })
+        ///     .headless_runtime((200.0, 120.0), Env::default());
+        /// rt.frame(0.0);
+        /// assert!(rt.perform_magic_tap());
+        /// assert!(rt.state);
+        /// ```
+        driver pub fn perform_magic_tap(&mut self) -> bool;
+        /// Dispatches a predictive back gesture event (`Started`, `Progressed`, `Cancelled`, or
+        /// `Committed`) through live, enabled, modal-allowed
+        /// [`El::on_back_gesture`](crate::El::on_back_gesture) handlers topmost-first, falling
+        /// back to [`App::on_back_gesture`](crate::App::on_back_gesture).
+        ///
+        /// Clamps `Progressed::progress` into `0.0..=1.0` and ignores `NaN` progress updates
+        /// (returning `false`). Returns `true` only when a handler consumed the event.
+        ///
+        /// ```
+        /// # use rune::{App, AppSpec, BackGestureEvent, BackSwipeEdge, Env, el};
+        /// let spec = AppSpec::new("Nav", (360.0, 800.0), || Vec::<BackGestureEvent>::new(), |_, _| el());
+        /// let mut rt = App::new(spec)
+        ///     .on_back_gesture(|log, ev, _| { log.push(ev); true })
+        ///     .headless_runtime((360.0, 800.0), Env::default());
+        /// rt.frame(0.0);
+        /// assert!(rt.back_gesture(BackGestureEvent::Started { touch_y: 200.0, edge: BackSwipeEdge::Left }));
+        /// assert!(rt.back_gesture(BackGestureEvent::Progressed { progress: 0.5, touch_y: 200.0, edge: BackSwipeEdge::Left }));
+        /// assert!(rt.back_gesture(BackGestureEvent::Cancelled));
+        /// assert_eq!(rt.state.len(), 3);
+        /// ```
+        driver pub fn back_gesture(&mut self, event: crate::BackGestureEvent) -> bool;
+        #[cfg(any(all(target_os = "ios", feature = "accessibility"), any(test, feature = "test-helpers")))]
+        driver #[doc(hidden)] pub fn perform_magic_tap_node(&mut self, target: rune_a11y::NodeId) -> bool;
+
+        // ── Keys, IME, physical & modifiers ────────────────────────────────────────────────────────
+
+        core_mut pub fn key(&mut self, ev: KeyEvent);
+        core_mut pub fn repeat_key(&mut self, ev: KeyEvent);
+    }
+
+    #[inline]
+    pub fn ime(&mut self, ev: Ime) {
+        crate::runtime::hooks::register_edit();
+        self.core_mut().ime(ev);
+    }
+
+    #[inline]
+    pub fn finish_composition(&mut self) {
+        crate::runtime::hooks::register_edit();
+        self.core_mut().finish_composition();
+    }
+
+    #[inline(always)]
+    pub fn paste(&mut self, text: impl Into<String>) {
+        self.core_mut().paste(text.into());
+    }
+    forward_runtime! {
+        core_mut pub fn paste_content(&mut self, content: crate::ClipboardContent);
+        #[cfg(any(test, feature = "test-helpers"))]
+        core #[doc(hidden)] pub fn accepts_paste(&self) -> bool;
+        #[cfg(any(test, feature = "test-helpers"))]
+        core #[doc(hidden)] pub fn paste_target(&self) -> Option<String>;
+        #[cfg(any(test, feature = "test-helpers"))]
+        core #[doc(hidden)] pub fn paste_forms(&self, target: Option<&str>) -> crate::clipboard::Forms;
+        #[cfg(any(test, feature = "test-helpers"))]
+        core_mut #[doc(hidden)] pub fn paste_result(&mut self, target: Option<String>, content: crate::ClipboardContent);
+        #[cfg(any(test, feature = "test-helpers"))]
+        core_mut #[doc(hidden)] pub fn paste_result_queued(&mut self, id: u64, content: Option<crate::ClipboardContent>) -> bool;
+        #[cfg(any(test, feature = "test-helpers"))]
+        core_mut #[doc(hidden)] pub fn cancel_pending_pastes(&mut self);
+        /// The active input method's cursor or preedit area in view points
+        /// (`[x, y, width, height]`), or `None` when no editable text field (or
+        /// [`El::ime_cursor`](crate::El::ime_cursor)) owns the input method, or when the focused
+        /// field is secure or inside an [`El::secure`](crate::El::secure) subtree.
+        core pub fn ime_area(&self) -> Option<[f32; 4]>;
+        /// The active input method's cursor or preedit area in window points
+        /// (`[x, y, width, height]`), converted via [`Self::to_window`], or `None` when
+        /// [`Self::ime_area`] is `None`.
+        core pub fn window_ime_area(&self) -> Option<[f32; 4]>;
+        /// Whether the active [`El::ime_cursor`](crate::El::ime_cursor) asks for Option/Alt to act
+        /// as Alt, or `OptionAsAlt::None` when none is active or focused IME is secure.
+        core pub fn ime_option_as_alt(&self) -> crate::OptionAsAlt;
+        /// Content purpose hint advertised by the active
+        /// [`El::ime_cursor`](crate::El::ime_cursor), or `ImePurpose::Normal` when none is active
+        /// or focused IME is secure.
+        core pub fn ime_purpose(&self) -> crate::ImePurpose;
+        /// The focused editable field's text window around its selection for platform input
+        /// methods (reconversion and context-aware conversion), or `None` when no editable field
+        /// is focused, while a composition is open, or when the focused field is secure or inside
+        /// an [`El::secure`](crate::El::secure) subtree.
+        core pub fn ime_text(&self) -> Option<crate::edit::ImeText>;
+        /// The focused field's open IME composition (preedit) text and optional byte cursor range
+        /// within it, or `None` when no composition is open or when the focused field is secure or
+        /// inside an [`El::secure`](crate::El::secure) subtree.
+        core pub fn focused_preedit(&self) -> Option<(&str, Option<(usize, usize)>)>;
+        core pub fn has_secure_focus(&self) -> bool;
+        core pub fn has_focus(&self) -> bool;
+        core_mut pub fn set_modifier_keys(&mut self, enabled: bool);
+        core pub fn modifier_keys(&self) -> bool;
+        core_mut #[doc(hidden)] pub fn seed_held_modifiers(&mut self, keys: &[(crate::PhysicalKeyCode, Option<crate::Modifier>)]);
+        core_mut #[doc(hidden)] pub fn unseed_held_modifiers(&mut self, keys: &[(crate::PhysicalKeyCode, Option<crate::Modifier>)]);
+        /// Set the extended modifier and lock state reported by [`Tx::key_modifier_state`](crate::Tx::key_modifier_state).
+        core_mut pub fn set_key_modifier_state(&mut self, state: crate::KeyModifierState);
+        /// Current extended modifier and lock state reported by [`Tx::key_modifier_state`](crate::Tx::key_modifier_state).
+        core pub fn key_modifier_state(&self) -> crate::KeyModifierState;
+        /// Currently held standard keyboard modifiers (`shift`, `ctrl`, `alt`, `logo`, `cmd`),
+        /// updated immediately as physical keyboard and modifier events arrive.
+        core pub fn held_mods(&self) -> crate::Mods;
+        /// Opt into hardware media transport keys ([`Key::Media`](crate::Key::Media)), matching
+        /// [`App::media_keys`](crate::App::media_keys). Off by default so apps without it receive
+        /// no media key events.
+        ///
+        /// ```
+        /// # use rune::{Cx, El, Env, Key, KeyEvent, MediaKey, Runtime, el};
+        /// # fn view(_: &bool, _: &mut Cx<bool>) -> El { el().size(100.0, 100.0) }
+        /// let mut rt = Runtime::new(false, view, (100.0, 100.0), Env::new(true, 1.0));
+        /// rt.set_media_keys(true);
+        /// rt.on_key = Some(|playing, ev, _| {
+        ///     if ev.key == Key::Media(MediaKey::PlayPause) { *playing = !*playing; return true; }
+        ///     false
+        /// });
+        /// rt.frame(0.0);
+        /// rt.key(KeyEvent::from(Key::Media(MediaKey::PlayPause)));
+        /// rt.frame(0.0);
+        /// assert!(rt.state);
+        /// ```
+        core_mut pub fn set_media_keys(&mut self, enabled: bool);
+        /// Whether hardware media transport keys ([`Key::Media`](crate::Key::Media)) are enabled
+        /// for this runtime.
+        ///
+        /// ```
+        /// # use rune::{Env, Runtime, el};
+        /// let mut rt = Runtime::new((), |_, _| el(), (100.0, 100.0), Env::new(true, 1.0));
+        /// assert!(!rt.media_keys());
+        /// rt.set_media_keys(true);
+        /// assert!(rt.media_keys());
+        /// ```
+        core pub fn media_keys(&self) -> bool;
+    }
+
+    /// Queue a key press carrying its physical key code ([`Tx::physical_key`](crate::Tx::physical_key))
+    /// and unmodified layout character ([`Tx::key_base`](crate::Tx::key_base)), as a window host
+    /// delivers a key press. Use [`Self::physical_key_input`] to also send auto-repeat or release
+    /// physical events.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Key, KeyEvent, Keybind, Mods, PhysicalKeyCode, Runtime, col};
+    /// # fn view(_: &bool, _: &mut Cx<bool>) -> El { col().size(100.0, 100.0) }
+    /// let mut rt = Runtime::new(false, view, (100.0, 100.0), Env::new(true, 1.0));
+    /// rt.on_key = Some(|matched, ev, tx| {
+    ///     *matched = Keybind::new("j").matches_tx(ev, tx);
+    ///     true
+    /// });
+    /// rt.frame(0.0);
+    /// rt.key_with(
+    ///     KeyEvent { key: Key::Text("о".into()), mods: Mods::default() },
+    ///     PhysicalKeyCode::KeyJ,
+    ///     Some('j'),
+    /// );
+    /// rt.frame(0.0);
+    /// assert!(rt.state);
+    /// ```
+    #[inline(always)]
+    pub fn key_with(
+        &mut self,
+        event: KeyEvent,
+        physical: crate::PhysicalKeyCode,
+        base: Option<char>,
+    ) {
+        let input = PhysicalInput::Key {
+            key: physical,
+            mods: event.mods,
+            pressed: true,
+            repeat: false,
+            text: None,
+            consumed_mods: Default::default(),
+        };
+        self.physical_key_input(input, event, base);
+    }
+    forward_runtime! {
+        core_mut pub fn physical_input(&mut self, event: PhysicalInput);
+        /// Queue a physical keyboard event paired with its logical [`KeyEvent`] and unmodified layout
+        /// character ([`Tx::key_base`](crate::Tx::key_base)), as a native host delivers presses,
+        /// repeats and releases. Focused [`El::on_physical_input`](crate::El::on_physical_input)
+        /// handlers see `event` first; if unconsumed, `key` routes to key handlers (or `on_key_up`
+        /// when `pressed` is false) with `tx.physical_key()` and `tx.key_base()` set.
+        ///
+        /// ```
+        /// # use rune::{Cx, El, Env, Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode, Runtime, col};
+        /// # fn view(_: &bool, _: &mut Cx<bool>) -> El { col().size(100.0, 100.0) }
+        /// let mut rt = Runtime::new(false, view, (100.0, 100.0), Env::new(true, 1.0));
+        /// rt.on_key = Some(|repeated, _, tx| { *repeated = tx.key_repeat(); true });
+        /// rt.frame(0.0);
+        /// let mods = Mods::default();
+        /// rt.physical_key_input(
+        ///     PhysicalInput::Key { key: PhysicalKeyCode::KeyJ, mods, pressed: true, repeat: true, text: None, consumed_mods: Default::default() },
+        ///     KeyEvent { key: Key::Text("j".into()), mods },
+        ///     Some('j'),
+        /// );
+        /// rt.frame(0.0);
+        /// assert!(rt.state);
+        /// ```
+        driver pub fn physical_key_input(&mut self, event: PhysicalInput, key: KeyEvent, base: Option<char>);
+        /// Like [`Self::physical_key_input`], carrying a pending platform fallback action
+        /// ([`Tx::key_fallback`](crate::Tx::key_fallback)) as a window host delivers handed-over
+        /// standard window keys (`Close`, `Minimize`), `Alt+Space` (`WindowMenu`), or a
+        /// [`MenuItem::keys_first`](crate::MenuItem::keys_first) shortcut (`Menu`).
+        ///
+        /// When no handler consumes the press and the fallback fires on that press (`Close`,
+        /// `Minimize`, and `WindowMenu` fire only on the initial press, not repeats; `Menu` fires on
+        /// repeats too), Rune carries out the corresponding runtime fallback action (user close
+        /// request, minimize, or window menu request; for `Menu`, `tx.key_fallback()` reports
+        /// `Some(KeyFallback::Menu)` and an unconsumed press counts as handled).
+        driver pub fn physical_key_input_with_fallback(&mut self, event: PhysicalInput, key: KeyEvent, base: Option<char>, fallback: crate::KeyFallback);
+        /// Like [`Self::physical_key_input`], with an optional logical [`KeyEvent`] and a
+        /// layout-level logical modifier override (such as
+        /// [`Modifier::AltGraph`](crate::Modifier::AltGraph) when physical `AltRight` is mapped to
+        /// `ISO_Level3_Shift`).
+        ///
+        /// Pass `key: None` for standalone modifier presses/releases or
+        /// [`PhysicalInput::Modifiers`] observations. Returns `true` when the host needs to
+        /// request a frame for this event (and `false` for a no-op observation at rest when no
+        /// handler or pending modifier release reacts).
+        driver pub fn physical_key_input_with_modifier(&mut self, event: PhysicalInput, key: Option<KeyEvent>, base: Option<char>, logical_modifier: Option<crate::Modifier>) -> bool;
+        #[cfg_attr(any(target_os = "windows", target_os = "ios", target_os = "android"), allow(dead_code))]
+        driver #[doc(hidden)] pub fn physical_with_fallback(&mut self, event: PhysicalInput, key: Option<KeyEvent>) -> bool;
+        driver #[doc(hidden)] pub fn physical_then(&mut self, event: PhysicalInput, key: Option<KeyEvent>, base: Option<char>, unhandled: Option<Unhandled>) -> bool;
+        driver #[doc(hidden)] pub fn physical_observation(&mut self, event: PhysicalInput) -> bool;
+    }
+}
+
+/// Fork additions: touch conventions a phone host sets, the focused control and field a host's
+/// soft keyboard reads, spatial arrows, and the window requests a custom host carries out.
+impl<S: 'static> Runtime<S> {
+    /// [`Self::set_touch_long_press`] for a host passing its platform's own time (Android's
+    /// `ViewConfiguration.getLongPressTimeout()`, which a person can lengthen): held to between a
+    /// tenth of a second and five; a value that is not a number restores the default.
+    #[inline(always)]
+    pub fn set_long_press_timeout(&mut self, secs: f64) { self.core_mut().set_long_press_timeout(secs); }
+    /// The long-press time in force, in seconds ([`Self::touch_long_press`]).
+    #[inline(always)]
+    pub fn long_press_timeout(&self) -> f64 { self.core().touch_long_press() }
+    /// The surface went away under the fingers (an embedder's view was detached, the app left
+    /// the foreground): every finger down ends as a cancelled touch, so no press stays down
+    /// waiting for a lift that won't come. Nothing they pressed is clicked.
+    #[inline(always)]
+    pub fn cancel_touch(&mut self) {
+        let (core, mut app) = self.split_mut();
+        core.cancel_touch(&mut app);
+    }
+    /// Whether a finger follows a phone's own conventions instead of a browser's, for an app
+    /// that draws its selection handles and toolbar itself (an embedder hosting Rune in its own
+    /// view, with no native text menus). Off by default. With it on:
+    ///
+    /// - a finger held still for the long-press time on [`El::selectable`](crate::El::selectable)
+    ///   text or in a text field selects the word under it instead of opening a context menu,
+    ///   and moving it then extends the selection by words; on anything else it opens that
+    ///   element's own menu (`El::on_secondary_press`, a link's `on_link_secondary`, an
+    ///   `El::image_menu`), and with no menu there the press stays and lifting still clicks;
+    /// - a finger that lands on an end of the selection, where the view draws its handles
+    ///   ([`Self::selection_handles`]), moves that end;
+    /// - a finger's drag never selects text: it pans, drags or swipes;
+    /// - a finger never hovers, and a press on a control inside something that may take the
+    ///   gesture (a scroll viewport, an `El::on_swipe` or `El::on_drag` element) shows only once
+    ///   the finger has rested the tap timeout ([`Self::set_tap_timeout`]);
+    /// - a long press or tap timeout that came due with no frame drawn since is heard at the
+    ///   finger's next event, and a lift far from the press with no move between pans there.
+    #[inline(always)]
+    pub fn set_phone_touch(&mut self, on: bool) { self.core_mut().set_phone_touch(on); }
+    /// Whether [`Self::set_phone_touch`] is on.
+    #[inline(always)]
+    pub fn phone_touch(&self) -> bool { self.core().phone_touch() }
+    /// How long a finger rests on a control inside a scroll, swipe or drag before the control
+    /// shows pressed under [`Self::set_phone_touch`], in seconds: a host passes its platform's
+    /// (Android's `ViewConfiguration.getTapTimeout()`). Without it, a tenth of a second. At most
+    /// half a second; a value that is not a number restores the default.
+    #[inline(always)]
+    pub fn set_tap_timeout(&mut self, secs: f64) { self.core_mut().set_tap_timeout(secs); }
+    /// The tap timeout in force, in seconds.
+    #[inline(always)]
+    pub fn tap_timeout(&self) -> f64 { self.core().tap_timeout() }
+    /// How far (points) a finger travels before its touch is a drag, a pan or a swipe and not a
+    /// tap: a host passes its platform's (Android's `ViewConfiguration.getScaledTouchSlop()` over
+    /// the display density). Without it, 8 points. Between 2 and 48; a value that is not a number
+    /// restores the default.
+    #[inline(always)]
+    pub fn set_touch_slop(&mut self, points: f32) { self.core_mut().set_touch_slop(points); }
+    /// The touch slop in force, in points.
+    #[inline(always)]
+    pub fn touch_slop(&self) -> f32 { self.core().touch_slop() }
+    /// Where the selection's handles hang from, in window points: under the start of its first
+    /// line box and the end of its last ([`Cx::selection_rects`](crate::Cx::selection_rects)).
+    /// None with no selection or only a caret.
+    #[inline(always)]
+    pub fn selection_handles(&self) -> Option<[(f32, f32); 2]> { self.core().selection_handles() }
+    /// The selection's line boxes as of the last commit, `[x, y, w, h]` each in window points:
+    /// what [`Cx::selection_rects`](crate::Cx::selection_rects) gives a view.
+    #[inline(always)]
+    pub fn selection_boxes(&self) -> Vec<[f32; 4]> { self.core().selection_boxes() }
+    /// The part of the window (x0, y0, x1, y1) the selection's texts show in, as drawn: the
+    /// window points [`Self::selection_handles`] are in ([`Cx::selection_clip`](crate::Cx::selection_clip)
+    /// gives it in layout points). None with no selection, or before a frame has drawn it.
+    #[inline(always)]
+    pub fn selection_clip(&self) -> Option<[f32; 4]> { self.core().selection_clip() }
+    /// Whether the selection is the focused text field's range
+    /// ([`Cx::selection_in_field`](crate::Cx::selection_in_field)).
+    #[inline(always)]
+    pub fn selection_in_field(&self) -> bool { self.core().selection_in_field() }
+    /// What [`Tx::focused`] reports: the focused link's id, else the focused element's key,
+    /// else its path's last segment. A host reads it between frames to learn which control
+    /// owns the keyboard when no text field does: Android shows its soft keyboard for a
+    /// focused terminal, whose keys are the control's `on_key` rather than a field's text.
+    #[inline(always)]
+    pub fn focused_key(&self) -> Option<String> { self.core().focused_key() }
+    /// The focused text field as a platform text service sees it, read from the app's state so
+    /// it holds the edits of this frame: `None` when no field has focus. A host whose input
+    /// method keeps its own copy of the text (Android's `InputConnection`) compares it with
+    /// that copy each frame and sends changes back with [`Ime::Replace`](crate::Ime::Replace).
+    #[inline(always)]
+    pub fn focused_field(&mut self) -> Option<crate::FocusedField> {
+        let (core, mut app) = self.split_mut();
+        core.focused_field(&mut app)
+    }
+    /// D-pad arrows move focus by position (a television's remote). Off by default: a
+    /// keyboard's arrows keep moving within a group and Tab moves between groups.
+    #[inline(always)]
+    pub fn set_spatial_arrows(&mut self, on: bool) { self.core_mut().set_spatial_arrows(on); }
+    /// Whether a focused text field keeps its arrows (moving its caret) while arrows are
+    /// spatial. On by default. A television host turns it off while a field the remote reached
+    /// has no keyboard up, so the remote passes over the field rather than into it, and on
+    /// again once the person presses the field to type.
+    #[inline(always)]
+    pub fn set_fields_keep_arrows(&mut self, on: bool) { self.core_mut().set_fields_keep_arrows(on); }
+    /// The last `Tx::set_full_screen` or `Tx::toggle_full_screen`, as the state it asks for,
+    /// for a custom host to carry out or a headless test to read.
+    #[inline(always)]
+    pub fn take_full_screen(&mut self) -> Option<bool> { self.core_mut().take_full_screen() }
+    /// Whether to hold the system's keyboard shortcuts (`Tx::inhibit_shortcuts`,
+    /// `El::holds_shortcuts`), when that changed, for a custom host to carry out or a headless
+    /// test to read.
+    #[inline(always)]
+    pub fn take_inhibit_shortcuts(&mut self) -> Option<bool> { self.core_mut().take_inhibit_shortcuts() }
+}

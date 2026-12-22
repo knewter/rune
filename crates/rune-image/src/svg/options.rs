@@ -1,9 +1,10 @@
 //! Options and isolated font preparation for [`crate::svg_rgba_with_options`].
 
 use std::sync::Arc;
-
 #[cfg(feature = "svg-text")]
-use resvg::usvg::{self, fontdb};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "svg-text")]
+use std::sync::{OnceLock, RwLock};
 
 #[cfg(feature = "svg-text")]
 use crate::ImageError;
@@ -11,17 +12,12 @@ use crate::ImageLimits;
 
 /// Maximum number of font blobs accepted by a single [`SvgRasterOptions`] rasterization.
 #[cfg(feature = "svg-text")]
-pub(super) const MAX_SVG_FONT_BLOBS: usize = 64;
+pub(super) const MAX_SVG_FONT_BLOBS: usize = rune_svg::MAX_SVG_FONT_BLOBS;
 
 /// Maximum combined byte length across all font blobs in a single [`SvgRasterOptions`]
 /// rasterization (64 MiB).
 #[cfg(feature = "svg-text")]
-pub(super) const MAX_SVG_FONT_BYTES: usize = 64 << 20;
-
-/// Maximum number of faces accepted inside a single TrueType/OpenType Collection (`.ttc`/`.otc`)
-/// header before handing the blob to `fontdb`.
-#[cfg(feature = "svg-text")]
-const MAX_SVG_TTC_FACES: u32 = 64;
+pub(super) const MAX_SVG_FONT_BYTES: usize = rune_svg::MAX_SVG_FONT_BYTES;
 
 /// Options for rasterizing an SVG or SVGZ document with [`crate::svg_rgba_with_options`].
 ///
@@ -30,7 +26,6 @@ const MAX_SVG_TTC_FACES: u32 = 64;
 /// optional fallback selection via [`Self::fallback_family`] requires enabling the opt-in
 /// `svg-text` feature.
 #[derive(Clone, Debug)]
-#[cfg_attr(not(feature = "svg"), allow(dead_code))]
 pub struct SvgRasterOptions {
     max_side: u32,
     limits: ImageLimits,
@@ -54,7 +49,7 @@ impl SvgRasterOptions {
     }
 
     /// Appends an app-supplied TrueType/OpenType font blob (`.ttf`, `.otf`, `.ttc`, `.otc`) to
-    /// the isolated font database used for `<text>` elements.
+    /// the isolated font set used for `<text>` elements.
     ///
     /// May be called repeatedly to register multiple faces or weights (up to 64 blobs and 64 MiB
     /// combined). Requires the `svg-text` feature at rasterization time.
@@ -93,59 +88,31 @@ impl SvgRasterOptions {
         self
     }
 
-    #[cfg(feature = "svg")]
     pub(super) fn max_side(&self) -> u32 {
         self.max_side
     }
 
-    #[cfg(feature = "svg")]
     pub(super) fn limits_value(&self) -> ImageLimits {
         self.limits
     }
 
-    #[cfg(feature = "svg")]
     pub(super) fn has_text_options(&self) -> bool {
         !self.fonts.is_empty() || self.fallback_family.is_some()
     }
-}
 
-/// Thin `Sized` wrapper so `Arc<[u8]>` can be passed into `fontdb::Source::Binary` without
-/// copying the underlying font bytes.
-#[cfg(feature = "svg-text")]
-struct SharedFontBytes(Arc<[u8]>);
-
-#[cfg(feature = "svg-text")]
-impl AsRef<[u8]> for SharedFontBytes {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-/// Validated, isolated `fontdb` database and resolved fallback family name ready to share across
-/// a root SVG and any embedded `data:image/svg+xml` sub-SVGs.
-#[cfg(feature = "svg-text")]
-pub(super) struct PreparedSvgFonts {
-    db: Arc<fontdb::Database>,
-    fallback_family: Option<Box<str>>,
-}
-
-#[cfg(feature = "svg-text")]
-impl PreparedSvgFonts {
-    /// Builds an isolated `fontdb::Database` from `options` with zero host system fonts.
-    ///
-    /// Returns `Ok(None)` when neither font bytes nor a fallback family were configured.
-    pub(super) fn from_options(options: &SvgRasterOptions) -> Result<Option<Self>, ImageError> {
-        if !options.has_text_options() {
+    /// Builds a validated, isolated [`rune_svg::FontSet`] from `self` with zero host OS fonts.
+    #[cfg(feature = "svg-text")]
+    pub(super) fn build_font_set(&self) -> Result<Option<Arc<rune_svg::FontSet>>, ImageError> {
+        if !self.has_text_options() {
             return Ok(None);
         }
-        if options.fonts.len() > MAX_SVG_FONT_BLOBS {
+        if self.fonts.len() > MAX_SVG_FONT_BLOBS {
             return Err(ImageError(format!(
                 "SVG exceeds maximum font count of {MAX_SVG_FONT_BLOBS}"
             )));
         }
-
         let mut total_bytes = 0usize;
-        for blob in &options.fonts {
+        for blob in &self.fonts {
             if blob.is_empty() {
                 return Err(ImageError("SVG font data is empty".into()));
             }
@@ -158,371 +125,322 @@ impl PreparedSvgFonts {
                     ))
                 })?;
         }
-
-        let mut db = fontdb::Database::new();
-        let mut first_family: Option<Box<str>> = None;
-
-        for blob in &options.fonts {
-            if !validate_font_blob(blob) {
-                return Err(ImageError(
-                    "SVG font data contains incomplete or malformed font tables".into(),
-                ));
-            }
-            let shared: Arc<dyn AsRef<[u8]> + Sync + Send> =
-                Arc::new(SharedFontBytes(Arc::clone(blob)));
-            let ids = db.load_font_source(fontdb::Source::Binary(shared));
-            if ids.is_empty() {
-                return Err(ImageError(
-                    "SVG font data contains no valid font faces".into(),
-                ));
-            }
-            if first_family.is_none() {
-                first_family = ids.iter().find_map(|&id| {
-                    db.face(id)
-                        .and_then(|face| face.families.first())
-                        .map(|(name, _)| Box::<str>::from(name.as_str()))
-                });
-            }
+        let mut set = rune_svg::FontSet::new();
+        for blob in &self.fonts {
+            set.add_font_bytes(Arc::clone(blob))
+                .map_err(|e| ImageError(e.0.into_string()))?;
         }
-
-        let fallback_family = options.fallback_family.clone().or(first_family);
-        if let Some(ref family) = fallback_family {
-            let fam = family.as_ref();
-            db.set_serif_family(fam);
-            db.set_sans_serif_family(fam);
-            db.set_monospace_family(fam);
-            db.set_cursive_family(fam);
-            db.set_fantasy_family(fam);
+        if let Some(ref fb) = self.fallback_family {
+            set.set_fallback_family(fb);
         }
-
-        Ok(Some(Self {
-            db: Arc::new(db),
-            fallback_family,
-        }))
+        Ok(Some(Arc::new(set)))
     }
 
-    /// Installs the isolated font database and default family name into `usvg::Options`.
-    pub(super) fn apply(&self, mut usvg_opts: usvg::Options<'static>) -> usvg::Options<'static> {
-        usvg_opts.fontdb = Arc::clone(&self.db);
-        if let Some(ref family) = self.fallback_family {
-            usvg_opts.font_family = family.to_string();
+    /// Builds a validated, isolated [`DefaultSvgFonts`] entry and its content digest from `self`.
+    /// Returns `Ok(None)` when `self` carries no font blobs.
+    #[cfg(feature = "svg-text")]
+    pub(super) fn build_default_svg_fonts(&self) -> Result<Option<DefaultSvgFonts>, ImageError> {
+        if self.fonts.is_empty() {
+            return Ok(None);
         }
-        usvg_opts
+        let Some(set) = self.build_font_set()? else {
+            return Ok(None);
+        };
+        let hash = hash_svg_fonts(
+            self.fonts.iter().map(|b: &Arc<[u8]>| b.as_ref()),
+            self.fallback_family.as_deref(),
+        );
+        Ok(Some(DefaultSvgFonts::new(hash, set)))
+    }
+}
+
+/// Sentinel digest when no process-wide default SVG text fonts are configured.
+#[cfg(feature = "svg-text")]
+pub(super) const NO_SVG_FONTS_HASH: [u8; 32] = [0u8; 32];
+
+#[cfg(feature = "svg-text")]
+struct DefaultSvgFontsInner {
+    hash: [u8; 32],
+    set: Arc<rune_svg::FontSet>,
+}
+
+/// Pre-validated, shared SVG `<text>` font collection paired with its deterministic BLAKE3 digest.
+/// Kept behind a single `Arc` so `Option<DefaultSvgFonts>` stays pointer-sized (8 bytes on 64-bit).
+#[cfg(feature = "svg-text")]
+#[derive(Clone)]
+pub(crate) struct DefaultSvgFonts(Arc<DefaultSvgFontsInner>);
+
+#[cfg(feature = "svg-text")]
+impl DefaultSvgFonts {
+    fn new(hash: [u8; 32], set: Arc<rune_svg::FontSet>) -> Self {
+        Self(Arc::new(DefaultSvgFontsInner { hash, set }))
+    }
+
+    #[inline]
+    pub(crate) fn hash(&self) -> [u8; 32] {
+        self.0.hash
+    }
+
+    #[inline]
+    pub(super) fn font_set(&self) -> Arc<rune_svg::FontSet> {
+        Arc::clone(&self.0.set)
     }
 }
 
 #[cfg(feature = "svg-text")]
-fn read_be_u16(data: &[u8], offset: usize) -> Option<u16> {
-    let end = offset.checked_add(2)?;
-    let bytes: [u8; 2] = data.get(offset..end)?.try_into().ok()?;
-    Some(u16::from_be_bytes(bytes))
+struct PendingSvgFonts {
+    fonts: Box<[&'static [u8]]>,
+    fallback_family: Option<Box<str>>,
 }
 
 #[cfg(feature = "svg-text")]
-fn read_be_u32(data: &[u8], offset: usize) -> Option<u32> {
-    let end = offset.checked_add(4)?;
-    let bytes: [u8; 4] = data.get(offset..end)?.try_into().ok()?;
-    Some(u32::from_be_bytes(bytes))
-}
-
-/// Validates a raw SFNT or TTC font blob BEFORE handing it to `fontdb::Database::load_font_source`.
-///
-/// Bounding TTC `numFonts` upfront prevents forged `u32::MAX` collection headers from triggering
-/// huge allocations inside `fontdb`, and verifying every face's SFNT table directory and required
-/// internal table sizes (`head`, `maxp`, `hhea`, `hmtx`, `cmap`, plus `glyf`+`loca` or
-/// `CFF `/`CFF2`) rejects header-only and truncated blobs early.
-#[cfg(feature = "svg-text")]
-fn validate_font_blob(data: &[u8]) -> bool {
-    if data.get(0..4) == Some(b"ttcf") {
-        if data.len() < 12 {
-            return false;
-        }
-        let Some(version) = read_be_u32(data, 4) else {
-            return false;
-        };
-        if version != 0x0001_0000 && version != 0x0002_0000 {
-            return false;
-        }
-        let Some(num_fonts) = read_be_u32(data, 8) else {
-            return false;
-        };
-        if num_fonts == 0 || num_fonts > MAX_SVG_TTC_FACES {
-            return false;
-        }
-        let Some(table_end) = (num_fonts as usize)
-            .checked_mul(4)
-            .and_then(|n| 12usize.checked_add(n))
-        else {
-            return false;
-        };
-        if table_end > data.len() {
-            return false;
-        }
-        for i in 0..num_fonts as usize {
-            let Some(face_offset) = read_be_u32(data, 12 + i * 4) else {
-                return false;
-            };
-            if !validate_sfnt_face_at(data, face_offset as usize) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    validate_sfnt_face_at(data, 0)
+#[derive(Clone, Default)]
+enum DefaultSvgFontsState {
+    #[default]
+    Unset,
+    Pending(Arc<PendingSvgFonts>),
+    Resolved(DefaultSvgFonts),
 }
 
 #[cfg(feature = "svg-text")]
-fn validate_sfnt_face_at(data: &[u8], sfnt_offset: usize) -> bool {
-    let Some(sfnt_ver) = sfnt_offset
-        .checked_add(4)
-        .and_then(|end| data.get(sfnt_offset..end))
-    else {
-        return false;
-    };
-    if !matches!(sfnt_ver, b"\x00\x01\x00\x00" | b"OTTO" | b"true") {
-        return false;
+impl DefaultSvgFontsState {
+    #[inline]
+    fn is_set(&self) -> bool {
+        !matches!(self, Self::Unset)
     }
+}
 
-    let Some(num_tables) = read_be_u16(data, sfnt_offset + 4) else {
-        return false;
-    };
-    if num_tables == 0 {
-        return false;
-    }
-    let Some(dir_start) = sfnt_offset.checked_add(12) else {
-        return false;
-    };
-    let Some(dir_bytes) = usize::from(num_tables).checked_mul(16) else {
-        return false;
-    };
-    let Some(dir_end) = dir_start.checked_add(dir_bytes) else {
-        return false;
-    };
-    if dir_end > data.len() {
-        return false;
-    }
+#[cfg(feature = "svg-text")]
+static HAS_DEFAULT_SVG_FONTS: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "svg-text")]
+static DEFAULT_SVG_FONTS: OnceLock<RwLock<DefaultSvgFontsState>> = OnceLock::new();
 
-    let mut head: Option<&[u8]> = None;
-    let mut maxp: Option<&[u8]> = None;
-    let mut hhea: Option<&[u8]> = None;
-    let mut hmtx: Option<&[u8]> = None;
-    let mut cmap: Option<&[u8]> = None;
-    let mut glyf: Option<&[u8]> = None;
-    let mut loca: Option<&[u8]> = None;
-    let mut cff: Option<&[u8]> = None;
-    let mut cff2: Option<&[u8]> = None;
+#[cfg(feature = "svg-text")]
+#[inline]
+fn default_svg_fonts_lock() -> &'static RwLock<DefaultSvgFontsState> {
+    DEFAULT_SVG_FONTS.get_or_init(|| RwLock::new(DefaultSvgFontsState::Unset))
+}
 
-    for i in 0..usize::from(num_tables) {
-        let rec = dir_start + i * 16;
-        let tag = &data[rec..rec + 4];
-        let Some(offset) = read_be_u32(data, rec + 8) else {
-            return false;
-        };
-        let Some(length) = read_be_u32(data, rec + 12) else {
-            return false;
-        };
-        let Some(end) = (offset as usize).checked_add(length as usize) else {
-            return false;
-        };
-        if end > data.len() {
-            return false;
+#[cfg(feature = "svg-text")]
+fn is_default_svg_fonts_set() -> bool {
+    has_default_svg_fonts()
+        && default_svg_fonts_lock()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_set()
+}
+
+#[cfg(feature = "svg-text")]
+fn hash_svg_fonts<'a>(
+    blobs: impl IntoIterator<Item = &'a [u8]>,
+    fallback_family: Option<&str>,
+) -> [u8; 32] {
+    let mut hash = rune_core::blake3::Hasher::new();
+    hash.update(b"rune-svg-fonts-v1\0");
+    match fallback_family.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(fb) => {
+            hash.update(&[1]);
+            hash.update(&(fb.len() as u64).to_le_bytes());
+            hash.update(fb.as_bytes());
         }
-        let table = &data[offset as usize..end];
-        match tag {
-            b"head" => head = Some(table),
-            b"maxp" => maxp = Some(table),
-            b"hhea" => hhea = Some(table),
-            b"hmtx" => hmtx = Some(table),
-            b"cmap" => cmap = Some(table),
-            b"glyf" => glyf = Some(table),
-            b"loca" => loca = Some(table),
-            b"CFF " => cff = Some(table),
-            b"CFF2" => cff2 = Some(table),
-            _ => {}
+        None => {
+            hash.update(&[0]);
         }
     }
+    for blob in blobs {
+        hash.update(&[1]);
+        hash.update(&(blob.len() as u64).to_le_bytes());
+        hash.update(blob);
+    }
+    hash.update(&[0]);
+    *hash.finalize().as_bytes()
+}
 
-    let Some(head) = head else { return false };
-    if head.len() < 54 {
-        return false;
-    }
-    if read_be_u32(head, 12) != Some(0x5F0F_3CF5) {
-        return false;
-    }
-    if !read_be_u16(head, 18).is_some_and(|u| (16..=16384).contains(&u)) {
-        return false;
-    }
-    let Some(index_to_loc_format) = read_be_u16(head, 50) else {
-        return false;
-    };
-    if index_to_loc_format != 0 && index_to_loc_format != 1 {
-        return false;
-    }
-
-    let Some(maxp) = maxp else { return false };
-    if maxp.len() < 6 {
-        return false;
-    }
-    let Some(num_glyphs) = read_be_u16(maxp, 4) else {
-        return false;
-    };
-    if num_glyphs == 0 {
-        return false;
-    }
-
-    let Some(hhea) = hhea else { return false };
-    if hhea.len() < 36 {
-        return false;
-    }
-    let Some(num_h_metrics) = read_be_u16(hhea, 34) else {
-        return false;
-    };
-    if num_h_metrics == 0 || num_h_metrics > num_glyphs {
-        return false;
-    }
-
-    let Some(hmtx) = hmtx else { return false };
-    let Some(min_hmtx) = usize::from(num_h_metrics)
-        .checked_mul(4)
-        .and_then(|full| {
-            usize::from(num_glyphs - num_h_metrics)
-                .checked_mul(2)
-                .and_then(|lsbs| full.checked_add(lsbs))
-        })
-    else {
-        return false;
-    };
-    if hmtx.len() < min_hmtx {
-        return false;
-    }
-
-    let Some(cmap) = cmap else { return false };
-    if cmap.len() < 4 {
-        return false;
-    }
-    let Some(cmap_tables) = read_be_u16(cmap, 2) else {
-        return false;
-    };
-    if cmap_tables == 0 {
-        return false;
-    }
-    let Some(cmap_dir_end) = usize::from(cmap_tables)
-        .checked_mul(8)
-        .and_then(|n| 4usize.checked_add(n))
-    else {
-        return false;
-    };
-    if cmap_dir_end > cmap.len() {
-        return false;
-    }
-    let mut has_valid_cmap_subtable = false;
-    for j in 0..usize::from(cmap_tables) {
-        let Some(sub_off) = read_be_u32(cmap, 8 + j * 8) else {
-            return false;
-        };
-        let sub_off = sub_off as usize;
-        if sub_off >= cmap_dir_end && validate_cmap_subtable(cmap, sub_off) {
-            has_valid_cmap_subtable = true;
+/// Builds a [`DefaultSvgFonts`] from `'static` slices (for deferred app-startup seeding)
+/// without copying font bytes onto the heap, skipping empty, unsupported, malformed, or
+/// over-budget blobs instead of failing startup.
+#[cfg(feature = "svg-text")]
+pub(super) fn build_default_from_slices(
+    fonts: &[&'static [u8]],
+    fallback_family: Option<&str>,
+) -> Option<DefaultSvgFonts> {
+    let mut set = rune_svg::FontSet::new();
+    let mut accepted: Vec<&'static [u8]> = Vec::new();
+    let mut total_bytes = 0usize;
+    for &blob in fonts {
+        if accepted.len() >= MAX_SVG_FONT_BLOBS {
             break;
         }
-    }
-    if !has_valid_cmap_subtable {
-        return false;
-    }
-
-    let has_valid_truetype = match (glyf, loca) {
-        (Some(g), Some(l)) => validate_truetype_loca(g, l, num_glyphs, index_to_loc_format),
-        _ => false,
-    };
-    let has_valid_cff = cff.is_some_and(|t| {
-        t.len() >= 4 && t[0] == 1 && t[2] >= 4 && usize::from(t[2]) <= t.len()
-    });
-    let has_valid_cff2 = cff2.is_some_and(|t| {
-        t.len() >= 5 && t[0] == 2 && t[2] >= 5 && usize::from(t[2]) <= t.len()
-    });
-
-    has_valid_truetype || has_valid_cff || has_valid_cff2
-}
-
-#[cfg(feature = "svg-text")]
-fn validate_cmap_subtable(cmap: &[u8], sub_off: usize) -> bool {
-    let Some(format) = read_be_u16(cmap, sub_off) else {
-        return false;
-    };
-    let (min_len, declared_len): (usize, usize) = match format {
-        0 | 2 | 4 | 6 => {
-            let Some(len_off) = sub_off.checked_add(2) else {
-                return false;
-            };
-            let Some(len) = read_be_u16(cmap, len_off) else {
-                return false;
-            };
-            (6, usize::from(len))
+        if blob.is_empty() {
+            continue;
         }
-        8 | 10 | 12 | 13 => {
-            let Some(len_off) = sub_off.checked_add(4) else {
-                return false;
-            };
-            let Some(len) = read_be_u32(cmap, len_off) else {
-                return false;
-            };
-            (12, len as usize)
-        }
-        14 => {
-            let Some(len_off) = sub_off.checked_add(2) else {
-                return false;
-            };
-            let Some(len) = read_be_u32(cmap, len_off) else {
-                return false;
-            };
-            (10, len as usize)
-        }
-        _ => return false,
-    };
-    if declared_len < min_len {
-        return false;
-    }
-    sub_off
-        .checked_add(declared_len)
-        .is_some_and(|end| end <= cmap.len())
-}
-
-#[cfg(feature = "svg-text")]
-fn validate_truetype_loca(
-    glyf: &[u8],
-    loca: &[u8],
-    num_glyphs: u16,
-    index_to_loc_format: u16,
-) -> bool {
-    if glyf.is_empty() {
-        return false;
-    }
-    let entry_count = usize::from(num_glyphs) + 1;
-    let entry_bytes: usize = if index_to_loc_format == 0 { 2 } else { 4 };
-    let Some(min_loca) = entry_count.checked_mul(entry_bytes) else {
-        return false;
-    };
-    if loca.len() < min_loca {
-        return false;
-    }
-    let mut prev = 0usize;
-    for i in 0..entry_count {
-        let offset = if index_to_loc_format == 0 {
-            let Some(raw) = read_be_u16(loca, i * 2) else {
-                return false;
-            };
-            usize::from(raw) * 2
-        } else {
-            let Some(raw) = read_be_u32(loca, i * 4) else {
-                return false;
-            };
-            raw as usize
+        let Some(next_total) = total_bytes
+            .checked_add(blob.len())
+            .filter(|&n| n <= MAX_SVG_FONT_BYTES)
+        else {
+            continue;
         };
-        if offset < prev || offset > glyf.len() {
-            return false;
+        if set.add_static_font_bytes(blob).is_err() {
+            continue;
         }
-        prev = offset;
+        accepted.push(blob);
+        total_bytes = next_total;
     }
+    if set.is_empty() {
+        return None;
+    }
+    if let Some(fb) = fallback_family {
+        set.set_fallback_family(fb);
+    }
+    let hash = hash_svg_fonts(accepted, fallback_family);
+    Some(DefaultSvgFonts::new(hash, Arc::new(set)))
+}
+
+#[cfg(feature = "svg-text")]
+#[inline]
+pub(crate) fn has_default_svg_fonts() -> bool {
+    HAS_DEFAULT_SVG_FONTS.load(Ordering::Acquire)
+}
+
+#[cfg(feature = "svg-text")]
+pub(crate) fn snapshot_default_svg_fonts() -> Option<DefaultSvgFonts> {
+    if !has_default_svg_fonts() {
+        return None;
+    }
+    let state = default_svg_fonts_lock()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let pending = match state {
+        DefaultSvgFontsState::Unset => return None,
+        DefaultSvgFontsState::Resolved(fonts) => return Some(fonts),
+        DefaultSvgFontsState::Pending(pending) => pending,
+    };
+    resolve_pending_default_svg_fonts(pending)
+}
+
+#[cfg(feature = "svg-text")]
+#[cold]
+#[inline(never)]
+fn resolve_pending_default_svg_fonts(
+    mut pending: Arc<PendingSvgFonts>,
+) -> Option<DefaultSvgFonts> {
+    loop {
+        let built = build_default_from_slices(&pending.fonts, pending.fallback_family.as_deref());
+        let (outcome, retired_state, retired_built) = {
+            let mut guard = default_svg_fonts_lock()
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if matches!(
+                &*guard,
+                DefaultSvgFontsState::Pending(current) if Arc::ptr_eq(current, &pending)
+            ) {
+                let next = match &built {
+                    Some(fonts) => DefaultSvgFontsState::Resolved(fonts.clone()),
+                    None => DefaultSvgFontsState::Unset,
+                };
+                let old = std::mem::replace(&mut *guard, next);
+                HAS_DEFAULT_SVG_FONTS.store(built.is_some(), Ordering::Release);
+                (Ok(built), Some(old), None)
+            } else {
+                match &*guard {
+                    DefaultSvgFontsState::Resolved(fonts) => (Ok(Some(fonts.clone())), None, built),
+                    DefaultSvgFontsState::Unset => (Ok(None), None, built),
+                    DefaultSvgFontsState::Pending(current) => {
+                        (Err(Arc::clone(current)), None, built)
+                    }
+                }
+            }
+        };
+        drop(retired_state);
+        drop(retired_built);
+        match outcome {
+            Ok(result) => return result,
+            Err(next_pending) => pending = next_pending,
+        }
+    }
+}
+
+#[cfg(feature = "svg-text")]
+#[inline]
+pub(crate) fn hash_svg_fonts_digest(hasher: &mut rune_core::blake3::Hasher, fonts_hash: [u8; 32]) {
+    if fonts_hash != NO_SVG_FONTS_HASH {
+        hasher.update(b"\0rune-svg-fonts\0");
+        hasher.update(&fonts_hash);
+    }
+}
+
+#[cfg(feature = "svg-text")]
+pub(super) fn set_default_svg_fonts(options: &SvgRasterOptions) -> Result<(), ImageError> {
+    let next = match options.build_default_svg_fonts()? {
+        Some(fonts) => DefaultSvgFontsState::Resolved(fonts),
+        None => DefaultSvgFontsState::Unset,
+    };
+    let has_fonts = next.is_set();
+    let prev = {
+        let mut guard = default_svg_fonts_lock()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = std::mem::replace(&mut *guard, next);
+        HAS_DEFAULT_SVG_FONTS.store(has_fonts, Ordering::Release);
+        prev
+    };
+    drop(prev);
+    Ok(())
+}
+
+#[cfg(feature = "svg-text")]
+pub(crate) fn set_default_svg_fonts_if_unset(
+    options: &SvgRasterOptions,
+) -> Result<bool, ImageError> {
+    if is_default_svg_fonts_set() {
+        return Ok(false);
+    }
+    let Some(next) = options.build_default_svg_fonts()? else {
+        return Ok(false);
+    };
+    let mut guard = default_svg_fonts_lock()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.is_set() {
+        drop(guard);
+        drop(next);
+        return Ok(false);
+    }
+    *guard = DefaultSvgFontsState::Resolved(next);
+    HAS_DEFAULT_SVG_FONTS.store(true, Ordering::Release);
+    Ok(true)
+}
+
+/// Records `'static` startup font slices as a pending default SVG font set when none is set,
+/// without reading, copying, parsing, or hashing any font bytes. The set is materialized lazily
+/// on the first [`snapshot_default_svg_fonts`] call. Returns `false` if `fonts` contains no
+/// non-empty slices or if a pending or resolved default font set is already registered.
+#[cfg(feature = "svg-text")]
+pub(crate) fn seed_default_svg_fonts_if_unset(
+    fonts: &[&'static [u8]],
+    fallback_family: &str,
+) -> bool {
+    if !fonts.iter().any(|blob| !blob.is_empty()) {
+        return false;
+    }
+    if is_default_svg_fonts_set() {
+        return false;
+    }
+    let trimmed = fallback_family.trim();
+    let pending = Arc::new(PendingSvgFonts {
+        fonts: Box::from(fonts),
+        fallback_family: (!trimmed.is_empty()).then(|| Box::<str>::from(trimmed)),
+    });
+    let mut guard = default_svg_fonts_lock()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.is_set() {
+        drop(guard);
+        drop(pending);
+        return false;
+    }
+    *guard = DefaultSvgFontsState::Pending(pending);
+    HAS_DEFAULT_SVG_FONTS.store(true, Ordering::Release);
     true
 }

@@ -116,7 +116,8 @@ impl AnimPlayback {
         Self { mode: PlaybackMode::Play, ..Self::AUTO }
     }
 
-    /// Pause playback, holding the current sample position (or `0.0` if newly mounted).
+    /// Pause playback, holding the current sample position (including the unwrapped timestamp of an
+    /// indefinite clip in [`Self::AUTO`], or `0.0` if newly mounted).
     #[inline]
     pub const fn paused() -> Self {
         Self { mode: PlaybackMode::Pause, ..Self::AUTO }
@@ -354,6 +355,9 @@ pub struct PlaybackSample {
 pub struct PlaybackClock {
     clip_t: f64,
     ping_reverse_leg: bool,
+    /// True while `clip_t` holds an unwrapped indefinite-`Auto` timestamp (not wrapped modulo
+    /// `duration`), so `Pause` preserves multi-track phases without setting `hold_end`.
+    unwrapped_auto: bool,
     last_t: f64,
     last_restart: u64,
     last_playback: AnimPlayback,
@@ -367,6 +371,7 @@ impl PlaybackClock {
         Self {
             clip_t: 0.0,
             ping_reverse_leg: false,
+            unwrapped_auto: false,
             last_t: 0.0,
             last_restart: 0,
             last_playback: AnimPlayback::AUTO,
@@ -426,6 +431,7 @@ impl PlaybackClock {
                 let sample_t = (p as f64) * dur;
                 self.clip_t = sample_t;
                 self.ping_reverse_leg = false;
+                self.unwrapped_auto = false;
                 self.last_t = now;
                 self.last_restart = playback.restart_token;
                 self.last_playback = playback;
@@ -441,6 +447,7 @@ impl PlaybackClock {
                 let sample_t = s as f64;
                 self.clip_t = sample_t;
                 self.ping_reverse_leg = false;
+                self.unwrapped_auto = false;
                 self.last_t = now;
                 self.last_restart = playback.restart_token;
                 self.last_playback = playback;
@@ -467,6 +474,7 @@ impl PlaybackClock {
             self.last_restart = playback.restart_token;
             self.last_t = now;
             self.ping_reverse_leg = false;
+            self.unwrapped_auto = false;
             self.clip_t = if playback.speed < 0.0 { dur } else { 0.0 };
         }
 
@@ -488,6 +496,7 @@ impl PlaybackClock {
                 if reduced_motion {
                     self.clip_t = 0.0;
                     self.ping_reverse_leg = false;
+                    self.unwrapped_auto = false;
                     self.last_t = now;
                     self.last_restart = playback.restart_token;
                     self.initialized = true;
@@ -495,13 +504,18 @@ impl PlaybackClock {
                 }
                 if is_indefinite {
                     let sample_t = now.max(0.0);
-                    self.clip_t = if dur > 0.0 { sample_t.rem_euclid(dur) } else { 0.0 };
+                    // Keep indefinite `Auto` timestamps unwrapped in `clip_t` because overall clip
+                    // `duration` need not be a common period of all tracks; `Auto` remains lockstep
+                    // on the runtime clock.
+                    self.clip_t = sample_t;
                     self.ping_reverse_leg = false;
+                    self.unwrapped_auto = true;
                     self.last_t = now;
                     self.last_restart = playback.restart_token;
                     self.initialized = true;
                     return PlaybackSample { sample_t, advancing: true, velocity: 1.0, hold_end: false };
                 }
+                self.unwrapped_auto = false;
                 if !self.initialized {
                     self.clip_t = 0.0;
                     self.ping_reverse_leg = false;
@@ -510,7 +524,8 @@ impl PlaybackClock {
                     self.initialized = true;
                 } else {
                     let dt = (now - self.last_t).max(0.0);
-                    self.clip_t = (self.clip_t + dt).max(0.0);
+                    let next = self.clip_t + dt;
+                    self.clip_t = if next.is_finite() { next.max(0.0) } else { dur };
                     self.last_t = now;
                 }
                 let advancing = dur > 0.0 && self.clip_t < dur;
@@ -525,6 +540,7 @@ impl PlaybackClock {
                 if !self.initialized {
                     self.clip_t = 0.0;
                     self.ping_reverse_leg = false;
+                    self.unwrapped_auto = false;
                     self.last_restart = playback.restart_token;
                     self.initialized = true;
                 }
@@ -533,7 +549,7 @@ impl PlaybackClock {
                     sample_t: self.clip_t,
                     advancing: false,
                     velocity: 0.0,
-                    hold_end: dur > 0.0 && (self.clip_t - dur).abs() <= 1e-9,
+                    hold_end: !self.unwrapped_auto && dur > 0.0 && (self.clip_t - dur).abs() <= 1e-9,
                 }
             }
             PlaybackMode::Play => {
@@ -547,6 +563,7 @@ impl PlaybackClock {
                     };
                     self.clip_t = sample_t;
                     self.ping_reverse_leg = false;
+                    self.unwrapped_auto = false;
                     self.last_t = now;
                     self.last_restart = playback.restart_token;
                     self.initialized = true;
@@ -560,9 +577,13 @@ impl PlaybackClock {
                 if !self.initialized {
                     self.clip_t = if speed < 0.0 { dur } else { 0.0 };
                     self.ping_reverse_leg = false;
+                    self.unwrapped_auto = false;
                     self.last_t = now;
                     self.last_restart = playback.restart_token;
                     self.initialized = true;
+                } else if self.unwrapped_auto {
+                    self.clip_t = if dur > 0.0 { self.clip_t.rem_euclid(dur) } else { 0.0 };
+                    self.unwrapped_auto = false;
                 }
                 if speed == 0.0 || dur <= 0.0 {
                     self.last_t = now;
@@ -605,7 +626,17 @@ impl PlaybackClock {
                     AnimLoop::Loop => {
                         let raw = self.clip_t + dt * speed;
                         let hold_start_end = dt == 0.0 && (raw - dur).abs() <= 1e-9 && speed < 0.0;
-                        let wrapped = if hold_start_end { dur } else { raw.rem_euclid(dur) };
+                        let wrapped = if hold_start_end {
+                            dur
+                        } else if raw.is_finite() {
+                            raw.rem_euclid(dur)
+                        } else if self.clip_t.is_finite() {
+                            self.clip_t.rem_euclid(dur)
+                        } else if speed < 0.0 {
+                            dur
+                        } else {
+                            0.0
+                        };
                         self.clip_t = wrapped;
                         PlaybackSample {
                             sample_t: wrapped,
@@ -617,19 +648,74 @@ impl PlaybackClock {
                     AnimLoop::PingPong => {
                         let period = 2.0 * dur;
                         let clamped = self.clip_t.clamp(0.0, dur);
-                        let phase = if self.ping_reverse_leg { period - clamped } else { clamped };
-                        let next_phase = (phase + dt * speed).rem_euclid(period);
-                        let (sample_t, rev_leg, velocity) = if next_phase <= dur {
-                            let v = if ((next_phase - dur).abs() <= 1e-9 && speed > 0.0)
-                                || (next_phase <= 1e-9 && speed < 0.0)
-                            {
-                                -speed
+                        let (sample_t, rev_leg, velocity) = if !period.is_finite() {
+                            let step = dt * speed;
+                            if !step.is_finite() {
+                                (clamped, self.ping_reverse_leg, if self.ping_reverse_leg { -speed } else { speed })
                             } else {
-                                speed
-                            };
-                            (next_phase, false, v)
+                                let (mut leg0, mut off0) =
+                                    if self.ping_reverse_leg { (1.0_f64, dur - clamped) } else { (0.0_f64, clamped) };
+                                if off0 >= dur {
+                                    off0 = 0.0;
+                                    leg0 += 1.0;
+                                }
+                                let direct = off0 + step;
+                                let (rem, q) = if direct.is_finite() && (0.0..dur).contains(&direct) {
+                                    (direct, leg0)
+                                } else {
+                                    let mut dq = (step / dur).floor();
+                                    if step < 0.0 && dq == 0.0 {
+                                        dq = -1.0;
+                                    }
+                                    let mut drem = step.rem_euclid(dur);
+                                    if drem >= dur {
+                                        drem = 0.0;
+                                        dq += 1.0;
+                                    }
+                                    let mut rem = off0 + drem;
+                                    let mut carry = 0.0_f64;
+                                    if !rem.is_finite() || rem >= dur {
+                                        rem = (off0 - (dur - drem)).clamp(0.0, dur);
+                                        carry = 1.0;
+                                    }
+                                    (rem, leg0 + dq + carry)
+                                };
+                                let odd = q.is_finite() && q.rem_euclid(2.0) >= 1.0;
+                                if !odd {
+                                    let v = if ((rem - dur).abs() <= 1e-9 && speed > 0.0)
+                                        || (rem <= 1e-9 && speed < 0.0)
+                                    {
+                                        -speed
+                                    } else {
+                                        speed
+                                    };
+                                    (rem, false, v)
+                                } else if rem == 0.0 && speed < 0.0 {
+                                    (dur, false, speed)
+                                } else {
+                                    ((dur - rem).clamp(0.0, dur), true, -speed)
+                                }
+                            }
                         } else {
-                            (period - next_phase, true, -speed)
+                            let phase = if self.ping_reverse_leg { period - clamped } else { clamped };
+                            let raw = phase + dt * speed;
+                            let next_phase = if raw.is_finite() {
+                                raw.rem_euclid(period)
+                            } else {
+                                phase.rem_euclid(period)
+                            };
+                            if next_phase <= dur {
+                                let v = if ((next_phase - dur).abs() <= 1e-9 && speed > 0.0)
+                                    || (next_phase <= 1e-9 && speed < 0.0)
+                                {
+                                    -speed
+                                } else {
+                                    speed
+                                };
+                                (next_phase, false, v)
+                            } else {
+                                ((period - next_phase).clamp(0.0, dur), true, -speed)
+                            }
                         };
                         self.clip_t = sample_t;
                         self.ping_reverse_leg = rev_leg;

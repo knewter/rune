@@ -170,3 +170,100 @@ fn rw01_spell_wire_codecs_inline_suggestions_and_worker_cache_roundtrip() {
     let (stale_wake, _) = cache.apply_check_reply(epoch0, &["old".to_owned()], stale);
     assert!(!stale_wake);
 }
+
+#[test]
+fn stamped_spell_url_applies_only_while_unloaded_and_explicit_set_url_always_wins() {
+    let mut m: ModuleMachine<u32> = ModuleMachine::new();
+    assert!(m.can_apply_stamped_url());
+    assert!(!m.apply_stamped_url(None));
+    assert!(!m.apply_stamped_url(Some("   ")));
+    assert!(m.apply_stamped_url(Some("  spell.a1b2c3d4.wasm  ")));
+    assert_eq!(m.url(), "spell.a1b2c3d4.wasm");
+    assert_eq!(
+        m.step(ModuleEvent::Request),
+        Some(ModuleEffect::StartFetch {
+            attempt: 1,
+            url: "spell.a1b2c3d4.wasm".to_owned(),
+        })
+    );
+    assert!(!m.can_apply_stamped_url());
+    assert!(!m.apply_stamped_url(Some("spell.other.wasm")));
+    assert_eq!(m.url(), "spell.a1b2c3d4.wasm");
+
+    // Explicit SetUrl wins even when setting the default URL before Request.
+    let mut custom: ModuleMachine<u32> = ModuleMachine::new();
+    assert_eq!(
+        custom.step(ModuleEvent::SetUrl(DEFAULT_WEB_SPELL_URL.to_owned())),
+        None
+    );
+    assert!(!custom.can_apply_stamped_url());
+    assert!(!custom.apply_stamped_url(Some("spell.deadbeef.wasm")));
+    assert_eq!(custom.url(), DEFAULT_WEB_SPELL_URL);
+    assert_eq!(
+        custom.step(ModuleEvent::Request),
+        Some(ModuleEffect::StartFetch {
+            attempt: 1,
+            url: DEFAULT_WEB_SPELL_URL.to_owned(),
+        })
+    );
+
+    // Explicit SetUrl after a stamped URL overrides cleanly.
+    let mut overridden: ModuleMachine<u32> = ModuleMachine::new();
+    assert!(overridden.apply_stamped_url(Some("spell.deadbeef.wasm")));
+    assert_eq!(
+        overridden.step(ModuleEvent::SetUrl("/cdn/spell.wasm".to_owned())),
+        None
+    );
+    assert!(!overridden.can_apply_stamped_url());
+    assert!(!overridden.apply_stamped_url(Some("spell.second.wasm")));
+    assert_eq!(
+        overridden.step(ModuleEvent::Request),
+        Some(ModuleEffect::StartFetch {
+            attempt: 1,
+            url: "/cdn/spell.wasm".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn worker_cache_uses_random_state_and_preserves_prefetch_dedup() {
+    use std::collections::hash_map::RandomState;
+
+    fn assert_map<K, V>(_: &std::collections::HashMap<K, V, RandomState>) {}
+    fn assert_set<K>(_: &std::collections::HashSet<K, RandomState>) {}
+
+    let mut cache = WorkerCache::default();
+    assert_map(&cache.words);
+    assert_set(&cache.in_flight_words);
+    assert_map(&cache.suggests);
+    assert_set(&cache.in_flight_suggests);
+
+    assert!(cache.in_flight_words.insert(Box::<str>::from("teh")));
+    assert!(cache.in_flight_words.insert(Box::<str>::from("recieve")));
+    assert!(cache.in_flight_words.insert(Box::<str>::from("skipme")));
+    let batch = [
+        "teh".to_owned(),
+        "recieve".to_owned(),
+        "teh".to_owned(),
+        "skipme".to_owned(),
+    ];
+    let reply = CheckWordsReply {
+        statuses: vec![WORD_MISSPELLED, WORD_MISSPELLED, WORD_MISSPELLED, WORD_SKIPPED],
+        suggestions: Vec::new(),
+    };
+    let (needs_wake, prefetch) = cache.apply_check_reply(cache.dict_epoch, &batch, reply);
+    assert!(needs_wake);
+    assert_eq!(prefetch, vec!["teh".to_owned(), "recieve".to_owned()]);
+    assert!(cache.in_flight_words.is_empty());
+    assert!(cache.in_flight_suggests.contains("teh"));
+    assert!(cache.in_flight_suggests.contains("recieve"));
+    assert_eq!(cache.words.get("teh"), Some(&false));
+    assert_eq!(cache.words.get("recieve"), Some(&false));
+    assert!(!cache.words.contains_key("skipme"));
+
+    cache.insert_suggest_result("teh", vec!["the".to_owned()]);
+    assert!(!cache.in_flight_suggests.contains("teh"));
+    assert_eq!(cache.suggests.get("teh"), Some(&vec!["the".to_owned()]));
+    cache.invalidate();
+    assert!(cache.in_flight_suggests.is_empty());
+}

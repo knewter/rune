@@ -7,12 +7,13 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rune::{Color, Drag, El, Icon, Phase, Spring, Tx};
+use rune::{Color, Direction, Drag, DragHandler, El, Icon, Key, KeyEvent, Phase, PointerHandler, PointerPress, Spring, Tx, TxHandler};
 
 use crate::overlays::combobox::builder_setters;
 use crate::{IconButton, Kit};
 
 mod auto_scroll;
+mod band;
 mod drag;
 #[cfg(test)]
 mod drag_out_scroll_tests;
@@ -23,9 +24,15 @@ mod group;
 mod group_tests;
 #[cfg(test)]
 mod help_tests;
+#[cfg(test)]
+mod keyboard_and_metrics_tests;
 mod layout;
 #[cfg(test)]
+mod mutation_tests;
+#[cfg(test)]
 mod overflow_tests;
+#[cfg(test)]
+mod rtl_drag_tests;
 #[cfg(test)]
 mod saved_intrinsic_slop_tests;
 mod tab;
@@ -181,10 +188,109 @@ impl<'a, S: 'static> TabItem<'a, S> {
         /// or pinned tab out of drop-onto targeting, or `true` to opt a single tab in when strip-level
         /// drop-onto is disabled.
         [some] allow_drop_onto(allow: bool) => core.allow_drop_onto;
+        /// Sets ARIA `aria-controls` ([`El::controls`]) on the tab element (`pill`), safe inside `rune::memo`.
+        [some_into] controls(id: impl Into<String>) => core.controls;
+        /// Overrides the tab element's accessible description ([`El::description`], replacing status words), safe inside `rune::memo`.
+        [some_into] description(text: impl Into<String>) => core.description;
+        /// Runs the tab's press handler on primary mouse-down ([`El::press_on_down`]), safe inside `rune::memo`.
+        [set] press_on_down(on: bool) => core.press_on_down;
+    }
+    /// Accessible label for this tab's close button, overriding [`TabWords::close`] (and the
+    /// localized [`rune::Label::CloseTab`] fallback). Blank values restore the default fallback so
+    /// the close button is never unnamed.
+    pub fn close_label(mut self, label: impl Into<String>) -> Self {
+        self.core.close_label = crate::nonblank(label);
+        self
+    }
+    /// Sets the tab's explicit unshrunk horizontal width in points in place of measuring its
+    /// title, for a tab that draws its own title (for example inside [`Self::decorate`]). Applies
+    /// to unpinned horizontal tabs in [`TabOverflow::Scroll`] and [`TabOverflow::ShrinkThenScroll`]
+    /// with [`TabStrip::intrinsic_widths`] enabled, clamped to the strip's min and max bounds.
+    /// Negative and non-finite values clamp to `0.0` before bound clamping. Ignored on pinned
+    /// tabs, vertical strips, and equal-width `ShrinkThenScroll`. For lazy strips past
+    /// [`BAND_PAST`], pass the same width on [`TabSlot::width`] so unbuilt tabs reserve matching
+    /// space.
+    pub fn width(mut self, points: f32) -> Self {
+        self.core.width = Some(crate::tokens::metrics::non_neg(points));
+        self
+    }
+    /// Enables per-tab memoization keyed on `ver` together with this tab's non-opaque fields,
+    /// placement, and strip styling, skipping pill construction, handler binding, and
+    /// [`Self::decorate`] when nothing changes.
+    ///
+    /// When `None` (the default), only undecorated, avatar-free tabs on strips with no attached
+    /// tab handlers (and using the built-in busy indicator when busy) are memoized automatically;
+    /// tabs with opaque handlers, [`Self::avatar`], or [`Self::decorate`] rebuild each frame.
+    /// Passing `Some(ver)` asserts that any attached [`Self::avatar`], [`Self::decorate`], custom
+    /// [`TabStrip::busy_indicator`], and all attached strip-level handler closures and captures
+    /// remain unchanged while `ver` is unchanged. Note that `rune::labels::set_locale()` and
+    /// `rune::labels::set_direction()` do not bump `rune::labels::epoch()`, and versioned custom
+    /// decorators that measure text should mix `metrics_stamp()` into `ver`. Memoization is always
+    /// bypassed while the tab is lifted during a drag or inline-editing via [`Self::editor`].
+    pub fn memo_version(mut self, ver: Option<u64>) -> Self {
+        self.core.memo_version = ver;
+        self
+    }
+    /// Attaches a secondary-press (right-click / touch long-press) handler on both the tab wrapper
+    /// and `pill`, so touch long-press works on draggable tabs and inside `rune::memo`.
+    pub fn on_secondary_press(mut self, f: impl Fn(&mut S, PointerPress, &mut Tx) + 'static) -> Self {
+        self.core.on_secondary_press = Some(PointerHandler::new(move |s: &mut S, p, tx| f(s, p.window(), tx)));
+        self
     }
     /// Wraps the built tab: a context menu handler, a hover card's anchor, or a pane chip with
     /// `.on_drag(...).claims_drag_axis(vertical).touch_drag_axis(vertical)`.
     pub fn decorate(mut self, f: impl FnOnce(El, TabDensity) -> El + 'a) -> Self { self.core.wrap = Some(Box::new(f)); self }
+}
+
+fn seg_matches(seg: &str, key: &str) -> bool {
+    let Some(body) = seg.strip_prefix("#!") else {
+        let b = seg.as_bytes();
+        let synthetic = b.len() > 1 && b[0] == b'#'
+            && (b[1..].iter().all(u8::is_ascii_digit) || (b[1] == b'p' && b[2..].iter().all(u8::is_ascii_digit)));
+        return !synthetic && seg == key;
+    };
+    if !body.as_bytes().contains(&b'%') { return body == key; }
+    let (mut out, b, mut i, mut s) = (String::with_capacity(body.len()), body.as_bytes(), 0, 0);
+    while i < b.len() {
+        let ch = (b[i] == b'%' && i + 2 < b.len()).then(|| match (b[i + 1], b[i + 2]) {
+            (b'2', b'F') => Some('/'), (b'2', b'5') => Some('%'), _ => None,
+        }).flatten();
+        if let Some(c) = ch { out.push_str(&body[s..i]); out.push(c); i += 3; s = i; } else { i += 1; }
+    }
+    out.push_str(&body[s..]);
+    out == key
+}
+
+/// Matches `path` ending in `[..., list_key, (#n...), "t-{id}", "pill"]` so nested strips and
+/// unrelated ancestors keyed `t-{id}` cannot trigger another strip's keyboard reorder. Returns
+/// `(index, wrapper_path, list_scope_len)` where `wrapper_path` ends at `t-{id}`.
+fn focused_tab_in_list<'a>(path: &'a str, list_key: &str, ids: &[String]) -> Option<(usize, &'a str, usize)> {
+    let rest = path.strip_suffix("/pill")?;
+    let (mut above, slot_seg) = rest.rsplit_once('/').unwrap_or(("", rest));
+    let mut buf = String::new();
+    let idx = ids.iter().position(|id| { buf.clear(); buf.push_str("t-"); buf.push_str(id); seg_matches(slot_seg, &buf) })?;
+    while !above.is_empty() {
+        let (head, seg) = above.rsplit_once('/').unwrap_or(("", above));
+        if seg_matches(seg, list_key) { return Some((idx, rest, above.len())); }
+        let b = seg.as_bytes();
+        if b.len() > 1 && b[0] == b'#' && b[1..].iter().all(u8::is_ascii_digit) { above = head; continue; }
+        break;
+    }
+    None
+}
+
+/// Shifts the first unkeyed `#n` segment immediately after `list_len` by `delta`, preserving
+/// deeper `#k` segments and the trailing `/t-{id}` (unchanged when `t-{id}` sits directly under `list_key`).
+fn shifted_wrapper_path(wrapper: &str, list_len: usize, delta: isize) -> String {
+    let tail = &wrapper[list_len + 1..];
+    if let Some((first, after)) = tail.split_once('/')
+        && let Some(num) = first.strip_prefix('#')
+        && let Ok(n) = num.parse::<usize>()
+        && let Some(next) = n.checked_add_signed(delta)
+    {
+        return format!("{}/#{next}/{after}", &wrapper[..list_len]);
+    }
+    wrapper.to_owned()
 }
 
 fn close_handler<S: 'static>(access: Option<Access<S>>, close: Option<Each<S>>, id: String, lock: f32, ratio_lock: Option<f32>) -> impl Fn(&mut S, &mut Tx) + 'static {
@@ -219,6 +325,18 @@ struct TabHandlers<S> {
 impl<S: 'static> TabBind for TabHandlers<S> {
     fn has_close(&self) -> bool { self.close.is_some() }
     fn has_access(&self) -> bool { self.access.is_some() }
+    fn state_type_id(&self) -> std::any::TypeId { std::any::TypeId::of::<S>() }
+    fn tab_handler_mask(&self) -> u16 {
+        u16::from(self.access.is_some())
+            | (u16::from(self.select.is_some()) << 1)
+            | (u16::from(self.close.is_some()) << 2)
+            | (u16::from(self.double.is_some()) << 3)
+            | (u16::from(self.hover.is_some()) << 4)
+            | (u16::from(self.reorder.is_some()) << 5)
+            | (u16::from(self.drop_onto.is_some()) << 6)
+            | (u16::from(self.tear_out.is_some()) << 7)
+            | (u16::from(self.tear_move.is_some()) << 8)
+    }
 
     fn bind_root_hover(&self, root: El) -> El {
         let Some(access) = self.access.clone() else { return root };
@@ -241,6 +359,16 @@ impl<S: 'static> TabBind for TabHandlers<S> {
         })
     }
 
+    fn bind_reconcile_drag(&self, sentinel: El, auto: &Rc<auto_scroll::View>) -> El {
+        let Some(access) = self.access.clone() else { return sentinel };
+        let auto = Rc::clone(auto);
+        sentinel.on_mount(move |s: &mut S, tx: &mut Tx| {
+            if !auto_scroll::with_drop_onto_snapshot(&auto, |snap| access(s).reconcile_snapshot(snap)) {
+                tx.live_only();
+            }
+        })
+    }
+
     fn bind_torn_anchor(&self, place: El) -> El {
         let Some(access) = self.access.clone() else { return place };
         place.on_layout_tx(move |s: &mut S, r, tx: &mut Tx| {
@@ -253,7 +381,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
         button.on_press(close_handler(self.access.clone(), self.close.clone(), id, lock, ratio_lock))
     }
 
-    fn bind_tab(&self, mut slot: El, ctx: TabBindCtx<'_>) -> El {
+    fn bind_tab(&self, mut pill: El, mut slot: El, ctx: TabBindCtx<'_>) -> (El, El) {
         let (access, lane, vertical, lock) = (self.access.clone(), ctx.lane, ctx.vertical, ctx.lock);
         let (select_early, active) = (ctx.select_early, ctx.active);
         let reveal = (ctx.scroll_key.to_owned(), format!("t-{}", ctx.id));
@@ -263,11 +391,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
         if access.is_some() || self.hover.is_some() {
             let (id, hover, access) = (ctx.id.to_owned(), self.hover.clone(), access.clone());
             slot = slot.on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
-                if let Some(a) = &access {
-                    a(s).set_hovered(&id, inside);
-                }
-                // The strip draws nothing from it (its hover groups do): only the app's handler can
-                // change what the view draws, and it says so.
+                if let Some(a) = &access { a(s).set_hovered(&id, inside); }
                 match &hover {
                     Some(f) => f(s, &id, inside, tx),
                     None => tx.live_only(),
@@ -275,44 +399,41 @@ impl<S: 'static> TabBind for TabHandlers<S> {
             });
         }
         if ctx.window_drag {
-            return slot.window_drag();
+            let pill = if ctx.decorated || tab::needs_client_messages(&slot) { pill.window_drag_thresholded() } else { pill.window_drag() };
+            return (pill, slot.window_drag());
         }
-        if let Some(slop) = ctx.click_slop { slot = slot.click_slop(slop); }
+        if let Some(slop) = ctx.click_slop { (pill, slot) = (pill.click_slop(slop), slot.click_slop(slop)); }
         {
             let (id, select, reveal, access) = (ctx.id.to_owned(), self.select.clone(), reveal.clone(), access.clone());
-            slot = slot.on_press(move |s: &mut S, tx: &mut Tx| {
-                if let Some(a) = &access && a(s).take_swallowed_click() {
-                    tx.live_only();
-                    return;
-                }
+            let press = TxHandler::new(move |s: &mut S, tx: &mut Tx| {
+                if let Some(a) = &access && a(s).take_swallowed_press(tx.press_point().is_some()) { tx.live_only(); return; }
                 if let Some(f) = &select {
                     f(s, &id, tx);
                     tx.scroll_into_view_in(reveal.0.clone(), reveal.1.clone());
                 }
             });
+            (pill, slot) = (pill.on_press(press.clone()), slot.on_press(press));
         }
         if let Some(f) = self.double.clone() {
             let id = ctx.id.to_owned();
-            slot = slot.on_double_press(move |s: &mut S, tx: &mut Tx| f(s, &id, tx));
+            let dbl = TxHandler::new(move |s: &mut S, tx: &mut Tx| f(s, &id, tx));
+            (pill, slot) = (pill.on_double_press(dbl.clone()), slot.on_double_press(dbl));
         }
-        if ctx.drag_out {
-            return if select_early && self.select.is_some() { slot.press_on_down() } else { slot };
+        if ctx.press_on_down || (ctx.drag_out && select_early && self.select.is_some()) {
+            (pill, slot) = (pill.press_on_down(), slot.press_on_down());
         }
-        let Some(access) = access else { return slot };
+        if ctx.drag_out { return (pill, slot); }
+        let Some(access) = access else { return (pill, slot) };
 
         let claim_threshold = lane.slop;
         let (id, select, reorder, drop_onto, tear, tear_move) = (
-            ctx.id.to_owned(),
-            self.select.clone(),
-            self.reorder.clone(),
-            self.drop_onto.clone(),
-            self.tear_out.clone(),
-            self.tear_move.clone(),
+            ctx.id.to_owned(), self.select.clone(), self.reorder.clone(),
+            self.drop_onto.clone(), self.tear_out.clone(), self.tear_move.clone(),
         );
-        let target = tab::DragTarget { lane, vertical, select_early, active, scroll: ctx.scroll_key.to_owned(), auto: ctx.auto.clone() };
-        slot.claims_drag_axis(!vertical).drag_threshold(claim_threshold).on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| match d.phase {
+        let target = tab::DragTarget { lane, vertical, row_h: ctx.row_h, select_early, active, scroll: ctx.scroll_key.to_owned(), auto: ctx.auto.clone() };
+        let drag = DragHandler::new(move |s: &mut S, d: &mut Drag, tx: &mut Tx| match d.phase {
             Phase::Down => {
-                if tab::drag_down(access(s), &target, d, select.is_some(), tx)
+                if tab::drag_down(access(s), &target, d, &id, select.is_some(), tx)
                     && let Some(f) = &select
                 {
                     f(s, &id, tx);
@@ -328,9 +449,11 @@ impl<S: 'static> TabBind for TabHandlers<S> {
             }
             Phase::Up => match tab::drag_up(access(s), d, target.select_early, tx) {
                 Release::Click | Release::None => {}
-                Release::Reorder { from, to } => {
-                    if let Some(f) = &reorder {
-                        f(s, TabReorder { id: id.clone(), from, to }, tx);
+                Release::Reorder { to } => {
+                    if let Some(f) = &reorder
+                        && let Some(ev) = auto_scroll::with_drop_onto_snapshot(&target.auto, |snap| drag::validate_tab_reorder(snap, &id, to))
+                    {
+                        f(s, ev, tx);
                     }
                     access(s).dropped();
                 }
@@ -344,14 +467,22 @@ impl<S: 'static> TabBind for TabHandlers<S> {
                         f(s, onto, tx);
                     }
                 }
-                Release::TearOut { from, offset } => {
-                    if let Some(f) = &tear {
-                        f(s, TabTearOut { id: id.clone(), index: from, offset, window_point: Some(d.window_point()), screen_point: d.screen_point() }, tx);
+                Release::TearOut { offset } => {
+                    if let Some(f) = &tear
+                        && let Some(out) = auto_scroll::with_drop_onto_snapshot(&target.auto, |snap| {
+                            drag::validate_tab_tear_out(snap, &id, offset, Some(d.window_point()), d.screen_point())
+                        })
+                    {
+                        f(s, out, tx);
                     }
                 }
                 Release::GroupReorder(_) | Release::GroupTearOut(_) => {}
             },
-        })
+        });
+        (
+            pill.claims_drag_axis(!vertical).drag_threshold(claim_threshold).on_drag_handler(drag.clone()),
+            slot.claims_drag_axis(!vertical).drag_threshold(claim_threshold).on_drag_handler(drag),
+        )
     }
 
     fn bind_group_header(&self, mut header: El, ctx: GroupBindCtx<'_>) -> El {
@@ -381,28 +512,59 @@ impl<S: 'static> TabBind for TabHandlers<S> {
             }
             Phase::Up => match group::drag_up(access(s), d, tx) {
                 Release::GroupReorder(r) => {
-                    if let Some(f) = &reorder {
-                        let drag::GroupReorderRelease { id, from, to, from_group, to_group, tab_ids } = *r;
-                        f(s, TabGroupReorder { id, from, to, from_group, to_group, tab_ids: tab_ids.into_vec() }, tx);
+                    if let Some(f) = &reorder
+                        && let Some(ev) = auto_scroll::with_drop_onto_snapshot(&target.auto, |snap| drag::validate_group_reorder(snap, *r))
+                    {
+                        f(s, ev, tx);
                     }
                     access(s).dropped();
                 }
                 Release::GroupTearOut(t) => {
-                    if let Some(f) = &tear {
-                        let drag::GroupTearOutRelease { id, range, tab_ids, offset } = *t;
-                        let out = TabGroupTearOut {
-                            id,
-                            range,
-                            tab_ids: tab_ids.into_vec(),
-                            offset,
-                            window_point: Some(d.window_point()),
-                            screen_point: d.screen_point(),
-                        };
+                    if let Some(f) = &tear
+                        && let Some(out) = auto_scroll::with_drop_onto_snapshot(&target.auto, |snap| {
+                            drag::validate_group_tear_out(snap, *t, Some(d.window_point()), d.screen_point())
+                        })
+                    {
                         f(s, out, tx);
                     }
                 }
                 Release::Click | Release::None | Release::Reorder { .. } | Release::DropOnto(_) | Release::TearOut { .. } => {}
             },
+        })
+    }
+
+    fn bind_list_key(&self, list: El, ctx: layout::ListKeyCtx) -> El {
+        let Some(reorder) = self.reorder.clone() else { return list };
+        list.chain_on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+            if !ev.mods.alt || ev.mods.cmd || ev.mods.ctrl || ev.mods.logo {
+                return false;
+            }
+            let delta: isize = match (ctx.vertical, &ev.key) {
+                (true, Key::Up) => -1,
+                (true, Key::Down) => 1,
+                (false, Key::Left) => if tx.key_direction() == Direction::Rtl { 1 } else { -1 },
+                (false, Key::Right) => if tx.key_direction() == Direction::Rtl { -1 } else { 1 },
+                _ => return false,
+            };
+            if tx.focused() != Some("pill") { return false; }
+            let Some((idx, wrapper, list_len)) = tx.focused_path().and_then(|p| focused_tab_in_list(p, &ctx.list_key, &ctx.ids)) else {
+                return false;
+            };
+            let wrapper = wrapper.to_owned();
+            let (lo, hi) = ctx.partitions[idx];
+            if hi <= lo {
+                return false;
+            }
+            let dst = (idx as isize + delta).clamp(lo as isize, (hi - 1) as isize) as usize;
+            if dst != idx {
+                let id = ctx.ids[idx].clone();
+                let tab_key = ["t-", id.as_str()].concat();
+                reorder(s, TabReorder { id, from: idx, to: dst }, tx);
+                let scope = shifted_wrapper_path(&wrapper, list_len, dst as isize - idx as isize);
+                tx.focus_in_path(scope, "pill", true);
+                tx.scroll_into_view_in(ctx.scroll_key.clone(), tab_key);
+            }
+            true
         })
     }
 }
@@ -480,6 +642,13 @@ impl<'a, S: 'static> TabStrip<'a, S> {
     }
     /// A tab's height (default 28).
     pub fn row_height(mut self, points: f32) -> Self { self.core.row_height = Some(points.max(1.0)); self }
+    /// Overrides the corner radius of tab pills in points (defaults to
+    /// `Kit::metrics.tab_strip.radius` / `k.radius.md`).
+    pub fn tab_radius(mut self, radius: f32) -> Self {
+        self.core.tab_radius = Some(crate::tokens::metrics::non_neg(radius));
+        self
+    }
+    crate::containers::scroll_bar_setters!(core.scroll_bar);
     /// Pointer travel (points) before a tab or group drag starts (default `4.0`), also forwarded
     /// as [`El::click_slop`] on tabs and group headers and [`El::drag_threshold`] for orthogonal
     /// child-chip drag handoff. Negative and non-finite values clamp to `0.0`.
@@ -522,6 +691,9 @@ impl<'a, S: 'static> TabStrip<'a, S> {
         /// plain vertical wheels pass through to enclosing vertical scrollers (see
         /// [`El::scroll_x_wheel`]).
         [set] scroll_x_wheel(enabled: bool) => core.scroll_x_wheel;
+        /// Enables `Alt+Arrow` and `Alt+Shift+Arrow` keyboard tab reordering within each tab's
+        /// pin/break/group partition (default `true`). Requires [`Self::on_reorder`].
+        [set] keyboard_reorder(enabled: bool) => core.keyboard_reorder;
         /// Minimum width (points) for unpinned horizontal tabs under [`TabOverflow::Scroll`] (default
         /// `28.0`, matching [`TabOverflow::HORIZONTAL_DEFAULT`]). Ignored for vertical strips and
         /// [`TabOverflow::ShrinkThenScroll`], whose variant carries its own bounds. When greater than

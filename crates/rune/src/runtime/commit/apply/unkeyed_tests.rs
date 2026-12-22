@@ -327,6 +327,7 @@ fn check_unkeyed_shifts_matches_full_scan_with_ordered_reordered_and_unkeyed_reu
     let mut rt = Runtime::new(false, view, (400.0, 300.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let old_nodes = rt.core().tree.nodes.clone();
+    let old_layout = rt.core().commit.layout.clone();
     let old_a = old_nodes.iter().position(|n| n.key.as_deref() == Some("panel-a")).unwrap();
     let old_b = old_nodes.iter().position(|n| n.key.as_deref() == Some("panel-b")).unwrap();
 
@@ -350,6 +351,7 @@ fn check_unkeyed_shifts_matches_full_scan_with_ordered_reordered_and_unkeyed_reu
             new_nodes,
             reused,
             &core.tree.node_index,
+            &old_layout,
             &core.commit.layout,
             &mut warnings,
             &mut old_u,
@@ -394,6 +396,7 @@ fn check_unkeyed_shifts_matches_full_scan_with_ordered_reordered_and_unkeyed_reu
     let mut rt2 = Runtime::new(false, append_view, (400.0, 300.0), Env::new(true, 1.0));
     rt2.frame(0.0);
     let old2 = rt2.core().tree.nodes.clone();
+    let old_layout2 = rt2.core().commit.layout.clone();
     rt2.update(|s, _| *s = true);
     rt2.frame(1.0 / 60.0);
     let c2 = rt2.core();
@@ -410,6 +413,7 @@ fn check_unkeyed_shifts_matches_full_scan_with_ordered_reordered_and_unkeyed_reu
             new2,
             reused,
             &c2.tree.node_index,
+            &old_layout2,
             &c2.commit.layout,
             &mut warnings,
             &mut old_u,
@@ -501,6 +505,7 @@ fn release_fast_path_matches_debug_snap_and_short_circuits_without_absolute_chil
     );
     rt.frame(0.0);
     let old0 = rt.core().tree.nodes.clone();
+    let old_layout0 = rt.core().commit.layout.clone();
 
     // Step 1: Only `flow_box` appends an in-flow unkeyed child (`static_abs` is unchanged).
     rt.update(|s, _| s.extra_flow = true);
@@ -509,11 +514,11 @@ fn release_fast_path_matches_debug_snap_and_short_circuits_without_absolute_chil
     let (mut ou, mut nu, mut snap_dbg, mut snap_rel) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut warnings = None;
     super::check_unkeyed_shifts(
-        &old0, &c1.tree.nodes, &[], &c1.tree.node_index, &c1.commit.layout, &mut warnings,
-        &mut ou, &mut nu, &mut snap_dbg,
+        &old0, &c1.tree.nodes, &[], &c1.tree.node_index, &old_layout0, &c1.commit.layout,
+        &mut warnings, &mut ou, &mut nu, &mut snap_dbg,
     );
     super::check_unkeyed_shifts_release(
-        &old0, &c1.tree.nodes, &[], &c1.tree.node_index, &c1.commit.layout,
+        &old0, &c1.tree.nodes, &[], &c1.tree.node_index, &old_layout0, &c1.commit.layout,
         &mut ou, &mut nu, &mut snap_rel,
     );
     assert!(snap_dbg.is_empty(), "in-flow unkeyed shift must not snap");
@@ -521,15 +526,16 @@ fn release_fast_path_matches_debug_snap_and_short_circuits_without_absolute_chil
 
     // Step 2: `abs_box` changes unkeyed count and shifts its `Position::Absolute` sibling.
     let old1 = rt.core().tree.nodes.clone();
+    let old_layout1 = rt.core().commit.layout.clone();
     rt.update(|s, _| s.shift_abs = true);
     rt.frame(1.0 / 60.0);
     let c2 = rt.core();
     super::check_unkeyed_shifts(
-        &old1, &c2.tree.nodes, &[], &c2.tree.node_index, &c2.commit.layout, &mut warnings,
-        &mut ou, &mut nu, &mut snap_dbg,
+        &old1, &c2.tree.nodes, &[], &c2.tree.node_index, &old_layout1, &c2.commit.layout,
+        &mut warnings, &mut ou, &mut nu, &mut snap_dbg,
     );
     super::check_unkeyed_shifts_release(
-        &old1, &c2.tree.nodes, &[], &c2.tree.node_index, &c2.commit.layout,
+        &old1, &c2.tree.nodes, &[], &c2.tree.node_index, &old_layout1, &c2.commit.layout,
         &mut ou, &mut nu, &mut snap_rel,
     );
     assert!(snap_dbg.iter().any(|&s| s), "shifted Position::Absolute unkeyed child must snap");
@@ -537,7 +543,7 @@ fn release_fast_path_matches_debug_snap_and_short_circuits_without_absolute_chil
 
     // Repeat call to verify thread-local scratch resets cleanly across commits.
     super::check_unkeyed_shifts_release(
-        &old1, &c2.tree.nodes, &[], &c2.tree.node_index, &c2.commit.layout,
+        &old1, &c2.tree.nodes, &[], &c2.tree.node_index, &old_layout1, &c2.commit.layout,
         &mut ou, &mut nu, &mut snap_rel,
     );
     assert_eq!(snap_rel, snap_dbg);
@@ -564,6 +570,7 @@ fn tree_scan_summary_tracks_unkeyed_abs_across_memo_reuse_and_skips_in_release()
     let mut rt = Runtime::new(false, no_unkeyed_abs_view, (240.0, 160.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let old0 = rt.core().tree.nodes.clone();
+    let old_layout0 = rt.core().commit.layout.clone();
     rt.update(|e, _| *e = true);
     rt.frame(1.0 / 60.0);
 
@@ -580,7 +587,7 @@ fn tree_scan_summary_tracks_unkeyed_abs_across_memo_reuse_and_skips_in_release()
     // `old_unkeyed`/`new_unkeyed`.
     let (mut ou, mut nu, mut snap) = (Vec::new(), Vec::new(), Vec::new());
     super::check_unkeyed_shifts_release_with_abs(
-        &old0, &c.tree.nodes, &[], &c.tree.node_index, &c.commit.layout,
+        &old0, &c.tree.nodes, &[], &c.tree.node_index, &old_layout0, &c.commit.layout,
         &mut ou, &mut nu, &mut snap, false,
     );
     assert!(snap.is_empty());
@@ -616,4 +623,108 @@ fn tree_scan_summary_tracks_unkeyed_abs_across_memo_reuse_and_skips_in_release()
     scan::scan_new_tree(&mut nodes0, &c0.scene, &span, Some(&prev_sum), false, &mut next_sum);
     assert_eq!(next_sum.unkeyed_out_of_flow, prev_sum.unkeyed_out_of_flow);
     assert!(super::has_unkeyed_abs(&next_sum, &nodes0, &c0.commit.layout));
+}
+
+#[test]
+fn check_unkeyed_shifts_release_sparse_matches_full_release_scan() {
+    use crate::runtime::commit::apply::scan;
+    use crate::runtime::memo_reuse::ReusedSpan;
+    use crate::runtime::LayoutEngine;
+    use crate::runtime::types::Node;
+
+    struct State {
+        prefix_parent: bool,
+        shift_abs: bool,
+        tick: u32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let reused_abs = crate::memo("reused-abs", 0u32, || {
+            el().key("reused_box")
+                .size(80.0, 60.0)
+                .child(el().absolute(4.0, 4.0).size(12.0, 12.0))
+        });
+        let mut live_abs = el().key("live_abs").size(160.0, 80.0);
+        if s.shift_abs {
+            live_abs = live_abs
+                .child(el().absolute(0.0, 32.0).size(20.0, 20.0))
+                .child(el().absolute(40.0, 32.0).size(20.0, 20.0));
+        } else {
+            live_abs = live_abs.child(el().absolute(0.0, 0.0).size(20.0, 20.0));
+        }
+        let mut root = col().key("root").size(320.0, 240.0).child(reused_abs);
+        if s.prefix_parent {
+            root = root.child(el().key("spacer").size(10.0, 10.0));
+        }
+        root.child(live_abs).child(el().key(format!("t{}", s.tick)).size(8.0, 8.0))
+    }
+
+    let mut rt = Runtime::new(
+        State { prefix_parent: false, shift_abs: false, tick: 0 },
+        view,
+        (320.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let run_pair = |old: &[Node], old_layout: &LayoutEngine, rt: &Runtime<State>, reused: &[ReusedSpan]| {
+        let c = rt.core();
+        let mut nodes_copy = c.tree.nodes.clone();
+        let mut sum = scan::TreeScanSummary::default();
+        scan::scan_new_tree(&mut nodes_copy, &c.scene, &[], None, false, &mut sum);
+        let (mut ou_ref, mut nu_ref, mut snap_ref) = (Vec::new(), Vec::new(), Vec::new());
+        super::check_unkeyed_shifts_release(
+            old, &c.tree.nodes, reused, &c.tree.node_index, old_layout, &c.commit.layout,
+            &mut ou_ref, &mut nu_ref, &mut snap_ref,
+        );
+        let (mut ou_sp, mut nu_sp, mut snap_sp) = (Vec::new(), Vec::new(), Vec::new());
+        super::check_unkeyed_shifts_release_sparse(
+            old, &c.tree.nodes, reused, &c.tree.node_index, old_layout, &c.commit.layout,
+            &mut ou_sp, &mut nu_sp, &mut snap_sp,
+            &sum.unkeyed_out_of_flow, !sum.flags.has_non_preorder(), true,
+        );
+        (snap_ref, snap_sp, ou_sp, nu_sp)
+    };
+
+    // 1. Both unkeyed absolute parents sit inside `same_path` reused spans: sparse skips entirely.
+    let old0 = rt.core().tree.nodes.clone();
+    let old_layout0 = rt.core().commit.layout.clone();
+    rt.update(|s, _| s.tick = 1);
+    rt.frame(1.0 / 60.0);
+    let reused_all = [ReusedSpan {
+        new_start: 0,
+        old_start: 0,
+        len: old0.len() - 1,
+        same_path: true,
+        moved: false,
+    }];
+    let (s_ref, s_sp, ou_sp, nu_sp) = run_pair(&old0, &old_layout0, &rt, &reused_all);
+    assert!(s_sp.is_empty() && s_ref.is_empty());
+    assert!(ou_sp.is_empty() && nu_sp.is_empty(), "all-reused abs must skip count buffers");
+
+    // 2. Unchanged `live_abs` outside span (in-place parent): empty snap, zero count buffers.
+    let (s_ref, s_sp, ou_sp, nu_sp) = run_pair(&old0, &old_layout0, &rt, &[]);
+    assert_eq!(s_sp, s_ref);
+    assert!(s_sp.is_empty() && ou_sp.is_empty() && nu_sp.is_empty());
+
+    // 3. `live_abs` shifts unkeyed count in place: snaps matching full release scan without buffers.
+    let old1 = rt.core().tree.nodes.clone();
+    let old_layout1 = rt.core().commit.layout.clone();
+    rt.update(|s, _| s.shift_abs = true);
+    rt.frame(1.0 / 60.0);
+    let (s_ref, s_sp, ou_sp, nu_sp) = run_pair(&old1, &old_layout1, &rt, &[]);
+    assert!(s_ref.iter().any(|&v| v));
+    assert_eq!(s_sp, s_ref);
+    assert!(ou_sp.is_empty() && nu_sp.is_empty());
+
+    // 4. `live_abs` parent index shifts while unkeyed count changes: fallback matches full scan.
+    let old2 = rt.core().tree.nodes.clone();
+    let old_layout2 = rt.core().commit.layout.clone();
+    rt.update(|s, _| {
+        s.prefix_parent = true;
+        s.shift_abs = false;
+    });
+    rt.frame(1.0 / 60.0);
+    let (s_ref, s_sp, _, _) = run_pair(&old2, &old_layout2, &rt, &[]);
+    assert_eq!(s_sp, s_ref);
 }

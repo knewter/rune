@@ -43,17 +43,12 @@ fn node_local_size<S: 'static>(rt: &Runtime<S>, key: &str) -> (f32, f32) {
         .iter()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node with key {key:?}"));
-    (n.local.w, n.local.h)
+    rt.node_size(n)
 }
 
 fn node_target_rect<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
-    rt.core()
-        .tree
-        .nodes
-        .iter()
-        .find(|n| n.key.as_deref() == Some(key))
-        .unwrap_or_else(|| panic!("missing node with key {key:?}"))
-        .target
+    let i = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing node with key {key:?}"));
+    rt.core().node_target(i)
 }
 
 fn surface_fill_rect(snap: &FrameSnapshot, key: &str) -> [f32; 4] {
@@ -424,8 +419,8 @@ fn auto_sized_revealed_secure_field_in_flex_row_hides_secret_length_from_followi
         surface_fill_rect(&snap_long, "below_box"),
         "following flex-col sibling box y must not leak revealed secret line count"
     );
-    let json_short = serde_json::to_string(&snapshot_to_json(&snap_short)).expect("serialize short");
-    let json_long = serde_json::to_string(&snapshot_to_json(&snap_long)).expect("serialize long");
+    let json_short = rune_json::to_string(&snapshot_to_json(&snap_short)).expect("serialize short");
+    let json_long = rune_json::to_string(&snapshot_to_json(&snap_long)).expect("serialize long");
     assert_eq!(json_short, json_long);
 
     // Live `frame()` followed by `frame_snapshot()` preserves live sibling layout while keeping
@@ -440,8 +435,8 @@ fn auto_sized_revealed_secure_field_in_flex_row_hides_secret_length_from_followi
     assert_eq!(rt_short.core().text.atlas.rasterized(), ras_short);
     assert_eq!(rt_long.core().text.atlas.rasterized(), ras_long);
     assert_eq!(
-        serde_json::to_string(&snapshot_to_json(&snap_short2)).expect("serialize short2"),
-        serde_json::to_string(&snapshot_to_json(&snap_long2)).expect("serialize long2")
+        rune_json::to_string(&snapshot_to_json(&snap_short2)).expect("serialize short2"),
+        rune_json::to_string(&snapshot_to_json(&snap_long2)).expect("serialize long2")
     );
 }
 
@@ -458,6 +453,7 @@ fn growth_row_revealed_secure_field_masks_row_height_and_restores_live_paint_sta
 
     struct State {
         multi: TextEdit,
+        after_h: f32,
     }
 
     fn view(s: &State, _: &mut Cx<State>) -> El {
@@ -487,13 +483,13 @@ fn growth_row_revealed_secure_field_masks_row_height_and_restores_live_paint_sta
                                 .on_edit(|st: &mut State| &mut st.multi),
                         ),
                 )
-                .child(col().key("after_row").w_full().h(24.0).fill(BADGE_BG)),
+                .child(col().key("after_row").w_full().h(s.after_h).fill(BADGE_BG)),
         )
     }
 
     let make = |secret: &str| {
         let multi = TextEdit::new(secret).secure().revealed(true);
-        Runtime::with_text(State { multi }, view, (360.0, 240.0), Env::new(true, 1.0), inter_ts())
+        Runtime::with_text(State { multi, after_h: 16.0 }, view, (360.0, 240.0), Env::new(true, 1.0), inter_ts())
     };
 
     let node_idx = |rt: &Runtime<State>, key: &str| {
@@ -511,17 +507,18 @@ fn growth_row_revealed_secure_field_masks_row_height_and_restores_live_paint_sta
             .inh_scratch
             .iter()
             .map(|h| {
+                let m = rt.core().paint.inh_mod_of(h);
                 (
                     h.opacity,
-                    h.paint_opacity,
-                    h.hit_opacity,
-                    h.scale,
+                    m.paint_opacity,
+                    m.hit_opacity,
+                    m.scale,
                     h.dx,
                     h.dy,
                     rt.core().paint.inh_clip_of(h),
                     rt.core().paint.inh_paint_clip_of(h),
                     h.cold,
-                    h.turn,
+                    m.turn,
                     h.rigid,
                     h.flags,
                 )
@@ -532,9 +529,13 @@ fn growth_row_revealed_secure_field_masks_row_height_and_restores_live_paint_sta
     let mut rt_short = make(SHORT_SECRET);
     let mut rt_long = make(MULTI_LONG);
 
-    // 1. Run a live frame first so growth rows populate live `row_dy`/`row_h` and `inh_scratch`.
+    // 1. Run a live frame and animate `after_row` so growth rows actively populate `row_dy`/`row_h`.
     let _ = rt_short.frame(0.0);
     let _ = rt_long.frame(0.0);
+    rt_short.update(|s, _| s.after_h = 24.0);
+    rt_long.update(|s, _| s.after_h = 24.0);
+    let _ = rt_short.frame(1.0 / 60.0);
+    let _ = rt_long.frame(1.0 / 60.0);
 
     let stack_s = node_idx(&rt_short, "stack");
     let stack_l = node_idx(&rt_long, "stack");
@@ -585,8 +586,8 @@ fn growth_row_revealed_secure_field_masks_row_height_and_restores_live_paint_sta
         surface_fill_rect(&snap_long, "after_row")
     );
     assert_eq!(
-        serde_json::to_string(&snapshot_to_json(&snap_short)).expect("serialize growth short"),
-        serde_json::to_string(&snapshot_to_json(&snap_long)).expect("serialize growth long")
+        rune_json::to_string(&snapshot_to_json(&snap_short)).expect("serialize growth short"),
+        rune_json::to_string(&snapshot_to_json(&snap_long)).expect("serialize growth long")
     );
 
     // 3. Live `inh_scratch`, `inh_cold`, `row_dy`, and `row_h` must be restored verbatim after
@@ -611,6 +612,7 @@ fn growth_row_revealed_secure_field_masks_row_height_and_restores_live_paint_sta
     // 4. Mid-growth transition (active spring `row_dy`/`row_h`/`row_mask` on one runtime vs
     //    settled on the other) must STILL produce byte-for-byte identical snapshot JSON.
     let mut rt_growing = make(SHORT_SECRET);
+    rt_growing.update(|s, _| s.after_h = 24.0);
     let _ = rt_growing.frame(0.0);
     rt_growing.update(|s, _| s.multi = TextEdit::new(MULTI_LONG).secure().revealed(true));
     let _ = rt_growing.frame(1.0 / 60.0);
@@ -620,7 +622,7 @@ fn growth_row_revealed_secure_field_masks_row_height_and_restores_live_paint_sta
     assert_balanced(&snap_growing);
     assert_zero_leak(&snap_growing, &[], &[MULTI_LONG, "line-one", "line-two", "line-3!"]);
     assert_eq!(
-        serde_json::to_string(&snapshot_to_json(&snap_settled)).expect("serialize settled"),
-        serde_json::to_string(&snapshot_to_json(&snap_growing)).expect("serialize growing")
+        rune_json::to_string(&snapshot_to_json(&snap_settled)).expect("serialize settled"),
+        rune_json::to_string(&snapshot_to_json(&snap_growing)).expect("serialize growing")
     );
 }

@@ -1,10 +1,11 @@
 //! WebGL2 context-loss watching, device/shader loss handling, terminal GPU-loss latch, and
 //! WebGL2 context restore scheduling for [`Browser`].
 
-use winit::{event_loop::ActiveEventLoop, platform::web::WindowExtWebSys};
+use crate::platform::web::app::WebAppExt as _;
+use rune_window::{event_loop::ActiveEventLoop, platform::web::WindowExtWebSys};
 
 #[cfg(feature = "webgl")]
-use super::deliver_gpu;
+use super::{DeliverGpu, deliver_gpu};
 #[cfg(feature = "webgl")]
 use super::super::gpu;
 use super::super::{
@@ -23,7 +24,7 @@ impl Browser {
         if self.webgl_watch.is_some() {
             return;
         }
-        let Some(canvas) = self.window.as_ref().and_then(|w| w.canvas()) else {
+        let Some(canvas) = self.window.as_ref().and_then(|w| w.html_canvas()) else {
             return;
         };
         let (lost, restored_lost, restored_ok, proxy_lost, proxy_restored) = (
@@ -70,7 +71,7 @@ impl Browser {
                 .running
                 .borrow()
                 .as_ref()
-                .is_some_and(|r| r.draw.gpu().is_some_and(|s| s.backend == wgpu::Backend::Gl))
+                .is_some_and(|r| r.draw.gpu().is_some_and(|s| s.backend == rune_gpu::Backend::Gl))
         {
             loss = Some(Loss::WebGl("WebGL2 context lost".into()));
         }
@@ -145,8 +146,9 @@ impl Browser {
                 r.mark_gpu_device_lost(Some(lost_epoch));
                 r.note_retained_present_device_lost();
                 r.app.release_compositor_gpu();
-                r.in_canvas.release_gpu();
+                r.in_canvas.release_gpu(None);
                 let rt = r.app.rt_mut();
+                rt.set_render_tier(None);
                 rt.images.invalidate();
                 rt.reset_shader_statuses();
                 return false;
@@ -187,10 +189,10 @@ impl Browser {
     /// latches terminal mode, ends fatal GPU-first/inline/document pages, or falls back a
     /// full-window `CpuFirst` page to `CpuCanvas` without destroying `shared_webgpu` when the
     /// primary canvas shares its device. Returns true when the app ended.
-    fn handle_swapchain_error(
+    pub(in crate::platform::web) fn handle_swapchain_error(
         &mut self,
         event_loop: &ActiveEventLoop,
-        window: &std::sync::Arc<winit::window::Window>,
+        window: &std::sync::Arc<rune_window::window::Window>,
         why: &str,
     ) -> bool {
         self.cancel_webgpu_recovery();
@@ -342,8 +344,10 @@ impl Browser {
             r.draw.enter_terminal_failed(destroy_device);
             r.mark_gpu_device_lost(lost_epoch);
             r.app.release_compositor_gpu();
-            r.in_canvas.release_gpu();
-            r.app.rt_mut().reset_shader_statuses();
+            r.in_canvas.release_gpu(None);
+            let rt = r.app.rt_mut();
+            rt.set_render_tier(None);
+            rt.reset_shader_statuses();
             r.app.cancel_frame_captures(crate::CaptureError::DeviceLost);
             r.app.cancel_after_presented();
             r.teardown_terminal_input(window.as_ref());
@@ -423,7 +427,7 @@ impl Browser {
             let srgb = r.app.rt().srgb_blend();
             (r.app.compositor_features(), Some((r.size, srgb)), srgb)
         };
-        let Some(canvas) = self.window.as_ref().and_then(|w| w.canvas()) else {
+        let Some(canvas) = self.window.as_ref().and_then(|w| w.html_canvas()) else {
             return;
         };
         self.webgl_restored.set(false);
@@ -431,15 +435,19 @@ impl Browser {
         {
             self.webgl_restoring = true;
             let reject_software = web_math::gpu_recovery::reject_software_adapters(self.start);
+            let prewarm_effects = self.prewarm_effects;
             let (pending, proxy, shared) = (
                 self.pending.clone(),
                 self.proxy.clone(),
                 self.shared.clone(),
             );
-            wasm_bindgen_futures::spawn_local(async move {
+            rune_core::web_promise::spawn_local(async move {
                 let result =
                     gpu::try_webgl2(&canvas, features, &shared.quitting, reject_software).await;
-                deliver_gpu(result, canvas_now, srgb_blend, pending, proxy, shared, false).await;
+                deliver_gpu(DeliverGpu {
+                    result, canvas_now, srgb_blend, prewarm_effects,
+                    pending, proxy, shared, mark_answered: false,
+                }).await;
             });
         }
         #[cfg(not(feature = "webgl"))]

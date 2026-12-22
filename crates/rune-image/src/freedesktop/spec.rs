@@ -1,13 +1,11 @@
 mod index;
 
 use std::collections::{HashSet, VecDeque};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::decode::{has_svg_extension, is_svg};
-use crate::mips::{mip_chain, mip_chain_with_intrinsic};
-use crate::svg::svg_rgba_with_size;
+use crate::mips::mip_chain_from_owned_alive;
 use crate::{DecodeFailure, Decoded, ImageError};
 
 pub(crate) use index::*;
@@ -131,10 +129,11 @@ fn lookup_in_theme(index: &ThemeIndex, stem: &str, size: u32, scale: u32) -> Opt
     }
     let mut ranked: Vec<usize> = (0..index.directories.len()).collect();
     // The trailing index `i` makes every key unique, so an unstable sort is exact.
-    ranked.sort_unstable_by_key(|&i| {
+    let key = |i: usize| {
         let d = &index.directories[i];
         (d.size_distance(size, scale), !d.covers(size, scale), d.scale != scale, i)
-    });
+    };
+    rune_core::sort::small_sort_unstable_by(&mut ranked, |&a, &b| key(a) < key(b));
     ranked.into_iter().find_map(|i| check_dir(&index.directories[i]))
 }
 
@@ -212,10 +211,16 @@ pub(crate) fn icon_file_scaled(
 
 /// Decodes a resolved icon file (PNG/raster or SVG at `raster_px`), distinguishing missing
 /// files (`not_found: true`) from corrupt/unreadable/oversized files (`not_found: false`).
-pub(crate) fn decode_icon_file(file: &Path, raster_px: u32) -> Result<IconRaster, DecodeFailure> {
+pub(crate) fn decode_icon_file(
+    file: &Path,
+    raster_px: u32,
+    svg_fonts: &crate::cache::SvgFontSnapshot,
+) -> Result<IconRaster, DecodeFailure> {
     let bytes = read_bounded_bytes(file, MAX_ICON_FILE_BYTES)?;
     if has_svg_extension(file) || is_svg(&bytes) {
-        let (w, h, intrinsic, rgba) = svg_rgba_with_size(&bytes, raster_px).map_err(DecodeFailure::from)?;
+        let (w, h, intrinsic, rgba) = crate::cache::svg_fonts::rgba_with_size_and_limits(
+            &bytes, raster_px, crate::ImageLimits::new(), svg_fonts,
+        ).map_err(DecodeFailure::from)?;
         return Ok((w, h, Some(intrinsic), rgba));
     }
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -262,12 +267,14 @@ pub(crate) fn themed_icon_rgba_in(
     let icon_dirs = icon_dirs_from(data_dirs, home);
     let pixmap_dirs = pixmap_dirs_from(data_dirs);
     let Some(file) = find_icon_in_dirs(names, theme, px, scale, &icon_dirs, &pixmap_dirs, global_cache()) else { return Ok(None); };
-    let (w, h, _, rgba) = decode_icon_file(&file, px.saturating_mul(scale).clamp(1, 1024)).map_err(|f| f.error)?;
+    let svg_fonts = crate::cache::SvgFontSnapshot::capture();
+    let (w, h, _, rgba) = decode_icon_file(&file, px.saturating_mul(scale).clamp(1, 1024), &svg_fonts).map_err(|f| f.error)?;
     Ok(Some((w, h, rgba)))
 }
 
 pub(crate) fn decode_themed_icon_in(
     names: &[String], theme: Option<&str>, nominal_px: u32, scale: u32, raster_px: u32, data_dirs: &[PathBuf], home: Option<&Path>,
+    svg_fonts: &crate::cache::SvgFontSnapshot,
 ) -> Result<Decoded, DecodeFailure> {
     let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let icon_dirs = icon_dirs_from(data_dirs, home);
@@ -276,11 +283,10 @@ pub(crate) fn decode_themed_icon_in(
         let label = if name_refs.is_empty() { "<empty>".to_owned() } else { name_refs.join(", ") };
         return Err(DecodeFailure::not_found(format!("no themed icon for {label}")));
     };
-    let (w, h, intrinsic, rgba) = decode_icon_file(&file, raster_px)?;
-    match intrinsic {
-        Some(size) => mip_chain_with_intrinsic(w, h, &rgba, Some(size)).map_err(DecodeFailure::from),
-        None => mip_chain(w, h, &rgba).map_err(DecodeFailure::from),
-    }
+    let (w, h, intrinsic, rgba) = decode_icon_file(&file, raster_px, svg_fonts)?;
+    mip_chain_from_owned_alive(w, h, rgba, intrinsic, crate::ColorGamut::Srgb, true, &|| true)
+        .expect("always alive")
+        .map_err(DecodeFailure::from)
 }
 
 /// `<path>: <e>` as a decode failure, built out of line since only failed loads reach it.
@@ -299,21 +305,7 @@ fn too_large_icon(path: &Path) -> DecodeFailure {
 }
 
 fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, DecodeFailure> {
-    let map_io = |e: std::io::Error| {
-        let msg = format!("{}: {e}", path.display());
-        if e.kind() == std::io::ErrorKind::NotFound { DecodeFailure::not_found(msg) } else { DecodeFailure::from(ImageError(msg)) }
-    };
-    let meta = std::fs::metadata(path).map_err(map_io)?;
-    if !meta.is_file() { return Err(DecodeFailure::from(ImageError(format!("{}: not a regular file", path.display())))); }
-    if meta.len() > max_bytes { return Err(too_large_icon(path)); }
-    let file = std::fs::File::open(path).map_err(map_io)?;
-    let handle_meta = file.metadata().map_err(map_io)?;
-    if !handle_meta.is_file() { return Err(DecodeFailure::from(ImageError(format!("{}: not a regular file", path.display())))); }
-    let cap = handle_meta.len().min(max_bytes) as usize;
-    let mut out = Vec::with_capacity(cap.min(64 * 1024));
-    file.take(max_bytes + 1).read_to_end(&mut out).map_err(map_io)?;
-    if out.len() as u64 > max_bytes { return Err(too_large_icon(path)); }
-    Ok(out)
+    crate::decode::read_regular_file_checked_max(path, max_bytes)
 }
 
 fn read_bounded_text(path: &Path) -> Option<String> { String::from_utf8(read_bounded_bytes(path, MAX_TEXT_FILE_BYTES).ok()?).ok() }

@@ -28,13 +28,13 @@ fn warm_frame_rebuilds_renderer_for_target_format() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let instances = [rect_instance()];
     for (initial, target, srgb) in [
-        (wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Bgra8UnormSrgb, false),
-        (wgpu::TextureFormat::Bgra8UnormSrgb, wgpu::TextureFormat::Bgra8Unorm, true),
-        (wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Bgra8Unorm, true),
-        (wgpu::TextureFormat::Bgra8UnormSrgb, wgpu::TextureFormat::Bgra8UnormSrgb, false),
+        (rune_gpu::TextureFormat::Bgra8Unorm, rune_gpu::TextureFormat::Bgra8UnormSrgb, false),
+        (rune_gpu::TextureFormat::Bgra8UnormSrgb, rune_gpu::TextureFormat::Bgra8Unorm, true),
+        (rune_gpu::TextureFormat::Bgra8Unorm, rune_gpu::TextureFormat::Bgra8Unorm, true),
+        (rune_gpu::TextureFormat::Bgra8UnormSrgb, rune_gpu::TextureFormat::Bgra8UnormSrgb, false),
     ] {
         let mut renderer = Renderer::new(&gpu.device, initial);
-        let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let scope = gpu.device.push_error_scope(rune_gpu::ErrorFilter::Validation);
         warm_frame(&gpu, &mut renderer, target, srgb, (32, 32), &instances);
         let error = rune_core::task::block_on(scope.pop());
         assert!(error.is_none(), "warm_frame({initial:?} -> {target:?}, srgb={srgb}) hit validation error: {error:?}");
@@ -45,7 +45,7 @@ fn warm_frame_rebuilds_renderer_for_target_format() {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AdapterEnv {
-    Hardware(wgpu::DeviceType),
+    Hardware(rune_gpu::DeviceType),
     SoftwareOnly,
     HeadlessWarp0x1414,
     NonD3d12Fallback,
@@ -81,7 +81,7 @@ fn simulate_handover(
     let picked_device_type = match env {
         AdapterEnv::Hardware(dt) => dt,
         AdapterEnv::SoftwareOnly | AdapterEnv::HeadlessWarp0x1414 | AdapterEnv::NonD3d12Fallback => {
-            wgpu::DeviceType::Cpu
+            rune_gpu::DeviceType::Cpu
         }
     };
 
@@ -213,16 +213,22 @@ fn windows_handover_state_machine_matrix_software_deferred_and_hardware_bit_iden
             }
         }
 
-        // Hard degradable blockers (NativeSurface, LayerMask, ElementShader, Effect, LinearBlend):
-        // mid-session paints degraded live while handing over to WARP; frame 1 waits for WARP.
+        // Hard degradable blockers: on Windows, mid-session SoftwareDeferred keeps non-NativeSurface
+        // blockers on degraded CPU to avoid D3D12 WARP; NativeSurface and non-Windows still escalate.
         for reason in hard_degradable {
             let (c, state, p) = simulate_handover(env, CpuFirst::Auto, Policy::Automatic, Some((true, reason)));
-            assert_eq!(state, "handed", "{env:?} {reason:?}");
-            assert_eq!(
-                p,
-                Some(NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::EscalateAllowSoftware }),
-            );
-            assert_eq!((c.d3d12_devices, c.swapchains, c.shader_compiles, c.committed), (1, 1, 1, true));
+            if cfg!(target_os = "windows") && !matches!(reason, NeedsGpu::NativeSurface) {
+                assert_eq!(state, "software_deferred", "{env:?} {reason:?}");
+                assert_eq!(c, FakeCounters::default(), "{env:?} {reason:?} must stay off WARP");
+                assert_eq!(p, Some(NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::StayOnCpu }));
+            } else {
+                assert_eq!(state, "handed", "{env:?} {reason:?}");
+                assert_eq!(
+                    p,
+                    Some(NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::EscalateAllowSoftware }),
+                );
+                assert_eq!((c.d3d12_devices, c.swapchains, c.shader_compiles, c.committed), (1, 1, 1, true));
+            }
 
             let (c1, s1, p1) = simulate_handover(env, CpuFirst::Auto, Policy::Automatic, Some((false, reason)));
             assert_eq!(s1, "handed", "{env:?} frame1 {reason:?}");
@@ -264,7 +270,7 @@ fn windows_handover_state_machine_matrix_software_deferred_and_hardware_bit_iden
     );
 
     // 3. Hardware GPUs: bit-identical promotion on plain frames AND frame-1 cosmetic blockers.
-    for dt in [wgpu::DeviceType::IntegratedGpu, wgpu::DeviceType::DiscreteGpu, wgpu::DeviceType::VirtualGpu] {
+    for dt in [rune_gpu::DeviceType::IntegratedGpu, rune_gpu::DeviceType::DiscreteGpu, rune_gpu::DeviceType::VirtualGpu] {
         for policy in [Policy::Automatic, Policy::Pinned] {
             let (c, state, _) = simulate_handover(AdapterEnv::Hardware(dt), CpuFirst::Auto, policy, None);
             assert_eq!(state, "handed", "{dt:?} {policy:?}");
@@ -312,13 +318,13 @@ fn windows_handover_state_machine_matrix_software_deferred_and_hardware_bit_iden
         assert_eq!(s_off, "handed", "off {env:?}");
         assert!(c_off.committed);
     }
-    let (c_gpu_hw, s_gpu_hw, _) = simulate_handover(AdapterEnv::Hardware(wgpu::DeviceType::DiscreteGpu), CpuFirst::Gpu, Policy::Automatic, None);
+    let (c_gpu_hw, s_gpu_hw, _) = simulate_handover(AdapterEnv::Hardware(rune_gpu::DeviceType::DiscreteGpu), CpuFirst::Gpu, Policy::Automatic, None);
     assert_eq!(s_gpu_hw, "handed");
     assert!(c_gpu_hw.committed);
 
-    // 5. CpuFirst::Only: stays on CPU with 0 GPU work for plain and cosmetic frames (frame 1 and
-    // mid-session), and still hands over for hard content (NativeSurface, LayerMask, ElementShader).
-    let (c_only, s_only, _) = simulate_handover(AdapterEnv::Hardware(wgpu::DeviceType::DiscreteGpu), CpuFirst::Only, Policy::Automatic, None);
+    // 5. CpuFirst::Only: stays on CPU with 0 GPU work under Policy::Automatic (even for hard
+    // content like NativeSurface, LayerMask, ElementShader, Effect); Policy::Pinned still hands over.
+    let (c_only, s_only, _) = simulate_handover(AdapterEnv::Hardware(rune_gpu::DeviceType::DiscreteGpu), CpuFirst::Only, Policy::Automatic, None);
     assert_eq!(s_only, "waiting");
     assert_eq!(c_only, FakeCounters::default());
     for reason in [NeedsGpu::TurnedLayer, NeedsGpu::LayerBlur] {
@@ -332,14 +338,15 @@ fn windows_handover_state_machine_matrix_software_deferred_and_hardware_bit_iden
             );
         }
     }
-    for hard in [NeedsGpu::NativeSurface, NeedsGpu::LayerMask, NeedsGpu::ElementShader] {
+    for hard in [NeedsGpu::NativeSurface, NeedsGpu::LayerMask, NeedsGpu::ElementShader, NeedsGpu::Effect] {
         let (c_hard, s_hard, p_hard) = simulate_handover(AdapterEnv::SoftwareOnly, CpuFirst::Only, Policy::Automatic, Some((true, hard)));
-        assert_eq!(s_hard, "handed", "Only hard {hard:?}");
-        assert_eq!(
-            p_hard,
-            Some(NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::EscalateAllowSoftware }),
-        );
-        assert!(c_hard.committed);
+        assert_eq!(s_hard, "waiting", "Only + Automatic hard {hard:?} must stay on CPU");
+        assert_eq!(c_hard, FakeCounters::default(), "Only + Automatic hard {hard:?} must do zero GPU work");
+        let paint = if matches!(hard, NeedsGpu::NativeSurface) { NeedsGpuPaint::KeepPreviousFrame } else { NeedsGpuPaint::PaintDegraded };
+        assert_eq!(p_hard, Some(NeedsGpuPolicy { paint, escalation: NeedsGpuEscalation::GpuUnavailable }));
+        let (c_pin, s_pin, _) = simulate_handover(AdapterEnv::SoftwareOnly, CpuFirst::Only, Policy::Pinned, Some((true, hard)));
+        assert_eq!(s_pin, "handed", "Only + Pinned hard {hard:?} must still escalate");
+        assert!(c_pin.committed);
     }
 }
 
@@ -571,7 +578,7 @@ fn an_unpaused_hand_over_waits_nudges_and_fails_as_on_dev() {
 fn opaque_second_window_ignores_software_gpu_in_pool_under_auto_automatic() {
     use crate::gpu::fallback::Policy;
     use crate::window::CpuFirst;
-    use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, VirtualGpu};
+    use rune_gpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, VirtualGpu};
 
     // Opaque second window on software-only machine whose transparent window/overlay populated
     // gpu_pool with WARP (DeviceType::Cpu): stays on CpuPainter under Auto + Automatic.
@@ -610,7 +617,7 @@ fn opaque_second_window_ignores_software_gpu_in_pool_under_auto_automatic() {
 #[test]
 fn vrr_alpha_mode_premultiplies_initial_nvidia_directcomposition_only() {
     use super::{vrr_alpha_mode, vrr_guard};
-    use wgpu::CompositeAlphaMode::{Inherit, Opaque, PostMultiplied, PreMultiplied};
+    use rune_gpu::CompositeAlphaMode::{Inherit, Opaque, PostMultiplied, PreMultiplied};
 
     // NVIDIA (0x10DE) with a DirectComposition surface that supports PreMultiplied:
     // select PreMultiplied up front so the initial swap chain never starts opaque (`Auto`).
@@ -632,7 +639,7 @@ fn vrr_alpha_mode_premultiplies_initial_nvidia_directcomposition_only() {
 #[test]
 fn hold_premultiplied_covers_transparent_windows_and_nvidia_vrr_guard() {
     use super::hold_premultiplied;
-    use wgpu::CompositeAlphaMode::{Auto, Inherit, Opaque, PostMultiplied, PreMultiplied};
+    use rune_gpu::CompositeAlphaMode::{Auto, Inherit, Opaque, PostMultiplied, PreMultiplied};
 
     // Transparent DirectComposition windows hold PreMultiplied on every GPU vendor so
     // VideoLayers never tries to downgrade them back to Opaque after OPAQUE_AFTER.
@@ -656,25 +663,25 @@ fn hold_premultiplied_covers_transparent_windows_and_nvidia_vrr_guard() {
 #[cfg(target_os = "windows")]
 #[test]
 fn dx12_swapchain_flags_omit_allow_tearing_for_vsynced_modes() {
-    use windows::Win32::Graphics::Dxgi::{
+    use rune_gpu::win_com::{
         DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
     };
-    use wgpu::hal::dx12::swapchain_flags;
+    use rune_gpu::dx12::swapchain_flags;
 
     let waitable = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     let tearing = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
 
-    for mode in [wgpu::PresentMode::Fifo, wgpu::PresentMode::Mailbox] {
+    for mode in [rune_gpu::PresentMode::Fifo, rune_gpu::PresentMode::Mailbox] {
         assert_eq!(swapchain_flags(true, mode), waitable, "tearing supported, {mode:?}");
         assert_eq!(swapchain_flags(false, mode), waitable, "tearing unsupported, {mode:?}");
     }
     assert_eq!(
-        swapchain_flags(true, wgpu::PresentMode::Immediate),
+        swapchain_flags(true, rune_gpu::PresentMode::Immediate),
         waitable | tearing,
         "Immediate sets ALLOW_TEARING when supported"
     );
     assert_eq!(
-        swapchain_flags(false, wgpu::PresentMode::Immediate),
+        swapchain_flags(false, rune_gpu::PresentMode::Immediate),
         waitable,
         "Immediate omits ALLOW_TEARING when unsupported"
     );
@@ -740,7 +747,7 @@ fn warp_hwnd_handover_policy_skips_dcomp_only_for_automatic_warp_without_visual_
         should_start_warp_hwnd_directly,
     };
     use crate::gpu::fallback::Policy;
-    use wgpu::{AdapterInfo, Backend, DeviceType, Dx12SwapchainKind};
+    use rune_gpu::{AdapterInfo, Backend, DeviceType, Dx12SwapchainKind};
 
     // Automatic selection prefers HWND for WARP unless WGPU_DX12_PRESENTATION_SYSTEM=visual.
     assert!(should_prefer_warp_hwnd_handover(Policy::Automatic, None));
@@ -785,5 +792,83 @@ fn warp_hwnd_handover_policy_skips_dcomp_only_for_automatic_warp_without_visual_
             ..AdapterInfo::new(DeviceType::DiscreteGpu, Backend::Dx12)
         };
         assert!(!should_retry_warp_on_hwnd(true, true, &hw), "{name} must keep DirectComposition");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hardware_only_prepare_policy_defers_no_hardware_adapter() {
+    use super::{PrepareResult, prepare_setup_error, should_pick_hardware_only};
+    use crate::gpu::fallback::{Failure, Policy};
+    use crate::render::{SurfaceSetupError, surface_setup::SurfaceSetupFailure};
+
+    assert!(should_pick_hardware_only(true, Policy::Automatic));
+    assert!(!should_pick_hardware_only(false, Policy::Automatic));
+    assert!(!should_pick_hardware_only(true, Policy::Pinned));
+    assert!(!should_pick_hardware_only(false, Policy::Pinned));
+
+    let no_hw = || SurfaceSetupFailure::NoHardwareAdapter("tier 1 only".into());
+    assert_eq!(prepare_setup_error::<()>(true, no_hw(), |_| unreachable!()), PrepareResult::SoftwareDeferred);
+    assert_eq!(prepare_setup_error::<()>(false, no_hw(), |_| unreachable!()), PrepareResult::Failed("tier 1 only".into()));
+
+    let real = SurfaceSetupFailure::Error(SurfaceSetupError { kind: Failure::DeviceCreate, message: "boom".into() });
+    assert_eq!(prepare_setup_error::<()>(true, real, |e| format!("wrapped: {}", e.message)), PrepareResult::Failed("wrapped: boom".into()));
+
+    // Exhausted fallback preserves genuine hardware errors instead of collapsing them to NoHardwareAdapter.
+    use crate::render::surface_setup::fallback::exhausted_fallback_failure;
+    for kind in [Failure::ShaderRejected, Failure::SurfaceRefused, Failure::DeviceLost] {
+        let err = exhausted_fallback_failure(true, false, true, kind, "hw failed".into());
+        assert_eq!(err, SurfaceSetupFailure::Error(SurfaceSetupError { kind, message: "hw failed".into() }), "{kind:?}");
+        assert_eq!(prepare_setup_error::<()>(true, err, |e| e.message), PrepareResult::Failed("hw failed".into()), "{kind:?}");
+    }
+    assert_eq!(
+        exhausted_fallback_failure(true, false, false, Failure::DeviceCreate, "only warp".into()),
+        SurfaceSetupFailure::NoHardwareAdapter("only warp".into()),
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn degraded_paint_failure_reevaluates_escalation_for_actual_blocker() {
+    use super::{
+        CpuGpuState, NeedsGpuEscalation, NeedsGpuPaint, resolve_win32_needs_gpu_escalation,
+        win32_needs_gpu_decision,
+    };
+    use crate::gpu::fallback::Policy;
+    use crate::render::cpu_boot::NeedsGpu;
+    use crate::window::CpuFirst;
+
+    // LayerMask (degradable) followed by OutlineGlyph (non-degradable) under Auto + SoftwareDeferred:
+    // cached LayerMask decision is StayOnCpu on Windows, so failing degraded paint on OutlineGlyph
+    // must re-evaluate to EscalateAllowSoftware rather than reusing StayOnCpu.
+    for ready in [false, true] {
+        let cached = win32_needs_gpu_decision(
+            CpuFirst::Auto, Policy::Automatic, CpuGpuState::SoftwareDeferred, ready, NeedsGpu::LayerMask, || Some(false),
+        );
+        if cfg!(target_os = "windows") {
+            assert_eq!(cached.policy.paint, NeedsGpuPaint::PaintDegraded);
+            assert_eq!(cached.policy.escalation, NeedsGpuEscalation::StayOnCpu);
+        }
+        assert_eq!(
+            resolve_win32_needs_gpu_escalation(
+                Some((NeedsGpu::LayerMask, cached)),
+                CpuFirst::Auto, Policy::Automatic, CpuGpuState::SoftwareDeferred, ready, NeedsGpu::OutlineGlyph,
+            ),
+            NeedsGpuEscalation::EscalateAllowSoftware,
+            "Auto ready={ready}",
+        );
+        // Under CpuFirst::Only + Automatic, re-evaluating OutlineGlyph stays GpuUnavailable (never escalates).
+        let only_cached = win32_needs_gpu_decision(
+            CpuFirst::Only, Policy::Automatic, CpuGpuState::Waiting, ready, NeedsGpu::LayerMask, || Some(false),
+        );
+        assert_eq!(only_cached.policy.paint, NeedsGpuPaint::PaintDegraded);
+        assert_eq!(
+            resolve_win32_needs_gpu_escalation(
+                Some((NeedsGpu::LayerMask, only_cached)),
+                CpuFirst::Only, Policy::Automatic, CpuGpuState::Waiting, ready, NeedsGpu::OutlineGlyph,
+            ),
+            NeedsGpuEscalation::GpuUnavailable,
+            "Only ready={ready}",
+        );
     }
 }

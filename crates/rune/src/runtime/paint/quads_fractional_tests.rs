@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::{
     Color, Cx, El, Env, FontSmoothing, Runtime, ScrollSpec, Span, TextStyle, col, rich, text,
@@ -196,7 +198,7 @@ fn fractional_scales_padded_and_centered_text_hit_quads_and_match_uncached() {
             );
             cached.set_font_smoothing(mode);
             uncached.set_font_smoothing(mode);
-            uncached.paint.text_quads.set_limits(0, 0);
+            uncached.paint.text_quads.or_insert().set_limits(0, 0);
 
             cached.frame(0.0);
             uncached.frame(0.0);
@@ -227,7 +229,7 @@ fn fractional_scales_padded_and_centered_text_hit_quads_and_match_uncached() {
                         p.y = ny;
                         tx.instant();
                     });
-                    rt.paint.keep.off_once = true;
+                    rt.paint.keep.or_insert().off_once = true;
                     rt.frame((step as f64 + 1.0) / 120.0);
                 }
                 total_hits += cached.paint.quads_copied() - copies_before;
@@ -334,8 +336,8 @@ fn valid_axis_delta_and_boundary_guards_fail_closed() {
         "guard-band min_half_dist must fail closed"
     );
 
-    // Proven clearance admits scrolling across `Y = 0` when no visible glyph lands on exact
-    // `y0 == 0.0`, while failing closed if a visible glyph lands on exact `y0 == 0.0` (`±0.0`).
+    // Proven clearance admits scrolling across `Y = 0`, including when a visible glyph lands on
+    // exact `y0 == 0.0`, because `CachedQuads::to_inst` canonicalizes `-0.0` to `+0.0`.
     let cross_glyph = make_glyph(
         [10.0, 15.0, 8.0, 12.0],
         [1.0; 4],
@@ -358,10 +360,19 @@ fn valid_axis_delta_and_boundary_guards_fail_closed() {
         .get(NodeId(3), 0, layout_id, 9, [10.2, -9.8], clip, 1.0, 1.0)
         .expect("proven clearance crossing Y=0 away from exact y0==0 must hit");
     assert_eq!(cross_hit.delta, [0.0, -20.0]);
-    assert!(
-        tq.get(NodeId(3), 0, layout_id, 9, [10.2, -4.8], clip, 1.0, 1.0)
-            .is_none(),
-        "visible glyph landing on exact y0 == 0.0 must fail closed to preserve ±0.0 sign bits"
+    let zero_hit = tq
+        .get(NodeId(3), 0, layout_id, 9, [10.2, -4.8], clip, 1.0, 1.0)
+        .expect("visible glyph landing on exact y0 == 0.0 must hit and canonicalize to +0.0");
+    assert_eq!(zero_hit.delta, [0.0, -15.0]);
+    let mut emitted = Vec::new();
+    let mut cycles = crate::runtime::paint::keep::cycle::CyclePaint::default();
+    zero_hit.emit_into(&mut emitted, &mut cycles, clip, [0; 4]);
+    assert_eq!(emitted.len(), 1);
+    assert_eq!(emitted[0].rect[1], 0.0);
+    assert_ne!(
+        emitted[0].rect[1].to_bits(),
+        (-0.0f32).to_bits(),
+        "visible glyph landing on exact y0 == 0.0 must emit +0.0 sign bits"
     );
 
     // Exact boundary checks for `y_half_dist` and `x_half_dist`.
@@ -432,7 +443,7 @@ fn valid_axis_delta_and_boundary_guards_fail_closed() {
         .unwrap()
         .items()
         .find_map(|it| match it {
-            parley::PositionedLayoutItem::GlyphRun(gr) => Some(gr.baseline()),
+            crate::text::PositionedItem::GlyphRun(gr) => Some(gr.baseline()),
             _ => None,
         })
         .unwrap();
@@ -441,7 +452,7 @@ fn valid_axis_delta_and_boundary_guards_fail_closed() {
     let y0_pt = target_y_px / scale;
     let mut cached = Runtime::new(y0_pt, y_view, (300.0, 260.0), Env::new(true, scale));
     let mut uncached = Runtime::new(y0_pt, y_view, (300.0, 260.0), Env::new(true, scale));
-    uncached.paint.text_quads.set_limits(0, 0);
+    uncached.paint.text_quads.or_insert().set_limits(0, 0);
     cached.frame(0.0);
     uncached.frame(0.0);
     assert_eq!(instance_bytes(&cached), instance_bytes(&uncached));
@@ -453,7 +464,7 @@ fn valid_axis_delta_and_boundary_guards_fail_closed() {
                 *y = ny_pt;
                 tx.instant();
             });
-            rt.paint.keep.off_once = true;
+            rt.paint.keep.or_insert().off_once = true;
             rt.frame((step as f64 + 1.0) / 120.0);
         }
         assert_eq!(
@@ -517,7 +528,7 @@ fn partially_clipped_code_block_up_to_64_lines_hits_quads_across_scroll() {
         // 48-line block (<= 64): whole-piece cache survives vis_lines shifts across scroll steps.
         let mut cached = Runtime::with_text(48usize, code_view, (380.0, 200.0), Env::new(true, scale), make_text());
         let mut uncached = Runtime::with_text(48usize, code_view, (380.0, 200.0), Env::new(true, scale), make_text());
-        uncached.paint.text_quads.set_limits(0, 0);
+        uncached.paint.text_quads.or_insert().set_limits(0, 0);
 
         for r in [&mut cached, &mut uncached] {
             r.set_font_smoothing(FontSmoothing::WindfoilChromium);
@@ -529,7 +540,7 @@ fn partially_clipped_code_block_up_to_64_lines_hits_quads_across_scroll() {
                 }
             }
         }
-        assert!(!uncached.paint.text_quads.is_enabled());
+        assert!(!uncached.paint.text_quads.or_init().is_enabled());
         assert_instances_draw_bits_eq(
             &cached,
             &uncached,
@@ -545,7 +556,7 @@ fn partially_clipped_code_block_up_to_64_lines_hits_quads_across_scroll() {
             let copies_before = cached.paint.quads_copied();
             for r in [&mut cached, &mut uncached] {
                 r.wheel(100.0, 60.0, step_pt);
-                r.paint.keep.off_once = true;
+                r.paint.keep.or_insert().off_once = true;
                 r.frame(1.0 / 120.0);
             }
             hits += cached.paint.quads_copied() - copies_before;
@@ -554,6 +565,15 @@ fn partially_clipped_code_block_up_to_64_lines_hits_quads_across_scroll() {
                 &uncached,
                 &format!("48-line scale={scale} step={step}"),
             );
+            for (idx, inst) in cached.instances.iter().enumerate() {
+                if inst.kind() == Some(crate::render::Kind::Glyph) && inst.rect[1] == 0.0 {
+                    assert_eq!(
+                        inst.rect[1].to_bits(),
+                        0.0f32.to_bits(),
+                        "48-line scale={scale} step={step} inst[{idx}]: rect[1] == 0.0 must be +0.0"
+                    );
+                }
+            }
             assert_eq!(cached.stats.glyphs, uncached.stats.glyphs);
         }
         assert!(
@@ -584,13 +604,13 @@ fn partially_clipped_code_block_up_to_64_lines_hits_quads_across_scroll() {
         r.set_outline_gliding(false);
         r.set_wheel_glide(false);
     }
-    uncached72.paint.text_quads.set_limits(0, 0);
+    uncached72.paint.text_quads.or_insert().set_limits(0, 0);
     cached72.frame(0.0);
     uncached72.frame(0.0);
     for step in 0..6 {
         for r in [&mut cached72, &mut uncached72] {
             r.wheel(100.0, 60.0, -20.0 / 1.8);
-            r.paint.keep.off_once = true;
+            r.paint.keep.or_insert().off_once = true;
             r.frame(1.0 / 120.0);
         }
         assert_eq!(
@@ -715,12 +735,12 @@ fn reusable_side_buffers_and_scratch_avoid_realloc_and_trim_on_rest() {
     );
     rt.frame(0.0);
     assert!(
-        rt.paint.text_quads.scratch_caps().1 > 0,
+        rt.paint.text_quads.or_init().scratch_caps().1 > 0,
         "multi-paragraph ColorSpans populate reusable piece_color_scratch"
     );
     rt.rest();
     assert_eq!(
-        rt.paint.text_quads.scratch_caps(),
+        rt.paint.text_quads.or_init().scratch_caps(),
         (0, 0),
         "Runtime::rest() drops TextQuads scratch buffers"
     );

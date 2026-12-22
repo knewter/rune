@@ -8,10 +8,11 @@ use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use serde_json::{Map, Value, json};
+use rune_json::{JsonError, Value};
 
 use crate::CliError;
 use crate::args::{InspectMcpArgs, error_fmt};
+use crate::json::{get_or_null, json, obj_get, obj_set, parse_str, sorted_object, write_line};
 
 pub use catalog::{map_mcp_tool_to_method, mcp_tool_catalog};
 
@@ -27,7 +28,7 @@ const MAX_SCRIPT_SECS: f64 = 86_400.0;
 pub(crate) const MAX_WAIT_TIMEOUT_S: f64 = 300.0;
 
 /// Platform `sockaddr_un.sun_path` byte limit (excluding trailing NUL), mirroring
-/// `crates/rune/src/tooling/inspect_socket/transport.rs`.
+/// `crates/rune-devtools/src/tooling/inspect_socket/transport.rs`.
 pub const UNIX_SUN_PATH_MAX: usize = if cfg!(any(
     target_vendor = "apple",
     target_os = "freebsd",
@@ -77,7 +78,7 @@ pub fn rpc_read_timeout(request: &Value) -> Duration {
 }
 
 /// Validates and normalizes a Windows local named-pipe path (`\\.\pipe\<name>`), mirroring
-/// `crates/rune/src/tooling/inspect_socket.rs::normalize_windows_pipe_name`.
+/// `crates/rune-devtools/src/tooling/inspect_socket.rs::normalize_windows_pipe_name`.
 pub fn normalize_windows_pipe_name(raw: &str) -> Result<String, String> {
     if raw.is_empty() {
         return Err("Windows named pipe path must not be empty".into());
@@ -142,12 +143,12 @@ fn message_fmt(args: std::fmt::Arguments<'_>) -> String {
 /// Groups a multi-step `events` array into ordered timestamp buckets when `awaitFrame` is enabled
 /// and events carry at least two distinct finite `"t"` values. Returns `None` when the request
 /// should be forwarded as a single atomic `input` RPC call.
-fn split_paced_input_buckets(params: &Map<String, Value>) -> Option<Vec<Vec<Value>>> {
-    match params.get("awaitFrame") {
+fn split_paced_input_buckets(params: &[(String, Value)]) -> Option<Vec<Vec<Value>>> {
+    match obj_get(params, "awaitFrame") {
         None | Some(Value::Null) | Some(Value::Bool(true)) => {}
         _ => return None,
     }
-    if let Some(t) = params.get("timeout")
+    if let Some(t) = obj_get(params, "timeout")
         && !t.is_null()
         && !t
             .as_f64()
@@ -155,7 +156,7 @@ fn split_paced_input_buckets(params: &Map<String, Value>) -> Option<Vec<Vec<Valu
     {
         return None;
     }
-    let events = params.get("events")?.as_array()?;
+    let events = obj_get(params, "events")?.as_array()?;
     if events.len() < 2 {
         return None;
     }
@@ -183,7 +184,9 @@ fn split_paced_input_buckets(params: &Map<String, Value>) -> Option<Vec<Vec<Valu
         return None;
     }
 
-    tagged.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    rune_core::sort::small_sort_unstable_by(&mut tagged, |a, b| {
+        a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)).is_lt()
+    });
 
     let buckets: Vec<Vec<Value>> = tagged
         .chunk_by(|a, b| a.0.to_bits() == b.0.to_bits())
@@ -195,9 +198,19 @@ fn split_paced_input_buckets(params: &Map<String, Value>) -> Option<Vec<Vec<Valu
 /// Forwards an `input` JSON-RPC call through `forward`, automatically pacing multi-step `events`
 /// arrays across presented frames whenever events specify distinct `"t"` timestamps and
 /// `awaitFrame` is not `false`.
+#[inline]
 pub fn forward_input_rpc(
     params: &Value,
-    mut forward: impl FnMut(&Value) -> Result<Value, CliError>,
+    forward: impl FnMut(&Value) -> Result<Value, CliError>,
+) -> Result<Value, CliError> {
+    let mut forward = forward;
+    forward_input_rpc_dyn(params, &mut forward)
+}
+
+#[inline(never)]
+fn forward_input_rpc_dyn(
+    params: &Value,
+    forward: &mut dyn FnMut(&Value) -> Result<Value, CliError>,
 ) -> Result<Value, CliError> {
     let paced = params
         .as_object()
@@ -206,8 +219,8 @@ pub fn forward_input_rpc(
         return forward(&inspect_rpc("input", params.clone()));
     };
 
-    let window = obj.get("window").cloned();
-    let total_timeout = obj.get("timeout").and_then(Value::as_f64);
+    let window = obj_get(obj, "window").cloned();
+    let total_timeout = obj_get(obj, "timeout").and_then(Value::as_f64);
     #[allow(clippy::disallowed_methods)] // rune-cli is native-only and intentionally avoids rune-core
     let started = Instant::now();
     let step_count = buckets.len();
@@ -215,17 +228,18 @@ pub fn forward_input_rpc(
     let mut last_resp: Option<Value> = None;
 
     for bucket in buckets {
-        let mut step_params = Map::new();
+        let mut step_params = vec![
+            ("events".into(), Value::Array(bucket)),
+            ("awaitFrame".into(), Value::Bool(true)),
+        ];
         if let Some(w) = &window {
-            step_params.insert("window".into(), w.clone());
+            step_params.push(("window".into(), w.clone()));
         }
-        step_params.insert("events".into(), Value::Array(bucket));
-        step_params.insert("awaitFrame".into(), Value::Bool(true));
         if let Some(limit) = total_timeout {
             let remaining = (limit - started.elapsed().as_secs_f64()).max(0.0);
-            step_params.insert("timeout".into(), json!(remaining));
+            step_params.push(("timeout".into(), json!(remaining)));
         }
-        let resp = forward(&inspect_rpc("input", Value::Object(step_params)))?;
+        let resp = forward(&inspect_rpc("input", sorted_object(step_params)))?;
         if resp.get("error").is_some() {
             return Ok(resp);
         }
@@ -240,8 +254,8 @@ pub fn forward_input_rpc(
 
     let mut final_resp = last_resp.unwrap_or_else(|| json!({ "jsonrpc": "2.0", "id": 1, "result": {} }));
     if let Some(res) = final_resp.get_mut("result").and_then(Value::as_object_mut) {
-        res.insert("dispatched".into(), json!(total_dispatched));
-        res.insert("steps".into(), json!(step_count));
+        obj_set(res, "dispatched", json!(total_dispatched));
+        obj_set(res, "steps", json!(step_count));
     }
     Ok(final_resp)
 }
@@ -274,7 +288,8 @@ fn line_too_long(limit: usize) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("line exceeds {limit}-byte limit"))
 }
 
-fn read_line_bounded<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Option<String>> {
+#[inline(never)]
+fn read_line_bounded(reader: &mut dyn BufRead, limit: usize) -> io::Result<Option<String>> {
     let mut buf = Vec::new();
     loop {
         let chunk = reader.fill_buf()?;
@@ -303,15 +318,52 @@ fn read_line_bounded<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Opt
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 line"))
 }
 
-fn write_json_line<W: Write>(writer: &mut BufWriter<W>, value: &Value) -> io::Result<()> {
-    serde_json::to_writer(&mut *writer, value)?;
-    writer.write_all(b"\n")?;
-    writer.flush()
+fn write_json_line(writer: &mut dyn Write, value: &Value) -> io::Result<()> {
+    write_line(writer, value, false)
+}
+
+/// Blocks until a Windows named-pipe instance becomes available or `rem` elapses.
+///
+/// Returns `true` when the caller should retry opening the pipe, or `false` once `WaitNamedPipeW`
+/// reports `ERROR_SEM_TIMEOUT`.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn wait_named_pipe(wide_name: &[u16], rem: Duration) -> bool {
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_SEM_TIMEOUT: i32 = 121;
+    const FALLBACK_SLEEP: Duration = Duration::from_millis(20);
+    // Clamp into `[1, u32::MAX - 1]` so `0` (`NMPWAIT_USE_DEFAULT_WAIT`) and
+    // `u32::MAX` (`NMPWAIT_WAIT_FOREVER`) are never passed to `WaitNamedPipeW`.
+    const MAX_WAIT_MS: u128 = (u32::MAX - 1) as u128;
+    unsafe extern "system" {
+        fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
+    }
+
+    let timeout_ms = rem.as_millis().clamp(1, MAX_WAIT_MS) as u32;
+    // SAFETY: `wide_name` is a valid, aligned, NUL-terminated UTF-16 string (constructed with a
+    // trailing `0` in `send_inspect_rpc`) alive for the duration of the `WaitNamedPipeW` call.
+    if unsafe { WaitNamedPipeW(wide_name.as_ptr(), timeout_ms) } != 0 {
+        return true;
+    }
+    match io::Error::last_os_error().raw_os_error() {
+        Some(ERROR_SEM_TIMEOUT) => false,
+        // Pipe closed or briefly absent between server instances; a capped sleep matches the prior
+        // 20 ms cadence and lets the next `open` surface `ERROR_FILE_NOT_FOUND` directly.
+        Some(ERROR_FILE_NOT_FOUND) => {
+            std::thread::sleep(FALLBACK_SLEEP.min(rem));
+            true
+        }
+        // Any other unexpected error: cap with the same sleep so retries cannot busy-spin.
+        _ => {
+            std::thread::sleep(FALLBACK_SLEEP.min(rem));
+            true
+        }
+    }
 }
 
 #[cold]
 #[inline(never)]
-fn invalid_rpc_reply(e: serde_json::Error) -> CliError {
+fn invalid_rpc_reply(e: JsonError) -> CliError {
     CliError::new(format!("invalid JSON-RPC reply: {e}"))
 }
 
@@ -352,7 +404,7 @@ fn send_inspect_rpc_loopback_tcp(addr_str: &str, request: &Value) -> Result<Valu
     let line = read_line_bounded(&mut reader, MAX_RPC_REPLY_BYTES)
         .map_err(|e| error_fmt(format_args!("failed to read reply from tcp://{addr}: {e}")))?
         .ok_or_else(|| CliError::new("inspector socket closed before replying"))?;
-    serde_json::from_str(&line).map_err(invalid_rpc_reply)
+    parse_str(&line).map_err(invalid_rpc_reply)
 }
 
 /// Sends one newline-delimited JSON-RPC 2.0 request to a local `rune-inspect` socket, Windows
@@ -385,27 +437,33 @@ pub fn send_inspect_rpc(socket: &Path, request: &Value) -> Result<Value, CliErro
         let line = read_line_bounded(&mut reader, MAX_RPC_REPLY_BYTES)
             .map_err(|e| error_fmt(format_args!("failed to read reply: {e}")))?
             .ok_or_else(|| CliError::new("inspector socket closed before replying"))?;
-        serde_json::from_str(&line).map_err(invalid_rpc_reply)
+        parse_str(&line).map_err(invalid_rpc_reply)
     }
 
     #[cfg(windows)]
     {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
         use std::os::windows::fs::OpenOptionsExt;
 
         // Prevent a named-pipe server from impersonating the CLI client's token.
         const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
         const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
         const ERROR_PIPE_BUSY: i32 = 231;
-        const MAX_BUSY_RETRIES: u32 = 10;
+        const BUSY_WAIT_TIMEOUT: Duration = Duration::from_millis(200);
 
         let raw = socket
             .to_str()
             .ok_or_else(|| CliError::usage("Windows named pipe path must be valid UTF-8"))?;
         let normalized = normalize_windows_pipe_name(raw).map_err(CliError::usage)?;
+        let wide: Vec<u16> = OsStr::new(&normalized)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
 
-        // Synchronous `std::fs::File` avoids pulling `windows-sys` into `rune-cli`; retry briefly
-        // on `ERROR_PIPE_BUSY` across concurrent client handoffs.
-        let mut attempt = 0u32;
+        // Synchronous `std::fs::File` avoids pulling `windows-sys` into `rune-cli`; block on
+        // `WaitNamedPipeW` across concurrent client handoffs instead of sleeping in a poll loop.
+        let started = rune_core::time::now();
         let mut pipe = loop {
             match std::fs::OpenOptions::new()
                 .read(true)
@@ -414,13 +472,15 @@ pub fn send_inspect_rpc(socket: &Path, request: &Value) -> Result<Value, CliErro
                 .open(&normalized)
             {
                 Ok(f) => break f,
-                Err(e)
-                    if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempt < MAX_BUSY_RETRIES =>
-                {
-                    attempt += 1;
-                    std::thread::sleep(Duration::from_millis(20));
-                }
                 Err(e) => {
+                    if e.raw_os_error() == Some(ERROR_PIPE_BUSY) {
+                        let rem = BUSY_WAIT_TIMEOUT.saturating_sub(
+                            rune_core::time::now().saturating_duration_since(started),
+                        );
+                        if !rem.is_zero() && wait_named_pipe(&wide, rem) {
+                            continue;
+                        }
+                    }
                     return Err(error_fmt(format_args!(
                         "failed to open pipe {normalized}: {e}"
                     )));
@@ -436,7 +496,7 @@ pub fn send_inspect_rpc(socket: &Path, request: &Value) -> Result<Value, CliErro
         let line = read_line_bounded(&mut reader, MAX_RPC_REPLY_BYTES)
             .map_err(|e| error_fmt(format_args!("failed to read pipe reply: {e}")))?
             .ok_or_else(|| CliError::new("inspector pipe closed before replying"))?;
-        serde_json::from_str(&line).map_err(invalid_rpc_reply)
+        parse_str(&line).map_err(invalid_rpc_reply)
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -450,9 +510,19 @@ pub fn send_inspect_rpc(socket: &Path, request: &Value) -> Result<Value, CliErro
 
 /// Handles one parsed MCP JSON-RPC request using `forward` for `tools/call`.
 /// Returns `None` for notifications that require no reply.
+#[inline]
 pub fn handle_mcp_request(
     req: &Value,
-    mut forward: impl FnMut(&Value) -> Result<Value, CliError>,
+    forward: impl FnMut(&Value) -> Result<Value, CliError>,
+) -> Option<Value> {
+    let mut forward = forward;
+    handle_mcp_request_dyn(req, &mut forward)
+}
+
+#[inline(never)]
+fn handle_mcp_request_dyn(
+    req: &Value,
+    forward: &mut dyn FnMut(&Value) -> Result<Value, CliError>,
 ) -> Option<Value> {
     if !req.is_object() {
         let message = "request must be a JSON object";
@@ -479,7 +549,7 @@ pub fn handle_mcp_request(
         "ping" => Some(mcp_result(id_val, json!({}))),
         "tools/list" => Some(mcp_result(id_val, mcp_tool_catalog())),
         "tools/call" => {
-            let params = &req["params"];
+            let params = get_or_null(req, "params");
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 let message = "tools/call requires string \"name\"";
                 return Some(mcp_error(id_val, -32602, message));
@@ -496,7 +566,7 @@ pub fn handle_mcp_request(
                 }
             };
             let outcome = if rpc_method == "input" {
-                forward_input_rpc(&args, &mut forward)
+                forward_input_rpc_dyn(&args, forward)
             } else {
                 forward(&inspect_rpc(rpc_method, args))
             };
@@ -504,11 +574,11 @@ pub fn handle_mcp_request(
                 Ok(resp) => {
                     let is_err = resp.get("error").is_some();
                     let body = if is_err {
-                        &resp["error"]
+                        get_or_null(&resp, "error")
                     } else {
-                        &resp["result"]
+                        get_or_null(&resp, "result")
                     };
-                    let text = serde_json::to_string_pretty(body).unwrap_or_else(|_| "{}".into());
+                    let text = rune_json::to_string_pretty(body).unwrap_or_else(|_| "{}".into());
                     (text, is_err)
                 }
                 Err(err) => (err.message, true),
@@ -539,7 +609,7 @@ pub fn run(opts: &InspectMcpArgs) -> Result<(), CliError> {
         if trimmed.is_empty() {
             continue;
         }
-        let req: Value = match serde_json::from_str(trimmed) {
+        let req: Value = match parse_str(trimmed) {
             Ok(v) => v,
             Err(err) => {
                 let resp = mcp_error_fmt(Value::Null, -32700, format_args!("parse error: {err}"));

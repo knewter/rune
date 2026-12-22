@@ -94,13 +94,13 @@ pub const fn decide(policy: Policy, failure: Failure) -> Decision {
 }
 
 /// `PowerPreference::LowPower`'s order; a software adapter (`Cpu`, e.g. WARP or llvmpipe) is last.
-pub const fn power_rank(device: wgpu::DeviceType) -> u8 {
+pub const fn power_rank(device: crate::DeviceType) -> u8 {
     match device {
-        wgpu::DeviceType::IntegratedGpu => 0,
-        wgpu::DeviceType::DiscreteGpu => 1,
-        wgpu::DeviceType::VirtualGpu => 2,
-        wgpu::DeviceType::Other => 3,
-        wgpu::DeviceType::Cpu => 4,
+        crate::DeviceType::IntegratedGpu => 0,
+        crate::DeviceType::DiscreteGpu => 1,
+        crate::DeviceType::VirtualGpu => 2,
+        crate::DeviceType::Other => 3,
+        crate::DeviceType::Cpu => 4,
     }
 }
 
@@ -118,14 +118,14 @@ const SOFTWARE_GL_TOKENS: &[&str] = &[
 
 /// Whether an adapter described by `(backend, device_type, name)` is a software/CPU rasterizer.
 pub fn is_software_adapter_fields(
-    backend: wgpu::Backend,
-    device_type: wgpu::DeviceType,
+    backend: crate::Backend,
+    device_type: crate::DeviceType,
     name: &str,
 ) -> bool {
-    if device_type == wgpu::DeviceType::Cpu {
+    if device_type == crate::DeviceType::Cpu {
         return true;
     }
-    if backend == wgpu::Backend::Gl {
+    if backend == crate::Backend::Gl {
         // The tokens are lowercase ASCII, so an ASCII-case-insensitive byte window matches exactly
         // what `to_ascii_lowercase().contains(token)` did, without copying the name.
         let name = name.as_bytes();
@@ -139,61 +139,89 @@ pub fn is_software_adapter_fields(
 
 /// Whether `info` describes a software/CPU rasterizer (`DeviceType::Cpu`, or a GL/GLES renderer
 /// string naming a known Mesa/SwiftShader software rasterizer).
-pub fn is_software_adapter(info: &wgpu::AdapterInfo) -> bool {
+pub fn is_software_adapter(info: &crate::AdapterInfo) -> bool {
     is_software_adapter_fields(info.backend, info.device_type, &info.name)
 }
 
 /// Backend preference order: primary native GPU APIs (`Vulkan`, `Metal`, `Dx12`,
 /// `BrowserWebGpu`) strictly ahead of OpenGL/GLES (`Gl`), and `Noop` last.
-pub const fn backend_rank(backend: wgpu::Backend) -> u8 {
+pub const fn backend_rank(backend: crate::Backend) -> u8 {
     match backend {
-        wgpu::Backend::Vulkan
-        | wgpu::Backend::Metal
-        | wgpu::Backend::Dx12
-        | wgpu::Backend::BrowserWebGpu => 0,
-        wgpu::Backend::Gl => 1,
-        wgpu::Backend::Noop => 2,
+        crate::Backend::Vulkan
+        | crate::Backend::Metal
+        | crate::Backend::Dx12
+        | crate::Backend::BrowserWebGpu => 0,
+        crate::Backend::Gl => 1,
+        crate::Backend::Noop => 2,
     }
 }
 
 /// Priority tuple for picking among usable adapters when multiple backends (such as Vulkan and
 /// OpenGL/GLES on Linux) coexist on one `wgpu::Instance`:
-/// 1. Hardware adapters strictly ahead of software/CPU rasterizers.
+/// 1. Healthy hardware adapters strictly ahead of auto-deferred NVIDIA Kepler `NVK` and software/CPU rasterizers.
 /// 2. Primary GPU backends (e.g. Vulkan) strictly ahead of OpenGL/GLES (`Gl`), and `Noop` last:
 ///    hardware Vulkan > hardware GL/GLES > software Vulkan (`lavapipe`) > software GL (`llvmpipe`).
 /// 3. Device type order matching `power`, then enumeration order.
 pub fn adapter_rank_key(
-    info: &wgpu::AdapterInfo,
-    power: wgpu::PowerPreference,
+    info: &crate::AdapterInfo,
+    power: crate::PowerPreference,
     index: usize,
 ) -> (bool, u8, u8, usize) {
-    let is_software = is_software_adapter(info);
+    let is_software = adapter_tier(info) != 0;
     let backend = backend_rank(info.backend);
     let device = match power {
-        wgpu::PowerPreference::LowPower => power_rank(info.device_type),
-        wgpu::PowerPreference::HighPerformance => match info.device_type {
-            wgpu::DeviceType::DiscreteGpu => 0,
-            wgpu::DeviceType::IntegratedGpu => 1,
-            wgpu::DeviceType::VirtualGpu => 2,
-            wgpu::DeviceType::Other => 3,
-            wgpu::DeviceType::Cpu => 4,
+        crate::PowerPreference::LowPower => power_rank(info.device_type),
+        crate::PowerPreference::HighPerformance => match info.device_type {
+            crate::DeviceType::DiscreteGpu => 0,
+            crate::DeviceType::IntegratedGpu => 1,
+            crate::DeviceType::VirtualGpu => 2,
+            crate::DeviceType::Other => 3,
+            crate::DeviceType::Cpu => 4,
         },
-        wgpu::PowerPreference::None => 0,
+        crate::PowerPreference::None => 0,
     };
     (is_software, backend, device, index)
 }
 
-/// Picks the highest-ranked usable adapter in `adapters` according to [`adapter_rank_key`].
-pub fn pick_best_adapter(
-    power: wgpu::PowerPreference,
-    adapters: &[(wgpu::AdapterInfo, bool)],
+/// Coarse adapter tier: healthy hardware (`0`) < auto-deferred Kepler `NVK` (`1`) < software (`2`).
+fn adapter_tier(info: &crate::AdapterInfo) -> u8 {
+    #[cfg(not(target_arch = "wasm32"))]
+    let is_sw = crate::pick::is_software_info(info);
+    #[cfg(target_arch = "wasm32")]
+    let is_sw = is_software_adapter(info);
+    if is_sw {
+        2
+    } else if crate::present_policy::is_nvidia_kepler_nvk(info) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Like [`pick_best_adapter`], dropping adapters where `allow(info)` is `false` before ranking.
+pub(crate) fn pick_best_adapter_filtered(
+    power: crate::PowerPreference,
+    adapters: &[(crate::AdapterInfo, bool)],
+    mut allow: impl FnMut(&crate::AdapterInfo) -> bool,
 ) -> Option<usize> {
     adapters
         .iter()
         .enumerate()
-        .filter(|(_, (_, usable))| *usable)
-        .min_by_key(|(index, (info, _))| adapter_rank_key(info, power, *index))
+        .filter(|(_, (info, usable))| *usable && allow(info))
+        .min_by_key(|(index, (info, _))| {
+            let (_, backend, device, idx) = adapter_rank_key(info, power, *index);
+            (adapter_tier(info), backend, device, idx)
+        })
         .map(|(index, _)| index)
+}
+
+/// Picks the highest-ranked usable adapter in `adapters`, keeping healthy hardware ahead of
+/// auto-deferred NVIDIA Kepler `NVK` and software adapters even under `PowerPreference::None`.
+pub fn pick_best_adapter(
+    power: crate::PowerPreference,
+    adapters: &[(crate::AdapterInfo, bool)],
+) -> Option<usize> {
+    pick_best_adapter_filtered(power, adapters, |_| true)
 }
 
 /// Result of a Vulkan-first adapter probe with lazy Linux GL/GLES fallback ([`pick_with_lazy_gl`]).
@@ -254,11 +282,11 @@ pub fn pick_with_lazy_gl<T, E>(
 /// backends already initialized on `instance` (never loading `libEGL` on a Vulkan-only instance).
 #[cfg(target_os = "linux")]
 pub(crate) fn pick_linux_ranked(
-    instance: &wgpu::Instance,
-    surface: Option<&wgpu::Surface<'_>>,
-    power_preference: wgpu::PowerPreference,
-) -> Option<wgpu::Adapter> {
-    let mut adapters = rune_core::task::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+    instance: &crate::Instance,
+    surface: Option<&crate::Surface<'_>>,
+    power_preference: crate::PowerPreference,
+) -> Option<crate::Adapter> {
+    let mut adapters = rune_core::task::block_on(instance.enumerate_adapters(crate::Backends::all()));
     let infos: Vec<_> = adapters
         .iter()
         .map(|a| (a.get_info(), surface.is_none_or(|s| a.is_surface_supported(s))))
@@ -271,8 +299,8 @@ pub(crate) fn pick_linux_ranked(
 pub struct Candidate {
     pub index: usize,
     pub name: String,
-    pub backend: wgpu::Backend,
-    pub device_type: wgpu::DeviceType,
+    pub backend: crate::Backend,
+    pub device_type: crate::DeviceType,
     pub vendor: u32,
     pub device: u32,
     pub pci: String,
@@ -283,7 +311,7 @@ pub struct Candidate {
 impl Candidate {
     pub fn from_info(
         index: usize,
-        info: &wgpu::AdapterInfo,
+        info: &crate::AdapterInfo,
         surface_supported: bool,
         translucent: bool,
     ) -> Self {
@@ -370,7 +398,7 @@ pub fn order_fallbacks(
             )
         })
         .collect();
-    keyed.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut keyed, |a, b| a < b);
     keyed.into_iter().map(|key| key.6).collect()
 }
 

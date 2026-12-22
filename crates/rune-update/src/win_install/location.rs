@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use super::product::ProductSpec;
 use super::scheme::same_path;
-use super::{default_root, folders, installed_root, process, registry};
+use super::{default_root, folders, process, registry};
 
 /// Validated per-user installation root.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,19 +20,28 @@ pub struct InstallLocation {
 impl InstallLocation {
     /// Resolves and validates the target install directory for `spec`.
     pub fn resolve(spec: &ProductSpec, dir: Option<&Path>) -> Result<Self, String> {
+        Self::resolve_under(registry::UNINSTALL_KEY, spec, dir)
+    }
+
+    /// Resolves and validates the target install directory for `spec` using an explicit `HKCU`
+    /// uninstall base key (used by isolated tests).
+    pub(crate) fn resolve_under(
+        uninstall_base: &str,
+        spec: &ProductSpec,
+        dir: Option<&Path>,
+    ) -> Result<Self, String> {
         let default = default_root(spec);
-        let registered = installed_root(spec)
+        let registered = registry::entry_root_under(uninstall_base, &spec.app_id)
             .filter(|root| root.is_absolute() && root.join(&spec.exe).is_file());
         let target = dir
             .or(registered.as_deref())
             .or(default.as_deref())
             .ok_or_else(|| "no folder to install in".to_owned())?;
         let root = checked_path_for(spec, target)?;
-        if owned_by_other_channel(spec, &root) {
+        if let Some(owner) = owned_by_other_install_under(uninstall_base, spec, &root) {
             return Err(format!(
-                "{} belongs to another {} install.",
-                root.display(),
-                spec.name
+                "{} belongs to another registered install ({owner}).",
+                root.display()
             ));
         }
         check_install_contents(spec, &root)?;
@@ -41,12 +50,20 @@ impl InstallLocation {
 
     /// Re-validates path safety and channel ownership immediately before closing/swapping.
     pub fn revalidate(&self, spec: &ProductSpec) -> Result<(), String> {
+        self.revalidate_under(registry::UNINSTALL_KEY, spec)
+    }
+
+    /// Re-validates path safety and channel ownership under an explicit `HKCU` uninstall base key.
+    pub(crate) fn revalidate_under(
+        &self,
+        uninstall_base: &str,
+        spec: &ProductSpec,
+    ) -> Result<(), String> {
         let root = checked_path_for(spec, &self.root)?;
-        if owned_by_other_channel(spec, &root) {
+        if let Some(owner) = owned_by_other_install_under(uninstall_base, spec, &root) {
             return Err(format!(
-                "{} belongs to another {} install.",
-                root.display(),
-                spec.name
+                "{} belongs to another registered install ({owner}).",
+                root.display()
             ));
         }
         check_install_contents(spec, &root)
@@ -99,18 +116,35 @@ pub(crate) fn check_install_contents(spec: &ProductSpec, root: &Path) -> Result<
     Ok(())
 }
 
-fn owned_by_other_channel(spec: &ProductSpec, root: &Path) -> bool {
-    registry::other_entries(spec).into_iter().any(|id| {
-        let Some(loc) = registry::entry_root(&id) else {
-            return false;
-        };
-        let actual = physical(&loc).ok();
-        let live = loc.join(&spec.exe).is_file()
-            || actual
-                .as_deref()
-                .is_some_and(|dir| dir.join(&spec.exe).is_file());
-        live && overlaps_path(&loc, actual.as_deref(), root)
-    })
+/// Returns the owning uninstall key name when any *other* live registered app install (including
+/// unaffiliated `.test`/`.beta` channels or unrelated IDs, independent of [`ProductSpec`] family
+/// discovery) overlaps `root`.
+fn owned_by_other_install_under(
+    uninstall_base: &str,
+    spec: &ProductSpec,
+    root: &Path,
+) -> Option<String> {
+    registry::all_other_entries_under(uninstall_base, &spec.app_id)
+        .into_iter()
+        .find_map(|(id, loc, entry_exe)| {
+            let actual = physical(&loc).ok();
+            if !overlaps_path(&loc, actual.as_deref(), root) {
+                return None;
+            }
+            let has_live_marker = |dir: &Path| {
+                (!spec.exe.is_empty() && dir.join(&spec.exe).is_file())
+                    || spec
+                        .allowed_existing_exes
+                        .iter()
+                        .any(|exe| !exe.is_empty() && dir.join(exe).is_file())
+                    || entry_exe
+                        .as_deref()
+                        .is_some_and(|exe| !exe.is_empty() && dir.join(exe).is_file())
+                    || dir.join(super::receipt::RECEIPT).is_file()
+            };
+            let live = has_live_marker(&loc) || actual.as_deref().is_some_and(has_live_marker);
+            live.then_some(id)
+        })
 }
 
 fn has_unsafe_components(path: &Path) -> bool {
@@ -177,7 +211,7 @@ pub fn checked_path(raw: &Path) -> Result<PathBuf, String> {
         return Err(bad());
     }
     if std::fs::symlink_metadata(&path).is_ok_and(|m| {
-        m.file_attributes() & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0
+        m.file_attributes() & rune_win32::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
             != 0
     }) {
         return Err(bad());
@@ -274,19 +308,105 @@ mod tests {
         let dir = sb.join("InstallDir");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("legacy-myapp.exe"), b"MZ").unwrap();
+        let expected_dir = super::physical(&dir).expect("physical InstallDir");
         assert_eq!(
             InstallLocation::resolve(&spec, Some(&dir)).unwrap().root(),
-            dir.as_path()
+            expected_dir.as_path()
         );
-        let json = serde_json::json!({
+        let json = rune_json::json!({
             "app": "myapp",
             "artifact": "desktop",
             "channel": "stable",
             "method": "direct",
-            "root": dir.to_string_lossy(),
+            "root": dir.to_string_lossy().into_owned(),
         });
-        std::fs::write(dir.join(RECEIPT), json.to_string()).unwrap();
+        std::fs::write(dir.join(RECEIPT), rune_json::to_vec(&json).unwrap()).unwrap();
         assert!(has_receipt(&spec, &dir));
         std::fs::remove_dir_all(&sb).ok();
+    }
+
+    #[test]
+    fn install_location_rejects_overlap_with_unaffiliated_channels_and_apps() {
+        use rune_core::win_reg::CURRENT_USER;
+
+        use crate::win_install::registry;
+
+        struct RegGuard(String);
+        impl Drop for RegGuard {
+            fn drop(&mut self) {
+                CURRENT_USER.remove_tree(&self.0).ok();
+            }
+        }
+        struct DirGuard(PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).ok();
+            }
+        }
+
+        let pid = std::process::id();
+        let sb = std::env::temp_dir().join(format!("rune-update-win-overlap-{pid}"));
+        std::fs::remove_dir_all(&sb).ok();
+        let _dir_guard = DirGuard(sb.clone());
+        let reg_base = format!(r"Software\RuneUpdateTest\WinLocOverlap-{pid}");
+        CURRENT_USER.remove_tree(&reg_base).ok();
+        let _reg_guard = RegGuard(reg_base.clone());
+
+        let stable_root = sb.join("Demo");
+        let test_root = sb.join("Demo Test");
+        let beta_root = sb.join("Demo Beta");
+        let other_root = sb.join("OtherVendor");
+        let stale_root = sb.join("Demo Stale");
+        for dir in [
+            &stable_root,
+            &test_root,
+            &beta_root,
+            &other_root,
+            &stale_root,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let stable = ProductSpec::new("Demo", "com.example.demo", "demo.exe", "1.0.0");
+        let test_ch = ProductSpec::new("Demo Test", "com.example.demo.test", "demo.exe", "1.0.0");
+        let beta_ch = ProductSpec::new(
+            "Demo Beta",
+            "com.example.demo.beta",
+            "demo-beta.exe",
+            "1.0.0",
+        );
+        let other = ProductSpec::new("Other", "com.other.vendor", "vendor.exe", "2.0.0");
+        let stale = ProductSpec::new("Demo Stale", "com.example.demo.stale", "demo.exe", "1.0.0");
+
+        std::fs::write(stable_root.join("demo.exe"), b"MZ").unwrap();
+        std::fs::write(test_root.join("demo.exe"), b"MZ").unwrap();
+        std::fs::write(beta_root.join("demo-beta.exe"), b"MZ").unwrap();
+        std::fs::write(other_root.join("vendor.exe"), b"MZ").unwrap();
+
+        registry::write_entry_under(&reg_base, &stable, &stable_root, 100).unwrap();
+        registry::write_entry_under(&reg_base, &test_ch, &test_root, 100).unwrap();
+        registry::write_entry_under(&reg_base, &beta_ch, &beta_root, 100).unwrap();
+        registry::write_entry_under(&reg_base, &other, &other_root, 100).unwrap();
+        registry::write_entry_under(&reg_base, &stale, &stale_root, 100).unwrap();
+
+        // Family discovery stays empty for the default spec, while overlap protection still fires.
+        assert!(registry::other_entries_under(&reg_base, &stable).is_empty());
+        assert!(InstallLocation::resolve_under(&reg_base, &stable, Some(&stable_root)).is_ok());
+
+        for (target, expected_owner) in [
+            (test_root.as_path(), "com.example.demo.test"),
+            (beta_root.as_path(), "com.example.demo.beta"),
+            (other_root.as_path(), "com.other.vendor"),
+        ] {
+            let err = InstallLocation::resolve_under(&reg_base, &stable, Some(target)).unwrap_err();
+            assert!(err.contains(expected_owner), "target={target:?} err={err}");
+        }
+        let sub_err =
+            InstallLocation::resolve_under(&reg_base, &stable, Some(&other_root.join("sub")))
+                .unwrap_err();
+        assert!(sub_err.contains("com.other.vendor"), "err={sub_err}");
+
+        // Stale entry pointing to an empty directory without an executable/receipt does not block.
+        assert!(InstallLocation::resolve_under(&reg_base, &stable, Some(&stale_root)).is_ok());
     }
 }

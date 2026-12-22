@@ -11,7 +11,7 @@ rune-kit-core = { workspace = true }
 
 [features]
 default = ["syntax", "studio"]
-# Built-in syntax highlighting via `rune-highlights` (80 languages). Disable with
+# Built-in syntax highlighting via `rune-highlights` (190 languages). Disable with
 # `default-features = false` to drop the lexers when an app provides its own highlighter or
 # draws no code.
 syntax = ["rune-kit-core/syntax"]
@@ -37,11 +37,15 @@ studio = ["rune-kit-core/studio"]
 ansi-log = ["rune-kit-core/ansi-log"]
 chart = ["rune-kit-core/chart"]
 code-editor = ["rune-kit-core/code-editor"]
+extra-widgets = ["rune-kit-core/extra-widgets"]
 media-viewer = ["rune-kit-core/media-viewer"]
+menu = ["rune-kit-core/menu"]
 node-graph = ["rune-kit-core/node-graph"]
 number-pad = ["rune-kit-core/number-pad"]
+shell-layout = ["rune-kit-core/shell-layout"]
 sortable = ["rune-kit-core/sortable"]
 swipe-row = ["rune-kit-core/swipe-row"]
+table = ["rune-kit-core/table"]
 timeline = ["rune-kit-core/timeline"]
 wheel-picker = ["rune-kit-core/wheel-picker"]
 zoom-pan = ["rune-kit-core/zoom-pan"]
@@ -54,35 +58,40 @@ required-features = ["markdown"]
 name = "markdown_math"
 required-features = ["markdown", "math"]
 
-[[example]]
-name = "markdown_resize"
-required-features = ["markdown", "frame-profile"]
-
-[[example]]
-name = "scroll_bench"
-required-features = ["markdown", "frame-profile"]
-
-[[example]]
-name = "layout_text_cost"
-required-features = ["markdown", "frame-profile"]
+# `markdown_resize` lives in `examples/kit-bench` to avoid unifying `[dev-dependencies]`.
+# `scroll_bench` lives in `examples/kit-bench` to avoid unifying `[dev-dependencies]`.
+# `layout_text_cost` lives in `examples/kit-bench` to avoid unifying `[dev-dependencies]`.
 
 [[example]]
 name = "mermaid_snap"
 required-features = ["mermaid"]
 
+# `markdown_large_bench` lives in `examples/kit-bench` to avoid unifying `[dev-dependencies]`.
+
 [[example]]
-name = "markdown_large_bench"
-required-features = ["markdown"]
+name = "shell"
+required-features = ["shell-layout"]
+
+[[example]]
+name = "shortcut_recorder"
+required-features = ["extra-widgets"]
+
+[[example]]
+name = "table"
+required-features = ["table"]
+
+[[example]]
+name = "tree"
+required-features = ["menu"]
 
 [dev-dependencies]
+rune-codecs = { workspace = true, default-features = false }
 procwatch = { workspace = true }
-# Reference rasteriser for the built-in glyphs (tests/integration/glyphs.rs).
-resvg = { workspace = true }
 rune = { workspace = true, default-features = true }
+# Reference rasteriser for the built-in glyphs (tests/integration/glyphs.rs).
+rune-svg = { workspace = true, features = ["svg"] }
 # The fixture goldens render with the OpenCode theme's tokens and fonts (tests/mermaid/markdown_fixture.rs).
 rune-theme-opencode = { workspace = true }
-# The accessibility tree tests read and write `Runtime::accessibility_json` (tests/a11y).
-serde_json = { workspace = true }
 
 [[test]]
 name = "a11y"
@@ -97,12 +106,19 @@ name = "labels"
 required-features = ["studio"]
 
 [[test]]
+name = "spatial_scrollbar"
+
+[[test]]
 name = "markdown"
 required-features = ["markdown"]
 
 [[test]]
 name = "rest_memory"
 required-features = ["markdown"]
+
+[[test]]
+name = "code_editor_gutter_scratch"
+required-features = ["code-editor"]
 
 [[test]]
 name = "mermaid"

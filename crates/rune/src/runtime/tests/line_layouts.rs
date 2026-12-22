@@ -10,7 +10,7 @@ use crate::{Env, Family, Ime, Key, KeyEvent, LineLayout, Mods, TextEdit, TextSty
 
 fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
     let mut px = vec![0u8; (w * h * 4) as usize];
-    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0; 4]);
+    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0; 4]).spatial_nodes(rt.spatial_nodes());
     cpu_boot::paint(&scene, &mut Target::new(&mut px, w, h), 1).expect("cpu_boot paints");
     px
 }
@@ -136,7 +136,7 @@ fn text_input_paint_caret_hit_test_and_a11y_match_per_line_offsets() {
     let runs: Vec<_> = tree
         .nodes
         .iter()
-        .filter(|(_, n)| n.role() == accesskit::Role::TextRun)
+        .filter(|(_, n)| n.role() == rune_a11y::Role::TextRun)
         .map(|(_, n)| (n.value().unwrap_or_default().to_owned(), n.bounds().unwrap()))
         .collect();
     let heading_run = runs.iter().find(|(v, _)| v.starts_with("##")).expect("heading run");

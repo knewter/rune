@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use objc2_metal::MTLSharedEvent;
+use rune_alloc::SmallBuf;
+use rune_objc::metal::MTLSharedEvent;
 use rune_core::sync::{Condvar, Mutex};
 
 use crate::pace_state::{self, PaceThreadEvent};
@@ -218,7 +219,11 @@ impl PaceWaiter {
     }
 
     /// Moves every waiter whose target satisfies `cleared` into `ready`; returns `false` if closed.
-    fn take_ready(&self, cleared: impl Fn(u64) -> bool, ready: &mut Vec<ArmedPaceWake>) -> bool {
+    fn take_ready(
+        &self,
+        cleared: impl Fn(u64) -> bool,
+        ready: &mut SmallBuf<ArmedPaceWake, 4>,
+    ) -> bool {
         ready.clear();
         let mut inner = self.inner.lock();
         if inner.closed {
@@ -238,7 +243,7 @@ impl PaceWaiter {
     }
 
     fn cancel(&self, surface_id: u64) {
-        let mut removed = Vec::new();
+        let mut removed: SmallBuf<PaceWaitTarget, 4> = SmallBuf::new();
         {
             let mut inner = self.inner.lock();
             let mut i = 0;
@@ -265,8 +270,12 @@ impl PaceWaiter {
     }
 }
 
-fn pace_waiter_loop(weak: Weak<Shared>, event: Obj<dyn MTLSharedEvent>, waiter: Arc<PaceWaiter>) {
-    let mut ready: Vec<ArmedPaceWake> = Vec::new();
+struct SendEvent(Obj<MTLSharedEvent>);
+super::super::send_sync!(SendEvent);
+
+fn pace_waiter_loop(weak: Weak<Shared>, event: SendEvent, waiter: Arc<PaceWaiter>) {
+    let event = event.0;
+    let mut ready: SmallBuf<ArmedPaceWake, 4> = SmallBuf::new();
     loop {
         let target = loop {
             let timed_out = {
@@ -311,8 +320,8 @@ fn pace_waiter_loop(weak: Weak<Shared>, event: Obj<dyn MTLSharedEvent>, waiter: 
                 return;
             }
         };
-        let signaled = event.signaledValue() >= target
-            || event.waitUntilSignaledValue_timeoutMS(target, PACE_WAIT_SLICE_MS);
+        let signaled = event.signaled_value() >= target
+            || event.wait_until_signaled_value(target, PACE_WAIT_SLICE_MS);
         let Some(shared) = weak.upgrade() else {
             return;
         };
@@ -322,7 +331,7 @@ fn pace_waiter_loop(weak: Weak<Shared>, event: Obj<dyn MTLSharedEvent>, waiter: 
         } else if shared.lost.lock().message.is_none() {
             shared.reap_if_any_completed_through(target);
         }
-        let now_signaled = event.signaledValue();
+        let now_signaled = event.signaled_value();
         let (retired, oldest_pending, lost_now) = {
             let mut st = shared.lock();
             st.prune_retired_frames(now_signaled);
@@ -338,7 +347,7 @@ fn pace_waiter_loop(weak: Weak<Shared>, event: Obj<dyn MTLSharedEvent>, waiter: 
         if !waiter.take_ready(cleared, &mut ready) {
             return;
         }
-        for wake in ready.drain(..) {
+        for wake in std::mem::take(&mut ready) {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake.run())).is_err() {
                 eprintln!("rune-gpu: Metal pace wake callback panicked");
             }
@@ -351,7 +360,7 @@ impl Shared {
     /// across all surfaces when `None`), returning `None` after clearing tracked frames if the
     /// device is lost.
     fn active_in_flight(&self, surface_id: Option<u64>) -> Option<(usize, Option<u64>)> {
-        let signaled = self.event.signaledValue();
+        let signaled = self.event.signaled_value();
         let mut st = self.lock();
         if self.lost.lock().message.is_some() {
             st.frames.clear();
@@ -371,17 +380,17 @@ impl Shared {
         if count < limit {
             return;
         }
-        if self.event.signaledValue() < at && !self.event.waitUntilSignaledValue_timeoutMS(at, 1000)
+        if self.event.signaled_value() < at && !self.event.wait_until_signaled_value(at, 1000)
         {
             if self.reap_if_any_completed_through(at) {
-                let signaled = self.event.signaledValue();
+                let signaled = self.event.signaled_value();
                 self.lock().prune_retired_frames(signaled);
             }
             return;
         }
         self.wait_cbs_through(at);
         self.retire_inner(true, false);
-        let signaled = self.event.signaledValue();
+        let signaled = self.event.signaled_value();
         self.lock().prune_retired_frames(signaled);
     }
 
@@ -406,7 +415,7 @@ impl Shared {
         max_in_flight: usize,
     ) -> Option<u64> {
         let wait_target = {
-            let signaled = self.event.signaledValue();
+            let signaled = self.event.signaled_value();
             let mut st = self.lock();
             if self.lost.lock().message.is_some() {
                 st.frames.clear();
@@ -418,15 +427,15 @@ impl Shared {
             wait_target
         };
         if let Some(at) = wait_target {
-            let signaled = self.event.signaledValue() >= at
-                || self.event.waitUntilSignaledValue_timeoutMS(at, 1000);
+            let signaled = self.event.signaled_value() >= at
+                || self.event.wait_until_signaled_value(at, 1000);
             if signaled {
                 self.wait_cbs_through(at);
                 self.retire_inner(true, false);
             } else {
                 self.reap_if_any_completed_through(at);
             }
-            let now_signaled = self.event.signaledValue();
+            let now_signaled = self.event.signaled_value();
             let mut st = self.lock();
             if self.lost.lock().message.is_some() {
                 st.frames.clear();
@@ -456,7 +465,7 @@ impl Shared {
     /// [`DrainOutcome::ExternalWait`] when a pending submission waits on an external `MTLEvent`.
     pub(in super::super) fn drain_surface(&self, surface_id: u64) -> DrainOutcome {
         let target = {
-            let signaled = self.event.signaledValue();
+            let signaled = self.event.signaled_value();
             let mut st = self.lock();
             if self.lost.lock().message.is_some() {
                 st.frames.clear();
@@ -485,7 +494,7 @@ impl Shared {
         };
         self.wait_cbs_through(target);
         self.retire_inner(true, false);
-        let signaled = self.event.signaledValue();
+        let signaled = self.event.signaled_value();
         let mut st = self.lock();
         st.prune_retired_frames(signaled);
         if self.lost.lock().message.is_some() {
@@ -556,7 +565,7 @@ impl Shared {
                 }
             };
             let weak = Arc::downgrade(self);
-            let event = self.event.clone();
+            let event = SendEvent(self.event.clone());
             let thread_waiter = Arc::clone(&waiter);
             if std::thread::Builder::new()
                 .name("rune-metal-pace".into())
@@ -601,24 +610,25 @@ mod pace_wake_tests {
 
         // Arm A on ticket 1; completion A leaves the waiter before executing its callback.
         assert!(waiter.arm(7, 10, Some(pace_wake.arm())).is_ok());
-        let mut ready_a = Vec::new();
+        let mut ready_a = SmallBuf::new();
         assert!(waiter.take_ready(|v| v <= 10, &mut ready_a));
         assert_eq!(ready_a.len(), 1);
+        assert!(!ready_a.spilled());
 
         // Before A's callback runs, a fallback acquire advances the ticket to 2 and arms B.
         current_ticket.store(2, Ordering::Release);
         assert!(waiter.arm(7, 11, Some(pace_wake.arm())).is_ok());
 
         // A's delayed callback must only ever post ticket 1 (never B's ticket 2).
-        for wake in ready_a.drain(..) {
+        for wake in ready_a {
             wake.run();
         }
         assert_eq!(*posted.lock(), vec![1]);
 
         // B's own completion posts ticket 2 cleanly.
-        let mut ready_b = Vec::new();
+        let mut ready_b = SmallBuf::new();
         assert!(waiter.take_ready(|v| v <= 11, &mut ready_b));
-        for wake in ready_b.drain(..) {
+        for wake in ready_b {
             wake.run();
         }
         assert_eq!(*posted.lock(), vec![1, 2]);
@@ -641,13 +651,120 @@ mod pace_wake_tests {
         let fresh = PaceWaiter::new();
         assert!(fresh.arm(9, 42, returned).is_ok());
 
-        let mut ready = Vec::new();
+        let mut ready = SmallBuf::new();
         assert!(fresh.take_ready(|v| v <= 42, &mut ready));
         assert_eq!(ready.len(), 1);
-        for w in ready.drain(..) {
+        for w in ready {
             w.run();
         }
         assert_eq!(fired.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn pace_waiter_cancel_drops_removed_wakes_outside_lock_inline_and_spilled() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        struct DropProbe {
+            waiter: Arc<PaceWaiter>,
+            dropped: Arc<AtomicUsize>,
+            saw_locked: Arc<AtomicBool>,
+        }
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                if self.waiter.inner.try_lock().is_none() {
+                    self.saw_locked.store(true, Ordering::Relaxed);
+                }
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let waiter = Arc::new(PaceWaiter::new());
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let saw_locked = Arc::new(AtomicBool::new(false));
+        let make_wake = || {
+            let probe = DropProbe {
+                waiter: Arc::clone(&waiter),
+                dropped: Arc::clone(&dropped),
+                saw_locked: Arc::clone(&saw_locked),
+            };
+            ArmedPaceWake::Plain(Arc::new(move || {
+                let _keep = &probe;
+            }))
+        };
+
+        // Empty cancel is a no-op.
+        waiter.cancel(99);
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+
+        // Single armed surface (inline path): removed and dropped outside `inner`, sibling kept.
+        let sibling_fired = Arc::new(AtomicUsize::new(0));
+        let sibling_cb = Arc::clone(&sibling_fired);
+        assert!(waiter.arm(1, 10, Some(make_wake())).is_ok());
+        assert!(
+            waiter
+                .arm(
+                    2,
+                    20,
+                    Some(ArmedPaceWake::Plain(Arc::new(move || {
+                        sibling_cb.fetch_add(1, Ordering::Relaxed);
+                    }))),
+                )
+                .is_ok()
+        );
+        waiter.cancel(1);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        assert!(
+            !saw_locked.load(Ordering::Relaxed),
+            "wake dropped while holding PaceWaiter::inner"
+        );
+
+        // >4 matching entries for one surface (spill path): all 6 removed and dropped outside lock.
+        {
+            let mut inner = waiter.inner.lock();
+            for i in 0..6u64 {
+                inner.waiters.push(PaceWaitTarget {
+                    surface_id: 3,
+                    value: 30 + i,
+                    wake: Some(make_wake()),
+                });
+            }
+        }
+        waiter.cancel(3);
+        assert_eq!(dropped.load(Ordering::Relaxed), 7);
+        assert!(
+            !saw_locked.load(Ordering::Relaxed),
+            "spilled wakes dropped while holding PaceWaiter::inner"
+        );
+
+        // Sibling surface 2 survived both cancels and still fires on `take_ready`.
+        let mut ready = SmallBuf::new();
+        assert!(waiter.take_ready(|v| v <= 20, &mut ready));
+        assert_eq!(ready.len(), 1);
+        for w in ready {
+            w.run();
+        }
+        assert_eq!(sibling_fired.load(Ordering::Relaxed), 1);
+
+        // Verify `take_ready` stays inline up to 4 wakes, spills past 4, and `take` resets inline.
+        let mut buf = SmallBuf::new();
+        for sid in 10..14u64 {
+            assert!(waiter.arm(sid, 100, Some(make_wake())).is_ok());
+        }
+        assert!(waiter.take_ready(|v| v <= 100, &mut buf));
+        assert_eq!(buf.len(), 4);
+        assert!(!buf.spilled());
+        assert_eq!(std::mem::take(&mut buf).into_iter().count(), 4);
+        assert!(!buf.spilled());
+        for sid in 20..26u64 {
+            assert!(waiter.arm(sid, 200, Some(make_wake())).is_ok());
+        }
+        assert!(waiter.take_ready(|v| v <= 200, &mut buf));
+        assert_eq!(buf.len(), 6);
+        assert!(buf.spilled());
+        assert_eq!(std::mem::take(&mut buf).into_iter().count(), 6);
+        assert!(!buf.spilled());
+        assert_eq!(dropped.load(Ordering::Relaxed), 17);
+        assert!(!saw_locked.load(Ordering::Relaxed));
     }
 
     #[test]

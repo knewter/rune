@@ -51,6 +51,15 @@ impl Easing {
     /// `(y, dy/dx)` at `x`. The slope turns into velocity when a tween is retargeted.
     #[inline]
     pub fn eval_with_slope(&self, x: f32) -> (f32, f32) {
+        if !x.is_finite() {
+            return if x.is_nan() {
+                (0.0, 0.0)
+            } else if x.is_sign_positive() {
+                self.eval_with_slope(1.0)
+            } else {
+                self.eval_with_slope(0.0)
+            };
+        }
         match self {
             Easing::Linear => (x, 1.0),
             Easing::CubicBezier(b) => b.eval_with_slope(x),
@@ -99,8 +108,8 @@ pub struct CubicBezier {
 
 impl CubicBezier {
     pub const fn new(x1: f32, y1: f32, x2: f32, y2: f32) -> Self {
-        let x1 = if x1 < 0.0 { 0.0 } else if x1 > 1.0 { 1.0 } else { x1 };
-        let x2 = if x2 < 0.0 { 0.0 } else if x2 > 1.0 { 1.0 } else { x2 };
+        let x1 = if x1.is_nan() || x1 < 0.0 { 0.0 } else if x1 > 1.0 { 1.0 } else { x1 };
+        let x2 = if x2.is_nan() || x2 < 0.0 { 0.0 } else if x2 > 1.0 { 1.0 } else { x2 };
         CubicBezier { x1, y1, x2, y2 }
     }
 
@@ -115,16 +124,31 @@ impl CubicBezier {
     /// Solves `x(t) = x` the way WebKit's `UnitBezier` does (Newton, then bisection), then returns
     /// `y(t)` and `dy/dx`.
     pub fn eval_with_slope(&self, x: f32) -> (f32, f32) {
+        if !x.is_finite() {
+            return if x.is_nan() {
+                (0.0, 0.0)
+            } else if x.is_sign_positive() {
+                self.eval_with_slope(1.0)
+            } else {
+                self.eval_with_slope(0.0)
+            };
+        }
+        if !(self.x1.is_finite() && self.y1.is_finite() && self.x2.is_finite() && self.y2.is_finite()) {
+            return (x.clamp(0.0, 1.0), 1.0);
+        }
         if x <= 0.0 {
-            return (0.0, self.slope_at(0.0));
+            let s = self.slope_at(0.0);
+            return (0.0, if s.is_finite() { s } else { 0.0 });
         }
         if x >= 1.0 {
-            return (1.0, self.slope_at(1.0));
+            let s = self.slope_at(1.0);
+            return (1.0, if s.is_finite() { s } else { 0.0 });
         }
         let t = self.solve_t(x);
         let (ay, by, cy) = Self::coefficients(self.y1, self.y2);
         let y = ((ay * t + by) * t + cy) * t;
-        (y, self.slope_at(t))
+        let s = self.slope_at(t);
+        if y.is_finite() && s.is_finite() { (y, s) } else { (x.clamp(0.0, 1.0), 1.0) }
     }
 
     /// Eased progress `y` at `x`, without the slope [`eval_with_slope`](Self::eval_with_slope)
@@ -214,6 +238,9 @@ impl CubicBezier {
 }
 
 fn steps(x: f32, n: u16, pos: StepPosition) -> f32 {
+    if x.is_nan() {
+        return 0.0;
+    }
     if x >= 1.0 {
         return 1.0;
     }
@@ -257,20 +284,46 @@ fn piecewise_is_monotonic_unit(stops: &[[f32; 2]]) -> bool {
 }
 
 fn piecewise(x: f32, stops: &[[f32; 2]]) -> (f32, f32) {
+    if !x.is_finite() {
+        return if x.is_nan() {
+            (0.0, 0.0)
+        } else if x.is_sign_positive() {
+            piecewise(1.0, stops)
+        } else {
+            piecewise(0.0, stops)
+        };
+    }
     match stops {
         [] => (x, 1.0),
-        [only] => (only[1], 0.0),
+        [only] => {
+            if only[1].is_finite() { (only[1], 0.0) } else { (x.clamp(0.0, 1.0), 1.0) }
+        }
         _ => {
-            let x = x.clamp(stops[0][0], stops[stops.len() - 1][0]);
+            if stops.iter().any(|&[sx, sy]| !sx.is_finite() || !sy.is_finite())
+                || stops.windows(2).any(|w| w[1][0] < w[0][0])
+            {
+                return (x.clamp(0.0, 1.0), 1.0);
+            }
+            let first = stops[0];
+            let last = stops[stops.len() - 1];
+            if x < first[0] {
+                return (first[1], 0.0);
+            }
+            if x > last[0] {
+                return (last[1], 0.0);
+            }
             let i = stops.partition_point(|s| s[0] <= x).clamp(1, stops.len() - 1);
             let [x0, y0] = stops[i - 1];
             let [x1, y1] = stops[i];
-            let dx = x1 - x0;
+            let dx = f64::from(x1) - f64::from(x0);
             if dx <= 0.0 {
                 return (y1, 0.0);
             }
-            let slope = (y1 - y0) / dx;
-            (y0 + (x - x0) * slope, slope)
+            let slope64 = (f64::from(y1) - f64::from(y0)) / dx;
+            let offset = f64::from(x) - f64::from(x0);
+            let y = if offset == 0.0 { y0 } else { (f64::from(y0) + offset * slope64) as f32 };
+            let slope = slope64 as f32;
+            (if y.is_finite() { y } else { y1 }, if slope.is_finite() { slope } else { 0.0 })
         }
     }
 }
@@ -386,6 +439,66 @@ mod tests {
         assert!((e.eval(0.25) - 0.4).abs() < 1e-6);
         assert!((e.eval(0.75) - 0.9).abs() < 1e-6);
         assert_eq!(e.eval_with_slope(0.25).1, 1.6);
+    }
+
+    #[test]
+    fn piecewise_clamped_regions_have_zero_slope() {
+        let easing = Easing::Piecewise(&[[0.25, 0.0], [0.75, 1.0]]);
+        assert_eq!(easing.eval_with_slope(0.0), (0.0, 0.0));
+        assert_eq!(easing.eval_with_slope(0.125), (0.0, 0.0));
+        assert_eq!(easing.eval_with_slope(0.25), (0.0, 2.0));
+        assert_eq!(easing.eval_with_slope(0.5), (0.5, 2.0));
+        assert_eq!(easing.eval_with_slope(0.75), (1.0, 2.0));
+        assert_eq!(easing.eval_with_slope(0.875), (1.0, 0.0));
+        assert_eq!(easing.eval_with_slope(1.0), (1.0, 0.0));
+        assert_eq!(easing.eval_with_slope(-0.5), (0.0, 0.0));
+        assert_eq!(easing.eval_with_slope(1.5), (1.0, 0.0));
+        assert_eq!(easing.eval_with_slope(f32::NEG_INFINITY), (0.0, 0.0));
+        assert_eq!(easing.eval_with_slope(f32::INFINITY), (1.0, 0.0));
+        assert_eq!(easing.eval_with_slope(f32::NAN), (0.0, 0.0));
+
+        // Multi-segment curve with clamped leading and trailing regions.
+        let multi = Easing::Piecewise(&[[0.25, 0.125], [0.5, 0.625], [0.75, 0.875]]);
+        assert_eq!(multi.eval_with_slope(0.125), (0.125, 0.0));
+        assert_eq!(multi.eval_with_slope(0.25), (0.125, 2.0));
+        assert_eq!(multi.eval_with_slope(0.375), (0.375, 2.0));
+        assert_eq!(multi.eval_with_slope(0.5), (0.625, 1.0));
+        assert_eq!(multi.eval_with_slope(0.625), (0.75, 1.0));
+        assert_eq!(multi.eval_with_slope(0.75), (0.875, 1.0));
+        assert_eq!(multi.eval_with_slope(0.875), (0.875, 0.0));
+
+        // Full-range endpoints keep one-sided slopes; strictly out-of-range inputs clamp flat.
+        let unit = Easing::Piecewise(&[[0.0, 0.0], [1.0, 1.0]]);
+        assert_eq!(unit.eval_with_slope(-0.5), (0.0, 0.0));
+        assert_eq!(unit.eval_with_slope(0.0), (0.0, 1.0));
+        assert_eq!(unit.eval_with_slope(1.0), (1.0, 1.0));
+        assert_eq!(unit.eval_with_slope(1.5), (1.0, 0.0));
+
+        // Single-stop stays flat; empty slice remains the identity-linear fallback.
+        let single = Easing::Piecewise(&[[0.5, 0.7]]);
+        assert_eq!(single.eval_with_slope(0.125), (0.7, 0.0));
+        assert_eq!(single.eval_with_slope(0.5), (0.7, 0.0));
+        assert_eq!(single.eval_with_slope(0.875), (0.7, 0.0));
+        let empty = Easing::Piecewise(&[]);
+        assert_eq!(empty.eval_with_slope(0.0), (0.0, 1.0));
+        assert_eq!(empty.eval_with_slope(0.5), (0.5, 1.0));
+        assert_eq!(empty.eval_with_slope(1.0), (1.0, 1.0));
+
+        // Duplicate-x vertical jumps never emit NaN and hold endpoint values outside the range.
+        let jump_only = Easing::Piecewise(&[[0.5, 0.25], [0.5, 0.75]]);
+        assert_eq!(jump_only.eval_with_slope(0.25), (0.25, 0.0));
+        assert_eq!(jump_only.eval_with_slope(0.5), (0.75, 0.0));
+        assert_eq!(jump_only.eval_with_slope(0.75), (0.75, 0.0));
+
+        let lead_jump = Easing::Piecewise(&[[0.25, 0.0], [0.25, 0.5], [0.75, 1.0]]);
+        assert_eq!(lead_jump.eval_with_slope(0.125), (0.0, 0.0));
+        assert_eq!(lead_jump.eval_with_slope(0.25), (0.5, 1.0));
+        assert_eq!(lead_jump.eval_with_slope(0.875), (1.0, 0.0));
+
+        let trail_jump = Easing::Piecewise(&[[0.25, 0.0], [0.75, 0.5], [0.75, 1.0]]);
+        assert_eq!(trail_jump.eval_with_slope(0.125), (0.0, 0.0));
+        assert_eq!(trail_jump.eval_with_slope(0.75), (1.0, 0.0));
+        assert_eq!(trail_jump.eval_with_slope(0.875), (1.0, 0.0));
     }
 
     #[test]

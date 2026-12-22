@@ -13,12 +13,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{ErrorKind, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
-
+use crate::crypto::{DigestProvider, ShaDigestProvider, hash_reader_sha256};
 use crate::model::{PatchFormat, encode_hex};
 
 #[cold]
@@ -43,37 +41,28 @@ pub const MAX_WINDOW_LOG: u32 = 25;
 pub const DIFF_WINDOW_LOG: u32 = 23;
 pub const DEFAULT_FILE_MODE: u32 = 0o644;
 
-fn default_mode() -> u32 {
-    DEFAULT_FILE_MODE
-}
-
 /// Masks a file mode from a patch manifest to portable non-world-writable permissions:
 /// strictly `0o755` when any execute bit is set (`mode & 0o111 != 0`), else `0o644`.
 pub fn safe_file_mode(mode: u32) -> u32 {
     if mode & 0o111 != 0 { 0o755 } else { 0o644 }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct PatchManifest {
     pub format: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_sha256: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_sha256: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dirs: Vec<String>,
     pub entries: Vec<Entry>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[derive(Clone, Debug)]
 pub enum Entry {
     Copy {
         path: String,
         source: String,
         size: u64,
         sha256: String,
-        #[serde(default = "default_mode")]
         mode: u32,
     },
     Patch {
@@ -86,14 +75,12 @@ pub enum Entry {
         size: u64,
         sha256: String,
         payload_size: u64,
-        #[serde(default = "default_mode")]
         mode: u32,
     },
     Replace {
         path: String,
         size: u64,
         sha256: String,
-        #[serde(default = "default_mode")]
         mode: u32,
     },
     Symlink {
@@ -467,7 +454,7 @@ pub fn read_header_with_format(
     reader
         .read_exact(&mut json_buf)
         .map_err(|e| fail(format_args!("could not read patch manifest: {e}")))?;
-    let manifest: PatchManifest = serde_json::from_slice(&json_buf)
+    let manifest: PatchManifest = crate::json::from_slice(&json_buf)
         .map_err(|e| fail(format_args!("malformed patch manifest: {e}")))?;
     validate_manifest_for(&manifest, wire_format)?;
     Ok((wire_format, manifest))
@@ -492,6 +479,15 @@ pub fn hex_encode(digest: &[u8]) -> String {
 
 /// Computes `(byte_len, lowercase_hex_sha256)` for `path` using a caller-owned `scratch` buffer.
 pub fn sha256_file_with_buf(path: &Path, scratch: &mut [u8]) -> Result<(u64, String), String> {
+    sha256_file_with_buf_and_digest(path, scratch, &ShaDigestProvider)
+}
+
+/// Like [`sha256_file_with_buf`], hashing `path` through `digest`.
+pub fn sha256_file_with_buf_and_digest(
+    path: &Path,
+    scratch: &mut [u8],
+    digest: &dyn DigestProvider,
+) -> Result<(u64, String), String> {
     let mut file = File::open(path)
         .map_err(|e| fail(format_args!("could not open {}: {e}", path.display())))?;
     let mut fallback = [0u8; 8 * 1024];
@@ -500,21 +496,9 @@ pub fn sha256_file_with_buf(path: &Path, scratch: &mut [u8]) -> Result<(u64, Str
     } else {
         scratch
     };
-    let mut hasher = Sha256::new();
-    let mut total = 0u64;
-    loop {
-        let n = match file.read(buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(fail(format_args!("could not read {}: {e}", path.display()))),
-        };
-        hasher.update(&buf[..n]);
-        total = total
-            .checked_add(n as u64)
-            .ok_or_else(|| fail(format_args!("size overflow reading {}", path.display())))?;
-    }
-    Ok((total, hex_encode(&hasher.finalize())))
+    let (total, sum) = hash_reader_sha256(&mut file, digest, buf)
+        .map_err(|e| fail(format_args!("could not read {}: {e}", path.display())))?;
+    Ok((total, hex_encode(&sum)))
 }
 
 pub fn sha256_file(path: &Path) -> Result<(u64, String), String> {

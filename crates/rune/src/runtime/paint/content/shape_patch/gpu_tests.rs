@@ -1,10 +1,14 @@
 //! Headless GPU readback tests for zero-shift `VersionedShapeSlot` splicing inside open layers
 //! under `last_build_tree_order` (`arm_loop_inline` and web `paint_cycle_tick` / `arm_cycle`).
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::render::{Gpu, Instance, KIND_LAYER, KeptDraw, OFFSCREEN_FORMAT, Renderer};
+use crate::render::{Gpu, Instance, KeptDraw, OFFSCREEN_FORMAT, Renderer};
 use crate::{Color, Cx, Cycle, El, Env, Runtime, col, el, icon};
 
 const DT: f64 = 1.0 / 60.0;
@@ -41,23 +45,23 @@ static TEST_SPINNER: crate::Icon = crate::Icon {
 };
 
 fn make_offscreen_target(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     label: &'static str,
     size: (u32, u32),
-) -> (wgpu::Texture, wgpu::TextureView, rune_staging::Readback) {
-    let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
-        | wgpu::TextureUsages::COPY_SRC
-        | wgpu::TextureUsages::COPY_DST;
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
+) -> (rune_gpu::Texture, rune_gpu::TextureView, rune_staging::Readback) {
+    let usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT
+        | rune_gpu::TextureUsages::COPY_SRC
+        | rune_gpu::TextureUsages::COPY_DST;
+    let tex = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some(label),
-        size: wgpu::Extent3d {
+        size: rune_gpu::Extent3d {
             width: size.0,
             height: size.1,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
         usage,
         view_formats: &[],
@@ -140,13 +144,13 @@ fn arm_loop_inline_partial_draw_with_open_layer_and_tree_order_shape_splice() {
     rt.set_system_reduced_motion(false);
     rt.core_mut().wall_start = Some(crate::time::now());
     rt.frame(0.0);
-    assert!(rt.core().paint.fast.last_build_tree_order);
+    assert!(rt.core().paint.fast.or_init().last_build_tree_order);
     assert!(rt.core().tree.has_raise);
     assert!(
         rt.core()
             .instances
             .iter()
-            .any(|q| q.params[1] == KIND_LAYER)
+            .any(|q| q.kind() == Some(crate::render::Kind::Layer))
     );
 
     let mut render_whole = |rev_val: u64, steps: &[(f64, f64)], expected: &[Instance]| -> Vec<u8> {
@@ -162,7 +166,7 @@ fn arm_loop_inline_partial_draw_with_open_layer_and_tree_order_shape_splice() {
         ref_rt.frame(0.0);
         for &(clk, t) in steps {
             ref_rt.core_mut().set_loop_check_clock(clk);
-            ref_rt.core_mut().paint.keep.cycles.check_t = Some(t);
+            ref_rt.core_mut().paint.keep.or_insert().cycles.check_t = Some(t);
             ref_rt.frame(DT);
         }
         assert_eq!(

@@ -149,6 +149,7 @@ pub(super) struct Track {
     pub(super) gutter: bool,
     /// Along the viewport's bottom edge, for a viewport that scrolls sideways.
     pub(super) x: bool,
+    pub(super) start_edge: bool,
     /// ScrollView and MenuScroll install a pointer handler on the thumb, not the track.
     pub(super) thumb_only: bool,
     /// The pointer anywhere over the area shows an overlay bar, not only near its edge; only
@@ -190,6 +191,7 @@ pub(super) const KIT_TRACK: Track = Track {
     show: ShowMode::System,
     gutter: false,
     x: false,
+    start_edge: false,
     thumb_only: false,
     area_reveals: false,
     targeted: false,
@@ -290,9 +292,11 @@ pub(super) fn is_instant_anim(anim: Anim) -> bool {
     (anim.delay <= 0.0 || anim.delay.is_nan()) && is_instant_curve(anim.curve)
 }
 
+fn fin_ge(v: f32, lo: f32, def: f32) -> f32 { if v.is_finite() { v.max(lo) } else { def } }
+
 fn sanitize_fade_anim(mut anim: Anim) -> (Anim, Duration) {
     let delay = if anim.delay.is_finite() && anim.delay > 0.0 {
-        Duration::from_secs_f64(f64::from(anim.delay))
+        Duration::try_from_secs_f64(f64::from(anim.delay)).unwrap_or(Duration::MAX)
     } else {
         Duration::ZERO
     };
@@ -388,13 +392,14 @@ impl ScrollBarStyle {
         Self::pill(thumb, thumb_hover, MENU_SCROLL_TRACK)
     }
 
-    /// Floating overlay pill for wide Markdown tables: a 4 point `thumb` pill on an 8 point strip
+    /// Floating overlay pill for wide Markdown tables (and, through
+    /// [`MarkdownStyle::code_scroll_bar`](crate::MarkdownStyle::code_scroll_bar), code blocks): a 4 point `thumb` pill on an 8 point strip
     /// (2 points in from the edge, 4 points in from the ends, 24 long at least), hidden at rest
     /// and eased in over 200 ms while the pointer is over the table or the viewport scrolls (held
     /// 800 ms after), turning `thumb_hover` under the pointer or held, without capturing presses
     /// outside the thumb.
     #[cfg(feature = "markdown")]
-    pub(crate) fn table_overlay(thumb: Color, thumb_hover: Color) -> Self {
+    pub fn table_overlay(thumb: Color, thumb_hover: Color) -> Self {
         Self::pill(
             thumb,
             thumb_hover,
@@ -499,8 +504,8 @@ impl ScrollBarStyle {
     /// track as long as the viewport below `top`, the thumb sized to it, and track pages stepped
     /// against the visible span below `top` (`viewport - top`).
     pub fn track_offset(mut self, top: f32, end: f32) -> Self {
-        self.track.top = top.max(0.0);
-        self.track.end = end;
+        self.track.top = fin_ge(top, 0.0, 0.0);
+        self.track.end = if end.is_finite() { end } else { 0.0 };
         self
     }
 
@@ -665,20 +670,20 @@ impl ScrollBarStyle {
     /// let style = ScrollBarStyle::from_kit(&k).track_inset(4.0).min_thumb(40.0);
     /// ```
     pub fn track_inset(mut self, inset: f32) -> Self {
-        self.track.inset = inset.max(0.0);
+        self.track.inset = fin_ge(inset, 0.0, self.track.inset);
         self
     }
 
     /// The thumb's width at rest, in points.
     pub fn width(mut self, w: f32) -> Self {
-        self.width = w.max(1.0);
+        self.width = fin_ge(w, 1.0, self.width);
         self
     }
 
     /// The thumb's width while the pointer is over the bar or holds the thumb; the same as
     /// [`Self::width`] for a thumb that doesn't widen.
     pub fn hover_width(mut self, w: f32) -> Self {
-        self.hover_width = w.max(1.0);
+        self.hover_width = fin_ge(w, 1.0, self.hover_width);
         self
     }
 
@@ -688,12 +693,12 @@ impl ScrollBarStyle {
     /// `size` less two borders, and the track `track_margin` in from each end
     /// (`::-webkit-scrollbar-track { margin }`). [`Self::native`] is `(8.0, 2.0, 4.0)`.
     pub fn webkit_parts(mut self, size: f32, thumb_border: f32, track_margin: f32) -> Self {
-        let (size, thumb_border) = (size.max(1.0), thumb_border.max(0.0));
+        let (size, thumb_border) = (fin_ge(size, 1.0, self.track.strip), fin_ge(thumb_border, 0.0, self.track.border));
         let width = (size - 2.0 * thumb_border).max(1.0);
         self.track.strip = size;
         self.track.edge = thumb_border;
         self.track.border = thumb_border;
-        self.track.inset = track_margin.max(0.0);
+        self.track.inset = fin_ge(track_margin, 0.0, self.track.inset);
         (self.width, self.hover_width) = (width, width);
         self
     }
@@ -720,7 +725,7 @@ impl ScrollBarStyle {
 
     /// The thumb is never shorter than `len` points, its clear border included.
     pub fn min_thumb(mut self, len: f32) -> Self {
-        self.track.min_thumb = len.max(0.0);
+        self.track.min_thumb = fin_ge(len, 0.0, self.track.min_thumb);
         self
     }
 
@@ -736,7 +741,7 @@ impl ScrollBarStyle {
     /// one ([`Self::native`]), so the thumb lands on the browser's pixels at every offset. 0, the
     /// default, leaves both unrounded.
     pub fn device_pixels(mut self, scale: f32) -> Self {
-        self.track.pixels = scale.max(0.0);
+        self.track.pixels = fin_ge(scale, 0.0, 0.0);
         self
     }
 

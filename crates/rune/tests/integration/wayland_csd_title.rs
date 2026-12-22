@@ -1,15 +1,19 @@
 #[test]
-fn wayland_csd_features_are_default_on_and_opt_out_drops_sctk_adwaita() {
+fn wayland_csd_features_stay_default_on_compat_noops_without_sctk_adwaita() {
     let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
         .expect("read crates/rune/Cargo.toml");
 
     assert!(
-        rune_manifest.contains(r#"wayland-csd-frame = ["winit/wayland-csd-adwaita-notitle"]"#),
-        "rune must define wayland-csd-frame forwarding to winit/wayland-csd-adwaita-notitle"
+        rune_manifest.contains("wayland-csd-frame = []"),
+        "rune must keep wayland-csd-frame as a no-op compatibility feature without sctk-adwaita"
     );
     assert!(
-        rune_manifest.contains(r#"wayland-csd-title = ["wayland-csd-frame", "winit/wayland-csd-adwaita"]"#),
-        "rune must define wayland-csd-title implying wayland-csd-frame and forwarding to winit/wayland-csd-adwaita"
+        rune_manifest.contains(r#"wayland-csd-title = ["wayland-csd-frame"]"#),
+        "rune must keep wayland-csd-title as a no-op compatibility feature implying wayland-csd-frame"
+    );
+    assert!(
+        !rune_manifest.contains("wayland-csd-adwaita"),
+        "crates/rune/Cargo.toml must not enable winit's sctk-adwaita features"
     );
 
     let default_line = rune_manifest
@@ -18,50 +22,97 @@ fn wayland_csd_features_are_default_on_and_opt_out_drops_sctk_adwaita() {
         .expect("crates/rune/Cargo.toml must define default features");
     assert!(
         default_line.contains(r#""wayland-csd-frame""#),
-        "wayland-csd-frame must be enabled by default so default Wayland CSD builds keep Adwaita frames"
+        "wayland-csd-frame must remain enabled by default for feature compatibility"
     );
     assert!(
         default_line.contains(r#""wayland-csd-title""#),
-        "wayland-csd-title must be enabled by default so plain Wayland CSD windows show titles"
+        "wayland-csd-title must remain enabled by default for feature compatibility"
     );
 
-    let winit_dep_line = rune_manifest
-        .lines()
-        .find(|line| line.trim_start().starts_with("winit = {"))
-        .expect("crates/rune/Cargo.toml must declare winit dependency");
+    let root_manifest =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml"))
+            .expect("read workspace root Cargo.toml");
     assert!(
-        !winit_dep_line.contains(r#""wayland-csd-adwaita-notitle""#),
-        "base winit dependency must not hardcode wayland-csd-adwaita-notitle so default-features = false can omit sctk-adwaita"
+        !root_manifest.contains("sctk-adwaita"),
+        "workspace root Cargo.toml must no longer patch or exclude vendored sctk-adwaita"
     );
     assert!(
-        !winit_dep_line.contains(r#""wayland-csd-adwaita""#),
-        "base winit dependency must not hardcode wayland-csd-adwaita so default-features = false can omit sctk-adwaita and ab_glyph"
+        !std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../vendor/sctk-adwaita"
+        ))
+        .exists(),
+        "vendor/sctk-adwaita must be retired"
+    );
+    assert!(
+        !std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../vendor/sctk-adwaita.patch"
+        ))
+        .exists(),
+        "vendor/sctk-adwaita.patch must be retired"
     );
 }
 
 #[test]
-fn sctk_adwaita_early_config_prefetches_ab_glyph_title_font() {
-    let config_rs = std::fs::read_to_string(concat!(
+fn gpu_system_headerbar_renders_title_buttons_and_edges_without_sctk_adwaita() {
+    let linux_rs = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../vendor/sctk-adwaita/src/config.rs"
+        "/../rune-host/src/window/titlebar/linux.rs"
     ))
-    .expect("read vendor/sctk-adwaita/src/config.rs");
-    let ab_glyph_rs = std::fs::read_to_string(concat!(
+    .expect("read crates/rune-host/src/window/titlebar/linux.rs");
+    let rune_el_linux_rs = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../vendor/sctk-adwaita/src/title/ab_glyph_renderer.rs"
+        "/../rune-el/src/runtime_pods/titlebar/linux.rs"
     ))
-    .expect("read vendor/sctk-adwaita/src/title/ab_glyph_renderer.rs");
+    .expect("read crates/rune-el/src/runtime_pods/titlebar/linux.rs");
+    let corners_rs = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../rune-host/src/window/surface/corners.rs"
+    ))
+    .expect("read crates/rune-host/src/window/surface/corners.rs");
 
     assert!(
-        config_rs.contains("title_font: Mutex::new(start(crate::title::read_title_font))"),
-        "read_system_config_early must start the ab_glyph title font lookup off the main thread"
+        rune_el_linux_rs.contains("pub const SYSTEM_HEADERBAR_HEIGHT: f32 = 36.0"),
+        "rune-el Linux GPU CSD fallback must define the 36 pt system headerbar height"
     );
     assert!(
-        config_rs.contains("pub(crate) fn get_title_font()"),
-        "config.rs must expose get_title_font to consume the early lookup once"
+        rune_el_linux_rs.contains("pub fn system_csd_corner_radius("),
+        "rune-el Linux GPU CSD fallback must define Rune's own floating corner radius"
+    );
+
+    let linux_compact: String = linux_rs
+        .lines()
+        .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+        .flat_map(str::chars)
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let reexports = |symbol: &str| {
+        linux_compact.split(';').any(|stmt| {
+            let Some((_, rest)) = stmt
+                .split_once("pubuserune_el::runtime_pods::titlebar::linux::")
+                .or_else(|| stmt.split_once("pubuserune_el::runtime_pods::titlebar::linux::"))
+            else {
+                return false;
+            };
+            rest.strip_prefix('{')
+                .and_then(|inner| inner.strip_suffix('}'))
+                .unwrap_or(rest)
+                .split(',')
+                .any(|item| item == symbol)
+        })
+    };
+
+    assert!(
+        reexports("SYSTEM_HEADERBAR_HEIGHT"),
+        "crates/rune-host/src/window/titlebar/linux.rs must re-export SYSTEM_HEADERBAR_HEIGHT from rune_el"
     );
     assert!(
-        ab_glyph_rs.contains("crate::config::get_title_font()"),
-        "AbGlyphTitleText::new must read the title font through crate::config::get_title_font()"
+        reexports("system_csd_corner_radius"),
+        "crates/rune-host/src/window/titlebar/linux.rs must re-export system_csd_corner_radius from rune_el"
+    );
+    assert!(
+        !corners_rs.contains("WindowExtWayland::content_corner_radius"),
+        "window/surface/corners.rs must compute Rune's own Linux frame corner radius instead of querying winit/sctk-adwaita"
     );
 }

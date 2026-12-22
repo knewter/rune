@@ -1,19 +1,25 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use rune_paint::{
+    MAX_SPATIAL_NODES, SPATIAL_FLAG_HAS_FADE, SPATIAL_FLAG_HAS_OPACITY,
+    SPATIAL_FLAG_HAS_ROUND_CLIP, SpatialNode, pack_clip_radii, pack_fade,
+};
+
 use crate::app::CloseResponse;
 use crate::el::Cursor;
 use crate::overlay::{Availability, OverlaySpec};
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
-use crate::render::{ClipCurve, Instance, KIND_RECT, KIND_SEGMENT, KIND_SHADOW, NO_CLIP};
+use crate::render::{ClipCurve, Instance, KIND_RECT, NO_CLIP};
 use crate::{
-    Align, AnyWindowSpec, App, AppSpec, Color, KeyPolicy, Mods, OverlayInput, OverlayLevel,
-    OverlayOptions, OverlayPlacement, PointerButton, ResizeAnchor, ResizeEdge, ScreenEdge,
-    WindowOptions, WindowSpec, el,
+    Align, AnyWindowSpec, App, AppSpec, CaptureError, Color, CommittedOutcome, DisplayTarget,
+    KeyPolicy, Mods, OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement, PointerButton,
+    PresentedOutcome, ResizeAnchor, ResizeEdge, ScreenEdge, WindowOptions, WindowSpec, el,
 };
 
 use super::compose::{
-    ChromeStyle, build_window_instances, composite_bgra_over, padded_shadow_bounds_px,
+    ChromeStyle, build_window_instances, composite_bgra_over, content_rect_px,
+    padded_shadow_bounds_px, shift_window_spatial_nodes,
 };
 use super::host::InCanvasManager;
 use super::machine::{
@@ -22,7 +28,7 @@ use super::machine::{
 use super::overlay::{PendingWebOverlay, WebOverlayDefaults};
 use super::{
     CORNER_RADIUS, FrameMetrics, HitRegion, TITLEBAR_HEIGHT, anchored_outer_rect,
-    apply_resize_edge, clamp_content_size, clamp_origin, default_cascade_origin,
+    apply_resize_edge, center_origin, clamp_content_size, clamp_origin, default_cascade_origin,
 };
 
 fn test_manager(size: (f32, f32), scale: f32) -> (InCanvasManager, Arc<AtomicUsize>) {
@@ -185,8 +191,8 @@ fn build_window_instances_translates_clips_and_preserves_layer_end_and_rounded_c
     build_window_instances(&[rect, rounded, layer_end], style, &mut staged);
 
     // Emits drop shadow, rounded frame/titlebar, 2× close segments, translated content, and border ring.
-    assert!(staged.iter().any(|i| i.params[1] == KIND_SHADOW));
-    assert_eq!(staged.iter().filter(|i| i.params[1] == KIND_SEGMENT).count(), 2);
+    assert!(staged.iter().any(|i| i.kind() == Some(crate::render::Kind::Shadow)));
+    assert_eq!(staged.iter().filter(|i| i.kind() == Some(crate::render::Kind::Segment)).count(), 2);
 
     let translated = staged.iter().find(|i| i.fill == [1.0, 0.0, 0.0, 1.0] && i.fade == [0; 4]).expect("translated rect");
     let ox = 200.0;
@@ -200,6 +206,65 @@ fn build_window_instances_translates_clips_and_preserves_layer_end_and_rounded_c
     let end = staged.iter().find(|i| i.kind() == Some(crate::render::Kind::LayerEnd)).expect("layer end preserved");
     assert_eq!(end.rect, layer_end.rect);
     assert_eq!(staged.last().expect("outer border").radii, [CORNER_RADIUS * 2.0; 4]);
+}
+
+#[test]
+fn build_window_instances_skips_content_clip_clamp_for_spatial_instances() {
+    let base = Instance {
+        rect: [10.0, 20.0, 30.0, 40.0], radii: [0.0; 4], fill: [1.0; 4], border: [0.0; 4],
+        params: [0.0, KIND_RECT, 0.0, 1.0], uv: [0.0; 4], clip: [-20.0, 15.0, 500.0, 150.0], fade: [0; 4],
+    };
+    let sid1_closed = Instance { rect: [10.0, 1200.0, 30.0, 40.0], clip: [5.0, 1180.0, 80.0, 1260.0], ..base }.with_spatial_id(1);
+    let sid1_open = Instance { clip: NO_CLIP, ..base }.with_spatial_id(1);
+    let style = ChromeStyle {
+        outer: [100.0, 50.0, 200.0, 100.0], content: [100.0, 50.0, 200.0, 100.0], scale: 2.0,
+        titled: false, shadow: false, transparent: true, focused: true, dark: true,
+        srgb_blend: true, close_hovered: false, close_pressed: false, clear_color: [0.0; 4],
+    };
+    assert_eq!(content_rect_px(style), [200.0, 100.0, 400.0, 200.0]);
+    let mut staged = Vec::new();
+    build_window_instances(&[base, sid1_closed, sid1_open], style, &mut staged);
+    assert_eq!(staged.len(), 3);
+    assert_eq!(staged[0].clip, [200.0, 115.0, 600.0, 250.0]);
+    assert_eq!(staged[1].spatial_id(), 1);
+    assert_eq!(staged[1].rect, [210.0, 1300.0, 30.0, 40.0]);
+    assert_eq!(staged[1].clip, [205.0, 1280.0, 280.0, 1360.0]);
+    assert_eq!(staged[2].spatial_id(), 1);
+    assert_eq!(staged[2].clip, NO_CLIP);
+}
+
+#[test]
+fn shift_window_spatial_nodes_shifts_and_clamps_active_clips_only() {
+    let content_px = [100.0, 50.0, 200.0, 100.0];
+    let mut out = vec![SpatialNode::IDENTITY];
+    shift_window_spatial_nodes(&[], content_px, &mut out);
+    assert!(out.is_empty() && out.capacity() >= 1);
+
+    let box3 = [0.0, -10.0, 200.0, 90.0];
+    let mut fade = pack_fade([0.0, 16.0, 0.0, 16.0], box3, box3);
+    fade[3] = pack_clip_radii(box3, [6.0; 4]);
+    let nodes = [
+        SpatialNode::IDENTITY,
+        SpatialNode { offset: [12.0, -400.0], opacity: 0.75, meta: SPATIAL_FLAG_HAS_OPACITY, clip: [-20.0, 10.0, 250.0, 80.0], fade: [0; 4] },
+        SpatialNode { offset: [0.0, -30.0], clip: NO_CLIP, ..SpatialNode::IDENTITY },
+        SpatialNode {
+            offset: [4.0, -8.0], opacity: 0.5,
+            meta: SPATIAL_FLAG_HAS_FADE | SPATIAL_FLAG_HAS_ROUND_CLIP | SPATIAL_FLAG_HAS_OPACITY | (1 << 8),
+            clip: [NO_CLIP[0], -10.0, NO_CLIP[2], 90.0], fade,
+        },
+        SpatialNode { clip: [f32::NAN, 0.0, 50.0, 50.0], ..SpatialNode::IDENTITY },
+    ];
+    shift_window_spatial_nodes(&nodes, content_px, &mut out);
+    assert_eq!(out[0], SpatialNode::IDENTITY);
+    assert_eq!(out[1], SpatialNode { clip: [100.0, 60.0, 300.0, 130.0], ..nodes[1] });
+    assert_eq!(out[2], SpatialNode { clip: [100.0, 50.0, 300.0, 150.0], ..nodes[2] });
+    assert_eq!(out[3], SpatialNode { clip: [100.0, 40.0, 300.0, 140.0], ..nodes[3] });
+    assert!(out[4].clip[0].is_nan());
+
+    shift_window_spatial_nodes(&[SpatialNode::IDENTITY, nodes[2]], [0.0, 0.0, 200.0, 100.0], &mut out);
+    assert_eq!(out[1].clip, [0.0, 0.0, 200.0, 100.0]);
+    shift_window_spatial_nodes(&[SpatialNode::IDENTITY; MAX_SPATIAL_NODES + 4], content_px, &mut out);
+    assert_eq!(out.len(), MAX_SPATIAL_NODES);
 }
 
 #[test]
@@ -659,4 +724,271 @@ fn in_canvas_secondary_window_fires_on_active_trim_and_on_rest_across_lifecycle(
     let _ = mgr.drain_all(None);
     assert_eq!(rests.load(Ordering::SeqCst), 3);
     assert_eq!(mgr.take_hidden_slots(), vec![slot]);
+}
+
+#[test]
+fn in_canvas_bounds_and_composite_guard_sub_unit_max_extreme_aspect_and_overflow() {
+    // Sub-unit max normalizes to >= 1.0 so aspect clamping never panics with min > max.
+    assert_eq!(
+        clamp_content_size((100.0, 100.0), (1.0, 1.0), Some((0.5, 0.25)), Some((2.0, 1.0))),
+        (1.0, 1.0)
+    );
+
+    // Extreme aspect ratios that overflow f32 division stay finite and >= min in f64 math.
+    let wide = clamp_content_size((100.0, 100.0), (10.0, 10.0), None, Some((f32::MAX, f32::from_bits(1))));
+    assert!(wide.0.is_finite() && wide.1.is_finite() && wide.0 >= 10.0 && wide.1 >= 10.0);
+    let tall = clamp_content_size((100.0, 100.0), (10.0, 10.0), None, Some((f32::from_bits(1), f32::MAX)));
+    assert!(tall.0.is_finite() && tall.1.is_finite() && tall.0 >= 10.0 && tall.1 >= 10.0);
+    let bounded = clamp_content_size((f32::MAX, f32::MAX), (10.0, 10.0), Some((500.0, 400.0)), Some((16.0, 9.0)));
+    assert!(bounded.0.is_finite() && bounded.1.is_finite());
+    assert!(bounded.0 >= 10.0 && bounded.0 <= 500.0 && bounded.1 >= 10.0 && bounded.1 <= 400.0);
+
+    // center_origin sanitizes non-finite canvas and outer_size inputs.
+    assert_eq!(center_origin((f32::NAN, f32::NEG_INFINITY), (800.0, 600.0)), (399.5, 299.5));
+    assert_eq!(center_origin((200.0, 100.0), (f32::INFINITY, f32::NAN)), (0.0, 0.0));
+
+    // composite_bgra_over exits cleanly without overflowing stride/size arithmetic or panicking.
+    let mut dst = vec![1, 2, 3, 255];
+    let src = vec![9, 8, 7, 255];
+    composite_bgra_over(&mut dst, (u32::MAX, u32::MAX), &src, (1, 1), (0, 0));
+    assert_eq!(dst, vec![1, 2, 3, 255]);
+    composite_bgra_over(&mut dst, (1, 1), &src, (u32::MAX, u32::MAX), (0, 0));
+    assert_eq!(dst, vec![1, 2, 3, 255]);
+    composite_bgra_over(&mut dst, (2, 2), &src, (1, 1), (0, 0));
+    assert_eq!(dst, vec![1, 2, 3, 255]);
+}
+
+#[test]
+fn in_canvas_placement_and_overlay_coords_ignore_non_finite_and_f32_overflow() {
+    let mut main_app = App::new(AppSpec::new("Main", (800.0, 600.0), || (), |_, _| el()));
+    let spec = plain_spec("pos", (200.0, 150.0)).logical_position((1e308, f64::NAN));
+    let (_app_h, win_h) = main_app.window(spec);
+    let raw = std::mem::take(&mut main_app.windows);
+    let (mut mgr, _) = test_manager((800.0, 600.0), 1.0);
+    for w in raw {
+        mgr.open_spec(w);
+    }
+    let _ = mgr.drain_all(None);
+    let initial = mgr.window_frame("pos").expect("frame");
+    assert!(initial.iter().all(|v| v.is_finite()));
+
+    win_h.set_logical_position((1e308, 10.0));
+    win_h.set_logical_position((f64::NAN, 10.0));
+    win_h.set_outer_frame((1e308, 20.0), (260.0, 180.0));
+    let _ = mgr.drain_all(None);
+    assert_eq!(mgr.window_frame("pos"), Some(initial));
+
+    win_h.place(
+        DisplayTarget::Primary,
+        OverlayPlacement::Rect { x: f32::NAN, y: f32::INFINITY, width: 220.0, height: 140.0 },
+    );
+    let _ = mgr.drain_all(None);
+    let placed = mgr.window_frame("pos").expect("placed");
+    assert_eq!((placed[0], placed[1]), (0.0, 0.0));
+    assert!(placed.iter().all(|v| v.is_finite()));
+
+    let ov_spec = OverlaySpec::new("bad-coords", (120.0, 40.0), |_: &(), _| el())
+        .edge(ScreenEdge::Top)
+        .margin(f32::NAN)
+        .align(Align::Start)
+        .inset(f32::INFINITY)
+        .options(OverlayOptions { input: OverlayInput::All, ..OverlayOptions::default() });
+    let (pending, ov_h) = PendingWebOverlay::new(ov_spec, (), &WebOverlayDefaults::default());
+    let slot = mgr.add_overlay(pending);
+    ov_h.show();
+    let _ = mgr.drain_all(None);
+    assert_eq!(mgr.hit_test_top((10.0, 10.0)), Some((slot, HitRegion::Content)));
+
+    ov_h.place(ScreenEdge::Top, f32::INFINITY);
+    ov_h.set_align(Align::Start, f32::NEG_INFINITY);
+    let _ = mgr.drain_all(None);
+    assert_eq!(mgr.hit_test_top((10.0, 10.0)), Some((slot, HitRegion::Content)));
+
+    ov_h.set_placement(Some(OverlayPlacement::Rect {
+        x: f32::NAN,
+        y: f32::INFINITY,
+        width: 120.0,
+        height: 40.0,
+    }));
+    let _ = mgr.drain_all(None);
+    assert_eq!(mgr.hit_test_top((10.0, 10.0)), Some((slot, HitRegion::Content)));
+}
+
+#[test]
+fn in_canvas_overlay_and_window_callbacks_resolve_on_present_hide_and_close() {
+    let (mut mgr, wakes) = test_manager((800.0, 600.0), 1.0);
+    let presented = Arc::new(AtomicUsize::new(0));
+    let discarded = Arc::new(AtomicUsize::new(0));
+    let committed = Arc::new(AtomicUsize::new(0));
+    let not_committed = Arc::new(AtomicUsize::new(0));
+    let closed_captures = Arc::new(AtomicUsize::new(0));
+
+    let (pending, ov_h) = PendingWebOverlay::new(
+        OverlaySpec::new("cb", (120.0, 40.0), |_: &(), _| el()),
+        (),
+        &WebOverlayDefaults::default(),
+    );
+    let _ = mgr.add_overlay(pending);
+
+    // Hidden after_committed resolves immediately as NotCommitted without marking changed.
+    let nc = Arc::clone(&not_committed);
+    ov_h.after_committed(move |_, o, _| {
+        if o == CommittedOutcome::NotCommitted {
+            nc.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    assert!(!mgr.drain_all(None).changed);
+    assert_eq!(not_committed.load(Ordering::SeqCst), 1);
+
+    // Showing and presenting delivers handle + runtime callbacks and wakes the host.
+    let c = Arc::clone(&committed);
+    let p1 = Arc::clone(&presented);
+    let p2 = Arc::clone(&presented);
+    ov_h.show();
+    ov_h.after_committed(move |_, o, _| {
+        if o == CommittedOutcome::Committed {
+            c.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    ov_h.after_presented(move |_, o, _| {
+        if matches!(o, PresentedOutcome::Presented(None)) {
+            p1.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    ov_h.update(move |_, tx| {
+        tx.after_presented::<()>(move |_, o, _| {
+            if matches!(o, PresentedOutcome::Presented(None)) {
+                p2.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    });
+    assert!(mgr.drain_all(None).changed);
+    let _ = mgr.step_all(0.0);
+    let wb = wakes.load(Ordering::Relaxed);
+    let _ = mgr.mark_presented();
+    assert!(wakes.load(Ordering::Relaxed) > wb);
+    let _ = mgr.step_all(0.0);
+    assert_eq!(committed.load(Ordering::SeqCst), 1);
+    assert_eq!(presented.load(Ordering::SeqCst), 2);
+
+    // Queuing after_committed while already visible marks drain changed, and hide cancels all pending.
+    let nc = Arc::clone(&not_committed);
+    ov_h.after_committed(move |_, o, _| {
+        if o == CommittedOutcome::NotCommitted {
+            nc.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    assert!(mgr.drain_all(None).changed);
+    let d1 = Arc::clone(&discarded);
+    let d2 = Arc::clone(&discarded);
+    ov_h.after_presented(move |_, o, _| {
+        if matches!(o, PresentedOutcome::Discarded) {
+            d1.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    ov_h.update(move |_, tx| {
+        tx.after_presented::<()>(move |_, o, _| {
+            if matches!(o, PresentedOutcome::Discarded) {
+                d2.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    });
+    let _ = mgr.drain_all(None);
+    ov_h.hide();
+    let _ = mgr.drain_all(None);
+    assert_eq!(not_committed.load(Ordering::SeqCst), 2);
+    assert_eq!(discarded.load(Ordering::SeqCst), 2);
+
+    // Closing an overlay resolves queued handle callbacks and cancels runtime presented + captures.
+    let d3 = Arc::clone(&discarded);
+    let d4 = Arc::clone(&discarded);
+    let nc = Arc::clone(&not_committed);
+    let cc = Arc::clone(&closed_captures);
+    ov_h.show();
+    ov_h.update(move |_, tx| {
+        tx.after_presented::<()>(move |_, o, _| {
+            if matches!(o, PresentedOutcome::Discarded) {
+                d3.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        tx.capture_frame::<()>(move |_, res, _| {
+            if matches!(res, Err(CaptureError::WindowClosed)) {
+                cc.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    });
+    let _ = mgr.drain_all(None);
+    ov_h.after_presented(move |_, o, _| {
+        if matches!(o, PresentedOutcome::Discarded) {
+            d4.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    ov_h.after_committed(move |_, o, _| {
+        if o == CommittedOutcome::NotCommitted {
+            nc.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    ov_h.close();
+    let _ = mgr.drain_all(None);
+    assert_eq!(discarded.load(Ordering::SeqCst), 4);
+    assert_eq!(not_committed.load(Ordering::SeqCst), 3);
+    assert_eq!(closed_captures.load(Ordering::SeqCst), 1);
+
+    // Window answers after_presented on subsequent presents with wake, cancels on hide, and cancels on close.
+    let mut main_app = App::new(AppSpec::new("Main", (800.0, 600.0), || (), |_, _| el()));
+    let (win_app, win_h) = main_app.window(plain_spec("w", (240.0, 160.0)));
+    for w in std::mem::take(&mut main_app.windows) {
+        mgr.open_spec(w);
+    }
+    let _ = mgr.drain_all(None);
+    let _ = mgr.step_all(0.0);
+    let _ = mgr.mark_presented();
+
+    let p3 = Arc::clone(&presented);
+    win_app.update(move |_, tx| {
+        tx.after_presented::<()>(move |_, o, _| {
+            if matches!(o, PresentedOutcome::Presented(None)) {
+                p3.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    });
+    let _ = mgr.drain_all(None);
+    let wb = wakes.load(Ordering::Relaxed);
+    let _ = mgr.mark_presented();
+    assert!(wakes.load(Ordering::Relaxed) > wb);
+    let _ = mgr.step_all(0.0);
+    assert_eq!(presented.load(Ordering::SeqCst), 3);
+
+    let d5 = Arc::clone(&discarded);
+    win_app.update(move |_, tx| {
+        tx.after_presented::<()>(move |_, o, _| {
+            if matches!(o, PresentedOutcome::Discarded) {
+                d5.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    });
+    let _ = mgr.drain_all(None);
+    win_h.hide();
+    let _ = mgr.drain_all(None);
+    assert_eq!(discarded.load(Ordering::SeqCst), 5);
+
+    let d6 = Arc::clone(&discarded);
+    let cc2 = Arc::clone(&closed_captures);
+    win_h.open();
+    win_app.update(move |_, tx| {
+        tx.after_presented::<()>(move |_, o, _| {
+            if matches!(o, PresentedOutcome::Discarded) {
+                d6.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        tx.capture_frame::<()>(move |_, res, _| {
+            if matches!(res, Err(CaptureError::WindowClosed)) {
+                cc2.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    });
+    let _ = mgr.drain_all(None);
+    mgr.shutdown();
+    assert_eq!(discarded.load(Ordering::SeqCst), 6);
+    assert_eq!(closed_captures.load(Ordering::SeqCst), 2);
 }

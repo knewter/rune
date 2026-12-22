@@ -23,6 +23,30 @@ impl Kit {
         k
     }
 
+    /// Whether controls built with this kit expand their hit targets to at least 44 pt for coarse
+    /// touch input.
+    ///
+    /// Follows [`rune::Cx::touch_controls`] automatically when obtained through
+    /// [`KitCx::kit`](crate::KitCx::kit), or defaults to `false` on a standalone [`Kit::neutral`].
+    #[inline]
+    pub fn touch_controls(&self) -> bool {
+        self.metrics.touch_controls.unwrap_or(false)
+    }
+
+    /// Returns a copy of this kit with touch-sized control targets explicitly enabled or disabled.
+    pub fn with_touch_controls(&self, touch: bool) -> Kit {
+        let mut k = self.clone();
+        k.metrics.touch_controls = Some(touch);
+        k
+    }
+
+    /// Clamps `points` up to [`TOUCH_TARGET_MIN`](crate::tokens::metrics::TOUCH_TARGET_MIN) when
+    /// [`Self::touch_controls`] is active, leaving `points` unchanged otherwise.
+    #[inline]
+    pub(crate) fn touch_floor(&self, points: f32) -> f32 {
+        if self.touch_controls() { points.max(crate::tokens::metrics::TOUCH_TARGET_MIN) } else { points }
+    }
+
     /// Whether form controls whose built-in default width is 280 pt
     /// ([`TextInput`](crate::TextInput), [`TextArea`](crate::TextArea),
     /// [`Select`](crate::Select) with [`SelectAppearance::Field`](crate::SelectAppearance::Field),
@@ -166,9 +190,7 @@ impl Kit {
     /// `radius` is the control's corner radius. The ring is as wide as the theme's
     /// [`FocusRingMetrics`](crate::FocusRingMetrics) say (2 by default).
     pub(crate) fn ring_frame(&self, control: El, radius: f32, forced: bool) -> El {
-        let width = self.focus_ring_metrics().width;
-        let frame = el().key("ring-frame").padding(RING_ROOM).radius(radius + RING_ROOM).child(control);
-        self.focus_ring_state(frame, width, focus_inset(width), forced)
+        ring_frame(control, radius, self.focus_ring_metrics().width, self.c.border_focus, forced)
     }
 
     /// Attaches the kit's keyboard focus ring and paints the matching forced outline when
@@ -180,11 +202,7 @@ impl Kit {
 
     /// `control`, at least [`Kit::touch_target`] on each side.
     pub fn reach(&self, control: El) -> El {
-        if self.touch_target > 0.0 {
-            control.min_w(self.touch_target).min_h(self.touch_target)
-        } else {
-            control
-        }
+        at_least(control, self.touch_target)
     }
 
     /// `control` drawn its own size and reached in a box at least [`Kit::touch_target`] on each

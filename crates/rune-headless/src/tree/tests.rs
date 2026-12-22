@@ -4,7 +4,7 @@ use rune::{Cx, El, Env, GrowthSpec, Key, KeyEvent, Mods, Runtime, Spring, col, e
 
 use super::*;
 
-fn find_a11y<'a>(v: &'a serde_json::Value, k: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, k: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == k {
         return Some(v);
     }
@@ -267,4 +267,235 @@ fn headless_virtualized_tree_builder_default_and_explicit_growth() {
         find_a11y(&eager_a11y, "eager-tree-item-e2").expect("eager item 2")["role"],
         "tree-item"
     );
+}
+
+#[test]
+fn decode_tree_key_filters_out_of_bounds_cursor_and_parent_row() {
+    let key = |k: Key| KeyEvent { key: k, mods: Mods::default() };
+    let never = |_: usize| -> TreeNodeState { panic!("node_at must not run for out-of-bounds cursor") };
+
+    assert_eq!(
+        decode_tree_key(&key(Key::Enter), 3, Some(3), 5, false, false, never),
+        TreeNavAction::Ignored
+    );
+    assert_eq!(
+        decode_tree_key(&key(Key::Right), 3, Some(usize::MAX), 5, false, false, never),
+        TreeNavAction::Move { row: 0, extend: false }
+    );
+    assert_eq!(
+        decode_tree_key(&key(Key::Left), 3, Some(3), 5, false, false, never),
+        TreeNavAction::Move { row: 0, extend: false }
+    );
+
+    let bad_parent = TreeNodeState {
+        is_branch: false,
+        expanded: false,
+        has_visible_children: false,
+        parent_row: Some(3),
+    };
+    assert_eq!(
+        decode_tree_key(&key(Key::Left), 3, Some(1), 5, false, false, |_| bad_parent),
+        TreeNavAction::Consume
+    );
+    let max_parent = TreeNodeState { parent_row: Some(usize::MAX), ..bad_parent };
+    assert_eq!(
+        decode_tree_key(&key(Key::Left), 3, Some(1), 5, false, false, |_| max_parent),
+        TreeNavAction::Consume
+    );
+    let valid_parent = TreeNodeState { parent_row: Some(0), ..bad_parent };
+    assert_eq!(
+        decode_tree_key(&key(Key::Left), 3, Some(1), 5, false, false, |_| valid_parent),
+        TreeNavAction::Move { row: 0, extend: false }
+    );
+}
+
+#[test]
+fn headless_tree_default_and_custom_labels_render_and_typeahead() {
+    struct App {
+        counter: usize,
+        tree: TreeState,
+        selected: Vec<String>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        col().child(text(s.counter.to_string())).child(
+            Tree::new("files")
+                .container(col().size(240.0, 160.0))
+                .estimated_row_height(24.0)
+                .state(|a: &App| &a.tree, |a: &mut App| &mut a.tree)
+                // Omit child text so accessible names prove `TreeRows::item` uses `row.id`.
+                .render_row(|_: &App, _| row().size(240.0, 24.0))
+                .on_select(|a: &mut App, id, _| a.selected.push(id.to_owned()))
+                .build(&s.tree),
+        )
+    }
+
+    let mut tree = TreeState::new();
+    assert!(tree.insert(None, "folder".into(), true));
+    assert!(tree.insert(Some("folder"), "hidden-item".into(), false));
+    assert!(tree.insert(None, "alpha.rs".into(), false));
+    assert!(tree.insert(None, "zebra.md".into(), false));
+
+    let mut rt = Runtime::new(
+        App {
+            counter: 0,
+            tree,
+            selected: Vec::new(),
+        },
+        view,
+        (260.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let a11y = rt.accessibility_json();
+    assert_eq!(
+        find_a11y(&a11y, "files-item-folder").expect("folder")["name"],
+        "folder"
+    );
+    assert_eq!(
+        find_a11y(&a11y, "files-item-alpha.rs").expect("alpha")["name"],
+        "alpha.rs"
+    );
+    assert_eq!(
+        find_a11y(&a11y, "files-item-zebra.md").expect("zebra")["name"],
+        "zebra.md"
+    );
+    assert!(find_a11y(&a11y, "files-item-hidden-item").is_none());
+
+    // Unrelated sibling update keeps default accessible labels intact without mounting closed rows.
+    rt.update(|a, _| a.counter += 1);
+    rt.frame(0.016);
+    let a11y = rt.accessibility_json();
+    assert_eq!(
+        find_a11y(&a11y, "files-item-folder").expect("folder")["name"],
+        "folder"
+    );
+    assert_eq!(
+        find_a11y(&a11y, "files-item-zebra.md").expect("zebra")["name"],
+        "zebra.md"
+    );
+    assert!(find_a11y(&a11y, "files-item-hidden-item").is_none());
+
+    let press = |rt: &mut Runtime<App>, key: Key| {
+        rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+    };
+    press(&mut rt, Key::Tab);
+
+    // Descendants inside a closed branch are ignored by type-ahead until expanded.
+    press(&mut rt, Key::Text("h".into()));
+    assert_eq!(rt.state.tree.cursor(), None);
+
+    rt.state.tree.type_ahead_mut().reset();
+    press(&mut rt, Key::Text("z".into()));
+    assert_eq!(rt.state.tree.cursor(), Some("zebra.md"));
+
+    rt.state.tree.type_ahead_mut().reset();
+    press(&mut rt, Key::Text("f".into()));
+    assert_eq!(rt.state.tree.cursor(), Some("folder"));
+    press(&mut rt, Key::Right);
+    assert!(rt.state.tree.is_expanded("folder"));
+
+    rt.state.tree.type_ahead_mut().reset();
+    press(&mut rt, Key::Text("h".into()));
+    assert_eq!(rt.state.tree.cursor(), Some("hidden-item"));
+
+    // Mutating `TreeState` before the next build is visible immediately to default-label type-ahead.
+    rt.state.tree.type_ahead_mut().reset();
+    assert!(rt.state.tree.insert(None, "mango.rs".into(), false));
+    rt.key(KeyEvent {
+        key: Key::Text("m".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(0.016);
+    assert_eq!(rt.state.tree.cursor(), Some("mango.rs"));
+    assert_eq!(
+        find_a11y(&rt.accessibility_json(), "files-item-mango.rs").expect("mango")["name"],
+        "mango.rs"
+    );
+    assert_eq!(
+        rt.state.selected,
+        ["zebra.md", "folder", "hidden-item", "mango.rs"]
+    );
+
+    // Eager mode with `node_label` unset also exposes node IDs as accessible names.
+    let mut eager_tree = TreeState::new();
+    assert!(eager_tree.insert(None, "first".into(), false));
+    assert!(eager_tree.insert(None, "second".into(), false));
+    let mut eager_rt = Runtime::new(
+        eager_tree,
+        |t, _| {
+            Tree::new("eager")
+                .container(col().size(240.0, 120.0))
+                .virtualized(false)
+                .build(t)
+        },
+        (260.0, 140.0),
+        Env::new(true, 1.0),
+    );
+    eager_rt.frame(0.0);
+    let eager_a11y = eager_rt.accessibility_json();
+    assert_eq!(
+        find_a11y(&eager_a11y, "eager-item-first").expect("first")["name"],
+        "first"
+    );
+    assert_eq!(
+        find_a11y(&eager_a11y, "eager-item-second").expect("second")["name"],
+        "second"
+    );
+
+    // Explicit `node_label` continues to drive both accessible names and type-ahead navigation.
+    let mut custom_tree = TreeState::new();
+    assert!(custom_tree.insert(None, "a".into(), false));
+    assert!(custom_tree.insert(None, "b".into(), false));
+    let mut custom_rt = Runtime::new(
+        custom_tree,
+        |t, _| {
+            Tree::new("custom")
+                .container(col().size(240.0, 120.0))
+                .estimated_row_height(24.0)
+                .state(|t: &TreeState| t, |t: &mut TreeState| t)
+                .node_label(|_, id| match id {
+                    "a" => "Zebra".into(),
+                    "b" => "Apple".into(),
+                    _ => id.to_owned(),
+                })
+                .render_row(|_: &TreeState, _| row().size(240.0, 24.0))
+                .build(t)
+        },
+        (260.0, 140.0),
+        Env::new(true, 1.0),
+    );
+    custom_rt.frame(0.0);
+    let custom_a11y = custom_rt.accessibility_json();
+    assert_eq!(
+        find_a11y(&custom_a11y, "custom-item-a").expect("a")["name"],
+        "Zebra"
+    );
+    assert_eq!(
+        find_a11y(&custom_a11y, "custom-item-b").expect("b")["name"],
+        "Apple"
+    );
+    custom_rt.key(KeyEvent {
+        key: Key::Tab,
+        mods: Mods::default(),
+    });
+    custom_rt.frame(0.016);
+    custom_rt.key(KeyEvent {
+        key: Key::Text("z".into()),
+        mods: Mods::default(),
+    });
+    custom_rt.frame(0.016);
+    assert_eq!(custom_rt.state.cursor(), Some("a"));
+    custom_rt.state.type_ahead_mut().reset();
+    custom_rt.key(KeyEvent {
+        key: Key::Text("a".into()),
+        mods: Mods::default(),
+    });
+    custom_rt.frame(0.016);
+    assert_eq!(custom_rt.state.cursor(), Some("b"));
 }

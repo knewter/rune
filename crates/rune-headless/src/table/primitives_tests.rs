@@ -2,7 +2,7 @@ use rune::{Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, col, row, text}
 
 use super::*;
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
@@ -174,7 +174,7 @@ fn cell_selection_press_extend_and_row_queries() {
 
 #[test]
 fn aria_cell_selected_emits_selected_and_unselected_only_for_gridcells() {
-    fn has_state(v: &serde_json::Value, state: &str) -> bool {
+    fn has_state(v: &rune::rune_json::Value, state: &str) -> bool {
         v["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
     }
 
@@ -342,4 +342,367 @@ fn cell_selection_handle_key_accepts_real_cmd_ctrl_home_end_and_rejects_unrelate
         );
     }
     assert_eq!(cells, snapshot);
+}
+
+#[test]
+fn aria_row_header_emits_role_name_and_column_index_across_table_roles() {
+    fn has_state(v: &rune::rune_json::Value, state: &str) -> bool {
+        v["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
+    }
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let table_row = aria_row(row().key("tbl-r"), None, Some(1), None)
+            .child(
+                aria_row_header(row().key("rh-table").size(80.0, 24.0), "Messages", Some(1))
+                    .child(text("Msgs")),
+            )
+            .child(aria_cell(row().key("c-table").size(80.0, 24.0), false, Some(2), None).child(text("12")));
+        let grid_row = aria_row(row().key("grid-r"), Some(false), Some(1), None)
+            .child(
+                aria_row_header(row().key("rh-grid").size(80.0, 24.0), "Messages", Some(1))
+                    .child(text("Msgs")),
+            )
+            .child(aria_cell(row().key("c-grid").size(80.0, 24.0), true, Some(2), None).child(text("12")));
+        let tree_row = aria_row(
+            row().key("tg-r"),
+            Some(false),
+            Some(1),
+            Some(TableRowNesting::leaf(0)),
+        )
+        .child(
+            aria_row_header(row().key("rh-treegrid").size(80.0, 24.0), "Messages", Some(1))
+                .child(text("Msgs")),
+        )
+        .child(aria_cell(row().key("c-treegrid").size(80.0, 24.0), true, Some(2), None).child(text("12")));
+        col()
+            .child(
+                aria_table(col().key("t"), TableRole::Table, Some("Static"), Some(1), Some(2))
+                    .child(table_row),
+            )
+            .child(
+                aria_table(col().key("g"), TableRole::Grid, Some("Grid"), Some(1), Some(2))
+                    .child(grid_row),
+            )
+            .child(
+                aria_table(col().key("tg"), TableRole::TreeGrid, Some("Tree"), Some(1), Some(2))
+                    .child(tree_row),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (320.0, 160.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+
+    for key in ["rh-table", "rh-grid", "rh-treegrid"] {
+        let rh = find_a11y(&tree, key).expect(key);
+        assert_eq!(rh["role"], "row-header");
+        assert_eq!(rh["name"], "Messages");
+        assert_eq!(rh["columnIndex"], 1);
+        assert!(rh.get("sort").is_none());
+        assert!(!has_state(rh, "selected"));
+        assert!(!has_state(rh, "unselected"));
+    }
+}
+
+#[test]
+fn aria_row_header_blank_label_derives_name_and_preserves_optional_index_and_spans() {
+    fn has_state(v: &rune::rune_json::Value, state: &str) -> bool {
+        v["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
+    }
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let empty_row = aria_row(row().key("r-empty"), None, Some(1), None).child(
+            aria_row_header(row().key("rh-empty").size(80.0, 24.0), "", Some(1))
+                .child(text("Revenue")),
+        );
+        let spaces_row = aria_row(row().key("r-spaces"), None, Some(2), None).child(
+            aria_row_header(row().key("rh-spaces").size(80.0, 24.0), "   ", Some(1))
+                .child(text("Revenue")),
+        );
+        let no_col_row = aria_row(row().key("r-nocol"), None, Some(3), None).child(
+            aria_row_header(row().key("rh-nocol").size(80.0, 24.0), "Totals", None)
+                .child(text("Totals")),
+        );
+        let span_row = aria_row(row().key("r-span"), None, Some(4), None)
+            .child(
+                aria_row_header(row().key("rh-span").size(80.0, 48.0), "Merged", Some(1))
+                    .row_span(2)
+                    .column_span(2)
+                    .child(text("Merged")),
+            )
+            .child(
+                aria_cell(row().key("c-sibling").size(80.0, 24.0), false, Some(3), None)
+                    .child(text("220")),
+            );
+        aria_table(col().key("tbl"), TableRole::Table, Some("Financials"), Some(4), Some(3))
+            .child(empty_row)
+            .child(spaces_row)
+            .child(no_col_row)
+            .child(span_row)
+    }
+
+    let mut rt = Runtime::new((), view, (320.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+
+    for key in ["rh-empty", "rh-spaces"] {
+        let rh = find_a11y(&tree, key).expect(key);
+        assert_eq!(rh["role"], "row-header");
+        assert_eq!(rh["name"], "Revenue");
+        assert_eq!(rh["columnIndex"], 1);
+        assert!(rh.get("sort").is_none());
+        assert!(!has_state(rh, "selected"));
+        assert!(!has_state(rh, "unselected"));
+    }
+
+    let no_col = find_a11y(&tree, "rh-nocol").expect("rh-nocol");
+    assert_eq!(no_col["role"], "row-header");
+    assert_eq!(no_col["name"], "Totals");
+    assert!(no_col.get("columnIndex").is_none());
+
+    let span = find_a11y(&tree, "rh-span").expect("rh-span");
+    assert_eq!(span["role"], "row-header");
+    assert_eq!(span["name"], "Merged");
+    assert_eq!(span["columnIndex"], 1);
+    assert_eq!(span["rowSpan"], 2);
+    assert_eq!(span["columnSpan"], 2);
+
+    let sibling = find_a11y(&tree, "c-sibling").expect("c-sibling");
+    assert_eq!(sibling["role"], "cell");
+    assert_eq!(sibling["name"], "220");
+    assert_eq!(sibling["columnIndex"], 3);
+    assert!(sibling.get("rowSpan").is_none());
+    assert!(sibling.get("columnSpan").is_none());
+}
+
+#[test]
+fn table_guards_overflow_non_finite_widths_treegrid_bounds_and_tsv_fill_cap() {
+    let plain = Mods::default();
+    let mut cells = CellSelection::default();
+    cells.select(CellCoord::new(5, usize::MAX - 1));
+    assert_eq!(
+        cells.handle_key(&KeyEvent { key: Key::Right, mods: plain }, Direction::Ltr, 10, usize::MAX, 1),
+        Some(CellCoord::new(5, usize::MAX - 1))
+    );
+    assert_eq!(
+        cells.handle_key(&KeyEvent { key: Key::Left, mods: plain }, Direction::Ltr, 10, usize::MAX, 1),
+        Some(CellCoord::new(5, usize::MAX - 2))
+    );
+    assert_eq!(
+        cells.handle_key(&KeyEvent { key: Key::Left, mods: plain }, Direction::Rtl, 10, usize::MAX, 1),
+        Some(CellCoord::new(5, usize::MAX - 1))
+    );
+    assert_eq!(
+        cells.handle_key(
+            &KeyEvent { key: Key::PageDown, mods: plain },
+            Direction::Ltr,
+            10,
+            usize::MAX,
+            usize::MAX,
+        ),
+        Some(CellCoord::new(9, usize::MAX - 1))
+    );
+    assert_eq!(
+        cells.handle_key(
+            &KeyEvent { key: Key::PageDown, mods: plain },
+            Direction::Ltr,
+            usize::MAX,
+            usize::MAX,
+            usize::MAX,
+        ),
+        Some(CellCoord::new(usize::MAX - 1, usize::MAX - 1))
+    );
+    assert_eq!(
+        cells.handle_key(
+            &KeyEvent { key: Key::Down, mods: plain },
+            Direction::Ltr,
+            usize::MAX,
+            usize::MAX,
+            1,
+        ),
+        Some(CellCoord::new(usize::MAX - 1, usize::MAX - 1))
+    );
+
+    assert_eq!(clamp_column_width(f32::NAN, 48.0, 200.0), 48.0);
+    assert_eq!(clamp_column_width(f32::INFINITY, 48.0, 200.0), 200.0);
+    assert_eq!(clamp_column_width(f32::NEG_INFINITY, 48.0, 200.0), 48.0);
+    assert_eq!(clamp_column_width(100.0, 200.0, 48.0), 200.0);
+    assert_eq!(clamp_column_width(140.0, 48.0, f32::INFINITY), 140.0);
+    assert_eq!(clamp_column_width(f32::INFINITY, 48.0, f32::INFINITY), 48.0);
+    assert_eq!(clamp_column_width(f32::NAN, f32::NAN, f32::NAN), 0.0);
+    assert_eq!(clamp_column_width(100.0, f32::INFINITY, 200.0), 100.0);
+    assert_eq!(clamp_column_width(100.0, 48.0, f32::NEG_INFINITY), 48.0);
+    assert_eq!(clamp_column_width(-10.0, -5.0, -1.0), 0.0);
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(target_column_slot(&[100.0, 100.0, 100.0], 1, bad), 1);
+        assert_eq!(target_column_slot(&[100.0, bad, 100.0], 2, 10.0), 2);
+    }
+    assert_eq!(target_column_slot(&[f32::MAX, f32::MAX], 1, 0.0), 1);
+
+    let rows = [TableRowNesting::branch(0, true), TableRowNesting::leaf(1)];
+    assert_eq!(first_child_row(usize::MAX, 0, rows.len(), |i| rows[i]), None);
+    assert_eq!(first_child_row(rows.len(), 0, rows.len(), |i| rows[i]), None);
+    assert_eq!(first_child_row(usize::MAX, 0, usize::MAX, |_| TableRowNesting::leaf(1)), None);
+    assert_eq!(
+        parent_row_of(rows.len(), TableRowNesting::leaf(1), rows.len(), |i| rows[i]),
+        None
+    );
+    assert_eq!(
+        parent_row_of(rows.len() + 5, TableRowNesting::leaf(1).parent(0), rows.len(), |i| rows[i]),
+        None
+    );
+    assert_eq!(parent_row_of(0, TableRowNesting::leaf(1), 0, |i| rows[i]), None);
+
+    assert!(
+        plan_tsv_paste_in_range(
+            CellCoord::new(0, 0),
+            Some((CellCoord::new(0, 0), CellCoord::new(usize::MAX - 1, usize::MAX - 1))),
+            usize::MAX,
+            usize::MAX,
+            "x",
+        )
+        .is_empty()
+    );
+    assert!(
+        plan_tsv_paste_in_range(
+            CellCoord::new(0, 0),
+            Some((CellCoord::new(0, 0), CellCoord::new(1024, 1024))),
+            2000,
+            2000,
+            "x",
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        plan_tsv_paste_in_range(
+            CellCoord::new(0, 0),
+            Some((CellCoord::new(0, 0), CellCoord::new(1, 1))),
+            4,
+            4,
+            "x",
+        )
+        .len(),
+        4
+    );
+}
+
+#[test]
+fn plan_tsv_paste_in_range_enforces_fill_byte_budget() {
+    const _: () = assert!(tsv::MAX_TSV_FILL_CELLS == 1_024 * 1_024);
+    let max_bytes = tsv::MAX_TSV_FILL_BYTES;
+
+    // 1_048_576 * 1_024 (~1 GiB) fits MAX_TSV_FILL_CELLS but exceeds MAX_TSV_FILL_BYTES.
+    let one_kb = "a".repeat(1_024);
+    assert!(
+        plan_tsv_paste_in_range(
+            CellCoord::new(0, 0),
+            Some((CellCoord::new(0, 0), CellCoord::new(1_023, 1_023))),
+            1_024,
+            1_024,
+            &one_kb,
+        )
+        .is_empty()
+    );
+
+    // 1_024 * (MAX / 1_024 + 1) exceeds the byte budget.
+    let over_chunk = "b".repeat(max_bytes / 1_024 + 1);
+    assert!(
+        plan_tsv_paste_in_range(
+            CellCoord::new(0, 0),
+            Some((CellCoord::new(0, 0), CellCoord::new(1_023, 0))),
+            1_024,
+            1,
+            &over_chunk,
+        )
+        .is_empty()
+    );
+
+    // Exact boundary: 2 * (MAX / 2) bytes succeeds.
+    let half = "c".repeat(max_bytes / 2);
+    let exact = plan_tsv_paste_in_range(
+        CellCoord::new(0, 0),
+        Some((CellCoord::new(0, 0), CellCoord::new(0, 1))),
+        1,
+        2,
+        &half,
+    );
+    assert_eq!(exact.len(), 2);
+    assert_eq!(exact[0].0, CellCoord::new(0, 0));
+    assert_eq!(exact[1].0, CellCoord::new(0, 1));
+    assert_eq!(exact[0].1.len(), max_bytes / 2);
+    assert_eq!(exact[1].1.len(), max_bytes / 2);
+    drop(exact);
+    drop(half);
+
+    // Single-cell (1x1) paste skips the multi-cell fill guard.
+    let single = plan_tsv_paste_in_range(
+        CellCoord::new(1, 2),
+        Some((CellCoord::new(1, 2), CellCoord::new(1, 2))),
+        4,
+        4,
+        &one_kb,
+    );
+    assert_eq!(single, [(CellCoord::new(1, 2), one_kb)]);
+}
+
+#[test]
+fn ordered_and_visible_column_indices_handle_fast_paths_duplicates_and_large_tables() {
+    assert!(ordered_column_indices(&[], &[]).is_empty());
+    assert!(ordered_column_indices(&[], &["missing".to_owned()]).is_empty());
+    assert_eq!(ordered_column_indices(&["a", "b", "c"], &[]), vec![0, 1, 2]);
+
+    // Duplicate declared IDs preserve first-match order on both linear and indexed lookup paths,
+    // while duplicate and unknown order entries are skipped and unlisted indices follow in order.
+    let small_dup = ["k", "dup", "m", "dup", "n"];
+    let small_order: Vec<String> =
+        ["dup", "ghost", "dup", "n", "k"].into_iter().map(str::to_owned).collect();
+    assert_eq!(ordered_column_indices(&small_dup, &small_order), vec![1, 4, 0, 2, 3]);
+
+    let medium_dup = ["c0", "dup", "c2", "dup", "c4", "c5", "c6", "c7", "dup", "c9"];
+    let short_order: Vec<String> =
+        ["dup", "ghost", "c9", "dup"].into_iter().map(str::to_owned).collect();
+    assert_eq!(
+        ordered_column_indices(&medium_dup, &short_order),
+        vec![1, 9, 0, 2, 3, 4, 5, 6, 7, 8]
+    );
+    let indexed_order: Vec<String> =
+        ["dup", "ghost", "c9", "dup", "c5"].into_iter().map(str::to_owned).collect();
+    assert_eq!(
+        ordered_column_indices(&medium_dup, &indexed_order),
+        vec![1, 9, 5, 0, 2, 3, 4, 6, 7, 8]
+    );
+
+    // Inline `[u64; 2]` bitset boundary (128) and heap spill (> 128), touching both word edges.
+    for count in [128_usize, 135_usize] {
+        let owned: Vec<String> = (0..count).map(|i| format!("c{i}")).collect();
+        let declared: Vec<&str> = owned.iter().map(String::as_str).collect();
+        assert_eq!(ordered_column_indices(&declared, &[]), (0..count).collect::<Vec<_>>());
+
+        let picks = [count - 1, 64, 63, 0, count - 1, 127];
+        let mut order: Vec<String> = picks.iter().map(|&i| format!("c{i}")).collect();
+        order.push("unknown".to_owned());
+
+        let mut expected = vec![count - 1, 64, 63, 0];
+        if count - 1 != 127 {
+            expected.push(127);
+        }
+        for i in 0..count {
+            if !picks.contains(&i) {
+                expected.push(i);
+            }
+        }
+        assert_eq!(ordered_column_indices(&declared, &order), expected);
+    }
+
+    let mut state = TableState::new();
+    assert_eq!(state.visible_column_indices(&medium_dup), (0..10).collect::<Vec<_>>());
+    state.set_column_order(["dup", "ghost", "c9", "dup", "c5"]);
+    assert_eq!(state.visible_column_indices(&medium_dup), vec![1, 9, 5, 0, 2, 3, 4, 6, 7, 8]);
+    state.hide_column("dup");
+    state.hide_column("c5");
+    state.hide_column("absent");
+    assert_eq!(state.visible_column_indices(&medium_dup), vec![9, 0, 2, 4, 6, 7]);
+    state.reset_column_order();
+    assert_eq!(state.visible_column_indices(&medium_dup), vec![0, 2, 4, 6, 7, 9]);
 }

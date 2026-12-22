@@ -16,7 +16,7 @@ fn with(key: Key, f: impl FnOnce(&mut Mods)) -> KeyEvent {
 }
 
 fn editing(old: &str, new: &str, line: u32) -> Editing {
-    Editing::new(0, &FileDiff::from_texts("a.rs", old, new), line, DiffOptions::new()).unwrap()
+    Editing::new(0, &FileDiff::from_texts("a.rs", old, new), line, DiffOptions::new(), false).unwrap()
 }
 
 /// Types `s` at the caret, as the field does before notifying the edit model.
@@ -216,7 +216,7 @@ fn carry_preserves_edit_only_for_matching_text_and_updates_baseline() {
 fn refuses_deleted_old_only_binary_and_patch_without_texts() {
     let deleted = FileDiff::between(Some("a.rs".into()), None, "x\n", "");
     assert!(!Editing::can_edit(&deleted));
-    assert!(Editing::new(0, &deleted, 1, DiffOptions::new()).is_none());
+    assert!(Editing::new(0, &deleted, 1, DiffOptions::new(), false).is_none());
 
     let emptied = FileDiff::from_texts("a.rs", "x\n", "");
     assert_eq!(emptied.sole_side(), Some(Side::Old));
@@ -237,9 +237,78 @@ fn refuses_deleted_old_only_binary_and_patch_without_texts() {
     renamed.similarity = Some(90);
     renamed.old_mode = Some("100644".into());
     renamed.new_mode = Some("100755".into());
-    let e = Editing::new(0, &renamed, 1, DiffOptions::new()).unwrap();
+    let e = Editing::new(0, &renamed, 1, DiffOptions::new(), false).unwrap();
     let d = e.diff();
     assert_eq!(d.status, FileStatus::Renamed);
     assert_eq!(d.similarity, Some(90));
     assert_eq!(d.new_mode.as_deref(), Some("100755"));
+}
+
+#[test]
+fn wrap_mode_syncs_field_single_line_and_place_byte_clamps() {
+    let diff = FileDiff::from_texts("a.rs", "one\nhéllo🦀\n", "one\nhéllo🦀\n");
+    let mut e = Editing::new(0, &diff, 1, DiffOptions::new(), true).unwrap();
+    assert!(!e.field.is_single_line());
+
+    // In wrap mode, Down lands at the start of the next row and Up lands at the end of the
+    // preceding row so lower wrapped visual lines are never skipped.
+    e.field.set_caret("one".len());
+    assert_eq!(e.key(&key(Key::Down)), Keyed::Moved);
+    assert_eq!((e.line, e.field.focus), (2, 0));
+    assert!(!e.field.is_single_line(), "moving lines keeps wrap mode");
+    assert_eq!(e.key(&key(Key::Up)), Keyed::Moved);
+    assert_eq!((e.line, e.field.focus), (1, "one".len()));
+
+    e.set_wrap(false);
+    assert!(e.field.is_single_line());
+    e.place_byte(2, 2); // Inside 'é' (bytes 1..3)
+    assert_eq!(e.line, 2);
+    assert_eq!(e.field.focus, 1);
+    assert!(e.field.is_single_line());
+
+    e.set_wrap(true);
+    assert!(!e.field.is_single_line());
+    e.place_byte(99, 999);
+    assert_eq!(e.line, 2);
+    assert_eq!(e.field.focus, "héllo🦀".len());
+    assert!(!e.field.is_single_line());
+}
+
+#[test]
+fn bare_cr_paste_and_sync_split_lines_cleanly_without_noop_undo_churn() {
+    // A line containing a bare CR already stored in the file must not split or push undo on no-op sync.
+    let mut same = editing("a\rb\n", "a\rb\n", 1);
+    assert_eq!(same.field.text, "a\rb");
+    assert_eq!(same.undo.len(), 0);
+    assert!(!same.sync());
+    assert_eq!(same.undo.len(), 0);
+    assert_eq!(same.text(), "a\rb\n");
+
+    // Once the field actually changes, sync splits bare CR, CRLF, and LF in one undo step.
+    same.field.text = "a\rb\r\nc\nd".into();
+    same.field.focus = 4; // Between '\r' (3) and '\n' (4) -> column 0 of line 3 ("c").
+    assert!(same.sync());
+    assert_eq!(same.undo.len(), 1);
+    assert_eq!(same.text(), "a\nb\nc\nd\n");
+    assert_eq!((same.line, same.field.focus), (3, 0));
+
+    // Pasting mixed bare CR, CRLF, and LF breaks splits cleanly and places the caret after the paste.
+    let mut e = editing("xy\n", "xy\n", 1);
+    e.field.set_caret(1);
+    assert!(e.paste("1\r2\r\n3\n4"));
+    assert_eq!(e.text(), "x1\n2\n3\n4y\n");
+    assert_eq!((e.line, e.field.focus), (4, 1));
+    assert_eq!(e.undo.len(), 1);
+
+    // Direct UTF-8 and break-boundary checks for `split_edit_breaks`.
+    assert_eq!(split_edit_breaks("ab\r\ncd", 2), (vec!["ab".into(), "cd".into()], 0, 2));
+    assert_eq!(split_edit_breaks("ab\r\ncd", 3), (vec!["ab".into(), "cd".into()], 1, 0));
+    assert_eq!(split_edit_breaks("ab\r\ncd", 4), (vec!["ab".into(), "cd".into()], 1, 0));
+    assert_eq!(split_edit_breaks("a\r\rb", 2), (vec!["a".into(), "".into(), "b".into()], 1, 0));
+    assert_eq!(split_edit_breaks("a\r\rb", 3), (vec!["a".into(), "".into(), "b".into()], 2, 0));
+    assert_eq!(split_edit_breaks("a\n\rb", 3), (vec!["a".into(), "".into(), "b".into()], 2, 0));
+    assert_eq!(split_edit_breaks("é\r🦀", 1), (vec!["é".into(), "🦀".into()], 0, 0));
+    assert_eq!(split_edit_breaks("é\r🦀", 5), (vec!["é".into(), "🦀".into()], 1, 0));
+    assert_eq!(split_edit_breaks("é\r\n🦀", 3), (vec!["é".into(), "🦀".into()], 1, 0));
+    assert_eq!(split_edit_breaks("é\r\n🦀", 99), (vec!["é".into(), "🦀".into()], 1, "🦀".len()));
 }

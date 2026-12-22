@@ -18,16 +18,14 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 #[cfg(any(test, not(target_arch = "wasm32")))]
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 #[cfg(any(test, not(target_arch = "wasm32")))]
 use std::sync::mpsc;
 #[cfg(any(test, not(target_arch = "wasm32")))]
-use std::sync::OnceLock;
-#[cfg(any(test, not(target_arch = "wasm32")))]
 use std::time::Duration;
 use rune_core::{machine::Seq, time::Instant};
-#[cfg(any(test, all(not(target_arch = "wasm32"), not(wayland_only))))]
-use zeroize::Zeroizing;
+#[cfg(any(test, target_os = "macos", target_os = "windows", target_os = "ios", target_os = "android"))]
+use rune_core::zeroize::Zeroizing;
 
 mod backend;
 mod process;
@@ -60,13 +58,16 @@ mod write;
 pub(crate) mod windows;
 #[cfg(test)]
 mod windows_tests;
-#[cfg(any(x11, test))]
+#[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), test))]
 mod x11;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub mod native;
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub mod retire;
 #[cfg(not(target_arch = "wasm32"))]
 mod worker;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
@@ -99,6 +100,9 @@ pub use native::{
     clipboard_available_formats, clipboard_read_format, clipboard_read_primary,
     clipboard_read_primary_format, clipboard_write_formats, keep_alive, set_keep_alive,
 };
+#[cfg(target_os = "ios")]
+#[doc(hidden)]
+pub use native::{IosSyncPaste, try_read_ios_paste_sync};
 pub use secret::{SecretCopy, SecretState};
 pub use watch::{ClipboardSubscription, on_changed};
 pub use web_file::{MAX_WEB_FILES, WebFile};
@@ -117,7 +121,18 @@ pub use process::native_worker_started;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { rune_core::sync::lock_unpoisoned(m) }
 
+/// Extractor returning `(byte_range, pill_id)` pairs parsed from clipboard HTML.
+pub type HtmlPillExtractor = fn(&str) -> Vec<(std::ops::Range<usize>, String)>;
 
+static HTML_PILL_EXTRACTOR: OnceLock<HtmlPillExtractor> = OnceLock::new();
+
+/// Registers the HTML pill extractor used to recognize Rune's own copied pills on round-trip
+/// paste. Called lazily by `rune` when text editing is first used so apps without editable fields
+/// never root `rune_edit::TextEdit::from_html` through `rune-transfer`.
+#[inline]
+pub fn register_html_pill_extractor(extractor: HtmlPillExtractor) {
+    HTML_PILL_EXTRACTOR.set(extractor).ok();
+}
 
 /// How often the worker checks that a held secret is still on the clipboard. Where there is no
 /// change count (Linux) it compares the text's fingerprint, so it checks less often.
@@ -129,10 +144,15 @@ const WATCH: Duration = if cfg!(any(target_os = "macos", target_os = "ios", targ
 };
 
 /// The pill copy Rune wrote last, while the clipboard still holds that exact write.
+///
+/// When copied before `register_html_pill_extractor` has run, `html` keeps the copied markup so
+/// pill ranges can be extracted lazily once text editing mounts (or compared via sanitized HTML
+/// equality when `rune-transfer` is used standalone without `rune-edit`).
 struct OwnPills {
     revision: Option<u64>,
     text_print: u64,
-    pills: Vec<(std::ops::Range<usize>, String)>,
+    html: String,
+    pills: Option<Vec<(std::ops::Range<usize>, String)>>,
 }
 
 /// The outside moments of a write, in the order it reaches them: encoding an image, starting a
@@ -157,8 +177,14 @@ struct Core {
     own_pills: Option<OwnPills>,
     last_own_revision: Option<u64>,
     active_lost: Option<(Option<u64>, LostNotice)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    mutation_gen: u64,
 }
 impl Core {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn with_mutation_gen(mutation_gen: u64) -> Self {
+        Self { mutation_gen, ..Self::default() }
+    }
     #[cfg(not(target_arch = "wasm32"))]
     fn is_idle(&self) -> bool { self.hold.is_free() && self.active_lost.is_none() }
 
@@ -179,9 +205,16 @@ impl Core {
 
     fn handle<B: Backend>(&mut self, cb: &mut B, request: Request) {
         match request {
-            Request::Write(copy, notify) => self.write(cb, copy, notify, &RealTime),
+            Request::Write(copy, notify) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.mutation_gen = self.mutation_gen.wrapping_add(1);
+                }
+                self.write(cb, copy, notify, &RealTime);
+            }
             #[cfg(not(target_arch = "wasm32"))]
             Request::WriteDirect { mut offer, reply } => {
+                self.mutation_gen = self.mutation_gen.wrapping_add(1);
                 match cb.write_offer(&offer, false) {
                     Ok(()) => {
                         let notice = (!cb.handles_own_lost_notice()).then(|| offer.take_lost_notice()).flatten();
@@ -199,10 +232,24 @@ impl Core {
                     }
                 }
             }
-            Request::Clear(which) => self.clear(cb, which.as_ref()),
+            Request::Clear(which) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.mutation_gen = self.mutation_gen.wrapping_add(1);
+                }
+                self.clear(cb, which.as_ref());
+            }
             #[cfg(not(target_arch = "wasm32"))]
             Request::Read { purpose, reply, wake } => {
                 if let Some(answer) = self.answer(cb, purpose) && reply.send(answer).is_ok() { wake(); }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::ReadPrefetched { purpose, content, revision, write_gen, reply, wake } => {
+                if let Some(answer) = self.answer_prefetched(cb, purpose, content, revision, write_gen)
+                    && reply.send(answer).is_ok()
+                {
+                    wake();
+                }
             }
             #[cfg(not(target_arch = "wasm32"))]
             Request::Formats { id, reply, wake } => {
@@ -234,7 +281,7 @@ impl Core {
             Request::Wake => {},
             #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
             Request::SupersedeWrite => {
-                cb.note_external_write();
+                self.mutation_gen = self.mutation_gen.wrapping_add(1);
                 self.fire_active_lost();
                 self.apply(cb, HoldEvent::Lost);
                 self.own_pills = None;
@@ -242,23 +289,53 @@ impl Core {
         }
     }
 
-    fn answer<B: Backend>(&mut self, cb: &mut B, purpose: Purpose) -> Option<Reply> {
-        let mut reply = purpose.answer(cb)?;
-        if let Reply::Content { content, .. } = &mut reply && let Some(own) = &self.own_pills {
-            let rev_ok = match (own.revision, cb.revision()) {
+    fn mark_own_pills_if_matching(&mut self, reply: &mut Reply, revision: Option<u64>) {
+        if let Reply::Content { content, .. } = reply && let Some(own) = &mut self.own_pills {
+            let rev_ok = match (own.revision, revision) {
                 (Some(a), Some(b)) => a == b,
                 (None, None) => true,
                 _ => false,
             };
             let html_ok = content.html().is_some_and(|h| {
-                let frag = rune_edit::TextEdit::from_html(h);
-                frag.pills().count() == own.pills.len()
-                    && frag.pills().zip(&own.pills).all(|((r1, id1), (r2, id2))| r1 == *r2 && id1 == id2)
+                if let Some(extract) = HTML_PILL_EXTRACTOR.get() {
+                    let expected = own.pills.get_or_insert_with(|| extract(&own.html));
+                    if expected.is_empty() {
+                        return false;
+                    }
+                    let pills = extract(h);
+                    pills.len() == expected.len()
+                        && pills.iter().zip(expected.iter()).all(|((r1, id1), (r2, id2))| r1 == r2 && id1 == id2)
+                } else {
+                    !own.html.is_empty() && html::sanitize_html(&own.html) == h
+                }
             });
             if rev_ok && self.keys.hash_one(content.text()) == own.text_print && html_ok {
                 content.mark_own_pills();
             }
         }
+    }
+
+    fn answer<B: Backend>(&mut self, cb: &mut B, purpose: Purpose) -> Option<Reply> {
+        let mut reply = purpose.answer(cb)?;
+        let rev = cb.revision();
+        self.mark_own_pills_if_matching(&mut reply, rev);
+        Some(reply)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn answer_prefetched<B: Backend>(
+        &mut self,
+        cb: &mut B,
+        purpose: Purpose,
+        content: Option<ClipboardContent>,
+        revision: Option<u64>,
+        write_gen: u64,
+    ) -> Option<Reply> {
+        if self.mutation_gen != write_gen {
+            return self.answer(cb, purpose);
+        }
+        let mut reply = purpose.reply(content)?;
+        self.mark_own_pills_if_matching(&mut reply, revision);
         Some(reply)
     }
 
@@ -315,15 +392,25 @@ impl Core {
             .then(|| copy.content.html())
             .flatten()
             .filter(|h| h.contains("<span data-pill="))
-            .map(|h| {
-                let frag = rune_edit::TextEdit::from_html(h);
-                OwnPills {
-                    revision: rev,
-                    text_print: self.keys.hash_one(copy.content.text()),
-                    pills: frag.pills().map(|(r, id)| (r, id.to_owned())).collect(),
+            .and_then(|h| {
+                let text_print = self.keys.hash_one(copy.content.text());
+                if let Some(extract) = HTML_PILL_EXTRACTOR.get() {
+                    let pills = extract(h);
+                    (!pills.is_empty()).then(|| OwnPills {
+                        revision: rev,
+                        text_print,
+                        html: String::new(),
+                        pills: Some(pills),
+                    })
+                } else {
+                    Some(OwnPills {
+                        revision: rev,
+                        text_print,
+                        html: h.to_owned(),
+                        pills: None,
+                    })
                 }
-            })
-            .filter(|o| !o.pills.is_empty());
+            });
         if let (Some(delay), Some(slot)) = (copy.clear_after, slot) {
             slot.held();
             let due = steps.now().checked_add(delay);

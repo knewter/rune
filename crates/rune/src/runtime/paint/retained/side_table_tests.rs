@@ -2,6 +2,8 @@
 //! splicing/re-composition (#7307), fallback translation/opacity/truncation (#7308), and
 //! chrome `LayerMotionBlurDraw` pose-gate disjointness (#7309).
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use rune_motion::Vec2;
 use rune_paint::Kind;
 
@@ -570,4 +572,364 @@ fn exempt_range_exclusive_end_does_not_absorb_following_sibling_on_splice_or_iso
         Some(Kind::Layer),
         "following isolated sibling's opening Kind::Layer starts at exclusive exempt_range.end"
     );
+}
+#[test]
+fn pose_chrome_effect_rects_clear_scopes_system_materials_and_backdrop_filters() {
+    use crate::SystemMaterial;
+    use crate::render::BackdropFilterDraw;
+    use crate::system_material::{MaterialDraw, MaterialParams};
+    use rune_paint::Instance;
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Clean,
+        DisjointMaterial,
+        EnclosingMaterial,
+        OverlappingMaterial,
+        ChildMaterial,
+        DisjointBlur,
+        OverlappingBlur,
+        HaloBlur,
+    }
+
+    fn view(mode: &Mode, _: &mut Cx<Mode>) -> El {
+        let spec = RetainedLayerSpec::new(RetainedLayerId(9623)).with_scroll(
+            ScrollConfig::vertical(PopulatedRange::vertical(0.0, 800.0), 0.0),
+        );
+        let mut list = col()
+            .key("pose-scroll")
+            .absolute(40.0, 40.0)
+            .size(160.0, 140.0)
+            .scroll(ScrollSpec::default())
+            .children((0..24).map(|_| el().size(140.0, 28.0).fill(FG_A)));
+        if matches!(mode, Mode::ChildMaterial) {
+            list = list.child(el().size(120.0, 24.0).system_material(SystemMaterial::Sidebar));
+        }
+        let mut root = el().w_full().h_full().fill(BG);
+        if matches!(mode, Mode::EnclosingMaterial) {
+            root = root.system_material(SystemMaterial::Sidebar);
+        }
+        root = match mode {
+            Mode::DisjointMaterial => {
+                root.child(el().absolute(0.0, 0.0).size(30.0, 240.0).system_material(SystemMaterial::Sidebar))
+            }
+            Mode::OverlappingMaterial => {
+                root.child(el().absolute(10.0, 10.0).size(60.0, 60.0).system_material(SystemMaterial::Sidebar))
+            }
+            Mode::DisjointBlur => root.child(
+                // sigma = 2 -> reach = 3*2 + 2 = 8 (+1 guard = 9): [0..20] -> [-9..29], disjoint from [40, 40, 200, 180].
+                el().absolute(0.0, 0.0).size(20.0, 20.0).backdrop_blur(BackdropBlur::new(2.0).saturate(1.4)),
+            ),
+            Mode::OverlappingBlur => root.child(
+                el().absolute(50.0, 50.0).size(30.0, 30.0).backdrop_blur(BackdropBlur::new(2.0).saturate(1.4)),
+            ),
+            Mode::HaloBlur => root.child(
+                // sigma = 10 -> reach = 3*10 + 2 = 32 (+1 guard = 33): [0..20] -> [-33..53], halo overlaps 40.
+                el().absolute(0.0, 0.0).size(20.0, 20.0).backdrop_blur(BackdropBlur::new(10.0).saturate(1.4)),
+            ),
+            Mode::Clean | Mode::EnclosingMaterial | Mode::ChildMaterial => root,
+        };
+        root.child(list.retained_layer(spec))
+    }
+
+    let make_armed = |mode: Mode| {
+        let mut rt = Runtime::new(mode, view, (260.0, 240.0), Env::new(true, 1.0));
+        let _ = rt.frame(0.0);
+        let plan = rt.present_arm_pose_headless([260, 240]).expect("arm pose");
+        rt.wheel_event(
+            WheelEvent::new(0.0, -72.0).at(120.0, 110.0).precise(false).notch(true),
+        );
+        assert!(rt.core().retained_present_animating());
+        (rt, plan)
+    };
+
+    // 1. Disjoint sidebar material and full-window enclosing background material admit PoseOnly.
+    for mode in [Mode::DisjointMaterial, Mode::EnclosingMaterial] {
+        let (mut rt, _) = make_armed(mode);
+        assert!(!rt.core().paint.materials.is_empty());
+        assert!(rt.core().pose_chrome_effect_rects_clear(None));
+        assert!(!rt.core().has_continuous_pose_blocker());
+        assert_eq!(rt.core().can_pose_only_frame(), Ok(()));
+        rt.present_shutdown();
+    }
+
+    // 2. Partially overlapping chrome material rejects with CompositorOrEffectPass.
+    {
+        let (mut rt, _) = make_armed(Mode::OverlappingMaterial);
+        assert!(!rt.core().paint.materials.is_empty());
+        assert!(!rt.core().pose_chrome_effect_rects_clear(None));
+        assert!(rt.core().has_continuous_pose_blocker());
+        assert_eq!(rt.core().can_pose_only_frame(), Err(PoseRejectReason::CompositorOrEffectPass));
+        rt.present_shutdown();
+    }
+
+    // 3. Material child inside scrolling retained subtree fails closed (even if geometry-disjoint).
+    {
+        let mut rt = Runtime::new(Mode::ChildMaterial, view, (260.0, 240.0), Env::new(true, 1.0));
+        let _ = rt.frame(0.0);
+        assert!(rt.present_arm_pose_headless([260, 240]).is_err());
+        rt.present_shutdown();
+
+        let (mut clean, _) = make_armed(Mode::Clean);
+        let root_node = clean.core().paint.present.as_deref().and_then(|b| b.armed_pose_layer()).unwrap().root_node;
+        let child_idx = clean.core().tree.node_index[&root_node] + 1;
+        let child_id = clean.core().tree.nodes[child_idx].id;
+        clean.core_mut().paint.materials.push(MaterialDraw::new(
+            child_id,
+            SystemMaterial::Sidebar,
+            [0.0, 0.0, 10.0, 10.0],
+            0.0,
+            false,
+            1.0,
+            MaterialParams::default(),
+        ));
+        assert!(!clean.core().pose_chrome_effect_rects_clear(None));
+        assert_eq!(clean.core().can_pose_only_frame(), Err(PoseRejectReason::CompositorOrEffectPass));
+        clean.present_shutdown();
+    }
+
+    // 4. Disjoint root-pass backdrop_filter admits PoseOnly and passes precheck_pose_arm_stream_for_scissor.
+    {
+        let (mut rt, plan) = make_armed(Mode::DisjointBlur);
+        assert!(!rt.core().paint.backdrop_filters.is_empty());
+        assert!(rt.core().pose_chrome_effect_rects_clear(None));
+        assert!(!rt.core().has_continuous_pose_blocker());
+        assert_eq!(rt.core().can_pose_only_frame(), Ok(()));
+        let (prefix, retained, suffix) = {
+            let bridge = rt.core().paint.present.as_deref().unwrap();
+            let z = bridge.contents[0].z_slot.min(bridge.base_instances.len());
+            (
+                bridge.base_instances[..z].to_vec(),
+                bridge.contents[0].instances.clone(),
+                bridge.base_instances[z..].to_vec(),
+            )
+        };
+        assert_eq!(
+            crate::compose::precheck_pose_arm_stream_for_scissor(&prefix, &retained, &suffix, Some(plan.scissor_px)),
+            Ok(())
+        );
+        rt.present_shutdown();
+    }
+
+    // 5. Box-overlapping and halo-overlapping backdrop_filters reject with CompositorOrEffectPass.
+    for mode in [Mode::OverlappingBlur, Mode::HaloBlur] {
+        let (mut rt, plan) = make_armed(mode);
+        assert!(!rt.core().paint.backdrop_filters.is_empty());
+        assert!(!rt.core().pose_chrome_effect_rects_clear(None));
+        assert!(rt.core().has_continuous_pose_blocker());
+        assert_eq!(rt.core().can_pose_only_frame(), Err(PoseRejectReason::CompositorOrEffectPass));
+        let (prefix, retained, suffix) = {
+            let bridge = rt.core().paint.present.as_deref().unwrap();
+            let z = bridge.contents[0].z_slot.min(bridge.base_instances.len());
+            (
+                bridge.base_instances[..z].to_vec(),
+                bridge.contents[0].instances.clone(),
+                bridge.base_instances[z..].to_vec(),
+            )
+        };
+        assert_eq!(
+            crate::compose::precheck_pose_arm_stream_for_scissor(&prefix, &retained, &suffix, Some(plan.scissor_px)),
+            Err(PoseRejectReason::CompositorOrEffectPass)
+        );
+        rt.present_shutdown();
+    }
+
+    // 6. Backdrop_filter inside retained span or nested inside an isolated Kind::Layer rejects.
+    {
+        let (mut rt, plan) = make_armed(Mode::Clean);
+        let retained_start = plan.retained_start;
+        let mut bb: Instance = bytemuck::Zeroable::zeroed();
+        bb.rect = [0.0, 0.0, 10.0, 10.0];
+        bb.params[0] = 1.0;
+        bb.params[1] = rune_paint::KIND_BACKDROP_BLUR;
+        rt.core_mut().paint.backdrop_filters.push(BackdropFilterDraw::new(
+            retained_start,
+            rune_core::ColorMatrix::sepia(0.5),
+        ));
+        assert!(!rt.core().pose_chrome_effect_rects_clear(None));
+        rt.core_mut().paint.backdrop_filters.clear();
+        assert_eq!(
+            crate::compose::precheck_pose_arm_stream_for_scissor(&[], &[bb], &[], Some(plan.scissor_px)),
+            Err(PoseRejectReason::CompositorOrEffectPass)
+        );
+        rt.present_shutdown();
+    }
+}
+
+#[test]
+fn retained_local_rect_is_invariant_across_1_25x_scroll_offsets() {
+    use crate::present::PresentRect;
+
+    let scale = 1.25_f32;
+    let base_bounds = PresentRect::new(12.0, 48.0, 400.0, 600.0);
+    for &(local_x, local_y, w, h) in &[
+        (0.0_f32, 0.0_f32, 80.0_f32, 24.0_f32),
+        (16.0, 48.0, 200.0, 36.0),
+        (24.0, 1_234.0, 180.0, 44.0),
+        (8.0, 12_345.0, 120.0, 28.0),
+    ] {
+        let expected = PresentRect::new(local_x, local_y, w, h);
+        for px in 0..=400 {
+            let offset = Vec2::new((px as f32) * 0.8, (px as f32) / scale);
+            let round_dpi = |v: f32| (v * scale) / scale;
+            let rect = [
+                round_dpi(base_bounds.x + local_x - offset.x),
+                round_dpi(base_bounds.y + local_y - offset.y),
+                round_dpi(base_bounds.x + local_x + w - offset.x),
+                round_dpi(base_bounds.y + local_y + h - offset.y),
+            ];
+            assert_eq!(
+                super::retained_local_rect(rect, base_bounds, offset),
+                expected,
+                "px={px} local=({local_x}, {local_y}) offset={offset:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn retained_local_rect_preserves_narrow_positive_extents() {
+    use crate::present::PresentRect;
+
+    let zero_base = PresentRect::ZERO;
+    let narrow_x = super::retained_local_rect([0.0, 0.0, 0.005, 10.0], zero_base, Vec2::ZERO);
+    assert_eq!(narrow_x, PresentRect::new(0.0, 0.0, 0.005, 10.0));
+    assert!(!narrow_x.is_empty());
+
+    let narrow_y = super::retained_local_rect([0.0, 0.0, 10.0, 0.005], zero_base, Vec2::ZERO);
+    assert_eq!(narrow_y, PresentRect::new(0.0, 0.0, 10.0, 0.005));
+    assert!(!narrow_y.is_empty());
+
+    for (base, offset) in [
+        (PresentRect::new(12.0, 48.0, 400.0, 600.0), Vec2::new(100.8, 250.4)),
+        (PresentRect::ZERO, Vec2::new(1_000_000.0, 1_000_000.0)),
+    ] {
+        let got = super::retained_local_rect([0.0, 0.0, 0.005, 10.0], base, offset);
+        assert!(
+            got.w > 0.0 && got.h > 0.0 && !got.is_empty(),
+            "base={base:?} offset={offset:?} got={got:?}"
+        );
+    }
+
+    let empty = super::retained_local_rect([4.0, 4.0, 4.0, 10.0], zero_base, Vec2::ZERO);
+    assert_eq!(empty.w, 0.0);
+    assert!(empty.is_empty());
+}
+
+#[test]
+fn overlay_occluders_and_drawn_rects_reuse_buffers_across_frames() {
+    use std::collections::HashSet;
+
+    use crate::Live;
+    #[allow(unused_imports)]
+    use crate::runtime::paint::PaintSlotExt as _;
+
+    struct ReuseState {
+        tick: u32,
+        row_rect: Live<[f32; 4]>,
+        show_empty_second: bool,
+    }
+
+    const ID_A: RetainedLayerId = RetainedLayerId(95);
+    const ID_B: RetainedLayerId = RetainedLayerId(96);
+    fn view(s: &ReuseState, _: &mut Cx<ReuseState>) -> El {
+        let mut root = el().w_full().h_full().fill(BG).child(
+            col()
+                .key("ret-a")
+                .absolute(0.0, 0.0)
+                .size(120.0, 80.0)
+                .fill(BG)
+                .child(
+                    el().key("row-a")
+                        .size(100.0, 20.0)
+                        .fill(FG_A)
+                        .drawn_rect_into(&s.row_rect),
+                )
+                .child(
+                    el().key("tick-a")
+                        .size(10.0 + (s.tick % 4) as f32, 4.0)
+                        .fill(FG_B),
+                )
+                .retained_layer(RetainedLayerSpec::new(ID_A)),
+        );
+        if s.show_empty_second {
+            root = root.child(
+                col()
+                    .key("ret-b")
+                    .absolute(0.0, 90.0)
+                    .size(120.0, 40.0)
+                    .fill(BG)
+                    .retained_layer(RetainedLayerSpec::new(ID_B)),
+            );
+        }
+        for i in 0..4usize {
+            root = root.child(
+                el().key(format!("occ-{i}"))
+                    .absolute(200.0, i as f32 * 10.0)
+                    .size(10.0, 8.0)
+                    .hit(),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(
+        ReuseState {
+            tick: 0,
+            row_rect: Live::new([0.0; 4]),
+            show_empty_second: false,
+        },
+        view,
+        (260.0, 160.0),
+        Env::new(true, 1.0),
+    );
+
+    let mut occluder_ptrs = HashSet::new();
+    let mut drawn_ptrs = HashSet::new();
+    for frame in 0..10 {
+        if frame > 0 {
+            rt.update(|s, _| s.tick += 1);
+        }
+        let _ = rt.frame(1.0 / 60.0);
+        let content = rt.present_layer_content(ID_A).expect("eligible layer A");
+        assert_eq!(content.overlay_occluders.len(), 4);
+        let keep = rt.core().paint.keep.get().expect("paint keep");
+        let groups = keep.retained.drawn_rect_groups();
+        assert_eq!(groups.len(), 1);
+        let slice = keep.retained.drawn_rect_slice(&groups[0]);
+        assert_eq!(slice.len(), 1);
+        if frame >= 1 {
+            drawn_ptrs.insert(slice.as_ptr() as usize);
+        }
+        if frame >= 2 {
+            occluder_ptrs.insert(content.overlay_occluders.as_ptr() as usize);
+        }
+    }
+    assert_eq!(
+        occluder_ptrs.len(),
+        2,
+        "populate_overlay_occluders must reuse the 2 pooled overlay_occluders buffers"
+    );
+    assert_eq!(
+        drawn_ptrs.len(),
+        1,
+        "capture_retained_drawn_rects must reuse drawn_rect_entries capacity in place"
+    );
+
+    // Closing a second eligible layer with zero drawn_rect descendants preserves layer A's slice.
+    let expected_drawn_ptr = *drawn_ptrs.iter().next().unwrap();
+    rt.update(|s, _| {
+        s.show_empty_second = true;
+        s.tick += 1;
+    });
+    let _ = rt.frame(1.0 / 60.0);
+    assert!(rt.present_layer_content(ID_B).is_some());
+    let keep = rt.core().paint.keep.get().expect("paint keep");
+    let groups = keep.retained.drawn_rect_groups();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].layer_id, ID_A);
+    let slice = keep.retained.drawn_rect_slice(&groups[0]);
+    assert_eq!(slice.len(), 1);
+    assert_eq!(slice.as_ptr() as usize, expected_drawn_ptr);
+    rt.present_shutdown();
 }

@@ -1,8 +1,10 @@
 //! Read-only geometry adapter shared by eager [`SortableLayout`] and virtualized row snapshots.
 
 use super::super::layout::{
-    ResolvedDragTarget, SortableLayout, find_item_rect, resolve_drag_target, resolve_drag_target_with_drop_onto,
+    ResolvedDragTarget, SortableLayout, find_item_rect, resolve_drag_target_allowed,
+    resolve_drag_target_with_drop_onto_allowed,
 };
+use super::super::measure::DropOntoFlags;
 use super::super::types::SortableHitPolicy;
 
 /// Read-only geometry adapter shared by eager [`SortableLayout`] and virtualized row snapshots.
@@ -24,9 +26,12 @@ pub(crate) trait DragSource {
     ) -> ResolvedDragTarget;
 }
 
+const _: Option<&dyn DragSource> = None;
+
 pub(crate) struct LayoutDragSource<'a> {
     pub layout: &'a SortableLayout,
-    pub drop_onto_flags: &'a [Vec<bool>],
+    pub drop_onto_flags: DropOntoFlags<'a>,
+    pub allowed_groups: Option<&'a [bool]>,
 }
 
 impl DragSource for LayoutDragSource<'_> {
@@ -61,7 +66,7 @@ impl DragSource for LayoutDragSource<'_> {
         hit_policy: SortableHitPolicy,
     ) -> ResolvedDragTarget {
         if check_drop_onto {
-            resolve_drag_target_with_drop_onto(
+            resolve_drag_target_with_drop_onto_allowed(
                 self.layout,
                 from_group,
                 from_index,
@@ -70,10 +75,18 @@ impl DragSource for LayoutDragSource<'_> {
                 self.drop_onto_flags,
                 pointer_y,
                 hit_policy,
+                self.allowed_groups,
             )
         } else {
-            let (target, noop) =
-                resolve_drag_target(self.layout, from_group, from_index, dragged_ids, pointer_y, hit_policy);
+            let (target, noop) = resolve_drag_target_allowed(
+                self.layout,
+                from_group,
+                from_index,
+                dragged_ids,
+                pointer_y,
+                hit_policy,
+                self.allowed_groups,
+            );
             ResolvedDragTarget::Gap { target, noop }
         }
     }

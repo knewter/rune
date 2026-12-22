@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -731,13 +733,14 @@ fn single_line_truncate_resize_reuse_elision_and_alignment_parity() {
 
     let origin_x = |rt: &Runtime<()>, key: &str| -> f32 {
         let core = rt.core();
-        let n = core.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
-        let ins = core.tree.tables.node_inset(n);
+        let i = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
+        let n = &core.tree.nodes[i];
+        let ins = core.node_inset(n);
         let (_, origin) = crate::runtime::commit::text_layout::text_extent(
             ins,
             n.text_spec().unwrap(),
             n.text_layout().unwrap().view(),
-            n.target,
+            core.node_target(i),
             2.0,
         );
         origin[0]
@@ -902,18 +905,20 @@ fn relayout_scan_cache_gates_and_invalidates_across_rebuild() {
     let mut rt = Runtime::new(State { with_extras: false }, view, (400.0, 300.0), env);
     rt.set_paint_keep_strict(true);
     rt.frame(0.0);
+    assert_eq!((rt.core().commit.reuse.layout_scan_seeds, rt.core().commit.reuse.layout_scan_hits), (0, 0));
 
-    // Consecutive Relayouts populate and hit RelayoutScanCache with all scan flags false.
-    for w in [520.0, 440.0, 600.0] {
+    // Relayout #1 seeds from NodeIndex; Relayout #2+ hits RelayoutScanCache with all flags false.
+    for (idx, w) in [520.0, 440.0, 600.0].into_iter().enumerate() {
         rt.set_viewport((w, 300.0), 1.0);
         rt.frame(DT);
         assert_eq!(rt.paint_keep_mismatches(), 0);
+        assert_eq!((rt.core().commit.reuse.layout_scan_seeds, rt.core().commit.reuse.layout_scan_hits), (1, idx as u64));
         let scan = rt.core().commit.reuse.layout_scan.expect("RelayoutScanCache populated");
         assert!(!scan.has_aspect_fit && !scan.has_trailing && !scan.has_auto_line_widgets);
     }
 
-    // Rebuild introducing aspect_fit + trailing_on_last_line must invalidate the cached scan
-    // explicitly even if public stats counters are mutated.
+    // Rebuild introducing aspect_fit + trailing_on_last_line invalidates the cached scan and
+    // re-seeds from NodeIndex even if public stats counters are mutated.
     rt.update(|s, _| s.with_extras = true);
     rt.frame(DT);
     assert!(rt.core().commit.reuse.layout_scan.is_none(), "Rebuild must clear RelayoutScanCache");
@@ -922,6 +927,7 @@ fn relayout_scan_cache_gates_and_invalidates_across_rebuild() {
     rt.set_viewport((320.0, 240.0), 1.0);
     rt.frame(DT);
     assert_eq!(rt.paint_keep_mismatches(), 0);
+    assert_eq!((rt.core().commit.reuse.layout_scan_seeds, rt.core().commit.reuse.layout_scan_hits), (2, 2));
     let scan = rt.core().commit.reuse.layout_scan.expect("RelayoutScanCache refreshed");
     assert!(scan.has_aspect_fit && scan.has_trailing && !scan.has_auto_line_widgets);
 
@@ -934,4 +940,59 @@ fn relayout_scan_cache_gates_and_invalidates_across_rebuild() {
             assert!((a[k] - b[k]).abs() < 0.05, "{key} rect {a:?} != fresh {b:?}");
         }
     }
+    // Dropping both caches forces the fused full scan without missing flags, then caches again.
+    let len = rt.core().tree.nodes.len();
+    rt.core_mut().tree.node_index.mark_synced_unscanned(len);
+    rt.core_mut().commit.reuse.layout_scan = None;
+    rt.set_viewport((360.0, 240.0), 1.0);
+    rt.frame(DT);
+    assert_eq!((rt.core().commit.reuse.layout_scan_seeds, rt.core().commit.reuse.layout_scan_hits), (2, 2));
+    let scan = rt.core().commit.reuse.layout_scan.expect("RelayoutScanCache rescanned");
+    assert!(scan.has_aspect_fit && scan.has_trailing && !scan.has_auto_line_widgets);
+}
+#[test]
+fn steady_state_virtual_relayout_reuses_anchor_buffer_and_marks_quiet_rows() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(400.0, 240.0)
+            .scroll(crate::ScrollSpec::default())
+            .child(
+                col().key("list").w_full().growth(crate::GrowthSpec::default()).virtual_rows(
+                    200,
+                    24.0,
+                    |_: &(), i| std::borrow::Cow::Owned(format!("r{i:03}")),
+                    |_: &(), i| el().key(format!("r{i:03}")).w_full().h(24.0).child(text(format!("Row {i}"))),
+                ),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 240.0), Env::new(true, 1.0));
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+    for _ in 0..8 {
+        rt.frame(DT);
+    }
+    rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 120.0));
+    rt.frame(DT);
+
+    // Warm one Relayout resize so the anchor String buffer is established.
+    rt.set_viewport((440.0, 240.0), 1.0);
+    rt.frame(DT);
+    let anchor_ptr = rt.core().commit.virtuals.values().next().unwrap().anchor.as_ref().unwrap().0.as_ptr();
+    let rebuilds_before = rt.stats.rebuilds;
+    let relayouts_before = rt.stats.relayouts;
+
+    for w in [480.0, 420.0, 500.0] {
+        rt.set_viewport((w, 240.0), 1.0);
+        rt.frame(DT);
+        assert_eq!(rt.paint_keep_mismatches(), 0);
+        let v = rt.core().commit.virtuals.values().next().unwrap();
+        assert_eq!(v.anchor.as_ref().unwrap().0.as_ptr(), anchor_ptr, "anchor buffer must not reallocate");
+    }
+    assert_eq!(rt.stats.rebuilds, rebuilds_before, "steady resize must stay on Relayout");
+    assert_eq!(rt.stats.relayouts, relayouts_before + 3);
+    let list_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("list")).unwrap();
+    let mounted_rows: Vec<_> = rt.core().tree.nodes.iter().filter(|n| n.parent() == Some(list_idx)).collect();
+    assert!(!mounted_rows.is_empty() && mounted_rows.iter().all(|n| n.virtual_mount()));
 }

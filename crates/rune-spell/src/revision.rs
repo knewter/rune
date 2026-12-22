@@ -11,7 +11,7 @@ static LEARN_REV: AtomicU64 = AtomicU64::new(0);
 
 type TestMisspelledFn = fn(&str) -> Vec<(usize, usize)>;
 
-thread_local! {
+rune_core::tls::thread_local! {
     /// Thread-local deterministic checker override for headless cross-platform tests.
     static TEST_OVERRIDE: Cell<Option<TestMisspelledFn>> = const { Cell::new(None) };
     /// Bumped when [`TEST_OVERRIDE`] changes so accessibility stamps invalidate on this thread.
@@ -70,7 +70,7 @@ pub fn thread_learn_count() -> u64 {
 /// Fast `FxHasher` digest of a string slice for thread-local spellcheck caches.
 #[inline]
 pub(crate) fn hash_str(s: &str) -> u64 {
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     s.hash(&mut h);
     h.finish()
 }
@@ -79,7 +79,7 @@ pub(crate) fn hash_str(s: &str) -> u64 {
 /// thread-local test overrides so accessibility stamps know when misspelled runs may have changed.
 #[doc(hidden)]
 pub fn revision() -> u64 {
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     (
         crate::generation(),
         crate::arrivals(),

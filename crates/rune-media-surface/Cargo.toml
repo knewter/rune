@@ -1,0 +1,65 @@
+[package]
+name = "rune-media-surface"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Zero-copy native video surfaces (IOSurface, D3D shared textures, Linux dmabufs, AHardwareBuffer, web external textures), refcounted video frame handles, and rational time primitives for Rune."
+
+[features]
+default = ["metal-backend", "metal-wgsl-compiler", "web-video", "wgsl-compiler", "rune-gpu/default"]
+# macOS and iOS: interoperate with Rune's native Metal backend (zero-copy CVPixelBuffer import).
+metal-backend = ["rune-gpu/metal-backend"]
+# Web (`wasm32-unknown-unknown`): compile `SurfaceRenderer`, `SurfaceImporter`, `ExternalSurface`,
+# and `video.wgsl` so CPU `ByteFrame` native surfaces render on WebGPU/WebGL2 without browser
+# `<video>` or DOM external-image bindings (`web-video`). No effect on native.
+web-surface = []
+# Web (`wasm32`): upload browser video and external image frames into a pooled `Rgba8Unorm` GPU
+# texture via `Queue::copy_external_image_to_texture` (WebGPU and WebGL2). Implies `web-surface`.
+# Off (for example with `default-features = false`), `web-sys` media bindings are omitted (and
+# without `web-surface`, `SurfaceRenderer` stays uninhabited and `video.wgsl` is omitted).
+web-video = ["web-surface", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys"]
+# Enable runtime WGSL compilation/validation via `rune-wgsl-gpu` (backed by `rune-wgsl`) and `rune-gpu/wgsl-compiler` (implied by `default`).
+wgsl-compiler = ["dep:rune-wgsl-gpu", "rune-gpu/wgsl-compiler"]
+# macOS and iOS: runtime WGSL->MSL translation via `rune-wgsl-gpu` on Rune's native Metal backend (implied by `default`).
+metal-wgsl-compiler = ["wgsl-compiler", "rune-gpu/metal-wgsl-compiler"]
+# Deprecated no-op alias (Apple uses direct Metal).
+wgpu-metal-fallback = []
+# Internal test hooks consumed by `rune-media-av`'s `[dev-dependencies]` unit tests.
+test-hooks = []
+
+[dependencies]
+bytemuck = { workspace = true }
+rune-core = { workspace = true }
+rune-gpu = { workspace = true }
+rune-image = { workspace = true }
+rune-staging = { workspace = true }
+rune-wgsl-gpu = { workspace = true, optional = true }
+
+[dev-dependencies]
+rune-gpu = { workspace = true, features = ["test-shader-archives"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rune-wgsl = { workspace = true, default-features = false }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+js-sys = { workspace = true, optional = true }
+wasm-bindgen = { workspace = true, optional = true }
+web-sys = { workspace = true, optional = true, features = ["CanvasRenderingContext2d", "Document", "Element", "HtmlCanvasElement", "HtmlElement", "HtmlMediaElement", "HtmlVideoElement", "ImageBitmap", "OffscreenCanvas", "VideoFrame", "Window"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+# Zero-copy Metal import (`NativeSurface`): CoreFoundation, CoreGraphics, CoreVideo, Foundation,
+# IOSurface, and Metal (no AVFoundation or CoreMedia).
+rune-objc = { workspace = true, features = ["core-graphics", "core-video", "foundation", "io-surface", "metal"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# Flat Win32 C types, constants, and functions; COM interfaces for D3D/DXGI live in
+# `rune_gpu::win_com`.
+rune-win32 = { workspace = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+# Raw Vulkan external memory/semaphore interop (`native_surface::linux` dmabufs and
+# `native_surface::android` AHardwareBuffer import) via `rune_gpu::vk`.
+libc = { workspace = true }
+
+[lints]
+workspace = true

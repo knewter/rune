@@ -5,8 +5,9 @@
 //! - Parse frozen `v1`-compatible `--apply-update` CLI arguments (`0` extra CLI flags before `--`).
 //! - Prewarm staged `.exe` / `.dll` `.text`/`.rdata` pages into the OS standby list (`#851`) while
 //!   waiting on the exiting parent PID via `WaitForSingleObject`.
-//! - Publish the staged bundle via KTM TxF (or `Mode::Plain` fallback) with 128-try
-//!   `ERROR_SHARING_VIOLATION` backoff (`50 × 10 ms + 77 × 250 ms`, 127 sleeps).
+//! - Publish the staged bundle via KTM TxF (probed at most once per operation), `Mode::Plain`
+//!   whole-dir swap for `0..QUICK_TRIES` (`50 × 10 ms`), or `Mode::InPlace` child-entry fallback
+//!   on directory-hold refusals, with 128-try backoff (`50 × 10 ms + 77 × 250 ms`, 127 sleeps).
 //! - Confirm the published bundle's identity at `root` and refresh `HKCU` `DisplayVersion`.
 //! - Relaunch the replacement executable (when `--relaunch`), verifying readiness via
 //!   `$RUNE_READY_DIR` receipt, visible top-level Win32 window (`v2 -> v1` downgrade parity), or
@@ -21,27 +22,33 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rune_core::time::{UNIX_EPOCH, system_now};
-use windows_sys::Win32::Foundation::{
+use rune_win32::Win32::Foundation::{
     CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, WAIT_OBJECT_0,
 };
-use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-use windows_sys::Win32::System::Threading::{
+use rune_win32::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use rune_win32::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 
 use crate::apply::{WindowsApplyArgs, parse_windows_apply_argv};
+use crate::crypto::{DigestProvider, ShaDigestProvider};
 use crate::handoff::windows::{
-    HandoffEffect, HandoffEvent, HandoffState, PublishFailure, post_publish_mismatch_outcome, step,
+    HandoffEffect, HandoffEvent, HandoffState, PublishFailure, step,
 };
 use crate::store::UpdateStore;
+use crate::tx::windows::{PublishError, format_publish_error, is_dir_hold_error};
 
 pub use super::handoff_spawn::{FAULT_CROSS_DEVICE_EXDEV, hand_off_staged};
 use super::handoff_spawn::{
     ReadyDirGuard, prepare_ready_dir, reopen_and_record_failure, spawn_app, wait_new_ready,
 };
 use super::receipt::ApplyLog;
+#[cfg(test)]
+pub(crate) use super::recovery::recover_post_publish_mismatch;
+use super::recovery;
+use super::timing::{CountingDigest, WindowsTiming, tx_mode_label};
 use super::txf::Mode;
-use super::{beside, bundle, plain, receipt, sweep};
+use super::{beside, bundle, plain, receipt};
 
 /// Environment variable passing an optional companion DLL name to a `v2` Windows helper without
 /// adding CLI flags before `--` (`R-02`).
@@ -58,7 +65,7 @@ pub const TEST_UNINSTALL_KEY_ENV: &str = "RUNE_UPDATE_TEST_UNINSTALL_KEY";
 pub const EXIT_WAIT_MS: u32 = 120_000;
 /// Total directory publish retry attempts across transient sharing/scanner holds.
 pub const RENAME_TRIES: u32 = 128;
-/// Number of initial fast 10 ms retries before switching to 250 ms backoff.
+/// Number of initial fast 10 ms retries before switching to 250 ms backoff / in-place fallback.
 pub const QUICK_TRIES: u32 = 50;
 
 /// Host hook invoked after a Windows update swap succeeds to refresh install metadata
@@ -101,6 +108,15 @@ pub fn run_if_asked(_data_dir: impl FnOnce() -> Option<PathBuf>) {
 /// across `v1 -> v2` handoffs while still allowing explicit `RUNE_UPDATE_*` env overrides from
 /// `v2` callers.
 pub fn run_if_asked_with(make_cfg: impl FnOnce() -> SupervisorConfig) {
+    run_if_asked_with_digest(make_cfg, &ShaDigestProvider);
+}
+
+/// Like [`run_if_asked_with`], identifying and verifying bundles through `digest` without adding
+/// fields to [`SupervisorConfig`].
+pub fn run_if_asked_with_digest(
+    make_cfg: impl FnOnce() -> SupervisorConfig,
+    digest: &dyn DigestProvider,
+) {
     let args_os: Vec<OsString> = std::env::args_os().skip(1).collect();
     if args_os.first().and_then(|a| a.to_str()) != Some("--apply-update") {
         return;
@@ -122,7 +138,7 @@ pub fn run_if_asked_with(make_cfg: impl FnOnce() -> SupervisorConfig) {
     {
         cfg.registry_base = Some(base);
     }
-    std::process::exit(run_apply_args(&args, &cfg));
+    std::process::exit(run_apply_args_with_digest(&args, &cfg, digest));
 }
 
 /// Infers `<exe_stem>.dll` when `configured` is `None` and a regular non-reparse companion library
@@ -148,28 +164,47 @@ pub(crate) fn infer_companion_dll(
 
 /// Runs the Windows `--apply-update` supervisor state machine to completion and returns its exit code.
 pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
+    run_apply_args_with_digest(args, cfg, &ShaDigestProvider)
+}
+
+/// Like [`run_apply_args`], identifying and verifying bundles through `digest_provider` without
+/// adding fields to [`SupervisorConfig`].
+pub fn run_apply_args_with_digest(
+    args: &WindowsApplyArgs,
+    cfg: &SupervisorConfig,
+    digest_provider: &dyn DigestProvider,
+) -> i32 {
+    run_apply_args_inner(
+        args,
+        cfg,
+        digest_provider,
+        crate::apply::click_epoch_us_from_env(),
+        crate::apply::verify_quick_us_from_env(),
+    )
+}
+
+pub(crate) fn run_apply_args_inner(
+    args: &WindowsApplyArgs,
+    cfg: &SupervisorConfig,
+    digest_provider: &dyn DigestProvider,
+    click_epoch_us: Option<u64>,
+    verify_quick_us: Option<u64>,
+) -> i32 {
     let mut effective_cfg = cfg.clone();
     effective_cfg.companion_dll =
         infer_companion_dll(&args.staged, &args.exe, cfg.companion_dll.as_deref());
 
-    let log = ApplyLog::new(&args.updates);
+    let helper_age_us = process_age_us();
+    let mut timing = WindowsTiming::new(args, helper_age_us, click_epoch_us, verify_quick_us);
+    let counting = CountingDigest::new(digest_provider);
+    let log = ApplyLog::new_buffered(&args.updates);
     log.line(&format!(
         "installing {} from {} into {} (process age {} us)",
         args.version,
         args.staged.display(),
         args.root.display(),
-        process_age_us()
+        helper_age_us
     ));
-
-    let mut warm_guard = if args.relaunch {
-        bundle::warm_standby_image_pages(
-            &args.staged,
-            &args.exe,
-            effective_cfg.companion_dll.as_deref(),
-        )
-    } else {
-        None
-    };
 
     let old_dir = beside(&args.root, &format!("old-{}", std::process::id()));
     use crate::store::ApplyFailureKind;
@@ -190,7 +225,41 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
         match step(&mut state, event) {
             HandoffEffect::WaitOldExit { .. } => {
                 let wait_ms = resolve_exit_wait_ms(&effective_cfg);
-                if args.wait == 0 || wait_for_exit(args.wait, wait_ms) {
+                // Pre-acquire before waiting (parent never holds it); retry in `PublishSwap` if busy.
+                if args.wait != 0 && install_lock.is_none() {
+                    let lock_began = rune_core::time::now();
+                    install_lock = crate::tx::InstallLock::acquire(&args.root, false).ok();
+                    timing.lock_us = Some(crate::apply::elapsed_us_since(lock_began));
+                }
+                timing.pre_wait_us = Some(timing.elapsed_us());
+                // Start chunked standby warming only after `InstallLock` and `pre_wait_us`, and
+                // only when waiting on a parent PID so it overlaps strictly with `WaitOldExit`.
+                let warm_guard = if args.relaunch && args.wait != 0 {
+                    let warm_began = rune_core::time::now();
+                    let guard = bundle::warm_standby_image_pages(
+                        &args.staged,
+                        &args.exe,
+                        effective_cfg.companion_dll.as_deref(),
+                    );
+                    timing.warm_us = Some(crate::apply::elapsed_us_since(warm_began));
+                    guard
+                } else {
+                    None
+                };
+                let exit_began = rune_core::time::now();
+                let exited = args.wait == 0 || wait_for_exit(args.wait, wait_ms);
+                timing.exit_wait_us = if args.wait == 0 {
+                    Some(0)
+                } else {
+                    Some(crate::apply::elapsed_us_since(exit_began))
+                };
+                // Cancel remaining prefetch chunks (and join/close any unmapped `<staged>` handles)
+                // immediately when the wait ends, before `PublishSwap` or `FailBeforeSwap`.
+                if let Some(guard) = warm_guard {
+                    guard.finish();
+                }
+                if exited {
+                    timing.mark("helper.old_exited");
                     log.line(&format!("process {} exited", args.wait));
                     event = HandoffEvent::OldPidExited;
                 } else {
@@ -203,28 +272,35 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                 }
             }
             HandoffEffect::PublishSwap => {
-                if let Some(guard) = warm_guard.take() {
-                    guard.finish();
-                }
-                // Hold the exclusive install lock across prior-id capture, publish, verification,
-                // readiness wait, rollback, and verified relaunch until supervisor exit (child
-                // readiness handshakes never acquire `.install.lock`, so this is deadlock-free).
-                match crate::tx::InstallLock::acquire(&args.root, false) {
-                    Ok(lock) => install_lock = Some(lock),
-                    Err(e) => {
-                        let reason = format!("install lock busy or unavailable: {e}");
-                        log.line(&reason);
-                        failure_kind = ApplyFailureKind::MechanismBlocked;
-                        allow_reopen = false;
-                        event = HandoffEvent::PublishFailed {
-                            reason,
-                            status: PublishFailure::Unchanged,
-                        };
-                        continue;
+                // Hold `.install.lock` until exit (child readiness never acquires it).
+                if install_lock.is_none() {
+                    let lock_began = rune_core::time::now();
+                    let res = crate::tx::InstallLock::acquire(&args.root, false);
+                    timing.lock_us = Some(crate::apply::elapsed_us_since(lock_began));
+                    match res {
+                        Ok(lock) => install_lock = Some(lock),
+                        Err(e) => {
+                            let reason = format!("install lock busy or unavailable: {e}");
+                            log.line(&reason);
+                            failure_kind = ApplyFailureKind::MechanismBlocked;
+                            allow_reopen = false;
+                            event = HandoffEvent::PublishFailed {
+                                reason,
+                                status: PublishFailure::Unchanged,
+                            };
+                            continue;
+                        }
                     }
                 }
                 let dll = effective_cfg.companion_dll.as_deref();
-                let expected = match bundle::identify(&args.staged, &args.exe, dll) {
+                let has_dll = dll.is_some();
+                let staged_began = rune_core::time::now();
+                let before = counting.sha256_calls();
+                let staged_res =
+                    super::stamp::identify_for_swap_with(&args.staged, &args.exe, dll, &counting);
+                timing.identify_staged_us = Some(crate::apply::elapsed_us_since(staged_began));
+                timing.record_dll_hashes(before, counting.sha256_calls(), has_dll);
+                let mut expected = match staged_res {
                     Ok(id) => id,
                     Err(e) => {
                         let reason = format!("staged bundle is unavailable: {e}");
@@ -237,27 +313,89 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                         continue;
                     }
                 };
+                timing.mark("helper.staged_identified");
                 log.line("staged build identified");
-                let prior_id = bundle::identify(&args.root, &args.exe, dll).ok();
-                match publish_with_retry(&args.root, &args.staged, &old_dir, &log) {
+                let prior_began = rune_core::time::now();
+                let before = counting.sha256_calls();
+                let mut prior_id =
+                    super::stamp::identify_for_swap_with(&args.root, &args.exe, dll, &counting)
+                        .ok();
+                timing.identify_prior_us = Some(crate::apply::elapsed_us_since(prior_began));
+                timing.record_dll_hashes(before, counting.sha256_calls(), has_dll);
+                timing.mark("helper.prior_identified");
+                // `Mode::InPlace` moves child entries into the existing pinned `root` (keeping
+                // `root`'s directory `FileIdInfo` and updating each moved file's `ChangeTime`),
+                // so upgrade stamp-only identities to full SHA-256 right before entering the rare
+                // `InPlace` fallback—only while each untouched directory still matches its stamp.
+                let place_began = rune_core::time::now();
+                let mut staged_verify_failed = false;
+                let publish_res = publish_with_retry_for_inner(
+                    &args.root,
+                    &args.staged,
+                    &old_dir,
+                    Some(&args.exe),
+                    dll,
+                    &log,
+                    &mut || {
+                        let before = counting.sha256_calls();
+                        let staged_up =
+                            expected.upgrade_to_full(&args.staged, &args.exe, dll, &counting);
+                        timing.record_dll_hashes(before, counting.sha256_calls(), has_dll);
+                        match staged_up {
+                            Ok(Some(full)) => expected = full,
+                            Ok(None) => {}
+                            Err(err) => {
+                                staged_verify_failed = true;
+                                return Err(err);
+                            }
+                        }
+                        // Keep `prior_id` upgrade failure non-blocking so an intact staged install
+                        // can still proceed; leaving `prior_id` as an un-upgraded `Stamp` ensures
+                        // any subsequent rollback still fails closed to `Unrestored`.
+                        let before = counting.sha256_calls();
+                        let upgraded_prior = prior_id.as_ref().and_then(|prior| {
+                            prior
+                                .upgrade_to_full(&args.root, &args.exe, dll, &counting)
+                                .ok()
+                                .flatten()
+                        });
+                        timing.record_dll_hashes(before, counting.sha256_calls(), has_dll);
+                        if let Some(full) = upgraded_prior {
+                            prior_id = Some(full);
+                        }
+                        Ok(())
+                    },
+                );
+                match publish_res {
                     Ok(mode) => {
-                        if !bundle::matches_id(&args.root, &args.exe, dll, &expected) {
-                            let recovery = recover_post_publish_mismatch(
+                        timing.tx_mode = Some(tx_mode_label(mode));
+                        timing.swapped_via = Some(mode.label());
+                        let before = counting.sha256_calls();
+                        let matched = expected.matches(&args.root, &args.exe, dll, &counting);
+                        timing.record_dll_hashes(before, counting.sha256_calls(), has_dll);
+                        timing.place_us = Some(crate::apply::elapsed_us_since(place_began));
+                        if !matched {
+                            log.flush_and_disable_buffering();
+                            let before = counting.sha256_calls();
+                            let rec = recovery::recover_post_publish_mismatch_with(
                                 args,
                                 &old_dir,
                                 dll,
                                 prior_id.as_ref(),
                                 effective_cfg.store.as_deref(),
+                                &counting,
                                 &log,
                             );
-                            failure_kind = recovery.kind;
-                            allow_reopen = recovery.relaunch_verified;
+                            timing.record_dll_hashes(before, counting.sha256_calls(), has_dll);
+                            failure_kind = rec.kind;
+                            allow_reopen = rec.relaunch_verified;
                             event = HandoffEvent::PublishFailed {
-                                reason: recovery.reason,
-                                status: recovery.status,
+                                reason: rec.reason,
+                                status: rec.status,
                             };
                             continue;
                         }
+                        timing.mark("helper.swapped");
                         receipt::clear_apply_failure(&args.updates);
                         log.line(&format!("{} is in place ({})", args.version, mode.label()));
                         event = HandoffEvent::Published(SwapToken {
@@ -265,21 +403,41 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                             mode,
                         });
                     }
-                    Err((e, status)) => {
-                        let reason = format!("couldn't publish {}: {e}", args.version);
-                        log.line(&reason);
-                        failure_kind = if status == PublishFailure::Unrestored {
-                            ApplyFailureKind::RollbackFailed
+                    Err((err, status)) => {
+                        timing.place_us = Some(crate::apply::elapsed_us_since(place_began));
+                        let (diag, kind) = if staged_verify_failed {
+                            (
+                                format!(
+                                    "staged bundle verification failed before in-place swap: {}",
+                                    err.io
+                                ),
+                                ApplyFailureKind::VerificationFailed,
+                            )
                         } else {
-                            ApplyFailureKind::MechanismBlocked
+                            let diag = format_publish_error(
+                                err.phase, &err.path, &args.root, &args.exe, dll, &err.io,
+                            );
+                            let kind = if status == PublishFailure::Unrestored {
+                                ApplyFailureKind::RollbackFailed
+                            } else {
+                                ApplyFailureKind::MechanismBlocked
+                            };
+                            (diag, kind)
                         };
-                        event = HandoffEvent::PublishFailed { reason, status };
+                        log.line(&format!("couldn't publish {}: {diag}", args.version));
+                        failure_kind = kind;
+                        event = HandoffEvent::PublishFailed {
+                            reason: diag,
+                            status,
+                        };
                     }
                 }
             }
             HandoffEffect::SpawnNew => match prepare_ready_dir(&args.updates) {
                 Ok(ready_guard) => match spawn_app(args, Some(&ready_guard.ready_dir), &log) {
-                    Ok(child) => {
+                    Ok((child, spawn_us)) => {
+                        timing.spawn_us = Some(spawn_us);
+                        timing.mark("helper.spawned");
                         event = HandoffEvent::Spawned {
                             child,
                             ready_pipe: ready_guard,
@@ -301,14 +459,19 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
             HandoffEffect::WaitNewReady { timeout } => {
                 let ready_budget = resolve_ready_timeout(&effective_cfg, timeout);
                 let expected_exe = args.root.join(&args.exe);
+                let ready_began = rune_core::time::now();
                 let result = match &mut state {
                     HandoffState::WaitingNewReady {
                         child, ready_pipe, ..
                     } => wait_new_ready(child, &ready_pipe.ready_dir, &expected_exe, ready_budget),
                     _ => Err("missing child handle during WaitNewReady".to_owned()),
                 };
+                timing.ready_wait_us = Some(crate::apply::elapsed_us_since(ready_began));
                 match result {
-                    Ok(()) => {
+                    Ok(outcome) => {
+                        timing.launched_via = Some(outcome.launched_via);
+                        timing.ready_source = outcome.source;
+                        timing.mark("helper.ready_frame");
                         log.line("replacement process ready");
                         event = HandoffEvent::NewReady;
                     }
@@ -320,6 +483,7 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                         event = HandoffEvent::NewFailedBeforeReady(reason);
                     }
                 }
+                log.flush_and_disable_buffering();
             }
             HandoffEffect::RollbackSwap {
                 failed_child,
@@ -331,16 +495,24 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                     child.kill().ok();
                     child.wait().ok();
                 }
+                let prefer_inplace = matches!(
+                    &state,
+                    HandoffState::RollingBack { swap, .. } if swap.mode == Mode::InPlace
+                );
                 log.line(&format!("rolling back {} after: {reason}", args.version));
-                match rollback_published(
+                log.flush_and_disable_buffering();
+                match recovery::rollback_published(
                     &args.root,
                     &old_dir,
                     &args.staged,
                     &args.exe,
+                    effective_cfg.companion_dll.as_deref(),
+                    prefer_inplace,
                     effective_cfg.store.as_deref(),
                     &log,
                 ) {
                     Ok(()) => {
+                        timing.mark("helper.rolled_back");
                         log.line("rollback restored previous install");
                         event = HandoffEvent::RollbackSucceeded;
                     }
@@ -353,6 +525,7 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
             HandoffEffect::ReopenRestoredAndFail { swap, reason } => {
                 let _ = swap.mode;
                 reopen_and_record_failure(args, digest, failure_kind, &reason, args.relaunch, &log);
+                timing.flush_json(false, Some(&reason), counting.sha256_calls());
                 break 1;
             }
             HandoffEffect::FinishRollbackFailed {
@@ -363,6 +536,7 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                 let _ = swap.mode;
                 let msg = format!("{reason}; rollback failed: {rollback_error}");
                 record_fail(ApplyFailureKind::RollbackFailed, &msg);
+                timing.flush_json(false, Some(&msg), counting.sha256_calls());
                 break 1;
             }
             HandoffEffect::FailBeforeSwap {
@@ -370,11 +544,9 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                 retire_stage,
                 reopen_old,
             } => {
-                if let Some(guard) = warm_guard.take() {
-                    guard.finish();
-                }
+                log.flush_and_disable_buffering();
                 if retire_stage {
-                    retire_staged_if_safe(&args.root, &args.staged, &args.exe, &log);
+                    recovery::retire_staged_if_safe(&args.root, &args.staged, &args.exe, &log);
                 }
                 reopen_and_record_failure(
                     args,
@@ -384,10 +556,14 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                     reopen_old && allow_reopen,
                     &log,
                 );
+                timing.flush_json(false, Some(&reason), counting.sha256_calls());
                 break 1;
             }
             HandoffEffect::FinalizeQuitOnly { swap } => {
-                finalize_cleanup(args, &effective_cfg, &swap.old_dir, &log);
+                log.flush_and_disable_buffering();
+                recovery::finalize_cleanup(args, &effective_cfg, &swap.old_dir, digest_provider, &log);
+                timing.mark("helper.finalized");
+                timing.flush_json(true, None, counting.sha256_calls());
                 break 0;
             }
             HandoffEffect::FinalizeRelaunch {
@@ -397,241 +573,21 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
             } => {
                 drop(ready_pipe);
                 drop(child);
-                finalize_cleanup(args, &effective_cfg, &swap.old_dir, &log);
+                timing.flush_json(true, None, counting.sha256_calls());
+                recovery::finalize_cleanup(args, &effective_cfg, &swap.old_dir, digest_provider, &log);
+                timing.mark("helper.finalized");
+                timing.flush_json(true, None, counting.sha256_calls());
                 break 0;
             }
             HandoffEffect::Unexpected { reason, .. } => {
                 record_fail(ApplyFailureKind::MechanismBlocked, reason);
+                timing.flush_json(false, Some(reason), counting.sha256_calls());
                 break 1;
             }
         }
     };
     drop(install_lock);
     code
-}
-
-fn finalize_cleanup(
-    args: &WindowsApplyArgs,
-    cfg: &SupervisorConfig,
-    old_dir: &Path,
-    log: &ApplyLog,
-) {
-    // Refresh HKCU DisplayVersion strictly after readiness (or quit-only swap) succeeds so an
-    // early-crash rollback never leaves the failed version registered in Windows Uninstall.
-    refresh_uninstall_entry(args, cfg, log);
-    match plain::retire_retrying(old_dir, Some(&args.exe)) {
-        Ok(m) => log.line(&format!("retired previous bundle ({})", m.label())),
-        Err(e) => log.line(&format!("previous bundle kept for later launch: {e}")),
-    }
-    let swept = sweep::sweep_post_apply(
-        &args.root,
-        &args.staged,
-        &args.version,
-        &args.exe,
-        cfg.companion_dll.as_deref(),
-        cfg.store.as_deref(),
-    );
-    if swept > 0 {
-        log.line(&format!("swept {swept} superseded update bundle(s)"));
-    }
-}
-
-fn refresh_uninstall_entry(args: &WindowsApplyArgs, cfg: &SupervisorConfig, log: &ApplyLog) {
-    if let Some(ref cb) = cfg.on_post_publish_refresh {
-        match cb(&args.root) {
-            Ok(true) => log.line("refreshed install metadata via host hook"),
-            Ok(false) => log.line("host refresh hook reported no-op"),
-            Err(e) => log.line(&format!("host refresh hook failed: {e}")),
-        }
-        return;
-    }
-    #[cfg(feature = "win-install")]
-    {
-        #[cfg(any(test, feature = "test-hooks"))]
-        let env_base = std::env::var_os(TEST_UNINSTALL_KEY_ENV)
-            .and_then(|v| v.into_string().ok())
-            .filter(|s| !s.is_empty());
-        #[cfg(not(any(test, feature = "test-hooks")))]
-        let env_base: Option<String> = None;
-        let isolated_base = cfg.registry_base.as_deref().or(env_base.as_deref());
-        let base_key = isolated_base.unwrap_or(crate::win_install::UNINSTALL_KEY);
-        let resolved = cfg
-            .product
-            .clone()
-            .map(|mut p| {
-                p.version = args.version.clone();
-                p
-            })
-            .or_else(|| {
-                crate::win_install::registry::find_product_by_root_under(
-                    base_key,
-                    &args.root,
-                    &args.exe,
-                    cfg.companion_dll.as_deref(),
-                    &args.version,
-                )
-            });
-        if let Some(updated) = resolved {
-            let res = match isolated_base {
-                Some(base) => crate::win_install::refresh_under(base, &updated, &args.root),
-                None => crate::win_install::refresh(&updated, &args.root),
-            };
-            match res {
-                Ok(true) => log.line("refreshed uninstall entry DisplayVersion"),
-                Ok(false) => log.line("install root not registered; skipped uninstall refresh"),
-                Err(e) => log.line(&format!("couldn't refresh uninstall entry: {e}")),
-            }
-        }
-    }
-    #[cfg(not(feature = "win-install"))]
-    let _ = (args, cfg, log);
-}
-
-fn retire_staged_if_safe(root: &Path, staged: &Path, exe_name: &str, log: &ApplyLog) {
-    let Some(parent) = root.parent() else { return };
-    if staged == root || staged.parent() != Some(parent) {
-        return;
-    }
-    let Some(stage_name) = staged.file_name().map(|n| n.to_string_lossy()) else {
-        return;
-    };
-    let root_name = super::dir_name(root);
-    let ready_prefix = format!(".{root_name}.ready-");
-    let staging_prefix = format!(".{root_name}.staging-");
-    let safe = super::strip_prefix_ci(&stage_name, &ready_prefix).is_some()
-        || super::strip_prefix_ci(&stage_name, &staging_prefix).is_some();
-    if safe {
-        match plain::retire_retrying(staged, Some(exe_name)) {
-            Ok(_) => log.line(&format!("retired failed stage {}", staged.display())),
-            Err(e) => log.line(&format!("kept failed stage {}: {e}", staged.display())),
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct PostPublishMismatchRecovery {
-    pub(crate) reason: String,
-    pub(crate) status: PublishFailure,
-    pub(crate) kind: crate::store::ApplyFailureKind,
-    pub(crate) relaunch_verified: bool,
-}
-
-pub(crate) fn recover_post_publish_mismatch(
-    args: &WindowsApplyArgs,
-    old_dir: &Path,
-    companion_dll: Option<&str>,
-    prior_id: Option<&bundle::BundleId>,
-    store: Option<&dyn UpdateStore>,
-    log: &ApplyLog,
-) -> PostPublishMismatchRecovery {
-    use crate::store::ApplyFailureKind;
-
-    let base = "staged bundle could not be confirmed at install path";
-    log.line(base);
-    let (rollback_ok, detail) = if old_dir.join(&args.exe).is_file() {
-        log.line(&format!(
-            "rolling back {} after post-publish identity mismatch",
-            args.version
-        ));
-        match rollback_published(&args.root, old_dir, &args.staged, &args.exe, store, log) {
-            Ok(()) => (true, None),
-            Err(err) => (false, Some(format!("rollback failed: {err}"))),
-        }
-    } else if old_dir.exists() {
-        let m = format!(
-            "previous backup at {} is missing {}",
-            old_dir.display(),
-            args.exe
-        );
-        (false, Some(m))
-    } else {
-        let m = format!("previous backup unavailable at {}", old_dir.display());
-        (false, Some(m))
-    };
-
-    let restored_ok = rollback_ok
-        && prior_id.is_some_and(|id| bundle::matches_id(&args.root, &args.exe, companion_dll, id));
-    let outcome = post_publish_mismatch_outcome(args.relaunch, rollback_ok, restored_ok);
-    let detail = if rollback_ok && !restored_ok {
-        Some("restored bundle failed prior identity verification".to_owned())
-    } else {
-        detail
-    };
-    let reason = match detail {
-        Some(ref msg) => {
-            log.line(msg);
-            format!("{base}; {msg}")
-        }
-        None => {
-            log.line("rollback restored verified previous install after identity mismatch");
-            base.to_owned()
-        }
-    };
-    let kind = if outcome.status == PublishFailure::Restored {
-        ApplyFailureKind::VerificationFailed
-    } else {
-        ApplyFailureKind::RollbackFailed
-    };
-    if outcome.status == PublishFailure::Unrestored && args.relaunch {
-        log.line("refusing to relaunch unverified install after rollback failure");
-    }
-    PostPublishMismatchRecovery {
-        reason,
-        status: outcome.status,
-        kind,
-        relaunch_verified: outcome.relaunch_verified,
-    }
-}
-
-/// Restores `old_dir` back into `root`, retires the crashed replacement bundle (`discard`,
-/// leaving `.failed-<pid>` for the next `sweep` if mapped by a hardlinked helper), and clears
-/// `.<root>.stage-receipt.json` + store staged receipt ONLY when they reference `failed_stage`.
-fn rollback_published(
-    root: &Path,
-    old_dir: &Path,
-    failed_stage: &Path,
-    exe_name: &str,
-    store: Option<&dyn UpdateStore>,
-    log: &ApplyLog,
-) -> Result<(), String> {
-    let discard = beside(root, &format!("failed-{}", std::process::id()));
-    for attempt in 0..32u32 {
-        let res = if root.exists() {
-            plain::publish(root, old_dir, &discard).map(|_| ())
-        } else {
-            std::fs::rename(old_dir, root).map_err(|e| (e, PublishFailure::Unrestored))
-        };
-        match res {
-            Ok(()) => {
-                if discard.exists() {
-                    match plain::retire_retrying(&discard, Some(exe_name)) {
-                        Ok(_) => log.line("retired crashed replacement bundle"),
-                        Err(e) => log.line(&format!(
-                            "crashed bundle kept as {} for next sweep: {e}",
-                            discard.display()
-                        )),
-                    }
-                }
-                if let Some(stage_name) = failed_stage.file_name().and_then(|n| n.to_str()) {
-                    if let Some(store) = store {
-                        receipt::clear_stage_if_dir(root, store, stage_name);
-                    } else {
-                        #[cfg(feature = "win-install")]
-                        crate::win_install::clear_stage_receipt(root, Some(stage_name));
-                    }
-                }
-                return Ok(());
-            }
-            Err((e, _)) if attempt + 1 < 32 => {
-                if attempt % 8 == 0 {
-                    log.line(&format!("rollback retry {}: {e}", attempt + 1));
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err((e, _)) => return Err(e.to_string()),
-        }
-    }
-    Err("rollback retries exhausted".to_owned())
 }
 
 #[allow(unsafe_code)]
@@ -659,56 +615,114 @@ pub fn publish_with_retry(
     old: &Path,
     log: &ApplyLog,
 ) -> Result<Mode, (std::io::Error, PublishFailure)> {
-    let mut last: Option<(std::io::Error, PublishFailure)> = None;
+    publish_with_retry_for(root, staged, old, None, None, log).map_err(|(e, s)| (e.io, s))
+}
+
+/// Retries publish with per-operation KTM TxF latching on `tx_not_supported` and automatic
+/// `Mode::InPlace` fallback at `attempt == QUICK_TRIES` when `MoveOldAside` is blocked by a
+/// directory-hold Win32 error while `root` remains intact (`PublishFailure::Unchanged`).
+pub fn publish_with_retry_for(
+    root: &Path,
+    staged: &Path,
+    old: &Path,
+    exe_name: Option<&str>,
+    companion_dll: Option<&str>,
+    log: &ApplyLog,
+) -> Result<Mode, (PublishError, PublishFailure)> {
+    publish_with_retry_for_inner(root, staged, old, exe_name, companion_dll, log, &mut || {
+        Ok(())
+    })
+}
+
+pub(crate) fn publish_with_retry_for_inner(
+    root: &Path,
+    staged: &Path,
+    old: &Path,
+    exe_name: Option<&str>,
+    companion_dll: Option<&str>,
+    log: &ApplyLog,
+    on_inplace: &mut dyn FnMut() -> std::io::Result<()>,
+) -> Result<Mode, (PublishError, PublishFailure)> {
+    let mut try_txf = true;
+    let mut use_inplace = false;
+    let mut last: Option<(PublishError, PublishFailure)> = None;
+
     for attempt in 0..RENAME_TRIES {
         #[cfg(any(test, feature = "test-hooks"))]
         if let Some((err, fast_sleep)) = fault_sharing_violation(attempt) {
-            if attempt % 10 == 0 {
+            if attempt.is_multiple_of(10) {
                 log.line(&format!("swap refused at try {}: {err}", attempt + 1));
             }
-            last = Some((err, PublishFailure::Unchanged));
+            last = Some((PublishError::new("move", root, err), PublishFailure::Unchanged));
             if attempt + 1 < RENAME_TRIES {
+                if attempt == 0 {
+                    log.flush_and_disable_buffering();
+                }
                 if fast_sleep {
                     std::thread::yield_now();
                 } else {
-                    std::thread::sleep(Duration::from_millis(if attempt < QUICK_TRIES {
-                        10
-                    } else {
-                        250
-                    }));
+                    let ms = if attempt < QUICK_TRIES { 10 } else { 250 };
+                    std::thread::sleep(Duration::from_millis(ms));
                 }
             }
             continue;
         }
 
-        match plain::publish(root, staged, old) {
+        if attempt == QUICK_TRIES
+            && let Some((ref prev_err, prev_status)) = last
+            && prev_status == PublishFailure::Unchanged
+            && root.exists()
+            && is_dir_hold_error(&prev_err.io)
+        {
+            if let Err(err) = on_inplace() {
+                return Err((
+                    PublishError::new("verify", staged, err),
+                    PublishFailure::Unchanged,
+                ));
+            }
+            use_inplace = true;
+            log.line("whole-dir rename blocked after quick retries; switching to in-place fallback");
+        }
+
+        match plain::publish_ext(
+            root,
+            staged,
+            old,
+            exe_name,
+            companion_dll,
+            &mut try_txf,
+            use_inplace,
+        ) {
             Ok(mode) => {
                 if attempt > 0 {
                     log.line(&format!("folders swapped at try {}", attempt + 1));
                 }
                 return Ok(mode);
             }
-            Err((e, status)) => {
-                if attempt % 10 == 0 {
-                    log.line(&format!("swap refused at try {}: {e}", attempt + 1));
+            Err((err, status)) => {
+                if attempt.is_multiple_of(10) {
+                    log.line(&format!("swap refused at try {}: {}", attempt + 1, err.io));
                 }
-                last = Some((e, status));
-                if !root.exists() || !status.root_intact() {
+                let stop_inplace = use_inplace
+                    && !is_dir_hold_error(&err.io)
+                    && err.io.kind() != std::io::ErrorKind::PermissionDenied;
+                last = Some((err, status));
+                if !root.exists() || !status.root_intact() || stop_inplace {
                     break;
                 }
             }
         }
         if attempt + 1 < RENAME_TRIES {
-            std::thread::sleep(Duration::from_millis(if attempt < QUICK_TRIES {
-                10
-            } else {
-                250
-            }));
+            if attempt == 0 {
+                log.flush_and_disable_buffering();
+            }
+            let ms = if attempt < QUICK_TRIES { 10 } else { 250 };
+            std::thread::sleep(Duration::from_millis(ms));
         }
     }
     Err(last.unwrap_or_else(|| {
         (
-            std::io::Error::other("rename failed"),
+            PublishError::new("move", root, std::io::Error::other("rename failed")),
             PublishFailure::Unchanged,
         )
     }))
@@ -722,13 +736,13 @@ fn fault_sharing_violation(attempt: u32) -> Option<(std::io::Error, bool)> {
     match action {
         crate::fault::FaultAction::Fail(_) => Some((
             std::io::Error::from_raw_os_error(
-                windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32,
+                rune_win32::Win32::Foundation::ERROR_SHARING_VIOLATION as i32,
             ),
             true,
         )),
         crate::fault::FaultAction::RetryThenSucceed { attempts } if attempt < attempts => Some((
             std::io::Error::from_raw_os_error(
-                windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32,
+                rune_win32::Win32::Foundation::ERROR_SHARING_VIOLATION as i32,
             ),
             attempts > 25,
         )),

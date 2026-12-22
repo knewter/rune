@@ -14,7 +14,10 @@ use std::sync::{Arc, Mutex, Weak};
 mod dispatch;
 mod payload;
 
-pub use dispatch::{GpuImageUploader, register_gpu_uploader, unregister_gpu_uploader};
+pub use dispatch::{
+    GpuImageUploader, flush_pending_pre_device_tails, register_gpu_uploader,
+    register_gpu_uploader_no_flush, unregister_gpu_uploader,
+};
 pub(crate) use dispatch::{
     BudgetTailPublish, dispatch_gpu_tail_level_for_pixels, dispatch_gpu_upload,
     dispatch_gpu_upload_for_pixels, has_live_uploader, on_budget_cleared,
@@ -50,7 +53,7 @@ pub mod test_scope {
     static ACTIVE_EPOCH: AtomicU64 = AtomicU64::new(0);
     static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
-    thread_local! {
+    rune_core::tls::thread_local! {
         static OWNED_EPOCH: Cell<u64> = const { Cell::new(0) };
     }
 
@@ -244,6 +247,25 @@ impl GpuResidentSlot {
     #[inline]
     pub(crate) fn warm_requested(&self) -> bool {
         self.warm_requested.load(Ordering::Acquire)
+    }
+
+    /// Drops all cached GPU head/tail handles when stale-while-revalidate swaps pixels in place.
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
+    pub(crate) fn clear_all(&self) {
+        let (entries, tails) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.in_flight.clear();
+            inner.in_flight_tails.clear();
+            inner.pending_reload = PendingReload::None;
+            self.has_resident.store(false, Ordering::Release);
+            self.has_tail.store(false, Ordering::Release);
+            (
+                std::mem::take(&mut inner.entries),
+                std::mem::take(&mut inner.tails),
+            )
+        };
+        drop(entries);
+        drop(tails);
     }
 
     pub(crate) fn note_pending_reload(&self, target_device: Option<u64>) {

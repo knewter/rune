@@ -75,7 +75,13 @@ impl SheetDetent {
     /// the top safe area.
     pub fn height(self, metrics: SheetMetrics, config: &SheetConfig) -> f32 {
         let max_h = metrics.max_sheet_height(config.top_margin);
-        (metrics.viewport_height * self.fraction(config)).clamp(0.0, max_h)
+        let viewport_height = finite_nonneg(metrics.viewport_height, 0.0);
+        let (med, large) = config.sanitized_fractions();
+        let frac = match self {
+            Self::Medium => med,
+            Self::Large => large,
+        };
+        (viewport_height * frac).clamp(0.0, max_h)
     }
 }
 
@@ -146,8 +152,14 @@ impl SheetConfig {
     }
     /// Sets the viewport height fraction for [`SheetDetent::Large`] (`medium_fraction..=1.0`).
     pub fn large_fraction(mut self, fraction: f32) -> Self {
-        self.large_fraction = finite_clamp(fraction, self.medium_fraction, 1.0, DEFAULT_LARGE_FRACTION);
+        let lo = finite_clamp(self.medium_fraction, MIN_DETENT_FRACTION, 0.95, DEFAULT_MEDIUM_FRACTION);
+        self.large_fraction = finite_clamp(fraction, lo, 1.0, DEFAULT_LARGE_FRACTION.max(lo));
         self
+    }
+    fn sanitized_fractions(&self) -> (f32, f32) {
+        let med = finite_clamp(self.medium_fraction, MIN_DETENT_FRACTION, 0.95, DEFAULT_MEDIUM_FRACTION);
+        let large = finite_clamp(self.large_fraction, med, 1.0, DEFAULT_LARGE_FRACTION.max(med));
+        (med, large)
     }
     /// Enables the listed detents (an empty slice keeps both enabled).
     pub fn detents(mut self, detents: &[SheetDetent]) -> Self {
@@ -231,7 +243,9 @@ pub struct SheetMetrics {
     pub viewport_width: f32,
     pub viewport_height: f32,
     pub safe_top: f32,
+    pub safe_right: f32,
     pub safe_bottom: f32,
+    pub safe_left: f32,
     pub keyboard_inset: f32,
 }
 
@@ -243,7 +257,9 @@ impl SheetMetrics {
             viewport_width: finite_nonneg(viewport.0, 0.0),
             viewport_height: finite_nonneg(viewport.1, 0.0),
             safe_top: finite_nonneg(safe_area[0], 0.0),
+            safe_right: finite_nonneg(safe_area[1], 0.0),
             safe_bottom: finite_nonneg(safe_area[2], 0.0),
+            safe_left: finite_nonneg(safe_area[3], 0.0),
             keyboard_inset: finite_nonneg(keyboard_inset, 0.0),
         }
     }
@@ -251,13 +267,23 @@ impl SheetMetrics {
     pub fn bottom_inset(&self) -> f32 { self.safe_bottom.max(self.keyboard_inset) }
     /// Maximum resting height available above `keyboard_inset` and below `safe_top + top_margin`.
     pub fn max_sheet_height(&self, top_margin: f32) -> f32 {
-        (self.viewport_height - self.safe_top - finite_nonneg(top_margin, 0.0) - self.keyboard_inset).max(0.0)
+        let viewport_height = finite_nonneg(self.viewport_height, 0.0);
+        let safe_top = finite_nonneg(self.safe_top, 0.0);
+        let margin = finite_nonneg(top_margin, 0.0);
+        let keyboard_inset = finite_nonneg(self.keyboard_inset, 0.0);
+        finite_nonneg(viewport_height - safe_top - margin - keyboard_inset, 0.0)
     }
-    /// Computes resting layout heights and bottom insets for `detent`.
+    /// Computes resting layout heights and safe-area content padding for `detent`.
     pub fn layout(&self, detent: SheetDetent, config: &SheetConfig) -> SheetLayout {
+        let viewport_height = finite_nonneg(self.viewport_height, 0.0);
+        let safe_right = finite_nonneg(self.safe_right, 0.0);
+        let safe_bottom = finite_nonneg(self.safe_bottom, 0.0);
+        let safe_left = finite_nonneg(self.safe_left, 0.0);
+        let keyboard_inset = finite_nonneg(self.keyboard_inset, 0.0);
         let max_height = self.max_sheet_height(config.top_margin);
-        let medium_height = (self.viewport_height * config.medium_fraction).clamp(0.0, max_height);
-        let large_height = (self.viewport_height * config.large_fraction).clamp(medium_height, max_height);
+        let (med_frac, large_frac) = config.sanitized_fractions();
+        let medium_height = (viewport_height * med_frac).clamp(0.0, max_height);
+        let large_height = (viewport_height * large_frac).clamp(medium_height, max_height);
         let pick = |d: SheetDetent| match d {
             SheetDetent::Medium => medium_height,
             SheetDetent::Large => large_height,
@@ -269,8 +295,10 @@ impl SheetMetrics {
             lowest_height: pick(config.lowest_detent()),
             highest_height: pick(config.highest_detent()),
             max_height,
-            bottom_offset: self.keyboard_inset,
-            content_bottom_padding: (self.safe_bottom - self.keyboard_inset).max(0.0),
+            bottom_offset: keyboard_inset,
+            content_bottom_padding: (safe_bottom - keyboard_inset).max(0.0),
+            content_left_padding: safe_left,
+            content_right_padding: safe_right,
         }
     }
 }
@@ -286,6 +314,8 @@ pub struct SheetLayout {
     pub max_height: f32,
     pub bottom_offset: f32,
     pub content_bottom_padding: f32,
+    pub content_left_padding: f32,
+    pub content_right_padding: f32,
 }
 
 /// Interaction phase of [`SheetState`].
@@ -335,6 +365,7 @@ pub struct SheetState {
     last_time: f64,
     last_move_time: f64,
     has_velocity: bool,
+    last_release_velocity: f32,
 }
 
 impl Default for SheetState {
@@ -356,6 +387,7 @@ impl SheetState {
             last_time: 0.0,
             last_move_time: 0.0,
             has_velocity: false,
+            last_release_velocity: 0.0,
         }
     }
     pub fn config(&self) -> &SheetConfig { &self.config }
@@ -370,6 +402,8 @@ impl SheetState {
     pub fn detent(&self) -> SheetDetent { self.config.clamp_detent(self.detent) }
     pub fn reduced_motion(&self) -> bool { self.reduced_motion }
     pub fn set_reduced_motion(&mut self, reduced: bool) { self.reduced_motion = reduced; }
+    /// Signed vertical release velocity (pt/s, `> 0` downward) from the last `DragEnd`, or `0.0`.
+    #[inline] pub fn last_release_velocity(&self) -> f32 { self.last_release_velocity }
 
     #[must_use]
     pub fn open(&mut self) -> Effects<SheetEffect> { self.step(SheetEvent::Open { detent: None }) }
@@ -475,6 +509,7 @@ impl SheetState {
                 self.last_time = t;
                 self.last_move_time = t;
                 self.has_velocity = false;
+                self.last_release_velocity = 0.0;
                 Effects::none()
             }
             SheetEvent::DragMove { dy, now, .. } => {
@@ -498,6 +533,7 @@ impl SheetState {
                     0.0
                 };
                 self.reset_velocity();
+                self.last_release_velocity = if fresh_v.is_finite() { fresh_v } else { 0.0 };
                 self.resolve_release(start_height, dy, fresh_v, metrics)
             }
             SheetEvent::DragCancel => {
@@ -517,10 +553,14 @@ impl SheetState {
         self.last_time = 0.0;
         self.last_move_time = 0.0;
         self.has_velocity = false;
+        self.last_release_velocity = 0.0;
     }
 
     fn record_velocity(&mut self, dy: f32, now: f64, prev_v: f32) -> f32 {
         let (dt, delta) = (now - self.last_time, dy - self.last_dy);
+        if dt.is_nan() || dt < 0.0 {
+            return prev_v;
+        }
         let v = if dt >= MIN_VELOCITY_DT && delta.abs() > f32::EPSILON {
             let inst = delta / dt as f32;
             let blended = if self.has_velocity {

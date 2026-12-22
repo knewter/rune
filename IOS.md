@@ -8,6 +8,7 @@ Rune runs natively on iOS with a UIKit shell (`crates/rune/src/platform/ios/`) t
   - Dynamically registered `UIView` subclass whose `+layerClass` returns `CAMetalLayer`.
   - Paced by a main-run-loop `CADisplayLink` (requesting 120 Hz on ProMotion via `CAFrameRateRange` on iOS 15+), converting `CADisplayLink.targetTimestamp` onto Rune's frame clock via `crates/rune/src/platform/ios/pacing.rs` and `LayerHost::frame_at`.
   - Forwards multi-touch `UITouch` streams (`touchesBegan` / `Moved` / `Ended` / `Cancelled`) into `Runtime::touch`.
+  - Handles indirect trackpad continuous/discrete scroll (`UIPanGestureRecognizer` with `allowedScrollTypesMask`), pinch (`UIPinchGestureRecognizer`), and rotation (`UIRotationGestureRecognizer`) for iPhone Mirroring and iPadOS trackpads/mice (`crates/rune/src/platform/ios/trackpad.rs`, `view/trackpad.rs`), enabling synthesized trackpad momentum and elastic edge bounce by default (honoring `App::trackpad_momentum(false)`). Apps bundled with `scripts/ios-app` set `UIApplicationSupportsIndirectInputEvents = true` in `Info.plist`.
   - Forwards `safeAreaInsetsDidChange` (`UIEdgeInsets` `top, left, bottom, right` mapped to Rune's `[top, right, bottom, left]`) into `Cx::safe_area()`.
   - Exposes `Cx::display_features()` (empty slice by default on current iOS devices) and `rune::ios::set_display_features` / `Runtime::set_display_features` for tests or future foldable hardware APIs.
   - Follows `traitCollectionDidChange:` (`UIUserInterfaceStyle` and `preferredContentSizeCategory`) and `tintColorDidChange` (`UIView.tintColor`) into `Cx::system_dark()`, `Cx::system_text_scale()`, and `Cx::accent()`.
@@ -15,12 +16,14 @@ Rune runs natively on iOS with a UIKit shell (`crates/rune/src/platform/ios/`) t
   - Hosts a transparent `scrollsToTop` sentinel `UIScrollView` so tapping the status bar glides the focused or primary vertical scrollable list back to the top (`Runtime::scroll_to_top`).
 - **Text input & editing**:
   - `RuneTextInput` (`crates/rune/src/platform/ios/text/`) conforms to `UITextInput`, `UIKeyInput`, and `UITextInputTraits`, backed by a synchronous shadow document (`doc.rs`) supporting `insertText:`, `deleteBackward`, `setMarkedText:`, `unmarkText`, and `replaceRange:withText:` for autocorrect, predictive bar, dictation, floating cursor (`input/navigation.rs`), and shake / three-finger undo (`undo.rs`).
+  - System Writing Tools (`El::writing_tools` / `WritingTools`, `crates/rune/src/platform/ios/text/writing_tools.rs`): publishes `writingToolsBehavior` and `allowedWritingToolsResultOptions` on `RuneTextInput` (auto-disabled for `.secure()`, `ImePurpose::{Password, Terminal}`, and non-prose `InputMode`), runtime-probes `UIWritingToolsCoordinator` on iOS 18.2+ (keeping the iOS 15.0 deployment target intact), and forwards UIKit's Writing Tools `suggestedActions` in `UIEditMenuInteractionDelegate`.
+  - Adaptive image glyphs / Genmoji (`El::on_adaptive_glyph` / `AdaptiveGlyph`, `crates/rune/src/platform/ios/text/adaptive_glyph.rs`): publishes `supportsAdaptiveImageGlyph` (`YES` only for focused editable non-secure fields registering `on_adaptive_glyph`) and handles `insertAdaptiveImageGlyph:replacementRange:` via runtime-probed `NSAdaptiveImageGlyph` selectors on iOS 18.0+ (keeping the iOS 15.0 deployment target intact), enforcing a 16 MiB payload cap and UTF-16 boundary-checked replacement ranges so `rune-edit` stays binary-free (store the asset in app state, insert a `Mark::Pill`, and render inline via `El::pill_inline_image`).
   - Native selection handle overlays (`SelectionHandlesOverlay` in `crates/rune/src/platform/ios/field_touch.rs`) and `UIEditMenuInteraction` / `UIMenuController` (`edit_menu.rs`, coordinated in `view/selection.rs`).
 - **Clipboard, drag and drop & haptics**:
   - `UIPasteboard` clipboard backend (`crates/rune-transfer/src/clipboard/ios.rs`) handling plain text, HTML, RTF, PNG, custom MIME offers, metadata-only iOS 16+ change-count/type checks, and local-only expiring secrets.
   - System drag and drop via `UIDragInteraction` and `UIDropInteraction` on `RuneView` (`crates/rune/src/platform/ios/drag_drop.rs` and `view/drag_drop.rs`), routing external file, photo/image, sanitized URL, and plain-text drops into `El::on_drop_files` / `El::on_drop_file_handles` / `El::on_drop_text` with bounded async `NSItemProvider` staging, and exporting `El::drag_out` (`DragItem`) payloads out of the app.
   - `UIFeedbackGenerator` haptics dispatch (`crates/rune/src/platform/ios/haptics.rs`, flushed in `view/step.rs`) mapping semantic `Haptic` variants onto `UIImpactFeedbackGenerator`, `UISelectionFeedbackGenerator`, and `UINotificationFeedbackGenerator`.
-- Exposes Rune's AccessKit tree to VoiceOver, Switch Control, and Voice Control via `UIAccessibilityElement`s (`crates/rune/src/a11y/ios.rs` + `crates/rune/src/platform/ios/accessibility.rs`) with 100 ms scroll-throttled updates, custom actions, adjustable increment/decrement, three-finger page scrolling, escape dismissal, and `UIAccessibilityPostNotification` announcements.
+- Exposes Rune's owned `rune-a11y` accessibility tree to VoiceOver, Switch Control, and Voice Control via `UIAccessibilityElement`s (`crates/rune/src/a11y/ios.rs` + `crates/rune/src/platform/ios/accessibility.rs`) with 100 ms scroll-throttled updates, custom actions, adjustable increment/decrement, three-finger page scrolling, escape dismissal, and `UIAccessibilityPostNotification` announcements.
 - **State machine (`crates/rune/src/platform/ios/machine.rs`)**:
   - Pure `rune::machine` state machine covering surface attachment, zero-size layout guards, rotation/resize, foreground/background trips, idle `CADisplayLink` pausing (0% CPU at rest), `Attempt`-checked timed wakes over `main_queue::on_main_after`, safe-area/keyboard insets, appearance changes, and touch cancellation.
   - Compiles and runs unit tests on every host target (Windows, Linux, macOS).
@@ -138,7 +141,7 @@ void *my_app_create_view(void);
 
 ### 3. Embed in SwiftUI (`RuneHostView`)
 
-`RuneHostView` automatically observes `scenePhase` (pausing Metal rendering in `.background` and resuming on `.active`) and forwards UIKit keyboard frame notifications into `Cx::keyboard_inset()`:
+`RuneHostView` hosts `RuneViewController` via `UIViewControllerRepresentable` (forwarding UIKit memory warnings and per-screen `SystemChrome` updates) and deduplicates `scenePhase` transitions via `Coordinator` and `RuneHostLifecycle` (pausing Metal rendering in `.background` and resuming when leaving `.background` while visible); the hosted `RuneView` observes UIKit keyboard frame notifications directly to animate `Cx::keyboard_inset()`:
 
 ```swift
 import RuneView
@@ -165,12 +168,12 @@ import UIKit
 let controller = RuneViewController(factory: { my_app_create_view() })
 ```
 
-`RuneViewController` pauses rendering on `viewDidDisappear`, resumes on `viewWillAppear`, and forwards keyboard overlap in screen coordinates into `Cx::keyboard_inset()`.
+`RuneViewController` coordinates `viewDidDisappear` pauses and `viewWillAppear` resumes through `RuneHostLifecycle` (avoiding duplicate transitions) and forwards memory warnings and per-screen `SystemChrome` updates; the hosted `RuneView` observes UIKit keyboard frame notifications directly to animate `Cx::keyboard_inset()`.
 
 ### Ownership notes
 
 - `rune::ios::view` / `view_app` returns a `+1` retained `RuneView *` (`UIView *`).
-- `RuneHostView` and `RuneViewController` transfer that `+1` reference to ARC via `Unmanaged<UIView>.fromOpaque(raw).takeRetainedValue()`. When ARC deallocates the view, `RuneView`'s Objective-C `dealloc` automatically invalidates the `CADisplayLink` and tears down the `LayerHost`.
+- `RuneViewController` (used directly or hosted by `RuneHostView`) transfers that `+1` reference to ARC via `Unmanaged<UIView>.fromOpaque(raw).takeRetainedValue()`. When ARC deallocates the view, `RuneView`'s Objective-C `dealloc` automatically invalidates the `CADisplayLink` and tears down the `LayerHost`.
 - Only call `rune_ios_view_destroy` from raw unmanaged C/Objective-C callers that did not hand ownership to ARC.
 
 ## Staying mobile-ready
@@ -191,6 +194,6 @@ let controller = RuneViewController(factory: { my_app_create_view() })
 ## Follow-up slices
 
 - Rendered magnifying loupe view during selection-handle drags (`FieldTouchState` tracks the focal point; `SelectionHandlesOverlay` currently renders start/end handles only).
-- Apple Intelligence Writing Tools / `UITextInteraction`.
+- `UITextInteraction`.
 - Split-process iPhone dev mode (Mac hot-patching driving an iOS `LayerHost` player over USB).
 - Dedicated `target_os = "tvos"` (Apple TV, Rust Tier-3 target) backend; UIKit `UIPress.type` fallback mapping for directional arrows, Select, Menu, and PageUp/PageDown (when `UIPress.key` is `nil`) is already wired in `crates/rune/src/platform/ios/{keys.rs,presses.rs}`.

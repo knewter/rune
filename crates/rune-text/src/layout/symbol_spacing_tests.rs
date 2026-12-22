@@ -1,7 +1,6 @@
-use parley::PositionedLayoutItem;
+use crate::PositionedItem;
 use rune_core::tok::TextStyle;
-use skrifa::instance::NormalizedCoord;
-use skrifa::{FontRef, MetadataProvider};
+use rune_font::{F2Dot14, FontRef, GlyphId, GlyphScratch, tags};
 
 use super::{glyph_bounds, run_mark_y_offsets};
 use crate::TextSystem;
@@ -18,20 +17,20 @@ fn adjacent_math_symbols_in_mono_keep_clear_ink_gap() {
     let mut boxes: Vec<(f32, f32)> = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let run = gr.run();
             let font = run.font();
-            let font_ref = FontRef::from_index(font.data.as_ref(), font.index).unwrap();
-            let coords: Vec<NormalizedCoord> = run
+            let font_ref = FontRef::from_index(font.blob.as_ref(), font.index).unwrap();
+            let coords: Vec<F2Dot14> = run
                 .normalized_coords()
                 .iter()
-                .map(|c| NormalizedCoord::from_bits(c.to_bits()))
+                .map(|c| F2Dot14::from_raw(*c))
                 .collect();
-            let outlines = font_ref.outline_glyphs();
+            let mut scratch = GlyphScratch::new();
             let mut x = gr.offset();
             for g in gr.glyphs() {
                 let [x_min, _, x_max, _] =
-                    glyph_bounds(&outlines, g.id, run.font_size(), &coords).unwrap();
+                    glyph_bounds(&font_ref, g.id, run.font_size(), &coords, &mut scratch).unwrap();
                 boxes.push((x + g.x + x_min, x + g.x + x_max));
                 x += g.advance;
             }
@@ -61,18 +60,18 @@ fn stacked_combining_marks_lift_cleanly_above_earlier_diacritic() {
         let mut found_run = false;
         for line in layout.lines() {
             for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                let PositionedItem::GlyphRun(gr) = item else { continue };
                 let ys = run_mark_y_offsets(&gr).expect("stacked marks in IBM Plex Mono should adjust y");
                 let run = gr.run();
                 let font = run.font();
-                let font_ref = FontRef::from_index(font.data.as_ref(), font.index).unwrap();
-                let outlines = font_ref.outline_glyphs();
+                let font_ref = FontRef::from_index(font.blob.as_ref(), font.index).unwrap();
+                let mut scratch = GlyphScratch::new();
                 let glyphs: Vec<_> = gr.glyphs().collect();
                 assert_eq!(ys.len(), glyphs.len());
                 assert!(glyphs.len() >= 2);
                 let last = glyphs.len() - 1;
-                let prev_b = glyph_bounds(&outlines, glyphs[last - 1].id, run.font_size(), &[]).unwrap();
-                let mark_b = glyph_bounds(&outlines, glyphs[last].id, run.font_size(), &[]).unwrap();
+                let prev_b = glyph_bounds(&font_ref, glyphs[last - 1].id, run.font_size(), &[], &mut scratch).unwrap();
+                let mark_b = glyph_bounds(&font_ref, glyphs[last].id, run.font_size(), &[], &mut scratch).unwrap();
                 let prev_top = ys[last - 1] - prev_b[3];
                 let mark_bot = ys[last] - mark_b[1];
                 assert!(
@@ -101,11 +100,12 @@ fn box_drawing_characters_are_not_collision_guarded() {
 /// HarfRust does not run fallback mark stacking, while remapping `U+0628`/`U+064E`/`U+0651` to
 /// `PLEX`'s `a`/`U+0308`/`U+0304` glyphs for deterministic native RTL `[mark2, mark1, base]`).
 fn make_mkmk_free_arabic_plex() -> Vec<u8> {
-    let cm = FontRef::new(PLEX).unwrap().charmap();
+    let cm = FontRef::from_data(PLEX).unwrap().cmap().unwrap();
+    let gid = |ch| u32::from(cm.map(ch).filter(|&g| g != GlyphId::NOTDEF).unwrap().to_u16());
     let entries = [
-        (0x0628u32, cm.map('a').unwrap().to_u32()),
-        (0x064Eu32, cm.map('\u{0308}').unwrap().to_u32()),
-        (0x0651u32, cm.map('\u{0304}').unwrap().to_u32()),
+        (0x0628u32, gid('a')),
+        (0x064Eu32, gid('\u{0308}')),
+        (0x0651u32, gid('\u{0304}')),
     ];
     let num = u16::from_be_bytes([PLEX[4], PLEX[5]]) as usize;
     let mut tables: Vec<([u8; 4], Vec<u8>)> = PLEX[12..12 + num * 16]
@@ -155,19 +155,19 @@ fn rtl_stacked_combining_marks_lift_cleanly_above_earlier_diacritic() {
         let mut found_rtl_run = false;
         for line in layout.lines() {
             for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                let PositionedItem::GlyphRun(gr) = item else { continue };
                 let run = gr.run();
                 if !run.is_rtl() { continue; }
                 let glyphs: Vec<_> = gr.glyphs().collect();
                 if glyphs.len() < 2 { continue; }
-                assert_eq!(super::marks_precede_base(run), expect_marks_first, "cluster order for {sample:?}");
+                assert_eq!(super::marks_precede_base(&run), expect_marks_first, "cluster order for {sample:?}");
                 let ys = run_mark_y_offsets(&gr).expect("RTL stacked marks should adjust y");
                 let font = run.font();
-                let font_ref = FontRef::from_index(font.data.as_ref(), font.index).unwrap();
-                let outlines = font_ref.outline_glyphs();
+                let font_ref = FontRef::from_index(font.blob.as_ref(), font.index).unwrap();
+                let mut scratch = GlyphScratch::new();
                 assert_eq!(ys.len(), glyphs.len());
                 let drawn: Vec<(f32, [f32; 4])> = glyphs.iter().zip(&ys)
-                    .filter_map(|(g, &y)| glyph_bounds(&outlines, g.id, run.font_size(), &[]).map(|b| (y, b)))
+                    .filter_map(|(g, &y)| glyph_bounds(&font_ref, g.id, run.font_size(), &[], &mut scratch).map(|b| (y, b)))
                     .collect();
                 assert!(drawn.len() >= 2, "expected at least 2 drawn RTL glyphs for {sample:?}");
                 let (outer, inner) = if expect_marks_first {
@@ -210,12 +210,11 @@ fn rtl_stacked_combining_marks_lift_cleanly_above_earlier_diacritic() {
 
 #[test]
 fn adjacent_emoji_keycaps_keep_clear_ink_gap() {
-    use std::sync::Arc;
 
-    use parley::fontique::Blob;
+    use crate::fonts::blob::FontBlob as Blob;
 
     use crate::fonts::system_fonts::register_blob;
-    use crate::fonts::system_fonts::tests::make_test_font;
+    use crate::fonts_tests::system_fonts::tests::make_test_font;
 
     // Build a deterministic keycap font where U+20E3 (gid 6) is a zero-advance enclosing box
     // whose outline extends past the digit advance, mimicking Windows Segoe UI Emoji keycaps.
@@ -237,7 +236,7 @@ fn adjacent_emoji_keycaps_keep_clear_ink_gap() {
     }
 
     let mut ts = TextSystem::new_local(&[], ("KeycapTest", "KeycapTest"));
-    register_blob(&mut ts.font_cx.collection, &mut ts.family_aliases, Blob::new(Arc::new(font_bytes)));
+    register_blob(&mut ts.font_state.fonts, &mut ts.font_state.family_aliases, Blob::from_vec(font_bytes));
     ts.apply_emoji_family(Some("KeycapTest"));
 
     let text = "1\u{FE0F}\u{20E3}2\u{FE0F}\u{20E3}";
@@ -246,11 +245,11 @@ fn adjacent_emoji_keycaps_keep_clear_ink_gap() {
     let mut clusters: Vec<(f32, f32)> = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let run = gr.run();
             let font = run.font();
-            let font_ref = FontRef::from_index(font.data.as_ref(), font.index).unwrap();
-            let outlines = font_ref.outline_glyphs();
+            let font_ref = FontRef::from_index(font.blob.as_ref(), font.index).unwrap();
+            let mut scratch = GlyphScratch::new();
             let mut pen_x = gr.offset();
             for cl in run.visual_clusters() {
                 let mut left = f32::INFINITY;
@@ -258,7 +257,7 @@ fn adjacent_emoji_keycaps_keep_clear_ink_gap() {
                 let mut gx = pen_x;
                 for g in cl.glyphs() {
                     if let Some([x_min, _, x_max, _]) =
-                        glyph_bounds(&outlines, g.id, run.font_size(), &[])
+                        glyph_bounds(&font_ref, g.id, run.font_size(), &[], &mut scratch)
                     {
                         left = left.min(gx + g.x + x_min);
                         right = right.max(gx + g.x + x_max);
@@ -282,13 +281,11 @@ fn adjacent_emoji_keycaps_keep_clear_ink_gap() {
 }
 
 fn append_sbix_png_strike(font_bytes: &[u8], ppem: u16, glyphs: &[(u16, u32, u32)]) -> Vec<u8> {
-    use skrifa::raw::TableProvider;
-
     let num_glyphs = FontRef::from_index(font_bytes, 0)
         .unwrap()
         .maxp()
         .unwrap()
-        .num_glyphs() as usize;
+        .num_glyphs as usize;
     let strike_header_len = 4 + (num_glyphs + 1) * 4;
     let mut glyph_offsets = vec![0u32; num_glyphs + 1];
     let mut payload = Vec::new();
@@ -367,14 +364,12 @@ fn append_sbix_png_strike(font_bytes: &[u8], ppem: u16, glyphs: &[(u16, u32, u32
 
 #[test]
 fn bitmap_keycaps_with_narrow_outline_and_wider_strike_keep_clear_ink_gap() {
-    use std::sync::Arc;
 
-    use parley::fontique::Blob;
-    use skrifa::Tag;
+    use crate::fonts::blob::FontBlob as Blob;
 
     use super::glyph_x_bounds;
     use crate::fonts::system_fonts::register_blob;
-    use crate::fonts::system_fonts::tests::make_test_font;
+    use crate::fonts_tests::system_fonts::tests::make_test_font;
 
     // Hybrid font where U+20E3 (gid 6) has BOTH a narrow TrueType outline AND a much wider
     // embedded `sbix` PNG strike (1.6 em wide at ppem 100), so paint renders the wider bitmap.
@@ -386,11 +381,11 @@ fn bitmap_keycaps_with_narrow_outline_and_wider_strike_keep_clear_ink_gap() {
     let font_bytes = append_sbix_png_strike(&base_bytes, 100, &[(6, 160, 100)]);
 
     let check_ref = FontRef::from_index(&font_bytes, 0).unwrap();
-    let check_outlines = check_ref.outline_glyphs();
+    let mut check_scratch = GlyphScratch::new();
     let [ox_min, _, ox_max, _] =
-        glyph_bounds(&check_outlines, 6, 21.0, &[]).expect("keycap glyph has an outline");
+        glyph_bounds(&check_ref, 6, 21.0, &[], &mut check_scratch).expect("keycap glyph has an outline");
     let (bx_min, bx_max) =
-        glyph_x_bounds(&check_ref, &check_outlines, 6, 21.0, &[], false, true)
+        glyph_x_bounds(&check_ref, 6, 21.0, &[], false, true, &mut check_scratch)
             .expect("bitmap bounds must resolve");
     assert!(
         (bx_max - bx_min) > (ox_max - ox_min) + 10.0,
@@ -399,9 +394,9 @@ fn bitmap_keycaps_with_narrow_outline_and_wider_strike_keep_clear_ink_gap() {
 
     let mut ts = TextSystem::new_local(&[], ("BitmapKeycapTest", "BitmapKeycapTest"));
     register_blob(
-        &mut ts.font_cx.collection,
-        &mut ts.family_aliases,
-        Blob::new(Arc::new(font_bytes)),
+        &mut ts.font_state.fonts,
+        &mut ts.font_state.family_aliases,
+        Blob::from_vec(font_bytes),
     );
     ts.apply_emoji_family(Some("BitmapKeycapTest"));
 
@@ -411,14 +406,14 @@ fn bitmap_keycaps_with_narrow_outline_and_wider_strike_keep_clear_ink_gap() {
     let mut clusters: Vec<(f32, f32)> = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let run = gr.run();
             let font = run.font();
-            let font_ref = FontRef::from_index(font.data.as_ref(), font.index).unwrap();
-            let outlines = font_ref.outline_glyphs();
-            let has_colr = font_ref.table_data(Tag::new(b"COLR")).is_some();
-            let has_bitmap = font_ref.table_data(Tag::new(b"sbix")).is_some()
-                || font_ref.table_data(Tag::new(b"CBDT")).is_some();
+            let font_ref = FontRef::from_index(font.blob.as_ref(), font.index).unwrap();
+            let mut scratch = GlyphScratch::new();
+            let has_colr = font_ref.table_data(tags::COLR).is_some();
+            let has_bitmap = font_ref.table_data(tags::SBIX).is_some()
+                || font_ref.table_data(tags::CBDT).is_some();
             let mut pen_x = gr.offset();
             for cl in run.visual_clusters() {
                 let mut left = f32::INFINITY;
@@ -427,12 +422,12 @@ fn bitmap_keycaps_with_narrow_outline_and_wider_strike_keep_clear_ink_gap() {
                 for g in cl.glyphs() {
                     if let Some((x_min, x_max)) = glyph_x_bounds(
                         &font_ref,
-                        &outlines,
                         g.id,
                         run.font_size(),
                         &[],
                         has_colr,
                         has_bitmap,
+                        &mut scratch,
                     ) {
                         left = left.min(gx + g.x + x_min);
                         right = right.max(gx + g.x + x_max);
@@ -458,14 +453,12 @@ fn bitmap_keycaps_with_narrow_outline_and_wider_strike_keep_clear_ink_gap() {
 /// Reference full-scan `merge_symbol_spacing` evaluating `glyph_x_bounds` on every non-whitespace
 /// cluster on every line, used to verify bit-identical output of the lazy implementation.
 fn reference_merge_symbol_spacing(
-    layout: &parley::Layout<crate::Ink>,
+    layout: &crate::BrokenParagraph,
     text: &str,
     scale: f32,
     exact: &mut Vec<(std::ops::Range<usize>, f32)>,
     base_at: impl Fn(usize) -> f32,
 ) {
-    use skrifa::Tag;
-
     use super::{MIN_SYMBOL_GAP_EM, OVERLAP_EPS_PX, glyph_x_bounds, has_whitespace_between};
 
     if text.is_ascii()
@@ -480,25 +473,25 @@ fn reference_merge_symbol_spacing(
     for line in layout.lines() {
         clusters.clear();
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
+            let PositionedItem::GlyphRun(glyph_run) = item else { continue };
             let run = glyph_run.run();
             let font_size = run.font_size();
             if crate::is_hidden_size(font_size) || font_size <= 0.0 {
                 continue;
             }
             let font = run.font();
-            let Ok(font_ref) = FontRef::from_index(font.data.as_ref(), font.index) else {
+            let Ok(font_ref) = FontRef::from_index(font.blob.as_ref(), font.index) else {
                 continue;
             };
-            let coords: Vec<NormalizedCoord> = run
+            let coords: Vec<F2Dot14> = run
                 .normalized_coords()
                 .iter()
-                .map(|c| NormalizedCoord::from_bits(c.to_bits()))
+                .map(|c| F2Dot14::from_raw(*c))
                 .collect();
-            let outlines = font_ref.outline_glyphs();
-            let has_colr = font_ref.table_data(Tag::new(b"COLR")).is_some();
-            let has_bitmap = font_ref.table_data(Tag::new(b"sbix")).is_some()
-                || font_ref.table_data(Tag::new(b"CBDT")).is_some();
+            let mut scratch = GlyphScratch::new();
+            let has_colr = font_ref.table_data(tags::COLR).is_some();
+            let has_bitmap = font_ref.table_data(tags::SBIX).is_some()
+                || font_ref.table_data(tags::CBDT).is_some();
             let mut pen_x = glyph_run.offset();
             for cl in run.visual_clusters() {
                 let range = cl.text_range();
@@ -512,12 +505,12 @@ fn reference_merge_symbol_spacing(
                     for g in cl.glyphs() {
                         if let Some((x_min, x_max)) = glyph_x_bounds(
                             &font_ref,
-                            &outlines,
                             g.id,
                             font_size,
                             &coords,
                             has_colr,
                             has_bitmap,
+                            &mut scratch,
                         ) {
                             ink_left = ink_left.min(gx + g.x + x_min);
                             ink_right = ink_right.max(gx + g.x + x_max);
@@ -604,7 +597,7 @@ fn streaming_run_mark_y_matches_reference_across_ltr_rtl_and_emitters() {
         let mut line0_expected_ys = Vec::new();
         for (li, line) in layout.lines().enumerate() {
             for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                let PositionedItem::GlyphRun(gr) = item else { continue };
                 let reference = run_mark_y_offsets(&gr);
                 let mut mark_y = RunMarkY::new(&gr);
                 let mut streamed = Vec::new();
@@ -649,7 +642,7 @@ fn streaming_run_mark_y_matches_reference_across_ltr_rtl_and_emitters() {
 #[test]
 fn run_mark_y_avoids_outline_bounds_on_ordinary_text_and_invisible_controls() {
     use super::{glyph_bounds_calls, reset_glyph_bounds_calls};
-    use crate::fonts::system_fonts::tests::make_test_font;
+    use crate::fonts_tests::system_fonts::tests::make_test_font;
 
     let chars: Vec<char> = ('\u{0001}'..='\u{0003}')
         .chain(' '..='~')
@@ -725,7 +718,7 @@ fn run_mark_y_avoids_outline_bounds_on_ordinary_text_and_invisible_controls() {
 #[test]
 fn merge_symbol_spacing_skips_prose_and_matches_reference_lazily() {
     use super::{glyph_bounds_calls, merge_symbol_spacing, reset_glyph_bounds_calls};
-    use crate::fonts::system_fonts::tests::make_test_font;
+    use crate::fonts_tests::system_fonts::tests::make_test_font;
 
     let chars: Vec<char> = ('\u{0001}'..='\u{0003}')
         .chain(' '..='~')
@@ -835,7 +828,7 @@ fn run_mark_y_matches_reference_under_negative_tracking() {
     reset_glyph_bounds_calls();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let mut mark_y = RunMarkY::new(&gr);
             for g in gr.glyphs() {
                 if g.advance < 0.0 {
@@ -853,7 +846,7 @@ fn run_mark_y_matches_reference_under_negative_tracking() {
     let stacked = ts.layout_rich("a\u{0308}\u{0304}b", &[], neg_style, 1.5, None);
     for line in stacked.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let reference = run_mark_y_offsets(&gr);
             let mut mark_y = RunMarkY::new(&gr);
             let streamed: Vec<u32> = gr.glyphs().map(|g| mark_y.next_y(&gr, g).to_bits()).collect();

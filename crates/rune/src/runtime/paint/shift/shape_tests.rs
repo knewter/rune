@@ -1,6 +1,10 @@
 //! Regression tests for `PaintKeep` shift reuse, `loop_step` scroll fast path, and retained
 //! fallback slice replay on `canvas_with` and vector shapes across fractional scroll offsets.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -23,19 +27,20 @@ fn node_idx_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
 
 fn settle<S: 'static>(rt: &mut Runtime<S>) {
     rt.frame(0.0);
-    for _ in 0..8 { if !rt.frame(1.0 / 120.0) { break; } }
+    for _ in 0..24 { if !rt.frame(1.0 / 120.0) { break; } }
 }
 
 fn step_trio<S: 'static>(strict: &mut Runtime<S>, copy: &mut Runtime<S>, fresh: &mut Runtime<S>, x: f32, y: f32, delta: f32) {
     for r in [&mut *strict, &mut *copy, &mut *fresh] { r.wheel(x, y, delta); }
     strict.frame(1.0 / 120.0);
     copy.frame(1.0 / 120.0);
-    fresh.paint.keep.off_once = true;
+    fresh.paint.keep.or_insert().off_once = true;
     fresh.frame(1.0 / 120.0);
 }
 
 #[test]
 fn canvas_with_vector_thumbnails_reuse_paint_keep_across_fractional_scroll_and_match_fresh() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct State {
         calls: Rc<Cell<usize>>,
     }
@@ -84,10 +89,10 @@ fn canvas_with_vector_thumbnails_reuse_paint_keep_across_fractional_scroll_and_m
         let mut copy = Runtime::new(State { calls: Rc::clone(&copy_calls) }, view, (240.0, 220.0), Env::new(true, scale));
         let mut fresh = Runtime::new(State { calls: Rc::clone(&fresh_calls) }, view, (240.0, 220.0), Env::new(true, scale));
         for r in [&mut strict, &mut copy, &mut fresh] { r.set_system_reduced_motion(false); r.set_font_smoothing(FontSmoothing::WindfoilChromium); r.frame(0.0); }
-        copy.paint.keep.force_copy = true;
+        copy.paint.keep.or_insert().force_copy = true;
 
         let thumb_idx = node_idx_by_key(&copy, "thumb-2");
-        assert_eq!(copy.paint.keep.shift[thumb_idx].flags & HAS_UNBOXED_SHAPE, 0, "scale={scale}: pure vector canvas_with must not be HAS_UNBOXED_SHAPE");
+        assert_eq!(copy.paint.keep.or_init().shift[thumb_idx].flags & HAS_UNBOXED_SHAPE, 0, "scale={scale}: pure vector canvas_with must not be HAS_UNBOXED_SHAPE");
         assert!(copy.instances.iter().any(|q| q.params[1] == KIND_SEGMENT) && copy.instances.iter().any(|q| q.params[1] == KIND_TRIANGLE));
 
         let (mut max_kept, mut saw_fractional_segment, mut calls_after_warmup) = (0usize, false, None);
@@ -99,7 +104,7 @@ fn canvas_with_vector_thumbnails_reuse_paint_keep_across_fractional_scroll_and_m
             assert_matches_fresh(&mut copy, &mut fresh, &format!("canvas_with scale={scale} step={step}"));
             if copy.instances.iter().any(|q| q.params[1] == KIND_SEGMENT && !whole(q.radii[1])) {
                 saw_fractional_segment = true;
-                max_kept = max_kept.max(copy.paint.keep.last_kept);
+                max_kept = max_kept.max(copy.paint.keep.or_init().last_kept);
             }
             if step == 4 { calls_after_warmup = Some(copy_calls.get()); }
         }
@@ -112,6 +117,7 @@ fn canvas_with_vector_thumbnails_reuse_paint_keep_across_fractional_scroll_and_m
 
 #[test]
 fn canvas_with_view_box_rect_and_radial_gradient_glide_and_reuse_paint_keep_on_fractional_scroll() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")
@@ -142,10 +148,10 @@ fn canvas_with_view_box_rect_and_radial_gradient_glide_and_reuse_paint_keep_on_f
         let mut copy = Runtime::new((), view, (240.0, 220.0), Env::new(true, scale));
         let mut fresh = Runtime::new((), view, (240.0, 220.0), Env::new(true, scale));
         for r in [&mut strict, &mut copy, &mut fresh] { r.set_system_reduced_motion(false); r.set_font_smoothing(FontSmoothing::WindfoilChromium); r.frame(0.0); }
-        copy.paint.keep.force_copy = true;
+        copy.paint.keep.or_insert().force_copy = true;
 
         let vb_idx = node_idx_by_key(&copy, "vb-2");
-        assert_eq!(copy.paint.keep.shift[vb_idx].flags & HAS_UNBOXED_SHAPE, 0, "scale={scale}: view_box canvas_with must not be HAS_UNBOXED_SHAPE");
+        assert_eq!(copy.paint.keep.or_init().shift[vb_idx].flags & HAS_UNBOXED_SHAPE, 0, "scale={scale}: view_box canvas_with must not be HAS_UNBOXED_SHAPE");
         assert!(copy.instances.iter().any(|q| q.params[1] == KIND_RECT));
         assert!(copy.instances.iter().any(|q| q.params[1] == KIND_RADIAL));
         assert!(copy.instances.iter().any(|q| q.params[1] == KIND_TRIANGLE));
@@ -157,7 +163,7 @@ fn canvas_with_view_box_rect_and_radial_gradient_glide_and_reuse_paint_keep_on_f
             assert_matches_fresh(&mut copy, &mut fresh, &format!("view_box scale={scale} step={step}"));
             if copy.instances.iter().any(|q| q.params[1] == KIND_RECT && !whole(q.rect[1])) {
                 saw_frac_rect = true;
-                max_kept = max_kept.max(copy.paint.keep.last_kept);
+                max_kept = max_kept.max(copy.paint.keep.or_init().last_kept);
             }
         }
         assert!(saw_frac_rect, "scale={scale}: view_box Op::Rect must glide smoothly at fractional coordinates with RigidGlide");
@@ -167,6 +173,7 @@ fn canvas_with_view_box_rect_and_radial_gradient_glide_and_reuse_paint_keep_on_f
 
 #[test]
 fn view_box_sub_quantum_rect_is_preserved_and_matches_fresh_across_fractional_scroll() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const TINY_W: f32 = 1.0 / 256.0;
 
     fn view(_: &(), _: &mut Cx<()>) -> El {
@@ -192,7 +199,7 @@ fn view_box_sub_quantum_rect_is_preserved_and_matches_fresh_across_fractional_sc
         let mut copy = Runtime::new((), view, (200.0, 180.0), Env::new(true, scale));
         let mut fresh = Runtime::new((), view, (200.0, 180.0), Env::new(true, scale));
         for r in [&mut strict, &mut copy, &mut fresh] { r.set_system_reduced_motion(false); r.frame(0.0); }
-        copy.paint.keep.force_copy = true;
+        copy.paint.keep.or_insert().force_copy = true;
 
         let expected_w = TINY_W * scale;
         let has_tiny = |rt: &Runtime<()>| {
@@ -200,7 +207,7 @@ fn view_box_sub_quantum_rect_is_preserved_and_matches_fresh_across_fractional_sc
         };
         assert!(has_tiny(&copy), "scale={scale}: sub-1/64 view_box rect must never collapse to zero");
         let tiny_idx = node_idx_by_key(&copy, "tiny-1");
-        assert_ne!(copy.paint.keep.shift[tiny_idx].flags & HAS_UNBOXED_SHAPE, 0, "scale={scale}: sub-1/64 off-grid view_box rect must fail closed");
+        assert_ne!(copy.paint.keep.or_init().shift[tiny_idx].flags & HAS_UNBOXED_SHAPE, 0, "scale={scale}: sub-1/64 off-grid view_box rect must fail closed");
 
         for step in 0..8 {
             step_trio(&mut strict, &mut copy, &mut fresh, 100.0, 90.0, -0.37);
@@ -245,11 +252,11 @@ fn expanded_stroke_coincident_world_grid_width_2_000012_fails_closed_at_160_144_
         r.set_system_reduced_motion(false);
         r.frame(0.0);
     }
-    copy.paint.keep.force_copy = true;
+    copy.paint.keep.or_insert().force_copy = true;
 
     let stroke_idx = node_idx_by_key(&copy, "coinc-stroke");
     assert_ne!(
-        copy.paint.keep.shift[stroke_idx].flags & HAS_UNBOXED_SHAPE,
+        copy.paint.keep.or_init().shift[stroke_idx].flags & HAS_UNBOXED_SHAPE,
         0,
         "expanded stroke with width=2.000012 at (160, 144) must be flagged HAS_UNBOXED_SHAPE from local ops"
     );
@@ -260,7 +267,7 @@ fn expanded_stroke_coincident_world_grid_width_2_000012_fails_closed_at_160_144_
     }
     strict.frame(1.0 / 120.0);
     copy.frame(1.0 / 120.0);
-    fresh.paint.keep.off_once = true;
+    fresh.paint.keep.or_insert().off_once = true;
     fresh.frame(1.0 / 120.0);
     assert_eq!(strict.paint_keep_mismatches(), 0, "dy=-32.5 strict mismatch");
     assert_matches_fresh(&mut copy, &mut fresh, "coincident expanded stroke dy=-32.5");
@@ -329,17 +336,17 @@ fn unboxed_rect_shape_and_expanded_stroke_fail_closed_on_fractional_scroll_with_
             r.set_system_reduced_motion(false);
             settle(r);
         }
-        copy.paint.keep.force_copy = true;
+        copy.paint.keep.or_insert().force_copy = true;
 
         let rect_idx = node_idx_by_key(&copy, "unboxed-rect-2");
         let stroke_idx = node_idx_by_key(&copy, "expanded-stroke-3");
-        assert_ne!(copy.paint.keep.shift[rect_idx].flags & HAS_UNBOXED_SHAPE, 0, "scale={scale}: unboxed Op::Rect must stay HAS_UNBOXED_SHAPE");
-        assert_ne!(copy.paint.keep.shift[stroke_idx].flags & HAS_UNBOXED_SHAPE, 0, "scale={scale}: expanded stroke must stay HAS_UNBOXED_SHAPE");
+        assert_ne!(copy.paint.keep.or_init().shift[rect_idx].flags & HAS_UNBOXED_SHAPE, 0, "scale={scale}: unboxed Op::Rect must stay HAS_UNBOXED_SHAPE");
+        assert_ne!(copy.paint.keep.or_init().shift[stroke_idx].flags & HAS_UNBOXED_SHAPE, 0, "scale={scale}: expanded stroke must stay HAS_UNBOXED_SHAPE");
 
         for r in [&mut strict, &mut copy, &mut fresh] { r.update(|_, tx| tx.scroll_to_instant_f64("scroll", 0.0, 4_200.0)); }
         strict.frame(1.0 / 120.0);
         copy.frame(1.0 / 120.0);
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 120.0);
         assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale}: jump strict mismatch");
         assert_matches_fresh(&mut copy, &mut fresh, &format!("fail-closed jump scale={scale}"));
@@ -693,6 +700,7 @@ fn retained_fallback_fails_closed_for_unboxed_rect_and_expanded_stroke_and_repac
 
 #[test]
 fn canvas_with_vector_thumbnails_hit_loop_step_scroll_fast_path_on_fractional_glide() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const DT: f64 = 1.0 / 120.0;
 
     fn view(_: &(), _: &mut Cx<()>) -> El {
@@ -771,6 +779,7 @@ fn canvas_with_vector_thumbnails_hit_loop_step_scroll_fast_path_on_fractional_gl
 
 #[test]
 fn row_with_unboxed_shape_leaf_and_clean_siblings_shift_reuses_siblings_under_has_scroll_err() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let list = col()
             .key("rows")
@@ -834,7 +843,7 @@ fn row_with_unboxed_shape_leaf_and_clean_siblings_shift_reuses_siblings_under_ha
         r.update(|_, tx| tx.scroll_to_instant_f64("scroll", 0.0, 10_000.2));
         settle(r);
     }
-    copy.paint.keep.force_copy = true;
+    copy.paint.keep.or_insert().force_copy = true;
 
     // Scroll by an exact integer physical-pixel step (-16.0 pt @ 1.25x = -20.0 px) under
     // `has_scroll_err && recompute_drawn_y`: ancestor rows descend along the spine to repaint
@@ -846,11 +855,26 @@ fn row_with_unboxed_shape_leaf_and_clean_siblings_shift_reuses_siblings_under_ha
         }
         strict.frame(1.0 / 120.0);
         copy.frame(1.0 / 120.0);
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 120.0);
+        let vp_idx = strict
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some("scroll"))
+            .unwrap();
+        assert_eq!(
+            strict.paint.keep.or_init().recorded_unboxed_shape(vp_idx, strict.tree.nodes_gen()),
+            Some(true),
+            "step={step}: scroll viewport must retain HAS_UNBOXED_SHAPE in PaintKeep shift flags"
+        );
+        assert!(
+            !strict.tree.has_retained_layer,
+            "step={step}: virtual viewport with HAS_UNBOXED_SHAPE must not arm auto-pose"
+        );
         assert_eq!(strict.paint_keep_mismatches(), 0, "step={step}: strict mismatch");
         assert_matches_fresh(&mut copy, &mut fresh, &format!("unboxed-siblings step={step}"));
-        if copy.paint.keep.last_kept > 0 {
+        if copy.paint.keep.or_init().last_kept > 0 {
             saw_sibling_shift = true;
         }
         #[cfg(debug_assertions)]
@@ -859,7 +883,7 @@ fn row_with_unboxed_shape_leaf_and_clean_siblings_shift_reuses_siblings_under_ha
                 n.key
                     .as_deref()
                     .is_some_and(|k| k.starts_with("clean-body-"))
-                    .then(|| strict.paint.keep.verify_shift[idx])
+                    .then(|| strict.paint.keep.or_init().verify_shift[idx])
                     .flatten()
                     .filter(|p| p.mode == ShiftMode::Visible)
             });
@@ -872,7 +896,7 @@ fn row_with_unboxed_shape_leaf_and_clean_siblings_shift_reuses_siblings_under_ha
             );
             let any_leaf_shifted = strict.tree.nodes.iter().enumerate().any(|(idx, n)| {
                 n.key.as_deref().is_some_and(|k| k.starts_with("unboxed-leaf-"))
-                    && strict.paint.keep.verify_shift[idx]
+                    && strict.paint.keep.or_init().verify_shift[idx]
                         .is_some_and(|p| p.mode == ShiftMode::Visible)
             });
             assert!(
@@ -885,4 +909,82 @@ fn row_with_unboxed_shape_leaf_and_clean_siblings_shift_reuses_siblings_under_ha
         saw_sibling_shift,
         "clean siblings inside a row containing an unshiftable shape must shift-copy under has_scroll_err"
     );
+}
+
+#[test]
+fn cold_generation_rebuild_introducing_unboxed_shape_blocks_auto_pose_immediately() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
+    #[derive(Default)]
+    struct S {
+        show_unboxed: bool,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let show = s.show_unboxed;
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                200,
+                40.0,
+                |_: &S, i| format!("row-{i}").into(),
+                move |_: &S, i| {
+                    let mut r = row().w_full().h(40.0).px(8.0).gap(8.0).child(
+                        text(format!("Row #{i}"))
+                            .font(TextStyle::new(12.0, 400.0))
+                            .color(Color::WHITE),
+                    );
+                    if show {
+                        r = r.child(
+                            canvas_with(|_, _| {
+                                Shape::new().rect([1.25, 2.25, 14.0, 10.0], Color::WHITE)
+                            })
+                            .key(format!("cold-unboxed-{i}"))
+                            .size(20.0, 16.0),
+                        );
+                    }
+                    r
+                },
+            );
+        col().w_full().h_full().child(
+            col()
+                .key("scroll")
+                .w_full()
+                .h(240.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(list),
+        )
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (260.0, 240.0), Env::new(true, 1.25));
+    rt.set_paint_keep_strict(true);
+    rt.set_system_reduced_motion(false);
+    rt.set_wheel_glide(false);
+    settle(&mut rt);
+
+    // Rebuild to introduce an unboxed `canvas_with` during active wheel scrolling: before shift
+    // flags exist for the new `nodes_gen`, the cold-generation fallback must keep auto-pose off.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.show_unboxed = true;
+    });
+    rt.wheel_event(WheelEvent::new(0.0, -16.0).at(130.0, 120.0).notch(true));
+    rt.frame(1.0 / 120.0);
+    let vp_idx = rt
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("scroll"))
+        .unwrap();
+    assert!(
+        !rt.tree.has_retained_layer,
+        "cold-generation rebuild with unboxed shape must not arm auto-pose before shift flags record"
+    );
+    assert_eq!(
+        rt.paint.keep.or_init().recorded_unboxed_shape(vp_idx, rt.tree.nodes_gen()),
+        Some(true),
+        "first paint after rebuild must record HAS_UNBOXED_SHAPE for the new nodes_gen"
+    );
+    assert_eq!(rt.paint_keep_mismatches(), 0);
 }

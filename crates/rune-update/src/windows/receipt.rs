@@ -4,13 +4,15 @@
 
 #![forbid(unsafe_code)]
 
+use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use rune_core::time::{Instant, now};
-use serde::{Deserialize, Serialize};
 
+use crate::crypto::{DigestProvider, ShaDigestProvider};
 use crate::store::{InstalledRelease, UpdateStore};
 
 use super::beside;
@@ -23,17 +25,36 @@ pub const LEGACY_APPLY_FAILED_FILE: &str = "apply-failed.json";
 
 /// Persisted bundle receipt stored in [`crate::store::StoreData::staged_bundle`] /
 /// [`crate::store::StoreData::installed_bundle`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
     pub version: String,
     pub sha256: String,
     pub bundle: BundleId,
     /// Sibling folder name beside `root` (e.g. `.MyApp.ready-<sha>-<pid>-<seq>`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dir: Option<String>,
+    pub channel: Option<String>,
 }
 
 impl Release {
+    /// Serializes this receipt into an owned [`rune_json::Value`].
+    pub fn to_json_value(&self) -> Result<rune_json::Value, String> {
+        crate::json::to_value(self)
+    }
+
+    /// Parses a [`Release`] receipt from a [`rune_json::Value`].
+    pub fn from_json_value(value: &rune_json::Value) -> Result<Self, String> {
+        crate::json::from_value(value)
+    }
+
+    /// Returns `true` when this receipt is compatible with `active_channel` (accepting legacy
+    /// receipts with `channel: None` and refusing any receipt tagged for a different channel).
+    pub fn matches_channel(&self, active_channel: &str) -> bool {
+        match self.channel.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => true,
+            Some(ch) => ch == active_channel.trim(),
+        }
+    }
+
     /// Returns the staged directory path beside `root`, validating any recorded sibling name.
     pub fn staged_path(&self, root: &Path) -> PathBuf {
         let name = root
@@ -61,35 +82,24 @@ impl Release {
 }
 
 /// Persisted Windows `apply-error.json` / `apply-failed.json` receipt (`v1 <-> v2`-compatible).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ApplyFailure {
     pub version: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
-    #[serde(default)]
     pub kind: crate::store::ApplyFailureKind,
     pub error: String,
-}
-
-#[derive(Serialize)]
-struct ApplyFailureRef<'a> {
-    version: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    digest: Option<&'a str>,
-    kind: crate::store::ApplyFailureKind,
-    error: &'a str,
 }
 
 /// Reads the staged bundle receipt from `store`.
 pub fn staged(store: &dyn UpdateStore) -> Option<Release> {
     let val = store.load().ok()?.staged_bundle?;
-    serde_json::from_value(val).ok()
+    Release::from_json_value(&val).ok()
 }
 
 /// Reads the installed bundle receipt from `store`.
 pub fn installed(store: &dyn UpdateStore) -> Option<Release> {
     let val = store.load().ok()?.installed_bundle?;
-    serde_json::from_value(val).ok()
+    Release::from_json_value(&val).ok()
 }
 
 struct StageLockGuard {
@@ -132,7 +142,7 @@ pub fn clear_stage_if_dir(root: &Path, store: &dyn UpdateStore, only_if_dir: &st
             let matches = data
                 .staged_bundle
                 .as_ref()
-                .and_then(|val| Release::deserialize(val).ok())
+                .and_then(|val| Release::from_json_value(val).ok())
                 .and_then(|rel| rel.staged_dir_name(root))
                 .is_some_and(|dir| dir.eq_ignore_ascii_case(only_if_dir));
             if matches {
@@ -157,7 +167,7 @@ pub fn clear_stage(root: &Path, store: &dyn UpdateStore) {
             prev_dir = data
                 .staged_bundle
                 .as_ref()
-                .and_then(|v| Release::deserialize(v).ok())
+                .and_then(|v| Release::from_json_value(v).ok())
                 .and_then(|r| r.staged_dir_name(root));
             data.staged_bundle.take().is_some()
         })
@@ -181,30 +191,127 @@ pub fn stage(
     sha256: &str,
     store: &dyn UpdateStore,
 ) -> Result<Release, String> {
-    let id = bundle::identify(path, exe_name, companion_dll)
+    stage_with_channel(
+        root,
+        path,
+        exe_name,
+        companion_dll,
+        version,
+        sha256,
+        None,
+        store,
+    )
+}
+
+/// Like [`stage`], also tagging both the store receipt and `.<folder>.stage-receipt.json` with
+/// the feed `channel`.
+#[allow(clippy::too_many_arguments)]
+pub fn stage_with_channel(
+    root: &Path,
+    path: &Path,
+    exe_name: &str,
+    companion_dll: Option<&str>,
+    version: &str,
+    sha256: &str,
+    channel: Option<&str>,
+    store: &dyn UpdateStore,
+) -> Result<Release, String> {
+    stage_with_channel_and_digest(
+        root,
+        path,
+        exe_name,
+        companion_dll,
+        version,
+        sha256,
+        channel,
+        store,
+        &ShaDigestProvider,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stage_with_channel_and_digest(
+    root: &Path,
+    path: &Path,
+    exe_name: &str,
+    companion_dll: Option<&str>,
+    version: &str,
+    sha256: &str,
+    channel: Option<&str>,
+    store: &dyn UpdateStore,
+    digest: &dyn DigestProvider,
+) -> Result<Release, String> {
+    let id = bundle::identify_with(path, exe_name, companion_dll, digest)
         .map_err(|e| format!("could not identify staged bundle: {e}"))?;
     let dir = path.file_name().map(|n| n.to_string_lossy().into_owned());
+    let clean_channel = channel
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let rel = Release {
         version: version.to_owned(),
         sha256: sha256.to_owned(),
         bundle: id,
         dir: dir.clone(),
+        channel: clean_channel.clone(),
     };
-    let value = serde_json::to_value(&rel)
+    let value = rel.to_json_value()
         .map_err(|e| format!("could not serialize staged receipt: {e}"))?;
-    let _lock = acquire_stage_lock(root)
-        .ok_or_else(|| format!("could not acquire stage lock for {}", root.display()))?;
-    store
-        .modify(&mut |data| {
-            data.staged_bundle = Some(value.clone());
-            true
-        })
-        .map_err(|e| format!("could not update updater store: {e}"))?;
-    #[cfg(feature = "win-install")]
-    if let Some(dir_name) = dir.as_deref() {
-        crate::win_install::ready::write_stage_receipt_unlocked(root, dir_name, version);
+    let mut prev_dir: Option<String> = None;
+    {
+        let _lock = acquire_stage_lock(root)
+            .ok_or_else(|| format!("could not acquire stage lock for {}", root.display()))?;
+        store
+            .modify(&mut |data| {
+                prev_dir = data
+                    .staged_bundle
+                    .as_ref()
+                    .and_then(|v| Release::from_json_value(v).ok())
+                    .and_then(|r| r.staged_dir_name(root));
+                data.staged_bundle = Some(value.clone());
+                true
+            })
+            .map_err(|e| format!("could not update updater store: {e}"))?;
+        #[cfg(feature = "win-install")]
+        if prev_dir.is_none() {
+            prev_dir = crate::win_install::read_stage_receipt(root).map(|r| r.dir);
+        }
+        #[cfg(feature = "win-install")]
+        if let Some(dir_name) = dir.as_deref() {
+            crate::win_install::ready::write_stage_receipt_with_channel_unlocked(
+                root,
+                dir_name,
+                version,
+                clean_channel.as_deref(),
+            );
+        }
+    }
+    if let (Some(prev), Some(new_name)) = (prev_dir.as_deref(), dir.as_deref())
+        && !prev.eq_ignore_ascii_case(new_name)
+        && let Some(parent) = root.parent()
+    {
+        let folder = super::dir_name(root);
+        let ready_prefix = format!(".{folder}.ready-");
+        let self_pid = std::process::id();
+        if let Some(rest) = super::strip_prefix_ci(prev, &ready_prefix)
+            && let Some(pid) = displaced_ready_pid(rest)
+            && (pid == self_pid || bundle::process_gone(pid))
+        {
+            super::plain::retire_retrying(&parent.join(prev), Some(exe_name)).ok();
+        }
     }
     Ok(rel)
+}
+
+fn displaced_ready_pid(rest: &str) -> Option<u32> {
+    let (sha, tail) = rest.split_once('-')?;
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let (pid_s, seq_s) = tail.split_once('-')?;
+    let pid: u32 = pid_s.parse().ok()?;
+    let _seq: u64 = seq_s.parse().ok()?;
+    (pid != 0).then_some(pid)
 }
 
 /// Returns the verified staged directory path if `store`'s staged receipt matches `(version, sha256)`
@@ -217,13 +324,67 @@ pub fn staged_dir_if_matches(
     sha256: &str,
     store: &dyn UpdateStore,
 ) -> Option<PathBuf> {
+    staged_dir_if_matches_channel(root, exe_name, companion_dll, version, sha256, None, store)
+}
+
+/// Like [`staged_dir_if_matches`], also rejecting receipts whose `Some(ch)` mismatches
+/// `active_channel`.
+pub fn staged_dir_if_matches_channel(
+    root: &Path,
+    exe_name: &str,
+    companion_dll: Option<&str>,
+    version: &str,
+    sha256: &str,
+    active_channel: Option<&str>,
+    store: &dyn UpdateStore,
+) -> Option<PathBuf> {
+    staged_dir_if_matches_channel_with_digest(
+        root,
+        exe_name,
+        companion_dll,
+        version,
+        sha256,
+        active_channel,
+        store,
+        &ShaDigestProvider,
+    )
+}
+
+pub(super) fn staged_dir_if_matches_channel_with_digest(
+    root: &Path,
+    exe_name: &str,
+    companion_dll: Option<&str>,
+    version: &str,
+    sha256: &str,
+    active_channel: Option<&str>,
+    store: &dyn UpdateStore,
+    digest: &dyn DigestProvider,
+) -> Option<PathBuf> {
     let r = staged(store)?;
     if r.version != version || r.sha256 != sha256 {
         return None;
     }
+    if let Some(ch) = active_channel {
+        if !r.matches_channel(ch) {
+            return None;
+        }
+        #[cfg(feature = "win-install")]
+        if crate::win_install::read_stage_receipt(root)
+            .is_some_and(|disk| !disk.matches_channel(ch))
+        {
+            return None;
+        }
+    }
     let path = r.staged_path(root);
-    bundle::matches_id_for_version(&path, exe_name, companion_dll, &r.bundle, &r.version)
-        .then_some(path)
+    bundle::matches_id_for_version_with(
+        &path,
+        exe_name,
+        companion_dll,
+        &r.bundle,
+        &r.version,
+        digest,
+    )
+    .then_some(path)
 }
 
 /// Promotes a verified staged receipt (`rune.stagedBundle`) to `rune.installedBundle` +
@@ -237,8 +398,25 @@ pub fn at(
     companion_dll: Option<&str>,
     store: &dyn UpdateStore,
 ) -> Option<Release> {
+    at_with_digest(root, exe_name, companion_dll, store, &ShaDigestProvider)
+}
+
+pub(super) fn at_with_digest(
+    root: &Path,
+    exe_name: &str,
+    companion_dll: Option<&str>,
+    store: &dyn UpdateStore,
+    digest: &dyn DigestProvider,
+) -> Option<Release> {
     let staged_hit = staged(store).is_some_and(|r| {
-        bundle::matches_id_for_version(root, exe_name, companion_dll, &r.bundle, &r.version)
+        bundle::matches_id_for_version_with(
+            root,
+            exe_name,
+            companion_dll,
+            &r.bundle,
+            &r.version,
+            digest,
+        )
     });
     if staged_hit {
         let _lock = acquire_stage_lock(root)?;
@@ -248,27 +426,29 @@ pub fn at(
                 let Some(val) = data.staged_bundle.as_ref() else {
                     return false;
                 };
-                let Ok(mut r) = Release::deserialize(val) else {
+                let Ok(mut r) = Release::from_json_value(val) else {
                     return false;
                 };
-                if !bundle::matches_id_for_version(
+                if !bundle::matches_id_for_version_with(
                     root,
                     exe_name,
                     companion_dll,
                     &r.bundle,
                     &r.version,
+                    digest,
                 ) {
                     return false;
                 }
                 if r.bundle.dll_len.is_none() && r.bundle.dll_sha256.is_none() {
-                    let Ok(full) = bundle::identify(root, exe_name, companion_dll) else {
+                    let Ok(full) = bundle::identify_with(root, exe_name, companion_dll, digest)
+                    else {
                         return false;
                     };
                     r.bundle = full;
                 } else {
                     r.bundle.file_id = bundle::current_file_id(root, exe_name, companion_dll);
                 }
-                if let Ok(value) = serde_json::to_value(&r) {
+                if let Ok(value) = r.to_json_value() {
                     data.installed_bundle = Some(value);
                 }
                 data.clear_failed_apply_on_install();
@@ -291,7 +471,14 @@ pub fn at(
         }
     }
     installed(store).filter(|r| {
-        bundle::matches_id_for_version(root, exe_name, companion_dll, &r.bundle, &r.version)
+        bundle::matches_id_for_version_with(
+            root,
+            exe_name,
+            companion_dll,
+            &r.bundle,
+            &r.version,
+            digest,
+        )
     })
 }
 
@@ -304,19 +491,19 @@ fn write_apply_failure_file(
 ) -> std::io::Result<()> {
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     let write_res = (|| -> std::io::Result<()> {
-        let file = std::fs::File::create(&tmp)?;
-        let mut writer = std::io::BufWriter::new(file);
-        serde_json::to_writer(
-            &mut writer,
-            &ApplyFailureRef {
-                version,
-                digest: digest.map(str::trim).filter(|s| !s.is_empty()),
-                kind,
-                error,
-            },
-        )
+        let bytes = crate::json::to_vec(&ApplyFailure {
+            version: version.to_owned(),
+            digest: digest
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            kind,
+            error: error.to_owned(),
+        })
         .map_err(std::io::Error::other)?;
-        writer.flush()
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&bytes)?;
+        file.flush()
     })();
     if let Err(err) = write_res {
         std::fs::remove_file(&tmp).ok();
@@ -423,7 +610,7 @@ fn read_apply_failure_raw(
                 std::fs::remove_file(path).ok();
             }
             if parsed.is_none()
-                && let Ok(f) = serde_json::from_slice::<ApplyFailure>(&raw)
+                && let Ok(f) = crate::json::from_slice::<ApplyFailure>(&raw)
             {
                 parsed = Some(f);
             }
@@ -537,33 +724,68 @@ pub fn take_apply_failure_with(
 pub struct ApplyLog {
     path: PathBuf,
     began: Instant,
+    /// `(buffered, pending_bytes)`; locked only while formatting or draining the in-memory buffer.
+    state: Mutex<(bool, String)>,
 }
 
 impl ApplyLog {
     pub fn new(updates: &Path) -> Self {
+        Self::with_buffering(updates, false)
+    }
+
+    /// Buffers lines in memory until [`Self::flush_and_disable_buffering`] or [`Drop`].
+    pub(crate) fn new_buffered(updates: &Path) -> Self {
+        Self::with_buffering(updates, true)
+    }
+
+    fn with_buffering(updates: &Path, buffered: bool) -> Self {
         Self {
             path: updates.join("apply.log"),
             began: now(),
+            state: Mutex::new((buffered, String::new())),
         }
     }
 
     pub fn line(&self, message: &str) {
+        let elapsed_us = now().saturating_duration_since(self.began).as_micros();
+        let pid = std::process::id();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.0 {
+            writeln!(state.1, "[pid {pid}] {message} [+{elapsed_us} us]").ok();
+            return;
+        }
+        drop(state);
+        self.append_bytes(format!("[pid {pid}] {message} [+{elapsed_us} us]\n").as_bytes());
+    }
+
+    /// Flushes buffered lines in one open/write and switches later calls to immediate append.
+    pub(crate) fn flush_and_disable_buffering(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.0 = false;
+        let pending = std::mem::take(&mut state.1);
+        drop(state);
+        if !pending.is_empty() {
+            self.append_bytes(pending.as_bytes());
+        }
+    }
+
+    fn append_bytes(&self, bytes: &[u8]) {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
-        if let Ok(mut f) = OpenOptions::new()
+        let opened = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&self.path)
-        {
-            let elapsed_us = now().saturating_duration_since(self.began).as_micros();
-            writeln!(
-                f,
-                "[pid {}] {message} [+{elapsed_us} us]",
-                std::process::id()
-            )
-            .ok();
+            .open(&self.path);
+        if let Ok(mut f) = opened {
+            f.write_all(bytes).ok();
         }
+    }
+}
+
+impl Drop for ApplyLog {
+    fn drop(&mut self) {
+        self.flush_and_disable_buffering();
     }
 }
 
@@ -630,9 +852,10 @@ mod tests {
             sha256: sha_new,
             bundle: super::bundle::identify(&new_dir, exe, None).unwrap(),
             dir: Some(new_name.clone()),
+            channel: None,
         };
         let mut data = store.load().unwrap();
-        data.staged_bundle = Some(serde_json::to_value(&new_rel).unwrap());
+        data.staged_bundle = Some(new_rel.to_json_value().unwrap());
         store.save(&data).unwrap();
         #[cfg(feature = "win-install")]
         crate::win_install::ready::write_stage_receipt_unlocked(&root, &new_name, "3.0.0");
@@ -656,6 +879,50 @@ mod tests {
         assert!(staged(store.as_ref()).is_none());
         #[cfg(feature = "win-install")]
         assert!(crate::win_install::read_stage_receipt(&root).is_none());
+
+        std::fs::remove_dir_all(&sb).ok();
+    }
+
+    #[test]
+    fn apply_log_buffered_defers_io_until_flush_and_flushes_on_drop() {
+        let sb =
+            std::env::temp_dir().join(format!("rune-update-apply-log-buf-{}", std::process::id()));
+        std::fs::remove_dir_all(&sb).ok();
+        let updates = sb.join("updates");
+        let log_path = updates.join("apply.log");
+        let pid_prefix = format!("[pid {}] ", std::process::id());
+
+        let log = super::ApplyLog::new_buffered(&updates);
+        log.line("first");
+        log.line("second");
+        assert!(!updates.exists(), "buffered log must not create directory");
+        assert!(!log_path.exists(), "buffered log must not create file");
+
+        log.flush_and_disable_buffering();
+        let after_flush = std::fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = after_flush.lines().collect();
+        assert_eq!(lines.len(), 2, "{after_flush}");
+        assert!(lines[0].starts_with(&format!("{pid_prefix}first [+")));
+        assert!(lines[0].ends_with(" us]"));
+        assert!(lines[1].starts_with(&format!("{pid_prefix}second [+")));
+        assert!(lines[1].ends_with(" us]"));
+
+        log.line("third");
+        let after_third = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(after_third.lines().count(), 3, "{after_third}");
+        assert!(after_third.contains("third [+"));
+        drop(log);
+
+        let updates_drop = sb.join("updates-drop");
+        let drop_path = updates_drop.join("apply.log");
+        {
+            let drop_log = super::ApplyLog::new_buffered(&updates_drop);
+            drop_log.line("on-drop");
+            assert!(!drop_path.exists());
+        }
+        let dropped = std::fs::read_to_string(&drop_path).unwrap();
+        assert!(dropped.starts_with(&format!("{pid_prefix}on-drop [+")));
+        assert!(dropped.ends_with(" us]\n"));
 
         std::fs::remove_dir_all(&sb).ok();
     }

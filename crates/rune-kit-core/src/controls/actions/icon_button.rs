@@ -5,7 +5,7 @@ use crate::{ControlSize, Kit, State};
 
 #[allow(deprecated)]
 use super::ButtonSize;
-use super::{ActionCommon, ButtonSkin, ButtonVariant, Size, SkinOverride};
+use super::{ActionCommon, BorrowedButtonSkin, ButtonSkin, ButtonVariant, Size, SkinOverride};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum IconButtonVariant {
@@ -86,15 +86,19 @@ impl IconButton {
     /// colour (e.g. an [`El::pixels`] alpha mask with [`El::pixels_tint`], a colour-keyed cached
     /// SVG raster, or a custom vector shape).
     ///
-    /// For live (`State::Rest`, inactive) [`IconButtonVariant::GhostDanger`] when the rest ink
-    /// (`c.icon_muted`) differs from `c.danger.fg`, `f` is invoked twice — first with the rest ink
-    /// and then with `c.danger.fg` — and both layers are centred and cross-faded inside the
-    /// button's own pointer hover group so hovering an enclosing `.hover_group()` row or moving
-    /// keyboard focus onto the button does not tint it prematurely. For every other variant,
-    /// forced state (`Hover`, `Pressed`, `Focus`, `Disabled`), active (`expanded(true)` /
-    /// `pressed(true)`) toggle, or theme where both inks match, `f` is invoked once with that
-    /// state's resolved ink. The returned element(s) are hidden from assistive technology; name
-    /// the button with [`Self::label`] or [`Self::help`].
+    /// Invokes `f` once with the state's resolved ink, except on live (`State::Rest`, inactive)
+    /// buttons that perform a hover ink swap — [`IconButtonVariant::GhostDanger`] (when the rest
+    /// ink differs from `c.danger.fg`) or a skin with an explicit
+    /// [`ButtonSkin::icon_hover`](crate::ButtonSkin::icon_hover) differing from the rest ink —
+    /// where `f` is invoked twice (first with the rest ink, then with the hover ink) and both
+    /// layers are centred and cross-faded inside the button's own pointer hover group so hovering
+    /// an enclosing `.hover_group()` row or moving keyboard focus onto the button does not tint it
+    /// prematurely. During a live pointer press, `from_el_with` keeps that hover layer
+    /// (`icon_hover`, falling back to the rest `icon`) without invoking `f` a third time;
+    /// [`ButtonSkin::icon_pressed`](crate::ButtonSkin::icon_pressed) applies to `from_el_with` on
+    /// forced `State::Pressed` (live press ink applies to built-in `Icon` glyphs). The returned
+    /// element(s) are hidden from assistive technology; name the button with [`Self::label`] or
+    /// [`Self::help`].
     ///
     /// ```
     /// # use rune::{Pixels, el};
@@ -177,91 +181,118 @@ impl IconButton {
                     | IconButtonVariant::GhostDanger
                     | IconButtonVariant::Outline
             );
-        let (mut s, allow_variant_hover_ink) = match self.common.skin.take() {
+        let resolve_default = || {
+            let mut s = match self.variant {
+                IconButtonVariant::Neutral => BorrowedButtonSkin::for_variant(k, ButtonVariant::Neutral),
+                IconButtonVariant::Danger => BorrowedButtonSkin {
+                    fill: k.c.danger.bg, ring: Some((1.0, k.c.danger.border)),
+                    ink: k.c.danger.fg, icon: k.c.danger.fg, ..BorrowedButtonSkin::for_variant(k, ButtonVariant::Ghost)
+                },
+                IconButtonVariant::GhostDanger => BorrowedButtonSkin {
+                    hover: k.c.danger.bg, pressed: crate::over(k.c.pressed, k.c.danger.bg),
+                    icon: k.c.icon_muted, ..BorrowedButtonSkin::for_variant(k, ButtonVariant::Ghost)
+                },
+                IconButtonVariant::Outline => BorrowedButtonSkin::for_variant(k, ButtonVariant::Outline),
+                IconButtonVariant::Contrast | IconButtonVariant::Submit => BorrowedButtonSkin {
+                    icon: k.c.submit_icon, ..BorrowedButtonSkin::for_variant(k, ButtonVariant::Submit)
+                },
+                IconButtonVariant::Ghost => BorrowedButtonSkin::for_variant(k, ButtonVariant::Ghost),
+                IconButtonVariant::GhostMuted => BorrowedButtonSkin {
+                    icon: k.c.icon_muted, ..BorrowedButtonSkin::for_variant(k, ButtonVariant::Ghost)
+                },
+            };
+            if toggle_active {
+                let look = k.icon_button_look();
+                s.fill = look.active_fill.unwrap_or(s.pressed);
+                match self.variant {
+                    IconButtonVariant::GhostMuted => s.icon = k.c.icon_base,
+                    IconButtonVariant::GhostDanger => {
+                        s.hover = k.c.hover;
+                        s.pressed = k.c.pressed;
+                        s.icon = k.c.danger.fg;
+                    }
+                    _ => {}
+                }
+                if let Some(hover) = look.active_hover {
+                    s.hover = hover;
+                }
+                if let Some(ink) = look.active_ink {
+                    s.icon = ink;
+                }
+            }
+            s
+        };
+        let paint_interactive = !self.common.aria_disabled || state == State::Focus;
+        let base_el = row().size(width, height).center().radius(radius);
+        let (
+            mut e,
+            mut ink,
+            disabled_alpha,
+            has_hover_fill,
+            allow_variant_hover_ink,
+            skin_icon_hover,
+            skin_icon_pressed,
+        ) = match self.common.skin.take() {
+            None => {
+                let s = resolve_default();
+                let el = s.paint(k, base_el, state, paint_interactive);
+                (el, s.icon, s.disabled_opacity, s.hover.a > 0.0, true, None, None)
+            }
             Some(SkinOverride::Fixed(mut custom)) => {
                 if toggle_active {
                     custom.fill = custom.pressed;
                 }
-                (custom, false)
+                let el = custom.paint(k, base_el, state, paint_interactive);
+                (el, custom.icon, custom.disabled_opacity, custom.hover.a > 0.0, false, custom.icon_hover, custom.icon_pressed)
             }
-            other => {
-                let mut s = match self.variant {
-                    IconButtonVariant::Neutral => ButtonSkin::for_variant(k, ButtonVariant::Neutral),
-                    IconButtonVariant::Danger => ButtonSkin {
-                        fill: k.c.danger.bg, ring: Some((1.0, k.c.danger.border)),
-                        ink: k.c.danger.fg, icon: k.c.danger.fg, ..ButtonSkin::for_variant(k, ButtonVariant::Ghost)
-                    },
-                    IconButtonVariant::GhostDanger => ButtonSkin {
-                        hover: k.c.danger.bg, pressed: crate::over(k.c.pressed, k.c.danger.bg),
-                        icon: k.c.icon_muted, ..ButtonSkin::for_variant(k, ButtonVariant::Ghost)
-                    },
-                    IconButtonVariant::Outline => ButtonSkin::for_variant(k, ButtonVariant::Outline),
-                    IconButtonVariant::Contrast | IconButtonVariant::Submit => ButtonSkin {
-                        icon: k.c.submit_icon, ..ButtonSkin::for_variant(k, ButtonVariant::Submit)
-                    },
-                    IconButtonVariant::Ghost => ButtonSkin::for_variant(k, ButtonVariant::Ghost),
-                    IconButtonVariant::GhostMuted => ButtonSkin {
-                        icon: k.c.icon_muted, ..ButtonSkin::for_variant(k, ButtonVariant::Ghost)
-                    },
-                };
-                if toggle_active {
-                    let look = k.icon_button_look();
-                    s.fill = look.active_fill.unwrap_or(s.pressed);
-                    match self.variant {
-                        IconButtonVariant::GhostMuted => s.icon = k.c.icon_base,
-                        IconButtonVariant::GhostDanger => {
-                            s.hover = k.c.hover;
-                            s.pressed = k.c.pressed;
-                            s.icon = k.c.danger.fg;
-                        }
-                        _ => {}
-                    }
-                    if let Some(hover) = look.active_hover {
-                        s.hover = hover;
-                    }
-                    if let Some(ink) = look.active_ink {
-                        s.icon = ink;
-                    }
-                }
-                match other {
-                    Some(SkinOverride::With(f)) => {
-                        let base_icon = s.icon;
-                        let s = f(s);
-                        let keep_hover_ink = s.icon == base_icon;
-                        (s, keep_hover_ink)
-                    }
-                    _ => (s, true),
-                }
+            Some(SkinOverride::With(f)) => {
+                let base = resolve_default();
+                let base_icon = base.icon;
+                let s = f(base.into_owned());
+                let keep_hover_ink = s.icon == base_icon && s.icon_hover.is_none();
+                let el = s.paint(k, base_el, state, paint_interactive);
+                (el, s.icon, s.disabled_opacity, s.hover.a > 0.0, keep_hover_ink, s.icon_hover, s.icon_pressed)
             }
         };
-        let has_hover_fill = s.hover.a > 0.0;
-        if allow_variant_hover_ink && !toggle_active {
-            if self.variant == IconButtonVariant::GhostMuted
-                && (state == State::Pressed || (state == State::Hover && has_hover_fill))
-            {
-                s.icon = k.c.icon_base;
+        let (variant_hover_ink, variant_pressed_ink) = if allow_variant_hover_ink && !toggle_active {
+            match self.variant {
+                IconButtonVariant::GhostDanger => (Some(k.c.danger.fg), Some(k.c.danger.fg)),
+                IconButtonVariant::GhostMuted => (has_hover_fill.then_some(k.c.icon_base), Some(k.c.icon_base)),
+                _ => (None, None),
             }
-            if matches!(state, State::Hover | State::Pressed) && self.variant == IconButtonVariant::GhostDanger {
-                s.icon = k.c.danger.fg;
+        } else {
+            (None, None)
+        };
+        let hover_ink = skin_icon_hover.or(variant_hover_ink);
+        let pressed_ink = skin_icon_pressed.or(skin_icon_hover).or(variant_pressed_ink);
+        if !toggle_active {
+            if state == State::Hover && let Some(c) = hover_ink {
+                ink = c;
+            } else if state == State::Pressed && let Some(c) = pressed_ink {
+                ink = c;
             }
         }
-        let (ink, disabled_alpha) = (s.icon, s.disabled_opacity);
         let enabled = state != State::Disabled;
         let live_inactive = state == State::Rest && !self.common.aria_disabled && !active;
         let danger_live = allow_variant_hover_ink && self.variant == IconButtonVariant::GhostDanger && live_inactive;
-        let muted_live = allow_variant_hover_ink && self.variant == IconButtonVariant::GhostMuted && live_inactive && has_hover_fill;
-        let icon_hover_ink = match self.glyph {
-            IconGlyph::Icon(_) if danger_live => Some(k.c.danger.fg),
-            IconGlyph::Icon(_) if muted_live && ink != k.c.icon_base => Some(k.c.icon_base),
-            _ => None,
+        let live_hover_color = live_inactive.then(|| hover_ink.filter(|&c| c != ink)).flatten();
+        let live_press_color = if live_inactive && (live_hover_color.is_some() || skin_icon_pressed.is_some()) {
+            skin_icon_pressed.or(skin_icon_hover).or(live_hover_color)
+                .filter(|&c| c != ink || live_hover_color.is_some())
+        } else {
+            None
         };
-        let danger_custom_live = danger_live && ink != k.c.danger.fg && matches!(self.glyph, IconGlyph::ElWith(_));
-        let paint_interactive = !self.common.aria_disabled || state == State::Focus;
-        let mut e = s.paint(k, row().size(width, height).center().radius(radius), state, paint_interactive);
-        if let Some(hi) = icon_hover_ink {
-            e = e.hover_group_pointer().press_color(hi);
-        } else if danger_custom_live {
+        let is_icon = matches!(self.glyph, IconGlyph::Icon(_));
+        let icon_hover_ink = is_icon.then_some(live_hover_color).flatten();
+        let icon_press_ink = is_icon.then_some(live_press_color).flatten();
+        let custom_live_hover = (danger_live || skin_icon_hover.is_some())
+            && matches!(self.glyph, IconGlyph::ElWith(_))
+            && live_hover_color.is_some();
+        if icon_hover_ink.is_some() || custom_live_hover {
             e = e.hover_group_pointer();
+        }
+        if let Some(pi) = icon_press_ink {
+            e = e.press_color(pi);
         }
         let mirror = self.mirror_in_rtl;
         let maybe_mirror = |el: El| if mirror { el.mirror_in_rtl() } else { el };
@@ -274,12 +305,13 @@ impl IconButton {
                 e.child(ic)
             }
             IconGlyph::El(el) => e.child(maybe_mirror(el).a11y_hidden()),
-            IconGlyph::ElWith(mut f) if danger_custom_live => {
+            IconGlyph::ElWith(mut f) if custom_live_hover => {
+                let target = live_hover_color.unwrap_or(ink);
                 let pin_layer = |key, from, to, child| {
                     row().key(key).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().group_opacity(from, to).a11y_hidden().child(child)
                 };
                 e.child(pin_layer("glyph-rest", 1.0, 0.0, maybe_mirror(f(ink))))
-                    .child(pin_layer("glyph-hover", 0.0, 1.0, maybe_mirror(f(k.c.danger.fg))))
+                    .child(pin_layer("glyph-hover", 0.0, 1.0, maybe_mirror(f(target))))
             }
             IconGlyph::ElWith(mut f) => e.child(maybe_mirror(f(ink)).a11y_hidden()),
         };

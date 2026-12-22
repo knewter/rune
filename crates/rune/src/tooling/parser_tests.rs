@@ -55,6 +55,31 @@ fn script_events_answer_a_multi_file_dialog() {
     assert!(public_empty.is_empty());
 
     assert!(matches!(script[2].public().event, ScriptEvent::FileDialog(None)));
+    let with_checked = parse_script(json!([
+        {"t": 0.1, "type": "file-dialog", "path": "/exports/out.csv", "checked": ["headers"]},
+        {"t": 0.2, "type": "file-dialog", "paths": ["/a.csv", "/b.csv"], "checked": ["readonly", "hidden"]},
+        {"t": 0.3, "type": "file-dialog", "path": "/exports/none.csv", "checked": []},
+    ]));
+    let ScriptEvent::FileDialogChoice(ref c0) = with_checked[0].public().event else {
+        panic!("public event lost FileDialogChoice");
+    };
+    assert_eq!(c0.paths, vec![std::path::PathBuf::from("/exports/out.csv")]);
+    assert_eq!(c0.checked, vec!["headers".to_owned()]);
+    assert!(c0.is_checked("headers"));
+
+    let ScriptEvent::FileDialogChoice(ref c1) = with_checked[1].public().event else {
+        panic!("public event lost multi FileDialogChoice");
+    };
+    assert_eq!(c1.paths, vec![std::path::PathBuf::from("/a.csv"), std::path::PathBuf::from("/b.csv")]);
+    assert_eq!(c1.checked, vec!["readonly".to_owned(), "hidden".to_owned()]);
+
+    let ScriptEvent::FileDialogChoice(ref c2) = with_checked[2].public().event else {
+        panic!("public event lost empty checked FileDialogChoice");
+    };
+    assert!(c2.checked.is_empty());
+
+    assert!(try_parse_script(json!([{"t": 0.1, "type": "file-dialog", "path": "/a", "checked": "bad"}])).is_err());
+    assert!(try_parse_script(json!([{"t": 0.1, "type": "file-dialog", "path": "/a", "checked": [123]}])).is_err());
 }
 
 #[test]
@@ -291,7 +316,7 @@ fn a_script_key_can_be_a_held_keys_repeat() {
 
 #[test]
 fn window_panel_headless_focus_steps_preserve_false_and_event_order() {
-    let script = parse_script(serde_json::json!([{"focus":true}, {"t":0.1,"focus":false}, {"t":0.2,"focus":false}]));
+    let script = parse_script(rune_json::json!([{"focus":true}, {"t":0.1,"focus":false}, {"t":0.2,"focus":false}]));
     let mut rt = Runtime::new(Vec::new(), |_: &Vec<bool>, _: &mut crate::Cx<Vec<bool>>| crate::el(), (100.0, 100.0), Env::default());
     rt.hooks.on_focus = Some(|s, focused, _| s.push(focused));
     assert_eq!(script.len(), 3);
@@ -646,4 +671,156 @@ fn test_script_helpers_panic_instead_of_exiting_on_invalid_script() {
             .unwrap_or("");
         assert!(msg.contains("unknown key down"), "unexpected panic message: {msg:?}");
     }
+}
+
+#[test]
+fn clipboard_and_custom_paste_formats_parse_validate_and_seed() {
+    let script = parse_script(json!([
+        {"t": 0.0, "clipboard": "plain-copy"},
+        {"t": 0.1, "clipboard": {
+            "text": "fallback",
+            "html": "<b>bold</b><script>evil()</script>",
+            "formats": {
+                "application/x-doc": "doc-utf8",
+                "application/octet-stream": [1, 2, 255],
+                "text/csv": {"text": "a,b"},
+                "application/x-bin": {"bytes": [9, 10]}
+            }
+        }},
+        {"t": 0.2, "type": "clipboard", "text": "typed", "formats": {"application/x-id": "42"}},
+        {"t": 0.3, "paste": {"text": "p1", "formats": {"application/x-node": "n1"}}},
+        {"t": 0.4, "type": "paste", "text": "p2", "formats": {"application/x-node": [7, 8]}}
+    ]));
+    assert_eq!(script.len(), 5);
+    assert!(!script[0].kind.stamps_input_time());
+    assert!(!script[1].kind.stamps_input_time());
+    assert!(script[3].kind.stamps_input_time());
+
+    let Kind::Clipboard(c0) = &script[0].kind else { panic!("expected Clipboard") };
+    assert_eq!(c0.text(), "plain-copy");
+    let ScriptEvent::Clipboard(pub0) = script[0].public().event else { panic!("expected ScriptEvent::Clipboard") };
+    assert_eq!(pub0, *c0);
+
+    let Kind::Clipboard(c1) = &script[1].kind else { panic!("expected Clipboard") };
+    assert_eq!(c1.text(), "fallback");
+    assert_eq!(c1.html(), Some("<b>bold</b><script>evil()</script>"));
+    assert_eq!(c1.custom_type("application/x-doc"), Some(b"doc-utf8".as_slice()));
+    assert_eq!(c1.custom_type("application/octet-stream"), Some(&[1u8, 2, 255][..]));
+    assert_eq!(c1.custom_type("text/csv"), Some(b"a,b".as_slice()));
+    assert_eq!(c1.custom_type("application/x-bin"), Some(&[9u8, 10][..]));
+
+    let Kind::Clipboard(c2) = &script[2].kind else { panic!("expected typed Clipboard") };
+    assert_eq!(c2.text(), "typed");
+    assert_eq!(c2.custom_type("application/x-id"), Some(b"42".as_slice()));
+
+    let Kind::Paste(p1) = &script[3].kind else { panic!("expected Paste") };
+    assert!(p1.is_rich());
+    assert_eq!(p1.custom_type("application/x-node"), Some(b"n1".as_slice()));
+    let ScriptEvent::PasteContent(pub_p1) = script[3].public().event else { panic!("expected PasteContent") };
+    assert_eq!(pub_p1, *p1);
+
+    let Kind::Paste(p2) = &script[4].kind else { panic!("expected typed Paste") };
+    assert_eq!(p2.custom_type("application/x-node"), Some(&[7u8, 8][..]));
+
+    // Validation errors: invalid MIME, >255 / negative bytes, conflicting text+bytes, bad shapes.
+    for bad in [
+        json!([{"clipboard": 123}]),
+        json!([{"paste": {"formats": "not-an-object"}}]),
+        json!([{"paste": {"formats": {"bad mime": "v"}}}]),
+        json!([{"paste": {"formats": {"": "v"}}}]),
+        json!([{"paste": {"formats": {"application/x-a": [256]}}}]),
+        json!([{"paste": {"formats": {"application/x-a": [-1]}}}]),
+        json!([{"paste": {"formats": {"application/x-a": {"text": "a", "bytes": [1]}}}}]),
+        json!([{"paste": {"formats": {"application/x-a": {"unknown": "x"}}}}]),
+        json!([{"paste": {"formats": {"application/x-a": {}}}}]),
+    ] {
+        assert!(try_parse_script(bad.clone()).is_err(), "expected error for {bad}");
+    }
+
+    // `seed_script_clipboard` attaches lazily when absent, sanitizes HTML, and reuses existing board.
+    let mut rt = Runtime::new((), |_: &(), _: &mut Cx<()>| crate::el(), (40.0, 40.0), Env::new(false, 1.0));
+    assert!(!rt.core().has_memory_clipboard());
+    seed_script_clipboard(rt.core_mut(), None, c1);
+    assert!(rt.core().has_memory_clipboard());
+    let board = rt.core().memory_clipboard().cloned().expect("attached clipboard");
+    assert_eq!(board.read_format("application/x-doc"), Some(b"doc-utf8".to_vec()));
+    assert_eq!(board.read_format("application/octet-stream"), Some(vec![1, 2, 255]));
+    let seeded = board.content().expect("seeded content");
+    assert!(seeded.html().is_some_and(|h| !h.contains("<script>")), "HTML must be sanitized: {:?}", seeded.html());
+
+    let other = crate::clipboard::memory();
+    seed_script_clipboard(rt.core_mut(), Some(&other), c0);
+    assert_eq!(board.text().as_deref().map(String::as_str), Some("plain-copy"));
+    assert!(other.content().is_none(), "must keep runtime's existing memory clipboard");
+}
+
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+#[test]
+fn cli_numeric_and_usize_flags_reject_invalid_values() {
+    let parse = |argv: &[&str]| Args::try_parse_from(argv.iter().map(|s| (*s).to_owned()).collect());
+    let (ok, _) = parse(&["--frames", "0", "--cols", "1", "--every", "1", "--cpu-boot-threads", "1"]).unwrap();
+    assert_eq!((ok.frames, ok.cols, ok.every, ok.cpu_boot_threads), (Some(0), 1, 1, 1));
+    assert!(parse(&["--fps", "abc"]).unwrap_err().message().contains("not a number"));
+    assert!(parse(&["--fps", "0"]).unwrap_err().message().contains("--fps must be finite"));
+    for ok_fps in ["0.0001", "100000"] {
+        assert!(parse(&["--fps", ok_fps]).is_ok(), "--fps {ok_fps}");
+    }
+    for bad_fps in ["1e-308", "1e-30", "0.00005", "100001"] {
+        assert!(parse(&["--fps", bad_fps]).is_err(), "--fps {bad_fps}");
+    }
+    for bad_f in ["NaN", "inf", "-inf", "Infinity"] {
+        for flag in ["--fps", "--at", "--start", "--duration"] {
+            assert!(parse(&[flag, bad_f]).is_err(), "{flag} {bad_f}");
+        }
+    }
+    for bad_u in ["-1", "2.5", "NaN", "inf", "999999999999999999999999999999"] {
+        assert!(parse(&["--frames", bad_u]).is_err(), "--frames {bad_u}");
+    }
+    for flag in ["--cols", "--every", "--cpu-boot-threads"] {
+        for bad_u in ["0", "-1", "2.5", "NaN", "inf", "999999999999999999999999999999"] {
+            assert!(parse(&[flag, bad_u]).is_err(), "{flag} {bad_u}");
+        }
+    }
+    for bad in [&["--start", "-0.1"][..], &["--at", "-0.5"], &["--duration", "0"], &["--duration", "-2"]] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn timeline_validates_args_and_rejects_frame_overflow() {
+    let bad_args = [
+        Args { start: -1.0, ..Args::defaults() },
+        Args { start: f64::NAN, ..Args::defaults() },
+        Args { at: Some(-0.5), ..Args::defaults() },
+        Args { at: Some(f64::INFINITY), ..Args::defaults() },
+        Args { duration: Some(Length::Seconds(0.0)), ..Args::defaults() },
+        Args { duration: Some(Length::Seconds(-1.0)), ..Args::defaults() },
+        Args { duration: Some(Length::Seconds(1e12)), ..Args::defaults() },
+        Args { fps: 0.0, ..Args::defaults() },
+        Args { fps: 1e-320, ..Args::defaults() },
+        Args { fps: 1e-308, ..Args::defaults() },
+        Args { fps: 1e-30, ..Args::defaults() },
+        Args { fps: 0.5e-4, ..Args::defaults() },
+        Args { fps: 100_001.0, ..Args::defaults() },
+        Args { at: Some(1e12), ..Args::defaults() },
+        Args { start: 1e12, ..Args::defaults() },
+        Args { max_duration: Some(1e12), ..Args::defaults() },
+        Args { until_idle: Some(0.0), fps: 1e8, ..Args::defaults() },
+        Args { frames: Some(usize::MAX), ..Args::defaults() },
+        Args { frames: Some(usize::MAX), start: 1.0, ..Args::defaults() },
+        Args { frames: Some(100_000_001), ..Args::defaults() },
+        Args { start: 100_000_000.0, frames: Some(2), fps: 1.0, ..Args::defaults() },
+        Args { tree: Some("t.json".into()), tree_at: vec![TreeTime::Seconds(1e12)], ..Args::defaults() },
+        Args { tree: Some("t.json".into()), tree_at: vec![TreeTime::Seconds(-1.0)], ..Args::defaults() },
+        Args { tree: Some("t.json".into()), tree_at: vec![TreeTime::Seconds(f64::NAN)], ..Args::defaults() },
+    ];
+    for args in bad_args {
+        assert!(Timeline::of(&args, &[]).is_err(), "expected Err for {args:?}");
+    }
+    let zero = Timeline::of(&Args { frames: Some(0), ..Args::defaults() }, &[]).unwrap();
+    assert_eq!(zero.frames, 0);
+    let ok = Timeline::of(&Args { frames: Some(100), start: 1.0, fps: 10.0, ..Args::defaults() }, &[]).unwrap();
+    assert_eq!((ok.start_frame, ok.frames, ok.last_frame), (10, 100, 109));
+    assert!(Timeline::of(&Args { fps: 1e-4, ..Args::defaults() }, &[]).is_ok());
+    assert!(Timeline::of(&Args { fps: 100_000.0, ..Args::defaults() }, &[]).is_ok());
 }

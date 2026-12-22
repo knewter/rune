@@ -1,4 +1,7 @@
-use super::{ErrorLog, Note, cached_instance, cached_instance_unlocked, with_error_scopes_using};
+use super::{
+    ErrorLog, Note, PollFailed, cached_instance, cached_instance_unlocked, poll_using,
+    with_error_scopes_using,
+};
 #[cfg(target_os = "windows")]
 use super::instance_is_current;
 
@@ -27,9 +30,9 @@ fn different_errors_are_logged_until_the_limit() {
 fn error_scopes_are_pushed_and_popped_in_strict_reverse_order_without_short_circuit() {
     use std::cell::RefCell;
 
-    let stack = RefCell::new(Vec::<(u32, wgpu::ErrorFilter)>::new());
-    let pushed = RefCell::new(Vec::<wgpu::ErrorFilter>::new());
-    let popped = RefCell::new(Vec::<wgpu::ErrorFilter>::new());
+    let stack = RefCell::new(Vec::<(u32, crate::ErrorFilter)>::new());
+    let pushed = RefCell::new(Vec::<crate::ErrorFilter>::new());
+    let popped = RefCell::new(Vec::<crate::ErrorFilter>::new());
     let next_id = RefCell::new(0u32);
 
     let (value, errors) = with_error_scopes_using(
@@ -65,22 +68,22 @@ fn error_scopes_are_pushed_and_popped_in_strict_reverse_order_without_short_circ
     assert_eq!(
         *pushed.borrow(),
         [
-            wgpu::ErrorFilter::Validation,
-            wgpu::ErrorFilter::OutOfMemory,
-            wgpu::ErrorFilter::Internal,
+            crate::ErrorFilter::Validation,
+            crate::ErrorFilter::OutOfMemory,
+            crate::ErrorFilter::Internal,
         ]
     );
     assert_eq!(
         *popped.borrow(),
         [
-            wgpu::ErrorFilter::Internal,
-            wgpu::ErrorFilter::OutOfMemory,
-            wgpu::ErrorFilter::Validation,
+            crate::ErrorFilter::Internal,
+            crate::ErrorFilter::OutOfMemory,
+            crate::ErrorFilter::Validation,
         ]
     );
-    assert_eq!(errors.internal, Some(wgpu::ErrorFilter::Internal));
-    assert_eq!(errors.memory, Some(wgpu::ErrorFilter::OutOfMemory));
-    assert_eq!(errors.validation, Some(wgpu::ErrorFilter::Validation));
+    assert_eq!(errors.internal, Some(crate::ErrorFilter::Internal));
+    assert_eq!(errors.memory, Some(crate::ErrorFilter::OutOfMemory));
+    assert_eq!(errors.validation, Some(crate::ErrorFilter::Validation));
 }
 
 #[test]
@@ -382,12 +385,100 @@ fn cached_instance_unlocked_skips_insert_when_generation_advances_during_create(
     assert_eq!(drops.load(Ordering::Relaxed), 2);
 }
 
+#[test]
+fn poll_reports_loss_observed_before_or_during_poll() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    // Already lost before polling: return `Lost` without invoking `device.poll`.
+    let calls = AtomicUsize::new(0);
+    let pre_lost = poll_using(
+        || true,
+        || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(crate::PollStatus::QueueEmpty)
+        },
+    );
+    assert!(matches!(pre_lost, Err(PollFailed::Lost)));
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    // Loss recorded during `device.poll` (for example a Metal command-buffer hang or deferred
+    // `destroy()`): backend returns `Ok(_)`, yet `health::poll` must return `Lost`.
+    let lost = AtomicBool::new(false);
+    let mid_lost_ok = poll_using(
+        || lost.load(Ordering::Relaxed),
+        || {
+            lost.store(true, Ordering::Relaxed);
+            Ok(crate::PollStatus::WaitSucceeded)
+        },
+    );
+    assert!(matches!(mid_lost_ok, Err(PollFailed::Lost)));
+
+    // Loss recorded alongside a backend `PollError` (such as `Timeout`) also maps to `Lost`.
+    let lost = AtomicBool::new(false);
+    let mid_lost_err = poll_using(
+        || lost.load(Ordering::Relaxed),
+        || {
+            lost.store(true, Ordering::Relaxed);
+            Err(crate::PollError::Timeout)
+        },
+    );
+    assert!(matches!(mid_lost_err, Err(PollFailed::Lost)));
+
+    // Healthy device preserves both `Ok(status)` and `Err(PollError)`.
+    assert!(matches!(
+        poll_using(|| false, || Ok(crate::PollStatus::QueueEmpty)),
+        Ok(crate::PollStatus::QueueEmpty),
+    ));
+    assert!(matches!(
+        poll_using(|| false, || Err(crate::PollError::Timeout)),
+        Err(PollFailed::Wait(crate::PollError::Timeout)),
+    ));
+}
+
+#[cfg(all(feature = "test-gpu-noop", not(target_arch = "wasm32")))]
+#[test]
+fn removed_and_poll_report_loss_after_destroy_on_noop_device() {
+    use super::{poll, removed};
+
+    let mut desc = crate::InstanceDescriptor::new_without_display_handle();
+    desc.backends = crate::Backends::NOOP;
+    desc.backend_options.noop.enable = true;
+    let instance = crate::Instance::new(desc);
+    let adapter = rune_core::task::block_on(
+        instance.request_adapter(&crate::RequestAdapterOptions::default()),
+    )
+    .expect("noop adapter");
+    let (device, _queue) =
+        rune_core::task::block_on(adapter.request_device(&crate::DeviceDescriptor::default()))
+            .expect("noop device");
+
+    assert!(!removed(&device));
+    assert!(matches!(
+        poll(&device, crate::PollType::Poll),
+        Ok(crate::PollStatus::QueueEmpty),
+    ));
+
+    // `destroy()` defers `is_lost()` until `poll()`; the first poll completes that transition and
+    // returns `Ok(_)` from the noop backend, which `health::poll` must report as `Lost`.
+    device.destroy();
+    assert!(!removed(&device), "destroy defers is_lost() until poll");
+    assert!(matches!(
+        poll(&device, crate::PollType::wait_indefinitely()),
+        Err(PollFailed::Lost),
+    ));
+    assert!(removed(&device));
+    assert!(matches!(
+        poll(&device, crate::PollType::Poll),
+        Err(PollFailed::Lost)
+    ));
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 fn dxgi_instance_is_current_reports_true_for_fresh_dx12_instance() {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::DX12;
-    let instance = wgpu::Instance::new(desc);
+    let mut desc = crate::InstanceDescriptor::new_without_display_handle();
+    desc.backends = crate::Backends::DX12;
+    let instance = crate::Instance::new(desc);
     assert!(
         instance_is_current(&instance),
         "a freshly created DX12 instance must have a current DXGI factory"

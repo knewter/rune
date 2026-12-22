@@ -11,11 +11,11 @@ fn base_inputs() -> MaterialInputs {
     MaterialInputs {
         transparent: true,
         build: Some(26100),
-        swapchain: wgpu::Dx12SwapchainKind::DxgiFromVisual,
-        alpha_mode: Some(wgpu::CompositeAlphaMode::PreMultiplied),
+        swapchain: rune_gpu::Dx12SwapchainKind::DxgiFromVisual,
+        alpha_mode: Some(rune_gpu::CompositeAlphaMode::PreMultiplied),
         cpu_painter: false,
         renderer_kind: crate::RendererKind::Gpu,
-        device_type: Some(wgpu::DeviceType::IntegratedGpu),
+        device_type: Some(rune_gpu::DeviceType::IntegratedGpu),
         window_backdrop: WindowBackdrop::None,
         mode: Mode::Synced,
         has_handover: true,
@@ -66,6 +66,10 @@ fn acrylic_recipes_and_graph_descriptions_match_winui_spec() {
     assert_eq!(glass_light.tint, [0xFC, 0xFC, 0xFC]);
     assert_eq!(glass_light.tint_opacity, 0.00);
     assert_eq!(glass_light.luminosity_opacity, 0.78);
+
+    // Backdrop maps to the same clearer chromatic Acrylic recipe as Glass on Windows 11.
+    assert_eq!(AcrylicRecipe::for_material(SystemMaterial::Backdrop, true), glass_dark);
+    assert_eq!(AcrylicRecipe::for_material(SystemMaterial::Backdrop, false), glass_light);
 
     // Verify the 4-node graph keeps WinUI's D2D input-order blend mode mapping on all 6 recipes.
     for material in [SystemMaterial::Glass, SystemMaterial::Popover, SystemMaterial::Sidebar] {
@@ -187,7 +191,7 @@ fn windows_acrylic_fill_rules_match_wayland_and_keep_opaque_idle() {
     let fill_at = |y: f32| {
         rt.instances
             .iter()
-            .find(|inst| inst.params[1] == 0.0 && (inst.rect[1] - y).abs() < 1.0)
+            .find(|inst| inst.kind() == Some(crate::render::Kind::Rect) && (inst.rect[1] - y).abs() < 1.0)
             .map(|inst| inst.fill)
     };
     let opaque_fill = fill_at(10.0).expect("opaque toolbar keeps its fill");
@@ -200,7 +204,7 @@ fn windows_acrylic_fill_rules_match_wayland_and_keep_opaque_idle() {
     let shadow_has_hole = |shadow_y: f32| {
         rt.instances
             .iter()
-            .find(|inst| inst.params[1] == 1.0 && (inst.rect[1] - shadow_y).abs() < 1.0)
+            .find(|inst| inst.kind() == Some(crate::render::Kind::Shadow) && (inst.rect[1] - shadow_y).abs() < 1.0)
             .is_some_and(|inst| inst.uv[2] > 0.0 && inst.uv[3] > 0.0)
     };
     assert!(!shadow_has_hole(14.0), "opaque toolbar must not punch a shadow hole");
@@ -215,7 +219,7 @@ fn windows_acrylic_fill_rules_match_wayland_and_keep_opaque_idle() {
     assert_eq!(rt.paint.windows_material_draws().len(), 2);
     let unfilled_fallback = rt.instances
         .iter()
-        .find(|inst| inst.params[1] == 0.0 && (inst.rect[1] - 140.0).abs() < 1.0)
+        .find(|inst| inst.kind() == Some(crate::render::Kind::Rect) && (inst.rect[1] - 140.0).abs() < 1.0)
         .expect("unfilled pill draws fallback_fill when Acrylic is inactive");
     assert!(unfilled_fallback.fill[3] > 0.8);
 }
@@ -284,15 +288,15 @@ fn theme_and_material_changes_update_visual_once_and_idle_frames_emit_zero_calls
     let mut seam = RecordingSeam::default();
     assert!(ctrl.update(Some(0xE002), base_inputs(), true, &mut seam));
 
-    let popover = MaterialDraw {
-        id: NodeId(7),
-        material: SystemMaterial::Popover,
-        rect: [40.0, 20.0, 220.0, 48.0],
-        radius: 24.0,
-        continuous: false,
-        opacity: 1.0,
-        params: crate::MaterialParams::new(),
-    };
+    let popover = MaterialDraw::new(
+        NodeId(7),
+        SystemMaterial::Popover,
+        [40.0, 20.0, 220.0, 48.0],
+        24.0,
+        false,
+        1.0,
+        crate::MaterialParams::new(),
+    );
     // Initial dark Popover frame: 1 update + 1 commit.
     assert!(ctrl.present(&[popover], true, &mut seam, || {}));
     assert_eq!(seam.updates.len(), 1);
@@ -321,7 +325,8 @@ fn theme_and_material_changes_update_visual_once_and_idle_frames_emit_zero_calls
     assert_eq!(seam.commits, 0);
 
     // Material switch Popover -> Glass: updates visual once and commits once.
-    let glass = MaterialDraw { material: SystemMaterial::Glass, ..popover };
+    let mut glass = popover;
+    glass.material = SystemMaterial::Glass;
     assert!(ctrl.present(&[glass], false, &mut seam, || {}));
     assert_eq!(seam.updates.len(), 1);
     assert_eq!(seam.commits, 1);
@@ -566,15 +571,15 @@ fn material_params_change_updates_visual_once_and_idle_stays_silent() {
     let mut seam = RecordingSeam::default();
     assert!(ctrl.update(Some(0xE010), base_inputs(), true, &mut seam));
 
-    let base_draw = MaterialDraw {
-        id: NodeId(42),
-        material: SystemMaterial::Glass,
-        rect: [10.0, 20.0, 200.0, 60.0],
-        radius: 20.0,
-        continuous: true,
-        opacity: 1.0,
-        params: MaterialParams::new().luminosity_opacity(0.65).saturation(1.6),
-    };
+    let base_draw = MaterialDraw::new(
+        NodeId(42),
+        SystemMaterial::Glass,
+        [10.0, 20.0, 200.0, 60.0],
+        20.0,
+        true,
+        1.0,
+        MaterialParams::new().luminosity_opacity(0.65).saturation(1.6),
+    );
     assert!(ctrl.present(&[base_draw], true, &mut seam, || {}));
     assert_eq!(seam.updates.len(), 1);
     assert_eq!(seam.commits, 1);
@@ -588,10 +593,8 @@ fn material_params_change_updates_visual_once_and_idle_stays_silent() {
     assert_eq!(seam.commits, 0);
 
     // Updating params updates the visual once and commits once.
-    let tuned_draw = MaterialDraw {
-        params: base_draw.params.tint_opacity(0.18).saturation(2.2),
-        ..base_draw
-    };
+    let mut tuned_draw = base_draw;
+    tuned_draw.params = base_draw.params.tint_opacity(0.18).saturation(2.2);
     assert!(ctrl.present(&[tuned_draw], true, &mut seam, || {}));
     assert_eq!(seam.updates.len(), 1);
     assert_eq!(seam.commits, 1);

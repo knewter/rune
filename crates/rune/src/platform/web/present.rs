@@ -5,6 +5,7 @@
 //! entry point returns on one null check with zero allocations, zero extra GPU buffers, and zero
 //! frame-time cost.
 
+use rune_runtime_paint::paint_ext::PaintRetainedLatchCoreExt as _;
 use super::{
     Running,
     gpu::Draw,
@@ -129,7 +130,7 @@ impl Running {
             );
         if gpu_ready && let Draw::Gpu(side) = &mut self.draw {
             side.renderer
-                .stage_pose_op(&side.gpu.device, StagedPoseOp::PoseOnly(plan));
+                .stage_pose_op_if_latched(&side.gpu.device, StagedPoseOp::PoseOnly(plan));
             return (Some(plan.encoded_frame_id), true);
         }
         let reason = if matches!(&self.draw, Draw::Gpu(side) if side.gpu.is_lost()) {
@@ -179,6 +180,9 @@ impl Running {
         }) {
             return false;
         }
+        if !rt.prepare_pose_arm_staging() {
+            return false;
+        }
         let (atlas_epoch, binding_epoch) = side.renderer.pose_epochs();
         let mut deferred_reason: Option<PoseRejectReason> = None;
         let arm_plan = rt.paint.present.as_deref().and_then(|bridge| {
@@ -200,10 +204,11 @@ impl Running {
             };
             if let Some(content) = bridge.contents.first() {
                 let z_slot = content.z_slot.min(bridge.base_instances.len());
-                if let Err(reason) = crate::compose::precheck_pose_arm_stream(
+                if let Err(reason) = crate::compose::precheck_pose_arm_stream_for_scissor(
                     &bridge.base_instances[..z_slot],
                     &content.instances,
                     &bridge.base_instances[z_slot..],
+                    Some(plan.scissor_px),
                 ) {
                     deferred_reason = Some(reason);
                     return None;
@@ -224,11 +229,21 @@ impl Running {
                 && let Some(bridge) = rt.paint.present.as_deref_mut()
             {
                 bridge.record_pose_rejection(reason);
-                bridge.note_arm_deferred_for_current_rev();
+                if matches!(
+                    reason,
+                    PoseRejectReason::OutsidePaintedCoverage
+                        | PoseRejectReason::NoArmedLayer
+                        | PoseRejectReason::AtlasOrBindingChanged
+                        | PoseRejectReason::GenerationMismatch
+                ) {
+                    bridge.note_arm_deferred_for_current_rev();
+                } else {
+                    bridge.note_arm_failed_for_current_rev();
+                }
             }
             return false;
         };
-        side.renderer.stage_pose_op(
+        side.renderer.stage_pose_op_if_latched(
             &side.gpu.device,
             StagedPoseOp::ArmAndDraw {
                 plan,

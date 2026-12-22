@@ -152,7 +152,11 @@ fn incremental_visual_rows_matches_full_measure_and_remeasures_only_changed_line
     // 8. Width resize invalidates cleanly and matches full reference at new width.
     let narrow_w = 95.0;
     let got_narrow = visual_rows_per_logical_line(&doc_tail, lines.len(), style, narrow_w, false, None);
-    assert_eq!(take_measured_logical_lines(), lines.len(), "width resize re-measures all lines");
+    let m_narrow = take_measured_logical_lines();
+    assert!(
+        m_narrow > 0 && m_narrow <= 2 * lines.len(),
+        "unbracketed narrow measures stepped floor + wrapped candidates (got {m_narrow})",
+    );
     assert_eq!(&*got_narrow, &reference_rows(&doc_tail, lines.len(), style, narrow_w, false, None));
 
     // 9. `wrap_anywhere` toggle invalidates cleanly and matches full reference.
@@ -217,6 +221,7 @@ fn gutter_plan_with_folds_and_code_editor_gutter_stay_aligned() {
             explicit_width: None,
             active_line: Some(35),
             wrap_width: Some(160.0),
+            wrap_pending: false,
             wrap_anywhere: false,
             line_starts: None,
             format_numbers: true,
@@ -495,6 +500,52 @@ fn wrap_rows_cache_enforces_budget_across_configs_and_invalidates_on_font_epoch(
         );
         assert_eq!(&*r1, &reference_rows(&sample, 12, style, 160.0, false, None));
         assert_eq!(r0.len(), r1.len());
+    })
+    .join()
+    .unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wrap_metrics_key_advances_on_sibling_shared_font_while_unresolved() {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use rune::Family;
+    use rune::text::{FontBlob, TextSystem, lend, measure, metrics_stamp, system_fonts_enabled};
+
+    use super::wrap_rows::wrap_metrics_key;
+
+    if !system_fonts_enabled() {
+        return;
+    }
+    std::thread::spawn(|| {
+        static INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
+        const PLEX: &[u8] = include_bytes!("../../../../rune/assets/IBMPlexMono-Regular.ttf");
+
+        let mut w1 = TextSystem::new(&[INTER], ("Inter", "Inter"));
+        let mut w2 = TextSystem::new(&[INTER], ("Inter", "Inter"));
+        assert!(w1.shares_fonts() && w2.shares_fonts());
+        w2.set_async_fallback_waker(Some(Arc::new(|| {})));
+        w2.set_defer_async_fallbacks_for_test(true);
+
+        let pending_style =
+            TextStyle { family: Family::Named("RuneWrapPendingSiblingProbe"), ..TextStyle::new(14.0, 400.0) };
+        assert!(lend(&mut w2, || measure("abc", &[], pending_style, None)).0 > 0.0);
+        assert_eq!(lend(&mut w2, metrics_stamp), None);
+        let k0 = lend(&mut w2, wrap_metrics_key).expect("unresolved wrap_metrics_key");
+        assert!(!k0.1);
+        assert_eq!(lend(&mut w2, wrap_metrics_key), Some(k0));
+
+        w1.push_installed_family_for_test(
+            "RuneWrapSiblingArrivedProbe".to_owned(),
+            vec![(PathBuf::from("rune-wrap-sibling-arrived-probe.ttf"), FontBlob::from_static(PLEX))],
+        );
+        assert!(w1.follow_async_fallbacks());
+        assert_eq!(lend(&mut w2, metrics_stamp), None);
+        let k1 = lend(&mut w2, wrap_metrics_key).expect("updated unresolved wrap_metrics_key");
+        assert!(!k1.1);
+        assert_ne!(k1.0, k0.0, "sibling shared fallback arrival must advance unresolved wrap_metrics_key");
     })
     .join()
     .unwrap();

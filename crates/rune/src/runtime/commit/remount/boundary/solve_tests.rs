@@ -122,20 +122,20 @@ fn assert_nodes_bit_exact(
     for (i, (a, b)) in a_core.tree.nodes.iter().zip(b_core.tree.nodes.iter()).enumerate() {
         assert_eq!(a.path.as_str(), b.path.as_str(), "{label}: path {i}");
         assert_eq!(
-            [a.local.x.to_bits(), a.local.y.to_bits(), a.local.w.to_bits(), a.local.h.to_bits()],
-            [b.local.x.to_bits(), b.local.y.to_bits(), b.local.w.to_bits(), b.local.h.to_bits()],
+            { let l = a_core.node_local(i); [l.x.to_bits(), l.y.to_bits(), l.w.to_bits(), l.h.to_bits()] },
+            { let l = b_core.node_local(i); [l.x.to_bits(), l.y.to_bits(), l.w.to_bits(), l.h.to_bits()] },
             "{label}: local {i} ({:?})",
             a.path.as_str(),
         );
         assert_eq!(
-            a.target.map(f32::to_bits),
-            b.target.map(f32::to_bits),
+            a_core.node_target(i).map(f32::to_bits),
+            b_core.node_target(i).map(f32::to_bits),
             "{label}: target {i} ({:?})",
             a.path.as_str(),
         );
         assert_eq!(
-            a_core.tree.tables.node_inset(a).map(f32::to_bits),
-            b_core.tree.tables.node_inset(b).map(f32::to_bits),
+            a_core.node_inset(a).map(f32::to_bits),
+            b_core.node_inset(b).map(f32::to_bits),
             "{label}: inset {i} ({:?})",
             a.path.as_str(),
         );
@@ -201,13 +201,10 @@ fn masonry_oof_strips_preserve_bit_exact_parity_and_skip_reused_span_placement()
         if rt_bounded.core().commit.layout.supports_subtree_layout() {
             assert!(rt_bounded.stats.bounded_remounts > bounded0, "scale={scale}: must use LayoutBoundary");
             assert_eq!(rt_bounded.stats.remount_boundary_blocked_total(), 0, "scale={scale}: zero blockers");
-            #[cfg(not(feature = "baseline-taffy"))]
             assert!(
                 saw_clean_span_savings,
                 "scale={scale}: reused stationary OOF strips must skip per-node interior box_layout placement",
             );
-            #[cfg(feature = "baseline-taffy")]
-            let _ = saw_clean_span_savings;
         }
     }
 }

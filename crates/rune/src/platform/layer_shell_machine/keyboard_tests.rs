@@ -358,9 +358,20 @@ fn dead_key_compose_emits_composed_text_and_suppresses_composing_and_cancelled()
     assert_eq!(key_event_with_compose(ComposeOutcome::Composed(Some(String::new())), None, 'a' as u32, "a".into(), none, Some(PhysicalKeyCode::KeyA)), None);
     assert_eq!(key_event_with_compose(ComposeOutcome::Composed(Some("\x07".into())), None, 'a' as u32, "a".into(), none, Some(PhysicalKeyCode::KeyA)), None);
 
-    // Cancelled compose suppresses uncomposed letters (e.g. dead_acute + q) and Escape (which only
-    // cancels the pending dead key), while still delivering other named keys such as Backspace.
-    assert_eq!(key_event_with_compose(ComposeOutcome::Cancelled, None, 'q' as u32, "q".into(), none, Some(PhysicalKeyCode::KeyQ)), None);
+    // Cancelled compose suppresses Escape (which only cancels the pending dead key) while
+    // falling back to key_event_from for all other keys (e.g. "q", "/", Backspace).
+    assert_eq!(
+        key_event_with_compose(ComposeOutcome::Cancelled, None, 'q' as u32, "q".into(), none, Some(PhysicalKeyCode::KeyQ)),
+        Some(KeyEvent { key: Key::Text("q".into()), mods: none })
+    );
+    assert_eq!(
+        key_event_with_compose(ComposeOutcome::Cancelled, None, '/' as u32, "/".into(), none, Some(PhysicalKeyCode::IntlRo)),
+        Some(KeyEvent { key: Key::Text("/".into()), mods: none })
+    );
+    assert_eq!(
+        key_event_with_compose(ComposeOutcome::Cancelled, None, 0, String::new(), none, Some(PhysicalKeyCode::Semicolon)),
+        None
+    );
     assert_eq!(
         key_event_with_compose(ComposeOutcome::Cancelled, Some(Key::Escape), 0x1b, "\x1b".into(), none, Some(PhysicalKeyCode::Escape)),
         None
@@ -455,11 +466,18 @@ fn physical_text_matches_window_host_for_chords_control_keys_and_compose() {
         Some(KeyEvent { key: Key::Command('v'), mods: ctrl })
     );
 
-    // Dead-key compose: Composing and Cancelled produce None; Composed carries the composed string.
+    // Dead-key compose: Composing and Cancelled-by-Escape produce None; non-Escape Cancelled
+    // falls back to the cancelling key's own text; Composed carries the composed string.
     assert_eq!(physical_text(true, &ComposeOutcome::Composing, "", ""), None);
     assert_eq!(physical_text(true, &ComposeOutcome::Composing, "a", "a"), None);
-    assert_eq!(physical_text(true, &ComposeOutcome::Cancelled, "q", "q"), None);
+    assert_eq!(physical_text(true, &ComposeOutcome::Cancelled, "q", "q").as_deref(), Some("q"));
+    assert_eq!(physical_text(true, &ComposeOutcome::Cancelled, "/", "/").as_deref(), Some("/"));
+    assert_eq!(physical_text(true, &ComposeOutcome::Cancelled, "\u{8}", "\u{8}").as_deref(), Some("\u{8}"));
+    assert_eq!(physical_text(true, &ComposeOutcome::Cancelled, "", ""), None);
+    assert_eq!(physical_text(false, &ComposeOutcome::Cancelled, "/", "/"), None);
     assert_eq!(physical_text(true, &ComposeOutcome::Cancelled, "\u{1b}", "\u{1b}"), None);
+    assert_eq!(physical_text(true, &ComposeOutcome::Cancelled, "", "\u{1b}"), None);
+    assert_eq!(physical_text(true, &ComposeOutcome::Cancelled, "\u{1b}", ""), None);
     assert_eq!(physical_text(true, &ComposeOutcome::Composed(None), "a", "a"), None);
     assert_eq!(physical_text(true, &ComposeOutcome::Composed(Some(String::new())), "a", "a"), None);
     let composed = physical_text(true, &ComposeOutcome::Composed(Some("é".into())), "e", "e");
@@ -485,4 +503,33 @@ fn a_wire_key_that_overflows_the_xkb_offset_is_dropped() {
     assert_eq!(xkb_keycode(u32::MAX - 7), None);
     assert_eq!(xkb_keycode(u32::MAX - 8), Some(u32::MAX));
     assert_eq!(xkb_keycode(u32::MAX - 9), Some(u32::MAX - 1));
+}
+
+#[test]
+fn decode_entered_keys_handles_empty_partial_words_and_cap() {
+    use super::keyboard::{MAX_ENTERED_KEYS, decode_entered_keys};
+
+    assert_eq!(decode_entered_keys(&[]), Vec::<u32>::new());
+    assert_eq!(decode_entered_keys(&[1]), Vec::<u32>::new());
+    assert_eq!(decode_entered_keys(&[1, 2]), Vec::<u32>::new());
+    assert_eq!(decode_entered_keys(&[1, 2, 3]), Vec::<u32>::new());
+
+    let mut with_tail = Vec::new();
+    with_tail.extend_from_slice(&56u32.to_ne_bytes());
+    with_tail.extend_from_slice(&[0xaa, 0xbb, 0xcc]);
+    assert_eq!(decode_entered_keys(&with_tail), vec![56]);
+
+    let mut multi = Vec::new();
+    for code in [56u32, 15, 100] {
+        multi.extend_from_slice(&code.to_ne_bytes());
+    }
+    assert_eq!(decode_entered_keys(&multi), vec![56, 15, 100]);
+
+    let mut oversized = Vec::with_capacity((MAX_ENTERED_KEYS + 17) * 4);
+    for code in 0..(MAX_ENTERED_KEYS as u32 + 17) {
+        oversized.extend_from_slice(&code.to_ne_bytes());
+    }
+    let decoded = decode_entered_keys(&oversized);
+    assert_eq!(decoded.len(), MAX_ENTERED_KEYS);
+    assert_eq!(decoded, (0..MAX_ENTERED_KEYS as u32).collect::<Vec<_>>());
 }

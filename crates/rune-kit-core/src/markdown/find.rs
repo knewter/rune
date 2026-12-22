@@ -4,7 +4,9 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use super::{Block, BlockMap, Dialect, InputTransform, Markdown, Source, SpanMap, doc_cached_with_transform};
+use crate::search::{FoldScratch, FoldSearcher};
+
+use super::{Block, BlockMap, Dialect, InputTransform, Markdown, Source, SpanMap, doc_cached_for_render};
 
 mod ranges;
 #[cfg(feature = "mermaid")]
@@ -100,7 +102,7 @@ fn find_impl(
     if src.is_empty() || query.is_empty() {
         return Vec::new();
     }
-    let ((blocks, sources, _, _, maps), _) = doc_cached_with_transform(src, dialect, transform);
+    let ((blocks, sources, _, _, maps), _) = doc_cached_for_render(src, dialect, transform, false);
     let needle = Needle::new(query, case);
     let mut out = Vec::new();
     find_in_blocks(src, &blocks, &sources, &maps, &needle, &mut out);
@@ -133,7 +135,7 @@ impl Markdown {
 
 enum Needle<'a> {
     Sensitive(&'a str),
-    Folded(&'a str, crate::search::Fold),
+    Folded(FoldSearcher),
     Insensitive { folded: String, ascii: bool },
 }
 
@@ -141,7 +143,7 @@ impl<'a> Needle<'a> {
     fn new(query: &'a str, case: Case) -> Self {
         match case {
             Case::Sensitive => Needle::Sensitive(query),
-            Case::Folded(fold) => Needle::Folded(query, fold),
+            Case::Folded(fold) => Needle::Folded(FoldSearcher::new(fold, query)),
             Case::Insensitive => {
                 let ascii = query.is_ascii();
                 let folded = if ascii {
@@ -227,9 +229,12 @@ fn each_text<'a>(
 
 fn find_in_blocks(src: &str, blocks: &[Block], sources: &[Source], maps: &[BlockMap], needle: &Needle<'_>, out: &mut Vec<Vec<Range<usize>>>) {
     let mut next_source = 0usize;
-    // One buffer for every block's lowercased text, reused across a search.
+    // One lowercasing buffer and one fold scratch set, reused across every block in a search.
     let mut lower = String::new();
-    each_text(blocks, sources, &mut next_source, maps, &mut |text, map, _| find_in_text(src, text, map, needle, &mut lower, out));
+    let mut scratch = FoldScratch::default();
+    each_text(blocks, sources, &mut next_source, maps, &mut |text, map, _| {
+        find_in_text(src, text, map, needle, &mut lower, &mut scratch, out);
+    });
 }
 
 #[derive(Clone, Debug)]
@@ -241,8 +246,8 @@ struct Seg {
 
 fn is_linear_seg(src: &str, vis: &str, s_seg: &Range<usize>, o_seg: &Range<usize>) -> bool {
     s_seg.len() == o_seg.len()
-        && (src.get(s_seg.clone()) == vis.get(o_seg.clone())
-            || !src.get(s_seg.clone()).is_some_and(|s| s.starts_with('&')))
+        && (s_seg.len() == 1
+            || src.get(s_seg.clone()).is_some_and(|s| vis.get(o_seg.clone()) == Some(s)))
 }
 
 /// A text's visible characters and the segments mapping them to `src`: the text itself when its
@@ -280,9 +285,17 @@ fn visible<'a>(src: &str, text: &'a str, map: &SpanMap) -> Option<(Cow<'a, str>,
     (!vis.is_empty()).then_some((vis, segments))
 }
 
-fn find_in_text(src: &str, text: &str, map: &SpanMap, needle: &Needle<'_>, lower: &mut String, out: &mut Vec<Vec<Range<usize>>>) {
+fn find_in_text(
+    src: &str,
+    text: &str,
+    map: &SpanMap,
+    needle: &Needle<'_>,
+    lower: &mut String,
+    scratch: &mut FoldScratch,
+    out: &mut Vec<Vec<Range<usize>>>,
+) {
     if let Some((vis, segments)) = visible(src, text, map) {
-        find_in_visible(src, &vis, &segments, needle, lower, out);
+        find_in_visible(src, &vis, &segments, needle, lower, scratch, out);
     }
 }
 
@@ -328,7 +341,7 @@ impl Rendered {
     fn new_impl(src: &str, dialect: Dialect, transform: Option<&InputTransform>) -> Self {
         #[cfg(feature = "mermaid")]
         let mermaid_gen = crate::mermaid::web_ready_generation();
-        let ((blocks, sources, _, _, maps), _) = doc_cached_with_transform(src, dialect, transform);
+        let ((blocks, sources, _, _, maps), _) = doc_cached_for_render(src, dialect, transform, false);
         let mut out = Vec::new();
         let mut next_source = 0usize;
         each_text(&blocks, &sources, &mut next_source, &maps, &mut |text, map, is_mermaid| {
@@ -359,7 +372,11 @@ impl Rendered {
     /// touch; empty when they name nothing in `src`. `src` is the source this was made from.
     pub fn source_ranges(&self, src: &str, block: usize, range: Range<usize>) -> Vec<Range<usize>> {
         let Some(entry) = self.blocks.get(block) else { return Vec::new() };
-        if range.start >= range.end || range.end > entry.text.len() {
+        if range.start >= range.end
+            || range.end > entry.text.len()
+            || !entry.text.is_char_boundary(range.start)
+            || !entry.text.is_char_boundary(range.end)
+        {
             return Vec::new();
         }
         map_vis_range(src, &entry.segments, &mut 0, range)
@@ -374,20 +391,29 @@ impl Rendered {
         let recheck_mermaid = self.mermaid_gen != crate::mermaid::web_ready_generation();
         let needle = Needle::new(query, case);
         let mut out = Vec::new();
-        // One buffer for every block's lowercased text, reused across a search.
+        // One lowercasing buffer and one fold scratch set, reused across every block in a search.
         let mut lower = String::new();
+        let mut scratch = FoldScratch::default();
         for entry in &self.blocks {
             #[cfg(feature = "mermaid")]
             if recheck_mermaid && entry.is_mermaid && mermaid_supported(&entry.text) {
                 continue;
             }
-            find_in_visible(src, &entry.text, &entry.segments, &needle, &mut lower, &mut out);
+            find_in_visible(src, &entry.text, &entry.segments, &needle, &mut lower, &mut scratch, &mut out);
         }
         out
     }
 }
 
-fn find_in_visible(src: &str, vis: &str, segments: &[Seg], needle: &Needle<'_>, lower: &mut String, out: &mut Vec<Vec<Range<usize>>>) {
+fn find_in_visible(
+    src: &str,
+    vis: &str,
+    segments: &[Seg],
+    needle: &Needle<'_>,
+    lower: &mut String,
+    scratch: &mut FoldScratch,
+    out: &mut Vec<Vec<Range<usize>>>,
+) {
     let mut seg_idx = 0usize;
     match needle {
         Needle::Sensitive(q) => {
@@ -396,11 +422,11 @@ fn find_in_visible(src: &str, vis: &str, segments: &[Seg], needle: &Needle<'_>, 
                 if !ranges.is_empty() { out.push(ranges); }
             }
         }
-        Needle::Folded(q, fold) => {
-            for r in fold.find(vis, q) {
+        Needle::Folded(searcher) => {
+            searcher.for_each_match(vis, scratch, |r| {
                 let ranges = map_vis_range(src, segments, &mut seg_idx, r);
                 if !ranges.is_empty() { out.push(ranges); }
-            }
+            });
         }
         Needle::Insensitive { folded: q, ascii: true } if vis.is_ascii() => {
             let hay = if vis.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -518,6 +544,6 @@ fn map_vis_range(src: &str, segments: &[Seg], seg_idx: &mut usize, v_range: Rang
     ranges
 }
 
-#[cfg(all(test, feature = "mermaid"))]
+#[cfg(test)]
 #[path = "find_tests.rs"]
 mod tests;

@@ -6,6 +6,7 @@ use bytemuck::Zeroable;
 use std::sync::atomic::Ordering;
 
 use super::BACKDROP_SHARED_FILL;
+use rune_render_fx::backdrop_blur::BackdropBlurFxExt as _;
 use crate::color::srgb_decode;
 use crate::render::cpu_boot::{Pixels, drift};
 use crate::render::{
@@ -36,7 +37,7 @@ fn blur_inst(rect: [f32; 4], sigma: f32) -> Instance {
 fn folded(renderer: &Renderer) -> u64 {
     renderer
         .backdrop_blur
-        .as_ref()
+        .blur_ref()
         .map_or(0, |b| b.folded_fills.load(Ordering::Relaxed))
 }
 
@@ -123,7 +124,7 @@ fn srgb(r: u8, g: u8, b: u8) -> Color {
     }
 }
 
-/// Dozer's glass treatment: luma held under a ceiling (dark) or over a floor (light), saturated.
+/// A glass treatment: luma held under a ceiling (dark) or over a floor (light), saturated.
 fn treatment(dark: bool) -> ColorMatrix {
     let (scale, lift) = if dark { (0.30, 0.0) } else { (0.20, 0.80) };
     let luma = [0.2126, 0.7152, 0.0722];
@@ -238,7 +239,7 @@ fn gpu_a_folded_card_looks_as_glass_then_tone() {
         let fade_stops = core.fade_stops();
         // Drawn as a window draws a runtime's frame (`backdrop_blur_filter_tests`' `render_gpu_rt`),
         // both ways by one renderer, which holds the glyph pages the atlas uploads once.
-        let format = wgpu::TextureFormat::Bgra8Unorm;
+        let format = rune_gpu::TextureFormat::Bgra8Unorm;
         let mut renderer = Renderer::new(&gpu.device, format);
         // Light draws with sRGB blending, dark without: both blend spaces a window may use.
         renderer.set_srgb_blend(!dark);

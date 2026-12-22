@@ -6,8 +6,8 @@ license.workspace = true
 
 [dependencies]
 rune = { workspace = true, default-features = true, features = ["keys-overlay"] }
-wgpu = { workspace = true, features = ["std", "wgsl"] }
-serde_json = { workspace = true }
+rune-gpu = { workspace = true }
+rune-json = { workspace = true }
 
 [lints]
 workspace = true

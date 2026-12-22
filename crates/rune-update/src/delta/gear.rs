@@ -1,13 +1,24 @@
 //! Content-defined Gear-anchor `>= 1 MiB` identical-span skip for binary delta generation.
 //!
-//! Shift-invariant so large unchanged runtime bodies skip `divsufsort` even when preceding
+//! Shift-invariant so large unchanged runtime bodies skip suffix sorting even when preceding
 //! headers grow/shrink and trailing signatures change.
 
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
+#[cfg(feature = "fast-diff")]
 use std::io;
 use std::ops::Range;
+
+#[cfg(feature = "fast-diff")]
+use bidiff::{Control, DiffParams, Match, Translator, enc::Writer};
+#[cfg(not(feature = "fast-diff"))]
+use rune_patch::{Control, DiffParams, Match, PatchError, Translator, Writer};
+
+#[cfg(feature = "fast-diff")]
+type DiffError = io::Error;
+#[cfg(not(feature = "fast-diff"))]
+type DiffError = PatchError;
 
 const MIN_SKIP_SPAN_BYTES: usize = 1024 * 1024;
 const EXPAND_BLOCK_BYTES: usize = 64 * 1024;
@@ -31,7 +42,7 @@ const fn make_gear_table() -> [u64; 256] {
     table
 }
 
-const GEAR: [u64; 256] = make_gear_table();
+static GEAR: [u64; 256] = make_gear_table();
 
 #[derive(Clone, Copy, Debug)]
 struct IdenticalSpan {
@@ -44,15 +55,17 @@ pub(super) fn diff_file_bytes(
     old_bytes: &[u8],
     new_bytes: &[u8],
     out: &mut Vec<u8>,
-    diff_params: &bidiff::DiffParams,
-) -> io::Result<()> {
+    diff_params: &DiffParams,
+) -> Result<(), DiffError> {
     let spans = find_identical_spans(old_bytes, new_bytes);
     if spans.is_empty() {
+        #[cfg(feature = "fast-diff")]
         return bidiff::simple_diff_with_params(old_bytes, new_bytes, out, diff_params);
+        #[cfg(not(feature = "fast-diff"))]
+        return rune_patch::diff_into_with_params(old_bytes, new_bytes, diff_params, out);
     }
-    let mut writer = bidiff::enc::Writer::new(out)?;
-    let mut translator =
-        bidiff::Translator::new(old_bytes, new_bytes, |control| writer.write(control));
+    let mut writer = Writer::new(out)?;
+    let mut translator = Translator::new(old_bytes, new_bytes, |control| writer.write(control));
     let (mut emitted_any, mut old_cursor, mut new_cursor) = (false, 0usize, 0usize);
     for span in spans {
         emit_diff_segment(
@@ -83,8 +96,7 @@ pub(super) fn diff_file_bytes(
         new_cursor..new_bytes.len(),
         diff_params,
     )?;
-    translator.close()?;
-    Ok(())
+    translator.close()
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -256,25 +268,25 @@ fn select_monotone_spans(candidates: Vec<IdenticalSpan>) -> Vec<IdenticalSpan> {
     chosen
 }
 
-fn translate_match<F: FnMut(&bidiff::Control<'_>) -> io::Result<()>>(
-    translator: &mut bidiff::Translator<'_, F, io::Error>,
+fn translate_match<F: FnMut(&Control<'_>) -> Result<(), DiffError>>(
+    translator: &mut Translator<'_, F, DiffError>,
     emitted_any: &mut bool,
-    m: bidiff::Match,
-) -> io::Result<()> {
+    m: Match,
+) -> Result<(), DiffError> {
     *emitted_any = true;
     translator.translate(m)
 }
 
-fn ensure_zero_anchor<F: FnMut(&bidiff::Control<'_>) -> io::Result<()>>(
-    translator: &mut bidiff::Translator<'_, F, io::Error>,
+fn ensure_zero_anchor<F: FnMut(&Control<'_>) -> Result<(), DiffError>>(
+    translator: &mut Translator<'_, F, DiffError>,
     emitted_any: &mut bool,
     first_old_start: usize,
-) -> io::Result<()> {
+) -> Result<(), DiffError> {
     if !*emitted_any && first_old_start > 0 {
         translate_match(
             translator,
             emitted_any,
-            bidiff::Match {
+            Match {
                 add_old_start: 0,
                 add_new_start: 0,
                 add_length: 0,
@@ -285,13 +297,13 @@ fn ensure_zero_anchor<F: FnMut(&bidiff::Control<'_>) -> io::Result<()>>(
     Ok(())
 }
 
-fn emit_identical_span<F: FnMut(&bidiff::Control<'_>) -> io::Result<()>>(
-    translator: &mut bidiff::Translator<'_, F, io::Error>,
+fn emit_identical_span<F: FnMut(&Control<'_>) -> Result<(), DiffError>>(
+    translator: &mut Translator<'_, F, DiffError>,
     emitted_any: &mut bool,
     old_start: usize,
     new_start: usize,
     len: usize,
-) -> io::Result<()> {
+) -> Result<(), DiffError> {
     if len == 0 {
         return Ok(());
     }
@@ -303,7 +315,7 @@ fn emit_identical_span<F: FnMut(&bidiff::Control<'_>) -> io::Result<()>>(
         translate_match(
             translator,
             emitted_any,
-            bidiff::Match {
+            Match {
                 add_old_start,
                 add_new_start,
                 add_length: chunk,
@@ -315,15 +327,15 @@ fn emit_identical_span<F: FnMut(&bidiff::Control<'_>) -> io::Result<()>>(
     Ok(())
 }
 
-fn emit_diff_segment<F: FnMut(&bidiff::Control<'_>) -> io::Result<()>>(
-    translator: &mut bidiff::Translator<'_, F, io::Error>,
+fn emit_diff_segment<F: FnMut(&Control<'_>) -> Result<(), DiffError>>(
+    translator: &mut Translator<'_, F, DiffError>,
     emitted_any: &mut bool,
     old_bytes: &[u8],
     new_bytes: &[u8],
     old_range: Range<usize>,
     new_range: Range<usize>,
-    diff_params: &bidiff::DiffParams,
-) -> io::Result<()> {
+    diff_params: &DiffParams,
+) -> Result<(), DiffError> {
     if new_range.is_empty() {
         return Ok(());
     }
@@ -340,7 +352,7 @@ fn emit_diff_segment<F: FnMut(&bidiff::Control<'_>) -> io::Result<()>>(
         return translate_match(
             translator,
             emitted_any,
-            bidiff::Match {
+            Match {
                 add_old_start: old_range.start,
                 add_new_start: new_range.start,
                 add_length,
@@ -348,11 +360,15 @@ fn emit_diff_segment<F: FnMut(&bidiff::Control<'_>) -> io::Result<()>>(
             },
         );
     }
-    bidiff::diff(
+    #[cfg(feature = "fast-diff")]
+    let run_diff = bidiff::diff;
+    #[cfg(not(feature = "fast-diff"))]
+    let run_diff = rune_patch::diff_matches;
+    run_diff(
         &old_bytes[old_range.clone()],
         &new_bytes[new_range.clone()],
         diff_params,
-        |mut m| {
+        |mut m: Match| {
             m.add_old_start += old_range.start;
             m.add_new_start += new_range.start;
             m.copy_end += new_range.start;

@@ -4,14 +4,15 @@ use std::io::{self, Write};
 
 use rune_present::{PaintKeepMissReason, PoseDirtySubreason, PoseNoArmedReason, PoseRejectReason};
 
-use super::prim::{write_f64, write_json_str, write_u64};
+use super::prim::{ScratchWriter, write_f64, write_json_str, write_u64};
 use super::write_opt;
 use crate::fast_paths::{
     FastPathsReport, PacingFastPathsReport, PaintKeepFastPathsReport, PoseFastPathsReport,
+    SpatialFastPathsReport,
 };
 
 fn write_nonzero_kv_u64(
-    out: &mut impl Write,
+    out: &mut ScratchWriter<'_>,
     entries: impl IntoIterator<Item = (&'static str, u64)>,
 ) -> io::Result<()> {
     out.write_all(b"{")?;
@@ -29,7 +30,10 @@ fn write_nonzero_kv_u64(
     out.write_all(if first { b"}" } else { b" }" })
 }
 
-pub(super) fn write_fast_paths(out: &mut impl Write, fp: &FastPathsReport) -> io::Result<()> {
+pub(super) fn write_fast_paths(
+    out: &mut ScratchWriter<'_>,
+    fp: &FastPathsReport,
+) -> io::Result<()> {
     let r = &fp.remount;
     let b = &r.blockers;
     write!(
@@ -148,10 +152,13 @@ pub(super) fn write_fast_paths(out: &mut impl Write, fp: &FastPathsReport) -> io
     if let Some(pc) = &fp.pacing {
         write_pacing(out, pc)?;
     }
+    if let Some(sp) = &fp.spatial {
+        write_spatial(out, sp)?;
+    }
     out.write_all(b"\n  }")
 }
 
-fn write_paint_keep(out: &mut impl Write, pk: &PaintKeepFastPathsReport) -> io::Result<()> {
+fn write_paint_keep(out: &mut ScratchWriter<'_>, pk: &PaintKeepFastPathsReport) -> io::Result<()> {
     write!(
         out,
         ",\n    \"paintKeep\": {{\n      \"observedSamples\": {},\n      \"intervalResets\": {},\n      \"framesBuilt\": {},\n      \"doubleBuildFrames\": {},\n      \"retainedRetryFrames\": {},\n      \"idleSkippedFrames\": {},\n      \"shapeSplicedFrames\": {},\n      \"hits\": {},\n      \"unshiftedHits\": {},\n      \"shiftedHits\": {},\n      \"misses\": {},\n      \"hitRate\": ",
@@ -178,7 +185,7 @@ fn write_paint_keep(out: &mut impl Write, pk: &PaintKeepFastPathsReport) -> io::
     out.write_all(b"\n    }")
 }
 
-fn write_pose_scroll(out: &mut impl Write, ps: &PoseFastPathsReport) -> io::Result<()> {
+fn write_pose_scroll(out: &mut ScratchWriter<'_>, ps: &PoseFastPathsReport) -> io::Result<()> {
     let t = &ps.telemetry;
     write!(
         out,
@@ -224,7 +231,7 @@ fn write_pose_scroll(out: &mut impl Write, ps: &PoseFastPathsReport) -> io::Resu
     out.write_all(b"\n    }")
 }
 
-fn write_pacing(out: &mut impl Write, pc: &PacingFastPathsReport) -> io::Result<()> {
+fn write_pacing(out: &mut ScratchWriter<'_>, pc: &PacingFastPathsReport) -> io::Result<()> {
     write!(
         out,
         ",\n    \"pacing\": {{\n      \"observedSamples\": {},\n      \"intervalResets\": {},\n      \"hwPeriodUs\": ",
@@ -291,5 +298,18 @@ fn write_pacing(out: &mut impl Write, pc: &PacingFastPathsReport) -> io::Result<
         pc.drain_probes_unchanged,
         pc.drain_probes_inconclusive,
         pc.drain_floor_latches,
+    )
+}
+
+fn write_spatial(out: &mut ScratchWriter<'_>, sp: &SpatialFastPathsReport) -> io::Result<()> {
+    write!(
+        out,
+        ",\n    \"spatial\": {{\n      \"observedSamples\": {},\n      \"intervalResets\": {},\n      \"spatialNodesActive\": {},\n      \"spatialUploadBytes\": {},\n      \"chunkHits\": {},\n      \"chunkMisses\": {}\n    }}",
+        sp.observed_samples,
+        sp.interval_resets,
+        sp.spatial_nodes_active,
+        sp.spatial_upload_bytes,
+        sp.chunk_hits,
+        sp.chunk_misses,
     )
 }

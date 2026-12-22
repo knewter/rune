@@ -33,51 +33,51 @@ fn enc(x: vec3f) -> vec3f {
 /// all, with `ignore_clip`), with one pipeline per target format. It never applies an opacity:
 /// Rune must.
 struct Flat {
-    pipes: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
-    bgl: Option<wgpu::BindGroupLayout>,
-    formats: Arc<Mutex<Vec<wgpu::TextureFormat>>>,
+    pipes: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
+    bgl: Option<rune_gpu::BindGroupLayout>,
+    formats: Arc<Mutex<Vec<rune_gpu::TextureFormat>>>,
     ignore_clip: bool,
 }
 
 impl Flat {
-    fn new(formats: Arc<Mutex<Vec<wgpu::TextureFormat>>>) -> Self {
+    fn new(formats: Arc<Mutex<Vec<rune_gpu::TextureFormat>>>) -> Self {
         Flat { pipes: Vec::new(), bgl: None, formats, ignore_clip: false }
     }
 
-    fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pass: &mut wgpu::RenderPass<'_>, s: &EffectSite<'_>) {
-        let bgl = self.bgl.get_or_insert_with(|| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    fn draw(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, pass: &mut rune_gpu::RenderPass<'_>, s: &EffectSite<'_>) {
+        let bgl = self.bgl.get_or_insert_with(|| device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: None,
-            entries: &[wgpu::BindGroupLayoutEntry {
+            entries: &[rune_gpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                visibility: rune_gpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: rune_gpu::BindingType::Buffer { ty: rune_gpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                 count: None,
             }],
         }));
         if !self.pipes.iter().any(|(f, _)| *f == s.format) {
             self.formats.lock().unwrap().push(s.format);
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            let module = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
                 label: None,
-                source: wgpu::ShaderSource::Wgsl(format!("{CLIP_WGSL}\n{SHADER}").into()),
+                source: rune_gpu::ShaderSource::Wgsl(format!("{CLIP_WGSL}\n{SHADER}").into()),
             });
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
                 label: None, bind_group_layouts: &[Some(bgl)], immediate_size: 0,
             });
-            let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            let pipe = device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
                 label: None,
                 layout: Some(&layout),
-                vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+                vertex: rune_gpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+                primitive: rune_gpu::PrimitiveState { topology: rune_gpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
                 depth_stencil: None,
                 multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
+                fragment: Some(rune_gpu::FragmentState {
                     module: &module,
                     entry_point: Some("fs"),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
+                    targets: &[Some(rune_gpu::ColorTargetState {
                         format: s.format,
-                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
+                        blend: Some(rune_gpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: rune_gpu::ColorWrites::ALL,
                     })],
                 }),
                 multiview_mask: None,
@@ -102,12 +102,12 @@ impl Flat {
         data[15] = s.size[1] as f32;
         data[16..20].copy_from_slice(&[1.0, 0.0, 0.0, 1.0]);
         data[20] = if s.srgb_blend { 1.0 } else { 0.0 };
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None, size: 96, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+        let buffer = device.create_buffer(&rune_gpu::BufferDescriptor {
+            label: None, size: 96, usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
         queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&data));
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None, layout: bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+        let group = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
+            label: None, layout: bgl, entries: &[rune_gpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
         });
         pass.set_pipeline(&self.pipes.iter().find(|(f, _)| *f == s.format).unwrap().1);
         pass.set_bind_group(0, &group, &[]);
@@ -121,17 +121,17 @@ impl Compositor<()> for Flat {
         let clear = f.rt.clear_color();
         let count = f.rt.instances.len() as u32;
         f.ui.prepare(device, queue, &mut f.rt.text.atlas, &f.rt.instances, size);
-        let mut hook = |pass: &mut wgpu::RenderPass<'_>, s: &EffectSite<'_>| self.draw(device, queue, pass, s);
+        let mut hook = |pass: &mut rune_gpu::RenderPass<'_>, s: &EffectSite<'_>| self.draw(device, queue, pass, s);
         f.ui.encode_layers_with(f.encoder, &mut hook);
-        let mut pass = f.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = f.encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some("frame"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: f.target,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 }),
-                    store: wgpu::StoreOp::Store,
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 }),
+                    store: rune_gpu::StoreOp::Store,
                 },
             })],
             depth_stencil_attachment: None,
@@ -163,12 +163,9 @@ fn snap(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, comp: 
         .args(["--snap".to_string(), path.to_str().unwrap().to_string(), "--scale".to_string(), "1".to_string()])
         .try_run()
         .unwrap();
-    let mut reader = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap())).read_info().unwrap();
-    let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
-    let info = reader.next_frame(&mut buf).unwrap();
-    buf.truncate(info.buffer_size());
+    let decoded = rune_codecs::png::decode_rgba8(&std::fs::read(&path).unwrap(), rune_codecs::DecodeLimits::default()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    (info.width, buf)
+    (decoded.info.width, decoded.pixels)
 }
 
 fn px(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 3] {
@@ -233,7 +230,7 @@ fn effect_in_a_faded_layer_is_faded_and_under_later_content() {
         near(px(&rgba, w, 8, 8), over([32.0 / 255.0; 3], 1.0, srgb), "outside the card");
         near(px(&rgba, w, 88, 88), over(RED, 1.0, srgb), "a slot outside any layer");
         // On SDR offscreen targets, isolated layers use Rgba8Unorm (srgb_blend) or Rgba8UnormSrgb (linear).
-        let expected_layer = if srgb { wgpu::TextureFormat::Rgba8Unorm } else { wgpu::TextureFormat::Rgba8UnormSrgb };
+        let expected_layer = if srgb { rune_gpu::TextureFormat::Rgba8Unorm } else { rune_gpu::TextureFormat::Rgba8UnormSrgb };
         let formats = formats.lock().unwrap();
         assert!(formats.contains(&expected_layer), "srgb={srgb}: {formats:?}");
     }
@@ -336,20 +333,20 @@ impl Compositor<()> for ScaleProbe {
         let marks = f.rt.marks.clone();
         f.ui.prepare(device, queue, &mut f.rt.text.atlas, &f.rt.instances, size);
         let log = &self.0;
-        let mut hook = |_: &mut wgpu::RenderPass<'_>, s: &EffectSite<'_>| {
+        let mut hook = |_: &mut rune_gpu::RenderPass<'_>, s: &EffectSite<'_>| {
             assert_eq!(s.scale, s.instance.params[3]);
             log.lock().unwrap().push((marks[s.index as usize], s.scale, s.instance.params[2]));
         };
         f.ui.encode_layers_with(f.encoder, &mut hook);
-        let mut pass = f.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = f.encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some("frame"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: f.target,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 }),
-                    store: wgpu::StoreOp::Store,
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 }),
+                    store: rune_gpu::StoreOp::Store,
                 },
             })],
             depth_stencil_attachment: None,
@@ -512,16 +509,13 @@ fn effect_slot_in_cached_subtree_draws_live_and_never_caches() {
         .try_run()
         .unwrap();
     let frame2 = dir.join("frame_0001.png");
-    let mut reader = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&frame2).unwrap())).read_info().unwrap();
-    let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
-    let info = reader.next_frame(&mut buf).unwrap();
-    buf.truncate(info.buffer_size());
+    let decoded = rune_codecs::png::decode_rgba8(&std::fs::read(&frame2).unwrap(), rune_codecs::DecodeLimits::default()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 
     let got = log.lock().unwrap().clone();
     assert_eq!(got, vec![(1, 0, true, false), (2, 0, true, false)], "cached subtree with effect slot stays live with 0 cache targets");
     // Frame 2 must show the red paint from frame 2, not frame 1's unpainted #282828.
-    let center = px(&buf, info.width, 40, 40);
+    let center = px(&decoded.pixels, decoded.info.width, 40, 40);
     assert!(center[0] > 240 && center[1] < 15 && center[2] < 15, "frame 2 drew live red at (40, 40): {center:?}");
 }
 
@@ -540,39 +534,39 @@ impl OpacityAware {
         Self { flat: Flat::new(Arc::default()), seen, layer_targets }
     }
 
-    fn draw_with_opacity(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pass: &mut wgpu::RenderPass<'_>, s: &EffectSite<'_>) {
-        let bgl = self.flat.bgl.get_or_insert_with(|| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    fn draw_with_opacity(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, pass: &mut rune_gpu::RenderPass<'_>, s: &EffectSite<'_>) {
+        let bgl = self.flat.bgl.get_or_insert_with(|| device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: None,
-            entries: &[wgpu::BindGroupLayoutEntry {
+            entries: &[rune_gpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                visibility: rune_gpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: rune_gpu::BindingType::Buffer { ty: rune_gpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                 count: None,
             }],
         }));
         if !self.flat.pipes.iter().any(|(f, _)| *f == s.format) {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            let module = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
                 label: None,
-                source: wgpu::ShaderSource::Wgsl(format!("{CLIP_WGSL}\n{SHADER}") .into()),
+                source: rune_gpu::ShaderSource::Wgsl(format!("{CLIP_WGSL}\n{SHADER}") .into()),
             });
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
                 label: None, bind_group_layouts: &[Some(bgl)], immediate_size: 0,
             });
-            let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            let pipe = device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
                 label: None,
                 layout: Some(&layout),
-                vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+                vertex: rune_gpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+                primitive: rune_gpu::PrimitiveState { topology: rune_gpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
                 depth_stencil: None,
                 multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
+                fragment: Some(rune_gpu::FragmentState {
                     module: &module,
                     entry_point: Some("fs"),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
+                    targets: &[Some(rune_gpu::ColorTargetState {
                         format: s.format,
-                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
+                        blend: Some(rune_gpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: rune_gpu::ColorWrites::ALL,
                     })],
                 }),
                 multiview_mask: None,
@@ -591,12 +585,12 @@ impl OpacityAware {
         data[15] = s.size[1] as f32;
         data[16..20].copy_from_slice(&[1.0, 0.0, 0.0, s.opacity]);
         data[20] = if s.srgb_blend { 1.0 } else { 0.0 };
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None, size: 96, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+        let buffer = device.create_buffer(&rune_gpu::BufferDescriptor {
+            label: None, size: 96, usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
         queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&data));
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None, layout: bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+        let group = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
+            label: None, layout: bgl, entries: &[rune_gpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
         });
         pass.set_pipeline(&self.flat.pipes.iter().find(|(f, _)| *f == s.format).unwrap().1);
         pass.set_bind_group(0, &group, &[]);

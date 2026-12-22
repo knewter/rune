@@ -2,120 +2,7 @@
 
 use crate::*;
 
-/// Continuation-line hanging indent for wrapped paragraphs (`El::hanging_indent`,
-/// `El::hanging_indent_chars`).
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum HangingIndent {
-    /// No hanging indent: continuation lines start flush at the inline-start edge.
-    #[default]
-    None,
-    /// Indent every wrapped continuation line inward by a fixed width in points (`> 0.0`).
-    Points(f32),
-    /// Indent every wrapped continuation line of a paragraph by the shaped advance of that
-    /// paragraph's first `n` Unicode scalar values (`> 0`).
-    Chars(u32),
-}
-
-impl HangingIndent {
-    /// Converts a point width into a [`HangingIndent`]. Non-finite values return `None` (ignored);
-    /// zero or negative values return `Some(HangingIndent::None)` (clearing any hanging indent).
-    #[inline]
-    pub fn points(points: f32) -> Option<Self> {
-        if !points.is_finite() {
-            None
-        } else if points <= 0.0 {
-            Some(Self::None)
-        } else {
-            Some(Self::Points(points))
-        }
-    }
-
-    /// Converts a character count into a [`HangingIndent`]. Zero clears any hanging indent.
-    #[inline]
-    pub fn chars(chars: usize) -> Self {
-        if chars == 0 {
-            Self::None
-        } else {
-            Self::Chars(chars.min(u32::MAX as usize) as u32)
-        }
-    }
-
-    #[inline]
-    pub const fn is_none(self) -> bool {
-        matches!(self, Self::None)
-    }
-
-    /// Canonical `(tag, bits)` representation for layout cache hashing.
-    #[inline]
-    pub fn hash_bits(self) -> (u8, u32) {
-        match self {
-            Self::None => (0, 0),
-            Self::Points(pt) if pt.is_finite() && pt > 0.0 => (1, pt.to_bits()),
-            Self::Points(_) => (0, 0),
-            Self::Chars(n) if n > 0 => (2, n),
-            Self::Chars(_) => (0, 0),
-        }
-    }
-}
-
-/// Per-source-line horizontal layout override for multi-line text and editable text fields
-/// (`El::line_layouts`).
-///
-/// Entries are indexed by zero-based `\n`-delimited source line; lines beyond the supplied slice
-/// use [`LineLayout::default()`] (zero offsets, soft-wrapping enabled).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct LineLayout {
-    /// Horizontal offset in logical points for the first visual line (may be negative for gutter
-    /// outdents). Mirrors from the inline-start edge in right-to-left text.
-    pub first_line_x: f32,
-    /// Horizontal offset in logical points for wrapped continuation lines (visual lines >= 1).
-    /// Mirrors from the inline-start edge in right-to-left text.
-    pub wrap_x: f32,
-    /// When `true`, this source line does not soft-wrap and may overflow horizontally.
-    pub nowrap: bool,
-}
-
-impl LineLayout {
-    /// Returns a copy with non-finite offsets replaced by `0.0` and `-0.0` canonicalised to `0.0`.
-    #[inline]
-    pub fn normalized(self) -> Self {
-        let norm = |v: f32| if !v.is_finite() || v == 0.0 { 0.0 } else { v };
-        Self { first_line_x: norm(self.first_line_x), wrap_x: norm(self.wrap_x), nowrap: self.nowrap }
-    }
-
-    /// Whether this entry matches [`LineLayout::default()`] (treating non-finite and `-0.0` as `0.0`).
-    #[inline]
-    pub fn is_default(self) -> bool {
-        let n = self.normalized();
-        n.first_line_x == 0.0 && n.wrap_x == 0.0 && !n.nowrap
-    }
-
-    /// Whether either horizontal offset is finite and strictly negative (gutter outdent).
-    #[inline]
-    pub fn has_negative_offset(self) -> bool {
-        (self.first_line_x.is_finite() && self.first_line_x < 0.0)
-            || (self.wrap_x.is_finite() && self.wrap_x < 0.0)
-    }
-
-    /// Canonical bit representation for layout cache hashing and equality.
-    #[inline]
-    pub fn hash_bits(self) -> (u32, u32, bool) {
-        let n = self.normalized();
-        (n.first_line_x.to_bits(), n.wrap_x.to_bits(), n.nowrap)
-    }
-}
-
-/// Drops trailing default [`LineLayout`] entries so empty and all-default slices key identically.
-#[doc(hidden)]
-#[inline]
-pub fn trim_line_layouts(layouts: &[LineLayout]) -> &[LineLayout] {
-    let mut end = layouts.len();
-    while end > 0 && layouts[end - 1].is_default() {
-        end -= 1;
-    }
-    &layouts[..end]
-}
+pub use rune_text_types::spec::{HangingIndent, LineLayout, trim_line_layouts};
 
 /// Normalized [`LineLayout`] for source line `para_idx` (`Default` past `layouts.len()`).
 #[inline]
@@ -207,12 +94,14 @@ impl ResolvedHanging {
 /// Unwrapped layouts (`max_width.is_none()`) cannot soft-wrap and therefore have no continuation
 /// lines. For [`HangingIndent::Chars`], performs one unwrapped line pass to measure the shaped
 /// advance of each wrapping paragraph's first `n` non-isolate Unicode scalar values (plus any
-/// in-flow inline boxes inside that prefix); when all wrapping paragraphs share the same width
+/// in-flow inline boxes inside that prefix); [`HangingIndent::LeadingWhitespace`] measures the
+/// paragraph's leading spaces and tabs plus `extra_cols` more scalar values the same way, clamped
+/// to half the first line's room; when all wrapping paragraphs share the same width
 /// (such as single-paragraph text or fixed-pitch logs), simplifies to [`ResolvedHanging::Uniform`]
 /// so Parley's native hanging-indent path applies directly.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_hanging(
-    layout: &mut Layout<Ink>,
+    shaped: &crate::engine::ShapedParagraph,
     text: &str,
     blocks: &[crate::Block],
     code_block: crate::CodeBlockLayout,
@@ -237,82 +126,106 @@ pub(crate) fn resolve_hanging(
             }
         }
         HangingIndent::Chars(0) => ResolvedHanging::None,
-        HangingIndent::Chars(n) => {
-            let n = n as usize;
-            layout.set_text_indent(0.0, parley::IndentOptions::default());
-            layout.break_all_lines(None);
-            let has_boxes = layout.inline_boxes().next().is_some();
-            let box_map: Option<FxHashMap<u64, (usize, bool)>> = has_boxes.then(|| {
-                layout
-                    .inline_boxes()
-                    .map(|b| (b.id, (b.index, b.id & PILL_BOX != 0 && b.id & 1 == 1)))
-                    .collect()
-            });
-            let line_count = layout.len();
-            let mut widths = Vec::with_capacity(line_count);
-            let mut uniform: Option<f32> = None;
-            let mut all_uniform = true;
-            for (para_idx, line) in layout.lines().enumerate() {
-                let blk = blocks.get(para_idx).copied().unwrap_or(crate::Block::Paragraph);
-                let digits = if blk == crate::Block::Code && code_block.line_numbers {
-                    if code_block.digits_override > 0 {
-                        code_block.digits_override
-                    } else {
-                        crate::code_run_digits(blocks, para_idx)
-                    }
-                } else {
-                    0
-                };
-                let ll = line_layout_at(line_layouts, para_idx);
-                if ll.nowrap {
-                    widths.push(0.0);
-                    continue;
-                }
-                let [blk_indent, right_pad] = blk.pad_px_with(font_size, scale, code_block, digits);
-                let line0_indent = (if para_idx == 0 { first_indent } else { 0.0 }) + indent_px(ll.first_line_x, scale);
-                let line0_room = (w - blk_indent - right_pad - line0_indent).max(0.0);
-                let m = line.metrics();
-                let might_wrap = has_boxes || (m.advance - m.hanging_advance) > line0_room - 1.0;
-                if !might_wrap {
-                    widths.push(0.0);
-                    continue;
-                }
-                let prefix_w = line_prefix_width(&line, text, n, box_map.as_ref());
-                widths.push(prefix_w);
-                match uniform {
-                    None => uniform = Some(prefix_w),
-                    Some(u) if (prefix_w - u).abs() > 1e-3 => all_uniform = false,
-                    Some(_) => {}
-                }
-            }
-            match uniform {
-                None => ResolvedHanging::None,
-                Some(u) if all_uniform => {
-                    if u > 0.0 {
-                        ResolvedHanging::Uniform(u)
-                    } else {
-                        ResolvedHanging::None
-                    }
-                }
-                Some(_) => ResolvedHanging::PerParagraph(widths),
-            }
-        }
+        HangingIndent::Chars(n) => resolve_prefix_hanging(
+            shaped, text, blocks, code_block, first_indent, line_layouts, font_size, scale, w,
+            |_| n as usize,
+            false,
+        ),
+        HangingIndent::LeadingWhitespace { extra_cols } => resolve_prefix_hanging(
+            shaped, text, blocks, code_block, first_indent, line_layouts, font_size, scale, w,
+            |para| leading_whitespace_chars(para.as_bytes()) + usize::from(extra_cols),
+            true,
+        ),
     }
 }
 
-/// Shaped advance (device px) of the first `n` non-isolate Unicode scalar values of unwrapped
-/// paragraph `line` (plus any in-flow inline boxes within that prefix).
-fn line_prefix_width(
-    line: &parley::Line<'_, Ink>,
+/// Number of leading `' '` / `'\t'` bytes in a source line.
+#[inline]
+pub(crate) fn leading_whitespace_chars(line: &[u8]) -> usize {
+    line.iter().take_while(|&&b| b == b' ' || b == b'\t').count()
+}
+
+/// Per-paragraph prefix-advance hanging indent: `prefix_chars` picks each paragraph's prefix
+/// length from its text, and `half_clamp` caps it at half the paragraph's first-line room.
+#[allow(clippy::too_many_arguments)]
+fn resolve_prefix_hanging(
+    shaped: &crate::engine::ShapedParagraph,
     text: &str,
-    n: usize,
-    box_map: Option<&FxHashMap<u64, (usize, bool)>>,
-) -> f32 {
-    let lr = line.text_range();
-    if lr.start >= lr.end || lr.end > text.len() {
-        return 0.0;
+    blocks: &[crate::Block],
+    code_block: crate::CodeBlockLayout,
+    first_indent: f32,
+    line_layouts: &[LineLayout],
+    font_size: f32,
+    scale: f32,
+    w: f32,
+    prefix_chars: impl Fn(&str) -> usize,
+    half_clamp: bool,
+) -> ResolvedHanging {
+    let has_boxes = !shaped.inline_boxes.is_empty();
+    let para_ranges = crate::paragraph_ranges(text);
+    let mut widths = Vec::with_capacity(para_ranges.len());
+    let mut uniform: Option<f32> = None;
+    let mut all_uniform = true;
+    for (para_idx, &(p_start, p_end)) in para_ranges.iter().enumerate() {
+        let blk = blocks.get(para_idx).copied().unwrap_or(crate::Block::Paragraph);
+        let digits = if blk == crate::Block::Code && code_block.line_numbers {
+            if code_block.digits_override > 0 {
+                code_block.digits_override
+            } else {
+                crate::code_run_digits(blocks, para_idx)
+            }
+        } else {
+            0
+        };
+        let ll = line_layout_at(line_layouts, para_idx);
+        if ll.nowrap {
+            widths.push(0.0);
+            continue;
+        }
+        let [blk_indent, right_pad] = blk.pad_px_with(font_size, scale, code_block, digits);
+        let line0_indent = (if para_idx == 0 { first_indent } else { 0.0 }) + indent_px(ll.first_line_x, scale);
+        let line0_room = (w - blk_indent - right_pad - line0_indent).max(0.0);
+        let n = prefix_chars(text.get(p_start..p_end).unwrap_or(""));
+        let (para_adv, prefix_w) = shaped_paragraph_prefix_width(shaped, text, p_start, p_end, n);
+        let might_wrap = has_boxes || para_adv > line0_room - 1.0;
+        if !might_wrap {
+            widths.push(0.0);
+            continue;
+        }
+        let prefix_w = if half_clamp { prefix_w.min(line0_room * 0.5) } else { prefix_w };
+        widths.push(prefix_w);
+        match uniform {
+            None => uniform = Some(prefix_w),
+            Some(u) if (prefix_w - u).abs() > 1e-3 => all_uniform = false,
+            Some(_) => {}
+        }
     }
-    let slice = text[lr.start..lr.end].trim_end_matches(['\r', '\n']);
+    match uniform {
+        None => ResolvedHanging::None,
+        Some(u) if all_uniform => {
+            if u > 0.0 {
+                ResolvedHanging::Uniform(u)
+            } else {
+                ResolvedHanging::None
+            }
+        }
+        Some(_) => ResolvedHanging::PerParagraph(widths),
+    }
+}
+
+/// Computes `(trimmed_paragraph_advance, prefix_advance)` directly over [`ShapedParagraph`]
+/// without a dummy Stage-2 break pass.
+fn shaped_paragraph_prefix_width(
+    shaped: &crate::engine::ShapedParagraph,
+    text: &str,
+    p_start: usize,
+    p_end: usize,
+    n: usize,
+) -> (f32, f32) {
+    if p_start >= p_end || p_end > text.len() {
+        return (0.0, 0.0);
+    }
+    let slice = text[p_start..p_end].trim_end_matches(['\r', '\n']);
     let mut count = 0usize;
     let mut rel_end = slice.len();
     for (bi, ch) in slice.char_indices() {
@@ -325,42 +238,66 @@ fn line_prefix_width(
         }
         count += 1;
     }
-    let cutoff = lr.start + rel_end;
-    if cutoff <= lr.start {
-        return 0.0;
-    }
-    let mut sum = 0.0f32;
-    for run in line.runs() {
-        if crate::is_hidden_size(run.font_size()) {
+    let cutoff = p_start + rel_end;
+    let mut total = 0.0f32;
+    let mut trailing_ws = 0.0f32;
+    let mut prefix = 0.0f32;
+
+    for run in shaped.runs.iter() {
+        let rr = run.byte_range();
+        if rr.end <= p_start || rr.start >= p_end {
             continue;
         }
-        for cl in run.clusters() {
+        let hidden = crate::is_hidden_size(run.font_size);
+        for ci in run.cluster_range() {
+            let cl = shaped.clusters[ci];
             if cl.is_hard_line_break() {
                 continue;
             }
-            if cl.text_range().start < cutoff {
-                sum += cl.advance();
+            let bs = cl.byte_start as usize;
+            if bs < p_start || bs >= p_end {
+                continue;
+            }
+            let adv = cl.advance;
+            total += adv;
+            if cl.whitespace().is_whitespace() {
+                trailing_ws += adv;
+            } else {
+                trailing_ws = 0.0;
+            }
+            if !hidden && bs < cutoff {
+                prefix += adv;
             }
         }
     }
-    if let Some(map) = box_map {
-        for item in line.items() {
-            if let PositionedLayoutItem::InlineBox(ib) = item
-                && ib.kind == parley::InlineBoxKind::InFlow
-                && let Some(&(idx, is_trailing_pill)) = map.get(&ib.id)
-            {
-                let inside = if is_trailing_pill {
-                    idx > lr.start && idx <= cutoff
-                } else {
-                    idx < cutoff
-                };
-                if inside {
-                    sum += ib.width;
-                }
-            }
+    for sb in shaped.inline_boxes.iter() {
+        let ib = sb.inline_box;
+        if ib.kind != crate::engine::InlineBoxKind::InFlow {
+            continue;
+        }
+        let is_trailing_pill = ib.id & PILL_BOX != 0 && ib.id & 1 == 1;
+        let in_para = if is_trailing_pill {
+            ib.index > p_start && ib.index <= p_end
+        } else {
+            ib.index >= p_start && ib.index < p_end
+        };
+        if !in_para {
+            continue;
+        }
+        total += ib.width;
+        trailing_ws = 0.0;
+        let inside = if is_trailing_pill {
+            ib.index > p_start && ib.index <= cutoff
+        } else {
+            ib.index < cutoff
+        };
+        if inside {
+            prefix += ib.width;
         }
     }
-    if sum.is_finite() { sum.clamp(0.0, 1e7) } else { 0.0 }
+    let trimmed = (total - trailing_ws).max(0.0);
+    let clamped = if prefix.is_finite() { prefix.clamp(0.0, 1e7) } else { 0.0 };
+    (trimmed, clamped)
 }
 
 #[cfg(test)]

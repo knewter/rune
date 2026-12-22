@@ -184,7 +184,7 @@ fn single_line_placeholder_clips_to_the_field_box_like_typed_text() {
             let (x0, x1) = ((x + inset) * scale, (x + w - inset) * scale);
             let (y0, y1) = (y * scale, (y + h) * scale);
             let glyphs: Vec<_> = rt.instances.iter()
-                .filter(|i| i.params[1] == crate::render::KIND_GLYPH && i.fill[3] > 0.0)
+                .filter(|i| i.kind() == Some(crate::render::Kind::Glyph) && i.fill[3] > 0.0)
                 .filter(|i| (y0..y1).contains(&(i.rect[1] + i.rect[3] * 0.5)))
                 .collect();
             assert!(!glyphs.is_empty(), "scale={scale} {key}: expected placeholder/text glyphs");
@@ -494,12 +494,12 @@ fn clipboard_requests_follow_handler_order_and_are_consumed_once() {
     rt.set_focus(Some(input.to_string()), true);
     let copy_key = KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::default() } };
     rt.frame.queue.push(Action::Press(button.to_string(), crate::PointerButton::Primary, false, None, 0));
-    rt.frame.queue.push(Action::Key { ev: copy_key.clone(), repeat: false, stage: false });
+    rt.frame.queue.push(Action::Key { ev: copy_key.clone(), repeat: false, stage: false, ime_commit: false });
     rt.frame(1.0 / 120.0);
     assert_eq!(rt.copy_request.take().as_deref(), Some("héllo 👋"));
     rt.frame(1.0 / 120.0);
     assert!(rt.copy_request.is_none());
-    rt.frame.queue.push(Action::Key { ev: copy_key, repeat: false, stage: false });
+    rt.frame.queue.push(Action::Key { ev: copy_key, repeat: false, stage: false, ime_commit: false });
     rt.frame.queue.push(Action::Press(button.to_string(), crate::PointerButton::Primary, false, None, 0));
     rt.frame(1.0 / 120.0);
     assert_eq!(rt.copy_request.take().as_deref(), Some("response"));

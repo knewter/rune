@@ -9,9 +9,9 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use rune_base64::STANDARD;
 
 use crate::model::{
     Checksum, DeliveryMode, Payload, TargetArch, TargetOs, UpdateError, UpdateOffer,
@@ -19,7 +19,7 @@ use crate::model::{
 
 use super::{
     CheckCtx, Feed, FeedCandidate, FeedOutcome, MAX_MANIFEST_BYTES, VersionPolicy, compare_semver,
-    infer_payload_format, resolve_asset_url,
+    infer_payload_format, is_valid_channel_segment, resolve_asset_url,
 };
 
 /// Maximum number of `files:` entries accepted in an `electron-updater` YAML manifest.
@@ -170,6 +170,22 @@ impl Feed for ElectronYamlFeed {
         let manifest_url = self.manifest_url_for(ctx.platform.os);
         let fetched = ctx.fetch_manifest_cached(&manifest_url, &[])?;
         self.parse_and_select(&fetched.body, &manifest_url, ctx, fetched.from_cache)
+    }
+
+    fn with_channel(&self, channel: &str, version_policy: VersionPolicy) -> Option<Arc<dyn Feed>> {
+        if !is_valid_channel_segment(channel) {
+            return None;
+        }
+        let prefix = match channel.trim() {
+            "stable" => "latest",
+            other => other,
+        };
+        Some(Arc::new(Self {
+            id: self.id.clone(),
+            base_url: self.base_url.clone(),
+            channel_prefix: prefix.to_owned(),
+            version_policy,
+        }))
     }
 }
 
@@ -491,8 +507,12 @@ fn select_file_entry(
         s
     };
 
-    candidates.sort_by_key(|c| std::cmp::Reverse(score(c)));
-    Ok(candidates.into_iter().next())
+    let best = candidates
+        .iter()
+        .enumerate()
+        .min_by_key(|&(idx, c)| (std::cmp::Reverse(score(c)), idx))
+        .map(|(idx, _)| idx);
+    Ok(best.map(|idx| candidates.swap_remove(idx)))
 }
 
 fn arch_markers(lower: &str) -> (bool, bool, bool) {

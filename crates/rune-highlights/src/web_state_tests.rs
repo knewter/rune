@@ -304,6 +304,8 @@ fn module_export_and_import_validation_matches_vendored_abi() {
         ("liveStats", "function"),
         ("highlight", "function"),
         ("highlightStream", "function"),
+        ("inputPtr", "global"),
+        ("fuel", "global"),
     ];
     let full_mask = full_exports.iter().fold(0u32, |acc, &(name, kind)| {
         acc | required_export_bit(name, kind)
@@ -329,9 +331,12 @@ fn module_export_and_import_validation_matches_vendored_abi() {
     assert_eq!(required_export_bit("highlight", "global"), 0);
     assert_eq!(required_export_bit("unrelated", "function"), 0);
 
-    // Only the two `env` identifier helper imports are supported.
+    // Only the five `env` helper imports of `@pierre/highlights` 0.7.0 are supported.
     assert!(is_supported_import("env", "is_id_start", "function"));
     assert!(is_supported_import("env", "is_id_continue", "function"));
+    assert!(is_supported_import("env", "fence_language", "function"));
+    assert!(is_supported_import("env", "fence_lex", "function"));
+    assert!(is_supported_import("env", "lex_line", "function"));
     assert!(!is_supported_import("env", "is_id_start", "memory"));
     assert!(!is_supported_import(
         "wasi_snapshot_preview1",
@@ -665,4 +670,60 @@ fn worker_result_cache_enforces_bounds_in_flight_dedup_oversized_fallback_and_ep
     assert_eq!(cache.total_bytes(), 0);
     assert!(!cache.is_failed(bad_key));
     assert!(!cache.is_failed(huge_key));
+}
+
+#[test]
+fn stamped_url_applies_only_while_unloaded_and_explicit_set_url_always_wins() {
+    // Stamped default applies before Request when no custom URL was set.
+    let mut m: ModuleMachine<u32> = ModuleMachine::new();
+    assert!(m.can_apply_stamped_url());
+    assert!(!m.apply_stamped_url(None));
+    assert!(!m.apply_stamped_url(Some("   ")));
+    assert!(m.apply_stamped_url(Some("  highlights.a1b2c3d4.wasm  ")));
+    assert_eq!(m.url(), "highlights.a1b2c3d4.wasm");
+    assert_eq!(
+        m.step(ModuleEvent::Request),
+        Some(ModuleEffect::StartFetch {
+            attempt: 1,
+            url: "highlights.a1b2c3d4.wasm".to_owned(),
+        })
+    );
+    // Once Loading (or Ready/Failed), apply_stamped_url is a no-op.
+    assert!(!m.can_apply_stamped_url());
+    assert!(!m.apply_stamped_url(Some("highlights.other.wasm")));
+    assert_eq!(m.url(), "highlights.a1b2c3d4.wasm");
+
+    // Explicit SetUrl wins even when setting the original default URL before Request.
+    let mut custom: ModuleMachine<u32> = ModuleMachine::new();
+    assert_eq!(
+        custom.step(ModuleEvent::SetUrl(DEFAULT_WEB_HIGHLIGHTS_URL.to_owned())),
+        None
+    );
+    assert!(!custom.can_apply_stamped_url());
+    assert!(!custom.apply_stamped_url(Some("highlights.deadbeef.wasm")));
+    assert_eq!(custom.url(), DEFAULT_WEB_HIGHLIGHTS_URL);
+    assert_eq!(
+        custom.step(ModuleEvent::Request),
+        Some(ModuleEffect::StartFetch {
+            attempt: 1,
+            url: DEFAULT_WEB_HIGHLIGHTS_URL.to_owned(),
+        })
+    );
+
+    // Explicit SetUrl after a stamped URL overrides and supersedes the fetch.
+    let mut overridden: ModuleMachine<u32> = ModuleMachine::new();
+    assert!(overridden.apply_stamped_url(Some("highlights.deadbeef.wasm")));
+    assert_eq!(
+        overridden.step(ModuleEvent::SetUrl("/cdn/highlights.wasm".to_owned())),
+        None
+    );
+    assert!(!overridden.can_apply_stamped_url());
+    assert!(!overridden.apply_stamped_url(Some("highlights.second.wasm")));
+    assert_eq!(
+        overridden.step(ModuleEvent::Request),
+        Some(ModuleEffect::StartFetch {
+            attempt: 1,
+            url: "/cdn/highlights.wasm".to_owned(),
+        })
+    );
 }

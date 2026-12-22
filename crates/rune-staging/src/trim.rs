@@ -2,7 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
-use crate::{Chunk, IDLE_KEEP_BYTES, IDLE_KEEP_CHUNKS, KeepGen, ReturnedQueue, Staging, StagingAtomics, oversized, ring};
+use crate::{Chunk, IDLE_KEEP_BYTES, IDLE_KEEP_CHUNKS, KEEP_CHUNKS, KeepGen, ReturnedQueue, Staging, StagingAtomics, oversized, ring};
 
 /// Takes `chunks`, just drained from the returned queue, off its residency counters.
 fn release(atomics: &StagingAtomics, chunks: &[Chunk]) {
@@ -57,18 +57,19 @@ impl ReturnedQueue {
         None
     }
 
-    /// Drains all currently returned chunks in FIFO order and decrements residency counters.
-    pub(crate) fn take(&self, atomics: &StagingAtomics) -> Vec<Chunk> {
+    /// Drains all currently returned chunks in FIFO order into `out` (reusing its backing
+    /// allocation by swapping with the internal queue buffer) and decrements residency counters.
+    pub(crate) fn take(&self, atomics: &StagingAtomics, out: &mut Vec<Chunk>) {
+        out.clear();
         let mut q = self.lock();
         let Some(chunks) = q.as_mut() else {
-            return Vec::new();
+            return;
         };
         if chunks.is_empty() {
-            return Vec::new();
+            return;
         }
-        let drained = std::mem::take(chunks);
-        release(atomics, &drained);
-        drained
+        std::mem::swap(chunks, out);
+        release(atomics, out);
     }
 
     /// Closes the returned queue on teardown and returns queued chunks to drop outside the lock.
@@ -149,7 +150,9 @@ impl Staging {
                 returned.invalidate_normal_above_idle(atomics);
             }
             s.step_oversized_no_receive(atomics, returned, oversized::Event::Trim, retired);
-            retired.extend(returned.take(atomics));
+            returned.take(atomics, &mut s.returned_scratch);
+            retired.append(&mut s.returned_scratch);
+            s.returned_scratch = Vec::new();
             retired.append(&mut s.free);
         });
     }
@@ -157,26 +160,42 @@ impl Staging {
     /// Frees retained oversized (> `KEEP_CHUNK_MAX`) chunks, resets the oversized pool, transitions
     /// the normal ring to `SmallActive`, invalidates in-flight `> IDLE_KEEP_BYTES` (256 KiB–2 MiB)
     /// returns so they drop on completion, and trims idle normal chunks down to
-    /// `IDLE_KEEP_CHUNKS` / `IDLE_KEEP_BYTES` (1 chunk, 128 KiB total), keeping one small chunk
-    /// warm so the next typical frame allocates nothing while releasing larger chunks.
+    /// `IDLE_KEEP_CHUNKS` / `IDLE_KEEP_BYTES` (1 chunk, 128 KiB total).
     pub fn trim_oversized(&self) {
+        self.trim_oversized_for(false);
+    }
+
+    /// Like [`Self::trim_oversized`], additionally dropping the final idle `128 KiB` chunk when
+    /// `shared_textures` is `true` for this device (Apple Silicon unified memory with in-place
+    /// shared-texture writes): idle free/returned chunks release to `0 B` immediately and
+    /// in-flight chunks drop once retired via `ring::Event::TrimAll`.
+    pub fn trim_oversized_for(&self, shared_textures: bool) {
+        let drop_idle_chunk = shared_textures;
         self.with_locked(|s, atomics, returned, retired| {
-            if matches!(
-                ring::step(&mut s.normal, ring::Event::SoftTrim),
-                Some(ring::Effect::InvalidateAboveIdle)
-            ) {
+            let event = if drop_idle_chunk { ring::Event::TrimAll } else { ring::Event::SoftTrim };
+            if matches!(ring::step(&mut s.normal, event), Some(ring::Effect::InvalidateAboveIdle)) {
                 returned.invalidate_normal_above_idle(atomics);
             }
             s.step_oversized_no_receive(atomics, returned, oversized::Event::Trim, retired);
-            for mut chunk in returned.take(atomics) {
-                if chunk.buffer.size() <= IDLE_KEEP_BYTES {
-                    chunk.used = 0;
-                    s.free.push(chunk);
-                } else {
-                    retired.push(chunk);
+            returned.take(atomics, &mut s.returned_scratch);
+            if drop_idle_chunk {
+                retired.append(&mut s.returned_scratch);
+                retired.append(&mut s.free);
+                s.returned_scratch = Vec::new();
+            } else {
+                for mut chunk in s.returned_scratch.drain(..) {
+                    if chunk.buffer.size() <= IDLE_KEEP_BYTES {
+                        chunk.used = 0;
+                        s.free.push(chunk);
+                    } else {
+                        retired.push(chunk);
+                    }
                 }
+                if s.returned_scratch.capacity() > KEEP_CHUNKS {
+                    s.returned_scratch.shrink_to(KEEP_CHUNKS);
+                }
+                ring::trim_free(&mut s.free, IDLE_KEEP_CHUNKS, IDLE_KEEP_BYTES, retired);
             }
-            ring::trim_free(&mut s.free, IDLE_KEEP_CHUNKS, IDLE_KEEP_BYTES, retired);
         });
     }
 }

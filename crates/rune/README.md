@@ -3,7 +3,7 @@
 Rune's core crate: views, layout, animation, GPU rendering, text, native platform bridges, and
 headless agent tooling. Apps depend on `rune` alone; it re-exports the public APIs of the
 foundation crates beneath it (`rune-core`, `rune-motion`, `rune-gpu`, `rune-image`, `rune-text`,
-`rune-edit`, `rune-spell`, `rune-media`).
+`rune-edit`, `rune-spell`, `rune-media-surface`, `rune-media-av`).
 
 - **How it works internally:** [`ARCHITECTURE.md`](../../ARCHITECTURE.md) (crate layering,
   single-thread frame pipeline, `RuntimeCore` state ownership, hosts, and shader variants).
@@ -17,26 +17,14 @@ foundation crates beneath it (`rune-core`, `rune-motion`, `rune-gpu`, `rune-imag
 
 ## Depending on Rune
 
-Pin Rune to a `dev` revision. Cargo does not inherit `[patch.crates-io]` from a git dependency, so
-copy every patch listed in Rune's [root `Cargo.toml`](../../Cargo.toml) into your workspace root
-`Cargo.toml` at the exact same `rev`:
+Pin Rune to a `dev` revision. Rune ships zero vendored crates and requires no `[patch.crates-io]` entries:
 
 ```toml
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
-
-[patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 ```
 
-Patch `winit` and `sctk-adwaita` together: Rune's `winit` calls
-`AdwaitaFrame::content_corner_radius`. Rune's other forks — the AccessKit adapters
-(`rune-accesskit-*`) and `tiny-skia-path` — are path dependencies inside the Rune checkout, so no
-patch entry is needed for them (an old workspace listing `accesskit_*` must remove those entries when bumping, or Cargo will fail to match the renamed packages).
+All GPU backends (`crates/rune-gpu`), accessibility bridges (`crates/rune-a11y`), windowing (`crates/rune-window`), text (`crates/rune-text`), and SVG (`crates/rune-svg`) live in first-party workspace crates with zero vendored forks.
 
 ### From a mirror or without network
 
@@ -60,7 +48,9 @@ build with `--offline` or `--frozen`.
 
 1. Read `git show <rev>:Cargo.toml` and align `rev` and the `[patch.crates-io]` crate list across
    your workspace.
-2. Run `cargo check` and verify zero `Patch ... was not used` warnings.
+2. Run `cargo check` and verify zero `Patch ... was not used` warnings. If Cargo warns that a patch
+   was unused because a newer compatible point release exists on crates.io, pin the lockfile to the
+   patched version with `cargo update -p <crate> --precise <patched-version>`.
 3. On web targets, match `wasm-bindgen-cli` to the locked `wasm-bindgen` version (see
    [`WEB.md`](../../WEB.md)).
 4. Verify in CI with [`scripts/check_rune_pins.py`](../../scripts/check_rune_pins.py):
@@ -114,7 +104,7 @@ libraries are linked (clipboard then uses Wayland data-control directly).
   flows as pure `step(&mut State, Event) -> Effects<Effect>` state machines fenced by `Attempt`.
 - **Large lists and caching:** `El::virtual_rows` mounts only visible rows plus overscan (skipping
   `view` during pure scroll remounts when `&S` is unchanged), and `rune::memo` shares unchanged
-  subtrees, flattened nodes, and Taffy layout subtrees across commits.
+  subtrees, flattened nodes, and retained layout subtrees across commits.
 
 ### Derived data and reactive regions
 
@@ -164,7 +154,7 @@ fn rows() -> El {
 
 ### Layout rules
 
-Rune uses Taffy 0.15 (Flexbox and CSS Grid) over `rune-taffy::LayoutStore`. Every element defaults
+Rune uses its zero-dependency, iterative SoA `rune-layout` engine (Flexbox, CSS Grid, and Block) over `rune_layout::LayoutStore`. Every element defaults
 to `display: flex`, `position: relative`, `flex-shrink: 0`, and `box-sizing: border-box` (`col()`
 is `column`; `row()`, `el()`, and `text()` are `row`). Borders paint inside the box with zero
 layout width unless `.border_layout()` is set.
@@ -190,6 +180,69 @@ layout width unless `.border_layout()` is set.
   or `.max_h_full()` (CSS `max-height: 100%`) to keep it within the parent bounds.
 - **Text stays single-line until `.wrap()` is set**, and **borders consume `0 pt`** of layout
   space unless `.border_layout()` is set.
+
+#### Centering & alignment traps
+
+Every flex container defaults to cross-axis `stretch` and main-axis `flex-start`. `items_center()`
+and `center_y()` are aliases for CSS `align-items: center`, so `center_y()` centers *horizontally*
+inside a `col()`.
+
+| Method | Axis (CSS) | In `row()` / `el()` | In `col()` |
+| --- | --- | --- | --- |
+| `.items_center()` / `.center_y()` | Cross (`align-items`) | Vertical | Horizontal |
+| `.justify_center()` | Main (`justify-content`) | Horizontal | Vertical |
+| `.center()` | Both axes | Both | Both |
+| `.self_center()` | Child cross (`align-self`) | Vertical | Horizontal |
+
+`El::align` and `El::align_y` only align text inside text nodes (`text()`, `rich()`,
+`text_input()`); calling them on a container has no effect on child elements.
+
+- **Alignment does not propagate through wrappers:** each container applies its own defaults
+  independently. Any intermediate wrapper that grows larger than its child (from default stretch,
+  `.h_full()` / `.w_full()`, or a taller sibling) re-anchors the child to `stretch` / `flex-start`
+  unless that wrapper sets its own alignment or the child calls `.self_center()`.
+
+```rust
+// 60 pt tab-underline strip — wrong: `row()` stretches `col()` to 60 pt; `items_center()`
+// centers only horizontally, leaving the stack pinned to the top edge (main-axis flex-start).
+row().h(60.0).child(col().items_center().gap(4.0).child(text("Files")).child(underline));
+// Right: center `col()`'s main axis too, or hug content height with `.h_fit().self_center()`
+// (or `.h_fit()` inside `row().h(60.0).items_center()`).
+row().h(60.0).child(col().items_center().justify_center().gap(4.0).child(text("Files")).child(underline));
+
+// Fixed-height slider in a padded capsule row — wrong: `el().px(2.0)` stretches to 38 pt
+// and top-pins `slider_16pt` (same trap if a wrapper inside `items_center()` sets `.h_full()`).
+row().h(38.0).child(el().px(2.0).child(slider_16pt));
+// Right: center inside the wrapper, or override the child's cross axis with `.self_center()`.
+row().h(38.0).child(row().px(2.0).items_center().child(slider_16pt));
+row().h(38.0).child(el().px(2.0).child(slider_16pt.self_center()));
+```
+
+- **Fluid-width slider knob:** for standard sliders, use
+  `rune_kit::Slider::new("volume", value).fill().on_change(|s: &mut S, v: f32, _done: bool| s.volume = v).build(k)` (`rune-kit`), which provides pointer
+  drag, keyboard stepping, and accessibility. For a custom fluid-width track whose knob follows the
+  laid-out width, split the track into three CSS Grid columns (`GridTrack::new(0.0, share)` is
+  `minmax(0, share fr)`, so the side tracks can collapse to `0 pt`), scaling `frac` (`0.0..=1.0`)
+  and `1.0 - frac` by `2.0` so CSS Grid distributes 100% of the travel width under `f32` rounding
+  (matching `crates/rune-kit-core/src/controls/slider.rs`):
+
+```rust
+use rune::{GridTrack, el};
+
+let lead_share = frac * 2.0;
+let trail_share = (1.0 - frac).max(0.0) * 2.0;
+let track_y = (hit_h - bar_h) * 0.5;
+let knob_y = (hit_h - knob_d) * 0.5;
+
+el().w_full().min_w(knob_d).h(hit_h).shrink()
+    .grid_columns(&[
+        GridTrack::new(0.0, lead_share),
+        GridTrack::fixed(knob_d),
+        GridTrack::new(0.0, trail_share),
+    ])
+    .child(el().grid_place(0, 3, 0, 1).h(bar_h).mt(track_y).radius(bar_h * 0.5).fill(track_color))
+    .child(el().grid_place(1, 1, 0, 1).size(knob_d, knob_d).mt(knob_y).radius(knob_d * 0.5).fill(knob_color))
+```
 
 ### Motion, rendering, and materials
 
@@ -242,6 +295,11 @@ text_input(&state.body, type_::BODY)
     .on_edit(|s: &mut State| &mut s.body)
 ```
 
+In rich multi-line fields, unmodified `Tab` inserts `\t` inside code blocks and indents list items
+by default, while `Shift+Tab` outdents nested list items (and exits backward at depth `0` or outside
+lists); `Escape` blurs the field when no composition, extra caret, popover, or modal claims it. Set
+`.indent_with_tab(false)` so `Tab` and `Shift+Tab` always move focus (WCAG 2.1.2).
+
 ### Key routing
 
 OS keys (after global shortcuts and native menu key equivalents) route to the first step that
@@ -264,8 +322,11 @@ consumes them:
 7. **Field `on_input_key` & popovers:** runs on the focused editor; then unmodified `Escape`
    closes the topmost `El::on_escape` surface not behind a modal.
 8. **Unfocused `App::on_key`:** runs when `tx.focused()` is `None`.
-9. **Built-in focus navigation:** `Escape` dismisses the active modal (whole-window or
-   `.modal_scope(host)`); `Tab`/`Shift+Tab` (and opt-in `Option+Tab`) move focus; arrows/Home/End/Page
+9. **Built-in focus navigation:** before moving focus, an editable multi-line rich field consumes
+   unmodified `Tab` in code blocks and list items (and `Shift+Tab` in nested lists above depth `0`)
+   unless `.indent_with_tab(false)` is set; otherwise `Escape` dismisses the active modal
+   (whole-window or `.modal_scope(host)`), `Tab`/`Shift+Tab` (and opt-in `Option+Tab`) move focus,
+   arrows/Home/End/Page
    keys drive sliders and `focus_group`s; `Space` activates controls; `Return` activates
    `press_on_return()` items, rows, and links.
 10. **Focused `TextEdit` editor:** handles typing, caret motion, selection, and clipboard shortcuts.
@@ -298,13 +359,14 @@ consumes them:
   an Apple `CAMetalLayer` on macOS and iOS.
 - **Images, video, and audio:** `Pixels` updates dynamic RGBA buffers without re-running `view`;
   `NativeSurface` imports zero-copy GPU video frames (macOS `IOSurface` via `CVMetalTextureCache`,
-  Windows D3D shared textures, Linux dmabufs; see `examples/video-tiles`); `rune-media` provides
+  Windows D3D shared textures, Linux dmabufs; see `examples/video-tiles`, via `rune-media-surface`); `rune-media-av` provides
   `Player`, `Thumbnails`, `Recorder`, and `AudioOutput`.
 
 ## Accessibility
 
-Every window and overlay exposes its tree through [AccessKit](https://accesskit.dev) (macOS
-`NSAccessibility` / VoiceOver, Windows UI Automation / Narrator & NVDA, Linux AT-SPI / Orca) via
+Every window and overlay exposes its tree through Rune's owned `rune-a11y` bridges (macOS
+`NSAccessibility` / VoiceOver, Windows UI Automation / Narrator & NVDA, Linux AT-SPI2 / Orca,
+Android `AccessibilityNodeProvider` / TalkBack, and iOS `UIAccessibility`) via
 the default `accessibility` feature (`crates/rune/src/a11y/`), and browser builds maintain a
 semantic DOM mirror (`WEB.md`).
 
@@ -331,7 +393,8 @@ Run `scripts/app-audit <repo>` to scan an app for common startup and frame-budge
 - **CPU-first startup (`CpuFirst`):** on Windows, Linux, and full-window web pages, opaque windows
   paint frame 1 immediately on `CpuPainter` / 2D canvas and hand over to the GPU in the background
   (`CpuFirst::Auto`, overridable via `RUNE_CPU_FIRST`), staying on `CpuPainter` at idle when only
-  software adapters (WARP, lavapipe) exist.
+  software adapters (WARP, lavapipe) exist (requires the default-on `cpu-boot` feature when using
+  `default-features = false`).
 - **Defer non-visual startup to `on_ready`:** network, indexing, tray icons, and secondary windows
   belong in `App::on_ready`, which runs after frame 1. Land post-launch state within the first
   second via `tx.instant()` so startup stays still and holds at most two drawables.

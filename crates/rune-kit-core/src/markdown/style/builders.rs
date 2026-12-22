@@ -5,44 +5,46 @@ use super::*;
 macro_rules! style_setters {
     () => {};
     ($(#[$m:meta])* [set] $f:ident($p:ident: $T:ty) => $($path:ident).+; $($rest:tt)*) => {
-        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$($path).+ = $p; self }
+        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$($path).+ = $p; self.invalidate_digest(); self }
         style_setters!($($rest)*);
     };
     ($(#[$m:meta])* [some] $f:ident($p:ident: $T:ty) => $($path:ident).+; $($rest:tt)*) => {
-        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$($path).+ = Some($p); self }
+        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$($path).+ = Some($p); self.invalidate_digest(); self }
         style_setters!($($rest)*);
     };
     ($(#[$m:meta])* [pts] $f:ident($p:ident: f32) => $($path:ident).+; $($rest:tt)*) => {
-        $(#[$m])* pub fn $f(mut self, $p: f32) -> Self { self.$($path).+ = crate::markdown::table::pts($p); self }
+        $(#[$m])* pub fn $f(mut self, $p: f32) -> Self { self.$($path).+ = crate::markdown::table::pts($p); self.invalidate_digest(); self }
         style_setters!($($rest)*);
     };
     ($(#[$m:meta])* [pos] $f:ident($p:ident: f32) => $($path:ident).+; $($rest:tt)*) => {
-        $(#[$m])* pub fn $f(mut self, $p: f32) -> Self { self.$($path).+ = ($p.is_finite() && $p > 0.0).then_some($p); self }
+        $(#[$m])* pub fn $f(mut self, $p: f32) -> Self { self.$($path).+ = ($p.is_finite() && $p > 0.0).then_some($p); self.invalidate_digest(); self }
         style_setters!($($rest)*);
     };
     ($(#[$m:meta])* [margin] $f:ident($a:ident: f32, $b:ident: f32) => $($path:ident).+; $($rest:tt)*) => {
-        $(#[$m])* pub fn $f(mut self, $a: f32, $b: f32) -> Self { self.$($path).+ = [crate::markdown::table::pts($a), crate::markdown::table::pts($b)]; self }
+        $(#[$m])* pub fn $f(mut self, $a: f32, $b: f32) -> Self { self.$($path).+ = [crate::markdown::table::pts($a), crate::markdown::table::pts($b)]; self.invalidate_digest(); self }
         style_setters!($($rest)*);
     };
     ($(#[$m:meta])* [pair] $f:ident($a:ident: $A:ty, $b:ident: $B:ty) => ($($pa:ident).+, $($pb:ident).+); $($rest:tt)*) => {
-        $(#[$m])* pub fn $f(mut self, $a: $A, $b: $B) -> Self { self.$($pa).+ = $a; self.$($pb).+ = $b; self }
+        $(#[$m])* pub fn $f(mut self, $a: $A, $b: $B) -> Self { self.$($pa).+ = $a; self.$($pb).+ = $b; self.invalidate_digest(); self }
         style_setters!($($rest)*);
     };
     ($(#[$m:meta])* [triple] $f:ident($a:ident: $A:ty, $b:ident: $B:ty, $c:ident: $C:ty) => ($($pa:ident).+, $($pb:ident).+, $($pc:ident).+); $($rest:tt)*) => {
-        $(#[$m])* pub fn $f(mut self, $a: $A, $b: $B, $c: $C) -> Self { self.$($pa).+ = $a; self.$($pb).+ = $b; self.$($pc).+ = $c; self }
+        $(#[$m])* pub fn $f(mut self, $a: $A, $b: $B, $c: $C) -> Self { self.$($pa).+ = $a; self.$($pb).+ = $b; self.$($pc).+ = $c; self.invalidate_digest(); self }
         style_setters!($($rest)*);
     };
     ($(#[$m:meta])* [val] $f:ident($($p:ident: $T:ty),+) => $($path:ident).+ = $e:expr; $($rest:tt)*) => {
-        $(#[$m])* pub fn $f(mut self, $($p: $T),+) -> Self { self.$($path).+ = $e; self }
+        $(#[$m])* pub fn $f(mut self, $($p: $T),+) -> Self { self.$($path).+ = $e; self.invalidate_digest(); self }
         style_setters!($($rest)*);
     };
 }
 
-fn set_heading<T: Copy>(slots: &mut [T; 4], level: u8, v: T) {
-    let i = (level.clamp(1, 4) - 1) as usize;
+fn set_heading<T: Copy>(slots: &mut [T; 6], level: u8, v: T) {
+    let i = (level.clamp(1, 6) - 1) as usize;
     slots[i] = v;
     if i == 2 {
-        slots[3] = v;
+        slots[3..6].fill(v);
+    } else if i == 3 {
+        slots[4..6].fill(v);
     }
 }
 
@@ -66,7 +68,7 @@ impl MarkdownStyle {
         [some] inline_code_text(c: Color) => inline_code_text;
         [pair] code_block(fill: Color, border: Color) => (code_block_fill, code_block_border);
         /// Room (x, y) inside a code block's frame; 12 by 12 by default.
-        [val] code_block_padding(x: f32, y: f32) => code_block_pad = [x, y];
+        [val] code_block_padding(x: f32, y: f32) => code_block_pad = [crate::markdown::table::pts(x), crate::markdown::table::pts(y)];
         /// Corner radius in points of fenced code and diff cards (6 by default; 0 for square corners).
         ///
         /// ```no_run
@@ -74,9 +76,24 @@ impl MarkdownStyle {
         /// let _s = MarkdownStyle::neutral(false).code_block_radius(0.0);
         /// ```
         [pts] code_block_radius(radius: f32) => code_block_radius;
-        /// The column a list's markers sit centred in (32 by default), and the gap between its
-        /// items (4).
-        [pair] list(indent: f32, gap: f32) => (list_indent, list_gap);
+        /// Corner radius in points of a table's outer outline or frame (6 by default; 0 for square
+        /// corners). Leaves any inner [`Self::table_body`] card radius unchanged.
+        ///
+        /// ```no_run
+        /// # use rune_kit_core::MarkdownStyle;
+        /// let _s = MarkdownStyle::neutral(false).table_radius(0.0);
+        /// ```
+        [pts] table_radius(radius: f32) => table_radius;
+        /// Horizontal scroll bar style for fenced code blocks under [`Markdown::scroll_wide`]
+        /// (none by default). The style is oriented horizontally via
+        /// [`crate::ScrollBarStyle::horizontal`] when attached; toggling code wrap keeps the
+        /// scroll-area wrapper so selection stays intact.
+        ///
+        /// ```no_run
+        /// # use rune_kit_core::{MarkdownStyle, ScrollBarStyle};
+        /// let _s = MarkdownStyle::neutral(false).code_scroll_bar(ScrollBarStyle::neutral(false));
+        /// ```
+        [some] code_scroll_bar(style: crate::ScrollBarStyle) => code_bar;
         [set] quote_rule(c: Color) => quote_rule;
         /// The colour of a link under the pointer, underlined in it (the link colour by default).
         [some] link_hover(c: Color) => link_hover;
@@ -95,7 +112,7 @@ impl MarkdownStyle {
         [set] list_markers_outside(on: bool) => list_outside;
         /// The marker column of a list inside a list item: `bullets` for bulleted lists and
         /// `numbers` for numbered ones (the top level's [`Self::list`] indent by default).
-        [val] list_nested_indent(bullets: f32, numbers: f32) => list_nested = Some([bullets.max(0.0), numbers.max(0.0)]);
+        [val] list_nested_indent(bullets: f32, numbers: f32) => list_nested = Some([crate::markdown::table::pts(bullets), crate::markdown::table::pts(numbers)]);
         [set] rule(c: Color) => rule;
         /// Paragraphs, list items and list markers.
         [set] body_font(f: TextStyle) => body;
@@ -108,21 +125,44 @@ impl MarkdownStyle {
         /// let _s = MarkdownStyle::from_kit(&k).heading_color(k.c.text_accent);
         /// ```
         [some] heading_color(c: Color) => heading_color;
+        /// Whether a heading that opens the document keeps its top margin (`false` by default,
+        /// giving the first block 0 top margin).
+        ///
+        /// ```no_run
+        /// # use rune_kit_core::MarkdownStyle;
+        /// let _s = MarkdownStyle::neutral(false).lead_heading_margin(true);
+        /// ```
+        [set] lead_heading_margin(on: bool) => lead_heading_margin;
+        /// Line height in points for paragraphs inside lists (and their list markers / task
+        /// checkboxes), leaving top-level and quote paragraphs at [`Self::body_font`]'s line height.
+        /// Non-finite or non-positive values restore the body line height.
+        ///
+        /// ```no_run
+        /// # use rune_kit_core::MarkdownStyle;
+        /// let _s = MarkdownStyle::neutral(false).list_item_line_height(20.0);
+        /// ```
+        [pos] list_item_line_height(lh: f32) => list_item_line_height;
+        /// Background chip behind inline code turned into a link by [`Markdown::code_link`] (none
+        /// by default). Uses [`Self::inline_code_pad`] horizontally, `vpad` vertically, and corner
+        /// radius `radius` in points (negative or non-finite values clamp to `0.0`).
+        ///
+        /// ```no_run
+        /// # use rune_kit_core::{Kit, MarkdownStyle};
+        /// # let k = Kit::neutral(false);
+        /// let _s = MarkdownStyle::from_kit(&k).linked_code_chip(k.c.text_accent.alpha(0.12), 1.0, 4.0);
+        /// ```
+        [val] linked_code_chip(fill: Color, vpad: f32, radius: f32) => linked_code_chip = Some(LinkedCodeChip { fill, vpad: crate::markdown::table::pts(vpad), radius: crate::markdown::table::pts(radius) });
         /// Code blocks and diffs. Inline code is set in the app's mono slot, so keep this on
         /// `Family::Mono` for the two to match; for the platform's monospaced font (SF Mono) in
         /// both, name `ui-monospace` in the mono slot of `AppSpec::families`.
         [set] code_block_font(f: TextStyle) => code_block;
-        /// Inline code's size as a multiple of the surrounding text, and its weight (the family is
-        /// always the mono slot's).
-        [pair] inline_code_font(scale: f32, weight: f32) => (inline_code_scale, inline_code_weight);
         /// Room in points between inline code and the edges of its chip. Up to twice a narrow
         /// space's width; what's left of it is the gap between the chip and the text around it.
-        [set] inline_code_pad(pad: f32) => inline_code_pad;
+        [pts] inline_code_pad(pad: f32) => inline_code_pad;
         /// Whether closed, unlinked inline code spans that name only a keyboard shortcut
         /// (`` `⌘⇧K` ``, `` `⌥⌘K` ``, `` `⌘⏎` ``, `` `Esc` ``, `` `Ctrl+Shift+P` ``) render as
         /// inline keycap chips while keeping their authored text on copy (`true` by default).
         [set] shortcut_keycaps(on: bool) => shortcut_keycaps;
-        [set] strong_weight(w: f32) => strong_weight;
         /// Strong (`**bold**`) text colour (the surrounding text's colour by default); links inside or
         /// around strong spans keep their link colour, and [`Self::inline_code_text`] or
         /// [`Markdown::code_link`] keep theirs.
@@ -228,14 +268,6 @@ impl MarkdownStyle {
         [pair] diagram_note(fill: Color, border: Color) => (diagram.note_fill, diagram.note_border);
         /// The font of diagram labels (13 points of the body face by default).
         [set] diagram_font(f: TextStyle) => diagram.font;
-        /// The widest a diagram draws, in points (680 by default). A left-to-right flowchart that
-        /// would have to shrink below 78% to fit is laid out top-down instead, when that comes out
-        /// narrower; anything still wider is drawn smaller, down to 60%.
-        [val] diagram_max_width(points: f32) => diagram.max_width = points.max(120.0);
-        /// The least a diagram wider than [`Self::diagram_max_width`] shrinks to (0.75 by default).
-        /// Past it, the card shows the middle and its sides fade out. `0.0` always fits the whole
-        /// diagram in, however small that draws it.
-        [val] diagram_min_scale(k: f32) => diagram.min_scale = k.clamp(0.0, 1.0);
         /// Maximum parsed Mermaid items (nodes, edges, subgraphs) before a fence falls back to its
         /// source block (400 by default, clamped to `1..=1_500`). Directives cannot raise this cap.
         ///
@@ -266,23 +298,110 @@ impl MarkdownStyle {
     pub fn link(mut self, c: Color) -> Self {
         self.accent = c;
         self.link_underline = c.alpha(0.4);
+        self.invalidate_digest();
+        self
+    }
+    /// The column a list's markers sit centred in (32 by default), and the gap between its
+    /// items (4).
+    pub fn list(mut self, indent: f32, gap: f32) -> Self {
+        self.list_indent = crate::markdown::table::pts(indent);
+        self.list_gap = crate::markdown::table::pts(gap);
+        self.invalidate_digest();
+        self
+    }
+    /// Inline code's size as a multiple of the surrounding text, and its weight (the family is
+    /// always the mono slot's).
+    pub fn inline_code_font(mut self, scale: f32, weight: f32) -> Self {
+        if scale.is_finite() && scale > 0.0 {
+            self.inline_code_scale = scale;
+            self.invalidate_digest();
+        }
+        if weight.is_finite() && weight > 0.0 {
+            self.inline_code_weight = weight;
+            self.invalidate_digest();
+        }
+        self
+    }
+    pub fn strong_weight(mut self, w: f32) -> Self {
+        if w.is_finite() && w > 0.0 {
+            self.strong_weight = w;
+            self.invalidate_digest();
+        }
+        self
+    }
+    /// The widest a diagram draws, in points (680 by default). A left-to-right flowchart that
+    /// would have to shrink below 78% to fit is laid out top-down instead, when that comes out
+    /// narrower; anything still wider is drawn smaller, down to 60%.
+    pub fn diagram_max_width(mut self, points: f32) -> Self {
+        if points.is_finite() {
+            self.diagram.max_width = points.max(120.0);
+            self.invalidate_digest();
+        }
+        self
+    }
+    /// The least a diagram wider than [`Self::diagram_max_width`] shrinks to (0.75 by default).
+    /// Past it, the card shows the middle and its sides fade out. `0.0` always fits the whole
+    /// diagram in, however small that draws it.
+    pub fn diagram_min_scale(mut self, k: f32) -> Self {
+        if k.is_finite() {
+            self.diagram.min_scale = k.clamp(0.0, 1.0);
+            self.invalidate_digest();
+        }
         self
     }
     /// A block quote's rule, `width` points wide in `rule`, `pad` points before its text, and
     /// the text's colour (2, 12 and the body text colour by default).
     pub fn quote(mut self, rule: Color, width: f32, pad: f32, text: Color) -> Self {
         self.quote_rule = rule;
-        self.quote = QuoteLook { width: width.max(0.0), pad: pad.max(0.0), text: Some(text) };
+        self.quote = QuoteLook {
+            width: crate::markdown::table::pts(width),
+            pad: crate::markdown::table::pts(pad),
+            text: Some(text),
+        };
+        self.invalidate_digest();
         self
     }
-    /// The font of heading `level` (1 to 4; level 5 and deeper share 4). Level 3 sets 4 too,
-    /// so a style that sets levels 1 to 3 keeps 4 and deeper in level 3's font.
+    /// Heading text colour for a single heading `level` (1 to 6; out-of-range values clamp to
+    /// `1..=6`), overriding [`Self::heading_color`] and the default `text`/`muted` colours for
+    /// that level alone.
+    ///
+    /// ```no_run
+    /// # use rune_kit_core::{Kit, MarkdownStyle};
+    /// # let k = Kit::neutral(false);
+    /// let _s = MarkdownStyle::from_kit(&k).heading_level_color(1, k.c.text_accent);
+    /// ```
+    pub fn heading_level_color(mut self, level: u8, c: Color) -> Self {
+        let i = (level.clamp(1, 6) - 1) as usize;
+        self.heading_level_colors[i] = Some(c);
+        self.invalidate_digest();
+        self
+    }
+    /// A 1 pt bottom rule in `color` drawn `pad` points below headings of `level` (1 to 6;
+    /// out-of-range values clamp to `1..=6`), matching CSS `border-bottom` + `padding-bottom`.
+    /// Negative or non-finite `pad` clamps to `0.0`.
+    ///
+    /// ```no_run
+    /// # use rune_kit_core::{Kit, MarkdownStyle};
+    /// # let k = Kit::neutral(false);
+    /// let _s = MarkdownStyle::from_kit(&k).heading_rule(1, k.c.border_base, 6.0);
+    /// ```
+    pub fn heading_rule(mut self, level: u8, color: Color, pad: f32) -> Self {
+        let i = (level.clamp(1, 6) - 1) as usize;
+        self.heading_rule[i] = Some((color, crate::markdown::table::pts(pad)));
+        self.invalidate_digest();
+        self
+    }
+    /// The font of heading `level` (1 to 6; out-of-range values clamp to `1..=6`). Level 3 sets
+    /// levels 4 through 6 too, and level 4 sets levels 5 and 6, so styles that configure levels
+    /// 1 to 3 or 1 to 4 cascade cleanly while levels 5 and 6 can be overridden independently.
     pub fn heading_font(mut self, level: u8, f: TextStyle) -> Self {
         set_heading(&mut self.headings, level, f);
+        self.invalidate_digest();
         self
     }
-    /// The space above and below heading `level` (1 to 4; level 5 and deeper share 4). Defaults
-    /// are (28, 12), (24, 10), and (20, 8) for 3+; level 3 sets 4 too, matching [`Self::heading_font`].
+    /// The space above and below heading `level` (1 to 6; out-of-range values clamp to `1..=6`).
+    /// Defaults are (28, 12), (24, 10), and (20, 8) for 3+; level 3 cascades to 4 through 6 and
+    /// level 4 cascades to 5 and 6, matching [`Self::heading_font`].
     ///
     /// ```no_run
     /// # use rune_kit_core::MarkdownStyle;
@@ -294,19 +413,25 @@ impl MarkdownStyle {
             level,
             [crate::markdown::table::pts(top), crate::markdown::table::pts(bottom)],
         );
+        self.invalidate_digest();
         self
     }
     /// Tints added and removed lines' text `amount` (0 to 1) of the way toward the theme's green
     /// and red, from the text colour set so far; around 0.5 reads clearly in both themes.
     pub fn diff_text_tint(mut self, amount: f32) -> Self {
+        if !amount.is_finite() {
+            return self;
+        }
         let t = amount.clamp(0.0, 1.0);
         self.diff_add_text = tint(self.text, self.diff_hues[0], t);
         self.diff_remove_text = tint(self.text, self.diff_hues[1], t);
+        self.invalidate_digest();
         self
     }
     /// The colour of one kind of token in highlighted code blocks.
     pub fn syntax(mut self, kind: Syntax, c: Color) -> Self {
         self.syntax = self.syntax.with(kind, c);
+        self.invalidate_digest();
         self
     }
 }
@@ -329,6 +454,7 @@ impl MarkdownStyle {
         geometry: rune_mermaid::FlowchartGeometry,
     ) -> Self {
         self.diagram_flowchart = geometry;
+        self.invalidate_digest();
         self
     }
 }

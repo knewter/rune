@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use super::{Cache, Entry, LayoutTrackerHandle};
-use crate::{Ink, Layout};
+use crate::BrokenParagraph;
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) const GRID_MAX_ENTRIES: usize = 2_048;
@@ -31,16 +31,15 @@ pub(crate) const GRID_COLD_TRIM_ENTRIES: usize = 0;
 
 /// Bounded per-`TextSystem` LRU cache for non-redacted `TextSystem::layout_grid_spec` results.
 pub(crate) struct GridLayoutCache {
-    inner: Cache<Rc<Layout<Ink>>>,
+    inner: Cache<Rc<BrokenParagraph>>,
     clock: u32,
 }
 
 impl GridLayoutCache {
     pub(crate) fn with_tracker(tracker: LayoutTrackerHandle) -> Self {
-        Self {
-            inner: Cache::with_tracker(tracker),
-            clock: 0,
-        }
+        let mut inner = Cache::with_tracker(tracker);
+        inner.disable_prob_ring();
+        Self { inner, clock: 0 }
     }
 
     #[inline]
@@ -56,7 +55,7 @@ impl GridLayoutCache {
     #[inline(never)]
     fn rebase_clock(&mut self) {
         let mut order: Vec<(u32, u64)> = self.inner.iter().map(|(&k, e)| (e.used, k)).collect();
-        order.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut order, |a, b| a < b);
         for (rank, (_, k)) in order.into_iter().enumerate() {
             if let Some(e) = self.inner.get_mut(&k) {
                 e.used = (rank as u32) + 1;
@@ -66,7 +65,7 @@ impl GridLayoutCache {
     }
 
     #[inline]
-    pub(crate) fn get(&mut self, key: u64) -> Option<Rc<Layout<Ink>>> {
+    pub(crate) fn get(&mut self, key: u64) -> Option<Rc<BrokenParagraph>> {
         if self.clock == u32::MAX {
             if !self.inner.contains_key(&key) {
                 return None;
@@ -84,7 +83,7 @@ impl GridLayoutCache {
         key: u64,
         text_len: usize,
         min_cost: usize,
-        layout: Rc<Layout<Ink>>,
+        layout: Rc<BrokenParagraph>,
     ) {
         let now = self.tick();
         self.inner
@@ -101,7 +100,7 @@ impl GridLayoutCache {
             .filter(|(_, e)| !keep_held || Rc::strong_count(&e.value) == 1)
             .map(|(&k, e)| (e.used, k))
             .collect();
-        order.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut order, |a, b| a < b);
         for (_, k) in order {
             if self.inner.len() <= target_entries && self.inner.heap_bytes() <= target_bytes {
                 break;
@@ -121,7 +120,7 @@ impl GridLayoutCache {
             .len()
             .saturating_add(self.inner.len() >> 2)
             .max(floor);
-        if self.inner.capacity() > cap {
+        if self.inner.capacity() > crate::hash_usable_cap(cap) {
             self.inner.shrink_to(cap);
         }
     }
@@ -169,6 +168,11 @@ impl GridLayoutCache {
     }
 
     #[inline]
+    pub(crate) fn note_stage2_delta(&mut self, layout: &Rc<BrokenParagraph>, delta: isize) -> bool {
+        self.inner.note_stage2_delta(layout, delta)
+    }
+
+    #[inline]
     pub(crate) fn heap_bytes(&self) -> usize {
         self.inner.heap_bytes()
     }
@@ -209,10 +213,6 @@ impl GridLayoutCache {
         self.clock = clock;
     }
 
-    #[inline]
-    pub(crate) fn values(&self) -> std::collections::hash_map::Values<'_, u64, Entry<Rc<Layout<Ink>>>> {
-        self.inner.values()
-    }
 }
 
 #[cfg(test)]

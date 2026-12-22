@@ -22,8 +22,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use rune::{Color, Direction, El, Key, KeyEvent, Shadow, Tx, el};
+use rune_core::SmallVec;
 
-use super::{TableColumn, TableState, Width};
+use super::{ColumnResizeMode, TableColumn, TableState, Width};
 
 /// Horizontal step in points for Left/Right keys on a `scroll_wide` table, matching Rune's
 /// `scroller_key` `LINE` constant and Blink's `kPixelsPerLineStep`.
@@ -60,10 +61,18 @@ pub(super) struct ColumnWindow {
     focused_column: Option<String>,
 }
 
+fn finite_or_zero(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+fn finite_non_neg(v: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
 impl ColumnWindow {
     pub(super) fn set_viewport_bounds(&mut self, x: f32, w: f32) {
-        self.viewport_x = x;
-        self.viewport_w = w;
+        self.viewport_x = finite_or_zero(x);
+        self.viewport_w = finite_non_neg(w);
     }
 
     pub(super) fn live_x_handle(&self) -> Rc<Cell<(f32, f32, bool)>> {
@@ -146,6 +155,10 @@ impl ColumnWindow {
     /// while logical `scroll_x` stays inside `band`; otherwise updates `anchor_x` and commits
     /// instantly so the column window re-centres around the new logical scroll position.
     pub(super) fn observe_content_x(&mut self, content_x: f32, band: BandParams, tx: &mut Tx) {
+        if !content_x.is_finite() {
+            tx.live_only();
+            return;
+        }
         let (_, _, rtl) = self.live_x.get();
         let scroll_x = logical_scroll_x(self.viewport_x, self.viewport_w, content_x, band, rtl);
         if band.contains(scroll_x) {
@@ -163,10 +176,17 @@ impl ColumnWindow {
 /// physical left edge sits at `viewport_x - max_scroll` at logical start (`0.0`) and reaches
 /// `viewport_x` at logical end (`max_scroll`).
 fn logical_scroll_x(viewport_x: f32, viewport_w: f32, content_x: f32, band: BandParams, rtl: bool) -> f32 {
-    let view_w = if viewport_w > 0.0 { viewport_w } else { band.effective_w };
-    let max_scroll = (band.total - view_w).max(0.0);
+    let viewport_x = finite_or_zero(viewport_x);
+    let content_x = finite_or_zero(content_x);
+    let total = finite_non_neg(band.total);
+    let view_w = if viewport_w.is_finite() && viewport_w > 0.0 {
+        viewport_w
+    } else {
+        finite_non_neg(band.effective_w)
+    };
+    let max_scroll = finite_non_neg(total - view_w);
     let raw = (viewport_x - content_x).clamp(0.0, max_scroll);
-    if rtl { (max_scroll - raw).clamp(0.0, max_scroll) } else { raw }
+    if rtl { finite_non_neg(max_scroll - raw).min(max_scroll) } else { raw }
 }
 
 /// Safe horizontal scroll band for the currently mounted column window.
@@ -186,7 +206,7 @@ pub(super) struct BandParams {
 
 impl BandParams {
     pub(super) fn contains(self, scroll_x: f32) -> bool {
-        if (scroll_x - self.anchor_x).abs() < 1.0 {
+        if !scroll_x.is_finite() || (scroll_x - self.anchor_x).abs() < 1.0 {
             return true;
         }
         let visible_right = (self.effective_w - self.frozen_trail_w).max(self.frozen_w);
@@ -204,10 +224,10 @@ pub(super) enum FrozenPin {
 }
 
 /// One emitted child of a table header row or body row.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum ColumnItem {
     /// Fixed-width empty spacer preserving exact total scroll width and column x-positions.
-    Spacer { key: String, width: f32 },
+    Spacer { spacer_index: usize, width: f32 },
     /// Visible column `index` (`0..cols.len()`).
     Col {
         index: usize,
@@ -226,15 +246,16 @@ pub(super) struct ColumnPlan {
     pub(super) total_width: f32,
     pub(super) frozen_active: bool,
     pub(super) windowing_active: bool,
-    pub(super) grid_coords: bool,
     pub(super) band: Option<BandParams>,
 }
 
 /// Resolved non-flex width of a column when a wide table overflows its viewport.
 pub(super) fn resolved_min_width(c: &TableColumn, w: Width) -> f32 {
+    let min = finite_non_neg(c.min);
+    let max = if c.max.is_finite() { c.max.max(min) } else { f32::INFINITY };
     match w {
-        Width::Fixed(fw) => c.clamp(fw),
-        Width::Flex(_) => c.min,
+        Width::Fixed(fw) if fw.is_finite() => fw.clamp(min, max),
+        Width::Fixed(_) | Width::Flex(_) => min,
     }
 }
 
@@ -249,9 +270,50 @@ pub(super) fn opaque_over(base: Color, top: Color) -> Color {
     }
 }
 
+const SPACER_KEY_PREFIX: &[u8] = b"__rune_sp_";
+const SPACER_KEYS: [&str; 16] = [
+    "__rune_sp_0",
+    "__rune_sp_1",
+    "__rune_sp_2",
+    "__rune_sp_3",
+    "__rune_sp_4",
+    "__rune_sp_5",
+    "__rune_sp_6",
+    "__rune_sp_7",
+    "__rune_sp_8",
+    "__rune_sp_9",
+    "__rune_sp_10",
+    "__rune_sp_11",
+    "__rune_sp_12",
+    "__rune_sp_13",
+    "__rune_sp_14",
+    "__rune_sp_15",
+];
+
+fn format_spacer_key(mut index: usize, buf: &mut [u8; 32]) -> &str {
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (index % 10) as u8;
+        index /= 10;
+        if index == 0 {
+            break;
+        }
+    }
+    pos -= SPACER_KEY_PREFIX.len();
+    buf[pos..pos + SPACER_KEY_PREFIX.len()].copy_from_slice(SPACER_KEY_PREFIX);
+    core::str::from_utf8(&buf[pos..]).expect("ASCII spacer key")
+}
+
 /// Fixed-width invisible spacer standing in for unmounted columns.
-pub(super) fn spacer_el(key: &str, width: f32) -> El {
-    el().key(key.to_owned()).w(width).min_w(width).h(0.0).a11y_hidden()
+pub(super) fn spacer_el(spacer_index: usize, width: f32) -> El {
+    let mut buf = [0u8; 32];
+    let key = if let Some(&k) = SPACER_KEYS.get(spacer_index) {
+        k
+    } else {
+        format_spacer_key(spacer_index, &mut buf)
+    };
+    el().key(key).w(width).min_w(width).h(0.0).a11y_hidden()
 }
 
 /// 1 pt inward divider faded in while the innermost frozen column is stuck (`1.0` for leading,
@@ -276,27 +338,43 @@ pub(super) fn apply_frozen(el: El, pin: FrozenPin, fill: Color, rule: Color) -> 
 }
 
 /// Visible indices of non-frozen columns that must remain mounted (resizing, reordering, or focused).
-pub(super) fn pinned_indices(state: &TableState, columns: &[TableColumn]) -> Vec<usize> {
-    let mut out = Vec::with_capacity(4);
-    for id in state.resizing_columns().into_iter().flatten() {
-        if let Some(idx) = columns.iter().position(|c| c.id == id) {
+pub(super) fn pinned_indices(
+    state: &TableState,
+    columns: &[TableColumn],
+    resize_mode: ColumnResizeMode,
+) -> SmallVec<usize, 6> {
+    let mut out = SmallVec::new();
+    let mut push = |idx: usize| {
+        if !out.contains(&idx) {
             out.push(idx);
         }
-    }
-    if let Some(idx) = state.held_column_index() {
-        out.push(idx);
-    }
-    if let Some(id) = state.columns.focused_column()
-        && let Some(idx) = columns.iter().position(|c| c.id == id)
+    };
+    for id in state
+        .resizing_pair()
+        .into_iter()
+        .chain([state.held_column_id(), state.columns.focused_column()])
+        .flatten()
     {
-        out.push(idx);
+        if let Some(idx) = columns.iter().position(|c| c.id == id) {
+            push(idx);
+        }
+    }
+    if let Some(id) = state.focused_divider()
+        && let Some(idx) = columns.iter().position(|c| c.id == id && c.resizable)
+    {
+        push(idx);
+        if resize_mode == ColumnResizeMode::Pair
+            && columns.get(idx + 1).is_some_and(|n| n.resizable)
+        {
+            push(idx + 1);
+        }
     }
     out
 }
 
 impl ColumnPlan {
     /// Standalone header plan (no `scroll_xy` viewport): mounts every visible column in order.
-    pub(super) fn all(columns: &[TableColumn], grid_coords: bool) -> ColumnPlan {
+    pub(super) fn all(columns: &[TableColumn]) -> ColumnPlan {
         let items = (0..columns.len())
             .map(|index| ColumnItem::Col {
                 index,
@@ -309,7 +387,6 @@ impl ColumnPlan {
             total_width: 0.0,
             frozen_active: false,
             windowing_active: false,
-            grid_coords,
             band: None,
         }
     }
@@ -326,19 +403,19 @@ impl ColumnPlan {
         pinned: &[usize],
     ) -> ColumnPlan {
         let n = columns.len();
-        let grid_coords = virtual_columns || frozen_leading > 0 || frozen_trailing > 0;
         if !scroll_wide || n == 0 {
-            return ColumnPlan::all(columns, grid_coords);
+            return ColumnPlan::all(columns);
         }
 
         let mut xs = Vec::with_capacity(n + 1);
         xs.push(0.0f32);
         for (c, &w) in columns.iter().zip(sizes) {
             let cw = resolved_min_width(c, w);
-            xs.push(xs.last().copied().unwrap_or(0.0) + cw);
+            let next = xs.last().copied().unwrap_or(0.0) + cw;
+            xs.push(if next.is_finite() { next } else { f32::MAX });
         }
         let total = xs[n];
-        let effective_w = if view_w > 0.0 { view_w } else { INITIAL_VIEW_W };
+        let effective_w = if view_w.is_finite() && view_w > 0.0 { view_w } else { INITIAL_VIEW_W };
         let overflowing = total > effective_w + 0.5;
         let lead = frozen_leading.min(n);
         let trail = frozen_trailing.min(n - lead);
@@ -369,16 +446,15 @@ impl ColumnPlan {
                 total_width: total,
                 frozen_active,
                 windowing_active: false,
-                grid_coords,
                 band: None,
             };
         }
 
-        let overscan = (effective_w * OVERSCAN_RATIO).max(MIN_OVERSCAN);
+        let overscan = finite_non_neg(effective_w * OVERSCAN_RATIO).max(MIN_OVERSCAN);
         let edge = overscan * EDGE_RATIO;
         let margin = (overscan - edge).max(0.0);
-        let max_scroll = (total - effective_w).max(0.0);
-        let clamped_anchor = anchor_x.clamp(0.0, max_scroll);
+        let max_scroll = finite_non_neg(total - effective_w);
+        let clamped_anchor = finite_non_neg(anchor_x).min(max_scroll);
         let frozen_w = xs[lead];
         let mid_end_x = xs[trail_start];
         let frozen_trail_w = (total - mid_end_x).max(0.0);
@@ -393,13 +469,14 @@ impl ColumnPlan {
 
         // Merge pinned non-frozen columns (resizing, reordering, focused/caret-browsing) with the
         // contiguous window `win_start..win_end` in strictly increasing column order.
-        let mut extra: Vec<usize> = pinned
+        let mut extra: SmallVec<usize, 6> = pinned
             .iter()
             .copied()
             .filter(|&idx| idx >= lead && idx < trail_start && !(win_start..win_end).contains(&idx))
             .collect();
-        extra.sort_unstable();
-        extra.dedup();
+        rune_core::sort::sort_usize(&mut extra);
+        let mut prev = None;
+        extra.retain(|&idx| prev.replace(idx) != Some(idx));
 
         let mut items = Vec::with_capacity(lead + trail + (win_end - win_start) + extra.len() + 4);
         for (index, &left) in xs[..lead].iter().enumerate() {
@@ -410,27 +487,29 @@ impl ColumnPlan {
             });
         }
 
-        let mut mounted = Vec::with_capacity((win_end - win_start) + extra.len());
-        let split = extra.iter().position(|&e| e >= win_start).unwrap_or(extra.len());
+        let split = extra.partition_point(|&e| e < win_start);
         let (before, after) = extra.split_at(split);
-        mounted.extend(before.iter().map(|&e| (e, false)));
-        mounted.extend((win_start..win_end).map(|idx| (idx, true)));
-        mounted.extend(after.iter().map(|&e| (e, false)));
+        let mounted = before
+            .iter()
+            .copied()
+            .map(|e| (e, false))
+            .chain((win_start..win_end).map(|idx| (idx, true)))
+            .chain(after.iter().copied().map(|e| (e, false)));
 
         let mut cur_x = frozen_w;
         let mut spacer_n = 0usize;
         for (index, in_base_window) in mounted {
             let gap = xs[index] - cur_x;
-            if gap > 0.01 {
-                items.push(ColumnItem::Spacer { key: format!("__rune_sp_{spacer_n}"), width: gap });
+            if gap.is_finite() && gap > 0.01 {
+                items.push(ColumnItem::Spacer { spacer_index: spacer_n, width: gap });
                 spacer_n += 1;
             }
             items.push(ColumnItem::Col { index, frozen: None, in_base_window });
             cur_x = xs[index + 1];
         }
         let tail = mid_end_x - cur_x;
-        if tail > 0.01 {
-            items.push(ColumnItem::Spacer { key: format!("__rune_sp_{spacer_n}"), width: tail });
+        if tail.is_finite() && tail > 0.01 {
+            items.push(ColumnItem::Spacer { spacer_index: spacer_n, width: tail });
         }
 
         for index in trail_start..n {
@@ -462,7 +541,6 @@ impl ColumnPlan {
             total_width: total,
             frozen_active,
             windowing_active: true,
-            grid_coords,
             band: Some(band),
         }
     }
@@ -495,7 +573,7 @@ mod tests {
         let (cols, sizes) = fixed_cols(200, 100.0);
         let widths = vec![100.0; 200];
         let plan = ColumnPlan::compute(&cols, &sizes, true, true, (2, 0), 1000.0, 5000.0, &[]);
-        assert!(plan.windowing_active && plan.frozen_active && plan.grid_coords);
+        assert!(plan.windowing_active && plan.frozen_active);
         assert_eq!(plan.total_width, 20_000.0);
         assert!((plan_width(&plan, &widths) - 20_000.0).abs() < 0.01);
 
@@ -588,7 +666,7 @@ mod tests {
         let (cols, sizes) = fixed_cols(200, 100.0);
         let widths = vec![100.0; 200];
         let plan = ColumnPlan::compute(&cols, &sizes, true, true, (2, 2), 1000.0, 5000.0, &[5, 198, 199]);
-        assert!(plan.windowing_active && plan.frozen_active && plan.grid_coords);
+        assert!(plan.windowing_active && plan.frozen_active);
         assert_eq!(plan.total_width, 20_000.0);
         assert!((plan_width(&plan, &widths) - 20_000.0).abs() < 0.01);
 
@@ -684,5 +762,117 @@ mod tests {
         assert_eq!(logical_scroll_x(24.0, 600.0, 24.0, band, false), 0.0);
         assert_eq!(logical_scroll_x(24.0, 600.0, -1476.0, band, false), 1500.0);
         assert_eq!(logical_scroll_x(24.0, 600.0, -3376.0, band, false), 3400.0);
+    }
+
+    #[test]
+    fn non_finite_column_widths_and_scroll_coords_keep_virtual_column_plan_finite_and_settled() {
+        let col = TableColumn::new("c", "C")
+            .width(120.0)
+            .width(f32::NAN)
+            .width(f32::INFINITY)
+            .width(f32::NEG_INFINITY)
+            .min(60.0)
+            .min(f32::NAN)
+            .min(f32::INFINITY)
+            .max(240.0)
+            .max(f32::NAN)
+            .max(f32::NEG_INFINITY);
+        assert_eq!(col.fixed_width(), Some(120.0));
+        assert_eq!(col.min_width(), 60.0);
+        assert_eq!(col.max_width(), 240.0);
+        assert_eq!(col.clone().max(f32::INFINITY).max_width(), f32::INFINITY);
+        assert_eq!(TableColumn::new("f", "F").flex(2.0).flex(f32::NAN).flex(f32::INFINITY).flex_weight(), Some(2.0));
+        let clamped = TableColumn::new("n", "N").width(-10.0).min(-5.0).max(-1.0);
+        assert_eq!((clamped.fixed_width(), clamped.min_width(), clamped.max_width()), (Some(0.0), 0.0, 0.0));
+
+        let mut st = TableState::new();
+        st.set_column_width("c", 150.0);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            st.set_column_width("c", bad);
+        }
+        assert_eq!(st.column_width("c"), Some(150.0));
+        st.set_column_width("c", -20.0);
+        assert_eq!(st.column_width("c"), Some(0.0));
+
+        st.columns.set_viewport_bounds(f32::NAN, f32::INFINITY);
+        assert_eq!((st.columns.viewport_x, st.columns.viewport_w), (0.0, 0.0));
+        st.columns.set_viewport_bounds(f32::NEG_INFINITY, f32::NAN);
+        assert_eq!((st.columns.viewport_x, st.columns.viewport_w), (0.0, 0.0));
+
+        let (cols, mut sizes) = fixed_cols(60, 100.0);
+        sizes[0] = Width::Fixed(f32::NAN);
+        sizes[1] = Width::Fixed(f32::INFINITY);
+        sizes[2] = Width::Fixed(f32::NEG_INFINITY);
+        for i in 0..3 {
+            assert!(resolved_min_width(&cols[i], sizes[i]).is_finite());
+        }
+
+        for view_w in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 600.0] {
+            for anchor_x in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1500.0] {
+                let plan = ColumnPlan::compute(&cols, &sizes, true, true, (1, 1), view_w, anchor_x, &[]);
+                assert!(plan.total_width.is_finite() && plan.total_width >= 0.0);
+                for item in &plan.items {
+                    if let ColumnItem::Spacer { width, .. } = item {
+                        assert!(width.is_finite() && *width >= 0.0, "non-finite spacer width: {width}");
+                    }
+                }
+                let band = plan.band.expect("wide virtualized plan produces a band");
+                assert!(band.anchor_x.is_finite() && band.total.is_finite() && band.effective_w.is_finite());
+                assert!(band.contains(band.anchor_x), "plan band must contain its own anchor so it settles");
+                assert!(band.contains(f32::NAN));
+                for rtl in [false, true] {
+                    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                        let sx = logical_scroll_x(bad, bad, bad, band, rtl);
+                        assert!(sx.is_finite() && sx >= 0.0, "non-finite scroll_x: {sx}");
+                    }
+                    let bad_band = BandParams { total: f32::NAN, effective_w: f32::INFINITY, ..band };
+                    assert_eq!(logical_scroll_x(10.0, 600.0, -50.0, bad_band, rtl), 0.0);
+                }
+            }
+        }
+
+        // Prefix-sum overflow stays finite across huge widths.
+        let huge_cols = [TableColumn::new("a", "A").width(f32::MAX), TableColumn::new("b", "B").width(f32::MAX)];
+        let huge_sizes = [Width::Fixed(f32::MAX), Width::Fixed(f32::MAX)];
+        let huge_plan = ColumnPlan::compute(&huge_cols, &huge_sizes, true, true, (0, 0), 600.0, 100.0, &[]);
+        assert!(huge_plan.total_width.is_finite());
+
+        // pinned_indices resolves the held column by id rather than its stale press index.
+        st.reorder.press(super::super::order::ColumnLift::Pressed { id: "c10".into(), index: 10 }, None);
+        assert_eq!(pinned_indices(&st, &cols[2..], ColumnResizeMode::Pair), [8]);
+        assert!(pinned_indices(&st, &cols[..5], ColumnResizeMode::Pair).is_empty());
+    }
+
+    #[test]
+    fn spacer_keys_and_spilled_duplicate_pins_preserve_order_and_indices() {
+        for (i, &key) in SPACER_KEYS.iter().enumerate() {
+            assert_eq!(key, format!("__rune_sp_{i}"));
+            drop(spacer_el(i, 10.0));
+        }
+        let mut buf = [0u8; 32];
+        for idx in [0, 15, 16, 42, 999, usize::MAX] {
+            assert_eq!(format_spacer_key(idx, &mut buf), format!("__rune_sp_{idx}"));
+        }
+        drop(spacer_el(16, 10.0));
+        drop(spacer_el(usize::MAX, 10.0));
+
+        let (cols, sizes) = fixed_cols(200, 100.0);
+        let pins = [190, 5, 10, 5, 15, 190, 20, 170, 180, 185, 55];
+        let plan = ColumnPlan::compute(&cols, &sizes, true, true, (1, 1), 1000.0, 5000.0, &pins);
+        let mut expected_spacer = 0usize;
+        let mut prev_col = None;
+        for &item in &plan.items {
+            match item {
+                ColumnItem::Spacer { spacer_index, .. } => {
+                    assert_eq!(spacer_index, expected_spacer);
+                    expected_spacer += 1;
+                }
+                ColumnItem::Col { index, .. } => {
+                    assert!(prev_col.is_none_or(|p| p < index));
+                    prev_col = Some(index);
+                }
+            }
+        }
+        assert_eq!(expected_spacer, 10);
     }
 }

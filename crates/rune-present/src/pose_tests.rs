@@ -93,6 +93,9 @@ fn armed_layer(painted: PopulatedRange) -> ArmedPoseLayer {
         ),
         virtual_window: None,
         scroll_chrome: None,
+        scroll_fade: None,
+        stationary_span_count: 0,
+        stationary_spans: Default::default(),
         atlas_epoch: 10,
         binding_epoch: 20,
         last_frame_id: FrameId(1),
@@ -109,7 +112,7 @@ fn state_machine_full_armed_pending_submit_and_coverage_reconcile() {
     let armed = armed_layer(painted);
 
     assert_eq!(
-        step_pose_fast_path(&mut state, PoseFastPathEvent::Arm(armed), &mut tel),
+        step_pose_fast_path(&mut state, PoseFastPathEvent::Arm(armed.clone()), &mut tel),
         PoseFastPathEffect::None
     );
     assert!(matches!(state, PoseFastPathState::Armed(_)));
@@ -235,7 +238,7 @@ fn submit_failure_and_mismatched_pose_id_retire_encoded_id_never_settling_wrong_
     let mut tel = PoseTelemetry::default();
     let painted = PopulatedRange::vertical(0.0, 480.0);
     let armed = armed_layer(painted);
-    let _ = step_pose_fast_path(&mut state, PoseFastPathEvent::Arm(armed), &mut tel);
+    let _ = step_pose_fast_path(&mut state, PoseFastPathEvent::Arm(armed.clone()), &mut tel);
 
     let sample = sample_for(
         RetainedLayerId(1),
@@ -283,7 +286,7 @@ fn submit_failure_and_mismatched_pose_id_retire_encoded_id_never_settling_wrong_
     assert_eq!(tel.rejection_count(PoseRejectReason::SubmitFailed), 1);
 
     // Re-arm and test explicit SubmitFailed retirement.
-    let _ = step_pose_fast_path(&mut state, PoseFastPathEvent::Arm(armed), &mut tel);
+    let _ = step_pose_fast_path(&mut state, PoseFastPathEvent::Arm(armed.clone()), &mut tel);
     let _ = step_pose_fast_path(
         &mut state,
         PoseFastPathEvent::BeginPose(PoseFrameInput {
@@ -480,14 +483,16 @@ fn bridge_encoded_pose_id_never_settles_latest_when_newer_frame_was_published() 
         ),
         virtual_window: None,
         scroll_chrome: None,
+        scroll_fade: None,
+        stationary_span_count: 0,
+        stationary_spans: Default::default(),
+        stationary_targets: Default::default(),
+        has_stationary_targets: false,
         content_hash: 1,
     };
     bridge
         .frame_captures
-        .push(crate::bridge::CapturedLayer::Eligible {
-            spec: Box::new(spec),
-            content: Box::new(content),
-        });
+        .push(crate::bridge::CapturedLayer::Eligible { spec, content });
     let f1 = bridge.commit_captures(vp, 1.0, 0.0).unwrap();
     let mut inst_buf = Vec::new();
     let mut marks = Vec::new();
@@ -650,14 +655,16 @@ fn too_short_painted_interval_never_collapses_into_false_viewport_coverage() {
         painted_coverage: short_y,
         virtual_window: None,
         scroll_chrome: None,
+        scroll_fade: None,
+        stationary_span_count: 0,
+        stationary_spans: Default::default(),
+        stationary_targets: Default::default(),
+        has_stationary_targets: false,
         content_hash: 2,
     };
     bridge
         .frame_captures
-        .push(crate::bridge::CapturedLayer::Eligible {
-            spec: Box::new(spec),
-            content: Box::new(content),
-        });
+        .push(crate::bridge::CapturedLayer::Eligible { spec, content });
     let f1 = bridge.commit_captures(vp, 1.0, 0.0).unwrap();
     let mut inst_buf = Vec::new();
     let mut marks = Vec::new();
@@ -719,6 +726,8 @@ fn open_capture_note_unpainted_narrows_above_below_overlap_and_straddle_spans() 
         has_pose_blocking_descendants: false,
         early_fallback: None,
         duplicate_id: false,
+        stationary: Default::default(),
+        scroll_fade: None,
     };
 
     // 1. Omitted bands above [0, 90] and below [640, 1000] narrow proven_interval to [90, 640].
@@ -804,7 +813,7 @@ fn armed_scroll_chrome_evaluates_thumb_quads_hit_rects_and_separate_telemetry() 
         let mut state = PoseFastPathState::Full;
         let mut tel = PoseTelemetry::default();
         assert_eq!(
-            step_pose_fast_path(&mut state, PoseFastPathEvent::Arm(armed), &mut tel),
+            step_pose_fast_path(&mut state, PoseFastPathEvent::Arm(armed.clone()), &mut tel),
             PoseFastPathEffect::None
         );
 

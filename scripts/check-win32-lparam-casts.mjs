@@ -39,14 +39,16 @@
 //
 // Usage: node scripts/check-win32-lparam-casts.mjs [--self-test] [repo-root]
 
-import { readdirSync, readFileSync, statSync } from 'node:fs';
-import { basename, dirname, join, relative, sep } from 'node:path';
+import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOTS = [
-    'crates/rune/src/platform/win32',
-    'crates/rune/src/window/win32',
-    'crates/rune/src/platform/ime',
+    'crates/rune-host/src/platform/win32',
+    'crates/rune-host/src/window/win32',
+    'crates/rune-host/src/platform/ime',
+    'crates/rune-shell/src/popup',
+    'crates/rune-window/src/win32',
 ];
 
 const NAME = String.raw`\b(?:lparam|l_param|lParam)\b`;
@@ -65,7 +67,7 @@ const RULES = [
 ];
 const FIX =
     'use std::ptr::with_exposed_provenance{,_mut}::<T>(lparam as usize) and raw place reads and ' +
-    'writes (see crates/rune/src/platform/win32/nccalcsize.rs)';
+    'writes (see crates/rune-host/src/platform/win32/nccalcsize.rs)';
 
 const IDENT = /[A-Za-z0-9_]/;
 
@@ -286,8 +288,26 @@ function scan(repo) {
     return 0;
 }
 
+function resolveRealPath(filePath) {
+    const resolved = resolve(filePath);
+    try {
+        return realpathSync(resolved);
+    } catch {
+        return resolved;
+    }
+}
+
+function isMain(metaUrl) {
+    if (!process.argv[1]) return false;
+    const invoked = resolveRealPath(process.argv[1]);
+    const current = resolveRealPath(fileURLToPath(metaUrl));
+    return process.platform === 'win32'
+        ? invoked.toLowerCase() === current.toLowerCase()
+        : invoked === current;
+}
+
 const self = fileURLToPath(import.meta.url);
-if (process.argv[1] && basename(process.argv[1]) === basename(self)) {
+if (isMain(import.meta.url)) {
     const args = process.argv.slice(2);
     const repo = args.find((a) => !a.startsWith('--')) ?? join(dirname(self), '..');
     if (!selfTest()) process.exit(1);

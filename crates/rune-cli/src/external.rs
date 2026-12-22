@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
-use toml_edit::DocumentMut;
+use rune_toml::DocumentMut;
 
 use crate::args::error_fmt;
 use crate::{CliError, config, dx, git_rev, pins};
@@ -21,7 +21,7 @@ const DEFAULT_PATHEXT: &str = ".EXE;.COM;.BAT;.CMD";
 /// Built-in `rune` command names that external binaries may never shadow.
 pub const BUILTIN_COMMANDS: &[&str] = &[
     "new", "dev", "check", "pins", "doctor", "preview", "capture", "replay", "inspect", "android",
-    "bundle", "help", "version",
+    "bundle", "split", "help", "version",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

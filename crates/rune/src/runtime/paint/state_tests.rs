@@ -1,3 +1,7 @@
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::el::{Align, Side};
 use crate::{Cx, El, Env, Runtime, col, el};
@@ -111,6 +115,7 @@ fn update_layer_paint_order_matches_full_sort_across_ranks_and_sticky() {
 
     // Empty tree with both flags enabled.
     rt.core_mut().tree.nodes.clear();
+    rt.core_mut().tree.root_origins.clear();
     rt.core_mut().tree.has_paint_order = true;
     rt.core_mut().tree.has_sticky = true;
     rt.core_mut().tree.has_above = false;
@@ -223,6 +228,7 @@ fn bitvec_boundary_indices_copy_iter_and_memory_accounting() {
 fn paint_state_lazy_growth_and_scale_vecs_stay_zero_cap_until_needed() {
     struct State {
         use_growth: bool,
+        grow_tall: bool,
         scale: f32,
     }
     fn view(s: &State, _: &mut Cx<State>) -> El {
@@ -230,7 +236,10 @@ fn paint_state_lazy_growth_and_scale_vecs_stay_zero_cap_until_needed() {
         if s.use_growth {
             list = list.growth(crate::GrowthSpec::default());
         }
-        list = list.children((0..70).map(|k| el().key(format!("r-{k}")).size(100.0, 12.0)));
+        list = list.children((0..70).map(|k| {
+            let h = if k == 0 && s.grow_tall { 36.0 } else { 12.0 };
+            el().key(format!("r-{k}")).size(100.0, h)
+        }));
         let mut root = col().key("root").size(300.0, 300.0).child(list);
         if (s.scale - 1.0).abs() > 1e-5 {
             root = root.child(el().key("scaled").size(40.0, 40.0).scale(s.scale));
@@ -239,7 +248,7 @@ fn paint_state_lazy_growth_and_scale_vecs_stay_zero_cap_until_needed() {
     }
 
     let mut rt = Runtime::new(
-        State { use_growth: false, scale: 1.0 },
+        State { use_growth: false, grow_tall: false, scale: 1.0 },
         view,
         (300.0, 300.0),
         Env::new(true, 1.0),
@@ -284,12 +293,19 @@ fn paint_state_lazy_growth_and_scale_vecs_stay_zero_cap_until_needed() {
     assert_eq!(rt.core().paint.row_h.capacity(), 0);
     assert_eq!(rt.core().paint.row_mask.capacity(), 0);
 
-    // Return to unit scale + activate `GrowthSpec`: growth vecs materialize, `drawn_scale` clears.
+    // Return to unit scale + activate settled `GrowthSpec`: settled stack keeps growth vecs empty.
     rt.update(|s, tx| {
         tx.instant();
         s.scale = 1.0;
         s.use_growth = true;
     });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().paint.row_dy.is_empty(), "settled growth stack leaves row_dy empty");
+    assert!(rt.core().paint.row_h.is_empty(), "settled growth stack leaves row_h empty");
+    assert!(rt.core().paint.row_mask.is_empty(), "settled growth stack leaves row_mask empty");
+
+    // Trigger an active growth transition: growth vecs materialize, `drawn_scale` stays empty.
+    rt.update(|s, _| s.grow_tall = true);
     rt.frame(1.0 / 60.0);
     let n_growth = rt.core().tree.nodes.len();
     let list_idx = rt
@@ -329,7 +345,7 @@ fn scaled_capture_preserves_empty_drawn_scale_and_keep_copy_materializes_lazily(
     // `[1.0; n]` on the first non-unit copied scale.
     let mut paint = PaintState::new();
     paint.drawn.resize(6, [0.0; 4]);
-    paint.keep.drawn_scale = vec![1.0, 1.0, 0.5, 0.25, 1.0, 1.0];
+    paint.keep.or_insert().drawn_scale = vec![1.0, 1.0, 0.5, 0.25, 1.0, 1.0];
     paint.copy_kept_drawn_scale(0, 0, 2);
     assert!(paint.drawn_scale.is_empty());
     paint.copy_kept_drawn_scale(2, 2, 2);
@@ -339,11 +355,11 @@ fn scaled_capture_preserves_empty_drawn_scale_and_keep_copy_materializes_lazily(
 #[test]
 fn inh_size_and_indexed_clip_table_including_overflow_spill() {
     assert!(
-        std::mem::size_of::<Inh>() <= 56,
-        "Inh must stay <= 56 B, got {} B",
+        std::mem::size_of::<Inh>() <= 32,
+        "Inh must stay <= 32 B, got {} B",
         std::mem::size_of::<Inh>()
     );
-    assert_eq!(std::mem::size_of::<Inh>(), 52);
+    assert_eq!(std::mem::size_of::<Inh>(), 32);
 
     let mut paint = PaintState::new();
     let mut cold = InhCold::DEFAULT;
@@ -403,8 +419,8 @@ fn inh_size_and_indexed_clip_table_including_overflow_spill() {
     // and InhCold equality (clip_spill is excluded from default/hash checks).
     assert!(spill_cold.is_default_sans_clip_spill());
     assert!(spill_cold.eq_sans_clip_spill(&InhCold::DEFAULT));
-    let k_inline = inh::inh_keys(&Inh::default(), &InhCold::DEFAULT, true, (spill_c, spill_pc));
-    let k_spilled = inh::inh_keys(&h_spill, &spill_cold, false, (spill_c, spill_pc));
+    let k_inline = inh::inh_keys(&Inh::default(), &inh::InhMod::DEFAULT, &InhCold::DEFAULT, true, (spill_c, spill_pc));
+    let k_spilled = inh::inh_keys(&h_spill, &inh::InhMod::DEFAULT, &spill_cold, false, (spill_c, spill_pc));
     assert_eq!(k_inline, k_spilled, "clip_spill must not perturb inh_keys across spill boundary");
 
     // Resetting an overflowed Inh back to NO_CLIP clears the spill cleanly.
@@ -412,6 +428,91 @@ fn inh_size_and_indexed_clip_table_including_overflow_spill() {
     assert_eq!(h_spill.clip_id, inh::CLIP_DEFAULT);
     assert_eq!(paint.inh_clips_of(&h_spill), (NO_CLIP, NO_CLIP));
     assert_eq!(paint.inh_cold_of(&h_spill).clip_spill, None);
+
+    // Non-default InhMod interning deduplicates, preserves bit-exact fields, and tracks retained bytes.
+    assert_eq!(paint.store_inh_mod(0, inh::InhMod::DEFAULT), 0);
+    assert!(paint.inh_mods.is_empty());
+    let m1 = inh::InhMod { paint_opacity: 0.5, hit_opacity: 0.75, scale: 1.5, group: 0.25, mark: 9, turn: 2 };
+    let cap_m0 = paint.inh_mods.capacity();
+    let bytes_m0 = paint.scratch_retained_bytes();
+    let mid1 = paint.store_inh_mod(0, m1);
+    assert_eq!(mid1, 1);
+    assert_eq!(paint.store_inh_mod(mid1, m1), mid1, "parent mod_id O(1) inheritance");
+    assert_eq!(paint.store_inh_mod(0, m1), mid1, "tail dedup");
+    assert_eq!(paint.inh_mods.len(), 1);
+    let h_mod = Inh { mod_id: mid1, ..Inh::default() };
+    assert!(paint.inh_mod_of(&h_mod).eq_bits(&m1));
+    let cap_m1 = paint.inh_mods.capacity();
+    assert_eq!(
+        paint.scratch_retained_bytes() - bytes_m0,
+        (cap_m1 - cap_m0) * std::mem::size_of::<inh::InhMod>(),
+        "scratch_retained_bytes must track inh_mods capacity"
+    );
+    let k_def = inh::inh_keys(&Inh::default(), &inh::InhMod::DEFAULT, &InhCold::DEFAULT, true, (NO_CLIP, NO_CLIP));
+    let k_mod = inh::inh_keys(&h_mod, paint.inh_mod_of(&h_mod), &InhCold::DEFAULT, true, (NO_CLIP, NO_CLIP));
+    assert_ne!(k_def, k_mod, "non-default InhMod must distinguish inh_keys");
+}
+
+#[test]
+fn inh_mods_stays_bounded_across_500_animation_only_ticks() {
+    let mut paint = PaintState::new();
+    let shared_mod = inh::InhMod { paint_opacity: 0.8, hit_opacity: 0.8, scale: 1.0, group: 0.0, mark: 0, turn: 0 };
+    let shared_id = paint.store_inh_mod(0, shared_mod);
+    assert_eq!(shared_id, 1);
+    paint.inh_scratch = vec![
+        Inh { mod_id: shared_id, ..Inh::default() },
+        Inh { mod_id: shared_id, ..Inh::default() },
+        Inh { mod_id: 0, ..Inh::default() },
+    ];
+    for tick in 1..=500u32 {
+        let v = 0.1 + 0.8 * ((tick % 97) as f32 / 97.0);
+        paint.update_inh_mod_at_anim(1, |m| {
+            m.paint_opacity = v;
+            m.hit_opacity = v;
+        });
+        paint.update_inh_mod_at_anim(2, |m| {
+            m.hit_opacity = v * 0.5;
+            m.scale = 1.0 + v * 0.25;
+        });
+        assert_eq!(paint.inh_mod_of(&paint.inh_scratch[0]).paint_opacity.to_bits(), 0.8f32.to_bits());
+        assert_eq!(paint.inh_mod_of(&paint.inh_scratch[1]).paint_opacity.to_bits(), v.to_bits());
+        assert_eq!(paint.inh_mod_of(&paint.inh_scratch[2]).hit_opacity.to_bits(), (v * 0.5).to_bits());
+    }
+    assert_eq!(
+        paint.inh_mods.len(),
+        3,
+        "500 animation-only ticks across 2 animated nodes must stay bounded to build_len (1) + 2 slots, got {}",
+        paint.inh_mods.len(),
+    );
+
+    // End-to-end continuous LoopSpec::opacity ticks via animation-only loop_step stay strictly bounded.
+    let mut rt = crate::Runtime::new(
+        (),
+        |_, _| {
+            crate::col().size(200.0, 80.0).child(
+                crate::el()
+                    .key("pulse")
+                    .size(40.0, 20.0)
+                    .fill(crate::Color::WHITE)
+                    .looping(rune_motion::LoopSpec::opacity(1.0, 0.0, 0.2, 0.8)),
+            )
+        },
+        (200.0, 80.0),
+        crate::Env::new(true, 1.0),
+    );
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+    let base_len = rt.core().paint.inh_mods.len();
+    for _ in 0..500 {
+        if rt.core_mut().loop_step(1.0 / 120.0).is_err() {
+            rt.frame(1.0 / 120.0);
+        }
+    }
+    let after_len = rt.core().paint.inh_mods.len();
+    assert!(
+        after_len <= base_len + 4,
+        "500 continuous opacity ticks must keep inh_mods bounded: base={base_len}, after={after_len}",
+    );
 }
 
 #[test]
@@ -489,7 +590,7 @@ fn sticky_frame_table_interns_bands_handles_overflow_and_preserves_sticky_scroll
     let mut rt_copy = Runtime::new((), view, (260.0, 220.0), Env::new(true, 1.0));
     let mut rt_fresh = Runtime::new((), view, (260.0, 220.0), Env::new(true, 1.0));
     rt_copy.set_paint_keep_strict(true);
-    rt_copy.core_mut().paint.keep.force_copy = true;
+    rt_copy.core_mut().paint.keep.or_insert().force_copy = true;
     for r in [&mut rt_copy, &mut rt_fresh] {
         r.frame(0.0);
         r.frame(1.0 / 60.0);
@@ -506,7 +607,7 @@ fn sticky_frame_table_interns_bands_handles_overflow_and_preserves_sticky_scroll
             r.update(|_, tx| tx.scroll_to_y("scroller", y));
         }
         rt_copy.frame(1.0 / 60.0);
-        rt_fresh.core_mut().paint.keep.off_once = true;
+        rt_fresh.core_mut().paint.keep.or_insert().off_once = true;
         rt_fresh.frame(1.0 / 60.0);
         assert_eq!(rt_copy.paint_keep_mismatches(), 0, "step {step}");
         assert_eq!(
@@ -535,6 +636,7 @@ fn u32_paint_order_scratch_uses_four_byte_indices() {
 
 #[test]
 fn smooth_scroll_100_steps_keeps_inh_clips_bounded() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     use crate::{Color, ScrollSpec, row};
 
     const DT: f64 = 1.0 / 600.0;
@@ -652,6 +754,7 @@ fn pooled_ranges_recycles_capacity_across_frames_and_clears_on_rest() {
 
 #[test]
 fn loop_step_into_reuses_caller_buffer_capacity_and_matches_loop_step() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     use crate::{Color, ScrollSpec, row};
 
     const DT: f64 = 1.0 / 600.0;
@@ -766,4 +869,61 @@ fn mark_ranges_into_and_painted_selection_ranges_into_reuse_capacity_in_node_ord
     rt.core().painted_selection_ranges_into(&mut buf);
     assert!(buf.is_empty());
     assert_eq!(buf.as_ptr(), ptr, "painted_selection_ranges_into must retain capacity when empty");
+}
+
+#[test]
+fn paint_engine_slots_downcast_lazily_and_preserve_identity() {
+    use std::any::Any;
+
+    use crate::runtime::paint::PaintSlotExt;
+
+    fn check_slot<S, T>(slot: &mut S)
+    where
+        S: PaintSlotExt<Target = T>,
+    {
+        assert!(slot.get().is_none());
+        assert!(slot.get_mut().is_none());
+        let first = std::ptr::from_ref(slot.or_init());
+        assert_eq!(slot.get().map(std::ptr::from_ref), Some(first));
+        assert_eq!(slot.get_mut().map(|v| std::ptr::from_mut(v).cast_const()), Some(first));
+        assert_eq!(std::ptr::from_ref(slot.or_init()), first);
+        assert_eq!(std::ptr::from_mut(slot.or_insert()).cast_const(), first);
+    }
+
+    let mut ps = PaintState::new();
+    assert!(ps.fast_slot().is_none());
+    assert!(ps.fast_slot_mut().is_none());
+    assert!(ps.keep.as_slot().is_none());
+    assert!(ps.keep.as_slot_mut().is_none());
+
+    check_slot(&mut ps.fast);
+    check_slot(&mut ps.pixel_snap);
+    check_slot(&mut ps.static_scales);
+    check_slot(&mut ps.keep);
+    check_slot(&mut ps.node_caches);
+    check_slot(&mut ps.text_quads);
+    check_slot(&mut ps.isolated_text_quads);
+    check_slot(&mut ps.gradient_glyphs);
+
+    assert!(ps.fast_slot().is_some());
+    assert!(ps.fast_slot_mut().is_some());
+    let fast_any: &dyn Any = ps.fast_slot().expect("initialized fast slot");
+    let keep_any: &dyn Any = ps.keep.as_slot().expect("initialized keep slot");
+    assert!(fast_any.downcast_ref::<u32>().is_none());
+    assert!(keep_any.downcast_ref::<u32>().is_none());
+
+    ps.keep.or_insert().off_once = true;
+    ps.fast.or_insert().had_unkeepable_image = true;
+    assert!(ps.keep.or_init().off_once);
+    assert!(ps.fast.or_init().had_unkeepable_image);
+
+    assert_ne!(
+        std::ptr::from_ref(ps.text_quads.or_init()),
+        std::ptr::from_ref(ps.isolated_text_quads.or_init()),
+    );
+
+    let mut ps2 = PaintState::new();
+    let inserted = std::ptr::from_mut(ps2.keep.or_insert()).cast_const();
+    assert_eq!(std::ptr::from_ref(ps2.keep.or_init()), inserted);
+    assert_eq!(ps2.keep.get().map(std::ptr::from_ref), Some(inserted));
 }

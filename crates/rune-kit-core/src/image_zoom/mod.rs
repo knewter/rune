@@ -33,6 +33,7 @@ mod frame;
 pub mod gesture;
 mod glide;
 pub mod math;
+mod pane;
 mod stage;
 
 use std::cell::Cell;
@@ -51,6 +52,7 @@ use math::{FIT_VIEW, STEP, ZoomBounds, ZoomView};
 
 pub use controls::{CLOSE_KEY, KEY};
 pub use frame::PreviewFrame;
+pub use pane::ImagePane;
 pub use stage::{Stage, StageZoom};
 
 /// Ignore sub-half-point container size jitter (matches `El::on_layout`'s report threshold).
@@ -92,7 +94,7 @@ impl ImageZoom {
     pub fn view(&self) -> ZoomView { self.glide.get().shown() }
 
     /// The zoom as a percentage of the image's natural size, as the zoom bar shows it.
-    pub fn level(&self) -> u32 { (self.view().scale * self.fit_ratio.get().max(0.0) * 100.0).round() as u32 }
+    pub fn level(&self) -> u32 { math::level_percent(self.view().scale, self.fit_ratio.get()) }
 
     /// Whether the image shows above fit.
     pub fn zoomed(&self) -> bool { self.view().scale > 1.0 }
@@ -113,7 +115,9 @@ impl ImageZoom {
     /// same frame still flies or fades it out.
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         let State::Gliding { gesture, last } = self.state else { return false };
-        let moving = self.glide.get_mut().step(now - last);
+        if !now.is_finite() { return false; }
+        let dt = if last.is_finite() { (now - last).min(0.1) } else { 0.0 };
+        let moving = self.glide.get_mut().step(dt);
         self.sync_pan();
         self.state = State::Gliding { gesture, last: now };
         if moving {
@@ -178,15 +182,19 @@ impl ImageZoom {
     pub fn zoom_out(&mut self, tx: &mut Tx) { self.step_by(1.0 / STEP, tx) }
 
     /// ⌘ 0, 0, the level button and a double-click on a zoomed image.
-    pub fn fit(&mut self, tx: &mut Tx) { self.ease(FIT_VIEW, tx) }
+    pub fn fit(&mut self, tx: &mut Tx) {
+        let target = math::clamp_view(FIT_VIEW, &self.bounds.get());
+        self.ease(target, tx)
+    }
 
     /// Zooms to 100% of the image's natural pixel size (1:1) about the viewport centre, clamped
     /// to `[min_scale, max_scale]`. Eases unless reduced motion is active.
     pub fn actual_size(&mut self, tx: &mut Tx) {
         let fit = self.fit_ratio.get();
         let target = if fit > 0.0 { (1.0 / fit).min(self.max_scale()) } else { 1.0 };
-        let goal = self.glide.get().goal();
-        self.ease(math::zoom_at(goal, target, [0.0, 0.0], &self.bounds.get()), tx);
+        let b = self.bounds.get();
+        let goal = math::clamp_view(self.glide.get().goal(), &b);
+        self.ease(math::zoom_at(goal, target, [0.0, 0.0], &b), tx);
     }
 
     /// Zooms directly to `scale` (relative to fit, clamped to `[min_scale, max_scale]`) keeping
@@ -235,15 +243,17 @@ impl ImageZoom {
     }
 
     fn step_by(&mut self, factor: f32, tx: &mut Tx) {
-        let goal = self.glide.get().goal();
-        self.ease(math::zoom_at(goal, goal.scale * factor, [0.0, 0.0], &self.bounds.get()), tx);
+        let b = self.bounds.get();
+        let goal = math::clamp_view(self.glide.get().goal(), &b);
+        self.ease(math::zoom_at(goal, goal.scale * factor, [0.0, 0.0], &b), tx);
     }
 
     /// A double-click at `at` (viewport-centre points): 100% about the pointer, or back to fit.
     fn detail(&mut self, at: [f32; 2], tx: &mut Tx) {
-        let goal = self.glide.get().goal();
+        let b = self.bounds.get();
+        let goal = math::clamp_view(self.glide.get().goal(), &b);
         if goal.scale > 1.0 { return self.fit(tx); }
-        let to = math::zoom_at(goal, math::detail_scale(self.fit_ratio.get()), at, &self.bounds.get());
+        let to = math::zoom_at(goal, math::detail_scale(self.fit_ratio.get()), at, &b);
         self.ease(to, tx);
     }
 
@@ -269,11 +279,7 @@ impl ImageZoom {
                 Effect::Pan([dx, dy]) => {
                     let b = self.bounds.get();
                     let v = math::clamp_view(self.view(), &b);
-                    let to = ZoomView {
-                        scale: v.scale,
-                        x: math::clamp_axis(v.x + dx, b.width * v.scale, b.viewport_width),
-                        y: math::clamp_axis(v.y + dy, b.height * v.scale, b.viewport_height),
-                    };
+                    let to = math::pan_by(v, [dx, dy], &b);
                     self.follow(to, tx);
                 }
                 Effect::Frames => tx.wake_after(Duration::ZERO),
@@ -295,30 +301,80 @@ impl ImageZoom {
         let [nw, nh] = natural.map(|v| if v.is_finite() { v.max(1.0) } else { 1.0 });
         let k = ((body[2] - 2.0 * PAD).max(1.0) / nw).min((body[3] - 2.0 * PAD).max(1.0) / nh).min(1.0);
         let fitted = [nw * k, nh * k];
-        let bounds = ZoomBounds { width: fitted[0], height: fitted[1], viewport_width: body[2], viewport_height: body[3], max_scale: math::max_scale(k) };
-        self.fit_ratio.set(k);
+        let bounds = ZoomBounds {
+            width: fitted[0],
+            height: fitted[1],
+            viewport_width: body[2],
+            viewport_height: body[3],
+            max_scale: math::max_scale(k),
+            fit_bias: [0.0, 0.0],
+        };
+        self.apply_measure(k, bounds);
+        (body, fitted)
+    }
+
+    /// Measures an image of `natural` pixels inside a `pane` of points with fit-only
+    /// `[top, right, bottom, left]` `inset` margins (a pixel a point, shrunk to fit and never
+    /// grown). Fitted images centre inside the inset rect; zoomed images pan edge-to-edge across
+    /// the full pane (`0..pw`, `0..ph`). Returns `([0.0, 0.0, pw, ph], fitted)`.
+    pub fn measure_in(
+        &self,
+        pane: [f32; 2],
+        inset: [f32; 4],
+        natural: [f32; 2],
+    ) -> ([f32; 4], [f32; 2]) {
+        let pw = if pane[0].is_finite() { pane[0].max(1.0) } else { 1.0 };
+        let ph = if pane[1].is_finite() { pane[1].max(1.0) } else { 1.0 };
+        let [top, right, bottom, left] = inset.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
+        let [nw, nh] = natural.map(|v| if v.is_finite() { v.max(1.0) } else { 1.0 });
+        let avail_w = (pw - left - right).max(1.0);
+        let avail_h = (ph - top - bottom).max(1.0);
+        let k = (avail_w / nw).min(avail_h / nh).min(1.0);
+        let fitted = [nw * k, nh * k];
+        let bounds = ZoomBounds {
+            width: fitted[0],
+            height: fitted[1],
+            viewport_width: pw,
+            viewport_height: ph,
+            max_scale: math::max_scale(k),
+            fit_bias: [(left - right) * 0.5, (top - bottom) * 0.5],
+        };
+        self.apply_measure(k, bounds);
+        ([0.0, 0.0, pw, ph], fitted)
+    }
+
+    fn apply_measure(&self, fit_ratio: f32, bounds: ZoomBounds) {
+        self.fit_ratio.set(fit_ratio);
         self.bounds.set(bounds);
         let mut glide = self.glide.get();
         glide.clamp(&bounds);
         self.glide.set(glide);
         self.sync_pan();
-        (body, fitted)
     }
 
     /// Where the image shows in the body at pan zero, `[x, y, w, h]` from the body's top-left,
     /// syncing the live offset to the clamped pan.
     pub fn image_base_rect(&self, body: [f32; 4], fitted: [f32; 2]) -> [f32; 4] {
         let v = self.sync_pan();
-        let (w, h) = (fitted[0] * v.scale, fitted[1] * v.scale);
-        [(body[2] - w) / 2.0, (body[3] - h) / 2.0, w, h]
+        let scale = math::sanitize_scale(v.scale);
+        let w = math::clamp_f32(math::non_neg_f64(fitted[0]) * scale);
+        let h = math::clamp_f32(math::non_neg_f64(fitted[1]) * scale);
+        let x = math::clamp_f32((math::non_neg_f64(body[2]) - f64::from(w)) * 0.5);
+        let y = math::clamp_f32((math::non_neg_f64(body[3]) - f64::from(h)) * 0.5);
+        [x, y, w, h]
     }
 
     /// Whether body-local point `at` lands on the displayed image rather than the backdrop.
     pub fn hits_image(&self, at: [f32; 2]) -> bool {
+        if !math::finite_point(at) { return false; }
         let b = self.bounds.get();
         let v = math::clamp_view(self.view(), &b);
-        let [x, y] = [at[0] - b.viewport_width / 2.0 - v.x, at[1] - b.viewport_height / 2.0 - v.y];
-        x.abs() <= b.width * v.scale / 2.0 && y.abs() <= b.height * v.scale / 2.0
+        let scale = math::sanitize_scale(v.scale);
+        let x = f64::from(at[0]) - math::non_neg_f64(b.viewport_width) * 0.5 - f64::from(v.x);
+        let y = f64::from(at[1]) - math::non_neg_f64(b.viewport_height) * 0.5 - f64::from(v.y);
+        let hw = f64::from(math::clamp_f32(math::non_neg_f64(b.width) * scale)) * 0.5;
+        let hh = f64::from(math::clamp_f32(math::non_neg_f64(b.height) * scale)) * 0.5;
+        x.abs() <= hw && y.abs() <= hh
     }
 
     fn centred(&self, at: [f32; 2]) -> [f32; 2] {
@@ -343,6 +399,13 @@ impl ImageZoom {
             },
             _ => None,
         }
+    }
+
+    /// Embedded-pane zoom keys: handles ⌘ + (or =), ⌘ − (or _), ⌘ 0, bare 0, and consumes Escape
+    /// only while [`Self::owns_escape`] is true. Returns `false` for Escape when already fitted so
+    /// enclosing dialogs and popovers still receive it.
+    pub fn pane_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        matches!(self.key(ev, tx), Some(false))
     }
 
     /// Handles a wheel event on the body: Ctrl/Cmd + wheel zooms about the pointer, plain wheel
@@ -395,11 +458,32 @@ impl ImageZoom {
     /// A press on the body (`on_body`, where a zoomed image pans) or the band around it.
     /// Returns true when the gesture asks to close the preview.
     pub fn press(&mut self, d: &Drag, on_body: bool, tx: &mut Tx) -> bool {
+        self.press_inner(d, on_body, true, KEY, tx)
+    }
+
+    /// A press inside an embedded pane: focuses `focus_key`, pans when zoomed, and
+    /// double-clicks between 100% (or 2×) and fit without ever backdrop-closing.
+    pub fn press_pane(&mut self, d: &Drag, focus_key: &str, tx: &mut Tx) {
+        let _ = self.press_inner(d, true, false, focus_key, tx);
+    }
+
+    fn press_inner(
+        &mut self,
+        d: &Drag,
+        on_body: bool,
+        allow_backdrop_close: bool,
+        focus_key: &str,
+        tx: &mut Tx,
+    ) -> bool {
         let at = [d.x, d.y];
+        if matches!(d.phase, Phase::Down | Phase::Move) && !math::finite_point(at) {
+            tx.live_only();
+            return false;
+        }
         match d.phase {
             Phase::Down => {
-                tx.focus(KEY, false);
-                let on_backdrop = !on_body || !self.hits_image(at);
+                tx.focus(focus_key, false);
+                let on_backdrop = allow_backdrop_close && (!on_body || !self.hits_image(at));
                 self.run(Event::PointerDown { on_body, on_backdrop, zoomed: self.zoomed(), at }, tx);
             }
             Phase::Move => {
@@ -414,9 +498,10 @@ impl ImageZoom {
             Phase::Up if d.cancelled() => { self.run(Event::PointerCancel, tx); }
             Phase::Up => {
                 self.run(Event::PointerUp, tx);
-                let on_backdrop = !on_body || !self.hits_image(at);
+                let finite = math::finite_point(at);
+                let on_backdrop = finite && allow_backdrop_close && (!on_body || !self.hits_image(at));
                 if self.run(Event::Click { on_backdrop }, tx) { return true; }
-                if on_body && d.clicks == 2 { self.detail(self.centred(at), tx); }
+                if finite && on_body && d.clicks == 2 { self.detail(self.centred(at), tx); }
             }
         }
         if matches!(self.state, State::Still(Gesture::Panning { .. })) { tx.instant(); }
@@ -575,6 +660,12 @@ impl<S: 'static> Preview<S> {
         Preview { core: PreviewCore::new(natural, image), handlers: PreviewHandlers { lens: Rc::new(lens), close: None, key: None } }
     }
 
+    /// Starts an embedded [`ImagePane`] for zooming and panning an image inside an app pane
+    /// without modal trapping, scrim, or preview bar chrome.
+    pub fn pane(lens: impl for<'a> Fn(&'a mut S) -> &'a mut ImageZoom + 'static, natural: [f32; 2], image: El) -> ImagePane<S> {
+        ImagePane::new(lens, natural, image)
+    }
+
     /// How the zoom bar and any [`Self::leading`] / [`Self::trailing`] elements come and go (as
     /// the image flies, or with the scrim).
     pub fn controls_transition(mut self, t: rune::Transition) -> Self {
@@ -679,3 +770,7 @@ mod preview_tests;
 #[cfg(test)]
 #[path = "preview_a11y_tests.rs"]
 mod preview_a11y_tests;
+
+#[cfg(test)]
+#[path = "pane_tests.rs"]
+mod pane_tests;

@@ -1,8 +1,137 @@
 //! Reachable per-position glyph state and glyph matchers for tabular run verification.
 
-use skrifa::raw::tables::layout::{ClassDef, CoverageTable};
-use skrifa::raw::FontRef;
-use skrifa::{GlyphId, GlyphId16, MetadataProvider};
+use rune_font::audit::{ClassDef, Coverage};
+use rune_font::{FontRef, GlyphId};
+
+const INLINE_POS_GLYPHS_CAP: usize = 12;
+
+/// Stack-inline (`<= 12` entries) or heap reachable-glyph set for one run position, avoiding a
+/// per-character `Vec<GlyphId>` allocation for fixed glyphs (1 entry) and digits (10 entries).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PosGlyphs {
+    Inline {
+        buf: [GlyphId; INLINE_POS_GLYPHS_CAP],
+        len: u8,
+    },
+    Heap(Vec<GlyphId>),
+}
+
+impl Default for PosGlyphs {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PosGlyphs {
+    #[inline]
+    const fn new() -> Self {
+        Self::Inline {
+            buf: [GlyphId::NOTDEF; INLINE_POS_GLYPHS_CAP],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    const fn single(g: GlyphId) -> Self {
+        let mut buf = [GlyphId::NOTDEF; INLINE_POS_GLYPHS_CAP];
+        buf[0] = g;
+        Self::Inline { buf, len: 1 }
+    }
+
+    #[inline]
+    fn push_unique(&mut self, g: GlyphId) {
+        if self.contains(&g) {
+            return;
+        }
+        match self {
+            Self::Inline { buf, len } if usize::from(*len) < INLINE_POS_GLYPHS_CAP => {
+                buf[usize::from(*len)] = g;
+                *len += 1;
+            }
+            Self::Inline { buf, len } => {
+                let mut vec = Vec::with_capacity(INLINE_POS_GLYPHS_CAP * 2);
+                vec.extend_from_slice(&buf[..usize::from(*len)]);
+                vec.push(g);
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(vec) => vec.push(g),
+        }
+    }
+}
+
+impl std::ops::Deref for PosGlyphs {
+    type Target = [GlyphId];
+
+    #[inline]
+    fn deref(&self) -> &[GlyphId] {
+        match self {
+            Self::Inline { buf, len } => &buf[..usize::from(*len)],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a PosGlyphs {
+    type Item = &'a GlyphId;
+    type IntoIter = std::slice::Iter<'a, GlyphId>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+pub(super) enum PosGlyphsIntoIter {
+    Inline {
+        buf: [GlyphId; INLINE_POS_GLYPHS_CAP],
+        pos: u8,
+        len: u8,
+    },
+    Heap(std::vec::IntoIter<GlyphId>),
+}
+
+impl Iterator for PosGlyphsIntoIter {
+    type Item = GlyphId;
+
+    #[inline]
+    fn next(&mut self) -> Option<GlyphId> {
+        match self {
+            Self::Inline { buf, pos, len } => {
+                if *pos < *len {
+                    let g = buf[usize::from(*pos)];
+                    *pos += 1;
+                    Some(g)
+                } else {
+                    None
+                }
+            }
+            Self::Heap(iter) => iter.next(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = match self {
+            Self::Inline { pos, len, .. } => usize::from(*len - *pos),
+            Self::Heap(iter) => iter.len(),
+        };
+        (rem, Some(rem))
+    }
+}
+
+impl IntoIterator for PosGlyphs {
+    type Item = GlyphId;
+    type IntoIter = PosGlyphsIntoIter;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Inline { buf, len } => PosGlyphsIntoIter::Inline { buf, pos: 0, len },
+            Self::Heap(vec) => PosGlyphsIntoIter::Heap(vec.into_iter()),
+        }
+    }
+}
 
 /// Per-position reachable glyph sets inside one shaped run.
 pub(super) struct RunState {
@@ -10,14 +139,14 @@ pub(super) struct RunState {
     pub(super) digit_slot: Vec<Option<usize>>,
     /// For each position in the run: all glyph IDs reachable so far (over-approximation used to
     /// detect whether any ligature or contextual rule can possibly match).
-    pub(super) pos_glyphs: Vec<Vec<GlyphId16>>,
+    pub(super) pos_glyphs: Vec<PosGlyphs>,
     /// Current glyph ID for each digit slot `s` and digit `d in 0..10` at the current stage of
     /// the ascending GSUB lookup walk.
-    pub(super) cur_digit: Vec<[GlyphId16; 10]>,
+    pub(super) cur_digit: Vec<[GlyphId; 10]>,
     /// Final observed glyph IDs from Parley's 10 uniform fills, for soundness verification.
-    pub(super) observed_digits: Vec<[GlyphId16; 10]>,
+    pub(super) observed_digits: Vec<[GlyphId; 10]>,
     /// Final observed non-digit glyph IDs from Parley's uniform fills.
-    observed_fixed: Vec<(usize, GlyphId16)>,
+    observed_fixed: Vec<(usize, GlyphId)>,
 }
 
 impl RunState {
@@ -27,7 +156,7 @@ impl RunState {
         observed_digits: &[[u32; 10]],
         observed_fixed: &[(usize, u32)],
     ) -> Option<Self> {
-        let charmap = font.charmap();
+        let charmap = font.cmap().ok()?;
         let mut digit_slot = Vec::with_capacity(run_mask.len());
         let mut pos_glyphs = Vec::with_capacity(run_mask.len());
         let mut cur_digit = Vec::with_capacity(observed_digits.len());
@@ -36,16 +165,16 @@ impl RunState {
 
         for &b in run_mask {
             if b.is_ascii_digit() {
-                let mut base = [GlyphId16::NOTDEF; 10];
-                let mut obs = [GlyphId16::NOTDEF; 10];
-                let mut union = Vec::with_capacity(10);
+                let mut base = [GlyphId::NOTDEF; 10];
+                let mut obs = [GlyphId::NOTDEF; 10];
+                let mut union = PosGlyphs::new();
                 let raw_obs = observed_digits.get(ds_idx)?;
                 for d in 0..10usize {
                     let ch = (b'0' + d as u8) as char;
-                    let g = to_gid16(charmap.map(ch)?)?;
+                    let g = charmap.map(ch).filter(|&g| g != GlyphId::NOTDEF)?;
                     base[d] = g;
                     obs[d] = u32_to_gid16(raw_obs[d])?;
-                    push_unique(&mut union, g);
+                    union.push_unique(g);
                 }
                 digit_slot.push(Some(ds_idx));
                 cur_digit.push(base);
@@ -53,9 +182,9 @@ impl RunState {
                 pos_glyphs.push(union);
                 ds_idx += 1;
             } else {
-                let base = to_gid16(charmap.map(b as char)?)?;
+                let base = charmap.map(b as char).filter(|&g| g != GlyphId::NOTDEF)?;
                 digit_slot.push(None);
-                pos_glyphs.push(vec![base]);
+                pos_glyphs.push(PosGlyphs::single(base));
             }
         }
         if ds_idx != observed_digits.len() {
@@ -85,8 +214,8 @@ impl RunState {
         self.digit_slot[range].iter().any(Option::is_some)
     }
 
-    pub(super) fn add_glyph_at(&mut self, pos: usize, g: GlyphId16) {
-        push_unique(&mut self.pos_glyphs[pos], g);
+    pub(super) fn add_glyph_at(&mut self, pos: usize, g: GlyphId) {
+        self.pos_glyphs[pos].push_unique(g);
     }
 
     /// True if `matcher` matches at least one glyph currently reachable at `pos`.
@@ -119,17 +248,17 @@ impl RunState {
 }
 
 pub(super) trait GlyphMatcher {
-    fn matches(&self, g: GlyphId16) -> bool;
+    fn matches(&self, g: GlyphId) -> bool;
 }
 
-impl GlyphMatcher for GlyphId16 {
-    fn matches(&self, g: GlyphId16) -> bool {
+impl GlyphMatcher for GlyphId {
+    fn matches(&self, g: GlyphId) -> bool {
         *self == g
     }
 }
 
-impl GlyphMatcher for CoverageTable<'_> {
-    fn matches(&self, g: GlyphId16) -> bool {
+impl GlyphMatcher for Coverage<'_> {
+    fn matches(&self, g: GlyphId) -> bool {
         self.get(g).is_some()
     }
 }
@@ -140,7 +269,7 @@ pub(super) struct ClassMatcher<'a> {
 }
 
 impl GlyphMatcher for ClassMatcher<'_> {
-    fn matches(&self, g: GlyphId16) -> bool {
+    fn matches(&self, g: GlyphId) -> bool {
         self.class_def.get(g) == self.class
     }
 }
@@ -148,28 +277,21 @@ impl GlyphMatcher for ClassMatcher<'_> {
 /// First input glyph of a Format-2 Context/ChainingContext rule must satisfy both the outer
 /// coverage table AND the rule set's class.
 pub(super) struct CoveredClassMatcher<'a> {
-    pub(super) coverage: &'a CoverageTable<'a>,
+    pub(super) coverage: &'a Coverage<'a>,
     pub(super) class_def: &'a ClassDef<'a>,
     pub(super) class: u16,
 }
 
 impl GlyphMatcher for CoveredClassMatcher<'_> {
-    fn matches(&self, g: GlyphId16) -> bool {
+    fn matches(&self, g: GlyphId) -> bool {
         self.coverage.get(g).is_some() && self.class_def.get(g) == self.class
     }
 }
 
-fn u32_to_gid16(g: u32) -> Option<GlyphId16> {
-    u16::try_from(g).ok().map(GlyphId16::new)
+fn u32_to_gid16(g: u32) -> Option<GlyphId> {
+    u16::try_from(g).ok().map(GlyphId::new)
 }
 
-fn to_gid16(g: GlyphId) -> Option<GlyphId16> {
-    u32_to_gid16(g.to_u32())
-}
-
-fn push_unique(v: &mut Vec<GlyphId16>, g: GlyphId16) {
-    if !v.contains(&g) {
-        v.push(g);
-    }
-}
-
+#[cfg(test)]
+#[path = "run_tests.rs"]
+mod tests;

@@ -352,7 +352,7 @@ fn headless_rejection_delivers_not_committed_and_ignores_late_callbacks() {
 
 #[test]
 fn covered_wayland_mailbox_and_immediate_commit_once_without_spinning_wants_more() {
-    for mode in [wgpu::PresentMode::Mailbox, wgpu::PresentMode::Immediate] {
+    for mode in [rune_gpu::PresentMode::Mailbox, rune_gpu::PresentMode::Immediate] {
         assert!(present_mode_commits_without_frame_callback(mode));
 
         let (mut overlay, handle, wakes) = make_overlay();
@@ -440,7 +440,7 @@ fn covered_wayland_mailbox_and_immediate_commit_once_without_spinning_wants_more
     let (mut overlay, handle, wakes) = make_overlay();
     mark_committed_clean(&mut overlay, &wakes);
     overlay.layer_frame_pending = true;
-    overlay.test_present_mode = Some(wgpu::PresentMode::Mailbox);
+    overlay.test_present_mode = Some(rune_gpu::PresentMode::Mailbox);
     let _ = overlay.wayland_resize.step(WaylandResizeEvent::RequestResize((120, 60)));
     assert!(matches!(overlay.wayland_resize, WaylandResize::PendingConfigure { .. }));
     handle.after_committed(|s, outcome, _| s.outcomes.push(("resize", outcome)));
@@ -462,10 +462,10 @@ fn covered_wayland_mailbox_and_immediate_commit_once_without_spinning_wants_more
 #[test]
 fn covered_wayland_blocking_modes_and_unpresentable_layer_resolve_not_committed_immediately() {
     for mode in [
-        wgpu::PresentMode::Fifo,
-        wgpu::PresentMode::AutoVsync,
-        wgpu::PresentMode::FifoRelaxed,
-        wgpu::PresentMode::AutoNoVsync,
+        rune_gpu::PresentMode::Fifo,
+        rune_gpu::PresentMode::AutoVsync,
+        rune_gpu::PresentMode::FifoRelaxed,
+        rune_gpu::PresentMode::AutoNoVsync,
     ] {
         assert!(
             !present_mode_commits_without_frame_callback(mode),
@@ -506,7 +506,7 @@ fn covered_wayland_blocking_modes_and_unpresentable_layer_resolve_not_committed_
     let (mut overlay, handle, wakes) = make_overlay();
     mark_committed_clean(&mut overlay, &wakes);
     overlay.layer_frame_pending = true;
-    overlay.test_present_mode = Some(wgpu::PresentMode::Mailbox);
+    overlay.test_present_mode = Some(rune_gpu::PresentMode::Mailbox);
     overlay.test_layer_can_present = Some(false);
     overlay.dirty = true;
     handle.after_committed(|s, outcome, _| s.outcomes.push(("no_present", outcome)));
@@ -544,9 +544,11 @@ fn covered_wayland_blocking_modes_and_unpresentable_layer_resolve_not_committed_
     );
 }
 
+// Each lifecycle case runs in its own `#[test]` so only one `Overlay<State>` lives on the test
+// thread stack in unoptimized debug builds (default 2 MiB stack).
+
 #[test]
-fn lifecycle_teardown_and_bounded_requeue_during_close_host_resolve_not_committed() {
-    // 1. `hide()` resolves pending `WaitingCommit` with `NotCommitted`.
+fn hide_resolves_waiting_commit_not_committed() {
     let (mut overlay, handle, wakes) = make_overlay();
     mark_committed_clean(&mut overlay, &wakes);
     overlay.dirty = true;
@@ -559,8 +561,10 @@ fn lifecycle_teardown_and_bounded_requeue_during_close_host_resolve_not_committe
         vec![("hide", CommittedOutcome::NotCommitted)]
     );
     assert!(overlay.after_committed.is_empty());
+}
 
-    // 2. `layer_closed()` resolves pending `WaitingCommit` with `NotCommitted`.
+#[test]
+fn layer_closed_resolves_waiting_commit_not_committed() {
     let (mut overlay, handle, wakes) = make_overlay();
     mark_committed_clean(&mut overlay, &wakes);
     overlay.dirty = true;
@@ -572,8 +576,10 @@ fn lifecycle_teardown_and_bounded_requeue_during_close_host_resolve_not_committe
         vec![("layer_closed", CommittedOutcome::NotCommitted)]
     );
     assert!(overlay.after_committed.is_empty());
+}
 
-    // 3. `layer_output_gone()` resolves pending `WaitingCommit` with `NotCommitted`.
+#[test]
+fn layer_output_gone_resolves_waiting_commit_not_committed() {
     let (mut overlay, handle, wakes) = make_overlay();
     mark_committed_clean(&mut overlay, &wakes);
     overlay.dirty = true;
@@ -585,8 +591,10 @@ fn lifecycle_teardown_and_bounded_requeue_during_close_host_resolve_not_committe
         vec![("layer_output_gone", CommittedOutcome::NotCommitted)]
     );
     assert!(overlay.after_committed.is_empty());
+}
 
-    // 4. `PrepareOutcome::OutputGone` resolves pending `WaitingCommit` with `NotCommitted`.
+#[test]
+fn prepare_output_gone_resolves_waiting_commit_not_committed() {
     let (mut overlay, handle, wakes) = make_overlay();
     mark_committed_clean(&mut overlay, &wakes);
     overlay.dirty = true;
@@ -598,9 +606,10 @@ fn lifecycle_teardown_and_bounded_requeue_during_close_host_resolve_not_committe
         vec![("output_gone", CommittedOutcome::NotCommitted)]
     );
     assert!(overlay.after_committed.is_empty());
+}
 
-    // 5. `handle.close()` preserves pre-close callbacks for `close_host()` to deliver `NotCommitted`,
-    //    ignores late calls after `close()`, and bounds re-queueing from inside a `NotCommitted` callback.
+#[test]
+fn close_host_delivers_pre_close_and_bounds_requeue() {
     let (mut overlay, handle, wakes) = make_overlay();
     mark_committed_clean(&mut overlay, &wakes);
     let handle_for_cb = handle.clone();
@@ -625,8 +634,10 @@ fn lifecycle_teardown_and_bounded_requeue_during_close_host_resolve_not_committe
     );
     assert_eq!(overlay.rt.state.requeue_count, 1);
     assert!(overlay.after_committed.is_empty());
+}
 
-    // 6. Bounded queue eviction at `MAX_PENDING` resolves oldest batch with `NotCommitted`.
+#[test]
+fn after_committed_queue_evicts_oldest_past_max_pending() {
     let (mut overlay, handle, wakes) = make_overlay();
     mark_committed_clean(&mut overlay, &wakes);
     overlay.dirty = true;
@@ -640,8 +651,10 @@ fn lifecycle_teardown_and_bounded_requeue_during_close_host_resolve_not_committe
         overlay.rt.state.outcomes,
         vec![("oldest", CommittedOutcome::NotCommitted)]
     );
+}
 
-    // 7. Callback calling `tx.close_window()` hides the overlay immediately.
+#[test]
+fn close_window_from_after_committed_hides_immediately() {
     let (mut overlay, handle, wakes) = make_overlay();
     mark_committed_clean(&mut overlay, &wakes);
     handle.after_committed(|s, outcome, tx| {

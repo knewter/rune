@@ -1,4 +1,7 @@
-use rune::{Cx, El, Env, Key, KeyEvent, Mods, Orientation, Runtime, col, el, row, text};
+use rune::{
+    A11yAuditOptions, A11yAuditRule, Cx, El, Env, Key, KeyEvent, Mods, Orientation, Runtime, col,
+    el, row, text,
+};
 
 use super::{TabActivation, TabItem, Tabs};
 
@@ -16,7 +19,7 @@ fn press_key<S: 'static>(rt: &mut Runtime<S>, key: Key) {
     rt.frame(1.0 / 60.0);
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
@@ -26,7 +29,7 @@ fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::
         .find_map(|c| find_a11y(c, key))
 }
 
-fn has_state(node: &serde_json::Value, state: &str) -> bool {
+fn has_state(node: &rune::rune_json::Value, state: &str) -> bool {
     node["states"]
         .as_array()
         .is_some_and(|arr| arr.iter().any(|s| s == state))
@@ -200,7 +203,7 @@ fn headless_tabs_selected_opt_none_and_explicit_trigger_keys() {
 
     let tree = rt.accessibility_json();
     let tab_a = find_a11y(&tree, "custom-a").expect("explicit trigger key preserved");
-    assert_eq!(tab_a["controls"], serde_json::json!(["custom-panel-0"]));
+    assert_eq!(tab_a["controls"], rune::rune_json::json!(["custom-panel-0"]));
     let panel_0 = find_a11y(&tree, "custom-panel-0").expect("active tabpanel");
     assert_eq!(panel_0["role"], "tab-panel");
     assert_eq!(
@@ -227,4 +230,263 @@ fn headless_tabs_selected_opt_none_and_explicit_trigger_keys() {
         find_a11y(&tree2, "custom-panel-1").unwrap()["name"],
         "Beta Tab"
     );
+}
+
+#[test]
+fn tabs_aria_disabled_lands_without_selecting_and_manual_no_focus_follows() {
+    #[derive(Default)]
+    struct App {
+        selected: usize,
+        manual_picks: Vec<usize>,
+        default_hits: usize,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let auto = Tabs::new("ad")
+            .label("Auto")
+            .selected(s.selected)
+            .tab(TabItem::new("a", "A"))
+            .tab(TabItem::new("b", "B").aria_disabled(true))
+            .tab(TabItem::new("c", "C"))
+            .render_tab(|st| {
+                let tag = if st.aria_disabled { "aria-off" } else { st.label };
+                row().size(48.0, 24.0).child(text(tag).a11y_hidden())
+            })
+            .on_select(|s: &mut App, i, _| s.selected = i)
+            .build_tablist();
+
+        // Manual tablist without group on_select (per-item on_press, as styled SegmentedControl uses):
+        // prepare_tablist/build_inner applies no_focus_follows() so arrows move without auto-pressing.
+        let manual = Tabs::new("man")
+            .label("Manual")
+            .activation(TabActivation::Manual)
+            .selected(0)
+            .tab(
+                TabItem::new("m0", "M0")
+                    .trigger(row().size(48.0, 24.0).on_press(|s: &mut App| s.manual_picks.push(0))),
+            )
+            .tab(
+                TabItem::new("m1", "M1")
+                    .trigger(row().size(48.0, 24.0).on_press(|s: &mut App| s.manual_picks.push(1))),
+            )
+            .tab(
+                TabItem::new("m2", "M2")
+                    .aria_disabled(true)
+                    .trigger(row().size(48.0, 24.0).on_press(|s: &mut App| s.manual_picks.push(2))),
+            )
+            .build_tablist();
+
+        col()
+            .gap(8.0)
+            .child(
+                el().key("def-btn")
+                    .role("button")
+                    .size(40.0, 20.0)
+                    .default_button()
+                    .on_press(|s: &mut App| s.default_hits += 1),
+            )
+            .child(auto)
+            .child(manual)
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (240.0, 120.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    let tree = rt.accessibility_json();
+    assert!(has_state(find_a11y(&tree, "ad-tab-1").unwrap(), "disabled"));
+
+    rt.update(|_, tx| tx.focus("ad-tab-0", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("ad-tab-1"));
+    assert_eq!(rt.state.selected, 0, "aria_disabled tab does not auto-select");
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.selected, 0, "aria_disabled tab suppresses Enter");
+    assert_eq!(rt.state.default_hits, 0, "Enter on aria_disabled tab must not fall through to default_button");
+    press_key(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("ad-tab-2"));
+    assert_eq!(rt.state.selected, 2);
+
+    rt.update(|_, tx| tx.focus("man-tab-0", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("man-tab-1"));
+    assert!(rt.state.manual_picks.is_empty(), "manual tablist suppresses focus_follows auto-press");
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.manual_picks, vec![1]);
+    // Without group-level on_select, Enter on aria_disabled tab consumes activation and blocks default_button.
+    press_key(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("man-tab-2"));
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.manual_picks, vec![1]);
+    assert_eq!(rt.state.default_hits, 0, "Enter on aria_disabled tab without group on_select must not fire default_button");
+}
+
+#[test]
+fn tabs_press_on_return_false_blocks_enter_and_keeps_space_in_manual_mode() {
+    #[derive(Default)]
+    struct App {
+        selected: Option<usize>,
+        manual_hits: Vec<usize>,
+        default_hits: usize,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let with_cb = Tabs::new("rcb")
+            .activation(TabActivation::Manual)
+            .selected_opt(s.selected)
+            .tab(TabItem::new("a", "A").press_on_return(false))
+            .tab(TabItem::new("b", "B").press_on_return(false))
+            .tab(TabItem::new("c", "C").press_on_return(true))
+            .render_tab(|st| row().size(48.0, 24.0).child(text(st.label).a11y_hidden()))
+            .on_select(|a: &mut App, i, _| a.selected = Some(i))
+            .build_tablist();
+        let per_item = Tabs::new("rpi")
+            .activation(TabActivation::Manual)
+            .selected(0)
+            .tab(
+                TabItem::new("m0", "M0")
+                    .press_on_return(false)
+                    .trigger(row().size(48.0, 24.0).on_press(|a: &mut App| a.manual_hits.push(0))),
+            )
+            .tab(
+                TabItem::new("m1", "M1")
+                    .press_on_return(false)
+                    .trigger(row().size(48.0, 24.0).on_press(|a: &mut App| a.manual_hits.push(1))),
+            )
+            .build_tablist();
+        col()
+            .child(
+                el().key("ok")
+                    .role("button")
+                    .size(40.0, 20.0)
+                    .default_button()
+                    .on_press(|a: &mut App| a.default_hits += 1),
+            )
+            .child(with_cb)
+            .child(per_item)
+    }
+
+    let mut rt = Runtime::new(App { selected: Some(0), ..Default::default() }, view, (240.0, 120.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    // Group on_select: Enter on press_on_return(false) tab falls through to default_button; Space activates.
+    rt.update(|_, tx| tx.focus("rcb-tab-1", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.selected, Some(0));
+    assert_eq!(rt.state.default_hits, 1);
+    press_key(&mut rt, Key::Text(" ".into()));
+    assert_eq!(rt.state.selected, Some(1));
+
+    // Per-item press_on_return(true) sibling still activates on Enter without hitting default_button.
+    rt.update(|_, tx| tx.focus("rcb-tab-2", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.selected, Some(2));
+    assert_eq!(rt.state.default_hits, 1);
+
+    // Per-item on_press (no group on_select): Enter does not activate tab; Space still does.
+    rt.update(|_, tx| tx.focus("rpi-tab-1", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Enter);
+    assert!(rt.state.manual_hits.is_empty());
+    assert_eq!(rt.state.default_hits, 2);
+    press_key(&mut rt, Key::Text(" ".into()));
+    assert_eq!(rt.state.manual_hits, vec![1]);
+}
+
+#[test]
+fn headless_tabs_default_controls_only_targets_mounted_panel() {
+    #[derive(Default)]
+    struct App {
+        selected: usize,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let built = Tabs::new("b")
+            .label("Built tabs")
+            .selected(s.selected)
+            .tab(TabItem::new("one", "One").panel(el().size(80.0, 24.0)))
+            .tab(TabItem::new("two", "Two").panel(el().size(80.0, 24.0)))
+            .tab(
+                TabItem::new("ext", "Ext")
+                    .controls("shared-panel")
+                    .panel(el().size(80.0, 24.0)),
+            )
+            .render_tab(|st| row().size(64.0, 24.0).child(text(st.label)))
+            .on_select(|s: &mut App, i, _| s.selected = i)
+            .build();
+
+        let (parts_list, parts_panel) = Tabs::new("p")
+            .label("Parts tabs")
+            .selected(s.selected.min(1))
+            .tab(TabItem::new("one", "One").panel(el().size(80.0, 24.0)))
+            .tab(TabItem::new("two", "Two").panel(el().size(80.0, 24.0)))
+            .render_tab(|st| row().size(64.0, 24.0).child(text(st.label)))
+            .on_select(|s: &mut App, i, _| s.selected = i)
+            .build_parts();
+
+        let mut root = col().gap(8.0).child(built).child(parts_list).child(
+            col()
+                .key("shared-panel")
+                .role("tabpanel")
+                .label("Shared panel")
+                .size(80.0, 24.0),
+        );
+        if let Some(panel) = parts_panel {
+            root = root.child(panel);
+        }
+        root
+    }
+
+    fn assert_no_dangling(rt: &Runtime<App>) {
+        let dangling: Vec<_> = rt
+            .a11y_audit_with(&A11yAuditOptions::all())
+            .into_iter()
+            .filter(|issue| issue.rule == A11yAuditRule::DanglingControls)
+            .collect();
+        assert!(dangling.is_empty(), "unexpected dangling controls: {dangling:#?}");
+    }
+
+    fn controls_of<'a>(
+        tree: &'a rune::rune_json::Value,
+        key: &str,
+    ) -> Option<&'a rune::rune_json::Value> {
+        find_a11y(tree, key)
+            .unwrap_or_else(|| panic!("missing a11y node {key}"))
+            .get("controls")
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (300.0, 200.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    assert_no_dangling(&rt);
+    let tree = rt.accessibility_json();
+    assert_eq!(controls_of(&tree, "b-tab-0"), Some(&rune::rune_json::json!(["b-panel-0"])));
+    assert_eq!(controls_of(&tree, "b-tab-1"), None);
+    assert_eq!(controls_of(&tree, "b-tab-2"), Some(&rune::rune_json::json!(["shared-panel"])));
+    assert_eq!(controls_of(&tree, "p-tab-0"), Some(&rune::rune_json::json!(["p-panel-0"])));
+    assert_eq!(controls_of(&tree, "p-tab-1"), None);
+
+    rt.update(|_, tx| tx.focus("b-tab-0", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Right);
+    assert_eq!(rt.state.selected, 1);
+
+    assert_no_dangling(&rt);
+    let tree2 = rt.accessibility_json();
+    assert_eq!(controls_of(&tree2, "b-tab-0"), None);
+    assert_eq!(controls_of(&tree2, "b-tab-1"), Some(&rune::rune_json::json!(["b-panel-1"])));
+    assert_eq!(controls_of(&tree2, "b-tab-2"), Some(&rune::rune_json::json!(["shared-panel"])));
+    assert_eq!(controls_of(&tree2, "p-tab-0"), None);
+    assert_eq!(controls_of(&tree2, "p-tab-1"), Some(&rune::rune_json::json!(["p-panel-1"])));
+
+    press_key(&mut rt, Key::Right);
+    assert_eq!(rt.state.selected, 2);
+
+    assert_no_dangling(&rt);
+    let tree3 = rt.accessibility_json();
+    assert_eq!(controls_of(&tree3, "b-tab-0"), None);
+    assert_eq!(controls_of(&tree3, "b-tab-1"), None);
+    assert_eq!(controls_of(&tree3, "b-tab-2"), Some(&rune::rune_json::json!(["shared-panel"])));
 }

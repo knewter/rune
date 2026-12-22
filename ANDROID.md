@@ -10,7 +10,7 @@ Rune runs natively on Android without `winit`'s event loop at runtime: a small K
   - `stack.rs`, `page.rs` (`page/`): in-activity full-screen page stack supporting `open_window`, `App::window`, `WindowHandle` routing, Escape-first Back navigation, `on_close_request`, and `on_close`.
   - `input.rs`, `ime_window.rs`, `editor.rs`: `InputConnection` key/IME translation, UTF-16 paragraph-window cache, and `EditorInfo` (`inputType` / `imeOptions`) mapping.
   - `selection.rs`, `selection_jni.rs`: pure state machine and JNI bridge for native selection handles, floating `ActionMode` toolbar, `Magnifier`, and 4-second caret-handle timeout.
-  - `a11y.rs` (with `crates/rune/src/a11y/android/`): TalkBack `AccessibilityNodeProvider` and touch-exploration hover via `accesskit_android`.
+  - `a11y.rs` (with `crates/rune/src/a11y/android/`): TalkBack `AccessibilityNodeProvider` and touch-exploration hover via Rune's owned `rune-a11y` Android JNI bridge (`jni-sys`).
   - `haptics.rs`: haptic feedback dispatch via `View.performHapticFeedback` and `HapticFeedbackConstants`.
   - `links.rs`: incoming `Intent.ACTION_VIEW` URL validation and strict UTF-16 JNI decoding into `App::on_open_url`.
   - `logcat.rs`: forwards `stdout`, `stderr`, and Rust panics to Android logcat under tag `Rune`.
@@ -24,11 +24,18 @@ Rune runs natively on Android without `winit`'s event loop at runtime: a small K
   - `RuneInputConnection`: direct `InputConnection` implementation bridging Android soft keyboards (composing spans, `replaceText`, surrounding text queries) to `RuneView`.
   - `RuneSelectionOverlay`: native theme selection-handle `PopupWindow`s (48dp touch targets), floating `ActionMode` toolbar, and `Magnifier` (API 28+).
   - `RuneClipboard` / `RuneClipboardProvider`: wraps Android's `ClipboardManager` for plain text, HTML, sensitive secrets (`ClipDescription.EXTRA_IS_SENSITIVE`), change revisions (`OnPrimaryClipChangedListener`), image paste via `ContentResolver`, and image copy via an unexported `ContentProvider`.
+  - `RunePhotoPicker` / `RunePhotoPickerState`: drives `Tx::pick_photos` via `MediaStore.ACTION_PICK_IMAGES` (API 33+ and API 30–32 with R extension 2+, requesting ordered selection on API 35+ / R extension 9+) with `Intent.ACTION_OPEN_DOCUMENT` fallback, surviving configuration changes across `RuneActivity`/`RuneView` recreation.
+  - `RuneShare` / `RuneShareProvider`: drives `Tx::share` through `Intent.createChooser` (reporting `EXTRA_CHOSEN_COMPONENT` via a one-shot `PendingIntent` broadcast receiver and `Ok(None)` on dismissal or unreported outcomes after a 120 ms settle window), surviving configuration changes across `RuneActivity`/`RuneView` recreation and serving shared files read-only via opaque 128-bit tokens.
   - `RuneCredentials`: backs `rune::credentials::Credentials::system()` with a non-exportable `AndroidKeyStore` AES-256-GCM key (fresh random 96-bit IV per write, canonical `(service, account)` GCM AAD) and `MODE_PRIVATE` `SharedPreferences` (`dev.rune.credentials.v1`). Apps enabling Android Auto Backup should exclude `dev.rune.credentials.v1.xml` because Keystore keys do not transfer across devices; unrecoverable or tampered blobs surface cleanly as `CredentialError::Failed`.
+  - `RuneAppWidget`: process-wide AndroidX-free bridge for `rune::android::{request_widget_update, notify_widget_view_data_changed}`, broadcasting explicit `AppWidgetManager.ACTION_APPWIDGET_UPDATE` intents and notifying collection views from any Rust thread.
+  - `RuneMediaPlayer` / `RuneHlsEngine`: AndroidX-free hardware video and audio playback via `MediaExtractor` + `MediaCodec` + `ImageReader` + `AudioTrack` for progressive files/streams, with automatic routing to Android's framework `MediaPlayer` (`NuPlayer`) + `ImageReader` on an owned `HandlerThread` for HLS playlists (`.m3u8` fast path plus bounded HTTP manifest sniffing on `MediaExtractor` `IOException`, supporting live streams, ABR resolution changes, metadata probing, and still-frame decoding without Gradle or Media3/AndroidX AARs).
 - **Document picker (`Tx::pick_file`, `Tx::pick_files`, `Tx::pick_save_file`)**:
   - Handle-based dialogs launch `ACTION_OPEN_DOCUMENT` (single or multi-select with filter extensions mapped to MIME types) or `ACTION_CREATE_DOCUMENT` (with the suggested file name).
   - Picked `content://` URIs are wrapped in `FileHandle::from_provider` backed by `ContentResolver.openFileDescriptor(..).detachFd()`, streaming directly through `std::fs::File` without copying into app cache.
   - Path-based dialogs (`open_file`, `open_files`, `save_file`, `open_folder`) are refused with a `FileDialogError`. Embedding hosts with their own `Activity` set `RuneView.onDocumentPick` and hand the result back via `onDocumentPickActivityResult` or `deliverDocumentPick`.
+- **Photo picker (`Tx::pick_photos`)**:
+  - Uses `MediaStore.ACTION_PICK_IMAGES` on API 33+ and Android 11–12 with R extension version 2+ (requesting ordered multi-select on API 35+ / R extension 9+), falling back to `Intent.ACTION_OPEN_DOCUMENT` on older devices or when the system picker cannot be launched.
+  - `RuneActivity` reserves rotating `startActivityForResult` codes `REQUEST_CODE_PHOTO_PICK` (`0x5260..=0x5267`, 8 slots) and retains pending picks across configuration changes. Picked `content://` URIs arrive as read-only `FileHandle`s in selection order with metadata from `ContentResolver`. Embedding hosts can set `RuneView.onPhotoPick` (falling back to `onDocumentPick` when unset) and forward results via `onPhotoPickActivityResult` or `deliverPhotoPickResult`.
 - **User-presence / biometric prompt (`Tx::request_user_presence`)**:
   - AndroidX-free host helper (`RuneUserPresence`) wired automatically by `RuneActivity`:
     - **API 30+**: `BiometricPrompt` with `setAllowedAuthenticators(BIOMETRIC_STRONG | DEVICE_CREDENTIAL)` when `allow_device_credential` is `true` (omitting `setNegativeButton`, which Android rejects alongside device credentials), or `BIOMETRIC_STRONG` plus `setNegativeButton` otherwise.
@@ -109,7 +116,7 @@ debug = "line-tables-only"
 debug = false
 ```
 
-That drops DWARF from dependencies (`rune`, `wgpu`, `parley`, …) to shrink `target/` and speed up linking while keeping app-crate `file:line` tables for host symbolication (and `core::panic::Location` panic file/line strings, `.symtab` function names, `debug_assert!`, and logcat remain intact).
+That drops DWARF from dependencies (`rune`, `wgpu`, `harfrust`, …) to shrink `target/` and speed up linking while keeping app-crate `file:line` tables for host symbolication (and `core::panic::Location` panic file/line strings, `.symtab` function names, `debug_assert!`, and logcat remain intact).
 
 #### Opt-in compact packaging flags
 
@@ -163,7 +170,9 @@ pub fn start() {
 rune::android_main!(start);
 ```
 
-Include `crates/rune/android/src/main/java` in your Android project and declare `dev.rune.RuneActivity` with `android:theme="@android:style/Theme.DeviceDefault.NoActionBar"` (avoiding a title bar on the starting window; `RuneActivity` also requests `Window.FEATURE_NO_TITLE`), `<meta-data android:name="dev.rune.lib_name" android:value="your_crate" />`, and `android:windowSoftInputMode="adjustNothing"`.
+Include `crates/rune/android/src/main/java` in your Android project and declare `dev.rune.RuneActivity` with `android:theme="@android:style/Theme.DeviceDefault.NoActionBar"` (avoiding a title bar on the starting window; `RuneActivity` also requests `Window.FEATURE_NO_TITLE`), `android:hardwareAccelerated="false"` on the `<activity>` element (not on `<application>`), `<meta-data android:name="dev.rune.lib_name" android:value="your_crate" />`, and `android:windowSoftInputMode="adjustNothing"`.
+
+`RuneView` renders into its own GPU-backed `SurfaceView` `ANativeWindow`, so `RuneActivity`'s `ViewRootImpl` does not need `ThreadedRenderer` (`hwui`). Disabling View hardware acceleration on `<activity>` (leaving `<application>` hardware-accelerated) avoids triple-buffering `ViewRootImpl`'s full-screen `BLASTBufferQueue` during IME insets animations; Android allows enabling hardware acceleration per `Window` at runtime, not disabling it. If your activity embeds hardware-only Android views (`WebView`, `TextureView`, or map views) in the same activity window, omit `android:hardwareAccelerated="false"`, or keep it on the activity and set `WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED` on a `Dialog`'s `window` before calling `show()`.
 
 `RuneActivity` automatically retains the live Rust runtime across Activity configuration-change recreations (rotation, locale, `fontScale`, dark mode, or multi-window resize) without re-running `AppSpec::init`, preserving open pages, scroll offsets, focus, and text input while releasing the destroyed `Activity` and `RuneView`, and syncs Android 13+ per-app `LocaleManager.getApplicationLocales()` merged ahead of `Configuration.locales` into `rune::system_languages()`, `rune_i18n::system_languages()`, and `Cx::locale()`. Adding `android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden|navigation|density|fontScale|locale|layoutDirection"` to your `<activity>` declaration is still recommended as an optimization to avoid Activity recreation overhead on common changes.
 
@@ -175,6 +184,7 @@ Register `App::on_open_url` in Rust and add an `ACTION_VIEW` `<intent-filter>` t
 <activity
     android:name="dev.rune.RuneActivity"
     android:exported="true"
+    android:hardwareAccelerated="false"
     android:launchMode="singleTask"
     android:windowSoftInputMode="adjustNothing">
     <meta-data
@@ -224,6 +234,95 @@ Register `App::on_share` in Rust and add `ACTION_SEND` and/or `ACTION_SEND_MULTI
 - **Embedded hosts**: activities hosting `RuneView` directly can call `runeView.handleShareIntent(intent)` in `onCreate` (when `savedInstanceState == null`) and in `onNewIntent`.
 - **Testing**: `adb shell am start -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT hi <pkg>/dev.rune.RuneActivity`.
 
+### Home screen widgets (`AppWidgetProvider`)
+
+Android home screen widgets render inside the launcher process as `RemoteViews` rather than an in-process GPU `SurfaceView`, and launcher broadcasts can wake your process while no `Activity` or Rune `Runtime` is running. Keep widget rendering in a small, app-owned Kotlin `AppWidgetProvider` bundled with your app via `[android]` `sources = ["android/src"]` and `res = "android/res"` in `rune.toml` (or `[package.metadata.rune.android]` in `Cargo.toml`) so widget updates never load your Rust `.so` on a cold broadcast, and trigger refreshes from Rust through `rune::android::request_widget_update` (and `rune::android::notify_widget_view_data_changed` for collection widgets).
+
+1. **Write an atomic snapshot off the UI thread and trigger a refresh from Rust**: write JSON (or another compact snapshot) to a temporary file inside `rune::android::files_dir()` inside `rune::task::spawn`, atomically replace the live snapshot with `std::fs::rename`, and call `rune::android::request_widget_update`:
+
+```rust,ignore
+#[cfg(target_os = "android")]
+fn publish_inbox_widget(unread: u32, headline: String) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
+
+    let _ = rune::task::spawn("widget-snapshot", move || {
+        let Some(dir) = rune::android::files_dir() else { return };
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!("widget_snapshot.{}.{}.tmp", std::process::id(), seq));
+        let dst = dir.join("widget_snapshot.json");
+        let payload = serde_json::json!({ "unread": unread, "headline": headline }).to_string();
+        if std::fs::write(&tmp, payload).is_ok() && std::fs::rename(&tmp, &dst).is_ok() {
+            let _ = rune::android::request_widget_update(".InboxWidgetProvider");
+            // For ListView / GridView / StackView widgets, pass the generated R.id.* value:
+            // let _ = rune::android::notify_widget_view_data_changed(".InboxWidgetProvider", list_view_id);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    });
+}
+```
+
+2. **Read the snapshot in Kotlin without `System.loadLibrary` and deep-link taps into `RuneActivity`**: place your provider under `android/src/.../InboxWidgetProvider.kt` and your layout/provider XML under `android/res/layout/widget_inbox.xml` and `android/res/xml/inbox_widget_info.xml`:
+
+```kotlin
+package com.example.myapp
+
+import android.app.PendingIntent
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProvider
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.widget.RemoteViews
+import dev.rune.RuneActivity
+import java.io.File
+import org.json.JSONObject
+
+class InboxWidgetProvider : AppWidgetProvider() {
+    override fun onUpdate(context: Context, manager: AppWidgetManager, appWidgetIds: IntArray) {
+        val snapshot = File(context.filesDir, "widget_snapshot.json")
+        val json = runCatching { JSONObject(snapshot.readText()) }.getOrNull()
+        val unread = json?.optInt("unread", 0) ?: 0
+        val headline = json?.optString("headline", "No new messages") ?: "No new messages"
+
+        val openIntent = Intent(Intent.ACTION_VIEW, Uri.parse("myapp://inbox/42"), context, RuneActivity::class.java)
+        val pending = PendingIntent.getActivity(
+            context,
+            0,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        for (id in appWidgetIds) {
+            val views = RemoteViews(context.packageName, R.layout.widget_inbox)
+            views.setTextViewText(R.id.widget_unread, unread.toString())
+            views.setTextViewText(R.id.widget_headline, headline)
+            views.setOnClickPendingIntent(R.id.widget_root, pending)
+            manager.updateAppWidget(id, views)
+        }
+    }
+}
+```
+
+3. **Register the `<receiver>` in `AndroidManifest.xml` and handle the tap in `App::on_open_url`**: declare the provider inside `<application>` and add the matching `<intent-filter>` (such as `<data android:scheme="myapp" />`) on `dev.rune.RuneActivity` as shown in [Incoming links](#incoming-links-appon_open_url-and-intent-filter):
+
+```xml
+<receiver
+    android:name=".InboxWidgetProvider"
+    android:exported="false">
+    <intent-filter>
+        <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+    </intent-filter>
+    <meta-data
+        android:name="android.appwidget.provider"
+        android:resource="@xml/inbox_widget_info" />
+</receiver>
+```
+
+- **Thread safety & no-op behavior**: `request_widget_update` and `notify_widget_view_data_changed` use a process-wide cached `RuneAppWidget` bridge initialized on the UI thread inside `RuneView`, so background `rune::task::spawn` calls never run `FindClass` on a worker thread. Both return `false` cleanly if no widget instances are pinned, the provider class name is invalid, or `RuneView` has not initialized yet.
+- **No AndroidX required**: the pattern uses only framework `android.appwidget.*` APIs and works directly with `rune android build` (`sources = ["android/src"]`, `res = "android/res"`).
+
 ### Clipboard image copy (`RuneClipboardProvider`)
 
 Plain text, HTML, sensitive secret copy, and image paste work out of the box. To also allow `Tx::copy_image` and rich image copies on Android, declare `dev.rune.RuneClipboardProvider` inside `<application>` in your `AndroidManifest.xml` (unexported, with temporary URI grants enabled so only the pasting app can read the image):
@@ -237,6 +336,22 @@ Plain text, HTML, sensitive secret copy, and image paste work out of the box. To
 ```
 
 When packaging directly with `aapt2` without Gradle, substitute your manifest `package` name for `${applicationId}` (for example `dev.rune.hello.rune.clipboard`). Apps that omit the `<provider>` entry receive `CopyImageError::Failed` on image copy without crashing or modifying the existing clipboard.
+
+### Outgoing file sharing (`RuneShareProvider`)
+
+Sharing text and URLs via `Tx::share` works out of the box. Selecting a target reports `Ok(Some(component))` (the target `ComponentName`'s flattened short string); dismissing the sheet, picking an in-sheet action such as Copy, or sharing from an embedded `RuneView` without `onShare` wired reports `Ok(None)`.
+
+To also share local files on Android, declare `dev.rune.RuneShareProvider` inside `<application>` in your `AndroidManifest.xml` (unexported, with temporary read URI grants enabled):
+
+```xml
+<provider
+    android:name="dev.rune.RuneShareProvider"
+    android:authorities="${applicationId}.rune.share"
+    android:exported="false"
+    android:grantUriPermissions="true" />
+```
+
+When packaging directly with `aapt2` without Gradle, substitute your manifest `package` name for `${applicationId}` (for example `dev.rune.hello.rune.share`). `RuneShareProvider` exposes files read-only (`mode == "r"`) behind opaque 128-bit random tokens in a bounded 512-entry FIFO table, keeping entries past `onActivityResult` so receiving apps can finish reading streams. Apps that omit the `<provider>` entry receive `ShareError::Failed` when sharing files without crashing.
 
 ### Biometric authentication (`USE_BIOMETRIC`)
 
@@ -312,6 +427,7 @@ Rune forwards hardware D-pad and TV remote keys from `RuneView` into its focus s
     <activity
         android:name="dev.rune.RuneActivity"
         android:exported="true"
+        android:hardwareAccelerated="false"
         android:windowSoftInputMode="adjustNothing">
         <meta-data android:name="dev.rune.lib_name" android:value="your_crate" />
         <intent-filter>

@@ -161,7 +161,7 @@ fn rect_classification_distinguishes_opaque_flat_fast_and_general_uber() {
     for (label, inst) in general_cases {
         assert!(!is_opaque_flat_rect(&inst), "{label} must NOT be opaque flat");
         assert!(!is_fast_rect(&inst), "{label} must NOT be rect_fast");
-        if inst.params[1] == KIND_RECT {
+        if inst.kind() == Some(crate::render::Kind::Rect) {
             let area = inst.rect[2] * inst.rect[3];
             let expected = if inst.rect[2] > 0.0 && inst.rect[3] > 0.0 && area >= LARGE_IMAGE_MIN_AREA {
                 RunKind::RectLarge
@@ -352,14 +352,15 @@ fn prepare_rebatches_on_rect_opaque_fast_and_general_transitions() {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn build_rect_pinned_slots(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     renderer: &super::Renderer,
-    format: wgpu::TextureFormat,
-) -> Vec<Option<wgpu::RenderPipeline>> {
-    let compile_pipe = |wgsl: &str, label: &str, blend: Option<wgpu::BlendState>| {
-        let shader = super::dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    format: rune_gpu::TextureFormat,
+) -> Vec<Option<rune_gpu::RenderPipeline>> {
+    crate::gpu::register_wgsl_compiler();
+    let compile_pipe = |wgsl: &str, label: &str, blend: Option<rune_gpu::BlendState>| {
+        let shader = super::dxbc::Shaders::one(device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some(label),
-            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+            source: rune_gpu::ShaderSource::Wgsl(wgsl.into()),
         }));
         super::Renderer::pipeline_with_blend(
             device,
@@ -386,7 +387,7 @@ fn build_rect_pinned_slots(
         "test pinned rect fast",
         Some(super::blend_state(super::Blend::SourceOver)),
     );
-    let mut slots: Vec<Option<wgpu::RenderPipeline>> =
+    let mut slots: Vec<Option<rune_gpu::RenderPipeline>> =
         (0..super::variant::PINNED_SLOTS).map(|_| None).collect();
     slots[super::variant::PINNED_SLOT_RECT] = Some(pinned_rect);
     slots[super::variant::PINNED_SLOT_RECT_OPAQUE] = Some(pinned_opaque);
@@ -402,18 +403,18 @@ fn rect_opaque_and_rect_fast_match_uber_shader_across_formats() {
     let (w, h) = (192u32, 160u32);
 
     let formats = [
-        wgpu::TextureFormat::Rgba8Unorm,
-        wgpu::TextureFormat::Rgba8UnormSrgb,
-        wgpu::TextureFormat::Bgra8Unorm,
-        wgpu::TextureFormat::Bgra8UnormSrgb,
-        wgpu::TextureFormat::Rgba16Float,
+        rune_gpu::TextureFormat::Rgba8Unorm,
+        rune_gpu::TextureFormat::Rgba8UnormSrgb,
+        rune_gpu::TextureFormat::Bgra8Unorm,
+        rune_gpu::TextureFormat::Bgra8UnormSrgb,
+        rune_gpu::TextureFormat::Rgba16Float,
     ];
 
     let mut round_clip_fade = [0u32; 4];
     round_clip_fade[3] = super::pack_clip_radii([140.0, 110.0, 184.0, 152.0], [10.0; 4]);
 
     for format in formats {
-        let is_hdr = format == wgpu::TextureFormat::Rgba16Float;
+        let is_hdr = format == rune_gpu::TextureFormat::Rgba16Float;
         let hdr_fill = if is_hdr { [1.5, 0.35, 2.0, 1.0] } else { [0.92, 0.35, 0.18, 1.0] };
         let instances = vec![
             // 0: Full-viewport integer opaque flat background (RectOpaqueFlatLarge, blend: None).
@@ -599,20 +600,20 @@ fn rect_opaque_disables_under_shrunk_and_caller_scaled_viewports() {
         let draw_caller = |r: &super::Renderer| {
             let mut enc = device.create_command_encoder(&Default::default());
             {
-                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                     label: Some("caller-scaled-viewport"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                         view: &caller_target.view,
                         depth_slice: None,
                         resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                        ops: rune_gpu::Operations {
+                            load: rune_gpu::LoadOp::Clear(rune_gpu::Color {
                                 r: clear[0] as f64,
                                 g: clear[1] as f64,
                                 b: clear[2] as f64,
                                 a: clear[3] as f64,
                             }),
-                            store: wgpu::StoreOp::Store,
+                            store: rune_gpu::StoreOp::Store,
                         },
                     })],
                     depth_stencil_attachment: None,
@@ -682,6 +683,11 @@ fn rect_opaque_disables_on_fractional_and_scaled_pose_only_projections() {
         scissor_px: [0, 24, w, h - 48],
         chrome_count: 0,
         chrome: [rune_present::PoseChromeQuad::default(); rune_present::POSE_MAX_CHROME_QUADS],
+        stationary_span_count: 0,
+        stationary_spans: Default::default(),
+        fade_count: 0,
+        fade_quads: rune_present::PosePlan::ZERO_FADE_QUADS,
+        rows_scissor_top_px: 0,
     };
 
     for format in [super::OFFSCREEN_FORMAT, super::OFFSCREEN_FORMAT_LINEAR] {
@@ -747,4 +753,58 @@ fn rect_opaque_disables_on_fractional_and_scaled_pose_only_projections() {
             "{format:?}: shrunk PoseOnly target must match uber raw readback byte-for-byte",
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_metal_start_pinned_populates_rect_fast_without_validation_errors() {
+    let Some(gpu) = super::Gpu::test_headless() else { return };
+    if !super::metallib::metallib_enabled() || !super::metallib::native(&gpu.device) {
+        return;
+    }
+    let scope = gpu.device.push_error_scope(rune_gpu::ErrorFilter::Validation);
+    let mut classic = super::Renderer::new_classic(&gpu.device, super::OFFSCREEN_FORMAT);
+    classic.start_pinned(&gpu.device);
+    classic.wait_pinned();
+    let classic_pipe = classic
+        .pinned
+        .as_ref()
+        .and_then(|p| p.get(super::variant::PINNED_SLOT_RECT_FAST))
+        .and_then(Option::as_ref)
+        .cloned()
+        .expect("macOS Classic start_pinned must populate PINNED_SLOT_RECT_FAST from builtin_native.metallib");
+
+    let mut classic_reuse = super::Renderer::new_classic(&gpu.device, super::OFFSCREEN_FORMAT);
+    classic_reuse.start_pinned(&gpu.device);
+    classic_reuse.wait_pinned();
+    let reuse_pipe = classic_reuse
+        .pinned
+        .as_ref()
+        .and_then(|p| p.get(super::variant::PINNED_SLOT_RECT_FAST))
+        .and_then(Option::as_ref)
+        .cloned()
+        .expect("second macOS Classic renderer must receive cached PINNED_SLOT_RECT_FAST");
+    assert_eq!(classic_pipe, reuse_pipe, "macOS Classic renderers must share cached PINNED_SLOT_RECT_FAST");
+
+    let mut windfoil = super::Renderer::try_create(&gpu.device, super::OFFSCREEN_FORMAT, false)
+        .expect("windfoil renderer");
+    windfoil.start_pinned(&gpu.device);
+    windfoil.wait_pinned();
+    let windfoil_pipe = windfoil
+        .pinned
+        .as_ref()
+        .and_then(|p| p.get(super::variant::PINNED_SLOT_RECT_FAST))
+        .and_then(Option::as_ref)
+        .cloned()
+        .expect("macOS Windfoil start_pinned must populate PINNED_SLOT_RECT_FAST from builtin_native.metallib");
+    if matches!(windfoil.uber, super::variant::Uber::Windfoil { .. }) {
+        assert_ne!(
+            classic_pipe, windfoil_pipe,
+            "Classic and Windfoil pinned entries must not collide in DevicePipelineCache",
+        );
+    }
+    assert!(
+        rune_core::task::block_on(scope.pop()).is_none(),
+        "macOS PINNED_SLOT_RECT_FAST creation must emit zero Metal validation errors",
+    );
 }

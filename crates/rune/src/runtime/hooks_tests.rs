@@ -795,6 +795,9 @@ fn virtual_constructors_register_virtual_hook_and_mount_window_identically() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn overlay_constructors_register_overlay_hook_and_drain_pending_overlays() {
+    use crate::overlay::runtime_hooks::{
+        has_pending_overlays, overlay, overlay_registered, take_pending_overlays,
+    };
     use crate::{App, AppSpec, OverlaySpec};
 
     // Process-global OnceLock may already be populated by sibling tests; verify each entrypoint
@@ -854,4 +857,108 @@ fn overlay_constructors_register_overlay_hook_and_drain_pending_overlays() {
         overlay().is_some() && app.overlays.len() == 1,
         "App::overlay must leave OVERLAY_HOOK registered and enqueue the overlay host"
     );
+}
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "invoked in a fresh child process by plain_text_runtime_frame_does_not_register_shell_hooks"]
+fn plain_text_runtime_frame_shell_hooks_child() {
+    use crate::{App, AppSpec, text};
+
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| el().size(200.0, 80.0).child(text("Hello")),
+        (200.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let app = App::new(AppSpec::new("plain", (200.0, 80.0), || (), |_, _| text("Hello")));
+    let wake = Arc::new(|| {});
+    let mut client = crate::clipboard::Client::default();
+    client.connect(wake.clone());
+    client.flush_core(rt.core_mut());
+    assert!(!client.receive_core(rt.core_mut()));
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    let mut popup = crate::popup_menu::Presenter::new(wake.clone());
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    let mut file_dialog = crate::file_dialog::Presenter::new(wake.clone());
+    let mut menus = crate::native_menu::MenuGuard::attach(&app.shared, true);
+    let shortcuts = crate::shortcuts::Guard::attach(&app.shared, wake.clone(), true, false);
+    menus.drain();
+    shortcuts.drain();
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert!(!file_dialog.answer_core(rt.core_mut()));
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert!(!crate::share::show_in_window(rt.core_mut(), None, || wake.clone()));
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    drop((popup.dismiss(), file_dialog));
+    drop((menus, shortcuts));
+
+    assert!(!crate::clipboard::clipboard_hook_registered(), "plain text frame must not register CLIPBOARD_HOOK");
+    assert!(!crate::clipboard::watch::clipboard_watch_hook_registered(), "plain text frame must not register CLIPBOARD_WATCH_HOOK");
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert!(!crate::popup_menu::popup_menu_hook_registered(), "plain text frame must not register POPUP_MENU_HOOK");
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert!(!crate::file_dialog::file_dialog_hook_registered(), "plain text frame must not register FILE_DIALOG_HOOK");
+    assert!(!crate::native_menu::native_menu_hook_registered(), "plain text frame must not register NATIVE_MENU_HOOK");
+    assert!(!crate::shortcuts::shortcuts_hook_registered(), "plain text frame must not register SHORTCUTS_HOOK");
+    assert!(!share_registered(), "plain text frame must not register SHARE_HOOK");
+    assert!(!user_presence_registered(), "plain text frame must not register USER_PRESENCE_HOOK");
+    assert!(!crate::drag_out::drag_out_hook_registered(), "plain text frame must not register DRAG_OUT_HOOK");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn plain_text_runtime_frame_does_not_register_shell_hooks() {
+    let exe = std::env::current_exe().expect("test binary path");
+    let out = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "runtime::hooks::tests::plain_text_runtime_frame_shell_hooks_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .expect("spawn isolated hook probe");
+    assert!(
+        out.status.success(),
+        "isolated shell-hook non-registration check failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[test]
+fn shell_service_builders_and_tx_apis_register_hooks() {
+    use crate::{
+        AboutPanel, App, AppSpec, FileDialogs, MenuItem, PhotoPickerOptions, Share,
+        UserPresenceOptions,
+    };
+
+    let app = App::new(AppSpec::new("shell-hooks", (120.0, 80.0), || (), |_, _| el()))
+        .on_clipboard_change(|_, _| {})
+        .menu_item(MenuItem::new("Refresh", |_, _| {}))
+        .global_shortcut("ctrl+shift+k", |_, _| {});
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(crate::clipboard::watch::clipboard_watch_hook_registered(), "App::on_clipboard_change must register CLIPBOARD_WATCH_HOOK");
+    let _ = AboutPanel::new();
+    let _ = app.handle().take_menu_errors();
+    let _ = app.handle().take_shortcut_errors();
+    assert!(crate::native_menu::native_menu_hook_registered(), "App::menu_item / MenuItem must register NATIVE_MENU_HOOK");
+    assert!(crate::shortcuts::shortcuts_hook_registered(), "App::global_shortcut must register SHORTCUTS_HOOK");
+
+    let _ = FileDialogs::scripted([]);
+    let _ = PhotoPickerOptions::new();
+    let mut rt = Runtime::new((), |_: &(), _: &mut Cx<()>| el().key("root").size(80.0, 40.0), (80.0, 40.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| {
+        tx.share(Share::new().text("hello"), "root", |_: &mut (), _, _| {});
+        tx.request_user_presence(UserPresenceOptions::new("Unlock"), |_: &mut (), _, _| {});
+        tx.pick_photos(PhotoPickerOptions::new(), |_: &mut (), _, _| {});
+    });
+    assert!(share_registered(), "Share::new / Tx::share must register SHARE_HOOK");
+    assert!(user_presence_registered(), "UserPresenceOptions / Tx::request_user_presence must register USER_PRESENCE_HOOK");
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert!(crate::file_dialog::file_dialog_hook_registered(), "FileDialogs::scripted / Tx::pick_photos must register FILE_DIALOG_HOOK");
 }

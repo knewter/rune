@@ -6,7 +6,7 @@ fn reading(i: usize, k: u64) -> String {
 fn glyph_rects_bits(instances: &[crate::render::Instance]) -> Vec<[u32; 4]> {
     instances
         .iter()
-        .filter(|inst| inst.params[1] == crate::render::KIND_GLYPH)
+        .filter(|inst| inst.kind() == Some(crate::render::Kind::Glyph))
         .map(|inst| inst.rect.map(f32::to_bits))
         .collect()
 }
@@ -14,7 +14,7 @@ fn glyph_rects_bits(instances: &[crate::render::Instance]) -> Vec<[u32; 4]> {
 fn glyph_uvs_bits(instances: &[crate::render::Instance]) -> Vec<[u32; 4]> {
     instances
         .iter()
-        .filter(|inst| inst.params[1] == crate::render::KIND_GLYPH)
+        .filter(|inst| inst.kind() == Some(crate::render::Kind::Glyph))
         .map(|inst| inst.uv.map(f32::to_bits))
         .collect()
 }
@@ -224,7 +224,7 @@ fn tabular_live_text_handles_fallback_transitions_selectable_a11y_and_font_switc
         // Selectable tabular LiveText must expose identical AccessKit TextRun geometry & value.
         let a11y_live = rt.accessibility_tree();
         let a11y_ref = fresh.accessibility_tree();
-        let run_of = |tree: &accesskit::TreeUpdate| {
+        let run_of = |tree: &rune_a11y::TreeUpdate| {
             let sel = &tree.nodes.iter().find(|(_, n)| n.author_id() == Some("sel")).unwrap().1;
             let child_id = sel.children()[0];
             let run = &tree.nodes.iter().find(|(id, _)| *id == child_id).unwrap().1;
@@ -371,7 +371,7 @@ fn live_text_preserves_dynamic_element_font_features_across_ticks() {
     let span_right = |instances: &[crate::render::Instance]| -> f32 {
         instances
             .iter()
-            .filter(|inst| inst.params[1] == crate::render::KIND_GLYPH)
+            .filter(|inst| inst.kind() == Some(crate::render::Kind::Glyph))
             .map(|inst| inst.rect[0] + inst.rect[2])
             .fold(0.0_f32, f32::max)
     };

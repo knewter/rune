@@ -1,0 +1,89 @@
+[package]
+name = "rune-window"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "First-party windowing foundation for Rune: DPI geometry, cursors, icons, keyboard and scancode tables, window and event types, platform extension traits, and backend contracts."
+
+[features]
+default = []
+macos = []
+# macOS: opt-in non-public AppKit/CoreGraphics APIs and `HIServices.framework` cursor assets
+# (private `NSCursor` resize/help/zoom/busy selectors, `HIServices` cursor PDFs,
+# `CGSMainConnectionID` / `CGSSetWindowBackgroundBlurRadius` for `Window::set_blur`, and
+# `-[NSView _wantsKeyDownForEvent:]`). Private API: App Store review may reject an app built
+# with it. Off by default: none of those symbol names or resource paths are compiled in;
+# `cursor_from_icon` uses public `NSCursor` APIs (including macOS 15+
+# `frameResizeCursorFromPosition:inDirections:` with public fallbacks on older macOS),
+# `Window::set_blur` is a no-op, and keyboard events arrive via public `NSResponder`.
+apple-private-apis = []
+windows = ["dep:rune-win32"]
+# Full Wayland backend: 8 core desktop protocols plus 6 extended protocols
+# (`xdg-toplevel-icon-v1`, `text-input-unstable-v3`, `pointer-warp-v1`,
+# `pointer-constraints-unstable-v1`, `pointer-gestures-unstable-v1`, and
+# `relative-pointer-unstable-v1`). Implies `wayland-core` and `wayland-full`.
+wayland = ["wayland-core", "wayland-full"]
+# Minimal Wayland backend backed by `rune-wayland/wayland-core` (8 core desktop protocols / 38
+# interfaces); omits the 6 extended protocols gated behind `wayland-full`.
+wayland-core = ["dep:rune-wayland", "rune-wayland/wayland-core"]
+# Additive extended Wayland protocol support (implies `rune-wayland/wayland`). Enabled by `wayland`;
+# omit by selecting `wayland-core` alone for minimal Linux builds.
+wayland-full = ["dep:rune-wayland", "rune-wayland/wayland"]
+wayland-dlopen = ["wayland"]
+x11 = ["dep:rune-x11", "dep:rune-unix", "rune-xkb/x11"]
+web = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys"]
+
+[dependencies]
+raw-window-handle = "0.6"
+rune-alloc = { workspace = true }
+rune-core = { workspace = true }
+
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox"))))'.dependencies]
+libc = { workspace = true }
+rune-unix = { workspace = true, optional = true }
+rune-wayland = { workspace = true, optional = true }
+rune-x11 = { workspace = true, optional = true }
+rune-xkb = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = { workspace = true, optional = true }
+wasm-bindgen = { workspace = true, optional = true }
+web-sys = { workspace = true, optional = true, features = [
+    "CssStyleDeclaration",
+    "Document",
+    "DomRect",
+    "Element",
+    "Event",
+    "EventTarget",
+    "FocusEvent",
+    "HtmlCanvasElement",
+    "HtmlElement",
+    "IntersectionObserver",
+    "IntersectionObserverEntry",
+    "KeyboardEvent",
+    "MediaQueryList",
+    "MouseEvent",
+    "Navigator",
+    "Node",
+    "PageTransitionEvent",
+    "PointerEvent",
+    "ResizeObserver",
+    "ResizeObserverBoxOptions",
+    "ResizeObserverEntry",
+    "ResizeObserverOptions",
+    "ResizeObserverSize",
+    "Screen",
+    "UiEvent",
+    "VisibilityState",
+    "WheelEvent",
+    "Window",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rune-objc = { workspace = true, features = ["app-kit", "core-graphics", "foundation"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rune-win32 = { workspace = true, optional = true }
+
+[lints]
+workspace = true

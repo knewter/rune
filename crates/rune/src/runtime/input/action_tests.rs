@@ -225,7 +225,7 @@ fn headless_input_helpers_set_input_waiting_in_poll() {
     assert!(poll_step(&mut rt), "resolve_file_dialog");
 
     // Accessibility action.
-    assert!(rt.accessibility_action("target", accesskit::Action::Click, None));
+    assert!(rt.accessibility_action("target", rune_a11y::Action::Click, None));
     assert!(poll_step(&mut rt), "accessibility_action");
 
     // Every handler ran with input_waiting == false and input_time == None.
@@ -374,4 +374,610 @@ fn async_clipboard_format_and_subtree_capture_replies_keep_input_and_commit_why_
         0,
         "SubtreeCapture commit must not set CommitWhy::INPUT"
     );
+}
+
+#[test]
+fn action_live_only_takes_precedence_over_retained_only_and_strips_motion() {
+    struct State {
+        region: crate::RetainedRegion,
+        unmounted: crate::RetainedRegion,
+        use_unmounted: bool,
+        presses: usize,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        crate::col()
+            .size(200.0, 80.0)
+            .child(el().key("btn").size(80.0, 32.0).on_press(|s: &mut State, tx: &mut Tx| {
+                s.presses += 1;
+                tx.animated();
+                tx.live_only();
+                if s.use_unmounted {
+                    tx.retained_only(s.unmounted.token());
+                } else {
+                    tx.retained_only(s.region.token());
+                }
+            }))
+            .child(
+                s.region
+                    .view("r", |s: &State, _| {
+                        crate::text(format!("p={}", s.presses)).size(80.0, 20.0)
+                    })
+                    .size(80.0, 20.0),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            region: crate::RetainedRegion::new(),
+            unmounted: crate::RetainedRegion::new(),
+            use_unmounted: false,
+            presses: 0,
+        },
+        view,
+        (200.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.check_live_only(false);
+    rt.frame(0.0);
+    let btn = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("btn"))
+        .expect("btn node")
+        .path
+        .to_string();
+
+    for use_unmounted in [false, true] {
+        rt.state.use_unmounted = use_unmounted;
+        let skips0 = rt.live_only_events();
+        let mut frame_tx = Tx::default();
+        let res = {
+            let (core, mut app) = rt.split_mut();
+            core.run_action(
+                &mut app,
+                super::Action::Press(btn.clone(), PointerButton::Primary, false, None, 1),
+                None,
+                None,
+                &mut frame_tx,
+            )
+        };
+        assert!(!res.ran, "live_only must skip view (unmounted={use_unmounted})");
+        assert!(!res.shared, "live_only must stay unshared (unmounted={use_unmounted})");
+        assert!(!res.retained_only, "live_only must override retained_only (unmounted={use_unmounted})");
+        assert!(!frame_tx.asked_motion, "live_only motion must be stripped before merge");
+        assert_eq!(rt.live_only_events(), skips0 + 1);
+    }
+}
+
+#[test]
+fn bind_path_merged_pointer_and_hover_handlers_meet_retained_only() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct State {
+        region: crate::RetainedRegion,
+        first_retained: bool,
+        second_retained: Rc<Cell<bool>>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let tok_move = s.region.token();
+        let tok_hover = s.region.token();
+        let sec_move = Rc::clone(&s.second_retained);
+        let sec_hover = Rc::clone(&s.second_retained);
+        crate::col()
+            .size(200.0, 100.0)
+            .child(
+                el().key("box")
+                    .size(100.0, 50.0)
+                    .on_pointer_move_local(|s: &mut State, _, tx: &mut Tx| {
+                        if s.first_retained {
+                            tx.retained_only(s.region.token());
+                        }
+                    })
+                    .on_hover_change(|s: &mut State, _, tx: &mut Tx| {
+                        if s.first_retained {
+                            tx.retained_only(s.region.token());
+                        }
+                    })
+                    .bind_path(move |_, patch| {
+                        let tm = tok_move.clone();
+                        let sm = Rc::clone(&sec_move);
+                        patch.on_pointer_move_any(move |_, tx| {
+                            if sm.get() {
+                                tx.retained_only(tm.clone());
+                            }
+                        });
+                        let th = tok_hover.clone();
+                        let sh = Rc::clone(&sec_hover);
+                        patch.on_hover_change_any(move |_, tx| {
+                            if sh.get() {
+                                tx.retained_only(th.clone());
+                            }
+                        });
+                    }),
+            )
+            .child(
+                s.region
+                    .view("r", |_: &State, _| crate::text("ok").size(80.0, 20.0))
+                    .size(80.0, 20.0),
+            )
+    }
+
+    let second = Rc::new(Cell::new(false));
+    let mut rt = Runtime::new(
+        State {
+            region: crate::RetainedRegion::new(),
+            first_retained: false,
+            second_retained: Rc::clone(&second),
+        },
+        view,
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let path = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("box"))
+        .expect("box node")
+        .path
+        .clone();
+
+    for (first, sec, want_retained) in [
+        (true, false, false),
+        (false, true, false),
+        (true, true, true),
+    ] {
+        rt.state.first_retained = first;
+        second.set(sec);
+        let mut tx = Tx::default();
+        let move_res = {
+            let (core, mut app) = rt.split_mut();
+            core.run_action(
+                &mut app,
+                super::Action::PointerMove(path.clone(), crate::PointerEvent::default()),
+                None,
+                None,
+                &mut tx,
+            )
+        };
+        assert_eq!(move_res.retained_only, want_retained, "pointer_move ({first}, {sec})");
+        assert_eq!(move_res.ran, !want_retained, "pointer_move ran ({first}, {sec})");
+
+        let mut tx = Tx::default();
+        let hover_res = {
+            let (core, mut app) = rt.split_mut();
+            core.run_action(
+                &mut app,
+                super::Action::HoverChange(path.clone(), true),
+                None,
+                None,
+                &mut tx,
+            )
+        };
+        assert_eq!(hover_res.retained_only, want_retained, "hover_change ({first}, {sec})");
+        assert_eq!(hover_res.ran, !want_retained, "hover_change ran ({first}, {sec})");
+    }
+}
+
+#[cfg(feature = "text-edit")]
+#[test]
+fn drag_end_chains_flags_after_os_text_move() {
+    struct State {
+        field: crate::TextEdit,
+        region: crate::RetainedRegion,
+        changes: usize,
+        selections: usize,
+        drag_ends: usize,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        crate::col()
+            .size(320.0, 120.0)
+            .child(
+                crate::text_input(&s.field, crate::TextStyle::new(14.0, 400.0).lh(20.0))
+                    .single_line()
+                    .key("a")
+                    .size(280.0, 24.0)
+                    .on_edit(|s: &mut State| &mut s.field)
+                    .on_input_change(|s: &mut State, _| s.changes += 1)
+                    .on_input_selection(|s: &mut State, tx: &mut Tx| {
+                        s.selections += 1;
+                        tx.retained_only(s.region.token());
+                    })
+                    .on_drag_end(|s: &mut State, _, tx: &mut Tx| {
+                        s.drag_ends += 1;
+                        tx.retained_only(s.region.token());
+                    }),
+            )
+            .child(
+                s.region
+                    .view("r", |s: &State, _| {
+                        crate::text(format!("d={}", s.drag_ends)).size(100.0, 20.0)
+                    })
+                    .size(100.0, 20.0),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            field: crate::TextEdit::new("hello world"),
+            region: crate::RetainedRegion::new(),
+            changes: 0,
+            selections: 0,
+            drag_ends: 0,
+        },
+        view,
+        (320.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_os_drag(true);
+    rt.window_focus(true);
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        s.field.focused = true;
+        s.field.set_selection(0, 11);
+    });
+    rt.frame(1.0);
+    let fi = rt
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("a"))
+        .expect("field node");
+    let rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("a"))
+        .expect("field rect")
+        .rect;
+    let mid_y = rect[1] + rect[3] * 0.5;
+    let src_x = (1..200)
+        .map(|dx| rect[0] + dx as f32)
+        .find(|&x| rt.core().point_in_input_selection(fi, x, mid_y).is_some())
+        .expect("point inside selection");
+    rt.pointer_down(src_x, mid_y);
+    rt.pointer_move(360.0, mid_y);
+    let start = rt.take_drag_out().expect("OS text drag-out started");
+
+    let mut move_tx = Tx::default();
+    let res = {
+        let (core, mut app) = rt.split_mut();
+        core.run_action(
+            &mut app,
+            super::Action::DragEnd(start.path.clone().into(), crate::DragOutcome::Moved),
+            None,
+            None,
+            &mut move_tx,
+        )
+    };
+    assert_eq!(rt.state.field.text, "");
+    assert_eq!(rt.state.changes, 1);
+    assert_eq!(rt.state.selections, 1);
+    assert_eq!(rt.state.drag_ends, 1);
+    assert!(res.ran && !res.retained_only, "on_drag_end must not mask OS text deletion");
+
+    let mut copy_tx = Tx::default();
+    let res = {
+        let (core, mut app) = rt.split_mut();
+        core.run_action(
+            &mut app,
+            super::Action::DragEnd(start.path.into(), crate::DragOutcome::Copied),
+            None,
+            None,
+            &mut copy_tx,
+        )
+    };
+    assert_eq!(rt.state.drag_ends, 2);
+    assert!(!res.ran && res.retained_only, "on_drag_end keeps retained_only when no text moved");
+}
+
+#[test]
+fn tx_took_and_declining_input_handlers_retract_retained_only() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let probe_region = crate::RetainedRegion::new();
+    let mut probe = Tx::default();
+    probe.live_only();
+    probe.local_only();
+    probe.retained_only(probe_region.token());
+    assert!(!Tx::took(false, &mut probe));
+    assert!(!probe.live_only && !probe.local_only);
+    assert!(!probe.cold().is_some_and(|c| c.retained_only));
+    probe.retained_only(probe_region.token());
+    assert!(Tx::took(true, &mut probe));
+    assert!(probe.cold().is_some_and(|c| c.retained_only));
+
+    struct State {
+        region: crate::RetainedRegion,
+        root_views: Rc<Cell<usize>>,
+        layer_calls: usize,
+        layer_up_calls: usize,
+        menu_bar_calls: usize,
+        menu_shortcut_calls: usize,
+        inner_key: usize,
+        outer_key_declined: usize,
+        outer_key: usize,
+        inner_back: usize,
+        outer_back: usize,
+        inner_magic: usize,
+        outer_magic: usize,
+        inner_touch: usize,
+        outer_touch: usize,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.root_views.set(s.root_views.get() + 1);
+        crate::col()
+            .size(120.0, 140.0)
+            .child(
+                el().key("outer")
+                    .size(100.0, 100.0)
+                    .key_layer(|s: &mut State, _, tx: &mut Tx| {
+                        s.layer_calls += 1;
+                        tx.retained_only(s.region.token());
+                        false
+                    })
+                    .key_layer_up(|s: &mut State, _, tx: &mut Tx| {
+                        s.layer_up_calls += 1;
+                        tx.retained_only(s.region.token());
+                        false
+                    })
+                    .on_menu_bar_key(|s: &mut State, _, tx: &mut Tx| {
+                        s.menu_bar_calls += 1;
+                        tx.retained_only(s.region.token());
+                        false
+                    })
+                    .on_menu_shortcut(|s: &mut State, _, tx: &mut Tx| {
+                        s.menu_shortcut_calls += 1;
+                        tx.retained_only(s.region.token());
+                        false
+                    })
+                    .on_key(|s: &mut State, _, tx: &mut Tx| {
+                        s.outer_key_declined += 1;
+                        tx.retained_only(s.region.token());
+                        false
+                    })
+                    .chain_on_key(|s: &mut State, _, _| {
+                        s.outer_key += 1;
+                        true
+                    })
+                    .on_back_gesture(|s: &mut State, _, _| {
+                        s.outer_back += 1;
+                        true
+                    })
+                    .on_magic_tap(|s: &mut State, _| {
+                        s.outer_magic += 1;
+                        true
+                    })
+                    .on_touch(|s: &mut State, _, _| {
+                        s.outer_touch += 1;
+                        true
+                    })
+                    .child(
+                        el().key("inner")
+                            .size(100.0, 100.0)
+                            .focusable(true)
+                            .on_key(|s: &mut State, _, tx: &mut Tx| {
+                                s.inner_key += 1;
+                                tx.retained_only(s.region.token());
+                                false
+                            })
+                            .on_back_gesture(|s: &mut State, _, tx: &mut Tx| {
+                                s.inner_back += 1;
+                                tx.retained_only(s.region.token());
+                                false
+                            })
+                            .on_magic_tap(|s: &mut State, tx: &mut Tx| {
+                                s.inner_magic += 1;
+                                tx.retained_only(s.region.token());
+                                false
+                            })
+                            .on_touch(|s: &mut State, _, tx: &mut Tx| {
+                                s.inner_touch += 1;
+                                tx.retained_only(s.region.token());
+                                false
+                            }),
+                    ),
+            )
+            .child(
+                s.region
+                    .view("r", |_: &State, _| crate::text("r").size(80.0, 20.0))
+                    .size(80.0, 20.0),
+            )
+    }
+
+    let root_views = Rc::new(Cell::new(0));
+    let mut rt = Runtime::new(
+        State {
+            region: crate::RetainedRegion::new(),
+            root_views: Rc::clone(&root_views),
+            layer_calls: 0,
+            layer_up_calls: 0,
+            menu_bar_calls: 0,
+            menu_shortcut_calls: 0,
+            inner_key: 0,
+            outer_key_declined: 0,
+            outer_key: 0,
+            inner_back: 0,
+            outer_back: 0,
+            inner_magic: 0,
+            outer_magic: 0,
+            inner_touch: 0,
+            outer_touch: 0,
+        },
+        view,
+        (120.0, 140.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("inner", true));
+    rt.frame(0.0);
+    let outer_idx = rt
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("outer"))
+        .expect("outer node");
+    let down = KeyEvent { key: Key::Down, mods: Mods::default() };
+
+    {
+        let (core, mut app) = rt.split_mut();
+        for kind in 0..4 {
+            let mut tx = Tx::default();
+            let took = match kind {
+                0 => core.run_key_layer(&mut app, outer_idx, &down, &mut tx),
+                1 => core.take_key_layer_up(&mut app, outer_idx, &down, &mut tx, false),
+                2 => core.dispatch_menu_bar_key(&mut app, &down, &mut tx),
+                _ => core.dispatch_menu_shortcut(&mut app, &down, &mut tx, false),
+            };
+            assert!(!took, "declining handler kind {kind} must return false");
+            assert!(
+                !tx.cold().is_some_and(|c| c.retained_only),
+                "declining handler kind {kind} must clear retained_only"
+            );
+        }
+    }
+    assert_eq!(
+        (
+            rt.state.layer_calls,
+            rt.state.layer_up_calls,
+            rt.state.menu_bar_calls,
+            rt.state.menu_shortcut_calls,
+        ),
+        (1, 1, 1, 1)
+    );
+
+    let views0 = root_views.get();
+    rt.key(down);
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.inner_key, rt.state.outer_key_declined, rt.state.outer_key), (1, 1, 1));
+    assert_eq!(root_views.get(), views0 + 1, "declined inner on_key must not suppress root rebuild");
+
+    assert!(rt.back_gesture(crate::BackGestureEvent::Committed));
+    assert_eq!((rt.state.inner_back, rt.state.outer_back), (1, 1));
+    assert!(rt.core().commit.dirty, "declined inner on_back_gesture must not suppress root commit");
+    rt.frame(1.0 / 60.0);
+
+    assert!(rt.perform_magic_tap());
+    assert_eq!((rt.state.inner_magic, rt.state.outer_magic), (1, 1));
+    assert!(rt.core().commit.dirty, "declined inner on_magic_tap must not suppress root commit");
+    rt.frame(1.0 / 60.0);
+
+    let views1 = root_views.get();
+    rt.touch(1, TouchPhase::Started, 20.0, 20.0, 0.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.inner_touch, rt.state.outer_touch), (1, 1));
+    assert_eq!(root_views.get(), views1 + 1, "declined inner on_touch must not suppress root rebuild");
+}
+
+#[test]
+fn continuous_actions_share_node_path_allocation() {
+    use std::borrow::Cow;
+    use std::ops::Range;
+
+    use super::Action;
+    use crate::{GrowthSpec, ScrollSpec, col};
+
+    #[derive(Default)]
+    struct S {
+        moves: usize,
+        visible: Vec<Range<usize>>,
+        drawns: Vec<[f32; 4]>,
+    }
+
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                200,
+                20.0,
+                |_: &S, i| Cow::Owned(format!("r{i}")),
+                |_: &S, _| el().w_full().h(20.0),
+            )
+            .virtual_rows_version(0u32)
+            .on_visible_rows(|s: &mut S, r| {
+                s.visible.push(r);
+                false
+            });
+        let target = el()
+            .key("target")
+            .size(80.0, 20.0)
+            .on_pointer_move_local(|s: &mut S, _, _| s.moves += 1)
+            .on_drawn_layout(|s: &mut S, r| s.drawns.push(r));
+        let spec = ScrollSpec {
+            stick_bottom: false,
+        };
+        let scroll = col()
+            .key("scroll")
+            .size(300.0, 200.0)
+            .scroll(spec)
+            .child(rows);
+        col().size(300.0, 220.0).child(target).child(scroll)
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (300.0, 220.0), Env::new(true, 1.0));
+    assert!((0..240).any(|_| !rt.frame(1.0 / 60.0)));
+    assert_eq!(rt.state.visible, [0..10]);
+    assert_eq!(rt.state.drawns.len(), 1);
+
+    let find = |k| {
+        rt.tree
+            .nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some(k))
+            .unwrap()
+    };
+    let (ti, ri, si) = (find("target"), find("rows"), find("scroll"));
+    let tptr = rt.tree.nodes[ti].path.as_str().as_ptr();
+    let rptr = rt.tree.nodes[ri].path.as_str().as_ptr();
+    let sid = rt.tree.nodes[si].id;
+
+    let (tx, ty) = rt.find("target").unwrap();
+    rt.pointer_move(tx, ty);
+    let q = &rt.frame.queue;
+    let mp = q.iter().find_map(|a| match a {
+        Action::PointerMove(p, _) => Some(p.as_str().as_ptr()),
+        _ => None,
+    });
+    assert_eq!(mp, Some(tptr));
+
+    for off in [20.0, 40.0] {
+        rt.scroll.scrolls.get_mut(&sid).unwrap().offset = off;
+        assert!(rt.core_mut().report_visible_rows());
+    }
+    let vq: Vec<_> = rt
+        .frame
+        .queue
+        .iter()
+        .filter_map(|a| match a {
+            Action::VisibleRows(p, r) => Some((p.as_str().as_ptr(), r.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(vq, [(rptr, 2..12)]);
+
+    let (r1, r2) = ([12.0, 16.0, 80.0, 20.0], [24.0, 16.0, 80.0, 20.0]);
+    for rect in [r1, r2] {
+        rt.paint.drawn[ti] = rect;
+        assert!(rt.core_mut().report_drawn());
+    }
+    let dq: Vec<_> = rt
+        .frame
+        .queue
+        .iter()
+        .filter_map(|a| match a {
+            Action::DrawnLayout(p, r, _) => Some((p.as_str().as_ptr(), *r)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dq, [(tptr, r2)]);
+
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.moves, 1);
+    assert_eq!(rt.state.visible.last(), Some(&(2..12)));
+    assert_eq!(rt.state.drawns.last(), Some(&r2));
 }

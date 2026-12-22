@@ -1,5 +1,7 @@
 //! Rest-time and active-loop compaction of dormant track and lane arrays.
 
+use core::num::NonZeroU32;
+
 use super::{AnimationStore, Extra, FxMap, MotionEvent, NONE, Pending, TrackId};
 use crate::curve::Curve;
 use crate::layer::Layer;
@@ -8,6 +10,13 @@ fn shrink_vec<T>(v: &mut Vec<T>, floor: usize) {
     let cap = (v.len().saturating_mul(2)).max(floor);
     if v.capacity() > cap {
         v.shrink_to(cap);
+    }
+}
+
+fn shrink_map<K: Eq + core::hash::Hash, V>(m: &mut FxMap<K, V>, floor: usize) {
+    let target = (m.len().saturating_mul(2)).max(floor);
+    if m.capacity() > target.saturating_mul(2) {
+        m.shrink_to(target);
     }
 }
 
@@ -151,9 +160,17 @@ impl AnimationStore {
         (lanes_sparse, extra_sparse, pending_sparse)
     }
 
-    /// Compacts dead lane runs, `extra` layers, and `pending` entries in place while keeping
-    /// every live track index (`t_meta` slot) fixed so external `TrackId` handles held by
-    /// `Choreography`, `PhaseAnimator`, `FrameClock`, or app callers stay valid while animating.
+    fn bump_min_generation(&mut self) -> NonZeroU32 {
+        let max_gen = self.t_meta.iter().fold(self.min_generation, |acc, m| acc.max(m.generation));
+        let next = super::next_generation(max_gen);
+        self.min_generation = next;
+        next
+    }
+
+    /// Compacts dead lane runs, `extra` layers, `pending` entries, sub-clocks, and trailing dead
+    /// `t_meta` slots in place while keeping every live track index fixed so external `TrackId`
+    /// handles held by `Choreography`, `PhaseAnimator`, `FrameClock`, or app callers stay valid
+    /// while animating or holding.
     fn compact_active_lanes(&mut self) {
         let live_tracks = self.index.len();
         let (lanes_sparse, extra_sparse, pending_sparse) = self.lane_slabs_sparse(live_tracks);
@@ -170,20 +187,52 @@ impl AnimationStore {
             }
             packed.install(self);
         }
+        self.compact_clocks();
+        let track_floor = (live_tracks.saturating_mul(2)).max(64);
+        if self.t_meta.capacity() > track_floor {
+            let new_len = self.t_meta.iter().rposition(|m| m.is_alive()).map_or(0, |i| i + 1);
+            if new_len < self.t_meta.len() {
+                self.bump_min_generation();
+                self.t_lane0.truncate(new_len);
+                self.t_n.truncate(new_len);
+                self.t_settle_at.truncate(new_len);
+                self.t_next_due.truncate(new_len);
+                self.t_slot.truncate(new_len);
+                self.t_meta.truncate(new_len);
+                self.t_clock.truncate(new_len);
+                self.t_held.truncate(new_len);
+                self.track_free.retain(|&t| (t as usize) < new_len);
+                shrink_vec(&mut self.t_lane0, 64);
+                shrink_vec(&mut self.t_n, 64);
+                shrink_vec(&mut self.t_settle_at, 64);
+                shrink_vec(&mut self.t_next_due, 64);
+                shrink_vec(&mut self.t_slot, 64);
+                shrink_vec(&mut self.t_meta, 64);
+                shrink_vec(&mut self.t_clock, 64);
+                shrink_vec(&mut self.t_held, 64);
+                shrink_vec(&mut self.track_free, 64);
+            }
+        }
+        shrink_map(&mut self.index, 64);
+        shrink_map(&mut self.node_head, 64);
         shrink_vec(&mut self.active, 64);
         self.shrink_transient();
     }
 
     /// Compacts dormant storage whenever capacity has grown far beyond live count.
     ///
-    /// - While animations are active (`!self.active.is_empty()`), compacts dead lanes, `extra`
-    ///   layers, `pending` segments, and transient buffers without renumbering `t_meta` track
-    ///   slots (preserving every external [`TrackId`]) and returns `None`.
-    /// - Once idle (`self.active.is_empty()`), also compacts `t_meta` track slots, invalidates
-    ///   dead `MotionEvent::Settled` handles, and returns `Some(remap)` so `Scene` can rewrite
-    ///   its cached track handles.
+    /// - While animations are active (`!self.active.is_empty()`) or any live external
+    ///   (`!scene_owned`) track exists, compacts dead lanes, `extra` layers, `pending` segments,
+    ///   sub-clocks, trailing dead track slots, and maps/transient buffers without renumbering
+    ///   live `t_meta` slots (preserving every external [`TrackId`]) and returns `None`.
+    /// - Once idle with only scene-owned tracks, also compacts `t_meta` track slots, bumps
+    ///   `min_generation` past all discarded generations (wrapping `u32::MAX -> 1` to skip `0`, not
+    ///   guaranteeing infinite ABA prevention) and assigns the new generation to relocated tracks,
+    ///   invalidates dead `MotionEvent::Settled` handles, and returns `Some(remap)` so `Scene` can
+    ///   refresh its cached track handles.
     pub(crate) fn compact_with_remap(&mut self) -> Option<Vec<u32>> {
-        if !self.active.is_empty() {
+        let has_external_tracks = self.t_meta.iter().any(|m| m.is_alive() && !m.is_scene_owned());
+        if !self.active.is_empty() || has_external_tracks {
             self.compact_active_lanes();
             return None;
         }
@@ -195,6 +244,7 @@ impl AnimationStore {
             || self.track_free.capacity() > 64
             || extra_sparse
             || pending_sparse
+            || self.clocks_sparse()
             || self.active.capacity() > 64
             || self.touched.capacity() > (self.touched.len().saturating_mul(2)).max(64)
             || self.set_touched.capacity() > (self.set_touched.len().saturating_mul(2)).max(64)
@@ -207,6 +257,7 @@ impl AnimationStore {
         }
 
         if live_tracks == 0 {
+            self.bump_min_generation();
             for ev in self.events.as_mut_slice() {
                 if let MotionEvent::Settled { track, .. } = ev {
                     track.index = NONE;
@@ -243,11 +294,16 @@ impl AnimationStore {
             self.ticked_starts = Vec::new();
             self.index = FxMap::default();
             self.node_head = FxMap::default();
+            debug_assert_eq!(self.prop_mask, 0);
+            debug_assert_eq!(self.prop_counts, [0; 128]);
+            self.prop_counts = [0; 128];
+            self.prop_mask = 0;
             self.events.shrink();
-            shrink_vec(&mut self.clock_free, 16);
+            self.compact_clocks();
             return Some(Vec::new());
         }
 
+        let relocated_gen = self.bump_min_generation();
         let old_len = self.t_meta.len();
         let live_lanes = self.live_lane_count();
         let mut remap = vec![NONE; old_len];
@@ -263,6 +319,8 @@ impl AnimationStore {
         let mut t_held = Vec::with_capacity(live_tracks);
         let mut index = FxMap::with_capacity_and_hasher(live_tracks, Default::default());
         let mut node_head = FxMap::with_capacity_and_hasher(self.node_head.len(), Default::default());
+        let mut prop_counts = [0_u32; 128];
+        let mut prop_mask = 0_u128;
 
         for (old_t, &old) in self.t_meta.iter().enumerate() {
             let mut meta = old;
@@ -270,11 +328,18 @@ impl AnimationStore {
                 continue;
             }
             let new_t = t_meta.len() as u32;
+            if new_t != old_t as u32 {
+                meta.generation = relocated_gen;
+            }
             remap[old_t] = new_t;
             let new_l0 = packed.copy_track(self, old_t);
             let prev_head = node_head.insert(meta.node.0, new_t).unwrap_or(NONE);
             meta.node_next = prev_head;
-            index.insert((meta.node.0, meta.prop.0), new_t);
+            if index.insert((meta.node.0, meta.prop.0), new_t).is_none() {
+                let b = (meta.prop.0 & 127) as usize;
+                prop_counts[b] += 1;
+                prop_mask |= 1_u128 << b;
+            }
             t_lane0.push(new_l0);
             t_n.push(self.t_n[old_t]);
             t_settle_at.push(self.t_settle_at[old_t]);
@@ -293,6 +358,7 @@ impl AnimationStore {
                     return false;
                 }
                 id.index = new_t;
+                id.generation = t_meta[new_t as usize].generation;
                 true
             });
             shrink_vec(ids, 16);
@@ -310,6 +376,7 @@ impl AnimationStore {
                     && self.t_meta[old].generation == track.generation
                 {
                     track.index = new_t;
+                    track.generation = t_meta[new_t as usize].generation;
                 } else {
                     track.index = NONE;
                 }
@@ -327,10 +394,14 @@ impl AnimationStore {
         self.t_held = t_held;
         self.track_free = Vec::new();
         self.active = Vec::new();
+        debug_assert_eq!(prop_counts, self.prop_counts);
+        debug_assert_eq!(prop_mask, self.prop_mask);
         self.index = index;
         self.node_head = node_head;
+        self.prop_counts = prop_counts;
+        self.prop_mask = prop_mask;
         self.events.shrink();
-        shrink_vec(&mut self.clock_free, 16);
+        self.compact_clocks();
         Some(remap)
     }
 }

@@ -40,14 +40,18 @@ pub(crate) enum Effect {
 
 pub(crate) fn step(seq: &mut Seq, state: Pause, event: Event) -> (Pause, Option<Effect>) {
     match (state, event) {
-        (_, Event::Typed { caret, now }) => {
-            let attempt = seq.next();
+        (prev, Event::Typed { caret, now }) => {
             let until = now + PAUSE;
+            if !now.is_finite() || !until.is_finite() {
+                let effect = matches!(prev, Pause::Typing { .. }).then_some(Effect::Redraw);
+                return (Pause::Settled, effect);
+            }
+            let attempt = seq.next();
             (Pause::Typing { attempt, caret, until }, Some(Effect::WakeAt { attempt, at: until }))
         }
         (Pause::Typing { .. }, Event::CaretMoved) => (Pause::Settled, Some(Effect::Redraw)),
         (Pause::Typing { attempt, until, .. }, Event::Tick { attempt: a, now })
-            if attempt == a && now >= until =>
+            if attempt == a && now.is_finite() && now >= until =>
         {
             (Pause::Settled, Some(Effect::Redraw))
         }
@@ -105,7 +109,7 @@ impl Watch {
 pub fn observe(watch: &mut Option<Watch>, path: &str, text: &str, range: (usize, usize), now: f64) -> Option<usize> {
     let hash = {
         use std::hash::{Hash, Hasher};
-        let mut h = rustc_hash::FxHasher::default();
+        let mut h = rune_core::fx::FxHasher::default();
         text.hash(&mut h);
         h.finish()
     };
@@ -151,6 +155,11 @@ pub fn observe(watch: &mut Option<Watch>, path: &str, text: &str, range: (usize,
 #[doc(hidden)]
 pub fn tick(watch: &mut Option<Watch>, now: f64) -> (Option<f64>, bool) {
     let Some(w) = watch else { return (None, false) };
+    let arrived = super::arrivals();
+    let fresh = std::mem::replace(&mut w.seen, arrived) != arrived;
+    if !now.is_finite() {
+        return (None, fresh);
+    }
     let (wake, redraw) = match w.pause {
         Pause::Typing { attempt, .. } => {
             let (next, effect) = step(&mut w.seq, w.pause, Event::Tick { attempt, now });
@@ -175,8 +184,6 @@ pub fn tick(watch: &mut Option<Watch>, now: f64) -> (Option<f64>, bool) {
             (None, false)
         }
     };
-    let arrived = super::arrivals();
-    let fresh = std::mem::replace(&mut w.seen, arrived) != arrived;
     (wake, redraw || fresh)
 }
 
@@ -199,7 +206,7 @@ pub fn state_sig(watch: Option<&Watch>) -> u64 {
     let Some(w) = watch else { return 0 };
     let Some(caret) = waiting(w.pause) else { return 0 };
     use std::hash::{Hash, Hasher};
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     (&w.path, caret).hash(&mut h);
     h.finish().max(1)
 }

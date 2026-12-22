@@ -57,16 +57,28 @@ pub(crate) fn is_software_adapter_name(text: &str) -> bool {
 /// Returns `true` if `info` describes a software/fallback adapter (`DeviceType::Cpu`, which wgpu
 /// maps from WebGPU `GPUAdapterInfo.isFallbackAdapter` and WebGL2 software renderer strings, or
 /// a known software rasterizer name/driver).
-pub(crate) fn is_software_adapter(info: &wgpu::AdapterInfo) -> bool {
-    info.device_type == wgpu::DeviceType::Cpu
+pub(crate) fn is_software_adapter(info: &rune_gpu::AdapterInfo) -> bool {
+    info.device_type == rune_gpu::DeviceType::Cpu
         || is_software_adapter_name(&info.name)
         || is_software_adapter_name(&info.driver)
         || is_software_adapter_name(&info.driver_info)
 }
 
+/// Classifies an attached web GPU adapter into [`crate::RenderTier::HardwareGpu`] or
+/// [`crate::RenderTier::SoftwareGpu`], reusing [`crate::render::render_tier_for_adapter`] while
+/// also catching WebGPU/WebGL2 software rasterizer metadata when a browser omits
+/// `GPUAdapterInfo.isFallbackAdapter`.
+pub(crate) fn render_tier_for_adapter(info: &rune_gpu::AdapterInfo) -> crate::RenderTier {
+    if is_software_adapter(info) {
+        crate::RenderTier::SoftwareGpu
+    } else {
+        crate::render::render_tier_for_adapter(info)
+    }
+}
+
 /// Validates an acquired web adapter against the `reject_software` policy before creating a
 /// device or locking the canvas to a GPU context.
-pub(crate) fn check_adapter(info: &wgpu::AdapterInfo, reject_software: bool) -> Result<(), String> {
+pub(crate) fn check_adapter(info: &rune_gpu::AdapterInfo, reject_software: bool) -> Result<(), String> {
     if reject_software && is_software_adapter(info) {
         let label = if info.name.is_empty() { "fallback" } else { info.name.as_str() };
         return Err(format!("software/fallback GPU adapter rejected ({label})"));
@@ -116,6 +128,35 @@ pub(crate) const fn should_show_error_overlay(ctx: ErrorOverlayContext) -> bool 
         && !ctx.fallback_prevented
         && !hidden_by_fallback
         && !ctx.quitting
+}
+
+/// Where `setup::error_with_options` should mount a `<pre data-rune-error>` element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ErrorOverlayPlacement {
+    /// Embedded island with a live parent node: insert inline before the canvas.
+    Inline,
+    /// Non-embedded full-page app: attach a full-viewport `position: fixed` overlay to `body`.
+    FullPage,
+    /// Embedded island without a mounted canvas/parent: log to `console.error` only so the host
+    /// page is never covered by a full-viewport overlay.
+    ConsoleOnly,
+}
+
+/// Chooses the DOM placement for a default fatal error overlay.
+#[inline]
+pub(crate) const fn error_overlay_placement(
+    embedded: bool,
+    has_parent: bool,
+) -> ErrorOverlayPlacement {
+    if embedded {
+        if has_parent {
+            ErrorOverlayPlacement::Inline
+        } else {
+            ErrorOverlayPlacement::ConsoleOnly
+        }
+    } else {
+        ErrorOverlayPlacement::FullPage
+    }
 }
 
 /// Explicit state machine for bounded WebGPU device-loss re-acquisition under

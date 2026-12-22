@@ -121,6 +121,7 @@ pub fn render_android_manifest(pkg_name: &str) -> Result<String, CliError> {
         <activity
             android:name="dev.rune.RuneActivity"
             android:exported="true"
+            android:hardwareAccelerated="false"
             android:windowSoftInputMode="adjustNothing"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden|navigation|density|fontScale|locale|layoutDirection">
             <meta-data
@@ -134,6 +135,11 @@ pub fn render_android_manifest(pkg_name: &str) -> Result<String, CliError> {
         <provider
             android:name="dev.rune.RuneClipboardProvider"
             android:authorities="{android_pkg}.rune.clipboard"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+        <provider
+            android:name="dev.rune.RuneShareProvider"
+            android:authorities="{android_pkg}.rune.share"
             android:exported="false"
             android:grantUriPermissions="true" />
     </application>
@@ -322,22 +328,26 @@ pub fn render_cargo_toml_with_options(
                     "# Tip: pin a specific `dev` commit with `rev = \"<sha>\"` so builds stay reproducible.\n",
                 );
             }
-            out.push_str(
-                "# Cargo does not inherit [patch.crates-io] from dependencies; keep these on the same URL and rev as `rune`.\n[patch.crates-io]\n",
-            );
-            for patch in patches {
-                writeln!(out, "{patch} = {spec}").ok();
+            if !patches.is_empty() {
+                out.push_str(
+                    "# Cargo does not inherit [patch.crates-io] from dependencies; keep these on the same URL and rev as `rune`.\n[patch.crates-io]\n",
+                );
+                for patch in patches {
+                    writeln!(out, "{patch} = {spec}").ok();
+                }
             }
         }
         RuneSource::LocalPath(root) => {
             let rune_crate = root.join("crates/rune");
             writeln!(out, "rune = {{ path = \"{}\" }}\n", TomlPath(&rune_crate)).ok();
-            out.push_str(
-                "# Cargo does not inherit [patch.crates-io] from dependencies; match Rune's root Cargo.toml.\n[patch.crates-io]\n",
-            );
-            for patch in patches {
-                let vendor = root.join("vendor").join(patch);
-                writeln!(out, "{patch} = {{ path = \"{}\" }}", TomlPath(&vendor)).ok();
+            if !patches.is_empty() {
+                out.push_str(
+                    "# Cargo does not inherit [patch.crates-io] from dependencies; match Rune's root Cargo.toml.\n[patch.crates-io]\n",
+                );
+                for patch in patches {
+                    let vendor = root.join("vendor").join(patch);
+                    writeln!(out, "{patch} = {{ path = \"{}\" }}", TomlPath(&vendor)).ok();
+                }
             }
         }
     }

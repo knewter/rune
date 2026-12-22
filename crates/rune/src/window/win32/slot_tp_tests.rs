@@ -5,10 +5,10 @@ mod win32 {
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
 
-    use windows_sys::Win32::Foundation::{
+    use rune_win32::Win32::Foundation::{
         CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE,
     };
-    use windows_sys::Win32::System::Threading::{
+    use rune_win32::Win32::System::Threading::{
         CreateSemaphoreW, GetCurrentProcess, PTP_WAIT, ReleaseSemaphore,
     };
 
@@ -915,6 +915,26 @@ mod win32 {
         assert_eq!(slot.take_persistent(Some(slow.0)), Take::Draw);
         slot.presented_handle(Some(slow.0));
         assert_eq!(slot.arm_after_present_with_timeout(Some(slow.0), u32::MAX), Take::Later);
+        slot.reset();
+    }
+
+    #[test]
+    fn slot_survives_ten_consecutive_unpresented_drops_at_latency_two() {
+        let (wake, _rx) = ticket_wake();
+        let mut slot = Slot::with_wake(wake);
+        let sem = Semaphore::new(2, 64);
+
+        for _ in 0..10 {
+            assert_eq!(slot.take_persistent(Some(sem.0)), Take::Draw);
+            assert_eq!(slot.state(), SlotState::Claimed);
+        }
+
+        // First take debited 1 of 2 permits; the remaining 9 unpresented cycles reused `Claimed`.
+        slot.presented_handle(Some(sem.0));
+        assert_eq!(slot.arm_after_present(Some(sem.0)), Take::Draw);
+        assert_eq!(slot.take_persistent(Some(sem.0)), Take::Draw);
+        slot.presented_handle(Some(sem.0));
+        assert_eq!(slot.arm_after_present_with_timeout(Some(sem.0), u32::MAX), Take::Later);
         slot.reset();
     }
 }

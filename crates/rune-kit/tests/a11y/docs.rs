@@ -1,7 +1,8 @@
 //! Documents: Markdown's headings, paragraphs, links, lists, tasks, code, quotes and tables,
 //! structured notes, and diagrams, as a reader moves through them.
 
-use rune::accesskit::Action;
+use rune::a11y::Action;
+use rune::rune_json::Value;
 use rune::{Cx, El, col};
 use rune_kit::*;
 
@@ -59,6 +60,54 @@ fn an_in_progress_task_reads_as_a_mixed_checkbox() {
 }
 
 #[test]
+fn task_item_keeps_links_and_nested_lists_navigable_beside_checkbox() {
+    fn view(_: &App, _: &mut Cx<App>) -> El {
+        col().w(600.0).child(
+            Markdown::new("- [ ] Read [the guide](https://example.com/guide)\n  - [x] Subtask\n")
+                .on_link(|s: &mut App, url| s.chosen = Some(url.to_owned()))
+                .on_task(|s: &mut App, _, _, checked| s.on = checked)
+                .build(&kit())
+                .key("doc"),
+        )
+    }
+    let mut rt = mount(App::default(), view);
+    let tree = rt.accessibility_json();
+    let lists = with_role(&tree, "list");
+    let outer_children = lists[0]["children"]
+        .as_array()
+        .expect("outer list children");
+    assert_eq!(outer_children.len(), 1);
+    let item = &outer_children[0];
+    assert_eq!(
+        (item["role"].as_str(), item["position"].as_u64()),
+        (Some("list-item"), Some(1))
+    );
+    let item_children = item["children"].as_array().expect("listitem children");
+    assert_eq!(item_children[0]["role"].as_str(), Some("check-box"));
+    assert!(
+        item_children[0]["children"].is_null(),
+        "checkbox must not swallow item body"
+    );
+    let link = node(item, "https://example.com/guide");
+    assert_eq!(said(link), ("link", "the guide"));
+    assert_eq!(with_role(lists[1], "list-item").len(), 1);
+    assert_eq!(with_role(lists[1], "check-box").len(), 1);
+
+    assert!(act(&mut rt, "https://example.com/guide", Action::Click));
+    assert_eq!(rt.state.chosen.as_deref(), Some("https://example.com/guide"));
+    assert!(
+        !rt.state.on,
+        "clicking a link inside a task item must not toggle the checkbox"
+    );
+    assert!(
+        rt.accessibility_action_by_role("checkbox", "Read the guide", Action::Click, None)
+            .unwrap()
+    );
+    settle(&mut rt);
+    assert!(rt.state.on);
+}
+
+#[test]
 fn markdown_reads_as_a_document() {
     let mut rt = mount(App::default(), markdown);
     let tree = rt.accessibility_json();
@@ -70,7 +119,17 @@ fn markdown_reads_as_a_document() {
     assert!(can(link, "click"));
     let lists = with_role(&tree, "list");
     assert_eq!(lists.len(), 3, "bullets, numbers and tasks are lists");
-    assert_eq!(with_role(lists[0], "check-box").len(), 2, "a task list holds its checkboxes");
+    assert_eq!(
+        with_role(lists[0], "list-item").len(),
+        2,
+        "a task list owns list items"
+    );
+    assert_eq!(
+        with_role(lists[0], "check-box").len(),
+        2,
+        "each task list item holds its checkbox"
+    );
+    assert_eq!(lists[0]["setSize"], 2);
     let items = with_role(lists[1], "list-item");
     // Read through its text, not named from it too (it takes no focus).
     assert_eq!((said(items[0]), items[0]["position"].as_u64()), (("list-item", ""), Some(1)));
@@ -97,8 +156,11 @@ fn markdown_reads_as_a_document() {
 
     assert!(act(&mut rt, "https://example.com/guide", Action::Click));
     assert_eq!(rt.state.chosen.as_deref(), Some("https://example.com/guide"));
-    let docs = with_role(&rt.accessibility_json(), "check-box")[1]["key"].as_str().unwrap().to_owned();
-    assert!(act(&mut rt, &docs, Action::Click));
+    assert!(
+        rt.accessibility_action_by_role("checkbox", "docs", Action::Click, None)
+            .unwrap()
+    );
+    settle(&mut rt);
     assert!(rt.state.on, "a reader's click checks the task");
 }
 
@@ -127,7 +189,7 @@ fn markdown_headings_expose_all_six_a11y_levels() {
         [("One", 1), ("Two", 2), ("Three", 3), ("Four", 4), ("Five", 5), ("Six", 6)],
     );
 
-    let mirror: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).expect("valid a11y_json");
+    let mirror: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&rt.a11y_json()).expect("valid a11y_json").into_array().expect("json array");
     let mirror_headings: Vec<(&str, u64)> = mirror
         .iter()
         .filter(|v| v["k"] == "heading")
@@ -236,14 +298,14 @@ Between
 
     // 6. Web accessibility mirror JSON: ordered lists use g="ol" (with st when start != 1),
     //    unordered & task lists use g="ul", list items use g="li", and no stray marker text appears.
-    let mirror: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).expect("valid a11y_json");
+    let mirror: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&rt.a11y_json()).expect("valid a11y_json").into_array().expect("json array");
     let list_groups: Vec<_> = mirror
         .iter()
         .filter(|v| v["k"] == "group" && matches!(v["g"].as_str(), Some("ol" | "ul")))
         .collect();
     let tags_and_starts: Vec<_> = list_groups
         .iter()
-        .map(|v| (v["g"].as_str().unwrap(), v.get("st").and_then(serde_json::Value::as_u64)))
+        .map(|v| (v["g"].as_str().unwrap(), v.get("st").and_then(rune::rune_json::Value::as_u64)))
         .collect();
     assert_eq!(
         tags_and_starts,
@@ -259,7 +321,7 @@ Between
         "web mirror list tags and starts must match Markdown list semantics: {mirror:?}"
     );
     assert!(
-        mirror.iter().all(|v| !matches!(v.get("t").and_then(serde_json::Value::as_str), Some("1." | "2." | "3." | "4." | "5."))),
+        mirror.iter().all(|v| !matches!(v.get("t").and_then(rune::rune_json::Value::as_str), Some("1." | "2." | "3." | "4." | "5."))),
         "web mirror must not duplicate list-marker strings beside native <ol>"
     );
 
@@ -271,7 +333,7 @@ Between
 ").build(&k).key("md"))
     }
     let rt_ot = mount(App::default(), ordered_task_view);
-    let ot_mirror: Vec<serde_json::Value> = serde_json::from_str(&rt_ot.a11y_json()).expect("valid a11y_json");
+    let ot_mirror: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&rt_ot.a11y_json()).expect("valid a11y_json").into_array().expect("json array");
     let ot_list = ot_mirror.iter().find(|v| v["k"] == "group" && v["g"] == "ol").expect("ordered task list mirrors as <ol>");
     assert_eq!(ot_list.get("st"), None);
     assert_eq!(with_role(&rt_ot.accessibility_json(), "check-box").len(), 2);
@@ -340,11 +402,11 @@ fn selectable_code_line(_: &App, _: &mut Cx<App>) -> El {
 }
 
 /// Every string in `v` (names, values, descriptions), anywhere in the tree.
-fn strings(v: &serde_json::Value, out: &mut Vec<String>) {
+fn strings(v: &Value, out: &mut Vec<String>) {
     match v {
-        serde_json::Value::String(s) => out.push(s.clone()),
-        serde_json::Value::Array(a) => a.iter().for_each(|c| strings(c, out)),
-        serde_json::Value::Object(o) => o.values().for_each(|c| strings(c, out)),
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(a) => a.iter().for_each(|c| strings(c, out)),
+        Value::Object(o) => o.iter().for_each(|(_, c)| strings(c, out)),
         _ => {}
     }
 }

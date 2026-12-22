@@ -2,7 +2,7 @@
 # Run from the app's Cargo workspace. Produces a static, HTTPS-hostable folder.
 set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-usage="usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--size] [--size-report|--report] [--report-json] [--dev] [--watch] [--no-html] [--names] [--dual-gpu] [--webgl-feature FEATURE]"
+usage="usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--opt-level z|s|3|none] [--opt-by brotli|raw] [--size] [--build-std] [--split] [--keep-chunks N] [--size-report|--report] [--report-json] [--dev] [--watch] [--no-html] [--names] [--dual-gpu] [--webgl-feature FEATURE] [--webgl-lto fat|thin]"
 print_help() {
     cat <<EOF
 $usage
@@ -12,9 +12,26 @@ Options:
   --features LIST        Pass --features LIST to cargo build
   --no-default-features  Pass --no-default-features to cargo build
   --out DIR              Output directory (default: target/web)
-  --opt                  Run wasm-opt -Oz (requires binaryen's wasm-opt on PATH)
+  --opt                  Run 1x wasm-opt -Oz and keep it only when it shrinks transfer
+                         size (Brotli-11, or gzip-9 fallback; requires binaryen's
+                         wasm-opt on PATH)
+  --opt-level LEVEL      Force wasm-opt level per build (z, s, 3) or skip (none)
+  --opt-by METRIC        Select optimization metric: brotli trials -Oz/-Os/-O3 and
+                         unoptimized (~3x wasm-opt passes) for smallest Brotli output;
+                         raw runs 1x -Oz and keeps the smaller raw byte count
   --size                 Size-optimized release preset: opt-level=z, fat LTO,
-                         codegen-units=1, panic=abort, plus wasm-opt -Oz when available
+                         codegen-units=1, panic=abort, plus transfer-size-guarded 1x
+                         wasm-opt -Oz and per-file esbuild JS minification when
+                         available on PATH
+  --build-std            Opt-in nightly build: rebuild std from source with
+                         -Z build-std=std,panic_abort,
+                         -Z build-std-features=optimize_for_size,
+                         -Z unstable-options -C panic=immediate-abort, and
+                         -Z location-detail=none (requires nightly rustc + rust-src)
+  --split                Release-only code-split build: --size preset + relocs, rune split,
+                         main-only wasm-bindgen, shared chunk-loader.js, and split-manifest.json
+  --keep-chunks N        Keep up to N previous split builds' content-addressed chunks on disk
+                         when publishing over an existing folder (default: 0; split builds only)
   --size-report, --report
                          Print per-section and per-crate wasm byte breakdown (raw, gzip,
                          and brotli), using twiggy when installed or the built-in parser
@@ -24,10 +41,15 @@ Options:
   --no-html              Do not generate or update index.html
   --names                Keep the wasm function-name section in release builds
   --dual-gpu, --split-webgl
-                         Build slim WebGPU (app) and WebGL2 fallback (app-webgl) variants
-                         with runtime loader.js selection
+                         [deprecated] Compatibility shim emitting app and app-webgl variants
+                         with runtime loader.js selection (composable with --split). The WebGL2
+                         GPU renderer was retired; rune/webgl is a no-op alias and a single
+                         build already falls back to CpuPainter when WebGPU is unavailable.
   --webgl-feature FEATURE
-                         Cargo feature for the WebGL2 variant (default: crate webgl or rune/webgl)
+                         [deprecated] Cargo feature for the app-webgl variant (default: crate
+                         webgl or rune/webgl; no-op since WebGL2 renderer retirement)
+  --webgl-lto fat|thin   [deprecated] LTO mode for the app-webgl variant (default: thin under
+                         --split --dual-gpu)
   -h, --help             Show this help message
 EOF
 }
@@ -40,7 +62,13 @@ shift
 example=
 out=target/web
 opt=false
+opt_level=
+opt_level_explicit=false
+opt_by=
 size=false
+build_std=false
+split=false
+keep_chunks=0
 size_report=false
 report_format=text
 dev=false
@@ -49,6 +77,7 @@ html=true
 names=false
 dual_gpu=false
 webgl_feature=
+webgl_lto=
 # Cargo feature flags for the app's build, as cargo takes them: an app turns off for the web what
 # a browser can't do.
 features=()
@@ -59,7 +88,15 @@ while (($#)); do
         --no-default-features) features+=(--no-default-features); shift ;;
         --out) out=${2:?--out needs a directory}; shift 2 ;;
         --opt) opt=true; shift ;;
+        --opt-level) opt_level=${2:?--opt-level needs a level (z|s|3|none)}; opt_level_explicit=true; shift 2 ;;
+        --opt-level=*) opt_level=${1#--opt-level=}; opt_level_explicit=true; shift ;;
+        --opt-by) opt_by=${2:?--opt-by needs a metric (brotli|raw)}; shift 2 ;;
+        --opt-by=*) opt_by=${1#--opt-by=}; shift ;;
         --size) size=true; shift ;;
+        --build-std) build_std=true; shift ;;
+        --split) split=true; shift ;;
+        --keep-chunks) keep_chunks=${2:?--keep-chunks needs a non-negative integer}; shift 2 ;;
+        --keep-chunks=*) keep_chunks=${1#--keep-chunks=}; shift ;;
         --size-report|--report|--size-report=text|--report=text) size_report=true; shift ;;
         --size-report=json|--report=json|--report-json) size_report=true; report_format=json; shift ;;
         --dev) dev=true; shift ;;
@@ -68,20 +105,94 @@ while (($#)); do
         --names) names=true; shift ;;
         --dual-gpu|--split-webgl) dual_gpu=true; shift ;;
         --webgl-feature) webgl_feature=${2:?--webgl-feature needs a feature name}; shift 2 ;;
+        --webgl-lto) webgl_lto=${2:?--webgl-lto needs fat or thin}; shift 2 ;;
+        --webgl-lto=*) webgl_lto=${1#--webgl-lto=}; shift ;;
         -h|--help) print_help; exit 0 ;;
         *) echo "unknown option: $1" >&2; echo "$usage" >&2; exit 2 ;;
     esac
 done
+if $opt_level_explicit; then
+    case "$opt_level" in
+        z|s|3|none) ;;
+        *) echo "invalid --opt-level: $opt_level (expected z, s, 3, or none)" >&2; exit 2 ;;
+    esac
+fi
+if [[ -n $opt_by && $opt_by != brotli && $opt_by != raw ]]; then
+    echo "invalid --opt-by: $opt_by (expected brotli or raw)" >&2
+    exit 2
+fi
+if [[ -n $opt_by ]] && $opt_level_explicit; then
+    echo "--opt-by $opt_by cannot be combined with --opt-level" >&2
+    exit 2
+fi
+if [[ -n $webgl_lto && $webgl_lto != fat && $webgl_lto != thin ]]; then
+    echo "invalid --webgl-lto: $webgl_lto (expected fat or thin)" >&2
+    exit 2
+fi
+if [[ ! $keep_chunks =~ ^[0-9]+$ ]]; then
+    echo "invalid --keep-chunks: $keep_chunks (expected non-negative integer)" >&2
+    exit 2
+fi
+if $split && $dev; then
+    echo "--split is release-only and cannot be combined with --dev" >&2
+    exit 2
+fi
+if $build_std && $dev; then
+    echo "--build-std is release-only and cannot be combined with --dev" >&2
+    exit 2
+fi
 # Build with the toolchain's own cargo rather than a `cargo` wrapper on PATH, which may run
 # the build on another machine and leave no wasm here. Set CARGO to choose a cargo binary.
 cargo=${CARGO:-$(rustup which cargo 2>/dev/null || command -v cargo)}
+cargo=${cargo%$'\r'}
 # Calling the toolchain's cargo directly skips rustup's proxy, so pin the toolchain for the
 # rustc it runs too: build scripts compile outside the repo, where rust-toolchain.toml can't reach.
 if [[ -z ${RUSTUP_TOOLCHAIN:-} ]] && toolchain=$(rustup show active-toolchain 2>/dev/null); then
+    toolchain=${toolchain%$'\r'}
     export RUSTUP_TOOLCHAIN=${toolchain%% *}
 fi
+build_std_cargo_args=()
+build_std_rustflags=""
+if $build_std; then
+    rustc_bin=${RUSTC:-}
+    if [[ -z $rustc_bin ]]; then
+        cargo_dir=$(dirname -- "$cargo")
+        if [[ -x "$cargo_dir/rustc" ]]; then
+            rustc_bin="$cargo_dir/rustc"
+        else
+            rustc_bin=$(rustup which rustc 2>/dev/null || command -v rustc || true)
+        fi
+    fi
+    rustc_bin=${rustc_bin%$'\r'}
+    if [[ -z $rustc_bin ]]; then
+        echo "error: --build-std requires a nightly rustc (rustc not found on PATH)" >&2
+        exit 2
+    fi
+    rustc_release=$("$rustc_bin" -vV 2>/dev/null | sed -n 's/^release: //p' | tr -d '\r' || true)
+    case "$rustc_release" in
+        *-nightly*) ;;
+        *)
+            echo "error: --build-std requires a nightly rustc (active: ${rustc_release:-unknown}); run with RUSTUP_TOOLCHAIN=nightly or rustup run nightly" >&2
+            exit 2
+            ;;
+    esac
+    rustc_sysroot=$("$rustc_bin" --print sysroot 2>/dev/null | tr -d '\r' || true)
+    if [[ -z $rustc_sysroot || ! -f "$rustc_sysroot/lib/rustlib/src/rust/library/std/Cargo.toml" ]]; then
+        echo "error: --build-std requires the rust-src component (not found under ${rustc_sysroot:-<unknown-sysroot>}/lib/rustlib/src/rust); install it with: rustup component add rust-src --toolchain nightly" >&2
+        exit 2
+    fi
+    # Current nightly rejects `-Z build-std-features=panic_immediate_abort` in
+    # `core/src/panicking.rs`; immediate-abort is selected via `-C panic=immediate-abort`.
+    build_std_cargo_args+=(-Z build-std=std,panic_abort -Z build-std-features=optimize_for_size)
+    build_std_rustflags="-Z unstable-options -C panic=immediate-abort -Z location-detail=none"
+fi
+# Run `python3` and strip CR bytes from text stdout (native Windows Python under Git Bash).
+# Call `python3` directly (not `command python3`) so caller-defined shell functions still apply.
+py_lf() {
+    python3 "$@" | tr -d '\r'
+}
 meta=$("$cargo" metadata --format-version 1 --no-deps)
-selection=$(python3 -c '
+selection=$(py_lf -c '
 import json,sys
 m=json.load(sys.stdin); p=next((p for p in m["packages"] if p["name"]==sys.argv[1]),None)
 if p is None: sys.exit("package is not a workspace member")
@@ -104,8 +215,9 @@ if $dev; then
         --config 'profile.web-dev.package."*".opt-level=1')
     # `"*"` covers only non-members, so name the workspace members this package depends on.
     while IFS= read -r member; do
+        member=${member%$'\r'}
         [[ -n $member ]] && build+=(--config "profile.web-dev.package.\"$member\".opt-level=1")
-    done < <(python3 -c '
+    done < <(py_lf -c '
 import json,sys
 m=json.load(sys.stdin); by={p["name"]:p for p in m["packages"]}
 todo=[sys.argv[1]]; seen=set()
@@ -120,10 +232,16 @@ print("\n".join(sorted(seen - {sys.argv[1]})))
         echo "note: --size ignored with --dev" >&2
         size=false
     fi
+    if $opt_level_explicit || [[ -n $opt_by ]]; then
+        echo "note: --opt-level/--opt-by ignored with --dev" >&2
+        opt_level=
+        opt_level_explicit=false
+        opt_by=
+    fi
 else
     profile=release
     build=(--release)
-    if $size; then
+    if $size || $split; then
         # Size-optimized release preset: smallest wasm at the cost of slower LTO/codegen.
         export CARGO_PROFILE_RELEASE_OPT_LEVEL=${CARGO_PROFILE_RELEASE_OPT_LEVEL:-z} \
             CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO:-fat} \
@@ -143,12 +261,17 @@ else
     # rustc applies the last matching prefix, so the narrower cargo home comes after the home folder.
     export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/home --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
 fi
+has_rune_cli_member=false
+if $split; then
+    has_rune_cli_member=$(py_lf -c 'import json,sys; m=json.load(sys.stdin); print("true" if any(p["name"]=="rune-cli" for p in m["packages"]) else "false")' <<< "$meta")
+    has_rune_cli_member=${has_rune_cli_member%$'\r'}
+fi
 args=(--lib)
 artifact="$target/wasm32-unknown-unknown/$profile/${name//-/_}.wasm"
 if [[ $kind == example ]]; then args=(--example "$name"); artifact="$target/wasm32-unknown-unknown/$profile/examples/$name.wasm"; fi
 if [[ $kind == bin ]]; then args=(--bin "$name"); artifact="$target/wasm32-unknown-unknown/$profile/$name.wasm"; fi
-version=$(python3 -c 'import sys,tomllib; print(next(p["version"] for p in tomllib.load(open(sys.argv[1],"rb"))["package"] if p["name"]=="wasm-bindgen"))' "$root/Cargo.lock")
-if ! command -v wasm-bindgen >/dev/null || [[ $(wasm-bindgen --version) != "wasm-bindgen $version" ]]; then
+version=$(py_lf -c 'import sys,tomllib; print(next(p["version"] for p in tomllib.load(open(sys.argv[1],"rb"))["package"] if p["name"]=="wasm-bindgen"))' "$root/Cargo.lock")
+if ! command -v wasm-bindgen >/dev/null || [[ $(wasm-bindgen --version | tr -d '\r') != "wasm-bindgen $version" ]]; then
     echo "Install the matching CLI: cargo install wasm-bindgen-cli --version $version --locked" >&2
     exit 2
 fi
@@ -156,21 +279,96 @@ marker='<!-- generated by rune web-build.sh: delete this line to keep your own e
 
 file_sha256_16() {
     local hash
-    hash=$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest()[:16])' "$1") || return 1
+    hash=$(py_lf -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest()[:16])' "$1") || return 1
     printf '%s\n' "${hash%$'\r'}"
 }
 
+collect_inline_wasm_probes() {
+    local loader_src=$1 wasm_features_json=${2:-$DEFAULT_WASM_FEATURES_JSON} out_val
+    out_val=$(py_lf - "$loader_src" "$wasm_features_json" <<'PY'
+import json, pathlib, re, sys
+
+src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+features = json.loads(sys.argv[2])
+if not isinstance(features, list):
+    print("null")
+    sys.exit(0)
+block = re.search(r"export const WASM_FEATURE_PROBES = Object\.freeze\(\{([\s\S]*?)\}\);", src)
+if not block:
+    sys.exit(f"missing WASM_FEATURE_PROBES in {sys.argv[1]}")
+probes = {}
+for m in re.finditer(r"'([^']+)':\s*wasmModule\(([\s\S]*?)\)", block.group(1)):
+    probes[m.group(1)] = [int(tok, 0) for tok in re.findall(r"0x[0-9a-fA-F]+|\d+", m.group(2))]
+selected = []
+for feat in features:
+    if not isinstance(feat, str) or feat not in probes:
+        print("null")
+        sys.exit(0)
+    selected.append(probes[feat])
+print(json.dumps(selected, separators=(",", ":")))
+PY
+) || return 1
+    printf '%s\n' "${out_val%$'\r'}"
+}
+
 write_html() {
-    local reload='' import='' load=''
+    local wasm_features_json=${1:-${build_wasm_features:-$DEFAULT_WASM_FEATURES_JSON}}
+    local reload='' import='' load='' preload=''
     if $dual_gpu; then
         if $watch; then
             reload='<script src="reload.js"></script>'
             load="const v = Date.now(); const { bootRune } = await import('./loader.js?v=' + v); await bootRune({ cacheBust: v });"
         else
-            local loader_hash
+            local loader_hash gpu_js_hash gpu_wasm_hash gl_js_hash gl_wasm_hash
+            local chunk_loader_hash='' gpu_manifest_hash='' gl_manifest_hash=''
+            local preload_links preload_map preload_script
             loader_hash=$(file_sha256_16 "$out/loader.js") || return 1
+            gpu_js_hash=$(file_sha256_16 "$out/app.js") || return 1
+            gpu_wasm_hash=$(file_sha256_16 "$out/app_bg.wasm") || return 1
+            gl_js_hash=$(file_sha256_16 "$out/app-webgl.js") || return 1
+            gl_wasm_hash=$(file_sha256_16 "$out/app-webgl_bg.wasm") || return 1
+            preload_links="<link rel=\"modulepreload\" href=\"./loader.js?v=${loader_hash}\">"
+            if $split; then
+                chunk_loader_hash=$(file_sha256_16 "$out/chunk-loader.js") || return 1
+                gpu_manifest_hash=$(file_sha256_16 "$out/split-manifest.json") || return 1
+                gl_manifest_hash=$(file_sha256_16 "$out/split-manifest-webgl.json") || return 1
+                preload_links="${preload_links}
+<link rel=\"modulepreload\" href=\"./chunk-loader.js?v=${chunk_loader_hash}\">"
+                preload_map="{webgpu:{js:'./app.js?v=${gpu_js_hash}',wasm:'./app_bg.wasm?v=${gpu_wasm_hash}',manifest:'./split-manifest.json?v=${gpu_manifest_hash}'},webgl:{js:'./app-webgl.js?v=${gl_js_hash}',wasm:'./app-webgl_bg.wasm?v=${gl_wasm_hash}',manifest:'./split-manifest-webgl.json?v=${gl_manifest_hash}'}}"
+            else
+                preload_map="{webgpu:{js:'./app.js?v=${gpu_js_hash}',wasm:'./app_bg.wasm?v=${gpu_wasm_hash}'},webgl:{js:'./app-webgl.js?v=${gl_js_hash}',wasm:'./app-webgl_bg.wasm?v=${gl_wasm_hash}'}}"
+            fi
+            local wasm_probes_js
+            wasm_probes_js=$(collect_inline_wasm_probes "$script_dir/web-loader.mjs" "$wasm_features_json") || return 1
+            preload_script="<script>(()=>{try{const w=typeof WebAssembly==='object'?WebAssembly:null;if(!w||typeof w.validate!=='function'||typeof w.compile!=='function'||typeof w.instantiate!=='function'||typeof w.Module!=='function')return;const h=[0,97,115,109,1,0,0,0],u=new Uint8Array(h);if(w.validate(u)!==true)return;new w.Module(u);const ps=${wasm_probes_js};if(!Array.isArray(ps))return;for(const p of ps){if(w.validate(new Uint8Array(h.concat(p)))!==true)return;}}catch{return;}let v='';try{const r=(new URLSearchParams(location.search).get('renderer')||'').trim().toLowerCase();if(r==='webgl'||r==='webgl2')v='webgl';else if(r==='webgpu')v='webgpu';}catch{}if(!v){try{if(sessionStorage.getItem('rune:gpu-fallback-webgl')==='1')v='webgl';}catch{}}if(!v){let g;try{g=navigator&&navigator.gpu;}catch{}if(!g||typeof g.requestAdapter!=='function')v='webgl';else{try{const l=localStorage.getItem('rune:last-gpu-variant');if(l==='webgl'||l==='webgpu')v=l;}catch{}if(!v)v='webgpu';}}const m=(${preload_map})[v];const d=document.head||document.documentElement;if(!m||!d)return;const add=(r,href,a)=>{const e=document.createElement('link');e.rel=r;e.href=href;if(a){e.as=a;e.crossOrigin='anonymous';}d.appendChild(e);};add('modulepreload',m.js);add('preload',m.wasm,'fetch');if(m.manifest)add('preload',m.manifest,'fetch');})();</script>"
+            preload="${preload_links}
+${preload_script}"
             import="import { bootRune } from './loader.js?v=${loader_hash}';"
             load="await bootRune();"
+        fi
+    elif $split; then
+        if $watch; then
+            reload='<script src="reload.js"></script>'
+            load="const v = Date.now(); const { createSplitLoader } = await import('./chunk-loader.js?v=' + v); const splitLoader = createSplitLoader({ manifestUrl: './split-manifest.json?v=' + v, cacheBust: v }); const [{ default: init }, mainModule] = await Promise.all([import('./app.js?v=' + v), splitLoader.compileMain('./app_bg.wasm?v=' + v), splitLoader.getManifest()]); const mainExports = await init({ module_or_path: mainModule }); splitLoader.bindMain(mainExports, { mainModule });"
+        else
+            local js_hash wasm_hash chunk_loader_hash manifest_hash
+            js_hash=$(file_sha256_16 "$out/app.js") || return 1
+            wasm_hash=$(file_sha256_16 "$out/app_bg.wasm") || return 1
+            chunk_loader_hash=$(file_sha256_16 "$out/chunk-loader.js") || return 1
+            manifest_hash=$(file_sha256_16 "$out/split-manifest.json") || return 1
+            preload="<link rel=\"modulepreload\" href=\"./app.js?v=${js_hash}\">
+<link rel=\"modulepreload\" href=\"./chunk-loader.js?v=${chunk_loader_hash}\">
+<link rel=\"preload\" as=\"fetch\" href=\"./app_bg.wasm?v=${wasm_hash}\" crossorigin>
+<link rel=\"preload\" as=\"fetch\" href=\"./split-manifest.json?v=${manifest_hash}\" crossorigin>"
+            import="import init from './app.js?v=${js_hash}';
+import { createSplitLoader } from './chunk-loader.js?v=${chunk_loader_hash}';
+const splitLoader = createSplitLoader({ manifestUrl: './split-manifest.json?v=${manifest_hash}' });"
+            load="const [mainModule] = await Promise.all([
+        splitLoader.compileMain('./app_bg.wasm?v=${wasm_hash}'),
+        splitLoader.getManifest(),
+    ]);
+    const mainExports = await init({ module_or_path: mainModule });
+    splitLoader.bindMain(mainExports, { mainModule });"
         fi
     elif $watch; then
         reload='<script src="reload.js"></script>'
@@ -182,7 +380,8 @@ write_html() {
         import="import init from './app.js?v=${js_hash}';"
         load="await init({ module_or_path: './app_bg.wasm?v=${wasm_hash}' });"
     fi
-    cat > "$out/index.html" <<HTML || return 1
+    {
+        cat <<HTML
 <!doctype html>
 $marker
 <html lang="en">
@@ -190,6 +389,11 @@ $marker
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <title>Rune</title>
+HTML
+        if [[ -n $preload ]]; then
+            printf '%s\n' "$preload"
+        fi
+        cat <<HTML
 <style>html,body{margin:0;width:100%;height:100%;overflow:hidden;overscroll-behavior:none;touch-action:pinch-zoom}#status{font:16px system-ui;padding:24px}:focus-visible{outline:2px solid var(--rune-focus,Highlight);outline-offset:2px}</style>
 <main id="status" aria-live="polite">Loading…</main>
 $reload
@@ -205,6 +409,7 @@ try {
 </script>
 </html>
 HTML
+    } > "$out/index.html" || return 1
 }
 
 # Rune's default fonts embed Inter cut to Latin, Greek and Cyrillic text and fetch the full faces from beside
@@ -242,10 +447,10 @@ copy_inter_faces() {
         # the lockfile contains a non-path (git/registry) `rune-text`/`rune-ui-text` or
         # `rune`/`rune-ui` crate; otherwise `cargo metadata` tries to resolve unrelated workspace
         # members whose crates were never fetched.
-        need_meta=$(python3 -c '
+        need_meta=$(py_lf -c '
 import sys, tomllib
 pkgs = tomllib.load(open(sys.argv[1], "rb")).get("package", [])
-font_pkgs = {"rune-text", "rune-ui-text", "rune", "rune-ui"}
+font_pkgs = {"rune-text-fonts", "rune-ui-text-fonts", "rune-text", "rune-ui-text", "rune", "rune-ui"}
 print("1" if any(p.get("name") in font_pkgs and p.get("source") for p in pkgs) else "0")
 ' "$root/Cargo.lock") || return 1
         need_meta=${need_meta%$'\r'}
@@ -254,7 +459,7 @@ print("1" if any(p.get("name") in font_pkgs and p.get("source") for p in pkgs) e
         local meta_args=(--format-version 1 --filter-platform wasm32-unknown-unknown)
         if (( ${#features[@]} )); then
             local pkg_manifest
-            pkg_manifest=$(python3 -c '
+            pkg_manifest=$(py_lf -c '
 import json, sys
 m = json.load(sys.stdin)
 p = next((p for p in m["packages"] if p["name"] == sys.argv[1]), None)
@@ -271,7 +476,7 @@ if p is not None and p.get("manifest_path"):
                 return 1
             fi
         fi
-        dir=$(python3 -c '
+        dir=$(py_lf -c '
 import json, os, sys
 m = json.load(sys.stdin)
 pkg_name, kind, has_dep, root_dir = sys.argv[1], sys.argv[2], sys.argv[3] == "1", sys.argv[4]
@@ -293,7 +498,7 @@ while todo:
     if node is None:
         continue
     name = pkgs[cur]["name"]
-    if name in ("rune-text", "rune-ui-text"):
+    if name in ("rune-text-fonts", "rune-ui-text-fonts", "rune-text", "rune-ui-text"):
         text_pkgs.append((pkgs[cur], node))
     elif name in ("rune", "rune-ui"):
         rune_pkgs.append((pkgs[cur], node))
@@ -312,10 +517,10 @@ def web_dir(pkg):
 def has_web_dir(d):
     return os.path.isdir(d) or (bool(root_dir) and os.path.isdir(os.path.join(root_dir, d)))
 def with_embedded(entries):
-    return [p for p, n in entries if "embedded-fonts" in n.get("features", []) and not (has_dep and p.get("source") is None)]
+    return [p for p, n in entries if any(f in n.get("features", []) for f in ("embedded-fonts", "embedded-sans")) and not (has_dep and p.get("source") is None)]
 text_embedded = with_embedded(text_pkgs)
 rune_embedded = with_embedded(rune_pkgs)
-# Prefer rune-text / rune-ui-text with crate-local assets/web (present in git, versioned vendor
+# Prefer rune-text-fonts / rune-ui-text-fonts (or legacy rune-text / rune-ui-text) with crate-local assets/web (present in git, versioned vendor
 # directories, and crates.io tarballs); fall back to rune / rune-ui if needed.
 text_dirs = {web_dir(p) for p in text_embedded if has_web_dir(web_dir(p))}
 if text_dirs:
@@ -384,7 +589,7 @@ copy_math_assets() {
         dir=${dir%$'\r'}
     fi
     if [[ -z $dir && $has_dep == 1 && -f "${root:-}/Cargo.lock" ]]; then
-        need_meta=$(python3 -c '
+        need_meta=$(py_lf -c '
 import sys, tomllib
 pkgs = tomllib.load(open(sys.argv[1], "rb")).get("package", [])
 print("1" if any(p.get("name") == "rune-kit-core" and p.get("source") for p in pkgs) else "0")
@@ -398,7 +603,7 @@ print("1" if any(p.get("name") == "rune-kit-core" and p.get("source") for p in p
                 return 1
             fi
         fi
-        dir=$(python3 -c '
+        dir=$(py_lf -c '
 import json, sys
 m = json.load(sys.stdin)
 pkg_name, kind, has_dep = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
@@ -496,7 +701,7 @@ copy_highlights_wasm() {
         dir=${dir%$'\r'}
     fi
     if [[ -z $dir && $has_dep == 1 && -f "${root:-}/Cargo.lock" ]]; then
-        need_meta=$(python3 -c '
+        need_meta=$(py_lf -c '
 import sys, tomllib
 pkgs = tomllib.load(open(sys.argv[1], "rb")).get("package", [])
 print("1" if any(p.get("name") == "rune-highlights" and p.get("source") for p in pkgs) else "0")
@@ -510,7 +715,7 @@ print("1" if any(p.get("name") == "rune-highlights" and p.get("source") for p in
                 return 1
             fi
         fi
-        dir=$(python3 -c '
+        dir=$(py_lf -c '
 import json, sys
 m = json.load(sys.stdin)
 pkg_name, kind, has_dep = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
@@ -578,16 +783,209 @@ strip_wasm_name_section() {
     fi
 }
 
+run_wasm_size_helper() {
+    local helper="$script_dir/wasm-size-report.mjs" py_helper="$script_dir/wasm-size-report.py"
+    local out_val
+    if [[ -f $helper ]] && command -v node >/dev/null 2>&1; then
+        out_val=$(node "$helper" "$@") || return 1
+    elif [[ -f $helper ]] && command -v bun >/dev/null 2>&1; then
+        out_val=$(bun "$helper" "$@") || return 1
+    else
+        out_val=$(py_lf "$py_helper" "$@") || return 1
+    fi
+    printf '%s\n' "${out_val%$'\r'}"
+}
+
+measure_wasm_brotli() {
+    local file=$1 strip_names=${2:-false}
+    local args=(--brotli-size)
+    $strip_names && args+=(--strip)
+    args+=("$file")
+    run_wasm_size_helper "${args[@]}"
+}
+
+measure_wasm_transfer() {
+    local file=$1 strip_names=${2:-false} forced_metric=${3:-}
+    local args=(--transfer-size)
+    $strip_names && args+=(--strip)
+    [[ -n $forced_metric ]] && args+=(--metric "$forced_metric")
+    args+=("$file")
+    run_wasm_size_helper "${args[@]}"
+}
+
+measure_wasm_raw() {
+    local file=$1 strip_names=${2:-false}
+    local args=(--raw-size)
+    $strip_names && args+=(--strip)
+    args+=("$file")
+    run_wasm_size_helper "${args[@]}"
+}
+
+# Optimizes a single .wasm file in place according to --opt-by brotli|raw, --opt-level z|s|3|none,
+# or the default transfer-size-guarded --opt/--size 1x -Oz pass.
+optimize_wasm_file() {
+    local wasm_path=$1 keep_names=$2 strip_for_measure=$3 run_opt=${4:-true}
+    local keep=()
+    $keep_names && keep=(-g)
+    local wasm_opt_features=(--enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types)
+    if [[ $opt_by == brotli ]]; then
+        local best_lvl=none best_file="$wasm_path" best_br best_raw
+        best_br=$(measure_wasm_brotli "$wasm_path" "$strip_for_measure") || return 1
+        best_br=${best_br%$'\r'}
+        [[ ${best_br:-} =~ ^[0-9]+$ ]] || return 1
+        if $strip_for_measure; then
+            best_raw=$(measure_wasm_raw "$wasm_path" true) || return 1
+            best_raw=${best_raw%$'\r'}
+        else
+            best_raw=$(wc -c < "$wasm_path" | tr -d '[:space:]')
+        fi
+        [[ ${best_raw:-} =~ ^[0-9]+$ ]] || return 1
+        local lvl cand cand_br cand_raw
+        for lvl in z s 3; do
+            cand="${wasm_path}.trial-${lvl}.wasm"
+            wasm-opt "-O${lvl}" ${keep[@]+"${keep[@]}"} "${wasm_opt_features[@]}" \
+                "$wasm_path" -o "$cand" || { rm -f "${wasm_path}".trial-*.wasm; return 1; }
+            cand_br=$(measure_wasm_brotli "$cand" "$strip_for_measure") || { rm -f "${wasm_path}".trial-*.wasm; return 1; }
+            cand_br=${cand_br%$'\r'}
+            [[ ${cand_br:-} =~ ^[0-9]+$ ]] || { rm -f "${wasm_path}".trial-*.wasm; return 1; }
+            if $strip_for_measure; then
+                cand_raw=$(measure_wasm_raw "$cand" true) || { rm -f "${wasm_path}".trial-*.wasm; return 1; }
+                cand_raw=${cand_raw%$'\r'}
+            else
+                cand_raw=$(wc -c < "$cand" | tr -d '[:space:]')
+            fi
+            [[ ${cand_raw:-} =~ ^[0-9]+$ ]] || { rm -f "${wasm_path}".trial-*.wasm; return 1; }
+            if (( cand_br < best_br || (cand_br == best_br && cand_raw < best_raw) )); then
+                best_lvl=$lvl
+                best_file=$cand
+                best_br=$cand_br
+                best_raw=$cand_raw
+            fi
+        done
+        if [[ $best_lvl != none ]]; then
+            mv "$best_file" "$wasm_path" || { rm -f "${wasm_path}".trial-*.wasm; return 1; }
+        fi
+        rm -f "${wasm_path}".trial-*.wasm || return 1
+        local best_label="none"
+        [[ $best_lvl != none ]] && best_label="-O${best_lvl}"
+        echo "opt-by brotli: $(basename "$wasm_path") -> $best_label ($best_br bytes brotli)" >&2
+        return 0
+    fi
+    if [[ $opt_by == raw ]]; then
+        local orig_raw cand_raw cand="${wasm_path}.opt.wasm" best_label="none" best_raw
+        orig_raw=$(measure_wasm_raw "$wasm_path" "$strip_for_measure") || return 1
+        orig_raw=${orig_raw%$'\r'}
+        [[ ${orig_raw:-} =~ ^[0-9]+$ ]] || return 1
+        best_raw=$orig_raw
+        wasm-opt -Oz ${keep[@]+"${keep[@]}"} "${wasm_opt_features[@]}" \
+            "$wasm_path" -o "$cand" || { rm -f "$cand"; return 1; }
+        cand_raw=$(measure_wasm_raw "$cand" "$strip_for_measure") || { rm -f "$cand"; return 1; }
+        cand_raw=${cand_raw%$'\r'}
+        [[ ${cand_raw:-} =~ ^[0-9]+$ ]] || { rm -f "$cand"; return 1; }
+        if (( cand_raw < orig_raw )); then
+            mv "$cand" "$wasm_path" || { rm -f "$cand"; return 1; }
+            best_label="-Oz"
+            best_raw=$cand_raw
+        else
+            rm -f "$cand" || return 1
+        fi
+        echo "opt-by raw: $(basename "$wasm_path") -> $best_label ($best_raw bytes raw)" >&2
+        return 0
+    fi
+    if $opt_level_explicit; then
+        [[ $opt_level == none ]] && return 0
+        if ! wasm-opt "-O${opt_level}" ${keep[@]+"${keep[@]}"} "${wasm_opt_features[@]}" \
+            "$wasm_path" -o "${wasm_path}.opt.wasm"; then
+            rm -f "${wasm_path}.opt.wasm"
+            return 1
+        fi
+        mv "${wasm_path}.opt.wasm" "$wasm_path" || { rm -f "${wasm_path}.opt.wasm"; return 1; }
+        return 0
+    fi
+    if $run_opt; then
+        local cand="${wasm_path}.opt.wasm" out_val metric orig_comp orig_raw cand_metric cand_comp cand_raw
+        out_val=$(measure_wasm_transfer "$wasm_path" "$strip_for_measure") || return 1
+        out_val=${out_val%$'\r'}
+        read -r metric orig_comp orig_raw <<< "$out_val"
+        [[ -n ${metric:-} && ${orig_comp:-} =~ ^[0-9]+$ && ${orig_raw:-} =~ ^[0-9]+$ ]] || return 1
+        wasm-opt -Oz ${keep[@]+"${keep[@]}"} "${wasm_opt_features[@]}" \
+            "$wasm_path" -o "$cand" || { rm -f "$cand"; return 1; }
+        out_val=$(measure_wasm_transfer "$cand" "$strip_for_measure" "$metric") || { rm -f "$cand"; return 1; }
+        out_val=${out_val%$'\r'}
+        read -r cand_metric cand_comp cand_raw <<< "$out_val"
+        [[ ${cand_metric:-} == "$metric" && ${cand_comp:-} =~ ^[0-9]+$ && ${cand_raw:-} =~ ^[0-9]+$ ]] || { rm -f "$cand"; return 1; }
+        if (( cand_comp < orig_comp || (cand_comp == orig_comp && cand_raw < orig_raw) )); then
+            mv "$cand" "$wasm_path" || { rm -f "$cand"; return 1; }
+        else
+            rm -f "$cand" || return 1
+            if (( cand_comp > orig_comp )); then
+                echo "note: $(basename "$wasm_path"): keeping unoptimized wasm (wasm-opt -Oz grew $metric size from $orig_comp to $cand_comp bytes; pass --opt-by raw to prefer smaller raw bytes, or --opt-level z to force -Oz)" >&2
+            elif (( cand_raw > orig_raw )); then
+                echo "note: $(basename "$wasm_path"): keeping unoptimized wasm (wasm-opt -Oz kept $metric size at $orig_comp bytes but grew raw size from $orig_raw to $cand_raw bytes; pass --opt-level z to force -Oz)" >&2
+            fi
+        fi
+    fi
+}
+
+# Minifies wasm-bindgen's emitted JS entry module and standalone ESM snippets per file
+# (without bundling) so `./snippets/<hash>/` imports stay intact. Runs before
+# `content_address_snippets` so snippet directory hashes reflect the minified bytes.
+# Symlinks are skipped here so `content_address_snippets` rejects them fail-closed.
+minify_bindgen_js() {
+    local bindgen_dir=$1 out_name=$2
+    local -a files=()
+    local entry="$bindgen_dir/${out_name}.js"
+    if [[ -f $entry && ! -L $entry ]]; then
+        files+=("$entry")
+    fi
+    if [[ -d "$bindgen_dir/snippets" && ! -L "$bindgen_dir/snippets" ]]; then
+        local snip_file
+        while IFS= read -r -d '' snip_file; do
+            files+=("$snip_file")
+        done < <(find "$bindgen_dir/snippets" -type f \( -name '*.js' -o -name '*.mjs' \) -print0)
+    fi
+    local f tmp
+    for f in ${files[@]+"${files[@]}"}; do
+        tmp="$(mktemp "$(dirname -- "$f")/.rune-min-XXXXXX")" || return 1
+        esbuild "$f" --minify --outfile="$tmp" || { rm -f "$tmp"; return 1; }
+        mv -f "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+    done
+}
+
+run_rune_split() {
+    if [[ -n ${RUNE_CLI:-} ]]; then
+        "$RUNE_CLI" split "$@" >&2
+    elif [[ ${has_rune_cli_member:-false} == true ]]; then
+        "$cargo" run -p rune-cli -- split "$@" >&2
+    elif command -v rune >/dev/null 2>&1; then
+        rune split "$@" >&2
+    else
+        "$cargo" run -p rune-cli -- split "$@" >&2
+    fi
+}
+
 run_size_report() {
-    local shipped=$1 named=$2 fmt=$3 helper="$script_dir/wasm-size-report.mjs" py_helper="$script_dir/wasm-size-report.py"
+    local shipped=$1 named=$2 fmt=$3 manifest_path=${4:-} webgl_wasm=${5:-} webgl_manifest=${6:-}
+    local helper="$script_dir/wasm-size-report.mjs" py_helper="$script_dir/wasm-size-report.py"
     local args=(--wasm "$shipped" --named "$named")
+    if [[ -n $manifest_path && -f $manifest_path ]]; then
+        args+=(--manifest "$manifest_path")
+    else
+        args+=(--no-manifest)
+    fi
+    if [[ -n $webgl_wasm && -f $webgl_wasm ]]; then
+        args+=(--webgl-wasm "$webgl_wasm")
+        if [[ -n $webgl_manifest && -f $webgl_manifest ]]; then
+            args+=(--webgl-manifest "$webgl_manifest")
+        fi
+    fi
     [[ $fmt == json ]] && args+=(--json)
     if [[ -f $helper ]] && command -v node >/dev/null 2>&1; then
         node "$helper" "${args[@]}"
     elif [[ -f $helper ]] && command -v bun >/dev/null 2>&1; then
         bun "$helper" "${args[@]}"
     else
-        python3 "$py_helper" "${args[@]}"
+        py_lf "$py_helper" "${args[@]}"
     fi
 }
 
@@ -599,7 +997,7 @@ resolve_webgl_feature() {
         return 0
     fi
     local resolved
-    resolved=$(python3 -c '
+    resolved=$(py_lf -c '
 import json, sys
 m = json.load(sys.stdin)
 p = next((p for p in m["packages"] if p["name"] == sys.argv[1]), None)
@@ -639,14 +1037,179 @@ validate_dual_gpu_features() {
 # and turn `FinalizationRegistry` callbacks (`CLOSURE_DTORS` and wrapper finalizers) into no-ops
 # once `wasm` is cleared.
 patch_wasm_bindgen_release() {
-    local js_path=$1 dts_path=$2
+    local js_path=$1 dts_path=$2 bg_dts_path=${3:-} pre_split_wasm=${4:-} main_split_wasm=${5:-}
     [[ -f $js_path ]] || return 0
-    python3 - "$js_path" "$dts_path" <<'PY'
+    python3 - "$js_path" "$dts_path" "$bg_dts_path" "$pre_split_wasm" "$main_split_wasm" <<'PY'
 import pathlib, re, sys
 
 js_path = pathlib.Path(sys.argv[1])
-dts_path = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else None
+dts_path = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else None
+bg_dts_path = pathlib.Path(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else None
+pre_split_wasm = pathlib.Path(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4] else None
+main_split_wasm = pathlib.Path(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] else None
+strip_split = pre_split_wasm is not None or main_split_wasm is not None
 src = js_path.read_text(encoding="utf-8")
+
+KEEP_EXPORTS = frozenset({"memory", "default", "InitOutput", "releaseInstance"})
+INTERNAL_SPLIT_PREFIXES = (
+    "__rune_main_",
+    "__rune_shared_",
+    "__rune_host_",
+    "__rune_gen_",
+    "__rune_split_guard_",
+)
+INTERNAL_RUNTIME_EXPORTS = frozenset({"__indirect_function_table", "__stack_pointer"})
+INIT_OUTPUT_START_RE = re.compile(r"^\s*export\s+interface\s+InitOutput\s*\{")
+READONLY_DECL_RE = re.compile(
+    r"^\s*readonly\s+(?:'([^']*)'|\"([^\"]*)\"|([^\s?:]+))\s*[?:]"
+)
+EXPORT_DECL_RE = re.compile(
+    r"^\s*export\s+(?:declare\s+)?(?:function|const|let|var)\s+([A-Za-z_$][\w$]*)\s*[(:<]"
+)
+
+
+def read_u32(buf: bytes, pos: int, end: int):
+    val = 0
+    shift = 0
+    for i in range(5):
+        if pos >= end:
+            return None, end
+        byte = buf[pos]
+        pos += 1
+        if i == 4 and (byte & 0xF0):
+            return None, end
+        val |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return val, pos
+        shift += 7
+    return None, end
+
+
+VALID_EXPORT_KINDS = frozenset((0, 1, 2, 3, 4))
+
+
+def read_wasm_exports(path):
+    if path is None or not path.is_file():
+        return None
+    data = path.read_bytes()
+    if len(data) < 8 or data[:8] != b"\x00asm\x01\x00\x00\x00":
+        return None
+    exports = None
+    pos = 8
+    n = len(data)
+    while pos < n:
+        sec_id = data[pos]
+        pos += 1
+        sec_size, pos = read_u32(data, pos, n)
+        if sec_size is None:
+            return None
+        sec_end = pos + sec_size
+        if sec_end > n:
+            return None
+        if sec_id == 7:
+            if exports is not None:
+                return None
+            exports = set()
+            count, p = read_u32(data, pos, sec_end)
+            if count is None:
+                return None
+            for _ in range(count):
+                name_len, p = read_u32(data, p, sec_end)
+                if name_len is None or p + name_len >= sec_end:
+                    return None
+                try:
+                    name = data[p : p + name_len].decode("utf-8", errors="strict")
+                except UnicodeDecodeError:
+                    return None
+                p += name_len
+                if data[p] not in VALID_EXPORT_KINDS:
+                    return None
+                p += 1
+                idx, p = read_u32(data, p, sec_end)
+                if idx is None:
+                    return None
+                exports.add(name)
+            if p != sec_end:
+                return None
+        pos = sec_end
+    return exports if exports is not None else set()
+
+
+def is_internal_split_name(name: str, bridge_names: set) -> bool:
+    if name in KEEP_EXPORTS:
+        return False
+    return (
+        name in bridge_names
+        or name in INTERNAL_RUNTIME_EXPORTS
+        or name.startswith(INTERNAL_SPLIT_PREFIXES)
+    )
+
+
+def scan_dts_braces(line: str, in_block_comment: bool):
+    delta = 0
+    quote = None
+    escaped = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_block_comment:
+            if ch == "*" and i + 1 < n and line[i + 1] == "/":
+                in_block_comment = False
+                i += 2
+                continue
+        elif quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+        else:
+            if ch == "/" and i + 1 < n and line[i + 1] == "/":
+                break
+            if ch == "/" and i + 1 < n and line[i + 1] == "*":
+                in_block_comment = True
+                i += 2
+                continue
+            if ch in ("'", '"', "`"):
+                quote = ch
+            elif ch == "{":
+                delta += 1
+            elif ch == "}":
+                delta -= 1
+        i += 1
+    return delta, in_block_comment
+
+
+def strip_internal_split_dts(text: str, bridge_names: set) -> str:
+    out = []
+    init_depth = 0
+    in_block_comment = False
+    for line in text.splitlines(keepends=True):
+        was_in_block = in_block_comment
+        delta, in_block_comment = scan_dts_braces(line, in_block_comment)
+        if init_depth == 0:
+            if not was_in_block and INIT_OUTPUT_START_RE.match(line):
+                init_depth = max(0, delta)
+                out.append(line)
+                continue
+            if not was_in_block:
+                m = EXPORT_DECL_RE.match(line)
+                if m and is_internal_split_name(m.group(1), bridge_names):
+                    continue
+            out.append(line)
+            continue
+        prev_depth = init_depth
+        init_depth = max(0, init_depth + delta)
+        if not was_in_block and prev_depth == 1:
+            m = READONLY_DECL_RE.match(line)
+            if m:
+                name = next(g for g in m.groups() if g is not None)
+                if is_internal_split_name(name, bridge_names):
+                    continue
+        out.append(line)
+    return "".join(out)
 
 RELEASE_VAR_RE = re.compile(
     r"^(?:wasm(?:Instance|Module)?|__wbg_init_memory|cached[A-Za-z0-9_]*Memory[0-9]*)$"
@@ -774,13 +1337,28 @@ if "export function releaseInstance(" not in src:
     src += snippet
     js_path.write_text(src, encoding="utf-8")
 
+bridge_names = set()
+if strip_split:
+    pre_exports = read_wasm_exports(pre_split_wasm)
+    main_exports = read_wasm_exports(main_split_wasm)
+    if pre_exports is not None and main_exports is not None:
+        bridge_names = (main_exports - pre_exports) - KEEP_EXPORTS
+
 if dts_path is not None and dts_path.is_file():
-    dts = dts_path.read_text(encoding="utf-8")
+    orig_dts = dts_path.read_text(encoding="utf-8")
+    dts = strip_internal_split_dts(orig_dts, bridge_names) if strip_split else orig_dts
     if "export function releaseInstance(" not in dts:
         if dts and not dts.endswith("\n"):
             dts += "\n"
         dts += "export function releaseInstance(): void;\n"
+    if dts != orig_dts:
         dts_path.write_text(dts, encoding="utf-8")
+
+if strip_split and bg_dts_path is not None and bg_dts_path.is_file():
+    orig_bg = bg_dts_path.read_text(encoding="utf-8")
+    bg = strip_internal_split_dts(orig_bg, bridge_names)
+    if bg != orig_bg:
+        bg_dts_path.write_text(bg, encoding="utf-8")
 PY
 }
 
@@ -1193,14 +1771,128 @@ if __name__ == "__main__":
 PY
 }
 
+DEFAULT_WASM_FEATURES_JSON='["mutable-globals","sign-ext","nontrapping-float-to-int","multivalue","bulk-memory","reference-types"]'
+
+# Scans a pre-bindgen `.wasm` binary's `"target_features"` custom section(s) and prints the
+# merged, canonically ordered JSON array of required WebAssembly probe keys (always starting from
+# DEFAULT_WASM_FEATURES_JSON). Used (`+`, 0x2b) and required (`=`, 0x3d) entries matching known
+# VM feature probes are added; disallowed (`-`) and unknown/non-VM flags are ignored.
+collect_wasm_features() {
+    local existing_json=${1:-} wasm_path=${2:-} out_val
+    out_val=$(py_lf - "$existing_json" "$wasm_path" <<'PY'
+import json, pathlib, sys
+
+DEFAULTS = [
+    "mutable-globals",
+    "sign-ext",
+    "nontrapping-float-to-int",
+    "multivalue",
+    "bulk-memory",
+    "reference-types",
+]
+OPTIONAL_MAP = {
+    "extended-const": "extended-const",
+    "simd128": "simd128",
+    "relaxed-simd": "relaxed-simd",
+    "tail-call": "tail-call",
+    "exception-handling": "exception-handling",
+    "atomics": "threads",
+    "wide-arithmetic": "wide-arithmetic",
+}
+CANONICAL_ORDER = DEFAULTS + [
+    "extended-const",
+    "simd128",
+    "relaxed-simd",
+    "tail-call",
+    "exception-handling",
+    "threads",
+    "wide-arithmetic",
+]
+ALLOWED = set(CANONICAL_ORDER)
+
+present = set(DEFAULTS)
+existing_raw = sys.argv[1].strip()
+if existing_raw:
+    for item in json.loads(existing_raw):
+        if isinstance(item, str) and item in ALLOWED:
+            present.add(item)
+
+
+def read_u32(buf: bytes, pos: int, end: int):
+    val = 0
+    shift = 0
+    for i in range(5):
+        if pos >= end:
+            return None, end
+        byte = buf[pos]
+        pos += 1
+        if i == 4 and (byte & 0xF0):
+            return None, end
+        val |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return val, pos
+        shift += 7
+    return None, end
+
+
+wasm_arg = sys.argv[2]
+if wasm_arg:
+    data = pathlib.Path(wasm_arg).read_bytes()
+    if len(data) >= 8 and data[:8] == b"\x00asm\x01\x00\x00\x00":
+        pos = 8
+        n = len(data)
+        while pos < n:
+            sec_id = data[pos]
+            pos += 1
+            sec_size, pos = read_u32(data, pos, n)
+            if sec_size is None:
+                break
+            sec_end = pos + sec_size
+            if sec_end > n:
+                break
+            if sec_id == 0:
+                name_len, p = read_u32(data, pos, sec_end)
+                if name_len is not None and p + name_len <= sec_end and data[p:p + name_len] == b"target_features":
+                    p += name_len
+                    count, p = read_u32(data, p, sec_end)
+                    if count is not None:
+                        for _ in range(count):
+                            if p >= sec_end:
+                                break
+                            prefix = data[p]
+                            p += 1
+                            feat_len, p = read_u32(data, p, sec_end)
+                            if feat_len is None or p + feat_len > sec_end:
+                                break
+                            feat = data[p:p + feat_len].decode("utf-8", errors="replace")
+                            p += feat_len
+                            if prefix in (0x2B, 0x3D):
+                                mapped = OPTIONAL_MAP.get(feat)
+                                if mapped is not None:
+                                    present.add(mapped)
+            pos = sec_end
+
+print(json.dumps([f for f in CANONICAL_ORDER if f in present], separators=(",", ":")))
+PY
+) || return 1
+    printf '%s\n' "${out_val%$'\r'}"
+}
+
 stamp_loader_versions() {
-    local dir=$1
+    local dir=$1 wasm_features_json=${2:-$DEFAULT_WASM_FEATURES_JSON}
     local webgpu_js webgpu_wasm webgl_js webgl_wasm
+    local chunk_loader_hash="" webgpu_manifest="" webgl_manifest=""
     webgpu_js=$(file_sha256_16 "$dir/app.js") || return 1
     webgpu_wasm=$(file_sha256_16 "$dir/app_bg.wasm") || return 1
     webgl_js=$(file_sha256_16 "$dir/app-webgl.js") || return 1
     webgl_wasm=$(file_sha256_16 "$dir/app-webgl_bg.wasm") || return 1
-    python3 - "$dir/loader.js" "$webgpu_js" "$webgpu_wasm" "$webgl_js" "$webgl_wasm" <<'PY'
+    if $split; then
+        chunk_loader_hash=$(file_sha256_16 "$dir/chunk-loader.js") || return 1
+        webgpu_manifest=$(file_sha256_16 "$dir/split-manifest.json") || return 1
+        webgl_manifest=$(file_sha256_16 "$dir/split-manifest-webgl.json") || return 1
+    fi
+    python3 - "$dir/loader.js" "$webgpu_js" "$webgpu_wasm" "$webgl_js" "$webgl_wasm" \
+        "$chunk_loader_hash" "$webgpu_manifest" "$webgl_manifest" "$wasm_features_json" <<'PY'
 import json, pathlib, sys
 
 loader_path = pathlib.Path(sys.argv[1])
@@ -1208,28 +1900,56 @@ versions = {
     "webgpu": {"js": sys.argv[2], "wasm": sys.argv[3]},
     "webgl": {"js": sys.argv[4], "wasm": sys.argv[5]},
 }
-placeholder = "const BUILD_VERSIONS = null;"
+chunk_loader_hash, webgpu_manifest, webgl_manifest = sys.argv[6], sys.argv[7], sys.argv[8]
+if chunk_loader_hash or webgpu_manifest or webgl_manifest:
+    versions = {
+        "chunkLoader": chunk_loader_hash,
+        "webgpu": {"js": sys.argv[2], "wasm": sys.argv[3], "manifest": webgpu_manifest},
+        "webgl": {"js": sys.argv[4], "wasm": sys.argv[5], "manifest": webgl_manifest},
+    }
+wasm_features = json.loads(sys.argv[9])
+if not isinstance(wasm_features, list):
+    sys.exit(f"expected JSON array for wasm features, got {type(wasm_features).__name__}")
 src = loader_path.read_text(encoding="utf-8")
-count = src.count(placeholder)
-if count != 1:
-    sys.exit(f"expected exactly 1 {placeholder!r} placeholder in {loader_path}, found {count}")
-replacement = "const BUILD_VERSIONS = " + json.dumps(versions, separators=(",", ":")) + ";"
-loader_path.write_text(src.replace(placeholder, replacement, 1), encoding="utf-8", newline="\n")
+for placeholder, value in (
+    ("const BUILD_VERSIONS = null;", versions),
+    ("const BUILD_WASM_FEATURES = null;", wasm_features),
+):
+    count = src.count(placeholder)
+    if count != 1:
+        sys.exit(f"expected exactly 1 {placeholder!r} placeholder in {loader_path}, found {count}")
+    prefix = placeholder[:-len("null;")]
+    replacement = prefix + json.dumps(value, separators=(",", ":")) + ";"
+    src = src.replace(placeholder, replacement, 1)
+loader_path.write_text(src, encoding="utf-8", newline="\n")
 PY
 }
 
 build_wasm_variant() {
-    local out_name=$1 next_dir=$2 run_wasm_opt=$3 named_copy=$4
-    shift 4
+    local out_name=$1 next_dir=$2 run_wasm_opt=$3 named_copy=$4 run_esbuild=$5
+    shift 5
     local extra=()
     if (($#)); then
         extra=("$@")
     fi
-    "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${features[@]+"${features[@]}"} ${extra[@]+"${extra[@]}"} "${args[@]}" || return 1
+    local -a cargo_env=()
+    if [[ $out_name == app-webgl && -n $webgl_lto ]]; then
+        cargo_env+=(CARGO_PROFILE_RELEASE_LTO="$webgl_lto")
+    fi
+    if [[ -n $build_std_rustflags ]]; then
+        cargo_env+=(RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }$build_std_rustflags")
+    fi
+    if ((${#cargo_env[@]})); then
+        env "${cargo_env[@]}" \
+            "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${build_std_cargo_args[@]+"${build_std_cargo_args[@]}"} ${features[@]+"${features[@]}"} ${extra[@]+"${extra[@]}"} "${args[@]}" || return 1
+    else
+        "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${build_std_cargo_args[@]+"${build_std_cargo_args[@]}"} ${features[@]+"${features[@]}"} ${extra[@]+"${extra[@]}"} "${args[@]}" || return 1
+    fi
     if [[ ! -f $artifact ]]; then
         echo "cargo finished but $artifact is missing. If cargo ran on another machine, set CARGO to a local cargo binary." >&2
         return 1
     fi
+    build_wasm_features=$(collect_wasm_features "${build_wasm_features:-$DEFAULT_WASM_FEATURES_JSON}" "$artifact") || return 1
     # A release build drops the function-name section (over 40% of an unoptimized wasm); a `--dev`
     # build, or `--names` for profiling, keeps it so panics and profiles name their functions.
     # `--size-report` keeps the name section on a temporary copy so the shipped wasm stays stripped.
@@ -1243,6 +1963,9 @@ build_wasm_variant() {
     ($keep_names || $need_named_copy) || bindgen+=(--remove-name-section)
     wasm-bindgen "${bindgen[@]}" "$artifact" || { rm -rf "$bindgen_dir"; return 1; }
     patch_wasm_bindgen_release "$bindgen_dir/${out_name}.js" "$bindgen_dir/${out_name}.d.ts" || { rm -rf "$bindgen_dir"; return 1; }
+    if $run_esbuild; then
+        minify_bindgen_js "$bindgen_dir" "$out_name" || { rm -rf "$bindgen_dir"; return 1; }
+    fi
     content_address_snippets "$bindgen_dir" "$out_name" || { rm -rf "$bindgen_dir"; return 1; }
     if [[ -d "$bindgen_dir/snippets" ]]; then
         local snip snip_name
@@ -1263,11 +1986,10 @@ build_wasm_variant() {
     done
     rm -rf "$bindgen_dir" || return 1
     if $run_wasm_opt; then
-        local keep=()
-        ($keep_names || $need_named_copy) && keep=(-g)
-        wasm-opt -Oz ${keep[@]+"${keep[@]}"} --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types \
-            "$next_dir/${out_name}_bg.wasm" -o "$next_dir/${out_name}_bg.opt.wasm" || return 1
-        mv "$next_dir/${out_name}_bg.opt.wasm" "$next_dir/${out_name}_bg.wasm" || return 1
+        local opt_keep_names=false strip_for_measure=false
+        ($keep_names || $need_named_copy) && opt_keep_names=true
+        ($need_named_copy && ! $keep_names) && strip_for_measure=true
+        optimize_wasm_file "$next_dir/${out_name}_bg.wasm" "$opt_keep_names" "$strip_for_measure" true || return 1
     fi
     if $need_named_copy; then
         cp "$next_dir/${out_name}_bg.wasm" "$named_copy" || { rm -f "$named_copy"; return 1; }
@@ -1275,9 +1997,551 @@ build_wasm_variant() {
     fi
 }
 
+# Copies finalized split chunk files and writes $manifest_name in $next_dir with
+# main.file = "${out_name}_bg.wasm" and populated raw_bytes / brotli_bytes for every module.
+publish_split_artifacts_to_stage() {
+    local split_stage=$1 next_dir=$2 out_name=${3:-app} manifest_name=${4:-split-manifest.json}
+    local chunk_list
+    chunk_list=$(py_lf - "$split_stage/split-manifest.json" <<'PY'
+import json, pathlib, sys
+
+manifest = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+def check_rel(name):
+    if not isinstance(name, str) or not name or "/" in name or "\\" in name or name in (".", "..") or ".." in name:
+        sys.exit(f"unsafe filename in split-manifest.json: {name!r}")
+    return name
+
+files = []
+shared = manifest.get("shared")
+if isinstance(shared, dict) and shared.get("file"):
+    files.append(check_rel(shared["file"]))
+for chunk in manifest.get("chunks") or []:
+    files.append(check_rel(chunk["file"]))
+for f in files:
+    print(f)
+PY
+) || return 1
+    local f
+    while IFS= read -r f; do
+        f=${f%$'\r'}
+        [[ -n $f ]] || continue
+        cp "$split_stage/$f" "$next_dir/$f" || return 1
+    done <<< "$chunk_list"
+
+    # Write finalized $manifest_name with main.file updated to ${out_name}_bg.wasm and
+    # brotli_bytes populated for every artifact.
+    local helper="$script_dir/wasm-size-report.mjs" py_helper="$script_dir/wasm-size-report.py"
+    local br_runner=()
+    if [[ -f $helper ]] && command -v node >/dev/null 2>&1; then
+        br_runner=(node "$helper")
+    elif [[ -f $helper ]] && command -v bun >/dev/null 2>&1; then
+        br_runner=(bun "$helper")
+    else
+        br_runner=(python3 "$py_helper")
+    fi
+    python3 - "$split_stage/split-manifest.json" "$next_dir" "${out_name}_bg.wasm" "$manifest_name" "${br_runner[@]}" <<'PY'
+import hashlib, json, pathlib, subprocess, sys
+
+src_manifest = pathlib.Path(sys.argv[1])
+next_dir = pathlib.Path(sys.argv[2])
+main_wasm_name = sys.argv[3]
+manifest_name = sys.argv[4]
+br_cmd = sys.argv[5:]
+manifest = json.loads(src_manifest.read_text(encoding="utf-8"))
+
+def measure_br(path: pathlib.Path):
+    r = subprocess.run([*br_cmd, "--brotli-size", str(path)], capture_output=True, text=True)
+    if r.returncode == 0:
+        try:
+            return int(r.stdout.strip())
+        except ValueError:
+            return None
+    return None
+
+main_obj = manifest.get("main")
+if isinstance(main_obj, dict):
+    main_obj["file"] = main_wasm_name
+    main_path = next_dir / main_wasm_name
+    main_bytes = main_path.read_bytes()
+    main_obj["raw_bytes"] = len(main_bytes)
+    main_obj["sha256"] = hashlib.sha256(main_bytes).hexdigest()
+    br = measure_br(main_path)
+    if br is not None:
+        main_obj["brotli_bytes"] = br
+
+def refresh_chunk(entry):
+    if not isinstance(entry, dict) or not entry.get("file"):
+        return
+    p = next_dir / entry["file"]
+    if p.is_file():
+        data = p.read_bytes()
+        entry["raw_bytes"] = len(data)
+        entry["sha256"] = hashlib.sha256(data).hexdigest()
+        br = measure_br(p)
+        if br is not None:
+            entry["brotli_bytes"] = br
+
+refresh_chunk(manifest.get("shared"))
+for chunk in manifest.get("chunks") or []:
+    refresh_chunk(chunk)
+
+(next_dir / manifest_name).write_text(
+    json.dumps(manifest, indent=2) + "\n",
+    encoding="utf-8",
+    newline="\n",
+)
+PY
+}
+
+optimize_split_chunk() {
+    local chunk_path=$1 keep_names=$2 run_wasm_opt=$3
+    if ! $keep_names; then
+        strip_wasm_name_section "$chunk_path" "${chunk_path}.stripped" || { rm -f "${chunk_path}.stripped"; return 1; }
+        mv "${chunk_path}.stripped" "$chunk_path" || { rm -f "${chunk_path}.stripped"; return 1; }
+    fi
+    if $run_wasm_opt; then
+        optimize_wasm_file "$chunk_path" "$keep_names" false true || return 1
+    fi
+}
+
+# Optimizes split chunks (shared + feature chunks) across a Bash 3.2-compatible bounded worker pool.
+# Strips each chunk's name section before transfer-size measurement when --names is off so
+# unoptimized and wasm-opt candidates are compared on exact delivered bytes. Each worker writes
+# only to per-chunk scratch paths (<chunk>.stripped, <chunk>.opt.wasm, <chunk>.trial-*.wasm),
+# buffers output for deterministic replay in chunk order, and sets BINARYEN_CORES=1 when running
+# concurrently to avoid N x N thread oversubscription while leaving main.wasm with full cores.
+optimize_split_chunks() {
+    local split_stage=$1 keep_names=$2 run_wasm_opt=$3
+    shift 3
+    local max_jobs=""
+    if [[ -n ${RUNE_WEB_OPT_JOBS+x} ]]; then
+        max_jobs=$RUNE_WEB_OPT_JOBS
+        if [[ ! $max_jobs =~ ^[1-9][0-9]*$ ]] || (( ${#max_jobs} > 6 )); then
+            echo "invalid RUNE_WEB_OPT_JOBS: $max_jobs (expected positive integer <= 999999)" >&2
+            return 1
+        fi
+    else
+        local detected=""
+        if command -v nproc >/dev/null 2>&1; then
+            detected=$(nproc 2>/dev/null || true)
+        fi
+        if [[ -z $detected ]] && command -v sysctl >/dev/null 2>&1; then
+            detected=$(sysctl -n hw.ncpu 2>/dev/null || true)
+        fi
+        detected=${detected%$'\r'}
+        if [[ -z $detected ]]; then
+            detected=${NUMBER_OF_PROCESSORS:-}
+            detected=${detected%$'\r'}
+        fi
+        if [[ ! $detected =~ ^[1-9][0-9]*$ ]] || (( ${#detected} > 6 )); then
+            detected=4
+        fi
+        max_jobs=$detected
+    fi
+    local -a chunk_files=()
+    if (($#)); then
+        chunk_files=("$@")
+    fi
+    local chunk_count=${#chunk_files[@]}
+    if (( chunk_count == 0 )); then
+        return 0
+    fi
+    local cf chunk_path
+    for cf in ${chunk_files[@]+"${chunk_files[@]}"}; do
+        chunk_path="$split_stage/$cf"
+        if [[ ! -f $chunk_path ]]; then
+            echo "split chunk missing from stage: $chunk_path" >&2
+            return 1
+        fi
+    done
+    if $keep_names && ! $run_wasm_opt; then
+        return 0
+    fi
+    if (( max_jobs < 1 )); then
+        max_jobs=1
+    elif (( max_jobs > chunk_count )); then
+        max_jobs=$chunk_count
+    fi
+    if (( max_jobs == 1 )); then
+        for cf in ${chunk_files[@]+"${chunk_files[@]}"}; do
+            optimize_split_chunk "$split_stage/$cf" "$keep_names" "$run_wasm_opt" || return 1
+        done
+        return 0
+    fi
+    local log_dir
+    log_dir=$(mktemp -d "$split_stage/.opt-logs-XXXXXX") || return 1
+    local -a active_pids=() remaining_pids=()
+    local failed=0 idx=0 pid
+    for cf in ${chunk_files[@]+"${chunk_files[@]}"}; do
+        while (( ${#active_pids[@]} >= max_jobs )); do
+            remaining_pids=()
+            for pid in ${active_pids[@]+"${active_pids[@]}"}; do
+                if kill -0 "$pid" 2>/dev/null; then
+                    remaining_pids+=("$pid")
+                elif ! wait "$pid"; then
+                    failed=1
+                fi
+            done
+            active_pids=(${remaining_pids[@]+"${remaining_pids[@]}"})
+            if (( ${#active_pids[@]} >= max_jobs )); then
+                sleep 0.05 2>/dev/null || sleep 1
+            fi
+        done
+        if (( failed )); then
+            break
+        fi
+        chunk_path="$split_stage/$cf"
+        (
+            export BINARYEN_CORES=1
+            optimize_split_chunk "$chunk_path" "$keep_names" "$run_wasm_opt"
+        ) >"$log_dir/$idx.out" 2>"$log_dir/$idx.err" &
+        active_pids+=("$!")
+        idx=$((idx + 1))
+    done
+    for pid in ${active_pids[@]+"${active_pids[@]}"}; do
+        if ! wait "$pid"; then
+            failed=1
+        fi
+    done
+    local log_idx=0
+    while (( log_idx < idx )); do
+        if [[ -s "$log_dir/$log_idx.out" ]]; then
+            cat "$log_dir/$log_idx.out"
+        fi
+        if [[ -s "$log_dir/$log_idx.err" ]]; then
+            cat "$log_dir/$log_idx.err" >&2
+        fi
+        log_idx=$((log_idx + 1))
+    done
+    if ! rm -rf "$log_dir"; then
+        failed=1
+    fi
+    if (( failed )); then
+        return 1
+    fi
+}
+
+build_split_wasm() {
+    local out_name=$1 next_dir=$2 run_wasm_opt=$3 named_copy=$4 run_esbuild=$5
+    shift 5
+    local extra=()
+    if (($#)); then
+        extra=("$@")
+    fi
+    local manifest_name="split-manifest.json" chunk_tag=""
+    if [[ $out_name == app-webgl ]]; then
+        manifest_name="split-manifest-webgl.json"
+        chunk_tag="webgl"
+    fi
+    # Scope wasm-split (and optional --build-std) RUSTFLAGS strictly to the wasm32 target build
+    # so host invocations like `cargo run -p rune-cli -- split` never inherit wasm-ld or nightly flags.
+    local split_rustflags="${RUSTFLAGS:-} --cfg rune_wasm_split -C link-arg=--emit-relocs -C link-arg=--no-merge-data-segments"
+    if [[ -n $build_std_rustflags ]]; then
+        split_rustflags="$split_rustflags $build_std_rustflags"
+    fi
+    if [[ $out_name == app-webgl ]]; then
+        local gl_lto=${webgl_lto:-thin}
+        CARGO_PROFILE_RELEASE_LTO="$gl_lto" \
+            RUSTFLAGS="$split_rustflags" \
+            "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${build_std_cargo_args[@]+"${build_std_cargo_args[@]}"} ${features[@]+"${features[@]}"} ${extra[@]+"${extra[@]}"} "${args[@]}" || return 1
+    else
+        RUSTFLAGS="$split_rustflags" \
+            "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${build_std_cargo_args[@]+"${build_std_cargo_args[@]}"} ${features[@]+"${features[@]}"} ${extra[@]+"${extra[@]}"} "${args[@]}" || return 1
+    fi
+    if [[ ! -f $artifact ]]; then
+        echo "cargo finished but $artifact is missing. If cargo ran on another machine, set CARGO to a local cargo binary." >&2
+        return 1
+    fi
+    build_wasm_features=$(collect_wasm_features "${build_wasm_features:-$DEFAULT_WASM_FEATURES_JSON}" "$artifact") || return 1
+    local split_stage="$next_dir/.split-$out_name"
+    rm -rf "$split_stage" || return 1
+    mkdir -p "$split_stage" || return 1
+    local -a tag_args=()
+    [[ -n $chunk_tag ]] && tag_args=(--chunk-tag "$chunk_tag")
+    run_rune_split "$artifact" --out-dir "$split_stage" --pre-opt ${tag_args[@]+"${tag_args[@]}"} || { rm -rf "$split_stage"; return 1; }
+    if [[ ! -f "$split_stage/split-manifest.json" ]]; then
+        echo "rune split finished but $split_stage/split-manifest.json is missing" >&2
+        rm -rf "$split_stage"
+        return 1
+    fi
+
+    local pre_entries main_file
+    pre_entries=$(py_lf - "$split_stage/split-manifest.json" <<'PY'
+import json, pathlib, sys
+
+manifest = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+def check_rel(name):
+    if not isinstance(name, str) or not name or "/" in name or "\\" in name or name in (".", "..") or ".." in name:
+        sys.exit(f"unsafe filename in split-manifest.json: {name!r}")
+    return name
+
+main_obj = manifest.get("main") or {}
+print("MAIN\t" + check_rel(main_obj.get("file", "main.wasm")))
+shared = manifest.get("shared")
+if isinstance(shared, dict) and shared.get("file"):
+    print("CHUNK\t" + check_rel(shared["file"]))
+for chunk in manifest.get("chunks") or []:
+    print("CHUNK\t" + check_rel(chunk["file"]))
+PY
+) || { rm -rf "$split_stage"; return 1; }
+
+    local -a chunk_files=()
+    local kind_tag file_rel
+    while IFS=$'\t' read -r kind_tag file_rel; do
+        file_rel=${file_rel%$'\r'}
+        if [[ $kind_tag == MAIN ]]; then
+            main_file=$file_rel
+        elif [[ $kind_tag == CHUNK && -n $file_rel ]]; then
+            chunk_files+=("$file_rel")
+        fi
+    done <<< "$pre_entries"
+    if [[ -z ${main_file:-} || ! -f "$split_stage/$main_file" ]]; then
+        echo "rune split did not produce main wasm ($split_stage/${main_file:-main.wasm})" >&2
+        rm -rf "$split_stage"
+        return 1
+    fi
+
+    # Run wasm-bindgen --target web on main.wasm ONLY so JS snippet imports stay once in ${out_name}.js.
+    local keep_names=false need_named_copy=false
+    ($dev || $names) && keep_names=true
+    [[ -n $named_copy ]] && need_named_copy=true
+    local bindgen_dir="$next_dir/.bindgen-$out_name"
+    rm -rf "$bindgen_dir" || { rm -rf "$split_stage"; return 1; }
+    mkdir -p "$bindgen_dir" || { rm -rf "$split_stage"; return 1; }
+    local bindgen=(--target web --keep-lld-exports --out-dir "$bindgen_dir" --out-name "$out_name")
+    ($keep_names || $need_named_copy) || bindgen+=(--remove-name-section)
+    wasm-bindgen "${bindgen[@]}" "$split_stage/$main_file" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
+    patch_wasm_bindgen_release "$bindgen_dir/${out_name}.js" "$bindgen_dir/${out_name}.d.ts" "$bindgen_dir/${out_name}_bg.wasm.d.ts" "$artifact" "$split_stage/$main_file" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
+    if $run_esbuild; then
+        minify_bindgen_js "$bindgen_dir" "$out_name" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
+    fi
+    content_address_snippets "$bindgen_dir" "$out_name" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
+    if [[ -d "$bindgen_dir/snippets" ]]; then
+        local snip snip_name
+        for snip in "$bindgen_dir/snippets"/*; do
+            [[ -e $snip ]] || continue
+            mkdir -p "$next_dir/snippets" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
+            snip_name=$(basename "$snip") || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
+            if [[ ! -e "$next_dir/snippets/$snip_name" ]]; then
+                mv "$snip" "$next_dir/snippets/$snip_name" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
+            fi
+        done
+        rm -rf "$bindgen_dir/snippets" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
+    fi
+    local item
+    for item in "$bindgen_dir"/*; do
+        [[ -e $item ]] || continue
+        mv -f "$item" "$next_dir/" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
+    done
+    rm -rf "$bindgen_dir" || { rm -rf "$split_stage"; return 1; }
+
+    # Optimize main (${out_name}_bg.wasm) via --opt-level / --opt-by brotli|raw / default -Oz.
+    # Runs before --finalize-manifest because build_id hashes main's post-opt bytes and wasm-opt
+    # can strip the appended rune_build_id custom section.
+    if $run_wasm_opt; then
+        local opt_keep_names=false strip_for_measure=false
+        ($keep_names || $need_named_copy) && opt_keep_names=true
+        ($need_named_copy && ! $keep_names) && strip_for_measure=true
+        optimize_wasm_file "$next_dir/${out_name}_bg.wasm" "$opt_keep_names" "$strip_for_measure" true || { rm -rf "$split_stage"; return 1; }
+    fi
+    if $need_named_copy; then
+        cp "$next_dir/${out_name}_bg.wasm" "$named_copy" || { rm -f "$named_copy"; rm -rf "$split_stage"; return 1; }
+        strip_wasm_name_section "$named_copy" "$next_dir/${out_name}_bg.wasm" || { rm -f "$named_copy"; rm -rf "$split_stage"; return 1; }
+    fi
+
+    # Optimize every split chunk (shared + feature chunks) in parallel with bounded concurrency.
+    optimize_split_chunks "$split_stage" "$keep_names" "$run_wasm_opt" ${chunk_files[@]+"${chunk_files[@]}"} || { rm -rf "$split_stage"; return 1; }
+
+    # Synchronize post-opt main wasm into $split_stage, finalize content hashes + build_id,
+    # then pull the stamped main wasm and finalized chunks into $next_dir.
+    cp "$next_dir/${out_name}_bg.wasm" "$split_stage/$main_file" || { rm -rf "$split_stage"; return 1; }
+    run_rune_split --finalize-manifest "$split_stage" ${tag_args[@]+"${tag_args[@]}"} || { rm -rf "$split_stage"; return 1; }
+    cp "$split_stage/$main_file" "$next_dir/${out_name}_bg.wasm" || { rm -rf "$split_stage"; return 1; }
+    publish_split_artifacts_to_stage "$split_stage" "$next_dir" "$out_name" "$manifest_name" || { rm -rf "$split_stage"; return 1; }
+    rm -rf "$split_stage" || return 1
+}
+
+verify_dual_split_manifests() {
+    local webgpu_manifest=$1 webgl_manifest=$2
+    python3 - "$webgpu_manifest" "$webgl_manifest" <<'PY'
+import json, pathlib, sys
+
+gpu = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+gl = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+gpu_names = sorted(c["name"] for c in (gpu.get("chunks") or []))
+gl_names = sorted(c["name"] for c in (gl.get("chunks") or []))
+if gpu_names != gl_names:
+    sys.exit(
+        f"split chunk sets differ between WebGPU ({gpu_names}) and WebGL2 ({gl_names}); "
+        "both variants must declare the exact same logical split chunks"
+    )
+PY
+}
+
+# Content-hashes any present side assets (`highlights.wasm`, `mermaid.wasm`, `spell.wasm`,
+# `math/ratex-math.wasm.deflate`, `math/katex-fonts.pack.deflate`) and prepends plain-object
+# `globalThis.__runeAssetUrls` onto `app*.js` ONLY when at least one side asset exists.
+stamp_side_assets() {
+    local next_dir=$1
+    python3 - "$next_dir" <<'PY'
+import hashlib, json, os, pathlib, sys
+
+next_dir = pathlib.Path(sys.argv[1])
+SIDE_SPECS = [
+    ("highlights.wasm", "highlights", ".wasm"),
+    ("mermaid.wasm", "mermaid", ".wasm"),
+    ("spell.wasm", "spell", ".wasm"),
+    ("math/ratex-math.wasm.deflate", "math/ratex-math", ".wasm.deflate"),
+    ("math/katex-fonts.pack.deflate", "math/katex-fonts", ".pack.deflate"),
+]
+
+asset_urls = {}
+for logical, stem, ext in SIDE_SPECS:
+    src = next_dir / logical
+    if not src.is_file():
+        continue
+    digest12 = hashlib.sha256(src.read_bytes()).hexdigest()[:12]
+    hashed_rel = f"{stem}.{digest12}{ext}"
+    dst = next_dir / hashed_rel
+    os.replace(src, dst)
+    asset_urls[logical] = hashed_rel
+
+if not asset_urls:
+    sys.exit(0)
+
+prefix = (
+    "globalThis.__runeAssetUrls = Object.assign(Object.create(null), "
+    + json.dumps(asset_urls, sort_keys=True, separators=(",", ":"))
+    + ", globalThis.__runeAssetUrls);\n"
+)
+for js_name in ("app.js", "app-webgl.js"):
+    js_path = next_dir / js_name
+    if js_path.is_file():
+        body = js_path.read_text(encoding="utf-8")
+        js_path.write_text(prefix + body, encoding="utf-8", newline="\n")
+PY
+}
+
+# Writes `assets.json` (`schema: "rune-web-assets-v1"`) listing every runtime asset in `$next_dir`
+# with deterministic size and SHA-256 digests for service-worker precaching and CDN warm-up.
+write_assets_manifest() {
+    local next_dir=$1 wasm_features_json=${2:-$DEFAULT_WASM_FEATURES_JSON}
+    python3 - "$next_dir" "$wasm_features_json" <<'PY'
+import hashlib, json, os, pathlib, re, sys
+
+next_dir = pathlib.Path(sys.argv[1])
+wasm_features = json.loads(sys.argv[2])
+if not isinstance(wasm_features, list):
+    sys.exit(f"expected JSON array for wasm features, got {type(wasm_features).__name__}")
+
+SIDE_PATTERNS = [
+    (re.compile(r"^highlights\.[0-9a-f]{12}\.wasm$"), "highlights.wasm", "side_module"),
+    (re.compile(r"^mermaid\.[0-9a-f]{12}\.wasm$"), "mermaid.wasm", "side_module"),
+    (re.compile(r"^spell\.[0-9a-f]{12}\.wasm$"), "spell.wasm", "side_module"),
+    (re.compile(r"^math/ratex-math\.[0-9a-f]{12}\.wasm\.deflate$"), "math/ratex-math.wasm.deflate", "math"),
+    (re.compile(r"^math/katex-fonts\.[0-9a-f]{12}\.pack\.deflate$"), "math/katex-fonts.pack.deflate", "math"),
+]
+
+split_chunk_files = set()
+for mname in ("split-manifest.json", "split-manifest-webgl.json"):
+    mp = next_dir / mname
+    if mp.is_file():
+        mdata = json.loads(mp.read_text(encoding="utf-8"))
+        sh = mdata.get("shared")
+        if isinstance(sh, dict) and sh.get("file"):
+            split_chunk_files.add(sh["file"])
+        for ch in mdata.get("chunks") or []:
+            if isinstance(ch, dict) and ch.get("file"):
+                split_chunk_files.add(ch["file"])
+
+side_assets = {}
+files = []
+for dirpath, dirnames, filenames in os.walk(next_dir, followlinks=False):
+    dirnames.sort()
+    filenames.sort()
+    for name in filenames:
+        if name.startswith("."):
+            continue
+        p = pathlib.Path(dirpath) / name
+        rel = p.relative_to(next_dir).as_posix()
+        if rel in ("assets.json", "index.html", "reload.js") or rel.endswith(".d.ts"):
+            continue
+        if p.is_symlink():
+            continue
+        data = p.read_bytes()
+        sha = hashlib.sha256(data).hexdigest()
+        logical = None
+        kind = "asset"
+        if rel in split_chunk_files:
+            kind = "chunk"
+        else:
+            for rx, log_name, rx_kind in SIDE_PATTERNS:
+                if rx.fullmatch(rel):
+                    logical = log_name
+                    kind = rx_kind
+                    side_assets[log_name] = rel
+                    break
+            if logical is None:
+                if rel in ("app.js", "app_bg.wasm", "app-webgl.js", "app-webgl_bg.wasm"):
+                    kind = "entry"
+                elif rel in ("loader.js", "chunk-loader.js"):
+                    kind = "loader"
+                elif rel in ("split-manifest.json", "split-manifest-webgl.json"):
+                    kind = "manifest"
+                elif rel.startswith("snippets/"):
+                    kind = "snippet"
+                elif rel.startswith("math/"):
+                    kind = "math"
+                elif rel.startswith("i18n/"):
+                    kind = "i18n"
+                elif rel.endswith(".ttf") or rel.endswith(".woff2"):
+                    kind = "font"
+        entry = {"path": rel, "kind": kind, "bytes": len(data), "sha256": sha}
+        if logical is not None:
+            entry["logical"] = logical
+        files.append(entry)
+
+files.sort(key=lambda e: e["path"])
+doc = {
+    "schema": "rune-web-assets-v1",
+    "wasm_features": wasm_features,
+    "side_assets": dict(sorted(side_assets.items())),
+    "files": files,
+}
+(next_dir / "assets.json").write_text(
+    json.dumps(doc, indent=2) + "\n",
+    encoding="utf-8",
+    newline="\n",
+)
+PY
+}
+
 print_wasm_sizes() {
-    if $dual_gpu; then
-        python3 -c '
+    if $dual_gpu && $split && [[ -f "$out/split-manifest.json" && -f "$out/split-manifest-webgl.json" ]]; then
+        py_lf - "$out" "$out/split-manifest.json" "$out/split-manifest-webgl.json" <<'PY'
+import gzip, json, pathlib, sys
+
+out_dir = pathlib.Path(sys.argv[1])
+for variant_label, man_arg in (("webgpu", sys.argv[2]), ("webgl", sys.argv[3])):
+    manifest = json.loads(pathlib.Path(man_arg).read_text(encoding="utf-8"))
+    entries = [("main", manifest.get("main") or {})]
+    if isinstance(manifest.get("shared"), dict):
+        entries.append((manifest["shared"].get("name", "shared"), manifest["shared"]))
+    for chunk in manifest.get("chunks") or []:
+        entries.append((chunk.get("name", chunk.get("file", "chunk")), chunk))
+    for label, entry in entries:
+        fname = entry.get("file")
+        if not fname:
+            continue
+        p = out_dir / fname
+        b = p.read_bytes()
+        gz = len(gzip.compress(b, mtime=0))
+        br = entry.get("brotli_bytes")
+        br_s = f", {br:,} bytes brotli" if isinstance(br, int) else ""
+        print(f"{variant_label:<7} {label:<12} {p}: {len(b):,} bytes raw, {gz:,} bytes gzip{br_s}")
+PY
+    elif $dual_gpu; then
+        py_lf -c '
 import gzip, pathlib, sys
 wp, gp = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 wb, gb = wp.read_bytes(), gp.read_bytes()
@@ -1285,13 +2549,36 @@ wg, gg = len(gzip.compress(wb, mtime=0)), len(gzip.compress(gb, mtime=0))
 print(f"webgpu  {wp}: {len(wb):,} bytes raw, {wg:,} bytes gzip")
 print(f"webgl   {gp}: {len(gb):,} bytes raw, {gg:,} bytes gzip ({len(gb) - len(wb):+,} raw, {gg - wg:+,} gzip)")
 ' "$out/app_bg.wasm" "$out/app-webgl_bg.wasm"
+    elif $split && [[ -f "$out/split-manifest.json" ]]; then
+        py_lf - "$out" "$out/split-manifest.json" <<'PY'
+import gzip, json, pathlib, sys
+
+out_dir = pathlib.Path(sys.argv[1])
+manifest = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+entries = [("main", manifest.get("main") or {})]
+if isinstance(manifest.get("shared"), dict):
+    entries.append((manifest["shared"].get("name", "shared"), manifest["shared"]))
+for chunk in manifest.get("chunks") or []:
+    entries.append((chunk.get("name", chunk.get("file", "chunk")), chunk))
+for label, entry in entries:
+    fname = entry.get("file")
+    if not fname:
+        continue
+    p = out_dir / fname
+    b = p.read_bytes()
+    gz = len(gzip.compress(b, mtime=0))
+    br = entry.get("brotli_bytes")
+    br_s = f", {br:,} bytes brotli" if isinstance(br, int) else ""
+    print(f"{label:<12} {p}: {len(b):,} bytes raw, {gz:,} bytes gzip{br_s}")
+PY
     else
-        python3 -c 'import gzip,pathlib,sys; p=pathlib.Path(sys.argv[1]); b=p.read_bytes(); print(f"{p}: {len(b):,} bytes raw, {len(gzip.compress(b,mtime=0)):,} bytes gzip")' "$out/app_bg.wasm"
+        py_lf -c 'import gzip,pathlib,sys; p=pathlib.Path(sys.argv[1]); b=p.read_bytes(); print(f"{p}: {len(b):,} bytes raw, {len(gzip.compress(b,mtime=0)):,} bytes gzip")' "$out/app_bg.wasm"
     fi
 }
 
 resolved_webgl_feature=
 if $dual_gpu; then
+    echo "note: --dual-gpu is deprecated (the WebGL2 GPU renderer was retired; rune/webgl is a no-op alias). Drop --dual-gpu to ship a single build (or --split alone) with automatic CpuPainter fallback." >&2
     resolved_webgl_feature=$(resolve_webgl_feature)
     validate_dual_gpu_features "$resolved_webgl_feature" ${features[@]+"${features[@]}"}
 fi
@@ -1329,7 +2616,7 @@ copy_mermaid_wasm() {
         mm_dir=${mm_dir%$'\r'}
     fi
     if [[ -z $mm_dir && $has_dep == 1 && -f "${root:-}/Cargo.lock" ]]; then
-        need_meta=$(python3 -c '
+        need_meta=$(py_lf -c '
 import sys, tomllib
 pkgs = tomllib.load(open(sys.argv[1], "rb")).get("package", [])
 print("1" if any(p.get("name") == "rune-mermaid" and p.get("source") for p in pkgs) else "0")
@@ -1343,7 +2630,7 @@ print("1" if any(p.get("name") == "rune-mermaid" and p.get("source") for p in pk
                 return 1
             fi
         fi
-        mm_dir=$(python3 -c '
+        mm_dir=$(py_lf -c '
 import json, sys
 m = json.load(sys.stdin)
 pkg_name, kind, has_dep = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
@@ -1421,13 +2708,9 @@ sys.stdout.write(next(iter(dirs)))
             echo "missing compiled Rune mermaid module: $built" >&2
             return 1
         fi
+        cp "$built" "$dest/mermaid.wasm" || return 1
         if $run_opt; then
-            local keep=()
-            $names && keep=(-g)
-            wasm-opt -Oz ${keep[@]+"${keep[@]}"} --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types \
-                "$built" -o "$dest/mermaid.wasm" || return 1
-        else
-            cp "$built" "$dest/mermaid.wasm" || return 1
+            optimize_wasm_file "$dest/mermaid.wasm" "$names" false true || return 1
         fi
     fi
 }
@@ -1466,7 +2749,7 @@ copy_spell_wasm() {
         sp_dir=${sp_dir%$'\r'}
     fi
     if [[ -z $sp_dir && $has_dep == 1 && -f "${root:-}/Cargo.lock" ]]; then
-        need_meta=$(python3 -c '
+        need_meta=$(py_lf -c '
 import sys, tomllib
 pkgs = tomllib.load(open(sys.argv[1], "rb")).get("package", [])
 print("1" if any(p.get("name") == "rune-spell" and p.get("source") for p in pkgs) else "0")
@@ -1477,7 +2760,7 @@ print("1" if any(p.get("name") == "rune-spell" and p.get("source") for p in pkgs
         local meta_args=(--format-version 1 --filter-platform wasm32-unknown-unknown)
         if (( ${#features[@]} )); then
             local pkg_manifest
-            pkg_manifest=$(python3 -c '
+            pkg_manifest=$(py_lf -c '
 import json, sys
 m = json.load(sys.stdin)
 p = next((p for p in m["packages"] if p["name"] == sys.argv[1]), None)
@@ -1494,7 +2777,7 @@ if p is not None and p.get("manifest_path"):
                 return 1
             fi
         fi
-        sp_dir=$(python3 -c '
+        sp_dir=$(py_lf -c '
 import json, sys
 m = json.load(sys.stdin)
 pkg_name, kind, has_dep = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
@@ -1572,31 +2855,193 @@ sys.stdout.write(next(iter(dirs)))
             echo "missing compiled Rune spell module: $built" >&2
             return 1
         fi
+        cp "$built" "$dest/spell.wasm" || return 1
         if $run_opt; then
-            local keep=()
-            $names && keep=(-g)
-            wasm-opt -Oz ${keep[@]+"${keep[@]}"} --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types \
-                "$built" -o "$dest/spell.wasm" || return 1
-        else
-            cp "$built" "$dest/spell.wasm" || return 1
+            optimize_wasm_file "$dest/spell.wasm" "$names" false true || return 1
         fi
     fi
 }
 
+# Stages deferred `rune-i18n` locale blobs (`i18n/<id>.<hash16>.{txt,spans}`) from Cargo build
+# script `OUT_DIR/i18n/manifest.json` outputs discovered in the build's dep-info. Embedded locales
+# (`"embedded": true`) are skipped, every staged filename and 16-hex SHA-256 digest is verified
+# fail-closed, and symlinks or path traversal entries are rejected.
+copy_i18n_blobs() {
+    local dep=$1 dest=$2
+    [[ -f $dep ]] || return 0
+    python3 - "$dep" "$dest" "${root:-}" <<'PY'
+import hashlib, json, os, pathlib, re, sys
+
+dep_path = pathlib.Path(sys.argv[1])
+dest_dir = pathlib.Path(sys.argv[2])
+root_dir = sys.argv[3]
+
+OUT_DIR_PREFIX = r"(?:.+/)?build/[^/]+/out"
+BLOB_REF_RE = re.compile(rf"^{OUT_DIR_PREFIX}/(?:.+/)?i18n/[^/]+\.(?:txt|spans)$")
+MANIFEST_REF_RE = re.compile(rf"^{OUT_DIR_PREFIX}/(?:.+/)?i18n/manifest\.json$")
+RS_REF_RE = re.compile(rf"^{OUT_DIR_PREFIX}/i18n\.rs$")
+LOCALE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+SHA16_RE = re.compile(r"^[0-9a-f]{16}$")
+HASHED_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+\.[0-9a-f]{16}\.(?:txt|spans)$")
+SRC_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+\.(?:txt|spans)$")
+
+candidate_dirs = []
+seen_raw = set()
+
+for raw_line in dep_path.read_text(encoding="utf-8", errors="surrogateescape").splitlines():
+    line = raw_line.rstrip("\r")
+    # Match `copy_inter_faces`: preserve Make-escaped spaces before normalizing Windows slashes.
+    line = line.replace("\\ ", "\x1c").replace("\\", "/")
+    for tok in re.split(r"[ \t]+", line):
+        if not tok:
+            continue
+        tok = tok.replace("\x1c", " ")
+        if tok.endswith(":"):
+            tok = tok[:-1]
+        if BLOB_REF_RE.fullmatch(tok) or MANIFEST_REF_RE.fullmatch(tok):
+            cand = tok.rsplit("/", 1)[0]
+        elif RS_REF_RE.fullmatch(tok):
+            cand = tok[:-3]
+        else:
+            continue
+        if cand not in seen_raw:
+            seen_raw.add(cand)
+            candidate_dirs.append(cand)
+
+seen_real = set()
+out_i18n = dest_dir / "i18n"
+
+for raw_dir in candidate_dirs:
+    p = pathlib.Path(raw_dir)
+    if not p.is_absolute() and root_dir:
+        candidate_under_root = pathlib.Path(root_dir) / p
+        if candidate_under_root.exists() or candidate_under_root.is_symlink():
+            p = candidate_under_root
+    if p.is_symlink():
+        if (p / "manifest.json").exists() or (p / "manifest.json").is_symlink():
+            sys.exit(f"refusing symlink i18n directory: {p}")
+        continue
+    if not p.is_dir():
+        continue
+    manifest_path = p / "manifest.json"
+    if manifest_path.is_symlink():
+        sys.exit(f"refusing symlink in i18n manifest: {manifest_path}")
+    if not manifest_path.exists():
+        continue
+    if not manifest_path.is_file():
+        sys.exit(f"invalid i18n manifest (not a regular file): {manifest_path}")
+
+    real_dir = os.path.realpath(str(p))
+    if real_dir in seen_real:
+        continue
+    seen_real.add(real_dir)
+
+    try:
+        doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        sys.exit(f"invalid i18n manifest {manifest_path}: {exc}")
+
+    if not isinstance(doc, dict) or type(doc.get("version")) is not int or doc.get("version") != 1:
+        sys.exit(f"unsupported i18n manifest version in {manifest_path}")
+    locales = doc.get("locales")
+    if not isinstance(locales, list):
+        sys.exit(f"invalid i18n manifest locales list in {manifest_path}")
+
+    for entry in locales:
+        if not isinstance(entry, dict):
+            sys.exit(f"invalid i18n locale entry in {manifest_path}")
+        embedded = entry.get("embedded")
+        if not isinstance(embedded, bool):
+            sys.exit(f"invalid i18n locale embedded flag in {manifest_path}")
+        if embedded:
+            continue
+
+        locale_id = entry.get("id")
+        if not isinstance(locale_id, str) or not LOCALE_ID_RE.fullmatch(locale_id):
+            sys.exit(f"invalid i18n locale id {locale_id!r} in {manifest_path}")
+
+        for field, ext in (("txt", "txt"), ("spans", "spans")):
+            blob = entry.get(field)
+            if not isinstance(blob, dict):
+                sys.exit(f"missing i18n {field!r} object for locale {locale_id!r} in {manifest_path}")
+
+            src_name = blob.get("file")
+            if (
+                not isinstance(src_name, str)
+                or "/" in src_name
+                or "\\" in src_name
+                or ".." in src_name
+                or not SRC_NAME_RE.fullmatch(src_name)
+                or src_name != f"{locale_id}.{ext}"
+            ):
+                sys.exit(f"unsafe i18n source filename {src_name!r} in {manifest_path}")
+
+            sha16 = blob.get("sha256_16")
+            if not isinstance(sha16, str) or not SHA16_RE.fullmatch(sha16):
+                sys.exit(f"invalid i18n sha256_16 {sha16!r} for {src_name!r} in {manifest_path}")
+
+            asset_rel = blob.get("asset")
+            if (
+                not isinstance(asset_rel, str)
+                or "\\" in asset_rel
+                or ".." in asset_rel
+                or not asset_rel.startswith("i18n/")
+            ):
+                sys.exit(f"unsafe i18n asset path {asset_rel!r} in {manifest_path}")
+            hashed_name = asset_rel[len("i18n/"):]
+            if (
+                "/" in hashed_name
+                or "\\" in hashed_name
+                or ".." in hashed_name
+                or not HASHED_NAME_RE.fullmatch(hashed_name)
+                or hashed_name != f"{locale_id}.{sha16}.{ext}"
+            ):
+                sys.exit(f"unsafe i18n hashed filename {hashed_name!r} in {manifest_path}")
+
+            src_path = p / src_name
+            if src_path.is_symlink():
+                sys.exit(f"refusing symlink in i18n blob: {src_path}")
+            if not src_path.is_file():
+                sys.exit(f"missing i18n blob file: {src_path}")
+            if os.path.realpath(str(src_path.parent)) != real_dir:
+                sys.exit(f"i18n blob escapes manifest directory: {src_path}")
+
+            data = src_path.read_bytes()
+            actual_sha16 = hashlib.sha256(data).hexdigest()[:16]
+            if actual_sha16 != sha16:
+                sys.exit(
+                    f"i18n blob digest mismatch for {src_path}: "
+                    f"expected {sha16}, got {actual_sha16}"
+                )
+
+            out_i18n.mkdir(parents=True, exist_ok=True)
+            dst_path = out_i18n / hashed_name
+            if dst_path.exists():
+                if dst_path.is_symlink() or dst_path.read_bytes() != data:
+                    sys.exit(f"conflicting i18n blob target: {dst_path}")
+            else:
+                dst_path.write_bytes(data)
+PY
+}
+
 # Publishes staged files from `$next` into `$out` non-destructively (installing each file
-# individually without `rm -rf` on shared directories such as `math/` or `snippets/`), records
+# individually without `rm -rf` on shared directories such as `math/`, `snippets/`, or `i18n/`), records
 # sorted relative POSIX file paths in `.rune-web-build-manifest`, prunes only exact stale file
 # paths from the previous manifest, and removes now-empty subdirectories bottom-up with `rmdir`.
 publish_staged_output() {
-    local next_dir=$1 out_dir=$2
-    python3 - "$next_dir" "$out_dir" <<'PY'
-import os, pathlib, sys
+    local next_dir=$1 out_dir=$2 split_active=${3:-false} keep_n=${4:-0}
+    python3 - "$next_dir" "$out_dir" "$split_active" "$keep_n" <<'PY'
+import json, os, pathlib, re, sys
 
 next_dir = pathlib.Path(sys.argv[1])
 out_dir = pathlib.Path(sys.argv[2])
+split_active = sys.argv[3] == "true"
+keep_n = int(sys.argv[4]) if split_active else 0
 manifest_name = ".rune-web-build-manifest"
+history_name = ".rune-web-chunk-history.json"
 prev_manifest = out_dir / manifest_name
 next_manifest = next_dir / manifest_name
+history_path = out_dir / history_name
 
 MANAGED_FILES = {
     "app.js",
@@ -1608,6 +3053,10 @@ MANAGED_FILES = {
     "app-webgl_bg.wasm",
     "app-webgl_bg.wasm.d.ts",
     "loader.js",
+    "chunk-loader.js",
+    "split-manifest.json",
+    "split-manifest-webgl.json",
+    "assets.json",
     "Inter-Regular.ttf",
     "Inter-Medium.ttf",
     "Inter-SemiBold.ttf",
@@ -1615,7 +3064,9 @@ MANAGED_FILES = {
     "mermaid.wasm",
     "spell.wasm",
 }
-MANAGED_DIRS = {"snippets", "math"}
+MANAGED_DIRS = {"snippets", "math", "i18n"}
+SPLIT_CHUNK_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*)?\.[0-9a-f]{12}\.wasm$")
+SIDE_WASM_RE = re.compile(r"^(?:highlights|mermaid|spell)\.[0-9a-f]{12}\.wasm$")
 
 
 def is_allowed_manifest_path(rel: str) -> bool:
@@ -1624,11 +3075,30 @@ def is_allowed_manifest_path(rel: str) -> bool:
     parts = rel.split("/")
     if any(p in ("", ".", "..") or ":" in p for p in parts):
         return False
-    if rel in (manifest_name, "index.html"):
+    if rel in (manifest_name, history_name, "index.html"):
         return False
     if len(parts) == 1:
-        return parts[0] in MANAGED_FILES
+        return parts[0] in MANAGED_FILES or SPLIT_CHUNK_RE.fullmatch(parts[0]) is not None
     return parts[0] in MANAGED_DIRS
+
+
+def read_split_chunks_from_dir(d: pathlib.Path) -> list[str]:
+    found = set()
+    for mname in ("split-manifest.json", "split-manifest-webgl.json"):
+        mp = d / mname
+        if not mp.is_file():
+            continue
+        try:
+            data = json.loads(mp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        sh = data.get("shared")
+        if isinstance(sh, dict) and isinstance(sh.get("file"), str) and SPLIT_CHUNK_RE.fullmatch(sh["file"]):
+            found.add(sh["file"])
+        for ch in data.get("chunks") or []:
+            if isinstance(ch, dict) and isinstance(ch.get("file"), str) and SPLIT_CHUNK_RE.fullmatch(ch["file"]):
+                found.add(ch["file"])
+    return sorted(found)
 
 
 new_files = []
@@ -1638,7 +3108,7 @@ for dirpath, dirnames, filenames in os.walk(next_dir, followlinks=False):
     for name in filenames:
         p = pathlib.Path(dirpath) / name
         rel = p.relative_to(next_dir).as_posix()
-        if rel in (manifest_name, "index.html"):
+        if rel in (manifest_name, history_name, "index.html"):
             continue
         if p.is_symlink():
             sys.exit(f"refusing symlink in staged web build output: {rel}")
@@ -1646,36 +3116,91 @@ for dirpath, dirnames, filenames in os.walk(next_dir, followlinks=False):
 
 new_files.sort()
 new_set = set(new_files)
-next_manifest.write_text("".join(f"{rel}\n" for rel in new_files), encoding="utf-8", newline="\n")
 
 prev_entries = set()
-to_prune = []
 if prev_manifest.is_file():
     for raw in prev_manifest.read_text(encoding="utf-8").splitlines():
         rel = raw.rstrip("\r")
         if is_allowed_manifest_path(rel):
             prev_entries.add(rel)
-            if rel not in new_set:
-                to_prune.append(rel)
 
-if "loader.js" in new_set and "loader.js" not in prev_entries:
-    existing_loader = out_dir / "loader.js"
-    if existing_loader.exists() or existing_loader.is_symlink():
-        is_rune_loader = False
-        if existing_loader.is_file() and not existing_loader.is_symlink():
-            try:
-                existing_text = existing_loader.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError):
-                existing_text = ""
-            is_rune_loader = (
-                "// Runtime GPU variant loader for `scripts/web-build.sh --dual-gpu`."
-                in existing_text
+for guarded_name, marker_text, label in (
+    ("loader.js", "// Runtime GPU variant loader for `scripts/web-build.sh --dual-gpu`.", "Rune web-loader marker"),
+    ("chunk-loader.js", "// Runtime split-chunk loader for `scripts/web-build.sh --split`.", "Rune chunk-loader marker"),
+    ("assets.json", '"rune-web-assets-v1"', "Rune assets manifest schema"),
+):
+    if guarded_name in new_set and guarded_name not in prev_entries:
+        existing_file = out_dir / guarded_name
+        if existing_file.exists() or existing_file.is_symlink():
+            is_rune_file = False
+            if existing_file.is_file() and not existing_file.is_symlink():
+                try:
+                    existing_text = existing_file.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    existing_text = ""
+                is_rune_file = marker_text in existing_text
+            if not is_rune_file:
+                sys.exit(
+                    f"refusing to overwrite existing custom {existing_file}: "
+                    f"not tracked in .rune-web-build-manifest and missing {label}"
+                )
+
+retained_set = set()
+updated_history = None
+if keep_n > 0:
+    current_chunks = read_split_chunks_from_dir(next_dir)
+    prev_current = []
+    prev_retained = []
+    if history_path.is_file():
+        try:
+            hist = json.loads(history_path.read_text(encoding="utf-8"))
+            if isinstance(hist, dict):
+                prev_current = [f for f in (hist.get("current") or []) if isinstance(f, str) and SPLIT_CHUNK_RE.fullmatch(f)]
+                for gen in hist.get("retained") or []:
+                    if isinstance(gen, list):
+                        prev_retained.append([f for f in gen if isinstance(f, str) and SPLIT_CHUNK_RE.fullmatch(f)])
+        except (OSError, json.JSONDecodeError):
+            pass
+    if not prev_current:
+        prev_current = read_split_chunks_from_dir(out_dir)
+        if not prev_current:
+            prev_current = sorted(
+                rel for rel in prev_entries
+                if SPLIT_CHUNK_RE.fullmatch(rel) and not SIDE_WASM_RE.fullmatch(rel)
             )
-        if not is_rune_loader:
-            sys.exit(
-                f"refusing to overwrite existing custom {existing_loader}: "
-                "not tracked in .rune-web-build-manifest and missing Rune web-loader marker"
-            )
+    retained_gens = list(prev_retained)
+    if prev_current and set(prev_current) != set(current_chunks):
+        retained_gens.insert(0, prev_current)
+    retained_gens = retained_gens[:keep_n]
+    cleaned_gens = []
+    for gen in retained_gens:
+        live = [f for f in gen if f in prev_entries and (out_dir / f).is_file()]
+        if live:
+            cleaned_gens.append(live)
+            retained_set.update(f for f in live if f not in new_set)
+    updated_history = {"current": current_chunks, "retained": cleaned_gens}
+
+to_prune = [rel for rel in sorted(prev_entries) if rel not in new_set and rel not in retained_set]
+
+if any(rel.startswith("i18n/") for rel in new_files) or any(rel.startswith("i18n/") for rel in to_prune):
+    out_i18n = out_dir / "i18n"
+    if out_i18n.is_symlink():
+        sys.exit(f"refusing symlinked i18n output directory: {out_i18n}")
+    if out_i18n.exists() and not out_i18n.is_dir():
+        sys.exit(f"refusing non-directory i18n output path: {out_i18n}")
+
+for rel in new_files:
+    if not rel.startswith("i18n/"):
+        continue
+    dst = out_dir / rel
+    if rel not in prev_entries and (dst.exists() or dst.is_symlink()):
+        sys.exit(
+            f"refusing to overwrite untracked existing file {dst}: "
+            f"not tracked in .rune-web-build-manifest"
+        )
+
+tracked_files = sorted(new_set | retained_set)
+next_manifest.write_text("".join(f"{rel}\n" for rel in tracked_files), encoding="utf-8", newline="\n")
 
 for rel in new_files:
     src = next_dir / rel
@@ -1696,6 +3221,10 @@ for rel in to_prune:
         parent = parent.parent
 
 os.replace(next_manifest, prev_manifest)
+if updated_history is not None:
+    history_path.write_text(json.dumps(updated_history, indent=2) + "\n", encoding="utf-8", newline="\n")
+elif history_path.is_file() or history_path.is_symlink():
+    history_path.unlink()
 
 for dirpath, _, _ in os.walk(next_dir, topdown=False, followlinks=False):
     pathlib.Path(dirpath).rmdir()
@@ -1710,39 +3239,85 @@ build_once() {
     rm -rf "$next" || return 1
     mkdir -p "$next" || return 1
     local run_wasm_opt=false
-    if $opt; then
+    if [[ -n $opt_by ]]; then
+        if ! command -v wasm-opt >/dev/null 2>&1; then
+            echo "wasm-opt not found on PATH; --opt-by $opt_by requires binaryen's wasm-opt" >&2
+            return 1
+        fi
         run_wasm_opt=true
-    elif $size; then
+    elif $opt_level_explicit; then
+        if [[ $opt_level != none ]]; then
+            if ! command -v wasm-opt >/dev/null 2>&1; then
+                echo "wasm-opt not found on PATH; --opt-level $opt_level requires binaryen's wasm-opt" >&2
+                return 1
+            fi
+            run_wasm_opt=true
+        fi
+    elif $opt; then
+        run_wasm_opt=true
+    elif $size || $split; then
         if command -v wasm-opt >/dev/null 2>&1; then
             run_wasm_opt=true
         else
             echo "note: wasm-opt not found; skipping -Oz pass (install binaryen for smaller output)" >&2
         fi
     fi
+    local run_esbuild=false
+    if $size || $split; then
+        if command -v esbuild >/dev/null 2>&1; then
+            run_esbuild=true
+        else
+            echo "note: esbuild not found; skipping JS minification (install esbuild for smaller output)" >&2
+        fi
+    fi
     local report_named=""
+    local build_wasm_features="$DEFAULT_WASM_FEATURES_JSON"
     if $size_report && ! ($dev || $names); then
         report_named="$out/.wasm-size-report.named.wasm"
     fi
-    build_wasm_variant app "$next" "$run_wasm_opt" "$report_named" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    if $split; then
+        build_split_wasm app "$next" "$run_wasm_opt" "$report_named" "$run_esbuild" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    else
+        build_wasm_variant app "$next" "$run_wasm_opt" "$report_named" "$run_esbuild" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    fi
     copy_inter_faces "${artifact%.wasm}.d" "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     copy_math_assets "${artifact%.wasm}.d" "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     copy_highlights_wasm "${artifact%.wasm}.d" "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     copy_mermaid_wasm "${artifact%.wasm}.d" "$next" "$run_wasm_opt" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     copy_spell_wasm "${artifact%.wasm}.d" "$next" "$run_wasm_opt" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    copy_i18n_blobs "${artifact%.wasm}.d" "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     if $dual_gpu; then
-        build_wasm_variant app-webgl "$next" "$run_wasm_opt" "" --features "$resolved_webgl_feature" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+        if $split; then
+            build_split_wasm app-webgl "$next" "$run_wasm_opt" "" "$run_esbuild" --features "$resolved_webgl_feature" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+            verify_dual_split_manifests "$next/split-manifest.json" "$next/split-manifest-webgl.json" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+        else
+            build_wasm_variant app-webgl "$next" "$run_wasm_opt" "" "$run_esbuild" --features "$resolved_webgl_feature" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+        fi
+        copy_i18n_blobs "${artifact%.wasm}.d" "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    fi
+    if $split; then
+        if [[ ! -f "$script_dir/web-chunk-loader.mjs" ]]; then
+            echo "missing Rune split chunk loader: $script_dir/web-chunk-loader.mjs" >&2
+            [[ -n ${report_named:-} ]] && rm -f "$report_named"
+            return 1
+        fi
+        cp "$script_dir/web-chunk-loader.mjs" "$next/chunk-loader.js" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    fi
+    stamp_side_assets "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    if $dual_gpu; then
         if [[ ! -f "$script_dir/web-loader.mjs" ]]; then
             echo "missing Rune dual-GPU loader: $script_dir/web-loader.mjs" >&2
             [[ -n ${report_named:-} ]] && rm -f "$report_named"
             return 1
         fi
         cp "$script_dir/web-loader.mjs" "$next/loader.js" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
-        stamp_loader_versions "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+        stamp_loader_versions "$next" "$build_wasm_features" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     fi
-    publish_staged_output "$next" "$out" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    write_assets_manifest "$next" "$build_wasm_features" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    publish_staged_output "$next" "$out" "$split" "$keep_chunks" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     if $html; then
         if [[ ! -e $out/index.html ]] || grep -qF "$marker" "$out/index.html"; then
-            write_html || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+            write_html "$build_wasm_features" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
         else
             if [[ $report_format == json ]]; then
                 echo "Kept $out/index.html: it has no generated-by marker." >&2
@@ -1776,8 +3351,17 @@ JS
         rm -f "$out/reload.js" "$out/.stamp" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     fi
     if $size_report; then
-        local report_src="${report_named:-$out/app_bg.wasm}" report_rc=0
-        run_size_report "$out/app_bg.wasm" "$report_src" "$report_format" || report_rc=$?
+        local report_src="${report_named:-$out/app_bg.wasm}" report_manifest="" report_webgl_wasm="" report_webgl_manifest="" report_rc=0
+        if $split && [[ -f "$out/split-manifest.json" ]]; then
+            report_manifest="$out/split-manifest.json"
+        fi
+        if $dual_gpu && [[ -f "$out/app-webgl_bg.wasm" ]]; then
+            report_webgl_wasm="$out/app-webgl_bg.wasm"
+            if $split && [[ -f "$out/split-manifest-webgl.json" ]]; then
+                report_webgl_manifest="$out/split-manifest-webgl.json"
+            fi
+        fi
+        run_size_report "$out/app_bg.wasm" "$report_src" "$report_format" "$report_manifest" "$report_webgl_wasm" "$report_webgl_manifest" || report_rc=$?
         [[ -n ${report_named:-} ]] && rm -f "$report_named"
         (( report_rc == 0 )) || return "$report_rc"
         if [[ $report_format == json ]]; then
@@ -1799,22 +3383,27 @@ if ! $watch; then
     exit
 fi
 echo "Watching. Serve the folder with: python3 -m http.server 8000 -d $out (then open http://localhost:8000)"
-# Poll the workspace members' files, skipping build output, and return once one changed after
-# the build started (so an edit made during a build is not lost) or one appeared or went away.
+# Poll the workspace members' files, skipping build output and Cargo's target directory, and
+# return once one changed after the build started (so an edit made during a build is not lost)
+# or one appeared or went away.
 wait_for_change() {
     META=$meta python3 - "$out" "$1" <<'PY'
 import json, os, sys, time
-out, since = os.path.realpath(sys.argv[1]), float(sys.argv[2])
+def canon(path):
+    return os.path.normcase(os.path.realpath(path))
+out, since = sys.argv[1], float(sys.argv[2])
 m = json.loads(os.environ["META"])
 root = m["workspace_root"]
+target = m.get("target_directory")
 dirs = {os.path.dirname(p["manifest_path"]) for p in m["packages"]}
 def scan():
+    excluded = {canon(p) for p in (out, target) if p}
     seen = {}
     paths = [os.path.join(root, "Cargo.toml"), os.path.join(root, "Cargo.lock")]
     for top in dirs:
         for here, subdirs, files in os.walk(top):
             subdirs[:] = [d for d in subdirs if d not in ("target", "node_modules") and not d.startswith(".")
-                          and os.path.realpath(os.path.join(here, d)) != out]
+                          and canon(os.path.join(here, d)) not in excluded]
             paths += [os.path.join(here, f) for f in files]
     for path in paths:
         try: seen[path] = os.stat(path).st_mtime
@@ -1828,7 +3417,7 @@ while True:
 PY
 }
 while true; do
-    started=$(python3 -c 'import time; print(time.time())')
+    started=$(py_lf -c 'import time; print(time.time())')
     build_once || echo "Build failed; waiting for the next change." >&2
     wait_for_change "$started"
 done

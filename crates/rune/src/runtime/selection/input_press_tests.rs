@@ -30,7 +30,7 @@ fn display_box<S: 'static>(rt: &Runtime<S>, key: &str, start: usize, end: usize)
     let spec = n.text_spec().expect("text spec");
     let flow = n.text_layout().expect("text layout").view();
     let s = core.env.scale;
-    let [ox, oy] = links::origin(core.tree.tables.node_inset(n), spec, flow, core.drawn_box(i), s, z);
+    let [ox, oy] = links::origin(core.node_inset(n), spec, flow, core.drawn_box(i), s, z);
     let px = s / z.max(1e-4);
     let (bb, _) = flow
         .range_boxes(start, end, true)
@@ -38,10 +38,10 @@ fn display_box<S: 'static>(rt: &Runtime<S>, key: &str, start: usize, end: usize)
         .next()
         .unwrap_or_else(|| panic!("no box for {start}..{end} on {key:?}"));
     [
-        ox + bb.x0 as f32 / px - scroll_x,
-        oy + bb.y0 as f32 / px,
-        ox + bb.x1 as f32 / px - scroll_x,
-        oy + bb.y1 as f32 / px,
+        ox + bb.x0 / px - scroll_x,
+        oy + bb.y0 / px,
+        ox + bb.x1 / px - scroll_x,
+        oy + bb.y1 / px,
     ]
 }
 

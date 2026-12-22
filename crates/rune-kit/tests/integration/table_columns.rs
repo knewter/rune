@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::cell::Cell as StdCell;
 use std::rc::Rc;
 
-use rune::accesskit::Action;
+use rune::a11y::Action;
 use rune::runtime::ElementInfo;
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, PointerPress, Runtime, col, row};
 use rune_kit::{Cell, Kit, SortDir, Table, TableColumn, TableState, TableStyle};
@@ -24,7 +24,7 @@ fn header<S>(rt: &Runtime<S>, id: &str) -> ElementInfo {
     find(rt, |e| e.role == "columnheader" && e.key.as_deref() == Some(id)).remove(0)
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, role: &str, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, role: &str, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["role"] == role && v["key"] == key {
         return Some(v);
     }

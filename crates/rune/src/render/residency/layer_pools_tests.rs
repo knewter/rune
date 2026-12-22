@@ -177,7 +177,7 @@ fn capture(renderer: &Renderer, what: &str) -> LayerSurfacePools {
         "{what}: class sums must equal owners.layer_surfaces: {pools:?}",
     );
 
-    let layers = &renderer.layers;
+    let layers = renderer.layers_fx();
     let count = |c: C| pools.class(c).allocations as usize;
     let active_tiles: usize = layers.tiled.active.iter().map(|al| al.tiles.len()).sum();
     assert_eq!(
@@ -441,20 +441,20 @@ fn tiled_and_retained_cache_layer_pools_reconcile_with_layer_surfaces() {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn draw_armed(gpu: &Gpu, renderer: &mut Renderer, rt: &mut crate::Runtime<u8>, size: (u32, u32)) {
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("layer-pools-damage-target"),
-        size: wgpu::Extent3d {
+        size: rune_gpu::Extent3d {
             width: size.0,
             height: size.1,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::COPY_DST,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_SRC
+            | rune_gpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
@@ -549,7 +549,7 @@ fn retained_damage_texture_is_its_own_layer_surface_class() {
     }
     gpu.queue.submit(std::iter::empty());
     gpu.device
-        .poll(wgpu::PollType::wait_indefinitely())
+        .poll(rune_gpu::PollType::wait_indefinitely())
         .expect("rest retire poll");
     assert!(!renderer.has_retained_damage());
     let rested = capture(&renderer, "retained damage rested");
@@ -628,11 +628,11 @@ fn scroll_fade_blur_layer_portion_reconciles_and_keeps_blur_scratch_out() {
         (sfb.pinned_bytes, sfb.used_bytes),
         (sfb.allocated_bytes, sfb.allocated_bytes)
     );
-    // Each strip keeps one source texture here and its 4 blur scratch allocations in
-    // `BlurSurfaces`; no class counts the scratch.
+    // Each strip keeps one source texture here and its 2 blur scratch allocations (tmp texture +
+    // packed uniform buffer) plus 1 shared `quad_slab` in `BlurSurfaces`; no class counts scratch.
     let blur = renderer.residency().owner(ResourceOwner::BlurSurfaces);
     assert!(
-        blur.allocations >= 4 * sfb.allocations,
+        blur.allocations >= 2 * sfb.allocations + 1,
         "strip blur scratch must stay in BlurSurfaces: blur={blur:?} sfb={sfb:?}",
     );
 }

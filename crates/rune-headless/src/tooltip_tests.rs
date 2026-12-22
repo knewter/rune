@@ -9,7 +9,7 @@ fn settle<S: 'static>(rt: &mut Runtime<S>) {
     rt.frame(1.0 / 60.0);
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
@@ -435,4 +435,72 @@ fn headless_popover_and_hover_card_boundary_confines_placement_and_defaults_to_u
     settle(&mut rt);
     assert_eq!(find_el(&rt, "hp-content").target, pop_unbounded);
     assert_eq!(find_el(&rt, "hhc-card").target, card_unbounded);
+}
+
+#[test]
+fn tooltip_and_hover_card_anchor_rect_anchor_key_and_build_overlay() {
+    #[derive(Clone, Copy)]
+    struct S {
+        open: bool,
+        use_key: bool,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut layer = Vec::new();
+        let mut tip = Tooltip::new("ht")
+            .open(s.open)
+            .placement(Placement::BottomStart)
+            .gap(4.0)
+            .content(col().size(80.0, 24.0));
+        let mut card = HoverCard::new("hh")
+            .open(s.open)
+            .placement(Placement::RightStart)
+            .gap(6.0)
+            .content(col().size(90.0, 30.0));
+        if s.use_key {
+            tip = tip.anchor_rect([120.0, 80.0, 20.0, 10.0]).anchor_key("ext");
+            card = card.anchor_rect([120.0, 80.0, 20.0, 10.0]).anchor_key("ext");
+        } else {
+            tip = tip.anchor_key("ext").anchor_rect([120.0, 80.0, 20.0, 10.0]);
+            card = card.anchor_key("ext").anchor_rect([120.0, 80.0, 20.0, 10.0]);
+        }
+        tip.build_overlay(&mut layer);
+        card.build_overlay(&mut layer);
+        crate::root(
+            rune::el().size(400.0, 300.0).child(rune::el().key("ext").absolute(30.0, 40.0).size(50.0, 20.0)),
+            layer,
+        )
+    }
+
+    let mut rt = Runtime::new(S { open: false, use_key: false }, view, (400.0, 300.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    assert!(rt.elements().iter().all(|e| e.key.as_deref() != Some("ht-tooltip")));
+    assert!(rt.elements().iter().all(|e| e.key.as_deref() != Some("hh-card")));
+
+    rt.update(|s, _| s.open = true);
+    settle(&mut rt);
+    assert_eq!(find_el(&rt, "ht-tooltip").target, [120.0, 94.0, 80.0, 24.0]);
+    assert_eq!(find_el(&rt, "hh-card").target, [146.0, 80.0, 90.0, 30.0]);
+
+    rt.update(|s, _| s.use_key = true);
+    settle(&mut rt);
+    assert_eq!(find_el(&rt, "ht-tooltip").target, [30.0, 64.0, 80.0, 24.0]);
+    assert_eq!(find_el(&rt, "hh-card").target, [86.0, 40.0, 90.0, 30.0]);
+}
+
+#[test]
+fn tooltip_state_overflowing_deadline_completes_immediately_and_tick_recovers() {
+    let mut st = TooltipState::new(f64::MAX, f64::MAX);
+    assert_eq!(effects(st.step(TooltipEvent::TriggerEnter { now: f64::MAX })), vec![TooltipEffect::Opened]);
+    assert_eq!(st.phase(), TooltipPhase::Open);
+
+    assert_eq!(effects(st.step(TooltipEvent::TriggerLeave { now: f64::MAX })), vec![TooltipEffect::Closed]);
+    assert_eq!(st.phase(), TooltipPhase::Closed);
+
+    st.phase = TooltipPhase::Opening { due: f64::INFINITY };
+    assert_eq!(effects(st.step(TooltipEvent::Tick { now: 0.0 })), vec![TooltipEffect::Opened]);
+    assert_eq!(st.phase(), TooltipPhase::Open);
+
+    st.phase = TooltipPhase::Closing { due: f64::NAN };
+    assert_eq!(effects(st.step(TooltipEvent::Tick { now: 0.0 })), vec![TooltipEffect::Closed]);
+    assert_eq!(st.phase(), TooltipPhase::Closed);
 }

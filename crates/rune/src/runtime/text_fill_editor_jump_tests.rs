@@ -1,11 +1,12 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::rc::Rc;
 
 use super::*;
 use crate::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
-use crate::render::KIND_GLYPH;
 use crate::{
     Color, Cx, El, Env, Ime, PaintCommand, Runtime, ScrollSpec, TextEdit, TextStyle, Tx, col, el,
-    text_input,
+    text, text_input,
 };
 
 const INTER: &[u8] = include_bytes!("../../assets/Inter-Regular.ttf");
@@ -29,7 +30,7 @@ fn init_without_bg_fill<S: 'static>(rt: &mut Runtime<S>) {
     rt.commit(&Tx::default());
     let _ = rt.core_mut().scene.frame();
     let _ = rt.core_mut().step_scroll(0.0);
-    rt.core_mut().paint.keep.off_once = true;
+    rt.core_mut().paint.keep.or_insert().off_once = true;
     rt.build();
 }
 
@@ -50,7 +51,7 @@ fn jump_and_paint<S: 'static>(rt: &mut Runtime<S>, scroll_key: &str, target: f64
         st.max
     );
     st.offset = target;
-    rt.core_mut().paint.keep.off_once = true;
+    rt.core_mut().paint.keep.or_insert().off_once = true;
     rt.build();
     rt.core().scroll.scrolls[&sid].offset
 }
@@ -107,7 +108,7 @@ fn shaped_count<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
 fn is_line_shaped<S: 'static>(rt: &Runtime<S>, key: &str, target_line: usize) -> bool {
     let p = editor_layout(rt, key);
     let mut line_no = 0usize;
-    for q in &p.paragraphs {
+    for q in p.paragraphs.iter() {
         let next = line_no + q.lines as usize;
         if target_line >= line_no && target_line < next {
             return q.is_shaped();
@@ -130,7 +131,7 @@ fn scroll_id<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
 fn glyph_quads(instances: &[Instance]) -> Vec<([u32; 4], [u32; 4], [u32; 4])> {
     instances
         .iter()
-        .filter(|i| i.params[1] == KIND_GLYPH)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Glyph))
         .map(|i| {
             (
                 i.rect.map(f32::to_bits),
@@ -166,7 +167,7 @@ fn assert_visible_rows_shaped_at<S: 'static>(
     let band_hi = target_y_px + (viewport_h - 20.0) * scale;
     let mut visible_indices = Vec::new();
     let mut line_no = 0usize;
-    for q in &p.paragraphs {
+    for q in p.resolved_paragraphs() {
         if q.y + q.height > band_lo && q.y < band_hi {
             assert!(
                 q.is_shaped(),
@@ -299,7 +300,7 @@ fn multiline_editor_scroll_jumps_emit_complete_first_frame_glyphs_across_scales(
             "scale={scale}: forward jump prepaint must shape only visible rows"
         );
         rt.core_mut().fill_text_near();
-        rt.core_mut().paint.keep.off_once = true;
+        rt.core_mut().paint.keep.or_insert().off_once = true;
         rt.build();
         let fwd_settled = glyph_quads(&rt.instances);
         assert_eq!(
@@ -336,7 +337,7 @@ fn multiline_editor_scroll_jumps_emit_complete_first_frame_glyphs_across_scales(
             "scale={scale}: reverse jump must preserve waiting offscreen lines"
         );
         rt.core_mut().fill_text_near();
-        rt.core_mut().paint.keep.off_once = true;
+        rt.core_mut().paint.keep.or_insert().off_once = true;
         rt.build();
         let rev_settled = glyph_quads(&rt.instances);
         assert_eq!(
@@ -497,7 +498,7 @@ fn collapsed_and_unclipped_transforms_do_not_trigger_unbounded_synchronous_edito
         "unclipped rotate(0.1) editor must keep waiting paragraphs unshaped (shaped={shaped_rot})"
     );
     let gen_rot = rt_rotated.core().tree.text_fill_gen;
-    rt_rotated.core_mut().paint.keep.off_once = true;
+    rt_rotated.core_mut().paint.keep.or_insert().off_once = true;
     rt_rotated.build();
     assert_eq!(
         shaped_count(&rt_rotated, "editor"),
@@ -601,6 +602,183 @@ fn retained_layer_editor_fills_visible_viewport_while_preserving_partial_coverag
         "retained layer painted_interval must stay bounded around visible viewport: {:?}",
         cov.painted_interval
     );
+}
+
+#[test]
+fn retained_layer_readonly_by_line_clamps_fill_to_viewport_and_keeps_partial_coverage() {
+    struct CodeState {
+        body: String,
+    }
+    const LAYER_ID: RetainedLayerId = RetainedLayerId(7_236);
+    fn view(s: &CodeState, _: &mut Cx<CodeState>) -> El {
+        let spec = RetainedLayerSpec::new(LAYER_ID).with_scroll(ScrollConfig::vertical(
+            PopulatedRange::vertical(0.0, 14_400.0),
+            0.0,
+        ));
+        el().w_full()
+            .h_full()
+            .fill(Color::BLACK)
+            .child(
+                col()
+                    .key("scroller")
+                    .absolute(10.0, 10.0)
+                    .size(220.0, 120.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(
+                        text(s.body.as_str())
+                            .key("code")
+                            .font(TextStyle::new(13.0, 400.0).mono().lh(18.0))
+                            .color(Color::WHITE)
+                            .w_full()
+                            .wrap_anywhere()
+                            .by_line(),
+                    )
+                    .retained_layer(spec),
+            )
+            .child(
+                text("a\nb\nc")
+                    .key("clamped")
+                    .absolute(0.0, 140.0)
+                    .font(TextStyle::new(13.0, 400.0).mono().lh(18.0))
+                    .w(200.0)
+                    .wrap_anywhere()
+                    .by_line()
+                    .max_lines(2),
+            )
+    }
+
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let mut rt = Runtime::with_text(
+        CodeState {
+            body: make_lines(800),
+        },
+        view,
+        (260.0, 180.0),
+        Env::new(true, 1.0),
+        embedded_text_system(),
+    );
+    init_without_bg_fill(&mut rt);
+
+    let clamped = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.named("clamped"))
+        .expect("clamped node");
+    assert!(
+        !clamped.text().expect("clamped text").by_paragraph(false),
+        "max_lines must bypass read-only by_line ParagraphLayout deferral"
+    );
+
+    assert!(
+        editor_layout(&rt, "code").waiting(),
+        "800-line retained by_line block must leave offscreen paragraphs waiting on frame 0"
+    );
+    assert!(is_line_shaped(&rt, "code", 0) && is_line_shaped(&rt, "code", 5));
+    // Line 50 sits at y = 900 pt, inside the 1,024 pt retained capture overscan window.
+    assert!(
+        !is_line_shaped(&rt, "code", 50),
+        "overscan line inside retained capture must stay unshaped on synchronous frame 0"
+    );
+    let shaped0 = shaped_count(&rt, "code");
+    assert!(
+        shaped0 < 32,
+        "synchronous frame 0 fill must stay clamped to viewport (shaped={shaped0})"
+    );
+    assert!(
+        rt.core().text_fill_due(),
+        "unshaped overscan lines must schedule incremental fill_text"
+    );
+
+    let content0 = rt
+        .present_layer_content(LAYER_ID)
+        .expect("retained layer content on frame 0");
+    assert!(!glyph_quads(&content0.instances).is_empty());
+    let cov0 = content0.painted_coverage;
+    assert!(
+        cov0.culled_any && cov0.painted_interval.max_y < 400.0,
+        "proven_interval must stop before unshaped overscan lines: {cov0:?}"
+    );
+
+    jump_and_paint(&mut rt, "scroller", 7_200.0);
+    let vis = assert_visible_rows_shaped_at(
+        &rt,
+        "scroller",
+        "code",
+        7_200.0,
+        1.0,
+        120.0,
+        "retained-by-line-jump",
+    );
+    assert!(vis.iter().all(|&l| (380..=430).contains(&l)));
+    assert!(!is_line_shaped(&rt, "code", 350));
+    assert!(!is_line_shaped(&rt, "code", 450));
+    let shaped1 = shaped_count(&rt, "code");
+    assert!(
+        shaped1 < 64,
+        "jump fill must stay clamped to viewport (shaped={shaped1})"
+    );
+    let content1 = rt
+        .present_layer_content(LAYER_ID)
+        .expect("retained layer content after jump");
+    assert!(!glyph_quads(&content1.instances).is_empty());
+    let cov1 = content1.painted_coverage;
+    assert!(
+        cov1.culled_any && cov1.painted_interval.max_y - cov1.painted_interval.min_y < 600.0,
+        "proven_interval after jump must stop before unshaped overscan lines: {cov1:?}"
+    );
+}
+
+#[test]
+fn non_scroll_retained_layer_readonly_by_line_stays_unclamped() {
+    struct DrawerState {
+        body: String,
+    }
+    const LAYER_ID: RetainedLayerId = RetainedLayerId(7_237);
+    fn view(s: &DrawerState, _: &mut Cx<DrawerState>) -> El {
+        // Non-scroll retained layer (`fixed_viewport_box == false`): `record_captured_text_coverage`
+        // skips it and `clip` resets to `NO_CLIP`, so off-viewport rows must stay unclamped.
+        el().w_full().h_full().fill(Color::BLACK).child(
+            col()
+                .key("drawer")
+                .absolute(10.0, 10.0)
+                .w(220.0)
+                .child(
+                    text(s.body.as_str())
+                        .key("code")
+                        .font(TextStyle::new(13.0, 400.0).mono().lh(18.0))
+                        .color(Color::WHITE)
+                        .w_full()
+                        .wrap_anywhere()
+                        .by_line(),
+                )
+                .retained_layer(RetainedLayerSpec::new(LAYER_ID)),
+        )
+    }
+
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let mut rt = Runtime::with_text(
+        DrawerState {
+            body: make_lines(40),
+        },
+        view,
+        (260.0, 180.0),
+        Env::new(true, 1.0),
+        embedded_text_system(),
+    );
+    init_without_bg_fill(&mut rt);
+
+    // Line 35 sits at y = 640 pt, well past the 180 pt window viewport; non-scroll capture must
+    // synchronously shape every line so translated/non-scroll layers never capture blank rows.
+    assert!(
+        !editor_layout(&rt, "code").waiting(),
+        "non-scroll retained by_line block must not leave waiting lines"
+    );
+    assert_eq!(shaped_count(&rt, "code"), 40);
+    assert!(is_line_shaped(&rt, "code", 35));
 }
 
 #[test]

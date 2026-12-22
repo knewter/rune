@@ -1,0 +1,39 @@
+# Following upstream
+
+This fork's `dev` is upstream `anomalyco/rune` `dev` plus the features Dozer needs and upstream does not have. It follows upstream by **merge**. It is never rebased and never force-pushed, because an app pins its revisions.
+
+## Rules
+
+- Merge, with judgement. Read what upstream landed in an area before resolving it: some of it is worth using, and some of it replaces a fork feature.
+- Where upstream now does what a fork commit did, take upstream's and drop the fork's, and say so in the merge message with the upstream commit.
+- Where both changed behaviour, start from upstream's structure and put the fork's behaviour back into it. Keep the fork's public names.
+- Drop neither side silently. The merge message names every fork feature dropped or reworked.
+- Push to this fork only. Nothing is filed upstream.
+- The fork's `dev` moves only after Dozer has built and passed on the candidate branch.
+
+## Steps
+
+1. Fetch, then **fix the upstream commit** and write it down. Do not chase it.
+2. Branch `dozer-dev-candidate-<mmdd>` from the revision Dozer pins. Check that the pin contains the fork's `dev`, and merge in whichever side lacks the other.
+3. `git merge --no-commit` with `merge.conflictStyle=zdiff3` and a high `merge.renameLimit`.
+4. Look past the conflict markers. When upstream moves a crate or a folder, git leaves two traps that it does not report:
+   - a file the fork *added* stays at the old path, where no module declares it, so its code and its tests stop being built without an error;
+   - a file upstream *split* shows as deleted on one side, with the fork's version left in the tree.
+   So list the files the fork added (`git diff --diff-filter=A <base> <pin>`) and find each one's module declaration. Then check every line the fork added against the merged tree, not counting the stale files.
+5. Take upstream's `Cargo.lock` and let Cargo add what the fork's dependencies need.
+6. `cargo check` for the host, `wasm32-unknown-unknown`, `aarch64-linux-android` and `armv7-linux-androideabi`: each compiles code the others never see.
+7. Tests with `--profile test-quick` and filters for the areas resolved. The default `test` profile takes about two hours and 40 GB of memory.
+8. Record any failure that also happens on the pin before the merge as such, by running it there.
+9. Build Dozer on the candidate: its shell tests, desktop, web and phone builds, and the phone's speed against the pin.
+10. Move the fork's `dev` to the candidate.
+
+## Merges so far
+
+| Date | Upstream | Notes |
+| --- | --- | --- |
+| 28 November 2026 | `15041b21` | `rune` split into crates; upstream's own Android host |
+| 12 December 2026 | `770052b78` | Many fork features became upstream's |
+| 14 December 2026 | `51ec9b68f` | |
+| 22 December 2026 | `c0af9d08e` | Candidate. Upstream dropped wgpu, winit, Parley and AccessKit for its own code, and with wgpu every OpenGL and WebGL2 renderer. The fork carries none: without a usable GPU, Rune draws on its CPU renderer |
+
+Each merge commit's message is its ledger.

@@ -53,16 +53,7 @@ fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
 }
 
 fn encode_solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut enc = png::Encoder::new(&mut out, w, h);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    let mut writer = enc.write_header().expect("png header");
-    writer
-        .write_image_data(&rgba.repeat((w * h) as usize))
-        .expect("png body");
-    drop(writer);
-    out
+    crate::test_fixtures::encode_png_solid(w, h, rgba)
 }
 
 /// Encodes one 16-byte ASTC 2D void-extent block (constant colour across the block).
@@ -587,4 +578,230 @@ fn rejecting_uploader_keeps_is_ready_false_until_accepting_uploader_publishes_ta
     );
     assert!(wait_until(Duration::from_secs(2), || wakes.load(Ordering::Acquire) == 1));
     assert_eq!(acceptor.tail_publishes.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn dropping_sole_image_in_waker_and_after_wait_frees_tail_leases_immediately() {
+    let mut guard = ReadyBudgetGuard::lock();
+    const DEV_KEY: u64 = 0x6559_0007;
+    let uploader = MockTailUploader::new(DEV_KEY);
+    guard.register(DEV_KEY, &uploader);
+    ImageCache::set_gpu_budget(Some(GpuBudget {
+        resident: 16 * 1024 * 1024,
+        volatile: 0,
+    }));
+
+    // 1. Dropping the sole handle inside the completion waker must free the tail lease before the
+    //    waker returns (the worker has already dropped `PendingPixels` / `Arc<FrameInner>`).
+    let slot: Arc<Mutex<Option<crate::Image>>> = Arc::new(Mutex::new(None));
+    let stored = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let leases_before = Arc::new(AtomicUsize::new(usize::MAX));
+    let leases_after = Arc::new(AtomicUsize::new(usize::MAX));
+    let wakes = Arc::new(AtomicUsize::new(0));
+
+    let slot_w = Arc::clone(&slot);
+    let stored_w = Arc::clone(&stored);
+    let done_w = Arc::clone(&done);
+    let before_w = Arc::clone(&leases_before);
+    let after_w = Arc::clone(&leases_after);
+    let wakes_w = Arc::clone(&wakes);
+    let live_leases_w = Arc::clone(&uploader.live_leases);
+    let cache = ImageCache::new(Arc::new(move || {
+        wakes_w.fetch_add(1, Ordering::AcqRel);
+        if !wait_until(Duration::from_secs(5), || stored_w.load(Ordering::Acquire)) {
+            return;
+        }
+        if let Some(img) = slot_w.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            before_w.store(live_leases_w.load(Ordering::Acquire), Ordering::Release);
+            drop(img);
+            after_w.store(live_leases_w.load(Ordering::Acquire), Ordering::Release);
+        }
+        done_w.store(true, Ordering::Release);
+    }));
+
+    let img = cache.load(encode_solid_png(128, 128, [30, 140, 210, 255]));
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(img);
+    stored.store(true, Ordering::Release);
+
+    assert!(
+        wait_until(Duration::from_secs(5), || done.load(Ordering::Acquire)),
+        "completion waker must run and drop the sole Image handle"
+    );
+    assert_eq!(wakes.load(Ordering::Acquire), 1);
+    assert_eq!(
+        leases_before.load(Ordering::Acquire),
+        1,
+        "PublishedTail lease must be live before dropping the sole Image handle"
+    );
+    assert_eq!(
+        leases_after.load(Ordering::Acquire),
+        0,
+        "dropping the sole Image inside the completion waker must free PublishedTail leases at once"
+    );
+    assert_eq!(uploader.live_leases.load(Ordering::Acquire), 0);
+
+    // 2. Dropping the sole handle immediately after `wait()` returns must also free the tail lease
+    //    at once without waiting for `PendingReady::complete` to return.
+    let wait_cache = ImageCache::new(Arc::new(|| {}));
+    let wait_img = wait_cache.load(encode_solid_png(128, 128, [210, 80, 140, 255]));
+    assert_eq!(wait_img.wait(), Ok([128, 128]));
+    assert!(wait_img.is_ready());
+    assert_eq!(uploader.live_leases.load(Ordering::Acquire), 1);
+    drop(wait_img);
+    assert_eq!(
+        uploader.live_leases.load(Ordering::Acquire),
+        0,
+        "dropping the sole Image immediately after wait() must free PublishedTail leases at once"
+    );
+}
+
+#[test]
+fn finish_frame_and_submit_pin_reuse_atlas_list_capacities_and_clear_on_drop() {
+    use crate::pixels::{Backing, ImageAtlas};
+    use crate::{
+        HeadState, ImageLimits, head_state_for_test, pin_atlas_for_submit, unpin_atlas_after_submit,
+    };
+
+    let _guard = ReadyBudgetGuard::lock();
+    const DEV_KEY: u64 = 0x7000_9401;
+    const HEAD_BYTES: u64 = 192 * 192 * 4;
+    ImageCache::set_gpu_budget(Some(GpuBudget { resident: 8 * HEAD_BYTES, volatile: 0 }));
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let load = |rgba: [u8; 4]| {
+        let img = cache.load_with_limits(
+            encode_solid_png(192, 192, rgba),
+            ImageLimits::new().with_gpu_only(true).with_mips(false),
+        );
+        assert_eq!(img.wait(), Ok([192, 192]));
+        img
+    };
+    let img_a = load([20, 120, 220, 255]);
+    let img_b = load([220, 90, 40, 255]);
+
+    let mut win_a = ImageAtlas::default();
+    let mut win_b = ImageAtlas::default();
+    for win in [&mut win_a, &mut win_b] {
+        win.set_backing(Backing::Gpu);
+        win.set_gpu_device_key(Some(DEV_KEY));
+    }
+    let (id_a, id_b) = (win_a.atlas_id(), win_b.atlas_id());
+    assert_eq!(crate::residency::atlas_list_caps_for_test(id_a), None);
+
+    assert!(win_a.place(img_a.pixels(), [192.0, 192.0]).is_some());
+    assert!(win_a.place(img_b.pixels(), [192.0, 192.0]).is_some());
+    win_a.end_frame();
+    let caps = crate::residency::atlas_list_caps_for_test(id_a).expect("tracked atlas lists");
+    assert!(caps.0 >= 2 && caps.1 >= 2 && caps.2 >= 2, "unexpected caps: {caps:?}");
+
+    unpin_atlas_after_submit(id_a);
+    assert_eq!(crate::residency::atlas_list_caps_for_test(id_a), Some(caps));
+    pin_atlas_for_submit(id_a);
+    assert_eq!(crate::residency::atlas_list_caps_for_test(id_a), Some(caps));
+
+    // Second frame + shared second window (promotes head sets to `Many`) reuse `win_a`'s buffers.
+    assert!(win_a.place(img_a.pixels(), [192.0, 192.0]).is_some());
+    assert!(win_a.place(img_b.pixels(), [192.0, 192.0]).is_some());
+    assert!(win_b.place(img_a.pixels(), [192.0, 192.0]).is_some());
+    win_a.end_frame();
+    win_b.end_frame();
+    assert_eq!(crate::residency::atlas_list_caps_for_test(id_a), Some(caps));
+
+    unpin_atlas_after_submit(id_a);
+    unpin_atlas_after_submit(id_b);
+    drop(win_a);
+    assert_eq!(crate::residency::atlas_list_caps_for_test(id_a), None);
+    drop(win_b);
+    assert_eq!(crate::residency::atlas_list_caps_for_test(id_b), None);
+    assert_eq!(head_state_for_test(img_a.pixels().id), Some(HeadState::Resident));
+}
+
+#[test]
+fn two_window_shared_head_keeps_shown_and_pinned_set_buffers_across_redraws() {
+    use crate::pixels::{Backing, ImageAtlas};
+    use crate::residency::{atlas_list_caps_for_test, device_scope, shown_and_pinned_sets_for_test};
+    use crate::{ImageLimits, unpin_atlas_after_submit};
+
+    let _guard = ReadyBudgetGuard::lock();
+    const DEV_KEY: u64 = 0x7000_9402;
+    const HEAD_BYTES: u64 = 192 * 192 * 4;
+    let scope = device_scope(DEV_KEY);
+    ImageCache::set_gpu_budget(Some(GpuBudget { resident: 8 * HEAD_BYTES, volatile: 0 }));
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let load = |rgba: [u8; 4]| {
+        let img = cache.load_with_limits(
+            encode_solid_png(192, 192, rgba),
+            ImageLimits::new().with_gpu_only(true).with_mips(false),
+        );
+        assert_eq!(img.wait(), Ok([192, 192]));
+        img
+    };
+    let img_a = load([40, 180, 100, 255]);
+    let img_b = load([180, 60, 190, 255]);
+    let src_a = img_a.pixels().id;
+
+    let mut win_a = ImageAtlas::default();
+    let mut win_b = ImageAtlas::default();
+    for win in [&mut win_a, &mut win_b] {
+        win.set_backing(Backing::Gpu);
+        win.set_gpu_device_key(Some(DEV_KEY));
+    }
+    let (id_a, id_b) = (win_a.atlas_id(), win_b.atlas_id());
+
+    // Both windows display `img_a`, promoting both `shown_last_frame` and `pinned_for_submit` to `Many`.
+    assert!(win_a.place(img_a.pixels(), [192.0, 192.0]).is_some());
+    assert!(win_b.place(img_a.pixels(), [192.0, 192.0]).is_some());
+    win_a.end_frame();
+    win_b.end_frame();
+    let (shown0, pinned0) = shown_and_pinned_sets_for_test(scope, src_a).expect("tracked head");
+    assert_eq!(shown0.1, 2);
+    assert_eq!(pinned0.1, 2);
+
+    // Consecutive redraws on `win_a` without an intervening unpin keep both `Many` backing buffers.
+    for _ in 0..2 {
+        assert!(win_a.place(img_a.pixels(), [192.0, 192.0]).is_some());
+        win_a.end_frame();
+        assert_eq!(shown_and_pinned_sets_for_test(scope, src_a), Some((shown0, pinned0)));
+    }
+
+    // Standard submit-complete unpin releases `win_a`'s pin while keeping `shown_last_frame` intact.
+    unpin_atlas_after_submit(id_a);
+    let (shown_unpinned, pinned_unpinned) =
+        shown_and_pinned_sets_for_test(scope, src_a).expect("tracked head");
+    assert_eq!(shown_unpinned, shown0);
+    assert_eq!(pinned_unpinned.1, 1);
+
+    // Redrawing `img_a` on `win_a` after unpin still keeps the original `shown_last_frame` buffer.
+    assert!(win_a.place(img_a.pixels(), [192.0, 192.0]).is_some());
+    win_a.end_frame();
+    let (shown_after, pinned_after) =
+        shown_and_pinned_sets_for_test(scope, src_a).expect("tracked head");
+    assert_eq!(shown_after, shown0);
+    assert_eq!(pinned_after.1, 2);
+
+    // Skipping `img_a` on `win_a`'s next frame removes `win_a` from both sets (`2 -> 1`).
+    assert!(win_a.place(img_b.pixels(), [192.0, 192.0]).is_some());
+    win_a.end_frame();
+    let (shown_drop_a, pinned_drop_a) =
+        shown_and_pinned_sets_for_test(scope, src_a).expect("tracked head");
+    assert_eq!(shown_drop_a.1, 1);
+    assert_eq!(pinned_drop_a.1, 1);
+
+    unpin_atlas_after_submit(id_a);
+    unpin_atlas_after_submit(id_b);
+    let (shown_idle, pinned_idle) =
+        shown_and_pinned_sets_for_test(scope, src_a).expect("tracked head");
+    assert_eq!(shown_idle.1, 1);
+    assert_eq!(pinned_idle.1, 0);
+
+    drop(win_a);
+    drop(win_b);
+    assert_eq!(atlas_list_caps_for_test(id_a), None);
+    assert_eq!(atlas_list_caps_for_test(id_b), None);
+    let (shown_none, pinned_none) =
+        shown_and_pinned_sets_for_test(scope, src_a).expect("tracked head");
+    assert_eq!(shown_none.1, 0);
+    assert_eq!(pinned_none.1, 0);
 }

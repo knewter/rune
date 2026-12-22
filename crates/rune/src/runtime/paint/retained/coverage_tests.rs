@@ -8,11 +8,12 @@
 //!   (no sliding viewport background/border strip, no lost root wheel target after scrolling > 1 vp)
 //! - Descendant `virtual_rows` lists intersect coverage with measured mounted extents (stripping
 //!   virtual leading/trailing spacer padding) and block `PoseOnly` until virtual-window admission
-//! - `.scroll_fade(...)` on a retained scrollport falls back cleanly with `NonRectangularClip` even
+//! - `.scroll_fade(...)` over a flat opaque backdrop certifies scrim-based retention, while
 //!   when top fade is zero at `offset == 0`
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use rune_motion::Vec2;
-use rune_paint::KIND_GLYPH;
 use rune_present::POSE_MAX_CAPTURE_OVERSCAN_VP;
 
 use crate::present::{
@@ -131,7 +132,7 @@ fn huge_mounted_paragraph_with_omitted_far_lines_never_claims_full_populated_ran
     let deep_glyphs = content
         .instances
         .iter()
-        .filter(|inst| inst.params[1] == KIND_GLYPH && inst.rect[1] > 350.0)
+        .filter(|inst| inst.kind() == Some(crate::render::Kind::Glyph) && inst.rect[1] > 350.0)
         .count();
     assert!(
         deep_glyphs > 20,
@@ -279,6 +280,8 @@ fn direct_leaf_band_omission_inside_small_populated_range_shrinks_proven_interva
             has_pose_blocking_descendants: false,
             early_fallback: None,
             duplicate_id: false,
+            stationary: Default::default(),
+            scroll_fade: None,
         });
         let synth_leaf = crate::runtime::paint::content::TextLeaf {
             i: para_idx,
@@ -316,7 +319,7 @@ fn direct_leaf_band_omission_inside_small_populated_range_shrinks_proven_interva
             caret: None,
             selected_ink: None,
             rows: 0.0..180.0,
-            inline_image_wake: None,
+            inline_image_wake: None, ca_caret_eligible: false, caret_mark: 0,
         };
         core.record_captured_text_coverage(&synth_leaf);
         let cap = core
@@ -591,8 +594,8 @@ fn descendant_virtual_list_strips_spacer_padding_and_blocks_pose_while_scroll_fa
     // Scroll mid-document so BOTH leading (`before > 0`) and trailing (`after > 0`) virtual
     // spacer paddings exist simultaneously.
     rt.update(|_, tx| tx.scroll_to_y("scroller", 3_000.0));
-    for _ in 0..16 {
-        if !rt.frame(1.0 / 60.0) {
+    for _ in 0..32 {
+        if !rt.frame(1.0 / 60.0) && rt.wake_deadline().is_none() {
             break;
         }
     }
@@ -617,34 +620,36 @@ fn descendant_virtual_list_strips_spacer_padding_and_blocks_pose_while_scroll_fa
         assert!(armed.virtual_window.is_some());
     }
 
-    // 2. Scrollport carrying `.scroll_fade(...)` at `offset == 0` MUST fall back immediately with
-    //    `FallbackReason::NonRectangularClip` (never arming `PoseOnly` without its soft ramp).
-    fn faded_view(_: &(), _: &mut Cx<()>) -> El {
+    // 2. Vertical `.scroll_fade(...)` over a flat opaque backdrop certifies with `scroll_fade`;
+    //    over a translucent backdrop it falls back with `FallbackReason::NonRectangularClip`.
+    fn faded_view(alpha: &f32, _: &mut Cx<f32>) -> El {
         let spec = RetainedLayerSpec::new(RetainedLayerId(9)).with_scroll(ScrollConfig::vertical(
             PopulatedRange::vertical(0.0, 600.0),
             0.0,
         ));
-        el().w_full().h_full().fill(WINDOW_BG).child(
+        let bg = Color { a: *alpha, ..WINDOW_BG };
+        el().w_full().h_full().fill(bg).child(
             col()
                 .key("faded")
                 .absolute(10.0, 10.0)
                 .size(200.0, 120.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
+                .scroll(ScrollSpec { stick_bottom: false })
                 .scroll_fade(ScrollFade::strength(24.0))
                 .child(el().size(180.0, 500.0).fill(BACKING_CARD))
                 .retained_layer(spec),
         )
     }
 
-    let mut rt_fade = Runtime::new((), faded_view, (260.0, 180.0), Env::new(true, 1.0));
+    let mut rt_fade = Runtime::new(1.0, faded_view, (260.0, 180.0), Env::new(true, 1.0));
     let _ = rt_fade.frame(0.0);
     assert!(
-        rt_fade.present_layer_content(RetainedLayerId(9)).is_none(),
-        "scroll_fade viewport must fall back to standard paint until fixed-fade shader support lands"
+        rt_fade.present_layer_content(RetainedLayerId(9)).is_some_and(|c| c.scroll_fade.is_some()),
+        "vertical scroll_fade over flat opaque backdrop must certify scrim spec"
     );
-    let fb = rt_fade.present_drain_feedback();
+    let mut rt_trans = Runtime::new(0.5, faded_view, (260.0, 180.0), Env::new(true, 1.0));
+    let _ = rt_trans.frame(0.0);
+    assert!(rt_trans.present_layer_content(RetainedLayerId(9)).is_none());
+    let fb = rt_trans.present_drain_feedback();
     assert!(fb.iter().any(|item| matches!(
         item,
         PresenterFeedback::LayerFallback(r)

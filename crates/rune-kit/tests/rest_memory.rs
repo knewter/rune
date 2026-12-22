@@ -32,7 +32,7 @@ fn linux_vm_rss_kib() -> Option<u64> {
     None
 }
 
-#[path = "../examples/markdown_large_bench/fixture.rs"]
+#[path = "../../../examples/kit-bench/src/markdown_large/fixture.rs"]
 mod fixture;
 use fixture::{generate_guide_scaled, generate_large_guide};
 
@@ -79,6 +79,21 @@ fn large_markdown_close_and_rest_returns_near_start_page_baseline() {
     let mut rt = Runtime::new(AppState { doc: None }, view, (900.0, 700.0), Env::new(true, 1.0));
     rt.frame(0.0);
     settle_exits(&mut rt);
+    // Warm process-once bold/italic Inter tables and Family::Monospace discovery before measuring
+    // the start-page baseline.
+    rt.update(|s, _| s.doc = Some("**b** *i* `m`".to_owned()));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| s.doc = None);
+    rt.frame(1.0 / 60.0);
+    settle_exits(&mut rt);
+    rt.rest();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        rune::__heap_trim::wait_idle();
+        rune::__heap_trim::reset_cooldown();
+        rune::__heap_trim::on_rest();
+        rune::__heap_trim::wait_idle();
+    }
     let baseline = heap();
     #[cfg(target_os = "linux")]
     let rss_start = linux_vm_rss_kib();
@@ -125,6 +140,7 @@ fn large_markdown_close_and_rest_returns_near_start_page_baseline() {
     // Trigger rest once (as Host::give_back does after REST_AFTER).
     rt.rest();
     let rested = heap();
+    let rested_layouts = rt.text.cached_layout_count();
     #[cfg(target_os = "linux")]
     let rss_rested_before_trim = linux_vm_rss_kib();
     eprintln!(
@@ -191,6 +207,10 @@ fn large_markdown_close_and_rest_returns_near_start_page_baseline() {
     );
 
     // Post-rest live heap must be within 2 MiB of the start-page baseline and layouts <= 4.
+    assert!(
+        rested_layouts <= 4,
+        "after close + settle_exits + rest, cached layouts must drop to <= 4 (got {rested_layouts})"
+    );
     let delta = rested.live - baseline.live;
     assert!(
         delta <= 2 << 20,
@@ -231,6 +251,11 @@ fn rest_is_idempotent_with_zero_allocations_on_repeat() {
     settle_exits(&mut rt);
 
     rt.rest();
+    assert!(
+        rt.text.cached_layout_count() <= 4,
+        "close + settle_exits + rest must evict closed-document layouts (got {})",
+        rt.text.cached_layout_count()
+    );
     let live_after_first = heap().live;
     let allocs_before = procwatch::alloc::thread_allocations();
     rt.rest();
@@ -239,6 +264,82 @@ fn rest_is_idempotent_with_zero_allocations_on_repeat() {
 
     assert_eq!(allocs_after, allocs_before, "repeated rest() allocates nothing");
     assert_eq!(live_after_second, live_after_first, "repeated rest() changes no heap bytes");
+}
+
+#[test]
+fn rest_is_idempotent_with_zero_allocations_while_document_is_open() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let doc = "# Heading\n\nParagraph with **bold** and `code`.\n\n```rust\nfn main() {}\n```\n";
+    let mut rt = Runtime::new(
+        AppState { doc: Some(doc.to_owned()) },
+        view,
+        (900.0, 700.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.rest();
+
+    let live_after_first = heap().live;
+    let allocs_before = procwatch::alloc::thread_allocations();
+    rt.rest();
+    let allocs_after = procwatch::alloc::thread_allocations();
+    let live_after_second = heap().live;
+
+    assert_eq!(allocs_after, allocs_before, "repeated rest() with visible document allocates nothing");
+    assert_eq!(live_after_second, live_after_first, "repeated rest() with visible document changes no heap bytes");
+
+    rt.update(|s, tx| {
+        tx.instant();
+        s.doc = None;
+    });
+    rt.frame(1.0 / 60.0);
+    rt.rest();
+}
+
+#[test]
+fn guarded_shrink_to_performs_zero_allocations_on_repeat() {
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let hash_usable_cap = |cap: usize| -> usize {
+        if cap == 0 {
+            0
+        } else if cap <= 14 {
+            14
+        } else {
+            ((cap * 8 / 7).next_power_of_two() / 8) * 7
+        }
+    };
+
+    for cap in [0usize, 1, 2, 3, 4, 7, 8, 14, 15, 16, 20, 28, 32, 56, 64, 112] {
+        let mut map_small: HashMap<u8, u8> = HashMap::with_capacity(256);
+        let mut map_mid: HashMap<u64, u64> = HashMap::with_capacity(256);
+        let mut map_large: HashMap<u64, [u64; 8]> = HashMap::with_capacity(256);
+        let mut set_small: HashSet<u8> = HashSet::with_capacity(256);
+        let mut set_large: HashSet<[u64; 8]> = HashSet::with_capacity(256);
+        let mut deque: VecDeque<usize> = VecDeque::with_capacity(256);
+
+        let bound = hash_usable_cap(cap);
+        if map_small.capacity() > bound { map_small.shrink_to(cap); }
+        if map_mid.capacity() > bound { map_mid.shrink_to(cap); }
+        if map_large.capacity() > bound { map_large.shrink_to(cap); }
+        if set_small.capacity() > bound { set_small.shrink_to(cap); }
+        if set_large.capacity() > bound { set_large.shrink_to(cap); }
+        deque.shrink_to(cap);
+
+        let allocs_before = procwatch::alloc::thread_allocations();
+        if map_small.capacity() > bound { map_small.shrink_to(cap); }
+        if map_mid.capacity() > bound { map_mid.shrink_to(cap); }
+        if map_large.capacity() > bound { map_large.shrink_to(cap); }
+        if set_small.capacity() > bound { set_small.shrink_to(cap); }
+        if set_large.capacity() > bound { set_large.shrink_to(cap); }
+        deque.shrink_to(cap);
+        let allocs_after = procwatch::alloc::thread_allocations();
+        assert_eq!(
+            allocs_after, allocs_before,
+            "second shrink_to({cap}) across map/set/deque must allocate nothing"
+        );
+    }
 }
 
 #[test]
@@ -287,7 +388,11 @@ fn rest_while_document_is_shown_keeps_current_layouts_warm() {
     assert!(layouts_before >= 3);
 
     rt.rest();
-    assert_eq!(rt.text.cached_layout_count(), layouts_before, "rest keeps current document layouts");
+    assert_eq!(
+        rt.text.cached_layout_count(),
+        2,
+        "rest_held_only keeps live mounted document layouts while evicting unheld probes (before={layouts_before})",
+    );
     let shaped_before = rt.text.shaped;
     rt.invalidate();
     rt.frame(1.0 / 60.0);
@@ -298,6 +403,43 @@ fn rest_while_document_is_shown_keeps_current_layouts_warm() {
         s.doc = None;
     });
     rt.frame(1.0 / 60.0);
+    rt.rest();
+}
+
+#[test]
+fn rest_releases_offscreen_layouts_on_large_markdown_and_is_zero_alloc_on_repeat() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let doc = generate_medium_guide();
+    let mut rt = Runtime::new(AppState { doc: Some(doc) }, view, (900.0, 700.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let cached_before = rt.text.cached_layout_count();
+    assert!(cached_before > 100, "expected >100 cached layouts before rest, got {cached_before}");
+
+    rt.rest();
+    let cached_after = rt.text.cached_layout_count();
+    assert!(
+        cached_after < cached_before / 2,
+        "rest() must drop offscreen markdown layouts (before={cached_before}, after={cached_after})",
+    );
+    assert!(
+        rt.tree.nodes.iter().any(|n| n.layout_released() && n.text_layout().is_none()),
+        "expected offscreen markdown nodes marked layout_released",
+    );
+
+    let live_after_first = heap().live;
+    let allocs_before = procwatch::alloc::thread_allocations();
+    rt.rest();
+    let allocs_after = procwatch::alloc::thread_allocations();
+    let live_after_second = heap().live;
+    assert_eq!(allocs_after, allocs_before, "repeated rest() after layout release must allocate nothing");
+    assert_eq!(live_after_second, live_after_first, "repeated rest() must keep live heap unchanged");
+
+    rt.update(|s, tx| {
+        tx.instant();
+        s.doc = None;
+    });
+    rt.frame(1.0 / 60.0);
+    settle_exits(&mut rt);
     rt.rest();
 }
 

@@ -3,6 +3,7 @@
 use rune_motion::{NodeId, Vec2};
 
 use super::super::PresentBridge;
+use super::super::latch::used;
 use crate::pose::{ArmedScrollChrome, EvaluatedScrollChrome, POSE_MAX_ARMED_LAYERS};
 use crate::query::HitQuery;
 use crate::types::FrameId;
@@ -12,17 +13,31 @@ impl PresentBridge {
     /// chrome mutation has not yet been superseded by a full paint.
     #[inline]
     pub fn needs_input_chrome_sync(&self) -> bool {
-        self.chrome_pose_dirty
-            || self
-                .pose_state
-                .armed_or_pending()
-                .is_some_and(|a| a.scroll_chrome.is_some())
+        used()
+            && (self.chrome_pose_dirty
+                || self
+                    .pose_state
+                    .armed_or_pending()
+                    .is_some_and(|a| a.scroll_chrome.is_some()))
     }
 
     /// Evaluates the certified scroll-chrome state matching the exact [`PresentedFrame`](crate::frame::PresentedFrame) visible
     /// at `event_time_s` (ignoring retired/discarded frames and unpresented future frames), or
     /// `None` when no certified chrome is active or no eligible frame is available.
+    #[inline]
     pub fn evaluate_presented_chrome_at(
+        &self,
+        event_time_s: f64,
+    ) -> Option<(NodeId, ArmedScrollChrome, EvaluatedScrollChrome)> {
+        if !used() {
+            return None;
+        }
+        self.evaluate_presented_chrome_at_cold(event_time_s)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn evaluate_presented_chrome_at_cold(
         &self,
         event_time_s: f64,
     ) -> Option<(NodeId, ArmedScrollChrome, EvaluatedScrollChrome)> {
@@ -44,7 +59,16 @@ impl PresentBridge {
         root_node: NodeId,
         chrome: &ArmedScrollChrome,
         eval: &EvaluatedScrollChrome,
+        allow_occluder: bool,
     ) -> bool {
+        if !allow_occluder
+            && chrome.spec.thumb_only
+            && let Some(nr) = ArmedScrollChrome::press_present_rect(eval)
+            && let Some(c0) = self.contents.first_mut()
+            && let Some(pos) = c0.overlay_occluders.iter().position(|&r| r == nr)
+        {
+            c0.overlay_occluders.swap_remove(pos);
+        }
         let next_key = (root_node, eval.logical_scroll_y.to_bits());
         if self.last_applied_chrome == Some(next_key) {
             return false;
@@ -60,12 +84,16 @@ impl PresentBridge {
             && let Some(dst) = self.base_instances.get_mut(base_slot as usize)
         {
             *dst = inst;
+            self.invalidate_base_fingerprint();
+            self.pose_baseline_diverged = true;
         }
         if chrome.spec.thumb_only && !self.contents.is_empty() {
             let old_rect = prev_eval
                 .as_ref()
                 .and_then(ArmedScrollChrome::press_present_rect);
-            let new_rect = ArmedScrollChrome::press_present_rect(eval);
+            let new_rect = allow_occluder
+                .then(|| ArmedScrollChrome::press_present_rect(eval))
+                .flatten();
             let occluders = &mut self.contents[0].overlay_occluders;
             // `overlay_occluders` is only queried via order-independent containment
             // (`RetainedLayerContent::is_occluded_at`), so O(1) `swap_remove` / `push`
@@ -93,12 +121,27 @@ impl PresentBridge {
     /// at `event_time_s`, returning `Some` (and reverting `base_instances` + `.thumb_only()`
     /// `overlay_occluders`) only when the visible frame's scroll offset differs from the last
     /// applied chrome state (`None` O(1) no-op on repeated pointer moves at the same frame).
+    #[inline]
     pub fn sync_input_chrome_at(
         &mut self,
         event_time_s: f64,
+        allow_occluder: bool,
     ) -> Option<(NodeId, ArmedScrollChrome, EvaluatedScrollChrome)> {
-        let (root_node, chrome, eval) = self.evaluate_presented_chrome_at(event_time_s)?;
-        if !self.sync_base_chrome_and_occluders(root_node, &chrome, &eval) {
+        if !used() {
+            return None;
+        }
+        self.sync_input_chrome_at_cold(event_time_s, allow_occluder)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_input_chrome_at_cold(
+        &mut self,
+        event_time_s: f64,
+        allow_occluder: bool,
+    ) -> Option<(NodeId, ArmedScrollChrome, EvaluatedScrollChrome)> {
+        let (root_node, chrome, eval) = self.evaluate_presented_chrome_at_cold(event_time_s)?;
+        if !self.sync_base_chrome_and_occluders(root_node, &chrome, &eval, allow_occluder) {
             return None;
         }
         Some((root_node, chrome, eval))
@@ -107,7 +150,20 @@ impl PresentBridge {
     /// Evaluates the certified scroll-chrome state for a specific prepared `frame_id` (falling
     /// back to `latest_frame`), updating `base_instances` and `thumb_only` `overlay_occluders` so
     /// subsequent CPU re-composites and occlusion checks stay in lockstep with GPU pose draws.
+    #[inline]
     pub fn apply_pose_chrome_for_frame(
+        &mut self,
+        frame_id: FrameId,
+    ) -> Option<(NodeId, ArmedScrollChrome, EvaluatedScrollChrome, bool)> {
+        if !used() {
+            return None;
+        }
+        self.apply_pose_chrome_for_frame_cold(frame_id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_pose_chrome_for_frame_cold(
         &mut self,
         frame_id: FrameId,
     ) -> Option<(NodeId, ArmedScrollChrome, EvaluatedScrollChrome, bool)> {
@@ -123,7 +179,7 @@ impl PresentBridge {
         let logical_y = chrome.logical_scroll_y_for_sample(sample.scroll_offset.y);
         let eval = chrome.evaluate(logical_y)?;
         let root_node = content.root_node;
-        let changed = self.sync_base_chrome_and_occluders(root_node, &chrome, &eval);
+        let changed = self.sync_base_chrome_and_occluders(root_node, &chrome, &eval, true);
         Some((root_node, chrome, eval, changed))
     }
 }

@@ -121,12 +121,8 @@ impl TextMeasurer for MockGridMeasurer {
 }
 
 fn node_rect<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
-    rt.tree
-        .nodes
-        .iter()
-        .find(|n| n.key.as_deref() == Some(key))
-        .unwrap_or_else(|| panic!("missing node {key}"))
-        .target
+    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing node {key}"));
+    rt.node_target(i)
 }
 
 #[test]
@@ -188,7 +184,7 @@ fn two_runtimes_independent_measurers_reflow_invalidation_and_view_parity() {
     // Zero Parley shaping and zero native glyph quads for custom-measured leaves.
     assert_eq!(rt_a.text.shaped, 0);
     assert_eq!(rt_b.text.shaped, 0);
-    assert_eq!(rt_a.instances.iter().filter(|i| i.params[1] == crate::render::KIND_GLYPH).count(), 0);
+    assert_eq!(rt_a.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).count(), 0);
 
     // Scale was forwarded to provider.
     assert!(seen_a.borrow().iter().any(|(_, _, sc)| (*sc - 2.0).abs() < 1e-4));

@@ -2,11 +2,12 @@
 
 use super::*;
 
-/// A change to `p` shows on its node alone: the fill and corner radius a node draws are read
-/// by no descendant. (The renderer clips children to a rounded parent through its own
-/// inherited state, not through the children's presented values.)
+/// A change to `p` shows on its node alone: the fill, corner radius, and custom properties
+/// (`id >= 64`, never read by `Scene::compute` or `Scene`'s built-in intent/coordinate cascade)
+/// are read by no descendant through `Scene`'s presented values. (The renderer clips children to
+/// a rounded parent and applies custom props through its own inherited state and `scene.get`.)
 fn self_only(p: PropId) -> bool {
-    p == prop::FILL.id || p == prop::RADIUS.id
+    p == prop::FILL.id || p == prop::RADIUS.id || p.0 >= 64
 }
 
 impl Scene {
@@ -59,6 +60,17 @@ impl Scene {
             SlotRef::Resting(r) => self.presented_resting(r),
         }
     }
+    /// Whether `id` currently has a presented snapshot, matching `self.presented(id).is_some()`
+    /// without constructing a `Presented` struct or accumulating world coordinates.
+    #[inline]
+    #[doc(hidden)]
+    pub fn is_presented(&self, id: NodeId) -> bool {
+        match self.slot_ref(id) {
+            Some(SlotRef::Active(i)) => self.nodes[i].last.is_presented(),
+            Some(SlotRef::Resting(r)) => self.resting_is_presented(r),
+            None => false,
+        }
+    }
     /// The last presented rect in root-space points before 1/64 device-px snapping
     /// (for subtrees opting out of pixel snapping). Returns `None` before the first present.
     pub fn exact_rect(&self, id: NodeId) -> Option<Rect> {
@@ -83,8 +95,8 @@ impl Scene {
                 }
                 let n = &self.nodes[i];
                 let shown = Rect::new(n.origin.x, n.origin.y, n.world.w, n.world.h);
-                let target = snap_rect(r.rect(), self.presented_scale);
-                (target != snap_rect(shown, self.presented_scale)).then_some(target)
+                let target = self.presented_snap.snap_rect(r.rect());
+                (target != self.presented_snap.snap_rect(shown)).then_some(target)
             }
             SlotRef::Resting(r) => self.resting_rest(r),
         }
@@ -251,6 +263,39 @@ impl Scene {
         self.mutation_gen = self.mutation_gen.wrapping_add(1);
     }
 
+    /// Monotonic counter bumped whenever a node is inserted, unmounted/removed, or changes
+    /// presence phase (`Present` / `Entering` / `Exiting`).
+    #[inline]
+    pub fn presence_gen(&self) -> u64 {
+        self.presence_gen
+    }
+
+    #[inline]
+    pub(crate) fn bump_presence_gen(&mut self) {
+        self.presence_gen = self.presence_gen.wrapping_add(1);
+    }
+
+    /// Monotonic counter bumped on direct frame writes (`land_frame`, `set_frame`,
+    /// `translate_root_y`, and flushed resting pending frames), catching updates that bypass
+    /// `AnimationStore::touch_seq`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn frame_land_gen(&self) -> u64 {
+        self.frame_land_gen
+    }
+
+    #[inline]
+    pub(crate) fn bump_frame_land_gen(&mut self) {
+        self.frame_land_gen = self.frame_land_gen.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(super) fn alloc_birth(&mut self) -> u64 {
+        let birth = self.next_birth;
+        self.next_birth = birth.checked_add(1).expect("scene node insertion counter overflow");
+        birth
+    }
+
     #[inline]
     pub(super) fn slot(&self, id: NodeId) -> Option<usize> {
         match self.slot_ref(id) {
@@ -303,15 +348,34 @@ impl Scene {
     }
 
     /// Unmounts a node and its subtree now (no exit), reporting them in `exited`.
-    pub(super) fn remove_now(&mut self, i: usize) {
-        self.bump_mutation_gen();
-        // Children first (active and lazy resting).
-        let mut c = self.nodes[i].first_child;
-        while c != NONE {
-            let next = self.nodes[c as usize].next_sibling;
-            self.remove_now(c as usize);
-            c = next;
+    pub(super) fn remove_now(&mut self, root: usize) {
+        if self.nodes[root].first_child == NONE {
+            self.remove_now_node(root);
+            return;
         }
+        // Post-order iterative traversal so active children unmount before their parents in exact
+        // `first_child` -> `next_sibling` order with O(1) call-stack depth (matching
+        // `remove_resting_subtree_unlinked`).
+        let mut stack: Vec<(u32, bool)> = vec![(root as u32, false)];
+        while let Some((idx, visited)) = stack.pop() {
+            let i = idx as usize;
+            if !visited {
+                stack.push((idx, true));
+                let mut c = self.nodes[i].last_child;
+                while c != NONE {
+                    let prev = self.nodes[c as usize].prev_sibling;
+                    stack.push((c, false));
+                    c = prev;
+                }
+                continue;
+            }
+            self.remove_now_node(i);
+        }
+    }
+
+    fn remove_now_node(&mut self, i: usize) {
+        self.bump_mutation_gen();
+        self.bump_presence_gen();
         if self.nodes[i].has_resting_children() {
             self.remove_resting_children_of_active(i);
         }
@@ -387,17 +451,27 @@ impl Scene {
     pub(super) fn rebuild_order(&mut self) {
         self.order.clear();
         self.order.reserve(self.materialized_len());
+        let sort_siblings = self.active_order_unsorted;
+        self.active_order_unsorted = false;
         let mut r = self.root_head;
         while r != NONE {
             self.order.push(r);
             r = self.nodes[r as usize].next_sibling;
         }
+        if sort_siblings {
+            self.sort_and_relink_siblings(NONE, 0);
+        }
         let mut k = 0;
         while k < self.order.len() {
-            let mut c = self.nodes[self.order[k] as usize].first_child;
+            let parent = self.order[k];
+            let start = self.order.len();
+            let mut c = self.nodes[parent as usize].first_child;
             while c != NONE {
                 self.order.push(c);
                 c = self.nodes[c as usize].next_sibling;
+            }
+            if sort_siblings {
+                self.sort_and_relink_siblings(parent, start);
             }
             k += 1;
         }
@@ -411,5 +485,28 @@ impl Scene {
             self.dirty_slots.reserve(need - self.dirty_slots.capacity());
         }
         self.order_dirty = false;
+    }
+
+    fn sort_and_relink_siblings(&mut self, parent: u32, start: usize) {
+        let slice = &mut self.order[start..];
+        let births = &self.node_births;
+        if slice.len() < 2 || slice.is_sorted_by_key(|&s| births[s as usize]) {
+            return;
+        }
+        super::sparse::sort_slots_by_u64_keys(slice, births);
+        for (idx, &s) in slice.iter().enumerate() {
+            let n = &mut self.nodes[s as usize];
+            n.prev_sibling = if idx == 0 { NONE } else { slice[idx - 1] };
+            n.next_sibling = if idx + 1 == slice.len() { NONE } else { slice[idx + 1] };
+        }
+        let (first, last) = (slice[0], slice[slice.len() - 1]);
+        if parent == NONE {
+            self.root_head = first;
+            self.root_tail = last;
+        } else {
+            let p = &mut self.nodes[parent as usize];
+            p.first_child = first;
+            p.last_child = last;
+        }
     }
 }

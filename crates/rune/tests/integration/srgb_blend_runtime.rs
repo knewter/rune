@@ -97,7 +97,7 @@ fn a_headless_run_follows_a_live_switch() {
     use rune::{App, AppSpec};
     use std::sync::Mutex;
 
-    static SEEN: Mutex<Vec<(bool, wgpu::TextureFormat)>> = Mutex::new(Vec::new());
+    static SEEN: Mutex<Vec<(bool, rune_gpu::TextureFormat)>> = Mutex::new(Vec::new());
     struct Watch;
     impl Compositor<()> for Watch {
         fn render(&mut self, f: &mut Frame<'_, ()>) {
@@ -118,10 +118,7 @@ fn a_headless_run_follows_a_live_switch() {
         .args(["--snap", png.to_str().unwrap(), "--scale", "1", "--script", script.to_str().unwrap(), "--at", "0.5"].map(String::from))
         .try_run()
         .unwrap();
-    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&png).unwrap()));
-    let mut reader = decoder.read_info().unwrap();
-    let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
-    reader.next_frame(&mut buf).unwrap();
+    let buf = rune_codecs::png::decode_rgba8(&std::fs::read(&png).unwrap(), rune_codecs::DecodeLimits::default()).unwrap().pixels;
     std::fs::remove_dir_all(&dir).unwrap();
     let at = (20 * 40 + 20) * 4;
     let px = &buf[at..at + 4];
@@ -148,7 +145,7 @@ fn switching_format_keeps_the_glyph_atlas_and_extra_pipelines() {
     rt.set_srgb_blend(false);
     rt.frame(0.0);
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
-    renderer.add_format(&gpu.device, wgpu::TextureFormat::Rgba16Float);
+    renderer.add_format(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (80, 40));
     assert!(rt.text.atlas.dirty.is_none(), "initial prepare drained the atlas");
 
@@ -159,19 +156,19 @@ fn switching_format_keeps_the_glyph_atlas_and_extra_pipelines() {
     assert_eq!(renderer.format(), OFFSCREEN_FORMAT);
     assert!(rt.text.atlas.dirty.is_none(), "switching blend format keeps the uploaded glyph atlas");
 
-    let layer = Offscreen::with_format(&gpu.device, 80, 40, wgpu::TextureFormat::Rgba16Float);
+    let layer = Offscreen::with_format(&gpu.device, 80, 40, rune_gpu::TextureFormat::Rgba16Float);
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (80, 40));
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &layer.view, depth_slice: None, resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK), store: rune_gpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
         });
-        renderer.draw_range(&mut pass, wgpu::TextureFormat::Rgba16Float, 0..rt.instances.len() as u32);
+        renderer.draw_range(&mut pass, rune_gpu::TextureFormat::Rgba16Float, 0..rt.instances.len() as u32);
     }
     renderer.submit(&gpu.queue, encoder);
 }

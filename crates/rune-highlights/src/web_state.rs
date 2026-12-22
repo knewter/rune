@@ -77,14 +77,15 @@ mod host_state {
     /// Minimum valid WebAssembly binary size: 4-byte `\0asm` magic plus 4-byte version.
     pub(crate) const MIN_WASM_BYTES: usize = 8;
 
-    /// Defensive upper bound for fetched `highlights.wasm` (4 MiB; vendored binary is ~183 KiB).
+    /// Defensive upper bound for fetched `highlights.wasm` (4 MiB; vendored binary is ~397 KiB).
     pub(crate) const MAX_WASM_BYTES: usize = 4 * 1024 * 1024;
 
     /// WebAssembly binary magic header (`\0asm`).
     pub(crate) const WASM_MAGIC: [u8; 4] = *b"\0asm";
 
-    /// Bitmask requiring all 15 exported functions (`bits 0..15`) plus exported `"memory"` (`bit 15`).
-    pub(crate) const ALL_EXPORTS_MASK: u32 = (1 << 16) - 1;
+    /// Bitmask requiring all 15 exported functions (`bits 0..15`), exported `"memory"` (`bit 15`),
+    /// and exported `"inputPtr"` global (`bit 16`).
+    pub(crate) const ALL_EXPORTS_MASK: u32 = (1 << 18) - 1;
 
     /// Four-byte wire framing magic matching `rune::web::WasmWorker` (`RW01` = Rune Worker v1).
     pub(crate) const WIRE_MAGIC: [u8; 4] = *b"RW01";
@@ -155,6 +156,9 @@ mod host_state {
             ("highlight", "function") => 1 << 13,
             ("highlightStream", "function") => 1 << 14,
             ("memory", "memory") => 1 << 15,
+            ("inputPtr", "global") => 1 << 16,
+            // Added by `instrumentHighlightsFuel` (`web.js`) before compilation.
+            ("fuel", "global") => 1 << 17,
             _ => 0,
         }
     }
@@ -163,7 +167,11 @@ mod host_state {
     pub(crate) fn is_supported_import(module: &str, name: &str, kind: &str) -> bool {
         matches!(
             (module, name, kind),
-            ("env", "is_id_start" | "is_id_continue", "function")
+            (
+                "env",
+                "is_id_start" | "is_id_continue" | "fence_language" | "fence_lex" | "lex_line",
+                "function"
+            )
         )
     }
 
@@ -210,6 +218,7 @@ mod host_state {
     pub(crate) struct ModuleMachine<M> {
         state: ModuleState<M>,
         url: String,
+        custom_url: bool,
         next_attempt: u64,
     }
 
@@ -224,8 +233,28 @@ mod host_state {
             Self {
                 state: ModuleState::Unloaded,
                 url: DEFAULT_WEB_HIGHLIGHTS_URL.to_owned(),
+                custom_url: false,
                 next_attempt: 0,
             }
+        }
+
+        pub(crate) fn can_apply_stamped_url(&self) -> bool {
+            !self.custom_url && matches!(self.state, ModuleState::Unloaded)
+        }
+
+        pub(crate) fn apply_stamped_url(&mut self, stamped: Option<&str>) -> bool {
+            if !self.can_apply_stamped_url() {
+                return false;
+            }
+            let Some(trimmed) = stamped.map(str::trim).filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            if trimmed == self.url {
+                return false;
+            }
+            self.url.clear();
+            self.url.push_str(trimmed);
+            true
         }
 
         #[cfg(test)]
@@ -290,7 +319,11 @@ mod host_state {
                 },
                 ModuleEvent::SetUrl(raw_url) => {
                     let trimmed = raw_url.trim();
-                    if trimmed.is_empty() || trimmed == self.url {
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    self.custom_url = true;
+                    if trimmed == self.url {
                         return None;
                     }
                     self.url.clear();

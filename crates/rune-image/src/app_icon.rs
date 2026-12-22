@@ -6,9 +6,7 @@ use super::{Image, ImageCache, ImageError, Input};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use super::{DecodeFailure, Decoded};
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-use crate::mips::mip_chain;
-#[cfg(target_os = "linux")]
-use crate::mips::mip_chain_with_intrinsic;
+use crate::mips::mip_chain_from_owned_alive;
 
 impl ImageCache {
     /// The Finder icon for an app bundle or any file path, rasterized at 2× `size_pt`.
@@ -33,9 +31,11 @@ impl ImageCache {
         hash.update(b"rune-app-icon\0");
         hash.update(path.as_os_str().as_encoded_bytes());
         hash.update(&[0]);
+        let svg_fonts = crate::cache::SvgFontSnapshot::capture();
         hash.update(&size_pt.to_bits().to_le_bytes());
         hash.update(&scale.to_bits().to_le_bytes());
-        self.request(*hash.finalize().as_bytes(), Input::Icon(Box::new((path, nominal_px, scale_int, raster_px))))
+        svg_fonts.mix_hash(&mut hash);
+        self.request(*hash.finalize().as_bytes(), svg_fonts, Input::Icon(Box::new((path, nominal_px, scale_int, raster_px))))
     }
 }
 
@@ -62,7 +62,7 @@ pub fn app_icon_rgba(path: &std::path::Path, px: u32) -> Result<(u32, u32, Vec<u
     #[cfg(target_os = "windows")]
     { windows_icon(path, px).map_err(|f| f.error) }
     #[cfg(target_os = "linux")]
-    { linux_icon(path, px, 1, px).map(|(w, h, _, rgba)| (w, h, rgba)).map_err(|f| f.error) }
+    { linux_icon(path, px, 1, px, &crate::cache::SvgFontSnapshot::capture()).map(|(w, h, _, rgba)| (w, h, rgba)).map_err(|f| f.error) }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     { let _ = path; Err(ImageError("app_icon is unsupported on this platform".into())) }
 }
@@ -73,33 +73,37 @@ pub(crate) fn app_icon_decoded(
     nominal_px: u32,
     scale: u32,
     raster_px: u32,
+    svg_fonts: &crate::cache::SvgFontSnapshot,
 ) -> Result<Decoded, DecodeFailure> {
     if raster_px == 0 || raster_px > 1024 {
         return Err(DecodeFailure::from(ImageError("app icon size must be 1..=1024 pixels".into())));
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = (nominal_px, scale);
+        let _ = (nominal_px, scale, svg_fonts);
         let (w, h, bytes) = macos_icon(path, raster_px)?;
-        mip_chain(w, h, &bytes).map_err(DecodeFailure::from)
+        mip_chain_from_owned_alive(w, h, bytes, None, crate::ColorGamut::Srgb, true, &|| true)
+            .expect("always alive")
+            .map_err(DecodeFailure::from)
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = (nominal_px, scale);
+        let _ = (nominal_px, scale, svg_fonts);
         let (w, h, bytes) = windows_icon(path, raster_px)?;
-        mip_chain(w, h, &bytes).map_err(DecodeFailure::from)
+        mip_chain_from_owned_alive(w, h, bytes, None, crate::ColorGamut::Srgb, true, &|| true)
+            .expect("always alive")
+            .map_err(DecodeFailure::from)
     }
     #[cfg(target_os = "linux")]
     {
-        let (w, h, intrinsic, bytes) = linux_icon(path, nominal_px, scale, raster_px)?;
-        match intrinsic {
-            Some(size) => mip_chain_with_intrinsic(w, h, &bytes, Some(size)).map_err(DecodeFailure::from),
-            None => mip_chain(w, h, &bytes).map_err(DecodeFailure::from),
-        }
+        let (w, h, intrinsic, bytes) = linux_icon(path, nominal_px, scale, raster_px, svg_fonts)?;
+        mip_chain_from_owned_alive(w, h, bytes, intrinsic, crate::ColorGamut::Srgb, true, &|| true)
+            .expect("always alive")
+            .map_err(DecodeFailure::from)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
-        let _ = (path, nominal_px, scale);
+        let _ = (path, nominal_px, scale, svg_fonts);
         Err(DecodeFailure::from(ImageError("app_icon is unsupported on this platform".into())))
     }
 }
@@ -107,10 +111,10 @@ pub(crate) fn app_icon_decoded(
 #[cfg(target_os = "windows")]
 fn windows_icon(path: &std::path::Path, px: u32) -> Result<(u32, u32, Vec<u8>), DecodeFailure> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Graphics::Gdi::{
+    use rune_win32::Win32::Graphics::Gdi::{
         BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits, GetObjectW,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO, PrivateExtractIconsW};
+    use rune_win32::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO, PrivateExtractIconsW};
     let err = |what: &str| DecodeFailure::from(ImageError(format!("{what}: {}", path.display())));
     // PrivateExtractIconsW reads a fixed MAX_PATH buffer.
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
@@ -187,6 +191,7 @@ fn linux_icon(
     nominal_px: u32,
     scale: u32,
     raster_px: u32,
+    svg_fonts: &crate::cache::SvgFontSnapshot,
 ) -> Result<(u32, u32, Option<[f32; 2]>, Vec<u8>), DecodeFailure> {
     let file = if path.extension().is_some_and(|e| e == "desktop") {
         let dirs = super::freedesktop::data_dirs();
@@ -196,22 +201,21 @@ fn linux_icon(
     } else {
         path.to_path_buf()
     };
-    super::freedesktop::decode_icon_file(&file, raster_px)
+    super::freedesktop::decode_icon_file(&file, raster_px, svg_fonts)
 }
 
 #[cfg(target_os = "macos")]
 fn macos_icon(path: &std::path::Path, px: u32) -> Result<(u32, u32, Vec<u8>), ImageError> {
-    use objc2::runtime::{AnyObject, Bool};
-    use objc2::msg_send;
-    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+    use rune_objc::{AnyObject, BOOL, NO, NSPoint, NSRect, NSSize, NSString, autoreleasepool, msg_send};
     let path = path.to_str().ok_or_else(|| ImageError("app icon path is not UTF-8".into()))?;
     let workspace = macos_class(c"NSWorkspace")?;
     // SAFETY: AppKit `NSWorkspace`, `NSImage`, and offscreen bitmap drawing run inside this
     // autorelease pool (`macos_bitmap`'s precondition); `small` is a `px`×`px` RGBA8 bitmap whose
     // `bitmapData` is non-null with `stride >= side * 4`, so every row slice is in bounds.
-    objc2::rc::autoreleasepool(|_| unsafe {
+    autoreleasepool(|| unsafe {
         let workspace: *mut AnyObject = msg_send![workspace, sharedWorkspace];
-        let icon: *mut AnyObject = msg_send![workspace, iconForFile: &*NSString::from_str(path)];
+        let path_ns = NSString::from_str(path);
+        let icon: *mut AnyObject = msg_send![workspace, iconForFile: path_ns.as_objc_ptr()];
         if icon.is_null() { return Err(ImageError("NSWorkspace returned no icon".into())); }
         let zero = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0));
         // IconServices picks its rendition by the size asked for, and on macOS 26 and later a
@@ -225,7 +229,7 @@ fn macos_icon(path: &std::path::Path, px: u32) -> Result<(u32, u32, Vec<u8>), Im
                 // NSImageInterpolationHigh.
                 let _: () = msg_send![ctx, setImageInterpolation: 3usize];
                 let none: *mut AnyObject = std::ptr::null_mut();
-                let _: Bool = msg_send![large, drawInRect: rect, fromRect: zero, operation: 1usize, fraction: 1.0f64, respectFlipped: Bool::NO, hints: none];
+                let _: BOOL = msg_send![large, drawInRect: rect, fromRect: zero, operation: 1usize, fraction: 1.0f64, respectFlipped: NO, hints: none];
             })?
         };
         let side = px as isize;
@@ -246,8 +250,8 @@ fn macos_icon(path: &std::path::Path, px: u32) -> Result<(u32, u32, Vec<u8>), Im
 }
 
 #[cfg(target_os = "macos")]
-fn macos_class(name: &std::ffi::CStr) -> Result<&'static objc2::runtime::AnyClass, ImageError> {
-    objc2::runtime::AnyClass::get(name).ok_or_else(|| ImageError(format!("{} is unavailable", name.to_string_lossy())))
+fn macos_class(name: &std::ffi::CStr) -> Result<&'static rune_objc::Class, ImageError> {
+    rune_objc::lookup_class(name).ok_or_else(|| ImageError(format!("{} is unavailable", name.to_string_lossy())))
 }
 
 /// A `side`×`side` sRGB bitmap with `draw(context, rect)` run into it as the current context.
@@ -255,29 +259,28 @@ fn macos_class(name: &std::ffi::CStr) -> Result<&'static objc2::runtime::AnyClas
 #[cfg(target_os = "macos")]
 unsafe fn macos_bitmap(
     side: u32,
-    draw: impl FnOnce(*mut objc2::runtime::AnyObject, objc2_foundation::NSRect),
-) -> Result<*mut objc2::runtime::AnyObject, ImageError> {
-    use objc2::runtime::{AnyObject, Bool};
-    use objc2::rc::{Allocated, Retained};
-    use objc2::msg_send;
-    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+    draw: impl FnOnce(*mut rune_objc::AnyObject, rune_objc::NSRect),
+) -> Result<*mut rune_objc::AnyObject, ImageError> {
+    use rune_objc::{AnyObject, NO, NSPoint, NSRect, NSSize, NSString, Retained, YES, msg_send};
     let (bitmap, context, color_space) = (macos_class(c"NSBitmapImageRep")?, macos_class(c"NSGraphicsContext")?, macos_class(c"NSColorSpace")?);
     let n = side as isize;
     // SAFETY: AppKit bitmap and context calls on objects this function retains or that live in
     // the caller's autorelease pool.
     unsafe {
-        let rep: Allocated<AnyObject> = msg_send![bitmap, alloc];
+        let rep: *mut AnyObject = msg_send![bitmap, alloc];
         let null: *mut *mut u8 = std::ptr::null_mut();
+        let color_space_name = NSString::from_str("NSDeviceRGBColorSpace");
         // Default bitmapFormat is premultiplied alpha-last RGBA, the only layout AppKit draws into.
-        let rep: Option<Retained<AnyObject>> = msg_send![rep,
+        let rep: *mut AnyObject = msg_send![rep,
             initWithBitmapDataPlanes: null, pixelsWide: n, pixelsHigh: n, bitsPerSample: 8isize,
-            samplesPerPixel: 4isize, hasAlpha: Bool::YES, isPlanar: Bool::NO,
-            colorSpaceName: &*NSString::from_str("NSDeviceRGBColorSpace"), bitmapFormat: 0usize,
+            samplesPerPixel: 4isize, hasAlpha: YES, isPlanar: NO,
+            colorSpaceName: color_space_name.as_objc_ptr(), bitmapFormat: 0usize,
             bytesPerRow: n * 4, bitsPerPixel: 32isize];
-        let rep = rep.ok_or_else(|| ImageError("could not allocate an icon bitmap".into()))?;
+        let rep = Retained::from_retained(rep)
+            .ok_or_else(|| ImageError("could not allocate an icon bitmap".into()))?;
         let srgb: *mut AnyObject = msg_send![color_space, sRGBColorSpace];
-        let tagged: *mut AnyObject = msg_send![&*rep, bitmapImageRepByRetaggingWithColorSpace: srgb];
-        let tagged = if tagged.is_null() { Retained::autorelease_return(rep) } else { tagged };
+        let tagged: *mut AnyObject = msg_send![&rep, bitmapImageRepByRetaggingWithColorSpace: srgb];
+        let tagged = if tagged.is_null() { rep.autorelease() } else { tagged };
         let ctx: *mut AnyObject = msg_send![context, graphicsContextWithBitmapImageRep: tagged];
         if ctx.is_null() { return Err(ImageError("could not create an icon context".into())); }
         let _: () = msg_send![context, saveGraphicsState];

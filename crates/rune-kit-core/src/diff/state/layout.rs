@@ -6,8 +6,9 @@ use std::rc::Rc;
 
 use super::chunks::Chunk;
 use super::prepared::{ProvidedHighlights, row_line_in};
-use super::{DiffMode, DiffState, FileUi, Gap, Row};
+use super::{DiffMode, DiffState, FileUi, Gap, GapsCsr, Row};
 use crate::diff::{FileDiff, LineKind, LineRef, Side, SplitRow};
+use crate::syntax::Highlight;
 
 /// Row-key category stored inline in [`CompactDiffKey`].
 #[repr(u8)]
@@ -204,7 +205,7 @@ impl DiffState {
         let line_in = |h: usize| -> Option<&str> {
             let hunk = hunks.get(h)?;
             let off = u64::from(n).checked_sub(hunk.first_u64(side))?;
-            let &i = self.side_lines[f][h][side as usize].get(usize::try_from(off).ok()?)?;
+            let &i = self.side_lines.hunk(f, h, side as usize).get(usize::try_from(off).ok()?)?;
             hunk.lines.get(i as usize).map(|l| l.text.as_str())
         };
         let n64 = u64::from(n);
@@ -229,20 +230,16 @@ impl DiffState {
             .or_else(|| self.attached_texts.get(&f)?.line(g.new.checked_add(off)?))
     }
 
-    /// Colour-only highlights of line `n` of `side` of file `f`, relative to the line.
-    pub(crate) fn highlights(
-        &self,
-        f: usize,
-        side: Side,
-        n: u32,
-    ) -> Vec<(std::ops::Range<usize>, crate::syntax::Paint)> {
-        let Some(file) = self.files.get(f) else { return Vec::new() };
+    /// Colour-only highlights of line `n` of `side` of file `f` into `out`, clearing it first.
+    fn highlights_into(&self, f: usize, side: Side, n: u32, out: &mut Vec<Highlight>) {
+        out.clear();
+        let Some(file) = self.files.get(f) else { return };
         if n == 0 {
-            return Vec::new();
+            return;
         }
         let lang = crate::syntax::lang_for_path(file.path());
         if self.highlighter.is_builtin() && !lang.is_some_and(crate::syntax::known) {
-            return Vec::new();
+            return;
         }
         let c = (n - 1) / CHUNK;
         let key = (f as u32, side, c);
@@ -269,7 +266,14 @@ impl DiffState {
             }
             chunk
         });
-        chunk.line_highlights(((n - 1) % CHUNK) as usize)
+        chunk.line_highlights_into(((n - 1) % CHUNK) as usize, out);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn highlights(&self, f: usize, side: Side, n: u32) -> Vec<Highlight> {
+        let mut out = Vec::new();
+        self.highlights_into(f, side, n, &mut out);
+        out
     }
 
     /// Resolved syntax highlights for `text` at `(file, at)` (delegates to the non-blocking
@@ -278,7 +282,9 @@ impl DiffState {
         if let Some(provider) = &self.highlight_provider {
             return if at.line > 0 { provider.line_highlights(file, at, text) } else { ProvidedHighlights::default() };
         }
-        ProvidedHighlights { runs: self.sync_highlights_for(file, at.side, at.line, text), pending: false }
+        let mut runs = Vec::new();
+        self.sync_highlights_for_into(file, at.side, at.line, text, &mut runs);
+        ProvidedHighlights { runs, pending: false }
     }
 
     /// Allocation-free memo fingerprint for row `r`'s provider-supplied highlights (`0` when unused).
@@ -290,35 +296,42 @@ impl DiffState {
         old.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ new.rotate_left(17)
     }
 
-    pub(crate) fn highlights_for(
-        &self,
-        f: usize,
-        side: Side,
-        n: u32,
-        text: &str,
-    ) -> Vec<(std::ops::Range<usize>, crate::syntax::Paint)> {
-        if let Some(provider) = &self.highlight_provider {
-            return if n > 0 { provider.line_highlights(f, LineRef::new(side, n), text).runs } else { Vec::new() };
-        }
-        self.sync_highlights_for(f, side, n, text)
+    pub(crate) fn highlights_for(&self, f: usize, side: Side, n: u32, text: &str) -> Vec<Highlight> {
+        let mut out = Vec::new();
+        self.highlights_for_into(f, side, n, text, &mut out);
+        out
     }
 
-    fn sync_highlights_for(
-        &self,
-        f: usize,
-        side: Side,
-        n: u32,
-        text: &str,
-    ) -> Vec<(std::ops::Range<usize>, crate::syntax::Paint)> {
-        if n > 0 && self.side_line(f, side, n) == Some(text) {
-            return self.highlights(f, side, n);
+    /// Writes resolved syntax highlights for `text` at `(f, side, n)` into `out`, clearing it
+    /// first and reusing its backing capacity when possible.
+    pub(crate) fn highlights_for_into(&self, f: usize, side: Side, n: u32, text: &str, out: &mut Vec<Highlight>) {
+        if let Some(provider) = &self.highlight_provider {
+            out.clear();
+            if n > 0 {
+                let runs = provider.line_highlights(f, LineRef::new(side, n), text).runs;
+                if runs.len() > out.capacity() {
+                    *out = runs;
+                } else {
+                    out.extend(runs);
+                }
+            }
+            return;
         }
-        let Some(file) = self.files.get(f) else { return Vec::new() };
+        self.sync_highlights_for_into(f, side, n, text, out);
+    }
+
+    fn sync_highlights_for_into(&self, f: usize, side: Side, n: u32, text: &str, out: &mut Vec<Highlight>) {
+        if n > 0 && self.side_line(f, side, n) == Some(text) {
+            self.highlights_into(f, side, n, out);
+            return;
+        }
+        out.clear();
+        let Some(file) = self.files.get(f) else { return };
         let lang = crate::syntax::lang_for_path(file.path());
         if self.highlighter.is_builtin() && !lang.is_some_and(crate::syntax::known) {
-            return Vec::new();
+            return;
         }
-        self.highlighter.highlight(lang, text).iter().cloned().collect()
+        out.extend_from_slice(&self.highlighter.highlight(lang, text));
     }
 
     /// Row `r`'s line number on `side`.
@@ -579,7 +592,7 @@ impl DiffState {
 pub(super) fn build_layout(
     files: &[FileDiff],
     ui: &[FileUi],
-    gaps: &[Vec<Gap>],
+    gaps: &GapsCsr,
     mode: DiffMode,
     only: Option<usize>,
     edit: Option<(usize, u32, u32)>,
@@ -740,23 +753,21 @@ fn key_kind_n(files: &[FileDiff], r: Row) -> (DiffKeyKind, u32) {
     }
 }
 
-/// The unchanged ranges before each hunk of `f` and after its last (incorporating `ext_new_len`
-/// when external whole-file text is attached to a patch-only diff).
-pub(super) fn gaps_with_len(f: &FileDiff, ext_new_len: Option<u32>) -> Vec<Gap> {
-    let mut out = Vec::with_capacity(f.hunks.len() + 1);
+/// Emits the unchanged ranges before each hunk of `f` and after its last (`f.hunks.len() + 1`
+/// items, incorporating `ext_new_len` when external whole-file text is attached to a patch-only diff).
+pub(super) fn for_each_gap(f: &FileDiff, ext_new_len: Option<u32>, mut emit: impl FnMut(Gap)) {
     let max_end = f.old_len().map(|n| u64::from(n) + 1);
     let clamp = |v: u64| v.min(u64::from(u32::MAX)) as u32;
     let (mut old, mut new) = (1u64, 1u64);
     for h in &f.hunks {
         let first = h.first_u64(Side::Old);
         let target = max_end.map_or(first, |limit| first.min(limit));
-        out.push(Gap { old: clamp(old), new: clamp(new), len: Some(clamp(target.saturating_sub(old))) });
+        emit(Gap { old: clamp(old), new: clamp(new), len: Some(clamp(target.saturating_sub(old))) });
         old = h.end_u64(Side::Old);
         new = h.end_u64(Side::New);
     }
     let tail = max_end
         .map(|limit| clamp(limit.saturating_sub(old)))
         .or_else(|| ext_new_len.map(|n| clamp((u64::from(n) + 1).saturating_sub(new))));
-    out.push(Gap { old: clamp(old), new: clamp(new), len: if f.hunks.is_empty() { Some(0) } else { tail } });
-    out
+    emit(Gap { old: clamp(old), new: clamp(new), len: if f.hunks.is_empty() { Some(0) } else { tail } });
 }

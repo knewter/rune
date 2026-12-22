@@ -1,44 +1,31 @@
 //! The shaped-layout caches' eviction: what stale text stays shaped between commits.
 
+mod culled;
 mod fast;
 mod grid;
 mod maintenance;
 mod pool;
+mod prob_ring;
+mod retire;
 mod tracker;
-pub(crate) use fast::{KeyMap, L1Cache, ShapeIndex};
+mod width_interval;
+pub(crate) use fast::{KeyMap, L1Cache, PlainHitL0, ShapeIndex};
 pub(crate) use grid::GridLayoutCache;
-use pool::LayoutPool;
+use pool::BrokenParagraphPool;
+pub(crate) use retire::RETIRE_SYNC_SHAPED_CAP;
+use retire::ParagraphRetireQueue;
 pub(crate) use tracker::{CacheValue, LayoutTracker, LayoutTrackerHandle, layout_heap_bytes};
 
 use std::rc::Rc;
+use std::sync::Arc;
 
-use crate::{Ink, Layout};
+use crate::{BrokenParagraph, ShapedParagraph};
+
+#[cfg(test)]
+pub(crate) use crate::atlas::cache_gauge::CACHES_GAUGE;
+pub(crate) use crate::atlas::cache_gauge::{CacheLease, hashbrown_map_bytes};
 
 pub(crate) static LAYOUTS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.layouts");
-pub(crate) static CACHES_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.caches");
-
-/// Per-cache lease feeding `rune.text.caches`, defaulting to zero bytes so owners can keep
-/// `#[derive(Default)]` and sum across multiple `TextSystem` instances without overwriting.
-pub(crate) struct CacheLease(procwatch::Lease);
-
-impl Default for CacheLease {
-    fn default() -> Self {
-        Self(procwatch::Lease::empty(&CACHES_GAUGE))
-    }
-}
-
-impl CacheLease {
-    #[inline]
-    pub(crate) fn set(&mut self, bytes: usize) {
-        self.0.set(bytes);
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn bytes(&self) -> usize {
-        self.0.bytes()
-    }
-}
 
 /// Evicted-layout debt threshold before amortised `retain_shapes` sweeps `ShapeIndex`.
 pub(super) const SHAPES_RETAIN_DEBT: usize = 64;
@@ -52,15 +39,24 @@ pub(crate) struct Cache<T> {
     gauge: procwatch::Lease,
     tracker: LayoutTrackerHandle,
     hints: Option<Box<LayoutHints>>,
-    recycle: Option<Box<LayoutPool>>,
+    recycle: Option<Box<BrokenParagraphPool>>,
+    ephemeral: Option<Rc<BrokenParagraph>>,
+    retired: Option<Box<ParagraphRetireQueue>>,
     ghost: Option<Box<evict::ShapeGhostRing>>,
+    culled_shapes: Option<Box<culled::CulledShapeCache>>,
     l1: Option<Box<L1Cache>>,
+    prob_ring: Option<Box<prob_ring::ProbRing>>,
+    evict_scratch: Option<Box<retire::EvictScratch>>,
     l1_len: usize,
     has_probationary: bool,
+    prob_ring_state: prob_ring::ProbRingState,
+    in_runtime_frame: bool,
+    retired_stepped_in_frame: bool,
     used_gen: u32,
     used_gen_bytes: u64,
     oldest_prob_gen: u32,
     prob_bytes: u64,
+    last_global_epoch: u64,
 }
 
 impl<T> Cache<T> {
@@ -68,14 +64,23 @@ impl<T> Cache<T> {
         Self {
             hints: None,
             recycle: None,
+            ephemeral: None,
+            retired: None,
             ghost: None,
+            culled_shapes: None,
             l1: None,
+            prob_ring: None,
+            evict_scratch: None,
             l1_len: 0,
             has_probationary: false,
+            prob_ring_state: prob_ring::ProbRingState::Active,
+            in_runtime_frame: false,
+            retired_stepped_in_frame: false,
             used_gen: 0,
             used_gen_bytes: 0,
             oldest_prob_gen: 0,
             prob_bytes: 0,
+            last_global_epoch: 0,
             map: KeyMap::default(),
             bytes: 0,
             direct_bytes: 0,
@@ -91,23 +96,6 @@ impl<T> Default for Cache<T> {
     }
 }
 
-/// Hashbrown physical bucket + control-byte + group-padding overhead for a map with `cap`
-/// logical capacity and `entry_size` bytes per `(K, V)` slot.
-#[inline]
-pub(crate) fn hashbrown_map_bytes(cap: usize, entry_size: usize) -> usize {
-    if cap == 0 {
-        return 0;
-    }
-    let buckets = if cap < 8 {
-        (cap + 1).next_power_of_two()
-    } else {
-        cap.saturating_mul(8).saturating_div(7).next_power_of_two()
-    };
-    buckets
-        .saturating_mul(entry_size.saturating_add(1))
-        .saturating_add(16)
-}
-
 impl<T> Cache<T> {
     /// Hashbrown physical bucket + control-byte + group-padding overhead of `self.map`.
     #[inline]
@@ -121,7 +109,7 @@ impl<T> Cache<T> {
         (self.bytes.min(usize::MAX as u64) as usize).saturating_add(self.map_bytes())
     }
 
-    /// Recycled `parley::Layout` pool capacity currently held by this cache.
+    /// Recycled `BrokenParagraph` pool capacity currently held by this cache.
     #[inline]
     pub(crate) fn recycled_bytes(&self) -> usize {
         self.recycle.as_ref().map_or(0, |p| p.bytes())
@@ -144,10 +132,13 @@ impl<T> Cache<T> {
     }
 
     #[inline]
-    pub(super) fn clear_l1(&mut self) {
-        self.l1 = None;
-        self.l1_len = self.map.len();
-    }
+    pub(super) fn clear_l1(&mut self) { self.l1 = None; self.l1_len = self.map.len(); }
+
+    #[inline(always)]
+    pub(crate) fn last_global_epoch(&self) -> u64 { self.last_global_epoch }
+
+    #[inline]
+    pub(crate) fn set_last_global_epoch(&mut self, epoch: u64) { self.last_global_epoch = epoch; }
 
     #[inline]
     pub(crate) fn total_bytes(&self) -> u64 {
@@ -259,12 +250,12 @@ pub(super) fn take_shapes_retains() -> usize {
 }
 
 #[cfg(test)]
-pub(super) fn take_layout_cx_resets() -> usize {
+pub(crate) fn take_layout_cx_resets() -> usize {
     LAYOUT_CX_RESETS.with(|c| c.replace(0))
 }
 
 #[inline]
-fn retain_shapes(shapes: &mut ShapeIndex, layouts: &Cache<Rc<Layout<Ink>>>) {
+fn retain_shapes(shapes: &mut ShapeIndex, layouts: &Cache<Rc<BrokenParagraph>>) {
     #[cfg(test)]
     SHAPES_RETAINS.with(|c| c.set(c.get() + 1));
     if shapes.is_exact(layouts.len()) {
@@ -313,7 +304,7 @@ const PROBE_BYTES: usize = 128 << 10;
 struct Intrinsic {
     key: u64,
     widths: Option<(f32, f32)>,
-    probe: Option<Rc<Layout<Ink>>>,
+    probe: Option<Rc<BrokenParagraph>>,
     cost: usize,
 }
 
@@ -321,6 +312,7 @@ struct LayoutHints {
     alternate: Box<[(u64, u64)]>,
     alt_cursor: [u8; ALTERNATE_SETS],
     intrinsic: Box<[Intrinsic]>,
+    intervals: Option<Box<width_interval::IntervalTable>>,
     probe_bytes: usize,
     lease: CacheLease,
 }
@@ -328,11 +320,8 @@ struct LayoutHints {
 impl Default for LayoutHints {
     fn default() -> Self {
         Self {
-            alternate: Box::default(),
-            alt_cursor: [0; ALTERNATE_SETS],
-            intrinsic: Box::default(),
-            probe_bytes: 0,
-            lease: CacheLease::default(),
+            alternate: Box::default(), alt_cursor: [0; ALTERNATE_SETS], intrinsic: Box::default(),
+            intervals: None, probe_bytes: 0, lease: CacheLease::default(),
         }
     }
 }
@@ -343,17 +332,18 @@ impl LayoutHints {
             std::mem::size_of::<Self>()
                 + std::mem::size_of_val(&*self.alternate)
                 + std::mem::size_of_val(&*self.intrinsic)
+                + self.intervals.as_deref().map_or(0, width_interval::IntervalTable::heap_bytes)
                 + self.probe_bytes,
         );
     }
 }
 
-impl Cache<Rc<Layout<Ink>>> {
+impl Cache<Rc<BrokenParagraph>> {
     /// Warm-path layout lookup fronted by a 64-slot direct-mapped L1 hit table (`Weak`-backed so
     /// `Rc::strong_count` stays exact). On an L1 hit at the same commit generation `g`, skips the
     /// `KeyMap` probe completely; on an L1 miss, probes `self.map`, touches `g`, and populates L1.
     #[inline(always)]
-    pub(crate) fn get_hit_rc(&mut self, key: u64, g: u32) -> Option<Rc<Layout<Ink>>> {
+    pub(crate) fn get_hit_rc(&mut self, key: u64, g: u32) -> Option<Rc<BrokenParagraph>> {
         if let Some(l1) = self.l1.as_deref()
             && let Some(rc) = l1.get(key, g)
         {
@@ -363,7 +353,7 @@ impl Cache<Rc<Layout<Ink>>> {
     }
 
     #[inline]
-    fn get_hit_rc_slow(&mut self, key: u64, g: u32) -> Option<Rc<Layout<Ink>>> {
+    fn get_hit_rc_slow(&mut self, key: u64, g: u32) -> Option<Rc<BrokenParagraph>> {
         let entry = self.map.get_mut(&key)?;
         let (was_used, was_promoted, cost) = (entry.used, entry.is_promoted(), entry.cost);
         entry.touch(g);
@@ -378,7 +368,7 @@ impl Cache<Rc<Layout<Ink>>> {
 
     /// Primes the 64-slot direct-mapped L1 table for a freshly inserted layout at commit `g`.
     #[inline]
-    pub(crate) fn prime_l1(&mut self, key: u64, g: u32, rc: &Rc<Layout<Ink>>) {
+    pub(crate) fn prime_l1(&mut self, key: u64, g: u32, rc: &Rc<BrokenParagraph>) {
         self.l1.get_or_insert_with(L1Cache::new).put(key, g, rc);
         self.l1_len = self.map.len();
     }
@@ -398,16 +388,42 @@ impl Cache<Rc<Layout<Ink>>> {
     }
 
     #[cfg(test)]
+    pub(crate) fn recycled_total_slots(&self) -> usize {
+        self.recycle.as_ref().map_or(0, |p| p.len_slots())
+    }
+
+    #[cfg(test)]
     pub(crate) fn recycled_gauge_bytes(&self) -> usize {
         self.recycle.as_ref().map_or(0, |p| p.gauge_bytes())
     }
 
-    pub(super) fn take_recycled(&mut self, text_len: usize) -> (Rc<Layout<Ink>>, usize) {
+    #[cfg(test)]
+    pub(crate) fn has_ephemeral(&self) -> bool {
+        self.ephemeral.is_some()
+    }
+
+    pub(super) fn take_recycled(
+        &mut self,
+        text_len: usize,
+        allow_ephemeral: bool,
+    ) -> (Rc<BrokenParagraph>, usize, bool) {
+        if allow_ephemeral
+            && let Some(rc) = self.ephemeral.take()
+        {
+            return (rc, 0, true);
+        }
         let want = estimate_layout_bytes(text_len);
-        self.recycle
+        let (rc, cap) = self
+            .recycle
             .as_mut()
             .and_then(|p| p.take(want))
-            .unwrap_or_else(|| (Rc::new(Layout::default()), 0))
+            .unwrap_or_else(|| (Rc::new(BrokenParagraph::default()), 0));
+        (rc, cap, false)
+    }
+
+    pub(super) fn take_recycled_shaped(&mut self, text_len: usize) -> Option<Arc<ShapedParagraph>> {
+        let want = estimate_layout_bytes(text_len);
+        self.recycle.as_mut()?.take_shaped(want)
     }
 
     #[cfg(test)]
@@ -472,7 +488,7 @@ impl Cache<Rc<Layout<Ink>>> {
         &mut self,
         key: u64,
         widths: (f32, f32),
-        probe: Rc<Layout<Ink>>,
+        probe: Rc<BrokenParagraph>,
         _len: usize,
     ) {
         let hints = self.hints.get_or_insert_with(Box::default);
@@ -495,7 +511,7 @@ impl Cache<Rc<Layout<Ink>>> {
         hints.sync();
     }
 
-    pub(super) fn take_intrinsic(&mut self, key: u64) -> Option<Rc<Layout<Ink>>> {
+    pub(super) fn take_intrinsic(&mut self, key: u64) -> Option<Rc<BrokenParagraph>> {
         let hints = self.hints.as_mut()?;
         let slot = hints.intrinsic.get_mut(key as usize % INTRINSICS)?;
         if slot.key != key {
@@ -525,7 +541,7 @@ pub enum Keep {
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct CachedElision {
-    pub layout: Rc<Layout<Ink>>,
+    pub layout: Rc<BrokenParagraph>,
     pub head: usize,
     pub tail: usize,
 }
@@ -551,7 +567,7 @@ pub(crate) struct Entry<T> {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<Entry<Rc<Layout<Ink>>>>() == 32);
+const _: () = assert!(std::mem::size_of::<Entry<Rc<BrokenParagraph>>>() == 32);
 
 /// Bit 31 of `Entry::prepared`: marks an unconstrained (`max_width == None`) layout entry.
 const UNCONSTRAINED_BIT: u32 = 1 << 31;
@@ -559,14 +575,23 @@ const UNCONSTRAINED_BIT: u32 = 1 << 31;
 const REPEAT_PROBE_BIT: u32 = 1 << 30;
 /// Bit 29 of `Entry::prepared`: marks an entry re-hit across commits (SLRU protected segment).
 const PROMOTED_BIT: u32 = 1 << 29;
+/// Bit 28 of `Entry::prepared`: tracked as a single container pointer in `LayoutTracker` (O(1)).
+const TRACKED_WHOLE_BIT: u32 = 1 << 28;
 /// Flag bits preserved across `keep_prepared` pass updates.
-const ENTRY_FLAGS_MASK: u32 = UNCONSTRAINED_BIT | REPEAT_PROBE_BIT | PROMOTED_BIT;
+const ENTRY_FLAGS_MASK: u32 = UNCONSTRAINED_BIT | REPEAT_PROBE_BIT | PROMOTED_BIT | TRACKED_WHOLE_BIT;
 /// Low 29 bits of `Entry::prepared`: the `Tx::prepare_text` pass counter (`1..=PREPARED_MASK`).
 const PREPARED_MASK: u32 = !ENTRY_FLAGS_MASK;
 
 /// Safety margin (device px) above a single line's full advance before reusing across widths,
 /// so boundary widths within 1/64 px still run Parley's exact line breaker.
 const SINGLE_LINE_MARGIN: f32 = 1.0 / 64.0;
+
+impl<T> Entry<T> {
+    #[inline]
+    pub(in crate::layout) fn shape(&self) -> u64 {
+        self.shape
+    }
+}
 
 impl<T: CacheValue> Entry<T> {
     pub(crate) fn new(value: T, used: u32, text_len: usize, shape: u64) -> Self {
@@ -583,6 +608,8 @@ impl<T: CacheValue> Entry<T> {
 }
 
 impl<T> Entry<T> {
+    #[inline] pub(crate) fn with_tracked_whole(mut self) -> Self { self.prepared |= TRACKED_WHOLE_BIT; self }
+    #[inline] pub(crate) fn is_tracked_whole(&self) -> bool { self.prepared & TRACKED_WHOLE_BIT != 0 }
     #[inline]
     pub(crate) fn with_min_cost(mut self, min_cost: usize) -> Self {
         let min_u32 = min_cost.min(u32::MAX as usize) as u32;
@@ -652,6 +679,15 @@ impl<T> Entry<T> {
     }
 
     #[inline]
+    pub(crate) fn promote(&mut self) -> bool {
+        if self.is_promoted() {
+            return false;
+        }
+        self.prepared |= PROMOTED_BIT;
+        true
+    }
+
+    #[inline]
     pub(crate) fn demote(&mut self) {
         self.prepared &= !PROMOTED_BIT;
     }
@@ -675,7 +711,7 @@ impl<T> Entry<T> {
     }
 }
 
-impl Entry<Rc<Layout<Ink>>> {
+impl Entry<Rc<BrokenParagraph>> {
     /// True when this cached layout can be removed and re-broken in place for commit `g` at
     /// `max_width`: never if another caller holds a clone or if it is a retained repeat probe;
     /// in the same commit when a min- or max-content probe becomes a definite width or a
@@ -708,7 +744,7 @@ impl Entry<Rc<Layout<Ink>>> {
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(crate) fn rebroken(
-        value: Rc<Layout<Ink>>,
+        value: Rc<BrokenParagraph>,
         used: u32,
         text_len: usize,
         shape: u64,
@@ -736,7 +772,7 @@ impl Entry<Rc<Layout<Ink>>> {
 
 /// Computes the reusable single-line advance for `layout`, or `f32::NAN` when width-sensitive.
 #[inline]
-pub(crate) fn single_line_advance(layout: &Layout<Ink>, text: &str, eligible: bool) -> f32 {
+pub(crate) fn single_line_advance(layout: &BrokenParagraph, text: &str, eligible: bool) -> f32 {
     if !eligible
         || layout.is_rtl()
         || layout.len() != 1
@@ -764,7 +800,7 @@ pub(crate) fn single_line_advance(layout: &Layout<Ink>, text: &str, eligible: bo
 }
 
 /// Fallback byte estimate for unshaped capacity targets (`take_recycled`), `ParagraphLayout`
-/// unit accounting, and synthetic unit tests when no shaped `parley::Layout<Ink>` is available.
+/// unit accounting, and synthetic unit tests when no shaped `BrokenParagraph` is available.
 const LAYOUT_PER_BYTE: usize = 40;
 const LAYOUT_BASE: usize = 1280;
 
@@ -775,13 +811,54 @@ pub(super) fn estimate_layout_bytes(text_len: usize) -> usize {
         .saturating_add(LAYOUT_BASE)
 }
 
+impl<T> Cache<Rc<T>> {
+    /// Promotes the cached entry at `key` into the protected SLRU segment without advancing
+    /// `used` when `key` is non-zero and still holds the exact `Rc` allocation `value`.
+    #[inline]
+    pub(crate) fn promote_if_same(&mut self, key: u64, value: &Rc<T>) {
+        if key == 0 {
+            return;
+        }
+        if let Some(entry) = self.map.get_mut(&key)
+            && Rc::ptr_eq(&entry.value, value)
+            && entry.promote()
+        {
+            let cost = entry.cost;
+            self.prob_bytes = self.prob_bytes.saturating_sub(cost as u64);
+        }
+    }
+}
+
+impl crate::TextSystem {
+    /// Promotes `layout`'s cached entry (when still resident) into the protected SLRU segment in
+    /// O(1) without allocating or advancing its commit generation, so parked-subtree layouts
+    /// survive past `PROB_MAX_AGE_COMMITS` after their node handles are dropped while still
+    /// honoring `STALE_BYTES`, `superseded`, `ColdTrim`, and `IdleRest`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn promote_layout(&mut self, layout: &crate::TextLayout) {
+        match layout {
+            crate::TextLayout::Single(rc) => {
+                self.layouts.promote_if_same(rc.cache_key.get(), rc);
+            }
+            crate::TextLayout::Columns(cols) => {
+                self.layouts
+                    .promote_if_same(cols.layout.cache_key.get(), &cols.layout);
+            }
+            crate::TextLayout::Paragraphs(pl) => {
+                if let Some(key) = pl.cache_key_hint() {
+                    self.paragraphs.promote_if_same(key, pl);
+                }
+            }
+            crate::TextLayout::Custom(_) => {}
+        }
+    }
+}
+
 #[path = "cache_evict.rs"]
 mod evict;
 use evict::{evict_shared_slru, evict_to};
-pub(crate) use evict::{
-    LAYOUT_CX_RESET_TEXT_BYTES, LayoutCxScratch, LayoutCxScratchEffect, LayoutCxScratchEvent,
-    STALE_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES,
-};
+pub(crate) use evict::{STALE_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES, SlruScratch};
 
 #[cfg(test)]
 #[path = "cache_tests.rs"]

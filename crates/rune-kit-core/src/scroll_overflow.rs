@@ -1,11 +1,11 @@
 //! Edge chevrons over a sideways scroll viewport ([`rune::El::scroll_x`]).
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 use std::rc::Rc;
 
 use rune::{Anim, Color, Curve, El, Live, ScrollPos, ScrollSource, Spring, Tx, TxHandler, el, icon, row};
+use rune_core::FxHashMap;
 
 use crate::Kit;
 
@@ -27,7 +27,7 @@ struct Edges {
 }
 
 #[derive(Default)]
-struct EdgeMap(HashMap<String, Rc<Edges>>);
+struct EdgeMap(FxHashMap<String, Rc<Edges>>);
 
 fn kept(path: &str) -> Rc<Edges> {
     let slot = rune::runtime_slot(EdgeMap::default, None);
@@ -52,14 +52,48 @@ fn kept(path: &str) -> Rc<Edges> {
     created
 }
 
+#[inline]
+fn finite_or_zero(value: f32) -> f32 {
+    if value.is_finite() { value } else { 0.0 }
+}
+
+#[inline]
+fn finite_non_neg(value: f32) -> f32 {
+    if value.is_finite() { value.max(0.0) } else { 0.0 }
+}
+
+fn sanitize_pos(mut at: ScrollPos) -> ScrollPos {
+    at.offset[0] = finite_or_zero(at.offset[0]);
+    at.offset[1] = finite_or_zero(at.offset[1]);
+    at.viewport[0] = finite_non_neg(at.viewport[0]);
+    at.max[0] = finite_non_neg(at.max[0]);
+    at
+}
+
 impl Edges {
     fn follow(&self, at: ScrollPos) {
+        let prev_offset_x = finite_or_zero(self.pos.get().offset[0]);
+        let at = sanitize_pos(at);
         self.pos.set(at);
-        if at.source != ScrollSource::Programmatic
-            || self.aim.get().is_some_and(|aim| (at.offset[0] - aim).abs() <= 0.5)
-        {
-            self.aim.set(None);
-        }
+        let (offset_x, max_x) = (at.offset[0], at.max[0]);
+        let next_aim = if at.source != ScrollSource::Programmatic {
+            None
+        } else {
+            self.aim.get().and_then(|aim| {
+                if !aim.is_finite() {
+                    return None;
+                }
+                let clamped = aim.clamp(0.0, max_x);
+                let dist = (f64::from(offset_x) - f64::from(aim)).abs();
+                let prev_dist = (f64::from(prev_offset_x) - f64::from(aim)).abs();
+                if (offset_x - clamped).abs() <= 0.5 || dist > prev_dist + 1.0 {
+                    None
+                } else {
+                    Some(clamped)
+                }
+            })
+        };
+        self.aim.set(next_aim);
         let hidden_px = hidden_edges(at);
         for (shown, past) in self.shown.iter().zip(hidden_px) {
             shown.set(if past > SHOW_PAST { 1.0 } else { 0.0 });
@@ -67,23 +101,26 @@ impl Edges {
     }
 
     fn page(&self, end: bool, chevron: f32, target: &str, tx: &mut Tx) {
-        let at = self.pos.get();
-        let page = (at.viewport[0] - 2.0 * chevron).max(at.viewport[0] / 2.0);
-        let from = self.aim.get().unwrap_or(at.offset[0]);
-        let max = at.max[0].max(0.0);
-        let to = (if end { from + page } else { from - page }).clamp(0.0, max);
+        let at = sanitize_pos(self.pos.get());
+        let (offset_x, offset_y) = (at.offset[0], at.offset[1]);
+        let (viewport_x, max_x) = (at.viewport[0], at.max[0]);
+        let chevron = finite_non_neg(chevron);
+        let page = finite_non_neg((viewport_x - 2.0 * chevron).max(viewport_x / 2.0));
+        let from = self.aim.get().filter(|aim| aim.is_finite()).unwrap_or(offset_x).clamp(0.0, max_x);
+        let to = (if end { from + page } else { from - page }).clamp(0.0, max_x);
         tx.live_only();
-        if (to - at.offset[0]).abs() <= 0.01 && self.aim.get().is_none() {
+        if (to - offset_x).abs() <= 0.01 && self.aim.get().is_none() {
             return;
         }
         self.aim.set(Some(to));
-        tx.scroll_to(target, to, at.offset[1]);
+        tx.scroll_to(target, to, offset_y);
     }
 }
 
 fn hidden_edges(at: ScrollPos) -> [f32; 2] {
-    let (offset, max) = (at.offset[0], at.max[0].max(0.0));
-    [offset.clamp(0.0, max), (max - offset).clamp(0.0, max)]
+    let max_x = finite_non_neg(at.max[0]);
+    let offset_x = finite_or_zero(at.offset[0]).clamp(0.0, max_x);
+    [offset_x, (max_x - offset_x).clamp(0.0, max_x)]
 }
 
 /// Edge chevrons over a sideways scroll viewport ([`El::scroll_x`]):
@@ -128,7 +165,7 @@ impl ScrollOverflow {
     pub fn build(self, k: &Kit) -> El {
         let look = Look::from_kit(k, self.fill);
         let key = self.key;
-        let viewport = self.viewport.key(key.clone()).shrink().min_w(0.0).bind_path(|path, patch| {
+        let viewport = self.viewport.key(key.as_str()).shrink().min_w(0.0).bind_path(|path, patch| {
             let area = path.rsplit_once('/').map_or("", |(p, _)| p);
             let edges = kept(area);
             patch.on_scroll_offset(move |at| edges.follow(at));
@@ -179,6 +216,8 @@ fn chevron(look: &Look, edges: &Rc<Edges>, end: bool, target: String) -> El {
         .w(w)
         .center()
         .hover_group()
+        .focusable(false)
+        .no_focus_ring()
         .a11y_hidden()
         .live_opacity(edges.shown[usize::from(end)].smooth_with(FADE));
     backing = if look.solid {

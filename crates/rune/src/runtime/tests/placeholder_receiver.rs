@@ -1,8 +1,11 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
-use crate::render::KIND_GLYPH;
 use crate::runtime::motion::flights::VisibleRect;
 use crate::runtime::paint::cache_layer::RasterPhase;
 use crate::{Color, Cx, El, Env, Ime, ScrollSpec, TextEdit, TextStyle, col, el, text, text_input};
+
+mod caret;
 
 /// A draft editor whose card is matched to the docked card it becomes, plus an unrelated card
 /// with an empty editor of its own (the same leaf key) to catch a guard that leaks across the window.
@@ -101,7 +104,7 @@ fn glyphs_in<S>(rt: &Runtime<S>, node: NodeId) -> usize {
     rt.instances
         .iter()
         .filter(|q| {
-            q.params[1] == KIND_GLYPH
+            q.kind() == Some(crate::render::Kind::Glyph)
                 && q.rect[0] + q.rect[2] > x0
                 && q.rect[0] < x1
                 && q.rect[1] + q.rect[3] > y0
@@ -118,7 +121,7 @@ fn max_white_glyph_alpha_in<S>(rt: &Runtime<S>, node: NodeId) -> f32 {
     rt.instances
         .iter()
         .filter(|q| {
-            q.params[1] == KIND_GLYPH
+            q.kind() == Some(crate::render::Kind::Glyph)
                 && q.fill[0] > 0.0
                 && q.rect[0] + q.rect[2] > x0
                 && q.rect[0] < x1
@@ -922,7 +925,7 @@ fn unfocused_receiving_editor_inside_el_cache_fades_placeholder_cleanly_to_one()
     );
     let mark_resident = |rt: &mut Runtime<CachedDockApp>| {
         let dock_id = node(rt, "composer-dock");
-        if let Some(entry) = rt.core().paint.node_caches.get(&dock_id) {
+        if let Some(entry) = rt.core().paint.node_caches.or_init().get(&dock_id) {
             let sig = entry.signature;
             rt.core_mut().text.atlas.resident_caches.insert(dock_id.0, sig);
         }
@@ -983,7 +986,7 @@ fn unfocused_receiving_editor_inside_el_cache_fades_placeholder_cleanly_to_one()
     assert!(saw_live_mid_fade, "unfocused cached editor must paint live mid-fade frames");
     assert!(!rt.core().paint.cache_live_scratch[dock_idx], "dock returns to cacheable at alpha == 1.0");
     assert!(
-        matches!(rt.core().paint.node_caches.get(&dock_id).map(|e| e.phase), Some(RasterPhase::Raster { .. })),
+        matches!(rt.core().paint.node_caches.or_init().get(&dock_id).map(|e| e.phase), Some(RasterPhase::Raster { .. })),
         "settled El::cache() dock records a full-alpha cached raster"
     );
     assert!(

@@ -151,7 +151,7 @@ fn icon_rotation_springs_and_jumps_under_reduced_motion() {
         )
     }
     fn turn(rt: &Runtime<S>) -> f32 {
-        rt.instances.iter().find(|q| q.params[1] == KIND_GLYPH).expect("the chevron draws").params[0]
+        rt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Glyph)).expect("the chevron draws").params[0]
     }
     let quarter = -std::f32::consts::FRAC_PI_2;
     for reduced in [false, true] {
@@ -280,7 +280,7 @@ fn a_faded_text_that_runs_past_its_box_reads_as_cut() {
     rt.set_native_help(true);
     rt.frame(0.0);
     let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("cell")).unwrap();
-    assert!(rt.tree.nodes[i].text_cut(&rt.tree.tables, 2.0) && rt.tree.nodes[i].elided.is_none(), "a fade cuts nothing out of the layout");
+    assert!(rt.tree.nodes[i].text_cut(rt.geom(), 2.0) && rt.tree.nodes[i].elided.is_none(), "a fade cuts nothing out of the layout");
     assert_eq!(rt.help_regions().len(), 1, "faded out, the cell offers its whole text");
     assert_eq!(rt.elements().into_iter().find(|e| e.key.as_deref() == Some("cell")).unwrap().help.as_deref(), Some("A rather long file name.rs"));
     rt.update(|s, _| s.w = 380.0);

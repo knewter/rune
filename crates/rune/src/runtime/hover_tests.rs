@@ -11,7 +11,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             .child(row)
             .child(el().key("action").size(10.0, 10.0).fill(Color::WHITE).group_opacity(0.0, 1.0));
         if s.custom {
-            // Explicit animations take the original, unconditional update path.
+            // Explicit animations stay quiet on unchanged targets unless carrying a token, impulse, or decay.
             group.hover_motion_within(Anim::INSTANT, rune_motion::Curve::tween(0.1, rune_motion::Easing::EASE_OUT))
         } else { group }
     });
@@ -59,8 +59,8 @@ fn unchanged_default_hover_does_not_dirty_scene_poses() {
         // Drain any requests made by the initial paint's interaction update.
         rt.scene.frame();
         rt.update_interaction(Some(false));
-        assert_eq!(!rt.scene.frame().changed.is_empty(), custom,
-            "only explicit animations may dirty poses for unchanged targets");
+        assert!(rt.scene.frame().changed.is_empty(),
+            "unchanged resting hover must not dirty scene poses (custom={custom})");
     }
 }
 
@@ -983,7 +983,7 @@ fn hover_change_and_hover_focus_suppress_reveal_selected_scroll() {
     assert!(rt.find("r80").is_none(), "HoverChange(_, true) must suppress reveal_selected auto-scroll");
 
     let r1_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("r1")).unwrap().path.clone();
-    rt.frame.queue.push(Action::HoverFocus(Some(r1_path.to_string())));
+    rt.frame.queue.push(Action::HoverFocus(Some(r1_path)));
     rt.update(|s, _| s.selected = Some(85));
     settle(&mut rt);
     assert!(rt.find("r85").is_none(), "HoverFocus(Some(_)) must suppress reveal_selected auto-scroll");

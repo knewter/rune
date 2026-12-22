@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use super::{Backing, Held, ImageAtlas, ImagePage};
 use crate::pixels::{FrameData, FrameInner, GpuOnlyRgbaBytes};
+use crate::shelf::PendingFullIndex;
 use crate::slots::Slot;
 use crate::{Decoded, GpuOnlyImage};
 
@@ -24,9 +25,12 @@ enum CpuRelease {
 }
 
 impl CpuRelease {
-    fn release(self) {
+    fn release(self) -> Option<Arc<FrameInner>> {
         match self {
-            Self::Decoded(handle, decoded) => handle.release_cpu(&decoded),
+            Self::Decoded(handle, decoded) => {
+                handle.release_cpu(&decoded);
+                None
+            }
             Self::Pixels(bytes) => bytes.release(),
         }
     }
@@ -86,16 +90,16 @@ impl AnimTrack {
     }
 }
 
-impl Drop for ImageAtlas {
-    fn drop(&mut self) {
+impl ImageAtlas {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn drop_impl(&mut self) {
         crate::residency::unregister_atlas(self.atlas_id, self.budget_scope(), false);
         for (_, track) in self.starts.drain() {
             track.trim();
         }
     }
-}
 
-impl ImageAtlas {
     /// Retained CPU heap bytes across atlas pages, slot/animation tables, and deferred lists
     /// (excluding `Arc`-shared `Decoded` pixel buffers tracked directly by `MipChain`).
     pub(crate) fn heap_bytes(&self) -> usize {
@@ -112,6 +116,7 @@ impl ImageAtlas {
             .saturating_add(self.slots.heap_bytes())
             .saturating_add(starts)
             .saturating_add(deferred)
+            .saturating_add(self.budget_scratch.heap_bytes())
     }
 
     /// Syncs `rune.image.caches` with [`Self::heap_bytes`].
@@ -133,11 +138,9 @@ impl ImageAtlas {
         self.backing
     }
 
-    /// Switches how the atlas stages pixel data. `Backing::Gpu` drops all retained
-    /// `ImagePage::data` buffers immediately and uploads future dirty rectangles directly from
-    /// `Pixels`. `Backing::Cpu` materializes `ImagePage::data` for active pages so the CPU
-    /// painter can borrow them directly.
-    pub fn set_backing(&mut self, backing: Backing) {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn set_backing_impl(&mut self, backing: Backing) {
         if backing == Backing::Gpu && self.backing == Backing::Gpu && !self.has_cpu_page_data {
             return;
         }
@@ -185,9 +188,7 @@ impl ImageAtlas {
                 for idx in converted_dirty {
                     self.mark_page_dirty(idx);
                 }
-                for item in to_release {
-                    item.release();
-                }
+                self.release_cpu_items(to_release);
             }
             Backing::Cpu => {
                 self.has_cpu_page_data = !self.pages.is_empty();
@@ -228,6 +229,7 @@ impl ImageAtlas {
                             for key in rb.missing_slots {
                                 if let Some(slot) = self.slots.get_mut(&key) {
                                     slot.generation = 0;
+                                    slot.gpu_only_reloadable = false;
                                 }
                             }
                             if any_missing {
@@ -243,16 +245,6 @@ impl ImageAtlas {
             }
         }
         self.sync_gauge();
-    }
-
-    /// Releases all retained `ImagePage::data` CPU buffers and switches to `Backing::Gpu`.
-    pub fn release_cpu_pages(&mut self) {
-        self.set_backing(Backing::Gpu);
-    }
-
-    /// Total CPU heap bytes currently retained in `ImagePage::data` buffers across all pages.
-    pub fn cpu_bytes(&self) -> usize {
-        self.pages.iter().map(ImagePage::cpu_bytes).sum()
     }
 
     /// Whether active page `index` grew since the last GPU upload while its previously uploaded
@@ -293,8 +285,20 @@ impl ImageAtlas {
             {
                 if reset_generation {
                     slot.generation = 0;
+                    slot.gpu_only_reloadable = false;
                 }
                 out.push(inner);
+            }
+        }
+    }
+
+    fn release_cpu_items(&mut self, to_release: Vec<CpuRelease>) {
+        for item in to_release {
+            if let Some(inner) = item.release()
+                && let Some(slot) = self.slots.get_mut(&(inner.source_id, 0))
+            {
+                slot.gpu_only_reloadable =
+                    slot.static_rgba && slot.generation != 0 && inner.is_gpu_only_reloadable();
             }
         }
     }
@@ -308,6 +312,7 @@ impl ImageAtlas {
 
     /// Clears pending upload state on an inactive or oversized page.
     pub fn clear_page_uploads(&mut self, index: usize) {
+        self.budget_scratch.invalidate();
         if let Some(page) = self.pages.get_mut(index) {
             page.dirty = None;
             page.full_upload = false;
@@ -327,12 +332,24 @@ impl ImageAtlas {
     /// When `force_full` is true (new/resized texture, wake from hide, or device loss) or the page
     /// was invalidated, uploads every live slot directly from `Pixels` (plus any in-frame pending
     /// snapshots) without needing a retained `ImagePage::data` buffer.
+    #[inline]
     pub fn drain_page_uploads(
         &mut self,
         index: usize,
         force_full: bool,
         mut upload: impl FnMut(u32, u32, u32, u32, &[u8]),
     ) {
+        self.drain_page_uploads_dyn(index, force_full, &mut upload);
+    }
+
+    #[inline(never)]
+    fn drain_page_uploads_dyn(
+        &mut self,
+        index: usize,
+        force_full: bool,
+        upload: &mut dyn FnMut(u32, u32, u32, u32, &[u8]),
+    ) {
+        self.budget_scratch.invalidate();
         let budget_active = self.gpu_budget_active();
         if budget_active {
             self.ensure_budget_indices();
@@ -383,10 +400,11 @@ impl ImageAtlas {
         let mut to_release: Vec<CpuRelease> = Vec::new();
         let mut reload_pixels: Vec<Arc<FrameInner>> = Vec::new();
         let mut had_missing_gpu_only = false;
+        let pending_index = PendingFullIndex::new(if need_full { &pending } else { &[] });
         if need_full {
             let mut upload_one = |next_rev: &mut u64, slot: &mut Slot, level: usize| {
                 if slot.page != index || slot.x + slot.w > page_w || slot.y + slot.h > page_h
-                    || pending.iter().any(|p| p.is_full_slot(slot.x, slot.y, slot.w, slot.h))
+                    || pending_index.has_full_slot(slot.x, slot.y, slot.w, slot.h)
                 {
                     return;
                 }
@@ -418,10 +436,7 @@ impl ImageAtlas {
             }
         }
         for p in &pending {
-            if need_full
-                && p.data.is_patch()
-                && !pending.iter().any(|q| !q.data.is_patch() && q.same_slot(p.slot_x, p.slot_y, p.slot_w))
-            {
+            if need_full && p.data.is_patch() && !pending_index.has_full_same_slot(p.slot_x, p.slot_y, p.slot_w) {
                 continue;
             }
             if p.x + p.w <= page_w && p.y + p.h <= page_h
@@ -445,13 +460,12 @@ impl ImageAtlas {
         } else if need_full || !pending.is_empty() {
             self.pages[index].gpu_uploaded = true;
         }
+        drop(pending_index);
         drop(pending);
         if fallback_changed && let Some(page) = self.pages.get_mut(index) {
             page.bump_content_gen();
         }
-        for item in to_release {
-            item.release();
-        }
+        self.release_cpu_items(to_release);
         self.sync_gauge();
         Self::notify_gpu_only_reloads(reload_pixels);
     }
@@ -460,7 +474,8 @@ impl ImageAtlas {
     /// page `index` from its live slots and pending writes, for CPU painting after `data` was
     /// released on GPU upload. Any `with_gpu_only(true)` slot whose CPU pixels were already
     /// released triggers an async re-decode so a subsequent CPU read gets real pixels.
-    pub fn read_page_rgba(&self, index: usize) -> Vec<u8> {
+    #[inline(never)]
+    pub(super) fn read_page_rgba_impl(&self, index: usize) -> Vec<u8> {
         let Some(page) = self.pages.get(index) else { return Vec::new() };
         if !page.is_active() { return Vec::new(); }
         if page.is_block() { return self.read_block_page_rgba(index); }
@@ -494,9 +509,10 @@ impl ImageAtlas {
                 out[dst..dst + row_bytes].copy_from_slice(&bytes[src..src + row_bytes]);
             }
         };
+        let pending_index = PendingFullIndex::new(&page.pending);
         let mut copy_slot = |key: crate::slots::SlotKey, slot: &Slot| {
             if slot.page == index && slot.x + slot.w <= page.width && slot.y + slot.h <= page.height
-                && !page.pending.iter().any(|p| p.is_full_slot(slot.x, slot.y, slot.w, slot.h))
+                && !pending_index.has_full_slot(slot.x, slot.y, slot.w, slot.h)
             {
                 match Self::read_live_slot(slot, key.1, false, |b| blit(&mut out, slot.x, slot.y, slot.w, slot.h, b)) {
                     LiveSlotResult::GpuOnlyMissing(handle) => {
@@ -536,9 +552,7 @@ impl ImageAtlas {
             for (&key, slot) in self.slots.iter() { copy_slot(key, slot); }
         }
         for p in &page.pending {
-            if p.data.is_patch()
-                && !page.pending.iter().any(|q| !q.data.is_patch() && q.same_slot(p.slot_x, p.slot_y, p.slot_w))
-            {
+            if p.data.is_patch() && !pending_index.has_full_same_slot(p.slot_x, p.slot_y, p.slot_w) {
                 continue;
             }
             if p.x + p.w <= page.width && p.y + p.h <= page.height
@@ -613,6 +627,7 @@ impl ImageAtlas {
             }
             LiveSlotResult::RgbaGpuOnlyMissing(inner) => {
                 slot.generation = 0;
+                slot.gpu_only_reloadable = false;
                 UploadLiveOutcome::RgbaGpuOnlyReloadNeeded(inner)
             }
         }
@@ -734,10 +749,9 @@ impl ImageAtlas {
         }
     }
 
-    /// Marks every row for upload (a new texture or lost device).
-    pub fn invalidate(&mut self) {
-        self.full_sync_epoch = self.full_sync_epoch.wrapping_add(1).max(1);
-        self.dirty_epoch = self.dirty_epoch.wrapping_add(1).max(1);
+    #[cold]
+    #[inline(never)]
+    pub(super) fn invalidate_impl(&mut self) {
         if self.pages.iter().any(ImagePage::is_active) || !self.dirty_pages.is_empty() {
             self.dirty_whole = true;
         }
@@ -749,6 +763,7 @@ impl ImageAtlas {
                 && inner.is_gpu_only_released()
             {
                 slot.generation = 0;
+                slot.gpu_only_reloadable = false;
                 reloads.push(inner);
             }
         }

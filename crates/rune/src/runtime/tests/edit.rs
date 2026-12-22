@@ -352,7 +352,6 @@ fn a_pill_copied_from_one_rich_field_pastes_whole_into_another() {
 
 #[test]
 fn strike_on_text_input_survives_spans_and_follows_preedit() {
-    use crate::render::KIND_RECT;
 
     const STRIKE_COLOR: Color = Color { r: 0.9, g: 0.2, b: 0.3, a: 1.0 };
     struct App {
@@ -393,7 +392,7 @@ fn strike_on_text_input_survives_spans_and_follows_preedit() {
     };
     let strike_rects = |rt: &Runtime<App>| -> Vec<[f32; 4]> {
         rt.instances.iter()
-            .filter(|q| q.params[1] == KIND_RECT
+            .filter(|q| q.kind() == Some(crate::render::Kind::Rect)
                 && (q.fill[0] - STRIKE_COLOR.r).abs() < 0.02
                 && (q.fill[1] - STRIKE_COLOR.g).abs() < 0.02
                 && (q.fill[2] - STRIKE_COLOR.b).abs() < 0.02
@@ -429,7 +428,6 @@ fn strike_on_text_input_survives_spans_and_follows_preedit() {
 
 #[test]
 fn text_input_paints_color_marks_and_keeps_links_and_selection_on_top() {
-    use crate::render::{KIND_GLYPH, KIND_RECT};
     use crate::{RichStyle, color::hex};
 
     struct App {
@@ -493,12 +491,12 @@ fn text_input_paints_color_marks_and_keeps_links_and_selection_on_top() {
 
     // Painted instances include red glyphs for "red", link-coloured glyphs for "link", and a selection rect.
     let has_red_glyph = rt.instances.iter().any(|q| {
-        q.params[1] == KIND_GLYPH && q.fill[0] > 0.9 && q.fill[1] < 0.05 && q.fill[2] < 0.05 && q.fill[3] > 0.9
+        q.kind() == Some(crate::render::Kind::Glyph) && q.fill[0] > 0.9 && q.fill[1] < 0.05 && q.fill[2] < 0.05 && q.fill[3] > 0.9
     });
     let link_srgb = link.premul_srgb(1.0);
     let link_lin = link.premul(1.0);
     let has_link_glyph = rt.instances.iter().any(|q| {
-        q.params[1] == KIND_GLYPH
+        q.kind() == Some(crate::render::Kind::Glyph)
             && (((q.fill[0] - link_srgb[0]).abs() < 0.03
                 && (q.fill[1] - link_srgb[1]).abs() < 0.03
                 && (q.fill[2] - link_srgb[2]).abs() < 0.03)
@@ -507,7 +505,7 @@ fn text_input_paints_color_marks_and_keeps_links_and_selection_on_top() {
                     && (q.fill[2] - link_lin[2]).abs() < 0.03))
     });
     let has_sel_rect = rt.instances.iter().any(|q| {
-        q.params[1] == KIND_RECT && q.fill[1] > q.fill[0] + 0.1 && q.fill[1] > q.fill[2] + 0.1 && q.rect[2] > 0.0
+        q.kind() == Some(crate::render::Kind::Rect) && q.fill[1] > q.fill[0] + 0.1 && q.fill[1] > q.fill[2] + 0.1 && q.rect[2] > 0.0
     });
     assert!(has_red_glyph, "expected red-tinted glyph quads for Mark::Color");
     assert!(has_link_glyph, "expected link-coloured glyph quads on top of Mark::Color");
@@ -653,7 +651,7 @@ fn pill_copy_text_exports_payload_on_keyboard_and_menu_and_round_trips_pill() {
 
 #[test]
 fn on_input_selection_fires_on_keys_clicks_drags_edits_and_a11y_same_frame() {
-    use accesskit::{Action as Ak, ActionData, TextPosition, TextSelection};
+    use rune_a11y::{Action as Ak, ActionData, TextPosition, TextSelection};
     use crate::{ScrollSpec, TextStyle};
 
     struct SelState {
@@ -873,7 +871,7 @@ second line");
     let tree = rt.accessibility_tree();
     let (field_a11y_id, _) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("field")).unwrap();
     let line_id = tree.nodes.iter()
-        .find(|(_, n)| n.role() == accesskit::Role::TextRun && n.value().is_some_and(|v| v.contains("alpha")))
+        .find(|(_, n)| n.role() == rune_a11y::Role::TextRun && n.value().is_some_and(|v| v.contains("alpha")))
         .map(|(id, _)| *id)
         .unwrap_or(*field_a11y_id);
     assert!(rt.accessibility_action(
@@ -956,4 +954,43 @@ second line");
     srt.frame(1.0 / 60.0);
     assert!(srt.state.edit.focus > focus_before_edge, "edge autoscroll extends field selection");
     assert!(srt.state.moves.len() > moves_before_edge, "edge autoscroll fires on_input_selection");
+}
+
+#[test]
+fn shift_tab_outdents_nested_list_and_exits_focus_at_depth_zero() {
+    struct App { prev: TextEdit, ed: TextEdit, next: TextEdit }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let st = TextStyle::new(14.0, 400.0);
+        col().size(300.0, 200.0)
+            .child(text_input(&s.prev, st).key("prev").size(280.0, 40.0).on_edit(|s: &mut App| &mut s.prev))
+            .child(text_input(&s.ed, st).key("ed").size(280.0, 100.0).on_edit(|s: &mut App| &mut s.ed))
+            .child(text_input(&s.next, st).key("next").size(280.0, 40.0).on_edit(|s: &mut App| &mut s.next))
+    }
+    let shift_tab = || KeyEvent { key: Key::Tab, mods: Mods { shift: true, ..Mods::default() } };
+    let mut ed = TextEdit::from_parts("one\ntwo", vec![], vec![Block::Bullet(1), Block::Bullet(0)]).rich();
+    ed.focused = true;
+    ed.set_selection(0, 3);
+    let mut rt = Runtime::new(App { prev: TextEdit::new("a"), ed, next: TextEdit::new("b") }, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    // At depth 1, Shift+Tab outdents to depth 0 and keeps focus in the editor.
+    rt.key(shift_tab());
+    rt.frame(0.0);
+    assert_eq!(rt.state.ed.blocks(), &[Block::Bullet(0), Block::Bullet(0)]);
+    assert!(rt.state.ed.focused && !rt.state.prev.focused);
+    // At depth 0, Shift+Tab is not consumed and moves focus backwards to `prev`.
+    rt.key(shift_tab());
+    rt.frame(0.0);
+    assert_eq!(rt.state.ed.blocks(), &[Block::Bullet(0), Block::Bullet(0)]);
+    assert!(rt.state.prev.focused && !rt.state.ed.focused && !rt.state.next.focused);
+    // Two Shift+Tabs in the same frame from depth 1 outdent once, then move focus out.
+    rt.key(k(Key::Tab));
+    rt.frame(0.0);
+    assert!(rt.state.ed.focused);
+    rt.update(|s, _| { s.ed.set_selection(0, 3); s.ed.set_block(Block::Numbered(1)); });
+    rt.frame(0.0);
+    rt.key(shift_tab());
+    rt.key(shift_tab());
+    rt.frame(0.0);
+    assert_eq!(rt.state.ed.blocks(), &[Block::Numbered(0), Block::Bullet(0)]);
+    assert!(rt.state.prev.focused && !rt.state.ed.focused);
 }

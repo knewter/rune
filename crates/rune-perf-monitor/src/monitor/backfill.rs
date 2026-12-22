@@ -23,6 +23,7 @@ pub(super) struct EncodedInput {
     pub(super) update_ms: Option<f64>,
     pub(super) encode_ms: Option<f64>,
     pub(super) input_to_frame: Option<Duration>,
+    pub(super) retired_input: bool,
     pub(super) cache: Option<FrameCacheCounts>,
     pub(super) gpu_stats: Option<FrameGpuStats>,
     pub(super) exec_path: FrameExecPath,
@@ -100,6 +101,7 @@ impl WindowMonitor {
             update_ms,
             encode_ms,
             input_to_frame,
+            retired_input,
             cache,
             gpu_stats,
             exec_path,
@@ -119,6 +121,9 @@ impl WindowMonitor {
         } else {
             super::LastAttempt::Undrawn(seq)
         };
+        if outcome == FrameOutcome::Skipped && retired_input {
+            self.retired_input_skips.record(skipped);
+        }
 
         let exec_path = if exec_path != FrameExecPath::Unknown {
             exec_path
@@ -417,7 +422,9 @@ impl WindowMonitor {
             },
         };
 
-        if let Some(HostAttribution::Available(base)) = self.last_host_attribution {
+        if matches!(self.last_attempt, super::LastAttempt::Drawn(last) if last == seq)
+            && let Some(HostAttribution::Available(base)) = self.last_host_attribution
+        {
             self.last_host_attribution = Some(HostAttribution::Available(
                 crate::spans::merge_summaries(base, extra),
             ));
@@ -427,15 +434,16 @@ impl WindowMonitor {
                 crate::spans::merge_summaries(base, extra),
             ));
         }
+        let mut grew = false;
         if let Some((s, sum_slot)) = self.frame_host_spans.last_mut()
             && *s == seq
         {
             *sum_slot = Some(sum_slot.map_or(extra, |base| {
                 crate::spans::merge_summaries(base, extra)
             }));
+        } else if self.frames.last().is_some_and(|f| f.seq == seq) {
+            grew |= self.frame_host_spans.push((seq, Some(extra)));
         }
-
-        let mut grew = false;
         let updated_export = self.export_ring.active_mut().and_then(|ring| {
             let (held, ring_grew) = ring.backfill_host_spans(seq, extra);
             grew |= ring_grew;

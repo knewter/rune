@@ -1,27 +1,27 @@
 name: Linux and Windows tests
 
-# Scheduled and manual unit test runs for Linux (Mesa lavapipe Vulkan) and Windows (MSVC + D3D12
-# WARP), matching macos-tests.yml's cadence: every six hours, `changes` starts the test jobs only
-# when dev is on a commit no completed run has tested yet; workflow_dispatch always runs. Per-PR
-# compile checks live in check.yml.
+# Scheduled (2-hourly, SHA-gated) and manual sharded nextest runs for Linux (Mesa lavapipe Vulkan)
+# and Windows (MSVC + D3D12 WARP). Five feature-consistent shards on Linux (Shard 2 split into
+# 2a/2b) and six on Windows (Shard 2 split into 2a/2b/2c) eliminate duplicate recompilations of
+# `rune` and `rune-kit` and absorb the heavy matrix/motion/web-split checks moved off pull requests.
 on:
   schedule:
-    - cron: "41 */6 * * *"
+    - cron: "0 */2 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
   actions: read
 
-# One run per branch at a time: a newer run on the same branch cancels an older one still testing.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
   CARGO_PROFILE_TEST_STRIP: debuginfo
+  BINARYEN_VERSION: "133"
 
 jobs:
   changes:
@@ -37,10 +37,10 @@ jobs:
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
         run: |
-          # The commit the last run that finished its tests (green or red) tested: rerunning the
-          # same commit tells nothing new. A cancelled run doesn't count.
+          # Only skip on schedule when a prior run on dev succeeded at this SHA (failed runs retry
+          # on the next 2-hourly tick); workflow_dispatch intentionally bypasses SHA dedup so manual re-runs always execute.
           last=$(gh api "repos/$REPO/actions/workflows/linux-windows-tests.yml/runs?branch=dev&per_page=50" \
-            --jq "[.workflow_runs[] | select(.id != $RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\"))][0].head_sha // empty" || true)
+            --jq "[.workflow_runs[] | select(.id != $RUN_ID and .conclusion == \"success\")][0].head_sha // empty" || true)
           if [ "$EVENT" = schedule ] && [ "$last" = "$SHA" ]; then
             echo "test=false" >> "$GITHUB_OUTPUT"
             echo "dev is still at ${SHA:0:9}, which the last run tested." >> "$GITHUB_STEP_SUMMARY"
@@ -48,88 +48,624 @@ jobs:
             echo "test=true" >> "$GITHUB_OUTPUT"
           fi
 
-  linux-tests:
+  linux-foundation:
+    name: Linux — Shard 1 (foundation)
     needs: changes
     if: needs.changes.outputs.test == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@v5
-      - name: Install Vulkan lavapipe and Linux link libraries
+      - name: Install Vulkan lavapipe, Linux link libraries, and mold
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libxkbcommon-dev libwayland-dev
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libxkbcommon-dev libwayland-dev mold
       - name: Rust toolchain
         run: rustup toolchain install
+      - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: linux-tests
+          shared-key: linux-shard-1-foundation
           cache-on-failure: true
-      - name: Add swap headroom for opt-level=2 test codegen
-        run: |
-          if [ -d /mnt ] && [ "$(df -BG --output=avail /mnt | tail -1 | tr -dc 0-9)" -ge 16 ]; then
-            sudo fallocate -l 8G /mnt/swapfile
-            sudo chmod 600 /mnt/swapfile
-            sudo mkswap /mnt/swapfile
-            sudo swapon /mnt/swapfile
-          fi
-      - name: Run unit test suites (lavapipe)
-        # Cap jobserver parallelism (-j 2) for rune and rune-kit because [profile.test] compiles
-        # with opt-level = 2: 4 concurrent LLVM codegen workers on rune (lib test) alone can trip
-        # the 16 GB ubuntu-latest runner OOM killer (exit 143).
-        run: |
-          status=0
-          cargo test -p rune-core -p rune-paint -p rune-present -p rune-preview -p rune-render -p rune-edit -p rune-image -p rune-speech -p rune-spell -p rune-text -p rune-transfer --lib --no-fail-fast || status=1
-          cargo test -j 2 -p rune --features speech --test integration speech --no-fail-fast || status=1
-          cargo test -j 2 -p rune --features keys-overlay --lib --no-fail-fast || status=1
-          cargo test -j 2 -p rune --test pixel_stability --test nested_fold_stability --test stationary_fold_paint_stability --test motion_gate_ci --test public_api --no-fail-fast || status=1
-          cargo test -p rune-headless -p rune-mermaid --lib --no-fail-fast || status=1
-          cargo test -j 2 -p rune-kit-core -p rune-kit --lib --no-fail-fast || status=1
-          cargo test -p rune-perf-monitor --features ui --lib --no-fail-fast || status=1
-          exit "$status"
-      - name: Run rune-cli unit and integration tests
-        run: cargo test -p rune-cli --all-targets --no-fail-fast
-      - name: Run rune-psychoscript tests
-        run: |
-          cargo test -p rune-psychoscript --all-features --no-fail-fast
-          cargo test --locked -p rune-psychoscript --no-default-features --features runtime,serde --no-fail-fast
-          cargo test --locked -p rune-psychoscript --no-default-features --features compiler --no-fail-fast
-      - name: Run psychoscript-panel tests
-        run: cargo test -p psychoscript-panel --no-fail-fast
-      - name: Run rune-update tests
-        run: cargo test --locked -p rune-update --all-features --no-fail-fast
+      - name: Run foundation crate tests (lavapipe)
+        run: >-
+          cargo nextest run --profile ci --no-fail-fast
+          -p rune-core -p rune-cpu-boot -p rune-shape -p rune-vector -p rune-paint -p rune-present -p rune-preview -p rune-render-core -p rune-render-fx
+          -p rune-edit -p rune-gpu -p rune-image -p rune-media-surface -p rune-media-av -p rune-speech
+          -p rune-spell -p rune-text -p rune-text-fonts -p rune-text-raster -p rune-transfer -p rune-el -p rune-window -p rune-a11y
+          -p rune-svg -p rune-motion -p procwatch
+          -p rune-perf -p rune-layout -p rune-staging -p rune-wgsl-gpu
+          -p rune-justify -p rune-highlights -p rune-register
+          -p rune-alloc -p rune-audio -p rune-avif-parse -p rune-base64 -p rune-brotli
+          -p rune-codecs -p rune-deflate -p rune-exr -p rune-font -p rune-fs-watch
+          -p rune-http -p rune-hunspell -p rune-jpeg -p rune-json -p rune-libm
+          -p rune-log -p rune-markdown -p rune-patch -p rune-rand -p rune-sha
+          -p rune-time -p rune-toml -p rune-unicode -p rune-url -p rune-webp
+          -p rune-zstd -p rune-dbus -p rune-unix -p rune-xkb -p rune-wayland -p rune-x11 -p rune-vk-ffi -p rune-win-com
+          --features rune-window/wayland
 
-  windows-tests:
+  # Linux Shard 2 is split into two target-disjoint parallel jobs (2a and 2b) covering all 40
+  # test binaries (7 `--lib` targets + 33 `[[test]]` targets declared in `crates/rune/Cargo.toml`,
+  # which sets `autotests = false`), balanced across both compile/link and Mesa lavapipe execution
+  # time (distinct from the Windows D3D12 WARP partition below) while keeping CARGO_BUILD_JOBS=1
+  # per nextest run for 16 GB runner RAM headroom.
+  # When adding a new `[[test]]` target to `crates/rune/Cargo.toml` (or an integration test under
+  # the six extracted runtime/host/shell/devtools crates), register it in 2a or 2b below (and in
+  # the Windows Shard 2a/2b/2c partition). Balanced on combined compile+exec from run 50819191980.
+  linux-rune-core-a:
+    name: Linux — Shard 2a (rune-core-suite)
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      # Uses [profile.test.package.*] opt-level = 0 from Cargo.toml, matching macos-tests.yml (after
+      # #10956 and #10981 split the monolithic `rune --lib` into 17 targets of 49.2-83.1 MiB __text
+      # at -O0, >= 44.9 MiB / 35.1% headroom under +/-128 MiB arm64_b26; opt-level = 1 remains banned
+      # on aarch64 due to the rustc 1.99.1 PartialEq miscompile). Keep codegen-units=32 to shrink
+      # per-CGU LLVM peak RSS on 16 GB runners: warm dependencies under CARGO_BUILD_JOBS=2, then
+      # build and run test harnesses serially under CARGO_BUILD_JOBS=1 so they cannot overlap in RAM.
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Vulkan lavapipe, Linux link libraries, and mold
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libxkbcommon-dev libwayland-dev mold
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@nextest
+      # Share the existing Linux Shard 2 dependency cache across 2a and 2b so both get immediate
+      # hits without doubling cache storage; only 2b (the full-package superset) writes on a miss to
+      # avoid concurrent save collisions on the same key when Cargo.lock or Cargo.toml changes.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-shard-2-rune-core
+          save-if: false
+      # Pass --config because Cargo does not support env vars for [profile.<name>.package.<name>].
+      # Keep the seven --config flags character-for-character identical across warmup and test run
+      # so Cargo reuses `librune.rlib` without rebuilding it.
+      - name: Warm up Shard 2 dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_BUILD_JOBS=2 cargo test --no-run \
+            --config 'profile.test.package.rune.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime-a11y.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime-paint.codegen-units=32' \
+            --config 'profile.test.package.rune-host.codegen-units=32' \
+            --config 'profile.test.package.rune-shell.codegen-units=32' \
+            --config 'profile.test.package.rune-devtools.codegen-units=32' \
+            -p rune --test heap_trim_custom_alloc \
+            --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
+      - name: Run Shard 2a rune integration and stability tests (lavapipe)
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_BUILD_JOBS=1 cargo nextest run --profile ci --no-fail-fast \
+            --config 'profile.test.package.rune.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime-a11y.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime-paint.codegen-units=32' \
+            --config 'profile.test.package.rune-host.codegen-units=32' \
+            --config 'profile.test.package.rune-shell.codegen-units=32' \
+            --config 'profile.test.package.rune-devtools.codegen-units=32' \
+            -p rune \
+            --test alloc --test gui_harness --test macos_harness \
+            --test motion_gate_ci --test pinned_fold_upper_stability --test platform_desktop \
+            --test public_api --test render_core --test rising_launch \
+            --test runtime_commit --test runtime_paint --test runtime_tests \
+            --test shell_desktop --test tooling_devtools --test transcript_reading_virtual_tests \
+            --test window_core --test window_host_surface \
+            --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
+
+  linux-rune-core-b:
+    name: Linux — Shard 2b (rune-core-suite)
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      # Uses [profile.test.package.*] opt-level = 0 from Cargo.toml, matching macos-tests.yml (after
+      # #10956 and #10981 split the monolithic `rune --lib` into 17 targets of 49.2-83.1 MiB __text
+      # at -O0, >= 44.9 MiB / 35.1% headroom under +/-128 MiB arm64_b26; opt-level = 1 remains banned
+      # on aarch64 due to the rustc 1.99.1 PartialEq miscompile). Keep codegen-units=32 to shrink
+      # per-CGU LLVM peak RSS on 16 GB runners: warm dependencies under CARGO_BUILD_JOBS=2, then
+      # build and run test harnesses serially under CARGO_BUILD_JOBS=1 so they cannot overlap in RAM.
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Vulkan lavapipe, Linux link libraries, and mold
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libxkbcommon-dev libwayland-dev mold
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-shard-2-rune-core
+          save-if: true
+          cache-on-failure: true
+      # Pass --config because Cargo does not support env vars for [profile.<name>.package.<name>].
+      # Keep the seven --config flags character-for-character identical across warmup and test runs
+      # so Cargo reuses `librune.rlib` without rebuilding it.
+      - name: Warm up Shard 2 dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_BUILD_JOBS=2 cargo test --no-run \
+            --config 'profile.test.package.rune.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime-a11y.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime-paint.codegen-units=32' \
+            --config 'profile.test.package.rune-host.codegen-units=32' \
+            --config 'profile.test.package.rune-shell.codegen-units=32' \
+            --config 'profile.test.package.rune-devtools.codegen-units=32' \
+            -p rune --test heap_trim_custom_alloc \
+            --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
+      - name: Run Shard 2b rune unit and integration tests (lavapipe)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Run the seven `--lib` targets together under the unified `rune` feature set, then run
+          # the remaining `rune` `[[test]]` harnesses in a dedicated `-p rune` call (which reuses
+          # warmup's `librune.rlib` without pairing `--test` names against the six extracted crates).
+          rc=0
+          CARGO_BUILD_JOBS=1 cargo nextest run --profile ci --no-fail-fast \
+            --config 'profile.test.package.rune.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime-a11y.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime-paint.codegen-units=32' \
+            --config 'profile.test.package.rune-host.codegen-units=32' \
+            --config 'profile.test.package.rune-shell.codegen-units=32' \
+            --config 'profile.test.package.rune-devtools.codegen-units=32' \
+            -p rune-runtime -p rune-runtime-paint -p rune-runtime-a11y -p rune-host -p rune-shell -p rune-devtools -p rune --lib \
+            --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters || rc=$?
+          CARGO_BUILD_JOBS=1 cargo nextest run --profile ci --no-fail-fast \
+            --config 'profile.test.package.rune.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime-a11y.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime-paint.codegen-units=32' \
+            --config 'profile.test.package.rune-host.codegen-units=32' \
+            --config 'profile.test.package.rune-shell.codegen-units=32' \
+            --config 'profile.test.package.rune-devtools.codegen-units=32' \
+            -p rune \
+            --test credentials_full_runtime --test heap_trim_custom_alloc --test host_app_input \
+            --test integration --test layer_hook_unregistered --test nested_fold_stability \
+            --test pixel_stability --test platform_mobile --test platform_web_math \
+            --test render_suites --test retained_layers_disabled --test runtime_input \
+            --test runtime_misc --test runtime_scroll_sel_web --test stationary_fold_paint_stability \
+            --test transcript_wheel_fold_tests \
+            --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters || rc=$?
+          exit "$rc"
+
+  linux-kit-and-web-apps:
+    name: Linux — Shard 3 (kit-and-web-apps)
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Vulkan lavapipe, Linux link libraries, and mold
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libxkbcommon-dev libwayland-dev mold
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-shard-3-kit-web
+          cache-on-failure: true
+      # Keep rune-fx, rune-knobs, rune-perf-monitor, rune-light, and rune-theme-opencode here
+      # because they pull `rune` (and `rune-kit` via rune-theme-opencode), avoiding a duplicate
+      # build of the `rune` stack in Shard 1.
+      - name: Run rune-kit, rune-headless, rune-mermaid, rune-www, kit-gallery, rune-fx, rune-knobs, rune-perf-monitor, rune-light, and rune-theme-opencode tests
+        run: >-
+          cargo nextest run --profile ci --no-fail-fast
+          -p rune-headless -p rune-mermaid -p rune-kit-core -p rune-kit -p rune-www -p kit-gallery
+          -p rune-fx -p rune-knobs -p rune-perf-monitor -p rune-light -p rune-theme-opencode
+          --features rune-kit/markdown,rune-kit/mermaid,rune-perf-monitor/ui
+
+  linux-tools-and-matrix:
+    name: Linux — Shard 4 (tools-and-matrix)
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      # Scoped to native Linux so wasm32 checks and web-split builds never receive -fuse-ld=mold.
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Vulkan lavapipe, Linux link libraries, and mold
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libxkbcommon-dev libwayland-dev mold
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@nextest
+      - name: wasm-bindgen version from Cargo.lock
+        id: bindgen
+        run: echo "version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@${{ steps.bindgen.outputs.version }}
+      - uses: actions/cache@v4
+        id: binaryen
+        with:
+          path: ~/.binaryen
+          key: binaryen-${{ env.BINARYEN_VERSION }}
+      - name: Install binaryen
+        if: steps.binaryen.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.binaryen
+          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/version_$BINARYEN_VERSION/binaryen-version_$BINARYEN_VERSION-x86_64-linux.tar.gz" \
+            | tar -xz -C ~/.binaryen --strip-components=1
+      - run: echo "$HOME/.binaryen/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-shard-4-tools-matrix
+          cache-on-failure: true
+      - name: Run CLI, updater, ref, i18n, and psychoscript tests
+        run: |
+          cargo nextest run --profile ci --no-fail-fast -p rune-cli --all-targets
+          cargo nextest run --profile ci --no-fail-fast --locked -p rune-update --all-features
+          cargo nextest run --profile ci --no-fail-fast -p rune-ref
+          cargo nextest run --profile ci --no-fail-fast -p rune-i18n
+          cargo nextest run --profile ci --no-fail-fast -p rune-psychoscript --all-features
+          cargo nextest run --profile ci --no-fail-fast --locked -p rune-psychoscript --no-default-features --features runtime,serde
+          cargo nextest run --profile ci --no-fail-fast --locked -p rune-psychoscript --no-default-features --features compiler
+          cargo nextest run --profile ci --no-fail-fast -p psychoscript-panel
+      - name: Run doc tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Cargo's explicit `--doc` overrides `[lib] doctest = false` on extracted crates whose doc
+          # examples reference a facade crate. Honor each target's `doctest` flag from Cargo metadata.
+          pkgs=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; m=json.load(sys.stdin); dm=set(m["workspace_default_members"]); print("\n".join(sorted(p["name"] for p in m["packages"] if p["id"] in dm and any(t.get("doctest", False) for t in p.get("targets", [])))))')
+          if [ -z "$pkgs" ]; then
+            echo "error: doc-test package filter returned no packages" >&2
+            exit 1
+          fi
+          args=()
+          while IFS= read -r pkg; do
+            if [ -n "$pkg" ]; then
+              args+=(-p "$pkg")
+            fi
+          done <<< "$pkgs"
+          if [ "${#args[@]}" -eq 0 ]; then
+            echo "error: doc-test package filter produced no -p arguments" >&2
+            exit 1
+          fi
+          cargo test --doc --no-fail-fast "${args[@]}"
+      - name: Feature-matrix check and Clippy loops (moved off PRs)
+        run: |
+          cargo check -p rune-kit-core -p rune-theme-opencode
+          cargo check -p rune-kit-core --no-default-features --tests
+          cargo check -p rune-kit-core --features syntax,markdown,mermaid,math --tests
+          for feat in ansi-log chart code-editor extra-widgets media-viewer menu node-graph number-pad shell-layout sortable swipe-row table timeline wheel-picker zoom-pan; do
+            cargo check -p rune-kit-core --no-default-features --features "$feat" --tests
+          done
+          cargo check -p rune-kit --no-default-features --tests
+          cargo check -p rune --no-default-features --features full-runtime --lib --tests
+          cargo check -p rune --no-default-features --features flat-core --lib
+          cargo check -p rune --no-default-features --features dbus,accessibility,embedded-fonts,hunspell,ogg-audio,png,svg,wayland-csd-title --lib
+          cargo check --no-default-features --features desktop-shell -p rune-el -p rune --lib
+          cargo check --locked -p rune-update --no-default-features --lib
+          cargo clippy -p rune-perf-monitor --features ui --all-targets --no-deps -- -D warnings
+          cargo clippy -p rune-kit-core --all-targets --no-deps -- -D warnings
+          cargo clippy -p rune-kit-core --features syntax,markdown,mermaid,math --all-targets --no-deps -- -D warnings
+          cargo clippy -p rune-theme-opencode --lib --no-deps -- -D warnings
+          cargo clippy --locked -p rune-i18n --target wasm32-unknown-unknown --lib --no-deps -- -D warnings
+          cargo clippy --locked -p rune-psychoscript --no-default-features --features runtime,serde --target wasm32-unknown-unknown --lib --no-deps -- -D warnings
+          cargo clippy --locked -p rune-psychoscript --no-default-features --features runtime,serde --tests --no-deps -- -D warnings
+          cargo clippy --locked -p rune-psychoscript --no-default-features --features compiler --all-targets --no-deps -- -D warnings
+          cargo clippy --locked -p rune-psychoscript --all-features --all-targets --no-deps -- -D warnings
+          cargo clippy --locked -p rune-update --all-features --all-targets --no-deps -- -D warnings
+      - name: Run motion audit suite
+        run: sh scripts/motion-audit/run.sh
+      - name: Verify WebAssembly code-splitting
+        run: |
+          cargo nextest run --profile ci --no-fail-fast -p web-split
+          node scripts/check-web-split.mjs
+
+  windows-foundation:
+    name: Windows — Shard 1 (foundation)
     needs: changes
     if: needs.changes.outputs.test == 'true'
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
       - name: Rust toolchain
         run: rustup toolchain install
+      - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: windows-tests
+          shared-key: windows-shard-1-foundation
           cache-on-failure: true
-      - name: Run unit test suites (WARP)
+      - name: Run foundation crate tests (WARP)
         run: >-
-          cargo test -p rune -p rune-core -p rune-paint -p rune-present -p rune-preview -p rune-render -p rune-edit -p rune-image -p rune-speech -p rune-spell -p rune-text -p rune-transfer -p rune-headless -p rune-mermaid -p rune-kit-core -p rune-kit
-          --lib --no-fail-fast
-      - name: Run rune public-API integration tests (WARP)
+          cargo nextest run --profile ci --no-fail-fast
+          -p rune-core -p rune-cpu-boot -p rune-shape -p rune-vector -p rune-paint -p rune-present -p rune-preview -p rune-render-core -p rune-render-fx
+          -p rune-edit -p rune-gpu -p rune-image -p rune-media-surface -p rune-media-av -p rune-speech
+          -p rune-spell -p rune-text -p rune-text-fonts -p rune-text-raster -p rune-transfer -p rune-el -p rune-window -p rune-a11y
+          -p rune-svg -p rune-motion -p procwatch
+          -p rune-perf -p rune-layout -p rune-staging -p rune-wgsl-gpu
+          -p rune-justify -p rune-highlights -p rune-register
+          -p rune-alloc -p rune-audio -p rune-avif-parse -p rune-base64 -p rune-brotli
+          -p rune-codecs -p rune-deflate -p rune-exr -p rune-font -p rune-fs-watch
+          -p rune-http -p rune-hunspell -p rune-jpeg -p rune-json -p rune-libm
+          -p rune-log -p rune-markdown -p rune-patch -p rune-rand -p rune-sha
+          -p rune-time -p rune-toml -p rune-unicode -p rune-url -p rune-webp
+          -p rune-zstd -p rune-win32 -p rune-win-com
+          --features rune-a11y/windows
+
+  # Windows Shard 2 is split into three target-disjoint parallel jobs (2a, 2b, and 2c) covering all
+  # 40 test binaries (7 `--lib` targets + 33 `[[test]]` targets declared in `crates/rune/Cargo.toml`,
+  # which sets `autotests = false`), balanced on combined serial compile/link plus D3D12 WARP exec
+  # time from live run 50819191980 (accounting for the 7 `--lib` test-harness compile cost on 2c)
+  # while keeping CARGO_BUILD_JOBS=1 per nextest run for 16 GB runner RAM headroom.
+  # When adding a new `[[test]]` target to `crates/rune/Cargo.toml` (or an integration test under
+  # the six extracted runtime/host/shell/devtools crates), register it in 2a, 2b, or 2c below (and
+  # in the Linux Shard 2 partition above).
+  windows-rune-core-a:
+    name: Windows — Shard 2a (rune-core-suite)
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      # Uses [profile.test.package.*] opt-level = 0 from Cargo.toml, matching macos-tests.yml (after
+      # #10956 and #10981 split the monolithic `rune --lib` into 17 targets of 49.2-83.1 MiB __text
+      # at -O0, >= 44.9 MiB / 35.1% headroom under +/-128 MiB arm64_b26; opt-level = 1 remains banned
+      # on aarch64 due to the rustc 1.99.1 PartialEq miscompile). Keep codegen-units=32 to shrink
+      # per-CGU LLVM peak RSS on 16 GB runners: warm dependencies under CARGO_BUILD_JOBS=2, then
+      # build and run test harnesses serially under CARGO_BUILD_JOBS=1 so they cannot overlap in RAM.
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@nextest
+      # Share the existing Windows Shard 2 dependency cache across 2a, 2b, and 2c so all three get
+      # immediate hits without tripling cache storage; only 2c (carrying the 7 `--lib` targets)
+      # writes on a miss to avoid concurrent save collisions when Cargo.lock or Cargo.toml changes.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-shard-2-rune-core
+          save-if: false
+      # Pass --config because Cargo does not support env vars for [profile.<name>.package.<name>].
+      # Use bash so inline CARGO_BUILD_JOBS= env assignments and line continuations match Linux.
+      # Keep the seven --config flags character-for-character identical across warmup and test run
+      # so Cargo reuses `librune.rlib` without rebuilding it.
+      - name: Warm up Shard 2 dependencies
+        shell: bash
         run: |
-          cargo test -p rune --test pixel_stability --test nested_fold_stability --test stationary_fold_paint_stability --test motion_gate_ci --test public_api --no-fail-fast
-          cargo test -p rune --features speech --test integration speech --no-fail-fast
-      - name: Run rune-perf-monitor ui tests
-        run: cargo test -p rune-perf-monitor --features ui --lib --no-fail-fast
-      - name: Run rune-cli unit and integration tests
-        run: cargo test -p rune-cli --all-targets --no-fail-fast
-      - name: Run rune-psychoscript tests
+          set -euo pipefail
+          CARGO_BUILD_JOBS=2 cargo test --no-run \
+            --config 'profile.test.package.rune.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime-a11y.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime-paint.codegen-units=32' \
+            --config 'profile.test.package.rune-host.codegen-units=32' \
+            --config 'profile.test.package.rune-shell.codegen-units=32' \
+            --config 'profile.test.package.rune-devtools.codegen-units=32' \
+            -p rune --test heap_trim_custom_alloc \
+            --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
+      - name: Run Shard 2a rune integration and stability tests (WARP)
+        shell: bash
         run: |
-          cargo test -p rune-psychoscript --all-features --no-fail-fast
-          cargo test --locked -p rune-psychoscript --no-default-features --features runtime,serde --no-fail-fast
-          cargo test --locked -p rune-psychoscript --no-default-features --features compiler --no-fail-fast
-      - name: Run psychoscript-panel tests
-        run: cargo test -p psychoscript-panel --no-fail-fast
-      - name: Run rune-update tests
-        run: cargo test --locked -p rune-update --all-features --no-fail-fast
+          set -euo pipefail
+          CARGO_BUILD_JOBS=1 cargo nextest run --profile ci --no-fail-fast \
+            --config 'profile.test.package.rune.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime-a11y.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime-paint.codegen-units=32' \
+            --config 'profile.test.package.rune-host.codegen-units=32' \
+            --config 'profile.test.package.rune-shell.codegen-units=32' \
+            --config 'profile.test.package.rune-devtools.codegen-units=32' \
+            -p rune \
+            --test alloc --test credentials_full_runtime --test host_app_input \
+            --test motion_gate_ci --test platform_mobile --test public_api \
+            --test render_suites --test runtime_input --test transcript_wheel_fold_tests \
+            --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
+
+  windows-rune-core-b:
+    name: Windows — Shard 2b (rune-core-suite)
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      # Uses [profile.test.package.*] opt-level = 0 from Cargo.toml, matching macos-tests.yml (after
+      # #10956 and #10981 split the monolithic `rune --lib` into 17 targets of 49.2-83.1 MiB __text
+      # at -O0, >= 44.9 MiB / 35.1% headroom under +/-128 MiB arm64_b26; opt-level = 1 remains banned
+      # on aarch64 due to the rustc 1.99.1 PartialEq miscompile). Keep codegen-units=32 to shrink
+      # per-CGU LLVM peak RSS on 16 GB runners: warm dependencies under CARGO_BUILD_JOBS=2, then
+      # build and run test harnesses serially under CARGO_BUILD_JOBS=1 so they cannot overlap in RAM.
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-shard-2-rune-core
+          save-if: false
+      # Pass --config because Cargo does not support env vars for [profile.<name>.package.<name>].
+      # Use bash so inline CARGO_BUILD_JOBS= env assignments and line continuations match Linux.
+      # Keep the seven --config flags character-for-character identical across warmup and test run
+      # so Cargo reuses `librune.rlib` without rebuilding it.
+      - name: Warm up Shard 2 dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_BUILD_JOBS=2 cargo test --no-run \
+            --config 'profile.test.package.rune.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime-a11y.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime-paint.codegen-units=32' \
+            --config 'profile.test.package.rune-host.codegen-units=32' \
+            --config 'profile.test.package.rune-shell.codegen-units=32' \
+            --config 'profile.test.package.rune-devtools.codegen-units=32' \
+            -p rune --test heap_trim_custom_alloc \
+            --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
+      - name: Run Shard 2b rune integration and stability tests (WARP)
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_BUILD_JOBS=1 cargo nextest run --profile ci --no-fail-fast \
+            --config 'profile.test.package.rune.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime-a11y.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime-paint.codegen-units=32' \
+            --config 'profile.test.package.rune-host.codegen-units=32' \
+            --config 'profile.test.package.rune-shell.codegen-units=32' \
+            --config 'profile.test.package.rune-devtools.codegen-units=32' \
+            -p rune \
+            --test macos_harness --test pixel_stability --test platform_web_math \
+            --test render_core --test retained_layers_disabled --test runtime_commit \
+            --test runtime_paint --test shell_desktop --test stationary_fold_paint_stability \
+            --test tooling_devtools --test transcript_reading_virtual_tests --test window_core \
+            --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
+
+  windows-rune-core-c:
+    name: Windows — Shard 2c (rune-core-suite)
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      # Uses [profile.test.package.*] opt-level = 0 from Cargo.toml, matching macos-tests.yml (after
+      # #10956 and #10981 split the monolithic `rune --lib` into 17 targets of 49.2-83.1 MiB __text
+      # at -O0, >= 44.9 MiB / 35.1% headroom under +/-128 MiB arm64_b26; opt-level = 1 remains banned
+      # on aarch64 due to the rustc 1.99.1 PartialEq miscompile). Keep codegen-units=32 to shrink
+      # per-CGU LLVM peak RSS on 16 GB runners: warm dependencies under CARGO_BUILD_JOBS=2, then
+      # build and run test harnesses serially under CARGO_BUILD_JOBS=1 so they cannot overlap in RAM.
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-shard-2-rune-core
+          save-if: true
+          cache-on-failure: true
+      # Pass --config because Cargo does not support env vars for [profile.<name>.package.<name>].
+      # Use bash so inline CARGO_BUILD_JOBS= env assignments and line continuations match Linux.
+      # Keep the seven --config flags character-for-character identical across warmup and test runs
+      # so Cargo reuses `librune.rlib` without rebuilding it.
+      - name: Warm up Shard 2 dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_BUILD_JOBS=2 cargo test --no-run \
+            --config 'profile.test.package.rune.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime-a11y.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime-paint.codegen-units=32' \
+            --config 'profile.test.package.rune-host.codegen-units=32' \
+            --config 'profile.test.package.rune-shell.codegen-units=32' \
+            --config 'profile.test.package.rune-devtools.codegen-units=32' \
+            -p rune --test heap_trim_custom_alloc \
+            --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
+      - name: Run Shard 2c rune unit and integration tests (WARP)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Run the seven `--lib` targets together under the unified `rune` feature set, then run
+          # the remaining `rune` `[[test]]` harnesses in a dedicated `-p rune` call (which reuses
+          # warmup's `librune.rlib` without pairing `--test` names against the six extracted crates).
+          rc=0
+          CARGO_BUILD_JOBS=1 cargo nextest run --profile ci --no-fail-fast \
+            --config 'profile.test.package.rune.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime-a11y.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime-paint.codegen-units=32' \
+            --config 'profile.test.package.rune-host.codegen-units=32' \
+            --config 'profile.test.package.rune-shell.codegen-units=32' \
+            --config 'profile.test.package.rune-devtools.codegen-units=32' \
+            -p rune-runtime -p rune-runtime-paint -p rune-runtime-a11y -p rune-host -p rune-shell -p rune-devtools -p rune --lib \
+            --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters || rc=$?
+          CARGO_BUILD_JOBS=1 cargo nextest run --profile ci --no-fail-fast \
+            --config 'profile.test.package.rune.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime-a11y.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime-paint.codegen-units=32' \
+            --config 'profile.test.package.rune-host.codegen-units=32' \
+            --config 'profile.test.package.rune-shell.codegen-units=32' \
+            --config 'profile.test.package.rune-devtools.codegen-units=32' \
+            -p rune \
+            --test gui_harness --test heap_trim_custom_alloc --test integration \
+            --test layer_hook_unregistered --test nested_fold_stability --test pinned_fold_upper_stability \
+            --test platform_desktop --test rising_launch --test runtime_misc \
+            --test runtime_scroll_sel_web --test runtime_tests --test window_host_surface \
+            --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters || rc=$?
+          exit "$rc"
+
+  windows-kit-and-web-apps:
+    name: Windows — Shard 3 (kit-and-web-apps)
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-shard-3-kit-web
+          cache-on-failure: true
+      # Keep rune-fx, rune-knobs, rune-perf-monitor, rune-light, and rune-theme-opencode here
+      # because they pull `rune` (and `rune-kit` via rune-theme-opencode), avoiding a duplicate
+      # build of the `rune` stack in Shard 1.
+      - name: Run rune-kit, rune-headless, rune-mermaid, rune-www, kit-gallery, rune-fx, rune-knobs, rune-perf-monitor, rune-light, and rune-theme-opencode tests
+        run: >-
+          cargo nextest run --profile ci --no-fail-fast
+          -p rune-headless -p rune-mermaid -p rune-kit-core -p rune-kit -p rune-www -p kit-gallery
+          -p rune-fx -p rune-knobs -p rune-perf-monitor -p rune-light -p rune-theme-opencode
+          --features rune-kit/markdown,rune-kit/mermaid,rune-perf-monitor/ui
+
+  windows-tools-and-matrix:
+    name: Windows — Shard 4 (tools-and-matrix)
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-shard-4-tools-matrix
+          cache-on-failure: true
+      - name: Run CLI, updater, ref, i18n, and psychoscript tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo nextest run --profile ci --no-fail-fast -p rune-cli --all-targets
+          cargo nextest run --profile ci --no-fail-fast --locked -p rune-update --all-features
+          cargo nextest run --profile ci --no-fail-fast -p rune-ref
+          cargo nextest run --profile ci --no-fail-fast -p rune-i18n
+          cargo nextest run --profile ci --no-fail-fast -p rune-psychoscript --all-features
+          cargo nextest run --profile ci --no-fail-fast --locked -p rune-psychoscript --no-default-features --features runtime,serde
+          cargo nextest run --profile ci --no-fail-fast --locked -p rune-psychoscript --no-default-features --features compiler
+          cargo nextest run --profile ci --no-fail-fast -p psychoscript-panel

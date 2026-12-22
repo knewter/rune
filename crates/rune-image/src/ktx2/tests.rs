@@ -63,7 +63,7 @@ fn bc7_mode6_block(e0: [u8; 4], e1: [u8; 4], indices: [u8; 16]) -> [u8; 16] {
 }
 
 /// Wraps `payload` in a valid RFC 8878 Zstandard frame (using raw/RLE blocks + optional checksum).
-fn zstd_wrap_raw_or_rle(payload: &[u8], with_checksum: bool) -> Vec<u8> {
+pub(super) fn zstd_wrap_raw_or_rle(payload: &[u8], with_checksum: bool) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
     // FHD: fcs_flag = 2 (4-byte FCS), single_segment = 1, checksum flag optional.
@@ -399,14 +399,12 @@ fn image_cache_blocks_in_memory_and_gpu_only_release() {
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn png_named_ktx2_sniffs_by_magic_and_loads_as_png() {
-    let mut png = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut png, 2, 2);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        let mut w = enc.write_header().unwrap();
-        w.write_image_data(&[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255]).unwrap();
-    }
+    let png = rune_codecs::png::encode_rgba8(
+        2,
+        2,
+        &[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255],
+    )
+    .unwrap();
     let dir = std::env::temp_dir().join(format!("rune-ktx2-sniff-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let fake_ktx2 = dir.join("actually_a_png.ktx2");

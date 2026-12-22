@@ -1,7 +1,8 @@
 //! Regression tests for whole-pixel scroll snapping under `outline_gliding == false` (low-tier
 //! adapters) and live `own_paints` evaluation inside `soft_fade_isolate`.
 
-use crate::render::{KIND_GLYPH, KIND_LAYER, KIND_RECT};
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::text::outline::Support;
 use crate::{
     Color, Cx, El, Env, FontSmoothing, Runtime, ScrollFade, ScrollSpec, Spring, TextStyle, col, el,
@@ -18,6 +19,7 @@ fn whole(v: f32) -> bool {
 /// phase 0 (`glide_len() == 0`), and Windfoil stays on `Emit::Atlas`.
 #[test]
 fn outline_gliding_off_snaps_scroll_for_paint_keep_while_keeping_non_scroll_glides_continuous() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn scroll_view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")
@@ -50,7 +52,7 @@ fn outline_gliding_off_snaps_scroll_for_paint_keep_while_keeping_non_scroll_glid
     let row_y = |rt: &Runtime<()>| -> f32 {
         rt.instances
             .iter()
-            .find(|i| i.params[1] == KIND_RECT && (i.fill[3] - 0.85).abs() < 0.02)
+            .find(|i| i.kind() == Some(crate::render::Kind::Rect) && (i.fill[3] - 0.85).abs() < 0.02)
             .expect("row-3 rect")
             .rect[1]
     };
@@ -77,7 +79,7 @@ fn outline_gliding_off_snaps_scroll_for_paint_keep_while_keeping_non_scroll_glid
         let glyphs: Vec<_> = rt
             .instances
             .iter()
-            .filter(|i| i.params[1] == KIND_GLYPH)
+            .filter(|i| i.kind() == Some(crate::render::Kind::Glyph))
             .collect();
         assert!(!glyphs.is_empty());
         assert!(
@@ -85,7 +87,7 @@ fn outline_gliding_off_snaps_scroll_for_paint_keep_while_keeping_non_scroll_glid
             "step={step}: outline_gliding=false scroll must stay on Emit::Atlas"
         );
         assert_eq!(
-            rt.paint.text_quads.glide_len(),
+            rt.paint.text_quads.or_init().glide_len(),
             0,
             "step={step}: whole-pixel scroll must not allocate non-zero TextQuads glide phases"
         );
@@ -130,9 +132,9 @@ fn outline_gliding_off_snaps_scroll_for_paint_keep_while_keeping_non_scroll_glid
 
     let mut saw_glide_phase = false;
     for _ in 0..24 {
-        side.paint.keep.off_once = true;
+        side.paint.keep.or_insert().off_once = true;
         side.frame(1.0 / 120.0);
-        if side.paint.text_quads.glide_len() > 0 {
+        if side.paint.text_quads.or_init().glide_len() > 0 {
             saw_glide_phase = true;
         }
         assert_eq!(side.paint_keep_mismatches(), 0);
@@ -186,7 +188,7 @@ fn soft_fade_isolate_uses_live_own_paints_for_unhovered_hover_fill_rows() {
     let layer_count = |rt: &Runtime<()>| -> usize {
         rt.instances
             .iter()
-            .filter(|q| q.params[1] == KIND_LAYER)
+            .filter(|q| q.kind() == Some(crate::render::Kind::Layer))
             .count()
     };
 
@@ -229,6 +231,7 @@ fn soft_fade_isolate_uses_live_own_paints_for_unhovered_hover_fill_rows() {
 /// rows, and outline + text rows inside `ScrollFade` must still isolate (`live_own_paints >= 2`).
 #[test]
 fn soft_fade_isolate_preserves_isolation_for_material_icon_and_outline_rows() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     static TEST_ICON: crate::text::Icon = crate::text::Icon {
         name: "test-fade-icon",
         view: 16.0,
@@ -284,7 +287,7 @@ fn soft_fade_isolate_preserves_isolation_for_material_icon_and_outline_rows() {
     let layers = rt
         .instances
         .iter()
-        .filter(|q| q.params[1] == KIND_LAYER)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Layer))
         .count();
     assert!(
         layers >= 3,

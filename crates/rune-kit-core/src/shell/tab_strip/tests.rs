@@ -122,7 +122,7 @@ fn web_a11y_mirror_exposes_tablist_closable_tabs_and_close_buttons() {
         rt.frame(0.0);
         for _ in 0..30 { rt.frame(1.0 / 60.0); }
 
-        let items: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+        let items = rune::rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().unwrap();
         let tablist_idx = items.iter().position(|e| e["k"] == "group" && e["o"] == "tablist")
             .unwrap_or_else(|| panic!("missing tablist (closable={closable}, hover_none={hover_none}): {items:?}"));
         assert_eq!(items[tablist_idx]["g"], "div");
@@ -554,7 +554,7 @@ fn tab_item_window_drag_moves_and_zooms_window_while_keeping_close_middle_hover_
     rt.key(rune::KeyEvent { key: rune::Key::Tab, mods: rune::Mods::default() });
     rt.frame(1.0 / 60.0);
     let focused = rt.elements().into_iter().find(|e| e.focused).expect("focused tab");
-    assert_eq!(focused.key.as_deref(), Some("t-tab0"));
+    assert!(focused.path.ends_with("/t-tab0/pill"), "expected /t-tab0/pill, got {}", focused.path);
     assert_eq!(focused.role, "tab");
 
     // 9. While inline-editing via editor(...), window_drag is suppressed so clicking focuses the field.

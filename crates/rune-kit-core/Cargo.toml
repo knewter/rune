@@ -7,22 +7,23 @@ description = "Core implementation of generic, themable components for Rune (`Ki
 
 [dependencies]
 procwatch = { workspace = true }
-rune = { workspace = true }
+rune = { workspace = true, features = ["css-grid", "full-runtime", "icons", "text-full", "virtual-list"] }
+rune-core = { workspace = true }
+rune-deflate = { workspace = true, default-features = false, optional = true }
+rune-font = { workspace = true, optional = true }
 rune-headless = { workspace = true }
 # The built-in syntax highlighter: Desktop's own lexers (syntax).
 rune-highlights = { workspace = true, optional = true }
+rune-markdown = { workspace = true, optional = true }
 rune-mermaid = { workspace = true, optional = true }
 rune-motion = { workspace = true }
-# Search's accent folding (`search`): NFD, the data Parley already links.
-icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
-# Rolling text's graphemes (`containers/rolling_text/every.rs`).
-unicode-segmentation = { workspace = true }
-pulldown-cmark = { version = "0.13", default-features = false, optional = true }
-miniz_oxide = { workspace = true, optional = true }
-skrifa = { workspace = true, optional = true }
+rune-sha = { workspace = true, default-features = false, optional = true }
+# Search's accent folding (`search`): NFD decomposition (shared with `rune-text`); rolling text's
+# graphemes (`containers/rolling_text/every.rs`).
+rune-unicode = { workspace = true }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
-tiny-skia = { workspace = true, optional = true }
+rune-svg = { workspace = true, optional = true }
 wasmi = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
@@ -61,11 +62,15 @@ default = ["syntax"]
 ansi-log = []
 chart = []
 code-editor = []
+extra-widgets = []
 media-viewer = ["timeline", "zoom-pan"]
+menu = []
 node-graph = ["zoom-pan", "rune-headless/node-graph"]
 number-pad = []
+shell-layout = []
 sortable = []
-swipe-row = []
+swipe-row = ["menu"]
+table = []
 timeline = ["zoom-pan"]
 wheel-picker = []
 zoom-pan = []
@@ -74,16 +79,20 @@ studio = [
     "ansi-log",
     "chart",
     "code-editor",
+    "extra-widgets",
     "media-viewer",
+    "menu",
     "node-graph",
     "number-pad",
+    "shell-layout",
     "sortable",
     "swipe-row",
+    "table",
     "timeline",
     "wheel-picker",
     "zoom-pan",
 ]
-# Built-in syntax highlighting via `rune-highlights` (80 languages). Disable with
+# Built-in syntax highlighting via `rune-highlights` (190 languages). Disable with
 # `default-features = false` to drop the lexers when an app provides its own highlighter or
 # draws no code.
 syntax = ["dep:rune-highlights"]
@@ -91,7 +100,7 @@ syntax = ["dep:rune-highlights"]
 # `syntax` feature; with `default-features = false, features = ["markdown"]`, fenced code blocks
 # draw as plain monospace text unless a custom highlighter is passed. Add `"syntax"` to keep
 # the built-in `rune-highlights` lexers.
-markdown = ["dep:pulldown-cmark"]
+markdown = ["dep:rune-markdown"]
 # Native ```mermaid diagrams in `Markdown` (17 diagram types), and `mermaid`.
 mermaid = ["markdown", "dep:rune-mermaid"]
 # Sandboxed LaTeX display math for closed ```latex and ```math fences in `Markdown`, and `math`:
@@ -99,9 +108,10 @@ mermaid = ["markdown", "dep:rune-mermaid"]
 # background worker (native), or browser WebAssembly in a terminable Web Worker (`wasm32`).
 math = [
     "markdown",
-    "dep:miniz_oxide",
-    "dep:skrifa",
-    "dep:tiny-skia",
+    "dep:rune-deflate",
+    "dep:rune-font",
+    "dep:rune-sha",
+    "dep:rune-svg",
     "dep:wasmi",
     "dep:js-sys",
     "dep:wasm-bindgen",
@@ -113,9 +123,18 @@ serde = ["rune-headless/serde"]
 frame-profile = ["rune/frame-profile"]
 
 [dev-dependencies]
-rune = { workspace = true, default-features = true }
-rune-theme-opencode = { workspace = true }
-serde_json = { workspace = true }
+rune = { workspace = true, features = [
+    "a11y-tree",
+    "aat",
+    "autohint",
+    "desktop-shell",
+    "devtools",
+    "embedded-fonts",
+    "retained-paint",
+    "test-hooks",
+    "text-edit",
+    "tt-hinting",
+] }
 
 [lints]
 workspace = true

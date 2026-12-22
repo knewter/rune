@@ -1,9 +1,9 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use rune::accesskit::Action;
+use rune::a11y::Action;
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, TouchPhase, col, row};
-use serde_json::Value;
+use rune::rune_json::Value;
 
 use crate::{Button, Kit, Menu, MenuEntry, MenuItem, root};
 

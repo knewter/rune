@@ -241,7 +241,8 @@ pub(super) fn f32_hash_bits(x: f32) -> u32 {
 
 pub(crate) fn hash_anim<H: std::hash::Hasher>(anim: &Anim, state: &mut H) {
     use std::hash::Hash;
-    match anim.curve {
+    let Anim { curve, delay, blend, velocity, token, preserve_reduced_easing, rest_within } = *anim;
+    match curve {
         Curve::Spring(s) => (0u8, f32_hash_bits(s.duration), f32_hash_bits(s.bounce)).hash(state),
         Curve::Tween { duration, easing } => {
             (1u8, f32_hash_bits(duration)).hash(state);
@@ -273,20 +274,22 @@ pub(crate) fn hash_anim<H: std::hash::Hasher>(anim: &Anim, state: &mut H) {
             (4u8, f32_hash_bits(duration), f32_hash_bits(end_velocity)).hash(state);
         }
     }
-    let blend = match anim.blend {
+    let blend = match blend {
         rune_motion::Blend::Auto => 0u8,
         rune_motion::Blend::Merge => 1u8,
         rune_motion::Blend::Additive => 2u8,
         rune_motion::Blend::Proportional => 3u8,
     };
-    f32_hash_bits(anim.delay).hash(state);
+    f32_hash_bits(delay).hash(state);
     blend.hash(state);
-    match anim.velocity {
+    match velocity {
         rune_motion::Velocity::Inherit => 0u8.hash(state),
         rune_motion::Velocity::Zero => 1u8.hash(state),
         rune_motion::Velocity::Uniform(v) => (2u8, f32_hash_bits(v)).hash(state),
     }
-    anim.token.hash(state);
+    token.hash(state);
+    preserve_reduced_easing.hash(state);
+    rest_within.map(f32_hash_bits).hash(state);
 }
 
 pub(crate) fn hash_anim_pair<H: std::hash::Hasher>(pair: Option<(Anim, Anim)>, state: &mut H) {
@@ -588,6 +591,20 @@ pub(crate) const fn focus_inset(width: f32) -> f32 {
 /// The room [`Kit::ring_frame`] leaves around a small control: its 2 point ring and a 2 point gap.
 pub(crate) const RING_ROOM: f32 = 4.0;
 
+/// [`Kit::ring_frame`] from the two tokens it reads, for controls built without a [`Kit`]
+/// (`Checkbox::build_with_tokens`).
+pub(crate) fn ring_frame(control: El, radius: f32, width: f32, color: Color, forced: bool) -> El {
+    let offset = focus_inset(width);
+    let frame =
+        el().key("ring-frame").padding(RING_ROOM).radius(radius + RING_ROOM).child(control).focus_ring(width, offset, color);
+    if forced { frame.outline(width, offset, color) } else { frame }
+}
+
+/// [`Kit::reach`] from the token it reads: `control`, at least `target` on each side.
+pub(crate) fn at_least(control: El, target: f32) -> El {
+    if target > 0.0 { control.min_w(target).min_h(target) } else { control }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -612,7 +629,6 @@ mod tests {
     #[test]
     fn state_helpers_match_manual_elements_bit_for_bit() {
         use rune::{Cx, Env, Runtime, col, el};
-        use rune::render::{KIND_LAYER, KIND_LAYER_END};
 
         fn build_helpers(_: &(), _: &mut Cx<()>) -> El {
             let k = Kit::neutral(true);
@@ -642,8 +658,8 @@ mod tests {
         for (ia, ib) in a.instances.iter().zip(&b.instances) {
             assert_eq!((ia.rect, ia.fill, ia.border, ia.params), (ib.rect, ib.fill, ib.border, ib.params));
         }
-        let opens = a.instances.iter().filter(|i| i.params[1] == KIND_LAYER).count();
-        let closes = a.instances.iter().filter(|i| i.params[1] == KIND_LAYER_END).count();
+        let opens = a.instances.iter().filter(|i| i.kind() == Some(rune::render::Kind::Layer)).count();
+        let closes = a.instances.iter().filter(|i| i.kind() == Some(rune::render::Kind::LayerEnd)).count();
         assert!(opens >= 1 && opens == closes, "disabled_dim balances compositing layers");
     }
 
@@ -667,7 +683,6 @@ mod tests {
 
     #[test]
     fn text_input_with_empty_input_elevation_emits_no_box_shadow() {
-        use rune::render::{KIND_INSET, KIND_SHADOW};
         use rune::{Cx, Env, Runtime, TextEdit, col};
 
         struct State {
@@ -706,6 +721,40 @@ mod tests {
         );
         rt_cleared.frame(0.0);
         assert!(rt_cleared.presented_pose("field").unwrap().shadows().is_empty());
-        assert!(!rt_cleared.instances.iter().any(|i| i.params[1] == KIND_SHADOW || i.params[1] == KIND_INSET));
+        assert!(!rt_cleared.instances.iter().any(|i| i.kind() == Some(rune::render::Kind::Shadow) || i.kind() == Some(rune::render::Kind::Inset)));
+    }
+
+    #[test]
+    fn hash_anim_covers_reduced_easing_and_rest_within() {
+        use rune::AnimExt as _;
+        use std::hash::Hasher as _;
+
+        let s = RandomState::new();
+        let hash = |a: Anim| {
+            let mut h = s.build_hasher();
+            hash_anim(&a, &mut h);
+            h.finish()
+        };
+        let base = Anim::new(Curve::tween(0.18, Easing::EASE_OUT));
+        assert_eq!(hash(base), hash(base));
+        assert_ne!(hash(base), hash(base.preserve_reduced_easing()));
+        assert_ne!(hash(base), hash(base.rest_within(0.25)));
+        assert_ne!(hash(base.rest_within(0.25)), hash(base.rest_within(0.5)));
+
+        let pos_zero = Anim { rest_within: Some(0.0), ..base };
+        let neg_zero = Anim { rest_within: Some(-0.0), ..base };
+        assert_eq!(pos_zero, neg_zero);
+        assert_eq!(hash(pos_zero), hash(neg_zero));
+        assert_ne!(hash(base), hash(pos_zero));
+
+        let nan_a = Anim { rest_within: Some(f32::NAN), ..base };
+        let nan_b = Anim { rest_within: Some(f32::NAN), ..base };
+        assert_eq!(hash(nan_a), hash(nan_b));
+
+        let m_base = Motion::default().hover_motion(base, base);
+        let m_reduced = Motion::default().hover_motion(base.preserve_reduced_easing(), base);
+        let m_rest = Motion::default().hover_motion(base, base.rest_within(0.25));
+        assert_ne!(s.hash_one(m_base), s.hash_one(m_reduced));
+        assert_ne!(s.hash_one(m_base), s.hash_one(m_rest));
     }
 }

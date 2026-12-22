@@ -40,10 +40,10 @@ mod win32 {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use windows_sys::Win32::Foundation::{
+    use rune_win32::Win32::Foundation::{
         CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
-    use windows_sys::Win32::System::Threading::{CreateEventW, CreateSemaphoreW, GetCurrentProcess, ReleaseSemaphore};
+    use rune_win32::Win32::System::Threading::{CreateEventW, CreateSemaphoreW, GetCurrentProcess, ReleaseSemaphore};
 
     use super::super::{
         CameBack, Slot, Take, TpContext, WAIT_FAILED_OUTCOME, WAIT_SIGNALLED, WAIT_TIMED_OUT,
@@ -409,7 +409,7 @@ mod win32 {
     fn slot_timeout_drains_modal_escape_and_updates_a11y_while_preserving_backpressure() {
         use std::collections::HashMap;
 
-        use accesskit::{Node as AkNode, NodeId as AkId, Role};
+        use rune_a11y::{Node as AkNode, NodeId as AkId, Role};
 
         use crate::a11y::{AccessibilityLink, throttle};
         use crate::frame::clock::FrameClock;
@@ -501,7 +501,7 @@ mod win32 {
             root
         }
 
-        fn apply_update(nodes: &mut HashMap<AkId, AkNode>, root: &mut AkId, update: &accesskit::TreeUpdate) {
+        fn apply_update(nodes: &mut HashMap<AkId, AkNode>, root: &mut AkId, update: &rune_a11y::TreeUpdate) {
             if let Some(info) = &update.tree {
                 *root = info.root;
                 nodes.clear();
@@ -657,14 +657,14 @@ mod win32 {
                     .on_edit(|st: &mut State| &mut st.field),
             )
         }
-        fn cfg(width: u32, height: u32) -> wgpu::SurfaceConfiguration {
-            wgpu::SurfaceConfiguration {
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        fn cfg(width: u32, height: u32) -> rune_gpu::SurfaceConfiguration {
+            rune_gpu::SurfaceConfiguration {
+                usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+                format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
                 width, height,
-                present_mode: wgpu::PresentMode::AutoVsync,
+                present_mode: rune_gpu::PresentMode::AutoVsync,
                 desired_maximum_frame_latency: 1,
-                alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+                alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
                 view_formats: vec![],
                 color_space: Default::default(),
             }
@@ -672,7 +672,7 @@ mod win32 {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum GateStep { Skip, QuietUnchanged, QuietDrew, FullDraw }
         struct Harness {
-            rt: Runtime<State>, ime: ImeSync, config: wgpu::SurfaceConfiguration,
+            rt: Runtime<State>, ime: ImeSync, config: rune_gpu::SurfaceConfiguration,
             presented: Option<Presented>, slot: Slot, timer: TimerFrame, loops: LoopFrame, presents: u32,
         }
         impl Harness {
@@ -976,7 +976,7 @@ mod win32 {
 
     #[test]
     fn turn_ends_paint_now_syncs_accessibility_in_the_same_turn() {
-        let src = include_str!("../host/any_host.rs");
+        let src = include_str!("../../../../rune-host/src/window/host/any_host/turn.rs");
         let start = src.find("RedrawEffect::PaintNow => {").expect("PaintNow arm in turn_ends_in_turn");
         let arm = &src[start..start + 260];
         let paint_at = arm.find("self.paint(event_loop);").expect("PaintNow calls self.paint");
