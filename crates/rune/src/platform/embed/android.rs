@@ -479,7 +479,7 @@ impl<S: 'static> LayerHost<S> {
         };
         #[cfg(feature = "cpu-boot")]
         let attached = match attached {
-            Ok(replaced) => Ok(replaced),
+            Ok(replaced) => Ok::<bool, String>(replaced),
             Err(reason) => return self.fall_back_to_cpu(native_window, viewport, scale, reason),
         };
         let gpu_replaced = attached?;

@@ -9,6 +9,7 @@ use crate::long_text::{
     byte_at_point as long_byte_at_point, content_key as long_content_key,
     drawn_state as long_drawn_state, long_text, spelling_run_at as long_spelling_run_at,
 };
+use crate::model::NodeId;
 use crate::roles::{Action, ActionData, ActionRequest, TextPosition, TextSelection};
 use crate::text::{TextPosition as TreeTextPosition, TextRange};
 use crate::tree::{A11yTree, NodeRef};
@@ -19,6 +20,30 @@ use super::wire::{
     AtspiRect, CoordType, Error, Granularity, Result, ScrollType, atspi_scroll_type_to_scroll_hint,
 };
 use super::wrapper::NodeWrapper;
+
+/// The selection a bare empty field reads as: nothing selected, at its start. Only its character
+/// indices are read, never its node.
+static START: TextSelection = TextSelection {
+    anchor: TextPosition { node: NodeId(0), character_index: 0 },
+    focus: TextPosition { node: NodeId(0), character_index: 0 },
+};
+
+/// A field that is explicitly empty and publishes neither a text run nor a selection of its own,
+/// as an empty field nobody is typing in does. A missing value is not an empty one, and a
+/// password field is never read.
+pub(super) fn is_bare_empty_field(node: &NodeRef<'_>) -> bool {
+    node.is_text_input()
+        && !node.is_password_input()
+        && node.data().value() == Some("")
+        && !node.supports_text_ranges()
+        && long_text(node).is_none()
+}
+
+/// [`long_text`], and a bare empty field as text of no length, so a screen reader or a tool can
+/// read that a field is empty and fill it before it has had the focus.
+fn field_text<'a>(node: &NodeRef<'a>) -> Option<(LongText<'a>, &'a TextSelection)> {
+    long_text(node).or_else(|| is_bare_empty_field(node).then_some((LongText(""), &START)))
+}
 
 const TEXT_ATTRIBUTE_NAMES: [&str; 2] = ["language", "invalid"];
 
@@ -126,7 +151,7 @@ impl PlatformNode {
 
     pub(crate) fn character_count(&self) -> Result<i32> {
         self.resolve_for_text(|node| {
-            if let Some((text, _)) = long_text(&node) {
+            if let Some((text, _)) = field_text(&node) {
                 return to_atspi_offset(text.usv_count_with(long_content_key(&node)));
             }
             to_atspi_offset(node.document_range().end().to_global_usv_index())
@@ -135,7 +160,7 @@ impl PlatformNode {
 
     pub(crate) fn caret_offset(&self) -> Result<i32> {
         self.resolve_for_text(|node| {
-            if let Some((text, sel)) = long_text(&node) {
+            if let Some((text, sel)) = field_text(&node) {
                 return to_atspi_offset(text.usv_with(sel.focus.character_index, long_content_key(&node)));
             }
             node.text_selection_focus().map_or(Ok(-1), |f| to_atspi_offset(f.to_global_usv_index()))
@@ -144,7 +169,7 @@ impl PlatformNode {
 
     pub(crate) fn string_at_offset(&self, offset: i32, granularity: Granularity) -> Result<(String, i32, i32)> {
         self.resolve_for_text(|node| {
-            if let Some((text, _)) = long_text(&node) {
+            if let Some((text, _)) = field_text(&node) {
                 let key = long_content_key(&node);
                 let (a, b) = long_range_at_offset(&node, text, offset, granularity, key)?;
                 let (start, end) = long_usv_span(text, a, b, key);
@@ -161,7 +186,7 @@ impl PlatformNode {
 
     pub(crate) fn text(&self, start_offset: i32, end_offset: i32) -> Result<String> {
         self.resolve_for_text(|node| {
-            if let Some((text, _)) = long_text(&node) {
+            if let Some((text, _)) = field_text(&node) {
                 let (a, b) = long_byte_range_from_offsets(text, start_offset, end_offset, long_content_key(&node))
                     .ok_or(Error::IndexOutOfRange)?;
                 return Ok(text.slice(a, b).to_string());
@@ -172,8 +197,10 @@ impl PlatformNode {
 
     pub(crate) fn set_caret_offset(&self, offset: i32) -> Result<bool> {
         self.resolve_for_text_with_context(|node, tree, context| {
+            // Nothing laid out to put a caret, a range or a scroll position in.
+            if is_bare_empty_field(&node) { return Ok(false); }
             let (target_node, target_tree) = tree.locate_node(node.id()).ok_or(Error::Defunct)?;
-            let selection = if let Some((text, _)) = long_text(&node) {
+            let selection = if let Some((text, _)) = field_text(&node) {
                 let byte = long_byte_at_offset(text, offset, long_content_key(&node)).ok_or(Error::IndexOutOfRange)?;
                 let pos = TextPosition { node: target_node, character_index: byte };
                 TextSelection { anchor: pos, focus: pos }
@@ -195,7 +222,7 @@ impl PlatformNode {
 
     pub(crate) fn text_attribute_value(&self, offset: i32, attribute_name: &str) -> Result<String> {
         self.resolve_for_text(|node| {
-            if let Some((text, _)) = long_text(&node) {
+            if let Some((text, _)) = field_text(&node) {
                 let at = long_byte_at_offset(text, offset, long_content_key(&node)).ok_or(Error::IndexOutOfRange)?;
                 if attribute_name == "invalid" {
                     let state = long_drawn_state(&node, text);
@@ -228,7 +255,7 @@ impl PlatformNode {
 
     pub(crate) fn character_extents(&self, offset: i32, coord_type: CoordType) -> Result<AtspiRect> {
         self.resolve_for_text_with_context(|node, _, context| {
-            let bounds = if let Some((text, _)) = long_text(&node) {
+            let bounds = if let Some((text, _)) = field_text(&node) {
                 let (a, b) = long_range_at_offset(&node, text, offset, Granularity::Char, long_content_key(&node))?;
                 long_bounding_boxes(&node, text, a, b).into_iter().next()
             } else {
@@ -246,10 +273,11 @@ impl PlatformNode {
 
     pub(crate) fn offset_at_point(&self, x: i32, y: i32, coord_type: CoordType) -> Result<i32> {
         self.resolve_for_text_with_context(|node, _, context| {
+            if is_bare_empty_field(&node) { return Ok(0); }
             let wb = context.read_root_window_bounds();
             let pt = wb.atspi_point_to_tree_point(Point::new(f64::from(x), f64::from(y)), Some(node), coord_type);
             let pt = node.transform().inverse() * pt;
-            if let Some((text, _)) = long_text(&node) {
+            if let Some((text, _)) = field_text(&node) {
                 return match long_byte_at_point(&node, text, pt, false) {
                     Some(byte) => to_atspi_offset(text.usv_with(byte, long_content_key(&node))),
                     None => Ok(-1),
@@ -261,7 +289,7 @@ impl PlatformNode {
 
     pub(crate) fn n_selections(&self) -> Result<i32> {
         self.resolve_for_text(|node| {
-            if let Some((text, sel)) = long_text(&node) {
+            if let Some((text, sel)) = field_text(&node) {
                 return Ok(i32::from(text.clamp(sel.anchor.character_index) != text.clamp(sel.focus.character_index)));
             }
             Ok(i32::from(node.text_selection().is_some_and(|r| !r.is_degenerate())))
@@ -271,7 +299,7 @@ impl PlatformNode {
     pub(crate) fn selection(&self, selection_num: i32) -> Result<(i32, i32)> {
         if selection_num != 0 { return Ok((-1, -1)); }
         self.resolve_for_text(|node| {
-            if let Some((text, sel)) = long_text(&node) {
+            if let Some((text, sel)) = field_text(&node) {
                 let (a, b) = (text.clamp(sel.anchor.character_index), text.clamp(sel.focus.character_index));
                 if a == b { return Ok((-1, -1)); }
                 let (start, end) = long_usv_span(text, a, b, long_content_key(&node));
@@ -290,8 +318,10 @@ impl PlatformNode {
     pub(crate) fn remove_selection(&self, selection_num: i32) -> Result<bool> {
         if selection_num != 0 { return Ok(false); }
         self.resolve_for_text_with_context(|node, tree, context| {
+            // Nothing laid out to put a caret, a range or a scroll position in.
+            if is_bare_empty_field(&node) { return Ok(false); }
             let (target_node, target_tree) = tree.locate_node(node.id()).ok_or(Error::Defunct)?;
-            let selection = if let Some((text, sel)) = long_text(&node) {
+            let selection = if let Some((text, sel)) = field_text(&node) {
                 let pos = TextPosition { node: target_node, character_index: text.clamp(sel.focus.character_index) };
                 TextSelection { anchor: pos, focus: pos }
             } else {
@@ -313,8 +343,10 @@ impl PlatformNode {
     pub(crate) fn set_selection(&self, selection_num: i32, start_offset: i32, end_offset: i32) -> Result<bool> {
         if selection_num != 0 { return Ok(false); }
         self.resolve_for_text_with_context(|node, tree, context| {
+            // Nothing laid out to put a caret, a range or a scroll position in.
+            if is_bare_empty_field(&node) { return Ok(false); }
             let (target_node, target_tree) = tree.locate_node(node.id()).ok_or(Error::Defunct)?;
-            let selection = if let Some((text, _)) = long_text(&node) {
+            let selection = if let Some((text, _)) = field_text(&node) {
                 let key = long_content_key(&node);
                 let anchor = long_byte_at_offset(text, start_offset, key).ok_or(Error::IndexOutOfRange)?;
                 let focus = if end_offset == -1 {
@@ -347,7 +379,7 @@ impl PlatformNode {
 
     pub(crate) fn range_extents(&self, start_offset: i32, end_offset: i32, coord_type: CoordType) -> Result<AtspiRect> {
         self.resolve_for_text_with_context(|node, _, context| {
-            let rect = if let Some((text, _)) = long_text(&node) {
+            let rect = if let Some((text, _)) = field_text(&node) {
                 long_byte_range_from_offsets(text, start_offset, end_offset, long_content_key(&node))
                     .and_then(|(a, b)| long_bounding_boxes(&node, text, a, b).into_iter().reduce(|a, b| a.union(b)))
             } else {
@@ -369,7 +401,7 @@ impl PlatformNode {
         include_defaults: bool,
     ) -> Result<(FxHashMap<&'static str, String>, i32, i32)> {
         self.resolve_for_text(|node| {
-            if let Some((text, _)) = long_text(&node) {
+            if let Some((text, _)) = field_text(&node) {
                 let key = long_content_key(&node);
                 let at = long_byte_at_offset(text, offset, key).ok_or(Error::IndexOutOfRange)?;
                 let state = long_drawn_state(&node, text);
@@ -432,7 +464,9 @@ impl PlatformNode {
 
     pub(crate) fn scroll_substring_to(&self, start_offset: i32, end_offset: i32, scroll_type: ScrollType) -> Result<bool> {
         self.resolve_for_text_with_context(|node, tree, context| {
-            let target_id = if let Some((text, _)) = long_text(&node) {
+            // Nothing laid out to put a caret, a range or a scroll position in.
+            if is_bare_empty_field(&node) { return Ok(false); }
+            let target_id = if let Some((text, _)) = field_text(&node) {
                 if long_byte_range_from_offsets(text, start_offset, end_offset, long_content_key(&node)).is_none() {
                     return Ok(false);
                 }
@@ -468,7 +502,7 @@ impl PlatformNode {
         self.resolve_for_text_with_context(|node, tree, context| {
             let wb = context.read_root_window_bounds();
             let target_point = wb.atspi_point_to_tree_point(Point::new(f64::from(x), f64::from(y)), Some(node), coord_type);
-            let rect = if let Some((text, _)) = long_text(&node) {
+            let rect = if let Some((text, _)) = field_text(&node) {
                 long_byte_range_from_offsets(text, start_offset, end_offset, long_content_key(&node))
                     .and_then(|(a, b)| long_bounding_boxes(&node, text, a, b).into_iter().reduce(|a, b| a.union(b)))
             } else {

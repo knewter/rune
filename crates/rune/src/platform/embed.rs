@@ -1099,11 +1099,12 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
 
     fn render(&mut self, prepared: &mut PreparedEmbedFrame, dt: f64, update_ms: f64) -> bool {
         let animating = if self.compositor.is_some() {
+            let core: &mut LayerHostCore = &mut self.core;
             let args = CompositorArgs {
-                device: &self.core.gpu.device, queue: &self.core.gpu.queue,
+                device: &core.gpu.device, queue: &core.gpu.queue,
                 encoder: &mut prepared.encoder, target: &prepared.target,
                 format: prepared.format, size: prepared.size, dt, update_ms,
-                ui: &mut self.core.renderer,
+                ui: &mut core.renderer,
             };
             compositor::render(self.compositor.as_deref_mut(), &mut self.rt, args)
         } else {
@@ -1128,7 +1129,8 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
                 &mut |id, res| self.frame_capture.send(id, res),
             );
         }
-        self.core.damage.finish(&self.core.renderer);
+        let core: &mut LayerHostCore = &mut self.core;
+        core.damage.finish(&core.renderer);
         animating
     }
 
@@ -1165,14 +1167,15 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
     }
 
     fn record_presented(&mut self, moving: bool) {
-        let Some(attached) = &self.core.surface else {
-            self.core.presented = None;
+        let core: &mut LayerHostCore = &mut self.core;
+        let Some(attached) = &core.surface else {
+            core.presented = None;
             return;
         };
         // The instances are kept whether or not a compositor drew: one that can say it would
         // draw the same over them (`Compositor::redraws_same`) lets a quiet frame rest on them.
         Presented::settle_with_policy(
-            &mut self.core.presented,
+            &mut core.presented,
             self.rt.core(),
             &attached.config,
             PresentedSurface::default(),

@@ -567,6 +567,7 @@ impl RuntimeCore {
                 Phase::Resized | Phase::Disproved => {
                     let net = (st.offset - entry.old_offset) - entry.anchor_shifted;
                     if net.abs() > DELTA_EPS {
+                        st.kept += net;
                         st.note_anchor_shift(net);
                         st.note_source(crate::ScrollSource::Programmatic);
                     }

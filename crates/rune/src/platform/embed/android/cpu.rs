@@ -14,7 +14,7 @@ use crate::frame::stage::HostObservability;
 use crate::platform::android::surface::ChoreographerTarget;
 use crate::platform::android::surface::cpu::CpuSurface;
 use crate::platform::embed_frame::FrameSummary;
-use crate::platform::target_hooks::TypedAndroidDrawTarget;
+use crate::platform::target_hooks::android::TypedAndroidDrawTarget;
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
 

@@ -140,7 +140,7 @@ fn main() {
     println!("layer_blur (effects_dx12.dxbc): vs {blur_vs_len} B and 5 fragment variants, WGSL {blur_wgsl}");
 
     let blur_wgsl_hash = hash_str(&read("backdrop_blur.wgsl"));
-    for ep in ["vs", "fs_down", "fs_up"] {
+    for ep in ["vs", "fs_down", "fs_up", "fs_gauss_h", "fs_gauss_v"] {
         effects_arch.stage(&blur_wgsl_hash, ep);
     }
     let composite_wgsl_hash = hash_str(&format!("{clip_src}\n{}", read("backdrop_composite.wgsl")));

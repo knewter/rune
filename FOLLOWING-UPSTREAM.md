@@ -27,6 +27,38 @@ This fork's `dev` is upstream `anomalyco/rune` `dev` plus the features Dozer nee
 9. Build Dozer on the candidate: its shell tests, desktop, web and phone builds, and the phone's speed against the pin.
 10. Move the fork's `dev` to the candidate.
 
+## Which renderer draws
+
+| Where | Order |
+| --- | --- |
+| Web | WebGPU, then WebGL2 on a real GPU, then the CPU. The WebGL2 renderer is a second wasm module: a browser with WebGPU never downloads it |
+| Android, 32-bit | OpenGL ES, then the CPU |
+| Android, 64-bit | Vulkan, then the CPU. **For now:** a phone whose Vulkan does not work draws on the CPU, with solid glass, and OpenGL ES may come later. Keep the window surface free of anything that would stop a host choosing its GPU API as it runs |
+| Elsewhere | As upstream |
+
+While the CPU draws, spatial nodes stay off, as they are on the web: the CPU painter moves last
+frame's pixels when a page scrolls, and cannot with them.
+
+## Open
+
+Upstream ships its shaders compiled for each GPU API, so a fork that edits one has to compile them
+again. The merge of 22 December 2026 edited the glass shaders (`backdrop_blur.wgsl`,
+`backdrop_composite.wgsl` and the filtered composite).
+
+- [ ] **Metal.** On a Mac, run `scripts/precompile-metal-shaders.sh --builtin-only`, put the values
+  the test prints into `METAL` (`crates/rune-render-fx/src/shader_archives.rs`), and rerun
+  `precompiled_builtin_and_windfoil_metallibs_match_rune_wgsl` and
+  `the_recorded_shaders_are_the_ones_in_the_archives`. Until then an Apple build has to
+  enable `metal-wgsl-compiler`, and the build refuses to go on without it. **No macOS or iOS app
+  ships on this fork before this is done.**
+- [ ] **DX12.** On Windows, run `scripts/precompile-dxbc-shaders.ps1`, then
+  `cargo run -p rune --example regen_dxbc`, put the values into `DX12` in the same file, and rerun
+  `checked_in_fx_tree_has_zero_stale_shaders_and_archives_are_fresh`. Until then a Windows build has
+  to enable `wgsl-compiler`, and the build refuses to go on without it. **No Windows app ships on
+  this fork before this is done.**
+
+Vulkan's are compiled anywhere, by `scripts/precompile-spv-shaders.sh`; run it with any shader edit.
+
 ## Merges so far
 
 | Date | Upstream | Notes |
@@ -34,6 +66,6 @@ This fork's `dev` is upstream `anomalyco/rune` `dev` plus the features Dozer nee
 | 28 November 2026 | `15041b21` | `rune` split into crates; upstream's own Android host |
 | 12 December 2026 | `770052b78` | Many fork features became upstream's |
 | 14 December 2026 | `51ec9b68f` | |
-| 22 December 2026 | `c0af9d08e` | Candidate. Upstream dropped wgpu, winit, Parley and AccessKit for its own code, and with wgpu every OpenGL and WebGL2 renderer. The fork carries none: without a usable GPU, Rune draws on its CPU renderer |
+| 22 December 2026 | `c0af9d08e` | Candidate. Upstream dropped wgpu, winit, Parley and AccessKit for its own code, and with wgpu every OpenGL and WebGL2 renderer. The fork keeps its own; see "Which renderer draws" |
 
 Each merge commit's message is its ledger.

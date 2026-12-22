@@ -617,16 +617,16 @@ fn unpinned_first_settle_mounts_visible_plus_guard_and_scroll_fills_overscan() {
 #[test]
 fn an_unpaced_list_refills_its_covered_overscan_at_the_full_budget() {
     // The covered refill that `scroll_budget_paces_covered_overscan_refill_and_bursts_when_uncovered`
-    // paces 81, 82, 83 over three commits mounts half a viewport ahead in one commit on a list
-    // that opted out (`El::virtual_overscan_paced(false)`).
+    // paces 69, 70 over two commits mounts half a viewport (5 rows) in one commit on a list that
+    // opted out (`El::virtual_overscan_paced(false)`).
     let mut v = VirtualList { viewport: 600.0, indexed: true, unpaced: true, ..Default::default() };
     v.set_estimate(60.0);
     v.set_keys((0..200).map(|i| format!("r{i}")).collect(), 0, None);
     v.select(3000.0, false, None);
-    assert_eq!(v.range, 30..80);
+    assert_eq!(v.range, 42..68);
     v.commit_mounted();
 
-    let offset = 3300.0;
+    let offset = 3360.0;
     assert!(!v.viewport_uncovered(offset, false));
     let mut ends = Vec::new();
     while v.needs_window(offset, false) {
@@ -637,7 +637,7 @@ fn an_unpaced_list_refills_its_covered_overscan_at_the_full_budget() {
         v.commit_mounted();
         assert!(ends.len() <= 6, "the refill must clear needs_window promptly");
     }
-    assert_eq!(ends, vec![85], "an unpaced list refills its covered overscan in one commit");
+    assert_eq!(ends, vec![73], "an unpaced list refills its covered overscan in one commit");
 }
 
 #[test]
