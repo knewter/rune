@@ -720,7 +720,9 @@ fn hash_kit(k: &Kit, h: &mut PairHasher) {
     let Kit {
         dark, c, elevation: _, glyph, ty, radius, motion, blend_over, ring, invalid_text: _,
         segments_fit_labels: _, popover_escape: _, forced, metrics: _, roles, extensions: _,
+        caret, touch_target, dialog_scrolls: _,
     } = k;
+    (caret, f32_bits(*touch_target)).hash(h);
     (*dark, c, ty, radius, motion, *blend_over, *forced, roles).hash(h);
     (std::ptr::from_ref::<rune::Icon>(glyph.check), std::ptr::from_ref::<rune::Icon>(glyph.close)).hash(h);
     ring.map(|f| f as *const ()).hash(h);

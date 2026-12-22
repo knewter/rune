@@ -182,8 +182,10 @@ impl Dev {
     }
 }
 
-fn pos(y: f32) -> ScrollPos {
-    ScrollPos::from_parts([0.0, y], [0.0, 800.0], [300.0, 200.0], [300.0, 200.0], Direction::Ltr, ScrollSource::None)
+fn pos(y: f32) -> ScrollPos { pos_of(y, 800.0) }
+
+fn pos_of(y: f32, max: f32) -> ScrollPos {
+    ScrollPos::from_parts([0.0, y], [0.0, max], [300.0, 200.0], [300.0, 200.0], Direction::Ltr, ScrollSource::None)
 }
 
 /// Two handlers built separately, whose allocations stay alive for the walk.
@@ -643,9 +645,9 @@ fn a_hand_move_a_keep_cancelled_is_still_the_hands() {
     let handlers = handlers();
     let h = &handlers[0];
     let mut watch = Watch::default();
-    let first = ScrollPos { max: [0.0, 6244.0], ..pos(4744.0) };
+    let first = pos_of(4744.0, 6244.0);
     let _ = step(&mut watch, Event::Seen { at: first, handler: Some(h), by_hand: false, kept: 0.0 }).into_iter().count();
-    let shorter = ScrollPos { max: [0.0, 6164.0], ..pos(4744.0) };
+    let shorter = pos_of(4744.0, 6164.0);
     assert_eq!(
         step(&mut watch, Event::Seen { at: shorter, handler: Some(h), by_hand: true, kept: -80.0 }).into_iter().collect::<Vec<_>>(),
         [Effect::Tell { at: shorter, scrolled: true }],

@@ -32,15 +32,18 @@ api=30
 target=${RUNE_ANDROID_TARGET:-aarch64-linux-android}
 case "$target" in
   aarch64-linux-android) abi=arm64-v8a ;;
+  armv7-linux-androideabi) abi=armeabi-v7a ;;
   x86_64-linux-android) abi=x86_64 ;;
   *) echo "unsupported target $target" >&2; exit 2 ;;
 esac
+# The NDK names its 32-bit ARM compiler armv7a.
+clang=$(echo "$target" | sed 's/^armv7-/armv7a-/')$api-clang
 triple_env=$(echo "$target" | tr - _)
 triple_upper=$(echo "$triple_env" | tr '[:lower:]' '[:upper:]')
-export "CC_$triple_env=$llvm/$target$api-clang"
-export "CXX_$triple_env=$llvm/$target$api-clang++"
+export "CC_$triple_env=$llvm/$clang"
+export "CXX_$triple_env=$llvm/$clang++"
 export "AR_$triple_env=$llvm/llvm-ar"
-export "CARGO_TARGET_${triple_upper}_LINKER=$llvm/$target$api-clang"
+export "CARGO_TARGET_${triple_upper}_LINKER=$llvm/$clang"
 export "CARGO_TARGET_${triple_upper}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384"
 export ANDROID_NDK_ROOT="$NDK_HOME"
 

@@ -42,10 +42,10 @@ use super::incoming::MobileIncomingSinks;
 }
 
 #[cfg(target_os = "android")]
-struct TypedAndroidDrawTarget<'a, S: 'static> {
-    rt: &'a mut Runtime<S>,
-    compositor: &'a mut Option<Box<dyn Compositor<S>>>,
-    on_frame_drawn: &'a mut Option<OnFrameDrawn<S>>,
+#[doc(hidden)] pub struct TypedAndroidDrawTarget<'a, S: 'static> {
+    pub rt: &'a mut Runtime<S>,
+    pub compositor: &'a mut Option<Box<dyn Compositor<S>>>,
+    pub on_frame_drawn: &'a mut Option<OnFrameDrawn<S>>,
 }
 
 #[cfg(target_os = "android")]

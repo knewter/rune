@@ -23,6 +23,20 @@ use crate::window::{Missed, Presented, PresentedSurface};
 /// (identical to [`crate::pacing`]).
 pub use rune_present::pacing::ios as pacing;
 
+/// The accessibility adapter Rune's own Android view answers TalkBack with, for a host with a
+/// view of its own: its `AccessibilityNodeProvider` and `dispatchHoverEvent` call the
+/// [`Adapter`](android_accessibility::Adapter)'s methods of those names, `sync_on_frame` runs
+/// after each frame, and `node_semantics_json` says what a node carries beyond its
+/// `AccessibilityNodeInfo` (a heading, a pane's title, custom actions, its place in a list).
+#[cfg(all(target_os = "android", feature = "accessibility"))]
+pub mod android_accessibility {
+    pub use crate::a11y::android::focusable::NodeQuery;
+    pub use crate::a11y::android::semantics::{PaneEvent, is_custom_action_id};
+    pub use crate::a11y::android::{Adapter, SyncOutcome};
+    pub use crate::machine::Attempt;
+    pub use rune_a11y::android::{PlatformAction, QueuedEvents};
+}
+
 /// Warms the shared Android GPU device (without a surface) and compiles the default `Rgba8Unorm`
 /// renderer on a background thread so the first Android page or embedded `LayerHost` avoids
 /// cold pipeline-compile latency when its `ANativeWindow` arrives.
@@ -680,6 +694,13 @@ impl LayerHostCore {
     }
 }
 
+/// What a [`LayerHost`] draws with: the GPU, always, except on Android where the CPU renderer
+/// stands in for a GPU that never came or was lost and could not be made again.
+#[cfg(not(all(target_os = "android", feature = "cpu-boot")))]
+type LayerCore = Box<LayerHostCore>;
+#[cfg(all(target_os = "android", feature = "cpu-boot"))]
+use android::cpu::LayerCore;
+
 /// Drives one Rune [`Runtime`] and [`Renderer`] directly onto an embedded native surface
 /// (`CAMetalLayer` on Apple, `ANativeWindow` on Android, raw window handle on Windows/Linux/BSD).
 ///
@@ -687,7 +708,7 @@ impl LayerHostCore {
 /// Metal forbids drawable acquisition after `didEnterBackground`, and Android destroys the
 /// underlying `ANativeWindow` across `surfaceDestroyed` / `surfaceCreated`.
 pub struct LayerHost<S: 'static> {
-    core: Box<LayerHostCore>,
+    core: LayerCore,
     compositor: Option<Box<dyn Compositor<S>>>,
     clipboard: Option<crate::clipboard::Client>,
     frame_capture: crate::frame::capture::CaptureClient,
@@ -708,6 +729,10 @@ impl<S: 'static> LayerHost<S> {
     /// can't, or while no surface is attached, frames stay opaque. A later surface keeps it.
     #[cfg(target_os = "android")]
     pub fn set_translucent(&mut self, on: bool) -> bool {
+        #[cfg(feature = "cpu-boot")]
+        if let LayerCore::Cpu(cpu) = &mut self.core {
+            return cpu.set_translucent(self.rt.core_mut(), on);
+        }
         self.core.set_translucent(self.rt.core_mut(), on)
     }
 
@@ -761,6 +786,11 @@ impl<S: 'static> LayerHost<S> {
     /// app in the background, the screen off) nobody sees it move, and asking for frames for it
     /// would tick the display for nothing.
     pub fn wants_frame(&self) -> bool {
+        #[cfg(all(target_os = "android", feature = "cpu-boot"))]
+        if let LayerCore::Cpu(_) = &self.core {
+            // No compositor moves here: its effects are drawn by their fallbacks, at rest.
+            return self.rt.core().wants_frame();
+        }
         (self.visible() && self.compositor.as_ref().is_some_and(|c| c.animating()))
             || self.core.reconfigure_owed()
             || self.rt.core().wants_frame()
@@ -768,6 +798,10 @@ impl<S: 'static> LayerHost<S> {
 
     /// Whether frames can be shown: a surface is attached and the host is not suspended.
     pub fn visible(&self) -> bool {
+        #[cfg(all(target_os = "android", feature = "cpu-boot"))]
+        if let LayerCore::Cpu(cpu) = &self.core {
+            return cpu.visible();
+        }
         self.core.surface.is_some() && !self.core.suspended
     }
 
@@ -775,6 +809,10 @@ impl<S: 'static> LayerHost<S> {
     /// `surfaceRedrawNeeded`): the frame the surface last showed is forgotten, so a quiet frame
     /// does not stand in for it.
     pub fn redraw_needed(&mut self) {
+        #[cfg(all(target_os = "android", feature = "cpu-boot"))]
+        if let LayerCore::Cpu(cpu) = &mut self.core {
+            return cpu.redraw_needed();
+        }
         self.core.presented = None;
     }
 
@@ -782,16 +820,28 @@ impl<S: 'static> LayerHost<S> {
     /// app state, GPU device, and renderer alive. Call this before the host destroys its native
     /// surface (for example, inside Android's `surfaceDestroyed` before `ANativeWindow_release`).
     pub fn detach_surface(&mut self) {
+        #[cfg(all(target_os = "android", feature = "cpu-boot"))]
+        if let LayerCore::Cpu(cpu) = &mut self.core {
+            return cpu.detach_surface();
+        }
         self.core.detach_surface();
     }
 
     /// Whether a native GPU surface is currently attached.
     pub fn has_surface(&self) -> bool {
+        #[cfg(all(target_os = "android", feature = "cpu-boot"))]
+        if let LayerCore::Cpu(cpu) = &self.core {
+            return cpu.has_surface();
+        }
         self.core.surface.is_some()
     }
 
     /// Whether this host was configured for a transparent swapchain surface.
     pub fn is_transparent(&self) -> bool {
+        #[cfg(all(target_os = "android", feature = "cpu-boot"))]
+        if let LayerCore::Cpu(cpu) = &self.core {
+            return cpu.is_transparent();
+        }
         self.core.transparent
     }
 
@@ -858,9 +908,23 @@ impl<S: 'static> LayerHost<S> {
         &self.rt
     }
 
-    /// The adapter this layer draws on: its name, backend and driver, for a host's log.
-    pub fn adapter_info(&self) -> rune_gpu::AdapterInfo {
-        self.core.gpu.adapter.get_info()
+    /// The adapter this layer draws on: its name, backend and driver, for a host's log. `None`
+    /// while the CPU renderer draws ([`cpu_fallback`](Self::cpu_fallback)).
+    pub fn adapter_info(&self) -> Option<rune_gpu::AdapterInfo> {
+        #[cfg(all(target_os = "android", feature = "cpu-boot"))]
+        if let LayerCore::Cpu(_) = &self.core {
+            return None;
+        }
+        Some(self.core.gpu.adapter.get_info())
+    }
+
+    /// Why the CPU renderer draws this layer, or `None` while the GPU does.
+    pub fn cpu_fallback(&self) -> Option<&str> {
+        #[cfg(all(target_os = "android", feature = "cpu-boot"))]
+        if let LayerCore::Cpu(cpu) = &self.core {
+            return Some(cpu.reason());
+        }
+        None
     }
 
     pub fn runtime_mut(&mut self) -> &mut Runtime<S> {
@@ -881,6 +945,10 @@ impl<S: 'static> LayerHost<S> {
     /// clamped device-pixel dimensions change, the swapchain is owed a configuration that the
     /// next [`Self::frame`] makes; nothing here waits on the GPU.
     pub fn resize(&mut self, viewport: (f32, f32), scale: f32) {
+        #[cfg(all(target_os = "android", feature = "cpu-boot"))]
+        if let LayerCore::Cpu(cpu) = &mut self.core {
+            return cpu.resize(self.rt.core_mut(), viewport, scale);
+        }
         let comp = &mut self.compositor;
         self.core.resize(self.rt.core_mut(), viewport, scale, &mut || if let Some(c) = comp.as_mut() { c.release_gpu(); });
     }
@@ -904,6 +972,10 @@ impl<S: 'static> LayerHost<S> {
             }
         }
         rt.rest();
+        #[cfg(all(target_os = "android", feature = "cpu-boot"))]
+        if let LayerCore::Cpu(cpu) = &mut self.core {
+            return cpu.trim_memory(all);
+        }
         self.core.renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
         let released_damage = self.core.renderer.give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
         if all {
@@ -934,6 +1006,11 @@ impl<S: 'static> LayerHost<S> {
         // An owed configuration (a new size, an alpha change, an `Outdated` drawable, a refusal)
         // is made before anything is drawn into the surface, once the GPU has drained; until
         // then the frame draws nothing and asks for the next.
+        #[cfg(all(target_os = "android", feature = "cpu-boot"))]
+        if let Some(out) = self.frame_without_gpu(target) {
+            self.flush_clipboard();
+            return out;
+        }
         if !self.core.suspended && !self.core.settle_configuration() {
             self.flush_clipboard();
             return FrameSummary { animating: true, ..FrameSummary::default() };

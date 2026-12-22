@@ -10,19 +10,20 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use accesskit_android::InjectingAdapter;
-use accesskit_android::jni::objects::{GlobalRef, JFloatArray, JIntArray, JObject, JString};
-use accesskit_android::jni::sys::{jboolean, jfloat, jint, jintArray, jlong, jstring};
-use accesskit_android::jni::{JNIEnv, JavaVM};
+use jni::objects::{GlobalRef, JFloatArray, JIntArray, JObject, JString};
+use jni::sys::{jboolean, jfloat, jint, jintArray, jlong, jobject, jstring};
+use jni::{JNIEnv, JavaVM};
 use rune::embed::LayerHost;
+use rune::rune_a11y::ActionHandler;
+use rune::rune_a11y::android::{Adapter, PlatformAction, QueuedEvents};
 use rune::clipboard::MemoryClipboard;
-use rune::{AccessibilityLink, FocusedField, Ime, Key, KeyEvent, Mods, TouchPhase};
+use rune::{AccessibilityActions, AccessibilityActivation, AccessibilityLink, FocusedField, Ime, Key, KeyEvent, Mods, TouchPhase};
 
 use crate::{State, spec};
 
 #[link(name = "android")]
 unsafe extern "C" {
-    fn ANativeWindow_fromSurface(env: *mut accesskit_android::jni::sys::JNIEnv, surface: accesskit_android::jni::sys::jobject) -> *mut c_void;
+    fn ANativeWindow_fromSurface(env: *mut jni::sys::JNIEnv, surface: jni::sys::jobject) -> *mut c_void;
     fn ANativeWindow_release(window: *mut c_void);
 }
 
@@ -44,7 +45,10 @@ struct Host {
     window: *mut c_void,
     density: f32,
     link: AccessibilityLink,
-    adapter: Option<InjectingAdapter>,
+    /// The tree Android asks for through `RuneView`'s `AccessibilityNodeProvider`.
+    adapter: Adapter,
+    activation: AccessibilityActivation,
+    actions: Logged,
     /// The focused field after the last frame, for `RuneView.syncInput`.
     field: Option<FocusedField>,
     wake_after_ms: i64,
@@ -89,20 +93,29 @@ fn with_host<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
     HOST.with(|h| h.borrow_mut().as_mut().map(f))
 }
 
-/// A new view gets its own AccessKit adapter and link: the runtime's tree goes whole to the
+/// A new view gets its own accessibility adapter and link: the runtime's tree goes whole to the
 /// first client of the new one.
-fn attach_accessibility(env: &mut JNIEnv, host: &mut Host) {
-    let Some(view) = VIEW.lock().ok().and_then(|v| v.clone()) else { return };
-    host.adapter = None;
+fn attach_accessibility(host: &mut Host) {
     host.link = AccessibilityLink::with_wake(waker());
     let (activation, actions) = host.link.handlers();
-    host.adapter = Some(InjectingAdapter::new(env, view.as_obj(), activation, Logged(actions)));
+    host.adapter = Adapter::default();
+    host.activation = activation;
+    host.actions = Logged(actions);
+}
+
+/// Raises what the adapter queued, once `HOST` is free: Android may call back into the provider
+/// from inside the event.
+fn raise(env: &JNIEnv, view: &JObject, events: Option<QueuedEvents>) {
+    if let Some(events) = events {
+        // SAFETY: both come from the JNI call this runs in, on the UI thread.
+        unsafe { events.raise(env.get_raw().cast(), view.as_raw().cast()) };
+    }
 }
 
 /// Rune's action handler, logging what an assistive client asked for (`adb logcat -s RuneView`).
-struct Logged(rune::AccessibilityActions);
-impl rune::accesskit::ActionHandler for Logged {
-    fn do_action(&mut self, request: rune::accesskit::ActionRequest) {
+struct Logged(AccessibilityActions);
+impl ActionHandler for Logged {
+    fn do_action(&mut self, request: rune::rune_a11y::ActionRequest) {
         log(&format!("a11y action {:?} on {:?}", request.action, request.target_node));
         self.0.do_action(request);
     }
@@ -144,7 +157,7 @@ pub extern "system" fn Java_systems_rune_androidtest_RuneView_nativeAttach(mut e
     HOST.with(|h| {
         let mut h = h.borrow_mut();
         log(&format!("attach: a new RuneView; runtime {}", if h.is_some() { "kept from before" } else { "not made yet" }));
-        if let Some(host) = h.as_mut() { attach_accessibility(&mut env, host); }
+        if let Some(host) = h.as_mut() { attach_accessibility(host); }
     });
 }
 
@@ -181,12 +194,15 @@ pub extern "system" fn Java_systems_rune_androidtest_RuneView_nativeSurfaceCreat
             Ok(mut layer) => {
                 let clipboard = rune::clipboard::memory();
                 layer.runtime_mut().use_clipboard(&clipboard);
-                let mut host = Host {
-                    layer, window, density, link: AccessibilityLink::new(), adapter: None, field: None, wake_after_ms: -1, frames: 0,
+                if let Some(why) = layer.cpu_fallback() { log(&format!("renderer: CPU ({why})")); }
+                if let Some(gpu) = layer.adapter_info() { log(&format!("renderer: {:?} {}", gpu.backend, gpu.name)); }
+                let link = AccessibilityLink::with_wake(waker());
+                let (activation, actions) = link.handlers();
+                let host = Host {
+                    layer, window, density, link, adapter: Adapter::default(), activation, actions: Logged(actions), field: None, wake_after_ms: -1, frames: 0,
                     clipboard, clipboard_seen: None, owner,
                 };
-                attach_accessibility(&mut env, &mut host);
-                log(&format!("surfaceCreated: {width}x{height} @ {density}, a new runtime"));
+                                log(&format!("surfaceCreated: {width}x{height} @ {density}, a new runtime"));
                 *h = Some(host);
             }
             Err(e) => {
@@ -326,14 +342,14 @@ pub extern "system" fn Java_systems_rune_androidtest_RuneView_nativeInsets(_env:
 
 /// One `Choreographer` frame. Bit 0: draw again next frame; bit 1: a text field has focus.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_systems_rune_androidtest_RuneView_nativeFrame(_env: JNIEnv, _this: JObject) -> jint {
-    with_host(|host| {
+pub extern "system" fn Java_systems_rune_androidtest_RuneView_nativeFrame(env: JNIEnv, this: JObject) -> jint {
+    let mut events = None;
+    let flags = with_host(|host| {
         let out = host.layer.frame();
         host.frames += 1;
         let title = "Rune on a SurfaceView";
-        if let Some(update) = host.link.service(host.layer.runtime_mut(), title)
-            && let Some(adapter) = host.adapter.as_mut() {
-            adapter.update_if_active(|| update);
+        if let Some(update) = host.link.service(host.layer.runtime_mut(), title) {
+            events = host.adapter.update_if_active(|| update);
         }
         let rt = host.layer.runtime_mut();
         // Actions a client asked for run on the next frame.
@@ -348,7 +364,47 @@ pub extern "system" fn Java_systems_rune_androidtest_RuneView_nativeFrame(_env: 
             | (i32::from(clipboard_changed) << 2)
             | (i32::from(HAPTIC.swap(false, Ordering::Relaxed)) << 3)
             | (i32::from(CAN_GO_BACK.load(Ordering::Relaxed)) << 4)
-    }).unwrap_or(0)
+    }).unwrap_or(0);
+    raise(&env, &this, events);
+    flags
+}
+
+/// `AccessibilityNodeProvider.createAccessibilityNodeInfo`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_systems_rune_androidtest_RuneView_nativeA11yNode(env: JNIEnv, this: JObject, id: jint) -> jobject {
+    // SAFETY: both come from this JNI call, on the UI thread.
+    with_host(|host| unsafe {
+        host.adapter.create_accessibility_node_info(&mut host.activation, env.get_raw().cast(), this.as_raw().cast(), id)
+    }).map_or(std::ptr::null_mut(), |node| node.cast())
+}
+
+/// `AccessibilityNodeProvider.findFocus`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_systems_rune_androidtest_RuneView_nativeA11yFocus(env: JNIEnv, this: JObject, focus: jint) -> jobject {
+    // SAFETY: as above.
+    with_host(|host| unsafe {
+        host.adapter.find_focus(&mut host.activation, env.get_raw().cast(), this.as_raw().cast(), focus)
+    }).map_or(std::ptr::null_mut(), |node| node.cast())
+}
+
+/// `AccessibilityNodeProvider.performAction`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_systems_rune_androidtest_RuneView_nativeA11yAction(env: JNIEnv, this: JObject, id: jint, action: jint, arguments: JObject) -> jboolean {
+    // SAFETY: as above.
+    let Some(action) = (unsafe { PlatformAction::from_java(env.get_raw().cast(), action, arguments.as_raw().cast()) }) else { return 0 };
+    let events = with_host(|host| host.adapter.perform_action(&mut host.actions, id, &action)).flatten();
+    let done = events.is_some();
+    raise(&env, &this, events);
+    done.into()
+}
+
+/// A finger exploring by touch.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_systems_rune_androidtest_RuneView_nativeA11yHover(env: JNIEnv, this: JObject, action: jint, x: jfloat, y: jfloat) -> jboolean {
+    let events = with_host(|host| host.adapter.on_hover_event(&mut host.activation, action, x, y)).flatten();
+    let done = events.is_some();
+    raise(&env, &this, events);
+    done.into()
 }
 
 #[unsafe(no_mangle)]

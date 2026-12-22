@@ -10,7 +10,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import java.io.File
 
 /**
- * An accessibility client for checking Rune's AccessKit tree on a device, since adb's injected
+ * An accessibility client for checking Rune's accessibility tree on a device, since adb's injected
  * touches and keys bypass TalkBack's own gestures. It acts on nodes as TalkBack does
  * (`performAction`), with TalkBack left running, and saves a screenshot after each step:
  *

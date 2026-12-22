@@ -2,7 +2,7 @@
 //! Android's; Rune's runtime lives on the UI thread for the life of the process, so it outlives
 //! the activity (Back, rotation, a relaunch into the cached process) and attaches to whatever
 //! surface the current view has. Frames come from `Choreographer`; touches, the soft keyboard
-//! (`InputConnection`), window insets and TalkBack (AccessKit) arrive over JNI (`android`).
+//! (`InputConnection`), window insets and TalkBack arrive over JNI (`android`).
 //! `cargo run -p android-view` opens the same view on the desktop.
 
 use rune::tok::{self, motion, type_};

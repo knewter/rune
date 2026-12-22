@@ -583,7 +583,7 @@ impl<S: 'static> Runtime<S> {
     /// method keeps its own copy of the text (Android's `InputConnection`) compares it with
     /// that copy each frame and sends changes back with [`Ime::Replace`](crate::Ime::Replace).
     #[inline(always)]
-    pub fn focused_field(&mut self) -> Option<crate::FocusedField> {
+    pub fn focused_field(&mut self) -> Option<super::keys::focused::FocusedField> {
         let (core, mut app) = self.split_mut();
         core.focused_field(&mut app)
     }

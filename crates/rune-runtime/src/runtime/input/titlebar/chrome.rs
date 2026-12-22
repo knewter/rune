@@ -9,8 +9,8 @@ impl RuntimeCore {
     /// and `maximized` are the window's state, set with `set_full_screen` and `set_maximized`,
     /// and the ones passed here are ignored.
     pub fn set_chrome_insets(&mut self, insets: crate::ChromeInsets) {
-        let insets = insets.with_top(insets.top);
-        let insets = crate::ChromeInsets { full_screen: false, maximized: false, ..insets };
+        let mut insets = insets.with_top(insets.top);
+        (insets.full_screen, insets.maximized) = (false, false);
         if insets != self.host.titlebar.insets {
             self.host.titlebar.insets = insets;
             self.commit.dirty = true;
@@ -20,7 +20,9 @@ impl RuntimeCore {
     /// The insets last set, with the window's full-screen and maximized state as the host
     /// last reported them (`set_full_screen`, `set_maximized`).
     pub fn chrome_insets(&self) -> crate::ChromeInsets {
-        crate::ChromeInsets { full_screen: self.host.full_screen, maximized: self.host.maximized, ..self.host.titlebar.insets }
+        let mut insets = self.host.titlebar.insets;
+        (insets.full_screen, insets.maximized) = (self.host.full_screen, self.host.maximized);
+        insets
     }
 
     /// Sets the revealed macOS full-screen menu bar and titlebar height in window points reported

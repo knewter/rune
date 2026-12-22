@@ -2,6 +2,7 @@
 //! compact density draws every text: a whole-pixel scroll translates the cached quads, and they
 //! match a fresh emission bit for bit.
 
+use crate::runtime::paint::PaintSlotExt as _;
 use super::fractional_tests::assert_instances_draw_bits_eq;
 use crate::{Color, Cx, El, Env, FontSmoothing, Runtime, ScrollSpec, Span, TextStyle, col, rich};
 

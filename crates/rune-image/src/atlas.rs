@@ -253,7 +253,7 @@ impl ImageAtlas {
     pub fn placed_now(&self, pixels: &Pixels) -> Option<Placed> {
         (0..16)
             .filter_map(|level| self.slots.get(&(pixels.id, level)))
-            .filter(|s| (s.touched || s.shown) && s.generation != 0)
+            .filter(|s| s.exposure.is_active() && s.generation != 0)
             .max_by_key(|s| s.area())
             .map(|s| Placed {
                 rect: [s.x, s.y, s.w, s.h],

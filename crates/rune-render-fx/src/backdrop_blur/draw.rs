@@ -1161,7 +1161,7 @@ mod prefix_key_tests {
     fn every_word_of_a_prefix_moves_its_key() {
         let base: Vec<Instance> = (0..9u32)
             .map(|i| {
-                let mut inst = Instance::zeroed();
+                let mut inst: Instance = bytemuck::Zeroable::zeroed();
                 inst.rect = [i as f32, 2.0 * i as f32, 30.0, 40.0];
                 inst.fill = [0.1 * i as f32, 0.2, 0.3, 1.0];
                 inst

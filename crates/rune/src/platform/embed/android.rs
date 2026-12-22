@@ -1,4 +1,4 @@
-//! Android `ANativeWindow` surface attachment and Vulkan-to-GLES fallback for [`LayerHost`].
+//! Android `ANativeWindow` surface attachment, on Vulkan or, without it, the CPU renderer, for [`LayerHost`].
 
 #![allow(unsafe_code)]
 
@@ -11,7 +11,10 @@ use crate::runtime::{Env, RuntimeCore, Waker};
 use crate::time::Instant;
 use crate::app::{AppSpec, runtime_for_configured};
 
-use super::{AttachedSurface, EmbedError, LayerHost, LayerHostCore, LayerHostOptions};
+use super::{AttachedSurface, EmbedError, LayerCore, LayerHost, LayerHostCore, LayerHostOptions};
+
+#[cfg(feature = "cpu-boot")]
+pub(super) mod cpu;
 
 pub(crate) unsafe fn create_android_surface(
     instance: &rune_gpu::Instance,
@@ -34,6 +37,11 @@ pub(crate) unsafe fn create_android_surface(
             .map_err(|e| format!("create_surface_unsafe(AndroidNdk): {e}"))
     }
 }
+
+#[cfg(feature = "cpu-boot")]
+use LayerCore as CoreMaker;
+#[cfg(not(feature = "cpu-boot"))]
+use LayerHostCore as CoreMaker;
 
 impl LayerHostCore {
     #[allow(clippy::too_many_arguments)]
@@ -96,6 +104,11 @@ impl LayerHostCore {
         )?;
         core.window = native_window as usize;
         Ok((core, size, scale, now))
+    }
+
+    #[cfg(not(feature = "cpu-boot"))]
+    fn viewport_and_scale(&self) -> ((f32, f32), f32) {
+        (self.viewport, self.scale)
     }
 
     pub(super) unsafe fn attach_native_window(
@@ -267,7 +280,7 @@ impl<S: 'static> LayerHost<S> {
         let observability = app.observability.take();
         // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*` until detached.
         let (core, size, scale, now) = unsafe {
-            LayerHostCore::from_native_window_with(
+            CoreMaker::from_native_window_with(
                 native_window,
                 viewport,
                 scale,
@@ -314,7 +327,7 @@ impl<S: 'static> LayerHost<S> {
     ) -> Result<Self, String> {
         // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*` until detached.
         let (core, size, scale, now) = unsafe {
-            LayerHostCore::from_native_window_with(
+            CoreMaker::from_native_window_with(
                 native_window,
                 viewport,
                 scale,
@@ -363,7 +376,7 @@ impl<S: 'static> LayerHost<S> {
     ) -> Result<Self, String> {
         // SAFETY: caller guarantees `window` is a valid `ANativeWindow*` until detached.
         let (core, size, scale, now) = unsafe {
-            LayerHostCore::from_native_window_with(
+            CoreMaker::from_native_window_with(
                 window,
                 viewport,
                 scale,
@@ -403,17 +416,17 @@ impl<S: 'static> LayerHost<S> {
     /// As [`from_android_native_window`](Self::from_android_native_window).
     pub unsafe fn set_android_native_window(&mut self, window: *mut c_void) -> Result<(), String> {
         if window.is_null() {
-            self.core.detach_surface();
+            self.detach_surface();
             return Ok(());
         }
-        let (viewport, scale) = (self.core.viewport, self.core.scale);
+        let (viewport, scale) = self.core.viewport_and_scale();
         // SAFETY: caller upholds `set_android_native_window`'s safety contract.
         unsafe { self.attach_native_window(window, viewport, scale) }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn finish_android_host(
-        mut core: Box<LayerHostCore>,
+        mut core: LayerCore,
         spec: &AppSpec<S>,
         state: Box<S>,
         size: (f32, f32),
@@ -455,10 +468,21 @@ impl<S: 'static> LayerHost<S> {
         viewport: (f32, f32),
         scale: f32,
     ) -> Result<(), String> {
+        #[cfg(feature = "cpu-boot")]
         // SAFETY: caller upholds `attach_native_window`'s safety contract.
-        let gpu_replaced = unsafe {
+        if let Some(attached) = unsafe { self.attach_without_gpu(native_window, viewport, scale) } {
+            return attached;
+        }
+        // SAFETY: caller upholds `attach_native_window`'s safety contract.
+        let attached = unsafe {
             self.core.attach_native_window(self.rt.core_mut(), native_window, viewport, scale)
-        }?;
+        };
+        #[cfg(feature = "cpu-boot")]
+        let attached = match attached {
+            Ok(replaced) => Ok(replaced),
+            Err(reason) => return self.fall_back_to_cpu(native_window, viewport, scale, reason),
+        };
+        let gpu_replaced = attached?;
         if gpu_replaced && let Some(c) = self.compositor.as_mut() {
             c.release_gpu();
         }

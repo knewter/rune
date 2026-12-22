@@ -226,6 +226,11 @@ impl CpuSurface {
         self.painter.forget();
     }
 
+    /// The next frame is presented whatever it draws.
+    pub(crate) fn present_again(&mut self) {
+        self.surface_presented = false;
+    }
+
     pub(crate) fn note_active_page(&mut self, slot: usize) {
         if self.active_page_slot != Some(slot) {
             self.active_page_slot = Some(slot);
@@ -304,6 +309,7 @@ impl CpuSurface {
                     animating: keep_ticking,
                     wake_after_secs: embed_frame::wake_after_secs(rt),
                     cpu_us,
+                    ..EmbedFrame::default()
                 })
             }
             Err(err) => {

@@ -601,9 +601,12 @@ impl RuntimeCore {
         }
         match &self.pointer.touch.state {
             TouchState::Single(f) => match f.mode {
-                Mode::Pan { .. } | Mode::Edge { .. } | Mode::SelectDrag | Mode::WindowDragging => {
-                    true
-                }
+                Mode::Pan { .. }
+                | Mode::Edge { .. }
+                | Mode::Swipe
+                | Mode::Select
+                | Mode::SelectDrag
+                | Mode::WindowDragging => true,
                 Mode::Drag => {
                     if !f.extra.is_empty() || self.edit.selectable.phase.drag_active() {
                         return true;

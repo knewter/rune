@@ -136,7 +136,7 @@ impl ImageAtlas {
                 levels.iter().any(|&lv| {
                     self.slots
                         .get(&(source_id, lv))
-                        .is_some_and(|s| s.generation == generation && (s.shown || s.touched))
+                        .is_some_and(|s| s.generation == generation && s.exposure.is_active())
                 })
             })
     }

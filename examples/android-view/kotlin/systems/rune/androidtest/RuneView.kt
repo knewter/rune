@@ -9,6 +9,7 @@ import android.text.Editable
 import android.text.InputType
 import android.text.Selection
 import android.text.SpannableStringBuilder
+import android.os.Bundle
 import android.util.Log
 import android.view.Choreographer
 import android.view.HapticFeedbackConstants
@@ -18,6 +19,8 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowInsets
 import android.view.WindowInsetsAnimation
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityNodeProvider
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -27,7 +30,7 @@ import android.window.OnBackAnimationCallback
 import android.window.OnBackInvokedDispatcher
 
 /**
- * A SurfaceView that Rune draws into through wgpu (`embed::LayerHost` on the surface's
+ * A SurfaceView that Rune draws into (`embed::LayerHost` on the surface's
  * `ANativeWindow`). Frames come from Choreographer, one per vsync while Rune animates or input
  * arrives; touches, keys, window insets and the soft keyboard go to the native runtime, which
  * outlives this view.
@@ -244,6 +247,23 @@ class RuneView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
         return true
     }
 
+    // Accessibility ------------------------------------------------------------------------------
+
+    private val nodes = object : AccessibilityNodeProvider() {
+        override fun createAccessibilityNodeInfo(id: Int): AccessibilityNodeInfo? = nativeA11yNode(id)
+        override fun findFocus(focus: Int): AccessibilityNodeInfo? = nativeA11yFocus(focus)
+        override fun performAction(id: Int, action: Int, arguments: Bundle?): Boolean {
+            val done = nativeA11yAction(id, action, arguments)
+            scheduleFrame()
+            return done
+        }
+    }
+
+    override fun getAccessibilityNodeProvider(): AccessibilityNodeProvider = nodes
+
+    override fun dispatchHoverEvent(event: MotionEvent): Boolean =
+        nativeA11yHover(event.actionMasked, event.x, event.y) || super.dispatchHoverEvent(event)
+
     // Text input ---------------------------------------------------------------------------------
 
     override fun onCheckIsTextEditor(): Boolean = fieldHash != null
@@ -378,6 +398,10 @@ class RuneView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
     private external fun nativeFieldText(): String?
     private external fun nativeFieldInfo(): IntArray
     private external fun nativeTakeClipboard(): String?
+    private external fun nativeA11yNode(id: Int): AccessibilityNodeInfo?
+    private external fun nativeA11yFocus(focus: Int): AccessibilityNodeInfo?
+    private external fun nativeA11yAction(id: Int, action: Int, arguments: Bundle?): Boolean
+    private external fun nativeA11yHover(action: Int, x: Float, y: Float): Boolean
     private external fun nativeBack(phase: Int, progress: Float)
 
     companion object {
