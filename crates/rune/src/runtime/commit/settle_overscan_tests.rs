@@ -938,9 +938,10 @@ fn pinned_virtual_rows_final_batch_shrink_rearms_fill_and_live_append_stays_flus
     assert!((tail_settled.rect[1] + tail_settled.rect[3] - 300.0).abs() < 0.5, "settled appended tail sits flush at viewport foot: {:?}", tail_settled.rect);
 }
 
-/// `El::virtual_overscan_paced(false)` reaches the list: wheeled the same way, it mounts at
-/// least as far ahead as the default paced list on every frame, further on some, and takes no
-/// more remounts to do it.
+/// `El::virtual_overscan_paced(false)` reaches the list: wheeled the same way, it never comes
+/// closer to its last mounted row than the default paced list does, mounts further ahead on some
+/// frames, and takes no more remounts to do it. The two refill on different frames, one a whole
+/// window at a time and one a row or two, so on one frame either may be the further.
 #[test]
 fn virtual_overscan_paced_false_refills_ahead_of_the_paced_default() {
     fn list(paced: bool) -> El {
@@ -974,14 +975,20 @@ fn virtual_overscan_paced_false_refills_ahead_of_the_paced_default() {
     assert!(unpaced.commit.virtuals.values().next().expect("the list").unpaced);
     let remounts = (paced.stats.remounts, unpaced.stats.remounts);
     let mut ahead = false;
-    for step in 0..24 {
+    let mut ends = Vec::new();
+    for _ in 0..24 {
         for rt in [&mut paced, &mut unpaced] {
             rt.wheel(160.0, 120.0, -30.0);
             rt.frame(1.0 / 120.0);
         }
-        assert!(end(&unpaced) >= end(&paced), "step {step}: {} behind {}", end(&unpaced), end(&paced));
+        ends.push((end(&paced), end(&unpaced)));
         ahead |= end(&unpaced) > end(&paced);
     }
+    // Rows mounted past the viewport's foot after each wheel, at their least.
+    let least = |pick: fn(&(usize, usize)) -> usize| {
+        ends.iter().enumerate().map(|(i, e)| pick(e) as f64 - ((i + 1) as f64 * 30.0 + 240.0) / 24.0).fold(f64::INFINITY, f64::min)
+    };
+    assert!(least(|e| e.1) >= least(|e| e.0), "the unpaced list came closer to its end: (paced, unpaced) {ends:?}");
     assert!(ahead, "the unpaced list never refilled further ahead than the paced one");
     assert!(
         unpaced.stats.remounts - remounts.1 <= paced.stats.remounts - remounts.0,

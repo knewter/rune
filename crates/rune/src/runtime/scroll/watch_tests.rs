@@ -616,7 +616,8 @@ fn the_offset_less_what_was_kept_is_how_far_the_content_moved() {
     };
     let mut kept_any = false;
     let mut heard = Vec::new();
-    for dy in [-60.0, -60.0, -150.0, -120.0, 90.0, 150.0, -30.0, 140.0, 150.0] {
+    // Down and back over rows the jump measured, then up past them, to rows still at their estimate.
+    for dy in [-60.0, -60.0, -150.0, -120.0, 90.0, 150.0, -30.0, 140.0, 150.0, 150.0, 150.0, 150.0, 150.0, 150.0] {
         let before = rows(&rt);
         let was = log.borrow().last().unwrap().0;
         log.borrow_mut().clear();

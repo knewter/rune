@@ -23,6 +23,8 @@ mod collection_tests;
 #[cfg(test)]
 mod hypertext_tests;
 #[cfg(test)]
+mod empty_field_tests;
+#[cfg(test)]
 mod long_text_tests;
 #[cfg(test)]
 mod node_tests;

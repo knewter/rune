@@ -23,7 +23,7 @@ This fork's `dev` is upstream `anomalyco/rune` `dev` plus the features Dozer nee
 5. Take upstream's `Cargo.lock` and let Cargo add what the fork's dependencies need.
 6. `cargo check` for the host, `wasm32-unknown-unknown`, `aarch64-linux-android` and `armv7-linux-androideabi`: each compiles code the others never see.
 7. Tests with `--profile test-quick` and filters for the areas resolved. The default `test` profile takes about two hours and 40 GB of memory.
-8. Record any failure that also happens on the pin before the merge as such, by running it there.
+8. Give every failure a verdict by running the same suite on the unmodified upstream commit, in its own worktree **and its own target directory**: two Rune worktrees that share one run each other's code. Without a GPU, use a software Vulkan driver, and check that a watched test really ran, because a round without a driver skips or fails for that reason alone. Repeat an unstable suite several times on both trees and compare failure rates; do not retry until one passes. See "Tests that fail beside others".
 9. Build Dozer on the candidate: its shell tests, desktop, web and phone builds, and the phone's speed against the pin.
 10. Move the fork's `dev` to the candidate.
 
@@ -36,8 +36,65 @@ This fork's `dev` is upstream `anomalyco/rune` `dev` plus the features Dozer nee
 | Android, 64-bit | Vulkan, then the CPU. **For now:** a phone whose Vulkan does not work draws on the CPU, with solid glass, and OpenGL ES may come later. Keep the window surface free of anything that would stop a host choosing its GPU API as it runs |
 | Elsewhere | As upstream |
 
+The WebGL2 renderer is `rune-gpu/src/webgl/`, feature `webgl`. The 32-bit order is still to do: until
+then a 32-bit phone looks for Vulkan first.
+
 While the CPU draws, spatial nodes stay off, as they are on the web: the CPU painter moves last
 frame's pixels when a page scrolls, and cannot with them.
+
+## Tests that fail beside others
+
+These read process-wide state that another test in the same run can change, or measure time on a
+busy machine. The code and the tests are upstream's own. Run alone, they pass.
+
+- `cross_runtime_scalar_measure_reuses_shared_cache_with_zero_shaping_allocs`: the measure cache's
+  scope includes the shared font store's mutation epoch and the lazy fonts' epoch, so a test that
+  loads a font empties the cache.
+- `fast_clean_own_runs_with_sparse_spinner_and_excludes_spinner`, and others that assert
+  `last_clean_span_fast`: the fast path needs the commit counter (`EPOCH` in `paint/state/scratch.rs`)
+  unchanged between the commit and the paint. In an app with two windows this costs a slower scan,
+  not a wrong picture.
+- `give_back_false_retires_dropped_backdrop_blur_textures_without_retained_damage`: one timing sample
+  decides whether a software driver works asynchronously, and the test then needs it still busy.
+
+`fx_backed_selection_coalescing_and_dbus_encoded_maps_preserve_results` (`rune-a11y`, feature
+`linux`) expects a menu's placeholder, which upstream's `NodeRef::placeholder` gives only for text
+fields. It cannot pass on upstream either.
+
+## WebGPU in a browser on Linux
+
+Chrome on Linux needs flags for WebGPU, and some sets of them return SwiftShader, a software
+adapter, without an error. Read `adapter.info` in every run and drop one whose `isFallbackAdapter`
+is true. Run the browser on a private Xvfb, not headless: headless Chrome 131 and Chromium 157 may
+give the real adapter, but the canvas never reaches the page, so a screenshot is white. On Xvfb both
+gave the real NVIDIA adapter and a right picture with `--use-angle=gl-egl --enable-features=Vulkan
+--enable-unsafe-webgpu --ignore-gpu-blocklist`. Headless with `--use-angle=vulkan` and those flags,
+Chrome 131's GPU process crashes in the driver on a blank page.
+
+## Fork behaviour with no upstream counterpart yet
+
+- On Linux a text field that is empty and unfocused still answers the AT-SPI `Text` interface as text
+  of no length, so a tool can read that it is empty and fill it (`rune-a11y/src/linux/node_text.rs`).
+
+## Open
+
+Upstream ships its shaders compiled for each GPU API, so a fork that edits one has to compile them
+again. The merge of 22 December 2026 edited the glass shaders (`backdrop_blur.wgsl`,
+`backdrop_composite.wgsl` and the filtered composite).
+
+- [ ] **Metal.** On a Mac, run `scripts/precompile-metal-shaders.sh --builtin-only`, put the values
+  the test prints into `METAL` (`crates/rune-render-fx/src/shader_archives.rs`), and rerun
+  `precompiled_builtin_and_windfoil_metallibs_match_rune_wgsl` and
+  `the_recorded_shaders_are_the_ones_in_the_archives`. Until then an Apple build has to
+  enable `metal-wgsl-compiler`, and the build refuses to go on without it. **No macOS or iOS app
+  ships on this fork before this is done.**
+- [ ] **DX12.** On Windows, run `scripts/precompile-dxbc-shaders.ps1`, then
+  `cargo run -p rune --example regen_dxbc`, put the values into `DX12` in the same file, and rerun
+  `checked_in_fx_tree_has_zero_stale_shaders_and_archives_are_fresh`. Until then a Windows build has
+  to enable `wgsl-compiler`, and the build refuses to go on without it. **No Windows app ships on
+  this fork before this is done.**
+
+Vulkan's are compiled anywhere, by `scripts/precompile-spv-shaders.sh`; run it with any shader edit.
 
 ## Merges so far
 

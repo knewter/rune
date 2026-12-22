@@ -643,15 +643,17 @@ impl RuntimeCore {
     /// around it. None with no selection, or before a frame has drawn the clips.
     #[doc(hidden)] pub fn selection_clip(&self) -> Option<[f32; 4]> {
         if !self.tree.built || self.paint.inh_scratch.len() != self.tree.nodes.len() { return None; }
-        let s = self.env.scale;
+        // Under a viewport that scrolls as a layer the clips are held in the layer's own space,
+        // open at the viewport's edges: `presented_clip_for` gives them in the window's.
+        let clip_of = |i: usize| self.presented_clip_for(i, self.screen_clip_of_parent(Some(i)).map(|v| v / self.env.scale), true);
         let Some(&(i, ..)) = self.selection_ranges().first() else {
             // A field's range shows inside the field, within the clips around it.
             let i = self.selected_field(&self.tree.nodes)?;
-            let [x0, y0, x1, y1] = self.screen_clip_of_parent(Some(i)).map(|v| v / s);
+            let [x0, y0, x1, y1] = clip_of(i);
             let (t, inset) = (self.drawn_edges(i), self.node_inset(self.tree.node(i)));
             return Some([x0.max(t[0] + inset[0]), y0.max(t[1]), x1.min(t[2] - inset[2]), y1.min(t[3])]);
         };
-        Some(self.screen_clip_of_parent(Some(i)).map(|v| v / s))
+        Some(clip_of(i))
     }
 
     /// Whether the selection is the focused text field's range (`Cx::selection_in_field`).

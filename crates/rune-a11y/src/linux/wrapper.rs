@@ -12,6 +12,7 @@ use crate::tree::NodeRef;
 use super::adapter::TreeAdapter;
 use super::collection::is_collection_role;
 use super::hypertext::has_links as has_hypertext_links;
+use super::node_text::is_bare_empty_field;
 use super::table::{is_table_cell, is_table_role};
 use super::wire::{
     AtspiRole, CacheNode, CoordType, DocumentEvent, Interface, InterfaceSet, NodeIdOrRoot,
@@ -359,7 +360,14 @@ impl NodeWrapper<'_> {
     }
 
     pub(crate) fn supports_editable_text(&self) -> bool {
-        self.0.is_text_input() && self.supports_text()
+        // A bare empty field has no caret or range to edit through, only `SetTextContents`, so it
+        // offers editing only where that would be taken.
+        let editable = self.0.is_text_input() && self.supports_text();
+        editable
+            && (!is_bare_empty_field(self.0)
+                || (!self.0.is_disabled()
+                    && !self.0.is_read_only()
+                    && self.0.data().supports_action(Action::SetValue)))
     }
 
     /// Expose `Hyperlink` on all `Role::Link` nodes (including href-less action links) so every
@@ -381,7 +389,8 @@ impl NodeWrapper<'_> {
     }
 
     pub(crate) fn supports_text(&self) -> bool {
-        self.0.supports_text_ranges() || long_text(self.0).is_some()
+        let laid_out = self.0.supports_text_ranges() || long_text(self.0).is_some();
+        laid_out || is_bare_empty_field(self.0)
     }
 
     pub(crate) fn supports_value(&self) -> bool {

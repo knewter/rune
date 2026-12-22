@@ -41,6 +41,8 @@ pub mod fx_wgsl;
 pub mod layer_blur;
 #[doc(hidden)]
 pub mod layers;
+#[cfg(any(test, target_vendor = "apple", target_os = "windows"))]
+mod shader_archives;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod draw_frame_fx_tests;

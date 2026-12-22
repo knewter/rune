@@ -1,4 +1,4 @@
-//! Build-time freshness checker verifying ALL 161 source-derived DXBC stage keys across
+//! Build-time freshness checker verifying ALL 163 source-derived DXBC stage keys across
 //! `rune-gpu` (`builtin_flat_dx12.dxbc` + `uber_dx12.dxbc` + `effects_dx12.dxbc`), `rune-fx` (`fx_dx12.dxbc`),
 //! `rune-light` (`light_dx12.dxbc`), `rune-media-surface` (`surface_dx12.dxbc`), and `rune-media-av` (`grade_dx12.dxbc`),
 //! plus disjoint core-vs-FX partition validation for `src/uber/pass_dxbc_hash.rs` and
@@ -313,10 +313,10 @@ pub(crate) fn check_all_dxbc_keys(
         && root.join("../rune-light").is_dir()
         && root.join("../rune-media-surface").is_dir()
         && root.join("../rune-media-av").is_dir()
-        && checked != 161
+        && checked != 163
     {
         report.messages.push(format!(
-            "DXBC freshness check verified {checked} stage entries, expected all 161"
+            "DXBC freshness check verified {checked} stage entries, expected all 163"
         ));
     }
 }
