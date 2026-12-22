@@ -38,7 +38,7 @@ impl PaintBuildCoreExt for RuntimeCore {
         let (_paint_time, _blend) = (crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Paint), crate::theme::scope(self.paint.srgb_blend));
         self.motion.landed.flush_pending();
         let s = self.env.scale;
-        if spatial::spatial_nodes_enabled() && self.paint.spatial.pure_scroll_stamp.is_some()
+        if spatial::spatial_nodes_enabled() && !self.host.renderer_kind.is_cpu() && self.paint.spatial.pure_scroll_stamp.is_some()
             && !self.paint.is_masked_snapshot_pass()
             && let Some(anim) = cold::try_spatial_pure_scroll_frame(self, s)
         { return anim; }

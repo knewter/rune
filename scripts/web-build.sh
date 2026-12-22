@@ -41,14 +41,13 @@ Options:
   --no-html              Do not generate or update index.html
   --names                Keep the wasm function-name section in release builds
   --dual-gpu, --split-webgl
-                         [deprecated] Compatibility shim emitting app and app-webgl variants
-                         with runtime loader.js selection (composable with --split). The WebGL2
-                         GPU renderer was retired; rune/webgl is a no-op alias and a single
-                         build already falls back to CpuPainter when WebGPU is unavailable.
+                         Build twice, app for WebGPU and app-webgl for a browser that has a
+                         GPU and no WebGPU, with loader.js choosing before either is
+                         downloaded (composable with --split). Either falls back to CpuPainter.
   --webgl-feature FEATURE
-                         [deprecated] Cargo feature for the app-webgl variant (default: crate
-                         webgl or rune/webgl; no-op since WebGL2 renderer retirement)
-  --webgl-lto fat|thin   [deprecated] LTO mode for the app-webgl variant (default: thin under
+                         Cargo feature for the app-webgl variant (default: the crate's webgl,
+                         or rune/webgl)
+  --webgl-lto fat|thin   LTO mode for the app-webgl variant (default: thin under
                          --split --dual-gpu)
   -h, --help             Show this help message
 EOF
@@ -340,7 +339,7 @@ write_html() {
             fi
             local wasm_probes_js
             wasm_probes_js=$(collect_inline_wasm_probes "$script_dir/web-loader.mjs" "$wasm_features_json") || return 1
-            preload_script="<script>(()=>{try{const w=typeof WebAssembly==='object'?WebAssembly:null;if(!w||typeof w.validate!=='function'||typeof w.compile!=='function'||typeof w.instantiate!=='function'||typeof w.Module!=='function')return;const h=[0,97,115,109,1,0,0,0],u=new Uint8Array(h);if(w.validate(u)!==true)return;new w.Module(u);const ps=${wasm_probes_js};if(!Array.isArray(ps))return;for(const p of ps){if(w.validate(new Uint8Array(h.concat(p)))!==true)return;}}catch{return;}let v='';try{const r=(new URLSearchParams(location.search).get('renderer')||'').trim().toLowerCase();if(r==='webgl'||r==='webgl2')v='webgl';else if(r==='webgpu')v='webgpu';}catch{}if(!v){try{if(sessionStorage.getItem('rune:gpu-fallback-webgl')==='1')v='webgl';}catch{}}if(!v){let g;try{g=navigator&&navigator.gpu;}catch{}if(!g||typeof g.requestAdapter!=='function')v='webgl';else{try{const l=localStorage.getItem('rune:last-gpu-variant');if(l==='webgl'||l==='webgpu')v=l;}catch{}if(!v)v='webgpu';}}const m=(${preload_map})[v];const d=document.head||document.documentElement;if(!m||!d)return;const add=(r,href,a)=>{const e=document.createElement('link');e.rel=r;e.href=href;if(a){e.as=a;e.crossOrigin='anonymous';}d.appendChild(e);};add('modulepreload',m.js);add('preload',m.wasm,'fetch');if(m.manifest)add('preload',m.manifest,'fetch');})();</script>"
+            preload_script="<script>(()=>{try{const w=typeof WebAssembly==='object'?WebAssembly:null;if(!w||typeof w.validate!=='function'||typeof w.compile!=='function'||typeof w.instantiate!=='function'||typeof w.Module!=='function')return;const h=[0,97,115,109,1,0,0,0],u=new Uint8Array(h);if(w.validate(u)!==true)return;new w.Module(u);const ps=${wasm_probes_js};if(!Array.isArray(ps))return;for(const p of ps){if(w.validate(new Uint8Array(h.concat(p)))!==true)return;}}catch{return;}let v='';try{const r=(new URLSearchParams(location.search).get('renderer')||'').trim().toLowerCase();if(r==='webgl'||r==='webgl2')v='webgl';else if(r==='webgpu')v='webgpu';}catch{}if(!v){try{if(sessionStorage.getItem('rune:gpu-fallback-webgl')==='1')v='webgl';}catch{}}if(!v){let g;try{g=navigator&&navigator.gpu;}catch{}if(!g||typeof g.requestAdapter!=='function')v='webgl';else{try{if(localStorage.getItem('rune:webgpu-failed')===(navigator.userAgent||'unknown'))v='webgl';else{const l=localStorage.getItem('rune:last-gpu-variant');if(l==='webgl'||l==='webgpu')v=l;}}catch{}if(!v)v='webgpu';}}const m=(${preload_map})[v];const d=document.head||document.documentElement;if(!m||!d)return;const add=(r,href,a)=>{const e=document.createElement('link');e.rel=r;e.href=href;if(a){e.as=a;e.crossOrigin='anonymous';}d.appendChild(e);};add('modulepreload',m.js);add('preload',m.wasm,'fetch');if(m.manifest)add('preload',m.manifest,'fetch');})();</script>"
             preload="${preload_links}
 ${preload_script}"
             import="import { bootRune } from './loader.js?v=${loader_hash}';"
@@ -2578,7 +2577,6 @@ PY
 
 resolved_webgl_feature=
 if $dual_gpu; then
-    echo "note: --dual-gpu is deprecated (the WebGL2 GPU renderer was retired; rune/webgl is a no-op alias). Drop --dual-gpu to ship a single build (or --split alone) with automatic CpuPainter fallback." >&2
     resolved_webgl_feature=$(resolve_webgl_feature)
     validate_dual_gpu_features "$resolved_webgl_feature" ${features[@]+"${features[@]}"}
 fi

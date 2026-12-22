@@ -92,9 +92,16 @@ fn blur_policy_matrix_covers_always_auto_disabled_and_backends() {
             Some(RenderTier::HardwareGpu),
             Some(Backend::Gl),
             false,
-            false,
+            true,
         ),
         (RendererKind::Gpu, None, Some(Backend::Gl), false, false),
+        (
+            RendererKind::Gpu,
+            Some(RenderTier::SoftwareGpu),
+            Some(Backend::Gl),
+            false,
+            false,
+        ),
         (
             RendererKind::Gpu,
             Some(RenderTier::SoftwareGpu),
@@ -428,9 +435,12 @@ fn cx_blur_allowed_tracks_only_reading_views_memos_and_regions() {
     rt.set_render_tier(Some(RenderTier::HardwareGpu));
     rt.core_mut()
         .set_gpu_adapter_info(Some(adapter(DeviceType::IntegratedGpu, Backend::Gl)));
-    assert!(!rt.blur_allowed(), "WebGL2/GL must disable blur under Auto");
+    assert!(
+        rt.blur_allowed(),
+        "WebGL2 on a hardware GPU must allow blur under Auto"
+    );
     rt.frame(1.0 / 60.0);
-    assert!(rt.find("r-off").is_some());
+    assert!(rt.find("r-on").is_some());
 
     rt.core_mut()
         .set_gpu_adapter_info(Some(adapter(DeviceType::DiscreteGpu, Backend::Metal)));

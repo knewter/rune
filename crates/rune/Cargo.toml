@@ -113,8 +113,10 @@ tt-hinting = ["text-full", "rune-text/tt-hinting"]
 # `default-features = false`), `start_runners` is a no-op, `can_wait` returns `false`, `wait`
 # returns `None`, and task work runs in 8 ms timer slices. No effect on native targets.
 jspi = ["rune-core/jspi"]
-# Deprecated no-op alias (wasm32 runs directly on WebGPU).
-webgl = []
+# Web (`wasm32`): draw with WebGL2 in place of WebGPU, for browsers with a GPU and no WebGPU. A
+# module has one or the other; `scripts/web-build.sh --dual-gpu` builds both and the page loads the
+# one its browser can run. No effect on native targets.
+webgl = ["rune-gpu/webgl", "rune-render-core?/webgl", "rune-render-fx?/webgl"]
 # Agent tooling in release builds: `--snap`, `--tree`, `--script`, `--trace`, `--strip`, `--video`,
 # `--html`, `--desktop`, `--native --trace` and the other dev flags `run` takes from the command line
 # (README, "Agent tooling"), plus auto-enabling interaction timing from a loopback

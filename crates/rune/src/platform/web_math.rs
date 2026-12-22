@@ -209,7 +209,8 @@ pub(crate) fn resolve_preferred_surface_format(
 /// only `RENDER_ATTACHMENT`. When the detached-canvas probe passed only without sampling,
 /// `allow_sampling == false` drops `TEXTURE_BINDING` (a blur then copies the frame); when it passed
 /// only without copy usages, `allow_copy_usage == false` restricts WebGPU to `RENDER_ATTACHMENT`.
-/// Any other backend is asked for no usage its `caps_usages` leaves out.
+/// WebGL2 is asked for no usage its `caps_usages` leaves out; its frame is an ordinary texture
+/// blitted to the canvas at present, which the GL backend offers to sample.
 ///
 /// A sampleable frame is read by a backdrop blur where it is drawn
 /// (`Renderer::set_backdrop_reads_target`), so no glass copies the frame.
@@ -227,7 +228,7 @@ pub(crate) fn surface_usage_with_profile(
             }
         }
     } else {
-        usage |= caps_usages & rune_gpu::TextureUsages::COPY_SRC;
+        usage |= caps_usages & (rune_gpu::TextureUsages::COPY_SRC | rune_gpu::TextureUsages::TEXTURE_BINDING);
     }
     usage
 }
@@ -283,19 +284,17 @@ pub(crate) fn adapter_options_with<'a, 'b>(
     }
 }
 
-/// Backends to attempt in order, given whether `navigator.gpu` is exposed and whether the
-/// `webgl` cargo feature is enabled.
+/// The backends this module can try, given whether `navigator.gpu` is exposed and whether it was
+/// built with the `webgl` cargo feature: that feature puts WebGL2 in WebGPU's place, so a module
+/// has one of them. Which module a browser gets is the loader's choice (`--dual-gpu`).
 ///
 /// When `navigator.gpu` is absent (insecure origin, WebGPU disabled by flag while
 /// `canvas.getContext("webgpu")` still exists, or a browser without WebGPU), WebGPU is skipped
-/// so the canvas is never locked to a `"webgpu"` context before WebGL2 runs. When `navigator.gpu`
-/// is present, WebGPU probes for an adapter and device before creating a canvas surface, leaving
-/// the canvas free for WebGL2 if either fails.
+/// so the canvas is never locked to a `"webgpu"` context nothing can use.
 pub(crate) fn backend_order(has_navigator_gpu: bool, webgl_enabled: bool) -> &'static [WebBackend] {
     match (has_navigator_gpu, webgl_enabled) {
-        (true, true) => &[WebBackend::WebGpu, WebBackend::WebGl2],
+        (_, true) => &[WebBackend::WebGl2],
         (true, false) => &[WebBackend::WebGpu],
-        (false, true) => &[WebBackend::WebGl2],
         (false, false) => &[],
     }
 }

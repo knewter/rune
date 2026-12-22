@@ -24,6 +24,7 @@ fn has_global_ctor(name: &str) -> bool {
 }
 
 impl ExternalImageSource {
+    #[cfg(not(feature = "webgl"))]
     pub(super) fn as_js_value(&self) -> &JsValue {
         match self {
             Self::VideoFrame(v) => v.as_ref(),

@@ -939,3 +939,41 @@ fn loop_spatial_patch_handles_scrolled_empty_revert_and_fail_closed() {
         assert_eq!(rt.core().paint.spatial.last_damage_gen, 0);
     });
 }
+
+/// While the CPU draws, a scroll moves last frame's pixels and paints only what came into view.
+/// It cannot with spatial nodes, which are on by default everywhere but the web.
+#[test]
+fn a_scroll_on_the_cpu_renderer_moves_pixels_instead_of_painting_the_page_again() {
+    with_spatial_nodes_enabled(true, || {
+        fn view(_: &(), _: &mut Cx<()>) -> El {
+            col().key("page").size(480.0, 640.0).scroll(ScrollSpec::default()).children((0..60).map(|i| {
+                el().size(480.0, 32.0).shrink_by(0.0).fill(palette(i)).child(el().size(60.0 + 5.0 * i as f32, 9.0).fill(palette(i + 3)))
+            }))
+        }
+        let (w, h) = (480u32, 640u32);
+        let mut rt = Runtime::new((), view, (w as f32, h as f32), Env::new(true, 1.0));
+        rt.core_mut().set_renderer_kind(crate::RendererKind::Cpu);
+        rt.frame(0.0);
+        let mut painter = cpu_boot::CpuPainter::new(1);
+        let mut kept = vec![0u8; (w * h * 4) as usize];
+        let paint = |rt: &Runtime<()>, painter: &mut cpu_boot::CpuPainter, kept: &mut [u8]| {
+            let core = rt.core();
+            let scene = Scene::new(&core.instances, &core.text.atlas, &core.images, (w, h), CLEAR)
+                .srgb_blend(core.srgb_blend())
+                .fade_stops(core.fade_stops())
+                .spatial_nodes(core.spatial_nodes());
+            painter.paint(&scene, &mut Target::new(kept, w, h)).expect("the CPU paints it")
+        };
+        paint(&rt, &mut painter, &mut kept);
+        let page = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("page")).expect("page").id;
+        for step in 1..=3 {
+            rt.core_mut().scroll.scrolls.get_mut(&page).expect("scroll state").offset = f64::from(step) * 24.0;
+            rt.core_mut().invalidate();
+            rt.frame(1.0 / 60.0);
+            let painted = paint(&rt, &mut painter, &mut kept);
+            assert!(painted.scrolled.is_some(), "scroll {step} painted the page again");
+            assert!(painted.dirty_tiles * 3 < painted.tiles, "scroll {step} painted {} of {} tiles", painted.dirty_tiles, painted.tiles);
+            assert_pixels_eq(&kept, &render_cpu(&rt, w, h), w, "scrolled page");
+        }
+    });
+}

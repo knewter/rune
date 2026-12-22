@@ -161,7 +161,8 @@ impl RenderTier {
 /// assert!(BlurPolicy::Auto.allows(RendererKind::Gpu, Some(RenderTier::HardwareGpu), Some(Backend::Metal), false));
 /// assert!(!BlurPolicy::Auto.allows(RendererKind::Cpu, None, None, false));
 /// assert!(!BlurPolicy::Auto.allows(RendererKind::Gpu, Some(RenderTier::SoftwareGpu), Some(Backend::Vulkan), false));
-/// assert!(!BlurPolicy::Auto.allows(RendererKind::Gpu, Some(RenderTier::HardwareGpu), Some(Backend::Gl), false));
+/// assert!(BlurPolicy::Auto.allows(RendererKind::Gpu, Some(RenderTier::HardwareGpu), Some(Backend::Gl), false));
+/// assert!(!BlurPolicy::Auto.allows(RendererKind::Gpu, None, Some(Backend::Gl), false));
 /// assert!(!BlurPolicy::Auto.allows(RendererKind::Gpu, Some(RenderTier::HardwareGpu), Some(Backend::Dx12), true));
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -173,10 +174,12 @@ pub enum BlurPolicy {
     #[default]
     Always,
     /// Automatically disable blur passes on CPU rendering (`RendererKind::Cpu`), software
-    /// rendering tiers (`RenderTier::SoftwareCpu` / `RenderTier::SoftwareGpu`), WebGL2/GL
-    /// (`Backend::Gl`), and when OS Reduce Transparency is active.
+    /// rendering tiers (`RenderTier::SoftwareCpu` / `RenderTier::SoftwareGpu`), and when OS
+    /// Reduce Transparency is active.
     ///
-    /// Native hardware GPU backends (DX12, Metal, Vulkan) and WebGPU remain enabled.
+    /// Hardware GPU backends (DX12, Metal, Vulkan) and WebGPU remain enabled, and WebGL2/GL
+    /// (`Backend::Gl`) once its tier is known to be hardware: a browser with a GPU and no WebGPU
+    /// blurs as quickly as one with it, and a software GL is common enough not to assume.
     Auto,
     /// Unconditionally disable blur passes.
     Disabled,
@@ -205,7 +208,8 @@ impl BlurPolicy {
                 !reduced_transparency
                     && !renderer_kind.is_cpu()
                     && hardware_tier
-                    && !matches!(backend, Some(Backend::Gl))
+                    && (!matches!(backend, Some(Backend::Gl))
+                        || matches!(render_tier, Some(RenderTier::HardwareGpu)))
             }
         }
     }

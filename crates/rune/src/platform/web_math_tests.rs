@@ -143,6 +143,16 @@ fn web_surfaces_keep_sampling_so_a_backdrop_blur_reads_the_frame_in_place() {
         surface_usage(TextureUsages::RENDER_ATTACHMENT, Backend::BrowserWebGpu).contains(TextureUsages::TEXTURE_BINDING),
         "a WebGPU canvas is asked for sampling",
     );
+    let sampled = TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING;
+    assert!(
+        surface_usage(sampled, Backend::Gl).contains(TextureUsages::TEXTURE_BINDING),
+        "WebGL2 keeps the sampling its frame texture offers",
+    );
+    assert_eq!(
+        surface_usage(TextureUsages::RENDER_ATTACHMENT, Backend::Gl),
+        TextureUsages::RENDER_ATTACHMENT,
+        "and asks for none it does not offer",
+    );
 }
 
 /// A WebGPU canvas is asked for sampling only where the probe configured one with it: a canvas
@@ -169,7 +179,7 @@ fn only_non_webgpu_backends_need_device_polling() {
 
 #[test]
 fn backend_order_skips_webgpu_when_navigator_gpu_is_absent() {
-    assert_eq!(backend_order(true, true), &[WebBackend::WebGpu, WebBackend::WebGl2]);
+    assert_eq!(backend_order(true, true), &[WebBackend::WebGl2], "a WebGL2 module has no WebGPU in it");
     assert_eq!(backend_order(true, false), &[WebBackend::WebGpu]);
     assert_eq!(backend_order(false, true), &[WebBackend::WebGl2]);
     assert_eq!(backend_order(false, false), &[]);

@@ -2661,7 +2661,6 @@ PY
             { cwd: ws.dir, env: cleanEnv, encoding: 'utf8' },
         );
         assert.equal(buildRes.status, 0, buildRes.stderr);
-        assert.match(buildRes.stderr, /--dual-gpu is deprecated/);
         const jsonOut = buildRes.stdout;
 
         // 1. Default --webgl-lto is thin under --split --dual-gpu while WebGPU stays fat.
@@ -4150,12 +4149,12 @@ PY
     }
 });
 
-test('--help marks --dual-gpu flags deprecated, --dual-gpu warns on stderr, and inline preload script matches predictGpuVariant', async () => {
-    const { LAST_VARIANT_STORAGE_KEY, FALLBACK_STORAGE_KEY, predictGpuVariant } = await import('./web-loader.mjs');
+test('--help describes --dual-gpu, it builds without a warning, and the inline preload script matches predictGpuVariant', async () => {
+    const { LAST_VARIANT_STORAGE_KEY, FALLBACK_STORAGE_KEY, WEBGPU_FAILED_KEY, predictGpuVariant } = await import('./web-loader.mjs');
     const help = execFileSync('bash', [SCRIPT, '--help'], { encoding: 'utf8' });
-    assert.match(help, /--dual-gpu, --split-webgl\r?\n\s+\[deprecated\]/);
-    assert.match(help, /--webgl-feature FEATURE\r?\n\s+\[deprecated\]/);
-    assert.match(help, /--webgl-lto fat\|thin\s+\[deprecated\]/);
+    assert.match(help, /--dual-gpu, --split-webgl\r?\n\s+Build twice/);
+    assert.match(help, /--webgl-feature FEATURE\r?\n\s+Cargo feature/);
+    assert.match(help, /--webgl-lto fat\|thin\s+LTO mode/);
 
     const ws = makeStubWorkspace();
     try {
@@ -4165,8 +4164,7 @@ test('--help marks --dual-gpu flags deprecated, --dual-gpu warns on stderr, and 
             encoding: 'utf8',
         });
         assert.equal(res.status, 0, res.stderr);
-        assert.match(res.stderr, /--dual-gpu is deprecated/);
-        assert.doesNotMatch(res.stdout, /deprecated/i);
+        assert.doesNotMatch(res.stderr + res.stdout, /deprecated/i);
 
         const loaderHash = sha256_16(join(ws.out, 'loader.js'));
         const gpuJs = sha256_16(join(ws.out, 'app.js'));
@@ -4278,6 +4276,9 @@ test('--help marks --dual-gpu flags deprecated, --dual-gpu warns on stderr, and 
             { search: '', navigator: gpuNav, session: {}, local: { [LAST_VARIANT_STORAGE_KEY]: 'webgpu' } },
             { search: '', navigator: gpuNav, session: {}, local: {} },
             { search: '', navigator: gpuNav, session: {}, local: { [LAST_VARIANT_STORAGE_KEY]: 'bogus' } },
+            { search: '', navigator: { ...gpuNav, userAgent: 'B/1' }, session: {}, local: { [WEBGPU_FAILED_KEY]: 'B/1', [LAST_VARIANT_STORAGE_KEY]: 'webgpu' } },
+            { search: '', navigator: { ...gpuNav, userAgent: 'B/2' }, session: {}, local: { [WEBGPU_FAILED_KEY]: 'B/1', [LAST_VARIANT_STORAGE_KEY]: 'webgpu' } },
+            { search: '?renderer=webgpu', navigator: { ...gpuNav, userAgent: 'B/1' }, session: {}, local: { [WEBGPU_FAILED_KEY]: 'B/1' } },
             { search: '', navigator: gpuNav, throwing: true },
         ];
         for (const c of cases) {
@@ -4349,14 +4350,13 @@ test('--help marks --dual-gpu flags deprecated, --dual-gpu warns on stderr, and 
         writeFileSync(join(ws.dir, 'bin', 'cargo'), origCargo);
         chmodSync(join(ws.dir, 'bin', 'cargo'), 0o755);
 
-        // --report-json stdout stays pure JSON even with the deprecation note on stderr.
+        // --report-json stdout stays pure JSON.
         const jsonRes = spawnSync('bash', [SCRIPT, 'demo', '--dual-gpu', '--report-json', '--no-html', '--out', ws.out], {
             cwd: ws.dir,
             env: ws.env,
             encoding: 'utf8',
         });
         assert.equal(jsonRes.status, 0, jsonRes.stderr);
-        assert.match(jsonRes.stderr, /--dual-gpu is deprecated/);
         assert.doesNotThrow(() => JSON.parse(jsonRes.stdout));
     } finally {
         rmSync(ws.dir, { recursive: true, force: true });

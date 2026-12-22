@@ -409,24 +409,27 @@ pub(super) enum WebGlWarm {
 }
 
 #[cfg(feature = "webgl")]
-fn supports_parallel_compile(_device: &rune_gpu::Device) -> bool {
-    false
+fn supports_parallel_compile(device: &rune_gpu::Device) -> bool {
+    device.supports_parallel_shader_compile()
 }
 
 #[cfg(feature = "webgl")]
-fn set_defer_links(_device: &rune_gpu::Device, _defer: bool) {}
-
-#[cfg(feature = "webgl")]
-fn pending_links(_device: &rune_gpu::Device) -> usize {
-    0
+fn set_defer_links(device: &rune_gpu::Device, defer: bool) {
+    device.set_defer_program_links(defer);
 }
 
 #[cfg(feature = "webgl")]
-fn poll_links(_device: &rune_gpu::Device) -> super::super::gl_links::LinkPollOutcome {
+fn pending_links(device: &rune_gpu::Device) -> usize {
+    device.pending_deferred_links()
+}
+
+#[cfg(feature = "webgl")]
+fn poll_links(device: &rune_gpu::Device) -> super::super::gl_links::LinkPollOutcome {
+    let links = device.poll_deferred_links();
     super::super::gl_links::LinkPollOutcome {
-        pending: 0,
-        error: None,
-        context_lost: false,
+        pending: links.pending,
+        error: links.error,
+        context_lost: links.context_lost,
     }
 }
 

@@ -51,7 +51,10 @@ direct-vulkan = []
 direct-webgpu = []
 gles = []
 metal-ray-query = []
-webgl = []
+# `wasm32` only: WebGL2 through `wgpu` in place of the browser's WebGPU, for a second module that
+# browsers with a GPU and no WebGPU download instead (`scripts/web-build.sh --dual-gpu`). No effect
+# on other platforms.
+webgl = ["dep:wgpu"]
 wgpu-metal-fallback = []
 wgpu-webgpu = []
 
@@ -65,7 +68,9 @@ rune-core = { workspace = true }
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true }
 wasm-bindgen = { workspace = true }
+wgpu = { workspace = true, optional = true, features = ["std", "webgl", "wgsl"] }
 web-sys = { workspace = true, features = [
+    "console",
     "DomException",
     "Event",
     "EventTarget",

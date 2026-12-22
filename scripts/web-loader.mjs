@@ -6,6 +6,9 @@
 export const FALLBACK_STORAGE_KEY = 'rune:gpu-fallback-webgl';
 export const FALLBACK_ATTEMPTED_KEY = 'rune:gpu-fallback-webgl-attempted';
 export const LAST_VARIANT_STORAGE_KEY = 'rune:last-gpu-variant';
+// The browser (its user agent) whose WebGPU gave an adapter here and then failed to start. While it
+// names this browser the WebGL2 build is chosen outright, so only one visit downloads both.
+export const WEBGPU_FAILED_KEY = 'rune:webgpu-failed';
 export const FORCE_WEBGL_GLOBAL = '__runeForceWebGL';
 export const WEBGPU_READY_GLOBAL = '__runeWebGpuReady';
 export const SPLIT_FALLBACK_STAGES = Object.freeze(['init', 'shader', 'handover_timeout', 'device_lost']);
@@ -257,6 +260,36 @@ function rememberGpuVariant(variant, options) {
     }
 }
 
+function browserId(options) {
+    const nav = options?.navigator !== undefined ? options.navigator : globalThis.navigator;
+    return typeof nav?.userAgent === 'string' && nav.userAgent ? nav.userAgent : 'unknown';
+}
+
+/** Whether this browser's WebGPU already failed to start on this origin. An update is a new browser. */
+export function webGpuFailedBefore(options = {}) {
+    try {
+        return safeLocalStorage(options)?.getItem(WEBGPU_FAILED_KEY) === browserId(options);
+    } catch {
+        return false;
+    }
+}
+
+function rememberWebGpuFailure(options) {
+    try {
+        safeLocalStorage(options)?.setItem(WEBGPU_FAILED_KEY, browserId(options));
+    } catch {
+        // Ignore storage errors (e.g. restricted private browsing contexts or quota).
+    }
+}
+
+function forgetWebGpuFailure(options) {
+    try {
+        safeLocalStorage(options)?.removeItem?.(WEBGPU_FAILED_KEY);
+    } catch {
+        // Ignore storage errors (e.g. restricted private browsing contexts).
+    }
+}
+
 function resolveGlobal(options) {
     const target = options.global !== undefined ? options.global : globalThis;
     return target && typeof target === 'object' ? target : null;
@@ -335,8 +368,9 @@ function parseRendererOverride(search) {
  * 1. Explicit `?renderer=webgl` / `?renderer=webgl2` / `?renderer=webgpu` query override.
  * 2. One-shot `sessionStorage` fallback marker (`FALLBACK_STORAGE_KEY === '1'`) -> `'webgl'`.
  * 3. Absent `navigator.gpu` or `requestAdapter` -> `'webgl'`.
- * 4. Remembered `localStorage` variant (`LAST_VARIANT_STORAGE_KEY` `'webgl'` or `'webgpu'`).
- * 5. Default when `navigator.gpu.requestAdapter` is available -> `'webgpu'`.
+ * 4. This browser's WebGPU failed to start here before (`WEBGPU_FAILED_KEY`) -> `'webgl'`.
+ * 5. Remembered `localStorage` variant (`LAST_VARIANT_STORAGE_KEY` `'webgl'` or `'webgpu'`).
+ * 6. Default when `navigator.gpu.requestAdapter` is available -> `'webgpu'`.
  */
 export function predictGpuVariant(options = {}) {
     const nav = options.navigator !== undefined ? options.navigator : globalThis.navigator;
@@ -357,6 +391,7 @@ export function predictGpuVariant(options = {}) {
     if (!gpu || typeof gpu.requestAdapter !== 'function') {
         return 'webgl';
     }
+    if (webGpuFailedBefore(options)) return 'webgl';
 
     const ls = safeLocalStorage(options);
     try {
@@ -378,7 +413,9 @@ export function predictGpuVariant(options = {}) {
  * Precedence:
  * 1. Explicit `?renderer=webgl` / `?renderer=webgl2` / `?renderer=webgpu` query override.
  * 2. One-shot `sessionStorage` fallback marker written after a `runegpufallback` (`init`) reload.
- * 3. Runtime WebGPU probe (`navigator.gpu && await navigator.gpu.requestAdapter()`).
+ * 3. This browser's WebGPU failed to start here before (`WEBGPU_FAILED_KEY`); an adapter alone does
+ *    not show that it works, so it is not asked again until the browser changes.
+ * 4. Runtime WebGPU probe (`navigator.gpu && await navigator.gpu.requestAdapter()`).
  */
 export async function selectGpuVariant(options = {}) {
     const nav = options.navigator !== undefined ? options.navigator : globalThis.navigator;
@@ -389,6 +426,7 @@ export async function selectGpuVariant(options = {}) {
     if (override) {
         if (override === 'webgpu') {
             clearFallbackMarkers(storage);
+            forgetWebGpuFailure(options);
         }
         return { variant: override, reason: 'query-override' };
     }
@@ -407,6 +445,10 @@ export async function selectGpuVariant(options = {}) {
     if (!gpu || typeof gpu.requestAdapter !== 'function') {
         rememberGpuVariant('webgl', options);
         return { variant: 'webgl', reason: 'no-navigator-gpu' };
+    }
+    if (webGpuFailedBefore(options)) {
+        rememberGpuVariant('webgl', options);
+        return { variant: 'webgl', reason: 'webgpu-failed-before' };
     }
 
     try {
@@ -488,6 +530,8 @@ export function attachInitFallbackReload(options = {}) {
             return;
         }
         rememberGpuVariant('webgl', options);
+        // A device lost after it worked says nothing about the next visit.
+        if (event.detail.stage !== 'device_lost') rememberWebGpuFailure(options);
         options.onFallback?.(event);
         event.preventDefault?.();
         loc.reload();
@@ -764,6 +808,7 @@ export async function bootRune(options = {}) {
         const onReady = () => {
             if (fallbackTriggered) return;
             clearFallbackMarkers(storage);
+            forgetWebGpuFailure(options);
             rememberGpuVariant('webgpu', options);
             detachReadyHook?.();
             options.onWebGpuReady?.();
@@ -811,6 +856,7 @@ export async function bootRune(options = {}) {
                 }
                 if (canReload) {
                     rememberGpuVariant('webgl', options);
+                    rememberWebGpuFailure(options);
                     options.onFallback?.({
                         type: 'runegpufallback',
                         detail: { stage: 'init', reason: String(primaryError?.message ?? primaryError) },
@@ -829,6 +875,7 @@ export async function bootRune(options = {}) {
         }
         const loaded = await loadVariant('webgl', options);
         rememberGpuVariant('webgl', options);
+        rememberWebGpuFailure(options);
         return { variant: 'webgl', reason: 'webgpu-init-error', error: primaryError, paths: loaded.paths };
     }
 }

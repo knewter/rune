@@ -178,16 +178,58 @@ async fn try_webgpu_inner(
     Ok((gpu, surface))
 }
 
-/// Deprecated WebGL2 fallback entrypoint (retired alongside `wgpu-hal/gles`; browser GPU rendering
-/// now requires WebGPU, falling back cleanly to 2D Canvas `CpuPainter` when unavailable).
+/// Takes `canvas`'s WebGL2 context and the device behind it. The context comes first, because it
+/// is where WebGL2's adapter is found: after this the canvas can hold nothing but WebGL2, and the
+/// CPU draws on another.
 #[cfg(feature = "webgl")]
 pub(super) async fn try_webgl2(
-    _canvas: &web_sys::HtmlCanvasElement,
-    _features: rune_gpu::Features,
-    _quitting: &std::sync::atomic::AtomicBool,
-    _reject_software: bool,
+    canvas: &web_sys::HtmlCanvasElement,
+    features: rune_gpu::Features,
+    quitting: &std::sync::atomic::AtomicBool,
+    reject_software: bool,
 ) -> Result<(Gpu, rune_gpu::Surface<'static>), String> {
-    Err("WebGL2 backend was retired; WebGPU is required".into())
+    use std::sync::atomic::Ordering;
+    let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = rune_gpu::Backends::GL;
+    let instance = rune_gpu::Instance::new(descriptor);
+    let surface = instance
+        .create_surface(rune_gpu::SurfaceTarget::Canvas(canvas.clone()))
+        .map_err(|e| e.to_string())?;
+    super::yield_turn().await;
+    if quitting.load(Ordering::Acquire) {
+        return Err("app quit".into());
+    }
+    let adapter = instance
+        .request_adapter(&super::web_math::adapter_options(Some(&surface)))
+        .await
+        .map_err(|e| e.to_string())?;
+    super::web_math::gpu_recovery::check_adapter(&adapter.get_info(), reject_software)?;
+    super::yield_turn().await;
+    if quitting.load(Ordering::Acquire) {
+        return Err("app quit".into());
+    }
+    let optional_features = features
+        | rune_gpu::Features::TEXTURE_COMPRESSION_BC
+        | rune_gpu::Features::TEXTURE_COMPRESSION_ASTC;
+    let (required_features, experimental_features) =
+        crate::gpu::experimental::resolve(adapter.features(), optional_features);
+    let required_limits = Gpu::webgl2_required_limits_for(&adapter.limits(), required_features);
+    let (device, queue) = adapter
+        .request_device(&rune_gpu::DeviceDescriptor {
+            label: Some("rune web"),
+            required_features,
+            required_limits,
+            experimental_features,
+            memory_hints: Default::default(),
+            trace: Default::default(),
+        })
+        .await
+        .map_err(|e| format!("GPU device: {e}"))?;
+    if quitting.load(Ordering::Acquire) {
+        device.destroy();
+        return Err("app quit".into());
+    }
+    Ok((Gpu::from_device(instance, adapter, device, queue), surface))
 }
 
 /// Acquires a browser GPU backend in priority order behind a `wasm32`-only `!Send`
@@ -223,18 +265,9 @@ async fn gpu_inner(
             super::web_math::WebBackend::WebGl2 => {
                 #[cfg(feature = "webgl")]
                 {
-                    if webgpu_err.is_some() {
-                        super::yield_turn().await;
-                        if quitting.load(std::sync::atomic::Ordering::Acquire) {
-                            return Err("app quit".into());
-                        }
-                    }
                     match try_webgl2(&canvas, features, quitting, reject_software).await {
                         Ok(pair) => return Ok(pair),
-                        Err(gl_err) => {
-                            let webgpu = webgpu_err.as_deref().unwrap_or("navigator.gpu unavailable");
-                            return Err(format!("WebGPU ({webgpu}) and WebGL2 ({gl_err}) unavailable"));
-                        }
+                        Err(why) => return Err(format!("WebGL2 unavailable: {why}")),
                     }
                 }
             }

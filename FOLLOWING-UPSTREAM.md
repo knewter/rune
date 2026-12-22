@@ -27,6 +27,18 @@ This fork's `dev` is upstream `anomalyco/rune` `dev` plus the features Dozer nee
 9. Build Dozer on the candidate: its shell tests, desktop, web and phone builds, and the phone's speed against the pin.
 10. Move the fork's `dev` to the candidate.
 
+## Which renderer draws
+
+| Where | Order |
+| --- | --- |
+| Web | WebGPU, then WebGL2 on a real GPU, then the CPU. The WebGL2 renderer is a second wasm module: a browser with WebGPU never downloads it |
+| Android, 32-bit | OpenGL ES, then the CPU |
+| Android, 64-bit | Vulkan, then the CPU. **For now:** a phone whose Vulkan does not work draws on the CPU, with solid glass, and OpenGL ES may come later. Keep the window surface free of anything that would stop a host choosing its GPU API as it runs |
+| Elsewhere | As upstream |
+
+While the CPU draws, spatial nodes stay off, as they are on the web: the CPU painter moves last
+frame's pixels when a page scrolls, and cannot with them.
+
 ## Merges so far
 
 | Date | Upstream | Notes |
@@ -34,6 +46,6 @@ This fork's `dev` is upstream `anomalyco/rune` `dev` plus the features Dozer nee
 | 28 November 2026 | `15041b21` | `rune` split into crates; upstream's own Android host |
 | 12 December 2026 | `770052b78` | Many fork features became upstream's |
 | 14 December 2026 | `51ec9b68f` | |
-| 22 December 2026 | `c0af9d08e` | Candidate. Upstream dropped wgpu, winit, Parley and AccessKit for its own code, and with wgpu every OpenGL and WebGL2 renderer. The fork carries none: without a usable GPU, Rune draws on its CPU renderer |
+| 22 December 2026 | `c0af9d08e` | Candidate. Upstream dropped wgpu, winit, Parley and AccessKit for its own code, and with wgpu every OpenGL and WebGL2 renderer. The fork keeps its own; see "Which renderer draws" |
 
 Each merge commit's message is its ledger.

@@ -10,6 +10,7 @@ import {
     LAST_VARIANT_STORAGE_KEY,
     MVP_WASM_BYTES,
     WASM_FEATURE_PROBES,
+    WEBGPU_FAILED_KEY,
     WEBGPU_READY_GLOBAL,
     WasmUnsupportedError,
     attachInitFallbackReload,
@@ -295,6 +296,52 @@ test('runegpufallback at init triggers a one-shot sessionStorage reload into Web
     assert.equal(next.reason, 'fallback-reload');
     assert.equal(probed, false);
     assert.equal(storage.getItem(FALLBACK_STORAGE_KEY), null);
+});
+
+test('WebGPU that gave an adapter and failed to start is downloaded once per browser, not once per visit', async () => {
+    const local = makeMemoryStorage();
+    const visit = async (userAgent, { session = makeMemoryStorage(), search = '' } = {}) => {
+        const imported = [];
+        let probes = 0;
+        const res = await bootRune({
+            navigator: { userAgent, gpu: { async requestAdapter() { probes += 1; return {}; } } },
+            search,
+            storage: session,
+            localStorage: local,
+            eventTarget: makeEventTarget(),
+            importModule: async (specifier) => {
+                imported.push(specifier);
+                return { default: async () => { if (specifier === './app.js') throw new Error('no device'); } };
+            },
+        }).catch((error) => ({ error }));
+        return { variant: res.variant, reason: res.reason, imported, probes };
+    };
+    assert.deepEqual(await visit('B/1'), { variant: 'webgl', reason: 'webgpu-init-error', imported: ['./app.js', './app-webgl.js'], probes: 1 });
+    // A new tab and a new session: straight to WebGL2, with nothing asked of WebGPU.
+    assert.deepEqual(await visit('B/1'), { variant: 'webgl', reason: 'webgpu-failed-before', imported: ['./app-webgl.js'], probes: 0 });
+    // The browser was updated: WebGPU is tried again, once.
+    assert.deepEqual((await visit('B/2')).imported, ['./app.js', './app-webgl.js']);
+    assert.deepEqual((await visit('B/2')).imported, ['./app-webgl.js']);
+    // Asking for WebGPU by name forgets the failure.
+    await visit('B/2', { search: '?renderer=webgpu' });
+    assert.equal(local.getItem(WEBGPU_FAILED_KEY), null);
+});
+
+test('a reload after WebGPU fails to start is remembered, and a device lost while running is not', async () => {
+    for (const [stage, remembered] of [['init', 'B/1'], ['shader', 'B/1'], ['handover_timeout', 'B/1'], ['device_lost', null]]) {
+        const local = makeMemoryStorage();
+        const target = makeEventTarget();
+        attachInitFallbackReload({
+            eventTarget: target,
+            location: { reload() {} },
+            storage: makeMemoryStorage(),
+            localStorage: local,
+            navigator: { userAgent: 'B/1' },
+            stages: ['init', 'shader', 'handover_timeout', 'device_lost'],
+        });
+        target.dispatch('runegpufallback', { stage });
+        assert.equal(local.getItem(WEBGPU_FAILED_KEY), remembered, stage);
+    }
 });
 
 test('variantPaths formats baseUrl, cacheBust, and versions cleanly with cacheBust precedence', () => {

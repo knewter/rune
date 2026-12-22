@@ -97,7 +97,9 @@ pub mod vulkan;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[doc(hidden)]
 pub use crate::vulkan::vk_ffi as vk;
-#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "webgl"))]
+pub mod webgl;
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", not(feature = "webgl")), test))]
 pub mod webgpu;
 #[cfg(test)]
 mod spv_stage_tests;
@@ -142,10 +144,14 @@ pub use dx12::exports::*;
 pub use vulkan::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, TextureDescriptor};
 #[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop")))]
 pub use vulkan::exports::*;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "webgl")))]
 pub use webgpu::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, TextureDescriptor};
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "webgl")))]
 pub use webgpu::exports::*;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "webgl"))]
+pub use webgl::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, TextureDescriptor};
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "webgl"))]
+pub use webgl::exports::*;
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "test-gpu-noop", all(target_vendor = "apple", not(feature = "metal-backend")), not(any(target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android")))))]
 pub use noop::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, TextureDescriptor};
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "test-gpu-noop", all(target_vendor = "apple", not(feature = "metal-backend")), not(any(target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android")))))]
