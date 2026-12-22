@@ -65,8 +65,10 @@ fields. It cannot pass on upstream either.
 
 Chrome on Linux needs flags for WebGPU, and some sets of them return SwiftShader, a software
 adapter, without an error. Read `adapter.info` in every run and drop one whose `isFallbackAdapter`
-is true. Chromium 157, headless, on an NVIDIA GPU, gave the real one with `--use-angle=gl-egl
---enable-features=Vulkan --enable-unsafe-webgpu --ignore-gpu-blocklist`. With `--use-angle=vulkan`,
+is true. Run the browser on a private Xvfb, not headless: headless Chrome 131 and Chromium 157 may
+give the real adapter, but the canvas never reaches the page, so a screenshot is white. On Xvfb both
+gave the real NVIDIA adapter and a right picture with `--use-angle=gl-egl --enable-features=Vulkan
+--enable-unsafe-webgpu --ignore-gpu-blocklist`. Headless with `--use-angle=vulkan` and those flags,
 Chrome 131's GPU process crashes in the driver on a blank page.
 
 ## Fork behaviour with no upstream counterpart yet
