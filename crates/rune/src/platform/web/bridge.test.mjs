@@ -12236,3 +12236,17 @@ test('browserShortcut covers macOS/non-macOS browser chords, Emacs Ctrl separati
         bridge.destroy(mac.h);
     }
 });
+
+test('focusA11y tells of a read-only text box through the canvas, which has the focus', () => {
+    const { h } = setup();
+    bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Message', ro: true, ml: true, v: 'words not sent' }));
+    const proxy = h.focusProxies[h.focusTurn];
+    assert.equal(h.canvas.getAttribute('aria-activedescendant'), proxy.id);
+    assert.equal(proxy.getAttribute('role'), 'textbox');
+    assert.equal(proxy.getAttribute('aria-label'), 'Message');
+    assert.equal(proxy.getAttribute('aria-readonly'), 'true');
+    // Taking text again, the page's own field is the one control.
+    bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Message', ml: true }));
+    assert.equal(h.canvas.getAttribute('aria-activedescendant'), null);
+    bridge.destroy(h);
+});
