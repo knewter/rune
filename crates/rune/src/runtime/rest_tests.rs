@@ -30,7 +30,7 @@ fn runtime_rest_shrinks_retained_tables_prunes_exited_paths_and_preserves_paint_
     rt.a11y_activate("Test");
     rt.frame(0.0);
     let _ = rt.a11y_update();
-    assert!(rt.tree.nodes.len() > 1500);
+    assert!(rt.tree.live_len() > 1500);
     assert!(rt.tree.path_ids.len() > 1500);
 
     // Switch to the small start page and let exits finish.
@@ -41,12 +41,12 @@ fn runtime_rest_shrinks_retained_tables_prunes_exited_paths_and_preserves_paint_
         }
     }
     let _ = rt.a11y_update();
-    assert!(rt.tree.nodes.len() < 10);
+    assert!(rt.tree.live_len() < 10);
 
     rt.rest();
     assert!(rt.tree.path_ids.len() <= 16, "exited paths pruned: {}", rt.tree.path_ids.len());
-    assert!(rt.tree.nodes.capacity() <= 128, "nodes capacity shrank: {}", rt.tree.nodes.capacity());
-    assert!(rt.tree.spare_nodes.capacity() <= 128, "spare_nodes shrank: {}", rt.tree.spare_nodes.capacity());
+    assert!(rt.tree.slots_capacity_for_test() <= 128, "nodes capacity shrank: {}", rt.tree.slots_capacity_for_test());
+    assert!(rt.commit.spare_tree.is_none(), "spare_tree freed on rest");
     assert!(rt.paint.inh_scratch.capacity() <= 128, "inh_scratch shrank: {}", rt.paint.inh_scratch.capacity());
     assert!(rt.text.cached_layout_count() <= 2, "only start-page layout kept: {}", rt.text.cached_layout_count());
 
@@ -400,7 +400,7 @@ fn hidden_rest_drops_pill_inline_image_closures_across_tree_spare_memo_and_virtu
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    // Unmount `spare_px` in a second commit so its old `Node` lands in `spare_nodes`, then drop all on hide+rest.
+    // Unmount `spare_px` in a second commit so its old `Node` is replaced and retired, then drop all on hide+rest.
     rt.update(|s, tx| {
         s.spare_px = None;
         s.tick += 1;
@@ -436,8 +436,8 @@ fn rest_shrinks_motion_and_paint_collections_and_prunes_dead_entries() {
     });
     rt.frame(1.0 / 60.0);
 
-    let live_id = rt.tree.nodes[0].id;
-    let live_path = rt.tree.nodes[0].path.clone();
+    let live_id = rt.tree.node(0).id;
+    let live_path = rt.tree.node(0).path.clone();
     rt.motion.bloat_for_rest_test(live_id, live_path.to_string(), dead_id);
     rt.paint.reserve_element_shaders_for_test(512);
     rt.paint.edge_top.reserve(512);
@@ -538,7 +538,7 @@ fn runtime_trim_unused_reclaims_caches_without_dirtying_view_or_stopping_loops()
     for _ in 0..120 {
         assert!(rt.frame(1.0 / 60.0), "spinner loop keeps window animating");
     }
-    assert!(rt.core().tree.nodes.len() < 16, "exits finished before active trim");
+    assert!(rt.core().tree.live_len() < 16, "exits finished before active trim");
     assert!(rt.core().text.cached_layout_count() >= 400, "stale layouts stayed cached while continuously drawing");
     let commits_before = rt.stats.commits;
     let page0_height = rt.core().images.pages[0].height;
@@ -840,9 +840,7 @@ fn runtime_rest_preserves_visible_inline_masks_after_paint_keep_and_text_quads_f
     let before_inst: Vec<u8> = bytemuck::cast_slice(&rt.instances).to_vec();
     let visible_layout = rt
         .tree
-        .nodes
-        .iter()
-        .enumerate()
+        .walk_nodes()
         .find_map(|(i, n)| {
             rt.paint.was_seen(i, false)
                 .then(|| n.text_layout().and_then(crate::text::TextLayout::single).cloned())
@@ -890,7 +888,7 @@ fn release_hidden_frees_atlas_text_layout_and_paint_caches_and_rebuilds_cleanly(
     assert!(!rt.instances.is_empty(), "initial frame emits paint instances");
     assert!(rt.tree.built);
     let prev_epoch = rt.text.text_epoch();
-    let prev_node_ids: Vec<_> = rt.tree.nodes.iter().map(|n| n.id).collect();
+    let prev_node_ids: Vec<_> = rt.tree.iter_nodes().map(|n| n.id).collect();
 
     rt.core_mut().release_hidden();
 
@@ -899,9 +897,9 @@ fn release_hidden_frees_atlas_text_layout_and_paint_caches_and_rebuilds_cleanly(
     assert_eq!(rt.text.cached_layout_count(), 0, "shaped layouts cleared");
     assert_eq!(rt.text.cached_elision_count(), 0, "elision cache cleared");
     assert_ne!(rt.text.text_epoch(), prev_epoch, "shaped epoch bumped for clean rebuild");
-    assert!(rt.tree.nodes.iter().all(|n| n.text_layout().is_none()), "node-held Rc<TextLayout> dropped");
-    assert_eq!(rt.tree.nodes.iter().map(|n| n.id).collect::<Vec<_>>(), prev_node_ids, "node IDs preserved");
-    assert_eq!(rt.tree.spare_nodes.capacity(), 0, "spare_nodes freed");
+    assert!(rt.tree.iter_nodes().all(|n| n.text_layout().is_none()), "node-held Rc<TextLayout> dropped");
+    assert_eq!(rt.tree.iter_nodes().map(|n| n.id).collect::<Vec<_>>(), prev_node_ids, "node IDs preserved");
+    assert!(rt.commit.spare_tree.is_none(), "spare_tree freed");
     assert_eq!(rt.commit.layout.live_count(), 0, "layout store cleared");
     assert_eq!(rt.commit.layout.storage_stats().slot_capacity, 0, "layout store capacity freed");
     assert_eq!(rt.instances.capacity(), 0, "instances buffer freed");

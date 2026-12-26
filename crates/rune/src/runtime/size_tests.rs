@@ -77,7 +77,7 @@ fn packed_node_interned_tables_preserve_inheritance_memo_reuse_and_gauge() {
     rt.frame(0.0);
 
     fn find<'a>(rt: &'a Runtime<S>, k: &str) -> &'a Node {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap()
+        rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(k)).unwrap()
     }
     let expected_hw = Some((Anim::from(Curve::linear(0.22)), Anim::from(Curve::linear(0.30))));
     let expected_sp = Spring::new(0.42, 0.0);
@@ -141,18 +141,13 @@ fn packed_node_flags_and_moved_stub_preserve_hidden_inert_selection_off_and_flow
     let mut rt = Runtime::new((), view, (120.0, 80.0), Env::new(true, 1.0));
     rt.frame(0.0);
     fn find<'a>(rt: &'a Runtime<()>, k: &str) -> &'a Node {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap()
+        rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(k)).unwrap()
     }
 
     let hidden = find(&rt, "hidden-child");
     assert!(hidden.hidden() && hidden.inert() && hidden.selection_off() && hidden.flow() == crate::el::Flow::Rtl);
-    let stub = Node::moved_stub(hidden);
-    assert!(stub.is_moved_stub());
-    assert!(stub.cold.is_empty() && stub.key.is_none());
-    assert_eq!(stub.hidden(), hidden.hidden());
-    assert!(!stub.inert());
-    assert_eq!(stub.selection_off(), hidden.selection_off());
-    assert_eq!(stub.flow(), hidden.flow());
+    let stub = Node::tombstone();
+    assert!(stub.id.0 == 0 && stub.cold.is_empty() && stub.key.is_none());
 
     let inert = find(&rt, "inert-child");
     assert!(!inert.hidden() && inert.inert() && inert.selection_off() && inert.flow() == crate::el::Flow::Rtl);
@@ -226,7 +221,7 @@ fn packed_node_runtime_overflow_survives_memo_reuse_relayout_and_compacts_on_res
     rt.frame(0.0);
 
     fn find<'a>(rt: &'a Runtime<S>, k: &str) -> &'a Node {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap()
+        rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(k)).unwrap()
     }
 
     // All 260 distinct insets are read directly from LayoutStore::boxes without table overflow.
@@ -335,7 +330,7 @@ fn packed_visual_el_and_node_cold_slots_preserve_parity_and_allocation_disciplin
     let mut rt = Runtime::new(0u32, view, (200.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
     fn find<'a>(rt: &'a Runtime<u32>, k: &str) -> &'a Node {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap()
+        rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(k)).unwrap()
     }
 
     for step in 0..2 {
@@ -498,7 +493,7 @@ fn runtime_commit_compacts_interior_layout_holes_and_rest_survives_measure_conte
     let before: Vec<_> = probes
         .iter()
         .map(|k| {
-            let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(*k)).unwrap();
+            let n = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(*k)).unwrap();
             assert!(rt.commit.layout.mounted_style(n.id.0, n.taffy).is_some(), "{k} taffy handle must remain valid");
             (*k, n.id, rt.commit.layout.box_layout(n.taffy))
         })
@@ -520,7 +515,7 @@ fn runtime_commit_compacts_interior_layout_holes_and_rest_survives_measure_conte
             "rest() must compact >25% interior layout holes to live count: peak={cap_peak} rest={cap_rest}"
         );
     }
-    for n in &rt.tree.nodes[..rt.commit.memo.present_len] {
+    for n in rt.tree.iter_present_nodes() {
         assert!(
             rt.commit.layout.mounted_style(n.id.0, n.taffy).is_some(),
             "present node {:?} taffy handle must stay valid after measure_content() + rest()",
@@ -531,7 +526,7 @@ fn runtime_commit_compacts_interior_layout_holes_and_rest_survives_measure_conte
     rt.set_viewport((320.0, 400.0), 1.0);
     rt.frame(2.0 / 60.0);
     for (k, id, expected_box) in before {
-        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap();
+        let n = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(k)).unwrap();
         assert_eq!(n.id, id);
         assert!(rt.commit.layout.mounted_style(n.id.0, n.taffy).is_some(), "{k} taffy handle stays valid");
         let got = rt.commit.layout.box_layout(n.taffy);
@@ -651,7 +646,7 @@ fn rtl_geom_does_not_double_mirror_across_rebuilds_and_relayouts() {
             .child(text(format!("t{}", s.tick)).key("tick"))
     }
     fn find<'a>(rt: &'a Runtime<S>, k: &str) -> &'a Node {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap()
+        rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(k)).unwrap()
     }
 
     let mut rt = Runtime::new(S { tick: 0 }, view, (200.0, 100.0), Env::new(true, 1.0));
@@ -689,10 +684,10 @@ fn shared_slot_diff_and_release_hidden_preserve_geometry() {
     fn view(s: &S, _: &mut crate::Cx<S>) -> El {
         col().size(300.0, 100.0).child(el().key("box").size(s.w, 30.0).padding(4.0))
     }
-    let find = |nodes: &[Node], k: &str| nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap();
-
     let mut rt = Runtime::new(S { w: 80.0 }, view, (300.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);
+    let oi = rt.tree.find_slot(|n| n.key.as_deref() == Some("box")).unwrap();
+    let old_taffy = rt.tree.node(oi).taffy;
 
     rt.update(|s, tx| {
         s.w = 140.0;
@@ -700,31 +695,30 @@ fn shared_slot_diff_and_release_hidden_preserve_geometry() {
     });
     let tx = rt.transaction();
     let measured = rt.measure(&tx);
-    let oi = find(&rt.tree.nodes, "box");
-    let ni = find(&measured.nodes, "box");
-    assert_eq!(rt.tree.nodes[oi].taffy, measured.nodes[ni].taffy, "resized node keeps its SlotId");
+    let ni = rt.tree.find_slot(|n| n.key.as_deref() == Some("box")).unwrap();
+    assert_eq!(old_taffy, rt.tree.node(ni).taffy, "resized node keeps its SlotId");
     let lay = if measured.owns_layout { &measured.layout } else { &rt.commit.layout };
-    assert_eq!(rt.tree.prev_geom(lay).w(&rt.tree.nodes[oi]), 80.0);
-    assert_eq!(measured.geom().w(&measured.nodes[ni]), 140.0);
+    assert_eq!(rt.tree.prev_geom(lay).w(rt.tree.node(ni)), 80.0);
+    assert_eq!(measured.geom(&rt.tree).w(rt.tree.node(ni)), 140.0);
     rt.core_mut().discard_measured(measured);
 
     rt.invalidate();
     rt.frame(1.0 / 60.0);
-    let bi = find(&rt.tree.nodes, "box");
+    let bi = rt.tree.find_slot(|n| n.key.as_deref() == Some("box")).unwrap();
     let before_local = rt.node_local(bi);
     assert_eq!(before_local.w, 140.0);
-    assert_eq!(rt.node_inset(&rt.tree.nodes[bi]), [4.0; 4]);
+    assert_eq!(rt.node_inset(rt.tree.node(bi)), [4.0; 4]);
 
     rt.core_mut().release_hidden();
     assert_eq!(rt.commit.layout.storage_stats().slot_capacity, 0);
     assert!(!rt.tree.hidden_boxes.is_empty());
     assert_eq!(rt.node_local(bi), before_local);
-    assert_eq!(rt.node_inset(&rt.tree.nodes[bi]), [4.0; 4]);
+    assert_eq!(rt.node_inset(rt.tree.node(bi)), [4.0; 4]);
 
     rt.invalidate();
     rt.frame(2.0 / 60.0);
     assert!(rt.tree.hidden_boxes.is_empty());
-    let bi2 = find(&rt.tree.nodes, "box");
+    let bi2 = rt.tree.find_slot(|n| n.key.as_deref() == Some("box")).unwrap();
     assert_eq!(rt.node_local(bi2), before_local);
 }
 
@@ -743,12 +737,14 @@ fn retained_splice_preserves_container_local_override() {
     }
     let mut rt = Runtime::new(S { phase: 0, region: crate::RetainedRegion::new() }, view, (400.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let hi = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("host")).unwrap();
+    let hi = rt.tree.find_slot(|n| n.key.as_deref() == Some("host")).unwrap();
     let base = rt.node_local(hi);
     let pinned = crate::runtime::MRect::new(base.x + 12.0, base.y + 8.0, base.w, base.h);
     {
         let c = rt.core_mut();
-        super::types::set_local_override(&mut c.tree.local_overrides, &mut c.tree.nodes[hi], pinned);
+        let mut ov = std::mem::take(&mut c.tree.local_overrides);
+        super::types::set_local_override(&mut ov, c.tree.node_mut(hi), pinned);
+        c.tree.local_overrides = ov;
     }
     rt.update_retained(|s, tx| {
         s.phase = 1;
@@ -757,8 +753,8 @@ fn retained_splice_preserves_container_local_override() {
     });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.retained_stats().splices, 1, "expected retained splice");
-    let hi2 = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("host")).unwrap();
-    assert!(rt.tree.nodes[hi2].geom_flags.has_local_override());
+    let hi2 = rt.tree.find_slot(|n| n.key.as_deref() == Some("host")).unwrap();
+    assert!(rt.tree.node(hi2).geom_flags.has_local_override());
     assert_eq!(rt.node_local(hi2), pinned);
 }
 
@@ -781,23 +777,23 @@ fn root_origins_track_cleared_anchor_prune_and_rest_trim() {
     }
     let mut rt = Runtime::new(200usize, view, (400.0, 300.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    assert_eq!(rt.tree.root_origins.len(), rt.tree.nodes.len());
-    let pop_i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("missing-pop")).unwrap();
+    assert_eq!(rt.tree.root_origins.len(), rt.tree.slot_cap());
+    let pop_i = rt.tree.find_slot(|n| n.key.as_deref() == Some("missing-pop")).unwrap();
     let pop_l = rt.node_local(pop_i);
     assert_eq!((pop_l.w, pop_l.h), (24.0, 12.0));
     assert_eq!(rt.node_target(pop_i), [0.0; 4]);
     let big_cap = rt.tree.root_origins.capacity();
     rt.update(|n, _| *n = 2);
     rt.frame(0.016);
-    assert_eq!(rt.tree.root_origins.len(), rt.tree.nodes.len());
+    assert_eq!(rt.tree.root_origins.len(), rt.tree.slot_cap());
     for _ in 0..180 {
         rt.frame(1.0 / 60.0);
-        if rt.tree.nodes.len() == 4 { break; }
+        if rt.tree.live_len() == 4 { break; }
     }
     rt.prune_exited();
-    assert_eq!(rt.tree.root_origins.len(), rt.tree.nodes.len());
-    let r1_i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("r-1")).unwrap();
+    assert_eq!(rt.tree.root_origins.len(), rt.tree.slot_cap());
+    let r1_i = rt.tree.find_slot(|n| n.key.as_deref() == Some("r-1")).unwrap();
     assert_eq!(rt.node_target(r1_i), [0.0, 10.0, 40.0, 20.0]);
-    rt.core_mut().tree.rest(true, None);
+    rt.rest();
     assert!(big_cap >= 200 && rt.tree.root_origins.capacity() <= 64);
 }

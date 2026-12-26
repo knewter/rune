@@ -31,6 +31,82 @@ fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
 }
 
 #[inline]
+fn sync_busy(sync: &encode::TargetEncodeSync) -> bool {
+    sync.has_unsubmitted() || sync.has_unsubmitted_readers()
+}
+
+/// Whether `fx.plan` is active with an invalidated `plan_guard` and at least one planned offscreen
+/// or effect layer is missing its GPU target after visible idle reclamation.
+pub(super) fn has_released_plan_target(fx: &Layers) -> bool {
+    fx.plan_guard.is_none()
+        && !fx.plan.is_empty()
+        && fx.planner.dispositions.iter().take(fx.plan.len()).enumerate().any(|(i, d)| match d {
+            Disposition::Render { .. } | Disposition::Cached { .. } => {
+                fx.targets.get(i).is_none_or(Option::is_none)
+            }
+            Disposition::BlurAtlas { .. } => !fx.blur_atlas.has_active(),
+            Disposition::ScrollFadeBlur { .. } => !fx.scroll_fade_blur.has_targets(),
+            _ => false,
+        })
+}
+
+/// Releases ephemeral uncached layer targets and effect scratch textures at visible idle rest
+/// while preserving active monolithic/tiled `El::cache` targets, borrowed over-budget elided
+/// `Disposition::Cached { cache: None }` targets, and targets referenced by an unsubmitted
+/// command buffer. Returns `true` when any GPU target or blur-pool texture dropped.
+fn release_ephemeral_targets_at_rest(fx: &mut Layers) -> bool {
+    let mut dropped = false;
+    let mut any_busy_target = false;
+    let plan_len = fx.plan.len();
+    for (index, slot) in fx.targets.iter_mut().enumerate() {
+        let Some(t) = slot.as_ref() else { continue };
+        if sync_busy(&t.encode_sync) {
+            any_busy_target = true;
+            continue;
+        }
+        // `fx.planner.dispositions` is indexed 1:1 with `fx.plan` and `fx.targets` (only `Render`
+        // and `Cached` hold targets); `give_back_layers_post_impl` drops any leftover `t.blur` /
+        // `t.shader` scratch on `Disposition::Cached` without invalidating the plan.
+        let disp = fx.planner.dispositions.get(index).filter(|_| index < plan_len).copied();
+        let keep_cached = matches!(disp, Some(Disposition::Cached { .. } | Disposition::Tiled { .. }));
+        if t.cache.is_none() && !keep_cached {
+            *slot = None;
+            dropped = true;
+        } else if t.blur.is_some()
+            && matches!(disp, Some(Disposition::Render { .. }))
+            && let Some(t) = slot.as_mut()
+        {
+            t.blur = None;
+            dropped = true;
+        }
+    }
+    let sfb_busy = fx
+        .scroll_fade_blur
+        .active
+        .iter()
+        .flat_map(|a| a.strips.iter().flatten())
+        .any(|st| sync_busy(&st.src.encode_sync));
+    if !sfb_busy && fx.scroll_fade_blur.has_targets() {
+        fx.scroll_fade_blur.release_targets();
+        dropped = true;
+    }
+    if fx.drop_shadow.has_targets() {
+        fx.drop_shadow.release_targets();
+        dropped = true;
+    }
+    let ba_busy = fx.blur_atlas.pages.iter().any(|p| sync_busy(&p.encode_sync));
+    if !ba_busy && fx.blur_atlas.has_targets() {
+        fx.blur_atlas.release_targets();
+        dropped = true;
+    }
+    if !any_busy_target && !ba_busy && !fx.blur_pool.is_empty() {
+        fx.release_blur_pool();
+        dropped = true;
+    }
+    dropped
+}
+
+#[inline]
 fn target_cpu_heap_bytes(t: &Target) -> usize {
     vec_cap_bytes(&t.images)
         .saturating_add(vec_cap_bytes(&t.glyphs))
@@ -39,6 +115,7 @@ fn target_cpu_heap_bytes(t: &Target) -> usize {
         .saturating_add(vec_cap_bytes(&t.needed_images))
         .saturating_add(vec_cap_bytes(&t.needed_glyphs))
         .saturating_add(vec_cap_bytes(&t.cached_images))
+        .saturating_add(vec_cap_bytes(&t.cached_image_rects))
 }
 
 impl Layers {
@@ -64,8 +141,34 @@ impl Layers {
         grace_frames: u64,
         keep_targets: usize,
     ) -> usize {
+        self.expire_excess_spares_within(stamp, grace_frames, keep_targets, u64::MAX)
+    }
+
+    /// Evicts aged spare layer targets (`stamp.saturating_sub(t.last_used) >= grace_frames`)
+    /// least-recently-used first (breaking ties by highest slab slot so surviving warm spares stay
+    /// packed near slot 0) until both `spare.len() <= keep_targets` and total spare bytes
+    /// `<= keep_bytes` (or no remaining spare has reached `grace_frames`). Returns the number
+    /// evicted.
+    pub(crate) fn expire_excess_spares_within(
+        &mut self,
+        stamp: u64,
+        grace_frames: u64,
+        keep_targets: usize,
+        keep_bytes: u64,
+    ) -> usize {
+        if self.spare.is_empty() {
+            return 0;
+        }
+        let mut bytes = if keep_bytes == u64::MAX {
+            0
+        } else {
+            self.spare
+                .iter()
+                .map(<Renderer as crate::layers::LayersFxExt>::target_bytes)
+                .fold(0u64, u64::saturating_add)
+        };
         let mut evicted = 0;
-        while self.spare.len() > keep_targets {
+        while self.spare.len() > keep_targets || bytes > keep_bytes {
             let Some((oldest, _)) = self
                 .spare
                 .iter()
@@ -75,7 +178,11 @@ impl Layers {
             else {
                 break;
             };
-            self.spare.swap_remove(oldest);
+            let removed = self.spare.swap_remove(oldest);
+            if keep_bytes != u64::MAX {
+                bytes = bytes
+                    .saturating_sub(<Renderer as crate::layers::LayersFxExt>::target_bytes(&removed));
+            }
             evicted += 1;
         }
         evicted
@@ -216,29 +323,34 @@ impl Layers {
 }
 
 impl LayersRestSpareFxExt for crate::Renderer {
-    /// Sweeps aged spares (`>= SPARE_TRIM_GRACE_FRAMES`) on `(stamp & 15) == 0` cadence, trims
-    /// integrated-GPU spares exceeding `WARM_SPARE_TARGETS` once they pass
+    /// Sweeps aged spares (`>= trim_grace_frames`) on `(stamp & 15) == 0` cadence, trims aged
+    /// spares exceeding `WARM_SPARE_TARGETS` or `warm_spare_bytes` once they pass
     /// `excess_trim_grace_frames`, compacts any surviving high-slot spares, and clears empty
     /// `LayerSlabs`. Returns `true` when at least one spare was evicted.
     fn maybe_expire_aged_spares(&mut self, device: &rune_gpu::Device) -> bool {
+        if self.layers.fx.layers_ref().is_none_or(|fx| fx.spare.is_empty()) {
+            return false;
+        }
         let policy = self.layers.spare_policy;
+        let format = self.layer_format();
         let Some(fx) = self.layers.fx.layers_mut() else {
             return false;
         };
         let stamp = fx.frame_stamp;
-        if fx.spare.is_empty() {
-            return false;
-        }
         let sweep_due = (stamp & 15) == 0;
         let mut evicted = if sweep_due {
             fx.expire_aged_spares(stamp, policy.trim_grace_frames)
         } else {
             0
         };
-        if let Some(excess_grace) = policy.excess_trim_grace_frames
-            && fx.spare.len() > WARM_SPARE_TARGETS
-        {
-            evicted += fx.expire_excess_spares(stamp, excess_grace, WARM_SPARE_TARGETS);
+        if let Some(excess_grace) = policy.excess_trim_grace_frames {
+            let bpp = format.block_copy_size(None).map_or(4, u64::from);
+            evicted += fx.expire_excess_spares_within(
+                stamp,
+                excess_grace,
+                WARM_SPARE_TARGETS,
+                warm_spare_bytes(bpp),
+            );
         }
         if (sweep_due || evicted > 0) && fx.compact_spare_slots() {
             self.rebind_stale_slab_targets(device);
@@ -367,6 +479,7 @@ impl LayersRestSpare2FxExt for crate::Renderer {
             fx.cutout = None;
             fx.motion_blur = None;
             fx.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+            fx.has_invalidated_image_cache = false;
         }
     }
 
@@ -381,6 +494,9 @@ impl LayersRestSpare2FxExt for crate::Renderer {
             self.layers.target_binds.clear();
             self.layers.hazards.clear();
             self.layers.top_scopes = Vec::new();
+        }
+        if !all {
+            self.layers.encode_tracker.prune_finished();
         }
         let max_targets = self.layers.spare_policy.max_targets;
         let Some(fx) = self.layers.fx.layers_mut() else {
@@ -412,6 +528,7 @@ impl LayersRestSpare2FxExt for crate::Renderer {
                 fx.planner.dispositions.clear();
                 fx.plan_guard = None;
                 fx.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+                fx.has_invalidated_image_cache = false;
             } else {
                 for slot in &mut fx.targets {
                     if slot.as_ref().is_some_and(|t| t.cache.is_none()) {
@@ -433,6 +550,14 @@ impl LayersRestSpare2FxExt for crate::Renderer {
             fx.drop_shadow.release_targets();
             fx.blur_atlas.release_targets();
             fx.release_blur_pool();
+        } else {
+            let has_unsubmitted =
+                self.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire)
+                    || self.uploads.outstanding_encoders.load(std::sync::atomic::Ordering::Acquire) > 0;
+            if !has_unsubmitted && release_ephemeral_targets_at_rest(fx) {
+                fx.plan_guard = None;
+                self.uploads.invalidate_ui_baseline();
+            }
         }
     }
 

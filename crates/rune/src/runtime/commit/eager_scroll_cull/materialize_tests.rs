@@ -402,17 +402,14 @@ fn superseded_reveal_releases_previously_revealed_offscreen_row_on_jump() {
 #[test]
 fn stale_epoch_node_layout_is_not_parked_on_commit_deferral() {
     let (mut culled, _reference) = paired_runtimes(make_list_state(200), (960.0, 340.0));
-    let (r10_start, r10_end, epoch0, orig_sans, orig_mono) = {
+    let (r10_start, epoch0, orig_sans, orig_mono) = {
         let core = culled.core();
         let s = core
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some("row-10"))
+            .find_slot(|n| n.key.as_deref() == Some("row-10"))
             .unwrap();
-        let e = super::subtree_end(&core.tree.nodes, s);
         let (sans, mono) = core.text.families();
-        (s, e, core.text.text_epoch(), sans.to_owned(), mono.to_owned())
+        (s, core.text.text_epoch(), sans.to_owned(), mono.to_owned())
     };
     assert_eq!(node_by_key(&culled, "title-10").text_epoch(), epoch0);
     assert!(node_by_key(&culled, "title-10").text_layout().is_some());
@@ -429,12 +426,13 @@ fn stale_epoch_node_layout_is_not_parked_on_commit_deferral() {
 
     {
         let core = culled.core_mut();
+        let lm = core.tree.split_layout_mut();
         super::defer_offscreen_row(
             &mut core.commit.layout,
-            &mut core.tree.nodes,
+            lm.nodes,
+            lm.topo,
             &mut core.text,
             r10_start,
-            r10_end,
         );
     }
     let title10 = node_by_key(&culled, "title-10");
@@ -444,7 +442,7 @@ fn stale_epoch_node_layout_is_not_parked_on_commit_deferral() {
     // reusing the stale-epoch layout from `CulledShapeCache`.
     #[cfg(feature = "text-full")]
     let shaped_before = culled.core().text.shaped;
-    assert!(culled.core_mut().ensure_row_materialized(r10_start, r10_end));
+    assert!(culled.core_mut().ensure_row_materialized(r10_start));
     #[cfg(feature = "text-full")]
     assert!(
         culled.core().text.shaped >= shaped_before + 2,
@@ -528,20 +526,20 @@ fn reveal_redirected_within_overscan_releases_old_reveal_and_splits_offscreen_ru
     );
 
     let (idx_290, idx_300) = {
-        let nodes = &culled.core().tree.nodes;
-        let find = |k: &str| nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap();
+        let tree = &culled.core().tree;
+        let find = |k: &str| tree.find_slot(|n| n.key.as_deref() == Some(k)).unwrap();
         let (i290, i299, i300, i301) = (find("row-290"), find("row-299"), find("row-300"), find("row-301"));
         let e = &culled.core().commit.eager_scroll_cull.viewports()[0];
         assert_eq!(e.revealed_rows, vec![300]);
-        // `unpinned_offscreen_run_at` must exclude the revealed row at both start and interior.
-        assert_eq!(e.unpinned_offscreen_run_at(nodes, i300), None);
+        // `unpinned_offscreen_run_at_tree` must exclude the revealed row at both start and interior.
+        assert_eq!(e.unpinned_offscreen_run_at_tree(tree, i300), None);
         let before = e
-            .unpinned_offscreen_run_at(nodes, i290)
+            .unpinned_offscreen_run_at_tree(tree, i290)
             .expect("deferred run starting before revealed row 300");
-        assert_eq!(before, (i290, super::subtree_end(nodes, i299)));
+        assert_eq!(before, (i290, tree.subtree_skip_next(i299).unwrap_or(tree.live_len())));
         assert!(before.1 <= i300);
         let after = e
-            .unpinned_offscreen_run_at(nodes, i301)
+            .unpinned_offscreen_run_at_tree(tree, i301)
             .expect("deferred run starting after revealed row 300");
         assert_eq!(after.0, i301);
         (i290, i300)
@@ -571,12 +569,12 @@ fn reveal_redirected_within_overscan_releases_old_reveal_and_splits_offscreen_ru
         title300.deferred_offscreen() && title300.text_layout().is_none(),
         "row 300 must be released when redirected to row 5 inside existing overscan",
     );
-    let nodes = &culled.core().tree.nodes;
+    let tree = &culled.core().tree;
     let e = &culled.core().commit.eager_scroll_cull.viewports()[0];
     assert!(e.revealed_rows.is_empty());
     assert_eq!((e.active_start, e.active_end), (prev_start, prev_end));
     let merged = e
-        .unpinned_offscreen_run_at(nodes, idx_290)
+        .unpinned_offscreen_run_at_tree(tree, idx_290)
         .expect("offscreen run must merge past released row 300");
     assert!(merged.1 > idx_300);
 }
@@ -584,8 +582,7 @@ fn reveal_redirected_within_overscan_releases_old_reveal_and_splits_offscreen_ru
 fn count_materialized_titles<S: 'static>(rt: &Runtime<S>, scope: Option<&str>) -> usize {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .filter(|n| {
             n.key.as_deref().is_some_and(|k| k.starts_with("title-"))
                 && scope.is_none_or(|s| n.path.as_str().split('/').any(|seg| seg == s))
@@ -611,8 +608,7 @@ fn node_in_scope<'a, S: 'static>(
 ) -> &'a crate::runtime::types::Node {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| {
             n.key.as_deref() == Some(key) && n.path.as_str().split('/').any(|seg| seg == scope)
         })
@@ -765,8 +761,8 @@ fn keep_on_screen_and_scroll_anchor_fallback_pin_without_undef_all() {
             rt.frame(DT);
         }
         let core = rt.core();
-        let vp_idx = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some("vp")).expect("vp");
-        assert!(core.scroll.anchor_holds(&core.tree.nodes, vp_idx));
+        let vp_idx = core.tree.find_slot(|n| n.key.as_deref() == Some("vp")).expect("vp");
+        assert!(core.scroll.anchor_holds_tree(&core.tree, vp_idx));
     }
 
     // 2. `scroll_anchor` with primary `row-220` removed + 100 rows prepended: fallback `row-221`
@@ -798,8 +794,8 @@ fn keep_on_screen_and_scroll_anchor_fallback_pin_without_undef_all() {
             culled.frame(DT);
         }
         let core = culled.core();
-        let vp_idx = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some("vp")).expect("vp");
-        assert!(core.scroll.anchor_holds(&core.tree.nodes, vp_idx));
+        let vp_idx = core.tree.find_slot(|n| n.key.as_deref() == Some("vp")).expect("vp");
+        assert!(core.scroll.anchor_holds_tree(&core.tree, vp_idx));
         culled.update(|s, tx| {
             s.tick += 1;
             tx.scroll_to_bottom_instant("vp");
@@ -863,20 +859,17 @@ fn scoped_reveal_and_request_pin_merging_stay_isolated() {
     // Direct pin-merging: Keep (nested path, hold, fallbacks, row 0), Reveal (viewport + scope),
     // GlideRevealState, sorting, and deduplication against pre-existing pins.
     let (vp_a_path, vp_a_id, list_idx, rows, p0, p150_title, p180, p210) = {
-        let nodes = &rt.core().tree.nodes;
+        let tree = &rt.core().tree;
         let vp_node = node_in_scope(&rt, "scope-a", "vp-a");
         let vp_id = vp_node.id;
         let vp_path = vp_node.path.as_str().to_owned();
         let entry = rt.core().commit.eager_scroll_cull.viewports().iter()
             .find(|v| v.vp_id == vp_id).expect("vp-a cull entry");
         let list_idx = entry.list_idx();
-        let list_end = super::subtree_end(nodes, list_idx);
-        let (mut rows, mut cur) = (Vec::new(), list_idx + 1);
-        while cur < list_end && nodes[cur].parent() == Some(list_idx) {
-            let end = super::subtree_end(nodes, cur);
-            rows.push(RowSpan { start: cur as u32, end: end as u32 });
-            cur = end;
-        }
+        let rows: Vec<_> = tree
+            .children(list_idx)
+            .map(|cur| RowSpan { row_slot: cur as u32 })
+            .collect();
         let path_a = |k| node_in_scope(&rt, "scope-a", k).path.as_str().to_owned();
         (vp_path, vp_id, list_idx, rows, path_a("row-0"), path_a("title-150"), path_a("row-180"), path_a("row-210"))
     };
@@ -906,17 +899,17 @@ fn scoped_reveal_and_request_pin_merging_stay_isolated() {
         reveal: ScrollReveal::center(Some("scope-a".into()), "row-320".into(), true),
         detached: false, estimated_end: 0.0, passes_left: 4, launch_frame: None,
     };
-    let nodes = &rt.core().tree.nodes;
-    assert!(row_matches_reveal(nodes, rows[260].start as usize, rows[260].end as usize, Some("scope-a"), "row-260", None));
-    assert!(!row_matches_reveal(nodes, rows[260].start as usize, rows[260].end as usize, Some("scope-b"), "row-260", None));
+    let tree = &rt.core().tree;
+    assert!(row_matches_reveal(tree, rows[260].row_slot as usize, Some("scope-a"), "row-260", None));
+    assert!(!row_matches_reveal(tree, rows[260].row_slot as usize, Some("scope-b"), "row-260", None));
     // Do not pre-pin 150 so the nested `Keep.path` match (`title-150`) is genuinely exercised.
     let mut pinned = vec![200];
-    merge_scroll_request_pins(nodes, list_idx, &rows, &vp_a_path, &reqs, &mut pinned);
+    merge_scroll_request_pins(tree, list_idx, &rows, &vp_a_path, &reqs, &mut pinned);
     assert_eq!(pinned, vec![150, 180, 200, 210, 260, 320]);
     // Verify deduplication separately (idempotent re-merge and pre-existing duplicate targets).
-    merge_scroll_request_pins(nodes, list_idx, &rows, &vp_a_path, &reqs, &mut pinned);
+    merge_scroll_request_pins(tree, list_idx, &rows, &vp_a_path, &reqs, &mut pinned);
     assert_eq!(pinned, vec![150, 180, 200, 210, 260, 320]);
     let mut dup_pinned = vec![150, 200, 260];
-    merge_scroll_request_pins(nodes, list_idx, &rows, &vp_a_path, &reqs, &mut dup_pinned);
+    merge_scroll_request_pins(tree, list_idx, &rows, &vp_a_path, &reqs, &mut dup_pinned);
     assert_eq!(dup_pinned, vec![150, 180, 200, 210, 260, 320]);
 }

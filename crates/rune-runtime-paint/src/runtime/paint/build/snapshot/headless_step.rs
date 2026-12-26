@@ -97,6 +97,9 @@ impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
         let (last_idle_quiet_skip, cur_stamp) = guard.core.paint.fast.get().map_or((false, None), |fast| (fast.last_idle_quiet_skip, fast.idle_stamp));
         let quiet_skip = last_idle_quiet_skip
             && !animating
+            && !guard.core.stale()
+            && !guard.core.has_immediate_wake_pending()
+            && !guard.core.wake_deadline().is_some_and(|due| due <= guard.core.clock)
             && was_built
             && guard.core.tree.build_gen == build_gen0
             && guard.core.commit.commits == commits0
@@ -167,8 +170,7 @@ impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
         }
         let node_id = self.tree.node(i).id;
         let icon_playback = self
-            .scene
-            .get(node_id, P_ICON_PROGRESS)
+            .scene_get(node_id, P_ICON_PROGRESS)
             .map(crate::AnimPlayback::progress)
             .unwrap_or(self.tree.node(i).vis.icon_playback);
         observe_animated_icon_state(
@@ -200,8 +202,7 @@ impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
         let n = self.tree.node(i);
         let node_id = n.id;
         let icon_playback = self
-            .scene
-            .get(node_id, P_ICON_PROGRESS)
+            .scene_get(node_id, P_ICON_PROGRESS)
             .map(crate::AnimPlayback::progress)
             .unwrap_or(n.vis.icon_playback);
         if self.reduced_motion && icon_playback.is_auto() {
@@ -308,13 +309,13 @@ impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
             let hov_v = if !focus_flat
                 && (n.vis.tracks_hover_paint() || self.scene.store().is_animating(node_id, P_HOVER_C))
             {
-                self.scene.get(node_id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
+                self.scene_get(node_id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
             } else {
                 0.0
             };
             let prs_v =
                 if n.vis.tracks_press() || self.scene.store().is_animating(node_id, P_PRESS_C) {
-                    self.scene.get(node_id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0)
+                    self.scene_get(node_id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0)
                 } else {
                     0.0
                 };

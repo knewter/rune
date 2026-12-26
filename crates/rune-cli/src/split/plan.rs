@@ -20,6 +20,7 @@ use crate::split::dense::{DenseBitSet, DenseMap, SlotMap, check_dense_index, che
 use crate::split::graph::{Owner, OwnerSlot, WbindgenDescriptors, func_slot};
 use crate::split::names::DenseNames;
 use crate::split::reloc::{LinkingSymbol, ParsedDataKind, ParsedModule, ParsedTable};
+use crate::split::shared_prune::SharedIndirectGuard;
 
 pub(super) const SPLIT_GUARD_PREFIX: &str = "__rune_split_guard_";
 
@@ -112,8 +113,7 @@ pub(crate) struct ExportMaps {
 pub(super) struct ChunkBuildCtx<'a> {
     pub module: &'a ParsedModule,
     pub wbg: &'a WbindgenDescriptors,
-    pub existing_slots: &'a SlotMap,
-    pub shared_indirect_types: &'a DenseBitSet,
+    pub shared_indirect: &'a SharedIndirectGuard,
     pub all_table_slots: &'a Arc<DenseMap>,
     pub func_slots: &'a [OwnerSlot],
     pub data_slots: &'a [OwnerSlot],
@@ -487,6 +487,62 @@ pub(super) fn build_main_plan(
     })
 }
 
+/// Pre-groups chunk-owned active `Table(0)` elements in one pass over `existing_slots` and
+/// `dispatch_slots`, indexed by `0` for `Shared` and `c + 1` for `Chunk(c)`.
+///
+/// Each bucket is strictly ascending by slot, matching repeated `SlotMap::insert` precedence:
+/// `dispatch_slots` overrides `existing_slots`, and higher `func_idx` overrides lower `func_idx`.
+pub(super) fn bucket_chunk_table_slots(
+    num_chunks: usize,
+    num_imported_funcs: u32,
+    wbg: &WbindgenDescriptors,
+    func_slots: &[OwnerSlot],
+    existing_slots: &SlotMap,
+    dispatch_slots: &DenseMap,
+) -> Vec<Vec<(u32, PlannedElemTarget)>> {
+    let bucket_of = |func_idx: u32| match func_slot(num_imported_funcs, func_slots, func_idx) {
+        OwnerSlot::Shared => Some(0),
+        OwnerSlot::Chunk(c) => (c as usize).checked_add(1).filter(|&i| i <= num_chunks),
+        OwnerSlot::Unassigned | OwnerSlot::Main => None,
+    };
+    let mut buckets = vec![Vec::new(); num_chunks + 1];
+    // `existing_slots.iter()` yields strictly ascending unique `slot` keys.
+    for (slot, func_idx) in existing_slots.iter() {
+        if !wbg.is_compile_time_descriptor(func_idx) && let Some(b) = bucket_of(func_idx) {
+            buckets[b].push((slot, PlannedElemTarget::Func(func_idx)));
+        }
+    }
+    let mut unsorted = Vec::new();
+    for (func_idx, slot) in dispatch_slots.iter() {
+        if let Some(b) = bucket_of(func_idx) {
+            let bucket = &mut buckets[b];
+            if bucket.last().is_some_and(|&(last, _)| slot <= last) {
+                unsorted.push(b);
+            }
+            bucket.push((slot, PlannedElemTarget::Func(func_idx)));
+        }
+    }
+    if !unsorted.is_empty() {
+        rune_core::sort::sort_usize(&mut unsorted);
+        unsorted.dedup();
+        for b in unsorted {
+            let entries = &mut buckets[b];
+            // Stable sort keeps existing before dispatch and ascending `func_idx` within dispatch;
+            // retaining the last entry per duplicate slot matches `SlotMap::insert` last-write-wins.
+            entries.sort_by_key(|&(slot, _)| slot);
+            let mut write = 0usize;
+            for read in 0..entries.len() {
+                if read + 1 == entries.len() || entries[read].0 != entries[read + 1].0 {
+                    entries[write] = entries[read];
+                    write += 1;
+                }
+            }
+            entries.truncate(write);
+        }
+    }
+    buckets
+}
+
 pub(super) fn build_chunk_plan(
     ctx: &ChunkBuildCtx<'_>,
     name: &str,
@@ -495,6 +551,7 @@ pub(super) fn build_chunk_plan(
     owned_data: &[u32],
     exports: Vec<PlannedExport>,
     split_point_symbols: Vec<String>,
+    active_elements: Vec<(u32, PlannedElemTarget)>,
 ) -> Result<ModulePlan, CliError> {
     let owner = match owner_slot {
         OwnerSlot::Shared => Owner::Shared,
@@ -533,10 +590,11 @@ pub(super) fn build_chunk_plan(
             insert_checked_globals(module, module.edges.used_globals(&body.used_globals), &mut needed_globals)?;
             for &callee in module.edges.direct_funcs(&body.direct_funcs) { record_callee(callee); }
             if owner_slot != OwnerSlot::Shared && !refs_shared_symbol {
+                // Explicit data/reloc edges plus `shared_indirect` (for `Global` init values, which
+                // carry no `reloc.*` section under `--emit-relocs`) cover every `Shared` slot source.
                 refs_shared_symbol = module.edges.used_data(&body.used_data).iter()
                     .any(|&d| ctx.data_slots.get(d as usize) == Some(&OwnerSlot::Shared))
-                    || module.edges.indirect_call_types(&body.indirect_call_types).iter()
-                        .any(|&ty_idx| ctx.shared_indirect_types.contains(ty_idx));
+                    || ctx.shared_indirect.body_matches(module, body);
                 if refs_shared_symbol { continue; }
                 for reloc in &body.relocs {
                     if !matches!(
@@ -547,15 +605,9 @@ pub(super) fn build_chunk_plan(
                     ) {
                         match module.linking.symbols.get(reloc.entry.index as usize) {
                             Some(LinkingSymbol::Data { symbol: Some(def), .. })
-                                if ctx.data_slots.get(def.index as usize) == Some(&OwnerSlot::Shared) =>
-                            {
-                                refs_shared_symbol = true;
-                            }
+                                if ctx.data_slots.get(def.index as usize) == Some(&OwnerSlot::Shared) => { refs_shared_symbol = true; break; }
                             Some(LinkingSymbol::Func { index, .. })
-                                if func_slot(imported, ctx.func_slots, *index) == OwnerSlot::Shared =>
-                            {
-                                refs_shared_symbol = true;
-                            }
+                                if func_slot(imported, ctx.func_slots, *index) == OwnerSlot::Shared => { refs_shared_symbol = true; break; }
                             _ => {}
                         }
                     }
@@ -576,28 +628,15 @@ pub(super) fn build_chunk_plan(
                     Some(LinkingSymbol::Data { symbol: Some(def), .. })
                         if ctx.data_slots.get(def.index as usize) == Some(&OwnerSlot::Shared) => refs_shared_symbol = true,
                     Some(LinkingSymbol::Func { index, .. })
-                        if func_slot(imported, ctx.func_slots, *index) == OwnerSlot::Shared => refs_shared_symbol = true,
+                        if func_slot(imported, ctx.func_slots, *index) == OwnerSlot::Shared
+                            || ctx.shared_indirect.is_tainted_main_func(*index) => refs_shared_symbol = true,
                     _ => {}
                 }
             }
         }
     }
 
-    let mut active_map = SlotMap::new(ctx.existing_slots.limit);
-    for (slot, func_idx) in ctx.existing_slots.iter() {
-        if ctx.wbg.is_compile_time_descriptor(func_idx) {
-            continue;
-        }
-        if func_slot(imported, ctx.func_slots, func_idx) == owner_slot {
-            active_map.insert(slot, func_idx);
-        }
-    }
-    for (func_idx, slot) in ctx.dispatch_slots.iter() {
-        if func_slot(imported, ctx.func_slots, func_idx) == owner_slot {
-            active_map.insert(slot, func_idx);
-        }
-    }
-    needs_table |= !trampolines.is_empty() || !active_map.is_empty();
+    needs_table |= !trampolines.is_empty() || !active_elements.is_empty();
 
     let mut imported_funcs = Vec::new();
     for f in main_funcs {
@@ -673,10 +712,7 @@ pub(super) fn build_chunk_plan(
         export_wrappers: Vec::new(),
         exports,
         start_func: None,
-        active_elements: active_map
-            .iter()
-            .map(|(slot, f)| (slot, PlannedElemTarget::Func(f)))
-            .collect(),
+        active_elements,
         null_elements: Vec::new(),
         data_segments: owned_data.to_vec(),
         manifest_imports,

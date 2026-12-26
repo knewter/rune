@@ -163,8 +163,8 @@ impl RuntimeCore {
                 let viewport = self
                     .pointer()
                     .and_then(|(px, py)| self.scroll_at_axis(px, py, horiz))
-                    .and_then(|id| self.tree.node_index.get(&id))
-                    .map(|&i| self.node_local(i));
+                    .and_then(|id| self.tree.slot_of_id(id))
+                    .map(|i| self.node_local(i));
                 let (window, scroller) = if horiz {
                     (self.viewport.0, viewport.map(|r| r.w))
                 } else {
@@ -575,9 +575,6 @@ impl RuntimeCore {
     fn finish_wheel(&mut self, cancelled: bool) {
         let now = self.now_clock();
         self.scroll.wheel_ended_at(now, cancelled);
-        if self.paint.has_active_retained_layers() {
-            self.finish_retained_pose_wheel_burst();
-        }
         self.finish_phased_wheel_snaps();
         if self.scroll.trackpad_momentum() && !self.wheel_queued(None) {
             if cancelled {
@@ -624,9 +621,8 @@ impl RuntimeCore {
         }
         .filter(|id| {
             self.tree
-                .node_index
-                .get(id)
-                .is_some_and(|&i| self.is_scroll_viewport(i, true))
+                .slot_of_id(*id)
+                .is_some_and(|i| self.is_scroll_viewport(i, true))
         });
         let Some(id) = latched.or_else(|| self.scroll_at_axis_from(x, y, true, start)) else {
             self.wheel_input_begins();
@@ -655,7 +651,7 @@ impl RuntimeCore {
             curve.follow(st.x.offset);
             let (base, delta) = (curve.target(), st.x.toward(f64::from(dx)));
             let raw_to = if (base + delta).is_finite() { (base + delta).clamp(0.0, max) } else { base.clamp(0.0, max) };
-            let to = self.tree.node_index.get(&id).copied().map_or(raw_to, |vi| {
+            let to = self.tree.slot_of_id(id).map_or(raw_to, |vi| {
                 self.snap_wheel_notch_target(vi, id, true, base, delta, max, ticks, now)
             });
             let Some(st) = self.scroll.scrolls.get_mut(&id) else {
@@ -676,9 +672,6 @@ impl RuntimeCore {
             if moved {
                 log_event!(self, "wheel-x-notch {dx:.1}");
                 self.scroll_cancels_press(id);
-            }
-            if self.paint.has_active_retained_layers() {
-                self.note_wheel_rejected_for_pose(crate::present::PoseRejectReason::UnsupportedSubtree);
             }
             return;
         }
@@ -714,26 +707,9 @@ impl RuntimeCore {
             crate::runtime::hooks::paint::snap_rigid_x(&mut self.paint, id);
         }
         self.wheel_input_begins();
-        let new_offset = self
-            .scroll
-            .scrolls
-            .get(&id)
-            .map_or(rune_motion::Vec2::ZERO, |s| {
-                rune_motion::Vec2::new(s.x.offset as f32, s.offset as f32)
-            });
         log_event!(self, "wheel-x {dx:.1}");
         if moved {
             self.scroll_cancels_press(id);
-        }
-        if self.paint.has_active_retained_layers() {
-            let _ = self.route_wheel_to_retained_pose(
-                id,
-                new_offset,
-                rune_motion::Vec2::new(delta as f32, 0.0),
-                moved,
-            );
-        } else if moved && self.paint.has_presenter() {
-            self.request_lazy_pose_arm_for_passthrough_wheel(id);
         }
     }
 
@@ -768,20 +744,6 @@ impl RuntimeCore {
                 && let Some(st) = self.scroll.scrolls.get_mut(&id)
             {
                 st.x.motion = XMotion::Momentum(v);
-            }
-            if vx != 0.0
-                && let Some(bridge) = self.paint.present.as_deref_mut()
-                && bridge
-                    .pose_state()
-                    .armed_or_pending()
-                    .is_some_and(|armed| armed.root_node != id)
-            {
-                bridge.clear_lazy_pose_arm();
-                let _ = bridge.invalidate_pose(
-                    crate::present::PoseRejectReason::ScrollChainHandoff,
-                    None,
-                    rune_motion::Vec2::ZERO,
-                );
             }
             if vx != 0.0 && self.tracks_hand_scroll_hover() {
                 let now = self.now_clock();

@@ -77,6 +77,7 @@ pub struct Layers {
     /// Set by `prepare_layers` when any isolated layer has `Disposition::Render { cache: Some(_), .. }`
     /// and cleared once `encode_layers_timed` populates it.
     pub cache_render_pending: std::sync::atomic::AtomicBool,
+    pub has_invalidated_image_cache: bool,
     /// Snapshot of renderer/stream inputs `plan` was built against (`None` if empty or unclosed).
     pub plan_guard: Option<PlanGuard>,
     /// Per-renderer `rune.render.layers_cpu` heap-breakdown lease (auto-released on `Drop`).
@@ -212,186 +213,6 @@ impl Layers {
 
     #[inline]
     pub fn plan_is_empty(&self) -> bool { self.plan.is_empty() }
-
-    /// Returns `true` when every planned layer lies strictly outside
-    /// `retained_start..retained_end` (wholly in the stationary prefix `0..retained_start` or
-    /// suffix `retained_end..`), with no `ScrollFadeBlur`, `BackdropBlur`, or custom shader.
-    pub fn plan_disjoint_from_pose_range(&self, retained_start: usize, retained_end: usize) -> bool {
-        if retained_start > retained_end {
-            return false;
-        }
-        self.plan.iter().enumerate().all(|(index, l)| {
-            let begin = l.begin as usize;
-            let end = l.end as usize;
-            begin <= end
-                && (end < retained_start || begin >= retained_end)
-                && l.scroll_fade_blur.is_none()
-                && l.shader.is_none()
-                && !matches!(
-                    self.planner.dispositions.get(index),
-                    Some(Disposition::ScrollFadeBlur { .. })
-                )
-        })
-    }
-
-    /// Returns `true` when every planned stationary layer's GPU composite target, pipeline, bind
-    /// group, and (when `require_encoded` is set) recorded/submitted texture content is ready to
-    /// composite with zero offscreen passes on a `PoseOnly` frame.
-    pub(crate) fn has_ready_pose_targets(
-        &self,
-        format: rune_gpu::TextureFormat,
-        instance_count: u32,
-        require_encoded: bool,
-    ) -> bool {
-        if self.plan.is_empty() {
-            return true;
-        }
-        if self.planner.dispositions.len() < self.plan.len() {
-            return false;
-        }
-        let has_base_pipeline = self.pipelines.iter().any(|(f, _)| *f == format);
-        let content_ready = |sync: &encode::TargetEncodeSync| {
-            !require_encoded || sync.is_confirmed() || sync.has_unsubmitted()
-        };
-        for (index, l) in self.plan.iter().enumerate() {
-            if l.end >= instance_count {
-                return false;
-            }
-            let blend_mode = if !l.blend_mode.is_normal() {
-                l.blend_mode
-            } else {
-                BlendMode::Normal
-            };
-            match self.planner.dispositions[index] {
-                Disposition::Skip | Disposition::Inline => {}
-                Disposition::InlineCutout(slot) => {
-                    if self.cutout.as_ref().and_then(|c| c.get(format)).is_none()
-                        || (slot as usize) >= self.inline_cutouts.len()
-                    {
-                        return false;
-                    }
-                }
-                Disposition::Render { .. } | Disposition::Cached { .. } => {
-                    let Some(t) = self.targets.get(index).and_then(Option::as_ref) else {
-                        return false;
-                    };
-                    if self.slabs.quad_slice(t.slab_slot.index()).is_none()
-                        || !content_ready(&t.encode_sync)
-                    {
-                        return false;
-                    }
-                    if l.drop_shadow.is_some() {
-                        if self
-                            .drop_shadow
-                            .pipelines
-                            .as_ref()
-                            .and_then(|p| p.get_composite(format, blend_mode))
-                            .is_none()
-                            || self.drop_shadow.get(index).is_none()
-                        {
-                            return false;
-                        }
-                    } else if l.motion_blur.is_some() {
-                        if self
-                            .motion_blur
-                            .as_ref()
-                            .and_then(|m| m.get(format, blend_mode))
-                            .is_none()
-                        {
-                            return false;
-                        }
-                    } else if l.mask.is_some() {
-                        if self
-                            .mask
-                            .as_ref()
-                            .and_then(|m| m.get(format, blend_mode))
-                            .is_none()
-                        {
-                            return false;
-                        }
-                    } else if l.uses_filtered_composite() || matches!(
-                        l.turn,
-                        Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))
-                    ) {
-                        if filter::lookup_pipeline(self, format, blend_mode, l.uses_filtered_composite()).is_none() {
-                            return false;
-                        }
-                    } else if !l.blend_mode.is_normal() {
-                        if !self
-                            .blend_pipelines
-                            .iter()
-                            .any(|(f, m, _)| *f == format && *m == blend_mode)
-                        {
-                            return false;
-                        }
-                    } else if !has_base_pipeline {
-                        return false;
-                    }
-                }
-                Disposition::Tiled { .. } => {
-                    if !has_base_pipeline {
-                        return false;
-                    }
-                    let Some(al) = self.tiled.get(index) else {
-                        return false;
-                    };
-                    if al.tiles.is_empty()
-                        || al.tiles.iter().any(|tile| {
-                            self.slabs.quad_slice(tile.target.slab_slot.index()).is_none()
-                                || !content_ready(&tile.target.encode_sync)
-                        })
-                    {
-                        return false;
-                    }
-                }
-                Disposition::BlurAtlas { .. } => {
-                    if self
-                        .blur_atlas
-                        .pipelines
-                        .as_ref()
-                        .and_then(|p| p.get_composite(format))
-                        .is_none()
-                    {
-                        return false;
-                    }
-                    let Some((page_idx, slot)) = self.blur_atlas.lookup(index) else {
-                        return false;
-                    };
-                    let Some(page) = self.blur_atlas.active_pages().get(page_idx) else {
-                        return false;
-                    };
-                    let Some(tile) = page.tiles.get(slot) else {
-                        return false;
-                    };
-                    if !content_ready(&page.encode_sync)
-                        || page.composite_bind_for(tile.source, None).is_none()
-                    {
-                        return false;
-                    }
-                }
-                Disposition::ScrollFadeBlur { .. } => return false,
-            }
-        }
-        true
-    }
-
-    /// Returns `true` when no certified scroll-chrome quad slot in `plan` falls inside a baked
-    /// isolated layer scope (whose offscreen texture is not re-encoded on `PoseOnly` frames).
-    pub(crate) fn chrome_quads_outside_isolated_layers(&self, plan: &rune_present::PosePlan) -> bool {
-        if self.plan.is_empty() || plan.chrome_count == 0 {
-            return true;
-        }
-        plan.chrome_quads().iter().all(|q| {
-            !self.plan.iter().enumerate().any(|(index, l)| {
-                q.slot >= l.begin
-                    && q.slot <= l.end
-                    && !matches!(
-                        self.planner.dispositions.get(index),
-                        Some(Disposition::Inline | Disposition::Skip) | None
-                    )
-            })
-        })
-    }
 
     /// Advances `frame_stamp` on loop-only frames that skip `prepare_layers`, so unshown
     /// `El::cache` targets in `retained` and parked targets in `spare` still age out during
@@ -597,20 +418,6 @@ impl crate::layers_core::LayersFxBackend for Layers {
         Layers::plan_guard_matches(self, instance_len)
     }
     fn has_pending_cache_renders(&self) -> bool { Layers::has_pending_cache_renders(self) }
-    fn has_ready_pose_targets(
-        &self,
-        format: rune_gpu::TextureFormat,
-        instance_count: u32,
-        require_encoded: bool,
-    ) -> bool {
-        Layers::has_ready_pose_targets(self, format, instance_count, require_encoded)
-    }
-    fn chrome_quads_outside_isolated_layers(&self, plan: &rune_present::PosePlan) -> bool {
-        Layers::chrome_quads_outside_isolated_layers(self, plan)
-    }
-    fn plan_disjoint_from_pose_range(&self, retained_start: usize, retained_end: usize) -> bool {
-        Layers::plan_disjoint_from_pose_range(self, retained_start, retained_end)
-    }
     fn transform_edges_to_screen(
         &self,
         start: usize,
@@ -633,6 +440,9 @@ impl crate::layers_core::LayersFxBackend for Layers {
     fn tick_retained_age(&mut self) { Layers::tick_retained_age(self); }
     fn invalidate_caches_for_image_page(&mut self, page: usize) {
         Layers::invalidate_caches_for_image_page(self, page);
+    }
+    fn invalidate_caches_for_image_rect(&mut self, page: usize, rect: [u32; 4]) {
+        Layers::invalidate_caches_for_image_rect(self, page, rect);
     }
     fn prune_stale_image_bindings(&mut self, pb: &mut PageBindings) {
         Layers::prune_stale_image_bindings(self, pb);
@@ -698,6 +508,7 @@ impl Default for Layers {
             allocations: 0,
             frame_stamp: 0,
             cache_render_pending: std::sync::atomic::AtomicBool::new(false),
+            has_invalidated_image_cache: false,
             plan_guard: None,
             layers_cpu_gauge: procwatch::Lease::empty(&rest::LAYERS_CPU_GAUGE),
             #[cfg(any(test, feature = "test-hooks"))]

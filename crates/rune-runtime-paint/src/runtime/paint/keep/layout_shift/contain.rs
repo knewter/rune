@@ -156,8 +156,8 @@ pub(super) fn verify_self_origin_node(
     let anim = p.flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED) != 0;
     if anim
         && !steps
-        && (rt.scene.rest(n.id).is_some()
-            || (in_scroll && in_scroll_rest_fallback(&rt.scene, n.id, s).is_some()))
+        && (rt.scene_rest(n.id).is_some()
+            || (in_scroll && in_scroll_rest_fallback(rt.scene_ctx(), n.id, s).is_some()))
     {
         return None;
     }
@@ -205,7 +205,7 @@ pub(super) fn has_unrecomputable_text_hit(rt: &RuntimeCore, n: &Node, mask: u8) 
 #[inline(always)]
 pub(super) fn recompute_node_drawn(rt: &RuntimeCore, idx: usize, dx: f32, dy: f32, s: f32) -> [f32; 4] {
     let n = rt.tree.node(idx);
-    let p = rt.scene.presented(n.id).unwrap();
+    let p = rt.scene_presented_at(idx, n.id).unwrap();
     let (_, sr) = offscreen_node_rect_px(&p, n, rt.geom(), dx, dy, rt.paint.row_h_at(idx), s);
     [sr[0] / s, sr[1] / s, (sr[2] - sr[0]) / s, (sr[3] - sr[1]) / s]
 }
@@ -258,8 +258,8 @@ pub(super) fn resting_parent_x_matches(
     s: f32,
     for_hit: bool,
 ) -> Option<[f32; 4]> {
-    let &idx = tree.node_index.get(&id)?;
-    let (n, h, p) = (tree.node(idx), paint.inh_scratch[idx], scene.presented(id)?);
+    let idx = tree.slot_of_id(id)?;
+    let (n, h, p) = (tree.node(idx), paint.inh_scratch[idx], scene_access::presented_at(scene_access::SceneReadCtx::from_geom(tree, geom, scene), idx, id)?);
     let (mut rect_pt, _) = offscreen_node_rect_px(&p, n, geom, h.dx, h.dy, paint.row_h_at(idx), s);
     if h.opacity <= 0.001 && paint.inh_cold_of(&h).group_hidden {
         let gr = n
@@ -346,34 +346,48 @@ pub(super) fn inh_allows_offscreen_opacity(
         })
 }
 
-/// True when every exiting root (capped at 64) sits in `present_len..n_nodes` with no parent
-/// inside `i..end`, proving skipping `i..end` cannot overlap or drop an exiting subtree.
+/// True when every exiting root and tracked exiting slot (capped at 64) is marked exiting,
+/// sits outside `i..end`, and has no parent inside `i`'s subtree, proving skipping `i..end`
+/// cannot overlap or drop an exiting subtree. Fails closed when `tree.exiting_count() > 0`
+/// with an empty `scene.exiting` slice (or vice versa).
 #[inline]
 pub(super) fn exiting_disjoint_from_subtree(
     tree: &types::TreeState,
     exiting: &[NodeId],
-    present_len: usize,
     n_nodes: usize,
     i: usize,
     end: usize,
 ) -> bool {
-    if end > present_len
+    let exiting_count = tree.exiting_count();
+    if !tree.is_present(i)
+        || end <= i
+        || end > tree.slot_cap()
         || exiting.is_empty()
+        || exiting_count == 0
         || exiting.len() > MAX_OFFSCREEN_EXITING_ROOTS
+        || exiting_count > MAX_OFFSCREEN_EXITING_ROOTS
         || !tree.topo_is_synced()
         || !tree.node_index.is_synced_len(n_nodes)
-        || tree.present_len.min(n_nodes) != present_len
+        || tree.present_count().saturating_add(exiting_count) != n_nodes
     {
         return false;
     }
     for &eid in exiting {
-        let Some(&ei) = tree.node_index.get(&eid) else {
+        let Some(ei) = tree.slot_of_id(eid) else {
             return false;
         };
-        if ei < present_len
-            || ei >= n_nodes
-            || tree.nodes[ei].id != eid
-            || tree.nodes[ei].parent().is_some_and(|p| p >= i && p < end)
+        if !tree.is_exiting(ei)
+            || (ei >= i && ei < end)
+            || tree.node(ei).id != eid
+            || tree.parent_of(ei).is_some_and(|p| tree.contains_descendant(i, p))
+        {
+            return false;
+        }
+    }
+    for es in tree.exiting_slots() {
+        if !tree.is_exiting(es)
+            || (es >= i && es < end)
+            || tree.parent_of(es).is_some_and(|p| tree.contains_descendant(i, p))
         {
             return false;
         }
@@ -402,7 +416,7 @@ pub(super) fn is_zero_phase_scroll(pinh: &Inh, pcold: &InhCold) -> bool {
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn scroll_clip_only_exact(
-    scene: &Scene,
+    sctx: scene_access::SceneReadCtx<'_>,
     id: NodeId,
     sr: [f32; 4],
     pinh: &Inh,
@@ -419,7 +433,7 @@ pub(super) fn scroll_clip_only_exact(
         s,
     );
     let sp = crate::runtime::paint::build::scroll_pose::resolve_scroll_pose_y(
-        scene,
+        sctx,
         id,
         None,
         sr,
@@ -443,4 +457,31 @@ pub(super) fn scroll_clip_only_exact(
         s,
     );
     sp.r_paint_exact.map(f32::to_bits) == sr.map(f32::to_bits)
+}
+
+/// Writes `opacity = 0.0` and the interned zero-`(paint_opacity, hit_opacity)` `InhMod` for a
+/// skipped offscreen plain-icon leaf, returning matching `HAS_OWN_INH_HANDLE` /
+/// `HAS_EFF_OPACITY_SENSITIVE` bits identical to `build/finish` + `shift/note`.
+#[inline(never)]
+pub(super) fn apply_offscreen_zero_opacity(
+    inh_scratch: &mut [Inh],
+    inh_mods: &mut Vec<inh::InhMod>,
+    j: usize,
+    parent: Option<usize>,
+    parent_mod_hint: u32,
+) -> u8 {
+    const ZERO_MOD: inh::InhMod =
+        inh::InhMod { paint_opacity: 0.0, hit_opacity: 0.0, ..inh::InhMod::DEFAULT };
+    let mod_id = inh::store_inh_mod_in(inh_mods, parent_mod_hint, ZERO_MOD);
+    let (ph_op, ph_mod) =
+        parent.map_or((1.0_f32, 0u32), |p| (inh_scratch[p].opacity, inh_scratch[p].mod_id));
+    inh_scratch[j].opacity = 0.0;
+    inh_scratch[j].mod_id = mod_id;
+    if mod_id != ph_mod {
+        shift::HAS_OWN_INH_HANDLE | shift::HAS_EFF_OPACITY_SENSITIVE
+    } else if ph_op.to_bits() != 0.0_f32.to_bits() {
+        shift::HAS_EFF_OPACITY_SENSITIVE
+    } else {
+        0
+    }
 }

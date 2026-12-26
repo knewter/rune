@@ -63,7 +63,7 @@ impl RuntimeCore {
     /// the row the list hides, and the remote skips that row.
     #[doc(hidden)] pub fn spatial_target(&self, from: usize, dir: Toward) -> Option<usize> {
         let at = self.spatial_box(from)?;
-        let candidates = || (0..self.tree.nodes.len())
+        let candidates = || self.tree.walk_nodes().map(|(j, _)| j)
             .filter(move |&j| j != from && self.can_focus(j) && self.tree.node(j).focus.order >= 0)
             .filter_map(|j| Some((j, self.spatial_box(j)?)));
         if let Some(scroll) = self.scroll_around(from) {

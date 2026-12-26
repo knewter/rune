@@ -603,6 +603,9 @@ impl RuntimeCore {
 
     /// Attaches or replaces the scene's motion-lint trace writer.
     pub fn set_trace(&mut self, trace: Option<rune_motion::MotionTrace>) {
+        if trace.is_some() {
+            self.ensure_all_implicit_mounted();
+        }
         self.scene.set_trace(trace);
     }
 
@@ -684,7 +687,7 @@ impl RuntimeCore {
 
     /// Drops this runtime's cached subtrees whose memo id starts with `prefix`, then invalidates.
     #[doc(hidden)] pub fn invalidate_memos_by_prefix(&mut self, prefix: &str) {
-        self.commit.evict_memo_prefix(prefix);
+        self.commit.evict_memo_prefix(prefix, &mut self.tree, &mut self.scene);
         self.invalidate();
     }
 }

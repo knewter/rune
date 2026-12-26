@@ -18,6 +18,7 @@ const CACHE_TAG_MARK: u8 = 4;
 const CACHE_TAG_BROWSE: u8 = 5;
 const CACHE_TAG_SCROLL: u8 = 6;
 const CACHE_TAG_INPUT_SCROLL: u8 = 7;
+const CACHE_TAG_PIXELS: u8 = 8;
 
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub struct FocusFrame<'a> {
@@ -109,9 +110,14 @@ impl ScaleSettle {
     /// True when the last paint emitted an elision-eligible, non-surface cache unelided solely
     /// because its raster signature was not yet resident; cleared once `RasterPass::Elide` runs.
     #[doc(hidden)] pub awaiting_elision: bool,
+    /// True when the last paint elided this cached layer to `[Layer, LayerEnd]`.
+    #[doc(hidden)] pub elided: bool,
     /// `El::system_material` draws recorded while painting this cached layer; empty (zero heap
     /// allocation) for cached subtrees with no material elements.
     #[doc(hidden)] pub materials: Vec<CachedMaterial>,
+    /// Still `(Pixels, generation)` pairs captured while painting this cached layer; empty (zero
+    /// heap allocation) when the subtree contains no `Pixels`.
+    #[doc(hidden)] pub pixels: Vec<(crate::pixels::Pixels, u64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -190,6 +196,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
         self.paint.cache_check_scratch.clear();
         self.paint.cache_paint_scratch.clear();
         self.paint.cache_inside_scratch.clear();
+        self.paint.cache_pixels.reset();
         if !self.tree.has_cache {
             return 0;
         }
@@ -204,7 +211,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
         mark_ranges: &[(usize, usize, usize)],
         default_ring: Option<usize>,
     ) -> u64 {
-        let (s, n_nodes) = (self.env.scale, self.tree.nodes.len());
+        let (s, n_nodes) = (self.env.scale, self.tree.slot_cap());
         let mut paint_state_hash = 0u64;
         if self.tree.has_cache {
             let mut h = rune_motion::Fx::default();
@@ -264,6 +271,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
             while let Some(i) = rev.next(&self.tree) {
                 if !self.paint.cache_inside_scratch[i] { continue; }
                 let n = self.tree.node(i);
+                let pixels_sig = n.vis.pixels.as_ref().map(crate::pixels::Pixels::cache_signature);
                 let live = store.is_node_animating(n.id)
                     // Sticky, anchored, descendant `clip_in_scroll`, and `backdrop_blur` nodes
                     // depend on live viewport/scroll bounds rather than subtree-local origin.
@@ -294,9 +302,9 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
                     || flying_set.contains(n.id)
                     || (!self.motion.flights().is_empty() && self.motion.flights().iter().any(|f| f.departs(&n.path, n.key.as_deref()) || f.lands(&n.path, n.key.as_deref())))
                     || n.vis.effect.is_some()
-                    // A publication or animation frame can replace texels without moving the
-                    // atlas slot, so identical image primitives do not imply identical raster contents.
-                    || n.vis.pixels.is_some()
+                    // Animated images advance frames without changing the handle; still `Pixels`
+                    // fold their lock-free `(id, generation)` into `cache_paint_scratch` below.
+                    || matches!(pixels_sig, Some(None))
                     || n.vis.web_image.is_some()
                     || n.native_view.is_some()
                     || n.text().is_some_and(|t| t.cold.pills.iter().any(crate::text::PillChip::has_image))
@@ -327,7 +335,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
                 if n.vis.tracks_hover_paint() || n.vis.tracks_hover_scale() || n.vis_flags.hover_group() || n.vis.tracks_press() || n.vis.cold.get().is_some_and(|c| c.group_motion.is_some()) || n.vis.brightness != 1.0 || self.scene.store().has(n.id, P_BRIGHTNESS) || n.vis.rotate_y != 0.0 || self.scene.store().has(n.id, P_ROTATE_Y) || n.vis.rotate_x != 0.0 || self.scene.store().has(n.id, P_ROTATE_X) || self.scene.store().has(n.id, P_CONIC_ANGLE) || self.scene.store().has(n.id, P_DASH_PHASE) || n.has_press_scale() || n.handlers.get().is_some_and(|h| h.press_offset.is_some()) || links || shape_rev.is_some() {
                     let raw = tagged_hash(CACHE_TAG_NODE, n.id.0, |ph| {
                         for prop in [P_HOVER, P_GROUP_LIT, P_HOVER_SCALE, P_GROUP_SCALE, P_PRESS, P_PRESS_SCALE, P_PRESS_SCALE_Y, P_PRESS_OX, P_PRESS_OY, P_BRIGHTNESS, P_ROTATE_Y, P_ROTATE_X, P_CONIC_ANGLE, P_DASH_PHASE] {
-                            ph.write_u32(self.scene.get(n.id, prop).unwrap_or(0.0).to_bits());
+                            ph.write_u32(self.scene_get(n.id, prop).unwrap_or(0.0).to_bits());
                         }
                         if links { self.link_states(i).hash(ph); }
                         if let Some(rev) = shape_rev {
@@ -335,6 +343,13 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
                         }
                     });
                     // Avalanche before additive sibling folding so shared revisions/high bits cannot cancel.
+                    fold_cache_hash(&mut self.paint.cache_paint_scratch, i, raw);
+                }
+                if let Some(Some((px_id, px_gen))) = pixels_sig {
+                    let raw = tagged_hash(CACHE_TAG_PIXELS, n.id.0, |ph| {
+                        ph.write_u64(px_id);
+                        ph.write_u64(px_gen);
+                    });
                     fold_cache_hash(&mut self.paint.cache_paint_scratch, i, raw);
                 }
                 if let Some(focus) = focus_frame {
@@ -382,7 +397,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
             .selection()
             .is_some_and(|sel| sel.far.is_none() && sel.anchor == sel.focus)
             && self.caret_browsing_focused_host().is_some_and(|h| self.caret_browse_caret_visible(h))
-            && let Some((fi, byte, aff)) = self.caret_browse_focus_in(&self.tree.nodes)
+            && let Some((fi, byte, aff)) = self.caret_browse_focus_in_tree()
             && self.paint.cache_inside_scratch.get(fi).copied().unwrap_or(false)
         {
             let blink_armed = self.caret_blink_eligible() && self.host.system_caret_blink.is_some();
@@ -399,7 +414,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
             }
         }
         for (&id, st) in &self.scroll.scrolls {
-            let Some(&idx) = self.tree.node_index.get(&id) else { continue };
+            let Some(idx) = self.tree.slot_of_id(id) else { continue };
             if !self.paint.cache_inside_scratch.get(idx).copied().unwrap_or(false)
                 || self.tree.get_node(idx).is_none_or(|n| n.id != id)
             {
@@ -492,8 +507,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
         if !text.has_animated_icons() {
             return false;
         }
-        let el_pb = scene
-            .get(n.id, P_ICON_PROGRESS)
+        let el_pb = scene_access::get_custom(scene, n.id, P_ICON_PROGRESS)
             .map(crate::AnimPlayback::progress)
             .unwrap_or(n.vis.icon_playback);
         n.vis.icon.as_ref().is_some_and(|(ic, _)| {

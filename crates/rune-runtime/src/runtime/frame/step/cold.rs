@@ -30,7 +30,7 @@ impl RuntimeCore {
             }
             // Replace handler trait objects before queued input can call an old vtable.
             // A regular commit preserves keyed nodes, scrolls and spring velocities.
-            self.commit.clear_memo();
+            self.commit.clear_memo(&mut self.tree, &mut self.scene);
             self.commit(app, &Tx::default());
         }
     }
@@ -298,8 +298,7 @@ impl RuntimeCore {
             || !self.paint.materials().is_empty()
             || self.paint.videos_active()
             || self.paint.animated_icons()
-            || self.paint.shader_clocks_active()
-            || hooks::paint::has_active_retained_layers(&self.paint);
+            || self.paint.shader_clocks_active();
         let title = self.host.window_title.current();
         self.frame.idle_frame_ends(
             self.clock,
@@ -415,6 +414,7 @@ impl RuntimeCore {
             }
             self.scene.present();
             hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
+            hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
             self.commit.sync_scene_gauge(&self.scene);
             still_pending = (clamped || self.scroll_offset_changed_for_reads())
                 && self.layout_reads_moved_peek();

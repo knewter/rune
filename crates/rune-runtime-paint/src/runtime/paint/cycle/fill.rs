@@ -261,7 +261,7 @@ pub(super) fn record_slots(rt: &mut RuntimeCore) {
         if dup_or_multi {
             continue;
         }
-        let Some(&i) = rt.tree.node_index.get(&node_id) else {
+        let Some(i) = rt.tree.slot_of_id(node_id) else {
             continue;
         };
         if i == app_root
@@ -283,7 +283,7 @@ pub(super) fn record_slots(rt: &mut RuntimeCore) {
         };
         let rec_inst = rec.inst(&k.rec_extras);
         if rec.id != node_id
-            || rec.end as usize != i + 1
+            || !rec.is_leaf()
             || rec.capture_slot() != 0
             || rec.has_marker()
             || rec.epoch != n.epoch
@@ -301,8 +301,8 @@ pub(super) fn record_slots(rt: &mut RuntimeCore) {
         {
             continue;
         }
-        if rt.scene.exact_rest(node_id).is_some()
-            || !rt.scene.presented(node_id).is_some_and(|p| {
+        if rt.scene_exact_rest(node_id).is_some()
+            || !rt.scene_presented_at(i, node_id).is_some_and(|p| {
                 p.phase == rune_motion::Phase::Present
                     && p.blur == 0.0
                     && p.mask.is_none()
@@ -453,7 +453,7 @@ pub(super) fn apply_single(
     }
     if need_inval {
         invalidate_keep_chain(
-            &rt.tree.nodes,
+            &rt.tree,
             &mut rt.paint.keep.or_insert().recs,
             node,
             node + 1,

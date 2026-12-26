@@ -269,6 +269,111 @@ impl<'a> NodeGeom<'a> {
         self.local_cold(n, parent, gf)
     }
 
+    /// Resolved parent-space `MRect` for `slot` in a pre-commit [`OldTreeView`], consulting
+    /// `old.old_override(id)` and `old.old_node(parent)` instead of post-commit tree state.
+    #[inline]
+    #[doc(hidden)]
+    pub fn local_old(self, old: &OldTreeView<'_>, slot: NodeSlot) -> MRect {
+        let Some(n) = old.old_node(slot) else { return MRect::ZERO };
+        self.local_of_old(old, n)
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn local_of_old(self, old: &OldTreeView<'_>, n: &Node) -> MRect {
+        if n.deferred_offscreen() {
+            return MRect::ZERO;
+        }
+        let gf = n.geom_flags.0;
+        if gf == 0 {
+            return box_to_rect(&self.raw_box(n));
+        }
+        if gf & NodeGeomFlags::ZERO_BOX != 0 {
+            return MRect::ZERO;
+        }
+        if gf & NodeGeomFlags::EXITING != 0 {
+            return self.exiting.and_then(|m| m.get(&n.id)).map_or(MRect::ZERO, box_to_rect);
+        }
+        if gf & NodeGeomFlags::HIDDEN_BOX != 0 {
+            return box_to_rect(&lookup_hidden_box(self.hidden, n.id));
+        }
+        if gf & NodeGeomFlags::HAS_LOCAL_OVERRIDE != 0 {
+            return old.old_override(n.id).unwrap_or(MRect::ZERO);
+        }
+        let b = self.raw_box(n);
+        let x = if gf & NodeGeomFlags::RTL_MIRRORED_PARENT != 0
+            && let Some(p) = n.parent().and_then(|pi| old.old_node(pi))
+        {
+            self.w_old(old, p) - b.x - b.w
+        } else {
+            b.x
+        };
+        MRect::new(x, b.y, b.w, b.h)
+    }
+
+    /// Resolved `(w, h)` for a node in a pre-commit [`OldTreeView`].
+    #[inline]
+    #[doc(hidden)]
+    pub fn size_old(self, old: &OldTreeView<'_>, n: &Node) -> (f32, f32) {
+        if n.deferred_offscreen() {
+            return (0.0, 0.0);
+        }
+        if !n.geom_flags.has_non_raw_size() {
+            let b = self.raw_box(n);
+            return (b.w, b.h);
+        }
+        let gf = n.geom_flags.0;
+        if gf & NodeGeomFlags::ZERO_BOX != 0 {
+            return (0.0, 0.0);
+        }
+        if gf & NodeGeomFlags::EXITING != 0 {
+            return self.exiting.and_then(|m| m.get(&n.id)).map_or((0.0, 0.0), |b| (b.w, b.h));
+        }
+        if gf & NodeGeomFlags::HIDDEN_BOX != 0 {
+            let b = lookup_hidden_box(self.hidden, n.id);
+            return (b.w, b.h);
+        }
+        old.old_override(n.id).map_or((0.0, 0.0), |r| (r.w, r.h))
+    }
+
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn w_old(self, old: &OldTreeView<'_>, n: &Node) -> f32 {
+        self.size_old(old, n).0
+    }
+
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn h_old(self, old: &OldTreeView<'_>, n: &Node) -> f32 {
+        self.size_old(old, n).1
+    }
+
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn target_old(self, old: &OldTreeView<'_>, slot: NodeSlot) -> [f32; 4] {
+        let Some(n) = old.old_node(slot) else { return [0.0; 4] };
+        if n.geom_flags.is_zero_target() || n.deferred_offscreen() {
+            return [0.0; 4];
+        }
+        let o = old.old_origin(slot);
+        let (w, h) = self.size_old(old, n);
+        [o[0], o[1], o[0] + w, o[1] + h]
+    }
+
+    /// Resolved parent-space `MRect` for live `slot` in `tree`.
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn local_tree(self, tree: &TreeState, slot: NodeSlot) -> MRect {
+        self.local(tree.slots_slice(), slot)
+    }
+
+    /// Resolved root-space target `[x0, y0, x1, y1]` for live `slot` in `tree`.
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn target_tree(self, tree: &TreeState, slot: NodeSlot) -> [f32; 4] {
+        self.target_of(tree.node(slot), self.origin(slot))
+    }
+
     /// Root-space `[x0, y0]` origin for node index `i` (`[0.0, 0.0]` when absent).
     #[inline(always)]
     #[doc(hidden)]
@@ -297,14 +402,6 @@ impl<'a> NodeGeom<'a> {
         self.target_of(&nodes[i], self.origin(i))
     }
 
-    /// Snapshot of `n`'s resolved `(local, inset)` as a `BoxLayout`.
-    #[inline]
-    #[doc(hidden)]
-    pub fn snapshot_box(self, nodes: &[Node], n: &Node) -> BoxLayout {
-        let r = self.local_of(nodes, n);
-        let inset = self.inset(n);
-        BoxLayout { x: r.x, y: r.y, w: r.w, h: r.h, inset }
-    }
 }
 
 /// Records an explicit parent-space `local` override on `n` (leaving `LayoutStore::boxes` raw).
@@ -325,13 +422,6 @@ pub fn set_local_override(overrides: &mut HashMap<NodeId, MRect>, n: &mut Node, 
 pub fn set_zero_target(n: &mut Node, origin: &mut [f32; 2]) {
     *origin = [0.0, 0.0];
     n.geom_flags.set(NodeGeomFlags::ZERO_TARGET, true);
-}
-
-/// Reconstructs node `i`'s root-space target `[x0, y0, x1, y1]` via `geom`.
-#[inline(always)]
-#[doc(hidden)]
-pub fn node_target(geom: NodeGeom<'_>, nodes: &[Node], i: usize) -> [f32; 4] {
-    geom.target(nodes, i)
 }
 
 /// Marks `n` as placed directly from `LayoutStore::boxes[n.taffy]` (optionally RTL-mirrored).
@@ -434,14 +524,17 @@ impl TreeState {
         if self.exiting_boxes.is_empty() {
             return;
         }
-        let nodes = &self.nodes;
+        let mut exiting_boxes = std::mem::take(&mut self.exiting_boxes);
+        let slots = self.slots_slice();
+        let alive = self.alive_bits();
         let node_index = &self.node_index;
-        self.exiting_boxes.retain(|id, _| {
+        exiting_boxes.retain(|id, _| {
             node_index
                 .get(id)
-                .and_then(|&i| nodes.get(i))
-                .is_some_and(|n| n.geom_flags.is_exiting())
+                .filter(|&i| i < slots.len() && alive.get(i >> 6).is_some_and(|&w| (w >> (i & 63)) & 1 != 0))
+                .is_some_and(|i| slots[i].geom_flags.is_exiting())
         });
+        self.exiting_boxes = exiting_boxes;
     }
 }
 
@@ -456,13 +549,18 @@ impl RuntimeCore {
     #[inline(always)]
     #[doc(hidden)]
     pub fn node_local(&self, i: usize) -> MRect {
-        self.geom().local(&self.tree.nodes, i)
+        self.node_local_of(self.tree.node(i))
     }
 
     #[inline(always)]
     #[doc(hidden)]
     pub fn node_local_of(&self, n: &Node) -> MRect {
-        self.geom().local_of(&self.tree.nodes, n)
+        let parent = if n.geom_flags.0 & NodeGeomFlags::RTL_MIRRORED_PARENT != 0 {
+            n.parent().and_then(|p| self.tree.get_node(p))
+        } else {
+            None
+        };
+        self.geom().local_with_parent(n, parent)
     }
 
     #[inline(always)]
@@ -492,7 +590,8 @@ impl RuntimeCore {
     #[inline(always)]
     #[doc(hidden)]
     pub fn node_target(&self, i: usize) -> [f32; 4] {
-        self.geom().target(&self.tree.nodes, i)
+        let g = self.geom();
+        g.target_of(self.tree.node(i), g.origin(i))
     }
 
     #[inline(always)]
@@ -506,21 +605,21 @@ impl Measurement<'_> {
     #[inline(always)]
     #[doc(hidden)]
     pub fn prev_geom<'b>(&'b self, layout: &'b LayoutEngine) -> NodeGeom<'b> {
-        NodeGeom::prev(layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins)
+        self.tree.prev_geom(layout)
     }
 
     #[inline(always)]
     #[doc(hidden)]
     pub fn curr_geom<'b>(&'b self, layout: &'b LayoutEngine) -> NodeGeom<'b> {
-        NodeGeom::curr(layout, &self.next_overrides, self.exiting_boxes, &[], &self.next_origins)
+        NodeGeom::curr(layout, &self.tree.local_overrides, &self.tree.exiting_boxes, &[], &self.tree.root_origins)
     }
 }
 
 impl Measured {
     #[inline(always)]
     #[doc(hidden)]
-    pub fn geom(&self) -> NodeGeom<'_> {
-        NodeGeom::with_overrides(&self.layout, &self.local_overrides).with_origins(&self.root_origins)
+    pub fn geom<'a>(&'a self, tree: &'a TreeState) -> NodeGeom<'a> {
+        NodeGeom::with_overrides(&self.layout, &tree.local_overrides).with_origins(&tree.root_origins)
     }
 }
 

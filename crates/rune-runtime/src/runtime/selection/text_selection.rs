@@ -137,8 +137,11 @@ impl crate::runtime::RuntimeCore {
     /// Cached selection snapshot for a handler's `Tx` and `El::on_selection_change`.
     ///
     /// - When an `El::virtual_document_copy` provider covers the selection, leaves `selection` as
-    ///   `None` so handlers never build intermediate rows or materialize the full string unless
-    ///   they explicitly call `Tx::text_selection` / `SelectionChange::selection`.
+    ///   `None` and keeps invoking the copy provider lazy (cached in `OnceCell`) until a handler
+    ///   calls `Tx::text_selection` / `SelectionChange::selection`, never building intermediate
+    ///   rows. For fully mounted selections and selections within a single pinned offscreen row,
+    ///   the fallback pieces and joined string are materialized when the snapshot is built so a
+    ///   declining provider preserves complete text without retaining live tree borrows.
     /// - When the selection spans unmounted rows of a list with
     ///   `El::virtual_selection_skip_eager(true)`, skips building unmounted rows so
     ///   `Tx::text_selection` returns mounted/pinned pieces only (with `truncated()` set when
@@ -189,7 +192,7 @@ impl crate::runtime::RuntimeCore {
         let released = self.edit.sel_heard.from.as_ref().is_some_and(|f| f.5 && !self.edit.selectable.phase.dragging());
         self.edit.sel_heard.from = Some(self.edit.selection_basis(self.commit.commits));
         if self.edit.sel_heard.by_path.is_empty()
-            && !self.tree.nodes.iter().any(|n| n.handlers.get().is_some_and(|h| h.on_selection_change.is_some()))
+            && !self.tree.walk_nodes().any(|(_, n)| n.handlers.get().is_some_and(|h| h.on_selection_change.is_some()))
         {
             return Vec::new();
         }

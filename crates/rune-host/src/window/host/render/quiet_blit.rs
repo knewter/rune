@@ -65,6 +65,19 @@ impl EmptyDamageBlitGate {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn unconfirmed_extra_layer_passes(renderer: &crate::render::Renderer) -> usize {
+    #[cfg(any(feature = "layer-effects", feature = "test-hooks"))]
+    {
+        rune_render_fx::layers::rest::unconfirmed_extra_passes(&renderer.core)
+    }
+    #[cfg(not(any(feature = "layer-effects", feature = "test-hooks")))]
+    {
+        renderer.layer_stats().extra_passes
+    }
+}
+
 /// Evaluates whether an `after_presented`-driven unchanged window frame can bypass resource upload,
 /// instance damage diffing, and `prepare_ui` to issue a single cached retained-texture copy/blit.
 #[cfg(not(target_arch = "wasm32"))]
@@ -95,7 +108,6 @@ impl EmptyDamageBlitGate {
         && !is_compositor_active(app)
         && !gpu.is_lost()
         && (rt.has_pending_after_presented() || has_in_flight_after_presented)
-        && !rt.wants_pending_pose_arm()
         && !rt.has_pending_input()
         && !rt.keys_queued()
         && !rt.drag_ends_pending()
@@ -108,24 +120,28 @@ impl EmptyDamageBlitGate {
         && rt.surfaces.is_empty()
         && has_no_effects(rt)
         && !renderer.has_gpu_timer()
-        && renderer.layer_stats().extra_passes == 0
-        && l.presented
-            .as_ref()
-            .is_some_and(|p| p.exact_shown_surface(rt, &l.config, surface))
-        && (retained_ready_for_unchanged_blit(
-            renderer,
-            dst,
-            l.config.format,
-            target_format,
-            size,
-            clear,
-            crate::time::now(),
-        ) || ui_baseline_ready_for_unchanged_draw(rt, renderer, target_format))
+        && {
+            let extra_passes = renderer.layer_stats().extra_passes;
+            (extra_passes == 0 || unconfirmed_extra_layer_passes(renderer) == 0)
+                && l.presented
+                    .as_ref()
+                    .is_some_and(|p| p.exact_shown_surface(rt, &l.config, surface))
+                && (retained_ready_for_unchanged_blit(
+                    renderer,
+                    dst,
+                    l.config.format,
+                    target_format,
+                    size,
+                    clear,
+                    crate::time::now(),
+                ) || (extra_passes == 0
+                    && ui_baseline_ready_for_unchanged_draw(rt, renderer, target_format)))
+        }
 }
 
 /// Returns `true` when the GPU already holds the exact prepared UI instance baseline for `rt`
-/// with matching target format, fade stops, and no armed `PoseOnly` scroll override, proving
-/// `renderer.draw` can encode directly without running `prepare_gpu_resources_with` or `prepare_ui`.
+/// with matching target format and fade stops, proving `renderer.draw` can encode directly
+/// without running `prepare_gpu_resources_with` or `prepare_ui`.
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
 #[doc(hidden)] pub fn ui_baseline_ready_for_unchanged_draw(
@@ -135,12 +151,6 @@ impl EmptyDamageBlitGate {
 ) -> bool {
     target_format == renderer.format()
         && renderer.fade_stops() == rt.fade_stops()
-        && rt
-            .paint
-            .present
-            .as_deref()
-            .and_then(crate::present::PresentBridge::armed_pose_layer)
-            .is_none()
         && renderer
             .core
             .matches_prepared_ui_baseline(rt.upload_baseline_paint(false), rt.instances.len())

@@ -371,8 +371,8 @@ fn wheel_scroll_stays_continuous_mid_curve_and_lands_snapped() {
 
     rt.wheel_event(WheelEvent::new(0.0, -40.0).at(100.0, 100.0).notch(true));
 
-    let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
-    let scroll_id = rt.tree.nodes[scroll_idx].id;
+    let scroll_idx = rt.tree.find_slot(|n| n.named("scroll")).unwrap();
+    let scroll_id = rt.tree.node(scroll_idx).id;
     let mut frac_offset_frames = 0usize;
     let mut frac_paint_frames = 0usize;
 
@@ -627,78 +627,6 @@ fn interrupting_in_bounds_coast_eases_subpixel_residual_without_snapping() {
         "interrupting in-bounds coast must ease residual rather than snap on frame 1: {ys:?}"
     );
     assert!(whole(*ys.last().unwrap()), "lands crisp on whole pixel after settle: {ys:?}");
-    assert_eq!(rt.paint_keep_mismatches(), 0);
-}
-
-#[test]
-fn retained_fallback_atlas_and_easing_reject_rounded_slice_replay() {
-    use crate::present::{LayerTraits, RetainedLayerId, RetainedLayerSpec};
-
-    struct State {
-        ty: f32,
-    }
-    fn view(s: &State, _: &mut Cx<State>) -> El {
-        let spec = RetainedLayerSpec::new(RetainedLayerId(77))
-            .with_translation(rune_motion::Vec2::new(0.0, s.ty))
-            .with_traits(LayerTraits::SUPPORTED_2D.with_composing_ime());
-        el().w_full().h_full().child(
-            el().key("pane")
-                .absolute(10.0, 20.0)
-                .size(160.0, 40.0)
-                .fill(Color::WHITE.alpha(0.8))
-                .child(text("Fallback").font(TextStyle::new(13.0, 500.0)).color(Color::WHITE))
-                .retained_layer(spec),
-        )
-    }
-
-    let mut rt = Runtime::new(State { ty: 0.49 }, view, (240.0, 120.0), Env::new(true, 1.0));
-    rt.set_system_reduced_motion(false);
-    rt.set_font_smoothing(FontSmoothing::Windfoil);
-    rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
-    rt.frame(0.0);
-
-    let y0 = fill_y_by_alpha(&rt, 0.8);
-    assert!(whole(y0), "resting fallback frame must land crisp on whole pixel: {y0}");
-    let g0: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
-    assert!(!g0.is_empty());
-    assert!(g0.iter().all(|g| g.radii[3] == 0.0), "resting fallback text uses Emit::Atlas");
-
-    // Cross the half-pixel boundary (0.49 -> 0.51 px): fallback must reject rounded slice replay
-    // (which would step 1.0 px from 20 -> 21) and paint fresh with true RigidGlide-eased coords.
-    rt.state.ty = 0.51;
-    rt.invalidate();
-    let moving = rt.frame(1.0 / 120.0);
-    let y1 = fill_y_by_alpha(&rt, 0.8);
-    assert!(
-        (y1 - y0).abs() < 0.1,
-        "retained fallback 0.49 -> 0.51 px must ease smoothly without a 1 px step: y0={y0}, y1={y1}"
-    );
-    assert!(moving, "easing fallback must keep runtime clock awake until settled");
-    let g1: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
-    assert!(!g1.is_empty());
-    assert!(
-        g1.iter().all(|g| g.radii[3] == 1.0),
-        "fresh-painted Windfoil fallback must switch to Emit::Outline while easing"
-    );
-
-    let mut ys = vec![y1];
-    for _ in 0..45 {
-        let keep_going = rt.frame(1.0 / 120.0);
-        ys.push(fill_y_by_alpha(&rt, 0.8));
-        if !keep_going {
-            break;
-        }
-    }
-    assert!(
-        whole(*ys.last().unwrap()),
-        "retained fallback must land crisp on exact whole pixel at rest: {ys:?}"
-    );
-    let g_end: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
-    assert!(!g_end.is_empty());
-    assert!(
-        g_end.iter().all(|g| g.radii[3] == 0.0),
-        "settled fallback Windfoil text must return to Emit::Atlas"
-    );
     assert_eq!(rt.paint_keep_mismatches(), 0);
 }
 

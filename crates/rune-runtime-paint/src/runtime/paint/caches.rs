@@ -158,9 +158,6 @@ impl PaintStateCachesExt for PaintState {
             idle_rest,
             tree,
         );
-        if self.present.as_mut().is_some_and(|p| p.rest(idle_rest)) {
-            self.present = None;
-        }
         if idle_rest {
             self.clear_isolated_caches();
             scratch::clear_range_pool();
@@ -168,11 +165,10 @@ impl PaintStateCachesExt for PaintState {
             if let Some(isolated) = self.isolated_text_quads.get_mut() {
                 let seen = &self.seen;
                 isolated.trim_unused(
-                    |id| tree.node_index.contains_key(&id),
+                    |id| tree.slot_of_id(id).is_some(),
                     |id| {
-                        tree.node_index
-                            .get(&id)
-                            .is_some_and(|&i| seen.get(i).copied().unwrap_or(false))
+                        tree.slot_of_id(id)
+                            .is_some_and(|i| seen.get(i).copied().unwrap_or(false))
                     },
                 );
             }
@@ -276,11 +272,11 @@ impl PaintStateCachesExt for PaintState {
     }
 
     #[inline]
-    fn prune_static_scales(&mut self, scene: &Scene) {
+    fn prune_static_scales(&mut self, tree: &crate::runtime::types::TreeState, scene: &Scene) {
         if let Some(scales) = self.static_scales.get_mut()
             && !scales.is_empty()
         {
-            scales.retain(|id, _| scene.contains(*id));
+            scales.retain(|id, _| crate::runtime::motion::scene_access::contains(tree, scene, *id));
         }
     }
 
@@ -303,6 +299,7 @@ impl PaintStateCachesExt for PaintState {
     fn prune_caches(
         &mut self,
         has_cache: bool,
+        tree: &crate::runtime::types::TreeState,
         scene: &Scene,
         resident_caches: &mut HashMap<u64, u64>,
     ) {
@@ -319,10 +316,10 @@ impl PaintStateCachesExt for PaintState {
             if let Some(caches) = self.node_caches.get_mut()
                 && !caches.is_empty()
             {
-                caches.retain(|id, _| scene.contains(*id));
+                caches.retain(|id, _| crate::runtime::motion::scene_access::contains(tree, scene, *id));
             }
             if !resident_caches.is_empty() {
-                resident_caches.retain(|id, _| scene.contains(NodeId(*id)));
+                resident_caches.retain(|id, _| crate::runtime::motion::scene_access::contains(tree, scene, NodeId(*id)));
             }
         }
     }
@@ -445,11 +442,11 @@ impl PaintStateCachesExt for PaintState {
     #[cfg(any(test, feature = "test-helpers"))]
     fn keep_mut(&mut self) -> &mut PaintKeep;
     fn scale_settling(&self) -> bool;
-    fn prune_static_scales(&mut self, scene: &Scene);
+    fn prune_static_scales(&mut self, tree: &crate::runtime::types::TreeState, scene: &Scene);
     fn record_static_scale_target(&mut self, id: NodeId, target: f32);
     #[cfg(any(test, feature = "test-helpers"))]
     fn tracks_static_scale(&self, id: NodeId) -> bool;
-    fn prune_caches(&mut self, has_cache: bool, scene: &Scene, resident_caches: &mut HashMap<u64, u64>);
+    fn prune_caches(&mut self, has_cache: bool, tree: &crate::runtime::types::TreeState, scene: &Scene, resident_caches: &mut HashMap<u64, u64>);
     fn begin_frame(&mut self);
     fn record_moved(&mut self, ids: impl IntoIterator<Item = NodeId>);
     fn note_cycle_other_deadline(&mut self);

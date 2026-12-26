@@ -23,15 +23,19 @@ fn maybe_memo(
 fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: &str) {
     assert_eq!(
         memo_rt.commit.layout.live_count(),
-        memo_rt.commit.memo.present_len,
-        "{step}: live_count must equal present_len",
+        memo_rt.tree.present_count(),
+        "{step}: live_count must equal present_count",
     );
-    assert_eq!(memo_rt.tree.nodes.len(), fresh_rt.tree.nodes.len(), "{step}: node count");
-    for (idx, (a, b)) in memo_rt.tree.nodes.iter().zip(&fresh_rt.tree.nodes).enumerate() {
+    assert_eq!(memo_rt.tree.live_len(), fresh_rt.tree.live_len(), "{step}: node count");
+    for (idx, ((sa, a), (sb, b))) in memo_rt.tree.walk_nodes().zip(fresh_rt.tree.walk_nodes()).enumerate() {
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
-        assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
-        assert_eq!(memo_rt.node_local(idx), fresh_rt.node_local(idx), "{step}: node[{idx}] local");
-        assert_eq!(memo_rt.node_target(idx), fresh_rt.node_target(idx), "{step}: node[{idx}] target");
+        assert_eq!(
+            a.parent().and_then(|p| memo_rt.tree.get_node(p)).map(|n| n.path.as_str()),
+            b.parent().and_then(|p| fresh_rt.tree.get_node(p)).map(|n| n.path.as_str()),
+            "{step}: node[{idx}] parent",
+        );
+        assert_eq!(memo_rt.node_local(sa), fresh_rt.node_local(sb), "{step}: node[{idx}] local");
+        assert_eq!(memo_rt.node_target(sa), fresh_rt.node_target(sb), "{step}: node[{idx}] target");
         assert_eq!(a.vis.fill, b.vis.fill, "{step}: node[{idx}] fill");
     }
     let bytes_a: &[u8] = bytemuck::cast_slice::<Instance, u8>(&memo_rt.instances);
@@ -125,7 +129,7 @@ fn compact_four_to_eight_node_row_memos_park_and_splice_cleanly() {
     assert_same_tree(&rt_m, &rt_f, "unmount-rows");
     assert_eq!(rt_m.commit.memo_reuse.parked.len(), 2, "4-node and 8-node row memos must both park");
     assert_eq!(rt_m.commit.memo_reuse.parked.total_nodes(), 4 + 8);
-    assert!(rt_m.commit.memo_reuse.parked.all_slots_parked_in(&rt_m.commit.layout));
+    assert!(rt_m.commit.memo_reuse.parked.all_slots_parked_in(&rt_m.commit.layout, &rt_m.tree));
     assert_eq!(rt_m.commit.layout.parked_count(), 4 + 8);
 
     // Switch back to tab 0 -> both compact row memos splice directly from ParkedSubtrees.
@@ -215,7 +219,7 @@ fn parked_flat_core_deduplicates_memo_closures_and_charges_unmemoized_list_closu
     }
 
     // 1. Memo-backed parked subtree: MemoCache::cold_bytes() already accounts the shared handler
-    // closures on `rune.runtime.memo.cold`, so ParkedFlatCore must NOT double-charge them.
+    // closures on `rune.runtime.memo.cold`, so ParkedHeader must NOT double-charge them.
     let measure_memo = |large_capture: bool| -> (usize, u64) {
         let mut rt = Runtime::new(
             ClosureTab { active: 0, large_capture },
@@ -240,11 +244,11 @@ fn parked_flat_core_deduplicates_memo_closures_and_charges_unmemoized_list_closu
     );
     assert!(
         memo_parked_large < memo_parked_small + 1024,
-        "ParkedFlatCore must not double-count closures already accounted by MemoCache (small={memo_parked_small}, large={memo_parked_large})",
+        "ParkedHeader must not double-count closures already accounted by MemoCache (small={memo_parked_small}, large={memo_parked_large})",
     );
 
     // 2. Unmemoized `ParkedKey::List` (`virtual_rows` inside a `memo::region`, outside `memo(...)`):
-    // its row closures are NOT in `MemoCache`, so `ParkedFlatCore` must include their captured bytes.
+    // its row closures are NOT in `MemoCache`, so `ParkedHeader` must include their captured bytes.
     fn list_view(s: &ClosureTab, _: &mut Cx<ClosureTab>) -> El {
         let body = if s.active == 0 {
             crate::memo::region("list-tab", || {
@@ -503,16 +507,24 @@ fn build_parked_subtree_preserves_cold_and_rare_rc_when_live_empty_and_detaches_
     );
     rt.frame(0.0);
 
-    let find = |nodes: &[crate::runtime::types::Node], key: &str| {
-        nodes
+    let find_parked = |tree: &crate::runtime::types::TreeState, slots: &[rune_layout::SlotId], key: &str| {
+        slots
             .iter()
+            .map(|s| tree.parked_node(s.0 as usize))
+            .find(|n| n.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing parked node {key}"))
+            .clone()
+    };
+    let find_tree = |key: &str| {
+        rt.tree
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("missing node {key}"))
             .clone()
     };
-    let old_cold = find(&rt.tree.nodes, "cold-only");
-    let old_rare_empty = find(&rt.tree.nodes, "rare-empty");
-    let old_rare_live = find(&rt.tree.nodes, "rare-live");
+    let old_cold = find_tree("cold-only");
+    let old_rare_empty = find_tree("rare-empty");
+    let old_rare_live = find_tree("rare-live");
     assert!(old_cold.cold.get().is_some_and(|c| c.rare.get().is_none()));
     assert!(old_rare_empty.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.live.is_empty()));
     assert!(
@@ -536,9 +548,11 @@ fn build_parked_subtree_preserves_cold_and_rare_rc_when_live_empty_and_detaches_
         .parked
         .get(super::ParkedKey::Memo(memo_id))
         .expect("tab 0 memo must park");
-    let parked_cold = find(&parked.core.nodes, "cold-only");
-    let parked_rare_empty = find(&parked.core.nodes, "rare-empty");
-    let parked_rare_live = find(&parked.core.nodes, "rare-live");
+    let mut parked_slots = Vec::new();
+    assert!(parked.collect_slots(&rt.tree, &mut parked_slots));
+    let parked_cold = find_parked(&rt.tree, &parked_slots, "cold-only");
+    let parked_rare_empty = find_parked(&rt.tree, &parked_slots, "rare-empty");
+    let parked_rare_live = find_parked(&rt.tree, &parked_slots, "rare-live");
 
     assert!(crate::runtime::types::NodeColdSlot::cold_ptr_eq(&old_cold.cold, &parked_cold.cold));
     assert!(crate::runtime::types::NodeColdSlot::cold_ptr_eq(
@@ -908,7 +922,7 @@ fn candidate_scoped_park_seeding_reuses_scratch_and_promotes_parked_text() {
     rt.frame(1.0 / 60.0);
     assert!(rt.commit.memo_reuse.park_scratch.is_empty());
     assert!(rt.commit.memo_reuse.park_scratch.capacity_bytes() >= cap_after_first);
-    assert_eq!(rt.commit.memo_reuse.parked.retained_text_layout_count(), 0);
+    assert_eq!(rt.commit.memo_reuse.parked.retained_text_layout_count(&rt.tree), 0);
 
     for _ in 0..3 {
         rt.update(|s, tx| {
@@ -930,7 +944,7 @@ fn candidate_scoped_park_seeding_reuses_scratch_and_promotes_parked_text() {
     #[cfg(feature = "text-full")]
     {
         assert!(
-            rt.tree.nodes.iter().any(|n| n.key.as_deref() == Some("t0") && n.text_layout().is_some()),
+            rt.tree.find_slot(|n| n.key.as_deref() == Some("t0") && n.text_layout().is_some()).is_some(),
             "spliced tab text must re-link its cached TextLayout",
         );
         assert_eq!(

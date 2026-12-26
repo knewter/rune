@@ -12,7 +12,9 @@
 use crate::frame::clock::FrameClock;
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
-use crate::window::host::Host;
+use crate::window::DriverBridge;
+use crate::window::host::{Host, WindowApp};
+use crate::window::state::Life;
 use crate::window::surface::{FrameDecision, LoopGate, PoseGate, TouchKind, decide_frame_path};
 
 /// Host, window, and runtime inputs evaluated at `CpuFrame::gate` to select [`FrameDecision`].
@@ -77,13 +79,6 @@ use crate::window::surface::{FrameDecision, LoopGate, PoseGate, TouchKind, decid
 ) -> FrameDecision {
     #[cfg(target_os = "macos")]
     let rt_native_materials = host.app.rt().paint.native_materials();
-    let (has_active_retained, has_busy_retained) = {
-        let rt = host.app.rt();
-        (
-            rt.has_active_retained_layers(),
-            rt.has_busy_retained_layers(),
-        )
-    };
     let (touch, first_frame_ready, live_resize, native_blocking) = match host.win.as_mut() {
         Some(l) => {
             let touch = l.loop_frame.take_touch();
@@ -130,21 +125,9 @@ use crate::window::surface::{FrameDecision, LoopGate, PoseGate, TouchKind, decid
         compositor_animating,
         compositor_draws_own,
         native_blocking,
-        has_active_retained,
-        has_busy_retained,
+        has_active_retained: false,
+        has_busy_retained: false,
     });
-    if has_active_retained && decision != FrameDecision::PoseOnly {
-        let wheel_only = touch == TouchKind::WheelOnly;
-        let other_input = touch == TouchKind::Other;
-        let runtime_pose = host.app.rt().can_pose_only_frame();
-        host.app.rt_mut().record_pose_gate_rejection(
-            wheel_only,
-            other_input,
-            runtime_pose,
-            live_resize || frame_moving,
-            compositor_draws_own,
-        );
-    }
     decision
 }
 
@@ -196,4 +179,22 @@ use crate::window::surface::{FrameDecision, LoopGate, PoseGate, TouchKind, decid
     } else {
         rt.cache_counts()
     }
+}
+
+/// Restores `live_visible` and settles any deferred reveal when a visible, uncovered,
+/// unminimized CPU frame passes through [`super::frame_host::CpuFrameState::finish_gate`],
+/// matching GPU `WindowFrame::acquire`. Returns `true` when `live_visible` was flipped back on.
+/// Evaluates `minimized` lazily so steady live frames avoid querying the windowing backend.
+#[doc(hidden)] pub fn restore_cpu_live_visible(
+    app: &mut dyn WindowApp,
+    hidden: bool,
+    life: Life,
+    minimized: impl FnOnce() -> bool,
+) -> bool {
+    if !hidden && life.uncovered() && !app.rt().live_visible() && !minimized() {
+        app.set_live_visible(true);
+        app.rt_mut().settle_reveal();
+        return true;
+    }
+    false
 }

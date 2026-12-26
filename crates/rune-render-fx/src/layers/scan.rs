@@ -41,13 +41,14 @@ pub struct LayerRenderSig {
     atlas_gen: u64,
     image_gen: u64,
     len: u32,
+    /// Fold of `(sid, slot_gen[sid])` for referenced spatial slots (`0` when none; fills padding).
+    pub(crate) spatial_hash: u32,
     hash: (u64, u64),
 }
 
-#[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(std::mem::size_of::<LayerRenderSig>() <= 80);
-    assert!(std::mem::size_of::<Option<LayerRenderSig>>() <= 80);
+    assert!(std::mem::size_of::<LayerRenderSig>() == 80);
+    assert!(std::mem::size_of::<Option<LayerRenderSig>>() == 80);
 };
 
 impl LayerRenderSig {
@@ -282,7 +283,7 @@ impl LayersScanSuperFxExt for crate::Renderer {
         }
         let has_retained_effects = !layers.pending_masks.is_empty()
             || !layers.pending_scroll_fade_blurs.is_empty()
-            || fx.is_some_and(|fx| !fx.tiled.active.is_empty() || !fx.inline_cutouts.is_empty());
+            || fx.is_some_and(|fx| !fx.tiled.active.is_empty() || !fx.inline_cutouts.is_empty() || fx.blur_atlas.has_active());
         if has_retained_effects {
             if !layers.pending_masks.is_empty() {
                 mix_u64(&mut h1, &mut h2, 0x4d41_534b);

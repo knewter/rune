@@ -66,8 +66,9 @@ impl BlockKey {
 fn finish_block_el(
     child_el: El,
     dir: Option<rune::Direction>,
-    prose_width: Option<f32>,
-    prose_center: bool,
+    s: &MarkdownStyle,
+    capped: bool,
+    prose: bool,
     key: &str,
     top: f32,
 ) -> El {
@@ -77,7 +78,7 @@ fn finish_block_el(
         child_el
     };
     let drawn = bidi::directed(drawn, dir);
-    cap_prose_width(drawn, prose_width, prose_center).key(key).mt(top)
+    cap_prose_width(drawn, s, capped, prose).key(key).mt(top)
 }
 
 pub(super) enum RenderFrame<'a> {
@@ -353,8 +354,9 @@ impl Renderer<'_> {
                         let drawn = finish_block_el(
                             child_el,
                             dir,
-                            self.s.prose_width.filter(|_| cap_prose),
-                            self.s.prose_center,
+                            self.s,
+                            cap_prose,
+                            true, // only lists and quotes are ever pending
                             key_slot.as_str(&mut key_buf),
                             top,
                         );
@@ -402,8 +404,9 @@ impl Renderer<'_> {
                         };
                         let mut key_buf = [0u8; 24];
                         let key = key_slot.as_str(&mut key_buf);
-                        if *top_level && self.on_task.is_some() && !self.tasks_read_only {
+                        if *top_level && ((self.on_task.is_some() && !self.tasks_read_only) || self.table_wire.is_some()) {
                             self.current_block_key.replace(Rc::from(key));
+                            self.block_tables.set(0);
                         }
                         if abs_i > 0 { self.flow.set(Flow { lead: None, ..self.flow.get() }); }
                         let map = maps_slice.get(i).unwrap_or(EMPTY);
@@ -437,6 +440,7 @@ impl Renderer<'_> {
                                     self.next_source.set(src_at);
                                     self.next_diff.set(diff_at);
                                     self.next_task.set(task_at);
+                                    self.block_tables.set(0);
                                     let mut sub_qpc = plain::QuotePlainCache::default();
                                     let child_el = self.unmemoised_block(b, pb, map, dirs, &mut sub_qpc, *top_level);
                                     debug_assert_eq!(self.next_source.get(), src_at + src_n);
@@ -445,8 +449,9 @@ impl Renderer<'_> {
                                     finish_block_el(
                                         child_el,
                                         dir,
-                                        self.s.prose_width.filter(|_| cap_prose),
-                                        self.s.prose_center,
+                                        self.s,
+                                        cap_prose,
+                                        is_prose_block(b),
                                         key,
                                         top,
                                     )
@@ -494,8 +499,9 @@ impl Renderer<'_> {
                                 let drawn = finish_block_el(
                                     child_el,
                                     dir,
-                                    self.s.prose_width.filter(|_| cap_prose),
-                                    self.s.prose_center,
+                                    self.s,
+                                    cap_prose,
+                                    is_prose_block(b),
                                     key,
                                     top,
                                 );

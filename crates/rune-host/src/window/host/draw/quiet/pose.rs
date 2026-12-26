@@ -1,5 +1,9 @@
-//! Loop-only scratch recycling, `loop_step` entry points, and `PoseOnly` frame-path resolution
-//! shared by [`super`] (`Gate::QuietTimer`) and `WindowFrame`.
+//! Loop-only scratch recycling and `loop_step` entry points shared by [`super`]
+//! (`Gate::QuietTimer`) and `WindowFrame`.
+
+use std::cell::{Cell, RefCell};
+
+use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook};
 
 use crate::frame::clock::FrameClock;
 use crate::runtime::RuntimeCore;
@@ -7,33 +11,237 @@ use crate::time::Instant;
 use crate::window::DriverBridge;
 use crate::window::host::WindowApp;
 
-thread_local! {
-    static LOOP_PATCHED_SCRATCH: std::cell::RefCell<Vec<u32>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+/// Maximum element capacity kept warm in `LOOP_PATCHED_SCRATCH` after an active thread trim hook.
+const ACTIVE_TRIM_CAP: usize = 64;
+/// Maximum element capacity kept warm in `LOOP_PATCHED_SCRATCH` between steady-state frames.
+const MAX_RETAINED_CAP: usize = 4096;
+
+rune_core::tls::thread_local! {
+    static LOOP_PATCHED_SCRATCH: RefCell<Option<Vec<u32>>> = const { RefCell::new(None) };
+    static LOOP_PATCHED_IN_FLIGHT: Cell<usize> = const { Cell::new(0) };
+    static LOOP_PATCHED_POISONED: Cell<bool> = const { Cell::new(false) };
+    static LOOP_PATCHED_TRIMMED: Cell<bool> = const { Cell::new(false) };
+    static LOOP_PATCHED_REST_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static LOOP_PATCHED_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+fn clear_and_cap_vec(vec: &mut Vec<u32>, max_cap: usize) -> usize {
+    vec.clear();
+    if vec.capacity() > max_cap {
+        vec.shrink_to(max_cap);
+        if vec.capacity() > max_cap {
+            *vec = Vec::new();
+        }
+    }
+    vec.capacity()
+}
+
+#[inline]
+fn take_slot() -> Option<Vec<u32>> {
+    LOOP_PATCHED_SCRATCH
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten()
+}
+
+#[inline]
+fn bump_rest_epoch() -> Option<u64> {
+    LOOP_PATCHED_REST_EPOCH
+        .try_with(|epoch| {
+            let next = epoch.get().wrapping_add(1);
+            epoch.set(next);
+            next
+        })
+        .ok()
+}
+
+fn park_scratch(buf: Vec<u32>, expected_epoch: u64) {
+    let stale_epoch = expected_epoch.wrapping_add(1);
+    let mut incoming = Some(buf);
+    LOOP_PATCHED_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut()
+                && slot.is_none()
+                && !LOOP_PATCHED_POISONED.try_with(Cell::get).unwrap_or(true)
+                && LOOP_PATCHED_REST_EPOCH
+                    .try_with(Cell::get)
+                    .unwrap_or(stale_epoch)
+                    == expected_epoch
+            {
+                *slot = incoming.take();
+            }
+        })
+        .ok();
+    drop(incoming);
+}
+
+fn trim_loop_patched_scratch() {
+    let epoch = bump_rest_epoch();
+    if LOOP_PATCHED_IN_FLIGHT.try_with(Cell::get).unwrap_or(0) > 0 {
+        LOOP_PATCHED_TRIMMED.try_with(|flag| flag.set(true)).ok();
+    }
+    let Some(mut buf) = take_slot() else {
+        return;
+    };
+    let Some(epoch) = epoch else {
+        drop(buf);
+        return;
+    };
+    if LOOP_PATCHED_POISONED.try_with(Cell::get).unwrap_or(true) {
+        drop(buf);
+        return;
+    }
+    if clear_and_cap_vec(&mut buf, ACTIVE_TRIM_CAP) > 0 {
+        park_scratch(buf, epoch);
+    }
+}
+
+fn release_loop_patched_scratch() {
+    bump_rest_epoch();
+    if LOOP_PATCHED_IN_FLIGHT.try_with(Cell::get).unwrap_or(0) > 0 {
+        LOOP_PATCHED_POISONED.try_with(|flag| flag.set(true)).ok();
+    }
+    let evicted = take_slot();
+    drop(evicted);
+}
+
+#[cold]
+#[inline(never)]
+fn register_hooks() {
+    register_thread_trim_hook(trim_loop_patched_scratch);
+    register_thread_rest_hook(release_loop_patched_scratch);
+}
+
+#[inline]
+fn ensure_hooks_registered() {
+    if !LOOP_PATCHED_HOOKS_REGISTERED
+        .try_with(|flag| flag.replace(true))
+        .unwrap_or(true)
+    {
+        register_hooks();
+    }
 }
 
 /// Takes the UI-thread persistent `loop_step` patched-indices buffer (preserving capacity).
 #[inline]
 #[doc(hidden)] pub fn take_loop_patched_scratch() -> Vec<u32> {
-    LOOP_PATCHED_SCRATCH.with(|buf| {
-        let mut out = std::mem::take(&mut *buf.borrow_mut());
-        out.clear();
-        out
-    })
+    ensure_hooks_registered();
+    LOOP_PATCHED_IN_FLIGHT
+        .try_with(|depth| depth.set(depth.get().saturating_add(1)))
+        .ok();
+    let poisoned = LOOP_PATCHED_POISONED.try_with(Cell::get).unwrap_or(true);
+    let mut out = if poisoned {
+        Vec::new()
+    } else {
+        take_slot().unwrap_or_default()
+    };
+    out.clear();
+    out
 }
 
 /// Recycles a `loop_step` patched-indices buffer back into the UI-thread scratch slot (bounded).
 #[inline]
 #[doc(hidden)] pub fn recycle_loop_patched_scratch(mut buf: Vec<u32>) {
-    buf.clear();
-    if buf.capacity() > 0 && buf.capacity() <= 4096 {
-        LOOP_PATCHED_SCRATCH.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            if buf.capacity() > slot.capacity() {
-                *slot = buf;
-            }
-        });
+    let depth = LOOP_PATCHED_IN_FLIGHT.try_with(Cell::get).unwrap_or(0);
+    if depth == 0 {
+        drop(buf);
+        return;
     }
+    let new_d = depth - 1;
+    LOOP_PATCHED_IN_FLIGHT.try_with(|d| d.set(new_d)).ok();
+    let was_poisoned = LOOP_PATCHED_POISONED.try_with(Cell::get).unwrap_or(true);
+    let was_trimmed = LOOP_PATCHED_TRIMMED.try_with(Cell::get).unwrap_or(false);
+    if new_d == 0 {
+        LOOP_PATCHED_POISONED.try_with(|flag| flag.set(false)).ok();
+        LOOP_PATCHED_TRIMMED.try_with(|flag| flag.set(false)).ok();
+    }
+    if was_poisoned {
+        drop(buf);
+        if new_d == 0 {
+            let evicted = take_slot();
+            drop(evicted);
+        }
+        return;
+    }
+    buf.clear();
+    if buf.capacity() == 0 {
+        return;
+    }
+    let cap_limit = if was_trimmed {
+        ACTIVE_TRIM_CAP
+    } else {
+        MAX_RETAINED_CAP
+    };
+    let Ok(expected_epoch) = LOOP_PATCHED_REST_EPOCH.try_with(Cell::get) else {
+        drop(buf);
+        return;
+    };
+    if clear_and_cap_vec(&mut buf, cap_limit) > 0 {
+        park_scratch(buf, expected_epoch);
+    }
+}
+
+/// RAII guard for a buffer checked out via [`take_loop_patched_scratch`], ensuring early returns
+/// and panic unwinds still call [`recycle_loop_patched_scratch`] so `IN_FLIGHT` stays balanced.
+pub(crate) struct LoopPatchedGuard {
+    buf: Vec<u32>,
+    active: bool,
+}
+
+impl LoopPatchedGuard {
+    #[inline]
+    pub(crate) fn take() -> Self {
+        Self {
+            buf: take_loop_patched_scratch(),
+            active: true,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_vec(mut self) -> Vec<u32> {
+        self.active = false;
+        std::mem::take(&mut self.buf)
+    }
+}
+
+impl std::ops::Deref for LoopPatchedGuard {
+    type Target = Vec<u32>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.buf
+    }
+}
+
+impl std::ops::DerefMut for LoopPatchedGuard {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.buf
+    }
+}
+
+impl Drop for LoopPatchedGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let buf = if std::thread::panicking() {
+                Vec::new()
+            } else {
+                std::mem::take(&mut self.buf)
+            };
+            recycle_loop_patched_scratch(buf);
+        }
+    }
+}
+
+#[cfg(test)]
+#[doc(hidden)] pub fn with_loop_patched_scratch_borrowed_for_test<R>(f: impl FnOnce() -> R) -> R {
+    LOOP_PATCHED_SCRATCH.with(|cell| {
+        let _guard = cell.borrow_mut();
+        f()
+    })
 }
 
 /// A loop-only step for the frame presented at `at` (`Runtime::loop_step`): the instances it
@@ -70,114 +278,31 @@ thread_local! {
     Ok(dt)
 }
 
-/// Resolved frame-path decision produced by [`resolve_pose_frame_decision`] for
-/// `WindowFrame::gate`.
-#[doc(hidden)] pub struct ResolvedPoseDecision {
-    #[doc(hidden)] pub decision: crate::window::surface::FrameDecision,
-    #[doc(hidden)] pub app_wake_pending: bool,
-    #[doc(hidden)] pub pose_touch: crate::window::surface::TouchKind,
-    #[doc(hidden)] pub has_active_retained: bool,
-    #[doc(hidden)] pub runtime_pose: Result<(), crate::present::PoseRejectReason>,
-    #[doc(hidden)] pub pre_polled: bool,
-}
-
-/// Evaluates `FrameDecision` for a window frame, pre-polling a due non-mutating `poll` timer or
-/// pure `app_wake_pending` before disarming an armed `PoseOnly` retained layer while failing
-/// closed on `TouchKind::Other` and whenever `pre_poll_for_pose` reports `needs_full`.
-#[allow(clippy::too_many_arguments)]
-#[doc(hidden)] pub fn resolve_pose_frame_decision(
+/// Variant of [`loop_step_into`] that runs a sole due non-committing app timer once outside
+/// `Phase::Paint` when `loop_step` refuses with `"timer due"`, then retries the in-place patch.
+/// Any fallback leaves `TimerWake::Asked` armed so the immediately following `clock_advance`
+/// skips its initial poll unless another armed deadline comes due first.
+#[doc(hidden)] pub fn loop_step_with_timer_poll_into(
+    clock: &mut FrameClock,
     app: &mut dyn WindowApp,
-    app_woken: &crate::window::WakeGate,
-    mut loop_gate: crate::window::surface::LoopGate,
-    touch: crate::window::surface::TouchKind,
-    compositor_draws_own: bool,
-    srgb_matches: bool,
-    virtual_clock: bool,
-) -> ResolvedPoseDecision {
-    let has_active_retained = app.rt().has_active_retained_layers();
-    if !has_active_retained {
-        let has_busy_retained = app.rt().has_busy_retained_layers();
-        let decision = crate::window::surface::decide_frame_path(
-            loop_gate,
-            crate::window::surface::PoseGate {
-                touch,
-                has_active_retained: false,
-                has_busy_retained,
-                runtime_allows_pose: false,
-                compositor_draws_own,
-                srgb_matches,
-            },
-        );
-        return ResolvedPoseDecision {
-            decision,
-            app_wake_pending: loop_gate.app_wake_pending,
-            pose_touch: touch,
-            has_active_retained: false,
-            runtime_pose: Err(crate::present::PoseRejectReason::NoArmedLayer),
-            pre_polled: false,
-        };
+    at: Instant,
+    patched: &mut Vec<u32>,
+) -> Result<f64, &'static str> {
+    match loop_step_into(clock, app.rt_mut(), at, patched) {
+        Err("timer due") => {}
+        other => return other,
     }
-    let host_clean_except_wake = !loop_gate.hidden
-        && !loop_gate.live_resize
-        && !loop_gate.tracing
-        && !loop_gate.window_frame_pending
-        && !loop_gate.frame_moving
-        && !loop_gate.compositor_animating
-        && !loop_gate.native_blocking
-        && !compositor_draws_own
-        && srgb_matches
-        && !virtual_clock;
-    let pose_touch = touch;
-    let touch_ok = matches!(
-        pose_touch,
-        crate::window::surface::TouchKind::Untouched | crate::window::surface::TouchKind::WheelOnly
-    );
-    let can_drain_app_wake = loop_gate.app_wake_pending && !app.has_updates();
-    let mut pre_polled = false;
-    let mut pre_poll_needs_full = false;
-    if host_clean_except_wake
-        && touch_ok
-        && (!loop_gate.app_wake_pending || can_drain_app_wake)
-        && app.rt().can_pre_poll_for_pose(can_drain_app_wake)
-    {
-        if can_drain_app_wake {
-            app_woken.clear();
-        }
-        let needs_full = app.driver(|rt, drv| rt.pre_poll_for_pose(drv));
-        pre_polled = true;
-        pre_poll_needs_full = needs_full;
-        if app.rt().host.window_frame.is_some() {
-            loop_gate.window_frame_pending = true;
-        }
-        if !needs_full && !app.has_updates() && !app_woken.is_pending() {
-            loop_gate.app_wake_pending = false;
-        } else if can_drain_app_wake {
-            loop_gate.app_wake_pending = true;
-        }
-    }
-    let has_busy_retained = app.rt().has_busy_retained_layers();
-    let runtime_pose = if pre_poll_needs_full {
-        Err(crate::present::PoseRejectReason::UnrelatedDirtyOrCommit)
-    } else {
-        app.rt().can_pose_only_frame()
+    let Some((prev_clock, polled_at)) = app.driver(|rt, drv| rt.try_poll_due_loop_timer(drv)) else {
+        return Err("timer due");
     };
-    let decision = crate::window::surface::decide_frame_path(
-        loop_gate,
-        crate::window::surface::PoseGate {
-            touch: pose_touch,
-            has_active_retained: true,
-            has_busy_retained,
-            runtime_allows_pose: runtime_pose.is_ok(),
-            compositor_draws_own,
-            srgb_matches,
-        },
-    );
-    ResolvedPoseDecision {
-        decision,
-        app_wake_pending: loop_gate.app_wake_pending,
-        pose_touch,
-        has_active_retained: true,
-        runtime_pose,
-        pre_polled,
+    let rt = app.rt_mut();
+    rt.clock = prev_clock;
+    let retry = loop_step_into(clock, rt, at, patched);
+    if rt.clock < polled_at {
+        rt.clock = polled_at;
     }
+    if retry.is_ok() {
+        rt.cancel_timer_frame();
+    }
+    retry
 }

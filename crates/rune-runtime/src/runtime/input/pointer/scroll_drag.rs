@@ -197,7 +197,7 @@ impl RuntimeCore {
     }
 
     fn viewport_allows_drag_kind(&self, id: NodeId, kind: PointerKind) -> bool {
-        self.tree.node_index.get(&id).is_some_and(|&i| {
+        self.tree.slot_of_id(id).is_some_and(|i| {
             !self.subtree_exiting(i)
                 && !self.subtree_unmounted(i)
                 && self.allowed(i)
@@ -218,7 +218,7 @@ impl RuntimeCore {
     }
 
     fn has_direct_drag_inside(&self, ti: usize, caught_idx: usize) -> bool {
-        focus::ancestor_indices(&self.tree.nodes, Some(ti))
+        focus::ancestor_indices(&self.tree, Some(ti))
             .take_while(|&p| p != caught_idx)
             .any(|p| {
                 let n = self.tree.node(p);
@@ -230,7 +230,7 @@ impl RuntimeCore {
     }
 
     fn has_same_axis_drag_claimer(&self, start: usize, viewport: NodeId, horizontal: bool) -> bool {
-        let Some(&vp_idx) = self.tree.node_index.get(&viewport) else { return false };
+        let Some(vp_idx) = self.tree.slot_of_id(viewport) else { return false };
         if start == vp_idx || !self.node_holds(vp_idx, start) {
             return false;
         }
@@ -254,15 +254,7 @@ impl RuntimeCore {
     }
 
     fn apply_mouse_scroll_pan_move(&mut self, id: NodeId, along: f32) {
-        let before_offset = self
-            .paint
-            .has_active_retained_layers()
-            .then(|| self.scroll.scrolls.get(&id).map(|s| (s.x.offset, s.offset)))
-            .flatten();
         self.touch_scroll_move(id, along);
-        if self.paint.has_active_retained_layers() {
-            let _ = self.route_touch_scroll_to_retained_pose(id, before_offset);
-        }
     }
 
     fn begin_mouse_scroll_pan(
@@ -360,7 +352,7 @@ impl RuntimeCore {
                         .as_ref()
                         .is_some_and(|s| s.payload.is_some())
                     || press_on_down
-                    || self.tree.node_index.get(&caught.id).is_none_or(|&ci| {
+                    || self.tree.slot_of_id(caught.id).is_none_or(|ci| {
                         !self.node_holds(ci, ti) || self.has_direct_drag_inside(ti, ci)
                     })
             }

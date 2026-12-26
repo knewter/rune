@@ -489,9 +489,9 @@ fn group_point_cache_invalidates_on_opacity_snap_and_bypasses_modal_scope() {
     rt.frame(0.0);
     let core = rt.core_mut();
     assert!(core.tree.built);
-    let g = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some("grp")).unwrap();
-    let a = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some("a")).unwrap();
-    let b = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some("b")).unwrap();
+    let g = core.tree.find_slot(|n| n.key.as_deref() == Some("grp")).unwrap();
+    let a = core.tree.find_slot(|n| n.key.as_deref() == Some("a")).unwrap();
+    let b = core.tree.find_slot(|n| n.key.as_deref() == Some("b")).unwrap();
     let b_id = core.tree.node(b).id;
     let a_box = core.shown_box(a).expect("a visible");
     let b_box = core.shown_box(b).expect("b visible");
@@ -510,7 +510,7 @@ fn group_point_cache_invalidates_on_opacity_snap_and_bypasses_modal_scope() {
     // Snap opacity to 0.0 and drain via `scene.frame()` without spatial touch or `build()`.
     let touch_before = core.scene.store().touch_seq();
     let any_before = core.scene.store().any_touch_seq();
-    core.scene.snap(b_id, rune_motion::prop::OPACITY, 0.0);
+    core.scene_snap(b_id, rune_motion::prop::OPACITY, 0.0);
     core.scene.frame();
     assert_eq!(core.scene.store().active_len(), 0);
     assert!(!core.scene.has_pending_present());
@@ -521,7 +521,7 @@ fn group_point_cache_invalidates_on_opacity_snap_and_bypasses_modal_scope() {
     assert_eq!(hidden_cached, Some((a, "top line".len())));
 
     // Restore opacity to 1.0 and drain via `scene.frame()`; cache must see `b` again.
-    core.scene.snap(b_id, rune_motion::prop::OPACITY, 1.0);
+    core.scene_snap(b_id, rune_motion::prop::OPACITY, 1.0);
     core.scene.frame();
     assert!(!core.scene.has_pending_present());
     let restored_cached = core.group_point(g, anchor, x, y);
@@ -529,7 +529,7 @@ fn group_point_cache_invalidates_on_opacity_snap_and_bypasses_modal_scope() {
     assert_eq!(restored_cached.map(|(j, _)| j), Some(b));
 
     // Installing a `ModalScope` without bumping tree/commit gens must bypass the cache.
-    let mut members = vec![false; core.tree.nodes.len()].into_boxed_slice();
+    let mut members = vec![false; core.tree.live_len()].into_boxed_slice();
     members[a] = true;
     core.kbd.set_modal_scope(Some(crate::runtime::input::focus::ModalScope {
         layers: Vec::new(),

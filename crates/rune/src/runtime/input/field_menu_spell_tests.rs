@@ -70,8 +70,7 @@ fn make_runtime() -> Runtime<State> {
 
 fn field_path(rt: &Runtime<State>) -> String {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("field"))
         .expect("field node")
         .path
@@ -226,11 +225,9 @@ fn desktop_right_click_blank_space_does_not_select_misspelled_word() {
         let c = rt.core();
         let i = c
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some("field"))
+            .find_slot(|n| n.key.as_deref() == Some("field"))
             .unwrap();
-        let n = &c.tree.nodes[i];
+        let n = c.tree.node(i);
         let (spec, flow, s) = (
             n.text().unwrap(),
             n.text_layout().unwrap().view(),
@@ -376,11 +373,9 @@ fn single_line_vertical_padding_and_empty_geometry_fall_back_consistently() {
         let c = rt.core();
         let i = c
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some(key))
+            .find_slot(|n| n.key.as_deref() == Some(key))
             .unwrap();
-        let n = &c.tree.nodes[i];
+        let n = c.tree.node(i);
         let (spec, flow, s) = (
             n.text().unwrap(),
             n.text_layout().unwrap().view(),

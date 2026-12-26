@@ -152,7 +152,7 @@ impl RuntimeCore {
     ) {
         match phase {
             Phase::Down => {
-                let Some(&i) = self.tree.node_index.get(&id) else { return };
+                let Some(i) = self.tree.slot_of_id(id) else { return };
                 if self.subtree_exiting(i) || !self.allowed(i) || self.node_disabled(i) { return; }
                 let Some((_, handler)) = self.tree.node(i).handlers.edge_drags.as_deref().and_then(|e| e.get(edge)) else { return };
                 let handler = handler.clone();
@@ -267,7 +267,7 @@ impl RuntimeCore {
         let pos = active.pos;
         let time = active.vel.clock_for(self.pointer.touch.event_time, self.input_clock());
         let d = match live {
-            Some(i) if self.tree.built || self.tree.built_ids.get(i) == Some(&self.tree.node(i).id) => {
+            Some(i) if self.tree.built || self.tree.built_id_at(i) == Some(self.tree.node(i).id) => {
                 self.build_edge_drag(i, active.edge, Phase::Up, active.origin, pos, true, escaped, active.last_drag.press_mods, [0.0; 2], time)
             }
             _ => {

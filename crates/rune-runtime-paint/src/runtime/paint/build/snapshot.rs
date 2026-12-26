@@ -44,9 +44,9 @@ pub use types::{
     #[doc(hidden)] pub node_open_bounds_px: [f32; 4],
     /// Whether `build()` is currently running the scratch masked-layout snapshot pass.
     #[doc(hidden)] pub masked_pass: bool,
-    /// Per-node masked layout poses computed by [`RuntimeCore::rebuild_masked_snapshot`] for
-    /// `0..present_len` (empty outside a masked snapshot rebuild).
-    #[doc(hidden)] pub masked_poses: Vec<masked_layout::MaskedNodePose>,
+    /// Per-slot masked layout poses computed by [`RuntimeCore::rebuild_masked_snapshot`] for
+    /// present nodes (empty outside a masked snapshot rebuild).
+    #[doc(hidden)] pub masked_poses: Vec<Option<masked_layout::MaskedNodePose>>,
 }
 
 #[derive(Clone, Copy)]
@@ -70,7 +70,7 @@ impl SnapshotRecorder {
 
     #[inline]
     #[doc(hidden)] pub fn masked_pose(&self, i: usize) -> Option<masked_layout::MaskedNodePose> {
-        self.masked_poses.get(i).copied()
+        self.masked_poses.get(i).copied().flatten()
     }
 
     #[inline]
@@ -357,15 +357,15 @@ impl PaintBuildSnapshotCoreExt for RuntimeCore {
         }
         // Remap tree-node slot indices to presented `Runtime::elements()` indices whenever a slot
         // is displaced from its traversal position or any tree node is unpresented.
-        let n_nodes = guard.core.tree.nodes.len();
+        let n_nodes = guard.core.tree.slot_cap();
         if crate::runtime::paint::helpers::iter_all_slots(&guard.core.tree)
             .enumerate()
-            .any(|(pos, i)| i != pos || guard.core.scene.presented(guard.core.tree.node(i).id).is_none())
+            .any(|(pos, i)| i != pos || guard.core.scene_presented_at(i, guard.core.tree.node(i).id).is_none())
         {
             let mut next_elem = 0usize;
             let mut remap: Vec<Option<usize>> = vec![None; n_nodes];
             for i in crate::runtime::paint::helpers::iter_all_slots(&guard.core.tree) {
-                if guard.core.scene.presented(guard.core.tree.node(i).id).is_some() {
+                if guard.core.scene_presented_at(i, guard.core.tree.node(i).id).is_some() {
                     remap[i] = Some(next_elem);
                     next_elem += 1;
                 }
@@ -407,13 +407,8 @@ impl PaintBuildSnapshotCoreExt for RuntimeCore {
         &mut self,
         node: primitives::NodePaint<'_>,
     ) -> (Option<usize>, Option<usize>, [f32; 4]) {
-        if self.paint.fast.get().is_some_and(|fast| fast.headless_step) {
-            (None, None, self.headless_step_node_box(node))
-        } else if self.paint.is_snapshot() {
-            (None, None, self.snapshot_node_box(node))
-        } else {
-            self.paint_node_box(node)
-        }
+        let sel = node.sel_ranges;
+        paint_or_snapshot_node_box_with(self, node, crate::runtime::paint::content::SelRanges::Unsorted(sel))
     }
 
 
@@ -483,6 +478,21 @@ impl PaintBuildSnapshotCoreExt for RuntimeCore {
             }
         }
         bounds_pt
+    }
+}
+
+#[inline]
+pub(crate) fn paint_or_snapshot_node_box_with(
+    core: &mut RuntimeCore,
+    node: primitives::NodePaint<'_>,
+    sel_ranges: crate::runtime::paint::content::SelRanges<'_>,
+) -> (Option<usize>, Option<usize>, [f32; 4]) {
+    if core.paint.fast.get().is_some_and(|fast| fast.headless_step) {
+        (None, None, core.headless_step_node_box(node))
+    } else if core.paint.is_snapshot() {
+        (None, None, self::node::snapshot_node_box_with(core, node, sel_ranges))
+    } else {
+        primitives::paint_node_box_with(core, node, sel_ranges)
     }
 }
 

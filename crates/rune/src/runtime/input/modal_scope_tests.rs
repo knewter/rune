@@ -547,7 +547,7 @@ fn scoped_modal_wheel_isolates_host_and_keeps_outside_scrolling() {
     }
 
     let scroll_y = |rt: &Runtime<S>, key: &str| -> f64 {
-        let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
+        let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
         rt.scroll.scrolls[&id].offset
     };
 
@@ -734,7 +734,7 @@ fn modal_exempt_keeps_chrome_live_for_pointer_drag_resize_and_a11y() {
     assert!(rt.state.open, "resizing from modal_exempt edge must not dismiss modal");
 
     // Inert descendant inside modal_exempt remains blocked.
-    let inert_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("inert-btn")).unwrap();
+    let inert_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("inert-btn")).unwrap();
     assert!(!rt.core().allowed(inert_idx));
     assert_eq!(rt.state.inert_clicks, 0);
 

@@ -72,8 +72,7 @@ fn tall_fold_flipping_streaming_mid_open_at_pinned_end_never_blanks_viewport() {
         let thought_id = rt
             .core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some("thought"))
             .unwrap()
             .id;
@@ -194,8 +193,7 @@ fn streaming_fold_collapse_settles_on_fold_spring_promptly() {
     let thought_id = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("thought"))
         .unwrap()
         .id;
@@ -346,12 +344,11 @@ fn sticky_fold_collapse_after_retained_splice_preserves_keep_on_screen() {
     let hdr_idx0 = rt
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("hdr"))
+        .find_slot(|n| n.key.as_deref() == Some("hdr"))
         .unwrap();
 
-    // Splice `sidebar` before `scroll` so `scroll` shifts by +2 indices and `tree.built` clears.
+    // Splice `sidebar` before `scroll` so `tree.built` clears; under stable `SlotId`s `hdr`
+    // retains its slot (`hdr_idx0`) instead of shifting by +2.
     rt.update_retained(|s, _| {
         s.extra_nodes = true;
         s.badge.invalidate();
@@ -361,20 +358,19 @@ fn sticky_fold_collapse_after_retained_splice_preserves_keep_on_screen() {
     rt.commit(&Tx::default());
     assert_eq!(rt.retained_stats().splices, 1);
     assert!(!rt.core().tree.built);
-    assert_eq!(rt.core().tree.built_ids.len(), rt.core().paint.drawn.len());
-    assert_eq!(rt.core().tree.built_ids.len(), rt.core().scroll.stuck.len());
+    assert!(!rt.core().tree.built_compacted());
+    assert_eq!(rt.core().tree.built_slot_cap(), rt.core().paint.drawn.len());
+    assert_eq!(rt.core().tree.built_slot_cap(), rt.core().scroll.stuck.len());
     assert_eq!(
         rt.core()
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some("hdr"))
+            .find_slot(|n| n.key.as_deref() == Some("hdr"))
             .unwrap(),
-        hdr_idx0 + 2,
+        hdr_idx0,
     );
 
     // Capturing explicit `keep_on_screen` and collapsing `turn` before the next paint must preserve
-    // the sticky `Hold` and cut hidden height via `built_ids` rather than the shifted node index.
+    // the sticky `Hold` and cut hidden height via `built_slot_of_id` rather than the shifted node index.
     let mut close_tx = Tx::default();
     close_tx.keep_on_screen("hdr");
     rt.core_mut().capture_keeps(&mut close_tx);
@@ -402,15 +398,14 @@ fn sticky_fold_collapse_after_retained_splice_preserves_keep_on_screen() {
     let turn_id = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("turn"))
         .unwrap()
         .id;
     let g = &rt.core().motion.grows[&turn_id];
     assert!(
         g.shutting_fold() && g.lift() > 400.0,
-        "expected fold_hidden_above cut via built_ids: {g:?}"
+        "expected fold_hidden_above_tree cut via built_slot_of_id: {g:?}"
     );
 
     for _ in 0..180 {

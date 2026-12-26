@@ -666,6 +666,7 @@ fn report_miss(key: &str, same_version: bool, same_provided: bool, reads: &Reads
             Read::SystemChrome(..) => "system_chrome".into(),
             Read::ShortcutsInhibitStatus(..) => "shortcuts_inhibit_status".into(),
             Read::BlurAllowed(..) => "blur_allowed".into(),
+            Read::CurrentUrl(..) => "current_url".into(),
         };
         return eprintln!("rune-miss {key} {why}");
     }
@@ -697,6 +698,7 @@ static DIGEST_SEEDS: std::sync::LazyLock<(
 /// Shared with `rune-kit`'s Markdown memoising so a subtree digest hashes each input once in
 /// both crates.
 #[doc(hidden)]
+#[derive(Clone)]
 pub struct PairHasher {
     a: std::collections::hash_map::DefaultHasher,
     b: std::collections::hash_map::DefaultHasher,

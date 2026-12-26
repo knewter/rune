@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use rune_alloc::{SmallBuf, SmallVec};
 
 use super::vk_ffi as vk;
-use super::{VulkanError, check_same_device, copy_check::{BufferSpan, CopyTextureMeta, PendingTransferBatch, build_buf_img_copy_checked}, lock_unpoison, query::validate, state_for_layout, validate_buffer_span};
+use super::{VulkanError, buffer_hazard::{ACCESS_TRANSFER, ACCESS_TRANSFER_WRITE, PreTransferTracker}, check_same_device, copy_check::{BufferSpan, CopyTextureMeta, PendingTransferBatch, build_buf_img_copy_checked}, lock_unpoison, query::validate, state_for_layout, validate_buffer_span};
 use super::buffer::{UploadRef, VulkanBuffer};
 use super::descriptors::VulkanTextureView;
 use super::device::{ImageAccessState, VulkanDeviceShared, VulkanTexture, framebuffer_cache::FramebufferKey};
@@ -137,9 +137,7 @@ impl VulkanCommandPool {
 }
 
 #[derive(Default)]
-pub(crate) struct CommandPoolRecycler {
-    pools: Mutex<Vec<VulkanCommandPool>>,
-}
+pub(crate) struct CommandPoolRecycler { pools: Mutex<Vec<VulkanCommandPool>> }
 
 impl CommandPoolRecycler {
     pub(crate) fn acquire(&self, raw: &vk::Device, family: u32) -> Result<VulkanCommandPool, VulkanError> {
@@ -156,10 +154,14 @@ impl CommandPoolRecycler {
         if let Some(excess) = overflow { excess.destroy(raw); }
     }
 
-    pub(crate) fn destroy_all(&self, raw: &vk::Device) {
-        let pools = core::mem::take(&mut *lock_unpoison(&self.pools));
-        for pool in pools { pool.destroy(raw); }
+    pub(crate) fn take_excess(&self, keep: usize) -> Vec<VulkanCommandPool> {
+        let mut guard = lock_unpoison(&self.pools);
+        if guard.len() <= keep { Vec::new() } else if keep == 0 { core::mem::take(&mut *guard) } else { guard.split_off(keep) }
     }
+    pub(crate) fn trim_to(&self, raw: &vk::Device, keep: usize) { for pool in self.take_excess(keep) { pool.destroy(raw); } }
+    pub(crate) fn destroy_all(&self, raw: &vk::Device) { self.trim_to(raw, 0); }
+    #[cfg(test)] pub(crate) fn push_for_test(&self, pool: VulkanCommandPool) { lock_unpoison(&self.pools).push(pool); }
+    #[cfg(test)] pub(crate) fn len(&self) -> usize { lock_unpoison(&self.pools).len() }
 }
 
 pub struct ColorAttachment<'a> {
@@ -230,6 +232,7 @@ pub struct VulkanCommandEncoder {
     pub(crate) active_render_extent: Option<(u32, u32)>,
     /// Deferred barrier tracker for consecutive independent buffer copies and clears.
     pub(crate) pending_transfer: PendingTransferBatch,
+    pub(crate) pre_transfer: PreTransferTracker,
     #[cfg(test)]
     pub(crate) transfer_write_barriers: u32,
 }
@@ -269,13 +272,14 @@ impl VulkanCommandEncoder {
             pass_binds: super::pass_state::PassBindState::new(),
             active_render_extent: None,
             pending_transfer: PendingTransferBatch::new(),
+            pre_transfer: PreTransferTracker::new(),
             #[cfg(test)]
             transfer_write_barriers: 0,
         })
     }
 
     pub(crate) fn flush_post_pass_transitions(&mut self) {
-        self.active_render_extent = None;
+        self.active_render_extent = None; self.pre_transfer.reset();
         if self.pending_post_pass_transitions.is_empty() { return; }
         let mut pending = self.scratch.as_mut().map_or_else(Vec::new, |s| core::mem::take(&mut s.flush_scratch));
         core::mem::swap(&mut self.pending_post_pass_transitions, &mut pending);
@@ -323,16 +327,6 @@ impl VulkanCommandEncoder {
         if let Some(pool) = self.pool.as_mut() { pool.current_submission_commands = pool.current_submission_commands.saturating_add(count); }
     }
 
-    #[inline]
-    pub(crate) fn flush_pending_transfer_barrier(&mut self) {
-        if self.pending_transfer.clear() { self.emit_transfer_write_barrier(); self.record_cmd(1); }
-    }
-
-    pub(crate) fn end_buffer_copy(&mut self, src: BufferSpan, dst: BufferSpan, dst_usage: BufferUsages) {
-        if dst_usage.contains(BufferUsages::MAP_READ) { self.emit_transfer_write_barrier(); self.record_cmd(1); }
-        else { self.pending_transfer.record(src, dst); }
-    }
-
     pub fn copy_buffer_to_buffer(
         &mut self, src: &VulkanBuffer, src_offset: u64, dst: &VulkanBuffer, dst_offset: u64, size: u64,
     ) -> Result<(), VulkanError> {
@@ -342,14 +336,14 @@ impl VulkanCommandEncoder {
         validate::validate_copy_buffer_to_buffer(src.usage(), src.size(), src_offset, dst.usage(), dst.size(), dst_offset, size, same)?;
         if size == 0 { return Ok(()); }
         let (src_span, dst_span) = (BufferSpan::new(src.raw(), src_offset, src_offset + size), BufferSpan::new(dst.raw(), dst_offset, dst_offset + size));
-        if self.pending_transfer.needs_flush_before(src_span, dst_span) { self.flush_pending_transfer_barrier(); }
+        self.prepare_buffer_transfer(src_span, dst_span, dst);
         let region = vk::BufferCopy { src_offset, dst_offset, size };
         // SAFETY: `self.active` is recording; `src` and `dst` are bounds-checked and retained.
         unsafe { self.shared.raw.cmd_copy_buffer(self.active, src.raw(), dst.raw(), &[region]) };
         self.uses.buffers.push(src.clone());
         self.uses.buffers.push(dst.clone());
         self.record_cmd(1);
-        self.end_buffer_copy(src_span, dst_span, dst.usage());
+        self.finish_buffer_copy(Some(src), src_span, dst, dst_span);
         Ok(())
     }
 
@@ -363,14 +357,14 @@ impl VulkanCommandEncoder {
         validate_buffer_span(dst.size(), dst_offset, size)?;
         if size == 0 { return Ok(()); }
         let (src_span, dst_span) = (BufferSpan::new(src.buffer, src.offset, src_end), BufferSpan::new(dst.raw(), dst_offset, dst_offset + size));
-        if self.pending_transfer.needs_flush_before(src_span, dst_span) { self.flush_pending_transfer_barrier(); }
+        self.prepare_buffer_transfer(src_span, dst_span, dst);
         let region = vk::BufferCopy { src_offset: src.offset, dst_offset, size };
         // SAFETY: `src.slab` is retained in `self.uses.upload_slabs` and pinned on submit.
         unsafe { self.shared.raw.cmd_copy_buffer(self.active, src.buffer, dst.raw(), &[region]) };
         self.uses.upload_slabs.push(Arc::clone(&src.slab));
         self.uses.buffers.push(dst.clone());
         self.record_cmd(1);
-        self.end_buffer_copy(src_span, dst_span, dst.usage());
+        self.finish_buffer_copy(None, src_span, dst, dst_span);
         Ok(())
     }
 
@@ -386,7 +380,7 @@ impl VulkanCommandEncoder {
         let meta = CopyTextureMeta::from_texture(dst);
         let Some(region) = build_buf_img_copy_checked(src.size(), src_offset, bytes_per_row, rows_per_image, meta, mip_level, origin, extent, aspect)? else { return Ok(()); };
         let full = is_full_texture_overwrite(meta, mip_level, origin, extent, aspect);
-        self.record_buf_to_tex(src.raw(), dst, mip_level, region, full);
+        self.record_buf_to_tex(src.raw(), dst, mip_level, region, full); self.note_transfer_read(src);
         self.uses.buffers.push(src.clone());
         Ok(())
     }
@@ -424,12 +418,12 @@ impl VulkanCommandEncoder {
         if !src.usage().contains(TextureUsages::COPY_SRC) { return Err(VulkanError::InvalidArgument("copy_texture_to_buffer source lacks COPY_SRC")); }
         if !dst.usage().contains(BufferUsages::COPY_DST) { return Err(VulkanError::InvalidArgument("copy_texture_to_buffer destination lacks COPY_DST")); }
         let Some(region) = build_buf_img_copy_checked(dst.size(), dst_offset, bytes_per_row, rows_per_image, CopyTextureMeta::from_texture(src), mip_level, origin, extent, aspect)? else { return Ok(()); };
-        self.flush_pending_transfer_barrier();
+        self.flush_pending_transfer_barrier(); self.ensure_pre_transfer_buffer_barrier(dst);
         self.transition_subresources(src, mip_level, 1, region.image_subresource.base_array_layer, region.image_subresource.layer_count, state_for_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL));
         // SAFETY: `src` transitioned to `TRANSFER_SRC_OPTIMAL`; both retained.
         unsafe { self.shared.raw.cmd_copy_image_to_buffer(self.active, src.raw(), vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst.raw(), &[region]) };
         if let Some(layout) = src.post_write_shader_layout() { self.transition_subresources(src, mip_level, 1, region.image_subresource.base_array_layer, region.image_subresource.layer_count, state_for_layout(layout)); }
-        self.emit_transfer_write_barrier();
+        self.note_buffer_access(dst, ACCESS_TRANSFER | ACCESS_TRANSFER_WRITE, false); self.emit_transfer_write_barrier();
         self.uses.textures.push(src.clone());
         self.uses.buffers.push(dst.clone());
         self.record_cmd(2);
@@ -527,8 +521,15 @@ impl VulkanCommandEncoder {
         self.uses.textures.push(tex.clone());
     }
 
+    pub(crate) fn emit_pre_transfer_barrier(&mut self, src: vk::PipelineStageFlags, src_access: vk::AccessFlags) {
+        let mb = [vk::MemoryBarrier { src_access_mask: src_access, dst_access_mask: vk::AccessFlags::TRANSFER_WRITE, ..Default::default() }];
+        // SAFETY: global pre-transfer WAR/WAW barrier on recording `self.active`.
+        unsafe { self.shared.raw.cmd_pipeline_barrier(self.active, src, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), if src_access.is_empty() { &[] } else { &mb }, &[], &[]) };
+        self.record_cmd(1);
+    }
+
     pub(crate) fn emit_transfer_write_barrier(&mut self) {
-        self.pending_transfer.clear();
+        self.pending_transfer.clear(); self.pre_transfer.on_transfer_write_barrier();
         #[cfg(test)]
         { self.transfer_write_barriers = self.transfer_write_barriers.saturating_add(1); }
         let mb = vk::MemoryBarrier { src_access_mask: vk::AccessFlags::TRANSFER_WRITE, dst_access_mask: vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::HOST_READ, ..Default::default() };
@@ -791,7 +792,7 @@ impl VulkanCommandEncoder {
     pub(crate) fn discard_with(&mut self, end: impl FnOnce(&vk::Device, vk::CommandBuffer) -> vk::VkResult<()>) {
         self.active_render_extent = None;
         self.pass_binds.reset();
-        self.pending_transfer.clear();
+        self.pending_transfer.clear(); self.pre_transfer.reset();
         self.local_transient.clear();
         if let Some(mut pool) = self.pool.take() {
             if core::mem::replace(&mut self.recording, false) { end(&self.shared.raw, self.active).ok(); }

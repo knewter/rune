@@ -1,7 +1,7 @@
 //! Persistent per-chunk GPU vertex-buffer arena (`ChunkArena`) and [`DrawChunkRef`].
 //!
-//! Lazily boxed inside [`super::Uploads`] (`0 B` heap and `0 B` VRAM when unused or when
-//! `RUNE_SPATIAL_NODES=0`). Each eligible content-local draw chunk keeps a persistent bucketed
+//! Lazily boxed inside [`super::Uploads`] (`0 B` heap and `0 B` VRAM when unused or disabled in
+//! tests). Each eligible content-local draw chunk keeps a persistent bucketed
 //! slice inside a dedicated [`GrowBuffer`] along with cached per-chunk [`RunKind`] and
 //! [`BatchBind`] tables. On a pure-scroll frame where every chunk's `(revision, len, epoch)`
 //! matches, `Renderer::prepare_chunks` skips instance hashing, reclassification, batching, and
@@ -667,14 +667,15 @@ impl ChunkArena {
         count
     }
 
-    /// Drops slots not referenced on the latest active frame during visible idle rest.
+    /// Drops slots not referenced on the latest active frame during visible idle rest, dropping
+    /// the wide GPU buffer when no surviving slot needs wide capacity (`OwnedBuffer` defers
+    /// WebGPU destruction past open tracked encoders).
     pub(crate) fn evict_unused_for_idle(&mut self) {
         let frame = self.frame;
         let Self {
             slots,
             wide,
             compact,
-            active_chunks,
             ..
         } = self;
         slots.retain(|_, s| {
@@ -691,7 +692,16 @@ impl ChunkArena {
                 *compact = None;
             }
         }
-        active_chunks.shrink_to_fit();
+        if self.slots.values().all(|s| s.cap == 0) {
+            self.buffer = None;
+            self.wide.clear();
+            self.wide.free.shrink_to_fit();
+            if self.slots.is_empty() {
+                self.deactivate();
+                self.slots.shrink_to_fit();
+            }
+        }
+        self.active_chunks.shrink_to_fit();
         self.id_scratch.clear();
         self.id_scratch.shrink_to_fit();
         self.demand_scratch.clear();

@@ -7,12 +7,14 @@ use crate::types::Display;
 
 use super::slot::{
     ANCESTORS_STALE_BIT, BoxLayout, CHILD_LEN_MASK, COMMIT_DIRTY_BIT, HAS_CTX_BIT,
-    HIDDEN_CLEARED_BIT, MUTATED_BIT, OOF_ONLY_DIRTY_BIT, SlotId, SlotMeta, reserve_quarter_octave,
+    HIDDEN_CLEARED_BIT, MUTATED_BIT, OOF_ONLY_DIRTY_BIT, SlotId, SlotMeta, encode_style_flags,
+    reserve_quarter_octave,
 };
 use super::{
-    CommitPhase, LayoutStore, PARKED, PARKED_STAGED, ParkedSlotLayout, UNMOUNTED,
-    UniformDirtyEvent, attach_children, attach_children_logged, child_span_cap, detach_children,
-    detach_children_logged, is_mounted,
+    CommitPhase, LayoutStore, ParkedSlotLayout, STATE_EXITING, STATE_MOUNTED, STATE_PARKED,
+    STATE_PARKED_EXITING, STATE_PARKED_STAGED, STATE_PARKED_STAGED_EXITING, STATE_UNMOUNTED,
+    UNMOUNTED, UniformDirtyEvent, attach_children, attach_children_logged, child_span_cap,
+    detach_children, detach_children_logged, is_mounted, is_valid_node_idx,
 };
 
 pub(super) enum ReconcileMode<'a> {
@@ -48,6 +50,13 @@ impl LayoutStore {
     #[inline]
     pub fn begin_commit(&mut self) {
         self.clear_commit_dirty_slots();
+        debug_assert!(
+            self.staged_retire.is_empty(),
+            "begin_commit called with uncommitted staged_retire",
+        );
+        if !self.staged_retire.is_empty() {
+            self.commit_staged_retire();
+        }
         if self.dead_children > self.curr_children.len() / 2 {
             self.compact_children_arena();
         }
@@ -58,19 +67,52 @@ impl LayoutStore {
             self.born_commit.fill(0);
         }
         self.partial.clear();
-        core::mem::swap(&mut self.prev_live_slots, &mut self.curr_live_slots);
-        self.curr_live_slots.clear();
+        self.full_undo.begin(
+            self.meta.len(),
+            self.curr_children.len(),
+            self.dead_children,
+            self.mutated_slots.len(),
+            self.adopted_parked,
+            !self.custom_node_idx.is_empty(),
+        );
+        core::mem::swap(&mut self.prev_mounted_bits, &mut self.mounted_bits);
+        let words = self.meta.len().div_ceil(64);
+        self.mounted_bits.fill(0);
+        if self.mounted_bits.len() < words {
+            self.mounted_bits.resize(words, 0);
+        } else if self.mounted_bits.len() > words {
+            self.mounted_bits.truncate(words);
+        }
         self.child_scratch.clear();
-        // Reset only previously mounted slots so `PARKED` and `PARKED_STAGED` slots stay
-        // untouched across commits in `O(mounted)`.
-        for &s in &self.prev_live_slots {
-            if let Some(entry) = self.node_idx.get_mut(s as usize)
-                && is_mounted(*entry)
-            {
-                *entry = UNMOUNTED;
+        // Reset only previously mounted slots so `PARKED`, `PARKED_STAGED`, and `EXITING` slots
+        // stay untouched across commits in `O(slot_cap / 64 + mounted)`.
+        let state_len = self.slot_state.len();
+        for (wi, &word) in self.prev_mounted_bits.iter().enumerate() {
+            if word == 0 {
+                continue;
+            }
+            let base = wi << 6;
+            if word == u64::MAX && base + 64 <= state_len {
+                debug_assert!(
+                    self.slot_state[base..base + 64].iter().all(|&s| s == STATE_MOUNTED)
+                );
+                self.slot_state[base..base + 64].fill(STATE_UNMOUNTED);
+                continue;
+            }
+            let mut w = word;
+            while w != 0 {
+                let idx = base + w.trailing_zeros() as usize;
+                if let Some(entry) = self.slot_state.get_mut(idx)
+                    && *entry == STATE_MOUNTED
+                {
+                    *entry = STATE_UNMOUNTED;
+                }
+                w &= w - 1;
             }
         }
-        debug_assert!(self.node_idx.len() > 4096 || self.node_idx.iter().all(|&n| !is_mounted(n)));
+        debug_assert!(
+            self.slot_state.len() > 4096 || self.slot_state.iter().all(|&s| !is_mounted(s))
+        );
         self.prev_live = self.live_count();
         self.visited_existing = 0;
     }
@@ -92,42 +134,40 @@ impl LayoutStore {
         }
     }
 
-    #[inline]
+    #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
     pub fn can_reuse(&self, key: u64, slot: SlotId) -> bool {
         let idx = slot.0 as usize;
         self.slot_owns_key(key, slot)
-            && self.node_idx.get(idx).copied() == Some(UNMOUNTED)
+            && self.slot_state.get(idx).copied() == Some(STATE_UNMOUNTED)
             && self.meta.get(idx).is_some_and(|m| !m.has_mutated())
     }
 
     #[inline]
     pub fn is_used_this_commit(&self, key: u64) -> bool {
         self.key_get(key)
-            .is_some_and(|s| self.node_idx.get(s as usize).copied().is_some_and(is_mounted))
+            .is_some_and(|s| self.slot_state.get(s as usize).copied().is_some_and(is_mounted))
     }
+
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn is_full_flattening(&self) -> bool { self.phase == CommitPhase::Flattening }
 
     #[inline]
     pub fn reuse_slot(&mut self, slot: SlotId, node_idx: u32) {
         let idx = slot.0 as usize;
-        debug_assert!(idx < self.meta.len());
-        debug_assert!(is_mounted(node_idx));
-        let prev = self.node_idx[idx];
-        debug_assert!(!matches!(prev, PARKED | PARKED_STAGED));
-        if self.phase == CommitPhase::PartialFlattening {
-            if prev == UNMOUNTED {
-                self.visited_existing += 1;
-            } else if idx < self.partial.saved_meta_len && self.born_commit[idx] != self.commit_gen {
-                self.record_partial_slot_undo(slot.0);
-            }
-            self.node_idx[idx] = node_idx;
-            return;
-        }
-        if prev == UNMOUNTED {
+        debug_assert!(idx < self.meta.len() && is_valid_node_idx(node_idx));
+        let prev = self.slot_state[idx];
+        debug_assert!(is_mounted(prev) || prev == STATE_UNMOUNTED);
+        if prev == STATE_UNMOUNTED {
             self.visited_existing += 1;
-            reserve_quarter_octave(&mut self.curr_live_slots, 1);
-            self.curr_live_slots.push(slot.0);
+        } else if self.phase == CommitPhase::PartialFlattening
+            && idx < self.partial.saved_meta_len
+            && self.born_commit[idx] != self.commit_gen
+        {
+            self.record_partial_slot_undo(slot.0);
         }
-        self.node_idx[idx] = node_idx;
+        self.set_slot_state(idx, STATE_MOUNTED);
+        self.set_mounted_node_idx(slot.0, node_idx);
     }
 
     #[inline]
@@ -136,45 +176,77 @@ impl LayoutStore {
     }
 
     #[inline]
-    pub fn reuse_slots_iter(
-        &mut self,
-        slots: impl ExactSizeIterator<Item = SlotId>,
-        first_node_idx: u32,
-    ) {
-        let count = slots.len();
-        if count == 0 {
+    pub fn reuse_slots_iter(&mut self, slots: impl ExactSizeIterator<Item = SlotId>, first_node_idx: u32) {
+        self.reuse_slots_with(slots, Some(first_node_idx));
+    }
+
+    /// Reuses resident `slots` in the active commit with identity mapping (`node_idx[s] = s.0`).
+    #[inline]
+    #[doc(hidden)]
+    pub fn reuse_slots_identity(&mut self, slots: impl ExactSizeIterator<Item = SlotId>) {
+        self.reuse_slots_with(slots, None);
+    }
+
+    /// Reuses contiguous resident slots `start..start + len` with identity mapping (`node_idx[s] = s`).
+    /// During `CommitPhase::Flattening` every slot in the range must be `STATE_UNMOUNTED`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn reuse_slot_range_identity(&mut self, start: u32, len: u32) {
+        if len == 0 { return; }
+        let (s, n) = (start as usize, len as usize);
+        let end = s + n;
+        debug_assert!(end <= self.meta.len() && end <= self.slot_state.len());
+        if self.phase != CommitPhase::Flattening || !self.custom_node_idx.is_empty() {
+            self.reuse_slots_identity((0..len).map(|k| SlotId(start + k)));
             return;
         }
-        if self.phase == CommitPhase::PartialFlattening {
-            let saved_meta = self.partial.saved_meta_len;
-            for (k, slot) in slots.enumerate() {
-                let idx = slot.0 as usize;
-                debug_assert!(idx < self.meta.len());
-                let prev = self.node_idx[idx];
-                debug_assert!(!matches!(prev, PARKED | PARKED_STAGED));
-                if prev == UNMOUNTED {
-                    self.visited_existing += 1;
-                } else if idx < saved_meta && self.born_commit[idx] != self.commit_gen {
-                    self.record_partial_slot_undo(slot.0);
-                }
-                self.node_idx[idx] = first_node_idx + k as u32;
-            }
-            return;
-        }
-        reserve_quarter_octave(&mut self.curr_live_slots, count);
-        for (k, slot) in slots.enumerate() {
-            let idx = slot.0 as usize;
-            debug_assert!(idx < self.meta.len());
-            let prev = self.node_idx[idx];
-            debug_assert!(!matches!(prev, PARKED | PARKED_STAGED));
-            if prev == UNMOUNTED {
-                self.visited_existing += 1;
-                self.curr_live_slots.push(slot.0);
-            }
-            self.node_idx[idx] = first_node_idx + k as u32;
+        debug_assert!(self.slot_state[s..end].iter().all(|&st| st == STATE_UNMOUNTED));
+        self.slot_state[s..end].fill(STATE_MOUNTED);
+        self.visited_existing += n;
+        let (first_word, last_word) = (s >> 6, (end - 1) >> 6);
+        let (start_mask, end_mask) = (!0u64 << (s & 63), !0u64 >> (end.wrapping_neg() & 63));
+        if first_word == last_word {
+            self.mounted_bits[first_word] |= start_mask & end_mask;
+        } else {
+            self.mounted_bits[first_word] |= start_mask;
+            self.mounted_bits[first_word + 1..last_word].fill(u64::MAX);
+            self.mounted_bits[last_word] |= end_mask;
         }
     }
 
+    #[inline]
+    fn reuse_slots_with(&mut self, slots: impl ExactSizeIterator<Item = SlotId>, first_node_idx: Option<u32>) {
+        if slots.len() == 0 { return; }
+        let identity_only = first_node_idx.is_none() && self.custom_node_idx.is_empty();
+        if self.phase == CommitPhase::Flattening && identity_only {
+            for slot in slots {
+                let idx = slot.0 as usize;
+                debug_assert!(idx < self.meta.len());
+                let prev = self.slot_state[idx];
+                debug_assert!(is_mounted(prev) || prev == STATE_UNMOUNTED);
+                self.visited_existing += usize::from(prev == STATE_UNMOUNTED);
+                self.set_slot_state(idx, STATE_MOUNTED);
+            }
+            return;
+        }
+        let partial = self.phase == CommitPhase::PartialFlattening;
+        let saved_meta = self.partial.saved_meta_len;
+        for (k, slot) in slots.enumerate() {
+            let idx = slot.0 as usize;
+            debug_assert!(idx < self.meta.len());
+            let prev = self.slot_state[idx];
+            debug_assert!(is_mounted(prev) || prev == STATE_UNMOUNTED);
+            if prev == STATE_UNMOUNTED {
+                self.visited_existing += 1;
+            } else if partial && idx < saved_meta && self.born_commit[idx] != self.commit_gen {
+                self.record_partial_slot_undo(slot.0);
+            }
+            self.set_slot_state(idx, STATE_MOUNTED);
+            if !identity_only {
+                self.set_mounted_node_idx(slot.0, first_node_idx.map_or(slot.0, |b| b + k as u32));
+            }
+        }
+    }
 
     pub fn sync_node(
         &mut self,
@@ -257,40 +329,47 @@ impl LayoutStore {
         let child_len = (self.child_scratch.len() - child_mark) as u32;
         let idx = s as usize;
         let is_partial = self.phase == CommitPhase::PartialFlattening;
+        let is_full = self.phase == CommitPhase::Flattening;
         let is_preexisting_partial = is_partial
             && idx < self.partial.saved_meta_len
             && self.born_commit[idx] != self.commit_gen;
-        let prev_node_idx = self.node_idx[idx];
-        let was_parked = prev_node_idx == PARKED;
-        let was_staged = prev_node_idx == PARKED_STAGED;
-        let first_visit = !is_mounted(prev_node_idx);
-        if prev_node_idx == UNMOUNTED {
+        let is_preexisting_full = is_full
+            && idx < self.full_undo.saved_meta_len
+            && self.born_commit[idx] != self.commit_gen;
+        let mut full_slot_recorded = false;
+        let prev_state = self.slot_state[idx];
+        let was_parked = matches!(prev_state, STATE_PARKED | STATE_PARKED_EXITING);
+        let was_staged = matches!(prev_state, STATE_PARKED_STAGED | STATE_PARKED_STAGED_EXITING);
+        let was_exiting = prev_state == STATE_EXITING;
+        let first_visit = !is_mounted(prev_state);
+        if prev_state == STATE_UNMOUNTED {
             self.visited_existing += 1;
-            if !is_partial {
-                reserve_quarter_octave(&mut self.curr_live_slots, 1);
-                self.curr_live_slots.push(s);
-            }
-        } else if was_parked || was_staged {
+        } else if was_parked || was_staged || was_exiting {
             if is_preexisting_partial {
                 self.record_partial_slot_undo(s);
+            } else if is_preexisting_full {
+                self.record_full_slot_undo(s);
+                full_slot_recorded = true;
+                self.full_undo.state_undo.push((s, prev_state));
             }
             if was_parked {
                 self.parked_count -= 1;
                 self.adopted_parked = true;
-            } else {
+            } else if was_staged {
                 self.staged_parked_count -= 1;
+            } else {
+                self.exiting_count -= 1;
             }
             if !is_partial {
                 self.born_commit[idx] = self.commit_gen;
             }
-            reserve_quarter_octave(&mut self.curr_live_slots, 1);
-            self.curr_live_slots.push(s);
             self.mark_box_written(idx);
         } else if is_preexisting_partial {
             self.record_partial_slot_undo(s);
         }
-        debug_assert!(is_mounted(node_idx));
-        self.node_idx[idx] = node_idx;
+        debug_assert!(is_valid_node_idx(node_idx));
+        self.set_slot_state(idx, STATE_MOUNTED);
+        self.set_mounted_node_idx(s, node_idx);
 
         let old_start = self.meta[idx].child_start as usize;
         let old_len = self.meta[idx].child_len();
@@ -303,6 +382,10 @@ impl LayoutStore {
                 != &self.child_scratch[child_mark..]
         };
         if kids_changed {
+            if is_preexisting_full && !full_slot_recorded {
+                self.record_full_slot_undo(s);
+                full_slot_recorded = true;
+            }
             let old_arena = self.curr_children.as_slice();
             if is_partial {
                 detach_children_logged(
@@ -315,6 +398,18 @@ impl LayoutStore {
                     &self.born_commit,
                     self.commit_gen,
                     &mut self.partial.parent_undo,
+                );
+            } else if is_full {
+                detach_children_logged(
+                    &mut self.parents,
+                    old_arena,
+                    s,
+                    old_start,
+                    old_len as usize,
+                    self.full_undo.saved_meta_len,
+                    &self.born_commit,
+                    self.commit_gen,
+                    &mut self.full_undo.parent_undo,
                 );
             } else {
                 detach_children(&mut self.parents, old_arena, s, old_start, old_len as usize);
@@ -333,6 +428,16 @@ impl LayoutStore {
                     self.commit_gen,
                     &mut self.partial.parent_undo,
                 );
+            } else if is_full && kids_changed {
+                attach_children_logged(
+                    &mut self.parents,
+                    s,
+                    new_kids,
+                    self.full_undo.saved_meta_len,
+                    &self.born_commit,
+                    self.commit_gen,
+                    &mut self.full_undo.parent_undo,
+                );
             } else {
                 attach_children(&mut self.parents, s, new_kids);
             }
@@ -345,12 +450,16 @@ impl LayoutStore {
         } else if child_span_cap(old_len) == child_span_cap(child_len) {
             let cap = child_span_cap(child_len);
             let len_usize = child_len as usize;
-            if is_partial {
-                let saved_len = self.partial.saved_curr_children_len;
+            if is_partial || is_full {
+                let (saved_len, child_undo) = if is_partial {
+                    (self.partial.saved_curr_children_len, &mut self.partial.child_undo)
+                } else {
+                    (self.full_undo.saved_curr_children_len, &mut self.full_undo.child_undo)
+                };
                 for k in 0..len_usize {
                     let pos = old_start + k;
                     if pos < saved_len {
-                        self.partial.child_undo.push((pos as u32, self.curr_children[pos]));
+                        child_undo.push((pos as u32, self.curr_children[pos]));
                     }
                     self.curr_children[pos] = self.child_scratch[child_mark + k];
                 }
@@ -358,7 +467,7 @@ impl LayoutStore {
                     let pos = old_start + k;
                     if self.curr_children[pos] != UNMOUNTED {
                         if pos < saved_len {
-                            self.partial.child_undo.push((pos as u32, self.curr_children[pos]));
+                            child_undo.push((pos as u32, self.curr_children[pos]));
                         }
                         self.curr_children[pos] = UNMOUNTED;
                     }
@@ -378,44 +487,64 @@ impl LayoutStore {
 
         let old_pos = self.styles[idx].position();
         let style_changed = self.styles[idx] != style;
-        if style_changed {
+        let style_flags = if style_changed {
             if is_preexisting_partial {
                 let prev = core::mem::replace(&mut self.styles[idx], style);
                 self.partial.style_undo.push((s, prev));
+            } else if is_preexisting_full {
+                if !full_slot_recorded { self.record_full_slot_undo(s); full_slot_recorded = true; }
+                let prev = core::mem::replace(&mut self.styles[idx], style);
+                self.full_undo.style_undo.push((s, prev));
             } else {
                 self.styles[idx] = style;
             }
-        }
+            encode_style_flags(self.styles[idx].compute_style_flags())
+        } else {
+            debug_assert_eq!(self.meta[idx].style_flags(), encode_style_flags(self.styles[idx].compute_style_flags()));
+            self.meta[idx].style_flags()
+        };
         let new_pos = self.styles[idx].position();
         let slot_display = self.styles[idx].display();
         if !self.grid_infos.is_empty()
             && (slot_display != Display::Grid || child_len == 0)
             && let Some(prev) = self.grid_infos.remove(&(s as u64))
-            && is_preexisting_partial
         {
-            self.partial.grid_info_undo.push((s as u64, prev));
+            if is_preexisting_partial {
+                self.partial.grid_info_undo.push((s as u64, prev));
+            } else if is_preexisting_full {
+                self.full_undo.grid_info_undo.push((s as u64, prev));
+            }
         }
 
         let force_measure_dirty = matches!(mode, ReconcileMode::Live { force_measure_dirty: true });
         let had_measure = self.meta[idx].has_context();
         let has_measure = measure.is_some();
+        let measure_will_change = match (had_measure, measure) {
+            (false, None) => false,
+            (false, Some(_)) | (true, None) => true,
+            (true, Some(new_m)) => force_measure_dirty || self.leaf_hashes[idx] != new_m,
+        };
+        if measure_will_change && is_preexisting_full && !full_slot_recorded {
+            self.record_full_slot_undo(s);
+            full_slot_recorded = true;
+        }
         let measure_changed = match (had_measure, measure) {
             (false, None) => false,
             (false, Some(new_m)) => { self.leaf_hashes[idx] = new_m; true }
             (true, None) => { self.leaf_hashes[idx] = 0; true }
             (true, Some(new_m)) => {
-                let changed = force_measure_dirty || self.leaf_hashes[idx] != new_m;
                 self.leaf_hashes[idx] = new_m;
-                changed
+                measure_will_change
             }
         };
+        let _ = full_slot_recorded;
         let was_mutated = self.meta[idx].has_mutated();
         let ancestors_stale = self.meta[idx].has_ancestors_stale();
         let was_commit_dirty = self.meta[idx].is_commit_dirty();
         let was_oof_only = self.meta[idx].is_oof_only_dirty();
         let was_hidden_cleared = self.meta[idx].is_hidden_cleared();
-        let now_mutated = was_mutated || style_changed || kids_changed || measure_changed;
-        if style_changed || kids_changed || measure_changed || was_parked || was_staged {
+        let now_mutated = was_mutated || style_changed || kids_changed || measure_changed || was_exiting;
+        if style_changed || kids_changed || measure_changed || was_parked || was_staged || was_exiting {
             self.invalidate_cull_column_slot(s);
         }
         let track_grids = !self.uniform_grids.is_empty();
@@ -425,6 +554,7 @@ impl LayoutStore {
                 let self_dirty = style_changed
                     || kids_changed
                     || measure_changed
+                    || was_exiting
                     || ancestors_stale
                     || (was_mutated && self.caches[idx].is_empty());
                 let dirty = self_dirty || children_dirty;
@@ -476,11 +606,8 @@ impl LayoutStore {
                 (dirty, was_commit_dirty || (dirty && track_grids), false, oof_only)
             }
             ReconcileMode::Parked(warm) => {
-                if track_grids
-                    && let Some(prev) = self.uniform_grids.remove(&(s as u64))
-                    && is_preexisting_partial
-                {
-                    self.partial.uniform_grid_undo.push((s as u64, prev));
+                if track_grids {
+                    self.remove_uniform_grid(s as u64);
                 }
                 if is_preexisting_partial {
                     self.partial_save_cache_for_parked(idx);
@@ -492,9 +619,12 @@ impl LayoutStore {
                     }
                     if !self.grid_infos.is_empty()
                         && let Some(prev) = self.grid_infos.remove(&(s as u64))
-                        && is_preexisting_partial
                     {
-                        self.partial.grid_info_undo.push((s as u64, prev));
+                        if is_preexisting_partial {
+                            self.partial.grid_info_undo.push((s as u64, prev));
+                        } else if is_preexisting_full {
+                            self.full_undo.grid_info_undo.push((s as u64, prev));
+                        }
                     }
                     self.caches[idx] = w.cache;
                     self.invalidate_cull_cleared_for_slot(s);
@@ -524,6 +654,7 @@ impl LayoutStore {
             && !dirty
             && !was_parked
             && !was_staged
+            && !was_exiting
             && self.styles[idx].is_hidden();
         if was_hidden_cleared && !now_hidden_cleared {
             debug_assert!(self.hidden_cleared_count > 0);
@@ -531,13 +662,10 @@ impl LayoutStore {
         }
         self.meta[idx] = SlotMeta {
             child_start,
-            len_and_flags: child_len
-                | if has_measure { HAS_CTX_BIT } else { 0 }
-                | if now_mutated { MUTATED_BIT } else { 0 }
-                | if now_commit_dirty { COMMIT_DIRTY_BIT } else { 0 }
-                | if now_ancestors_stale { ANCESTORS_STALE_BIT } else { 0 }
-                | if now_oof_only { OOF_ONLY_DIRTY_BIT } else { 0 }
-                | if now_hidden_cleared { HIDDEN_CLEARED_BIT } else { 0 },
+            len_and_flags: child_len | style_flags
+                | if has_measure { HAS_CTX_BIT } else { 0 } | if now_mutated { MUTATED_BIT } else { 0 }
+                | if now_commit_dirty { COMMIT_DIRTY_BIT } else { 0 } | if now_ancestors_stale { ANCESTORS_STALE_BIT } else { 0 }
+                | if now_oof_only { OOF_ONLY_DIRTY_BIT } else { 0 } | if now_hidden_cleared { HIDDEN_CLEARED_BIT } else { 0 },
         };
         if now_mutated && !was_mutated {
             self.mutated_slots.push(s);
@@ -554,11 +682,7 @@ impl LayoutStore {
 
         match mode {
             ReconcileMode::Live { .. } if track_grids && self.uniform_grids.contains_key(&(s as u64)) => {
-                if is_preexisting_partial
-                    && let Some(ug) = self.uniform_grids.get(&(s as u64))
-                {
-                    self.partial.uniform_grid_undo.push((s as u64, ug.clone()));
-                }
+                self.record_uniform_grid_existing(s as u64);
                 if !first_visit
                     || style_changed
                     || kids_changed
@@ -658,7 +782,7 @@ impl LayoutStore {
         };
         let meta = SlotMeta {
             child_start,
-            len_and_flags: child_len
+            len_and_flags: child_len | encode_style_flags(style.compute_style_flags())
                 | if measure.is_some() { HAS_CTX_BIT } else { 0 }
                 | if mutated { MUTATED_BIT } else { 0 }
                 | if track_grids { COMMIT_DIRTY_BIT } else { 0 },
@@ -675,7 +799,8 @@ impl LayoutStore {
             self.leaf_hashes[idx] = hash;
             self.cache_overflow[idx] = ov;
             self.born_commit[idx] = self.commit_gen;
-            self.node_idx[idx] = node_idx;
+            self.set_slot_state(idx, STATE_MOUNTED);
+            self.set_mounted_node_idx(s, node_idx);
             self.slot_keys[idx] = key;
             self.parents[idx] = UNMOUNTED;
         } else {
@@ -686,7 +811,7 @@ impl LayoutStore {
             reserve_quarter_octave(&mut self.leaf_hashes, 1);
             reserve_quarter_octave(&mut self.cache_overflow, 1);
             reserve_quarter_octave(&mut self.born_commit, 1);
-            reserve_quarter_octave(&mut self.node_idx, 1);
+            reserve_quarter_octave(&mut self.slot_state, 1);
             reserve_quarter_octave(&mut self.slot_keys, 1);
             reserve_quarter_octave(&mut self.parents, 1);
             self.meta.push(meta);
@@ -696,7 +821,18 @@ impl LayoutStore {
             self.leaf_hashes.push(hash);
             self.cache_overflow.push(ov);
             self.born_commit.push(self.commit_gen);
-            self.node_idx.push(node_idx);
+            self.slot_state.push(STATE_MOUNTED);
+            if !self.custom_node_idx.is_empty() {
+                reserve_quarter_octave(&mut self.custom_node_idx, 1);
+                self.custom_node_idx.push(node_idx);
+            } else if node_idx != s {
+                self.write_custom_node_idx(s, node_idx);
+            }
+            if (idx & 63) == 0 {
+                self.mounted_bits.push(1);
+            } else {
+                self.mounted_bits[idx >> 6] |= 1u64 << (idx & 63);
+            }
             self.slot_keys.push(key);
             self.parents.push(UNMOUNTED);
             self.mark_new_box_written(idx);
@@ -726,8 +862,6 @@ impl LayoutStore {
             }
             self.partial.born_slots.push(s);
         }
-        reserve_quarter_octave(&mut self.curr_live_slots, 1);
-        self.curr_live_slots.push(s);
         if mutated {
             self.mutated_slots.push(s);
         }
@@ -744,30 +878,8 @@ impl LayoutStore {
 
 
     pub fn finish_flatten(&mut self) {
-        self.clear_commit_dirty_slots();
-        self.phase = CommitPhase::BetweenCommits;
-        if self.visited_existing == self.prev_live {
-            return;
-        }
-        for i in 0..self.prev_live_slots.len() {
-            let s = self.prev_live_slots[i];
-            let idx = s as usize;
-            if self.node_idx[idx] != UNMOUNTED {
-                continue;
-            }
-            let key = self.slot_keys[idx];
-            if key == 0 && self.zero_key_slot != Some(s) {
-                continue;
-            }
-            self.record_retired_slot(key, s);
-            self.key_remove(key);
-            self.clear_slot(s);
-            self.slot_keys[idx] = 0;
-            if key == 0 {
-                self.zero_key_slot = None;
-            }
-            self.free.push(s);
-        }
+        self.stage_unvisited_retire();
+        self.commit_staged_retire();
     }
 
     #[inline]

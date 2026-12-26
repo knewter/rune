@@ -35,7 +35,7 @@ fn try_encode_node(idx: usize) -> Option<NonZeroU32> {
 }
 
 #[inline]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn encode_modal(idx: usize) -> NonZeroU32 {
     try_encode_node(idx).expect("active modal node index fits in NonZeroU32")
 }
@@ -208,12 +208,11 @@ impl crate::runtime::RuntimeCore {
                     && self.pointer.hovers()
                     && !self.edit.selectable.phase.dragging()
                     && self.tree.built_matches()
-                    && !self.paint.has_active_retained_layers()
                     && self.in_viewport(x, y) =>
             {
                 let top = known_top.unwrap_or_else(|| self.pos_top());
                 if let Some(t) = top
-                    && t < self.tree.nodes.len()
+                    && self.tree.is_alive(t)
                     && !self.top_has_hover_or_press_descendants(t)
                     && !self.node_has_subnode_hover(t)
                     && let Some(encoded) = try_encode_node(t)

@@ -30,6 +30,7 @@ impl Default for ImageAtlas {
             deferred_prev_frame: Vec::new(),
             backing: Backing::default(),
             gpu_device_key: None,
+            gpu_pins: crate::gpu_upload::GpuPinSet::default(),
             atlas_id: crate::residency::next_atlas_id(),
             layout_gen: 0,
             dirty_pages: Vec::new(),
@@ -42,6 +43,9 @@ impl Default for ImageAtlas {
             shown_slots: Vec::new(),
             touched_pages: Vec::new(),
             shown_pages: Vec::new(),
+            touched_cached: Vec::new(),
+            touched_cached_index: FxHashMap::default(),
+            shown_cached: Vec::new(),
             head_slots_by_source: FxHashMap::default(),
             tail_slots_by_source: FxHashMap::default(),
             shared_tail_pages: FxHashMap::default(),
@@ -148,6 +152,7 @@ impl ImageAtlas {
     /// Drops any standalone/block head slots belonging to `source_id` in this atlas in O(1) time
     /// via `head_slots_by_source`, leaving its shared tail slots untouched.
     pub(super) fn drop_head_slots_for_source(&mut self, source_id: u64) {
+        self.gpu_pins.clear_awaiting_replacement(source_id);
         let Some(levels) = self.head_slots_by_source.remove(&source_id) else {
             return;
         };

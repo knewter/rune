@@ -24,7 +24,7 @@ fn rig() -> Runtime<S> {
 }
 
 fn id(rt: &Runtime<S>, key: &str) -> NodeId {
-    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id
+    rt.tree.walk_nodes().find(|(_, n)| n.key.as_deref() == Some(key)).unwrap().1.id
 }
 
 /// The press track's target and value, and the hover track's target, for `key`.
@@ -36,7 +36,7 @@ fn looks(rt: &Runtime<S>, key: &str) -> (f32, f32, f32) {
 
 /// The most any element shows pressed or hovered now.
 fn lit_anywhere(rt: &Runtime<S>) -> f32 {
-    rt.tree.nodes.iter().map(|n| {
+    rt.tree.walk_nodes().map(|(_, n)| {
         let store = rt.scene.store();
         [store.target(n.id, P_PRESS), rt.scene.get(n.id, P_PRESS), store.target(n.id, P_HOVER), rt.scene.get(n.id, P_HOVER)]
             .into_iter().flatten().fold(0.0f32, f32::max)

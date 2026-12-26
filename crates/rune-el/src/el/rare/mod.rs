@@ -174,6 +174,8 @@ impl std::ops::DerefMut for ElCold {
     #[doc(hidden)] pub virtual_overscan_unpaced: bool,
     /// [`El::virtual_keep_mounted_up_to`](crate::El::virtual_keep_mounted_up_to); `0` disables.
     #[doc(hidden)] pub virtual_keep_mounted_up_to: u32,
+    /// [`El::virtual_initial_quiet_prefix`](crate::El::virtual_initial_quiet_prefix); `0` disables.
+    #[doc(hidden)] pub virtual_initial_quiet_prefix: u32,
     /// [`El::virtual_fill`](crate::El::virtual_fill), offscreen overscan fill policy.
     #[doc(hidden)] pub virtual_fill: crate::el::VirtualFill,
     /// [`El::virtual_row_heights`](crate::El::virtual_row_heights).
@@ -196,8 +198,6 @@ impl std::ops::DerefMut for ElCold {
     #[doc(hidden)] pub virtual_items: Option<Rc<dyn crate::el::items::VirtualItems>>,
     /// [`El::retained`](crate::El::retained): opt-in keyed retained reactive boundary.
     #[doc(hidden)] pub retained: Option<Rc<crate::memo::retained::RetainedSpec>>,
-    /// [`El::retained_layer`](crate::El::retained_layer): opt-in independently presented 2D layer.
-    #[doc(hidden)] pub retained_layer: Option<Box<crate::present::RetainedLayerSpec>>,
     /// The memo this element was expanded from (`El::expand_memo`) to mount virtual rows.
     #[doc(hidden)] pub expanded_memo: Option<crate::memo::BuiltRc>,
     /// Preserved public `memo` / `region` `(path, version)` identity when `El::expand_memo` runs.

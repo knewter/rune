@@ -1,12 +1,12 @@
 //! Content-local spatial scope push/pop, instance tagging, sticky placement, and pure-scroll fast
-//! path for `RUNE_SPATIAL_NODES` (default `1`; opt-out `0`).
+//! path for `SpatialNode` emission (always enabled outside test overrides).
 //!
 //! Isolated `Kind::Layer` scopes (`El::cache`, blur, backdrop blur, effect, shader, affine,
 //! perspective, turn, `scroll_fade_blur`), active `.growth(...)` stacks, `below_sticky` / sticky
 //! fade-exemption, `stuck_fade`, fractional-edge sticky nodes, scrollports containing an
 //! `El::above` / `El::raise` descendant or an `El::above` anchor/boundary target, and overflow
 //! past 255 non-identity nodes fail closed to `sid = 0` (or the enclosing scope) so unrelated
-//! sibling scrollports stay on `SpatialNode` while rendered pixels match `RUNE_SPATIAL_NODES=0`.
+//! sibling scrollports stay on `SpatialNode` while rendered pixels match the flat (`sid = 0`) path.
 
 #![forbid(unsafe_code)]
 
@@ -74,9 +74,6 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         }
         let allow = !self.paint.is_snapshot()
             && self.paint.paint_rank.is_none()
-            && !self.tree.has_retained_layer
-            && !self.paint.has_active_retained_layers()
-            && !self.paint.has_busy_retained_layers()
             && !self.paint.has_lifted_anchors()
             && (!retry || self.paint.spatial.retry_count < MAX_SPATIAL_RETRIES);
         let nodes_gen = self.tree.nodes_gen();
@@ -141,8 +138,8 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         let has_band = crate::runtime::scroll::edge::sticky_band_for(&self.scroll.sticky_bands, pr).is_some();
         let is_virtual_sticky_section = !self.commit.virtuals.is_empty()
             && sticky_y.is_some_and(|(edge, ..)| {
-                crate::runtime::scroll::sticky::virtual_stack::virtual_sticky_section(
-                    &self.tree.nodes,
+                crate::runtime::scroll::sticky::virtual_stack::virtual_sticky_section_tree(
+                    &self.tree,
                     &self.commit.virtuals,
                     i,
                     pr,
@@ -159,7 +156,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             self.spill_active_spatial();
             return 1.0;
         }
-        let own_off = self.scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+        let own_off = self.scene_get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
         let (top, left) = (p.rect.y - own_off.y + pinh.dy, p.rect.x - own_off.x + pinh.dx);
         let row_h = self.paint.row_h_at(i);
         let h = if row_h >= 0.0 { row_h } else { p.rect.h };
@@ -232,18 +229,18 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         if cur_sid == 0 || self.paint.spatial.needs_retry { return; }
         let n = self.tree.node(i);
         let cur_rigid = self.paint.spatial.current_is_rigid_translate();
-        let bad_contain = n.vis.cold.get().is_some_and(|c| c.clip_in_scroll || match c.paint_contain { Some(crate::el::PaintContain::Origin(_)) => true, Some(crate::el::PaintContain::SelfOrigin) => !cur_rigid, None => false });
+        let (bad_contain, clip_in_scroll) = n.vis.cold.get().map_or((false, false), |c| (match c.paint_contain { Some(crate::el::PaintContain::Origin(_)) => true, Some(crate::el::PaintContain::SelfOrigin) => !cur_rigid, None => false }, c.clip_in_scroll));
         let unsupported = blocked || n.above.is_some() || n.vis.has_surface() || n.vis.backdrop_blur > 0.0 || n.vis.effect.is_some() || bad_contain;
-        if unsupported { self.spill_active_spatial(); return; }
+        if unsupported || (clip_in_scroll && !super::cold::allow_clip_in_scroll_cold(self, i, cur_sid)) { self.spill_active_spatial(); return; }
         if rigid::node_spills_active_rigid(self, i) { self.paint.spatial.mark_active_rigid_spilled(); self.disable_keep_for_spatial_retry(); return; }
-        self.paint.spatial.record_node_sid(i, self.tree.nodes.len(), cur_sid);
+        self.paint.spatial.record_node_sid(i, self.tree.slot_cap(), cur_sid);
         let len = self.instances.len();
         if first_instance < len && let Some(k) = self.paint.keep.get_mut() { k.invalidate_clean_inst_spans_from(first_instance); }
         let ok = if let Some((sid, range)) = pre && sid == cur_sid && range.start >= first_instance && range.start < range.end && range.end <= len {
             #[cfg(debug_assertions)] { let want = pack_kind_spatial(Kind::Glyph, cur_sid).to_bits(); for inst in &self.instances[range.clone()] { debug_assert!(inst.params[1].to_bits() == want && inst.spatial_id() == cur_sid && inst.kind() == Some(Kind::Glyph), "pretagged glyph mismatch: params[1]={:#x} want={want:#x}", inst.params[1].to_bits()); } }
             tag_instance_slice(&mut self.instances[first_instance..range.start], cur_sid) && tag_instance_slice(&mut self.instances[range.end..len], cur_sid)
         } else { tag_instance_slice(&mut self.instances[first_instance..len], cur_sid) };
-        if !ok { self.spill_active_spatial(); }
+        if !ok { self.spill_active_spatial(); } else if self.paint.spatial.has_chained_fade(cur_sid) { super::cold::note_chained_fade_desc_cold(self, i, cur_sid); }
     }
 
     #[cold]
@@ -263,17 +260,16 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         let id = n.id;
         let has_edge_fade = n.scroll_edges.fade > 0.0;
         let own_soft = has_nonzero_fade(*a.fade) || has_edge_fade;
-        if parent_sid != 0 && self.paint.spatial.has_soft_fade(parent_sid) && own_soft {
-            self.spill_active_spatial();
-            return false;
-        }
+        let own_mask = spatial::fade_edge_mask(*a.fade) | if has_edge_fade { u8::from(n.scroll_axes.x()) * 5 | u8::from(n.scroll.is_some() && n.scroll_axes.y()) * 10 } else { 0 };
+        let chained_anc = parent_sid != 0 && self.paint.spatial.has_soft_fade(parent_sid);
+        if chained_anc && own_soft && !self.paint.spatial.can_chain_soft_fade(parent_sid, own_mask, a.rounded.is_some()) { self.spill_active_spatial(); return false; }
         if !self.paint.spatial.can_push() || self.paint.spatial.is_spilled(id)
             || a.in_cache || a.open_cache || a.skip_paint || a.is_flight || a.raised
             || n.above.is_some() || (a.sc - 1.0).abs() > 1e-5 || a.anchor != a.anchor_to
             || a.turn_index != 0 || a.has_own_turn || a.has_cover || a.has_origin_contain
             || a.loop_drawn || n.looping.is_some() || n.growth.is_some()
             || self.motion.growth_active() || !self.paint.row_dy.is_empty()
-            || self.scroll.requests.has_keeps() || self.paint.has_active_retained_layers()
+            || self.scroll.requests.has_keeps()
             || (has_edge_fade && (n.scroll_edges.fade_style.has_blur()
                 || n.scroll_edges.fade_style.below_sticky
                 || (self.tree.has_sticky && self.scroll.sticky_frame.is_ancestor(a.i))))
@@ -311,6 +307,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             opacity: 1.0, flags: 0, sticky: None, ..SpatialEntry::IDENTITY
         };
         let Some(sid) = self.paint.spatial.push_entry(entry, a.s) else { return false; };
+        if chained_anc { let g = self.paint.inh_mod_of(a.pinh).group; if !super::cold::register_chained_fade_scope_cold(self, a.i, parent_sid, sid, a.r, g) { self.spill_active_spatial(); return false; } }
         self.paint.spatial.active_stack.push((a.i, sid));
         (*a.dx, *a.dy, *a.next_rigid) = a.pre_offset;
         (nc.in_scroll, nc.scroll_dy_err, nc.scroll_rigid_err) = (pc_orig.in_scroll, pc_orig.scroll_dy_err, pc_orig.scroll_rigid_err);
@@ -334,7 +331,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         // `scan_flags` (`can_reuse_keep_node` fails closed on spilled and renumbered scopes).
         #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
         if let Some(k) = self.paint.keep.get_mut() && k.on && !k.off_once { k.recording = true; }
-        *active_cache = None;
+        *active_cache = None; self.paint.cache_pixels.reset();
         layers.clear();
         self.paint.layer_scratch = std::mem::take(layers);
         true
@@ -382,7 +379,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             && self.motion.flying.is_empty() && !self.motion.loops_active()
             && self.scene.exiting().is_empty() && !self.paint.videos_active()
             && !self.paint.shader_clocks_active() && !self.paint.animated_icons()
-            && !self.has_pull_video_surface() && !self.paint.has_active_retained_layers()
+            && !self.has_pull_video_surface()
             && !self.paint.has_lifted_anchors() && !self.paint.drawn_rect_wrote && !self.paint.scale_settling();
         let tracks_ok = !self.scene.store().running() || live_leaf::waiting_opacity_deadline(self).is_some();
         self.paint.spatial.pure_scroll_stamp = (stamp_ok && tracks_ok).then(|| SpatialPureScrollStamp {
@@ -402,14 +399,14 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         #[cfg(any(feature = "app-drag", test, feature = "test-helpers"))]
         if crate::app_drag::peek_global().is_some() { return false; }
         if len <= 1 || len > MAX_SPATIAL_NODES || !self.paint.spatial.is_active()
-            || self.commit.dirty || self.commit.relayout || self.paint.is_snapshot() || self.paint.has_active_retained_layers()
+            || self.commit.dirty || self.commit.relayout || self.paint.is_snapshot()
             || self.paint.has_lifted_anchors() || self.hit.has_spatial_overlay_hit || !self.frame.queue.is_empty()
             || stamp.scale.to_bits() != s.to_bits() || stamp.vp.map(f32::to_bits) != vp.map(f32::to_bits)
             || stamp.scroll_count != self.scroll.scrolls.len() || stamp.virtual_count != self.commit.virtuals.len()
             || !self.edit.input_scroll.is_empty() || !self.scroll.requests.is_empty()
             || self.motion.growth_active() || self.scene.store().has_pending_sets()
             || !self.images.all_shown_current() || self.virtual_viewport_uncovered()
-            || self.text.has_pending_smoothing_change() || self.help_changes() || self.has_visible_help()
+            || self.text.has_pending_smoothing_change() || self.has_dirty_shape_for_mode() || self.help_changes() || self.has_visible_help()
             || non_spatial_scroll_mix(&self.scroll.scrolls, &self.paint.spatial.entries) != stamp.non_spatial_scroll_mix
             || self.compute_idle_paint_stamp_with_scroll_mix(Some(0)) != stamp.idle_base
         {
@@ -539,12 +536,11 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
                     (e.offset_pt, e.rigid_corr_px, e.fade) = (off, corr, fade);
                 }
             }
-            for (lr, &dpx) in sp.live_rects.iter_mut().zip(&prev_live_deltas).take(live_len) {
-                lr.delta_px = dpx;
-            }
-            let n = prev_damage_nodes.len().min(sp.nodes.len());
+            for (lr, &dpx) in sp.live_rects.iter_mut().zip(&prev_live_deltas).take(live_len) { lr.delta_px = dpx; }
+            let (n, fade_iso_hit) = (prev_damage_nodes.len().min(sp.nodes.len()), std::mem::take(&mut sp.fade_iso_hit));
             sp.nodes[..n].copy_from_slice(&prev_damage_nodes[..n]);
             sp.prev_nodes = prev_damage_nodes;
+            if fade_iso_hit { self.paint.keep.or_insert().off_once = true; }
             return false;
         }
         if let Some((ime_sid, prev_off)) = ime_prev
@@ -747,25 +743,25 @@ fn try_commit_spatial_rigid_scroll(
 #[cold]
 #[inline(never)]
 fn scrollport_blocked_by_above(rt: &RuntimeCore, vp_idx: usize) -> bool {
-    let nodes = &rt.tree.nodes;
-    let key_index = rt.tree.key_index_for(nodes, rt.commit.commit_gen());
+    let tree = &rt.tree;
+    let key_index = tree.key_index_at(rt.commit.commit_gen());
     let exiting = |idx: usize| rt.subtree_exiting(idx);
-    let hits = |dep: usize| dep != vp_idx && rt.tree.contains_descendant(vp_idx, dep);
+    let hits = |dep: usize| dep != vp_idx && tree.contains_descendant(vp_idx, dep);
     let blocks = |ov: usize| {
-        let Some(a) = nodes[ov].above.as_ref() else { return false; };
+        let Some(a) = tree.node(ov).above.as_ref() else { return false; };
         if hits(ov) { return true; }
-        if !a.backdrop && crate::runtime::anchor::anchor_index_live_in(nodes, key_index, ov, a, &exiting).is_some_and(hits) {
+        if !a.backdrop && crate::runtime::anchor::anchor_index_live_in_tree(tree, key_index, ov, a, &exiting).is_some_and(hits) {
             return true;
         }
-        nodes[ov].above_boundary.is_some()
-            && crate::runtime::anchor::boundary_index_live(nodes, key_index, ov, &exiting).is_some_and(hits)
+        tree.node(ov).above_boundary.is_some()
+            && crate::runtime::anchor::boundary_index_live_tree(tree, key_index, ov, &exiting).is_some_and(hits)
     };
-    if let Some(ix) = rt.tree.fresh_input_indices() {
+    if let Some(ix) = tree.fresh_input_indices() {
         if ix.above_overlays.iter().any(|&ov| blocks(ov)) { return true; }
         if !ix.has_backdrop_boundary { return false; }
-        (0..nodes.len()).any(|ov| nodes[ov].above.as_ref().is_some_and(|a| a.backdrop) && blocks(ov))
+        tree.walk_nodes().any(|(ov, n)| n.above.as_ref().is_some_and(|a| a.backdrop) && blocks(ov))
     } else {
-        (0..nodes.len()).any(blocks)
+        tree.walk_nodes().any(|(ov, _)| blocks(ov))
     }
 }
 

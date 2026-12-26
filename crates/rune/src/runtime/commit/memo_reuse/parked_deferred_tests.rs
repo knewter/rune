@@ -27,8 +27,7 @@ fn settle<S: 'static>(rt: &mut Runtime<S>) {
 
 fn snapshot_ids<S: 'static>(rt: &Runtime<S>, needle: &str) -> HashMap<String, u64> {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .filter(|n| n.path.as_str().contains(needle))
         .map(|n| (n.path.as_str().to_owned(), n.id.0))
         .collect()
@@ -204,7 +203,7 @@ fn deferred_idle_tail_parks_stays_quiet_splices_and_finishes_fill() {
     assert!(rt_m.wake_deadline().is_some());
     assert_eq!(snapshot_ids(&rt_m, "vtab-0"), ids0);
 
-    // Repeat departure and return before 100 ms elapses reuses the live Arc<ParkedFlatCore>.
+    // Repeat departure and return before 100 ms elapses reuses the live Arc<ParkedHeader>.
     let reuses_before = rt_m.commit.memo_reuse.parked.core_reuse_count();
     for rt in [&mut rt_m, &mut rt_f] {
         rt.update(|s, tx| {

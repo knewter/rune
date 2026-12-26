@@ -125,7 +125,7 @@ impl RuntimeCore {
     /// [`El::min_hit`](crate::El::min_hit). `None` where it takes no input or is not drawn. A
     /// driver or a test reads it; what is drawn above it may still take the press first.
     pub fn hit_rect(&self, key: &str) -> Option<[f32; 4]> {
-        let id = self.tree.nodes[self.live_named(None, key)?].id;
+        let id = self.tree.node(self.live_named(None, key)?).id;
         self.grown_hits()
             .iter()
             .chain(self.hit.hits())
@@ -228,7 +228,7 @@ impl RuntimeCore {
         self.tree.walk_present().chain(self.tree.exiting_slots()).find(|&i| {
             let n = self.tree.node(i);
             n.named(selector)
-                && self.scene.presented(n.id).is_some()
+                && self.scene_presented_at(i, n.id).is_some()
                 && !self.subtree_unmounted(i)
         })
     }
@@ -249,9 +249,7 @@ impl RuntimeCore {
     /// key path, not an element's path, so this gives the rect itself.
     pub fn presented_keyed(&self, keys: &[&str]) -> Vec<(String, [f32; 4], f32)> {
         self.tree
-            .nodes
-            .iter()
-            .enumerate()
+            .walk_present_nodes()
             .filter(|(i, n)| n.key.as_deref().is_some_and(|k| keys.contains(&k)) && !self.subtree_exiting(*i))
             .filter_map(|(i, n)| {
                 let p = self.scene.presented(n.id)?;
@@ -267,7 +265,7 @@ impl RuntimeCore {
     /// without building the inspection list.
     pub fn presented_focus_key(&self) -> Option<&str> {
         let path = self.kbd.focus.path()?;
-        let i = self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.scene.presented(self.tree.node(i).id).is_some())?;
+        let i = self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.scene_presented_at(i, self.tree.node(i).id).is_some())?;
         let n = self.tree.node(i);
         if let Some(spec) = n.text().filter(|t| !t.cold.links.is_empty()) {
             if let Some(k) = self.edit.link_focus()
@@ -452,7 +450,7 @@ impl RuntimeCore {
     /// read, so nothing re-runs when the rect moves.
     #[doc(hidden)] pub fn window_layout_now(&self, key: &str) -> Option<[f32; 4]> {
         if key.is_empty() { return None; }
-        self.layout_of(&self.tree.nodes, None, &crate::runtime::layout_read::window_key(key))
+        self.layout_of_tree(None, &crate::runtime::layout_read::window_key(key))
     }
 
     fn live_virtual_with_scroll_offset(&self, key: &str) -> Option<(&crate::el::virtual_list::VirtualList, f64)> {

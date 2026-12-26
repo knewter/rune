@@ -30,6 +30,9 @@ impl Scene {
                     continue;
                 }
                 let Some(SlotRef::Active(idx)) = self.index.get(&node.0).copied().and_then(decode_slot) else { continue };
+                if self.parked_active_count > 0 && Self::is_active_in_parked_subtree_parts(&self.nodes, idx) {
+                    continue;
+                }
                 let i = idx as u32;
                 let spatial =
                     Self::node_track_parts(&self.nodes, &self.hot_tracks, &self.cold_tracks, idx, prop::PRESENCE.id)
@@ -70,6 +73,9 @@ impl Scene {
                 continue;
             }
             let Some(SlotRef::Active(idx)) = self.index.get(&node.0).copied().and_then(decode_slot) else { continue };
+            if self.parked_active_count > 0 && Self::is_active_in_parked_subtree_parts(&self.nodes, idx) {
+                continue;
+            }
             let i = idx as u32;
             if !Self::presence_exiting_parts(&self.nodes, &self.presences, idx) || self.nodes[idx].is_retiring() {
                 continue;
@@ -102,8 +108,17 @@ impl Scene {
         if self.resting.live_len() > 0 {
             let mut to_promote: Vec<NodeId> = Vec::new();
             for (_, node, _) in self.store.touched_tracks() {
-                if let Some(SlotRef::Resting(_)) = self.index.get(&node.0).copied().and_then(decode_slot) {
-                    to_promote.push(node);
+                if let Some(SlotRef::Resting(r)) = self.index.get(&node.0).copied().and_then(decode_slot) {
+                    if (self.parked_resting_count == 0 && self.parked_active_count == 0)
+                        || !Self::is_resting_in_parked_subtree_parts(
+                            &self.nodes,
+                            &self.resting.nodes,
+                            self.parked_active_count,
+                            r,
+                        )
+                    {
+                        to_promote.push(node);
+                    }
                 }
             }
             for id in to_promote {
@@ -113,6 +128,9 @@ impl Scene {
         // Mark what moved; refresh the track cache from the store.
         for (tid, node, p) in self.store.touched_tracks() {
             if let Some(SlotRef::Active(idx)) = self.index.get(&node.0).copied().and_then(decode_slot) {
+                if self.parked_active_count > 0 && Self::is_active_in_parked_subtree_parts(&self.nodes, idx) {
+                    continue;
+                }
                 if (p.0 as usize) < B {
                     Self::set_node_track_parts(
                         &mut self.nodes,
@@ -134,6 +152,10 @@ impl Scene {
         let mut k = 0;
         while k < self.travelling.len() {
             let i = self.travelling[k] as usize;
+            if self.parked_active_count > 0 && Self::is_active_in_parked_subtree_parts(&self.nodes, i) {
+                k += 1;
+                continue;
+            }
             let travel = self.node_track(i, prop::TRAVEL.id);
             let arrived = travel.is_none_or(|t| !self.store.is_active(t));
             if arrived && !self.ancestor_moving(i) {
@@ -155,13 +177,16 @@ impl Scene {
         self.changed_ids.clear();
         self.changed_snapshots_truncated = false;
         self.paint_changed.clear();
+        self.origin_moved.clear();
         // Written first, so this frame's own values for the same nodes win.
         self.drain_late_into_out();
         self.present_dirty();
         for k in 0..self.to_remove.len() {
             let i = self.to_remove[k] as usize;
             if self.nodes[i].is_alive() {
-                self.remove_now(i);
+                if self.parked_active_count == 0 || !Self::is_active_in_parked_subtree_parts(&self.nodes, i) {
+                    self.remove_now(i);
+                }
             } else {
                 self.nodes[i].set_retiring(false);
             }
@@ -191,6 +216,13 @@ impl Scene {
         &self.paint_changed
     }
 
+    /// Nodes from [`Self::paint_changed`] whose root-space origin or moving state changed.
+    #[inline]
+    #[doc(hidden)]
+    pub fn origin_moved(&self) -> &[NodeId] {
+        &self.origin_moved
+    }
+
     /// Presents what was set or animated since [`frame`](Self::frame), without stepping time,
     /// so a value worked out from something that frame moved afterwards (a scroll offset)
     /// shows in the same frame. The motion trace, already written for that frame, records them
@@ -210,6 +242,8 @@ impl Scene {
     /// (`order` puts each parent before its children). A node `dirty` presents its subtree
     /// again; one only `paint_dirty` presents alone.
     fn present_dirty(&mut self) {
+        let next_pg = self.present_gen.wrapping_add(1);
+        self.present_gen = if next_pg == u64::MAX { 0 } else { next_pg };
         let scale = self.store.pixel_scale();
         let scale_changed = scale != self.presented_scale;
         if scale_changed {
@@ -237,7 +271,9 @@ impl Scene {
             while k < self.dirty_slots.len() {
                 let i = self.dirty_slots[k] as usize;
                 k += 1;
-                if !self.nodes[i].is_alive() {
+                if !self.nodes[i].is_alive()
+                    || (self.parked_active_count > 0 && self.order_pos.get(i).copied().unwrap_or(NONE) == NONE)
+                {
                     continue;
                 }
                 if self.nodes[i].is_dirty() || self.nodes[i].cascades() {
@@ -366,6 +402,10 @@ impl Scene {
         cascades: bool,
         check_resting: bool,
     ) -> Option<(PrevActivePose, bool)> {
+        let prev_orig = (!self.slot_to_scene.is_empty() && self.nodes[i].last.is_presented()).then(|| {
+            let r = &self.rests[i];
+            (r.origin_x.to_bits(), r.origin_y.to_bits(), r.moving)
+        });
         let prev_active = if check_resting && self.nodes[i].has_resting_children() {
             let n = &self.nodes[i];
             let r = &self.rests[i];
@@ -421,6 +461,12 @@ impl Scene {
             self.push_changed_snapshot(p);
             if !unchanged {
                 self.paint_changed.push(id);
+            }
+        }
+        if let Some((pox, poy, pmov)) = prev_orig {
+            let r = &self.rests[i];
+            if r.origin_x.to_bits() != pox || r.origin_y.to_bits() != poy || r.moving != pmov {
+                self.origin_moved.push(self.nodes[i].id);
             }
         }
         prev_active.map(|prev_pose| {

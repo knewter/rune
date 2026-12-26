@@ -127,22 +127,19 @@ fn unkeyed_positional_children_reuse_while_sibling_mutates_without_coalescing() 
 
     let title_e0 = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.path.as_str() == "root/card/#0")
         .unwrap()
         .epoch();
     let meta_e0 = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.path.as_str() == "root/card/#1")
         .unwrap()
         .epoch();
     let badge_e0 = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.path.as_str() == "root/card/#2")
         .unwrap()
         .epoch();
@@ -163,25 +160,22 @@ fn unkeyed_positional_children_reuse_while_sibling_mutates_without_coalescing() 
     assert_eq!(
         plain_slot_coalesced_merges(),
         0,
-        "unkeyed siblings must never coalesce across ReusedSpans"
+        "unkeyed siblings must never coalesce in sparse-slot mode"
     );
 
     let title = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.path.as_str() == "root/card/#0")
         .unwrap();
     let meta = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.path.as_str() == "root/card/#1")
         .unwrap();
     let badge = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.path.as_str() == "root/card/#2")
         .unwrap();
     assert_eq!(
@@ -280,14 +274,13 @@ fn unkeyed_plain_reuse_preserves_shift_diagnostics_and_absolute_snap() {
 
     let abs3_before = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.path.as_str() == "root/#3")
         .unwrap();
     let surviving_id = abs3_before.id;
     let frame_before = rt
-        .scene
-        .get(surviving_id, rune_motion::prop::FRAME)
+        .core()
+        .scene_get(surviving_id, rune_motion::prop::FRAME)
         .unwrap();
     assert!(
         (frame_before.x - 160.0).abs() < 0.01,
@@ -312,8 +305,7 @@ fn unkeyed_plain_reuse_preserves_shift_diagnostics_and_absolute_snap() {
     );
     let abs3_after = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.path.as_str() == "root/#3")
         .unwrap();
     assert_eq!(
@@ -398,38 +390,56 @@ fn eager_grid_nchild_plain_rows_reuse_coalesce_and_match_fresh_parity() {
 
     let row5_e0 = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("gr-5"))
         .unwrap()
         .epoch();
     let cell_r5c3_e0 = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("g-63"))
         .unwrap()
         .epoch();
+
+    let row5_slot = rt.tree.find_slot(|n| n.key.as_deref() == Some("gr-5")).unwrap();
+    let cell_r5c3_slot = rt.tree.find_slot(|n| n.key.as_deref() == Some("g-63")).unwrap();
+    let ptr_before = rt.tree.storage_ptr();
 
     reset_plain_slot_reuse_hits();
     rt.update(|s, tx| {
         tx.instant();
         s.active = 10 * COLS + 4;
     });
+    let mut tx = rt.transaction();
+    tx.instant();
+    let measured = rt.measure(&tx);
+    assert!(
+        plain_slot_reuse_hits() >= (ROWS - 2) as u64,
+        "unchanged N-child rows must hit plain slot reuse (hits={})",
+        plain_slot_reuse_hits()
+    );
+    assert_eq!(plain_slot_coalesced_merges(), 0);
+    assert_eq!(rt.tree.storage_ptr(), ptr_before, "in-place reuse must keep slot storage pointer");
+    assert!(measured.delta.inserted.is_empty() && measured.delta.removed.is_empty());
+    assert!(!measured.delta.updated.contains(&row5_slot));
+    assert!(!measured.delta.updated.contains(&cell_r5c3_slot));
+    rt.core_mut().discard_measured(measured);
+
+    reset_plain_slot_reuse_hits();
     rt.frame(1.0 / 60.0);
 
     assert_eq!(rt.paint_keep_mismatches(), 0);
+    assert!(plain_slot_reuse_hits() >= (ROWS - 2) as u64);
+    assert_eq!(rt.tree.storage_ptr(), ptr_before);
     let row5_e1 = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("gr-5"))
         .unwrap()
         .epoch();
     let cell_r5c3_e1 = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("g-63"))
         .unwrap()
         .epoch();
@@ -441,21 +451,16 @@ fn eager_grid_nchild_plain_rows_reuse_coalesce_and_match_fresh_parity() {
         cell_r5c3_e0, cell_r5c3_e1,
         "cells inside reused N-child row must preserve epoch"
     );
-    assert!(
-        plain_slot_coalesced_merges() >= (ROWS - 2) as u64,
-        "unchanged N-child rows must coalesce across siblings (merges={})",
-        plain_slot_coalesced_merges()
-    );
 
     let mut fresh = Runtime::new(rt.state.clone(), view, (640.0, 540.0), env);
     fresh.frame(0.0);
     assert_instances_bit_identical(rt.instances(), fresh.instances(), "eager-grid-nchild-reuse");
-    assert_eq!(rt.tree.nodes.len(), fresh.tree.nodes.len());
-    for (i, (a, b)) in rt.tree.nodes.iter().zip(&fresh.tree.nodes).enumerate() {
+    assert_eq!(rt.tree.live_len(), fresh.tree.live_len());
+    for (i, ((ia, a), (ib, b))) in rt.tree.walk_nodes().zip(fresh.tree.walk_nodes()).enumerate() {
         assert_eq!(a.path.as_str(), b.path.as_str(), "node {i} path");
         assert_eq!(
-            rt.node_target(i).map(f32::to_bits),
-            fresh.node_target(i).map(f32::to_bits),
+            rt.node_target(ia).map(f32::to_bits),
+            fresh.node_target(ib).map(f32::to_bits),
             "node {i} target"
         );
     }
@@ -618,9 +623,8 @@ fn input_slot_view(s: &InputSlotState, _: &mut Cx<InputSlotState>) -> El {
 
 fn drawn_text_snapshot(rt: &Runtime<InputSlotState>) -> Vec<(Option<String>, String, bool)> {
     rt.tree
-        .nodes
-        .iter()
-        .filter_map(|n| {
+        .walk_nodes()
+        .filter_map(|(_, n)| {
             let spec = n.text_spec()?;
             Some((
                 n.key.as_deref().map(str::to_owned),

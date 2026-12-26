@@ -67,19 +67,19 @@ fn apply_op<T: rune_motion::Animatable + Copy>(
 ) {
     let lead = anim.delay_lead * f64::from(scene.store().node_time_scale(id));
     match op {
-        DecodedOp::Snap(v) => scene.snap(id, p, v),
+        DecodedOp::Snap(v) => scene_access::snap_mounted(scene, id, p, v),
         DecodedOp::Set(v) => {
             let chosen = if choose_leave(scene.get(id, p), v) { anim.leave.or(anim.enter) } else { anim.enter };
-            match chosen { Some(a) => scene.animate(id, p, v, anchor_delay(a, lead)), None => scene.set(id, p, v) }
+            match chosen { Some(a) => scene_access::animate_mounted(scene, id, p, v, anchor_delay(a, lead)), None => scene_access::set_mounted(scene, id, p, v) }
         }
         DecodedOp::Moving { to, velocity } => {
             // The velocity's lanes as published, unclamped.
             let vel = T::read_lanes(&[0, 1, 2, 3].map(|l| f32::decode(velocity >> (32 * l))));
             let chosen = if choose_leave(scene.get(id, p), to) { anim.leave.or(anim.enter) } else { anim.enter };
-            match chosen { Some(a) => scene.animate_with_velocity(id, p, to, vel, anchor_delay(a, lead)), None => scene.set(id, p, to) }
+            match chosen { Some(a) => scene.animate_with_velocity(id, p, to, vel, anchor_delay(a, lead)), None => scene_access::set_mounted(scene, id, p, to) }
         }
         DecodedOp::Pulse { active, rest, hold } => {
-            let Some(enter_s) = anim.enter else { scene.set(id, p, rest); return; };
+            let Some(enter_s) = anim.enter else { scene_access::set_mounted(scene, id, p, rest); return; };
             let tail = rune_motion::Anim { delay: (hold as f32).max(1e-4), ..anim.leave.unwrap_or(enter_s) };
             scene.pulse(id, p, active, anchor_delay(enter_s, lead), rest, anchor_delay(tail, lead));
         }
@@ -99,11 +99,11 @@ pub(super) fn apply_size_op(scene: &mut Scene, id: NodeId, p: Prop<f32>, anim: B
 /// Returns `(can_reflow, is_fixed_box)` for `nodes[i]` on a dirty `live_reflow` text node.
 #[cold] #[inline(never)]
 pub(super) fn check_live_reflow(
-    taffy: &LayoutEngine, nodes: &[Node], i: usize, scene: &Scene, exiting_any: bool,
+    taffy: &LayoutEngine, nodes: &[Node], alive: &[u64], i: usize, scene: &Scene, exiting_any: bool,
 ) -> (bool, bool) {
     let id = nodes[i].id;
-    let can = scene.contains(id)
-        && !(exiting_any && matches!(scene.phase(id), Some(PresencePhase::Exiting { .. })))
+    let can = (nodes[i].is_implicit_static() || scene.contains(id))
+        && !(exiting_any && scene_access::is_exiting_phase_at(scene, i, id))
         && taffy.mounted_node_index(id.0) == Some(i);
     if !can { return (false, false); }
     let fixed = taffy.mounted_style(id.0, nodes[i].taffy).is_some_and(|st| {
@@ -111,7 +111,7 @@ pub(super) fn check_live_reflow(
         crate::runtime::commit::live_size::is_fixed_length(sz.width)
             && crate::runtime::commit::live_size::is_fixed_length(sz.height)
             && st.aspect_ratio().is_none()
-            && crate::runtime::commit::live_size::outside_baseline_alignment(taffy, nodes, i, st, false)
+            && crate::runtime::commit::live_size::outside_baseline_alignment(taffy, nodes, alive, i, st, false)
     });
     (true, fixed)
 }
@@ -145,7 +145,7 @@ pub(super) fn finish_plain_reflow(
     }
 }
 
-/// Updates live text on a retired exiting node (`i >= present_len`) without touching `taffy`.
+/// Updates live text on a retired exiting node (`!is_present`) without touching `taffy`.
 #[cold] #[inline(never)]
 pub(super) fn latch_retired_text(node: &mut Node, env: RetiredTextEnv<'_>, text: &mut TextSystem) -> (bool, bool) {
     if crate::runtime::selectable::freeze::suppress_frozen_live_node(env.frozen, node) { return (false, false); }
@@ -165,7 +165,7 @@ pub(super) fn latch_retired_text(node: &mut Node, env: RetiredTextEnv<'_>, text:
     spec.apply_case();
     let in_place = if is_plain_single(spec) { layout_plain_single(tn, rare, text, env.scale); false } else { rare.tabular_layout = None; true };
     node.epoch = crate::runtime::paint::state::next_epoch();
-    let a11y_changed = !node.is_secure() && env.scene.contains(node.id);
+    let a11y_changed = !node.is_secure() && (node.is_implicit_static() || env.scene.contains(node.id));
     if in_place { lay_out_text_in_place(text, node, env.tables, env.geom, env.scale); }
     (true, a11y_changed)
 }

@@ -118,7 +118,7 @@ impl RuntimeCore {
                 // A reflow can outlive the commit that narrowed the content. Clamp to
                 // its current local layout edge, without counting paint offsets or scale.
                 if self.scene.store().is_reflowing(child.id, prop::FRAME)
-                    && let Some(frame) = self.scene.get(child.id, prop::FRAME)
+                    && let Some(frame) = self.scene_get_at(c, child.id, prop::FRAME)
                 {
                     return f64::from(match flow {
                         crate::el::Flow::Ltr => frame.x + frame.w,
@@ -139,7 +139,7 @@ impl RuntimeCore {
         cur.next();
         while let Some(j) = cur.next() {
             let n = self.tree.node(j);
-            if (vp_present && self.tree.is_exiting(j)) || self.is_exiting(n.id) || !self.scene.contains(n.id) {
+            if (vp_present && self.tree.is_exiting(j)) || self.is_exiting(n.id) || !self.scene_contains_at(j, n.id) {
                 cur.skip_subtree(j);
                 continue;
             }
@@ -261,7 +261,7 @@ impl RuntimeCore {
                     let (list, index) = exact_virtual.map_or_else(|| self.resolve_virtual_row(scope, key), |(lp, rk)| self.commit.virtuals.get(lp).and_then(|v| v.index_of(rk).map(|i| (v, i))))?;
                     if list.horizontal {
                         let id = *self.tree.path_ids.get(list.scroll_path.as_str())?;
-                        let v = *self.tree.node_index.get(&id)?;
+                        let v = self.tree.slot_of_id(id)?;
                         estimated = true;
                         let left =
                             list.top + f64::from(list.pad_left) + list.item_offset(index);
@@ -273,7 +273,7 @@ impl RuntimeCore {
                             return None;
                         }
                         let id = *self.tree.path_ids.get(sx_path)?;
-                        let v = *self.tree.node_index.get(&id)?;
+                        let v = self.tree.slot_of_id(id)?;
                         let view = self.tree.node(v);
                         if !view.scroll_axes.x() {
                             return None;

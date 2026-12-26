@@ -3,8 +3,7 @@ use crate::{App, AppSpec, Env, PanicReport, Runtime, Tx, col, el, panic_boundary
 fn has_key<S: 'static>(rt: &Runtime<S>, key: &str) -> bool {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .any(|n| n.key.as_deref() == Some(key) && !rt.core().is_exiting(n.id))
 }
 
@@ -81,8 +80,7 @@ mod unwind {
     fn text_of<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<String> {
         rt.core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(key))
             .and_then(|n| n.text().map(|t| t.content.to_string()))
     }
@@ -662,9 +660,7 @@ mod unwind {
         rt.recover_panic_at("memo-card");
         rt.frame(0.016);
         assert!(has_key(&rt, "memo-ok"));
-        rt.core_mut()
-            .commit
-            .trim_unused(crate::runtime::panic_recovery::REPEAT_WINDOW_SECS + 10.0);
+        { let core = rt.core_mut(); core.commit.trim_unused(crate::runtime::panic_recovery::REPEAT_WINDOW_SECS + 10.0, &mut core.tree, &mut core.scene); }
         assert_eq!(rt.core().commit.panic.tracked_boundary_count(), 0);
 
         // Unmounting a tripped memoized boundary sweeps it once `rest` flushes the cold memo.

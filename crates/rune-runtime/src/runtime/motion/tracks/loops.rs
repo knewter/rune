@@ -24,7 +24,7 @@ fn set_sequence_prop<T: rune_motion::Animatable + PartialEq>(
         scene.store().target(id, p)
     };
     if due != Some(value) {
-        scene.set(id, p, value);
+        scene_access::set_mounted(scene, id, p, value);
     }
 }
 
@@ -166,11 +166,9 @@ impl MotionState {
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn sync_loops(
         &mut self,
-        nodes: &[Node],
+        tree: &types::TreeState,
         _geom: types::NodeGeom<'_>,
-        node_index: &NodeIndex,
         matched_or_loop: &[usize],
-        present_len: usize,
         scene: &Scene,
         t: f64,
         clock: f64,
@@ -185,29 +183,26 @@ impl MotionState {
         if !any_loop && self.loops.is_empty() {
             return;
         }
-        let tail_start = present_len.min(nodes.len());
         debug_assert!(
             matched_or_loop.windows(2).all(|w| w[0] < w[1]),
             "sync_loops expects matched_or_loop sorted strictly ascending",
         );
         debug_assert!(
-            matched_or_loop.iter().all(|&i| i < tail_start),
-            "sync_loops expects matched_or_loop indices within 0..present_len",
+            matched_or_loop.iter().all(|&i| tree.is_present(i)),
+            "sync_loops expects matched_or_loop indices to be present",
         );
         debug_assert!(
             if any_loop {
-                nodes[..tail_start]
-                    .iter()
-                    .enumerate()
+                tree.iter_present_slot_nodes()
                     .all(|(i, n)| n.looping.is_none() || matched_or_loop.binary_search(&i).is_ok())
             } else {
-                nodes.iter().all(|n| n.looping.is_none())
+                tree.iter_nodes().all(|n| n.looping.is_none())
             },
             "sync_loops: matched_or_loop or any_loop missed a looping node",
         );
         if any_loop {
-            for i in matched_or_loop.iter().copied().chain(tail_start..nodes.len()) {
-                let Some(n) = nodes.get(i) else {
+            for i in matched_or_loop.iter().copied().chain(tree.exiting_slots()) {
+                let Some(n) = tree.get_node(i) else {
                     continue;
                 };
                 if n.hidden() {
@@ -247,7 +242,7 @@ impl MotionState {
         }
         if !self.loops.is_empty() {
             for (&id, l) in &mut self.loops {
-                let node = node_index.get(&id).and_then(|&i| nodes.get(i));
+                let node = tree.node_by_id(id);
                 if node.is_some_and(|n| !n.hidden() && n.looping.is_some()) {
                     continue;
                 }
@@ -280,32 +275,42 @@ impl MotionState {
     /// sequence or rotation loop writes nothing, and commit springs the element home. A channel a
     /// live binding owns (`El::live_offset`, `El::live_rotation`) is left alone.
     #[inline]
-    #[doc(hidden)] pub fn step_loops_into_scene(
+    #[doc(hidden)] pub fn step_loops_into_scene_tree(
         &self,
-        nodes: &[Node],
+        tree: &types::TreeState,
         geom: types::NodeGeom<'_>,
-        node_index: &NodeIndex,
         scene: &mut Scene,
         reduced_motion: bool,
     ) {
         if self.loops.is_empty() {
             return;
         }
-        self.step_loops_into_scene_cold(nodes, geom, node_index, scene, reduced_motion);
+        self.step_loops_into_scene_tree_cold(tree, geom, scene, reduced_motion);
     }
 
     #[cold]
     #[inline(never)]
-    fn step_loops_into_scene_cold(
+    fn step_loops_into_scene_tree_cold(
         &self,
-        nodes: &[Node],
+        tree: &types::TreeState,
         geom: types::NodeGeom<'_>,
-        node_index: &NodeIndex,
         scene: &mut Scene,
         reduced_motion: bool,
     ) {
+        self.step_loops_into_scene_with(geom, scene, reduced_motion, |&id| tree.slot_of_id(id).map(|i| tree.node(i)));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_loops_into_scene_with<'a>(
+        &self,
+        geom: types::NodeGeom<'_>,
+        scene: &mut Scene,
+        reduced_motion: bool,
+        mut node_of: impl FnMut(&NodeId) -> Option<&'a Node>,
+    ) {
         for (id, track) in &self.loops {
-            let Some(n) = node_index.get(id).map(|&i| &nodes[i]) else {
+            let Some(n) = node_of(id) else {
                 continue;
             };
             if n.hidden() {
@@ -316,7 +321,7 @@ impl MotionState {
                 let x = if x != 0.0 && n.flow() == crate::el::Flow::Rtl && n.vis.mirror_rtl { -x } else { x };
                 let (nw, nh) = geom.size(n); let offset = rune_motion::Vec2::new(x * nw, y * nh);
                 if scene.get(*id, prop::OFFSET) != Some(offset) {
-                    scene.set(*id, prop::OFFSET, offset);
+                    scene_access::set_mounted(scene, *id, prop::OFFSET, offset);
                 }
             } else if let Some(([x, y], turn)) = track.motion(now, reduced_motion) {
                 let playing = track.active(now);
@@ -350,9 +355,9 @@ impl RuntimeCore {
         instant: bool,
     ) {
         if instant {
-            self.scene.set(id, p, val);
+            self.scene_set(id, p, val);
         } else {
-            self.scene.animate(id, p, val, s);
+            self.scene_animate(id, p, val, s);
         }
     }
 
@@ -409,7 +414,7 @@ impl RuntimeCore {
 #[inline]
 #[doc(hidden)] pub fn scene_color(scene: &Scene, id: NodeId, prop: Prop<Color>, rest: Color) -> Color {
     if scene.store().is_animating(id, prop) {
-        scene.get(id, prop).unwrap_or(rest)
+        scene.store().get(id, prop).unwrap_or(rest)
     } else {
         rest
     }
@@ -444,7 +449,7 @@ fn shadow_loop_pose_in(
             if scene.store().active_len() > 0
                 && scene.store().is_animating(id, prop) =>
         {
-            match scene.get(id, prop) {
+            match scene.store().get(id, prop) {
                 Some(g) => crate::el::Shadow {
                     x: g.x,
                     y: g.y,
@@ -538,32 +543,42 @@ mod tests {
             test_node(13, true, false),
             test_node(14, true, false),
         ];
-        let idx = index_for(&nodes);
-        motion.sync_loops(&nodes, geom, &idx, &[0, 1, 2, 3], 4, &scene, 0.0, 0.0, 1.0, false, true, false, false, false);
+        let make_tree = |nodes: Vec<Node>, exiting_from: usize| {
+            let mut tree = types::TreeState::new();
+            let idx = index_for(&nodes);
+            for (i, n) in nodes.into_iter().enumerate() {
+                let s = tree.push_node_for_test(n);
+                if i >= exiting_from {
+                    tree.set_slot_exiting_for_test(s, true);
+                }
+            }
+            tree.node_index = idx;
+            tree
+        };
+        let tree = make_tree(nodes, 4);
+        motion.sync_loops(&tree, geom, &[0, 1, 2, 3], &scene, 0.0, 0.0, 1.0, false, true, false, false, false);
         assert!(motion.loop_track(NodeId(10)).is_none());
         assert!(motion.loop_track(NodeId(11)).is_some_and(|l| l.is_enabled()));
         assert!(motion.loop_track(NodeId(12)).is_none());
         assert!(motion.loop_track(NodeId(13)).is_some_and(|l| l.is_enabled()));
         assert!(motion.loop_track(NodeId(14)).is_some_and(|l| l.is_enabled()));
 
-        // Hide 11, unhide 12, drop loop from 13, remove 14 from nodes/node_index.
-        let nodes = vec![
+        // Hide 11, unhide 12, drop loop from 13, remove 14 from tree/node_index.
+        let tree = make_tree(vec![
             test_node(10, false, false),
             test_node(11, true, true),
             test_node(12, true, false),
             test_node(13, false, false),
-        ];
-        let idx = index_for(&nodes);
-        motion.sync_loops(&nodes, geom, &idx, &[1, 2], 4, &scene, 0.1, 0.1, 1.0, false, true, false, true, false);
+        ], 4);
+        motion.sync_loops(&tree, geom, &[1, 2], &scene, 0.1, 0.1, 1.0, false, true, false, true, false);
         assert!(motion.loop_track(NodeId(11)).is_some_and(|l| !l.is_enabled()));
         assert!(motion.loop_track(NodeId(12)).is_some_and(|l| l.is_enabled()));
         assert!(motion.loop_track(NodeId(13)).is_some_and(|l| !l.is_enabled()));
         assert!(motion.loop_track(NodeId(14)).is_some_and(|l| !l.is_enabled()));
 
         // Removing the last looping node disables 12 even when any_loop is false.
-        let nodes = vec![test_node(10, false, false)];
-        let idx = index_for(&nodes);
-        motion.sync_loops(&nodes, geom, &idx, &[], 1, &scene, 0.2, 0.2, 1.0, false, false, false, false, false);
+        let tree = make_tree(vec![test_node(10, false, false)], 1);
+        motion.sync_loops(&tree, geom, &[], &scene, 0.2, 0.2, 1.0, false, false, false, false, false);
         assert!(motion.loop_track(NodeId(12)).is_some_and(|l| !l.is_enabled()));
     }
 }

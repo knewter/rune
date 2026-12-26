@@ -21,19 +21,23 @@ pub use crate::live::MAX_LIVE_SIZE;
 
 struct SolveEnv<'a> {
     taffy: &'a mut LayoutEngine,
-    nodes: &'a mut [Node],
     scratch: &'a mut LiveSizeScratch,
+    root_slot: usize,
     root_id: SlotId,
     use_indices: bool,
     reuse_text: bool,
 }
 
-fn set_node_style(taffy: &mut LayoutEngine, nodes: &[Node], idx: usize, style: CompactStyle) {
-    if let Some(n) = nodes.get(idx) {
+fn set_node_style(taffy: &mut LayoutEngine, tree: &types::TreeState, idx: usize, style: CompactStyle) {
+    if tree.is_present(idx) {
+        let n = tree.node(idx);
         taffy.set_style_and_mark_ancestors(
             n.taffy,
             style,
-            std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
+            std::iter::successors(n.parent().filter(|&p| tree.is_present(p)), |&p| {
+                tree.parent_of(p).filter(|&q| tree.is_present(q))
+            })
+            .map(|p| tree.node(p).taffy),
         );
     }
 }
@@ -129,14 +133,14 @@ impl RuntimeCore {
             return LiveSizeResult::default();
         }
         let lists = self.node_lists();
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let mut any_running = false;
         for &i in &lists.live {
-            let Some(id) = (i < present_len).then(|| self.tree.nodes[i].id) else {
+            if !self.tree.is_present(i) {
                 continue;
-            };
+            }
+            let id = self.tree.node(i).id;
             let mut collapse: Option<bool> = None;
-            if let Some(cold) = self.tree.nodes[i].cold.get() {
+            if let Some(cold) = self.tree.node(i).cold.get() {
                 for b in &cold.live {
                     if b.enter.is_none() {
                         continue;
@@ -153,7 +157,7 @@ impl RuntimeCore {
                             .live_size_patches
                             .push(LiveSizePatch::auto(id, is_height));
                         collapse = Some(false);
-                    } else if let Some(v) = self.scene.get(id, prop).and_then(sanitize_live_size) {
+                    } else if let Some(v) = self.scene_get_at(i, id, prop).and_then(sanitize_live_size) {
                         self.frame.live_size_patches.push(LiveSizePatch {
                             id,
                             is_height,
@@ -166,7 +170,7 @@ impl RuntimeCore {
                 }
             }
             if let Some(c) = collapse {
-                self.tree.nodes[i].set_collapsing(c);
+                self.tree.node_mut(i).set_collapsing(c);
             }
         }
         self.frame.live_size_springs = any_running;
@@ -181,17 +185,16 @@ impl RuntimeCore {
     #[cfg(debug_assertions)]
     #[doc(hidden)] pub fn sync_live_sizes_for_check(&mut self, app: &dyn ViewDriver) -> bool {
         let lists = self.node_lists();
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let clock = self.clock;
         for &i in &lists.live {
-            if i >= present_len {
+            if !self.tree.is_present(i) {
                 continue;
             }
-            let Some(id) = self.tree.nodes.get(i).map(|n| n.id) else { continue };
-            if !self.scene.contains(id) || self.is_exiting(id) {
+            let id = self.tree.node(i).id;
+            if !self.scene_contains_at(i, id) || self.is_exiting(id) {
                 continue;
             }
-            let n = &mut self.tree.nodes[i];
+            let n = self.tree.node_mut(i);
             if !crate::runtime::selectable::freeze::has_frozen_live_node(&self.edit.selectable.frozen_texts, n)
                 && let Some(ex) = n.cold.extra_mut()
                 && let Some(tn) = ex.text.as_mut()
@@ -236,10 +239,16 @@ impl RuntimeCore {
         patches: &[LiveSizePatch],
         reflows: &[LiveTextReflow],
     ) -> LiveSizeResult {
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
-        if present_len == 0 || self.commit.commits == 0 {
+        let Some(root_slot) = self.tree.root_slot().filter(|&r| self.tree.is_present(r)) else {
+            return LiveSizeResult::default();
+        };
+        if self.tree.present_count() == 0 || self.commit.commits == 0 {
             return LiveSizeResult::default();
         }
+        if !self.tree.topo_is_synced() {
+            self.tree.sync_topo();
+        }
+        self.tree.ensure_origins();
         let fits_w = self.host.content_sizing.fits_width();
         let fits_h = self.host.content_sizing.fits_height();
 
@@ -247,8 +256,8 @@ impl RuntimeCore {
         // touching `prev_above_fit` or running layout.
         let mut would_dirty = false;
         for &patch in patches {
-            let Some(idx) = self.mounted_live_patch_node(patch, present_len, fits_w, fits_h) else { continue };
-            let n = &self.tree.nodes[idx];
+            let Some(idx) = self.mounted_live_patch_node(patch, fits_w, fits_h) else { continue };
+            let n = self.tree.node(idx);
             let dim = patch.dim();
             let cur = self
                 .commit
@@ -263,13 +272,14 @@ impl RuntimeCore {
                 break;
             }
         }
-        let has_live_reflow = reflows.iter().any(|r| !r.snap_only && self.mounted_live_node(r.id, present_len).is_some());
+        let has_live_reflow = reflows.iter().any(|r| !r.snap_only && self.mounted_live_node(r.id).is_some());
         if !would_dirty && !has_live_reflow {
+            let geom = self.tree.geom(&self.commit.layout);
             for r in reflows.iter().filter(|r| r.snap_only) {
                 reflow::snap_reflow_chain(
                     &self.commit.layout,
-                    &self.tree.nodes[..present_len], self.tree.geom(&self.commit.layout),
-                    &self.tree.node_index,
+                    &self.tree,
+                    geom,
                     &self.commit.virtuals,
                     &mut self.scene,
                     r.id,
@@ -283,7 +293,7 @@ impl RuntimeCore {
             && self.commit.virtuals.is_empty()
             && self.commit.virtual_items.is_empty()
             && self.motion.stacks.is_empty()
-            && let Some(res) = self.try_reflow_subtree(present_len, reflows)
+            && let Some(res) = self.try_reflow_subtree(reflows)
         {
             return res;
         }
@@ -314,7 +324,7 @@ impl RuntimeCore {
         let layout_clean = self.commit.layout.boxes_clean_since_apply() && !self.commit.layout.has_any_box_written();
         let mut scratch = std::mem::take(&mut self.frame.live_size_scratch);
         let prev_reused = scratch.prepare(
-            &self.tree.nodes[..present_len],
+            &self.tree,
             self.tree.geom(&self.commit.layout),
             commit_gen,
             nodes_gen,
@@ -328,46 +338,42 @@ impl RuntimeCore {
         // Restore authored unclamped styles on fitted anchored overlays *before* patching
         // `live_width`/`live_height`, so a live-sized `anchored_fit` popover keeps its new size.
         if !prev_above_fit.is_empty() {
-            cold::restore_above_fit_styles(&mut self.commit.layout, &self.tree.nodes[..present_len], &prev_above_fit);
+            cold::restore_above_fit_styles(&mut self.commit.layout, &self.tree, &prev_above_fit);
         }
 
         // Apply the live dimension patches onto the restored Taffy styles.
         for &patch in patches {
-            let Some(idx) = self.mounted_live_patch_node(patch, present_len, fits_w, fits_h) else { continue };
+            let Some(idx) = self.mounted_live_patch_node(patch, fits_w, fits_h) else { continue };
             let dim = patch.dim();
-            let cur = self.commit.layout.style(self.tree.nodes[idx].taffy);
+            let cur = self.commit.layout.style(self.tree.node(idx).taffy);
             if if patch.is_height { cur.size().height == dim } else { cur.size().width == dim } {
                 continue;
             }
             let mut style = cur.clone();
             if patch.is_height { style.set_height(dim); } else { style.set_width(dim); }
-            set_node_style(&mut self.commit.layout, &self.tree.nodes[..present_len], idx, style);
+            set_node_style(&mut self.commit.layout, &self.tree, idx, style);
         }
         for r in reflows {
-            if !r.snap_only && let Some(idx) = self.mounted_live_node(r.id, present_len) {
-                reflow::mark_dirty_up_to(&mut self.commit.layout, &self.tree.nodes[..present_len], idx, 0);
+            if !r.snap_only && let Some(idx) = self.mounted_live_node(r.id) {
+                reflow::mark_dirty_up_to(&mut self.commit.layout, &self.tree, idx, root_slot);
             }
         }
 
-        let mut preserve_node_index = scratch.collect_indices() && self.tree.node_index.is_synced_len(self.tree.nodes.len());
         let mut taffy = std::mem::replace(&mut self.commit.layout, LayoutEngine::with_capacity(0));
-        let mut all_nodes = std::mem::take(&mut self.tree.nodes);
-
-        let (scale, viewport, root_id) = (self.env.scale, self.viewport, all_nodes[0].taffy);
+        let (scale, viewport, root_id) = (self.env.scale, self.viewport, self.tree.node(root_slot).taffy);
         let orig_root_style = fits_w.then(|| taffy.style(root_id).clone());
 
         let mut text_epoch = self.text.text_epoch();
         {
-            let present = &all_nodes[..present_len];
-            let use_indices = scratch.can_use_indices_for_gen(present, commit_gen, nodes_gen);
+            let use_indices = scratch.can_use_indices_for_gen(&self.tree, commit_gen, nodes_gen);
             indices::reset_aspect_fit_nodes(
                 &mut taffy,
-                present,
+                &self.tree,
                 use_indices.then_some(scratch.aspect_fit_nodes.as_slice()),
             );
             indices::mark_stale_text_dirty(
                 &mut taffy,
-                present,
+                &self.tree,
                 use_indices.then_some(scratch.text_nodes.as_slice()),
                 text_epoch,
             );
@@ -385,10 +391,9 @@ impl RuntimeCore {
         let mut any_kept = false;
         scratch.released_text.clear();
         for attempt in 0..2 {
-            let nodes = &mut all_nodes[..present_len];
-            let use_indices = scratch.can_use_indices_for_gen(nodes, commit_gen, nodes_gen);
+            let use_indices = scratch.can_use_indices_for_gen(&self.tree, commit_gen, nodes_gen);
             {
-                let mut env = SolveEnv { taffy: &mut taffy, nodes: &mut *nodes, scratch: &mut scratch, root_id, use_indices, reuse_text };
+                let mut env = SolveEnv { taffy: &mut taffy, scratch: &mut scratch, root_slot, root_id, use_indices, reuse_text };
                 self.measure_live_trailing(&mut env);
                 let _layout_time = crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Layout);
                 self.solve_live_layout(&mut env, room);
@@ -396,7 +401,7 @@ impl RuntimeCore {
                     self.retry_text_epoch(&mut env, room, &mut text_epoch);
                 }
                 let solve_room = if fits_w { self.clamp_content_width(&mut env, room, content_limits.1) } else { room };
-                if indices::fit_aspect_fit_nodes(env.taffy, env.nodes, env.use_indices.then_some(env.scratch.aspect_fit_nodes.as_slice())) {
+                if indices::fit_aspect_fit_nodes(env.taffy, &self.tree, env.use_indices.then_some(env.scratch.aspect_fit_nodes.as_slice())) {
                     self.solve_live_layout(&mut env, solve_room);
                 }
                 if !env.use_indices || env.scratch.has_auto_line_widgets {
@@ -405,42 +410,39 @@ impl RuntimeCore {
             }
             self.stats.layout_nodes = taffy.last_computed_nodes();
             #[cfg(debug_assertions)]
-            layout_diagnostics::collapsed_scrolls(&taffy, nodes);
+            layout_diagnostics::collapsed_scrolls(&taffy, &self.tree);
+
+            let allow_fast_text = attempt == 0 && prev_reused && !scratch.prev_had_zero_inline();
+            if allow_fast_text && !self.tree.local_overrides.is_empty() {
+                scratch.next_overrides.clone_from(&self.tree.local_overrides);
+            } else {
+                scratch.next_overrides.clear();
+            }
 
             above_fit_styles.clear();
             let may_have_fit_above = !use_indices || scratch.has_fit_above;
-            let (refit_above, mut placed) = {
+            let refit_above = {
                 let mut m = self.light_measurement(app, sizing.0, sizing.1);
-                m.next_overrides = std::mem::take(&mut scratch.next_overrides);
-                m.next_origins = std::mem::take(&mut scratch.next_origins);
-                let _placed_fit = m.place_in_place(&taffy, nodes, preserve_node_index, &mut scratch.place);
-                debug_assert!(!use_indices || _placed_fit == scratch.has_fit_above);
-                (may_have_fit_above && m.fit_anchored(&mut taffy, nodes, &mut above_fit_styles), (m.next_overrides, m.next_origins))
+                m.place(&taffy);
+                may_have_fit_above && m.fit_anchored(&mut taffy, &mut above_fit_styles)
             };
             if refit_above {
-                let mut env = SolveEnv { taffy: &mut taffy, nodes, scratch: &mut scratch, root_id, use_indices, reuse_text };
-                self.refit_anchored_above(app, &mut env, room, sizing, preserve_node_index, &mut placed);
+                let mut env = SolveEnv { taffy: &mut taffy, scratch: &mut scratch, root_slot, root_id, use_indices, reuse_text };
+                self.refit_anchored_above(app, &mut env, room, sizing);
             }
-            let (mut next_overrides, mut next_origins) = placed;
-
-            // Re-insert any retained exiting nodes past `present_len` only when `node_index` was rebuilt.
-            if !preserve_node_index {
-                for (i, n) in all_nodes.iter().enumerate().skip(present_len) {
-                    self.tree.node_index.insert(n.id, i);
-                }
-                if scratch.collect_indices() {
-                    self.tree.node_index.mark_synced_unscanned(all_nodes.len());
-                    preserve_node_index = self.tree.node_index.is_synced_len(all_nodes.len());
+            if self.tree.has_exiting() && self.tree.node_index.len() < self.tree.live_len() {
+                for k in 0..self.tree.exiting_count() {
+                    let s = self.tree.exiting_slots_slice()[k];
+                    let id = self.tree.node(s).id;
+                    self.tree.node_index.insert(id, s);
                 }
             }
+            self.tree.ensure_origins();
 
-            let nodes = &mut all_nodes[..present_len];
             let cur_epoch = self.text.text_epoch();
-            let use_indices = scratch.can_use_indices_for_gen(nodes, commit_gen, nodes_gen);
-            let allow_fast_text = attempt == 0 && prev_reused && !scratch.prev_had_zero_inline();
+            let use_indices = scratch.can_use_indices_for_gen(&self.tree, commit_gen, nodes_gen);
             any_kept = indices::relayout_text_nodes(
-                &mut taffy, &mut self.text, nodes, &self.tree.tables,
-                &self.tree.local_overrides, &mut next_overrides, &mut next_origins, &scratch.prev,
+                &mut taffy, &mut self.text, &mut self.tree, &scratch.next_overrides, &scratch.prev,
                 use_indices.then_some(scratch.text_nodes.as_slice()),
                 allow_fast_text, scratch.has_inline,
                 reuse_text.then_some(&mut scratch.released_text), cur_epoch, scale,
@@ -449,33 +451,27 @@ impl RuntimeCore {
             if attempt == 0 && std::mem::take(&mut scratch.bump_epoch_once_in_relayout) {
                 self.text.invalidate_measurements();
             }
-
-            let mut old_overrides = std::mem::replace(&mut self.tree.local_overrides, next_overrides);
-            old_overrides.clear(); scratch.next_overrides = old_overrides;
-            if self.tree.root_origins.len() < present_len { self.tree.root_origins.resize(present_len, [0.0; 2]); }
-            self.tree.root_origins[..present_len].copy_from_slice(&next_origins[..present_len]);
-            scratch.next_origins = next_origins;
             if self.text.text_epoch() == text_epoch || attempt == 1 { break; }
             text_epoch = self.text.text_epoch();
             #[cfg(any(test, feature = "test-helpers"))]
             { scratch.retry_merge_runs += 1; }
             cold::reset_for_epoch_retry(
-                &mut taffy, nodes, root_id, orig_root_style.as_ref(), &mut above_fit_styles,
+                &mut taffy, &self.tree, root_id, orig_root_style.as_ref(), &mut above_fit_styles,
                 use_indices.then_some((scratch.aspect_fit_nodes.as_slice(), scratch.text_nodes.as_slice())),
             );
         }
 
         if has_virtual_lists || has_virtual_items {
-            needs_virtual_commit |= self.sync_virtual_windows(app, &all_nodes[..present_len], &taffy, sizing, has_virtual_lists);
+            needs_virtual_commit |= self.sync_virtual_windows(app, &taffy, sizing, has_virtual_lists);
         }
         if !self.motion.stacks.is_empty() {
-            self.sync_growth_stacks(&taffy, &all_nodes, present_len, &mut scratch);
+            self.sync_growth_stacks(&taffy, &mut scratch);
         }
 
-        let use_indices = scratch.can_use_indices_for_gen(&all_nodes[..present_len], commit_gen, nodes_gen);
+        let use_indices = scratch.can_use_indices_for_gen(&self.tree, commit_gen, nodes_gen);
         let final_geom = types::NodeGeom::curr(&taffy, &self.tree.local_overrides, &self.tree.exiting_boxes, &self.tree.hidden_boxes, &self.tree.root_origins);
         // Land bottom-follow slack before the frame-sync pass updates `scratch.prev` in place.
-        indices::land_moved_scroll_slack(&all_nodes[..present_len], final_geom, &scratch.prev, use_indices.then_some(scratch.scroll_nodes.as_slice()), &mut self.scroll.scrolls, viewport);
+        indices::land_moved_scroll_slack(&self.tree, final_geom, &scratch.prev, use_indices.then_some(scratch.scroll_nodes.as_slice()), &mut self.scroll.scrolls, viewport);
 
         // Sync only changed node frames (and direct children of growth-row virtual lists whose
         // `before` spacer shifted) so unrelated in-flight frame springs stay untouched.
@@ -484,53 +480,76 @@ impl RuntimeCore {
         let force_prev_update = !prev_reused || !taffy.boxes_clean_since_apply() || scratch.prev_had_zero_inline();
         let (mut next_has_zero_inline, mut any_rect_changed) = (false, false);
         let mut last_vp: (usize, Option<(&crate::el::virtual_list::VirtualList, bool)>) = (usize::MAX, None);
-        for i in 0..present_len {
-            let n = &all_nodes[i];
+        let mut to_mount_frames: Vec<(usize, NodeId, MRect, MRect, Option<LayoutAnim>)> = Vec::new();
+        let slots = self.tree.slots_slice();
+        for (i, n) in self.tree.walk_present_nodes() {
             if update_prev && scratch.has_inline && n.geom_flags.is_zero_box() && !n.deferred_offscreen() {
                 next_has_zero_inline = true;
             }
             if n.has_live_rect() {
-                if update_prev { scratch.prev[i] = indices::read_local_inset(final_geom, &all_nodes, n); }
+                if update_prev { scratch.prev[i] = indices::read_local_inset(final_geom, slots, n); }
                 continue;
             }
-            let nl = final_geom.local_of(&all_nodes, n);
+            let nl = final_geom.local_of(slots, n);
             let mut scene_rect = nl;
             let mut before_changed = false;
             if has_growth_virtuals && let Some(p) = n.parent() {
-                if all_nodes[p].virtual_list() {
+                if slots[p].virtual_list() {
                     if last_vp.0 != p {
-                        last_vp = (p, indices::lookup_growth_virtual(&all_nodes[p], &self.commit.virtuals, &prev_before_inline[..prev_before_len], &prev_before_extra));
+                        last_vp = (p, indices::lookup_growth_virtual(&slots[p], &self.commit.virtuals, &prev_before_inline[..prev_before_len], &prev_before_extra));
                     }
                     if let Some((v, changed)) = last_vp.1 {
                         scene_rect.y = v.scene_y(scene_rect.y);
                         before_changed = changed;
                     }
                 } else {
-                    debug_assert!(self.commit.virtuals.get(all_nodes[p].path.as_str()).is_none(), "commit.virtuals entry on non-virtual node {p}");
+                    debug_assert!(self.commit.virtuals.get(slots[p].path.as_str()).is_none(), "commit.virtuals entry on non-virtual node {p}");
                 }
             }
             let prev_rect = scratch.prev[i].0;
             if nl != prev_rect || before_changed {
                 any_rect_changed = true;
+                let nid = n.id;
                 if animate_reflow {
-                    let anim = reflow::reflow_frame_anim(&all_nodes[..present_len], &self.tree.tables, i, &self.commit.virtuals, &self.scene, scene_rect);
-                    self.scene.set_frame(n.id, scene_rect, anim);
+                    let anim = reflow::reflow_frame_anim(&self.tree, i, &self.commit.virtuals, &self.scene, scene_rect);
+                    if self.tree.is_implicit_static(i) {
+                        to_mount_frames.push((i, nid, prev_rect, scene_rect, Some(anim)));
+                    } else {
+                        self.scene.set_frame(nid, scene_rect, anim);
+                    }
+                } else if self.tree.is_implicit_static(i) {
+                    if scene_rect == nl {
+                        crate::runtime::hooks::paint::record_moved_one(&mut self.paint, nid);
+                        if nl.x.to_bits() != prev_rect.x.to_bits() || nl.y.to_bits() != prev_rect.y.to_bits() {
+                            crate::runtime::hooks::paint::record_origin_moved_one(&mut self.paint, nid);
+                        }
+                    } else {
+                        to_mount_frames.push((i, nid, prev_rect, scene_rect, None));
+                    }
                 } else {
-                    self.scene.land_frame(n.id, scene_rect);
+                    self.scene.land_frame(nid, scene_rect);
                 }
             }
             if update_prev && (force_prev_update || !types::rect_bits_eq(nl, prev_rect) || !n.geom_flags.is_empty() || taffy.is_box_written(n.taffy)) {
                 scratch.prev[i] = (nl, final_geom.inset(n));
             }
         }
+        for (i, nid, prev_rect, scene_rect, anim) in to_mount_frames {
+            scene_access::ensure_scene_mounted_with_rect(&mut self.tree, &taffy, &mut self.scene, i, prev_rect);
+            match anim {
+                Some(a) => self.scene.set_frame(nid, scene_rect, a),
+                None => self.scene.land_frame(nid, scene_rect),
+            }
+        }
+        let final_geom = types::NodeGeom::with_overrides(&taffy, &self.tree.local_overrides);
         if !animate_reflow {
             for r in reflows.iter().filter(|r| r.instant) {
-                reflow::snap_reflow_chain(&taffy, &all_nodes[..present_len], final_geom, &self.tree.node_index, &self.commit.virtuals, &mut self.scene, r.id);
+                reflow::snap_reflow_chain(&taffy, &self.tree, final_geom, &self.commit.virtuals, &mut self.scene, r.id);
             }
         }
 
-        let root_size = final_geom.size(&all_nodes[0]);
-        taffy.clear_box_written(); self.tree.nodes = all_nodes;
+        let root_size = final_geom.size(self.tree.node(root_slot));
+        taffy.clear_box_written();
         self.commit.layout = taffy;
         self.commit.reuse.above_fit_styles = above_fit_styles;
         scratch.end_pass(use_indices, update_prev, live_paint_text_gen, !self.motion.reflow_widths.is_empty(), next_has_zero_inline, cull_gen);
@@ -558,29 +577,28 @@ impl RuntimeCore {
     }
 
     #[inline]
-    fn mounted_live_node(&self, id: NodeId, present_len: usize) -> Option<usize> {
-        let &idx = self.tree.node_index.get(&id)?;
-        (idx < present_len
-            && self.tree.nodes[idx].id == id
-            && self.scene.contains(id)
+    fn mounted_live_node(&self, id: NodeId) -> Option<usize> {
+        let idx = self.tree.node_index.get(&id)?;
+        (self.tree.is_present(idx)
+            && self.tree.node(idx).id == id
+            && self.scene_contains_at(idx, id)
             && !self.is_exiting(id)
             && self.commit.layout.mounted_node_index(id.0) == Some(idx))
         .then_some(idx)
     }
 
     #[inline]
-    fn mounted_live_patch_node(&self, patch: LiveSizePatch, present_len: usize, fits_w: bool, fits_h: bool) -> Option<usize> {
-        let idx = self.mounted_live_node(patch.id, present_len)?;
-        (idx != 0 || if patch.is_height { fits_h } else { fits_w }).then_some(idx)
+    fn mounted_live_patch_node(&self, patch: LiveSizePatch, fits_w: bool, fits_h: bool) -> Option<usize> {
+        let idx = self.mounted_live_node(patch.id)?;
+        (Some(idx) != self.tree.root_slot() || if patch.is_height { fits_h } else { fits_w }).then_some(idx)
     }
 
     #[inline(never)]
     fn solve_live_layout(&mut self, env: &mut SolveEnv<'_>, room: Size<AvailableSpace>) {
-        let len = env.nodes.len();
         let text_nodes = env.use_indices.then_some(env.scratch.text_nodes.as_slice());
         indices::compute_layout(
-            env.taffy, env.root_id, room, false, env.nodes, &self.tree.tables, &self.tree.local_overrides,
-            0..len, text_nodes, &mut self.text, self.env.scale, &env.scratch.trailing_sizes,
+            env.taffy, env.root_id, room, false, &mut self.tree, Some(env.root_slot),
+            text_nodes, &mut self.text, self.env.scale, &env.scratch.trailing_sizes,
             &mut env.scratch.released_text, &mut env.scratch.measure, env.reuse_text,
         );
     }
@@ -590,9 +608,9 @@ impl RuntimeCore {
         if !env.use_indices || env.scratch.has_trailing {
             let trailing = env.use_indices.then_some(env.scratch.trailing_nodes.as_slice());
             indices::measure_trailing_into(
-                env.taffy, env.nodes, &self.tree.tables, &self.tree.local_overrides,
-                &mut self.text, self.env.scale, &mut env.scratch.released_text,
-                env.reuse_text, trailing, &mut env.scratch.trailing_sizes,
+                env.taffy, &mut self.tree, &mut self.text, self.env.scale,
+                &mut env.scratch.released_text, env.reuse_text, trailing,
+                &mut env.scratch.trailing_sizes,
             );
         } else {
             env.scratch.trailing_sizes.clear();

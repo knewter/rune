@@ -9,7 +9,7 @@ impl RuntimeCore {
     /// order, so offscreen nodes with active tracks or capture/focus paths are never skipped.
     #[doc(hidden)] pub fn fill_candidates(&self, top: Option<usize>, extra: Option<usize>, out: &mut Vec<u32>) {
         out.clear();
-        let n_nodes = self.tree.nodes.len();
+        let n_nodes = self.tree.slot_cap();
         if n_nodes == 0 { return; }
         let pointer_in_vp = self.pointer.pos.is_none_or(|(x, y)| self.in_viewport(x, y));
         let paint_seen = self.paint.seen();
@@ -18,7 +18,7 @@ impl RuntimeCore {
             if let Some(lists) = fresh_lists {
                 out.extend(lists.hover_or_press_nodes.iter().map(|&i| i as u32));
             } else {
-                out.extend(0..n_nodes as u32);
+                out.extend(self.tree.walk_nodes().map(|(i, _)| i as u32));
             }
             return;
         }
@@ -49,14 +49,14 @@ impl RuntimeCore {
             add_chain(self.tree.index_of_path(p));
         }
         if let Some(id) = self.kbd.armed_space.node() {
-            add_chain(self.tree.node_index.get(&id).copied());
+            add_chain(self.tree.slot_of_id(id));
         }
         for &id in &self.pointer.hover_hold.active_tracks {
-            add_chain(self.tree.node_index.get(&id).copied());
+            add_chain(self.tree.slot_of_id(id));
         }
         if self.scene.store().active_len() > 0 {
             for (id, p) in self.scene.store().active() {
-                if p == prop::PRESENCE.id || p == prop::PRESENCE_OPACITY.id { add_chain(self.tree.node_index.get(&id).copied()); }
+                if p == prop::PRESENCE.id || p == prop::PRESENCE_OPACITY.id { add_chain(self.tree.slot_of_id(id)); }
             }
         }
         if self.tree.has_group_motion || self.tree.has_hover_share || self.tree.has_group_scale {
@@ -67,7 +67,7 @@ impl RuntimeCore {
                     }
                 }
             } else {
-                for i in 0..n_nodes {
+                for (i, _) in self.tree.walk_nodes() {
                     if !paint_seen[i] && self.include_offscreen_group_candidate(i, paint_seen) { add_chain(Some(i)); }
                 }
             }

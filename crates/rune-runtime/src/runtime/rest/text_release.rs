@@ -12,7 +12,7 @@ use rune_motion::{NodeId, Rect as MRect};
 
 use crate::el::TextSpec;
 use crate::runtime::RuntimeCore;
-use crate::runtime::commit::eager_scroll_cull::{self, EagerCullViewport};
+use crate::runtime::commit::eager_scroll_cull::EagerCullViewport;
 use crate::runtime::commit::{relayout, text_layout};
 use crate::runtime::hooks;
 use crate::runtime::types::{self, Node};
@@ -21,36 +21,28 @@ use crate::text::{TextLayout, TextSystem};
 /// Minimum mounted node count before idle rest releases unseen text layouts.
 const MIN_NODES: usize = 128;
 
-/// Stack-allocated span cap for active `EagerCullViewport` subtrees (zero heap allocations at rest).
-const MAX_EAGER_CULL_SPANS: usize = 16;
+/// Stack-allocated root cap for active `EagerCullViewport` subtrees (zero heap allocations at rest).
+const MAX_EAGER_CULL_ROOTS: usize = 16;
 
 #[inline]
 fn node_in_eager_cull(
     tree: &types::TreeState,
     viewports: &[EagerCullViewport],
-    spans: &[(usize, usize); MAX_EAGER_CULL_SPANS],
-    span_len: usize,
+    roots: &[usize; MAX_EAGER_CULL_ROOTS],
+    root_len: usize,
     overflow: bool,
     i: usize,
 ) -> bool {
-    if !overflow {
-        return spans[..span_len].iter().any(|&(s, e)| (s..e).contains(&i));
+    if !tree.is_present(i) {
+        return false;
     }
-    let present_len = tree.nodes.len().min(tree.present_len);
-    let present = &tree.nodes[..present_len];
+    if !overflow {
+        return roots[..root_len].iter().any(|&li| tree.contains_descendant(li, i));
+    }
     viewports.iter().any(|entry| {
-        tree.node_index
-            .get(&entry.list_id)
-            .copied()
+        tree.slot_of_id(entry.list_id)
             .filter(|&li| tree.is_present(li))
-            .is_some_and(|li| {
-                let end = if entry.has_fresh_rows(&tree.nodes, present_len, li) {
-                    entry.list_end()
-                } else {
-                    eager_scroll_cull::subtree_end(present, li)
-                };
-                (li..end).contains(&i)
-            })
+            .is_some_and(|li| tree.contains_descendant(li, i))
     })
 }
 
@@ -103,7 +95,7 @@ fn active_selection_span(rt: &RuntimeCore) -> Option<Option<(usize, usize)>> {
     };
     let focus = rt.focus_holder_end(anchor).unwrap_or(anchor);
     match (anchor, focus) {
-        (EndRef::Mounted(a), EndRef::Mounted(f)) => Some(Some((a.min(f), a.max(f)))),
+        (EndRef::Mounted(a), EndRef::Mounted(f)) => Some(Some((a, f))),
         _ => None,
     }
 }
@@ -145,11 +137,12 @@ impl RuntimeCore {
     /// unheld `BrokenParagraph` and `ParagraphLayout` entries. Idempotent and zero-alloc.
     #[doc(hidden)]
     pub fn release_offscreen_text_layouts(&mut self) {
-        let total_len = self.tree.nodes.len();
+        let total_len = self.tree.live_len();
+        let slot_cap = self.tree.slot_cap();
         if !self.tree.built
             || self.commit.dirty
             || self.commit.relayout
-            || self.paint.seen().len() != total_len
+            || self.paint.seen().len() != slot_cap
             || total_len < MIN_NODES
             || self.host.a11y_slot().is_some()
             || !self.motion.flights().is_empty()
@@ -157,53 +150,68 @@ impl RuntimeCore {
         {
             return;
         }
-        let Some(sel_span) = active_selection_span(self) else {
+        let Some(sel_ends) = active_selection_span(self) else {
             return;
         };
+        let synced = self.tree.topo_is_synced();
+        if let Some((a, b)) = sel_ends
+            && a != b
+            && (!synced || !self.tree.is_present(a) || !self.tree.is_present(b))
+        {
+            return;
+        }
         let focused = self.kbd.focused_index(&self.tree);
-        let present_len = total_len.min(self.tree.present_len);
         let has_keep = self.paint.keep.as_slot().is_some();
 
-        let mut cull_spans = [(0usize, 0usize); MAX_EAGER_CULL_SPANS];
+        let mut cull_roots = [0usize; MAX_EAGER_CULL_ROOTS];
         let mut cull_len = 0usize;
         let mut cull_overflow = false;
-        let has_culls = !self.commit.eager_scroll_cull.is_empty();
-        if has_culls {
-            let present = &self.tree.nodes[..present_len];
-            for entry in self.commit.eager_scroll_cull.viewports() {
-                let Some(&li) = self.tree.node_index.get(&entry.list_id) else {
-                    continue;
-                };
-                if !self.tree.is_present(li) {
-                    continue;
-                }
-                let end = if entry.has_fresh_rows(&self.tree.nodes, present_len, li) {
-                    entry.list_end()
-                } else {
-                    eager_scroll_cull::subtree_end(present, li)
-                };
-                if cull_len < MAX_EAGER_CULL_SPANS {
-                    cull_spans[cull_len] = (li, end);
-                    cull_len += 1;
-                } else {
-                    cull_overflow = true;
-                    break;
-                }
+        for entry in self.commit.eager_scroll_cull.viewports() {
+            let Some(li) = self.tree.slot_of_id(entry.list_id) else {
+                continue;
+            };
+            if !self.tree.is_present(li) {
+                continue;
+            }
+            if cull_len < MAX_EAGER_CULL_ROOTS {
+                cull_roots[cull_len] = li;
+                cull_len += 1;
+            } else {
+                cull_overflow = true;
+                break;
             }
         }
+        let has_culls = cull_len > 0 || cull_overflow;
 
         let mut released_any = false;
         let mut any_already_released = false;
-        for i in 0..present_len {
+        let root = self.tree.root_slot().filter(|&r| self.tree.is_present(r));
+        let mut cur = if synced {
+            root
+        } else {
+            (0..slot_cap).find(|&i| self.tree.is_present(i))
+        };
+        let mut in_sel = false;
+        while let Some(i) = cur {
+            cur = if synced {
+                root.and_then(|r| crate::runtime::input::next_preorder_descendant(&self.tree, r, true, i))
+            } else {
+                (i + 1..slot_cap).find(|&j| self.tree.is_present(j))
+            };
+            let at_sel_end = sel_ends.is_some_and(|(a, b)| i == a || i == b);
+            let in_sel_now = in_sel || at_sel_end;
+            if at_sel_end && sel_ends.is_some_and(|(a, b)| a != b) {
+                in_sel = !in_sel;
+            }
             let is_paragraphs = {
-                let n = &self.tree.nodes[i];
+                let n = self.tree.node(i);
                 if n.layout_released() {
                     any_already_released = true;
                     continue;
                 }
                 if self.paint.was_seen(i, true)
                     || Some(i) == focused
-                    || sel_span.is_some_and(|(lo, hi)| (lo..=hi).contains(&i))
+                    || in_sel_now
                     || n.input.is_some()
                     || n.deferred_offscreen()
                     || n.is_secure()
@@ -239,14 +247,13 @@ impl RuntimeCore {
                             .get(i)
                             .copied()
                             .unwrap_or(false))
-                    || (has_keep && hooks::paint::keep_rec_has_instances(&self.paint, i, total_len))
-                    || !self.tree.is_present(i)
+                    || (has_keep && hooks::paint::keep_rec_has_instances(&self.paint, i, slot_cap))
                     || self.subtree_exiting(i)
                     || (has_culls
                         && node_in_eager_cull(
                             &self.tree,
                             self.commit.eager_scroll_cull.viewports(),
-                            &cull_spans,
+                            &cull_roots,
                             cull_len,
                             cull_overflow,
                             i,
@@ -261,8 +268,8 @@ impl RuntimeCore {
                 }
                 is_paragraphs
             };
-            let id = self.tree.nodes[i].id;
-            let n_mut = &mut self.tree.nodes[i];
+            let id = self.tree.node(i).id;
+            let n_mut = self.tree.node_mut(i);
             n_mut.set_text_layout(None);
             n_mut.set_layout_released(true);
             if is_paragraphs {
@@ -283,7 +290,7 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)]
     pub fn ensure_text_layout(&mut self, i: usize) {
-        if self.tree.nodes.get(i).is_some_and(Node::layout_released) {
+        if self.tree.get_node(i).is_some_and(Node::layout_released) {
             self.ensure_text_layout_cold(i);
         }
     }
@@ -298,14 +305,16 @@ impl RuntimeCore {
             env,
             ..
         } = self;
+        let (node, tables, local_overrides, exiting_boxes, hidden_boxes, root_origins) =
+            tree.split_node_mut(i);
         let geom = types::NodeGeom::curr(
             &commit.layout,
-            &tree.local_overrides,
-            &tree.exiting_boxes,
-            &tree.hidden_boxes,
-            &tree.root_origins,
+            local_overrides,
+            exiting_boxes,
+            hidden_boxes,
+            root_origins,
         );
-        if ensure_node_text_layout(text, &mut tree.nodes[i], &tree.tables, geom, env.scale) {
+        if ensure_node_text_layout(text, node, tables, geom, env.scale) {
             tree.text_release_gen = tree.text_release_gen.wrapping_add(1);
         }
     }
@@ -317,13 +326,21 @@ impl RuntimeCore {
         if !self.tree.has_released_text_layouts {
             return;
         }
-        let present_len = self.tree.nodes.len().min(self.tree.present_len);
-        if root >= present_len {
+        if !self.tree.is_present(root) {
             return;
         }
-        let end = eager_scroll_cull::subtree_end(&self.tree.nodes[..present_len], root);
-        for j in root..end {
-            self.ensure_text_layout(j);
+        if self.tree.topo_is_synced() {
+            let mut cur = Some(root);
+            while let Some(j) = cur {
+                cur = crate::runtime::input::next_preorder_descendant(&self.tree, root, true, j);
+                self.ensure_text_layout(j);
+            }
+            return;
+        }
+        for j in 0..self.tree.slot_cap() {
+            if self.tree.is_present(j) && self.tree.contains_descendant(root, j) {
+                self.ensure_text_layout(j);
+            }
         }
     }
 
@@ -344,7 +361,7 @@ impl RuntimeCore {
         }
     }
 
-    /// Lazily rematerializes every remaining released text layout in `self.tree.nodes`.
+    /// Lazily rematerializes every remaining released text layout in `self.tree`.
     #[inline]
     #[doc(hidden)]
     pub fn ensure_all_released_text_layouts(&mut self) {
@@ -357,9 +374,8 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     fn ensure_all_released_text_layouts_cold(&mut self) {
-        let len = self.tree.nodes.len();
-        for i in 0..len {
-            if self.tree.nodes[i].layout_released() {
+        for i in 0..self.tree.slot_cap() {
+            if self.tree.get_node(i).is_some_and(Node::layout_released) {
                 self.ensure_text_layout_cold(i);
             }
         }
@@ -422,16 +438,23 @@ impl RuntimeCore {
         }
         let Some(i) = self
             .tree
-            .nodes
-            .iter()
-            .position(|n| crate::flight::selects(selector, &n.path, n.key.as_deref()))
+            .find_slot(|n| crate::flight::selects(selector, &n.path, n.key.as_deref()))
         else {
             return;
         };
         if subtree {
-            let end = eager_scroll_cull::subtree_end(&self.tree.nodes, i);
-            for j in i..end {
-                self.ensure_text_layout(j);
+            if self.tree.topo_is_synced() {
+                let mut cur = Some(i);
+                while let Some(j) = cur {
+                    cur = crate::runtime::input::next_preorder_descendant(&self.tree, i, false, j);
+                    self.ensure_text_layout(j);
+                }
+                return;
+            }
+            for j in 0..self.tree.slot_cap() {
+                if self.tree.contains_descendant(i, j) {
+                    self.ensure_text_layout(j);
+                }
             }
         } else {
             self.ensure_text_layout(i);

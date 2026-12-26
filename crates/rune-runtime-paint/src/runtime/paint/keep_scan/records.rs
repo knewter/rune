@@ -8,7 +8,7 @@ use super::{PaintRec, inh_key};
 #[cfg(debug_assertions)]
 use crate::render::Kind;
 #[cfg(debug_assertions)]
-use crate::runtime::paint::retained::keep::prev_paint_slices;
+use crate::runtime::paint::keep::slices::prev_paint_slices;
 
 #[cold]
 #[inline(never)]
@@ -37,7 +37,6 @@ use crate::runtime::paint::retained::keep::prev_paint_slices;
         || n.cold.get().is_some_and(|c| {
             c.material.is_some()
                 || c.native_view.is_some()
-                || c.retained_layer.is_some()
                 || c.above.is_some()
                 || c.help_open
         })
@@ -65,17 +64,37 @@ use crate::runtime::paint::retained::keep::prev_paint_slices;
 }
 
 /// A layer opened by node `owner` at instance `start` folded into its one primitive and took its
-/// marker out: what its subtree recorded after the marker moves down one. Only nodes recorded
-/// after `owner` this paint can have, all below `hi`.
+/// marker out: what its subtree recorded after the marker moves down one. Only Pass-0 nodes
+/// recorded after `owner` this paint can have, all below `hi`; unopened slots (`>= hi`) and
+/// Pass-1 lifted subtrees (`raise()` or `lifted_anchors`) are skipped so release builds never
+/// touch stale Frame `T-2` `PaintRec`s left behind by `keep_swap`.
 ///
 /// Any descendant whose recorded range contains that folded primitive now points at an instance
 /// mutated by `owner`'s clip, fade or opacity, so it cannot be copied independently of `owner`
 /// on a later paint (including scroll-shifted reuse when `owner` itself cannot shift).
-#[doc(hidden)] pub fn unmark_after(k: &mut PaintKeep, owner: usize, start: usize, owner_slot: u8, layer_opacity: f32) {
+#[doc(hidden)] pub fn unmark_after(
+    tree: &crate::runtime::types::TreeState,
+    k: &mut PaintKeep,
+    owner: usize,
+    start: usize,
+    owner_slot: u8,
+    layer_opacity: f32,
+    lifted_anchors: &[u32],
+) {
     let hi = k.hi.max(owner + 1);
+    let recs_len = k.recs.len();
+    let has_lifted = k.has_lifted;
     let has_direct_fills = !k.direct_fill_slots.is_empty();
-    for rec in &mut k.recs[owner + 1..hi] {
-        if rec.capture_slot() != owner_slot { continue; }
+    let is_lifted = |j: usize| {
+        has_lifted
+            && (tree.node(j).vis_flags.raise()
+                || (!lifted_anchors.is_empty()
+                    && u32::try_from(j).is_ok_and(|idx| lifted_anchors.binary_search(&idx).is_ok())))
+    };
+    let mut visit = |j: usize| {
+        if j >= hi { return; }
+        let Some(rec) = k.recs.get_mut(j) else { return };
+        if rec.capture_slot() != owner_slot { return; }
         rec.unmark_inst_after(&mut k.rec_extras, start);
         if has_direct_fills && !rec.keep() {
             let inst = rec.inst(&k.rec_extras);
@@ -83,113 +102,59 @@ use crate::runtime::paint::retained::keep::prev_paint_slices;
                 k.direct_fill_slots.remove(&rec.id);
             }
         }
+    };
+    if tree.topo_is_synced() {
+        let mut cur = tree.walk_preorder_skip(owner);
+        let _ = cur.next();
+        while let Some(j) = cur.next() {
+            if is_lifted(j) {
+                cur.skip_subtree(j);
+                continue;
+            }
+            visit(j);
+        }
+    } else {
+        let cap = tree.slot_cap();
+        let max_steps = cap.max(1);
+        for j in 0..hi.min(recs_len).min(cap) {
+            if j == owner || !tree.is_alive(j) { continue; }
+            let mut cur = j;
+            let mut steps = 0usize;
+            let mut is_desc = false;
+            while steps < max_steps {
+                if is_lifted(cur) { break; }
+                let Some(p) = tree.parent_of(cur) else { break };
+                if p >= cap || !tree.is_alive(p) { break; }
+                if p == owner { is_desc = true; break; }
+                cur = p;
+                steps += 1;
+            }
+            if is_desc { visit(j); }
+        }
     }
     RuntimeCore::unmark_dot_cycles_after(k, start, owner_slot, layer_opacity);
     #[cfg(any(test, feature = "test-helpers"))]
     { k.unmarked += 1; }
+    // Only check slots at/past `hi` (unopened this paint): an earlier resident `.cache()`
+    // truncation in `close_cached_layer` may leave its already-closed descendants below `hi`
+    // with stale pre-truncation `inst` indices above a later sibling layer's `start`.
     #[cfg(any(test, feature = "test-helpers"))]
-    assert!(k.recs[hi..].iter().all(|r| r.inst(&k.rec_extras).iter().all(|&v| v as usize <= start)), "paint keep: a record past {hi} follows layer {owner}'s marker");
-}
-
-/// Returns `true` when every non-empty `ReusedSpan` has a non-overflowing
-/// `[new_start, new_start + len)` interval in monotone non-overlapping order.
-/// Zero-length spans are skipped.
-#[inline]
-pub(super) fn reused_spans_ordered_disjoint(
-    reused: &[crate::runtime::memo_reuse::ReusedSpan],
-) -> bool {
-    let mut prev_end = 0usize;
-    for rs in reused {
-        if rs.len == 0 {
-            continue;
-        }
-        let Some(rs_end) = rs.new_start.checked_add(rs.len) else {
-            return false;
-        };
-        if rs.new_start < prev_end {
-            return false;
-        }
-        prev_end = rs_end;
-    }
-    true
-}
-
-/// Returns `true` when non-empty `[cs_start, cs_end)` is completely covered by a strictly
-/// contiguous run of eligible in-place (`same_path`, `moved`, `new_start == old_start`)
-/// `ReusedSpan`s starting at or after `*ri`, and the immediately following entry (when non-empty)
-/// starts at or after the covered end without overflow. Here `moved` certifies that every slot
-/// kept its original uncloned `Node` (no `Node::epoch` bump), including the exterior-only
-/// `[0, start)` / `[end, total_len)` slice supplied by `finalize_apply` for in-place retained
-/// splices; `note_same_id_topo` never inspects `old_nodes`.
-///
-/// Empty or inverted intervals (`cs_start >= cs_end`) return `false` without advancing `*ri`.
-/// Callers scanning multiple intervals or needing rejection of non-adjacent unsorted, overlapping,
-/// or overflowing spans (including behind intervening zero-length spans) should validate `reused`
-/// once with `reused_spans_ordered_disjoint` before the loop so total work stays
-/// `O(skip_spans.len() + reused.len())`. Advances `*ri` past spans ending at or before `cs_start`
-/// and leaves `*ri` on the last span inspected so later intervals starting inside the same span or
-/// after a rejected span continue in linear time. Zero-length spans are skipped; holes, overlaps,
-/// `!same_path`, `!moved`, shifted spans (`new_start != old_start`), and overflowing endpoints
-/// return `false`.
-#[inline]
-pub(super) fn covered_by_in_place_reused(
-    reused: &[crate::runtime::memo_reuse::ReusedSpan],
-    ri: &mut usize,
-    cs_start: usize,
-    cs_end: usize,
-) -> bool {
-    if cs_start >= cs_end {
-        return false;
-    }
-    while *ri < reused.len()
-        && reused[*ri]
-            .new_start
-            .checked_add(reused[*ri].len)
-            .is_some_and(|end| end <= cs_start)
-    {
-        *ri += 1;
-    }
-    let mut covered = cs_start;
-    while covered < cs_end {
-        let Some(rs) = reused.get(*ri) else {
-            return false;
-        };
-        if rs.len == 0 {
-            *ri += 1;
-            continue;
-        }
-        let Some(rs_end) = rs.new_start.checked_add(rs.len) else {
-            return false;
-        };
-        if !rs.same_path
-            || !rs.moved
-            || rs.new_start != rs.old_start
-            || rs.new_start > covered
-            || (covered > cs_start && rs.new_start != covered)
-        {
-            return false;
-        }
-        covered = rs_end;
-        if covered < cs_end {
-            *ri += 1;
-        }
-    }
-    reused.get(*ri + 1).is_none_or(|next| {
-        next.len == 0
-            || (next.new_start >= covered && next.new_start.checked_add(next.len).is_some())
-    })
+    assert!(
+        k.recs[hi.min(k.recs.len())..].iter().all(|r| r.inst(&k.rec_extras).iter().all(|&v| v as usize <= start)),
+        "paint keep: a record past {hi} follows layer {owner}'s marker"
+    );
 }
 
 impl PaintKeep {
-    /// Tests: returns the same-topology clean intervals accepted by `note_same_id_topo`.
+    /// Tests: returns the same-topology clean intervals retained on `PaintKeep`.
     #[cfg(any(test, feature = "test-helpers"))]
     #[inline]
     #[doc(hidden)] pub fn same_topo_clean_spans(&self) -> &[(u32, u32)] {
         &self.same_topo.clean_spans
     }
 
-    /// Tests: returns `true` when the last `keep_begin` observed the same global `EPOCH` that
-    /// `note_same_id_topo` recorded after `apply` (no concurrent `next_epoch` between them).
+    /// Tests: returns `true` when the last `keep_begin` observed the same global `EPOCH` as
+    /// `same_topo.epoch_after_apply` (no concurrent `next_epoch` between them).
     #[cfg(any(test, feature = "test-helpers"))]
     #[inline]
     #[doc(hidden)] pub fn same_topo_epoch_matched_last_paint(&self) -> bool {
@@ -214,7 +179,7 @@ impl PaintKeep {
     #[inline]
     #[doc(hidden)] pub fn leaf_splice_info(&self, i: usize) -> Option<(NodeId, u32, [u32; 2], u64, bool)> {
         let r = self.recs.get(i)?;
-        Some((r.id, r.end, r.inst(&self.rec_extras), r.inh, r.keep()))
+        Some((r.id, r.subtree_len, r.inst(&self.rec_extras), r.inh, r.keep()))
     }
 
     /// Maps an emitted `instance_index` back to the deepest recorded node whose subtree span
@@ -224,13 +189,14 @@ impl PaintKeep {
         not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", any(test, feature = "test-helpers"))),
         allow(dead_code)
     )]
-    #[doc(hidden)] pub fn node_for_instance(&self, nodes: &[Node], instance_index: usize) -> Option<usize> {
-        if !self.recording || self.recs.len() != nodes.len() {
+    #[doc(hidden)] pub fn node_for_instance(&self, tree: &crate::runtime::types::TreeState, instance_index: usize) -> Option<usize> {
+        if !self.recording || self.recs.len() != tree.slot_cap() {
             return None;
         }
         let target = u32::try_from(instance_index).ok()?;
         let mut best: Option<(usize, u32)> = None;
-        for (i, (rec, node)) in self.recs.iter().zip(nodes.iter()).enumerate() {
+        for (i, node) in tree.walk_nodes() {
+            let rec = &self.recs[i];
             if rec.id != node.id || rec.capture_slot() != 0 { continue; }
             let [start, end] = rec.inst(&self.rec_extras);
             if start <= target && target < end {
@@ -259,28 +225,26 @@ impl PaintKeepScanRecordsCoreExt for RuntimeCore {
         let k = self.paint.keep.or_insert();
         if delta != 0 {
             let mut deepest_relocated = None;
-            for (r_idx, rec) in k.recs.iter_mut().enumerate() {
-                if rec.capture_slot() != 0 { continue; }
-                if r_idx < i {
-                    if rec.end as usize > i {
-                        let new_end = (rec.inst_end(&k.rec_extras) as isize + delta) as u32;
-                        if rec.set_inst_end(&mut k.rec_extras, new_end) {
-                            rec.set_kept_copy(false);
-                            deepest_relocated = Some(r_idx);
-                        }
-                    }
-                } else if r_idx == i {
+            let mut cur = Some(i);
+            while let Some(idx) = cur {
+                if let Some(rec) = k.recs.get_mut(idx) && rec.capture_slot() == 0 {
                     let new_end = (rec.inst_end(&k.rec_extras) as isize + delta) as u32;
                     if rec.set_inst_end(&mut k.rec_extras, new_end) {
                         rec.set_kept_copy(false);
-                        deepest_relocated = Some(r_idx);
+                        deepest_relocated.get_or_insert(idx);
                     }
-                } else {
+                }
+                cur = self.tree.parent_of(idx);
+            }
+            let mut seen_i = false;
+            for j in crate::runtime::paint::helpers::iter_all_slots(&self.tree) {
+                if j == i { seen_i = true; continue; }
+                if seen_i && let Some(rec) = k.recs.get_mut(j) && rec.capture_slot() == 0 {
                     rec.shift_inst(&mut k.rec_extras, delta);
                 }
             }
             if let Some(deepest) = deepest_relocated {
-                super::super::clear_kept_copy_chain(&self.tree.nodes, &mut k.recs, deepest);
+                super::super::clear_kept_copy_chain(&self.tree, &mut k.recs, deepest);
             }
         }
         k.recs[i].own = new_own;
@@ -334,7 +298,7 @@ impl PaintKeepScanRecords2CoreExt for RuntimeCore {
     #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
     fn needs_gpu_element_label(&self, why: crate::render::cpu_boot::NeedsGpu, instance_index: Option<usize>) -> Option<String> {
         let node_idx = if let Some(idx) = instance_index {
-            self.paint.keep.or_init().node_for_instance(&self.tree.nodes, idx)?
+            self.paint.keep.or_init().node_for_instance(&self.tree, idx)?
         } else if why == crate::render::cpu_boot::NeedsGpu::NativeSurface && !self.surfaces.is_empty() {
             crate::runtime::paint::helpers::iter_all_slots(&self.tree).find(|&i| self.tree.node(i).vis.has_surface() && self.paint.seen.get(i).copied().unwrap_or(false))?
         } else { return None; };
@@ -367,9 +331,9 @@ impl PaintKeepScanRecordsDebugCoreExt for RuntimeCore {
         let prev = prev_paint_slices(&self.paint, was);
         let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
         let mut differ = Vec::new();
-        if !self.keep_check_instances_match(o, k.end[r] as usize - r, was.inst_start, &self.instances[range(now.inst(&k.rec_extras))], prev.instances) { differ.push("instances"); }
+        let len = k.subtree_len[r] as usize;
+        if !self.keep_check_instances_match(o, len, was.inst_start, &self.instances[range(now.inst(&k.rec_extras))], prev.instances) { differ.push("instances"); }
         self.check_kept_hits(now, was, &mut differ, |a, b| a == b);
-        let len = k.end[r] as usize - r;
         if self.paint.drawn[r..r + len] != k.drawn[o..o + len] || !self.paint.kept_drawn_scale_eq(r, o, len) || !self.paint.kept_seen_eq(r, o, len) { differ.push("drawn rects"); }
         if (0..len).any(|d| inh_key(&self.paint.inh_scratch[r + d], &self.paint.inh_mods, &self.paint.inh_clips, &self.paint.inh_cold) != inh_key(&k.inh[o + d], &k.inh_mods, &k.inh_clips, &k.inh_cold)) { differ.push("inherited state"); }
         if self.tree.has_sticky && (0..len).any(|d| self.scroll.sticky_frame[r + d] != k.sticky_frame[o + d]) { differ.push("sticky frames"); }

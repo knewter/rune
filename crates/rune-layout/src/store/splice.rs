@@ -3,8 +3,12 @@
 use crate::style::LayoutStyle;
 
 use super::commit::ReconcileMode;
-use super::slot::{COMMIT_DIRTY_BIT, SlotId, reserve_quarter_octave};
-use super::{CommitPhase, LayoutStore, PARKED, PARKED_STAGED, ParkedSlotLayout, UNMOUNTED, is_mounted};
+use super::slot::{COMMIT_DIRTY_BIT, DEFAULT_STYLE_FLAGS, SlotId};
+use super::{
+    CommitPhase, LayoutStore, ParkedSlotLayout, STATE_EXITING, STATE_MOUNTED, STATE_PARKED,
+    STATE_PARKED_EXITING, STATE_PARKED_STAGED, STATE_PARKED_STAGED_EXITING, STATE_UNMOUNTED,
+    UNMOUNTED, is_mounted, is_valid_node_idx,
+};
 
 type RekeyItem = (u64, u64, SlotId, u32);
 
@@ -84,24 +88,31 @@ impl LayoutStore {
         for (_, new_key, slot, node_idx) in items {
             if let Some(stale) = self.key_remove(new_key) {
                 let si = stale as usize;
-                let stale_node_idx = self.node_idx[si];
+                let stale_state = self.slot_state[si];
                 let was_prev_live = self.born_commit[si] != self.commit_gen;
-                if was_prev_live || stale_node_idx == PARKED_STAGED {
+                if was_prev_live
+                    || matches!(
+                        stale_state,
+                        STATE_PARKED_STAGED | STATE_PARKED_STAGED_EXITING | STATE_EXITING
+                    )
+                {
                     self.record_retired_slot(new_key, stale);
                 }
                 self.clear_slot(stale);
-                if stale_node_idx == PARKED {
+                if matches!(stale_state, STATE_PARKED | STATE_PARKED_EXITING) {
                     self.parked_count -= 1;
                     self.adopted_parked = true;
-                } else if stale_node_idx == PARKED_STAGED {
+                } else if matches!(stale_state, STATE_PARKED_STAGED | STATE_PARKED_STAGED_EXITING) {
                     self.staged_parked_count -= 1;
+                } else if stale_state == STATE_EXITING {
+                    self.exiting_count -= 1;
                 } else if was_prev_live {
-                    if is_mounted(stale_node_idx) {
+                    if is_mounted(stale_state) {
                         self.visited_existing = self.visited_existing.saturating_sub(1);
                     }
                     self.prev_live = self.prev_live.saturating_sub(1);
                 }
-                self.node_idx[si] = UNMOUNTED;
+                self.set_slot_state(si, STATE_UNMOUNTED);
                 self.slot_keys[si] = 0;
                 if new_key == 0 {
                     self.zero_key_slot = None;
@@ -208,7 +219,7 @@ impl LayoutStore {
         slot: SlotId,
         is_root: bool,
         clear_cache: bool,
-        target_state: u32,
+        target_state: u8,
     ) -> bool {
         let idx = slot.0 as usize;
         self.caches[idx].strip_overflow_measures(
@@ -231,7 +242,7 @@ impl LayoutStore {
             self.clear_hidden_cleared_ancestors(slot.0);
             self.parents[idx] = UNMOUNTED;
         }
-        self.node_idx[idx] = target_state;
+        self.set_slot_state(idx, target_state);
         cleared
     }
 
@@ -240,14 +251,14 @@ impl LayoutStore {
         &mut self,
         slots: &[SlotId],
         is_root: &dyn Fn(usize) -> bool,
-        target_state: u32,
+        target_state: u8,
     ) {
         for (k, &slot) in slots.iter().enumerate().rev() {
             if is_root(k) {
                 continue;
             }
             let idx = slot.0 as usize;
-            if self.node_idx.get(idx).copied() != Some(target_state)
+            if self.slot_state.get(idx).copied() != Some(target_state)
                 || !self.caches[idx].is_empty()
             {
                 continue;
@@ -255,7 +266,7 @@ impl LayoutStore {
             let mut cur = self.parents[idx];
             while cur != UNMOUNTED {
                 let ci = cur as usize;
-                if self.node_idx.get(ci).copied() != Some(target_state)
+                if self.slot_state.get(ci).copied() != Some(target_state)
                     || self.caches[ci].is_empty()
                 {
                     break;
@@ -295,25 +306,33 @@ impl LayoutStore {
         for (k, &slot) in slots.iter().enumerate() {
             let idx = slot.0 as usize;
             debug_assert!(idx < self.meta.len());
-            debug_assert_eq!(self.node_idx[idx], UNMOUNTED);
+            debug_assert_eq!(self.slot_state[idx], STATE_UNMOUNTED);
+            if self.phase == CommitPhase::Flattening && self.born_commit[idx] != self.commit_gen {
+                self.full_undo.state_undo.push((slot.0, STATE_UNMOUNTED));
+            }
             any_cleared |=
-                self.detach_slot_for_park(slot, is_root(k), clear_cache(k), PARKED_STAGED);
+                self.detach_slot_for_park(slot, is_root(k), clear_cache(k), STATE_PARKED_STAGED);
             self.staged_parked_count += 1;
         }
         if any_cleared {
-            self.propagate_parked_cache_clears(slots, is_root, PARKED_STAGED);
+            self.propagate_parked_cache_clears(slots, is_root, STATE_PARKED_STAGED);
         }
     }
 
     /// Promotes `PARKED_STAGED` slots to `PARKED` once their staged entry is committed.
     pub fn commit_staged_park_slots(&mut self, slots: &[SlotId]) {
         for &slot in slots {
-            if let Some(entry) = self.node_idx.get_mut(slot.0 as usize)
-                && *entry == PARKED_STAGED
-            {
-                *entry = PARKED;
-                self.staged_parked_count -= 1;
-                self.parked_count += 1;
+            if let Some(entry) = self.slot_state.get_mut(slot.0 as usize) {
+                let next = match *entry {
+                    STATE_PARKED_STAGED => Some(STATE_PARKED),
+                    STATE_PARKED_STAGED_EXITING => Some(STATE_PARKED_EXITING),
+                    _ => None,
+                };
+                if let Some(next) = next {
+                    *entry = next;
+                    self.staged_parked_count -= 1;
+                    self.parked_count += 1;
+                }
             }
         }
     }
@@ -321,19 +340,41 @@ impl LayoutStore {
     /// Re-attaches resident `PARKED` slots back into the active commit starting at
     /// `first_node_idx` without re-inserting keys, cloning styles, or copying child slices.
     pub fn unpark_slots(&mut self, slots: &[SlotId], first_node_idx: u32) {
+        self.unpark_slots_with(slots, Some(first_node_idx));
+    }
+
+    /// Re-attaches resident `PARKED` slots back into the active commit with identity mapping
+    /// (`node_idx[s] = s.0`) without re-inserting keys, cloning styles, or copying child slices.
+    #[inline]
+    #[doc(hidden)]
+    pub fn unpark_slots_identity(&mut self, slots: &[SlotId]) {
+        self.unpark_slots_with(slots, None);
+    }
+
+    #[inline]
+    fn unpark_slots_with(&mut self, slots: &[SlotId], first_node_idx: Option<u32>) {
         debug_assert_eq!(self.phase, CommitPhase::Flattening);
-        reserve_quarter_octave(&mut self.curr_live_slots, slots.len());
+        if self.phase == CommitPhase::Flattening && !slots.is_empty() {
+            self.full_undo.state_undo.reserve(slots.len());
+            for &slot in slots {
+                self.full_undo.state_undo.push((slot.0, self.slot_state[slot.0 as usize]));
+            }
+        }
+        let identity_only = first_node_idx.is_none() && self.custom_node_idx.is_empty();
         let track_grids = !self.uniform_grids.is_empty();
         for (k, &slot) in slots.iter().enumerate() {
             let idx = slot.0 as usize;
             debug_assert!(idx < self.meta.len());
-            debug_assert_eq!(self.node_idx[idx], PARKED);
-            let next_idx = first_node_idx + k as u32;
-            debug_assert!(is_mounted(next_idx));
-            self.node_idx[idx] = next_idx;
+            debug_assert!(matches!(self.slot_state[idx], STATE_PARKED | STATE_PARKED_EXITING));
+            self.meta[idx].debug_assert_style_flags(&self.styles[idx]);
+            self.set_slot_state(idx, STATE_MOUNTED);
+            if !identity_only {
+                let next_idx = first_node_idx.map_or(slot.0, |base| base + k as u32);
+                debug_assert!(is_valid_node_idx(next_idx));
+                self.set_mounted_node_idx(slot.0, next_idx);
+            }
             self.born_commit[idx] = self.commit_gen;
             self.parked_count -= 1;
-            self.curr_live_slots.push(slot.0);
             if track_grids && !self.meta[idx].is_commit_dirty() {
                 self.meta[idx].len_and_flags |= COMMIT_DIRTY_BIT;
                 self.commit_dirty_slots.push(slot.0);
@@ -372,14 +413,15 @@ impl LayoutStore {
         for (k, &slot) in slots.iter().enumerate() {
             let idx = slot.0 as usize;
             if self.slot_owns_key(key_of(k), slot)
-                && self.node_idx.get(idx).copied().is_some_and(is_mounted)
+                && self.slot_state.get(idx).copied().is_some_and(is_mounted)
             {
-                any_cleared |= self.detach_slot_for_park(slot, is_root(k), clear_cache(k), PARKED);
+                any_cleared |=
+                    self.detach_slot_for_park(slot, is_root(k), clear_cache(k), STATE_PARKED);
                 self.parked_count += 1;
             }
         }
         if any_cleared {
-            self.propagate_parked_cache_clears(slots, is_root, PARKED);
+            self.propagate_parked_cache_clears(slots, is_root, STATE_PARKED);
         }
     }
 
@@ -388,46 +430,117 @@ impl LayoutStore {
     #[inline]
     pub fn release_parked_slots(&mut self, items: impl IntoIterator<Item = (u64, SlotId)>) {
         let mut items = items.into_iter();
-        self.release_detached_slots(&mut items, PARKED);
+        self.release_detached_slots(&mut items, STATE_PARKED);
     }
 
     /// Frees resident `PARKED_STAGED` slots from a discarded or rejected staged entry.
     #[inline]
     pub fn release_staged_park_slots(&mut self, items: impl IntoIterator<Item = (u64, SlotId)>) {
         let mut items = items.into_iter();
-        self.release_detached_slots(&mut items, PARKED_STAGED);
+        self.release_detached_slots(&mut items, STATE_PARKED_STAGED);
+    }
+
+    /// Frees resident `EXITING` slots whose owning key still matches `key`, decrementing
+    /// `exiting_count` and returning their child spans to `child_free` and slot indices to `free`.
+    ///
+    /// Out-of-bounds, mismatched-key, and non-`EXITING` (e.g. live or already freed) slots are
+    /// skipped. An empty iterator is a no-op.
+    #[inline]
+    #[doc(hidden)]
+    pub fn release_exiting_slots(&mut self, items: impl IntoIterator<Item = (u64, SlotId)>) {
+        if self.exiting_count == 0 && self.parked_count == 0 && self.staged_parked_count == 0 {
+            return;
+        }
+        let mut items = items.into_iter();
+        if matches!(items.size_hint(), (0, Some(0))) {
+            return;
+        }
+        self.release_detached_slots(&mut items, STATE_EXITING);
     }
 
     #[inline(never)]
     fn release_detached_slots(
         &mut self,
         items: &mut dyn Iterator<Item = (u64, SlotId)>,
-        expected_state: u32,
+        expected_state: u8,
     ) {
+        let prev_free_len = self.free.len();
         for (key, slot) in items {
             let s = slot.0;
             let idx = s as usize;
-            if !self.slot_owns_key(key, slot)
-                || self.node_idx.get(idx).copied() != Some(expected_state)
-            {
+            let Some(cur) = self.slot_state.get(idx).copied() else {
+                continue;
+            };
+            if !self.slot_owns_key(key, slot) {
                 continue;
             }
-            if expected_state == PARKED {
-                self.parked_count -= 1;
-            } else {
-                self.staged_parked_count -= 1;
-            }
-            if expected_state == PARKED_STAGED {
-                self.record_retired_slot(key, s);
+            match (expected_state, cur) {
+                (STATE_PARKED, STATE_PARKED) => {
+                    debug_assert!(self.parked_count > 0);
+                    self.parked_count -= 1;
+                }
+                (STATE_PARKED, STATE_PARKED_EXITING) => {
+                    debug_assert!(self.parked_count > 0);
+                    self.parked_count -= 1;
+                    self.exiting_count += 1;
+                    self.caches[idx].clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
+                    self.styles[idx] = Default::default();
+                    self.meta[idx].set_style_flags(DEFAULT_STYLE_FLAGS);
+                    if !self.grid_infos.is_empty() {
+                        self.grid_infos.remove(&(s as u64));
+                    }
+                    if !self.uniform_grids.is_empty() {
+                        self.uniform_grids.remove(&(s as u64));
+                    }
+                    self.slot_state[idx] = STATE_EXITING;
+                    continue;
+                }
+                (STATE_PARKED_STAGED, STATE_PARKED_STAGED) => {
+                    debug_assert!(self.staged_parked_count > 0);
+                    self.staged_parked_count -= 1;
+                    self.record_retired_slot(key, s);
+                }
+                (STATE_PARKED_STAGED, STATE_PARKED_STAGED_EXITING) => {
+                    debug_assert!(self.staged_parked_count > 0);
+                    self.staged_parked_count -= 1;
+                    self.exiting_count += 1;
+                    self.caches[idx].clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
+                    self.styles[idx] = Default::default();
+                    self.meta[idx].set_style_flags(DEFAULT_STYLE_FLAGS);
+                    if !self.grid_infos.is_empty() {
+                        self.grid_infos.remove(&(s as u64));
+                    }
+                    if !self.uniform_grids.is_empty() {
+                        self.uniform_grids.remove(&(s as u64));
+                    }
+                    self.slot_state[idx] = STATE_EXITING;
+                    continue;
+                }
+                (STATE_EXITING, STATE_EXITING) => {
+                    debug_assert!(self.exiting_count > 0);
+                    self.exiting_count -= 1;
+                }
+                (STATE_EXITING, STATE_PARKED_EXITING) => {
+                    self.slot_state[idx] = STATE_PARKED;
+                    continue;
+                }
+                (STATE_EXITING, STATE_PARKED_STAGED_EXITING) => {
+                    self.slot_state[idx] = STATE_PARKED_STAGED;
+                    continue;
+                }
+                _ => continue,
             }
             self.key_remove(key);
             self.clear_slot(s);
-            self.node_idx[idx] = UNMOUNTED;
+            self.slot_state[idx] = STATE_UNMOUNTED;
             self.slot_keys[idx] = 0;
             if key == 0 {
                 self.zero_key_slot = None;
             }
             self.free.push(s);
+        }
+        if self.phase == CommitPhase::BetweenCommits && self.free.len() > prev_free_len {
+            self.sort_uncommitted_free_desc();
         }
     }
 }

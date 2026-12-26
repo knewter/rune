@@ -442,7 +442,7 @@ impl RuntimeCore {
         let (inp, spec, laid) = (n.input.as_deref()?, n.text_spec()?, n.text_layout()?);
         let flow = laid.view();
         let s = self.env.scale;
-        let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
+        let valid = self.tree.built && self.paint.drawn.len() == self.tree.slot_cap();
         let (rect, ux, uy) = if valid { self.unturned_box_and_point(i, x, y) } else { (self.node_target(i), x, y) };
         let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
         let [mut ox, oy] = links::origin(self.node_inset(n), spec, flow, rect, s, z);
@@ -525,7 +525,7 @@ impl RuntimeCore {
     /// (`Self::input_drag`) then extend the selection by words. It starts no run of presses: a
     /// tap next places a caret.
     #[doc(hidden)] pub fn input_long_press(&mut self, ji: usize, (x, y): (f32, f32)) {
-        let path = self.tree.nodes[ji].path.to_string();
+        let path = self.tree.node(ji).path.to_string();
         self.edit.input_click.presses.clear();
         self.edit.input_click.capture = Capture::Held { dragging: Some(path.clone()) };
         self.edit.caret_blink.activity();

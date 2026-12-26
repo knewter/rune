@@ -619,6 +619,7 @@ impl ArmedSpace {
     #[doc(hidden)] pub native_view_focus: crate::native_view::focus::NativeViewFocus,
     /// Reusable scratch topology buffer for `sync_requested_focus`'s temporary node swap.
     #[doc(hidden)] pub swap_topo: Vec<crate::runtime::types::SlotTopo>,
+    pub(crate) focus_index: crate::runtime::input::focus::FocusIndexCache,
 }
 
 impl KeyboardState {
@@ -671,6 +672,7 @@ impl KeyboardState {
             synced_inputs_gen: 0,
             modal_scope: None,
             swap_topo: Vec::new(),
+            focus_index: Default::default(),
         }
     }
 
@@ -716,20 +718,20 @@ impl KeyboardState {
     #[inline]
     #[doc(hidden)] pub fn highlight_visible(
         &self,
-        nodes: &[crate::runtime::Node],
+        tree: &crate::runtime::types::TreeState,
         i: usize,
     ) -> bool {
-        self.focus.shown() && self.focus.is(&nodes[i].path)
+        self.focus.shown() && self.focus.is(&tree.node(i).path)
     }
 
     /// Focus is on node `i` or inside it (CSS `:focus-within`), however it got there.
     #[inline]
     #[doc(hidden)] pub fn focus_within(
         &self,
-        nodes: &[crate::runtime::Node],
+        tree: &crate::runtime::types::TreeState,
         i: usize,
     ) -> bool {
-        let path = nodes[i].path.as_str();
+        let path = tree.node(i).path.as_str();
         self.focus.path().is_some_and(|f| {
             f.strip_prefix(path)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -779,20 +781,9 @@ impl KeyboardState {
         }
     }
 
-    #[inline]
-    #[doc(hidden)] pub fn focus_returned(&self) -> bool {
-        self.focus_returned
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn set_focus_returned(&mut self, returned: bool) {
-        self.focus_returned = returned;
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn take_focus_returned(&mut self) -> bool {
-        std::mem::take(&mut self.focus_returned)
-    }
+    #[inline] #[doc(hidden)] pub fn focus_returned(&self) -> bool { self.focus_returned }
+    #[inline] #[doc(hidden)] pub fn set_focus_returned(&mut self, returned: bool) { self.focus_returned = returned; }
+    #[inline] #[doc(hidden)] pub fn take_focus_returned(&mut self) -> bool { std::mem::take(&mut self.focus_returned) }
 
     /// Updates the last-reported modifiers and returns them if they changed.
     #[inline]

@@ -279,20 +279,49 @@ impl NodeTables {
             || self.languages.len() >= Self::COMPACT_THRESHOLD
     }
 
-    /// Re-interns every live node's `motion`, `hover_within`, and `inset` into fresh compact
-    /// tables, reclaiming stale entries and pulling recovered overflow nodes back into `u8` slots.
+    /// Re-interns only slots whose bit is set in `alive | parked` (iterated via trailing-zero
+    /// scan) plus any extra retained nodes (such as `parked_exiting_backup` payloads), skipping
+    /// dead tombstones.
     ///
-    /// Caller must ensure `nodes` holds every live `Node` referencing `self` (i.e. `spare_nodes`
-    /// is empty).
-    #[doc(hidden)] pub fn compact(&mut self, nodes: &mut [Node]) {
+    /// Caller must ensure no live or parked [`Node`] outside `slots` and `extra` (for example in
+    /// `CommitUndo` or `spare_tree`) references `self`.
+    #[doc(hidden)] pub fn compact_alive<'a>(
+        &mut self,
+        slots: &mut [Node],
+        alive: &[u64],
+        parked: &[u64],
+        extra: impl IntoIterator<Item = &'a mut Node>,
+    ) {
         let mut next = Self::default();
-        for n in nodes.iter_mut() {
-            let spring = self.node_motion(n);
-            let hw = self.node_hover_within(n);
-            let lang = self.node_lang(n);
-            next.set_node_motion(n, spring);
-            next.set_node_hover_within(n, hw);
-            next.set_node_lang(n, lang);
+        let re_intern = |old: &Self, dst: &mut Self, n: &mut Node| {
+            let spring = old.node_motion(n);
+            let hw = old.node_hover_within(n);
+            let lang = old.node_lang(n);
+            dst.set_node_motion(n, spring);
+            dst.set_node_hover_within(n, hw);
+            dst.set_node_lang(n, lang);
+        };
+        let len = slots.len();
+        let words = alive.len().max(parked.len());
+        for word_idx in 0..words {
+            let Some(base) = word_idx.checked_mul(64) else { break };
+            if base >= len {
+                break;
+            }
+            let mut word = alive.get(word_idx).copied().unwrap_or(0)
+                | parked.get(word_idx).copied().unwrap_or(0);
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                let s = base + bit;
+                if s >= len {
+                    break;
+                }
+                re_intern(self, &mut next, &mut slots[s]);
+            }
+        }
+        for n in extra {
+            re_intern(self, &mut next, n);
         }
         *self = next;
     }

@@ -64,7 +64,7 @@ impl RuntimeCore {
             return;
         }
         let mut ancs = rune_core::SmallVec::<(u64, usize), INLINE_POINTER_MOVE_HITS>::new();
-        for i in focus::ancestor_indices(&self.tree.nodes, Some(top)) {
+        for i in focus::ancestor_indices(&self.tree, Some(top)) {
             let node = self.tree.node(i);
             if node
                 .handlers
@@ -144,7 +144,6 @@ impl RuntimeCore {
         if self.pointer_position_locked() {
             return None;
         }
-        self.sync_presented_scroll_chrome_for_input();
         let was_left = self.pointer.left();
         let moved = self.pointer.pos != Some((x, y));
         if moved || was_left || self.pointer.is_touch_input() {
@@ -158,16 +157,12 @@ impl RuntimeCore {
         if in_vp && was_left {
             self.pointer.set_left(false);
         }
-        // Retained hit testing depends on `present_event_time_s()` and presenter frames
-        // independently of `commit_gen`, so never reuse a cached hit while retained layers
-        // are active.
-        let retained_active = self.paint.has_active_retained_layers();
         let known_top = if emit_move {
             let top = self.top_hit(x, y);
             if let Some(t) = top {
                 self.queue_pointer_move_hits(x, y, t);
             }
-            (!retained_active).then_some(top)
+            Some(top)
         } else {
             None
         };
@@ -260,16 +255,10 @@ impl RuntimeCore {
         if claimed {
             self.pointer.scroll_drag.clear_pending();
             self.pointer.long_press.disarm_mouse();
-            let claim_top = (!self.paint.has_active_retained_layers())
-                .then_some(known_top)
-                .flatten();
-            self.refresh_hover_with_top(x, y, claim_top);
+            self.refresh_hover_with_top(x, y, known_top);
         } else if drag_move && self.step_mouse_scroll_drag_move(x, y) {
             self.pointer.long_press.disarm_mouse();
-            let claim_top = (!self.paint.has_active_retained_layers())
-                .then_some(known_top)
-                .flatten();
-            self.refresh_hover_with_top(x, y, claim_top);
+            self.refresh_hover_with_top(x, y, known_top);
             return known_hover_top;
         }
         let runtime_now = self.input_clock();
@@ -477,8 +466,7 @@ impl RuntimeCore {
         }
         let known_top = if !self.pointer.hovers() || self.pointer.pos.is_none() {
             Some(None)
-        } else if !self.paint.has_active_retained_layers()
-            && self.pointer.pos == Some((x, y))
+        } else if self.pointer.pos == Some((x, y))
             && self.commit.commit_gen() == prev_commit_gen
         {
             known_hover_top
@@ -675,8 +663,8 @@ impl RuntimeCore {
         }
         if self.tree.has_disabled
             && self.tree.built
-            && self.paint.drawn.len() == self.tree.nodes.len()
-            && self.paint.inh_scratch.len() == self.tree.nodes.len()
+            && self.paint.drawn.len() == self.tree.slot_cap()
+            && self.paint.inh_scratch.len() == self.tree.slot_cap()
         {
             for i in self.tree.walk_present() {
                 if !self.is_disabled_control(i) || self.subtree_exiting(i) || !self.allowed(i) {

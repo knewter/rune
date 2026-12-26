@@ -187,11 +187,10 @@ pub fn prepare_batch_with_bufs(
     let paced_geom = {
         let view = host.view();
         let paced = view.a11y().and_then(|t| t.pending_paced_geom.take());
-        let nodes = view.nodes();
         if view.a11y().is_none()
             || view_changed(view)
-            || view.drawn().len() != nodes.len()
-            || nodes.is_empty()
+            || view.drawn().len() != view.slot_cap()
+            || view.is_empty()
         {
             return None;
         }
@@ -367,7 +366,7 @@ fn prepare_full_or_incremental(
         "walk_cached sticky_nodes must stay sorted by element index"
     );
     let hold = full && host.view().announcement().recent();
-    host.a11y_mut()?.sync_modal_live(found, full);
+    host.a11y_mut()?.sync_modal_live(found, full, &mut build_scratch.modal_keep);
     let defer_bounds = !full && !held && bounds_mode == BoundsMode::DeferInMotion;
     let patch_bounds =
         !full && !held && matches!(bounds_mode, BoundsMode::Emit | BoundsMode::ForceFlush);
@@ -377,8 +376,9 @@ fn prepare_full_or_incremental(
         let tree = view.a11y()?;
         changed.clear();
         changed.reserve(found.slots.len());
+        let has_live_modal = !tree.live_modal.is_empty();
         for (k, s) in found.slots.iter().enumerate() {
-            let print = if tree.is_live_muted(s.id) {
+            let print = if has_live_modal && tree.is_live_muted(s.id) {
                 mix(s.print, 1)
             } else {
                 s.print
@@ -545,6 +545,7 @@ fn prepare_full_or_incremental(
                 &kept_boxes,
                 &mut sub_stack,
                 &mut build_scratch.live_slots,
+                &mut build_scratch.remove_stack,
                 pass,
                 heap_bytes,
                 Some(deferred_reconcile_slot),

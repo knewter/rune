@@ -140,7 +140,7 @@ fn pass(rt: &mut Runtime<Page>, secs: f64) {
 }
 
 fn scrolled(rt: &Runtime<Page>) -> f64 {
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let id = rt.tree.walk_nodes().find(|(_, n)| n.key.as_deref() == Some("list")).unwrap().1.id;
     rt.scroll.scrolls[&id].offset
 }
 

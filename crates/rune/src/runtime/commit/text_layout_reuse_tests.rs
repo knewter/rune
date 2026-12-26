@@ -12,8 +12,7 @@ use crate::runtime::types::Node;
 fn node_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a Node {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node with key {key:?}"))
 }
@@ -30,7 +29,7 @@ struct TextSnapshot {
     height_bits: u32,
 }
 
-fn snapshot_node(nodes: &[Node], n: &Node, geom: crate::runtime::types::NodeGeom<'_>) -> TextSnapshot {
+fn snapshot_node(tree: &crate::runtime::types::TreeState, n: &Node, geom: crate::runtime::types::NodeGeom<'_>) -> TextSnapshot {
     let (lines, width_bits, full_width_bits, height_bits) = match n.text_layout() {
         Some(l) => {
             let v = l.view();
@@ -44,10 +43,10 @@ fn snapshot_node(nodes: &[Node], n: &Node, geom: crate::runtime::types::NodeGeom
         }
         None => (0, 0, 0, 0),
     };
-    let idx = nodes.iter().position(|x| std::ptr::eq(x, n)).unwrap();
+    let idx = tree.find_slot(|x| std::ptr::eq(x, n)).unwrap();
     TextSnapshot {
-        local: { let l = geom.local_of(nodes, n); [l.x.to_bits(), l.y.to_bits(), l.w.to_bits(), l.h.to_bits()] },
-        target: geom.target(nodes, idx).map(f32::to_bits),
+        local: { let l = geom.local_with_parent(n, n.parent().and_then(|p| tree.get_node(p))); [l.x.to_bits(), l.y.to_bits(), l.w.to_bits(), l.h.to_bits()] },
+        target: geom.target_of(n, geom.origin(idx)).map(f32::to_bits),
         inset: geom.inset(n).map(f32::to_bits),
         elided: n.elided.map(|e| (e.head, e.tail, e.ellipsis_len)),
         lines,
@@ -68,8 +67,8 @@ fn assert_matches_fresh<S: Clone + 'static>(
     let mut fresh = Runtime::new(state, view, viewport, env);
     fresh.frame(0.0);
     for key in keys {
-        let a = snapshot_node(&actual.tree.nodes, node_by_key(actual, key), actual.geom());
-        let b = snapshot_node(&fresh.tree.nodes, node_by_key(&fresh, key), fresh.geom());
+        let a = snapshot_node(&actual.tree, node_by_key(actual, key), actual.geom());
+        let b = snapshot_node(&fresh.tree, node_by_key(&fresh, key), fresh.geom());
         assert_eq!(a, b, "node {key:?} diverged from fresh uncached layout");
     }
 }
@@ -163,7 +162,7 @@ fn streaming_sibling_update_preserves_reused_text_layouts_and_skips_lay_out_text
             let n = node_by_key(&rt, k);
             let addr = n.text_layout().expect("initial layout").address();
             let elided = n.elided.map(|e| (e.head, e.tail, e.ellipsis_len));
-            (addr, elided, n.epoch, n.text_epoch(), snapshot_node(&rt.tree.nodes, n, rt.geom()))
+            (addr, elided, n.epoch, n.text_epoch(), snapshot_node(&rt.tree, n, rt.geom()))
         })
         .collect();
     assert!(node_by_key(&rt, "trunc_0").elided.is_some());
@@ -185,7 +184,7 @@ fn streaming_sibling_update_preserves_reused_text_layouts_and_skips_lay_out_text
         assert_eq!(n.elided.map(|e| (e.head, e.tail, e.ellipsis_len)), *elided, "{k} must preserve elided");
         assert_eq!(n.epoch, *epoch, "{k} must preserve PaintKeep epoch");
         assert_eq!(n.text_epoch(), *text_epoch, "{k} must preserve text_epoch");
-        assert_eq!(snapshot_node(&rt.tree.nodes, n, rt.geom()), *snap, "{k} geometry must stay identical");
+        assert_eq!(snapshot_node(&rt.tree, n, rt.geom()), *snap, "{k} geometry must stay identical");
     }
 
     let mut all_keys = memo_keys;
@@ -533,7 +532,7 @@ fn inline_and_trailing_children_reposition_when_preserved_text_shifts_vertically
 
     let inline_rc = node_by_key(&rt, "with_inline").text_layout().unwrap().single().unwrap().clone();
     let trailing_rc = node_by_key(&rt, "with_trailing").text_layout().unwrap().single().unwrap().clone();
-    let y_of = |rt: &Runtime<State>, k: &str| rt.node_target(rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap())[1];
+    let y_of = |rt: &Runtime<State>, k: &str| rt.node_target(rt.tree.find_slot(|n| n.key.as_deref() == Some(k)).unwrap())[1];
     let badge_y0 = y_of(&rt, "inline_badge");
     let trail_y0 = y_of(&rt, "trailing_label");
 
@@ -551,15 +550,15 @@ fn inline_and_trailing_children_reposition_when_preserved_text_shifts_vertically
     rt.set_viewport((120.0, 400.0), 2.0);
     rt.frame(2.0 / 60.0);
     assert_eq!(rt.paint_keep_mismatches(), 0);
-    let badge_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("elided_badge")).unwrap();
-    assert!(super::inline::is_elided_inline_child(&rt.core().tree.nodes, rt.core().geom(), badge_idx));
+    let badge_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("elided_badge")).unwrap();
+    assert!(super::inline::is_elided_inline_child_tree(&rt.core().tree, rt.core().geom(), badge_idx));
     assert_matches_fresh(&rt, State { header_h: 60.0 }, view, (120.0, 400.0), env, &keys);
 
     rt.set_viewport((440.0, 400.0), 2.0);
     rt.frame(3.0 / 60.0);
     assert_eq!(rt.paint_keep_mismatches(), 0);
-    let badge_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("elided_badge")).unwrap();
-    assert!(!super::inline::is_elided_inline_child(&rt.core().tree.nodes, rt.core().geom(), badge_idx));
+    let badge_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("elided_badge")).unwrap();
+    assert!(!super::inline::is_elided_inline_child_tree(&rt.core().tree, rt.core().geom(), badge_idx));
     assert_matches_fresh(&rt, State { header_h: 60.0 }, view, (440.0, 400.0), env, &keys);
 }
 
@@ -642,7 +641,7 @@ fn by_line_paragraphs_and_line_widgets_resize_and_shift_cleanly() {
         rt.set_paint_keep_strict(true);
         rt.frame(0.0);
 
-        let wy_of = |rt: &Runtime<InputState>| rt.node_target(rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("widget_0")).unwrap())[1];
+        let wy_of = |rt: &Runtime<InputState>| rt.node_target(rt.tree.find_slot(|n| n.key.as_deref() == Some("widget_0")).unwrap())[1];
         let widget_y0 = wy_of(&rt);
 
         rt.update(|s, _| s.header_h = 44.0);
@@ -700,7 +699,7 @@ fn virtual_list_remount_reuses_staying_row_text_layouts() {
         }
     }
     assert_eq!(rt.paint_keep_mismatches(), 0);
-    if let Some(n) = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("vtext-5")) {
+    if let Some(n) = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("vtext-5")) {
         assert!(
             Rc::ptr_eq(n.text_layout().unwrap().single().unwrap(), &staying_before),
             "staying virtual row text must keep exact Rc::ptr_eq across Remount"
@@ -824,7 +823,7 @@ fn advance_in_and_sequential_columns_stay_exact_across_memo_reuse() {
 }
 
 #[test]
-fn can_keep_reused_text_layout_and_take_moved_direct_invariants() {
+fn can_keep_reused_text_layout_direct_invariants() {
     #[derive(Clone)]
     struct S {
         edit: TextEdit,
@@ -878,80 +877,4 @@ fn can_keep_reused_text_layout_and_take_moved_direct_invariants() {
     assert!(seq_columns_height_changed(seq.text_spec().unwrap(), &seq, &taller, geom, taller_geom));
     assert!(!can_keep_reused_text_layout(&taller, taller.text_spec().unwrap(), &seq, geom, taller_geom, w, 1.0, false, None));
 
-    // Direct Node::take_moved check: non-secure keeps text_layout, secure clears it.
-    let mut plain_slot = base.clone();
-    let moved_plain = Node::take_moved(&mut plain_slot);
-    assert!(plain_slot.is_moved_stub() && plain_slot.text_layout().is_none());
-    assert!(moved_plain.text_layout().is_some());
-
-    let mut sec_slot = node_by_key(&rt, "sec").clone();
-    assert!(sec_slot.text_layout().is_some());
-    let moved_sec = Node::take_moved(&mut sec_slot);
-    assert!(sec_slot.is_moved_stub() && sec_slot.text_layout().is_none());
-    assert!(moved_sec.text_layout().is_none(), "Node::take_moved must clear text_layout on secure nodes");
-    assert!(moved_sec.elided.is_none(), "Node::take_moved must clear elided on secure nodes");
-}
-
-#[test]
-fn take_moved_inner_preserves_secure_clearing_and_clears_rare_run_layout() {
-    #[derive(Clone)]
-    struct S {
-        edit: TextEdit,
-        run: Run,
-    }
-    fn view(s: &S, _: &mut Cx<S>) -> El {
-        let style = TextStyle::new(14.0, 400.0);
-        col()
-            .w(240.0)
-            .child(text("Wrapped plain text").key("plain").w_full().wrap())
-            .child(text("Secret value").key("sec").secure())
-            .child(text("A").key("run_0").font(style).advance_in(&s.run, 0))
-            .child(text("B").key("run_1").font(style).advance_in(&s.run, 1))
-            .child(text_input(&s.edit, style).key("sec_inp").w(180.0))
-    }
-
-    let mut rt = Runtime::new(
-        S { edit: TextEdit::new("pw").secure(), run: Run::new("AB") },
-        view,
-        (300.0, 200.0),
-        Env::new(true, 1.0),
-    );
-    rt.frame(0.0);
-    assert!(rt.core().tree.has_secure_nodes);
-
-    let plain = node_by_key(&rt, "plain");
-    let sec = node_by_key(&rt, "sec");
-    let sec_inp = node_by_key(&rt, "sec_inp");
-    assert!(!plain.is_secure());
-    assert!(sec.is_secure());
-    assert!(sec_inp.is_secure());
-
-    let mut plain_slot = plain.clone();
-    let moved_plain = Node::take_moved_inner(&mut plain_slot, false);
-    assert!(plain_slot.is_moved_stub() && moved_plain.text_layout().is_some());
-
-    let mut run_slot = node_by_key(&rt, "run_0").clone();
-    assert!(run_slot.run_layout.is_some());
-    let moved_run = Node::take_moved_inner(&mut run_slot, false);
-    assert!(run_slot.is_moved_stub() && moved_run.text_layout().is_some());
-    assert!(moved_run.run_layout.is_none());
-
-    let mut sec_run = node_by_key(&rt, "run_0").clone();
-    sec_run.cold_mut().a11y.secure = true;
-    let moved_sec_run = Node::take_moved_inner(&mut sec_run, true);
-    assert!(moved_sec_run.text_layout().is_none() && moved_sec_run.run_layout.is_none());
-
-    let mut sec_slot = sec.clone();
-    let moved_sec = Node::take_moved_inner(&mut sec_slot, true);
-    assert!(moved_sec.text_layout().is_none() && moved_sec.elided.is_none());
-
-    let mut red_slot = plain.clone();
-    red_slot.text_mut().unwrap().redacted = true;
-    assert!(red_slot.is_secure());
-    let moved_red = Node::take_moved_inner(&mut red_slot, true);
-    assert!(moved_red.text_layout().is_none() && moved_red.elided.is_none());
-
-    rt.set_viewport((260.0, 200.0), 1.0);
-    rt.frame(1.0 / 60.0);
-    assert!(rt.core().tree.has_secure_nodes);
 }

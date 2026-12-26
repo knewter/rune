@@ -149,8 +149,7 @@ fn set_scroll_y<S: 'static>(rt: &mut Runtime<S>, key: &str, y: f64) {
     let id = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing scroll node {key:?}"))
         .id;
@@ -965,7 +964,7 @@ fn a_scroll_on_the_cpu_renderer_moves_pixels_instead_of_painting_the_page_again(
             painter.paint(&scene, &mut Target::new(kept, w, h)).expect("the CPU paints it")
         };
         paint(&rt, &mut painter, &mut kept);
-        let page = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("page")).expect("page").id;
+        let page = rt.core().tree.walk_nodes().find(|(_, n)| n.key.as_deref() == Some("page")).expect("page").1.id;
         for step in 1..=3 {
             rt.core_mut().scroll.scrolls.get_mut(&page).expect("scroll state").offset = f64::from(step) * 24.0;
             rt.core_mut().invalidate();

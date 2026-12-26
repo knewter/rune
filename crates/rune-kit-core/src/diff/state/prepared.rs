@@ -14,6 +14,7 @@ use super::{
     empty_shared_files, hunks_ordered,
 };
 use crate::diff::{FileDiff, LineKind, LineRef, Side};
+use crate::search::eq_byte;
 use crate::syntax::Paint;
 
 /// Pre-computed or asynchronously settled syntax highlight runs for one diff line.
@@ -135,15 +136,29 @@ pub(super) struct AttachedText(Arc<str>, Vec<u32>);
 
 impl AttachedText {
     pub(super) fn new(text: Arc<str>) -> Self {
-        if text.is_empty() {
+        let bytes = text.as_bytes();
+        if bytes.is_empty() {
             return Self(text, Vec::new());
         }
-        let bytes = text.as_bytes();
+        if bytes.len() == 1 {
+            return Self(text, vec![0]);
+        }
         let mut starts = Vec::with_capacity(bytes.len() / 40 + 1);
         starts.push(0);
-        for (i, &b) in bytes.iter().enumerate() {
-            if b == b'\n' && i + 1 < bytes.len() {
-                starts.push((i + 1) as u32);
+        // Exclude the final byte so a trailing `\n` never starts an empty extra line.
+        let (chunks, tail) = bytes[..bytes.len() - 1].as_chunks::<8>();
+        for (chunk_idx, chunk) in chunks.iter().enumerate() {
+            let mut mask = eq_byte(u64::from_le_bytes(*chunk), b'\n');
+            let base = chunk_idx * 8;
+            while mask != 0 {
+                starts.push((base + (mask.trailing_zeros() >> 3) as usize + 1) as u32);
+                mask &= mask - 1;
+            }
+        }
+        let base = chunks.len() * 8;
+        for (offset, &b) in tail.iter().enumerate() {
+            if b == b'\n' {
+                starts.push((base + offset + 1) as u32);
             }
         }
         Self(text, starts)
@@ -489,7 +504,7 @@ impl DiffState {
         self.attach_file_texts(std::iter::once((file, text))) > 0
     }
     pub fn attach_file_texts(&mut self, texts: impl IntoIterator<Item = (usize, impl Into<Arc<str>>)>) -> usize {
-        let (mut n, max) = (0, self.files.len());
+        let (mut n, mut last, max) = (0, 0, self.files.len());
         for (f, text) in texts.into_iter().filter(|(f, _)| *f < max) {
             let att = AttachedText::new(text.into());
             let len = att.1.len() as u32;
@@ -502,16 +517,19 @@ impl DiffState {
             }
             self.step_file_gaps(f, GapEvent::TextArrived);
             n += 1;
+            last = f;
         }
-        if n > 0 {
-            self.rebuild();
+        match n {
+            0 => {}
+            1 => self.rebuild_file(last),
+            _ => self.rebuild(),
         }
         n
     }
 
     pub fn fail_file_text(&mut self, file: usize) {
         if file < self.files.len() && self.step_file_gaps(file, GapEvent::TextFailed) {
-            self.rebuild();
+            self.rebuild_file(file);
         }
     }
 
@@ -519,7 +537,7 @@ impl DiffState {
         let removed = self.attached_texts.remove(&file)?;
         if file < self.files.len() {
             self.reset_detached_file(file);
-            self.rebuild();
+            self.rebuild_file(file);
         }
         Some(removed.0)
     }

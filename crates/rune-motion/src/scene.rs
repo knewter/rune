@@ -13,6 +13,7 @@ use crate::value::{Animatable, Color, Corners, MAX_LANES, Rect, Sides, Transform
 
 mod compact;
 mod control;
+mod external;
 mod frame;
 mod intern;
 mod layout;
@@ -26,11 +27,12 @@ mod trailing;
 mod travel;
 mod tree;
 
+pub use external::{ExternalSlot, SCENE_NONE};
 use intern::{TransitionId, TransitionTable, VisualId, VisualTable};
 use layout::D;
 use phase::{Act, Event as PhaseEvent, Presence, sample_fx_split};
 #[doc(hidden)]
-pub use resting::RigidChildPose;
+pub use resting::{AncestorPose, RigidChildPose};
 use resting::{PrevActivePose, RestingStore, SlotRef, decode_slot, encode_resting};
 use sparse::{FLAG_ALIVE, is_default_anchor, rect_edges_roundtrip_exact};
 use storage::{HotTrackSlab, LastPose, PresenceSlab, PresenceSlot, PresentedExtra};
@@ -665,6 +667,9 @@ pub struct Scene {
     /// Subset of `out` node ids whose paint-visible pose changed (or whose own tracks/props were
     /// marked dirty), skipping descendants cascaded from an ancestor whose origin stayed still.
     paint_changed: Vec<NodeId>,
+    /// Subset of `paint_changed` whose root-space `(origin_x, origin_y)` or `moving` state
+    /// changed since its previous presentation (only populated when `slot_to_scene` is in use).
+    origin_moved: Vec<NodeId>,
     /// What [`Scene::present`] presented after the motion trace wrote its frame, for the next.
     late: Vec<Presented>,
     /// Nodes currently in [`Phase::Exiting`], in no fixed order.
@@ -713,6 +718,20 @@ pub struct Scene {
     keep: bool,
     /// Compact lazy resting-node tier for plain static `Mount::Initial` nodes.
     resting: RestingStore,
+    /// Lazy `ExternalSlot -> raw tagged slot handle` table (`0 B` heap when unused).
+    slot_to_scene: Vec<u32>,
+    /// Lazy reverse map `active slot -> ExternalSlot` (or `SCENE_NONE`, `0 B` heap when unused).
+    active_ext: Vec<u32>,
+    /// Lazy reverse map `resting slot -> ExternalSlot` (or `SCENE_NONE`, `0 B` heap when unused).
+    resting_ext: Vec<u32>,
+    /// Exiting node IDs temporarily hidden from `exiting` while inside a parked active subtree.
+    parked_exiting: Vec<NodeId>,
+    /// Saved pre-park `AnimationStore` time scales for parked active nodes with live tracks.
+    parked_clocks: FxMap<u64, f32>,
+    /// Count of live active subtree roots carrying `FLAG_PARKED`.
+    parked_active_count: u32,
+    /// Count of live resting subtree roots carrying `REST_PARKED`.
+    parked_resting_count: u32,
     /// Monotonic counter bumped on presence-mutating operations (`insert`, `remove`, `unmount`,
     /// `reenter`, finished exit removal) so callers can detect external mutations.
     mutation_gen: u64,
@@ -720,6 +739,10 @@ pub struct Scene {
     /// presence phase (`Present` / `Entering` / `Exiting`), staying constant across steady-state
     /// track ticks and in-place re-inserts that leave phase unchanged.
     presence_gen: u64,
+    /// Monotonic counter bumped on every [`Scene::present`] / [`Scene::frame`] pass (never `u64::MAX`),
+    /// allowing external implicit-static tiers to clear pre-present flags in `O(1)` even when
+    /// `Scene::present` or `Scene::frame` is invoked directly.
+    present_gen: u64,
     /// Monotonic counter bumped on every [`Scene::store_mut`] call, catching direct store
     /// replacement or `AnimationStore::tick` calls that bypass [`Scene::frame`].
     store_mut_gen: u64,
@@ -758,6 +781,7 @@ impl Scene {
             changed_snapshot_limit: None,
             changed_snapshots_truncated: false,
             paint_changed: Vec::new(),
+            origin_moved: Vec::new(),
             late: Vec::new(),
             exiting: Vec::new(),
             exited: Carry::new(),
@@ -783,8 +807,16 @@ impl Scene {
             presence_opacity_tracks: FxMap::default(),
             keep: false,
             resting: RestingStore::new(),
+            slot_to_scene: Vec::new(),
+            active_ext: Vec::new(),
+            resting_ext: Vec::new(),
+            parked_exiting: Vec::new(),
+            parked_clocks: FxMap::default(),
+            parked_active_count: 0,
+            parked_resting_count: 0,
             mutation_gen: 0,
             presence_gen: 0,
+            present_gen: 0,
             store_mut_gen: 0,
             frame_land_gen: 0,
         }
@@ -794,3 +826,7 @@ impl Scene {
 #[cfg(test)]
 #[path = "scene/index_tests.rs"]
 mod index_tests;
+
+#[cfg(test)]
+#[path = "scene/external_tests.rs"]
+mod external_tests;

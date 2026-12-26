@@ -73,7 +73,7 @@ fn bump_atlas_page(
     capture_slot: u8,
 ) -> NotePainted {
     let s = rt.env.scale;
-    let n = &rt.tree.nodes[i];
+    let n = rt.tree.node(i);
     let cull = [
         info.screen_r[0] - info.m,
         info.screen_r[1] - info.m,
@@ -107,11 +107,14 @@ fn bump_atlas_page(
         bounds[3] = bounds[3].max(reach_b);
         c.growth_bottom.is_some_and(|gb| !gb.is_finite() || gb <= reach_b)
     });
+    // Hidden hover owners (e.g. `hover_group_pointer` inside `.group_opacity(0.0, 1.0)`) stay
+    // eligible here: `build/finish` intersects `group_rect`/`hit_rect` only under `group_hidden`,
+    // and `shift::plan`, `siblings`, `plan_layout_shift`, and `cycle::scroll` all reject non-rigid
+    // outer `group_rect`s whenever `group_hidden` or `INNER_GROUP_HIDDEN` is set.
     let base_common_ok = n.vis.cutouts.is_empty()
         && info.unmasked
         && !n.collapsing()
         && n.vis.clip.is_none_or(|f| f == [0.0; 4])
-        && !(info.hover_owner && info.effective_opacity <= 0.001)
         && n.vis.cold.get().is_none_or(|c| c.mask.is_none() && c.motion_blur.is_none())
         && n.growth.is_none()
         && !(n.virtual_list()
@@ -122,7 +125,7 @@ fn bump_atlas_page(
         && !growth_card_reached;
     let common_ok = base_common_ok
         && !(rt.paint.row_phase_pt_at(i) != 0.0
-            && n.parent().is_none_or(|p| rt.tree.nodes[p].growth.is_none()));
+            && n.parent().is_none_or(|p| rt.tree.node(p).growth.is_none()));
 
     let snapped_grid = (info.r[2] - info.r[0]).fract() == 0.0
         && (info.r[3] - info.r[1]).fract() == 0.0
@@ -141,7 +144,7 @@ fn bump_atlas_page(
         && base_vis_ok
         && !n.vis_flags.no_pixel_snap()
         && !n.cold.get().is_some_and(|nc| nc.rare.get().is_some_and(|r| r.retired_size_frac != 0))
-        && !(n.vis.tracks_press() && rt.scene.get(n.id, P_PRESS).unwrap_or(0.0) != 0.0)
+        && !(n.vis.tracks_press() && rt.scene_get(n.id, P_PRESS).unwrap_or(0.0) != 0.0)
         && (rt.scene.store().active_len() == 0 || !rt.scene.store().is_node_animating(n.id));
     let mut shift_off = common_ok
         && !info.isolate
@@ -368,7 +371,7 @@ fn bump_atlas_page(
         layout_vis = false;
     }
 
-    let n = &rt.tree.nodes[i];
+    let n = rt.tree.node(i);
     let has_text_fade = n.text().is_some_and(|t| t.truncate_fade || t.cold.live.is_some());
     let inner_clip = n.vis.clip.is_some()
         || n.scroll.is_some()
@@ -378,7 +381,7 @@ fn bump_atlas_page(
         || n.text().is_some_and(|t| t.truncate)
         || n.input.as_ref().is_some_and(|i| i.single_line);
     let has_press_oy = n.handlers.get().is_some_and(|h| h.press_offset.is_some())
-        && rt.scene.get(n.id, crate::runtime::motion::props::P_PRESS_OY).unwrap_or(0.0) != 0.0;
+        && rt.scene_get(n.id, crate::runtime::motion::props::P_PRESS_OY).unwrap_or(0.0) != 0.0;
     let is_hairline = n.vis.cold.get().is_some_and(|vc| vc.hairline);
     let sub_half_px_box = info.visible
         && (rt.instances.len() > start || inner_clip)

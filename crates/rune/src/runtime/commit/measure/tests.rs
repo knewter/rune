@@ -52,7 +52,9 @@ fn abandon_build_staging_clears_kept_lists_culled_rows_inputs_and_windows() {
     let mut rt = crate::Runtime::new(Form::default(), view, (80.0, 60.0), Env::default());
     rt.frame(0.0);
     let (core, app) = rt.split_mut();
-    let input = core.tree.nodes.iter_mut().find_map(|n| n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()).and_then(|r| r.input.take())).expect("the view has a field");
+    let mut input = None;
+    core.tree.for_each_node_mut(|n| { if input.is_none() { input = n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()).and_then(|r| r.input.take()); } });
+    let input = input.expect("the view has a field");
     let (mut m, _text) = core.measurement(&app, true);
     m.kept_lists.push(("list".to_owned(), Vec::new()));
     m.virtual_culled.insert("list/row".to_owned());
@@ -150,6 +152,7 @@ fn non_committing_measure_reuses_spare_layout_accounts_bytes_and_drops_on_trim_a
     let mut rt = crate::Runtime::new((), list_view, (240.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);
     assert!(rt.core().commit.spare_layout.is_none());
+    assert!(rt.core().commit.spare_tree.is_none());
 
     let h1 = rt.content_height();
     let stats1 = rt
@@ -160,8 +163,18 @@ fn non_committing_measure_reuses_spare_layout_accounts_bytes_and_drops_on_trim_a
         .expect("spare_layout retained after non-committing probe")
         .storage_stats();
     assert_eq!(stats1.live_nodes, 0, "stashed spare_layout must retain zero live nodes");
-    assert!(stats1.slot_capacity >= rt.core().tree.nodes.len());
+    assert!(stats1.slot_capacity >= rt.core().tree.live_len());
     assert!(stats1.total_retained_bytes > 0);
+    let tree1 = rt
+        .core()
+        .commit
+        .spare_tree
+        .as_deref()
+        .expect("spare_tree retained after non-committing probe");
+    assert_eq!(tree1.live_len(), 0, "stashed spare_tree must retain zero live nodes");
+    let tree1_cap = tree1.slots_capacity_for_test();
+    let tree1_ptr = tree1.storage_ptr();
+    assert!(tree1_cap >= rt.core().tree.live_len());
     let bytes_with_spare = rt.core().commit.layout_and_virtuals_bytes();
 
     let h2 = rt.content_height();
@@ -169,32 +182,46 @@ fn non_committing_measure_reuses_spare_layout_accounts_bytes_and_drops_on_trim_a
     let stats2 = rt.core().commit.spare_layout.as_ref().unwrap().storage_stats();
     assert_eq!(stats2.live_nodes, 0);
     assert_eq!(stats2.slot_capacity, stats1.slot_capacity);
+    let tree2 = rt
+        .core()
+        .commit
+        .spare_tree
+        .as_deref()
+        .expect("spare_tree retained after second probe");
+    assert_eq!(tree2.live_len(), 0);
+    assert_eq!(tree2.slots_capacity_for_test(), tree1_cap);
+    assert_eq!(tree2.storage_ptr(), tree1_ptr);
 
-    rt.core_mut().commit.trim_unused(100.0);
+    { let core = rt.core_mut(); core.commit.trim_unused(100.0, &mut core.tree, &mut core.scene); }
     assert!(rt.core().commit.spare_layout.is_none(), "trim_unused drops spare_layout");
+    assert!(rt.core().commit.spare_tree.is_none(), "trim_unused drops spare_tree");
     assert!(rt.core().commit.layout_and_virtuals_bytes() < bytes_with_spare);
 
     let _ = rt.content_height();
     assert!(rt.core().commit.spare_layout.is_some());
-    rt.core_mut().commit.rest();
+    assert!(rt.core().commit.spare_tree.is_some());
+    { let core = rt.core_mut(); core.commit.rest(&mut core.tree, &mut core.scene); }
     assert!(rt.core().commit.spare_layout.is_none(), "rest drops spare_layout");
+    assert!(rt.core().commit.spare_tree.is_none(), "rest drops spare_tree");
 
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = rt.content_height();
         assert!(rt.core().commit.spare_layout.is_some());
+        assert!(rt.core().commit.spare_tree.is_some());
         rt.core_mut().on_memory_pressure(true, false);
         assert!(rt.core().commit.spare_layout.is_none(), "critical memory pressure drops spare_layout");
+        assert!(rt.core().commit.spare_tree.is_none(), "critical memory pressure drops spare_tree");
     }
 }
 
 fn assert_node_index_matches_tree(core: &RuntimeCore) {
-    let nodes = &core.tree.nodes;
-    assert_eq!(core.tree.node_index.len(), nodes.len(), "node_index len drifted from tree.nodes");
-    assert!(core.tree.node_index.is_synced_len(nodes.len()), "node_index must remain synced after probe discard");
-    for (i, n) in nodes.iter().enumerate() {
+    let tree = &core.tree;
+    assert_eq!(tree.node_index.len(), tree.live_len(), "node_index len drifted from tree.nodes");
+    assert!(tree.node_index.is_synced_len(tree.live_len()), "node_index must remain synced after probe discard");
+    for (i, n) in tree.iter_slot_nodes() {
         assert_eq!(
-            core.tree.node_index.get(&n.id).copied(),
+            core.tree.slot_of_id(n.id),
             Some(i),
             "node_index entry mismatch at index {i} for {:?}",
             n.path
@@ -294,14 +321,14 @@ fn non_committing_probe_restores_node_index_after_same_length_node_id_replacemen
     let mut rt = crate::Runtime::new(false, swap_view, (100.0, 60.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let a_id = rt.core().tree.path_ids["root/a"];
-    let len0 = rt.core().tree.nodes.len();
+    let len0 = rt.core().tree.live_len();
     let next_id0 = rt.core().tree.next_id;
     let path_ids_len0 = rt.core().tree.path_ids.len();
 
     rt.update(|s, _| *s = true);
     let _ = rt.content_height();
 
-    assert_eq!(rt.core().tree.nodes.len(), len0);
+    assert_eq!(rt.core().tree.live_len(), len0);
     assert_eq!(rt.core().tree.next_id, next_id0, "probe must not advance tree.next_id");
     assert_eq!(rt.core().tree.path_ids.len(), path_ids_len0, "probe must not leave entries in tree.path_ids");
     assert!(!rt.core().tree.path_ids.contains_key("root/b"), "uncommitted probe path leaked into path_ids");
@@ -547,13 +574,13 @@ fn unrecovered_non_committing_probe_panic_rolls_back_all_probe_state() {
     // deterministically populated before the probe's `abandon_build_staging` clears it.
     let mut form_rt = crate::Runtime::new(Form::default(), view, (80.0, 60.0), Env::default());
     form_rt.frame(0.0);
-    let input = form_rt
-        .core_mut()
-        .tree
-        .nodes
-        .iter_mut()
-        .find_map(|n| n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()).and_then(|r| r.input.take()))
-        .expect("form fixture has an input");
+    let mut input = None;
+    form_rt.core_mut().tree.for_each_node_mut(|n| {
+        if input.is_none() {
+            input = n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()).and_then(|r| r.input.take());
+        }
+    });
+    let input = input.expect("form fixture has an input");
 
     let mut rt = crate::Runtime::new(State { skip: 0, boom: false }, boom_view, (160.0, 120.0), Env::new(true, 1.0));
     rt.enable_key_warnings();
@@ -743,4 +770,179 @@ fn non_committing_probe_panic_preserves_committed_panic_boundary() {
     rt.frame(1.0 / 60.0);
     assert!(rt.core().commit.panic.has_tracked_boundary("card"));
     assert_eq!(rt.state.card_runs.get(), 1, "committed panic boundary stayed latched across probe panics");
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RollbackSnapshot {
+    slot_cap: usize,
+    live_len: usize,
+    present_count: usize,
+    root_slot: Option<usize>,
+    app_root: usize,
+    exiting_slots: Vec<usize>,
+    alive_bits: Vec<u64>,
+    topo: Vec<crate::runtime::types::SlotTopo>,
+    root_origins: Vec<[u32; 2]>,
+    local_overrides: Vec<(u64, [u32; 4])>,
+    alive_nodes: Vec<(usize, rune_motion::NodeId, Option<usize>, rune_layout::SlotId, u32, u8, String)>,
+    layout_slot_len: usize,
+    layout_live_count: usize,
+    layout_exiting_count: usize,
+    layout_boxes: Vec<(usize, [u32; 8])>,
+}
+
+fn snapshot_tree_and_layout(core: &RuntimeCore) -> RollbackSnapshot {
+    let tree = &core.tree;
+    let layout = &core.commit.layout;
+    let mut local_overrides: Vec<(u64, [u32; 4])> = tree
+        .local_overrides
+        .iter()
+        .map(|(id, r)| (id.0, [r.x, r.y, r.w, r.h].map(f32::to_bits)))
+        .collect();
+    local_overrides.sort_unstable_by_key(|&(id, _)| id);
+    let alive_nodes = tree
+        .iter_slot_nodes()
+        .map(|(slot, n)| {
+            (slot, n.id, n.parent(), n.taffy, n.epoch, n.geom_flags.0, n.path.as_str().to_owned())
+        })
+        .collect();
+    let layout_boxes = tree
+        .iter_slot_nodes()
+        .map(|(slot, n)| {
+            let b = layout.box_layout(n.taffy);
+            let bits = [b.x, b.y, b.w, b.h, b.inset[0], b.inset[1], b.inset[2], b.inset[3]]
+                .map(f32::to_bits);
+            (slot, bits)
+        })
+        .collect();
+    RollbackSnapshot {
+        slot_cap: tree.slot_cap(),
+        live_len: tree.live_len(),
+        present_count: tree.present_count(),
+        root_slot: tree.root_slot(),
+        app_root: tree.app_root(),
+        exiting_slots: tree.exiting_slots_slice().to_vec(),
+        alive_bits: tree.alive_bits().to_vec(),
+        topo: tree.topo().to_vec(),
+        root_origins: tree.root_origins.iter().map(|o| o.map(f32::to_bits)).collect(),
+        local_overrides,
+        alive_nodes,
+        layout_slot_len: layout.slot_len(),
+        layout_live_count: layout.live_count(),
+        layout_exiting_count: layout.exiting_count(),
+        layout_boxes,
+    }
+}
+
+#[test]
+fn discard_measured_rolls_back_full_retained_and_probe() {
+    use crate::runtime::commit::relayout::CommitKind;
+
+    struct State {
+        items: Vec<(u32, f32)>,
+        region_count: usize,
+        region: crate::RetainedRegion,
+    }
+
+    fn rollback_view(s: &State, _: &mut crate::Cx<State>) -> crate::El {
+        let panel = s
+            .region
+            .view("panel", |s: &State, _| {
+                crate::row()
+                    .key("body")
+                    .w_full()
+                    .h_full()
+                    .gap(4.0)
+                    .children((0..s.region_count).map(|i| {
+                        crate::el().key(format!("rc-{i}")).size(12.0, 12.0).fill(crate::Color::WHITE)
+                    }))
+            })
+            .size(220.0, 36.0);
+        crate::col()
+            .key("root")
+            .size(240.0, 200.0)
+            .child(panel)
+            .children(s.items.iter().map(|&(id, h)| {
+                crate::el().key(format!("item-{id}")).size(160.0, h).fill(crate::Color::WHITE)
+            }))
+    }
+
+    let make_rt = |region_count: usize| {
+        let mut rt = crate::Runtime::new(
+            State {
+                items: vec![(0, 20.0), (1, 20.0), (2, 20.0), (3, 20.0)],
+                region_count,
+                region: crate::RetainedRegion::new(),
+            },
+            rollback_view,
+            (240.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt
+    };
+
+    // (a) Full Rebuild with free-slot reuse, updates, insertions, and removals.
+    {
+        let mut rt = make_rt(1);
+        rt.update(|s, tx| {
+            s.items.retain(|&(id, _)| id != 1);
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        let snap = snapshot_tree_and_layout(rt.core());
+        rt.update(|s, tx| {
+            s.items = vec![(0, 34.0), (4, 18.0), (2, 20.0), (5, 22.0)];
+            tx.instant();
+        });
+        let mut tx = crate::Tx::default();
+        tx.instant();
+        let (core, app) = rt.split_mut();
+        let measured = core.measure_pass(&app, &tx, true);
+        assert_eq!(measured.kind, CommitKind::Rebuild);
+        core.discard_measured(measured);
+        assert_eq!(snapshot_tree_and_layout(rt.core()), snap, "full rebuild rollback");
+        assert_node_index_matches_tree(rt.core());
+    }
+
+    // (b) Retained partial commit with variable-size grow and shrink changes.
+    for (from, to, label) in [(1usize, 4usize, "retained grow"), (4, 1, "retained shrink")] {
+        let mut rt = make_rt(from);
+        let snap = snapshot_tree_and_layout(rt.core());
+        let _ = rt.update_retained(|s, tx| {
+            s.region_count = to;
+            tx.instant();
+            s.region.invalidate();
+        });
+        let mut tx = crate::Tx::default();
+        tx.instant();
+        let (core, app) = rt.split_mut();
+        core.commit.set_state_unchanged(true);
+        let measured = core.measure_commit(&app, &tx);
+        assert_eq!(measured.kind, CommitKind::Retained, "{label}: expected Retained");
+        core.discard_measured(measured);
+        assert_eq!(snapshot_tree_and_layout(rt.core()), snap, "{label} rollback");
+        assert_node_index_matches_tree(rt.core());
+    }
+
+    // (c) Non-committing probe leaves committed state untouched and stashes spare_tree.
+    {
+        let mut rt = make_rt(1);
+        assert!(rt.core().commit.spare_tree.is_none());
+        let snap = snapshot_tree_and_layout(rt.core());
+        rt.update(|s, tx| {
+            s.items = vec![(0, 42.0), (9, 16.0)];
+            s.region_count = 3;
+            tx.instant();
+        });
+        let mut tx = crate::Tx::default();
+        tx.instant();
+        let (core, app) = rt.split_mut();
+        let measured = core.measure_pass(&app, &tx, false);
+        assert_eq!(measured.kind, CommitKind::Rebuild);
+        core.discard_measured(measured);
+        assert_eq!(snapshot_tree_and_layout(rt.core()), snap, "probe rollback");
+        assert!(rt.core().commit.spare_tree.is_some(), "probe must stash spare_tree");
+        assert_node_index_matches_tree(rt.core());
+    }
 }

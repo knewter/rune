@@ -58,6 +58,12 @@ pub struct Held {
 impl Held {
     #[doc(hidden)]
     #[inline]
+    pub fn signature(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
+    #[doc(hidden)]
+    #[inline]
     pub fn refresh_generation(&mut self, _id: u64, _generation: u64) {}
 }
 
@@ -514,6 +520,10 @@ impl ImageAtlas {
 
     #[doc(hidden)]
     #[inline]
+    pub fn note_cached_pixels(&mut self, _pixels: &[(Pixels, u64)]) {}
+
+    #[doc(hidden)]
+    #[inline]
     pub fn all_shown_current(&self) -> bool {
         true
     }
@@ -606,6 +616,10 @@ impl ImageAtlas {
 
     #[inline]
     pub fn end_frame(&mut self) {}
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn end_overlay_frame(&mut self) {}
 
     #[doc(hidden)]
     #[inline]

@@ -288,7 +288,7 @@ fn populate_virtual_children_reuses_el_pool_and_single_list_measure_matches() {
         stats_grid.large_children_hits > 0 && stats_grid.large_children_misses == 0,
         "steady virtual grid must reuse parked large Vec<El> from EL_POOL (stats={stats_grid:?})"
     );
-    assert!(rt.tree.nodes.iter().any(|n| n.key.as_deref() == Some("g-0")));
+    assert!(rt.tree.find_slot(|n| n.key.as_deref() == Some("g-0")).is_some());
 
     // Direct buffer pointer & capacity reuse check for oversized (> 256) virtual child buffers.
     crate::el::pool::clear_pool();
@@ -317,7 +317,7 @@ fn populate_virtual_children_reuses_el_pool_and_single_list_measure_matches() {
         stats_eager.children_hits > 0,
         "eager virtualize populate_virtual_children must reuse EL_POOL (stats={stats_eager:?})"
     );
-    assert!(ert.tree.nodes.iter().any(|n| n.key.as_deref() == Some("e-0")));
+    assert!(ert.tree.find_slot(|n| n.key.as_deref() == Some("e-0")).is_some());
 
     // 3. Single-list resize updates measured viewport and mounted rows identically to a fresh runtime.
     ert.set_viewport((800.0, 800.0), 1.0);
@@ -328,15 +328,15 @@ fn populate_virtual_children_reuses_el_pool_and_single_list_measure_matches() {
     fresh_ert.frame(1.0 / 60.0);
     let resized_rows: Vec<_> = ert
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("e-")))
         .map(|n| (n.key.as_deref().unwrap().to_owned(), ert.node_local_of(n)))
         .collect();
     let fresh_rows: Vec<_> = fresh_ert
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("e-")))
         .map(|n| (n.key.as_deref().unwrap().to_owned(), fresh_ert.node_local_of(n)))
         .collect();
@@ -380,8 +380,7 @@ fn unscrolled_virtual_viewport_resize_past_mounted_window_rebuilds() {
     rt.core_mut().scroll.scrolls.clear();
     let before_count = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("vr-")))
         .count();
     assert!(
@@ -398,8 +397,8 @@ fn unscrolled_virtual_viewport_resize_past_mounted_window_rebuilds() {
     rt.frame(1.0 / 60.0);
     let immediate_rows: Vec<_> = rt
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("vr-")))
         .map(|n| (n.key.as_deref().unwrap().to_owned(), rt.node_local_of(n)))
         .collect();
@@ -411,15 +410,15 @@ fn unscrolled_virtual_viewport_resize_past_mounted_window_rebuilds() {
 
     let resized_rows: Vec<_> = rt
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("vr-")))
         .map(|n| (n.key.as_deref().unwrap().to_owned(), rt.node_local_of(n)))
         .collect();
     let fresh_rows: Vec<_> = fresh
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("vr-")))
         .map(|n| (n.key.as_deref().unwrap().to_owned(), fresh.node_local_of(n)))
         .collect();

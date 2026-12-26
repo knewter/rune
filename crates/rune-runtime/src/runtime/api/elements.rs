@@ -88,7 +88,7 @@ impl<S: 'static> Runtime<S> {
     /// rt.click("save");
     /// assert_eq!(rt.state, 1);
     /// ```
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn click(&mut self, key: &str) {
         if let Err(err) = self.try_click(key) {
             panic!("{err}");
@@ -168,7 +168,7 @@ impl<S: 'static> Runtime<S> {
 
     /// Calls [`Self::try_click_by_role`] and panics with its error message if the target cannot be
     /// clicked.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn click_by_role(&mut self, role: &str, name: &str) {
         if let Err(err) = self.try_click_by_role(role, name) {
             panic!("{err}");
@@ -177,7 +177,7 @@ impl<S: 'static> Runtime<S> {
 
     /// Calls [`Self::try_click_by_role_in`] and panics with its error message if the target cannot
     /// be clicked.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn click_by_role_in(&mut self, within: &str, role: &str, name: &str) {
         if let Err(err) = self.try_click_by_role_in(within, role, name) {
             panic!("{err}");
@@ -215,7 +215,7 @@ impl<S: 'static> Runtime<S> {
 
     /// Calls [`Self::try_focus_by_role`] and panics with its error message if the target cannot be
     /// focused.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn focus_by_role(&mut self, role: &str, name: &str) {
         if let Err(err) = self.try_focus_by_role(role, name) {
             panic!("{err}");
@@ -224,7 +224,7 @@ impl<S: 'static> Runtime<S> {
 
     /// Calls [`Self::try_focus_by_role_in`] and panics with its error message if the target cannot
     /// be focused.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn focus_by_role_in(&mut self, within: &str, role: &str, name: &str) {
         if let Err(err) = self.try_focus_by_role_in(within, role, name) {
             panic!("{err}");

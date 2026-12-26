@@ -606,8 +606,7 @@ fn resting_hover_motion_does_not_allocate_hover_track() {
     let id = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.path.ends_with("/btn"))
         .expect("btn mounted")
         .id;
@@ -633,7 +632,7 @@ fn resting_hover_motion_does_not_allocate_hover_track() {
         rt.core_mut().scene.trace_mut().unwrap().flush().unwrap();
         buf.contents().matches(",\"ai\":[").count()
     };
-    rt.core_mut().scene.set_trace(Some(trace));
+    rt.core_mut().set_trace(Some(trace));
     let intents_before = intent_count(&mut rt);
     rt.update_interaction(Some(false));
     assert_eq!(
@@ -648,7 +647,7 @@ fn resting_hover_motion_does_not_allocate_hover_track() {
         intents_before + 1,
         "direct Scene::animate should be observable in MotionTrace intents"
     );
-    rt.core_mut().scene.set_trace(None);
+    rt.core_mut().set_trace(None);
 
     rt.pointer_move(90.0, 90.0);
     rt.frame(1.0 / 60.0);
@@ -680,8 +679,7 @@ fn animating_hover_motion_preserves_trajectory_when_target_unchanged() {
     let id = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.path.ends_with("/btn"))
         .expect("btn mounted")
         .id;
@@ -752,8 +750,7 @@ fn unchanged_hover_motion_preserves_token_impulse_and_decay() {
     let id_of = |rt: &Runtime<()>, suffix: &str| {
         rt.core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.path.ends_with(suffix))
             .expect(suffix)
             .id
@@ -783,7 +780,7 @@ fn due_delayed_decay_hover_retargets_to_instant_on_unchanged_exit() {
     }
     let mut rt = Runtime::new(false, view, (100.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let id = rt.core().tree.nodes.iter().find(|n| n.path.ends_with("/btn")).expect("btn").id;
+    let id = rt.core().tree.iter_nodes().find(|n| n.path.ends_with("/btn")).expect("btn").id;
     rt.pointer_move(10.0, 10.0);
     rt.frame(1.0 / 60.0);
     rt.pointer_move(90.0, 90.0);

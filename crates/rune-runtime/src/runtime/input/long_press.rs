@@ -143,8 +143,7 @@ impl LongPressState {
     #[doc(hidden)] pub fn cancel_if_inside(&mut self, tree: &TreeState, scroll_id: NodeId) {
         let Some(path) = self.mouse_armed.as_ref().map(|a| a.path.as_str()) else { return };
         let Some(i) = tree.find_path(path, |_| true) else { return };
-        let nodes = &tree.nodes;
-        if std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent()).any(|p| nodes[p].id == scroll_id) {
+        if std::iter::successors(tree.parent_of(i), |&p| tree.parent_of(p)).any(|p| tree.node(p).id == scroll_id) {
             self.mouse_armed = None;
         }
     }
@@ -220,7 +219,7 @@ impl RuntimeCore {
             return None;
         }
         let id = self.top_hit_id_at(x, y)?;
-        let mut at = Some(*self.tree.node_index.get(&id)?);
+        let mut at = Some(self.tree.slot_of_id(id)?);
         while let Some(i) = at {
             if self.subtree_exiting(i) || !self.allowed(i) {
                 break;
@@ -653,7 +652,7 @@ impl RuntimeCore {
         let time = active.vel.clock_for(event_time, self.input_clock());
         let telemetry = self.pointer.drag_telemetry(active.last_drag.telemetry);
         let d = match live {
-            Some(i) if self.tree.built || self.tree.built_ids.get(i) == Some(&self.tree.node(i).id) => {
+            Some(i) if self.tree.built || self.tree.built_id_at(i) == Some(self.tree.node(i).id) => {
                 self.build_long_press_drag(
                     i,
                     Phase::Up,

@@ -30,7 +30,7 @@ use crate::runtime::input::help::draw::TipRow;
 use crate::runtime::paint::inh::InhCold;
 use crate::runtime::paint::state::{Caster, PaintState, PreparedDragPreview};
 use crate::runtime::paint::{FrameSnapshot, ScaledPaint, SnapshotFrame};
-use crate::runtime::{AppDriver, Node, RuntimeCore, ViewDriver, types};
+use crate::runtime::{AppDriver, RuntimeCore, ViewDriver, types};
 use crate::text::TextSystem;
 
 mod runtime;
@@ -44,14 +44,14 @@ pub use slot_ops::{
     clear_idle_stamp, clear_last_idle_quiet_skip_and_has_stamp, clear_same_id_topo,
     clear_text_and_gradient_quads, finish_frame_telemetry, frame_quiet, had_any_surface,
     has_node_caches, headless_geom_only, idle_fast_base_eligible, idle_fast_snapshot, idle_stamp,
-    image_resume_pending, invalidate_idle, invalidate_idle_and_can_reuse_keep_same_frame,
+    image_resume_pending, invalidate_cycles, invalidate_idle, invalidate_idle_and_can_reuse_keep_same_frame,
     invalidate_keep_and_idle, invalidate_resident_cache_idle, invalidate_upload_prefix,
     keep_built_srgb_blend, keep_rec_has_instances, keep_retained_bytes, keep_subtree_end_for_gen, last_frame_exec_path,
-    last_frame_paint_passes, note_atlas_miss_glyphs, note_same_id_topo,
+    last_frame_paint_passes, note_atlas_miss_glyphs, note_commit_delta,
     on_animated_images_paused_changed, on_identity_nodes_gen, paint_keep_stats,
     record_pixels_build_skip, record_quiet_idle_skip, record_quiet_loop_skip,
     record_shape_splice_skip, record_tooltip_overlay_skip, refresh_keep_images_and_clear_hold,
-    register_slot_ops, register_slot_ops_bootstrap, set_frame_candidates, set_idle_stamp,
+    register_slot_ops, register_slot_ops_bootstrap, remap_pixel_probes, set_frame_candidates, set_idle_stamp,
     set_keep_off_once, set_last_build_landed_entrance, settle_rigid, snap_rigid, snap_rigid_x,
     snap_rigid_y,
 };
@@ -63,30 +63,10 @@ pub use slot_ops::{idle_skip_counts, keep_track_reasons};
 pub use subtables::native_view_paint_hook_registered;
 #[doc(hidden)]
 pub use subtables::{
-    DEFAULT_ICON_PAINT_HOOKS, DEFAULT_NATIVE_VIEW_CONTROL, DEFAULT_RETAINED_PRESENT_HOOKS,
-    DEFAULT_VECTOR_PAINT_HOOKS, IconPaintHooks, NativeViewPaintControl, RetainedPresentHooks,
-    VectorPaintHooks, can_pose_only_frame, ensure_present_bridge,
-    finish_retained_pose_wheel_burst, has_active_retained_layers, has_presenter, icon_paint,
-    invalidate_pose_for_programmatic_scroll, lazy_pose_arm_viewport, note_wheel_rejected_for_pose,
-    present_clock_s, present_event_time_s, present_pose_telemetry, register_icon_bootstrap,
+    DEFAULT_ICON_PAINT_HOOKS, DEFAULT_NATIVE_VIEW_CONTROL, DEFAULT_VECTOR_PAINT_HOOKS,
+    IconPaintHooks, NativeViewPaintControl, VectorPaintHooks, icon_paint, register_icon_bootstrap,
     register_icon_paint, register_native_view_bootstrap, register_native_view_control,
-    register_native_view_paint, register_retained_present, register_retained_present_bootstrap,
-    register_vector_bootstrap, register_vector_paint,
-    request_lazy_pose_arm_for_passthrough_wheel, request_lazy_pose_arm_for_touch_coast,
-    retained_scroll_observers_settled, route_programmatic_scroll_to_retained_pose,
-    route_touch_scroll_to_retained_pose, route_wheel_notch_to_retained_pose,
-    route_wheel_to_retained_pose, step_retained_pose_only, step_retained_present_after_motion,
-    sync_captured_drawn_rects_latest, sync_presented_scroll_chrome_for_input,
-    sync_retained_present_for_upload, vector_paint, verify_armed_virtual_window_live_for_slide,
-    armed_pose_idle_unchanged, can_pose_only_frame_ignoring_poll, can_pre_poll_for_pose,
-    clear_retained_pose_chrome_watch, dirty_images_safe_for_pose_only, has_busy_retained_layers,
-    has_continuous_pose_blocker, has_pending_present_confirmations,
-    has_uncomposited_retained_frame, invalidate_armed_pose_from_host,
-    last_composited_present_frame_id, pre_poll_for_pose, prepare_pose_arm_staging,
-    reconcile_retired_pose_frame,
-    record_pose_gate_rejection, retained_present_animating, retained_present_wake_deadline,
-    retire_and_reconcile_failed_pose, step_retained_pose_only_with_driver,
-    viewport_allows_pose_only_scroll, wants_pending_pose_arm,
+    register_native_view_paint, register_vector_bootstrap, register_vector_paint, vector_paint,
 };
 #[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
 #[doc(hidden)]
@@ -211,7 +191,6 @@ pub struct PaintHooks {
     #[doc(hidden)] pub fill_text_near_for: fn(&mut RuntimeCore, &Action),
     #[doc(hidden)] pub fill_text_near_node: fn(&mut RuntimeCore, usize),
     #[doc(hidden)] pub step_retired_text: fn(&mut RuntimeCore, bool) -> bool,
-    #[doc(hidden)] pub sync_scroll_observers_before_build: fn(&mut RuntimeCore, &mut dyn AppDriver, bool, bool, &mut u16, &mut Option<f64>, &mut bool) -> bool,
     #[doc(hidden)] pub push_shadow: fn(&mut Vec<Instance>, &Shadow, Color, &Caster),
     #[doc(hidden)] pub rest: fn(&mut PaintState, usize, usize, [usize; 5], usize, usize, bool, &types::TreeState),
     #[doc(hidden)] pub clear_isolated_caches: fn(&mut PaintState),
@@ -223,9 +202,9 @@ pub struct PaintHooks {
     #[doc(hidden)] pub set_paint_keep_copies: fn(&mut PaintState, bool),
     #[doc(hidden)] pub set_paint_keep_strict: fn(&mut PaintState, bool),
     #[doc(hidden)] pub scale_settling: fn(&PaintState) -> bool,
-    #[doc(hidden)] pub prune_static_scales: fn(&mut PaintState, &Scene),
+    #[doc(hidden)] pub prune_static_scales: fn(&mut PaintState, &types::TreeState, &Scene),
     #[doc(hidden)] pub record_static_scale_target: fn(&mut PaintState, NodeId, f32),
-    #[doc(hidden)] pub prune_caches: fn(&mut PaintState, bool, &Scene, &mut HashMap<u64, u64>),
+    #[doc(hidden)] pub prune_caches: fn(&mut PaintState, bool, &types::TreeState, &Scene, &mut HashMap<u64, u64>),
     #[doc(hidden)] pub begin_frame: fn(&mut PaintState),
     #[doc(hidden)] pub record_moved_one: fn(&mut PaintState, NodeId),
     #[doc(hidden)] pub record_moved_slice: fn(&mut PaintState, &[NodeId]),
@@ -242,7 +221,7 @@ pub struct PaintHooks {
     #[doc(hidden)] pub record_idle_skip_hits: fn(&mut PaintState, usize),
     #[doc(hidden)] pub note_unresolved_anchor: fn(&mut PaintState, &str, &str) -> bool,
     #[doc(hidden)] pub is_snapshot: fn(&PaintState) -> bool,
-    #[doc(hidden)] pub draw_text_flights: fn(&mut PaintState, &mut Vec<TextFlight>, &[Node], types::NodeGeom<'_>, &Scene, &mut TextSystem, &mut crate::pixels::ImageAtlas, &mut Vec<Instance>, f32, f64, bool, (f32, f32)) -> bool,
+    #[doc(hidden)] pub draw_text_flights: fn(&mut PaintState, &mut Vec<TextFlight>, &types::TreeState, types::NodeGeom<'_>, &Scene, &mut TextSystem, &mut crate::pixels::ImageAtlas, &mut Vec<Instance>, f32, f64, bool, (f32, f32)) -> bool,
     #[doc(hidden)] pub has_dirty_versioned_shape: fn(&RuntimeCore) -> bool,
     #[doc(hidden)] pub repaint_dirty_versioned_shapes: fn(&mut RuntimeCore) -> bool,
     #[doc(hidden)] pub note_upload_prefix_submitted: fn(&mut RuntimeCore, u64, Option<UploadPrefixProof>, usize),
@@ -317,7 +296,6 @@ pub const DEFAULT_PAINT_HOOKS: PaintHooks = PaintHooks {
     fill_text_near_for: |_, _| {},
     fill_text_near_node: |_, _| {},
     step_retired_text: |_, _| false,
-    sync_scroll_observers_before_build: |_, _, _, _, _, _, _| false,
     push_shadow: |_, _, _, _| {},
     rest: |_, _, _, _, _, _, _, _| {},
     clear_isolated_caches: |_| {},
@@ -329,13 +307,13 @@ pub const DEFAULT_PAINT_HOOKS: PaintHooks = PaintHooks {
     set_paint_keep_copies: |_, _| {},
     set_paint_keep_strict: |_, _| {},
     scale_settling: |_| false,
-    prune_static_scales: |_, _| {},
+    prune_static_scales: |_, _, _| {},
     record_static_scale_target: |_, _, _| {},
-    prune_caches: |_, has_cache, scene, resident_caches| {
+    prune_caches: |_, has_cache, tree, scene, resident_caches| {
         if !has_cache {
             resident_caches.clear();
         } else {
-            resident_caches.retain(|id, _| scene.contains(NodeId(*id)));
+            resident_caches.retain(|id, _| crate::runtime::motion::scene_access::contains(tree, scene, NodeId(*id)));
         }
     },
     begin_frame: |ps| {
@@ -455,7 +433,6 @@ fn table() -> &'static PaintHooks {
 #[inline] #[doc(hidden)] pub fn fill_text_near_node(rt: &mut RuntimeCore, target: usize) { (table().fill_text_near_node)(rt, target) }
 #[inline] #[doc(hidden)] pub fn step_retired_text(rt: &mut RuntimeCore, quiet_skip: bool) -> bool { (table().step_retired_text)(rt, quiet_skip) }
 #[allow(clippy::too_many_arguments)]
-#[inline] #[doc(hidden)] pub fn sync_scroll_observers_before_build(rt: &mut RuntimeCore, app: &mut dyn AppDriver, completions_queued: bool, observer_snaps: bool, sources: &mut u16, waits: &mut Option<f64>, animating: &mut bool) -> bool { (table().sync_scroll_observers_before_build)(rt, app, completions_queued, observer_snaps, sources, waits, animating) }
 #[inline] #[doc(hidden)] pub fn push_shadow(out: &mut Vec<Instance>, sh: &Shadow, color: Color, cast: &Caster) { (table().push_shadow)(out, sh, color, cast) }
 #[allow(clippy::too_many_arguments)]
 fn scaled_paint_heap_bytes(sp: &ScaledPaint) -> usize {
@@ -497,12 +474,28 @@ fn scaled_paint_heap_bytes(sp: &ScaledPaint) -> usize {
 #[inline] #[doc(hidden)] pub fn set_paint_keep_copies(ps: &mut PaintState, copies: bool) { (table().set_paint_keep_copies)(ps, copies) }
 #[inline] #[doc(hidden)] pub fn set_paint_keep_strict(ps: &mut PaintState, strict: bool) { (table().set_paint_keep_strict)(ps, strict) }
 #[inline] #[doc(hidden)] pub fn scale_settling(ps: &PaintState) -> bool { ps.scale_frame.is_some() || (ps.pixel_snap.as_slot().is_some() && (table().scale_settling)(ps)) }
-#[inline] #[doc(hidden)] pub fn prune_static_scales(ps: &mut PaintState, scene: &Scene) { if ps.static_scales.as_slot().is_some() { (table().prune_static_scales)(ps, scene); } }
+#[inline] #[doc(hidden)] pub fn prune_static_scales(ps: &mut PaintState, tree: &types::TreeState, scene: &Scene) { if ps.static_scales.as_slot().is_some() { (table().prune_static_scales)(ps, tree, scene); } }
 #[inline] #[doc(hidden)] pub fn record_static_scale_target(ps: &mut PaintState, id: NodeId, target: f32) { (table().record_static_scale_target)(ps, id, target) }
-#[inline] #[doc(hidden)] pub fn prune_caches(ps: &mut PaintState, has_cache: bool, scene: &Scene, resident_caches: &mut HashMap<u64, u64>) { (table().prune_caches)(ps, has_cache, scene, resident_caches) }
+#[inline] #[doc(hidden)] pub fn prune_caches(ps: &mut PaintState, has_cache: bool, tree: &types::TreeState, scene: &Scene, resident_caches: &mut HashMap<u64, u64>) { (table().prune_caches)(ps, has_cache, tree, scene, resident_caches) }
 #[inline] #[doc(hidden)] pub fn begin_frame(ps: &mut PaintState) { (table().begin_frame)(ps) }
 #[inline] #[doc(hidden)] pub fn record_moved_one(ps: &mut PaintState, id: NodeId) { if ps.keep.as_slot().is_some() { (table().record_moved_one)(ps, id); } }
 #[inline] #[doc(hidden)] pub fn record_moved_slice(ps: &mut PaintState, ids: &[NodeId]) { if !ids.is_empty() && ps.keep.as_slot().is_some() { (table().record_moved_slice)(ps, ids); } }
+#[inline] #[doc(hidden)] pub fn record_origin_moved_one(ps: &mut PaintState, id: NodeId) {
+    if ps.keep.as_slot().is_some() && (ps.origin_moved.len() > 8 || !ps.origin_moved.contains(&id)) {
+        ps.origin_moved.push(id);
+    }
+}
+#[inline] #[doc(hidden)] pub fn record_origin_moved_slice(ps: &mut PaintState, ids: &[NodeId]) {
+    if !ids.is_empty() && ps.keep.as_slot().is_some() {
+        if ps.origin_moved.len() + ids.len() <= 8 {
+            for &id in ids {
+                if !ps.origin_moved.contains(&id) { ps.origin_moved.push(id); }
+            }
+        } else {
+            ps.origin_moved.extend_from_slice(ids);
+        }
+    }
+}
 #[inline] #[doc(hidden)] pub fn note_cycle_other_deadline(ps: &mut PaintState) { if ps.keep.as_slot().is_some() { (table().note_cycle_other_deadline)(ps); } }
 #[inline] #[doc(hidden)] pub fn take_cycle_check_clock(ps: &mut PaintState) -> Option<f64> { if ps.keep.as_slot().is_none() { return None; } (table().take_cycle_check_clock)(ps) }
 #[inline] #[doc(hidden)] pub fn take_cycle_check_t(ps: &mut PaintState) -> Option<f64> { if ps.keep.as_slot().is_none() { return None; } (table().take_cycle_check_t)(ps) }
@@ -523,7 +516,7 @@ fn scaled_paint_heap_bytes(sp: &ScaledPaint) -> usize {
 #[inline] #[doc(hidden)] pub fn note_unresolved_anchor(ps: &mut PaintState, path: &str, key: &str) -> bool { (table().note_unresolved_anchor)(ps, path, key) }
 #[inline] #[doc(hidden)] pub fn is_snapshot(ps: &PaintState) -> bool { ps.fast.as_slot().is_some() && (table().is_snapshot)(ps) }
 #[allow(clippy::too_many_arguments)]
-#[inline] #[doc(hidden)] pub fn draw_text_flights(ps: &mut PaintState, flights: &mut Vec<TextFlight>, nodes: &[Node], geom: types::NodeGeom<'_>, scene: &Scene, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>, s: f32, now: f64, reduced: bool, viewport: (f32, f32)) -> bool { (table().draw_text_flights)(ps, flights, nodes, geom, scene, text, images, instances, s, now, reduced, viewport) }
+#[inline] #[doc(hidden)] pub fn draw_text_flights(ps: &mut PaintState, flights: &mut Vec<TextFlight>, tree: &types::TreeState, geom: types::NodeGeom<'_>, scene: &Scene, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>, s: f32, now: f64, reduced: bool, viewport: (f32, f32)) -> bool { (table().draw_text_flights)(ps, flights, tree, geom, scene, text, images, instances, s, now, reduced, viewport) }
 #[inline] #[doc(hidden)] pub fn has_dirty_versioned_shape(rt: &RuntimeCore) -> bool { (table().has_dirty_versioned_shape)(rt) }
 #[inline] #[doc(hidden)] pub fn repaint_dirty_versioned_shapes(rt: &mut RuntimeCore) -> bool { (table().repaint_dirty_versioned_shapes)(rt) }
 #[inline] #[doc(hidden)] pub fn note_upload_prefix_submitted(rt: &mut RuntimeCore, paint: u64, proof: Option<UploadPrefixProof>, len: usize) { (table().note_upload_prefix_submitted)(rt, paint, proof, len) }

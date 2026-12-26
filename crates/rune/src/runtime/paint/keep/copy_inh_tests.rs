@@ -52,9 +52,9 @@ fn assert_instances_eq(
 fn assert_own_inh_flag_invariant<S: 'static>(rt: &Runtime<S>, label: &str) {
     let core = rt.core();
     let k = core.paint.keep.or_init();
-    let nodes = &core.tree.nodes;
+    let tree = &core.tree;
     let inh_scratch = &core.paint.inh_scratch;
-    for (idx, n) in nodes.iter().enumerate() {
+    for (idx, n) in tree.iter_slot_nodes() {
         let h = inh_scratch[idx];
         let differs = match n.parent() {
             Some(p) => {
@@ -73,7 +73,7 @@ fn assert_own_inh_flag_invariant<S: 'static>(rt: &Runtime<S>, label: &str) {
                         "{label}: keepable node {c} (ancestor of {idx}) missing HAS_OWN_INH_HANDLE",
                     );
                 }
-                cur = nodes[c].parent();
+                cur = tree.node(c).parent();
             }
         }
     }
@@ -147,7 +147,7 @@ fn has_own_inh_handle_and_keep_copy_siblings_remap_parity() {
     assert_own_inh_flag_invariant(&rt, "frame0");
 
     let node_ix = |r: &Runtime<State>, k: &str| {
-        r.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).expect(k)
+        r.core().tree.find_slot(|n| n.key.as_deref() == Some(k)).expect(k)
     };
     let (r0_ix, r1_ix, r3_ix, r4_ix, r12_ix) = (
         node_ix(&rt, "r0"),
@@ -217,30 +217,30 @@ fn has_own_inh_handle_and_keep_copy_siblings_remap_parity() {
     sp_a.snap_parent = Some(snap_parent(0.0, 20.0));
     let mut sp_b = InhCold::DEFAULT;
     sp_b.snap_parent = Some(snap_parent(0.0, 40.0));
-    let nodes = &rt.core().tree.nodes;
-    let r0_parent = nodes[r0_ix].parent().expect("r0 parent");
+    let tree = &rt.core().tree;
+    let r0_parent = tree.node(r0_ix).parent().expect("r0 parent");
     let mut k = PaintKeep::default();
-    k.inh = vec![Inh::default(); nodes.len()];
+    k.inh = vec![Inh::default(); tree.live_len()];
     k.inh_cold = vec![sp_a, sp_b];
-    let mut inh_scratch = vec![Inh::default(); nodes.len()];
+    let mut inh_scratch = vec![Inh::default(); tree.live_len()];
     inh_scratch[r0_parent].cold = 1;
     let mut inh_cold = vec![sp_a, sp_b];
     let mut last = (0u32, 0u32);
     // Matches `parent_cold` (`1`) -> reuses `1` without pushing.
     assert_eq!(
-        shift::remap_kept_inh_cold_uncached(nodes, &inh_scratch, &mut inh_cold, &k, (r0_ix, r0_ix, r0_ix), 1, &mut last),
+        shift::remap_kept_inh_cold_uncached(&rt.core().tree, &inh_scratch, &mut inh_cold, &k, (r0_ix, r0_ix, r0_ix), 1, &mut last),
         1,
     );
     assert_eq!(inh_cold.len(), 2);
     // Matches `last` -> reuses `1` without pushing.
     assert_eq!(
-        shift::remap_kept_inh_cold_uncached(nodes, &inh_scratch, &mut inh_cold, &k, (r0_ix, r0_ix, r1_ix), 1, &mut last),
+        shift::remap_kept_inh_cold_uncached(&rt.core().tree, &inh_scratch, &mut inh_cold, &k, (r0_ix, r0_ix, r1_ix), 1, &mut last),
         1,
     );
     assert_eq!(inh_cold.len(), 2);
     // Distinct from `parent_cold` with `snap_parent.is_some()` -> bypasses tail scan and pushes `3`.
     assert_eq!(
-        shift::remap_kept_inh_cold_uncached(nodes, &inh_scratch, &mut inh_cold, &k, (r0_ix, r0_ix, r1_ix), 2, &mut last),
+        shift::remap_kept_inh_cold_uncached(&rt.core().tree, &inh_scratch, &mut inh_cold, &k, (r0_ix, r0_ix, r1_ix), 2, &mut last),
         3,
     );
     assert_eq!(inh_cold.len(), 3);
@@ -312,7 +312,7 @@ fn fold_child_into_matches_fold_into_parent_bit_for_bit() {
     }
     let mut rt = Runtime::new((), view, (100.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let nodes = &rt.core().tree.nodes;
+    let nodes = rt.core().tree.slots_slice();
     let vp = nodes.iter().position(|n| n.key.as_deref() == Some("vp")).unwrap();
     let cs = [
         nodes.iter().position(|n| n.key.as_deref() == Some("c0")).unwrap(),
@@ -347,7 +347,7 @@ fn fold_child_into_matches_fold_into_parent_bit_for_bit() {
 
     let mut ref_shift = base.clone();
     for (&ci, &rec) in cs.iter().zip(&recs) {
-        shift::fold_into_parent(nodes, &mut ref_shift, rec, ci, vp);
+        shift::fold_into_parent_in(&rt.core().tree, &mut ref_shift, rec, ci, vp);
     }
 
     let mut acc_shift = base;
@@ -380,9 +380,7 @@ fn remap_kept_inh_range_returns_true_on_clip_overflow() {
     let child_ix = rt
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("child"))
+        .find_slot(|n| n.key.as_deref() == Some("child"))
         .expect("child");
     let max_inline = usize::from(inh::CLIP_OVERFLOW) - 1;
     let filler = ([0.0_f32, 0.0, 10.0, 10.0], [0.0_f32, 0.0, 10.0, 10.0]);
@@ -469,17 +467,17 @@ fn deferred_cull_run_syncs_own_inh_handle_after_anim_mod_mutation() {
         assert!(!core.commit.eager_scroll_cull.is_empty(), "expected eager scroll cull");
         let vp = &core.commit.eager_scroll_cull.viewports()[0];
         let li = vp.list_idx();
-        let (rs, re) = ((li + 1)..core.tree.nodes.len())
+        let (rs, re) = core
+            .tree
+            .children(li)
             .find_map(|idx| {
-                (core.tree.nodes[idx].parent() == Some(li))
-                    .then(|| vp.unpinned_offscreen_run_at(&core.tree.nodes, idx))
-                    .flatten()
+                vp.unpinned_offscreen_run_at_tree(&core.tree, idx)
                     .filter(|&(s, e)| e > s + 1)
             })
             .expect("expected deferred offscreen run");
         (li, rs, re)
     };
-    let run_row = rt.core().tree.nodes[run_start]
+    let run_row = rt.core().tree.node(run_start)
         .key
         .as_deref()
         .and_then(|k| k.strip_prefix("row-"))
@@ -489,10 +487,10 @@ fn deferred_cull_run_syncs_own_inh_handle_after_anim_mod_mutation() {
     // Pick a row strictly inside the deferred run (past any leading barrier/overscan rows).
     let mid = run_start + (run_end - run_start) / 2;
     let target_ix = (mid..run_end)
-        .find(|&idx| rt.core().tree.nodes[idx].parent() == Some(list_idx))
+        .find(|&idx| rt.core().tree.node(idx).parent() == Some(list_idx))
         .expect("row root inside deferred run");
     let child_idx = target_ix + 1;
-    assert_eq!(rt.core().tree.nodes[child_idx].parent(), Some(target_ix));
+    assert_eq!(rt.core().tree.node(child_idx).parent(), Some(target_ix));
     assert_eq!(rt.core().paint.keep.or_init().shift[target_ix].extra_flags & shift::HAS_OWN_INH_HANDLE, 0);
 
     // Simulate a post-build animation-only modifier mutation on `child_idx` before frame 2.

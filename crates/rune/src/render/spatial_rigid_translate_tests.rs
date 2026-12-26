@@ -77,8 +77,7 @@ fn apply_hints(retained: &mut [u8], fresh: &[u8], w: u32, hints: &FrameDamageHin
 fn node_id_of<S: 'static>(rt: &Runtime<S>, key: &str) -> rune_motion::NodeId {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .expect("node")
         .id
@@ -319,7 +318,7 @@ fn rigid_translate_centered_max_w_rows_inside_scroll_at_nonpow2() {
             } else {
                 retained = fresh.clone();
             }
-            // With `paint_contained_self`, the `RUNE_SPATIAL_NODES=0` path also translates rigidly
+            // With `paint_contained_self`, the test-disabled flat path also translates rigidly
             // without per-edge 1-px width rounding flicker on fractional `dw / 2` shifts.
             if self_origin {
                 assert_pixels_eq(

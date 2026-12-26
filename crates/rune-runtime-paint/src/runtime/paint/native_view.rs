@@ -79,7 +79,7 @@ fn nearest_rounded_ancestor_clip(
         }
         let raw_radii = anc.vis.clip_corners.unwrap_or_else(|| {
             if anc.vis.radii() != [0.0; 4] {
-                rt.scene.presented(anc.id).map_or_else(|| anc.vis.radii(), |pr| pr.radius.0)
+                rt.scene_presented_at(p, anc.id).map_or_else(|| anc.vis.radii(), |pr| pr.radius.0)
             } else {
                 [anc.vis.clip_radius.unwrap_or(0.0); 4]
             }
@@ -425,9 +425,7 @@ impl PaintNativeViewCoreExt for RuntimeCore {
             let draw = &self.paint.native_views()[idx];
             let occs = self
                 .tree
-                .node_index
-                .get(&draw.id)
-                .copied()
+                .slot_of_id(draw.id)
                 .map(|node_idx| {
                     let vis = draw.clip.unwrap_or(draw.rect);
                     let target_vis = [

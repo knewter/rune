@@ -4,14 +4,53 @@
 //! layout springs too; a commit that changes nothing above the row moves nothing.
 use super::*;
 
+/// Returns `true` when every present node in `s`'s subtree matches its corresponding pre-splice
+/// last-built node id (identity slot when `old_s == s`, else rigidly shifted by `old_s - s`).
+#[inline]
+pub(crate) fn subtree_matches_built_ids(
+    tree: &types::TreeState,
+    s: usize,
+    old_s: usize,
+) -> bool {
+    if !tree.is_present(s) {
+        return false;
+    }
+    let check = |j: usize| {
+        let old_j = if old_s == s {
+            j
+        } else {
+            let Some(shifted) = j.checked_sub(s).and_then(|d| old_s.checked_add(d)) else {
+                return false;
+            };
+            shifted
+        };
+        tree.built_id_at(old_j) == Some(tree.node(j).id)
+    };
+    if tree.topo_is_synced() {
+        tree.walk_present_from(s).all(check)
+    } else {
+        (0..tree.slot_cap())
+            .all(|j| !tree.is_present(j) || !tree.contains_descendant(s, j) || check(j))
+    }
+}
+
 impl requests::ScrollTables {
     /// Whether viewport `s` anchors now: scrolled off its top, not following its bottom, still
     /// (a hold would stop a fling or a glide where it is), and not already holding a row or
     /// revealing one.
     #[doc(hidden)] pub fn anchor_holds(&self, nodes: &[Node], s: usize) -> bool {
-        let path = &nodes[s].path;
-        if self.requests.owns(path) { return false; }
-        self.scrolls.get(&nodes[s].id).is_some_and(|st| {
+        self.anchor_holds_node(&nodes[s])
+    }
+
+    /// `TreeState` counterpart of [`Self::anchor_holds`].
+    #[inline]
+    #[doc(hidden)] pub fn anchor_holds_tree(&self, tree: &types::TreeState, s: usize) -> bool {
+        self.anchor_holds_node(tree.node(s))
+    }
+
+    fn anchor_holds_node(&self, n: &Node) -> bool {
+        if self.requests.owns(&n.path) { return false; }
+        self.scrolls.get(&n.id).is_some_and(|st| {
             st.offset > 0.5 && !st.pinned() && !st.scrolling() && !st.direct() && st.coast() == 0.0 && !st.coast_elastic[1] && st.glide().is_none()
         })
     }
@@ -27,7 +66,6 @@ impl requests::ScrollTables {
     #[inline]
     #[doc(hidden)] pub fn cancel_viewport(
         &mut self,
-        built_ids: &[NodeId],
         viewport: &str,
         id: Option<NodeId>,
     ) {
@@ -35,7 +73,7 @@ impl requests::ScrollTables {
         if self.scoped_anchors_skipped
             && let Some(id) = id
         {
-            self.scoped_anchor_skips.retain(|&old_s| built_ids.get(old_s) != Some(&id));
+            self.scoped_anchor_skips.retain(|&(_, skip_id)| skip_id != id);
             if self.scoped_anchor_skips.is_empty() {
                 self.scoped_anchors_skipped = false;
             }
@@ -105,14 +143,14 @@ impl RuntimeCore {
     /// alongside `!self.commit.relayout`. Later invalidations remain queued for the next frame;
     /// if any viewport is skipped, [`Self::restore_scoped_anchor_keeps`] recaptures it before any
     /// non-retained commit, fallback rebuild, or same-frame follow-up commit (including after a
-    /// retained splice clears `tree.built`, mapping through `tree.built_ids` into `paint.drawn`).
+    /// retained splice clears `tree.built`, mapping through `tree.built_id_at` into `paint.drawn`).
     #[doc(hidden)] pub fn capture_anchor_keeps_scoped(&mut self, scope_retained: bool) {
         if !self.tree.built {
             self.restore_scoped_anchor_keeps();
             return;
         }
         self.scroll.clear_scoped_anchor_skips();
-        if self.paint.drawn.len() != self.tree.nodes.len() || self.scroll.scrolls.is_empty() {
+        if self.paint.drawn.len() != self.tree.slot_cap() || self.scroll.scrolls.is_empty() {
             return;
         }
         let lists = self.node_lists();
@@ -122,7 +160,7 @@ impl RuntimeCore {
         let scope_retained = scope_retained
             && !self.commit.relayout
             && self.commit.retained.snapshot_live_order();
-        let limit = self.tree.nodes.len();
+        let limit = self.tree.slot_cap();
         let mut candidates = AnchorCandidates::new();
         for &s in &lists.scrolls {
             {
@@ -130,14 +168,14 @@ impl RuntimeCore {
                 if !n.scroll_edges.viewport_anchor() || n.scroll_edges.no_anchor || !n.scroll_axes.y() {
                     continue;
                 }
-                if !self.scroll.anchor_holds(&self.tree.nodes, s) {
+                if !self.scroll.anchor_holds_tree(&self.tree, s) {
                     continue;
                 }
                 if scope_retained
                     && !self.commit.retained.path_overlaps_pending_batch(n.path.as_str())
                 {
                     self.scroll.scoped_anchors_skipped = true;
-                    self.scroll.scoped_anchor_skips.push(s);
+                    self.scroll.scoped_anchor_skips.push((s, n.id));
                     continue;
                 }
             }
@@ -179,9 +217,9 @@ impl RuntimeCore {
         }
     }
 
-    /// Recaptures skipped exterior viewports after a retained splice replaced `tree.nodes` and
-    /// cleared `tree.built`, while `tree.built_ids`, `paint.drawn`, and `scroll.stuck` still hold
-    /// the pre-splice frame. Untouched exterior subtrees move as contiguous slices with intact ids.
+    /// Recaptures skipped exterior viewports after a retained splice mutated `tree` and cleared
+    /// `tree.built`, while `tree.built_id_at`, `paint.drawn`, and `scroll.stuck` still hold the
+    /// pre-splice frame. Untouched exterior subtrees keep intact slots and ids.
     #[cold]
     #[inline(never)]
     fn restore_scoped_anchor_keeps_from_built(&mut self) {
@@ -190,42 +228,35 @@ impl RuntimeCore {
         let drawn_len = self.paint.drawn.len();
         if !skips.is_empty()
             && drawn_len > 0
-            && self.tree.built_ids.len() == drawn_len
+            && !self.tree.built_compacted()
+            && self.tree.built_slot_cap() == drawn_len
             && !self.scroll.scrolls.is_empty()
         {
-            let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+            if !self.tree.topo_is_synced() {
+                self.tree.sync_topo();
+            }
+            let slot_cap = self.tree.slot_cap();
             let mut candidates = AnchorCandidates::new();
-            for &old_s in &skips {
-                let Some(&id) = self.tree.built_ids.get(old_s) else { continue };
-                let Some(&s) = self.tree.node_index.get(&id).filter(|&&s| s < present_len) else {
+            for &(old_s, id) in &skips {
+                if self.tree.built_id_at(old_s) != Some(id) {
+                    continue;
+                }
+                let Some(s) = self.tree.slot_of_id(id).filter(|&s| self.tree.is_present(s)) else {
                     continue;
                 };
                 let n = self.tree.node(s);
                 if !n.scroll_edges.viewport_anchor()
                     || n.scroll_edges.no_anchor
                     || !n.scroll_axes.y()
-                    || !self.scroll.anchor_holds(&self.tree.nodes, s)
+                    || !self.scroll.anchor_holds_tree(&self.tree, s)
                 {
                     continue;
                 }
-                // EG2-PR7A: verifies a contiguous slice matching `built_ids[old_s..old_end]`.
-                let mut sub_end = s + 1;
-                while sub_end < present_len
-                    && self.tree.node(sub_end).parent().is_some_and(|p| p >= s)
-                {
-                    sub_end += 1;
-                }
-                let Some(old_end) = old_s.checked_add(sub_end - s).filter(|&e| e <= drawn_len) else {
-                    continue;
-                };
-                if !self.tree.nodes[s..sub_end]
-                    .iter()
-                    .zip(&self.tree.built_ids[old_s..old_end])
-                    .all(|(node, &built_id)| node.id == built_id)
-                {
+                if !subtree_matches_built_ids(&self.tree, s, old_s) {
                     continue;
                 }
-                self.capture_viewport_anchor_keep(s, old_s, sub_end, &mut candidates);
+                let limit = if old_s == s { drawn_len } else { slot_cap };
+                self.capture_viewport_anchor_keep(s, old_s, limit, &mut candidates);
             }
         }
         skips.clear();
@@ -381,9 +412,9 @@ impl RuntimeCore {
         let found = |scope: Option<&str>, k: &str| {
             self.live_named(scope, k).is_some()
                 || if center {
-                    self.highlight_inline_target_in(&self.tree.nodes, scope, k)
+                    self.highlight_inline_target_in_tree(scope, k)
                 } else {
-                    self.highlight_target_in(&self.tree.nodes, scope, k)
+                    self.highlight_target_in_tree(scope, k)
                 }
                 .is_some_and(|(i, _)| !self.subtree_exiting(i))
         };
@@ -403,9 +434,9 @@ impl RuntimeCore {
                 })
                 .or_else(|| {
                     let (i, [_, y0, _, y1]) = if center {
-                        self.highlight_inline_target_in(&self.tree.nodes, scope, key)?
+                        self.highlight_inline_target_in_tree(scope, key)?
                     } else {
-                        self.highlight_target_in(&self.tree.nodes, scope, key)?
+                        self.highlight_target_in_tree(scope, key)?
                     };
                     (!self.subtree_exiting(i)).then_some((i, true, if center { (y0 + y1) * 0.5 } else { y0 }))
                 })
@@ -436,7 +467,7 @@ impl RuntimeCore {
         // it and `scroll_to_offsets` places the item or `mark` once it has.
         let (list, index) = self.resolve_virtual_row(None, key)?;
         if list.horizontal && !allow_horiz_virtual { return None; }
-        let v = *self.tree.node_index.get(self.tree.path_ids.get(list.scroll_path.as_str())?)?;
+        let v = self.tree.slot_of_id(*self.tree.path_ids.get(list.scroll_path.as_str())?)?;
         let axes = self.tree.node(v).scroll_axes;
         if if list.horizontal { !axes.x() } else { !axes.y() } { return None; }
         let mid = if center { list.item_extent_f64(index) * 0.5 } else { 0.0 };

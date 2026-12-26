@@ -131,7 +131,7 @@ fn clicking_text_input_and_focusable_control_activates_under_preserve_host_focus
     assert!(should_activate_web_for_policy(WebActivate::IfFieldFocused, rt.core(), true));
 
     // Blur -> no longer activates.
-    let field_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
+    let field_path = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
     assert!(rt.core_mut().web_field_blur(&field_path));
     rt.frame(0.0);
     assert!(!rt.core().has_focus());
@@ -375,10 +375,6 @@ fn touch_scroll_pan_lift_skips_immediate_full_frame_and_suppresses_stale_keyboar
         plan_web_touch_end(rt.core(), was_touch_pan, true, was_select_drag),
         WebTouchEndPlan { immediate: false, scroll_only: true },
         "pure finger scroll-pan lift must defer to the next rAF on the ScrollOnly path"
-    );
-    assert!(
-        !rt.core_mut().prepare_deferred_touch_coast_for_pose(),
-        "without an armed retained layer the deferred lift must not claim PoseOnly or spin"
     );
     assert!(!rt.core().touch_coast_animating());
     assert_eq!(

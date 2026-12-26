@@ -6,6 +6,7 @@ fn same_for_epoch_ignores_commit_marks_and_virtual_mount_only() {
         NodeFlags::REBUILT,
         NodeFlags::REPAINTED,
         NodeFlags::VIRTUAL_MOUNT,
+        NodeFlags::IMPLICIT_STATIC,
     ];
     let ignored_mask = ignored.into_iter().fold(0u32, |acc, b| acc | b);
     assert_eq!(NodeFlags::EPOCH_IGNORE, ignored_mask);
@@ -90,11 +91,10 @@ fn layout_flags_inline_transition_preserves_axis_bits_and_size_locks() {
                 layout_flags: tagged,
                 lang_idx: super::super::NodeTables::NO_LANG,
             };
-            let stub = super::super::Node::moved_stub(&node);
+            let _ = &node;
+            let stub = super::super::Node::tombstone();
             assert!(!stub.has_inline_transition());
             assert_eq!(stub.transition(), None);
-            assert_eq!(stub.layout_flags.stacks_vertically(), vert);
-            assert_eq!(stub.layout_flags.stacks_forward_vertically(), fwd);
 
             let cleared = tagged.without_transition();
             assert!(!cleared.has_inline_transition());
@@ -198,13 +198,12 @@ fn layout_flags_inline_instant_motion_preserves_axis_and_transition_bits() {
                     };
                     assert_eq!(node.frame_motion(), frame.then_some(Anim::INSTANT));
                     assert_eq!(node.opacity_motion(), opacity.then_some(Anim::INSTANT));
-                    let stub = super::super::Node::moved_stub(&node);
+                    let _ = (vert, fwd);
+                    let stub = super::super::Node::tombstone();
                     assert!(!stub.has_inline_cold());
                     assert_eq!(stub.frame_motion(), None);
                     assert_eq!(stub.opacity_motion(), None);
                     assert_eq!(stub.transition(), None);
-                    assert_eq!(stub.layout_flags.stacks_vertically(), vert);
-                    assert_eq!(stub.layout_flags.stacks_forward_vertically(), fwd);
                 }
             }
         }

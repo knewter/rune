@@ -154,7 +154,7 @@ impl RuntimeCore {
     pub fn matched_handovers(&self) -> Vec<MatchedHandover> {
         self.motion.handovers().iter().map(|h| {
             let to_rect = self.tree.node_index.get(&h.to_id)
-                .and_then(|&i| self.paint.drawn.get(i).map(|&d| self.spatial_offset_xywh(i, d)))
+                .and_then(|i| self.paint.drawn.get(i).map(|&d| self.spatial_offset_xywh(i, d)))
                 .unwrap_or(h.start_rect);
             MatchedHandover {
                 from: h.from_path.clone(),
@@ -188,21 +188,23 @@ impl RuntimeCore {
             || store.is_animating(id, prop::PRESENCE) || store.is_animating(id, prop::PRESENCE_OPACITY) || store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::SCALE) || store.is_animating(id, P_PRESS_SCALE) || store.is_animating(id, P_PRESS_SCALE_Y) || store.is_animating(id, P_HOVER_SCALE) || store.is_animating(id, P_GROUP_SCALE) || store.is_animating(id, P_PRESS_OX) || store.is_animating(id, P_PRESS_OY)
             || store.is_animating(id, P_SCALE) || store.is_animating(id, P_W_FRAC) || store.is_animating(id, P_H_FRAC) || store.is_animating(id, P_LIVE_W) || store.is_animating(id, P_LIVE_H) || store.is_animating(id, prop::ROTATION) || store.is_animating(id, P_ROTATE_Y) || store.is_animating(id, P_ROTATE_X) || paint_pose_springing(store, id)
             || self.motion.loop_runs(id, store.node_time(id), self.reduced_motion);
-        let sel_ranges = self.selection_ranges();
+        let mut sel_ranges = self.selection_ranges();
+        if !sel_ranges.is_sorted_by_key(|r| r.0) { sel_ranges.sort_by_key(|r| r.0); }
         let menu_held = self.menu_held_input();
         let sem_view = self.semantic_view();
+        let flying_idx = commit::apply::flying::FlyingIndex::new(&self.motion.flying);
+        let mut slot_to_out = vec![u32::MAX; self.tree.slot_cap()];
         let mut elements: Vec<ElementInfo> =
             crate::runtime::semantic::hooks::with_accessible_name_lookup(sem_view, |accessible_name| {
                 let build = |i: usize| {
                         let n = self.tree.node(i);
-                        let p = self.scene.presented(n.id)?;
+                        let p = self.scene_presented_at(i, n.id)?;
                         let exiting = self.subtree_exiting(i);
                         let flight = self.motion.flights().iter().find(|f| f.lands(&n.path, n.key.as_deref()));
                         let mut moving = flight.is_some() || animating(n.id) || self.motion.grows.get(&n.id).is_some_and(|g| g.moving());
                         let drawn = self.paint.drawn.get(i).copied().map_or_else(
                             || {
-                                let fb = [p.rect.x, p.rect.y + self.root_y_offset(), p.rect.w, p.rect.h];
-                                if self.paint.has_active_retained_layers() { self.offset_xywh_for_presented(i, fb) } else { fb }
+                                [p.rect.x, p.rect.y + self.root_y_offset(), p.rect.w, p.rect.h]
                             },
                             |d| self.offset_xywh_for_presented(i, d),
                         );
@@ -276,7 +278,7 @@ impl RuntimeCore {
                                 let k = parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or(1.0, |h| self.paint.inh_cold_of(h).still.0);
                                 scrolled = [scrolled[0] - fix[0] * k, scrolled[1] - fix[1] * k];
                             }
-                            if lifted.is_none() && self.motion.flying.iter().any(|f| f.0 == id) {
+                            if lifted.is_none() && flying_idx.contains(id) {
                                 let is_launch = self.motion.launches().launched(id);
                                 let in_place = self.tree.node(j).vis.flight_in_place && !is_launch;
                                 lifted = Some(parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or((1.0, 0), |h| {
@@ -285,8 +287,8 @@ impl RuntimeCore {
                                 }));
                             }
                             steps += 1;
-                            if steps >= self.tree.nodes.len() { break; }
-                            let Some(pi) = step_up(&self.tree.nodes, j) else { break };
+                            if steps >= self.tree.live_len() { break; }
+                            let Some(pi) = anchor::step_up_tree(&self.tree, j) else { break };
                             let p = self.tree.node(pi);
                             disabled |= p.a11y.disabled || p.focus.disabled;
                             moving |= animating(p.id)
@@ -342,7 +344,7 @@ impl RuntimeCore {
                             inert: !self.allowed(i) || exiting,
                             disabled,
                             exiting,
-                            flying: self.motion.launches().flying(n.id),
+                            flying: !self.reduced_motion && (flying_idx.contains(n.id) || flight.is_some()),
                             path: n.path.to_string(),
                             key: n.key.as_deref().map(str::to_owned),
                             test_id: n.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty()).map(str::to_owned),
@@ -387,7 +389,7 @@ impl RuntimeCore {
                             inset: self.node_inset(n),
                             margin: layout_info.0,
                             layout: layout_info.1,
-                            memo: inspect::innermost_memo(&self.tree.nodes, i),
+                            memo: inspect::innermost_memo(&self.tree, i),
                             text_size,
                             wrap: n.text().is_some_and(|t| t.wrap),
                             truncate: n.text().is_some_and(|t| t.truncate || t.truncate_fade || t.max_lines > 0),
@@ -396,8 +398,8 @@ impl RuntimeCore {
                             scroll_axes: [n.scroll.is_some() && n.scroll_axes.x(), n.scroll.is_some() && n.scroll_axes.y()],
                             raised: n.vis_flags.raise(),
                             hover: if (n.focus.highlight.is_some() && self.highlight_visible(i)) || (n.focus.fill.is_some() && self.focus_ring_visible(i)) { 1.0 }
-                                else { self.scene.get(n.id, P_HOVER).unwrap_or(0.0) },
-                            press: self.scene.get(n.id, P_PRESS).unwrap_or(0.0),
+                                else { self.scene_get_at(i, n.id, P_HOVER).unwrap_or(0.0) },
+                            press: self.scene_get_at(i, n.id, P_PRESS).unwrap_or(0.0),
                             moving,
                             parent: n.parent(),
                             visible,
@@ -406,7 +408,7 @@ impl RuntimeCore {
                             scrolling,
                             scrolled,
                             live_intent,
-                            caret: self.caret_rect(&self.tree.nodes, i),
+                            caret: self.caret_rect_in_tree(i),
                             edit_range: n.input.as_ref().filter(|inp| !secure && !inp.edit.is_secure() && (inp.edit.focused || (menu_held == Some(i) && inp.edit.anchor != inp.edit.focus))).map(|inp| [inp.edit.anchor, inp.edit.focus]),
                             preedit_range: n.input.as_ref().filter(|inp| !secure && inp.edit.focused && !inp.edit.is_secure()).and_then(|inp| {
                                 let (p, _) = inp.edit.preedit()?;
@@ -418,7 +420,7 @@ impl RuntimeCore {
                             help: (!secure).then(|| self.node_help_text(i).map(|h| crate::el::help_words(h).into_owned())).flatten(),
                             description: (!secure).then(|| n.a11y.more.as_deref().and_then(|m| m.description.as_deref()).filter(|d| !d.is_empty()).map(str::to_owned)).flatten(),
                             selected: n.text().filter(|t| t.selectable && !secure).and_then(|t| {
-                                let (a, b) = selectable::range_in(&sel_ranges, i)?;
+                                let (a, b) = selectable::range_in_sorted(&sel_ranges, i)?;
                                 t.copy_slice(a as u32, b as u32)
                             }),
                             level: n.a11y.level,
@@ -432,12 +434,29 @@ impl RuntimeCore {
                                 && n.vis.border_width() == 0.0 && n.vis.shadows.is_empty() && n.text().is_none() && n.vis.icon.is_none(),
                         })
                 };
+                let mut out = Vec::with_capacity(self.tree.live_len());
                 if self.tree.topo_is_synced() {
-                    self.tree.walk_present().chain(self.tree.exiting_slots()).filter_map(build).collect()
+                    for i in self.tree.walk_present().chain(self.tree.exiting_slots()) {
+                        if let Some(el) = build(i) {
+                            slot_to_out[i] = out.len() as u32;
+                            out.push(el);
+                        }
+                    }
                 } else {
-                    (0..self.tree.nodes.len()).filter_map(build).collect()
+                    for (i, _) in self.tree.walk_nodes() {
+                        if let Some(el) = build(i) {
+                            slot_to_out[i] = out.len() as u32;
+                            out.push(el);
+                        }
+                    }
                 }
+                out
             });
+        for el in &mut elements {
+            el.parent = el.parent.and_then(|ps| {
+                slot_to_out.get(ps).copied().filter(|&idx| idx != u32::MAX).map(|idx| idx as usize)
+            });
+        }
         for f in self.motion.flights() {
             let r = if self.reduced_motion { f.source } else { f.presented };
             let c = if self.reduced_motion { f.source_clip } else { f.clip };
@@ -583,8 +602,8 @@ impl RuntimeCore {
     /// Presented shadows for every presented node that has at least one, keyed by element path,
     /// for `--tree` JSON.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))] #[doc(hidden)] pub fn presented_shadows_by_path(&self) -> HashMap<String, Vec<crate::el::Shadow>> {
-        self.tree.nodes.iter().enumerate().filter_map(|(i, n)| {
-            self.scene.presented(n.id)?;
+        self.tree.walk_nodes().filter_map(|(i, n)| {
+            self.scene_presented_at(i, n.id)?;
             let shadows = self.presented_shadows_at(i);
             (!shadows.is_empty()).then(|| (n.path.to_string(), shadows))
         }).collect()
@@ -594,8 +613,8 @@ impl RuntimeCore {
     /// for each presented node that produced one, keyed by element path, for `--tree` JSON.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))] #[doc(hidden)] pub fn presented_baselines_by_path(&self) -> HashMap<String, f32> {
         let s = self.env.scale;
-        self.tree.nodes.iter().enumerate().filter_map(|(i, n)| {
-            self.scene.presented(n.id)?;
+        self.tree.walk_nodes().filter_map(|(i, n)| {
+            self.scene_presented_at(i, n.id)?;
             let mounted = self.commit.layout.mounted_node_index(n.id.0) == Some(i);
             let local_b = mounted
                 .then(|| self.commit.layout.first_baseline(n.taffy))
@@ -621,11 +640,11 @@ impl RuntimeCore {
     #[doc(hidden)]
     pub fn presented_ink_bounds_by_path(&self) -> HashMap<String, [f32; 4]> {
         let s = self.env.scale;
-        self.tree.nodes.iter().enumerate().filter_map(|(i, n)| {
+        self.tree.walk_nodes().filter_map(|(i, n)| {
             if self.tree.node_is_secure(i) {
                 return None;
             }
-            self.scene.presented(n.id)?;
+            self.scene_presented_at(i, n.id)?;
             let spec = n.text_spec()?;
             if spec.display_str(n.input.as_deref()).is_empty() && spec.cold.inline_boxes.is_empty() {
                 return None;
@@ -646,13 +665,13 @@ impl RuntimeCore {
         let store = self.scene.store();
         let shadows = self.presented_shadows_at(i);
         let moving = self.rect_springing(i)
-            || anchor_ancestors(&self.tree.nodes, i).any(|p| {
+            || anchor::anchor_ancestors_tree(&self.tree, i).any(|p| {
                 let id = self.tree.node(p).id;
                 paint_pose_springing(store, id)
                     || self.motion.loop_runs(id, store.node_time(id), self.reduced_motion)
             });
         Some(Pose {
-            rotation: self.scene.presented(n.id).map_or(n.vis.rotate, |p| p.transform.rotate),
+            rotation: self.scene_presented_at(i, n.id).map_or(n.vis.rotate, |p| p.transform.rotate),
             rotate_y: presented_rotate_y(&self.scene, n),
             rotate_x: presented_rotate_x(&self.scene, n),
             scale: self.paint.inh_mod_of(self.paint.inh_scratch.get(i)?).scale,

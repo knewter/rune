@@ -1,6 +1,7 @@
 //! Sparse eligibility and cleared-cache run tracking for culled vertical flex columns.
 
 use crate::cache::NO_OVERFLOW;
+use crate::scratch::{AUTO_HEIGHT_MASK, HEIGHT_MONO_MASK};
 use crate::types::AlignItems;
 
 use super::slot::{BoxLayout, SlotId};
@@ -218,35 +219,6 @@ pub(crate) fn first_overflow_row_y(
     None
 }
 
-/// Mirrors `LayoutStore::mark_box_written`'s non-ascending `prev_boxes` insertion outside
-/// `CommitPhase::PartialFlattening`.
-#[cold]
-#[inline(never)]
-fn push_prev_box_slow(
-    prev: &mut Vec<(u32, BoxLayout)>,
-    sorted_len: &mut usize,
-    all_sorted: &mut bool,
-    key: u32,
-    old: BoxLayout,
-) {
-    if *all_sorted {
-        let len = prev.len();
-        let min_pos = len.saturating_sub(8);
-        let mut pos = len - 1;
-        while pos > min_pos && prev[pos - 1].0 > key {
-            pos -= 1;
-        }
-        if pos == 0 || prev[pos - 1].0 < key {
-            prev.insert(pos, (key, old));
-            *sorted_len = len + 1;
-            return;
-        }
-        *sorted_len = len;
-        *all_sorted = false;
-    }
-    prev.push((key, old));
-}
-
 impl LayoutStore {
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn set_box_layout_precomputed(&mut self, idx: usize, next: BoxLayout) {
@@ -263,9 +235,10 @@ impl LayoutStore {
         self.cull_column_caches.clear();
     }
 
-    /// Clears `height_mono` for `slot_id` and every cached ancestor, stepping past `slot_id` even
-    /// when its own entry is `0` (e.g. a previously skipped `Absolute` or `Display::None` child
-    /// promoted into flow).
+    /// Clears all 8 packed bits of `height_mono` (both `auto_height` bits `0..6` and
+    /// `subtree_height_monotonic` bits `6..8`) for `slot_id` and every cached ancestor, stepping
+    /// past `slot_id` even when its own entry is `0` (e.g. a previously skipped `Absolute` or
+    /// `Display::None` child promoted into flow).
     #[inline]
     fn invalidate_height_mono_slot(&mut self, slot_id: u32) {
         let memo = &mut self.scratch.height_mono;
@@ -285,6 +258,47 @@ impl LayoutStore {
             }
             *entry = 0;
             cur = self.parents.get(idx).copied().unwrap_or(UNMOUNTED);
+        }
+    }
+
+    /// Clears only the packed `auto_height` memo bits (`0..6`) for `slot_id` and every ancestor
+    /// with any bit in `0..6` set, preserving `subtree_height_monotonic` bits (`6..8`). Steps past
+    /// `slot_id` unconditionally so cached ancestors are cleared even if `slot_id`'s own entry is 0.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn invalidate_auto_height_bits(&mut self, slot_id: u32) {
+        let memo = &mut self.scratch.height_mono;
+        if memo.is_empty() {
+            return;
+        }
+        let start = slot_id as usize;
+        if let Some(entry) = memo.get_mut(start) {
+            *entry &= HEIGHT_MONO_MASK;
+        }
+        let mut cur = self.parents.get(start).copied().unwrap_or(UNMOUNTED);
+        while cur != UNMOUNTED {
+            let idx = cur as usize;
+            let Some(entry) = memo.get_mut(idx) else { break };
+            if (*entry & AUTO_HEIGHT_MASK) == 0 {
+                break;
+            }
+            *entry &= HEIGHT_MONO_MASK;
+            cur = self.parents.get(idx).copied().unwrap_or(UNMOUNTED);
+        }
+    }
+
+    #[inline]
+    pub(super) fn invalidate_active_scroll_cull_auto_height(&mut self) {
+        if self.scratch.height_mono.is_empty() || self.scroll_cull_targets.is_empty() {
+            return;
+        }
+        for i in 0..self.scroll_cull_targets.len() {
+            let list = self.scroll_cull_targets[i].list_slot.0;
+            let vp = self.scroll_cull_targets[i].vp_slot.0;
+            self.invalidate_auto_height_bits(list);
+            if vp != list {
+                self.invalidate_auto_height_bits(vp);
+            }
         }
     }
 
@@ -499,17 +513,11 @@ impl LayoutStore {
             cache_overflows,
             box_written_slots,
             prev_boxes,
-            prev_boxes_sorted_len,
             ..
         } = self;
         let kids = &curr_children[slice_start..slice_start + run_len];
         let words_needed = boxes.len().div_ceil(64);
         let prev = prev_boxes.get_mut();
-        let sorted_len = prev_boxes_sorted_len.get_mut();
-        let prev_len = prev.len();
-        let mut all_sorted = *sorted_len == prev_len;
-        let mut has_prev = prev_len > 0;
-        let mut last_key = if has_prev { prev[prev_len - 1].0 } else { 0 };
         let mut bits_resized = false;
         let mut prev_reserved = false;
         for (off, &child_raw) in kids.iter().enumerate() {
@@ -537,14 +545,7 @@ impl LayoutStore {
                             prev.reserve(run_len - off);
                             prev_reserved = true;
                         }
-                        let key = ci as u32;
-                        if all_sorted && (!has_prev || last_key < key) {
-                            prev.push((key, old));
-                            has_prev = true;
-                            last_key = key;
-                        } else {
-                            push_prev_box_slow(prev, sorted_len, &mut all_sorted, key, old);
-                        }
+                        prev.push((ci as u32, old));
                     }
                 }
                 boxes[ci] = next;
@@ -555,9 +556,6 @@ impl LayoutStore {
                 debug_assert!(caches[ci].is_empty() && cache_overflow[ci] == NO_OVERFLOW);
             }
             cur_y += run.step;
-        }
-        if track_written && all_sorted {
-            *sorted_len = prev.len();
         }
         if !skip_cache_clear {
             self.record_cull_cleared_run(run.list_slot, run.child_start, run.from, run.to);

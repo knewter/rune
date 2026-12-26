@@ -29,7 +29,7 @@ pub const GPU_IMAGE_COPY_ON_GROW: bool = !cfg!(target_vendor = "apple");
 /// ([`Renderer::set_format`]) over their `try_*` forms.
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn shader_panic(error: ShaderError) -> ! {
     panic!("{error}")
 }
@@ -353,6 +353,11 @@ impl Renderer {
             lcd_draining: Default::default(),
             pinned: None,
             pinned_extra: Vec::new(),
+            #[cfg(all(target_os = "windows", any(feature = "uber-shaders", test)))]
+            pinned_building: variant::PinnedState::for_warp(
+                rune_gpu::present_policy::is_dx12_warp(&adapter_info),
+            ),
+            #[cfg(not(all(target_os = "windows", any(feature = "uber-shaders", test))))]
             pinned_building: variant::PinnedState::default(),
             element_shader_worker: Default::default(),
             kinds: Vec::new(),
@@ -578,6 +583,10 @@ impl Renderer {
         } else if for_main_pass && format != self.format {
             self.ensure_compact_glyph_extra_format(device, format);
         }
+        #[cfg(all(target_os = "windows", any(feature = "uber-shaders", test)))]
+        if format != self.format && self.warp_needs_reflatten_on_format_change() {
+            self.reflatten_warp_spatial_now(Some(device));
+        }
     }
 
     /// Like `add_format`, without eagerly allocating a backdrop texture or marking the format
@@ -718,6 +727,10 @@ impl Renderer {
             self.invalidate_layer_format(old_layer_fmt);
         }
         self.register_dependent_format(device, format, true);
+        #[cfg(all(target_os = "windows", any(feature = "uber-shaders", test)))]
+        if self.warp_needs_reflatten_on_format_change() {
+            self.reflatten_warp_spatial_now(Some(device));
+        }
         Ok(())
     }
 

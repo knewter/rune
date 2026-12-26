@@ -39,8 +39,18 @@ This fork's `dev` is upstream `anomalyco/rune` `dev` plus the features Dozer nee
 The WebGL2 renderer and the 32-bit order are on their own branch, `webgl2-renderer`, until that is
 merged: a build without them goes from WebGPU, or from Vulkan, to the CPU.
 
-While the CPU draws, spatial nodes stay off, as they are on the web: the CPU painter moves last
-frame's pixels when a page scrolls, and cannot with them.
+While the CPU draws, spatial nodes stay off: the CPU painter moves last frame's pixels when a page
+scrolls, and cannot with them. Upstream turned them on everywhere on 23 December 2026, browsers
+included, and took away the variable that turned them off. They stay off for WebGL2 too until they
+have been measured and looked at there.
+
+## Reading the element tree
+
+Since 23 December 2026 the nodes of `TreeState` lie in stable slots with gaps, not in tree order, and
+a commit changes them in place. A fork feature that reads them goes through its helpers: `node(i)`,
+`walk_nodes()` or `walk_present_nodes()` for tree order, `slot_cap()` for the length of an array
+indexed by slot, `live_len()` for a count. Two slots next to each other say nothing about the tree:
+find a parent's old slot, do not count back to it.
 
 ## Tests that fail beside others
 

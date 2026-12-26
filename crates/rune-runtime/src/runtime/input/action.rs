@@ -12,7 +12,7 @@ pub use burst::run_with_burst_guard_for_test;
 #[doc(hidden)] pub use queue::action_path;
 #[doc(hidden)] pub use queue::merge;
 #[doc(hidden)] pub use queue::{
-    ActionQueue, ActionResult, ModifiersSnapshot, Queued, live_only_handler_for, nodes_local_only,
+    ActionQueue, ActionResult, ModifiersSnapshot, Queued, live_only_handler_for, nodes_local_only, nodes_local_only_old,
     order_drag_ends,
 };
 #[cfg(debug_assertions)]
@@ -665,11 +665,11 @@ impl RuntimeCore {
         if !input.coalesce_edits || input.access.is_none() || input.edit.is_composing() {
             return None;
         }
-        let len = self.tree.nodes.len();
-        let has_preview = std::iter::successors(Some(i).filter(|&k| k < len), |&j| {
+        let len = self.tree.live_len();
+        let has_preview = std::iter::successors(Some(i).filter(|&k| self.tree.is_alive(k)), |&j| {
             crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
                 .or_else(|| self.tree.get_node(j)?.parent())
-                .filter(|&p| p < len)
+                .filter(|&p| self.tree.is_alive(p))
         })
         .take(len)
         .any(|j| self.tree.node(j).focus.key_preview.is_some());

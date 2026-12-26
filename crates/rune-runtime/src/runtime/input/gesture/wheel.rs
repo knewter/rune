@@ -300,9 +300,8 @@ impl RuntimeCore {
             .wheel_vertical_run(now, ev.x, ev.y, dy, ev.mods, phased)
             .is_some_and(|id| {
                 self.tree
-                    .node_index
-                    .get(&id)
-                    .is_some_and(|&i| self.is_scroll_viewport(i, false))
+                    .slot_of_id(id)
+                    .is_some_and(|i| self.is_scroll_viewport(i, false))
             });
         has_vertical_run
             || self.wheel_target(ev.x, ev.y, dy, start).is_some()
@@ -335,14 +334,9 @@ impl RuntimeCore {
     }
 
     #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
-    fn finish_web_wheel_phase(&mut self, ev: WheelEvent, claimed: bool) {
+    fn finish_web_wheel_phase(&mut self, ev: WheelEvent, _claimed: bool) {
         if ev.phase == GesturePhase::Ended {
             if ev.cancelled {
-                if claimed && self.paint.has_active_retained_layers() {
-                    self.note_wheel_rejected_for_pose(
-                        crate::present::PoseRejectReason::WheelHandlerOrModifier,
-                    );
-                }
                 self.wheel_cancelled();
             } else {
                 self.wheel_ended();
@@ -368,9 +362,7 @@ impl RuntimeCore {
         let id = self.scroll.wheel_forward_of(gesture)?;
         let node = self
             .tree
-            .node_index
-            .get(&id)
-            .copied()
+            .slot_of_id(id)
             .filter(|&i| !self.subtree_exiting(i) && self.allowed(i));
         Some(WheelStart::At(node))
     }

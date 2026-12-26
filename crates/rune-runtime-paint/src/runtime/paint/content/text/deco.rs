@@ -65,12 +65,6 @@ fn place_inline_image(
         }
         paint.fast.or_insert().had_unkeepable_image = true;
     }
-    if paint.is_capturing_retained() && rect[2] > 0.0 && rect[3] > 0.0 {
-        paint.note_unpainted_retained_capture_px(
-            [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]],
-            clip,
-        );
-    }
 }
 
 #[doc(hidden)] pub fn instance(leaf: &TextLeaf, d: &PaintedDeco, rect: [f32; 4], alpha: f32) -> Instance {
@@ -517,8 +511,7 @@ impl PaintContentTextDecoCoreExt for RuntimeCore {
         let el_icon_anim_rate = n.vis.icon_anim_rate;
         let node_id = n.id;
         let el_icon_playback = self
-            .scene
-            .get(node_id, P_ICON_PROGRESS)
+            .scene_get(node_id, P_ICON_PROGRESS)
             .map(crate::AnimPlayback::progress)
             .unwrap_or(n.vis.icon_playback);
         for idx in 0..self.paint.pill_icons_scratch.len() {

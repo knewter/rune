@@ -20,11 +20,12 @@ pub(super) const MAX_DIRECT_SUFFIX_COMPARE: usize = 256;
 #[inline]
 pub(super) fn pass0_inst_end(rt: &RuntimeCore, n: usize, tree_order: bool) -> Option<usize> {
     let k = rt.paint.keep.or_init();
-    let (root, node) = (k.recs.first()?, rt.tree.root_slot().map(|r| rt.tree.node(r))?);
-    if node.vis_flags.raise() || (tree_order && rt.paint.is_lifted_anchor(0)) {
+    let root_slot = rt.tree.root_slot()?;
+    let (root, node) = (k.recs.get(root_slot)?, rt.tree.node(root_slot));
+    if node.vis_flags.raise() || (tree_order && rt.paint.is_lifted_anchor(root_slot)) {
         return Some(0);
     }
-    (root.end as usize == n && root.capture_slot() == 0 && root.inst_start == 0)
+    (root.subtree_len as usize == n && root.capture_slot() == 0 && root.inst_start == 0)
         .then_some(root.inst_end(&k.rec_extras) as usize)
 }
 
@@ -32,12 +33,11 @@ pub(super) fn pass0_inst_end(rt: &RuntimeCore, n: usize, tree_order: bool) -> Op
 /// belong to the same frame, returning `None` when recording is off or layout is ambiguous.
 #[inline]
 pub(super) fn active_pass0_inst_end(rt: &RuntimeCore) -> Option<usize> {
-    let (k, n) = (rt.paint.keep.or_init(), rt.tree.nodes.len());
-    if !k.recording || n == 0 || k.recs.len() != n { return None; }
+    let (k, cap, live_n) = (rt.paint.keep.or_init(), rt.tree.slot_cap(), rt.tree.live_len());
+    if !k.recording || live_n == 0 || k.recs.len() != cap { return None; }
     let tree_order = rt.paint.fast.get().is_some_and(|fast| fast.last_build_tree_order);
-    let base_len = rt.paint.present.as_deref().filter(|b| b.has_base_stream())
-        .map_or(rt.instances.len(), |b| b.base_instances.len());
-    pass0_inst_end(rt, n, tree_order).filter(|&end| end <= base_len)
+    let base_len = rt.instances.len();
+    pass0_inst_end(rt, live_n, tree_order).filter(|&end| end <= base_len)
 }
 
 #[inline]
@@ -197,14 +197,14 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
             return spans::CertifiedUploadRanges::EMPTY;
         }
 
-        let n = self.tree.nodes.len();
-        if n == 0
+        let (n, live_n) = (self.tree.slot_cap(), self.tree.live_len());
+        if live_n == 0
             || k.recs.len() != n
             || k.shift.len() != n
             || k.old.len() != n
             || k.scan_flags.len() != n
             || (tree_order
-                && (self.paint.layer_paint_order().len() != n
+                && (self.paint.layer_paint_order().len() != live_n
                     || self.paint.order_first.len() != n + 1
                     || self.paint.order_next.len() != n))
         {
@@ -243,7 +243,7 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
 
         let suffix_start = total_len - suffix_len;
         let interior_cap = if k.has_lifted {
-            pass0_inst_end(self, n, tree_order).unwrap_or(0).min(shared_len)
+            pass0_inst_end(self, live_n, tree_order).unwrap_or(0).min(shared_len)
         } else {
             shared_len
         };
@@ -336,16 +336,11 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
         if base_len != k.instances.len() || suffix_floor >= base_len {
             return (0, false);
         }
-        let live = self
-            .paint
-            .present
-            .as_deref()
-            .filter(|b| b.has_base_stream())
-            .map_or(self.instances.as_slice(), |b| b.base_instances.as_slice());
+        let live = self.instances.as_slice();
         let (mut suffix_frontier, mut suffix_has_layers) = (base_len, false);
         if k.has_lifted {
             let prev_pass0 = self.paint.fast.get().and_then(|f| f.upload_prefix.prev_pass0_inst_end);
-            let Some(pass0_end) = pass0_inst_end(self, n, tree_order) else { return (0, false); };
+            let Some(pass0_end) = pass0_inst_end(self, self.tree.live_len(), tree_order) else { return (0, false); };
             if prev_pass0 != Some(pass0_end)
                 || pass0_end > base_len
                 || live.len() != base_len
@@ -373,7 +368,6 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
             if suffix_frontier <= suffix_floor {
                 break;
             }
-            let parent_end = parent.map_or(n, |p| k.recs[p].end as usize);
             let mut child = first_child;
             let (mut last_dirty, mut tail_ok_start, mut tail_ok_end, mut tail_has_layers, mut sib_steps) =
                 (None, None, 0usize, false, 0usize);
@@ -385,8 +379,7 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
                 sib_steps += 1;
                 let now = k.recs[c];
                 let now_inst = now.inst(&k.rec_extras);
-                let end = now.end as usize;
-                let next_child = self.next_paint_sibling(tree_order, c, end, parent_end);
+                let next_child = self.next_paint_sibling(tree_order, c, parent, n);
                 if k.has_lifted
                     && (self.tree.node(c).vis_flags.raise()
                         || (tree_order && self.paint.is_lifted_anchor(c)))
@@ -398,8 +391,8 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
                     && (now_inst[1] as usize) <= suffix_frontier
                     && tail_ok_start.is_none_or(|_| (now_inst[0] as usize) == tail_ok_end)
                     && !(self.tree.has_above && self.tree.node(c).above.is_some())
-                    && end > c
-                    && end <= n
+                    && now.subtree_len > 0
+                    && (now.subtree_len as usize) <= n
                     && k.old[c] != NONE;
                 let mut child_has_layers = (k.shift[c].flags & shift::HAS_LAYER) != 0;
                 let clean = bounds_ok
@@ -506,7 +499,6 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
         let now_end = now_inst[1] as usize;
         let child_limit = now_end.saturating_sub(opened_layers);
         let mut pos = k.recs[fc].inst_start as usize;
-        let parent_end = now.end as usize;
         let mut ch = Some(fc);
         let mut steps = 0usize;
         while let Some(u) = ch {
@@ -516,7 +508,6 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
             steps += 1;
             let rec = k.recs[u];
             let rec_inst = rec.inst(&k.rec_extras);
-            let u_end = rec.end as usize;
             if (rec_inst[0] as usize) != pos
                 || (self.tree.has_above && self.tree.node(u).above.is_some())
                 || k.old[u] == NONE
@@ -525,7 +516,7 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
                 return false;
             }
             pos = rec_inst[1] as usize;
-            ch = self.next_paint_sibling(tree_order, u, u_end, parent_end);
+            ch = self.next_paint_sibling(tree_order, u, Some(c), n);
         }
         if pos != child_limit {
             return false;
@@ -558,12 +549,7 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
         tree_order: bool,
     ) -> Option<(usize, u64)> {
         let k = self.paint.keep.or_init();
-        let live = self
-            .paint
-            .present
-            .as_deref()
-            .filter(|b| b.has_base_stream())
-            .map_or(self.instances.as_slice(), |b| b.base_instances.as_slice());
+        let live = self.instances.as_slice();
         let (now, was) = (k.recs[i], k.prev[o]);
         let (now_inst, was_inst) = (now.inst(&k.rec_extras), was.inst(&k.prev_rec_extras));
         let (open_start, was_open_start) = (now_inst[0] as usize, was_inst[0] as usize);
@@ -583,15 +569,11 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
         let prev_first_child_ok = if k.old[first_child] != NONE {
             let co = k.old[first_child] as usize;
             k.prev.get(co).is_some_and(|wfc| {
-                wfc.up != 0
-                    && co >= wfc.up as usize
-                    && co - wfc.up as usize == o
-                    && wfc.inst_start as usize == child_inst0
+                wfc.parent_slot == o as u32 && wfc.inst_start as usize == child_inst0
             })
         } else if !tree_order {
-            k.prev
-                .get(o + 1)
-                .is_some_and(|wfc| wfc.up == 1 && wfc.inst_start as usize == child_inst0)
+            let fc = k.prev_topo.get(o).map_or(o + 1, |t| t.first_child as usize);
+            fc != NONE as usize && k.prev.get(fc).is_some_and(|wfc| wfc.parent_slot == o as u32 && wfc.inst_start as usize == child_inst0)
         } else {
             false
         };
@@ -678,12 +660,10 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
         };
         let now_shift = k.shift[i];
         let (now_inst, was_inst) = (now.inst(&k.rec_extras), was.inst(&k.prev_rec_extras));
-        let (end, was_end) = (now.end as usize, was.end as usize);
-        if end <= i
-            || end > self.tree.nodes.len()
-            || was_end <= o
-            || was_end > k.prev.len()
-            || end - i != was_end - o
+        if now.subtree_len == 0
+            || (now.subtree_len as usize) > self.tree.slot_cap()
+            || was.subtree_len != now.subtree_len
+            || (was.subtree_len as usize) > k.prev.len()
             || !k.scan_flag(i, SCAN_CLEAN)
             || (k.has_lifted && k.scan_flag(i, SCAN_LIFTED_EXCL))
             || !was.keep()
@@ -728,13 +708,16 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
                 return false;
             }
         }
-        self.kept_dot_cycles_unchanged(i, end, o, was_end)
+        self.kept_dot_cycles_unchanged(i, now.end_from(i), o, was.end_from(o))
     }
 
     fn kept_dot_cycles_unchanged(&self, i: usize, end: usize, o: usize, was_end: usize) -> bool {
         let k = self.paint.keep.or_init();
         if k.prev_dot_cycles.is_empty() && k.dot_cycles.is_empty() {
             return true;
+        }
+        if !k.cur_dense_preorder || !k.prev_dense_preorder {
+            return false;
         }
         let mut prev_it = k
             .prev_dot_cycles

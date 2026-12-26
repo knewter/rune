@@ -61,9 +61,8 @@ fn mounted_rows(rt: &Runtime<Rows>) -> std::collections::BTreeSet<usize> {
 
 fn scroll_index(rt: &Runtime<Rows>) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("scroll"))
+        .walk_nodes()
+        .find_map(|(i, n)| (n.key.as_deref() == Some("scroll")).then_some(i))
         .expect("the scroll")
 }
 

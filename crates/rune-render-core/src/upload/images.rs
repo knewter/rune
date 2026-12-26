@@ -4,6 +4,64 @@
 use rune_image::pixels::ImageAtlas;
 use crate::{Instance, Renderer};
 
+const MAX_UPLOAD_INVALIDATE_RECTS: usize = 32;
+const MAX_UPLOAD_OVERFLOW_RECTS: usize = 1024;
+
+/// Inline-first accumulator of uploaded shelf texel rectangles for one page (spills to heap
+/// beyond 32 rectangles up to 1024 before falling back to whole-page invalidation).
+pub(super) struct UploadedRects {
+    rects: [[u32; 4]; MAX_UPLOAD_INVALIDATE_RECTS],
+    len: usize,
+    overflow: Vec<[u32; 4]>,
+    full: bool,
+    any: bool,
+}
+
+impl UploadedRects {
+    #[inline]
+    pub(super) fn new(full: bool) -> Self {
+        Self { rects: [[0; 4]; MAX_UPLOAD_INVALIDATE_RECTS], len: 0, overflow: Vec::new(), full, any: false }
+    }
+
+    #[inline]
+    pub(super) fn record(&mut self, rect: [u32; 4]) {
+        self.any = true;
+        if self.full || rect[2] == 0 || rect[3] == 0 {
+            return;
+        }
+        if self.len < MAX_UPLOAD_INVALIDATE_RECTS {
+            self.rects[self.len] = rect;
+            self.len += 1;
+        } else if self.overflow.len() < MAX_UPLOAD_OVERFLOW_RECTS {
+            self.overflow.push(rect);
+        } else {
+            self.overflow.clear();
+            self.full = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn mark_full(&mut self) {
+        self.overflow.clear();
+        self.full = true;
+    }
+
+    #[inline]
+    pub(super) fn any(&self) -> bool {
+        self.any
+    }
+
+    pub(super) fn invalidate_caches(&self, layers: &mut crate::layers_core::LayersCore, page: usize) {
+        if self.full {
+            layers.invalidate_caches_for_image_page(page);
+        } else {
+            for &rect in self.rects[..self.len].iter().chain(&self.overflow) {
+                layers.invalidate_caches_for_image_rect(page, rect);
+            }
+        }
+    }
+}
+
 /// Minimum byte floor when shrinking `Renderer::instances` (256 instances = 32 KiB, matching
 /// initial capacity).
 const INSTANCE_BUFFER_MIN_BYTES: u64 = 256 * std::mem::size_of::<Instance>() as u64;
@@ -284,6 +342,7 @@ impl Renderer {
                     self.layers.bump_image_version(index);
                 }
             }
+            let mut rects = UploadedRects::new(recreated || force_full);
             let uploaded = if rune_gpu::uses_shared_textures(device) {
                 self.upload_shared_shelf_page(
                     device,
@@ -298,6 +357,7 @@ impl Renderer {
                     &mut shelf_deferred_any,
                     &mut deferred_budgeted,
                     &mut dropped_or_replaced,
+                    &mut rects,
                 )
             } else {
                 let texture = &self.images[index].as_ref().unwrap().0;
@@ -309,6 +369,7 @@ impl Renderer {
                     &mut shelf_deferred_any,
                     |x, y, w, h, bytes| {
                         wrote = true;
+                        rects.record([x, y, w, h]);
                         #[cfg(any(test, feature = "test-hooks"))]
                         crate::upload::worker::note_texture_write();
                         staging.write_texture_rect(texture, x, y, w, h, bytes);
@@ -321,7 +382,7 @@ impl Renderer {
             }
             if recreated || uploaded {
                 self.layers.sync_uploaded_image_slots(index, images);
-                self.layers.invalidate_caches_for_image_page(index);
+                rects.invalidate_caches(&mut self.layers, index);
                 self.layers.bump_image_page_content(index);
                 if let Some(blur) = &mut self.backdrop_blur {
                     blur.invalidate_prefix_sig();
@@ -378,21 +439,28 @@ impl Renderer {
         self.uploads.device.clone()
     }
 
-    /// Recreates `self.instances` at a smaller power-of-two byte size when its capacity is at
-    /// least 4x `used_bytes.max(INSTANCE_BUFFER_MIN_BYTES)`, forgetting the upload baseline,
-    /// cached loop units, and any armed retained pose so the next `prepare` repopulates cleanly.
+    /// Recreates `self.instances` (plus compact-glyph, flat-shadow, and Windfoil fill buffers)
+    /// when oversized past their 4x hysteresis threshold, forgetting the upload baseline, cached
+    /// loop units, and any armed retained pose so the next `prepare` repopulates cleanly.
     fn shrink_instance_buffer_if_oversized(&mut self, used_bytes: u64) -> bool {
         let Some(device) = self.live_device_for_trim() else { return false };
         let wide_shrunk = self.instances.shrink_if_oversized(&device, used_bytes, INSTANCE_BUFFER_MIN_BYTES);
         let compact_shrunk = self.shrink_compact_glyphs_if_oversized(&device);
+        #[cfg(not(any(feature = "uber-shaders", test)))]
+        let flat_shadows_shrunk = self
+            .compact_glyphs
+            .flat_shadows_slot_mut()
+            .and_then(Option::as_mut)
+            .is_some_and(|fs| fs.shrink_if_oversized(&device));
+        #[cfg(any(feature = "uber-shaders", test))]
+        let flat_shadows_shrunk = false;
         let fill_shrunk = crate::outlines::shrink_fill_if_oversized(self, &device);
-        if wide_shrunk || compact_shrunk {
+        if wide_shrunk || compact_shrunk || flat_shadows_shrunk {
             self.forget_instances();
             #[cfg(not(target_arch = "wasm32"))]
             self.clear_damage_loop_units();
-            self.disarm_pose();
         }
-        wide_shrunk || compact_shrunk || fill_shrunk
+        wide_shrunk || compact_shrunk || flat_shadows_shrunk || fill_shrunk
     }
 
     /// Zeroes drawn instance counts and per-frame batch/effect lists, resets the compact glyph
@@ -604,4 +672,4 @@ impl Renderer {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "images_tests.rs"]
-mod tests;
+pub(super) mod tests;

@@ -19,7 +19,86 @@ pub struct RigidChildPose {
     pub is_resting: bool,
 }
 
+/// Compact pose summary of a materialized ancestor (active or resting) used to seed exact `f64`
+/// world origins, rest offsets, cascaded intent bits, and settled-stationarity checks for an
+/// external implicit-static descendant tier.
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub struct AncestorPose {
+    pub origin: [f64; 2],
+    pub rest: [f64; 2],
+    pub anc_moving: bool,
+    pub anc_intent: u32,
+    pub settled_stationary: bool,
+    pub is_active: bool,
+    pub parent_id: NodeId,
+}
+
 impl Scene {
+    /// Returns the exact root-space ancestor pose for `slot` when `slot` is bound to a presented
+    /// active or resting node, or `None` when unbound or unpresented.
+    #[inline]
+    #[doc(hidden)]
+    pub fn ancestor_pose_by_slot(&self, slot: ExternalSlot) -> Option<AncestorPose> {
+        self.ancestor_pose_slot(self.slot_ref_by_ext(slot)?)
+    }
+
+    /// Returns the exact root-space ancestor pose for `id` when `id` is a presented active or
+    /// resting node, or `None` when absent or unpresented.
+    #[inline]
+    #[doc(hidden)]
+    pub fn ancestor_pose(&self, id: NodeId) -> Option<AncestorPose> {
+        self.ancestor_pose_slot(self.slot_ref(id)?)
+    }
+
+    #[inline]
+    fn ancestor_pose_slot(&self, slot: SlotRef) -> Option<AncestorPose> {
+        match slot {
+            SlotRef::Active(a) => {
+                let n = &self.nodes[a];
+                if !n.last.is_presented() {
+                    return None;
+                }
+                let ar = &self.rests[a];
+                let anc_intent = n.last.cascaded_intent_bits();
+                let settled_stationary = self.is_active_pose_settled(a, n.id)
+                    && anc_intent == 0
+                    && ar.origin_x.to_bits() == ar.rest_x.to_bits()
+                    && ar.origin_y.to_bits() == ar.rest_y.to_bits()
+                    && ar.origin_x.is_finite()
+                    && ar.origin_y.is_finite();
+                Some(AncestorPose {
+                    origin: [ar.origin_x, ar.origin_y],
+                    rest: [ar.rest_x, ar.rest_y],
+                    anc_moving: ar.moving,
+                    anc_intent,
+                    settled_stationary,
+                    is_active: true,
+                    parent_id: n.id,
+                })
+            }
+            SlotRef::Resting(r) => {
+                let pose = self.resting_world_pose(r)?;
+                let rn = &self.resting.nodes[r];
+                let anc_intent = if rn.ancestor_presented() { pose.anc_parent_intent } else { 0 };
+                let settled_stationary = !pose.anc_moving
+                    && anc_intent == 0
+                    && pose.origin_x64.to_bits() == pose.rest_x64.to_bits()
+                    && pose.origin_y64.to_bits() == pose.rest_y64.to_bits()
+                    && pose.origin_x64.is_finite()
+                    && pose.origin_y64.is_finite();
+                Some(AncestorPose {
+                    origin: [pose.origin_x64, pose.origin_y64],
+                    rest: [pose.rest_x64, pose.rest_y64],
+                    anc_moving: pose.anc_moving,
+                    anc_intent,
+                    settled_stationary,
+                    is_active: false,
+                    parent_id: rn.id,
+                })
+            }
+        }
+    }
     /// Accumulates only the unquantized root-space `(origin_x64, origin_y64)` of a presented
     /// resting node, avoiding `Rest`/flag loads and `rest_x/y` math when only origin is needed.
     #[inline]
@@ -305,6 +384,12 @@ impl Scene {
         matches!(self.slot_ref(id), Some(SlotRef::Resting(_)))
     }
 
+    /// Direct-index [`Self::is_resting`] via an [`ExternalSlot`], skipping `SceneIndex`.
+    #[inline]
+    pub fn is_resting_by_slot(&self, slot: ExternalSlot) -> bool {
+        matches!(self.slot_ref_by_ext(slot), Some(SlotRef::Resting(_)))
+    }
+
     /// Top-down `O(1)` resting [`Presented`] lookup given the parent node's exact unquantized
     /// root-space `f64` origin `[origin_x64, origin_y64]`.
     ///
@@ -363,7 +448,36 @@ impl Scene {
         parent_origin_f64: [f64; 2],
         parent_anc_intent: u32,
     ) -> Option<(Presented, [f64; 2], u32)> {
-        match self.slot_ref(id)? {
+        self.presented_with_parent_origin_slot(self.slot_ref(id)?, parent_id, parent_origin_f64, parent_anc_intent)
+    }
+
+    /// Direct-index [`Self::presented_with_parent_origin`] via an [`ExternalSlot`], skipping `SceneIndex`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn presented_with_parent_origin_by_slot(
+        &self,
+        slot: ExternalSlot,
+        parent_id: Option<NodeId>,
+        parent_origin_f64: [f64; 2],
+        parent_anc_intent: u32,
+    ) -> Option<(Presented, [f64; 2], u32)> {
+        self.presented_with_parent_origin_slot(
+            self.slot_ref_by_ext(slot)?,
+            parent_id,
+            parent_origin_f64,
+            parent_anc_intent,
+        )
+    }
+
+    #[inline]
+    fn presented_with_parent_origin_slot(
+        &self,
+        slot: SlotRef,
+        parent_id: Option<NodeId>,
+        parent_origin_f64: [f64; 2],
+        parent_anc_intent: u32,
+    ) -> Option<(Presented, [f64; 2], u32)> {
+        match slot {
             SlotRef::Active(a) => self.presented_active_with_origin(a),
             SlotRef::Resting(r) => {
                 let rn = &self.resting.nodes[r];
@@ -449,7 +563,36 @@ impl Scene {
         parent_origin_f64: [f64; 2],
         parent_anc_intent: u32,
     ) -> Option<([f32; 4], [f64; 2], u32)> {
-        match self.slot_ref(id)? {
+        self.offscreen_rect_with_parent_origin_slot(self.slot_ref(id)?, parent_id, parent_origin_f64, parent_anc_intent)
+    }
+
+    /// Direct-index [`Self::offscreen_rect_with_parent_origin`] via an [`ExternalSlot`], skipping `SceneIndex`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn offscreen_rect_with_parent_origin_by_slot(
+        &self,
+        slot: ExternalSlot,
+        parent_id: Option<NodeId>,
+        parent_origin_f64: [f64; 2],
+        parent_anc_intent: u32,
+    ) -> Option<([f32; 4], [f64; 2], u32)> {
+        self.offscreen_rect_with_parent_origin_slot(
+            self.slot_ref_by_ext(slot)?,
+            parent_id,
+            parent_origin_f64,
+            parent_anc_intent,
+        )
+    }
+
+    #[inline]
+    fn offscreen_rect_with_parent_origin_slot(
+        &self,
+        slot: SlotRef,
+        parent_id: Option<NodeId>,
+        parent_origin_f64: [f64; 2],
+        parent_anc_intent: u32,
+    ) -> Option<([f32; 4], [f64; 2], u32)> {
+        match slot {
             SlotRef::Active(a) => self.offscreen_rect_active(a),
             SlotRef::Resting(r) => {
                 let rn = &self.resting.nodes[r];
@@ -523,7 +666,45 @@ impl Scene {
         parent_anc_intent: u32,
         parent_anc_moving: bool,
     ) -> Option<(RigidChildPose, [f64; 2], u32, bool)> {
-        match self.slot_ref(id)? {
+        self.rigid_child_pose_with_parent_origin_slot(
+            self.slot_ref(id)?,
+            parent_id,
+            parent_origin_f64,
+            parent_anc_intent,
+            parent_anc_moving,
+        )
+    }
+
+    /// Direct-index [`Self::rigid_child_pose_with_parent_origin`] via an [`ExternalSlot`], skipping `SceneIndex`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn rigid_child_pose_with_parent_origin_by_slot(
+        &self,
+        slot: ExternalSlot,
+        parent_id: Option<NodeId>,
+        parent_origin_f64: [f64; 2],
+        parent_anc_intent: u32,
+        parent_anc_moving: bool,
+    ) -> Option<(RigidChildPose, [f64; 2], u32, bool)> {
+        self.rigid_child_pose_with_parent_origin_slot(
+            self.slot_ref_by_ext(slot)?,
+            parent_id,
+            parent_origin_f64,
+            parent_anc_intent,
+            parent_anc_moving,
+        )
+    }
+
+    #[inline]
+    fn rigid_child_pose_with_parent_origin_slot(
+        &self,
+        slot: SlotRef,
+        parent_id: Option<NodeId>,
+        parent_origin_f64: [f64; 2],
+        parent_anc_intent: u32,
+        parent_anc_moving: bool,
+    ) -> Option<(RigidChildPose, [f64; 2], u32, bool)> {
+        match slot {
             SlotRef::Active(a) => self.rigid_child_pose_active(a),
             SlotRef::Resting(r) => {
                 let rn = &self.resting.nodes[r];
@@ -595,7 +776,29 @@ impl Scene {
         parent_id: Option<NodeId>,
         parent_origin_f64: [f64; 2],
     ) -> Option<(Presented, [f64; 2], [f32; 2])> {
-        match self.slot_ref(id)? {
+        self.presented_stationary_top_down_slot(self.slot_ref(id)?, parent_id, parent_origin_f64)
+    }
+
+    /// Direct-index [`Self::presented_stationary_top_down`] via an [`ExternalSlot`], skipping `SceneIndex`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn presented_stationary_top_down_by_slot(
+        &self,
+        slot: ExternalSlot,
+        parent_id: Option<NodeId>,
+        parent_origin_f64: [f64; 2],
+    ) -> Option<(Presented, [f64; 2], [f32; 2])> {
+        self.presented_stationary_top_down_slot(self.slot_ref_by_ext(slot)?, parent_id, parent_origin_f64)
+    }
+
+    #[inline]
+    fn presented_stationary_top_down_slot(
+        &self,
+        slot: SlotRef,
+        parent_id: Option<NodeId>,
+        parent_origin_f64: [f64; 2],
+    ) -> Option<(Presented, [f64; 2], [f32; 2])> {
+        match slot {
             SlotRef::Resting(r) => {
                 let rn = &self.resting.nodes[r];
                 if !self.resting.is_presented(rn) {
@@ -635,7 +838,7 @@ impl Scene {
                 Some((presented, [ox64, oy64], [disp.w, disp.h]))
             }
             SlotRef::Active(a) => {
-                if !self.is_active_pose_settled(a, id) {
+                if !self.is_active_pose_settled(a, self.nodes[a].id) {
                     return None;
                 }
                 let an = &self.nodes[a];

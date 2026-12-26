@@ -113,11 +113,11 @@ fn keyed_plain_reuse_resyncs_cursor_after_head_churn_and_swap() {
     let fresh_items = rt.state.items.clone();
     let mut fresh = Runtime::new(S { items: fresh_items }, view, (400.0, 800.0), Env::new(true, 1.0));
     fresh.frame(0.0);
-    assert_eq!(rt.core().tree.nodes.len(), fresh.core().tree.nodes.len());
-    for (idx, (a, b)) in rt.core().tree.nodes.iter().zip(fresh.core().tree.nodes.iter()).enumerate() {
+    assert_eq!(rt.core().tree.live_len(), fresh.core().tree.live_len());
+    for ((ia, a), (ib, b)) in rt.core().tree.walk_nodes().zip(fresh.core().tree.walk_nodes()) {
         assert_eq!(a.path, b.path);
         assert_eq!(rt.core().node_local_of(a), fresh.core().node_local_of(b), "local mismatch at {}", a.path);
-        assert_eq!(rt.core().node_target(idx), fresh.core().node_target(idx), "target mismatch at {}", a.path);
+        assert_eq!(rt.core().node_target(ia), fresh.core().node_target(ib), "target mismatch at {}", a.path);
     }
 }
 #[test]
@@ -222,17 +222,17 @@ fn assert_plain_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &
     assert_instances_parity(rt, fresh, label);
     assert_eq!(rt.a11y_json(), fresh.a11y_json(), "{label}: a11y_json mismatch");
     let (a, b) = (rt.core(), fresh.core());
-    assert_eq!(a.tree.nodes.len(), b.tree.nodes.len(), "{label}: node count mismatch");
-    for (idx, (na, nb)) in a.tree.nodes.iter().zip(&b.tree.nodes).enumerate() {
+    assert_eq!(a.tree.live_len(), b.tree.live_len(), "{label}: node count mismatch");
+    for (idx, ((ia, na), (ib, nb))) in a.tree.walk_nodes().zip(b.tree.walk_nodes()).enumerate() {
         assert_eq!(na.path, nb.path, "{label}: path mismatch at {idx}");
-        let (la, lb) = (a.node_local(idx), b.node_local(idx));
+        let (la, lb) = (a.node_local(ia), b.node_local(ib));
         assert_eq!(la.x.to_bits(), lb.x.to_bits(), "{label}: local.x at {}", na.path);
         assert_eq!(la.y.to_bits(), lb.y.to_bits(), "{label}: local.y at {}", na.path);
         assert_eq!(la.w.to_bits(), lb.w.to_bits(), "{label}: local.w at {}", na.path);
         assert_eq!(la.h.to_bits(), lb.h.to_bits(), "{label}: local.h at {}", na.path);
         assert_eq!(
-            a.node_target(idx).map(f32::to_bits),
-            b.node_target(idx).map(f32::to_bits),
+            a.node_target(ia).map(f32::to_bits),
+            b.node_target(ib).map(f32::to_bits),
             "{label}: target at {}",
             na.path
         );
@@ -245,8 +245,8 @@ fn assert_plain_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &
     }
     assert_eq!(a.hit.hits.len(), b.hit.hits.len(), "{label}: hit len mismatch");
     for (idx, ((ida, ra), (idb, rb))) in a.hit.hits.iter().zip(&b.hit.hits).enumerate() {
-        let pa = a.tree.node_index.get(ida).map(|&i| a.tree.nodes[i].path.as_str());
-        let pb = b.tree.node_index.get(idb).map(|&i| b.tree.nodes[i].path.as_str());
+        let pa = a.tree.node_index.get(ida).map(|i| a.tree.node(i).path.as_str());
+        let pb = b.tree.node_index.get(idb).map(|i| b.tree.node(i).path.as_str());
         assert_eq!(pa, pb, "{label}: hit path at {idx}");
         assert_eq!(ra.map(f32::to_bits), rb.map(f32::to_bits), "{label}: hit rect at {idx}");
     }
@@ -254,9 +254,7 @@ fn assert_plain_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &
 
 #[test]
 fn shared_handlers_reuse_coalesce_and_reject_capturing_closures() {
-    use super::super::{
-        plain_slot_coalesced_merges, plain_slot_reuse_hits, reset_plain_slot_reuse_hits,
-    };
+    use super::super::{plain_slot_reuse_hits, reset_plain_slot_reuse_hits};
     use crate::{Color, LayoutHandler, TxHandler, el};
 
     #[derive(Clone)]
@@ -318,12 +316,14 @@ fn shared_handlers_reuse_coalesce_and_reject_capturing_closures() {
     assert!(rt.state.drawn_count >= 4, "initial on_drawn_layout must fire");
 
     let idx_of = |rt: &Runtime<S>, k: &str| {
-        rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap()
+        rt.core().tree.find_slot(|n| n.key.as_deref() == Some(k)).unwrap()
     };
-    let b0_idx = idx_of(&rt, "b-0");
+    let b_slots: Vec<usize> = (0..4).map(|i| idx_of(&rt, &format!("b-{i}"))).collect();
+    let b0_idx = b_slots[0];
     let cap_idx = idx_of(&rt, "cap");
+    let ptr_before = rt.core().tree.storage_ptr();
 
-    // 1. Measure steady update: b-0..b-3 reuse & coalesce into one span; capturing `cap` misses.
+    // 1. Measure steady update: b-0..b-3 reuse in place out of CommitDelta; capturing `cap` misses.
     reset_plain_slot_reuse_hits();
     rt.update(|s, tx| {
         tx.instant();
@@ -333,32 +333,33 @@ fn shared_handlers_reuse_coalesce_and_reject_capturing_closures() {
     let tx = rt.transaction();
     let measured = rt.measure(&tx);
     assert_eq!(plain_slot_reuse_hits(), 4, "only the 4 shared-handler siblings should reuse");
-    assert_eq!(plain_slot_coalesced_merges(), 3, "4 contiguous keyed interactive siblings coalesce");
+    assert_eq!(rt.core().tree.storage_ptr(), ptr_before, "in-place plain reuse must keep storage_ptr");
+    for &s in &b_slots {
+        assert!(
+            !measured.delta.updated.contains(&s) && !measured.delta.inserted.contains(&s),
+            "reused shared-handler slot {s} must stay out of CommitDelta"
+        );
+    }
     assert!(
-        measured.memo_reused.iter().any(|sp| {
-            sp.same_path && sp.moved && sp.new_start == b0_idx && sp.old_start == b0_idx && sp.len == 4
-        }),
-        "expected one coalesced span covering b-0..b-3, got {:?}",
-        measured.memo_reused.iter().map(|s| (s.new_start, s.len, s.same_path, s.moved)).collect::<Vec<_>>()
+        measured.delta.updated.contains(&cap_idx) || measured.delta.inserted.contains(&cap_idx),
+        "capturing closure node must rebuild into CommitDelta"
     );
     assert!(
-        !measured
-            .memo_reused
-            .iter()
-            .any(|sp| (sp.new_start..sp.new_start + sp.len).contains(&cap_idx)),
-        "capturing closure node must not enter a ReusedSpan"
-    );
-    assert!(rt.core().tree.nodes[b0_idx].is_moved_stub());
-
-    // 2. Roll back via discard_measured and confirm handlers return intact without stubs.
-    rt.core_mut().discard_measured(measured);
-    assert!(rt.core().tree.nodes.iter().all(|n| !n.is_moved_stub()));
-    assert!(
-        rt.core().tree.nodes[b0_idx]
+        rt.core().tree.node(b0_idx)
             .handlers
             .get()
             .is_some_and(|h| h.on_press.is_some() && h.on_hover.is_some() && h.on_drawn_layout.is_some()),
-        "discard_measured must restore handlers on moved plain nodes"
+        "in-place plain-reused node keeps handlers without moved stubs"
+    );
+
+    // 2. Roll back via discard_measured and confirm handlers remain intact.
+    rt.core_mut().discard_measured(measured);
+    assert!(
+        rt.core().tree.node(b0_idx)
+            .handlers
+            .get()
+            .is_some_and(|h| h.on_press.is_some() && h.on_hover.is_some() && h.on_drawn_layout.is_some()),
+        "discard_measured must keep handlers intact on plain nodes"
     );
 
     // 3. Commit a real rebuild, check parity, and verify shared + updated capturing handlers fire.
@@ -369,7 +370,7 @@ fn shared_handlers_reuse_coalesce_and_reject_capturing_closures() {
     });
     rt.frame(1.0 / 60.0);
     assert_eq!(plain_slot_reuse_hits(), 4);
-    assert_eq!(plain_slot_coalesced_merges(), 3);
+    assert_eq!(rt.core().tree.storage_ptr(), ptr_before);
 
     let mut fresh = Runtime::new(rt.state.clone(), view, (320.0, 120.0), env);
     fresh.frame(0.0);
@@ -404,9 +405,7 @@ fn shared_handlers_reuse_coalesce_and_reject_capturing_closures() {
 
 #[test]
 fn modal_nodes_stay_excluded_including_cloned_templates() {
-    use super::super::{
-        plain_slot_coalesced_merges, plain_slot_reuse_hits, reset_plain_slot_reuse_hits,
-    };
+    use super::super::{plain_slot_reuse_hits, reset_plain_slot_reuse_hits};
     use crate::{TxHandler, el};
 
     #[derive(Clone)]
@@ -435,10 +434,12 @@ fn modal_nodes_stay_excluded_including_cloned_templates() {
     rt.frame(0.0);
 
     let idx_of = |rt: &Runtime<S>, k: &str| {
-        rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap()
+        rt.core().tree.find_slot(|n| n.key.as_deref() == Some(k)).unwrap()
     };
     let fresh_idx = idx_of(&rt, "modal-fresh");
     let cloned_idx = idx_of(&rt, "modal-cloned");
+    let plain_idx = idx_of(&rt, "plain-btn");
+    let ptr_before = rt.core().tree.storage_ptr();
 
     reset_plain_slot_reuse_hits();
     rt.update(|s, tx| {
@@ -448,11 +449,12 @@ fn modal_nodes_stay_excluded_including_cloned_templates() {
     let tx = rt.transaction();
     let measured = rt.measure(&tx);
     assert_eq!(plain_slot_reuse_hits(), 1, "only plain-btn may reuse; modal nodes stay excluded");
-    assert_eq!(plain_slot_coalesced_merges(), 0);
+    assert_eq!(rt.core().tree.storage_ptr(), ptr_before);
+    assert!(!measured.delta.updated.contains(&plain_idx) && !measured.delta.inserted.contains(&plain_idx));
     for (label, idx) in [("modal-fresh", fresh_idx), ("modal-cloned", cloned_idx)] {
         assert!(
-            !measured.memo_reused.iter().any(|sp| (sp.new_start..sp.new_start + sp.len).contains(&idx)),
-            "{label} must never be placed in a ReusedSpan"
+            measured.delta.updated.contains(&idx) || measured.delta.inserted.contains(&idx),
+            "{label} must rebuild into CommitDelta instead of plain reuse"
         );
     }
     rt.core_mut().discard_measured(measured);
@@ -543,9 +545,18 @@ fn small_container_with_nested_and_memo_child_coalesces_and_rolls_back() {
     rt.set_paint_keep_strict(true);
     rt.frame(0.0);
     let builds0 = rt.core().commit.memo_builds();
-    let card_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("card")).unwrap();
+    let card_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("card")).unwrap();
+    let wrap_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("memo-only-wrap")).unwrap();
+    let tick_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("tick")).unwrap();
+    let reused_slots: Vec<usize> = rt
+        .core()
+        .tree
+        .walk_present_from(card_idx)
+        .chain(rt.core().tree.walk_present_from(wrap_idx))
+        .collect();
+    let ptr_before = rt.core().tree.storage_ptr();
 
-    // 1. Steady tick: `card` (6 nodes) + `memo-only-wrap` (3 nodes) coalesce into one ReusedSpan (9).
+    // 1. Steady tick: `card` and `memo-only-wrap` subtrees reuse in place out of CommitDelta.
     reset_plain_slot_reuse_hits();
     rt.update(|s, tx| {
         tx.instant();
@@ -553,15 +564,16 @@ fn small_container_with_nested_and_memo_child_coalesces_and_rolls_back() {
     });
     let tx = rt.transaction();
     let measured = rt.measure(&tx);
-    assert!(
-        measured.memo_reused.iter().any(|sp| {
-            sp.same_path && sp.moved && sp.new_start == card_idx && sp.old_start == card_idx && sp.len == 9
-        }),
-        "expected card + memo-only-wrap coalesced into one 9-node ReusedSpan, got {:?}",
-        measured.memo_reused.iter().map(|s| (s.new_start, s.old_start, s.len, s.same_path, s.moved)).collect::<Vec<_>>()
-    );
+    assert_eq!(plain_slot_reuse_hits(), 4);
+    assert_eq!(rt.core().tree.storage_ptr(), ptr_before);
+    for &s in &reused_slots {
+        assert!(
+            !measured.delta.updated.contains(&s) && !measured.delta.inserted.contains(&s),
+            "reused slot {s} must stay out of CommitDelta"
+        );
+    }
+    assert!(measured.delta.updated.contains(&tick_idx) || measured.delta.inserted.contains(&tick_idx));
     rt.core_mut().discard_measured(measured);
-    assert!(rt.core().tree.nodes.iter().all(|n| !n.is_moved_stub()));
 
     // 2. Commit steady rebuild and verify handlers + memo reuse count.
     reset_plain_slot_reuse_hits();
@@ -631,8 +643,7 @@ fn find_node_by_key<'a, S: 'static>(
 ) -> &'a crate::runtime::types::Node {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key}"))
 }
@@ -754,7 +765,7 @@ fn deferred_offscreen_dirty_text_patches_in_place_and_matches_fresh_on_scroll() 
     assert_eq!(m80_l.y.to_bits(), r80_l.y.to_bits());
     assert_eq!(m80_l.w.to_bits(), r80_l.w.to_bits());
     assert_eq!(m80_l.h.to_bits(), r80_l.h.to_bits());
-    assert_eq!(rt.node_target(rt.tree.nodes.iter().position(|n| std::ptr::eq(n, m80_vis)).unwrap()).map(f32::to_bits), reference.node_target(reference.tree.nodes.iter().position(|n| std::ptr::eq(n, r80_vis)).unwrap()).map(f32::to_bits));
+    assert_eq!(rt.node_target(rt.tree.find_slot(|n| std::ptr::eq(n, m80_vis)).unwrap()).map(f32::to_bits), reference.node_target(reference.tree.find_slot(|n| std::ptr::eq(n, r80_vis)).unwrap()).map(f32::to_bits));
     assert_instances_parity(&rt, &reference, "scrolled-to-row-80-vs-ref");
 
     // Compare settled output against a brand-new Runtime built directly at the final state.
@@ -929,7 +940,7 @@ fn deferred_offscreen_text_patch_aba_clears_leaf_hash() {
     let (m_a, r_a) = (find_node_by_key(&rt, "meta-2"), find_node_by_key(&reference, "meta-2"));
     assert_eq!(rt.geom().w(m_a).to_bits(), a_w.to_bits());
     assert_eq!(rt.geom().w(m_a).to_bits(), reference.geom().w(r_a).to_bits());
-    assert_eq!(rt.node_target(rt.tree.nodes.iter().position(|n| std::ptr::eq(n, m_a)).unwrap()).map(f32::to_bits), reference.node_target(reference.tree.nodes.iter().position(|n| std::ptr::eq(n, r_a)).unwrap()).map(f32::to_bits));
+    assert_eq!(rt.node_target(rt.tree.find_slot(|n| std::ptr::eq(n, m_a)).unwrap()).map(f32::to_bits), reference.node_target(reference.tree.find_slot(|n| std::ptr::eq(n, r_a)).unwrap()).map(f32::to_bits));
     assert_eq!(rt.core().commit.layout.measure_hash(id.0), a_hash);
     assert_instances_parity(&rt, &reference, "aba-visible-A");
 }
@@ -975,13 +986,12 @@ fn deferred_offscreen_text_patch_child_memo_gate_and_discard_rollback() {
         let measured = rt.measure(&tx);
         assert_eq!(plain_slot_defer_patch_hits(), 1);
         assert_eq!(measured.layout.measure_hash(id.0), Some(Some(0)));
-        assert_eq!(measured.nodes.iter().find(|n| n.id == id).unwrap().text_spec().unwrap().content_str(), "new");
+        assert_eq!(rt.core().tree.iter_nodes().find(|n| n.id == id).unwrap().text_spec().unwrap().content_str(), "new");
         if unscroll {
-            let ms = measured.nodes.iter().find(|n| n.key.as_deref() == Some("sib-80")).unwrap();
+            let ms = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("sib-80")).unwrap();
             assert!(!ms.deferred_offscreen() && ms.text_layout().is_some());
         }
         rt.core_mut().discard_measured(measured);
-        assert!(rt.core().tree.nodes.iter().all(|n| !n.is_moved_stub()));
         let (rl, rs) = (find_node_by_key(&rt, "leaf-80"), find_node_by_key(&rt, "sib-80"));
         assert_eq!((rl.text_spec().unwrap().content_str(), rl.text_epoch(), rl.epoch()), ("old", old_te, old_ne));
         assert!(rl.deferred_offscreen() && rl.text_layout().is_none() && rs.deferred_offscreen() && rs.text_layout().is_none());
@@ -992,8 +1002,8 @@ fn deferred_offscreen_text_patch_child_memo_gate_and_discard_rollback() {
     // Child-level memo rooted strictly inside a row disables deferred patching via interval overlap.
     rt.update(|s, tx| { s.label = "old"; s.unscroll = false; s.child_memo = true; tx.instant(); });
     rt.frame(1.0 / 60.0);
-    let r50_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("r50")).unwrap();
-    assert!(rt.core().commit.memo_reuse.flattened.values().any(|f| rt.core().tree.nodes[f.start].parent() == Some(r50_idx)));
+    let r50_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("r50")).unwrap();
+    assert!(rt.core().commit.memo_reuse.flattened.values().any(|f| rt.core().tree.node(f.root_slot).parent() == Some(r50_idx)));
     reset_plain_slot_reuse_hits();
     rt.update(|s, tx| { s.label = "new"; tx.instant(); });
     rt.frame(2.0 / 60.0);

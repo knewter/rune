@@ -17,6 +17,9 @@ pub mod a11y;
 #[cfg(not(any(feature = "a11y-tree", test)))]
 #[path = "a11y_stub.rs"]
 pub mod a11y;
+#[doc(hidden)]
+#[allow(dead_code)]
+pub mod dirty;
 pub mod runtime;
 
 #[doc(hidden)]
@@ -28,9 +31,8 @@ pub use a11y::{A11yAuditOptions, A11yAuditRule, A11yIssue, AccessibilityLink};
 /// inherent `impl` blocks on foreign types.
 #[doc(hidden)]
 pub mod a11y_ext {
-    use rune_runtime::runtime::memo_reuse::A11yReusedSpan;
     use rune_runtime::runtime::semantic::{A11yTreeSlot, SemanticHost, SemanticView};
-    use rune_runtime::runtime::{HostState, Node};
+    use rune_runtime::runtime::HostState;
 
     use crate::a11y::tree::A11yTree;
 
@@ -74,11 +76,6 @@ pub mod a11y_ext {
         fn a11y_mut(&mut self) -> Option<&mut A11yTree>;
         #[doc(hidden)]
         fn a11y_or_insert(&mut self) -> &mut A11yTree;
-        #[doc(hidden)]
-        fn with_stamp_slices<R>(
-            &mut self,
-            f: impl FnOnce(&[Node], &[[f32; 4]], &[f32], &[A11yReusedSpan], &mut A11yTree) -> R,
-        ) -> Option<R>;
     }
 
     impl SemanticHostA11yExt for SemanticHost<'_> {
@@ -100,23 +97,6 @@ pub mod a11y_ext {
                 .as_any_mut()
                 .downcast_mut::<A11yTree>()
                 .expect("HostState::a11y slot must hold A11yTree")
-        }
-
-        #[inline(always)]
-        fn with_stamp_slices<R>(
-            &mut self,
-            f: impl FnOnce(&[Node], &[[f32; 4]], &[f32], &[A11yReusedSpan], &mut A11yTree) -> R,
-        ) -> Option<R> {
-            self.with_stamp_slot_slices(
-                |nodes, drawn, drawn_scale, a11y_reused, nodes_gen, slot| {
-                    let tree = slot
-                        .as_any_mut()
-                        .downcast_mut::<A11yTree>()
-                        .expect("HostState::a11y slot must hold A11yTree");
-                    let reused = a11y_reused.spans_for(tree.prev_walk_nodes_gen(), nodes_gen);
-                    f(nodes, drawn, drawn_scale, reused, tree)
-                },
-            )
         }
     }
 
@@ -144,12 +124,9 @@ pub use runtime::web::ext as web_ext;
 #[cfg(any(feature = "a11y-tree", test))]
 mod a11y_bootstrap {
     #[cfg(any(
-        not(target_arch = "wasm32"),
-        feature = "accessibility",
-        feature = "headless",
-        feature = "devtools",
-        feature = "tooling",
-        any(test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        test,
+        feature = "test-helpers",
     ))]
     use rune_motion::NodeId;
     use rune_runtime::runtime::hooks::grid::{
@@ -157,12 +134,9 @@ mod a11y_bootstrap {
     };
     use rune_runtime::runtime::semantic::SemanticView;
     #[cfg(any(
-        not(target_arch = "wasm32"),
-        feature = "accessibility",
-        feature = "headless",
-        feature = "devtools",
-        feature = "tooling",
-        any(test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        test,
+        feature = "test-helpers",
     ))]
     use rune_runtime::runtime::semantic::hooks::{
         A11yNodeId, ANNOUNCER, ROOT, TOOLTIP, covered, split_id,
@@ -254,12 +228,9 @@ mod a11y_bootstrap {
     }
 
     #[cfg(any(
-        not(target_arch = "wasm32"),
-        feature = "accessibility",
-        feature = "headless",
-        feature = "devtools",
-        feature = "tooling",
-        any(test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        test,
+        feature = "test-helpers",
     ))]
     fn resolve_target_node_id_impl(ak_id: A11yNodeId) -> Option<NodeId> {
         if ak_id == ROOT || ak_id == TOOLTIP || ak_id == ANNOUNCER {
@@ -275,23 +246,18 @@ mod a11y_bootstrap {
         #[cfg(feature = "text-edit")]
         rune_runtime::runtime::hooks::edit::register_edit_a11y_bootstrap(install_edit_a11y_hooks);
         register_grid_a11y_bootstrap(install_grid_a11y_hooks);
-        // Whenever `a11y-tree` is enabled (including `wasm32` without native `accessibility`),
-        // keep platform-free tree snapshots, JSON serialization (when `json` is enabled), audits,
-        // semantic actions, and web DOM mirror hooks active. Only native OS-adapter activation,
-        // incremental sync/pacing, covered-window pacing, and iOS text-line slots stay at
-        // `DEFAULT_A11Y` on lean `wasm32` so LTO can dead-strip them; disabling `a11y-tree` skips
-        // this entire module and falls back to `DEFAULT_A11Y`.
+        // Whenever `a11y-tree` is enabled, keep platform-free tree snapshots, JSON serialization
+        // (when `json` is enabled), audits, semantic actions, and web DOM mirror hooks active.
+        // Native OS-adapter activation, incremental sync/pacing, covered-window pacing, and iOS
+        // text-line slots stay at `DEFAULT_A11Y` on browser `wasm32-unknown-unknown` (outside
+        // `test` and `test-helpers`, even when `accessibility`, `headless`, `devtools`, or
+        // `tooling` is enabled) so LTO can dead-strip them; disabling `a11y-tree` skips this
+        // entire module and falls back to `DEFAULT_A11Y`.
         #[cfg_attr(
             all(
                 target_arch = "wasm32",
-                not(any(
-                    feature = "accessibility",
-                    feature = "headless",
-                    feature = "devtools",
-                    feature = "tooling",
-                    test,
-                    feature = "test-helpers",
-                )),
+                target_os = "unknown",
+                not(any(test, feature = "test-helpers")),
             ),
             allow(unused_mut)
         )]
@@ -341,12 +307,9 @@ mod a11y_bootstrap {
             ..DEFAULT_A11Y
         };
         #[cfg(any(
-            not(target_arch = "wasm32"),
-            feature = "accessibility",
-            feature = "headless",
-            feature = "devtools",
-            feature = "tooling",
-            any(test, feature = "test-helpers"),
+            not(all(target_arch = "wasm32", target_os = "unknown")),
+            test,
+            feature = "test-helpers",
         ))]
         {
             hooks.activate = crate::a11y::tree::activate;
@@ -409,7 +372,14 @@ pub fn register_a11y_hooks() {
 /// safe to invoke from pre-main native constructors.
 #[doc(hidden)]
 pub fn register_web_hooks() {
-    #[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
+    #[cfg(any(
+        all(
+            not(all(target_arch = "wasm32", target_os = "unknown")),
+            feature = "static-html-snapshot",
+        ),
+        test,
+        feature = "test-helpers",
+    ))]
     rune_runtime::runtime::web::hooks::register_static_html_snapshot_bootstrap(
         runtime::web::export::snapshot::register_static_html_snapshot_hook,
     );

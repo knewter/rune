@@ -10,20 +10,20 @@ use crate::{
 const DT: f64 = 1.0 / 60.0;
 
 fn assert_layout_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, label: &str) {
-    let iso_nodes = &rt_iso.core().tree.nodes;
-    let full_nodes = &rt_full.core().tree.nodes;
+    let iso_tree = &rt_iso.core().tree;
+    let full_tree = &rt_full.core().tree;
     assert_eq!(
-        iso_nodes.len(),
-        full_nodes.len(),
+        iso_tree.live_len(),
+        full_tree.live_len(),
         "{label}: node count mismatch"
     );
-    for (i, (a, b)) in iso_nodes.iter().zip(full_nodes.iter()).enumerate() {
+    for (i, ((ia, a), (ib, b))) in iso_tree.walk_nodes().zip(full_tree.walk_nodes()).enumerate() {
         assert_eq!(
             a.path.as_str(),
             b.path.as_str(),
             "{label}: path mismatch at {i}"
         );
-        let (la, lb) = (rt_iso.node_local(i), rt_full.node_local(i));
+        let (la, lb) = (rt_iso.node_local(ia), rt_full.node_local(ib));
         assert_eq!(
             [la.x.to_bits(), la.y.to_bits(), la.w.to_bits(), la.h.to_bits()],
             [lb.x.to_bits(), lb.y.to_bits(), lb.w.to_bits(), lb.h.to_bits()],
@@ -32,7 +32,7 @@ fn assert_layout_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, l
             la,
             lb,
         );
-        let (ta, tb) = (rt_iso.node_target(i), rt_full.node_target(i));
+        let (ta, tb) = (rt_iso.node_target(ia), rt_full.node_target(ib));
         assert_eq!(
             ta.map(f32::to_bits),
             tb.map(f32::to_bits),
@@ -136,7 +136,7 @@ fn composer_w_full_auto_height_uses_subtree_layout_and_fails_closed_on_wrap() {
             rt_iso.stats.layout_nodes > 0 && rt_iso.stats.layout_nodes <= 24,
             "expected subtree-only layout, got {} of {}",
             rt_iso.stats.layout_nodes,
-            rt_iso.core().tree.nodes.len(),
+            rt_iso.core().tree.live_len(),
         );
     }
     assert_layout_parity(&rt_iso, &rt_full, "composer same-line insert");
@@ -223,12 +223,11 @@ fn unrelated_clamped_anchored_fit_allows_retained_subtree_and_dependent_anchor_f
     let pop_idx = |rt: &Runtime<State>| {
         rt.core()
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some("pop"))
+            .find_slot(|n| n.key.as_deref() == Some("pop"))
             .unwrap()
     };
     let old_pop = pop_idx(&rt_iso);
+    let old_pop_dfs = rt_iso.core().tree.walk_present().position(|s| s == old_pop).unwrap();
     assert!(
         rt_iso
             .core()
@@ -258,7 +257,9 @@ fn unrelated_clamped_anchored_fit_allows_retained_subtree_and_dependent_anchor_f
         assert!(rt_iso.stats.layout_nodes > 0 && rt_iso.stats.layout_nodes <= 32);
     }
     let new_pop = pop_idx(&rt_iso);
-    assert_eq!(new_pop, old_pop + 4);
+    assert_eq!(new_pop, old_pop, "stable SlotId keeps pop at its slot across retained splice");
+    let new_pop_dfs = rt_iso.core().tree.walk_present().position(|s| s == new_pop).unwrap();
+    assert_eq!(new_pop_dfs, old_pop_dfs + 4, "retained splice inserts 4 nodes ahead of pop in DFS order");
     assert!(
         rt_iso
             .core()
@@ -374,11 +375,11 @@ fn clamped_anchored_fit_refit_replaces_only_overlay_subtree() {
     });
     rt.frame(DT);
 
-    let total = rt.core().tree.nodes.len();
+    let total = rt.core().tree.live_len();
     assert_eq!(rt.stats.layout_placed_nodes, total + 3);
-    let idx_of = |k: &str| rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap();
+    let idx_of = |k: &str| rt.core().tree.find_slot(|n| n.key.as_deref() == Some(k)).unwrap();
     let (mi, i0i, i1i) = (idx_of("menu"), idx_of("i0"), idx_of("i1"));
-    let (mw, mh) = rt.node_size(&rt.core().tree.nodes[mi]); assert!(mw <= 240.0 && mh <= 160.0);
+    let (mw, mh) = rt.node_size(rt.core().tree.node(mi)); assert!(mw <= 240.0 && mh <= 160.0);
     let (mt, t0, t1) = (rt.node_target(mi), rt.node_target(i0i), rt.node_target(i1i));
     assert_eq!(t0[0], mt[0]);
     assert_eq!(t0[1], mt[1]);
@@ -472,27 +473,25 @@ fn stretch_height_child_inside_auto_height_retained_host_matches_root_solve() {
                 rt_iso.stats.layout_nodes > 0 && rt_iso.stats.layout_nodes <= 16,
                 "{label}: expected two-pass subtree solve, got {} of {}",
                 rt_iso.stats.layout_nodes,
-                rt_iso.core().tree.nodes.len(),
+                rt_iso.core().tree.live_len(),
             );
         } else {
             assert_eq!(
                 rt_iso.stats.layout_nodes,
-                rt_iso.core().tree.nodes.len(),
+                rt_iso.core().tree.live_len(),
                 "{label}: auto-height parent must fail closed to full root solve",
             );
         }
         let st_iso = rt_iso
             .core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some("st"))
             .unwrap();
         let st_full = rt_full
             .core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some("st"))
             .unwrap();
         assert_eq!(

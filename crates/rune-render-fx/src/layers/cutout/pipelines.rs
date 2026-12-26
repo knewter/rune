@@ -7,6 +7,8 @@ use std::num::NonZeroU64;
 use super::{InlineCutoutDraw, InlineCutoutUniforms, source};
 use crate::{Blend, blend_state, metallib, pipelines::cache};
 
+const INITIAL_CAPACITY: usize = 32;
+
 /// Group 1 bind-group layout entries for inline leaf cutouts.
 pub const fn bind_entries() -> [rune_gpu::BindGroupLayoutEntry; 1] {
     [rune_gpu::BindGroupLayoutEntry {
@@ -117,6 +119,9 @@ pub struct InlineCutoutPipelines {
     uniforms: rune_staging::OwnedBuffer,
     pub bind_group: rune_gpu::BindGroup,
     upload_meta: crate::layers::descriptor::SlotMeta,
+    shrink_pending: bool,
+    #[cfg(feature = "media")]
+    pub(super) media_before: Vec<u32>,
 }
 
 impl InlineCutoutPipelines {
@@ -146,7 +151,7 @@ impl InlineCutoutPipelines {
         });
         let align = device.limits().min_uniform_buffer_offset_alignment.max(1);
         let stride = (size_of::<InlineCutoutUniforms>() as u32).next_multiple_of(align);
-        let capacity = 32;
+        let capacity = INITIAL_CAPACITY;
         let (uniforms, bind_group) = make_uniform_slab(device, &cutout_layout, stride, capacity);
         Self {
             uber_key,
@@ -163,6 +168,9 @@ impl InlineCutoutPipelines {
             uniforms,
             bind_group,
             upload_meta: crate::layers::descriptor::SlotMeta::new(),
+            shrink_pending: false,
+            #[cfg(feature = "media")]
+            media_before: Vec::new(),
         }
     }
 
@@ -296,18 +304,49 @@ impl InlineCutoutPipelines {
         ctx: crate::layers::descriptor::DescriptorCtx,
         commit: &mut crate::layers::descriptor::DescriptorCommit,
     ) {
+        self.upload_with_shrink(device, staging, draws, ctx, commit, true);
+    }
+
+    pub(crate) fn upload_with_shrink(
+        &mut self,
+        device: &rune_gpu::Device,
+        staging: &rune_staging::Staging,
+        draws: &[InlineCutoutDraw],
+        ctx: crate::layers::descriptor::DescriptorCtx,
+        commit: &mut crate::layers::descriptor::DescriptorCommit,
+        allow_shrink: bool,
+    ) {
         if draws.is_empty() {
             return;
         }
-        if draws.len() > self.capacity {
-            let new_cap = draws.len().next_power_of_two().max(32);
-            let (uniforms, bind_group) =
-                make_uniform_slab(device, &self.cutout_layout, self.stride, new_cap);
-            self.uniforms = uniforms;
-            self.bind_group = bind_group;
-            self.capacity = new_cap;
-            self.upload_meta.on_new_buffer();
-            self.upload_meta.reset();
+        let target = if draws.len() > self.capacity {
+            draws.len().next_power_of_two().max(INITIAL_CAPACITY)
+        } else if !allow_shrink || ctx.device_lost {
+            if !allow_shrink {
+                self.mark_shrink_pending();
+            }
+            self.capacity
+        } else if self.shrink_pending {
+            crate::backdrop_blur::plan::pending_uniform_slab_capacity(
+                draws.len(),
+                self.capacity,
+                INITIAL_CAPACITY,
+            )
+        } else {
+            crate::backdrop_blur::plan::shrink_uniform_slab_capacity(
+                draws.len(),
+                self.capacity,
+                INITIAL_CAPACITY,
+            )
+        };
+        let keep_pending = self.shrink_pending && !allow_shrink && target > self.capacity;
+        if target != self.capacity {
+            self.replace_slab(device, target);
+            if keep_pending {
+                self.shrink_pending = true;
+            }
+        } else if allow_shrink && !ctx.device_lost {
+            self.shrink_pending = false;
         }
         for (idx, draw) in draws.iter().enumerate() {
             let u = draw.to_uniforms();
@@ -331,7 +370,47 @@ impl InlineCutoutPipelines {
     }
 
     #[inline]
+    pub(crate) fn is_oversized(&self) -> bool {
+        self.capacity > INITIAL_CAPACITY
+    }
+
+    #[inline]
+    pub(crate) fn mark_shrink_pending(&mut self) {
+        if self.capacity > INITIAL_CAPACITY {
+            self.shrink_pending = true;
+        }
+    }
+
+    fn replace_slab(&mut self, device: &rune_gpu::Device, new_cap: usize) {
+        let (uniforms, bind_group) =
+            make_uniform_slab(device, &self.cutout_layout, self.stride, new_cap);
+        self.uniforms = uniforms;
+        self.bind_group = bind_group;
+        self.capacity = new_cap;
+        self.shrink_pending = false;
+        self.upload_meta.on_new_buffer();
+        self.upload_meta.reset();
+    }
+
+    pub(crate) fn shrink_to_initial(&mut self, device: &rune_gpu::Device) {
+        #[cfg(feature = "media")]
+        crate::layers::drop_shadow::clear_media_before(&mut self.media_before);
+        if self.capacity <= INITIAL_CAPACITY {
+            self.shrink_pending = false;
+            return;
+        }
+        self.replace_slab(device, INITIAL_CAPACITY);
+    }
+
+    #[inline]
     pub fn dynamic_offset(&self, idx: usize) -> u32 {
         (idx as u32) * self.stride
     }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn capacity(&self) -> usize { self.capacity }
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn shrink_pending(&self) -> bool { self.shrink_pending }
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn uniform_handle(&self) -> rune_gpu::Buffer { self.uniforms.clone_handle() }
 }

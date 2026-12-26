@@ -195,10 +195,11 @@ impl MarkdownStyle {
         /// (off by default: they align to the column's start edge). Does nothing without a
         /// `prose_width`. Under [`Self::table_full_width`]`(true)` a table narrower than the prose
         /// width keeps the prose width, so it lines up with the paragraphs above and below; under the
-        /// default `table_full_width(false)` it is as wide as its content and centred. Either way, a
-        /// table wider than the prose width widens its columns toward the full column and breaks out
-        /// evenly on both sides, scrolling with [`Self::table_fade`] only when even its narrowest
-        /// columns do not fit. Only top-level tables centre or break out: one in a quote or list stays
+        /// default `table_full_width(false)` it is as wide as its content and, with a known
+        /// [`Self::text_width`], starts at the prose width's start edge. Either way, a table wider
+        /// than the prose width widens its columns toward the full column and breaks out evenly on
+        /// both sides, scrolling with [`Self::table_fade`] only when even its narrowest columns do
+        /// not fit. Only top-level tables centre or break out: one in a quote or list stays
         /// at its indent, inside the measure that caps the quote or list.
         ///
         /// ```no_run
@@ -206,6 +207,28 @@ impl MarkdownStyle {
         /// let _s = MarkdownStyle::neutral(false).prose_width(696.0).prose_center(true);
         /// ```
         [set] prose_center(on: bool) => prose_center;
+        /// Under [`Self::prose_center`], caps paragraphs, headings, lists and quotes at `points` wide
+        /// from the start edge of the centred [`Self::prose_width`], while other top-level blocks keep
+        /// using the whole `prose_width`. Blocks inside a list or quote stay inside `points`. Does
+        /// nothing without `prose_center` and `prose_width`, or when it is wider than `prose_width`.
+        /// Non-finite or non-positive values clear the cap (off by default).
+        ///
+        /// ```no_run
+        /// # use rune_kit_core::MarkdownStyle;
+        /// let _s = MarkdownStyle::neutral(false).prose_width(696.0).prose_center(true).prose_text_width(560.0);
+        /// ```
+        [pos] prose_text_width(points: f32) => prose_text_width;
+        /// Under [`Self::prose_center`] with a known [`Self::text_width`], whether a top-level table
+        /// narrower than the prose width hangs its frame and first-column padding into the start
+        /// gutter, so the text in its first column lines up with the prose above and below instead
+        /// of its border (off by default: the border lines up). Tables as wide as the prose width or
+        /// wider are centred either way.
+        ///
+        /// ```no_run
+        /// # use rune_kit_core::MarkdownStyle;
+        /// let _s = MarkdownStyle::neutral(false).prose_width(696.0).prose_center(true).table_hang_text(true);
+        /// ```
+        [set] table_hang_text(on: bool) => table_hang_text;
         /// How far the sides of a code block that scrolls sideways ([`Markdown::scroll_wide`]) fade
         /// out, in points: 12 by default, 0 for a hard edge as a web page's `overflow: auto` clips.
         [pts] wide_fade(points: f32) => wide_fade;

@@ -356,6 +356,13 @@ impl LayersCore {
     }
 
     #[inline]
+    pub fn invalidate_caches_for_image_rect(&mut self, page: usize, rect: [u32; 4]) {
+        if let Some(fx) = &mut self.fx {
+            fx.invalidate_caches_for_image_rect(page, rect);
+        }
+    }
+
+    #[inline]
     pub fn prune_stale_image_bindings(&mut self) {
         if let Some(fx) = &mut self.fx {
             fx.prune_stale_image_bindings(&mut self.page_bindings);
@@ -370,28 +377,6 @@ impl LayersCore {
     }
 
     #[inline]
-    pub(crate) fn has_ready_pose_targets(
-        &self,
-        format: rune_gpu::TextureFormat,
-        instance_count: u32,
-        require_encoded: bool,
-    ) -> bool {
-        self.fx
-            .as_deref()
-            .is_none_or(|fx| fx.has_ready_pose_targets(format, instance_count, require_encoded))
-    }
-
-    #[inline]
-    pub(crate) fn chrome_quads_outside_isolated_layers(
-        &self,
-        plan: &rune_present::PosePlan,
-    ) -> bool {
-        self.fx
-            .as_deref()
-            .is_none_or(|fx| fx.chrome_quads_outside_isolated_layers(plan))
-    }
-
-    #[inline]
     pub fn is_explicit_format(&self, f: rune_gpu::TextureFormat) -> bool {
         self.explicit_formats.contains(&f)
     }
@@ -400,18 +385,6 @@ impl LayersCore {
         if !self.explicit_formats.contains(&f) {
             self.explicit_formats.push(f);
         }
-    }
-
-    pub fn plan_disjoint_from_pose_range(&self, start: usize, end: usize) -> bool {
-        start <= end
-            && self.pending_backdrop_filters.is_empty()
-            && self.effect_backdrops.pending.is_empty()
-            && self.pending_scroll_fade_blurs.is_empty()
-            && self.pending_shaders.is_empty()
-            && self
-                .fx
-                .as_deref()
-                .is_none_or(|fx| fx.plan_disjoint_from_pose_range(start, end))
     }
 
     #[inline]

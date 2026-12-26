@@ -1,6 +1,6 @@
 use rune_layout::prelude::{CompactLength, CoreStyle, Display, FlexboxContainerStyle};
 #[cfg(feature = "media")] use super::super::HashMap;
-use super::super::{Color, HashSet, LayoutEngine, Node, P_FILL, P_HOVER, P_HOVER_C, P_PRESS, P_PRESS_C, RuntimeCore, group_paint_lit, over, paint, paint_tracks, premul, step_up, types};
+use super::super::{Color, HashSet, LayoutEngine, Node, P_FILL, P_HOVER, P_HOVER_C, P_PRESS, P_PRESS_C, RuntimeCore, anchor, group_paint_lit, over, paint, paint_tracks, premul, types};
 pub use rune_el::runtime::elements::inspect::{FlexAlign, FlexDirection, FlexInfo, FlexJustify, FlexWrap, FrameDamage, PresentedDamage};
 #[doc(hidden)] pub use rune_el::runtime::elements::inspect::LastDamage;
 
@@ -63,19 +63,20 @@ fn resolve_compact(raw: CompactLength, basis: f32) -> f32 {
     (margin, layout)
 }
 
-/// Walks up from `nodes[i]` to find the innermost enclosing `memo` / `region` `(path, version)`.
-#[doc(hidden)] pub fn innermost_memo(nodes: &[Node], i: usize) -> Option<(String, u64)> {
+/// Walks up from `tree.node(i)` to find the innermost enclosing `memo` / `region` `(path, version)`.
+#[doc(hidden)] pub fn innermost_memo(tree: &types::TreeState, i: usize) -> Option<(String, u64)> {
     let mut cur = i;
     let mut steps = 0usize;
+    let limit = tree.live_len();
     loop {
-        if let Some((id, version)) = nodes[cur].cold.get().and_then(|c| c.memo.as_ref()) {
+        if let Some((id, version)) = tree.node(cur).cold.get().and_then(|c| c.memo.as_ref()) {
             return Some((id.to_string(), *version));
         }
         steps += 1;
-        if steps >= nodes.len() {
+        if steps >= limit {
             return None;
         }
-        cur = step_up(nodes, cur)?;
+        cur = anchor::step_up_tree(tree, cur)?;
     }
 }
 
@@ -144,8 +145,9 @@ impl types::TreeState {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub fn trace_goals<'a>(&'a self, layout: &'a LayoutEngine) -> impl Iterator<Item = (&'a str, [f32; 7])> {
         let geom = self.geom(layout);
-        self.nodes.iter().enumerate().map(move |(i, n)| {
-            let l = geom.local(&self.nodes, i);
+        let slots = self.slots_slice();
+        self.walk_nodes().map(move |(i, n)| {
+            let l = geom.local(slots, i);
             (
                 n.path.as_str(),
                 [
@@ -166,16 +168,14 @@ impl types::TreeState {
     /// them come, go or move.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub fn blank_leaves(&self) -> HashSet<&str> {
-        let mut parents = vec![false; self.nodes.len()];
-        for n in &self.nodes {
+        let mut parents = vec![false; self.slot_cap()];
+        for n in self.iter_nodes() {
             if let Some(p) = n.parent() {
                 parents[p] = true;
             }
         }
-        self.nodes
-            .iter()
-            .enumerate()
-            .filter(|&(i, n)| {
+        self.iter_slot_nodes()
+            .filter(move |&(i, n)| {
                 let v = &n.vis;
                 !parents[i]
                     && n.text().is_none()
@@ -210,7 +210,7 @@ impl types::TreeState {
     /// Video elements' playback state by element path, for `--tree`.
     #[cfg(feature = "media")]
     #[doc(hidden)] pub fn videos(&self) -> HashMap<String, crate::native_surface::Snapshot> {
-        crate::runtime::hooks::inspect_videos(&self.nodes)
+        crate::runtime::hooks::inspect_videos(self.slots_slice())
     }
 
     /// Whether node `i` in `nodes` is secure itself or lies inside a secure ancestor (or a
@@ -245,14 +245,26 @@ impl types::TreeState {
     /// by one), matching accessibility subtree suppression.
     #[inline]
     #[doc(hidden)] pub fn node_is_secure(&self, i: usize) -> bool {
-        if self.input_indices.is_fresh(self.nodes_gen(), &self.nodes) {
+        if self.fresh_input_indices().is_some() {
             return self.has_secure_nodes
-                && self
-                    .nodes
-                    .get(i)
-                    .is_some_and(|n| n.in_secure() || n.is_secure());
+                && self.get_node(i).is_some_and(|n| n.in_secure() || n.is_secure());
         }
-        Self::node_is_secure_in(&self.nodes, i)
+        self.node_is_secure_slow(i)
+    }
+
+    #[inline(never)]
+    fn node_is_secure_slow(&self, i: usize) -> bool {
+        let Some(first) = self.get_node(i) else { return false };
+        if first.in_secure() || first.is_secure() { return true; }
+        let (limit, mut cur, mut steps) = (self.live_len(), first.parent(), 1usize);
+        while let Some(j) = cur {
+            if steps >= limit { break; }
+            let Some(n) = self.get_node(j) else { break };
+            if n.in_secure() || n.is_secure() { return true; }
+            cur = n.parent();
+            steps += 1;
+        }
+        false
     }
 
     /// Whether an element path is secure itself or lies inside a secure ancestor, hidden or
@@ -293,16 +305,14 @@ impl RuntimeCore {
         let hov_v = if !focus_flat
             && (n.vis.tracks_hover_paint() || store.is_animating(node_id, P_HOVER_C))
         {
-            self.scene
-                .get(node_id, P_HOVER)
+            self.scene_get_at(i, node_id, P_HOVER)
                 .unwrap_or(0.0)
                 .clamp(0.0, 1.0)
         } else {
             0.0
         };
         let prs_v = if n.vis.tracks_press() || store.is_animating(node_id, P_PRESS_C) {
-            self.scene
-                .get(node_id, P_PRESS)
+            self.scene_get_at(i, node_id, P_PRESS)
                 .unwrap_or(0.0)
                 .clamp(0.0, 1.0)
         } else {

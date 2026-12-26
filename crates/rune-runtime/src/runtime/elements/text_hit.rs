@@ -54,12 +54,7 @@ impl RuntimeCore {
         let rect = match self.paint.drawn.get(i).copied() {
             Some(d) => self.offset_xywh_for_presented(i, d),
             None => {
-                let fb = self.target_rect_in_window(i);
-                if self.paint.has_active_retained_layers() {
-                    self.offset_xywh_for_presented(i, fb)
-                } else {
-                    fb
-                }
+                self.target_rect_in_window(i)
             }
         };
         TextHit {
@@ -170,7 +165,7 @@ impl RuntimeCore {
                 if self.tree.is_present(j) && self.is_text_hit_eligible(j) { push_ord(j); }
             }
         } else {
-            for j in 0..self.tree.nodes.len() {
+            for (j, _) in self.tree.walk_nodes() {
                 if self.tree.contains_descendant(scope, j) && self.is_text_hit_eligible(j) { push_ord(j); }
             }
         }
@@ -227,7 +222,7 @@ impl RuntimeCore {
         if n.is_secure() || self.tree.node_is_secure(i) {
             return None;
         }
-        let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
+        let valid = self.tree.built && self.paint.drawn.len() == self.tree.slot_cap();
         if valid && self.turn_of(i).is_some_and(Turn::is_singular) {
             return None;
         }

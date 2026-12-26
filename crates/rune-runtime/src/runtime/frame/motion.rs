@@ -30,9 +30,7 @@ impl RuntimeCore {
     #[cfg(feature = "frame-profile")]
     #[doc(hidden)] pub fn fp_loops(&self) -> Vec<String> {
         self.tree
-            .nodes
-            .iter()
-            .enumerate()
+            .walk_nodes()
             .filter(|(i, n)| {
                 n.looping.is_some()
                     && self.paint.was_seen(*i, false)
@@ -52,7 +50,7 @@ impl RuntimeCore {
         (!self.reduced_motion && self.paint.animated_icons_shown())
             || self.paint.shader_clocks_active()
             || self.edit.caret_blink.is_pulsing()
-            || self.tree.nodes.iter().enumerate().any(|(i, n)| {
+            || self.tree.walk_nodes().any(|(i, n)| {
                 n.looping.is_some()
                     && self.paint.was_seen(i, false)
                     && self.motion.loop_runs(
@@ -129,36 +127,6 @@ impl RuntimeCore {
         }
         let at = self.t + (due - self.clock).max(0.0) * self.time_scale.max(0.0) as f64;
         self.motion.arm_loop_wake(due, at);
-    }
-
-    /// Earliest pending post-`PoseOnly` overlay scrollbar fade-out deadline (`hold_until > now`)
-    /// across all mounted `scroll_chrome` drivers (`None` when none are waiting).
-    #[doc(hidden)] pub fn earliest_chrome_hold_wake_at(&mut self, now: f64) -> Option<f64> {
-        let commit_gen = self.commit.commit_gen();
-        let kept = if self.tree.fresh_node_lists(commit_gen).is_none() {
-            Some(self.node_lists())
-        } else {
-            None
-        };
-        let lists = kept
-            .as_deref()
-            .or_else(|| self.tree.fresh_node_lists(commit_gen))?;
-        lists
-            .on_scroll_offset
-            .iter()
-            .filter_map(|&i| {
-                self.tree
-                    .nodes
-                    .get(i)?
-                    .cold
-                    .get()?
-                    .rare
-                    .get()?
-                    .scroll_chrome
-                    .as_ref()?
-                    .post_pose_hold_wake_at(now)
-            })
-            .min_by(f64::total_cmp)
     }
 
     /// Arms or slides the dedicated scroll hover/nudge hold wake (`scroll_hold_wake`) without
@@ -292,6 +260,7 @@ impl RuntimeCore {
         }
         self.sync_scroll_updates(app, completions_queued, sources, waits, animating);
         hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
+        hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
         self.commit.sync_scene_gauge(&self.scene);
         pending_dirty
     }
@@ -325,22 +294,21 @@ impl RuntimeCore {
         if self.scene.tracing() {
             self.trace_scene_nodes_cold();
         }
-        self.motion.step_loops_into_scene(
-            &self.tree.nodes, self.tree.geom(&self.commit.layout),
-            &self.tree.node_index,
+        self.motion.step_loops_into_scene_tree(
+            &self.tree, self.tree.geom(&self.commit.layout),
             &mut self.scene,
             self.reduced_motion,
         );
         let nodes_gen = self.tree.nodes_gen();
-        let nodes_len = self.tree.nodes.len();
-        let present_len = self.commit.memo.present_len.min(nodes_len);
+        let nodes_len = self.tree.live_len();
+        let present_count = self.tree.present_count();
         let gen_before = self.scene.presence_gen();
         let scratch = &self.commit.apply_scratch;
         // Relocated portals keep their old Scene parent until remove_now cascades.
         let prefix_present = !self.tree.has_portal
             && (scratch.prefix_present_scene_gen == Some((nodes_gen, gen_before))
                 || (scratch.last_apply_scene_gen == Some(gen_before)
-                    && scratch.prev_summary.matches(nodes_gen, present_len, nodes_len, self.tree.nodes.as_ptr() as usize)));
+                    && scratch.prev_summary.matches(nodes_gen, present_count, nodes_len, self.tree.slot_cap(), self.tree.storage_ptr())));
         self.end_unseen_exits();
         let out = self.scene.frame();
         let (out_animating, exited) = (out.animating, !out.exited.is_empty());
@@ -372,7 +340,7 @@ impl RuntimeCore {
                 self.scene.present();
             }
         }
-        land_group_fades(&mut self.scene, &mut self.tree.nodes, &self.tree.node_index);
+        land_group_fades_tree(&mut self.scene, &mut self.tree);
         let shadow_landed = land_shadow_fades(
             &mut self.scene,
             &mut self.motion.retreating_shadows,
@@ -457,6 +425,7 @@ impl RuntimeCore {
         let materialized_scroll = self.materialize_eager_scroll_culls();
         let wrapped_text = self.wrap_presented_text();
         hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
+        hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
         let filled_text = hooks::paint::fill_text(self);
         self.project_shape_links();
         let mut non_text_fill = animating;
@@ -489,23 +458,23 @@ impl RuntimeCore {
             && !filled_text
             && !wrapped_text
             && shadow_landed.is_empty();
-        let chrome_hold_wake = self.earliest_chrome_hold_wake_at(self.now_clock().max(self.clock));
         if self.tree.has_cache && hooks::paint::has_node_caches(&self.paint) {
             self.invalidate_resident_cache_idle_cold();
         }
         if let idle_paint::IdleBuildSkip::Skipped { animating } =
             self.try_skip_idle_build(motion_clean_base && !out_animating, motion_clean_base && out_animating)
         {
-            return self.handle_idle_build_skip_wakes_cold(animating, hold_wake, chrome_hold_wake);
+            return self.handle_idle_build_skip_wakes_cold(animating, hold_wake);
         }
         let scroll_moved = scroll_anim || scroll_clamped || snap_moved || told_scroll || instant_scroll || observer_snaps || self.scroll.scrolls.values().any(|st| st.frame_scroll_motion);
         let pre_obs_dirty = scroll_moved
-            && hooks::paint::sync_scroll_observers_before_build(self, app, completions_queued, observer_snaps, &mut sources, &mut waits, &mut animating);
+            && self.sync_scroll_observers_before_build(app, completions_queued, observer_snaps, &mut sources, &mut waits, &mut animating);
         if self.paint.repaint_pending { self.paint.spatial.pure_scroll_stamp = None; self.paint.repaint_pending = false; }
         self.paint.begin_frame();
         self.begin_exit_mask();
         let forced_off = hooks::paint::keep_off_once(&self.paint);
         self.motion.sync_live_anim_source((sources & AnimSource::LIVE) != 0);
+        let prev_build_gen = self.tree.build_gen;
         let mut build_anim = hooks::paint::build(self);
         // Compensate drawn motion, leaving unrelated layout and growth springs alone.
         let mut chrome_projected = false;
@@ -564,7 +533,7 @@ impl RuntimeCore {
             self.paint.note_cycle_other_deadline();
         }
         self.motion
-            .record_rewind(self.clock, self.viewport, &self.tree.nodes, &self.paint);
+            .record_rewind_tree(self.clock, self.viewport, &self.tree, &self.paint);
         let mut other_anim = animating || reveals;
         animating |= source(self.motion.loops_active(), AnimSource::LOOP);
         let scale_settling = source(self.paint.scale_settling(), AnimSource::SCALE_SETTLE);
@@ -581,7 +550,7 @@ impl RuntimeCore {
         let flights_active = hooks::paint::draw_text_flights(
             &mut self.paint,
             self.motion.flights_mut(),
-            &self.tree.nodes,
+            &self.tree,
             self.tree.geom(&self.commit.layout),
             &self.scene,
             &mut self.text,
@@ -617,18 +586,18 @@ impl RuntimeCore {
             || (reveals && self.reveal_fps() > 0.0)
             || self.paint.icon_anim_wake().is_some()
             || hold_wake.is_some()
-            || chrome_hold_wake.is_some()
-            || told_scroll
-            || chrome_projected
             || (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
         {
             self.finish_motion_wakes_cold(
-                waits, animating, reveals, told_scroll, chrome_projected,
-                hold_wake, chrome_hold_wake, &mut sources,
+                waits, animating, reveals, hold_wake, &mut sources,
             );
         }
         self.note_atlas_miss_recovery();
-        self.images.end_frame();
+        if self.tree.build_gen != prev_build_gen {
+            self.images.end_frame();
+        } else {
+            self.images.end_overlay_frame();
+        }
         if self.track_marks {
             self.marks.resize(self.instances.len(), 0);
         }
@@ -680,7 +649,6 @@ impl RuntimeCore {
     }
 
     /// Whether a pending or scheduled poll wake is already due at the current clock.
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     #[doc(hidden)] pub fn has_immediate_wake_pending(&self) -> bool {
         self.frame
@@ -738,8 +706,7 @@ impl RuntimeCore {
         self.motion.set_live_latched(live_animating);
         let motion_anim = self.step_motion(app, 0.0, aspect_snaps, self.commit.commits == 0 || aspect_snaps);
         self.motion.set_live_latched(false);
-        let retained_anim = hooks::paint::has_presenter(&self.paint) && hooks::paint::step_retained_present_after_motion(self);
-        let extra = live_animating || live_size.layout_reads_moved || retained_anim;
+        let extra = live_animating || live_size.layout_reads_moved;
         self.motion
             .or_non_text_fill_animating(prev_non_text_fill || extra);
         if live_animating {
@@ -767,7 +734,7 @@ impl RuntimeCore {
             scene,
             ..
         } = self;
-        let key_index = tree.key_index_for(&tree.nodes, commit.commit_gen());
+        let key_index = tree.key_index_at(commit.commit_gen());
         paint.update_layer_paint_order(
             tree,
             key_index,
@@ -788,10 +755,7 @@ impl RuntimeCore {
             |i| {
                 !scene.exiting().is_empty()
                     && std::iter::successors(Some(i), |&p| tree.node(p).parent()).any(|p| {
-                        matches!(
-                            scene.phase(tree.node(p).id),
-                            Some(PresencePhase::Exiting { .. })
-                        )
+                        scene_access::is_exiting_phase_at(scene, p, tree.node(p).id)
                     })
             },
         );

@@ -5,6 +5,8 @@ use super::super::fx_ext::{LayersBlurAtlasPlanFxExt as _, LayersDescriptorFxExt 
 use super::super::plan::{bucket_of, rect_of};
 use super::*;
 
+mod stationary;
+
 #[inline]
 fn intersect_clip(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
@@ -243,8 +245,10 @@ impl LayersScanKeepFxExt for crate::Renderer {
         true
     }
 
-    /// Reuses the cached layer plan when `layers_touched` matches either pure inline scissor
-    /// scopes or plain translated elided `Disposition::Cached` layers.
+    /// Reuses the cached layer plan when `layers_touched` matches pure inline scissor scopes,
+    /// plain translated elided `Disposition::Cached` layers, unchanged confirmed
+    /// `Disposition::Render { cache: None }` or `Disposition::ScrollFadeBlur` layers, or
+    /// stationary elided `Disposition::Tiled` layers.
     fn try_keep_touched_layers(
         &mut self,
         instances: &[Instance],
@@ -265,11 +269,11 @@ pub(crate) trait LayersScanKeepFxExt {
 }
 
 impl LayersScanKeepPrivFxExt for crate::Renderer {
-    /// Reuses the cached layer plan in `O(#layers)` when `same_layer_structure` holds, the
-    /// viewport is unchanged, and every layer overlapping `first_changed..` is either an unchanged
-    /// pure `Disposition::Inline` scissor scope covering its effective clip or a plain elided
-    /// `Disposition::Cached` layer translating within `<= 1 px` of both `Target::content_size`
-    /// and the prior disposition rect in the same allocation bucket.
+    /// Reuses the cached layer plan when `same_layer_structure` holds, the viewport is unchanged,
+    /// and every layer overlapping `first_changed..` is a stationary `Inline`, elided `Tiled`,
+    /// unchanged confirmed `Render { cache: None }` or `ScrollFadeBlur`, or a plain elided
+    /// `Cached` layer translating within `<= 1 px` of `Target::content_size` and its prior rect
+    /// in the same allocation bucket. Fails closed without mutating `self`.
     fn try_keep_translated_cached_layers(
         &mut self,
         instances: &[Instance],
@@ -291,9 +295,11 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
         let mut moved_stack = [(0usize, (0u64, 0u64), [0.0; 4], [0.0; 4], [0.0; 4]); MOVED_STACK];
         let mut moved_len = 0usize;
         let mut moved_overflow: Vec<MovedCached> = Vec::new();
-        let mut any_cached = false;
+        let mut sfb_updates = stationary::SfbHazardUpdates::new();
+        let mut any_kept = false;
+        let mut verified_end = 0u32;
         for (i, l) in layers.plan.iter().enumerate() {
-            if (l.end as usize) < first_changed {
+            if (l.end as usize) < first_changed || (l.begin < verified_end && l.end < verified_end) {
                 continue;
             }
             if l.begin >= l.end
@@ -340,6 +346,7 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                     {
                         return false;
                     }
+                    any_kept = true;
                 }
                 Disposition::Cached {
                     rect: old_rect,
@@ -420,7 +427,7 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                     if !clip_non_empty(new_vis) {
                         return false;
                     }
-                    any_cached = true;
+                    any_kept = true;
                     if new_rect.map(f32::to_bits) != old_rect.map(f32::to_bits)
                         || new_edges.map(f32::to_bits) != l.edges.map(f32::to_bits)
                         || new_vis.map(f32::to_bits) != l.vis.map(f32::to_bits)
@@ -434,12 +441,40 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                         }
                     }
                 }
+                Disposition::Render { rect, cache: None } => {
+                    if !super::reuse::can_keep_unchanged_render_layer(
+                        self, i, rect, instances, viewport, staging,
+                    ) {
+                        return false;
+                    }
+                    verified_end = l.end;
+                    any_kept = true;
+                }
+                Disposition::ScrollFadeBlur { rect } => {
+                    match stationary::can_keep_stationary_scroll_fade_blur(
+                        self, layers, i, rect, instances, vp_clip, first_changed,
+                    ) {
+                        Some(stationary::ScrollFadeKeep::Unchanged) => verified_end = l.end,
+                        Some(stationary::ScrollFadeKeep::InteriorChanged(u)) => sfb_updates.push(u),
+                        None => return false,
+                    }
+                    any_kept = true;
+                }
+                Disposition::Tiled { rect } => {
+                    if !stationary::can_keep_stationary_tiled_layer(
+                        self, layers, i, rect, inst, vp_clip,
+                    ) {
+                        return false;
+                    }
+                    any_kept = true;
+                }
                 _ => return false,
             }
         }
-        if !any_cached {
+        if !any_kept {
             return false;
         }
+        sfb_updates.apply(&mut self.layers.hazards);
         let ctx = self.descriptor_ctx(staging);
         let stamp = self.layers.fx.layers_ref().unwrap().frame_stamp;
         for &(i, key, new_rect, new_edges, new_vis) in
@@ -487,7 +522,8 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
         let has_retained_effects = !core.pending_masks.is_empty()
             || !core.pending_scroll_fade_blurs.is_empty()
             || !layers.tiled.active.is_empty()
-            || !layers.inline_cutouts.is_empty();
+            || !layers.inline_cutouts.is_empty()
+            || layers.blur_atlas.has_active();
         if layers.plan.is_empty()
             || layers.targets.len() != layers.plan.len()
             || layers.planner.dispositions.len() != layers.plan.len()
@@ -529,6 +565,10 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                     })
             }
         };
+        let unsubmitted_flush = (layers.blur_atlas.has_active()
+            || !layers.scroll_fade_blur.active.is_empty())
+            && self.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire);
+        let mut checked_blur_pages = 0u64;
         let mut any_target = false;
         let mut tiled_count = 0usize;
         let mut sfb_count = 0usize;
@@ -562,7 +602,9 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                 Disposition::Render { cache: Some(_), .. }
                 | Disposition::Cached { cache: None, .. } => return false,
                 Disposition::BlurAtlas { .. } => {
-                    if l.fade_stops.is_some() || !self.can_keep_blur_atlas_layer(i) {
+                    if l.fade_stops.is_some()
+                        || !self.can_keep_blur_atlas_layer(i, ctx, unsubmitted_flush, &mut checked_blur_pages)
+                    {
                         return false;
                     }
                     any_target = true;
@@ -606,10 +648,6 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                     let Some(active) = layers.scroll_fade_blur.get(i) else {
                         return false;
                     };
-                    let unsubmitted_flush = self
-                        .uploads
-                        .unsubmitted_flush
-                        .load(std::sync::atomic::Ordering::Acquire);
                     if !active.strips.iter().any(Option::is_some)
                         || active.exempt_ranges != draw.exempt_ranges
                         || !active.strips.iter().flatten().all(|st| {

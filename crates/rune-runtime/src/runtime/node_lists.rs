@@ -63,6 +63,13 @@ impl NodeLists {
         lists
     }
 
+    /// Sparse-slot counterpart of [`Self::of`] iterating live nodes in `tree`.
+    #[doc(hidden)] pub fn of_tree(tree: &types::TreeState) -> Self {
+        let mut lists = Self::default();
+        lists.fill_tree(tree);
+        lists
+    }
+
     #[doc(hidden)] pub fn lists(&self) -> [&Vec<usize>; 16] {
         let Self {
             scrolls,
@@ -163,6 +170,29 @@ impl NodeLists {
         self.rewind_targets
             .get_or_init(|| Self::collect_rewind_targets(nodes))
             .as_slice()
+    }
+
+    /// `TreeState` counterpart of [`Self::rewind_targets`].
+    #[inline]
+    #[doc(hidden)] pub fn rewind_targets_tree(&self, tree: &types::TreeState) -> &[usize] {
+        self.rewind_targets
+            .get_or_init(|| Self::collect_rewind_targets_tree(tree))
+            .as_slice()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn collect_rewind_targets_tree(tree: &types::TreeState) -> Vec<usize> {
+        tree.walk_nodes()
+            .filter_map(|(i, n)| {
+                let is_target = n.key.is_some()
+                    || n.cold
+                        .get()
+                        .and_then(|c| c.rare.get())
+                        .is_some_and(|r| r.trace_name.is_some());
+                is_target.then_some(i)
+            })
+            .collect()
     }
 
     #[cold]
@@ -380,6 +410,14 @@ impl NodeLists {
         Self::sort(nodes, |k, i| lists[k].push(i));
     }
 
+    fn fill_tree(&mut self, tree: &types::TreeState) {
+        self.clear();
+        let mut lists = self.lists_mut();
+        for (i, n) in tree.walk_nodes() {
+            Self::sort_node(i, n, |k, idx| lists[k].push(idx));
+        }
+    }
+
     /// Whether these are the lists of `nodes`, found without allocating (a test counting a
     /// frame's allocations runs this check too).
     #[cfg(any(test, feature = "test-helpers"))]
@@ -391,6 +429,20 @@ impl NodeLists {
             same &= lists[k].get(next[k]) == Some(&i);
             next[k] += 1;
         });
+        same && lists.iter().zip(next).all(|(list, n)| list.len() == n)
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn describe_tree(&self, tree: &types::TreeState) -> bool {
+        let lists = self.lists();
+        let mut next = [0usize; 16];
+        let mut same = true;
+        for (i, n) in tree.walk_nodes() {
+            Self::sort_node(i, n, |k, idx| {
+                same &= lists[k].get(next[k]) == Some(&idx);
+                next[k] += 1;
+            });
+        }
         same && lists.iter().zip(next).all(|(list, n)| list.len() == n)
     }
 }
@@ -506,90 +558,108 @@ impl KeptLists {
 }
 
 impl types::TreeState {
-    /// Returns the cached `NodeLists` in O(1) when they already match `self.nodes` as of `commit`.
+    /// Returns the cached `NodeLists` in O(1) when they already match this tree as of `commit`.
     #[inline]
     #[doc(hidden)] pub fn fresh_node_lists(&self, commit: u64) -> Option<&NodeLists> {
         let made = MadeFrom {
             commit,
             nodes_gen: self.nodes_gen(),
-            len: self.nodes.len(),
-            at: self.nodes.as_ptr(),
+            len: self.live_len(),
+            at: self.slots_slice().as_ptr(),
         };
         (self.lists.made == Some(made))
             .then_some(self.lists.lists.as_deref())
             .flatten()
     }
 
-    /// The lists of `self.nodes` as of `commit`, made again when the nodes changed.
+    /// Returns the cached `NodeLists` and its `nodes_gen` in O(1) when they match the current tree.
+    #[inline]
+    #[doc(hidden)] pub fn fresh_node_lists_with_gen(&self) -> Option<(Rc<NodeLists>, u64)> {
+        if self.is_empty() {
+            return None;
+        }
+        let made = self.lists.made?;
+        (made.nodes_gen == self.nodes_gen()
+            && made.len == self.live_len()
+            && made.at == self.slots_slice().as_ptr())
+        .then(|| self.lists.lists.as_ref().map(|rc| (Rc::clone(rc), made.nodes_gen)))
+        .flatten()
+    }
+
+    /// The lists of this tree as of `commit`, made again when the nodes changed.
     #[doc(hidden)] pub fn node_lists(&mut self, commit: u64) -> Rc<NodeLists> {
         let made = MadeFrom {
             commit,
             nodes_gen: self.nodes_gen(),
-            len: self.nodes.len(),
-            at: self.nodes.as_ptr(),
+            len: self.live_len(),
+            at: self.slots_slice().as_ptr(),
         };
-        let kept = &mut self.lists;
-        let fresh = kept.made == Some(made);
+        let fresh = self.lists.made == Some(made);
         if !fresh {
             // Drop any Weak handle before `Rc::get_mut` so unique lists reuse capacity in place.
-            unregister_fresh(kept.made.take());
-            let lists = kept.lists.get_or_insert_with(Rc::default);
-            match Rc::get_mut(lists) {
-                Some(lists) => lists.fill(&self.nodes),
-                None => *lists = Rc::new(NodeLists::of(&self.nodes)),
+            unregister_fresh(self.lists.made.take());
+            let mut out_rc = self.lists.lists.take().unwrap_or_default();
+            match Rc::get_mut(&mut out_rc) {
+                Some(lists) => lists.fill_tree(self),
+                None => out_rc = Rc::new(NodeLists::of_tree(self)),
             }
-            kept.made = Some(made);
-            register_fresh(made, lists);
+            register_fresh(made, &out_rc);
+            #[cfg(any(test, feature = "test-helpers"))]
+            assert!(
+                out_rc.describe_tree(self),
+                "the kept node lists are out of step with the nodes"
+            );
+            self.lists.made = Some(made);
+            self.lists.lists = Some(out_rc);
         }
-        let lists = kept.lists.get_or_insert_with(Rc::default);
+        let lists = self.lists.lists.get_or_insert_with(Rc::default);
         #[cfg(any(test, feature = "test-helpers"))]
-        assert!(
-            lists.describe(&self.nodes),
-            "the kept node lists are out of step with the nodes"
-        );
+        let cloned = Rc::clone(lists);
+        #[cfg(any(test, feature = "test-helpers"))]
+        {
+            assert!(
+                cloned.describe_tree(self),
+                "the kept node lists are out of step with the nodes"
+            );
+            return cloned;
+        }
+        #[cfg(not(any(test, feature = "test-helpers")))]
         Rc::clone(lists)
     }
 
-    /// Installs `NodeLists` for `self.nodes` as of `commit` from a pre-scanned `present` summary
-    /// covering `0..present_len`, scanning only any exiting tail nodes in `present_len..nodes.len()`
-    /// and stamping the cache so `node_lists(commit)` hits in O(1).
-    #[doc(hidden)] pub fn install_node_lists(
-        &mut self,
-        commit: u64,
-        present: &NodeLists,
-        present_len: usize,
-    ) {
+    /// Installs `NodeLists` for this tree as of `commit` from a pre-scanned `present` summary,
+    /// appending live exiting slots from [`Self::exiting_slots`].
+    #[doc(hidden)] pub fn install_node_lists_tree(&mut self, commit: u64, present: &NodeLists) {
         let made = MadeFrom {
             commit,
             nodes_gen: self.nodes_gen(),
-            len: self.nodes.len(),
-            at: self.nodes.as_ptr(),
+            len: self.live_len(),
+            at: self.slots_slice().as_ptr(),
         };
-        // Drop any Weak handle before `Rc::get_mut` so unique lists reuse capacity in place.
         unregister_fresh(self.lists.made.take());
-        let lists = self.lists.lists.get_or_insert_with(Rc::default);
-        let tail = &self.nodes[present_len..];
+        let mut out_rc = self.lists.lists.take().unwrap_or_default();
         let populate = |out: &mut NodeLists| {
             out.copy_from(present);
-            for (offset, n) in tail.iter().enumerate() {
-                out.push_node(present_len + offset, n);
+            for i in self.exiting_slots() {
+                out.push_node(i, self.node(i));
             }
         };
-        match Rc::get_mut(lists) {
+        match Rc::get_mut(&mut out_rc) {
             Some(out) => populate(out),
             None => {
                 let mut out = NodeLists::default();
                 populate(&mut out);
-                *lists = Rc::new(out);
+                out_rc = Rc::new(out);
             }
         }
-        self.lists.made = Some(made);
-        register_fresh(made, lists);
+        register_fresh(made, &out_rc);
         #[cfg(any(test, feature = "test-helpers"))]
         assert!(
-            lists.describe(&self.nodes),
+            out_rc.describe_tree(self),
             "the incrementally installed node lists are out of step with the nodes"
         );
+        self.lists.made = Some(made);
+        self.lists.lists = Some(out_rc);
     }
 
     /// The first node at `path` that `keep` takes, as a scan from the first node finds it, but
@@ -609,16 +679,12 @@ impl types::TreeState {
     #[inline(never)]
     fn find_path_dyn(&self, path: &str, keep: &dyn Fn(usize) -> bool) -> Option<usize> {
         let scan = || {
-            self.nodes
-                .iter()
-                .enumerate()
-                .position(|(i, n)| n.path == path && keep(i))
+            self.walk_nodes()
+                .find_map(|(i, n)| (n.path == path && keep(i)).then_some(i))
         };
-        let found = self.path_ids.get(path).and_then(|id| {
-            self.node_index
-                .get(id)
-                .copied()
-                .filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == path) && keep(i))
+        let found = self.path_ids.get(path).and_then(|&id| {
+            self.slot_of_id(id)
+                .filter(|&i| self.get_node(i).is_some_and(|n| n.path == path) && keep(i))
                 .or_else(scan)
         });
         #[cfg(any(test, feature = "test-helpers"))]

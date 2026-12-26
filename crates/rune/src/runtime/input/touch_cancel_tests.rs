@@ -24,7 +24,7 @@ fn rig() -> Runtime<S> {
 }
 
 fn offset(rt: &Runtime<S>) -> f64 {
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let id = rt.tree.walk_nodes().find(|(_, n)| n.key.as_deref() == Some("list")).unwrap().1.id;
     rt.scroll.scrolls[&id].offset
 }
 

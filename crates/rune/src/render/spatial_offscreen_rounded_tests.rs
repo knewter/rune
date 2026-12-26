@@ -51,9 +51,7 @@ fn max_channel_diff(a: &[u8], b: &[u8]) -> u8 {
 fn key_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
 
@@ -68,9 +66,9 @@ fn assert_instances_byte_eq<S: 'static>(a: &Runtime<S>, b: &Runtime<S>, label: &
 fn assert_own_inh_flag_invariant<S: 'static>(rt: &Runtime<S>, label: &str) {
     let core = rt.core();
     let k = core.paint.keep.or_init();
-    let nodes = &core.tree.nodes;
+    let tree = &core.tree;
     let inh_scratch = &core.paint.inh_scratch;
-    for (idx, n) in nodes.iter().enumerate() {
+    for (idx, n) in tree.iter_slot_nodes() {
         let h = inh_scratch[idx];
         let differs = match n.parent() {
             Some(p) => {
@@ -89,7 +87,7 @@ fn assert_own_inh_flag_invariant<S: 'static>(rt: &Runtime<S>, label: &str) {
                         "{label}: node {idx} differs from parent inh but ancestor {c} lacks HAS_OWN_INH_HANDLE",
                     );
                 }
-                cur = nodes[c].parent();
+                cur = tree.node(c).parent();
             }
         }
     }
@@ -400,15 +398,15 @@ fn assert_skip_rec_and_inh_parity<S: 'static>(
             assert!(!cp.seen[j], "{label}: skipped node {j} marked seen");
             let (r1, r2) = (ck.recs[j], fk.recs[j]);
             assert_eq!(r1.inst_len, 0, "{label}: skipped PaintRec[{j}] must be empty");
-            assert_eq!(r1.epoch, copy.core().tree.nodes[j].epoch, "{label}: copy PaintRec[{j}].epoch");
-            assert_eq!(r2.epoch, fresh.core().tree.nodes[j].epoch, "{label}: fresh PaintRec[{j}].epoch");
+            assert_eq!(r1.epoch, copy.core().tree.node(j).epoch, "{label}: copy PaintRec[{j}].epoch");
+            assert_eq!(r2.epoch, fresh.core().tree.node(j).epoch, "{label}: fresh PaintRec[{j}].epoch");
             assert_eq!(
                 (
-                    r1.id, r1.own, r1.inh, r1.up, r1.end, r1.inst_start,
+                    r1.id, r1.own, r1.inh, r1.parent_slot, r1.subtree_len, r1.inst_start,
                     r1.extra_base_and_slot, r1.inst_len, r1.range_mask, r1.flags,
                 ),
                 (
-                    r2.id, r2.own, r2.inh, r2.up, r2.end, r2.inst_start,
+                    r2.id, r2.own, r2.inh, r2.parent_slot, r2.subtree_len, r2.inst_start,
                     r2.extra_base_and_slot, r2.inst_len, r2.range_mask, r2.flags,
                 ),
                 "{label}: PaintRec[{j}] mismatch",
@@ -771,7 +769,7 @@ fn offscreen_skip_exiting_parent_and_cap_and_scroll_gates_fail_closed() {
         let shadow_i = key_idx(&copy, "off-shadow");
         assert_eq!(copy.core().scene.exiting().len(), 1);
         let ex_id = copy.core().scene.exiting()[0];
-        let ex_i = *copy.core().tree.node_index.get(&ex_id).expect("exiting root in node_index");
+        let ex_i = copy.core().tree.node_index.get(&ex_id).expect("exiting root in node_index");
         assert_eq!(copy.core().tree.node(ex_i).parent(), Some(wrap_i));
         assert!(!spans_cover(&skips, wrap_i), "off-wrap with exiting child must not skip: {skips:?}");
         assert!(spans_cover(&skips, clip_i), "off-clip sibling should skip: {skips:?}");
@@ -832,12 +830,13 @@ fn offscreen_skip_exiting_parent_and_cap_and_scroll_gates_fail_closed() {
         let clip_i = key_idx(&rt, "off-clip");
         assert!(!spans_cover(&skips, clip_i), "non-zero scroll must block clip-only skip: {skips:?}");
 
-        // Direct call fail-closed checks on bad opacity, non-opacity InhMod, and exiting root in 0..present_len.
+        // Direct call fail-closed checks on bad opacity, non-opacity InhMod, and exiting state.
         use rune_motion::snap::SnapScale;
-        use rune_runtime_paint::runtime::paint::build::pose::PresentedOriginStack;
+        use rune_runtime_paint::runtime::paint::build::pose::{OffscreenFail, PresentedOriginStack};
         use rune_runtime_paint::runtime::paint::keep::SCAN_KEEP;
         use rune_runtime_paint::runtime::paint::keep::layout_shift::offscreen::PaintKeepLayoutShiftOffscreenCoreExt as _;
         let list_i = key_idx(&rt, "list");
+        let exit_slot = key_idx(&rt, "off-shadow");
         let core = rt.core_mut();
         let clip_id = core.tree.node(clip_i).id;
         let p0 = core.scene.presented(clip_id).expect("presented");
@@ -845,7 +844,7 @@ fn offscreen_skip_exiting_parent_and_cap_and_scroll_gates_fail_closed() {
             let k = core.paint.keep.or_insert();
             (k.recording, k.on, k.in_lifted) = (true, true, false);
             k.recs[clip_i].set_keep(true);
-            let n = core.tree.nodes.len();
+            let n = core.tree.slot_cap();
             if k.scan_flags.len() < n {
                 k.scan_flags.resize(n, SCAN_KEEP);
             }
@@ -861,7 +860,7 @@ fn offscreen_skip_exiting_parent_and_cap_and_scroll_gates_fail_closed() {
             pinh.opacity = bad_op;
             assert!(
                 core.try_skip_offscreen_subtree(
-                    clip_i, &p0, 0.0, &mut origins, &pinh, clips, None, 0, 0, vp, 1.0, snap, false,
+                    clip_i, &p0, 0.0, &mut origins, &pinh, clips, None, 0, 0, vp, 1.0, snap, false, &mut OffscreenFail::NONE,
                 )
                 .is_none(),
                 "bad_op={bad_op:?}",
@@ -877,29 +876,32 @@ fn offscreen_skip_exiting_parent_and_cap_and_scroll_gates_fail_closed() {
         assert!(
             core.try_skip_offscreen_subtree(
                 clip_i, &p0, 0.0, &mut origins, &mod_pinh, mod_clips, None, mod_pinh.cold,
-                mod_pinh.clip_id, vp, 1.0, snap, false,
+                mod_pinh.clip_id, vp, 1.0, snap, false, &mut OffscreenFail::NONE,
             )
             .is_none(),
             "non-opacity InhMod must fail closed",
         );
-        // Simulate an exiting root recorded inside 0..present_len (or stale present_len).
-        core.commit.memo.present_len = core.tree.nodes.len().saturating_sub(1);
+        // Simulate exiting_count() > 0 while scene.exiting() is empty.
+        core.tree.set_slot_exiting_for_test(exit_slot, true);
+        core.tree.mark_topo_synced();
+        assert!(core.tree.exiting_count() > 0 && core.scene.exiting().is_empty());
         let ok_pinh = inh::Inh::default();
         assert!(
             core.try_skip_offscreen_subtree(
-                clip_i, &p0, 0.0, &mut origins, &ok_pinh, clips, None, 0, 0, vp, 1.0, snap, false,
+                clip_i, &p0, 0.0, &mut origins, &ok_pinh, clips, None, 0, 0, vp, 1.0, snap, false, &mut OffscreenFail::NONE,
             )
             .is_none(),
-            "present_len < n_nodes with empty scene.exiting must fail closed",
+            "exiting_count() > 0 with empty scene.exiting must fail closed",
         );
-        core.commit.memo.present_len = core.tree.nodes.len();
+        core.tree.set_slot_exiting_for_test(exit_slot, false);
+        core.tree.mark_topo_synced();
         core.scene.remove(clip_id);
         assert!(
             core.try_skip_offscreen_subtree(
-                clip_i, &p0, 0.0, &mut origins, &ok_pinh, clips, None, 0, 0, vp, 1.0, snap, false,
+                clip_i, &p0, 0.0, &mut origins, &ok_pinh, clips, None, 0, 0, vp, 1.0, snap, false, &mut OffscreenFail::NONE,
             )
             .is_none(),
-            "exiting root inside 0..present_len must fail closed",
+            "exiting root inside subtree must fail closed",
         );
     });
 }

@@ -221,7 +221,7 @@ impl RuntimeCore {
                 let mut vtx = Tx { commit: if instant { Commit::Instant } else { Commit::Animate }, ..Tx::default() };
                 vtx.cold_mut().full_virtual_window = true;
                 self.commit_virtual_scroll(app, &vtx);
-                if let Some(&i) = self.tree.node_index.get(&id) {
+                if let Some(i) = self.tree.slot_of_id(id) {
                     let max = super::snap::clamp_max(self.scroll_overflow(i));
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                         st.max = max;
@@ -273,14 +273,14 @@ impl RuntimeCore {
     /// Cancels any active long-jump glide reveal and companion `sticky::Reveal` targeting `id`.
     #[inline]
     #[doc(hidden)] pub fn cancel_glide_reveal_for(&mut self, id: NodeId) {
-        let path = self.tree.node_index.get(&id).map(|&i| self.tree.node(i).path.as_str());
+        let path = self.tree.slot_of_id(id).map(|i| self.tree.node(i).path.as_str());
         let _ = self.scroll.requests.cancel_reveal_for_viewport(id, path);
     }
 
     /// Cancels any active glide reveal and companion `sticky::Reveal` on `id`, and halts any
     /// programmatic glide left running toward an unrefined estimate.
     #[doc(hidden)] pub fn cancel_and_halt_glide_reveal_for(&mut self, id: NodeId) {
-        let path = self.tree.node_index.get(&id).map(|&i| self.tree.node(i).path.as_str());
+        let path = self.tree.slot_of_id(id).map(|i| self.tree.node(i).path.as_str());
         if self.scroll.requests.cancel_reveal_for_viewport(id, path)
             && let Some(st) = self.scroll.scrolls.get_mut(&id)
             && matches!(st.mode, ScrollMode::Glide { direct: false, .. })
@@ -296,7 +296,7 @@ impl RuntimeCore {
         let Some(id) = self.scroll.requests.glide_reveal_viewport() else {
             return false;
         };
-        let Some(&s_idx) = self.tree.node_index.get(&id) else {
+        let Some(s_idx) = self.tree.slot_of_id(id) else {
             self.cancel_glide_reveal_for(id);
             return false;
         };
@@ -361,7 +361,7 @@ impl RuntimeCore {
         let launch = start.clamp(est_end - reach, est_end + reach).clamp(0.0, g.max);
 
         if r.unless_visible {
-            self.scroll.cancel_viewport(&self.tree.built_ids, &g.path, Some(g.id));
+            self.scroll.cancel_viewport(&g.path, Some(g.id));
         }
         self.scroll.requests.step(requests::Event::Arrive(requests::Request::Reveal(sticky::Reveal {
             scope: r.scope.clone(),
@@ -400,7 +400,7 @@ impl RuntimeCore {
         }
         if self.virtual_window_changed() {
             self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
-            if let Some(&i) = self.tree.node_index.get(&g.id) {
+            if let Some(i) = self.tree.slot_of_id(g.id) {
                 let max = super::snap::clamp_max(self.scroll_overflow(i));
                 if let Some(st) = self.scroll.scrolls.get_mut(&g.id) {
                     st.max = max;
@@ -493,7 +493,7 @@ impl RuntimeCore {
                         }
                         if self.virtual_window_changed() {
                             self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
-                            if let Some(&i) = self.tree.node_index.get(&id) {
+                            if let Some(i) = self.tree.slot_of_id(id) {
                                 let max = super::snap::clamp_max(self.scroll_overflow(i));
                                 if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                                     st.max = max;
@@ -584,8 +584,8 @@ impl RuntimeCore {
             let top = v.top + f64::from(v.pad_top) + v.item_offset(index);
             let height = v.item_extent_f64(index);
             let vp_end = self.tree.path_ids.get(v.scroll_path.as_str())
-                .and_then(|id| self.tree.node_index.get(id))
-                .map_or(0.0, |&s_idx| f64::from(self.scroll_end_inset_y(s_idx)));
+                .and_then(|&id| self.tree.slot_of_id(id))
+                .map_or(0.0, |s_idx| f64::from(self.scroll_end_inset_y(s_idx)));
             let end = v.top + v.extent() + vp_end;
             Some((v.scroll_path.clone(), top, height, f64::from(v.viewport), top, height, end))
         });
@@ -594,11 +594,11 @@ impl RuntimeCore {
         let cover = self.stuck_cover_for(&path, scope, key, highlight)?;
         let margin = self.node(&path).map_or(0.0, |n| f64::from(n.scroll_edges.margin));
         let &id = self.tree.path_ids.get(path.as_str())?;
-        let &s_idx = self.tree.node_index.get(&id)?;
+        let s_idx = self.tree.slot_of_id(id)?;
         if self.tree.node(s_idx).hidden() { return None; }
         // Intersect the scroll viewport's vertical span with `visual_viewport_y` / `keyboard_inset`
         // so soft keyboards and shifted visual viewports do not obscure revealed targets.
-        let [_, sy] = scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, s_idx);
+        let [_, sy] = crate::runtime::motion::tracks::scrolling::scrolled_delta_f64_tree(&self.tree, &self.scroll.scrolls, &self.commit.virtuals, s_idx);
         let vp_start = f64::from(self.node_target(s_idx)[1]) + sy;
         let (top_inset, vis_viewport) = self.visible_viewport_band(vp_start, viewport);
         let vis_cover = (cover - top_inset).max(0.0);
@@ -659,7 +659,7 @@ impl RuntimeCore {
             (was, scroll.offset, scroll.pinned())
         };
         if first && r.unless_visible {
-            self.scroll.cancel_viewport(&self.tree.built_ids, &g.path, Some(g.id));
+            self.scroll.cancel_viewport(&g.path, Some(g.id));
         }
         let raw_offset = place(center, cur, g.top, g.height, g.vis_viewport, g.margin).clamp(0.0, g.max);
         let offset = if g.estimated {
@@ -710,7 +710,7 @@ impl RuntimeCore {
             self.commit_virtual_scroll(app, &vtx);
             // The commit measured rows that were estimates: the next placement clamps to the end
             // they make.
-            if let Some(&i) = self.tree.node_index.get(&g.id) {
+            if let Some(i) = self.tree.slot_of_id(g.id) {
                 let max = super::snap::clamp_max(self.scroll_overflow(i));
                 if let Some(scroll) = self.scroll.scrolls.get_mut(&g.id) {
                     scroll.max = max;

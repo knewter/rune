@@ -98,7 +98,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
                     self.scroll.sticky_frame.mark_ancestor(pr);
                 }
                 if has_sticky && !n.hidden() && n.above.is_none() {
-                    if let Some((edge, _)) = self.scroll.sticky_x_of(&self.tree.nodes, idx) {
+                    if let Some((edge, _)) = self.sticky_x_of(idx) {
                         let is_x_vp = |a: usize| {
                             let pn = self.tree.node(a);
                             pn.scroll.is_some() && pn.scroll_axes.x()
@@ -116,7 +116,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
                             }
                         }
                     }
-                    if let Some((edge, _, _)) = self.scroll.sticky_y_of(&self.tree.nodes, idx) {
+                    if let Some((edge, _, _)) = self.sticky_y_of(idx) {
                         let is_y_vp = |a: usize| {
                             let pn = self.tree.node(a);
                             pn.scroll.is_some() && pn.scroll_axes.y()
@@ -192,7 +192,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
     fn prune_icon_anim_clocks_cold(&mut self) {
         let tree = &self.tree;
         self.paint.icon_anim_clocks.retain(|&(id, scope_id, icon_key), _| {
-            let Some(&idx) = tree.node_index.get(&id) else { return false };
+            let Some(idx) = tree.slot_of_id(id) else { return false };
             let n = tree.node(idx);
             if scope_id == id.0 {
                 return n.vis.icon.as_ref().is_some_and(|(ic, _)| ic.cache_key() == icon_key);
@@ -212,7 +212,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
     fn prune_last_anchor_targets_cold(&mut self) {
-        self.paint.last_anchor_targets.retain(|id, _| self.tree.node_index.contains_key(id));
+        self.paint.last_anchor_targets.retain(|&id, _| self.tree.slot_of_id(id).is_some());
     }
 
     #[cold]
@@ -356,24 +356,12 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
     ) -> [f32; 4] {
         let mut own_child_fade = [0.0f32; 4];
         let n = self.tree.node(i);
-        let skip_retained_root_scroll_fade = self.should_skip_retained_root_scroll_fade(i);
-        let skip_retained_root_scroll_clip = skip_retained_root_scroll_fade
-            || (self.retained_capture_is_node(i)
-                && n.scroll.is_some()
-                && n.vis.clip.is_none()
-                && n.scroll_edges.fade == 0.0
-                && self
-                    .paint
-                    .present
-                    .as_deref()
-                    .and_then(|p| p.open_capture.as_ref())
-                    .is_some_and(|c| c.early_fallback.is_none() && c.spec.scroll.is_some()));
         if let Some(f) = n.vis.clip.or(n.scroll.map(|_| [0.0; 4])) {
             let (axes, fade_axes) = (n.child_clip_axes(), n.clip_axes().unwrap_or(crate::el::ClipAxes::Both));
             let outer = [*clip, *fade, *fade_origin];
             // A sliding window a step moves clips from its anchor's pose (`slide_anchor`).
             let rs = self.paint.slide_anchor(
-                &self.tree.nodes,
+                &self.tree,
                 self.tree.geom(&self.commit.layout),
                 &self.motion,
                 &self.scene,
@@ -388,28 +376,26 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
             let allow_layer = !skip_paint && effective_opacity > 0.001 && o > 0.001;
             let allow_sfb = allow_layer && !in_cache && !self.paint.is_snapshot();
             let bounds = [r[0], r[1], (r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0)];
-            if !skip_retained_root_scroll_fade {
-                let vp_bot = if self.paint.spatial.active_rigid_sid().is_some() { self.scene.presented(n.id).map_or_else(|| p.rect.edges()[3], |pr| pr.rect.edges()[3]) } else { p.rect.edges()[3] };
-                own_child_fade = self.apply_child_clip_fade(
-                    i,
-                    bounds,
-                    axes,
-                    fade_axes.mask_fade(f),
-                    rs,
-                    sc * s,
-                    vp_bot,
-                    skip_retained_root_scroll_clip,
-                    allow_layer,
-                    allow_sfb,
-                    *rounded,
-                    (clip, fade, fade_origin),
-                    layers,
-                );
-            }
+            let vp_bot = if self.paint.spatial.active_rigid_sid().is_some() { self.scene_presented_at(i, n.id).map_or_else(|| p.rect.edges()[3], |pr| pr.rect.edges()[3]) } else { p.rect.edges()[3] };
+            own_child_fade = self.apply_child_clip_fade(
+                i,
+                bounds,
+                axes,
+                fade_axes.mask_fade(f),
+                rs,
+                sc * s,
+                vp_bot,
+                false,
+                allow_layer,
+                allow_sfb,
+                *rounded,
+                (clip, fade, fade_origin),
+                layers,
+            );
             if loop_drawn {
                 let root_inh = self.root_inh();
                 self.paint.note_slide(
-                    &self.tree.nodes,
+                    &self.tree,
                     self.tree.geom(&self.commit.layout),
                     &self.motion,
                     &self.scene,
@@ -465,7 +451,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
         if n.scroll.is_some()
             && let Some(st) = self.scroll.scrolls.get(&n.id)
         {
-            let vp_bot = if self.paint.spatial.active_rigid_sid().is_some() { self.scene.presented(n.id).map_or_else(|| p.rect.edges()[3], |pr| pr.rect.edges()[3]) } else { p.rect.edges()[3] };
+            let vp_bot = if self.paint.spatial.active_rigid_sid().is_some() { self.scene_presented_at(i, n.id).map_or_else(|| p.rect.edges()[3], |pr| pr.rect.edges()[3]) } else { p.rect.edges()[3] };
             let stuck = self.stuck_offset_with_lag(i, vp_bot);
             let offset = stuck.map_or(st.offset, |(o, _)| o);
             let held = self.bottom_offset(i, vp_bot).is_some_and(|b| (offset - b).abs() < 0.5);
@@ -480,16 +466,15 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
                     .scroll_content(i)
                     .map(|c| self.tree.node(c).id)
                     .and_then(|cid| {
-                        let cr = self.scene.rest(cid)?;
-                        let cp = self.scene.presented(cid)?;
+                        let cr = self.scene_rest(cid)?;
+                        let cp = self.scene_presented(cid)?;
                         Some(f64::from(cp.rect.edges()[1] - cr.edges()[1]))
                     })
                     .unwrap_or(0.0);
                 let d_bot = self
-                    .scene
-                    .rest(n.id)
+                    .scene_rest_at(i, n.id)
                     .and_then(|vr| {
-                        Some(f64::from(self.scene.presented(n.id)?.rect.edges()[3] - vr.edges()[3]))
+                        Some(f64::from(self.scene_presented_at(i, n.id)?.rect.edges()[3] - vr.edges()[3]))
                     })
                     .unwrap_or(0.0);
                 d_top - d_bot
@@ -551,11 +536,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
                 next_rigid[0] -= st.drawn_x;
             }
         }
-        let baked_scroll = self.tree.has_retained_layer
-            && self.apply_baked_retained_fallback_scroll(i, s, dx, dy, next_rigid, &mut next_cold);
-        if !baked_scroll {
-            self.step_node_rigid_glide(i, &pc_orig, &mut next_cold, *next_rigid, scroll_y, s);
-        }
+        self.step_node_rigid_glide(i, &pc_orig, &mut next_cold, *next_rigid, scroll_y, s);
         if open_cache && sc > 1e-4 {
             *dx += (r_exact[0] / s - rect_pt[0]) / sc;
             let off_y = (r_exact[1] / s - rect_pt[1]) / sc;
@@ -676,42 +657,20 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
     fn finish_sticky_fade_cold(&mut self, i: usize, s: f32, first_instance: usize, faded_slot: Option<usize>) {
-        if !self.should_skip_retained_root_scroll_fade(i) {
-            let n = self.tree.node(i);
-            if n.scroll.is_some()
-                && n.scroll_edges.fade_style.below_sticky
-                && n.scroll_edges.fade > 0.0
-            {
-                if n.scroll_axes.x() {
-                    self.scroll.sticky_frame.mark_below_sticky_x();
-                }
-                if n.scroll_axes.y() {
-                    self.scroll.sticky_frame.mark_below_sticky_y();
-                }
-            }
-            self.fade_below_header(i, s);
-        }
-        self.fade_beside_sticky_with_own(i, s, first_instance, faded_slot);
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn record_retained_chrome_span_cold(
-        &mut self,
-        i: usize,
-        first_instance: usize,
-        layers: &[(usize, usize, usize)],
-    ) {
-        if let Some(bridge) = self.paint.present.as_deref_mut()
-            && !bridge.frame_captures.is_empty()
+        let n = self.tree.node(i);
+        if n.scroll.is_some()
+            && n.scroll_edges.fade_style.below_sticky
+            && n.scroll_edges.fade > 0.0
         {
-            let opened_layer = layers.last().is_some_and(|&(owner, _, _)| owner == i);
-            let start = first_instance.min(self.instances.len()) as u32;
-            let end = self.instances.len() as u32;
-            if start < end || opened_layer {
-                bridge.chrome_paint_spans.push((self.tree.node(i).id, start, end, opened_layer));
+            if n.scroll_axes.x() {
+                self.scroll.sticky_frame.mark_below_sticky_x();
+            }
+            if n.scroll_axes.y() {
+                self.scroll.sticky_frame.mark_below_sticky_y();
             }
         }
+        self.fade_below_header(i, s);
+        self.fade_beside_sticky_with_own(i, s, first_instance, faded_slot);
     }
 }
 
@@ -731,5 +690,4 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
     fn store_unturned_drawn_cold(&mut self, i: usize, n_nodes: usize, r: [f32; 4], s: f32, direct_shape_turn: bool, full_clip: [f32; 4]);
     fn store_slow_inh_cold(&mut self, a: SlowInhColdArgs<'_>) -> (u16, u32);
     fn finish_sticky_fade_cold(&mut self, i: usize, s: f32, first_instance: usize, faded_slot: Option<usize>);
-    fn record_retained_chrome_span_cold(&mut self, i: usize, first_instance: usize, layers: &[(usize, usize, usize)]);
 }

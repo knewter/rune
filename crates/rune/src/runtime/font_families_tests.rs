@@ -267,8 +267,7 @@ fn paragraph_layout_of<S>(rt: &Runtime<S>, key: &str) -> std::rc::Rc<crate::text
     let node = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node `{key}`"));
     match node.text_layout() {
@@ -668,7 +667,7 @@ fn async_fallback_arrival_reruns_view_in_pass_two_when_layout_size_changes() {
     }
 
     fn target_size(rt: &Runtime<State>) -> [f32; 2] {
-        let i = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("target")).expect("target node");
+        let i = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("target")).expect("target node");
         let t = rt.core().node_target(i);
         [t[2], t[3]]
     }
@@ -704,7 +703,7 @@ fn async_fallback_arrival_reruns_view_in_pass_two_when_layout_size_changes() {
         .get()
         .expect("layout_size must settle on Frame 0");
     assert!(det.core_mut().text.set_families("IBM Plex Mono", "Inter"));
-    det.core_mut().commit.clear_memo();
+    { let core = det.core_mut(); core.commit.clear_memo(&mut core.tree, &mut core.scene); }
     det.core_mut().commit.layout.mark_all_dirty();
     assert!(
         !det.core().commit.dirty,

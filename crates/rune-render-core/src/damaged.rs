@@ -218,6 +218,7 @@ impl<'a, T> IntoIterator for &'a RectList<T> {
 /// Fullscreen exact-texel blit shader used when the presentation drawable lacks `COPY_DST`
 /// (for example WebGL2 canvas targets): copies every texel via `textureLoad` with no filtering
 /// and no blending.
+#[cfg(not(target_arch = "wasm32"))]
 pub const BLIT_WGSL: &str = r#"
 @group(0) @binding(0) var source: texture_2d<f32>;
 @vertex fn vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
@@ -228,6 +229,11 @@ pub const BLIT_WGSL: &str = r#"
     return textureLoad(source, vec2<i32>(point.xy), 0);
 }
 "#;
+// Keep below the verbatim `r#"` arm so `split_once` extractors read the raw shader.
+/// Fullscreen exact-texel blit shader on `wasm32`
+/// (minified via `crate::wgsl_minify::minify` to preserve the exact WGSL token stream).
+#[cfg(target_arch = "wasm32")]
+pub const BLIT_WGSL: &str = "@group(0)@binding(0)var source:texture_2d<f32>;@vertex fn vs(@builtin(vertex_index)index:u32)->@builtin(position)vec4<f32>{let points=array(vec2(-1.0,-1.0),vec2(3.0,-1.0),vec2(-1.0,3.0));return vec4(points[index],0.0,1.0);}@fragment fn fs(@builtin(position)point:vec4<f32>)->@location(0)vec4<f32>{return textureLoad(source,vec2<i32>(point.xy),0);}";
 
 /// Whether a partial-damage pass can clear a scissored rectangle in the retained texture to
 /// `clear`: opaque clears overwrite via the blended clear quad, and transparent black
@@ -372,9 +378,17 @@ impl Renderer {
 
     /// The armed frame redraws its rectangles over a current kept frame, and no layer is among
     /// what it draws there: `prepare` leaves the layers as the last frame planned and drew them.
+    /// Per `DamageState::runs`, `None` or a slice shorter than the armed rect count (including
+    /// outer-empty `Some(vec![])`) falls back to unculled `draw_layer_range`, whereas
+    /// `Some(vec![vec![]])` covers one armed rect with zero reaching runs.
     pub fn cycle_leaves_layers(&self) -> bool {
         let d = lock(&self.damage);
-        d.loop_armed && !d.armed.is_empty() && d.runs.as_ref().is_some_and(|r| !r.is_empty()) && !d.layers_reached && d.retained.is_current()
+        let rect_count = d.armed.len().min(MAX_RECTS);
+        d.loop_armed
+            && rect_count > 0
+            && d.runs.as_ref().is_some_and(|r| r.len() >= rect_count)
+            && !d.layers_reached
+            && d.retained.is_current()
     }
 
     /// After every frame: whether it redrew only the armed rectangles, or why not. A frame that
@@ -586,3 +600,7 @@ impl Renderer {
     }
 
 }
+
+#[cfg(test)]
+#[path = "inline_wgsl_fast_tests.rs"]
+mod inline_wgsl_fast_tests;

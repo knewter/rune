@@ -584,8 +584,7 @@ fn rejects_invalid_utf8_out_of_bounds_and_stale_requests() {
     let (core, mut app) = rt.split_mut();
     let path = core
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.id == nid)
         .unwrap()
         .path
@@ -837,8 +836,7 @@ fn pointer_cursor_passthrough_and_web_value_dispatch() {
     let path = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("ed"))
         .unwrap()
         .path
@@ -887,7 +885,7 @@ fn opt_ed_view(s: &EdState, cx: &mut Cx<EdState>) -> El {
 }
 
 fn key_path<S: 'static>(rt: &Runtime<S>, key: &str) -> String {
-    rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().path.to_string()
+    rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap().path.to_string()
 }
 
 fn drain_del<S: 'static>(rt: &mut Runtime<S>, path: &str, nid: rune_motion::NodeId, payload: DelegateTextPayload) -> bool {
@@ -970,8 +968,8 @@ fn rejects_delegated_text_actions_in_secure_owned_portal() {
     );
     rt.frame(0.0);
     let ppath = key_path(&rt, "ed");
-    assert!(rt.core().tree.nodes.iter().any(|n| n.key.as_deref() == Some("sp") && n.in_secure() && !n.is_secure()));
-    let (idx, node) = rt.core().tree.nodes.iter().enumerate().find(|(_, n)| n.key.as_deref() == Some("ed")).unwrap();
+    assert!(rt.core().tree.find_slot(|n| n.key.as_deref() == Some("sp") && n.in_secure() && !n.is_secure()).is_some());
+    let (idx, node) = rt.core().tree.walk_nodes().find(|(_, n)| n.key.as_deref() == Some("ed")).unwrap();
     // `prepare_text` sets `text.redacted` on inherited-secure inputs for cache isolation, so `is_secure()` is true while `a11y.secure` stays false.
     assert!(node.in_secure() && !node.a11y.secure && node.input.as_deref().is_some_and(|i| !i.edit.is_secure()) && node.text().is_some_and(|t| t.redacted));
     let (nid, pid) = (node.id, element_id(node.id));

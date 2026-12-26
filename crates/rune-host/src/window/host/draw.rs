@@ -86,8 +86,6 @@ impl Host {
     fn draw_with(&mut self, resizing: bool, from_display_tick: bool) {
         let Some(guard) = frame::DrawGuard::enter(self) else { return };
         #[cfg(target_os = "macos")]
-        guard.host.revoke_metal_pose_lease();
-        #[cfg(target_os = "macos")]
         rune_objc::autoreleasepool(|| guard.host.draw_inner(resizing, from_display_tick));
         #[cfg(not(target_os = "macos"))]
         guard.host.draw_inner(resizing, from_display_tick);
@@ -134,16 +132,16 @@ impl Host {
         }
         let frame_scope = self.observability.enter_frame(&mut self.frame_reports);
         let saved_attempt = frame_scope.saved_attempt();
+        let mut state = FrameState::default();
+        state.frame_scope = frame_scope;
         let mut frame = WindowFrame {
             host: self,
             resizing,
             from_display_tick,
-            state: FrameState {
-                frame_scope,
-                ..FrameState::default()
-            },
+            state,
         };
         let _outcome = host_step::run(&mut frame);
+        frame.state.clear_looped();
         #[cfg(target_os = "macos")]
         self.sync_macos_launch_activity();
         #[cfg(target_os = "windows")]
@@ -199,8 +197,6 @@ impl Host {
     #[cfg(target_os = "macos")]
     timeout_cause: Option<TimeoutCause>,
     frame_decision: crate::window::surface::FrameDecision,
-    #[doc(hidden)] pub pose_plan: Option<crate::present::PosePlan>,
-    encoded_present_frame_id: Option<crate::present::FrameId>,
     #[doc(hidden)] pub quiet_tick: QuietTick,
     ran_loop_step: bool,
     looped: Option<Vec<u32>>,
@@ -241,6 +237,24 @@ impl Host {
     under_alpha_checked: bool,
     #[cfg(target_os = "windows")]
     win32_ime: reacquire::DeferredIme,
+}
+
+impl FrameState {
+    /// Recycles any checked-out `loop_step` patched-indices buffer before clearing `looped` so
+    /// `LOOP_PATCHED_IN_FLIGHT` stays balanced across fallback paths, early exits, and unwinds.
+    #[inline]
+    fn clear_looped(&mut self) {
+        if let Some(buf) = self.looped.take() {
+            quiet::recycle_loop_patched_scratch(buf);
+        }
+    }
+}
+
+impl Drop for FrameState {
+    #[inline]
+    fn drop(&mut self) {
+        self.clear_looped();
+    }
 }
 
 #[doc(hidden)] pub struct WindowFrame<'a> {
@@ -456,7 +470,7 @@ impl WindowFrame<'_> {
         }
         if ok && let Some(info) = after_step && cur_rt_srgb != prev_rt_srgb {
             self.state.ran_loop_step = false;
-            self.state.looped = None;
+            self.state.clear_looped();
             let more = self.host.app.frame(0.0);
             info.runtime_animating |= more;
             info.animating |= more;
@@ -529,7 +543,7 @@ impl WindowFrame<'_> {
             if !wants_dc { paint.set_native_dot_cycles(false); }
             if !wants_ca { paint.set_native_carets(false); }
             self.state.ran_loop_step = false;
-            self.state.looped = None;
+            self.state.clear_looped();
             let more = self.host.app.frame(0.0);
             info.runtime_animating |= more;
             info.animating |= more;
@@ -555,12 +569,8 @@ impl WindowFrame<'_> {
     fn prepare_macos_acquire(&mut self) -> bool {
         let may_restore = self.host.life.shown() && self.host.life.uncovered() || self.host.launcher();
         let rt = self.host.app.rt();
-        let want_after = !self.state.hidden
-            && (rt.has_pending_after_presented() || rt.wants_present_feedback());
-        let keep_after = want_after
-            || self.host.after_presented.has_pending_drawable()
-            || rt.has_pending_present_confirmations()
-            || self.host.has_metal_pose_lease_or_undrained();
+        let want_after = !self.state.hidden && rt.has_pending_after_presented();
+        let keep_after = want_after || self.host.after_presented.has_pending_drawable();
         let obs_on = self.host.frame_reports.obs_fast_path_target().is_some();
         if let Some(l) = self.host.win.as_mut() {
             if may_restore {

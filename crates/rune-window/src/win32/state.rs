@@ -34,7 +34,7 @@ pub(crate) use self::cursor_sync::{OsCursorSyncPlan, RectTuple, plan_os_cursor_s
 
 use super::dll;
 use super::event_loop::SET_RETAIN_STATE_ON_SIZE_MSG_ID;
-use super::fullscreen::apply_fullscreen_diff;
+use super::fullscreen::{apply_fullscreen_diff, fullscreen_swp_activate_flag};
 use super::icon::{SelectedCursor, WinIcon};
 use super::show_plan::{
     execute_maximize_action, plan_apply_diff_show, show_window_maximized_no_activate,
@@ -275,6 +275,10 @@ pub(crate) struct WindowState {
     pub(crate) redraw_requested: bool,
     pub(crate) dragging: bool,
     pub(crate) pending_drag: Option<PendingOsDrag>,
+    pub(crate) active_pointer_down: Option<(u32, (i32, i32))>,
+    pub(crate) promoted_drag_pointer: Option<u32>,
+    pub(crate) active_rune_pointers: Vec<u32>,
+    pub(crate) forwarded_drag_pointers: Vec<u32>,
     pub(crate) skip_taskbar: bool,
 }
 
@@ -376,6 +380,10 @@ impl WindowState {
             redraw_requested: false,
             dragging: false,
             pending_drag: None,
+            active_pointer_down: None,
+            promoted_drag_pointer: None,
+            active_rune_pointers: Vec::new(),
+            forwarded_drag_pointers: Vec::new(),
             skip_taskbar: false,
         }
     }
@@ -556,7 +564,7 @@ impl WindowFlags {
             return;
         }
 
-        let activate = self.contains(Self::MARKER_ACTIVATE);
+        let activate = self.contains(Self::MARKER_ACTIVATE) && !new.contains(Self::NO_ACTIVATE);
         let plan = plan_apply_diff_show(self, new, diff);
         if let Some(cmd) = plan.show_before_z_order {
             // SAFETY: `window` is a valid HWND owned by this UI thread.
@@ -683,14 +691,11 @@ impl WindowFlags {
                     crate::win32::ignore(SetWindowPlacement(window, &placement));
                 }
             }
-            let mut swp = SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED;
-            if !new.contains(Self::VISIBLE)
-                || !new.intersects(
-                    Self::MARKER_EXCLUSIVE_FULLSCREEN | Self::MARKER_BORDERLESS_FULLSCREEN,
-                )
-            {
-                swp |= SWP_NOACTIVATE;
-            }
+            let swp = SWP_NOZORDER
+                | SWP_NOMOVE
+                | SWP_NOSIZE
+                | SWP_FRAMECHANGED
+                | fullscreen_swp_activate_flag(new);
             crate::win32::ignore(SetWindowPos(window, ptr::null_mut(), 0, 0, 0, 0, swp));
             crate::win32::ignore(SendMessageW(
                 window,

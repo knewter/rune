@@ -94,6 +94,9 @@ pub mod render {
     #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot", feature = "uber-shaders", feature = "layer-effects", feature = "icons"))]
     #[path = "spatial_node_tests.rs"]
     mod spatial_node_tests;
+    #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot", feature = "icons"))]
+    #[path = "spatial_image_residency_tests.rs"]
+    mod spatial_image_residency_tests;
     #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot"))]
     #[path = "spatial_tree_tests.rs"]
     mod spatial_tree_tests;
@@ -106,6 +109,12 @@ pub mod render {
     #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot"))]
     #[path = "spatial_rigid_translate_tests.rs"]
     mod spatial_rigid_translate_tests;
+    #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot"))]
+    #[path = "spatial_fade_chain_tests.rs"]
+    mod spatial_fade_chain_tests;
+    #[cfg(all(test, target_os = "windows", feature = "uber-shaders", feature = "layer-effects", feature = "icons", feature = "embedded-fonts"))]
+    #[path = "warp_spatial_lcd_tests.rs"]
+    mod warp_spatial_lcd_tests;
     #[cfg(all(test, not(target_arch = "wasm32"), feature = "media"))]
     #[path = "upload_surfaces_tests.rs"]
     mod upload_surfaces_tests;

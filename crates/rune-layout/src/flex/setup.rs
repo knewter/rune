@@ -3,17 +3,18 @@
 use crate::geom::{AvailableSpace, MaybeMath, MaybeResolve, Point, Rect, ResolveOrZero, Size};
 use crate::length::LengthPercentageAuto;
 use crate::scratch::{
-    FlexItem, RectAxisExt, SizeAxisExt, compute_scrollable_overflow_contribution,
+    FlexItem, OptF32, OptSize, RectAxisExt, SizeAxisExt, compute_scrollable_overflow_contribution,
     resolve_self_alignment_safety, sort_by_order_keys, wrap_is_multi_line, wrap_is_reverse,
 };
 use crate::solver::LayoutSolver;
 use crate::solver::aspect::{ContainerCtx, resolve_flex_child_sizing};
-use crate::store::{LayoutStore, SlotId, SlotMeta};
+use crate::store::{BoxLayout, LayoutStore, SlotId, SlotMeta};
+pub(super) use crate::style::EXTREME_LAYOUT_COORD;
 use crate::style::LayoutStyle;
 use crate::solver::StepOutcome;
 use crate::types::{
     AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, Baselines, BoxGenerationMode,
-    BoxSizing, Direction, FlexWrap, JustifyContent, Layout, LayoutInput,
+    BoxSizing, Direction, FlexWrap, JustifyContent, LayoutInput,
     LayoutOutput, OofCandidates, OofPositioningArea, Overflow, Position, SizingMode,
 };
 
@@ -22,9 +23,6 @@ use super::{AlgoConstants, FlexBoxMetrics, resolve_normal_alignment};
 
 /// Sentinel `fast_base` indicating a fast-path frame owns no slice in `SolverScratch::fast_children`.
 pub(super) const NO_FAST_SLICE: u32 = u32::MAX;
-
-/// Threshold below which up to 7 additions/subtractions of coordinates cannot overflow `f32`.
-pub(super) const EXTREME_LAYOUT_COORD: f32 = f32::MAX * 0.125;
 
 /// Validated container geometry shared by `try_enter_fast_col` and `try_enter_fast_row`.
 #[derive(Debug, Clone, Copy)]
@@ -91,9 +89,9 @@ pub(super) fn fast_child_margins_safe(fc: &FastChild, mh: f32, mv: f32) -> bool 
 }
 
 #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
-pub(super) fn fast_child_is_extreme(fc: &FastChild, mh: f32, mv: f32, total: f32) -> bool {
-    fc.main.abs() > EXTREME_LAYOUT_COORD || fc.cross.abs() > EXTREME_LAYOUT_COORD
-        || total.abs() > EXTREME_LAYOUT_COORD || !fast_child_margins_safe(fc, mh, mv)
+pub(super) fn fast_child_is_extreme(fc: &FastChild, margins_safe: bool, total: f32) -> bool {
+    !margins_safe || fc.main.abs() > EXTREME_LAYOUT_COORD || fc.cross.abs() > EXTREME_LAYOUT_COORD
+        || total.abs() > EXTREME_LAYOUT_COORD
 }
 
 #[cold]
@@ -106,22 +104,14 @@ fn append_fast_oof(src: &mut OofCandidates, cx: f32, cy: f32, dst: &mut OofCandi
 
 #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
 pub(super) fn record_fast_child(
-    store: &mut LayoutStore, cs_idx: usize, order: u32, cx: f32, cy: f32, fc: &FastChild,
+    store: &mut LayoutStore, cs_idx: usize, cx: f32, cy: f32, fc: &FastChild,
     lo: &mut LayoutOutput, border: Rect<f32>, is_scroll: bool,
     oof_candidates: &mut OofCandidates, overflow_rect: &mut Rect<f32>,
 ) -> Size<f32> {
     let size = lo.size;
-    store.set_box_layout(
+    store.set_box_layout_precomputed(
         cs_idx,
-        &Layout {
-            order, location: Point { x: cx, y: cy }, size,
-            scrollable_overflow_rect: lo.scrollable_overflow_rect,
-            scrollbar_size: Size {
-                width: if fc.overflow.y == Overflow::Scroll { fc.scrollbar_width } else { 0.0 },
-                height: if fc.overflow.x == Overflow::Scroll { fc.scrollbar_width } else { 0.0 },
-            },
-            border: fc.border, padding: fc.padding, margin: fc.margin,
-        },
+        BoxLayout { x: cx, y: cy, w: size.width, h: size.height, inset: fc.inset },
     );
     if !lo.oof_candidates.is_empty() {
         append_fast_oof(&mut lo.oof_candidates, cx, cy, oof_candidates);
@@ -240,11 +230,39 @@ pub(super) fn resolve_fast_box(
 /// Computes `(grow_free, rem_free_main, extreme)` when a definite-main container has at least one
 /// eligible growing child, matching `flexible::step_resolve_flexible_lengths` and
 /// `align::distribute_remaining_free_space` bit-for-bit.
+/// Re-resolves only `unmeasured_auto_cross` entries in place once `eff_inner_cross` is known.
+#[cold]
+#[inline(never)]
+pub(super) fn refresh_unmeasured_auto_cross(
+    store: &mut LayoutStore, bx: &FastContainerBox, fast_base: usize, active_count: usize,
+    eff_inner_cross: f32, is_col: bool, whole_rows: bool, allow_grow: bool, allow_shrink: bool,
+) -> bool {
+    let inner_cross = if is_col { bx.inner_w } else { bx.inner_h };
+    let has_hidden = active_count != bx.count;
+    let mut ak = 0usize;
+    for k in 0..bx.count {
+        let cs_idx = store.curr_children[bx.c_start + k] as usize;
+        if has_hidden && store.styles[cs_idx].box_generation_mode() == BoxGenerationMode::None {
+            continue;
+        }
+        let slot_idx = fast_base + ak;
+        if store.scratch.fast_children[slot_idx].unmeasured_auto_cross() {
+            let Some(updated) = resolve_fast_child(
+                &store.styles[cs_idx], store.meta[cs_idx], bx.inner_w, bx.main_pct, inner_cross,
+                Some(eff_inner_cross), bx.align_items, is_col, whole_rows, false, allow_grow,
+                allow_shrink, false,
+            ) else { return false; };
+            store.scratch.fast_children[slot_idx] = updated;
+        }
+        ak += 1;
+    }
+    debug_assert_eq!(ak, active_count);
+    true
+}
+
 pub(super) fn finalize_fast_grow(
-    store: &LayoutStore, cached: Option<(usize, usize)>, c_start: usize, count: usize,
-    inner_w: Option<f32>, main_pct: Option<f32>, inner_cross: Option<f32>, eff_inner_cross: f32,
-    eff_inner_main: f32, total_gap: f32, total_main: f32, total_grow: f32,
-    align_items: AlignItems, is_col: bool, whole_rows: bool, mut extreme: bool,
+    store: &LayoutStore, fast_base: usize, active_count: usize, eff_inner_main: f32,
+    total_gap: f32, total_main: f32, total_grow: f32, is_col: bool, mut extreme: bool,
 ) -> Option<(f32, f32, bool)> {
     if !total_grow.is_finite() || !total_main.is_finite() || total_main > eff_inner_main { return None; }
     let raw_free = eff_inner_main - total_main;
@@ -253,32 +271,15 @@ pub(super) fn finalize_fast_grow(
     } else { 0.0 };
     if !raw_free.is_finite() || !grow_free.is_finite() { return None; }
     let mut used_items = 0.0f32;
-    let mut visit = |fc: FastChild| -> bool {
+    for &fc in &store.scratch.fast_children[fast_base..fast_base + active_count] {
         let main = resolved_fast_main(fc.main, fc.flex_grow, grow_free, total_grow);
         let mm = if is_col { fc.margin.vertical_axis_sum() } else { fc.margin.horizontal_axis_sum() };
         let outer_m = main + mm;
-        if !main.is_finite() || !outer_m.is_finite() || (fc.flex_grow > 0.0 && main < fc.cpb_main) { return false; }
+        if !main.is_finite() || !outer_m.is_finite() || (fc.flex_grow > 0.0 && main < fc.cpb_main) { return None; }
         used_items += outer_m;
         if main.abs() > EXTREME_LAYOUT_COORD || outer_m.abs() > EXTREME_LAYOUT_COORD
             || used_items.abs() > EXTREME_LAYOUT_COORD
         { extreme = true; }
-        true
-    };
-    if let Some((base, len)) = cached {
-        for &fc in &store.scratch.fast_children[base..base + len] {
-            if !visit(fc) { return None; }
-        }
-    } else {
-        for k in 0..count {
-            let cs_idx = store.curr_children[c_start + k] as usize;
-            let cs = &store.styles[cs_idx];
-            if cs.box_generation_mode() == BoxGenerationMode::None { continue; }
-            let fc = resolve_fast_child(
-                cs, store.meta[cs_idx], inner_w, main_pct, inner_cross, Some(eff_inner_cross),
-                align_items, is_col, whole_rows, false, true, false, false,
-            )?;
-            if !visit(fc) { return None; }
-        }
     }
     let free_main = eff_inner_main - (total_gap + used_items);
     (used_items.is_finite() && free_main.is_finite()).then_some((grow_free, free_main, extreme))
@@ -415,7 +416,8 @@ pub(super) fn generate_anonymous_flex_items(
         let padding = cs.padding().resolve_or_zero(c.node_inner_size.width);
         let border = cs.border().resolve_or_zero(c.node_inner_size.width);
         let pb_sum = (padding + border).sum_axes();
-        let adj = if cs.box_sizing() == BoxSizing::ContentBox { pb_sum } else { Size::ZERO };
+        let content_box = cs.box_sizing() == BoxSizing::ContentBox;
+        let adj = if content_box { pb_sum } else { Size::ZERO };
         let rel = if cs.position() == Position::Relative {
             let ins = cs.inset().zip_with_size(c.node_inner_size, |p, s| p.maybe_resolve(s));
             resolve_relative_inset(ins, c)
@@ -430,28 +432,27 @@ pub(super) fn generate_anonymous_flex_items(
             node: child.to_node(),
             order: index as u32,
             css_order,
-            size: sizing.size.maybe_resolve(pct_res).maybe_apply_aspect_ratio(sizing.aspect_ratio).maybe_add(adj),
+            size: OptSize::from_option(sizing.size.maybe_resolve(pct_res).maybe_apply_aspect_ratio(sizing.aspect_ratio).maybe_add(adj)),
             size_style: sizing.size,
-            min_size: sizing.min_size.maybe_resolve(pct_res).maybe_add(adj),
-            max_size: sizing.max_size.maybe_resolve(pct_res).maybe_add(adj),
-            aspect_ratio: sizing.aspect_ratio,
+            flex_basis_style: sizing.flex_basis,
+            min_size: OptSize::from_option(sizing.min_size.maybe_resolve(pct_res).maybe_add(adj)),
+            max_size: OptSize::from_option(sizing.max_size.maybe_resolve(pct_res).maybe_add(adj)),
+            aspect_ratio: OptF32::from_option(sizing.aspect_ratio),
             relative_inset: rel,
             margin: cs.margin().resolve_or_zero(c.node_inner_size.width),
-            margin_is_auto: cs.margin().map(LengthPercentageAuto::is_auto),
             padding,
             border,
             align_self: resolve_normal_alignment(cs.align_self().unwrap_or(c.align_items))
                 .resolve_self_relative(cs.direction(), c.layout_direction, c.is_column),
             overflow: cs.overflow(),
             contain: cs.contain(),
+            flags: FlexItem::pack_flags(cs.margin().map(LengthPercentageAuto::is_auto), content_box),
             scrollbar_width: cs.scrollbar_width(),
             flex_grow: cs.flex_grow(),
             flex_shrink: cs.flex_shrink(),
-            flex_basis_is_definite: false,
             flex_basis: 0.0,
             inner_flex_basis: 0.0,
             violation: 0.0,
-            frozen: false,
             resolved_minimum_main_size: 0.0,
             hypothetical_inner_size: Size::ZERO,
             hypothetical_outer_size: Size::ZERO,
@@ -489,8 +490,9 @@ pub(super) fn determine_available_space(
 
 pub(in crate::flex) fn item_known_dimension_definiteness(c: &AlgoConstants, item: &FlexItem) -> Size<bool> {
     let dir = c.dir;
-    let main_def = c.has_definite_main_size || item.flex_basis_is_definite;
-    let has_auto = item.margin_is_auto.cross_start(dir) || item.margin_is_auto.cross_end(dir);
+    let main_def = c.has_definite_main_size || item.flex_basis_is_definite();
+    let m_auto = item.margin_is_auto();
+    let has_auto = m_auto.cross_start(dir) || m_auto.cross_end(dir);
     let cross_sz = item.size_style.cross_axis(dir);
     let stretched = !has_auto
         && (cross_sz.is_stretch()
@@ -508,7 +510,7 @@ pub(super) fn verify_fast_col_extreme(
     let active_count = s.active_count as usize;
     let mut cursor_y = s.inset.top;
     let mut active_k = 0usize;
-    let mut check_fc = |fc: FastChild| -> bool {
+    let check_fc = |fc: FastChild| -> bool {
         let main = resolved_fast_main(fc.main, fc.flex_grow, s.grow_free, s.total_grow);
         let off_m = crate::scratch::compute_alignment_offset(
             s.free_main,
@@ -533,42 +535,7 @@ pub(super) fn verify_fast_col_extreme(
                 fc.aself,
             )
     };
-    if s.fast_base != NO_FAST_SLICE {
-        let base = s.fast_base as usize;
-        for &fc in &store.scratch.fast_children[base..base + active_count] {
-            if !check_fc(fc) {
-                return false;
-            }
-        }
-    } else {
-        let c_start = s.child_start as usize;
-        for k in 0..s.count as usize {
-            let cs_idx = store.curr_children[c_start + k] as usize;
-            let cs = &store.styles[cs_idx];
-            if cs.box_generation_mode() == BoxGenerationMode::None {
-                continue;
-            }
-            let Some(fc) = resolve_fast_child(
-                cs,
-                store.meta[cs_idx],
-                s.inner_w,
-                s.main_pct,
-                s.inner_w,
-                Some(s.eff_inner_w),
-                s.align_items,
-                true,
-                s.whole_rows,
-                false,
-                s.total_grow > 0.0,
-                false,
-                false,
-            ) else {
-                return false;
-            };
-            if !check_fc(fc) {
-                return false;
-            }
-        }
-    }
-    true
+    debug_assert_ne!(s.fast_base, NO_FAST_SLICE);
+    let base = s.fast_base as usize;
+    store.scratch.fast_children[base..base + active_count].iter().copied().all(check_fc)
 }

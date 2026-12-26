@@ -1,7 +1,7 @@
 use crate::{Color, Cx, El, Env, Runtime, col, el};
 
 fn node_index_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
-    rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).expect("keyed node")
+    rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).expect("keyed node")
 }
 
 #[test]
@@ -193,61 +193,6 @@ fn interaction_changes_reuses_hover_hold_scratch_and_matches_known_top() {
 }
 
 #[test]
-fn observe_pointer_falls_back_to_live_hit_when_retained_layers_are_active() {
-    use crate::present::{PropertyUpdate, RetainedLayerId, RetainedLayerSpec};
-    use rune_motion::Vec2;
-
-    fn retained_view(_: &(), _: &mut Cx<()>) -> El {
-        el().key("root")
-            .size(400.0, 240.0)
-            .child(
-                el().key("ret-box")
-                    .absolute(10.0, 10.0)
-                    .size(80.0, 40.0)
-                    .hit()
-                    .hover(Color::WHITE)
-                    .retained_layer(
-                        RetainedLayerSpec::new(RetainedLayerId(91))
-                            .with_translation(Vec2::new(150.0, 40.0)),
-                    ),
-            )
-    }
-
-    let mut rt = Runtime::new((), retained_view, (400.0, 240.0), Env::new(true, 1.0));
-    rt.frame(0.0);
-    assert!(rt.core().has_active_retained_layers());
-    let ret_box = node_index_by_key(&rt, "ret-box");
-
-    // Base (untranslated) coordinates do not hit the retained layer.
-    assert!(!rt.observe_pointer(40.0, 25.0));
-    assert_eq!(rt.core().pos_top(), None);
-
-    // Presented coordinates `(160..240, 50..90)` hit `ret-box` via live retained hit-testing.
-    assert!(rt.observe_pointer(190.0, 65.0));
-    assert_eq!(rt.core().pos_top(), Some(ret_box));
-    rt.frame(1.0 / 60.0);
-    assert!(!rt.observe_pointer(200.0, 65.0), "staying inside settled retained layer is quiet");
-
-    // Presenter-only translation update advances live hit geometry without changing `commit_gen`.
-    let gen_before = rt.core().commit.commit_gen();
-    assert!(
-        rt.present_send_property(PropertyUpdate::SetTranslation {
-            id: RetainedLayerId(91),
-            target: Vec2::new(220.0, 80.0),
-            spring: None,
-        })
-        .is_some()
-    );
-    assert_eq!(rt.core().commit.commit_gen(), gen_before);
-    // Old presented position `(200, 65)` now misses `ret-box`, and new `(255, 105)` hits it.
-    assert!(rt.observe_pointer(201.0, 65.0));
-    assert_eq!(rt.core().pos_top(), None);
-    rt.frame(1.0 / 60.0);
-    assert!(rt.observe_pointer(255.0, 105.0));
-    assert_eq!(rt.core().pos_top(), Some(ret_box));
-}
-
-#[test]
 fn node_lists_hover_or_press_nodes_is_sparse_and_covers_all_predicates() {
     use crate::Anim;
     use crate::runtime::node_lists::NodeLists;
@@ -306,14 +251,14 @@ fn node_lists_hover_or_press_nodes_is_sparse_and_covers_all_predicates() {
     expected.sort_unstable();
 
     let lists = rt.core_mut().node_lists();
-    assert_eq!(*lists, NodeLists::of(&rt.tree.nodes));
+    assert_eq!(*lists, NodeLists::of_tree(&rt.tree));
     assert!(
         lists.hover_or_press_nodes.windows(2).all(|w| w[0] < w[1]),
         "hover_or_press_nodes must stay strictly ascending"
     );
     assert_eq!(lists.hover_or_press_nodes, expected);
     assert_eq!(keys.len(), 19);
-    assert!(rt.tree.nodes.len() >= 80);
+    assert!(rt.tree.live_len() >= 80);
     assert!(rt.tree.fresh_node_lists(rt.commit.commit_gen()).is_some());
 
     let mut candidates = Vec::new();
@@ -372,8 +317,8 @@ fn interaction_changes_short_circuits_same_top_leaf_and_plain_container() {
     let leaf_a = node_index_by_key(&rt, "leaf-a");
     let leaf_b = node_index_by_key(&rt, "leaf-b");
     let plain_container = node_index_by_key(&rt, "plain-container");
-    let leaf_a_id = rt.tree.nodes[leaf_a].id;
-    let leaf_b_id = rt.tree.nodes[leaf_b].id;
+    let leaf_a_id = rt.tree.node(leaf_a).id;
+    let leaf_b_id = rt.tree.node(leaf_b).id;
 
     // Settle on `leaf-a`.
     rt.pointer_move(30.0, 25.0);
@@ -470,8 +415,8 @@ fn non_leaf_top_with_hover_descendant_does_not_short_circuit() {
     let child = node_index_by_key(&rt, "unhit-child");
     let grand_parent = node_index_by_key(&rt, "grand-parent");
     let grand_child = node_index_by_key(&rt, "grand-child");
-    let child_id = rt.tree.nodes[child].id;
-    let grand_child_id = rt.tree.nodes[grand_child].id;
+    let child_id = rt.tree.node(child).id;
+    let grand_child_id = rt.tree.node(grand_child).id;
 
     rt.pointer_move(25.0, 25.0);
     rt.frame(1.0 / 60.0);
@@ -516,7 +461,7 @@ fn empty_top_with_unhit_hover_node_does_not_short_circuit() {
 
     let mut rt = Runtime::new((), view, (200.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let unhit_id = rt.tree.nodes[node_index_by_key(&rt, "unhit")].id;
+    let unhit_id = rt.tree.node(node_index_by_key(&rt, "unhit")).id;
 
     rt.pointer_move(20.0, 30.0);
     rt.frame(1.0 / 60.0);

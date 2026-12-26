@@ -14,7 +14,7 @@ use rune_layout::prelude::{CompactLength, Display, FlexDirection as TaffyFlexDir
 
 use crate::text::TextFlow;
 
-use super::super::{Node, RuntimeCore, is_elided_inline_child};
+use super::super::{Node, RuntimeCore, is_elided_inline_child_tree};
 
 /// Minimum horizontal overflow (in logical view points) reported by
 /// [`Runtime::overflow_warnings`](crate::Runtime::overflow_warnings).
@@ -214,8 +214,7 @@ impl RuntimeCore {
     ///   fields) with a line or unbreakable word wider than their content box by more than `1.0`
     ///   pt (single-line text inputs are exempt).
     pub fn overflow_warnings(&self) -> Vec<OverflowWarning> {
-        let len = self.tree.nodes.len();
-        if len == 0 {
+        if self.tree.is_empty() {
             return Vec::new();
         }
         let scale = if self.env.scale.is_finite() && self.env.scale > 0.0 {
@@ -223,7 +222,7 @@ impl RuntimeCore {
         } else {
             1.0
         };
-        let mut flags = vec![0u8; len];
+        let mut flags = vec![0u8; self.tree.slot_cap()];
         let mut out = Vec::new();
 
         for i in self.tree.walk_present() {
@@ -234,10 +233,9 @@ impl RuntimeCore {
                 .map_or(0, |p| flags[p]);
 
             let skip_self = (parent_flags & SKIP_SUBTREE) != 0
-                || n.is_moved_stub()
                 || n.hidden()
                 || self.subtree_exiting(i)
-                || is_elided_inline_child(&self.tree.nodes, self.geom(), i);
+                || is_elided_inline_child_tree(&self.tree, self.geom(), i);
             if skip_self {
                 flags[i] = SKIP_SUBTREE;
                 continue;
@@ -364,10 +362,10 @@ impl RuntimeCore {
         if order.is_empty() {
             return Vec::new();
         }
-        let len = self.tree.nodes.len();
-        let mut skipped = vec![false; len];
-        let mut in_textbox = vec![false; len];
-        let mut has_editable = vec![false; len];
+        let cap = self.tree.slot_cap();
+        let mut skipped = vec![false; cap];
+        let mut in_textbox = vec![false; cap];
+        let mut has_editable = vec![false; cap];
 
         for &i in &order {
             let n = self.tree.node(i);
@@ -376,11 +374,10 @@ impl RuntimeCore {
                 .filter(|&p| self.tree.is_present(p))
                 .is_some_and(|p| skipped[p]);
             if parent_skipped
-                || n.is_moved_stub()
                 || n.hidden()
                 || self.subtree_exiting(i)
                 || is_overlay_or_portal(n)
-                || is_elided_inline_child(&self.tree.nodes, self.geom(), i)
+                || is_elided_inline_child_tree(&self.tree, self.geom(), i)
             {
                 skipped[i] = true;
                 continue;

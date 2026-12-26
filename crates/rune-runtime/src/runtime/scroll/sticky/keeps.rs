@@ -170,7 +170,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn build_keep_shifted(&self, i: usize, s: usize, old_s: usize, fallbacks: Vec<KeepCandidate>) -> Keep {
         let old_i = super::shifted_idx(old_s, s, i);
         let hold = (self.tree.has_sticky && self.scroll.stuck.len() == self.paint.drawn.len())
-            .then(|| self.scroll.stuck_header_shifted(&self.tree.nodes, i, s, old_s))
+            .then(|| self.scroll.stuck_header_shifted(&self.tree, i, s, old_s))
             .flatten()
             .map(|h| Hold {
                 path: self.tree.node(h).path.clone(),
@@ -200,9 +200,9 @@ impl RuntimeCore {
     /// when the upcoming commit is an eligible `CommitKind::Retained` splice.
     #[doc(hidden)] pub fn capture_keeps_scoped(&mut self, tx: &mut Tx, scope_retained: bool) {
         // The last frame's rects describe these nodes only until a commit replaces them; when a
-        // retained splice cleared `built`, restore deferred exterior anchor skips from `built_ids`
+        // retained splice cleared `built`, restore deferred exterior anchor skips from `built_id_at`
         // instead of dropping them before the follow-up commit measures.
-        if !self.tree.built || self.paint.drawn.len() != self.tree.nodes.len() {
+        if !self.tree.built || self.paint.drawn.len() != self.tree.slot_cap() {
             if !self.tree.built {
                 self.restore_scoped_anchor_keeps();
                 self.capture_explicit_keeps_from_built(tx);
@@ -223,40 +223,27 @@ impl RuntimeCore {
     }
 
     /// Captures explicit `Tx::keep_on_screen` targets after a retained splice cleared `tree.built`
-    /// while `tree.built_ids`, `paint.drawn`, and `scroll.stuck` still hold the pre-splice frame.
+    /// while `tree.built_id_at`, `paint.drawn`, and `scroll.stuck` still hold the pre-splice frame.
     #[cold]
     #[inline(never)]
     fn capture_explicit_keeps_from_built(&mut self, tx: &mut Tx) {
         let keys = tx.take_cold(|cold| &mut cold.keep_on_screen);
         let drawn_len = self.paint.drawn.len();
-        if keys.is_empty() || drawn_len == 0 || self.tree.built_ids.len() != drawn_len {
+        if keys.is_empty()
+            || drawn_len == 0
+            || self.tree.built_compacted()
+            || self.tree.built_slot_cap() != drawn_len
+        {
             return;
         }
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         for key in keys {
-            let Some(i) = self.live_named(None, &key).filter(|&i| i < present_len) else { continue };
-            let Some(s) = self.viewport_of(i).filter(|&s| s < present_len) else { continue };
+            let Some(i) = self.live_named(None, &key).filter(|&i| self.tree.is_present(i)) else { continue };
+            let Some(s) = self.viewport_of(i).filter(|&s| self.tree.is_present(s)) else { continue };
             let vp_id = self.tree.node(s).id;
-            let old_s = if self.tree.built_ids.get(s) == Some(&vp_id) {
-                Some(s)
-            } else {
-                self.tree.built_ids.iter().position(|&id| id == vp_id)
-            };
-            let Some(old_s) = old_s else { continue };
-            // EG2-PR7A: verifies a contiguous slice matching `built_ids[old_s..old_end]`.
-            let mut sub_end = s + 1;
-            while sub_end < present_len && self.tree.node(sub_end).parent().is_some_and(|p| p >= s) {
-                sub_end += 1;
-            }
-            let Some(old_end) = old_s.checked_add(sub_end - s).filter(|&e| e <= drawn_len) else {
-                continue;
-            };
-            if i <= s
-                || i >= sub_end
-                || !self.tree.nodes[s..sub_end]
-                    .iter()
-                    .zip(&self.tree.built_ids[old_s..old_end])
-                    .all(|(node, &built_id)| node.id == built_id)
+            let Some(old_s) = self.tree.built_slot_of_id(s, vp_id) else { continue };
+            if i == s
+                || !self.tree.contains_descendant(s, i)
+                || !super::super::anchor::subtree_matches_built_ids(&self.tree, s, old_s)
             {
                 continue;
             }
@@ -544,7 +531,7 @@ impl RuntimeCore {
         // viewport again, including growth committed while the collapse is still settling.
         self.scroll.requests.step(requests::EndClamps { shown: |k: &Keep| {
             let Some(i) = self.tree.find_path(&k.path, |_| true) else { return requests::Shown::Unmounted };
-            let Some(s) = vertical_viewport(&self.tree.nodes, i) else { return requests::Shown::Loose };
+            let Some(s) = vertical_viewport_tree(&self.tree, i) else { return requests::Shown::Loose };
             if !self.scroll.scrolls.get(&self.tree.node(s).id).is_some_and(|st| st.pinned()) { return requests::Shown::Free; }
             requests::Shown::Pinned(keep_y_at(&self.paint, self.env.scale, i, s))
         } });
@@ -590,9 +577,8 @@ impl RuntimeCore {
     fn finish_keeps_cold(&mut self) {
         let mut requests = std::mem::take(&mut self.scroll.requests);
         let store = self.scene.store();
-        let nodes = &self.tree.nodes;
-        let node_index = &self.tree.node_index;
-        let index_valid = node_index.len() == nodes.len();
+        let tree = &self.tree;
+        let index_valid = tree.node_index.len() == tree.live_len();
         let has_scene_active = store.active_len() > 0;
         let has_moving_grows = self.motion.grows.values().any(|g| g.moving());
         let has_slack_scrolls = self
@@ -610,7 +596,7 @@ impl RuntimeCore {
                 return false;
             }
             if !index_valid {
-                return nodes.iter().any(|n| {
+                return tree.walk_nodes().any(|(_, n)| {
                     path_within(n.path.as_str(), viewport)
                         && (store.is_animating(n.id, prop::FRAME)
                             || store.is_animating(n.id, prop::TRAVEL)
@@ -622,17 +608,16 @@ impl RuntimeCore {
                                 .is_some_and(|st| st.slack.height() != 0.0 || st.slack.moving()))
                 });
             }
-            let vp_id = self.tree.path_ids.get(viewport).copied();
+            let vp_id = tree.path_ids.get(viewport).copied();
             let id_within = |id: NodeId| {
                 if vp_id == Some(id) {
-                    return node_index
-                        .get(&id)
-                        .and_then(|&idx| nodes.get(idx))
+                    return tree
+                        .slot_of_id(id)
+                        .and_then(|idx| tree.get_node(idx))
                         .is_some_and(|n| n.path == viewport);
                 }
-                node_index
-                    .get(&id)
-                    .and_then(|&idx| nodes.get(idx))
+                tree.slot_of_id(id)
+                    .and_then(|idx| tree.get_node(idx))
                     .is_some_and(|n| path_within(n.path.as_str(), viewport))
             };
             (has_scene_active

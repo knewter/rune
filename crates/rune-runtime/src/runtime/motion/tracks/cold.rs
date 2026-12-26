@@ -191,7 +191,7 @@ pub(super) fn prune_landed_flights(motion: &mut MotionState, scene: &Scene, trac
     // Screen travel ends once it lands and no ancestor still moves. An exiting flight
     // stays lifted until it's gone.
     motion.flying.retain(|(id, _)| {
-        scene.store().has(*id, prop::TRAVEL) || matches!(scene.phase(*id), Some(PresencePhase::Exiting { .. }))
+        scene.store().has(*id, prop::TRAVEL) || scene_access::is_exiting_phase(scene, *id)
     });
     if motion.flying.len() != before {
         let flipped = motion.launches.keep(&motion.flying, tracing);
@@ -246,8 +246,8 @@ pub(super) fn size_frac_slow(scene: &Scene, id: NodeId, rare: &types::NodeRare) 
     }
     if mask == 0 { return [None, None]; }
     [
-        ((mask & types::NodeRare::RETIRED_W_FRAC) != 0).then(|| scene.get(id, P_W_FRAC).unwrap_or(1.0).max(0.0)),
-        ((mask & types::NodeRare::RETIRED_H_FRAC) != 0).then(|| scene.get(id, P_H_FRAC).unwrap_or(1.0).max(0.0)),
+        ((mask & types::NodeRare::RETIRED_W_FRAC) != 0).then(|| scene_access::get_custom(scene, id, P_W_FRAC).unwrap_or(1.0).max(0.0)),
+        ((mask & types::NodeRare::RETIRED_H_FRAC) != 0).then(|| scene_access::get_custom(scene, id, P_H_FRAC).unwrap_or(1.0).max(0.0)),
     ]
 }
 
@@ -280,7 +280,7 @@ pub(super) fn flight_rest_delta_slow(
     scene: &Scene, n: &Node, p_rect: rune_motion::Rect, own_sc: f32, row_h: f32, args: FlightRestArgs,
 ) -> [f32; 4] {
     let (k_d, a_d, a_to) = args.held;
-    let own_off = scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+    let own_off = scene_access::get_offset_or_zero(scene, n.id);
     let (end_rect, anc_off) = match scene.path_end(n.id) {
         Some(r) => (r.translated(own_off), args.anc_off),
         // Path ended while exiting: `p_rect` already rides `parent_origin` (includes `anc_off`).
@@ -409,8 +409,8 @@ pub(super) fn schedule_loop_wake(
 
 #[cold] #[inline(never)]
 pub(super) fn interaction_scale_slow(scene: &Scene, id: NodeId, has_press: bool, has_hover: bool, has_group: bool) -> f32 {
-    let pk = if has_press { scene.get(id, P_PRESS_SCALE).unwrap_or(1.0) } else { 1.0 };
-    let hk = if has_hover { scene.get(id, P_HOVER_SCALE).unwrap_or(1.0) } else { 1.0 };
-    let gk = if has_group { scene.get(id, P_GROUP_SCALE).unwrap_or(1.0) } else { 1.0 };
+    let pk = if has_press { scene_access::get_custom(scene, id, P_PRESS_SCALE).unwrap_or(1.0) } else { 1.0 };
+    let hk = if has_hover { scene_access::get_custom(scene, id, P_HOVER_SCALE).unwrap_or(1.0) } else { 1.0 };
+    let gk = if has_group { scene_access::get_custom(scene, id, P_GROUP_SCALE).unwrap_or(1.0) } else { 1.0 };
     pk * hk * gk
 }

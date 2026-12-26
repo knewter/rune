@@ -3,10 +3,11 @@
 //! hijacking scroll when the user manually scrolled the caret offscreen.
 
 use super::CaretFollowCheck;
+use crate::runtime::motion::tracks::scrolling::scrolled_delta_f64_tree;
 use crate::runtime::{
     AppDriver, Commit, CommitWhy, NodeId, RuntimeCore, ScrollKeyAnchor, ScrollReveal, Tx, XMotion,
-    caret_index, element_path, scroll_edge, scroll_touch, scrolled_delta_f64,
-    single_line_offset, sticky, text_height, text_width, text_x_flow,
+    caret_index, element_path, scroll_edge, scroll_touch, single_line_offset, sticky, text_height,
+    text_width, text_x_flow,
 };
 
 const WIDTH_EPS: f32 = 1e-3;
@@ -121,7 +122,7 @@ impl RuntimeCore {
                 return;
             }
             let child_scroller_top_f64 = inner_y.map(|child| {
-                let csd = scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, child);
+                let csd = scrolled_delta_f64_tree(&self.tree, &self.scroll.scrolls, &self.commit.virtuals, child);
                 let ctop = f64::from(self.node_target(child)[1]) + csd[1];
                 (self.tree.node(child).id, ctop - vy0)
             });
@@ -149,7 +150,7 @@ impl RuntimeCore {
         let Some(snap) = self.edit.reflow_caret.as_ref() else { return };
         let mut blocked = Vec::new();
         for vp in &snap.viewports {
-            let Some(&v) = self.tree.node_index.get(&vp.id) else { continue };
+            let Some(v) = self.tree.slot_of_id(vp.id) else { continue };
             let vp_path = self.tree.node(v).path.as_str();
             if reveals.iter().any(|r| self.reveal_targets_viewport(v, vp_path, r.scope.as_deref(), &r.key)) {
                 blocked.push(vp.id);
@@ -192,14 +193,14 @@ impl RuntimeCore {
         {
             if snap.check.changed(snap.check.path.as_str(), &vi.edit) { return; }
             let any_vp_w_changed = snap.viewports.iter().any(|vp| {
-                self.tree.node_index.get(&vp.id).is_some_and(|&v| {
+                self.tree.slot_of_id(vp.id).is_some_and(|v| {
                     (self.node_content_width(v) - vp.old_content_w).abs() > WIDTH_EPS
                 })
             });
             if !any_vp_w_changed { return; }
             let blocked_virtual = snap.viewports.iter().any(|vp| {
                 snap.blocked_reveals.contains(&vp.id)
-                    || self.tree.node_index.get(&vp.id).is_some_and(|&v| {
+                    || self.tree.slot_of_id(vp.id).is_some_and(|v| {
                         let vp_path = &self.tree.node(v).path;
                         self.viewport_has_blocking_request(vp.id, vp_path)
                             || self.tx_targets_viewport_axis(tx, v, false)
@@ -209,8 +210,8 @@ impl RuntimeCore {
             if blocked_virtual { return; }
             self.reveal_row(app, &ScrollReveal::into_view(None, snap.check.path.clone()), true, &[]);
             for vp in &snap.viewports {
-                if let Some(&v) = self.tree.node_index.get(&vp.id) {
-                    self.scroll.cancel_viewport(&self.tree.built_ids, &self.tree.node(v).path, Some(vp.id));
+                if let Some(v) = self.tree.slot_of_id(vp.id) {
+                    self.scroll.cancel_viewport(&self.tree.node(v).path, Some(vp.id));
                 }
             }
             self.step_scroll(0.0);
@@ -227,7 +228,7 @@ impl RuntimeCore {
         let field_w_changed = (self.node_content_width(i) - snap.old_field_content_w).abs() > WIDTH_EPS;
         let any_w_changed = field_w_changed
             || snap.viewports.iter().any(|vp| {
-                self.tree.node_index.get(&vp.id).is_some_and(|&v| {
+                self.tree.slot_of_id(vp.id).is_some_and(|v| {
                     (self.node_content_width(v) - vp.old_content_w).abs() > WIDTH_EPS
                 })
             });
@@ -240,7 +241,7 @@ impl RuntimeCore {
 
         // Vertical pass: innermost-outward.
         for vp in &snap.viewports {
-            let Some(&v) = self.tree.node_index.get(&vp.id) else { continue };
+            let Some(v) = self.tree.slot_of_id(vp.id) else { continue };
             if !self.tree.node(v).scroll_axes.y() { continue; }
             let vp_w_changed = (self.node_content_width(v) - vp.old_content_w).abs() > WIDTH_EPS;
             if !field_w_changed && !vp_w_changed { continue; }
@@ -253,7 +254,7 @@ impl RuntimeCore {
                 continue;
             }
             if self.scroll.requests.owns(&vp_path) || self.scroll.scoped_anchors_skipped {
-                self.scroll.cancel_viewport(&self.tree.built_ids, &vp_path, Some(vp.id));
+                self.scroll.cancel_viewport(&vp_path, Some(vp.id));
             }
             if caret_dirty {
                 let Some(next) = self.caret_rect_f64(i) else { break };
@@ -272,9 +273,9 @@ impl RuntimeCore {
                 cur_y
             } else if vp.old_scroll_y > 0.5 {
                 let raw = if let Some((child_id, old_child_top)) = vp.child_scroller_top_f64
-                    && let Some(&ci) = self.tree.node_index.get(&child_id)
+                    && let Some(ci) = self.tree.slot_of_id(child_id)
                 {
-                    let csd = scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, ci);
+                    let csd = scrolled_delta_f64_tree(&self.tree, &self.scroll.scrolls, &self.commit.virtuals, ci);
                     let new_child_top = f64::from(self.node_target(ci)[1]) + csd[1] - vy0;
                     (cur_y + (new_child_top - old_child_top)).clamp(0.0, max_y)
                 } else {
@@ -322,7 +323,7 @@ impl RuntimeCore {
 
         // Horizontal pass: innermost-outward (`scroll_x` / `scroll_xy`, `Flow::Rtl`-aware).
         for vp in &snap.viewports {
-            let Some(&v) = self.tree.node_index.get(&vp.id) else { continue };
+            let Some(v) = self.tree.slot_of_id(vp.id) else { continue };
             if !self.tree.node(v).scroll_axes.x() { continue; }
             let vp_w_changed = (self.node_content_width(v) - vp.old_content_w).abs() > WIDTH_EPS;
             if !field_w_changed && !vp_w_changed { continue; }
@@ -369,7 +370,6 @@ impl RuntimeCore {
                 }
             }
             self.materialize_eager_scroll_culls();
-            self.invalidate_pose_for_programmatic_scroll();
         }
     }
 
@@ -382,7 +382,7 @@ impl RuntimeCore {
 
     fn viewport_visible_rect_f64(&self, v: usize) -> [f64; 4] {
         let vt = self.node_target(v);
-        let sd = scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, v);
+        let sd = scrolled_delta_f64_tree(&self.tree, &self.scroll.scrolls, &self.commit.virtuals, v);
         let x0 = f64::from(vt[0]) + sd[0];
         let x1 = x0 + f64::from(vt[2] - vt[0]);
         let raw_y0 = f64::from(vt[1]) + sd[1];
@@ -402,7 +402,7 @@ impl RuntimeCore {
         let scaled_or_turned = self.turn_of(i).is_some()
             || self.paint.drawn_scale.get(i).is_some_and(|&z| (z - 1.0).abs() > 1e-5);
         if inp.geometry.is_some() || has_above || scaled_or_turned {
-            return self.caret_rect(&self.tree.nodes, i).map(|r| r.map(f64::from));
+            return self.caret_rect_in_tree(i).map(|r| r.map(f64::from));
         }
         let laid = n.text_layout()?;
         let display_caret = caret_index(&inp.edit, spec.display_str(Some(inp)));
@@ -415,13 +415,13 @@ impl RuntimeCore {
         let bb = self.edit.single_line_caret_box(&self.text, laid, inp, redacted, display_caret, inp.edit.affinity, width_pt * s_f32);
         let h = if bb.y1 > bb.y0 { f64::from(bb.y1 - bb.y0) / s } else { f64::from(spec.style.line_px()) };
         let lx = if half > 0.0 { (f64::from(bb.x0) / s - f64::from(half)).max(0.0) } else { f64::from(bb.x0) / s };
-        let sd = scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, i);
+        let sd = scrolled_delta_f64_tree(&self.tree, &self.scroll.scrolls, &self.commit.virtuals, i);
         let [st_dx, st_dy] = if self.tree.has_sticky {
-            sticky::target_shift(&self.tree.nodes, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, i)
+            sticky::target_shift_tree(&self.tree, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, i)
         } else {
             [0.0, 0.0]
         };
-        let stack_dy = f64::from(self.stack_row_dy(&self.tree.nodes, i));
+        let stack_dy = f64::from(self.stack_row_dy_in_tree(i));
         let ins = self.node_inset(n);
         let raw = self.node_target(i);
         let (local_x0, local_x1) = (ins[0], (raw[2] - raw[0]) - ins[2]);
@@ -550,21 +550,21 @@ impl RuntimeCore {
             self.step_scroll(0.0);
         }
         if self.tree.has_released_text_layouts
-            && let Some((fi, _, _)) = self.caret_browse_focus_in(&self.tree.nodes).or_else(|| self.selectable_focus_mounted())
+            && let Some((fi, _, _)) = self.caret_browse_focus_in_tree().or_else(|| self.selectable_focus_mounted())
         {
             self.ensure_text_layout(fi);
         }
         let follow_target = |rt: &Self| -> Option<(usize, [f32; 4])> {
-            if let Some((fi, byte, affinity)) = rt.caret_browse_focus_in(&rt.tree.nodes) {
-                return rt.caret_browse_node_rect(&rt.tree.nodes, fi, byte, affinity).map(|r| (fi, r));
+            if let Some((fi, byte, affinity)) = rt.caret_browse_focus_in_tree() {
+                return rt.caret_browse_node_rect_in_tree(fi, byte, affinity).map(|r| (fi, r));
             }
             if let Some(i) = rt.focused_index()
-                && let Some(r) = rt.caret_rect(&rt.tree.nodes, i)
+                && let Some(r) = rt.caret_rect_in_tree(i)
             {
                 return Some((i, r));
             }
             let (fi, byte, affinity) = rt.selectable_focus_mounted()?;
-            rt.caret_browse_node_rect(&rt.tree.nodes, fi, byte, affinity).map(|r| (fi, r))
+            rt.caret_browse_node_rect_in_tree(fi, byte, affinity).map(|r| (fi, r))
         };
         let Some((i, mut r)) = follow_target(self) else { return };
         let mut scrolled = false;
@@ -582,7 +582,7 @@ impl RuntimeCore {
                     scroll_mutated = false;
                 }
                 let a = usize::from(!horizontal);
-                let sd = scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, v);
+                let sd = scrolled_delta_f64_tree(&self.tree, &self.scroll.scrolls, &self.commit.virtuals, v);
                 let vt = self.node_target(v);
                 let mut start = (f64::from(vt[a]) + sd[a]) as f32;
                 let mut end = start + (vt[a + 2] - vt[a]);

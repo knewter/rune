@@ -10,12 +10,12 @@ fn reference_order(
     tree: &types::TreeState,
     sticky_of: impl Fn(usize) -> bool,
 ) -> (Vec<u32>, Vec<u32>) {
-    let n = tree.nodes.len();
+    let n = tree.live_len();
     let mut first = vec![u32::MAX; n + 1];
     let mut next = vec![u32::MAX; n];
     let mut ranks: Vec<((i32, u8), usize)> = (0..n)
         .map(|i| {
-            let nd = &tree.nodes[i];
+            let nd = tree.node(i);
             let place = if !tree.has_sticky {
                 0
             } else if nd.above.is_some() || nd.handlers.modal.is_some() {
@@ -30,7 +30,7 @@ fn reference_order(
         .collect();
     ranks.sort_unstable();
     for &(_, i) in ranks.iter().rev() {
-        let parent = tree.nodes[i].parent().map_or(0, |p| p + 1);
+        let parent = tree.node(i).parent().map_or(0, |p| p + 1);
         next[i] = first[parent];
         first[parent] = i as u32;
     }
@@ -71,7 +71,7 @@ fn update_layer_paint_order_matches_full_sort_across_ranks_and_sticky() {
     let check_case = |rt: &mut Runtime<()>, label: &str| {
         let core = rt.core_mut();
         let tree = &core.tree;
-        let sticky_of = |i: usize| tree.nodes[i].sticky.as_deref().is_some_and(crate::el::Sticky::has_edge);
+        let sticky_of = |i: usize| tree.node(i).sticky.as_deref().is_some_and(crate::el::Sticky::has_edge);
         let (exp_first, exp_next) = reference_order(tree, sticky_of);
         core.paint.update_layer_paint_order(tree, None, &[], |_| false, sticky_of, |_| false);
         assert_eq!(core.paint.order_first, exp_first, "{label}: order_first mismatch");
@@ -82,9 +82,9 @@ fn update_layer_paint_order_matches_full_sort_across_ranks_and_sticky() {
     check_case(&mut rt, "mixed-sticky-and-paint-order");
     let non_zero_count = rt.core().paint.order_ranks.len();
     assert!(
-        non_zero_count < 16 && rt.core().tree.nodes.len() > 75,
+        non_zero_count < 16 && rt.core().tree.live_len() > 75,
         "only non-default-rank nodes should enter order_ranks (got {non_zero_count} of {})",
-        rt.core().tree.nodes.len(),
+        rt.core().tree.live_len(),
     );
 
     // Same tree with `has_sticky = false` (paint_order only).
@@ -92,30 +92,33 @@ fn update_layer_paint_order_matches_full_sort_across_ranks_and_sticky() {
     check_case(&mut rt, "paint-order-only");
 
     // All-zero ranks even when `has_paint_order = true`.
-    for n in &mut rt.core_mut().tree.nodes {
+    rt.core_mut().tree.for_each_node_mut(|n| {
         if n.vis.paint_order != 0 {
             n.vis.cold_mut().paint_order = 0;
         }
-    }
+    });
     rt.core_mut().tree.has_paint_order = true;
     check_case(&mut rt, "all-zero");
     assert!(rt.core().paint.order_ranks.is_empty());
 
     // All-negative ranks.
-    for (i, n) in rt.core_mut().tree.nodes.iter_mut().enumerate() {
+    let mut i = 0usize;
+    rt.core_mut().tree.for_each_node_mut(|n| {
         n.vis.cold_mut().paint_order = -((i % 5) as i16 + 1);
-    }
+        i += 1;
+    });
     check_case(&mut rt, "all-negative");
 
     // All-positive ranks.
-    for (i, n) in rt.core_mut().tree.nodes.iter_mut().enumerate() {
+    let mut i = 0usize;
+    rt.core_mut().tree.for_each_node_mut(|n| {
         n.vis.cold_mut().paint_order = (i % 5) as i16 + 1;
-    }
+        i += 1;
+    });
     check_case(&mut rt, "all-positive");
 
     // Empty tree with both flags enabled.
-    rt.core_mut().tree.nodes.clear();
-    rt.core_mut().tree.root_origins.clear();
+    rt.core_mut().tree.clear_slots_for_test();
     rt.core_mut().tree.has_paint_order = true;
     rt.core_mut().tree.has_sticky = true;
     rt.core_mut().tree.has_above = false;
@@ -255,7 +258,7 @@ fn paint_state_lazy_growth_and_scale_vecs_stay_zero_cap_until_needed() {
     );
     rt.frame(0.0);
 
-    let n_nodes = rt.core().tree.nodes.len();
+    let n_nodes = rt.core().tree.live_len();
     assert!(n_nodes > 64, "exercise multi-word BitVec (`seen`)");
     let paint = &rt.core().paint;
     assert_eq!(paint.row_dy.capacity(), 0, "row_dy stays 0 capacity without GrowthSpec");
@@ -277,13 +280,11 @@ fn paint_state_lazy_growth_and_scale_vecs_stay_zero_cap_until_needed() {
         s.scale = 0.5;
     });
     rt.frame(1.0 / 60.0);
-    let n_scaled = rt.core().tree.nodes.len();
+    let n_scaled = rt.core().tree.live_len();
     let scaled_idx = rt
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("scaled"))
+        .find_slot(|n| n.key.as_deref() == Some("scaled"))
         .expect("scaled node");
     let root_idx = 0;
     assert_eq!(rt.core().paint.drawn_scale.len(), n_scaled);
@@ -307,13 +308,11 @@ fn paint_state_lazy_growth_and_scale_vecs_stay_zero_cap_until_needed() {
     // Trigger an active growth transition: growth vecs materialize, `drawn_scale` stays empty.
     rt.update(|s, _| s.grow_tall = true);
     rt.frame(1.0 / 60.0);
-    let n_growth = rt.core().tree.nodes.len();
+    let n_growth = rt.core().tree.slot_cap();
     let list_idx = rt
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("list"))
+        .find_slot(|n| n.key.as_deref() == Some("list"))
         .expect("list node");
     assert!(rt.core().paint.drawn_scale.is_empty(), "drawn_scale stays empty on unscaled frame");
     assert_eq!(rt.core().paint.row_dy.len(), n_growth);
@@ -599,7 +598,7 @@ fn sticky_frame_table_interns_bands_handles_overflow_and_preserves_sticky_scroll
         rt_copy.core().scroll.sticky_frame.distinct_bands() <= 16,
         "expected compact sticky bands (<= 16), got {} for {} nodes",
         rt_copy.core().scroll.sticky_frame.distinct_bands(),
-        rt_copy.core().tree.nodes.len()
+        rt_copy.core().tree.live_len()
     );
     for step in 1..=5u32 {
         let y = step as f32 * 36.0;
@@ -829,8 +828,7 @@ fn mark_ranges_into_and_painted_selection_ranges_into_reuse_capacity_in_node_ord
     let first_path = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("first"))
         .unwrap()
         .path
@@ -838,8 +836,7 @@ fn mark_ranges_into_and_painted_selection_ranges_into_reuse_capacity_in_node_ord
     let second_path = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("second"))
         .unwrap()
         .path

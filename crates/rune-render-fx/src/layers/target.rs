@@ -43,6 +43,12 @@ pub struct Target {
     /// Deduplicated image pages baked into this target's cached raster (`cache.is_some()`); `cached_image_mask` tracks pages `< 64`.
     pub cached_images: Vec<usize>,
     pub cached_image_mask: u64,
+    /// Half-open texel bounds `(page, [x0, y0, x1, y1])` baked into this cached raster; empty
+    /// while `cached_images` is non-empty means overflow/untracked (fall back to whole-page).
+    pub cached_image_rects: Vec<(u32, [u32; 4])>,
+    /// True once an image-page/rect upload invalidated this target's cached pixels; cleared on
+    /// recycle/rerender, or on the single elided frame that borrows the prior texture.
+    pub image_invalidated: bool,
     pub blur: Option<layer_blur::Scratch>,
     pub shader: Option<element_shader::Scratch>,
     /// The node and signature of the cached content, if this target is kept.
@@ -56,6 +62,7 @@ pub struct Target {
     /// current frame may reuse it without re-rendering.
     pub rendered_sig: Option<scan::LayerRenderSig>,
     pub rendered_image_mask: u64,
+    pub rendered_spatial_mask: [u64; 4],
     pub encoded_lost_gen: u64,
     pub encoded_error_gen: u64,
     pub encode_sync: std::sync::Arc<encode::TargetEncodeSync>,
@@ -254,10 +261,10 @@ impl LayersPrivFxExt for crate::Renderer {
             identity, composite_parent: None, composite_slab_gen: slab_gen,
             composite_globals: None, composite_globals_state: CompositeGlobalsState::Main,
             base, composite, images: Vec::new(), glyphs: Vec::new(),
-            bound_images: Vec::new(), bound_glyphs: Vec::new(), needed_images: Vec::new(), needed_glyphs: Vec::new(), cached_images: Vec::new(), cached_image_mask: 0,
+            bound_images: Vec::new(), bound_glyphs: Vec::new(), needed_images: Vec::new(), needed_glyphs: Vec::new(), cached_images: Vec::new(), cached_image_mask: 0, cached_image_rects: Vec::new(), image_invalidated: false,
             blur: None, shader: None,
             cache: None, last_used: 0, content_size: [0.0; 2], binding: self.layers.bindings,
-            rendered_sig: None, rendered_image_mask: 0, encoded_lost_gen: 0, encoded_error_gen: 0,
+            rendered_sig: None, rendered_image_mask: 0, rendered_spatial_mask: [0; 4], encoded_lost_gen: 0, encoded_error_gen: 0,
             encode_sync: std::sync::Arc::new(encode::TargetEncodeSync::default()), skip_render: false, mips_valid: std::sync::atomic::AtomicBool::new(false), child_mip_degraded: std::sync::atomic::AtomicBool::new(false), composite_mip0, mip_chain: std::sync::Mutex::new(None),
             #[cfg(any(test, feature = "test-hooks"))]
             outline_rows: self.uber.outlines().map_or(0, rune_gpu::Texture::height) }
