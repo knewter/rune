@@ -1363,4 +1363,41 @@ mod tests {
         #[cfg(debug_assertions)]
         tree.debug_verify_parked_topo();
     }
+
+    /// A page is parked while the tree has 80 slots, and the tree then grows into a third word of
+    /// bits that `parked_bits` never gets. A tentative commit that is rolled back keeps the page.
+    #[test]
+    fn a_rollback_keeps_slots_parked_before_the_tree_grew_past_the_parked_bits() {
+        let mut tree = TreeState::new();
+        let mut undo = crate::runtime::types::CommitUndo::default();
+        let mut delta = crate::runtime::types::CommitDelta::default();
+        for s in 0..80usize {
+            let n = named_node(&mut tree, 100 + s as u64, &format!("r/n{s}"));
+            tree.insert_slot(s, n, None, &mut undo, &mut delta);
+            if s > 0 {
+                tree.attach_child_tail(if s == 76 { 75 } else { 0 }, s, &mut undo, &mut delta);
+            }
+        }
+        tree.set_root_slot(Some(0));
+        tree.stage_park_subtree(&[75], &[75, 76], &mut undo, &mut delta);
+        tree.parked_node_mut(75).set_parent(None);
+        tree.mark_topo_synced();
+        assert_eq!(tree.parked_count(), 2);
+
+        for s in 80..130usize {
+            let n = named_node(&mut tree, 100 + s as u64, &format!("r/n{s}"));
+            tree.insert_slot(s, n, None, &mut undo, &mut delta);
+            tree.attach_child_tail(0, s, &mut undo, &mut delta);
+        }
+        tree.mark_topo_synced();
+        undo.clear();
+        delta.clear();
+
+        tree.save_commit_scalars(&mut undo);
+        tree.rollback_undo(&mut undo);
+        assert_eq!(tree.parked_count(), 2);
+        assert!(tree.is_parked(75) && tree.is_parked(76));
+        #[cfg(debug_assertions)]
+        tree.debug_verify_parked_topo();
+    }
 }
