@@ -15735,7 +15735,6 @@ test('focusA11y clears all stale syncFieldA11y ARIA attributes from activeText w
             d: 'Enter a valid email address',
             rd: 'email input',
             dis: true,
-            ro: true,
             inv: true,
             rq: true,
             ph: 'ada@example.com',
@@ -15746,8 +15745,15 @@ test('focusA11y clears all stale syncFieldA11y ARIA attributes from activeText w
             ti: 'email-field',
         };
 
+        // A read-only textbox is told of through the canvas, so the page's field only has this
+        // attribute left over; it has to go all the same.
+        const focusRich = (over = {}) => {
+            bridge.focusA11y(h, JSON.stringify({ ...richTextbox, ...over }));
+            h.field.setAttribute('aria-readonly', 'true');
+        };
+
         // 1. Textarea -> editable combobox option (activeText stays focused and owns aria-activedescendant).
-        bridge.focusA11y(h, JSON.stringify(richTextbox));
+        focusRich();
         for (const attr of staleAttrs) {
             assert.notEqual(h.textarea.getAttribute(attr), null, `expected ${attr} on focused textarea`);
         }
@@ -15761,7 +15767,7 @@ test('focusA11y clears all stale syncFieldA11y ARIA attributes from activeText w
         }
 
         // 2. Textarea -> plain canvas button (also clears f.fti and aria-autocomplete, resets label).
-        bridge.focusA11y(h, JSON.stringify(richTextbox));
+        focusRich();
         bridge.focusA11y(h, JSON.stringify({ o: 'button', t: 'Submit' }));
         assert.equal(h.textarea.getAttribute('aria-label'), 'Text input');
         assert.equal(h.textarea.getAttribute('aria-autocomplete'), null);
@@ -15771,7 +15777,7 @@ test('focusA11y clears all stale syncFieldA11y ARIA attributes from activeText w
 
         // 3. Single-line <input> -> editable searchbox proxy (preserves fti/fac overrides when supplied).
         h.field = h.input;
-        bridge.focusA11y(h, JSON.stringify({ ...richTextbox, ml: false }));
+        focusRich({ ml: false });
         assert.equal(h.input.getAttribute('aria-invalid'), 'true');
         assert.equal(h.input.getAttribute('aria-required'), 'true');
         bridge.focusA11y(h, JSON.stringify({ o: 'searchbox', t: 'Filter', f: 'Filter', te: true, fti: 'filter-box' }));
@@ -15802,7 +15808,7 @@ test('focusA11y clears all stale syncFieldA11y ARIA attributes from activeText w
         h.textarea.setAttribute = origSet;
         h.textarea.removeAttribute = origRemove;
         bridge.sync(h, '#0/email', 'ada', 0, 3, 3, false);
-        bridge.focusA11y(h, JSON.stringify(richTextbox));
+        focusRich();
         h.textarea.setAttribute('aria-describedby', 'email-err');
         bridge.focusA11y(h, JSON.stringify({
             o: 'option',
@@ -15867,7 +15873,7 @@ test('focusA11y clears all stale syncFieldA11y ARIA attributes from activeText w
 
         // Even when h.key changes without an intermediate sync(), focusFieldKey still prevents skipping cleanup.
         bridge.sync(h, '#0/email-a', '', 0, 0, 0, false);
-        bridge.focusA11y(h, JSON.stringify(richTextbox));
+        focusRich();
         bridge.focusA11y(h, sharedOptionPayload);
         assert.equal(h.textarea.getAttribute('aria-required'), 'true');
         h.key = '#0/email-b';
@@ -18171,4 +18177,18 @@ test('syncA11y separates sibling positioned control runs with a space text node,
         if (prevOffscreenDesc) Object.defineProperty(globalThis, 'OffscreenCanvas', prevOffscreenDesc);
         else delete globalThis.OffscreenCanvas;
     }
+});
+
+test('focusA11y tells of a read-only text box through the canvas, which has the focus', () => {
+    const { h } = setup();
+    bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Message', ro: true, ml: true, v: 'words not sent' }));
+    const proxy = h.focusProxies[h.focusTurn];
+    assert.equal(h.canvas.getAttribute('aria-activedescendant'), proxy.id);
+    assert.equal(proxy.getAttribute('role'), 'textbox');
+    assert.equal(proxy.getAttribute('aria-label'), 'Message');
+    assert.equal(proxy.getAttribute('aria-readonly'), 'true');
+    // Taking text again, the page's own field is the one control.
+    bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Message', ml: true }));
+    assert.equal(h.canvas.getAttribute('aria-activedescendant'), null);
+    bridge.destroy(h);
 });

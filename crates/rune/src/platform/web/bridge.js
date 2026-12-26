@@ -6491,7 +6491,9 @@ export function focusA11y(h, json) {
         clearMirrorSelection(h);
         return;
     }
-    if (f.o === 'textbox' && !f.te && f.f === undefined) {
+    // A read-only textbox is not the page's own field: the canvas keeps the focus, so it is told of
+    // through a proxy, as any other control is. In automation mode its own mirror field has the focus.
+    if (f.o === 'textbox' && !f.te && f.f === undefined && (!f.ro || activeAutoTextbox(h))) {
         // The bridge's real <textarea>, <input>, or <input type="password"> is the sole active control
         // (or the mirror <input>/<textarea> itself in automation mode): clear the canvas focus proxies
         // so no duplicate textbox node appears in the tree.
