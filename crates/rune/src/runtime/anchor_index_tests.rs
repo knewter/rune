@@ -121,3 +121,41 @@ fn update_layer_paint_order_lifts_chained_anchors_through_key_index() {
         prev_rank = r;
     }
 }
+
+#[test]
+fn looking_a_key_up_finds_the_same_element_with_and_without_the_index() {
+    struct App { swapped: bool, gone: bool }
+    fn rows(s: &App, _: &mut Cx<App>) -> El {
+        let group = |key: &str, x: f32| col().key(key).child(el().key("dup").size(x, 10.0));
+        let (a, b) = if s.swapped { (group("g2", 20.0), group("g1", 10.0)) } else { (group("g1", 10.0), group("g2", 20.0)) };
+        col().w_full().h_full()
+            .child(el().key("first").size(10.0, 10.0))
+            .children((!s.gone).then(|| col().key("leaving").transition(crate::Transition::opacity()).child(el().key("only").size(10.0, 10.0))))
+            .child(a)
+            .child(b)
+            .child(el().key("pop").size(20.0, 20.0).anchored("first", Side::Bottom, Align::Start, 4.0))
+            .child(el().key("spin").size(8.0, 8.0).looping(crate::LoopSpec::rotation(1.0)))
+    }
+    let mut rt = Runtime::new(App { swapped: false, gone: false }, rows, (400.0, 400.0), Env::new(true, 2.0));
+    let check = |rt: &mut Runtime<App>, first: &str, only: bool| {
+        // The first frame after a change has no index yet, a later paint of the same nodes has.
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+            let core = rt.core();
+            let dup = core.live_named(None, "dup").unwrap();
+            assert_eq!(dup, at(&core.tree, "dup", Some(first)), "the first in view order of two");
+            assert_eq!(core.live_named(Some("g2"), "dup"), Some(at(&core.tree, "dup", Some("g2"))));
+            assert_eq!(core.live_named(None, "g1/dup"), Some(at(&core.tree, "dup", Some("g1"))));
+            assert_eq!(core.live_named(None, "only").is_some(), only);
+            assert_eq!(core.live_named(None, "nowhere"), None);
+        }
+        assert!(rt.core().key_index().is_some(), "a second paint of the same nodes indexes their keys");
+    };
+    check(&mut rt, "g1", true);
+    rt.update(|s, _| s.swapped = true);
+    check(&mut rt, "g2", true);
+    rt.update(|s, _| s.gone = true);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().tree.find_slot(|n| n.key.as_deref() == Some("only")).is_some(), "still fading out with the element around it");
+    check(&mut rt, "g2", false);
+}
