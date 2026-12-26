@@ -11,7 +11,7 @@ use crate::uber_wgsl::fnv1a_64_lf;
 /// from. Whoever regenerates them writes the new values, which
 /// `the_recorded_shaders_are_the_ones_in_the_archives` prints.
 #[cfg(any(test, target_vendor = "apple"))]
-const METAL: [u64; 2] = [0xa00c_3c21_b842_c82f, 0xf454_5040_7518_2106];
+const METAL: [u64; 2] = [0xa2ae_7127_ab0a_9eae, 0xbfb9_223f_3ed6_07db];
 
 /// The same, for the DX12 archive.
 #[cfg(any(test, target_os = "windows"))]

@@ -128,12 +128,13 @@ Upstream ships its shaders compiled for each GPU API, so a fork that edits one h
 again. The merge of 22 December 2026 edited the glass shaders (`backdrop_blur.wgsl`,
 `backdrop_composite.wgsl` and the filtered composite).
 
-- [ ] **Metal.** On a Mac, run `scripts/precompile-metal-shaders.sh --builtin-only`, put the values
-  the test prints into `METAL` (`crates/rune-render-fx/src/shader_archives.rs`), and rerun
+- [x] **Metal**, 26 December 2026, on Xcode 26.6. After any later change to a built-in shader: on a
+  Mac, run `scripts/precompile-metal-shaders.sh --builtin-only`, put the values the test prints into
+  `METAL` (`crates/rune-render-fx/src/shader_archives.rs`), and rerun
   `precompiled_builtin_and_windfoil_metallibs_match_rune_wgsl` and
-  `the_recorded_shaders_are_the_ones_in_the_archives`. Until then an Apple build has to
+  `the_recorded_shaders_are_the_ones_in_the_archives`. While they are stale an Apple build has to
   enable `metal-wgsl-compiler`, and the build refuses to go on without it. **No macOS or iOS app
-  ships on this fork before this is done.**
+  ships on this fork while they are stale.**
 - [ ] **DX12.** On Windows, run `scripts/precompile-dxbc-shaders.ps1`, then
   `cargo run -p rune --example regen_dxbc`, put the values into `DX12` in the same file, and rerun
   `checked_in_fx_tree_has_zero_stale_shaders_and_archives_are_fresh`. Until then a Windows build has
