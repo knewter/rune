@@ -101,8 +101,9 @@ again. The merge of 22 December 2026 edited the glass shaders (`backdrop_blur.wg
 - [ ] **DX12.** On Windows, run `scripts/precompile-dxbc-shaders.ps1`, then
   `cargo run -p rune --example regen_dxbc`, put the values into `DX12` in the same file, and rerun
   `checked_in_fx_tree_has_zero_stale_shaders_and_archives_are_fresh`. Until then a Windows build has
-  to enable `wgsl-compiler`, and the build refuses to go on without it. **No Windows app ships on
-  this fork before this is done.**
+  to enable `wgsl-compiler`, and the build refuses to go on without it. Dozer ships no Windows app,
+  so the stale copies stay until someone needs one. **No Windows app ships on this fork before this
+  is done.**
 
 Vulkan's are compiled anywhere, by `scripts/precompile-spv-shaders.sh`; run it with any shader edit.
 
@@ -114,5 +115,6 @@ Vulkan's are compiled anywhere, by `scripts/precompile-spv-shaders.sh`; run it w
 | 12 December 2026 | `770052b78` | Many fork features became upstream's |
 | 14 December 2026 | `51ec9b68f` | |
 | 22 December 2026 | `c0af9d08e` | Candidate. Upstream dropped wgpu, winit, Parley and AccessKit for its own code, and with wgpu every OpenGL and WebGL2 renderer. The fork keeps its own; see "Which renderer draws" |
+| 25 December 2026 | `fe9b5cfd5` | Candidate, 376 commits. The element tree in stable slots, spatial nodes on everywhere, `El::retained_layer` gone. The fork's own reads of the tree use the new helpers |
 
 Each merge commit's message is its ledger.
