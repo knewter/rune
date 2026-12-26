@@ -651,10 +651,14 @@ impl LayerHostCore {
     fn prepare_draw(&mut self, rt: &mut RuntimeCore, frame: rune_gpu::SurfaceTexture, has_compositor: bool) -> PreparedEmbedFrame {
         let attached = self.surface.as_ref().expect("surface attached when drawable was acquired");
         let target_format = crate::window::blend_target(attached.config.format, rt.srgb_blend());
-        let target = frame.texture.create_view(&rune_gpu::TextureViewDescriptor {
-            format: (target_format != attached.config.format).then_some(target_format),
-            ..Default::default()
-        });
+        let view_format = (target_format != attached.config.format).then_some(target_format);
+        // One view per swapchain image keeps its framebuffers across frames. A new view each frame
+        // makes them again, and a PowerVR driver allocates and frees a render target's memory with
+        // every framebuffer.
+        #[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop")))]
+        let target = frame.cached_view(view_format);
+        #[cfg(not(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop"))))]
+        let target = frame.texture.create_view(&rune_gpu::TextureViewDescriptor { format: view_format, ..Default::default() });
         let size = (attached.config.width, attached.config.height);
         let dmg_target = EmbedDamageTarget::for_surface(&attached.surface, &attached.config, has_compositor, false);
         self.damage.prepare(&mut self.renderer, &self.gpu, rt, dmg_target);

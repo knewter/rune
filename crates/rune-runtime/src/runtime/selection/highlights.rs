@@ -327,14 +327,18 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn find_highlight_box(&self, key: &str) -> Option<(usize, [f32; 4])> {
         self.tree
             .walk_present()
-            .filter(|&i| {
-                !self.subtree_exiting(i)
-                    && !self.subtree_unmounted(i)
-                    && !self.tree.node_is_secure(i)
-            })
             .find_map(|i| {
                 let n = self.tree.node(i);
                 let highlights = &n.text()?.cold.highlights;
+                // Few texts have highlights: the walks up the tree come after that check, so a
+                // key that is nowhere (`find` on a frame that draws no such element) stays cheap.
+                if highlights.is_empty()
+                    || self.subtree_exiting(i)
+                    || self.subtree_unmounted(i)
+                    || self.tree.node_is_secure(i)
+                {
+                    return None;
+                }
                 let mut layout = None;
                 for (k, h) in highlights.iter().enumerate() {
                     if !h.key.as_deref().is_some_and(|hk| crate::flight::selects_under(key, &n.path, hk)) {
