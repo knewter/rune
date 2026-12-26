@@ -675,8 +675,9 @@ impl RuntimeCore {
 
     /// Centre of the first drawn line box of the link whose id is `id`, in points.
     #[doc(hidden)] pub fn find_link(&self, id: &str) -> Option<(f32, f32)> {
-        self.tree.walk_present().filter(|&i| !self.subtree_exiting(i)).find_map(|i| {
+        self.tree.walk_present().find_map(|i| {
             let k = self.tree.node(i).text()?.cold.links.iter().position(|l| l.id == id)?;
+            if self.subtree_exiting(i) { return None; }
             let (_, r) = self.link_boxes_for(i, k, self.drawn_box(i)).into_iter().next()?;
             Some(((r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5))
         })

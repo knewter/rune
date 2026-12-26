@@ -158,13 +158,16 @@ impl ImageAtlas {
             return false;
         }
         let has_sibling = self.has_uploaded_standalone_sibling(pixels.id, generation);
-        // An image drawn last frame (or already this frame) from an uploaded page keeps that
-        // page: the renderer holds the texture it adopted even after the worker evicts its own
-        // handle to stay under its cap, which a second large picture or a page of new images can
-        // do. Sending it back to the worker would leave it out of the frame until the upload
-        // publishes. An image not drawn lately goes back to the worker, since a renderer at
-        // rest may have let its texture go.
-        if has_sibling && (pixels.image_state().is_none() || self.drawn_lately(pixels.id, generation)) {
+        // With no budget, an evicted image keeps its uploaded page and a replacement goes to the
+        // worker (below). Under a budget the page would be dropped with it, so an image drawn last
+        // frame (or already this frame) stays where it is instead: the renderer holds the texture
+        // it adopted, and sending it back would leave it out of the frame until the upload
+        // publishes. An image not drawn lately goes back to the worker, since a renderer at rest
+        // may have let its texture go.
+        if has_sibling
+            && (pixels.image_state().is_none()
+                || (self.gpu_budget_active() && self.drawn_lately(pixels.id, generation)))
+        {
             return false;
         }
         if !crate::gpu_upload::dispatch_gpu_upload_for_pixels(pixels, device_key) {

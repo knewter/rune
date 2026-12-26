@@ -259,7 +259,7 @@ impl RuntimeCore {
             .walk_present_nodes()
             .filter(|(i, n)| n.key.as_deref().is_some_and(|k| keys.contains(&k)) && !self.subtree_exiting(*i))
             .filter_map(|(i, n)| {
-                let p = self.scene.presented(n.id)?;
+                let p = self.scene_presented_at(i, n.id)?;
                 let drawn = self.paint.drawn.get(i).copied().unwrap_or_else(|| [p.rect.x, p.rect.y + self.root_y_offset(), p.rect.w, p.rect.h]);
                 let opacity = self.paint.inh_scratch.get(i).map_or(p.opacity, |h| h.opacity);
                 Some((n.path.to_string(), self.offset_xywh_for_presented(i, drawn), opacity))

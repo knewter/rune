@@ -535,6 +535,14 @@ fn a_picture_drawn_last_frame_keeps_its_place_when_new_images_arrive() {
             "page {page} drawable"
         );
     }
-    publish(arriving.len());
+    // The new images, and Home's replacement for the handle the worker let go: it is taken into
+    // the page Home is drawn from, and the picture stays where it was.
+    publish(arriving.len() + 1);
+    atlas.end_frame();
+    assert_eq!(
+        atlas.place(home.pixels(), SIZE).map(|p| p.page),
+        Some(home_page),
+        "the replacement lands on the page Home is drawn from"
+    );
     atlas.end_frame();
 }
