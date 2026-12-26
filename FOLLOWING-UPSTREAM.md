@@ -38,8 +38,8 @@ and an app's own profile is not covered. The test is `video::phases` in `rune-me
 | --- | --- | --- | --- | --- |
 | 1.97.1 (22.1.6) | pass | pass | pass | pass |
 | 1.98.1 (22.1.8) | pass | pass | pass | pass |
-| 1.99.0 (23.1.1) | 4 fail | | pass | 10 fail |
-| 1.99.1 (23.1.1) | 4 fail | pass | | 10 fail |
+| 1.99.0 (23.1.1) | 4 fail | pass | pass | 10 fail |
+| 1.99.1 (23.1.1) | 4 fail | pass | pass | 10 fail |
 
 So the fork also builds with Rust 1.97.1, and its app does. After a merge, check it with that compiler:
 a library function stabilised later (`Option::map_or_default`) is the usual break, and Cargo before
