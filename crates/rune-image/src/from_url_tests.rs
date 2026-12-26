@@ -136,10 +136,12 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
         image_manifest.contains(r#"webp = ["runtime", "dep:rune-webp"]"#),
         "rune-image webp feature must wire directly to dep:rune-webp"
     );
+    // By path, not `workspace = true`: Cargo before 1.99 refuses to turn off the default features of
+    // a workspace dependency that keeps them on.
     for dep in ["rune-jpeg", "rune-webp", "rune-exr"] {
         assert!(
             image_manifest.contains(&format!(
-                "{dep} = {{ workspace = true, default-features = false, optional = true }}"
+                "{dep} = {{ path = \"../{dep}\", default-features = false, optional = true }}"
             )),
             "rune-image {dep} dependency must be optional and no_std"
         );
