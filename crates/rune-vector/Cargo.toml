@@ -14,7 +14,7 @@ json = ["dep:rune-json"]
 
 [dependencies]
 rune-core = { workspace = true }
-rune-deflate = { workspace = true, default-features = false }
+rune-deflate = { path = "../rune-deflate", default-features = false }
 rune-json = { workspace = true, optional = true }
 rune-motion = { workspace = true }
 rune-shape = { workspace = true }

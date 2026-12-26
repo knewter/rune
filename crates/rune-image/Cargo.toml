@@ -135,14 +135,14 @@ test-hooks = ["runtime"]
 procwatch = { workspace = true }
 rune-codecs = { workspace = true, default-features = false, optional = true }
 rune-core = { workspace = true }
-rune-deflate = { workspace = true, default-features = false }
-rune-jpeg = { workspace = true, default-features = false, optional = true }
+rune-deflate = { path = "../rune-deflate", default-features = false }
+rune-jpeg = { path = "../rune-jpeg", default-features = false, optional = true }
 rune-svg = { workspace = true, optional = true }
 rune-vector = { workspace = true }
-rune-webp = { workspace = true, default-features = false, optional = true }
+rune-webp = { path = "../rune-webp", default-features = false, optional = true }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
-rune-exr = { workspace = true, default-features = false, optional = true }
+rune-exr = { path = "../rune-exr", default-features = false, optional = true }
 jxl-oxide = { version = "0.12", default-features = false, optional = true }
 libc = { workspace = true, optional = true }
 

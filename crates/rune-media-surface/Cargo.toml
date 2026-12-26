@@ -39,7 +39,7 @@ rune-wgsl-gpu = { workspace = true, optional = true }
 rune-gpu = { workspace = true, features = ["test-shader-archives"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-rune-wgsl = { workspace = true, default-features = false }
+rune-wgsl = { path = "../rune-wgsl", default-features = false }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true, optional = true }

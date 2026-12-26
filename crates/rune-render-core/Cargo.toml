@@ -86,7 +86,7 @@ rune-shape = { workspace = true }
 rune-text = { workspace = true, features = ["embedded-fonts", "icons"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-rune-wgsl = { workspace = true, default-features = false }
+rune-wgsl = { path = "../rune-wgsl", default-features = false }
 
 [lints]
 workspace = true
