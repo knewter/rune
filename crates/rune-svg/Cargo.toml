@@ -18,7 +18,7 @@ text = ["svg", "dep:rune-font"]
 
 [dependencies]
 rune-core = { workspace = true }
-rune-deflate = { workspace = true, default-features = false, optional = true }
+rune-deflate = { path = "../rune-deflate", default-features = false, optional = true }
 rune-font = { workspace = true, optional = true }
 
 [lints]

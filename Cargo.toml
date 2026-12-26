@@ -224,7 +224,7 @@ rune-audio = { path = "crates/rune-audio" }
 rune-avif-parse = { path = "crates/rune-avif-parse" }
 rune-base64 = { path = "crates/rune-base64" }
 rune-brotli = { path = "crates/rune-brotli", default-features = false }
-rune-codecs = { path = "crates/rune-codecs" }
+rune-codecs = { path = "crates/rune-codecs", default-features = false }
 rune-core = { path = "crates/rune-core", default-features = false }
 rune-cpu-boot = { path = "crates/rune-cpu-boot" }
 rune-dbus = { path = "crates/rune-dbus" }

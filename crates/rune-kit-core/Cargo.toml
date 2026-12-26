@@ -9,7 +9,7 @@ description = "Core implementation of generic, themable components for Rune (`Ki
 procwatch = { workspace = true }
 rune = { workspace = true, features = ["css-grid", "full-runtime", "icons", "text-full", "virtual-list"] }
 rune-core = { workspace = true }
-rune-deflate = { workspace = true, default-features = false, optional = true }
+rune-deflate = { path = "../rune-deflate", default-features = false, optional = true }
 rune-font = { workspace = true, optional = true }
 rune-headless = { workspace = true }
 # The built-in syntax highlighter: Desktop's own lexers (syntax).
@@ -17,7 +17,7 @@ rune-highlights = { workspace = true, optional = true }
 rune-markdown = { workspace = true, optional = true }
 rune-mermaid = { workspace = true, optional = true }
 rune-motion = { workspace = true }
-rune-sha = { workspace = true, default-features = false, optional = true }
+rune-sha = { path = "../rune-sha", default-features = false, optional = true }
 # Search's accent folding (`search`): NFD decomposition (shared with `rune-text`); rolling text's
 # graphemes (`containers/rolling_text/every.rs`).
 rune-unicode = { workspace = true }

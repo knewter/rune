@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 rune-core = { workspace = true }
-rune-deflate = { workspace = true, default-features = false }
+rune-deflate = { path = "../rune-deflate", default-features = false }
 rune-fs-watch = { workspace = true }
 rune-json = { workspace = true }
 rune-preview = { workspace = true }

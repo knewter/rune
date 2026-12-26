@@ -315,6 +315,7 @@ fn custom_actions_exposed_and_dispatched_on_atspi_action_interface() {
     assert!(!row_node.do_action(2).unwrap());
 
     let btn_node = node_by_key(&adapter, "btn");
+    assert!(btn_node.interfaces().unwrap().contains(Interface::Action));
     assert_eq!(btn_node.n_actions().unwrap(), 2);
     assert_eq!(btn_node.action_name(0).unwrap(), "click");
     assert_eq!(btn_node.action_name(1).unwrap(), "Pin");

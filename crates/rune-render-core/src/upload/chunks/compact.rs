@@ -527,7 +527,10 @@ impl ChunkArena {
     pub(super) fn take_pending(&mut self) -> PendingCompactScratch {
         self.compact
             .as_deref_mut()
-            .map_or_default(|ca| std::mem::take(&mut ca.pending))
+            // `map` then `unwrap_or_default`: `map_or_default` needs Rust 1.99, whose arm64 code
+            // for these crates is wrong, so the fork also builds on 1.97.
+            .map(|ca| std::mem::take(&mut ca.pending))
+            .unwrap_or_default()
     }
 
     #[inline]

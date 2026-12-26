@@ -44,7 +44,7 @@ tooling = ["devtools", "headless"]
 
 [dependencies]
 procwatch = { workspace = true }
-rune-a11y = { workspace = true, default-features = false, optional = true }
+rune-a11y = { path = "../rune-a11y", default-features = false, optional = true }
 rune-core = { workspace = true }
 rune-edit = { workspace = true, optional = true }
 rune-image = { workspace = true }

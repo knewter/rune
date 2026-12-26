@@ -183,9 +183,13 @@ fn resolve_globals_inner(
         if need_array_len_fns { resolved.array_len_fns = collect_array_length_fns(module); }
     }
     if has_ep {
-        resolved.reachable_fns = Some(ctx.walker.as_ref().map_or_default(|w| {
-            w.visited_fns.iter().copied().map(str::to_owned).collect::<HashSet<String>>()
-        }));
+        resolved.reachable_fns = Some(
+            // Not `map_or_default`, which needs Rust 1.99.
+            ctx.walker
+                .as_ref()
+                .map(|w| w.visited_fns.iter().copied().map(str::to_owned).collect::<HashSet<String>>())
+                .unwrap_or_default(),
+        );
     }
     Ok(resolved)
 }

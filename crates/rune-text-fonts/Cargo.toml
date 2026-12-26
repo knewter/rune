@@ -51,7 +51,7 @@ rune-unicode = { workspace = true }
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 # Optional on native and WASI targets (enabled by `embedded-sans`) for lazy inflation of bundled
 # Inter `.ttf.deflate` faces; browser `wasm32` embeds uncompressed cut-Inter faces instead.
-rune-deflate = { workspace = true, default-features = false, optional = true }
+rune-deflate = { path = "../rune-deflate", default-features = false, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 wasm-bindgen = { workspace = true, optional = true }

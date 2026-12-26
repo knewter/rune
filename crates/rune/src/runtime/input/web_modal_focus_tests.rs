@@ -979,3 +979,44 @@ fn disabled_modal_container_does_not_fire_on_key() {
         assert_eq!(rt.state.hits, 0, "disable_ancestor={disable_ancestor}");
     }
 }
+
+/// Outside `web_focus`: a removed control hands focus to the modal's `autofocus` element when that
+/// element is outside the Tab order, and to the first Tab stop when it is a stop itself.
+#[test]
+fn a_removed_control_rests_focus_on_an_autofocus_heading_outside_the_tab_order() {
+    struct S {
+        heading_order: i32,
+        row: bool,
+    }
+    fn view(s: &S, _cx: &mut Cx<S>) -> El {
+        col().key("root").size(400.0, 300.0).child(
+            col().key("dlg")
+                .size(280.0, 200.0)
+                .role("dialog")
+                .modal(true, |_: &mut S| {})
+                .child(button("close"))
+                .child(
+                    el().key("heading")
+                        .size(120.0, 28.0)
+                        .label("Results")
+                        .focusable(true)
+                        .tab_index(s.heading_order)
+                        .autofocus(),
+                )
+                .children(s.row.then(|| button("row"))),
+        )
+    }
+
+    for (heading_order, expected) in [(-1, "heading"), (0, "close")] {
+        let mut rt = Runtime::new(S { heading_order, row: true }, view, (400.0, 300.0), Env::new(true, 1.0));
+        rt.frame(0.016);
+        assert_eq!(focused_key(&rt).as_deref(), Some("heading"), "order {heading_order}");
+        press(&mut rt, Key::Tab);
+        assert_eq!(focused_key(&rt).as_deref(), Some("row"), "order {heading_order}");
+        rt.update(|s, _| s.row = false);
+        for _ in 0..10 {
+            rt.frame(0.016);
+        }
+        assert_eq!(focused_key(&rt).as_deref(), Some(expected), "order {heading_order}");
+    }
+}

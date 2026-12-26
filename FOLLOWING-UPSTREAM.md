@@ -27,6 +27,24 @@ This fork's `dev` is upstream `anomalyco/rune` `dev` plus the features Dozer nee
 9. Build Dozer on the candidate: its shell tests, desktop, web and phone builds, and the phone's speed against the pin.
 10. Move the fork's `dev` to the candidate.
 
+## Which compiler builds it
+
+Upstream builds with Rust 1.99.1. On arm64 that compiler gets a derived `==` in `rune-media-av` wrong:
+two equal values compare as different. Its own `Cargo.toml` works round it for its test builds only,
+and an app's own profile is not covered. The test is `video::phases` in `rune-media-av`, built for
+`aarch64-unknown-linux-gnu` and run under `qemu-aarch64`; the same test passes on x86-64.
+
+| Rust (LLVM) | opt-level 1 | 2 | 3 | 3, release |
+| --- | --- | --- | --- | --- |
+| 1.97.1 (22.1.6) | pass | pass | pass | pass |
+| 1.98.1 (22.1.8) | pass | pass | pass | pass |
+| 1.99.0 (23.1.1) | 4 fail | | pass | 10 fail |
+| 1.99.1 (23.1.1) | 4 fail | pass | | 10 fail |
+
+So the fork also builds with Rust 1.97.1, and its app does. After a merge, check it with that compiler:
+a library function stabilised later (`Option::map_or_default`) is the usual break, and Cargo before
+1.99 refuses a member's `default-features = false` where the workspace entry leaves them on.
+
 ## Which renderer draws
 
 | Where | Order |
@@ -85,6 +103,11 @@ Chrome 131's GPU process crashes in the driver on a blank page.
 
 - On Linux a text field that is empty and unfocused still answers the AT-SPI `Text` interface as text
   of no length, so a tool can read that it is empty and fill it (`rune-a11y/src/linux/node_text.rs`).
+- When the focused control in an open modal goes away, an `autofocus` element outside the Tab order (a
+  heading) takes focus before the first Tab stop does (`modal_lost_focus`).
+- A rollback keeps parked slots when the tree has grown past the word `parked_bits` ends in
+  (`mask_tail_bits`). Upstream clears them there, and a debug build stops on "dead slot has non-empty
+  topo".
 
 ## Open
 

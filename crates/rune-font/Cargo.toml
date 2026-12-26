@@ -23,7 +23,7 @@ aat = []
 
 [dependencies]
 rune-alloc = { workspace = true }
-rune-unicode = { workspace = true, default-features = false }
+rune-unicode = { path = "../rune-unicode", default-features = false }
 
 [dev-dependencies]
 rune-deflate = { workspace = true }

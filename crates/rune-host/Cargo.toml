@@ -111,7 +111,7 @@ x11 = ["dep:rune-x11", "rune-window/x11", "rune-transfer/x11"]
 bytemuck = { workspace = true }
 procwatch = { workspace = true }
 raw-window-handle = { workspace = true }
-rune-a11y = { workspace = true, default-features = false, optional = true }
+rune-a11y = { path = "../rune-a11y", default-features = false, optional = true }
 rune-codecs = { workspace = true, default-features = false, optional = true }
 rune-core = { workspace = true }
 rune-cpu-boot = { workspace = true, optional = true }

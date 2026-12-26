@@ -10,7 +10,7 @@ default = ["std"]
 std = ["rune-deflate/std"]
 
 [dependencies]
-rune-deflate = { workspace = true, default-features = false }
+rune-deflate = { path = "../rune-deflate", default-features = false }
 
 [lints]
 workspace = true
