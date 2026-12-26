@@ -30,6 +30,15 @@ impl HostState {
         self.blur_allowed.get() && !self.system_reduced_transparency
     }
 
+    /// Whether the renderer drawing now scrolls a page by moving its spatial node. The CPU painter
+    /// moves its own pixels instead, and WebGL2 (`Backend::Gl`) stays without until it is measured.
+    #[inline]
+    #[doc(hidden)]
+    pub fn draws_spatial_nodes(&self) -> bool {
+        !self.renderer_kind.is_cpu()
+            && !self.gpu_adapter_info.as_deref().is_some_and(|info| matches!(info.backend, rune_core::Backend::Gl))
+    }
+
     /// Computes whether blur passes are allowed from the current policy, backend, settled tier,
     /// adapter backend, and OS Reduce Transparency flag.
     #[inline]
