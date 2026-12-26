@@ -169,7 +169,7 @@ impl RuntimeCore {
         let (x, y) = point.unwrap_or(at);
         let (dx, dy) = (x - at.0, y - at.1);
         let [lx, ly] = match live {
-            Some(i) if self.tree.built || self.tree.built_ids.get(i) == Some(&self.tree.node(i).id) => self.to_local(i, x, y),
+            Some(i) if self.tree.built || self.tree.built_id_at(i) == Some(self.tree.node(i).id) => self.to_local(i, x, y),
             _ => [held.drag.start_x + dx, held.drag.start_y + dy],
         };
         let screen = self.screen_at(x, y);
@@ -187,13 +187,13 @@ impl RuntimeCore {
     /// active `on_long_press_drag`'s path left `nodes` only because a sibling shifted an unkeyed
     /// ancestor's index, returns its unique new path so the gesture follows the element across
     /// the commit.
-    #[doc(hidden)] pub fn rebound_press_path(&self, nodes: &[Node]) -> Option<String> {
+    #[doc(hidden)] pub fn rebound_press_path(&self, old: &types::OldTreeView<'_>) -> Option<String> {
         let (old_path, long_press_drag, is_drag, button) = if let Some(held) = self.pointer.press.held() {
             (held.path.as_str(), false, held.drag_handler.is_some(), held.button)
         } else {
             (self.pointer.long_press.active_drag_path()?, true, false, crate::PointerButton::Primary)
         };
-        if nodes.iter().any(|n| n.path == old_path) { return None; }
+        if self.tree.find_present_slot(|n| n.path == old_path).is_some() { return None; }
         let matches = |n: &Node| {
             selectable::same_keyed_path(old_path, &n.path)
                 && if long_press_drag {
@@ -204,13 +204,13 @@ impl RuntimeCore {
                             || n.handlers.gestures.as_ref().is_some_and(|g| g.buttons & button.bit() != 0)))
                 }
         };
-        let mut found = nodes.iter().filter(|n| matches(n));
-        let next = found.next()?;
+        let mut found = self.tree.walk_present_nodes().filter(|(_, n)| matches(n));
+        let (next_slot, next) = found.next()?;
         if found.next().is_some() { return None; }
         // Do not steal another element that was already live at `next.path` before this commit.
-        let already_live = self.tree.nodes.iter().enumerate()
-            .find(|(_, o)| o.id == next.id)
-            .is_some_and(|(oi, _)| !self.subtree_exiting(oi) && !self.subtree_unmounted(oi));
+        let already_live = old
+            .old_slot_by_id(next.id, Some(next_slot))
+            .is_some_and(|oi| old.old_is_present(oi) && !matches!(self.scene_phase_at(next_slot, next.id), Some(PresencePhase::Exiting { .. })));
         (!already_live).then(|| next.path.to_string())
     }
 

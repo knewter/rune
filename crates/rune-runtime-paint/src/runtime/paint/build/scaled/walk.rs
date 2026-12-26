@@ -40,7 +40,6 @@ impl Drop for IsolatedPassGuard<'_> {
     video_clock: super::super::finish::VideoClock,
     video_signature: u64,
     glyph_count: usize,
-    sel_ranges: paint_state::PooledRanges,
     mark_ranges: paint_state::PooledRanges,
     default_ring: Option<usize>,
     emit_caret: bool,
@@ -166,24 +165,21 @@ fn overlaps(rect: [f32; 4], clip: [f32; 4], margin: f32) -> bool {
 /// `PaintKeep::recs` holds matching records, otherwise via a single `parent() >= root` scan.
 #[inline]
 #[doc(hidden)] pub fn subtree_end_fast(
-    nodes: &[Node],
+    tree: &crate::runtime::types::TreeState,
     recs: &[paint_keep::PaintRec],
     root: usize,
 ) -> usize {
-    if recs.len() == nodes.len()
+    let n = tree.slot_cap();
+    if recs.len() == n
         && let Some(rec) = recs.get(root)
-        && rec.id == nodes[root].id
+        && rec.id == tree.node(root).id
     {
-        let end = rec.end as usize;
-        if end > root && end <= nodes.len() {
+        let end = rec.end_from(root);
+        if end > root && end <= n {
             return end;
         }
     }
-    let mut end = root + 1;
-    while end < nodes.len() && nodes[end].parent().is_some_and(|p| p >= root) {
-        end += 1;
-    }
-    end
+    crate::runtime::paint::helpers::tree_subtree_end_excl(tree, root)
 }
 
 /// A presented node with its parent, sticky, anchor and flight transforms applied.
@@ -212,8 +208,8 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
     ) -> Result<([f32; 2], (u32, u32)), String> {
         let _blend = crate::theme::scope(self.paint.srgb_blend);
         let s = self.env.scale;
-        let mut sel_ranges = paint_state::PooledRanges::take();
-        self.painted_selection_ranges_into(sel_ranges.as_mut_vec());
+        let mut sel_buf = paint_state::PooledRanges::take();
+        let sel_ranges = self.painted_selection_ranges_sorted_into(sel_buf.as_mut_vec());
         let mut mark_ranges = paint_state::PooledRanges::take();
         self.mark_ranges_into(mark_ranges.as_mut_vec());
         let mut layers = std::mem::take(&mut self.paint.isolated_layers_scratch);
@@ -231,7 +227,7 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
         let pass = PaintPass {
             mode,
             scale: s,
-            n_nodes: self.tree.nodes.len(),
+            n_nodes: self.tree.slot_cap(),
             now: self.t,
             #[cfg(feature = "media")]
             video_clock: crate::native_surface::Clock::Virtual(self.clock),
@@ -239,7 +235,6 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
             video_clock: super::super::finish::VideoClock,
             video_signature: 0,
             glyph_count: 0,
-            sel_ranges,
             mark_ranges,
             default_ring: self.default_ring_owner(),
             emit_caret: !mode.is_live() && self.caret_window_focused(),
@@ -247,19 +242,36 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
             write_drawn,
             tree_order,
             can_cull_subtrees,
-            all_resting: self.scene.is_all_resting(),
+            all_resting: self.scene_is_all_resting(),
             saved_scroll_drawn: Vec::new(),
             layers,
             active_cache: None,
         };
         let mut guard = IsolatedPassGuard { core: self, pass };
-        guard.core.paint_isolated_nodes_inner(&mut guard.pass, order, scope)
+        guard.core.paint_isolated_nodes_with(&mut guard.pass, sel_ranges, order, scope)
     }
 
     #[inline(never)]
     fn paint_isolated_nodes_inner(
         &mut self,
         pass: &mut PaintPass,
+        order: WalkOrder<'_>,
+        scope: WalkScope<'_>,
+    ) -> Result<([f32; 2], (u32, u32)), String> {
+        self.paint_isolated_nodes_with(pass, crate::runtime::selectable::SortedSelectionRanges::EMPTY, order, scope)
+    }
+}
+
+trait PaintIsolatedNodesWith {
+    fn paint_isolated_nodes_with(&mut self, pass: &mut PaintPass, sel_ranges: crate::runtime::selectable::SortedSelectionRanges<'_>, order: WalkOrder<'_>, scope: WalkScope<'_>) -> Result<([f32; 2], (u32, u32)), String>;
+}
+
+impl PaintIsolatedNodesWith for RuntimeCore {
+    #[inline(never)]
+    fn paint_isolated_nodes_with(
+        &mut self,
+        pass: &mut PaintPass,
+        sel_ranges: crate::runtime::selectable::SortedSelectionRanges<'_>,
         order: WalkOrder<'_>,
         scope: WalkScope<'_>,
     ) -> Result<([f32; 2], (u32, u32)), String> {
@@ -317,9 +329,9 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
             }
 
             let presented_opt = if use_origin_stack {
-                origin_stack.get(&self.scene, i, node_id, node_parent, has_children)
+                origin_stack.get(self.scene_ctx(), i, node_id, node_parent, has_children)
             } else {
-                self.scene.presented(node_id)
+                self.scene_presented_at(i, node_id)
             };
 
             let Some(mut p) = presented_opt else {
@@ -340,12 +352,12 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
             };
             let n = self.tree.node(i);
             let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
-            if snap_disabled && let Some(exact) = self.scene.exact_rect(n.id) {
+            if snap_disabled && let Some(exact) = self.scene_exact_rect(n.id) {
                 p.rect = exact;
             }
             let parent_cold = pinh.cold;
             let parent_clip_id = pinh.clip_id;
-            if n.hidden() || pinh.anchor_hidden() || crate::runtime::commit::inline::is_elided_inline_child(&self.tree.nodes, self.tree.geom(&self.commit.layout), i) {
+            if n.hidden() || pinh.anchor_hidden() || crate::runtime::commit::inline::is_elided_inline_child_tree(&self.tree, self.tree.geom(&self.commit.layout), i) {
                 pos = cold::skip_hidden_isolated_node_cold(self, pass, is_sub_root.then_some(subtree_key), (i, pos, has_children), pinh)?;
                 continue;
             }
@@ -400,7 +412,7 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
                 subtree_key: is_sub_root.then_some(subtree_key),
                 p, pinh, pinh_clips, parent_cold, parent_clip_id, kids_fade, snap_disabled, is_flight, flight_dest, has_children,
             };
-            if let Some(skip_end) = self.paint_isolated_node(pass, &mut target, node, &mut pcold_buf, next)? {
+            if let Some(skip_end) = self::node::paint_isolated_node_sorted(self, pass, &mut target, node, &mut pcold_buf, next, sel_ranges)? {
                 pos = skip_end;
                 continue;
             }

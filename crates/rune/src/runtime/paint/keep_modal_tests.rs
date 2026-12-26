@@ -115,10 +115,10 @@ fn modal_open_keeps_unchanged_background_and_modal_subtrees_and_invalidates_hits
         )
     };
     let node_id = |rt: &Runtime<State>, k: &str| {
-        rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id
+        rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(k)).unwrap().id
     };
     let idx_of = |rt: &Runtime<State>, k: &str| {
-        rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap()
+        rt.core().tree.find_slot(|n| n.key.as_deref() == Some(k)).unwrap()
     };
 
     for kind in [GridKind::Memo, GridKind::Region] {
@@ -326,13 +326,13 @@ fn modal_transitions_backdrop_blur_move_and_nested_stay_exact() {
         assert_copy_matches_fresh(copy, fresh, label);
     };
     let node_id = |rt: &Runtime<S>, k: &str| {
-        rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id
+        rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(k)).unwrap().id
     };
 
     // Baseline closed frame.
     step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 0.0, "closed-0");
-    let row0_idx = rt_copy.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("row-0")).unwrap();
-    let row0_id = rt_copy.core().tree.nodes[row0_idx].id;
+    let row0_idx = rt_copy.core().tree.find_slot(|n| n.key.as_deref() == Some("row-0")).unwrap();
+    let row0_id = rt_copy.core().tree.node(row0_idx).id;
     let row0_own_closed = scan::own_key(rt_copy.core(), row0_idx);
     assert!(rt_copy.core().hit.hits.iter().any(|(id, _)| *id == row0_id));
 
@@ -499,7 +499,7 @@ fn modal_open_keeps_non_modal_reading_background_and_invalidates_dot_cycle_and_n
     rt_dbg.set_paint_keep_strict(true);
     rt_copy.core_mut().paint.keep.or_insert().force_copy = true;
     let idx_of = |rt: &Runtime<State>, k: &str| {
-        rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap()
+        rt.core().tree.find_slot(|n| n.key.as_deref() == Some(k)).unwrap()
     };
     let step = |dbg: &mut Runtime<State>, copy: &mut Runtime<State>, fresh: &mut Runtime<State>, dt: f64, label: &str| {
         dbg.core_mut().clear_idle_stamp_for_test();
@@ -519,7 +519,7 @@ fn modal_open_keeps_non_modal_reading_background_and_invalidates_dot_cycle_and_n
     let btn_own = scan::own_key(rt_copy.core(), idx_of(&rt_copy, "bg-btn"));
     let dots_own = scan::own_key(rt_copy.core(), idx_of(&rt_copy, "bg-dots"));
     let nv_own = scan::own_key(rt_copy.core(), idx_of(&rt_copy, "bg-nv"));
-    let btn_id = rt_copy.core().tree.nodes[idx_of(&rt_copy, "bg-btn")].id;
+    let btn_id = rt_copy.core().tree.node(idx_of(&rt_copy, "bg-btn")).id;
     assert_eq!(rt_copy.native_views().len(), 1);
 
     for rt in [&mut rt_dbg, &mut rt_copy, &mut rt_fresh] {
@@ -558,4 +558,3 @@ fn modal_open_keeps_non_modal_reading_background_and_invalidates_dot_cycle_and_n
     assert!(rt_copy.core().hit.hits.iter().any(|(id, _)| *id == btn_id), "bg-btn hit restored on close");
     assert_eq!(rt_copy.native_views().len(), 1, "bg-nv restored on close");
 }
-

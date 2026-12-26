@@ -33,15 +33,13 @@ fn rgb(r: f32, g: f32, b: f32) -> Color {
 
 fn node_idx_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node with key {key:?}"))
 }
 
 fn subtree_range<S: 'static>(rt: &Runtime<S>, key: &str) -> (usize, usize) {
     let idx = node_idx_by_key(rt, key);
-    let end = rt.paint.keep.or_init().recs[idx].end as usize;
+    let end = rt.paint.keep.or_init().recs[idx].end_from(idx);
     assert!(end > idx, "invalid subtree range for {key:?} ({idx}..{end})");
     (idx, end)
 }
@@ -91,8 +89,8 @@ fn assert_fade_parity<S: 'static>(
     label: &str,
 ) {
     super::tests::assert_matches_fresh(copy, fresh, label);
-    assert_eq!(copy.tree.nodes.len(), fresh.tree.nodes.len(), "{label}: node count");
-    for idx in 0..copy.tree.nodes.len() {
+    assert_eq!(copy.tree.live_len(), fresh.tree.live_len(), "{label}: node count");
+    for (idx, _) in copy.tree.iter_slot_nodes() {
         let ch = copy.paint.inh_scratch[idx];
         let fh = fresh.paint.inh_scratch[idx];
         assert_eq!(
@@ -477,7 +475,7 @@ fn fade_keep_rejects_sensitive_and_threshold_cases() {
     for _ in 0..10 {
         step_triple(&mut strict, &mut copy, &mut fresh, DT);
     }
-    let hov_id = strict.tree.nodes[node_idx_by_key(&strict, "hov")].id;
+    let hov_id = strict.tree.node(node_idx_by_key(&strict, "hov")).id;
     assert!(strict.scene.get(hov_id, P_HOVER).unwrap_or(0.0) > 0.0, "expected active hover");
     for r in [&mut strict, &mut copy, &mut fresh] {
         r.update(|a, tx| {
@@ -544,21 +542,21 @@ fn mix_eff_opacity_xor_invariance() {
     let mut rt = Runtime::new((), view, (100.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let ci = node_idx_by_key(&rt, "c");
-    assert_eq!(rt.tree.nodes[ci].parent(), Some(0));
+    assert_eq!(rt.tree.node(ci).parent(), Some(0));
 
     let glides = Glides::default();
     let mut sticky = StickyFrameTable::new();
-    sticky.prepare(rt.tree.nodes.len());
+    sticky.prepare(rt.tree.live_len());
     sticky.set(0, [10.0, 200.0, 0.0, 0.0, 0.0, 300.0, 0.0, 0.0]);
     assert_ne!(sticky.raw_idx(0), 0);
 
     let clips = (NO_CLIP, NO_CLIP);
-    let (_, base_plain) = inh_keys_for(
-        &rt.tree.nodes, false, &sticky, &glides, ci, &Inh::default(), &InhMod::DEFAULT, clips,
+    let (_, base_plain) = super::super::scan::inh_keys_for_in(
+        &rt.tree, false, &sticky, &glides, ci, &Inh::default(), &InhMod::DEFAULT, clips,
         &InhCold::DEFAULT, true,
     );
-    let (_, base_sticky) = inh_keys_for(
-        &rt.tree.nodes, true, &sticky, &glides, ci, &Inh::default(), &InhMod::DEFAULT, clips,
+    let (_, base_sticky) = super::super::scan::inh_keys_for_in(
+        &rt.tree, true, &sticky, &glides, ci, &Inh::default(), &InhMod::DEFAULT, clips,
         &InhCold::DEFAULT, true,
     );
     assert_ne!(base_plain, base_sticky);
@@ -567,8 +565,8 @@ fn mix_eff_opacity_xor_invariance() {
         for (op, hop) in [(0.5_f32, 1.0_f32), (0.5, 0.5), (0.14, 1.0), (0.8, 0.3)] {
             let p = Inh { opacity: op, ..Inh::default() };
             let m = InhMod { hit_opacity: hop, ..InhMod::DEFAULT };
-            let (_, base) = inh_keys_for(
-                &rt.tree.nodes, has_sticky, &sticky, &glides, ci, &p, &m, clips,
+            let (_, base) = super::super::scan::inh_keys_for_in(
+                &rt.tree, has_sticky, &sticky, &glides, ci, &p, &m, clips,
                 &InhCold::DEFAULT, true,
             );
             assert_eq!(base, base_one ^ mix_eff_opacity(op, hop));
@@ -580,12 +578,12 @@ fn mix_eff_opacity_xor_invariance() {
         let m_a = InhMod { hit_opacity: 1.0, ..InhMod::DEFAULT };
         let p_b = Inh { opacity: 0.8, ..Inh::default() };
         let m_b = InhMod { hit_opacity: 0.3, ..InhMod::DEFAULT };
-        let (_, ba) = inh_keys_for(
-            &rt.tree.nodes, has_sticky, &sticky, &glides, ci, &p_a, &m_a, clips,
+        let (_, ba) = super::super::scan::inh_keys_for_in(
+            &rt.tree, has_sticky, &sticky, &glides, ci, &p_a, &m_a, clips,
             &InhCold::DEFAULT, true,
         );
-        let (_, bb) = inh_keys_for(
-            &rt.tree.nodes, has_sticky, &sticky, &glides, ci, &p_b, &m_b, clips,
+        let (_, bb) = super::super::scan::inh_keys_for_in(
+            &rt.tree, has_sticky, &sticky, &glides, ci, &p_b, &m_b, clips,
             &InhCold::DEFAULT, true,
         );
         assert_eq!(ba ^ mix_eff_opacity(0.14, 1.0) ^ mix_eff_opacity(0.8, 0.3), bb);
@@ -594,7 +592,7 @@ fn mix_eff_opacity_xor_invariance() {
 
 fn assert_own_inh_handle_invariant<S: 'static>(rt: &Runtime<S>, label: &str) {
     let k = rt.paint.keep.or_init();
-    for (idx, n) in rt.tree.nodes.iter().enumerate() {
+    for (idx, n) in rt.tree.walk_nodes() {
         let h = rt.paint.inh_scratch[idx];
         let differs = match n.parent() {
             Some(p) => {
@@ -613,7 +611,7 @@ fn assert_own_inh_handle_invariant<S: 'static>(rt: &Runtime<S>, label: &str) {
                         "{label}: keepable node {c} (ancestor of {idx}) missing HAS_OWN_INH_HANDLE",
                     );
                 }
-                cur = rt.tree.nodes[c].parent();
+                cur = rt.tree.node(c).parent();
             }
         }
     }
@@ -822,9 +820,9 @@ fn large_exiting_subtree_reuses_descendants_across_fade_and_restores_hits_on_ree
     step_triple(&mut strict, &mut copy, &mut fresh, DT);
 
     let (v_start, v_end) = subtree_range(&copy, "viewer");
-    let viewer_ids: Vec<_> = copy.tree.nodes[v_start..v_end].iter().map(|n| n.id).collect();
+    let viewer_ids: Vec<_> = (v_start..v_end).map(|i| copy.tree.node(i).id).collect();
     let p0_present = node_idx_by_key(&copy, "p-0");
-    let p0_id = copy.tree.nodes[p0_present].id;
+    let p0_id = copy.tree.node(p0_present).id;
     let p0_own_present = super::super::scan::own_key(copy.core(), p0_present);
     assert!(copy.hit.hits.iter().any(|(id, _)| *id == p0_id), "p-0 must hit while present");
 
@@ -834,7 +832,7 @@ fn large_exiting_subtree_reuses_descendants_across_fade_and_restores_hits_on_ree
     assert!(!copy.scene.exiting().is_empty(), "viewer must animate its exit");
     let (vi, mi, p0_exit) = (node_idx_by_key(&copy, "viewer"), node_idx_by_key(&copy, "md_root"), node_idx_by_key(&copy, "p-0"));
     let range = subtree_range(&copy, "md_root");
-    let limit = (copy.tree.nodes.len() / 4).max(64);
+    let limit = (copy.tree.live_len() / 4).max(64);
     assert!(range.1 - range.0 > limit, "exiting subtree ({}) must exceed scan limit ({limit})", range.1 - range.0);
     {
         let flags = &copy.paint.keep.or_init().scan_flags;
@@ -883,7 +881,7 @@ fn large_exiting_subtree_reuses_descendants_across_fade_and_restores_hits_on_ree
     let p0_re = node_idx_by_key(&copy, "p-0");
     assert!(!copy.core().subtree_exiting(p0_re), "re-entered p-0 must leave exiting subtree");
     assert_eq!(super::super::scan::own_key(copy.core(), p0_re), p0_own_present, "own_key bit 5 must flip back");
-    assert!(copy.hit.hits.iter().any(|(id, _)| *id == copy.tree.nodes[p0_re].id), "re-enter must restore hits");
+    assert!(copy.hit.hits.iter().any(|(id, _)| *id == copy.tree.node(p0_re).id), "re-enter must restore hits");
     assert_eq!(strict.paint_keep_mismatches(), 0, "reenter strict mismatch");
     super::tests::assert_matches_fresh(&mut copy, &mut fresh, "reenter");
 }

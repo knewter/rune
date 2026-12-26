@@ -66,6 +66,24 @@ impl OverlayCore {
             self.drain_hidden(app);
             return false;
         }
+        #[cfg(target_os = "windows")]
+        self.sync_win32_occlusion(app, false);
+        #[cfg(not(target_os = "macos"))]
+        if self.presence.occluded() {
+            if self.after_committed.has_waiting_commit() {
+                self.fail_waiting_after_committed(app);
+            }
+            if !self.closed
+                && !self.dialog_suspend.is_suspended()
+                && (app.rt().has_input_waiting() || app.rt().keys_queued() || app.rt().drag_ends_pending())
+            {
+                self.advance(app);
+            }
+            if !self.closed {
+                self.drain_hidden(app);
+            }
+            return false;
+        }
         let more = self.draw_frame(app, event_loop, false);
         self.open_popup(app);
         self.open_file_dialog(app);
@@ -506,15 +524,54 @@ impl OverlayCore {
         }
     }
 
-    /// Records whether the shown panel is on screen. Occluded, it stops its display link,
-    /// ambient loops and live values; uncovered, it redraws once and resumes them. A
-    /// fading-out panel never becomes occluded (`Presence::set_occluded`).
-    #[cfg(target_os = "macos")]
+    /// Handles a native `WindowEvent::Occluded` delivery, reconciling against the hosting
+    /// `NSPanel` and rebuilding display-link pacing on macOS when already marked visible.
+    #[doc(hidden)] pub fn handle_occluded_event(&mut self, app: &mut dyn OverlayApp, occluded: bool) {
+        #[cfg(target_os = "macos")]
+        {
+            let occluded = self.panel.as_ref().map_or(occluded, |p| p.occluded());
+            let occluded = self.occlusion_reading(occluded);
+            let was_occluded = self.presence.occluded();
+            self.occluded(app, occluded);
+            if !occluded && !was_occluded && self.presence.drawing() {
+                self.rebuild_pacing();
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        if occluded != self.presence.occluded() {
+            self.occluded(app, occluded);
+        }
+    }
+
+    /// Windows: reconciles `OverlayWindow` shell/session occlusion and `session_lock` inactivity
+    /// against `Presence`. Pass `refresh = true` on `WakeEvent::SessionRevalidate` so the cached
+    /// per-HWND bit is re-sampled without waiting for a follow-up Win32 message.
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)] pub fn sync_win32_occlusion(&mut self, app: &mut dyn OverlayApp, refresh: bool) {
+        if self.closed || !self.presence.drawing() || !self.is_live() {
+            return;
+        }
+        let occluded = self.native.as_ref().map_or_else(
+            crate::platform::win32::occlusion::is_session_inactive_for_desktop,
+            |native| {
+                if refresh {
+                    native.refresh_system_occluded()
+                } else {
+                    let _ = native.take_system_occluded_change();
+                    native.system_occluded()
+                }
+            },
+        );
+        self.handle_occluded_event(app, occluded);
+    }
+
+    /// Records whether the shown overlay is on screen. Occluded, it stops its pacing,
+    /// ambient loops and live values, and rests caches immediately; uncovered, it redraws once
+    /// and resumes them. A fading-out overlay never becomes occluded (`Presence::set_occluded`).
     #[doc(hidden)] pub fn occluded(&mut self, app: &mut dyn OverlayApp, occluded: bool) {
         self.occluded_at(app, occluded, crate::time::now());
     }
 
-    #[cfg(target_os = "macos")]
     #[doc(hidden)] pub fn occluded_at(&mut self, app: &mut dyn OverlayApp, occluded: bool, now: Instant) {
         let prior = self.presence;
         if !self.presence.set_occluded(occluded) { return; }
@@ -527,7 +584,10 @@ impl OverlayCore {
             if let Some(live) = self.surface.live_mut() {
                 live.presented_once = false;
                 live.reset_damage();
+                #[cfg(target_os = "macos")]
                 if let Some(pacing) = &mut live.pacing { pacing.stop(); }
+                #[cfg(target_os = "windows")]
+                live.compositor_pace.stop();
             }
             app.set_live_visible(false);
             self.rest_step(app, crate::window::RestEvent::Unseen, now);
@@ -538,7 +598,12 @@ impl OverlayCore {
                 self.backoff_step(event);
             }
             app.set_live_visible(true);
+            #[cfg(target_os = "macos")]
             self.rebuild_pacing();
+            #[cfg(not(target_os = "macos"))]
+            if let Some(window) = self.live_window() {
+                window.request_redraw();
+            }
         }
     }
 

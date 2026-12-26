@@ -133,6 +133,7 @@ pub struct ImageAtlas {
     /// Active GPU upload-worker device key when running on a live GPU renderer with off-UI-thread
     /// image uploads enabled (`None` on CPU-only/headless frame-0 or `wasm32`).
     pub(super) gpu_device_key: Option<u64>,
+    pub(super) gpu_pins: crate::gpu_upload::GpuPinSet,
     /// Process-unique atlas identity for global GPU residency budgeting.
     pub(super) atlas_id: u64,
     /// Monotonic counter incremented whenever at-rest shelf compaction relocates live slots.
@@ -158,6 +159,9 @@ pub struct ImageAtlas {
     pub(super) touched_pages: Vec<usize>,
     /// Pages marked `shown = true` in the last completed frame.
     pub(super) shown_pages: Vec<usize>,
+    pub(super) touched_cached: Vec<(u64, u64, std::sync::Weak<crate::pixels::FrameInner>)>,
+    pub(super) touched_cached_index: FxHashMap<u64, usize>,
+    pub(super) shown_cached: Vec<(u64, u64, std::sync::Weak<crate::pixels::FrameInner>)>,
     /// O(1) index from `source_id` -> mip levels of standalone/block head slots in this atlas.
     pub(super) head_slots_by_source: FxHashMap<u64, Vec<usize>>,
     /// O(1) index from `source_id` -> mip levels of tail slots in this atlas.
@@ -232,7 +236,11 @@ impl ImageAtlas {
     #[inline]
     pub fn set_gpu_device_key(&mut self, key: Option<u64>) {
         let old_scope = self.budget_scope();
-        self.gpu_device_key = key;
+        if self.gpu_device_key != key {
+            if rune_core::render_used::image_used() { self.on_gpu_device_key_changed(key); }
+            else { self.gpu_pins.set_empty_device(key); }
+            self.gpu_device_key = key;
+        }
         let new_scope = self.budget_scope();
         if rune_core::render_used::image_used() && old_scope != new_scope && self.gpu_budget_active() {
             crate::residency::migrate_scope(old_scope, new_scope);
@@ -289,7 +297,7 @@ impl ImageAtlas {
             debug_assert!(false, "ImageAtlas::place_at_filtered called without mark_image()");
             return None;
         }
-        self.place_at_inner(pixels, drawn, now, filter, &mut |_| {}).map(|(p, next, _)| (p, next))
+        self.place_at_inner(pixels, drawn, now, filter, &mut |_| {}, true).map(|(p, next, _)| (p, next))
     }
 
     /// [`Self::place_at_filtered`] also returning a [`Held`] token for still images (`None` for
@@ -300,7 +308,7 @@ impl ImageAtlas {
             debug_assert!(false, "ImageAtlas::place_at_filtered_held called without mark_image()");
             return None;
         }
-        self.place_at_inner(pixels, drawn, now, filter, &mut |_| {})
+        self.place_at_inner(pixels, drawn, now, filter, &mut |_| {}, true)
     }
 
     #[cfg(test)]
@@ -311,7 +319,7 @@ impl ImageAtlas {
         now: Option<f64>,
         mut on_copy_row: impl FnMut(usize),
     ) -> Option<(Placed, Option<f64>)> {
-        self.place_at_inner(pixels, drawn, now, ImageFilter::Linear, &mut on_copy_row).map(|(p, next, _)| (p, next))
+        self.place_at_inner(pixels, drawn, now, ImageFilter::Linear, &mut on_copy_row, true).map(|(p, next, _)| (p, next))
     }
 
     #[inline(never)] fn place_at_inner(
@@ -320,7 +328,7 @@ impl ImageAtlas {
         drawn: [f32; 2],
         now: Option<f64>,
         filter: ImageFilter,
-        on_copy_row: &mut dyn FnMut(usize),
+        on_copy_row: &mut dyn FnMut(usize), allow_reload: bool,
     ) -> Option<(Placed, Option<f64>, Option<Held>)> {
         let limit = max_side();
         let existing_slot = if let Some(slot) = self.slots.get_mut(&(pixels.id, 0)) {
@@ -429,6 +437,7 @@ impl ImageAtlas {
         }
         if let Some(dispatch) = block_dispatch {
             let mut block_pre_uploaded = pre_uploaded;
+            self.pin_and_refresh_pre_uploaded(pixels, generation, &mut block_pre_uploaded);
             if !block_pre_uploaded
                 && self.backing == Backing::Gpu
                 && let Some(device_key) = self.gpu_device_key
@@ -442,6 +451,7 @@ impl ImageAtlas {
                 {
                     block_pre_uploaded = true;
                 } else {
+                    self.mark_gpu_pin_deferred(pixels);
                     return None;
                 }
             }
@@ -491,6 +501,7 @@ impl ImageAtlas {
             _ => None,
         };
         if let Some(dispatch) = standalone_dispatch {
+            self.pin_and_refresh_pre_uploaded(pixels, generation, &mut pre_uploaded);
             return match dispatch {
                 StandaloneDispatch::Retained(decoded) => {
                     let base_size = decoded.size()?;
@@ -669,7 +680,10 @@ impl ImageAtlas {
                         if need_relocate { pixels.inner.request_gpu_only_reload(); }
                         return Some((placed, None, held));
                     }
-                    pixels.inner.request_gpu_only_reload();
+                    if allow_reload {
+                        pixels.inner.request_gpu_only_reload();
+                        if pixels.inner.generation.load(Ordering::Acquire) != generation || !pixels.inner.is_gpu_only_released() { return self.place_at_inner(pixels, drawn, now, filter, on_copy_row, false); }
+                    }
                     return None;
                 }
             },

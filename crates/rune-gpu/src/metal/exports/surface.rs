@@ -4,6 +4,7 @@
 #![allow(unsafe_code)]
 
 use core::fmt;
+use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use rune_alloc::SmallBuf;
@@ -16,10 +17,13 @@ use crate::types::{
 };
 
 use super::super::queue::MetalQueue;
+use super::super::resource::{BufferRaw, MappedRange};
 use super::super::submit::Callback;
 use super::super::surface::{MetalOutput, MetalSurface};
+use super::super::upload_ring::RING_MAX_SLICE;
+use super::super::write_check::{BufferSide, check_write_buffer};
 use super::command::CommandBuffer;
-use super::resources::{Buffer, QueueWriteBufferView, Texture};
+use super::resources::{Buffer, MetalMapState, QueueWriteBufferView, Texture};
 use super::{Adapter, Device};
 
 /// Stack-inline capacity for multi-CB submit batches and deferred callback lists.
@@ -27,6 +31,39 @@ pub(crate) const INLINE_SUBMIT_BATCH: usize = 4;
 
 const MAPPED_SUBMIT_ERR: &str =
     "Queue::submit: command buffer references a mapped or pending-map buffer";
+
+enum WriteCommitError {
+    Destroyed,
+    Mapped,
+}
+
+struct WriteCommitGuard<'a>(&'a MetalMapState);
+
+impl Drop for WriteCommitGuard<'_> {
+    fn drop(&mut self) {
+        let mut tracker = self.0.lock();
+        tracker.pending_commits = tracker.pending_commits.saturating_sub(1);
+    }
+}
+
+fn begin_write_commit(buffer: &Buffer) -> Result<Option<WriteCommitGuard<'_>>, WriteCommitError> {
+    let Some(map_tracker) = &buffer.map_tracker else {
+        return if buffer.raw.store.is_destroyed() {
+            Err(WriteCommitError::Destroyed)
+        } else {
+            Ok(None)
+        };
+    };
+    let mut tracker = map_tracker.lock();
+    if tracker.destroyed || buffer.raw.store.is_destroyed() {
+        return Err(WriteCommitError::Destroyed);
+    }
+    if tracker.is_mapped_or_pending() {
+        return Err(WriteCommitError::Mapped);
+    }
+    tracker.pending_commits = tracker.pending_commits.saturating_add(1);
+    Ok(Some(WriteCommitGuard(map_tracker)))
+}
 
 #[derive(Clone)]
 pub struct Queue(pub(super) Arc<MetalQueue>);
@@ -56,11 +93,172 @@ impl Queue {
         offset: BufferAddress,
         size: BufferSize,
     ) -> Option<QueueWriteBufferView<'a>> {
-        let len = usize::try_from(size.get()).ok()?;
-        if offset.checked_add(size.get())? > buffer.size() {
+        let bytes = size.get();
+        if usize::try_from(bytes).ok().is_none_or(|n| n > isize::MAX as usize)
+            || offset.checked_add(bytes).is_none_or(|end| end > buffer.size())
+        {
             return None;
         }
-        Some(QueueWriteBufferView::new(self, buffer, offset, len))
+        let store = &buffer.raw.store;
+        if !store.is_valid() || store.is_destroyed() {
+            return None;
+        }
+        let shared = &self.0.0;
+        if shared.is_lost() || shared.error_hub.is_destroyed_or_lost() {
+            return None;
+        }
+        if !Arc::ptr_eq(shared, &buffer.raw.shared) {
+            shared.report(
+                ErrorFilter::Validation,
+                "Queue::write_buffer_with: buffer does not belong to this queue's device".into(),
+            );
+            return None;
+        }
+        let mapped = match &buffer.map_tracker {
+            Some(map_tracker) => {
+                let tracker = map_tracker.lock();
+                if tracker.destroyed {
+                    return None;
+                }
+                tracker.is_mapped_or_pending()
+            }
+            None => false,
+        };
+        if mapped {
+            shared.report(
+                ErrorFilter::Validation,
+                "Queue::write_buffer_with: cannot write to a mapped or pending-map buffer".into(),
+            );
+            return None;
+        }
+        if let Err(err) = check_write_buffer(
+            BufferSide { size: store.size(), usage: buffer.raw.usage },
+            offset,
+            bytes,
+        ) {
+            shared.report(
+                ErrorFilter::Validation,
+                format!(
+                    "Queue::write_buffer_with: invalid write ({err:?}), which wgpu reports as a validation error"
+                ),
+            );
+            return None;
+        }
+        // Keep standalone allocations for full-buffer zero-copy swaps (`Store::try_replace_full`)
+        // and slices above `RING_MAX_SLICE`; suballocate partial/pinned writes from the ring.
+        let full_replaceable = offset == 0 && bytes == store.size() && !store.pinned();
+        let staged = if !full_replaceable && bytes <= RING_MAX_SLICE {
+            shared.trim.upload_ring.lease_range(shared, bytes, crate::types::COPY_BUFFER_ALIGNMENT)
+        } else {
+            BufferRaw::new(shared, bytes, Some("rune metal write_buffer_with"))
+                .map(|raw| (Arc::new(raw).range(0..bytes), 0usize))
+        };
+        let Some((range, zero_len)) = staged else {
+            shared.report(
+                ErrorFilter::OutOfMemory,
+                format!(
+                    "Queue::write_buffer_with: Metal could not allocate {bytes}-byte staging buffer"
+                ),
+            );
+            return None;
+        };
+        let mut view = QueueWriteBufferView::new(self, buffer, offset, range);
+        if zero_len > 0 && let Some(stale) = view.get_mut(..zero_len) {
+            stale.fill(0);
+        }
+        Some(view)
+    }
+
+    pub(super) fn commit_write_buffer_view(
+        &self,
+        buffer: &Buffer,
+        offset: BufferAddress,
+        staging: MappedRange,
+    ) {
+        let MappedRange::Live { at, len, _raw: staging } = staging else {
+            return;
+        };
+        let shared = &self.0.0;
+        let mut ring_lease = shared.trim.upload_ring.take_view_lease(&staging, at.as_ptr().addr(), len);
+        if shared.is_lost() || shared.error_hub.is_destroyed_or_lost() {
+            return;
+        }
+        let _commit_guard = match begin_write_commit(buffer) {
+            Ok(guard) => guard,
+            Err(WriteCommitError::Destroyed) => return,
+            Err(WriteCommitError::Mapped) => {
+                drop(ring_lease);
+                drop(staging);
+                shared.report(
+                    ErrorFilter::Validation,
+                    "Queue::write_buffer_with: cannot write to a mapped or pending-map buffer".into(),
+                );
+                return;
+            }
+        };
+        let store = &buffer.raw.store;
+        if !store.is_valid() || store.is_destroyed() {
+            return;
+        }
+        let staging = if ring_lease.is_none()
+            && offset == 0
+            && len as u64 == store.size()
+            && !store.pinned()
+        {
+            match store.try_replace_full(shared, staging, || {
+                shared.recording.load(Ordering::Acquire) == 0
+            }) {
+                Ok(()) => return,
+                Err(staging) => staging,
+            }
+        } else {
+            staging
+        };
+        if store.is_destroyed() {
+            return;
+        }
+        {
+            // SAFETY: `at..at + len` (`len <= isize::MAX`) is an in-bounds, not-yet-submitted
+            // range of shared Metal buffer storage, exclusively owned either as a standalone
+            // `BufferRaw` or as the disjoint upload-ring slice pinned by `ring_lease`.
+            let data = unsafe { core::slice::from_raw_parts(at.as_ptr(), len) };
+            let wrote = if store.pinned() {
+                store.write_idle(shared, offset, data)
+            } else {
+                store.write_ahead(shared, offset, data, || {
+                    shared.recording.load(Ordering::Acquire) == 0
+                })
+            };
+            if wrote {
+                return;
+            }
+        }
+        let Some(target) = store.gpu_write() else {
+            return;
+        };
+        let src_offset = ring_lease.as_ref().map_or(0, |lease| lease.offset() as usize);
+        shared.upload(
+            "write_buffer",
+            |blit| {
+                // SAFETY: both ranges are in bounds, checked by `check_write_buffer` on creation
+                // and `MetalUploadRing::lease_range` for suballocated slices.
+                unsafe {
+                    blit.copy_from_buffer_to_buffer(
+                        &staging.raw,
+                        src_offset,
+                        &target.raw,
+                        offset as usize,
+                        len,
+                    )
+                }
+                if let Some(lease) = ring_lease.as_mut() {
+                    shared.trim.upload_ring.mark_encoded(lease.slab_id());
+                    lease.mark_committed();
+                }
+            },
+            [staging.clone() as _, target.clone() as _],
+            None,
+        );
     }
 
     pub fn write_texture(

@@ -210,7 +210,6 @@ impl RuntimeCore {
         if !self.tree.has_sticky || !self.scroll.sticky_frame.is_ancestor(vp) {
             return 0;
         }
-        let nodes = &self.tree.nodes;
         let vp_present = self.tree.is_present(vp);
         let mut mask = 0u8;
         let mut cur = self.tree.walk_preorder_skip(vp);
@@ -223,7 +222,7 @@ impl RuntimeCore {
             }
             if !n.hidden()
                 && n.above.is_none()
-                && let Some((edge, _)) = self.scroll.sticky_x_of(nodes, j)
+                && let Some((edge, _)) = self.scroll.sticky_x_of(&self.tree, j)
             {
                 match edge {
                     crate::el::StickyEdge::Left => mask |= 1 << 0,
@@ -254,8 +253,8 @@ impl RuntimeCore {
         let edges = self.tree.node(viewport).scroll_edges;
         if !edges.fade_style.below_sticky || edges.fade <= 0.0 { return; }
         let n = self.tree.node(h);
-        let Some(p) = self.scene.presented(n.id) else { return };
-        let own = self.scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+        let Some(p) = self.scene_presented_at(h, n.id) else { return };
+        let own = self.scene_get_at(h, n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
         let inh = self.paint.inh_scratch[section];
         let top = p.rect.y - own.y + inh.dy + self.paint.row_dy_at(h);
         let left = p.rect.x - own.x + inh.dx;

@@ -71,6 +71,7 @@ mod cold_wheel_tests;
 #[cfg(test)]
 mod diet_tests;
 #[doc(hidden)] pub mod entry;
+mod keep;
 #[doc(hidden)] pub mod key;
 #[doc(hidden)] pub mod reads;
 mod region;
@@ -83,7 +84,7 @@ mod selector_fast_path_tests;
 
 #[doc(hidden)] pub use built::{Built, BuiltRc, Shared, el_flatten_reusable, el_has_pixels, has_focused_input};
 pub use reads::{
-    Reads, Replayed, RetainedRegionReads, in_retained_region_reads, read_a11y_active, read_anchor_placement, read_caret, read_clock_generation, read_edr_headroom,
+    Reads, Replayed, RetainedRegionReads, in_retained_region_reads, read_a11y_active, read_anchor_placement, read_caret, read_clock_generation, read_current_url, read_edr_headroom,
     read_field_selection, read_keyboard_inset, read_keyboard_resizes_viewport, record_keyboard_shift, read_layout, read_layout_with,
     read_blur_allowed, read_network_status, read_popup_open, read_selection, read_shader_status, read_shortcuts_inhibit_status, read_system_chrome, read_system_screen_reader,
     read_touch_selection, read_unoccluded_viewport_size, read_visible_viewport, read_wall_wake, read_window_focused, read_window_height,
@@ -93,6 +94,8 @@ pub use reads::{
 };
 use cached::{PrepStep, ScopeFrame, StepKey, finish_build, prepare_step};
 #[doc(hidden)] pub use entry::{ColdEvictItem, Entry, EntryCold};
+#[doc(hidden)] pub use keep::{is_dead_built_id, keep_rows};
+use keep::keep_nested_rows;
 use key::{DigestKey, EntryKey, MemoKeySlot};
 use reads::Seen;
 #[cfg(any(test, feature = "test-helpers"))]
@@ -168,7 +171,6 @@ pub use verify::{
     #[doc(hidden)] pub cold_evict_scratch: Vec<ColdEvictItem>,
     #[doc(hidden)] pub ghost: retention::GhostRing,
     #[doc(hidden)] pub virtual_row_cold_budget: retention::VirtualRowColdBudget,
-    #[doc(hidden)] pub present_len: usize,
     #[doc(hidden)] pub pass: u64,
     #[doc(hidden)] pub last_since: u64,
     #[doc(hidden)] pub keep_epoch: u64,
@@ -202,7 +204,6 @@ impl MemoCache {
         self.dropped_virtual_rows = retention::DroppedVirtualRows::default();
         self.cold_evict_scratch = Vec::new();
         self.ghost.clear();
-        self.present_len = 0;
         self.last_since = 0;
         self.retention.clear();
         self.gauges.clear();
@@ -724,12 +725,12 @@ pub fn memo_unverified(id: impl IntoMemoKey, version: impl Hash, build: impl FnO
 /// A memo, or with `region` a [`region`]: a region's reads of [`Tracked`](crate::Tracked)
 /// values join its reads. A memo's don't: its version says when it builds again, as it always
 /// has, so a cell that moves every frame (a clock) it reads doesn't rebuild it.
-#[inline]
 #[cfg_attr(debug_assertions, track_caller)]
 #[doc(hidden)] pub fn memo_inner(key: &mut dyn MemoKeySlot, raw_version: u64, region: bool, build: &mut dyn FnMut() -> El) -> El {
     memo_inner_impl(key, raw_version, region, true, build)
 }
 
+#[inline(never)]
 #[cfg_attr(debug_assertions, track_caller)]
 fn memo_inner_impl(key: &mut dyn MemoKeySlot, raw_version: u64, region: bool, verify: bool, build: &mut dyn FnMut() -> El) -> El {
     #[cfg(not(debug_assertions))]
@@ -779,53 +780,6 @@ fn memo_inner_impl(key: &mut dyn MemoKeySlot, raw_version: u64, region: bool, ve
         (el, None)
     };
     finish_build(el, id, version, store, region, true, tracked_scope)
-}
-
-/// Marks the memos built inside a reused one as used, so they survive to its next build.
-fn keep_nested_rows(cache: &mut MemoCache, ids: &mut Vec<(EntryKey, u64)>, pass: u64, keep_epoch: u32, promote: bool) {
-    while let Some((id, virtual_row)) = ids.pop() {
-        let entry = match &id {
-            EntryKey::Named(name) => cache.entries.get_mut(name),
-            EntryKey::Digest(dk) => cache.digest_entries.get_mut(dk),
-        };
-        if let Some(e) = entry
-            && e.pass != pass
-        {
-            if promote && e.commit != keep_epoch {
-                e.promoted = true;
-                e.commit = keep_epoch;
-            }
-            retention::touch_and_revive(&mut cache.gauges, &mut cache.retention, e, pass);
-            let eff_vrow = if e.virtual_row != 0 { e.virtual_row } else { virtual_row };
-            e.virtual_row = eff_vrow;
-            if let Some(c) = e.cold.get()
-                && !c.nested.is_empty()
-            {
-                ids.extend(c.nested.iter().map(|nested| (nested.clone(), eff_vrow)));
-            }
-        }
-    }
-}
-
-/// Whether `id` was superseded by a replacement in the innermost active memo scope.
-#[inline]
-#[doc(hidden)] pub fn is_dead_built_id(id: u64) -> bool {
-    SCOPES.with_borrow(|scopes| {
-        scopes
-            .last()
-            .is_some_and(|s| !s.cache.dead_built_ids.is_empty() && s.cache.dead_built_ids.contains(&id))
-    })
-}
-
-/// Marks the memos `virtual_rows` rows tagged `tags` built as used this pass, with the memos
-/// built inside them: a list kept whole builds none of its rows, and they stay for when it does.
-#[doc(hidden)] pub fn keep_rows(tags: impl Iterator<Item = u64>) {
-    SCOPES.with_borrow_mut(|scopes| {
-        let Some(s) = scopes.last_mut() else { return };
-        let tags: rune_core::HashSet<u64> = tags.collect();
-        let pass = s.cache.pass;
-        revive_matching(&mut s.cache, pass, |e| tags.contains(&e.virtual_row));
-    });
 }
 
 #[doc(hidden)] pub use retention::vrow::{

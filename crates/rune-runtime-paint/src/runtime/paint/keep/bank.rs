@@ -20,7 +20,7 @@ use rune_paint::Instance;
 
 use crate::runtime::paint::inh::{Inh, InhCold, InhMod};
 use crate::runtime::paint::state::{BitVec, StickyFrameTable};
-use crate::runtime::types::{Node, NodeGeom};
+use crate::runtime::types::{Node, NodeGeom, SlotTopo, TreeState};
 use crate::text::{MAX_OVERFLOW_PAGES, TextLayout, TextSystem};
 
 use super::buffers::SceneStamp;
@@ -157,12 +157,13 @@ impl BankStamp {
 #[inline]
 fn resolve_resting_top_down(
     scene: &Scene,
-    nodes: &[Node],
+    tree: &TreeState,
+    geom: NodeGeom<'_>,
     inh: Option<&[Inh]>,
     stack: &mut Vec<(usize, NodeId, [f64; 2])>,
     i: usize,
 ) -> Option<(Presented, [f64; 2], [f32; 2])> {
-    let n = &nodes[i];
+    let n = tree.node(i);
     let (parent_id, parent_origin) = match n.parent() {
         None => {
             stack.clear();
@@ -172,7 +173,7 @@ fn resolve_resting_top_down(
             // Preorder DFS: only pop entries strictly deeper/later (`top_i > pr`) so skipping an
             // ineligible child subtree never discards an ancestor needed by later siblings.
             while let Some(&(top_i, _, _)) = stack.last() {
-                if top_i <= pr {
+                if top_i == pr || tree.contains_descendant(top_i, pr) {
                     break;
                 }
                 stack.pop();
@@ -185,7 +186,7 @@ fn resolve_resting_top_down(
         }
     };
     let (p, origin, exact_size) =
-        scene.presented_stationary_top_down(n.id, parent_id, parent_origin)?;
+        crate::runtime::motion::scene_access::presented_stationary_top_down(crate::runtime::motion::scene_access::SceneReadCtx::from_geom(tree, geom, scene), i, n.id, parent_id, parent_origin)?;
     if p.phase != Phase::Present
         || scene.store().is_node_animating(n.id)
         || !p.rect.x.is_finite()
@@ -205,7 +206,7 @@ fn resolve_resting_top_down(
     }
     // Only propagate `origin` when no ancestor intent bits are active (required by
     // `presented_stationary_top_down`'s `anc_parent_intent == 0` contract).
-    if (p.flags & 0xFFFF_0000) == 0 && nodes.get(i + 1).is_some_and(|next| next.parent() == Some(i)) {
+    if (p.flags & 0xFFFF_0000) == 0 && crate::runtime::paint::helpers::tree_has_child_any_band(tree, i) {
         stack.push((i, n.id, origin));
     }
     Some((p, origin, exact_size))
@@ -243,13 +244,13 @@ pub(super) fn capture_incremental(
     scan_flags: &[u8],
     bank: &mut PaintBank,
     scene: &Scene,
-    nodes: &[Node],
+    tree: &TreeState,
     geom: NodeGeom<'_>,
     text: &TextSystem,
     inh: &[Inh],
 ) -> Option<(usize, usize)> {
-    let n = nodes.len();
-    if prev_stamps.len() != prev_recs.len() || old.len() != n || scan_flags.len() != n {
+    let n = tree.slot_cap();
+    if prev_stamps.len() != prev_recs.len() || old.len() != n || scan_flags.len() != n || n != tree.live_len() {
         return None;
     }
     if bank.kept_spans.is_empty() {
@@ -283,11 +284,11 @@ pub(super) fn capture_incremental(
             si += 1;
             let (end, ou) = (e as usize, o as usize);
             let len = end - i;
-            let can_reuse = match nodes[i].parent() {
+            let can_reuse = match tree.node(i).parent() {
                 None => {
                     origin_stack.clear();
                     moved_stack.clear();
-                    prev_recs[ou].up == 0
+                    prev_recs[ou].parent_slot == NONE
                 }
                 Some(pr) => {
                     while let Some(&top) = moved_stack.last() {
@@ -313,9 +314,7 @@ pub(super) fn capture_incremental(
                             pr_o != NONE && {
                                 let pr_ou = pr_o as usize;
                                 let r = prev_recs[ou];
-                                r.up > 0
-                                    && (ou as u32) >= r.up
-                                    && (ou as u32) - r.up == pr_o
+                                r.parent_slot == pr_o
                                     && prev_recs.get(pr_ou).is_some_and(|rp| rp.id == pr_id)
                                     && prev_stamps.get(pr_ou).is_some_and(|ps| {
                                         ps.rect[0] != NAN_BITS
@@ -344,7 +343,7 @@ pub(super) fn capture_incremental(
 
         let anc_moved = if moved_stack.is_empty() {
             false
-        } else if let Some(pr) = nodes[i].parent() {
+        } else if let Some(pr) = tree.node(i).parent() {
             while let Some(&top) = moved_stack.last() {
                 if top <= pr {
                     break;
@@ -358,13 +357,13 @@ pub(super) fn capture_incremental(
         };
         let self_moved = (scan_flags[i] & SCAN_MOVED) != 0 || old[i] == NONE;
         if (anc_moved || self_moved)
-            && nodes.get(i + 1).is_some_and(|next| next.parent() == Some(i))
+            && crate::runtime::paint::helpers::tree_has_child_any_band(tree, i)
         {
             moved_stack.push(i);
         }
-        let stamp = match resolve_resting_top_down(scene, nodes, Some(inh), origin_stack, i) {
+        let stamp = match resolve_resting_top_down(scene, tree, geom, Some(inh), origin_stack, i) {
             Some((p, origin, exact_size)) => {
-                BankStamp::from_stationary(scene, &nodes[i], geom, text, &p, origin, exact_size)
+                BankStamp::from_stationary(scene, tree.node(i), geom, text, &p, origin, exact_size)
             }
             None => BankStamp::NONE,
         };
@@ -382,20 +381,19 @@ pub(super) fn capture_all(
     out: &mut Vec<BankStamp>,
     bank: &mut PaintBank,
     scene: &Scene,
-    nodes: &[Node],
+    tree: &TreeState,
     geom: NodeGeom<'_>,
     text: &TextSystem,
     inh: &[Inh],
 ) {
-    out.clear();
-    reserve_twin_headroom(out, nodes.len(), 64);
+    let cap = tree.slot_cap();
+    out.clear(); reserve_twin_headroom(out, cap, 64); out.resize(cap, BankStamp::NONE);
     bank.origin_stack.clear();
-    for i in 0..nodes.len() {
-        let stamp = match resolve_resting_top_down(scene, nodes, Some(inh), &mut bank.origin_stack, i) {
-            Some((p, origin, exact_size)) => BankStamp::from_stationary(scene, &nodes[i], geom, text, &p, origin, exact_size),
+    for i in crate::runtime::paint::helpers::iter_all_slots(tree) {
+        out[i] = match resolve_resting_top_down(scene, tree, geom, Some(inh), &mut bank.origin_stack, i) {
+            Some((p, origin, exact_size)) => BankStamp::from_stationary(scene, tree.node(i), geom, text, &p, origin, exact_size),
             None => BankStamp::NONE,
         };
-        out.push(stamp);
     }
 }
 
@@ -406,33 +404,30 @@ pub(super) fn capture_all(
 pub(super) fn mark_mismatched_stamps(
     k: &mut PaintKeep,
     scene: &Scene,
-    nodes: &[Node],
+    tree: &TreeState,
     geom: NodeGeom<'_>,
     text: &TextSystem,
     capture: bool,
 ) {
+    let cap = tree.slot_cap();
     k.cur_bank_stamps.clear();
-    if capture {
-        reserve_twin_headroom(&mut k.cur_bank_stamps, nodes.len(), 64);
-    }
+    if capture { reserve_twin_headroom(&mut k.cur_bank_stamps, cap, 64); k.cur_bank_stamps.resize(cap, BankStamp::NONE); }
     k.bank.origin_stack.clear();
-    for i in 0..nodes.len() {
+    for i in crate::runtime::paint::helpers::iter_all_slots(tree) {
         // Always advance `origin_stack` even when `old[i] == NONE` or `SCAN_MOVED` so unchanged
         // parked descendants inside a newly mounted/moved resting container retain their origin.
-        let resolved = resolve_resting_top_down(scene, nodes, None, &mut k.bank.origin_stack, i);
+        let resolved = resolve_resting_top_down(scene, tree, geom, None, &mut k.bank.origin_stack, i);
         let o = k.old[i];
         let already_moved = (k.scan_flags[i] & SCAN_MOVED) != 0;
         let cur = if capture || (o != NONE && !already_moved) {
             match resolved {
-                Some((p, origin, exact_size)) => BankStamp::from_stationary(scene, &nodes[i], geom, text, &p, origin, exact_size),
+                Some((p, origin, exact_size)) => BankStamp::from_stationary(scene, tree.node(i), geom, text, &p, origin, exact_size),
                 None => BankStamp::NONE,
             }
         } else {
             BankStamp::NONE
         };
-        if capture {
-            k.cur_bank_stamps.push(cur);
-        }
+        if capture { k.cur_bank_stamps[i] = cur; }
         if o == NONE || already_moved {
             continue;
         }
@@ -446,16 +441,15 @@ pub(super) fn mark_mismatched_stamps(
 /// Clears pre-captured [`BankStamp`] entries inside any `inh[i].snap_off()` subtree (matching
 /// `resolve_resting_top_down` with `Some(inh)` without recomputing every stamp). Zero heap
 /// allocations when no node has `snap_off()`.
-pub(super) fn mask_snap_off(stamps: &mut [BankStamp], nodes: &[Node], inh: &[Inh]) {
+pub(super) fn mask_snap_off(stamps: &mut [BankStamp], tree: &TreeState, inh: &[Inh]) {
     let mut stack: Vec<usize> = Vec::new();
-    for i in 0..stamps.len() {
+    for i in crate::runtime::paint::helpers::iter_all_slots(tree) {
+        if i >= stamps.len() { continue; }
         let anc_suppressed = if stack.is_empty() {
             false
-        } else if let Some(pr) = nodes[i].parent() {
+        } else if let Some(pr) = tree.node(i).parent() {
             while let Some(&top) = stack.last() {
-                if top <= pr {
-                    break;
-                }
+                if top == pr || tree.contains_descendant(top, pr) { break; }
                 stack.pop();
             }
             stack.last().copied() == Some(pr)
@@ -465,7 +459,7 @@ pub(super) fn mask_snap_off(stamps: &mut [BankStamp], nodes: &[Node], inh: &[Inh
         };
         if anc_suppressed || inh.get(i).is_some_and(|h| h.snap_off()) {
             stamps[i] = BankStamp::NONE;
-            if nodes.get(i + 1).is_some_and(|next| next.parent() == Some(i)) {
+            if crate::runtime::paint::helpers::tree_has_child_any_band(tree, i) {
                 stack.push(i);
             }
         }
@@ -488,7 +482,7 @@ struct ParkedPaintFrame {
     prev_default_ring: Option<NodeId>,
     prev_link_nodes: [Option<NodeId>; 2],
 
-    prev: Vec<PaintRec>,
+    prev: Vec<PaintRec>, prev_topo: Vec<SlotTopo>, prev_root_slot: Option<u32>, prev_dense_preorder: bool,
     prev_rec_extras: Vec<[u32; 2]>,
     prev_shift: Vec<ShiftRec>,
     prev_shift_origins: Vec<[f32; 4]>,
@@ -532,7 +526,7 @@ impl ParkedPaintFrame {
     /// cloning any `Vec` out of `k`.
     fn estimated_bytes(k: &PaintKeep) -> usize {
         std::mem::size_of::<Self>()
-            .saturating_add(vl(&k.prev))
+            .saturating_add(vl(&k.prev)).saturating_add(vl(&k.prev_topo))
             .saturating_add(vl(&k.prev_rec_extras))
             .saturating_add(vl(&k.prev_shift))
             .saturating_add(vl(&k.prev_shift_origins))
@@ -562,7 +556,7 @@ impl ParkedPaintFrame {
 
     fn compute_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
-            .saturating_add(vb(&self.prev))
+            .saturating_add(vb(&self.prev)).saturating_add(vb(&self.prev_topo))
             .saturating_add(vb(&self.prev_rec_extras))
             .saturating_add(vb(&self.prev_shift))
             .saturating_add(vb(&self.prev_shift_origins))
@@ -609,7 +603,7 @@ impl ParkedPaintFrame {
             prev_focus_flags: k.prev_focus_flags,
             prev_default_ring: k.prev_default_ring,
             prev_link_nodes: k.prev_link_nodes,
-            prev: k.prev.clone(),
+            prev: k.prev.clone(), prev_topo: k.prev_topo.clone(), prev_root_slot: k.prev_root_slot, prev_dense_preorder: k.prev_dense_preorder,
             prev_rec_extras: k.prev_rec_extras.clone(),
             prev_shift: k.prev_shift.clone(),
             prev_shift_origins: k.prev_shift_origins.clone(),
@@ -656,7 +650,7 @@ impl ParkedPaintFrame {
         swap(&mut self.prev_default_ring, &mut k.prev_default_ring);
         swap(&mut self.prev_link_nodes, &mut k.prev_link_nodes);
 
-        swap(&mut self.prev, &mut k.prev);
+        swap(&mut self.prev, &mut k.prev); swap(&mut self.prev_topo, &mut k.prev_topo); swap(&mut self.prev_root_slot, &mut k.prev_root_slot); swap(&mut self.prev_dense_preorder, &mut k.prev_dense_preorder); k.prev_dense_sub.clear();
         swap(&mut self.prev_rec_extras, &mut k.prev_rec_extras);
         swap(&mut self.prev_shift, &mut k.prev_shift);
         swap(&mut self.prev_shift_origins, &mut k.prev_shift_origins);
@@ -702,6 +696,7 @@ impl ParkedPaintFrame {
         k.fits_stamp = None;
         k.old_identity_len = None;
         k.end_nodes_gen = None;
+        k.end_present_count = 0; k.prev_topo_gen = None;
         k.base_cache = None;
         k.prev_lifted_gen = None;
         k.prev_paint_epoch = None;
@@ -765,13 +760,13 @@ impl PaintBank {
     }
 
     #[inline]
-    pub(super) fn record_kept_span(&mut self, start: u32, end: u32, old_start: u32, nodes: &[Node]) {
+    pub(super) fn record_kept_span(&mut self, start: u32, end: u32, old_start: u32, tree: &TreeState) {
         // Coalesce only adjacent spans sharing the same parent so `capture_incremental`'s single
         // per-span `origin_stack` / `moved_stack` check stays exact.
         if let Some(last) = self.kept_spans.last_mut()
             && last.1 == start
             && last.2.checked_add(last.1 - last.0) == Some(old_start)
-            && nodes[last.0 as usize].parent() == nodes[start as usize].parent()
+            && tree.node(last.0 as usize).parent() == tree.node(start as usize).parent()
         {
             last.1 = end;
             return;
@@ -910,25 +905,17 @@ fn count_sample_hits(samples: &[(usize, NodeId)], prev: &[PaintRec]) -> usize {
 #[inline]
 pub fn maybe_swap_for_frame(
     k: &mut PaintKeep,
-    nodes: &[Node],
+    tree: &TreeState,
     key: u64,
     atlas_stamp: (u64, u64, u64, u64),
 ) {
-    if !ENABLED || nodes.len() < MIN_BANK_NODES || k.prev.len() < MIN_BANK_NODES {
-        return;
-    }
-    if k.key != Some(key) || k.prev_bank_stamps.len() != k.prev.len() {
-        return;
-    }
-    let n = nodes.len();
-    let step = (n / SAMPLE_COUNT).max(1);
-    let mut samples = [(0usize, NodeId(0)); SAMPLE_COUNT];
-    let mut count = 0usize;
-    let mut idx = step / 2;
-    while count < SAMPLE_COUNT && idx < n {
-        samples[count] = (idx, nodes[idx].id);
-        count += 1;
-        idx += step;
+    let (n, cap) = (tree.live_len(), tree.slot_cap());
+    if !ENABLED || n < MIN_BANK_NODES || k.prev.len() < MIN_BANK_NODES { return; }
+    if k.key != Some(key) || k.prev_bank_stamps.len() != k.prev.len() { return; }
+    let step = (cap / SAMPLE_COUNT).max(1);
+    let (mut samples, mut count, mut idx) = ([(0usize, NodeId(0)); SAMPLE_COUNT], 0usize, step / 2);
+    while count < SAMPLE_COUNT && idx < cap {
+        if tree.is_alive(idx) { samples[count] = (idx, tree.node(idx).id); count += 1; idx += step; } else { idx += 1; }
     }
     let samples = &samples[..count];
     // Fast-path exact index match for steady same-tab frames (16 array loads).

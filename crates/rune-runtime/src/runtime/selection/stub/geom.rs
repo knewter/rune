@@ -12,8 +12,8 @@ use super::links::origin;
 use super::positioned::PositionedTransform;
 use crate::el::{ClipAxes, SubtreeTransform, TextSpec};
 use crate::runtime::{
-    AppDriver, Node, P_HOVER, P_SCALE, PresencePhase, RuntimeCore, Tx, anchor_index_live,
-    group_factor, group_lit, is_3d_culled_or_singular, is_elided_inline_child, presented_rotate_x,
+    AppDriver, Node, P_HOVER, P_SCALE, PresencePhase, RuntimeCore, Tx, group_factor, group_lit,
+    is_3d_culled_or_singular, presented_rotate_x,
     presented_rotate_y, prop,
 };
 use crate::text::{INLINE_BOX, PillChip, PositionedItem, TextFlow, bare_icons_in_lines};
@@ -85,55 +85,92 @@ fn layout_len(n: &Node, spec: &TextSpec) -> usize {
     n.elided.map_or(len, |e| e.drawn_len(len))
 }
 
+const INLINE_BOX_INDEX_THRESHOLD: usize = 8;
+
+/// Mirrors `selection::highlights::InlineBoxLookup` when `text-selection` is stubbed out.
+#[derive(Default)]
+struct InlineBoxLookup {
+    cursor: usize,
+    prev_id: Option<u64>,
+    map: Option<rune_core::fx::FxHashMap<u64, usize>>,
+    map_valid: bool,
+}
+
+impl InlineBoxLookup {
+    #[inline]
+    fn reset(&mut self) {
+        (self.cursor, self.prev_id, self.map_valid) = (0, None, false);
+        if let Some(map) = self.map.as_mut() { map.clear(); }
+    }
+
+    #[inline]
+    fn find<T>(&mut self, metas: &[T], target: u64, mask: u64, id_of: impl Fn(&T) -> u64) -> Option<usize> {
+        if metas.is_empty() || (mask != 0 && (target & mask) == 0) { return None; }
+        if metas.len() <= INLINE_BOX_INDEX_THRESHOLD { return metas.iter().position(|m| id_of(m) == target); }
+        if self.map_valid { return self.map.as_ref().and_then(|m| m.get(&target).copied()); }
+        if self.prev_id.is_none_or(|prev| target > prev) {
+            let mut pos = self.cursor;
+            while pos < metas.len() {
+                let id = id_of(&metas[pos]);
+                if mask != 0 && (id & mask) == 0 { pos += 1; continue; }
+                if self.prev_id.is_some_and(|prev| id <= prev) { break; }
+                self.prev_id = Some(id);
+                pos += 1;
+                self.cursor = pos;
+                if id == target { return Some(pos - 1); }
+                if id > target { break; }
+            }
+            if pos == metas.len() { self.cursor = pos; return None; }
+        }
+        self.build_and_get(metas, target, mask, id_of)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn build_and_get<T>(&mut self, metas: &[T], target: u64, mask: u64, id_of: impl Fn(&T) -> u64) -> Option<usize> {
+        let map = self.map.get_or_insert_default();
+        map.clear();
+        for (idx, m) in metas.iter().enumerate() {
+            let id = id_of(m);
+            if mask == 0 || (id & mask) != 0 { map.entry(id).or_insert(idx); }
+        }
+        self.map_valid = true;
+        map.get(&target).copied()
+    }
+}
+
 fn push_replaced_inline_boxes(
-    n: &Node,
-    spec: &TextSpec,
-    flow: TextFlow<'_>,
-    a: usize,
-    b: usize,
-    ox: f32,
-    oy: f32,
-    px: f32,
-    k: usize,
+    n: &Node, spec: &TextSpec, flow: TextFlow<'_>,
+    a: usize, b: usize, ox: f32, oy: f32, px: f32, k: usize,
     out: &mut Vec<(usize, [f32; 4])>,
 ) {
-    if spec.cold.inline_boxes.is_empty() || spec.cold.source.is_none() || a >= b {
-        return;
-    }
+    if spec.cold.inline_boxes.is_empty() || spec.cold.source.is_none() || a >= b { return; }
     let content = spec.display_str(n.input.as_deref());
+    let mut lookup = InlineBoxLookup::default();
+    let mut last_layout: Option<&crate::text::BrokenParagraph> = None;
     for piece in flow.pieces() {
+        // Keep `is_whole()` pieces (`ColumnSlice::byte_range` omits inline-box-only anchors) and `end == a`.
+        if !piece.is_whole() && (piece.end < a || piece.start >= b) { continue; }
+        let metas: &[crate::text::engine::ShapedInlineBox] = &piece.layout.shaped().inline_boxes;
+        if metas.is_empty() { continue; }
+        if last_layout.is_none_or(|prev| !std::ptr::eq(prev, piece.layout)) {
+            lookup.reset();
+            last_layout = Some(piece.layout);
+        }
         for li in piece.line_range() {
-            let Some(line) = piece.layout.get(li) else {
-                continue;
-            };
+            let Some(line) = piece.layout.get(li) else { continue };
             for item in line.items() {
-                let PositionedItem::InlineBox(ib) = item else {
-                    continue;
-                };
-                if ib.id & INLINE_BOX == 0 || ib.width <= 0.0 {
-                    continue;
-                }
-                let Some(meta) = piece.layout.inline_boxes().find(|m| m.id == ib.id) else {
-                    continue;
-                };
-                let at = piece.content(meta.index);
-                if at < a || at >= b {
-                    continue;
-                }
+                let PositionedItem::InlineBox(ib) = item else { continue };
+                if ib.id & INLINE_BOX == 0 || ib.width <= 0.0 { continue; }
+                let Some(mi) = lookup.find(metas, ib.id, INLINE_BOX, |m| m.inline_box.id) else { continue };
+                let at = piece.content(metas[mi].inline_box.index);
+                if at < a || at >= b { continue; }
                 let orig_at = n.elided.map_or(at, |e| e.content(at));
-                if content
-                    .get(orig_at..)
-                    .is_some_and(|s| s.starts_with('\u{2060}'))
-                {
-                    out.push((
-                        k,
-                        [
-                            ox + (piece.x + ib.x) / px,
-                            oy + (piece.y + ib.y) / px,
-                            ox + (piece.x + ib.x + ib.width) / px,
-                            oy + (piece.y + ib.y + ib.height) / px,
-                        ],
-                    ));
+                if content.get(orig_at..).is_some_and(|s| s.starts_with('\u{2060}')) {
+                    out.push((k, [
+                        ox + (piece.x + ib.x) / px, oy + (piece.y + ib.y) / px,
+                        ox + (piece.x + ib.x + ib.width) / px, oy + (piece.y + ib.y + ib.height) / px,
+                    ]));
                 }
             }
         }
@@ -190,10 +227,12 @@ impl RuntimeCore {
         let mut opacity = 1.0_f32;
         let mut layer_opacity = 1.0_f32;
         while let Some(j) = cur {
-            if is_elided_inline_child(&self.tree.nodes, self.geom(), j) {
+            let n = self.tree.node(j);
+            if self.node_target(j) == [0.0; 4]
+                && n.parent().is_some_and(|p| self.tree.node(p).text().is_some_and(|t| !t.cold.inline_boxes.is_empty() || !t.cold.line_widgets.is_empty()))
+            {
                 return true;
             }
-            let n = self.tree.node(j);
             if n.hidden() || n.vis.opacity <= 0.001 || n.vis.layer_opacity <= 0.001 {
                 return true;
             }
@@ -205,8 +244,7 @@ impl RuntimeCore {
                 let resolved = if a.rect.is_some() {
                     a.explicit_target().is_some()
                 } else {
-                    anchor_index_live(&self.tree.nodes, j, a, |idx| self.subtree_exiting(idx))
-                        .is_some()
+                    self.anchor_of(j).is_some()
                 };
                 if !resolved
                     && !(self.subtree_exiting(j)
@@ -215,7 +253,7 @@ impl RuntimeCore {
                     return true;
                 }
             }
-            if let Some(p) = self.scene.presented(n.id) {
+            if let Some(p) = self.scene_presented_at(j, n.id) {
                 let mut own = p.opacity;
                 if own <= 0.001 {
                     let entering = p.phase == PresencePhase::Entering
@@ -224,9 +262,7 @@ impl RuntimeCore {
                     if !entering {
                         return true;
                     }
-                    own = self
-                        .scene
-                        .get(n.id, prop::OPACITY)
+                    own = self.scene_get_at(j, n.id, prop::OPACITY)
                         .unwrap_or(n.vis.opacity)
                         .clamp(0.0, 1.0);
                 }
@@ -238,8 +274,7 @@ impl RuntimeCore {
                                 an.vis.tracks_hover_paint() || an.vis_flags.hover_group()
                             })
                             .map_or(0.0, |k| {
-                                self.scene
-                                    .get(self.tree.node(k).id, P_HOVER)
+                                self.scene_get_at(k, self.tree.node(k).id, P_HOVER)
                                     .unwrap_or(0.0)
                                     .clamp(0.0, 1.0)
                             });
@@ -256,7 +291,7 @@ impl RuntimeCore {
                     return true;
                 }
                 let static_k = if n.scale_track() {
-                    self.scene.get(n.id, P_SCALE).unwrap_or(n.static_scale)
+                    self.scene_get_at(j, n.id, P_SCALE).unwrap_or(n.static_scale)
                 } else {
                     n.static_scale
                 };
@@ -327,7 +362,7 @@ impl RuntimeCore {
             return None;
         }
         let r = self.drawn_box(j);
-        if !self.tree.built || self.paint.inh_scratch.len() != self.tree.nodes.len() {
+        if !self.tree.built || self.paint.inh_scratch.len() != self.tree.slot_cap() {
             return Some(r);
         }
         if self

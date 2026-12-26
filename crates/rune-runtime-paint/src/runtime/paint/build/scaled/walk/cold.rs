@@ -159,7 +159,7 @@ pub(super) fn skip_hidden_isolated_node_cold(
         core.paint.drawn[i] = [0.0; 4];
     }
     if pass.can_cull_subtrees {
-        return Ok(subtree_end_fast(&core.tree.nodes, &core.paint.keep.or_init().recs, i));
+        return Ok(subtree_end_fast(&core.tree, &core.paint.keep.or_init().recs, i));
     }
     if has_children {
         pinh.set_anchor_hidden(true);
@@ -270,8 +270,8 @@ pub(super) fn apply_isolated_anchored_overlay_cold(
         *pcold_buf = Some(pc);
         return true;
     }
-    let Some(j) = anchor_index_live_in(
-        &core.tree.nodes, core.tree.key_index_for(&core.tree.nodes, core.commit.commit_gen()),
+    let Some(j) = crate::runtime::anchor::anchor_index_live_in_tree(
+        &core.tree, core.key_index(),
         i, a, |idx| core.subtree_exiting(idx),
     ) else {
         return apply_exiting_anchor(core, (i, node_id, mode), p, pinh, pcold_buf)
@@ -336,10 +336,10 @@ pub(super) fn apply_isolated_flight_inh_cold(
     let mut pc = pcold_buf.unwrap_or_else(|| *core.paint.inh_cold_of(pinh));
     let (root_dy, target_y) = (
         core.root_y_offset(),
-        core.commit.flight_target_y(&core.tree.nodes, core.tree.geom(&core.commit.layout), ctx.i),
+        core.commit.flight_target_y_tree(&core.tree, core.tree.geom(&core.commit.layout), ctx.i),
     );
-    let dest = core.motion.flight_inh(
-        &core.tree.nodes, &mut core.paint, &core.scene, core.commit.commit_gen(), &core.scroll,
+    let dest = core.motion.flight_inh_tree(
+        &core.tree, &mut core.paint, &core.scene, core.commit.commit_gen(), &core.scroll,
         ctx.node_id, ctx.node_parent, ctx.lifted, ctx.presented_y, target_y, root_dy, ctx.s,
         ctx.target_scale, core.viewport, false, pinh, pinh_clips, &mut pc,
     );
@@ -353,12 +353,12 @@ pub(super) fn certify_offscreen_subtree_cull(
     pass: &PaintPass,
     ctx: OffscreenCullCtx,
 ) -> Option<usize> {
-    let nodes = &core.tree.nodes;
+    let tree = &core.tree;
     let has_focus = core.kbd.focus.path().is_some();
-    let n_target = core.tree.geom(&core.commit.layout).target(nodes, ctx.i);
+    let n_target = core.node_target(ctx.i);
     for j in (ctx.i + 1)..ctx.end {
-        let d = &nodes[j];
-        if (!pass.all_resting && !core.scene.is_resting(d.id)) || d.sticky.is_some() {
+        let d = tree.node(j);
+        if (!pass.all_resting && !core.scene_is_resting(d.id)) || d.sticky.is_some() {
             return None;
         }
         if let Some(vc) = d.vis.cold.get() {
@@ -413,7 +413,7 @@ pub(super) fn certify_offscreen_subtree_cull(
             || d.scroll.is_some()
             || d.scroll_axes.x()
             || d.vis.offset != [0.0; 2]
-            || { let dt = core.tree.geom(&core.commit.layout).target(nodes, j); !(dt[0] >= n_target[0] && dt[1] >= n_target[1] && dt[2] <= n_target[2] && dt[3] <= n_target[3]) }
+            || { let dt = core.node_target(j); !(dt[0] >= n_target[0] && dt[1] >= n_target[1] && dt[2] <= n_target[2] && dt[3] <= n_target[3]) }
             || ctx.base_bleed + shadow_bleed + text_bleed + 4.0 >= ctx.screen_gap
         {
             return None;
@@ -630,7 +630,7 @@ pub(super) fn apply_isolated_child_clip_fade_cold(
     let s = pass.scale;
     let rs = if pass.mode.is_live() {
         core.paint.slide_anchor(
-            &core.tree.nodes, core.tree.geom(&core.commit.layout), &core.motion, &core.scene,
+            &core.tree, core.tree.geom(&core.commit.layout), &core.motion, &core.scene,
             s, core.reduced_motion, ctx.i, ctx.rect_pt, ctx.r_exact, ctx.r,
             if ctx.unscaled { 1.0 } else { ctx.sc },
         )

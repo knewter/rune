@@ -18,6 +18,7 @@ use crate::frame::host_step::{Gate, RenderPrep, StepInfo};
 use crate::platform::cpu_frames::{Frames, Put, Retired};
 use crate::render::cpu_boot::CpuPainter;
 use crate::time::Instant;
+use crate::window::DriverBridge;
 use crate::window::cpu_first::{CpuGpuState, NeedsGpuEscalation, NeedsGpuLogGate, NeedsGpuPaint};
 use crate::window::cpu_first::frame_host::{
     CpuFrameBackend, CpuFrameState, CpuPaintOpts, CpuWinInit, PreparedFrame, backoff_to_refresh,

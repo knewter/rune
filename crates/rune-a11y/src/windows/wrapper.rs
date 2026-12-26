@@ -313,7 +313,10 @@ impl NodeWrapper<'_> {
     }
 
     pub(crate) fn is_enabled(&self) -> bool { !self.node.is_disabled() }
-    pub(crate) fn is_focusable(&self) -> bool { self.node.is_focusable(&filter) }
+    pub(crate) fn is_focusable(&self) -> bool {
+        self.node.is_focusable(&filter)
+            && super::document::primary_focusable_document_child(self.node).is_none()
+    }
     pub(crate) fn is_focused(&self) -> bool { self.node.is_focused() }
 
     pub(crate) fn live_setting(&self) -> LiveSetting {
@@ -358,7 +361,10 @@ impl NodeWrapper<'_> {
         }
     }
 
-    pub(crate) fn is_invoke_pattern_supported(&self) -> bool { self.node.is_invocable(&filter) }
+    pub(crate) fn is_invoke_pattern_supported(&self) -> bool {
+        if !self.node.is_focusable(&filter) && matches!(self.node.role(), Role::GenericContainer | Role::Group | Role::Main | Role::Region | Role::Form | Role::Complementary | Role::Navigation | Role::Banner | Role::ContentInfo | Role::Search | Role::Menu | Role::ListBox | Role::List) { return false; }
+        self.node.is_invocable(&filter)
+    }
     pub(crate) fn is_range_value_pattern_supported(&self) -> bool {
         self.node.numeric_value().is_some_and(f64::is_finite)
     }
@@ -679,10 +685,13 @@ macro_rules! properties {
                 element: &ComPtr<IRawElementProviderSimple>,
                 old: &mut NodeWrapper<'_>,
             ) {
+                let is_text_input = self.node.is_text_input();
                 $({
                     let old_value = old.$m();
                     let new_value = self.$m();
-                    if old_value != new_value {
+                    if old_value != new_value
+                        && !($id == UIA_HelpTextPropertyId && is_text_input)
+                    {
                         enqueue_property_change(
                             queue,
                             element,

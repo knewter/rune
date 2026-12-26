@@ -29,8 +29,7 @@ fn settle<S: 'static>(rt: &mut Runtime<S>) {
 
 fn snapshot_ids<S: 'static>(rt: &Runtime<S>, needle: &str) -> HashMap<String, u64> {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .filter(|n| n.path.as_str().contains(needle))
         .map(|n| (n.path.as_str().to_owned(), n.id.0))
         .collect()
@@ -277,7 +276,7 @@ fn nested_virtual_list_parks_splices_and_reuses_live_core() {
     assert!(rt_m.commit.virtuals[&ip].selection.pins.source().is_some());
     assert_same_tree(&rt_m, &rt_f, "return-1");
 
-    // Second departure must reuse the existing `Arc<ParkedFlatCore>`.
+    // Second departure must reuse the existing `Arc<ParkedHeader>`.
     let reuses0 = rt_m.commit.memo_reuse.parked.core_reuse_count();
     switch_tab(&mut rt_m, &mut rt_f, |s| s.tab = 1, true);
     assert!(

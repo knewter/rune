@@ -7,8 +7,6 @@ use crate::window::state::Cover;
 #[cfg(target_os = "macos")]
 use crate::window::surface::TIMEOUT_RETRY;
 use crate::window::surface::{Backoff, BackoffEffect, BackoffEvent, Missed, Presented, SurfaceRetries};
-#[cfg(target_os = "windows")]
-use crate::window::win32::covered_draw::CoveredDrawEvent;
 
 /// The first frame the swap chain called occluded (a window DXGI won't present, as on a desktop
 /// no one sees): the window then waits `OCCLUDED_RETRY` before it tries again.
@@ -189,7 +187,6 @@ impl Host {
             self.app.set_live_visible(false);
             #[cfg(target_os = "macos")]
             {
-                self.sync_metal_surface_host_occluded(true);
                 self.shrink_macos_unseen_drawable();
             }
         }
@@ -231,8 +228,6 @@ impl Host {
     /// would have run runs without drawing (`covered_step`). It isn't live: a minimize X11
     /// reports with no event lands here first, and the frame that next draws settles.
     #[doc(hidden)] pub fn covered_frame(&mut self) {
-        #[cfg(target_os = "macos")]
-        self.revoke_metal_pose_lease();
         self.reset_frame_hold();
         let Some(l) = self.win.as_mut() else { return };
         l.timer_frame.no_longer_quiet();
@@ -242,11 +237,19 @@ impl Host {
         let shown = self.life.shown();
         l.first_frame.skipped(crate::time::now());
         // Covered by other windows, it still draws what changed, later (`CoveredDraw`).
+        // While the Windows session is inactive or OS-notified system occlusion is active, retain
+        // repaint intent as `Deferred` without re-arming a wake timer until recovery.
         #[cfg(target_os = "windows")]
         if shown && self.life.covered() && !l.minimized() {
-            l.covered_draw = l
-                .covered_draw
-                .step(CoveredDrawEvent::Asked(crate::time::now()));
+            let defer = self.life.covered_by(Cover::System)
+                || crate::platform::win32::hwnd(&l.window)
+                    .is_some_and(crate::platform::win32::dpi_drag::cached_system_occluded)
+                || crate::platform::win32::occlusion::is_session_inactive_for_desktop();
+            l.covered_draw = crate::window::win32::look::step_covered_draw_asked(
+                l.covered_draw,
+                defer,
+                crate::time::now(),
+            );
         }
         self.land_frame();
         self.land_opacity_if_occluded();

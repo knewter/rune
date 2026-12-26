@@ -9,7 +9,7 @@ use rune_motion::NodeId;
 
 use crate::frame::stage::{FrameExecPath, PaintKeepFastPathSnapshot};
 use crate::runtime::frame::idle_paint::IdlePaintStamp;
-use crate::runtime::memo_reuse::{CleanApplySpan, ReusedSpan};
+use crate::runtime::types::{CommitDelta, TreeState};
 use crate::runtime::paint as paint_mod;
 use crate::runtime::paint::PaintSlotExt;
 use rune_runtime::runtime::paint::state::PaintState;
@@ -30,32 +30,16 @@ fn on_identity_nodes_gen(ps: &mut PaintState, before_gen: u64, after_gen: u64) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn note_same_id_topo(
+fn note_commit_delta(
     ps: &mut PaintState,
     prev_gen: u64,
     cur_gen: u64,
-    len: usize,
-    base_clean_epochs: bool,
-    skip_spans: &[CleanApplySpan],
-    reused: &[ReusedSpan],
-    virtual_lists: &[usize],
-    live_nodes: &[usize],
+    slot_cap: usize,
+    delta: &CommitDelta,
     text_fill_gen: u64,
 ) {
     if let Some(keep) = ps.keep.get_mut() {
-        let clean_epochs_proven = keep.matches_cur_nodes_gen(prev_gen) && base_clean_epochs;
-        keep.note_same_id_topo(
-            prev_gen,
-            cur_gen,
-            len,
-            clean_epochs_proven,
-            skip_spans,
-            reused,
-            virtual_lists,
-            live_nodes,
-            text_fill_gen,
-        );
+        keep.note_commit_delta(prev_gen, cur_gen, slot_cap, delta, text_fill_gen);
     }
 }
 
@@ -97,6 +81,8 @@ fn invalidate_upload_prefix(ps: &mut PaintState) {
 }
 
 fn invalidate_keep_and_idle(ps: &mut PaintState, bump_paint: bool) {
+    ps.deferred_width_rows.clear();
+    ps.deferred_width_spans.clear();
     if let Some(keep) = ps.keep.get_mut() {
         if bump_paint {
             keep.cycles.bump_paint();
@@ -107,6 +93,39 @@ fn invalidate_keep_and_idle(ps: &mut PaintState, bump_paint: bool) {
         fast.invalidate_idle();
     }
 }
+
+fn invalidate_cycles(ps: &mut PaintState) {
+    if let Some(keep) = ps.keep.get_mut() {
+        keep.cycles.begin(u64::MAX);
+    }
+}
+
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
+fn remap_pixel_probes(ps: &mut PaintState, tree: &TreeState, table: &[u32], new_len: usize) {
+    use crate::runtime::paint_probe::PaintStateProbeExt as _;
+    let Some(probes) = ps.pixel_probes_mut() else { return };
+    if probes.is_empty() {
+        return;
+    }
+    if new_len == 0 {
+        probes.clear();
+        return;
+    }
+    let mut next = vec![None; new_len];
+    for (old, probe) in probes.drain(..).enumerate() {
+        if let Some(&raw) = table.get(old)
+            && raw != u32::MAX
+            && (raw as usize) < new_len
+            && tree.is_alive(raw as usize)
+        {
+            next[raw as usize] = probe;
+        }
+    }
+    *probes = next;
+}
+
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers"))))]
+fn remap_pixel_probes(_ps: &mut PaintState, _tree: &TreeState, _table: &[u32], _new_len: usize) {}
 
 fn clear_text_and_gradient_quads(ps: &mut PaintState) {
     if let Some(text_quads) = ps.text_quads.get_mut() {
@@ -206,12 +225,20 @@ fn has_node_caches(ps: &PaintState) -> bool {
 }
 
 fn invalidate_resident_cache_idle(ps: &mut PaintState, resident_caches: &HashMap<u64, u64>) {
-    if ps.node_caches.get().is_some_and(|m| {
-        m.iter()
-            .any(|(id, c)| c.awaiting_elision && resident_caches.get(&id.0) == Some(&c.signature))
-    }) && let Some(fast) = ps.fast.get_mut()
-    {
-        fast.clear_idle_stamp();
+    if let Some(m) = ps.node_caches.get_mut() {
+        let mut clear = false;
+        for (id, c) in m.iter_mut() {
+            let is_res = resident_caches.get(&id.0) == Some(&c.signature);
+            if c.awaiting_elision && is_res {
+                clear = true;
+            } else if c.elided && !c.pixels.is_empty() && !is_res {
+                c.elided = false;
+                clear = true;
+            }
+        }
+        if clear && let Some(fast) = ps.fast.get_mut() {
+            fast.clear_idle_stamp();
+        }
     }
 }
 
@@ -457,7 +484,7 @@ fn idle_skip_counts(ps: &PaintState) -> (u64, u64, u64) {
 static IN_CRATE_SLOT_HOOKS: PaintSlotHooks = PaintSlotHooks {
     set_keep_off_once,
     on_identity_nodes_gen,
-    note_same_id_topo,
+    note_commit_delta,
     clear_same_id_topo,
     carry_painted_rev_epoch,
     image_resume_pending,
@@ -465,6 +492,8 @@ static IN_CRATE_SLOT_HOOKS: PaintSlotHooks = PaintSlotHooks {
     invalidate_idle,
     invalidate_upload_prefix,
     invalidate_keep_and_idle,
+    invalidate_cycles,
+    remap_pixel_probes,
     clear_text_and_gradient_quads,
     paint_keep_stats,
     last_frame_exec_path,

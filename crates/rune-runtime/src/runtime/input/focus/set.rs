@@ -13,7 +13,7 @@ impl RuntimeCore {
         };
         self.tree.node(i).input.is_none()
             && !self.commit.virtual_inputs.contains_key(path)
-            && ancestor_indices(&self.tree.nodes, Some(i)).any(|j| {
+            && ancestor_indices(&self.tree, Some(i)).any(|j| {
                 self.tree.node(j)
                     .handlers
                     .get()
@@ -331,37 +331,37 @@ impl RuntimeCore {
         &mut self,
         app: &mut dyn AppDriver,
         old_path: Option<&str>,
-        old_nodes: Option<&[Node]>,
+        old_nodes: Option<(&types::OldTreeScratch, &types::CommitUndo)>,
     ) -> Option<(bool, bool, Tx)> {
         let new_path = self.kbd.focus.owned();
         let new_ref = new_path.as_deref();
         let calls: Vec<(crate::el::WindowFocusFn, bool, bool)> = {
+            let old_view = old_nodes.map(|(s, u)| self.tree.old_tree_view(s, u));
+            let old_nodes = old_view.as_ref();
             let find = |path: &str,
                         within: bool,
                         allow_old: bool|
              -> Option<(crate::el::WindowFocusFn, bool)> {
-                let pick = |nodes: &[Node], idx: usize| {
-                    let h = nodes[idx].handlers.get()?;
-                    let f = if within {
+                let handler = |n: &Node| {
+                    let h = n.handlers.get()?;
+                    if within {
                         h.on_focus_within_change.clone()
                     } else {
                         h.on_focus_change.clone()
-                    }?;
-                    Some((f, super::super::action::nodes_local_only(nodes, idx)))
+                    }
                 };
                 self.tree
                     .find_path(path, |i| {
                         allow_old || old_nodes.is_some() || !self.subtree_exiting(i)
                     })
-                    .and_then(|i| pick(&self.tree.nodes, i))
+                    .and_then(|i| handler(self.tree.node(i)).map(|f| (f, self.is_node_local_only(i))))
                     .or_else(|| {
                         allow_old
                             .then(|| {
                                 let old = old_nodes?;
-                                old.iter()
-                                    .enumerate()
-                                    .find(|(_, n)| !n.is_moved_stub() && n.path == path)
-                                    .and_then(|(i, _)| pick(old, i))
+                                let i = old.old_slot_in_undo_by_path(path)?;
+                                let n = old.old_node(i)?;
+                                handler(n).map(|f| (f, super::super::action::nodes_local_only_old(old, i)))
                             })
                             .flatten()
                     })
@@ -633,20 +633,13 @@ impl RuntimeCore {
             for &i in inputs {
                 visit_node(self.tree.node_mut(i));
             }
-        } else if self
-            .tree
-            .input_indices
-            .is_fresh(self.tree.nodes_gen(), &self.tree.nodes)
-        {
-            let nodes = &mut self.tree.nodes;
-            let inputs = &self.tree.input_indices.inputs;
-            for &i in inputs {
-                visit_node(&mut nodes[i]);
+        } else if let Some(n_inputs) = self.tree.fresh_input_indices().map(|ii| ii.inputs.len()) {
+            for k in 0..n_inputs {
+                let i = self.tree.input_indices.inputs[k];
+                visit_node(self.tree.node_mut(i));
             }
         } else {
-            for n in &mut self.tree.nodes {
-                visit_node(n);
-            }
+            self.tree.for_each_node_mut(&mut visit_node);
         }
         drop(visit_node);
         if saw_revealed {
@@ -721,7 +714,7 @@ impl RuntimeCore {
         }
         if let Some((mark, at)) = self
             .focused_index()
-            .and_then(|f| landmark_of(&self.tree.nodes, f).map(|m| (m, f)))
+            .and_then(|f| landmark_of(&self.tree, f).map(|m| (m, f)))
         {
             let (mark, at) = (
                 self.tree.node(mark).path.to_string(),

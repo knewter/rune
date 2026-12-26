@@ -156,16 +156,16 @@ fn find_monotone_owner<T>(
 #[inline]
 fn find_owner_checked<T>(
     items: &[T], mono: bool, starts_le: impl Fn(&T) -> bool, contains: impl Fn(&T) -> bool,
-    parent_of: impl Fn(usize) -> Option<usize>,
+    parent_of: impl Fn(usize) -> Option<usize>, mut rev_slots: impl Iterator<Item = usize>,
 ) -> Option<usize> {
     if mono { return find_monotone_owner(items, starts_le, contains, parent_of); }
-    items.iter().enumerate().rev().find_map(|(i, item)| if contains(item) { Some(i) } else { None })
+    rev_slots.find(|&i| items.get(i).is_some_and(&contains))
 }
 
 fn all_quiet_owned(rt: &RuntimeCore, keep: &PaintKeep, a: &[NodeId], b: &[NodeId]) -> bool {
     let queries = a.len().saturating_add(b.len());
     if queries == 0 { return true; }
-    let (c, nodes, store) = (&keep.cycles, &rt.tree.nodes, rt.scene.store());
+    let (c, tree, store) = (&keep.cycles, &rt.tree, rt.scene.store());
     let has_tracks = !c.track_slots.is_empty() || !c.offsets.is_empty() || !c.fill_slots.is_empty();
     if c.slides.is_empty() && !has_tracks { return false; }
     // `offsets` are always ascending/disjoint; `slides` and `track_slots` are too unless the prior
@@ -184,12 +184,12 @@ fn all_quiet_owned(rt: &RuntimeCore, keep: &PaintKeep, a: &[NodeId], b: &[NodeId
     };
     let (mut slide_spans, mut track_spans) = (None, None);
     a.iter().chain(b).all(|&id| {
-        let idx = rt.tree.node_index.get(&id).copied();
-        let mounted = if same_tree { idx.filter(|&i| nodes.get(i).is_some_and(|n| n.id == id)) } else { None };
+        let idx = tree.slot_of_id(id);
+        let mounted = if same_tree { idx.filter(|&i| tree.get_node(i).is_some_and(|n| n.id == id)) } else { None };
         let in_raw = |root_id: NodeId, s: usize, e: usize| root_id == id || idx.is_some_and(|i| (s..e).contains(&i));
         if !c.slides.is_empty() && mounted.map_or_else(
-            || c.slides.iter().any(|sl| sl.owns_subtree_id(nodes, id)),
-            |i| span_set_contains(&c.slides, i, mode, &mut slide_spans, |sl| (sl.window, sl.end), |sl| sl.end <= nodes.len()),
+            || c.slides.iter().any(|sl| sl.owns_subtree_id(tree, id)),
+            |i| span_set_contains(&c.slides, i, mode, &mut slide_spans, |sl| (sl.window, sl.end), |sl| sl.end <= tree.slot_cap()),
         ) { return true; }
         if !has_tracks { return false; }
         if !c.fill_slots.is_empty()
@@ -239,20 +239,20 @@ fn plan_quiet_tracks(rt: &mut RuntimeCore, opacity: &mut fast::OpacityPlan, offs
                 if prop_id == rune_motion::prop::OPACITY.id {
                     if !store.is_moving(node_id, rune_motion::prop::OPACITY) { return None; }
                     let idx = lookup.find(0, track_slots, multi, (0, node_id.0), |s| (s.source == fast::OpacitySource::Track).then_some((0, s.node_id.0)))?;
-                    let v = rt.scene.get(node_id, rune_motion::prop::OPACITY)?.clamp(0.0, 1.0);
+                    let v = rt.scene_get(node_id, rune_motion::prop::OPACITY)?.clamp(0.0, 1.0);
                     if !track_slots[idx].accepts(v) { return None; }
                     opacity.track_updates.push((idx, v));
                 } else if prop_id == rune_motion::prop::OFFSET.id {
                     if !store.is_moving(node_id, rune_motion::prop::OFFSET) { return None; }
                     let idx = lookup.find(1, offset_slots, multi, (0, node_id.0), |s| (s.source == offset::OffsetSource::Track).then_some((0, s.node_id.0)))?;
-                    let raw = rt.scene.get(node_id, rune_motion::prop::OFFSET)?;
+                    let raw = rt.scene_get(node_id, rune_motion::prop::OFFSET)?;
                     offsets.track_updates.push(rt.plan_offset_step(idx, [raw.x, raw.y])?);
                 } else if prop_id == crate::runtime::motion::props::P_FILL.id {
                     if !store.is_moving(node_id, crate::runtime::motion::props::P_FILL) { return None; }
                     let idx = lookup.find(2, fill_slots, multi, (0, node_id.0), |s| Some((0, s.node_id.0)))?;
                     let fs = &fill_slots[idx];
                     if fs.overlaps_host_dots(rt) { return None; }
-                    let color = rt.scene.get(node_id, crate::runtime::motion::props::P_FILL)?;
+                    let color = rt.scene_get(node_id, crate::runtime::motion::props::P_FILL)?;
                     opacity.fill_updates.push((idx, fs.plan_color(color, rt.paint.srgb_blend)?));
                 } else { return None; }
             }
@@ -268,12 +268,12 @@ fn plan_quiet_tracks(rt: &mut RuntimeCore, opacity: &mut fast::OpacityPlan, offs
             for &(ni, node_id, is_offset) in &rt.frame.last_latch_quiet_tracks {
                 if !is_offset {
                     let idx = lookup.find(3, track_slots, multi, (ni, node_id.0), |s| (s.source == fast::OpacitySource::LiveTween).then_some((s.node, s.node_id.0)))?;
-                    let v = rt.scene.get(node_id, rune_motion::prop::OPACITY)?.clamp(0.0, 1.0);
+                    let v = rt.scene_get(node_id, rune_motion::prop::OPACITY)?.clamp(0.0, 1.0);
                     if !track_slots[idx].accepts(v) { return None; }
                     opacity.live_updates.push((idx, v));
                 } else {
                     let idx = lookup.find(4, offset_slots, multi, (ni, node_id.0), |s| (s.source == offset::OffsetSource::LiveTween).then_some((s.node, s.node_id.0)))?;
-                    let raw = rt.scene.get(node_id, rune_motion::prop::OFFSET)?;
+                    let raw = rt.scene_get(node_id, rune_motion::prop::OFFSET)?;
                     offsets.live_updates.push(rt.plan_offset_step(idx, [raw.x, raw.y])?);
                 }
             }
@@ -376,7 +376,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
                 || (track_slots.is_empty() && offsets.is_empty() && fill_slots.is_empty())
             { return true; }
             let mounted_of = |nid: NodeId| {
-                if same_tree { self.tree.node_index.get(&nid).copied().filter(|&i| self.tree.nodes.get(i).is_some_and(|n| n.id == nid)) }
+                if same_tree { self.tree.slot_of_id(nid).filter(|&i| self.tree.get_node(i).is_some_and(|n| n.id == nid)) }
                 else { None }
             };
             let (mut track_ids, mut off_ids, multi) = (None, None, active_len > 1);
@@ -430,19 +430,21 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         let draws = self.paint.element_shaders();
         if draws.is_empty() { return false; }
         let keep = self.paint.keep.or_init();
-        let (recs, extras, nodes) = (&keep.recs, &keep.rec_extras, &self.tree.nodes);
-        if !keep.is_recording() || self.paint.has_active_retained_layers() || recs.len() != nodes.len() {
+        let (recs, extras, tree) = (&keep.recs, &keep.rec_extras, &self.tree);
+        if !keep.is_recording() || recs.len() != tree.slot_cap() || !tree.topo_is_synced() {
             return true;
         }
-        // Only use `partition_point` when `draws.len() > 2`, structural guards exclude lifted/cached/
-        // retained shrinking, and `recs` is verified non-decreasing by `inst_start` (empty
-        // scroll-fade-blur layers closed before a sticky child skip `unmark_after`, leaving e.g.
-        // `[0, 0, 1, 0]`).
+        // Only use `partition_point` when `draws.len() > 2`, slots are dense live DFS pre-order,
+        // structural guards exclude lifted/cached shrinking, and `recs` is verified non-decreasing
+        // by `inst_start` (empty scroll-fade-blur layers closed before a sticky child skip
+        // `unmark_after`, leaving e.g. `[0, 0, 1, 0]`).
         let mono_recs = draws.len() > 2
+            && keep.cur_dense_preorder
+            && tree.live_len() == recs.len()
             && keep.cur_nodes_gen == Some(self.tree.nodes_gen())
             && self.paint.fast.get().is_some_and(|f| !f.last_build_tree_order)
             && !keep.has_lifted && !self.tree.has_raise && !self.paint.has_lifted_anchors()
-            && !keep.retained.has_cur() && !self.tree.has_cache && !self.tree.has_retained_layer
+            && !self.tree.has_cache
             && self.motion.flying.is_empty()
             && recs.is_sorted_by_key(|r| r.inst_start);
         let (mut seen_layers, mut prev_layer, mut sorted_draws) = (None::<FxHashSet<u32>>, 0u32, true);
@@ -462,9 +464,10 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
             let Some(owner) = find_owner_checked(
                 recs, mono_recs, |r| r.inst_start <= layer_idx,
                 |r| r.capture_slot() == 0 && (r.inst_start..r.inst_end(extras)).contains(&layer_idx),
-                |i| nodes[i].parent(),
+                |i| tree.parent_of(i),
+                tree.walk_nodes_rev().map(|(i, _)| i),
             ) else { return true; };
-            let node = self.tree.node(owner);
+            let Some(node) = self.tree.get_node(owner) else { return true; };
             if recs[owner].id != node.id || node.hidden() { return true; }
             let Some(shader) = node.vis.cold.get().and_then(|vc| vc.shader.as_ref()) else { return true; };
             if shader.has_live() || shader.has_textures() || shader.uses_clock()
@@ -490,7 +493,6 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
             || keep.check.is_some()
             || !self.live_visible()
             || self.time_scale <= 0.0
-            || self.paint.has_busy_retained_layers()
             || self
                 .motion
                 .scroll_hold_wake()
@@ -505,10 +507,10 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
             return false;
         }
         if keep.mixed
-            || keep.retained_conflict
             || keep.generation != self.commit.commits
             || self.has_active_quiet_track_conflict()
-            || (!keep.scrolls.is_empty()
+            || ((!keep.scrolls.is_empty()
+                || keep.slides.iter().any(|sl| sl.spatial_scroll().is_some()))
                 && ((self.motion.anim_sources() & AnimSource::SCROLL) != 0
                     || self.has_active_scroll_coast()))
         {
@@ -606,7 +608,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         // runtime state.
         self.paint
             .slide_poses(
-                &self.tree.nodes,
+                &self.tree,
                 self.tree.geom(&self.commit.layout),
                 &self.motion,
                 &self.scene,
@@ -668,7 +670,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         }
         self.apply_rotations_with(&turns, &mut patched, false);
         self.paint.apply_slides(
-            &self.tree.nodes,
+            &self.tree,
             self.tree.geom(&self.commit.layout),
             &self.scene,
             &mut self.instances,
@@ -698,12 +700,12 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
             self.apply_single_offset_slot(step, &mut patched);
         }
         if has_track_or_offset {
-            let node_index = &self.tree.node_index;
+            let tree = &self.tree;
             prune_patched_track_moved(
                 self.paint.keep.or_insert(),
                 &opacity_plan,
                 &offset_plan,
-                |id, start, end| node_index.get(&id).is_some_and(|&i| i >= start && i < end),
+                |id, start, end| tree.slot_of_id(id).is_some_and(|i| i >= start && i < end),
             );
         }
         if let Some(cp) = caret_plan {
@@ -738,15 +740,11 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
             fast.loop_steps = fast.loop_steps.wrapping_add(1);
         }
         spatial_patch.finish(self, &patched);
-        if self.paint.has_active_retained_layers() && !patched.is_empty() {
-            self.sync_loop_step_upload_prefix(&patched, None);
-        } else {
-            self.sync_quiet_idle_upload_prefix(&patched, pre);
-        }
+        self.sync_quiet_idle_upload_prefix(&patched, pre);
         patched.clear();
         self.paint.keep.or_insert().cycles.quiet_patched = patched;
         put_quiet_plans(self, opacity_plan, offset_plan);
-        self.paint.record_idle_skip_hits(self.tree.nodes.len());
+        self.paint.record_idle_skip_hits(self.tree.live_len());
         let mut sources = 0u16;
         if self.motion.loops_active() {
             sources |= AnimSource::LOOP;
@@ -856,10 +854,39 @@ mod tests {
                 find_owner_checked(
                     recs, sorted, |r| r.2 <= layer,
                     |r| r.1 == 0 && (r.2..r.3).contains(&layer), |i| recs[i].0,
+                    (0..recs.len()).rev(),
                 ),
                 want,
                 "layer={layer}",
             );
         }
+    }
+
+    #[test]
+    fn find_owner_checked_skips_dead_slots_and_prefers_recycled_lower_descendant() {
+        // Slot 0: root (0..4), slot 1: recycled child of slot 2 (1..3), slot 2: parent (0..4),
+        // slot 3: dead slot holding a stale matching span (0..4).
+        let recs: &[(Option<usize>, u8, u32, u32)] = &[
+            (None, 0, 0, 4),
+            (Some(2), 0, 1, 3),
+            (Some(0), 0, 0, 4),
+            (None, 0, 0, 4),
+        ];
+        // Reverse live DFS pre-order: child 1 -> parent 2 -> root 0 (dead slot 3 omitted).
+        let rev_live = [1usize, 2, 0];
+        assert_eq!(
+            find_owner_checked(
+                recs, false, |r| r.2 <= 1, |r| r.1 == 0 && (r.2..r.3).contains(&1),
+                |i| recs[i].0, rev_live.iter().copied(),
+            ),
+            Some(1),
+        );
+        assert_eq!(
+            find_owner_checked(
+                recs, false, |r| r.2 == 0, |r| r.1 == 0 && (r.2..r.3).contains(&0),
+                |i| recs[i].0, rev_live.iter().copied(),
+            ),
+            Some(2),
+        );
     }
 }

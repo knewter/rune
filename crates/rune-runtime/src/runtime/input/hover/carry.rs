@@ -160,7 +160,7 @@ impl RuntimeCore {
             let mut active_tracks = std::mem::take(&mut self.pointer.hover_hold.active_tracks);
             let pointer_away = !self.pointer.hovers() && !self.kbd.focus.keyboard();
             for f in carried.drain(..) {
-                let Some(&i) = self.tree.node_index.get(&f.id) else {
+                let Some(i) = self.tree.slot_of_id(f.id) else {
                     continue;
                 };
                 if self.subtree_exiting(i) || (f.on && pointer_away) {
@@ -232,11 +232,11 @@ impl RuntimeCore {
                     track_active_id(&mut active_tracks, f.id);
                 }
                 let (prop, rest) = (f.kind.prop(), f.kind.rest());
-                if paint_tracks::ready_from_rest(&mut self.scene, f.id, prop, rest, target) {
+                if self.scene_ready_from_rest_at(i, f.id, prop, rest, target) {
                     if f.snap_unseen {
-                        self.scene.set(f.id, prop, target);
+                        self.scene_set_at(i, f.id, prop, target);
                     } else {
-                        self.scene.animate(f.id, prop, target, anim);
+                        self.scene_animate_at(i, f.id, prop, target, anim);
                     }
                 }
             }
@@ -306,7 +306,7 @@ impl RuntimeCore {
         let prev_len = active_tracks.len();
         for k in 0..prev_len {
             let id = active_tracks[k];
-            let Some(&i) = self.tree.node_index.get(&id) else {
+            let Some(i) = self.tree.slot_of_id(id) else {
                 continue;
             };
             if self.subtree_exiting(i) {
@@ -341,9 +341,9 @@ impl RuntimeCore {
         }
         let mut changed = false;
         active_tracks.retain(|&id| {
-            self.tree.node_index.get(&id).copied().is_some_and(|i| {
+            self.tree.slot_of_id(id).is_some_and(|i| {
                 let ex = self.subtree_exiting(i);
-                retain_active_track(&mut self.scene, self.tree.node(i), self.tree.geom(&self.commit.layout).target(&self.tree.nodes, i), ex, id, &mut changed)
+                { let geom = self.tree.geom(&self.commit.layout); let n = self.tree.node(i); retain_active_track(&mut self.scene, n, geom.target_of(n, geom.origin(i)), ex, id, &mut changed) }
             })
         });
         let _ = changed;
@@ -369,8 +369,10 @@ impl RuntimeCore {
                 self.seed_mounted_group_motion_node(i, pointer_away, &mut active_tracks);
             }
         } else {
-            for i in 0..self.tree.nodes.len() {
-                self.seed_mounted_group_motion_node(i, pointer_away, &mut active_tracks);
+            for i in 0..self.tree.slot_cap() {
+                if self.tree.is_alive(i) {
+                    self.seed_mounted_group_motion_node(i, pointer_away, &mut active_tracks);
+                }
             }
         }
         self.pointer.hover_hold.active_tracks = active_tracks;
@@ -417,8 +419,8 @@ impl RuntimeCore {
             return;
         }
         track_active_id(active_tracks, id);
-        if paint_tracks::ready_from_rest(&mut self.scene, id, P_GROUP_LIT, 0.0, 1.0) {
-            self.scene.animate(id, P_GROUP_LIT, 1.0, enter);
+        if self.scene_ready_from_rest_at(i, id, P_GROUP_LIT, 0.0, 1.0) {
+            self.scene_animate_at(i, id, P_GROUP_LIT, 1.0, enter);
         }
     }
 }

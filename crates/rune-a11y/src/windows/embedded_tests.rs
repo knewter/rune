@@ -553,8 +553,11 @@ fn embedded_multiline_text_input_is_non_collapsed_without_leaking_inner_runs() {
     let term = rfc(&ctx, &tp, 8);
     let p2 = rfc(&ctx, &tp, 10);
 
-    assert_eq!(text_of(&prompt), "\u{FFFC}");
-    assert_eq!(enclosing_aid(&prompt), "prompt");
+    assert_eq!(text_of(&prompt), "");
+    // Value-bearing embedded `TextInput` exposes its parent as enclosing and itself in `GetChildren`
+    // so NVDA sets `isEmbedded = True` and reads `ValuePattern.Value`.
+    assert_eq!(enclosing_aid(&prompt), "doc");
+    assert_eq!(child_aids(&prompt), vec!["prompt"]);
     assert_eq!(cmp(&prompt, TextPatternRangeEndpoint_Start, &prompt, TextPatternRangeEndpoint_End), -1);
     assert_eq!(cmp(&p1, TextPatternRangeEndpoint_End, &prompt, TextPatternRangeEndpoint_Start), -1);
     assert_eq!(cmp(&prompt, TextPatternRangeEndpoint_End, &p2, TextPatternRangeEndpoint_Start), -1);
@@ -826,7 +829,7 @@ fn mixed_seam_expand_move_and_move_endpoint_preserve_embedded_button() {
     let exp = make_seam();
     // SAFETY: in-process COM call in unit test.
     unsafe { test_client::range_expand_to_enclosing_unit(&exp, TextUnit_Character) }.unwrap();
-    assert_eq!(text_of(&exp), "\u{FFFC}");
+    assert_eq!(text_of(&exp), "");
     assert_eq!(enclosing_aid(&exp), "btn");
 
     // Move(Character, +1) -> "W"; Move(Character, -1) -> "o".
@@ -865,7 +868,9 @@ fn get_children_includes_paragraph_when_range_covers_its_trailing_embedded_butto
         (NodeId(6), run_n("World")),
     ]);
     let tp = tp_of(&ctx, 1);
-    let r_a = rfc(&ctx, &tp, 2);
+    // `p1` itself spans through its trailing `btn`; start at `TextRun("Hello")`'s end so `span`
+    // covers `p1`'s trailing `btn` plus `p2`.
+    let r_a = rfc(&ctx, &tp, 3);
     let r_b = rfc(&ctx, &tp, 5);
     let span = clone_r(&r_b);
     // SAFETY: in-process COM call in unit test.
@@ -956,7 +961,7 @@ fn character_steps_match_repeated_single_steps_across_embedded_runs_and_boundari
 }
 
 #[test]
-fn mixed_expand_rejects_stale_end_endpoint_with_element_not_available() {
+fn mixed_expand_reanchors_stale_end_while_document_is_alive_and_fails_when_removed() {
     use super::changes::AdapterChangeHandler;
     use super::util::element_not_available;
 
@@ -987,9 +992,11 @@ fn mixed_expand_rejects_stale_end_endpoint_with_element_not_available() {
         },
         &mut handler,
     );
+    // Owning Document is alive: re-anchors instead of returning UIA_E_ELEMENTNOTAVAILABLE (NVDA).
     // SAFETY: in-process COM call in unit test.
-    assert_eq!(
-        unsafe { (r.vtbl().ExpandToEnclosingUnit)(r.as_raw(), TextUnit_Character) },
-        element_not_available()
-    );
+    assert_eq!(unsafe { (r.vtbl().ExpandToEnclosingUnit)(r.as_raw(), TextUnit_Character) }, HResult::S_OK);
+    assert_eq!(text_of(&r), "K");
+    ctx.write_tree().apply_update(TreeUpdate { nodes: vec![(NodeId(0), box_n(Role::Window, "win", vec![]))], tree: None, tree_id: TreeId::ROOT, focus: NodeId(0), kind: UpdateKind::Incremental }, &mut handler);
+    // SAFETY: in-process COM call in unit test.
+    assert_eq!(unsafe { (r.vtbl().ExpandToEnclosingUnit)(r.as_raw(), TextUnit_Character) }, element_not_available());
 }

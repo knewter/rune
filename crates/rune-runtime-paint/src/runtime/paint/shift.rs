@@ -285,9 +285,10 @@ const FOLD_CHILD_FLAGS: u16 = ANY_SEEN | INNER_CLIP | INNER_HOVER | CLIP_HIT | H
 }
 
 /// Folds closed child `r`'s shift metadata into its parent `p`.
-#[doc(hidden)] pub fn fold_into_parent(nodes: &[Node], shift: &mut [ShiftRec], rec: PaintRec, r: usize, p: usize) {
+#[inline(always)]
+#[doc(hidden)] pub fn fold_into_parent_in(tree: &crate::runtime::types::TreeState, shift: &mut [ShiftRec], rec: PaintRec, r: usize, p: usize) {
     debug_assert_ne!(r, p);
-    let parent_node = &nodes[p];
+    let parent_node = tree.node(p);
     let mut acc = shift[p];
     fold_child_into(parent_node, node_clips_hits(parent_node), &mut acc, rec, &mut shift[r]);
     shift[p] = acc;
@@ -296,34 +297,66 @@ const FOLD_CHILD_FLAGS: u16 = ANY_SEEN | INNER_CLIP | INNER_HOVER | CLIP_HIT | H
 /// Sets `HAS_OWN_INH_HANDLE` on `idx` and its ancestors within `floor..idx` whenever
 /// `inh_scratch[idx]`'s `(cold, clip_id, mod_id)` differs from its parent's (or root defaults).
 #[inline(always)]
-#[doc(hidden)] pub fn sync_own_inh_handle(nodes: &[Node], inh_scratch: &[Inh], shift: &mut [ShiftRec], idx: usize, floor: usize) {
+#[doc(hidden)] pub fn sync_own_inh_handle(tree: &crate::runtime::types::TreeState, inh_scratch: &[Inh], shift: &mut [ShiftRec], idx: usize, floor: usize) {
     let extra_flags = shift[idx].extra_flags;
     if (extra_flags & HAS_OWN_INH_HANDLE) == 0 {
-        sync_own_inh_handle_with_parent(nodes, inh_scratch, shift, idx, floor, nodes[idx].parent(), extra_flags, inh_scratch[idx]);
+        sync_own_inh_handle_with_parent(tree, inh_scratch, shift, idx, floor, tree.node(idx).parent(), extra_flags, inh_scratch[idx]);
     }
 }
 
 /// Variant of [`sync_own_inh_handle`] reusing caller-held `parent`, `extra_flags`, and `h`.
 #[inline(always)]
-#[doc(hidden)] pub fn sync_own_inh_handle_with_parent(nodes: &[Node], inh_scratch: &[Inh], shift: &mut [ShiftRec], idx: usize, floor: usize, parent: Option<usize>, extra_flags: u8, h: Inh) {
+#[doc(hidden)] pub fn sync_own_inh_handle_with_parent(tree: &crate::runtime::types::TreeState, inh_scratch: &[Inh], shift: &mut [ShiftRec], idx: usize, floor: usize, parent: Option<usize>, extra_flags: u8, h: Inh) {
     if (extra_flags & HAS_OWN_INH_HANDLE) != 0 { return; }
     let (pc, pcl, pm) = parent.map_or((0, inh::CLIP_DEFAULT, 0), |p| { let ph = inh_scratch[p]; (ph.cold, ph.clip_id, ph.mod_id) });
     if h.cold != pc || h.clip_id != pcl || h.mod_id != pm {
-        mark_own_inh_handle_chain(nodes, shift, idx, floor);
+        mark_own_inh_handle_chain(tree, shift, idx, floor);
+    }
+}
+
+/// Sparse-safe variant of [`sync_own_inh_handle_with_parent`] stopping at subtree `root`
+/// rather than comparing slot indices numerically.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn sync_own_inh_handle_to_root(tree: &crate::runtime::types::TreeState, inh_scratch: &[Inh], shift: &mut [ShiftRec], idx: usize, root: usize, parent: Option<usize>, extra_flags: u8, h: Inh) {
+    if (extra_flags & HAS_OWN_INH_HANDLE) != 0 { return; }
+    let (pc, pcl, pm) = parent.map_or((0, inh::CLIP_DEFAULT, 0), |p| { let ph = inh_scratch[p]; (ph.cold, ph.clip_id, ph.mod_id) });
+    if h.cold != pc || h.clip_id != pcl || h.mod_id != pm {
+        mark_own_inh_handle_to_root(tree, shift, idx, root);
     }
 }
 
 #[cold]
 #[inline(never)]
-fn mark_own_inh_handle_chain(nodes: &[Node], shift: &mut [ShiftRec], idx: usize, floor: usize) {
+fn mark_own_inh_handle_to_root(tree: &crate::runtime::types::TreeState, shift: &mut [ShiftRec], idx: usize, root: usize) {
     shift[idx].extra_flags |= HAS_OWN_INH_HANDLE;
-    let mut cur = nodes[idx].parent();
+    if idx == root {
+        return;
+    }
+    let mut cur = tree.node(idx).parent();
+    while let Some(p) = cur {
+        if (shift[p].extra_flags & HAS_OWN_INH_HANDLE) != 0 {
+            break;
+        }
+        shift[p].extra_flags |= HAS_OWN_INH_HANDLE;
+        if p == root {
+            break;
+        }
+        cur = tree.node(p).parent();
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn mark_own_inh_handle_chain(tree: &crate::runtime::types::TreeState, shift: &mut [ShiftRec], idx: usize, floor: usize) {
+    shift[idx].extra_flags |= HAS_OWN_INH_HANDLE;
+    let mut cur = tree.node(idx).parent();
     while let Some(p) = cur {
         if p < floor || (shift[p].extra_flags & HAS_OWN_INH_HANDLE) != 0 {
             break;
         }
         shift[p].extra_flags |= HAS_OWN_INH_HANDLE;
-        cur = nodes[p].parent();
+        cur = tree.node(p).parent();
     }
 }
 
@@ -372,12 +405,12 @@ fn mark_own_inh_handle_chain(nodes: &[Node], shift: &mut [ShiftRec], idx: usize,
     let s = rt.env.scale;
     let old_h = k.inh[o];
     let old_cold = old_h.cold.checked_sub(1).map_or(&InhCold::DEFAULT, |c| &k.inh_cold[c as usize]);
-    if eff_opacity_base_xor != 0 && !cur_parent.zip(old_parent_h).is_some_and(|(cp, oph)| contain::eff_opacity_transition_ok(k, sr, o, r.end as usize, oph, old_h, rt.paint.inh_scratch[cp], pinh, pmod, pcold)) { return None; }
+    if eff_opacity_base_xor != 0 && (!k.subtrees_dense_preorder(i, o, r.subtree_len as usize) || !cur_parent.zip(old_parent_h).is_some_and(|(cp, oph)| contain::eff_opacity_transition_ok(k, sr, o, o.saturating_add(r.subtree_len as usize), oph, old_h, rt.paint.inh_scratch[cp], pinh, pmod, pcold))) { return None; }
     if rigid_glide_changed {
         let cur_parent_cold = cur_parent.map_or(&InhCold::DEFAULT, |p| rt.paint.inh_cold_of(&rt.paint.inh_scratch[p]));
         if !contain::offscreen_rigid_transition_ok(sr, cur_parent_cold, old_entering_cold, old_cold, pcold)
             || (!is_offscreen
-                && (plan_helpers::prev_dot_cycles_in_range(&k.prev_dot_cycles, o, r.end as usize)
+                && (k.has_prev_dot_cycle_in_subtree(o)
                     || !rigid_corr_transition_safe(pcold, old_cold, old_entering_cold)))
         {
             return None;
@@ -390,7 +423,7 @@ fn mark_own_inh_handle_chain(nodes: &[Node], shift: &mut [ShiftRec], idx: usize,
     {
         return None;
     }
-    let (delta_origin, origin_rebase_y, snap_shift_int_delta) = plan_helpers::stepped_origin_delta(k, i, old_cold, pcold, s)?;
+    let (delta_origin, origin_rebase_y, snap_shift_int_delta) = plan_helpers::stepped_origin_delta(k, &rt.tree, i, old_cold, pcold, s)?;
     let raw_scroll_err = pcold.scroll_dy_err != 0.0
         || pcold.scroll_rigid_err != 0.0
         || pcold.snap_phase_err != 0.0
@@ -504,10 +537,7 @@ fn mark_own_inh_handle_chain(nodes: &[Node], shift: &mut [ShiftRec], idx: usize,
         }
     }
 
-    let (prev_vp, vp) = rt.paint.retained_capture_cull_px().map_or_else(
-        || if rt.paint.spatial.cur_sid() != 0 { let c = rt.paint.spatial.active_cull_vp(k.vp); (c, c) } else { (k.prev_vp, k.vp) },
-        |cull| (cull, cull),
-    );
+    let (prev_vp, vp) = if rt.paint.spatial.cur_sid() != 0 { let c = rt.paint.spatial.active_cull_vp(k.vp); (c, c) } else { (k.prev_vp, k.vp) };
     let vp_edges = super::reclip::changed_edges(prev_vp, vp, prev_vp, vp);
     // At non-pow2 scales (e.g. 1.8x), `grid(x + w, s) * s - grid(x, s) * s` can differ by 1 ULP
     // after a translation, so fail closed on shifted copies when viewport edges change.
@@ -618,13 +648,16 @@ fn mark_own_inh_handle_chain(nodes: &[Node], shift: &mut [ShiftRec], idx: usize,
 }
 
 #[inline]
-#[doc(hidden)] pub fn has_x_expanding_text(nodes: &[Node]) -> bool {
-    nodes.iter().any(|n| {
-        n.text_spec().is_some_and(|sp| {
-            !sp.cold.line_layouts.is_empty()
-                && (sp.cold.has_nowrap_line_layout() || sp.cold.has_negative_line_layout())
-        })
+fn node_has_x_expanding_text(tree: &crate::runtime::types::TreeState, j: usize) -> bool {
+    tree.node(j).text_spec().is_some_and(|sp| {
+        !sp.cold.line_layouts.is_empty()
+            && (sp.cold.has_nowrap_line_layout() || sp.cold.has_negative_line_layout())
     })
+}
+
+#[inline]
+#[doc(hidden)] pub fn has_x_expanding_text(tree: &crate::runtime::types::TreeState, mut range: std::ops::Range<usize>) -> bool {
+    range.any(|j| node_has_x_expanding_text(tree, j))
 }
 
 /// Validates that a previously offscreen subtree remains strictly outside `intersect(vis_clip, cur_vp)`
@@ -665,8 +698,20 @@ fn offscreen_still_hidden(
     if !(y_outside || nx1 < v[0] - pad || nx0 > v[2] + pad) {
         return false;
     }
-    if !y_outside && has_x_expanding_text(&rt.tree.nodes[i..rt.paint.keep.or_init().end[i] as usize]) {
-        return false;
+    if !y_outside {
+        let k = rt.paint.keep.or_init();
+        let len = k.subtree_len[i] as usize;
+        let expands = if k.cur_subtree_dense(i, len) {
+            has_x_expanding_text(&rt.tree, i..i + len)
+        } else {
+            let mut sub = crate::runtime::paint::helpers::SameBandSubtree::new(&rt.tree, i);
+            let mut found = false;
+            while let Some(j) = sub.next(&rt.tree) {
+                if node_has_x_expanding_text(&rt.tree, j) { found = true; break; }
+            }
+            found
+        };
+        if expands { return false; }
     }
     true
 }

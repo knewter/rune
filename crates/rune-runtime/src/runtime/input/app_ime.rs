@@ -256,7 +256,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn focused_editable_bounds_px(&self) -> Option<[i32; 4]> {
         let i = self.focused_index()?;
         self.focused_editable_input()?;
-        let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
+        let valid = self.tree.built && self.paint.drawn.len() == self.tree.slot_cap();
         let [x0, y0, x1, y1] = if valid {
             self.drawn_box(i)
         } else {
@@ -303,7 +303,7 @@ impl RuntimeCore {
             if n.ime_cursor()
                 && self.allowed(i)
                 && !self.subtree_exiting(i)
-                && !is_elided_inline_child(&self.tree.nodes, self.geom(), i)
+                && !is_elided_inline_child_tree(&self.tree, self.geom(), i)
             {
                 return Some(KeyboardTarget::App {
                     path: n.path.to_string(),

@@ -11,6 +11,7 @@
 
 pub mod allocator;
 pub mod buffer;
+pub(crate) mod buffer_hazard;
 pub mod command;
 pub(crate) mod copy_check;
 pub mod descriptors;
@@ -145,6 +146,24 @@ impl VulkanError {
                 Self::OutOfMemory
             }
             _ => Self::Vulkan { op, code },
+        }
+    }
+
+    /// Whether this error confirms that no usable Vulkan loader or compatible driver exists
+    /// (permanent absence) rather than a transient initialization, enumeration, or device failure.
+    #[must_use]
+    pub fn is_permanent_absence(&self) -> bool {
+        match self {
+            Self::Loader(_) => true,
+            Self::Vulkan { code, .. } => *code == vk::Result::ERROR_INCOMPATIBLE_DRIVER,
+            Self::DeviceLost
+            | Self::OutOfMemory
+            | Self::BufferMapped
+            | Self::InvalidArgument(_)
+            | Self::Shader(_)
+            | Self::Surface(_)
+            | Self::Unsupported(_)
+            | Self::WrongSubmissionIndex { .. } => false,
         }
     }
 }

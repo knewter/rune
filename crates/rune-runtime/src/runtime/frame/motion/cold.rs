@@ -16,7 +16,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[doc(hidden)] pub fn trace_scene_nodes_cold(&mut self) {
-        for node in &self.tree.nodes {
+        for (_, node) in self.tree.walk_nodes() {
             self.scene.trace_name(node.id, node.trace_name);
             self.scene.trace_namespace(node.id, node.trace_namespace);
         }
@@ -78,7 +78,6 @@ impl RuntimeCore {
         &mut self,
         mut animating: bool,
         hold_wake: Option<f64>,
-        chrome_hold_wake: Option<f64>,
     ) -> bool {
         self.motion.set_non_text_fill_animating(animating);
         if hooks::paint::step_retired_text(self, true) {
@@ -88,7 +87,7 @@ impl RuntimeCore {
         let phased_hold_wake = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
             .then(|| self.scroll.wheel_phased_hover_hold_due(self.clock))
             .flatten();
-        let scroll_hold_wake = [hold_wake, phased_hold_wake, chrome_hold_wake]
+        let scroll_hold_wake = [hold_wake, phased_hold_wake]
             .into_iter()
             .flatten()
             .min_by(f64::total_cmp);
@@ -123,12 +122,14 @@ impl RuntimeCore {
             if self.materialize_eager_scroll_culls() {
                 self.paint
                     .record_moved(self.scene.paint_changed().iter().copied());
+                hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
             }
             if self.project_kept_chrome(instant_scroll) {
                 *chrome_projected = true;
                 self.sync_scroll_updates(app, completions_queued, sources, waits, animating);
                 self.paint
                     .record_moved(self.scene.paint_changed().iter().copied());
+                hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
             }
             if !forced_off && hooks::paint::can_reuse_keep_same_frame(&self.paint) {
                 hooks::paint::advance_keep_frame(&mut self.paint);
@@ -144,6 +145,7 @@ impl RuntimeCore {
             self.sync_scroll_updates(app, completions_queued, sources, waits, animating);
             self.paint
                 .record_moved(self.scene.paint_changed().iter().copied());
+                hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
             if !forced_off && hooks::paint::can_reuse_keep_same_frame(&self.paint) {
                 hooks::paint::advance_keep_frame(&mut self.paint);
             }
@@ -173,6 +175,7 @@ impl RuntimeCore {
             self.sync_scroll_updates(app, completions_queued, sources, waits, animating);
             self.paint
                 .record_moved(self.scene.paint_changed().iter().copied());
+                hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
         }
         if !forced_off && hooks::paint::can_reuse_keep_same_frame(&self.paint) {
             hooks::paint::advance_keep_frame(&mut self.paint);
@@ -191,10 +194,7 @@ impl RuntimeCore {
         waits: Option<f64>,
         animating: bool,
         reveals: bool,
-        told_scroll: bool,
-        chrome_projected: bool,
         hold_wake: Option<f64>,
-        chrome_hold_wake: Option<f64>,
         sources: &mut u16,
     ) {
         if let Some(at) = waits {
@@ -218,15 +218,10 @@ impl RuntimeCore {
         if let Some(at) = self.paint.icon_anim_wake() {
             self.wake_for_icon_anim(at);
         }
-        let chrome_hold_wake = if !told_scroll && !chrome_projected {
-            chrome_hold_wake
-        } else {
-            self.earliest_chrome_hold_wake_at(self.now_clock().max(self.clock))
-        };
         let phased_hold_wake = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
             .then(|| self.scroll.wheel_phased_hover_hold_due(self.clock))
             .flatten();
-        let scroll_hold_wake = [hold_wake, phased_hold_wake, chrome_hold_wake]
+        let scroll_hold_wake = [hold_wake, phased_hold_wake]
             .into_iter()
             .flatten()
             .min_by(f64::total_cmp);
@@ -347,6 +342,7 @@ impl RuntimeCore {
         self.commit.set_read_moved(true);
         self.commit.set_state_unchanged(state_unchanged);
         hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
+        hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
         self.commit_for(app, &follow_tx, crate::runtime::CommitWhy::READ);
         self.apply_keeps(app);
         self.step_scroll(0.0);
@@ -356,11 +352,111 @@ impl RuntimeCore {
         }
         self.sync_scroll_updates(app, completions_queued, sources, waits, animating);
         hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
+        hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
         self.commit.sync_scene_gauge(&self.scene);
         let pending = (clamped || self.scroll_offset_changed_for_reads())
             && self.layout_feedback_open()
             && self.layout_reads_moved_peek();
         self.commit.layout_seen.pending_unprompted_scroll_read |= pending;
         pending
+    }
+
+    /// Synchronizes scroll threshold and visible-row observers ahead of `build()` when scroll
+    /// moved in `step_motion`, so `VirtualWindowCertificate` certifies on the very first frame and
+    /// `self.frame.queue` stays empty for `maybe_stage_arm_retained_pose`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn sync_scroll_observers_before_build(
+        &mut self,
+        app: &mut dyn crate::runtime::AppDriver,
+        completions_queued: bool,
+        observer_snaps: bool,
+        sources: &mut u16,
+        waits: &mut Option<f64>,
+        animating: &mut bool,
+    ) -> bool {
+        let allow_visible =
+            usize::from(self.frame.visible_rows_followups) < crate::runtime::layout_read::PASSES;
+        self.report_at_bottom();
+        self.report_near_top();
+        if allow_visible {
+            let _ = self.report_visible_rows();
+        }
+        let mut obs_tx = crate::Tx::default();
+        let (mut dirty, mut shared, mut visible_dirty) = (false, false, false);
+        for q in std::mem::take(&mut self.frame.queue) {
+            let is_visible = matches!(
+                q.action,
+                crate::runtime::Action::VisibleRows(..)
+                    | crate::runtime::Action::FullyVisibleRows(..)
+                    | crate::runtime::Action::VisibleRowsDetail(..)
+            );
+            if (allow_visible && is_visible)
+                || matches!(
+                    q.action,
+                    crate::runtime::Action::AtBottom(..)
+                        | crate::runtime::Action::FarFromBottom(..)
+                        | crate::runtime::Action::NearTop(..)
+                )
+            {
+                let res = self.run_action(app, q.action, None, None, &mut obs_tx);
+                dirty |= res.ran;
+                visible_dirty |= is_visible && res.ran;
+                shared |= res.shared;
+            } else {
+                self.frame.queue.push_queued(q);
+            }
+        }
+        if shared {
+            app.notify_state_changed();
+        }
+        let mut needs_followup = false;
+        if dirty {
+            if self.layout_feedback_open() {
+                self.count_layout_echo(true, false);
+                let mut follow_tx = crate::Tx {
+                    commit: if self.settled {
+                        crate::el::Commit::SettleKeepScroll
+                    } else if observer_snaps {
+                        crate::el::Commit::Instant
+                    } else {
+                        crate::el::Commit::Animate
+                    },
+                    preserve_scroll_slack: true,
+                    ..crate::Tx::default()
+                };
+                crate::runtime::input::action::merge(&mut follow_tx, obs_tx);
+                self.commit.dirty = false;
+                self.commit.set_state_unchanged(false);
+                if visible_dirty {
+                    self.frame.visible_rows_followups =
+                        self.frame.visible_rows_followups.saturating_add(1);
+                }
+                self.commit_for(app, &follow_tx, crate::runtime::CommitWhy::LAYOUT);
+                self.apply_keeps(app);
+                self.scene.present();
+                hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
+        hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
+                self.commit.sync_scene_gauge(&self.scene);
+                let running = self.scene.store().running();
+                *waits = running.then(|| self.scene.store().waiting_until()).flatten();
+                if running && waits.is_none() {
+                    *sources |= AnimSource::TRACKS;
+                    *animating = true;
+                }
+            } else {
+                self.commit.dirty = true;
+                crate::runtime::input::action::merge(&mut self.frame.pending, obs_tx);
+                needs_followup = true;
+            }
+        } else {
+            crate::runtime::input::action::merge(&mut self.frame.pending, obs_tx);
+        }
+        if self.live_pending() {
+            self.sync_scroll_updates(app, completions_queued, sources, waits, animating);
+            hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
+        hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
+        }
+        needs_followup
     }
 }

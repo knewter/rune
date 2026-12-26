@@ -37,7 +37,7 @@ use super::*;
 #[cfg(debug_assertions)]
 #[doc(hidden)] pub fn check_layout_shifted(rt: &mut RuntimeCore, r: usize, o: usize, plan: LayoutShiftPlan) {
     let (s, k, pow2, sp) = (rt.env.scale, rt.paint.keep.or_init(), shift::is_pow2_scale(rt.env.scale), plan.sp);
-    let (now, was, len) = (k.recs[r], k.prev[o], k.end[r] as usize - r);
+    let (now, was, len) = (k.recs[r], k.prev[o], k.subtree_len[r] as usize);
     let mut differ = Vec::new();
     if sp.mode == shift::ShiftMode::Offscreen {
         for (rg, name) in [(now.inst(&k.rec_extras), "instances"), (now.hits(&k.rec_extras), "hits"), (now.wheel(&k.rec_extras), "wheel hits"),
@@ -84,10 +84,10 @@ use super::*;
     let mut stack = [(0usize, None::<pixel_snap::Parent>, false, inh::DEFAULT_GROUP_RECT, (NO_CLIP, NO_CLIP)); MAX_STACK_DEPTH];
     for d in 0..len {
         let (idx, old_idx, n) = (r + d, o + d, rt.tree.node(r + d));
-        if has_layer && (k.prev_shift[old_idx].flags & shift::SELF_LAYER) != 0 { layer_end = layer_end.max((k.prev[old_idx].end as usize).saturating_sub(o)); }
-        if shift_round && (n.vis.clip_radius.is_some() || n.vis.clip_corners.is_some()) { round_end = round_end.max((k.prev[old_idx].end as usize).saturating_sub(o)); }
+        if has_layer && (k.prev_shift[old_idx].flags & shift::SELF_LAYER) != 0 { layer_end = layer_end.max(d + k.prev[old_idx].subtree_len as usize); }
+        if shift_round && (n.vis.clip_radius.is_some() || n.vis.clip_corners.is_some()) { round_end = round_end.max(d + k.prev[old_idx].subtree_len as usize); }
         if has_self_contain && n.vis.cold.get().and_then(|vc| vc.paint_contain) == Some(crate::el::PaintContain::SelfOrigin) {
-            self_contain_end = self_contain_end.max((k.prev[old_idx].end as usize).saturating_sub(o));
+            self_contain_end = self_contain_end.max(d + k.prev[old_idx].subtree_len as usize);
         }
         let shift_contain_x = sp.ddx != 0.0 && (sp.contain_x_shifted || d < self_contain_end);
         let (ent_sp, ent_steps, ent_gr, ent_clips) = if d == 0 {
@@ -107,15 +107,15 @@ use super::*;
         }
         if has_hover || sp.group_rect_moved {
             exp_cold.group_rect = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
-                shift_group_rect(rt.scene.presented(n.id).unwrap().rect, [old_h.dx, old_h.dy], { let (w, h) = rt.node_size(n); [w, h] }, rt.paint.row_h_at(idx), s, exp_cold.group_hidden.then_some(ent_gr))
+                shift_group_rect(rt.scene_presented_at(idx, n.id).unwrap().rect, [old_h.dx, old_h.dy], { let (w, h) = rt.node_size(n); [w, h] }, rt.paint.row_h_at(idx), s, exp_cold.group_hidden.then_some(ent_gr))
             } else { ent_gr };
         }
         if sp.fade_origin_changed { (exp_cold.fade_origin, exp_cold.paint_fade_origin) = (sp.outer_fade_origin, sp.outer_paint_fade_origin); }
         if shift_round && d < round_end { shift::layers::shift_rounded_mask(&mut exp_cold.rounded, sp.shift_x, sp.shift_y); }
         if !shift_contain_x && sp.mode == shift::ShiftMode::Visible && k.seen.get(old_idx).copied().unwrap_or(false) && exp_cold.snap_parent.is_some() {
             if plan.any_gliding {
-                let p = rt.scene.presented(n.id).unwrap();
-                match eval_node_snap_x(rt, n, &p, drawn_to_rx(rt.paint.drawn[idx], s), drawn_to_rx(k.drawn[old_idx], s), exp_cold.snap_parent, ent_sp, steps, k.prev_shift[old_idx].flags, (plan.entering_dx, sp.ddx_px, rigid_x, rigid_x, eff_shift_x), (plan.entering_in_scroll, true, false, false), s) {
+                let p = rt.scene_presented_at(idx, n.id).unwrap();
+                match eval_node_snap_x(rt, rt.scene_ctx(), idx, n, &p, drawn_to_rx(rt.paint.drawn[idx], s), drawn_to_rx(k.drawn[old_idx], s), exp_cold.snap_parent, ent_sp, steps, k.prev_shift[old_idx].flags, (plan.entering_dx, sp.ddx_px, rigid_x, rigid_x, eff_shift_x), (plan.entering_in_scroll, true, false, false), s) {
                     Some((_, next_sp, _, _)) => exp_cold.snap_parent = next_sp,
                     None => inh_diff = true,
                 }
@@ -141,7 +141,7 @@ use super::*;
         let act_key = inh_key(&rt.paint.inh_scratch[idx], &rt.paint.inh_mods, &rt.paint.inh_clips, &rt.paint.inh_cold);
         let (cc, cpc) = rt.paint.inh_clips_of(&rt.paint.inh_scratch[idx]);
         if exp_key != act_key || exp_c.map(f32::to_bits) != cc.map(f32::to_bits) || exp_pc.map(f32::to_bits) != cpc.map(f32::to_bits) { inh_diff = true; }
-        if idx + 1 < r + len && rt.tree.node(idx + 1).parent() == Some(idx) { stack[depth] = (idx, exp_cold.snap_parent, steps, exp_cold.group_rect, (exp_c, exp_pc)); depth += 1; }
+        if crate::runtime::paint::helpers::tree_has_child(&rt.tree, idx) { stack[depth] = (idx, exp_cold.snap_parent, steps, exp_cold.group_rect, (exp_c, exp_pc)); depth += 1; }
     }
     if inh_diff { differ.push("inherited state"); }
     rt.check_kept_common_tails(r, now, was, &mut differ, true, sp.mode == shift::ShiftMode::Visible);

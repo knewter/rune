@@ -330,7 +330,7 @@ impl RuntimeCore {
         let focused = (!ime_consumed && !repeat && logical.is_some())
             .then(|| self.kbd.focus.path().and_then(|p| self.live_index(p)))
             .flatten();
-        let nodes = &self.tree.nodes;
+        let tree = &self.tree;
         let kbd = &mut self.kbd;
         let focus = &kbd.focus;
         let modal_scope = &kbd.modal_scope;
@@ -347,13 +347,13 @@ impl RuntimeCore {
                         .layers
                         .iter()
                         .filter_map(|l| {
-                            let path = nodes.get(l.index)?.path.clone();
+                            let path = tree.get_node(l.index)?.path.clone();
                             let confined = l.host.is_none()
                                 || focused.is_some_and(|f| l.own.get(f).copied().unwrap_or(false));
                             let blocked_host = (!confined)
                                 .then(|| {
                                     l.host
-                                        .and_then(|h| nodes.get(h).map(|n| n.path.to_string()))
+                                        .and_then(|h| tree.get_node(h).map(|n| n.path.to_string()))
                                 })
                                 .flatten();
                             Some(PressModal {
@@ -383,8 +383,7 @@ impl RuntimeCore {
         press_modals.iter().all(|pm| {
             let layer = scope.layers.iter().find(|l| {
                 self.tree
-                    .nodes
-                    .get(l.index)
+                    .get_node(l.index)
                     .is_some_and(|n| n.path == pm.path)
             });
             let in_subtree = |root: usize| self.node_holds(root, i);
@@ -520,7 +519,7 @@ impl RuntimeCore {
             return true;
         }
         let mut chain = Vec::new();
-        for i in focus::ancestor_indices(&self.tree.nodes, pressed) {
+        for i in focus::ancestor_indices(&self.tree, pressed) {
             let allowed = match press_modals.as_deref() {
                 Some(modals) => self.allowed_at_press(i, modals),
                 None => self.allowed(i),
@@ -532,7 +531,7 @@ impl RuntimeCore {
                 chain.push(i);
             }
         }
-        for i in focus::ancestor_indices(&self.tree.nodes, focused) {
+        for i in focus::ancestor_indices(&self.tree, focused) {
             if !self.allowed(i) || layer_scope.is_some_and(|l| !self.node_inside_layer(i, l)) {
                 break;
             }
@@ -565,14 +564,14 @@ impl RuntimeCore {
                     }
                 }
                 None => {
-                    for i in (0..self.tree.nodes.len()).rev() {
+                    for (i, _) in self.tree.walk_nodes_rev() {
                         push_if(&mut chain, i);
                     }
                 }
             }
         } else if pressed.is_some() && focused.is_some() && pressed != focused {
             // Keep shared ancestors (such as the root) after both focused elements.
-            let shared: Vec<usize> = focus::ancestor_indices(&self.tree.nodes, focused).collect();
+            let shared: Vec<usize> = focus::ancestor_indices(&self.tree, focused).collect();
             rune_core::sort::sort_by_u64_key_stable(&mut chain, |i| {
                 shared.iter().position(|s| s == i).map_or(0, |p| p + 1) as u64
             });
@@ -601,7 +600,7 @@ impl RuntimeCore {
                     }
                 }
                 None => {
-                    for i in (0..self.tree.nodes.len()).rev() {
+                    for (i, _) in self.tree.walk_nodes_rev() {
                         push_if(&mut chain, i);
                     }
                 }

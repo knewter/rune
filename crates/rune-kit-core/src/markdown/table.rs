@@ -8,6 +8,9 @@ use super::*;
 mod budget_tests;
 #[cfg(test)]
 mod card_tests;
+mod controls;
+#[cfg(test)]
+mod controls_tests;
 mod document;
 mod measure;
 #[cfg(test)]
@@ -22,9 +25,13 @@ mod window_tests;
 use measure::Geometry;
 pub(super) use measure::{CodeCellTplCache, auto_layout};
 #[cfg(test)]
+pub(super) use measure::start_at_measure;
+#[cfg(test)]
 pub(super) use measure::widest_first_widths;
 pub use plan::TablePlan;
 pub(super) use window::{WINDOW_TABLE_MIN_ROWS, estimate_table_row_height};
+pub(super) use controls::ActiveTable;
+use controls::TableRender;
 use rows::Rows;
 
 /// A GFM table. Rows may have fewer cells than there are columns.
@@ -380,19 +387,20 @@ impl Renderer<'_> {
         }
     }
 
-    pub(super) fn table(
+    fn table_body(
         &self,
         t: &Table,
         pre_block: Option<&super::memo::PreBlock>,
         head_maps: &[SpanMap],
         row_maps: &[Vec<SpanMap>],
         top_level: bool,
-    ) -> El {
+        defer_outer: bool,
+    ) -> TableRender {
         let s = &self.s;
         let pre = pre_block.and_then(super::memo::PreBlock::table);
         let data = Rows { t, pre_block, pre, head_maps, row_maps };
         let geom = self.table_geometry(data, top_level);
-        let Geometry { ring, fill, inset, center, total, ref fixed, .. } = geom;
+        let Geometry { ring, fill, inset, center, nudge, total, ref fixed, .. } = geom;
         // A frame's ring is `box-shadow: inset 0 0 0 0.5px`, which keeps its fractional width;
         // an outline is a border, which snaps to whole device pixels.
         let framed = s.table_frame.is_some();
@@ -538,45 +546,34 @@ impl Renderer<'_> {
             let total: f32 = widths.iter().sum();
             let card = total + 2.0 * inset;
             let rows_w = if stationary_body { total } else { card };
-            if !s.table_full_width {
+            if !s.table_full_width && !defer_outer {
                 decor = decor.max_w(card);
             }
-            // Centred, the frame and its scroll viewport are only as wide as the table, so they
-            // sit in the middle of the column; wider than the column, the viewport keeps the
-            // column's width and the rows scroll inside it.
-            return self.wide_frame(decor, frame.w(rows_w), over, center.then_some(card), viewport_corners, live_cols);
+            let inner_cap = (center && !defer_outer).then_some(card);
+            let el = self.wide_frame(decor, frame.w(rows_w), over, inner_cap, nudge, viewport_corners, live_cols);
+            let outer_cap = (defer_outer && (center || !s.table_full_width)).then_some(card);
+            return TableRender { el, cap: outer_cap, center: defer_outer && center, nudge, overflows: over };
         }
         let card = total + 2.0 * inset;
         let prose_cap = s.prose_width.filter(|_| center).map(|pw| if s.table_full_width { card.max(pw) } else { card });
         if self.scroll_wide {
-            // Every column at its natural width, scrolling when the table is wider than the text.
-            // Full width: the viewport makes `w_full` content its natural width, or its own if wider.
-            // Capped at the natural width either way, so a row still streaming in can't widen
-            // the frame in the viewport's max-content pass and shift every column.
             let frame = if s.table_full_width { frame.max_w(prose_cap.unwrap_or(card)) } else { frame.w(card) };
-            let mut viewport = col().w_full();
-            if let Some(cap) = prose_cap {
-                viewport = viewport.max_w(cap).self_center();
-            } else if !s.table_full_width {
-                viewport = viewport.max_w(card);
-            }
-            let mut viewport = viewport.scroll_x();
+            let mut viewport = col().w_full().scroll_x();
             if s.table_fade > 0.0 {
                 viewport = viewport.scroll_edge_fade(s.table_fade);
             }
-            return table_root_motion(viewport, live_cols).child(col_motion(frame, live_cols));
+            let cap = prose_cap.or_else(|| (!s.table_full_width).then_some(card));
+            let el = table_root_motion(viewport, live_cols).child(col_motion(frame, live_cols));
+            return TableRender { el, cap, center: prose_cap.is_some(), nudge: 0.0, overflows: false };
         }
-        if let Some(cap) = prose_cap {
-            frame = frame.max_w(cap).self_center();
-        }
-        table_root_motion(frame, live_cols)
+        TableRender { el: table_root_motion(frame, live_cols), cap: prose_cap, center: prose_cap.is_some(), nudge: 0.0, overflows: false }
     }
 
     /// `rows`, a table sized to the text width, scrolling sideways in `decor` when `over` it, with
     /// a floating overlay scroll bar over its bottom edge that adds zero layout height.
-    fn wide_frame(&self, decor: El, rows: El, over: bool, cap: Option<f32>, corners: [f32; 4], live_cols: bool) -> El {
+    fn wide_frame(&self, decor: El, rows: El, over: bool, cap: Option<f32>, nudge: f32, corners: [f32; 4], live_cols: bool) -> El {
         let decor = match cap {
-            Some(cap) => decor.max_w(cap).self_center(),
+            Some(cap) => controls::centre_nudged(decor.max_w(cap), nudge),
             None => decor,
         };
         let mut viewport = col().key("scroll").w_full().scroll_x();
@@ -604,7 +601,6 @@ impl Renderer<'_> {
         decor.child(outer_motion(crate::ScrollBar::scroll_bar_styled(viewport, bar), live_cols))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn table_row(
         &self,
         cells: &[Inline],
@@ -747,6 +743,7 @@ impl Renderer<'_> {
             // not run into the next column.
             let cell = col_motion(cell.pl(self.pad_left(j, pad_x)).pr(pad_x).py(pad_y).clip_soft(0.0), live_cols)
                 .child(child);
+            let cell = if cell_role == "columnheader" { self.wrap_table_header_cell(cell, j, inl) } else { cell };
             let col_rule = self.s.table_col_rule.filter(|_| j > 0);
             if widest_first && full {
                 let share = natural / total;

@@ -369,7 +369,7 @@ impl RuntimeCore {
         let (mut restored, mut instant_moved) = (Vec::with_capacity(targets.len()), false);
         for t in targets {
             let snap_end = (!t.sticky)
-                .then(|| self.tree.node_index.get(&t.id).copied())
+                .then(|| self.tree.slot_of_id(t.id))
                 .flatten()
                 .filter(|&vi| self.snap_axis_active(vi, false))
                 .map(|vi| {
@@ -415,7 +415,7 @@ impl RuntimeCore {
             if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                 st.stop.restore(prev_disarmed);
             }
-            if let Some(&i) = self.tree.node_index.get(&id) {
+            if let Some(i) = self.tree.slot_of_id(id) {
                 self.disarm_stop_if_past(i);
             }
         }
@@ -522,7 +522,7 @@ impl RuntimeCore {
         let parent_present = self.tree.is_present(i);
         self.tree.children(i).filter(move |&j| {
             let id = self.tree.node(j).id;
-            !(parent_present && self.tree.is_exiting(j)) && !self.is_exiting(id) && self.scene.contains(id)
+            !(parent_present && self.tree.is_exiting(j)) && !self.is_exiting(id) && self.scene_contains_at(j, id)
         })
     }
 
@@ -566,9 +566,7 @@ impl RuntimeCore {
             st.growing
                 && self
                     .tree
-                    .node_index
-                    .get(id)
-                    .copied()
+                    .slot_of_id(*id)
                     .is_some_and(|c| self.viewport_of(c) == Some(s))
         })
     }
@@ -590,9 +588,7 @@ impl RuntimeCore {
             (st.moving || st.growing || st.slides.shifts().next().is_some())
                 && self
                     .tree
-                    .node_index
-                    .get(id)
-                    .copied()
+                    .slot_of_id(*id)
                     .is_some_and(|c| self.viewport_of(c) == Some(s))
         })
     }
@@ -600,7 +596,7 @@ impl RuntimeCore {
     /// How much further content `c` of viewport `i` has to travel to its layout than the
     /// viewport's presented bottom `bottom` has.
     fn stuck_lag(&self, i: usize, c: usize, bottom: f32) -> Option<f64> {
-        let top = self.scene.presented(self.tree.node(c).id)?.rect.edges()[1];
+        let top = self.scene_presented_at(c, self.tree.node(c).id)?.rect.edges()[1];
         Some(f64::from(
             (top - self.node_target(c)[1]) - (bottom - self.node_target(i)[3]),
         ))
@@ -621,7 +617,7 @@ impl RuntimeCore {
             let Some(at) = st.slack.hold_wake_at().filter(|&at| at > self.t) else {
                 continue;
             };
-            let Some(&i) = self.tree.node_index.get(&id) else {
+            let Some(i) = self.tree.slot_of_id(id) else {
                 continue;
             };
             let n = self.tree.node(i);
@@ -646,7 +642,7 @@ impl RuntimeCore {
             if self.tree.node(c).instant_changes()
                 || self.tree.node(c).growth.is_none()
                 || !self.motion.stacks.contains_key(&self.tree.node(c).id)
-                || self.scene.presented(id).is_none()
+                || self.scene_presented_at(i, id).is_none()
             {
                 continue;
             }
@@ -687,7 +683,7 @@ impl RuntimeCore {
             .as_deref()
             .copied()
             .and_then(|spec| Some((spec, self.motion.stacks.get_mut(&self.tree.node(c).id)?)));
-        let view = self.scene.presented(id).map(|p| p.rect.edges());
+        let view = scene_access::presented_at(scene_access::SceneReadCtx::new(&self.tree, &self.commit.layout, &self.scene), i, id).map(|p| p.rect.edges());
         let (Some((spec, stack)), Some(view), false) = (stack, view, instant) else {
             if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                 st.slack = Slack::landed(st.slack.window);
@@ -701,9 +697,7 @@ impl RuntimeCore {
         let vp_pad = self.scroll_end_inset_y(i);
         let (target, ct) = (self.node_target(i), self.node_target(c));
         let short = target[3] - vp_pad - (ct[3] - pad);
-        let top_c = self
-            .scene
-            .presented(self.tree.node(c).id)
+        let top_c = self.scene_presented_at(c, self.tree.node(c).id)
             .map_or(view[1], |p| p.rect.edges()[1]);
         let limit = top_c + (ct[3] - ct[1] - pad) + vp_pad;
         let now = self.t;

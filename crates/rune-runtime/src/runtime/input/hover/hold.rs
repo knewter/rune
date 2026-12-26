@@ -307,7 +307,7 @@ fn scroll_carries(s: &ScrollState, now: f64) -> bool {
         (P_PRESS, 0.0, n.vis.tracks_press()), (P_PRESS_SCALE, 1.0, ps), (P_PRESS_SCALE_Y, 1.0, ps_y), (P_PRESS_OX, 0.0, po), (P_PRESS_OY, 0.0, po),
     ] {
         if scene.store().target(id, prop).unwrap_or(rest) != rest {
-            if cap || exiting { keep = true; } else { scene.set(id, prop, rest); *changed = true; }
+            if cap || exiting { keep = true; } else { scene_access::set_mounted(scene, id, prop, rest); *changed = true; }
         }
     }
     keep
@@ -335,18 +335,18 @@ pub(super) fn anim_acts_at_target(anim: Anim) -> bool {
     }
 }
 
-/// Updates `dst` in place to hold `nodes[i].path` for each `i` in `indices`, reusing `String`
+/// Updates `dst` in place to hold `tree.node(i).path` for each `i` in `indices`, reusing `String`
 /// allocations across row-to-row hover transitions.
 #[inline]
-#[doc(hidden)] pub fn sync_within_paths(dst: &mut Vec<String>, nodes: &[Node], indices: &[usize]) {
+#[doc(hidden)] pub fn sync_within_paths_tree(dst: &mut Vec<String>, tree: &types::TreeState, indices: &[usize]) {
     for (s, &i) in dst.iter_mut().zip(indices) {
         s.clear();
-        s.push_str(&nodes[i].path);
+        s.push_str(&tree.node(i).path);
     }
     if indices.len() < dst.len() {
         dst.truncate(indices.len());
     } else {
-        dst.extend(indices[dst.len()..].iter().map(|&i| nodes[i].path.to_string()));
+        dst.extend(indices[dst.len()..].iter().map(|&i| tree.node(i).path.to_string()));
     }
 }
 
@@ -381,7 +381,7 @@ impl RuntimeCore {
             if !self.hit_contains(id, r, x, y) {
                 return None;
             }
-            let i = *self.tree.node_index.get(&id)?;
+            let i = self.tree.slot_of_id(id)?;
             (!self.subtree_exiting(i) && self.allowed(i) && !self.tree.node(i).focus.hover_below)
                 .then_some(i)
         })
@@ -397,7 +397,7 @@ impl RuntimeCore {
         let Some((x, y)) = self.pointer.pos else {
             return false;
         };
-        let Some(&vi) = self.tree.node_index.get(&id) else {
+        let Some(vi) = self.tree.slot_of_id(id) else {
             return false;
         };
         if self.subtree_exiting(vi) || !self.allowed(vi) {
@@ -517,7 +517,7 @@ impl RuntimeCore {
 
     /// Whether `start` or any of its ancestors belongs to `hover_group_shared(key)`.
     #[doc(hidden)] pub fn ancestor_has_hover_share(&self, start: usize, key: &Rc<str>) -> bool {
-        focus::ancestor_indices(&self.tree.nodes, Some(start)).any(|k| {
+        focus::ancestor_indices(&self.tree, Some(start)).any(|k| {
             self.tree.node(k).vis.cold.get().and_then(|c| c.hover_share.as_ref()) == Some(key)
         })
     }
@@ -703,10 +703,10 @@ impl RuntimeCore {
         if !store.is_animating(id, prop::FRAME) { return false; }
         let Some(c) = child else { return true };
         let scaled_or_turned = (n.static_scale - 1.0).abs() > 1e-5
-            || (n.scale_track() && self.scene.get(id, P_SCALE).is_some_and(|s| (s - 1.0).abs() > 1e-5))
+            || (n.scale_track() && self.scene_get_at(k, id, P_SCALE).is_some_and(|s| (s - 1.0).abs() > 1e-5))
             || (crate::runtime::motion::tracks::interaction_scale(&self.scene, n, self.node_target(k)) - 1.0).abs() > 1e-5
             || presented_press_scale_xy(&self.scene, n, self.node_target(k)).is_some()
-            || n.vis.has_affine() || has_presented_3d(&self.scene, n) || self.scene.presented(id).is_some_and(|p| (p.transform.scale.x - 1.0).abs() > 1e-5 || (p.transform.scale.y - 1.0).abs() > 1e-5 || p.transform.rotate != 0.0);
+            || n.vis.has_affine() || has_presented_3d(&self.scene, n) || self.scene_presented_at(k, id).is_some_and(|p| (p.transform.scale.x - 1.0).abs() > 1e-5 || (p.transform.scale.y - 1.0).abs() > 1e-5 || p.transform.rotate != 0.0);
         if scaled_or_turned { return true; }
         let x_lane = if self.tree.node(c).vis_flags.ride_trailing() { 2 } else { 0 };
         let ride_y = self.scene.ride_vertical(self.tree.node(c).id);

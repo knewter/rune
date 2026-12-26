@@ -6,14 +6,14 @@ use std::hash::{Hash, Hasher};
 
 use rune_core::fx::FxHasher;
 
-use super::super::super::helpers::takes_pointer;
+use super::super::super::helpers::{core_is_elided_inline_child, takes_pointer};
 use super::super::{IdKeyCounts, app_scroll_value};
 use super::super::pose::MirrorPose;
 #[cfg(any(test, feature = "test-helpers"))]
 use super::buf::MirrorWalkStats;
 use super::buf::{
     CachedBuf, CachedWebNode, F_CARET_BROWSABLE, F_CARET_MAYBE, F_DESC_CARET, F_DESC_DYNAMIC,
-    F_DESC_FORCE_DRAWN, F_DESC_GROWTH, F_DESC_GROWTH_OR_SCALE, F_DESC_REL, F_DESC_RETAINED, F_DESC_SCROLLER,
+    F_DESC_FORCE_DRAWN, F_DESC_GROWTH, F_DESC_GROWTH_OR_SCALE, F_DESC_REL, F_DESC_SCROLLER,
     F_DESC_STICKY, F_DESC_VIRTUAL, F_DYNAMIC, F_FLOW_WORD, F_HAS_RELATION, F_ID_COLLIDES,
     F_POSITIONED_TEXT,
     F_SCROLLER, F_SUBTREE_GONE, F_VIRTUAL, F_VIRTUAL_LIST, GlobalStamp, INH_A11Y_DISABLED,
@@ -51,7 +51,6 @@ use crate::text::Language;
     #[doc(hidden)] pub has_exiting: bool,
     #[doc(hidden)] pub has_virtuals: bool,
     #[doc(hidden)] pub has_loops: bool,
-    #[doc(hidden)] pub has_retained: bool,
     #[doc(hidden)] pub has_growth: bool,
     #[doc(hidden)] pub has_scale: bool,
     #[doc(hidden)] pub modal_mask: Option<&'a A11yModalMask>,
@@ -81,7 +80,7 @@ pub trait WebA11yTreeCacheEvalCoreExt {
     ) -> NodeEval;
     fn push_collapsed_placeholders(
         &self,
-        nodes: &[Node],
+        dfs: crate::dirty::DfsMap<'_>,
         ends: &[usize],
         strict_preorder: bool,
         start: usize,
@@ -113,7 +112,7 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
             } else { entering };
             (NO_SCROLL, next)
         } else if !is_page && n.scroll.is_some() && n.input.is_none() {
-            let has_st = self.scroll.scrolls.contains_key(&n.id) || self.has_retained_scroll_root(n.id);
+            let has_st = self.scroll.scrolls.contains_key(&n.id);
             let sh = if has_st { self.node_scroll_shift(i, false) } else { [0.0, 0.0] };
             let bits = if has_st { app_scroll_value(sh, zoom).map(f32::to_bits) } else { NO_SCROLL };
             let next = if pushed { [entering[0] + sh[0], entering[1] + sh[1]] } else { entering };
@@ -212,15 +211,15 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
         if (own_flags & F_CARET_MAYBE) != 0 && tspec.is_some() && self.caret_browsing_host_of(i).is_some() {
             own_flags |= F_CARET_BROWSABLE;
         }
-        let in_scene = self.scene.contains(n.id);
-        let is_resting = in_scene && (self.scene.is_all_resting() || self.scene.is_pose_settled(n.id));
+        let in_scene = self.scene_contains_at(i, n.id);
+        let is_resting = in_scene && (self.scene_is_all_resting() || self.scene_is_pose_settled(n.id));
         let geom_hash = if env.same_topology && !env.layout_changed && (own_flags & F_POSITIONED_TEXT) == 0
             && let Some(pr) = prev_r
             && (pr.flags & F_SUBTREE_GONE) == 0
         {
             pr.geom_hash
         } else {
-            let elided = crate::runtime::commit::inline::is_elided_inline_child(&self.tree.nodes, self.geom(), i);
+            let elided = core_is_elided_inline_child(self, i);
             #[cfg(any(test, feature = "test-helpers"))] { stats.geom_hashes += 1; }
             self.web_node_geom_hash(i, n, env.is_page, page_select, is_exiting, in_scene, elided)
         };
@@ -228,7 +227,6 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
             && (n.sticky.is_some() || self.sticky_of(i).is_some()
                 || self.scroll.stuck.get(i).is_some_and(|&s| s[0] != 0.0 || s[1] != 0.0));
         let is_above_or_screen = (self.tree.has_above && n.above.is_some()) || n.vis.screen_box();
-        let is_retained = env.has_retained && (n.retained_layer.is_some() || self.has_retained_root_sample(n.id));
         let mut own_desc_flags = 0u32;
         if (own_flags & F_SCROLLER) != 0 { own_desc_flags |= F_DESC_SCROLLER; }
         if is_sticky { own_desc_flags |= F_DESC_STICKY; }
@@ -243,7 +241,6 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
         if (own_flags & F_HAS_RELATION) != 0 { own_desc_flags |= F_DESC_REL; }
         if (own_flags & F_CARET_MAYBE) != 0 { own_desc_flags |= F_DESC_CARET; }
         if (own_flags & F_VIRTUAL) != 0 { own_desc_flags |= F_DESC_VIRTUAL; }
-        if is_retained { own_desc_flags |= F_DESC_RETAINED; }
         if n.growth.is_some() { own_desc_flags |= F_DESC_GROWTH; }
         if (env.has_virtuals && ((n.virtual_list() && n.growth.is_some()) || self.virtual_child_sub_err(i) != 0.0))
             || n.ride_bottom.is_some()
@@ -253,7 +250,7 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
         {
             own_desc_flags |= F_DESC_GROWTH_OR_SCALE;
         }
-        let is_scroll_sub = is_sticky || is_above_or_screen || child_pose.force_drawn || (is_retained && n.scroll.is_none());
+        let is_scroll_sub = is_sticky || is_above_or_screen || child_pose.force_drawn;
         NodeEval {
             gone: false, own_flags, own_desc_flags, is_scroll_sub, page_select,
             rect, rect_bits, scroll_bits, child_pose, geom_hash,
@@ -263,7 +260,7 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
     #[allow(clippy::too_many_arguments)]
     fn push_collapsed_placeholders(
         &self,
-        _nodes: &[Node],
+        dfs: crate::dirty::DfsMap<'_>,
         ends: &[usize],
         strict_preorder: bool,
         start: usize,
@@ -278,10 +275,11 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
     ) {
         let fold_desc = !gone && !modal_active;
         let mut extra_desc = 0u32;
-        for j in start..next_i {
+        for jd in start..next_i {
+            let j = dfs.slot(jd);
             let nj = self.tree.node(j);
-            let j_up = nj.parent().map_or(0, |p| j.saturating_sub(p) as u32);
-            let j_end = if !strict_preorder { ends[j] as u32 } else { (j + 1) as u32 };
+            let j_up = dfs.parent_dfs(nj.parent()).map_or(0, |p| jd.saturating_sub(p) as u32);
+            let j_end = if !strict_preorder { ends[jd] as u32 } else { (jd + 1) as u32 };
             let mut j_flags = if gone { F_SUBTREE_GONE } else { 0 };
             if fold_desc {
                 let ts = nj.text_spec();
@@ -331,7 +329,7 @@ impl WebA11yTreeCacheEvalHelpers for RuntimeCore {
         if positioned.is_some() { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).to_bits().hash(&mut h); }
         let text_cut = n.help_cut && n.text_cut(self.geom(), self.env.scale);
         let bits = u8::from(is_page && selectable) | (u8::from(is_exiting) << 1) | (u8::from(in_scene) << 2)
-            | (u8::from(n.is_moved_stub()) << 3) | (u8::from(elided) << 4) | (u8::from(text_cut) << 5) | (u8::from(self.allowed(i)) << 6);
+            | (u8::from(elided) << 4) | (u8::from(text_cut) << 5) | (u8::from(self.allowed(i)) << 6);
         bits.hash(&mut h);
         h.finish()
     }

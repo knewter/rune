@@ -286,7 +286,7 @@ impl RuntimeCore {
             has_press: self.pointer.press.path().is_some(), hover_dirty: self.pointer.hover_dirty,
             needs_commit: self.needs_commit(), keyboard_dismiss: self.keyboard_dismiss_requested(),
             scroll_active: !matches!(st.mode, ScrollMode::Rest(_)) || st.coast() != 0.0 || st.x.coast() != 0.0,
-            pending_pose: self.paint.present.as_deref().is_some_and(crate::present::PresentBridge::has_pending_pose_wheel),
+            pending_pose: false,
             scene_mutation_gen: self.scene.mutation_gen(),
             touch_seq: self.scene.store().touch_seq(), store_active_len: self.scene.store().active_len(),
         })
@@ -448,15 +448,7 @@ impl RuntimeCore {
                     self.begin_touch_keyboard_dismiss(origin, horizontal, pan_id, self.pointer.touch.down_time);
                 }
                 TouchEffect::PanMove { scroll, along } => {
-                    let before_offset = self
-                        .paint
-                        .has_active_retained_layers()
-                        .then(|| self.scroll.scrolls.get(&scroll).map(|s| (s.x.offset, s.offset)))
-                        .flatten();
                     self.touch_scroll_move(scroll, along);
-                    if self.paint.has_active_retained_layers() {
-                        let _ = self.route_touch_scroll_to_retained_pose(scroll, before_offset);
-                    }
                 }
                 TouchEffect::EndScroll { scroll, velocity } => {
                     self.finish_touch_keyboard_dismiss(true);
@@ -565,7 +557,6 @@ impl RuntimeCore {
             self.pointer.clear_press_clicks(); let _ = self.disarm_space_for_pointer(None);
             let _ = self.pointer.press.take_first();
             self.host.titlebar.other_press();
-            self.sync_presented_scroll_chrome_for_input();
             let caught_vel = self.caught_finger_velocity(caught);
             (
                 Mode::Caught {
@@ -838,7 +829,7 @@ impl RuntimeCore {
     /// Whether `ti` (or an enclosing control strictly inside `caught_idx`) is a direct
     /// `on_drag` or `El::touch_drags_at_once` control that should bypass `Mode::Caught`.
     pub(crate) fn has_direct_drag_in_subtree(&self, ti: usize, caught_idx: usize) -> bool {
-        focus::ancestor_indices(&self.tree.nodes, Some(ti))
+        focus::ancestor_indices(&self.tree, Some(ti))
             .take_while(|&p| p != caught_idx)
             .any(|p| {
                 let n = self.tree.node(p);

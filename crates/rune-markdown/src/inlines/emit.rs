@@ -8,10 +8,10 @@ use core::ops::Range;
 
 use crate::MAX_NESTING_DEPTH;
 use crate::event::{Event, LinkType, Tag, TagEnd};
-use crate::util::replace_nul;
+use crate::util::{find_byte2, replace_nul};
 
 use super::{ParseScratch, Tok};
-use super::scan::{BareUrlCache, scan_bare_url};
+use super::scan::{BareUrlCache, find_bare_url_lead, scan_bare_url};
 use super::segmap::SegMap;
 
 struct Emitter<'a, 'b> {
@@ -211,36 +211,35 @@ fn emit_plain<'a>(
     let bytes = buf.as_bytes();
     let mut cursor = start;
     let mut i = start;
-    while i < end {
-        if matches!(bytes[i], b'h' | b'H' | b'w' | b'W') {
-            if let Some((url_end, prepend_http)) = scan_bare_url(buf, i, end, url_cache) {
-                emit_text_segment(segs, cursor, i, smart_punctuation, out);
-                let range = segs.span(i, url_end);
-                let dest_url = if prepend_http {
-                    let mut owned = String::with_capacity(7 + (url_end - i));
-                    owned.push_str("http://");
-                    owned.push_str(&replace_nul(&buf[i..url_end]));
-                    Cow::Owned(owned)
-                } else {
-                    segs.to_cow(i, url_end)
-                };
-                out.push((
-                    Event::Start(Tag::Link {
-                        link_type: LinkType::Autolink,
-                        dest_url,
-                        title: Cow::Borrowed(""),
-                        id: Cow::Borrowed(""),
-                    }),
-                    range.clone(),
-                ));
-                segs.emit_text(i, url_end, out);
-                out.push((Event::End(TagEnd::Link), range));
-                i = url_end;
-                cursor = i;
-                continue;
-            }
+    while let Some(rel) = find_bare_url_lead(&bytes[i..end]) {
+        i += rel;
+        if let Some((url_end, prepend_http)) = scan_bare_url(buf, i, end, url_cache) {
+            emit_text_segment(segs, cursor, i, smart_punctuation, out);
+            let range = segs.span(i, url_end);
+            let dest_url = if prepend_http {
+                let mut owned = String::with_capacity(7 + (url_end - i));
+                owned.push_str("http://");
+                owned.push_str(&replace_nul(&buf[i..url_end]));
+                Cow::Owned(owned)
+            } else {
+                segs.to_cow(i, url_end)
+            };
+            out.push((
+                Event::Start(Tag::Link {
+                    link_type: LinkType::Autolink,
+                    dest_url,
+                    title: Cow::Borrowed(""),
+                    id: Cow::Borrowed(""),
+                }),
+                range.clone(),
+            ));
+            segs.emit_text(i, url_end, out);
+            out.push((Event::End(TagEnd::Link), range));
+            i = url_end;
+            cursor = i;
+        } else {
+            i += 1;
         }
-        i += 1;
     }
     emit_text_segment(segs, cursor, end, smart_punctuation, out);
 }
@@ -259,7 +258,8 @@ fn emit_text_segment<'a>(
     let bytes = segs.as_str().as_bytes();
     let mut cursor = start;
     let mut i = start;
-    while i < end {
+    while let Some(rel) = find_byte2(&bytes[i..end], b'.', b'-') {
+        i += rel;
         match bytes[i] {
             b'.' if i + 2 < end && bytes[i + 1] == b'.' && bytes[i + 2] == b'.' => {
                 segs.emit_text(cursor, i, out);

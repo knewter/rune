@@ -1,6 +1,7 @@
-//! Persistently mapped 2 MiB `D3D12_HEAP_TYPE_UPLOAD` slab ring recycled by completed `u64`
-//! serial and pinned by RAII [`UploadSlice`] leases so no slab can be recycled or unmapped while
-//! any CPU writer slice is still alive.
+//! Persistently mapped `D3D12_HEAP_TYPE_UPLOAD` slab ring (`256 KiB` base, growing
+//! geometrically up to `2 MiB`) recycled by completed `u64` serial and pinned by RAII
+//! [`UploadSlice`] leases so no slab can be recycled or unmapped while any CPU writer slice is
+//! still alive.
 
 #![allow(unsafe_code)]
 
@@ -27,12 +28,32 @@ use crate::dx12::sync::{Dx12SyncState, PendingPreamble, ensure_buffer_submittabl
 use crate::dx12::{Dx12CommandBuffer, Dx12Error, borrow_interface_temporarily};
 use crate::types;
 
-pub(super) const UPLOAD_SLAB_SIZE: u64 = 2 * 1024 * 1024;
-/// Max completed slabs kept warm across submits, and floor retained across `trim()`.
+/// Initial pooled upload slab capacity (`256 KiB`).
+pub(super) const BASE_SLAB_BYTES: u64 = 256 * 1024;
+/// Maximum pooled upload slab capacity (`2 MiB`).
+pub(super) const MAX_SLAB_BYTES: u64 = 2 * 1024 * 1024;
+/// Pooled-vs-transient threshold reference (`MAX_SLAB_BYTES`; slices `> UPLOAD_SLAB_SIZE / 2` stay transient).
+pub(super) const UPLOAD_SLAB_SIZE: u64 = MAX_SLAB_BYTES;
+/// Max completed slabs kept warm across submits, and base-size floor retained across `trim()`.
 pub(super) const MAX_RECYCLED_SLABS: usize = 2;
 pub(super) const TRIM_RETAIN_SLABS: usize = 1;
 /// Maximum retained capacity of `UploadRingInner::staged` recycled from [`StagedUploadGuard`].
 pub(super) const STAGED_COPIES_RETAIN_CAP: usize = 256;
+
+/// Returns the next power-of-two pooled slab capacity in `BASE_SLAB_BYTES..=MAX_SLAB_BYTES`
+/// covering `needed` and doubling `prev_cap` on same-frame spill without overflowing.
+pub(super) const fn slab_capacity_for(needed: u64, prev_cap: u64) -> u64 {
+    let floor = if needed > BASE_SLAB_BYTES { needed } else { BASE_SLAB_BYTES };
+    let grown = prev_cap.saturating_mul(2);
+    let target = if grown > floor { grown } else { floor };
+    if target >= MAX_SLAB_BYTES {
+        return MAX_SLAB_BYTES;
+    }
+    match target.checked_next_power_of_two() {
+        Some(pow2) if pow2 < MAX_SLAB_BYTES => pow2,
+        _ => MAX_SLAB_BYTES,
+    }
+}
 
 /// Builds a `before -> COPY_DEST` transition barrier borrowing `resource` without `AddRef`.
 ///
@@ -125,7 +146,7 @@ pub struct UploadRef {
     pub size: u64,
 }
 
-/// Exclusive CPU-writable RAII handle into a persistently mapped 2 MiB `UPLOAD` slab.
+/// Exclusive CPU-writable RAII handle into a persistently mapped `UPLOAD` slab.
 ///
 /// Pins its backing `UploadSlabInner` via an `Arc` and lease counter so the slab cannot be
 /// recycled or unmapped while this slice is still alive.
@@ -536,13 +557,29 @@ impl UploadRing {
                 }
             }
         }
-        let mut slab = if let Some(mut reused) = guard.recycled.pop() {
+        let reused_pos = guard
+            .recycled
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.inner.size >= size)
+            .min_by_key(|(_, s)| s.inner.size)
+            .map(|(idx, _)| idx);
+        let mut slab = if let Some(pos) = reused_pos {
+            let mut reused = guard.recycled.swap_remove(pos);
             reused.cursor = 0;
             reused.serial = 0;
             reused
         } else {
+            let prev_cap = guard
+                .active
+                .iter()
+                .filter(|s| !s.transient)
+                .map(|s| s.inner.size)
+                .max()
+                .unwrap_or(0);
+            let fresh = UploadSlab::new(device, slab_capacity_for(size, prev_cap), false)?;
             guard.total_map_calls += 1;
-            UploadSlab::new(device, UPLOAD_SLAB_SIZE, false)?
+            fresh
         };
         let slice = slab
             .try_alloc(size, align)
@@ -655,13 +692,92 @@ impl UploadRing {
         }
         let mut slice = self.alloc_upload_slice(device, data.len() as u64, 4)?;
         slice.copy_from_slice(data);
+        self.enqueue_checked_buffer_slice(&sync, dst, offset, slice)
+    }
+
+    /// Releases an [`UploadSlice`] guaranteed never to have been referenced by any command list or
+    /// staged copy: transient slabs are removed from `active` and dropped strictly outside
+    /// `self.inner`, and tail allocations on pooled slabs rewind `cursor`.
+    pub(crate) fn reclaim_unused_slice(&self, slice: UploadSlice) {
+        let slab_arc = Arc::clone(&slice.slab);
+        let slice_offset = slice.upload_ref.offset;
+        let slice_end = slice_offset.saturating_add(slice.upload_ref.size);
+        let mut dropped: Option<UploadSlab> = None;
         {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            // `slab_arc` keeps `UploadSlabInner` and its `ID3D12Resource` alive while `guard` is
+            // held; dropping `slice` here only decrements `active_leases` atomically.
+            drop(slice);
+            if let Some(pos) = guard.active.iter().position(|s| Arc::ptr_eq(&s.inner, &slab_arc)) {
+                let slab = &mut guard.active[pos];
+                if slab.transient && slab.inner.active_leases.load(Ordering::Acquire) == 0 {
+                    dropped = Some(guard.active.swap_remove(pos));
+                    self.sync_active_or_in_flight(&guard);
+                } else if !slab.transient && slab.cursor == slice_end {
+                    slab.cursor = slice_offset;
+                }
+            }
+        }
+        drop(dropped);
+        drop(slab_arc);
+    }
+
+    /// Commits a caller-filled [`UploadSlice`] into `dst` at drop time without allocating or
+    /// copying for `DEFAULT`/`READBACK` buffers. `UPLOAD`-heap destinations copy directly under
+    /// `host_write_lock` because D3D12 forbids `CopyBufferRegion` into `GENERIC_READ` upload heaps,
+    /// then immediately reclaim the unused staging slice.
+    pub(crate) fn commit_buffer_write_slice(
+        &self,
+        device: &ID3D12Device,
+        sync: &Dx12SyncState,
+        dst: &Dx12Buffer,
+        offset: u64,
+        slice: UploadSlice,
+    ) -> Result<(), Dx12Error> {
+        let size = slice.upload_ref.size;
+        let Some(end) = offset.checked_add(size) else {
+            self.reclaim_unused_slice(slice);
+            return Err(Dx12Error::InvalidArgument("write_buffer offset overflow".into()));
+        };
+        if end > dst.size() {
+            self.reclaim_unused_slice(slice);
+            return Err(Dx12Error::InvalidArgument("write_buffer out of bounds".into()));
+        }
+        if dst.heap_type == D3D12_HEAP_TYPE_UPLOAD {
+            let res = if dst.mapped_ptr.is_some() {
+                self.stage_buffer_write(device, dst, offset, &slice)
+            } else {
+                Err(Dx12Error::InvalidArgument(
+                    "cannot write_buffer into an unmapped UPLOAD buffer".into(),
+                ))
+            };
+            self.reclaim_unused_slice(slice);
+            return res;
+        }
+        self.enqueue_checked_buffer_slice(sync, dst, offset, slice)
+    }
+
+    fn enqueue_checked_buffer_slice(
+        &self,
+        sync: &Dx12SyncState,
+        dst: &Dx12Buffer,
+        offset: u64,
+        slice: UploadSlice,
+    ) -> Result<(), Dx12Error> {
+        let size = slice.upload_ref.size;
+        let rejected = {
             let _submit_guard = sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
             let upcoming = sync.fence.last_submitted().saturating_add(1);
-            ensure_buffer_submittable(dst, upcoming)?;
-            self.enqueue_staged_buffer_slice(slice, dst.clone(), offset, data.len() as u64);
-        }
-        Ok(())
+            match ensure_buffer_submittable(dst, upcoming) {
+                Ok(()) => {
+                    self.enqueue_staged_buffer_slice(slice, dst.clone(), offset, size);
+                    return Ok(());
+                }
+                Err(err) => err,
+            }
+        };
+        self.reclaim_unused_slice(slice);
+        Err(rejected)
     }
 
     /// Stages a texture upload for the requested `aspect` and aligns multi-layer array slice
@@ -987,19 +1103,40 @@ impl UploadRing {
 
     #[inline]
     fn retire_slab(slab: UploadSlab, recycled: &mut Vec<UploadSlab>, dropped: &mut SmallBuf<UploadSlab, 4>) {
-        if slab.transient || recycled.len() >= MAX_RECYCLED_SLABS { dropped.push(slab); } else { recycled.push(slab); }
+        if slab.transient {
+            dropped.push(slab);
+        } else if recycled.len() < MAX_RECYCLED_SLABS {
+            recycled.push(slab);
+        } else if slab.inner.size <= BASE_SLAB_BYTES
+            && let Some(pos) = recycled.iter().position(|s| s.inner.size > BASE_SLAB_BYTES)
+        {
+            dropped.push(std::mem::replace(&mut recycled[pos], slab));
+        } else {
+            dropped.push(slab);
+        }
     }
 
-    /// Drops excess completed recycled slabs beyond [`TRIM_RETAIN_SLABS`] outside `self.inner`.
+    /// Drops grown (`> BASE_SLAB_BYTES`) and excess base-size completed recycled slabs beyond
+    /// [`TRIM_RETAIN_SLABS`] outside `self.inner`.
     pub(crate) fn trim(&self) { self.trim_to(TRIM_RETAIN_SLABS); }
 
-    /// Drops excess completed recycled slabs beyond `retain` strictly outside `self.inner`.
+    /// Drops grown (`> BASE_SLAB_BYTES`) and excess base-size completed recycled slabs beyond
+    /// `retain` strictly outside `self.inner`.
     pub(crate) fn trim_to(&self, retain: usize) {
         let mut dropped: SmallBuf<UploadSlab, 4> = SmallBuf::new();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let excess = guard.recycled.len().saturating_sub(retain);
-        if excess > 4 { dropped.reserve(excess); }
-        for slab in guard.recycled.drain(..excess) { dropped.push(slab); }
+        if guard.recycled.len() > 4 { dropped.reserve(guard.recycled.len()); }
+        let mut kept_base = 0usize;
+        for slab in guard.recycled.extract_if(.., |slab| {
+            if slab.inner.size > BASE_SLAB_BYTES || kept_base >= retain {
+                true
+            } else {
+                kept_base += 1;
+                false
+            }
+        }) {
+            dropped.push(slab);
+        }
         if guard.recycled.is_empty() { guard.recycled.shrink_to_fit(); }
         drop(guard); drop(dropped);
     }
@@ -1068,3 +1205,7 @@ impl UploadRing {
         )
     }
 }
+
+#[cfg(test)]
+#[path = "ring_grow_tests.rs"]
+mod ring_grow_tests;

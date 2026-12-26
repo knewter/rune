@@ -241,6 +241,8 @@ pub mod runtime {
             mod landmark_entry_tests;
             #[path = "input/focus/magic_tap_tests.rs"]
             mod magic_tap_tests;
+            #[path = "input/focus/modal_index_tests.rs"]
+            mod modal_index_tests;
             #[path = "input/focus/ring_tests.rs"]
             mod ring_tests;
             #[path = "input/focus/step_in_tests.rs"]
@@ -353,8 +355,6 @@ pub mod runtime {
             mod large_content_tests;
             #[path = "input/hit/packed_tests.rs"]
             mod packed_tests;
-            #[path = "input/hit/presented_cursor_tests.rs"]
-            mod presented_cursor_tests;
             #[path = "input/hit/register_tests.rs"]
             mod register_tests;
             #[path = "input/spatial_hit_tests.rs"]
@@ -366,7 +366,7 @@ pub mod runtime {
         #[path = "."]
         pub mod hover {
             #[allow(unused_imports)]
-            use self::hold::{Within, set_opt_path, sync_within_paths};
+            use self::hold::{Within, set_opt_path};
             #[allow(unused_imports)]
             use super::*;
             #[allow(unused_imports)]

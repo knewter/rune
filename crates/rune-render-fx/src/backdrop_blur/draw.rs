@@ -102,28 +102,43 @@ impl BackdropBlurDrawFxExt for crate::Renderer {
         cull_root_blurs: bool,
     ) {
         self.layers.encode_tracker.prune_finished();
-        if let Some(b) = self.backdrop_blur.blur_mut() {
-            b.records.clear();
-            b.batches.clear();
-            b.batch_members.clear();
-            b.batch_regions.clear();
-            b.prepared_prefix_sig = None;
-            b.prev_unsubmitted_flush = unsubmitted_flush;
-            b.shared_now = None;
-            b.shared_plan = None;
-            b.own_now = None;
+        let cur_prepare_seq = self.uploads.prepare_seq;
+        let mut inputs = if let Some(b) = self.backdrop_blur.blur_mut() {
+            b.records.clear(); b.batches.clear(); b.batch_members.clear(); b.batch_regions.clear();
+            b.prepared_prefix_sig = None; b.prev_unsubmitted_flush = unsubmitted_flush;
+            b.shared_now = None; b.shared_plan = None; b.own_now = None;
+            std::mem::take(&mut b.inputs)
+        } else {
+            Vec::new()
+        };
+        inputs.clear();
+        if vw > 0 && vh > 0 {
+            for (at, i) in &self.effects {
+                if i.kind() != Some(Kind::BackdropBlur) { continue; }
+                let Some((target, _)) = self.effect_target(*at) else { continue };
+                // An occluded blur is culled like any other; a shared one culled draws no glass, and
+                // the shared tile is planned and captured over the shared records still drawn.
+                if target.is_none() && self.root_blur_occluded(*at, cull_root_blurs) { continue; }
+                // A shared blur shares only in the window's frame pass; in a layer it is its own.
+                let shared = target.is_none() && super::is_shared(i);
+                let planned = if shared { plan::shared_plan(i, (vw, vh)) } else { plan_region(i, (vw, vh)) };
+                let Some(mut plan) = planned else { continue };
+                if let Some(cap) = self.backdrop_max_levels
+                    && plan.levels > cap
+                {
+                    (plan.levels, plan.share) = (cap.max(1), 1.0);
+                }
+                let batchable = target.is_none() || {
+                    let (origin, size) = self.target_frame(target);
+                    plan::composite_within_viewport(i, origin, size, (vw, vh))
+                };
+                inputs.push(plan::PreparedInput { at: *at, target, batchable, shared, plan });
+            }
         }
-        let any = vw > 0
-            && vh > 0
-            && self.effects.iter().any(|(at, i)| {
-                i.kind() == Some(Kind::BackdropBlur)
-                    && self.effect_target(*at).is_some_and(|(target, _)| {
-                        !(target.is_none() && self.root_blur_occluded(*at, cull_root_blurs))
-                    })
-                    && plan_region(i, (vw, vh)).is_some()
-            });
-        if !any {
+        if inputs.is_empty() {
             if let Some(blur) = self.backdrop_blur.blur_mut() {
+                blur.inputs = inputs;
+                blur.prefix_sig_cache = None; blur.prefix_sig_prepare_seq = cur_prepare_seq;
                 if unsubmitted_flush || blur_pyramid_in_flight(blur) {
                     blur.white_uploaded = false;
                 }
@@ -137,35 +152,6 @@ impl BackdropBlurDrawFxExt for crate::Renderer {
                 }
             }
             return;
-        }
-        let mut inputs = self
-            .backdrop_blur
-            .blur_mut()
-            .map_or_else(Vec::new, |b| std::mem::take(&mut b.inputs));
-        inputs.clear();
-        for (at, i) in &self.effects {
-            if i.kind() != Some(Kind::BackdropBlur) { continue; }
-            let Some((target, _)) = self.effect_target(*at) else { continue };
-            // An occluded blur is culled like any other; a shared one culled draws no glass, and
-            // the shared tile is planned and captured over the shared records still drawn.
-            if target.is_none() && self.root_blur_occluded(*at, cull_root_blurs) { continue; }
-            // A shared blur shares only in the window's frame pass; in a layer it is its own.
-            let shared = target.is_none() && super::is_shared(i);
-            let planned = if shared { plan::shared_plan(i, (vw, vh)) } else { plan_region(i, (vw, vh)) };
-            let Some(mut plan) = planned else { continue };
-            if let Some(cap) = self.backdrop_max_levels
-                && plan.levels > cap
-            {
-                (plan.levels, plan.share) = (cap.max(1), 1.0);
-            }
-            let batchable = match target {
-                None => true,
-                Some(_) => {
-                    let (origin, size) = self.target_frame(target);
-                    plan::composite_within_viewport(i, origin, size, (vw, vh))
-                }
-            };
-            inputs.push(plan::PreparedInput { at: *at, target, batchable, shared, plan });
         }
         // The shared records blur one tile over all their regions.
         if let Some(union) = plan::union_plan(inputs.iter().filter(|inp| inp.shared).map(|inp| inp.plan)) {
@@ -259,10 +245,9 @@ impl BackdropBlurDrawFxExt for crate::Renderer {
         };
         inputs.truncate(slots);
         if inputs.is_empty() {
-            blur.inputs = inputs;
-            blur.surface_positions = surface_positions;
-            blur.sync_cpu_gauge();
-            return;
+            blur.inputs = inputs; blur.surface_positions = surface_positions;
+            blur.prefix_sig_cache = None; blur.prefix_sig_prepare_seq = cur_prepare_seq;
+            blur.sync_cpu_gauge(); return;
         }
         // A shared backdrop an earlier frame blurred, with the same picture under it and room for
         // every shared record this frame: lay them out on its plan and sample it again.
@@ -357,6 +342,7 @@ impl BackdropBlurDrawFxExt for crate::Renderer {
         ) else {
             blur.inputs = inputs;
             blur.surface_positions = surface_positions;
+            blur.prefix_sig_cache = None; blur.prefix_sig_prepare_seq = cur_prepare_seq;
             blur.sync_cpu_gauge();
             return;
         };
@@ -505,11 +491,20 @@ impl BackdropBlurDrawFxExt for crate::Renderer {
         blur.inputs = inputs;
         blur.surface_positions = surface_positions;
         staging.write_buffer(&blur.uniforms, 0, &blur.levels);
-        let prefix_sig = self.compute_backdrop_prefix_sig(instances, (vw, vh), byte_source);
+        #[cfg(any(test, feature = "test-hooks"))]
+        let (prefix_sig, prefix_sig_cache, prefix_sig_hit) = self.resolve_backdrop_prefix_sig_inner(instances, (vw, vh), byte_source, true);
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let (prefix_sig, prefix_sig_cache) = self.resolve_backdrop_prefix_sig(instances, (vw, vh), byte_source);
         let image_gen = self.layers.page_bindings.image_mutation_gen();
         if let Some(blur) = self.backdrop_blur.blur_mut() {
-            blur.prepared_prefix_sig = prefix_sig;
-            blur.prepared_image_gen = image_gen;
+            blur.prepared_prefix_sig = prefix_sig; blur.prepared_image_gen = image_gen;
+            blur.prefix_sig_cache = prefix_sig_cache; blur.prefix_sig_prepare_seq = cur_prepare_seq;
+            #[cfg(any(test, feature = "test-hooks"))]
+            match prefix_sig_hit {
+                prefix::PrefixSigHit::Full => blur.prefix_sig_hits.0 += 1,
+                prefix::PrefixSigHit::InstancePrefix => blur.prefix_sig_hits.1 += 1,
+                prefix::PrefixSigHit::Miss => {}
+            }
             blur.sync_cpu_gauge();
         }
     }
@@ -887,39 +882,20 @@ fn blur_pyramid_in_flight(blur: &BackdropBlur) -> bool {
 
 #[cold]
 #[inline(never)]
-fn recreate_uniforms_cold(
+pub(super) fn recreate_uniforms_cold(
     blur: &mut BackdropBlur,
     device: &rune_gpu::Device,
     count: usize,
     backdrops: &[pass::Backdrop],
 ) -> usize {
-    let target = plan::target_capacity(blur.capacity, count, device.limits().max_buffer_size);
+    let target = blur.resolve_target_capacity(device, count);
     if target == 0 {
         blur.pyramid = None;
         blur.side = None;
         return 0;
     }
-    let stride = SLOTS as u64 * SLOT;
-    blur.uniforms = device
-        .create_buffer(&rune_gpu::BufferDescriptor {
-            label: Some("backdrop blur levels"),
-            size: target as u64 * stride,
-            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
-        .into();
-    blur.capacity = target;
-    blur.pyramid = None;
-    // The side pyramid's binds hold the old uniform buffer too.
-    blur.side = None;
-    if let Some(f) = &mut blur.filter {
-        f.result = None;
-        f.result_pyramid_gen = 0;
-    }
-    blur.first.clear();
-    for bd in backdrops {
-        blur.bind_backdrop(device, bd.format, &bd.view);
-    }
+    blur.replace_uniforms(device, target);
+    for bd in backdrops { blur.bind_backdrop(device, bd.format, &bd.view); }
     blur.capacity
 }
 

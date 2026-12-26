@@ -11,11 +11,6 @@ use crate::runtime::{HashMap, Node};
 
 impl<'a> SemanticView<'a> {
     #[inline(always)]
-    #[doc(hidden)] pub fn nodes(self) -> &'a [Node] {
-        &self.core.tree.nodes
-    }
-
-    #[inline(always)]
     #[track_caller]
     #[doc(hidden)] pub fn node(self, i: usize) -> &'a Node {
         self.core.tree.node(i)
@@ -24,6 +19,46 @@ impl<'a> SemanticView<'a> {
     #[inline(always)]
     #[doc(hidden)] pub fn get_node(self, i: usize) -> Option<&'a Node> {
         self.core.tree.get_node(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn tree(self) -> &'a crate::runtime::types::TreeState {
+        &self.core.tree
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn live_len(self) -> usize {
+        self.core.tree.live_len()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn is_empty(self) -> bool {
+        self.core.tree.is_empty()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn slot_cap(self) -> usize {
+        self.core.tree.slot_cap()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn present_count(self) -> usize {
+        self.core.tree.present_count()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn exiting_count(self) -> usize {
+        self.core.tree.exiting_count()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn is_alive(self, i: usize) -> bool {
+        self.core.tree.is_alive(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn storage_ptr(self) -> usize {
+        self.core.tree.storage_ptr()
     }
 
     #[inline(always)]
@@ -42,7 +77,7 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn exiting_slots(self) -> std::ops::Range<usize> {
+    #[doc(hidden)] pub fn exiting_slots(self) -> crate::runtime::types::ExitingSlots<'a> {
         self.core.tree.exiting_slots()
     }
 
@@ -93,6 +128,46 @@ impl<'a> SemanticView<'a> {
         root: usize,
     ) -> crate::runtime::types::PreorderCursor<'a> {
         self.core.tree.walk_preorder_skip(root)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn first_child(self, i: usize) -> Option<usize> {
+        self.core.tree.first_child(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn last_child(self, i: usize) -> Option<usize> {
+        self.core.tree.last_child(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn parent_of(self, i: usize) -> Option<usize> {
+        self.core.tree.parent_of(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn subtree_skip_next(self, root: usize) -> Option<usize> {
+        self.core.tree.subtree_skip_next(root)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn topo(self) -> &'a [crate::runtime::types::SlotTopo] {
+        self.core.tree.topo()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn walk_nodes(self) -> impl Iterator<Item = (usize, &'a Node)> + 'a {
+        self.core.tree.walk_nodes()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn walk_nodes_rev(self) -> impl Iterator<Item = (usize, &'a Node)> + 'a {
+        self.core.tree.walk_nodes_rev()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn iter_slot_nodes(self) -> crate::runtime::types::SlotNodesIter<'a> {
+        self.core.tree.iter_slot_nodes()
     }
 
     #[inline(always)]
@@ -262,24 +337,8 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn present_len(self) -> usize {
-        self.core.commit.memo.present_len.min(self.core.tree.nodes.len())
-    }
-
-    #[inline(always)]
-    #[doc(hidden)] pub fn is_preorder(self) -> bool {
-        self.core.commit.memo.present_len == self.core.tree.nodes.len()
-    }
-
-    #[inline(always)]
-    #[doc(hidden)] pub fn a11y_reused_spans(
-        self,
-        prev_nodes_gen: u64,
-    ) -> &'a [crate::runtime::memo_reuse::A11yReusedSpan] {
-        self.core
-            .commit
-            .a11y_reused
-            .spans_for(prev_nodes_gen, self.core.tree.nodes_gen())
+    #[doc(hidden)] pub fn a11y_deltas(self) -> &'a crate::runtime::memo_reuse::A11yDeltaTracker {
+        &self.core.commit.a11y_reused
     }
 
     #[inline(always)]
@@ -308,18 +367,8 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn tree_subtree_end(self, root: usize) -> usize {
-        self.core.tree.subtree_end(root)
-    }
-
-    #[inline(always)]
-    #[doc(hidden)] pub fn subtree_end(self, root: usize) -> usize {
-        self.core.subtree_end(root)
-    }
-
-    #[inline(always)]
     #[doc(hidden)] pub fn scene_contains(self, id: NodeId) -> bool {
-        self.core.scene.contains(id)
+        self.core.scene_contains(id)
     }
 
     #[inline(always)]
@@ -374,17 +423,17 @@ impl<'a> SemanticView<'a> {
         let Some(scope) = self.core.kbd.modal_scope.as_ref() else {
             return 0;
         };
-        let nodes = &self.core.tree.nodes;
+        let tree = &self.core.tree;
         let mut sig = hash_modal_layers(scope.layers.iter().map(|layer| {
-            let id = nodes.get(layer.index).map_or(0, |n| n.id.0);
-            let host = layer.host.and_then(|hi| nodes.get(hi)).map(|n| n.id.0);
+            let id = tree.get_node(layer.index).map_or(0, |n| n.id.0);
+            let host = layer.host.and_then(|hi| tree.get_node(hi)).map(|n| n.id.0);
             (id, host)
         }));
         if let Some(exempt) = scope.exempt.as_deref() {
             let mut count = 0u64;
             for (i, &ex) in exempt.iter().enumerate() {
                 if ex {
-                    let id = nodes.get(i).map_or(0, |n| n.id.0);
+                    let id = tree.get_node(i).map_or(0, |n| n.id.0);
                     sig = (sig.rotate_left(5) ^ id).wrapping_mul(0x517c_c1b7_2722_0a95);
                     count += 1;
                 }

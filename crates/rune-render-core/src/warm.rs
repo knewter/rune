@@ -284,7 +284,6 @@ impl Renderer {
             max_texture_dim,
             clear_quad,
             damage,
-            pose: None,
             layer_encode_passes: std::sync::atomic::AtomicU64::new(0),
             gpu_timer: None,
             frame_draw_counters: crate::gpu_timer::FrameDrawCounters::new(),
@@ -315,7 +314,6 @@ impl Renderer {
         self.count = 0;
         self.ground = None;
         self.effects.clear();
-        self.disarm_pose();
         self.release_gpu_timer();
         self.frame_draw_counters.reset();
         self.release_damage_retained();
@@ -411,7 +409,6 @@ impl Renderer {
             max_texture_dim,
             clear_quad,
             damage,
-            pose: _,
             layer_encode_passes: _,
             gpu_timer: _,
             frame_draw_counters: _,

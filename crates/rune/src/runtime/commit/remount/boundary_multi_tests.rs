@@ -198,7 +198,7 @@ fn empty_remount_updates_anchored_overlay_after_scroll_with_exact_parity() {
     while rt_cand.frame(DT) | rt_ref.frame(DT) {}
 
     let tip_y = |rt: &Runtime<App>| {
-        let i = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("tip")).unwrap();
+        let i = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("tip")).unwrap();
         rt.core().node_target(i)[1]
     };
     let y0 = tip_y(&rt_cand);
@@ -253,13 +253,13 @@ fn wrapped_horizontal_grow_scroll_x_preserves_intrinsic_height_in_non_stretching
 
     let mut rt = Runtime::new((), view, (400.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let nodes = &rt.core().tree.nodes;
-    let outer = nodes
-        .iter()
+    let tree = &rt.core().tree;
+    let outer = tree
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("hstrip-outer"))
         .expect("outer wrapper");
-    let inner = nodes
-        .iter()
+    let inner = tree
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("hstrip"))
         .expect("inner horizontal scrollport");
     let (outer_h, (inner_w, inner_h)) = (rt.geom().h(outer), rt.node_size(inner));

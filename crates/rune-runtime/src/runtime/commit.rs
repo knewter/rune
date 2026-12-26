@@ -10,6 +10,7 @@ macro_rules! measurement {
             window_key: $core.host.window_key.clone(),
             window_title: $core.host.window_title.current(),
             current_url: $core.host.current_url.clone(),
+            current_url_gen: $core.host.current_url_gen.clone(),
             system_reduced_motion: $core.host.system_reduced_motion,
             double_click_interval: $core.double_click_interval,
             pointer_locked: $core.pointer_locked(),
@@ -76,6 +77,7 @@ macro_rules! measurement {
 #[doc(hidden)] pub mod prepare;
 #[doc(hidden)] pub mod apply;
 #[doc(hidden)] pub mod apply_scratch;
+#[doc(hidden)] pub mod compact;
 #[doc(hidden)] pub mod device;
 #[doc(hidden)] pub mod eager_scroll_cull;
 #[doc(hidden)] pub mod fired;
@@ -146,7 +148,7 @@ macro_rules! measurement {
     gauges: parked_virtuals::CommitGauges,
     #[doc(hidden)] pub memo: crate::memo::MemoCache,
     #[doc(hidden)] pub memo_reuse: memo_reuse::MemoReuseCache,
-    #[doc(hidden)] pub a11y_reused: memo_reuse::A11yReusedTracker,
+    #[doc(hidden)] pub a11y_reused: memo_reuse::A11yDeltaTracker,
     #[doc(hidden)] pub apply_scratch: apply_scratch::ApplyScratch,
     #[doc(hidden)] pub watch: crate::runtime::tooling_hooks::CommitWatch,
     /// Per-runtime sibling key diagnostics (duplicate keys, opt-in `--tree` warnings, strict mode).
@@ -202,6 +204,12 @@ macro_rules! measurement {
     /// Reusable scratch layout engine for non-committing `Measurement` passes (`content_height`,
     /// `measure_content`), cleared when returned and dropped on trim, rest, hide, or pressure.
     #[doc(hidden)] pub spare_layout: Option<LayoutEngine>,
+    /// Reusable scratch `TreeState` for non-committing `Measurement` passes; dropped on trim, rest, or pressure.
+    #[doc(hidden)] pub spare_tree: Option<Box<types::TreeState>>,
+    /// Reusable per-commit slot delta lists for in-place commit passes.
+    #[doc(hidden)] pub delta_scratch: types::CommitDelta,
+    /// Reusable per-commit rollback undo journal for in-place commit passes.
+    #[doc(hidden)] pub undo_scratch: types::CommitUndo,
 }
 
 impl CommitState {
@@ -262,6 +270,9 @@ impl CommitState {
             record_view_reads: false,
             view_reads: None,
             spare_layout: None,
+            spare_tree: None,
+            delta_scratch: types::CommitDelta::default(),
+            undo_scratch: types::CommitUndo::default(),
             #[cfg(debug_assertions)]
             last_commit_clock: f64::NEG_INFINITY,
         }
@@ -334,10 +345,10 @@ impl CommitState {
         self.apply_scratch.prev_summary.invalidate();
     }
 
-    #[doc(hidden)] pub fn trim_unused(&mut self, now_s: f64) {
-        self.flush_dead_built_ids();
+    #[doc(hidden)] pub fn trim_unused(&mut self, now_s: f64, tree: &mut types::TreeState, scene: &mut rune_motion::Scene) {
+        self.flush_dead_built_ids(tree, scene);
         let expired = self.memo.trim_unused(now_s);
-        self.memo_reuse.trim_unused(now_s, &self.memo, expired, Some(&mut self.layout));
+        self.memo_reuse.trim_unused(now_s, &self.memo, expired, Some(&mut self.layout), Some(tree), Some(scene));
         self.retained.trim_unused();
         self.recent_virtuals.trim_unused(now_s);
         self.layout_seen.trim_unused(now_s);
@@ -351,10 +362,10 @@ impl CommitState {
     /// after closing a heavy view (`Tx::request_cold_trim`), keeping all currently mounted memos,
     /// virtual lists, and layout state intact.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn trim_after_view_close(&mut self) {
-        self.flush_dead_built_ids();
+    #[doc(hidden)] pub fn trim_after_view_close(&mut self, tree: &mut types::TreeState, scene: &mut rune_motion::Scene) {
+        self.flush_dead_built_ids(tree, scene);
         let flushed = self.memo.flush_cold_after_view_close();
-        self.memo_reuse.rest(&self.memo, flushed, Some(&mut self.layout));
+        self.memo_reuse.rest(&self.memo, flushed, Some(&mut self.layout), Some(tree), Some(scene));
         self.retained.trim_unused();
         self.recent_virtuals.clear();
         self.layout_seen.flush_cold();
@@ -364,10 +375,10 @@ impl CommitState {
         self.sync_layout_gauge();
     }
 
-    #[doc(hidden)] pub fn rest(&mut self) {
-        self.flush_dead_built_ids();
+    #[doc(hidden)] pub fn rest(&mut self, tree: &mut types::TreeState, scene: &mut rune_motion::Scene) {
+        self.flush_dead_built_ids(tree, scene);
         let flushed = self.memo.rest();
-        self.memo_reuse.rest(&self.memo, flushed, Some(&mut self.layout));
+        self.memo_reuse.rest(&self.memo, flushed, Some(&mut self.layout), Some(tree), Some(scene));
         self.a11y_reused.rest();
         self.retained.rest();
         self.recent_virtuals.clear();
@@ -389,6 +400,9 @@ impl CommitState {
             .storage_stats()
             .total_retained_bytes
             .saturating_add(self.spare_layout.as_ref().map_or(0, |s| s.storage_stats().total_retained_bytes))
+            .saturating_add(self.spare_tree.as_deref().map_or(0, |t| size_of::<types::TreeState>().saturating_add(t.retained_bytes_with_memo(None))))
+            .saturating_add(self.delta_scratch.heap_bytes())
+            .saturating_add(self.undo_scratch.heap_bytes())
             .saturating_add(self.apply_scratch.estimated_bytes())
             .saturating_add(self.layout_seen.estimated_bytes())
             .saturating_add(self.a11y_reused.heap_bytes())
@@ -441,6 +455,9 @@ impl CommitState {
     fn shrink_tables(&mut self) {
         use crate::runtime::rest::{shrink_map, shrink_set, shrink_vec};
         self.spare_layout = None;
+        self.spare_tree = None;
+        self.delta_scratch.trim();
+        self.undo_scratch.trim();
         self.apply_scratch.rest();
         self.eager_scroll_cull.shrink();
         self.layout_seen.shrink_tables();
@@ -495,23 +512,23 @@ impl CommitState {
     }
 
     #[inline]
-    fn flush_dead_built_ids(&mut self) {
+    fn flush_dead_built_ids(&mut self, tree: &mut types::TreeState, scene: &mut rune_motion::Scene) {
         if !self.memo.dead_built_ids().is_empty() {
-            self.memo_reuse.evict_built_ids(self.memo.dead_built_ids(), Some(&mut self.layout));
+            self.memo_reuse.evict_built_ids(self.memo.dead_built_ids(), Some(&mut self.layout), Some(tree), Some(scene));
             self.memo.clear_dead_built_ids();
         }
     }
     #[inline]
-    fn keep_memo_since(&mut self, since: u64, now_s: f64) {
-        self.flush_dead_built_ids();
+    fn keep_memo_since(&mut self, since: u64, now_s: f64, tree: &mut types::TreeState, scene: &mut rune_motion::Scene) {
+        self.flush_dead_built_ids(tree, scene);
         self.recent_virtuals.flush_dropped_rows(&self.virtuals, &mut self.memo);
-        if self.memo.keep_since(since, now_s) { self.memo_reuse.prune_against(&self.memo, Some(&mut self.layout)); }
+        if self.memo.keep_since(since, now_s) { self.memo_reuse.prune_against(&self.memo, Some(&mut self.layout), Some(tree), Some(scene)); }
         self.memo_reuse.sync_tables_gauge();
     }
     #[inline]
-    #[doc(hidden)] pub fn clear_memo(&mut self) {
+    #[doc(hidden)] pub fn clear_memo(&mut self, tree: &mut types::TreeState, scene: &mut rune_motion::Scene) {
         self.memo.clear();
-        self.memo_reuse.clear(Some(&mut self.layout));
+        self.memo_reuse.clear(Some(&mut self.layout), Some(tree), Some(scene));
         self.recent_virtuals.clear();
         self.layout_seen.flush_cold();
         for v in self.virtuals.values_mut() {
@@ -521,9 +538,9 @@ impl CommitState {
     }
     #[inline] #[doc(hidden)] pub fn memo_counts(&self) -> (u64, u64) { (self.memo.hits, self.memo.misses) }
     #[inline] #[doc(hidden)] pub fn memo_has_pixels(&self) -> bool { self.memo.has_pixels() || self.memo_reuse.has_pixels() }
-    #[inline] #[doc(hidden)] pub fn evict_memo_prefix(&mut self, prefix: &str) {
-        self.flush_dead_built_ids();
-        if self.memo.evict_prefix(prefix) { self.memo_reuse.prune_after_prefix_evict(&self.memo, Some(&mut self.layout)); }
+    #[inline] #[doc(hidden)] pub fn evict_memo_prefix(&mut self, prefix: &str, tree: &mut types::TreeState, scene: &mut rune_motion::Scene) {
+        self.flush_dead_built_ids(tree, scene);
+        if self.memo.evict_prefix(prefix) { self.memo_reuse.prune_after_prefix_evict(&self.memo, Some(&mut self.layout), Some(tree), Some(scene)); }
     }
     #[cfg(any(test, feature = "test-helpers"))] #[inline] #[doc(hidden)] pub fn memo_builds(&self) -> usize { self.memo.builds }
     #[cfg(any(test, feature = "test-helpers"))] #[inline] #[doc(hidden)] pub fn memo_len(&self) -> usize { self.memo.len() }
@@ -635,7 +652,14 @@ impl RuntimeCore {
         }
         // Settle layout reads first so a field that mounts once a rect is known is in `nodes`.
         measured = self.settle_reads_and_focus(app, measured, tx);
-        let caret_changed = if measured.caret_read { let full = measured.in_place_retained.is_none(); if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); } std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides); if full { std::mem::swap(&mut self.tree.root_origins, &mut measured.root_origins); } let r = self.caret_moved(full.then_some(measured.nodes.as_slice())); if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); } std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides); if full { std::mem::swap(&mut self.tree.root_origins, &mut measured.root_origins); } r } else { false };
+        let caret_changed = if measured.caret_read {
+            if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); }
+            let r = self.caret_moved_in_tree();
+            if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); }
+            r
+        } else {
+            false
+        };
         if caret_changed {
             self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
             measured = self.measure(app, tx);
@@ -667,21 +691,15 @@ impl RuntimeCore {
         self.resolve_caret_follow();
         self.scene.keep_flights(false);
         let cold_now_s = self.memo_cold_clock();
-        self.commit.keep_memo_since(self.commit.memo_since, cold_now_s);
+        self.commit.keep_memo_since(self.commit.memo_since, cold_now_s, &mut self.tree, &mut self.scene);
         self.commit.recent_virtuals.stamp_pending(cold_now_s);
         self.commit.layout_seen.stamp_pending_cold(cold_now_s);
-        if self.commit.layout.needs_compact() {
-            let (nodes, memo_reuse) = (&mut self.tree.nodes, &mut self.commit.memo_reuse);
-            self.commit.layout.trim_with_parked(false, None, |me, slot| {
-                debug_assert!((me as usize) < nodes.len());
-                if let Some(n) = nodes.get_mut(me as usize) { n.taffy = slot; }
-            }, |table| memo_reuse.remap_parked_slots(table));
-        }
+        self.compact_layout_and_tree(compact::CompactMode::TrimAfterCommit);
         self.track_focused_rows();
         if self.commit.commits <= 1 || self.commit.commits.is_multiple_of(16) {
             self.sync_arena_gauges();
             self.commit.sync_scene_gauge(&self.scene);
-            if self.commit.commits > 1 { crate::el::pool::trim_pool_to_live_hint(self.tree.nodes.len()); }
+            if self.commit.commits > 1 { crate::el::pool::trim_pool_to_live_hint(self.tree.live_len()); }
         }
         #[cfg(debug_assertions)]
         if COMMITS.get() % 16 == 1 { self.a11y_warn_nameless(); }
@@ -696,21 +714,9 @@ impl RuntimeCore {
     /// or redirects focus.
     fn settle_reads_and_focus(&mut self, app: &mut dyn AppDriver, measured: Measured, tx: &Tx) -> Measured {
         let mut measured = self.settle_layout_reads(app, measured, tx);
-        if let Some(patch) = measured.in_place_retained.as_ref() {
-            // Lend `measured.layout` back so focus callbacks calling `invalidate_memos_by_prefix` free `PARKED` slots.
-            if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); } std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides);
-            let changed = self.settle_in_place_retained_focus(app, patch);
-            if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); } std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides);
-            if changed {
-                self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
-                measured = self.measure(app, tx);
-                return self.settle_reads_and_focus(app, measured, tx);
-            }
-            return measured;
-        }
         for pass in 0..4 {
             if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); }
-            let changed = self.sync_requested_focus(app, &mut measured.nodes, &mut measured.local_overrides, &mut measured.root_origins, &measured.memo_reused, measured.defaults.no_focus_rescue, pass > 0);
+            let changed = self.sync_requested_focus(app, &measured.undo, &measured.delta, measured.defaults.no_focus_rescue, pass > 0);
             if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); }
             if !changed {
                 if self.kbd.focus_request.is_some() {
@@ -754,7 +760,7 @@ impl RuntimeCore {
 
     /// Bumps `tree.nodes_gen` for an in-place measurement or retry restore while keeping
     /// `a11y_reused`, `paint.keep`, and `prev_summary` chained across the logically unchanged
-    /// `tree.nodes` slice.
+    /// `tree` storage.
     #[inline]
     #[doc(hidden)] pub fn advance_measure_nodes_gen(&mut self) {
         let before_gen = self.tree.nodes_gen();
@@ -763,7 +769,7 @@ impl RuntimeCore {
         self.commit.a11y_reused.on_identity_gen(before_gen, after_gen);
         crate::runtime::hooks::paint::on_identity_nodes_gen(&mut self.paint, before_gen, after_gen);
         if self.commit.apply_scratch.prev_summary.matches(
-            before_gen, self.commit.memo.present_len, self.tree.nodes.len(), self.tree.nodes.as_ptr() as usize,
+            before_gen, self.tree.present_count(), self.tree.live_len(), self.tree.slot_cap(), self.tree.storage_ptr(),
         ) {
             self.commit.advance_summary_gen(after_gen, false);
         }

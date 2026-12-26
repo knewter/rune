@@ -99,7 +99,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         let Some((due, _)) = self.motion.loop_wake() else { return false };
         let wall = self.now_clock();
         let keep = &self.paint.keep.or_init().cycles;
-        if !self.loop_wake_due(due, wall) || keep.mixed || keep.retained_conflict || self.paint.has_busy_retained_layers()
+        if !self.loop_wake_due(due, wall) || keep.mixed
             || !keep.icons.is_empty() || keep.generation != self.commit.commits
             // No slot, no tick: under reduced motion only an essential cycle or dot cycle has one.
             || (keep.slots.is_empty() && keep.dot_cycles.is_empty())
@@ -291,7 +291,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         // `rearm_loop_wake` arms `self.edit.caret_blink.due()` immediately after `apply_caret_pulse`.
         let _ = effects;
         if need_inval {
-            fast::invalidate_keep_chain(&self.tree.nodes, &mut self.paint.keep.or_insert().recs, node, node + 1);
+            fast::invalidate_keep_chain(&self.tree, &mut self.paint.keep.or_insert().recs, node, node + 1);
         }
     }
 
@@ -302,18 +302,18 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
             return;
         }
         if !self.paint.keep.or_init().cycles.has_keyed_cycle {
-            self.motion.record_rewind_unchanged(self.clock, self.viewport, &self.tree.nodes, &self.paint);
+            self.motion.record_rewind_unchanged_tree(self.clock, self.viewport, &self.tree, &self.paint);
             return;
         }
         let mut changed = std::mem::take(&mut self.paint.keep.or_insert().cycles.rewind_changed);
         let mut deltas = std::mem::take(&mut self.paint.keep.or_insert().cycles.rewind_deltas);
         changed.clear();
         for s in &self.paint.keep.or_init().cycles.slots {
-            s.push_rewind_nodes(&self.tree.nodes, &mut changed);
+            s.push_rewind_nodes(&self.tree, &mut changed);
         }
         rune_core::sort::sort_usize(&mut changed);
         changed.dedup();
-        self.motion.record_rewind_slot_deltas(self.clock, self.viewport, &self.tree.nodes, &self.paint, &changed, &mut deltas);
+        self.motion.record_rewind_slot_deltas_tree(self.clock, self.viewport, &self.tree, &self.paint, &changed, &mut deltas);
         self.paint.keep.or_insert().cycles.rewind_changed = changed;
         self.paint.keep.or_insert().cycles.rewind_deltas = deltas;
     }
@@ -516,7 +516,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         let any_scroll = scroll_steps.iter()
             .any(|st| st.moved_drawn() && c.scrolls[st.slot_idx()].has_rewind_target);
         if !c.has_keyed_cycle && !any_slide && !any_track && !any_offset && !any_scroll {
-            self.motion.record_rewind_unchanged(self.clock, self.viewport, &self.tree.nodes, &self.paint);
+            self.motion.record_rewind_unchanged_tree(self.clock, self.viewport, &self.tree, &self.paint);
             return;
         }
         let mut changed = std::mem::take(&mut self.paint.keep.or_insert().cycles.rewind_changed);
@@ -524,32 +524,32 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         changed.clear();
         let c = &self.paint.keep.or_init().cycles;
         if c.has_keyed_cycle {
-            for s in &c.slots { s.push_rewind_nodes(&self.tree.nodes, &mut changed); }
-            for s in &c.sequences { s.push_rewind_nodes(&self.tree.nodes, &mut changed); }
+            for s in &c.slots { s.push_rewind_nodes(&self.tree, &mut changed); }
+            for s in &c.sequences { s.push_rewind_nodes(&self.tree, &mut changed); }
         }
         if any_slide {
-            for sl in &c.slides { sl.push_rewind_nodes(&self.tree.nodes, &mut changed); }
+            for sl in &c.slides { sl.push_rewind_nodes(&self.tree, &mut changed); }
         }
         if any_track {
             for &(idx, _) in opacity_plan.track_updates.iter().chain(&opacity_plan.live_updates) {
-                c.track_slots[idx].push_rewind_nodes(&self.tree.nodes, &mut changed);
+                c.track_slots[idx].push_rewind_nodes(&self.tree, &mut changed);
             }
         }
         if any_offset {
             for step in offset_plan.track_updates.iter().chain(&offset_plan.live_updates) {
-                c.offsets[step.slot_idx].push_rewind_nodes(&self.tree.nodes, &mut changed);
+                c.offsets[step.slot_idx].push_rewind_nodes(&self.tree, &mut changed);
             }
         }
         if any_scroll {
             for st in scroll_steps {
                 if st.moved_drawn() {
-                    c.scrolls[st.slot_idx()].push_rewind_nodes(&self.tree.nodes, &mut changed);
+                    c.scrolls[st.slot_idx()].push_rewind_nodes(&self.tree, &mut changed);
                 }
             }
         }
         rune_core::sort::sort_usize(&mut changed);
         changed.dedup();
-        self.motion.record_rewind_slot_deltas(self.clock, self.viewport, &self.tree.nodes, &self.paint, &changed, &mut deltas);
+        self.motion.record_rewind_slot_deltas_tree(self.clock, self.viewport, &self.tree, &self.paint, &changed, &mut deltas);
         self.paint.keep.or_insert().cycles.rewind_changed = changed;
         self.paint.keep.or_insert().cycles.rewind_deltas = deltas;
     }

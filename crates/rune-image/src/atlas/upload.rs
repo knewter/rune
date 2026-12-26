@@ -9,6 +9,13 @@ use crate::slots::Slot;
 use crate::{Decoded, GpuOnlyImage};
 
 impl Held {
+    /// Returns the exact `(pixels_id, generation)` pinned when this token was placed.
+    #[doc(hidden)]
+    #[inline]
+    pub fn signature(&self) -> (u64, u64) {
+        (self.id, self.generation)
+    }
+
     /// Advances this token's recorded generation after an in-place same-slot level-0 refresh so
     /// subsequent `PaintKeep` passes continue to hit cleanly.
     #[doc(hidden)]
@@ -94,6 +101,7 @@ impl ImageAtlas {
     #[cold]
     #[inline(never)]
     pub(super) fn drop_impl(&mut self) {
+        self.clear_gpu_pins();
         crate::residency::unregister_atlas(self.atlas_id, self.budget_scope(), false);
         for (_, track) in self.starts.drain() {
             track.trim();
@@ -783,6 +791,7 @@ impl ImageAtlas {
                 page.bump_content_gen();
             }
         }
+        self.gpu_pins.clear_all_awaiting_replacements();
         Self::notify_gpu_only_reloads(reloads);
     }
 }

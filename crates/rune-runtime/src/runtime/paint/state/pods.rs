@@ -22,6 +22,67 @@ pub enum NodeImage {
     Unkeepable,
 }
 
+/// Still `Pixels` captured while painting the currently open `El::cache` layer.
+#[derive(Clone, Default)]
+#[doc(hidden)]
+pub struct ActiveCachePixels {
+    pub active: bool,
+    pub unready: bool,
+    pub pixels: Vec<(crate::pixels::Pixels, u64)>,
+    pub index: HashMap<u64, usize>,
+}
+
+impl ActiveCachePixels {
+    #[inline]
+    pub fn begin(&mut self) {
+        self.active = true;
+        self.unready = false;
+        self.pixels.clear();
+        self.index.clear();
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.active = false;
+        self.unready = false;
+        self.pixels.clear();
+        self.index.clear();
+    }
+
+    #[inline]
+    pub fn record(&mut self, pixels: &crate::pixels::Pixels, id: u64, generation: u64) {
+        if self.index.is_empty() && self.pixels.len() < 16 {
+            if let Some(&(_, prev)) = self.pixels.iter().find(|(p, _)| p.id() == id) {
+                if prev != generation { self.unready = true; }
+                return;
+            }
+            self.pixels.push((pixels.clone(), generation));
+            return;
+        }
+        if self.index.is_empty() {
+            self.index.reserve(self.pixels.len().saturating_add(16));
+            for (i, (p, _)) in self.pixels.iter().enumerate() {
+                self.index.insert(p.id(), i);
+            }
+        }
+        if let Some(&pos) = self.index.get(&id) {
+            if self.pixels[pos].1 != generation { self.unready = true; }
+        } else {
+            self.index.insert(id, self.pixels.len());
+            self.pixels.push((pixels.clone(), generation));
+        }
+    }
+
+    #[inline]
+    pub fn take(&mut self) -> (Vec<(crate::pixels::Pixels, u64)>, bool) {
+        self.active = false;
+        self.index.clear();
+        let unready = std::mem::take(&mut self.unready);
+        let pixels = if self.pixels.is_empty() { Vec::new() } else { std::mem::take(&mut self.pixels) };
+        (pixels, unready)
+    }
+}
+
 /// Frame-continuation marker returned when scale settling or pixel snapping needs another paint.
 #[derive(Clone, Copy)]
 #[doc(hidden)]
@@ -95,9 +156,6 @@ pub struct CaDotCandidate {
     /// at `>= after_instance`.
     #[doc(hidden)]
     pub after_instance: usize,
-    /// Eligible retained layers already captured before this candidate during `build()`.
-    #[doc(hidden)]
-    pub retained_slot: usize,
     #[doc(hidden)]
     pub rect: [f32; 4],
     #[doc(hidden)]
@@ -204,7 +262,6 @@ pub struct CaCaretCandidate {
     #[doc(hidden)] pub ca_seq: u32,
     #[doc(hidden)] pub ordinal: u16,
     #[doc(hidden)] pub after_instance: usize,
-    #[doc(hidden)] pub retained_slot: usize,
     #[doc(hidden)] pub rect: [f32; 4],
     #[doc(hidden)] pub visible_edges: [f32; 4],
     #[doc(hidden)] pub clip: [f32; 4],

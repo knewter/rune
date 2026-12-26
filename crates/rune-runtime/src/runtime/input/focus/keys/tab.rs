@@ -293,10 +293,9 @@ impl RuntimeCore {
                 }
             }
             (None, Some(k), _) if shift => {
-                let key = tab_sort_key(&self.tree.nodes, k);
                 match order
                     .iter()
-                    .rposition(|&j| tab_sort_key(&self.tree.nodes, j) < key)
+                    .rposition(|&j| super::super::cmp_tab_order(&self.tree, j, k) == std::cmp::Ordering::Less)
                 {
                     Some(pos) => Some(pos),
                     None if exit_at_boundary => None,
@@ -304,10 +303,9 @@ impl RuntimeCore {
                 }
             }
             (None, Some(k), _) => {
-                let key = tab_sort_key(&self.tree.nodes, k);
                 match order
                     .iter()
-                    .position(|&j| tab_sort_key(&self.tree.nodes, j) > key)
+                    .position(|&j| super::super::cmp_tab_order(&self.tree, j, k) == std::cmp::Ordering::Greater)
                 {
                     Some(pos) => Some(pos),
                     None if exit_at_boundary => None,
@@ -316,7 +314,7 @@ impl RuntimeCore {
             }
             (None, None, Some(key)) if shift => match order
                 .iter()
-                .rposition(|&j| tab_sort_key(&self.tree.nodes, j) < key)
+                .rposition(|&j| key.follows(&self.tree, j))
             {
                 Some(pos) => Some(pos),
                 None if exit_at_boundary => None,
@@ -324,7 +322,7 @@ impl RuntimeCore {
             },
             (None, None, Some(key)) => match order
                 .iter()
-                .position(|&j| tab_sort_key(&self.tree.nodes, j) >= key)
+                .position(|&j| !key.follows(&self.tree, j))
             {
                 Some(pos) => Some(pos),
                 None if exit_at_boundary => None,
@@ -367,7 +365,7 @@ impl RuntimeCore {
         let target_is_shared_input = target_is_input && !self.is_node_local_only(target);
         let (input_focus_changed, shared_input_focus_changed) = if let Some(host) = self
             .caret_row_stops_host_of(target)
-            .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l)))
+            .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree, h, l)))
         {
             self.enter_caret_row_stops_host(app, host, shift, &tab_ctx, tx);
             let (after_is_input, after_is_shared_input) = match self.focused_index() {
@@ -439,7 +437,7 @@ impl RuntimeCore {
         tx.local_only = true;
         if let Some(host) = self
             .caret_row_stops_host_of(target)
-            .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l)))
+            .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree, h, l)))
         {
             self.enter_caret_row_stops_host(app, host, backward, &tab_ctx, &mut tx);
         } else {
@@ -567,7 +565,7 @@ impl RuntimeCore {
         tx.local_only = true;
         if let Some(caret_host) = self
             .caret_row_stops_host_of(target)
-            .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l)))
+            .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree, h, l)))
         {
             self.enter_caret_row_stops_host(app, caret_host, back, &tab_ctx, &mut tx);
         } else {
@@ -590,28 +588,51 @@ impl RuntimeCore {
         })
     }
 
+    /// Resolves a `TabFilterCtx::trap_modal_path` to its live or active-modal node index.
+    ///
+    /// An outer modal stays active in `modal_scope.layers` even when a nested modal scoped to it
+    /// removes the outer root from `modal_scope.members` (causing `live` to return `None`), so
+    /// falling back to an active, mounted, visible, non-inert, non-exiting layer keeps Tab trapped
+    /// inside the modal's `own` surface.
+    pub(crate) fn trap_modal_node(&self, path: &str) -> Option<usize> {
+        self.tree.find_path(path, |i| {
+            !self.subtree_exiting(i)
+                && (self.allowed(i)
+                    || (self.is_active_modal(i)
+                        && !self.tree.node(i).hidden()
+                        && !self.tree.node(i).inert()
+                        && !self.subtree_unmounted(i)))
+        })
+    }
+
     /// Tab stops filtered by the active modal trap, key layer, and keyboard navigation policy.
     #[doc(hidden)] pub fn filtered_tab_order(
         &self,
         ctx: &crate::runtime::selectable::caret_browse::TabFilterCtx,
     ) -> Vec<usize> {
-        let mut order = self.tab_order();
-        if let Some(mp) = ctx.trap_modal_path.as_deref()
-            && let Some(m) = self.live(mp)
-        {
-            order.retain(|&i| self.modal_own_member(m, i));
-        }
+        let trap_modal = ctx.trap_modal_path.as_deref().and_then(|p| self.trap_modal_node(p));
+        let clamp_scope = if let Some(sp) = ctx.clamp_scope_path.as_deref() {
+            let Some(scope) = self.clamp_scope_node(sp) else {
+                return Vec::new();
+            };
+            Some(scope)
+        } else {
+            None
+        };
+        let (mut order, clamp_applied) = if let Some(m) = trap_modal {
+            (self.tab_order_in_modal(m), false)
+        } else if let Some(scope) = clamp_scope {
+            (self.tab_order_in_subtree(scope, false), true)
+        } else {
+            (self.tab_order(), false)
+        };
         if let Some(lp) = ctx.layer_scope_path.as_deref()
             && let Some(layer) = self.live(lp)
         {
-            order.retain(|&i| path_inside(&self.tree.nodes, i, layer));
+            order.retain(|&i| path_inside(&self.tree, i, layer));
         }
-        if let Some(sp) = ctx.clamp_scope_path.as_deref() {
-            if let Some(scope) = self.clamp_scope_node(sp) {
-                order.retain(|&i| i != scope && self.tree.contains_descendant(scope, i));
-            } else {
-                order.clear();
-            }
+        if let Some(scope) = clamp_scope && !clamp_applied {
+            order.retain(|&i| i != scope && self.tree.contains_descendant(scope, i));
         }
         if !self.kbd.tab_visits_all() && !ctx.option_tab {
             order.retain(|&i| self.tab_mode_admits(i, ctx.option_tab));

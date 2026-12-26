@@ -57,9 +57,8 @@ impl RuntimeCore {
         horizontal: bool,
     ) -> crate::OverscrollBehavior {
         self.tree
-            .node_index
-            .get(&id)
-            .map_or(crate::OverscrollBehavior::Auto, |&i| {
+            .slot_of_id(id)
+            .map_or(crate::OverscrollBehavior::Auto, |i| {
                 self.node_overscroll(i, horizontal)
             })
     }
@@ -160,9 +159,7 @@ impl RuntimeCore {
             let scope = &self.tree.node(a).path;
             if let Some(i) = self
                 .tree
-                .nodes
-                .iter()
-                .position(|n| n.named(key) && within(&n.path, scope))
+                .find_slot(|n| n.named(key) && within(&n.path, scope))
             {
                 return (!self.subtree_exiting(i) && self.allowed(i)).then_some(i);
             }
@@ -295,9 +292,8 @@ impl RuntimeCore {
             .wheel_vertical_run(now, ev.x, ev.y, ev.dy, ev.mods, false)
             .is_some_and(|id| {
                 self.tree
-                    .node_index
-                    .get(&id)
-                    .is_some_and(|&i| self.is_scroll_viewport(i, false))
+                    .slot_of_id(id)
+                    .is_some_and(|i| self.is_scroll_viewport(i, false))
             })
         {
             return None;
@@ -495,28 +491,11 @@ impl RuntimeCore {
             crate::runtime::hooks::paint::snap_rigid_y(&mut self.paint, id);
         }
         log_event!(self, "wheel {dy:.1}");
-        let new_offset = self
-            .scroll
-            .scrolls
-            .get(&id)
-            .map_or(rune_motion::Vec2::ZERO, |s| {
-                rune_motion::Vec2::new(s.x.offset as f32, s.offset as f32)
-            });
         if moved {
             self.scroll_cancels_press(id);
         }
         self.scroll
             .ran_wheel_vertical(id, now, x, y, dy, mods, phased, moved, held);
-        if self.paint.has_active_retained_layers() {
-            let _ = self.route_wheel_to_retained_pose(
-                id,
-                new_offset,
-                rune_motion::Vec2::new(0.0, -dy),
-                moved,
-            );
-        } else if moved && self.paint.has_presenter() {
-            self.request_lazy_pose_arm_for_passthrough_wheel(id);
-        }
     }
 
     fn stick_bottom_rearm_target(
@@ -532,7 +511,7 @@ impl RuntimeCore {
         let id = self.scroll_in_chain(at, false, |_, st| {
             st.let_down && !st.pinned() && st.offset >= st.max - 0.5
         })?;
-        let &i = self.tree.node_index.get(&id)?;
+        let i = self.tree.slot_of_id(id)?;
         self.tree.node(i).scroll.is_some_and(|s| s.stick_bottom).then_some((id, i))
     }
 
@@ -547,7 +526,7 @@ impl RuntimeCore {
         start: crate::runtime::gesture_dispatch::WheelStart,
     ) -> bool {
         if let Some(id) = self.scroll_at_axis_from(x, y, false, start) {
-            let path = self.tree.node_index.get(&id).map(|&i| self.tree.node(i).path.as_str());
+            let path = self.tree.slot_of_id(id).map(|i| self.tree.node(i).path.as_str());
             if self.scroll.requests.has_reveal_for_viewport(id, path) {
                 return true;
             }
@@ -614,9 +593,8 @@ impl RuntimeCore {
             .wheel_vertical_run(now, x, y, dy, mods, phased)
             .filter(|id| {
                 self.tree
-                    .node_index
-                    .get(id)
-                    .is_some_and(|&i| self.is_scroll_viewport(i, false))
+                    .slot_of_id(*id)
+                    .is_some_and(|i| self.is_scroll_viewport(i, false))
             });
         let picked = held
             .map(|id| (id, true))
@@ -629,9 +607,8 @@ impl RuntimeCore {
         if !held { self.clear_blocked_wheel_snaps(x, y, false, start, Some(id), f64::from(dy), false); }
         let stick = self
             .tree
-            .node_index
-            .get(&id)
-            .and_then(|&i| self.tree.node(i).scroll)
+            .slot_of_id(id)
+            .and_then(|i| self.tree.node(i).scroll)
             .is_some_and(|s| s.stick_bottom);
         Some(WheelPick {
             now,
@@ -738,7 +715,7 @@ impl RuntimeCore {
         if offset_bad { st.offset = base; curve = scroll_wheel::WheelEase::still(base, curve_cfg); }
         let next = base - f64::from(dy);
         let raw_to = if next.is_finite() { next.clamp(0.0, max) } else { base };
-        let to = self.tree.node_index.get(&id).copied()
+        let to = self.tree.slot_of_id(id)
             .map_or(raw_to, |vi| self.snap_wheel_notch_target(vi, id, false, base, -f64::from(dy), max, ticks, now));
         let track_hand = self.tracks_hand_scroll_hover();
         let Some(st) = self.scroll.scrolls.get_mut(&id) else {
@@ -765,9 +742,6 @@ impl RuntimeCore {
         }
         self.scroll
             .ran_wheel_vertical(id, now, x, y, dy, mods, phased, moved, held);
-        if self.paint.has_active_retained_layers() || (moved && self.paint.has_presenter()) {
-            let _ = self.route_wheel_notch_to_retained_pose(id, to, moved);
-        }
     }
 
     /// Releases a scroll with `velocity` (points per second, positive moves content down);
@@ -789,20 +763,6 @@ impl RuntimeCore {
             && let Some(st) = self.scroll.scrolls.get_mut(&id)
         {
             st.mode = st.mode.to_momentum(-velocity);
-        }
-        if velocity != 0.0
-            && let Some(bridge) = self.paint.present.as_deref_mut()
-            && bridge
-                .pose_state()
-                .armed_or_pending()
-                .is_some_and(|armed| armed.root_node != id)
-        {
-            bridge.clear_lazy_pose_arm();
-            let _ = bridge.invalidate_pose(
-                crate::present::PoseRejectReason::ScrollChainHandoff,
-                None,
-                rune_motion::Vec2::ZERO,
-            );
         }
         if velocity != 0.0 && self.tracks_hand_scroll_hover() {
             let now = self.now_clock();

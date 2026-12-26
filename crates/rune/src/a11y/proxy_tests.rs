@@ -379,21 +379,21 @@ fn a11y_clip_clips_nodes_text_runs_links_grid_nested_disjoint_and_live_pan() {
     assert_eq!(mirror.by_key("left").unwrap().1.bounds().unwrap().x0, 50.0);
 
     use crate::text::TextLayout::Paragraphs;
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("long")).unwrap();
-    let spec = rt.tree.nodes[i].text().cloned().unwrap();
-    let input = rt.tree.nodes[i].input.clone();
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("long")).unwrap();
+    let spec = rt.tree.node(i).text().cloned().unwrap();
+    let input = rt.tree.node(i).input.clone();
     let Paragraphs(waiting) = rt
         .text
         .layout_text(&spec.as_text_input_with(input.as_deref(), 1.0), true, 1.0, Some(120.0), crate::text::Alignment::Start, None)
     else {
         panic!("expected paragraph layout");
     };
-    rt.core_mut().tree.nodes[i].set_text_layout(Some(Paragraphs(waiting.clone())));
+    rt.core_mut().tree.node_mut(i).set_text_layout(Some(Paragraphs(waiting.clone())));
     mirror.apply(rt.a11y_update().unwrap());
     let (filled, _) =
         rt.text.fill_paragraphs(&waiting, std::time::Duration::ZERO, (0.0, 100.0), f32::INFINITY).unwrap();
     assert!(filled.waiting());
-    rt.core_mut().tree.nodes[i].set_text_layout(Some(Paragraphs(filled)));
+    rt.core_mut().tree.node_mut(i).set_text_layout(Some(Paragraphs(filled)));
     let delta = rt.a11y_update().expect("lazy fill delta");
     assert!(delta.nodes.iter().any(|(_, n)| {
         n.class_name() == Some(super::tree::LINE_CLASS) && n.bounds().is_some_and(|b| b.x0 == 50.0)
@@ -517,7 +517,7 @@ fn a11y_selected_sets_selected_on_selectable_roles_and_buttons_without_focus_gro
     assert_eq!(mirror.by_key("heading").unwrap().1.is_selected(), None);
 
     // Does not mutate focus.selected on runtime nodes.
-    let btn_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap();
+    let btn_node = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("btn")).unwrap();
     assert!(!btn_node.focus.selected);
 
     rt.update(|sel, _| *sel = false);
@@ -810,7 +810,7 @@ fn a11y_actions_delegates_explicit_set_keeps_custom_actions_and_expires_stale() 
     assert!(!rt.a11y_action(&click));
     let nid = super::tree::split_id(stale_id).0;
     let (core, mut app) = rt.split_mut();
-    let path = core.tree.nodes.iter().find(|n| n.id == nid).unwrap().path.clone();
+    let path = core.tree.iter_nodes().find(|n| n.id == nid).unwrap().path.clone();
     assert!(!core.run_a11y(
         &mut app,
         path.to_string(),

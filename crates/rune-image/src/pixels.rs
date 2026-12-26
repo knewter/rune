@@ -154,6 +154,7 @@ pub(crate) struct FrameInner {
     /// Mirror of `frame.on_reload.is_some()`, updated under `frame` so atlas lifecycle passes
     /// identify reloadable GPU-only slots without taking the frame lock.
     pub(crate) has_on_reload: AtomicBool,
+    pub(crate) animated: AtomicBool,
     /// Dedicated wake sources belonging to derived `Pixels::with_animation_control` handles.
     pub(crate) derived: crate::animated::control::DerivedSources,
     /// Off-UI-thread GPU residency slot shared with `Image`'s `State` (unset for raw `Pixels`).
@@ -344,6 +345,7 @@ impl Pixels {
                 ticket: AtomicU64::new(0),
                 gpu_only_released: AtomicBool::new(false),
                 has_on_reload: AtomicBool::new(false),
+                animated: AtomicBool::new(false),
                 derived: crate::animated::control::DerivedSources::default(),
                 gpu: std::sync::OnceLock::new(),
                 image_state: std::sync::OnceLock::new(),
@@ -407,6 +409,7 @@ impl Pixels {
             ticket: AtomicU64::new(0),
             gpu_only_released: AtomicBool::new(false),
             has_on_reload: AtomicBool::new(false),
+            animated: AtomicBool::new(false),
             derived: crate::animated::control::DerivedSources::default(),
             gpu: std::sync::OnceLock::new(),
             image_state: std::sync::OnceLock::new(),
@@ -503,6 +506,16 @@ impl Pixels {
     pub fn take_reload_requested(&self) -> bool {
         let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::replace(&mut frame.reload_requested, false)
+    }
+
+    /// Clears the one-shot reload latch while CPU pixels remain released so a future atlas
+    /// placement or lifecycle pass can invoke [`Pixels::on_reload`] again, without changing
+    /// `generation` or notifying subscribers.
+    pub fn rearm_gpu_only_reload(&self) {
+        let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(frame.data, FrameData::RgbaGpuOnly { bytes: None, .. }) {
+            frame.clear_reload();
+        }
     }
 
     pub(crate) fn from_url(url: Option<Arc<str>>, srcset: Option<Arc<str>>) -> Pixels {

@@ -11,26 +11,25 @@ impl RuntimeCore {
         if scope.is_empty() {
             return None;
         }
-        let nodes = &self.tree.nodes;
-        let len = nodes.len();
+        let len = self.tree.live_len();
         let has_slash = scope.contains('/');
         let live_match = |j: usize| {
-            j < len
-                && !nodes[j].hidden()
-                && !nodes[j].inert()
+            self.tree.is_alive(j)
+                && !self.tree.node(j).hidden()
+                && !self.tree.node(j).inert()
                 && !self.subtree_exiting(j)
                 && !self.subtree_unmounted(j)
-                && matches_scope_key(&nodes[j], scope, has_slash)
+                && matches_scope_key(self.tree.node(j), scope, has_slash)
         };
         let is_exiting = |j: usize| self.subtree_exiting(j);
         let is_unmounted = |j: usize| self.subtree_unmounted(j);
 
         let walk_from = |start: usize| {
-            std::iter::successors(Some(start).filter(|&k| k < len), |&j| {
+            std::iter::successors(Some(start).filter(|&k| self.tree.is_alive(k)), |&j| {
                 crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
-                    .or_else(|| nodes.get(j)?.parent())
-                    .or_else(|| portal_owner_in(nodes, j, &is_exiting, &is_unmounted))
-                    .filter(|&p| p < len)
+                    .or_else(|| self.tree.parent_of(j))
+                    .or_else(|| portal_owner_in(&self.tree, j, &is_exiting, &is_unmounted))
+                    .filter(|&p| self.tree.is_alive(p))
             })
             .take(len)
             .find(|&j| live_match(j) && self.allowed(j))
@@ -143,7 +142,7 @@ impl RuntimeCore {
             && self.caret_row_stops_host_of(fi).is_some_and(|h| {
                 h != scope
                     && self.tree.contains_descendant(scope, h)
-                    && layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l))
+                    && layer_scope.is_none_or(|l| path_inside(&self.tree, h, l))
             })
         {
             let before_is_input = self.tree.node(fi).input.is_some();
@@ -220,24 +219,18 @@ impl RuntimeCore {
         let next = match (current, strict_from, virtual_key) {
             (Some(i), _, _) if backward => i.checked_sub(1),
             (Some(i), _, _) => (i + 1 < order.len()).then_some(i + 1),
-            (None, Some(k), _) if backward => {
-                let key = tab_sort_key(&self.tree.nodes, k);
-                order
-                    .iter()
-                    .rposition(|&j| tab_sort_key(&self.tree.nodes, j) < key)
-            }
-            (None, Some(k), _) => {
-                let key = tab_sort_key(&self.tree.nodes, k);
-                order
-                    .iter()
-                    .position(|&j| tab_sort_key(&self.tree.nodes, j) > key)
-            }
+            (None, Some(k), _) if backward => order
+                .iter()
+                .rposition(|&j| super::super::cmp_tab_order(&self.tree, j, k) == std::cmp::Ordering::Less),
+            (None, Some(k), _) => order
+                .iter()
+                .position(|&j| super::super::cmp_tab_order(&self.tree, j, k) == std::cmp::Ordering::Greater),
             (None, None, Some(key)) if backward => order
                 .iter()
-                .rposition(|&j| tab_sort_key(&self.tree.nodes, j) < key),
+                .rposition(|&j| key.follows(&self.tree, j)),
             (None, None, Some(key)) => order
                 .iter()
-                .position(|&j| tab_sort_key(&self.tree.nodes, j) >= key),
+                .position(|&j| !key.follows(&self.tree, j)),
             (None, None, None) if backward => Some(order.len() - 1),
             (None, None, None) => Some(0),
         };
@@ -264,7 +257,7 @@ impl RuntimeCore {
         let cb_changed = if let Some(host) = self.caret_row_stops_host_of(target).filter(|&h| {
             h != scope
                 && self.tree.contains_descendant(scope, h)
-                && layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l))
+                && layer_scope.is_none_or(|l| path_inside(&self.tree, h, l))
         }) {
             let before_dirty = self.commit.dirty;
             self.commit.dirty = false;

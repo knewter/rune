@@ -41,8 +41,7 @@ impl RuntimeCore {
         self.tree.node_is_secure(i)
             || self
                 .tree
-                .nodes
-                .get(i)
+                .get_node(i)
                 .is_some_and(|n| n.text().is_some_and(|t| t.redacted))
     }
 
@@ -54,7 +53,8 @@ impl RuntimeCore {
         if node.input.is_some() || self.node_disabled(i) || self.is_selection_menu_blocked(i) {
             return None;
         }
-        for j in crate::runtime::input::focus::ancestor_indices(&self.tree.nodes, Some(i)) {
+        let len = self.tree.live_len();
+        for j in std::iter::successors(Some(i).filter(|&k| self.tree.is_alive(k)), |&p| self.tree.parent_of(p).filter(|&q| self.tree.is_alive(q))).take(len) {
             if self.subtree_exiting(j) || !self.allowed(j) {
                 break;
             }

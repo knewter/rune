@@ -128,8 +128,7 @@ fn assert_scroll_and_hits_parity<S: 'static>(
 pub(super) fn node_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a crate::runtime::types::Node {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
@@ -286,8 +285,8 @@ fn definite_height_wrapped_2k_list_parity_resize_scroll_and_deferred_text() {
         assert!(title.deferred_offscreen());
         // Outer row geometry itself remains bit-exact!
         let k = format!("row-{i}");
-        let ci = culled.tree.nodes.iter().position(|n| n.key.as_deref() == Some(k.as_str())).unwrap();
-        let ri = reference.tree.nodes.iter().position(|n| n.key.as_deref() == Some(k.as_str())).unwrap();
+        let ci = culled.tree.find_slot(|n| n.key.as_deref() == Some(k.as_str())).unwrap();
+        let ri = reference.tree.find_slot(|n| n.key.as_deref() == Some(k.as_str())).unwrap();
         assert_eq!(
             culled.node_target(ci).map(f32::to_bits),
             reference.node_target(ri).map(f32::to_bits)
@@ -404,6 +403,8 @@ fn definite_height_wrapped_2k_list_parity_resize_scroll_and_deferred_text() {
 
 #[test]
 fn direct_scroll_children_definite_height_culls_and_matches_unculled() {
+    // Keep paint culling inside the 0.30 * vp_h mandatory band so a 2 ms outward-overscan yield cannot lag spatial `cull_local_rect` (0.50 * vp_h + 2 px).
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let state = ListState {
         count: 500,
         tick: 0,
@@ -526,16 +527,12 @@ fn a11y_activation_materializes_all_deferred_rows() {
     let idx_c = culled
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("title-290"))
+        .find_slot(|n| n.key.as_deref() == Some("title-290"))
         .expect("culled title-290");
     let idx_r = reference
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("title-290"))
+        .find_slot(|n| n.key.as_deref() == Some("title-290"))
         .expect("ref title-290");
     let c_drawn = culled.core().paint.drawn[idx_c];
     let r_drawn = reference.core().paint.drawn[idx_r];
@@ -732,8 +729,8 @@ fn fractional_vertical_margin_matches_taffy_zero_ulp() {
     for i in 0..300 {
         let k = format!("row-{i}");
         assert_eq!(
-            culled.node_target(culled.tree.nodes.iter().position(|n| n.key.as_deref() == Some(k.as_str())).unwrap()).map(f32::to_bits),
-            reference.node_target(reference.tree.nodes.iter().position(|n| n.key.as_deref() == Some(k.as_str())).unwrap()).map(f32::to_bits),
+            culled.node_target(culled.tree.find_slot(|n| n.key.as_deref() == Some(k.as_str())).unwrap()).map(f32::to_bits),
+            reference.node_target(reference.tree.find_slot(|n| n.key.as_deref() == Some(k.as_str())).unwrap()).map(f32::to_bits),
             "row {i} target must be 0-ULP bit-identical to Taffy"
         );
     }
@@ -908,6 +905,8 @@ fn offscreen_highlight_reveal_materializes_and_scrolls_into_view() {
         )
     }
 
+    // Keep paint culling inside the 0.30 * vp_h mandatory band so a 2 ms outward-overscan yield cannot lag spatial `cull_local_rect` (0.50 * vp_h + 2 px).
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let mut culled = Runtime::new((), hl_view, (960.0, 600.0), Env::new(true, 2.0));
     let mut reference = Runtime::new((), hl_view, (960.0, 600.0), Env::new(true, 2.0));
     reference

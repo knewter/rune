@@ -9,18 +9,18 @@ use crate::{
 const DT: f64 = 1.0 / 60.0;
 
 fn assert_layout_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, label: &str) {
-    let iso_nodes = &rt_iso.core().tree.nodes;
-    let full_nodes = &rt_full.core().tree.nodes;
+    let iso_tree = &rt_iso.core().tree;
+    let full_tree = &rt_full.core().tree;
     assert_eq!(
-        iso_nodes.len(),
-        full_nodes.len(),
+        iso_tree.live_len(),
+        full_tree.live_len(),
         "{label}: node count mismatch ({} vs {})",
-        iso_nodes.len(),
-        full_nodes.len()
+        iso_tree.live_len(),
+        full_tree.live_len()
     );
-    for (i, (a, b)) in iso_nodes.iter().zip(full_nodes.iter()).enumerate() {
+    for (i, ((ia, a), (ib, b))) in iso_tree.walk_nodes().zip(full_tree.walk_nodes()).enumerate() {
         assert_eq!(a.path.as_str(), b.path.as_str(), "{label}: path mismatch at node {i}");
-        let (la, lb) = (rt_iso.node_local(i), rt_full.node_local(i));
+        let (la, lb) = (rt_iso.node_local(ia), rt_full.node_local(ib));
         assert_eq!(
             [la.x.to_bits(), la.y.to_bits(), la.w.to_bits(), la.h.to_bits()],
             [lb.x.to_bits(), lb.y.to_bits(), lb.w.to_bits(), lb.h.to_bits()],
@@ -29,7 +29,7 @@ fn assert_layout_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, l
             la,
             lb,
         );
-        let (ta, tb) = (rt_iso.node_target(i), rt_full.node_target(i));
+        let (ta, tb) = (rt_iso.node_target(ia), rt_full.node_target(ib));
         assert_eq!(
             ta.map(f32::to_bits),
             tb.map(f32::to_bits),
@@ -162,7 +162,7 @@ fn definite_size_retained_splice_uses_subtree_layout_and_matches_root_solve_bit_
 
     let (mut rt_iso, views_iso) = make();
     let (mut rt_full, _) = make();
-    assert!(rt_iso.core().tree.nodes.len() > 1000, "test view must exceed 1,000 nodes");
+    assert!(rt_iso.core().tree.live_len() > 1000, "test view must exceed 1,000 nodes");
     assert_layout_parity(&rt_iso, &rt_full, "initial");
 
     for phase in [1u8, 2, 0] {
@@ -186,7 +186,7 @@ fn definite_size_retained_splice_uses_subtree_layout_and_matches_root_solve_bit_
             assert!(
                 last_computed > 0 && last_computed <= 24,
                 "phase {phase}: expected subtree-bounded last_computed_nodes, got {last_computed} of {}",
-                rt_iso.core().tree.nodes.len()
+                rt_iso.core().tree.live_len()
             );
             assert_eq!(
                 rt_iso.stats.layout_nodes, last_computed,
@@ -301,7 +301,7 @@ fn multiple_definite_retained_regions_including_rtl_splice_via_subtree_layout() 
             rt_iso.stats.layout_nodes > 0 && rt_iso.stats.layout_nodes <= 32,
             "expected two small subtrees solved, got {} of {}",
             rt_iso.stats.layout_nodes,
-            rt_iso.core().tree.nodes.len()
+            rt_iso.core().tree.live_len()
         );
         assert!(
             rt_iso.core().commit.layout.last_computed_nodes() <= 16,
@@ -390,7 +390,7 @@ fn non_definite_percentage_and_shrink_containers_fall_back_to_root_solve_safely(
         if expect_subtree && rt_iso.core().commit.layout.supports_subtree_layout() {
             assert!(rt_iso.stats.layout_nodes > 0 && rt_iso.stats.layout_nodes <= 16, "{label}: expected subtree solve, got {}", rt_iso.stats.layout_nodes);
         } else {
-            assert_eq!(rt_iso.stats.layout_nodes, rt_iso.core().tree.nodes.len(), "{label}: container must run full root solve");
+            assert_eq!(rt_iso.stats.layout_nodes, rt_iso.core().tree.live_len(), "{label}: container must run full root solve");
         }
         if expect_fallback {
             assert_eq!(
@@ -464,7 +464,7 @@ fn baseline_ancestor_and_external_above_span_y_aspect_fit_fall_back_to_root_solv
         });
         rt_iso.frame(DT);
         rt_full.frame(DT);
-        assert_eq!(rt_iso.stats.layout_nodes, rt_iso.core().tree.nodes.len());
+        assert_eq!(rt_iso.stats.layout_nodes, rt_iso.core().tree.live_len());
         assert_layout_parity(&rt_iso, &rt_full, "items_baseline ancestor");
     }
 
@@ -544,7 +544,7 @@ fn baseline_ancestor_and_external_above_span_y_aspect_fit_fall_back_to_root_solv
         rt_full.frame(DT);
         assert_eq!(
             rt_iso.stats.layout_nodes,
-            rt_iso.core().tree.nodes.len(),
+            rt_iso.core().tree.live_len(),
             "{label}: external layout dependency must fall back to root solve"
         );
         assert_layout_parity(&rt_iso, &rt_full, label);
@@ -835,10 +835,10 @@ fn focused_input_retained_region_falls_back_on_wrap_growth_secure_and_focus_chan
 
 fn assert_node_index_exact<S: 'static>(rt: &Runtime<S>, label: &str) {
     let tree = &rt.core().tree;
-    assert_eq!(tree.node_index.len(), tree.nodes.len(), "{label}: node_index len mismatch");
-    assert!(tree.node_index.is_synced_len(tree.nodes.len()), "{label}: node_index must be synced");
-    for (i, n) in tree.nodes.iter().enumerate() {
-        assert_eq!(tree.node_index.get(&n.id).copied(), Some(i), "{label}: mismatch at {i}");
+    assert_eq!(tree.node_index.len(), tree.live_len(), "{label}: node_index len mismatch");
+    assert!(tree.node_index.is_synced_len(tree.live_len()), "{label}: node_index must be synced");
+    for (i, n) in tree.walk_nodes() {
+        assert_eq!(tree.slot_of_id(n.id), Some(i), "{label}: mismatch at {i}");
     }
 }
 
@@ -912,7 +912,7 @@ fn retained_splice_keeps_node_index_exact_across_same_size_grow_shrink_and_fallb
     let (mut rt_iso, views_iso) = make();
     let (mut rt_full, _) = make();
     let id_of = |rt: &Runtime<State>, k: &str| {
-        rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id
+        rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(k)).unwrap().id
     };
     let (a1_id, a2_id, b1_id, b2_id, b3_id, f2_id) = (
         id_of(&rt_iso, "a1"),

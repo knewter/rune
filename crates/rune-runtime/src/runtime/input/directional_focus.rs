@@ -100,7 +100,7 @@ impl RuntimeCore {
     /// drawn bounds (reflecting active scroll offsets and transforms) when available, falling
     /// back to laid-out target bounds before the first paint.
     #[doc(hidden)] pub fn directional_box(&self, i: usize) -> Option<[f32; 4]> {
-        if self.tree.built && self.paint.drawn.len() == self.tree.nodes.len() {
+        if self.tree.built && self.paint.drawn.len() == self.tree.slot_cap() {
             let d = self.paint.drawn[i];
             if d[2] > 0.0 && d[3] > 0.0 {
                 return Some(self.offset_rect_for_presented(i, [d[0], d[1], d[0] + d[2], d[1] + d[3]]));
@@ -115,7 +115,7 @@ impl RuntimeCore {
         if !(t[2] > t[0] && t[3] > t[1]) {
             return None;
         }
-        let [sx, sy] = scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, i);
+        let [sx, sy] = crate::runtime::motion::tracks::scrolling::scrolled_delta_f64_tree(&self.tree, &self.scroll.scrolls, &self.commit.virtuals, i);
         Some([
             (f64::from(t[0]) + sx) as f32,
             (f64::from(t[1]) + sy) as f32,
@@ -279,9 +279,8 @@ impl RuntimeCore {
     ) -> bool {
         let Some(dir) = FocusDir::from_key(&ev.key) else { return false };
         let trap_modal = self.modal_tab_scope();
-        let nodes = &self.tree.nodes;
         let in_directional_scope = |j: usize| -> bool {
-            let mut anc = nodes[j].parent();
+            let mut anc = self.tree.parent_of(j);
             while let Some(scope) = anc {
                 if !self.allowed(scope)
                     || self.subtree_exiting(scope)
@@ -289,34 +288,44 @@ impl RuntimeCore {
                 {
                     return false;
                 }
-                if nodes[scope].focus.directional {
+                if self.tree.node(scope).focus.directional {
                     return true;
                 }
                 if self.is_active_modal(scope) {
                     return false;
                 }
-                anc = nodes[scope].parent();
+                anc = self.tree.parent_of(scope);
             }
             false
         };
         let mut first: Option<usize> = None;
         let mut last: Option<usize> = None;
         let mut autofocus: Option<usize> = None;
-        for j in self.tree.walk_present() {
+        let mut visit = |j: usize| {
             if !self.can_focus(j)
                 || trap_modal.is_some_and(|m| !self.modal_own_member(m, j))
                 || layer_scope.is_some_and(|l| !self.node_inside_layer(j, l))
                 || self.directional_box(j).is_none()
                 || !in_directional_scope(j)
             {
-                continue;
+                return;
             }
             if first.is_none() {
                 first = Some(j);
             }
             last = Some(j);
-            if autofocus.is_none() && nodes[j].focus.autofocus {
+            if autofocus.is_none() && self.tree.node(j).focus.autofocus {
                 autofocus = Some(j);
+            }
+        };
+        if let Some(m) = trap_modal {
+            let _: Option<std::convert::Infallible> = self.for_each_modal_own_present(m, |j| {
+                visit(j);
+                std::ops::ControlFlow::Continue(())
+            });
+        } else {
+            for j in self.tree.walk_present() {
+                visit(j);
             }
         }
         let target = autofocus.or(if dir.is_forward() { first } else { last });

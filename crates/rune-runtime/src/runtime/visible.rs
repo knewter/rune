@@ -3,6 +3,7 @@
 //! read where each frame drew the element, after scroll viewports, ancestor clips, effective
 //! opacity, and a web page's own scroll (`App::web_document`).
 use super::*;
+use crate::runtime::layout_read::reports::coalesce::{ObserverBatch, ObserverScope};
 
 /// Last reported visibility state for an element across frames.
 #[derive(Clone, Copy, Default)]
@@ -366,7 +367,7 @@ impl RuntimeCore {
     ) -> VisibleInput {
         let n = self.tree.node(i);
         let drawn = self.paint.drawn.get(i).map(|&r| self.spatial_offset_xywh(i, r).map(f32::to_bits));
-        let presented = self.scene.presented(n.id).is_some();
+        let presented = self.scene_presented_at(i, n.id).is_some();
         // `meta.static_layer_opaque` caches only commit-invariant `vis.layer_opacity`; animated
         // ancestor `OPACITY` / `PRESENCE_OPACITY` / `live_opacity` still flows through
         // `paint.inh_scratch[i].opacity` every frame.
@@ -466,21 +467,13 @@ impl RuntimeCore {
             }
         }
         if let Some(on) = queue_vis {
-            let path = n.path.clone();
-            self.frame
-                .queue
-                .retain(|a| !matches!(a, Action::Visible(p, _) if *p == path));
-            self.frame.queue.push(Action::Visible(path, on));
+            self.frame.queue.push(Action::Visible(n.path.clone(), on));
             *queued = true;
         }
         if let Some(entry) = queue_int {
-            let path = self.tree.node(i).path.clone();
             self.frame
                 .queue
-                .retain(|a| !matches!(a, Action::Intersection(p, _) if *p == path));
-            self.frame
-                .queue
-                .push(Action::Intersection(path, entry));
+                .push(Action::Intersection(self.tree.node(i).path.clone(), entry));
             *queued = true;
         }
         Some(next)
@@ -538,7 +531,7 @@ impl RuntimeCore {
                 && *cached_sig.get_or_insert_with(|| {
                     layout_read::reports::observer_nodes_sig(
                         &observers.on_visible,
-                        &self.tree.nodes,
+                        &self.tree,
                         self.geom(),
                         false,
                     )
@@ -605,6 +598,11 @@ impl RuntimeCore {
             if exact_tree {
                 #[cfg(any(test, feature = "test-helpers"))]
                 { self.tree.report_gates.visible_passes += 1; }
+                let batch = ObserverBatch::begin(
+                    &self.frame.queue,
+                    self.tree.node_index.is_synced_len(self.tree.live_len()),
+                    ObserverScope::Visible,
+                );
                 let mut queued = false;
                 for &k in &changed {
                     let k = k as usize;
@@ -624,6 +622,7 @@ impl RuntimeCore {
                         None => self.commit.visible_fired_remove(id),
                     }
                 }
+                batch.finish(&mut self.frame.queue);
                 changed.clear();
                 let gate = &mut self.tree.report_gates.visible;
                 gate.meta_nodes_gen = nodes_gen;
@@ -654,6 +653,11 @@ impl RuntimeCore {
         #[cfg(any(test, feature = "test-helpers"))]
         { self.tree.report_gates.visible_passes += 1; }
         let (last, mut seen) = self.commit.take_visible_fired();
+        let batch = ObserverBatch::begin(
+            &self.frame.queue,
+            self.tree.node_index.is_synced_len(self.tree.live_len()),
+            ObserverScope::Visible,
+        );
         let mut queued = false;
         for (&i, &inp) in observers.on_visible.iter().zip(&entries) {
             let id = self.tree.node(i).id;
@@ -664,9 +668,10 @@ impl RuntimeCore {
                 seen.insert(id, next);
             }
         }
+        batch.finish(&mut self.frame.queue);
         self.commit.set_visible_fired(seen, last);
         let observer_sig = cached_sig.unwrap_or_else(|| {
-            layout_read::reports::observer_nodes_sig(&observers.on_visible, &self.tree.nodes, self.geom(), false)
+            layout_read::reports::observer_nodes_sig(&observers.on_visible, &self.tree, self.geom(), false)
         });
         changed.clear();
         let gate = &mut self.tree.report_gates.visible;

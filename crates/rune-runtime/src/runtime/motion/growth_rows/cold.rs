@@ -91,7 +91,7 @@ impl RuntimeCore {
     #[cold] #[inline(never)]
     pub(super) fn fold_lift_clip_top_px_cold(&self, i: usize, r: [f32; 4], k: f32) -> f32 {
         let Some(path) = self.motion.fold_headers.get(&self.tree.node(i).id) else { return r[1] };
-        let Some(&h) = self.tree.path_ids.get(path.as_str()).and_then(|id| self.tree.node_index.get(id)) else {
+        let Some(h) = self.tree.path_ids.get(path.as_str()).and_then(|&id| self.tree.slot_of_id(id)) else {
             return r[1];
         };
         if h == i || !self.tree.contains_descendant(i, h) { return r[1]; }
@@ -104,7 +104,7 @@ impl RuntimeCore {
             && self.tree.has_sticky
             && let Some(sf) = self.scroll.sticky_frame.get(i)
             && sf[0].is_finite()
-            && let Some((crate::el::StickyEdge::Top, st_inset, tail)) = self.scroll.sticky_y_of(&self.tree.nodes, h)
+            && let Some((crate::el::StickyEdge::Top, st_inset, tail)) = self.sticky_y_of(h)
         {
             let hdr_h = (ht[3] - ht[1]).max(0.0);
             let stuck_top = (sf[0] + if tail { st_inset - hdr_h } else { st_inset }) * k;
@@ -124,12 +124,14 @@ impl RuntimeCore {
     #[cold] #[inline(never)]
     pub(super) fn retain_fold_sections_cold(&mut self) {
         self.scroll.fold_sections.retain(|(row, section), _| {
-            self.tree.node_index.contains_key(row) && self.tree.node_index.contains_key(section)
-                && (self.motion.grows.get(row).is_some_and(|g| g.shutting_fold())
-                    || self.tree.node_index.get(row).is_some_and(|&ri| {
-                        let t = self.tree.geom(&self.commit.layout).target(&self.tree.nodes, ri);
+            self.tree.slot_of_id(*row).is_some_and(|ri| {
+                self.tree.slot_of_id(*section).is_some()
+                    && (self.motion.grows.get(row).is_some_and(|g| g.shutting_fold()) || {
+                        let geom = self.tree.geom(&self.commit.layout);
+                        let t = geom.target_of(self.tree.node(ri), geom.origin(ri));
                         self.paint.row_h_at(ri) > (t[3] - t[1]) + 0.5
-                    }))
+                    })
+            })
         });
     }
 
@@ -141,7 +143,7 @@ impl RuntimeCore {
             Vec::new()
         };
         self.motion.fold_headers.retain(|id, _| {
-            self.tree.node_index.contains_key(id)
+            self.tree.slot_of_id(*id).is_some()
                 && (lifted.contains(id) || self.motion.grows.get(id).is_some_and(GrowTrack::has_lift))
         });
     }
@@ -178,8 +180,8 @@ impl RuntimeCore {
                         self.paint.row_phase_pt[ch] += cum_phase;
                         self.paint.row_after_phase_pt[ch] += cum_phase;
                     }
-                    cum_dy -= crate::runtime::commit::apply::compute_nested_growth_deficit(
-                        &self.tree.nodes, self.commit.memo.present_len,
+                    cum_dy -= crate::runtime::commit::apply::compute_nested_growth_deficit_tree(
+                        &self.tree, self.tree.present_count(),
                         self.tree.geom(&self.commit.layout), &self.commit.virtuals,
                         &self.motion, |nid| self.is_exiting(nid), ch,
                     ).0;
@@ -201,8 +203,8 @@ impl RuntimeCore {
             }
             let header = self.motion.fold_headers.get(&self.tree.node(ri).id)
                 .and_then(|p| self.tree.path_ids.get(p.as_str()))
-                .and_then(|id| self.tree.node_index.get(id));
-            if let Some(&h) = header.filter(|&&h| h != ri && (self.tree.is_present(h) || ri_exiting) && self.tree.contains_descendant(ri, h)) {
+                .and_then(|&id| self.tree.slot_of_id(id));
+            if let Some(h) = header.filter(|&h| h != ri && (self.tree.is_present(h) || ri_exiting) && self.tree.contains_descendant(ri, h)) {
                 add_row_dy_if_exact(&mut self.paint, h, lift, f64::from(lift));
             }
         }
@@ -215,7 +217,7 @@ impl RuntimeCore {
     #[cold] #[inline(never)]
     pub(super) fn apply_ride_bottom_cold(&mut self, n_nodes: usize, any_row_unsettled: bool) {
         for i in 0..n_nodes {
-            let Some(ride) = self.tree.node(i).cold.get().and_then(|c| c.ride_bottom) else { continue };
+            let Some(ride) = self.tree.get_node(i).and_then(|n| n.cold.get()).and_then(|c| c.ride_bottom) else { continue };
             let id = self.tree.node(i).id;
             if self.subtree_exiting(i) {
                 if any_row_unsettled && let Some(&frozen) = self.motion.ride_dy.get(&id) {
@@ -239,7 +241,8 @@ impl RuntimeCore {
             while let Some(anc) = cur {
                 if self.tree.node(anc).scroll.is_some() { break; }
                 if is_growth_row_stop(&self.tree, &self.paint, anc) {
-                    let anct = self.tree.geom(&self.commit.layout).target(&self.tree.nodes, anc);
+                    let geom = self.tree.geom(&self.commit.layout);
+                    let anct = geom.target_of(self.tree.node(anc), geom.origin(anc));
                     let layout_h = anct[3] - anct[1];
                     let delta = self.paint.row_h[anc] - layout_h;
                     let RowBottom::Move { min_top_bits } = ride else {
@@ -258,7 +261,7 @@ impl RuntimeCore {
                         self.paint.mark_growth_dirty(i);
                     }
                     if any_row_unsettled {
-                        let local_y = self.tree.geom(&self.commit.layout).target(&self.tree.nodes, i)[1] - anct[1];
+                        let local_y = geom.target_of(self.tree.node(i), geom.origin(i))[1] - anct[1];
                         let deficit = self.nested_growth_height_delta(i);
                         let total_shift64 = ride_bottom_total_shift(
                             self.paint.row_h[anc], layout_h, deficit, local_y, min_top_bits,
@@ -292,7 +295,7 @@ impl RuntimeCore {
         if self.motion.ride_dy.is_empty() { return; }
         let mut ride_dy = std::mem::take(&mut self.motion.ride_dy);
         ride_dy.retain(|&id, &mut dy| {
-            let Some(&i) = self.tree.node_index.get(&id) else { return false };
+            let Some(i) = self.tree.slot_of_id(id) else { return false };
             if self.subtree_exiting(i) {
                 if !keep_live {
                     self.paint.ensure_growth_rows(n_nodes);
@@ -309,8 +312,8 @@ impl RuntimeCore {
     /// Signed height deficit (`layout_h - presented_h`) of nested growth stacks (including
     /// vertical growth-row virtual lists) inside node `root`'s live in-flow subtree.
     fn nested_growth_height_delta(&self, root: usize) -> f32 {
-        crate::runtime::commit::apply::compute_nested_growth_deficit(
-            &self.tree.nodes, self.commit.memo.present_len, self.geom(),
+        crate::runtime::commit::apply::compute_nested_growth_deficit_tree(
+            &self.tree, self.tree.present_count(), self.geom(),
             &self.commit.virtuals, &self.motion, |nid| self.is_exiting(nid), root,
         ).0 as f32
     }
@@ -350,7 +353,7 @@ impl RuntimeCore {
             let combined = if vertical { sum } else { max_cur_h - max_prev_h };
             if combined.abs() <= 1e-9 { 0.0 } else { combined }
         }
-        if self.motion.stacks.is_empty() || root >= self.tree.nodes.len() { return 0.0; }
+        if self.motion.stacks.is_empty() || !self.tree.is_alive(root) { return 0.0; }
         visit(self, root)
     }
 }

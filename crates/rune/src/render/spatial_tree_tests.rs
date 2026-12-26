@@ -1,12 +1,10 @@
 //! Parity and unit tests for EG1-PR3 gated `SpatialTree` flattening, content-local emission,
-//! isolated-layer / overflow spill, and the pure-scroll fast path (`RUNE_SPATIAL_NODES=1`).
+//! isolated-layer / overflow spill, and the pure-scroll fast path.
 
 #![forbid(unsafe_code)]
 
 use rune_runtime::runtime::paint::inh::Inh;
-use rune_runtime::runtime::paint::spatial::{
-    SPATIAL_NODES_ENV, spatial_nodes_enabled, with_spatial_nodes_enabled,
-};
+use rune_runtime::runtime::paint::spatial::{spatial_nodes_enabled, with_spatial_nodes_enabled};
 use rune_runtime::runtime::scroll::nudge::HAND_HOLD;
 
 use rune_paint::MAX_SPATIAL_NODES;
@@ -57,8 +55,7 @@ fn set_scroll(rt: &mut Runtime<()>, key: &str, x: Option<f64>, y: Option<f64>) {
     let id = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing scroll node {key:?}"))
         .id;
@@ -87,10 +84,7 @@ fn vertical_rows_view(_: &(), _: &mut Cx<()>) -> El {
 #[test]
 fn disabled_is_zero_heap_and_inh_stays_32_bytes() {
     assert_eq!(std::mem::size_of::<Inh>(), 32);
-    #[cfg(not(target_arch = "wasm32"))]
-    if rune_core::env::var(SPATIAL_NODES_ENV).is_none() {
-        assert!(spatial_nodes_enabled());
-    }
+    assert!(spatial_nodes_enabled());
     with_spatial_nodes_enabled(false, || {
         assert!(!spatial_nodes_enabled());
         let mut rt = new_rt(vertical_rows_view, (160.0, 100.0), 1.0);
@@ -502,8 +496,8 @@ fn pure_scroll_syncs_sticky_index_and_paint_exact_y() {
             )
     }
     let mut rt = with_spatial_nodes_enabled(true, || new_rt(view, (140.0, 100.0), 1.0));
-    let vp_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
-    let hdr_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("hdr")).unwrap();
+    let vp_id = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
+    let hdr_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("hdr")).unwrap();
     let hits0 = rt.core().paint.spatial.fast_scroll_hits;
 
     with_spatial_nodes_enabled(true, || {
@@ -535,7 +529,7 @@ fn raise_and_above_scope_per_scrollport() {
 
     // 1. Sibling `.raise()` declared before `vp` (lifted to Pass 1 via `layer_paint_order`) keeps
     //    `vp` on `SpatialNode`, increments `fast_scroll_hits`, suppresses overlapping `ScrollBlit`,
-    //    and matches `RUNE_SPATIAL_NODES=0` with 0 pixel diff.
+    //    and matches the test-disabled flat path with 0 pixel diff.
     fn sibling_raise_view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .size(160.0, 100.0)
@@ -698,7 +692,7 @@ fn sticky_in_virtual_row_with_stuck_shadow_uses_spatial_node() {
     };
     let (mut off, mut on) = (init(view, false), init(view, true));
     assert_eq!(on.spatial_nodes().len(), 3);
-    let hdr_idx = on.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("hdr")).unwrap();
+    let hdr_idx = on.core().tree.find_slot(|n| n.key.as_deref() == Some("hdr")).unwrap();
     let (mut full, mut hits) = (on.core().paint.spatial.full_builds, on.core().paint.spatial.fast_scroll_hits);
 
     for (y, rebuild, alpha) in [
@@ -781,7 +775,7 @@ fn spatial_retry_preserves_paint_keep_on_unrelated_subtree() {
             .child(s1.children(rows("a", 0)))
     }
     let mk = |en| with_spatial_nodes_enabled(en, || { let mut r = Runtime::new(false, view, (160.0, 120.0), Env::new(true, 1.0)); r.frame(0.0); r.frame(1.0 / 60.0); r });
-    let idx = |rt: &Runtime<bool>, k| rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap();
+    let idx = |rt: &Runtime<bool>, k| rt.core().tree.find_slot(|n| n.key.as_deref() == Some(k)).unwrap();
     let (mut off, mut on) = (mk(false), mk(true));
     assert_eq!(on.spatial_nodes().len(), 3);
     on.set_paint_keep_copies(true);
@@ -813,7 +807,7 @@ fn pretagged_range_skips_matching_glyphs_and_falls_back_on_mismatch_or_spill() {
         }, (160.0, 120.0), Env::new(true, 1.0));
         r.frame(0.0); r.frame(1.0 / 60.0); r
     });
-    let leaf_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("leaf")).unwrap();
+    let leaf_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("leaf")).unwrap();
     let sc_idx = rt.core().paint.spatial.entries[1].node_idx;
     let core = rt.core_mut();
     let tagged_g = pack_kind_spatial(Kind::Glyph, 1);

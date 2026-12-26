@@ -12,8 +12,10 @@ mod cold;
 #[doc(hidden)] pub use loops::{scene_color, shadow_at_in, shadow_loop_alpha_in};
 #[doc(hidden)] pub use wrap_glide::{DepartingGlide, DepartingGlides, record_departing_glide};
 #[doc(hidden)] pub use scrolling::{
-    SCROLL_DECAY, any_virtual_extent_correction, mark_ancestors, scrolled_delta_f64,
-    virtual_layout_origin_between_in, virtual_omitted_under_in,
+    SCROLL_DECAY, any_virtual_extent_correction, mark_ancestors, mark_ancestors_tree,
+    scrolled_delta_f64, scrolled_delta_f64_tree, virtual_layout_origin_between_in,
+    virtual_layout_origin_between_tree, virtual_omitted_under_in, virtual_omitted_under_path,
+    virtual_omitted_under_tree,
 };
 
 /// One `El::matched` handover recorded during a frame, before the frame's paint pass computes
@@ -503,15 +505,16 @@ pub struct FlightDest {
 
 /// Sum of `prop::OFFSET` (`live_offset` and `El::offset`) across a node's ancestors in `scene`.
 #[inline]
-#[doc(hidden)] pub fn ancestor_scene_offset(nodes: &[Node], scene: &Scene, parent: Option<usize>) -> [f32; 2] {
+#[doc(hidden)] pub fn ancestor_scene_offset_tree(tree: &types::TreeState, scene: &Scene, parent: Option<usize>) -> [f32; 2] {
     let mut off = [0.0f32; 2];
     let mut cur = parent;
     while let Some(pi) = cur {
-        if let Some(o) = scene.get(nodes[pi].id, prop::OFFSET) {
+        let n = tree.node(pi);
+        let o = scene_access::get_offset_or_zero(scene, n.id); if o != rune_motion::Vec2::ZERO {
             off[0] += o.x;
             off[1] += o.y;
         }
-        cur = nodes[pi].parent();
+        cur = n.parent();
     }
     off
 }
@@ -546,11 +549,10 @@ pub struct FlightDest {
 }
 
 impl MotionState {
-
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn flight_inh(
+    #[doc(hidden)] pub fn flight_inh_tree(
         &mut self,
-        nodes: &[Node],
+        tree: &types::TreeState,
         paint: &mut paint_state::PaintState,
         scene: &Scene,
         commit_gen: u64,
@@ -580,7 +582,9 @@ impl MotionState {
             // An ancestor paint layer folds `paint_clip` / `paint_fade` into `clip` / `fade` and
             // resets them, so keep hit-test and paint top fades distinct while falling back cleanly.
             let dest_paint_top = pinh_clips.1[1].max(orig_clip_top);
-            let dest_bottom = self.launches().rise_bottom(node_id, node_parent, nodes, paint, env_scale)
+            let dest_bottom = self
+                .launches()
+                .rise_bottom_tree(node_id, node_parent, tree, paint, env_scale)
                 .unwrap_or_else(|| pinh_clips.1[3].min(dest_clip[3]));
             let orig_hit_top_fade = (pcold.fade[1], pcold.fade_origin[1]);
             let orig_paint_top_fade = if pcold.paint_fade[1] != 0.0
@@ -673,10 +677,10 @@ impl MotionState {
             return None;
         }
         let held = pcold.held;
-        let travel = scene.get(node_id, prop::TRAVEL).map_or([1.0, 1.0], |v| [v.x, v.y]);
+        let travel = scene_access::get_custom(scene, node_id, prop::TRAVEL).map_or([1.0, 1.0], |v| [v.x, v.y]);
         let k_t = (0.5 * (travel[0] + travel[1])).clamp(0.0, 1.0);
         let scale = 1.0 + (held.0 - 1.0) * k_t;
-        let anc_off = ancestor_scene_offset(nodes, scene, node_parent);
+        let anc_off = ancestor_scene_offset_tree(tree, scene, node_parent);
         if lifted {
             cold::settle_lifted(self, cold::LiftedTarget { node_id, node_parent }, paint, cold::LiftedPose { scale, dxy, anchor: [0.0; 2], anchor_to: [0.0; 2] }, cold::InhSlot { inh: pinh, clips: pinh_clips, cold: pcold });
             self.flight_clips_mut().apply(node_id, travel, clip_scale, viewport, live, pinh_clips, pcold);

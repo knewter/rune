@@ -1,6 +1,6 @@
 //! Zero-allocation, text-free layout visitor (`RuntimeCore::visit_layout`).
 
-use super::super::{P_BORDER, RuntimeCore, step_up};
+use super::super::{P_BORDER, RuntimeCore, anchor};
 use super::LayoutNode;
 
 impl RuntimeCore {
@@ -16,8 +16,7 @@ impl RuntimeCore {
     }
 
     fn visit_layout_dyn(&self, f: &mut dyn FnMut(&LayoutNode)) {
-        let nodes = &self.tree.nodes;
-        let limit = nodes.len();
+        let limit = self.tree.live_len();
         let s = self.env.scale;
         let inv_s = if s > 0.0 && s.is_finite() {
             1.0 / s
@@ -36,7 +35,7 @@ impl RuntimeCore {
 
         for i in self.tree.walk_present().chain(self.tree.exiting_slots()) {
             let n = self.tree.node(i);
-            let Some(p) = self.scene.presented(n.id) else {
+            let Some(p) = self.scene_presented_at(i, n.id) else {
                 continue;
             };
             let flight = self
@@ -53,11 +52,7 @@ impl RuntimeCore {
                         p.rect.w,
                         p.rect.h,
                     ];
-                    if self.paint.has_active_retained_layers() {
-                        self.offset_xywh_for_presented(i, fb)
-                    } else {
-                        fb
-                    }
+                    fb
                 }
             };
             let rect = flight.map_or(drawn, |fl| {
@@ -105,13 +100,13 @@ impl RuntimeCore {
                     None => at.map_or(v, |at| self.content_to_window(at, v)),
                 };
                 if j != i
-                    && let Some(st) = self.scroll.scrolls.get(&nodes[j].id)
+                    && let Some(st) = self.scroll.scrolls.get(&self.tree.node(j).id)
                 {
                     let [x, y] = to_window(Some(j), [st.drawn_x, st.drawn.y() as f32]);
                     scrolled = [scrolled[0] + x, scrolled[1] + y];
                 }
-                let cur_id = nodes[j].id;
-                let cur_parent = nodes[j].parent();
+                let cur_id = self.tree.node(j).id;
+                let cur_parent = self.tree.parent_of(j);
                 let fix = self.motion.launches().carried(&self.scene, cur_id);
                 if fix != [0.0; 2] {
                     let k = cur_parent
@@ -121,7 +116,7 @@ impl RuntimeCore {
                 }
                 if lifted.is_none() && self.motion.flying.iter().any(|fl| fl.0 == cur_id) {
                     let is_launch = self.motion.launches().launched(cur_id);
-                    let in_place = nodes[j].vis.flight_in_place && !is_launch;
+                    let in_place = self.tree.node(j).vis.flight_in_place && !is_launch;
                     lifted = Some(
                         cur_parent
                             .and_then(|pi| self.paint.inh_scratch.get(pi))
@@ -142,11 +137,11 @@ impl RuntimeCore {
                 if steps >= limit {
                     break;
                 }
-                let Some(pi) = step_up(nodes, j) else {
+                let Some(pi) = anchor::step_up_tree(&self.tree, j) else {
                     break;
                 };
-                let anc = &nodes[pi];
-                if parent_id.is_none() && self.scene.presented(anc.id).is_some() {
+                let anc = self.tree.node(pi);
+                if parent_id.is_none() && self.scene_presented_at(pi, anc.id).is_some() {
                     parent_id = Some(anc.id.0);
                 }
                 disabled |= anc.a11y.disabled || anc.focus.disabled;

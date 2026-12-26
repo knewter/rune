@@ -20,6 +20,7 @@ fn max_end_sweep(viewport_h: f32) -> f32 {
     (viewport_h * 0.55).min(320.0)
 }
 
+#[cfg(test)]
 #[inline]
 fn find_old_node(old_nodes: &[Node], hint: usize, id: NodeId, old_finder: &mut paint_tracks::Finder) -> Option<usize> {
     if old_nodes.get(hint).is_some_and(|n| n.id == id) { return Some(hint); }
@@ -27,8 +28,40 @@ fn find_old_node(old_nodes: &[Node], hint: usize, id: NodeId, old_finder: &mut p
 }
 
 #[inline]
-fn find_built_id(built_ids: &[NodeId], hint: usize, id: NodeId) -> Option<usize> {
-    if built_ids.get(hint) == Some(&id) { Some(hint) } else { built_ids.iter().position(|&built| built == id) }
+fn find_old_node_in_tree(old: &types::TreeState, hint: usize, id: NodeId, old_finder: &mut paint_tracks::Finder) -> Option<usize> {
+    if old.get_node(hint).is_some_and(|n| n.id == id) { return Some(hint); }
+    old_finder.find_in_tree(old, id)
+}
+
+fn is_preorder_le(tree: &types::TreeState, a: usize, b: usize) -> bool {
+    if a == b { return true; }
+    if !tree.topo_is_synced() { return a <= b; }
+    let n = tree.live_len();
+    let depth = |mut s: usize| -> usize {
+        let mut d = 0usize;
+        while d < n && let Some(p) = tree.parent_of(s).filter(|&p| p != s) { d += 1; s = p; }
+        d
+    };
+    let (da0, db0) = (depth(a), depth(b));
+    let (mut da, mut db, mut ca, mut cb) = (da0, db0, a, b);
+    while da > db { let Some(p) = tree.parent_of(ca) else { return ca <= cb }; ca = p; da -= 1; }
+    while db > da { let Some(p) = tree.parent_of(cb) else { return ca <= cb }; cb = p; db -= 1; }
+    if ca == cb { return da0 <= db0; }
+    for _ in 0..da {
+        let (Some(pa), Some(pb)) = (tree.parent_of(ca), tree.parent_of(cb)) else { break };
+        if pa == pb {
+            let (mut fa, mut fb) = (tree.next_sibling(ca), tree.next_sibling(cb));
+            while let (Some(na), Some(nb)) = (fa, fb) {
+                if na == cb { return true; }
+                if nb == ca { return false; }
+                fa = tree.next_sibling(na);
+                fb = tree.next_sibling(nb);
+            }
+            return fa.is_some();
+        }
+        ca = pa; cb = pb;
+    }
+    ca <= cb
 }
 
 /// Row `j`'s leading in-flow `StickyEdge::Top` header `(node_index, effective_top_inset)`, if no
@@ -67,62 +100,72 @@ fn find_built_id(built_ids: &[NodeId], hint: usize, id: NodeId) -> Option<usize>
     leading.then_some((h, inset))
 }
 
-impl RuntimeCore {
-    /// Row `j` of the commit's `nodes`, a fold shutting to `to` points: how many of its points
-    /// sit above the header held stuck in it, and that header's path, when it keeps no more
-    /// than that header shows.
-    #[doc(hidden)] pub fn fold_hidden_above(&self, nodes: &[Node], geom: types::NodeGeom<'_>, j: usize, to: f32, old_finder: &mut paint_tracks::Finder) -> Option<(f32, String)> {
-        let stuck_matches_nodes = self.tree.built && self.scroll.stuck.len() == self.tree.nodes.len();
-        let stuck_matches_built = !self.tree.built
-            && !self.scroll.stuck.is_empty()
-            && self.tree.built_ids.len() == self.scroll.stuck.len();
-        if !self.scroll.requests.has_keeps() || (!stuck_matches_nodes && !stuck_matches_built) { return None; }
-        let row = &nodes[j].path;
-        let within = |path: &str| path.starts_with(row.as_str()) && path.as_bytes().get(row.len()) == Some(&b'/');
-        let hold = self.scroll.requests.keeps().filter_map(|k| k.hold.as_ref()).find(|h| within(&h.path))?;
-        let mut end = j + 1;
-        while end < nodes.len() && nodes[end].parent().is_some_and(|p| p >= j) { end += 1; }
-        let header = (j + 1..end).find(|&i| nodes[i].path == hold.path)?;
-        let hdr_bot = geom.target(nodes, header)[3];
-        if to > hdr_bot - geom.target(nodes, j)[1] + 0.5 { return None; }
-        // Only the innermost shutting fold owns `header`: when a nested fold is the last child
-        // of an outer fold, both satisfy `to <= header_bottom + 0.5`, so defer to the inner
-        // shutting fold here and let `cut_enclosing_shutting_folds` propagate its single cut up.
-        let inner_fold_owns_header = std::iter::successors(nodes[header].parent(), |&p| nodes[p].parent())
-            .take_while(|&p| p > j)
-            .any(|anc| {
-                nodes[anc].glide.is_some()
-                    && nodes[anc].parent().is_some_and(|stack| {
-                        stack > j
-                            && nodes[stack].growth.is_some()
-                            && !nodes[stack].instant_changes()
-                            && self.commit.virtuals.get(nodes[stack].path.as_str()).is_none_or(|v| v.uses_growth_rows())
-                    })
-                    && {
-                        let at = geom.target(nodes, anc);
-                        let anc_to = at[3] - at[1];
-                        anc_to <= hdr_bot - at[1] + 0.5
-                            && self.motion.grows.get(&nodes[anc].id).is_some_and(|g| {
-                                anc_to < g.target - 1e-4 && g.h > anc_to + 0.01
-                            })
-                    }
-            });
-        if inner_fold_owns_header {
-            return None;
-        }
-        let header_id = nodes[header].id;
-        let was = if stuck_matches_nodes {
-            find_old_node(&self.tree.nodes, header, header_id, old_finder).or_else(|| {
-                (self.tree.built_ids.len() == self.scroll.stuck.len())
-                    .then(|| find_built_id(&self.tree.built_ids, header, header_id))
-                    .flatten()
-            })?
-        } else {
-            find_built_id(&self.tree.built_ids, header, header_id)?
-        };
-        let s = self.scroll.stuck[was][1]; (s > 0.5).then(|| (s, hold.path.as_str().to_owned()))
+/// `TreeState` counterpart of [`fold_leading_top_header`] walking row `j`'s subtree via `tree`.
+#[doc(hidden)] pub fn fold_leading_top_header_tree(tree: &types::TreeState, geom: types::NodeGeom<'_>, j: usize) -> Option<(usize, f32)> {
+    if !tree.is_alive(j) {
+        return None;
     }
+    let root_present = tree.is_present(j);
+    let descendants: Vec<usize> = if tree.topo_is_synced() {
+        let mut out = Vec::new();
+        let mut cur = tree.walk_preorder_skip(j);
+        cur.next();
+        while let Some(i) = cur.next() {
+            if root_present && tree.is_exiting(i) {
+                cur.skip_subtree(i);
+                continue;
+            }
+            out.push(i);
+        }
+        out
+    } else {
+        tree.walk_nodes()
+            .skip_while(|&(i, _)| i <= j)
+            .take_while(|&(i, _)| tree.contains_descendant(j, i))
+            .filter(|&(i, _)| !(root_present && tree.is_exiting(i)))
+            .map(|(i, _)| i)
+            .collect()
+    };
+    let h_pos = descendants.iter().position(|&i| {
+        let n = tree.node(i);
+        n.in_flow() && n.sticky.as_ref().is_some_and(|st| st.is_top())
+    })?;
+    let h = descendants[h_pos];
+    let target_of = |i: usize| geom.target_of(tree.node(i), geom.origin(i));
+    let row_content_bottom = target_of(j)[3] - geom.inset(tree.node(j))[3] - 0.5;
+    let limit = tree.live_len();
+    let valid_chain = std::iter::successors(tree.parent_of(h), |&p| tree.parent_of(p))
+        .take(limit)
+        .take_while(|&p| p != j)
+        .all(|p| {
+            let n = tree.node(p);
+            n.in_flow()
+                && n.scroll.is_none()
+                && n.growth.is_none()
+                && !n.clips_y()
+                && n.vis.clip_radius.is_none()
+                && n.vis.clip_corners.is_none()
+                && target_of(p)[3] >= row_content_bottom
+        });
+    if !valid_chain {
+        return None;
+    }
+    let is_ancestor = |k: usize| {
+        std::iter::successors(tree.parent_of(h), |&p| tree.parent_of(p))
+            .take(limit)
+            .take_while(|&p| p != j)
+            .any(|p| p == k)
+    };
+    let leading = descendants[..h_pos].iter().copied().all(|k| {
+        !tree.node(k).in_flow() || { let t = target_of(k); t[3] - t[1] <= 0.5 } || is_ancestor(k)
+    });
+    let inset = tree.node(h).sticky.as_ref().and_then(|st| st.vertical()).map_or(0.0, |(_, inset, tail)| {
+        if tail { let ht = target_of(h); inset - (ht[3] - ht[1]) } else { inset }
+    });
+    leading.then_some((h, inset))
+}
 
+impl RuntimeCore {
     /// A nested fold in growth stack `c` dropped the part hidden below the viewport
     /// and the part hidden above its held header. Subtract `cut` from every enclosing `shutting_fold()` track up
     /// to that viewport (without lifting its own contents, which the inner fold already lifted) so
@@ -301,7 +344,7 @@ impl RuntimeCore {
         self.motion
             .fold_headers
             .iter()
-            .find_map(|(id, path)| if path == header_path { self.tree.node_index.get(id).copied() } else { None })
+            .find_map(|(id, path)| if path == header_path { self.tree.slot_of_id(*id) } else { None })
             .or_else(|| {
                 std::iter::successors(self.tree.node(hi).parent(), |&a| self.tree.node(a).parent())
                     .take_while(|&a| a != viewport)
@@ -355,7 +398,7 @@ impl RuntimeCore {
             .map(|k| {
                 if k == c {
                     geom.target(nodes, c)[1] + stack_h
-                } else if let Some(ext) = self.motion.stack_extent(nodes, k) {
+                } else if let Some(ext) = self.motion.stack_extent_node(&nodes[k]) {
                     geom.target(nodes, k)[1] + ext as f32
                 } else {
                     geom.target(nodes, k)[3]
@@ -405,13 +448,13 @@ impl RuntimeCore {
         }
         let tree = &self.tree;
         self.scroll.requests.step(requests::FoldOpens { viewport, end, index: |path: &str| find_node_at_path_indexed(tree, nodes, path) });
-        let drawn_matches = self.paint.drawn.len() == self.tree.nodes.len();
+        let drawn_matches = self.paint.drawn.len() == self.tree.slot_cap();
         let mut cached_view: Option<Option<usize>> = None;
         if !pinned && drawn_matches
             && let Some(below) = nodes.get(end).filter(|n| n.path.starts_with(viewport.as_str()))
-            && let Some(i) = find_old_node(&self.tree.nodes, end, below.id, old_finder)
+            && let Some(i) = find_old_node_in_tree(&self.tree, end, below.id, old_finder)
         {
-            let view = find_old_node(&self.tree.nodes, s, nodes[s].id, old_finder);
+            let view = find_old_node_in_tree(&self.tree, s, nodes[s].id, old_finder);
             cached_view = Some(view);
             if let Some(v) = view {
                 let was = sticky::keeps::keep_y_at(&self.paint, self.env.scale, i, v);
@@ -429,8 +472,8 @@ impl RuntimeCore {
         // How far below the viewport's top the fold's top (or its leading sticky top header)
         // showed: its header rises that far.
         let raw_row_y = drawn_matches.then(|| {
-            let row = find_old_node(&self.tree.nodes, j, nodes[j].id, old_finder)?;
-            let view = cached_view.unwrap_or_else(|| find_old_node(&self.tree.nodes, s, nodes[s].id, old_finder))?;
+            let row = find_old_node_in_tree(&self.tree, j, nodes[j].id, old_finder)?;
+            let view = cached_view.unwrap_or_else(|| find_old_node_in_tree(&self.tree, s, nodes[s].id, old_finder))?;
             let scale = self.paint.drawn_scale_at(view);
             if scale <= 1e-4 { return None; }
             let dr = self.spatial_offset_xywh(row, self.paint.drawn[row]);
@@ -489,9 +532,9 @@ impl RuntimeCore {
         if let ScrollMode::Glide { to: GlideTo::Offset(to) | GlideTo::OffsetDetached(to) | GlideTo::ShrunkEnd(to) | GlideTo::Snap(to), .. } = &mut st.mode {
             *to = (*to + delta).max(0.0);
         }
-        let Some(&ri) = self.tree.node_index.get(&row) else { return };
+        let Some(ri) = self.tree.slot_of_id(row) else { return };
         for k in self.scroll.requests.keeps_mut().filter(|k| k.viewport == path) {
-            if self.tree.find_path(&k.path, |_| true).is_some_and(|i| i <= ri) { k.was -= r; }
+            if self.tree.find_path(&k.path, |_| true).is_some_and(|i| is_preorder_le(&self.tree, i, ri)) { k.was -= r; }
         }
     }
 }
@@ -533,14 +576,5 @@ mod tests {
         assert_eq!(find_old_node(&nodes, 11, NodeId(11), &mut finder), Some(1));
         assert_eq!(find_old_node(&nodes, 99, NodeId(999), &mut finder), None);
         assert_eq!(finder.map_builds(), 1);
-    }
-
-    #[test]
-    fn find_built_id_checks_hint_then_first_wins() {
-        let ids = [NodeId(1), NodeId(2), NodeId(3), NodeId(2)];
-        assert_eq!(find_built_id(&ids, 2, NodeId(3)), Some(2));
-        assert_eq!(find_built_id(&ids, 0, NodeId(2)), Some(1));
-        assert_eq!(find_built_id(&ids, 99, NodeId(3)), Some(2));
-        assert_eq!(find_built_id(&ids, 0, NodeId(99)), None);
     }
 }

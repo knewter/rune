@@ -26,9 +26,8 @@ use rune_runtime::runtime::hooks::paint::{DEFAULT_SELECTION_PAINT_HOOKS, Selecti
 #[cfg(feature = "media")]
 use rune_runtime::runtime::hooks::paint::{DEFAULT_VIDEO_PAINT_HOOKS, VideoPaintHooks};
 use rune_runtime::runtime::hooks::paint::{
-    self as hp, DEFAULT_NATIVE_VIEW_CONTROL, DEFAULT_PAINT_HOOKS, DEFAULT_RETAINED_PRESENT_HOOKS,
-    DEFAULT_VECTOR_PAINT_HOOKS, NativeViewPaintControl, PaintHooks, RetainedPresentHooks,
-    VectorPaintHooks,
+    self as hp, DEFAULT_NATIVE_VIEW_CONTROL, DEFAULT_PAINT_HOOKS, DEFAULT_VECTOR_PAINT_HOOKS,
+    NativeViewPaintControl, PaintHooks, VectorPaintHooks,
 };
 use rune_runtime::runtime::paint::state::PaintState;
 
@@ -53,29 +52,65 @@ static IN_CRATE_PAINT_HOOKS: PaintHooks = PaintHooks {
     raster_check_on: paint_mod::raster_check::on,
     build: <RuntimeCore as paint_mod::build::PaintBuildCoreExt>::build,
     sticky_pinned_base_y: <RuntimeCore as paint_mod::build::cold::sticky::PaintBuildColdStickyCoreExt>::sticky_pinned_base_y,
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     frame_snapshot: <RuntimeCore as paint_mod::build::snapshot::PaintBuildSnapshotCoreExt>::frame_snapshot,
-    #[cfg(not(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers"))))]
+    #[cfg(any(
+        not(any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers")),
+        all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers")),
+    ))]
     frame_snapshot: <RuntimeCore as paint_mod::build::snapshot::stub::PaintBuildSnapshotStubCoreExt>::frame_snapshot,
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     snapshot_tooltip: <RuntimeCore as paint_mod::build::snapshot::PaintBuildSnapshotCoreExt>::snapshot_tooltip,
-    #[cfg(not(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers"))))]
+    #[cfg(any(
+        not(any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers")),
+        all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers")),
+    ))]
     snapshot_tooltip: <RuntimeCore as paint_mod::build::snapshot::stub::PaintBuildSnapshotStubCoreExt>::snapshot_tooltip,
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     snapshot_tooltip_rows: <RuntimeCore as paint_mod::build::snapshot::text::deco::PaintBuildSnapshotTextDecoCoreExt>::snapshot_tooltip_rows,
-    #[cfg(not(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers"))))]
+    #[cfg(any(
+        not(any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers")),
+        all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers")),
+    ))]
     snapshot_tooltip_rows: <RuntimeCore as paint_mod::build::snapshot::stub::PaintBuildSnapshotStubCoreExt>::snapshot_tooltip_rows,
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     step_headless: <RuntimeCore as paint_mod::build::snapshot::headless_step::PaintBuildSnapshotHeadlessStepCoreExt>::step_headless,
-    #[cfg(not(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers"))))]
+    #[cfg(any(
+        not(any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers")),
+        all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers")),
+    ))]
     step_headless: <RuntimeCore as paint_mod::build::snapshot::stub::PaintBuildSnapshotStubCoreExt>::step_headless,
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     headless_shown_pixels_current: <RuntimeCore as paint_mod::build::snapshot::headless_step::PaintBuildSnapshotHeadlessStepCoreExt>::headless_shown_pixels_current,
-    #[cfg(not(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers"))))]
+    #[cfg(any(
+        not(any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers")),
+        all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers")),
+    ))]
     headless_shown_pixels_current: <RuntimeCore as paint_mod::build::snapshot::stub::PaintBuildSnapshotStubCoreExt>::headless_shown_pixels_current,
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     has_dirty_headless_shape: <RuntimeCore as paint_mod::build::snapshot::headless_step::PaintBuildSnapshotHeadlessStepCoreExt>::has_dirty_headless_shape,
-    #[cfg(not(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers"))))]
+    #[cfg(any(
+        not(any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers")),
+        all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers")),
+    ))]
     has_dirty_headless_shape: <RuntimeCore as paint_mod::build::snapshot::stub::PaintBuildSnapshotStubCoreExt>::has_dirty_headless_shape,
     shape_painted_rev: <RuntimeCore as paint_mod::content::shape::PaintContentShapeCoreExt>::shape_painted_rev,
     has_dirty_active_shape: <RuntimeCore as paint_mod::content::shape::PaintContentShapeCoreExt>::has_dirty_active_shape,
@@ -176,9 +211,15 @@ static IN_CRATE_PAINT_HOOKS: PaintHooks = PaintHooks {
     loop_checked: <RuntimeCore as paint_mod::keep::cycle::step::PaintCycleStepCoreExt>::loop_checked,
     #[cfg(not(any(feature = "retained-paint", test, feature = "test-helpers")))]
     loop_checked: <RuntimeCore as paint_mod::keep::runtime::PaintKeepStubRuntimeCoreExt>::loop_checked,
-    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     paints: <RuntimeCore as crate::runtime::paint_probe::PaintProbeCoreExt>::paints,
-    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     rich_scroll_samples: <RuntimeCore as crate::runtime::paint_probe::PaintProbeCoreExt>::rich_scroll_samples,
     #[cfg(any(feature = "app-drag", test, feature = "test-helpers"))]
     app_drag_window_pointer: <RuntimeCore as paint_mod::build::drag_preview::PaintBuildDragPreviewCoreExt>::app_drag_window_pointer,
@@ -203,7 +244,6 @@ static IN_CRATE_PAINT_HOOKS: PaintHooks = PaintHooks {
     fill_text_near_for: <RuntimeCore as crate::runtime::text_fill::PaintTextFillCoreExt>::fill_text_near_for,
     fill_text_near_node: <RuntimeCore as crate::runtime::text_fill::PaintTextFillCoreExt>::fill_text_near_node,
     step_retired_text: <RuntimeCore as crate::runtime::text_fill::PaintTextFillCoreExt>::step_retired_text,
-    sync_scroll_observers_before_build: <RuntimeCore as paint_mod::retained::wheel_pose::blockers::PaintRetainedWheelPoseBlockersCoreExt>::sync_scroll_observers_before_build,
     push_shadow: paint_mod::shadow::push_shadow,
     rest: <PaintState as paint_mod::caches::PaintStateCachesExt>::rest,
     clear_isolated_caches: <PaintState as paint_mod::caches::PaintStateCachesExt>::clear_isolated_caches,
@@ -254,9 +294,15 @@ static IN_CRATE_PAINT_HOOKS: PaintHooks = PaintHooks {
     note_unresolved_anchor: <PaintState as paint_mod::keep::scan::PaintStateKeepScanExt>::note_unresolved_anchor,
     #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
     note_unresolved_anchor: <PaintState as paint_mod::keep::runtime::PaintStateKeepStubRuntimeExt>::note_unresolved_anchor,
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     is_snapshot: <PaintState as paint_mod::build::snapshot::PaintStateBuildSnapshotExt>::is_snapshot,
-    #[cfg(not(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers"))))]
+    #[cfg(any(
+        not(any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers")),
+        all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers")),
+    ))]
     is_snapshot: <PaintState as paint_mod::build::snapshot::stub::PaintStateBuildSnapshotStubExt>::is_snapshot,
     draw_text_flights: <PaintState as paint_mod::text_flights::PaintStateTextFlightsExt>::draw_text_flights,
     has_dirty_versioned_shape: <RuntimeCore as paint_mod::content::shape::PaintContentShapeCoreExt>::has_dirty_versioned_shape,
@@ -286,56 +332,6 @@ static IN_CRATE_PAINT_HOOKS: PaintHooks = PaintHooks {
     #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
     needs_gpu_element_label: <RuntimeCore as paint_mod::keep::runtime::PaintKeepStubRuntimeCoreExt>::needs_gpu_element_label,
     ..DEFAULT_PAINT_HOOKS
-};
-
-#[allow(clippy::needless_update)]
-static IN_CRATE_RETAINED_PRESENT_HOOKS: RetainedPresentHooks = RetainedPresentHooks {
-    has_presenter: <PaintState as paint_mod::retained::latch::PaintStateRetainedLatchExt>::has_presenter,
-    has_active_retained_layers: <PaintState as paint_mod::retained::latch::PaintStateRetainedLatchExt>::has_active_retained_layers,
-    present_clock_s: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::present_clock_s,
-    present_event_time_s: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::present_event_time_s,
-    ensure_present_bridge: <RuntimeCore as paint_mod::retained::PaintRetainedCoreExt>::ensure_present_bridge,
-    retained_scroll_observers_settled: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::retained_scroll_observers_settled,
-    can_pose_only_frame: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::can_pose_only_frame,
-    step_retained_pose_only: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::step_retained_pose_only,
-    step_retained_present_after_motion: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::step_retained_present_after_motion,
-    sync_retained_present_for_upload: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::sync_retained_present_for_upload,
-    verify_armed_virtual_window_live_for_slide: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::verify_armed_virtual_window_live_for_slide,
-    viewport_allows_pose_only_scroll: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::viewport_allows_pose_only_scroll,
-    present_pose_telemetry: <RuntimeCore as paint_mod::retained::pose::PaintRetainedPoseCoreExt>::present_pose_telemetry,
-    sync_captured_drawn_rects_latest: <RuntimeCore as paint_mod::retained::drawn_rects::PaintRetainedDrawnRectsCoreExt>::sync_captured_drawn_rects_latest,
-    finish_retained_pose_wheel_burst: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::finish_retained_pose_wheel_burst,
-    note_wheel_rejected_for_pose: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::note_wheel_rejected_for_pose,
-    request_lazy_pose_arm_for_passthrough_wheel: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::request_lazy_pose_arm_for_passthrough_wheel,
-    request_lazy_pose_arm_for_touch_coast: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::request_lazy_pose_arm_for_touch_coast,
-    route_programmatic_scroll_to_retained_pose: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::route_programmatic_scroll_to_retained_pose,
-    route_touch_scroll_to_retained_pose: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::route_touch_scroll_to_retained_pose,
-    route_wheel_notch_to_retained_pose: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::route_wheel_notch_to_retained_pose,
-    route_wheel_to_retained_pose: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::route_wheel_to_retained_pose,
-    sync_presented_scroll_chrome_for_input: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::sync_presented_scroll_chrome_for_input,
-    lazy_pose_arm_viewport: <RuntimeCore as paint_mod::retained::passthrough::PaintRetainedPassthroughCoreExt>::lazy_pose_arm_viewport,
-    invalidate_pose_for_programmatic_scroll: <RuntimeCore as paint_mod::retained::pose::PaintRetainedPoseCoreExt>::invalidate_pose_for_programmatic_scroll,
-    wants_pending_pose_arm: <RuntimeCore as paint_mod::retained::drawn_rects::PaintRetainedDrawnRectsCoreExt>::wants_pending_pose_arm,
-    armed_pose_idle_unchanged: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::armed_pose_idle_unchanged,
-    can_pose_only_frame_ignoring_poll: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::can_pose_only_frame_ignoring_poll,
-    can_pre_poll_for_pose: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::can_pre_poll_for_pose,
-    clear_retained_pose_chrome_watch: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::clear_retained_pose_chrome_watch,
-    dirty_images_safe_for_pose_only: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::dirty_images_safe_for_pose_only,
-    invalidate_armed_pose_from_host: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::invalidate_armed_pose_from_host,
-    pre_poll_for_pose: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::pre_poll_for_pose,
-    reconcile_retired_pose_frame: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::reconcile_retired_pose_frame,
-    record_pose_gate_rejection: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::record_pose_gate_rejection,
-    retire_and_reconcile_failed_pose: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::retire_and_reconcile_failed_pose,
-    step_retained_pose_only_with_driver: <RuntimeCore as paint_mod::retained::latch::PaintRetainedLatchCoreExt>::step_retained_pose_only_with_driver,
-    has_busy_retained_layers: <RuntimeCore as paint_mod::retained::pose::PaintRetainedPoseCoreExt>::has_busy_retained_layers,
-    has_pending_present_confirmations: <RuntimeCore as paint_mod::retained::pose::PaintRetainedPoseCoreExt>::has_pending_present_confirmations,
-    has_uncomposited_retained_frame: <RuntimeCore as paint_mod::retained::pose::PaintRetainedPoseCoreExt>::has_uncomposited_retained_frame,
-    last_composited_present_frame_id: <RuntimeCore as paint_mod::retained::pose::PaintRetainedPoseCoreExt>::last_composited_present_frame_id,
-    retained_present_animating: <RuntimeCore as paint_mod::retained::pose::PaintRetainedPoseCoreExt>::retained_present_animating,
-    retained_present_wake_deadline: <RuntimeCore as paint_mod::retained::pose::PaintRetainedPoseCoreExt>::retained_present_wake_deadline,
-    has_continuous_pose_blocker: <RuntimeCore as paint_mod::retained::wheel_pose::blockers::PaintRetainedWheelPoseBlockersCoreExt>::has_continuous_pose_blocker,
-    prepare_pose_arm_staging: <RuntimeCore as paint_mod::retained::wheel_pose::blockers::PaintRetainedWheelPoseBlockersCoreExt>::prepare_pose_arm_staging,
-    ..DEFAULT_RETAINED_PRESENT_HOOKS
 };
 
 #[allow(clippy::needless_update)]
@@ -427,6 +423,12 @@ fn install_grid_paint_hooks() {
 #[cold]
 #[inline(never)]
 fn install_selection_paint_hooks() {
+    // Publish the paired sorted callback before `SELECTION_PAINT_HOOK` so readers observing the
+    // in-crate hook immediately see it via `OnceLock` Acquire/Release ordering.
+    rune_runtime::runtime::hooks::selection::register_selection_paint_sorted_hook(
+        IN_CRATE_SELECTION_PAINT_HOOKS.paint_selectable_text,
+        paint_mod::content::text::field::paint_selectable_text_sorted_impl,
+    );
     hp::register_selection_paint(IN_CRATE_SELECTION_PAINT_HOOKS);
 }
 
@@ -456,12 +458,6 @@ fn install_native_view_control() {
     hp::register_native_view_control(IN_CRATE_NATIVE_VIEW_CONTROL);
 }
 
-#[cold]
-#[inline(never)]
-fn install_retained_present_hooks() {
-    hp::register_retained_present(IN_CRATE_RETAINED_PRESENT_HOOKS);
-}
-
 fn register_companion_bootstraps() {
     #[cfg(feature = "text-edit")]
     register_edit_paint_bootstrap(install_edit_paint_hooks);
@@ -475,7 +471,6 @@ fn register_companion_bootstraps() {
     #[cfg(any(feature = "icons", test, feature = "test-helpers"))]
     hp::register_icon_bootstrap(install_icon_paint_hooks);
     hp::register_native_view_bootstrap(install_native_view_control);
-    hp::register_retained_present_bootstrap(install_retained_present_hooks);
     hp::register_slot_ops_bootstrap(crate::slot_bootstrap::install_slot_hooks);
 }
 

@@ -77,18 +77,20 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
     fn prepare_dissolve_cold(&mut self) {
-        let n_nodes = self.tree.nodes.len();
+        let n_nodes = self.tree.slot_cap();
         self.paint.dissolve_scratch.resize(n_nodes, false);
         let focus_keyboard = self.kbd.focus.keyboard();
         let focus_path = self.kbd.focus.path();
-        let mut topo_it = (self.paint.layer_paint_order.is_empty() && self.tree.topo_is_synced())
-            .then(|| self.tree.walk_present().chain(self.tree.exiting_slots()));
-        for index in 0..n_nodes {
-            let Some(i) = (match &mut topo_it { Some(it) => it.next(), None => Some(self.paint.layer_paint_order.get(index).map_or(index, |&idx| idx as usize)) }) else { break };
+        let mut topo_it = self.paint.layer_paint_order.is_empty().then(|| iter_all_slots(&self.tree));
+        let mut index = 0usize;
+        while let Some(i) = match &mut topo_it {
+            Some(it) => it.next(),
+            None => self.paint.layer_paint_order.get(index).map(|&idx| { index += 1; idx as usize }),
+        } {
             let n = self.tree.node(i);
             let inherited_group = n.parent().map_or(0.0, |p| self.paint.inh_mod_of(&self.paint.inh_scratch[p]).group);
             let next_group = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
-                self.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
+                self.scene_get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
             } else {
                 inherited_group
             };
@@ -98,7 +100,7 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
             let Some(parent) = n.parent().filter(|&p| self.tree.node(p).vis_flags.blend() == crate::render::Blend::PlusLighter) else {
                 continue;
             };
-            let Some(p) = self.scene.presented(n.id) else { continue };
+            let Some(p) = self.scene_presented_at(i, n.id) else { continue };
             let mut opacity = p.opacity * n.vis.layer_opacity;
             opacity *= group_factor(&self.scene, focus_keyboard, focus_path, n, group_lit(&self.scene, n, inherited_group));
             if fades(n.looping.as_deref().copied())
@@ -752,9 +754,8 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
             if frame.is_some() {
                 self.paint.scale_frame = frame;
             }
-            if matches!(pass, RasterPass::Elide { .. }) {
-                *skip_paint = true;
-            }
+            if matches!(pass, RasterPass::Elide { .. }) { *skip_paint = true; }
+            else { self.paint.cache_pixels.begin(); }
             *active_cache = Some(ActiveCache {
                 node_index: a.i,
                 node_id,

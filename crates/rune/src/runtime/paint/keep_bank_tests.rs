@@ -1,7 +1,7 @@
 #[allow(unused_imports)]
 use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
-use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, TextStyle, col, memo, text};
+use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, Spring, TextStyle, col, memo, region, row, text};
 
 #[derive(Clone)]
 struct TabState {
@@ -196,7 +196,7 @@ fn paint_bank_ignores_outgoing_frame_moved_when_stamp_matches() {
 
     banked.frame(0.0);
     fresh.frame(0.0);
-    let row0_id = banked.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("row-0")).expect("row-0").id;
+    let row0_id = banked.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("row-0")).expect("row-0").id;
 
     for (step, next_tab) in [(1, 1usize), (2, 0usize)] {
         for rt in [&mut banked, &mut fresh] {
@@ -212,7 +212,7 @@ fn paint_bank_ignores_outgoing_frame_moved_when_stamp_matches() {
         assert_eq!(inst_bytes(&banked), inst_bytes(&fresh), "step {step} parity");
     }
 
-    let row0_idx = banked.core().tree.nodes.iter().position(|n| n.id == row0_id).expect("row-0 back");
+    let row0_idx = banked.core().tree.find_slot(|n| n.id == row0_id).expect("row-0 back");
     let k = banked.core().paint.keep.or_init();
     assert!(k.last_swapped_from_bank());
     assert_eq!(k.scan_flags[row0_idx] & SCAN_MOVED, 0, "matching BankStamp must not be kept SCAN_MOVED from outgoing k.moved");
@@ -233,7 +233,7 @@ fn run_settled_prop_bank_invalidation(
     view: fn(&TabState, &mut Cx<TabState>) -> El,
     target_key: &str,
     hover_pt: Option<(f32, f32)>,
-    seed: impl Fn(&mut rune_motion::Scene, &[Node], NodeId),
+    seed: impl Fn(&mut rune_motion::Scene, &crate::runtime::types::TreeState, NodeId),
     mutate: impl Fn(&mut rune_motion::Scene, NodeId),
     check_value: impl Fn(&rune_motion::Scene, NodeId),
     check_instances: bool,
@@ -248,25 +248,27 @@ fn run_settled_prop_bank_invalidation(
 
     banked.frame(0.0);
     fresh.frame(0.0);
-    let b_id = banked.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(target_key)).expect("banked target").id;
-    let f_id = fresh.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(target_key)).expect("fresh target").id;
+    let b_id = banked.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(target_key)).expect("banked target").id;
+    let f_id = fresh.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(target_key)).expect("fresh target").id;
 
     // Warm the initial tab-0 bank entry with an equivalent settled track so the node is already
     // promoted (`Presented::flags` identical before and after the swap); only the track value changes.
     {
         let c = banked.core_mut();
-        seed(&mut c.scene, &c.tree.nodes, b_id);
+        seed(&mut c.scene, &c.tree, b_id);
     }
     {
         let c = fresh.core_mut();
-        seed(&mut c.scene, &c.tree.nodes, f_id);
+        seed(&mut c.scene, &c.tree, f_id);
     }
     fresh.core_mut().paint.keep.or_insert().off_once = true;
     banked.frame(1.0 / 60.0);
     fresh.frame(1.0 / 60.0);
-    let b_node = banked.core().tree.nodes.iter().find(|n| n.id == b_id).expect("seeded target");
+    let b_node = banked.core().tree.iter_nodes().find(|n| n.id == b_id).expect("seeded target");
     let epoch0 = b_node.epoch;
-    let flags0 = banked.core().scene.presented(b_id).expect("seeded presented").flags;
+    banked.core_mut().ensure_scene_mounted_id(b_id);
+    fresh.core_mut().ensure_scene_mounted_id(f_id);
+    let flags0 = banked.core().scene_presented(b_id).expect("seeded presented").flags;
     assert!(!banked.core().scene.store().is_node_animating(b_id), "{target_key}: seed must be settled");
 
     for rt in [&mut banked, &mut fresh] {
@@ -289,10 +291,10 @@ fn run_settled_prop_bank_invalidation(
     banked.frame(3.0 / 60.0);
     fresh.frame(3.0 / 60.0);
 
-    let b_idx = banked.core().tree.nodes.iter().position(|n| n.id == b_id).expect("target back");
-    assert_eq!(banked.core().tree.nodes[b_idx].epoch, epoch0, "{target_key}: epoch must stay stable");
+    let b_idx = banked.core().tree.find_slot(|n| n.id == b_id).expect("target back");
+    assert_eq!(banked.core().tree.node(b_idx).epoch, epoch0, "{target_key}: epoch must stay stable");
     assert_eq!(
-        banked.core().scene.presented(b_id).expect("returned presented").flags,
+        banked.core().scene_presented(b_id).expect("returned presented").flags,
         flags0,
         "{target_key}: Presented::flags must stay equal so invalidation relies on track fingerprint"
     );
@@ -343,9 +345,9 @@ fn paint_bank_invalidates_changed_settled_group_lit() {
         view,
         "lbl",
         Some((10.0, 6.0)),
-        |s, nodes, id| {
+        |s, tree, id| {
             // Also promote `grp` before banking so hovering it on return does not flip `lbl`'s `ANCESTOR_ANIMATED` flag.
-            let grp_id = nodes.iter().find(|n| n.key.as_deref() == Some("grp")).expect("grp").id;
+            let grp_id = tree.iter_nodes().find(|n| n.key.as_deref() == Some("grp")).expect("grp").id;
             s.set(grp_id, P_HOVER, 0.0);
             s.set(id, P_GROUP_LIT, 0.0);
         },
@@ -445,7 +447,7 @@ fn paint_bank_incremental_stamps_reuse_unchanged_spans_and_match_oracle() {
 
     // Frame 0: cold initial capture.
     rt.frame(0.0);
-    let n = rt.core().tree.nodes.len();
+    let n = rt.core().tree.live_len();
     assert!(n >= 164);
 
     // Frame 1: single fixed-size header leaf edits; both sibling lists copy incrementally.
@@ -544,7 +546,7 @@ fn paint_bank_skips_capture_when_spatial_nodes_enabled_and_reuses_shifted_spans_
     rt.set_paint_keep_strict(true);
     rt.set_paint_keep_copies(true);
     rt.frame(0.0);
-    let n = rt.core().tree.nodes.len();
+    let n = rt.core().tree.live_len();
     rt.update_if(|_, tx| { tx.scroll_to_instant("vp", 0.0, 20.0); false });
     for _ in 0..4 { rt.frame(1.0 / 60.0); }
     let enabled = cfg!(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")));
@@ -560,5 +562,160 @@ fn paint_bank_skips_capture_when_spatial_nodes_enabled_and_reuses_shifted_spans_
     }
     if enabled {
         assert!(max_copied >= 60, "expected shifted scroll spans to reuse BankStamps, max_copied={max_copied}");
+    }
+}
+
+#[test]
+fn parked_region_and_memo_view_switch_clears_dead_keep_slots_and_matches_fresh() {
+    #[derive(Clone, Copy)]
+    struct ViewState {
+        second: bool,
+        long_second: bool,
+        count: usize,
+        use_memo: bool,
+    }
+
+    fn view(s: &ViewState, _: &mut Cx<ViewState>) -> El {
+        let style = TextStyle::new(12.0, 400.0);
+        let root = col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .motion(Spring::NONE)
+            .child(text(format!("count {}", s.count)).key("count").font(style));
+        if s.second {
+            return if s.long_second {
+                root.child(col().key("long").children((0..90).map(|i| {
+                    row()
+                        .key(format!("other-{i}"))
+                        .child(text(format!("Other {i}")).font(style))
+                })))
+            } else {
+                root.child(text("second").key("second").font(style))
+            };
+        }
+        let build_list = || {
+            col().children((0..40).map(|i| {
+                row().children([
+                    text(format!("Item {i}")).font(style),
+                    text("subtitle").font(style),
+                ])
+            }))
+        };
+        if s.use_memo {
+            root.child(memo("list-memo", 1u32, build_list))
+        } else {
+            root.child(region("list-region", build_list))
+        }
+    }
+
+    let bytes = |rt: &Runtime<ViewState>| -> Vec<u8> {
+        bytemuck::cast_slice::<Instance, u8>(&rt.core().instances).to_vec()
+    };
+
+    let step = |rt: &mut Runtime<ViewState>, fresh: &mut Runtime<ViewState>, t: f64, next: ViewState| {
+        for r in [&mut *rt, &mut *fresh] {
+            r.update(|s, tx| {
+                *s = next;
+                tx.instant();
+            });
+        }
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
+        rt.frame(t);
+        fresh.frame(t);
+    };
+
+    let assert_dead_cleared = |rt: &Runtime<ViewState>, label: &str| {
+        let tree = &rt.core().tree;
+        let k = rt.core().paint.keep.or_init();
+        for s in 0..tree.slot_cap() {
+            if !tree.is_alive(s) {
+                let r = k.recs[s];
+                let sr = k.shift[s];
+                assert_eq!(
+                    (r.id, r.inst_start, r.inst_len, r.extra_base_and_slot, r.range_mask, r.flags),
+                    (NodeId(u64::MAX), 0, 0, EXTRA_NONE, 0, 0),
+                    "{label}: dead/parked slot {s} kept stale PaintRec"
+                );
+                assert_eq!(
+                    (sr.inh_base, sr.origin_id, sr.flags),
+                    (0, 0, 0),
+                    "{label}: dead/parked slot {s} kept stale ShiftRec"
+                );
+            }
+        }
+    };
+
+    let cases = [
+        // Bypass PaintBank so `keep_swap` -> `k.prev` is exercised directly for both short and long views.
+        (true, false, false, 1usize, false),
+        (true, false, false, 2, false),
+        (true, false, true, 1, false),
+        (true, false, true, 2, false),
+        (true, false, true, 1, true),
+        (true, true, false, 1, false),
+        (true, true, true, 1, false),
+        (true, true, true, 2, false),
+        // Also cover PaintBank-enabled path when switching to a tiny view below `MIN_BANK_NODES`.
+        (false, false, false, 1, false),
+        (false, false, true, 2, false),
+    ];
+
+    for (spatial, use_memo, copies, parked_frames, long_second) in cases {
+        let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(spatial);
+        let label = format!("spatial={spatial} memo={use_memo} copies={copies} parked={parked_frames} long={long_second}");
+        let env = Env::new(true, 1.0);
+        let mut st = ViewState { second: false, long_second: false, count: 0, use_memo };
+        let mut rt = Runtime::new(st, view, (320.0, 480.0), env.clone());
+        rt.set_paint_keep_strict(true);
+        rt.set_paint_keep_copies(copies);
+        let mut fresh = Runtime::new(st, view, (320.0, 480.0), env);
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
+
+        // Paint the list twice so both `recs` and `prev` hold the list's records before parking.
+        rt.frame(0.0);
+        fresh.frame(0.0);
+        assert_eq!(bytes(&rt), bytes(&fresh), "{label}: frame 0 parity");
+
+        st.count = 1;
+        step(&mut rt, &mut fresh, 1.0 / 60.0, st);
+        assert_eq!(bytes(&rt), bytes(&fresh), "{label}: frame 1 parity");
+        assert!(rt.core().paint_count() >= 2, "{label}: expected two initial paints");
+
+        // Switch away for `parked_frames` painted frames; every dead/parked slot must be cleared.
+        let mut parked_slots = Vec::new();
+        for p in 0..parked_frames {
+            st.second = true;
+            st.long_second = long_second;
+            st.count += 1;
+            let paints_before = rt.core().paint_count();
+            step(&mut rt, &mut fresh, (p + 2) as f64 / 60.0, st);
+            assert!(rt.core().paint_count() > paints_before, "{label}: parked frame {p} did not paint");
+            assert_eq!(bytes(&rt), bytes(&fresh), "{label}: parked frame {p} parity");
+            if p == 0 {
+                let tree = &rt.core().tree;
+                assert!(tree.live_len() < tree.slot_cap(), "{label}: expected sparse slots while parked");
+                parked_slots = (0..tree.slot_cap()).filter(|&s| tree.is_parked(s)).collect();
+                assert!(!parked_slots.is_empty(), "{label}: expected parked slots");
+            }
+            assert_dead_cleared(&rt, &label);
+        }
+
+        // Switch back: must neither panic nor replay stale pre-park records from `k.prev`.
+        st.second = false;
+        st.long_second = false;
+        st.count += 1;
+        step(&mut rt, &mut fresh, (parked_frames + 3) as f64 / 60.0, st);
+        assert_eq!(bytes(&rt), bytes(&fresh), "{label}: return frame parity");
+        let k = rt.core().paint.keep.or_init();
+        if !k.last_swapped_from_bank() {
+            for &s in &parked_slots {
+                assert_eq!(
+                    k.prev[s].id,
+                    NodeId(u64::MAX),
+                    "{label}: unparked slot {s} observed stale k.prev record"
+                );
+            }
+        }
     }
 }

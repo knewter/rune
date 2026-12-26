@@ -2,29 +2,36 @@
 use super::*;
 
 #[doc(hidden)] pub mod accessors;
+#[doc(hidden)] pub mod commit_delta;
 #[doc(hidden)] pub mod flags;
 #[doc(hidden)] pub mod geom;
 #[doc(hidden)] pub mod node_cold;
 #[doc(hidden)] pub mod node_pack;
+#[doc(hidden)] pub mod old_tree;
+#[doc(hidden)] pub mod solve_meta;
 #[doc(hidden)] pub mod tables;
 #[doc(hidden)] pub mod topo;
 #[doc(hidden)] pub mod tree_state;
 
+#[doc(hidden)] pub use commit_delta::{CommitDelta, CommitUndo};
 #[doc(hidden)] pub use flags::{NodeFlags, NodeGeomFlags, NodeLayoutFlags};
+#[doc(hidden)] pub use solve_meta::{SCAN_ASPECT_FIT, SCAN_AUTO_LINE_WIDGETS, SCAN_SECURE, SCAN_TRAILING, SCAN_VALID, ScanFlags, SolveMeta};
 #[doc(hidden)] pub use geom::{
-    NodeGeom, copy_geom_from, inset_bits_eq, node_target, rect_bits_eq, restore_local_override,
+    NodeGeom, copy_geom_from, inset_bits_eq, rect_bits_eq, restore_local_override,
     save_and_override_local, set_local_override, set_placed_geom, set_zero_geom, set_zero_target,
 };
 #[doc(hidden)] pub use node_cold::{NodeCold, NodeRare};
 #[doc(hidden)] pub use node_pack::{NodeColdSlot, NodeKey, NodePath, NodeText, ParentIdx};
+#[doc(hidden)] pub use old_tree::{OldChildrenIter, OldTreeScratch, OldTreeView};
 #[doc(hidden)] pub use rune_present::timing::fast_paths::CrossBoundaryCounts;
 #[doc(hidden)] pub use tables::NodeTables;
 #[doc(hidden)] pub use topo::{
-    ChildrenIter, ChildrenRevIter, PreorderCursor, PreorderIter, SlotTopo, TOPO_NONE, rebuild_topo,
+    ChildrenIter, ChildrenRevIter, PreorderCursor, PreorderIter, SlotTopo, TOPO_NONE,
+    link_child_after, link_child_tail, rebuild_topo, rebuild_topo_alive, unlink_slot,
 };
 #[cfg(debug_assertions)]
 #[doc(hidden)] pub use topo::debug_verify_topo;
-#[doc(hidden)] pub use tree_state::TreeState;
+#[doc(hidden)] pub use tree_state::{ExitingSlots, NodesIter, SavedTreeStorage, SlotNodesIter, TreeLayoutMut, TreeState};
 #[doc(hidden)] pub use tree_state::{HitGeomMeta, InputIndices, reserve_quarter_octave, sync_tracked_slab_gauge};
 
 /// Dense slot index into [`TreeState::nodes`] and [`TreeState::topo`].

@@ -27,9 +27,7 @@ fn solid_pixels(w: u32, h: u32, rgba: [u8; 4]) -> Pixels {
 fn idx_of<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node with key {key:?}"))
 }
 
@@ -147,9 +145,9 @@ fn paint_keep_copies_rebuilt_unchanged_nodes_without_memo() {
         rt.frame(0.0);
     }
 
-    let toolbar_epoch0 = strict.core().tree.nodes[idx_of(&strict, "toolbar")].epoch;
-    let status_epoch0 = strict.core().tree.nodes[idx_of(&strict, "status")].epoch;
-    let counter_epoch0 = strict.core().tree.nodes[idx_of(&strict, "counter_text")].epoch;
+    let toolbar_epoch0 = strict.core().tree.node(idx_of(&strict, "toolbar")).epoch;
+    let status_epoch0 = strict.core().tree.node(idx_of(&strict, "status")).epoch;
+    let counter_epoch0 = strict.core().tree.node(idx_of(&strict, "counter_text")).epoch;
 
 
     // Trigger a full view rebuild by mutating only `counter`.
@@ -172,17 +170,17 @@ fn paint_keep_copies_rebuilt_unchanged_nodes_without_memo() {
 
     // Unchanged rebuilt subtrees must keep their epochs and be clean & copied.
     assert_eq!(
-        strict.core().tree.nodes[idx_of(&strict, "toolbar")].epoch,
+        strict.core().tree.node(idx_of(&strict, "toolbar")).epoch,
         toolbar_epoch0,
         "rebuilt unchanged toolbar must preserve its epoch",
     );
     assert_eq!(
-        strict.core().tree.nodes[idx_of(&strict, "status")].epoch,
+        strict.core().tree.node(idx_of(&strict, "status")).epoch,
         status_epoch0,
         "rebuilt unchanged status bar must preserve its epoch",
     );
     assert_ne!(
-        strict.core().tree.nodes[idx_of(&strict, "counter_text")].epoch,
+        strict.core().tree.node(idx_of(&strict, "counter_text")).epoch,
         counter_epoch0,
         "changed counter text must get a new epoch",
     );
@@ -196,9 +194,9 @@ fn paint_keep_copies_rebuilt_unchanged_nodes_without_memo() {
     assert!(!strict.core().paint.keep.or_init().scan_flag(idx_of(&strict, "body"), SCAN_CLEAN), "parent of changed node must repaint");
 
     let toolbar_i = idx_of(&strict, "toolbar");
-    let toolbar_len = strict.core().paint.keep.or_init().end[toolbar_i] as usize - toolbar_i;
+    let toolbar_len = strict.core().paint.keep.or_init().subtree_len[toolbar_i] as usize;
     let status_i = idx_of(&strict, "status");
-    let status_len = strict.core().paint.keep.or_init().end[status_i] as usize - status_i;
+    let status_len = strict.core().paint.keep.or_init().subtree_len[status_i] as usize;
     assert_eq!(
         copy.core().paint.keep.or_init().last_kept,
         toolbar_len + status_len,
@@ -809,8 +807,8 @@ fn viewport_resize_keeps_interior_and_repaints_edge_straddling_and_offscreen_scr
     let assert_full_parity = |copy: &Runtime<State>, fresh: &Runtime<State>, label: &str| {
         assert_paint_matches(copy, fresh, label);
         assert_eq!(copy.core().paint.seen, fresh.core().paint.seen, "{label}: seen differs");
-        let n = copy.core().tree.nodes.len();
-        assert_eq!(n, fresh.core().tree.nodes.len(), "{label}: node count differs");
+        let n = copy.core().tree.live_len();
+        assert_eq!(n, fresh.core().tree.live_len(), "{label}: node count differs");
         for idx in 0..n {
             let ch = &copy.core().paint.inh_scratch[idx];
             let fh = &fresh.core().paint.inh_scratch[idx];
@@ -918,52 +916,4 @@ fn fractional_scale_1_8x_shifted_copy_preserves_bit_exact_drawn_width_on_resize(
         assert_eq!(strict.core().paint.keep.or_init().verify_mismatches, 0, "1.8x resize shift verify mismatch");
     }
     assert_paint_matches(&copy, &fresh, "1.8x horizontal shift across viewport resize");
-}
-
-#[test]
-fn retained_dot_cycle_in_overscan_wakes_on_viewport_widen() {
-    use crate::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
-    use crate::{Cycle, DotCycle, DotCycleDot, ScrollSpec};
-
-    const STOPS: &[(f32, f32)] = &[(0.0, 1.0), (0.5, 0.2), (1.0, 1.0)];
-    static DOTS: [DotCycleDot; 2] = [
-        DotCycleDot { x: 2.0, y: 2.0, size: 4.0, radius: 0.5, still: 0.5, cycle: Some(Cycle { period: 1.0, phase: 0.0, stops: STOPS, still: 0.5, fps: 30.0 }) },
-        DotCycleDot { x: 10.0, y: 2.0, size: 4.0, radius: 0.5, still: 0.5, cycle: Some(Cycle { period: 1.0, phase: 0.5, stops: STOPS, still: 0.5, fps: 30.0 }) },
-    ];
-    const BG: Color = Color { r: 0.08, g: 0.09, b: 0.12, a: 1.0 };
-
-    fn view(_: &(), _: &mut Cx<()>) -> El {
-        let spec = RetainedLayerSpec::new(RetainedLayerId(72))
-            .with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, 600.0), 0.0));
-        let dot_row = row().key("dot-row").size(200.0, 28.0).fill(BG).child(
-            el().key("dot-spinner").size(16.0, 16.0).pixel_snap(false)
-                .dot_cycle(DotCycle { view: 16.0, color: Color::WHITE, fps: 30.0, dots: &DOTS, essential: true }),
-        );
-        let list = col().key("dot-list").w_full()
-            .child(el().key("top-spacer").size(200.0, 180.0).fill(BG))
-            .child(dot_row)
-            .child(el().key("bot-spacer").size(200.0, 220.0).fill(BG));
-        el().w_full().h_full().fill(BG).child(
-            col().key("dot-scroller").absolute(0.0, 0.0).size(240.0, 260.0).fill(BG)
-                .scroll(ScrollSpec { stick_bottom: false }).child(list).retained_layer(spec),
-        )
-    }
-
-    let make = || { let mut rt = Runtime::new((), view, (260.0, 140.0), Env::new(true, 1.0)); rt.set_system_reduced_motion(false); rt };
-    let (mut copy, mut fresh) = (make(), make());
-    copy.core_mut().paint.keep.or_insert().force_copy = true;
-    copy.frame(0.0);
-    fresh.frame(0.0);
-    assert_eq!(copy.core().paint.keep.or_init().cycles.dot_cycle_count, 0, "overscan dot-cycle below window vp starts asleep");
-
-    // Growing window height reveals `dot-row` (at y=180..208) inside the fixed 260 pt retained scrollport:
-    // retained copy must reject `dot-row` so it repaints fresh and arms its wake.
-    for rt in [&mut copy, &mut fresh] { rt.set_viewport((260.0, 300.0), 1.0); }
-    copy.frame(1.0 / 30.0);
-    fresh.core_mut().paint.keep.or_insert().off_once = true;
-    fresh.frame(1.0 / 30.0);
-    assert!(copy.core().paint.keep.or_init().on);
-    assert_eq!(copy.core().paint.keep.or_init().cycles.dot_cycle_count, fresh.core().paint.keep.or_init().cycles.dot_cycle_count);
-    assert!(copy.core().paint.keep.or_init().cycles.dot_cycle_count > 0, "revealed retained dot-cycle must wake on viewport resize");
-    assert_paint_matches(&copy, &fresh, "retained dot-cycle wake on viewport resize");
 }

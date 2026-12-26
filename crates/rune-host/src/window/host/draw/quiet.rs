@@ -6,6 +6,7 @@ use super::*;
 
 mod pose;
 #[doc(hidden)] pub use pose::*;
+pub(crate) use pose::LoopPatchedGuard;
 
 /// Whether an untouched pacing redraw may enter `Gate::QuietTimer` (`quiet_tick`) to step before
 /// acquiring a drawable.
@@ -326,7 +327,7 @@ impl WindowFrame<'_> {
                 // decline restores `step_mode` cleanly and falls through to `clock_advance`.
                 let use_loop =
                     h.state.frame_decision == crate::window::surface::FrameDecision::LoopOnly;
-                let mut patched = take_loop_patched_scratch();
+                let mut patched = LoopPatchedGuard::take();
                 let step = if use_loop {
                     if step_mode == crate::el::PassiveShapeMode::Hold
                         && h.host.app.rt().has_dirty_versioned_shape()
@@ -335,10 +336,10 @@ impl WindowFrame<'_> {
                             h,
                             |h| h.host.app.rt_mut(),
                             crate::el::PassiveShapeMode::Live,
-                            |h| loop_step_into(&mut h.host.clock, h.host.app.rt_mut(), at, &mut patched),
+                            |h| loop_step_with_timer_poll_into(&mut h.host.clock, &mut *h.host.app, at, &mut patched),
                         )
                     } else {
-                        loop_step_into(&mut h.host.clock, h.host.app.rt_mut(), at, &mut patched)
+                        loop_step_with_timer_poll_into(&mut h.host.clock, &mut *h.host.app, at, &mut patched)
                     }
                 } else {
                     Err("")
@@ -347,16 +348,16 @@ impl WindowFrame<'_> {
                     Ok(dt) => {
                         h.state.ran_loop_step = true;
                         if !patched.is_empty() {
-                            if let Some(prev) = h.state.looped.replace(patched) {
+                            if let Some(prev) = h.state.looped.replace(patched.into_vec()) {
                                 recycle_loop_patched_scratch(prev);
                             }
                         } else {
-                            recycle_loop_patched_scratch(patched);
+                            drop(patched);
                         }
                         (h.host.app.rt().animating, dt)
                     }
                     Err(why) => {
-                        recycle_loop_patched_scratch(patched);
+                        drop(patched);
                         if !why.is_empty() {
                             h.state.profile.set_loop_why(why);
                         }
@@ -426,7 +427,6 @@ impl WindowFrame<'_> {
             && !self.host.app.compositor_animating()
             && !self.host.app.compositor_draws_own()
             && !rt.paint.has_compositor_markers()
-            && !rt.has_uncomposited_retained_frame()
             && renderer.srgb_blend() == rt.srgb_blend()
             && !(self.host.wide_color_depth != rt.wide_color_depth()
                 && crate::window::is_wide_color_config(&l.config))
@@ -485,7 +485,7 @@ impl WindowFrame<'_> {
         let (action, settled_idle) = settle_unchanged_core_with_hold(
             &mut l.presented, &mut self.host.idle, self.host.app.rt(), info.animating,
             window_moving, next_tick, gesture_active, unphased_hold, trace_frames,
-            self.state.hidden, async_pending, surface_swap, self.state.pose_plan.is_none(), composed, quiet_tick,
+            self.state.hidden, async_pending, surface_swap, true, composed, quiet_tick,
         );
         let pacing_moving = match action {
             UnchangedPacing::KeepActive {
@@ -536,7 +536,7 @@ impl WindowFrame<'_> {
         if let Some(pacing_code) = pacing_code {
             stamp_unchanged_report(
                 &mut self.host.frame_reports,
-                self.state.pose_plan.is_some(),
+                false,
                 self.state.ran_loop_step,
                 self.host.app.rt(),
                 pacing_code,

@@ -17,27 +17,27 @@ use super::super::*;
 }
 
 impl StickyIndex {
+    /// Sparse-slot counterpart of [`Self::update`] scanning exiting slots via `tree`.
     #[inline]
-    #[doc(hidden)] pub fn update(
+    #[doc(hidden)] pub fn update_tree(
         &mut self,
         nodes_gen: u64,
-        nodes: &[Node],
+        tree: &types::TreeState,
         present_sticky: &[usize],
-        present_len: usize,
     ) {
         self.indices.clear();
         self.indices.extend_from_slice(present_sticky);
-        for (offset, n) in nodes[present_len..].iter().enumerate() {
-            if n.sticky.is_some() {
-                self.indices.push(present_len + offset);
+        for i in tree.exiting_slots() {
+            if tree.node(i).sticky.is_some() {
+                self.indices.push(i);
             }
         }
-        self.stamp = Some((nodes_gen, nodes.len(), nodes.as_ptr() as usize));
+        self.stamp = Some((nodes_gen, tree.slot_cap(), tree.storage_ptr()));
     }
 
     #[inline]
-    #[doc(hidden)] pub fn indices_for(&self, nodes_gen: u64, nodes: &[Node]) -> Option<&[usize]> {
-        (self.stamp == Some((nodes_gen, nodes.len(), nodes.as_ptr() as usize)))
+    #[doc(hidden)] pub fn indices_for(&self, nodes_gen: u64, tree: &types::TreeState) -> Option<&[usize]> {
+        (self.stamp == Some((nodes_gen, tree.slot_cap(), tree.storage_ptr())))
             .then_some(self.indices.as_slice())
     }
 
@@ -84,7 +84,7 @@ impl RuntimeCore {
             }
             return;
         }
-        for j in 0..self.tree.nodes.len() {
+        for (j, _) in self.tree.walk_nodes() {
             visit(j);
         }
     }
@@ -98,8 +98,7 @@ impl RuntimeCore {
         min_exclusive: Option<usize>,
         mut visit: impl FnMut(usize),
     ) {
-        let nodes = &self.tree.nodes;
-        if let Some(indices) = self.scroll.sticky_nodes.indices_for(self.tree.nodes_gen(), nodes) {
+        if let Some(indices) = self.scroll.sticky_nodes.indices_for(self.tree.nodes_gen(), &self.tree) {
             let preorder = self.tree.fresh_input_indices().is_some_and(|idx| idx.preorder);
             let start = match min_exclusive {
                 Some(s) if preorder => indices.partition_point(|&j| j <= s),

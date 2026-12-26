@@ -311,7 +311,7 @@ impl RuntimeCore {
     /// view that queried `Cx::is_action_available` / `Cx::has_key_context` / `Cx::shortcut_label`
     /// needs a same-frame follow-up commit (e.g. after `autofocus` or mounting a new handler).
     #[doc(hidden)] pub fn sync_keymap_after_commit(&mut self) -> bool {
-        self.kbd.keymap.tree_has_keymap = self.tree.nodes.iter().any(|n| {
+        self.kbd.keymap.tree_has_keymap = self.tree.walk_nodes().any(|(_, n)| {
             n.handlers
                 .get()
                 .is_some_and(|h| h.keymap.as_deref().is_some_and(|k| k.is_active()))
@@ -421,15 +421,14 @@ impl RuntimeCore {
     }
 
     fn keymap_chain_start(&self) -> Option<usize> {
-        let len = self.tree.nodes.len();
-        if len == 0 {
+        if self.tree.is_empty() {
             return None;
         }
-        if let Some(i) = self.focused_index().filter(|&i| i < len) {
+        if let Some(i) = self.focused_index().filter(|&i| self.tree.is_alive(i)) {
             (self.allowed(i) && !self.subtree_exiting(i)).then_some(i)
         } else if self.active_virtual_focus().is_some() {
             self.active_virtual_focus_host()
-                .filter(|&vl| vl < len && self.allowed(vl) && !self.subtree_exiting(vl))
+                .filter(|&vl| self.tree.is_alive(vl) && self.allowed(vl) && !self.subtree_exiting(vl))
         } else if self.focused_input().is_some() {
             self.kbd.focus.path().and_then(|path| {
                 std::iter::successors(
@@ -437,14 +436,14 @@ impl RuntimeCore {
                     |p| p.rsplit_once('/').map(|(head, _)| head),
                 )
                 .find_map(|p| self.node_index(p))
-                .filter(|&anc| anc < len && self.allowed(anc) && !self.subtree_exiting(anc))
+                .filter(|&anc| self.tree.is_alive(anc) && self.allowed(anc) && !self.subtree_exiting(anc))
             })
         } else {
             self.active_modal()
-                .filter(|&i| i < len)
+                .filter(|&i| self.tree.is_alive(i))
                 .or_else(|| {
                     let root = self.app_root();
-                    (root < len).then_some(root)
+                    self.tree.is_alive(root).then_some(root)
                 })
                 .filter(|&i| self.allowed(i) && !self.subtree_exiting(i))
         }
@@ -460,13 +459,12 @@ impl RuntimeCore {
 
     fn fill_keymap_focus_chain(&self, layer_scope: Option<usize>, chain: &mut Vec<usize>) {
         chain.clear();
-        let len = self.tree.nodes.len();
-        let layer_scope = layer_scope.filter(|&l| l < len);
+        let layer_scope = layer_scope.filter(|&l| self.tree.is_alive(l));
         let Some(start) = self.keymap_chain_start() else { return };
         let modal = self.active_modal_boundary(start);
         let mut cur = Some(start);
         while let Some(j) = cur {
-            if j >= len
+            if !self.tree.is_alive(j)
                 || !self.allowed(j)
                 || self.subtree_exiting(j)
                 || !modal.is_none_or(|m| self.in_modal_boundary(m, j))
@@ -485,12 +483,11 @@ impl RuntimeCore {
     /// while still stopping at explicit `El::inert`, exiting, out-of-bounds, or cyclic links.
     fn fill_keymap_window_fallback_chain(&self, chain: &mut Vec<usize>) {
         chain.clear();
-        let len = self.tree.nodes.len();
         let Some(start) = self.keymap_chain_start() else { return };
         let app_root = self.app_root();
         let mut cur = Some(start);
         while let Some(j) = cur {
-            if j >= len
+            if !self.tree.is_alive(j)
                 || self.tree.node(j).inert()
                 || self.subtree_exiting(j)
                 || chain.contains(&j)
@@ -503,7 +500,7 @@ impl RuntimeCore {
             }
             cur = self.tree.get_node(j).and_then(|n| n.parent());
         }
-        if app_root < len
+        if self.tree.is_alive(app_root)
             && !self.tree.node(app_root).inert()
             && !self.subtree_exiting(app_root)
             && !chain.contains(&app_root)
@@ -558,8 +555,8 @@ impl RuntimeCore {
             }
         }
         for &j in chain {
-            if let Some(ctx) = self.tree.nodes
-                .get(j)
+            if let Some(ctx) = self.tree
+                .get_node(j)
                 .and_then(|n| n.handlers.get())
                 .and_then(|h| h.keymap.as_deref())
                 .map(|k| &k.context)
@@ -629,8 +626,8 @@ impl RuntimeCore {
             })
             || chain.iter().copied().any(|j| {
                 !self.node_disabled(j)
-                    && self.tree.nodes
-                        .get(j)
+                    && self.tree
+                        .get_node(j)
                         .and_then(|n| n.handlers.get())
                         .and_then(|h| h.keymap.as_deref())
                         .is_some_and(|k| k.handler_for(id).is_some())

@@ -8,15 +8,10 @@
 //! `SelfOrigin` containment, or non-contiguous parent spans apply.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
-use std::sync::Arc;
-
-use rune_motion::{NodeId, Vec2};
-
 use super::super::round1;
 use crate::LiveRegion;
 use crate::a11y::node::A11yModalMask;
 use crate::el::ScrollAxes;
-use crate::present::{HitQuery, LayerSample, PresentBridge, PresentedFrame};
 use crate::runtime::motion::tracks::size_frac;
 #[allow(unused_imports)]
 use crate::runtime::web::ext::*;
@@ -44,22 +39,6 @@ impl Default for MirrorPose {
             force_drawn: false,
         }
     }
-}
-
-/// Matches `paint::retained::latch::present_event_time_s` using core `RuntimeCore` fields so
-/// `web::a11y` has no edge into `paint::retained`.
-#[inline]
-fn present_event_time_s(rt: &RuntimeCore) -> f64 {
-    if !rune_core::render_used::retained_layer_used() || rt.wall_start.is_none() {
-        return rt.clock;
-    }
-    let Some(bridge) = rt.paint.present.as_deref() else {
-        return rt.clock;
-    };
-    if let Some(at) = crate::input::time::current() {
-        return bridge.secs_for_instant(at);
-    }
-    bridge.wall_now_s()
 }
 
 #[inline]
@@ -103,14 +82,6 @@ pub trait WebA11yTreePoseCoreExt {
         in_control: bool,
         modal_mask: Option<&A11yModalMask>,
     ) -> bool;
-    fn retained_selected_frame(
-        &self,
-        bridge: &PresentBridge,
-    ) -> Option<Arc<PresentedFrame>>;
-    #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
-    fn has_retained_scroll_root(&self, id: NodeId) -> bool;
-    #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
-    fn has_retained_root_sample(&self, id: NodeId) -> bool;
     fn node_scroll_shift(&self, i: usize, is_scroll_x: bool) -> [f64; 2];
     fn mirror_rect_drawn(&self, i: usize, shift: [f64; 2], zoom: f32) -> [f32; 4];
     fn step_mirror_pose(
@@ -130,7 +101,7 @@ impl WebA11yTreePoseCoreExt for RuntimeCore {
     fn root_mirror_pose(&self, is_page: bool) -> MirrorPose {
         let extra = [0.0, if is_page { 0.0 } else { f64::from(self.fit_anchor_offset()) }];
         let force_drawn = !self.tree.built
-            || self.paint.drawn.len() != self.tree.nodes.len()
+            || self.paint.drawn.len() != self.tree.slot_cap()
             || !self.paint.turn_scratch.is_empty()
             || !self.motion.flying.is_empty()
             || !self.paint.self_origin_delta.is_empty();
@@ -179,51 +150,9 @@ impl WebA11yTreePoseCoreExt for RuntimeCore {
         keep_pres_group || keep_pres_live_box
     }
 
-    /// Selects the active `PresentedFrame` for `bridge` using the same frame-selection rules as
-    /// `PresentBridge::presented_content_pose`.
-    #[inline]
-    fn retained_selected_frame(
-        &self,
-        bridge: &PresentBridge,
-    ) -> Option<Arc<PresentedFrame>> {
-        if !bridge.has_active_layers() {
-            return None;
-        }
-        let confirmed_only = bridge.uses_confirmed_only_hits();
-        let query = bridge.effective_hit_query(&HitQuery::hover(Vec2::ZERO, present_event_time_s(self)));
-        bridge
-            .select_frame_for_query(&query)
-            .map(|(f, _, _)| f)
-            .ok()
-            .or_else(|| (!confirmed_only).then(|| bridge.latest_frame()).flatten())
-    }
-
-    #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
-    #[inline]
-    fn has_retained_scroll_root(&self, id: NodeId) -> bool {
-        self.retained_root_sample(id).is_some_and(|(s, _, _)| s.populated_scroll.is_some())
-    }
-
-    #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
-    #[inline]
-    fn has_retained_root_sample(&self, id: NodeId) -> bool {
-        self.retained_root_sample(id).is_some()
-    }
-
-    /// Active scroll shift `[sx, sy]` in view points for node `i`, reading the presented retained
-    /// scroll layer's `snapped_scroll_offset` when one is rooted at `i` and falling back to
-    /// `st.drawn`.
+    /// Active scroll shift `[sx, sy]` in view points for node `i`, reading `st.drawn`.
     fn node_scroll_shift(&self, i: usize, is_scroll_x: bool) -> [f64; 2] {
         let id = self.tree.node(i).id;
-        if let Some((sample, _, _)) = self.retained_root_sample(id)
-            && sample.populated_scroll.is_some()
-        {
-            let raw = [
-                f64::from(sample.snapped_scroll_offset.x),
-                f64::from(sample.snapped_scroll_offset.y),
-            ];
-            return if is_scroll_x { [raw[0], 0.0] } else { self.content_to_window_f64(i, raw) };
-        }
         let Some(st) = self.scroll.scrolls.get(&id) else {
             return [0.0, 0.0];
         };
@@ -238,7 +167,7 @@ impl WebA11yTreePoseCoreExt for RuntimeCore {
     /// and suppressed unresolved-anchor `[0.0; 4]` boxes and avoiding an `f32` `[x + w, y + h]`
     /// edge round-trip) plus any active retained-layer presentation offset.
     fn mirror_rect_drawn(&self, i: usize, shift: [f64; 2], zoom: f32) -> [f32; 4] {
-        let r = if self.tree.built && self.paint.drawn.len() == self.tree.nodes.len() {
+        let r = if self.tree.built && self.paint.drawn.len() == self.tree.slot_cap() {
             self.offset_xywh_for_presented(i, self.paint.drawn[i])
         } else {
             self.target_rect_in_window(i)
@@ -266,7 +195,7 @@ impl WebA11yTreePoseCoreExt for RuntimeCore {
     ) -> ([f32; 4], MirrorPose) {
         let n = self.tree.node(i);
         let own_force_drawn = !contiguous
-            || !self.scene.contains(n.id)
+            || !self.scene_contains_at(i, n.id)
             || (self.tree.has_above && n.above.is_some())
             || n.vis.screen_box();
         let drawn_fallback = || {
@@ -278,17 +207,17 @@ impl WebA11yTreePoseCoreExt for RuntimeCore {
         }
         let parent_id = n.parent().map(|p| self.tree.node(p).id);
         let Some((exact, y0_raw, anchor_y)) =
-            self.scene.resting_child_world_pose(n.id, parent_id, (up.scene_origin[0], up.scene_origin[1]))
+            self.scene_resting_child_world_pose(n.id, parent_id, (up.scene_origin[0], up.scene_origin[1]))
         else {
             return drawn_fallback();
         };
         let x0_raw = if let Some((pres, [ox, _])) =
-            self.scene.presented_resting_with_parent_origin(n.id, up.scene_origin)
+            self.scene_presented_resting_with_parent_origin(n.id, up.scene_origin)
             && pres.parent == parent_id
         {
             ox
         } else {
-            self.scene.exact_x_f64(n.id).unwrap_or_else(|| f64::from(exact.x))
+            self.scene_exact_x_f64_at(i, n.id).unwrap_or_else(|| f64::from(exact.x))
         };
         let mut extra = up.extra;
         let row_dy = if !self.paint.row_dy_exact.is_empty() {
@@ -308,39 +237,8 @@ impl WebA11yTreePoseCoreExt for RuntimeCore {
             extra[1] += f64::from(stuck[1]);
         }
         if n.handlers.get().is_some_and(|h| h.press_offset.is_some()) {
-            extra[0] += f64::from(self.scene.get(n.id, P_PRESS_OX).unwrap_or(0.0));
-            extra[1] += f64::from(self.scene.get(n.id, P_PRESS_OY).unwrap_or(0.0));
-        }
-        let mut retained_child_scroll = [0.0f64; 2];
-        if let Some((sample, base_scroll, fixed_viewport_box)) = self.retained_root_sample(n.id) {
-            let is_scrollport = n.scroll.is_some() || fixed_viewport_box;
-            let scroll_delta = if sample.populated_scroll.is_some() {
-                [
-                    f64::from(sample.snapped_scroll_offset.x) - f64::from(base_scroll.x),
-                    f64::from(sample.snapped_scroll_offset.y) - f64::from(base_scroll.y),
-                ]
-            } else {
-                [0.0, 0.0]
-            };
-            // Match `presented_pose_for`: scrollports stay at `snapped_translation` (their DOM
-            // container or unmirrored-scroll branch carries scroll), while retained layers using
-            // `with_scroll()` without `El::scroll()` slide with the presenter's `content_delta`.
-            let root_delta = if is_scrollport {
-                [f64::from(sample.snapped_translation.x), f64::from(sample.snapped_translation.y)]
-            } else {
-                [
-                    f64::from(sample.snapped_translation.x) - scroll_delta[0],
-                    f64::from(sample.snapped_translation.y) - scroll_delta[1],
-                ]
-            };
-            if root_delta[0] != 0.0 || root_delta[1] != 0.0 {
-                let inv = 1.0 / up.scale.max(1e-4);
-                extra[0] += root_delta[0] * inv;
-                extra[1] += root_delta[1] * inv;
-            }
-            if is_scrollport && n.scroll.is_none() {
-                retained_child_scroll = scroll_delta;
-            }
+            extra[0] += f64::from(self.scene_get_at(i, n.id, P_PRESS_OX).unwrap_or(0.0));
+            extra[1] += f64::from(self.scene_get_at(i, n.id, P_PRESS_OY).unwrap_or(0.0));
         }
         let base_w = f64::from(exact.w).max(0.0);
         let row_h = self.paint.row_h_at(i);
@@ -397,10 +295,6 @@ impl WebA11yTreePoseCoreExt for RuntimeCore {
                 child_extra[0] -= scroll[0] * inv;
                 child_extra[1] -= scroll[1] * inv;
             }
-        } else if retained_child_scroll != [0.0, 0.0] {
-            let inv = 1.0 / sc_i.max(1e-4);
-            child_extra[0] -= retained_child_scroll[0] * inv;
-            child_extra[1] -= retained_child_scroll[1] * inv;
         }
         (
             rect,
@@ -413,23 +307,5 @@ impl WebA11yTreePoseCoreExt for RuntimeCore {
                 force_drawn: false,
             },
         )
-    }
-}
-
-trait WebA11yTreePoseHelpers {
-    fn retained_root_sample(&self, id: NodeId) -> Option<(LayerSample, Vec2, bool)>;
-}
-
-impl WebA11yTreePoseHelpers for RuntimeCore {
-    #[inline]
-    fn retained_root_sample(&self, id: NodeId) -> Option<(LayerSample, Vec2, bool)> {
-        let bridge = self.paint.present.as_deref()?;
-        if !bridge.has_active_layers() {
-            return None;
-        }
-        let content = bridge.contents.iter().find(|c| c.root_node == id)?;
-        let frame = self.retained_selected_frame(bridge)?;
-        let sample = *frame.layer(content.layer_id)?;
-        Some((sample, content.base_scroll_offset, content.painted_coverage.fixed_viewport_box))
     }
 }

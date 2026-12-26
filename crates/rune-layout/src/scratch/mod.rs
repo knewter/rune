@@ -25,6 +25,16 @@ use crate::types::{
     Overflow,
 };
 
+/// Bit mask covering the 6 packed `auto_height` memo bits (`0..2`: `def = false`,
+/// `2..4`: `def = true`, `4..6`: `two_pass_kdef_invariant_row`) in [`SolverScratch::height_mono`].
+pub(crate) const AUTO_HEIGHT_MASK: u8 = 0x3F;
+/// Bit shift for the 2-bit `subtree_height_monotonic` memo in [`SolverScratch::height_mono`].
+pub(crate) const HEIGHT_MONO_SHIFT: u8 = 6;
+/// Bit mask covering the 2-bit `subtree_height_monotonic` memo (bits `6..8`).
+pub(crate) const HEIGHT_MONO_MASK: u8 = !AUTO_HEIGHT_MASK;
+
+const _: () = assert!(AUTO_HEIGHT_MASK == (1u8 << HEIGHT_MONO_SHIFT) - 1);
+
 /// Callback receiving total retained heap bytes across a [`crate::LayoutStore`]'s scratch arenas.
 pub type ScratchGaugeHook = fn(usize);
 
@@ -35,34 +45,64 @@ pub fn set_scratch_gauge_hook(hook: ScratchGaugeHook) {
     SCRATCH_GAUGE_HOOK.set(hook).ok();
 }
 
+/// 4-byte NaN-boxed `Option<f32>` storing a non-canonical quiet NaN sentinel for `None`.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub(crate) struct OptF32(u32);
+
+impl OptF32 {
+    pub(crate) const NONE_BITS: u32 = 0x7ff8_0001;
+    pub(crate) const NONE: Self = Self(Self::NONE_BITS);
+    #[inline] pub(crate) const fn from_option(v: Option<f32>) -> Self {
+        match v {
+            None => Self::NONE,
+            Some(x) => Self(if x.to_bits() == Self::NONE_BITS { f32::NAN.to_bits() } else { x.to_bits() }),
+        }
+    }
+    #[inline] pub(crate) const fn to_option(self) -> Option<f32> { if self.0 == Self::NONE_BITS { None } else { Some(f32::from_bits(self.0)) } }
+    #[inline] pub(crate) const fn is_some(self) -> bool { !self.is_none() }
+    #[inline] pub(crate) const fn is_none(self) -> bool { self.0 == Self::NONE_BITS }
+    #[cfg(test)]
+    #[inline] pub(crate) const fn unwrap_or(self, default: f32) -> f32 { if self.0 == Self::NONE_BITS { default } else { f32::from_bits(self.0) } }
+}
+impl fmt::Debug for OptF32 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { fmt::Debug::fmt(&self.to_option(), f) }
+}
+
+/// 8-byte NaN-boxed `Size<Option<f32>>`.
+pub(crate) type OptSize = Size<OptF32>;
+impl Size<OptF32> {
+    #[inline] pub(crate) const fn from_option(s: Size<Option<f32>>) -> Self { Self { width: OptF32::from_option(s.width), height: OptF32::from_option(s.height) } }
+    #[inline] pub(crate) const fn to_option(self) -> Size<Option<f32>> { Size { width: self.width.to_option(), height: self.height.to_option() } }
+}
+
 /// Intermediate state for one in-flow flex item inside [`SolverScratch::flex_items`].
 #[derive(Debug)]
 pub(crate) struct FlexItem {
     pub(crate) node: NodeId,
     pub(crate) order: u32,
     pub(crate) css_order: i32,
-    pub(crate) size: Size<Option<f32>>,
+    pub(crate) size: OptSize,
     pub(crate) size_style: Size<Dimension>,
-    pub(crate) min_size: Size<Option<f32>>,
-    pub(crate) max_size: Size<Option<f32>>,
-    pub(crate) aspect_ratio: Option<f32>,
+    pub(crate) flex_basis_style: Dimension,
+    pub(crate) min_size: OptSize,
+    pub(crate) max_size: OptSize,
+    pub(crate) aspect_ratio: OptF32,
     pub(crate) align_self: AlignSelf,
     pub(crate) overflow: Point<Overflow>,
     pub(crate) contain: Contain,
+    pub(crate) flags: u8,
     pub(crate) scrollbar_width: f32,
     pub(crate) flex_shrink: f32,
     pub(crate) flex_grow: f32,
-    pub(crate) flex_basis_is_definite: bool,
     pub(crate) resolved_minimum_main_size: f32,
     pub(crate) relative_inset: Size<f32>,
     pub(crate) margin: Rect<f32>,
-    pub(crate) margin_is_auto: Rect<bool>,
     pub(crate) padding: Rect<f32>,
     pub(crate) border: Rect<f32>,
     pub(crate) flex_basis: f32,
     pub(crate) inner_flex_basis: f32,
     pub(crate) violation: f32,
-    pub(crate) frozen: bool,
     pub(crate) content_flex_fraction: f32,
     pub(crate) hypothetical_inner_size: Size<f32>,
     pub(crate) hypothetical_outer_size: Size<f32>,
@@ -75,16 +115,34 @@ pub(crate) struct FlexItem {
 }
 
 impl FlexItem {
+    pub(crate) const MARGIN_TOP: u8 = 1 << 0;
+    pub(crate) const MARGIN_RIGHT: u8 = 1 << 1;
+    pub(crate) const MARGIN_BOTTOM: u8 = 1 << 2;
+    pub(crate) const MARGIN_LEFT: u8 = 1 << 3;
+    pub(crate) const FLEX_BASIS_DEFINITE: u8 = 1 << 4;
+    pub(crate) const FROZEN: u8 = 1 << 5;
+    pub(crate) const CONTENT_BOX: u8 = 1 << 6;
+
+    #[inline] pub(crate) const fn pack_flags(m: Rect<bool>, content_box: bool) -> u8 {
+        (m.top as u8) | ((m.right as u8) << 1) | ((m.bottom as u8) << 2) | ((m.left as u8) << 3) | ((content_box as u8) << 6)
+    }
+    #[inline] fn set_flag(&mut self, bit: u8, v: bool) { if v { self.flags |= bit; } else { self.flags &= !bit; } }
+    #[inline] pub(crate) const fn margin_is_auto(&self) -> Rect<bool> {
+        Rect { left: self.flags & Self::MARGIN_LEFT != 0, right: self.flags & Self::MARGIN_RIGHT != 0, top: self.flags & Self::MARGIN_TOP != 0, bottom: self.flags & Self::MARGIN_BOTTOM != 0 }
+    }
+    #[inline] pub(crate) const fn flex_basis_is_definite(&self) -> bool { (self.flags & Self::FLEX_BASIS_DEFINITE) != 0 }
+    #[inline] pub(crate) fn set_flex_basis_is_definite(&mut self, v: bool) { self.set_flag(Self::FLEX_BASIS_DEFINITE, v); }
+    #[inline] pub(crate) const fn is_frozen(&self) -> bool { (self.flags & Self::FROZEN) != 0 }
+    #[inline] pub(crate) fn set_frozen(&mut self, v: bool) { self.set_flag(Self::FROZEN, v); }
+    #[inline] pub(crate) const fn is_content_box(&self) -> bool { (self.flags & Self::CONTENT_BOX) != 0 }
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn is_scroll_container(&self) -> bool {
         self.overflow.x.is_scroll_container() | self.overflow.y.is_scroll_container()
     }
-
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn participates_in_baseline_alignment(&self, dir: FlexDirection) -> bool {
-        self.align_self.keyword == AlignItemsKeyword::Baseline
-            && !self.margin_is_auto.cross_start(dir)
-            && !self.margin_is_auto.cross_end(dir)
+        let m = self.margin_is_auto();
+        self.align_self.keyword == AlignItemsKeyword::Baseline && !m.cross_start(dir) && !m.cross_end(dir)
     }
 }
 
@@ -272,14 +330,17 @@ pub(crate) struct SolverScratch {
     /// LIFO stack of validated `FastChild` records shared across nested `fast_col` / `fast_row` frames.
     pub(crate) fast_children: Vec<FastChild>,
     pub(crate) order_keys: Vec<(u64, u32)>,
-    /// Persistent memo for `subtree_height_monotonic` (`0 = unknown, 1 = monotonic, 2 = non-monotonic`),
-    /// invalidated on store mutations and cleared on clear/compaction/idle trim.
+    /// Persistent packed per-slot memo, invalidated on store mutations and cleared on
+    /// clear/compaction/idle trim (`0 = unknown, 1 = ok/monotonic, 2 = no/non-monotonic`):
+    /// - bits `0..2`: `auto_height_container_safe(_, false)`
+    /// - bits `2..4`: `auto_height_container_safe(_, true)`
+    /// - bits `4..6`: `two_pass_kdef_invariant_row`
+    /// - bits `6..8`: `subtree_height_monotonic`
+    ///
+    /// `scroll_cull_targets` changes clear only bits `0..6` ([`AUTO_HEIGHT_MASK`]) on affected
+    /// slots and ancestors, preserving bits `6..8`.
     pub(crate) height_mono: Vec<u8>,
     pub(crate) height_mono_stack: Vec<(u32, u32)>,
-    /// Per-solve packed memo for `auto_height_container_safe` and `two_pass_kdef_invariant_row`
-    /// (bits `0..2`: `def = false`, `2..4`: `def = true`, `4..6`: 2-pass row;
-    /// `0 = unknown, 1 = ok, 2 = no`). Cleared on every `solve_root` via `clear_transient()`.
-    pub(crate) auto_height_safe: Vec<u8>,
     pub(crate) auto_height_stack: Vec<(u32, u32)>,
     #[cfg(any(feature = "css-grid", test))]
     pub(crate) grid_cols: Vec<GridTrackState>,
@@ -312,7 +373,6 @@ pub(crate) struct SolverScratch {
     peak_fast_children: usize,
     pub(crate) peak_order_keys: usize,
     pub(crate) peak_height_mono: usize,
-    pub(crate) peak_auto_height_safe: usize,
     #[cfg(any(feature = "css-grid", test))]
     peak_grid_cols: usize,
     #[cfg(any(feature = "css-grid", test))]
@@ -424,7 +484,6 @@ impl SolverScratch {
             order_keys: Vec::new(),
             height_mono: Vec::new(),
             height_mono_stack: Vec::new(),
-            auto_height_safe: Vec::new(),
             auto_height_stack: Vec::new(),
             #[cfg(any(feature = "css-grid", test))]
             grid_cols: Vec::new(),
@@ -457,7 +516,6 @@ impl SolverScratch {
             peak_fast_children: 0,
             peak_order_keys: 0,
             peak_height_mono: 0,
-            peak_auto_height_safe: 0,
             #[cfg(any(feature = "css-grid", test))]
             peak_grid_cols: 0,
             #[cfg(any(feature = "css-grid", test))]
@@ -488,7 +546,6 @@ impl SolverScratch {
         self.fast_children.clear();
         self.order_keys.clear();
         self.height_mono_stack.clear();
-        self.auto_height_safe.clear();
         self.auto_height_stack.clear();
         #[cfg(any(feature = "css-grid", test))]
         {
@@ -579,7 +636,6 @@ impl SolverScratch {
             + self.order_keys.capacity() * size_of::<(u64, u32)>()
             + self.height_mono.capacity() * size_of::<u8>()
             + self.height_mono_stack.capacity() * size_of::<(u32, u32)>()
-            + self.auto_height_safe.capacity() * size_of::<u8>()
             + self.auto_height_stack.capacity() * size_of::<(u32, u32)>()
             + grid_bytes
             + self.oof_list.capacity() * size_of::<OofCandidate>()
@@ -619,7 +675,6 @@ impl SolverScratch {
             if self.height_mono_stack.capacity() > 64 {
                 self.height_mono_stack.shrink_to(64);
             }
-            shrink_scratch_vec(&mut self.auto_height_safe, &mut self.peak_auto_height_safe, 64);
             self.auto_height_stack.clear();
             if self.auto_height_stack.capacity() > 64 {
                 self.auto_height_stack.shrink_to(64);

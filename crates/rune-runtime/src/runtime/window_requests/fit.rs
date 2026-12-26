@@ -174,7 +174,7 @@ impl RuntimeCore {
     /// Current fitted-window vertical anchor offset for the committed root.
     #[inline]
     #[doc(hidden)] pub fn fit_anchor_offset(&self) -> f32 {
-        let Some(root) = self.tree.nodes.first() else { return 0.0 };
+        let Some(root) = self.tree.root_slot().map(|r| self.tree.node(r)) else { return 0.0 };
         self.fit_anchor_offset_for(self.node_h(root), self.host.resize_anchor)
     }
 
@@ -183,7 +183,7 @@ impl RuntimeCore {
     /// height.
     #[doc(hidden)] pub fn content_height(&mut self, app: &dyn ViewDriver) -> f32 {
         let measured = self.measure_pass(app, &Tx::default(), false);
-        let height = measured.nodes.first().map_or(self.viewport.1, |root| measured.geom().h(root));
+        let height = measured.probe_tree.as_deref().and_then(|t| t.root_slot().map(|r| measured.geom(t).h(t.node(r)))).unwrap_or(self.viewport.1);
         self.discard_measured(measured);
         self.host.content_height_from(height)
     }
@@ -194,7 +194,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn measure_content(&mut self, app: &dyn ViewDriver) -> (f32, f32) {
         let measured = self.measure_pass(app, &Tx::default(), false);
         let zoom = measured.zoom;
-        let size = measured.nodes.first().map_or(self.viewport, |root| measured.geom().size(root));
+        let size = measured.probe_tree.as_deref().and_then(|t| t.root_slot().map(|r| measured.geom(t).size(t.node(r)))).unwrap_or(self.viewport);
         self.discard_measured(measured);
         (size.0 * zoom, size.1 * zoom)
     }
@@ -203,7 +203,7 @@ impl RuntimeCore {
     /// layout (not interpolated spring rects).
     #[cfg(all(any(test, feature = "test-helpers"), not(target_arch = "wasm32")))]
     #[doc(hidden)] pub fn committed_content_size(&self) -> Option<(f32, f32)> {
-        let root = self.tree.nodes.first()?;
+        let root = self.tree.node(self.tree.root_slot()?);
         let (w, h) = self.node_size(root);
         Some((w * self.host.zoom.k, h * self.host.zoom.k))
     }

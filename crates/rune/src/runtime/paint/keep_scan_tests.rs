@@ -26,7 +26,7 @@ fn make(mark: bool) -> Runtime<State> {
     let mut rt = Runtime::new(State { mark: None }, view, (320.0, 320.0), Env::new(true, 2.0));
     rt.frame(0.0);
     if mark {
-        rt.state.mark = Some(rt.core().tree.nodes[idx(&rt, "t2")].path.to_string());
+        rt.state.mark = Some(rt.core().tree.node(idx(&rt, "t2")).path.to_string());
         rt.invalidate();
         rt.frame(1.0 / 60.0);
     }
@@ -34,7 +34,7 @@ fn make(mark: bool) -> Runtime<State> {
 }
 
 fn idx(rt: &Runtime<State>, key: &str) -> usize {
-    rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap()
+    rt.core().tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap()
 }
 
 fn assert_same<S: 'static>(copy: &Runtime<S>, fresh: &Runtime<S>, label: &str) {
@@ -206,8 +206,8 @@ fn folded_layer_descendants_never_copy_independently_while_owner_stays_keepable(
         r.frame(0.0);
         r.frame(dt);
     }
-    let wrap_idx = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("wrap")).unwrap();
-    let icon_idx = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("icon")).unwrap();
+    let wrap_idx = strict.core().tree.find_slot(|n| n.key.as_deref() == Some("wrap")).unwrap();
+    let icon_idx = strict.core().tree.find_slot(|n| n.key.as_deref() == Some("icon")).unwrap();
     assert!(strict.core().paint.keep.or_init().recs[wrap_idx].keep(), "folding owner itself remains keepable");
     assert!(!strict.core().paint.keep.or_init().recs[icon_idx].keep(), "folded descendant cannot be copied independently");
     copy.core_mut().paint.keep.or_insert().force_copy = true;
@@ -259,9 +259,9 @@ fn folded_layer_descendants_never_copy_independently_while_owner_stays_keepable(
             r.frame(dt);
         }
         // Verify nested folding keeps the outermost owner keepable while clearing inner and icon.
-        let outer_i = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("outer")).unwrap();
-        let inner_i = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("inner")).unwrap();
-        let icon_i = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("icon")).unwrap();
+        let outer_i = strict.core().tree.find_slot(|n| n.key.as_deref() == Some("outer")).unwrap();
+        let inner_i = strict.core().tree.find_slot(|n| n.key.as_deref() == Some("inner")).unwrap();
+        let icon_i = strict.core().tree.find_slot(|n| n.key.as_deref() == Some("icon")).unwrap();
         assert!(strict.core().paint.keep.or_init().recs[outer_i].keep(), "outer folded owner stays keepable");
         assert!(!strict.core().paint.keep.or_init().recs[inner_i].keep(), "inner folded scope is not independently keepable");
         assert!(!strict.core().paint.keep.or_init().recs[icon_i].keep(), "leaf under nested fold is not independently keepable");
@@ -350,7 +350,7 @@ fn follow_keeps_preserves_paint_keep_and_matches_fresh_paint() { let _sp = rune_
     copy.core_mut().paint.keep.or_insert().force_copy = true;
     let mut fresh = setup();
 
-    let pane_id = strict.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("pane")).unwrap().id;
+    let pane_id = strict.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("pane")).unwrap().id;
     let mut kept_during_follow = 0usize;
     let mut max_kept_on_follow = 0usize;
 
@@ -536,7 +536,7 @@ fn rebase_with_deltas_matches_rebase_and_fast_paths_zero_extra_deltas() {
     let mut rec_empty = PaintRec {
         id: NodeId(10),
         inst_start: 12,
-        end: 4,
+        subtree_len: 4,
         ..PaintRec::default()
     };
     rec_empty.store_ranges(&mut prev_extras, [[0, 0]; 7], 0, 16);
@@ -545,7 +545,7 @@ fn rebase_with_deltas_matches_rebase_and_fast_paths_zero_extra_deltas() {
     let mut rec_full = PaintRec {
         id: NodeId(11),
         inst_start: 12,
-        end: 6,
+        subtree_len: 6,
         ..PaintRec::default()
     };
     rec_full.set_capture_slot(3);
@@ -571,8 +571,8 @@ fn rebase_with_deltas_matches_rebase_and_fast_paths_zero_extra_deltas() {
             assert_eq!(ex_fast, ex_ref, "{label}: extras mismatch");
             assert_eq!(r_fast.inst(&ex_fast), r_ref.inst(&ex_ref), "{label}: inst mismatch");
             assert_eq!(r_fast.glyphs(&ex_fast), r_ref.glyphs(&ex_ref), "{label}: glyphs mismatch");
-            assert_eq!(r_fast.end, r_ref.end, "{label}: end mismatch");
-            assert_eq!(r_fast.up, r_ref.up, "{label}: up mismatch");
+            assert_eq!(r_fast.subtree_len, r_ref.subtree_len, "{label}: subtree_len mismatch");
+            assert_eq!(r_fast.parent_slot, r_ref.parent_slot, "{label}: parent_slot mismatch");
             assert_eq!(r_fast.inh, r_ref.inh, "{label}: inh mismatch");
             assert_eq!(r_fast.extra_base(), r_ref.extra_base(), "{label}: extra_base mismatch");
             assert_eq!(r_fast.range_mask, r_ref.range_mask, "{label}: range_mask mismatch");
@@ -589,7 +589,7 @@ fn rebase_with_deltas_matches_rebase_and_fast_paths_zero_extra_deltas() {
                 assert_eq!(r_fast.pages(&ex_fast), [bases[6] as u32, bases[6] as u32 + 4], "{label}: pages");
                 assert_eq!(r_fast.images(&ex_fast), [bases[7] as u32, bases[7] as u32 + 2], "{label}: images");
                 assert_eq!(r_fast.glyphs(&ex_fast), 7, "{label}: glyphs");
-                assert_eq!(r_fast.capture_slot(), crate::runtime::paint::retained::keep::ACTIVE_CAPTURE_SLOT, "{label}: capture_slot");
+                assert_eq!(r_fast.capture_slot(), u8::MAX, "{label}: capture_slot");
             }
 
             let mut ex_kept = Vec::new();
@@ -744,9 +744,7 @@ fn scan_dynamic_excl_matches_dynamic_ok_and_sticky_ancestors_reuse_with_holds() 
     let find = |rt: &Runtime<()>, key: &str| {
         rt.core()
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some(key))
+            .find_slot(|n| n.key.as_deref() == Some(key))
             .unwrap()
     };
     let (r0, r1, r2, r3, r4, r5, vp) = (
@@ -762,12 +760,12 @@ fn scan_dynamic_excl_matches_dynamic_ok_and_sticky_ancestors_reuse_with_holds() 
     // 1. Direct exhaustive parity between O(K) `prepare_scan_ctx` + `own_and_dynamic` and
     //    ground-truth `dynamic_ok` across all 5 sparse exclusion sources simultaneously.
     for rt in [&mut copy, &mut fresh] {
-        let id0 = rt.core().tree.nodes[r0].id;
-        let id1 = rt.core().tree.nodes[r1].id;
-        let id2 = rt.core().tree.nodes[r2].id;
-        let p3 = rt.core().tree.nodes[r3].path.to_string();
-        let p4 = rt.core().tree.nodes[r4].path.clone();
-        let pvp = rt.core().tree.nodes[vp].path.clone();
+        let id0 = rt.core().tree.node(r0).id;
+        let id1 = rt.core().tree.node(r1).id;
+        let id2 = rt.core().tree.node(r2).id;
+        let p3 = rt.core().tree.node(r3).path.to_string();
+        let p4 = rt.core().tree.node(r4).path.clone();
+        let pvp = rt.core().tree.node(vp).path.clone();
 
         rt.core_mut().motion.set_reveal_for_test(
             id0,
@@ -839,7 +837,7 @@ fn scan_dynamic_excl_matches_dynamic_ok_and_sticky_ancestors_reuse_with_holds() 
         0,
         "unaffected sibling row-5 must stay clear of SCAN_DYNAMIC_EXCL"
     );
-    let n = copy.core().tree.nodes.len();
+    let n = copy.core().tree.live_len();
     for i in 0..n {
         let (_, fast_fit) = super::own_and_dynamic(copy.core(), &ctx, i);
         let flags = copy.core().paint.keep.or_init().scan_flags[i];
@@ -934,21 +932,13 @@ fn same_topo_structural_detection_and_end_reuse_across_commits() {
         col().key("root").size(240.0, 240.0).child(group_a).child(group_b)
     }
 
-    let oracle_ends = |nodes: &[Node]| -> Vec<u32> {
-        let n = nodes.len();
-        let mut end = vec![n as u32; n];
-        let mut open: Vec<usize> = Vec::new();
-        for i in 0..n {
-            let parent = nodes[i].parent();
-            while let Some(&r) = open.last()
-                && parent.is_none_or(|p| r > p)
-            {
-                end[r] = i as u32;
-                open.pop();
-            }
-            open.push(i);
+    let oracle_lens = |tree: &types::TreeState| -> Vec<u32> {
+        let mut lens = vec![0u32; tree.slot_cap()];
+        for (i, _) in tree.iter_slot_nodes() {
+            let band = tree.is_present(i);
+            lens[i] = tree.walk_preorder(i).filter(|&d| tree.is_present(d) == band).count() as u32;
         }
-        end
+        lens
     };
 
     let dt = 1.0 / 60.0;
@@ -993,7 +983,7 @@ fn same_topo_structural_detection_and_end_reuse_across_commits() {
             let k = copy.core().paint.keep.or_init();
             assert!(k.on, "{label}: PaintKeep must be active");
             assert_eq!(k.last_same_topo, expect_same_topo, "{label}: last_same_topo mismatch");
-            assert_eq!(k.end, oracle_ends(&copy.core().tree.nodes), "{label}: k.end diverged from stack oracle");
+            assert_eq!(k.subtree_len, oracle_lens(&copy.core().tree), "{label}: k.subtree_len diverged from oracle");
             assert_eq!(k.end_nodes_gen, Some(copy.core().tree.nodes_gen()), "{label}: end_nodes_gen not synced");
         }
         assert_eq!(copy.paint_keep_mismatches(), 0, "{label}: strict mismatch");

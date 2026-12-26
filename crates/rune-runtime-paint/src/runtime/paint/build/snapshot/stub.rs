@@ -128,6 +128,9 @@ impl PaintBuildSnapshotStubCoreExt for RuntimeCore {
             .map_or((false, None), |fast| (fast.last_idle_quiet_skip, fast.idle_stamp));
         let quiet_skip = last_idle_quiet_skip
             && !animating
+            && !self.stale()
+            && !self.has_immediate_wake_pending()
+            && !self.wake_deadline().is_some_and(|due| due <= self.clock)
             && was_built
             && self.tree.build_gen == build_gen0
             && self.commit.commits == commits0
@@ -232,6 +235,15 @@ impl PaintBuildSnapshotStubCoreExt for RuntimeCore {
         _matrix: crate::color_matrix::ColorMatrix,
     ) {
     }
+}
+
+#[inline(always)]
+pub(crate) fn paint_or_snapshot_node_box_with(
+    core: &mut RuntimeCore,
+    node: primitives::NodePaint<'_>,
+    sel_ranges: crate::runtime::paint::content::SelRanges<'_>,
+) -> (Option<usize>, Option<usize>, [f32; 4]) {
+    primitives::paint_node_box_with(core, node, sel_ranges)
 }
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]

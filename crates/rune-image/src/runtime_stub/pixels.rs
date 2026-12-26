@@ -250,6 +250,9 @@ impl Pixels {
     }
 
     #[inline]
+    pub fn rearm_gpu_only_reload(&self) {}
+
+    #[inline]
     pub fn with_animation_control(&self, _control: &AnimationControl) -> Pixels {
         self.clone()
     }
@@ -324,6 +327,18 @@ impl Pixels {
     }
 
     #[doc(hidden)]
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn cache_signature(&self) -> Option<(u64, u64)> {
+        Some(self.signature())
+    }
+
+    #[doc(hidden)]
     pub fn signature(&self) -> (u64, u64) {
         let frame = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         (self.id, frame.generation)
@@ -374,6 +389,22 @@ impl Pixels {
 
     pub fn set_gpu_only(&self, width: u32, height: u32, rgba: Vec<u8>) {
         self.set_gamut(width, height, rgba, ColorGamut::Srgb);
+    }
+
+    pub fn restore_gpu_only(&self, width: u32, height: u32, rgba: Vec<u8>) {
+        self.set_gamut(width, height, rgba, ColorGamut::Srgb);
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn restore_gpu_only_if_generation(
+        &self,
+        _expected_generation: u64,
+        _width: u32,
+        _height: u32,
+        _rgba: Vec<u8>,
+    ) -> bool {
+        false
     }
 
     pub fn set_gpu_only_gamut(&self, width: u32, height: u32, rgba: Vec<u8>, gamut: ColorGamut) {

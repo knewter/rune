@@ -35,6 +35,7 @@ enum PendingTell {
 
 #[inline]
 fn viewport_scroll_pos(
+    tree: &types::TreeState,
     n: &Node,
     geom: types::NodeGeom<'_>,
     scene: &Scene,
@@ -44,7 +45,7 @@ fn viewport_scroll_pos(
 ) -> crate::ScrollPos {
     let (vw, vh) = geom.size(n); let viewport = [vw, vh];
     // The presented rect is snapped to the pixel grid; only a spring moves it further.
-    let drawn = scene.presented(n.id).map_or(viewport, |p| {
+    let drawn = scene_access::presented(scene_access::SceneReadCtx::from_geom(tree, geom, scene), n.id).map_or(viewport, |p| {
         let near = |drawn: f32, target: f32| {
             if (drawn - target).abs() > 0.05 {
                 drawn
@@ -72,7 +73,7 @@ impl RuntimeCore {
         max: [f32; 2],
         source: crate::ScrollSource,
     ) -> crate::ScrollPos {
-        viewport_scroll_pos(self.tree.node(i), self.geom(), &self.scene, offset, max, source)
+        viewport_scroll_pos(&self.tree, self.tree.node(i), self.geom(), &self.scene, offset, max, source)
     }
 
     /// A keep resolves against drawn geometry. Refresh just the thumb before the
@@ -89,7 +90,7 @@ impl RuntimeCore {
             let source = prev.map_or(crate::ScrollSource::None, |old| old.source);
             let offset = [st.x.offset as f32, st.offset as f32 + st.slack.height()];
             let max = [st.x.max as f32, st.max as f32];
-            let at = viewport_scroll_pos(n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source);
+            let at = viewport_scroll_pos(&self.tree, n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source);
             if prev.is_some_and(|old| same_geometry(old, at)) {
                 continue;
             }
@@ -116,8 +117,7 @@ impl RuntimeCore {
         let painted = |path: &str| {
             let id = self.tree.id_of_path(path)?;
             let i = self.tree.index_of_id(id)?;
-            if self.tree.built_ids.get(i) == Some(&id) { Some(i) }
-            else { self.tree.built_ids.iter().position(|&old| old == id) }
+            self.tree.built_slot_of_id(i, id)
         };
         let track = painted(&path)?;
         let slot = painted(&crate::child_path(&path, "thumb-slot"))?;
@@ -131,25 +131,12 @@ impl RuntimeCore {
     /// extent moved, that is new, or whose handler/driver is; true when it called any.
     #[doc(hidden)] pub fn tell_scroll_offsets(&mut self, instant: bool) -> bool {
         let now = self.clock;
-        let mut expired_hold = false;
         let mut noted_tx = false;
         let mut calls: Vec<PendingTell> = Vec::new();
         let coast_id = match self.pointer.touch_scroll() {
             Some(super::touch::TouchScroll::Coasting { id, .. }) => Some(id),
             _ => None,
         };
-        let lazy_arm_vp = self.lazy_pose_arm_viewport();
-        let (wants_pose_arm, armed_root, captured_root) = self
-            .paint
-            .present
-            .as_deref()
-            .map_or((false, None, None), |b| {
-                (
-                    b.wants_lazy_pose_arm(),
-                    b.armed_pose_layer().map(|a| a.root_node),
-                    (b.contents.len() == 1).then(|| b.contents[0].root_node),
-                )
-            });
         let lists = self.node_lists();
         for &i in &lists.on_scroll_offset {
             let n = self.tree.node(i);
@@ -186,7 +173,7 @@ impl RuntimeCore {
             }
             let offset = [st.x.offset as f32, st.offset as f32 + st.slack.height()];
             let max = [st.x.max as f32, st.max as f32];
-            let at = viewport_scroll_pos(n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source);
+            let at = viewport_scroll_pos(&self.tree, n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source);
             // Preserve canonical delivery order: user `on_scroll_offset` runs strictly before kit chrome.
             if let Some(f) = obs {
                 let pending_kept = st.kept as f32;
@@ -206,15 +193,10 @@ impl RuntimeCore {
                 }
             }
             if let Some(c) = chrome {
-                let pose_for_vp = armed_root == Some(n.id)
-                    || (wants_pose_arm
-                        && (lazy_arm_vp == Some(n.id) || captured_root == Some(n.id)));
                 let suppress_glide = by_hand
                     || wheel_active
                     || phased_for_vp
-                    || coast_id == Some(n.id)
-                    || pose_for_vp;
-                expired_hold |= c.poll_expired_pose_hold(now);
+                    || coast_id == Some(n.id);
                 for effect in step_chrome(&mut st.chrome_watch, at, c, by_hand) {
                     let Effect::Tell { at, scrolled } = effect;
                     // This driver follows the viewport directly, including when
@@ -259,7 +241,7 @@ impl RuntimeCore {
                 }
             }
         }
-        !calls.is_empty() || expired_hold
+        !calls.is_empty()
     }
 
     /// Invokes each viewport's `El::on_scroll_offset_state` / `El::on_scroll_offset_handler`
@@ -353,7 +335,7 @@ impl RuntimeCore {
             };
             let offset = [st.x.offset as f32, st.offset as f32 + st.slack.height()];
             let max = [st.x.max as f32, st.max as f32];
-            let at = viewport_scroll_pos(n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source);
+            let at = viewport_scroll_pos(&self.tree, n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source);
             if let Some(at) = step_tx(&mut st.tx_watch, at, f) {
                 calls.push((f.clone(), at, node_local, node_id));
             }

@@ -22,25 +22,25 @@ fn a_field_selection_changed_between_reads_in_one_commit_is_read_fresh() {
     rt.frame(0.0);
     while rt.frame(1.0 / 60.0) {}
     let commit = rt.core().commit.commit_gen();
-    let field = rt.core().tree.nodes.iter().position(|n| n.input.is_some()).expect("the field");
+    let field = rt.core().tree.walk_nodes().find_map(|(i, n)| (n.input.is_some()).then_some(i)).expect("the field");
     assert!(rt.core().tree.fresh_input_indices().is_some(), "the read goes through the field index");
-    assert_eq!(rt.core().selected_field(&rt.core().tree.nodes), None, "unfocused, nothing selected");
+    assert_eq!(rt.core().selected_field(None), None, "unfocused, nothing selected");
 
     // The node's edit changes in place, as a focus sync does, with no commit between the reads.
     let set = |rt: &mut Runtime<S>, focused: bool, a: usize, b: usize| {
         let core = rt.core_mut();
-        let input = core.tree.nodes[field].input_mut().expect("the field's input");
+        let input = core.tree.node_mut(field).input_mut().expect("the field's input");
         input.edit.focused = focused;
         input.edit.set_selection(a, b);
     };
     set(&mut rt, true, 0, 5);
-    assert_eq!(rt.core().selected_field(&rt.core().tree.nodes), Some(field));
+    assert_eq!(rt.core().selected_field(None), Some(field));
     set(&mut rt, true, 3, 3);
-    assert_eq!(rt.core().selected_field(&rt.core().tree.nodes), None, "a caret is no selection");
+    assert_eq!(rt.core().selected_field(None), None, "a caret is no selection");
     set(&mut rt, true, 6, 11);
-    assert_eq!(rt.core().selected_field(&rt.core().tree.nodes), Some(field));
+    assert_eq!(rt.core().selected_field(None), Some(field));
     set(&mut rt, false, 6, 11);
-    assert_eq!(rt.core().selected_field(&rt.core().tree.nodes), None, "an unfocused field holds none");
+    assert_eq!(rt.core().selected_field(None), None, "an unfocused field holds none");
     assert_eq!(rt.core().commit.commit_gen(), commit, "every read was within one commit");
     assert!(rt.core().tree.fresh_input_indices().is_some());
 }

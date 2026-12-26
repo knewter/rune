@@ -6,20 +6,19 @@ use crate::geom::Size;
 use crate::style::LayoutStyle;
 use crate::types::{ClearState, DetailedGridInfo, DetailedLayoutInfo, Display, Layout};
 
-use super::slot::{
-    ANCESTORS_STALE_BIT, BoxLayout, HIDDEN_CLEARED_BIT, MUTATED_BIT, SlotChildIter, SlotId,
-};
+use super::slot::{ANCESTORS_STALE_BIT, BoxLayout, HIDDEN_CLEARED_BIT, MUTATED_BIT, SlotChildIter, SlotId, encode_style_flags};
 use super::{
-    CommitPhase, LayoutStore, PARKED, PARKED_STAGED, ParkedSlotLayout, UNMOUNTED,
-    UniformDirtyEvent, invalidate_uniform_grid_ancestor, is_mounted,
+    CommitPhase, LayoutStore, ParkedSlotLayout, STATE_PARKED, STATE_PARKED_EXITING,
+    STATE_PARKED_STAGED, STATE_PARKED_STAGED_EXITING, UNMOUNTED, UniformDirtyEvent,
+    is_mounted,
 };
 
 impl LayoutStore {
-    /// Number of currently mounted slots (excludes detached `PARKED` / `PARKED_STAGED` slots).
+    /// Number of currently mounted slots (excludes detached `PARKED`, `PARKED_STAGED`, and `EXITING` slots).
     #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
     pub fn live_count(&self) -> usize {
         let resident = self.resident_count();
-        let detached = self.parked_count + self.staged_parked_count;
+        let detached = self.parked_count + self.staged_parked_count + self.exiting_count;
         debug_assert!(resident >= detached);
         resident.saturating_sub(detached)
     }
@@ -34,7 +33,7 @@ impl LayoutStore {
         self.staged_parked_count
     }
 
-    /// Total resident slots (mounted plus `PARKED` and `PARKED_STAGED`).
+    /// Total resident slots (mounted plus `PARKED`, `PARKED_STAGED`, and `EXITING`).
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn resident_count(&self) -> usize {
         self.dense_live + self.sparse_by_key.len()
@@ -42,13 +41,20 @@ impl LayoutStore {
 
     #[inline]
     pub fn is_slot_parked(&self, key: u64, slot: SlotId) -> bool {
-        self.slot_owns_key(key, slot) && self.node_idx.get(slot.0 as usize).copied() == Some(PARKED)
+        self.slot_owns_key(key, slot)
+            && matches!(
+                self.slot_state.get(slot.0 as usize).copied(),
+                Some(STATE_PARKED | STATE_PARKED_EXITING)
+            )
     }
 
     #[inline]
     pub fn is_slot_staged_parked(&self, key: u64, slot: SlotId) -> bool {
         self.slot_owns_key(key, slot)
-            && self.node_idx.get(slot.0 as usize).copied() == Some(PARKED_STAGED)
+            && matches!(
+                self.slot_state.get(slot.0 as usize).copied(),
+                Some(STATE_PARKED_STAGED | STATE_PARKED_STAGED_EXITING)
+            )
     }
 
     /// Returns and clears whether any `PARKED` slot was adopted or displaced by a normal
@@ -85,7 +91,7 @@ impl LayoutStore {
     pub fn mounted_style(&self, key: u64, id: SlotId) -> Option<&LayoutStyle> {
         let idx = id.0 as usize;
         if self.slot_owns_key(key, id)
-            && self.node_idx.get(idx).copied().is_some_and(is_mounted)
+            && self.slot_state.get(idx).copied().is_some_and(is_mounted)
         {
             debug_assert_eq!(self.key_get(key), Some(id.0));
             self.styles.get(idx)
@@ -126,8 +132,8 @@ impl LayoutStore {
             self.mark_box_written(idx);
             self.boxes[idx] = BoxLayout::ZERO;
         }
-        if !self.uniform_grids.is_empty() {
-            self.uniform_grids.remove(&(idx as u64));
+        if self.has_uniform_grid_tracking() {
+            self.evict_uniform_grid_unjournaled(idx as u64);
         }
     }
 
@@ -282,8 +288,8 @@ impl LayoutStore {
     #[inline]
     pub fn mounted_node_index(&self, key: u64) -> Option<usize> {
         let s = self.key_get(key)?;
-        let idx = *self.node_idx.get(s as usize)?;
-        is_mounted(idx).then_some(idx as usize)
+        let state = *self.slot_state.get(s as usize)?;
+        is_mounted(state).then(|| self.resolved_node_idx(s) as usize)
     }
 
     #[inline]
@@ -297,6 +303,8 @@ impl LayoutStore {
         let idx = slot.0 as usize;
         if self.phase == CommitPhase::PartialFlattening && idx < self.partial.saved_meta_len && self.born_commit[idx] != self.commit_gen {
             self.record_partial_slot_undo(slot.0);
+        } else if self.phase == CommitPhase::Flattening && idx < self.full_undo.saved_meta_len && self.born_commit[idx] != self.commit_gen {
+            self.record_full_slot_undo(slot.0);
         }
         self.leaf_hashes.get_mut(idx).map_or(0, |h| core::mem::replace(h, 0))
     }
@@ -306,6 +314,8 @@ impl LayoutStore {
         let idx = slot.0 as usize;
         if self.phase == CommitPhase::PartialFlattening && idx < self.partial.saved_meta_len && self.born_commit[idx] != self.commit_gen {
             self.record_partial_slot_undo(slot.0);
+        } else if self.phase == CommitPhase::Flattening && idx < self.full_undo.saved_meta_len && self.born_commit[idx] != self.commit_gen {
+            self.record_full_slot_undo(slot.0);
         }
         if let Some(h) = self.leaf_hashes.get_mut(idx) { *h = hash; }
     }
@@ -323,14 +333,29 @@ impl LayoutStore {
             self.mutated_slots.push(id.0);
         }
         let is_oof = style.position().is_out_of_flow();
-        self.styles[idx] = style;
+        let is_pre_full = self.phase == CommitPhase::Flattening
+            && idx < self.full_undo.saved_meta_len
+            && self.born_commit[idx] != self.commit_gen;
+        if is_pre_full {
+            let prev = core::mem::replace(&mut self.styles[idx], style);
+            self.full_undo.style_undo.push((id.0, prev));
+        } else { self.styles[idx] = style; }
+        self.meta[idx].set_style_flags(encode_style_flags(self.styles[idx].compute_style_flags()));
         self.invalidate_cull_column_slot(id.0);
         self.clear_hidden_cleared(idx);
-        if !self.grid_infos.is_empty() && self.styles[idx].display() != Display::Grid {
-            self.grid_infos.remove(&(id.0 as u64));
+        if !self.grid_infos.is_empty() && self.styles[idx].display() != Display::Grid
+            && let Some(prev) = self.grid_infos.remove(&(id.0 as u64))
+            && is_pre_full
+        {
+            self.full_undo.grid_info_undo.push((id.0 as u64, prev));
         }
-        if !self.uniform_grids.is_empty() {
-            self.uniform_grids.remove(&(id.0 as u64));
+        let style_journaled = self.phase == CommitPhase::BetweenCommits || is_pre_full;
+        if self.has_uniform_grid_tracking() {
+            if style_journaled {
+                self.remove_uniform_grid(id.0 as u64);
+            } else {
+                self.evict_uniform_grid_unjournaled(id.0 as u64);
+            }
         }
         self.caches[idx].clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
         let mut had_ancestors = false;
@@ -341,8 +366,12 @@ impl LayoutStore {
                 self.caches[ai].clear(&mut self.cache_overflow[ai], &mut self.cache_overflows),
                 ClearState::AlreadyEmpty
             );
-            if !self.uniform_grids.is_empty() {
-                invalidate_uniform_grid_ancestor(&mut self.uniform_grids, anc.0, is_oof);
+            if self.has_uniform_grid_tracking() {
+                if style_journaled {
+                    self.invalidate_uniform_grid_ancestor_slot(anc.0, is_oof);
+                } else {
+                    self.evict_uniform_grid_unjournaled(anc.0 as u64);
+                }
             } else if was_empty {
                 break;
             }
@@ -356,14 +385,25 @@ impl LayoutStore {
     #[inline]
     pub fn restore_style_after_subtree(&mut self, id: SlotId, style: LayoutStyle) {
         let idx = id.0 as usize;
-        self.styles[idx] = style;
+        let is_pre_full = self.phase == CommitPhase::Flattening
+            && idx < self.full_undo.saved_meta_len
+            && self.born_commit[idx] != self.commit_gen;
+        if is_pre_full {
+            let prev = core::mem::replace(&mut self.styles[idx], style);
+            self.full_undo.style_undo.push((id.0, prev));
+        } else { self.styles[idx] = style; }
+        self.meta[idx].set_style_flags(encode_style_flags(self.styles[idx].compute_style_flags()));
         self.invalidate_cull_column_slot(id.0);
         self.clear_hidden_cleared(idx);
         if !self.grid_infos.is_empty() && self.styles[idx].display() != Display::Grid {
             self.grid_infos.remove(&(id.0 as u64));
         }
-        if !self.uniform_grids.is_empty() {
-            self.uniform_grids.remove(&(id.0 as u64));
+        if self.has_uniform_grid_tracking() {
+            if self.phase == CommitPhase::BetweenCommits || is_pre_full {
+                self.remove_uniform_grid(id.0 as u64);
+            } else {
+                self.evict_uniform_grid_unjournaled(id.0 as u64);
+            }
         }
         self.caches[idx]
             .invalidate_for_style_restore(&mut self.cache_overflow[idx], &mut self.cache_overflows);
@@ -378,8 +418,12 @@ impl LayoutStore {
     ) {
         let idx = id.0 as usize;
         self.caches[idx].clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
-        if !self.uniform_grids.is_empty() {
-            invalidate_uniform_grid_ancestor(&mut self.uniform_grids, id.0, false);
+        if self.has_uniform_grid_tracking() {
+            if self.phase == CommitPhase::BetweenCommits {
+                self.invalidate_uniform_grid_ancestor_slot(id.0, false);
+            } else {
+                self.evict_uniform_grid_unjournaled(id.0 as u64);
+            }
         }
         for anc in ancestors {
             let ai = anc.0 as usize;
@@ -387,8 +431,12 @@ impl LayoutStore {
                 self.caches[ai].clear(&mut self.cache_overflow[ai], &mut self.cache_overflows),
                 ClearState::AlreadyEmpty
             );
-            if !self.uniform_grids.is_empty() {
-                invalidate_uniform_grid_ancestor(&mut self.uniform_grids, anc.0, false);
+            if self.has_uniform_grid_tracking() {
+                if self.phase == CommitPhase::BetweenCommits {
+                    self.invalidate_uniform_grid_ancestor_slot(anc.0, false);
+                } else {
+                    self.evict_uniform_grid_unjournaled(anc.0 as u64);
+                }
             } else if was_empty {
                 break;
             }
@@ -469,7 +517,9 @@ impl LayoutStore {
         for target in &mut targets {
             normalize_pinned_children(&mut target.pinned_children);
         }
+        self.invalidate_active_scroll_cull_auto_height();
         self.scroll_cull_targets = targets;
+        self.invalidate_active_scroll_cull_auto_height();
     }
 
     #[inline]
@@ -479,11 +529,13 @@ impl LayoutStore {
 
     #[inline]
     pub fn take_scroll_cull_targets(&mut self) -> Vec<ScrollCullTarget> {
+        self.invalidate_active_scroll_cull_auto_height();
         core::mem::take(&mut self.scroll_cull_targets)
     }
 
     #[inline]
     pub fn clear_scroll_cull_targets(&mut self) {
+        self.invalidate_active_scroll_cull_auto_height();
         self.scroll_cull_targets.clear();
         self.clear_cull_materializing();
     }
@@ -566,88 +618,94 @@ mod tests {
     }
 
     #[test]
-    fn prev_boxes_bounded_insert_tail_scan_overflow_sort_and_partial_flatten() {
+    fn prev_boxes_append_only_lazy_index_and_partial_flatten() {
         let (mut st, slots) = make_store(48);
 
-        // Build a 10-element strictly ascending prefix: indices 2, 4, ..., 20.
+        // Exactly 16 reverse-order writes stay append-only on the 0 B linear fast path.
         let mut written = Vec::new();
-        for i in (2..=20).step_by(2) {
+        for i in (2..33).step_by(2).rev() {
             write_slot(&mut st, slots[i]);
             written.push(slots[i]);
         }
-        assert_eq!(st.prev_boxes_sorted_len.get(), 10);
-
-        // Index 5 belongs after index 4 (shifting 8 elements `6..=20`), so bounded insertion keeps it sorted.
-        write_slot(&mut st, slots[5]);
-        written.push(slots[5]);
-        assert_eq!(st.prev_boxes_sorted_len.get(), 11);
-        assert!(st.prev_boxes.borrow().windows(2).all(|w| w[0].0 < w[1].0));
-
-        // Index 1 belongs at 0 (would shift 11 > 8 elements), starting the unsorted tail.
-        write_slot(&mut st, slots[1]);
-        written.push(slots[1]);
-        assert_eq!(st.prev_boxes_sorted_len.get(), 11);
-        assert_eq!(st.prev_boxes.borrow().len(), 12);
-        assert_eq!(st.prev_boxes.borrow()[11].0, slots[1].0);
-
-        // Fill tail to exactly 16 entries (1 + 15 more); lookup must scan tail without sorting.
-        for i in 21..36 {
-            write_slot(&mut st, slots[i]);
-            written.push(slots[i]);
-        }
-        assert_eq!(st.prev_boxes.borrow().len() - st.prev_boxes_sorted_len.get(), 16);
-        for &slot in &[slots[2], slots[5], slots[20], slots[1], slots[28], slots[35]] {
+        assert_eq!(written.len(), 16);
+        assert_eq!(
+            st.prev_boxes.borrow().iter().map(|&(k, _)| k).collect::<Vec<_>>(),
+            written.iter().map(|s| s.0).collect::<Vec<_>>()
+        );
+        for &slot in &written {
             assert!(st.prev_box_layout(slot).bit_eq(&saved_box(slot)));
         }
-        assert_eq!(st.prev_boxes_sorted_len.get(), 11);
+        assert_eq!(st.prev_box_index.borrow().indexed_len, 0);
+        assert_eq!(st.prev_box_index.borrow().slots.capacity(), 0);
 
-        // 17th tail entry overflows the scan limit and triggers a single sort on lookup.
-        write_slot(&mut st, slots[36]);
-        written.push(slots[36]);
-        assert!(st.prev_box_layout(slots[36]).bit_eq(&saved_box(slots[36])));
-        assert_eq!(st.prev_boxes_sorted_len.get(), written.len());
-        assert!(st.prev_boxes.borrow().windows(2).all(|w| w[0].0 < w[1].0));
+        // 17th write allocates the lazy direct index on lookup without reordering `prev_boxes`.
+        write_slot(&mut st, slots[1]);
+        written.push(slots[1]);
+        assert_eq!(st.prev_box_index.borrow().slots.capacity(), 0);
+        let inline_before = st.storage_stats().inline_buffer_bytes;
+        assert!(st.prev_box_layout(slots[1]).bit_eq(&saved_box(slots[1])));
+        let index_cap = st.prev_box_index.borrow().slots.capacity();
+        assert!(index_cap > slots[32].0 as usize);
+        assert_eq!(st.prev_box_index.borrow().indexed_len, 17);
+        assert_eq!(
+            st.storage_stats().inline_buffer_bytes,
+            inline_before + index_cap * core::mem::size_of::<u32>()
+        );
+        assert_eq!(
+            st.prev_boxes.borrow().iter().map(|&(k, _)| k).collect::<Vec<_>>(),
+            written.iter().map(|s| s.0).collect::<Vec<_>>()
+        );
+
+        // Incremental writes between lookups scatter only the new tail on the next lookup.
+        for i in [35, 3, 33, 5, 34] {
+            write_slot(&mut st, slots[i]);
+            written.push(slots[i]);
+        }
+        assert_eq!(st.prev_box_index.borrow().indexed_len, 17);
+        assert!(st.prev_box_layout(slots[35]).bit_eq(&saved_box(slots[35])));
+        assert_eq!(st.prev_box_index.borrow().indexed_len, written.len());
         for &slot in &written {
             assert!(st.prev_box_layout(slot).bit_eq(&saved_box(slot)));
         }
 
-        // `PartialFlattening` must keep `prev_boxes` append-only and never sort even past 16 tail items.
+        // `PartialFlattening` keeps `prev_boxes` append-only while indexing past 16 items, and abort clamps cleanly.
         let (mut st, slots) = make_store(48);
         write_slot(&mut st, slots[20]);
         write_slot(&mut st, slots[30]);
-        assert_eq!(st.prev_boxes_sorted_len.get(), 2);
-
         st.begin_partial_commit([slots[0]]);
-        // Index 25 is only 1 slot behind 30, yet must append instead of shifting during `PartialFlattening`.
         write_slot(&mut st, slots[25]);
-        assert_eq!(st.prev_boxes_sorted_len.get(), 2);
-        let head: Vec<u32> = st.prev_boxes.borrow().iter().map(|&(k, _)| k).collect();
-        assert_eq!(head, vec![slots[20].0, slots[30].0, slots[25].0]);
-
         for i in 1..=17 {
             write_slot(&mut st, slots[i]);
         }
+        let head = vec![slots[20].0, slots[30].0, slots[25].0];
         assert_eq!(st.prev_boxes.borrow().len(), 20);
         assert!(st.prev_box_layout(slots[20]).bit_eq(&saved_box(slots[20])));
         assert!(st.prev_box_layout(slots[25]).bit_eq(&saved_box(slots[25])));
         assert!(st.prev_box_layout(slots[17]).bit_eq(&saved_box(slots[17])));
         assert!(st.prev_box_layout(slots[40]).bit_eq(&saved_box(slots[40])));
-        assert_eq!(st.prev_boxes_sorted_len.get(), 2);
-        assert_eq!(
-            st.prev_boxes.borrow()[..3].iter().map(|&(k, _)| k).collect::<Vec<_>>(),
-            vec![slots[20].0, slots[30].0, slots[25].0]
-        );
+        assert_eq!(st.prev_box_index.borrow().indexed_len, 20);
+        assert_eq!(st.prev_boxes.borrow()[..3].iter().map(|&(k, _)| k).collect::<Vec<_>>(), head);
 
         st.abort_partial_commit();
-        assert_eq!(st.prev_boxes_sorted_len.get(), 2);
-        let after: Vec<u32> = st.prev_boxes.borrow().iter().map(|&(k, _)| k).collect();
-        assert_eq!(after, vec![slots[20].0, slots[30].0]);
+        assert_eq!(st.prev_box_index.borrow().indexed_len, 2);
+        assert_eq!(
+            st.prev_boxes.borrow().iter().map(|&(k, _)| k).collect::<Vec<_>>(),
+            vec![slots[20].0, slots[30].0]
+        );
         assert!(!st.is_box_written(slots[25]));
         assert!(st.prev_box_layout(slots[20]).bit_eq(&saved_box(slots[20])));
+
+        // Stale entry `slots[25] -> 2` left by abort must not alias `slots[31]` after reusing index `2`.
+        st.mark_new_box_written(slots[25].0 as usize);
+        for i in 31..=45 {
+            write_slot(&mut st, slots[i]);
+        }
+        assert!(st.prev_box_layout(slots[25]).bit_eq(&BoxLayout::ZERO));
+        assert!(st.prev_box_layout(slots[31]).bit_eq(&saved_box(slots[31])));
     }
 
     #[test]
-    fn prev_boxes_cursor_matches_prev_box_layout_across_orders_tail_sort_and_partial() {
+    fn prev_boxes_cursor_matches_prev_box_layout_across_orders_index_and_partial() {
         let check_all = |st: &LayoutStore, query: &[SlotId]| {
             let mut cur = st.prev_boxes_cursor();
             for &slot in query {
@@ -678,29 +736,21 @@ mod tests {
         assert!(!dirty.has_retired_boxes());
         check_all(&dirty, &[s0, SlotId(999)]);
 
-        // 2. Sorted prefix + exact 16-item unsorted tail (must not sort) + missing & unwritten slots.
+        // 2. Exactly 16 out-of-order entries stay unindexed + written-without-prev & unwritten slots.
         let (mut st, slots) = make_store(64);
         assert!(!st.has_retired_boxes());
-        for i in (2..=40).step_by(2) {
+        for i in (2..33).step_by(2).rev() {
             write_slot(&mut st, slots[i]);
         }
-        assert_eq!(st.prev_boxes_sorted_len.get(), 20);
-        write_slot(&mut st, slots[1]);
-        for i in 41..56 {
-            write_slot(&mut st, slots[i]);
-        }
-        // Marked written as new without a `prev_boxes` entry -> must resolve to `ZERO`.
         st.mark_new_box_written(slots[60].0 as usize);
-        assert_eq!(st.prev_boxes.borrow().len() - st.prev_boxes_sorted_len.get(), 16);
-
         let mixed = [
             slots[2],
             slots[4],
             slots[3],
-            slots[30], // gap > 8 triggers binary search
-            slots[30], // duplicate query triggers backward search
-            slots[1],  // in unsorted tail
-            slots[55], // end of unsorted tail
+            slots[30],
+            slots[30],
+            slots[1],
+            slots[55],
             slots[60], // written without prev entry -> ZERO
             slots[61], // unwritten -> saved_box
             slots[0],  // jump to start (unwritten)
@@ -709,16 +759,21 @@ mod tests {
         ];
         check_all(&st, &slots);
         check_all(&st, &mixed);
-        assert_eq!(st.prev_boxes_sorted_len.get(), 20);
+        assert_eq!(st.prev_box_index.borrow().indexed_len, 0);
+        assert_eq!(st.prev_box_index.borrow().slots.capacity(), 0);
 
-        // 3. 17th tail item triggers a single sort in `prev_boxes_cursor` without `BorrowMutError`.
-        write_slot(&mut st, slots[56]);
+        // 3. 17th+ entry populates `prev_box_index` in `prev_boxes_cursor` without `BorrowMutError`.
+        write_slot(&mut st, slots[1]);
+        for i in (40..=56).rev() {
+            write_slot(&mut st, slots[i]);
+        }
+        let order: Vec<u32> = st.prev_boxes.borrow().iter().map(|&(k, _)| k).collect();
         check_all(&st, &mixed);
-        assert_eq!(st.prev_boxes_sorted_len.get(), st.prev_boxes.borrow().len());
-        assert!(st.prev_boxes.borrow().windows(2).all(|w| w[0].0 < w[1].0));
+        assert_eq!(st.prev_box_index.borrow().indexed_len, st.prev_boxes.borrow().len());
+        assert_eq!(st.prev_boxes.borrow().iter().map(|&(k, _)| k).collect::<Vec<_>>(), order);
         check_all(&st, &slots);
 
-        // 4. `PartialFlattening` keeps `prev_boxes` append-only and unsorted past 16 tail items.
+        // 4. `PartialFlattening` keeps `prev_boxes` append-only past 16 items and rolls back cleanly.
         let (mut st, slots) = make_store(48);
         write_slot(&mut st, slots[20]);
         write_slot(&mut st, slots[30]);
@@ -727,15 +782,13 @@ mod tests {
         for i in 1..=17 {
             write_slot(&mut st, slots[i]);
         }
-        let head: Vec<u32> = st.prev_boxes.borrow()[..3].iter().map(|&(k, _)| k).collect();
+        let head = vec![slots[20].0, slots[30].0, slots[25].0];
         check_all(&st, &slots);
         check_all(&st, &[slots[30], slots[25], slots[1], slots[17], slots[40], slots[20]]);
-        assert_eq!(st.prev_boxes_sorted_len.get(), 2);
-        assert_eq!(
-            st.prev_boxes.borrow()[..3].iter().map(|&(k, _)| k).collect::<Vec<_>>(),
-            head
-        );
+        assert_eq!(st.prev_box_index.borrow().indexed_len, 20);
+        assert_eq!(st.prev_boxes.borrow()[..3].iter().map(|&(k, _)| k).collect::<Vec<_>>(), head);
         st.abort_partial_commit();
+        assert_eq!(st.prev_box_index.borrow().indexed_len, 2);
         check_all(&st, &[slots[20], slots[25], slots[30], slots[40]]);
     }
 }

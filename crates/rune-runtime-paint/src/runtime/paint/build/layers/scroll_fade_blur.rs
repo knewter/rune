@@ -446,12 +446,13 @@ impl PaintBuildLayersScrollFadeBlurCoreExt for RuntimeCore {
         }
         layers.pop();
         let mut sink = super::LayerSink {
-            nodes: &self.tree.nodes,
+            tree: &self.tree,
             instances: &mut self.instances,
             surfaces: &mut self.surfaces,
             marks: &mut self.marks,
             track_marks: self.track_marks,
             text: &mut self.text,
+            images: &mut self.images,
             commit_gen: self.commit.commit_gen(),
             layers,
             active_cache,

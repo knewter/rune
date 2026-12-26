@@ -2,44 +2,26 @@
 
 mod bit;
 mod huffman;
+mod stream;
 mod transform;
 
 use alloc::vec::Vec;
 use core::mem::size_of;
 
-use crate::error::{
-    ByteBudget, DecodeLimits, WebpError, try_alloc_filled, try_alloc_vec, try_reserve_typed,
-};
+use crate::error::{ByteBudget, DecodeLimits, WebpError, try_alloc_vec, try_reserve_typed};
 use crate::vp8l::bit::BitReader;
 use crate::vp8l::huffman::HuffmanGroup;
+use crate::vp8l::stream::decode_image_stream;
+#[cfg(test)]
+use crate::vp8l::stream::{PixelSink, hash_rgba, mask_and_sync, refill_if_needed};
 use crate::vp8l::transform::{Transform, add_pixels, subsample_size};
 
 const VP8L_SIGNATURE: u8 = 0x2f;
 const NUM_LITERAL_CODES: u32 = 256;
 const NUM_LENGTH_CODES: u32 = 24;
-const COLOR_CACHE_HASH_MUL: u32 = 0x1e35_a7bd;
 const MAX_COLOR_CACHE_BITS: u32 = 11;
 /// Minimum encoded size of one 5-tree prefix-code group (five 1-symbol 1-bit simple codes).
 const MIN_HUFFMAN_GROUP_BITS: u64 = 20;
-
-/// RFC 9649 Section 3.4.1 2D backward-reference distance map (`(dx, dy)` offsets).
-static DISTANCE_MAP: [(i8, i8); 120] = [
-    (0, 1), (1, 0), (1, 1), (-1, 1), (0, 2), (2, 0), (1, 2), (-1, 2),
-    (2, 1), (-2, 1), (2, 2), (-2, 2), (0, 3), (3, 0), (1, 3), (-1, 3),
-    (3, 1), (-3, 1), (2, 3), (-2, 3), (3, 2), (-3, 2), (0, 4), (4, 0),
-    (1, 4), (-1, 4), (4, 1), (-4, 1), (3, 3), (-3, 3), (2, 4), (-2, 4),
-    (4, 2), (-4, 2), (0, 5), (3, 4), (-3, 4), (4, 3), (-4, 3), (5, 0),
-    (1, 5), (-1, 5), (5, 1), (-5, 1), (2, 5), (-2, 5), (5, 2), (-5, 2),
-    (4, 4), (-4, 4), (3, 5), (-3, 5), (5, 3), (-5, 3), (0, 6), (6, 0),
-    (1, 6), (-1, 6), (6, 1), (-6, 1), (2, 6), (-2, 6), (6, 2), (-6, 2),
-    (4, 5), (-4, 5), (5, 4), (-5, 4), (3, 6), (-3, 6), (6, 3), (-6, 3),
-    (0, 7), (7, 0), (1, 7), (-1, 7), (5, 5), (-5, 5), (7, 1), (-7, 1),
-    (4, 6), (-4, 6), (6, 4), (-6, 4), (2, 7), (-2, 7), (7, 2), (-7, 2),
-    (3, 7), (-3, 7), (7, 3), (-7, 3), (5, 6), (-5, 6), (6, 5), (-6, 5),
-    (8, 0), (4, 7), (-4, 7), (7, 4), (-7, 4), (8, 1), (8, 2), (6, 6),
-    (-6, 6), (8, 3), (5, 7), (-5, 7), (7, 5), (-7, 5), (8, 4), (6, 7),
-    (-6, 7), (7, 6), (-7, 6), (8, 5), (7, 7), (-7, 7), (8, 6), (8, 7),
-];
 
 /// Parsed 5-byte `VP8L` bitstream header.
 #[derive(Clone, Copy, Debug)]
@@ -169,10 +151,24 @@ pub(crate) fn decode_payload_rgba(
     height: u32,
     limits: DecodeLimits,
 ) -> Result<Vec<u8>, WebpError> {
-    let parsed = parse_payload_stream(payload, width, height, limits)?;
-    let mut dst = try_alloc_filled(parsed.out_bytes, 0u8, limits.max_bytes)?;
-    finish_payload_stream(parsed, height, limits, &mut dst)?;
-    Ok(dst)
+    let mut parsed = parse_payload_stream(payload, width, height, limits)?;
+    let total_pixels = parsed.out_bytes / size_of::<[u8; 4]>();
+    let h = height as usize;
+    let stream_pixels = parsed.cur_width as usize * h;
+    let mut pixels = try_reserve_typed::<[u8; 4]>(total_pixels, limits.max_bytes)?;
+    decode_image_stream(
+        &mut parsed.br,
+        parsed.cur_width,
+        stream_pixels,
+        parsed.header,
+        &mut pixels,
+        limits,
+    )?;
+    if parsed.cur_width < width {
+        pixels.resize(total_pixels, [0u8; 4]);
+    }
+    apply_inverse_transforms(&parsed.transforms[..parsed.num_transforms], &mut pixels, h)?;
+    Ok(pixels.into_flattened())
 }
 
 /// Decodes a headerless `VP8L` payload directly into caller-supplied packed `RGBA8` `dst`.
@@ -187,8 +183,19 @@ pub(crate) fn decode_payload_rgba_into(
     if dst.len() != expected {
         return Err(WebpError::InvalidBufferLength { expected, actual: dst.len() });
     }
-    let parsed = parse_payload_stream(payload, width, height, limits)?;
-    finish_payload_stream(parsed, height, limits, dst)
+    let mut parsed = parse_payload_stream(payload, width, height, limits)?;
+    let h = height as usize;
+    let pixels = dst.as_chunks_mut::<4>().0;
+    let stream_pixels = parsed.cur_width as usize * h;
+    decode_image_stream(
+        &mut parsed.br,
+        parsed.cur_width,
+        stream_pixels,
+        parsed.header,
+        &mut pixels[..stream_pixels],
+        limits,
+    )?;
+    apply_inverse_transforms(&parsed.transforms[..parsed.num_transforms], pixels, h)
 }
 
 fn parse_payload_stream(
@@ -208,23 +215,13 @@ fn parse_payload_stream(
     Ok(ParsedPayloadStream { br, transforms, num_transforms, cur_width, header, out_bytes })
 }
 
-fn finish_payload_stream(
-    mut parsed: ParsedPayloadStream<'_>,
-    height: u32,
-    limits: DecodeLimits,
-    dst: &mut [u8],
+fn apply_inverse_transforms(
+    transforms: &[Option<Transform>],
+    pixels: &mut [[u8; 4]],
+    height: usize,
 ) -> Result<(), WebpError> {
-    let h = height as usize;
-    let pixels = dst.as_chunks_mut::<4>().0;
-    decode_image_stream(
-        &mut parsed.br,
-        parsed.cur_width,
-        parsed.header,
-        &mut pixels[..parsed.cur_width as usize * h],
-        limits,
-    )?;
-    for transform in parsed.transforms[..parsed.num_transforms].iter().rev().flatten() {
-        transform.apply_inverse(pixels, h)?;
+    for transform in transforms.iter().rev().flatten() {
+        transform.apply_inverse(pixels, height)?;
     }
     Ok(())
 }
@@ -320,8 +317,8 @@ fn decode_subimage_alloc(
         .ok_or(WebpError::MemoryLimitExceeded { needed: None, max: budget.max() })?;
     budget.charge(bytes)?;
     let header = read_stream_header(br, width, height, false, limits, budget)?;
-    let mut pixels = try_alloc_filled(count, [0u8; 4], limits.max_bytes)?;
-    decode_image_stream(br, width, header, &mut pixels, limits)?;
+    let mut pixels = try_reserve_typed::<[u8; 4]>(count, limits.max_bytes)?;
+    decode_image_stream(br, width, count, header, &mut pixels, limits)?;
     Ok(pixels)
 }
 
@@ -380,133 +377,15 @@ fn read_stream_header(
     Ok(StreamHeader { cache_bits, cache_size, huffman_bits, meta_w, meta_img, groups })
 }
 
-fn decode_image_stream(
-    br: &mut BitReader<'_>,
-    width: u32,
-    header: StreamHeader,
-    out: &mut [[u8; 4]],
-    limits: DecodeLimits,
-) -> Result<(), WebpError> {
-    let StreamHeader { cache_bits, cache_size, huffman_bits, meta_w, meta_img, groups } = header;
-    let mut cache = try_alloc_filled(cache_size, [0u8; 4], limits.max_bytes)?;
-
-    let w = width as usize;
-    let num_pixels = out.len();
-    let tile_mask = if huffman_bits > 0 { (1usize << huffman_bits) - 1 } else { 0 };
-    let mut pos = 0usize;
-    let mut x = 0usize;
-    let mut y = 0usize;
-    let mut group_idx = if huffman_bits > 0 { meta_group(meta_img[0]) } else { 0 };
-
-    while pos < num_pixels {
-        if huffman_bits > 0 && (x & tile_mask) == 0 {
-            group_idx = meta_group(meta_img[(y >> huffman_bits) * meta_w + (x >> huffman_bits)]);
-        }
-        let g = &groups[group_idx];
-        let code = u32::from(g.green.decode(br)?);
-
-        if code < NUM_LITERAL_CODES {
-            let red = g.red.decode(br)? as u8;
-            let blue = g.blue.decode(br)? as u8;
-            let alpha = g.alpha.decode(br)? as u8;
-            let px = [red, code as u8, blue, alpha];
-            out[pos] = px;
-            if cache_bits > 0 {
-                cache[hash_rgba(px, cache_bits)] = px;
-            }
-            pos += 1;
-            x += 1;
-            if x == w {
-                x = 0;
-                y += 1;
-            }
-        } else if code < NUM_LITERAL_CODES + NUM_LENGTH_CODES {
-            let length = read_copy_value(code - NUM_LITERAL_CODES, br)? as usize;
-            let dist_sym = u32::from(g.dist.decode(br)?);
-            let plane_code = read_copy_value(dist_sym, br)?;
-            let dist = plane_code_to_distance(w, plane_code);
-            if dist > pos || length > num_pixels - pos {
-                return Err(WebpError::InvalidBitstream);
-            }
-            if cache_bits > 0 {
-                for _ in 0..length {
-                    let px = out[pos - dist];
-                    out[pos] = px;
-                    cache[hash_rgba(px, cache_bits)] = px;
-                    pos += 1;
-                }
-            } else if dist == 1 {
-                let px = out[pos - 1];
-                out[pos..pos + length].fill(px);
-                pos += length;
-            } else if dist >= length {
-                out.copy_within(pos - dist..pos - dist + length, pos);
-                pos += length;
-            } else {
-                for _ in 0..length {
-                    out[pos] = out[pos - dist];
-                    pos += 1;
-                }
-            }
-            if huffman_bits > 0 {
-                x += length;
-                if x >= w {
-                    y += x / w;
-                    x %= w;
-                }
-                if pos < num_pixels {
-                    group_idx =
-                        meta_group(meta_img[(y >> huffman_bits) * meta_w + (x >> huffman_bits)]);
-                }
-            }
-        } else {
-            let key = (code - NUM_LITERAL_CODES - NUM_LENGTH_CODES) as usize;
-            let Some(&px) = cache.get(key) else {
-                return Err(WebpError::InvalidBitstream);
-            };
-            // RFC 9649 Section 3.4.1: cache lookups are not re-inserted into the cache.
-            out[pos] = px;
-            pos += 1;
-            x += 1;
-            if x == w {
-                x = 0;
-                y += 1;
-            }
-        }
-    }
-    Ok(())
-}
-
-#[inline]
-const fn hash_rgba(px: [u8; 4], cache_bits: u32) -> usize {
-    // RFC 9649 Section 3.4.1 hashes the packed `0xAARRGGBB` word.
-    let argb = u32::from_be_bytes([px[3], px[0], px[1], px[2]]);
-    (argb.wrapping_mul(COLOR_CACHE_HASH_MUL) >> (32 - cache_bits)) as usize
-}
-
 #[inline]
 const fn meta_group(px: [u8; 4]) -> usize {
     ((px[0] as usize) << 8) | (px[1] as usize)
 }
 
-#[inline]
-fn read_copy_value(prefix_code: u32, br: &mut BitReader<'_>) -> Result<u32, WebpError> {
-    if prefix_code < 4 {
-        Ok(prefix_code + 1)
-    } else {
-        let extra_bits = (prefix_code - 2) >> 1;
-        let offset = (2 + (prefix_code & 1)) << extra_bits;
-        Ok(offset + br.read_bits(extra_bits)? + 1)
-    }
-}
+#[cfg(test)]
+#[path = "huffman_fast_tests.rs"]
+mod huffman_fast_tests;
 
-#[inline]
-fn plane_code_to_distance(width: usize, plane_code: u32) -> usize {
-    if plane_code > 120 {
-        (plane_code - 120) as usize
-    } else {
-        let (dx, dy) = DISTANCE_MAP[(plane_code - 1) as usize];
-        let dist = (isize::from(dy)) * (width as isize) + isize::from(dx);
-        if dist < 1 { 1 } else { dist as usize }
-    }
-}
+#[cfg(test)]
+#[path = "stream_fast_tests.rs"]
+mod stream_fast_tests;

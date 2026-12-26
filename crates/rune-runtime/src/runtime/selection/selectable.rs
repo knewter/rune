@@ -154,6 +154,28 @@ fn uncopied_char_span(text: &str, (raw_s, raw_e): (u32, u32)) -> Option<(usize, 
     ranges.iter().find(|r| r.0 == i).map(|r| (r.1, r.2))
 }
 
+/// Node `i`'s first selected byte range in `ranges`, sorted by node index (`r.0`).
+#[inline]
+pub(crate) fn range_in_sorted(ranges: &[(usize, usize, usize)], i: usize) -> Option<(usize, usize)> {
+    debug_assert!(ranges.is_sorted_by_key(|r| r.0));
+    let at = ranges.partition_point(|r| r.0 < i);
+    ranges.get(at).filter(|r| r.0 == i).map(|r| (r.1, r.2))
+}
+
+/// Borrowed selection highlight slice guaranteed sorted in ascending order of node index (`r.0`).
+/// The inner field stays private so cross-crate callers cannot forge a sorted proof.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)] pub struct SortedSelectionRanges<'a>(&'a [(usize, usize, usize)]);
+impl<'a> SortedSelectionRanges<'a> {
+    #[doc(hidden)] pub const EMPTY: Self = Self(&[]);
+    #[inline] pub(crate) fn new_unchecked(ranges: &'a [(usize, usize, usize)]) -> Self { debug_assert!(ranges.is_sorted_by_key(|r| r.0)); Self(ranges) }
+    #[inline] #[doc(hidden)] pub fn from_slice(ranges: &'a [(usize, usize, usize)]) -> Option<Self> { ranges.is_sorted_by_key(|r| r.0).then_some(Self(ranges)) }
+    #[inline] #[doc(hidden)] pub fn as_slice(self) -> &'a [(usize, usize, usize)] { self.0 }
+    #[inline] #[doc(hidden)] pub fn is_empty(self) -> bool { self.0.is_empty() }
+    #[inline] #[doc(hidden)] pub fn len(self) -> usize { self.0.len() }
+    #[inline] #[doc(hidden)] pub fn range_in(self, i: usize) -> Option<(usize, usize)> { range_in_sorted(self.0, i) }
+}
+
 /// Whether `a` and `b` have the same keyed segments and the same unkeyed tail after their last
 /// key, so a keyed text keeps its selection when a sibling shifts an unkeyed ancestor's index.
 #[doc(hidden)] pub fn same_keyed_path(a: &str, b: &str) -> bool {
@@ -174,6 +196,14 @@ fn uncopied_char_span(text: &str, (raw_s, raw_e): (u32, u32)) -> Option<(usize, 
 }
 
 impl RuntimeCore {
+    /// Writes active selection highlight ranges into `out` sorted by node index and returns a
+    /// type-checked [`SortedSelectionRanges`] view without re-scanning.
+    #[inline]
+    #[doc(hidden)] pub fn painted_selection_ranges_sorted_into<'a>(&self, out: &'a mut Vec<(usize, usize, usize)>) -> SortedSelectionRanges<'a> {
+        self.painted_selection_ranges_into(out);
+        SortedSelectionRanges::new_unchecked(out.as_slice())
+    }
+
     #[doc(hidden)] pub fn is_selectable(&self, i: usize) -> bool {
         let n = self.tree.node(i);
         n.input.is_none()
@@ -185,7 +215,7 @@ impl RuntimeCore {
         self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.allowed(i))
     }
 
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     #[doc(hidden)] pub fn content_of(&self, i: usize) -> &str {
         self.tree.node(i).text().map_or("", |t| t.content_str())
     }
@@ -376,15 +406,16 @@ impl RuntimeCore {
         if self.selection_spans_unmounted() {
             return self.copy_virtual_content(app);
         }
-        let ranges = self.selection_ranges();
+        let mut ranges = self.selection_ranges();
         let (&(first, ..), &(last, ..)) = (ranges.first()?, ranges.last()?);
         let drawn = self.joined(&ranges);
         if let Some(p) = self.tree.selection_copy_provider(first, last) {
+            if !ranges.is_sorted_by_key(|r| r.0) { ranges.sort_by_key(|r| r.0); }
             let g = self.group_of(first);
             let texts = self.tree.walk_preorder(p)
                 .filter(|&j| self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j))
                 .filter(|&j| match g { Some(g) => self.group_of(j) == Some(g), None => j == first })
-                .map(|j| self.selected_piece(j, range_in(&ranges, j).map_or(0..0, |(a, b)| a..b), Some(p)))
+                .map(|j| self.selected_piece(j, range_in_sorted(&ranges, j).map_or(0..0, |(a, b)| a..b), Some(p)))
                 .collect();
             let sel = TextSelection { texts, text: drawn.clone(), backward: self.selection_backward(), truncated: false };
             if let Some(res) = self.run_selection_copy_hooks(p, &sel) {
@@ -592,10 +623,24 @@ impl RuntimeCore {
             let n = self.tree.node(j);
             phase::Reach::Far { path: &n.path, content: n.text().map_or("", |t| t.content_str()) }
         };
+        let deferred_link_focus = (armed == Some(phase::Arm::HeldSlop))
+            .then(|| {
+                self.pointer
+                    .press_held()
+                    .filter(|p| !p.touch && p.link.is_some())
+                    .and_then(|p| self.live_index(&p.path).map(|ti| (ti, p.at)))
+            })
+            .flatten();
         let effects = phase::step(&mut self.edit.selectable.phase, phase::Event::Drag { anchor, focus, reach });
         if !effects.is_empty() { self.edit.selectable.bump_revision(); }
         self.carry_select(effects);
         self.sync_frozen_selection();
+        // A link press skips focus/blur on down; replay it once dragging starts.
+        if self.edit.selectable.phase.dragging()
+            && let Some((ti, at)) = deferred_link_focus
+        {
+            self.apply_press_focus(ti, at.0, at.1, false);
+        }
     }
 
     /// Cmd+C (Ctrl+C elsewhere) copies a non-empty selection and Cmd+A selects all of the text
@@ -645,7 +690,7 @@ impl RuntimeCore {
         self.ensure_text_layout(i);
         if (SECONDARY_SELECTS_WORD || self.host.text_menus || from_touch)
             && let Some(at) = self.text_index_at(i, x, y)
-            && range_in(&self.selection_ranges(), i).is_none_or(|(a, b)| at < a || at >= b)
+            && self.selection_ranges().iter().find(|r| r.0 == i).is_none_or(|r| at < r.1 || at >= r.2)
         {
             let content = self.content_of(i).to_owned();
             let (a, b) = self.unit_in(i, at, Unit::Word);
@@ -747,3 +792,7 @@ impl RuntimeCore {
 
 #[path = "../virtual_list/selection.rs"]
 #[doc(hidden)] pub mod virtual_selection;
+
+#[cfg(test)]
+#[path = "index_tests.rs"]
+mod index_tests;

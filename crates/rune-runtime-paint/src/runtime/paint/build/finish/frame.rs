@@ -15,13 +15,9 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         };
         if !masked_pass {
             if retry {
-                // Only `build.rs` spatial-spill aborts and `has_retained_layer` fallback retries
-                // enter here (no glyph-atlas overflow callers); skipping implicit auto-`PoseOnly`
-                // in `auto_pose.rs` removes auto-pose retries without affecting explicit
-                // `El::retained_layer()` or spatial-spill resets.
+                // Only `build.rs` spatial-spill aborts enter here (no glyph-atlas overflow callers).
                 self.keep_reset_retry();
             } else {
-                self.begin_retained_paint();
                 self.begin_upload_prefix_frame();
                 self.keep_swap();
             }
@@ -38,7 +34,7 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
                     gradient_glyphs.begin_frame();
                 }
                 crate::runtime::paint::hooks::begin_stroke_frame();
-                let mut pinned_pages = self.paint.pinned_retained_glyph_pages();
+                let mut pinned_pages = 0;
                 let pin_outlines = !self.motion.flights().is_empty() || self.paint.keep.or_init().prev_has_outlines;
                 if !self.motion.flights().is_empty() {
                     pinned_pages |= self.paint_flight_glyph_pages_cold();
@@ -93,7 +89,7 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         #[cfg(not(feature = "media"))]
         let video_clock = super::VideoClock;
         let video_signature = 0u64;
-        let n_nodes = self.tree.nodes.len();
+        let n_nodes = self.tree.slot_cap();
         self.paint.snapshot_reset_pass(n_nodes);
         self.paint.inh_scratch.clear();
         self.paint.inh_clips.clear();
@@ -152,10 +148,15 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         };
 
         let flying = !self.motion.flying.is_empty();
-        let tree_order = self.paint.needs_tree_order();
+        let mut tree_order = self.paint.needs_tree_order();
         if !masked_pass {
             self.paint.fast.or_insert().begin_build(tree_order);
             self.keep_begin(tree_order, vp, default_ring, &sel_ranges, &mark_ranges);
+            let refreshed = self.paint.needs_tree_order();
+            if refreshed != tree_order {
+                tree_order = refreshed;
+                self.paint.fast.or_insert().last_build_tree_order = tree_order;
+            }
         }
         let active_cache: Option<ActiveCache> = None;
         let pixel_snap = self.paint.pixel_snap.or_insert();
@@ -228,21 +229,29 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         }
         self.close_layers(None, &mut layers, &mut active_cache, &mut glyph_count);
         self.paint.layer_scratch = layers;
-        self.finish_retained_paint();
         self.hit
             .finish_frame_packed_hits(self.tree.nodes_gen(), self.commit.commit_gen());
         let was_built = self.tree.built && self.tree.built_matches();
-        let hit_changed = self.update_hit_geom_gens(was_built) || self.paint.has_active_retained_layers();
+        let hit_changed = self.update_hit_geom_gens(was_built);
         // A moving chip can enter a stationary pointer. Re-evaluate against this frame's
         // geometry without inventing pointer-move or drag events on animation frames. Tooltips
         // follow the hold this decides.
         let skip_interaction = !hit_changed && was_built && !self.needs_build_interaction();
+        let track_link = !skip_interaction && !self.paint.is_snapshot() && self.pointer.pos.is_some();
+        let prev_link = track_link.then(|| self.hovered_link()).flatten();
         let queued = self.frame.queue.len();
         let held = if skip_interaction {
             None
         } else {
             self.pointer.pos.map(|(x, y)| self.refresh_hover_for_build(x, y))
         };
+        let link_changed = track_link && self.hovered_link() != prev_link;
+        if link_changed {
+            // Link hover paint reads `pointer.hovered` during the walk above; when hover refresh
+            // flips the hovered link without an `on_link_hover` handler or hover-group track,
+            // force a follow-up paint so `IdlePaintStamp` is not stamped over the stale frame.
+            self.paint.repaint_pending = true;
+        }
         if !skip_interaction {
             self.frame.queue.observe_since(queued);
         }
@@ -291,7 +300,7 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         let interaction = !skip_interaction
             && (self.pointer.pos.is_some() || self.kbd.focus.keyboard() || self.kbd.armed_space.is_held() || !self.pointer.active_tracks_empty() || self.pointer.captured())
             && self.update_interaction(held);
-        let build_changed = self.frame.queue.len() > queued || interaction;
+        let build_changed = self.frame.queue.len() > queued || interaction || link_changed;
         if build_changed {
             self.paint.fast.or_insert().last_build_interaction = true;
         } else if let Some(fast) = self.paint.fast.get_mut() {

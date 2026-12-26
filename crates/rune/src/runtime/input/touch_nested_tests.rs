@@ -56,7 +56,7 @@ fn rig(phone: bool, swiping: bool, at: f64) -> (Runtime<S>, (f32, f32)) {
 }
 
 fn id(rt: &Runtime<S>, key: &str) -> NodeId {
-    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect(key).id
+    rt.tree.walk_nodes().find(|(_, n)| n.key.as_deref() == Some(key)).expect(key).1.id
 }
 
 fn rect(rt: &Runtime<S>, key: &str) -> [f32; 4] {
@@ -202,7 +202,7 @@ fn a_vertical_list_inside_the_chat_still_keeps_the_finger() {
     }
     let mut rt = Runtime::new((), nested, (300.0, 400.0), Env::default());
     rt.frame(0.0);
-    let find = |rt: &Runtime<()>, key: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
+    let find = |rt: &Runtime<()>, key: &str| rt.tree.walk_nodes().find(|(_, n)| n.key.as_deref() == Some(key)).unwrap().1.id;
     let (chat, inner) = (find(&rt, "chat"), find(&rt, "inner"));
     rt.scroll.scrolls.get_mut(&chat).unwrap().offset = 100.0;
     rt.frame(0.1);

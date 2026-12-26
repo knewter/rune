@@ -75,7 +75,7 @@ impl RuntimeCore {
     /// Whether node `i` or any of its ancestors is marked disabled (`El::disabled` or
     /// `El::aria_disabled`).
     #[doc(hidden)] pub fn node_disabled(&self, i: usize) -> bool {
-        focus::ancestor_indices(&self.tree.nodes, Some(i))
+        focus::ancestor_indices(&self.tree, Some(i))
             .any(|k| self.tree.node(k).a11y.disabled)
     }
 
@@ -104,7 +104,7 @@ impl RuntimeCore {
             let first = inputs.next()?;
             return inputs.next().is_none().then_some(first);
         }
-        let mut inputs = (0..self.tree.nodes.len()).filter(|&j| matches(j));
+        let mut inputs = self.tree.walk_nodes().filter_map(|(j, _)| matches(j).then_some(j));
         let first = inputs.next()?;
         inputs.next().is_none().then_some(first)
     }
@@ -122,11 +122,11 @@ impl RuntimeCore {
     /// wrappers keep unchanged targeting behavior.
     #[doc(hidden)] pub fn secondary_target_for(&self, x: f32, y: f32, from_touch: bool) -> Option<&str> {
         let id = self.top_hit_id_at(x, y)?;
-        let start = *self.tree.node_index.get(&id)?;
+        let start = self.tree.slot_of_id(id)?;
         let mut text: Option<(usize, &str)> = None;
         let mut group = None;
         let mut first = true;
-        for index in focus::ancestor_indices(&self.tree.nodes, Some(start)) {
+        for index in focus::ancestor_indices(&self.tree, Some(start)) {
             let n = self.tree.node(index);
             if self.subtree_exiting(index) || !self.allowed(index) { break; }
             if !self.node_disabled(index) && (n.handlers.on_secondary_press.is_some() || self.secondary_link_at(index, x, y).is_some()) {
@@ -191,7 +191,7 @@ impl RuntimeCore {
             if j == start || !self.node_holds(start, j) || !self.allowed(j) {
                 continue;
             }
-            if focus::ancestor_indices(&self.tree.nodes, self.tree.node(j).parent())
+            if focus::ancestor_indices(&self.tree, self.tree.node(j).parent())
                 .take_while(|&p| p != start)
                 .any(|p| {
                     let pn = self.tree.node(p);
@@ -277,7 +277,7 @@ impl RuntimeCore {
     /// does, so focus is back on it when its menu closes.
     fn secondary_focus_control(&self, i: usize) -> Option<String> {
         if !self.commit.defaults.web_focus { return None; }
-        let c = focus::ancestor_indices(&self.tree.nodes, Some(i))
+        let c = focus::ancestor_indices(&self.tree, Some(i))
             .find(|&j| self.can_focus(j) && (self.tree.node(j).input.is_some() || self.allows_press_focus(self.tree.node(j))))?;
         self.tree.node(c).input.is_none().then(|| self.tree.node(c).path.to_string())
     }
@@ -414,8 +414,8 @@ impl RuntimeCore {
             return false;
         }
         let hit = self.top_hit_id_at(x, y)
-            .and_then(|id| self.tree.node_index.get(&id).copied());
-        let Some(di) = focus::ancestor_indices(&self.tree.nodes, hit)
+            .and_then(|id| self.tree.slot_of_id(id));
+        let Some(di) = focus::ancestor_indices(&self.tree, hit)
             .take_while(|&i| !self.subtree_exiting(i) && self.allowed(i))
             .find(|&i| !self.node_disabled(i) && self.drags_with(i, crate::PointerButton::Secondary))
         else {
@@ -726,7 +726,7 @@ impl RuntimeCore {
         if self.focused_link_menu(app, focused, tx) || self.focused_link_default_menu(app, focused) { return true; }
         let [fx0, fy0, fx1, fy1] = self.drawn_box(focused);
         if let Some(active) = self.a11y_active_descendant(focused) {
-            let inside = focus::ancestor_indices(&self.tree.nodes, self.tree.get_node(active).and_then(|n| n.parent())).any(|p| p == focused);
+            let inside = focus::ancestor_indices(&self.tree, self.tree.get_node(active).and_then(|n| n.parent())).any(|p| p == focused);
             let disabled_input = self.tree.node(focused).input.is_some() && self.node_disabled(focused);
             if !disabled_input
                 && (inside || self.tree.node(focused).input.is_some())
@@ -765,7 +765,7 @@ impl RuntimeCore {
                 focused
             }
         });
-        let len = self.tree.nodes.len();
+        let len = self.tree.live_len();
         let mut index = caret_target.unwrap_or(focused);
         for _ in 0..len {
             let Some(n) = self.tree.get_node(index) else { break };

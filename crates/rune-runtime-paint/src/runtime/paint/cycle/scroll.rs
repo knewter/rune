@@ -14,7 +14,7 @@ use crate::runtime::rect::intersect;
 use super::fast::invalidate_keep_chain;
 use super::super::shift::{
     self, CLIP_HIT, HAS_ATLAS_GLYPH, HAS_LAYER, HAS_OUTLINE_GLYPH, HAS_TEXT_FADE,
-    HAS_UNBOXED_SHAPE, INNER_CLIP, INNER_HOVER, INNER_ROUND, SHIFT_OFF, SHIFT_VIS,
+    HAS_UNBOXED_SHAPE, INNER_CLIP, INNER_GROUP_HIDDEN, INNER_HOVER, INNER_ROUND, SHIFT_OFF, SHIFT_VIS,
     is_pow2_scale, shift_offset,
 };
 use super::*;
@@ -97,11 +97,13 @@ impl ScrollSlot {
     }
 
     #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)] pub fn push_rewind_nodes(&self, nodes: &[Node], out: &mut Vec<usize>) {
+    #[doc(hidden)] pub fn push_rewind_nodes(&self, tree: &crate::runtime::types::TreeState, out: &mut Vec<usize>) {
         if !self.has_rewind_target {
             return;
         }
-        for (j, n) in nodes.iter().enumerate().take(self.end).skip(self.node + 1) {
+        let mut sub = crate::runtime::paint::helpers::SameBandSubtree::descendants(tree, self.node);
+        while let Some(j) = sub.next(tree) {
+            let n = tree.node(j);
             if n.key.is_some() || n.trace_name.is_some() {
                 out.push(j);
             }
@@ -238,34 +240,35 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
 
     /// Node indices whose drawn geometry an external `El::above` / `El::anchored` overlay depends on.
     fn collect_above_dep_targets(&self) -> Vec<usize> {
-        let (nodes, key_index) = (&self.tree.nodes, self.tree.key_index_for(&self.tree.nodes, self.commit.commit_gen()));
+        let (tree, key_index) = (&self.tree, self.key_index());
         let exiting = |idx: usize| self.subtree_exiting(idx);
         let mut deps = Vec::new();
         let mut push_overlay = |ov: usize| {
-            let Some(a) = nodes[ov].above.as_ref() else { return };
-            if !a.backdrop && let Some(j) = crate::runtime::anchor::anchor_index_live_in(nodes, key_index, ov, a, &exiting) {
+            let Some(a) = tree.node(ov).above.as_ref() else { return };
+            if !a.backdrop && let Some(j) = crate::runtime::anchor::anchor_index_live_in_tree(tree, key_index, ov, a, &exiting) {
                 deps.push(j);
             }
-            if nodes[ov].above_boundary.is_some() && let Some(b) = crate::runtime::anchor::boundary_index_live(nodes, key_index, ov, &exiting) {
+            if tree.node(ov).above_boundary.is_some() && let Some(b) = crate::runtime::anchor::boundary_index_live_tree(tree, key_index, ov, &exiting) {
                 deps.push(b);
             }
         };
-        if let Some(indices) = self.tree.fresh_input_indices() {
+        if let Some(indices) = tree.fresh_input_indices() {
             for &ov in &indices.above_overlays { push_overlay(ov); }
-            for id in self.paint.last_anchor_targets.keys() {
-                if let Some(&ov) = self.tree.node_index.get(id) && nodes[ov].above.as_ref().is_some_and(|a| a.backdrop) && nodes[ov].above_boundary.is_some() {
+            for &id in self.paint.last_anchor_targets.keys() {
+                if let Some(ov) = tree.slot_of_id(id) && tree.node(ov).above.as_ref().is_some_and(|a| a.backdrop) && tree.node(ov).above_boundary.is_some() {
                     push_overlay(ov);
                 }
             }
         } else {
-            for (ov, m) in nodes.iter().enumerate() { if m.above.is_some() { push_overlay(ov); } }
+            for (ov, m) in tree.walk_nodes() { if m.above.is_some() { push_overlay(ov); } }
         }
         deps
     }
 
     /// Records rigid-scroll slots for active scroll viewports right after `keep_end`.
     fn record_scroll_slots(&mut self, vp: [f32; 4]) {
-        if !self.paint.keep.or_init().recording || self.reduced_motion
+        let k_ok = { let k = self.paint.keep.or_init(); k.recording && k.cur_dense_preorder };
+        if !k_ok || self.reduced_motion
             || !self.motion.flying.is_empty() || !self.scene.exiting().is_empty()
             || self.scroll.scrolls.is_empty() || !self.scroll.requests.is_empty()
         {
@@ -304,8 +307,8 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
             {
                 continue;
             }
-            let end = k.recs[v].end as usize;
-            if end <= v + 1 || end > self.tree.nodes.len() { continue; }
+            let end = v.saturating_add(k.recs[v].subtree_len as usize);
+            if end <= v + 1 || end > self.tree.slot_cap() { continue; }
             if self.tree.has_above {
                 let deps = above_deps.get_or_insert_with(|| { let mut d = self.collect_above_dep_targets(); rune_core::sort::sort_usize(&mut d); d });
                 if sorted_has_in_range(deps, v, end) { continue; }
@@ -320,6 +323,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
             let (vinh_clip, vinh_paint_clip) = self.paint.inh_clips_of(&vinh);
             let vcold = self.paint.inh_cold_of(&vinh);
             let vmod = self.paint.inh_mod_of(&vinh);
+            let bounded_outer_group = vcold.group_rect != inh::DEFAULT_GROUP_RECT;
             if vmod.scale != 1.0 || vmod.turn != 0 || vinh.in_cache() || vinh.skip_paint() || vinh.anchor_hidden()
                 || vcold.anchor != vcold.anchor_to || vcold.rounded.is_some() || vcold.blur != 0.0
                 || vcold.snap_layer != 0 || vcold.cover != [0.0; 2] || vcold.press_off_by != [0.0; 2]
@@ -327,6 +331,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
                 || vcold.rigid_corr != [0.0; 2]
                 || vcold.snap_parent.is_some_and(|p| p.left_moving())
                 || vinh_paint_clip.iter().any(|e| e.abs() >= 1e6)
+                || (bounded_outer_group && vcold.group_hidden)
             {
                 continue;
             }
@@ -354,7 +359,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
             while c < end {
                 let cr = k.recs[c];
                 let cr_inst = cr.inst(&k.rec_extras);
-                if !cr.keep() || cr.capture_slot() != 0 || cr_inst[0] != ie || cr.end as usize <= c
+                if !cr.keep() || cr.capture_slot() != 0 || cr_inst[0] != ie || cr.subtree_len == 0
                     || !extend_span(&mut hs, cr.hits(&k.rec_extras))
                     || !extend_span(&mut ws, cr.wheel(&k.rec_extras))
                     || !extend_span(&mut os, cr.overlay(&k.rec_extras))
@@ -365,7 +370,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
                     break;
                 }
                 ie = cr_inst[1];
-                c = cr.end as usize;
+                c = c.saturating_add(cr.subtree_len as usize);
             }
             if !contiguous || c != end { continue; }
             let vis_clip = vinh_paint_clip;
@@ -396,6 +401,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
                     || (axes_x && m.text_spec().is_some_and(|t| t.cold.has_nowrap_line_layout()))
                     || (has_active_tracks && store.is_animating(m.id, rune_motion::prop::OPACITY))
                     || self.paint.inh_scratch[j].snap_off() || !rec.keep() || sr.contain != 0 || (sr.extra_flags & (shift::HAS_CLIPPED_SHADOW | shift::HAS_SUB_HALF_PX)) != 0
+                    || (bounded_outer_group && (sr.flags & INNER_GROUP_HIDDEN) != 0)
                 {
                     ok = false; break;
                 }
@@ -413,7 +419,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
                     else { ok = false; break; }
                 } else {
                     if (sr.flags & SHIFT_VIS) == 0 { ok = false; break; }
-                    let has_kids = j + 1 < rec.end as usize;
+                    let has_kids = rec.has_children();
                     let own_inst = if has_kids { rec.inst_start != k.recs[j + 1].inst_start } else { rec.inst_end(&k.rec_extras) > rec.inst_start };
                     let own_hit = rec.own_hit();
                     let transparent = !own_inst && !own_hit && m.text().is_none()
@@ -555,7 +561,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
             if crate::runtime::scroll::drawn::wrap_phase_px(f64::from(sl.parent_phase) + f64::from(phase_px)).to_bits() != sl.snap_phase.to_bits() {
                 return Err("motion: a scroll");
             }
-            let next_held = self.scene.presented(vn.id).is_some_and(|p| {
+            let next_held = self.scene_presented_at(v, vn.id).is_some_and(|p| {
                 self.bottom_offset(v, p.rect.edges()[3]).is_some_and(|b| (next_offset - b).abs() < 0.5)
             });
             let (total_ddx, total_ddy) = (-(next_drawn_x - sl.painted_drawn[0]), -(next_drawn_y - sl.painted_drawn[1]));
@@ -620,7 +626,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
                 }
             }
             if step.ddx != 0.0 || step.ddy != 0.0 {
-                let update_sticky_frame = self.tree.has_sticky && self.scroll.sticky_frame.len() == self.tree.nodes.len();
+                let update_sticky_frame = self.tree.has_sticky && self.scroll.sticky_frame.len() == self.tree.slot_cap();
                 if base.is_none() && (flags & (INNER_CLIP | HAS_LAYER | INNER_ROUND | INNER_HOVER)) == 0 && !update_sticky_frame {
                     let pow2 = is_pow2_scale(s);
                     shift_hit_rects(self, &ranges, step.ddx, step.ddy);
@@ -645,7 +651,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
             }
             let sl = &mut self.paint.keep.or_insert().cycles.scrolls[step.slot_idx];
             (sl.painted_base, sl.base_clip_ids, sl.base_cold_ids) = (base, base_clip_ids, base_cold_ids);
-            if need_inval { invalidate_keep_chain(&self.tree.nodes, &mut self.paint.keep.or_insert().recs, node, end); }
+            if need_inval { invalidate_keep_chain(&self.tree, &mut self.paint.keep.or_insert().recs, node, end); }
         }
     }
 }

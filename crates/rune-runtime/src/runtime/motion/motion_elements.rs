@@ -83,19 +83,19 @@ impl RuntimeCore {
         const VISITED: u16 = 1 << 15;
         out.clear();
         down.clear();
-        down.resize(self.tree.nodes.len(), (u32::MAX, 0, false));
+        down.resize(self.tree.slot_cap(), (u32::MAX, 0, false));
         // Per node: its index in `out` (or its nearest listed ancestor's), the flags it passes
         // to what's under it (plus `VISITED` in bit 15), and whether it or an ancestor is leaving.
         let s = self.env.scale;
         let visit = |i: usize, out: &mut Vec<MotionElement>, down: &mut [(u32, u16, bool)]| {
             let node = self.tree.node(i);
             // `elements` steps up to an `El::above` target before the parent.
-            let up = step_up(&self.tree.nodes, i);
+            let up = anchor::step_up_tree(&self.tree, i);
             let mut flags = match up {
                 Some(u) if down[u].1 & VISITED != 0 => down[u].1 & !VISITED,
                 Some(u) => {
                     let mut f = 0u16;
-                    for a in anchor_ancestors(&self.tree.nodes, u) {
+                    for a in anchor::anchor_ancestors_tree(&self.tree, u) {
                         if down[a].1 & VISITED != 0 { f |= down[a].1 & !VISITED; break; }
                         let an = self.tree.node(a);
                         if intent(an) || self.motion.landing_holds.holds(an.id) { f |= MotionElement::LIVE; }
@@ -114,7 +114,7 @@ impl RuntimeCore {
             let exiting = self.is_exiting(node.id) || node.parent().is_some_and(|p| down[p].2);
             down[i] = (parent.unwrap_or(u32::MAX), pass | VISITED, exiting);
             if exiting { flags |= MotionElement::EXITING; }
-            let Some(p) = self.scene.presented(node.id) else { return };
+            let Some(p) = self.scene_presented_at(i, node.id) else { return };
             let flight = if self.motion.flights.is_empty() { None } else { self.motion.flights.iter().find(|f| f.lands(&node.path, node.key.as_deref())) };
             if flight.is_some() || self.motion.reveals.get(&node.id).is_some_and(|r| r.fading()) { flags |= MotionElement::GROWING; }
             if intent(node) || self.motion.landing_holds.holds(node.id) { flags |= MotionElement::LIVE; }
@@ -183,6 +183,6 @@ impl RuntimeCore {
     /// [`ElementInfo::key`]. An id names one path for the runtime's life, so a watcher can cache
     /// them.
     pub fn element_path(&self, id: NodeId) -> Option<(&str, Option<&str>)> {
-        self.tree.node_index.get(&id).map(|&i| (self.tree.node(i).path.as_str(), self.tree.node(i).key.as_deref()))
+        self.tree.slot_of_id(id).map(|i| (self.tree.node(i).path.as_str(), self.tree.node(i).key.as_deref()))
     }
 }

@@ -68,8 +68,8 @@ pub(super) fn sync_rigid_frame(rt: &mut RuntimeCore) {
     let live_resize_x = sp.live_resize_x;
     sp.rigid.sync_motion(live_resize_x, rt.frame.live_size_springs, rt.frame.live_layout_gen);
     if !sp.rigid.promoted.is_empty() {
-        let node_index = &rt.tree.node_index;
-        sp.rigid.promoted.retain(|p| node_index.contains_key(&p.id));
+        let tree = &rt.tree;
+        sp.rigid.promoted.retain(|p| tree.slot_of_id(p.id).is_some());
     }
 }
 
@@ -88,7 +88,7 @@ pub(super) fn pure_scroll_blocks_rigid(rt: &RuntimeCore, len: usize) -> bool {
 pub(super) fn node_spills_active_rigid(rt: &RuntimeCore, i: usize) -> bool {
     if rt.paint.spatial.active_rigid_sid().is_none() { return false; }
     let n = rt.tree.node(i);
-    n.looping.is_some() || rt.scene.rest(n.id).is_some() || rt.scene.get(n.id, prop::OFFSET).is_some_and(|o| o.x != 0.0 || o.y != 0.0)
+    n.looping.is_some() || rt.scene_rest(n.id).is_some() || rt.scene_get(n.id, prop::OFFSET).is_some_and(|o| o.x != 0.0 || o.y != 0.0)
 }
 
 /// Rebases descendant `i`'s presented pose into the active enclosing `RigidTranslate` scope's
@@ -100,8 +100,9 @@ pub(super) fn rebase_active_rigid(rt: &RuntimeCore, i: usize, p: &mut Presented)
     let Some(rs) = sp.rigid.scopes.iter().find(|rs| rs.sid == rsid) else { return false; };
     if rs.prev_scope_idx != u16::MAX
         && let Some(pr) = sp.rigid.prev_scopes.get(usize::from(rs.prev_scope_idx))
-        && i > pr.node_idx && i < pr.subtree_end
-        && pr.children_len as usize == pr.subtree_end - (pr.node_idx + 1)
+        && pr.dense_preorder && i > pr.node_idx
+        && i - (pr.node_idx + 1) < pr.children_len as usize
+        && pr.children_len as usize + 1 == pr.subtree_len
         && let Some(ch) = sp.rigid.prev_children.get(pr.children_start as usize + (i - (pr.node_idx + 1)))
         && ch.reconciled && ch.valid && ch.node_id == p.node
     {
@@ -130,7 +131,7 @@ fn node_disallows_rigid(rt: &RuntimeCore, i: usize, id: NodeId) -> bool {
         || n.vis.layer_opacity < 1.0 || n.static_scale != 1.0 || n.vis.uniform_scale_xy() != 1.0
         || n.scale_track() || n.handlers.get().is_some_and(|h| h.press_offset.is_some())
         || pose::size_frac(&rt.scene, n) != [None, None] || rt.paint.row_h_at(i) >= 0.0
-        || rt.scene.get(id, prop::OFFSET).is_some_and(|o| o.x != 0.0 || o.y != 0.0)
+        || rt.scene_get(id, prop::OFFSET).is_some_and(|o| o.x != 0.0 || o.y != 0.0)
         || n.vis.cold.get().is_some_and(|c| {
             matches!(c.paint_contain, Some(PaintContain::Origin(_)))
                 || c.clip_in_scroll || c.no_offset_snap || c.hover_scale.is_some() || c.group_scale.is_some()
@@ -148,13 +149,13 @@ fn overlaps_cull(r: [f32; 4], vp: [f32; 4]) -> bool {
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn fresh_rigid_scope(
-    node_id: NodeId, node_idx: usize, subtree_end: usize, parent_sid: u16, self_origin: bool,
+    node_id: NodeId, node_idx: usize, subtree_len: usize, dense_preorder: bool, parent_sid: u16, self_origin: bool,
     scale: f32, p: &Presented, base_inh_d_pt: [f32; 2], base_rigid_pt: [f32; 2],
     base_layout_sz_pt: [f32; 2], parent_snap: Option<snap::Parent>,
     base_lo_px: [f32; 2], base_extent_px: [f32; 2], r_exact: [f32; 4],
 ) -> SpatialRigidScope {
     SpatialRigidScope {
-        sid: 0, parent_sid, prev_scope_idx: u16::MAX, self_origin, node_id, node_idx, subtree_end, scale,
+        sid: 0, parent_sid, prev_scope_idx: u16::MAX, self_origin, dense_preorder, node_id, node_idx, subtree_len, scale,
         base_pos_pt: [p.rect.x, p.rect.y], base_rect: [p.rect.x, p.rect.y, p.rect.w, p.rect.h],
         base_anchor: [p.anchor.x, p.anchor.y], base_inh_d_pt, base_rigid_pt, base_layout_sz_pt,
         base_parent_snap: if self_origin { None } else { parent_snap },
@@ -205,7 +206,7 @@ pub(super) fn try_open_spatial_rigid_translate(
     let cap_thin = !n.in_flow();
     let pmod = *rt.paint.inh_mod_of(pinh);
     let pcold = *pcold_buf.as_ref().unwrap_or_else(|| rt.paint.inh_cold_of(pinh));
-    let inh_bad = if self_origin && !n.has_press_scale() && (!pcold.in_scroll || super::super::motion_cold::in_scroll_rest_fallback(&rt.scene, id, s).is_none()) {
+    let inh_bad = if self_origin && !n.has_press_scale() && (!pcold.in_scroll || super::super::motion_cold::in_scroll_rest_fallback(rt.scene_ctx(), id, s).is_none()) {
         let mut pc_check = pcold;
         pc_check.clear_scroll_snap();
         pc_check.snap_offset = [0.0; 2];
@@ -222,13 +223,20 @@ pub(super) fn try_open_spatial_rigid_translate(
         || !live_leaf::is_identity_transform(p.transform)
         || !(p.rect.x.is_finite() && p.rect.y.is_finite() && p.rect.w > 0.0 && p.rect.h > 0.0
             && p.rect.w.is_finite() && p.rect.h.is_finite() && s.is_finite() && s > 0.0)
-        || rt.scene.store().is_animating(id, prop::FRAME) || rt.scene.rest(id).is_some()
+        || rt.scene.store().is_animating(id, prop::FRAME) || rt.scene_rest(id).is_some()
     {
         return false;
     }
-    let subtree_end = live_leaf::subtree_end_excl(rt, i);
-    let sub_len = subtree_end.saturating_sub(i);
-    if !promoted && sub_len <= 1 && !worthy_leaf { return false; }
+    let (sub_len, dense) = {
+        let k = rt.paint.keep.or_init();
+        if k.on && k.end_nodes_gen == Some(rt.tree.nodes_gen()) && k.subtree_len.len() == rt.tree.slot_cap() {
+            let sl = k.subtree_len.get(i).copied().unwrap_or(0) as usize;
+            (sl, sl <= 1 || k.cur_dense_preorder)
+        } else {
+            crate::runtime::paint::helpers::subtree_len_and_dense(&rt.tree, i)
+        }
+    };
+    if !dense || (!promoted && sub_len <= 1 && !worthy_leaf) { return false; }
     let (nw, nh) = rt.tree.geom(&rt.commit.layout).size(rt.tree.node(i));
     if !(nw > 0.0 && nh > 0.0 && nw.is_finite() && nh.is_finite()) {
         if promoted { rt.paint.spatial.rigid.evict(id); }
@@ -271,7 +279,7 @@ pub(super) fn try_open_spatial_rigid_translate(
             (cur_ext[0] - ps.base_extent_px[0]).abs() <= 1.0 && (cur_ext[1] - ps.base_extent_px[1]).abs() <= 1.0
         };
         if !ext_ok { rt.paint.spatial.rigid.evict(id); return false; }
-        if ps.parent_sid == parent_sid && ps.node_idx == i && ps.subtree_end == subtree_end
+        if ps.parent_sid == parent_sid && ps.node_idx == i && ps.subtree_len == sub_len && ps.dense_preorder == dense
             && ps.scale.to_bits() == s.to_bits() && pk < usize::from(u16::MAX)
         {
             let delta_pt = [f64::from(p.rect.x) - f64::from(ps.base_pos_pt[0]), f64::from(p.rect.y) - f64::from(ps.base_pos_pt[1])];
@@ -288,7 +296,7 @@ pub(super) fn try_open_spatial_rigid_translate(
         } else {
             if !rt.paint.spatial.rigid.motion { return false; }
             rt.paint.spatial.rigid.refresh_ttl(id, sub_len as u32);
-            fresh_rigid_scope(id, i, subtree_end, parent_sid, self_origin, s, p, inh_d, pinh.rigid, [nw, nh], pcold.snap_parent, cur_lo, cur_ext, cur_re)
+            fresh_rigid_scope(id, i, sub_len, dense, parent_sid, self_origin, s, p, inh_d, pinh.rigid, [nw, nh], pcold.snap_parent, cur_lo, cur_ext, cur_re)
         }
     } else {
         let Some((base_lo, base_ext, r_exact)) = rigid_snap(p.rect, inh_d, pinh.rigid, pcold.snap_parent) else { return false; };
@@ -310,7 +318,7 @@ pub(super) fn try_open_spatial_rigid_translate(
         } else if rt.paint.spatial.rigid.motion {
             rt.paint.spatial.rigid.refresh_ttl(id, sub_len as u32);
         }
-        fresh_rigid_scope(id, i, subtree_end, parent_sid, self_origin, s, p, inh_d, pinh.rigid, [nw, nh], pcold.snap_parent, base_lo, base_ext, r_exact)
+        fresh_rigid_scope(id, i, sub_len, dense, parent_sid, self_origin, s, p, inh_d, pinh.rigid, [nw, nh], pcold.snap_parent, base_lo, base_ext, r_exact)
     };
     if rt.paint.spatial.rigid.scopes.len() >= MAX_PROMOTED_RIGID { return false; }
     let next_sid = rt.paint.spatial.entries.len().max(1) as u16;
@@ -350,7 +358,7 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
     let s = rt.env.scale;
     if !same_topo || !(s.is_finite() && s > 0.0) || n == 0 { return; }
     let (paint_changed, store) = (rt.scene.paint_changed(), rt.scene.store());
-    let (geom, node_index, nodes) = (rt.tree.geom(&rt.commit.layout), &rt.tree.node_index, &rt.tree.nodes);
+    let (geom, tree) = (rt.tree.geom(&rt.commit.layout), &rt.tree);
     let SpatialTree { rigid, prev_node_sid, spilled_nodes, .. } = &mut rt.paint.spatial;
     let SpatialRigidState { prev_scopes, prev_children, promoted, from_scene_scratch, .. } = rigid;
     if prev_scopes.is_empty() { return; }
@@ -358,27 +366,42 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
     if k.scan_flags.len() < n { return; }
     let (scan_flags, prev_seen, prev_inh) = (&mut k.scan_flags, &k.seen, &k.inh);
     from_scene_scratch.clear();
+    let has_implicit = tree.implicit_static_count() != 0 && tree.topo_is_synced();
     for id in paint_changed {
-        if let Some(&idx) = node_index.get(id) && idx < n {
+        if let Some(idx) = tree.slot_of_id(*id) && idx < n {
             debug_assert!(u32::try_from(idx).is_ok());
+            let was = (scan_flags[idx] & FROM_SCENE) != 0;
             scan_flags[idx] |= FROM_SCENE;
             from_scene_scratch.push(idx as u32);
+            if has_implicit && !was && tree.first_present_child(idx).is_some() {
+                let mut cursor = tree.walk_present_from_skip(idx);
+                while let Some(c) = cursor.next() {
+                    if c == idx { continue; }
+                    if c >= n || !tree.node(c).is_implicit_static() || (scan_flags[c] & FROM_SCENE) != 0 {
+                        cursor.skip_subtree(c);
+                        continue;
+                    }
+                    scan_flags[c] |= FROM_SCENE;
+                    from_scene_scratch.push(c as u32);
+                }
+            }
         }
     }
     let (wf, sf) = (f64::from(WOBBLE_PX), f64::from(s));
     let mut origins = pose::PresentedOriginStack::new();
     for rs in prev_scopes.iter() {
-        let (first, end) = (rs.node_idx.saturating_add(1), rs.subtree_end);
-        let want = end.saturating_sub(first);
+        let first = rs.node_idx.saturating_add(1);
+        let want = rs.subtree_len.saturating_sub(1);
+        let end = first.saturating_add(want);
         let cs = rs.children_start as usize;
-        if end > n || want == 0 || rs.children_len as usize != want || cs.saturating_add(want) > prev_children.len() { continue; }
+        if !rs.dense_preorder || end > n || want == 0 || rs.children_len as usize != want || cs.saturating_add(want) > prev_children.len() { continue; }
         for ch in &mut prev_children[cs..cs + want] { ch.reconciled = false; }
-        if rs.scale.to_bits() != s.to_bits() || nodes[rs.node_idx].id != rs.node_id
+        if rs.scale.to_bits() != s.to_bits() || tree.node(rs.node_idx).id != rs.node_id
             || !promoted.iter().any(|p| p.id == rs.node_id && p.ttl > 0)
             || spilled_nodes.iter().any(|sp| sp.id == rs.node_id && sp.ttl > 0)
         { continue; }
-        let Some(op) = origins.get_rigid(&rt.scene, rs.node_idx, rs.node_id, None, true) else { continue; };
-        let (onw, onh) = geom.size(&nodes[rs.node_idx]);
+        let Some(op) = origins.get_rigid(crate::runtime::motion::scene_access::SceneReadCtx::from_geom(tree, geom, &rt.scene), rs.node_idx, rs.node_id, None, true) else { continue; };
+        let (onw, onh) = geom.size(tree.node(rs.node_idx));
         if !(((onw - rs.base_layout_sz_pt[0]) * s).abs() < 1e-3 && ((onh - rs.base_layout_sz_pt[1]) * s).abs() < 1e-3
             && ((op.rect.w - rs.base_rect[2]) * s).abs() <= WOBBLE_PX && ((op.rect.h - rs.base_rect[3]) * s).abs() <= WOBBLE_PX)
         { continue; }
@@ -386,13 +409,13 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
         if !d[0].is_finite() || !d[1].is_finite() { continue; }
         for rel in 0..want {
             let (c, ch) = (first + rel, &mut prev_children[cs + rel]);
-            let cn = &nodes[c];
+            let cn = tree.node(c);
             let flags = scan_flags[c];
             if !ch.valid || ch.node_id != cn.id || cn.hidden() || cn.vis_flags.no_pixel_snap() || prev_inh.get(c).is_some_and(|h| h.snap_off())
                 || (flags & SCAN_LAYOUT_CAND) != 0 || ((flags & SCAN_MOVED) != 0 && (flags & FROM_SCENE) == 0)
                 || !prev_seen.get(c).copied().unwrap_or(false) || prev_node_sid.get(c).copied().unwrap_or(0) == 0
             { continue; }
-            let Some(rp) = origins.get_rigid(&rt.scene, c, cn.id, cn.parent(), c + 1 < end && nodes[c + 1].parent() == Some(c)) else { continue; };
+            let Some(rp) = origins.get_rigid(crate::runtime::motion::scene_access::SceneReadCtx::from_geom(tree, geom, &rt.scene), c, cn.id, cn.parent(), crate::runtime::paint::helpers::tree_has_child(tree, c)) else { continue; };
             if rp.has_rest { continue; }
             let (cnw, cnh) = geom.size(cn);
             if !(((cnw - ch.base_layout_sz_pt[0]) * s).abs() < 1e-3 && ((cnh - ch.base_layout_sz_pt[1]) * s).abs() < 1e-3) { continue; }
@@ -405,7 +428,7 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
             };
             let matches = if rp.is_resting {
                 pose_ok(rp.rect, rp.anchor) && resting_visual_eq(&rp, &ch.visual, ch.transform) && (rp.opacity > 0.001) == ch.visible
-            } else if let Some(cp) = rt.scene.presented(cn.id) {
+            } else if let Some(cp) = crate::runtime::motion::scene_access::presented_at(crate::runtime::motion::scene_access::SceneReadCtx::from_geom(tree, geom, &rt.scene), c, cn.id) {
                 pose_ok(cp.rect, cp.anchor)
                     && live_leaf::visual_eq_except_size(&live_leaf::visual_bits(&cp), &ch.visual)
                     && live_leaf::transform_bits(cp.transform) == ch.transform
@@ -426,29 +449,29 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
 pub(super) fn snapshot_rigid_scopes(rt: &mut RuntimeCore, s: f32) {
     let scope_len = rt.paint.spatial.rigid.scopes.len();
     if scope_len == 0 { return; }
-    let (n_nodes, nodes, geom, store) = (rt.tree.nodes.len(), &rt.tree.nodes, rt.tree.geom(&rt.commit.layout), rt.scene.store());
+    let (n_nodes, tree, geom, store) = (rt.tree.slot_cap(), &rt.tree, rt.tree.geom(&rt.commit.layout), rt.scene.store());
     let (valid_scale, seen, inh_scratch, sp) = (s.is_finite() && s > 0.0, &rt.paint.seen, &rt.paint.inh_scratch, &mut rt.paint.spatial);
     let cur_node_sid = &sp.cur_node_sid;
     let SpatialRigidState { scopes, prev_scopes, children, prev_children, .. } = &mut sp.rigid;
     let mut origins = pose::PresentedOriginStack::new();
     for k in 0..scope_len {
         let rs = scopes[k];
-        let (start, first, end) = (children.len() as u32, rs.node_idx.saturating_add(1), rs.subtree_end.min(n_nodes));
-        let want = end.saturating_sub(first);
+        let (start, first) = (children.len() as u32, rs.node_idx.saturating_add(1));
+        let want = if rs.dense_preorder && first.saturating_add(rs.subtree_len.saturating_sub(1)) <= n_nodes { rs.subtree_len.saturating_sub(1) } else { 0 };
         if !valid_scale || want == 0 || children.len().saturating_add(want) > MAX_RIGID_TOTAL_CHILDREN {
             (scopes[k].children_start, scopes[k].children_len) = (start, 0);
             continue;
         }
         let prev_slice = (rs.prev_scope_idx != u16::MAX)
             .then(|| prev_scopes.get(usize::from(rs.prev_scope_idx)).copied()).flatten()
-            .filter(|pr| pr.node_id == rs.node_id && pr.node_idx == rs.node_idx && pr.subtree_end == rs.subtree_end && pr.children_len as usize == want)
+            .filter(|pr| pr.node_id == rs.node_id && pr.node_idx == rs.node_idx && pr.subtree_len == rs.subtree_len && pr.dense_preorder == rs.dense_preorder && pr.children_len as usize == want)
             .and_then(|pr| prev_children.get(pr.children_start as usize..pr.children_start as usize + want));
         let d = rs.delta_pt;
         origins.clear();
         let mut seeded = false;
         for rel in 0..want {
             let c = first + rel;
-            let cn = &nodes[c];
+            let cn = tree.node(c);
             if inh_scratch.get(c).is_some_and(|h| h.snap_off()) { children.push(SpatialRigidChild::INVALID); continue; }
             if let Some(prev) = prev_slice && prev[rel].reconciled && prev[rel].valid && prev[rel].node_id == cn.id {
                 children.push(SpatialRigidChild { reconciled: false, ..prev[rel] });
@@ -456,11 +479,11 @@ pub(super) fn snapshot_rigid_scopes(rt: &mut RuntimeCore, s: f32) {
             }
             let was_seen = seen.get(c).copied().unwrap_or(false) && cur_node_sid.get(c).copied().unwrap_or(0) != 0;
             let Some(cp) = (was_seen && !cn.hidden() && !cn.vis_flags.no_pixel_snap()).then(|| {
-                if !seeded && nodes.get(rs.node_idx).is_some_and(|rn| rn.id == rs.node_id) {
+                if !seeded && tree.get_node(rs.node_idx).is_some_and(|rn| rn.id == rs.node_id) {
                     seeded = true;
-                    origins.warm(&rt.scene, rs.node_idx, rs.node_id, None);
+                    origins.warm(crate::runtime::motion::scene_access::SceneReadCtx::new(tree, &rt.commit.layout, &rt.scene), rs.node_idx, rs.node_id, None);
                 }
-                origins.get(&rt.scene, c, cn.id, cn.parent(), c + 1 < end && nodes[c + 1].parent() == Some(c))
+                origins.get(crate::runtime::motion::scene_access::SceneReadCtx::new(tree, &rt.commit.layout, &rt.scene), c, cn.id, cn.parent(), crate::runtime::paint::helpers::tree_has_child(tree, c))
             }).flatten() else {
                 children.push(SpatialRigidChild::INVALID);
                 continue;

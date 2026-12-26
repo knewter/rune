@@ -47,9 +47,7 @@ static TEST_SPINNER: crate::Icon = crate::Icon {
 fn node_idx_of<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node with key {key:?}"))
 }
 
@@ -398,7 +396,7 @@ fn loop_step_zero_shift_shape_splice_inside_open_layer_and_rejects_hazards() {
                 .any(|q| q.kind() == Some(crate::render::Kind::Layer)),
             "{label}: test scene must emit KIND_LAYER"
         );
-        let chart_id = checked.core().tree.nodes[node_idx_of(&checked, "chart")].id;
+        let chart_id = checked.core().tree.node(node_idx_of(&checked, "chart")).id;
         assert!(
             checked.core().paint.fast.or_init().shape_slots[&chart_id].in_open_layer,
             "{label}: chart slot must record in_open_layer == true"
@@ -481,7 +479,7 @@ fn loop_step_zero_shift_shape_splice_inside_open_layer_and_rejects_hazards() {
             }
             Case::InsideRaise | Case::InsideLiftedAnchor => {
                 let chart_idx = node_idx_of(&rt, "chart");
-                let chart_id = rt.core().tree.nodes[chart_idx].id;
+                let chart_id = rt.core().tree.node(chart_idx).id;
                 assert!(
                     !rt.core().paint.keep.or_init().recs[chart_idx].keep(),
                     "{label}: Pass-1 lifted chart must have rec.keep == false"
@@ -584,7 +582,7 @@ fn loop_step_recycles_staged_shape_spares_and_restores_on_decline_and_rest() {
     rt.set_system_reduced_motion(false);
     rt.frame(0.0);
     rt.core_mut().wall_start = Some(crate::time::now());
-    let chart_id = rt.core().tree.nodes[node_idx_of(&rt, "chart")].id;
+    let chart_id = rt.core().tree.node(node_idx_of(&rt, "chart")).id;
     let ptr_a = seen_ops_ptrs.borrow()[0];
 
     // Step 1 allocates buffer B for staging and stores evicted buffer A in staged_shape_spares.
@@ -706,4 +704,129 @@ fn loop_step_recycles_staged_shape_spares_and_restores_on_decline_and_rest() {
         rt.core().paint.fast.or_init().staged_shape_spares.is_empty(),
         "unmounting versioned shape must prune its staged spare"
     );
+}
+
+#[test]
+fn delta_splice_skips_dead_and_unrecorded_overflow_recs() {
+    use rune_motion::NodeId;
+    use rune_runtime_paint::runtime::paint::keep::{INST_LEN_OVERFLOW, PaintRec, RANGE_GLYPHS};
+
+    use crate::el::PassiveShapeMode;
+    use crate::runtime::RuntimeCore;
+    use crate::{Spring, region};
+
+    struct State {
+        rev: Rc<Cell<u64>>,
+        extra_bar: Rc<Cell<bool>>,
+        show_parked: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let rev = Rc::clone(&s.rev);
+        let extra = Rc::clone(&s.extra_bar);
+        let mut root = col()
+            .key("root")
+            .size(200.0, 100.0)
+            .fill(BG)
+            .motion(Spring::NONE);
+        if s.show_parked {
+            root = root.child(region("parked-box", || {
+                col()
+                    .key("parked-inner")
+                    .child(el().key("parked-leaf").size(10.0, 10.0).fill(SIBLING))
+            }));
+        }
+        root.child(el().key("chart").size(120.0, 24.0).shape_with_rev(
+            Rc::clone(&s.rev),
+            move |[_w, h], _, sh| {
+                let _ = rev.get();
+                let sh = sh
+                    .rect([0.0, 0.0, 12.0, h], BAR_A)
+                    .rect([48.0, 0.0, 10.0, h], BAR_B);
+                if extra.get() {
+                    sh.rect([96.0, 0.0, 8.0, h], BAR_A)
+                } else {
+                    sh
+                }
+            },
+        ))
+        .child(el().key("live-unrec").size(10.0, 10.0))
+        .child(el().key("tail").size(20.0, 14.0).fill(SIBLING))
+    }
+
+    let rev = Rc::new(Cell::new(0u64));
+    let extra = Rc::new(Cell::new(false));
+    let mut rt = Runtime::new(
+        State {
+            rev: Rc::clone(&rev),
+            extra_bar: Rc::clone(&extra),
+            show_parked: true,
+        },
+        view,
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Park the region so the slot table retains at least one dead (`!is_alive`) slot.
+    rt.update(|s, tx| {
+        s.show_parked = false;
+        tx.instant();
+    });
+    rt.frame(DT);
+    let dead_slot = (0..rt.core().tree.slot_cap())
+        .find(|&s| !rt.core().tree.is_alive(s))
+        .expect("expected a parked dead slot");
+    let unrec_slot = node_idx_of(&rt, "live-unrec");
+    let tail_slot = node_idx_of(&rt, "tail");
+
+    // Stage a length-growing passive shape update (`delta = +1`, `old_len > 0`).
+    extra.set(true);
+    rev.set(1);
+    RuntimeCore::with_passive_shape_mode_in(
+        &mut rt,
+        Runtime::core_mut,
+        PassiveShapeMode::Hold,
+        |r| {
+            r.frame(DT);
+        },
+    );
+
+    // Inject synthetic stale `INST_LEN_OVERFLOW` entries pointing at sentinel `rec_extras` slots.
+    let (tail_start_before, dead_extra, unrec_extra, sentinel_start) = {
+        let k = rt.core_mut().paint.keep.or_insert();
+        let tail_start = k.recs[tail_slot].inst_start;
+        let dead_extra = k.rec_extras.len() as u32;
+        k.rec_extras.push([99, 777]);
+        let unrec_extra = k.rec_extras.len() as u32;
+        k.rec_extras.push([88, 666]);
+        let sentinel_start = tail_start.saturating_add(16);
+        k.recs[dead_slot] = PaintRec {
+            id: NodeId(4242),
+            inst_start: sentinel_start,
+            inst_len: INST_LEN_OVERFLOW,
+            range_mask: RANGE_GLYPHS,
+            extra_base_and_slot: PaintRec::pack_extra_base_and_slot(dead_extra, 0),
+            ..PaintRec::default()
+        };
+        k.recs[unrec_slot] = PaintRec {
+            id: NodeId(u64::MAX),
+            inst_start: sentinel_start,
+            inst_len: INST_LEN_OVERFLOW,
+            range_mask: RANGE_GLYPHS,
+            extra_base_and_slot: PaintRec::pack_extra_base_and_slot(unrec_extra, 0),
+            ..PaintRec::default()
+        };
+        (tail_start, dead_extra as usize, unrec_extra as usize, sentinel_start)
+    };
+
+    assert!(rt.core_mut().repaint_dirty_versioned_shapes());
+    assert!(rt.core().last_repaint_spliced(), "growing shape update must splice in place");
+
+    let k = rt.core().paint.keep.or_init();
+    assert_eq!(k.recs[tail_slot].inst_start, tail_start_before + 1, "live trailing sibling must shift");
+    assert_eq!(k.recs[dead_slot].inst_start, sentinel_start, "dead slot inst_start must stay untouched");
+    assert_eq!(k.rec_extras[dead_extra], [99, 777], "dead slot must not mutate rec_extras");
+    assert_eq!(k.recs[unrec_slot].inst_start, sentinel_start, "unrecorded slot inst_start must stay untouched");
+    assert_eq!(k.rec_extras[unrec_extra], [88, 666], "unrecorded slot must not mutate rec_extras");
 }

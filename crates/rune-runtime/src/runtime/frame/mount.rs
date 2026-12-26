@@ -18,24 +18,23 @@ impl RuntimeCore {
     #[inline]
     fn is_node_id_live(&self, id: NodeId) -> bool {
         self.tree
-            .node_index
-            .get(&id)
-            .is_some_and(|&i| !self.subtree_exiting(i) && !self.subtree_unmounted(i))
+            .slot_of_id(id)
+            .is_some_and(|i| !self.subtree_exiting(i) && !self.subtree_unmounted(i))
     }
 
-    /// Returns the sorted sparse `mount_nodes` / `unmount_nodes` slice for `0..present_len` and
-    /// `present_len` when `prev_summary` matches the current tree, or `None` to fall back to a
-    /// full scan over `0..self.tree.nodes.len()`.
+    /// Returns the sorted sparse `mount_nodes` / `unmount_nodes` slice for present nodes when
+    /// `prev_summary` matches the current tree, or `None` to fall back to a full walk.
     #[inline]
-    fn sparse_lifecycle_nodes(&self, unmount: bool) -> Option<(&[usize], usize)> {
-        let total_len = self.tree.nodes.len();
-        let present_len = self.commit.memo.present_len.min(total_len);
+    fn sparse_lifecycle_nodes(&self, unmount: bool) -> Option<&[usize]> {
+        let total_len = self.tree.live_len();
+        let present_count = self.tree.present_count();
         let summary = &self.commit.apply_scratch.prev_summary;
         if !summary.matches(
             self.tree.nodes_gen(),
-            present_len,
+            present_count,
             total_len,
-            self.tree.nodes.as_ptr() as usize,
+            self.tree.slot_cap(),
+            self.tree.storage_ptr(),
         ) {
             return None;
         }
@@ -46,17 +45,17 @@ impl RuntimeCore {
         };
         #[cfg(debug_assertions)]
         {
-            let expected = self.tree.nodes[..present_len]
-                .iter()
-                .enumerate()
-                .filter(|(_, n)| {
-                    n.handlers.get().is_some_and(|h| {
-                        if unmount {
-                            h.on_unmount.is_some()
-                        } else {
-                            h.on_mount.is_some()
-                        }
-                    })
+            let expected = self.tree
+                .iter_slot_nodes()
+                .filter(|&(i, n)| {
+                    self.tree.is_present(i)
+                        && n.handlers.get().is_some_and(|h| {
+                            if unmount {
+                                h.on_unmount.is_some()
+                            } else {
+                                h.on_mount.is_some()
+                            }
+                        })
                 })
                 .map(|(i, _)| i);
             debug_assert!(
@@ -64,12 +63,12 @@ impl RuntimeCore {
                 "sparse lifecycle index list diverged from present nodes (unmount={unmount})",
             );
         }
-        Some((list, present_len))
+        Some(list)
     }
 
     #[inline]
     fn for_each_lifecycle_node(&self, unmount: bool, mut visit: impl FnMut(usize)) {
-        if let Some((list, _)) = self.sparse_lifecycle_nodes(unmount) {
+        if let Some(list) = self.sparse_lifecycle_nodes(unmount) {
             for &i in list {
                 visit(i);
             }
@@ -172,7 +171,7 @@ impl RuntimeCore {
                 && !self.subtree_unmounted(i)
                 && !self.commit.is_mount_seen(n.id)
         };
-        if let Some((list, _)) = self.sparse_lifecycle_nodes(false) {
+        if let Some(list) = self.sparse_lifecycle_nodes(false) {
             list.iter().copied().any(is_pending) || self.tree.exiting_slots().any(is_pending)
         } else {
             self.tree.walk_present().any(is_pending) || self.tree.exiting_slots().any(is_pending)

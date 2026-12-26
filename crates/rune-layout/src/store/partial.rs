@@ -1,8 +1,8 @@
 //! Scoped partial-commit reconciliation and bit-exact abort rollback for [`LayoutStore`].
 //!
 //! Lets isolated subtree updates (such as `RetainedRegion` splices) mark only `|dirty|` slots
-//! `UNMOUNTED` without swapping/clearing `curr_children` or `curr_live_slots` or filling
-//! `node_idx` across the full `N`-slot tree. All mutations to pre-existing slots are recorded
+//! `STATE_UNMOUNTED` without swapping/clearing `curr_children` or `mounted_bits` or filling
+//! `slot_state` across the full `N`-slot tree. All mutations to pre-existing slots are recorded
 //! into an undo journal (zero heap allocation when unused) so [`LayoutStore::abort_partial_commit`]
 //! restores the store to its pre-commit state on fallback.
 
@@ -12,11 +12,14 @@ use crate::cache::{CompactCache, NO_OVERFLOW, OverflowSnapshot};
 use crate::style::LayoutStyle;
 use crate::types::DetailedLayoutInfo;
 
-use super::slot::{BoxLayout, SlotId, SlotMeta};
-use super::tables::detailed_grid_info_bytes;
+use super::slot::{BoxLayout, SlotId, SlotMeta, encode_style_flags};
+use super::tables::{KeyMap, detailed_grid_info_bytes};
 use super::trim::shrink_vec;
 use super::uniform::UniformGridCache;
-use super::{CommitPhase, LayoutStore, UNMOUNTED, child_size_class, is_mounted};
+use super::{
+    CommitPhase, LayoutStore, STATE_MOUNTED, STATE_UNMOUNTED, UNMOUNTED, child_size_class,
+    is_mounted, is_valid_node_idx,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PartialSlotUndo {
@@ -25,6 +28,7 @@ pub(super) struct PartialSlotUndo {
     pub(super) meta: SlotMeta,
     pub(super) leaf_hash: u64,
     pub(super) born_commit: u32,
+    pub(super) state: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -34,6 +38,111 @@ pub(super) struct PartialCacheUndo {
     pub(super) overflow: u32,
     pub(super) overflow_entry: Option<OverflowSnapshot>,
     pub(super) box_layout: BoxLayout,
+}
+
+/// Minimal rollback state for a full [`CommitPhase::Flattening`] pass aborted via
+/// [`LayoutStore::abort_full_commit`]. Allocates zero heap bytes when no detached slots change
+/// state.
+#[derive(Debug, Clone, Default)]
+pub(super) struct FullCommitUndo {
+    pub(super) saved_meta_len: usize,
+    pub(super) saved_curr_children_len: usize,
+    pub(super) saved_dead_children: usize,
+    pub(super) saved_mutated_slots_len: usize,
+    pub(super) saved_adopted_parked: bool,
+    pub(super) saved_has_custom_node_idx: bool,
+    pub(super) state_undo: Vec<(u32, u8)>,
+    pub(super) slot_undo: Vec<PartialSlotUndo>,
+    pub(super) parent_undo: Vec<(u32, u32)>,
+    pub(super) style_undo: Vec<(u32, LayoutStyle)>,
+    pub(super) child_undo: Vec<(u32, u32)>,
+    pub(super) grid_info_undo: Vec<(u64, DetailedLayoutInfo)>,
+    pub(super) uniform_grid_undo: Vec<(u64, Option<UniformGridCache>)>,
+    pub(super) deferred_child_frees: Vec<(u32, u32)>,
+    pub(super) popped_child_frees: Vec<(u8, u32)>,
+}
+
+impl FullCommitUndo {
+    #[inline]
+    pub(super) fn begin(
+        &mut self,
+        meta_len: usize,
+        curr_children_len: usize,
+        dead_children: usize,
+        mutated_slots_len: usize,
+        adopted_parked: bool,
+        has_custom_node_idx: bool,
+    ) {
+        self.saved_meta_len = meta_len;
+        self.saved_curr_children_len = curr_children_len;
+        self.saved_dead_children = dead_children;
+        self.saved_mutated_slots_len = mutated_slots_len;
+        self.saved_adopted_parked = adopted_parked;
+        self.saved_has_custom_node_idx = has_custom_node_idx;
+        self.state_undo.clear();
+        self.slot_undo.clear();
+        self.parent_undo.clear();
+        self.style_undo.clear();
+        self.child_undo.clear();
+        self.grid_info_undo.clear();
+        self.uniform_grid_undo.clear();
+        self.deferred_child_frees.clear();
+        self.popped_child_frees.clear();
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        const OVERSIZED: usize = 4096;
+        #[inline(always)]
+        fn clr<T>(v: &mut Vec<T>, floor: usize) {
+            v.clear();
+            if v.capacity() > OVERSIZED {
+                v.shrink_to(floor);
+            }
+        }
+        self.saved_meta_len = 0;
+        self.saved_curr_children_len = 0;
+        self.saved_dead_children = 0;
+        self.saved_mutated_slots_len = 0;
+        self.saved_adopted_parked = false;
+        self.saved_has_custom_node_idx = false;
+        clr(&mut self.state_undo, 32);
+        clr(&mut self.slot_undo, 64);
+        clr(&mut self.parent_undo, 64);
+        clr(&mut self.style_undo, 32);
+        clr(&mut self.child_undo, 32);
+        clr(&mut self.grid_info_undo, 8);
+        clr(&mut self.uniform_grid_undo, 8);
+        clr(&mut self.deferred_child_frees, 32);
+        clr(&mut self.popped_child_frees, 32);
+    }
+
+    #[inline]
+    pub(super) fn trim(&mut self, idle_rest: bool) {
+        shrink_vec(&mut self.state_undo, idle_rest, 32);
+        shrink_vec(&mut self.slot_undo, idle_rest, 64);
+        shrink_vec(&mut self.parent_undo, idle_rest, 64);
+        shrink_vec(&mut self.style_undo, idle_rest, 32);
+        shrink_vec(&mut self.child_undo, idle_rest, 32);
+        shrink_vec(&mut self.grid_info_undo, idle_rest, 8);
+        shrink_vec(&mut self.uniform_grid_undo, idle_rest, 8);
+        shrink_vec(&mut self.deferred_child_frees, idle_rest, 32);
+        shrink_vec(&mut self.popped_child_frees, idle_rest, 32);
+    }
+
+    #[inline]
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.state_undo.capacity() * size_of::<(u32, u8)>()
+            + (self.parent_undo.capacity()
+                + self.child_undo.capacity()
+                + self.deferred_child_frees.capacity())
+                * size_of::<(u32, u32)>()
+            + self.slot_undo.capacity() * size_of::<PartialSlotUndo>()
+            + self.style_undo.capacity() * size_of::<(u32, LayoutStyle)>()
+            + self.grid_info_undo.capacity() * size_of::<(u64, DetailedLayoutInfo)>()
+            + self.uniform_grid_undo.capacity() * size_of::<(u64, Option<UniformGridCache>)>()
+            + self.popped_child_frees.capacity() * size_of::<(u8, u32)>()
+    }
 }
 
 /// Reusable undo journal and scope list for [`CommitPhase::PartialFlattening`].
@@ -46,12 +155,13 @@ pub(super) struct PartialCommitLog {
     pub(super) saved_prev_live: usize,
     pub(super) saved_visited_existing: usize,
     pub(super) saved_curr_children_len: usize,
-    pub(super) saved_curr_live_slots_len: usize,
     pub(super) saved_mutated_slots_len: usize,
     pub(super) saved_dead_children: usize,
     pub(super) saved_parked_count: usize,
     pub(super) saved_staged_parked_count: usize,
+    pub(super) saved_exiting_count: usize,
     pub(super) saved_adopted_parked: bool,
+    pub(super) saved_has_custom_node_idx: bool,
     pub(super) saved_meta_len: usize,
     pub(super) saved_dense_len: usize,
     pub(super) saved_committed_free_len: usize,
@@ -60,7 +170,6 @@ pub(super) struct PartialCommitLog {
     pub(super) saved_boxes_clean: bool,
     pub(super) saved_box_written_len: usize,
     pub(super) saved_prev_boxes_len: usize,
-    pub(super) saved_prev_boxes_sorted_len: usize,
     pub(super) saved_retired_boxes_len: usize,
     pub(super) saved_retired_boxes_sorted: bool,
     pub(super) box_written_undo: Vec<(usize, u64)>,
@@ -71,7 +180,7 @@ pub(super) struct PartialCommitLog {
     pub(super) child_undo: Vec<(u32, u32)>,
     pub(super) cache_undo: Vec<PartialCacheUndo>,
     pub(super) grid_info_undo: Vec<(u64, DetailedLayoutInfo)>,
-    pub(super) uniform_grid_undo: Vec<(u64, UniformGridCache)>,
+    pub(super) uniform_grid_undo: Vec<(u64, Option<UniformGridCache>)>,
     pub(super) deferred_overflow_releases: Vec<u32>,
     pub(super) deferred_child_frees: Vec<(u32, u32)>,
     pub(super) born_slots: Vec<u32>,
@@ -86,12 +195,13 @@ impl PartialCommitLog {
         self.saved_prev_live = 0;
         self.saved_visited_existing = 0;
         self.saved_curr_children_len = 0;
-        self.saved_curr_live_slots_len = 0;
         self.saved_mutated_slots_len = 0;
         self.saved_dead_children = 0;
         self.saved_parked_count = 0;
         self.saved_staged_parked_count = 0;
+        self.saved_exiting_count = 0;
         self.saved_adopted_parked = false;
+        self.saved_has_custom_node_idx = false;
         self.saved_meta_len = 0;
         self.saved_dense_len = 0;
         self.saved_committed_free_len = 0;
@@ -100,7 +210,6 @@ impl PartialCommitLog {
         self.saved_boxes_clean = false;
         self.saved_box_written_len = 0;
         self.saved_prev_boxes_len = 0;
-        self.saved_prev_boxes_sorted_len = 0;
         self.saved_retired_boxes_len = 0;
         self.saved_retired_boxes_sorted = true;
         self.box_written_undo.clear();
@@ -164,25 +273,150 @@ impl PartialCommitLog {
                     DetailedLayoutInfo::None => 0,
                 })
                 .sum::<usize>()
-            + self.uniform_grid_undo.capacity() * size_of::<(u64, UniformGridCache)>()
+            + self.uniform_grid_undo.capacity() * size_of::<(u64, Option<UniformGridCache>)>()
             + self
                 .uniform_grid_undo
                 .iter()
-                .map(|(_, ug)| ug.heap_bytes())
+                .filter_map(|(_, ug)| ug.as_ref())
+                .map(UniformGridCache::heap_bytes)
                 .sum::<usize>()
     }
 }
 
+/// Replays journaled `uniform_grids` entries in reverse order so full and partial aborts restore
+/// overwritten/removed caches (`Some`) and delete entries newly created during the commit (`None`).
+#[inline]
+pub(super) fn replay_uniform_grid_undo(
+    uniform_grids: &mut KeyMap<UniformGridCache>,
+    undo: &mut Vec<(u64, Option<UniformGridCache>)>,
+) {
+    for (key, prev) in undo.drain(..).rev() {
+        match prev {
+            Some(ug) => {
+                uniform_grids.insert(key, ug);
+            }
+            None => {
+                uniform_grids.remove(&key);
+            }
+        }
+    }
+}
+
 impl LayoutStore {
+    /// Returns whether mutating `uniform_grids[key]` must be recorded in the active commit journal.
+    ///
+    /// Checks `idx < saved_meta_len` without skipping `born_commit[idx] == commit_gen` so slots
+    /// resurrected from `STATE_PARKED` (whose `born_commit` is cleared before `clear_slot` on full
+    /// abort) still remove entries inserted during the aborted commit.
+    #[inline]
+    #[cfg(any(feature = "css-grid", test))]
+    pub(crate) fn uniform_grid_needs_undo(&self, key: u64) -> bool {
+        let Ok(idx) = usize::try_from(key) else {
+            return false;
+        };
+        match self.phase {
+            CommitPhase::BetweenCommits => false,
+            CommitPhase::Flattening => idx < self.full_undo.saved_meta_len,
+            CommitPhase::PartialFlattening => idx < self.partial.saved_meta_len,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_uniform_grid_undo(&mut self, key: u64, prev: Option<UniformGridCache>) {
+        let Ok(idx) = usize::try_from(key) else {
+            return;
+        };
+        match self.phase {
+            CommitPhase::BetweenCommits => {}
+            CommitPhase::Flattening if idx < self.full_undo.saved_meta_len => {
+                self.full_undo.uniform_grid_undo.push((key, prev));
+            }
+            CommitPhase::PartialFlattening if idx < self.partial.saved_meta_len => {
+                self.partial.uniform_grid_undo.push((key, prev));
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    pub(super) fn record_uniform_grid_existing(&mut self, key: u64) {
+        let Ok(idx) = usize::try_from(key) else {
+            return;
+        };
+        match self.phase {
+            CommitPhase::BetweenCommits => {}
+            CommitPhase::Flattening if idx < self.full_undo.saved_meta_len => {
+                if let Some(ug) = self.uniform_grids.get(&key) {
+                    self.full_undo.uniform_grid_undo.push((key, Some(ug.clone())));
+                }
+            }
+            CommitPhase::PartialFlattening if idx < self.partial.saved_meta_len => {
+                if let Some(ug) = self.uniform_grids.get(&key) {
+                    self.partial.uniform_grid_undo.push((key, Some(ug.clone())));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    #[cfg(any(feature = "css-grid", test))]
+    pub(crate) fn insert_uniform_grid(&mut self, key: u64, cache: UniformGridCache) {
+        let prev = self.uniform_grids.insert(key, cache);
+        self.record_uniform_grid_undo(key, prev);
+    }
+
+    #[inline]
+    pub(crate) fn remove_uniform_grid(&mut self, key: u64) {
+        if let Some(prev) = self.uniform_grids.remove(&key) {
+            self.record_uniform_grid_undo(key, Some(prev));
+        }
+    }
+
+    #[inline]
+    pub(super) fn invalidate_uniform_grid_ancestor_slot(&mut self, slot: u32, is_oof: bool) {
+        self.record_uniform_grid_existing(slot as u64);
+        super::invalidate_uniform_grid_ancestor(&mut self.uniform_grids, slot, is_oof);
+    }
+
+    /// Whether `uniform_grids` or the active commit's undo journal currently holds any entry.
+    #[inline]
+    pub(super) fn has_uniform_grid_tracking(&self) -> bool {
+        !self.uniform_grids.is_empty()
+            || match self.phase {
+                CommitPhase::BetweenCommits => false,
+                CommitPhase::Flattening => !self.full_undo.uniform_grid_undo.is_empty(),
+                CommitPhase::PartialFlattening => !self.partial.uniform_grid_undo.is_empty(),
+            }
+    }
+
+    /// Removes `key` from `uniform_grids` and purges pending undo snapshots for `key` in the
+    /// active commit journal so abort cannot restore a cache predating an unjournaled mutation.
+    #[inline]
+    pub(super) fn evict_uniform_grid_unjournaled(&mut self, key: u64) {
+        if !self.uniform_grids.is_empty() {
+            self.uniform_grids.remove(&key);
+        }
+        let undo = match self.phase {
+            CommitPhase::BetweenCommits => return,
+            CommitPhase::Flattening => &mut self.full_undo.uniform_grid_undo,
+            CommitPhase::PartialFlattening => &mut self.partial.uniform_grid_undo,
+        };
+        if !undo.is_empty() {
+            undo.retain(|&(k, _)| k != key);
+        }
+    }
+
     #[inline]
     pub(super) fn record_partial_slot_undo(&mut self, s: u32) {
         let idx = s as usize;
         self.partial.slot_undo.push(PartialSlotUndo {
             slot: s,
-            node_idx: self.node_idx[idx],
+            node_idx: self.resolved_node_idx(s),
             meta: self.meta[idx],
             leaf_hash: self.leaf_hashes[idx],
             born_commit: self.born_commit[idx],
+            state: self.slot_state[idx],
         });
     }
 
@@ -240,6 +474,19 @@ impl LayoutStore {
         }
     }
 
+    #[inline]
+    pub(super) fn record_full_slot_undo(&mut self, s: u32) {
+        let idx = s as usize;
+        self.full_undo.slot_undo.push(PartialSlotUndo {
+            slot: s,
+            node_idx: self.resolved_node_idx(s),
+            meta: self.meta[idx],
+            leaf_hash: self.leaf_hashes[idx],
+            born_commit: self.born_commit[idx],
+            state: self.slot_state[idx],
+        });
+    }
+
     /// Number of abandoned child-slot entries in `curr_children` left behind by partial commits
     /// that changed a slot's child count or unmounted a parent slot.
     #[inline]
@@ -247,13 +494,11 @@ impl LayoutStore {
         self.dead_children
     }
 
-    /// Whether `curr_children` has accumulated enough dead entries (`> len / 2`) or
-    /// `curr_live_slots` has accumulated enough stale entries (`> live * 2 + 64`) that the caller
+    /// Whether `curr_children` has accumulated enough dead entries (`> len / 2`) that the caller
     /// should run a single full [`Self::begin_commit`] (or [`Self::trim_in_place`]) to compact it.
     #[inline]
     pub fn needs_children_compact(&self) -> bool {
         self.dead_children > self.curr_children.len() / 2
-            || self.curr_live_slots.len() > self.live_count().saturating_mul(2).saturating_add(64)
     }
 
     /// Updates `slot`'s `node_idx` without re-syncing its style or children, recording undo state
@@ -261,16 +506,17 @@ impl LayoutStore {
     #[inline]
     pub fn set_node_idx(&mut self, slot: SlotId, node_idx: u32) {
         let idx = slot.0 as usize;
-        debug_assert!(idx < self.node_idx.len());
-        debug_assert!(is_mounted(node_idx));
+        debug_assert!(idx < self.slot_state.len());
+        debug_assert!(is_valid_node_idx(node_idx));
         if self.phase == CommitPhase::PartialFlattening
-            && self.node_idx[idx] != node_idx
+            && (self.slot_state[idx] != STATE_MOUNTED || self.resolved_node_idx(slot.0) != node_idx)
             && idx < self.partial.saved_meta_len
             && self.born_commit[idx] != self.commit_gen
         {
             self.record_partial_slot_undo(slot.0);
         }
-        self.node_idx[idx] = node_idx;
+        self.set_slot_state(idx, STATE_MOUNTED);
+        self.set_mounted_node_idx(slot.0, node_idx);
     }
 
     /// Starts a scoped partial commit covering `dirty_slots` without swapping or clearing the
@@ -282,6 +528,7 @@ impl LayoutStore {
     /// a full [`Self::begin_commit`].
     pub fn begin_partial_commit(&mut self, dirty_slots: impl IntoIterator<Item = SlotId>) {
         debug_assert_eq!(self.phase, CommitPhase::BetweenCommits);
+        debug_assert!(self.staged_retire.is_empty());
         self.clear_commit_dirty_slots();
         self.partial.clear();
         self.partial.saved_commit_gen = self.commit_gen;
@@ -294,12 +541,13 @@ impl LayoutStore {
         self.partial.saved_prev_live = self.prev_live;
         self.partial.saved_visited_existing = self.visited_existing;
         self.partial.saved_curr_children_len = self.curr_children.len();
-        self.partial.saved_curr_live_slots_len = self.curr_live_slots.len();
         self.partial.saved_mutated_slots_len = self.mutated_slots.len();
         self.partial.saved_dead_children = self.dead_children;
         self.partial.saved_parked_count = self.parked_count;
         self.partial.saved_staged_parked_count = self.staged_parked_count;
+        self.partial.saved_exiting_count = self.exiting_count;
         self.partial.saved_adopted_parked = self.adopted_parked;
+        self.partial.saved_has_custom_node_idx = !self.custom_node_idx.is_empty();
         self.partial.saved_meta_len = self.meta.len();
         self.partial.saved_dense_len = self.dense_by_key.len();
         self.partial.saved_committed_free_len = self.committed_free_len;
@@ -308,7 +556,6 @@ impl LayoutStore {
         self.partial.saved_boxes_clean = self.boxes_clean_since_apply;
         self.partial.saved_box_written_len = self.box_written_slots.len();
         self.partial.saved_prev_boxes_len = self.prev_boxes.get_mut().len();
-        self.partial.saved_prev_boxes_sorted_len = *self.prev_boxes_sorted_len.get_mut();
         self.partial.saved_retired_boxes_len = self.retired_boxes.get_mut().len();
         self.partial.saved_retired_boxes_sorted = *self.retired_boxes_sorted.get_mut();
         self.child_scratch.clear();
@@ -316,19 +563,28 @@ impl LayoutStore {
         for slot in dirty_slots {
             let s = slot.0;
             let idx = s as usize;
-            if idx >= self.meta.len() || !is_mounted(self.node_idx[idx]) {
+            if idx >= self.meta.len() || !is_mounted(self.slot_state[idx]) {
                 continue;
             }
+            let prev_node_idx = self.resolved_node_idx(s);
             self.partial.slot_undo.push(PartialSlotUndo {
                 slot: s,
-                node_idx: self.node_idx[idx],
+                node_idx: prev_node_idx,
                 meta: self.meta[idx],
                 leaf_hash: self.leaf_hashes[idx],
                 born_commit: self.born_commit[idx],
+                state: self.slot_state[idx],
             });
             self.partial.scope.push(s);
-            self.node_idx[idx] = UNMOUNTED;
+            self.set_slot_state(idx, STATE_UNMOUNTED);
         }
+    }
+
+    /// Returns the raw slot indices scoped into the active partial commit.
+    #[inline]
+    #[doc(hidden)]
+    pub fn partial_scope_slots(&self) -> &[u32] {
+        &self.partial.scope
     }
 
     /// Commits a partial commit started by [`Self::begin_partial_commit`], freeing any scoped slot
@@ -350,7 +606,7 @@ impl LayoutStore {
         for i in 0..self.partial.scope.len() {
             let s = self.partial.scope[i];
             let idx = s as usize;
-            if self.node_idx[idx] != UNMOUNTED {
+            if self.slot_state[idx] != STATE_UNMOUNTED {
                 continue;
             }
             let key = self.slot_keys[idx];
@@ -366,12 +622,13 @@ impl LayoutStore {
             }
             self.free.push(s);
         }
+        self.sort_uncommitted_free_desc();
         self.partial.clear();
         self.child_scratch.clear();
     }
 
     /// Rolls back a partial commit started by [`Self::begin_partial_commit`], reclaiming any
-    /// newly allocated slots and restoring `node_idx`, `meta`, `curr_children`, `curr_live_slots`,
+    /// newly allocated slots and restoring `slot_state`, `custom_node_idx`, `mounted_bits`, `meta`, `curr_children`,
     /// `live_count`, `free`, `parents`, `styles`, `boxes`, and `caches` (including overflow
     /// entries) to their pre-commit state.
     pub fn abort_partial_commit(&mut self) {
@@ -388,11 +645,16 @@ impl LayoutStore {
             }
             self.slot_keys[idx] = 0;
             self.clear_slot(s);
-            self.node_idx[idx] = UNMOUNTED;
+            self.set_slot_state(idx, STATE_UNMOUNTED);
         }
         self.partial.born_slots = born;
 
         let saved_meta_len = self.partial.saved_meta_len;
+        if !self.partial.saved_has_custom_node_idx {
+            self.custom_node_idx.clear();
+        } else if self.custom_node_idx.len() > saved_meta_len {
+            self.custom_node_idx.truncate(saved_meta_len);
+        }
         if self.meta.len() > saved_meta_len {
             self.meta.truncate(saved_meta_len);
             self.styles.truncate(saved_meta_len);
@@ -401,7 +663,8 @@ impl LayoutStore {
             self.leaf_hashes.truncate(saved_meta_len);
             self.cache_overflow.truncate(saved_meta_len);
             self.born_commit.truncate(saved_meta_len);
-            self.node_idx.truncate(saved_meta_len);
+            self.slot_state.truncate(saved_meta_len);
+            self.truncate_mounted_bits(saved_meta_len);
             self.slot_keys.truncate(saved_meta_len);
             self.parents.truncate(saved_meta_len);
         }
@@ -434,12 +697,20 @@ impl LayoutStore {
         for (key, info) in self.partial.grid_info_undo.drain(..).rev() {
             self.grid_infos.insert(key, info);
         }
-        for (key, ug) in self.partial.uniform_grid_undo.drain(..).rev() {
-            self.uniform_grids.insert(key, ug);
-        }
+        replay_uniform_grid_undo(&mut self.uniform_grids, &mut self.partial.uniform_grid_undo);
+        let has_custom = !self.custom_node_idx.is_empty();
         for u in self.partial.slot_undo.drain(..).rev() {
             let idx = u.slot as usize;
-            self.node_idx[idx] = u.node_idx;
+            self.slot_state[idx] = u.state;
+            let mask = 1u64 << (idx & 63);
+            if u.state == STATE_MOUNTED {
+                self.mounted_bits[idx >> 6] |= mask;
+            } else {
+                self.mounted_bits[idx >> 6] &= !mask;
+            }
+            if has_custom {
+                self.custom_node_idx[idx] = u.node_idx;
+            }
             self.meta[idx] = u.meta;
             self.leaf_hashes[idx] = u.leaf_hash;
             self.born_commit[idx] = u.born_commit;
@@ -447,8 +718,9 @@ impl LayoutStore {
         // Clear the advisory `HIDDEN_CLEARED_BIT` on every slot after replaying `slot_undo` so
         // non-journaled operations during `PartialFlattening` (e.g. direct descendant solves or
         // `release_parked_slots`) cannot leave a stale bit or desync `hidden_cleared_count`.
-        for m in &mut self.meta {
+        for (m, st) in self.meta.iter_mut().zip(&self.styles) {
             m.clear_hidden_cleared();
+            m.set_style_flags(encode_style_flags(st.compute_style_flags()));
         }
         self.hidden_cleared_count = 0;
         for (child, prev_parent) in self.partial.parent_undo.drain(..).rev() {
@@ -463,13 +735,12 @@ impl LayoutStore {
             );
             self.dense_by_key.truncate(self.partial.saved_dense_len);
         }
-        self.curr_live_slots
-            .truncate(self.partial.saved_curr_live_slots_len);
         self.mutated_slots
             .truncate(self.partial.saved_mutated_slots_len);
         self.dead_children = self.partial.saved_dead_children;
         self.parked_count = self.partial.saved_parked_count;
         self.staged_parked_count = self.partial.saved_staged_parked_count;
+        self.exiting_count = self.partial.saved_exiting_count;
         self.adopted_parked = self.partial.saved_adopted_parked;
         self.prev_live = self.partial.saved_prev_live;
         self.visited_existing = self.partial.saved_visited_existing;
@@ -482,8 +753,19 @@ impl LayoutStore {
             self.box_written_slots[word] = prev_bits;
         }
         self.boxes_clean_since_apply = self.partial.saved_boxes_clean;
-        self.prev_boxes.get_mut().truncate(self.partial.saved_prev_boxes_len);
-        *self.prev_boxes_sorted_len.get_mut() = self.partial.saved_prev_boxes_sorted_len;
+        {
+            let prev = self.prev_boxes.get_mut();
+            let saved_prev = self.partial.saved_prev_boxes_len.min(prev.len());
+            let saved_meta = self.partial.saved_meta_len.min(self.boxes.len());
+            for &(s, b) in prev[saved_prev..].iter().rev() {
+                let idx = s as usize;
+                if idx < saved_meta {
+                    self.boxes[idx] = b;
+                }
+            }
+            prev.truncate(saved_prev);
+            self.prev_box_index.get_mut().clamp_len(saved_prev);
+        }
         self.retired_boxes.get_mut().truncate(self.partial.saved_retired_boxes_len);
         *self.retired_boxes_sorted.get_mut() = self.partial.saved_retired_boxes_sorted;
         self.clear_cull_column_caches();

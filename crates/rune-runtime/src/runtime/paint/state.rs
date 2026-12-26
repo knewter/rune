@@ -12,7 +12,7 @@ use super::*;
 
 #[doc(hidden)] pub use bitvec::BitVec;
 #[doc(hidden)] pub use pods::{
-    AnotherFrame, AppDragPreviewState, CaCaretCandidate, CaDotCandidate, Caster, HostCaretDraw, HostDotCycleDraw, LeafBox,
+    ActiveCachePixels, AnotherFrame, AppDragPreviewState, CaCaretCandidate, CaDotCandidate, Caster, HostCaretDraw, HostDotCycleDraw, LeafBox,
     NodeImage, PreparedDragPreview, REST_EVICT_VIEWPORTS, TRIM_EVICT_VIEWPORTS, TextFillScope,
     TextLeaf, own_paints,
 };
@@ -80,6 +80,22 @@ use super::*;
     /// A paint-only setting (such as resolved `BlurPolicy`) flipped without dirtying the view;
     /// keeps `stale()` true and blocks `PoseOnly` until the next paint pass begins.
     #[doc(hidden)] pub repaint_pending: bool,
+    /// True while every same-topology commit since the last paint kept all non-dirty slots'
+    /// epochs/flags untouched (enabling `PaintKeep` `fast_clean_own` via `dirty_slots`).
+    #[doc(hidden)] pub dirty_epochs_clean: bool,
+    #[doc(hidden)] pub dirty_epochs_clean_gen: Option<u64>,
+    /// Nodes whose root-space origin changed since the last paint (cascades `SCAN_MOVED` into
+    /// implicit-static descendants in `keep_begin` without poisoning width/height/opacity-only
+    /// updates; `0 B` cap when empty).
+    #[doc(hidden)] pub origin_moved: Vec<NodeId>,
+    /// Implicit-static deferred-offscreen row roots skipped by `is_deferred_offscreen_width_only_row`
+    /// whose width changed since the last paint; `keep_begin` patches their cached `k.drawn[o][2]`
+    /// (and `cull[2]`/`bounds[2]`) in place while preserving `SCAN_CLEAN` (`0 B` cap when unused).
+    #[doc(hidden)] pub deferred_width_rows: Vec<u32>,
+    /// Run-length-encoded `(parent, x_bits, w_bits, end_in_deferred_width_rows)` metadata captured
+    /// while each skipped `Node` is hot in L1 so `keep_begin` avoids touching `TreeState::slots`
+    /// on the `same_topo` fast path. `parent == u32::MAX` marks a fallback span needing `SCAN_MOVED`.
+    #[doc(hidden)] pub deferred_width_spans: Vec<(u32, u32, u32, u32)>,
     /// Custom `El::shader` passes emitted for this frame's `instances`.
     #[doc(hidden)] pub element_shaders: Vec<crate::render::ElementShaderDraw>,
     /// Linear-gradient alpha masks emitted for this frame's `instances`.
@@ -200,6 +216,7 @@ use super::*;
     #[doc(hidden)] pub cache_check_scratch: BitVec,
     #[doc(hidden)] pub cache_paint_scratch: Vec<u64>,
     #[doc(hidden)] pub cache_inside_scratch: BitVec,
+    #[doc(hidden)] pub cache_pixels: ActiveCachePixels,
     #[doc(hidden)] pub node_caches: NodeCachesSlot,
     /// The device rows of each field with waiting paragraphs its last paint showed (`text_fill`).
     #[doc(hidden)] pub text_rows: HashMap<NodeId, (f32, f32)>,
@@ -295,12 +312,6 @@ use super::*;
     #[doc(hidden)] pub interaction_gauge: procwatch::Lease,
     /// Per-frame CPU spatial tree and flattened `SpatialNode` table (`0 B` heap when disabled).
     #[doc(hidden)] pub spatial: super::spatial::SpatialTree,
-    /// Strictly lazy per-window independent presentation bridge (`None` when unused: 0 allocs/threads).
-    #[doc(hidden)] pub present: Option<Box<crate::present::PresentBridge>>,
-    /// Armed viewport and latest presenter frame recorded when a deferred web touch-scroll lift
-    /// starts coasting while a final pan delta is still staged in [`Self::present`].
-    #[doc(hidden)] pub deferred_touch_coast_pan:
-        Option<(rune_motion::NodeId, Option<crate::present::FrameId>)>,
     /// Still texts that copied their quads, for tests.
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub quads_copied: u64,
@@ -362,6 +373,11 @@ impl PaintState {
             video_decode_ms: 0.0,
             shader_clocks_active: false,
             repaint_pending: false,
+            dirty_epochs_clean: false,
+            dirty_epochs_clean_gen: None,
+            origin_moved: Vec::new(),
+            deferred_width_rows: Vec::new(),
+            deferred_width_spans: Vec::new(),
             element_shaders: Vec::new(),
             layer_masks: Vec::new(),
             layer_motion_blurs: Vec::new(),
@@ -429,6 +445,7 @@ impl PaintState {
             cache_check_scratch: BitVec::new(),
             cache_paint_scratch: Vec::new(),
             cache_inside_scratch: BitVec::new(),
+            cache_pixels: ActiveCachePixels::default(),
             node_caches: NodeCachesSlot::new(),
             text_rows: HashMap::default(),
             text_fill_cursor: 0,
@@ -471,8 +488,6 @@ impl PaintState {
             paint_gauge: procwatch::Lease::empty(&PAINT_GAUGE),
             interaction_gauge: procwatch::Lease::empty(&INTERACTION_GAUGE),
             spatial: super::spatial::SpatialTree::default(),
-            present: None,
-            deferred_touch_coast_pan: None,
             #[cfg(any(test, feature = "test-helpers"))]
             quads_copied: 0,
         }

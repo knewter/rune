@@ -7,6 +7,7 @@ use crate::frame::stage::PaintKeepMissReason;
 
 mod cold;
 mod inh_remap;
+mod sparse;
 mod spatial_empty;
 use inh_remap::{copy_and_remap_siblings_inh, copy_and_remap_subtree_inh, remap_kept_inh_range_in_place};
 pub(super) use inh_remap::{parent_inh_is_identity, sync_own_inh_range};
@@ -86,15 +87,15 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn try_keep_layout_shifted_cold(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize) -> Option<Option<usize>> {
-        self.try_keep_layout_shifted(i, pinh, pinh_clips, pcold_buf, inh, inh_base, glyph_count)
+    fn try_keep_layout_shifted_cold(&mut self, i: usize, p0_hint: Option<(&rune_motion::Presented, Option<([f64; 2], u32)>)>, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize) -> Option<Option<usize>> {
+        self.try_keep_layout_shifted(i, p0_hint, pinh, pinh_clips, pcold_buf, inh, inh_base, glyph_count)
     }
 
     /// Node `i` inherits `pinh`: copies its subtree from the last paint when that's what it would
     /// paint, and returns how many nodes it holds.
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn keep_or_paint(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, glyph_count: &mut usize, tree_order: bool) -> Option<usize> {
+    fn keep_or_paint(&mut self, i: usize, p0_hint: Option<(&rune_motion::Presented, Option<([f64; 2], u32)>)>, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, glyph_count: &mut usize, tree_order: bool) -> Option<usize> {
         // Only a node that can be copied (or finish this frame keepable) needs what it inherits.
         let (on, swapped_from_bank, scan_flags_i, subtree_unfit_i, track_reasons, prev_atlas_stamp) = {
             let k = self.paint.keep.or_init();
@@ -130,7 +131,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         let (inh, inh_base) = {
             let state::PaintState { keep, inh_mods, inh_cold, pixel_snap, .. } = &mut self.paint;
             let k = keep.or_insert();
-            let (inh, inh_base) = scan::cached_inh_keys(&mut k.base_cache, inh_mods, inh_cold, pixel_snap.or_init(), &self.tree.nodes, self.tree.has_sticky, &self.scroll.sticky_frame, i, pinh, pinh_clips, pcold_buf);
+            let (inh, inh_base) = scan::cached_inh_keys(&mut k.base_cache, inh_mods, inh_cold, pixel_snap.or_init(), &self.tree, self.tree.has_sticky, &self.scroll.sticky_frame, i, pinh, pinh_clips, pcold_buf);
             k.recs[i].inh = inh;
             let origin_id = shift::intern_shift_origin(&mut k.shift_origins, [pinh.dx, pinh.dy, pinh.rigid[0], pinh.rigid[1]]);
             let sr = &mut k.shift[i];
@@ -140,7 +141,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         };
         if !on || !clean {
             if on && layout_cand && self.paint.spatial.active_rigid_sid().is_none() && self.paint.spatial.can_reuse_keep_node(i, self.paint.keep.or_init().old[i] as usize)
-                && let Some(res) = self.try_keep_layout_shifted_cold(i, pinh, pinh_clips, pcold_buf, inh, inh_base, glyph_count)
+                && let Some(res) = self.try_keep_layout_shifted_cold(i, p0_hint, pinh, pinh_clips, pcold_buf, inh, inh_base, glyph_count)
             {
                 return res;
             }
@@ -156,11 +157,13 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
     #[allow(clippy::too_many_arguments)]
     fn keep_replay_clean(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize, tree_order: bool) -> Option<usize> {
         let k = self.paint.keep.or_init();
-        let (o, end) = (k.old[i] as usize, k.end[i] as usize);
+        let (o, len) = (k.old[i] as usize, k.subtree_len[i] as usize);
+        let dense = k.subtrees_dense_preorder(i, o, len);
+        let end = i + len;
         let r = k.prev[o];
-        if !r.keep() || r.end as usize - o != end - i || !self.retained_keep_slot_matches(r.capture_slot()) || (k.swapped_from_bank && (self.paint.spatial.has_open() || self.paint.spatial.prev_had_spatial)) {
+        if !r.keep() || r.subtree_len as usize != len || r.capture_slot() != 0 || (!dense && k.has_prev_dot_cycle_in_subtree(o)) || (k.swapped_from_bank && (self.paint.spatial.has_open() || self.paint.spatial.prev_had_spatial)) {
             if k.track_reasons {
-                let reason = if !self.retained_keep_slot_matches(r.capture_slot()) { PaintKeepMissReason::EffectOrLayer } else if r.end as usize - o != end - i { PaintKeepMissReason::TreeChanged } else { PaintKeepMissReason::KeepDisabled };
+                let reason = if r.capture_slot() != 0 { PaintKeepMissReason::EffectOrLayer } else if r.subtree_len as usize != len { PaintKeepMissReason::TreeChanged } else { PaintKeepMissReason::KeepDisabled };
                 self.paint.keep.or_insert().bump_pass_miss_reason(reason);
             }
             return None;
@@ -189,7 +192,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
                 if k.track_reasons { self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::SubpixelShift); }
                 return None;
             }
-            if vp_changed && !shift::vp_change_unshifted_ok(self, i, o, pinh_clips, pcold) {
+            if vp_changed && (!dense || !shift::vp_change_unshifted_ok(self, i, o, pinh_clips, pcold)) {
                 if k.track_reasons { self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::ClipChanged); }
                 return None;
             }
@@ -202,14 +205,10 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         };
         let r_imgs = r.images(&k.prev_rec_extras);
         if (r.capture_slot() != 0 || (r_imgs[1] > r_imgs[0] && plan.is_none_or(|p| p.mode == shift::ShiftMode::Visible))) && !cold::check_slot_and_images(self, (i, o, end), r, r_imgs, plan) { return None; }
-        let has_unboxed = (self.paint.keep.or_init().prev_shift[o].flags & shift::HAS_UNBOXED_SHAPE) != 0;
-        #[cfg(debug_assertions)] if !self.paint.keep.or_init().force_copy { cold::arm_debug_verify(self.paint.keep.or_insert(), i, o, end, plan); return None; }
-        if has_unboxed && self.paint.has_open_retained_capture() {
-            self.paint.fast.or_insert().retained_unshiftable_shape = true;
-        }
+        #[cfg(debug_assertions)] if !self.paint.keep.or_init().force_copy { if dense { cold::arm_debug_verify(self.paint.keep.or_insert(), i, o, end, plan); } return None; }
         let copied_end = match plan {
             None => {
-                if self.can_coalesce_keep_siblings(i, o, r, inh, layer, vp_changed, tree_order) {
+                if dense && self.can_coalesce_keep_siblings(i, o, r, inh, layer, vp_changed, tree_order) {
                     self.keep_copy_siblings(i, end, inh, glyph_count)
                 } else {
                     self.keep_copy(i, o, end, glyph_count);
@@ -220,8 +219,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
                 shift::copy_shifted_or_siblings(self, i, o, end, plan, pinh, pcold_buf, glyph_count, tree_order)
             }
         };
-        let k = self.paint.keep.or_insert();
-        k.hi = k.hi.max(copied_end);
+        if dense && plan.is_none() { let k = self.paint.keep.or_insert(); k.hi = k.hi.max(copied_end); }
         Some(copied_end - i)
     }
 
@@ -241,7 +239,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             if !closed.keep() { k.recs[p].set_keep(false); }
             if !closed.layout_vis() { k.recs[p].set_layout_vis(false); }
             if closed.has_marker() { k.recs[p].set_has_marker(true); }
-            shift::fold_into_parent(&self.tree.nodes, &mut k.shift, closed, i, p);
+            shift::fold_into_parent_in(&self.tree, &mut k.shift, closed, i, p);
         }
         k.kept += len;
         if let Some(delta) = dot_shift { self.keep_copy_dot_cycles(i, o, len, r_inst0, inst_at, delta); }
@@ -253,16 +251,16 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         let (k, slot, node_i, has_sticky) = (self.paint.keep.or_init(), r.capture_slot(), self.tree.node(i), self.tree.has_sticky);
         if (tree_order
             && (!k.same_layer_order
-                || self.paint.layer_paint_order.len() != self.tree.nodes.len()
+                || self.paint.layer_paint_order.len() != self.tree.live_len()
                 || self.paint.layer_paint_order.get(k.cur_paint_index).copied() != Some(i as u32)))
-            || !k.last_same_topo || o != i || layer != 0 || vp_changed || inh == 0
+            || !k.last_same_topo || !k.both_dense_preorder() || o != i || layer != 0 || vp_changed || inh == 0
             || (r.range_mask & (RANGE_HELP | RANGE_DROP)) != 0 || (k.prev_shift[o].flags & shift::HAS_OUTLINE_GLYPH) != 0
             || k.in_lifted || (k.scan_flags[i] & SCAN_LIFTED_EXCL) != 0
-            || k.has_prev_dot_cycle_in(o, r.end as usize)
+            || k.has_prev_dot_cycle_in_subtree(o)
             || k.cycles.has_open_cycle() || k.cycles.open.is_some()
             || !self.motion.flying.is_empty() || self.paint.paint_rank.is_some() || self.paint.fast.get().is_some_and(|fast| fast.snapshot.is_some())
-            || if slot == 0 { self.paint.has_open_retained_capture() } else { !self.paint.is_capturing_retained() }
-            || node_i.sticky.is_some() || node_i.scroll.is_some() || node_i.cold.get().is_some_and(|c| c.retained_layer.is_some())
+            || slot != 0
+            || node_i.sticky.is_some() || node_i.scroll.is_some()
             || (has_sticky && (self.scroll.sticky_frame.is_ancestor(i) || k.sticky_frame.raw_idx(i) == u16::MAX))
             || self.paint.row_dy_at(i) != 0.0 || self.paint.row_dy_exact_at(i) != 0.0 || self.paint.row_phase_pt_at(i) != 0.0
         { return false; }
@@ -272,16 +270,17 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
     }
 
     fn remap_kept_inh_range(&mut self, i: usize, o: usize, len: usize) -> bool {
-        remap_kept_inh_range_in_place(&self.tree.nodes, &mut self.paint, i, o, len)
+        remap_kept_inh_range_in_place(&self.tree, &mut self.paint, i, o, len)
     }
 
     /// Greedily extends an unshifted base-stream `same_topo` copy across immediately following
     /// contiguous clean siblings under the same parent to emit one bulk slice copy per run.
     #[inline(never)]
     fn keep_copy_siblings(&mut self, i: usize, first_end: usize, inh: u64, glyph_count: &mut usize) -> usize {
-        let (n, has_sticky) = (self.tree.nodes.len(), self.tree.has_sticky);
+        let (n, has_sticky) = (self.tree.slot_cap(), self.tree.has_sticky);
+        debug_assert!(self.paint.keep.or_init().both_dense_preorder());
         let parent = self.tree.node(i).parent().expect("checked by can_coalesce_keep_siblings");
-        let (slot, first_sticky, inst_lo, mut inst_hi, mut total_glyphs, mut merged_ranges, mut end, mut sib_count, mut has_marker, mut has_unboxed, mut all_kept_copy, mut any_range_mask, mut extras_span, mut extras_contig, mut own_inh_lo, mut own_inh_hi) = {
+        let (slot, first_sticky, inst_lo, mut inst_hi, mut total_glyphs, mut merged_ranges, mut end, mut sib_count, mut has_marker, mut all_kept_copy, mut any_range_mask, mut extras_span, mut extras_contig, mut own_inh_lo, mut own_inh_hi) = {
             let k = self.paint.keep.or_init();
             let r0 = k.prev[i];
             let r0_own = (k.prev_shift[i].extra_flags & shift::HAS_OWN_INH_HANDLE) != 0;
@@ -298,7 +297,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
                 && merge_kept_extras_span(&mut span0, &k.prev[i..first_end], r0, k.prev_rec_extras.len());
             (
                 r0.capture_slot(), sf, r0_inst[0], r0_inst[1], r0.glyphs(&k.prev_rec_extras) as usize,
-                ranges, first_end, 1usize, r0.has_marker(), false, r0.kept_copy(), r0.range_mask,
+                ranges, first_end, 1usize, r0.has_marker(), r0.kept_copy(), r0.range_mask,
                 span0, contig0,
                 if r0_own { i } else { usize::MAX },
                 if r0_own { first_end } else { 0 },
@@ -313,12 +312,13 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         let cull_shift_buf = (cur_sid != 0 && !self.paint.spatial.can_reuse_keep_node(i, i)).then(|| self.paint.spatial.keep_cull_shifted_rects(i, i)).flatten().map(|(pc, cc)| (cur_sid, pc, cc));
         let cull_shift = cull_shift_buf.as_ref();
         let flags = (tree_order, has_sticky, cur_sid != 0 || self.paint.spatial.prev_had_spatial, !self.paint.row_dy.is_empty(), !self.paint.row_dy_exact.is_empty(), !self.paint.row_phase_pt.is_empty(), has_prev_dot_cycles);
-        if slot == 0 {
-            let (nodes, k, spatial, sticky, scene, layer_order) = (&self.tree.nodes, self.paint.keep.or_init(), &self.paint.spatial, &self.scroll.sticky_frame, &self.scene, &self.paint.layer_paint_order);
+        debug_assert_eq!(slot, 0);
+        {
+            let (tree, k, spatial, sticky, scene, layer_order) = (&self.tree, self.paint.keep.or_init(), &self.paint.spatial, &self.scroll.sticky_frame, &self.scene, &self.paint.layer_paint_order);
             let row_dys = (&self.paint.row_dy[..], &self.paint.row_dy_exact[..], &self.paint.row_phase_pt[..]);
             while end < n {
                 let next = end;
-                let Some((r_next, sr_next, next_end, r_next_hi, cand)) = try_extend_keep_sibling(nodes, k, spatial, sticky, scene, layer_order, row_dys, (i, next, parent, slot, first_sticky, inh, inst_hi, order_pos), flags, cull_shift, merged_ranges) else { break };
+                let Some((r_next, sr_next, next_end, r_next_hi, cand)) = try_extend_keep_sibling(tree, k, spatial, sticky, scene, layer_order, row_dys, (i, next, parent, slot, first_sticky, inh, inst_hi, order_pos), flags, cull_shift, merged_ranges) else { break };
                 let next_glyphs = r_next.glyphs(&k.prev_rec_extras) as usize;
                 if extras_contig {
                     extras_contig = merge_kept_extras_span(&mut extras_span, &k.prev[next..next_end], r_next, k.prev_rec_extras.len());
@@ -332,18 +332,12 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
                 all_kept_copy &= r_next.kept_copy();
                 any_range_mask |= r_next.range_mask;
             }
-        } else {
-            let scan_cfg = cold::SibScan { i, parent, slot, first_sticky, inh, order_pos, flags, cull_shift: cull_shift_buf };
-            let mut run = cold::SibRun { inst_lo, inst_hi, total_glyphs, merged_ranges, end, sib_count, has_marker, has_unboxed, all_kept_copy, any_range_mask, own_inh_lo, own_inh_hi };
-            cold::extend_retained_siblings(self, &scan_cfg, &mut run);
-            (inst_hi, total_glyphs, merged_ranges, end, sib_count, has_marker, has_unboxed, all_kept_copy, any_range_mask, own_inh_lo, own_inh_hi) =
-                (run.inst_hi, run.total_glyphs, run.merged_ranges, run.end, run.sib_count, run.has_marker, run.has_unboxed, run.all_kept_copy, run.any_range_mask, run.own_inh_lo, run.own_inh_hi);
         }
         if sib_count == 1 { self.keep_copy(i, i, first_end, glyph_count); return first_end; }
         let (len, (_, bases)) = (end - i, self.begin_kept_copy(i));
         let (ilo, ihi) = (inst_lo as usize, inst_hi as usize);
         let mut found_marker = false;
-        if slot == 0 {
+        {
             let k = self.paint.keep.or_init();
             self.instances.extend_from_slice(&k.instances[ilo..ihi]);
             if self.track_marks { found_marker = cold::copy_kept_marks(k, &mut self.marks, bases[0], ilo, ihi, self.paint.has_compositor_markers); }
@@ -356,7 +350,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             let ([wlo, whi], [olo, ohi]) = (merged_ranges[1], merged_ranges[2]);
             if whi > wlo { self.hit.wheel_hits.extend_from_slice(&k.wheel[wlo as usize..whi as usize]); }
             if ohi > olo { self.hit.overlay_hits.extend_from_slice(&k.overlay[olo as usize..ohi as usize]); }
-        } else { cold::copy_retained_siblings_slices(self, i, end, has_unboxed); }
+        }
         self.hit.record_spatial_since(bases[1], bases[2], bases[3], bases[4], bases[5], self.paint.spatial.cur_sid());
         if found_marker || has_marker { self.paint.has_compositor_markers = true; }
         if merged_ranges[5][1] > merged_ranges[5][0] || merged_ranges[6][1] > merged_ranges[6][0] { cold::copy_kept_pages_and_images(self.paint.keep.or_insert(), &mut self.text, merged_ranges[5], merged_ranges[6]); }
@@ -366,7 +360,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             copy_kept_node_meta(drawn, drawn_scale, seen, spatial, keep.or_insert(), (i, i, len));
         }
         let need_sync_own_inh = copy_and_remap_siblings_inh(
-            &self.tree.nodes, &mut self.paint, parent, i, end, own_inh_lo, own_inh_hi,
+            &self.tree, &mut self.paint, parent, i, end, own_inh_lo, own_inh_hi,
         );
         let state::PaintState { inh_scratch, keep, .. } = &mut self.paint;
         let k = keep.or_insert();
@@ -375,7 +369,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         }
         k.shift[i..end].copy_from_slice(&k.prev_shift[i..end]);
         if need_sync_own_inh {
-            sync_own_inh_range(&self.tree.nodes, inh_scratch, &mut k.shift, i, end);
+            sync_own_inh_range(&self.tree, inh_scratch, &mut k.shift, i, end);
         }
         k.remap_shift_origins_range(i, len);
         let root_starts = merged_ranges.map(|r| r[0]);
@@ -385,7 +379,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             && active_extras_zero(any_range_mask, root_starts, bases)
             && copy_zero_delta_recs(&k.prev[i..end], &mut k.recs[i..end], &k.prev_rec_extras, &mut k.rec_extras, any_range_mask, all_kept_copy, extras_contig.then_some(extras_span).flatten(), None);
         if !fast_ok { cold::rebase_recs_fallback(k, (i, i, len), inst_lo, root_starts, bases, None); }
-        let parent_node = &self.tree.nodes[parent];
+        let parent_node = self.tree.node(parent);
         let p_clips = shift::node_clips_hits(parent_node);
         let mut parent_rec = k.recs[parent];
         let mut parent_shift = k.shift[parent];
@@ -396,12 +390,12 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             if !closed.layout_vis() { parent_rec.set_layout_vis(false); }
             if closed.has_marker() { parent_rec.set_has_marker(true); }
             shift::fold_child_into(parent_node, p_clips, &mut parent_shift, closed, &mut k.shift[sib]);
-            sib = k.end[sib] as usize;
+            sib += k.subtree_len[sib] as usize;
         }
         k.recs[parent] = parent_rec;
         k.shift[parent] = parent_shift;
         if bank::ENABLED && !k.swapped_from_bank && !k.has_lifted && k.bank.has_prev_guard() && end > i {
-            k.bank.record_kept_span(i as u32, end as u32, i as u32, &self.tree.nodes);
+            k.bank.record_kept_span(i as u32, end as u32, i as u32, &self.tree);
         }
         if slot == 0 && ihi > ilo { k.record_clean_inst_span(bases[0], ilo, ihi - ilo); }
         k.kept += len;
@@ -417,42 +411,49 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         let len = end - i;
         let (r, bases) = self.begin_kept_copy(o);
         shift::copy_kept_visible(self, r, bases, glyph_count, None);
-        {
-            let state::PaintState { drawn, drawn_scale, seen, spatial, keep, .. } = &mut self.paint;
+        let dense = self.paint.keep.or_init().subtrees_dense_preorder(i, o, len);
+        let k = if dense {
+            {
+                let state::PaintState { drawn, drawn_scale, seen, spatial, keep, .. } = &mut self.paint;
+                let k = keep.or_insert();
+                if (k.prev_shift[o].extra_flags & shift::HAS_TRUE_OUTLINE) != 0 { cold::keep_true_outlines(&self.tree, &mut self.text, k, i, end); }
+                copy_kept_node_meta(drawn, drawn_scale, seen, spatial, k, (i, o, len));
+            }
+            let need_sync_own_inh = copy_and_remap_subtree_inh(&self.tree, &mut self.paint, i, o, len);
+            // Records for the next paint, as if it had painted them here.
+            let state::PaintState { inh_scratch, keep, .. } = &mut self.paint;
             let k = keep.or_insert();
-            if (k.prev_shift[o].extra_flags & shift::HAS_TRUE_OUTLINE) != 0 { cold::keep_true_outlines(&self.tree.nodes, &mut self.text, k, i, end); }
-            copy_kept_node_meta(drawn, drawn_scale, seen, spatial, k, (i, o, len));
-        }
-        let need_sync_own_inh = copy_and_remap_subtree_inh(&self.tree.nodes, &mut self.paint, i, o, len);
-        // Records for the next paint, as if it had painted them here.
-        let state::PaintState { inh_scratch, keep, .. } = &mut self.paint;
-        let k = keep.or_insert();
-        if self.tree.has_sticky {
-            self.scroll.sticky_frame.copy_range_from_cached(i, o, len, &k.sticky_frame, &mut k.sticky_remap);
-        }
-        k.shift[i..end].copy_from_slice(&k.prev_shift[o..o + len]);
-        if need_sync_own_inh {
-            sync_own_inh_range(&self.tree.nodes, inh_scratch, &mut k.shift, i, end);
-        }
-        k.remap_shift_origins_range(i, len);
-        let root_up = self.tree.node(i).parent().map_or(0, |pr| (i - pr) as u32);
-        let root_starts = if (r.range_mask & RANGE_STD_MASK) != 0 { r.extra_starts(&k.prev_rec_extras) } else { [0; 7] };
-        let fast_ok = o == i
-            && r.capture_slot() == 0
-            && bases[0] as u32 == r.inst_start
-            && active_extras_zero(r.range_mask, root_starts, bases)
-            && {
-                let prev_recs = &k.prev[o..o + len];
-                let span = (r.kept_copy() && r.range_mask != 0).then(|| kept_subtree_extras_span(prev_recs, r, k.prev_rec_extras.len())).flatten();
-                copy_zero_delta_recs(prev_recs, &mut k.recs[i..end], &k.prev_rec_extras, &mut k.rec_extras, r.range_mask, r.kept_copy(), span, (r.up != root_up).then_some(root_up))
-            };
-        if !fast_ok { cold::rebase_recs_fallback(k, (i, o, len), r.inst_start, root_starts, bases, Some(root_up)); }
-        if bank::ENABLED && !k.swapped_from_bank && !k.has_lifted && k.bank.has_prev_guard() && end > i {
-            k.bank.record_kept_span(i as u32, end as u32, o as u32, &self.tree.nodes);
-        }
+            if self.tree.has_sticky {
+                self.scroll.sticky_frame.copy_range_from_cached(i, o, len, &k.sticky_frame, &mut k.sticky_remap);
+            }
+            k.shift[i..end].copy_from_slice(&k.prev_shift[o..o + len]);
+            if need_sync_own_inh {
+                sync_own_inh_range(&self.tree, inh_scratch, &mut k.shift, i, end);
+            }
+            k.remap_shift_origins_range(i, len);
+            let root_parent = self.tree.parent_of(i).map_or(NONE, |pr| pr as u32);
+            let root_starts = if (r.range_mask & RANGE_STD_MASK) != 0 { r.extra_starts(&k.prev_rec_extras) } else { [0; 7] };
+            let fast_ok = o == i
+                && r.capture_slot() == 0
+                && bases[0] as u32 == r.inst_start
+                && active_extras_zero(r.range_mask, root_starts, bases)
+                && {
+                    let prev_recs = &k.prev[o..o + len];
+                    let span = (r.kept_copy() && r.range_mask != 0).then(|| kept_subtree_extras_span(prev_recs, r, k.prev_rec_extras.len())).flatten();
+                    copy_zero_delta_recs(prev_recs, &mut k.recs[i..end], &k.prev_rec_extras, &mut k.rec_extras, r.range_mask, r.kept_copy(), span, (r.parent_slot != root_parent).then_some(root_parent))
+                };
+            if !fast_ok { cold::rebase_recs_fallback(k, (i, o, len), r.inst_start, root_starts, bases, Some(root_parent)); }
+            if bank::ENABLED && !k.swapped_from_bank && !k.has_lifted && k.bank.has_prev_guard() && end > i {
+                k.bank.record_kept_span(i as u32, end as u32, o as u32, &self.tree);
+            }
+            k
+        } else {
+            sparse::copy_kept_subtree(self, i, o, len, r, bases);
+            self.paint.keep.or_insert()
+        };
         k.unshifted_kept += len;
         k.pass_unshifted_hits = k.pass_unshifted_hits.saturating_add(len as u64);
-        self.finish_kept_copy(i, o, len, r.inst_start, bases[0], Some([0.0, 0.0]));
+        self.finish_kept_copy(i, o, len, r.inst_start, bases[0], dense.then_some([0.0, 0.0]));
     }
 }
 
@@ -462,8 +463,8 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
     fn classify_shift_plan_miss(&self, o: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), inh_base: u64) -> PaintKeepMissReason;
     fn record_unfit_miss_cold(&mut self, i: usize);
     fn record_unclean_miss_cold(&mut self, i: usize);
-    fn try_keep_layout_shifted_cold(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize) -> Option<Option<usize>>;
-    fn keep_or_paint(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, glyph_count: &mut usize, tree_order: bool) -> Option<usize>;
+    fn try_keep_layout_shifted_cold(&mut self, i: usize, p0_hint: Option<(&rune_motion::Presented, Option<([f64; 2], u32)>)>, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize) -> Option<Option<usize>>;
+    fn keep_or_paint(&mut self, i: usize, p0_hint: Option<(&rune_motion::Presented, Option<([f64; 2], u32)>)>, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, glyph_count: &mut usize, tree_order: bool) -> Option<usize>;
     fn keep_replay_clean(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize, tree_order: bool) -> Option<usize>;
     fn begin_kept_copy(&mut self, o: usize) -> (PaintRec, KeepBases);
     fn finish_kept_copy(&mut self, i: usize, o: usize, len: usize, r_inst0: u32, inst_at: usize, dot_shift: Option<[f32; 2]>);
@@ -476,7 +477,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
 #[inline(always)]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn try_extend_keep_sibling(
-    nodes: &[Node],
+    tree: &crate::runtime::types::TreeState,
     k: &PaintKeep,
     spatial: &crate::runtime::paint::spatial::SpatialTree,
     sticky: &inh::StickyFrameTable,
@@ -488,7 +489,7 @@ fn try_extend_keep_sibling(
     cull_shift: Option<&(u16, [f32; 4], [f32; 4])>,
     merged_ranges: [[u32; 2]; 7],
 ) -> Option<(PaintRec, shift::ShiftRec, usize, u32, [[u32; 2]; 7])> {
-    let node_next = &nodes[next];
+    let node_next = tree.node(next);
     let spatial_bad = if need_spatial_check { match cull_shift {
         Some(&(sid, _, _)) => spatial.is_owner_of_top(next) || spatial.prev_sid_of(next) != sid,
         None => !spatial.can_reuse_keep_node(next, next),
@@ -497,7 +498,6 @@ fn try_extend_keep_sibling(
         || node_next.above.is_some() || node_next.material.is_some() || node_next.vis.has_surface()
         || node_next.virtual_list() || node_next.scroll.is_some() || node_next.sticky.is_some()
         || spatial_bad
-        || node_next.cold.get().is_some_and(|c| c.retained_layer.is_some())
         || (k.scan_flags[next] & (SCAN_CLEAN | SCAN_KEEP | SCAN_LIFTED_EXCL)) != (SCAN_CLEAN | SCAN_KEEP)
         || (tree_order && layer_order.get(order_pos + (next - i)).copied() != Some(next as u32))
         || (has_sticky && (sticky.is_ancestor(next) || k.sticky_frame.raw_idx(next) != first_sticky))
@@ -507,15 +507,16 @@ fn try_extend_keep_sibling(
     {
         return None;
     }
-    let (r_next, sr_next, next_end) = (k.prev[next], k.prev_shift[next], k.end[next] as usize);
+    let (r_next, sr_next, next_len) = (k.prev[next], k.prev_shift[next], k.subtree_len[next] as usize);
+    let next_end = next + next_len;
     let r_next_inst = r_next.inst(&k.prev_rec_extras);
     if !r_next.keep() || r_next.capture_slot() != slot || r_next.inh != inh
         || (r_next.range_mask & (RANGE_HELP | RANGE_DROP | RANGE_IMAGES)) != 0
         || (sr_next.flags & shift::HAS_OUTLINE_GLYPH) != 0
-        || next_end <= next || next_end > nodes.len() || r_next.end as usize != next_end
-        || (has_prev_dot_cycles && k.has_prev_dot_cycle_in(next, next_end))
-        || r_next_inst[0] != inst_hi || !scene.is_presented(node_next.id)
-        || cull_shift.is_some_and(|&(_, pc, cc)| !spatial_empty::offscreen_empty_across_cull_shift(nodes, next, next_end, r_next, sr_next, pc, cc))
+        || next_len == 0 || next_end > tree.slot_cap() || r_next.subtree_len as usize != next_len
+        || (has_prev_dot_cycles && k.has_prev_dot_cycle_in_subtree(next))
+        || r_next_inst[0] != inst_hi || !scene_access::is_presented_at(tree, scene, next, node_next.id)
+        || cull_shift.is_some_and(|&(_, pc, cc)| !spatial_empty::offscreen_empty_across_cull_shift(tree, next, next_end, r_next, sr_next, pc, cc))
     {
         return None;
     }
@@ -608,7 +609,7 @@ fn copy_zero_delta_recs(
     any_range_mask: u8,
     all_kept_copy: bool,
     extras_span: Option<(usize, usize)>,
-    root_up: Option<u32>,
+    root_parent: Option<u32>,
 ) -> bool {
     if any_range_mask == 0 {
         #[cfg(debug_assertions)]
@@ -619,8 +620,8 @@ fn copy_zero_delta_recs(
                 dst.flags |= REC_FLAG_KEPT_COPY;
             }
         }
-        if let (Some(up), Some(first)) = (root_up, dst_recs.first_mut()) {
-            first.up = up;
+        if let (Some(parent_slot), Some(first)) = (root_parent, dst_recs.first_mut()) {
+            first.parent_slot = parent_slot;
         }
         #[cfg(any(test, feature = "test-helpers"))]
         note_zero_delta_copy(false);
@@ -648,8 +649,8 @@ fn copy_zero_delta_recs(
             }
         }
     }
-    if let (Some(up), Some(first)) = (root_up, dst_recs.first_mut()) {
-        first.up = up;
+    if let (Some(parent_slot), Some(first)) = (root_parent, dst_recs.first_mut()) {
+        first.parent_slot = parent_slot;
     }
     #[cfg(any(test, feature = "test-helpers"))]
     note_zero_delta_copy(true);

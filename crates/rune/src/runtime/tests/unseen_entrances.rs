@@ -18,7 +18,7 @@ fn colours_out_of_sight_land_at_once() {
     rt.update(|n, _| *n = 1);
     rt.frame(1.0 / 120.0);
     let fading = |rt: &Runtime<u32>, key: &str| {
-        let id = rt.tree.nodes.iter().find(|n| n.named(key)).unwrap().id;
+        let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named(key)).unwrap().id;
         rt.scene.store().is_animating(id, P_FILL)
     };
     assert!(fading(&rt, "r0"), "a row in sight fades its fill");
@@ -105,7 +105,7 @@ fn typing_beside_mounted_scroll_list_avoids_per_offscreen_built_matches_scans() 
             assert!(core.tree.built, "tree must be built before typing");
             assert!(core.paint.spatial.is_active(), "scroll viewport must open a spatial scope");
             let mut count = 0usize;
-            for i in 0..core.tree.nodes.len() {
+            for (i, _) in core.tree.iter_slot_nodes() {
                 if !core.paint.seen()[i] {
                     if let Some(slot) = core.paint.spatial.cur_node_sid.get_mut(i) {
                         *slot = 0;
@@ -130,11 +130,11 @@ fn typing_beside_mounted_scroll_list_avoids_per_offscreen_built_matches_scans() 
         let gen_delta = rt.core().tree.nodes_gen().wrapping_sub(gen_before);
         assert_eq!(sweeps_delta, 1, "unseen_before_and_after must run once on the typing frame");
         assert!(gen_delta >= 1 && gen_delta <= 4, "unexpected nodes_gen delta: {gen_delta}");
-        // One full comparison per bumped generation (unseen sweep after `sync_requested_focus`
-        // plus post-`finalize_apply` interaction check), never once per offscreen descendant.
-        assert!(
-            scans_delta >= 1 && scans_delta <= gen_delta as u32 && scans_delta <= 3,
-            "built_matches rescanned across offscreen nodes: scans_delta={scans_delta}, gen_delta={gen_delta}, offscreen_unseen={offscreen_unseen}",
+        // Sparse `built_prev_ids` tracks slot-id divergence incrementally, so `built_matches`
+        // runs in O(1) with zero full-tree scans across bumped generations.
+        assert_eq!(
+            scans_delta, 0,
+            "built_matches scanned unexpectedly: scans_delta={scans_delta}, gen_delta={gen_delta}, offscreen_unseen={offscreen_unseen}",
         );
     });
 }
@@ -168,10 +168,10 @@ fn fallback_spatial_offset_tracks_built_matches_invalidation_across_reorders() {
         rt.frame(1.0 / 120.0);
 
         let index_of = |rt: &Runtime<()>, key: &str| {
-            rt.core().tree.nodes.iter().position(|n| n.named(key)).unwrap()
+            rt.core().tree.find_slot(|n| n.named(key)).unwrap()
         };
         let vp_idx = index_of(&rt, "vp");
-        let vp_id = rt.core().tree.nodes[vp_idx].id;
+        let vp_id = rt.core().tree.node(vp_idx).id;
         let row_1 = index_of(&rt, "row-1");
         let row_2 = index_of(&rt, "row-2");
         assert!((rt.core().scroll.scrolls[&vp_id].offset - 320.0).abs() < 1e-3);
@@ -211,8 +211,7 @@ fn fallback_spatial_offset_tracks_built_matches_invalidation_across_reorders() {
         let swap_rows = |rt: &mut Runtime<()>| {
             let core = rt.core_mut();
             let hi = row_1.max(row_2);
-            core.tree.nodes.swap(row_1, row_2);
-            core.tree.root_origins.swap(row_1, row_2);
+            core.tree.swap_slots_for_test(row_1, row_2);
             core.paint.drawn.swap(row_1, row_2);
             core.paint.inh_scratch.swap(row_1, row_2);
             if core.paint.drawn_scale.len() > hi {
@@ -225,7 +224,6 @@ fn fallback_spatial_offset_tracks_built_matches_invalidation_across_reorders() {
             let seen_2 = core.paint.seen[row_2];
             core.paint.seen.set(row_1, seen_2);
             core.paint.seen.set(row_2, seen_1);
-            core.tree.nodes_replaced();
         };
 
         swap_rows(&mut rt);
@@ -234,13 +232,13 @@ fn fallback_spatial_offset_tracks_built_matches_invalidation_across_reorders() {
         assert_rect_eq(rt.core().offset_rect_for_presented(row_1, base_rect), base_rect, "reordered row-1");
         assert_rect_eq(rt.core().offset_rect_for_presented(row_2, base_rect), base_rect, "reordered row-2");
         assert!(!rt.core().tree.built_matches());
-        assert_eq!(rt.core().tree.built_matches_scans(), scans1 + 1);
+        assert_eq!(rt.core().tree.built_matches_scans(), scans1);
 
         swap_rows(&mut rt);
         let scans2 = rt.core().tree.built_matches_scans();
         assert_rect_eq(rt.core().offset_rect_for_presented(row_1, base_rect), expected_shifted, "restored row-1");
         assert!(rt.core().tree.built_matches());
         assert_rect_eq(rt.core().offset_rect_for_presented(row_2, base_rect), expected_shifted, "restored row-2");
-        assert_eq!(rt.core().tree.built_matches_scans(), scans2 + 1);
+        assert_eq!(rt.core().tree.built_matches_scans(), scans2);
     });
 }

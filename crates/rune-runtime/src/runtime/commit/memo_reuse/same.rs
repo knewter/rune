@@ -405,6 +405,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         virtual_overscan,
         virtual_overscan_unpaced,
         virtual_keep_mounted_up_to,
+        virtual_initial_quiet_prefix,
         virtual_fill,
         virtual_row_heights,
         virtual_row_heights_version,
@@ -416,7 +417,6 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         virtual_visible_inset,
         virtual_items,
         retained,
-        retained_layer,
         glide,
         help_icons,
         help_cut_target,
@@ -493,6 +493,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.virtual_overscan == *virtual_overscan
         && a.virtual_overscan_unpaced == *virtual_overscan_unpaced
         && a.virtual_keep_mounted_up_to == *virtual_keep_mounted_up_to
+        && a.virtual_initial_quiet_prefix == *virtual_initial_quiet_prefix
         && a.virtual_fill == *virtual_fill
         && match (&a.virtual_row_heights, virtual_row_heights) {
             (Some(x), Some(y)) => x.ptr_eq(y),
@@ -520,11 +521,6 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.virtual_visible_inset == *virtual_visible_inset
         && opt_rc_eq(&a.virtual_items, virtual_items)
         && opt_rc_eq(&a.retained, retained)
-        && match (&a.retained_layer, retained_layer) {
-            (Some(x), Some(y)) => x.same_bits(y),
-            (None, None) => true,
-            _ => false,
-        }
         && a.glide == *glide
         && a.help_icons == *help_icons
         && a.help_cut_target == *help_cut_target

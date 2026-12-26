@@ -145,14 +145,14 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
     fn keep_reset_retry(&mut self) {
-        let n = self.tree.nodes.len();
+        let n = self.tree.slot_cap();
         let k = self.paint.keep.or_insert();
         let preserve_keep = k.on
             && k.recording
             && !k.off_once
             && k.scan_flags.len() == n
             && k.own_at.len() == n
-            && k.end.len() == n
+            && k.subtree_len.len() == n
             && k.old.len() == n;
         k.page_track.reset_retry(&self.text.atlas);
         k.has_outlines = false;
@@ -170,7 +170,6 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
         k.open_starts.clear();
         k.has_lifted = false;
         k.in_lifted = false;
-        k.retained.clear_cur();
         k.clip_remap.fill(0);
         k.cold_remap.fill(0);
         k.shifted_cold_remap.fill(shift::ShiftedColdEntry::default());
@@ -208,13 +207,13 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
     #[inline(never)]
     fn keep_finish_retry_begin(&mut self, evicted_pages: u32) {
         const RETRY_DIRTY: u8 = SCAN_LAYOUT_CAND;
-        let n = self.tree.nodes.len();
-        let (present, keep) = (&self.paint.present, self.paint.keep.or_insert());
+        let n = self.tree.slot_cap();
+        let keep = self.paint.keep.or_insert();
         layout_shift::clear_layout_cand(&mut keep.scan_flags);
         let mut any_dirty = false;
         if evicted_pages != 0 {
             for i in 0..n {
-                if (keep.scan_flags[i] & SCAN_CLEAN) == 0 {
+                if !self.tree.is_alive(i) || (keep.scan_flags[i] & SCAN_CLEAN) == 0 {
                     continue;
                 }
                 let o = keep.old[i];
@@ -227,39 +226,6 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
                     )
                 {
                     keep.scan_flags[i] = (keep.scan_flags[i] & !SCAN_CLEAN) | RETRY_DIRTY;
-                    any_dirty = true;
-                }
-            }
-        }
-        if let Some(bridge) = present.as_deref()
-            && !bridge.fallback_fresh_ids.is_empty()
-        {
-            for i in 0..n {
-                let is_retried = self.tree.node(i)
-                    .cold
-                    .get()
-                    .and_then(|c| c.retained_layer.as_deref())
-                    .is_some_and(|spec| {
-                        bridge.fallback_fresh_ids.iter().any(|&(fid, _)| fid == spec.id)
-                    });
-                if is_retried {
-                    if self.tree.topo_is_synced() {
-                        let root_present = self.tree.is_present(i);
-                        let mut cur = self.tree.walk_preorder_skip(i);
-                        while let Some(j) = cur.next() {
-                            if root_present && self.tree.is_exiting(j) {
-                                cur.skip_subtree(j);
-                                continue;
-                            }
-                            keep.scan_flags[j] &= !SCAN_CLEAN;
-                        }
-                    } else {
-                        let end = (keep.end[i] as usize).min(n).max(i + 1);
-                        for f in &mut keep.scan_flags[i..end] {
-                            *f &= !SCAN_CLEAN;
-                        }
-                    }
-                    keep.scan_flags[i] |= RETRY_DIRTY;
                     any_dirty = true;
                 }
             }

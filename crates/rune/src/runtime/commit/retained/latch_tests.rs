@@ -368,8 +368,7 @@ fn retained_splice_reuses_nested_memo_nodes_taffy_and_text_layout() {
         let n = rt
             .core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(key))
             .expect("expected node");
         (n.id, n.taffy, n.rebuilt(), n.text_layout().and_then(|l| l.single()).cloned())
@@ -500,12 +499,11 @@ fn retained_splice_fallback_restores_moved_nested_memo_cleanly() {
         Some(crate::RetainedFallbackReason::LayoutBoundsChanged),
     );
     let tree = &rt.core().tree;
-    assert_eq!(tree.node_index.len(), tree.nodes.len());
+    assert_eq!(tree.node_index.len(), tree.live_len());
     let mut seen = StdHashSet::new();
-    for (i, n) in tree.nodes.iter().enumerate() {
-        assert!(!n.is_moved_stub(), "restored tree must contain no moved_stub at {i}");
+    for (i, n) in tree.walk_nodes() {
         assert!(seen.insert(n.id), "duplicate NodeId {:?} after fallback rollback", n.id);
-        assert_eq!(tree.node_index.get(&n.id).copied(), Some(i));
+        assert_eq!(tree.slot_of_id(n.id), Some(i));
     }
     let stable_el = rt
         .elements()
@@ -590,8 +588,7 @@ fn retained_splice_cannot_steal_flattened_memo_from_sibling_region() {
         let n = rt
             .core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.path.as_str().contains(prefix) && n.key.as_deref() == Some(key))
             .expect("expected node");
         (n.id, n.taffy)
@@ -613,8 +610,8 @@ fn retained_splice_cannot_steal_flattened_memo_from_sibling_region() {
     assert_eq!((right_id1, right_slot1), (right_id0, right_slot0));
     assert_ne!(left_id1, right_id0);
     assert_ne!(left_slot1, right_slot0);
-    let ids: StdHashSet<_> = rt.core().tree.nodes.iter().map(|n| n.id).collect();
-    assert_eq!(ids.len(), rt.core().tree.nodes.len());
+    let ids: StdHashSet<_> = rt.core().tree.iter_nodes().map(|n| n.id).collect();
+    assert_eq!(ids.len(), rt.core().tree.live_len());
 
     // 2. Restore phase 0 via full rebuild so `left` owns `left_captured`'s `FlattenedMemo`, then
     // dirty BOTH regions in one splice where `left` drops it and `right` renders a clone of it.
@@ -637,8 +634,8 @@ fn retained_splice_cannot_steal_flattened_memo_from_sibling_region() {
     let (right_id2, right_slot2) = find_under(&rt, "right", "shared");
     assert_ne!(right_id2, left_id2);
     assert_ne!(right_slot2, left_slot2);
-    let ids: StdHashSet<_> = rt.core().tree.nodes.iter().map(|n| n.id).collect();
-    assert_eq!(ids.len(), rt.core().tree.nodes.len());
+    let ids: StdHashSet<_> = rt.core().tree.iter_nodes().map(|n| n.id).collect();
+    assert_eq!(ids.len(), rt.core().tree.live_len());
 }
 
 #[test]
@@ -725,14 +722,14 @@ fn exterior_above_and_span_y_targeting_exterior_anchor_keep_subtree_layout() {
             rt_iso.stats.layout_nodes > 0 && rt_iso.stats.layout_nodes <= 16,
             "unrelated exterior above/span_y_of must keep subtree layout, got {} of {}",
             rt_iso.stats.layout_nodes,
-            rt_iso.core().tree.nodes.len(),
+            rt_iso.core().tree.live_len(),
         );
     }
-    let iso_nodes = &rt_iso.core().tree.nodes;
-    let full_nodes = &rt_full.core().tree.nodes;
-    assert_eq!(iso_nodes.len(), full_nodes.len());
-    for i in 0..iso_nodes.len() {
-        assert_eq!(rt_iso.node_target(i).map(f32::to_bits), rt_full.node_target(i).map(f32::to_bits));
+    let iso_tree = &rt_iso.core().tree;
+    let full_tree = &rt_full.core().tree;
+    assert_eq!(iso_tree.live_len(), full_tree.live_len());
+    for ((sa, _), (sb, _)) in iso_tree.walk_nodes().zip(full_tree.walk_nodes()) {
+        assert_eq!(rt_iso.node_target(sa).map(f32::to_bits), rt_full.node_target(sb).map(f32::to_bits));
     }
 }
 
