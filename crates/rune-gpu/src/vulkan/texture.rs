@@ -499,15 +499,16 @@ impl VulkanTexture {
         self.inner.snapshot_subresource(mip_level, array_layer).layout
     }
 
-    /// Preferred post-write shader layout for non-swapchain textures so uploads, copies, and
-    /// offscreen render passes leave textures immediately ready for shader sampling/storage access.
+    /// Preferred post-write shader layout so uploads, copies, and render passes leave textures
+    /// immediately ready for shader sampling/storage access. A swapchain image configured with
+    /// `TEXTURE_BINDING` is sampled like any other (a backdrop blur reads what is under it), so it
+    /// comes back too; one that is only drawn on or stored to stays where it is until present.
     #[must_use]
     pub(crate) fn post_write_shader_layout(&self) -> Option<vk::ImageLayout> {
-        if matches!(self.inner.memory, TextureMemoryKind::Swapchain) {
-            return None;
-        }
         if self.inner.usage.contains(TextureUsages::TEXTURE_BINDING) {
             Some(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        } else if matches!(self.inner.memory, TextureMemoryKind::Swapchain) {
+            None
         } else if self.inner.usage.contains(TextureUsages::STORAGE_BINDING) {
             Some(vk::ImageLayout::GENERAL)
         } else {

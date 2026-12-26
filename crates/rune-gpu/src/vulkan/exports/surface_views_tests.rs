@@ -290,6 +290,87 @@ fn stale_texture_and_cb_stay_invalid_after_reacquire_while_view_id_reuses() {
     drop(backing);
 }
 
+/// A backdrop blur draws the screen, then samples it from the next pass. The screen image has to
+/// come out of the first pass readable, or the second one's draws are refused and read nothing.
+#[test]
+fn a_screen_image_drawn_in_one_pass_is_sampled_in_the_next() {
+    use crate::types::{
+        BindGroupLayoutEntry, BindingType, Color, LoadOp, Operations, ShaderStages, StoreOp,
+        TextureSampleType, TextureViewDimension,
+    };
+    use crate::vulkan::command::{ColorAttachment, RenderPassDesc};
+    use crate::vulkan::descriptors::{VulkanBindGroupEntry, VulkanBindResource};
+    use crate::vulkan::pass_state::flush_graphics;
+
+    let Some((device, queue)) = try_open_device() else { return };
+    let shared = &device.0.shared;
+    let fmt = TextureFormat::Rgba8Unorm;
+    let usage = TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING;
+    let vf: Arc<[TextureFormat]> = Arc::from(&[] as &[TextureFormat]);
+    let texture = |label| {
+        device.create_texture(&TextureDescriptor {
+            label: Some(label),
+            size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: fmt,
+            usage,
+            view_formats: &[],
+        })
+    };
+    let (backing, blurred) = (texture("screen image"), texture("blurred"));
+    let img = backing.raw_vulkan().expect("backing").raw();
+    let generation = make_generation(shared, vec![img], fmt, 0x6A05);
+    let surface = Surface::new(
+        VulkanSurface::new_for_test(Arc::clone(&shared.instance), Arc::clone(&generation.surface_handle)),
+        None,
+    );
+    *lock_unpoison(&surface.inner.bound_device) = Some((device.0.clone(), usage, Arc::clone(&vf)));
+    let (frame, _live) = acquire_test_frame(
+        &surface, &device, &generation, 0, img, usage, &vf, vk::ImageLayout::UNDEFINED, true, true, true,
+    );
+    let screen = frame.cached_view(None);
+    let screen = screen.raw.as_ref().expect("screen view");
+    let blurred = blurred.raw_vulkan().expect("blurred").create_view(&TextureViewDescriptor::default()).expect("view");
+
+    let bgl = device.0.create_bind_group_layout(&[BindGroupLayoutEntry {
+        binding: 0,
+        visibility: ShaderStages::FRAGMENT,
+        ty: BindingType::Texture {
+            sample_type: TextureSampleType::Float { filterable: true },
+            view_dimension: TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }]).expect("bind group layout");
+    let layout = device.0.create_pipeline_layout(&[&bgl], &[]).expect("pipeline layout");
+    let group = device.0.create_bind_group(&bgl, &[VulkanBindGroupEntry {
+        binding: 0,
+        resource: VulkanBindResource::TextureView(screen),
+    }]).expect("bind group");
+
+    let mut enc = device.0.create_command_encoder().expect("encoder");
+    let clear = Operations { load: LoadOp::Clear(Color::WHITE), store: StoreOp::Store };
+    let keep = Operations { load: LoadOp::Load, store: StoreOp::Store };
+    // Draw the screen, read it, then draw on it again: the blur's order in a frame.
+    for (view, ops, reads) in [(screen, clear, false), (&blurred, clear, true), (screen, keep, false)] {
+        let mut pass = enc.begin_render_pass(&RenderPassDesc {
+            color_attachments: &[Some(ColorAttachment { view, resolve_target: None, ops })],
+            depth_stencil_attachment: None,
+        }).expect("begin pass");
+        if reads {
+            pass.encoder.pass_binds.set_pipeline_layout(Arc::clone(&layout));
+            pass.set_bind_group(0, Some(&group), &[]).expect("bind the screen image");
+            flush_graphics(pass.encoder).expect("the screen image is readable in the pass after it was drawn");
+        }
+    }
+    let scope = device.push_error_scope(ErrorFilter::Validation);
+    queue.0.submit(vec![enc.finish().expect("finish")]).expect("submit");
+    assert!(rune_core::task::block_on(scope.pop()).is_none());
+    device.poll(PollType::wait_indefinitely()).expect("poll");
+}
+
 #[test]
 fn double_release_frame_and_drop_after_reacquire_leave_successor_live() {
     let Some((device, _queue)) = try_open_device() else { return };
