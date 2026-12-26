@@ -1112,6 +1112,38 @@ fn a_min_hit_grows_the_box_a_press_lands_in_and_leaves_what_is_drawn_alone() {
     assert_eq!(rt.state.1, 1);
 }
 
+/// The box follows a scroll, is cut where the scroll view cuts it, and is gone past its edge.
+#[test]
+fn the_box_a_press_lands_in_follows_a_scroll() {
+    fn view(_: &u32, _: &mut Cx<u32>) -> El {
+        crate::col().key("list").size(200.0, 100.0).scroll(crate::ScrollSpec::default())
+            .child(el().size(200.0, 60.0))
+            .child(el().key("chip").size(90.0, 28.0).on_press(|s: &mut u32| *s += 1))
+            .child(el().size(200.0, 300.0))
+    }
+    for spatial in [false, true] {
+        rune_runtime::runtime::paint::spatial::with_spatial_nodes_enabled(spatial, || {
+            let mut rt = Runtime::new(0u32, view, (200.0, 200.0), Env { system_dark: true, scale: 1.0 });
+            let scroll = |rt: &mut Runtime<u32>, down: f32| {
+                rt.wheel(100.0, 90.0, -down);
+                for _ in 0..4 { rt.frame(0.016); }
+            };
+            rt.frame(0.0);
+            assert_eq!(rt.hit_rect("chip"), Some([0.0, 60.0, 90.0, 28.0]), "spatial {spatial}");
+            scroll(&mut rt, 40.0);
+            assert_eq!(rt.hit_rect("chip"), Some([0.0, 20.0, 90.0, 28.0]), "spatial {spatial}");
+            rt.pointer_down(10.0, 25.0);
+            rt.pointer_up(10.0, 25.0);
+            rt.frame(0.0);
+            assert_eq!(rt.state, 1, "spatial {spatial}");
+            scroll(&mut rt, 30.0);
+            assert_eq!(rt.hit_rect("chip"), Some([0.0, 0.0, 90.0, 18.0]), "spatial {spatial}");
+            scroll(&mut rt, 130.0);
+            assert_eq!(rt.hit_rect("chip"), None, "spatial {spatial}");
+        });
+    }
+}
+
 #[test]
 fn a_grown_box_yields_to_what_is_under_the_finger_and_claims_what_holds_it() {
     // Two 28-point rows edge to edge inside a pressable card, each reached in 48 points by the

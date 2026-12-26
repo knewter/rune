@@ -125,12 +125,19 @@ impl RuntimeCore {
     /// [`El::min_hit`](crate::El::min_hit). `None` where it takes no input or is not drawn. A
     /// driver or a test reads it; what is drawn above it may still take the press first.
     pub fn hit_rect(&self, key: &str) -> Option<[f32; 4]> {
-        let id = self.tree.node(self.live_named(None, key)?).id;
-        self.grown_hits()
-            .iter()
-            .chain(self.hit.hits())
-            .find(|(hit, _)| *hit == id)
-            .map(|&(_, r)| [r[0], r[1], r[2] - r[0], r[3] - r[1]])
+        let i = self.live_named(None, key)?;
+        let id = self.tree.node(i).id;
+        let &(_, r) = self.grown_hits().iter().chain(self.hit.hits()).find(|(hit, _)| *hit == id)?;
+        let xywh = [r[0], r[1], r[2] - r[0], r[3] - r[1]];
+        if self.turn_of(i).is_some() {
+            return Some(xywh);
+        }
+        // A scroll scope moves without a new paint: its hits stay in its own points.
+        let r = self.offset_xywh_for_presented(i, xywh);
+        let clip = self.presented_clip_for(i, self.tree.node(i).parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| self.paint.inh_clip_of(h)).map(|v| v / self.env.scale), false);
+        let shown = intersect([r[0], r[1], r[0] + r[2], r[1] + r[3]], clip);
+        (shown[2] > shown[0] && shown[3] > shown[1])
+            .then(|| [shown[0], shown[1], shown[2] - shown[0], shown[3] - shown[1]])
     }
     /// Where a script event aimed at `key` lands, in points: the centre of the part of the element
     /// that is shown, its drawn box inside its ancestors' clips and the window. An element taller
