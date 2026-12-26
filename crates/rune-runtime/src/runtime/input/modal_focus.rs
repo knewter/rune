@@ -517,14 +517,23 @@ impl RuntimeCore {
 
     /// What already-open modal `modal_path` focuses when focus inside it is lost: under
     /// `Cx::web_focus`, the modal container itself (keeping sequential Tab navigation anchored
-    /// without jumping to a text field or activating an adjacent control); otherwise its first
-    /// Tab stop inside the modal, else itself.
+    /// without jumping to a text field or activating an adjacent control); otherwise its
+    /// [`El::autofocus`](crate::El::autofocus) element that is outside the Tab order (a heading the
+    /// app keeps for focus to rest on), else its first Tab stop inside the modal, else itself.
     fn modal_lost_focus(&self, modal_path: &str) -> Option<String> {
         let i = self.node_index(modal_path).or_else(|| self.active_modal())?;
         if self.commit.defaults.web_focus {
             return Some(self.tree.node(i).path.to_string());
         }
-        let first = self.tab_order_in_modal(i).into_iter().find(|&j| j != i);
+        let resting = self.for_each_modal_own_present(i, |j| {
+            let focus = &self.tree.node(j).focus;
+            if j != i && focus.autofocus && focus.order < 0 && self.can_focus(j) {
+                std::ops::ControlFlow::Break(j)
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        });
+        let first = resting.or_else(|| self.tab_order_in_modal(i).into_iter().find(|&j| j != i));
         Some(first.map_or_else(|| self.tree.node(i).path.to_string(), |j| self.tree.node(j).path.to_string()))
     }
 }

@@ -681,6 +681,10 @@ impl El {
         /// The control a [`El::modal`] focuses when it opens, as HTML's `autofocus` attribute in a
         /// dialog: a Cancel button, say. Without one the modal focuses its first text field, else
         /// its first Tab stop, or itself under [`Cx::web_focus`](crate::Cx::web_focus).
+        ///
+        /// With a negative [`El::tab_index`] (a dialog's heading, say) it also takes focus when the
+        /// focused control inside the open modal goes away, so the keyboard rests there and never
+        /// jumps to an unrelated first control. Under `Cx::web_focus` the modal itself takes it.
         [focus(autofocus)] autofocus() => true;
         /// Preferred initial control when `F6` / `Shift+F6` cycles into this element's enclosing
         /// landmark (`banner`, `navigation`, `main`, `complementary`, `form`, `search`, or a
