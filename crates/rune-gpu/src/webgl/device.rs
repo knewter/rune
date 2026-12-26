@@ -230,6 +230,8 @@ pub(crate) struct DeviceInner {
 #[derive(Clone)]
 pub struct Device {
     pub(crate) inner: Rc<DeviceInner>,
+    /// On the handle, not in `inner`: its pipelines hold the device.
+    mipmap_cache: Rc<crate::mipmap::DeviceMipmapCache>,
 }
 
 impl fmt::Debug for Device {
@@ -280,7 +282,13 @@ impl Device {
                 destroyed: Cell::new(false),
                 error_hub,
             }),
+            mipmap_cache: Rc::default(),
         }
+    }
+
+    #[inline]
+    pub(crate) fn mipmap_cache(&self) -> &crate::mipmap::DeviceMipmapCache {
+        &self.mipmap_cache
     }
 
     #[inline]
@@ -358,6 +366,7 @@ impl Device {
 
     pub fn destroy(&self) {
         self.inner.destroyed.set(true);
+        self.mipmap_cache.destroy();
         self.inner.raw.destroy();
     }
 
