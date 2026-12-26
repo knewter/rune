@@ -48,7 +48,7 @@ impl RuntimeCore {
             for &(id, _) in self.hit.hits() {
                 // A text with links has a hit for each: one grown box for the element.
                 if out.last().is_some_and(|&(last, _)| last == id) { continue; }
-                let Some(&i) = self.tree.node_index.get(&id) else { continue };
+                let Some(i) = self.tree.node_index.get(&id) else { continue };
                 let side = self.min_hit_of(i);
                 if side <= 0.0 { continue; }
                 // Its box and the clip around it, in the points its hits are in: a turned layer's
@@ -97,7 +97,7 @@ impl RuntimeCore {
         if grown.is_empty() { return direct; }
         let near = grown.iter().rev().find_map(|&(id, r)| {
             if !self.hit_contains(id, r, x, y) { return None; }
-            let i = *self.tree.node_index.get(&id)?;
+            let i = self.tree.node_index.get(&id)?;
             (self.is_primary_target_at(i, x, y) && direct.is_none_or(|d| d != i && self.node_holds(d, i))).then_some(i)
         });
         near.or(direct)
