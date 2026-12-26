@@ -62,8 +62,8 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
     fn begin_spatial_frame(&mut self, retry: bool, vp: [f32; 4]) {
         // The CPU painter keeps last frame's pixels and moves them when a page scrolls, which it
         // can plan only for a scene with no spatial nodes: with them, every frame of a scroll
-        // painted the whole page again.
-        if !spatial::spatial_nodes_enabled() || self.host.renderer_kind.is_cpu() {
+        // painted the whole page again. WebGL2 waits for a measurement.
+        if !spatial::spatial_nodes_enabled() || !self.host.draws_spatial_nodes() {
             if !self.paint.spatial.is_empty() || self.paint.spatial.prev_had_spatial {
                 self.paint.spatial.clear();
                 self.paint.keep.or_insert().off_once = true;
