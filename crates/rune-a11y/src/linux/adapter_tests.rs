@@ -811,6 +811,61 @@ fn scrolling_clips_children_container_registers_unclipped_and_unregisters_clippe
     assert!(!log.lock().unwrap().iter().any(|s| matches!(s, TestSignal::RegisterInterfaces { id, .. } if *id == NodeId(6))));
 }
 
+/// A reader reaches only what is registered: a control that scrolls into a moved viewport is, one
+/// that scrolls out is not, and scrolling back turns both over again.
+#[test]
+fn scrolling_away_and_back_keeps_only_the_controls_in_view_registered() {
+    let viewport = |offset: f64| {
+        let mut node = with_children(Role::ScrollView, &(2..8).map(NodeId).collect::<Vec<_>>());
+        node.set_clips_children();
+        node.set_bounds(Rect::new(0.0, offset, 100.0, offset + 100.0));
+        node.set_transform(crate::geometry::Affine::translate((0.0, -offset)));
+        node
+    };
+    let mut nodes =
+        vec![(NodeId(0), with_children(Role::Window, &[NodeId(1)])), (NodeId(1), viewport(0.0))];
+    for id in 2..8 {
+        let y = (id - 2) as f64 * 100.0;
+        let mut button = bounded(Role::Button, y, y + 100.0);
+        button.set_label(format!("Control {id}"));
+        nodes.push((NodeId(id), button));
+    }
+    let (mut adapter, log) = build_adapter(TreeUpdate {
+        nodes,
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(0),
+        kind: UpdateKind::Full,
+    });
+    let registered = |id: u64| {
+        log.lock().unwrap().iter().fold(false, |held, signal| match signal {
+            TestSignal::RegisterInterfaces { id: i, .. } if *i == NodeId(id) => true,
+            TestSignal::UnregisterInterfaces { id: i, .. } if *i == NodeId(id) => false,
+            _ => held,
+        })
+    };
+    let listed = |adapter: &TreeAdapter| -> Vec<String> {
+        let scroll = adapter.platform_node(NodeId(1));
+        (0..scroll.child_count().unwrap() as usize)
+            .map(|at| {
+                let child = scroll.child_at_index(at).unwrap().unwrap();
+                adapter.platform_node(child).name().unwrap()
+            })
+            .collect()
+    };
+    assert!(registered(2) && !registered(6));
+    assert_eq!(listed(&adapter)[0], "Control 2");
+
+    adapter.update(update(vec![(NodeId(1), viewport(400.0))]));
+    assert!(listed(&adapter).iter().any(|name| name == "Control 6"));
+    assert!(registered(6), "a control scrolled into view");
+    assert!(!registered(2), "a control scrolled out of view");
+
+    adapter.update(update(vec![(NodeId(1), viewport(0.0))]));
+    assert!(registered(2), "scrolling back registers the first control again");
+    assert!(!registered(6), "and unregisters the other");
+}
+
 #[test]
 fn text_input_empty_to_non_empty_and_clear_emit_text_inserted_and_removed_safely() {
     let mut pw_empty = Node::new(Role::PasswordInput);
