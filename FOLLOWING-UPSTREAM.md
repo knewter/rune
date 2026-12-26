@@ -38,8 +38,8 @@ and an app's own profile is not covered. The test is `video::phases` in `rune-me
 | --- | --- | --- | --- | --- |
 | 1.97.1 (22.1.6) | pass | pass | pass | pass |
 | 1.98.1 (22.1.8) | pass | pass | pass | pass |
-| 1.99.0 (23.1.1) | 4 fail | | pass | 10 fail |
-| 1.99.1 (23.1.1) | 4 fail | pass | | 10 fail |
+| 1.99.0 (23.1.1) | 4 fail | pass | pass | 10 fail |
+| 1.99.1 (23.1.1) | 4 fail | pass | pass | 10 fail |
 
 So the fork also builds with Rust 1.97.1, and its app does. After a merge, check it with that compiler:
 a library function stabilised later (`Option::map_or_default`) is the usual break, and Cargo before
@@ -69,6 +69,19 @@ a commit changes them in place. A fork feature that reads them goes through its 
 `walk_nodes()` or `walk_present_nodes()` for tree order, `slot_cap()` for the length of an array
 indexed by slot, `live_len()` for a count. Two slots next to each other say nothing about the tree:
 find a parent's old slot, do not count back to it.
+
+## Reading what was drawn
+
+Code outside the renderer that reads `Runtime::instances` (an app's compositor, a test that looks for
+a focus ring) must allow for spatial nodes:
+
+- Compare `Instance::kind()`, never `params[1]`: a shape in a scroll scope carries the scope's id in
+  the same number, so an equality with `KIND_RECT` silently misses it.
+- Its `rect` and `clip` are the scope's own. Add `Runtime::spatial_nodes()[instance.spatial_id()]`'s
+  `offset`, then cut by that node's `clip`; the node may also thin it (`opacity`) or soften its edge
+  (`fade`, and the ancestor named in the second byte of `meta`).
+- Layers, backdrop blurs and effect slots are never in a scope: a scope that holds one is painted the
+  plain way.
 
 ## Tests that fail beside others
 
