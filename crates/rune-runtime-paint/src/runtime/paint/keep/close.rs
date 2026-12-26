@@ -71,7 +71,14 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
             k.recs[i].set_text_elided(true);
         }
         if !k.cur_virtual_origins.is_empty() && i < k.cur_scene_stamps.len() {
-            k.cur_scene_stamps[i] = buffers::SceneStamp::capture(scene_access::SceneReadCtx::new(&self.tree, &self.commit.layout, &self.scene), self.tree.node(i));
+            // A stamp only proves a node may be moved to where its list's stepped origin put it, and
+            // `shift::plan` moves nothing under a scale: reading the scene for it is wasted there.
+            let unscaled = self.tree.node(i).parent().is_none_or(|p| inh::resolve_inh_mod(&self.paint.inh_scratch[p], &self.paint.inh_mods).scale == 1.0);
+            k.cur_scene_stamps[i] = if unscaled {
+                buffers::SceneStamp::capture(scene_access::SceneReadCtx::new(&self.tree, &self.commit.layout, &self.scene), self.tree.node(i))
+            } else {
+                buffers::SceneStamp::NONE
+            };
         }
     }
 

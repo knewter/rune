@@ -1005,3 +1005,55 @@ fn a_copied_hover_row_builds_cold_state_only_for_its_hover_owners() {
     // one of them before a node could take its parent's state again.
     assert!(built * 4 < kept, "copied rows built {built} cold states for {kept} kept nodes");
 }
+
+/// A page drawn at a scale never has its rows moved, so nothing is recorded there for moving
+/// them. It has to paint as a fresh one does while its list steps its origin, and while the scale
+/// goes and comes back with that list part way down.
+#[test]
+fn a_scaled_page_scrolls_across_origin_steps_like_a_fresh_paint() {
+    struct Page {
+        zoom: f32,
+    }
+    fn view(s: &Page, _: &mut Cx<Page>) -> El {
+        let list = col().w_full().growth(GrowthSpec::default()).virtual_rows(
+            10_000,
+            ROW_H,
+            |_: &Page, i| format!("r{i}").into(),
+            |_: &Page, i| {
+                row()
+                    .w_full()
+                    .h(ROW_H)
+                    .fill(rgb(0.12, 0.12, 0.14))
+                    .hover(rgb(0.22, 0.24, 0.30))
+                    .on_press(|_: &mut Page| {})
+                    .children((0..COLS).map(|c| col().w(120.0).child(text(cell_text(i, c)))))
+            },
+        );
+        col().w_full().h_full().origin(0.0, 0.0).scale(s.zoom).scale_motion(crate::Anim::INSTANT).child(
+            col().key("table").w_full().h(VIEW_H).scroll(ScrollSpec { stick_bottom: false }).child(list),
+        )
+    }
+    let start = || {
+        let mut rt = Runtime::new(Page { zoom: 0.86 }, view, (1100.0, 700.0), Env::new(true, 2.625));
+        for _ in 0..120 { if !rt.frame(1.0 / 120.0) { break; } }
+        rt
+    };
+    let (mut rt, mut fresh) = (start(), start());
+    rt.paint.keep.or_insert().force_copy = true;
+    let span = crate::el::virtual_list::SCENE_ORIGIN_SPAN;
+    let mut origins = Vec::new();
+    for step in 0..180 {
+        let zoom = if (90..120).contains(&step) { 1.0 } else { 0.86 };
+        for r in [&mut rt, &mut fresh] {
+            if step == 90 || step == 120 { r.update(|s, _| s.zoom = zoom); }
+            r.wheel(400.0, 300.0, -170.0);
+        }
+        fresh.paint.keep.or_insert().off_once = true;
+        rt.frame(1.0 / 120.0);
+        fresh.frame(1.0 / 120.0);
+        origins.push(rt.commit.virtuals.iter().next().map(|(_, v)| v.scene_origin()));
+        assert_matches_fresh(&mut rt, &mut fresh, &format!("step={step} zoom={zoom}"));
+    }
+    origins.dedup();
+    assert!(origins.len() >= 4, "the list stepped its origin (every {span} points): {origins:?}");
+}
