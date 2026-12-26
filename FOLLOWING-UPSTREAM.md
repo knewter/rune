@@ -70,6 +70,19 @@ a commit changes them in place. A fork feature that reads them goes through its 
 indexed by slot, `live_len()` for a count. Two slots next to each other say nothing about the tree:
 find a parent's old slot, do not count back to it.
 
+## Reading what was drawn
+
+Code outside the renderer that reads `Runtime::instances` (an app's compositor, a test that looks for
+a focus ring) must allow for spatial nodes:
+
+- Compare `Instance::kind()`, never `params[1]`: a shape in a scroll scope carries the scope's id in
+  the same number, so an equality with `KIND_RECT` silently misses it.
+- Its `rect` and `clip` are the scope's own. Add `Runtime::spatial_nodes()[instance.spatial_id()]`'s
+  `offset`, then cut by that node's `clip`; the node may also thin it (`opacity`) or soften its edge
+  (`fade`, and the ancestor named in the second byte of `meta`).
+- Layers, backdrop blurs and effect slots are never in a scope: a scope that holds one is painted the
+  plain way.
+
 ## Tests that fail beside others
 
 These read process-wide state that another test in the same run can change, or measure time on a
