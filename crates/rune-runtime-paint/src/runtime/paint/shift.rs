@@ -373,6 +373,11 @@ fn mark_own_inh_handle_chain(tree: &crate::runtime::types::TreeState, shift: &mu
     inh_full: u64,
     inh_base: u64,
 ) -> Option<ShiftPlan> {
+    // Asked first: a page drawn at a scale asks for every node of every frame it scrolls.
+    let pmod = rt.paint.inh_mod_of(pinh);
+    if !plan_helpers::pinh_can_shift(pmod, pinh, pcold) {
+        return None;
+    }
     let k = rt.paint.keep.or_init();
     let r = k.prev[o];
     let sr = k.prev_shift[o];
@@ -396,10 +401,7 @@ fn mark_own_inh_handle_chain(tree: &crate::runtime::types::TreeState, shift: &mu
         ((old_entering_cold.rigid_gliding, old_entering_cold.rigid_corr), (pcold.rigid_gliding, pcold.rigid_corr)),
         old_parent_h, pinh, (&k.inh_mods, &rt.paint.inh_mods),
     )?;
-    let pmod = rt.paint.inh_mod_of(pinh);
-    if !plan_helpers::pinh_can_shift(pmod, pinh, pcold)
-        || (rt.tree.has_sticky && rt.scroll.holding() && plan_helpers::touches_scroll_hold(rt, k, i))
-    {
+    if rt.tree.has_sticky && rt.scroll.holding() && plan_helpers::touches_scroll_hold(rt, k, i) {
         return None;
     }
     let s = rt.env.scale;
