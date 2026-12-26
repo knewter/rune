@@ -157,6 +157,8 @@ fn a_field_is_heard_filling_and_emptying() {
     filled.set_children(vec![NodeId(10)]);
 
     update(vec![(NodeId(1), filled), (NodeId(10), run)]);
+    assert!(rig.node(1).supports_text().unwrap());
+    assert_eq!(rig.node(1).character_count().unwrap(), 2);
     assert_eq!(rig.node(1).text(0, -1).unwrap(), "aé");
     rig.adapter.update(TreeUpdate {
         nodes: vec![(NodeId(1), field(Some("")))],
