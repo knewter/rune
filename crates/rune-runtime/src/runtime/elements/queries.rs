@@ -93,10 +93,22 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn live_named(&self, scope: Option<&str>, key: &str) -> Option<usize> {
         if key.is_empty() { return None; }
         let has_slash = key.contains('/');
-        self.tree.walk_present().find(|&i| {
+        let matches = |i: usize| {
             self.live_node_matches(i, key, has_slash)
                 && self.tree.node(i).parent().is_none_or(|p| in_scope(&self.tree.node(p).path, scope))
-        })
+        };
+        let walked = || self.tree.walk_present().find(|&i| matches(i));
+        // An app may look a key up every frame, most often one that is not on screen, so a plain
+        // key asks the kept index. Two elements with the key need the walk for its order, and a
+        // selector with a `/` for its path suffixes.
+        let Some(index) = self.key_index().filter(|_| !has_slash) else { return walked() };
+        let present = |i: usize| self.tree.is_present(i) && matches(i);
+        let mut keyed = index.keyed_tree(&self.tree, key).filter(|&i| present(i));
+        let first = self.tree.find_path(key, present).or_else(|| keyed.next());
+        let found = if keyed.any(|i| Some(i) != first) { walked() } else { first };
+        #[cfg(any(test, feature = "test-helpers"))]
+        debug_assert_eq!(found, walked(), "live_named({key:?}) diverged from the walk");
+        found
     }
 
     /// Whether live (non-exiting, mounted) node `i` matches `key`: [`Node::named`] (key, full
