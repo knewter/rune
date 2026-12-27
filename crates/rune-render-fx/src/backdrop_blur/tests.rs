@@ -610,6 +610,34 @@ fn unsubmitted_blur_encoder_rotates_pyramid_and_uniform_buffers() {
     }
 }
 
+/// The number of blurs drawn swings as a transcript of glass bubbles scrolls. Giving back a few
+/// kilobytes of uniforms each time it falls would drop the pyramid with them, and the frame that
+/// makes it again is the longest of the scroll.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_swinging_count_of_blurs_keeps_the_pyramid_and_its_uniforms() {
+    crate::install_fx_bootstrap();
+    let Some((device, _queue)) = test_device_and_queue() else { return };
+    let renderer = crate::Renderer::new(&device, crate::OFFSCREEN_FORMAT);
+    let mut blur = super::super::BackdropBlur::new(&device, &renderer.bind_layout, renderer.uber_key, crate::OFFSCREEN_FORMAT);
+    assert_eq!(blur.ensure_capacity(&device, 13, &[]), 16);
+    blur.ensure_pyramid(&device, [STEP; 2], [STEP * 4; 2]);
+    let generation = blur.pyramid.as_ref().map(|p| p.generation);
+    let uniforms = blur.uniforms.clone_handle();
+    for count in [3, 14, 1, 16, 2, 9, 4] {
+        assert_eq!(blur.ensure_capacity(&device, count, &[]), 16, "{count} blurs");
+        assert_eq!(blur.pyramid.as_ref().map(|p| p.generation), generation, "{count} blurs");
+        assert!(blur.uniforms.clone_handle() == uniforms, "{count} blurs");
+    }
+    // A burst past the slots a scene keeps is still given back while glass is drawn ...
+    assert_eq!(blur.ensure_capacity(&device, 512, &[]), 512);
+    assert_eq!(blur.ensure_capacity(&device, 3, &[]), 8);
+    // ... and the few slots of a scene are, once its glass has gone.
+    assert_eq!(blur.ensure_capacity(&device, 13, &[]), 16);
+    blur.drop_pyramid();
+    assert_eq!(blur.ensure_capacity(&device, 3, &[]), super::super::MAX_BACKDROP_BLURS);
+}
+
 #[test]
 fn draw_backdrop_blur_clamps_scissor_to_smaller_owned_attachment_and_saturates_bounds() {
     crate::install_fx_bootstrap();
