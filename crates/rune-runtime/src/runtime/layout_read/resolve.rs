@@ -95,11 +95,10 @@ impl Measurement<'_> {
             let (scope, key, scrolled) = parse_layout_key(key)?;
             let tree = &*self.tree;
             let first = if misses >= key_index::SCAN_READS {
-                index.get_or_init(|| KeyIndex::of_tree(tree)).first_in_tree(tree, scope, key)
+                index.get_or_init(|| KeyIndex::of_tree(tree)).first_present_in_tree(tree, scope, key)
             } else {
-                key_index::scan_first_in_tree(tree, scope, key)
-            }
-            .filter(|&i| tree.is_present(i));
+                key_index::scan_first_present_in_tree(tree, scope, key)
+            };
             Some(first.map(|i| placed_in_with(ResolveNodes::Tree(tree), self.prev_geom(self.layout), self.scrolls, self.virtuals, self.viewport, &|| self.anchor_window_bounds(false), cfg.has_sticky, i, scrolled)))
         }, f)
     }
@@ -145,7 +144,8 @@ impl RuntimeCore {
         let first = match (nodes, index) {
             (Some(ns), Some(ix)) => ix.first_in(ns, scope, key),
             (Some(ns), None) => key_index::scan_first_in(ns, scope, key),
-            (None, Some(ix)) => ix.first_in_tree(&self.tree, scope, key).filter(|&i| !present_only || self.tree.is_present(i)),
+            (None, Some(ix)) if present_only => ix.first_present_in_tree(&self.tree, scope, key),
+            (None, Some(ix)) => ix.first_in_tree(&self.tree, scope, key),
             (None, None) if present_only => key_index::scan_first_present_in_tree(&self.tree, scope, key),
             (None, None) => key_index::scan_first_in_tree(&self.tree, scope, key),
         };
@@ -193,8 +193,10 @@ impl RuntimeCore {
             Some(_) => { own = (reads.len() > key_index::SCAN_READS).then(|| KeyIndex::of_tree(&self.tree)); own.as_ref() }
             None => { self.tree.prepare_key_index(self.commit.commit_gen(), reads.len()); self.tree.key_index_at(self.commit.commit_gen()) }
         };
-        let present_only = pass.is_some();
-        let now: Vec<Option<[f32; 4]>> = reads.iter().map(|r| self.layout_of_opt(nodes, index, &r.key, present_only)).collect();
+        // A leaving element still draws, but a view reads the layout it has now: were it found
+        // between commits and not in a commit's own pass, each frame of its exit would run the
+        // view again, twice.
+        let now: Vec<Option<[f32; 4]>> = reads.iter().map(|r| self.layout_of_opt(nodes, index, &r.key, true)).collect();
         let now_placements = reads.iter().any(|r| r.key.starts_with(ANCHOR)).then(|| {
             reads.iter().map(|r| r.key.strip_prefix(ANCHOR).and_then(|k| self.anchor_placement_of_opt(nodes, index, k, pass.is_none()))).collect::<Vec<_>>()
         });
@@ -330,7 +332,7 @@ impl RuntimeCore {
             let mut rect_updates: Vec<(String, Option<[f32; 4]>)> = Vec::new();
             for (k, seen) in self.commit.layout_seen.rects.iter() {
                 if k.as_str() == SELECTION || k.as_str() == TOUCH_SELECTION || field_selection_bounds_read_key(k).is_some() { continue; }
-                let now = self.layout_of_tree(index, k);
+                let now = self.layout_of_opt(None, index, k, true);
                 let in_last_reads = self.commit.layout_seen.is_rect_in_last_reads(k);
                 if (now.is_some() || in_last_reads) && *seen != now {
                     rect_updates.push((k.clone(), now));

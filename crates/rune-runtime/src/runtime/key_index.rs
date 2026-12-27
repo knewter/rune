@@ -285,6 +285,15 @@ impl KeyIndex {
 
     /// `TreeState` counterpart of [`Self::first_in`].
     #[doc(hidden)] pub fn first_in_tree(&self, tree: &types::TreeState, scope: Option<&str>, selector: &str) -> Option<usize> {
+        self.first_where_in_tree(tree, scope, selector, |_| true)
+    }
+
+    /// [`Self::first_in_tree`], skipping exiting slots, as [`scan_first_present_in_tree`] does.
+    #[doc(hidden)] pub fn first_present_in_tree(&self, tree: &types::TreeState, scope: Option<&str>, selector: &str) -> Option<usize> {
+        self.first_where_in_tree(tree, scope, selector, |i| tree.is_present(i))
+    }
+
+    fn first_where_in_tree(&self, tree: &types::TreeState, scope: Option<&str>, selector: &str, takes: impl Fn(usize) -> bool) -> Option<usize> {
         tails(selector).filter_map(|key| {
             let mut i = *self.keys.get(&hash(key))?;
             while i != NONE {
@@ -292,6 +301,7 @@ impl KeyIndex {
                 let n = tree.node(idx);
                 if crate::flight::selects(selector, &n.path, n.key.as_deref())
                     && node_in_scope_tree(tree, idx, scope)
+                    && takes(idx)
                 {
                     return Some(idx);
                 }

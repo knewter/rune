@@ -56,6 +56,10 @@ pub const BLUR_WGSL: &str = super::fx_wgsl::BACKDROP_BLUR;
 /// The composite's shader: the clip helpers, then `backdrop_composite.wgsl`.
 pub fn composite_wgsl() -> String { super::fx_wgsl::clip_with(super::fx_wgsl::BACKDROP_COMPOSITE) }
 
+/// Blur records whose uniforms are kept while glass is drawn: 128 KiB of slots, more than a page
+/// of glass bubbles uses. A burst past it is given back as soon as it is over.
+const HELD_BLURS: usize = 64;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Level {
@@ -577,11 +581,15 @@ impl BackdropBlur {
 
     /// Grows or shrinks (4× hysteresis or deferred idle shrink) the level uniform buffer,
     /// rebuilding the bind groups that reference it. Returns the usable slot capacity.
+    ///
+    /// Resizing drops the pyramid, which costs a frame far more than a small buffer is worth, so
+    /// up to `HELD_BLURS` slots stay for as long as glass is drawn, however its count swings.
     #[inline]
     fn ensure_capacity(&mut self, device: &rune_gpu::Device, count: usize, backdrops: &[pass::Backdrop]) -> usize {
         if count <= self.capacity
             && !self.shrink_pending
-            && plan::shrink_uniform_slab_capacity(count, self.capacity, MAX_BACKDROP_BLURS) == self.capacity
+            && (self.capacity <= HELD_BLURS
+                || plan::shrink_uniform_slab_capacity(count, self.capacity, MAX_BACKDROP_BLURS) == self.capacity)
         {
             return self.capacity;
         }
