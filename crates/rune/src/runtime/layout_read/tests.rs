@@ -938,3 +938,47 @@ fn oscillating_layout_handler_stops_at_feedback_echo_budget() {
     assert!(!rt.frame(1.0 / 60.0) && !rt.core().animating);
     assert_eq!(rt.state.calls, 4);
 }
+
+/// A page that has left still draws while it fades, but a view reads the layout it has now. While
+/// the check of each frame found the leaving element and the commit's own passes did not, the two
+/// disagreed until the fade ended, and every frame of a page change ran the view twice.
+#[test]
+fn a_leaving_element_is_not_read_and_reruns_no_view_while_it_fades() {
+    use std::cell::Cell;
+
+    use crate::Cx;
+
+    // Few reads scan the tree and many go through the key index: both skip what is leaving.
+    for others in [0, 40] {
+        struct Pages { others: usize, second: bool, runs: Cell<usize>, actions: Cell<Option<[f32; 2]>>, title: Cell<Option<[f32; 2]>> }
+        fn view(s: &Pages, cx: &mut Cx<Pages>) -> crate::El {
+            s.runs.set(s.runs.get() + 1);
+            s.actions.set(cx.layout_size("actions"));
+            s.title.set(cx.layout_size("title"));
+            for i in 0..s.others { let _ = cx.layout_size(&format!("other-{i}")); }
+            let title = |w: f32| el().key("title").size(w, 20.0).fill(crate::Color::BLACK);
+            col().w_full().h_full().child(if s.second {
+                col().key("second").child(title(80.0))
+            } else {
+                col().key("first").child(title(50.0)).child(el().key("actions").size(48.0, 48.0).fill(crate::Color::BLACK))
+            })
+        }
+        let state = Pages { others, second: false, runs: Cell::new(0), actions: Cell::new(None), title: Cell::new(None) };
+        let mut rt = Runtime::new(state, view, (300.0, 200.0), Env::new(true, 2.0));
+        rt.set_system_reduced_motion(false);
+        for _ in 0..3 { rt.frame(1.0 / 120.0); }
+        assert_eq!((rt.state.actions.get(), rt.state.title.get()), (Some([48.0, 48.0]), Some([50.0, 20.0])));
+
+        rt.update(|s, _| s.second = true);
+        rt.frame(1.0 / 120.0);
+        let runs = rt.state.runs.get();
+        let mut fading = 0;
+        while !rt.core().scene.exiting().is_empty() && fading < 200 {
+            assert_eq!((rt.state.actions.get(), rt.state.title.get()), (None, Some([80.0, 20.0])), "{others} other reads");
+            rt.frame(1.0 / 120.0);
+            fading += 1;
+        }
+        assert!(fading > 3, "the first page fades out");
+        assert_eq!(rt.state.runs.get(), runs, "{others} other reads: nothing the view reads moved");
+    }
+}
