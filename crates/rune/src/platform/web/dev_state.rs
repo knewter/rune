@@ -21,6 +21,7 @@ extern "C" {
     fn install_dev_teardown(request_exit: &js_sys::Function) -> js_sys::Function;
     #[wasm_bindgen(js_name = installDevRebuild)]
     fn install_dev_rebuild(request_rebuild: &js_sys::Function) -> js_sys::Function;
+    #[cfg_attr(feature = "webgl", allow(dead_code))]
     #[wasm_bindgen(js_name = stashDevGpu)]
     fn stash_dev_gpu(
         adapter: &JsValue,
@@ -28,6 +29,7 @@ extern "C" {
         canvas: Option<&web_sys::HtmlCanvasElement>,
         format_override: Option<&str>,
         allow_copy_usage: bool,
+        allow_sampling: bool,
     ) -> bool;
     #[wasm_bindgen(js_name = takeDevGpu)]
     fn take_dev_gpu() -> JsValue;
@@ -186,10 +188,16 @@ fn destroy_js_device(device: &JsValue) {
     }
 }
 
+/// The WebGL2 module keeps nothing: its device lives in its own canvas's context.
+#[cfg(feature = "webgl")]
+fn stash_handoff(_: &crate::render::Gpu, _: Option<&web_sys::HtmlCanvasElement>) -> bool { false }
+
+#[cfg(not(feature = "webgl"))]
 fn stash_handoff(gpu: &crate::render::Gpu, owned_canvas: Option<&web_sys::HtmlCanvasElement>) -> bool {
     if gpu.adapter.get_info().backend != rune_gpu::Backend::BrowserWebGpu || gpu.is_lost() {
         return false;
     }
+    gpu.device.release_caches();
     let profile = gpu.web_canvas_profile();
     let format_override = match profile.format_override {
         Some(rune_gpu::TextureFormat::Bgra8Unorm) => Some("bgra8unorm"),
@@ -202,12 +210,26 @@ fn stash_handoff(gpu: &crate::render::Gpu, owned_canvas: Option<&web_sys::HtmlCa
         owned_canvas,
         format_override,
         profile.allow_copy_usage,
+        profile.allow_sampling,
     )
+}
+
+/// Lets go of a WebGPU device an earlier module parked, which the WebGL2 module cannot draw with.
+#[cfg(feature = "webgl")]
+pub(super) fn take_handoff_for_app(_: &mut super::app::PendingApp, _: bool) -> (Option<web_sys::HtmlCanvasElement>, bool) {
+    let entry = take_dev_gpu();
+    if entry.is_object() {
+        let get = |key: &str| js_sys::Reflect::get(&entry, &JsValue::from_str(key)).unwrap_or(JsValue::UNDEFINED);
+        destroy_js_device(&get("device"));
+        if let Ok(c) = get("canvas").dyn_into::<web_sys::HtmlCanvasElement>() { c.remove(); }
+    }
+    (None, false)
 }
 
 /// Claims a parked WebGPU adapter/device and optional Rune-owned `<canvas>` left by the previous
 /// `--dev --watch` module instance. Sets `app.gpu` when compatible and returns
 /// `(reused_owned_canvas, adopted_from_handoff)`.
+#[cfg(not(feature = "webgl"))]
 pub(super) fn take_handoff_for_app(
     app: &mut super::app::PendingApp,
     has_host_canvas: bool,
@@ -255,11 +277,12 @@ pub(super) fn take_handoff_for_app(
         _ => None,
     });
     let allow_copy_usage = get("allowCopyUsage").as_bool().unwrap_or(true);
+    let allow_sampling = get("allowSampling").as_bool().unwrap_or(false);
     let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = rune_gpu::Backends::BROWSER_WEBGPU;
     let instance = rune_gpu::Instance::new(descriptor);
     let gpu = crate::render::Gpu::from_device(instance, adapter, device, queue);
-    gpu.set_web_canvas_profile(super::web_math::WebGpuCanvasProfile { format_override, allow_copy_usage });
+    gpu.set_web_canvas_profile(super::web_math::WebGpuCanvasProfile { format_override, allow_copy_usage, allow_sampling });
     app.gpu = Some(gpu);
     let reused_canvas = match parked_canvas {
         Some(c) if !has_host_canvas && c.is_connected() => {
@@ -317,7 +340,6 @@ pub(super) fn stash_and_close(browser: &mut super::Browser) -> bool {
             && !shared.gpu.is_lost()
             && shared.gpu.adapter.get_info().backend == rune_gpu::Backend::BrowserWebGpu
         {
-            shared.gpu.device.release_caches();
             stashed = stash_handoff(&shared.gpu, owned_canvas.as_ref());
         }
         if !stashed {

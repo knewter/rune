@@ -169,7 +169,7 @@ fn take_parent_cold_with_scroll_err(ctx: &ColdMut<'_>, h: &mut Inh, old_cold: u3
         (expected.scroll_dy_err, expected.scroll_rigid_err) = (dy_err, rigid_err);
         if ctx.plan.snap_shift_int_delta != 0 { expected.snap_shift_int = expected.snap_shift_int.saturating_sub(ctx.plan.snap_shift_int_delta); }
         expected.group_rect = new.group_rect;
-        apply_uniform_cold_fields(&mut expected, ctx.plan, f.rigid_glide_changed, f.new_rigid);
+        apply_uniform_cold_fields(&mut expected, ctx.plan, f.rigid_glide_changed, f.new_rigid, f.new_anchors);
         debug_assert!(new.eq_sans_clip_spill(&expected), "paint shift: a node shares its parent's cold state for old_cold={old_cold}");
     }
     *h = shifted;

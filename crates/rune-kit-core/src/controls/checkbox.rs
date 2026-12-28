@@ -213,7 +213,7 @@ impl Checkbox {
             if has_visible_text { r.center_y() } else { r.center() }
         } else {
             let r = row().center_y();
-            if has_visible_text { r } else { r.hit_slop(((24.0 - cb.size) * 0.5).max(0.0)) }
+            if has_visible_text { r } else { r.hit_slop(((24.0 - cb.size - 2.0 * RING_ROOM) * 0.5).max(0.0)) }
         };
         if self.wrap != LabelWrap::None {
             root = root.shrink();
