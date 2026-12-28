@@ -127,8 +127,7 @@ Upstream ships its shaders compiled for each GPU API, so a fork that edits one h
 again. The merge of 22 December 2026 edited the glass shaders (`backdrop_blur.wgsl`,
 `backdrop_composite.wgsl` and the filtered composite).
 
-- [ ] **Metal**. Done 26 December 2026 on Xcode 26.6; the merge of 28 December took upstream's
-  libraries, so it has to be done again. After any later change to a built-in shader: on a
+- [x] **Metal**. Done 28 December 2026 on Xcode 26.6, for the merge of that day. After any later change to a built-in shader: on a
   Mac, run `scripts/precompile-metal-shaders.sh --builtin-only`, put the values the test prints into
   `METAL` (`crates/rune-render-fx/src/shader_archives.rs`), and rerun
   `precompiled_builtin_and_windfoil_metallibs_match_rune_wgsl` and
