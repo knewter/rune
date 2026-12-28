@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use rune::{Color, LineCap, Shape};
+use crate::compat::{Color, LineCap, Shape};
 
 use super::parts::{Kind, Names, Part};
 use super::{Canvas, Op, dist, lerp, rounded_rect};
@@ -158,6 +158,7 @@ impl Canvas {
                     width,
                     cap,
                     color,
+                    dash,
                 } if *color == line => {
                     if !closed {
                         path.extend_from_slice(points);
@@ -168,6 +169,7 @@ impl Canvas {
                         width: width + 0.5,
                         cap: *cap,
                         color: lit,
+                        dash: *dash,
                     }
                 }
                 op => op.clone(),
@@ -189,6 +191,7 @@ impl Canvas {
                 width: 1.0,
                 cap: LineCap::Round,
                 color: lit,
+                dash: None,
             });
         }
         let part = self.current_part();
@@ -314,6 +317,7 @@ impl Canvas {
             width: 1.0,
             cap: LineCap::Round,
             color: lit,
+            dash: None,
         };
         for v in (0..regions).filter(|&v| drawn(v)) {
             let trace_indices = &by_node[v];
@@ -691,6 +695,6 @@ pub(crate) fn cut_away(mut hits: Vec<[f32; 4]>, nodes: &[[f32; 4]]) -> Vec<[f32;
     hits
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ui"))]
 #[path = "hover_tests.rs"]
 mod tests;

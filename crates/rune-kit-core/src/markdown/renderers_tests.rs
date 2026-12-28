@@ -509,6 +509,7 @@ fn packed_memo_digest_changes_for_every_field_and_defers_view_doc_hash() {
     flip("scroll_wide", |m| m.scroll_wide = !m.scroll_wide);
     flip("wrap_code", |m| m.wrap_code = !m.wrap_code);
     flip("wrap_anywhere", |m| m.wrap_anywhere = !m.wrap_anywhere);
+    flip("word_break", |m| m.word_break = rune::WordBreak::KeepHangul);
     flip("justify", |m| m.justify = !m.justify);
     flip("windowed", |m| m.windowed = !m.windowed);
     push("settled_greedy_tail", digest_of(&base_md, &style, 5, src_d, false, None, None, true, 0));
@@ -518,6 +519,10 @@ fn packed_memo_digest_changes_for_every_field_and_defers_view_doc_hash() {
     flip("dialect.hard_breaks", |m| m.dialect.hard_breaks = !m.dialect.hard_breaks);
     flip("dialect.html_as_text", |m| m.dialect.html_as_text = !m.dialect.html_as_text);
     flip("dialect.math_allow_suffix", |m| m.dialect.math_allow_suffix = !m.dialect.math_allow_suffix);
+    flip("dialect.html_breaks", |m| m.dialect.html_breaks = !m.dialect.html_breaks);
+    flip("dialect.alerts", |m| m.dialect.alerts = !m.dialect.alerts);
+    flip("dialect.details", |m| m.dialect.details = !m.dialect.details);
+    flip("dialect.footnotes", |m| m.dialect.footnotes = !m.dialect.footnotes);
 
     flip("reveal_unit", |m| m.reveal_unit = rune::RevealUnit::Grapheme);
     flip("missing_image.alt", |m| m.missing_image = MissingImage::AltText);
@@ -530,6 +535,7 @@ fn packed_memo_digest_changes_for_every_field_and_defers_view_doc_hash() {
     flip("heading_offset.1", |m| m.heading_level_offset = 1);
     flip("heading_offset.128", |m| m.heading_level_offset = 0x80);
     flip("heading_offset.255", |m| m.heading_level_offset = 0xff);
+    flip("preserve_list_numbers", |m| m.preserve_list_numbers = true);
 
     push("src_len", digest_of(&base_md, &style, 6, src_d, false, None, None, false, 0));
     push("src_digest.0", digest_of(&base_md, &style, 5, (src_d.0 ^ 1, src_d.1), false, None, None, false, 0));
@@ -580,6 +586,26 @@ fn packed_memo_digest_changes_for_every_field_and_defers_view_doc_hash() {
     flip("link_favicon", |m| {
         m.link_favicon = Some((Rc::new(|_| None), TypeId::of::<i8>()));
         m.link_keys.link_favicon = Some(1);
+    });
+    flip("link_mark", |m| {
+        m.link_mark = Some((Rc::new(|_| None), TypeId::of::<i32>()));
+        m.link_keys.link_mark = Some(1);
+    });
+    flip("on_visible_blocks.1", |m| {
+        m.on_visible_blocks = Some(VisibleBlocksWire {
+            handler: rune::VisibleRowsHandler::any(|_| false),
+            type_id: TypeId::of::<i16>(),
+            captures: false,
+        });
+        m.on_visible_blocks_key = Some(1);
+    });
+    flip("on_visible_blocks.2", |m| {
+        m.on_visible_blocks = Some(VisibleBlocksWire {
+            handler: rune::VisibleRowsHandler::any(|_| false),
+            type_id: TypeId::of::<i16>(),
+            captures: false,
+        });
+        m.on_visible_blocks_key = Some(2);
     });
 
     // Deferred view_doc_id matches the original hash and preserves per-pass sibling ordinals.

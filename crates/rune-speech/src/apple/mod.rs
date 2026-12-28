@@ -3,6 +3,8 @@
 #![allow(unsafe_code)]
 
 mod delegate;
+#[cfg(target_os = "ios")]
+mod session;
 
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -15,6 +17,7 @@ use crate::model::{
     SpeechError, SpeechOptions, SpeechVoice, SpeechVoiceQuality, UtteranceId,
 };
 use crate::utf16::Utf16Map;
+use crate::voice_catalog::VoiceCatalog;
 
 /// `AVSpeechBoundaryImmediate = 0`.
 const AV_SPEECH_BOUNDARY_IMMEDIATE: isize = 0;
@@ -57,7 +60,9 @@ struct SynthSlot {
 pub(crate) struct AppleBackend {
     slot: Arc<SynthSlot>,
     sink: SpeechSink,
-    voices: Arc<Mutex<Arc<[SpeechVoice]>>>,
+    voices: Arc<VoiceCatalog>,
+    #[cfg(target_os = "ios")]
+    session: Arc<session::IosSessionController>,
     available: bool,
 }
 
@@ -70,27 +75,57 @@ impl AppleBackend {
             delegate_ptr: AtomicUsize::new(0),
             shut_down: AtomicBool::new(false),
         });
-        let voices = Arc::new(Mutex::new(Arc::from([])));
+        let voices = Arc::new(VoiceCatalog::new(!available));
 
         if available {
             let init_slot = slot.clone();
             let init_sink = sink.clone();
-            let init_voices = voices.clone();
-            let notify_on_init = !is_main_thread();
             run_on_main_or_inline(move || {
                 if init_slot.shut_down.load(Ordering::Acquire) {
                     return;
                 }
                 let _synth = ensure_synth_on_main(&init_slot, &init_sink);
-                let list = enumerate_voices_on_main();
-                *init_voices.lock().unwrap_or_else(|e| e.into_inner()) = list;
-                if notify_on_init && !init_slot.shut_down.load(Ordering::Acquire) {
-                    init_sink.on_voices_changed();
+            });
+            schedule_voice_load(&voices, &slot, &sink);
+        }
+
+        #[cfg(target_os = "ios")]
+        let session = Arc::new(session::IosSessionController::new());
+        #[cfg(target_os = "ios")]
+        if available {
+            let int_slot = slot.clone();
+            let int_sink = sink.clone();
+            let int_session = session.clone();
+            session.install_interruption_observer(move || {
+                if int_slot.shut_down.load(Ordering::Acquire) {
+                    return;
                 }
+                int_sink.on_interrupted();
+                int_session.release();
+                let slot = int_slot.clone();
+                run_on_main_or_inline(move || {
+                    let pair = slot.pair.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let Some(pair) = pair else {
+                        return;
+                    };
+                    autoreleasepool(|| {
+                        // SAFETY: Running on the main thread; `pair.synth` is a live `AVSpeechSynthesizer`.
+                        let _: BOOL = unsafe {
+                            msg_send![&*pair.synth, pauseSpeakingAtBoundary: AV_SPEECH_BOUNDARY_IMMEDIATE]
+                        };
+                    });
+                });
             });
         }
 
-        Arc::new(Self { slot, sink, voices, available })
+        Arc::new(Self {
+            slot,
+            sink,
+            voices,
+            #[cfg(target_os = "ios")]
+            session,
+            available,
+        })
     }
 }
 
@@ -100,26 +135,18 @@ impl SpeechBackend for AppleBackend {
     }
 
     fn voices(&self) -> Arc<[SpeechVoice]> {
-        self.voices.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.voices.voices()
+    }
+
+    fn voices_loaded(&self) -> bool {
+        self.voices.is_loaded()
     }
 
     fn refresh_voices(&self) {
         if !self.available {
             return;
         }
-        let slot = self.slot.clone();
-        let voices = self.voices.clone();
-        let sink = self.sink.clone();
-        run_on_main_or_inline(move || {
-            if slot.shut_down.load(Ordering::Acquire) {
-                return;
-            }
-            let refreshed = enumerate_voices_on_main();
-            *voices.lock().unwrap_or_else(|e| e.into_inner()) = refreshed;
-            if !slot.shut_down.load(Ordering::Acquire) {
-                sink.on_voices_changed();
-            }
-        });
+        schedule_voice_load(&self.voices, &self.slot, &self.sink);
     }
 
     fn speak_utterance(
@@ -137,6 +164,32 @@ impl SpeechBackend for AppleBackend {
         let sink = self.sink.clone();
         let text_owned = text.to_owned();
         let opts = options.clone();
+        #[cfg(target_os = "ios")]
+        {
+            let session = self.session.clone();
+            let policy = opts.audio_session_policy();
+            self.session.acquire_then(policy, move |token| {
+                if slot.shut_down.load(Ordering::Acquire) || !session.is_current(token) {
+                    return;
+                }
+                run_on_main_or_inline(move || {
+                    if slot.shut_down.load(Ordering::Acquire) || !session.is_current(token) {
+                        return;
+                    }
+                    let Some(pair) = ensure_synth_on_main(&slot, &sink) else {
+                        sink.on_failed(
+                            id,
+                            SpeechError::Unavailable("AVSpeechSynthesizer initialization failed".into()),
+                        );
+                        return;
+                    };
+                    if let Err(err) = speak_on_synth(&pair, id, &text_owned, &opts) {
+                        sink.on_failed(id, err);
+                    }
+                });
+            });
+        }
+        #[cfg(not(target_os = "ios"))]
         run_on_main_or_inline(move || {
             if slot.shut_down.load(Ordering::Acquire) {
                 return;
@@ -174,6 +227,8 @@ impl SpeechBackend for AppleBackend {
                 };
             });
         });
+        #[cfg(target_os = "ios")]
+        self.session.release();
         Ok(())
     }
 
@@ -184,6 +239,29 @@ impl SpeechBackend for AppleBackend {
             ));
         }
         let slot = self.slot.clone();
+        #[cfg(target_os = "ios")]
+        {
+            let session = self.session.clone();
+            self.session.reacquire_then(move |token| {
+                if slot.shut_down.load(Ordering::Acquire) || !session.is_current(token) {
+                    return;
+                }
+                run_on_main_or_inline(move || {
+                    if slot.shut_down.load(Ordering::Acquire) || !session.is_current(token) {
+                        return;
+                    }
+                    let pair = slot.pair.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let Some(pair) = pair else {
+                        return;
+                    };
+                    autoreleasepool(|| {
+                        // SAFETY: Running on the main thread; `pair.synth` is a live `AVSpeechSynthesizer`.
+                        let _: BOOL = unsafe { msg_send![&*pair.synth, continueSpeaking] };
+                    });
+                });
+            });
+        }
+        #[cfg(not(target_os = "ios"))]
         run_on_main_or_inline(move || {
             let pair = slot.pair.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let Some(pair) = pair else {
@@ -201,6 +279,8 @@ impl SpeechBackend for AppleBackend {
         if !self.available {
             return;
         }
+        #[cfg(target_os = "ios")]
+        self.session.release();
         let slot = self.slot.clone();
         run_on_main_or_inline(move || {
             let pair = slot.pair.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -217,8 +297,16 @@ impl SpeechBackend for AppleBackend {
         });
     }
 
+    fn on_idle(&self) {
+        #[cfg(target_os = "ios")]
+        self.session.release();
+    }
+
     fn shutdown(&self) {
         self.slot.shut_down.store(true, Ordering::Release);
+        self.voices.shutdown();
+        #[cfg(target_os = "ios")]
+        self.session.shutdown();
         let dptr = self.slot.delegate_ptr.swap(0, Ordering::AcqRel);
         if dptr != 0 {
             delegate::unregister_delegate(dptr);
@@ -372,8 +460,26 @@ fn speak_on_synth(
     })
 }
 
-fn enumerate_voices_on_main() -> Arc<[SpeechVoice]> {
-    debug_assert!(is_main_thread());
+fn schedule_voice_load(
+    voices: &Arc<VoiceCatalog>,
+    slot: &Arc<SynthSlot>,
+    sink: &SpeechSink,
+) {
+    let slot = slot.clone();
+    let sink = sink.clone();
+    voices.request_load(enumerate_voices, move || {
+        if !slot.shut_down.load(Ordering::Acquire) {
+            sink.on_voices_changed();
+        }
+    });
+}
+
+/// Enumerates installed `AVSpeechSynthesisVoice` entries on a background thread.
+///
+/// `AVSpeechSynthesisVoice` is `NS_SWIFT_SENDABLE` and this function never touches
+/// `AVSpeechSynthesizer` or `AVSpeechUtterance`; all returned Objective-C objects stay
+/// confined to the local autorelease pool and only owned Rust strings leave it.
+fn enumerate_voices() -> Arc<[SpeechVoice]> {
     autoreleasepool(|| {
         let Some(voice_cls) = lookup_class(c"AVSpeechSynthesisVoice") else {
             return Arc::from([]);
@@ -489,6 +595,29 @@ mod tests {
         let id2 = speech.speak("teardown check", &silent);
         assert_eq!(speech.active_utterance(), Some(id2));
         drop(speech);
+    }
+
+    #[test]
+    fn macos_voices_load_off_main_thread() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(4);
+        let speech = Speech::with_waker(Arc::new(move || {
+            let _ok = tx.try_send(()).is_ok();
+        }));
+        assert!(speech.is_available());
+        let deadline = std::time::Duration::from_secs(10);
+        let start = rune_core::time::now();
+        loop {
+            if speech.take_events().contains(&SpeechEvent::VoicesChanged) {
+                break;
+            }
+            let remaining = deadline.saturating_sub(start.elapsed());
+            assert!(!remaining.is_zero(), "timed out waiting for background voice listing");
+            let _ok = rx.recv_timeout(remaining).is_ok();
+        }
+        assert!(speech.voices_loaded());
+        for v in speech.voices().iter() {
+            assert!(!v.id.is_empty() || !v.name.is_empty());
+        }
     }
 
     #[test]

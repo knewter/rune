@@ -79,19 +79,19 @@ pub fn prewarm_gpu_on(backend: crate::GpuBackend) {
     let _ = changed;
 }
 
-/// Sets the startup GPU suballocation policy for wgpu devices created from now on, process-wide.
+/// Sets the startup GPU memory suballocation policy for devices created from now on, process-wide.
 ///
 /// Call this before [`prewarm_gpu`], [`crate::warm_gpu`], [`crate::warm_gpu_cache`], or
 /// [`crate::App::run`] (or use [`crate::App::gpu_memory_policy`]). When the effective policy
 /// changes while a prewarmed or parked GPU is already in flight or waiting, that cached device
 /// is restarted (macOS) or discarded (Windows/Linux) so the next window or overlay creates its
-/// device under the new policy.
+/// device under the new policy. Does not affect devices that are already live.
 ///
-/// Honored by wgpu's D3D12 (Windows) and Vulkan (Linux) suballocators; ignored by Rune's native
-/// Metal backend, wgpu's Metal backend, and browser backends (WebGPU and WebGL2). Does not
-/// affect devices that are already live. In [`crate::GpuMemoryPolicy::Manual`], `block_size`
-/// bounds suballocator block sizes rather than resource sizes: larger textures and buffers
-/// still succeed via dedicated allocations.
+/// None of Rune's current GPU backends read `DeviceDescriptor::memory_hints`, so this currently
+/// has no effect on allocator block sizes: DX12 (Windows) uses fixed `4 MiB` placed `DEFAULT`
+/// heaps, Vulkan (Linux/Android) uses fixed `4 MiB` TLSF slabs under `256 KiB` with dedicated
+/// allocations at or above `256 KiB`, and Metal, WebGPU, WebGL2, and Noop ignore it. See
+/// [`crate::GpuMemoryPolicy`] for full per-backend details.
 ///
 /// # Example
 ///
@@ -402,6 +402,15 @@ fn invalidate_prewarm_for_pipeline_cache() {
 /// `RUNE_PIPELINE_CACHE`), changing the flag restarts or discards any prewarmed or parked GPU
 /// built under the previous setting; live devices keep their current cache state. Ignored on
 /// backends without `wgpu::Features::PIPELINE_CACHE` (such as WARP) and the web.
+///
+/// On desktop targets (Linux, macOS, Windows), set `RUNE_PIPELINE_CACHE_DIR` to an absolute path
+/// to override the cache directory (for example, to ship a prebuilt cache in an appliance image),
+/// and set `RUNE_PIPELINE_CACHE_APP_ID` to a stable non-empty identifier to decouple the cache key
+/// from the canonicalized executable path. Cache files remain keyed on adapter/driver IDs,
+/// `pipeline_cache_uuid`, pointer width, crate version, and shader fingerprints. On Raspberry Pi 4
+/// / CM4 (`V3D 4.x`), Rune starts on the `Classic` shader and skips eager background pinned
+/// Vulkan pipeline builds; set `V3D_DEBUG=opt_compile_time` when generating a cold Mesa V3DV cache
+/// and ship `MESA_SHADER_CACHE_DIR` alongside `RUNE_PIPELINE_CACHE_DIR`.
 ///
 /// # Example
 ///

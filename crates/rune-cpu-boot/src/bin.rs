@@ -98,6 +98,8 @@ struct OpenLayer {
     limit: [f32; 4],
     cache: bool,
     turn: Option<([f32; 2], [f32; 2])>,
+    xform: Option<rune_paint::LayerTransform>,
+    fx_pad: [f32; 4],
     free: bool,
     frame: [f32; 4],
     sp_off: [f32; 2],
@@ -145,6 +147,8 @@ pub struct Layer {
     pub cache_ref: Option<CacheRef>,
     /// Whether this isolated `Show::Render` layer contains a `Kind::Effect` when `scene.cpu_effects`.
     pub cpu_effect: bool,
+    /// Composite dithering requirement accumulated from this layer's contents.
+    pub dither: rune_paint::dither::LayerDither,
 }
 
 /// A layer turned a multiple of 90° (`Instance::turned`).
@@ -158,8 +162,11 @@ pub struct Turn {
     pub target: [i32; 4],
     /// Window-space `SpatialNode::offset` applied when compositing this offscreen layer.
     pub(crate) offset: [f32; 2],
-    /// `true` when prerendered solely for a non-zero spatial offset (`border[1] == 0.0`).
+    /// `true` when prerendered solely for a non-zero spatial offset or software layer effect.
     pub(crate) unrotated: bool,
+    /// General transform (non-90° rotation, 2×3 affine, or 3×3 perspective) when `software_effects`
+    /// is enabled.
+    pub(crate) xform: Option<rune_paint::LayerTransform>,
 }
 
 /// `Renderer::prepare_layers`' planning walk, for the layers this painter draws (no blur, turns
@@ -183,31 +190,36 @@ fn plan_layers_into(
     plans: &mut Vec<Layer>, scope: &mut FxHashMap<u32, u32>, open: &mut Vec<OpenLayer>,
 ) {
     let mut marks = Vec::new();
-    plan_layers_inner(instances, &[SpatialNode::IDENTITY], viewport, plans, open, &mut marks);
+    plan_layers_inner(instances, &[SpatialNode::IDENTITY], viewport, crate::software_fx::SoftwareFx::default(), 0, plans, open, &mut marks);
     scope.clear();
     scope.extend(marks);
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn plan_layers_inner(
     instances: &[Instance], spatial_nodes: &[SpatialNode], viewport: (u32, u32),
+    sw_fx: crate::software_fx::SoftwareFx<'_>, root_offset: u32,
     plans: &mut Vec<Layer>, open: &mut Vec<OpenLayer>, marks: &mut Vec<(u32, u32)>,
 ) {
     plans.clear();
     open.clear();
     marks.clear();
-    let mut state = cold::PlanState { spatial_nodes, viewport, plans, open, marks };
+    let mut state = cold::PlanState { spatial_nodes, viewport, sw_fx, root_offset, plans, open, marks };
     for (index, i) in instances.iter().enumerate() {
         match i.kind() {
             Some(Kind::Layer) => cold::open_layer(&mut state, index, i),
             Some(Kind::LayerEnd) => cold::close_layer(&mut state, index),
-            _ => if let Some(o) = state.open.last_mut() && !o.cache {
-                let (x0, y0, x1, y1) = if i.spatial_id() != 0 {
-                    bounds::spatial_layer_bounds(state.spatial_nodes, i)
-                } else {
-                    i.layer_bounds_non_scope()
-                };
-                cold::union_edges(&mut o.edges, x0, y0, x1, y1);
+            _ => if let Some(o) = state.open.last_mut() {
+                state.plans[o.at].dither = state.plans[o.at].dither.union(rune_paint::dither::LayerDither::of_instance(i));
+                if !o.cache {
+                    let (x0, y0, x1, y1) = if i.spatial_id() != 0 {
+                        bounds::spatial_layer_bounds(state.spatial_nodes, i)
+                    } else {
+                        i.layer_bounds_non_scope()
+                    };
+                    cold::union_edges(&mut o.edges, x0, y0, x1, y1);
+                }
             },
         }
     }
@@ -275,7 +287,7 @@ impl Bins {
         let tiles = (cols * rows) as usize;
         self.cols = cols;
         self.rows = rows;
-        plan_layers_inner(scene.instances, scene.spatial_nodes, (w, h), &mut self.layers, &mut scratch.open, &mut self.scope.0);
+        plan_layers_inner(scene.instances, scene.spatial_nodes, (w, h), scene.sw_fx, scene.root_index_offset, &mut self.layers, &mut scratch.open, &mut self.scope.0);
         if scene.has_active_spatial_nodes() {
             self.inline_cutouts.clear();
         } else {

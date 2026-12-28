@@ -622,17 +622,22 @@ export async function pngBytes(blob, max) {
 // is to go on. Browsers without `navigator.userActivation` say true.
 export function openLink(url) {
     const parsed = new URL(url);
-    if (!['https:', 'http:', 'mailto:'].includes(parsed.protocol)) throw new Error('Unsupported link scheme.');
+    if (!['https:', 'http:', 'mailto:', 'tel:', 'sms:'].includes(parsed.protocol)) throw new Error('Unsupported link scheme.');
     const activation = navigator.userActivation;
     const active = !activation || activation.isActive;
-    window.open(parsed.href, '_blank', 'noopener,noreferrer');
+    if (parsed.protocol === 'tel:' || parsed.protocol === 'sms:') {
+        // Hand off in place so mobile browsers do not leave a blank tab behind.
+        location.assign(parsed.href);
+    } else {
+        window.open(parsed.href, '_blank', 'noopener,noreferrer');
+    }
     return active;
 }
 
 // `url` resolved against the page, and whether it stays on the page's origin.
 export function resolveLink(url) {
     const parsed = new URL(url, document.baseURI);
-    if (!['https:', 'http:', 'mailto:'].includes(parsed.protocol)) throw new Error('Unsupported link scheme.');
+    if (!['https:', 'http:', 'mailto:', 'tel:', 'sms:'].includes(parsed.protocol)) throw new Error('Unsupported link scheme.');
     return [parsed.href, parsed.origin === location.origin];
 }
 
@@ -2353,7 +2358,7 @@ function fontFaceKey(family, bytes, weight, style) {
 }
 
 // One face of an app font as the page's own, so the semantic mirror's text sets in it.
-export function addFontFace(family, bytes, weight, style) {
+export function addFontFace(family, bytes, weight, style, notify = false) {
     const fonts = globalThis.document?.fonts;
     if (typeof FontFace !== 'function' || !fonts) return;
     const key = ownedFontFaceKeys ? fontFaceKey(family, bytes, weight, style) : null;
@@ -2361,7 +2366,7 @@ export function addFontFace(family, bytes, weight, style) {
     const existing = byKey?.get(key);
     if (existing && (typeof fonts.has !== 'function' || fonts.has(existing))) return;
     const face = new FontFace(family, bytes.slice(), { weight, style });
-    ownedFontFaces?.add(face);
+    if (!notify) ownedFontFaces?.add(face);
     if (key) {
         if (!byKey) { byKey = new Map(); ownedFontFaceKeys.set(fonts, byKey); }
         byKey.set(key, face);
@@ -2379,6 +2384,38 @@ export function addFontFace(family, bytes, weight, style) {
     });
 }
 
+
+// Registers a CSS `FontFace` backed by `url(...)` in `document.fonts` without fetching or decoding
+// font bytes in Wasm (`App::css_font_url` and `web-platform-text`). Intentionally omitted from
+// `ownedFontFaces` so `watchDocumentFonts` notifies Rune once the browser finishes loading it.
+export function addFontFaceUrl(family, url, weight, style) {
+    const fonts = globalThis.document?.fonts;
+    if (typeof FontFace !== 'function' || !fonts || !family || !url) return;
+    const key = ownedFontFaceKeys ? `url\0${family}\0${weight ?? ''}\0${style ?? ''}\0${url}` : null;
+    let byKey = key ? ownedFontFaceKeys.get(fonts) : null;
+    const existing = byKey?.get(key);
+    if (existing && (typeof fonts.has !== 'function' || fonts.has(existing))) return;
+    const escaped = String(url).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    const descriptors = {};
+    if (weight) descriptors.weight = weight;
+    if (style) descriptors.style = style;
+    const face = new FontFace(family, `url("${escaped}")`, descriptors);
+    if (key) {
+        if (!byKey) { byKey = new Map(); ownedFontFaceKeys.set(fonts, byKey); }
+        byKey.set(key, face);
+    }
+    fonts.add(face);
+    face.load().then(() => {
+        const hooks = globalThis[FONT_LOAD_HOOKS];
+        if (!hooks) return;
+        for (const fn of hooks) {
+            try { fn(); } catch {}
+        }
+    }, () => {
+        if (byKey?.get(key) === face) byKey.delete(key);
+        if (typeof fonts.delete === 'function') fonts.delete(face);
+    });
+}
 // Watches `document.fonts` for external host-page CSS `@font-face` completions (skipping faces
 // added by Rune's own `addFontFace`) so browser/system fallback text updates when page web fonts
 // finish loading. Returns a dispose function.

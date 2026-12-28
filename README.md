@@ -42,7 +42,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 
 ## Use it with your agent
 
-Give your coding agent this repo. Have it start from [`examples/hello`](examples/hello), the [examples index](examples/README.md), and [`crates/rune/README.md`](crates/rune/README.md), then check its own work headlessly by rendering PNGs and inspecting the element tree.
+Give your coding agent this repo (or load [`skills/rune/SKILL.md`](skills/rune/SKILL.md)). Have it start from [`examples/hello`](examples/hello), the [examples index](examples/README.md), and [`crates/rune/README.md`](crates/rune/README.md), then check its own work headlessly by rendering PNGs and inspecting the element tree.
 
 > Build me a <thing> with Rune (github.com/anomalyco/rune). Start from examples/hello and check your work headlessly.
 
@@ -72,11 +72,12 @@ Install [MSYS2](https://www.msys2.org), run `pacman -S mingw-w64-ucrt-x86_64-bin
 ### Development builds on crates.io
 
 Pinning a `dev` git revision above remains the supported way to use Rune. Maintainers stage, verify,
-and publish 30-crate `0.0.0-dev.N` development snapshots under `rune-ui` (with `[lib] name = "rune"`,
-eighteen `rune-ui-*` internal crates, five vendored forks, and six public companion crates:
+and publish 74-crate `0.0.0-dev.N` development snapshots under `rune-ui` (with `[lib] name = "rune"`,
+65 `rune-ui-*` internal crates, zero vendored forks, and 8 public companion crates:
 `rune-ui-register` / `rune_register`, `rune-ui-highlights` / `rune_highlights`,
 `rune-ui-headless` / `rune_headless`, `rune-ui-mermaid` / `rune_mermaid`,
-`rune-ui-kit-core` / `rune_kit_core`, and `rune-ui-kit` / `rune_kit`) using
+`rune-ui-kit-core` / `rune_kit_core`, `rune-ui-kit` / `rune_kit`,
+`rune-ui-i18n` / `rune_i18n`, and `rune-ui-notify` / `rune_notify`) using
 `scripts/publish-crates.sh --version <ver> --rev <rev>` (dry run by default; `--publish --wait`
 uploads in dependency order without modifying committed manifests). Consumers of `rune-ui` and its companion crates need no `[patch.crates-io]` entries.
 
@@ -94,7 +95,7 @@ rune bundle
 
 See [`crates/rune-cli/README.md`](crates/rune-cli/README.md) for `rune new`, `rune dev`, `rune bundle`, `rune check`, `rune doctor`, and `rune.toml` / `[package.metadata.rune.*]` options.
 
-[Docs](crates/rune/README.md) · [Migrating from React](REACT.md) · [Moving from Electron](ELECTRON.md) · [CLI](crates/rune-cli/README.md) · [Components](crates/rune-kit/README.md) · [Live Component Gallery](https://anoma.ly/rune/components/) · [Examples](examples) · [Changelog](CHANGELOG.md)
+[Docs](crates/rune/README.md) · [API Index](docs/api-index.md) · [Architecture](ARCHITECTURE.md) · [Components](crates/rune-kit/README.md) · [Component Gallery](examples/kit-gallery) · [CLI](crates/rune-cli/README.md) · [Web](WEB.md) · [iOS](IOS.md) · [Android](ANDROID.md) · [Migrating from React](REACT.md) · [Moving from Electron](ELECTRON.md) · [Examples](examples) · [Changelog](CHANGELOG.md)
 
 ## Contributing
 

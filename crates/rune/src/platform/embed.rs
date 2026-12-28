@@ -132,6 +132,7 @@ struct LayerHostCore {
     gpu: Arc<Gpu>,
     surface: Option<AttachedSurface>,
     renderer: Renderer,
+    subtree_readbacks: crate::render::subtree_readback::SubtreeReadbackQueue,
     damage: EmbedDamage,
     clock: FrameClock,
     suspended: bool,
@@ -240,6 +241,7 @@ impl LayerHostCore {
             gpu,
             surface: Some(AttachedSurface { surface, config, pending_resize_px: None, #[cfg(target_vendor = "apple")] copy_src: Default::default(), #[cfg(target_vendor = "apple")] layer }),
             renderer,
+            subtree_readbacks: Default::default(),
             damage: EmbedDamage::default(),
             clock: FrameClock::new(now),
             suspended: vp.suspended,
@@ -308,6 +310,7 @@ impl LayerHostCore {
     fn configure_runtime(&mut self, rt: &mut RuntimeCore, now: Instant) {
         rt.set_os_drag(false);
         rt.set_pointer_lock_supported(false);
+        rt.set_subtree_capture_hosted(true);
         rt.set_outline_gliding(self.gpu.outline_gliding());
         rt.set_transparent(self.transparent);
         if self.transparent {
@@ -327,7 +330,7 @@ impl LayerHostCore {
             crate::window::rebuild_renderer_core(&self.gpu.device, &mut self.renderer, target_format, rt);
         } else if !self.reblend(rt, &mut || {}) {
             let msg = "embedded layer surface could not follow the runtime's blend mode";
-            eprintln!("rune: {msg}");
+            rune_core::eprintln_lossy!("rune: {msg}");
             rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Degraded, rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback, rt.window_key(), msg);
         }
     }
@@ -498,7 +501,7 @@ impl LayerHostCore {
     }
 
     fn emit_configure_failed(rt: &RuntimeCore, msg: &str) {
-        eprintln!("rune: {msg}");
+        rune_core::eprintln_lossy!("rune: {msg}");
         rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Error, rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed, rt.window_key(), msg);
     }
 
@@ -716,8 +719,7 @@ pub struct LayerHost<S: 'static> {
     compositor: Option<Box<dyn Compositor<S>>>,
     clipboard: Option<crate::clipboard::Client>,
     frame_capture: crate::frame::capture::CaptureClient,
-    observability: crate::frame::stage::HostObservability,
-    stage_seq: u64,
+    observability: embed_frame::EmbedObservability,
     wake: Waker,
     rt: Box<Runtime<S>>,
 }
@@ -867,7 +869,7 @@ impl<S: 'static> LayerHost<S> {
         obs: crate::frame::stage::WindowObservability,
         window: Option<&str>,
     ) {
-        self.observability = crate::frame::stage::new_host_observability(obs, window);
+        self.observability.set(obs, window);
     }
 
     pub(crate) fn enable_system_clipboard(&mut self) {
@@ -1019,7 +1021,11 @@ impl<S: 'static> LayerHost<S> {
             self.flush_clipboard();
             return FrameSummary { animating: true, ..FrameSummary::default() };
         }
-        let out = embed_frame::run_embed_frame_at(self, target);
+        { let c = &mut *self.core; _ = embed_frame::subtree::poll(self.rt.core_mut(), &mut c.subtree_readbacks, Some(&c.gpu)); }
+        let obs = self.observability.begin(self.suspended());
+        let mut out = embed_frame::run_embed_frame_in_scope(self, target);
+        self.observability.finish(obs, &out, target, self.rt.core());
+        { let can_submit = !self.suspended(); let c = &mut *self.core; embed_frame::subtree::after_frame(self.rt.core_mut(), &mut c.subtree_readbacks, &c.gpu, &mut c.renderer, &self.wake, can_submit, &mut out.animating); }
         self.flush_clipboard();
         out
     }
@@ -1044,14 +1050,6 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
     #[cfg(target_vendor = "apple")]
     fn steps_before_acquire(&self) -> bool {
         self.core.gpu.backend() == rune_gpu::Backend::Metal && !self.core.gpu.is_lost()
-    }
-    fn scope_frame_stages(&mut self) -> crate::frame::stage::StageScopeGuard {
-        let seq = (!self.suspended() && self.observability.wants_stages()).then(|| {
-            let seq = self.stage_seq;
-            self.stage_seq = self.stage_seq.wrapping_add(1);
-            seq
-        });
-        self.observability.scope_stages(seq)
     }
     fn surface_health_mut(&mut self) -> &mut EmbedSurfaceHealth { &mut self.core.surface_health }
     fn renderer_srgb_blend(&self) -> bool { self.core.renderer.srgb_blend() }

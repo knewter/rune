@@ -69,6 +69,12 @@ text-system = ["text-system-core", "lite-api"]
 # no `wasm-bindgen` JS snippets on `wasm32-unknown-unknown`, using the built-in Latin collator,
 # rule-based `rune-unicode` word segmentation, and app/embedded fonts. No effect on native or WASI targets.
 web-browser = ["text-full", "icons", "rune-image/web-browser", "rune-text-fonts/web-browser", "rune-text-raster/web-browser", "rune-text-types/web-browser", "dep:wasm-bindgen"]
+# Web (`wasm32-unknown-unknown`): opt-in browser-only text mode that shapes and rasterizes every
+# run through the browser's Canvas 2D platform face (`"Rune Platform"`) while keeping the full
+# layout stack (rich spans, bidi, colour emoji, icons, `rune-kit`) and omitting `rune-font`,
+# OpenType shaping, hinting, Windfoil outlines, and bundled web fonts from the linked `.wasm`.
+# No effect on native or WASI targets.
+web-platform-text = ["web-browser", "rune-text-fonts/web-platform-text", "rune-text-raster/web-platform-text"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Enables both `embedded-sans` and `embedded-mono`. Disable when
 # `AppSpec::fonts` supplies the app's own fonts, or opt into only `embedded-sans` / `embedded-mono`
@@ -147,7 +153,7 @@ rune-svg = { workspace = true, optional = true }
 rune-text-fonts = { workspace = true, optional = true }
 rune-text-raster = { workspace = true, optional = true }
 rune-text-types = { workspace = true, optional = true }
-# Unified Unicode 17.0.0 properties, canonical normalization, and UAX #29 / UAX #14 segmentation.
+# Unified Unicode 18.0.0 properties, canonical normalization, and UAX #29 / UAX #14 segmentation.
 rune-unicode = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
@@ -163,7 +169,7 @@ rune-objc = { workspace = true, optional = true, features = ["core-graphics", "c
 rune-win32 = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = { workspace = true, optional = true }
+libc = { workspace = true, optional = true, features = ["std"] }
 
 [dev-dependencies]
 rune-json = { workspace = true }
@@ -192,6 +198,10 @@ required-features = ["text-full"]
 
 [[test]]
 name = "shaper_hit_alloc"
+required-features = ["text-full"]
+
+[[test]]
+name = "unicode_line_breaks"
 required-features = ["text-full"]
 
 [lints]

@@ -313,7 +313,7 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
             || rt.tooltip_fading()
             || rt.stale()
             || rt.has_pending_input()
-            || rt.has_pending_frame_captures()
+            || rt.has_pending_frame_captures() || rt.has_pending_subtree_captures()
             || rt.live_pending()
             || rt.text.async_fallbacks_ready();
         self.summary = FrameSummary {
@@ -472,18 +472,15 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
 /// stepping animations to `target` (for example `CADisplayLink.targetTimestamp`) when supplied or
 /// to `crate::time::now()` when `None`.
 #[inline]
-pub(crate) fn run_embed_frame_at<E: EmbedSurface>(
-    surface: &mut E,
-    target: Option<Instant>,
-) -> FrameSummary {
+pub(crate) fn run_embed_frame_at<E: EmbedSurface>(surface: &mut E, target: Option<Instant>) -> FrameSummary {
     let _scope = surface.scope_frame_stages();
-    let mut host = EmbedFrameHost {
-        surface,
-        target,
-        t0: None,
-        acquire_us: 0,
-        summary: FrameSummary::default(),
-    };
+    run_embed_frame_in_scope(surface, target)
+}
+
+/// Runs one embedded layer frame inside a caller-owned stage and observation scope.
+#[inline]
+pub(crate) fn run_embed_frame_in_scope<E: EmbedSurface>(surface: &mut E, target: Option<Instant>) -> FrameSummary {
+    let mut host = EmbedFrameHost { surface, target, t0: None, acquire_us: 0, summary: FrameSummary::default() };
     host_step::run(&mut host);
     host.summary
 }
@@ -593,7 +590,7 @@ pub(crate) fn missed_after_step(
 ) -> FrameSummary {
     FrameSummary {
         drew: false,
-        animating: retry_now || comp_animating || rt.animating || rt.tooltip_fading() || rt.stale() || rt.has_pending_input() || rt.has_pending_frame_captures() || rt.live_pending() || rt.text.async_fallbacks_ready(),
+        animating: retry_now || comp_animating || rt.animating || rt.tooltip_fading() || rt.stale() || rt.has_pending_input() || rt.has_pending_frame_captures() || rt.has_pending_subtree_captures() || rt.live_pending() || rt.text.async_fallbacks_ready(),
         wake_after_secs: wake_after_secs(rt),
         wake_from_clock_secs: wake_from_clock_secs(rt),
         #[cfg(not(target_os = "android"))]
@@ -613,7 +610,7 @@ fn frame_summary_presented(
     animating: bool,
 ) -> FrameSummary {
     let cpu_us = submitted.saturating_duration_since(t0).as_micros() as u64;
-    let keep_ticking = animating || rt.tooltip_fading() || rt.stale() || rt.has_pending_input() || rt.has_pending_frame_captures() || rt.live_pending() || rt.text.async_fallbacks_ready();
+    let keep_ticking = animating || rt.tooltip_fading() || rt.stale() || rt.has_pending_input() || rt.has_pending_frame_captures() || rt.has_pending_subtree_captures() || rt.live_pending() || rt.text.async_fallbacks_ready();
     FrameSummary {
         drew: true,
         animating: keep_ticking,

@@ -2,12 +2,13 @@
 name = "rune"
 version = "0.0.1"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
-description = "GPU-rendered Rust UI framework with keyed element trees, Taffy layout, analytic springs, and headless tooling."
+description = "GPU-rendered Rust UI framework with keyed element trees, rune-layout Flexbox/Grid layout, analytic springs, and headless tooling."
 autotests = false
 
 [features]
-default = ["a11y-tree", "aat", "accessibility", "animated", "animated-icons", "app-drag", "autohint", "bmp", "cpu-boot", "css-grid", "dbus", "desktop-shell", "devtools", "embedded-fonts", "full-runtime", "gif", "headless", "hunspell", "icc", "ico", "icons", "jpeg", "json", "jspi", "layer-effects", "macos-media", "macos-standard-menus", "media", "memory-inspect", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "terminal-grid", "text-edit", "text-full", "text-selection", "tt-hinting", "uber-shaders", "virtual-list", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgsl-compiler", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image?/default", "rune-media-av?/default", "rune-media-surface?/default", "rune-present?/default", "rune-render-core?/default", "rune-render-fx?/default", "rune-text/default", "rune-transfer?/default"]
+default = ["a11y-tree", "aat", "accessibility", "animated", "animated-icons", "app-drag", "autohint", "bmp", "cpu-boot", "css-grid", "dbus", "desktop-shell", "devtools", "dx12-backend", "eager-scroll-cull", "embedded-fonts", "full-runtime", "gif", "headless", "hunspell", "icc", "ico", "icons", "jpeg", "json", "jspi", "kde-blur", "layer-effects", "macos-media", "macos-standard-menus", "media", "memory-inspect", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "retained-region", "spellcheck", "svg", "svg-raster", "terminal-grid", "text-edit", "text-full", "text-selection", "tt-hinting", "uber-shaders", "virtual-list", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgsl-compiler", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image?/default", "rune-media-av?/default", "rune-media-surface?/default", "rune-present?/default", "rune-render-core?/default", "rune-render-fx?/default", "rune-text/default", "rune-transfer?/default"]
 # JSON serialization and parsing via first-party `rune-json` in `rune`, `rune-core`, `rune-edit`,
 # `rune-el`, `rune-runtime`, `rune-image`, and `rune-vector` (`prefs::Prefs`,
 # `Theme::from_json` / `Theme::from_value`, Bodymovin/dotLottie JSON parsing,
@@ -27,10 +28,20 @@ cpu-boot = ["full-runtime", "dep:rune-cpu-boot", "rune-host/cpu-boot", "rune-dev
 # Cross-frame retained paint reuse (`PaintKeep`, `plan_layout_shift`, `paint::keep_scan`,
 # `paint::shift`, `paint::reclip`, `paint::slide`, `paint::cycle` loop-only `loop_step` /
 # `paint_cycle_tick` / quiet-loop patching, and `upload_prefix` certified GPU instance prefix
-# tracking). On by default (and in unit-test builds); disable with `default-features = false`
+# tracking, plus content-local spatial-node emission and draw-chunk / pure-scroll fast paths).
+# On by default (and in unit-test builds); disable with `default-features = false`
 # so lean builds omit those modules and repaint directly each frame while keeping public
 # `Runtime` APIs, `PaintState` scratch trimming, layer closing, and direct `DotCycle` painting.
 retained-paint = ["full-runtime", "rune-runtime/retained-paint", "rune-runtime-paint/retained-paint", "rune-host/retained-paint"]
+# Isolated `RetainedRegion` subtree splicing (`CommitKind::Retained`). Enabled by `default`,
+# `desktop-shell`, and `hot` (and in unit-test builds); omit under `default-features = false` so
+# lean builds drop the splice engine while `El::retained` keeps expanding and rendering identically
+# via a normal full rebuild on invalidation.
+retained-region = ["full-runtime", "rune-runtime/retained-region"]
+# Deferred layout and text shaping for offscreen rows in eager (non-virtual) definite-height
+# vertical scroll lists. Enabled by `default` and `desktop-shell` (and in unit-test builds); omit
+# under `default-features = false` so lean builds lay out and shape all eager rows directly.
+eager-scroll-cull = ["full-runtime", "rune-runtime/eager-scroll-cull"]
 # Cross-frame partial-damage diffing and scroll-blit planning (`window::surface::damage`:
 # instance diffing, primitive clustering, flat-rect/occluder subtraction, dirty image atlas
 # mapping, scroll-blit matching, Wayland `VK_KHR_incremental_present` overlay tracking, and
@@ -173,7 +184,7 @@ alloc-sites = ["procwatch?/alloc-sites", "rune-gpu/test-gpu-counters", "rune-ren
 # registration, single-instance handoff, and native file dialogs. Enabled by `default`; disable
 # with `default-features = false` so lean builds compile thin no-op stubs instead (while keeping
 # `rune-transfer`, clipboard, credentials, drag-out, and overlays intact).
-desktop-shell = ["full-runtime", "uber-shaders", "animated-icons", "app-drag", "css-grid", "terminal-grid", "memory-inspect", "rune-el/desktop-shell", "rune-runtime/desktop-shell", "rune-runtime-paint/desktop-shell", "rune-host/desktop-shell", "rune-shell/desktop-shell"]
+desktop-shell = ["full-runtime", "uber-shaders", "animated-icons", "app-drag", "css-grid", "eager-scroll-cull", "retained-region", "terminal-grid", "memory-inspect", "rune-el/desktop-shell", "rune-runtime/desktop-shell", "rune-runtime-paint/desktop-shell", "rune-host/desktop-shell", "rune-shell/desktop-shell"]
 # Native Open, Save and folder dialogs: AppKit NSOpenPanel/NSSavePanel on macOS, Win32 IFileDialog on Windows, the XDG desktop portal over rune-dbus on Linux.
 native-file-dialog = ["desktop-shell", "dbus", "rune-el/native-file-dialog", "rune-host/native-file-dialog", "rune-shell/native-file-dialog"]
 hot = ["devtools", "rune-runtime/hot", "rune-runtime-paint/hot", "rune-host/hot", "rune-shell/hot", "rune-devtools/hot"]
@@ -244,11 +255,11 @@ macos-standard-menus = ["desktop-shell", "rune-host/macos-standard-menus"]
 # Foundation and WASAPI bindings are omitted and those operations report unsupported. No effect
 # off Windows.
 windows-media = ["media", "rune-media-av?/windows-media"]
-# Opt-in macOS support for playing Ogg (Vorbis, Opus) and WebM/Matroska audio, which AVFoundation
-# can't read, by decoding it in Rust (`rune-audio`) and handing AVPlayer the PCM. Off by default
-# so minimal builds avoid compiling `rune-audio`; those clips fail at once with
-# a clear message until enabled.
-ogg-audio = ["macos-media", "rune-media-av?/ogg-audio"]
+# Opt-in macOS and Windows support for playing Ogg (Vorbis, Opus) and WebM/Matroska audio that
+# AVFoundation or Media Foundation can't read, by decoding it in Rust (`rune-audio`) and handing
+# the platform player the PCM. Off by default so minimal builds avoid compiling `rune-audio`;
+# those clips fail with a clear message until enabled.
+ogg-audio = ["macos-media", "windows-media", "rune-media-av?/ogg-audio"]
 # Opt-in WOFF2 font container decoding (`"wOF2"`) via `rune-brotli` in `AppSpec::fonts`,
 # `FontConfig`, and `rune::text::{add_font, decode_woff2}` across all targets (native, WASI, and
 # browser `wasm32`). Off by default so minimal native and web builds omit `rune-brotli` (and its
@@ -260,6 +271,13 @@ woff2 = ["text-full", "rune-text/woff2"]
 # `default-features = false`), those companion crates emit no `wasm-bindgen` JS snippets. No
 # effect on native or WASI targets.
 web-browser = ["text-full", "icons", "uber-shaders", "rune-image/web-browser", "rune-text/web-browser"]
+# Web (`wasm32-unknown-unknown`): opt-in browser-only text mode that draws every text run through
+# the browser's Canvas 2D platform face (`"Rune Platform"`) so `rune-font`, OpenType shaping,
+# hinting, Windfoil outlines, and bundled web fonts stay out of the linked `.wasm`. App fonts come
+# from host-page `@font-face` or `App::css_font_url` (and `App::font_url` registers a CSS
+# `FontFace` instead of loading into `rune-text`). Text follows the browser and will not match
+# native or headless output identically. No effect on native or WASI targets.
+web-platform-text = ["web-browser", "rune-text/web-platform-text"]
 # Web (`wasm32`): play audio (`Player::audio`, `Player::audio_stream`) through hidden `<audio>`
 # elements and capture live PCM microphone input (`AudioInputStream::open_async`,
 # `list_audio_input_devices_async`) via `AudioWorkletNode` without enabling `rune-media-surface/web-video` (browser `<video>` and DOM external-image bindings),
@@ -336,9 +354,10 @@ animated-icons = ["icons", "rune-runtime-paint/animated-icons"]
 # `default` and `desktop-shell`; omit under `default-features = false` to drop drag-preview
 # painting while keeping public `DragPayload` and `El::drag_preview*` APIs intact.
 app-drag = ["full-runtime", "rune-runtime-paint/app-drag"]
-# CSS Grid layout solver forwarded to `rune-layout/css-grid`. Enabled by `default` and
-# `desktop-shell`; omit under `default-features = false` so Flex-only builds compile out the Grid
-# solver while keeping public `GridTrack`, `GridPlacement`, and `Display::Grid` APIs intact.
+# CSS Grid layout solver forwarded to `rune-layout/css-grid`. Enabled by `default`,
+# `desktop-shell`, and `virtual-list`; omit under `default-features = false` so Flex-only builds
+# compile out the Grid solver while keeping public `GridTrack`, `GridPlacement`, and `Display::Grid`
+# APIs intact.
 css-grid = ["full-runtime", "rune-layout/css-grid"]
 # Terminal cell-grid paint hook registration (`grid()` / `paint_grid`). Enabled by `default` and
 # `desktop-shell`; omit under `default-features = false` to skip registering
@@ -387,6 +406,14 @@ speech = ["dep:rune-speech"]
 # code-splitting boundaries. Off by default so default builds compile zero proc-macros;
 # `rune::split::{SplitError, SplitLoader, hook, loader}` stays available without this feature.
 split = ["dep:rune-split-macro"]
+# Opt-in Web (`wasm32-unknown-unknown`) split-chunk loading for the `[data-rune-a11y]` DOM mirror
+# when built with `scripts/web-build.sh --split` (`--cfg rune_wasm_split`). Routes mirror tree
+# building, diffing, and patch JSON through a `HookSlot` populated by a lazy `rune-a11y-mirror`
+# chunk loaded after the first `runepresent` (or sooner on assistive-tech demand), holding
+# `[data-rune-static]` in place until the mirror's first flush while keeping `WebImeTarget`,
+# hidden text proxies, and focus in `main`. Inert outside `--split` browser builds; omit for
+# `App::web_document()` apps that need synchronous first-frame mirroring.
+web-a11y-split = ["full-runtime", "rune-runtime-a11y/web-a11y-split"]
 # Linux and web (`wasm32`): spell check text fields (`El::spellcheck`) against Hunspell
 # dictionaries via `rune-hunspell` (MIT) on Linux and lazy `spell.wasm` on web, with
 # `rune-unicode` for word boundaries (installed system dictionaries on Linux, fetched
@@ -420,7 +447,7 @@ text-selection = ["full-runtime", "rune-runtime/text-selection", "rune-runtime-p
 # disable with `default-features = false` so lean builds leave `VIRTUAL_HOOK` unregistered and
 # compile thin no-op stubs while keeping all public `El`/`Tx`/`Runtime` APIs, virtual-row text
 # selection, and non-virtual `El::growth` row-reorder animations intact.
-virtual-list = ["full-runtime", "rune-runtime/virtual-list", "rune-host/virtual-list"]
+virtual-list = ["full-runtime", "css-grid", "rune-runtime/virtual-list", "rune-host/virtual-list"]
 # Linux/Wayland compatibility feature (no-op). Rune now renders its own GPU Linux/Wayland system
 # headerbar directly on compositors without server-side decorations (`zxdg_decoration_manager_v1`
 # absent) without `sctk-adwaita` or `ab_glyph`. Retained in `default` so downstream manifests
@@ -429,6 +456,11 @@ wayland-csd-frame = []
 # Linux/Wayland compatibility feature (no-op, implies `wayland-csd-frame`). Rune's GPU Linux
 # system headerbar always renders the window title without `sctk-adwaita` or `ab_glyph`.
 wayland-csd-title = ["wayland-csd-frame"]
+# Linux/Wayland: legacy KDE KWin behind-window blur fallback (`org_kde_kwin_blur_manager` /
+# `org_kde_kwin_blur`, used on KDE Plasma 5.x–6.6.x when `ext_background_effect_v1` is absent).
+# On by default; disable with `default-features = false` to omit the KDE blur protocol bindings
+# and fallback wiring while keeping `ext_background_effect_v1`. No effect on other platforms.
+kde-blur = ["rune-wayland/kde-blur", "rune-host?/kde-blur"]
 # Linux/Wayland: opt-in automatic same-window SDR <-> HDR10 swap-chain switching when a visible
 # PQ or HLG native-surface video is drawn. Promotes the Vulkan Wayland surface to `Rgb10a2Unorm`
 # with `SurfaceColorSpace::Bt2100Pq` when advertised, composes UI and video in linear
@@ -461,9 +493,15 @@ metal-backend = ["rune-gpu/metal-backend", "rune-media-surface?/metal-backend", 
 # Apple: opt-in direct native Metal backend forwarder (implies `metal-backend` and
 # `rune-render/direct-metal`).
 direct-metal = ["metal-backend", "rune-render-core?/direct-metal", "rune-render-fx?/direct-metal"]
-# Windows: opt-in direct DX12 backend forwarder (`rune-gpu/direct-dx12`,
-# `rune-render/direct-dx12`).
-direct-dx12 = ["rune-gpu/direct-dx12", "rune-render-core?/direct-dx12", "rune-render-fx?/direct-dx12"]
+# Windows: Rune's direct native DX12 backend and precompiled `.dxbc` shader archives. Enabled by
+# `default`; `default-features = false` leaves it off so library crates stay backend-neutral and
+# strictly CPU-rendered Windows apps (with `cpu-boot`) omit DX12 and `.dxbc` bytecode. Windows GPU
+# apps using `default-features = false` must enable `dx12-backend` (or `direct-dx12`). Does not
+# imply `uber-shaders` or `full-runtime`. No effect on other platforms.
+dx12-backend = ["rune-gpu/dx12-backend", "rune-media-surface?/dx12-backend", "rune-media-av?/dx12-backend", "rune-render-core?/dx12-backend", "rune-render-fx?/dx12-backend", "rune-host?/dx12-backend"]
+# Windows: opt-in direct DX12 backend forwarder (implies `dx12-backend`, `rune-gpu/direct-dx12`,
+# and `rune-render-*/direct-dx12`).
+direct-dx12 = ["dx12-backend", "rune-gpu/direct-dx12", "rune-render-core?/direct-dx12", "rune-render-fx?/direct-dx12"]
 # Linux and Android: opt-in direct Vulkan backend forwarder (`rune-gpu/direct-vulkan`,
 # `rune-render/direct-vulkan`).
 direct-vulkan = ["rune-gpu/direct-vulkan", "rune-render-core?/direct-vulkan", "rune-render-fx?/direct-vulkan"]
@@ -557,7 +595,7 @@ rune-codecs = { workspace = true, default-features = false, optional = true }
 
 [target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
 # The thread CPU clock for frame profiles and debug builds' stall warnings.
-libc = { workspace = true }
+libc = { workspace = true, features = ["std"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 
@@ -590,7 +628,7 @@ rune-win32 = { workspace = true }
 
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libc = { workspace = true }
+libc = { workspace = true, features = ["std"] }
 rune-dbus = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -600,7 +638,7 @@ rune-log = { workspace = true }
 # WGSL validation in mask/motion-blur/transform unit tests.
 rune-render-core = { workspace = true, features = ["test-hooks"] }
 rune-render-fx = { workspace = true, features = ["test-hooks"] }
-rune-wgsl = { workspace = true }
+rune-wgsl = { workspace = true, features = ["hlsl", "msl", "spv"] }
 # Accessibility tree and action types for unit tests when running `--no-default-features --tests`.
 rune-a11y = { workspace = true }
 rune-cpu-boot = { workspace = true, features = ["test-hooks"] }
@@ -662,7 +700,7 @@ required-features = ["frame-profile", "virtual-list"]
 
 [[example]]
 name = "regen_dxbc"
-required-features = ["media"]
+required-features = ["dx12-backend", "media"]
 
 [[example]]
 name = "rewind_cost"

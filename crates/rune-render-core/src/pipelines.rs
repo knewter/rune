@@ -42,6 +42,18 @@ pub fn default_srgb_blend(format: rune_gpu::TextureFormat) -> bool {
     matches!(format, rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Rgba8Unorm)
 }
 
+/// Whether a newly created renderer starts on the lighter `Classic` uber shader instead of
+/// compiling Windfoil (`outline.wgsl`) up front.
+#[inline]
+pub(crate) fn starts_classic(device: &rune_gpu::Device) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "android"))]
+    { let _ = device; true }
+    #[cfg(target_os = "linux")]
+    { let info = device.adapter_info(); vulkan_cache::is_slow_embedded_vulkan_adapter(info.backend, &info.name) }
+    #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "linux")))]
+    { let _ = device; false }
+}
+
 impl Renderer {
     #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
     pub fn new_warm(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> WarmRenderer {
@@ -53,7 +65,7 @@ impl Renderer {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn try_new_warm(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Result<WarmRenderer, ShaderError> {
-        Self::try_create_warm(device, format, cfg!(any(target_os = "macos", target_os = "android")))
+        Self::try_create_warm(device, format, starts_classic(device))
     }
 
     pub fn try_create(
@@ -330,7 +342,7 @@ impl Renderer {
         );
         Ok(WarmRenderer {
             effect_warm,
-            first_frame_submitted: std::sync::atomic::AtomicBool::new(false),
+            first_frame_submitted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(feature = "media")]
             surfaces_building: None,
             pipeline,
@@ -430,7 +442,7 @@ impl Renderer {
         }
         #[cfg(any(feature = "uber-shaders", test))]
         {
-            let wgsl = match uber {
+            let shader = match uber {
                 cache::UberKey::Windfoil { precompiled } => {
                     #[cfg(target_os = "windows")]
                     if precompiled && let Some(pair) = dxbc::uber(device, &mut make_pipeline) {
@@ -442,7 +454,7 @@ impl Renderer {
                     }
                     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                     let _ = precompiled;
-                    variant::windfoil_wgsl()
+                    dxbc::Shaders::from_windfoil_wgsl(device, variant::windfoil_wgsl())
                 }
                 cache::UberKey::Classic { precompiled } => {
                     #[cfg(target_os = "macos")]
@@ -451,10 +463,9 @@ impl Renderer {
                     }
                     #[cfg(not(target_os = "macos"))]
                     let _ = precompiled;
-                    metallib::uber_wgsl()
+                    dxbc::Shaders::from_wgsl(device, Some("uber"), metallib::uber_wgsl())
                 }
             };
-            let shader = dxbc::Shaders::from_wgsl(device, Some("uber"), wgsl);
             let built = make_pipeline(&shader);
             (shader, built)
         }

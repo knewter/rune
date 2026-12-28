@@ -1,8 +1,8 @@
 //! Fail-closed `MD01` binary wire decoders.
 
-use rune::shape::{DiagramPathSpec, PathBudget, PathCommand};
-use rune::tok::{Family, OpticalSize};
-use rune::{Align, Color, LineCap, Shape, TextStyle};
+use crate::compat::shape::{DiagramPathSpec, PathBudget, PathCommand};
+use crate::compat::tok::{Family, OpticalSize};
+use crate::compat::{Align, Color, LineCap, Shape, TextStyle};
 
 use super::{
     KIND_SCENE_RES, KIND_STYLE_REQ, KIND_SVG_RES, MAX_CODE_RANGES, MAX_HOVER_LABELS, MAX_HOVERS,
@@ -564,20 +564,21 @@ impl<'a> Reader<'a> {
                     let points = self.read_points(3, &mut total_pts)?;
                     ops.push(Op::Fill(points, color));
                 }
-                1 => {
+                tag @ (1 | 2) => {
                     let closed = self.read_bool()?;
                     // Allow `0.0` from `stroke-width: 0px` in raw `Scene::ops`.
                     let width = self.read_nonneg_f32()?;
                     let cap = decode_cap(self.read_u8()?)?;
                     let color = self.read_color()?;
+                    let dash = if tag == 2 {
+                        let (on, off) = (self.read_nonneg_f32()?, self.read_nonneg_f32()?);
+                        if on <= 0.0 || off <= 0.0 { return Err(WireError::NegativeDimension); }
+                        Some([on, off])
+                    } else {
+                        None
+                    };
                     let points = self.read_points(2, &mut total_pts)?;
-                    ops.push(Op::Stroke {
-                        points,
-                        closed,
-                        width,
-                        cap,
-                        color,
-                    });
+                    ops.push(Op::Stroke { points, closed, width, cap, color, dash });
                 }
                 _ => return Err(WireError::InvalidTag),
             }

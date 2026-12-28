@@ -370,6 +370,19 @@ impl Windows {
         }
     }
 
+    /// Delivers the latest OS keyboard input source snapshot, if any, to every live host
+    /// (`Cx::input_source` and `App::on_input_source_change`).
+    #[doc(hidden)] pub fn deliver_input_source(&mut self, event_loop: &ActiveEventLoop) {
+        let Some((source, watch_gen)) = self.input_source_watch.latest_snapshot() else {
+            return;
+        };
+        for host in self.hosts.iter_mut().flatten() {
+            if !host.finished() {
+                host.input_source_changed(event_loop, source, watch_gen);
+            }
+        }
+    }
+
     /// Marks every live window host's `on_placement` watcher dirty (e.g. after display changes).
     #[doc(hidden)] pub fn mark_placements_dirty(&mut self) {
         for host in self.hosts.iter_mut().flatten() {
@@ -469,6 +482,22 @@ impl Windows {
         if let Some(Some(host)) = crate::platform::reopen::target(&windows).and_then(|i| self.hosts.get_mut(i)) {
             host.reopen(event_loop);
         } else {
+            // macOS: returning `YES` from `applicationShouldHandleReopen:hasVisibleWindows:` alone
+            // does not always activate the app or raise a covered window on modern macOS (14+), so
+            // explicitly activate and focus the frontmost visible window (preferring the active
+            // Space).
+            #[cfg(target_os = "macos")]
+            {
+                let slot = crate::platform::reopen::visible_target(
+                    &windows,
+                    self.focus_order.slots(),
+                    |i| self.hosts.get(i).and_then(Option::as_ref).is_some_and(|h| h.is_on_active_space()),
+                );
+                if let Some(Some(host)) = slot.and_then(|i| self.hosts.get_mut(i)) {
+                    crate::platform::reopen::activate();
+                    host.focus(event_loop);
+                }
+            }
             // Linux: a launch that came with an activation token brings a window that already
             // shows forward with it, as the activation that comes with a reopen does on macOS.
             #[cfg(target_os = "linux")]

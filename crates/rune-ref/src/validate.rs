@@ -1,8 +1,8 @@
 //! [`Scene::validate`]: rejects malformed replay files before CPU allocation or GPU upload.
 
 use crate::{
-    MAX_LAYER_DEPTH, MAX_LAYER_TARGET_DIM, NO_CLIP, Primitive, Scene, checked_layer_target, layer,
-    pixel_box,
+    LayerBudget, MAX_LAYER_DEPTH, MAX_LAYER_TARGET_DIM, NO_CLIP, Primitive, Scene,
+    checked_layer_target, layer, pixel_box,
 };
 
 /// `"{what} {node} ({source})"`, a primitive [`Scene::validate`] rejects. Out of line: a valid
@@ -13,14 +13,17 @@ fn reject(what: &str, p: &Primitive) -> String {
     format!("{what} {} ({})", p.node, p.source)
 }
 
+#[expect(clippy::too_many_arguments)]
 fn validate_layers(
     primitives: &[Primitive],
     range: std::ops::Range<usize>,
     ctx: layer::LayerCtx,
+    depth: usize,
     additive: bool,
     origin: [i32; 2],
     size: (u32, u32),
     scissor: [u32; 4],
+    budget: &mut LayerBudget,
 ) -> Result<(), String> {
     let (mut cursor, end) = (range.start, range.end);
     let max_dim = f64::from(MAX_LAYER_TARGET_DIM);
@@ -39,14 +42,18 @@ fn validate_layers(
                         primitives,
                         cursor + 1..close,
                         ctx.inline_child(p.clip),
+                        depth + 1,
                         false,
                         origin,
                         size,
                         sub_scissor,
+                        budget,
                     )?;
                 }
             } else if p.fill[3] > 0.0 {
-                let scope = layer::plan_scope(primitives, cursor, close, ctx);
+                let Some(scope) = layer::plan_scope(primitives, cursor, close, ctx, depth) else {
+                    return Err(reject("unsupported layer", p));
+                };
                 if scope.visible {
                     let [x0, y0, x1, y1] = scope.target_edges;
                     let w = f64::from(x1) - f64::from(x0);
@@ -55,15 +62,21 @@ fn validate_layers(
                         return Err(reject("layer target exceeds maximum size", p));
                     }
                     if let Some(([lx, ly, _, _], lw, lh)) = checked_layer_target(&scope) {
+                        let Some(reserved) = budget.try_reserve(lw, lh) else {
+                            return Err(reject("layer target exceeds offscreen pixel budget", p));
+                        };
                         validate_layers(
                             primitives,
                             cursor + 1..close,
                             scope.child_ctx,
+                            depth + 1,
                             p.params[0] == 1.0,
                             [lx, ly],
                             (lw, lh),
                             [0, 0, lw, lh],
+                            budget,
                         )?;
+                        budget.release(reserved);
                     }
                 }
             }
@@ -180,16 +193,23 @@ impl Scene {
             return Err("unclosed layer scope".into());
         }
         if has_layers {
+            let mut budget = LayerBudget::new();
             validate_layers(
                 &self.primitives,
                 0..self.primitives.len(),
                 layer::LayerCtx::root((self.width, self.height)),
+                0,
                 false,
                 [0, 0],
                 (self.width, self.height),
                 [0, 0, self.width, self.height],
+                &mut budget,
             )?;
         }
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "validate_tests.rs"]
+mod tests;

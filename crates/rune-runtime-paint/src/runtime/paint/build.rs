@@ -37,6 +37,10 @@ use super::*;
     #[doc(hidden)] pub use stub::open_turned_or_snapshot;
     pub(crate) use stub::paint_or_snapshot_node_box_with;
 }
+#[cfg(any(feature = "retained-paint", test, feature = "test-helpers"))]
+#[doc(hidden)] pub mod spatial_scope;
+#[cfg(not(any(feature = "retained-paint", test, feature = "test-helpers")))]
+#[path = "build/spatial_scope/stub.rs"]
 #[doc(hidden)] pub mod spatial_scope;
 #[doc(hidden)] pub mod subtree;
 
@@ -45,7 +49,7 @@ impl PaintBuildCoreExt for RuntimeCore {
         let (_paint_time, _blend) = (crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Paint), crate::theme::scope(self.paint.srgb_blend));
         self.motion.landed.flush_pending();
         let s = self.env.scale;
-        if spatial::spatial_nodes_enabled() && self.host.draws_spatial_nodes() && self.paint.spatial.pure_scroll_stamp.is_some()
+        if !self.paint.spatial.disabled && spatial::spatial_nodes_enabled() && self.host.draws_spatial_nodes() && self.paint.spatial.pure_scroll_stamp.is_some()
             && !self.paint.is_masked_snapshot_pass()
             && let Some(anim) = cold::try_spatial_pure_scroll_frame(self, s)
         { return anim; }
@@ -96,7 +100,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             if (lift || raised) && (self.paint.spatial.has_open() || self.paint.spatial.is_active_entries()) {
                 cold::close_spatial_scopes_lifted_cold(self, node_parent);
             } else if self.paint.spatial.has_open() { self.close_spatial_scopes_for_node(node_parent, false); }
-            if !tree_order && !self.paint.spatial.has_open() && !self.commit.eager_scroll_cull.is_empty() && !lift && !raised
+            if !tree_order && !self.commit.eager_scroll_cull.is_empty() && !lift && !raised
                 && let Some(len) = self.try_skip_deferred_cull_run(i, node_parent, vp, tree_order)
             {
                 if let Some(ref mut cur) = slots {
@@ -406,7 +410,8 @@ impl PaintBuildCoreExt for RuntimeCore {
                 && implicit_pose.is_none_or(|ip| ip.anc_moving);
             let opens_snap_layer = !screen_cancel && ((own_sc - 1.0).abs() > 1e-5 || (n.above.is_some() && !unscaled));
             let steps = pinh.snap_steps() || vre.is_some_and(|e| e.motion_snaps);
-            let rest = if snaps && animating && !steps {
+            let in_offset_rigid = self.paint.spatial.active_rigid_sid().is_some_and(|sid| self.paint.spatial.rigid.is_offset_scope(sid));
+            let rest = if snaps && animating && !steps && !in_offset_rigid {
                 match implicit_pose {
                     Some(ip) => {
                         let in_scroll = pcold_buf.as_ref().unwrap_or_else(|| self.paint.inh_cold_of(&pinh)).in_scroll;
@@ -456,7 +461,9 @@ impl PaintBuildCoreExt for RuntimeCore {
             let no_off_snap = vr.is_some_and(|r| r.no_offset_snap)
                 && can_snap && !is_flight && unscaled && pc_snap_layer == 0 && (cur_pinh_scale - 1.0).abs() <= 1e-5 && pc_anchor_eq;
             let marquee_snap = n.looping.is_some() && paint_state::PaintState::marquee_snaps(&self.tree, &self.motion, self.reduced_motion, i);
-            if !self_contained && !no_off_snap && can_snap && !is_flight
+            if in_offset_rigid && self.paint.spatial.is_owner_of_top(i) {
+                own_offset_snapped = true;
+            } else if !self_contained && !no_off_snap && can_snap && !is_flight
                 && unscaled
                 && pc_snap_layer == 0
                 && (cur_pinh_scale - 1.0).abs() <= 1e-5

@@ -48,6 +48,12 @@ impl<S: 'static> App<S> {
         /// backgrounds, as CoreText does. On by default. With a `Compositor`, `Frame::srgb_blend`
         /// says which encoding its passes must match.
         srgb_blend(enabled: bool) => runtime.srgb_blend;
+        /// Apply subtle, element-local triangular-PDF dithering to gradients, soft shadows, and
+        /// isolated layers containing them (or blurs) when rendering to 8-bit targets, eliminating
+        /// visible banding on both the CPU and GPU renderers. On by default; always off on
+        /// floating-point and 10-bit targets such as `Rgba16Float`. Pass `false` for pixel-exact
+        /// undithered output (for example in screenshot tests).
+        dither(enabled: bool) => runtime.dither;
         /// Opts this window into retaining a full-window `"last frame"` partial-damage texture
         /// above Apple Silicon's default `8 MiB` cap (default `false`).
         ///
@@ -344,6 +350,15 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Optional numeric overrides (dilation weight, coverage gamma, and DirectWrite contrast)
+    /// layered on top of this app's [`FontSmoothing`](crate::FontSmoothing) mode (see
+    /// [`TextTuning`](crate::text::TextTuning)). `Tx::set_text_tuning` adjusts them at run time.
+    #[inline]
+    pub fn text_tuning(mut self, tuning: crate::text::TextTuning) -> Self {
+        self.runtime.text_tuning = tuning;
+        self
+    }
+
     /// Opt-in preferred colour emoji font family (or comma-separated CSS family list) tried first
     /// for emoji graphemes (`Emoji_Presentation`, `U+FE0F`, ZWJ sequences, keycaps, skin tones,
     /// and regional-indicator flags) across every text slot (`Family::Sans`, `Family::Mono`,
@@ -424,6 +439,39 @@ impl<S: 'static> App<S> {
             let feats = crate::text::normalize_feature_list(features);
             apply_family_features_slot(&mut self.runtime.family_features, key, feats);
         }
+        self
+    }
+
+    /// Registers a per-family size adjustment multiplier (CSS `@font-face { size-adjust }`) for
+    /// `family` at launch.
+    ///
+    /// Glyphs from `family` (including the colour emoji font) draw and advance at `factor` × the
+    /// run's font size while the line box keeps the run's own metrics. Passing `1.0`, a
+    /// non-positive, or a non-finite value clears any earlier launch adjustment for `family`.
+    /// Switch or clear at runtime with [`Tx::set_family_size_adjust`] or
+    /// [`Runtime::set_family_size_adjust`](crate::Runtime::set_family_size_adjust).
+    #[inline]
+    pub fn family_size_adjust(mut self, family: impl AsRef<str>, factor: f32) -> Self {
+        set_family_size_adjust_slot(&mut self.runtime.family_size_adjust, family.as_ref(), factor);
+        self
+    }
+
+    /// Registers font bytes (TTF, OTF, TTC, WOFF2, or variable font) with a
+    /// [`FontFace`](crate::text::FontFace) descriptor (such as CSS `@font-face { unicode-range }`)
+    /// on both native and web. Faces with non-empty Unicode ranges register additively so multiple
+    /// builds or subsets of one family split code points by range regardless of registration order.
+    pub fn add_font_with(
+        self,
+        bytes: impl Into<std::sync::Arc<[u8]>>,
+        face: crate::text::FontFace,
+    ) -> Self {
+        let _ = crate::text::add_font_with(bytes, face);
+        self
+    }
+
+    /// Zero-copy static-slice counterpart of [`Self::add_font_with`].
+    pub fn add_static_font_with(self, bytes: &'static [u8], face: crate::text::FontFace) -> Self {
+        let _ = crate::text::add_static_font_with(bytes, face);
         self
     }
 
@@ -634,6 +682,20 @@ fn apply_family_features_slot(
         map.remove(&key);
     } else {
         map.insert(key, feats);
+    }
+}
+
+#[inline(never)]
+fn set_family_size_adjust_slot(
+    map: &mut crate::text::FamilySizeAdjustMap,
+    family: &str,
+    factor: f32,
+) {
+    if let Some(key) = crate::text::normalize_family_feature_key(family) {
+        match crate::text::normalize_family_size_adjust(factor) {
+            Some(val) => { map.insert(key, val); }
+            None => { map.remove(&key); }
+        }
     }
 }
 

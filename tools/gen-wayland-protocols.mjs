@@ -1,14 +1,20 @@
 #!/usr/bin/env bun
 // Offline Wayland XML -> Rust protocol bindings generator for `crates/rune-wayland/src/proto/`.
 //
-// Zero npm dependencies. Run manually only when updating or adding a Wayland protocol XML:
-//   bun tools/gen-wayland-protocols.mjs <xml-root-dir-or-cargo-registry-src>
+// Zero npm dependencies (runs under both Bun and Node.js).
 //
-// Each generated Rust file stays strictly under 800 lines with single-word filenames to satisfy
-// `scripts/file-size.sh` and `scripts/folder-shape.sh`.
+// Regenerate `rune-wayland`'s built-in protocols:
+//   bun tools/gen-wayland-protocols.mjs [--out <dir>] <xml-root-dir-or-cargo-registry-src>...
+//
+// Generate bindings for a crate outside `rune-wayland`:
+//   node tools/gen-wayland-protocols.mjs --external --out <file.rs> \
+//     [--crate-path <path>] [--import <mod-path>]... <protocol.xml>...
+//
+// Each built-in generated Rust file stays strictly under 800 lines with single-word filenames to
+// satisfy `scripts/file-size.sh` and `scripts/folder-shape.sh`.
 
-import { readdirSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 
 const KEYWORDS = new Set([
   "abstract", "alignof", "as", "become", "box", "break", "const", "continue", "crate", "do",
@@ -16,7 +22,7 @@ const KEYWORDS = new Set([
   "macro", "match", "mod", "move", "mut", "offsetof", "override", "priv", "proc", "pub", "pure",
   "ref", "return", "Self", "self", "sizeof", "static", "struct", "super", "trait", "true", "type",
   "typeof", "unsafe", "unsized", "use", "virtual", "where", "while", "yield", "__handler",
-  "__object",
+  "__object", "__wl_object_id",
 ]);
 
 const SKIP_CORE = new Set(["wl_shell", "wl_shell_surface"]);
@@ -46,6 +52,12 @@ const BUCKETS = {
     "zwp_keyboard_shortcuts_inhibit_manager_v1", "zwp_keyboard_shortcuts_inhibitor_v1",
   ],
   dmabuf: ["zwp_linux_dmabuf_v1", "zwp_linux_buffer_params_v1", "zwp_linux_dmabuf_feedback_v1"],
+  color: [
+    "wp_color_manager_v1", "wp_color_management_output_v1",
+    "wp_color_management_surface_v1", "wp_color_management_surface_feedback_v1",
+    "wp_image_description_creator_icc_v1", "wp_image_description_creator_params_v1",
+    "wp_image_description_v1", "wp_image_description_info_v1",
+  ],
   cursor: ["wp_cursor_shape_manager_v1", "wp_cursor_shape_device_v1"],
   pointer: [
     "wp_pointer_warp_v1",
@@ -77,7 +89,7 @@ const BUCKETS = {
 };
 
 // 8 core desktop protocols (38 interfaces) enabled by `rune-wayland`'s `wayland-core` feature.
-// The remaining 22 protocols (55 interfaces) in `TARGET_XMLS` are gated behind `wayland`.
+// The remaining 23 protocols (63 interfaces) in `TARGET_XMLS` are gated behind `wayland`.
 const CORE_PROTOCOLS = new Set([
   "wayland.xml",
   "xdg-shell.xml",
@@ -89,6 +101,8 @@ const CORE_PROTOCOLS = new Set([
   "fractional-scale-v1.xml",
 ]);
 const EXTENDED_CFG = '#[cfg(feature = "wayland")]';
+const KDE_BLUR_INTERFACES = new Set(["org_kde_kwin_blur_manager", "org_kde_kwin_blur"]);
+const KDE_BLUR_CFG = '#[cfg(feature = "kde-blur")]';
 
 const TARGET_XMLS = [
   "wayland.xml",
@@ -99,6 +113,7 @@ const TARGET_XMLS = [
   "xdg-activation-v1.xml",
   "xdg-dialog-v1.xml",
   "xdg-toplevel-icon-v1.xml",
+  "color-management-v1.xml",
   "cursor-shape-v1.xml",
   "fractional-scale-v1.xml",
   "pointer-warp-v1.xml",
@@ -195,9 +210,9 @@ function cSig(msg) {
   return s;
 }
 
-function cIfacePtr(name) {
+function cIfacePtr(name, stubs = EXTERNAL_STUBS) {
   if (!name) return "ptr::null()";
-  if (EXTERNAL_STUBS.has(name)) return `&ffi::${EXTERNAL_STUBS.get(name)}`;
+  if (stubs.has(name)) return `&ffi::${stubs.get(name)}`;
   return `&all::${name}::${upper(name)}_C_INTERFACE`;
 }
 
@@ -209,7 +224,7 @@ function enumRustType(en) {
   return camel(en);
 }
 
-function emitInterface(iface) {
+function emitInterface(iface, { external = false, stubs = EXTERNAL_STUBS } = {}) {
   const U = upper(iface.name);
   const T = camel(iface.name);
   const lines = [];
@@ -258,7 +273,7 @@ function emitInterface(iface) {
         const slots = [];
         for (const a of m.args) {
           if (a.type === "new_id" && !a.interface) slots.push("ptr::null()", "ptr::null()", "ptr::null()");
-          else if ((a.type === "object" || a.type === "new_id") && a.interface) slots.push(cIfacePtr(a.interface));
+          else if ((a.type === "object" || a.type === "new_id") && a.interface) slots.push(cIfacePtr(a.interface, stubs));
           else slots.push("ptr::null()");
         }
         lines.push(`    static ${tn}: SyncSlice<[*const WlInterface; ${slots.length}]> = SyncSlice([${slots.join(", ")}]);`);
@@ -279,11 +294,11 @@ function emitInterface(iface) {
         }
       });
       const newIdArg = m.args.find((a) => a.type === "new_id");
-      const childExpr = newIdArg && newIdArg.interface && !EXTERNAL_STUBS.has(newIdArg.interface)
+      const childExpr = newIdArg && newIdArg.interface && !stubs.has(newIdArg.interface)
         ? `Some(&all::${newIdArg.interface}::${upper(newIdArg.interface)}_DESC)`
         : "None";
       const objIfaces = m.args
-        .filter((a) => a.type === "object" && a.interface && !EXTERNAL_STUBS.has(a.interface))
+        .filter((a) => a.type === "object" && a.interface && !stubs.has(a.interface))
         .map((a) => `&all::${a.interface}::${upper(a.interface)}_DESC`);
       dRows.push(`MessageDesc { name: "${m.name}", signature: &[${sigTokens.join(", ")}], is_destructor: ${m.isDestructor}, child_interface: ${childExpr}, arg_interfaces: &[${objIfaces.join(", ")}] }`);
     }
@@ -379,7 +394,7 @@ function emitInterface(iface) {
   // Request helper methods.
   const methods = [];
   iface.requests.forEach((r, idx) => {
-    if (r.args.some((a) => a.interface && EXTERNAL_STUBS.has(a.interface))) return;
+    if (r.args.some((a) => a.interface && stubs.has(a.interface))) return;
     const mname = ident(r.name);
     const newIdArg = r.args.find((a) => a.type === "new_id");
     const params = [];
@@ -436,10 +451,18 @@ function emitInterface(iface) {
           const ot = `all::${a.interface}::${camel(a.interface)}`;
           if (a.allowNull) {
             params.push(`${an}: Option<&${ot}>`);
-            sendArgs.push(`SendArg::Object(${an}.map(|o| &o.inner.id))`);
+            sendArgs.push(
+              external
+                ? `SendArg::Object(${an}.map(__wl_object_id))`
+                : `SendArg::Object(${an}.map(|o| &o.inner.id))`,
+            );
           } else {
             params.push(`${an}: &${ot}`);
-            sendArgs.push(`SendArg::Object(Some(&${an}.inner.id))`);
+            sendArgs.push(
+              external
+                ? `SendArg::Object(Some(__wl_object_id(${an})))`
+                : `SendArg::Object(Some(&${an}.inner.id))`,
+            );
           }
           break;
         }
@@ -465,65 +488,196 @@ function emitInterface(iface) {
   return lines.join("\n");
 }
 
+function parseProtocolInterfaces(xmlPath, { skipCore = false } = {}) {
+  const doc = parseXml(readFileSync(xmlPath, "utf8"));
+  if (!doc) throw new Error(`empty or invalid protocol XML: ${xmlPath}`);
+  const out = [];
+  for (const c of doc.children) {
+    if (c.tag !== "interface") continue;
+    if (skipCore && SKIP_CORE.has(c.attrs.name)) continue;
+    out.push({
+      name: c.attrs.name,
+      version: Number(c.attrs.version),
+      requests: c.children.filter((x) => x.tag === "request").map((x) => ({
+        name: x.attrs.name,
+        since: Number(x.attrs.since || 1),
+        isDestructor: x.attrs.type === "destructor",
+        args: x.children.filter((a) => a.tag === "arg").map((a) => ({
+          name: a.attrs.name, type: a.attrs.type, interface: a.attrs.interface || null,
+          allowNull: a.attrs["allow-null"] === "true", enum: a.attrs.enum || null,
+        })),
+      })),
+      events: c.children.filter((x) => x.tag === "event").map((x) => ({
+        name: x.attrs.name,
+        since: Number(x.attrs.since || 1),
+        isDestructor: x.attrs.type === "destructor",
+        args: x.children.filter((a) => a.tag === "arg").map((a) => ({
+          name: a.attrs.name, type: a.attrs.type, interface: a.attrs.interface || null,
+          allowNull: a.attrs["allow-null"] === "true", enum: a.attrs.enum || null,
+        })),
+      })),
+      enums: c.children.filter((x) => x.tag === "enum").map((x) => ({
+        name: x.attrs.name,
+        bitfield: x.attrs.bitfield === "true",
+        entries: x.children.filter((e) => e.tag === "entry").map((e) => ({
+          name: e.attrs.name,
+          value: (e.attrs.value.startsWith("0x") || e.attrs.value.startsWith("0X")
+            ? parseInt(e.attrs.value, 16) : parseInt(e.attrs.value, 10)) >>> 0,
+        })),
+      })),
+    });
+  }
+  return out;
+}
+
+function collectExternalXmls(inputs) {
+  const out = [];
+  for (const r of inputs) {
+    const p = resolve(r);
+    if (statSync(p).isDirectory()) {
+      const found = new Map();
+      walkXmls(p, found);
+      for (const name of [...found.keys()].sort()) out.push(found.get(name));
+    } else {
+      out.push(p);
+    }
+  }
+  return out;
+}
+
+function generateExternal({ outFile, cratePath, imports, inputs }) {
+  const xmlPaths = collectExternalXmls(inputs);
+  if (xmlPaths.length === 0) throw new Error("no protocol XML files found");
+  const ifaceMap = new Map();
+  for (const p of xmlPaths) {
+    for (const iface of parseProtocolInterfaces(p)) {
+      if (ifaceMap.has(iface.name)) {
+        throw new Error(`duplicate interface ${iface.name} in ${p}`);
+      }
+      ifaceMap.set(iface.name, iface);
+    }
+  }
+  const ifaceNames = [...ifaceMap.keys()];
+  const importAliases = imports.map((imp, i) => `use ${imp} as __import_${i};`);
+  const allImports = imports.map((_, i) => `    pub use super::__import_${i}::*;`);
+  const headerLines = [
+    "// @generated by `tools/gen-wayland-protocols.mjs` — do not edit by hand.",
+    "#![allow(dead_code, unused_imports, unused_variables, clippy::all, clippy::pedantic)]",
+    "",
+    "use core::ptr;",
+    "use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};",
+    "use std::sync::Arc;",
+    "",
+    `use ${cratePath}::__bindings::all as __wl_builtin;`,
+    `use ${cratePath}::__bindings::ffi::{self, SyncSlice, WlInterface, WlMessage};`,
+    `use ${cratePath}::__bindings::{`,
+    "    Arg, ArgType, Connection, Dispatch, DispatchError, Interface, MessageDesc, ObjectData,",
+    "    ObjectId, Proxy, QueueHandle, RawMessage, SendArg, WEnum, bad_message,",
+    "    object_id as __wl_object_id, sender_proxy, take_opt_proxy, take_proxy, to_cstring,",
+    "    wl_bits, wl_enum, wl_proxy_struct,",
+    "};",
+    ...importAliases,
+    "",
+    "mod all {",
+    "    pub use super::__wl_builtin::*;",
+    ...allImports,
+    ...(ifaceNames.length > 0 ? [`    pub use super::{${ifaceNames.join(", ")}};`] : []),
+    "}",
+    "",
+  ];
+  const emptyStubs = new Map();
+  const body = [...ifaceMap.values()]
+    .map((iface) => emitInterface(iface, { external: true, stubs: emptyStubs }))
+    .join("\n\n");
+  const content = headerLines.join("\n") + (body ? `\n${body}\n` : "");
+  mkdirSync(dirname(outFile), { recursive: true });
+  writeFileSync(outFile, content);
+  console.log(
+    JSON.stringify(
+      {
+        outFile,
+        totalInterfaces: ifaceNames.length,
+        lines: content.split("\n").length - 1,
+      },
+      null,
+      2,
+    ),
+  );
+}
+
+function printUsage() {
+  console.error(
+    [
+      "usage:",
+      "  bun tools/gen-wayland-protocols.mjs [--out <dir>] <xml-root>...",
+      "  node tools/gen-wayland-protocols.mjs --external --out <file.rs> [--crate-path <path>] [--import <mod-path>]... <protocol.xml>...",
+    ].join("\n"),
+  );
+}
+
 function main() {
   const args = process.argv.slice(2);
-  let outDir = resolve("crates/rune-wayland/src/proto");
+  let outArg = null;
+  let onlyBucket = null;
+  let external = false;
+  let cratePath = "rune_wayland";
+  const imports = [];
   const roots = [];
+  const needValue = (flag, idx) => {
+    if (idx >= args.length) {
+      console.error(`missing value for ${flag}`);
+      printUsage();
+      process.exit(2);
+    }
+    return args[idx];
+  };
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--out") outDir = resolve(args[++i]);
-    else roots.push(args[i]);
+    const a = args[i];
+    if (a === "--out") outArg = resolve(needValue(a, ++i));
+    else if (a === "--only") onlyBucket = needValue(a, ++i);
+    else if (a === "--external") external = true;
+    else if (a === "--crate-path") cratePath = needValue(a, ++i);
+    else if (a === "--import") imports.push(needValue(a, ++i));
+    else if (a === "--help" || a === "-h") {
+      printUsage();
+      process.exit(0);
+    } else if (a.startsWith("--")) {
+      console.error(`unknown option: ${a}`);
+      printUsage();
+      process.exit(2);
+    } else {
+      roots.push(a);
+    }
   }
-  if (roots.length === 0) {
-    console.error("usage: bun tools/gen-wayland-protocols.mjs [--out <dir>] <xml-root>...");
+  if (roots.length === 0 || (external && !outArg)) {
+    printUsage();
     process.exit(2);
   }
+  if (external) {
+    generateExternal({ outFile: outArg, cratePath, imports, inputs: roots });
+    return;
+  }
+  const outDir = outArg ?? resolve("crates/rune-wayland/src/proto");
   const xmlMap = new Map();
   for (const r of roots) walkXmls(resolve(r), xmlMap);
   for (const name of CORE_PROTOCOLS) {
     if (!TARGET_XMLS.includes(name)) throw new Error(`unknown core protocol XML: ${name}`);
   }
+  if (onlyBucket !== null && !Object.hasOwn(BUCKETS, onlyBucket)) {
+    throw new Error(`unknown bucket: ${onlyBucket}`);
+  }
   const ifaceMap = new Map();
   const coreInterfaces = new Set();
   for (const name of TARGET_XMLS) {
     const p = xmlMap.get(name);
-    if (!p) throw new Error(`missing XML: ${name}`);
-    const doc = parseXml(readFileSync(p, "utf8"));
+    if (!p) {
+      if (onlyBucket !== null) continue;
+      throw new Error(`missing XML: ${name}`);
+    }
     const isCoreProtocol = CORE_PROTOCOLS.has(name);
-    for (const c of doc.children) {
-      if (c.tag !== "interface") continue;
-      if (name === "wayland.xml" && SKIP_CORE.has(c.attrs.name)) continue;
-      if (isCoreProtocol) coreInterfaces.add(c.attrs.name);
-      ifaceMap.set(c.attrs.name, {
-        name: c.attrs.name,
-        version: Number(c.attrs.version),
-        requests: c.children.filter((x) => x.tag === "request").map((x) => ({
-          name: x.attrs.name,
-          since: Number(x.attrs.since || 1),
-          isDestructor: x.attrs.type === "destructor",
-          args: x.children.filter((a) => a.tag === "arg").map((a) => ({
-            name: a.attrs.name, type: a.attrs.type, interface: a.attrs.interface || null,
-            allowNull: a.attrs["allow-null"] === "true", enum: a.attrs.enum || null,
-          })),
-        })),
-        events: c.children.filter((x) => x.tag === "event").map((x) => ({
-          name: x.attrs.name,
-          since: Number(x.attrs.since || 1),
-          isDestructor: x.attrs.type === "destructor",
-          args: x.children.filter((a) => a.tag === "arg").map((a) => ({
-            name: a.attrs.name, type: a.attrs.type, interface: a.attrs.interface || null,
-            allowNull: a.attrs["allow-null"] === "true", enum: a.attrs.enum || null,
-          })),
-        })),
-        enums: c.children.filter((x) => x.tag === "enum").map((x) => ({
-          name: x.attrs.name,
-          bitfield: x.attrs.bitfield === "true",
-          entries: x.children.filter((e) => e.tag === "entry").map((e) => ({
-            name: e.attrs.name,
-            value: (e.attrs.value.startsWith("0x") || e.attrs.value.startsWith("0X")
-              ? parseInt(e.attrs.value, 16) : parseInt(e.attrs.value, 10)) >>> 0,
-          })),
-        })),
-      });
+    for (const iface of parseProtocolInterfaces(p, { skipCore: name === "wayland.xml" })) {
+      if (isCoreProtocol) coreInterfaces.add(iface.name);
+      ifaceMap.set(iface.name, iface);
     }
   }
 
@@ -555,7 +709,10 @@ function main() {
   ].join("\n");
 
   const stats = {};
-  for (const [bucket, names] of Object.entries(BUCKETS)) {
+  const bucketEntries = onlyBucket !== null
+    ? [[onlyBucket, BUCKETS[onlyBucket]]]
+    : Object.entries(BUCKETS);
+  for (const [bucket, names] of bucketEntries) {
     const isMixed =
       names.some((n) => coreInterfaces.has(n)) && names.some((n) => !coreInterfaces.has(n));
     const body = names.map((n) => {
@@ -563,11 +720,17 @@ function main() {
       if (!iface) throw new Error(`missing interface ${n} for bucket ${bucket}`);
       assigned.add(n);
       const code = emitInterface(iface);
+      if (KDE_BLUR_INTERFACES.has(n)) return `${KDE_BLUR_CFG}\n${code}`;
       return isMixed && !coreInterfaces.has(n) ? `${EXTENDED_CFG}\n${code}` : code;
     }).join("\n\n");
     const content = (isMixed ? mixedHeader : header) + body + "\n";
     writeFileSync(join(outDir, `${bucket}.rs`), content);
     stats[`${bucket}.rs`] = content.split("\n").length - 1;
+  }
+
+  if (onlyBucket !== null) {
+    console.log(JSON.stringify({ onlyBucket, totalInterfaces: assigned.size, stats }, null, 2));
+    return;
   }
 
   const unassigned = [...ifaceMap.keys()].filter((k) => !assigned.has(k));
@@ -581,12 +744,17 @@ function main() {
   const allReexports = Object.entries(BUCKETS)
     .flatMap(([b, names]) => {
       const coreNames = names.filter((n) => coreInterfaces.has(n));
-      const extNames = names.filter((n) => !coreInterfaces.has(n));
+      const extNames = names.filter((n) => !coreInterfaces.has(n) && !KDE_BLUR_INTERFACES.has(n));
+      const kdeBlurNames = names.filter((n) => KDE_BLUR_INTERFACES.has(n));
       const lines = [];
       if (coreNames.length > 0) lines.push(`    pub use super::${b}::{${coreNames.join(", ")}};`);
       if (extNames.length > 0) {
         lines.push(`    ${EXTENDED_CFG}`);
         lines.push(`    pub use super::${b}::{${extNames.join(", ")}};`);
+      }
+      if (kdeBlurNames.length > 0) {
+        lines.push(`    ${KDE_BLUR_CFG}`);
+        lines.push(`    pub use super::${b}::{${kdeBlurNames.join(", ")}};`);
       }
       return lines;
     })
@@ -595,7 +763,7 @@ function main() {
     .map((n) =>
       coreInterfaces.has(n)
         ? `    &all::${n}::${upper(n)}_DESC,`
-        : `    ${EXTENDED_CFG}\n    &all::${n}::${upper(n)}_DESC,`,
+        : `    ${KDE_BLUR_INTERFACES.has(n) ? KDE_BLUR_CFG : EXTENDED_CFG}\n    &all::${n}::${upper(n)}_DESC,`,
     )
     .join("\n");
   const coreIfaceCount = [...assigned].filter((n) => coreInterfaces.has(n)).length;

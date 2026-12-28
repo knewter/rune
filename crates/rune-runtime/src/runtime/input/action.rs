@@ -7,6 +7,7 @@ mod burst;
 pub use burst::run_with_burst_guard_for_test;
 #[doc(hidden)] pub mod dispatch;
 #[doc(hidden)] pub mod host_callbacks;
+#[doc(hidden)] pub mod meta;
 #[doc(hidden)] pub mod queue;
 
 #[doc(hidden)] pub use queue::action_path;
@@ -65,10 +66,15 @@ use queue::{handler_name_for, stall_path};
     VisibleRowsDetail(types::NodePath, crate::el::VisibleRows),
     Layout(types::NodePath, [f32; 4]),
     ScreenLayout(types::NodePath, [f32; 4]),
+    /// `El::on_layout_bounds*`: laid-out rect and per-axis layout bounds.
+    LayoutBounds(types::NodePath, [f32; 4], crate::el::layout_watch::LayoutBounds),
     /// `El::on_drawn_layout`; true when only a live value, scroll or animation moved it.
     DrawnLayout(types::NodePath, [f32; 4], bool),
     /// `El::on_visible`: the element came on screen or left it.
     Visible(types::NodePath, bool),
+    /// `El::on_visible`: a previously visible element left the observer set (removed, exiting,
+    /// undrawn, or lost its handler), carrying its latest handler to report `false`.
+    VisibleGone(types::NodePath, crate::el::WindowFocusFn),
     /// `El::on_intersection`: the element crossed a configured ratio threshold.
     Intersection(types::NodePath, crate::IntersectionEntry),
     Press(String, crate::PointerButton, bool, Option<PointerEvent>, u32), // true for a touch tap, consecutive press count
@@ -79,6 +85,8 @@ use queue::{handler_name_for, stall_path};
     ModifiedPress(String, crate::Mods, bool, Option<PointerEvent>, u32),
     /// `El::on_any_press`: passive window-wide mouse button-down observer.
     AnyPress(types::NodePath, crate::PointerButton, PointerEvent),
+    /// `El::on_press_within`: container button-down observer queued after focus moves.
+    PressWithin(types::NodePath, crate::PointerButton),
     /// A text's link, the button that clicked it, whether it was a touch tap, its pointer point, and consecutive press count.
     Link(String, usize, crate::PointerButton, bool, Option<PointerEvent>, u32),
     /// `El::on_link_secondary`: the text, its link, the press, whether a real pointer triggered it, and consecutive press count.
@@ -90,6 +98,9 @@ use queue::{handler_name_for, stall_path};
     /// whether any mouse button was held.
     TextHoverOffset(types::NodePath, Option<usize>, bool),
     SecondaryPress(String, PointerEvent, u32),
+    /// An outside primary press that dismissed a modal with `El::modal_primary_repost(true)` and
+    /// waits for dismissal to commit and rebuild hit-testing before replaying to what lies beneath.
+    PrimaryRepost(Box<PrimaryRepost>),
     /// A same-frame outside secondary press that dismissed a menu modal on Windows and waits for
     /// the dismissal to commit and rebuild hit-testing before resolving what lies under it.
     SecondaryRepost {
@@ -160,7 +171,9 @@ use queue::{handler_name_for, stall_path};
     /// A `Tx::clipboard_formats` callback's id and the advertised MIME types.
     ClipboardFormats(u64, Vec<String>),
     /// A `Tx::read_clipboard_format` callback's id and the raw format bytes.
-    ClipboardFormatRead(u64, Option<Vec<u8>>),
+    ClipboardFormatRead(u64, Result<Vec<u8>, crate::ClipboardReadError>),
+    /// A `Tx::read_drop_format` callback and its bounded payload result.
+    DropFormatRead(crate::el::drop::DropReadFn, Result<Vec<u8>, crate::el::DropReadError>),
     /// A `Tx::copy_then`, `Tx::copy_rich_then`, `Tx::copy_formats_then`, or
     /// `Tx::copy_image_then` callback and what came of the copy.
     CopyImageDone(crate::el::CopyImageFn, Result<(), crate::CopyImageError>),
@@ -208,6 +221,16 @@ use queue::{handler_name_for, stall_path};
     HostBlur(Option<crate::FocusExit>),
     /// What assistive technology asked of an element (`a11y/actions.rs`).
     A11y(String, crate::runtime::semantic::A11yAct),
+}
+
+/// Boxed payload for [`Action::PrimaryRepost`].
+#[doc(hidden)] pub struct PrimaryRepost {
+    #[doc(hidden)] pub modal: String,
+    #[doc(hidden)] pub outer: Option<String>,
+    #[doc(hidden)] pub anchor: Option<String>,
+    #[doc(hidden)] pub down: (f32, f32),
+    #[doc(hidden)] pub up: Option<(f32, f32)>,
+    #[doc(hidden)] pub touch: bool,
 }
 
 /// Boxed payload for [`Action::SecondaryRepost`].

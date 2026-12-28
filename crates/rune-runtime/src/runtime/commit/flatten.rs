@@ -282,6 +282,31 @@ fn prepare_node_text(
     let defer_shape = t.memo_ctx.committing
         && old_node.is_some_and(Node::deferred_offscreen)
         && t.memo_ctx.frozen_texts.is_none_or(|m| m.is_empty());
+    if let Some(mode) = header.text_wrap
+        && !header.in_secure
+        && let Some(ts) = text.as_mut()
+        && !ts.redacted
+        && ts.explicit_text_wrap().is_none()
+    {
+        ts.set_text_wrap_mode(mode);
+    }
+    if text.as_deref().is_some_and(|t| t.cold.font_synthesis != header.font_synthesis)
+        && let Some(t) = text.as_mut()
+    {
+        if header.font_synthesis.is_all() {
+            if let Some(extra) = t
+                .cold
+                .get_mut_if_some()
+                .and_then(|c| c.rare.get_mut_if_some())
+                .and_then(|r| r.extra.get_mut_if_some())
+            {
+                extra.font_synthesis = header.font_synthesis;
+            }
+        } else {
+            t.cold.font_synthesis = header.font_synthesis;
+        }
+        t.clear_shape();
+    }
     let mut m = prepare_text(
         text,
         input,

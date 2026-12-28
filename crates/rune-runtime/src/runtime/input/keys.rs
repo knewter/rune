@@ -72,11 +72,11 @@ impl RuntimeCore {
         commands: &crate::edit::KeyCommands,
         one: &mut Tx,
     ) -> input::KeyOutcome {
-        let prev_visual = one.replace_input_visual(self.focused_input_visual_for(None));
+        let visual_guard = crate::Tx::scope_input_visual(self.focused_input_visual_for(None));
         let before_period = self.edit.pending_period_space;
         let outcome = self.route_key_inner(app, ev, repeat, commands, one);
         smart_period::clear_if_unconsumed(&mut self.edit.pending_period_space, before_period);
-        one.replace_input_visual(prev_visual);
+        drop(visual_guard);
         outcome
     }
 
@@ -142,7 +142,7 @@ impl RuntimeCore {
             self.cancel_pending_keymap();
             return Handled;
         }
-        if !repeat && !composing && !app.playground_typing() && self.dispatch_menu_shortcut(app, ev, one, false) { self.cancel_pending_keymap(); return Handled; }
+        if !repeat && !composing && !app.playground_typing() && !self.focus_claims_menu_keys() && self.dispatch_menu_shortcut(app, ev, one, false) { self.cancel_pending_keymap(); return Handled; }
         let active_layer = self.active_key_layer();
         let layer_scope = active_layer.filter(|&l| self.focus_inside_layer(l));
         if let Some(layer) = active_layer && layer_scope.is_none() && self.run_key_layer(app, layer, ev, one) {
@@ -237,7 +237,8 @@ impl RuntimeCore {
     ) -> input::KeyOutcome {
         use input::KeyOutcome::Handled;
         let physical_key = one.physical_key;
-        if self.element_key(app, ev, one, layer_scope) { return Handled; }
+        if self.element_key(app, ev, one, layer_scope) { let _ = one.take_cold(|c| &mut c.defer_to_menu); return Handled; }
+        if one.take_cold(|c| &mut c.defer_to_menu) { return self.finish_deferred_menu_key(app, ev, repeat, one); }
         if self.default_button_key(app, ev, one, layer_scope) { return Handled; }
         if self.playground_nav(app, ev, one) { return Handled; }
         if self.focused_input().is_some() {
@@ -279,7 +280,7 @@ impl RuntimeCore {
                 focus::FocusKeyOutcome::Ignored => {}
             }
         }
-        if !ext_mod && ev.edit_command_on(key_platform) == Some('v') && let Some(target) = self.paste_target() {
+        if !ext_mod && ev.edit_command_on(key_platform) == Some('v') && (self.kbd.shift_insert_pastes || !matches!(ev.key, crate::edit::Key::Insert)) && let Some(target) = self.paste_target() {
             // Capture the target in event order, before another queued click can
             // change focus. An empty/image clipboard still consumes the command.
             self.queue_paste_request(Some(target));
@@ -330,9 +331,9 @@ impl RuntimeCore {
             if self.has_secure_focus() { log_event!(self, "key [redacted]"); } else { log_event!(self, "key {:?}", ev.key); }
             return Handled;
         }
-        if !repeat && !self.composing(app) && !app.playground_typing() && self.dispatch_menu_shortcut(app, ev, one, true) { return Handled; }
+        if !repeat && !self.composing(app) && !app.playground_typing() && self.dispatch_fallback_menu_shortcut(app, ev, one) { return Handled; }
         one.physical_key = None;
-        if !ext_mod && ev.edit_command_on(key_platform) == Some('v') && self.app_paste_handler().is_some() {
+        if !ext_mod && ev.edit_command_on(key_platform) == Some('v') && (self.kbd.shift_insert_pastes || !matches!(ev.key, crate::edit::Key::Insert)) && self.app_paste_handler().is_some() {
             self.queue_paste_request(None);
             one.local_only = true;
             return Handled;
@@ -398,17 +399,15 @@ impl RuntimeCore {
         {
             return true;
         }
+        let edit_cmd = ev.edit_command_on(key_platform);
         let input_handles = if cmd_dispatch == CommandDispatch::SuppressText
-            || (ext_mod && matches!(&ev.key, crate::edit::Key::Text(_) | crate::edit::Key::Command(_)))
+            || (ext_mod && (matches!(&ev.key, crate::edit::Key::Text(_) | crate::edit::Key::Command(_)) || edit_cmd.is_some()))
         {
             false
         } else if !ext_mod && ev.control_binding_on(key_platform).is_some() {
             true
-        } else if !ext_mod
-            && (matches!(&ev.key, crate::edit::Key::Command(_))
-                || (matches!(&ev.key, crate::edit::Key::Text(_)) && ev.edit_command_on(key_platform).is_some()))
-        {
-            match ev.edit_command_on(key_platform) {
+        } else if !ext_mod && (matches!(&ev.key, crate::edit::Key::Command(_)) || edit_cmd.is_some()) {
+            match edit_cmd {
                 Some('a') => true,
                 Some('z') => !read_only,
                 Some('y') => !read_only && !mac,
@@ -419,7 +418,7 @@ impl RuntimeCore {
             match &ev.key {
                 crate::edit::Key::Function(_) | crate::edit::Key::ContextMenu | crate::edit::Key::Tab | crate::edit::Key::PageUp | crate::edit::Key::PageDown
                 | crate::edit::Key::Insert | crate::edit::Key::PrintScreen | crate::edit::Key::CapsLock | crate::edit::Key::NumLock | crate::edit::Key::ScrollLock | crate::edit::Key::ModeChange | crate::edit::Key::GroupNext | crate::edit::Key::Pause
-                | crate::edit::Key::Media(_) | crate::edit::Key::BrowserBack | crate::edit::Key::BrowserForward => false,
+                | crate::edit::Key::Media(_) | crate::edit::Key::BrowserBack | crate::edit::Key::BrowserForward | crate::edit::Key::Dead(_) => false,
                 // Alt+Space is the window menu's, so a field leaves it to the shell.
                 _ if ev.is_window_menu_chord_on(key_platform) => false,
                 _ => !ev.is_command_chord_on(key_platform),
@@ -578,9 +577,9 @@ impl RuntimeCore {
                 (before, self.focused_input_visual_for(None))
             }
         };
-        let prev_visual = one.replace_input_visual(visual);
+        let visual_guard = crate::Tx::scope_input_visual(visual);
         let took = if let Some((access, budget)) = access.as_ref().zip(input_budget) {
-            let Some(edit) = access(app.states()) else { one.replace_input_visual(prev_visual); return false; };
+            let Some(edit) = access(app.states()) else { return false; };
             let overrides = selection::click::ViewEditOverrides { input_budget: Some(budget), ..Default::default() };
             let saved = selection::click::SavedEditOverrides::apply(edit, overrides);
             let guard = selection::click::StateOverrideGuard::new(app, access, saved);
@@ -588,7 +587,7 @@ impl RuntimeCore {
         } else {
             Tx::took(f(app.states(), ev, one), one)
         };
-        one.replace_input_visual(prev_visual);
+        drop(visual_guard);
         if !took {
             return false;
         }

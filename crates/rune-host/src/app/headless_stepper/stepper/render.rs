@@ -181,6 +181,7 @@ use super::resolve_stepper_capture_plan;
     let _encode = StageGuard::enter(FrameStage::Encode);
     let clear = rt_core.clear_color_for([wp as f32, hp as f32]);
     renderer.set_fade_stops(rt_core.fade_stops());
+    renderer.set_dither(rt_core.dither());
     renderer.set_element_shaders(rt_core.element_shaders());
     renderer.set_layer_masks(rt_core.layer_masks());
     renderer.set_layer_motion_blurs(rt_core.layer_motion_blurs());
@@ -323,7 +324,10 @@ use super::resolve_stepper_capture_plan;
     mut args: SubmitArgs,
 ) -> Result<SubmitOut, SubmitErr> {
     #[cfg(not(target_arch = "wasm32"))]
-    if recorded_gpu_timestamps && let Some(timer) = gpu_timer.as_ref() {
+    if recorded_gpu_timestamps
+        && let Some(timer) = gpu_timer.as_ref()
+        && !timer.needs_deferred_resolve()
+    {
         timer.resolve_into(&mut args.encoder);
     }
 
@@ -380,7 +384,7 @@ use super::resolve_stepper_capture_plan;
 
     #[cfg(not(target_arch = "wasm32"))]
     let gpu_ms = if recorded_gpu_timestamps {
-        gpu_timer.and_then(|timer| timer.read_ms(&gpu.device))
+        gpu_timer.and_then(|timer| timer.resolve_and_read_ms(&gpu.device, &gpu.queue))
     } else {
         None
     };

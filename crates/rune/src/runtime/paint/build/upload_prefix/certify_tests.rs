@@ -73,6 +73,7 @@ fn lazy_certification_skips_headless_frames_and_caches_repeated_queries() {
     rt.frame(0.0);
     for step in 1..=5 {
         rt.state.tail.set(format!("v{step}"));
+        rt.core_mut().paint.fast.or_insert().clear_idle_stamp();
         rt.frame(dt);
     }
     assert_eq!(
@@ -189,6 +190,7 @@ fn wide_sibling_tree_memoizes_parent_inh_check_to_tree_depth() {
         rt.set_paint_keep_copies(copies_mode);
         rt.frame(0.0);
         rt.state.tail.set("w1");
+        rt.core_mut().paint.fast.or_insert().clear_idle_stamp();
         rt.frame(dt);
 
         let prev = rt.core().paint.keep.or_init().instances.clone();
@@ -227,6 +229,7 @@ fn inh_cold_eq_sans_clip_spill_matches_inh_keys_and_handles_signed_zero_nan_and_
         brightness: 0.9,
         color_matrix: Some(ColorMatrix::invert(0.5)),
         smart_invert_exempt: true,
+        font_smoothing: Some(crate::text::FontSmoothing::Off),
         cover: [2.0, -3.0],
         pressed: 0.25,
         press_to: Some(Color { r: 0.2, g: 0.4, b: 0.6, a: 0.8 }),
@@ -307,6 +310,14 @@ fn inh_cold_eq_sans_clip_spill_matches_inh_keys_and_handles_signed_zero_nan_and_
     let mut diff_screen = rich;
     diff_screen.screen_units = ScreenScale::NONE;
     assert!(!rich.eq_sans_clip_spill(&diff_screen));
+
+    let mut diff_fs = rich;
+    diff_fs.font_smoothing = Some(crate::text::FontSmoothing::On);
+    assert!(!rich.eq_sans_clip_spill(&diff_fs));
+    assert_ne!(
+        inh_keys(&base_inh, &InhMod::DEFAULT, &rich, false, (NO_CLIP, NO_CLIP)),
+        inh_keys(&base_inh, &InhMod::DEFAULT, &diff_fs, false, (NO_CLIP, NO_CLIP)),
+    );
 
     let mut diff_glide = rich;
     diff_glide.rigid_gliding = [false, false];
@@ -628,6 +639,7 @@ fn prefix_spine_descends_balanced_self_layer_and_rejects_non_pointwise_layer() {
     rt.frame(0.0);
     let prev = rt.instances.clone();
     rt.state.tail.set("a2");
+    rt.core_mut().paint.fast.or_insert().clear_idle_stamp();
     rt.frame(1.0 / 60.0);
 
     let proof = rt
@@ -656,6 +668,7 @@ fn prefix_spine_descends_balanced_self_layer_and_rejects_non_pointwise_layer() {
     rot.set_paint_keep_copies(true);
     rot.frame(0.0);
     rot.state.tail.set("b2");
+    rot.core_mut().paint.fast.or_insert().clear_idle_stamp();
     rot.frame(1.0 / 60.0);
     let rot_proof = rot.upload_prefix_proof().expect("proof record present");
     assert!(
@@ -688,6 +701,7 @@ fn small_prefix_and_small_suffix_certify_alongside_interior_clean_spans() {
     let prev = rt.instances.clone();
     rt.state.early.set("cc");
     rt.state.mid_dirty.set("dd");
+    rt.core_mut().paint.fast.or_insert().clear_idle_stamp();
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.instances.len(), prev.len());
 

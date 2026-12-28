@@ -502,6 +502,23 @@ fn properties_and_resource_db_and_hostname_work() {
     let trailing = resource_manager::Database::new_from_data(b"Xft*: 99\n");
     assert_eq!(trailing.get_string("Xft.dpi", ""), None);
 
+    // Loose wildcard matching chooses the earliest feasible position (highest lexicographic rank)
+    // and respects tight suffixes without exponential backtracking.
+    let multi = resource_manager::Database::new_from_data(b"*a*b: loose\n*a.b: tight\n");
+    assert_eq!(multi.get_string("a.a.b", "A.A.B"), Some("loose"));
+    let tight_only = resource_manager::Database::new_from_data(b"*a.b: tight\n");
+    assert_eq!(tight_only.get_string("a.a.b", "A.A.B"), Some("tight"));
+
+    let adversarial = format!("{}*c: 1\n", "*a".repeat(20));
+    let adv_db = resource_manager::Database::new_from_data(adversarial.as_bytes());
+    let long_name = vec!["a"; 40].join(".");
+    let long_class = vec!["A"; 40].join(".");
+    assert_eq!(adv_db.get_string(&long_name, &long_class), None);
+
+    let adv_match = format!("{}*a: hit\n", "*a".repeat(20));
+    let adv_match_db = resource_manager::Database::new_from_data(adv_match.as_bytes());
+    assert_eq!(adv_match_db.get_string(&long_name, &long_class), Some("hit"));
+
     assert!(local_hostname().is_some_and(|h| !h.is_empty()));
 }
 
@@ -712,4 +729,48 @@ fn parse_xi_list_properties_valid_empty_and_truncated() {
     let mut overflow = [0u8; 32];
     wr_u16(&mut overflow, 8, u16::MAX);
     assert_eq!(xinput::parse_xi_list_properties(&overflow), Err(ParseError::InsufficientData));
+}
+
+#[test]
+fn with_connect_lock_serializes_concurrent_callers_and_recovers_from_poison() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Barrier;
+
+    const THREADS: usize = 8;
+    const ITERS: usize = 32;
+
+    let barrier = Barrier::new(THREADS);
+    let active = AtomicUsize::new(0);
+    let max_active = AtomicUsize::new(0);
+    let completed = AtomicUsize::new(0);
+
+    std::thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..ITERS {
+                    let seen = super::with_connect_lock(|| {
+                        let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
+                        max_active.fetch_max(cur, Ordering::AcqRel);
+                        std::thread::yield_now();
+                        active.fetch_sub(1, Ordering::AcqRel);
+                        cur
+                    });
+                    assert_eq!(seen, 1);
+                    completed.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+
+    assert_eq!(max_active.load(Ordering::Acquire), 1);
+    assert_eq!(completed.load(Ordering::Relaxed), THREADS * ITERS);
+
+    let panicked: std::thread::Result<u32> = std::panic::catch_unwind(|| {
+        super::with_connect_lock(|| panic!("intentional panic to verify poison recovery"))
+    });
+    assert!(panicked.is_err());
+
+    let after_poison = super::with_connect_lock(|| 42u32);
+    assert_eq!(after_poison, 42);
 }

@@ -679,10 +679,12 @@ fn step_single_move(
             effects.push(TouchEffect::CancelDrag);
             let pan = match res.across {
                 Some(id) => Some((id, true)),
-                None => (!horizontal_bias).then_some(scroll).flatten().map(|id| (id, false)),
+                // A finger that went mostly sideways with nothing to pan that way still pans up and
+                // down when it went that way too.
+                None => (!horizontal_bias || dy != 0.0).then_some(scroll).flatten().map(|id| (id, false)),
             };
             if let Some((id, horizontal)) = pan {
-                effects.push(TouchEffect::BeginPan { origin: f.origin, horizontal: horizontal_bias, across: res.across, vertical: scroll });
+                effects.push(TouchEffect::BeginPan { origin: f.origin, horizontal, across: res.across, vertical: scroll });
                 f.mode = Mode::Pan { scroll: id, horizontal, origin: PanOrigin::Pressed };
             } else {
                 effects.push(TouchEffect::EndScroll { scroll, velocity: 0.0 });
@@ -694,10 +696,11 @@ fn step_single_move(
             f.mode = match (res.across, scroll) {
                 (Some(id), _) => Mode::Pan { scroll: id, horizontal: true, origin: PanOrigin::Pressed },
                 (None, Some(id)) => Mode::Pan { scroll: id, horizontal: false, origin: PanOrigin::Pressed },
-                (None, None) => {
+                (None, None) if horizontal_bias => {
                     if tap_focus { effects.push(TouchEffect::BeginTouchSelectionDrag { origin: f.origin }); }
                     Mode::Drag
                 }
+                (None, None) => Mode::Cancelled,
             };
         }
         effects.push(TouchEffect::CancelHold);
@@ -820,11 +823,11 @@ fn step_single_end(
     effects.push(TouchEffect::CancelHold);
     let velocity = match f.mode {
         Mode::Pan { origin: PanOrigin::Caught(boost), .. } if !cancelled => {
-            let release = clamp_touch_fling_velocity(f.vel.release_velocity(time));
+            let release = clamp_touch_fling_velocity(f.vel.touch_fling_velocity(time));
             apply_fling_boost(release, boost, time)
         }
         Mode::Pan { origin: PanOrigin::Pressed, .. } if !cancelled => {
-            clamp_touch_fling_velocity(f.vel.release_velocity(time))
+            clamp_touch_fling_velocity(f.vel.touch_fling_velocity(time))
         }
         _ => 0.0,
     };

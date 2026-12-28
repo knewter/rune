@@ -1,3 +1,4 @@
+use super::lex::{Delim, MAX_DELIM_DEPTH, Token, lex};
 use crate::guard::{GuardOutcome, check_edit, check_edit_in_crate, contract};
 
 #[test]
@@ -259,4 +260,240 @@ fn destructuring_and_deref_control_flow_assignments_allow_eq_while_bare_eq_rejec
             "expected SyntaxError for: {bad}"
         );
     }
+}
+
+#[test]
+fn delimiter_nesting_depth_cap_and_iterative_token_drop_prevent_stack_overflow() {
+    assert_eq!(MAX_DELIM_DEPTH, 128);
+
+    std::thread::Builder::new()
+        .name("guard-delim-depth".into())
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            // Exact boundary: 128 nested delimiters succeed in `lex`, 129 fail with depth_limit.
+            for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
+                let at_limit = format!(
+                    "{}{}",
+                    open.to_string().repeat(MAX_DELIM_DEPTH),
+                    close.to_string().repeat(MAX_DELIM_DEPTH)
+                );
+                assert!(lex(&at_limit).is_ok(), "depth {MAX_DELIM_DEPTH} for {open}{close}");
+
+                let over_limit = format!(
+                    "{}{}",
+                    open.to_string().repeat(MAX_DELIM_DEPTH + 1),
+                    close.to_string().repeat(MAX_DELIM_DEPTH + 1)
+                );
+                let err = lex(&over_limit).expect_err("depth MAX_DELIM_DEPTH + 1 must fail");
+                assert!(err.is_depth_limit(), "expected depth-limit error, got: {err}");
+            }
+
+            // Valid Rust function at exact total depth 128 (`{` + 127 nested parens) still patches,
+            // while 128 inner parens (total depth 129) triggers conservative RestartNeeded.
+            let body_128_a = format!(
+                "fn f() -> i32 {{ {}1{} }}",
+                "(".repeat(MAX_DELIM_DEPTH - 1),
+                ")".repeat(MAX_DELIM_DEPTH - 1)
+            );
+            let body_128_b = format!(
+                "fn f() -> i32 {{ {}2{} }}",
+                "(".repeat(MAX_DELIM_DEPTH - 1),
+                ")".repeat(MAX_DELIM_DEPTH - 1)
+            );
+            assert_eq!(check_edit(&body_128_a, &body_128_b), GuardOutcome::Compatible);
+
+            let body_129 = format!(
+                "fn f() -> i32 {{ {}1{} }}",
+                "(".repeat(MAX_DELIM_DEPTH),
+                ")".repeat(MAX_DELIM_DEPTH)
+            );
+            let err = contract(&body_129).expect_err("depth 129 must error");
+            assert!(err.is_depth_limit(), "expected depth-limit error, got: {err}");
+            assert_eq!(check_edit(&body_128_a, &body_129), GuardOutcome::RestartNeeded);
+            assert_eq!(check_edit(&body_129, &body_128_a), GuardOutcome::RestartNeeded);
+
+            // Real syntax error on either side still reports SyntaxError even beside depth limit.
+            assert!(matches!(
+                check_edit(&body_129, "fn f() { let = ; }"),
+                GuardOutcome::SyntaxError(_)
+            ));
+            assert!(matches!(
+                check_edit("fn f() { let = ; }", &body_129),
+                GuardOutcome::SyntaxError(_)
+            ));
+
+            // Wide sequential sibling groups at shallow depth are unaffected by the depth cap.
+            let wide_a = format!("fn f() {{ {} }}", "let _ = (1); ".repeat(512));
+            let wide_b = format!("fn f() {{ {} }}", "let _ = (2); ".repeat(512));
+            assert_eq!(check_edit(&wide_a, &wide_b), GuardOutcome::Compatible);
+
+            // Pathological 40,000-level nesting across all delimiter forms must never overflow.
+            let deep_parens = format!("{}{}", "(".repeat(40_000), ")".repeat(40_000));
+            let deep_brackets = format!("{}{}", "[".repeat(40_000), "]".repeat(40_000));
+            let deep_braces = format!("{}{}", "{".repeat(40_000), "}".repeat(40_000));
+            let deep_mixed = format!("{}{}", "([{".repeat(15_000), "}])".repeat(15_000));
+            let deep_use = format!(
+                "use a::{}b as c{};",
+                "{a::".repeat(20_000),
+                "}".repeat(20_000)
+            );
+            for input in [
+                &deep_parens,
+                &deep_brackets,
+                &deep_braces,
+                &deep_mixed,
+                &deep_use,
+            ] {
+                let err = contract(input).expect_err("deep nesting must fail cleanly");
+                assert!(err.is_depth_limit(), "expected depth-limit error, got: {err}");
+                assert_eq!(
+                    check_edit("fn ok() {}", input),
+                    GuardOutcome::RestartNeeded
+                );
+            }
+
+            // A deeply nested sibling file in `check_edit_in_crate` degrades cleanly without abort.
+            assert_eq!(
+                check_edit_in_crate(
+                    "pub const N: usize = 1;",
+                    "pub const N: usize = 2;",
+                    [deep_parens.as_str()],
+                ),
+                GuardOutcome::RestartNeeded
+            );
+
+            // Iterative `Drop for Token` handles arbitrarily deep synthetic `Token::Group` trees.
+            let mut tok = Token::Ident("leaf".to_owned());
+            for _ in 0..50_000 {
+                tok = Token::Group(Delim::Paren, vec![tok]);
+            }
+            drop(tok);
+        })
+        .expect("spawn guard depth thread")
+        .join()
+        .expect("guard depth thread panicked");
+}
+
+#[test]
+fn deep_const_expressions_and_delimiters_never_overflow_stack() {
+    // Run on a 1 MiB stack (matching Windows' default thread stack) to guarantee bounded frames.
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            // Deep flat unary, binary, cast, method-call, and reference-type chains must bail out
+            // of const scrubbing conservatively (`Ok` contract, `RestartNeeded` on edit) without
+            // overflowing.
+            let deep_unary = format!("const X: bool = {}true;", "! ".repeat(100_000));
+            assert!(contract(&deep_unary).is_ok());
+
+            let deep_unary_edited = format!("const X: bool = {}false;", "! ".repeat(100_000));
+            assert_eq!(
+                check_edit(&deep_unary, &deep_unary_edited),
+                GuardOutcome::RestartNeeded
+            );
+
+            let deep_binary = format!("const X: i32 = 1{};", " + 1".repeat(100_000));
+            assert!(contract(&deep_binary).is_ok());
+
+            let deep_cast = format!("const X: i32 = 1{};", " as i32".repeat(100_000));
+            assert!(contract(&deep_cast).is_ok());
+
+            let deep_methods = format!("const X: Foo = Foo::new(){};", ".a()".repeat(100_000));
+            assert!(contract(&deep_methods).is_ok());
+
+            let deep_ref_ty = format!("const X: {}i32 = 0;", "& ".repeat(100_000));
+            assert!(contract(&deep_ref_ty).is_ok());
+
+            // Deeply nested delimiters must report a depth-limit `GuardError` from `contract` and
+            // fall back conservatively to `RestartNeeded` (not `SyntaxError`) from `check_edit`,
+            // instead of overflowing recursive walks or `Token::Group` drop.
+            let deep_parens = format!(
+                "const X: i32 = {}1{};",
+                "(".repeat(100_000),
+                ")".repeat(100_000)
+            );
+            assert!(contract(&deep_parens).is_err_and(|e| e.is_depth_limit()));
+
+            let deep_braces_a =
+                format!("fn f() {}{}{}", "{".repeat(100_000), "1", "}".repeat(100_000));
+            let deep_braces_b =
+                format!("fn f() {}{}{}", "{".repeat(100_000), "2", "}".repeat(100_000));
+            assert_eq!(
+                check_edit("fn f() { 1 }", &deep_braces_a),
+                GuardOutcome::RestartNeeded
+            );
+            assert_eq!(
+                check_edit(&deep_braces_a, &deep_braces_b),
+                GuardOutcome::RestartNeeded
+            );
+            // A real syntax error alongside an over-depth file still reports `SyntaxError`.
+            assert!(matches!(
+                check_edit(&deep_braces_a, "fn f( {"),
+                GuardOutcome::SyntaxError(_)
+            ));
+
+            // Exact `MAX_PARSE_DEPTH` (128) boundary: height 128 still scrubs, height 129 bails
+            // out conservatively to `RestartNeeded`.
+            let unary_127_a = format!("const X: bool = {}true;", "! ".repeat(127));
+            let unary_127_b = format!("const X: bool = {}false;", "! ".repeat(127));
+            assert_eq!(check_edit(&unary_127_a, &unary_127_b), GuardOutcome::Compatible);
+
+            let unary_128_a = format!("const X: bool = {}true;", "! ".repeat(128));
+            let unary_128_b = format!("const X: bool = {}false;", "! ".repeat(128));
+            assert_eq!(
+                check_edit(&unary_128_a, &unary_128_b),
+                GuardOutcome::RestartNeeded
+            );
+
+            let bin_128_a = format!("const X: i32 = 1{};", " + 1".repeat(127));
+            let bin_128_b = format!("const X: i32 = 2{};", " + 2".repeat(127));
+            assert_eq!(check_edit(&bin_128_a, &bin_128_b), GuardOutcome::Compatible);
+
+            let bin_129_a = format!("const X: i32 = 1{};", " + 1".repeat(128));
+            let bin_129_b = format!("const X: i32 = 2{};", " + 2".repeat(128));
+            assert_eq!(
+                check_edit(&bin_129_a, &bin_129_b),
+                GuardOutcome::RestartNeeded
+            );
+
+            // Balanced sibling subtrees and wide arrays stay within the height cap and still scrub.
+            let half_a = format!("(1{})", " + 1".repeat(63));
+            let half_b = format!("(2{})", " + 2".repeat(63));
+            let balanced_a = format!("const X: i32 = {half_a} + {half_a};");
+            let balanced_b = format!("const X: i32 = {half_b} + {half_b};");
+            assert_eq!(check_edit(&balanced_a, &balanced_b), GuardOutcome::Compatible);
+
+            let wide_a = format!("const X: [i32; 500] = [{}];", vec!["1"; 500].join(", "));
+            let wide_b = format!("const X: [i32; 500] = [{}];", vec!["2"; 500].join(", "));
+            assert_eq!(check_edit(&wide_a, &wide_b), GuardOutcome::Compatible);
+
+            // Unrelated function body edits in the same file as an over-depth const still patch.
+            let over_a = format!(
+                "const X: bool = {}true; fn view() -> u32 {{ 1 }}",
+                "! ".repeat(128)
+            );
+            let over_b = format!(
+                "const X: bool = {}true; fn view() -> u32 {{ 2 }}",
+                "! ".repeat(128)
+            );
+            assert_eq!(check_edit(&over_a, &over_b), GuardOutcome::Compatible);
+
+            // Delimiter nesting boundary: 128 levels patches normally; 129 levels reports a
+            // depth-limit `GuardError` and falls back conservatively to `RestartNeeded`.
+            let delim_128_a = format!("fn f() {{{}}}", "(".repeat(127) + "1" + &")".repeat(127));
+            let delim_128_b = format!("fn f() {{{}}}", "(".repeat(127) + "2" + &")".repeat(127));
+            assert!(contract(&delim_128_a).is_ok());
+            assert_eq!(check_edit(&delim_128_a, &delim_128_b), GuardOutcome::Compatible);
+
+            let delim_129_a = format!("fn f() {{{}}}", "(".repeat(128) + "1" + &")".repeat(128));
+            let delim_129_b = format!("fn f() {{{}}}", "(".repeat(128) + "2" + &")".repeat(128));
+            assert!(contract(&delim_129_a).is_err_and(|e| e.is_depth_limit()));
+            assert_eq!(
+                check_edit(&delim_129_a, &delim_129_b),
+                GuardOutcome::RestartNeeded
+            );
+        })
+        .expect("spawn guard depth test thread")
+        .join()
+        .expect("guard depth test thread panicked");
 }

@@ -89,6 +89,7 @@ impl HostWaker {
     #[doc(hidden)] pub options: WindowOptions,
     #[doc(hidden)] pub logical_position: Option<(f64, f64)>,
     #[doc(hidden)] pub initial_placement: Option<crate::WindowPlacement>,
+    #[doc(hidden)] pub full_screen_display: Option<crate::DisplayTarget>,
     #[doc(hidden)] pub centered: bool,
     #[doc(hidden)] pub macos_window: crate::MacWindowOptions,
     #[doc(hidden)] pub windows_window: crate::WindowsWindowOptions,
@@ -126,6 +127,7 @@ impl HostWaker {
     #[doc(hidden)] pub inspect_socket: bool,
     #[doc(hidden)] pub release_gpu: bool,
     #[doc(hidden)] pub release_gpu_minimized: Option<std::time::Duration>,
+    #[doc(hidden)] pub release_surface_hidden: Option<std::time::Duration>,
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     #[doc(hidden)] pub cpu_first: crate::CpuFirst,
     #[doc(hidden)] pub keyboard_dispatch: crate::KeyboardDispatch,
@@ -221,6 +223,7 @@ impl Host {
             on_placement,
             logical_position,
             initial_placement,
+            full_screen_display,
             centered,
         } = std::mem::take(&mut app.placement);
         let cfg = core::WindowHostConfig {
@@ -228,6 +231,7 @@ impl Host {
             titlebar: app.titlebar,
             logical_position,
             initial_placement,
+            full_screen_display,
             centered,
             macos_window: std::mem::take(&mut app.macos_window),
             windows_window: std::mem::take(&mut app.windows_window),
@@ -255,6 +259,7 @@ impl Host {
             keep_running: app.keep_running,
             release_gpu: app.release_gpu,
             release_gpu_minimized: app.release_gpu_minimized,
+            release_surface_hidden: app.release_surface_hidden,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             cpu_first: app.cpu_first,
             keyboard_dispatch: app.keyboard_dispatch,
@@ -388,6 +393,7 @@ impl Host {
             mut options,
             logical_position,
             initial_placement,
+            full_screen_display,
             centered,
             macos_window,
             windows_window,
@@ -425,6 +431,7 @@ impl Host {
             inspect_socket,
             release_gpu,
             release_gpu_minimized,
+            release_surface_hidden,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             cpu_first,
             keyboard_dispatch,
@@ -574,6 +581,7 @@ impl Host {
             native_handle.native.skip_taskbar.store(windows_window.skip_taskbar, Ordering::Release);
         }
         let mut reopen = ReopenState::new(open_as);
+        reopen.full_screen_display = full_screen_display;
         if let Some(saved) = initial_placement {
             let (pos, size) = crate::window::placement::placement_to_reopen_state(
                 saved,
@@ -640,9 +648,14 @@ impl Host {
             a11y_turn: super::events::A11yTurnState::default(),
             _incoming: incoming,
             release_gpu,
+            #[cfg(target_os = "macos")]
+            pending_fullscreen_release: false,
             release_gpu_minimized,
             minimized_gpu: super::minimized_gpu::MinimizedGpu::default(),
             minimized_gpu_seq: crate::machine::Seq::new(),
+            release_surface_hidden,
+            hidden_surface: super::hidden_surface::HiddenSurface::default(),
+            hidden_surface_seq: crate::machine::Seq::new(),
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             cpu_first,
             keyboard_dispatch,
@@ -719,6 +732,7 @@ impl Host {
             meter,
             idle_inhibit,
             shortcuts_inhibit: crate::platform::shortcuts_inhibit::ShortcutsInhibit::new(inhibit_shortcuts, Arc::new(move || { shortcuts_proxy.send_event(WakeEvent::App(slot)).ok(); })),
+            keyboard_layout_gen: None,
             #[cfg(target_os = "macos")]
             present_log,
             #[cfg(any(target_os = "macos", target_os = "windows"))]

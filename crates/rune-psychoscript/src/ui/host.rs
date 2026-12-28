@@ -137,6 +137,12 @@ impl HostTemplates {
             HostTemplate { entries, budget_used, _pinned: pinned },
         );
     }
+
+    #[cfg(test)]
+    #[cfg(feature = "compiler")]
+    pub(crate) fn stats(&self) -> (usize, u64, u64) {
+        (self.entries.len(), self.stats.0, self.stats.1)
+    }
 }
 
 enum HostEntries {
@@ -253,7 +259,31 @@ impl Press {
     }
 
     pub fn run<S: 'static>(&self, s: &mut S, tx: &mut rune::Tx, fields: Vec<(&'static str, Data)>) {
-        super::run_press(s, tx, &self.cb, self.key.clone(), &fields.into());
+        super::run_event(s, tx, &self.cb, "press", self.key.clone(), fields.into());
+    }
+}
+
+/// A JS callback kept past the host node's build so custom `El` or menu callbacks can invoke it
+/// with an explicit event `kind` and fields.
+#[derive(Clone)]
+pub struct Invoker {
+    cb: Rc<Callback>,
+    key: Option<Rc<str>>,
+}
+
+impl Invoker {
+    /// Invokes the JS callback with `ev.kind` set to `kind`, base fields (`key`, `shift`, `alt`,
+    /// `mod`), and `fields` written afterwards (so entries in `fields` can override the base
+    /// fields). Runs through [`crate::EventRouter`] and [`crate::ScriptOptions::around`] like
+    /// [`Press::run`].
+    pub fn run<S: 'static>(
+        &self,
+        s: &mut S,
+        tx: &mut rune::Tx,
+        kind: &'static str,
+        fields: Vec<(&'static str, Data)>,
+    ) {
+        super::run_event(s, tx, &self.cb, kind, self.key.clone(), fields.into());
     }
 }
 
@@ -374,6 +404,15 @@ impl NodeArgs {
             attach: self.attach,
             key,
         })
+    }
+
+    /// Captures a JS function prop as an [`Invoker`] so custom `El` or menu callbacks can fire it
+    /// later via [`Invoker::run`] with an explicit `ev.kind` and fields (written after `key`,
+    /// `shift`, `alt`, and `mod`, and routed through [`crate::EventRouter`] /
+    /// [`crate::ScriptOptions::around`] like [`Self::press_later`]).
+    pub fn event_later(&self, name: &str) -> Option<Invoker> {
+        let key = self.key();
+        self.handler(name).map(|h| Invoker { cb: h.0, key })
     }
 
     fn attach_handler(
@@ -540,6 +579,7 @@ pub(crate) fn ui_host(
         build_from(ctx, el, &node_args, &node, over_val.is_some())
     })();
 
+    if built.is_err() { top(|f| f.drop_taken_scrolls()); }
     let handle = built.map_err(|msg| ctx.error(&msg))?;
     Ok(wrap_handle(handle))
 }
@@ -759,7 +799,17 @@ impl Apply<'_> {
                 | Atom::OnDrag
                 | Atom::OnLink
                 | Atom::OnScroll,
-            ) => self.check_unknown(name, own),
+            ) => {
+                if own {
+                    Ok(())
+                } else if self.node.known.is_some() {
+                    self.check_unknown(name, false)
+                } else if prop.is_some() {
+                    super::unconsumed_handler(self.env, &self.node.name, name)
+                } else {
+                    Ok(())
+                }
+            }
             Some(atom) if !own && !atom.is_rich_only() => {
                 if let Some(r) = raw
                     && is_complex_atom(atom)
@@ -818,8 +868,9 @@ fn build_from(
     has_override: bool,
 ) -> Result<u64, String> {
     top(|frame| {
-        let Frame { arena, attach, env } = frame;
+        let Frame { arena, attach, env, staged_scrolls, .. } = frame;
         let slot = arena.alloc(el)?;
+        super::reparent_taken_scrolls(arena, staged_scrolls, slot);
         let mut p = Props::new(env);
         {
             let el = arena.get_mut(slot);
@@ -844,3 +895,8 @@ fn build_from(
 #[cfg(feature = "compiler")]
 #[path = "host_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[cfg(feature = "compiler")]
+#[path = "host_event_tests.rs"]
+mod event_tests;

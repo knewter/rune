@@ -177,6 +177,9 @@ impl Node {
             true
         }
     }
+    #[inline] #[doc(hidden)] pub fn font_synthesis(&self) -> crate::text::FontSynthesis {
+        self.cold.get().and_then(|c| c.rare.get()).map_or(crate::text::FontSynthesis::ALL, |r| r.font_synthesis)
+    }
     #[inline(always)] #[doc(hidden)] pub const fn collapsing(&self) -> bool { self.flags.has(NodeFlags::COLLAPSING) }
     /// Effective rectangular clip axes for children (`None` when neither clipped nor scrollable).
     /// Scroll viewports always clip both axes to their viewport rect.
@@ -365,6 +368,7 @@ impl Node {
         self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| {
             r.live.iter().any(|b| {
                 !b.property.is_color()
+                    && !b.property.is_shader_uniform()
                     && !matches!(
                         b.property,
                         crate::live::Property::Blur

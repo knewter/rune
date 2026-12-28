@@ -20,8 +20,8 @@ runtime = ["dep:rune-json", "sha"]
 sha = ["dep:rune-sha"]
 in-app = ["runtime", "sha", "dep:rune-core", "local-tx"]
 net = ["runtime", "dep:rune-http", "dep:libc"]
-tar-zst = ["runtime", "dep:rune-zstd"]
-delta = ["runtime", "sha", "dep:rune-patch", "dep:rune-zstd"]
+tar-zst = ["runtime", "dep:rune-unicode", "dep:rune-zstd"]
+delta = ["runtime", "sha", "dep:rune-patch", "dep:rune-unicode", "dep:rune-zstd"]
 diff = ["delta"]
 # Opt-in parallel diff generator (`bidiff` + multithreaded `zstd`) for release CI tools;
 # `default`, `delta`, `tar-zst`, `diff`, and `delta::apply` stay pure-Rust zero-dep.
@@ -58,6 +58,11 @@ name = "rune-update-sign"
 path = "src/bin/rune_update_sign.rs"
 required-features = ["manifest-sign"]
 
+[[bin]]
+name = "rune-update-pack"
+path = "src/bin/rune_update_pack.rs"
+required-features = ["packaging"]
+
 [dependencies]
 rune-core = { workspace = true, optional = true }
 rune-json = { workspace = true, optional = true }
@@ -68,16 +73,17 @@ rune-base64 = { workspace = true, optional = true }
 rune-deflate = { path = "../rune-deflate", default-features = false, optional = true }
 rune-http = { workspace = true, optional = true }
 rune-patch = { workspace = true, optional = true }
-rune-rand = { path = "../rune-rand", default-features = false, optional = true }
-rune-sha = { path = "../rune-sha", default-features = false, features = ["std"], optional = true }
+rune-rand = { workspace = true, default-features = false, optional = true }
+rune-sha = { workspace = true, default-features = false, features = ["std"], optional = true }
+rune-unicode = { workspace = true, optional = true }
 rune-zstd = { workspace = true, optional = true }
 zstd = { version = "0.13", default-features = false, optional = true }
 
 [target.'cfg(all(unix, not(any(target_vendor = "apple", target_os = "android", target_os = "ios"))))'.dependencies]
-libc = { workspace = true, optional = true }
+libc = { workspace = true, optional = true, features = ["std"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-libc = { workspace = true, optional = true }
+libc = { workspace = true, optional = true, features = ["std"] }
 rune-objc = { workspace = true, features = ["app-kit", "foundation"], optional = true }
 
 [target.'cfg(windows)'.dependencies]

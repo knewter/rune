@@ -210,7 +210,7 @@ impl Browser {
         let on_frame_encoded = pending.on_frame_encoded.take();
         let late_fonts = std::mem::take(&mut pending.late_font_urls);
         for font in std::mem::take(&mut pending.on_demand_fonts) {
-            crate::text::register_lazy_font_with(font);
+            full_faces::register_lazy_font_with(font);
         }
         let on_demand_proxy = self.proxy.clone();
         full_faces::install_on_demand(!self.document, Some(window_key.clone()), move || {
@@ -469,6 +469,10 @@ impl Browser {
                 click_through_empty: self.click_through_empty,
                 preserve_host_focus: self.preserve_host_focus,
             },
+        );
+        app.rt_mut().apply_web_trackpad_bounce(
+            !self.embedded && !fit_height && !document,
+            input.is_mac,
         );
         let native_views = crate::native_view::web::NativeViews::new(input.handle.clone());
         let nv_proxy = self.proxy.clone();

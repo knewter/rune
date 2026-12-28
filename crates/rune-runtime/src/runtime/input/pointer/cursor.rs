@@ -421,6 +421,7 @@ impl RuntimeCore {
         let queued = self.frame.queue.len();
         let capture_inside = self.pointer.press_inside();
         let prev_link = self.hovered_link();
+        let prev_span_hover = self.hovered_span_hover();
         let prev_link_pressed = self
             .pointer
             .press_held()
@@ -447,6 +448,7 @@ impl RuntimeCore {
             || self.pointer.drag_out_request.is_some()
             || self.host.titlebar.action.is_some()
             || self.hovered_link() != prev_link
+            || self.hovered_span_hover() != prev_span_hover
             || self
                 .pointer
                 .press_held()
@@ -595,7 +597,9 @@ impl RuntimeCore {
         self.pointer.cursor_override = None;
         self.pointer.hook_pointer = None;
         self.pointer.long_press.disarm_mouse();
-        self.stop_drag_edge_scroll();
+        if self.pointer.file_drag_pos().is_none() {
+            self.stop_drag_edge_scroll();
+        }
         self.wheel_lost();
         self.host.titlebar.leave();
         self.pointer.hovered = None;

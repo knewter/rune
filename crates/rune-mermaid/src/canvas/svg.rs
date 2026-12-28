@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 
-use rune::{Align, Color, LineCap, TextStyle};
+use crate::compat::{Align, Color, LineCap, TextStyle};
 
 use super::model::Code;
 use super::{CARD_PAD, Op, Scene, TITLE_GAP, measure, title_font};
@@ -129,7 +129,7 @@ fn emit_op(out: &mut String, op: &Op, ox: f32, oy: f32) {
             push_paint_attr(out, "fill", *color);
             out.push_str("/>\n");
         }
-        Op::Stroke { points, closed, width, cap, color } => {
+        Op::Stroke { points, closed, width, cap, color, dash } => {
             if points.len() < 2 || !width.is_finite() || *width <= 0.0 || color.a <= 1e-4 {
                 return;
             }
@@ -145,6 +145,17 @@ fn emit_op(out: &mut String, op: &Op, ox: f32, oy: f32) {
                 LineCap::Round => "round",
                 LineCap::Square => "square",
             });
+            if let Some([on, off]) = dash
+                && on.is_finite()
+                && off.is_finite()
+                && *on > 0.0
+                && *off > 0.0
+            {
+                out.push_str(r#"" stroke-dasharray=""#);
+                fmt_num(out, *on);
+                out.push(' ');
+                fmt_num(out, *off);
+            }
             out.push_str(r#"" stroke-linejoin="round"/>"#);
             out.push('\n');
         }
@@ -170,7 +181,7 @@ fn emit_label(out: &mut String, indent: &str, text: &str, code: &Code, layout: L
     if text.is_empty() || layout.color.a <= 1e-4 {
         return;
     }
-    let lines = rune::text::measure_lines(text, layout.font, layout.wrap.then_some(layout.size[0] + 2.0));
+    let lines = crate::compat::text::measure_lines(text, layout.font, layout.wrap.then_some(layout.size[0] + 2.0));
     if lines.is_empty() {
         return;
     }
@@ -265,13 +276,13 @@ fn push_text_attrs(out: &mut String, color: Color, font: TextStyle, family: &str
     }
 }
 
-fn svg_font_family(family: rune::tok::Family) -> Cow<'static, str> {
+fn svg_font_family(family: crate::compat::tok::Family) -> Cow<'static, str> {
     match family {
-        rune::tok::Family::Sans => {
+        crate::compat::tok::Family::Sans => {
             Cow::Borrowed("system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif")
         }
-        rune::tok::Family::Mono | rune::tok::Family::SystemMono => Cow::Borrowed(MONO_SVG_FAMILY),
-        rune::tok::Family::Named(list) => {
+        crate::compat::tok::Family::Mono | crate::compat::tok::Family::SystemMono => Cow::Borrowed(MONO_SVG_FAMILY),
+        crate::compat::tok::Family::Named(list) => {
             let mut out = String::new();
             let mut clean = String::new();
             for raw in list.split(',') {
@@ -317,7 +328,7 @@ fn push_paint_attr(out: &mut String, attr: &str, c: Color) {
         return;
     }
     let ch = |v: f32| -> u8 {
-        let s = rune::color::srgb_encode(v.clamp(0.0, 1.0));
+        let s = crate::compat::color::srgb_encode(v.clamp(0.0, 1.0));
         (s * 255.0).round().clamp(0.0, 255.0) as u8
     };
     let (r, g, b) = (ch(c.r), ch(c.g), ch(c.b));

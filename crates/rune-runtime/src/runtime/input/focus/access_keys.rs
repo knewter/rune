@@ -151,7 +151,8 @@ impl AccessKeyState {
         self.alt_tap_armed = false;
     }
 
-    /// Clears transient Alt/cue/saved-focus state (on window deactivation or focus loss).
+    /// Clears transient Alt/cue state (on window deactivation or focus loss) while keeping
+    /// saved menu-return focus so dismissing a still-focused menu bar restores the prior control.
     /// Returns whether [`Self::show_cues`] changed.
     #[inline]
     #[doc(hidden)] pub fn clear_transient(&mut self) -> bool {
@@ -160,7 +161,6 @@ impl AccessKeyState {
         self.alt_tap_armed = false;
         self.cues_latched = false;
         self.defer_alt_release = false;
-        self.saved_focus = None;
         self.show_cues() != before
     }
 
@@ -336,6 +336,63 @@ impl RuntimeCore {
             tx.local_only = true;
         }
         took
+    }
+
+    /// Whether the currently focused element (or an ancestor inside the same active modal) opted
+    /// into [`crate::El::claims_menu_keys`].
+    #[doc(hidden)] pub fn focus_claims_menu_keys(&self) -> bool {
+        let Some(start) = self.focused_index() else { return false };
+        let modal = self.active_modal_boundary(start);
+        let mut cur = Some(start);
+        for _ in 0..self.tree.live_len() {
+            let Some(j) = cur.filter(|&k| self.tree.is_alive(k)) else { break };
+            if !self.allowed(j)
+                || self.subtree_exiting(j)
+                || modal.is_some_and(|m| !self.in_modal_boundary(m, j))
+            {
+                break;
+            }
+            if self.tree.node(j).focus.claims_menu_keys {
+                return true;
+            }
+            cur = crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
+                .or_else(|| self.tree.get_node(j).and_then(|n| n.parent()));
+        }
+        false
+    }
+
+    /// Runs fallback in-window menu shortcuts after focused controls and `App::on_key` decline.
+    /// When the focused view sets [`crate::El::claims_menu_keys`], eager (`!keys_first`)
+    /// shortcuts were held back before focus routing and are offered here first.
+    #[doc(hidden)] pub fn dispatch_fallback_menu_shortcut(
+        &mut self,
+        app: &mut dyn AppDriver,
+        ev: &KeyEvent,
+        tx: &mut Tx,
+    ) -> bool {
+        (self.focus_claims_menu_keys() && self.dispatch_menu_shortcut(app, ev, tx, false))
+            || self.dispatch_menu_shortcut(app, ev, tx, true)
+    }
+
+    /// Completes a key press after a focused handler called [`Tx::defer_to_menu`] and returned
+    /// `false`: offers in-window menu shortcuts directly (skipping outer `El::on_key` and
+    /// `App::on_key`), or returns `Ignored` so a pending host `Unhandled::Menu` runs.
+    #[doc(hidden)] pub fn finish_deferred_menu_key(
+        &mut self,
+        app: &mut dyn AppDriver,
+        ev: &KeyEvent,
+        repeat: bool,
+        tx: &mut Tx,
+    ) -> crate::runtime::input::KeyOutcome {
+        if !repeat
+            && !self.composing(app)
+            && !app.playground_typing()
+            && (self.dispatch_menu_shortcut(app, ev, tx, false)
+                || self.dispatch_menu_shortcut(app, ev, tx, true))
+        {
+            return crate::runtime::input::KeyOutcome::Handled;
+        }
+        crate::runtime::input::KeyOutcome::Ignored
     }
 
     /// Offers plain `F10` or pure `Alt+<char>` chords to the reachable [`El::on_menu_bar_key`].

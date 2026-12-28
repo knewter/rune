@@ -290,6 +290,7 @@ impl Adapter {
     #[must_use] pub fn get_presentation_timestamp(&self) -> PresentationTimestamp {
         self.0.get_presentation_timestamp()
     }
+    #[must_use] pub const fn drm_node_ids(&self) -> Option<crate::types::DrmNodeIds> { None }
 
     pub fn request_device(
         &self,
@@ -758,20 +759,6 @@ impl Device {
     pub unsafe fn stop_graphics_debugger_capture(&self) {}
 }
 
-
-// Windows `test-gpu-noop` parity for `Device::create_shader_dxbc_static` without touching `noop_interop.rs`.
-#[cfg(any(test, feature = "test-gpu-noop"))]
-impl crate::noop::NoopDevice {
-    #[doc(hidden)]
-    #[must_use]
-    pub fn create_shader_dxbc_static(
-        &self,
-        label: Label<'_>,
-        bytecode: &'static [u8],
-    ) -> crate::noop::resources::NoopShaderModule {
-        self.create_shader_dxbc(label, bytecode)
-    }
-}
 
 #[cfg(test)]
 mod resources_tests;

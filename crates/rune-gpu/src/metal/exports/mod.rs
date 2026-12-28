@@ -261,6 +261,7 @@ impl Adapter {
     #[must_use] pub fn get_presentation_timestamp(&self) -> PresentationTimestamp {
         PresentationTimestamp(super::query::presentation_timestamp().0)
     }
+    #[must_use] pub const fn drm_node_ids(&self) -> Option<crate::types::DrmNodeIds> { None }
 
     pub fn request_device(
         &self,
@@ -532,7 +533,7 @@ impl Device {
             );
             return Texture::new(MetalTexture::invalid(&self.0.shared, desc));
         }
-        let texture = MetalTexture::new(&self.0.shared, self.0.features, desc);
+        let texture = MetalTexture::new(&self.0.shared, self.0.features, &self.0.limits, desc);
         let raw = texture.raw.clone();
         if !raw.is_valid() || raw.is_shared() || raw.is_lazy() {
             return Texture::new(texture);
@@ -703,6 +704,8 @@ impl Device {
 
 #[cfg(test)]
 mod bind_group_tests;
+#[cfg(test)]
+mod pipeline_direct_tests;
 #[cfg(test)]
 mod tests;
 

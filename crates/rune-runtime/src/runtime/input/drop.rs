@@ -12,6 +12,7 @@ use std::rc::Rc;
 #[doc(hidden)] pub mod handles;
 #[doc(hidden)] pub mod hold;
 #[doc(hidden)] pub mod hover;
+#[doc(hidden)] pub mod offer;
 #[doc(hidden)] pub mod text;
 use handles::DragPayload;
 use hold::{FileHold, HoldEffect, HoldEvent, step_hold};
@@ -45,6 +46,7 @@ impl DragMeta {
     Handles(Rc<[crate::FileHandle]>),
     Text(Rc<str>),
     FilesAndText { paths: Rc<[PathBuf]>, text: Rc<str> },
+    Offer(Rc<[String]>),
 }
 
 /// Boxed drop payload for [`FileEvent::Drop`].
@@ -101,6 +103,8 @@ const _: () = assert!(std::mem::size_of::<FileEvent>() <= 16);
     pending_ask_id: Option<FileDragId>,
     /// Resolved `(id, action)` pairs queued for the host to commit on `wl_data_offer`.
     pending_drop_finishes: Vec<(FileDragId, Option<DragOperation>)>,
+    /// Open external MIME-offer drop and its bounded read queue.
+    offer: offer::DropOfferState,
 }
 
 impl FileDrag {
@@ -160,6 +164,11 @@ fn clear_tx_drag(tx: &mut Tx) { set_tx_drag(tx, None, None, None, DragMeta::defa
 impl capture::PointerState {
     #[inline]
     #[doc(hidden)] pub fn dragging_files(&self) -> bool { self.file_drag.over.is_some() }
+
+    #[inline]
+    #[doc(hidden)] pub fn file_drag_pos(&self) -> Option<(f32, f32)> {
+        self.file_drag.over.as_ref().and_then(|o| o.at)
+    }
 
     #[inline]
     #[doc(hidden)] pub fn files_held(&self) -> bool { matches!(self.file_drag.hold, FileHold::Released) }
@@ -250,13 +259,35 @@ impl RuntimeCore {
             id, payload: payload.clone(), at, meta, last_moved: None, aimed, within_aimed,
             checked_commit: self.commit.commits, move_queued: false, tx_op_override: None, tx_desc_override: None, feedback: None,
         });
+        self.sync_file_drag_edge_scroll(at);
         self.frame.queue.push(Action::Files(FileEvent::Hover(Box::new(FileHover { id, payload, at, meta }))));
+    }
+
+    /// Arms, updates, or stops viewport edge auto-scroll for the active external drag.
+    /// Returns `true` when edge auto-scroll just started running (or stopped with a pending
+    /// scroll snap) so the host schedules a frame.
+    fn sync_file_drag_edge_scroll(&mut self, at: Option<(f32, f32)>) -> bool {
+        let was_running = self.scroll.drag_edge.running();
+        let was_active = self.scroll.drag_edge.active();
+        match at {
+            Some((x, y)) => self.drag_edge_scroll_moved(x, y),
+            None => self.stop_file_drag_edge_scroll(),
+        }
+        (!was_running && self.scroll.drag_edge.running())
+            || (was_active && !self.scroll.drag_edge.active() && self.has_due_scroll_snap())
+    }
+
+    fn stop_file_drag_edge_scroll(&mut self) {
+        if !crate::app_drag::is_globally_active() && self.pointer.press.held().is_none() {
+            self.stop_drag_edge_scroll();
+        }
     }
 
     /// The file drag is at `at`, with the files it entered with. Queues a step, and returns
     /// true, only when that changes the drop target or `on_drop_hover_within` set, moves over a
     /// target or ancestor that follows it (`El::on_drop_move` / `El::on_drop_move_within`, once
-    /// a frame), or moves/commits over a hit chain with `El::accepts_drag` / `El::drop_feedback`.
+    /// a frame), moves/commits over a hit chain with `El::accepts_drag` / `El::drop_feedback`, or
+    /// starts viewport edge auto-scroll (or leaves it with a due scroll snap).
     pub fn drag_files_to(&mut self, at: Option<(f32, f32)>) -> bool {
         let Some(meta) = self.pointer.file_drag.over.as_ref().map(|o| o.meta) else { return false };
         self.drag_files_to_with(at, meta.mods, meta.allowed)
@@ -269,14 +300,36 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn drag_files_to_with_selected(&mut self, at: Option<(f32, f32)>, mods: crate::Mods, allowed: DragOperations, selected: Option<DragOperation>) -> bool {
+        self.drag_files_to_inner(at, mods, allowed, selected, false)
+    }
+
+    /// Re-evaluates external drop-target hover at the stationary drag position after a scroll
+    /// (wheel, trackpad, momentum, or programmatic) shifted the content underneath.
+    #[doc(hidden)] pub fn refresh_file_drag_hover_after_scroll(&mut self) -> bool {
+        let Some((at, meta)) = self.pointer.file_drag.over.as_ref().and_then(|o| {
+            let at = o.at.filter(|&(x, y)| self.in_viewport(x, y))?;
+            Some((at, o.meta))
+        }) else {
+            return false;
+        };
+        self.drag_files_to_inner(Some(at), meta.mods, meta.allowed, meta.selected, true)
+    }
+
+    fn drag_files_to_inner(&mut self, at: Option<(f32, f32)>, mods: crate::Mods, allowed: DragOperations, selected: Option<DragOperation>, content_moved: bool) -> bool {
         let Some(over) = &self.pointer.file_drag.over else { return false };
         let (id, meta) = (over.id, DragMeta { mods, allowed, selected });
-        let (moved, meta_changed, payload) = (over.at != at, over.meta != meta, over.payload.clone());
+        let (moved, meta_changed, payload) = (content_moved || over.at != at, over.meta != meta, over.payload.clone());
         let chain = self.drop_hit_chain(at);
         let within = self.chain_within_hover_paths(&chain, &payload);
         let within_same = within == over.within_aimed;
-        let over_input_text = matches!(payload, DragPayload::Text | DragPayload::PathsAndText(_))
-            && self.input_text_drop_target_in_chain(&chain).is_some();
+        let over_input_text = match &payload {
+            DragPayload::Text | DragPayload::PathsAndText(_) => true,
+            DragPayload::Offer(mimes) => {
+                self.offer_target_in_chain(&chain).is_none()
+                    && offer::pick_plain_text_mime(mimes).is_some()
+            }
+            _ => false,
+        } && self.input_text_drop_target_in_chain(&chain).is_some();
         let had_external_caret = self.edit.text_drag.drop_caret().is_some();
         let (next_aimed, need_hover, want_move) = if self.chain_is_stateful(&chain, &payload) {
             (None, !within_same, moved || meta_changed || self.commit.commits != over.checked_commit)
@@ -299,23 +352,31 @@ impl RuntimeCore {
         let Some(over) = &mut self.pointer.file_drag.over else { return false };
         over.at = at;
         over.meta = meta;
-        if need_hover || (at.is_none() && (had_external_caret || dropped_hover)) {
+        if content_moved && (need_hover || want_move) {
+            over.last_moved = None;
+        }
+        let queued = if need_hover || (at.is_none() && (had_external_caret || dropped_hover)) {
             if let Some(target) = next_aimed { over.aimed = Some(target); }
             over.within_aimed = within;
             self.frame.queue.push(Action::Files(FileEvent::Hover(Box::new(FileHover { id, payload, at, meta }))));
-            return true;
-        }
-        if want_move && !std::mem::replace(&mut over.move_queued, true) {
+            true
+        } else if want_move && !std::mem::replace(&mut over.move_queued, true) {
             self.frame.queue.push(Action::Files(FileEvent::Move));
-            return true;
-        }
-        false
+            true
+        } else {
+            false
+        };
+        let edge_woke = !content_moved
+            && (moved || !self.scroll.drag_edge.active())
+            && self.sync_file_drag_edge_scroll(at);
+        queued || edge_woke
     }
 
     /// The file drag left the window, was cancelled, or the window hid.
     pub fn drag_files_leave(&mut self) {
         self.edit.text_drag.set_external_caret(None);
         if self.pointer.file_drag.over.take().is_none() { return; }
+        self.stop_file_drag_edge_scroll();
         self.frame.queue.push(Action::Files(FileEvent::Leave));
     }
 
@@ -371,11 +432,12 @@ impl RuntimeCore {
         }
         let chain = self.drop_hit_chain(over.at);
         let target = self.drop_target_in_chain(&chain, Some(app.states_ref()), &over.payload);
-        let fb = self.evaluate_target_feedback(
+        let fb = self.evaluate_target_feedback_with_mimes(
             app.states_ref(),
             target.as_ref(),
             over.id,
             over.payload.paths_slice(),
+            over.payload.mimes_slice(),
             over.at,
             over.meta,
         );
@@ -403,11 +465,13 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn set_has_on_file_drag(&mut self, on: bool) { self.pointer.file_drag.has_window_hook = on; }
 
-    /// Returns `(has_file_targets, has_text_targets)` for the live, allowed view tree.
+    /// Returns `(has_file_targets, has_text_targets, has_mime_offer_targets)` for the live,
+    /// allowed view tree.
     #[cfg_attr(not(any(any(test, feature = "test-helpers"), target_os = "ios", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
-    #[doc(hidden)] pub fn drop_target_kinds(&self) -> (bool, bool) {
+    #[doc(hidden)] pub fn drop_target_kinds_all(&self) -> (bool, bool, bool) {
         let mut files = self.pointer.file_drag.has_window_hook;
         let mut text = false;
+        let mut mimes = false;
         for i in self.tree.walk_present() {
             if self.subtree_exiting(i) || !self.allowed(i) {
                 continue;
@@ -415,25 +479,38 @@ impl RuntimeCore {
             if let Some(d) = self.drop_spec(i) {
                 files |= d.takes_drop() || d.claims_rejects() || d.observes_within();
                 text |= d.takes_text_drop();
+                mimes |= d.takes_offer_drop();
             }
             text |= self.can_drop_text_into_input(i);
-            if files && text {
+            if files && text && mimes {
                 break;
             }
         }
+        (files, text, mimes)
+    }
+
+    /// Returns `(has_file_targets, has_text_targets)` for the live, allowed view tree.
+    #[cfg_attr(not(any(any(test, feature = "test-helpers"), target_os = "ios", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    #[doc(hidden)] pub fn drop_target_kinds(&self) -> (bool, bool) {
+        let (files, text, _) = self.drop_target_kinds_all();
         (files, text)
     }
 
     #[cfg_attr(not(any(any(test, feature = "test-helpers"), target_os = "ios", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     #[doc(hidden)] pub fn has_drop_targets(&self) -> bool {
-        let (files, text) = self.drop_target_kinds();
-        files || text
+        let (files, text, mimes) = self.drop_target_kinds_all();
+        files || text || mimes
     }
 
     #[doc(hidden)] pub fn run_files(&mut self, app: &mut dyn AppDriver, event: FileEvent, tx: &mut Tx) -> bool {
         match event {
             FileEvent::Hover(hover) => {
                 let FileHover { id, payload, at, meta } = *hover;
+                if !self.scroll.drag_edge.active()
+                    && let Some((x, y)) = self.pointer.file_drag_pos()
+                {
+                    self.drag_edge_scroll_moved(x, y);
+                }
                 self.hover_files(app, id, &payload, at, meta, true, tx)
             }
             FileEvent::Move => {
@@ -458,6 +535,9 @@ impl RuntimeCore {
                     }
                     DropContent::Text(text) => {
                         self.run_drop_text(app, id, text, at, meta, operation, prev_override, tx)
+                    }
+                    DropContent::Offer(mimes) => {
+                        self.run_drop_offer(app, id, mimes, at, meta, operation, prev_override, tx)
                     }
                     DropContent::FilesAndText { paths, text } => {
                         let chain = self.drop_hit_chain(at);

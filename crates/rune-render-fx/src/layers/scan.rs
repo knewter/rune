@@ -53,6 +53,9 @@ const _: () = {
 
 impl LayerRenderSig {
     const FORMAT_SRGB_MASK: u8 = 0x1E;
+    /// Marks a signature hashed relative to `rect[0..2]` (with `rect_bits` storing `[0, 0, w, h]`)
+    /// so translating flat, non-spatial isolated groups reuse their encoded offscreen texture.
+    const RELATIVE_BIT: u8 = 1 << 6;
 
     #[inline]
     const fn format_and_srgb_bits(format: rune_gpu::TextureFormat, srgb_blend: bool) -> u8 {
@@ -63,6 +66,21 @@ impl LayerRenderSig {
     const fn matches_format_and_srgb(self, format: rune_gpu::TextureFormat, srgb_blend: bool) -> bool {
         (self.flags.get() & Self::FORMAT_SRGB_MASK)
             == Self::format_and_srgb_bits(format, srgb_blend)
+    }
+
+    #[inline]
+    const fn is_relative(self) -> bool {
+        (self.flags.get() & Self::RELATIVE_BIT) != 0
+    }
+
+    #[inline]
+    fn matches_rect(self, rect: [f32; 4]) -> bool {
+        let expected = if self.is_relative() {
+            [0.0, 0.0, rect[2], rect[3]]
+        } else {
+            rect
+        };
+        self.rect_bits == crate::hash_bits::f32x4_bits(expected)
     }
 }
 
@@ -608,6 +626,7 @@ impl LayersScanPrivFxExt for crate::Renderer {
                 // A cached scope's `radii` name its node instead.
                 hole: if cache.is_some() { [0.0; 4] } else { i.radii },
                 inline_cutout: cutout::InlineCutout::None,
+                dither: if blur > 0.0 { rune_paint::dither::LayerDither::Full } else { rune_paint::dither::LayerDither::None },
             });
         } else if i.kind() == Some(Kind::LayerEnd) {
             let core = &mut self.layers;
@@ -727,12 +746,17 @@ impl LayersScanPrivFxExt for crate::Renderer {
                     edges[3] + ry + dsb,
                 ];
             }
-            if let Some(parent) = l.parent.filter(|&p| fx.plan[p].cache.is_none()) {
-                union(&mut fx.plan[parent].edges, edges);
+            let child_dither = if l.planned == Planned::Hidden { rune_paint::dither::LayerDither::None } else { l.dither };
+            if let Some(parent) = l.parent {
+                fx.plan[parent].dither = fx.plan[parent].dither.union(child_dither);
+                if fx.plan[parent].cache.is_none() {
+                    union(&mut fx.plan[parent].edges, edges);
+                }
             }
         } else if let Some(fx) = self.layers.fx.layers_mut()
             && let Some(&at) = fx.stack.last()
         {
+            fx.plan[at].dither = fx.plan[at].dither.union(rune_paint::dither::LayerDither::of_instance(i));
             if fx.plan[at].cache.is_some() {
                 return;
             }

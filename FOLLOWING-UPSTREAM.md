@@ -43,7 +43,8 @@ and an app's own profile is not covered. The test is `video::phases` in `rune-me
 
 So the fork also builds with Rust 1.97.1, and its app does. After a merge, check it with that compiler:
 a library function stabilised later (`Option::map_or_default`) is the usual break, and Cargo before
-1.99 refuses a member's `default-features = false` where the workspace entry leaves them on.
+1.99 refuses a member's `default-features = false` where the workspace entry leaves them on. The
+workspace's `rust-version` stays at 1.97 here: Cargo refuses to build a crate that names a newer one.
 
 ## Which renderer draws
 
@@ -116,8 +117,6 @@ Chrome 131's GPU process crashes in the driver on a blank page.
 
 - On Linux a text field that is empty and unfocused still answers the AT-SPI `Text` interface as text
   of no length, so a tool can read that it is empty and fill it (`rune-a11y/src/linux/node_text.rs`).
-- When the focused control in an open modal goes away, an `autofocus` element outside the Tab order (a
-  heading) takes focus before the first Tab stop does (`modal_lost_focus`).
 - A rollback keeps parked slots when the tree has grown past the word `parked_bits` ends in
   (`mask_tail_bits`). Upstream clears them there, and a debug build stops on "dead slot has non-empty
   topo".
@@ -128,7 +127,8 @@ Upstream ships its shaders compiled for each GPU API, so a fork that edits one h
 again. The merge of 22 December 2026 edited the glass shaders (`backdrop_blur.wgsl`,
 `backdrop_composite.wgsl` and the filtered composite).
 
-- [x] **Metal**, 26 December 2026, on Xcode 26.6. After any later change to a built-in shader: on a
+- [ ] **Metal**. Done 26 December 2026 on Xcode 26.6; the merge of 28 December took upstream's
+  libraries, so it has to be done again. After any later change to a built-in shader: on a
   Mac, run `scripts/precompile-metal-shaders.sh --builtin-only`, put the values the test prints into
   `METAL` (`crates/rune-render-fx/src/shader_archives.rs`), and rerun
   `precompiled_builtin_and_windfoil_metallibs_match_rune_wgsl` and
@@ -153,5 +153,6 @@ Vulkan's are compiled anywhere, by `scripts/precompile-spv-shaders.sh`; run it w
 | 14 December 2026 | `51ec9b68f` | |
 | 22 December 2026 | `c0af9d08e` | Candidate. Upstream dropped wgpu, winit, Parley and AccessKit for its own code, and with wgpu every OpenGL and WebGL2 renderer. The fork keeps its own; see "Which renderer draws" |
 | 25 December 2026 | `fe9b5cfd5` | Candidate, 376 commits. The element tree in stable slots, spatial nodes on everywhere, `El::retained_layer` gone. The fork's own reads of the tree use the new helpers |
+| 28 December 2026 | `e4a7f1e4c` | Candidate, 656 commits. Upstream now scrolls every viewport around a focused element, and rests focus on a modal's `autofocus` heading; the fork's own two are gone |
 
 Each merge commit's message is its ledger.

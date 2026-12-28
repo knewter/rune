@@ -94,16 +94,20 @@ pub struct VulkanDeviceShared {
     pub has_sampler_ycbcr_conversion: bool,
     pub has_queue_family_foreign: bool,
     pub has_external_semaphore_fd: bool,
+    pub has_external_fence_fd: bool,
     pub has_external_memory_dma_buf: bool,
     pub has_image_drm_format_modifier: bool,
     pub has_android_hardware_buffer: bool,
     pub has_dual_src_blend: bool,
     pub has_independent_blend: bool,
+    pub has_depth_clamp: bool,
+    pub has_fill_mode_non_solid: bool,
     pub has_descriptor_indexing: bool,
     pub has_descriptor_binding_partially_bound: bool,
     pub has_extended_usage: bool,
     pub has_image_format_list: bool,
     pub has_storage_push_constant_16: bool,
+    pub(crate) pipeline_limits: super::pipeline_check::VulkanPipelineLimits,
 
     hardware_lost: AtomicBool,
     error_gen: AtomicU64,
@@ -202,8 +206,7 @@ impl VulkanDevice {
         adapter: &VulkanAdapter,
         desc: &DeviceDescriptor<Label<'_>>,
     ) -> Result<(Self, VulkanQueue), VulkanError> {
-        let enable_shader_f16 = super::shader_f16::resolve_requested(adapter.features(), desc.required_features)
-            .map_err(VulkanError::Unsupported)?;
+        let enable_shader_f16 = super::format_features::validate_required_features(adapter.features(), desc.required_features)?;
         let mut enabled_extensions = collect_device_extensions(adapter);
         if let Some(ext) = super::shader_f16::required_device_extension(enable_shader_f16, adapter.device_api_version) && !enabled_extensions.contains(&ext) {
             enabled_extensions.push(ext);
@@ -213,6 +216,7 @@ impl VulkanDevice {
 
         // SAFETY: `adapter.physical_device` is valid on `adapter.instance.raw`.
         let sup_v10 = unsafe { adapter.instance.raw.get_physical_device_features(adapter.physical_device) };
+        super::pipeline_check::check_requested_raster_features(desc.required_features, &sup_v10)?;
         let enabled_v10 = vk::PhysicalDeviceFeatures {
             dual_src_blend: sup_v10.dual_src_blend,
             independent_blend: sup_v10.independent_blend,
@@ -326,6 +330,14 @@ impl VulkanDevice {
             has_dedicated,
         );
 
+        let mut features = adapter.features();
+        if !(enabled_extensions.contains(&vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME)
+            && enabled_extensions.contains(&vk::KHR_EXTERNAL_MEMORY_FD_NAME))
+        {
+            features.remove(Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);
+        }
+        if !enable_shader_f16 { features.remove(Features::SHADER_F16); }
+        super::pipeline_check::mask_unsupported_raster_features(&mut features, enabled_v10.depth_clamp == vk::TRUE, enabled_v10.fill_mode_non_solid == vk::TRUE);
         let shared = Arc::new(VulkanDeviceShared {
             key: DeviceKey::next(),
             instance: Arc::clone(&adapter.instance),
@@ -340,27 +352,21 @@ impl VulkanDevice {
             has_sampler_ycbcr_conversion: has_ycbcr,
             has_queue_family_foreign: enabled_extensions.contains(&vk::EXT_QUEUE_FAMILY_FOREIGN_NAME),
             has_external_semaphore_fd: enabled_extensions.contains(&vk::KHR_EXTERNAL_SEMAPHORE_FD_NAME),
+            has_external_fence_fd: enabled_extensions.contains(&vk::KHR_EXTERNAL_FENCE_FD_NAME),
             has_external_memory_dma_buf: enabled_extensions.contains(&vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME),
             has_image_drm_format_modifier: enabled_extensions.contains(&vk::EXT_IMAGE_DRM_FORMAT_MODIFIER_NAME),
             has_android_hardware_buffer: enabled_extensions.contains(&vk::ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_NAME),
             has_dual_src_blend: enabled_v10.dual_src_blend == vk::TRUE,
             has_independent_blend: enabled_v10.independent_blend == vk::TRUE,
+            has_depth_clamp: enabled_v10.depth_clamp == vk::TRUE,
+            has_fill_mode_non_solid: enabled_v10.fill_mode_non_solid == vk::TRUE,
             has_descriptor_indexing: has_indexing,
             has_descriptor_binding_partially_bound: has_partially_bound,
             has_extended_usage: dev_ver >= vk::API_VERSION_1_1,
-            has_image_format_list: dev_ver >= vk::API_VERSION_1_2
-                || enabled_extensions.contains(&vk::KHR_IMAGE_FORMAT_LIST_NAME),
+            has_image_format_list: dev_ver >= vk::API_VERSION_1_2 || enabled_extensions.contains(&vk::KHR_IMAGE_FORMAT_LIST_NAME),
             has_storage_push_constant_16: enable_shader_f16 && adapter.shader_f16_support.storage_push_constant_16,
-            features: {
-                let mut f = adapter.features();
-                if !(enabled_extensions.contains(&vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME)
-                    && enabled_extensions.contains(&vk::KHR_EXTERNAL_MEMORY_FD_NAME))
-                {
-                    f.remove(Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);
-                }
-                if !enable_shader_f16 { f.remove(Features::SHADER_F16); }
-                f
-            },
+            pipeline_limits: adapter.pipeline_limits,
+            features,
             enabled_extensions,
             hardware_lost: AtomicBool::new(false),
             error_gen: AtomicU64::new(0),
@@ -389,13 +395,16 @@ impl VulkanDevice {
 
     #[must_use] pub fn key(&self) -> DeviceKey { self.shared.key }
     #[must_use] pub fn is_lost(&self) -> bool { self.shared.is_lost() }
+    #[must_use] pub fn is_hardware_lost(&self) -> bool { self.shared.is_hardware_lost() }
     #[must_use] pub fn error_gen(&self) -> u64 { self.shared.error_gen() }
     #[must_use] pub fn physical_properties(&self) -> &VulkanPhysicalProperties { &self.shared.physical_properties }
     #[must_use] pub fn raw(&self) -> &vk::Device { &self.shared.raw }
+    #[must_use] pub fn raw_vk_get_instance_proc_addr(&self) -> vk::PFN_vkGetInstanceProcAddr { self.shared.instance.entry.get_instance_proc_addr() }
     #[must_use] pub fn raw_vk_instance(&self) -> &vk::Instance { &self.shared.instance.raw }
     #[must_use] pub fn raw_physical_device(&self) -> vk::PhysicalDevice { self.shared.physical_device }
     #[must_use] pub fn raw_vk_device(&self) -> &vk::Device { &self.shared.raw }
     #[must_use] pub fn instance_api_version(&self) -> u32 { self.shared.instance.api_version }
+    #[must_use] pub fn raw_vk_device_api_version(&self) -> u32 { self.shared.physical_properties.api_version }
     #[must_use] pub fn features(&self) -> Features { self.shared.features }
     #[must_use] pub fn limits(&self) -> Limits { self.shared.limits.clone() }
     #[must_use] pub fn adapter_info(&self) -> AdapterInfo { self.shared.adapter_info.clone() }
@@ -423,11 +432,14 @@ impl VulkanDevice {
     #[must_use] pub fn has_sampler_ycbcr_conversion(&self) -> bool { self.shared.has_sampler_ycbcr_conversion }
     #[must_use] pub fn has_queue_family_foreign(&self) -> bool { self.shared.has_queue_family_foreign }
     #[must_use] pub fn has_external_semaphore_fd(&self) -> bool { self.shared.has_external_semaphore_fd }
+    #[must_use] pub fn has_external_fence_fd(&self) -> bool { self.shared.has_external_fence_fd }
     #[must_use] pub fn has_external_memory_dma_buf(&self) -> bool { self.shared.has_external_memory_dma_buf }
     #[must_use] pub fn has_image_drm_format_modifier(&self) -> bool { self.shared.has_image_drm_format_modifier }
     #[must_use] pub fn has_android_hardware_buffer(&self) -> bool { self.shared.has_android_hardware_buffer }
     #[must_use] pub fn has_dual_src_blend(&self) -> bool { self.shared.has_dual_src_blend }
     #[must_use] pub fn has_independent_blend(&self) -> bool { self.shared.has_independent_blend }
+    #[must_use] pub fn has_depth_clamp(&self) -> bool { self.shared.has_depth_clamp }
+    #[must_use] pub fn has_fill_mode_non_solid(&self) -> bool { self.shared.has_fill_mode_non_solid }
     #[must_use] pub fn has_descriptor_indexing(&self) -> bool { self.shared.has_descriptor_indexing }
     #[must_use] pub fn strong_ref_count(&self) -> usize { Arc::strong_count(&self.shared) }
 
@@ -468,7 +480,8 @@ impl VulkanDevice {
             extent: vk::Extent3D { width: desc.size.width, height: desc.size.height, depth },
             mip_levels,
             array_layers,
-            samples: super::sample_count_to_vk(desc.sample_count),
+            samples: super::try_sample_count_to_vk(desc.sample_count)
+                .ok_or(VulkanError::InvalidArgument("texture sample_count must be 1 or 4"))?,
             tiling: vk::ImageTiling::OPTIMAL,
             usage: super::texture::owned_image_usage_to_vk(desc.usage, desc.format),
             sharing_mode: vk::SharingMode::EXCLUSIVE,
@@ -674,7 +687,15 @@ impl VulkanDevice {
                 "shader uses `enable f16;`, which requires `Features::SHADER_F16` on the Vulkan device",
             ));
         }
-        if let Some(words) = crate::builtin_spv::lookup_builtin_spv_with_constants(wgsl, constants) {
+        let props = &self.shared.physical_properties;
+        let bypass_builtin = super::spv_entry::needs_builtin_spv_bypass(
+            props.vendor_id,
+            props.device_id,
+            props.driver_version,
+        );
+        if !bypass_builtin
+            && let Some(words) = crate::builtin_spv::lookup_builtin_spv_with_constants(wgsl, constants)
+        {
             return Ok(VulkanShaderModule::from_spv(&self.shared, words)?);
         }
         #[cfg(feature = "wgsl-compiler")]

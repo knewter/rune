@@ -228,24 +228,27 @@ pub fn copy_and_rename_shadow(
         ))
     })?;
     let dest = staging_dir.join(shadow_filename(generation, ext));
-    let temp = staging_dir.join(format!(".gen-{generation}.tmp"));
-    fs::copy(built_lib, &temp).map_err(|err| {
+    let mut src = fs::File::open(built_lib).map_err(|err| {
+        error_fmt(format_args!(
+            "failed to open {} for shadow-copy: {err}",
+            built_lib.display()
+        ))
+    })?;
+    let src_perms = src.metadata().ok().map(|m| m.permissions());
+    rune_core::fs::write_atomic_with(&dest, false, |dst| {
+        io::copy(&mut src, dst)?;
+        if let Some(perms) = src_perms {
+            dst.set_permissions(perms).ok();
+        }
+        Ok(())
+    })
+    .map_err(|err| {
         error_fmt(format_args!(
             "failed to shadow-copy {} to {}: {err}",
             built_lib.display(),
-            temp.display()
+            dest.display()
         ))
     })?;
-    if let Err(err) = fs::rename(&temp, &dest) {
-        fs::remove_file(&dest).ok();
-        fs::rename(&temp, &dest).map_err(|err2| {
-            fs::remove_file(&temp).ok();
-            error_fmt(format_args!(
-                "failed to finalize shadow copy {} ({err}; retry: {err2})",
-                dest.display()
-            ))
-        })?;
-    }
     Ok(dest)
 }
 
@@ -603,19 +606,5 @@ impl Drop for CdylibControl {
 }
 
 fn create_staging_dir() -> io::Result<PathBuf> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let base = std::env::temp_dir();
-    for _ in 0..32 {
-        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = base.join(format!("rune-hot-cdylib-{}-{seq}", std::process::id()));
-        match fs::create_dir(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not create unique rune-hot-cdylib directory",
-    ))
+    crate::fs_safe::create_private_temp_dir("rune-hot-cdylib")
 }

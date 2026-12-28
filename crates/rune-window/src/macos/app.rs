@@ -382,6 +382,7 @@ impl RuneApplicationDelegate {
         self.ivars().is_launched.set(true);
         // SAFETY: AppKit invokes `applicationDidFinishLaunching:` on the main thread.
         let app = unsafe { NSApplication::shared_application() };
+        if self.ivars().panic_info.is_panicking() { stop_app_immediately(&app); return; }
 
         if let Some(policy) = self.ivars().activation_policy {
             let _ = app.set_activation_policy(policy);
@@ -395,7 +396,7 @@ impl RuneApplicationDelegate {
 
         if self.ivars().activate_ignoring_other_apps {
             window_activation_hack(&app);
-            app.activate_ignoring_other_apps(true);
+            app.activate();
         }
 
         if !self.ivars().init_dispatched.get() {
@@ -409,6 +410,9 @@ impl RuneApplicationDelegate {
     }
 
     fn will_terminate(&self) {
+        if super::hooks::should_defer_will_terminate() {
+            return;
+        }
         self.internal_exit();
         if let Some(payload) = self.ivars().panic_info.take() {
             if let Err(nested) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
@@ -597,9 +601,13 @@ impl RuneApplicationDelegate {
         let Some(panic_info) = panic_info.upgrade() else {
             return;
         };
-        if panic_info.is_panicking() || !self.ivars().event_handler.ready() || !self.is_running() {
+        if panic_info.is_panicking() {
+            // SAFETY: `wakeup` runs on the main thread from the main `CFRunLoop` observer.
+            let app = unsafe { NSApplication::shared_application() };
+            stop_app_immediately(&app);
             return;
         }
+        if !self.ivars().event_handler.ready() || !self.is_running() { return; }
         let Some(start) = self.ivars().start_time.get() else {
             return;
         };
@@ -622,12 +630,10 @@ impl RuneApplicationDelegate {
             return;
         };
         if panic_info.is_panicking() {
-            if self.is_running() {
-                // SAFETY: `cleared` runs on the main thread from the main `CFRunLoop` observer.
-                // Retry stopping here so a panic inside a nested run-loop mode wakes the outer loop.
-                let app = unsafe { NSApplication::shared_application() };
-                stop_app_immediately(&app);
-            }
+            // SAFETY: `cleared` runs on the main thread from the main `CFRunLoop` observer.
+            // Retry stopping once `NSApplication.isRunning` is true or a nested mode exits.
+            let app = unsafe { NSApplication::shared_application() };
+            stop_app_immediately(&app);
             return;
         }
         if !self.ivars().event_handler.ready() || !self.is_running() {

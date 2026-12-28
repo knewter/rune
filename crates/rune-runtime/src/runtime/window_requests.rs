@@ -39,6 +39,7 @@ use presentation::FitHold;
     /// fallback so a requested backdrop that could not activate never opens a transparent hole.
     #[doc(hidden)] pub backdrop_opaque_fallback: bool,
     #[doc(hidden)] pub system_reduced_motion: bool,
+    #[doc(hidden)] pub natural_scrolling: Option<bool>,
     /// Platform caret blink timing (on/off seconds), or `None` when OS disables blinking.
     #[doc(hidden)] pub system_caret_blink: Option<crate::platform::caret_blink::CaretBlinkTiming>,
     #[doc(hidden)] pub system_accent: crate::SystemAccent,
@@ -159,7 +160,7 @@ use presentation::FitHold;
     /// macOS document path (`MacWindowOptions::represented_file`, `Tx::set_represented_file`).
     #[doc(hidden)] pub represented_file: Latched<Option<std::path::PathBuf>>,
     /// macOS document edited dot (`MacWindowOptions::document_edited`, `Tx::set_document_edited`).
-    #[doc(hidden)] pub document_edited: Latched<bool>,
+    #[doc(hidden)] pub document_edited: Latched<bool>, #[doc(hidden)] pub standard_undo_state: Latched<Option<rune_el::StandardUndoState>>,
     /// Web `beforeunload` dirty-state guard (`App::confirm_leave`, `Tx::set_confirm_leave`).
     #[doc(hidden)] pub confirm_leave: Latched<bool>,
     /// Per-screen mobile system chrome (`App::system_chrome`, `Tx::set_system_chrome`, `WindowHandle::set_system_chrome`).
@@ -253,13 +254,13 @@ use presentation::FitHold;
     /// per-turn delivery when `NetworkWatch::latest_snapshot` is polled.
     #[doc(hidden)] pub last_network_watch_gen: u64,
     /// Whether the last committed view (or a reused `memo` / `region`) read `Cx::network_status`.
-    #[doc(hidden)] pub network_status_read: bool,
+    #[doc(hidden)] pub network_status_read: bool, #[doc(hidden)] pub input_source: Rc<crate::InputSource>, #[doc(hidden)] pub input_source_gen: Rc<std::cell::Cell<u64>>, #[doc(hidden)] pub last_input_source_watch_gen: u64, #[doc(hidden)] pub input_source_read: bool,
     /// Live platform status of per-window system shortcut inhibition (`Cx::shortcuts_inhibit_status`).
     #[doc(hidden)] pub shortcuts_inhibit_status: Rc<std::cell::Cell<crate::ShortcutsInhibitStatus>>, #[doc(hidden)] pub blur_policy: crate::BlurPolicy, #[doc(hidden)] pub blur_allowed: Rc<std::cell::Cell<bool>>, #[doc(hidden)] pub blur_allowed_read: bool,
     /// Whether the last committed view (or a reused `memo` / `region`) read `Cx::shortcuts_inhibit_status`.
     #[doc(hidden)] pub shortcuts_inhibit_status_read: bool,
     /// Whether an `App::on_network_change` hook is installed (gates lazy desktop watcher).
-    #[doc(hidden)] pub has_on_network_change: bool,
+    #[doc(hidden)] pub has_on_network_change: bool, #[doc(hidden)] pub has_on_input_source_change: bool,
     /// Reactive generation incremented on every system clock / time-zone change (`Cx::clock_generation`).
     #[doc(hidden)] pub clock_generation: Rc<std::cell::Cell<u64>>,
     /// Whether the non-retained base view (or its reused `memo` / `region`) read `Cx::clock_generation`.
@@ -404,6 +405,7 @@ impl HostState {
             gpu_adapter_info: None,
             backdrop_opaque_fallback: false,
             system_reduced_motion: false,
+            natural_scrolling: None,
             system_caret_blink: Some(crate::platform::caret_blink::CaretBlinkTiming::DEFAULT),
             system_accent: crate::SystemAccent::DEFAULT,
             system_contrast: None,
@@ -463,7 +465,7 @@ impl HostState {
             has_on_frame_landed: false,
 
             represented_file: Default::default(),
-            document_edited: Default::default(),
+            document_edited: Default::default(), standard_undo_state: Default::default(),
             confirm_leave: Default::default(),
             system_chrome: Default::default(),
             system_chrome_cell: Rc::new(std::cell::Cell::new(crate::SystemChrome::default())),
@@ -505,10 +507,10 @@ impl HostState {
             network_status: Rc::new(std::cell::Cell::new(crate::NetworkStatus::UNKNOWN)),
             network_path_generation: 0,
             last_network_watch_gen: 0,
-            network_status_read: false,
+            network_status_read: false, input_source: Rc::new(crate::InputSource::UNKNOWN), input_source_gen: Rc::new(std::cell::Cell::new(0)), last_input_source_watch_gen: 0, input_source_read: false,
             shortcuts_inhibit_status: Rc::new(std::cell::Cell::new(crate::ShortcutsInhibitStatus::Inactive)), blur_policy: crate::BlurPolicy::default(), blur_allowed: Rc::new(std::cell::Cell::new(true)), blur_allowed_read: false,
             shortcuts_inhibit_status_read: false,
-            has_on_network_change: false,
+            has_on_network_change: false, has_on_input_source_change: false,
             clock_generation: Rc::new(std::cell::Cell::new(0)),
             clock_generation_read: false,
             clock_generation_cached: false,

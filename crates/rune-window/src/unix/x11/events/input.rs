@@ -1,6 +1,7 @@
 //! X11 keyboard, XInput2 pointer/scroll/focus/touch, and raw device event handlers.
 
 use std::sync::Weak;
+use std::time::Duration;
 
 use rune_core::{FxHashMap, FxHashSet};
 use rune_x11::{xinput, xproto};
@@ -69,6 +70,7 @@ impl X11EventProcessor {
                     device_id: DeviceId(u64::from(ev.deviceid)),
                     state: if pressed { ElementState::Pressed } else { ElementState::Released },
                     button,
+                    time: Some(Duration::from_millis(u64::from(ev.time))),
                 },
                 make_window_id(ev.event),
             );
@@ -86,6 +88,11 @@ impl X11EventProcessor {
                     delta: MouseScrollDelta::LineDelta(dx, dy),
                     phase: TouchPhase::Moved,
                     source: MouseScrollSource::Wheel,
+                    inverted: None,
+                    momentum: None,
+                    may_begin: None,
+                    momentum_follows: None,
+                    time: Some(Duration::from_millis(u64::from(ev.time))),
                 },
                 make_window_id(ev.event),
             );
@@ -109,6 +116,7 @@ impl X11EventProcessor {
             WindowEvent::CursorMoved {
                 device_id,
                 position: PhysicalPosition::new(fp1616_to_f64(ev.event_x), fp1616_to_f64(ev.event_y)),
+                time: Some(Duration::from_millis(u64::from(ev.time))),
             },
             wid,
         );
@@ -127,6 +135,11 @@ impl X11EventProcessor {
                     delta: MouseScrollDelta::LineDelta(scroll_x, scroll_y),
                     phase: TouchPhase::Moved,
                     source: self.valuators.source_of(ev.sourceid),
+                    inverted: None,
+                    momentum: None,
+                    may_begin: None,
+                    momentum_follows: None,
+                    time: Some(Duration::from_millis(u64::from(ev.time))),
                 },
                 wid,
             );

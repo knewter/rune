@@ -58,9 +58,9 @@ pub struct SplitPlan {
     pub dispatch_slots: BTreeMap<u32, u32>,
 }
 
-struct Reachable {
-    funcs: DenseBitSet,
-    data: DenseBitSet,
+pub(super) struct Reachable {
+    pub(super) funcs: DenseBitSet,
+    pub(super) data: DenseBitSet,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,6 +76,11 @@ pub(super) fn func_slot(num_imported_funcs: u32, slots: &[OwnerSlot], func_idx: 
 
 /// Builds the whole-module reachability graph and partitions functions, data, and table slots.
 pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
+    build_split_plan_with_options(module, false)
+}
+
+/// Like [`build_split_plan`], optionally using symbol-hashed `--stable-names` bridge exports.
+pub fn build_split_plan_with_options(module: &ParsedModule, stable_names: bool) -> Result<SplitPlan, CliError> {
     let total_funcs = module.total_funcs() as usize;
     let split_entries = module.resolve_split_entries()?;
     let mut split_func_set = DenseBitSet::with_capacity_bits(total_funcs);
@@ -135,7 +140,7 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
 
     let export_maps = plan_cross_module_exports(
         module, &split_func_set, &wbg, &func_slots,
-        &shared_funcs, &func_off, &chunk_funcs, &shared_data, &data_off, &chunk_data,
+        &shared_funcs, &func_off, &chunk_funcs, &shared_data, &data_off, &chunk_data, stable_names,
     )?;
     let main = build_main_plan(
         module,
@@ -149,6 +154,7 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
         &func_slots,
         &dispatch_slots,
         table_type,
+        stable_names,
     )?;
 
     let shared_indirect = collect_shared_indirect_guard(
@@ -170,6 +176,7 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
         main_global_exports: &export_maps.main_global_names,
         shared_func_exports: &empty_shared,
         table_type,
+        stable_names,
     };
     let shared = (!shared_funcs.is_empty() || !shared_data.is_empty())
         .then(|| {
@@ -236,7 +243,7 @@ fn for_each_direct_call(module: &ParsedModule, body: &ParsedFuncBody, mut f: imp
     }
 }
 
-fn is_table_index_reloc(ty: RelocationType) -> bool {
+pub(super) fn is_table_index_reloc(ty: RelocationType) -> bool {
     matches!(
         ty,
         RelocationType::TableIndexSleb
@@ -246,7 +253,7 @@ fn is_table_index_reloc(ty: RelocationType) -> bool {
     )
 }
 
-fn classify_wbindgen_descriptors(
+pub(super) fn classify_wbindgen_descriptors(
     module: &ParsedModule,
     split_func_set: &DenseBitSet,
 ) -> Result<WbindgenDescriptors, CliError> {
@@ -418,7 +425,7 @@ fn classify_wbindgen_descriptors(
     Ok(desc)
 }
 
-fn collect_active_table_slots(module: &ParsedModule) -> Result<SlotMap, CliError> {
+pub(super) fn collect_active_table_slots(module: &ParsedModule) -> Result<SlotMap, CliError> {
     let total_funcs = module.total_funcs() as usize;
     let elems: usize = module.elements.iter()
         .filter(|e| matches!(e.kind, ParsedElementKind::Active { table_index: 0, offset_const: Some(_) }))
@@ -444,7 +451,7 @@ fn collect_active_table_slots(module: &ParsedModule) -> Result<SlotMap, CliError
     Ok(slots)
 }
 
-fn collect_main_roots(
+pub(super) fn collect_main_roots(
     module: &ParsedModule,
     split_funcs: &DenseBitSet,
     wbg: &WbindgenDescriptors,
@@ -621,7 +628,7 @@ fn assign_dispatch_slots(
     Ok((dispatch_slots, Arc::new(all_table_slots), table_type))
 }
 
-fn group_by_owner(num_chunks: usize, base_idx: u32, slots: &[OwnerSlot]) -> (Vec<u32>, Vec<u32>, Vec<usize>, Vec<u32>) {
+pub(super) fn group_by_owner(num_chunks: usize, base_idx: u32, slots: &[OwnerSlot]) -> (Vec<u32>, Vec<u32>, Vec<usize>, Vec<u32>) {
     let (mut main_n, mut shared_n, mut off) = (0usize, 0usize, vec![0usize; num_chunks + 1]);
     for &slot in slots {
         match slot {
@@ -646,7 +653,7 @@ fn group_by_owner(num_chunks: usize, base_idx: u32, slots: &[OwnerSlot]) -> (Vec
     (main_v, shared_v, off, items)
 }
 
-fn traverse_reachable(
+pub(super) fn traverse_reachable(
     module: &ParsedModule,
     roots: &DenseBitSet,
     data_roots: &DenseBitSet,
@@ -763,7 +770,7 @@ fn enqueue_reloc(
     Ok(())
 }
 
-fn sort_funcs_canonical(module: &ParsedModule, funcs: &mut [u32]) {
+pub(super) fn sort_funcs_canonical(module: &ParsedModule, funcs: &mut [u32]) {
     rune_core::sort::small_sort_unstable_by(funcs, |a, b| {
         let na = module.func_names.get(*a).unwrap_or("");
         let nb = module.func_names.get(*b).unwrap_or("");
@@ -771,7 +778,7 @@ fn sort_funcs_canonical(module: &ParsedModule, funcs: &mut [u32]) {
     });
 }
 
-fn sort_data_canonical(module: &ParsedModule, segs: &mut [u32]) {
+pub(super) fn sort_data_canonical(module: &ParsedModule, segs: &mut [u32]) {
     rune_core::sort::small_sort_unstable_by(segs, |a, b| {
         let key = |d: u32| match module.data_segments[d as usize].kind {
             ParsedDataKind::Active { memory_index, offset_const, .. } => {

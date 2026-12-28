@@ -93,7 +93,8 @@ impl OverlayCore {
             .with_visible(false)
             .with_skip_taskbar(true)
             .with_undecorated_shadow(false)
-            .with_no_redirection_bitmap(flags.no_redirection_bitmap);
+            .with_no_redirection_bitmap(flags.no_redirection_bitmap)
+            .with_drag_and_drop(false);
         if let Some(p) = placement::position(event_loop, self.at, &self.options, self.pointer_edge) {
             attrs = attrs.with_position(p);
         }
@@ -391,6 +392,7 @@ impl OverlayCore {
         if let Some(CpuOverlay { a11y, engine, window, .. }) = cpu {
             drop(a11y);
             drop(engine);
+            self.drop_target.clear(Some(&window));
             self.native.take();
             self.backdrop_tracker = Default::default();
             drop(window);
@@ -404,6 +406,8 @@ impl OverlayCore {
             self.sync_window_backdrop(app.rt_mut(), false);
         }
         self.take_window_requests(app.rt_mut());
+        self.begin_drag_out(app.rt_mut());
+        self.sync_drop_feedback(app.rt_mut());
         self.clipboard.flush_core(app.rt_mut());
         if self.options.keys.takes_keys() && let Some(window) = self.cpu.as_ref().map(|c| c.window.clone()) {
             let focused = window.has_focus();
@@ -541,12 +545,20 @@ impl OverlayCore {
             if app.rt().has_pending_subtree_captures() {
                 let rt = app.rt_mut();
                 let requests = rt.take_subtree_captures();
+                let detached = rt.take_detached_captures();
                 for (id, key, options) in requests {
                     let res = match (self.cpu.as_mut(), options) {
                         (Some(cpu), Some(o)) => cpu.engine.painter.capture_subtree_with_core(rt, &key, o),
                         (Some(cpu), None) => cpu.engine.painter.capture_subtree_core(rt, &key),
                         (None, Some(o)) => rt.capture_subtree_pixels_with_core(&key, o),
                         (None, None) => rt.capture_subtree_pixels_core(&key),
+                    };
+                    rt.resolve_subtree_capture(id, res);
+                }
+                for (id, root, size, opts) in detached {
+                    let res = match self.cpu.as_mut() {
+                        Some(cpu) => cpu.engine.painter.capture_el_with_core(rt, *root, size, opts),
+                        None => rt.capture_el_pixels_with_core(*root, size, opts),
                     };
                     rt.resolve_subtree_capture(id, res);
                 }

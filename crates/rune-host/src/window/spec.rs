@@ -3,6 +3,8 @@ use crate::app::{App, AppSpec};
 
 #[doc(hidden)] pub mod display;
 mod erased;
+#[cfg(test)]
+mod erased_tests;
 #[doc(hidden)] pub mod limits;
 #[doc(hidden)] pub mod options;
 #[doc(hidden)] pub mod resize_edges;
@@ -263,6 +265,8 @@ impl<S: 'static> WindowSpec<S> {
         /// Release this window's GPU device, renderer, and surface after it stays minimized for
         /// `after`, like [`App::release_gpu_when_minimized`].
         release_gpu_when_minimized(after: std::time::Duration);
+        /// Release only this window's surface after it stays hidden or minimized for `after`, like [`App::release_surface_when_hidden`].
+        release_surface_when_hidden(after: std::time::Duration);
         /// Sets how this window responds to GPU device loss or uncaptured errors, like
         /// [`App::gpu_loss_policy`].
         ///
@@ -338,6 +342,8 @@ impl<S: 'static> WindowSpec<S> {
         on_visibility(f: fn(&mut S, bool, &mut crate::Tx));
         /// Runs when the host's network reachability or path properties change, like [`App::on_network_change`].
         on_network_change(f: fn(&mut S, crate::NetworkStatus, &mut crate::Tx));
+        /// Runs when the active OS keyboard input source or IME conversion mode changes, like [`App::on_input_source_change`].
+        on_input_source_change(f: fn(&mut S, crate::InputSource, &mut crate::Tx));
         /// Called when a file drag enters (`true`) or leaves/drops on (`false`) this window, like
         /// [`App::on_file_drag`].
         on_file_drag(f: impl Fn(&mut S, bool, &mut crate::Tx) + 'static);

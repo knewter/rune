@@ -21,7 +21,7 @@ use super::estimate::{
     estimate_top_block_height, estimates_version_digest, style_estimates_digest, top_level_margin_top,
 };
 use super::stack::RenderFrame;
-use super::{cap_prose_width, is_prose_block};
+use super::{ProseCap, apply_prose_cap, block_cap};
 use crate::budget::Budget;
 use crate::markdown::render::{ChunkIndex, Flow, Renderer, VerifiedStream, hash_of, rendered_keys};
 use crate::markdown::table::WINDOW_TABLE_MIN_ROWS;
@@ -514,11 +514,11 @@ fn sync_mirrored_blocks(
 }
 
 fn finish_windowed_block_el(
-    child_el: El, dir: Option<rune::Direction>, s: &MarkdownStyle, capped: bool, prose: bool, top: f32,
+    child_el: El, dir: Option<rune::Direction>, s: &MarkdownStyle, cap: ProseCap, top: f32,
 ) -> El {
     let drawn = if child_el.key_ref().is_some() { col().w_full().child(child_el) } else { child_el };
     let drawn = bidi::directed(drawn, dir);
-    let inner = cap_prose_width(drawn, s, capped, prose);
+    let inner = apply_prose_cap(drawn, s, cap, dir);
     // Apply collapsed inter-block margin as outer `.pt(top)` padding rather than `.mt(top)` so
     // `Node::local.h` includes the spacing and virtual row measurement stays drift-free.
     if top > 0.0 { col().w_full().pt(top).child(inner) } else { inner }
@@ -535,6 +535,7 @@ struct WindowedBlocks {
     tail_para_closed: bool,
     settled_greedy_tail: bool,
     copy_src: Option<Rc<CopySourceOwner>>,
+    list_numbers: Option<Rc<Vec<Option<u64>>>>,
     math: math::WindowMathScope,
 }
 
@@ -563,6 +564,7 @@ impl WindowedBlocks {
         r.verified_stream = blk.verified_stream.filter(|&s| Some(s) == self.verified_stream);
         r.tail_para_closed = self.tail_para_closed;
         r.settled_greedy_tail = self.settled_greedy_tail;
+        r.list_numbers = self.list_numbers.clone();
         r
     }
 
@@ -604,7 +606,7 @@ impl WindowedBlocks {
         self.math.run(|| memo::with_renderer(&r, || {
             let (b, map, pb) = (&blk.block, &blk.map, blk.pre.as_deref());
             let prose = !matches!(b, Block::Code(_) | Block::Diff(_) | Block::Mermaid(_) | Block::Image { .. } | Block::Rule);
-            let cap_prose = is_prose_block(b) || (r.s.prose_center && !matches!(b, Block::Table(_)));
+            let cap = block_cap(b, pb, r.s, true, 0.0);
             let dir = prose.then(|| blk.inherited_dir.or(r.tentative)).flatten();
             let is_last = i + 1 == self.blocks.len;
             let child_open_tail = is_last && (r.streaming || r.reveal_lines.is_some() || r.settled_greedy_tail);
@@ -613,7 +615,7 @@ impl WindowedBlocks {
 
             if can_memo_here
                 && let Some(digest) = r.settled_block_digest(
-                    b, pb, map, &blk.key, top, dir, cap_prose,
+                    b, pb, map, &blk.key, top, dir, cap,
                     (blk.src_at, blk.src_n), (blk.task_at, blk.task_n),
                 )
             {
@@ -626,20 +628,20 @@ impl WindowedBlocks {
                     r.block_tables.set(0);
                     let mut sub_qpc = plain::QuotePlainCache::default();
                     let child_el = r.unmemoised_block(b, pb, map, &dirs, &mut sub_qpc, true);
-                    finish_windowed_block_el(child_el, dir, r.s, cap_prose, is_prose_block(b), top)
+                    finish_windowed_block_el(child_el, dir, r.s, cap, top)
                 });
             }
 
             let mut qpc = plain::QuotePlainCache::default();
             let child_el = match b {
                 Block::Quote(inner) => {
-                    let inner_maps = match map { BlockMap::Quote(m) => m.as_slice(), _ => &[][..] };
+                    let (inner_maps, meta) = match map { BlockMap::Quote(m, qm) => (m.as_slice(), qm), _ => (&[][..], &crate::markdown::parser::QuoteMeta::PLAIN) };
                     let (q, saved, first_task) = (r.s.quote, r.flow.get(), r.next_task.get());
                     let own = pb.map_or_else(|| own_block_dir(b), |p| p.dir);
-                    r.flow.set(Flow { ink: q.text.or(saved.ink), inset: saved.inset + q.width + q.pad, quoted: true, ..saved });
+                    if !matches!(meta, crate::markdown::parser::QuoteMeta::Details(_)) { r.flow.set(Flow { ink: q.text.or(saved.ink), inset: saved.inset + q.width + q.pad, quoted: true, ..saved }); }
                     r.run_frames(
                         vec![
-                            RenderFrame::quote(b, own, inner, inner_maps, saved, first_task),
+                            RenderFrame::quote(b, own, inner, inner_maps, meta, saved, first_task),
                             RenderFrame::blocks(inner, pb.map(memo::PreBlock::inner), inner_maps, false, false, child_open_tail, true, col().w_full()),
                         ],
                         &dirs, &mut qpc, None,
@@ -662,7 +664,7 @@ impl WindowedBlocks {
                     el
                 }
             };
-            finish_windowed_block_el(child_el, dir, r.s, cap_prose, is_prose_block(b), top)
+            finish_windowed_block_el(child_el, dir, r.s, cap, top)
         }))
     }
 
@@ -673,10 +675,10 @@ impl WindowedBlocks {
         let r = self.renderer_for(blk, i);
         memo::with_renderer(&r, || {
             let (b, map, pb) = (&blk.block, &blk.map, blk.pre.as_deref());
-            let cap_prose = is_prose_block(b) || r.s.prose_center;
+            let cap = block_cap(b, pb, r.s, true, 0.0);
             let dir = blk.inherited_dir.or(r.tentative);
             let child_el = r.leaf_block(b, pb, map, true, false, &blk.key).trailing_on_last_line(gap, trailing_child);
-            finish_windowed_block_el(child_el, dir, r.s, cap_prose, is_prose_block(b), top)
+            finish_windowed_block_el(child_el, dir, r.s, cap, top)
         })
     }
 
@@ -699,24 +701,19 @@ impl Renderer<'_> {
         let mirrored = sync_mirrored_blocks(
             slot_key, blocks, pre, chunks, &self.sources, &self.tasks, starts, maps, keys, self.streaming, self.verified_stream,
         );
-        let trailing_para = if mirrored.len > 0
-            && !self.streaming
-            && self.reveal_lines.is_none()
-            && blocks.last().is_some_and(|b| matches!(b, Block::Para(_)))
-            && self.trailing_last_line.borrow().is_some()
-        {
-            self.trailing_last_line.borrow_mut().take()
-        } else {
-            None
-        };
-        let block_count = if trailing_para.is_some() { mirrored.len - 1 } else { mirrored.len };
+        let can_attach_trailing = mirrored.len > 0 && !self.streaming && self.reveal_lines.is_none()
+            && blocks.last().is_some_and(|b| matches!(b, Block::Para(_)));
+        let trailing_para = can_attach_trailing.then(|| self.trailing_last_line.borrow_mut().take()).flatten();
+        let has_trailing = trailing_para.is_some();
+        let (trailing_in_list, trailing_after) = if self.on_visible_blocks.is_some() { (trailing_para, None) } else { (None, trailing_para) };
+        let block_count = if trailing_after.is_some() { mirrored.len - 1 } else { mirrored.len };
         let uniform_est = (self.s.body.line_px() * 2.0 + self.s.paragraph_margin[1]).max(1.0);
         let (math_scope, math_ver) = math::WindowMathScope::capture(mirrored.has_math);
-        let prefix_ver = (self.doc_id.or(self.fence_doc), mirrored.prefix_epoch, trailing_para.is_some(), math_ver);
+        let prefix_ver = (self.doc_id.or(self.fence_doc), mirrored.prefix_epoch, has_trailing, math_ver, self.word_break);
         let style_est_ver = style_estimates_digest(self.cfg, self.s);
         let est_ver = estimates_version_digest(mirrored.est_epoch, mirrored.prefix_epoch, style_est_ver);
         let copy_rev = hash_of((
-            8u8, self.doc_id.or(self.fence_doc), mirrored.prefix_epoch, mirrored.doc_edit_epoch, self.copy_source, trailing_para.is_some(),
+            8u8, self.doc_id.or(self.fence_doc), mirrored.prefix_epoch, mirrored.doc_edit_epoch, self.copy_source, has_trailing,
         )).max(1);
 
         let snap = Rc::new(WindowedBlocks {
@@ -730,12 +727,13 @@ impl Renderer<'_> {
             tail_para_closed: self.tail_para_closed,
             settled_greedy_tail: self.settled_greedy_tail,
             copy_src,
+            list_numbers: self.list_numbers.clone(),
             math: math_scope,
         });
         let key_snap = Rc::clone(&snap);
         let build_snap = Rc::clone(&snap);
         let est_snap = Rc::clone(&snap);
-        let tail_snap = trailing_para.is_some().then(|| Rc::clone(&snap));
+        let tail_snap = trailing_after.is_some().then(|| Rc::clone(&snap));
         let copy_snap = snap;
 
         // Use `virtual_row_heights_erased` + `virtual_row_heights_version` paired with
@@ -762,7 +760,10 @@ impl Renderer<'_> {
                     block_count,
                     uniform_est,
                     move |_, i| key_snap.block_key(i),
-                    move |_, i| build_snap.build_block(i),
+                    move |_, i| match &trailing_in_list {
+                        Some((gap, child)) if i + 1 == block_count => build_snap.build_block_with_trailing(i, *gap, child.clone()),
+                        _ => build_snap.build_block(i),
+                    },
                 )
         }
             .virtual_rows_version(prefix_ver)
@@ -772,8 +773,11 @@ impl Renderer<'_> {
             .virtual_row_heights_erased(move |_, i| est_snap.estimate_block(i))
             .virtual_row_heights_version(est_ver);
 
-        if self.selectable {
+        if self.selectable && self.windowed && blocks.len() > WINDOW_BLOCKS_MIN {
             vblocks = vblocks.virtual_document_copy(copy_rev, move |range| copy_snap.copy_range(range));
+        }
+        if let Some(vis) = &self.on_visible_blocks {
+            vblocks = vblocks.virtual_keep_mounted_up_to(if self.windowed { WINDOW_BLOCKS_MIN } else { usize::MAX }).on_visible_rows_handler(vis.handler.clone());
         }
 
         // Plain non-growth wrapper prevents `RemountBlocker::DirectInGrowth` even when an
@@ -783,7 +787,7 @@ impl Renderer<'_> {
             .transition(rune::Transition::none())
             .child_exit(rune::Transition::none())
             .child(vblocks);
-        if let (Some((gap, trailing_child)), Some(tail_snap)) = (trailing_para, tail_snap) {
+        if let (Some((gap, trailing_child)), Some(tail_snap)) = (trailing_after, tail_snap) {
             let tail_key = tail_snap.block_key(block_count);
             let tail_el = tail_snap.build_block_with_trailing(block_count, gap, trailing_child).key(tail_key.into_owned());
             wrapper = wrapper.child(tail_el);
@@ -809,6 +813,7 @@ mod tests {
             tail_para_closed: false,
             settled_greedy_tail: false,
             copy_src: None,
+            list_numbers: None,
             math: math::WindowMathScope::default(),
         }
     }

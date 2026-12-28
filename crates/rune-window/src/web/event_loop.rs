@@ -142,6 +142,7 @@ pub(crate) struct RunnerCore {
     batch_depth: Cell<u32>,
     batch_dirty: Cell<bool>,
     drain_scheduled: Cell<bool>,
+    deferred_timer: Cell<Option<StartCause>>,
     microtask_budget: MicrotaskDrainBudget,
     drain_timeout: RefCell<Option<TimeoutRequest>>,
     all_canvases: RefCell<Vec<(WindowId, Weak<RefCell<CanvasState>>)>>,
@@ -457,8 +458,18 @@ impl RunnerCore {
         });
         let raw = c.raw.clone();
         let has_focus = Rc::clone(&c.has_focus);
+        let owned_focus_target = Rc::clone(&c.owned_focus_target);
         let prevent_default = Rc::clone(&c.prevent_default);
-        c.listeners.attach(self.window.clone(), raw, has_focus, prevent_default, weak_core.clone(), emit);
+        c.listeners.attach(
+            self.window.clone(),
+            self.document.clone(),
+            raw,
+            has_focus,
+            owned_focus_target,
+            prevent_default,
+            weak_core.clone(),
+            emit,
+        );
 
         let weak_canvas = Rc::downgrade(canvas);
         c.resize_scale = ResizeScaleObserver::new(

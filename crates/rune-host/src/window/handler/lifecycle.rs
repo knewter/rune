@@ -70,13 +70,10 @@ impl Windows {
                 let proxy = this.proxy.clone();
                 crate::platform::reopen::install(move || proxy.send_event(WakeEvent::Reopen).is_ok());
             }
-            // macOS: only a process outside a bundle takes later launches (`single_instance`).
-            #[cfg(target_os = "macos")]
-            let takes_launches = !crate::relaunch::bundled();
-            #[cfg(any(target_os = "windows", target_os = "linux"))]
-            let takes_launches = true;
+            // macOS: `instance_on_relaunch` ignores bundled apps unless they opted into the socket
+            // via `single_instance_with(..., SingleInstanceOptions::new().macos_bundled(true))`.
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-            if takes_launches {
+            {
                 let proxy = this.proxy.clone();
                 crate::window::shell_hooks::instance_on_relaunch(move || proxy.send_event(WakeEvent::Reopen).is_ok());
             }
@@ -100,6 +97,8 @@ impl Windows {
             this.clipboard_watch.sync(&this.hosts, &this.proxy);
             this.memory_pressure.start(&this.proxy);
             this.network_watch.sync(&this.hosts, &this.proxy);
+            this.input_source_watch.sync(&this.hosts, &this.proxy);
+            this.deliver_input_source(event_loop);
             this.clock_watch.sync(&mut this.hosts, &this.proxy);
             crate::window::shell_hooks::incoming_settle();
             #[cfg(target_os = "macos")]
@@ -143,6 +142,10 @@ impl Windows {
             } else {
                 clear_pending_display_ticks();
             }
+            // Finish any turn-scoped macOS work interval after handlers and draws (including
+            // deferred display ticks) and before idle housekeeping.
+            #[cfg(target_os = "macos")]
+            crate::frame::work_interval::finish_turn();
             crate::marks::loop_waits();
             #[cfg(target_os = "macos")]
             crate::overlay::runtime_hooks::shell_presenters::native_menu_settle_standard_menus();
@@ -216,6 +219,8 @@ impl Windows {
                 if let Some((status, watch_gen)) = this.network_watch.latest_snapshot() {
                     this.network_status(event_loop, status, watch_gen);
                 }
+                this.input_source_watch.sync(&this.hosts, &this.proxy);
+                this.deliver_input_source(event_loop);
                 this.active_space_watch.sync(&this.hosts, &this.proxy);
                 this.clock_watch.sync(&mut this.hosts, &this.proxy);
             }
@@ -226,26 +231,30 @@ impl Windows {
                 this.cleanup(event_loop);
             }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            let (primary_watch, primary_pending, drop_watch, drop_pending) =
+            let (primary_watch, primary_pending, drop_watch, drop_pending, transient_watch, transient_pending) =
                 if wayland && !event_loop.exiting() {
                     let pw = crate::platform::wayland::primary_selection::wire::needs_wake_on_read();
                     let pp = pw && crate::platform::wayland::primary_selection::wire::has_pending_events();
                     crate::platform::wayland::drop::poll_feedback_timeouts(now);
                     let dw = crate::platform::wayland::drop::needs_wayland_wake();
                     let dp = crate::platform::wayland::drop::has_pending_wayland_events();
-                    (pw, pp, dw, dp)
+                    let tw = crate::platform::wayland::transient::wire::needs_wake_on_read();
+                    let tp = tw && crate::platform::wayland::transient::wire::has_pending_events();
+                    (pw, pp, dw, dp, tw, tp)
                 } else {
-                    (false, false, false, false)
+                    (false, false, false, false, false, false)
                 };
             #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-            let (primary_watch, primary_pending, drop_watch, drop_pending) = (false, false, false, false);
+            let (primary_watch, primary_pending, drop_watch, drop_pending, transient_watch, transient_pending) =
+                (false, false, false, false, false, false);
             let has_display_watch = wayland
                 && !event_loop.exiting()
                 && (display_queue::has_watches()
                     || this.display_watch.needs_wayland_wake()
                     || this.session_lock.needs_wayland_wake()
                     || primary_watch
-                    || drop_watch);
+                    || drop_watch
+                    || transient_watch);
             let has_pending_display = wayland
                 && !event_loop.exiting()
                 && (drop_pending
@@ -253,7 +262,8 @@ impl Windows {
                         && (display_queue::has_pending()
                             || this.display_watch.has_pending_wayland_events()
                             || this.session_lock.has_pending_wayland_events()
-                            || primary_pending)));
+                            || primary_pending
+                            || transient_pending)));
             let effects = wayland_wake::about_to_wait(&mut this.wayland_wake, &this.hosts, has_display_watch, has_pending_display);
             this.apply_wayland_wake(event_loop, effects);
             // Layer surfaces have no redraw events: keep turning while one animates (its vsync
@@ -301,6 +311,8 @@ impl Windows {
     }
 
     #[doc(hidden)] pub fn exit_hosts(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "macos")]
+        crate::frame::work_interval::finish_turn();
         clear_pending_display_ticks();
         clear_pending_hover();
         #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -372,6 +384,7 @@ impl Windows {
         self.clipboard_watch.shutdown();
         self.memory_pressure.shutdown();
         self.network_watch.shutdown();
+        self.input_source_watch.shutdown();
         self.clock_watch.shutdown();
         let step = app_events::exiting_hosts(
             &mut self.hosts,

@@ -23,7 +23,7 @@ impl MetalQueue {
     #[allow(unsafe_code)]
     pub(super) fn write_buffer_direct(&self, metal: &MetalBuffer, offset: crate::types::BufferAddress, data: &[u8]) {
         let store = &metal.store;
-        if !store.is_valid() { return }
+        if !store.is_valid() || store.is_destroyed() { return }
         if let Err(err) = check_write_buffer(BufferSide { size: store.size(), usage: metal.usage }, offset, data.len() as u64) {
             self.0.report(
                 crate::types::ErrorFilter::Validation,
@@ -38,6 +38,7 @@ impl MetalQueue {
             let idle = || self.0.recording.load(Ordering::Acquire) == 0;
             if store.write_ahead(&self.0, offset, data, idle) { return }
         }
+        if store.is_destroyed() { return }
         let len = data.len() as u64;
         let (staging, mut lease, src_offset) = if len <= RING_MAX_SLICE {
             let Some(mut lease) = self.0.trim.upload_ring.lease(&self.0, len, crate::types::COPY_BUFFER_ALIGNMENT) else {
@@ -60,6 +61,7 @@ impl MetalQueue {
             };
             (Arc::new(staging), None, 0)
         };
+        if store.is_destroyed() { return }
         let Some(target) = store.gpu_write() else { return };
         self.0.upload("write_buffer", |blit| {
             // SAFETY: both ranges are in bounds, checked by `check_write_buffer` above and `MetalUploadRing::lease`.
@@ -223,11 +225,18 @@ impl MetalQueue {
                 }
             };
             let wait_cb = if !output.transaction {
+                #[allow(unsafe_code)]
                 match &output.present_gate {
                     Some((gate, acquired)) => {
-                        let _ = gate.run_if_current(*acquired, || cb.present_drawable(mtl_drawable));
+                        let _ = gate.run_if_current(*acquired, || {
+                            // SAFETY: `cb` is not yet committed and `mtl_drawable` is an unpresented drawable.
+                            unsafe { cb.present_drawable(mtl_drawable) };
+                        });
                     }
-                    None => cb.present_drawable(mtl_drawable),
+                    None => {
+                        // SAFETY: `cb` is not yet committed and `mtl_drawable` is an unpresented drawable.
+                        unsafe { cb.present_drawable(mtl_drawable) };
+                    }
                 }
                 None
             } else {
@@ -244,7 +253,11 @@ impl MetalQueue {
             wait_cb
         };
         if let Some(cb) = wait_cb {
-            cb.wait_until_scheduled();
+            #[allow(unsafe_code)]
+            // SAFETY: `cb` was just committed via `commit_pending` above.
+            unsafe {
+                cb.wait_until_scheduled();
+            }
             // Re-check under the gate lock after `wait_until_scheduled()` so a hide during the
             // wait or a full hide–restore cycle cannot present a stale drawable.
             match &output.present_gate {

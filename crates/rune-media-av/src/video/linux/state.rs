@@ -69,19 +69,11 @@ fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
 }
 
 /// Formats a GStreamer bus error message concisely without leaking raw multiline debug dumps.
+#[cfg_attr(not(test), allow(dead_code))]
 #[cold]
 #[inline(never)]
 pub(super) fn format_gst_error(message: &str, debug: Option<&str>) -> String {
-    let msg = message.trim();
-    let base = if msg.is_empty() { "GStreamer playback error" } else { msg };
-    let missing = debug.is_some_and(|d| {
-        contains_ascii_ignore_case(d, b"missing") && contains_ascii_ignore_case(d, b"plugin")
-    });
-    if missing {
-        format!("{base} (missing GStreamer codec plugin; {MISSING_GSTREAMER_HINT})")
-    } else {
-        base.to_owned()
-    }
+    super::diagnostics::format_gst_error_with_missing(message, debug, &[])
 }
 
 /// Returns `true` when a GStreamer error message or debug string reports failed caps negotiation.
@@ -335,6 +327,9 @@ pub(crate) enum DecodedFrame {
     Bytes(ByteFrame),
     /// System-memory frame unpacked into reusable pooled plane buffers.
     PooledBytes(crate::frame::plane_pool::PooledByteFrame),
+    /// System-memory frame borrowing directly from a read-mapped `GstBuffer`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    MappedBytes(crate::native_surface::MappedByteFrame),
     /// Zero-copy Linux dmabuf frame imported on the Vulkan GPU (`push_dmabuf`).
     #[cfg(target_os = "linux")]
     Dmabuf(crate::native_surface::linux::Dmabuf),

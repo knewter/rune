@@ -19,8 +19,10 @@ default = [
     "dbus",
     "desktop-shell",
     "devtools",
+    "dx12-backend",
     "headless",
     "json",
+    "kde-blur",
     "layer-effects",
     "macos-standard-menus",
     "media",
@@ -50,10 +52,12 @@ cpu-boot = ["dep:rune-cpu-boot"]
 dbus = ["dep:rune-dbus", "rune-el/dbus", "rune-runtime/dbus"]
 desktop-shell = ["rune-el/desktop-shell", "rune-runtime/desktop-shell"]
 devtools = ["headless", "json", "rune-el/devtools", "rune-runtime/devtools"]
+dx12-backend = ["rune-gpu/dx12-backend", "rune-media-surface?/dx12-backend", "rune-media-av?/dx12-backend", "rune-render-core/dx12-backend", "rune-render-fx?/dx12-backend"]
 frame-profile = ["dep:rune-json", "rune-el/frame-profile", "rune-render-core/frame-profile", "rune-render-fx?/frame-profile", "rune-runtime/frame-profile"]
 headless = ["rune-el/headless", "rune-runtime/headless"]
 hot = ["devtools", "rune-runtime/hot"]
 json = ["dep:rune-json", "rune-core/json", "rune-el/json", "rune-image/json", "rune-runtime/json"]
+kde-blur = ["rune-wayland/kde-blur"]
 keys-overlay = ["tooling"]
 layer-effects = ["rune-cpu-boot?/layer-effects", "rune-gpu/effects-shaders", "dep:rune-render-fx", "rune-render-core/uber-shaders", "rune-render-fx/uber-shaders"]
 macos-background-cursor = ["desktop-shell"]
@@ -132,7 +136,7 @@ rune-text = { workspace = true, default-features = false, features = ["lite-api"
 rune-transfer = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
+libc = { workspace = true, features = ["std"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = { workspace = true }

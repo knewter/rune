@@ -240,6 +240,7 @@ impl LayerHostCore {
         context: &str,
         on_release_gpu: &mut dyn FnMut(),
     ) -> bool {
+        crate::platform::embed_frame::subtree::fail(rt, &mut self.subtree_readbacks, "GPU device lost");
         match self.recover_lost_gpu(rt, target_px, on_release_gpu) {
             Ok(()) => true,
             Err(error) => {
@@ -545,7 +546,7 @@ impl<S: 'static> LayerHost<S> {
         core.configure_runtime(rt.core_mut(), now);
         let mut frame_capture = crate::frame::capture::CaptureClient::default();
         frame_capture.connect(host_wake.clone());
-        Self { core, compositor: None, clipboard: None, frame_capture, observability: Default::default(), stage_seq: 0, wake: host_wake, rt }
+        Self { core, compositor: None, clipboard: None, frame_capture, observability: Default::default(), wake: host_wake, rt }
     }
 
     /// Reattaches a fresh `CAMetalLayer *` after [`Self::detach_surface`], keeping the existing
@@ -588,6 +589,7 @@ pub(super) fn configure_ios_runtime(core: &mut LayerHostCore, rt: &mut RuntimeCo
     core.last_system_hour_cycle = hc;
     rt.sync_os_hour_cycle(hc);
     rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
+    rt.set_natural_scrolling(crate::platform::preferences::natural_scrolling());
     rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(false));
     rt.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
     rt.set_bold_text(crate::platform::preferences::bold_text());
@@ -625,7 +627,7 @@ pub(super) fn sync_embed_copy_src(
         }
         Err(error) => {
             let msg = format!("embedded layer surface refused COPY_SRC reconfiguration: {error}");
-            eprintln!("rune: {msg}");
+            rune_core::eprintln_lossy!("rune: {msg}");
             rune_core::diagnostic::emit(
                 rune_core::diagnostic::DiagnosticSubsystem::Surface,
                 rune_core::diagnostic::DiagnosticSeverity::Degraded,
@@ -672,7 +674,7 @@ pub(super) fn upgrade_embed_copy_src(
         }
         Err(error) => {
             let msg = format!("embedded layer surface refused COPY_SRC upgrade: {error}");
-            eprintln!("rune: {msg}");
+            rune_core::eprintln_lossy!("rune: {msg}");
             rune_core::diagnostic::emit(
                 rune_core::diagnostic::DiagnosticSubsystem::Surface,
                 rune_core::diagnostic::DiagnosticSeverity::Degraded,

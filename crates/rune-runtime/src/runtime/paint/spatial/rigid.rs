@@ -37,6 +37,7 @@ use super::super::state::scratch::shrink_live_vec;
     #[doc(hidden)] pub prev_scope_idx: u16,
     #[doc(hidden)] pub self_origin: bool,
     #[doc(hidden)] pub dense_preorder: bool,
+    #[doc(hidden)] pub offset_owned: bool,
     #[doc(hidden)] pub node_id: NodeId,
     #[doc(hidden)] pub node_idx: usize,
     #[doc(hidden)] pub subtree_len: usize,
@@ -108,11 +109,16 @@ impl SpatialRigidChild {
     #[doc(hidden)] pub prev_scopes: Vec<SpatialRigidScope>,
     #[doc(hidden)] pub children: Vec<SpatialRigidChild>,
     #[doc(hidden)] pub prev_children: Vec<SpatialRigidChild>,
+    /// For scopes over scattered slots: 1-based index into `children` / `prev_children` per slot.
+    /// Remains empty when all active scopes occupy contiguous dense pre-order slots.
+    #[doc(hidden)] pub child_at: Vec<u32>,
+    #[doc(hidden)] pub prev_child_at: Vec<u32>,
     #[doc(hidden)] pub from_scene_scratch: Vec<u32>,
     layout_gen: u64,
     layout_gen_set: bool,
     prev_had_layer_effects: bool,
     #[doc(hidden)] pub motion: bool,
+    #[doc(hidden)] pub offset_motion: bool,
 }
 
 impl SpatialRigidState {
@@ -128,6 +134,28 @@ impl SpatialRigidState {
             || !self.prev_scopes.is_empty()
             || !self.children.is_empty()
             || !self.prev_children.is_empty()
+            || !self.child_at.is_empty()
+            || !self.prev_child_at.is_empty()
+    }
+
+    /// Returns the baseline recorded in last frame's scope `pr` for the descendant in `slot`.
+    /// Callers must still verify `node_id` against the current node.
+    #[inline]
+    #[doc(hidden)] pub fn prev_child(&self, pr: &SpatialRigidScope, slot: usize) -> Option<&SpatialRigidChild> {
+        let (start, len) = (pr.children_start as usize, pr.children_len as usize);
+        if len + 1 != pr.subtree_len {
+            return None;
+        }
+        let rel = if pr.dense_preorder {
+            slot.checked_sub(pr.node_idx + 1)?
+        } else {
+            (*self.prev_child_at.get(slot)? as usize).checked_sub(start + 1)?
+        };
+        if rel < len {
+            self.prev_children.get(start + rel)
+        } else {
+            None
+        }
     }
 
     #[inline(always)]
@@ -180,6 +208,12 @@ impl SpatialRigidState {
         self.scopes.iter().find_map(|rs| (rs.sid == sid).then_some(rs.delta_px)).unwrap_or([0.0; 2])
     }
 
+    /// Whether active `RigidTranslate` scope `sid` carries its owner's own `prop::OFFSET`.
+    #[inline]
+    #[doc(hidden)] pub fn is_offset_scope(&self, sid: u16) -> bool {
+        self.scopes.iter().any(|rs| rs.sid == sid && rs.offset_owned)
+    }
+
     #[inline]
     #[doc(hidden)] pub fn sync_motion(&mut self, live_resize_x: bool, springs: bool, live_layout_gen: u64) {
         let gen_changed = self.layout_gen_set && self.layout_gen != live_layout_gen;
@@ -207,9 +241,11 @@ impl SpatialRigidState {
         if prev_had_spatial && !self.scopes.is_empty() {
             swap(&mut self.prev_scopes, &mut self.scopes);
             swap(&mut self.prev_children, &mut self.children);
+            swap(&mut self.prev_child_at, &mut self.child_at);
         } else {
             self.prev_scopes.clear();
             self.prev_children.clear();
+            self.prev_child_at.clear();
         }
     }
 
@@ -217,6 +253,7 @@ impl SpatialRigidState {
     #[doc(hidden)] pub fn begin_pass_clear(&mut self) {
         self.scopes.clear();
         self.children.clear();
+        self.child_at.clear();
     }
 
     #[inline]
@@ -226,9 +263,12 @@ impl SpatialRigidState {
         self.prev_scopes.clear();
         self.children.clear();
         self.prev_children.clear();
+        self.child_at.clear();
+        self.prev_child_at.clear();
         self.from_scene_scratch.clear();
         self.prev_had_layer_effects = false;
         self.motion = false;
+        self.offset_motion = false;
     }
 
     #[inline]
@@ -242,6 +282,8 @@ impl SpatialRigidState {
             + vb(&self.prev_scopes)
             + vb(&self.children)
             + vb(&self.prev_children)
+            + vb(&self.child_at)
+            + vb(&self.prev_child_at)
             + vb(&self.from_scene_scratch)
     }
 
@@ -253,6 +295,8 @@ impl SpatialRigidState {
             self.prev_scopes = Vec::new();
             self.children = Vec::new();
             self.prev_children = Vec::new();
+            self.child_at = Vec::new();
+            self.prev_child_at = Vec::new();
             self.from_scene_scratch = Vec::new();
             self.prev_had_layer_effects = false;
             self.motion = false;
@@ -262,6 +306,8 @@ impl SpatialRigidState {
             shrink_live_vec(&mut self.prev_scopes, 8, false);
             shrink_live_vec(&mut self.children, 64, false);
             shrink_live_vec(&mut self.prev_children, 64, false);
+            shrink_live_vec(&mut self.child_at, 64, false);
+            shrink_live_vec(&mut self.prev_child_at, 64, false);
             shrink_live_vec(&mut self.from_scene_scratch, 64, false);
         }
     }

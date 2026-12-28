@@ -28,6 +28,7 @@ use crate::windows::WindowOptions;
 #[doc(hidden)] pub mod events;
 #[doc(hidden)] pub mod frame_apply;
 #[doc(hidden)] pub mod gpu_loss;
+#[doc(hidden)] pub mod hidden_surface;
 #[doc(hidden)] pub mod init;
 #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
 #[doc(hidden)] pub mod inspect;
@@ -163,9 +164,16 @@ use init::{HostInit, HostWaker};
     /// Its place among the windows receiving links (`App::on_open_url`) and files (`App::on_open_files`).
     #[doc(hidden)] pub _incoming: super::shell_hooks::IncomingListeners,
     #[doc(hidden)] pub release_gpu: bool,
+    /// On macOS, `release_gpu_when_closed` waits for a pending native full-screen exit to finish
+    /// ordering the window out before dropping `self.win`.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)] pub pending_fullscreen_release: bool,
     #[doc(hidden)] pub release_gpu_minimized: Option<std::time::Duration>,
     #[doc(hidden)] pub minimized_gpu: minimized_gpu::MinimizedGpu,
     #[doc(hidden)] pub minimized_gpu_seq: crate::machine::Seq,
+    #[doc(hidden)] pub release_surface_hidden: Option<std::time::Duration>,
+    #[doc(hidden)] pub hidden_surface: hidden_surface::HiddenSurface,
+    #[doc(hidden)] pub hidden_surface_seq: crate::machine::Seq,
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     #[doc(hidden)] pub cpu_first: crate::CpuFirst,
     #[doc(hidden)] pub keyboard_dispatch: crate::KeyboardDispatch,
@@ -222,6 +230,8 @@ use init::{HostInit, HostWaker};
     #[doc(hidden)] pub idle_inhibit: crate::platform::idle_inhibit::IdleInhibit,
     /// Before `win`: drops and releases any active shortcut grab, hook, tap, or Wayland inhibitor before `Win` drops.
     #[doc(hidden)] pub shortcuts_inhibit: crate::platform::shortcuts_inhibit::ShortcutsInhibit,
+    /// Last `keyboard_layout_generation()` observed by this window once keycaps are read.
+    #[doc(hidden)] pub keyboard_layout_gen: Option<u64>,
     #[doc(hidden)] pub win: Option<Win>,
     #[doc(hidden)] pub gpu: Option<(Arc<Gpu>, Renderer)>,
     /// Parked `(Arc<Gpu>, Renderer)` kept across `release_gpu_when_closed` while a live sibling
@@ -569,7 +579,7 @@ impl Host {
         { false }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[inline]
     #[doc(hidden)] pub fn has_window_script(&self) -> bool {
         #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]

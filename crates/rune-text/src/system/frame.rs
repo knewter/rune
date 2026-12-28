@@ -14,6 +14,7 @@ impl TextSystem {
     /// glyph as a text seen for the first time would (`RUNE_RASTER_CHECK`).
     #[doc(hidden)]
     pub fn forget_raster_state(&mut self) {
+        self.zoom_masks.clear();
         self.raster.paths = Default::default();
         self.atlas.bump_global_clock();
     }
@@ -40,6 +41,7 @@ impl TextSystem {
     /// or slot matches again. Compiled icon animations and classifications stay.
     #[doc(hidden)]
     pub fn release_masks(&mut self) {
+        self.zoom_masks.clear();
         self.raster
             .release_masks_inner(&mut self.atlas, &mut self.font_state.fonts, true);
     }
@@ -48,6 +50,7 @@ impl TextSystem {
     /// windows purge stale-scale masks without reverting to flat CPU page shadows.
     #[doc(hidden)]
     pub fn release_masks_keeping_backing(&mut self) {
+        self.zoom_masks.clear();
         self.raster
             .release_masks_inner(&mut self.atlas, &mut self.font_state.fonts, false);
     }
@@ -80,6 +83,7 @@ impl TextSystem {
         self.ascii = Default::default();
         self.tabular.release();
         self.incremental_edit.clear();
+        self.stream_append.clear();
         self.font_state.release_primary_caches();
         self.last_plain_hit = None;
         self.engine_scratch.reset();
@@ -126,8 +130,8 @@ impl TextSystem {
     ) -> Option<std::time::Duration> {
         // A subpixel mode draws grayscale until the renderer can blend by channel, and after it
         // says it can't.
-        let requested = self.raster.requested;
-        if requested.lcd() && requested.drawn(self.raster.lcd_ok(&self.atlas)) != self.smoothing {
+        if self.raster.has_pending_smoothing_change(&self.atlas, self.smoothing) {
+            let requested = self.raster.requested;
             self.set_font_smoothing(requested);
         }
         self.atlas

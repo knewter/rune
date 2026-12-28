@@ -5,6 +5,8 @@ use super::*;
 use crate::machine::Effects;
 use crate::runtime::scroll_mode::{self, Event as ModeEvent};
 
+mod end;
+use end::{EndWatch, MotionCtx, MotionSnapshot};
 use rune_el::runtime::scroll_watch::{SCROLL_WATCH_KEPT, SCROLL_WATCH_STATE};
 #[doc(hidden)] pub use rune_el::runtime::scroll_watch::scroll_watch_kept;
 
@@ -33,7 +35,33 @@ enum PendingTell {
     ),
 }
 
+impl ScrollState {
+    /// Destination `[x, y]` of an active glide or notched wheel ease (idle axis uses current
+    /// offset), or `None` at rest and during velocity-only momentum.
+    #[inline]
+    #[doc(hidden)] pub fn active_target(&self) -> Option<[f32; 2]> {
+        let tx = match self.x.motion {
+            XMotion::Glide { aim, .. } => Some(aim),
+            XMotion::Wheel(c) if !c.done() => Some(c.target()),
+            _ => None,
+        };
+        let ty = match self.mode {
+            ScrollMode::Glide { to, .. } => Some(to.offset().unwrap_or(self.max)),
+            ScrollMode::Wheel { curve, .. } if !curve.done() => Some(curve.target()),
+            _ => None,
+        };
+        if tx.is_none() && ty.is_none() {
+            return None;
+        }
+        Some([
+            tx.unwrap_or(self.x.offset) as f32,
+            ty.unwrap_or(self.offset + f64::from(self.slack.height())) as f32,
+        ])
+    }
+}
+
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn viewport_scroll_pos(
     tree: &types::TreeState,
     n: &Node,
@@ -42,6 +70,7 @@ fn viewport_scroll_pos(
     offset: [f32; 2],
     max: [f32; 2],
     source: crate::ScrollSource,
+    motion: MotionSnapshot,
 ) -> crate::ScrollPos {
     let (vw, vh) = geom.size(n); let viewport = [vw, vh];
     // The presented rect is snapped to the pixel grid; only a spring moves it further.
@@ -59,7 +88,11 @@ fn viewport_scroll_pos(
         crate::el::Flow::Ltr => crate::Direction::Ltr,
         crate::el::Flow::Rtl => crate::Direction::Rtl,
     };
-    crate::ScrollPos::from_parts(offset, max, viewport, drawn, direction, source)
+    let mut pos = crate::ScrollPos::from_parts(offset, max, viewport, drawn, direction, source);
+    pos.target = motion.target;
+    pos.velocity = motion.velocity;
+    pos.phase = motion.phase;
+    pos
 }
 
 impl RuntimeCore {
@@ -73,13 +106,17 @@ impl RuntimeCore {
         max: [f32; 2],
         source: crate::ScrollSource,
     ) -> crate::ScrollPos {
-        viewport_scroll_pos(&self.tree, self.tree.node(i), self.geom(), &self.scene, offset, max, source)
+        let n = self.tree.node(i);
+        let ctx = MotionCtx::of(self);
+        let motion = self.scroll.scrolls.get(&n.id).map_or_else(MotionSnapshot::default, |st| end::snapshot(n.id, st, ctx));
+        viewport_scroll_pos(&self.tree, n, self.geom(), &self.scene, offset, max, source, motion)
     }
 
     /// A keep resolves against drawn geometry. Refresh just the thumb before the
     /// compensated draw, without taking scroll input or calling observers again.
     #[doc(hidden)] pub fn project_kept_chrome(&mut self, instant: bool) -> bool {
         let mut changed = false;
+        let mctx = MotionCtx::of(self);
         let lists = self.node_lists();
         for &i in &lists.on_scroll_offset {
             let n = self.tree.node(i);
@@ -90,7 +127,7 @@ impl RuntimeCore {
             let source = prev.map_or(crate::ScrollSource::None, |old| old.source);
             let offset = [st.x.offset as f32, st.offset as f32 + st.slack.height()];
             let max = [st.x.max as f32, st.max as f32];
-            let at = viewport_scroll_pos(&self.tree, n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source);
+            let at = viewport_scroll_pos(&self.tree, n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source, end::snapshot(n.id, st, mctx));
             if prev.is_some_and(|old| same_geometry(old, at)) {
                 continue;
             }
@@ -133,7 +170,8 @@ impl RuntimeCore {
         let now = self.clock;
         let mut noted_tx = false;
         let mut calls: Vec<PendingTell> = Vec::new();
-        let coast_id = match self.pointer.touch_scroll() {
+        let mctx = MotionCtx::of(self);
+        let coast_id = match mctx.touch {
             Some(super::touch::TouchScroll::Coasting { id, .. }) => Some(id),
             _ => None,
         };
@@ -164,16 +202,15 @@ impl RuntimeCore {
                 Some(scroll_mode::Effect::Tell { by_hand, source }) => (by_hand, source),
                 None => (false, crate::ScrollSource::None),
             };
-            if n.handlers
-                .get()
-                .is_some_and(|h| h.on_scroll_offset_tx.is_some())
-            {
+            if n.handlers.get().is_some_and(|h| {
+                h.on_scroll_offset_tx.is_some() || h.on_scroll_end.is_some() || h.on_scroll_end_tx.is_some()
+            }) {
                 st.tx_watch.note_frame_source(source);
                 noted_tx |= st.tx_watch.is_active();
             }
             let offset = [st.x.offset as f32, st.offset as f32 + st.slack.height()];
             let max = [st.x.max as f32, st.max as f32];
-            let at = viewport_scroll_pos(&self.tree, n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source);
+            let at = viewport_scroll_pos(&self.tree, n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source, end::snapshot(n.id, st, mctx));
             // Preserve canonical delivery order: user `on_scroll_offset` runs strictly before kit chrome.
             if let Some(f) = obs {
                 let pending_kept = st.kept as f32;
@@ -265,16 +302,17 @@ impl RuntimeCore {
                 if !st.tx_watch.is_active() {
                     continue;
                 }
-                let attached = self
+                let (has_tx, has_end) = self
                     .tree
                     .index_of_id(id)
                     .and_then(|idx| self.tree.get_node(idx))
-                    .is_some_and(|n| {
-                        n.handlers
-                            .get()
-                            .is_some_and(|h| h.on_scroll_offset_tx.is_some())
+                    .and_then(|n| n.handlers.get())
+                    .map_or((false, false), |h| {
+                        (h.on_scroll_offset_tx.is_some(), h.on_scroll_end.is_some() || h.on_scroll_end_tx.is_some())
                     });
-                if attached {
+                if !has_tx { st.tx_watch.clear_offset(); }
+                if !has_end { st.tx_watch.end.clear(); }
+                if has_tx || has_end {
                     still_armed = true;
                 } else {
                     st.tx_watch.clear();
@@ -285,6 +323,8 @@ impl RuntimeCore {
         if lists.on_scroll_offset_tx.is_empty() {
             return false;
         }
+        let mctx = MotionCtx::of(self);
+        let mut end_sync_calls: Vec<(crate::el::ScrollOffsetFn, crate::ScrollPos)> = Vec::new();
         let mut calls: Vec<(crate::el::ScrollOffsetTxFn, crate::ScrollPos, bool, NodeId)> =
             Vec::new();
         let mut any_tx_active = false;
@@ -297,13 +337,15 @@ impl RuntimeCore {
             if n.hidden() {
                 continue;
             }
-            let Some(f) = n
-                .handlers
-                .get()
-                .and_then(|h| h.on_scroll_offset_tx.as_ref())
-            else {
+            let Some(h) = n.handlers.get() else { continue };
+            let (tx_fn, end_fn, end_tx_fn) = (
+                h.on_scroll_offset_tx.as_ref(),
+                h.on_scroll_end.as_ref(),
+                h.on_scroll_end_tx.as_ref(),
+            );
+            if tx_fn.is_none() && end_fn.is_none() && end_tx_fn.is_none() {
                 continue;
-            };
+            }
             let has_sync_watch = n
                 .handlers
                 .get()
@@ -335,20 +377,35 @@ impl RuntimeCore {
             };
             let offset = [st.x.offset as f32, st.offset as f32 + st.slack.height()];
             let max = [st.x.max as f32, st.max as f32];
-            let at = viewport_scroll_pos(&self.tree, n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source);
-            if let Some(at) = step_tx(&mut st.tx_watch, at, f) {
+            let at = viewport_scroll_pos(&self.tree, n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source, end::snapshot(node_id, st, mctx));
+            if let Some(f) = tx_fn && let Some(at) = step_tx(&mut st.tx_watch, at, f) {
                 calls.push((f.clone(), at, node_local, node_id));
+            }
+            if (end_fn.is_some() || end_tx_fn.is_some())
+                && st.tx_watch.end.step(at, st.frame_scroll_motion)
+            {
+                if let Some(f) = end_fn { end_sync_calls.push((f.clone(), at)); }
+                if let Some(f) = end_tx_fn { calls.push((f.clone(), at, node_local, node_id)); }
             }
             any_tx_active |= st.tx_watch.is_active();
         }
         if any_tx_active {
             self.scroll.has_tx_watch = true;
         }
-        if calls.is_empty() {
-            return false;
-        }
         let mut any_shared = false;
         let mut any_followup = false;
+        if !end_sync_calls.is_empty() {
+            let now = self.clock;
+            for (f, at) in end_sync_calls {
+                let prev_ctx = SCROLL_WATCH_STATE.replace((false, false, now));
+                f(at);
+                SCROLL_WATCH_STATE.set(prev_ctx);
+            }
+            any_followup |= self.live_pending();
+        }
+        if calls.is_empty() {
+            return any_followup;
+        }
         for (f, at, node_local, node_id) in calls {
             let mut one = self.transaction(app);
             if self.panic_recovery_enabled() {
@@ -460,6 +517,8 @@ pub struct TxWatch {
     /// preserved when a viewport carries both `on_scroll_offset` / `scroll_chrome` and
     /// `on_scroll_offset_tx`.
     frame_source: crate::ScrollSource,
+    /// Settle state for `El::on_scroll_end` / `El::on_scroll_end_state` / `El::on_scroll_end_handler`.
+    end: EndWatch,
 }
 
 impl std::fmt::Debug for TxWatch {
@@ -478,7 +537,20 @@ impl TxWatch {
         self.told.is_some()
             || self.handler.is_some()
             || self.frame_source != crate::ScrollSource::None
+            || self.end.is_armed()
     }
+
+    #[inline]
+    fn clear_offset(&mut self) {
+        self.told = None;
+        self.handler = None;
+    }
+
+    #[inline]
+    fn end_is_armed(&self) -> bool { self.end.is_armed() }
+
+    #[inline]
+    fn end_is_active(&self) -> bool { self.end.is_active() }
 
     #[inline]
     #[doc(hidden)]
@@ -486,6 +558,7 @@ impl TxWatch {
         self.told = None;
         self.handler = None;
         self.frame_source = crate::ScrollSource::None;
+        self.end.clear();
     }
 
     #[inline]
@@ -573,7 +646,7 @@ fn same_geometry(a: crate::ScrollPos, b: crate::ScrollPos) -> bool {
         return Effects::none();
     };
     let prev = watch.told;
-    let changed = !prev.is_some_and(|old| same_geometry(old, at));
+    let changed = !prev.is_some_and(|old| same_geometry(old, at) && old.phase == at.phase);
     let new_handler = !watch
         .handler
         .as_ref()
@@ -630,7 +703,7 @@ fn step_tx(
     at: crate::ScrollPos,
     handler: &crate::el::ScrollOffsetTxFn,
 ) -> Option<crate::ScrollPos> {
-    let changed = !watch.told.is_some_and(|old| same_geometry(old, at));
+    let changed = !watch.told.is_some_and(|old| same_geometry(old, at) && old.phase == at.phase);
     let same_handler = watch
         .handler
         .as_ref()

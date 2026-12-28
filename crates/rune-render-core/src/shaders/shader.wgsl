@@ -69,6 +69,40 @@ fn vs(i: In) -> Out {
     return base_vs(i);
 }
 
+// A triangle's oriented box along its longest edge: `len` along `dir` from `origin`, `lo..hi` across.
+struct TriangleBox {
+    origin: vec2<f32>,
+    dir: vec2<f32>,
+    len: f32,
+    lo: f32,
+    hi: f32,
+};
+
+fn triangle_box(a: vec2<f32>, b: vec2<f32>, c: vec2<f32>) -> TriangleBox {
+    let ab = length(b - a);
+    let bc = length(c - b);
+    let ca = length(a - c);
+    var o = a;
+    var e = b;
+    var q = c;
+    if (bc >= ab && bc >= ca) {
+        o = b;
+        e = c;
+        q = a;
+    } else if (ca >= ab) {
+        o = c;
+        e = a;
+        q = b;
+    }
+    let len = max(max(ab, bc), ca);
+    if (!(len > 1e-6)) {
+        return TriangleBox(o, vec2<f32>(1.0, 0.0), 0.0, 0.0, 0.0);
+    }
+    let dir = (e - o) / len;
+    let h = dot(q - o, vec2<f32>(-dir.y, dir.x));
+    return TriangleBox(o, dir, len, min(h, 0.0), max(h, 0.0));
+}
+
 fn base_vs(i: In) -> Out {
     let corner = vec2<f32>(f32(i.vi & 1u), f32(i.vi >> 1u));
     let pb = bitcast<u32>(i.params.y);
@@ -136,7 +170,17 @@ fn base_vs(i: In) -> Out {
             }
         }
     }
-    let p = select(lo, hi, corner > vec2<f32>(0.5));
+    var p = select(lo, hi, corner > vec2<f32>(0.5));
+    // A thin slanted triangle covers little of its upright box. Along its longest edge the box is
+    // at most twice the triangle's area, and AA coverage ends 0.5 px past each edge, so a 1 px
+    // margin contains every shaded fragment.
+    if (kind > 5.5 && kind < 6.5 && hi.x > lo.x && hi.y > lo.y) {
+        let t = triangle_box(i.radii.xy, i.radii.zw, i.uv.xy);
+        if (t.len > 1e-6 && (t.len + 2.0) * (t.hi - t.lo + 2.0) < (hi.x - lo.x) * (hi.y - lo.y)) {
+            p = t.origin + t.dir * mix(-1.0, t.len + 1.0, corner.x)
+                + vec2<f32>(-t.dir.y, t.dir.x) * mix(t.lo - 1.0, t.hi + 1.0, corner.y);
+        }
+    }
     var screen = p;
     // Icon loops rotate the quad, not its atlas allocation. Local p still samples the glyph.
     if (kind > 1.5 && kind < 2.5 && i.params.x != 0.0) {
@@ -584,7 +628,8 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
         // Float intermediates accumulate One/One without saturation. Saturate each texel before
         // bilinear filtering and before applying this scope's opacity so resampling and nesting
         // preserve plus-lighter's bounded coverage.
-        let additive = i.params.x == 1.0;
+        let layer_flags = u32(max(i.params.x, 0.0) + 0.5);
+        let additive = (layer_flags & 1u) != 0u;
         var color: vec4<f32>;
         if (i.border.y != 0.0) {
             // Turned: sample the upright contents where this pixel turns back to, bilinearly,
@@ -613,7 +658,11 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
         } else {
             color = layer_load(vec2<i32>(floor(p)), additive);
         }
-        return color * i.fill.a * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * hole_alpha(screen, i.radii) * spatial_a;
+        let out_c = color * i.fill.a * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * hole_alpha(screen, i.radii) * spatial_a;
+        if (dither_target_on(g.pad.y, projection.z)) {
+            return dither_layer(out_c, layer_flags, screen - i.rect.xy, g.flags.x > 0.5);
+        }
+        return out_c;
     }
     let kind = fragment_kind(i);
     if (kind > 11.5) { discard; }
@@ -633,6 +682,8 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     }
     let half = i.rect.zw * 0.5;
     let center = i.rect.xy + half;
+    let dither_on = dither_target_on(g.pad.y, projection.z);
+    let dither_srgb = g.flags.x > 0.5;
     var col = vec4<f32>(0.0);
     if (kind < 0.5) {
         let slanted = i.uv.z == 0.0 && i.uv.w < 0.0;
@@ -671,6 +722,9 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
             let hole = i.uv.zw * 0.5;
             col = col * clamp(0.5 + sd_rounded(screen - (i.rect.xy + i.uv.xy + hole), hole, vec4<f32>(i.radii.w)), 0.0, 1.0);
         }
+        if (dither_on && i.params.z > 0.5) {
+            col = dither_alpha(col, screen - i.rect.xy);
+        }
     } else if (kind > 6.5) {
         let d = sd_rounded(screen - center, half, i.radii);
         if (kind > 10.5) {
@@ -708,7 +762,11 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 col = vec4<f32>(0.0);
             } else {
                 let u = select(clamp((t - t0) / (t1 - t0), 0.0, 1.0), select(0.0, 1.0, t >= t0), t1 <= t0 + 1e-6);
-                col = mix(i.fill, i.border, u) * cov;
+                var raw = mix(i.fill, i.border, u);
+                if (dither_on) {
+                    raw = dither_gradient(raw, i.fill, i.border, screen - i.rect.xy, dither_srgb);
+                }
+                col = raw * cov;
             }
         } else if (kind > 9.5) {
             if (i.uv.w > 0.5) {
@@ -722,7 +780,11 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 let ring = clamp(0.5 - d / (soft * 2.0), 0.0, 1.0) - clamp(0.5 - (d + bw) / (soft * 2.0), 0.0, 1.0);
                 let t = clamp((screen.y - i.rect.y) / max(i.rect.w, 1.0), 0.0, 1.0);
                 let arc = ring_arc(screen - i.rect.xy, i.rect.zw, i.radii, bw);
-                col = mix(i.fill, i.border, t) * (ring * dash_cov(arc.x, arc.y, i.uv.xyz));
+                var raw = mix(i.fill, i.border, t);
+                if (dither_on) {
+                    raw = dither_gradient(raw, i.fill, i.border, screen - i.rect.xy, dither_srgb);
+                }
+                col = raw * (ring * dash_cov(arc.x, arc.y, i.uv.xyz));
             }
         } else {
             // Image (kind 7): params.z bitmask: 1=premul, 2=tint, 4=nearest, 8=Display P3, 16=linear UNORM, 32=BT.2020, 64=invert, 128=opaque.
@@ -760,7 +822,11 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 if (nearest) {
                     let b = vec2<i32>(floor(uv_pos));
                     let t = lo + vec2<i32>(wrap_texel(b.x, dim.x, wrap), wrap_texel(b.y, dim.y, wrap));
-                    c = image_texel(t, premultiplied, gamut, linear);
+                    if (tinted) {
+                        c = vec4<f32>(0.0, 0.0, 0.0, textureLoad(images, t, 0).a);
+                    } else {
+                        c = image_texel(t, premultiplied, gamut, linear);
+                    }
                 } else if (wrap < 3u && hw_bilinear) {
                     c = image_sample_clamped(uv_pos, lo, hi, false);
                 } else {
@@ -779,8 +845,19 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                         let ty0 = lo.y + wrap_texel(b.y, dim.y, wrap);
                         let tx1 = lo.x + wrap_texel(b.x + 1, dim.x, wrap);
                         let ty1 = lo.y + wrap_texel(b.y + 1, dim.y, wrap);
-                        c = mix(mix(image_texel(vec2<i32>(tx0, ty0), premultiplied, gamut, linear), image_texel(vec2<i32>(tx1, ty0), premultiplied, gamut, linear), f.x),
-                                mix(image_texel(vec2<i32>(tx0, ty1), premultiplied, gamut, linear), image_texel(vec2<i32>(tx1, ty1), premultiplied, gamut, linear), f.x), f.y);
+                        if (hw_bilinear && tx1 == tx0 + 1 && ty1 == ty0 + 1) {
+                            // Tile interior: one hardware bilinear tap stays strictly within [lo, hi].
+                            let inner_uv = vec2<f32>(f32(tx0 - lo.x), f32(ty0 - lo.y)) + vec2<f32>(0.5) + f;
+                            c = image_sample_clamped(inner_uv, lo, hi, false);
+                        } else if (tinted) {
+                            // Tinted images consume only alpha; skip RGB sRGB/gamut work on wrap seams.
+                            let a0 = mix(textureLoad(images, vec2<i32>(tx0, ty0), 0).a, textureLoad(images, vec2<i32>(tx1, ty0), 0).a, f.x);
+                            let a1 = mix(textureLoad(images, vec2<i32>(tx0, ty1), 0).a, textureLoad(images, vec2<i32>(tx1, ty1), 0).a, f.x);
+                            c = vec4<f32>(0.0, 0.0, 0.0, mix(a0, a1, f.y));
+                        } else {
+                            c = mix(mix(image_texel(vec2<i32>(tx0, ty0), premultiplied, gamut, linear), image_texel(vec2<i32>(tx1, ty0), premultiplied, gamut, linear), f.x),
+                                    mix(image_texel(vec2<i32>(tx0, ty1), premultiplied, gamut, linear), image_texel(vec2<i32>(tx1, ty1), premultiplied, gamut, linear), f.x), f.y);
+                        }
                     }
                 }
             } else {
@@ -830,6 +907,9 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 lit = shadow(q, ih, i.params.z, radii);
             }
             col = i.fill * box_cov(screen - center, half, i.radii) * (1.0 - clamp(lit, 0.0, 1.0));
+            if (dither_on && i.params.z >= 0.3) {
+                col = dither_alpha(col, screen - i.rect.xy);
+            }
         } else {
             // With a border width, kind 0 whose ring runs from `border` (top) to `uv` (bottom).
             let d = sd_rounded(screen - center, half, i.radii);
@@ -837,9 +917,17 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
             let soft = max(i.params.z, 0.5);
             let bw = i.params.x;
             if (bw > 0.0) {
-                col = border_over(i.fill, mix(i.border, i.uv, t), d, d + bw, soft, bw, i.params.w, any(i.radii != vec4<f32>(0.0)));
+                var edge_col = mix(i.border, i.uv, t);
+                if (dither_on) {
+                    edge_col = dither_gradient(edge_col, i.border, i.uv, screen - i.rect.xy, dither_srgb);
+                }
+                col = border_over(i.fill, edge_col, d, d + bw, soft, bw, i.params.w, any(i.radii != vec4<f32>(0.0)));
             } else {
-                col = mix(i.fill, i.uv, t) * clamp(0.5 - d / (soft * 2.0), 0.0, 1.0);
+                var raw = mix(i.fill, i.uv, t);
+                if (dither_on) {
+                    raw = dither_gradient(raw, i.fill, i.uv, screen - i.rect.xy, dither_srgb);
+                }
+                col = raw * clamp(0.5 - d / (soft * 2.0), 0.0, 1.0);
             }
         }
     } else {

@@ -41,6 +41,21 @@ impl FrameHost for WindowFrame<'_> {
     type Drawable = rune_gpu::SurfaceTexture;
     type Prepared = PreparedWindowFrame;
 
+    #[cfg(target_os = "macos")]
+    fn work_interval_budget(&self) -> Option<std::time::Duration> {
+        if self.state.hidden {
+            return None;
+        }
+        let now = crate::time::now();
+        let period = self
+            .host
+            .win
+            .as_ref()
+            .and_then(|l| l.native.pacing.as_ref())
+            .map(|p| p.effective_period_at(now));
+        Some(crate::frame::work_interval::frame_budget(period, self.state.target, now))
+    }
+
     fn gate(&mut self) -> Gate {
         if self.host.poll_gpu_loss() {
             return Gate::Skip;
@@ -215,6 +230,7 @@ impl FrameHost for WindowFrame<'_> {
             if !l.natively_occluded() {
                 l.native.prime.stop();
             } else if !l.native.prime.presumes_at(gate_now) {
+                self.host.drain_momentum_pace();
                 self.host.meter.skipped();
                 self.state.frame_scope.end();
                 self.host.missed_frame(Missed::Occluded, false);
@@ -236,6 +252,7 @@ impl FrameHost for WindowFrame<'_> {
             && !hidden
             && !self.resizing
             && !l.native.prime.presumes_at(gate_now)
+            && !l.native.momentum_pace.has_pending()
             && l.native
                 .pacing
                 .as_ref()
@@ -259,6 +276,7 @@ impl FrameHost for WindowFrame<'_> {
                 }
                 (None, false)
             } else {
+                let momentum_active = l.native.momentum_pace.is_active();
                 let opp = {
                     let _dl = StageGuard::enter(FrameStage::DisplayLink);
                     crate::platform::display_link::DisplayLink::next_frame_slot_with_retry(
@@ -266,6 +284,7 @@ impl FrameHost for WindowFrame<'_> {
                         &l.window,
                         slot_retry.map(|r| (r.target, r.urgent)),
                         |p| {
+                            p.set_momentum_glide(momentum_active);
                             if let Some(log) = l.native.present_log.as_ref() {
                                 log.poll_pacing(|seq, at| p.note_presented(seq, at));
                             }
@@ -314,6 +333,7 @@ impl FrameHost for WindowFrame<'_> {
             {
                 Some(shown)
             } else {
+                self.host.drain_momentum_pace();
                 self.host.meter.skipped();
                 self.state.frame_scope.end();
                 self.host.missed_frame(Missed::Occluded, false);
@@ -357,6 +377,8 @@ impl FrameHost for WindowFrame<'_> {
         if self.host.gpu.is_none() {
             return Gate::Skip;
         }
+        #[cfg(target_os = "macos")]
+        self.host.flush_momentum_pace(target, gate_now, hidden || live_resize);
         self.state.profile.mark_entry();
         let tracing = self.host.is_tracing();
         let (Some(l), Some(_)) = (self.host.win.as_mut(), self.host.gpu.as_ref())

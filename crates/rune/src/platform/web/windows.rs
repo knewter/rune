@@ -403,6 +403,7 @@ impl WebWindows {
             build_window_instances(&rt.instances, style, staged);
             if staged.is_empty() { return; }
             slot_gpu.renderer.set_fade_stops(rt.fade_stops());
+            slot_gpu.renderer.set_dither(rt.dither());
             slot_gpu.renderer.set_element_shaders(rt.element_shaders());
             slot_gpu.renderer.set_layer_masks(rt.layer_masks());
             slot_gpu.renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
@@ -462,6 +463,7 @@ impl WebWindows {
             compose::shift_window_spatial_nodes(rt.spatial_nodes(), compose::content_rect_px(style), spatial);
             let mut scene = Scene::new(staged, &rt.text.atlas, &rt.images, (bw, bh), [0.0; 4])
                 .srgb_blend(rt.srgb_blend())
+                .dither(rt.dither())
                 .fade_stops(rt.fade_stops())
                 .backdrop_filters(rt.backdrop_filters())
                 .lcd(false)
@@ -563,7 +565,7 @@ impl Running {
                 }
                 None
             }
-            WindowEvent::MouseWheel { delta, phase, .. } => {
+            WindowEvent::MouseWheel { delta, phase, inverted, .. } => {
                 let points = self.input.wheel_line_points(self.app.rt().wheel_line(), matches!(delta, MouseScrollDelta::LineDelta(_, _)));
                 let (phase, cancelled) = crate::input::host_events::gesture_step(*phase);
                 let wheel = crate::input::host_events::web_mouse_wheel_input_with_meta(
@@ -576,7 +578,7 @@ impl Running {
                     points,
                     wheel_meta,
                 );
-                let (redraw, used) = self.in_canvas.manager.mouse_wheel(wheel, self.input.document, self.input.fit_height)?;
+                let (redraw, used) = self.in_canvas.manager.mouse_wheel_with_inverted(wheel, self.input.document, self.input.fit_height, *inverted)?;
                 if let Some(used) = used {
                     input::sync_wheel(&self.input.handle, used);
                 }

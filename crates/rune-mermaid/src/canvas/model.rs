@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use rune::{Align, Color, LineCap, Shape, TextStyle};
+use crate::compat::{Align, Color, LineCap, Shape, TextStyle};
 
 use crate::DiagramStyle;
 
@@ -39,10 +39,16 @@ pub(crate) fn sanitize_font(font: TextStyle) -> TextStyle {
     } else {
         0.0
     };
+    let tracking = if font.tracking.is_finite() {
+        font.tracking.clamp(-1024.0, 1024.0)
+    } else {
+        0.0
+    };
     TextStyle {
         size,
         weight,
         line_height,
+        tracking,
         ..font
     }
 }
@@ -81,12 +87,12 @@ impl Code {
 
     /// The spans that set the code in `font`'s size, monospaced; code inside prose sits on a
     /// `pill` when one is given, as inline code does in Markdown.
-    pub(crate) fn spans(&self, font: TextStyle, pill: Option<Color>) -> Vec<rune::Span> {
+    pub(crate) fn spans(&self, font: TextStyle, pill: Option<Color>) -> Vec<crate::compat::Span> {
         let size = mono_size(font);
         self.ranges
             .iter()
             .map(|r| {
-                let mut s = rune::Span::new(r.start, r.end).mono().size(size);
+                let mut s = crate::compat::Span::new(r.start, r.end).mono().size(size);
                 if let Some(bg) = pill.filter(|_| !self.whole) {
                     s.bg = Some(bg);
                     s.bg_pad = 2.5;
@@ -107,6 +113,9 @@ pub(crate) enum Op {
         width: f32,
         cap: LineCap,
         color: Color,
+        /// Optional `[on, off]` dash pattern in logical points, kept unexpanded for SVG export and
+        /// expanded lazily (under a shared per-scene budget) when building `Shape` geometry.
+        dash: Option<[f32; 2]>,
     },
 }
 

@@ -211,7 +211,7 @@ mod svg {
         max_side: u32,
         limits: ImageLimits,
         fonts: Vec<Arc<[u8]>>,
-        fallback_family: Option<Box<str>>,
+        fallback_family: Option<Box<str>>, reject_dropped_text: bool,
     }
 
     impl SvgRasterOptions {
@@ -220,7 +220,7 @@ mod svg {
                 max_side,
                 limits: ImageLimits::new(),
                 fonts: Vec::new(),
-                fallback_family: None,
+                fallback_family: None, reject_dropped_text: false,
             }
         }
 
@@ -237,10 +237,8 @@ mod svg {
             self
         }
 
-        pub fn limits(mut self, limits: ImageLimits) -> Self {
-            self.limits = limits;
-            self
-        }
+        pub fn limits(mut self, limits: ImageLimits) -> Self { self.limits = limits; self }
+        pub fn reject_dropped_text(mut self, reject: bool) -> Self { self.reject_dropped_text = reject; self }
     }
 
     #[cold]
@@ -344,6 +342,10 @@ pub use color_info::{
 };
 pub use contain::raster_rgba_contain;
 pub use cover::raster_rgba_cover;
+#[cfg(feature = "png")]
+pub use decode::ColorSpaceConversion;
+#[cfg(feature = "png")]
+pub use decode::PngDecodeOptions;
 pub use decode::{RgbaImage, RgbaPixel};
 #[cfg(feature = "png")]
 #[doc(hidden)]
@@ -353,6 +355,10 @@ pub use decode::png_rgba_bytes;
 pub use decode::png_rgba_bytes_srgb;
 #[cfg(feature = "png")]
 pub use decode::png_rgba8;
+#[cfg(feature = "png")]
+pub use decode::png_rgba8_with_limits;
+#[cfg(feature = "png")]
+pub use decode::png_rgba8_with_options;
 pub use freedesktop::themed_icon_rgba;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[doc(hidden)]

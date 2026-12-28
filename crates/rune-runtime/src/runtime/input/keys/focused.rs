@@ -81,20 +81,20 @@ impl RuntimeCore {
     /// Whether node `i` or any of its ancestors marks it read-only (`El::read_only(true)`),
     /// or its `InputSpec` carries `read_only`.
     #[doc(hidden)] pub fn is_node_read_only(&self, i: usize) -> bool {
-        if self.tree.node(i)
-            .input
-            .as_ref()
-            .is_some_and(|inp| inp.read_only)
-        {
+        if self.tree.node(i).input.as_ref().is_some_and(|inp| inp.read_only) {
             return true;
         }
-        std::iter::successors(Some(i), |&p| self.tree.node(p).parent()).any(|k| {
-            self.tree.node(k)
-                .a11y
-                .more
-                .as_ref()
-                .is_some_and(|m| m.read_only())
-        })
+        // Embedded `El::line_widget` subtrees do not inherit the host field's own `read_only`.
+        let next = |&p: &usize| {
+            let parent = self.tree.node(p).parent()?;
+            if self.tree.node(parent).text().is_some_and(|t| !t.cold.line_widgets.is_empty()) {
+                self.tree.node(parent).parent()
+            } else {
+                Some(parent)
+            }
+        };
+        std::iter::successors(Some(i), next)
+            .any(|k| self.tree.node(k).a11y.more.as_ref().is_some_and(|m| m.read_only()))
     }
 
     /// Whether the currently focused text input is read-only (`El::read_only(true)` on the field
@@ -332,11 +332,10 @@ impl RuntimeCore {
     /// Queues a `Tx::read_clipboard_format` or `Tx::read_primary_selection_format` (and their
     /// `*_erased` variants) callback with its reply, marking it queued so unknown, wrong-kind,
     /// untaken, or duplicate `id`s are safe no-ops and return `false`.
-    #[doc(hidden)] pub fn format_read_result(&mut self, id: u64, data: Option<Vec<u8>>) -> bool {
-        if self.is_clipboard_read_untaken(id) || !self.edit.mark_clipboard_format_read_queued(id) {
-            return false;
-        }
-        self.frame.queue.push(Action::ClipboardFormatRead(id, data));
+    #[doc(hidden)] pub fn format_read_result(&mut self, id: u64, data: Option<Vec<u8>>) -> bool { self.format_read_result_typed(id, data.ok_or(crate::ClipboardReadError::Unavailable)) }
+    #[doc(hidden)] pub fn format_read_result_typed(&mut self, id: u64, result: Result<Vec<u8>, crate::ClipboardReadError>) -> bool {
+        if self.is_clipboard_read_untaken(id) || !self.edit.mark_clipboard_format_read_queued(id) { return false; }
+        self.frame.queue.push(Action::ClipboardFormatRead(id, result));
         true
     }
 
@@ -398,7 +397,7 @@ impl RuntimeCore {
             self.frame.queue.push(Action::PrimarySelectionRead(id, None));
             true
         } else if self.edit.mark_clipboard_format_read_queued(id) {
-            self.frame.queue.push(Action::ClipboardFormatRead(id, None));
+            self.frame.queue.push(Action::ClipboardFormatRead(id, Err(crate::ClipboardReadError::Unavailable)));
             true
         } else {
             false
@@ -457,10 +456,7 @@ impl RuntimeCore {
     /// [`El::secure`](crate::El::secure) subtree.
     #[inline]
     #[doc(hidden)] pub fn ime_area(&self) -> Option<[f32; 4]> {
-        if self.focused_ime_is_secure() {
-            return None;
-        }
-        self.ime_area
+        self.resolve_ime_area()
     }
 
     /// The active input method's cursor or preedit area in window points

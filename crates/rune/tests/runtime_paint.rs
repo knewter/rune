@@ -382,6 +382,8 @@ pub mod runtime {
                 mod copy_inh_tests;
                 #[path = "paint/keep/copy_tests.rs"]
                 mod copy_tests;
+                #[path = "paint/keep/live_geometry_tests.rs"]
+                mod live_geometry_tests;
             }
             #[doc(hidden)]
             #[path = "."]
@@ -651,6 +653,8 @@ pub mod runtime {
             pub use rune_runtime_paint::runtime::paint::shape::*;
             #[path = "paint/shape_active_splice_isolation_tests.rs"]
             mod active_splice_isolation_tests;
+            #[path = "paint/live_text_splice_tests.rs"]
+            mod live_text_splice_tests;
             #[path = "paint/shape_active_splice_tests.rs"]
             mod active_splice_tests;
             #[path = "paint/shape/diagram_tests.rs"]
@@ -748,6 +752,8 @@ pub mod runtime {
                 pub use rune_runtime::runtime::paint::state::layer_order::*;
                 #[path = "paint/state/layer_order_tests.rs"]
                 mod tests;
+                #[path = "paint/state/layer_order_sticky_tests.rs"]
+                mod sticky_tests;
             }
         }
         #[doc(hidden)]

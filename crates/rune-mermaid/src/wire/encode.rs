@@ -1,8 +1,8 @@
 //! `MD01` binary wire encoders.
 
-use rune::shape::{Op as ShapeOp, PathBudget, PathCommand};
-use rune::tok::{Family, OpticalSize};
-use rune::{Align, Color, LineCap, Shape};
+use crate::compat::shape::{Op as ShapeOp, PathBudget, PathCommand};
+use crate::compat::tok::{Family, OpticalSize};
+use crate::compat::{Align, Color, LineCap, Shape};
 
 use super::{
     KIND_SCENE_RES, KIND_STYLE_REQ, KIND_SVG_RES, MAX_CODE_RANGES, MAX_HOVER_LABELS, MAX_HOVERS,
@@ -519,8 +519,9 @@ impl<'a> Writer<'a> {
                         width,
                         cap,
                         color,
+                        dash,
                     } => {
-                        self.push_u8(1)?;
+                        self.push_u8(if dash.is_some() { 2 } else { 1 })?;
                         self.push_bool(*closed)?;
                         if !width.is_finite() {
                             return Err(WireError::NonFiniteFloat);
@@ -531,6 +532,16 @@ impl<'a> Writer<'a> {
                         self.push_f32(*width)?;
                         self.push_u8(encode_cap(*cap))?;
                         self.push_color(*color)?;
+                        if let Some([on, off]) = dash {
+                            if !on.is_finite() || !off.is_finite() {
+                                return Err(WireError::NonFiniteFloat);
+                            }
+                            if *on <= 0.0 || *off <= 0.0 {
+                                return Err(WireError::NegativeDimension);
+                            }
+                            self.push_f32(*on)?;
+                            self.push_f32(*off)?;
+                        }
                         self.push_points(points, &mut total_pts)?;
                     }
                 }

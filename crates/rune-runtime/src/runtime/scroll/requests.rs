@@ -53,6 +53,8 @@ use crate::machine::{Attempt, Effects};
     #[doc(hidden)] pub drag_edge: super::drag_edge::DragEdgeScroll,
     /// Synthesize trackpad rubber-band and release coasting for hosts without OS momentum.
     trackpad_momentum: bool,
+    pub(crate) physics: super::physics::PhysicsState,
+    pub(crate) key_scroll: crate::KeyScroll,
     /// Whole notches of a mouse wheel ease where the platform's browsers do (`Runtime::set_wheel_glide`).
     wheel_glide: bool,
     /// Easing curve used for whole mouse-wheel notches (`App::wheel_curve` / `Tx::set_wheel_curve`).
@@ -66,6 +68,8 @@ use crate::machine::{Attempt, Effects};
     /// Per-gesture web wheel claim latched on the first non-zero delta of a wheel gesture.
     #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
     web_wheel_claim: Option<(Attempt, WebWheelClaim)>,
+    /// Opt-in gesture-phase inference for unphased precise browser wheel events.
+    pub(crate) web_wheel_phase: super::trackpad::web_phase::WebWheelPhase,
     /// Reusable scratch buffers for `SnapPhase` sampling and pinned-reflow row matching.
     #[doc(hidden)] pub snap_scratch: super::drawn::SnapScratch,
     /// `(viewport_id, stop_offset)` pairs for `El::stick_bottom_stop_at` pre-paint re-anchoring.
@@ -95,11 +99,13 @@ impl ScrollTables {
             trackpad: super::trackpad::State::Idle,
             drag_edge: Default::default(),
             trackpad_momentum: false,
+            physics: Default::default(), key_scroll: crate::KeyScroll::new(),
             wheel_glide: true,
             wheel_curve: crate::WheelCurve::Chromium,
             wheel_line: None,
             wheel_forward: None,
             web_wheel_claim: None,
+            web_wheel_phase: Default::default(),
             snap_scratch: Default::default(),
             stop_reanchor: Vec::new(),
             scroll_motion_frame: 0,
@@ -124,10 +130,7 @@ impl ScrollTables {
         self.wheel_glide = on;
     }
 
-    #[inline]
-    #[doc(hidden)] pub fn trackpad_momentum(&self) -> bool {
-        self.trackpad_momentum
-    }
+    #[inline] #[doc(hidden)] pub fn trackpad_momentum(&self) -> bool { self.trackpad_momentum }
 
     #[inline]
     #[doc(hidden)] pub fn set_trackpad_momentum(&mut self, on: bool) {
@@ -546,7 +549,7 @@ impl Transition for Event<'_> {
                 if first {
                     requests.arrive(Request::Reveal(Reveal { scope: scope.map(str::to_owned),
                         key: key.to_owned(), highlight: highlight.map(str::to_owned),
-                        viewport: viewport.to_owned(), center, detach, at_end }));
+                        viewport: viewport.to_owned(), center, align: None, detach, at_end, focus: false }));
                 } else if let Some(r) = requests.reveals.iter_mut().find(|r| r.viewport == viewport) {
                     r.detach |= detach;
                     r.at_end = !r.detach && (r.at_end || at_end);
@@ -646,10 +649,7 @@ where G: Fn(&str) -> bool, A: Fn(&str) -> bool, M: Fn(&Reveal) -> bool {
 impl RuntimeCore {
     /// Resolve stops, reveals and destinations against the tree from the update that requested them.
     #[doc(hidden)] pub fn finish_scroll_requests(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, follow: bool) {
-        let pending_reveals = self.frame.pending.take_cold(|c| &mut c.scroll_to);
-        if !pending_reveals.is_empty() {
-            tx.cold_mut().scroll_to.extend(pending_reveals);
-        }
+        self.take_pending_reveals(tx);
         let snaps = tx.commit.snaps();
         if !tx.cold().is_some_and(|cold| cold.scrolls()) {
             self.finish_caret_scroll(app, follow, None);
@@ -658,6 +658,7 @@ impl RuntimeCore {
         let cold = tx.cold.as_deref_mut().expect("scrolls checked");
         let destination = !cold.scroll_bottom.is_empty() || !cold.scroll_pages.is_empty() || !cold.scroll_offsets.is_empty() || !cold.scroll_flings.is_empty();
         if !cold.scroll_stops.is_empty() { self.stop_scrolls(std::mem::take(&mut cold.scroll_stops)); }
+        if !cold.scroll_shifts.is_empty() { self.apply_scroll_shifts(std::mem::take(&mut cold.scroll_shifts)); }
         let released = if cold.scroll_releases.is_empty() {
             Vec::new()
         } else {
@@ -681,7 +682,7 @@ impl RuntimeCore {
             for r in &mut cold.scroll_offsets { r.glide = None; }
         }
         if !cold.scroll_bottom.is_empty() { self.scroll_to_bottom(app, std::mem::take(&mut cold.scroll_bottom)); }
-        if !cold.scroll_pages.is_empty() { self.scroll_pages(app, std::mem::take(&mut cold.scroll_pages)); }
+        if !cold.scroll_pages.is_empty() { self.scroll_pages(app, std::mem::take(&mut cold.scroll_pages), snaps); }
         if !cold.scroll_offsets.is_empty() { self.scroll_to_offsets(app, std::mem::take(&mut cold.scroll_offsets)); }
         if !cold.scroll_flings.is_empty() { self.apply_scroll_flings(std::mem::take(&mut cold.scroll_flings), snaps); }
         if destination { self.scroll.requests.step(Event::Destination); }

@@ -170,3 +170,80 @@ fn deco_line_cov_renders_dotted_dashed_and_wavy_in_one_quad() {
     // Degenerate zero thickness draws nothing.
     assert_eq!(deco_line_cov([3.0, 3.0], [24.0, 6.0], 0.0, uv_wave), 0.0);
 }
+
+#[test]
+fn shadow_and_sd_slanted_guard_non_positive_and_non_finite_inputs() {
+    // Non-positive or non-finite half-extents / sigma return 0.0 instead of panicking in clamp.
+    assert_eq!(shadow([0.0, 0.0], [5.0, -1.0], 10.0, [0.0; 4]), 0.0);
+    assert_eq!(shadow([0.0, 0.0], [-5.0, 1.0], 10.0, [0.0; 4]), 0.0);
+    assert_eq!(shadow([0.0, 0.0], [5.0, 0.0], 2.0, [0.0; 4]), 0.0);
+    assert_eq!(shadow([0.0, 0.0], [0.0, 5.0], 2.0, [0.0; 4]), 0.0);
+    assert_eq!(shadow([0.0, 0.0], [5.0, 5.0], 0.0, [0.0; 4]), 0.0);
+    assert_eq!(shadow([0.0, 0.0], [5.0, 5.0], -2.0, [0.0; 4]), 0.0);
+    assert_eq!(shadow([0.0, 0.0], [5.0, f32::NAN], 2.0, [0.0; 4]), 0.0);
+    assert_eq!(shadow([0.0, 0.0], [5.0, 5.0], f32::NAN, [0.0; 4]), 0.0);
+    assert_eq!(shadow([0.0, f32::MAX], [5.0, f32::MAX], 2.0, [0.0; 4]), 0.0);
+    assert!(shadow([0.0, 0.0], [10.0, 10.0], 2.0, [0.0; 4]) > 0.9);
+
+    // Non-positive or non-finite half-extents / max_t fall back to upright sd instead of panicking.
+    for (h, slant) in [
+        ([-2.0, 5.0], 0.5),
+        ([0.0, 5.0], 0.5),
+        ([f32::NAN, 5.0], 0.5),
+        ([5.0, f32::NAN], 0.5),
+        ([f32::INFINITY, 5.0], 0.5),
+        ([f32::MAX, 1e-38], 0.5),
+    ] {
+        let got = sd_slanted([0.0, 0.0], h, [0.0; 4], slant);
+        let expected = sd([0.0, 0.0], h, [0.0; 4]);
+        assert!(
+            got == expected || (got.is_nan() && expected.is_nan()),
+            "h={h:?} slant={slant}: {got} vs {expected}"
+        );
+    }
+    // Valid slanted box keeps its negative interior distance and clamps steep slant to max_t.
+    assert!(sd_slanted([0.0, 0.0], [10.0, 5.0], [0.0; 4], 0.5) < 0.0);
+    assert_eq!(
+        sd_slanted([0.0, 0.0], [4.0, 4.0], [0.0; 4], 10.0),
+        sd_slanted([0.0, 0.0], [4.0, 4.0], [0.0; 4], 1.0)
+    );
+
+    // Overflowing segment length returns 0.0 instead of NaN / clamp panic.
+    assert_eq!(segment([0.0, 0.0], [-f32::MAX, 0.0], [f32::MAX, 0.0], 1.0, true), 0.0);
+}
+
+#[test]
+fn sd_slanted_guards_non_positive_and_non_finite_dimensions() {
+    let p = [1.0, 2.0];
+    let radii = [0.0; 4];
+
+    for h in [
+        [-0.25, 5.0],
+        [0.0, 5.0],
+        [5.0, -0.25],
+        [5.0, 0.0],
+        [f32::INFINITY, f32::INFINITY],
+        [f32::INFINITY, 5.0],
+        [5.0, f32::INFINITY],
+        [f32::NAN, 5.0],
+        [5.0, f32::NAN],
+        [f32::MAX, f32::MIN_POSITIVE],
+        [f32::MIN_POSITIVE, f32::MAX],
+    ] {
+        let got = sd_slanted(p, h, radii, 0.5);
+        let want = sd(p, h, radii);
+        if want.is_nan() {
+            assert!(got.is_nan(), "h={h:?}: got {got}, expected NaN");
+        } else {
+            assert_eq!(got.to_bits(), want.to_bits(), "h={h:?}: got {got}, want {want}");
+        }
+    }
+
+    let slanted = sd_slanted([-18.0, -8.0], [20.0, 10.0], radii, 0.5);
+    let upright = sd([-18.0, -8.0], [20.0, 10.0], radii);
+    assert!(upright < 0.0 && slanted > 0.0, "valid slant must cut top-left corner: slanted={slanted}, upright={upright}");
+
+    let clamped = sd_slanted([1.0, 2.0], [5.0, 10.0], radii, 2.0);
+    let at_limit = sd_slanted([1.0, 2.0], [5.0, 10.0], radii, 0.5);
+    assert_eq!(clamped.to_bits(), at_limit.to_bits());
+}

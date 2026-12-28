@@ -2,9 +2,9 @@
 //! analytic fills, hover spots, streaming `SteadyMemory`, every `MermaidError` variant, SVG
 //! responses, and fail-closed rejection of malformed/truncated/oversized/NaN/corrupt payloads.
 
-use rune::shape::{DiagramPathSpec, PathBudget, PathCommand};
-use rune::tok::{Family, OpticalSize};
-use rune::{Align, Color, LineCap, Shape, TextStyle};
+use crate::compat::shape::{DiagramPathSpec, PathBudget, PathCommand};
+use crate::compat::tok::{Family, OpticalSize};
+use crate::compat::{Align, Color, LineCap, Shape, TextStyle};
 
 use super::{
     KIND_SCENE_RES, KIND_STYLE_REQ, KIND_SVG_RES, MAX_WIRE_BYTES, WIRE_MAGIC, WireError,
@@ -136,6 +136,7 @@ fn sample_scene() -> Scene {
                 width: 1.25,
                 cap: LineCap::Round,
                 color: Color::BLACK,
+                dash: None,
             },
         ],
         ops_offset: [1.5, 2.5],
@@ -551,12 +552,14 @@ fn derived_negative_line_height_and_zero_width_ops_round_trip_cleanly() {
         italic: true,
         ..base_font
     };
+    scene.ops.push(Op::Stroke { points: vec![[0.0, 0.0], [20.0, 0.0]], closed: false, width: 1.0, cap: LineCap::Butt, color: Color::BLACK, dash: Some([4.0, 3.0]) });
     scene.ops.push(Op::Stroke {
         points: vec![[0.0, 0.0], [20.0, 0.0]],
         closed: false,
         width: 0.0,
         cap: LineCap::Round,
         color: Color::BLACK,
+        dash: None,
     });
     encode_scene_result(&Ok(scene.clone()), None, true, &mut buf)
         .expect("encode negative line_height label & 0px stroke op");
@@ -565,6 +568,7 @@ fn derived_negative_line_height_and_zero_width_ops_round_trip_cleanly() {
         .result
         .expect("ok scene");
     assert_eq!(dec.labels[0].font.line_height, 0.0);
+    assert!(matches!(dec.ops.get(dec.ops.len() - 2), Some(Op::Stroke { dash: Some([4.0, 3.0]), .. })));
     assert!(matches!(
         dec.ops.last(),
         Some(Op::Stroke { width, .. }) if *width == 0.0
@@ -578,6 +582,7 @@ fn derived_negative_line_height_and_zero_width_ops_round_trip_cleanly() {
         width: -0.5,
         cap: LineCap::Round,
         color: Color::BLACK,
+        dash: None,
     });
     assert_eq!(
         encode_scene_result(&Ok(bad_stroke), None, true, &mut buf),

@@ -190,6 +190,7 @@ impl LoopGate {
     } else {
         let rt = app.rt_mut();
         f.ui.set_fade_stops(rt.fade_stops());
+        f.ui.set_dither(rt.dither());
         f.ui.set_element_shaders(rt.element_shaders());
         f.ui.set_layer_masks(rt.layer_masks());
         f.ui.set_layer_motion_blurs(rt.layer_motion_blurs());
@@ -335,6 +336,14 @@ impl LoopGate {
                     } else {
                         None
                     };
+                    let (nv_draws, nv_scale) = crate::window::shell_hooks::native_view_present_draws(rt);
+                    if let (
+                        winit::raw_window_handle::RawDisplayHandle::Wayland(display),
+                        winit::raw_window_handle::RawWindowHandle::Wayland(window),
+                    ) = layer.raw_handles()
+                    {
+                        live.native_views.sync_wayland(display, window, nv_draws, nv_scale);
+                    }
                     let wl_frame = layer.request_frame();
                     wayland_frame_id = wl_frame;
                     if want_present_feedback {
@@ -345,6 +354,10 @@ impl LoopGate {
                     }
                 }
                 Backing::Window(window) => {
+                    if super::toplevel::is_toplevel(window) {
+                        let (nv_draws, nv_scale) = crate::window::shell_hooks::native_view_present_draws(rt);
+                        live.native_views.sync(window, nv_draws, nv_scale);
+                    }
                     if want_present_feedback {
                         let wp_seq = if super::toplevel::is_toplevel(window) {
                             if !live.wayland_present_probed {
@@ -384,6 +397,10 @@ impl LoopGate {
         #[cfg(not(all(target_os = "windows", feature = "windows-system-material")))]
         gpu.queue.present(frame);
         let uncommitted = live.surface.take_present_uncommitted();
+        #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
+        if !uncommitted && !gpu.is_lost() {
+            live.native_views.after_present();
+        }
         #[allow(irrefutable_let_patterns)]
         if let Backing::Window(w) = &live.backing {
             if uncommitted {

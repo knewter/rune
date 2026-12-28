@@ -37,6 +37,12 @@ pub mod runtime {
         mod end_padding_tests;
         #[path = "scroll/overscroll_tests.rs"]
         mod overscroll_tests;
+        #[path = "scroll/glide_keys_pos_tests.rs"]
+        mod glide_keys_pos_tests;
+        #[path = "scroll/physics_tests.rs"]
+        mod physics_tests;
+        #[path = "scroll/web_phase_tests.rs"]
+        mod web_phase_tests;
         #[path = "scroll/mouse_drag_tests.rs"]
         mod mouse_drag_tests;
         #[path = "scroll/touch_bounce_tests.rs"]
@@ -215,6 +221,8 @@ pub mod runtime {
             mod tests;
             #[path = "scroll/sticky_virtual_tests.rs"]
             mod virtual_tests;
+            #[path = "scroll/keep_on_screen_tests.rs"]
+            mod keep_on_screen_tests;
             #[doc(hidden)]
             #[path = "."]
             pub mod index {
@@ -722,6 +730,8 @@ pub mod runtime {
             mod field_labels_tests;
             #[path = "web/a11y/focus_tests.rs"]
             mod focus_tests;
+            #[path = "web/a11y/labelled_button_tests.rs"]
+            mod labelled_button_tests;
             #[path = "web/a11y/lang_tests.rs"]
             mod lang_tests;
             #[path = "web/a11y/link_tests.rs"]

@@ -186,6 +186,9 @@ impl TextSystem {
         } else {
             None
         };
+        if let Some(m) = probe_ascii.as_deref() {
+            self.warm_ascii_span_cells(m, style, scale, spec.wrap_anywhere, spec.element_features, layout_spans, layout_disjoint);
+        }
         let mut wrap_stage = lazy::WrapStage::for_existing(
             prev_ref.lazy.as_deref().filter(|_| prev_ref.shaped_epoch.get() == epoch_start).and_then(|lz| lz.wrap_cache.as_ref()),
             None,
@@ -412,7 +415,7 @@ impl TextSystem {
                     } else {
                         let para_dir = if spec.is_byte_order() { TextDir::ByteOrder } else { TextDir::Fixed(flow) };
                         let spans_vec: Vec<Span> = if layout_spans.is_empty() { Vec::new() } else { spans_in(layout_spans, a, b, &[], layout_disjoint).collect() };
-                        let para_in = TextInput { shape_key: Some(key), hanging_indent: spec.hanging_indent, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, line_height_mode: spec.line_height_mode, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, language: spec.language, redacted: spec.redacted, ..TextInput::plain(words, &spans_vec, style) };
+                        let para_in = TextInput { shape_key: Some(key), hanging_indent: spec.hanging_indent, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, line_height_mode: spec.line_height_mode, word_break: spec.word_break, word_spacing: spec.word_spacing, font_width: spec.font_width, font_synthesis: spec.font_synthesis, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, language: spec.language, redacted: spec.redacted, ..TextInput::plain(words, &spans_vec, style) };
                         let prev_hint = match old_mid { [only] if dirty_len == 1 && only.is_shaped() => Some(&*only.layout), _ => None };
                         #[cfg(test)]
                         if idx < 32 && MID_SPLICE_FALLBACK_MASK.with(|c| { let b = 1u32 << idx; let m = c.get(); c.set(m & !b); m & b != 0 }) { self.invalidate_for_system_fallback(); }

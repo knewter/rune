@@ -47,6 +47,38 @@ impl RuntimeCore {
         self.host.press_activation.on_mouse_press(crate::input::press_activation::current())
     }
 
+    /// Queues [`El::on_press_within`] handlers on the topmost live, allowed element under `(x, y)`
+    /// and its ancestors, innermost first, after the press's focus or blur action is queued.
+    #[doc(hidden)] pub fn queue_press_within(
+        &mut self,
+        button: crate::PointerButton,
+        x: f32,
+        y: f32,
+        primary_target: Option<usize>,
+        activation: Option<crate::PressActivation>,
+    ) {
+        let Some(start) = self.top_hit(x, y) else { return };
+        let mut cur = Some(start);
+        let mut paths: Vec<types::NodePath> = Vec::new();
+        while let Some(i) = cur {
+            if self.subtree_exiting(i) || !self.allowed(i) { break; }
+            let n = self.tree.node(i);
+            if let Some(r) = n.handlers.get().and_then(|h| h.rare_get()) {
+                if r.on_press_within.is_some() { paths.push(n.path.clone()); }
+                if button == crate::PointerButton::Primary
+                    && r.keeps_press_from_within
+                    && primary_target.is_none_or(|ti| ti == i || !self.node_holds(i, ti))
+                {
+                    break;
+                }
+            }
+            cur = n.parent();
+        }
+        for path in paths {
+            self.frame.queue.push_press(Action::PressWithin(path, button), activation);
+        }
+    }
+
     #[doc(hidden)] pub fn pointer_down(&mut self, app: &mut dyn AppDriver, x: f32, y: f32) {
         self.observe_pointer_down(x, y, true, None, |rt| { let _ = rt.press_down(app, x, y, false); });
     }
@@ -78,15 +110,22 @@ impl RuntimeCore {
             }
         }
         let (preserve_focus, keeps) = (self.press_keeps_focus(ti), self.press_keeps_selection(ti));
-        let takes_focus = self.allows_press_focus(n)
+        let control_preserves = self.commit.defaults.controls_preserve_focus_on_press
+            && n.focus.press_focus != crate::el::PressFocus::OnPress
+            && n.handlers.on_press.is_some()
+            && n.focus.key.is_none()
+            && n.focus.physical.is_none()
+            && focus::PRESSABLE_ROLES.binary_search(&n.role()).is_ok();
+        let takes_focus = !control_preserves
+            && self.allows_press_focus(n)
             && ((n.focus.enabled && !n.focus.preserve_on_press.focus) || (self.takes_focus(n) && !preserve_focus))
             && !focus::ancestor_disabled_tree(&self.tree, ti);
         let keyed = (!takes_focus && !self.is_selectable(ti) && !preserve_focus).then(|| std::iter::successors(n.parent(), |&p| self.tree.node(p).parent())
             .take_while(|&p| self.allowed(p))
-            .find(|&p| (self.tree.node(p).focus.key.is_some() || self.focuses_on_click(p)) && self.can_focus(p) && self.allows_press_focus(self.tree.node(p)))).flatten();
+            .find(|&p| (self.tree.node(p).focus.key.is_some() || (!control_preserves && self.focuses_on_click(p))) && self.can_focus(p) && self.allows_press_focus(self.tree.node(p)))).flatten();
         let in_textbox = std::iter::successors(n.parent(), |&p| self.tree.node(p).parent()).any(|p| self.textbox_input(p).is_some());
         let below = n.focus.below;
-        let caret_host = (!below && !on_link && !keeps && !preserve_focus)
+        let caret_host = (!below && !on_link && !keeps && !preserve_focus && !control_preserves)
             .then(|| self.selectable_at(x, y).and_then(|s| self.caret_browsing_host_of(s)))
             .flatten()
             .filter(|&h| self.can_focus(h) && self.allows_press_focus(self.tree.node(h)));
@@ -96,7 +135,7 @@ impl RuntimeCore {
             self.frame.queue.push(Action::FocusControl(self.tree.node(host).path.to_string()));
         } else if !below && !on_link && !keeps && let Some(p) = keyed {
             self.frame.queue.push(Action::FocusControl(self.tree.node(p).path.to_string()));
-        } else if !below && !on_link && !in_textbox && !preserve_focus {
+        } else if !below && !on_link && !in_textbox && !preserve_focus && !control_preserves {
             // Tab goes on from here, as from a browser's click on plain content.
             if self.commit.defaults.web_focus { self.kbd.focus.step(focus_machine::FocusEvent::StartAt(n.path.to_string())); }
             if self.kbd.focus.path().is_some() { self.frame.queue.push(Action::Blur); }
@@ -211,8 +250,36 @@ impl RuntimeCore {
             if !touch { self.cancel_gesture_arena(); }
             self.pointer.clear_press_clicks();
             self.host.titlebar.other_press();
-            if self.tree.node(i).handlers.modal.as_ref().is_some_and(|m| m.outside && m.dismiss.is_some()) {
-                self.frame.queue.push_press(Action::Dismiss(self.tree.node(i).path.to_string()), activation);
+            if let Some(m) = self.tree.node(i).handlers.modal.as_ref()
+                && m.outside
+                && m.dismiss.is_some()
+            {
+                let modal = self.tree.node(i).path.to_string();
+                let repost = m.primary_repost;
+                let outer = if repost { self.outer_modal_path(i) } else { None };
+                let anchor = if repost {
+                    self.tree.node(i).above.as_ref().filter(|a| !a.backdrop && !a.key.is_empty()).and_then(|a| {
+                        crate::runtime::anchor::scope_index_live_in_tree(&self.tree, None, i, a, |j| {
+                            self.subtree_exiting(j) || self.subtree_unmounted(j)
+                        })
+                    }).map(|j| self.tree.node(j).path.to_string())
+                } else {
+                    None
+                };
+                self.frame.queue.push_press(Action::Dismiss(modal.clone()), activation);
+                if repost {
+                    self.frame.queue.push_press(
+                        Action::PrimaryRepost(Box::new(crate::runtime::input::action::PrimaryRepost {
+                            modal,
+                            outer,
+                            anchor,
+                            down: (x, y),
+                            up: None,
+                            touch,
+                        })),
+                        activation,
+                    );
+                }
             }
             if can_catch_scroll_drag {
                 self.interrupt_scroll_coast(None);
@@ -227,6 +294,7 @@ impl RuntimeCore {
             if can_catch_scroll_drag {
                 self.interrupt_scroll_coast(None);
             }
+            self.queue_press_within(crate::PointerButton::Primary, x, y, None, activation);
             return false;
         }
         if let Some(mi) = modified_target {
@@ -259,6 +327,7 @@ impl RuntimeCore {
             if can_catch_scroll_drag {
                 self.interrupt_scroll_coast(None);
             }
+            self.queue_press_within(crate::PointerButton::Primary, x, y, Some(mi), activation);
             return true;
         }
         if !touch && !target.is_some_and(|ti| self.bare_resize_edge(ti).is_some()) {
@@ -275,11 +344,13 @@ impl RuntimeCore {
                     self.interrupt_scroll_coast(None);
                 }
                 let _ = self.disarm_space_for_pointer(None);
+                self.queue_press_within(crate::PointerButton::Primary, x, y, target, activation);
                 return true;
             }
         }
         if can_catch_scroll_drag {
             if self.try_catch_mouse_scroll_drag(x, y, target) {
+                self.queue_press_within(crate::PointerButton::Primary, x, y, target, activation);
                 return true;
             }
             self.interrupt_scroll_coast(None);
@@ -300,6 +371,7 @@ impl RuntimeCore {
             if !touch && self.kbd.focus.path().is_some() && !self.armed_marker_in_focused_caret_host() {
                 self.frame.queue.push(Action::Blur);
             }
+            self.queue_press_within(crate::PointerButton::Primary, x, y, None, activation);
             if !touch {
                 self.arm_mouse_scroll_drag(x, y, None);
             }
@@ -309,7 +381,9 @@ impl RuntimeCore {
         let pending = self.pointer.press.take_first();
         if self.node_disabled(ti) {
             if !self.node_press_disabled(ti) && self.tree.node(ti).handlers.on_press.is_some() {
-                return self.begin_aria_disabled_press(ti, x, y, prev_pos, touch, activation);
+                let out = self.begin_aria_disabled_press(ti, x, y, prev_pos, touch, activation);
+                self.queue_press_within(crate::PointerButton::Primary, x, y, Some(ti), activation);
+                return out;
             }
             let _ = self.disarm_space_for_pointer(None);
             self.pointer.clear_press_clicks();
@@ -325,6 +399,7 @@ impl RuntimeCore {
                     self.arm_mouse_scroll_drag(x, y, Some(ti));
                 }
             }
+            self.queue_press_within(crate::PointerButton::Primary, x, y, Some(ti), activation);
             return true;
         }
         let link = self.link_at(ti, x, y).filter(|_| !self.edit.selectable.phase.dragging());
@@ -339,6 +414,7 @@ impl RuntimeCore {
             if !touch && self.kbd.focus.path().is_some() && !self.press_keeps_focus(ti) {
                 self.frame.queue.push(Action::Blur);
             }
+            self.queue_press_within(crate::PointerButton::Primary, x, y, Some(ti), activation);
             return true;
         }
         if let Some(edge) = self.bare_resize_edge(ti) {
@@ -366,12 +442,14 @@ impl RuntimeCore {
                 }
                 self.arm_mouse_long_press((x, y), now, activation);
             }
+            self.queue_press_within(crate::PointerButton::Primary, x, y, Some(ti), activation);
             return true;
         }
         self.try_capture_pointer_lock(ti, x, y, touch);
         if !touch {
             self.apply_press_focus(ti, x, y, on_link);
         }
+        self.queue_press_within(crate::PointerButton::Primary, x, y, Some(ti), activation);
         let n = self.tree.node(ti);
         let d = self.down_drag(ti, x, y, clicks, touch);
         let path = n.path.clone();
@@ -407,6 +485,43 @@ impl RuntimeCore {
         true
     }
 
+    /// Replays an outside primary press (`El::modal_primary_repost`) after `Action::Dismiss`
+    /// commits so `ModalScope` and hit-testing reflect the post-dismiss tree.
+    #[doc(hidden)] pub fn run_primary_repost(
+        &mut self,
+        app: &mut dyn AppDriver,
+        repost: crate::runtime::input::action::PrimaryRepost,
+    ) -> bool {
+        let crate::runtime::input::action::PrimaryRepost { modal, outer, anchor, down, up, touch } = repost;
+        if !self.repost_allowed(&modal, outer.as_deref()) {
+            return false;
+        }
+        if !self.tree.built {
+            self.scene.present();
+            self.begin_exit_mask();
+            self.build();
+            self.end_exit_mask();
+        }
+        if let Some(anchor_path) = anchor.as_deref()
+            && let Some(anchor_idx) = self.tree.find_path(anchor_path, |j| !self.subtree_exiting(j) && !self.subtree_unmounted(j))
+            && let Some(hit) = self.top_hit(down.0, down.1)
+            && (hit == anchor_idx || self.node_holds(anchor_idx, hit))
+        {
+            return false;
+        }
+        // Keep the primary button marked down so the replayed press does not emit a second
+        // `on_any_press` for the same physical gesture.
+        self.pointer.note_primary_down(touch);
+        let reached = self.press_down(app, down.0, down.1, touch);
+        if let Some((ux, uy)) = up {
+            self.pointer_up_inner(app, ux, uy);
+            if touch {
+                self.pointer.note_primary_up(true);
+            }
+        }
+        reached
+    }
+
     #[doc(hidden)] pub fn pointer_up(&mut self, app: &dyn ViewDriver, x: f32, y: f32) {
         self.observe_pointer_up(x, y, true, None, false, |rt| rt.pointer_up_inner(app, x, y));
     }
@@ -419,6 +534,10 @@ impl RuntimeCore {
         }
         let (x, y) = self.locked_point(x, y);
         self.pointer.note_primary_up(self.pointer.touch.in_touch);
+        if self.frame.queue.attach_primary_repost_up((x, y)) {
+            self.pointer.pos = Some((x, y));
+            return;
+        }
         if !self.pointer.is_touch_input() && self.pointer.gesture_arena.has_mouse_contact() {
             let left = self.pointer.left();
             let now = self.input_clock();

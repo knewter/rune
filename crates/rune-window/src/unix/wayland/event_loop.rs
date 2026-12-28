@@ -26,7 +26,7 @@ use crate::event_loop::{
     ActiveEventLoop, ApplicationHandler, ControlFlow, EventLoopClosed, EventLoopError,
     EventLoopProxy, OsError, OwnedDisplayHandle,
 };
-use crate::monitor::MonitorHandle;
+use crate::monitor::{MonitorHandle, MonitorNativeId};
 use crate::platform::startup_notify;
 use crate::unix::QueuedEvent;
 use crate::unix::poll_loop::{TimerId, WakePipe, poll_fds};
@@ -51,6 +51,28 @@ fn restore_scratch<U>(slot: &mut Vec<U>, mut buf: Vec<U>) {
     }
     if slot.is_empty() && buf.capacity() > slot.capacity() {
         *slot = buf;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn wayland_os_error(context: &str, err: &dyn std::fmt::Display) -> EventLoopError {
+    EventLoopError::Os(OsError::new(format!("{context}: {err}")))
+}
+
+/// Treats a temporarily full Wayland socket (`WouldBlock`) as non-fatal while surfacing sticky
+/// protocol (`EPROTO`) and transport errors so the event loop exits instead of spinning.
+pub(super) fn check_wayland_flush(
+    res: Result<(), rune_wayland::WaylandError>,
+) -> Result<(), EventLoopError> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(rune_wayland::WaylandError::Io(ref e))
+            if e.kind() == std::io::ErrorKind::WouldBlock =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(wayland_os_error("Wayland display flush error", &err)),
     }
 }
 
@@ -166,8 +188,17 @@ impl ActiveLoopBackend for WaylandActiveLoop {
         if attrs.maximized {
             xdg_toplevel.set_maximized();
         }
-        if let Some(Fullscreen::Borderless(_)) | Some(Fullscreen::Exclusive(_)) = attrs.fullscreen {
-            xdg_toplevel.set_fullscreen(None);
+        match attrs.fullscreen {
+            Some(Fullscreen::Borderless(monitor)) => {
+                let output = monitor.and_then(|m| {
+                    let MonitorNativeId::Wayland(id) = *m.native_id_info() else { return None };
+                    state.monitors.lock().unwrap_or_else(|e| e.into_inner())
+                        .iter().find(|o| o.global_name == id).map(|o| o.wl_output.clone())
+                });
+                xdg_toplevel.set_fullscreen(output.as_ref());
+            }
+            Some(Fullscreen::Exclusive(_)) => xdg_toplevel.set_fullscreen(None),
+            None => {}
         }
 
         let mut win_state = WaylandWindowState {
@@ -191,6 +222,8 @@ impl ActiveLoopBackend for WaylandActiveLoop {
             icon_manager: state.toplevel_icon_manager.clone(),
             #[cfg(feature = "wayland-full")]
             toplevel_icon: None,
+            #[cfg(feature = "wayland-full")]
+            color: super::color::WindowColorState::new(Arc::clone(&state.color), window_id, &wl_surface, &self.qh),
             size: initial_size,
             floating_size: initial_size,
             min_inner_size: attrs.min_inner_size.map(|s| s.to_logical::<u32>(1.0)),
@@ -207,6 +240,7 @@ impl ActiveLoopBackend for WaylandActiveLoop {
             enabled_buttons: attrs.enabled_buttons,
             theme: attrs.preferred_theme,
             content_corner_radius: None,
+            input_region: None,
             initial_configure_done: false,
             frame_callback_state: FrameCallbackState::None,
             next_frame_callback_id: 0,
@@ -464,7 +498,7 @@ impl WaylandEventLoopCore {
         state: &Rc<RefCell<WaylandState>>,
         timeout: Option<Duration>,
     ) -> Result<(), EventLoopError> {
-        conn.flush().ok();
+        check_wayland_flush(conn.flush())?;
         if let Some(guard) = self.event_queue.prepare_read() {
             let display_fd = guard.connection_fd().as_raw_fd();
             let ready = poll_fds(display_fd, self.wake_pipe.read_fd(), None, timeout).map_err(|e| {
@@ -486,9 +520,11 @@ impl WaylandEventLoopCore {
                     }
                 };
                 let mut st = state.borrow_mut();
-                let dispatch_ok = self.event_queue.dispatch_pending(&mut *st).is_ok();
+                self.event_queue
+                    .dispatch_pending(&mut *st)
+                    .map_err(|err| wayland_os_error("Wayland dispatch error", &err))?;
                 if should_mark_dispatched(
-                    read_ok && dispatch_ok,
+                    read_ok,
                     st.wake_on_wayland_read,
                     !st.events_sink.is_empty(),
                     st.has_pending_redraws(),
@@ -498,7 +534,15 @@ impl WaylandEventLoopCore {
             }
         } else {
             let mut st = state.borrow_mut();
-            self.event_queue.dispatch_pending(&mut *st).ok();
+            let dispatched = self
+                .event_queue
+                .dispatch_pending(&mut *st)
+                .map_err(|err| wayland_os_error("Wayland dispatch error", &err))?;
+            if dispatched == 0
+                && let Some(err) = conn.protocol_error()
+            {
+                return Err(wayland_os_error("Wayland protocol error", &err));
+            }
             if !st.events_sink.is_empty() || st.has_pending_redraws() {
                 st.dispatched_events = true;
             }
@@ -541,7 +585,10 @@ impl WaylandEventLoopCore {
             drop(removed);
             // Sync cursor/IME changes queued by app methods.
             self.sync_dirty_window_state(state, &qh);
-            conn.flush().ok();
+            if let Err(err) = check_wayland_flush(conn.flush()) {
+                run_result = Err(err);
+                break;
+            }
 
             let cause = if first_turn {
                 first_turn = false;
@@ -648,7 +695,12 @@ impl WaylandEventLoopCore {
             self.sync_dirty_window_state(state, &qh);
 
             app.about_to_wait(&active);
-            conn.flush().ok();
+            if let Err(err) = check_wayland_flush(conn.flush()) {
+                if !self.exiting.get() {
+                    run_result = Err(err);
+                }
+                break;
+            }
         }
 
         app.close_proxy();
@@ -657,7 +709,9 @@ impl WaylandEventLoopCore {
         // Flush destruction of all dropped Wayland windows before exit roundtrip.
         let removed = state.borrow_mut().take_closed_windows();
         drop(removed);
-        self.event_queue.roundtrip(&mut *state.borrow_mut()).ok();
+        if run_result.is_ok() {
+            self.event_queue.roundtrip(&mut *state.borrow_mut()).ok();
+        }
         run_result
     }
 }

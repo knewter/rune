@@ -16,9 +16,14 @@ pub mod command;
 pub(crate) mod copy_check;
 pub mod descriptors;
 pub(crate) mod display_timing;
+pub(crate) mod drm;
 pub mod device;
 pub mod instance;
 pub mod exports;
+pub(crate) mod external_barrier;
+pub(crate) mod format_features;
+#[cfg(test)]
+mod format_features_tests;
 pub(crate) mod pass_state;
 #[cfg(test)]
 #[path = "command_soundness_tests.rs"]
@@ -28,6 +33,9 @@ mod command_query_tests;
 #[cfg(test)]
 mod pass_state_tests;
 pub mod pipeline;
+pub(crate) mod pipeline_check;
+#[cfg(test)]
+mod pipeline_check_tests;
 pub(crate) mod shader_f16;
 #[cfg(test)]
 mod shader_f16_tests;
@@ -616,14 +624,24 @@ pub const fn border_color_to_vk(color: SamplerBorderColor) -> vk::BorderColor {
     }
 }
 
+/// Maps a supported Vulkan power-of-two sample count (`1, 2, 4, 8, 16`) to `vk::SampleCountFlags`.
+#[must_use]
+pub const fn try_sample_count_to_vk(count: u32) -> Option<vk::SampleCountFlags> {
+    match count {
+        1 => Some(vk::SampleCountFlags::TYPE_1),
+        2 => Some(vk::SampleCountFlags::TYPE_2),
+        4 => Some(vk::SampleCountFlags::TYPE_4),
+        8 => Some(vk::SampleCountFlags::TYPE_8),
+        16 => Some(vk::SampleCountFlags::TYPE_16),
+        _ => None,
+    }
+}
+
 #[must_use]
 pub const fn sample_count_to_vk(count: u32) -> vk::SampleCountFlags {
-    match count {
-        2 => vk::SampleCountFlags::TYPE_2,
-        4 => vk::SampleCountFlags::TYPE_4,
-        8 => vk::SampleCountFlags::TYPE_8,
-        16 => vk::SampleCountFlags::TYPE_16,
-        _ => vk::SampleCountFlags::TYPE_1,
+    match try_sample_count_to_vk(count) {
+        Some(flag) => flag,
+        None => vk::SampleCountFlags::TYPE_1,
     }
 }
 pub(crate) fn validate_buffer_span(buf_size: u64, offset: u64, size: u64) -> Result<(), VulkanError> {

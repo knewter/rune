@@ -26,6 +26,11 @@ use text::{
     skip_ws_and_comments, str_lit, write_js_string_literal,
 };
 
+/// Deepest syntactic nesting accepted during TS/JSX/ESM transformation, matching
+/// `psychoscript::compiler::MAX_NESTING` so deeply nested chains and expressions fail cleanly
+/// with a syntax error instead of overflowing the call stack.
+pub(super) const MAX_NESTING: u32 = 2_000;
+
 /// Transforms TypeScript (`.ts`/`.tsx`), JSX (`.jsx`/`.tsx`), and ESM (`import`/`export`)
 /// modules into plain CommonJS JS while keeping line numbers identical to the input.
 ///
@@ -82,6 +87,7 @@ pub(crate) fn transform_module<'a>(
         edits: Vec::new(),
         arena: String::new(),
         error: None,
+        depth: 0,
         next_mod: 0,
         has_esm: false,
         templates: Vec::new(),
@@ -130,15 +136,67 @@ pub(crate) fn transform_module<'a>(
 }
 
 fn pick_fresh_ident(source: &str, base: &str) -> String {
+    debug_assert!(!base.is_empty());
     let unescaped = source.contains("\\u").then(|| unescape_js_unicode(source));
-    let mut p = base.to_owned();
-    let mut n = 0usize;
-    while source.contains(&p) || unescaped.as_deref().is_some_and(|u| u.contains(&p)) {
-        p.clear();
-        write!(p, "{base}{n}_").ok();
-        n += 1;
+    let step = (1..base.len())
+        .find(|&k| base.as_bytes()[k..] == base.as_bytes()[..base.len() - k])
+        .unwrap_or(base.len());
+    let mut base_seen = false;
+    let mut suffixes = Vec::new();
+    let mut scan = |haystack: &str| {
+        let mut rest = haystack;
+        while let Some(pos) = rest.find(base) {
+            base_seen = true;
+            if let Some(n) = parse_fresh_suffix(&rest[pos + base.len()..]) {
+                suffixes.push(n);
+            }
+            rest = &rest[pos + step..];
+        }
+    };
+    scan(source);
+    if let Some(u) = unescaped.as_deref() {
+        scan(u);
     }
-    p
+    if !base_seen {
+        return base.to_owned();
+    }
+    // Pigeonhole principle: with `suffixes.len()` observed `{base}{n}_` tokens, at least one
+    // non-negative integer in `0..=suffixes.len()` is guaranteed absent from both scans.
+    let limit = suffixes.len();
+    let mut used = vec![false; limit + 1];
+    for n in suffixes {
+        if n <= limit {
+            used[n] = true;
+        }
+    }
+    let n = used
+        .iter()
+        .position(|&seen| !seen)
+        .expect("pigeonhole guarantees an unused suffix in 0..=limit");
+    format!("{base}{n}_")
+}
+
+/// Parses a canonical decimal `n` immediately followed by `'_'` (matching `{base}{n}_`).
+fn parse_fresh_suffix(after: &str) -> Option<usize> {
+    let bytes = after.as_bytes();
+    let &first = bytes.first()?;
+    if first == b'0' {
+        return (bytes.get(1) == Some(&b'_')).then_some(0);
+    }
+    if !first.is_ascii_digit() {
+        return None;
+    }
+    let mut n = usize::from(first - b'0');
+    for &b in &bytes[1..] {
+        if b == b'_' {
+            return Some(n);
+        }
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        n = n.checked_mul(10)?.checked_add(usize::from(b - b'0'))?;
+    }
+    None
 }
 
 /// Decodes valid JS `\uXXXX` and `\u{X...}` Unicode escapes into a scratch copy so identifier
@@ -219,6 +277,7 @@ struct Collector<'s> {
     edits: Vec<Edit>,
     arena: String,
     error: Option<ScriptError>,
+    depth: u32,
     next_mod: usize,
     has_esm: bool,
     templates: Vec<Arc<str>>,
@@ -293,6 +352,39 @@ impl<'s> Collector<'s> {
 
     pub(super) fn insert_semicolon(&mut self, pos: usize) {
         self.push_edit(pos, pos, EditKind::Semicolon);
+    }
+
+    #[inline]
+    pub(super) fn enter_depth(&mut self, span: Span) -> bool {
+        if self.error.is_some() {
+            return false;
+        }
+        if self.depth >= MAX_NESTING {
+            self.reject_nesting(span);
+            return false;
+        }
+        self.depth += 1;
+        true
+    }
+
+    #[inline]
+    pub(super) fn leave_depth(&mut self) {
+        self.depth -= 1;
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn reject_nesting(&mut self, span: Span) {
+        if self.error.is_none() {
+            let (line, col) = byte_to_line_col(self.source, span.start as usize);
+            let path = self.path;
+            self.error = Some(ScriptError::new(
+                ErrorKind::Syntax,
+                format!(
+                    "{path}:{line}:{col}: Program is nested more than {MAX_NESTING} levels deep."
+                ),
+            ));
+        }
     }
 
     #[cold]

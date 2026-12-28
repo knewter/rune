@@ -228,6 +228,9 @@ impl<'a> LineView<'a> {
     #[inline] pub fn hanging_advance(self) -> f32 { self.extra().map_or(0.0, |e| e.hanging_advance) }
     #[inline] pub fn line_height(self) -> f32 { self.extra().map_or(self.bottom() - self.top(), |e| e.line_height) }
     #[inline] pub fn break_reason(self) -> BreakReason { self.record().break_reason() }
+    #[inline] pub(crate) fn is_rtl(self) -> bool {
+        self.broken.shaped.paragraph_level_at_byte(self.record().byte_start).is_rtl()
+    }
 
     pub fn metrics(self) -> LineMetrics {
         let rec = self.record();
@@ -583,6 +586,7 @@ impl<'a> RunView<'a> {
         range_advance(self.shaped, self.cluster_start as usize, self.cluster_end as usize, self.j_amt, self.j_end)
     }
     #[inline] pub fn face(self) -> &'a ShapedFace { &self.shaped.faces[self.raw().face_id as usize] }
+    #[inline] pub(crate) fn try_face(self) -> Option<&'a ShapedFace> { self.shaped.faces.get(self.raw().face_id as usize) }
     #[inline] pub fn font(self) -> &'a ShapedFace { self.face() }
     #[inline] pub fn metrics(self) -> FontMetrics { self.shaped.font_metrics[self.raw().metrics_index as usize] }
     #[inline] pub fn font_metrics(self) -> FontMetrics { self.metrics() }

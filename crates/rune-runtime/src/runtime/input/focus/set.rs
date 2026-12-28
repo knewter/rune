@@ -485,8 +485,15 @@ impl RuntimeCore {
                 app.notify_state_changed();
             }
         }
-        let prev = self.kbd.focus.path();
         let next = path.as_deref();
+        let focused_model = next.and_then(|np| {
+            self.node(np)
+                .and_then(|n| n.input.as_deref())
+                .or_else(|| self.commit.virtual_inputs.get(np).map(Box::as_ref))
+                .filter(|inp| inp.access.is_some())
+                .map(|inp| inp.edit.weak_history())
+        });
+        let prev = self.kbd.focus.path();
         if sync_all {
             self.kbd.synced_inputs_gen = self.kbd.synced_inputs_gen.wrapping_add(1);
         }
@@ -523,6 +530,7 @@ impl RuntimeCore {
                 || input_needs_sync(input, focused, focused || input.edit.is_secure());
             do_sync.then_some((desired, flags_need_sync, select_now))
         };
+        let mut finished_ime = false;
         let mut apply_sync = |synced_inputs: &mut rune_core::fx::FxHashMap<
             String,
             (focus_machine::SyncedInputFlags, u64),
@@ -535,10 +543,10 @@ impl RuntimeCore {
                               flags_need_sync: bool,
                               select_now: bool|
          -> bool {
-            let Some(did) = sync_input_focus(input, text_spec, app.states(), focused, select_now)
-            else {
+            let Some((did, fin)) = sync_input_focus(input, text_spec, app.states(), focused, select_now) else {
                 return false;
             };
+            finished_ime |= fin;
             if input.access.is_some() {
                 if let Some((last, seen_gen)) = synced_inputs.get_mut(p) {
                     *last = desired;
@@ -573,6 +581,26 @@ impl RuntimeCore {
                 return;
             }
             let focused = next == Some(p);
+            if !focused
+                && input_ref.access.is_some()
+                && focused_model.as_ref().is_some_and(|m| input_ref.edit.matches_history(m))
+            {
+                if sync_all && let Some((_, seen_gen)) = synced_inputs.get_mut(p) {
+                    *seen_gen = synced_gen;
+                }
+                if input_ref.edit.masking() == crate::edit::Masking::Shown {
+                    saw_revealed = true;
+                }
+                if input_ref.edit.focused
+                    && let Some(input) = n.cold.extra_mut()
+                        .and_then(|ex| ex.cold.get_mut_if_some())
+                        .and_then(|c| c.rare.get_mut_if_some())
+                        .and_then(|r| r.input.as_deref_mut())
+                {
+                    input.edit.focused = false;
+                }
+                return;
+            }
             if moved && focused && input_ref.reveal_caret_on_focus {
                 reveal_caret = true;
             }
@@ -647,6 +675,18 @@ impl RuntimeCore {
         }
         for (p, input) in &mut self.commit.virtual_inputs {
             let focused = next == Some(p.as_str());
+            if !focused
+                && input.access.is_some()
+                && focused_model.as_ref().is_some_and(|m| input.edit.matches_history(m))
+            {
+                if sync_all && let Some((_, seen_gen)) = synced_inputs.get_mut(p.as_str()) {
+                    *seen_gen = synced_gen;
+                }
+                if input.edit.focused {
+                    input.edit.focused = false;
+                }
+                continue;
+            }
             if moved && focused && input.reveal_caret_on_focus {
                 reveal_caret = true;
             }
@@ -671,10 +711,20 @@ impl RuntimeCore {
         if saw_newly_secured {
             self.note_in_place_secure_transition();
         }
+        drop(apply_sync);
         if reveal_caret {
             self.edit.caret_follow = true;
         }
+        if finished_ime {
+            self.edit.ime_empty_preedit = false;
+            self.kbd.clear_ime_key_up();
+            self.edit.ime_reset = true;
+            self.edit.composition_gen = self.edit.composition_gen.wrapping_add(1);
+        }
         let shown = (self.kbd.focus.keyboard(), self.kbd.focus.shown());
+        if !keep_entry {
+            self.kbd.clear_modal_self_fallback();
+        }
         for effect in self.kbd.focus.step(focus_machine::FocusEvent::Set {
             path,
             keyboard,
@@ -698,7 +748,7 @@ impl RuntimeCore {
                         }
                     }
                     self.cancel_pending_pastes();
-                    self.ime_area = None;
+                    self.ime_area = None; self.edit.ime_area_override = None;
                     // Only ask the host to cancel/restart IME when leaving an active composition
                     // or on Android (InputMethodManager caches the prior field's buffer). On Linux
                     // (Wayland `zwp_text_input_v3` and X11 XIM), toggling disable/enable on an
