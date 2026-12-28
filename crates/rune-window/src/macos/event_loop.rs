@@ -90,9 +90,10 @@ impl PanicInfo {
 }
 
 pub(crate) fn stop_app_immediately(app: &NSApplication) {
-    if !APP_IN_RUN.load(Ordering::Relaxed) {
-        return;
-    }
+    // Defer `stop:` until `applicationDidFinishLaunching:` and `isRunning`: on macOS 27,
+    // `isRunning` is already true in `willFinishLaunching`, where stopping throws in AppKit.
+    if !APP_IN_RUN.load(Ordering::Relaxed) || !app.is_running() { return; }
+    if MainThreadMarker::new().and_then(RuneApplicationDelegate::get).is_some_and(|d| !d.is_launched()) { return; }
     autoreleasepool(|| {
         app.stop(None);
         if let Some(ev) = dummy_event() {
@@ -667,6 +668,7 @@ impl<T: Send + 'static> MacOsEventLoop<T> {
             EventLoopError::Os(OsError::new("on macOS, EventLoop must be created on the main thread"))
         })?;
         try_claim_event_loop(&EVENT_LOOP_CREATED)?;
+        super::view_ime::disable_default_quoted_keystroke_binding();
 
         // SAFETY: `mtm` proves main-thread execution.
         let app = unsafe { NSApplication::shared_application() };

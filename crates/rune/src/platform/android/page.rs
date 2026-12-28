@@ -73,7 +73,9 @@ pub(super) trait AndroidPage {
     fn set_host_visible(&mut self, visible: bool);
     fn set_host_focused(&mut self, focused: bool);
     fn mark_closed(&mut self);
-    fn drain_shared(&mut self, env: StackEnv, wake: &Waker) -> WindowRequests;
+    fn drain_shared(&mut self, env: StackEnv, wake: &Waker, visible: bool) -> WindowRequests;
+    fn background_tick(&mut self) -> (bool, Option<f64>);
+    fn poll_wake_after_secs(&self) -> Option<f64>;
     fn has_pending_shared_windows(&self) -> bool;
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec>;
     fn take_shell_action(&mut self) -> PageShellAction;
@@ -256,7 +258,9 @@ impl AndroidPage for TypedPage {
     fn set_host_visible(&mut self, visible: bool) { self.set_host_visible_inner(visible); }
     fn set_host_focused(&mut self, focused: bool) { self.set_host_focused_inner(focused); }
     fn mark_closed(&mut self) { self.mark_closed_inner(); }
-    fn drain_shared(&mut self, env: StackEnv, wake: &Waker) -> WindowRequests { self.drain_shared_inner(env, wake) }
+    fn drain_shared(&mut self, env: StackEnv, wake: &Waker, visible: bool) -> WindowRequests { self.drain_shared_inner(env, wake, visible) }
+    fn background_tick(&mut self) -> (bool, Option<f64>) { self.background_tick_inner() }
+    fn poll_wake_after_secs(&self) -> Option<f64> { self.poll_wake_after_secs_inner() }
     fn has_pending_shared_windows(&self) -> bool { self.has_pending_shared_windows_inner() }
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { self.take_pending_shared_windows_inner() }
     fn take_shell_action(&mut self) -> PageShellAction { self.take_shell_action_inner() }
@@ -541,14 +545,18 @@ impl AndroidPage for TypedPage {
         self.note_input_dispatch_now();
         self.ensure_runtime(env, wake);
         let Some(core) = self.state.core() else { return false };
-        if let TextInputAction::KeyDown { repeat, .. } = &action {
-            self.observability.report_key(true, *repeat, core.has_focus(), None);
+        match &action {
+            TextInputAction::KeyDown { repeat, .. } => self.observability.report_key(true, *repeat, core.has_focus(), None),
+            TextInputAction::EditorAction(_) => self.observability.report_key(true, false, core.has_focus(), None),
+            _ => {}
         }
         let mut action = Some(action);
         let mut accepted = false;
+        let window = &mut self.ime_window;
         self.state.with_driver(&mut |core, app| {
             if let Some(action) = action.take() {
-                accepted = input::apply_text_input_with_driver(core, app, action);
+                accepted = ime_window::finish_before_text_input(core, window, &action);
+                accepted |= input::apply_text_input_with_driver(core, app, action);
             }
         });
         accepted

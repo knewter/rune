@@ -68,6 +68,7 @@ pub(super) struct ViewBridge {
     schedule_frame: jmethodID,
     cancel_frame: jmethodID,
     schedule_wake_after: jmethodID,
+    cancel_wake_timer: jmethodID,
     post_wake: jmethodID,
     perform_haptic: jmethodID,
     set_ime_state: jmethodID,
@@ -79,7 +80,7 @@ pub(super) struct ViewBridge {
     pub(super) start_photo_pick: jmethodID,
     pub(super) start_user_presence: jmethodID,
     pub(super) start_share: jmethodID,
-    pub(super) open_document_fd: jmethodID,
+    pub(super) open_document: jmethodID,
     pub(super) update_selection_ui: jmethodID,
     pub(super) set_surface_translucent: jmethodID,
     pub(super) set_exclude_from_capture: jmethodID,
@@ -123,8 +124,10 @@ impl ViewBridge {
                 c"startDocumentPick",
                 c"(JZZLjava/lang/String;Ljava/lang/String;[Ljava/lang/String;)V",
             );
-            let open_document_fd =
-                get_method(c"openDocumentFd", c"(Ljava/lang/String;Ljava/lang/String;)I");
+            let open_document = get_method(
+                c"openDocument",
+                c"(Ljava/lang/String;Ljava/lang/String;)Landroid/os/ParcelFileDescriptor;",
+            );
             if schedule_frame.is_null()
                 || cancel_frame.is_null()
                 || schedule_wake_after.is_null()
@@ -135,7 +138,7 @@ impl ViewBridge {
                 || schedule_a11y_wake_after.is_null()
                 || cancel_a11y_wake.is_null()
                 || start_document_pick.is_null()
-                || open_document_fd.is_null()
+                || open_document.is_null()
             {
                 if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
                 return None;
@@ -159,6 +162,7 @@ impl ViewBridge {
             let start_photo_pick = get_method(c"startPhotoPick", c"(JII)V");
             let start_share = super::share::jni::lookup_method(env, cls);
             let target_refresh_hz = get_method(c"targetRefreshHz", c"()F");
+            let cancel_wake_timer = get_method(c"cancelWakeTimer", c"()V");
             let on_first_frame_presented = first_frame::lookup_method(env, cls);
             let on_render_error_reported = render_error::lookup_method(env, cls);
             if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
@@ -169,6 +173,7 @@ impl ViewBridge {
             if !request_spell_check.is_null() {
                 super::spell_jni::set_spell_target(env, view, request_spell_check);
             }
+            bridge::capture_application_context(env, view);
             super::dirs::capture_from_view(env, view);
             let global = new_global(env, view);
             if global.is_null() {
@@ -181,6 +186,7 @@ impl ViewBridge {
                 schedule_frame,
                 cancel_frame,
                 schedule_wake_after,
+                cancel_wake_timer,
                 post_wake,
                 perform_haptic,
                 set_ime_state,
@@ -192,7 +198,7 @@ impl ViewBridge {
                 start_photo_pick,
                 start_user_presence,
                 start_share,
-                open_document_fd,
+                open_document,
                 update_selection_ui,
                 set_surface_translucent,
                 set_exclude_from_capture,

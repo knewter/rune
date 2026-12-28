@@ -80,7 +80,7 @@ pub const PINNED: [u32; 3] = [Kind::Rect.as_u32(), Kind::Shadow.as_u32(), Kind::
 
 /// Runtime pinned pipeline slots: 0=Rect, 1=Shadow, 2=Glyph (Windfoil), 3=Image,
 /// 4=ImageFast, 5=GlyphAtlas (outline-free Classic), 6=Layer (outline-free Classic composite),
-/// 7=Triangle (Windfoil DX12), 8=RectOpaque (write-only `blend: None`), 9=RectFast (blended
+/// 7=Triangle (Windfoil DX12/Vulkan), 8=RectOpaque (write-only `blend: None`), 9=RectFast (blended
 /// plain/circular-rounded rect).
 pub const PINNED_SLOTS: usize = 10;
 pub const PINNED_SLOT_RECT: usize = 0;
@@ -506,7 +506,7 @@ impl Renderer {
                                     pipeline,
                                     source: cached.source,
                                 };
-                                #[cfg(any(target_os = "linux", target_os = "android"))]
+                                #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
                                 Self::warm_fill_pipeline_async(device, &device_cache, uber_key, &built_val);
                                 built = Some(built_val);
                                 event
@@ -538,7 +538,7 @@ impl Renderer {
                             }
                             #[cfg(any(target_os = "linux", target_os = "android"))]
                             if let Some(g) = fill_approval { g.approve(); }
-                            #[cfg(any(target_os = "linux", target_os = "android"))]
+                            #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
                             Self::warm_fill_pipeline_async(device, &device_cache, uber_key, &b);
                             let event = Event::Built { source: b.source, outlines, fill };
                             built = Some(b);
@@ -554,7 +554,7 @@ impl Renderer {
                 }
                 Effect::Fallback(why) => {
                     let msg = format!("glyphs can't draw from outlines here ({why}); text draws from the atlas alone");
-                    eprintln!("rune: {msg}");
+                    rune_core::eprintln_lossy!("rune: {msg}");
                     rune_core::diagnostic::emit(
                         rune_core::diagnostic::DiagnosticSubsystem::Shader,
                         rune_core::diagnostic::DiagnosticSeverity::Degraded,
@@ -600,7 +600,7 @@ impl Renderer {
 
     /// Submits background `R8Unorm` fill-pipeline compilation on Linux/Android hardware Vulkan so
     /// the fill PSO warms concurrently alongside Frame 1 while `FillPass` GPU buffers stay lazy.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
     fn warm_fill_pipeline_async(
         device: &rune_gpu::Device,
         device_cache: &Option<super::pipelines::cache::CacheHandle>,
@@ -613,7 +613,7 @@ impl Renderer {
         }
         let Some(shader) = built.shader.as_ref() else { return };
         let info = device.adapter_info();
-        if !should_build_vulkan_pinned(info.backend, info.device_type) {
+        if !super::pipelines::cache::fill_coord::should_warm_fill_pipeline(info.backend, info.device_type) {
             return;
         }
         c.submit_fill_pipeline_warmup(
@@ -723,7 +723,7 @@ impl Renderer {
         if let Some((shader, pipeline)) = windfoil_metallib::load(device, make_pipeline) {
             return Ok(Built { bind_layout, layout, shader: Some(dxbc::Shaders::one(shader)), pipeline, source: Source::Precompiled });
         }
-        let (shader, pipeline) = compile(device, windfoil_wgsl(), make_pipeline)?;
+        let (shader, pipeline) = dxbc::compile_windfoil(device, windfoil_wgsl(), make_pipeline)?;
         Ok(Built { bind_layout, layout, shader: Some(shader), pipeline, source: Source::Compiled })
     }
 

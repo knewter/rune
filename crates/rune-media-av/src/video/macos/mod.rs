@@ -70,7 +70,9 @@ use super::turn::{self, Turn};
 use super::{Control, Kind, Shared, playback_enabled};
 use crate::lock::lock;
 use crate::native_surface::{NativeSurface, Orient};
-use rune_objc::av_foundation::{AVPlayer, AVPlayerItem, AVPlayerItemVideoOutput};
+use rune_objc::av_foundation::{
+    AVPlayer, AVPlayerItem, AVPlayerItemVideoOutput, AVPlayerLooper, AVQueuePlayer,
+};
 use rune_objc::core_media::CMTime;
 use rune_objc::{AnyObject, Retained};
 use port::Av;
@@ -162,18 +164,46 @@ pub(super) struct Player {
     pub(super) last_raw_item_time: Option<f64>,
     /// Tracks silent local-video stalls where `currentTime()` stays frozen past startup.
     pub(super) stalls: playback::StallTracker,
+    /// Latest `looping` intent synced from `Control` once the item is ready.
+    pub(super) want_looping: bool,
+    /// Set when `AVPlayerLooper` is ineligible or failed, falling back to seek-to-zero restarts.
+    pub(super) looper_failed: bool,
+    /// Latched when `AVPlayerLooper` advances across a loop seam; drained by `Port::take_loop_wrap`.
+    pub(super) loop_wrapped: bool,
 }
+
+/// Active (or draining-after-disable) `AVPlayerLooper` and its per-replica video outputs.
+pub(super) struct LooperState {
+    pub(super) looper: Retained<AVPlayerLooper>,
+    /// One `AVPlayerItemVideoOutput` per replica in `looper.loopingPlayerItems` (empty for audio).
+    pub(super) outputs: Vec<(Retained<AVPlayerItem>, Retained<AVPlayerItemVideoOutput>)>,
+    /// Last observed (or item-transition-projected) `AVPlayerLooper.loopCount`.
+    pub(super) loop_count: isize,
+    /// Raw pointer address of the last observed `currentItem` replica (`0` before first read).
+    pub(super) active_item: usize,
+    /// `false` once `disableLooping` has been called; kept alive until teardown or replacement so
+    /// the in-flight replica finishes cleanly instead of being evicted on `dealloc`.
+    pub(super) active: bool,
+}
+
 pub(super) struct Objects {
+    /// Same underlying `AVQueuePlayer` instance as `queue`, typed as `AVPlayer` for shared callers.
     pub(super) player: Retained<AVPlayer>,
+    pub(super) queue: Retained<AVQueuePlayer>,
     pub(super) item: Retained<AVPlayerItem>,
     /// None for audio.
     pub(super) output: Option<Retained<AVPlayerItemVideoOutput>>,
+    /// Gapless native looper when `set_looping(true)` is active (or draining after disable).
+    pub(super) looper: Option<LooperState>,
     /// `NSNotificationCenter` token for `AVPlayerItemDidPlayToEndTimeNotification`, removed on drop.
     pub(super) end_observer: Option<Retained<AnyObject>>,
     /// Set when `item` posts `AVPlayerItemDidPlayToEndTimeNotification`; cleared on seek/start.
     pub(super) ended: Arc<AtomicBool>,
     /// Keeps an in-memory stream's loader delegate alive while the item can still load.
     pub(super) _stream: Option<stream::StreamHandle>,
+    /// Shared refcounted iOS `AVAudioSessionCategoryPlayback` lease held by `Player::audio`.
+    #[cfg(target_os = "ios")]
+    pub(super) _ios_session: Option<crate::audio::ios::IosSessionLease>,
     pip: Option<pip::PipController>,
 }
 
@@ -194,6 +224,9 @@ impl Player {
             shown_since_seek: None,
             last_raw_item_time: None,
             stalls: playback::StallTracker::default(),
+            want_looping: false,
+            looper_failed: false,
+            loop_wrapped: false,
         }
     }
 }
@@ -333,7 +366,9 @@ pub(super) fn apply(shared: &Arc<Shared>) {
         if !c.playing() {
             native.pending_recreates = 0;
         }
-        turn::reconcile(&mut c, &mut Av::new(shared, &mut native, Some(mtm), None), now);
+        let mut av = Av::new(shared, &mut native, Some(mtm), None);
+        turn::reconcile(&mut c, &mut av, now);
+        turn::sync_buffering(&mut c, &av);
         let seek_from_play = native.player.as_ref().is_some_and(|p| p.last_seek_from_play);
         (c.playing(), park::evictable_with(&c, seek_from_play, native.pip.phase(), now))
     };
@@ -345,6 +380,7 @@ pub(super) fn apply(shared: &Arc<Shared>) {
     } else if playing {
         park::unpark(shared);
     }
+    shared.settle(true);
 }
 
 /// Main thread: completes an asynchronous `AVPlayer` seek, retrying cancelled or drifted exact
@@ -419,6 +455,14 @@ pub(super) fn is_seeking(shared: &Shared) -> bool {
         return false;
     }
     lock(&shared.ctl).is_seeking()
+}
+
+pub(super) fn is_buffering(shared: &Shared) -> bool {
+    if !playback_enabled() {
+        return false;
+    }
+    let c = lock(&shared.ctl);
+    c.playing() && !c.failed() && !c.ended() && c.buffering
 }
 
 pub(super) fn presented_time(shared: &Shared) -> Option<f64> {
@@ -497,9 +541,25 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, target: Instan
     finish(shared, native, c, turn, asked, now)
 }
 
-/// The display link draws a playing clip every refresh.
-pub(super) fn due(_: &Shared) -> Option<Instant> {
-    None
+/// The display link draws a playing clip every refresh. A paused video waiting on an in-flight
+/// seek (or an empty non-local playback buffer) backs off to [`playback::PAUSED_SEEK_POLL`];
+/// `seek_done` wakes its windows immediately once AVFoundation finishes the seek.
+pub(super) fn due(shared: &Shared) -> Option<Instant> {
+    let (playing, failed, waiting_seek) = {
+        let c = lock(&shared.ctl);
+        (c.playing(), c.failed(), c.is_seeking_stage())
+    };
+    if playing || failed || !waiting_seek {
+        return None;
+    }
+    let native = shared.native.try_lock().ok()?;
+    let p = native.player.as_ref()?;
+    let has_pending = p.pending_seek.is_some();
+    let empty = !p.is_local
+        && !has_pending
+        && MainThreadMarker::new().is_some()
+        && p.objects.as_ref().is_some_and(port::buffer_empty);
+    playback::paused_seek_due(p.is_local, has_pending, empty, rune_core::time::now())
 }
 
 /// Poster requests and parking, shared by video pulls and audio drives. Returns whether the

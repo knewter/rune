@@ -450,7 +450,7 @@ fn grid_px(v_pt: f32, scale: f32) -> f32 {
 /// to the runtime's `paint/build.rs` + `pixel_snap` edge snapper at rest (`snap_weight = 1.0`)
 /// or while easing.
 #[inline]
-fn snap_box_axis(v_pt: f32, scale: f32, snap_weight: f32) -> (f32, f32) {
+pub(crate) fn snap_box_axis(v_pt: f32, scale: f32, snap_weight: f32) -> (f32, f32) {
     let raw = v_pt * scale;
     let u = if snap_weight.is_nan() { 0.0 } else { snap_weight.clamp(0.0, 1.0) };
     if u <= 0.0 {
@@ -578,13 +578,29 @@ fn axis_fraction(p: f32, start: f32, len: f32, end: f32) -> f32 {
 }
 
 /// The image's rect in device pixels inside `node` ([x, y, w, h]); it may overflow the node, which
-/// then crops it. `unscaled` draws one texel per device pixel and ignores `fit`.
+/// then crops it. `unscaled` draws one texel per device pixel and ignores `fit`. Returns an empty
+/// finite rect (`[node[0], node[1], 0.0, 0.0]`, or `[0.0; 4]` when the node origin is non-finite)
+/// when `source` has a zero side, `node` is non-positive or non-finite, or scaling overflows.
 pub fn image_rect(node: [f32; 4], source: [u32; 2], fit: SurfaceFit, place: SurfacePlace) -> [f32; 4] {
+    let [nx, ny, nw, nh] = node;
+    if !nx.is_finite() || !ny.is_finite() {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
+    let empty = [nx, ny, 0.0, 0.0];
+    if source[0] == 0
+        || source[1] == 0
+        || !nw.is_finite()
+        || !nh.is_finite()
+        || nw <= 0.0
+        || nh <= 0.0
+    {
+        return empty;
+    }
     let (sw, sh) = (source[0] as f32, source[1] as f32);
     let scale = if place.unscaled {
         1.0
     } else {
-        let (a, b) = (node[2] / sw, node[3] / sh);
+        let (a, b) = (nw / sw, nh / sh);
         match fit {
             SurfaceFit::Fit => a.min(b),
             SurfaceFit::Fill => a.max(b),
@@ -592,12 +608,20 @@ pub fn image_rect(node: [f32; 4], source: [u32; 2], fit: SurfaceFit, place: Surf
             SurfaceFit::Stretch => return node,
         }
     };
+    if !(scale > 0.0 && scale.is_finite()) {
+        return empty;
+    }
     let [kx, ky] = place.share();
     let (w, h) = (sw * scale, sh * scale);
-    let x = node[0] + (node[2] - w) * kx;
-    let y = node[1] + (node[3] - h) * ky;
+    let x = nx + (nw - w) * kx;
+    let y = ny + (nh - h) * ky;
     // At unit scale favour sharp shared text over a subpixel translation of its image.
-    if (scale - 1.0).abs() < 1e-6 { [x.round(), y.round(), w, h] } else { [x, y, w, h] }
+    let rect = if (scale - 1.0).abs() < 1e-6 { [x.round(), y.round(), w, h] } else { [x, y, w, h] };
+    if rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0 {
+        rect
+    } else {
+        empty
+    }
 }
 
 mod surface;

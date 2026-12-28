@@ -219,6 +219,8 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         self.prune_versioned_shape_slots();
         #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
         self.prune_direct_fill_slots();
+        #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+        self.prune_live_text_slots();
         self.finish_versioned_shape_frame();
         if !self.paint.is_snapshot()
             && self.paint.tracks_native_materials()
@@ -239,13 +241,14 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         let skip_interaction = !hit_changed && was_built && !self.needs_build_interaction();
         let track_link = !skip_interaction && !self.paint.is_snapshot() && self.pointer.pos.is_some();
         let prev_link = track_link.then(|| self.hovered_link()).flatten();
+        let prev_span_hover = track_link.then(|| self.hovered_span_hover()).flatten();
         let queued = self.frame.queue.len();
         let held = if skip_interaction {
             None
         } else {
             self.pointer.pos.map(|(x, y)| self.refresh_hover_for_build(x, y))
         };
-        let link_changed = track_link && self.hovered_link() != prev_link;
+        let link_changed = track_link && (self.hovered_link() != prev_link || self.hovered_span_hover() != prev_span_hover);
         if link_changed {
             // Link hover paint reads `pointer.hovered` during the walk above; when hover refresh
             // flips the hovered link without an `on_link_hover` handler or hover-group track,

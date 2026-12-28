@@ -249,6 +249,11 @@ impl Entry {
     /// # Safety
     /// Loading the system Vulkan loader shared library must be sound in this process.
     pub unsafe fn load() -> core::result::Result<Self, String> {
+        // Keep `libvulkan` mapped on Linux so `dlclose` cannot unmap loader/ICD code ahead of
+        // process-exit `atexit` or TLS destructors (matching direct-driver loading).
+        #[cfg(target_os = "linux")]
+        let flags = libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NODELETE;
+        #[cfg(not(target_os = "linux"))]
         let flags = libc::RTLD_NOW | libc::RTLD_LOCAL;
         // SAFETY: standard system Vulkan loader library names.
         let lib = unsafe { DynLib::open(c"libvulkan.so.1", flags) }
@@ -291,6 +296,29 @@ impl Entry {
                 >(create_inst_p)
             },
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_raw_for_test(
+        lib: Arc<DynLib>,
+        get_instance_proc_addr: PFN_vkGetInstanceProcAddr,
+        enumerate_instance_extension_properties: PFN_vkEnumerateInstanceExtensionProperties,
+        create_instance: unsafe extern "system" fn(*const InstanceCreateInfo, *const c_void, *mut InstanceHandle) -> Result,
+    ) -> Self {
+        Self {
+            _lib: lib,
+            get_instance_proc_addr,
+            enumerate_instance_version: None,
+            enumerate_instance_extension_properties,
+            create_instance,
+        }
+    }
+
+    /// Returns the loader's resolved `vkGetInstanceProcAddr` entry point.
+    #[inline]
+    #[must_use]
+    pub const fn get_instance_proc_addr(&self) -> PFN_vkGetInstanceProcAddr {
+        self.get_instance_proc_addr
     }
 
     /// Queries the loader's Vulkan instance API version (`Ok(None)` on Vulkan 1.0 loaders).

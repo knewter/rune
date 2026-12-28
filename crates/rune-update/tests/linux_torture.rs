@@ -122,7 +122,7 @@ fn spawn_exe_sleeper(exe: &Path, ms: u64) -> Child {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    c.spawn().unwrap()
+    support::retry_on_text_busy(|| c.spawn()).unwrap()
 }
 
 fn wait_timing(updates: &Path, timeout: Duration) -> rune_json::Value {
@@ -140,7 +140,7 @@ fn wait_timing(updates: &Path, timeout: Duration) -> rune_json::Value {
 }
 
 fn ver_of(bin: &Path) -> String {
-    let out = Command::new(bin).arg("--version").output().unwrap();
+    let out = support::retry_on_text_busy(|| Command::new(bin).arg("--version").output()).unwrap();
     assert!(out.status.success());
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
@@ -277,12 +277,14 @@ fn linux_overlapped_mgr_unpacked_swap_zero_leaks() {
         receipt::read_installed_receipt(&r.updates).unwrap().version,
         "2.0.0"
     );
-    // Blocker 2: default platform() never silently lies UpToDate when no feed is configured.
+    // Default `platform()` / `make_platform()` without a feed returns `None` consistently across
+    // OSes instead of returning a half-wired backend that errors or silently lies UpToDate.
     let pcfg = test_cfg("rune-app", "2.0.0")
         .updater
         .with_updates_dir(&r.updates);
-    let plat = rune_update::linux::platform(&r.dest.join("bin/rune-app"), &pcfg).unwrap();
-    assert!(plat.check().is_err());
+    let installed_exe = r.dest.join("bin/rune-app");
+    assert!(rune_update::linux::platform(&installed_exe, &pcfg).is_none());
+    assert!(rune_update::platform::make_platform(&installed_exe, &pcfg).is_none());
     fs::remove_dir_all(&sb).ok();
 }
 
@@ -446,7 +448,7 @@ fn linux_parent_ctrl_pipe_early_drop_completes_rollback_cleanly() {
             Ok(())
         });
     }
-    let mut sup = cmd.spawn().unwrap();
+    let mut sup = support::retry_on_text_busy(|| cmd.spawn()).unwrap();
     // SAFETY: closing ctrl_w then ctrl_r signals POLLHUP to supervisor.
     unsafe {
         libc::close(ctrl_w);

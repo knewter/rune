@@ -8,13 +8,15 @@
 
 mod dmabuf;
 mod element;
+#[cfg(test)]
+mod seek_pts_tests;
 
 pub(crate) use element::GstElementRef;
 
 use super::abi::{
-    GError, GST_MAP_READ, GST_MESSAGE_ASYNC_DONE, GST_MESSAGE_DURATION_CHANGED, GST_MESSAGE_EOS,
-    GST_MESSAGE_ERROR, GST_STREAM_TYPE_AUDIO, GstApi, GstBuffer, GstMapInfo, GstMessage,
-    take_gerror,
+    GError, GST_MAP_READ, GST_MESSAGE_ASYNC_DONE, GST_MESSAGE_DURATION_CHANGED,
+    GST_MESSAGE_ELEMENT, GST_MESSAGE_EOS, GST_MESSAGE_ERROR, GST_STREAM_TYPE_AUDIO, GstApi,
+    GstBuffer, GstMapInfo, GstMessage, take_gerror,
 };
 use super::caps::{
     DmabufFallbackAction, DrmFormatCaps, GstPixelFormat, NegotiatedCaps, PlaneLayout,
@@ -23,8 +25,10 @@ use super::caps::{
 };
 use super::lifecycle::DmabufLifecycle;
 use crate::frame::plane_pool::{PlaneBufferPool, PooledByteFrame};
-use super::state::{DecodedFrame, format_gst_error, gst_ns_to_secs, is_gst_not_negotiated};
-use crate::native_surface::ByteFrame;
+use super::diagnostics::{format_gst_error_with_missing, record_missing_plugin};
+use super::state::{DecodedFrame, gst_ns_to_secs, is_gst_not_negotiated};
+use crate::native_surface::{ByteFrame, MappedByteFrame, MappedBytes};
+use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr;
 use std::sync::Arc;
@@ -44,6 +48,7 @@ pub(crate) enum BusEvent {
 pub(crate) struct GstBusRef {
     api: GstApi,
     ptr: *mut c_void,
+    missing_plugins: RefCell<Vec<String>>,
 }
 
 // SAFETY: `GstBus` is thread-safe and refcounted; each bus handle lives on one worker thread.
@@ -115,13 +120,59 @@ impl GstBusRef {
                     Some(s)
                 };
                 let not_negotiated = is_gst_not_negotiated(&message, debug_str.as_deref());
+                let missing = self.missing_plugins.borrow();
                 BusEvent::Error {
-                    message: format_gst_error(&message, debug_str.as_deref()),
+                    message: format_gst_error_with_missing(
+                        &message,
+                        debug_str.as_deref(),
+                        &missing,
+                    ),
                     not_negotiated,
                 }
             }
+            GST_MESSAGE_ELEMENT => {
+                self.note_missing_plugin(msg);
+                BusEvent::Other
+            }
             other => self.parse_extended(msg, other),
         }
+    }
+
+    fn note_missing_plugin(&self, msg: *mut c_void) {
+        let (Some(get_structure), Some(get_name)) =
+            (self.api.gst_message_get_structure, self.api.gst_structure_get_name)
+        else {
+            return;
+        };
+        // SAFETY: `msg` is a live `GstMessage*`; the returned `GstStructure*` is borrowed from it.
+        let st = unsafe { get_structure(msg) };
+        if st.is_null() {
+            return;
+        }
+        // SAFETY: `st` is a non-null `GstStructure*`; returned name is interned (transfer-none).
+        let st_name = unsafe { get_name(st) };
+        // SAFETY: `st_name` is checked non-null before reading.
+        if st_name.is_null() || unsafe { CStr::from_ptr(st_name) }.to_bytes() != b"missing-plugin" {
+            return;
+        }
+        let field = |key: &CStr| {
+            // SAFETY: `st` is a live `GstStructure*`; `gst_structure_get_string` returns NULL when
+            // the field is absent or not a string, and otherwise a borrowed NUL-terminated string.
+            let p = unsafe { (self.api.gst_structure_get_string)(st, key.as_ptr()) };
+            (!p.is_null()).then(|| {
+                // SAFETY: `p` is non-null and valid for the lifetime of `msg`.
+                unsafe { CStr::from_ptr(p) }.to_string_lossy()
+            })
+        };
+        let name = field(c"name");
+        let detail = field(c"detail");
+        let kind = field(c"type");
+        record_missing_plugin(
+            &mut self.missing_plugins.borrow_mut(),
+            name.as_deref(),
+            detail.as_deref(),
+            kind.as_deref(),
+        );
     }
 
     fn parse_extended(&self, msg: *mut c_void, msg_type: c_int) -> BusEvent {
@@ -235,6 +286,41 @@ enum ParsedSampleCaps {
     DowngradeDmabufAndSkip,
 }
 
+/// Tolerance matching a clipped GStreamer buffer's `pts` to the requested accurate-seek target,
+/// covering nanosecond and container-timescale rounding.
+const SEEK_CLIP_MATCH_TOLERANCE_SECS: f64 = 1e-3;
+
+/// Recovers a constant-frame-rate video frame's unclipped start timestamp after a GStreamer
+/// `GST_SEEK_FLAG_ACCURATE` seek.
+///
+/// GStreamer clips the first buffer crossing the seek segment start so `pts` advances to the seek
+/// target and `duration` shrinks to preserve the frame's true end (`pts + duration`). When a
+/// buffer matches `seek_target` and has a strictly shorter positive duration than the negotiated
+/// nominal `frame_duration`, the frame's own start is `(pts + duration) - frame_duration`, clamped
+/// to `>= 0.0`. Variable-frame-rate streams (`frame_duration == None`), unclipped buffers, and
+/// buffers away from `seek_target` are returned unchanged.
+pub(super) fn unclip_seek_pts(
+    pts: Option<f64>,
+    duration: Option<f64>,
+    frame_duration: Option<f64>,
+    seek_target: Option<f64>,
+) -> Option<f64> {
+    let pts = pts?;
+    let (Some(dur), Some(step), Some(target)) = (duration, frame_duration, seek_target) else {
+        return Some(pts);
+    };
+    if !pts.is_finite() || !dur.is_finite() || !step.is_finite() || !target.is_finite() {
+        return Some(pts);
+    }
+    if dur <= 0.0 || step <= 0.0 || dur >= step - 1e-6 {
+        return Some(pts);
+    }
+    if (pts - target).abs() > SEEK_CLIP_MATCH_TOLERANCE_SECS {
+        return Some(pts);
+    }
+    Some(((pts + dur) - step).max(0.0))
+}
+
 impl GstSampleRef {
     /// Extracts the decoded video frame as a zero-copy `Dmabuf` when the sample carries valid
     /// dmabuf planes matching `allowed_formats`, retaining `self` inside `Dmabuf::on_read` via
@@ -248,6 +334,7 @@ impl GstSampleRef {
         allowed_formats: &[(u32, u64)],
         lifecycle: &Arc<DmabufLifecycle<Self>>,
         plane_pool: &PlaneBufferPool,
+        seek_target: Option<f64>,
     ) -> Result<SampleUnpack, String> {
         let (caps_ptr, buf_ptr) = self.caps_and_buffer()?;
         let ParsedSampleCaps::Ready { caps, drm, has_dmabuf, format_name } =
@@ -256,7 +343,11 @@ impl GstSampleRef {
             return Ok(SampleUnpack::DowngradeDmabufAndSkip);
         };
         // SAFETY: `buf_ptr` is a live `GstBuffer*` matching GStreamer 1.0's public struct layout.
-        let pts = gst_ns_to_secs(unsafe { (*buf_ptr.cast::<GstBuffer>()).pts });
+        let (raw_pts, raw_dur) = unsafe {
+            let buf = &*buf_ptr.cast::<GstBuffer>();
+            (buf.pts, buf.duration)
+        };
+        let pts = unclip_seek_pts(gst_ns_to_secs(raw_pts), gst_ns_to_secs(raw_dur), caps.frame_duration, seek_target);
 
         if let Some(drm) = drm
             && !allowed_formats.is_empty()
@@ -275,19 +366,27 @@ impl GstSampleRef {
             return Ok(SampleUnpack::DowngradeDmabufAndSkip);
         }
 
-        let frame = unpack_mapped_bytes_pooled(self.api, buf_ptr, &caps, plane_pool)?;
-        Ok(SampleUnpack::Frame { frame: DecodedFrame::PooledBytes(frame), caps, pts })
+        let frame = if !has_dmabuf {
+            unpack_sample_zero_copy_or_pooled(self, buf_ptr, &caps, plane_pool)?
+        } else {
+            DecodedFrame::PooledBytes(unpack_mapped_bytes_pooled(self.api, buf_ptr, &caps, plane_pool)?)
+        };
+        Ok(SampleUnpack::Frame { frame, caps, pts })
     }
 
     /// Extracts the decoded video frame into CPU system memory (`ByteFrame`), used by headless
     /// `StillDecoder`.
-    pub(super) fn unpack(&self) -> Result<(ByteFrame, NegotiatedCaps, Option<f64>), String> {
+    pub(super) fn unpack(&self, seek_target: Option<f64>) -> Result<(ByteFrame, NegotiatedCaps, Option<f64>), String> {
         let (caps_ptr, buf_ptr) = self.caps_and_buffer()?;
         let ParsedSampleCaps::Ready { caps, .. } = parse_caps(self.api, caps_ptr)? else {
             return Err("unexpected DMA_DRM caps on headless CPU decoder".into());
         };
         // SAFETY: `buf_ptr` is a live `GstBuffer*` matching GStreamer 1.0's public struct layout.
-        let pts = gst_ns_to_secs(unsafe { (*buf_ptr.cast::<GstBuffer>()).pts });
+        let (raw_pts, raw_dur) = unsafe {
+            let buf = &*buf_ptr.cast::<GstBuffer>();
+            (buf.pts, buf.duration)
+        };
+        let pts = unclip_seek_pts(gst_ns_to_secs(raw_pts), gst_ns_to_secs(raw_dur), caps.frame_duration, seek_target);
         let frame = unpack_mapped_bytes(self.api, buf_ptr, &caps)?;
         Ok((frame, caps, pts))
     }
@@ -343,6 +442,77 @@ fn with_mapped_bytes<T>(
     let data = unsafe { std::slice::from_raw_parts(guard.info.data, guard.info.size) };
     let (planes, n_planes) = read_plane_layouts(api, buf_ptr, caps, data.len())?;
     f(data, &planes[..n_planes])
+}
+
+/// Read-mapped `GstBuffer` paired with its owning [`GstSampleRef`] so `NativeSurface` can upload
+/// plane rows directly into GPU staging memory without an intermediate CPU copy on the worker.
+///
+/// `Drop` unmaps `buf` before `_sample` drops and returns the buffer to its upstream
+/// `GstBufferPool`.
+struct MappedGstSample {
+    api: GstApi,
+    buf: *mut c_void,
+    info: GstMapInfo,
+    _sample: GstSampleRef,
+}
+
+// SAFETY: `GstSample` and `GstBuffer` are atomically refcounted `GstMiniObject`s, and
+// `gst_buffer_unmap` / `gst_mini_object_unref` are safe to call from any thread.
+unsafe impl Send for MappedGstSample {}
+
+// SAFETY: `GST_MAP_READ` locks the underlying `GstMemory` read-only for the lifetime of the map,
+// so `info.data..info.data + info.size` is immutable until `Drop` calls `gst_buffer_unmap`.
+unsafe impl Sync for MappedGstSample {}
+
+impl Drop for MappedGstSample {
+    fn drop(&mut self) {
+        // SAFETY: `self.buf` was mapped into `self.info` via `gst_buffer_map` and remains alive
+        // because `self._sample` is dropped after `Drop::drop` returns.
+        unsafe { (self.api.gst_buffer_unmap)(self.buf, &mut self.info) };
+    }
+}
+
+impl MappedBytes for MappedGstSample {
+    fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `info.data` is verified non-null and valid for `info.size` immutable bytes until
+        // `self` drops and unmaps `self.buf`.
+        unsafe { std::slice::from_raw_parts(self.info.data, self.info.size) }
+    }
+}
+
+fn unpack_sample_zero_copy_or_pooled(
+    sample: GstSampleRef,
+    buf_ptr: *mut c_void,
+    caps: &NegotiatedCaps,
+    pool: &PlaneBufferPool,
+) -> Result<DecodedFrame, String> {
+    let api = sample.api;
+    let mut map_info = GstMapInfo::zeroed();
+    // SAFETY: `buf_ptr` is a live `GstBuffer*` owned by `sample` and `map_info` is zeroed.
+    if unsafe { (api.gst_buffer_map)(buf_ptr, &mut map_info, GST_MAP_READ) } == 0 {
+        return Err("failed to map GStreamer video buffer for reading".into());
+    }
+    let mapped = MappedGstSample { api, buf: buf_ptr, info: map_info, _sample: sample };
+    if mapped.info.data.is_null() || mapped.info.size == 0 {
+        return Err("mapped GStreamer video buffer is empty".into());
+    }
+    let (planes, n_planes) = read_plane_layouts(api, buf_ptr, caps, mapped.info.size)?;
+    if let Some((format, mapped_planes)) =
+        super::mapped::mapped_frame_spec(caps, mapped.info.size, &planes[..n_planes])?
+    {
+        let frame = MappedByteFrame::new(
+            caps.width,
+            caps.height,
+            format,
+            caps.color,
+            mapped_planes,
+            Arc::new(mapped),
+        )?;
+        pool.on_external_frame();
+        return Ok(DecodedFrame::MappedBytes(frame));
+    }
+    let pooled = unpack_video_frame_pooled(caps, mapped.as_bytes(), &planes[..n_planes], pool)?;
+    Ok(DecodedFrame::PooledBytes(pooled))
 }
 
 fn unpack_mapped_bytes(

@@ -333,15 +333,15 @@ fn nested_plural_and_selectordinal_quote_hash_with_braces() {
         "x"
     );
 
-    assert!(matches!(super::parse_block_header("{n, plural, other {#}}", 0), Some((super::BlockKind::Plural, _))));
-    assert!(matches!(super::parse_block_header("{ n , selectordinal , other {#}}", 0), Some((super::BlockKind::SelectOrdinal, _))));
-    assert!(matches!(super::parse_block_header("{café, plural, other {#}}", 0), Some((super::BlockKind::Plural, _))));
-    assert!(matches!(super::parse_block_header("{n, select, other {x}}", 0), Some((super::BlockKind::Select, _))));
-    assert!(super::parse_block_header("{{n, plural, other {#}}}", 0).is_none());
-    assert!(super::parse_block_header("{, plural, other {#}}", 0).is_none());
-    assert!(super::parse_block_header("{n, plural}", 0).is_none());
-    assert!(super::parse_block_header("plain", 0).is_none());
-    assert!(super::parse_block_header("{", 1).is_none());
+    assert!(matches!(super::brace::parse_block_header("{n, plural, other {#}}", 0), Some((super::BlockKind::Plural, _))));
+    assert!(matches!(super::brace::parse_block_header("{ n , selectordinal , other {#}}", 0), Some((super::BlockKind::SelectOrdinal, _))));
+    assert!(matches!(super::brace::parse_block_header("{café, plural, other {#}}", 0), Some((super::BlockKind::Plural, _))));
+    assert!(matches!(super::brace::parse_block_header("{n, select, other {x}}", 0), Some((super::BlockKind::Select, _))));
+    assert!(super::brace::parse_block_header("{{n, plural, other {#}}}", 0).is_none());
+    assert!(super::brace::parse_block_header("{, plural, other {#}}", 0).is_none());
+    assert!(super::brace::parse_block_header("{n, plural}", 0).is_none());
+    assert!(super::brace::parse_block_header("plain", 0).is_none());
+    assert!(super::brace::parse_block_header("{", 1).is_none());
     assert_eq!(super::find_matching_branch_brace(" other {x, select, a {'#}}", 7, true), Some(25));
     assert_eq!(super::find_matching_brace("{'#}", 0, true), Some(3));
     assert!(super::find_matching_brace("{", usize::MAX, false).is_none());
@@ -480,4 +480,26 @@ fn large_offset_plural_and_decimal_ordinal_reduction() {
     for bad in ["", " ", "-", "+", ".", ".0", "1.", "1.5", "1e2", "1.0E3", "12a", "--1", "1.0.0"] {
         assert_eq!(super::reduce_integral_decimal_for_ordinal(bad), None, "bad={bad:?}");
     }
+}
+
+#[test]
+fn unclosed_braces_do_not_rescan_quadratically() {
+    let mut tpl = "{".repeat(20_000);
+    tpl.push('}');
+    assert_eq!(crate::render(&tpl, &[]), tpl);
+    assert_eq!(crate::render("{{a} {{b}} {{}}{{c}}", &[("b", &"B"), ("c", &"C")]), "{{a} B {{}}C");
+
+    let fmt = LocaleFormats::new("en");
+    let unclosed = "{a,select,x{".repeat(4_000);
+    assert_eq!(fmt.format_icu(&unclosed, &[]), unclosed);
+
+    let with_tail = format!("{unclosed}{{name}}");
+    let expected = format!("{unclosed}Ada");
+    assert_eq!(fmt.format_icu(&with_tail, &[("name", Arg::Text("Ada"))]), expected);
+
+    let with_single_close = format!("{unclosed}}}");
+    assert_eq!(fmt.format_icu(&with_single_close, &[]), with_single_close);
+
+    let many_open = format!("{}}}", "{".repeat(20_000));
+    assert_eq!(fmt.format_icu(&many_open, &[]), many_open);
 }

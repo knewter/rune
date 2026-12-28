@@ -138,7 +138,8 @@ pub(super) fn resolve_stable_primary_face(
             return std::ops::ControlFlow::Continue(());
         };
         let (blob_id, face_index) = (face.blob().id(), face.index());
-        let covers_printable_ascii = crate::layout::shape::printable_ascii_fully_covered_rune(blob_id, face_index, &charmap);
+        let covers_printable_ascii = !face.has_unicode_ranges()
+            && crate::layout::shape::printable_ascii_fully_covered_rune(blob_id, face_index, &charmap);
         let synthesis = crate::fonts::collection::matching::compute_synthesis(face, attrs);
         std::ops::ControlFlow::Break(PrimaryFace { blob_id, face_index, synthesis, covers_printable_ascii })
     }) {
@@ -203,6 +204,7 @@ pub(super) fn is_paragraph_base_clean(layout: &BrokenParagraph, words: &str, pri
     if ascii_fast {
         return true;
     }
+    if crate::fonts::WEB_PLATFORM_TEXT { return false; }
     let Some((blob, index)) = non_ascii_font else { return false };
     let Ok(face) = rune_font::FontRef::from_index(blob.as_ref(), index) else { return false };
     let Ok(charmap) = face.cmap() else { return false };
@@ -532,6 +534,7 @@ impl TextSystem {
                     element_features: spec.element_features,
                     mono_tab_columns: spec.mono_tab_columns,
                     line_height_mode: spec.line_height_mode,
+                    word_break: spec.word_break, word_spacing: spec.word_spacing, font_width: spec.font_width, font_synthesis: spec.font_synthesis,
                     wrap_anywhere: spec.wrap_anywhere,
                     pretty: para_pretty,
                     dir: para_dir, language: spec.language,

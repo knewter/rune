@@ -14,7 +14,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn active_key_layer(&self) -> Option<usize> {
         let ok = |i: usize| self.allowed(i) && !self.subtree_exiting(i) && !self.subtree_unmounted(i);
         if let Some(indices) = self.tree.fresh_input_indices() {
-            return indices.key_layers.iter().rev().copied().find(|&i| ok(i));
+            return indices.key_layers.iter().copied().filter(|&i| ok(i)).max_by(|&a, &b| cmp_preorder(&self.tree, a, b));
         }
         self.tree.walk_nodes_rev().find_map(|(i, n)| {
             (n.handlers
@@ -140,7 +140,7 @@ impl RuntimeCore {
                 if self.is_node_local_only(j) { tx.local_only = true; }
                 took = true;
                 break;
-            }
+            } else if tx.cold().is_some_and(|c| c.defer_to_menu) { break; }
         }
         tx.key_on_focused = prev_on_focused;
         took
@@ -190,7 +190,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn press_default_button_in(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
         let ok = |i: usize| self.reachable(i) && !self.node_press_disabled(i) && layer_scope.is_none_or(|l| self.node_inside_layer(i, l));
         let found = match self.tree.fresh_input_indices() {
-            Some(indices) => indices.default_buttons.iter().rev().copied().find(|&i| ok(i)),
+            Some(indices) => indices.default_buttons.iter().copied().filter(|&i| ok(i)).max_by(|&a, &b| cmp_preorder(&self.tree, a, b)),
             None => self.tree.walk_nodes_rev().find_map(|(i, n)| {
                 (n.focus.default && n.handlers.on_press.is_some() && ok(i)).then_some(i)
             }),
@@ -217,7 +217,13 @@ impl RuntimeCore {
         };
         let order = self.paint.layer_paint_order();
         let order_pos = |i: usize| -> usize {
-            if order.is_empty() { i } else { order.iter().position(|&idx| idx as usize == i).unwrap_or(i) }
+            if order.is_empty() {
+                0
+            } else {
+                order.iter().position(|&idx| idx as usize == i)
+                    .or_else(|| self.tree.walk_nodes().position(|(j, _)| j == i))
+                    .unwrap_or(0)
+            }
         };
         let mut best: Option<(usize, i32, bool, Option<usize>)> = None;
         let mut consider = |i: usize| {
@@ -230,7 +236,8 @@ impl RuntimeCore {
                 Some((bi, br, be, bpos)) if rank == br => {
                     let bp = bpos.unwrap_or_else(|| order_pos(bi));
                     let pos = order_pos(i);
-                    best = Some(if pos > bp { (i, rank, explicit.is_some(), Some(pos)) } else { (bi, br, be, Some(bp)) });
+                    let beats = pos.cmp(&bp).then_with(|| cmp_preorder(&self.tree, i, bi)).is_gt();
+                    best = Some(if beats { (i, rank, explicit.is_some(), Some(pos)) } else { (bi, br, be, Some(bp)) });
                 }
                 Some((_, br, _, _)) if rank < br => {}
                 _ => best = Some((i, rank, explicit.is_some(), None)),
@@ -267,7 +274,7 @@ impl RuntimeCore {
     }
 
     /// Whether `cb_tx` asks to scroll (or halt) any ancestor scroll viewport of `target`.
-    fn scroll_overrides_target(&self, cb_tx: &Tx, target: usize) -> bool {
+    pub(crate) fn scroll_overrides_target(&self, cb_tx: &Tx, target: usize) -> bool {
         let Some(cold) = cb_tx.cold() else { return false };
         if !cold.scrolls() { return false; }
         let hits_ancestor_viewport = |selector: &str| {
@@ -365,11 +372,11 @@ impl RuntimeCore {
                 };
             let scrolled_viewport = self.scroll_overrides_target(&cb_tx, target);
             if !reveal_caret && !redirected && !scrolled_viewport {
-                tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::focused(path.to_string()));
+                tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::for_focus(None, path.to_string()));
             }
             merge(tx, cb_tx);
         } else if !reveal_caret {
-            tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::focused(path.to_string()));
+            tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::for_focus(None, path.to_string()));
         }
         (changed, cb_changed)
     }
@@ -611,9 +618,11 @@ impl RuntimeCore {
                         (Some(pos), _) if backward => (pos + items.len() - 1) % items.len(),
                         (Some(pos), _) => (pos + 1) % items.len(),
                     })
-                } else if let Key::Text(t) = &ev.key && TYPE_SELECT_ROLES.contains(&self.tree.node(g).role()) && !t.trim().is_empty() {
+                } else if let Key::Text(t) = &ev.key && TYPE_SELECT_ROLES.contains(&self.tree.node(g).role()) && (!t.trim().is_empty() || (t == " " && self.kbd.type_select.is_active(self.now_clock()))) {
                     let now = self.now_clock();
-                    self.kbd.type_select(&self.tree, &items, pos, t, now)
+                    let hit = self.kbd.type_select(&self.tree, &items, pos, t, now);
+                    if hit.is_none() && t == " " { tx.local_only = true; return Local; }
+                    hit
                 } else { None };
                 if let Some(next) = next {
                     let target = items[next];

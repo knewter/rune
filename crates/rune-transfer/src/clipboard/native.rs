@@ -8,11 +8,14 @@ mod direct;
 mod linux;
 
 pub use direct::{
-    clipboard_available_formats, clipboard_read_format, clipboard_read_primary,
-    clipboard_read_primary_format, clipboard_write_formats,
+    clipboard_available_formats, clipboard_clear_offer_if, clipboard_read_find,
+    clipboard_read_format, clipboard_read_primary, clipboard_read_primary_format,
+    clipboard_write_find, clipboard_write_formats, clipboard_write_formats_with_token,
 };
 #[doc(hidden)]
-pub use direct::try_write_wayland_focused;
+pub use direct::{clear_wayland_focused_offer, try_write_wayland_focused};
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+use direct::reset_focused_offer_token;
 
 /// Host hooks for the Linux primary-selection worker (owned by `rune`).
 #[cfg(target_os = "linux")]
@@ -66,6 +69,16 @@ impl PrimaryBoard {
             #[cfg(feature = "x11")]
             PrimaryBoardInner::X11(x11) => {
                 x11.write_primary_text(text).ok();
+            }
+        }
+    }
+
+    pub fn write_offer(&mut self, offer: &ClipboardOffer) {
+        match &mut self.inner {
+            PrimaryBoardInner::Wayland(wl) => wl.write_primary_offer(offer),
+            #[cfg(feature = "x11")]
+            PrimaryBoardInner::X11(x11) => {
+                x11.write_primary_offer(offer).ok();
             }
         }
     }
@@ -213,6 +226,13 @@ pub fn clear_secret_now() {
     if let Some(slot) = WORKER.get() { slot.send_if_running(Request::Clear(None)); }
 }
 
+pub(super) fn save_targets(timeout: Duration) -> ClipboardHandoffOutcome {
+    match WORKER.get() {
+        Some(slot) => slot.save_targets(timeout),
+        None => ClipboardHandoffOutcome::Skipped,
+    }
+}
+
 #[doc(hidden)]
 pub fn shutdown() {
     if let Some(slot) = WORKER.get() { slot.shutdown(); }
@@ -263,6 +283,19 @@ impl Backend for MacBoard {
 
     fn read_format(&mut self, mime: &str) -> Option<Vec<u8>> {
         general_pasteboard().and_then(|pb| macos::read_format(&pb, mime))
+    }
+
+    fn find_text(&mut self) -> Option<String> {
+        find_pasteboard()
+            .and_then(|pb| macos::read_text(&pb))
+            .map(|z| z.as_str().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn write_find_text(&mut self, text: &str) {
+        if let Some(pb) = find_pasteboard() {
+            macos::write_text(&pb, text, false).ok();
+        }
     }
 
     fn revision(&self) -> Option<u64> {
@@ -451,6 +484,18 @@ pub(super) fn general_pasteboard() -> Option<rune_objc::Retained<rune_objc::app_
     let raw: *mut NSPasteboard = unsafe { msg_send![class!(NSPasteboard), generalPasteboard] };
     // SAFETY: `raw` is null or a valid `NSPasteboard` instance; retain for owned return.
     unsafe { Retained::retain_raw(raw) }
+}
+
+/// The shared macOS Find pasteboard (`NSPasteboardNameFind`), or `None` without a window server
+/// session.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub(super) fn find_pasteboard() -> Option<rune_objc::Retained<rune_objc::app_kit::NSPasteboard>> {
+    use rune_objc::NSString;
+    use rune_objc::app_kit::{NSPasteboard, NSPasteboardNameFind};
+    // SAFETY: `NSPasteboardNameFind` is an immutable AppKit `NSString *` static.
+    let name = unsafe { NSString::retain_ptr(NSPasteboardNameFind) }?;
+    NSPasteboard::with_name(&name)
 }
 
 #[allow(unsafe_code)]

@@ -99,7 +99,7 @@ impl RuntimeCore {
                 && j != i && self.tree.contains_descendant(i, j)
         };
         if let Some(indices) = self.tree.fresh_input_indices() {
-            let start = if indices.preorder { indices.inputs.partition_point(|&j| j <= i) } else { 0 };
+            let start = if indices.preorder && !self.tree.has_exiting() { indices.inputs.partition_point(|&j| j <= i) } else { 0 };
             let mut inputs = indices.inputs[start..].iter().copied().filter(|&j| matches(j));
             let first = inputs.next()?;
             return inputs.next().is_none().then_some(first);
@@ -381,9 +381,8 @@ impl RuntimeCore {
             self.refresh_hover(x, y);
         }
         self.secondary_region_down(x, y, self.pointer.secondary_held() || secondary_drag);
-        if let Some(control) = i.and_then(|i| self.secondary_focus_control(i)) {
-            self.frame.queue.push(Action::FocusControl(control));
-        }
+        if let Some(control) = i.and_then(|i| self.secondary_focus_control(i)) { self.frame.queue.push(Action::FocusControl(control)); }
+        self.queue_press_within(crate::PointerButton::Secondary, x, y, None, activation);
     }
 
     fn count_secondary_press(

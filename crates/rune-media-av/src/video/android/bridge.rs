@@ -53,6 +53,42 @@ pub struct AndroidDecodedFrame {
     pub pixels: AndroidFramePixels,
 }
 
+/// Bit shift and 2-bit mask for the audio-focus state packed into
+/// `RuneMediaPlayer.getStatusLongs()[0]`.
+pub const STATUS_FOCUS_SHIFT: u32 = 5;
+pub const STATUS_FOCUS_MASK: i64 = 0b11;
+/// Bit flag in `RuneMediaPlayer.getStatusLongs()[0]` indicating active playback is starved waiting
+/// for more source bytes.
+pub const STATUS_FLAG_BUFFERING: i64 = 1 << 7;
+
+/// External Android `AudioManager` focus state reported by `RuneMediaPlayer` and `RuneHlsEngine`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AndroidAudioFocusState {
+    /// Normal app-controlled playback; no pending focus-driven pause or resume.
+    #[default]
+    Active,
+    /// Native session paused due to permanent `AUDIOFOCUS_LOSS` (does not auto-resume).
+    PausedPermanent,
+    /// Native session paused due to `AUDIOFOCUS_LOSS_TRANSIENT` (auto-resumes on `AUDIOFOCUS_GAIN`
+    /// unless the app explicitly pauses or plays first).
+    PausedTransient,
+    /// Native session resumed on `AUDIOFOCUS_GAIN` after `AUDIOFOCUS_LOSS_TRANSIENT`.
+    Resumed,
+}
+
+impl AndroidAudioFocusState {
+    /// Decodes the 2-bit audio-focus field from `RuneMediaPlayer.getStatusLongs()[0]`.
+    #[inline]
+    pub const fn from_status_flags(flags: i64) -> Self {
+        match (flags >> STATUS_FOCUS_SHIFT) & STATUS_FOCUS_MASK {
+            1 => Self::PausedPermanent,
+            2 => Self::PausedTransient,
+            3 => Self::Resumed,
+            _ => Self::Active,
+        }
+    }
+}
+
 /// Snapshot of a live Android `RuneMediaPlayer` session's playback state.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AndroidSessionStatus {
@@ -67,6 +103,8 @@ pub struct AndroidSessionStatus {
     pub rotation_degrees: i32,
     pub fps: f32,
     pub has_audio: bool,
+    pub buffering: bool,
+    pub audio_focus: AndroidAudioFocusState,
 }
 
 /// Resolved media source handed to the Android JNI player bridge.
@@ -160,22 +198,29 @@ fn live_players() -> Vec<Arc<Shared>> {
 
 /// Pauses every active Android [`Player`](super::super::Player) when the hosting `Activity`
 /// enters `onStop`, releasing audio focus and halting decode work in the background.
+///
+/// Audio players that opted into [`Player::set_background_playback`](super::super::Player::set_background_playback)
+/// are left untouched so their playback state, rate, and audio focus continue under the app's
+/// foreground service.
 #[cfg(target_os = "android")]
 pub fn pause_all_android_players() {
     for shared in live_players() {
-        let should_pause = {
+        let paused = {
+            let native = lock(&shared.native);
             let mut ctl = lock(&shared.ctl);
-            if ctl.playing() {
-                super::super::phases::step(&mut ctl, super::super::phases::Event::Pause);
-                true
-            } else {
-                false
+            if !super::state::should_pause_for_background(&ctl) {
+                continue;
             }
+            let live_position_us = native.session.as_ref().and_then(|session| {
+                let pos = (ctl.live() && !ctl.is_seeking()).then(|| session.status()).and_then(
+                    |status| (status.ready && !status.seeking).then_some(status.position_us),
+                );
+                session.pause_for_background();
+                pos
+            });
+            super::state::apply_background_pause(&mut ctl, live_position_us)
         };
-        if let Some(session) = lock(&shared.native).session.as_ref() {
-            session.pause_for_background();
-        }
-        if should_pause {
+        if paused {
             shared.settle(true);
         }
     }

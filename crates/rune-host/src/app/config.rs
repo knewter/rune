@@ -212,6 +212,34 @@ impl<S: 'static> crate::App<S> {
         self
     }
 
+    /// Sets the default touch and phased-trackpad stretch, bounce, and coast laws for scroll
+    /// viewports in this app's windows (including shared secondary windows).
+    ///
+    /// Individual viewports can override this with
+    /// [`El::scroll_physics`](crate::El::scroll_physics). Unless [`Self::trackpad_momentum`] is
+    /// explicitly set to `false`, setting custom scroll physics enables phased trackpad handling
+    /// across platforms (including macOS, where
+    /// [`ScrollPhysics::host_momentum`](crate::ScrollPhysics::host_momentum) chooses whether to
+    /// follow or ignore AppKit's momentum events). Discrete mouse-wheel notch scrolling
+    /// ([`Self::wheel_glide`]) is unaffected.
+    #[inline]
+    pub fn scroll_physics(mut self, physics: impl Into<crate::SharedScrollPhysics>) -> Self {
+        set_app_scroll_physics(&mut self.runtime, physics.into());
+        self
+    }
+
+    /// Sets the default keyboard scrolling and [`Tx::scroll_page`](crate::Tx::scroll_page)
+    /// settings (arrow-key line step, page step, and optional glide curve) for this app's windows
+    /// (including shared secondary windows).
+    ///
+    /// Individual scroll viewports can override this with [`El::key_scroll`](crate::El::key_scroll),
+    /// and [`Tx::set_key_scroll`](crate::Tx::set_key_scroll) updates it while running.
+    #[inline]
+    pub fn key_scroll(mut self, spec: crate::KeyScroll) -> Self {
+        self.runtime.key_scroll = spec;
+        self
+    }
+
     /// Sets the easing curve whole mouse-wheel notches use when [`Self::wheel_glide`] is enabled
     /// for this app's window and overlays (default [`crate::WheelCurve::Chromium`]).
     ///
@@ -467,5 +495,11 @@ fn set_present_mode_fields(
     );
 }
 
+
+#[inline(never)]
+fn set_app_scroll_physics(cfg: &mut CoreConfig, physics: crate::SharedScrollPhysics) {
+    cfg.scroll_physics = Some(physics);
+    cfg.trackpad_momentum.get_or_insert(true);
+}
 
 use rune_el::popup_menu::PopupMenuRequest;

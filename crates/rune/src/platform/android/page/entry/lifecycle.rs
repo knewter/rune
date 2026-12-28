@@ -147,6 +147,7 @@ impl TypedPage {
         core.set_system_reduced_transparency(env.reduced_transparency);
         core.set_system_reduced_motion(env.reduced_motion);
         core.set_system_increased_contrast(env.increased_contrast);
+        core.set_system_screen_reader(env.screen_reader);
         core.set_system_text_scale(env.text_scale);
         if let Some(langs) = env.languages.as_deref() {
             core.sync_os_languages_with(|| langs.to_vec());
@@ -191,6 +192,7 @@ impl TypedPage {
             core.set_system_reduced_transparency(env.reduced_transparency);
             core.set_system_reduced_motion(env.reduced_motion);
             core.set_system_increased_contrast(env.increased_contrast);
+            core.set_system_screen_reader(env.screen_reader);
             core.set_system_text_scale(env.text_scale);
             if let Some(langs) = env.languages.as_deref() {
                 core.sync_os_languages_with(|| langs.to_vec());
@@ -390,13 +392,25 @@ impl TypedPage {
         }
     }
 
-    pub(in super::super) fn drain_shared_inner(&mut self, env: StackEnv, wake: &Waker) -> WindowRequests {
-        if !self.state.is_started() && !self.state.has_shared_updates() {
+    pub(in super::super) fn drain_shared_inner(
+        &mut self,
+        env: StackEnv,
+        wake: &Waker,
+        visible: bool,
+    ) -> WindowRequests {
+        let was_started = self.state.is_started();
+        if !was_started && !self.state.has_shared_updates() {
             return self.state.take_shared_window_requests();
         }
         self.ensure_runtime_inner(env, wake);
         if !self.state.is_started() {
             return self.state.take_shared_window_requests();
+        }
+        if !was_started {
+            // A fresh runtime starts live-visible; apply the slot's real visibility before
+            // draining queued updates or running its first background poll.
+            self.state.set_shared_visible(visible);
+            self.state.with_driver(&mut |core, app| core.set_live_visible(app, visible));
         }
         #[cfg(target_os = "android")]
         if let Some(core) = self.state.core_mut() {
@@ -572,6 +586,7 @@ impl TypedPage {
             t.clear_pending();
         }
         if let Some(core) = self.state.core_mut() {
+            crate::platform::embed_frame::subtree::fail(core, &mut self.subtree_readbacks, "GPU surface released");
             core.invalidate_text_atlas();
             core.images.invalidate();
             core.set_gpu_adapter_info(None);
@@ -593,12 +608,8 @@ impl TypedPage {
             return Ok(EmbedFrame::default());
         };
         let effective_transparent = surface.sync_transparent(self.transparent, srgb_blend);
-        if let Some(core) = self.state.core_mut() {
-            core.transparent = effective_transparent;
-        }
-        let clock = self
-            .clock
-            .get_or_insert_with(|| FrameClock::new(crate::time::now()));
+        if let Some(core) = self.state.core_mut() { core.transparent = effective_transparent; }
+        let clock = self.clock.get_or_insert_with(|| FrameClock::new(crate::time::now()));
         let generation = surface.generation();
         let gpu_generation = surface.gpu_generation();
         if self.renderer.is_none() || self.renderer_gpu_generation != gpu_generation {
@@ -606,15 +617,14 @@ impl TypedPage {
                 self.state.release_compositor_gpu();
                 self.renderer = None;
                 if let Some(core) = self.state.core_mut() {
+                    crate::platform::embed_frame::subtree::fail(core, &mut self.subtree_readbacks, "GPU device lost");
                     core.invalidate_text_atlas();
                     core.images.invalidate();
                     core.set_gpu_adapter_info(None);
                     let _ = core.reset_shader_statuses();
                 }
             }
-            let Some(core) = self.state.core_mut() else {
-                return Ok(EmbedFrame::default());
-            };
+            let Some(core) = self.state.core_mut() else { return Ok(EmbedFrame::default()); };
             let renderer = surface.new_renderer(
                 core,
                 self.prewarm_effects,
@@ -642,14 +652,15 @@ impl TypedPage {
             }
         }
         if let Some(core) = self.state.core_mut() {
+            core.set_subtree_capture_hosted(true);
             _ = self.clipboard.receive_core(core);
             _ = self.frame_capture.receive_core(core);
+            _ = crate::platform::embed_frame::subtree::poll(core, &mut self.subtree_readbacks, Some(surface.gpu()));
         }
         let renderer = self.renderer.as_mut().expect("renderer initialized above");
         let damage = &mut self.damage;
         let mut capture_sink = Some(self.frame_capture.sink());
-        let frame_reports = &mut self.frame_reports;
-        let observability = &self.observability;
+        let (frame_reports, observability) = (&mut self.frame_reports, &self.observability);
         let (gpu_telemetry, touch_latency) = (&mut self.gpu_telemetry, &mut self.touch_latency);
         let mut outcome = EmbedFrame::default();
         self.state.with_draw_target(&mut |page| {
@@ -661,6 +672,8 @@ impl TypedPage {
             }
         });
         if let Some(core) = self.state.core_mut() {
+            if core.has_pending_subtree_captures() { surface.flush_present_for_capture(); }
+            crate::platform::embed_frame::subtree::after_frame(core, &mut self.subtree_readbacks, surface.gpu_arc(), renderer, wake, true, &mut outcome.animating);
             surface.apply_prewarm_shaders(renderer, core, Some(&mut self.prewarm_shaders));
             if renderer.prewarm_shaders() != self.prewarm_shaders.as_slice() {
                 self.prewarm_shaders = renderer.prewarm_shaders().to_vec();
@@ -685,10 +698,9 @@ impl TypedPage {
         refresh_hz: Option<f64>,
     ) -> Result<EmbedFrame, String> {
         self.ensure_runtime_inner(env, wake);
-        if !self.state.is_started() {
-            return Ok(EmbedFrame::default());
-        }
+        if !self.state.is_started() { return Ok(EmbedFrame::default()); }
         if let Some(core) = self.state.core_mut() {
+            core.set_subtree_capture_hosted(false); if !self.subtree_readbacks.is_empty() { _ = core.resolve_subtree_captures(self.subtree_readbacks.fail_all("GPU surface unavailable")); }
             _ = self.clipboard.receive_core(core);
             _ = self.frame_capture.receive_core(core);
         }
@@ -715,14 +727,14 @@ impl TypedPage {
 
     #[cfg(target_os = "android")]
     pub(in super::super) fn receive_frame_captures_inner(&mut self) -> bool {
-        self.state
-            .core_mut()
-            .is_some_and(|core| self.frame_capture.receive_core(core))
+        self.state.core_mut().is_some_and(|core| self.frame_capture.receive_core(core))
     }
 
     pub(in super::super) fn cancel_frame_captures_inner(&mut self, error: crate::CaptureError) {
+        #[cfg(target_os = "android")] let subtree_readbacks = &mut self.subtree_readbacks;
         self.state.with_driver(&mut |core, app| {
             core.cancel_frame_captures(app, error.clone());
+            #[cfg(target_os = "android")] crate::platform::embed_frame::subtree::fail(core, subtree_readbacks, "window closed");
         });
     }
 

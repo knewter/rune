@@ -205,6 +205,8 @@ pub(super) fn parse_check(args: &[String]) -> Result<Command, CliError> {
         rune_manifest: None,
         wasm_bindgen_cli: None,
         pins_only: false,
+        a11y: false,
+        base: None,
         cargo_args: Vec::new(),
     };
 
@@ -235,6 +237,15 @@ pub(super) fn parse_check(args: &[String]) -> Result<Command, CliError> {
                 opts.wasm_bindgen_cli = Some(v.to_string());
             }
             "--pins-only" => opts.pins_only = true,
+            "--a11y" => opts.a11y = true,
+            "--base" => {
+                let v = value_or_next(args, &mut i, "--base", inline)?;
+                let trimmed = v.trim();
+                if trimmed.is_empty() || trimmed.starts_with('-') {
+                    return Err(CliError::usage("--base requires a valid git revision"));
+                }
+                opts.base = Some(trimmed.to_string());
+            }
             other => {
                 return Err(usage_fmt(format_args!(
                     "unknown argument for `rune check`: {other} (pass extra cargo flags after `--`)"
@@ -244,6 +255,9 @@ pub(super) fn parse_check(args: &[String]) -> Result<Command, CliError> {
         i += 1;
     }
 
+    if opts.base.is_some() && !opts.a11y {
+        return Err(CliError::usage("--base requires --a11y"));
+    }
     Ok(Command::Check(opts))
 }
 
@@ -409,8 +423,18 @@ pub(super) fn parse_replay(args: &[String]) -> Result<Command, CliError> {
 
 pub(super) fn parse_split(args: &[String]) -> Result<Command, CliError> {
     let mut input: Option<PathBuf> = None;
+    let mut out_short: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
+    let mut out_file: Option<PathBuf> = None;
     let mut pre_opt = false;
+    let mut stable_names = false;
+    let mut instrument = false;
+    let mut profiles: Vec<PathBuf> = Vec::new();
+    let mut keep: Vec<String> = Vec::new();
+    let mut no_default_keep = false;
+    let mut max_chunk_bytes: Option<u64> = None;
+    let mut previous_layout: Option<PathBuf> = None;
+    let mut layout_out: Option<PathBuf> = None;
     let mut manifest: Option<PathBuf> = None;
     let mut chunk_tag: Option<String> = None;
     let mut finalize_dir: Option<PathBuf> = None;
@@ -420,8 +444,55 @@ pub(super) fn parse_split(args: &[String]) -> Result<Command, CliError> {
         let (flag, inline) = split_flag(args[i].as_str());
         match flag {
             "-h" | "--help" => return Ok(Command::Help(Some("split".to_string()))),
-            "-o" | "--out-dir" => {
+            "-o" => {
+                out_short = Some(PathBuf::from(value_or_next(args, &mut i, flag, inline)?));
+            }
+            "--out-dir" => {
                 out_dir = Some(PathBuf::from(value_or_next(args, &mut i, flag, inline)?));
+            }
+            "--out" => {
+                out_file = Some(PathBuf::from(value_or_next(args, &mut i, flag, inline)?));
+            }
+            "--instrument" => {
+                if inline.is_some() {
+                    return Err(CliError::usage("--instrument does not take a value"));
+                }
+                instrument = true;
+            }
+            "--profile" => {
+                profiles.push(PathBuf::from(value_or_next(args, &mut i, "--profile", inline)?));
+            }
+            "--keep" => {
+                keep.push(value_or_next(args, &mut i, "--keep", inline)?.to_owned());
+            }
+            "--no-default-keep" => {
+                if inline.is_some() {
+                    return Err(CliError::usage("--no-default-keep does not take a value"));
+                }
+                no_default_keep = true;
+            }
+            "--max-chunk-bytes" => {
+                let raw = value_or_next(args, &mut i, "--max-chunk-bytes", inline)?;
+                let parsed: u64 = raw.parse().ok().filter(|&n| n > 0).ok_or_else(|| {
+                    usage_fmt(format_args!("invalid --max-chunk-bytes `{raw}`: expected positive integer"))
+                })?;
+                max_chunk_bytes = Some(parsed);
+            }
+            "--previous-layout" => {
+                previous_layout = Some(PathBuf::from(value_or_next(
+                    args, &mut i, "--previous-layout", inline,
+                )?));
+            }
+            "--layout-out" => {
+                layout_out = Some(PathBuf::from(value_or_next(
+                    args, &mut i, "--layout-out", inline,
+                )?));
+            }
+            "--stable-names" => {
+                if inline.is_some() {
+                    return Err(CliError::usage("--stable-names does not take a value"));
+                }
+                stable_names = true;
             }
             "--pre-opt" => {
                 if inline.is_some() {
@@ -460,28 +531,141 @@ pub(super) fn parse_split(args: &[String]) -> Result<Command, CliError> {
         i += 1;
     }
 
+    let has_profile_opts = !profiles.is_empty()
+        || !keep.is_empty()
+        || no_default_keep
+        || max_chunk_bytes.is_some()
+        || previous_layout.is_some()
+        || layout_out.is_some();
+
     if let Some(dir) = finalize_dir {
-        if input.is_some() || out_dir.is_some() || pre_opt {
+        if input.is_some()
+            || out_dir.is_some()
+            || out_short.is_some()
+            || out_file.is_some()
+            || pre_opt
+            || stable_names
+            || instrument
+            || has_profile_opts
+        {
             return Err(CliError::usage(
-                "--finalize-manifest cannot be combined with <input.wasm>, --out-dir, or --pre-opt",
+                "--finalize-manifest cannot be combined with <input.wasm>, --out-dir, --pre-opt, --stable-names, --instrument, or --profile options",
             ));
         }
         let mode = match chunk_tag {
             Some(chunk_tag) => SplitMode::FinalizeManifestTagged { dir, chunk_tag },
             None => SplitMode::FinalizeManifest { dir },
         };
-        return Ok(Command::Split(SplitArgs { mode, manifest }));
+        return Ok(Command::Split(SplitArgs { mode, manifest, stable_names: false }));
+    }
+
+    if instrument {
+        if out_dir.is_some() || pre_opt || stable_names || manifest.is_some() || chunk_tag.is_some() || has_profile_opts {
+            return Err(CliError::usage(
+                "--instrument cannot be combined with --out-dir, --pre-opt, --stable-names, --manifest, --chunk-tag, or --profile options",
+            ));
+        }
+        let input = input.ok_or_else(|| {
+            CliError::usage("`rune split --instrument` requires <input.wasm> -o <out.wasm>")
+        })?;
+        let output = out_file.or(out_short).ok_or_else(|| {
+            CliError::usage("`rune split --instrument` requires -o <out.wasm> (or --out <out.wasm>)")
+        })?;
+        return Ok(Command::Split(SplitArgs {
+            mode: SplitMode::Instrument { input, output },
+            manifest: None,
+            stable_names: false,
+        }));
+    }
+
+    if out_file.is_some() {
+        return Err(CliError::usage("--out is only valid with --instrument; use --out-dir <dir>"));
+    }
+    if profiles.is_empty() && has_profile_opts {
+        return Err(CliError::usage(
+            "--keep, --no-default-keep, --max-chunk-bytes, --previous-layout, and --layout-out require --profile <path>",
+        ));
     }
 
     let input = input.ok_or_else(|| {
         CliError::usage("`rune split` requires <input.wasm> --out-dir <dir> (or --finalize-manifest <dir>)")
     })?;
-    let out_dir = out_dir.ok_or_else(|| {
+    let out_dir = out_dir.or(out_short).ok_or_else(|| {
         CliError::usage("`rune split` requires --out-dir <dir>")
     })?;
-    let mode = match chunk_tag {
-        Some(chunk_tag) => SplitMode::SplitTagged { input, out_dir, pre_opt, chunk_tag },
-        None => SplitMode::Split { input, out_dir, pre_opt },
+    let mode = if !profiles.is_empty() {
+        SplitMode::SplitProfile {
+            input,
+            out_dir,
+            pre_opt,
+            chunk_tag,
+            profile: crate::split::profile::ProfileOptions {
+                profiles,
+                keep,
+                default_keep: !no_default_keep,
+                max_chunk_bytes: max_chunk_bytes
+                    .unwrap_or(crate::split::profile::DEFAULT_MAX_CHUNK_BYTES),
+                previous_layout,
+                layout_out,
+            },
+        }
+    } else {
+        match chunk_tag {
+            Some(chunk_tag) => SplitMode::SplitTagged { input, out_dir, pre_opt, chunk_tag },
+            None => SplitMode::Split { input, out_dir, pre_opt },
+        }
     };
-    Ok(Command::Split(SplitArgs { mode, manifest }))
+    Ok(Command::Split(SplitArgs { mode, manifest, stable_names }))
+}
+
+pub(super) fn parse_strip_panics(args: &[String]) -> Result<Command, CliError> {
+    let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut options = crate::strip_panics::StripPanicsOptions::default();
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let raw = args[i].as_str();
+        let (flag, inline) = split_flag(raw);
+        match flag {
+            "-h" | "--help" => return Ok(Command::Help(Some("strip-panics".to_string()))),
+            "-o" | "--out" => {
+                output = Some(PathBuf::from(value_or_next(args, &mut i, flag, inline)?));
+            }
+            "--no-hook" => options.use_hook = false,
+            "--keep-paths" => options.scrub_paths = false,
+            "--strip-debug-fmt" => options.strip_debug_fmt = true,
+            "--no-dce" => options.dce = false,
+            "--allow-unnamed" => options.allow_unnamed = true,
+            "--json" => json = true,
+            other if other.starts_with('-') => {
+                return Err(usage_fmt(format_args!(
+                    "unknown flag for `rune strip-panics`: {other}"
+                )));
+            }
+            positional => {
+                if input.is_some() {
+                    return Err(usage_fmt(format_args!(
+                        "unexpected extra argument for `rune strip-panics`: {positional}"
+                    )));
+                }
+                input = Some(PathBuf::from(positional));
+            }
+        }
+        i += 1;
+    }
+
+    let input = input.ok_or_else(|| {
+        CliError::usage("`rune strip-panics` requires <input.wasm> -o <out.wasm>")
+    })?;
+    let output = output.ok_or_else(|| {
+        CliError::usage("`rune strip-panics` requires -o <out.wasm> (or --out <out.wasm>)")
+    })?;
+    Ok(Command::StripPanics(crate::strip_panics::StripPanicsArgs {
+        input,
+        output,
+        options,
+        json,
+    }))
 }

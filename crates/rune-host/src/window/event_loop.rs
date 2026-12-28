@@ -232,6 +232,10 @@ fn run_configured(
     // launched.
     #[cfg(target_os = "macos")]
     crate::platform::macos::launch::ignore_saved_windows();
+    // Deliver events at once and keep main-thread display links from being capped to a slower main
+    // display's refresh rate (for example a 120 Hz screen beside a 60 Hz main display).
+    #[cfg(target_os = "macos")]
+    crate::platform::macos::launch::take_events_at_once();
     // Beside AppKit's start: whether there is a window server session to launch in (read below,
     // before the loop runs), and what AppKit would otherwise wait for on this thread.
     #[cfg(target_os = "macos")]
@@ -320,6 +324,13 @@ fn run_configured(
     #[cfg(target_os = "macos")]
     crate::platform::app_icon::launched();
     let proxy = event_loop.create_proxy();
+    #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    let _app_icon_guard = {
+        let icon_proxy = proxy.clone();
+        crate::platform::app_icon::install_waker(std::sync::Arc::new(move || {
+            icon_proxy.send_event(WakeEvent::AppIconChanged).ok();
+        }))
+    };
     let turn = proxy.clone();
     crate::overlay::runtime_hooks::shell_presenters::popup_menu_start(std::sync::Arc::new(move || {
         // Coalesce pending turns while a modal loop's timer fires so at most one `WakeEvent::Turn`
@@ -374,6 +385,7 @@ fn run_configured(
         clipboard_watch: Default::default(),
         memory_pressure: crate::platform::memory_pressure::MemoryPressureWatch::default(),
         network_watch: crate::platform::network::NetworkWatch::default(),
+        input_source_watch: crate::platform::input_source::InputSourceWatch::default(),
         clock_watch: crate::clock::ClockWatch::default(),
         session_lock: super::session_lock::SessionLockController::default(),
         focus_order: super::app_drag::FocusOrder::default(),
@@ -429,6 +441,8 @@ fn run_configured(
     drop(stall_watchdog);
     crate::marks::mark("loop.exited");
     drop(_desktop_pointer_guard);
+    #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    drop(_app_icon_guard);
     #[cfg(target_os = "macos")]
     drop(_remote_notifications_guard);
     // Mark every surviving Wayland helper dead, detach any surviving `SessionLockWire`, and shut

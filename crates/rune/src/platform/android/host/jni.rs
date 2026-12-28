@@ -62,7 +62,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeDisplayFeatures", c"([IF)V", native_display_features as *const () as *mut c_void),
             jni_method(c"nativeDarkMode", c"(Z)V", native_dark_mode as *const () as *mut c_void),
             jni_method(c"nativeSystemAppearance", c"(ZIZIZZ)V", native_system_appearance as *const () as *mut c_void),
-            jni_method(c"nativeSystemAccessibility", c"(ZFZZZZF)V", native_system_accessibility as *const () as *mut c_void),
+            jni_method(c"nativeSystemAccessibility", c"(ZFZZZZFZ)V", native_system_accessibility as *const () as *mut c_void),
             jni_method(c"nativeTextScale", c"(F)V", native_text_scale as *const () as *mut c_void),
             jni_method(c"nativeSetLocales", c"(Ljava/lang/String;)V", native_set_locales as *const () as *mut c_void),
             jni_method(c"nativeNetworkStatus", c"(ZZZI)V", super::emit::native_network_status as *const () as *mut c_void),
@@ -222,7 +222,7 @@ unsafe extern "system" fn native_init(
         }
         // SAFETY: `env` and `this` are valid JNI handles for `RuneView`.
         let Some(bridge) = (unsafe { ViewBridge::bind(env, this) }) else {
-            eprintln!("rune: failed to bind dev.rune.RuneView JNI callbacks");
+            rune_core::eprintln_lossy!("rune: failed to bind dev.rune.RuneView JNI callbacks");
             return;
         };
         // Apply this view's fresh merged locales before `PENDING_SPECS` / `APP_ENTRY` run so
@@ -232,6 +232,7 @@ unsafe extern "system" fn native_init(
         let langs = crate::platform::languages::set_android_languages_from_tags(&raw_locales);
         let reduced_motion = crate::platform::preferences::reduced_motion();
         let increased_contrast = crate::platform::preferences::increased_contrast_with(false);
+        let screen_reader = crate::a11y_host::system_screen_reader_active();
         let hour_cycle = crate::platform::hour_cycle::android_hour_cycle();
         crate::open_url::incoming::prepare();
         HOST.with(|slot| {
@@ -240,8 +241,10 @@ unsafe extern "system" fn native_init(
             host.stack.set_languages(langs);
             host.state.reduced_motion = reduced_motion;
             host.state.increased_contrast = increased_contrast;
+            host.state.screen_reader = screen_reader;
             host.stack.set_reduced_motion(reduced_motion);
             host.stack.set_increased_contrast(increased_contrast);
+            host.stack.set_screen_reader(screen_reader);
             host.state.hour_cycle = hour_cycle;
             if let Some(cycle) = hour_cycle {
                 host.stack.set_hour_cycle(cycle);
@@ -291,7 +294,7 @@ unsafe extern "system" fn native_surface_created(
         let win = unsafe { rune_core::android_ffi::ANativeWindow_fromSurface(env, surface) };
         if win.is_null() {
             let msg = "ANativeWindow_fromSurface returned null";
-            eprintln!("rune: {msg}");
+            rune_core::eprintln_lossy!("rune: {msg}");
             rune_core::diagnostic::emit(
                 rune_core::diagnostic::DiagnosticSubsystem::Surface,
                 rune_core::diagnostic::DiagnosticSeverity::Error,
@@ -444,6 +447,7 @@ unsafe extern "system" fn native_system_accessibility(
     high_text_contrast: jboolean,
     has_ui_contrast: jboolean,
     ui_contrast: jfloat,
+    touch_exploration_enabled: jboolean,
 ) {
     jni_guard((), || {
         let scale = (has_animator_scale != JNI_FALSE).then_some(animator_scale);
@@ -456,10 +460,13 @@ unsafe extern "system" fn native_system_accessibility(
         );
         crate::platform::preferences::set_android_reduced_motion(reduced_motion);
         crate::platform::preferences::set_android_increased_contrast(increased_contrast);
+        crate::platform::preferences::set_android_screen_reader(touch_exploration_enabled != JNI_FALSE);
         let effective_motion = crate::platform::preferences::reduced_motion();
         let effective_contrast = crate::platform::preferences::increased_contrast_with(false);
+        let effective_screen_reader = crate::a11y_host::system_screen_reader_active();
         dispatch(env, this, Event::ReducedMotionChanged(effective_motion), ptr::null_mut());
         dispatch(env, this, Event::IncreasedContrastChanged(effective_contrast), ptr::null_mut());
+        dispatch(env, this, Event::ScreenReaderChanged(effective_screen_reader), ptr::null_mut());
     })
 }
 
@@ -531,10 +538,15 @@ unsafe extern "system" fn native_wake(env: *mut JNIEnv, this: jobject) {
             if host.state.is_inactive() || !host.matches_view(env, this) {
                 return false;
             }
-            host.stack.pump();
-            _ = super::inspect::pump_host(env, host);
+            let mut changed = host.stack.pump();
+            changed |= super::inspect::pump_host(env, host);
             #[cfg(feature = "accessibility")]
-            { host.stack.a11y_receive(&mut host.a11y); }
+            {
+                changed |= host.stack.a11y_receive(&mut host.a11y);
+            }
+            if !host.state.can_draw() && changed {
+                host.state.pending_wake = true;
+            }
             if !host.state.resumed {
                 let drained = host.stack.take_haptics();
                 drop(drained);
@@ -606,7 +618,7 @@ unsafe extern "system" fn native_reattach(
         }
         // SAFETY: `env` and `this` are valid JNI handles for the recreated `RuneView`.
         let Some(new_bridge) = (unsafe { ViewBridge::bind(env, this) }) else {
-            eprintln!("rune: failed to bind dev.rune.RuneView JNI callbacks on reattach");
+            rune_core::eprintln_lossy!("rune: failed to bind dev.rune.RuneView JNI callbacks on reattach");
             return JNI_FALSE;
         };
         let mut incoming = Some(new_bridge);

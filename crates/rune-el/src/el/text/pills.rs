@@ -344,10 +344,38 @@ impl El {
             })
             .collect();
     }
+    /// Like [`El::spans`], except on a [`text_input`] byte offsets are relative to
+    /// [`TextEdit::text_with_preedit`] so ranges can style an active IME composition (for example,
+    /// a hashtag or syntax token while an Android keyboard is still composing the word).
+    ///
+    /// Equal styles that meet across the edge of the preedit are merged into a single [`Span`] so
+    /// shaping (such as cursive Arabic joining) is not split. On static text elements, or when no
+    /// preedit is active, behaves identically to [`El::spans`].
+    #[inline]
+    pub fn spans_with_preedit(self, spans: impl Into<Vec<Span>>) -> Self {
+        self.spans_with_preedit_inner(spans.into())
+    }
+
+    fn spans_with_preedit_inner(mut self, spans: Vec<Span>) -> Self {
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            inp.decorations = SharedSpans::from_vec(spans);
+            inp.decorations_with_preedit = true;
+            self.sync_input_rich();
+            self
+        } else {
+            self.spans(spans)
+        }
+    }
+
     #[doc(hidden)] pub fn sync_input_rich(&mut self) {
         let (Some(inp), Some(t)) = (&self.cold.input, &mut self.text) else { return };
-        t.cold.rich_style = Some(inp.rich_style);
-        t.cold.code_block_style = inp.code_block_style;
+        let next_rich = (inp.rich_style != crate::edit::RichStyle::default()).then_some(inp.rich_style);
+        if t.cold.rich_style != next_rich {
+            t.cold.rich_style = next_rich;
+        }
+        if t.cold.code_block_style != inp.code_block_style {
+            t.cold.code_block_style = inp.code_block_style;
+        }
         let only_decorations = inp.edit.is_plain()
             && inp.decoration_strikes.is_empty()
             && inp.decoration_double_strikes.is_empty()
@@ -376,25 +404,33 @@ impl El {
                 }
                 t.spans = SharedSpans::from_vec(flat);
             }
-            t.cold.strikes.clear();
-            t.cold.double_strikes.clear();
-            t.cold.double_underlines.clear();
-            t.cold.overlines.clear();
-            t.cold.text_decorations.clear();
-            t.cold.line_fills.clear();
-            t.cold.line_widgets.clear();
-            t.cold.line_layouts.clear();
-            if !t.cold.no_wrap_ranges.is_empty() {
-                t.cold.no_wrap_ranges.clear();
+            let mut cleared_shape = false;
+            if let Some(rare) = t.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+                if !rare.no_wrap_ranges.is_empty() {
+                    rare.no_wrap_ranges.clear();
+                    cleared_shape = true;
+                }
+                if !rare.span_styles.is_empty() {
+                    rare.span_styles.clear();
+                    cleared_shape = true;
+                }
+                if let Some(extra) = rare.extra.get_mut_if_some() {
+                    extra.strikes.clear();
+                    extra.double_strikes.clear();
+                    extra.double_underlines.clear();
+                    extra.overlines.clear();
+                    extra.text_decorations.clear();
+                    extra.line_fills.clear();
+                    extra.line_widgets.clear();
+                    extra.line_layouts.clear();
+                    extra.blocks.clear();
+                    extra.soft_breaks.clear();
+                    extra.pills.clear();
+                }
+            }
+            if cleared_shape {
                 t.clear_shape();
             }
-            if t.cold.get().is_some_and(|c| !c.span_styles.is_empty()) {
-                t.cold.span_styles.clear();
-                t.clear_shape();
-            }
-            t.cold.blocks.clear();
-            t.cold.soft_breaks.clear();
-            t.cold.pills.clear();
             self.sync_input_highlights();
             return;
         }
@@ -427,18 +463,78 @@ impl El {
         let mut no_wrap_ranges = Vec::new();
         let mut span_styles = Vec::new();
         if has_mapped_ranges && let Some(map) = dmap.as_deref() {
-            for d in inp.decorations.iter_spans() {
-                inp.edit.for_each_display_range_in(
-                    map,
-                    d.start as usize,
-                    d.end as usize,
-                    |ds, de| {
-                        let mut sp = d.as_ref().clone();
-                        sp.start = ds;
-                        sp.end = de;
-                        base_spans.push(sp);
-                    },
-                );
+            if inp.decorations_with_preedit
+                && let Some((pre, _)) = inp.edit.preedit()
+            {
+                let (sel_a, sel_b) = inp.edit.range();
+                let pre_end = sel_a.saturating_add(pre.len());
+                let disp_pre = inp.edit.display_preedit_start();
+                let push_merged = |out: &mut Vec<Span>, src: &Span, ds: u32, de: u32| {
+                    if ds >= de {
+                        return;
+                    }
+                    if let Some(prev) = out.last_mut()
+                        && prev.end == ds
+                    {
+                        let mut cmp = src.clone();
+                        cmp.start = prev.start;
+                        cmp.end = prev.end;
+                        if *prev == cmp {
+                            prev.end = de;
+                            return;
+                        }
+                    }
+                    let mut sp = src.clone();
+                    sp.start = ds;
+                    sp.end = de;
+                    out.push(sp);
+                };
+                for d in inp.decorations.iter_spans() {
+                    let (s, e) = (d.start as usize, d.end as usize);
+                    if s >= e {
+                        continue;
+                    }
+                    let src = d.as_ref();
+                    let (bs, be) = (s.min(sel_a), e.min(sel_a));
+                    if bs < be {
+                        inp.edit.for_each_display_range_in(map, bs, be, |ds, de| {
+                            push_merged(&mut base_spans, src, ds, de);
+                        });
+                    }
+                    let ps = pre.floor_char_boundary(s.max(sel_a).min(pre_end) - sel_a);
+                    let pe = pre.floor_char_boundary(e.max(sel_a).min(pre_end) - sel_a);
+                    if ps < pe {
+                        push_merged(
+                            &mut base_spans,
+                            src,
+                            (disp_pre + ps) as u32,
+                            (disp_pre + pe) as u32,
+                        );
+                    }
+                    if e > pre_end {
+                        let as_ = sel_b.saturating_add(s.saturating_sub(pre_end));
+                        let ae = sel_b.saturating_add(e - pre_end);
+                        if as_ < ae {
+                            inp.edit.for_each_display_range_in(map, as_, ae, |ds, de| {
+                                push_merged(&mut base_spans, src, ds, de);
+                            });
+                        }
+                    }
+                }
+            } else {
+                for d in inp.decorations.iter_spans() {
+                    inp.edit.for_each_display_range_in(
+                        map,
+                        d.start as usize,
+                        d.end as usize,
+                        |ds, de| {
+                            let mut sp = d.as_ref().clone();
+                            sp.start = ds;
+                            sp.end = de;
+                            base_spans.push(sp);
+                        },
+                    );
+                }
             }
             for &(start, end, color) in &inp.decoration_strikes {
                 inp.edit.for_each_display_range_in(map, start as usize, end as usize, |ds, de| {

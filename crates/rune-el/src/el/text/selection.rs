@@ -300,7 +300,8 @@ impl El {
     /// goes to whatever is under it (an ancestor or an element drawn below), along with that
     /// element's cursor. Handlers inside never run from input, nothing inside takes focus (Tab
     /// skips it, a field asking for focus doesn't get it, and focus already inside drops), and
-    /// accessibility reports it inert. `on_layout` and `Cx::layout` still see its rects. For a
+    /// the subtree is omitted from the accessibility tree on native and web. `on_layout` and
+    /// `Cx::layout` still see its rects. For a
     /// document drawn under an editor that takes its presses itself.
     pub fn inert(mut self) -> Self {
         self.flags.set(ElFlags::INERT, true);
@@ -343,6 +344,29 @@ impl El {
     pub fn selection_style(mut self, style: crate::SelectionStyle) -> Self {
         if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) { i.selection_style = Some(style); }
         if let Some(t) = &mut self.text { t.cold.selection_style = Some(style); }
+        self
+    }
+    /// Whether pressing inside an existing non-empty selection and dragging past the drag
+    /// threshold starts a text drag to move or copy text within a text field, into another
+    /// editable text field, or out to another application. Works on both
+    /// [`text_input`](crate::text_input) fields and read-only [`El::selectable`] text (including
+    /// [`positioned_text`](crate::positioned_text)).
+    ///
+    /// On by default (`true`); pass `false` on a selectable text element so pressing inside its
+    /// selection starts a new selection (and keeps the I-beam cursor) without turning off
+    /// `App::text_drag_and_drop` for text fields in the same window. Secure text never drags, and
+    /// read-only text only copies/drags out.
+    #[inline]
+    pub fn drag_selection(mut self, on: bool) -> Self {
+        if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            i.drag_selection = on;
+        } else if let Some(t) = &mut self.text {
+            if !on {
+                t.cold.no_drag_selection = true;
+            } else if let Some(cold) = t.cold.get_mut_if_some() {
+                cold.no_drag_selection = false;
+            }
+        }
         self
     }
     /// The selection highlight of [`El::selectable`] text or a text field, drawn alike for both.

@@ -6,19 +6,24 @@ license.workspace = true
 description = "Minimal first-party Wayland client runtime and offline-generated protocol bindings over dlopen(libwayland-client.so.0) for desktop Unix."
 
 [features]
-default = ["wayland"]
-# Full first-party Wayland client runtime and all 30 offline-generated protocol bindings
-# (93 interfaces) over `dlopen("libwayland-client.so.0")` (zero external protocol crates).
-# Implies `wayland-core` plus the 22 extended protocols (55 interfaces).
+default = ["wayland", "kde-blur"]
+# First-party Wayland client runtime and the 30 non-KDE-blur offline-generated protocol bindings
+# (99 interfaces) over `dlopen("libwayland-client.so.0")` (zero external protocol crates).
+# Implies `wayland-core` plus 22 extended protocols (61 interfaces); enable `kde-blur` (on by
+# default) for the legacy `org_kde_kwin_blur` / `org_kde_kwin_blur_manager` protocol (2 interfaces).
 wayland = ["wayland-core"]
+# Legacy KDE KWin behind-window blur protocol (`org_kde_kwin_blur_manager`, `org_kde_kwin_blur`,
+# derived from KDE's `blur.xml`). On by default; omit with `default-features = false` to leave
+# those bindings out while keeping `ext_background_effect_v1`.
+kde-blur = ["wayland"]
 # First-party Wayland client runtime and the 8 core desktop protocol bindings (38 interfaces:
 # `wayland`, `xdg-shell`, `xdg-activation-v1`, `xdg-decoration-unstable-v1`,
 # `xdg-output-unstable-v1`, `viewporter`, `cursor-shape-v1`, `fractional-scale-v1`) over
-# `dlopen("libwayland-client.so.0")` without the 22 extended protocols gated behind `wayland`.
+# `dlopen("libwayland-client.so.0")` without the 23 extended protocols gated behind `wayland`.
 wayland-core = []
 
 [target.'cfg(all(unix, not(any(target_vendor = "apple", target_os = "android", target_os = "redox", target_family = "wasm"))))'.dependencies]
-libc = { workspace = true }
+libc = { workspace = true, features = ["std"] }
 
 [lints]
 workspace = true

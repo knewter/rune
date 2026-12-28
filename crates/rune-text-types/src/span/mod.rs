@@ -28,9 +28,12 @@ pub use proof::{
     is_slice_sorted_disjoint, record_layout_spans_allocated, record_spans_classified,
     record_spans_scanned, resolve_layout_spans,
 };
-pub use style::{LineHeightMode, SpanFamily, SpanStyle, parse_css_features, push_feature};
+pub use style::{
+    LineHeightMode, SpanFamily, SpanStyle, TextBoxEdge, TextBoxOver, TextBoxTrim, TextBoxUnder,
+    TextWrap, WordBreak, parse_css_features, push_feature,
+};
 #[doc(hidden)]
-pub use style::{flatten_span_styles, merge_features};
+pub use style::{flatten_span_styles, merge_features, merge_variations, push_variation};
 
 /// Brush carried through Parley: 0 is unspanned, n is the nth layout-affecting span; glyph
 /// colour is resolved from [`TextSystem::set_glyph_inks`] at emission.

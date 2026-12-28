@@ -72,6 +72,8 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
         animated_changes,
         unmirrored,
         lang,
+        text_wrap,
+        font_synthesis,
         width_leads,
         instant_entrances,
         mount_whole,
@@ -83,6 +85,7 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
         transition_motion,
         transition_opacity_motion,
         enter_in_instant,
+        opacity_in_unprompted,
         matched,
         matched_motion,
         sticky,
@@ -125,7 +128,10 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
         list_disc,
         wheel_scrolls,
         stick_bottom_stop,
+        maintain_visible,
         scroll_snap,
+        scroll_physics,
+        key_scroll,
         on_path,
         data,
         expanded_memo: _,
@@ -156,6 +162,8 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
     cmp_eq!(a.animated_changes, animated_changes, "animated_changes");
     cmp_eq!(a.unmirrored, unmirrored, "unmirrored");
     cmp_opt_eq!(a.lang, lang, "lang", is_secure);
+    cmp_opt_eq!(a.text_wrap, text_wrap, "text_wrap");
+    cmp_opt_eq!(a.font_synthesis, font_synthesis, "font_synthesis");
     cmp_eq!(a.width_leads, width_leads, "width_leads");
     cmp_eq!(a.instant_entrances, instant_entrances, "instant_entrances");
     cmp_eq!(a.mount_whole, mount_whole, "mount_whole");
@@ -171,6 +179,7 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
         "transition_opacity_motion"
     );
     cmp_eq!(a.enter_in_instant, enter_in_instant, "enter_in_instant");
+    cmp_eq!(a.opacity_in_unprompted, opacity_in_unprompted, "opacity_in_unprompted");
     cmp_opt_str!(a.matched, matched, "matched", is_secure);
     cmp_opt_box!(a.matched_motion, matched_motion, "matched_motion");
     cmp_opt_box!(a.sticky, sticky, "sticky");
@@ -249,7 +258,10 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
     cmp_opt_eq!(a.list_disc, list_disc, "list_disc");
     cmp_opt_str!(a.wheel_scrolls, wheel_scrolls, "wheel_scrolls", is_secure);
     cmp_opt_eq!(a.stick_bottom_stop, stick_bottom_stop, "stick_bottom_stop", is_secure);
+    cmp_opt_eq!(a.maintain_visible, maintain_visible, "maintain_visible");
     cmp_opt_box!(a.scroll_snap, scroll_snap, "scroll_snap");
+    cmp_opt_presence!(a.scroll_physics, scroll_physics, "scroll_physics");
+    cmp_opt_eq!(a.key_scroll, key_scroll, "key_scroll");
     cmp_opt_presence!(a.on_path, on_path, "on_path");
     if !crate::el::data::same_internal_el_data(&a.data, data) {
         return Some("data changed".to_owned());

@@ -1,13 +1,10 @@
-//! Rune: GPU-rendered Rust UI framework with keyed element trees, Taffy layout, analytic springs,
-//! Parley/Windfoil text, native Metal and wgpu backends, overlays, owned `rune-a11y` accessibility, media,
-//! and headless tooling.
+//! Rune: GPU-rendered Rust UI framework with keyed element trees, `rune-layout` Flexbox/Grid layout,
+//! analytic springs, `rune-text`/Windfoil text, direct GPU backends, overlays, owned `rune-a11y`
+//! accessibility, media, and headless tooling.
 
-#[cfg(all(
-    target_arch = "wasm32",
-    any(feature = "hot", feature = "native-file-dialog")
-))]
+#[cfg(all(target_arch = "wasm32", feature = "native-file-dialog"))]
 compile_error!(
-    "web does not support Rune's hot or native-file-dialog features; disable them for wasm32"
+    "web does not support Rune's native-file-dialog feature; disable it for wasm32"
 );
 
 #[cfg(feature = "full-runtime")]
@@ -222,6 +219,8 @@ pub mod tray;
 #[allow(unused_imports)]
 pub(crate) use rune_shell::tray;
 #[cfg(feature = "full-runtime")]
+pub use text::unicode;
+#[cfg(feature = "full-runtime")]
 pub mod user_presence;
 
 #[cfg(feature = "full-runtime")]
@@ -276,6 +275,8 @@ pub use a11y::A11yAuditRule;
 #[cfg(feature = "full-runtime")]
 pub use a11y::A11yIssue;
 #[cfg(feature = "full-runtime")]
+pub use a11y::A11ySourceLocation;
+#[cfg(feature = "full-runtime")]
 pub use a11y::AccessibilityLink;
 #[cfg(feature = "full-runtime")]
 pub use a11y::Actions as AccessibilityActions;
@@ -301,7 +302,7 @@ pub use app_drag::{
 };
 #[cfg(feature = "full-runtime")]
 pub use clipboard::{
-    ClipboardContent, ClipboardImage, ClipboardOffer, ClipboardReadKind, ClipboardReadRequest,
+    ClipboardChange, ClipboardContent, ClipboardHandoffOutcome, ClipboardImage, ClipboardOffer, ClipboardOfferToken, ClipboardOwner, ClipboardReadCancel, ClipboardReadError, ClipboardReadKind, ClipboardReadOptions, ClipboardReadRequest,
     ClipboardSubscription, ClipboardWrite, CopyError, CopyImageError, SecretCopy, SecretState,
     WebFile,
 };
@@ -336,7 +337,7 @@ pub use el::MultiCaretClick;
 #[doc(hidden)]
 pub use el::PathBind;
 #[cfg(feature = "full-runtime")]
-pub use el::layout_watch::{IntersectionEntry, IntersectionSpec, ScrollPos, ScrollSource};
+pub use el::layout_watch::{IntersectionEntry, IntersectionSpec, LayoutBound, LayoutBounds, ScrollPhase, ScrollPos, ScrollSource};
 #[cfg(feature = "full-runtime")]
 pub use el::motion::{MAX_MOTION_BLUR_RADIUS, MotionBlur, MotionIntent};
 #[cfg(feature = "full-runtime")]
@@ -344,34 +345,36 @@ pub use el::{
     A11yActionHandler, A11yTextAction, AcceptsDragHandler, AcceptsPayloadHandler, ActionHandler, AdaptiveGlyph, Align,
     AlignContent, Anchor, AnyPressHandler, AppHideRequest, AsHostedNativeView, AutoComplete, Autocapitalize, Autofill, BackGestureHandler,
     BackdropBlur, BoolHandler,
-    ButtonHandler, CaretStyle, Current, Cursor, CursorImage, Cycle, Direction, DotCycle,
+    ButtonHandler, CaretShape, CaretStyle, Current, Cursor, CursorImage, Cycle, Direction, DotCycle,
     DotCycleDot, Drag, DragAutoScroll, DragEndHandler, DragHandler, DragPayloadHandler,
     DragPreviewHandler, DropDescription, DropDescriptionKind, DropFeedback, DropFileHandlesHandler,
-    DropFilesHandler, DropInfo, DropTextHandler, EditLens, El, ElementShader, EnterKeyHint,
+    DropFilesHandler, DropInfo, DropOffer, DropReadError, DropReadRequest, DropTextHandler, EditLens, El, ElementShader, EnterKeyHint,
     EscapeBand, FieldMenuBuildHandler, FieldMenuPickHandler, FileDragId, FocusGroupAxis,
-    FocusGroupMove, GestureArenaHandler, GridAutoFlow, GridRow, GridSection, GridSectionItem,
-    GridTrack, GrowthSpec, HasPopup, HelpKey, HoverOffsetHandler,
+    FocusGroupMove, GestureArenaHandler, GlyphRun, GridAutoFlow, GridRow, GridSection, GridSectionItem,
+    GridTrack, GrowthSpec, HasPopup, HelpKey, HostMomentum, HostTrackpadScrollPhysics, HoverOffsetHandler,
     ImePurpose, InlineIcon, InlineImage, InlineTextStr, InputCause, InputCopyHandler, InputMode,
     InputPasteHandler, InputPress, InputPressHandler, IntoPressHandler, IntoTextStr, JustifyItems,
-    JustifySelf, KeyHandler, KeyboardDismissMode, LargeContentSpec, LayerFilter, LayoutHandler, LineFill,
+    JustifySelf, KeyHandler, KeyScroll, KeyboardDismissMode, LargeContentSpec, LayerFilter, LayoutHandler, LineFill,
     LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, LiveRegion,
     MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, MagicTapHandler,
-    MagnifyHandler, OptionAsAlt, Orientation, Outline, OverlayTarget, OverscrollBehavior,
+    MagnifyHandler, MaintainVisibleContentPosition, OptionAsAlt, Orientation, Outline, OverlayTarget, OverscrollBehavior,
     PasteContentHandler, PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler,
     PayloadDropHandler, PayloadHoverHandler, Phase, PhysicalInputHandler, PillPressHandler,
     PillStyle, PointerEvent, PointerHandler, PointerKind, PointerLockHandler, PointerMetrics,
     PointerPress, PressActivation, RadialRadius, RevealUnit, RotateHandler, ScaleMode, ScreenScale,
-    ScrollAnchor, ScrollBoolHandler, ScrollFade, ScrollFling, ScrollGlide, ScrollSnapAlign,
-    ScrollSnapAxis, ScrollSnapHandler, ScrollSnapStop, ScrollSnapType, ScrollSpec, SecretEditLens,
-    SelectionChangeHandler, SelectionMenuBuildHandler, SelectionMenuPickHandler, SelectionStyle,
-    ShaderPending, ShaderSpec, ShaderStatus, ShaderUniforms, Shadow, SharedSpans, Shell, Side,
-    DEFAULT_SUBTREE_CAPTURE_MAX_BYTES, SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler, SubtreeCaptureOptions, SwipeEdge,
+    ScrollAlign, ScrollAnchor, ScrollBoolHandler, ScrollFade, ScrollFling, ScrollGlide, ScrollMotion,
+    ScrollPhysics, ScrollPhysicsBounds, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapHandler,
+    ScrollSnapStop, ScrollSnapType, ScrollSpec, SecretEditLens, SelectionChangeHandler,
+    SelectionMenuBuildHandler, SelectionMenuPickHandler, SelectionStyle, ShaderPending, ShaderSpec,
+    ShaderStatus, ShaderUniforms, Shadow, SharedScrollPhysics, SharedSpans, Shell, Side,
+    DEFAULT_SUBTREE_CAPTURE_MAX_BYTES, SmartMagnifyHandler, SpellcheckLanguagesHandler, StandardUndoItem, StandardUndoState, StepHandler, SubtreeCaptureOptions, SwipeEdge,
     SystemContextMenuActionHandler, SystemContextMenuBuildHandler, TextAnchor, TextGeometryLine,
-    TextHelp, TextPath, TextShadow, TextStr, TextStroke, TouchHandler, Tx, TxHandler, ValueHandler,
+    TextHelp, TextPath, TextShadow, TextStr, TextStroke, TouchHandler, TouchScrollPhysics,
+    TrackpadScrollPhysics, Tx, TxHandler, ValueHandler,
     VirtualFill, VirtualItems, VisibleRows, VisibleRowsDetailHandler, VisibleRowsHandler, WakeKey,
-    WheelForward, WheelHandler, WritingTools, anchor_rect, anchor_rect_in, auto_grow, canvas, canvas_live,
+    WebTrackpadScrollPhysics, WheelForward, WheelHandler, WritingTools, anchor_rect, anchor_rect_in, auto_grow, canvas, canvas_live,
     canvas_vector, canvas_vector_fit, canvas_with, canvas_with_live, col, col_reverse, edit_access,
-    edit_access_opt, effect, el, grid, hairline, icon, lottie, lottie_fit, lottie_static,
+    edit_access_opt, effect, el, glyph_run, grid, hairline, icon, lottie, lottie_fit, lottie_static,
     positioned_text, rich, rich_shared, row, row_reverse, rule, secret_edit_access,
     secret_edit_access_opt, secret_input, spacer, text, text_input, text_static,
 };
@@ -430,6 +433,8 @@ pub use frame::stage::LayerTargetAllocEvent;
 pub use frame::stage::ObservationSpan;
 #[cfg(feature = "full-runtime")]
 pub use frame::stage::PipelineBuildEvent;
+#[cfg(feature = "full-runtime")]
+pub use frame::stage::PresentMarginTiming;
 #[cfg(feature = "full-runtime")]
 pub use frame::stage::PresentWorkerTiming;
 #[cfg(feature = "full-runtime")]
@@ -653,19 +658,26 @@ pub use open_path::{
     open_path, open_paths_with, quick_look_path, reveal_path, trash_paths,
 };
 #[cfg(feature = "full-runtime")]
-pub use open_url::instance::{LaunchArgs, release_instance, single_instance, url_schemes};
+pub use open_url::instance::{
+    LaunchArgs, SingleInstanceOptions, release_instance, single_instance, single_instance_with,
+    url_schemes,
+};
 #[cfg(feature = "full-runtime")]
 pub use open_url::scheme::{
     ClaimUrlScheme, RegisterUrlScheme, RestoreUrlScheme, UrlSchemeError, UrlSchemeHandler,
     UrlSchemeRestore, UrlSchemeRestoreToken, UrlSchemeStatus, UrlSchemeStatusFuture,
+    claim_url_scheme, claim_url_scheme_blocking, register_url_scheme,
+    register_url_scheme_blocking, restore_url_scheme, restore_url_scheme_blocking,
+    unregister_url_scheme, unregister_url_scheme_blocking, url_scheme_status,
+    url_scheme_status_blocking,
 };
 #[cfg(feature = "full-runtime")]
 pub use open_url::{HistoryAction, HistoryRequest, OpenUrlError};
 #[cfg(feature = "full-runtime")]
 pub use overlay::options::{
     DisplayId, DisplayTarget, KeyPolicy, NativeDisplayId, OutsideArea, OutsideHoleFrame,
-    OverlayCapabilities, OverlayCreated, OverlayInput, OverlayLevel, OverlayOptions,
-    OverlayPlacement, OverlaySupport, PointerEdgePolicy, WaylandSurface,
+    OutsidePress, OverlayCapabilities, OverlayCreated, OverlayInput, OverlayLevel, OverlayOptions,
+    OverlayPlacement, OverlaySupport, PointerEdgePolicy, ResolvedPlacement, WaylandSurface,
 };
 #[cfg(feature = "full-runtime")]
 pub use overlay::sizing::ContentSizing;
@@ -714,7 +726,7 @@ pub use platform::ios;
 pub use platform::languages::system_languages;
 #[cfg(feature = "full-runtime")]
 pub use platform::preferences::{
-    Appearance, SystemContrast, last_appearance, leave_preferences_to_app,
+    Appearance, SystemContrast, last_appearance, leave_preferences_to_app, set_caret_blink_timeout,
 };
 #[cfg(feature = "full-runtime")]
 pub use platform::promote_launch_qos;
@@ -783,12 +795,14 @@ pub use print::{
 #[cfg(not(feature = "desktop-shell"))]
 pub use print::{PrintError, PrintJob, PrintOutcome, PrintResult, print_supported};
 #[cfg(feature = "full-runtime")]
+pub use procwatch::{OsVersion, os_version};
+#[cfg(feature = "full-runtime")]
 #[cfg(not(target_arch = "wasm32"))]
 pub use quit::exit_deadline;
 #[cfg(feature = "full-runtime")]
 pub use quit::{
-    QuitCleanup, QuitCleanupStatus, QuitReason, fast_exit, fast_exit_hide_after_last, orderly_exit,
-    quit_reason, quitting, session_ending, spawn_relaunch,
+    QuitCleanup, QuitCleanupStatus, QuitReason, fast_exit, fast_exit_hide_after_last, nested_loop,
+    orderly_exit, quit_reason, quitting, session_ending, spawn_relaunch,
 };
 /// The GPU pipeline cache an app keeps on disk between runs (`render::pipeline_cache`, over
 /// Rune's own Vulkan cache).
@@ -831,10 +845,10 @@ pub use compute_module::{
 pub use rune_core::{
     AdapterInfo, BackGestureEvent, BackSwipeEdge, BlendMode, ColorMatrix, DateFieldFormat,
     DateOrder, DateSep, DecimalSymbols, DeviceType, Diagnostic, DiagnosticCode, DiagnosticGuard,
-    DiagnosticSeverity, DiagnosticSubsystem, HourCycle, MAX_DIAGNOSTIC_MESSAGE_BYTES, NetworkKind,
+    DiagnosticSeverity, DiagnosticSubsystem, HourCycle, InputConversionMode, InputSource, MAX_DIAGNOSTIC_MESSAGE_BYTES, NetworkKind,
     NetworkStatus, Selector, SelectorInvalidator, Weekday, back_gesture, blend_mode,
     clear_diagnostic_hook, color, color_matrix, diagnostic, dirs, env, gradient, growth, hour_cycle,
-    latest, locale, machine, marks, network, on_diagnostic, prefs, process, selector, sync,
+    input_source, latest, locale, machine, marks, network, on_diagnostic, prefs, process, selector, sync,
     tap_diagnostics, theme, time, tok, tracked,
 };
 #[cfg(feature = "full-runtime")]
@@ -887,11 +901,12 @@ pub use rune_media_av::{
     DecodedThumbnail, FakeAudioDevices, FakeAudioDevicesGuard, FakeCamera, FakeCameraGuard,
     FakeMicrophone, FakeScreenCapture, FakeScreenCaptureGuard, FakeVoice, FrameBarrier, FrameBudget, FrameClock, FrameKey, FrameRequest,
     FrameRingCache, GopBatch, GopBatchPlan, GopDecodeRequest, GopDecoderFactory, GopDecoderSession,
-    GopIndex, GopRange, KeyframeEntry, Level, MAX_THUMBNAIL_DIMENSION, MediaInfo, MediaPermission,
-    MediaRequest, MediaSource,
-    MediaStream, MicPermission, MixerConfig, MixerError, MixerEvent, MixerEventKind,
-    MultiTrackMixer, NeighborWindow, OutputLimiter, PcmWindowSource, PcmWindowStreamer, Player,
-    PlayerState, ReadinessKind, ReadinessToken, RealtimeStep, RecordFormat, Recorder,
+    GopIndex, GopRange, KeyframeEntry, Level, MAX_THUMBNAIL_DIMENSION, MediaAction, MediaArtwork,
+    MediaCommand, MediaInfo, MediaPermission, MediaPlayback, MediaPlaybackState, MediaRequest,
+    MediaSession, MediaSessionConfig, MediaSessionError, MediaSource, MediaStream, MicPermission,
+    MixerConfig, MixerError, MixerEvent, MixerEventKind, MultiTrackMixer, NeighborWindow,
+    NowPlaying, OutputLimiter, PcmWindowSource, PcmWindowStreamer, Player,
+    PlayerState, ReadCancel, ReadCancelGuard, ReadinessKind, ReadinessToken, RealtimeStep, RecordFormat, Recorder,
     RecorderConfig, RecorderError, RecorderState, Recording, SampleFormat, ScreenCapture, ScreenCaptureConfig,
     ScreenCaptureError, ScreenListOptions, ScreenPickerKind, ScreenSource, ScreenSourceInfo, ScreenSourceKind,
     ScreenTarget, ScrubDirection, ScrubError,
@@ -927,7 +942,8 @@ pub mod speech {
 #[cfg(feature = "full-runtime")]
 #[cfg(feature = "speech")]
 pub use rune_speech::{
-    FakeSpeech, FakeUtterance, MAX_UTTERANCE_BYTES, Speech, SpeechError, SpeechEvent,
+    FakeSpeech, FakeUtterance, MAX_UTTERANCE_BYTES, Speech, SpeechAudioSession, SpeechError,
+    SpeechEvent,
     SpeechOptions, SpeechState, SpeechVoice, SpeechVoiceQuality, UtteranceId,
 };
 #[cfg(feature = "full-runtime")]
@@ -963,8 +979,8 @@ pub use runtime::{
     PaintCommand, PaintTextRun, PanicPhase, PanicReport, PasteCompletion, PasteRequest, Pick, Picked, Pose,
     Provided, ResolvedTextStyle, RoundedBox, Runtime, SceneClock, SelectedText, SelectionChange,
     SelectionCopyBudget, SelectionCopyInvalidated, SelectionCopyJob, SelectionCopyProgress,
-    SelectionCopyResult, SelectionCopyStep, SnapshotFrame, StaticHtmlError, StaticHtmlOptions,
-    StaticHtmlSnapshot, SystemContextMenuTarget, TextHit, TextLine, TextMark, TextSelection, TitlebarAction,
+    SelectionCopyResult, SelectionCopyStep, ShownLink, SnapshotFrame, StaticHtmlError, StaticHtmlOptions,
+    StaticHtmlSnapshot, SystemContextMenuTarget, TextCaretGeometry, TextHit, TextLine, TextMark, TextSelection, TitlebarAction,
     TouchHandleAnchor, TouchPhase, TouchSelectionHandle, TouchSelectionKind,
     TouchSelectionSnapshot, UnsupportedPaint, VirtualDocumentCopyRange, VirtualDocumentEndpoint,
     VirtualEdgeScrollStatus, VirtualEndpointGeometry, VirtualEndpointState, VirtualRangeGeometry,
@@ -990,7 +1006,7 @@ pub use runtime::set_min_hit;
 pub use session_lock::{SessionLockEvent, SessionLockHandle, session_lock_supported};
 #[cfg(feature = "full-runtime")]
 pub use shape::{
-    Area, DEFAULT_DIAGRAM_PATH_TOLERANCE, DEFAULT_MITER_LIMIT, DiagramPaintKind, DiagramPathKey,
+    Area, ClipOp, DEFAULT_DIAGRAM_PATH_TOLERANCE, DEFAULT_MITER_LIMIT, DiagramPaintKind, DiagramPathKey,
     DiagramPathSpec, DiagramPathTransform, FillRule, Gradient as ShapeGradient, LineCap, LineJoin,
     Path, PathBackendChoice, PathBudget, PathCommand, PathFallbackReason, PathSample, Shape, StrokeStyle,
 };
@@ -999,7 +1015,7 @@ pub use share::{Share, ShareError, ShareResult, SharedContent};
 #[cfg(feature = "full-runtime")]
 pub use shortcuts::{
     DEFAULT_DOUBLE_PRESS_INTERVAL, DoublePress, GlobalShortcutEvent, PhysicalKeyCode, Shortcut,
-    ShortcutError, ShortcutId, ShortcutModifier, ShortcutPhase, modifier_keycaps,
+    ShortcutError, ShortcutId, ShortcutModifier, ShortcutPhase, keyboard_layout_generation, modifier_keycaps,
 };
 #[cfg(feature = "full-runtime")]
 #[cfg(feature = "desktop-shell")]
@@ -1016,14 +1032,15 @@ pub use system_material::{
     SystemMaterial,
 };
 #[cfg(feature = "full-runtime")]
-pub use taskbar::{Taskbar, TaskbarProgress};
+pub use taskbar::{Taskbar, TaskbarBadgeStyle, TaskbarIcon, TaskbarIconError, TaskbarProgress};
 #[cfg(feature = "full-runtime")]
 pub use text::{
     ColorSpan, ColumnPolicy, DecorationLine, DecorationStyle, DynamicIconCache, DynamicIconError,
-    DynamicIconId, DynamicIconLimits, FontSmoothing, Icon, IconSource, InlineAlign, InlineBox,
+    DynamicIconId, DynamicIconLimits, ExternalFont, ExternalGlyph, ExternalGlyphRun, FontBlob, FontFace, FontSmoothing, FontSynthesis, FontWidth, Icon, IconSource, InlineAlign, InlineBox,
     LazyFont, LineHeightMode, LineLayout, LineWidgetHeight, Link, LinkPaint, MiddleFit, MiddleTruncate, MiddleTruncateOptions, OwnedIcon,
     PositionedText, ScriptTag, SmoothingSupport, Span, SpanBox, SpanFamily, SpanStyle,
-    SubpixelOrder, TextCase, TextColumns, TextDecoration, TextHighlight,
+    SubpixelOrder, TextBoxEdge, TextBoxOver, TextBoxTrim, TextBoxUnder, TextCase, TextColumns,
+    TextDecoration, TextHighlight, TextTuning, TextWrap, WordBreak,
 };
 #[cfg(feature = "full-runtime")]
 pub use theme::Theme;
@@ -1183,12 +1200,13 @@ fn init_rune_el_hooks_cold() {
     rune_el::hooks::register_text(rune_el::hooks::TextHooks {
         primary_extents: crate::text::primary_extents,
         add_font_checked: crate::text::full_faces::add_font_checked,
+        add_font_with_checked: crate::text::full_faces::add_font_with_checked,
         add_static_font_checked: crate::text::full_faces::add_static_font_checked,
+        add_static_font_with_checked: crate::text::full_faces::add_static_font_with_checked,
     });
     #[cfg(feature = "text-full")]
     rune_el::text::segmenter::register_words_hook(crate::text::segmenter::words);
-    #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
-    rune_el::hooks::register_macos_shortcut_label(shortcuts::macos_shortcut_label);
+    shortcuts::register_layout_hooks();
     #[cfg(target_arch = "wasm32")]
     rune_el::hooks::register_web(rune_el::hooks::WebHooks {
         safe_area: platform::web::safe_area,

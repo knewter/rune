@@ -22,6 +22,7 @@ pub struct MenuItem {
     icon: Option<&'static Icon>,
     lead: Option<El>,
     shortcut: Option<String>,
+    display_shortcut: Option<String>,
     shortcut_keybind: Option<Keybind>,
     auto_keycaps: Option<Vec<String>>,
     badge: Option<String>,
@@ -66,6 +67,7 @@ impl MenuItem {
             icon: None,
             lead: None,
             shortcut: None,
+            display_shortcut: None,
             shortcut_keybind: None,
             auto_keycaps: None,
             badge: None,
@@ -145,6 +147,10 @@ impl MenuItem {
     /// joined keycap text via `aria-keyshortcuts` unless [`Self::shortcut`] is also set).
     pub fn shortcut_keybind(mut self, keybind: Keybind) -> Self {
         self.shortcut_keybind = Some(keybind);
+        self
+    }
+    pub(crate) fn with_shortcut_hint(mut self, hint: &str) -> Self {
+        self.display_shortcut = (!hint.is_empty()).then(|| hint.to_owned());
         self
     }
     pub(super) fn with_auto_keycaps(mut self, keycaps: Vec<String>) -> Self {
@@ -467,5 +473,30 @@ impl MenuItem {
     /// indicator and/or submenu chevron).
     pub(super) fn trailing_slots(&self, check_leading: bool) -> u8 {
         u8::from(!check_leading && self.checked.is_some()) + u8::from(self.sub.is_some())
+    }
+}
+
+impl Drop for MenuItem {
+    fn drop(&mut self) {
+        let Some((entries, _)) = self.sub.take() else {
+            return;
+        };
+        let mut stack = Vec::new();
+        for entry in entries {
+            if let MenuEntry::Item(mut item) = entry
+                && let Some((sub, _)) = item.sub.take()
+            {
+                stack.push(sub);
+            }
+        }
+        while let Some(entries) = stack.pop() {
+            for entry in entries {
+                if let MenuEntry::Item(mut item) = entry
+                    && let Some((sub, _)) = item.sub.take()
+                {
+                    stack.push(sub);
+                }
+            }
+        }
     }
 }

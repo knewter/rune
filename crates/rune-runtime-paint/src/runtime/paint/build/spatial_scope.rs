@@ -63,7 +63,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         // The CPU painter keeps last frame's pixels and moves them when a page scrolls, which it
         // can plan only for a scene with no spatial nodes: with them, every frame of a scroll
         // painted the whole page again. WebGL2 waits for a measurement.
-        if !spatial::spatial_nodes_enabled() || !self.host.draws_spatial_nodes() {
+        if self.paint.spatial.disabled || !spatial::spatial_nodes_enabled() || !self.host.draws_spatial_nodes() {
             if !self.paint.spatial.is_empty() || self.paint.spatial.prev_had_spatial {
                 self.paint.spatial.clear();
                 self.paint.keep.or_insert().off_once = true;
@@ -350,8 +350,8 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         }
         self.paint.spatial.flatten(s);
         rigid::snapshot_rigid_scopes(self, s);
-        crate::runtime::paint::keep::chunks::rebuild_spatial_draw_chunks(self);
-        {
+        if crate::runtime::paint::keep::chunks::CHUNKS_ENABLED {
+            crate::runtime::paint::keep::chunks::rebuild_spatial_draw_chunks(self);
             let inst_stamp = self.instances_digest_key();
             let drawn_gen = self.paint.drawn_gen();
             let is_snap = self.paint.is_snapshot()
@@ -561,7 +561,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
                 self.tree.drag_hit_gen = self.tree.drag_hit_gen.wrapping_add(1);
             }
         }
-        {
+        if crate::runtime::paint::keep::chunks::CHUNKS_ENABLED {
             let inst_stamp = self.instances_digest_key();
             let drawn_gen = self.paint.drawn_gen();
             let sp = &mut self.paint.spatial;
@@ -575,8 +575,8 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
                 sp.prev_vp_size = next_vp;
                 sp.damage_hints = Some(hints);
             }
-            sp.prev_nodes = prev_damage_nodes;
         }
+        self.paint.spatial.prev_nodes = prev_damage_nodes;
         live_leaf::commit_absorbed_live_changes(self, &absorbed, next_wait_at);
         let mut stuck_changed = false;
         for sid in 1..len {

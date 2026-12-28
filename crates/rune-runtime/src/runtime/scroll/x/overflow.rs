@@ -40,10 +40,13 @@ impl requests::ScrollTables {
                 || matches!(st.x.motion, XMotion::Momentum(_))
                 || elastic
                 || (matches!(st.x.motion, XMotion::Glide { snap: true, .. }) && st.hand_at(now)));
-        let max = st.x.max;
+        let defer_x = st.defer_upper_clamp[0];
+        let max = if defer_x { st.x.max.max(st.x.offset).max(f64::from(f32::MAX) * 0.5) } else { st.x.max };
         let stepped = if elastic {
             let brake = scroll_fling::CoastBrake::from_decel(st.coast_decel[0], shared_t_stop);
             st.x.motion.step_elastic(&mut st.x.offset, max, dt, allow_rubber, instant, brake)
+        } else if let Some(stepped) = scroll_offset::step_x_tween(st, max, dt, settled) {
+            stepped
         } else {
             let frame = mode::XFrame {
                 spring: st.spring,
@@ -77,7 +80,11 @@ impl requests::ScrollTables {
             st.frame_scroll_motion = true;
         }
         if !st.coast_elastic[0] {
-            let clamped = scroll_offset::clamp_axis_offset(st.x.offset, st.x.max);
+            let clamped = if defer_x {
+                if st.x.offset.is_finite() { st.x.offset.max(0.0) } else { 0.0 }
+            } else {
+                scroll_offset::clamp_axis_offset(st.x.offset, st.x.max)
+            };
             if !st.x.offset.is_finite() || (clamped - st.x.offset).abs() > 1e-6 {
                 st.x.offset = clamped;
                 st.note_source(crate::ScrollSource::Programmatic);
@@ -227,9 +234,11 @@ impl RuntimeCore {
         highlight: Option<&str>,
         instant: bool,
         exact_virtual: Option<(&str, &str)>,
+        focus_ring: bool,
     ) {
         for pass in 0..4 {
             let mut estimated = false;
+            let mut target_idx = None;
             let geometry = exact_virtual
                 .map_or_else(
                     || self.resolve_reveal_target(scope, key, highlight),
@@ -237,13 +246,10 @@ impl RuntimeCore {
                 )
                 .map(|(i, [x0, _, x1, _], _)| (i, x0, (x1 - x0).max(0.0)))
                 .and_then(|(i, target_x, target_w)| {
-                    let v = std::iter::successors(self.tree.node(i).parent(), |&p| {
-                        self.tree.node(p).parent()
-                    })
-                    .take_while(|&p| in_scope(&self.tree.node(p).path, scope))
-                    .find(|&p| {
-                        self.tree.node(p).scroll.is_some() && self.tree.node(p).scroll_axes.x()
-                    })?;
+                    target_idx = Some(i);
+                    let v = self
+                        .scroll_viewport_x(i)
+                        .filter(|&p| in_scope(&self.tree.node(p).path, scope))?;
                     let view = self.tree.node(v);
                     let vt = self.node_target(v);
                     let start = match view.flow() {
@@ -295,7 +301,14 @@ impl RuntimeCore {
                 return;
             }
             let (margin, id) = (
-                f64::from(self.tree.node(v).scroll_edges.margin),
+                self.apply_focus_ring_margin(
+                    scroll_edge::reveal_margins_x(self.tree.node(v)),
+                    target_idx,
+                    v,
+                    true,
+                    viewport - width,
+                    focus_ring,
+                ),
                 self.tree.node(v).id,
             );
             let max = super::super::snap::clamp_max(self.scroll_overflow_x(v));
@@ -306,17 +319,20 @@ impl RuntimeCore {
                 st.x.max = max;
                 st.x.offset
             };
-            let raw_offset =
-                scroll_edge::reveal(cur, left, width, viewport, margin).clamp(0.0, max);
+            let raw_offset = if focus_ring {
+                scroll_edge::reveal_focus_sides(cur, left, width, viewport, margin)
+            } else {
+                scroll_edge::reveal_sides(cur, left, width, viewport, margin)
+            }.clamp(0.0, max);
             let offset = if estimated {
                 if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                     st.snap.clear_axis(true);
                 }
                 raw_offset
             } else if pass > 0 || (raw_offset - cur).abs() > 1e-6 {
-                let eff_margin = margin.min(((viewport - width) / 2.0).max(0.0));
-                let vis_lo = left + width + eff_margin - viewport;
-                let vis_hi = left - eff_margin;
+                let (ms, me) = scroll_edge::clamp_reveal_margins(margin, width, viewport);
+                let vis_lo = left + width + me - viewport;
+                let vis_hi = left - ms;
                 self.snap_reveal_target(v, true, raw_offset, (vis_lo, vis_hi), max)
             } else {
                 cur

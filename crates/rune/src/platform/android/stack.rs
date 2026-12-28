@@ -144,8 +144,8 @@ impl PageStack {
     }
 
     pub(crate) fn set_viewport(&mut self, viewport: (f32, f32), scale: f32) {
-        self.env.viewport = viewport;
-        self.env.scale = scale;
+        if self.env.viewport == viewport && self.env.scale.to_bits() == scale.to_bits() { return; }
+        (self.env.viewport, self.env.scale) = (viewport, scale);
         self.sync_top_env();
     }
 
@@ -186,6 +186,11 @@ impl PageStack {
 
     pub(crate) fn set_increased_contrast(&mut self, increased: bool) {
         self.env.increased_contrast = increased;
+        self.sync_top_env();
+    }
+
+    pub(crate) fn set_screen_reader(&mut self, active: bool) {
+        self.env.screen_reader = active;
         self.sync_top_env();
     }
 

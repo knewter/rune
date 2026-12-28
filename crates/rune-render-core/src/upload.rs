@@ -45,7 +45,6 @@ pub use chunks::DrawChunkRef;
 #[doc(hidden)]
 pub use compressed::{BlockGpuTexture, BlockImageState};
 pub use compressed::ImageSlotTexture;
-#[cfg(any(target_os = "macos", target_os = "android"))]
 pub use head_control::PlainSubmitPinGuard;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use head_control::on_wasm_device_teardown;
@@ -205,6 +204,7 @@ impl Renderer {
         if self.uploads.disable_plain_image_view != disabled {
             self.uploads.disable_plain_image_view = disabled;
             self.uploads.srgb = None;
+            self.uploads.dither_mask = None;
         }
     }
 

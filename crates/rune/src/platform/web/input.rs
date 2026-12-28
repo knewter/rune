@@ -5,6 +5,7 @@ use super::*;
 use wasm_bindgen::{JsCast, JsValue, prelude::*};
 use rune_window::keyboard::ModifiersState;
 
+mod a11y_split;
 mod dom;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod warmup;
@@ -17,6 +18,8 @@ extern "C" {
     #[wasm_bindgen(js_name = wheelLineHeight)]
     fn wheel_line_height() -> f32;
     fn mount(canvas: &web_sys::HtmlCanvasElement, callback: &js_sys::Function, embedded: bool, fit_height: bool, document: bool, test_id_attr: &str, automation: bool, click_through_empty: bool, preserve_host_focus: bool, fast_callback: &js_sys::Function) -> JsValue;
+    #[wasm_bindgen(js_name = ownsFocusTarget)]
+    fn owns_focus_target(handle: &JsValue, target: &web_sys::EventTarget) -> bool;
     #[wasm_bindgen(js_name = syncClickThrough)]
     fn sync_click_through(handle: &JsValue, capture: bool, rects: &[f32]);
     #[wasm_bindgen(js_name = syncRuneFocus)]
@@ -139,6 +142,7 @@ pub(super) enum CopyStamp {
 
 pub(super) struct Bridge {
     pub(super) handle: JsValue,
+    window: Arc<Window>,
     _panic_cleanup: super::panic_hook::CleanupGuard,
     _callback: Closure<dyn FnMut(String) -> bool>,
     _fast_callback: Closure<dyn FnMut(u8, u32, f32, f32)>,
@@ -163,6 +167,7 @@ pub(super) struct Bridge {
     /// Explicit state machine scheduling deferred/off-rAF mirror flushes.
     a11y_seq: crate::machine::Seq,
     a11y_schedule: crate::runtime::web_a11y::schedule::ScheduleState,
+    a11y_split: a11y_split::BridgeSplit,
     /// The slot families and resolved lists the mirror's text was last set in.
     families: (String, String),
     families_sent: (String, String),
@@ -208,6 +213,23 @@ pub(super) fn take_paste_content(event: &mut rune_json::Value) -> crate::Clipboa
 }
 
 impl Running {
+    /// Commits a synchronous zero-dt frame inside a DOM or window event handler, holding
+    /// [`Self::clock`] at commit completion when the event starts motion from rest so the next
+    /// `rAF` does not charge the prior idle or press-hold gap to newly started animations.
+    pub(super) fn commit_event_frame(&mut self) {
+        let was_animating = self.app.rt().animating || self.app.compositor_animating();
+        let app = &mut *self.app;
+        web_math::present::commit_web_event_frame(
+            &mut self.clock,
+            was_animating,
+            || {
+                app.frame(0.0);
+                app.rt().animating || app.compositor_animating()
+            },
+            crate::time::Instant::now,
+        );
+    }
+
     /// Routes a DOM `paste` event to the focused in-canvas window.
     ///
     /// In-canvas slots do not own a separate `clipboard::Client` reply queue yet, so text, HTML,
@@ -235,6 +257,9 @@ impl Bridge {
         mode: Mode<'_>) -> Self {
         let Mode { embedded, fit_height, document, test_id_attr, automation, click_through_empty, preserve_host_focus } = mode;
         let device_scale = web_math::viewport_keyboard::sanitize_device_scale(window.scale_factor() as f32);
+        let bridge_window = window.clone();
+        let cleanup_window = window.clone();
+        let split_running = running.clone();
         let fast_running = running.clone();
         let fast_window = window.clone();
         let fast_callback = Closure::new(move |tag: u8, arg0: u32, x: f32, y: f32| {
@@ -243,12 +268,15 @@ impl Bridge {
             // A DOM event fired synchronously by page JavaScript Rune called mid-frame is dropped
             // rather than re-entering.
             let _web_turn = rune_window::platform::web::enter_web_external_turn();
-            let Ok(mut running) = running.try_borrow_mut() else { return };
-            if let Some(r) = &mut *running
-                && super::frame::run_with_island_recovery(r, &fast_window, crate::PanicPhase::Handler, |r| {
-                    r.input_fast_event(tag, arg0, x, y, &fast_window)
-                }) == Some(true)
-            {
+            let redraw = {
+                let Ok(mut running) = running.try_borrow_mut() else { return };
+                running.as_mut().is_some_and(|r| {
+                    super::frame::run_with_island_recovery(r, &fast_window, crate::PanicPhase::Handler, |r| {
+                        r.input_fast_event(tag, arg0, x, y, &fast_window)
+                    }) == Some(true)
+                })
+            };
+            if redraw {
                 fast_window.request_redraw();
             }
         });
@@ -258,12 +286,15 @@ impl Bridge {
             let event = rune_core::zeroize::Zeroizing::new(event);
             if let Some(vp) = dom::parse_fast_viewport(&event) {
                 let _web_turn = rune_window::platform::web::enter_web_external_turn();
-                let Ok(mut running) = running.try_borrow_mut() else { return false };
-                if let Some(r) = &mut *running
-                    && super::frame::run_with_island_recovery(r, &window, crate::PanicPhase::Handler, |r| {
-                        r.apply_fast_viewport(vp, &window)
-                    }) == Some(true)
-                {
+                let redraw = {
+                    let Ok(mut running) = running.try_borrow_mut() else { return false };
+                    running.as_mut().is_some_and(|r| {
+                        super::frame::run_with_island_recovery(r, &window, crate::PanicPhase::Handler, |r| {
+                            r.apply_fast_viewport(vp, &window)
+                        }) == Some(true)
+                    })
+                };
+                if redraw {
                     window.request_redraw();
                 }
                 return true;
@@ -274,12 +305,15 @@ impl Bridge {
                 // or a same-tab router tearing the route down) is not re-entered; returning
                 // `false` lets callers like `platform.js` retry state-sync events in a microtask.
                 let _web_turn = rune_window::platform::web::enter_web_external_turn();
-                let Ok(mut running) = running.try_borrow_mut() else { return false };
-                if let Some(r) = &mut *running
-                    && super::frame::run_with_island_recovery(r, &window, crate::PanicPhase::Handler, |r| {
-                        r.input_event(&mut event, &window)
-                    }) == Some(true)
-                {
+                let redraw = {
+                    let Ok(mut running) = running.try_borrow_mut() else { return false };
+                    running.as_mut().is_some_and(|r| {
+                        super::frame::run_with_island_recovery(r, &window, crate::PanicPhase::Handler, |r| {
+                            r.input_event(&mut event, &window)
+                        }) == Some(true)
+                    })
+                };
+                if redraw {
                     window.request_redraw();
                 }
             }
@@ -291,19 +325,25 @@ impl Bridge {
         let click_through_empty = web_math::click_through::resolve_click_through_empty(click_through_empty, document);
         let preserve_host_focus = web_math::focus_policy::resolve_preserve_host_focus(preserve_host_focus, document);
         let handle = mount(canvas, callback.as_ref().unchecked_ref(), embedded, fit_height, document, test_id_attr, automation, click_through_empty, preserve_host_focus, fast_callback.as_ref().unchecked_ref());
+        let a11y_split = a11y_split::BridgeSplit::new(&handle, split_running, &bridge_window, document);
+        let focus_handle = handle.clone();
+        bridge_window.set_owned_focus_target(Some(Box::new(move |target| {
+            owns_focus_target(&focus_handle, target)
+        })));
         let cleanup_viewport = dispose_viewport.clone();
         let cleanup_handle = handle.clone();
         let _panic_cleanup = super::panic_hook::register_cleanup(move || {
+            cleanup_window.set_owned_focus_target(None);
             cleanup_viewport.call0(&JsValue::NULL).ok();
             destroy(&cleanup_handle);
         });
-        Self { handle, _panic_cleanup, _callback: callback, _fast_callback: fast_callback, dispose_viewport, mods: ModifiersState::empty(), is_mac: is_mac(), wheel_line_px: None, control_click: false,
+        Self { handle, window: bridge_window, _panic_cleanup, _callback: callback, _fast_callback: fast_callback, dispose_viewport, mods: ModifiersState::empty(), is_mac: is_mac(), wheel_line_px: None, control_click: false,
             mirror: Default::default(), a11y: Default::default(), copy_cache: String::new(), copy_stamp: CopyStamp::Unchecked, fit_height, document, page: None, scroll_x: Vec::new(), caret: None,
             visual_viewport: None, visual_viewport_sent: None, app_handles_keyboard_sent: false, embedded_viewport: embedded || document, viewport_kb: Default::default(),
             device_scale,
             pinch_scale: web_math::viewport_keyboard::sanitize_pinch_scale(platform::visual_viewport_scale()),
             announced: 0,
-            a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), families_sent: Default::default(), families_epoch: u64::MAX, media_keys: false, autoscroll: false,
+            a11y_seq: Default::default(), a11y_schedule: Default::default(), a11y_split, families: Default::default(), families_sent: Default::default(), families_epoch: u64::MAX, media_keys: false, autoscroll: false,
             preserve_host_focus, rune_focused: false, click_through: web_math::click_through::ClickThroughSync::new(click_through_empty),
             touch_selection: Default::default(),
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -320,6 +360,7 @@ impl Bridge {
     /// schedules one-shot idle warmup of the touch/press input path while any bridge stays live.
     pub(super) fn presented(&mut self, shared: &Arc<crate::app::SharedCore>) {
         presented_js(&self.handle);
+        self.a11y_split.on_presented(&self.window);
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         if self.warmup_waiter.is_none() {
             self.warmup_waiter = warmup::register_presented(shared.clone());
@@ -328,9 +369,35 @@ impl Bridge {
         let _ = shared;
     }
 
-    /// Opens `show` as the page's own menu, its top-left at its window point.
-    pub(super) fn show_menu(&self, show: &crate::popup_menu::Show, dark: bool) {
-        show_menu(&self.handle, &show.menu.to_json().to_string(), show.at.0, show.at.1, show.min_width, dark);
+    /// Opens `show` as the page's own menu, its top-left at its window point (or above/below
+    /// `anchor_rect` clear of touch selection handles for touch text menus).
+    pub(super) fn show_menu(
+        &self,
+        show: &crate::popup_menu::Show,
+        dark: bool,
+        text_menu: bool,
+        touch: bool,
+        anchor_rect: Option<[f32; 4]>,
+    ) {
+        let mut spec = show.menu.to_json();
+        if text_menu {
+            spec["textMenu"] = true.into();
+        }
+        if touch {
+            spec["touch"] = true.into();
+        }
+        if let Some([ax, ay, aw, ah]) = anchor_rect
+            && ax.is_finite()
+            && ay.is_finite()
+            && aw.is_finite()
+            && ah.is_finite()
+        {
+            spec["anchorX"] = ax.into();
+            spec["anchorY"] = ay.into();
+            spec["anchorW"] = aw.into();
+            spec["anchorH"] = ah.into();
+        }
+        show_menu(&self.handle, &spec.to_string(), show.at.0, show.at.1, show.min_width, dark);
     }
 
     pub(super) fn sync_mirror(&self) {
@@ -346,6 +413,7 @@ impl Bridge {
     }
 }
 pub(super) fn shutdown_warmup() {
+    a11y_split::shutdown();
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     warmup::shutdown();
 }
@@ -356,6 +424,7 @@ impl Drop for Bridge {
         if let Some(waiter) = self.warmup_waiter.take() {
             warmup::unregister(waiter);
         }
+        self.window.set_owned_focus_target(None);
         self.dispose_viewport.call0(&JsValue::NULL).ok();
         destroy(&self.handle);
     }
@@ -551,24 +620,49 @@ impl Running {
     }
 
     fn run_a11y_schedule(&mut self, event: crate::runtime::web_a11y::schedule::ScheduleEvent) {
-        use crate::runtime::web_a11y::schedule::{ScheduleEffect, step};
+        use crate::runtime::web_a11y::schedule::{ScheduleEffect, ScheduleEvent, step};
+        let demanded = matches!(event, ScheduleEvent::ConsumerDemand);
         let ms = |d: std::time::Duration| u32::try_from(d.as_millis()).unwrap_or(u32::MAX);
         for effect in step(&mut self.input.a11y_seq, &mut self.input.a11y_schedule, event) {
-            let handle = &self.input.handle;
             match effect {
-                ScheduleEffect::FlushNow => {
-                    if let Some(json) = self.app.rt().web_a11y_patch(&mut self.input.a11y) {
-                        sync_a11y(handle, json);
-                    }
-                }
+                ScheduleEffect::FlushNow => self.flush_a11y_mirror(demanded),
                 ScheduleEffect::ScheduleSettle { attempt, delay } => {
-                    schedule_a11y(handle, attempt.0, ms(delay))
+                    schedule_a11y(&self.input.handle, attempt.0, ms(delay))
                 }
                 ScheduleEffect::ScheduleIdle { attempt, timeout } => {
-                    schedule_a11y_idle(handle, attempt.0, ms(timeout))
+                    schedule_a11y_idle(&self.input.handle, attempt.0, ms(timeout))
                 }
-                ScheduleEffect::CancelTimers => cancel_a11y(handle),
+                ScheduleEffect::CancelTimers => cancel_a11y(&self.input.handle),
             }
+        }
+    }
+
+    fn flush_a11y_mirror(&mut self, demanded: bool) {
+        match crate::runtime::web_a11y::hook::dispatch_patch(self.app.rt(), &mut self.input.a11y) {
+            Some(Some(json)) => {
+                sync_a11y(&self.input.handle, json);
+                self.input.a11y_split.on_flushed(&self.input.handle, true);
+            }
+            Some(None) => {
+                self.input.a11y_split.on_flushed(&self.input.handle, false);
+            }
+            None => {
+                let presented = self.presented;
+                let document = self.input.document;
+                self.input.a11y_split.on_deferred_flush(&self.input.window, presented, demanded, document);
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "wasm32",
+        target_os = "unknown",
+        rune_wasm_split,
+        feature = "web-a11y-split",
+    ))]
+    fn on_a11y_mirror_loaded(&mut self) {
+        if self.input.a11y_split.flush_pending || self.input.a11y_split.static_held {
+            self.flush_a11y_mirror(false);
         }
     }
 

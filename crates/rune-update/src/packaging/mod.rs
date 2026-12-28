@@ -6,9 +6,10 @@
 pub mod bundle_receipt;
 pub mod manifest;
 pub mod plist;
+pub mod publish;
 
 pub use bundle_receipt::{
-    BundleReceiptArtifact, BundleReceiptDoc, FromBundleSpec, IngestedBundleReceipt,
+    BundleReceiptArtifact, BundleReceiptDoc, BundleReceiptPatch, FromBundleSpec, IngestedBundleReceipt,
     ingest_bundle_specs, load_bundle_receipt, parse_bundle_receipt_str, parse_from_bundle_spec,
 };
 pub use manifest::{
@@ -17,3 +18,7 @@ pub use manifest::{
     sha256_reader, sha256_reader_with_digest,
 };
 pub use plist::{DocumentType, InfoPlist, UrlScheme, escape_xml, render_info_plist};
+pub use publish::{
+    CommandUploader, PublishReport, PublishRequest, UploadItem, Uploader, VerifyMode,
+    publish_release,
+};

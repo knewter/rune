@@ -384,7 +384,7 @@ impl super::FontState {
             self.fonts.family(id).is_some_and(|fam| {
                 fam.fonts().iter().any(|face| {
                     face.charmap_index().charmap(face.blob().as_ref()).is_some_and(|map| {
-                        self.fallbacks.unresolved_chars.iter().any(|&ch| map.map(ch).is_some_and(|gid| gid != 0))
+                        self.fallbacks.unresolved_chars.iter().any(|&ch| face.allows_char(ch) && map.map(ch).is_some_and(|gid| gid != 0))
                     })
                 })
             })
@@ -555,6 +555,17 @@ impl super::FontState {
 /// gains only the files of the families text asks for, and its own families still come first.
 pub fn installed_family_files(name: &str) -> Vec<std::path::PathBuf> {
     platform::family_files(&[name])
+}
+
+/// The files of the fonts the platform falls back to for `chars` in `locale` (a BCP 47 tag),
+/// using CoreText on Apple platforms, DirectWrite on Windows, fontconfig on Linux/BSD, and
+/// `font_fallback.xml` / `fonts.xml` on Android. Returns an empty `Vec` when system fonts are
+/// disabled (`RUNE_SYSTEM_FONTS=off` or [`set_system_fonts`]`(false)`) or on `wasm32`.
+pub fn fallback_family_files(chars: &[char], locale: Option<&str>) -> Vec<std::path::PathBuf> {
+    if !system_fonts_enabled() || chars.is_empty() {
+        return Vec::new();
+    }
+    platform::fallback_family_files(chars, locale)
 }
 
 pub use loaded_files::LoadedFiles;

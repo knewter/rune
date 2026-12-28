@@ -90,6 +90,7 @@ pub(super) struct TableHandlers<S> {
     pub(super) fit_measure: Option<FitMeasureFn<S>>,
     pub(super) header_cell: Option<HeaderCellFn<S>>,
     row: Option<RowFn<S>>,
+    pub(super) rows_version: Option<u64>,
     pub(super) row_heights: Option<RowHeightFn<S>>,
     pub(super) row_heights_version: Option<u64>,
     pub(super) row_nesting: Option<NestingFn<S>>,
@@ -208,7 +209,7 @@ impl<S: 'static> TableBind for TableHandlers<S> {
             on_open: self.on_open.clone(), row_nesting: self.row_nesting.clone(), on_toggle: self.on_toggle.clone(),
             row_heights: self.row_heights.clone(),
         });
-        bind_virtual_rows_inner(rows, count, spec, has_heights, self.row_heights_version, ops)
+        bind_virtual_rows_inner(rows, count, spec, has_heights, (self.rows_version, self.row_heights_version), ops)
     }
 
     fn bind_viewport_layout(&self, viewport: El, header_inset: f32, row_height: f32) -> El {
@@ -425,7 +426,7 @@ fn col_focus_handler(ops: &Rc<dyn TableRowOps>, cols: &Rc<[TableColumn]>, idx: u
 
 #[inline(never)]
 fn bind_virtual_rows_inner(
-    rows: El, count: usize, spec: RowSpec, has_heights: bool, row_heights_version: Option<u64>, ops: Rc<dyn TableRowOps>,
+    rows: El, count: usize, spec: RowSpec, has_heights: bool, (rows_version, row_heights_version): (Option<u64>, Option<u64>), ops: Rc<dyn TableRowOps>,
 ) -> El {
     let row_height = spec.style.row_height;
     let focus = if count > 0 && spec.plan.windowing_active && ops.has_get_mut() {
@@ -446,6 +447,7 @@ fn bind_virtual_rows_inner(
         pin_row_key(move |s, i| key_ops.row_key(s, i)),
         move |s, i| build_table_row(&build_ops, s, i, &spec, &focus),
     );
+    if let Some(version) = rows_version { rows = rows.virtual_rows_version(version); }
     if has_heights {
         rows = rows.virtual_row_heights_erased(move |s, i| {
             if matches!(ops.state_ref(s), TableStateSlot::Missing) { None } else { ops.row_height_override(s, i).flatten() }
@@ -527,7 +529,7 @@ pub(super) struct TableCore {
     cursor_outline: bool,
     scroll_wide: bool,
     resize_mode: ColumnResizeMode,
-    keyboard_resize: bool,
+    keyboard_resize: bool, resize_handle_hit_slop: f32,
     scroll_bar: ViewportScrollBar,
     pub(super) scroll_fade: Option<rune::ScrollFade>,
     selectable_cells: bool,
@@ -641,13 +643,13 @@ impl TableCore {
         let tree = has_nesting.then(|| {
             tree::resolve_tree_visuals(k, &layout.columns, self.tree_column.as_deref(), self.tree_indent)
         });
-        header_row(k, state, &layout, &plan, &style, self.resize_mode, self.keyboard_resize, bind, tree.as_ref(), None, overscan, custom_header)
+        header_row(k, state, &layout, &plan, &style, self.resize_mode, self.keyboard_resize, self.resize_handle_hit_slop, bind, tree.as_ref(), None, overscan, custom_header)
     }
 
     fn build(self, state: &TableState, count: usize, k: &Kit, bind: &dyn TableBind, has_nesting: bool, custom_header: &mut dyn FnMut(&str) -> Option<El>) -> El {
         let TableCore {
             columns, header_els: _, zebra, stick_bottom, cursor_outline, scroll_wide, resize_mode,
-            keyboard_resize, scroll_bar,
+            keyboard_resize, resize_handle_hit_slop, scroll_bar,
             scroll_fade, selectable_cells, virtual_columns, frozen_columns, frozen_trailing_columns,
             virtual_overscan, auto_row_height, tree_column, tree_indent, style, name, role, key,
         } = self;
@@ -686,7 +688,7 @@ impl TableCore {
         });
         let rows_path: Option<Rc<str>> = bind.needs_fit_measure().then(|| join2_rc(&viewport_path, if scroll_wide { "/content/rows" } else { "/rows" }));
         let overscan = virtual_overscan.map_or(super::fit::DEFAULT_OVERSCAN, |(o, _)| o);
-        let header = header_row(k, state, &layout, &plan, &style, resize_mode, keyboard_resize, bind, tree.as_ref(), rows_path.as_ref(), overscan, custom_header);
+        let header = header_row(k, state, &layout, &plan, &style, resize_mode, keyboard_resize, resize_handle_hit_slop, bind, tree.as_ref(), rows_path.as_ref(), overscan, custom_header);
         let Layout { columns, sizes, .. } = layout;
         let rows_base = col().key("rows").w_full().growth(GrowthSpec::default()).selection_group(selectable_cells);
         let built_gen = state.next_built_gen();

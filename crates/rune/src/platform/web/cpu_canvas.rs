@@ -453,6 +453,7 @@ impl CpuCanvas {
                 };
             let mut scene = Scene::new(instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color_for([w as f32, h as f32]))
                 .srgb_blend(srgb_blend)
+                .dither(rt.dither())
                 .fade_stops(fade_stops)
                 .backdrop_filters(backdrop_filters)
                 .effect_backdrops(effect_backdrops)
@@ -677,8 +678,13 @@ impl CpuCanvas {
             return false;
         }
         let requests = rt.take_subtree_captures();
+        let detached = rt.take_detached_captures();
         for (id, key, options) in requests {
             let res = if let Some(o) = options { self.painter.capture_subtree_with_core(rt, &key, o) } else { self.painter.capture_subtree_core(rt, &key) };
+            rt.resolve_subtree_capture(id, res);
+        }
+        for (id, root, size, opts) in detached {
+            let res = self.painter.capture_el_with_core(rt, *root, size, opts);
             rt.resolve_subtree_capture(id, res);
         }
         true
@@ -750,6 +756,7 @@ fn native_scene_for_attribution<'a>(
 ) -> Scene<'a> {
     let mut scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (size.0.max(1), size.1.max(1)), rt.clear_color())
         .srgb_blend(rt.srgb_blend())
+        .dither(rt.dither())
         .fade_stops(rt.fade_stops())
         .backdrop_filters(rt.backdrop_filters())
         .effect_backdrops(rt.effect_backdrops())

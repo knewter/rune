@@ -11,8 +11,10 @@ impl El {
         rune_core::render_used::mark_layer_isolation(); self.handlers.modal = Some(ModalSpec {
             outside: click_outside,
             wheel_outside: false,
+            primary_repost: false,
             secondary_repost: None,
             scope: None,
+            accessories: Vec::new(),
             dismiss,
         });
         self
@@ -55,6 +57,16 @@ impl El {
     fn set_modal_scope_inner(mut self, key: String) -> Self {
         if let Some(m) = self.modal_mut() {
             m.scope = (!key.is_empty()).then_some(key);
+        }
+        self
+    }
+    #[inline(never)]
+    fn add_modal_accessory_inner(mut self, key: String) -> Self {
+        if !key.is_empty()
+            && let Some(m) = self.modal_mut()
+            && !m.accessories.iter().any(|k| k == &key)
+        {
+            m.accessories.push(key);
         }
         self
     }
@@ -195,6 +207,37 @@ impl El {
         if let Some(m) = self.modal_mut() { m.wheel_outside = enabled; }
         self
     }
+    /// Whether a primary press outside this dismissible modal also reposts to what lies beneath
+    /// once the modal closes (`false` by default).
+    ///
+    /// Only applies when outside clicks can dismiss the modal ([`El::modal`] or [`El::modal_tx`]
+    /// with `click_outside == true`); ignored on [`El::modal_trap`], `click_outside == false`, and
+    /// non-modals. If the dismissal callback leaves the modal open or opens a different modal, the
+    /// reposted press is dropped. A press on the modal's own [`El::anchored`] target only
+    /// dismisses the modal so a toggle trigger does not close and immediately reopen it.
+    pub fn modal_primary_repost(mut self, repost: bool) -> Self {
+        if let Some(m) = self.modal_mut() { m.primary_repost = repost; }
+        self
+    }
+    /// Lets this element (when focused, or when a descendant inside the same active modal is
+    /// focused) receive menu shortcuts before OS and in-window menu accelerators run (`false` by
+    /// default).
+    ///
+    /// Useful for terminal emulators and modal editors that bind chords such as `Ctrl+W`,
+    /// `Ctrl+N`, or `Cmd+K` without inhibiting shortcuts across the whole window. Returning `true`
+    /// from [`El::on_physical_input`] or [`El::on_key`] claims the key; returning `false` lets
+    /// normal routing continue and falls back to the menu (with
+    /// [`Tx::key_fallback`](crate::Tx::key_fallback) reporting `Some(KeyFallback::Menu)` for
+    /// native menu accelerators). Call [`Tx::defer_to_menu`](crate::Tx::defer_to_menu) and return
+    /// `false` to release an unclaimed key straight to the menu ahead of outer `El::on_key` and
+    /// `App::on_key` handlers.
+    #[inline]
+    pub fn claims_menu_keys(mut self, enabled: bool) -> Self {
+        if self.cold.focus.claims_menu_keys != enabled {
+            self.cold_mut().focus.claims_menu_keys = enabled;
+        }
+        self
+    }
     /// Override whether a secondary press (right-click) outside this dismissible modal reposts
     /// to what lies beneath once the modal closes.
     ///
@@ -235,6 +278,25 @@ impl El {
             return self;
         }
         self.set_modal_scope_inner(host.into())
+    }
+    /// Keeps the element keyed `key`, its descendants, and non-modal overlays anchored to or
+    /// portaled from it live while this modal is open, without dismissing it (for example a tab
+    /// strip, titlebar, or IME/formatting toolbar). Chainable to allow multiple accessories.
+    ///
+    /// Unlike [`El::modal_exempt`], which applies globally across every active modal, an accessory
+    /// only exempts `key` from modal layers that declare it: any other active modal whose isolation
+    /// covers that element (such as an inner blocking [`El::modal_trap`] or an enclosing
+    /// whole-window modal) without also listing `key` still blocks it.
+    ///
+    /// Pointer, hover, cursor, window drag/resize, and accessibility follow [`El::modal_exempt`]
+    /// semantics, while initial modal focus and `Tab`/`Shift+Tab` stay trapped inside the modal.
+    /// Pointer focus and IME preservation follow explicit [`El::preserve_focus_on_press`] and
+    /// [`El::keeps_text_selection`] on the accessory subtree. Ignored on non-modals or empty keys.
+    pub fn modal_accessory(self, key: impl Into<String>) -> Self {
+        if self.handlers.get().is_none_or(|h| h.rare_get().is_none_or(|r| r.modal.is_none())) {
+            return self;
+        }
+        self.add_modal_accessory_inner(key.into())
     }
     /// Keeps this element, its descendants, and non-modal overlays anchored to or portaled from it
     /// live outside active modal isolation (default `false`), for custom window chrome such as

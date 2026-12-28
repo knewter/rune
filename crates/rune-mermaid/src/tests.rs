@@ -60,10 +60,14 @@ fn node_style_keeps_contrast_in_dark_and_light_themes() {
 fn dashes_cover_the_line_in_on_off_runs() {
     let mut c = Canvas::default();
     c.dashed(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]], 1.0, Color::WHITE, 3.0, 1.0);
-    let dashes: Vec<&Vec<[f32; 2]>> = c.ops.iter().map(|op| match op { Op::Stroke { points, .. } => points, Op::Fill(..) => unreachable!() }).collect();
+    assert_eq!(c.ops.len(), 1, "dashed line stays a single stroke op");
+    let Op::Stroke { points, dash: Some([on, off]), .. } = &c.ops[0] else { panic!("expected dashed stroke") };
+    let mut dashes = Vec::new();
+    let mut budget = crate::canvas::MAX_DASH_STEPS;
+    crate::canvas::expand_dashes(points, *on, *off, &mut budget, |d| dashes.push(d));
     assert_eq!(dashes.len(), 5, "20 points of line in 4-point periods");
     assert_eq!(dashes[0].first(), Some(&[0.0, 0.0]));
-    let corner = dashes[2];
+    let corner = &dashes[2];
     assert_eq!(corner.len(), 3, "a dash turns the corner: {corner:?}");
     assert!(dist(corner[0], [8.0, 0.0]) < 1e-4 && dist(corner[1], [10.0, 0.0]) < 1e-4 && dist(corner[2], [10.0, 1.0]) < 1e-4);
 }
@@ -174,7 +178,11 @@ fn dashes_stop_on_huge_and_non_finite_lengths() {
     for end in [1e9, f32::INFINITY, f32::NAN] {
         let mut c = Canvas::default();
         c.dashed(&[[0.0, 0.0], [end, 0.0]], 1.0, ink, 4.0, 3.0);
-        assert!(c.ops.len() <= 20_000);
+        assert!(c.ops.len() <= 1);
+        let mut count = 0usize;
+        let mut budget = crate::canvas::MAX_DASH_STEPS;
+        crate::canvas::expand_dashes(&[[0.0, 0.0], [end, 0.0]], 4.0, 3.0, &mut budget, |_| count += 1);
+        assert!(count <= crate::canvas::MAX_DASH_STEPS);
     }
 }
 
@@ -203,6 +211,7 @@ fn min_scale_zero_fits_any_width() {
 }
 
 /// The bare drawing is the card's drawing without the card: the same size, plus its title.
+#[cfg(feature = "ui")]
 #[test]
 fn a_drawing_is_the_card_without_its_padding() {
     let roomy = DiagramStyle { max_width: 4000.0, ..DiagramStyle::neutral(true) };
@@ -243,6 +252,7 @@ fn style_hash(style: &DiagramStyle) -> u64 {
     h.finish()
 }
 
+#[cfg(feature = "ui")]
 #[test]
 fn max_items_defaults_to_400_and_opts_in_to_larger_flowcharts() {
     // 210 nodes + 209 edges = 419 items: rejected at default 400, accepted with max_items(1_000).
@@ -281,6 +291,7 @@ fn max_items_defaults_to_400_and_opts_in_to_larger_flowcharts() {
     assert!(render(&dag, &big).is_some());
 }
 
+#[cfg(feature = "ui")]
 #[test]
 fn max_items_clamps_bounds_ignores_directives_and_keys_scene_cache() {
     let def = DiagramStyle::neutral(true);
@@ -357,7 +368,7 @@ fn a_class_name_ending_in_one_tilde_is_unreadable_not_a_panic() {
     let style = DiagramStyle::neutral(true);
     for src in ["classDiagram\n  class A~", "classDiagram\n  A~ --> B", "classDiagram\n  A~ : +f()"] {
         assert!(!supported(src), "{src:?} has no class to draw");
-        assert!(try_render(src, &style).is_err(), "{src:?} renders nothing, cleanly");
+        assert!(try_render_svg_bare(src, &style).is_err(), "{src:?} renders nothing, cleanly");
     }
 }
 

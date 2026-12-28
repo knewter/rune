@@ -28,6 +28,8 @@ pub(crate) mod cpu;
 #[cfg(target_os = "android")]
 mod draw;
 #[cfg(any(target_os = "android", test))]
+mod present;
+#[cfg(any(target_os = "android", test))]
 pub(crate) mod telemetry;
 #[cfg(target_os = "android")]
 pub(crate) use telemetry::AndroidGpuTelemetry;
@@ -36,7 +38,7 @@ pub(crate) use telemetry::AndroidGpuTelemetry;
 #[cfg(any(target_os = "android", test))]
 pub(crate) fn report_android_backend_fallback(backend: rune_gpu::Backends, prior_errors: &str) {
     let message = format!("android GPU surface using {backend:?} after prior backend failure ({prior_errors})");
-    eprintln!("rune: {message}");
+    rune_core::eprintln_lossy!("rune: {message}");
     rune_core::diagnostic::emit(
         rune_core::diagnostic::DiagnosticSubsystem::Gpu,
         rune_core::diagnostic::DiagnosticSeverity::Degraded,
@@ -166,7 +168,7 @@ pub(super) fn acquire_guarded<T>(
                 }
                 if let Err(error) = reconfigure() {
                     let msg = format!("android surface refused reconfiguration: {error}");
-                    eprintln!("rune: {msg}");
+                    rune_core::eprintln_lossy!("rune: {msg}");
                     rune_core::diagnostic::emit(
                         rune_core::diagnostic::DiagnosticSubsystem::Surface,
                         rune_core::diagnostic::DiagnosticSeverity::Error,
@@ -221,7 +223,7 @@ pub(super) const ANDROID_FRAME_CALLBACK_PACED: bool = true;
 /// Restricted to Vulkan (where `wgpu::Queue` submit/present is thread-safe by spec), plain
 /// submissions without pending native-video waits, healthy devices, and `!sync_env_forced`
 /// (`RUNE_SYNC_PRESENT=1` opt-out); GLES stays inline to avoid thread-bound EGL context contention.
-#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn can_offload_present_with(
     backend: rune_gpu::Backend,
     submits_plainly: bool,
@@ -247,7 +249,7 @@ pub(super) fn can_offload_present(
 /// SurfaceFlinger before `on_ready` fires and before background `warm_effects()` shader compiles
 /// contend for the device. Steady-state frames (`surface_presented == true`) keep offloading
 /// unless `RUNE_SYNC_PRESENT=1` forces inline submit/present on Android (matching Windows).
-#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn can_offload_surface_present(
     backend: rune_gpu::Backend,
     submits_plainly: bool,
@@ -441,7 +443,7 @@ impl AndroidSurface {
         let (config, alpha, effective_transparent, size, scale) = acquired.configured;
         if transparent && !effective_transparent {
             let msg = "android surface transparency is unavailable on this GPU adapter; using an opaque surface";
-            eprintln!("rune: {msg}");
+            rune_core::eprintln_lossy!("rune: {msg}");
             rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Degraded, rune_core::diagnostic::DiagnosticCode::SurfaceTransparencyUnavailable, None, msg);
         }
         let is_vulkan = acquired.gpu.adapter.get_info().backend == rune_gpu::Backend::Vulkan;
@@ -604,7 +606,7 @@ impl AndroidSurface {
         let (config, alpha, effective_transparent, size, scale) = acquired.configured;
         if transparent && !effective_transparent {
             let msg = "android surface transparency is unavailable on this GPU adapter; using an opaque surface";
-            eprintln!("rune: {msg}");
+            rune_core::eprintln_lossy!("rune: {msg}");
             rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Degraded, rune_core::diagnostic::DiagnosticCode::SurfaceTransparencyUnavailable, None, msg);
         }
         if acquired.replaced_gpu {
@@ -658,12 +660,12 @@ impl AndroidSurface {
         );
         if want_transparent && !alpha.transparent {
             let msg = "android surface transparency is unavailable on this GPU adapter; using an opaque surface";
-            eprintln!("rune: {msg}");
+            rune_core::eprintln_lossy!("rune: {msg}");
             rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Degraded, rune_core::diagnostic::DiagnosticCode::SurfaceTransparencyUnavailable, None, msg);
         }
         if let Err(error) = apply_alpha_config(&mut attached.config, alpha, |c| crate::window::configure(&attached.surface, &self.gpu, c)) {
             let msg = format!("android surface refused alpha-mode reconfiguration: {error}");
-            eprintln!("rune: {msg}");
+            rune_core::eprintln_lossy!("rune: {msg}");
             rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Error, rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed, None, &msg);
             return self.effective_transparent;
         }
@@ -678,13 +680,17 @@ impl AndroidSurface {
     pub(crate) fn generation(&self) -> u64 { self.generation }
     pub(crate) fn gpu_generation(&self) -> u64 { self.gpu_generation }
     pub(crate) fn gpu(&self) -> &Gpu { &self.gpu }
+    pub(crate) fn gpu_arc(&self) -> &Arc<Gpu> { &self.gpu }
+    pub(crate) fn flush_present_for_capture(&mut self) { drop(self.wait_present()); }
     pub(crate) fn invalidate_cached_gpu(&self) { super::prewarm::invalidate_gpu(&self.gpu); }
 
-    /// Re-syncs an existing per-page [`Renderer`] after swapchain reattachment.
+    /// Re-syncs an existing per-page [`Renderer`] after swapchain reattachment on the same GPU.
     pub(crate) fn sync_renderer(&self, renderer: &mut Renderer, rt: &mut RuntimeCore) {
-        rt.set_outline_gliding(self.gpu.outline_gliding());
         if let Some(attached) = &self.surface {
-            let target_format = crate::window::blend_target(attached.config.format, rt.srgb_blend());
+            let srgb_blend = rt.srgb_blend();
+            let target_format = crate::window::blend_target(attached.config.format, srgb_blend);
+            if renderer.format() == target_format && renderer.srgb_blend() == srgb_blend { return; }
+            rt.set_outline_gliding(self.gpu.outline_gliding());
             crate::window::rebuild_renderer_core(&self.gpu.device, renderer, target_format, rt);
         }
     }
@@ -720,7 +726,7 @@ impl AndroidSurface {
                 |candidate| crate::window::configure(&attached.surface, &self.gpu, candidate),
             ) {
                 let msg = format!("android surface refused its new size: {error}");
-                eprintln!("rune: {msg}");
+                rune_core::eprintln_lossy!("rune: {msg}");
                 rune_core::diagnostic::emit(
                     rune_core::diagnostic::DiagnosticSubsystem::Surface,
                     rune_core::diagnostic::DiagnosticSeverity::Error,

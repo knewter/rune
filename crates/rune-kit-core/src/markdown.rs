@@ -89,6 +89,7 @@ mod plain;
 mod render;
 mod renderers;
 mod shortcuts;
+mod source_map;
 mod stream;
 mod style;
 mod table;
@@ -98,8 +99,9 @@ mod transform;
 
 pub use bidi::{block_dir, inline_dir, prose_dir, table_dir};
 pub use dialect::Dialect;
-pub use find::{Case, Rendered, find, find_with, find_with_transform};
-pub use frames::{CodeFrame, DiagramFrame, DiffFrame, QuoteFrame, TableFrame, TableHeaderCell};
+pub use source_map::MarkdownSourceMap;
+pub use find::{Case, Rendered, TextStep, find, find_with, find_with_transform};
+pub use frames::{AlertKind, CodeFrame, DiagramFrame, DiffFrame, QuoteFrame, TableFrame, TableHeaderCell};
 pub use image::{ImageFrame, MissingImage};
 pub use inline_text::{InlineBlockKind, InlineBoxItem, InlineBoxPlacement, InlineDecorations, InlineTextCtx};
 pub use renderers::{
@@ -110,8 +112,8 @@ pub use renderers::{
     uninstall_diagram_renderer, uninstall_fence, uninstall_fence_placeholder, uninstall_inline_math_renderer,
     uninstall_math_renderer,
 };
-pub use style::{DEFAULT_DIAGRAM_MAX_ITEMS, DiagramPaint, MAX_DIAGRAM_ITEMS, MarkdownStyle};
-pub use table::{Table, TablePlan, TableShrink};
+pub use style::{DEFAULT_DIAGRAM_MAX_ITEMS, DiagramPaint, ListMarker, MAX_DIAGRAM_ITEMS, MarkdownStyle};
+pub use table::{Table, TableBleed, TablePlan, TableShrink};
 pub use task::TaskActiveMark;
 pub use text_links::TextLink;
 pub use transform::{InputEdit, InputTransform, parse_with_transform};
@@ -124,6 +126,7 @@ pub use cache::{
     trim_unused,
 };
 pub use highlight::{Highlight, HighlightItem};
+use builder::VisibleBlocksWire;
 use links::{CodeLink, LinkHelp, LinkLook, LinkRing, LinkTargets, LinkWire};
 #[cfg(test)]
 use memo::{block_builds, reset_block_builds};
@@ -140,7 +143,7 @@ use cache::{
 };
 pub(super) use frames::CodeWire;
 use frames::FrameWire;
-use frames::{CodeFrameFn, CodeWrapFn, DiffFrameFn, QuoteWire, TableCollapsedFn, TableColumnHiddenFn, TableFrameFn, TableHeaderCellFn, TaskWire};
+use frames::{CodeFrameFn, CodeWrapFn, DetailsWire, DiffFrameFn, QuoteWire, TableCollapsedFn, TableColumnHiddenFn, TableFrameFn, TableHeaderCellFn, TaskWire};
 #[cfg(test)]
 use parser::parse_doc;
 #[cfg(test)]
@@ -236,7 +239,11 @@ pub struct Markdown {
     streaming_motion: bool,
     stable_block_paths: bool,
     windowed: bool,
+    on_visible_blocks: Option<VisibleBlocksWire>,
+    on_visible_blocks_key: Option<u64>,
     on_link: Option<LinkWire>,
+    on_link_call: Option<links::ErasedLinkCall>,
+    on_highlight: Option<links::HighlightWire>,
     on_link_secondary: Option<LinkWire>,
     on_link_hover: Option<LinkWire>,
     link_keys: links::LinkMemoKeys,
@@ -252,12 +259,15 @@ pub struct Markdown {
     inline_text: Option<inline_text::InlineTextWire>,
     inline_text_key: Option<u64>,
     selectable: bool,
+    word_at: Option<LinkWire>,
     copy_source: bool,
+    copy_source_with: Option<source_map::CopySourceWithFn>,
     copy_html: bool,
     mono_tab_columns: std::num::NonZeroU8,
     scroll_wide: bool,
     wrap_code: bool,
     wrap_anywhere: bool,
+    word_break: rune::WordBreak,
     tentative: Option<rune::Direction>,
     highlighter: Highlighter,
     renderers: Option<MarkdownRenderers>,
@@ -269,6 +279,7 @@ pub struct Markdown {
     code_wrap: Option<CodeWrapFn>,
     code_wrap_key: Option<u64>,
     quote_frame: Option<QuoteWire>,
+    details: Option<DetailsWire>,
     table_frame: Option<TableFrameFn>,
     table_header_cell: Option<TableHeaderCellFn>,
     table_frame_key: Option<u64>,
@@ -276,6 +287,7 @@ pub struct Markdown {
     table_column_hidden: Option<TableColumnHiddenFn>,
     table_state_key: Option<u64>,
     link_favicon: Option<link_icon::FaviconWire>,
+    link_mark: Option<link_icon::LinkMarkWire>,
     link_pill: Option<links::LinkPillWire>,
     emoji: Option<emoji::EmojiWire>,
     images: Option<image::ImageWire>,
@@ -285,6 +297,7 @@ pub struct Markdown {
     justify: bool,
     reveal_lines: Option<f32>,
     heading_level_offset: u8,
+    preserve_list_numbers: bool,
 }
 
 #[cfg(test)]
@@ -317,9 +330,12 @@ impl Markdown {
         let view_doc_slot = if doc_id.is_none() { render::next_view_doc_slot() } else { None };
         let base_can_cache = !self.streaming
             && self.stream_key.is_none()
+            && self.on_visible_blocks.as_ref().is_none_or(|w| !w.captures || self.on_visible_blocks_key.is_some())
             && links::wire_memoable(self.on_link.as_ref(), self.link_keys.on_link)
             && links::wire_memoable(self.on_link_secondary.as_ref(), self.link_keys.on_link_secondary)
             && links::wire_memoable(self.on_link_hover.as_ref(), self.link_keys.on_link_hover)
+            && links::highlight_wire_memoable(self.on_highlight.as_ref(), self.link_keys.on_highlight)
+            && links::wire_memoable(self.word_at.as_ref(), None)
             && self.link_look.is_none()
             && (self.link_help.is_none() || self.link_keys.link_help.is_some())
             && self.link_ring.is_none()
@@ -329,7 +345,7 @@ impl Markdown {
             && self.text_links.is_none()
             && self.inline_text.is_none()
             && self.on_task.is_none()
-            && !(self.selectable && (self.copy_source || !self.copy_html))
+            && !(self.selectable && (self.copy_source || self.copy_source_with.is_some() || !self.copy_html))
             && self.mono_tab_columns == rune::text::DEFAULT_MONO_TAB_COLUMNS
             && self.highlighter.is_builtin()
             && self.renderers.is_none()
@@ -338,9 +354,11 @@ impl Markdown {
             && self.diff_frame.is_none()
             && (self.code_wrap.is_none() || self.code_wrap_key.is_some())
             && self.quote_frame.is_none()
+            && self.details.is_none()
             && ((self.table_frame.is_none() && self.table_header_cell.is_none()) || self.table_frame_key.is_some())
             && ((self.table_collapsed.is_none() && self.table_column_hidden.is_none()) || self.table_state_key.is_some())
             && (self.link_favicon.is_none() || self.link_keys.link_favicon.is_some())
+            && (self.link_mark.is_none() || self.link_keys.link_mark.is_some())
             && self.link_pill.is_none()
             && self.emoji.is_none()
             && self.images.is_none()
@@ -377,7 +395,8 @@ impl Markdown {
             // built-in math (including entity/backslash-escaped fence labels), so only windowed
             // height estimates, GFM tables, and keyed `code_frame` (`CodeFrame::overflows`) read
             // `text_width` (`diagram_frame`, `code_wrap`, `link_help`, and `link_favicon` do not).
-            let include_text_width = self.windowed || hints.has_pipe() || self.code_frame.is_some();
+            let include_text_width =
+                self.windowed || self.on_visible_blocks.is_some() || hints.has_pipe() || self.code_frame.is_some();
             let h = self.memo_digest(
                 src_ref.len(),
                 src_digest,
@@ -413,7 +432,11 @@ impl Markdown {
         renderer_gen: u64,
     ) -> (u64, u64) {
         let style_digest = style::hash::cached_digest(style);
-        let opt_doc_id = if settled_greedy_tail || self.windowed { doc_id } else { None };
+        let opt_doc_id = if settled_greedy_tail || self.windowed || self.on_visible_blocks.is_some() {
+            doc_id
+        } else {
+            None
+        };
         let opt_reveal_lines = self.reveal_lines.map(f32::to_bits);
         let has_extras = include_text_width
             || root_key.is_some()
@@ -428,12 +451,16 @@ impl Markdown {
             || self.table_header_cell.is_some()
             || self.table_collapsed.is_some()
             || self.table_column_hidden.is_some()
+            || self.on_visible_blocks.is_some()
             || self.on_link.is_some()
             || self.on_link_secondary.is_some()
             || self.on_link_hover.is_some()
+            || self.on_highlight.is_some()
             || self.link_help.is_some()
-            || self.link_favicon.is_some();
-        let Dialect { autolink, autolink_code, hard_breaks, html_as_text, math_allow_suffix } = self.dialect;
+            || self.link_favicon.is_some()
+            || self.link_mark.is_some()
+            || self.word_at.is_some();
+        let Dialect { autolink, autolink_code, hard_breaks, html_as_text, html_breaks, math_allow_suffix, alerts, details, footnotes } = self.dialect;
         let reveal_unit = match self.reveal_unit {
             rune::RevealUnit::Word => 0u32,
             rune::RevealUnit::Grapheme => 1u32,
@@ -470,8 +497,9 @@ impl Markdown {
             | (tentative << 19)
             | (u32::from(has_extras) << 21)
             | (u32::from(include_text_width) << 22)
+            | (u32::from(self.preserve_list_numbers) << 23)
             | (u32::from(self.heading_level_offset) << 24);
-        let words: [u64; 7] = [
+        let words: [u64; 8] = [
             src_len as u64,
             src_digest.0,
             src_digest.1,
@@ -479,8 +507,9 @@ impl Markdown {
             style_digest.1,
             renderer_gen,
             (u64::from(self.reveal.to_bits()) << 32) | u64::from(flags),
+            u64::from(alerts) | (u64::from(details) << 1) | (u64::from(html_breaks) << 2) | (u64::from(footnotes) << 3) | (u64::from(self.word_break as u8) << 8),
         ];
-        let mut buf = [0u8; 56];
+        let mut buf = [0u8; 64];
         for (chunk, word) in buf.chunks_exact_mut(8).zip(words) {
             chunk.copy_from_slice(&word.to_ne_bytes());
         }
@@ -506,11 +535,15 @@ impl Markdown {
                 self.on_link.as_ref().map(|w| (w.type_id, self.link_keys.on_link)),
                 self.on_link_secondary.as_ref().map(|w| (w.type_id, self.link_keys.on_link_secondary)),
                 self.on_link_hover.as_ref().map(|w| (w.type_id, self.link_keys.on_link_hover)),
+                self.on_highlight.as_ref().map(|w| (w.type_id, self.link_keys.on_highlight)),
                 self.link_help.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_help)),
                 self.link_favicon.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_favicon)),
+                self.link_mark.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_mark)),
             );
             frame_keys.hash(&mut h);
             link_ident.hash(&mut h);
+            self.word_at.as_ref().map(|w| w.type_id).hash(&mut h);
+            self.on_visible_blocks.as_ref().map(|w| (w.type_id, self.on_visible_blocks_key)).hash(&mut h);
         }
         h.finish128()
     }
@@ -567,6 +600,12 @@ impl Markdown {
                 dialect: self.dialect,
                 streaming: self.streaming,
             });
+        let list_numbers = if self.preserve_list_numbers && !tasks.is_empty() && parser::has_ordered_list(&blocks) {
+            let nums = parser::written_list_numbers(src_ref, self.dialect);
+            (nums.len() == tasks.len()).then(|| Rc::new(nums))
+        } else {
+            None
+        };
         let copy_src = if self.selectable && self.copy_source {
             let owned_src = std::mem::take(&mut self.src);
             Some(Rc::new(match (borrowed_src, copy_snap) {
@@ -586,19 +625,21 @@ impl Markdown {
             settled_greedy_tail,
             allow_inner_memo,
             tail_para_closed,
+            list_numbers,
             ..self.renderer(style, sources, tasks)
         };
         let windowed_blocks = self.windowed && blocks.len() > render::WINDOW_BLOCKS_MIN;
-        let stable = stable_paths && !blocks.is_empty();
-        let chunked = !windowed_blocks && keys.is_empty()
+        let virtual_blocks = windowed_blocks || self.on_visible_blocks.is_some();
+        let stable = stable_paths && !virtual_blocks && !blocks.is_empty();
+        let chunked = !virtual_blocks && keys.is_empty()
             && (stable || (blocks.len() > render::LEAF_SIZE && chunks.is_some()));
         // The settled parser needs no incremental summaries. An empty index renders the
         // same ranges without claiming any cached groups.
         let empty;
-        let render_chunks = if chunked && chunks.is_none() {
+        let render_chunks = if chunked && (chunks.is_none() || r.list_numbers.is_some()) {
             empty = render::ChunkIndex::default();
             Some(&empty)
-        } else if chunked || windowed_blocks {
+        } else if chunked || virtual_blocks {
             chunks.as_deref()
         } else {
             None
@@ -626,24 +667,47 @@ impl Markdown {
         let plain_fallback = move |sel: &rune::TextSelection| {
             (!copy_html && (!sel.text().is_empty() || sel.truncated())).then(|| sel.text().to_owned())
         };
-        let root = if let Some(copy_src) = copy_src {
-            let names = if chunked || (windowed_blocks && keys.is_empty()) {
+        let copy_with = if self.selectable { self.copy_source_with.clone() } else { None };
+        let root = if copy_src.is_some() || copy_with.is_some() {
+            let names = if chunked || (virtual_blocks && keys.is_empty()) {
                 Vec::new()
             } else {
                 rendered_keys(blocks.len(), &keys)
             };
-            if windowed_blocks {
+            let smap = copy_with.as_ref().map(|_| {
+                let map_rc = if virtual_blocks {
+                    Rc::new(maps.as_slice().to_vec())
+                } else {
+                    Rc::clone(&maps)
+                };
+                MarkdownSourceMap::from_parts(map_rc, names.clone(), chunked, virtual_blocks)
+            });
+            if virtual_blocks {
                 // Detach from `Parsed`'s `Rc<Vec<usize>>` so streaming appends keep strong count 1.
                 let starts_copy: Box<[usize]> = starts.as_slice().into();
                 root.selection_copy(move |sel| {
-                    copy_src
-                        .with_str(|s| source_copy(s, &starts_copy, &names, false, true, sel))
+                    copy_with
+                        .as_ref()
+                        .zip(smap.as_ref())
+                        .and_then(|(f, m)| f(sel, m))
+                        .or_else(|| {
+                            copy_src
+                                .as_ref()
+                                .and_then(|cs| cs.with_str(|s| source_copy(s, &starts_copy, &names, false, true, sel)))
+                        })
                         .or_else(|| plain_fallback(sel))
                 })
             } else {
                 root.selection_copy(move |sel| {
-                    copy_src
-                        .with_str(|s| source_copy(s, &starts, &names, chunked, false, sel))
+                    copy_with
+                        .as_ref()
+                        .zip(smap.as_ref())
+                        .and_then(|(f, m)| f(sel, m))
+                        .or_else(|| {
+                            copy_src
+                                .as_ref()
+                                .and_then(|cs| cs.with_str(|s| source_copy(s, &starts, &names, chunked, false, sel)))
+                        })
                         .or_else(|| plain_fallback(sel))
                 })
             }
@@ -700,5 +764,7 @@ mod task_tests;
 mod tests;
 #[cfg(test)]
 mod trailing_tests;
+#[cfg(test)]
+mod visible_blocks_tests;
 #[cfg(test)]
 mod wrap_diff_tests;

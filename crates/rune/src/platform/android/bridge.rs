@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 mod attach;
+mod context;
+pub use context::{application_context, java_vm};
+pub(super) use context::capture_application_context;
 #[cfg(test)]
 pub(super) mod thread_name;
 
@@ -68,7 +71,7 @@ pub(super) fn jni_guard<R>(fallback: R, body: impl FnOnce() -> R) -> R {
                 .map(|text| (*text).to_owned())
                 .or_else(|| payload.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "non-string panic payload".to_owned());
-            eprintln!("rune: android JNI handler panicked: {message}");
+            rune_core::eprintln_lossy!("rune: android JNI handler panicked: {message}");
             fallback
         }
     }

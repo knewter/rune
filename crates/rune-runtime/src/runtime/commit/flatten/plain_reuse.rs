@@ -252,6 +252,8 @@ pub fn is_plain_virtual_container(el: &El) -> bool {
         && !r.animated_changes
         && !r.unmirrored
         && r.lang.is_none()
+        && r.text_wrap.is_none()
+        && r.font_synthesis.is_none()
         && !r.width_leads
         && !r.instant_entrances
         && !r.mount_whole
@@ -262,11 +264,15 @@ pub fn is_plain_virtual_container(el: &El) -> bool {
         && r.transition_motion.is_none()
         && r.transition_opacity_motion.is_none()
         && !r.enter_in_instant
+        && !r.opacity_in_unprompted
         && r.matched.is_none()
         && r.matched_motion.is_none()
         && r.wheel_scrolls.is_none()
         && r.stick_bottom_stop.is_none()
+        && r.maintain_visible.is_none()
         && r.scroll_snap.is_none()
+        && r.scroll_physics.is_none()
+        && r.key_scroll.is_none()
         && r.on_path.is_none()
         && r.sticky.is_none()
         && r.scroll_edges == crate::el::ScrollEdges::default()
@@ -402,9 +408,11 @@ pub(super) struct MatchedPlainRoot {
         && !parent_node.directed()
         && parent_node.flow() == crate::el::Flow::Ltr
         && parent_node.trace_namespace.is_none()
+        && parent_node.text_wrap.is_none()
         && parent_node.text().is_none()
         && parent_node.hover_within_idx != types::NodeTables::OVERFLOW
         && parent_node.lang_idx != types::NodeTables::OVERFLOW
+        && parent_node.font_synthesis().is_all()
 }
 
 /// Whether `parent_node` permits coalescing contiguous keyed plain siblings (non-growth,

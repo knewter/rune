@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Stage, package, verify, and (optionally) publish Rune's 28-crate development build
-# (`rune-ui`, twenty-one `rune-ui-*` internal crates, and six
+# Stage, package, verify, and (optionally) publish Rune's 74-crate development build
+# (`rune-ui`, 65 `rune-ui-*` internal crates, and 8
 # public `rune-ui-*` companion crates) to crates.io without modifying any committed manifest in the repository.
 #
 # Usage:
@@ -18,9 +18,9 @@ usage() {
 Usage: scripts/publish-crates.sh --version <semver> [options]
 
 Stages a clean git archive of <rev> outside the repository, rewrites only the
-staged manifests for the 28-crate publish closure (rune-ui, twenty-one rune-ui-*
-internal crates, and six public rune-ui-*
-companion crates), scans for public-repo hygiene and secrets, packages all 28
+staged manifests for the 74-crate publish closure (rune-ui, 65 rune-ui-*
+internal crates, and 8 public rune-ui-*
+companion crates), scans for public-repo hygiene and secrets, packages all 74
 .crate archives in dependency order, verifies an isolated unpacked consumer
 build, and publishes only when --publish is explicitly passed.
 
@@ -158,7 +158,7 @@ fi
 CARGO_TARGET_HOST="$(to_host_path "$TARGET_DIR")"
 export CARGO_TARGET_DIR="$CARGO_TARGET_HOST"
 
-# 71-crate publish closure (core + public companion crates) in topological publish order:
+# 74-crate publish closure (core + public companion crates) in topological publish order:
 #   folder|repo_package|published_name|lib_name|license
 CRATES=(
   "crates/rune-wgsl|rune-wgsl|rune-ui-wgsl|rune_ui_wgsl|MIT"
@@ -170,6 +170,7 @@ CRATES=(
   "crates/rune-layout|rune-layout|rune-ui-layout|rune_ui_layout|MIT"
   "crates/rune-deflate|rune-deflate|rune-ui-deflate|rune_ui_deflate|MIT"
   "crates/rune-sha|rune-sha|rune-ui-sha|rune_ui_sha|MIT"
+  "crates/rune-rand|rune-rand|rune-ui-rand|rune_ui_rand|MIT"
   "crates/rune-codecs|rune-codecs|rune-ui-codecs|rune_ui_codecs|MIT"
   "crates/rune-avif-parse|rune-avif-parse|rune-ui-avif-parse|rune_ui_avif_parse|MIT"
   "crates/rune-exr|rune-exr|rune-ui-exr|rune_ui_exr|MIT"
@@ -232,6 +233,8 @@ CRATES=(
   "crates/rune-mermaid|rune-mermaid|rune-ui-mermaid|rune_mermaid|MIT"
   "crates/rune-kit-core|rune-kit-core|rune-ui-kit-core|rune_kit_core|MIT AND OFL-1.1 AND (MIT OR Apache-2.0) AND Unicode-3.0"
   "crates/rune-kit|rune-kit|rune-ui-kit|rune_kit|MIT"
+  "crates/rune-i18n|rune-i18n|rune-ui-i18n|rune_i18n|MIT AND Unicode-3.0"
+  "crates/rune-notify|rune-notify|rune-ui-notify|rune_notify|MIT"
 )
 CRATE_COUNT="${#CRATES[@]}"
 
@@ -509,7 +512,9 @@ rewrite_crate_manifest() {
         pub_name == "rune-ui-headless" || \
         pub_name == "rune-ui-mermaid" || \
         pub_name == "rune-ui-kit-core" || \
-        pub_name == "rune-ui-kit")
+        pub_name == "rune-ui-kit" || \
+        pub_name == "rune-ui-i18n" || \
+        pub_name == "rune-ui-notify")
     }
     function flush_pkg() {
       if (pkg_flushed) return
@@ -733,7 +738,9 @@ scan_tree() {
       | grep -Fv 'host.example.ts.net' \
       | grep -Ev '(^|/)src/tray/file_drop_tests\.rs:[0-9]+:.*(/Users/alice/)' \
       | grep -Ev '(^|/)src/platform/macos/drop/staging\.rs:[0-9]+:.*(/private/var/folders)' \
-      | grep -Ev '(^|/)src/platform/macos/drop_tests\.rs:[0-9]+:.*(/Users/alice/|/private/var/folders/)' || true
+      | grep -Ev '(^|/)src/platform/macos/drop_tests\.rs:[0-9]+:.*(/Users/alice/|/private/var/folders/)' \
+      | grep -Ev '(^|/)src/(image_tests|tests|windows_tests)\.rs:[0-9]+:.*(/Users/(me|Alice|A & B|A &amp; B|A%20%26%20B)/)' \
+      | grep -Ev '(^|/)src/ios_tests\.rs:[0-9]+:.*(/private/var/containers/Hello\.app)' || true
     find "$@" -type f \
         ! -path '*/tests/*' \
         ! -path '*/examples/*' \
@@ -844,6 +851,8 @@ rune-ui-headless = "=$VERSION"
 rune-ui-kit-core = { version = "=$VERSION", features = ["markdown", "mermaid", "math"] }
 rune-ui-kit = "=$VERSION"
 rune-ui-register = "=$VERSION"
+rune-ui-i18n = { version = "=$VERSION", features = ["codegen"] }
+rune-ui-notify = "=$VERSION"
 
 [patch.crates-io]
 EOF
@@ -851,7 +860,8 @@ EOF
     IFS='|' read -r _dir _repo_pkg pub_name _lib_name _lic <<< "$entry"
     printf '%s = { path = "../unpacked/%s-%s" }\n' "$pub_name" "$pub_name" "$VERSION"
   done
-  for v in "${PATCHED_VENDOR_CRATES[@]}"; do
+  # Guard empty-array expansion for bash < 4.4 (macOS /bin/bash 3.2) under set -u.
+  for v in ${PATCHED_VENDOR_CRATES[@]+"${PATCHED_VENDOR_CRATES[@]}"}; do
     IFS='|' read -r patch_crate patch_path <<< "$v"
     printf '%s = { path = "../../src/%s" }\n' "$patch_crate" "$patch_path"
   done

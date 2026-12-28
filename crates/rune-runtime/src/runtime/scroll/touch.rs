@@ -438,9 +438,10 @@ impl RuntimeCore {
     /// overscrolled so resuming a caught rebound continues monotonically with zero backward snap.
     #[doc(hidden)] pub fn touch_pan_origin(&self, id: NodeId, horizontal: bool) -> Option<f64> {
         let rubber = self.allows_rubber_band(id, horizontal);
+        let stretcher = rubber.then(|| self.stretcher_for(id, horizontal, StretchCurve::Touch));
         self.scroll.scrolls.get(&id).map(|st| {
             let (offset, max) = if horizontal { (st.x.offset, st.x.max) } else { (st.offset, st.max) };
-            if rubber { inv_rubber_band(offset, max) } else { offset }
+            stretcher.as_ref().map_or(offset, |s| s.inv_stretch(offset, max))
         })
     }
 
@@ -547,6 +548,7 @@ impl RuntimeCore {
         if self.pointer.touch_scroll().is_some_and(|c| c.id() == p.id() && c.horizontal() == p.horizontal()) {
             return;
         }
+        self.scroll.physics.clear_for(p.id(), p.horizontal());
         let stick = !p.horizontal()
             && self.tree.slot_of_id(p.id())
                 .and_then(|i| self.tree.node(i).scroll)
@@ -618,6 +620,7 @@ impl RuntimeCore {
         'effects: for effect in effects {
             match effect {
                 TouchEffect::Halt(id) => {
+                    self.scroll.physics.clear_for(id, false);
                     let was_snap = self.scroll.scrolls.get_mut(&id).is_some_and(|st| {
                         let was_snap = matches!(st.mode, ScrollMode::Glide { to: GlideTo::Snap(_), .. });
                         if was_snap { sanitize_axis(st, false); }
@@ -631,6 +634,7 @@ impl RuntimeCore {
                     }
                 }
                 TouchEffect::StopAcross(id) => {
+                    self.scroll.physics.clear_for(id, true);
                     let was_snap = if let Some(st) = self.scroll.scrolls.get_mut(&id)
                         && (matches!(st.x.motion, XMotion::Momentum(_) | XMotion::Wheel(_) | XMotion::Glide { snap: true, .. })
                             || st.coast_elastic[0]
@@ -656,6 +660,7 @@ impl RuntimeCore {
                         let (off, max) = sanitize_axis(st, horizontal);
                         (if horizontal { st.x.toward(clamped) as f32 } else { -clamped as f32 }, off, max)
                     }) else { continue };
+                    self.scroll.physics.clear_for(id, horizontal);
                     let at_wall = !self.allows_rubber_band(id, horizontal)
                         && ((off <= 0.0 && offset_vel < 0.0) || (off >= max && offset_vel > 0.0));
                     if at_wall {
@@ -673,18 +678,19 @@ impl RuntimeCore {
                         self.snap_at_rest(id, horizontal);
                         continue;
                     }
-                    if self.start_snap_fling_with_stop(id, horizontal, offset_vel, coast_stop_vel(touch_origin), false) {
+                    let keep_reduced = touch_origin && self.tree.slot_of_id(id).is_some_and(|i| self.tree.node(i).scroll_edges.keep_under_reduced_motion());
+                    if self.start_snap_fling_with_stop(id, horizontal, offset_vel, coast_stop_vel(touch_origin), keep_reduced) {
                         *self.pointer.touch_scroll_mut() = None;
                         continue;
                     }
-                    if let Some(st) = self.scroll.scrolls.get_mut(&id) {
-                        if horizontal { st.x.set_coast(offset_vel) } else { st.mode = st.mode.to_momentum(offset_vel) }
-                    }
+                    self.begin_touch_fling(id, horizontal, off, offset_vel, max);
                 }
                 TouchEffect::Pan { id, origin, horizontal, d } => {
                     if self.is_touch_viewport_hidden(id) || !d.is_finite() || !origin.is_finite() { continue; }
+                    self.scroll.physics.clear_for(id, horizontal);
                     let curve = self.pointer.touch_scroll().map_or(StretchCurve::Touch, TouchScroll::curve);
                     let allow_rubber = self.allows_rubber_band(id, horizontal);
+                    let stretcher = self.stretcher_for(id, horizontal, curve);
                     let (track_hand, now) = (self.tracks_hand_scroll_hover(), self.now_clock());
                     let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
                     let toward = if horizontal { st.x.toward(f64::from(d)) } else { -f64::from(d) };
@@ -693,7 +699,7 @@ impl RuntimeCore {
                     let before = *offset;
                     let raw = origin + toward;
                     let clamped = raw.clamp(0.0, max);
-                    *offset = if allow_rubber { curve.stretch(raw, max) } else { clamped };
+                    *offset = if allow_rubber { stretcher.stretch(raw, max) } else { clamped };
                     let moved = !before.is_finite() || (*offset - before).abs() > 1e-6;
                     let axis = if horizontal { 0 } else { 1 };
                     st.clear_fling_axis(axis);
@@ -715,16 +721,14 @@ impl RuntimeCore {
                     if self.is_touch_viewport_hidden(id) { continue; }
                     let curve = self.pointer.touch_scroll().map_or(StretchCurve::Touch, TouchScroll::curve);
                     let allow_rubber = self.allows_rubber_band(id, horizontal);
+                    let stretcher = self.stretcher_for(id, horizontal, curve);
                     let trackpad_hold = self.scroll.trackpad_state().holds_viewport(id, horizontal, self.pointer.touch_scroll());
                     let correction = {
                         let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
                         let (offset, old_max) = st.axis(horizontal);
-                        let old_max = clamp_max(old_max);
-                        let max = clamp_max(overflow);
-                        if !offset.is_finite() {
-                            *offset = 0.0;
-                        }
-                        let old_raw = curve.inv_stretch(*offset, old_max);
+                        let (old_max, max) = (clamp_max(old_max), clamp_max(overflow));
+                        if !offset.is_finite() { *offset = 0.0; }
+                        let old_raw = stretcher.inv_stretch(*offset, old_max);
                         // Direct finger drag stays rubber-banded under reduced motion so
                         // pull-to-refresh still sees overscroll; trackpad holds, per-viewport
                         // `OverscrollBehavior::None`, and deliberate settle cuts clamp while held.
@@ -733,7 +737,7 @@ impl RuntimeCore {
                         }
                         // Bounds can expand or shrink past the elastic edge mid-drag. Rebase the
                         // raw pan origin so the next move continues from the held offset.
-                        let correction = curve.inv_stretch(*offset, max) - old_raw;
+                        let correction = stretcher.inv_stretch(*offset, max) - old_raw;
                         if horizontal { st.x.max = max; } else { st.max = max; }
                         let _ = mode::step(&mut st.mode, ModeEvent::Hold);
                         correction
@@ -747,6 +751,13 @@ impl RuntimeCore {
                     if self.is_touch_viewport_hidden(id) { continue; }
                     let curve = self.pointer.touch_scroll().map_or(StretchCurve::Touch, TouchScroll::curve);
                     let allow_rubber = self.allows_rubber_band(id, horizontal);
+                    let keep_reduced = touch_origin && self.tree.slot_of_id(id).is_some_and(|i| self.tree.node(i).scroll_edges.keep_under_reduced_motion());
+                    let instant = (self.reduced_motion && !keep_reduced) || self.settled;
+                    if let Some(moving) = self.step_custom_physics_coast(id, horizontal, overflow, dt, allow_rubber, instant) {
+                        self.step_touch(TouchEvent::Settled { moving });
+                        active = Some(moving);
+                        continue 'effects;
+                    }
                     let (track_hand, now) = (self.tracks_hand_scroll_hover(), self.clock);
                     let (moving, hand_stepped) = 'coast: {
                         let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue 'effects };
@@ -756,9 +767,7 @@ impl RuntimeCore {
                         let mut v = if raw_v.is_finite() { raw_v } else { 0.0 };
                         let v0 = v;
                         let (offset, _) = st.axis(horizontal);
-                        if !offset.is_finite() {
-                            *offset = 0.0;
-                        }
+                        if !offset.is_finite() { *offset = 0.0; }
                         let before = *offset;
                         let edge = offset.clamp(0.0, max);
                         if curve != StretchCurve::HostTrackpad {
@@ -768,7 +777,7 @@ impl RuntimeCore {
                                 max,
                                 dt,
                                 allow_rubber,
-                                self.reduced_motion || self.settled,
+                                instant,
                                 scroll_fling::CoastBrake::Touch,
                                 coast_stop_vel(touch_origin),
                             );
@@ -779,7 +788,7 @@ impl RuntimeCore {
                         }
                         let host_impact = curve == StretchCurve::HostTrackpad
                             && ((*offset == 0.0 && v < 0.0) || (*offset == max && v > 0.0));
-                        let source = if self.reduced_motion || self.settled {
+                        let source = if instant {
                             *offset = edge;
                             v = 0.0;
                             if (*offset - before).abs() > 1e-6 { crate::ScrollSource::EdgeReturn } else { crate::ScrollSource::None }

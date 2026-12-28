@@ -95,7 +95,7 @@ pub use direction::Direction;
 #[doc(hidden)] pub use direction::{DirEffect, DirEvent, Flow, Pin, mirror_anchor, mirror_shadows, mirror_side, mirror_visual, step as step_direction};
 #[cfg(any(feature = "a11y-tree", feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub use direction::flatten_lang_ranges;
-pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo, FileDragId};
+pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo, DropOffer, DropReadError, DropReadRequest, FileDragId};
 #[doc(hidden)] pub use drop::{DropHoverFn, DropSpec};
 pub use focus::{FocusGroupAxis, FocusGroupMove};
 #[doc(hidden)] pub use focus::{FocusFollows, FocusSpec, ModalSpec, PressFocus};
@@ -138,10 +138,10 @@ pub use rare::AsHostedNativeView;
 #[doc(hidden)] pub use rare::{HostedNativeView, HostedNativeViewSlot};
 #[doc(hidden)] pub use rare::{ElCold, ElColdSlot, ElColdSlotInner, ElFlags, ElKey, ElRare, RoleTag, RowBottom, VirtualFlat};
 pub use rune_motion::Cycle;
-pub use scroll::{DragAutoScroll, KeyboardDismissMode, OverscrollBehavior, ScrollFade, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType, ScrollSpec, VisibleRows};
+pub use scroll::{DragAutoScroll, HostMomentum, HostTrackpadScrollPhysics, KeyScroll, KeyboardDismissMode, MaintainVisibleContentPosition, OverscrollBehavior, ScrollFade, ScrollMotion, ScrollPhysics, ScrollPhysicsBounds, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType, ScrollSpec, SharedScrollPhysics, TouchScrollPhysics, TrackpadScrollPhysics, VisibleRows, WebTrackpadScrollPhysics};
 #[doc(hidden)] pub use scroll::{AtBottomFn, FadeStyle, ScrollAxes, ScrollEdges, ScrollSnapFn, ScrollSnapSpec, VisibleRowsDetailFn, VisibleRowsFn};
 pub use selection_scope::{apply_selection_off, freeze_selected, selection_off};
-pub use selection_style::{CaretStyle, SelectionStyle};
+pub use selection_style::{CaretShape, CaretStyle, SelectionStyle};
 pub use shader::{ElementShader, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec, ShaderStatus, ShaderUniforms};
 #[doc(hidden)] pub use sticky::{Sticky, StickyEdge};
 pub use text_spec::{Elide, Extract, InlineAnchor, LinkIds, RichCopySpec, TextCold, TextDir, TextDirEvent, TextExtra, TextFlags, TextRare, TrailingLastLine, sort_dedup_a11y_replacements, spans_already_flat, step_text_dir, wipe_links, wipe_string};
@@ -150,8 +150,8 @@ pub use text_spec::{InlineTextStr, IntoTextStr, LineFill, RevealUnit, SealedSpan
 #[doc(hidden)] pub use tx::PreparedRequest;
 #[doc(hidden)]
 pub use tx::{SharedWindowOpen, SharedWindowRequest};
-#[doc(hidden)] pub use tx::{Commit, ElementsReadFn, FocusAsk, FrameDamageReadFn, GpuResourcesRead, LayoutReadFn, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, KeymapSnapshot, KeymapTxOp, MotionSource, PickRead, PresentedReadFn, SelectRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key, normalize_wake_deadline};
-pub use tx::{AppHideRequest, DEFAULT_SUBTREE_CAPTURE_MAX_BYTES, InputCause, PressActivation, ScrollFling, ScrollGlide, Shell, SubtreeCaptureOptions, Tx, WakeKey, WheelForward};
+#[doc(hidden)] pub use tx::{Commit, ElementsReadFn, FocusAsk, FrameDamageReadFn, GpuResourcesRead, LayoutReadFn, LinksReadFn, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualGuard, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, KeymapSnapshot, KeymapTxOp, MotionSource, PickRead, PresentedReadFn, SelectRequest, SubtreeCaptureFn, SubtreeCaptureRequest, SubtreeCaptureTarget, TraceCalls, innermost_hover_key, normalize_wake_deadline};
+pub use tx::{AppHideRequest, DEFAULT_SUBTREE_CAPTURE_MAX_BYTES, InputCause, PressActivation, ScrollAlign, ScrollFling, ScrollGlide, Shell, StandardUndoItem, StandardUndoState, SubtreeCaptureOptions, Tx, WakeKey, WheelForward};
 #[cfg(feature = "test-support")]
 pub use tx::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
 pub use virtual_list::{ScrollAnchor, VirtualFill};
@@ -159,7 +159,7 @@ pub use virtual_rows::{GridSection, GridSectionItem};
 #[doc(hidden)] pub use visual::{ClipAxes, DEFAULT_PERSPECTIVE_PT, PaintContain, PassiveShapeMode, ShapeBuilder, SubtreeTransform, Transform3d, VisualColdSlot, VisualFlags, shape_has_unquantized_op, shape_has_unshiftable_ops};
 pub use visual::{Visual, VisualCold, VisualRare, VisualRareExtra};
 #[doc(hidden)] pub use visuals::{GradientGeometry, LinearMask, RadialGradient, ScreenUnitOverride};
-pub use visuals::{DotCycle, DotCycleDot, LayerFilter, Outline, RadialRadius, ScaleMode, ScreenScale, Shadow, lottie, lottie_fit, lottie_static};
+pub use visuals::{DotCycle, DotCycleDot, GlyphRun, LayerFilter, Outline, RadialRadius, ScaleMode, ScreenScale, Shadow, glyph_run, lottie, lottie_fit, lottie_static};
 
 /// Transparent glyph-less text layer backed by app-placed character boxes
 /// ([`PositionedText`](crate::PositionedText)), for selectable, copyable, and accessible text over
@@ -172,6 +172,25 @@ pub use visuals::{DotCycle, DotCycleDot, LayerFilter, Outline, RadialRadius, Sca
 /// [`Runtime::text_offset_at`](crate::Runtime::text_offset_at), inline [`Link`] spans, AccessKit
 /// `Role::TextRun` / `SetTextSelection` publication (AT-SPI, UI Automation, NSAccessibility), and
 /// positioned web DOM mirror runs.
+///
+/// # Accessibility-only layer over an app-drawn editor
+///
+/// When a surface draws its own caret and selection, call `.selectable(false)` to turn off Rune's
+/// selection, copy, and synthesized [`Cursor::Text`] (inline [`Link`] spans still handle pointer
+/// presses when attached; without links or handlers, pointer input passes through to the surface
+/// underneath).
+///
+/// On AccessKit, `.selectable(false)` drops `Role::TextRun` children by default while keeping the
+/// node in the tree with its plain text value. To keep `Role::TextRun` geometry (for non-empty,
+/// non-secure, non-redacted text up to 64 KiB when a screen reader or text-pattern client enables
+/// static text-run expansion) without competing selection, wrap the layer in an ancestor with
+/// `.role("document")` outside leaf controls, text inputs, and terminals. On the web DOM mirror,
+/// per-line positioned runs remain published with `.selectable(false)`.
+///
+/// Alternatively, leaving `selectable(true)` and adding [`El::inert`] passes all pointer and
+/// keyboard input (including inline links) through while keeping `Role::TextRun` children, at the
+/// cost of reporting the node as disabled/inert and omitting accessibility actions such as
+/// `SetTextSelection` and `Focus`.
 ///
 /// ```
 /// use rune::{PositionedText, col, el, positioned_text};

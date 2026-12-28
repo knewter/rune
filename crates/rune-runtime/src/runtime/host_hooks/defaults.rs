@@ -20,7 +20,9 @@ fn default_ensure_el_hooks() {
     rune_el::hooks::register_text(rune_el::hooks::TextHooks {
         primary_extents: crate::text::primary_extents,
         add_font_checked: crate::text::full_faces::add_font_checked,
+        add_font_with_checked: crate::text::full_faces::add_font_with_checked,
         add_static_font_checked: crate::text::full_faces::add_static_font_checked,
+        add_static_font_with_checked: crate::text::full_faces::add_static_font_with_checked,
     });
     #[cfg(feature = "text-full")]
     rune_el::text::segmenter::register_words_hook(crate::text::segmenter::words);
@@ -84,6 +86,7 @@ static DEFAULT_PLATFORM: PlatformRuntimeHooks = PlatformRuntimeHooks {
     button_shapes: || false,
     differentiate_without_color: || false,
     invert_colors: || false,
+    natural_scrolling: || None,
     has_rtl_keyboard_layout: || false,
     #[cfg(target_os = "windows")]
     win32_tablet_setting_gen: || 0,

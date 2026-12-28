@@ -155,6 +155,12 @@ impl OverlayCore {
                     rt.sync_windows_tablet_mode_if_changed();
                     rt.sync_windows_languages_if_changed();
                     rt.sync_windows_hour_cycle_if_changed();
+                    if rt.sync_system_font_smoothing_if_changed()
+                        && rt.text.respect_user_font_smoothing()
+                        && rt.text.atlas.lcd_wanted
+                    {
+                        rt.set_detected_subpixel_order(crate::text::subpixel::system_order());
+                    }
                 }
                 #[cfg(target_os = "linux")]
                 {
@@ -195,7 +201,7 @@ impl OverlayCore {
             WindowEvent::CaptureLost => {
                 core.dispatch_pointer(app, super::super::pointer_inject::InputSource::Native, crate::PointerInput::Cancel);
             }
-            WindowEvent::MouseWheel { delta, phase, source, .. } if input_enabled => {
+            WindowEvent::MouseWheel { delta, phase, source, inverted, momentum, .. } if input_enabled => {
                 #[cfg(target_os = "macos")]
                 if matches!(delta, winit::event::MouseScrollDelta::PixelDelta(_))
                     && let Some(pacing) = core.surface.live_mut().and_then(|l| l.pacing.as_mut())
@@ -203,7 +209,7 @@ impl OverlayCore {
                     let active = matches!(phase, winit::event::TouchPhase::Started | winit::event::TouchPhase::Moved);
                     pacing.note_precise_scroll(crate::time::now(), active);
                 }
-                core.native_mouse_wheel(app, delta, phase, source);
+                core.native_mouse_wheel(app, delta, phase, source, inverted, momentum);
             }
             WindowEvent::PinchGesture { delta, phase, .. } if input_enabled => {
                 let (phase, cancelled) = host_events::gesture_step(phase);
@@ -262,17 +268,24 @@ impl OverlayCore {
                     .as_ref()
                     .map(|window| host_events::ime_take_key_commands(window))
                     .unwrap_or_default();
-                let queued = if let Some(window) = live_window
-                    && let Some(text) = host_events::ime_take_direct_commit(&window)
+                let mut force_immediate = false;
+                let queued = if let Some(window) = live_window.as_ref()
+                    && let Some(text) = host_events::ime_take_direct_commit(window)
                 {
                     let has_on_ime = app.has_on_ime();
-                    let mut redraw = host_events::ime(app.rt_mut(), has_on_ime, &window, &mut core.ime, winit::event::Ime::Commit(text)).redraw;
+                    let mut redraw = host_events::ime(app.rt_mut(), has_on_ime, window, &mut core.ime, winit::event::Ime::Commit(text)).redraw;
                     let follow_up = crate::runtime::hooks::key_commands_from_macos_selectors(&key_commands);
                     if !follow_up.cmds.is_empty() {
                         app.rt_mut().queue_edit_commands(follow_up);
                         redraw = true;
                     }
                     redraw
+                } else if let Some(window) = live_window.as_ref()
+                    && let Some(preedit) = host_events::ime_take_dead_key_preedit(window)
+                {
+                    host_events::dead_key_with_preedit(app.rt_mut(), &event, core.mods, preedit);
+                    force_immediate = true;
+                    true
                 } else {
                     let suppress = core.ime.step_dead_key(&event);
                     let commands = if pressed && !suppress {
@@ -284,7 +297,12 @@ impl OverlayCore {
                 };
                 if queued {
                     core.dirty = true;
-                    if !core.dispatch_immediate_keyboard(app) {
+                    let drained = if force_immediate {
+                        core.run_immediate_dispatch(app)
+                    } else {
+                        core.dispatch_immediate_keyboard(app)
+                    };
+                    if !drained {
                         core.release_frame_hold();
                     }
                 }

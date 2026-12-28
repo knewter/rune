@@ -4,8 +4,11 @@
 use super::*;
 
 mod blend_mode;
+mod clip_path;
 mod color_filter;
 #[doc(hidden)] pub mod dot_cycle;
+mod font_smoothing;
+mod glyph_run;
 mod image;
 mod interaction;
 mod layer_filter;
@@ -17,6 +20,7 @@ mod screen_scale;
 pub mod slot;
 
 pub use dot_cycle::{DotCycle, DotCycleDot};
+pub use glyph_run::{GlyphRun, glyph_run};
 pub use rune_paint::LayerFilter;
 pub use lottie::{lottie, lottie_fit, lottie_static};
 pub use screen_scale::{ScaleMode, ScreenScale};

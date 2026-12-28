@@ -65,6 +65,17 @@ use super::*;
     }
 }
 
+/// Like [`clear_unfocused_blur_pointer`], preserving an active Wayland compositor-driven in-app
+/// payload drag owned by this window across a repeat `WindowEvent::Focused(false)`.
+#[doc(hidden)] pub fn clear_unfocused_blur_pointer_keep_app_drag(rt: &mut crate::runtime::RuntimeCore) -> bool {
+    if rt.has_active_pointer_interaction() || rt.any_button_down() {
+        rt.cancel_pointer_keep_app_drag();
+        true
+    } else {
+        false
+    }
+}
+
 impl Host {
     /// Whether a native `WindowEvent::Focused` transition should be delivered to
     /// `App::on_focus` and `El::on_window_focus`: focus gains always deliver, while blurs
@@ -124,10 +135,23 @@ impl Host {
         }
         #[cfg(target_os = "windows")]
         if !focused { self.cancel_direct_manipulation(); }
+        #[cfg(target_os = "macos")]
+        if !focused { self.drain_momentum_pace(); }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        let keep_app_drag = !focused
+            && self.wayland
+            && self.app.rt().owns_active_app_drag()
+            && self.win.as_ref().is_some_and(|w| crate::platform::wayland::drop::owns_active_app_drag(&w.window));
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        let keep_app_drag = false;
         if Self::should_deliver_native_focus(self.app.rt().window_has_focus(), focused) {
             self.observability.report_focus(focused);
             // Deliver independently of drawable availability, including hide/occlusion.
-            self.app.window_focus(focused);
+            if keep_app_drag {
+                self.app.window_focus_keep_app_drag(focused);
+            } else {
+                self.app.window_focus(focused);
+            }
             // The key window's App takes the menu bar, so its items act in this window.
             if focused { self.menus.claim(); }
             #[cfg(target_os = "windows")]
@@ -137,7 +161,12 @@ impl Host {
             // Clear unfocused held pointers, keys, and IME without firing `App::on_focus(false)` or
             // `El::on_window_focus(false)`, while still returning `true` so `on_focus(false)`
             // runs internal host blur cleanup (modifiers, IME, pointer lock, cursor).
-            if clear_unfocused_blur_pointer(self.app.rt_mut()) {
+            let cleared = if keep_app_drag {
+                clear_unfocused_blur_pointer_keep_app_drag(self.app.rt_mut())
+            } else {
+                clear_unfocused_blur_pointer(self.app.rt_mut())
+            };
+            if cleared {
                 self.control_click = false;
             }
             self.app.keys_lost();
@@ -162,8 +191,12 @@ impl Host {
                     crate::time::now() + crate::window::surface::pacing::OCCLUDED_RETRY,
                 ));
             }
-        } else if !focused && !self.life.finished() && self.is_minimized_now() {
+            if !self.is_away_for_hidden_surface() && self.note_hidden_surface_shown() && let Some(w) = self.win.as_ref() {
+                w.request_redraw();
+            }
+        } else if !focused && !self.life.finished() && self.is_away_for_hidden_surface() {
             self.shrink_macos_unseen_drawable();
+            self.note_hidden_surface_away(crate::time::now());
         }
         if self.release_gpu_minimized.is_some() && !self.life.finished() && self.win.is_some() {
             if focused && !self.is_minimized_now() {
@@ -178,8 +211,24 @@ impl Host {
     #[doc(hidden)] pub fn on_modifiers_changed(&mut self, m: winit::event::Modifiers) {
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
+        #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+        let prev_mods = self.mods;
         #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(unused_mut))]
         let mut redraw = app.modifiers(&mut self.mods, m.state());
+        #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+        {
+            use winit::keyboard::ModifiersState;
+            #[cfg(target_os = "windows")]
+            let mask = ModifiersState::SHIFT | ModifiersState::CAPS_LOCK;
+            #[cfg(all(target_os = "linux", feature = "dbus"))]
+            let mask = ModifiersState::SHIFT
+                | ModifiersState::CAPS_LOCK
+                | ModifiersState::CONTROL
+                | ModifiersState::SUPER;
+            if (prev_mods ^ m.state()).intersects(mask) {
+                crate::platform::input_source::mark_dirty_in_turn();
+            }
+        }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.wayland && app.rt().dragging_files() {
             redraw |= app.rt_mut().update_drag_mods(crate::window::map_mods(self.mods));
@@ -214,6 +263,7 @@ impl Host {
             rt.set_system_accent(crate::platform::accent::current_for_scheme(self.color_scheme, dark));
         }
         self.secure_input.set(focused && self.life.uncovered() && rt.has_secure_focus());
+        rune_el::hooks::set_focus_claims_menu_keys(focused && rt.focus_claims_menu_keys());
         sync_chrome_core(rt, l, chrome, titlebar);
         if !focused {
             self.mods &= winit::keyboard::ModifiersState::CAPS_LOCK
@@ -247,6 +297,10 @@ impl Host {
         }
         #[cfg(target_os = "windows")]
         self.sync_windows_input_pane_focus();
+        #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+        if focused {
+            crate::platform::input_source::mark_dirty_in_turn();
+        }
     }
 
     #[doc(hidden)] pub fn on_keyboard_input(&mut self, event_loop: &ActiveEventLoop, event: winit::event::KeyEvent) {
@@ -263,6 +317,17 @@ impl Host {
         #[cfg(target_os = "windows")]
         if event.state == ElementState::Pressed {
             self.note_windows_hardware_key();
+        }
+        #[cfg(target_os = "windows")]
+        if matches!(
+            event.physical_key,
+            winit::keyboard::PhysicalKey::Code(
+                winit::keyboard::KeyCode::ShiftLeft
+                    | winit::keyboard::KeyCode::ShiftRight
+                    | winit::keyboard::KeyCode::CapsLock
+            )
+        ) {
+            crate::platform::input_source::mark_dirty_in_turn();
         }
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
@@ -304,6 +369,16 @@ impl Host {
             }
             return;
         }
+        if pressed && let Some(preedit) = host_events::ime_take_dead_key_preedit(&l.window) {
+            host_events::dead_key_with_preedit(app.rt_mut(), &event, self.mods, preedit);
+            // Drain immediately so a handler claiming the dead key discards AppKit's marked text
+            // before the next `keyDown:` reaches `NSTextInputContext`.
+            if !self.run_immediate_dispatch(event_loop) {
+                self.reset_frame_hold();
+                if let Some(l) = &self.win { l.request_redraw(); }
+            }
+            return;
+        }
         // A menu item handing Rune its key: it acts after, if no handler takes it. So do
         // Windows' Alt+F4 close shortcut and the window menu's Alt+Space.
         let suppress = self.ime.step_dead_key(&event);
@@ -323,11 +398,13 @@ impl Host {
                 _ => None,
             };
             match self.menus.match_accelerator(physical, logical.as_ref(), mapped_mods, self.mods.alt_graph()) {
-                Some((run, false)) => {
+                Some((run, keys_first)) if keys_first || app.rt().focus_claims_menu_keys() => {
+                    Some(crate::runtime::Unhandled::Menu(run))
+                }
+                Some((run, _)) => {
                     run();
                     return;
                 }
-                Some((run, true)) => Some(crate::runtime::Unhandled::Menu(run)),
                 None => None,
             }
         } else {

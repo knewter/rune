@@ -185,7 +185,9 @@ fn consts0() {
     check_val!(Win32::Security::Cryptography::CERT_TRUST_IS_NOT_TIME_VALID);
     check_val!(Win32::Security::Cryptography::CERT_TRUST_IS_OFFLINE_REVOCATION);
     check_val!(Win32::Security::Cryptography::CERT_TRUST_REVOCATION_STATUS_UNKNOWN);
+    check_val!(Win32::Security::Cryptography::CMSG_CTRL_VERIFY_SIGNATURE);
     check_val!(Win32::Security::Cryptography::CMSG_SIGNER_CERT_INFO_PARAM);
+    check_val!(Win32::Security::Cryptography::USAGE_MATCH_TYPE_AND);
     check_guid!(Win32::Security::WinTrust::WINTRUST_ACTION_GENERIC_VERIFY_V2);
     check_val!(Win32::Security::WinTrust::WTD_CACHE_ONLY_URL_RETRIEVAL);
     check_val!(Win32::Security::WinTrust::WTD_CHOICE_FILE);
@@ -527,10 +529,13 @@ fn consts0() {
     check_val!(Win32::UI::Input::Ime::GCS_RESULTSTR);
     check_val!(Win32::UI::Input::Ime::IACE_CHILDREN);
     check_val!(Win32::UI::Input::Ime::IACE_DEFAULT);
+    check_val!(Win32::UI::Input::Ime::IME_CMODE_ALPHANUMERIC);
+    check_val!(Win32::UI::Input::Ime::IME_CMODE_NATIVE);
     check_val!(Win32::UI::Input::Ime::IMN_CHANGECANDIDATE);
     check_val!(Win32::UI::Input::Ime::IMN_CLOSECANDIDATE);
     check_val!(Win32::UI::Input::Ime::IMN_OPENCANDIDATE);
     check_val!(Win32::UI::Input::Ime::IMN_SETCANDIDATEPOS);
+    check_val!(Win32::UI::Input::Ime::IMN_SETCONVERSIONMODE);
     check_val!(Win32::UI::Input::Ime::IMN_SETOPENSTATUS);
     check_val!(Win32::UI::Input::Ime::IMR_CONFIRMRECONVERTSTRING);
     check_val!(Win32::UI::Input::Ime::IMR_DOCUMENTFEED);

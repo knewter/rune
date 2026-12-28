@@ -11,8 +11,10 @@
 pub mod archive;
 pub mod cli;
 pub mod config;
+pub mod dmg;
 pub mod linux;
 pub mod macos;
+pub mod nested_sign;
 pub mod pipeline;
 pub mod windows;
 mod workspace;
@@ -20,9 +22,13 @@ mod workspace;
 #[cfg(test)]
 mod archive_tests;
 #[cfg(test)]
+mod dmg_tests;
+#[cfg(test)]
 mod linux_tests;
 #[cfg(test)]
 mod msix_tests;
+#[cfg(test)]
+mod nested_sign_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

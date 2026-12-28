@@ -115,6 +115,17 @@ impl El {
     /// drawn rect, and hands what it composes to [`App::on_ime`](crate::App::on_ime). Put it on
     /// the caret you draw, only while the editor has the keyboard. A focused field's caret wins,
     /// and a focused secure field keeps the input method off.
+    ///
+    /// To coexist with focusable toolbar controls when the editor hears keys through unfocused
+    /// `AppSpec::on_key`, call [`Cx::keyboard_focus_only`](crate::Cx::keyboard_focus_only) on each
+    /// run of `view` (or [`El::keyboard_focus_only`] per control; opt controls that should still
+    /// take focus on click back in with [`El::focus_on_press`]). Pointer clicks then run
+    /// `on_press` without taking focus while `Tab`, modal focus,
+    /// [`Tx::focus`](crate::Tx::focus) and assistive technology still reach the toolbar; call
+    /// [`Tx::blur`](crate::Tx::blur) from a toolbar control's `on_press` (or on `Escape`) when a
+    /// keyboard-navigated press should hand typing back to the unfocused editor immediately.
+    /// Alternatively, make the editor surface itself [`El::focusable`] with [`El::on_key`] and
+    /// mark toolbar controls [`El::preserve_focus_on_press`].
     pub fn ime_cursor(mut self) -> Self {
         crate::el::used::mark_edit();
         self.flags.set(ElFlags::IME_CURSOR, true);
@@ -199,6 +210,48 @@ impl El {
     /// Mark the drawn, ancestor-clipped rectangle as native overlay input. Does not add a handler.
     pub fn hit(mut self) -> Self {
         self.vis_flags.set(VisualFlags::HIT, true);
+        self
+    }
+
+    /// Expand this element's pointer hit-test target outward by `points` on all four sides without
+    /// changing layout, paint, or AccessKit `node.bounds()`.
+    ///
+    /// Non-finite and negative values are clamped to `0.0`, and passing `0.0` does not allocate
+    /// cold handler storage when unset. The expanded rect is still clipped by ancestor clips and
+    /// scrollports, and is counted by `a11y_audit`'s `SmallTarget` check. When two elements'
+    /// hit-slop regions overlap, the topmost target in paint order wins (later sibling over earlier
+    /// sibling, child over parent, and raised layers above lower layers).
+    pub fn hit_slop(self, points: f32) -> Self {
+        self.hit_slop_edges(points, points, points, points)
+    }
+
+    /// Expand this element's pointer hit-test target outward by `x` points horizontally and `y`
+    /// points vertically without changing layout, paint, or AccessKit `node.bounds()`.
+    ///
+    /// See [`El::hit_slop`] for clamping, clipping, audit, and overlap rules.
+    pub fn hit_slop_xy(self, x: f32, y: f32) -> Self {
+        self.hit_slop_edges(y, x, y, x)
+    }
+
+    /// Expand this element's pointer hit-test target outward by `(top, right, bottom, left)`
+    /// points without changing layout, paint, or AccessKit `node.bounds()`.
+    ///
+    /// See [`El::hit_slop`] for clamping, clipping, audit, and overlap rules.
+    pub fn hit_slop_edges(mut self, top: f32, right: f32, bottom: f32, left: f32) -> Self {
+        #[inline]
+        fn norm(v: f32) -> f32 {
+            if v.is_finite() && v > 0.0 { v } else { 0.0 }
+        }
+        let edges = [norm(top), norm(right), norm(bottom), norm(left)];
+        if edges == [0.0; 4] {
+            if self.handlers.get().and_then(|h| h.rare_get()).is_some_and(|r| r.hit_slop != [0.0; 4])
+                && let Some(r) = self.handlers.get_mut_if_some().and_then(|h| h.rare_mut_if_some())
+            {
+                r.hit_slop = [0.0; 4];
+            }
+            return self;
+        }
+        self.handlers.hit_slop = edges;
         self
     }
 

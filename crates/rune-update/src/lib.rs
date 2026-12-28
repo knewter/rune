@@ -17,6 +17,20 @@
 //! - [`delta`] (desktop, `feature = "delta"`): dual-magic (`rnpatch-v1` + `ocpatch-v1`) binary delta engine.
 //! - [`packaging`] (desktop, `feature = "manifest-sign"` / `feature = "packaging"`): macOS `Info.plist` XML generator and Ed25519-signed `schema: 1` manifest builder.
 
+// Ignore closed-pipe stderr errors (EPIPE / ERROR_NO_DATA) so runtime diagnostics never panic.
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    () => {{
+        ::std::io::Write::write_all(&mut ::std::io::stderr(), b"\n").ok();
+    }};
+    ($($arg:tt)*) => {{
+        let mut __stderr = ::std::io::stderr().lock();
+        ::std::io::Write::write_fmt(&mut __stderr, ::core::format_args!($($arg)*))
+            .and_then(|()| ::std::io::Write::write_all(&mut __stderr, b"\n"))
+            .ok();
+    }};
+}
+
 #[cfg(feature = "runtime")]
 pub mod config;
 #[cfg(feature = "runtime")]
@@ -78,6 +92,12 @@ pub mod dialog;
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
 ))]
 pub mod tx;
+
+#[cfg(all(
+    any(feature = "tar-zst", feature = "delta"),
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+pub(crate) mod path_confinement;
 
 #[cfg(all(
     feature = "tar-zst",

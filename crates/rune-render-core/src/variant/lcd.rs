@@ -148,7 +148,7 @@ fn run_lcd_worker_inner(job: LcdBuildJob) {
             .map_err(String::from)
         } else {
             match dual_wgsl() {
-                Some(wgsl) => compile(&job.device, &wgsl, |shader| {
+                Some(wgsl) => dxbc::compile_windfoil(&job.device, &wgsl, |shader| {
                     lcd_pipeline(&job.device, &job.layout, job.format, job.entry, shader)
                 })
                 .map(|(shaders, pipeline)| (Some(shaders), pipeline)),
@@ -374,7 +374,7 @@ impl Renderer {
 
     fn emit_lcd_refused(why: &str) {
         let msg = format!("subpixel text can't blend by channel here ({why}); it draws grayscale");
-        eprintln!("rune: {msg}");
+        rune_core::eprintln_lossy!("rune: {msg}");
         rune_core::diagnostic::emit(
             rune_core::diagnostic::DiagnosticSubsystem::Shader,
             rune_core::diagnostic::DiagnosticSeverity::Degraded,
@@ -535,7 +535,7 @@ impl Renderer {
     pub fn compile_subpixel_now(&mut self, device: &rune_gpu::Device) -> Result<(), String> {
         let wgsl = dual_wgsl().ok_or("shader.wgsl's fragment entry moved")?;
         let (layout, format, entry) = (self.layout.clone(), self.format, self.vertex_entry);
-        let (_, uber) = compile(device, &wgsl, |shader| {
+        let (_, uber) = dxbc::compile_windfoil(device, &wgsl, |shader| {
             lcd_pipeline(device, &layout, format, entry, shader)
         })?;
         let warp_avoid_spatial_uber = self.warp_avoid_spatial_uber_for(device);
@@ -745,20 +745,9 @@ mod diagnostic_tests {
             assert!(building.is_building());
             assert!(!building.warp_avoid_spatial_uber());
 
-            #[cfg_attr(not(feature = "test-gpu-noop"), allow(unused_mut))]
-            let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
-            #[cfg(feature = "test-gpu-noop")]
-            {
-                desc.backends = rune_gpu::Backends::NOOP;
-                desc.backend_options.noop.enable = true;
-            }
-            let instance = rune_gpu::Instance::new(desc);
-            if let Ok(adapter) = rune_core::task::block_on(
-                instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
-            ) && let Ok((device, _queue)) = rune_core::task::block_on(
-                adapter.request_device(&rune_gpu::DeviceDescriptor::default()),
-            ) && let Ok(mut renderer) =
-                Renderer::try_create(&device, rune_gpu::TextureFormat::Bgra8Unorm, false)
+            if let Some(device) = crate::test_gpu::noop_or_real_device()
+                && let Ok(mut renderer) =
+                    Renderer::try_create(&device, rune_gpu::TextureFormat::Bgra8Unorm, false)
             {
                 assert!(!renderer.async_pipelines_pending());
                 renderer.lcd = building;

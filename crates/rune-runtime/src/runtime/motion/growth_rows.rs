@@ -142,7 +142,7 @@ fn apply_stack_slides(
     motion: &tracks::MotionState,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
 ) -> f64 {
-    if n.virtual_list() && n.growth.is_some() && motion.stacks.contains_key(&n.id) {
+    if n.virtual_list() && (n.growth.is_none() || motion.stacks.contains_key(&n.id)) {
         virtuals
             .get(n.path.as_str())
             .filter(|v| v.uses_growth_rows())
@@ -220,7 +220,7 @@ impl RuntimeCore {
         let n = self.tree.node(i);
         let Some(p) = n.parent() else { return 0.0 };
         let pn = self.tree.node(p);
-        if !pn.virtual_list() || pn.growth.is_none() || self.is_exiting(n.id) || !self.motion.stacks.contains_key(&pn.id) {
+        if !pn.virtual_list() || self.is_exiting(n.id) || (pn.growth.is_some() && !self.motion.stacks.contains_key(&pn.id)) {
             return 0.0;
         }
         let origin = self.commit.virtuals
@@ -555,6 +555,16 @@ impl RuntimeCore {
                     );
                 }
             }
+        }
+        if !self.paint.growth_dirty_overflow
+            && self.paint.growth_dirty_nodes.is_empty()
+            && !self.paint.row_dy.is_empty()
+        {
+            self.paint.row_dy.clear();
+            self.paint.row_h.clear();
+            self.paint.row_mask.clear();
+            self.paint.row_dy_exact.clear();
+            self.paint.row_phase_pt.clear();
         }
         if !self.motion.fold_headers.is_empty() {
             self.retain_fold_headers_cold(true);

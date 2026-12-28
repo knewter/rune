@@ -55,6 +55,9 @@ impl Layers {
         if let Some(c) = &mut self.cutout {
             c.forget_descriptors();
         }
+        if let Some(d) = &mut self.difference {
+            d.clear_bindings();
+        }
         for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare) {
             if let Some((_, cached)) = &mut t.composite_globals {
                 *cached = [u32::MAX; 8];
@@ -80,6 +83,7 @@ impl LayersDescriptorFxExt for crate::Renderer {
         cached_uv: bool,
         ctx: DescriptorCtx,
     ) {
+        let float_layer = !crate::layers_core::policy::is_sdr_8bit(self.layer_format());
         let core = &mut self.layers;
         let Some(layers) = core.fx.layers_mut() else {
             return;
@@ -127,6 +131,16 @@ impl LayersDescriptorFxExt for crate::Renderer {
             if l.hw_bilinear && matches!(lt, LayerTransform::Affine(_)) {
                 quad.fill[0] = 1.0;
             }
+        }
+        let comp_dither = if l.blur > 0.0 {
+            rune_paint::dither::LayerDither::Full
+        } else if float_layer {
+            l.dither
+        } else {
+            rune_paint::dither::LayerDither::None
+        };
+        if comp_dither != rune_paint::dither::LayerDither::None {
+            quad = quad.with_layer_dither(comp_dither);
         }
         layers.slabs.write_quad_cached(
             t.slab_slot.index(),

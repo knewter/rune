@@ -1,7 +1,7 @@
 //! Vector canvas, text measurement, and scene assembly used by native rendering and the
 //! `mermaid.wasm` guest (omitted from the thin browser `wasm32` host).
 
-use rune::{Align, Color, LineCap, Shape, TextStyle};
+use crate::compat::{Align, Color, LineCap, Shape, TextStyle};
 
 use super::code;
 use super::geometry::{dist, lerp};
@@ -13,6 +13,120 @@ use crate::DiagramStyle;
 
 /// Smallest fit scale allowed when shrinking a diagram, keeping `1.0 / scale` finite.
 const MIN_FIT_SCALE: f32 = 1.0e-3;
+
+/// Maximum dash/gap steps expanded for a single dashed polyline when building a [`Shape`].
+pub(crate) const MAX_DASH_STEPS: usize = 20_000;
+
+/// Maximum dash/gap steps expanded across an entire diagram's [`Shape`] pieces (or hover overlays)
+/// so a small diagram with many long dashed lines cannot exhaust memory.
+pub(crate) const MAX_SCENE_DASH_STEPS: usize = 65_536;
+
+crate::tls::thread_local! {
+    static SVG_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with [`Canvas::finish`] skipping `pieces` and `hovers` construction, for callers that
+/// only serialize `Scene::ops` and `Scene::labels` to SVG (and do not cache the returned scene).
+#[allow(dead_code)]
+pub(crate) fn with_svg_only<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SVG_ONLY.with(|flag| flag.set(self.0));
+        }
+    }
+    let prev = SVG_ONLY.with(|flag| flag.replace(true));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Expands `points` into alternating `on`/`off` dash polylines, bounded by both
+/// [`MAX_DASH_STEPS`] and `*budget` (decrementing `*budget` by the steps consumed).
+pub(crate) fn expand_dashes(
+    points: &[[f32; 2]],
+    on: f32,
+    off: f32,
+    budget: &mut usize,
+    mut emit: impl FnMut(Vec<[f32; 2]>),
+) {
+    if !on.is_finite() || on <= 0.0 || !off.is_finite() || off <= 0.0 {
+        return;
+    }
+    let mut dash: Vec<[f32; 2]> = Vec::new();
+    let mut drawing = true;
+    let mut left = on;
+    // Bounded so a huge or non-finite length (where `t += step` stops advancing) can't spin.
+    let cap = (*budget).min(MAX_DASH_STEPS);
+    let mut rem = cap;
+    for w in points.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let len = dist(a, b);
+        if !len.is_finite() {
+            continue;
+        }
+        let mut t = 0.0;
+        while t < len {
+            let Some(rest) = rem.checked_sub(1) else {
+                *budget -= cap - rem;
+                return;
+            };
+            rem = rest;
+            let step = left.min(len - t);
+            let p0 = lerp(a, b, t / len);
+            let p1 = lerp(a, b, (t + step) / len);
+            if drawing {
+                if dash.is_empty() {
+                    dash.push(p0);
+                }
+                dash.push(p1);
+            }
+            t += step;
+            left -= step;
+            if left <= 1e-3 {
+                if drawing && dash.len() >= 2 {
+                    emit(std::mem::take(&mut dash));
+                }
+                dash.clear();
+                drawing = !drawing;
+                left = if drawing { on } else { off };
+            }
+        }
+    }
+    *budget -= cap - rem;
+    if dash.len() >= 2 {
+        emit(dash);
+    }
+}
+
+/// Appends an [`Op::Stroke`] to `shape`, expanding any `dash` pattern within `budget`.
+pub(super) fn push_stroke(
+    mut shape: Shape,
+    op: &Op,
+    map: &dyn Fn([f32; 2]) -> [f32; 2],
+    budget: &mut usize,
+) -> Shape {
+    let Op::Stroke { points, closed, width, cap, color, dash } = op else {
+        return shape;
+    };
+    if let Some([on, off]) = *dash {
+        expand_dashes(points, on, off, budget, |mut run| {
+            for p in &mut run {
+                *p = map(*p);
+            }
+            let cur = std::mem::replace(&mut shape, Shape::new());
+            shape = cur.stroke_with(run, false, *width, *cap, *color);
+        });
+        shape
+    } else {
+        shape.stroke_with(
+            points.iter().map(|&p| map(p)).collect::<Vec<_>>(),
+            *closed,
+            *width,
+            *cap,
+            *color,
+        )
+    }
+}
 
 /// How much a canvas `width` points wide is drawn at to fit its card in `paint.max_width`, down
 /// to `paint.min_scale`.
@@ -59,7 +173,7 @@ pub(crate) fn measure_wrap(s: &str, font: TextStyle, max_w: f32) -> Measured {
     let spans = code.spans(font, None);
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
-        let (w, h, wrap) = rune::text::measure_wrapped(&text, &spans, font, max_w);
+        let (w, h, wrap) = crate::compat::text::measure_wrapped(&text, &spans, font, max_w);
         Measured {
             text,
             size: [w, h],
@@ -69,7 +183,7 @@ pub(crate) fn measure_wrap(s: &str, font: TextStyle, max_w: f32) -> Measured {
     }
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
-        let (w, h) = rune::text::measure(&text, &spans, font, None);
+        let (w, h) = crate::compat::text::measure(&text, &spans, font, None);
         if w <= max_w {
             return Measured {
                 text,
@@ -78,7 +192,7 @@ pub(crate) fn measure_wrap(s: &str, font: TextStyle, max_w: f32) -> Measured {
                 code,
             };
         }
-        let (w, h) = rune::text::measure(&text, &spans, font, Some(max_w));
+        let (w, h) = crate::compat::text::measure(&text, &spans, font, Some(max_w));
         Measured {
             text,
             size: [w, h],
@@ -100,9 +214,9 @@ pub(crate) fn measure_balanced(s: &str, font: TextStyle) -> Measured {
         let (text, code) = code::split(s);
         let spans = code.spans(font, None);
         let (w, h, wrap) = if code.whole {
-            rune::text::measure_wrapped(&text, &spans, font, CODE_WRAP)
+            crate::compat::text::measure_wrapped(&text, &spans, font, CODE_WRAP)
         } else {
-            rune::text::measure_balanced(&text, &spans, font, WRAP)
+            crate::compat::text::measure_balanced(&text, &spans, font, WRAP)
         };
         Measured {
             text,
@@ -118,11 +232,16 @@ pub(crate) fn measure_balanced(s: &str, font: TextStyle) -> Measured {
         if !m.wrap || m.code.whole {
             return m;
         }
-        let spans = m.code.spans(font, None);
         let (mut lo, mut hi) = (0.0, m.size[0]);
-        while hi - lo > 1.0 {
-            let mid = (lo + hi) / 2.0;
-            let (w, h) = rune::text::measure(&m.text, &spans, font, Some(mid));
+        if !hi.is_finite() {
+            return m;
+        }
+        let spans = m.code.spans(font, None);
+        let mut iters = 0u8;
+        while hi - lo > 1.0 && iters < 32 {
+            iters += 1;
+            let mid = lo + (hi - lo) * 0.5;
+            let (w, h) = crate::compat::text::measure(&m.text, &spans, font, Some(mid));
             if h > m.size[1] + 0.5 {
                 lo = mid;
             } else {
@@ -162,7 +281,7 @@ pub(crate) struct Canvas {
     pub(crate) routes: Vec<(usize, Option<std::ops::Range<usize>>, super::model::RouteInk)>,
     /// Preserved exact Bézier/polygon specs for opt-in analytic fills, sorted by index in `ops`
     /// (empty / 0 B unless `DiagramStyle::analytic_fills` is enabled).
-    pub(crate) op_paths: Vec<(usize, [f32; 2], rune::shape::DiagramPathSpec)>,
+    pub(crate) op_paths: Vec<(usize, [f32; 2], crate::compat::shape::DiagramPathSpec)>,
     pub(crate) labels: Vec<Label>,
     /// Per node: its outline, where hovering it lights up its traces (empty when not drawn).
     pub(crate) regions: Regions,
@@ -191,6 +310,7 @@ impl Canvas {
                 width,
                 cap: LineCap::Round,
                 color,
+                dash: None,
             });
         }
     }
@@ -205,7 +325,7 @@ impl Canvas {
     pub(crate) fn fill_with_path(
         &mut self,
         points: Vec<[f32; 2]>,
-        path: Option<([f32; 2], rune::shape::DiagramPathSpec)>,
+        path: Option<([f32; 2], crate::compat::shape::DiagramPathSpec)>,
         color: Color,
     ) {
         if points.len() >= 3 {
@@ -221,7 +341,7 @@ impl Canvas {
     pub(crate) fn shape_with_path(
         &mut self,
         points: Vec<[f32; 2]>,
-        path: Option<([f32; 2], rune::shape::DiagramPathSpec)>,
+        path: Option<([f32; 2], crate::compat::shape::DiagramPathSpec)>,
         fill: Color,
         border: Color,
         width: f32,
@@ -231,7 +351,7 @@ impl Canvas {
     }
 
     /// Preserved exact curve spec attached to `self.ops[idx]`, if any.
-    pub(crate) fn op_path(&self, idx: usize) -> Option<([f32; 2], &rune::shape::DiagramPathSpec)> {
+    pub(crate) fn op_path(&self, idx: usize) -> Option<([f32; 2], &crate::compat::shape::DiagramPathSpec)> {
         let pos = self.op_paths.binary_search_by_key(&idx, |e| e.0).ok()?;
         let (_, origin, spec) = &self.op_paths[pos];
         Some((*origin, spec))
@@ -245,57 +365,45 @@ impl Canvas {
         on: f32,
         off: f32,
     ) {
-        let mut dash: Vec<[f32; 2]> = Vec::new();
-        let mut drawing = true;
-        let mut left = on;
-        // Bounded so a huge or non-finite length (where `t += step` stops advancing) can't spin.
-        let mut budget = 20_000usize;
+        if points.len() < 2 || !on.is_finite() || on <= 0.0 || !off.is_finite() || off < 0.0 {
+            return;
+        }
+        let dash = (off > 0.0).then_some([on, off]);
+        let mut run: Vec<[f32; 2]> = Vec::new();
         for w in points.windows(2) {
             let (a, b) = (w[0], w[1]);
             let len = dist(a, b);
             if !len.is_finite() {
+                if run.len() >= 2 {
+                    self.ops.push(Op::Stroke {
+                        points: std::mem::take(&mut run),
+                        closed: false,
+                        width,
+                        cap: LineCap::Butt,
+                        color,
+                        dash,
+                    });
+                } else {
+                    run.clear();
+                }
                 continue;
             }
-            let mut t = 0.0;
-            while t < len {
-                let Some(rest) = budget.checked_sub(1) else {
-                    return;
-                };
-                budget = rest;
-                let step = left.min(len - t);
-                let p0 = lerp(a, b, t / len);
-                let p1 = lerp(a, b, (t + step) / len);
-                if drawing {
-                    if dash.is_empty() {
-                        dash.push(p0);
-                    }
-                    dash.push(p1);
-                }
-                t += step;
-                left -= step;
-                if left <= 1e-3 {
-                    if drawing && dash.len() >= 2 {
-                        self.ops.push(Op::Stroke {
-                            points: std::mem::take(&mut dash),
-                            closed: false,
-                            width,
-                            cap: LineCap::Butt,
-                            color,
-                        });
-                    }
-                    dash.clear();
-                    drawing = !drawing;
-                    left = if drawing { on } else { off };
-                }
+            if len == 0.0 {
+                continue;
             }
+            if run.is_empty() {
+                run.push(a);
+            }
+            run.push(b);
         }
-        if dash.len() >= 2 {
+        if run.len() >= 2 {
             self.ops.push(Op::Stroke {
-                points: dash,
+                points: run,
                 closed: false,
                 width,
                 cap: LineCap::Butt,
                 color,
+                dash,
             });
         }
     }
@@ -419,26 +527,25 @@ impl Canvas {
         let pad = 1.0 / scale;
         let map = |p: [f32; 2]| [p[0] - b[0] + pad, p[1] - b[1] + pad];
         let analytic = paint.analytic_fills.then_some(paint.path_budget);
-        let paint = |shape: Shape, op: &Op| match op {
-            Op::Fill(points, color) => {
-                shape.fill(points.iter().map(|&p| map(p)).collect::<Vec<_>>(), *color)
-            }
-            Op::Stroke {
-                points,
-                closed,
-                width,
-                cap,
-                color,
-            } => shape.stroke_with(
-                points.iter().map(|&p| map(p)).collect::<Vec<_>>(),
-                *closed,
-                *width,
-                *cap,
-                *color,
-            ),
+        let (pieces, label_keys, hovers) = if SVG_ONLY.with(std::cell::Cell::get) {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let hover_budget = std::cell::Cell::new(MAX_SCENE_DASH_STEPS);
+            let paint = |shape: Shape, op: &Op| match op {
+                Op::Fill(points, color) => {
+                    shape.fill(points.iter().map(|&p| map(p)).collect::<Vec<_>>(), *color)
+                }
+                op @ Op::Stroke { .. } => {
+                    let mut rem = hover_budget.get();
+                    let out = push_stroke(shape, op, &map, &mut rem);
+                    hover_budget.set(rem);
+                    out
+                }
+            };
+            let (pieces, label_keys) = pieces(&self, map, analytic);
+            let hovers = self.hovers(map, paint);
+            (pieces, label_keys, hovers)
         };
-        let (pieces, label_keys) = pieces(&self, map, analytic);
-        let hovers = self.hovers(map, paint);
         let labels = self
             .labels
             .into_iter()

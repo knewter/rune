@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use rune::Shape;
+use crate::compat::Shape;
 
 pub(crate) use super::model::{Kind, LabelKey, Piece};
 use super::{Canvas, Op};
@@ -225,7 +225,7 @@ impl Canvas {
 pub(crate) fn pieces(
     c: &Canvas,
     map: impl Fn([f32; 2]) -> [f32; 2],
-    analytic: Option<rune::shape::PathBudget>,
+    analytic: Option<crate::compat::shape::PathBudget>,
 ) -> (Vec<Piece>, Vec<LabelKey>) {
     pieces_inner(c, &map, analytic)
 }
@@ -234,7 +234,7 @@ pub(crate) fn pieces(
 fn pieces_inner(
     c: &Canvas,
     map: &dyn Fn([f32; 2]) -> [f32; 2],
-    analytic: Option<rune::shape::PathBudget>,
+    analytic: Option<crate::compat::shape::PathBudget>,
 ) -> (Vec<Piece>, Vec<LabelKey>) {
     let runs = c.runs();
     let mut pieces = Vec::with_capacity(runs.len());
@@ -245,6 +245,7 @@ fn pieces_inner(
     let mut seen: HashMap<String, (usize, Option<usize>)> = HashMap::with_capacity(runs.len());
     let mut rest_labels = 0usize;
     let mut rest_runs = 0usize;
+    let mut dash_budget = super::builder::MAX_SCENE_DASH_STEPS;
     let mut fill_labels = |labels: std::ops::Range<usize>, key: &str, kind: Option<Kind>| {
         for (j, i) in labels.enumerate() {
             label_keys[i] = match kind {
@@ -279,13 +280,13 @@ fn pieces_inner(
                 entry.get_mut().0 += 1;
                 let key = joined_usize(entry.key(), "~", n);
                 fill_labels(labels, &key, kind);
-                if let Some(built) = piece(c, ops, key, kind, map, analytic) {
+                if let Some(built) = piece(c, ops, key, kind, map, analytic, &mut dash_budget) {
                     pieces.push(built);
                 }
             }
             Entry::Vacant(entry) => {
                 fill_labels(labels, entry.key(), kind);
-                let slot = piece(c, ops, String::new(), kind, map, analytic).map(|built| {
+                let slot = piece(c, ops, String::new(), kind, map, analytic, &mut dash_budget).map(|built| {
                     let idx = pieces.len();
                     pieces.push(built);
                     idx
@@ -308,7 +309,8 @@ fn piece(
     key: String,
     kind: Option<Kind>,
     map: &dyn Fn([f32; 2]) -> [f32; 2],
-    analytic: Option<rune::shape::PathBudget>,
+    analytic: Option<crate::compat::shape::PathBudget>,
+    dash_budget: &mut usize,
 ) -> Option<Piece> {
     let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
     let mut add = |p: [f32; 2], r: f32| {
@@ -344,7 +346,7 @@ fn piece(
         let q = map(p);
         [q[0] - b[0], q[1] - b[1]]
     };
-    let (far, route) = c.routes.binary_search_by_key(&op_range.start, |(i, _, _)| *i)
+    let (mut far, mut route) = c.routes.binary_search_by_key(&op_range.start, |(i, _, _)| *i)
         .ok().map(|i| {
             let (_, far, route) = &c.routes[i];
             let mut r = route.clone();
@@ -352,9 +354,16 @@ fn piece(
             r.joins = r.joins.map(local);
             (far.clone(), Some(Box::new(r)))
         }).unwrap_or_default();
+    // Dashed strokes are stored as one `Canvas` op and expanded into multiple `Shape` ops below,
+    // so remap route op-index ranges from `c.ops` offsets into `shape.ops` offsets.
+    let track_ops = far.is_some() || route.is_some();
+    let mut op_starts = if track_ops { Vec::with_capacity(op_range.len() + 1) } else { Vec::new() };
     let mut has_analytic = false;
     let mut shape = Shape::new();
     for idx in op_range {
+        if track_ops {
+            op_starts.push(shape.ops.len());
+        }
         shape = match &c.ops[idx] {
             Op::Fill(points, color) => {
                 if let Some(budget) = analytic
@@ -368,26 +377,23 @@ fn piece(
                     shape
                 }
             }
-            Op::Stroke {
-                points,
-                closed,
-                width,
-                cap,
-                color,
-            } => {
+            op @ Op::Stroke { points, width, .. } => {
                 if points.len() >= 2 && *width > 0.0 {
-                    shape.stroke_with(
-                        points.iter().map(|&p| local(p)).collect::<Vec<_>>(),
-                        *closed,
-                        *width,
-                        *cap,
-                        *color,
-                    )
+                    super::builder::push_stroke(shape, op, &local, dash_budget)
                 } else {
                     shape
                 }
             }
         };
+    }
+    if track_ops {
+        op_starts.push(shape.ops.len());
+        let last = op_starts.len() - 1;
+        let remap = |r: std::ops::Range<usize>| op_starts[r.start.min(last)]..op_starts[r.end.min(last)];
+        far = far.map(remap);
+        if let Some(r) = route.as_mut() {
+            r.end_head = remap(r.end_head.clone());
+        }
     }
     let size = [(b[2] - b[0]).max(1.0), (b[3] - b[1]).max(1.0)];
     // Non-analytic pieces stretch with view_box so frames/lifelines glide when growing. Analytic
@@ -410,6 +416,6 @@ fn piece(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ui"))]
 #[path = "parts_tests.rs"]
 mod tests;

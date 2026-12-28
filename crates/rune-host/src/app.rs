@@ -150,6 +150,8 @@ pub struct App<S: 'static> {
     #[doc(hidden)] pub release_gpu: bool,
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
     #[doc(hidden)] pub release_gpu_minimized: Option<std::time::Duration>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[doc(hidden)] pub release_surface_hidden: Option<std::time::Duration>,
     #[doc(hidden)] pub cpu_first: crate::CpuFirst,
     #[doc(hidden)] pub keyboard_dispatch: crate::KeyboardDispatch,
     #[doc(hidden)] pub pointer_dispatch: crate::PointerDispatch,
@@ -301,6 +303,9 @@ pub struct App<S: 'static> {
     /// `App::font_url_on_demand` / `App::font_url_for` fonts, fetched on web only when needed.
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)] pub on_demand_fonts: Vec<crate::text::LazyFont>,
+    /// `App::css_font_url` / `App::css_font_url_with` `(family, url, weight, style)` entries.
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)] pub css_font_urls: Vec<(String, String, String, String)>,
     #[doc(hidden)] pub float_on_open: bool,
     /// `App::app_id`: per-window Wayland `app_id` / X11 `WM_CLASS` override; falls back to `rune::set_app_id`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -348,6 +353,7 @@ impl<S: 'static> App<S> {
             open: true,
             release_gpu: false,
             release_gpu_minimized: None,
+            release_surface_hidden: None,
             cpu_first: crate::CpuFirst::Auto,
             keyboard_dispatch: crate::KeyboardDispatch::Batched,
             pointer_dispatch: crate::PointerDispatch::Batched,
@@ -457,6 +463,8 @@ impl<S: 'static> App<S> {
             late_font_urls: Vec::new(),
             #[cfg(target_arch = "wasm32")]
             on_demand_fonts: Vec::new(),
+            #[cfg(target_arch = "wasm32")]
+            css_font_urls: Vec::new(),
             float_on_open: false,
             app_id: None,
             flash_wait: None,
@@ -510,6 +518,9 @@ impl<S: 'static> App<S> {
             if spec.runtime.family_features.is_empty() {
                 spec.runtime.family_features = self.runtime.family_features.clone();
             }
+            if spec.runtime.family_size_adjust.is_empty() {
+                spec.runtime.family_size_adjust = self.runtime.family_size_adjust.clone();
+            }
             let defaults = crate::overlay::AppOverlayDefaults {
                 font_smoothing: self.runtime.font_smoothing,
                 wheel_glide: self.runtime.wheel_glide,
@@ -549,6 +560,7 @@ impl<S: 'static> App<S> {
             emoji_family: self.runtime.emoji_family.clone(),
             script_fallbacks: self.runtime.script_fallbacks.clone(),
             family_features: self.runtime.family_features.clone(),
+            family_size_adjust: self.runtime.family_size_adjust.clone(),
             font_smoothing: self.runtime.font_smoothing,
             wheel_glide: self.runtime.wheel_glide,
             wheel_curve: self.runtime.wheel_curve,
@@ -632,6 +644,18 @@ impl<S: 'static> App<S> {
     /// ```
     pub fn clipboard_keep_alive(self, keep_alive: Option<std::time::Duration>) -> Self {
         shell_hooks::clipboard_set_keep_alive(keep_alive);
+        self
+    }
+
+    /// Sets the process-wide deadline for handing an owned non-secret X11 `CLIPBOARD` offer to
+    /// `CLIPBOARD_MANAGER` via `SAVE_TARGETS` during shutdown.
+    ///
+    /// Defaults to 200 ms (`clipboard::DEFAULT_HANDOFF_TIMEOUT`). Passing `Duration::ZERO` skips
+    /// the handoff without waiting. Secret offers and `PRIMARY` are always excluded. To trigger
+    /// the handoff explicitly and inspect its outcome, call `clipboard::save_targets`. Ignored on
+    /// non-X11 backends and on the web.
+    pub fn clipboard_handoff_timeout(self, timeout: std::time::Duration) -> Self {
+        rune_transfer::clipboard::set_handoff_timeout(timeout);
         self
     }
 

@@ -385,13 +385,13 @@ impl VulkanCommandEncoder {
         Ok(())
     }
 
-    pub fn copy_upload_to_texture(&mut self, src: &UploadRef, bytes_per_row: u32, rows_per_image: u32, dst: &VulkanTexture, mip_level: u32, origin: Origin3d, extent: Extent3d) -> Result<(), VulkanError> {
+    pub fn copy_upload_to_texture(&mut self, src: &UploadRef, bytes_per_row: u32, rows_per_image: u32, dst: &VulkanTexture, mip_level: u32, origin: Origin3d, extent: Extent3d, aspect: TextureAspect) -> Result<(), VulkanError> {
         check_same_device(&self.shared, &dst.inner.shared)?;
         if !dst.usage().contains(TextureUsages::COPY_DST) { return Err(VulkanError::InvalidArgument("copy_upload_to_texture destination lacks COPY_DST")); }
         let end = src.offset.checked_add(src.size).ok_or(VulkanError::InvalidArgument("upload copy range overflowed"))?;
         let meta = CopyTextureMeta::from_texture(dst);
-        let Some(region) = build_buf_img_copy_checked(end, src.offset, bytes_per_row, rows_per_image, meta, mip_level, origin, extent, TextureAspect::All)? else { return Ok(()); };
-        let full = is_full_texture_overwrite(meta, mip_level, origin, extent, TextureAspect::All);
+        let Some(region) = build_buf_img_copy_checked(end, src.offset, bytes_per_row, rows_per_image, meta, mip_level, origin, extent, aspect)? else { return Ok(()); };
+        let full = is_full_texture_overwrite(meta, mip_level, origin, extent, aspect);
         self.record_buf_to_tex(src.buffer, dst, mip_level, region, full);
         self.uses.upload_slabs.push(Arc::clone(&src.slab));
         Ok(())
@@ -490,17 +490,17 @@ impl VulkanCommandEncoder {
                     Entry::Occupied(e) => (false, e.into_mut()),
                     Entry::Vacant(e) => {
                         if full_overwrite && !preserve_contents && !self.uses.has_raw_vk_cmd() && target.layout != vk::ImageLayout::UNDEFINED && tex.inner.is_pending_init_hint() {
-                            (true, e.insert((tex.clone(), ImageAccessState::UNDEFINED, ImageAccessState::UNDEFINED, false, true)))
+                            (true, e.insert((tex.clone(), ImageAccessState::UNDEFINED, ImageAccessState::UNDEFINED, false, true, false)))
                         } else {
                             let snap = tex.inner.snapshot_subresource(mip, layer);
                             // Defer `UNDEFINED -> target` transitions for content-preserving loads
                             // (`LoadOp::Load`) to submit-time fixup so a separately recorded command
                             // buffer cannot bake in `oldLayout = UNDEFINED` and discard a prior `Store`.
                             if preserve_contents && snap.layout == vk::ImageLayout::UNDEFINED {
-                                e.insert((tex.clone(), target, target, false, false));
+                                e.insert((tex.clone(), target, target, false, false, false));
                                 continue;
                             }
-                            (true, e.insert((tex.clone(), snap, snap, false, false)))
+                            (true, e.insert((tex.clone(), snap, snap, false, false, false)))
                         }
                     }
                 };
@@ -763,14 +763,14 @@ impl VulkanCommandEncoder {
         if let Some(p) = pool.as_mut() { p.submitted.push(self.active); }
         let mut uses = core::mem::take(&mut self.uses);
         let has_raw = uses.has_raw_vk_cmd();
-        for ((tex_key, mip, layer), (texture, assumed_initial, final_state, first_use_barrier, local_full)) in self.local_images.drain() {
+        for ((tex_key, mip, layer), (texture, assumed_initial, final_state, first_use_barrier, local_full, skip_preamble_fixup)) in self.local_images.drain() {
             let (required_aspects, final_valid_aspects) = match self.local_transient.remove(&(tex_key, mip, layer)) {
                 Some((req, valid)) => (req, Some(valid)),
                 None => (vk::ImageAspectFlags::empty(), None),
             };
             let first_use_full_overwrite = !has_raw && local_full;
             uses.image_transitions.push(SubresourceTransition {
-                texture, mip, layer, assumed_initial, final_state, first_use_barrier, first_use_full_overwrite, required_aspects, final_valid_aspects,
+                texture, mip, layer, assumed_initial, final_state, first_use_barrier, first_use_full_overwrite, skip_preamble_fixup, required_aspects, final_valid_aspects,
             });
         }
         self.local_transient.clear();

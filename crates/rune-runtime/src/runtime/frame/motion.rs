@@ -15,7 +15,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    pub(super) fn scroll_tell_pending(&self) -> bool {
+    pub(crate) fn scroll_tell_pending(&self) -> bool {
         self.scroll.tell_followups & SCROLL_TELL_PENDING != 0
     }
 
@@ -275,6 +275,9 @@ impl RuntimeCore {
         let _motion_stage =
             crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Motion);
         self.land_carried_interaction();
+        if self.settled {
+            self.settle_hover_tracks();
+        }
         self.motion.loops_stepped();
         let manual = app
             .playground_mut()
@@ -454,6 +457,7 @@ impl RuntimeCore {
             && hold_wake.is_none()
             && !reveals
             && !told_scroll
+            && !self.has_pending_scroll_end()
             && !materialized_scroll
             && !filled_text
             && !wrapped_text
@@ -498,7 +502,21 @@ impl RuntimeCore {
             );
         }
         post_anim |= edge.queued;
-        post_anim |= self.laid_drag_edge_scroll();
+        let drag_edge_queued = self.laid_drag_edge_scroll();
+        post_anim |= drag_edge_queued;
+        let refresh_app_drag = !drag_edge_queued && crate::app_drag::is_globally_active();
+        let refresh_file_drag = !drag_edge_queued && self.dragging_files();
+        if refresh_app_drag || refresh_file_drag {
+            let frame_id = self.frame.last_outer_frame_id();
+            if scroll_anim
+                || scroll_clamped
+                || snap_moved
+                || (frame_id != 0 && self.scroll.scroll_motion_frame == frame_id)
+            {
+                if refresh_app_drag { post_anim |= self.refresh_app_drag_hover_after_scroll(); }
+                if refresh_file_drag { post_anim |= self.refresh_file_drag_hover_after_scroll(); }
+            }
+        }
         self.laid_autoscroll();
         post_anim |= self.has_due_scroll_snap();
         self.report_at_bottom();
@@ -520,8 +538,14 @@ impl RuntimeCore {
             on
         };
         // A track that `build` itself started (such as a hover let go by landing layout) is in the
-        // store now even though the tick ran before `build`: fold it into `sources` / `waits` so
-        // traces, `reveal_fps`, and `loop_step` see it before the next frame.
+        // store now even though the tick ran before `build`: land hover tracks on a settled frame,
+        // then fold anything still running into `sources` / `waits`.
+        if self.settled && self.settle_hover_tracks() {
+            build_anim = true;
+            animating = true;
+            non_text_fill = true;
+            self.paint.repaint_pending = true;
+        }
         if self.scene.store().running() {
             waits = self.scene.store().waiting_until();
             if waits.is_none() {

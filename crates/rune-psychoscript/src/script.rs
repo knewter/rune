@@ -11,16 +11,19 @@ use rune_core::fx::FxHashSet;
 
 use crate::bridge::{HostCtx, Session, Val};
 use crate::functions::{DataArgs, with_data_vals};
+use crate::lifecycle::ClockSync;
 use crate::options::{EventRouter, ScriptOptions, Shadows};
 use crate::scroll::{PendingScroll, ScrollState};
 use crate::sources::{Compiled, Sources};
 use crate::task::{self, Sched};
 use crate::ui::host::HostNode;
-use crate::ui::view::{mix, mix_salt, prefixed_key};
+use crate::ui::view::{mix_salt, mix_version, prefixed_key};
 use crate::ui::{Callback, Event, Palette};
 use crate::vm::{Base, Vm, export_fn_in_ctx};
 use crate::workers::Shared;
 use crate::{AllocatedBytes, Data, ErrorKind, ScriptError};
+
+mod poll;
 
 pub use crate::options::{LogLevel, LogLine, Metrics, Reload};
 
@@ -48,6 +51,7 @@ pub(crate) struct Inner {
     pub(crate) compiled: RefCell<Option<Compiled>>,
     pub(crate) sources: RefCell<Sources>,
     pub(crate) failed: RefCell<Option<ScriptError>>,
+    pub(crate) last_reload_error: RefCell<Option<ScriptError>>,
     pub(crate) version: Cell<u64>,
     pub(crate) salt: Cell<u64>,
     pub(crate) absent_renders: RefCell<crate::absent::AbsentCache>,
@@ -55,7 +59,7 @@ pub(crate) struct Inner {
     pub(crate) reduced_motion: Cell<bool>,
     pub(crate) force_reduced_motion: Cell<bool>,
     pub(crate) clock: Cell<f64>,
-    pub(crate) clock_dirty: Cell<bool>,
+    pub(crate) clock_sync: Cell<ClockSync>,
     pub(crate) deadline: Cell<f64>,
     pub(crate) metrics: Cell<Metrics>,
     pub(crate) log: RefCell<VecDeque<LogLine>>,
@@ -141,8 +145,12 @@ impl Script {
     }
 
     /// Runs due async Promise completions, timers, deferred tasks, scroll events, and file-watch reloads.
+    ///
+    /// Drains queued scroll targets and `onScroll` events for every surface into `tx`. When one
+    /// `Script` is shared across several overlays or runtimes, call [`Script::poll_for`] or
+    /// [`Script::poll_surfaces`] (and register each overlay via [`Script::add_waker`]) instead.
     pub fn poll(&self, now: f64, tx: &mut Tx) -> bool {
-        self.inner.poll(now, tx)
+        self.inner.poll_inner(now, tx, None)
     }
 
     /// Renders the entry module's `render(view)` surface.
@@ -150,8 +158,22 @@ impl Script {
         self.surface(cx, "render")
     }
 
+    /// Renders and memoizes the entry module's `render(view)` surface, mixing `extra_salt` into
+    /// the surface memo key.
+    pub fn view_with_salt<S: 'static>(&self, cx: &Cx<S>, extra_salt: u64) -> El {
+        self.surface_with_salt(cx, "render", extra_salt)
+    }
+
     /// Renders and memoizes the entry module's `name(view)` surface.
     pub fn surface<S: 'static>(&self, cx: &Cx<S>, name: &str) -> El {
+        self.surface_with_salt(cx, name, 0)
+    }
+
+    /// Renders and memoizes the entry module's `name(view)` surface, mixing `extra_salt` into
+    /// the surface memo key so host-owned state read by [`HostNode`]s (such as a
+    /// [`rune::TextEdit`] hash during IME preedit or caret movement) invalidates this surface
+    /// without flushing inner `view.Memo`, `ui.each`, `ui.virtualList`, or frozen template caches.
+    pub fn surface_with_salt<S: 'static>(&self, cx: &Cx<S>, name: &str, extra_salt: u64) -> El {
         let i = &self.inner;
         let dark = cx.system_dark();
         i.dark.set(dark);
@@ -160,8 +182,9 @@ impl Script {
         let tag = i.current_event_tag();
         let id = prefixed_key(&i.prefix, name, tag);
         let salt = mix_salt(i.salt.get(), dark, reduced, tag);
-        rune::memo::memo_with_hash(id.as_str(), mix(i.version.get(), salt), || {
-            i.render::<S>(name, dark, reduced).key(id.as_str())
+        let version = mix_version(i.version.get(), salt, extra_salt);
+        rune::memo::memo_with_hash(id.as_str(), version, || {
+            i.rekey_root(i.render::<S>(name, dark, reduced), id.as_str())
         })
     }
 
@@ -169,7 +192,7 @@ impl Script {
     pub fn render_uncached<S: 'static>(&self, name: &str, dark: bool) -> El {
         let i = &self.inner;
         i.dark.set(dark);
-        i.render::<S>(name, dark, i.effective_reduced_motion())
+        i.render::<S>(name, dark, i.effective_reduced_motion()).0
     }
 
     /// Recompiles `sources` and swaps the VM, carrying `saveHotState()` into `loadHotState(state)`.
@@ -177,12 +200,12 @@ impl Script {
         let start = rune::time::now();
         let compiled = sources
             .compile()
-            .inspect_err(|e| self.inner.log(LogLevel::Error, &e.message))?;
+            .inspect_err(|e| self.inner.note_reload_error(e))?;
         let compile = start.elapsed();
         let mut report = self
             .inner
             .swap_private(compiled)
-            .inspect_err(|e| self.inner.log(LogLevel::Error, &e.message))?;
+            .inspect_err(|e| self.inner.note_reload_error(e))?;
         report.compile = compile;
         *self.inner.sources.borrow_mut() = sources;
         self.inner.note_reload(report);
@@ -394,7 +417,7 @@ impl Script {
         let vm = self.inner.vm()?;
         let out = {
             let mut session = vm.session.try_borrow_mut().ok()?;
-            self.inner.sync_sched_clock(&mut session, None);
+            self.inner.sync_sched_clock(&mut session);
             f(&mut session)
         };
         self.inner.note_schedule(&vm);
@@ -406,7 +429,7 @@ impl Script {
         let vm = self.inner.vm()?;
         let out = {
             let mut session = vm.session.try_borrow_mut().ok()?;
-            self.inner.sync_sched_clock(&mut session, None);
+            self.inner.sync_sched_clock(&mut session);
             session.with_ctx(f).ok()
         };
         self.inner.note_schedule(&vm);
@@ -439,6 +462,7 @@ impl Inner {
             compiled: RefCell::new(None),
             sources: RefCell::new(sources),
             failed: RefCell::new(None),
+            last_reload_error: RefCell::new(None),
             version: Cell::new(1),
             salt: Cell::new(1),
             absent_renders: RefCell::default(),
@@ -446,7 +470,7 @@ impl Inner {
             reduced_motion: Cell::new(false),
             force_reduced_motion: Cell::new(false),
             clock: Cell::new(0.0),
-            clock_dirty: Cell::new(false),
+            clock_sync: Cell::new(ClockSync::WallClean),
             deadline: Cell::new(f64::INFINITY),
             metrics: Cell::new(Metrics::default()),
             log: RefCell::new(VecDeque::new()),
@@ -539,16 +563,6 @@ impl Inner {
         Some(self.run_timed(vm, &mut session, f))
     }
 
-    fn sync_sched_clock(&self, session: &mut Session, at: Option<rune::time::Instant>) {
-        if self.clock_dirty.replace(false) {
-            let (clock, at) = (self.clock.get(), at.unwrap_or_else(rune::time::now));
-            session.with_user_data_mut::<Sched, _>(|s| {
-                let synced = clock.max(s.now_at(at));
-                s.set_clock_at(synced, at);
-            });
-        }
-    }
-
     fn run_timed<R>(
         &self,
         vm: &Vm,
@@ -557,7 +571,7 @@ impl Inner {
     ) -> R {
         session.collect_pins();
         let start = rune::time::now();
-        self.sync_sched_clock(session, Some(start));
+        self.sync_sched_clock(session);
         let out = f(vm, session);
         let mut m = self.metrics.get();
         m.vm_calls += 1;
@@ -591,6 +605,7 @@ impl Inner {
             task::collect_unhandled_rejections(&mut session);
             session.gc_step();
         }
+        self.sync_sched_clock(&mut session);
         let sched = session.with_user_data_mut::<Sched, _>(|s| {
             let errors = std::mem::take(&mut s.errors);
             let deadline = s.next_deadline();
@@ -651,28 +666,6 @@ impl Inner {
         }
     }
 
-    pub(crate) fn should_scroll_to(&self, list_key: &str, idx: usize) -> bool {
-        self.scroll.borrow().should_scroll_to(list_key, idx)
-    }
-
-    pub(crate) fn queue_scroll_to(
-        &self,
-        list_key: String,
-        row_key: String,
-        idx: usize,
-        inline: bool,
-    ) {
-        self.scroll
-            .borrow_mut()
-            .queue_scroll_to(list_key, row_key, idx, inline);
-        self.shared.mark();
-        self.shared.wake();
-    }
-
-    pub(crate) fn clear_scroll_to(&self, list_key: &str) {
-        self.scroll.borrow_mut().clear_scroll_to(list_key);
-    }
-
     fn deliver_scroll(
         &self,
         vm: &Vm,
@@ -703,46 +696,6 @@ impl Inner {
         delivered
     }
 
-    fn poll(&self, now: f64, tx: &mut Tx) -> bool {
-        self.clock.set(now);
-        self.clock_dirty.set(true);
-        #[cfg(all(feature = "watch", not(target_arch = "wasm32")))]
-        let reloaded = crate::watch::apply(self);
-        #[cfg(not(all(feature = "watch", not(target_arch = "wasm32"))))]
-        let reloaded = false;
-
-        let scroll_to = self.scroll.borrow_mut().take_scroll_to();
-        for target in scroll_to {
-            tx.instant();
-            if target.inline {
-                tx.scroll_into_view(format!("{}/{}", target.list_key, target.row_key));
-            } else {
-                tx.scroll_into_view_in(target.list_key, target.row_key);
-            }
-        }
-
-        let arrived = self.shared.take_dirty();
-        let pending_scroll = self.scroll.borrow_mut().take_pending();
-        let task_due = arrived || now >= self.deadline.get();
-        if !task_due && pending_scroll.is_empty() {
-            return reloaded;
-        }
-        let Some(vm) = self.vm() else { return reloaded };
-        let scrolled = if pending_scroll.is_empty() {
-            false
-        } else {
-            self.deliver_scroll(&vm, pending_scroll, tx)
-        };
-        let resumed = if task_due {
-            let resumed = self.timed(&vm, |_, session| task::poll(session, now, self.options.poll_budget));
-            self.settle(&vm, Some(tx), resumed > 0);
-            resumed
-        } else {
-            0
-        };
-        reloaded || scrolled || resumed > 0
-    }
-
     pub(crate) fn reload_from_card(&self, _tx: &mut Tx) {
         let sources = self.sources.borrow().clone();
         let start = rune::time::now();
@@ -752,7 +705,7 @@ impl Inner {
         });
         match swapped {
             Ok(report) => self.note_reload(report),
-            Err(err) => self.fail(err),
+            Err(err) => { self.record_reload_error(&err); self.fail(err); }
         }
     }
 
@@ -762,6 +715,7 @@ impl Inner {
     }
 
     pub(crate) fn note_reload(&self, report: Reload) {
+        *self.last_reload_error.borrow_mut() = None;
         let mut m = self.metrics.get();
         m.reloads += 1;
         m.last_reload = Some(report);
@@ -797,3 +751,8 @@ mod router_tests;
 #[cfg(feature = "compiler")]
 #[path = "retained_tests.rs"]
 mod retained_tests;
+
+#[cfg(test)]
+#[cfg(feature = "compiler")]
+#[path = "surface_salt_tests.rs"]
+mod surface_salt_tests;

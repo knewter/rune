@@ -128,6 +128,10 @@ impl Host {
         if self.release_gpu_minimized.is_some() && self.is_minimized_now() {
             self.note_window_minimized(crate::time::now());
         }
+        #[cfg(target_os = "macos")]
+        if self.is_minimized_now() {
+            self.note_hidden_surface_away(crate::time::now());
+        }
     }
 
     /// `Tx::set_title`: shows a title set since the window last showed one, hidden or covered
@@ -298,19 +302,32 @@ impl Host {
         if self.win.is_none() { return; }
         let represented_change = self.app.rt_mut().host.represented_file.take_change().cloned();
         let edited_change = self.app.rt_mut().host.document_edited.take_change().copied();
+        let _ = self.app.rt_mut().host.standard_undo_state.take_change();
         #[cfg(target_os = "macos")]
-        if let Some(w) = &self.win {
-            if let Some(path) = represented_change {
-                let fallback_title = self.app.rt().host.window_title.current().unwrap_or(&self.geometry.title);
-                crate::platform::macos::document::set_represented_file(
+        {
+            let mut text_history = None;
+            self.app.with_driver(&mut |rt, driver| {
+                text_history = rt.focused_edit_history(driver);
+            });
+            if let Some(w) = &self.win {
+                if let Some(path) = represented_change {
+                    let fallback_title = self.app.rt().host.window_title.current().unwrap_or(&self.geometry.title);
+                    crate::platform::macos::document::set_represented_file(
+                        &w.window,
+                        path.as_deref(),
+                        self.macos_window.title_from_file,
+                        Some(fallback_title),
+                    );
+                }
+                if let Some(edited) = edited_change {
+                    crate::platform::macos::document::set_document_edited(&w.window, edited);
+                }
+                let win_undo = self.app.rt().host.standard_undo_state.current().and_then(Option::as_ref);
+                crate::platform::macos::document::sync_standard_undo_state(
                     &w.window,
-                    path.as_deref(),
-                    self.macos_window.title_from_file,
-                    Some(fallback_title),
+                    text_history,
+                    win_undo,
                 );
-            }
-            if let Some(edited) = edited_change {
-                crate::platform::macos::document::set_document_edited(&w.window, edited);
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -358,6 +375,18 @@ impl Host {
             return;
         }
         if !self.app.apply_network_watch_snapshot(status, watch_gen) {
+            return;
+        }
+        self.drain(event_loop, false);
+        self.publish();
+    }
+
+    /// Handles a desktop OS keyboard input source / IME update inside the window's turn scope.
+    #[doc(hidden)] pub fn input_source_changed_in_turn(&mut self, event_loop: &ActiveEventLoop, source: &crate::InputSource, watch_gen: u64) {
+        if !self.started || self.life.finished() || self.poll_gpu_loss() {
+            return;
+        }
+        if !self.app.apply_input_source_watch_snapshot(source, watch_gen) {
             return;
         }
         self.drain(event_loop, false);

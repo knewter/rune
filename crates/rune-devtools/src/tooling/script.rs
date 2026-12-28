@@ -271,7 +271,18 @@ use payloads::{parse_clipboard_payload, parse_service, parse_share, paste_conten
         } else {
             Pos::Rel(0.0, 0.0)
         };
-        if let (Pos::Key(key), Some(wait_s)) = (&pos, parse_wait_s(e.get("wait_s"))?) {
+        let wait_s = parse_wait_s(e.get("wait_s"))?;
+        if e["type"] == "wait" {
+            let key = e["key"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "a \"wait\" event needs a non-empty \"key\"".to_owned())?;
+            let wait_s = wait_s
+                .ok_or_else(|| "a \"wait\" event needs a positive \"wait_s\"".to_owned())?;
+            out.push(Ev { t, kind: Kind::AwaitKey { key: key.to_owned(), wait_s }, pos: Pos::Rel(0.0, 0.0) });
+            continue;
+        }
+        if let (Pos::Key(key), Some(wait_s)) = (&pos, wait_s) {
             out.push(Ev { t, kind: Kind::AwaitKey { key: key.clone(), wait_s }, pos: Pos::Rel(0.0, 0.0) });
         }
         let ty = e["type"].as_str().unwrap_or("tap");
@@ -402,8 +413,8 @@ use payloads::{parse_clipboard_payload, parse_service, parse_share, paste_conten
                 // One delta, unlike "scroll"'s eased swipe, with modifiers and a phase.
                 let d = |k: &str| e[k].as_f64().unwrap_or(0.0) as f32;
                 let momentum = match e.get("momentum") {
-                    None | Some(Value::Null) => false,
-                    Some(v) => v.as_bool().ok_or_else(|| "wheel \"momentum\" must be a boolean".to_owned())?,
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_bool().ok_or_else(|| "wheel \"momentum\" must be a boolean".to_owned())?),
                 };
                 let time = match e.get("time") {
                     None | Some(Value::Null) => None,
@@ -415,13 +426,13 @@ use payloads::{parse_clipboard_payload, parse_service, parse_share, paste_conten
                 };
                 let phase = script_phase(&e)?;
                 gesture_at(&mut out, &pos);
-                let ev = crate::WheelEvent::new(d("dx"), d("dy"))
+                let mut ev = crate::WheelEvent::new(d("dx"), d("dy"))
                     .mods(script_mods(&e))
                     .phase(phase)
-                    .momentum(momentum)
                     .precise(e["precise"].as_bool().unwrap_or(true))
                     .notch(e["notch"].as_bool().unwrap_or(false))
                     .time(time);
+                if let Some(m) = momentum { ev = ev.momentum(m); }
                 out.push(Ev { t, kind: Kind::WheelEvent(ev), pos });
             }
             "magnify" => {

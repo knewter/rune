@@ -2,6 +2,13 @@
 
 use super::*;
 
+#[derive(Clone)]
+pub(super) struct VisibleBlocksWire {
+    pub(super) handler: rune::VisibleRowsHandler,
+    pub(super) type_id: std::any::TypeId,
+    pub(super) captures: bool,
+}
+
 macro_rules! markdown_setters {
     () => {};
     ($(#[$m:meta])* [set] $f:ident($p:ident: $T:ty) => $field:ident; $($rest:tt)*) => {
@@ -44,7 +51,11 @@ impl Markdown {
             streaming_motion: true,
             stable_block_paths: false,
             windowed: false,
+            on_visible_blocks: None,
+            on_visible_blocks_key: None,
             on_link: None,
+            on_link_call: None,
+            on_highlight: None,
             on_link_secondary: None,
             on_link_hover: None,
             link_keys: links::LinkMemoKeys::default(),
@@ -60,12 +71,15 @@ impl Markdown {
             on_task: None,
             tasks_read_only: false,
             selectable: false,
+            word_at: None,
             copy_source: false,
+            copy_source_with: None,
             copy_html: true,
             mono_tab_columns: rune::text::DEFAULT_MONO_TAB_COLUMNS,
             scroll_wide: false,
             wrap_code: false,
             wrap_anywhere: false,
+            word_break: rune::WordBreak::Normal,
             tentative: None,
             highlighter: Highlighter::builtin(),
             renderers: None,
@@ -77,6 +91,7 @@ impl Markdown {
             code_wrap: None,
             code_wrap_key: None,
             quote_frame: None,
+            details: None,
             table_frame: None,
             table_header_cell: None,
             table_frame_key: None,
@@ -84,6 +99,7 @@ impl Markdown {
             table_column_hidden: None,
             table_state_key: None,
             link_favicon: None,
+            link_mark: None,
             link_pill: None,
             emoji: None,
             images: None,
@@ -93,7 +109,29 @@ impl Markdown {
             justify: false,
             reveal_lines: None,
             heading_level_offset: 0,
+            preserve_list_numbers: false,
         }
+    }
+
+    /// Overrides what counts as a word when double-clicking or word-dragging in selectable
+    /// Markdown text (forwarded to [`El::word_at`](rune::El::word_at)). Returning `None` falls
+    /// back to Rune's built-in Unicode word boundary rule.
+    pub fn word_at<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&str, usize) -> Option<Range<usize>> + 'static,
+    {
+        let type_id = std::any::TypeId::of::<F>();
+        let captures = std::mem::size_of::<F>() != 0;
+        let f = Rc::new(f);
+        self.word_at = Some(LinkWire {
+            wire: Rc::new(move |e: El| {
+                let f = f.clone();
+                e.word_at(move |s, at| f(s, at))
+            }),
+            type_id,
+            captures,
+        });
+        self
     }
 
     /// Highlight UTF-8 byte ranges of the Markdown source string (see [`find`]).
@@ -181,6 +219,80 @@ impl Markdown {
         self
     }
 
+    /// Enables folding HTML `<details>`/`<summary>` blocks with open state held by the app.
+    ///
+    /// - `open(index, open_attr)` returns whether the `index`th `<details>` block in document
+    ///   order shows its body; `open_attr` is `true` when the tag carries an `open` attribute.
+    /// - `toggle(state, index, open, tx)` runs when the summary is pressed (or activated with
+    ///   Enter/Space while focused) to request the new `open` state.
+    ///
+    /// Also enables [`Dialect::details`](super::Dialect::details). To parse `<details>` as
+    /// always-open, non-pressable sections without a handler, set `Dialect::new().details(true)`.
+    /// While [`Self::streaming`] is `true`, an unclosed `<details>` stays visible.
+    pub fn details<S: 'static>(
+        mut self,
+        open: impl Fn(usize, bool) -> bool + 'static,
+        toggle: impl Fn(&mut S, usize, bool, &mut Tx) + 'static,
+    ) -> Self {
+        let toggle = Rc::new(toggle);
+        self.dialect.details = true;
+        self.details = Some(DetailsWire {
+            open: Rc::new(open),
+            toggle: Rc::new(move |e: El, index: usize, next_open: bool| {
+                let toggle = Rc::clone(&toggle);
+                e.on_press(move |s: &mut S, tx: &mut Tx| toggle(s, index, next_open, tx))
+            }),
+        });
+        self
+    }
+
+    /// Called with the index range `start..end` of top-level blocks currently overlapping the
+    /// enclosing vertical scroll viewport: on initial layout, and whenever that visible range
+    /// changes (unchanged ranges are suppressed, matching `El::on_visible_rows`).
+    ///
+    /// Works for both windowed ([`Self::windowed`]`(true)`) and eager documents: when eager (or at
+    /// `<= 32` blocks), every block stays mounted while the reported range reflects only the
+    /// blocks intersecting the scroll viewport. Delivery timing and return-value semantics match
+    /// [`El::on_visible_rows`](rune::El::on_visible_rows): return `true` when `f` changed state
+    /// the view reads (so the view runs again in that frame), or `false` when it only updated
+    /// bookkeeping (so scrolling skips extra view builds). Unused documents pay no overhead.
+    ///
+    /// Non-capturing handlers stay memoised automatically; pass [`Self::on_visible_blocks_key`]
+    /// when a capturing handler should stay memoised across unchanged renders.
+    ///
+    /// ```
+    /// # use std::ops::Range;
+    /// # use rune_kit_core::{Kit, Markdown};
+    /// # #[derive(Default)] struct App { visible: Range<usize> }
+    /// # let kit = Kit::neutral(true);
+    /// let _view = Markdown::new("# Title\n\nParagraph")
+    ///     .on_visible_blocks(|s: &mut App, range| {
+    ///         s.visible = range;
+    ///         false
+    ///     })
+    ///     .build(&kit);
+    /// ```
+    pub fn on_visible_blocks<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, Range<usize>) -> bool + 'static,
+    ) -> Self {
+        let (type_id, captures) = links::fn_meta(&f);
+        self.on_visible_blocks = Some(VisibleBlocksWire {
+            handler: rune::VisibleRowsHandler::new(f),
+            type_id,
+            captures,
+        });
+        self
+    }
+
+    /// Cache key for [`Self::on_visible_blocks`]: pass everything a capturing handler depends on
+    /// so unchanged documents stay memoised and rebuild only when the key changes. Non-capturing
+    /// handlers stay memoised automatically without a key.
+    pub fn on_visible_blocks_key(mut self, key: impl Hash) -> Self {
+        self.on_visible_blocks_key = Some(crate::syntax::hash_of(key));
+        self
+    }
+
     markdown_setters! {
         /// Replaces the kit-derived style in [`Self::build`].
         [some] style(style: MarkdownStyle) => style;
@@ -188,6 +300,10 @@ impl Markdown {
         /// Markdown heading by `offset` (`0` by default) without changing visual font size, colour,
         /// or margins.
         [set] heading_level_offset(offset: u8) => heading_level_offset;
+        /// Keeps each ordered list item's written number (for example `1.`, `3.`, `5.`) instead of
+        /// renumbering sequentially from the list's first item as CommonMark specifies (`false` by
+        /// default).
+        [set] preserve_list_numbers(on: bool) => preserve_list_numbers;
         /// Justify paragraphs and list items total-fit ([`El::justify_total_fit`]), keeping inline
         /// code and links whole. Headings, code, tables and quotes with code stay ragged.
         /// While [`Self::streaming`] is on without [`Self::reveal_lines`], the still-open trailing
@@ -235,6 +351,13 @@ impl Markdown {
         /// selection inside one block that leaves part of it out (a word, a line, one list item)
         /// still copies the text as drawn.
         [set] copy_source(on: bool) => copy_source;
+        /// With [`Self::selectable`], lets the app format copied selections using a
+        /// [`MarkdownSourceMap`] that maps each [`SelectedText`](rune::SelectedText)'s drawn byte
+        /// offsets back to the original Markdown source (including partial selections inside a
+        /// block or across blocks, with the exact `block_keys`, dialect, transform, chunked, and
+        /// windowed state). Returning `None` falls back to [`Self::copy_source`] (when enabled) or
+        /// the drawn text.
+        [rc] copy_source_with(f: impl Fn(&rune::TextSelection, &MarkdownSourceMap) -> Option<String> + 'static) => copy_source_with;
         /// With [`Self::selectable`], whether copying also writes a `text/html` clipboard flavor
         /// alongside plain text (`true` by default). Pass `false` for plain-text-only copy.
         [set] copy_html(on: bool) => copy_html;
@@ -263,6 +386,12 @@ impl Markdown {
         /// let view = Markdown::new(src).wrap_anywhere(true).build(&kit);
         /// ```
         [set] wrap_anywhere(on: bool) => wrap_anywhere;
+        /// Sets the word-breaking mode for wrapped text (default
+        /// [`WordBreak::Normal`](rune::WordBreak::Normal)), forwarded to
+        /// [`El::word_break`](rune::El::word_break). Applies to paragraphs, headings, lists,
+        /// block quotes, `<details>` summaries, table cells, missing-image alt text, diff fences,
+        /// and code fences (including lazily built [`Self::windowed`] blocks).
+        [set] word_break(mode: rune::WordBreak) => word_break;
         /// Draws `f(card, frame)` in place of each diagram's card, so an app can put its own
         /// controls on it (a button that opens it larger) or key it. Fences that draw as their
         /// source, or nothing yet while streaming, don't come here.
@@ -424,7 +553,11 @@ impl Markdown {
             streaming_motion,
             stable_block_paths,
             windowed,
+            on_visible_blocks: _,
+            on_visible_blocks_key: _,
             on_link,
+            on_link_call,
+            on_highlight,
             on_link_secondary,
             on_link_hover,
             link_keys,
@@ -440,12 +573,15 @@ impl Markdown {
             inline_text,
             inline_text_key,
             selectable,
+            word_at,
             copy_source,
+            copy_source_with,
             copy_html,
             mono_tab_columns,
             scroll_wide,
             wrap_code,
             wrap_anywhere,
+            word_break,
             tentative,
             highlighter,
             renderers,
@@ -457,6 +593,7 @@ impl Markdown {
             code_wrap,
             code_wrap_key,
             quote_frame,
+            details,
             table_frame,
             table_header_cell,
             table_frame_key,
@@ -464,6 +601,7 @@ impl Markdown {
             table_column_hidden,
             table_state_key,
             link_favicon,
+            link_mark,
             link_pill,
             emoji,
             images,
@@ -473,6 +611,7 @@ impl Markdown {
             justify,
             reveal_lines,
             heading_level_offset,
+            preserve_list_numbers,
         } = self;
         Markdown {
             src: MarkdownSource::default(),
@@ -490,7 +629,11 @@ impl Markdown {
             streaming_motion: *streaming_motion,
             stable_block_paths: *stable_block_paths,
             windowed: *windowed,
+            on_visible_blocks: None,
+            on_visible_blocks_key: None,
             on_link: on_link.clone(),
+            on_link_call: on_link_call.clone(),
+            on_highlight: on_highlight.clone(),
             on_link_secondary: on_link_secondary.clone(),
             on_link_hover: on_link_hover.clone(),
             link_keys: *link_keys,
@@ -506,12 +649,15 @@ impl Markdown {
             inline_text: inline_text.clone(),
             inline_text_key: *inline_text_key,
             selectable: *selectable,
+            word_at: word_at.clone(),
             copy_source: *copy_source,
+            copy_source_with: copy_source_with.clone(),
             copy_html: *copy_html,
             mono_tab_columns: *mono_tab_columns,
             scroll_wide: *scroll_wide,
             wrap_code: *wrap_code,
             wrap_anywhere: *wrap_anywhere,
+            word_break: *word_break,
             tentative: *tentative,
             highlighter: highlighter.clone(),
             renderers: renderers.clone(),
@@ -523,6 +669,7 @@ impl Markdown {
             code_wrap: code_wrap.clone(),
             code_wrap_key: *code_wrap_key,
             quote_frame: quote_frame.clone(),
+            details: details.clone(),
             table_frame: table_frame.clone(),
             table_header_cell: table_header_cell.clone(),
             table_frame_key: *table_frame_key,
@@ -530,6 +677,7 @@ impl Markdown {
             table_column_hidden: table_column_hidden.clone(),
             table_state_key: *table_state_key,
             link_favicon: link_favicon.clone(),
+            link_mark: link_mark.clone(),
             link_pill: link_pill.clone(),
             emoji: emoji.clone(),
             images: images.clone(),
@@ -539,6 +687,7 @@ impl Markdown {
             justify: *justify,
             reveal_lines: *reveal_lines,
             heading_level_offset: *heading_level_offset,
+            preserve_list_numbers: *preserve_list_numbers,
         }
     }
 }

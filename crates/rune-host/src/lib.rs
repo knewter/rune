@@ -10,6 +10,12 @@
 #![deny(unsafe_code)]
 #![allow(private_interfaces, private_bounds)]
 
+// Ignore closed-pipe stderr errors (EPIPE / ERROR_NO_DATA) so runtime diagnostics never panic.
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { ::rune_core::eprintln_lossy!($($arg)*) };
+}
+
 #[cfg(any(
     target_os = "macos",
     target_os = "windows",
@@ -80,17 +86,17 @@ pub mod window;
 
 #[doc(hidden)]
 #[allow(unused_imports)]
-pub(crate) use input::cursor;
+pub use input::cursor;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub(crate) use quit::relaunch;
 #[doc(hidden)]
 #[allow(unused_imports)]
-pub(crate) use rune_core::cold;
+pub use rune_core::cold;
 #[doc(hidden)]
 #[allow(unused_imports)]
-pub(crate) use rune_image::pixels;
+pub use rune_image::pixels;
 #[cfg(feature = "media")]
 #[doc(hidden)]
 #[allow(unused_imports)]
@@ -147,9 +153,9 @@ pub(crate) use rune_core::color::{
 pub(crate) use rune_core::{
     BackGestureEvent, BackSwipeEdge, BlendMode, ColorMatrix, DateFieldFormat, DateOrder, DateSep,
     DecimalSymbols, Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity,
-    DiagnosticSubsystem, HourCycle, MAX_DIAGNOSTIC_MESSAGE_BYTES, NetworkKind, NetworkStatus,
+    DiagnosticSubsystem, HourCycle, InputConversionMode, InputSource, MAX_DIAGNOSTIC_MESSAGE_BYTES, NetworkKind, NetworkStatus,
     Selector, SelectorInvalidator, Weekday, back_gesture, blend_mode, clear_diagnostic_hook, color,
-    color_matrix, diagnostic, dirs, env, gradient, growth, hour_cycle, latest, locale, machine,
+    color_matrix, diagnostic, dirs, env, gradient, growth, hour_cycle, input_source, latest, locale, machine,
     marks, network, on_diagnostic, prefs, selector, sync, tap_diagnostics, task, theme, time, tok,
     tracked,
 };
@@ -196,8 +202,8 @@ pub(crate) use edit::{
 #[allow(unused_imports)]
 pub(crate) use el::{
     Align, Cursor, CursorImage, Cycle, DotCycle, DotCycleDot, DropFeedback, El, ImePurpose,
-    InputMode, OptionAsAlt, OverlayTarget, Phase, PointerEvent, PointerKind, PointerMetrics,
-    PressActivation, ShaderSpec, Tx, TxHandler,
+    InputMode, KeyScroll, OptionAsAlt, OverlayTarget, Phase, PointerEvent, PointerKind, PointerMetrics,
+    PressActivation, ScrollPhysics, ShaderSpec, SharedScrollPhysics, Tx, TxHandler,
 };
 #[doc(hidden)]
 #[allow(unused_imports)]
@@ -231,7 +237,7 @@ pub(crate) use frame::stage::{
     CompletedGpuTime, CrossBoundaryCounts, DamageFastPathSnapshot, DamageWholeReasons,
     FrameAcquireTiming, FrameFastPaths, FrameGate, FrameGpuStats, FrameObservation, FrameStage,
     FrameStageEvent, GpuMeta, LayerTargetAllocEvent, ObservationSpan, PipelineBuildEvent,
-    PresentWorkerTiming, RemountBlockerCounts, RemountFastPathSnapshot, StageBoundary,
+    PresentMarginTiming, PresentWorkerTiming, RemountBlockerCounts, RemountFastPathSnapshot, StageBoundary,
     PointerHandled, UploadFastPathSnapshot, UploadRejectCounts, WindowFocusEvent, WindowKeyEvent,
     WindowPointerEvent, WindowPointerKind, damage_area_pct,
 };
@@ -278,8 +284,8 @@ pub(crate) use input::window_event::{
 #[allow(unused_imports)]
 pub(crate) use overlay::options::{
     DisplayId, DisplayTarget, KeyPolicy, NativeDisplayId, OutsideArea, OutsideHoleFrame,
-    OverlayCapabilities, OverlayCreated, OverlayInput, OverlayLevel, OverlayOptions,
-    OverlayPlacement, OverlaySupport, PointerEdgePolicy, WaylandSurface,
+    OutsidePress, OverlayCapabilities, OverlayCreated, OverlayInput, OverlayLevel, OverlayOptions,
+    OverlayPlacement, OverlaySupport, PointerEdgePolicy, ResolvedPlacement, WaylandSurface,
 };
 #[doc(hidden)]
 #[allow(unused_imports)]

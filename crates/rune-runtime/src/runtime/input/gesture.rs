@@ -118,7 +118,7 @@ impl RuntimeCore {
         if !self.pointer.is_touch_input() {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
         }
-        if ev.phase == GesturePhase::Began { self.wheel_began(); }
+        if ev.phase == GesturePhase::Began && !self.ignores_explicit_host_momentum(ev) { self.wheel_began_with_momentum(ev.explicit_momentum()); }
         let moved = ev.dx != 0.0 || ev.dy != 0.0;
         if moved {
             self.dismiss_help_on_scroll();
@@ -142,7 +142,7 @@ impl RuntimeCore {
             ev
         };
         if moved || ev.phase != GesturePhase::Moved {
-            let ev = { let mut _ev = ev; _ev.momentum = ev.momentum || self.scroll.wheel_momentum(); _ev };
+            let ev = { let mut _ev = ev; _ev.momentum = ev.explicit_momentum().unwrap_or_else(|| self.scroll.wheel_momentum()); _ev };
             let gesture = self.scroll.wheel_gesture();
             let phased = self.scroll.wheel_phased();
             if !(moved && self.dismiss_modal_on_wheel(gesture, ev, phased, sub_detent))
@@ -675,7 +675,8 @@ impl RuntimeCore {
             }).collect(),
         };
         for i in matched {
-            let point = self.pointer_event(i, x, y).with_touch(touch);
+            let mut point = self.pointer_event(i, x, y).with_touch(touch);
+            point.pressing = true;
             let path = self.tree.node(i).path.clone();
             self.frame.queue.push_press(Action::AnyPress(path, button, point), activation);
         }
@@ -715,7 +716,7 @@ impl RuntimeCore {
         let _ = primary_paste;
         if self.modal_blocking_point(x, y).is_some() { let _ = self.disarm_space_for_pointer(None); self.pointer.clear_press_clicks(); return; }
         let hit = self.top_hit_id_at(x, y).and_then(|id| self.tree.slot_of_id(id));
-        let middle = button == PointerButton::Middle;
+        self.queue_press_within(button, x, y, None, activation); let middle = button == PointerButton::Middle;
         let target = std::iter::successors(hit, |&i| self.tree.node(i).parent())
             .take_while(|&i| !self.subtree_exiting(i) && self.allowed(i))
             .find_map(|i| {

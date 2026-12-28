@@ -128,6 +128,7 @@ impl Script {
         self.inner.dark.set(dark);
         self.inner
             .try_render_with_slice::<S>(Rc::from("fn"), dark, f, args)
+            .map(|opt| opt.map(|(el, _)| el))
     }
 
     /// Renders `f(view, ...args)` uncached with custom zero-copy JS argument construction.
@@ -141,6 +142,7 @@ impl Script {
         self.inner.dark.set(dark);
         self.inner
             .try_render_with_slice::<S>(Rc::from("fn"), dark, f, BuildArgs(build_args))
+            .map(|opt| opt.map(|(el, _)| el))
     }
 
     /// Builds Rune's standard error card (message, source snippet when located, and reload action)
@@ -286,7 +288,25 @@ impl Script {
         let mut report = self
             .inner
             .swap(compiled)
-            .inspect_err(|e| self.inner.log(LogLevel::Error, &e.message))?;
+            .inspect_err(|e| self.inner.note_reload_error(e))?;
+        report.compile = compile;
+        *self.inner.sources.borrow_mut() = sources;
+        self.inner.note_reload(report);
+        Ok(report)
+    }
+
+    /// Like [`Script::reload_compiled`], skipping `saveHotState()` and `loadHotState(state)` so
+    /// hosts can recover from incompatible hot state.
+    pub fn reload_compiled_cold(
+        &self,
+        sources: Sources,
+        compiled: Compiled,
+        compile: Duration,
+    ) -> Result<Reload, ScriptError> {
+        let mut report = self
+            .inner
+            .swap_with(compiled, false)
+            .inspect_err(|e| self.inner.note_reload_error(e))?;
         report.compile = compile;
         *self.inner.sources.borrow_mut() = sources;
         self.inner.note_reload(report);
@@ -294,7 +314,10 @@ impl Script {
     }
 }
 
-pub(crate) fn take_root_opt(ctx: &HostCtx<'_>, out: Val) -> Result<Option<El>, ScriptError> {
+pub(crate) fn take_root_opt(
+    ctx: &HostCtx<'_>,
+    out: Val,
+) -> Result<Option<(El, Option<u64>)>, ScriptError> {
     take_node_or_fragment_opt(ctx, out, "a render function")
         .map_err(|msg| ScriptError::new(ErrorKind::Runtime, msg))
 }

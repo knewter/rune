@@ -142,7 +142,7 @@ impl Running {
                     | crate::input::host_events::ButtonAction::OtherUp(_) => {}
                 }
             }
-            WindowEvent::MouseWheel { delta, phase, .. } => {
+            WindowEvent::MouseWheel { delta, phase, inverted, .. } => {
                 // Browsers give WheelEvent no gesture phase (always Moved), matching unphased
                 // desktop mouse wheels so WheelLock uses its idle timeout.
                 let points = self.input.wheel_line_points(self.app.rt().wheel_line(), matches!(delta, MouseScrollDelta::LineDelta(_, _)));
@@ -154,7 +154,7 @@ impl Running {
                     points,
                     wheel_meta,
                 );
-                let (redraw, wheel_used) = crate::input::host_events::web_wheel(self.app.rt_mut(), input, self.input.document, self.input.fit_height);
+                let (redraw, wheel_used) = crate::input::host_events::web_wheel_with_inverted(self.app.rt_mut(), input, self.input.document, self.input.fit_height, *inverted);
                 if let Some(used) = wheel_used { sync_wheel(&self.input.handle, used); }
                 if !redraw { return false; }
             }
@@ -278,7 +278,7 @@ impl Running {
         // Moves and wheels are coalesced by rAF. Only activation-sensitive input must
         // commit before the DOM handler returns (clipboard, links and keyboard focus).
         if immediate {
-            self.app.frame(0.0);
+            self.commit_event_frame();
             if let Some((suppress, was_gesture, gen_before)) = touch_end_guard {
                 activate = web_math::focus_policy::resolve_web_touch_end_activate(
                     self.app.rt(),

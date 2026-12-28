@@ -12,6 +12,7 @@ macro_rules! measurement {
             current_url: $core.host.current_url.clone(),
             current_url_gen: $core.host.current_url_gen.clone(),
             system_reduced_motion: $core.host.system_reduced_motion,
+            natural_scrolling: $core.host.natural_scrolling,
             double_click_interval: $core.double_click_interval,
             pointer_locked: $core.pointer_locked(),
             window_focused: $core.host.window_focused == Some(true),
@@ -26,7 +27,7 @@ macro_rules! measurement {
             keymap: $core.kbd.keymap.cx_cell(),
             edr_headroom: $core.host.edr_headroom.clone(),
             shader_statuses: $core.host.shader_statuses.clone(),
-            network_status: $core.host.network_status.clone(), shortcuts_inhibit_status: $core.host.shortcuts_inhibit_status.clone(), blur_allowed: $core.host.blur_allowed.clone(), system_screen_reader: $core.host.system_screen_reader_cell.clone(),
+            network_status: $core.host.network_status.clone(), input_source: $core.host.input_source.clone(), input_source_gen: $core.host.input_source_gen.clone(), shortcuts_inhibit_status: $core.host.shortcuts_inhibit_status.clone(), blur_allowed: $core.host.blur_allowed.clone(), system_screen_reader: $core.host.system_screen_reader_cell.clone(),
             clock_generation: {
                 $core.host.wall_now_ns.set($core.frame.wall_now_ns($core.clock));
                 $core.host.clock_generation.clone()
@@ -68,7 +69,7 @@ macro_rules! measurement {
             defaults: $core.commit.defaults.clone(),
             titlebar: $core.titlebar_set(),
             commits: $core.commit.commits,
-            clock: $core.clock, live_clock: &$core.frame.live_clock, splice_undo: None, windowed_pass: false, parked_scroll_seed: None, no_above_or_span_y: false,
+            clock: $core.clock, live_clock: &$core.frame.live_clock, splice_undo: None, windowed_pass: false, parked_scroll_seed: None, no_above_or_span_y: false, rehydrated_layout: false,
             $($rest)*
         }
     };
@@ -79,6 +80,10 @@ macro_rules! measurement {
 #[doc(hidden)] pub mod apply_scratch;
 #[doc(hidden)] pub mod compact;
 #[doc(hidden)] pub mod device;
+#[cfg(any(feature = "eager-scroll-cull", test, feature = "test-helpers"))]
+#[doc(hidden)] pub mod eager_scroll_cull;
+#[cfg(not(any(feature = "eager-scroll-cull", test, feature = "test-helpers")))]
+#[path = "commit/eager_scroll_cull/stub.rs"]
 #[doc(hidden)] pub mod eager_scroll_cull;
 #[doc(hidden)] pub mod fired;
 #[doc(hidden)] pub use fired::ArmedUnmount;
@@ -89,12 +94,20 @@ macro_rules! measurement {
 #[doc(hidden)] pub mod layout_diagnostics;
 #[doc(hidden)] pub mod measure;
 #[doc(hidden)] pub mod memo_reuse;
+#[cfg(any(feature = "virtual-list", test, feature = "test-helpers"))]
+#[doc(hidden)] pub mod parked_virtuals;
+#[cfg(not(any(feature = "virtual-list", test, feature = "test-helpers")))]
+#[path = "commit/parked_virtuals/stub.rs"]
 #[doc(hidden)] pub mod parked_virtuals;
 #[doc(hidden)] pub mod path;
 #[doc(hidden)] pub mod portal;
 #[doc(hidden)] pub mod prune;
 #[doc(hidden)] pub mod live_size;
 #[doc(hidden)] pub mod relayout;
+#[cfg(any(feature = "virtual-list", test, feature = "test-helpers"))]
+#[doc(hidden)] pub mod remount;
+#[cfg(not(any(feature = "virtual-list", test, feature = "test-helpers")))]
+#[path = "commit/remount/stub.rs"]
 #[doc(hidden)] pub mod remount;
 #[doc(hidden)] pub mod retained;
 #[doc(hidden)] pub mod text_layout;
@@ -133,6 +146,8 @@ macro_rules! measurement {
     #[doc(hidden)] pub commit_gen: u64,
     /// The [`crate::text::TextSystem::text_epoch`] that laid out the committed tree.
     #[doc(hidden)] pub text_epoch: u64,
+    /// The `text_epoch` for which `follow_font_families` last requested a frame.
+    #[doc(hidden)] pub asked_text_epoch: u64,
     /// The memo pass the current commit's first view build was. Memos none of its builds used
     /// go once it applies.
     memo_since: u64,
@@ -181,6 +196,9 @@ macro_rules! measurement {
     drawn_fired: Fired<([f32; 4], [f32; 4], u32)>,
     /// Whether each element with `El::on_visible` was last on screen.
     visible_fired: Fired<visible::VisibleState>,
+    /// Latest `(path, on_visible)` for each element last reported on screen, so removing it (or
+    /// starting its exit) still delivers `false`.
+    pub(crate) visible_on: HashMap<NodeId, (types::NodePath, crate::el::WindowFocusFn)>,
     /// Owners of custom focus rings for [`RuntimeCore::forced_default_ring`], rebuilt per commit.
     #[doc(hidden)] pub ring_owners: std::cell::RefCell<RingOwners>,
     /// Live (non-exiting, non-unmounted) elements whose `El::on_mount` has already fired.
@@ -231,6 +249,7 @@ impl CommitState {
             view_commits: 0,
             commit_gen: 0,
             text_epoch: 0,
+            asked_text_epoch: 0,
             dirty: true,
             relayout: false,
             viewport_stepped: false,
@@ -259,6 +278,7 @@ impl CommitState {
             screen_fired: Fired::default(),
             drawn_fired: Fired::default(),
             visible_fired: Fired::default(),
+            visible_on: HashMap::default(),
             ring_owners: std::cell::RefCell::default(),
             mounted_seen: HashSet::default(),
             mounted_seen_spare: HashSet::default(),
@@ -465,6 +485,7 @@ impl CommitState {
         self.screen_fired.rest();
         self.drawn_fired.rest();
         self.visible_fired.rest();
+        shrink_map(&mut self.visible_on, 16);
         *self.ring_owners.get_mut() = RingOwners::default();
         shrink_set(&mut self.mounted_seen, 64);
         shrink_set(&mut self.mounted_seen_spare, 64);

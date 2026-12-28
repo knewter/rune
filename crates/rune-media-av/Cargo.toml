@@ -6,7 +6,9 @@ license.workspace = true
 description = "Video and audio playback, color grading, remote streaming, thumbnails, voice, and audio recording for Rune."
 
 [features]
-default = ["ios-media", "macos-media", "metal-backend", "metal-wgsl-compiler", "web-video", "wgsl-compiler", "windows-media", "rune-media-surface/default"]
+default = ["dx12-backend", "ios-media", "macos-media", "metal-backend", "metal-wgsl-compiler", "web-video", "wgsl-compiler", "windows-media", "rune-media-surface/default"]
+# Windows: interoperate with Rune's direct native DX12 backend and embed `grade_dx12.dxbc`.
+dx12-backend = ["rune-media-surface/dx12-backend", "rune-gpu/dx12-backend"]
 # Opt-in pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
 # WebM/Matroska, FLAC, AIFF, and WAV) via `rune-audio` (with OS-native fallback for ALAC and
 # HE-AAC on Apple and Windows). Off by default so minimal windows avoid compiling the audio codec
@@ -27,11 +29,11 @@ ios-media = ["rune-objc/av-foundation", "rune-objc/core-media"]
 macos-media = ["rune-objc/av-foundation", "rune-objc/core-media"]
 # macOS and iOS: interoperate with Rune's native Metal backend (zero-copy CVPixelBuffer import).
 metal-backend = ["rune-media-surface/metal-backend", "rune-gpu/metal-backend"]
-# Opt-in macOS and iOS support for playing Ogg (Vorbis, Opus) and WebM/Matroska audio, which
-# AVFoundation can't read, by decoding it in Rust (`rune-audio`) and handing AVPlayer the PCM.
-# Off by default so minimal builds avoid compiling `rune-audio`; those clips fail at once with a
-# clear message until enabled.
-ogg-audio = ["ios-media", "macos-media", "dep:rune-audio"]
+# Opt-in macOS, iOS, and Windows support for playing Ogg (Vorbis, Opus) and WebM/Matroska audio
+# that AVFoundation or Media Foundation can't read, by decoding it in Rust (`rune-audio`) and
+# handing the platform player the PCM. Off by default so minimal builds avoid compiling
+# `rune-audio`; those clips fail with a clear message until enabled.
+ogg-audio = ["ios-media", "macos-media", "windows-media", "dep:rune-audio"]
 # Web (`wasm32`): play audio (`Player::audio`, `Player::audio_stream`) through hidden `<audio>`
 # elements and capture live PCM microphone input (`AudioInputStream::open_async`,
 # `list_audio_input_devices_async`) via `AudioWorkletNode` without pulling in `rune-media-surface/web-video` (`SurfaceRenderer`, `video.wgsl`),
@@ -92,7 +94,7 @@ rune-objc = { workspace = true, features = ["core-graphics", "core-video", "foun
 rune-win32 = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
-libc = { workspace = true }
+libc = { workspace = true, features = ["std"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Wayland `org.freedesktop.portal.ScreenCast` session handshake and PipeWire FD passing on a

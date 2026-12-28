@@ -14,6 +14,7 @@
 
 mod area;
 mod diagram;
+mod fill_rule;
 mod gradient;
 mod live;
 mod path;
@@ -28,6 +29,7 @@ pub use diagram::{
     DiagramPathTransform, MAX_RECORD_OFFSET_TEXELS, PathBackendChoice, PathBudget, PathCommand,
     PathFallbackReason,
 };
+pub use fill_rule::{ClipOp, FillRule};
 pub use gradient::{Gradient, GradientKind, RadialRadius, rounded_rect_points};
 pub use live::LiveShape;
 pub use path::{Path, PathSample};
@@ -47,7 +49,7 @@ pub use stroke::{
 #[doc(hidden)]
 pub use svg_path::{SvgPathSink, parse_svg_path};
 #[doc(hidden)]
-pub use triangulate::{triangulate, triangulate_compound};
+pub use triangulate::{triangulate, triangulate_compound, triangulate_compound_in_bounds};
 
 use rune_core::color::Color;
 
@@ -62,29 +64,7 @@ pub enum LineCap {
     Square,
 }
 
-/// Determines which regions of a compound or self-intersecting [`Path`] are filled, following the
-/// SVG 2 / CSS `fill-rule` and HTML Canvas `CanvasFillRule` conventions.
-///
-/// ```
-/// use rune_core::Color;
-/// use rune_shape::{FillRule, Path, Shape};
-///
-/// let ring = Path::new()
-///     .move_to([0.0, 0.0]).line_to([40.0, 0.0]).line_to([40.0, 40.0]).line_to([0.0, 40.0]).close()
-///     .move_to([10.0, 10.0]).line_to([30.0, 10.0]).line_to([30.0, 30.0]).line_to([10.0, 30.0]).close();
-/// let shape = Shape::new().fill_path_with(&ring, FillRule::EvenOdd, Color::WHITE);
-/// assert!(!shape.is_empty());
-/// ```
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum FillRule {
-    /// A point is inside when its signed winding number across all contours is non-zero
-    /// (CSS/SVG `nonzero`, the default).
-    #[default]
-    NonZero,
-    /// A point is inside when a ray from the point crosses an odd number of contour edges
-    /// (CSS/SVG `evenodd`).
-    EvenOdd,
-}
+
 
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq)]
@@ -290,14 +270,14 @@ impl Shape {
             .filter(|sub| sub.points.len() >= 3)
             .map(|sub| sub.points.clone())
             .collect();
-        if !contours.is_empty() {
+        if !contours.is_empty() || rule.is_inverse() {
             self.ops.push(Op::FillCompound { contours, rule, color, anti_alias });
         }
         self
     }
 
     fn push_fill_area(mut self, area: &Area, color: Color, anti_alias: bool) -> Shape {
-        if !area.is_empty() {
+        if !area.is_empty() || area.rule().is_inverse() {
             self.ops.push(Op::FillArea { area: area.clone(), color, anti_alias });
         }
         self
@@ -609,7 +589,10 @@ impl Shape {
             Op::Segment { a, b, .. } => dist(*a, *b),
             _ => 0.0,
         }).sum();
-        let (from, at) = (start * total, t * total);
+        let (from, at) = (
+            if start <= 0.0 { 0.0 } else { start * total },
+            if t <= 0.0 { 0.0 } else { t * total },
+        );
         let mut done = 0.0;
         let mut ops = Vec::new();
         let mut gradients = Vec::new();
@@ -625,7 +608,7 @@ impl Shape {
                     let (lo, hi) = (from.max(done), at.min(done + l));
                     if lo <= done && hi >= done + l {
                         ops.push(op.clone());
-                    } else if hi > lo {
+                    } else if hi > lo && l.is_finite() {
                         // Sized for the closing point up front, so pushing it never reallocates.
                         let mut ring = Vec::with_capacity(points.len() + usize::from(closed));
                         ring.extend_from_slice(points);
@@ -666,7 +649,7 @@ impl Shape {
                     let (lo, hi) = (from.max(done), at.min(done + l));
                     if lo <= done && hi >= done + l {
                         ops.push(op.clone());
-                    } else if hi > lo && l > 0.0 {
+                    } else if hi > lo && l > 0.0 && l.is_finite() {
                         let k0 = ((lo - done) / l).clamp(0.0, 1.0);
                         let k1 = ((hi - done) / l).clamp(0.0, 1.0);
                         let lerp = |k: f32| [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k];
@@ -677,7 +660,7 @@ impl Shape {
                 Op::Hidden => ops.push(Op::Hidden),
                 _ => {
                     let a = fill_fade(total, done, at, t);
-                    if a <= 0.0 {
+                    if !a.is_finite() || a <= 0.0 {
                         continue;
                     }
                     let mut next = op.clone();
@@ -746,12 +729,14 @@ pub fn slice(points: &[[f32; 2]], from: f32, to: f32) -> Vec<[f32; 2]> {
 
 #[doc(hidden)]
 pub fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
-    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-    (dx * dx + dy * dy).sqrt()
+    (b[0] - a[0]).hypot(b[1] - a[1])
 }
 
 /// Segments for a curve whose control polygon is `length` long.
 fn segments(length: f32) -> usize {
+    if !length.is_finite() || length <= 0.0 {
+        return if length == f32::INFINITY { 256 } else { 1 };
+    }
     ((length / TOLERANCE).sqrt() * 0.5).ceil().clamp(1.0, 256.0) as usize
 }
 
@@ -762,10 +747,13 @@ fn fill_fade(total: f32, done: f32, at: f32, t: f32) -> f32 {
         1.0
     } else {
         let ramp = DRAW_RAMP.min(done);
-        ((at - (done - ramp)) / ramp).clamp(0.0, 1.0)
+        let a = ((at - (done - ramp)) / ramp).clamp(0.0, 1.0);
+        if a.is_finite() { a } else { 0.0 }
     }
 }
 
 #[cfg(test)]
 #[path = "shape_tests.rs"]
 mod tests;
+#[cfg(test)]
+mod inverse_hairline_tests;

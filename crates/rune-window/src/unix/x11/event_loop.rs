@@ -149,22 +149,29 @@ pub(crate) struct X11ActiveLoop {
     exiting: Rc<Cell<bool>>,
 }
 
+/// Returns the XInput2 event mask selected on the root window for `XIAllDevices`.
+///
+/// `HIERARCHY` and `DEVICE_CHANGED` are always included so scroll valuators stay current across
+/// device hotplug and reconnects; raw input events are added only when `raw` is enabled.
+#[inline]
+pub(super) fn root_xinput_event_mask(raw: bool) -> xinput::XIEventMask {
+    let base = xinput::XIEventMask::HIERARCHY | xinput::XIEventMask::DEVICE_CHANGED;
+    if raw {
+        base | xinput::XIEventMask::RAW_MOTION
+            | xinput::XIEventMask::RAW_BUTTON_PRESS
+            | xinput::XIEventMask::RAW_BUTTON_RELEASE
+            | xinput::XIEventMask::RAW_KEY_PRESS
+            | xinput::XIEventMask::RAW_KEY_RELEASE
+    } else {
+        base
+    }
+}
+
 impl X11ActiveLoop {
     fn update_raw_device_events(&self) {
         let allow = matches!(self.device_events.get(), DeviceEvents::Always | DeviceEvents::WhenFocused);
-        let mask = if allow {
-            xinput::XIEventMask::RAW_MOTION
-                | xinput::XIEventMask::RAW_BUTTON_PRESS
-                | xinput::XIEventMask::RAW_BUTTON_RELEASE
-                | xinput::XIEventMask::RAW_KEY_PRESS
-                | xinput::XIEventMask::RAW_KEY_RELEASE
-                | xinput::XIEventMask::HIERARCHY
-                | xinput::XIEventMask::DEVICE_CHANGED
-        } else {
-            xinput::XIEventMask::HIERARCHY | xinput::XIEventMask::DEVICE_CHANGED
-        };
         let root = self.xconn.default_root().root;
-        self.xconn.select_xinput_events(root, 0 /* XIAllDevices */, mask);
+        self.xconn.select_xinput_events(root, 0 /* XIAllDevices */, root_xinput_event_mask(allow));
     }
 
     pub(crate) fn read_activation_token_from_env(&self) -> Option<ActivationToken> {
@@ -318,6 +325,10 @@ impl X11EventLoopCore {
                     | randr::NotifyMask::OUTPUT_CHANGE,
             ).ok();
         }
+        // Subscribe to XInput2 hierarchy and device-change notifications before reading initial
+        // valuators so hotplugged or reconnected pointers with new device IDs refresh even when
+        // the host never calls `listen_device_events`, without enabling global raw input events.
+        xconn.select_xinput_events(root, 0 /* XIAllDevices */, root_xinput_event_mask(false));
 
         let cursor_cache = Arc::new(X11CursorCache::new(&xconn));
         let xim = XimManager::new();
@@ -423,11 +434,27 @@ impl X11EventLoopCore {
             .any(|w| w.has_pending_sync_configure())
     }
 
+    fn next_dnd_offer_timeout(&self, now: rune_core::time::Instant) -> Option<Duration> {
+        self.windows
+            .borrow()
+            .values()
+            .filter_map(Weak::upgrade)
+            .filter_map(|w| w.dnd_offer_read_deadline())
+            .map(|dl| dl.saturating_duration_since(now))
+            .min()
+    }
+
+    fn poll_dnd_offer_timeouts(&self, now: rune_core::time::Instant) {
+        for w in self.windows.borrow().values().filter_map(Weak::upgrade) {
+            w.poll_dnd_offer_timeout(now);
+        }
+    }
+
     #[inline]
     fn needs_ime_drain(&self) -> bool {
         should_drain_ime(
             self.processor.xim_needs_poll,
-            self.processor.pending_ime_events.len(),
+            0,
             self.processor.pending_xim_drained.len(),
         )
     }
@@ -560,7 +587,13 @@ impl X11EventLoopCore {
                 }
                 let start = rune_core::time::now();
                 let control_flow = self.control_flow.get();
-                let sync_fallback = self.any_pending_sync_configure().then_some(Duration::from_millis(16));
+                let sync_fallback = match (
+                    self.any_pending_sync_configure().then_some(Duration::from_millis(16)),
+                    self.next_dnd_offer_timeout(start),
+                ) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
                 let (timeout, requested_resume) = if self.has_pending_work(app) {
                     (Some(Duration::ZERO), None)
                 } else {
@@ -650,6 +683,7 @@ impl X11EventLoopCore {
                 restore_map_scratch(&mut self.windows_scratch, snap);
             }
 
+            self.poll_dnd_offer_timeouts(rune_core::time::now());
             app.about_to_wait(&active);
             // Apply IME requests queued inside `about_to_wait` without dispatching after it.
             self.processor.process_ime_requests();

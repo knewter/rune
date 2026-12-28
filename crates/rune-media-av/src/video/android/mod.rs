@@ -6,6 +6,9 @@
 //! bounds checks, PTS sync/clamping, and lifecycle state transitions without an Android emulator.
 
 pub mod bridge;
+mod focus;
+#[cfg(test)]
+mod focus_tests;
 mod hls;
 #[cfg(test)]
 mod hls_tests;
@@ -15,7 +18,7 @@ mod tests;
 pub(crate) mod yuv;
 
 #[cfg(target_os = "android")]
-use self::bridge::{AndroidOpenSpec, AndroidPlayerSession, AndroidSourceSpec};
+use self::bridge::{AndroidAudioFocusState, AndroidOpenSpec, AndroidPlayerSession, AndroidSourceSpec};
 #[cfg(target_os = "android")]
 use self::state::{
     AndroidMediaHost, clamp_pts, decode_frame_to_byte_frame, decode_frame_to_pooled_frame,
@@ -214,6 +217,17 @@ impl AndroidMediaHost for LiveAndroidHost<'_> {
         self.native.session.as_ref().is_some_and(|s| s.status().ended)
     }
 
+    fn buffering(&self) -> bool {
+        self.native.session.as_ref().is_some_and(|s| s.status().buffering)
+    }
+
+    fn audio_focus(&self) -> AndroidAudioFocusState {
+        self.native
+            .session
+            .as_ref()
+            .map_or(AndroidAudioFocusState::Active, |s| s.status().audio_focus)
+    }
+
     fn take_frame(&mut self) -> Option<Result<(PooledByteFrame, Orient, f64), String>> {
         let frame = self.native.session.as_ref()?.take_frame()?;
         let pool = self.native.plane_pool.get_or_insert_with(PlaneBufferPool::new);
@@ -348,6 +362,19 @@ pub(super) fn is_seeking(shared: &Shared) -> bool {
         return false;
     }
     ctl.is_seeking() || session_seeking
+}
+
+#[cfg(target_os = "android")]
+pub(super) fn is_buffering(shared: &Shared) -> bool {
+    let session_buffering = lock(&shared.native)
+        .session
+        .as_ref()
+        .is_some_and(|s| s.status().buffering);
+    let ctl = lock(&shared.ctl);
+    if !ctl.playing() || ctl.failed() || ctl.ended() {
+        return false;
+    }
+    session_buffering
 }
 
 #[cfg(target_os = "android")]

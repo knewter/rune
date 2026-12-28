@@ -269,7 +269,7 @@ pub use selection::host::{
 pub use selection::touch_ui::{
     TouchHandleAnchor, TouchSelectionHandle, TouchSelectionKind, TouchSelectionSnapshot,
 };
-pub use selection::field_lines::TextLine;
+pub use selection::field_lines::{TextCaretGeometry, TextLine};
 pub use selection::highlight_reads::{HighlightAnchor, HighlightLayout, HighlightLayoutBatch, HighlightLayoutQuery};
 pub use selection::image_menu::ImageMenu;
 pub use selection::text_marks::TextMark;
@@ -300,7 +300,7 @@ pub use input::focus::access_keys::{focus_target_key_matches, has_native_menubar
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub use frame::scene_setup::push_scene_window_any;
 #[doc(hidden)] pub use frame::scene_setup::{SceneSetup, with_scene_clock, with_scene_setup, with_scene_setup_windows};
-pub use elements::{ClickError, ElementDetails, ElementInfo, FlexAlign, FlexInfo, FlexJustify, FrameDamage, LayoutNode, MatchedHandover, Occluder, OverflowKind, OverflowWarning, Pose, PresentedDamage, ResolvedTextStyle, RoleQueryError, TextHit};
+pub use elements::{ClickError, ElementDetails, ElementInfo, FlexAlign, FlexInfo, FlexJustify, FrameDamage, LayoutNode, MatchedHandover, Occluder, OverflowKind, OverflowWarning, Pose, PresentedDamage, ResolvedTextStyle, RoleQueryError, ShownLink, TextHit};
 pub use panic_recovery::{PanicPhase, PanicReport, panic_boundary};
 pub use pick::{Pick, Picked};
 #[cfg(debug_assertions)]

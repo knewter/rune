@@ -910,3 +910,52 @@ fn aaa_mask_span_mut_and_blit_full_alpha_match_at_on_sentinels_and_overflow() {
     extreme.top = i32::MIN;
     assert!(extreme.span_mut(i32::MAX, i32::MAX, 16).is_empty());
 }
+
+#[test]
+fn dx_dy_f32_overflow_does_not_poison_scanline() {
+    let cmds = [
+        Command::MoveTo(Point::new(2e38, 0.0)),
+        Command::LineTo(Point::new(-2e38, 0.5)),
+        Command::LineTo(Point::new(-2e38, 8.0)),
+        Command::LineTo(Point::new(2e38, 8.0)),
+        Command::Close,
+    ];
+    let (pixels, _placement) = Mask::new(&cmds).size(8, 8).render();
+    assert!(pixels[32..40].iter().all(|&v| v == 255));
+    assert!(pixels[0..8].iter().all(|&v| v > 0), "row 0 was blanked: {:?}", &pixels[0..8]);
+}
+
+#[test]
+fn aaa_inverse_fill_rules_and_hairline_stroker() {
+    let rings = concentric_squares();
+    let mut nz = vec![0u8; 32 * 32];
+    let mut inv_nz = vec![0u8; 32 * 32];
+    let mut eo = vec![0u8; 32 * 32];
+    let mut inv_eo = vec![0u8; 32 * 32];
+    super::fill(&rings, Rule::NonZero, 32, 32, &mut nz);
+    super::fill(&rings, Rule::InverseNonZero, 32, 32, &mut inv_nz);
+    super::fill(&rings, Rule::EvenOdd, 32, 32, &mut eo);
+    super::fill(&rings, Rule::InverseEvenOdd, 32, 32, &mut inv_eo);
+    for i in 0..nz.len() {
+        assert_eq!(inv_nz[i], 255 - nz[i], "InverseNonZero mismatch at {i}");
+        assert_eq!(inv_eo[i], 255 - eo[i], "InverseEvenOdd mismatch at {i}");
+    }
+    let mut empty_inv = vec![0u8; 8 * 8];
+    let empty = crate::path_stroke::PathBuf::new();
+    assert_eq!(fill_bounded(&empty, Rule::InverseNonZero, 8, 8, &mut empty_inv), Some([0, 0, 8, 8]));
+    assert!(empty_inv.iter().all(|&v| v == 255));
+
+    // Hairline stroker expands width == 0.0 to 1.0 / res_scale while stroke_into still rejects it.
+    let mut pb = crate::path_stroke::PathBuilder::new();
+    pb.move_to(0.0, 5.0);
+    pb.line_to(10.0, 5.0);
+    let line = pb.finish().expect("line path");
+    let mut stroker = crate::path_stroke::PathStroker::default();
+    let mut out = crate::path_stroke::PathBuf::new();
+    let hair = crate::path_stroke::Stroke::hairline();
+    assert!(hair.is_hairline());
+    assert!(!stroker.stroke_into(&line, &hair, 2.0, &mut out));
+    assert!(stroker.stroke_or_hairline_into(&line, &hair, 2.0, &mut out));
+    let b = out.bounds();
+    assert!((b.bottom() - b.top() - 0.5).abs() <= 1e-4, "expected 0.5pt (=1px at 2x), got {b:?}");
+}

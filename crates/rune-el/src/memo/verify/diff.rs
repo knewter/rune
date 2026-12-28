@@ -430,11 +430,12 @@ fn same_text_cold(ta: &TextSpec, tb: &TextSpec) -> bool {
         && ra.links == rb.links
         && ra.link_cursor == rb.link_cursor
         && ra.helps == rb.helps
+        && ra.span_hovers == rb.span_hovers
         && ra.on_link.is_some() == rb.on_link.is_some()
         && ra.on_link_secondary.is_some() == rb.on_link_secondary.is_some()
         && ra.on_link_hover.is_some() == rb.on_link_hover.is_some()
         && ra.on_link_focus.is_some() == rb.on_link_focus.is_some()
-        && ra.on_hover_offset.is_some() == rb.on_hover_offset.is_some()
+        && ra.on_hover_offset.is_some() == rb.on_hover_offset.is_some() && ra.word_at.is_some() == rb.word_at.is_some()
         && ra.caret == rb.caret
         && ra.caret_style == rb.caret_style
         && ra.selection_style == rb.selection_style
@@ -444,6 +445,8 @@ fn same_text_cold(ta: &TextSpec, tb: &TextSpec) -> bool {
         && ra.line_layouts == rb.line_layouts
         && ra.middle_truncate == rb.middle_truncate
         && opt_box_eq(&ra.middle_truncate_options, &rb.middle_truncate_options)
+        && ra.ellipsis == rb.ellipsis
+        && ra.ellipsis_el == rb.ellipsis_el
         && ra.strikes == rb.strikes
         && ra.double_strikes == rb.double_strikes
         && ra.double_underlines == rb.double_underlines
@@ -460,6 +463,13 @@ fn same_text_cold(ta: &TextSpec, tb: &TextSpec) -> bool {
         && ra.span_styles == rb.span_styles
         && ra.font_features == rb.font_features
         && ra.line_height_mode == rb.line_height_mode
+        && ra.word_break == rb.word_break
+        && ra.text_wrap == rb.text_wrap
+        && ra.text_box_trim == rb.text_box_trim
+        && ra.text_box_edge == rb.text_box_edge
+        && ra.word_spacing.to_bits() == rb.word_spacing.to_bits()
+        && ra.font_width.ratio().to_bits() == rb.font_width.ratio().to_bits()
+        && ra.font_synthesis == rb.font_synthesis
         && ra.text_columns == rb.text_columns
         && ra.inline_boxes == rb.inline_boxes
         && ra.inline_anchors == rb.inline_anchors
