@@ -201,7 +201,7 @@ function disposeParkedGpu(entry, keepDevice = null, keepCanvas = null) {
 // `globalThis.__runeDevGpu` across an in-page `--dev --watch` Wasm module swap so the replacement
 // module skips `requestAdapter`, `requestDevice`, swapchain probing, and `CpuCanvas` boot.
 // Returns `true` when stored.
-export function stashDevGpu(adapter, device, canvas, formatOverride, allowCopyUsage) {
+export function stashDevGpu(adapter, device, canvas, formatOverride, allowCopyUsage, allowSampling) {
     if (!adapter || typeof adapter !== 'object' || !device || typeof device !== 'object') {
         return false;
     }
@@ -211,6 +211,8 @@ export function stashDevGpu(adapter, device, canvas, formatOverride, allowCopyUs
         canvas: canvas && typeof canvas === 'object' ? canvas : null,
         formatOverride: typeof formatOverride === 'string' && formatOverride ? formatOverride : null,
         allowCopyUsage: allowCopyUsage !== false,
+        // Without the probe's word a blur copies the frame, which always works.
+        allowSampling: allowSampling === true,
         lost: false,
     };
     try {

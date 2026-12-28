@@ -199,9 +199,9 @@ impl RadioItem {
                 root = root.center();
             }
         } else {
-            let sx = if has_side { 0.0 } else { ((24.0 - look.size) * 0.5).max(0.0) };
-            let sy = ((24.0 - stack_h) * 0.5).max(0.0);
-            root = root.items_start().hit_slop_xy(sx, sy);
+            // What the circle in its ring frame lacks of a 24 point target.
+            let slop = ((24.0 - look.size - 2.0 * RING_ROOM) * 0.5).max(0.0);
+            root = root.items_start().hit_slop_xy(if has_side { 0.0 } else { slop }, slop);
         }
         // The circle in a frame that holds its ring (`Kit::ring_frame`).
         root = root.child(el().key("stack").child(k.ring_frame(control, look.size * 0.5, self.state == State::Focus)).a11y_hidden());

@@ -230,7 +230,7 @@ test('stashDevGpu, takeDevGpu, and clearDevGpu hand off once, clean up replaced 
         const adapter1 = { id: 1 };
         const dev1 = makeDevice();
         const canvas1 = makeCanvas();
-        assert.equal(stashDevGpu(adapter1, dev1, canvas1, 'bgra8unorm', false), true);
+        assert.equal(stashDevGpu(adapter1, dev1, canvas1, 'bgra8unorm', false, true), true);
 
         // One-shot take preserves profile and clears the global slot.
         const taken = takeDevGpu();
@@ -239,6 +239,7 @@ test('stashDevGpu, takeDevGpu, and clearDevGpu hand off once, clean up replaced 
         assert.equal(taken.canvas, canvas1);
         assert.equal(taken.formatOverride, 'bgra8unorm');
         assert.equal(taken.allowCopyUsage, false);
+        assert.equal(taken.allowSampling, true);
         assert.equal(takeDevGpu(), undefined);
         assert.equal(dev1.destroyed, 0);
         assert.equal(canvas1.removed, 0);

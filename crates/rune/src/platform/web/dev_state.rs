@@ -28,6 +28,7 @@ extern "C" {
         canvas: Option<&web_sys::HtmlCanvasElement>,
         format_override: Option<&str>,
         allow_copy_usage: bool,
+        allow_sampling: bool,
     ) -> bool;
     #[wasm_bindgen(js_name = takeDevGpu)]
     fn take_dev_gpu() -> JsValue;
@@ -202,6 +203,7 @@ fn stash_handoff(gpu: &crate::render::Gpu, owned_canvas: Option<&web_sys::HtmlCa
         owned_canvas,
         format_override,
         profile.allow_copy_usage,
+        profile.allow_sampling,
     )
 }
 
@@ -255,11 +257,12 @@ pub(super) fn take_handoff_for_app(
         _ => None,
     });
     let allow_copy_usage = get("allowCopyUsage").as_bool().unwrap_or(true);
+    let allow_sampling = get("allowSampling").as_bool().unwrap_or(false);
     let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = rune_gpu::Backends::BROWSER_WEBGPU;
     let instance = rune_gpu::Instance::new(descriptor);
     let gpu = crate::render::Gpu::from_device(instance, adapter, device, queue);
-    gpu.set_web_canvas_profile(super::web_math::WebGpuCanvasProfile { format_override, allow_copy_usage });
+    gpu.set_web_canvas_profile(super::web_math::WebGpuCanvasProfile { format_override, allow_copy_usage, allow_sampling });
     app.gpu = Some(gpu);
     let reused_canvas = match parked_canvas {
         Some(c) if !has_host_canvas && c.is_connected() => {
