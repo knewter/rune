@@ -40,6 +40,18 @@ pub(crate) const fn supports_d3d12_resource_binding_tier(
     tier.0 >= D3D12_RESOURCE_BINDING_TIER_2.0
 }
 
+/// Baseline features guaranteed by every DX12 adapter Rune accepts (`D3D_FEATURE_LEVEL_11_0`+).
+///
+/// Direct3D feature level 11_0 mandates all six 16-bit normalized formats (`R16`/`RG16`/`RGBA16`
+/// `UNORM` and `SNORM`), so `TEXTURE_FORMAT_16BIT_NORM` is advertised without creating an
+/// `ID3D12Device` (preserving zero-device [`Dx12Instance::enumerate_adapters`]).
+const BASE_DX12_FEATURES: types::Features = types::Features::DUAL_SOURCE_BLENDING
+    .union(types::Features::TEXTURE_FORMAT_16BIT_NORM)
+    .union(types::Features::TEXTURE_COMPRESSION_BC)
+    .union(types::Features::TIMESTAMP_QUERY)
+    .union(types::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
+    .union(types::Features::IMMEDIATES);
+
 /// Lowest Intel Windows DX12 driver major version allowed to use `ID3D12PipelineLibrary`.
 const MIN_INTEL_DX12_PIPELINE_LIBRARY_MAJOR: u16 = 31;
 
@@ -80,6 +92,28 @@ pub(super) fn supports_parallel_dxil_pso(
 #[inline]
 pub(super) fn take_precreated<T>(slot: &Mutex<Option<T>>) -> Option<T> {
     slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// Returns whether `device` supports 2D texture creation, shader load, and shader sampling for
+/// `format` (used to probe optional packed 4:4:4 YCbCr formats `AYUV` and `Y410`).
+fn supports_d3d12_sampled_texture2d(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
+    let mut data = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: format,
+        ..Default::default()
+    };
+    let required = D3D12_FORMAT_SUPPORT1_TEXTURE2D
+        | D3D12_FORMAT_SUPPORT1_SHADER_LOAD
+        | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
+    // SAFETY: `data` matches `D3D12_FEATURE_FORMAT_SUPPORT` in type and size.
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            ptr::from_mut(&mut data).cast(),
+            size_of_val(&data) as u32,
+        )
+    }
+    .is_ok()
+        && data.Support1.contains(required)
 }
 
 fn is_software_desc(desc: &DXGI_ADAPTER_DESC1) -> bool {
@@ -408,11 +442,7 @@ impl Dx12Adapter {
 
     #[must_use]
     pub fn features(&self) -> types::Features {
-        let mut features = types::Features::DUAL_SOURCE_BLENDING
-            | types::Features::TEXTURE_COMPRESSION_BC
-            | types::Features::TIMESTAMP_QUERY
-            | types::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
-            | types::Features::IMMEDIATES;
+        let mut features = BASE_DX12_FEATURES;
         if !self.is_software
             && supports_d3d12_pipeline_library_driver(
                 self.desc.VendorId,
@@ -533,16 +563,21 @@ impl Dx12Adapter {
             && shader_cache.SupportFlags.contains(D3D12_SHADER_CACHE_SUPPORT_LIBRARY)
             && raw.cast::<ID3D12Device1>().is_ok();
 
-        let mut features = types::Features::DUAL_SOURCE_BLENDING
-            | types::Features::TEXTURE_COMPRESSION_BC
-            | types::Features::TIMESTAMP_QUERY
-            | types::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
-            | types::Features::IMMEDIATES
-            | desc.required_features;
+        let mut features = BASE_DX12_FEATURES | desc.required_features;
         if supports_pipeline_library {
             features |= types::Features::PIPELINE_CACHE;
         } else {
             features -= types::Features::PIPELINE_CACHE;
+        }
+        for (dxgi_fmt, flag) in [
+            (DXGI_FORMAT_AYUV, types::Features::TEXTURE_FORMAT_AYUV),
+            (DXGI_FORMAT_Y410, types::Features::TEXTURE_FORMAT_Y410),
+        ] {
+            if supports_d3d12_sampled_texture2d(&raw, dxgi_fmt) {
+                features |= flag;
+            } else {
+                features -= flag;
+            }
         }
 
         let device = Dx12Device {

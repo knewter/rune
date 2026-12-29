@@ -236,12 +236,7 @@ unsafe extern "C-unwind" fn imp_did_change_screen(this: *mut AnyObject, _cmd: Se
     // SAFETY: Valid `RuneWindowDelegate` receiver on the main thread.
     let d = unsafe { del_ref(this) };
     if let Some(d) = d {
-        if d.ivars().is_simple_fullscreen.get()
-            && let Some(screen) = d.window().screen()
-        {
-            d.window().set_frame(screen.frame(), true);
-        }
-        d.queue_event(WindowEvent::ScreenChanged);
+        super::initial_frame::on_screen_changed(d);
     }
 }
 
@@ -577,7 +572,7 @@ impl RuneWindowDelegate {
 
         if attrs.visible {
             if attrs.active {
-                window.make_key_and_order_front(None);
+                super::activation::order_front_for_launch(&window, delegate.mtm());
             } else {
                 window.order_front(None);
             }
@@ -817,12 +812,12 @@ impl RuneWindowDelegate {
     pub(crate) fn set_ime_allowed(&self, allowed: bool) { self.view().ime_set_allowed(allowed); }
 
     pub(crate) fn focus_window(&self) {
-        let _mtm = self.mtm();
+        let mtm = self.mtm();
         if !self.window().is_miniaturized() && self.window().is_visible() {
             self.ivars().initial_active.set(true);
-            // SAFETY: `_mtm` proves main-thread execution.
+            // SAFETY: `mtm` proves main-thread execution.
             let app = unsafe { NSApplication::shared_application() };
-            app.activate();
+            super::activation::activate_for_focus(&app, mtm);
             self.window().make_key_and_order_front(None);
         }
     }

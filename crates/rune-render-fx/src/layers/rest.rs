@@ -57,6 +57,7 @@ impl Layers {
         self.tiled.clear();
         self.scroll_fade_blur.release_targets();
         self.drop_shadow.release_targets();
+        if let Some(re) = self.render_effect.as_mut() { re.release(); }
         self.blur_atlas.release_targets();
         self.release_blur_pool();
         self.spare.clear();
@@ -118,6 +119,7 @@ impl LayersRestFxExt for crate::Renderer {
             fx.motion_blur = None;
             fx.scroll_fade_blur.pipelines = None;
             fx.drop_shadow.pipelines = None;
+            fx.render_effect = None;
             fx.blur_atlas.pipelines = None;
             if targets {
                 fx.targets.clear();
@@ -586,6 +588,7 @@ fn collect_layer_stats(renderer: &crate::Renderer, skip_confirmed: bool) -> Laye
         stats.targets += 1;
         stats.bytes += <Renderer as crate::layers::LayersFxExt>::target_bytes(t);
         if let Some(Disposition::Render { rect, cache }) = fx.planner.dispositions.get(index).copied()
+            && !super::encode::shader_in_place::shader_draws_in_place(renderer, index)
             && ((!t.skip_render
                 && !(allow_confirmed && cache.is_none() && super::scan::reuse::render_target_confirmed_unchanged(renderer, fx, t, rect)))
                 || (skip_confirmed && cache.is_none() && super::scan::reuse::target_spatial_stale(renderer, t)))

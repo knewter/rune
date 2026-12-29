@@ -177,7 +177,7 @@ impl RuntimeCore {
             virtual_culled: &mut self.commit.virtual_culled, virtual_inputs: &mut self.commit.virtual_inputs, virtual_focus: &mut self.commit.virtual_focus,
             stats: &mut self.stats, key_diagnostics: &mut self.commit.key_diagnostics,
             portal_warnings: (full && committing).then_some(&mut self.commit.portal_warnings),
-            focused: self.kbd.focus.path(), state_unchanged, pass: Pass::First, hold_windows,
+            focused: self.kbd.focus.path(), state_unchanged, pass: Pass::First, hold_windows, idle_fill_waiting: self.commit.virtual_fill.is_idle_waiting_before(self.clock),
             windowed, kept_lists,
             released_layouts: &mut self.commit.apply_scratch.released_layouts, departing_glides: &mut self.commit.apply_scratch.departing_glides,
             panic: &mut self.commit.panic, frozen_texts: full.then_some(&self.edit.selectable.frozen_texts),
@@ -223,6 +223,7 @@ impl Measurement<'_> {
             system_chrome: self.system_chrome.clone(),
             window_backdrop: self.window_backdrop,
             window_backdrop_supported: self.window_backdrop_supported,
+            native_view_under_supported: self.native_view_under_supported,
             renderer_kind: self.renderer_kind,
             render_tier: self.render_tier,
             gpu_adapter_info: self.gpu_adapter_info.clone(),
@@ -490,6 +491,7 @@ impl Measurement<'_> {
             | (u32::from(self.window_backdrop_supported) << 25)
             | (u32::from(self.pointer_mode.to_u8()) << 26)
             | (u32::from(self.chrome.translucent) << 29)
+            | (u32::from(self.native_view_under_supported) << 30)
             | (u32::from(self.has_native_menubar) << 31);
         [self.titlebar_inset.to_bits(), leading, trailing, height, top, flags]
     }

@@ -407,7 +407,7 @@ impl RuneWindowDelegate {
         if visible {
             self.state().initial_active.set(true);
             self.cancel_pending_hide();
-            self.window().make_key_and_order_front(None);
+            super::activation::order_front_for_launch(self.window(), self.mtm());
         } else {
             self.state().initial_fullscreen.set(false);
             self.invalidate_fullscreen_retry();
@@ -669,11 +669,11 @@ impl RuneWindowDelegate {
                 .screen()
                 .is_none_or(|s| !s.is_equal(Some(new_screen.as_any_object())))
             {
-                let origin = new_screen.frame().origin;
-                // SAFETY: `self.window()` is a live `RuneWindow` on the main thread.
-                unsafe {
-                    let (): () = msg_send![self.window(), setFrameOrigin: origin];
-                }
+                let fitted = super::initial_frame::fit_frame_on_screen(
+                    self.window().frame(),
+                    new_screen.frame(),
+                );
+                self.window().set_frame(fitted, false);
             }
         }
 

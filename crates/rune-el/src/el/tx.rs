@@ -21,6 +21,7 @@ mod elements;
 mod focus;
 mod geometry;
 #[doc(hidden)] pub mod hover;
+mod in_window;
 mod keymap;
 mod keys;
 #[doc(hidden)] pub mod pick;
@@ -41,6 +42,8 @@ pub use app_hide::AppHideRequest;
 pub use capture::{DEFAULT_SUBTREE_CAPTURE_MAX_BYTES, SubtreeCaptureFn, SubtreeCaptureOptions, SubtreeCaptureRequest, SubtreeCaptureTarget};
 #[doc(hidden)]
 pub use cold::SharedWindowRequest;
+#[doc(hidden)]
+pub use in_window::WindowTxRequest;
 #[doc(hidden)] pub use cold::{TraceCalls, TxCold, TxColdSlot};
 #[doc(hidden)] pub use scoped_pointer::ScopedPointer;
 pub use commit::{Commit, MotionSource};
@@ -336,6 +339,7 @@ impl Tx {
             && cold.scroll_shifts.is_empty()
             && cold.scroll_stops.is_empty()
             && cold.scroll_releases.is_empty()
+            && cold.scroll_holds.is_empty()
             && cold.keep_on_screen.is_empty()
             && cold.text_flights.is_empty()
             && cold.launches.is_empty()

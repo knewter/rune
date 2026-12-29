@@ -469,6 +469,7 @@ fn resolve_wide_pipeline<'a>(
         (Some(p), RunPipeline::PinnedImage) => pick(p, variant::PINNED_SLOT_IMAGE),
         (Some(p), RunPipeline::PinnedImageFast) => pick(p, variant::PINNED_SLOT_IMAGE_FAST),
         (Some(p), RunPipeline::PinnedTriangle) => pick(p, variant::PINNED_SLOT_TRIANGLE),
+        (Some(p), RunPipeline::PinnedGradient) => pick(p, variant::PINNED_SLOT_GRADIENT),
         (Some(_), RunPipeline::General) => base,
     }
 }
@@ -523,10 +524,16 @@ impl Renderer {
             if !opaque_safe || sp_blocks.0 {
                 ready[variant::PINNED_SLOT_RECT_OPAQUE] = false;
             }
-            if sp_blocks.1 {
+            // Core-and-rim fast shaders place their interior core in prepared `g.viewport` pixels,
+            // so mask them off whenever the hardware viewport is scaled or offset.
+            if !unscaled_viewport {
+                ready[variant::PINNED_SLOT_RECT] = false;
+                ready[variant::PINNED_SLOT_GRADIENT] = false;
+            }
+            if !unscaled_viewport || sp_blocks.1 {
                 ready[variant::PINNED_SLOT_RECT_FAST] = false;
             }
-            if sp_blocks.2 {
+            if !unscaled_viewport || sp_blocks.2 {
                 ready[variant::PINNED_SLOT_IMAGE_FAST] = false;
             }
             (pinned_enabled && has_draw_pinned(ready)).then_some((p, ready))
@@ -673,7 +680,7 @@ impl Renderer {
                             }
                             local_draws = local_draws.saturating_add(1);
                             raw_pass.draw(
-                                0..4,
+                                0..super::culled::wide_vertex_count(&self.uber, pinned_slice, pipeline),
                                 (ac.offset + wide_range.start)..(ac.offset + wide_range.end),
                             );
                         }

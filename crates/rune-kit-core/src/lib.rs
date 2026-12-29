@@ -53,6 +53,8 @@ pub mod sheet;
 pub mod shell;
 #[cfg(feature = "sortable")]
 pub mod sortable;
+#[cfg(feature = "subtitles")]
+pub mod subtitles;
 #[cfg(feature = "swipe-row")]
 pub mod swipe_row;
 pub mod syntax;
@@ -349,6 +351,8 @@ pub use sortable::{
     SortableLabel, SortableLayout, SortableLiftStyle, SortableList, SortableMove, SortableMultiMove, SortablePhase,
     SortableReveal, SortableState, SortableTarget, watch_ghost_host, watch_scroll_viewport,
 };
+#[cfg(feature = "subtitles")]
+pub use subtitles::{SubtitleOverlay, SubtitleOverlayStyle};
 #[cfg(feature = "swipe-row")]
 pub use swipe_row::{
     SwipeAction, SwipeActionTone, SwipeActions, SwipeConfig, SwipeContextMenu, SwipeEffect, SwipeEvent, SwipePhase,

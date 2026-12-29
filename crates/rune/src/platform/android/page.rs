@@ -50,6 +50,7 @@ pub(super) trait AndroidPage {
     fn start_visible(&self) -> bool;
     fn transparent(&self) -> bool;
     #[cfg(any(target_os = "android", test))] fn present_mode(&self) -> Option<rune_gpu::PresentMode>;
+    #[cfg(any(target_os = "android", test))] fn compositor_features(&self) -> rune_gpu::Features;
     fn exclude_from_capture(&self) -> bool;
     fn set_exclude_from_capture(&mut self, exclude: bool); fn set_inhibit_shortcuts(&mut self, inhibit: bool) -> bool;
     fn handle(&self) -> &WindowHandle;
@@ -80,6 +81,9 @@ pub(super) trait AndroidPage {
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec>;
     fn take_shell_action(&mut self) -> PageShellAction;
     fn has_back_gesture_handler(&self) -> bool;
+    fn device_signal_mask(&self) -> i32;
+    fn dispatch_shake(&mut self) -> bool;
+    fn dispatch_screenshot(&mut self) -> bool;
     fn dispatch_back_gesture(&mut self, event: crate::BackGestureEvent, env: StackEnv, wake: &Waker) -> bool;
     fn dispatch_escape(&mut self, env: StackEnv, wake: &Waker) -> bool;
     fn run_on_close_request(&mut self, env: StackEnv, wake: &Waker) -> Option<CloseResponse>;
@@ -239,6 +243,7 @@ impl AndroidPage for TypedPage {
     fn start_visible(&self) -> bool { self.start_visible }
     fn transparent(&self) -> bool { self.transparent }
     #[cfg(any(target_os = "android", test))] fn present_mode(&self) -> Option<rune_gpu::PresentMode> { self.present_mode }
+    #[cfg(any(target_os = "android", test))] fn compositor_features(&self) -> rune_gpu::Features { self.state.compositor_features() }
     fn exclude_from_capture(&self) -> bool { self.exclude_from_capture }
     fn set_exclude_from_capture(&mut self, exclude: bool) { self.exclude_from_capture = exclude; } fn set_inhibit_shortcuts(&mut self, inhibit: bool) -> bool { self.set_inhibit_shortcuts_inner(inhibit) }
     fn handle(&self) -> &WindowHandle { &self.handle }
@@ -265,6 +270,9 @@ impl AndroidPage for TypedPage {
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { self.take_pending_shared_windows_inner() }
     fn take_shell_action(&mut self) -> PageShellAction { self.take_shell_action_inner() }
     fn has_back_gesture_handler(&self) -> bool { self.has_back_gesture_handler_inner() }
+    fn device_signal_mask(&self) -> i32 { self.device_signal_mask_inner() }
+    fn dispatch_shake(&mut self) -> bool { self.dispatch_shake_inner() }
+    fn dispatch_screenshot(&mut self) -> bool { self.dispatch_screenshot_inner() }
 
     fn dispatch_back_gesture(
         &mut self,

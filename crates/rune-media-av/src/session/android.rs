@@ -3,7 +3,9 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    ActionSet, CommandSink, MediaCommand, MediaPlayback, MediaSessionConfig, MediaSessionError,
+    ActionSet, CommandSink, MediaAction, MediaCommand, MediaCustomAction, MediaPlayback,
+    MediaSessionConfig,
+    MediaSessionError,
     NowPlaying, SessionBackend, SkipIntervals,
 };
 use crate::lock::lock;
@@ -19,6 +21,10 @@ pub mod bridge {
         fn update_metadata(&self, metadata: Option<&NowPlaying>);
         /// Updates `PlaybackState` and enabled action bitmask.
         fn update_playback(&self, playback: MediaPlayback, actions_mask: u16);
+        /// Replaces the `PlaybackState.CustomAction` buttons attached to the session.
+        fn update_custom_actions(&self, actions: &[MediaCustomAction]);
+        /// Updates Android 13+ `ALWAYS_RESERVE_SPACE_FOR` session extras for previous/next slots.
+        fn update_reserved_slots(&self, reserve_previous: bool, reserve_next: bool);
     }
 
     /// Factory creating `dev.rune.RuneMediaSession` instances via JNI.
@@ -97,5 +103,16 @@ impl SessionBackend for AndroidBackend {
             s.actions.bits()
         };
         self.handle.update_playback(playback, mask);
+    }
+
+    fn set_custom_actions(&self, actions: &[MediaCustomAction]) {
+        self.handle.update_custom_actions(actions);
+    }
+
+    fn set_reserved_actions(&self, actions: ActionSet) {
+        self.handle.update_reserved_slots(
+            actions.contains(MediaAction::PreviousTrack),
+            actions.contains(MediaAction::NextTrack),
+        );
     }
 }

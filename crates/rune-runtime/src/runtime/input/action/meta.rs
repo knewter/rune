@@ -106,7 +106,7 @@ use super::*;
         | Action::DragRepeat(path, ..)
         | Action::DragStart(path)
         | Action::DragEnd(path, _)
-        | Action::LongPress(path, _)
+        | Action::LongPress(path, ..)
         | Action::LongPressDrag(path, _)
         | Action::Swipe(path, _)
         | Action::SwipeTouch(path, _)

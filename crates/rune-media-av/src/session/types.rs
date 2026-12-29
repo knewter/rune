@@ -359,6 +359,66 @@ impl MediaPlayback {
     }
 }
 
+/// Repeat (loop) mode reported to and requested by the operating system.
+///
+/// Supported on Windows (SMTC `AutoRepeatMode`), Linux (MPRIS2 `LoopStatus`), and macOS/iOS
+/// (`MPChangeRepeatModeCommand.currentRepeatType`). Android's `MediaSession` has no built-in
+/// repeat button in the system panel; use
+/// [`MediaSession::set_custom_actions`](super::MediaSession::set_custom_actions) there instead.
+/// Web's `navigator.mediaSession` has no repeat-mode API.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum MediaRepeatMode {
+    /// Do not repeat after the track or queue finishes.
+    #[default]
+    Off,
+    /// Repeat the current track.
+    One,
+    /// Repeat the entire playback queue or playlist.
+    All,
+}
+
+/// An app-defined button displayed in the system media panel.
+///
+/// Currently rendered on Android via `PlaybackState.CustomAction` (API 21+); ignored on other
+/// platforms. Register actions with
+/// [`MediaSession::set_custom_actions`](super::MediaSession::set_custom_actions); pressing one
+/// delivers [`MediaCommand::Custom`] with its [`id`](Self::id).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct MediaCustomAction {
+    /// Caller-chosen identifier returned in [`MediaCommand::Custom`].
+    pub id: u32,
+    /// Human-readable label and accessibility description shown by the system panel.
+    pub label: String,
+    /// Drawable resource name in the app's Android `res/drawable` without extension (for example
+    /// `"ic_repeat_one"`).
+    ///
+    /// Resolved with `Resources.getIdentifier(name, "drawable", packageName)` on Android. Ignored
+    /// when [`android_icon_res`](Self::android_icon_res) is non-zero.
+    pub icon: String,
+    /// Optional raw Android `@DrawableRes` resource ID (for example from `R.drawable.*`). When
+    /// non-zero, Android uses it directly instead of resolving [`icon`](Self::icon).
+    pub android_icon_res: u32,
+}
+
+impl MediaCustomAction {
+    /// Creates a custom action whose icon is resolved by Android drawable resource name (for
+    /// example `"ic_repeat_one"`).
+    pub fn new(id: u32, label: impl Into<String>, icon: impl Into<String>) -> Self {
+        Self { id, label: label.into(), icon: icon.into(), android_icon_res: 0 }
+    }
+
+    /// Creates a custom action with a raw Android `@DrawableRes` resource ID.
+    pub fn with_android_icon_res(id: u32, label: impl Into<String>, icon_res: u32) -> Self {
+        Self { id, label: label.into(), icon: String::new(), android_icon_res: icon_res }
+    }
+
+    pub(super) fn is_valid(&self) -> bool {
+        !self.label.is_empty() && (!self.icon.is_empty() || self.android_icon_res != 0)
+    }
+}
+
 /// A remote transport capability that an app can explicitly enable on a [`MediaSession`](super::MediaSession).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -383,10 +443,26 @@ pub enum MediaAction {
     /// Skip backward by an interval. On iOS, enabling this can replace the lock-screen
     /// previous-track button, so enable it only for spoken-word/podcast-style players.
     SkipBackward,
+    /// Change the repeat (loop) mode (Windows SMTC, Linux MPRIS2, macOS/iOS).
+    Repeat,
+    /// Change the playback speed (Linux MPRIS2, Windows SMTC, macOS/iOS). Pair with
+    /// [`MediaSession::set_rate_range`](super::MediaSession::set_rate_range) to advertise bounds
+    /// other than the default `1.0..=1.0`.
+    PlaybackRate,
+    /// Bring the application window to the front (Linux MPRIS2 `Raise`).
+    Raise,
+    /// Quit the application (Linux MPRIS2 `Quit`).
+    Quit,
+    /// Category returned by [`MediaCommand::action`] for [`MediaCommand::Custom`].
+    ///
+    /// Custom actions are registered and gated by
+    /// [`MediaSession::set_custom_actions`](super::MediaSession::set_custom_actions); callers do
+    /// not need to also include this variant in `set_actions`.
+    Custom,
 }
 
 impl MediaAction {
-    pub(super) const ALL: [Self; 9] = [
+    pub(super) const ALL: [Self; 14] = [
         Self::Play,
         Self::Pause,
         Self::TogglePlayPause,
@@ -396,6 +472,11 @@ impl MediaAction {
         Self::SeekTo,
         Self::SkipForward,
         Self::SkipBackward,
+        Self::Repeat,
+        Self::PlaybackRate,
+        Self::Raise,
+        Self::Quit,
+        Self::Custom,
     ];
 
     pub(super) const fn bit(self) -> u16 {
@@ -409,6 +490,11 @@ impl MediaAction {
             Self::SeekTo => 1 << 6,
             Self::SkipForward => 1 << 7,
             Self::SkipBackward => 1 << 8,
+            Self::Repeat => 1 << 9,
+            Self::Raise => 1 << 10,
+            Self::Quit => 1 << 11,
+            Self::Custom => 1 << 12,
+            Self::PlaybackRate => 1 << 13,
         }
     }
 }
@@ -462,6 +548,18 @@ pub enum MediaCommand {
     SkipForward(Option<f64>),
     /// Skip backward by the requested number of seconds, if provided by the platform.
     SkipBackward(Option<f64>),
+    /// Change the repeat (loop) mode to the requested value.
+    SetRepeatMode(MediaRepeatMode),
+    /// Change the playback rate to the requested multiplier (finite, `> 0.0`, clamped to the
+    /// session's [`rate_range`](super::MediaSession::rate_range)).
+    SetPlaybackRate(f32),
+    /// Bring the application window to the front (Linux MPRIS2 `Raise`).
+    Raise,
+    /// Quit the application (Linux MPRIS2 `Quit`).
+    Quit,
+    /// Trigger an app-defined custom action registered via
+    /// [`MediaSession::set_custom_actions`](super::MediaSession::set_custom_actions).
+    Custom(u32),
 }
 
 impl MediaCommand {
@@ -477,14 +575,20 @@ impl MediaCommand {
             Self::SeekTo(_) => MediaAction::SeekTo,
             Self::SkipForward(_) => MediaAction::SkipForward,
             Self::SkipBackward(_) => MediaAction::SkipBackward,
+            Self::SetRepeatMode(_) => MediaAction::Repeat,
+            Self::SetPlaybackRate(_) => MediaAction::PlaybackRate,
+            Self::Raise => MediaAction::Raise,
+            Self::Quit => MediaAction::Quit,
+            Self::Custom(_) => MediaAction::Custom,
         }
     }
 
     /// Applies a single-track transport command directly to `player`.
     ///
     /// Returns `true` if handled (`Play`, `Pause`, `TogglePlayPause`, `Stop`, `SeekTo`,
-    /// `SkipForward`, `SkipBackward`), or `false` for queue-level commands (`NextTrack`,
-    /// `PreviousTrack`) that the application handles itself.
+    /// `SkipForward`, `SkipBackward`, `SetPlaybackRate`), or `false` for queue- or app-level commands (`NextTrack`,
+    /// `PreviousTrack`, `SetRepeatMode`, `Raise`, `Quit`, `Custom`) that the application handles
+    /// itself.
     pub fn apply(&self, player: &Player) -> bool {
         match *self {
             Self::Play => player.play(),
@@ -513,7 +617,13 @@ impl MediaCommand {
                 let step = delta.and_then(sanitize_positive).unwrap_or(DEFAULT_SKIP_INTERVAL_SECS);
                 player.seek((player.time() - step).max(0.0));
             }
-            Self::NextTrack | Self::PreviousTrack => return false,
+            Self::SetPlaybackRate(rate) => player.set_rate(rate),
+            Self::NextTrack
+            | Self::PreviousTrack
+            | Self::SetRepeatMode(_)
+            | Self::Raise
+            | Self::Quit
+            | Self::Custom(_) => return false,
         }
         true
     }
@@ -525,6 +635,8 @@ impl MediaCommand {
             Self::SkipBackward(delta) => {
                 Some(Self::SkipBackward(delta.and_then(sanitize_positive)))
             }
+            Self::SetPlaybackRate(rate) => (rate.is_finite() && rate > 0.0)
+                .then(|| Self::SetPlaybackRate(rate.clamp(MIN_PLAYBACK_RATE, MAX_PLAYBACK_RATE))),
             other => Some(other),
         }
     }
@@ -551,9 +663,37 @@ pub(super) fn sanitize_positive(value: f64) -> Option<f64> {
     (value.is_finite() && value > 0.0).then_some(value)
 }
 
+pub(super) const MIN_PLAYBACK_RATE: f32 = 0.01;
+pub(super) const MAX_PLAYBACK_RATE: f32 = 64.0;
+
+/// Supported playback-rate bounds reported to the operating system (default `1.0..=1.0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct RateRange {
+    pub(super) min: f32,
+    pub(super) max: f32,
+}
+
+impl Default for RateRange {
+    fn default() -> Self {
+        Self { min: 1.0, max: 1.0 }
+    }
+}
+
+impl RateRange {
+    pub(super) fn from_bounds(min: f32, max: f32) -> Option<Self> {
+        if !min.is_finite() || !max.is_finite() || min <= 0.0 || max <= 0.0 || min > max {
+            return None;
+        }
+        Some(Self {
+            min: min.clamp(MIN_PLAYBACK_RATE, MAX_PLAYBACK_RATE),
+            max: max.clamp(MIN_PLAYBACK_RATE, MAX_PLAYBACK_RATE),
+        })
+    }
+}
+
 fn sanitize_rate(rate: f32) -> f32 {
     if rate.is_finite() && rate > 0.0 {
-        rate.clamp(0.01, 64.0)
+        rate.clamp(MIN_PLAYBACK_RATE, MAX_PLAYBACK_RATE)
     } else {
         1.0
     }

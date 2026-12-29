@@ -11,7 +11,7 @@ use rune_core::FxHashMap;
 use super::vk_ffi as vk;
 
 use super::{VulkanError, check_same_device, lock_unpoison};
-use super::allocator::{AllocationKind, AllocatorStats, MemoryClass, VulkanAllocator};
+use super::allocator::{AllocatorStats, VulkanAllocator};
 use super::buffer::{UploadRing, VulkanBuffer};
 use super::command::{CommandPoolRecycler, VulkanCommandEncoder, VulkanCommandPool, scratch::EncoderScratchPool};
 use super::descriptors::{
@@ -196,7 +196,6 @@ impl Drop for VulkanDeviceShared {
 }
 
 /// Concrete direct Vulkan logical device handle.
-#[derive(Clone)]
 pub struct VulkanDevice {
     pub(crate) shared: Arc<VulkanDeviceShared>,
 }
@@ -330,14 +329,12 @@ impl VulkanDevice {
             has_dedicated,
         );
 
-        let mut features = adapter.features();
-        if !(enabled_extensions.contains(&vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME)
-            && enabled_extensions.contains(&vk::KHR_EXTERNAL_MEMORY_FD_NAME))
-        {
-            features.remove(Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);
-        }
-        if !enable_shader_f16 { features.remove(Features::SHADER_F16); }
-        super::pipeline_check::mask_unsupported_raster_features(&mut features, enabled_v10.depth_clamp == vk::TRUE, enabled_v10.fill_mode_non_solid == vk::TRUE);
+        let features = super::format_features::resolve_device_features(
+            desc.required_features,
+            &enabled_extensions,
+            enable_shader_f16,
+            &enabled_v10,
+        );
         let shared = Arc::new(VulkanDeviceShared {
             key: DeviceKey::next(),
             instance: Arc::clone(&adapter.instance),
@@ -371,7 +368,7 @@ impl VulkanDevice {
             hardware_lost: AtomicBool::new(false),
             error_gen: AtomicU64::new(0),
             adapter_info: adapter.get_info(),
-            limits: adapter.limits().clone(),
+            limits: super::pipeline_check::resolve_device_limits(&desc.required_limits, adapter.limits()),
             error_hub: ErrorHub::new(),
             counters: super::query::VulkanCounters::default(),
             active_surfaces: Mutex::new(FxHashMap::default()),
@@ -390,7 +387,7 @@ impl VulkanDevice {
         });
 
         let queue = VulkanQueue::new(Arc::clone(&shared));
-        Ok((Self { shared }, queue))
+        Ok((Self::from_shared(shared), queue))
     }
 
     #[must_use] pub fn key(&self) -> DeviceKey { self.shared.key }
@@ -421,6 +418,7 @@ impl VulkanDevice {
         self.shared.error_hub.destroy();
         super::sync::discard_pending_writes_shared(&self.shared);
         self.shared.encoder_scratch.clear();
+        self.shared.sync.drain_pending_callbacks(&self.shared);
     }
     #[must_use] pub fn get_internal_counters(&self) -> InternalCounters {
         self.shared.counters.snapshot()
@@ -435,6 +433,7 @@ impl VulkanDevice {
     #[must_use] pub fn has_external_fence_fd(&self) -> bool { self.shared.has_external_fence_fd }
     #[must_use] pub fn has_external_memory_dma_buf(&self) -> bool { self.shared.has_external_memory_dma_buf }
     #[must_use] pub fn has_image_drm_format_modifier(&self) -> bool { self.shared.has_image_drm_format_modifier }
+    #[must_use] pub fn has_image_format_list(&self) -> bool { self.shared.has_image_format_list }
     #[must_use] pub fn has_android_hardware_buffer(&self) -> bool { self.shared.has_android_hardware_buffer }
     #[must_use] pub fn has_dual_src_blend(&self) -> bool { self.shared.has_dual_src_blend }
     #[must_use] pub fn has_independent_blend(&self) -> bool { self.shared.has_independent_blend }
@@ -501,12 +500,9 @@ impl VulkanDevice {
         // SAFETY: `info` and any chained `format_list` have valid dimensions, format, and usage flags.
         let raw = unsafe { self.shared.raw.create_image(&info) }
             .map_err(|e| VulkanError::from_vk("vkCreateImage", e))?;
-        // SAFETY: `raw` is a live `VkImage` on `self.shared.raw`.
-        let reqs = unsafe { self.shared.raw.get_image_memory_requirements(raw) };
         let is_transient = desc.usage.contains(TextureUsages::TRANSIENT_ATTACHMENT);
-        let mem_class = if is_transient { MemoryClass::Transient } else { MemoryClass::GpuOnly };
-        // SAFETY: `self.shared.raw` owns `self.shared.allocator` and `raw`.
-        let alloc = match unsafe { self.shared.allocator.allocate(&self.shared.raw, reqs, mem_class, AllocationKind::Image(raw)) } {
+        // SAFETY: `self.shared.raw` owns `self.shared.allocator` and unbound `OPTIMAL` image `raw`.
+        let alloc = match unsafe { self.shared.allocator.allocate_image(&self.shared.raw, raw, desc.usage) } {
             Ok(a) => a,
             Err(err) => {
                 // SAFETY: destroy unbound image on allocation failure.
@@ -543,6 +539,8 @@ impl VulkanDevice {
                 usage: desc.usage,
                 view_formats: Arc::from(desc.view_formats),
                 view_components: vk::ComponentMapping::default(),
+                view_aspect: None,
+                ycbcr: None,
                 subresource_states: Mutex::new(vec![init_state; subresources]),
                 transient_valid_aspects,
                 last_used_serial: AtomicU64::new(0),
@@ -609,32 +607,18 @@ impl VulkanDevice {
         view_components: vk::ComponentMapping,
         initial_layout: vk::ImageLayout,
     ) -> VulkanTexture {
-        let array_layers = if desc.dimension == TextureDimension::D3 { 1 } else { desc.size.depth_or_array_layers.max(1) };
-        let mip_levels = desc.mip_level_count.max(1);
-        let subresources = (mip_levels as usize).saturating_mul(array_layers as usize).max(1);
-        let init_state = super::state_for_layout(initial_layout);
-        VulkanTexture {
-            inner: Arc::new(VulkanTextureInner {
-                shared: Arc::clone(&self.shared),
-                raw: raw_image,
-                memory: TextureMemoryKind::External { drop_callback },
-                format: desc.format,
-                extent: desc.size,
-                mip_level_count: mip_levels,
-                array_layer_count: array_layers,
-                sample_count: desc.sample_count.max(1),
-                dimension: desc.dimension,
-                usage: desc.usage,
-                view_formats: Arc::from(desc.view_formats),
+        // SAFETY: caller upholds `raw_image`, `desc`, `view_components`, and `initial_layout`.
+        unsafe {
+            VulkanTexture::from_raw_external(
+                &self.shared,
+                raw_image,
+                desc,
+                drop_callback,
                 view_components,
-                subresource_states: Mutex::new(vec![init_state; subresources]),
-                transient_valid_aspects: super::texture::initial_transient_valid_aspects(
-                    desc.usage, desc.format, initial_layout, subresources,
-                ),
-                last_used_serial: AtomicU64::new(0),
-                swapchain_frame: None,
-                _live: Some(super::query::VkLive::new(&self.shared.counters.textures)),
-            }),
+                None,
+                None,
+                initial_layout,
+            )
         }
     }
 

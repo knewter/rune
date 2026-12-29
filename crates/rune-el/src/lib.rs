@@ -93,7 +93,7 @@ pub mod platform {
 pub mod render {
     pub use rune_core::Blend;
     pub use rune_core::gpu_resources::{GpuResourceBytes, GpuResourceClass, GpuResourceKind, GpuResourceUsage};
-    pub use rune_core::renderer_kind::{BlurPolicy, RenderTier, RendererKind};
+    pub use rune_core::renderer_kind::{BackdropBlurBatching, BlurPolicy, RenderTier, RendererKind};
     pub use rune_paint::{Instance, Kind, invert_affine_2x3, pack_fade};
     pub mod layer_blur {
         pub const MAX_SIGMA: f32 = rune_paint::MAX_LAYER_BLUR_SIGMA;
@@ -153,7 +153,7 @@ pub mod live {
     pub use rune_shape::LiveShape;
 }
 pub use rune_core::{
-    BackGestureEvent, BackSwipeEdge, BlendMode, BlurPolicy, Color, ColorMatrix, DateFieldFormat, DateOrder,
+    BackGestureEvent, BackSwipeEdge, BackdropBlurBatching, BlendMode, BlurPolicy, Color, ColorMatrix, DateFieldFormat, DateOrder,
     DateSep, DecimalSymbols, Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity,
     DiagnosticSubsystem, GpuResourceUsage, Gradient, HourCycle, InputConversionMode, InputSource, NetworkKind, NetworkStatus,
     RenderTier, RendererKind, Selector, SelectorInvalidator, Waker, Weekday, back_gesture,
@@ -185,8 +185,9 @@ pub use rune_motion::{
     fling_commits, project, rubber_band, rubber_band_clamp, rubber_band_with,
 };
 pub use rune_paint::{
-    LayerFilter, MAX_MOTION_BLUR_RADIUS, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES,
-    MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec, ShaderStatus,
+    BlurStyle, ColorFilter, LayerFilter, MAX_MOTION_BLUR_RADIUS, MAX_SHADER_TEXTURES,
+    MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, RenderEffect, RenderEffectChain,
+    ShaderPending, ShaderSpec, ShaderStatus, TileMode, radius_to_sigma, sigma_to_radius,
 };
 pub use rune_transfer::clipboard::{
     ClipboardContent, ClipboardHandoffOutcome, ClipboardImage, ClipboardOffer, ClipboardOfferToken, ClipboardReadCancel, ClipboardReadError, ClipboardReadOptions, ClipboardSubscription, ClipboardWrite,
@@ -238,7 +239,7 @@ pub use el::{
     DropFeedback, DropFileHandlesHandler, DropFilesHandler, DropInfo, DropOffer, DropReadError,
     DropReadRequest, DropTextHandler, EditLens,
     El, ElementShader, EnterKeyHint, EscapeBand, FieldMenuBuildHandler, FieldMenuPickHandler,
-    FileDragId, FocusGroupAxis, FocusGroupMove, GestureArenaHandler, GlyphRun, GridAutoFlow, GridRow,
+    FileDragId, FocusGroupAxis, FocusGroupMove, FocusReveal, GestureArenaHandler, GlyphRun, GridAutoFlow, GridRow,
     GridSection, GridSectionItem, GridTrack, GrowthSpec, HasPopup, HelpKey, HostMomentum,
     HostTrackpadScrollPhysics, HoverOffsetHandler,
     ImePurpose, InlineIcon, InlineImage, InlineTextStr, InputCause, InputCopyHandler, InputMode,

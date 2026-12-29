@@ -1,10 +1,13 @@
 use super::VulkanError;
 use super::format_features::{
     DRM_FORMAT_MOD_INVALID, NORM16_FORMATS, can_query_dmabuf_modifiers,
-    has_importable_dmabuf_modifier, supports_16bit_norm_with, validate_required_features,
+    has_importable_dmabuf_modifier, has_importable_sampled_planar_modifier,
+    resolve_device_features, supports_16bit_norm_with, validate_required_features,
 };
 use super::vk_ffi as vk;
-use crate::types::{Backends, DeviceDescriptor, Features, InstanceDescriptor};
+use crate::types::{
+    Backends, DeviceDescriptor, ErrorFilter, Features, InstanceDescriptor, Limits,
+};
 
 #[test]
 fn supports_16bit_norm_requires_sampled_and_linear_for_all_six_formats() {
@@ -130,6 +133,41 @@ fn has_importable_dmabuf_modifier_filters_invalid_and_handles_disjoint() {
 }
 
 #[test]
+fn has_importable_sampled_planar_modifier_requires_linear_and_mutable_flags() {
+    let sampled_only = vk::FormatFeatureFlags::SAMPLED_IMAGE;
+    let sampled_linear = sampled_only | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+    let sampled_disjoint = sampled_linear | vk::FormatFeatureFlags::DISJOINT;
+    let base_flags = vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
+
+    let bad = [
+        modifier_entry(DRM_FORMAT_MOD_INVALID, 2, sampled_disjoint),
+        modifier_entry(0, 0, sampled_linear),
+        modifier_entry(0, 5, sampled_disjoint),
+        modifier_entry(0, 2, sampled_only),
+        modifier_entry(0, 2, vk::FormatFeatureFlags::TRANSFER_SRC),
+    ];
+    assert!(!has_importable_sampled_planar_modifier(&bad, |_, _| {
+        panic!("unusable planar modifier must not be queried")
+    }));
+
+    let mut seen = Vec::new();
+    let non_disjoint = [modifier_entry(1, 2, sampled_linear)];
+    assert!(!has_importable_sampled_planar_modifier(&non_disjoint, |m, flags| {
+        seen.push((m, flags));
+        false
+    }));
+    assert_eq!(seen, vec![(1, base_flags)]);
+
+    seen.clear();
+    let disjoint = [modifier_entry(2, 2, sampled_disjoint)];
+    assert!(has_importable_sampled_planar_modifier(&disjoint, |m, flags| {
+        seen.push((m, flags));
+        flags == (base_flags | vk::ImageCreateFlags::DISJOINT)
+    }));
+    assert_eq!(seen, vec![(2, base_flags), (2, base_flags | vk::ImageCreateFlags::DISJOINT)]);
+}
+
+#[test]
 fn validate_required_features_rejects_missing_features_and_tracks_shader_f16() {
     let supported = Features::PIPELINE_CACHE | Features::TEXTURE_FORMAT_16BIT_NORM;
     assert!(!validate_required_features(supported, Features::empty()).unwrap());
@@ -183,5 +221,126 @@ fn request_device_rejects_unsupported_required_feature_when_adapter_present() {
     assert!(
         err.to_string().contains("EXPERIMENTAL_MESH_SHADER"),
         "error should name the missing feature, got: {err}",
+    );
+}
+
+#[test]
+fn resolve_device_features_keeps_only_requested_and_masks_disabled_guards() {
+    let dma_exts = [vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME, vk::KHR_EXTERNAL_MEMORY_FD_NAME];
+    let full_v10 = vk::PhysicalDeviceFeatures {
+        depth_clamp: vk::TRUE,
+        fill_mode_non_solid: vk::TRUE,
+        ..Default::default()
+    };
+    let empty_v10 = vk::PhysicalDeviceFeatures::default();
+
+    assert_eq!(
+        resolve_device_features(Features::empty(), &dma_exts, true, &full_v10),
+        Features::empty(),
+    );
+
+    let subset = Features::PIPELINE_CACHE | Features::TIMESTAMP_QUERY;
+    assert_eq!(resolve_device_features(subset, &dma_exts, true, &full_v10), subset);
+    assert_eq!(
+        resolve_device_features(Features::IMMEDIATES, &[], false, &empty_v10),
+        Features::IMMEDIATES,
+    );
+
+    let guarded = Features::PIPELINE_CACHE
+        | Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF
+        | Features::SHADER_F16
+        | Features::DEPTH_CLIP_CONTROL
+        | Features::POLYGON_MODE_LINE
+        | Features::POLYGON_MODE_POINT;
+    assert_eq!(resolve_device_features(guarded, &dma_exts, true, &full_v10), guarded);
+
+    for partial in [
+        &[vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME][..],
+        &[vk::KHR_EXTERNAL_MEMORY_FD_NAME][..],
+        &[][..],
+    ] {
+        assert_eq!(
+            resolve_device_features(guarded, partial, true, &full_v10),
+            guarded - Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF,
+        );
+    }
+
+    assert_eq!(
+        resolve_device_features(guarded, &dma_exts, false, &full_v10),
+        guarded - Features::SHADER_F16,
+    );
+    assert_eq!(
+        resolve_device_features(guarded, &dma_exts, true, &empty_v10),
+        guarded
+            - (Features::DEPTH_CLIP_CONTROL
+                | Features::POLYGON_MODE_LINE
+                | Features::POLYGON_MODE_POINT),
+    );
+}
+
+#[test]
+fn request_device_reports_only_requested_features_when_adapter_present() {
+    let instance = super::exports::Instance::new(InstanceDescriptor {
+        backends: Backends::VULKAN,
+        ..InstanceDescriptor::new_without_display_handle()
+    });
+    let Some(adapter) =
+        rune_core::task::block_on(instance.enumerate_adapters(Backends::VULKAN)).into_iter().next()
+    else {
+        return;
+    };
+    let supported = adapter.features();
+    assert!(
+        supported.contains(Features::PIPELINE_CACHE),
+        "Vulkan adapters always advertise PIPELINE_CACHE",
+    );
+
+    let (empty_dev, _q) = rune_core::task::block_on(adapter.request_device(&DeviceDescriptor {
+        required_features: Features::empty(),
+        ..Default::default()
+    }))
+    .expect("open Vulkan device with no required features");
+    assert_eq!(empty_dev.features(), Features::empty());
+
+    let (cache_dev, _q) = rune_core::task::block_on(adapter.request_device(&DeviceDescriptor {
+        required_features: Features::PIPELINE_CACHE,
+        ..Default::default()
+    }))
+    .expect("open Vulkan device with PIPELINE_CACHE");
+    assert_eq!(cache_dev.features(), Features::PIPELINE_CACHE);
+
+    if supported.contains(Features::TIMESTAMP_QUERY) {
+        let (ts_dev, _q) = rune_core::task::block_on(adapter.request_device(&DeviceDescriptor {
+            required_features: Features::TIMESTAMP_QUERY,
+            ..Default::default()
+        }))
+        .expect("open Vulkan device with TIMESTAMP_QUERY");
+        assert_eq!(ts_dev.features(), Features::TIMESTAMP_QUERY);
+    }
+
+    let adapter_max_imm = adapter.limits().max_immediate_size;
+    assert!(adapter_max_imm >= 128, "Vulkan guarantees maxPushConstantsSize >= 128");
+    assert!(
+        supported.contains(Features::IMMEDIATES),
+        "Vulkan adapters with push constants must advertise IMMEDIATES",
+    );
+    assert_eq!(empty_dev.limits().max_immediate_size, 0);
+    let (imm_dev, _q) = rune_core::task::block_on(adapter.request_device(&DeviceDescriptor {
+        required_features: Features::IMMEDIATES,
+        required_limits: Limits { max_immediate_size: adapter_max_imm, ..Limits::defaults() },
+        ..Default::default()
+    }))
+    .expect("open Vulkan device with IMMEDIATES");
+    assert_eq!(imm_dev.features(), Features::IMMEDIATES);
+    assert_eq!(imm_dev.limits().max_immediate_size, adapter_max_imm);
+    let scope = imm_dev.push_error_scope(ErrorFilter::Validation);
+    let _layout = imm_dev.create_pipeline_layout(&super::exports::PipelineLayoutDescriptor {
+        label: Some("imm_16"),
+        bind_group_layouts: &[],
+        immediate_size: 16,
+    });
+    assert!(
+        rune_core::task::block_on(scope.pop()).is_none(),
+        "16-byte immediate pipeline layout must succeed when IMMEDIATES is enabled",
     );
 }

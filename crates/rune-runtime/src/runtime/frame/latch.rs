@@ -309,7 +309,7 @@ impl RuntimeCore {
         if !crate::compose::offscreen_refusal_keys_suppressed() {
             for ev in keys { self.key(ev); }
         }
-        self.latch_keymap(tx); if tx.cold().is_some_and(|c| !c.scoped_pointers.is_empty()) && self.run_scoped_pointers(app, tx).0 { self.commit.dirty = true; }
+        self.latch_keymap(tx); if tx.cold().is_some_and(|c| !c.scoped_pointers.is_empty()) && self.run_scoped_pointers(app, tx).0 { self.commit.dirty = true; self.commit.note_state_mutated(); }
         self.latch_playground(app, tx);
         for prefix in tx.take_cold(|cold| &mut cold.evict_memos) { self.invalidate_memos_by_prefix(&prefix); }
         for token in tx.take_cold(|cold| &mut cold.retained_invalidations) {
@@ -343,6 +343,8 @@ impl RuntimeCore {
         }
         let shared_windows = tx.take_cold(|cold| &mut cold.shared_windows);
         if !shared_windows.is_empty() { self.host.pending_shared_windows.extend(shared_windows); }
+        let in_window = tx.take_cold(|cold| &mut cold.in_window);
+        if !in_window.is_empty() { self.host.pending_window_txs.extend(in_window); }
         if let Some((order, key)) = tx.take_cold(|cold| &mut cold.focus_window) {
             self.host.queue_focus_window(order, key);
         }
@@ -476,6 +478,7 @@ impl RuntimeCore {
         if let Some(curve) = tx.take_cold(|cold| &mut cold.wheel_curve) { self.set_wheel_curve(curve); }
         if let Some(on) = tx.take_cold(|cold| &mut cold.trackpad_momentum) { self.set_trackpad_momentum(on); }
         if let Some(spec) = tx.take_cold(|cold| &mut cold.key_scroll) { self.set_key_scroll(spec); }
+        if let Some(spec) = tx.take_cold(|cold| &mut cold.focus_reveal) { self.set_focus_reveal(spec); }
         #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
         if let Some(rewind) = tx.take_cold(|cold| &mut cold.rewind) { self.motion.set_rewind(rewind); }
         self.latch_focus(tx);

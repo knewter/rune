@@ -164,6 +164,7 @@ mod element_shader_suite {
     use crate::render::*;
     use rune_render_core::element_shader::abi::{UniformBlock, build_base, build_pipeline};
     use rune_render_core::element_shader::*;
+    mod in_place_tests;
     mod prewarm_pending_tests;
     mod tests;
     mod textures_tests;
@@ -200,6 +201,8 @@ mod layers_suite {
     mod blur_pool_tests;
     #[path = "layers/drop_shadow_tests.rs"]
     mod drop_shadow_tests;
+    #[path = "layers/render_effect_tests.rs"]
+    mod render_effect_tests;
     #[path = "layers/mask_tests.rs"]
     mod mask_tests;
     #[path = "layers/motion_blur_tests.rs"]

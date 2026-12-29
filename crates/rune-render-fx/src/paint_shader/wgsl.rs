@@ -217,13 +217,13 @@ fn blend_premul_unorm(src_in: vec4<f32>, dst_in: vec4<f32>, mode: u32) -> vec4<f
     } else if (mode == 1u) {
         r = s + d;
     } else if (mode == 2u) {
-        r = vec4<f32>(s.rgb * d.rgb + d.rgb * inv_sa, out_a);
+        r = vec4<f32>(s.rgb * d.rgb + s.rgb * inv_da + d.rgb * inv_sa, out_a);
     } else if (mode == 3u) {
         r = vec4<f32>(s.rgb + d.rgb * (vec3<f32>(1.0) - s.rgb), out_a);
     } else if (mode == 4u) {
-        r = vec4<f32>(min(s.rgb, d.rgb), out_a);
+        r = vec4<f32>(min(s.rgb * d.a, d.rgb * s.a) + s.rgb * inv_da + d.rgb * inv_sa, out_a);
     } else if (mode == 5u) {
-        r = vec4<f32>(max(s.rgb, d.rgb), out_a);
+        r = vec4<f32>(max(s.rgb * d.a, d.rgb * s.a) + s.rgb * inv_da + d.rgb * inv_sa, out_a);
     } else if (mode == 6u) {
         r = s * inv_da + d;
     } else if (mode == 7u) {
@@ -306,7 +306,7 @@ fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
 /// Fragment shader body for `PaintShaderPass`, appended after [`COMMON_WGSL`].
 pub(super) const BODY_WGSL: &str = r#"
 struct ShaderUniforms {
-    meta: vec4<u32>,
+    shader_meta: vec4<u32>,
     meta2: vec4<u32>,
     inv0: vec4<f32>,
     inv1: vec4<f32>,
@@ -390,7 +390,7 @@ fn eval_gradient_stops(t_raw: f32, tile: u32, interp: u32, count: u32) -> vec4<f
 
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let op = u.meta.x;
+    let op = u.shader_meta.x;
     if (op == 0u) {
         return clamp(u.color, vec4<f32>(0.0), vec4<f32>(1.0));
     }
@@ -398,7 +398,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let coord = vec2<i32>(floor(pos.xy));
         let dst = textureLoad(tex_a, coord, 0);
         let src = textureLoad(tex_b, coord, 0);
-        return blend_premul_unorm(src, dst, u.meta.y);
+        return blend_premul_unorm(src, dst, u.shader_meta.y);
     }
     if (op == 4u) {
         let coord = vec2<i32>(floor(pos.xy));
@@ -410,14 +410,14 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             u.stop_colors[2u],
             u.stop_colors[3u],
             u.stop_colors[4u],
-            u.meta.y != 0u,
+            u.shader_meta.y != 0u,
         );
     }
     if (op == 5u) {
         let coord = vec2<i32>(floor(pos.xy));
         let dst = textureLoad(tex_a, coord, 0);
-        let src = decode_blend_src(u.color, u.meta.z != 0u);
-        return blend_premul_unorm(src, dst, u.meta.y);
+        let src = decode_blend_src(u.color, u.shader_meta.z != 0u);
+        return blend_premul_unorm(src, dst, u.shader_meta.y);
     }
 
     let canvas = u.geom0.xy + pos.xy;
@@ -430,15 +430,15 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
     if (op == 1u) {
         let size = vec2<i32>(u.geom0.zw);
-        if (u.meta.w == 0u) {
+        if (u.shader_meta.w == 0u) {
             let ic = vec2<i32>(floor(local));
-            return load_tiled(tex_a, ic.x, ic.y, size, u.meta.y, u.meta.z);
+            return load_tiled(tex_a, ic.x, ic.y, size, u.shader_meta.y, u.shader_meta.z);
         }
-        return sample_bilinear_tiled(tex_a, local, size, u.meta.y, u.meta.z);
+        return sample_bilinear_tiled(tex_a, local, size, u.shader_meta.y, u.shader_meta.z);
     }
 
     // op == 2u: Gradient
-    let kind = u.meta.y;
+    let kind = u.shader_meta.y;
     var t = 0.0;
     if (kind == 0u) {
         let start = u.geom1.xy;
@@ -508,6 +508,6 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             t = (angle - start_deg) / span;
         }
     }
-    return eval_gradient_stops(t, u.meta.z, u.meta.w, u.meta2.x);
+    return eval_gradient_stops(t, u.shader_meta.z, u.shader_meta.w, u.meta2.x);
 }
 "#;

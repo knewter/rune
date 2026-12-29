@@ -128,6 +128,8 @@ impl std::ops::DerefMut for ElCold {
     #[doc(hidden)] pub mount_whole: bool,
     /// `El::modal_exempt`: keep this subtree live outside active modal isolation.
     #[doc(hidden)] pub modal_exempt: bool,
+    /// `El::contents`: drop this element's own layout box (CSS `display: contents`).
+    #[doc(hidden)] pub contents: bool,
     /// `El::ime_option_as_alt` / `El::ime_option_as_alt_mode`.
     #[doc(hidden)] pub option_as_alt: OptionAsAlt,
     /// `El::ime_purpose`.
@@ -156,6 +158,8 @@ impl std::ops::DerefMut for ElCold {
     #[doc(hidden)] pub scroll_physics: Option<crate::el::SharedScrollPhysics>,
     /// `El::key_scroll`: per-viewport keyboard scrolling and `Tx::scroll_page` override.
     #[doc(hidden)] pub key_scroll: Option<crate::el::KeyScroll>,
+    /// `El::focus_reveal`: per-viewport focus-reveal scrolling override.
+    #[doc(hidden)] pub focus_reveal: Option<crate::el::FocusReveal>,
     /// `El::bind_path`: runs during flattening once this element's full tree path is known.
     #[allow(clippy::type_complexity)]
     #[doc(hidden)] pub on_path: Option<Rc<dyn Fn(&str, &mut crate::el::PathBind)>>,

@@ -44,20 +44,32 @@ pub struct VulkanQueueWait {
     pub stage_mask: vk::PipelineStageFlags,
 }
 
-#[derive(Clone)]
 pub struct VulkanQueue {
     pub(crate) shared: Arc<VulkanDeviceShared>,
     pending_writes: Option<Arc<PendingWrites>>,
 }
 
+impl Clone for VulkanQueue {
+    fn clone(&self) -> Self {
+        self.shared.sync.handles.inc_queue();
+        Self { shared: Arc::clone(&self.shared), pending_writes: self.pending_writes.clone() }
+    }
+}
+
 impl Drop for VulkanQueue {
-    fn drop(&mut self) { pending_writes::drop_queue_pending(&self.shared, &mut self.pending_writes); }
+    fn drop(&mut self) {
+        pending_writes::drop_queue_pending(&self.shared, &mut self.pending_writes);
+        if self.shared.sync.handles.dec_queue() {
+            self.shared.sync.drain_pending_callbacks(&self.shared);
+        }
+    }
 }
 
 impl VulkanQueue {
     pub(crate) fn new(shared: Arc<VulkanDeviceShared>) -> Self {
         super::trim::register_device(&shared);
         let pending_writes = Some(shared.pending_writes.attach());
+        shared.sync.handles.inc_queue();
         Self { shared, pending_writes }
     }
 
@@ -437,9 +449,11 @@ fn push_raw_cb(
     take_pool: bool,
 ) {
     if let Some(pre) = preamble {
+        raw_cbs.extend_from_slice(&pre.uses.prefix_cbs);
         raw_cbs.push(pre.raw);
         if let Some(pool) = pre.pool.take() { retained.push(RetainedObject::CommandPool(pool)); }
     }
+    raw_cbs.extend_from_slice(&cb.uses.prefix_cbs);
     raw_cbs.push(cb.raw);
     extra_slabs.extend(cb.uses.upload_slabs.iter().cloned());
     if take_pool { if let Some(pool) = cb.pool.take() { retained.push(RetainedObject::CommandPool(pool)); } }

@@ -127,10 +127,8 @@ impl RuntimeCore {
                 .pointer
                 .touch_press_delay_deadline()
                 .is_some_and(|d| d <= self.clock)
-            || self
-                .pointer
-                .mouse_long_press_deadline()
-                .is_some_and(|d| d <= self.clock);
+            || self.pointer.mouse_long_press_deadline().is_some_and(|d| d <= self.clock)
+            || self.kbd.armed_space.long_press_deadline().is_some_and(|d| d <= self.clock);
         let due_arena = self
             .pointer
             .gesture_arena_deadline()
@@ -398,7 +396,7 @@ impl RuntimeCore {
                     && !self.commit.reuse.read_moved
                     && !shifted
                     && retained_dirty
-                    && tx.cold().is_none_or(|c| c.scroll_releases.is_empty())
+                    && tx.cold().is_none_or(|c| c.scroll_releases.is_empty() && c.scroll_holds.is_empty())
                     && self.retained_global_blocker(&tx).is_none();
                 self.capture_keeps_scoped(&mut tx, retained_scope);
             }

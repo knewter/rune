@@ -202,6 +202,9 @@ pub(crate) fn validate_source_syntax(
         MediaSource::File(path) => validate_file_path_syntax(path).map(|_| ()),
         MediaSource::Url(url) => validate_url(url).map(|_| ()),
         MediaSource::Stream(stream) => {
+            if stream.is_live() {
+                return super::live::validate_live_stream(stream);
+            }
             if stream.is_empty() {
                 return Err("media stream is empty".into());
             }
@@ -247,6 +250,10 @@ pub(crate) fn resolve_source_for_open(
         }
         MediaSource::Url(url) => validate_url(url).map(AndroidSourceSpec::Uri),
         MediaSource::Stream(stream) => {
+            if stream.is_live() {
+                super::live::validate_live_stream(stream)?;
+                return Ok(AndroidSourceSpec::Stream(stream.clone()));
+            }
             if stream.is_empty() {
                 return Err("media stream is empty".into());
             }
@@ -530,6 +537,7 @@ pub(crate) trait AndroidMediaHost {
     fn audio_focus(&self) -> AndroidAudioFocusState {
         AndroidAudioFocusState::Active
     }
+    fn sync_audio_tracks(&mut self, _c: &mut Control) {}
     fn take_frame(&mut self) -> Option<Result<(Self::Frame, Orient, f64), String>>;
     fn push_frame(&mut self, frame: Self::Frame, orient: Orient, frame_id: u64) -> Result<(), String>;
 }
@@ -622,6 +630,8 @@ pub(crate) fn run_android_turn(
     if !c.stage.ready() {
         return true;
     }
+
+    host.sync_audio_tracks(c);
 
     let mut frame_landed = None;
     if c.kind == Kind::Video && push_video && !host.seeking() {

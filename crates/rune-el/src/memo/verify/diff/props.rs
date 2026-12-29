@@ -78,6 +78,7 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
         instant_entrances,
         mount_whole,
         modal_exempt,
+        contents,
         option_as_alt,
         ime_purpose,
         window_drag_cold,
@@ -132,6 +133,7 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
         scroll_snap,
         scroll_physics,
         key_scroll,
+        focus_reveal,
         on_path,
         data,
         expanded_memo: _,
@@ -168,6 +170,7 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
     cmp_eq!(a.instant_entrances, instant_entrances, "instant_entrances");
     cmp_eq!(a.mount_whole, mount_whole, "mount_whole");
     cmp_eq!(a.modal_exempt, modal_exempt, "modal_exempt");
+    cmp_eq!(a.contents, contents, "contents");
     cmp_eq!(a.option_as_alt, option_as_alt, "option_as_alt");
     cmp_eq!(a.ime_purpose, ime_purpose, "ime_purpose");
     cmp_eq!(a.window_drag_cold, window_drag_cold, "window_drag_cold");
@@ -262,6 +265,7 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
     cmp_opt_box!(a.scroll_snap, scroll_snap, "scroll_snap");
     cmp_opt_presence!(a.scroll_physics, scroll_physics, "scroll_physics");
     cmp_opt_eq!(a.key_scroll, key_scroll, "key_scroll");
+    cmp_opt_eq!(a.focus_reveal, focus_reveal, "focus_reveal");
     cmp_opt_presence!(a.on_path, on_path, "on_path");
     if !crate::el::data::same_internal_el_data(&a.data, data) {
         return Some("data changed".to_owned());

@@ -26,6 +26,8 @@ impl<S: 'static> Default for SharedWindowQueue<S> {
     web_islands: Mutex<Vec<(WebIsland<S>, IslandHandle)>>,
     #[cfg(any(target_arch = "wasm32", test, feature = "test-hooks"))]
     island_updates: Mutex<std::collections::HashMap<u64, std::collections::VecDeque<Update<S>>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_window_updates: Mutex<Vec<std::sync::Weak<crate::window::handle::NativeWindow>>>,
 }
 
 impl<S: 'static> Default for Shared<S> {
@@ -39,6 +41,8 @@ impl<S: 'static> Default for Shared<S> {
             web_islands: Mutex::default(),
             #[cfg(any(target_arch = "wasm32", test, feature = "test-hooks"))]
             island_updates: Mutex::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_window_updates: Mutex::default(),
         }
     }
 }
@@ -252,12 +256,14 @@ impl<S: 'static> Shared<S> {
     #[inline(never)]
     #[doc(hidden)] pub fn close_host(&self) {
         self.core.close_host();
+        crate::app::io_source::remove_for_owner(self.core.id());
         let dropped_updates = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.updates));
         let dropped_islands = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_islands));
         #[cfg(any(target_arch = "wasm32", test, feature = "test-hooks"))]
         self.purge_all_island_updates();
-        #[cfg(not(target_arch = "wasm32"))]
         self.close_shared_windows();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.purge_pending_window_updates();
         drop((dropped_updates, dropped_islands));
     }
 
@@ -456,7 +462,6 @@ impl<S: 'static> Shared<S> {
         !self.updates.lock().unwrap().is_empty() || core_has_pending_payloads(&self.core)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub fn push_shared_window(
         &self,
         spec: crate::SharedWindowSpec<S>,
@@ -497,6 +502,34 @@ impl<S: 'static> Shared<S> {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[inline(never)]
+    pub(crate) fn track_pending_window_update(&self, native: &Arc<crate::window::handle::NativeWindow>) {
+        if self.core.is_closed() {
+            crate::window::handle::updates::purge_pending_for(native, self.core.id());
+            return;
+        }
+        let mut tracked = crate::sync::lock_unpoisoned(&self.pending_window_updates);
+        if self.core.is_closed() {
+            drop(tracked);
+            crate::window::handle::updates::purge_pending_for(native, self.core.id());
+            return;
+        }
+        tracked.retain(|w| w.strong_count() > 0);
+        tracked.push(Arc::downgrade(native));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(never)]
+    fn purge_pending_window_updates(&self) {
+        let tracked = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.pending_window_updates));
+        let caller_id = self.core.id();
+        for weak in tracked {
+            if let Some(native) = weak.upgrade() {
+                crate::window::handle::updates::purge_pending_for(&native, caller_id);
+            }
+        }
+    }
+
     #[inline(never)]
     #[doc(hidden)] pub fn close_shared_windows(&self) {
         let dropped = std::mem::replace(
@@ -616,7 +649,6 @@ fn core_has_pending_payloads(core: &SharedCore) -> bool {
         || core.has_shares()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cold]
 #[inline(never)]
 fn mark_shared_window_parent_closed(handle: &crate::WindowHandle) {
@@ -634,6 +666,7 @@ impl WindowRequests {
             || self.logical_position.is_some()
             || self.place.is_some()
             || self.app_hide.is_some()
+            || self.release_first_present
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -648,6 +681,10 @@ impl WindowRequests {
 impl SharedCore {
     #[doc(hidden)] pub fn set_app_hide(&self, req: crate::AppHideRequest) {
         self.request(|q| q.app_hide = Some((window_request_order(), req)));
+    }
+
+    #[doc(hidden)] pub fn release_first_present(&self) {
+        self.request(|q| q.release_first_present = true);
     }
 }
 

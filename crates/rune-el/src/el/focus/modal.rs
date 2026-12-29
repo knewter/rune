@@ -10,7 +10,9 @@ impl El {
     fn set_modal_inner(mut self, click_outside: bool, dismiss: Option<PressFn>) -> Self {
         rune_core::render_used::mark_layer_isolation(); self.handlers.modal = Some(ModalSpec {
             outside: click_outside,
+            escape: true,
             wheel_outside: false,
+            wheel_through: false,
             primary_repost: false,
             secondary_repost: None,
             scope: None,
@@ -184,6 +186,16 @@ impl El {
         if let Some(m) = self.modal_mut() { m.outside = enabled; }
         self
     }
+    /// Whether pressing `Escape` is intercepted by this modal to request dismissal (`true` by
+    /// default).
+    ///
+    /// When `false`, the modal keeps its focus trap, background isolation, and optional
+    /// outside-click dismissal while leaving `Escape` to fall through to window-level fallback
+    /// bindings and the app's `on_key` handler.
+    pub fn modal_escape_dismiss(mut self, enabled: bool) -> Self {
+        if let Some(m) = self.modal_mut() { m.escape = enabled; }
+        self
+    }
     /// Dismiss this modal on a non-momentum wheel event outside its scope and route that wheel
     /// to what lies beneath once the modal closes (as AppKit's `NSPopoverBehaviorTransient` and
     /// GTK's `GtkPopover` do).
@@ -204,7 +216,27 @@ impl El {
     ///     .modal_wheel_outside(true);
     /// ```
     pub fn modal_wheel_outside(mut self, enabled: bool) -> Self {
-        if let Some(m) = self.modal_mut() { m.wheel_outside = enabled; }
+        if let Some(m) = self.modal_mut() {
+            m.wheel_outside = enabled;
+            if enabled { m.wheel_through = false; }
+        }
+        self
+    }
+    /// Let a wheel or trackpad scroll (including momentum) outside this modal scroll what lies
+    /// beneath it while the modal stays open (`false` by default).
+    ///
+    /// Unlike [`El::modal_wheel_outside`], the modal does not dismiss, its dismiss callback does
+    /// not run, and it keeps focus and its focus trap. Wheels over the modal's own surface stay
+    /// inside the modal and never scroll content beneath it. Content behind an outer modal stays
+    /// blocked unless that modal also enables `modal_wheel_through`, and [`El::inert`] subtrees
+    /// stay blocked. Outside presses behave unchanged. Applies to [`El::modal`], [`El::modal_tx`],
+    /// and [`El::modal_trap`]; ignored on non-modals. Enabling this clears
+    /// [`El::modal_wheel_outside`] (and vice versa).
+    pub fn modal_wheel_through(mut self, enabled: bool) -> Self {
+        if let Some(m) = self.modal_mut() {
+            m.wheel_through = enabled;
+            if enabled { m.wheel_outside = false; }
+        }
         self
     }
     /// Whether a primary press outside this dismissible modal also reposts to what lies beneath

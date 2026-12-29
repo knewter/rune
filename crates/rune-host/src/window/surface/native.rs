@@ -37,6 +37,8 @@ use std::sync::Arc;
     /// Last opaque `NSWindow.backgroundColor` synced from `RuntimeCore::clear_color()`.
     #[doc(hidden)] pub background_color: crate::platform::macos::background::WindowBackgroundSync,
     #[doc(hidden)] pub panel: Option<crate::platform::macos::Panel>,
+    /// Configured in-process `transient_for` parent, attached on show and detached on hide/drop.
+    #[doc(hidden)] pub transient_parent: std::sync::Weak<crate::window::handle::NativeWindow>,
     /// `El::system_material` views behind the Metal layer.
     #[doc(hidden)] pub materials: crate::window::shell_hooks::MacosMaterials,
     /// Hosted `El::native_view` containers above the Metal layer.
@@ -48,6 +50,8 @@ use std::sync::Arc;
     #[doc(hidden)] pub help: crate::platform::macos::help::NativeHelp,
     /// Tracks whether a macOS cursor sync was deferred during `-[NSWindow inLiveResize]`.
     #[doc(hidden)] pub cursor_sync: crate::window::chrome::platform_sync::MacosCursorSync,
+    /// Preserves hover and any started press across same-app key-window blur until deactivation.
+    #[doc(hidden)] pub same_app_blur: crate::platform::macos::app_active::SameAppBlur,
     /// Redraws on full screen changes.
     #[doc(hidden)] pub full_screen: crate::window::chrome::mac::FullScreenWatch,
     /// Coalesced observer for screen-parameter and window-screen EDR headroom shifts.
@@ -203,6 +207,9 @@ impl Prime {
     /// the first alpha-format buffer is presented so wlroots recomputes visibility against the new
     /// translucent buffer instead of the previous opaque one (#12140).
     #[doc(hidden)] pub wayland_pending_transparent: bool,
+    /// Dynamic translucent alpha and cleared opaque region for `El::native_view_under` on opaque
+    /// Wayland `xdg_toplevel` windows.
+    #[doc(hidden)] pub wayland_under_alpha: super::under_alpha::WaylandUnderAlpha,
     /// Per-window Wayland `zxdg_imported_v2` / `xdg_dialog_v1` proxies, dropped strictly before
     /// the window's `xdg_toplevel` and `wl_surface`. Held for its `Drop` implementation.
     #[allow(dead_code)]

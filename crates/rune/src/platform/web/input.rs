@@ -214,17 +214,18 @@ pub(super) fn take_paste_content(event: &mut rune_json::Value) -> crate::Clipboa
 
 impl Running {
     /// Commits a synchronous zero-dt frame inside a DOM or window event handler, holding
-    /// [`Self::clock`] at commit completion when the event starts motion from rest so the next
-    /// `rAF` does not charge the prior idle or press-hold gap to newly started animations.
+    /// [`Self::clock`] when motion starts from rest or recording newly started tracks when other
+    /// motion is already running so the next `rAF` does not charge the prior gap to them.
     pub(super) fn commit_event_frame(&mut self) {
         let was_animating = self.app.rt().animating || self.app.compositor_animating();
-        let app = &mut *self.app;
         web_math::present::commit_web_event_frame(
             &mut self.clock,
+            &mut *self.app,
             was_animating,
-            || {
+            |app| {
                 app.frame(0.0);
-                app.rt().animating || app.compositor_animating()
+                let now_animating = app.rt().animating || app.compositor_animating();
+                (now_animating, app.rt())
             },
             crate::time::Instant::now,
         );
@@ -308,9 +309,15 @@ impl Bridge {
                 let redraw = {
                     let Ok(mut running) = running.try_borrow_mut() else { return false };
                     running.as_mut().is_some_and(|r| {
-                        super::frame::run_with_island_recovery(r, &window, crate::PanicPhase::Handler, |r| {
+                        let redraw = super::frame::run_with_island_recovery(r, &window, crate::PanicPhase::Handler, |r| {
                             r.input_event(&mut event, &window)
-                        }) == Some(true)
+                        }) == Some(true);
+                        if !r.app.rt().host.pending_shared_windows.is_empty()
+                            || r.app.rt().host.pending_focus_window.is_some()
+                        {
+                            r.proxy.send_event(super::Wake::Islands).ok();
+                        }
+                        redraw
                     })
                 };
                 if redraw {

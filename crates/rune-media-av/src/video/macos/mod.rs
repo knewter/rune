@@ -2,6 +2,8 @@
 //! posters and headless frames, and a bare AVPlayer for audio.
 
 mod asset;
+mod audio_tracks;
+mod compose;
 mod park;
 #[cfg(target_os = "macos")]
 mod pip;
@@ -135,6 +137,9 @@ pub(super) struct Player {
     pub(super) objects: Option<Objects>,
     /// Video: how its buffers turn upright (they ignore the track's `preferredTransform`).
     pub(super) orient: Orient,
+    /// Video: non-empty presentation time ranges `[start, end)` of the first video track, used to
+    /// detect audio-only gaps while the surface has not shown a picture yet.
+    pub(super) picture_ranges: Vec<(f64, f64)>,
     /// Exact `CMTime` of the last picture delivered by `AVPlayerItemVideoOutput`, preserved
     /// without an `f64` round-trip so snapping to the frame start cannot round into a neighbour.
     pub(super) shown_cm: Option<CMTime>,
@@ -170,6 +175,10 @@ pub(super) struct Player {
     pub(super) looper_failed: bool,
     /// Latched when `AVPlayerLooper` advances across a loop seam; drained by `Port::take_loop_wrap`.
     pub(super) loop_wrapped: bool,
+    /// Whether audio tracks have been read from the ready `AVPlayerItem`.
+    pub(super) audio_tracks_read: bool,
+    /// Last `AudioTrackState::request_gen` applied to this player.
+    pub(super) applied_audio_track_gen: u64,
 }
 
 /// Active (or draining-after-disable) `AVPlayerLooper` and its per-replica video outputs.
@@ -193,6 +202,8 @@ pub(super) struct Objects {
     pub(super) item: Retained<AVPlayerItem>,
     /// None for audio.
     pub(super) output: Option<Retained<AVPlayerItemVideoOutput>>,
+    /// Whether attached video outputs request `32BGRA` to preserve a track's alpha channel.
+    pub(super) has_alpha: bool,
     /// Gapless native looper when `set_looping(true)` is active (or draining after disable).
     pub(super) looper: Option<LooperState>,
     /// `NSNotificationCenter` token for `AVPlayerItemDidPlayToEndTimeNotification`, removed on drop.
@@ -200,7 +211,7 @@ pub(super) struct Objects {
     /// Set when `item` posts `AVPlayerItemDidPlayToEndTimeNotification`; cleared on seek/start.
     pub(super) ended: Arc<AtomicBool>,
     /// Keeps an in-memory stream's loader delegate alive while the item can still load.
-    pub(super) _stream: Option<stream::StreamHandle>,
+    pub(super) _stream: Vec<stream::StreamHandle>,
     /// Shared refcounted iOS `AVAudioSessionCategoryPlayback` lease held by `Player::audio`.
     #[cfg(target_os = "ios")]
     pub(super) _ios_session: Option<crate::audio::ios::IosSessionLease>,
@@ -212,6 +223,7 @@ impl Player {
         Self {
             objects: Some(objects),
             orient: Orient::UP,
+            picture_ranges: Vec::new(),
             shown_cm: None,
             suppress_cm: None,
             is_local,
@@ -227,6 +239,8 @@ impl Player {
             want_looping: false,
             looper_failed: false,
             loop_wrapped: false,
+            audio_tracks_read: false,
+            applied_audio_track_gen: 0,
         }
     }
 }
@@ -235,6 +249,9 @@ impl Drop for Player {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
         let Some(objects) = self.objects.take() else { return };
+        for stream in &objects._stream {
+            stream.cancel();
+        }
         if MainThreadMarker::new().is_some() {
             port::release_objects(objects);
             return;
@@ -260,6 +277,16 @@ static AUDIO_BUSY: AtomicBool = AtomicBool::new(false);
 static TICKING: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn created(shared: &Arc<Shared>) {
+    if let Some(audio) = &shared.audio {
+        if let Some(e) = compose::validate_paired(&shared.source, &audio.source) {
+            lock(&shared.ctl).fail(e);
+        }
+        return;
+    }
+    if shared.source.is_live() && !shared.source.is_live_segments() {
+        lock(&shared.ctl).fail(stream::LIVE_UNSUPPORTED_ERROR.to_owned());
+        return;
+    }
     if let Some(e) = asset::unsupported_format(&shared.source, shared.kind) {
         lock(&shared.ctl).fail(e);
         return;
@@ -586,8 +613,20 @@ fn finish(
         Turn::Finished => {
             let seek_from_play = native.player.as_ref().is_some_and(|p| p.last_seek_from_play);
             let (active, should_park) = (c.active(), park::evictable_with(&c, seek_from_play, native.pip.phase(), now));
+            let need_chapters = c.opened() && !c.chapters_loaded && !c.failed();
+            let need_streams = c.opened() && !c.video_streams_loaded && !c.failed();
+            let poster_req = asked.map(|(at, attempt)| (at, attempt, native.posters.clone(), native.decoded.clone()));
             drop(c);
             drop(native);
+            if need_chapters {
+                super::chapters::spawn_if_needed(shared);
+            }
+            if need_streams {
+                super::stream_info::spawn_if_needed(shared);
+            }
+            if let Some((at, attempt, posters, decoded)) = poster_req {
+                request_poster(shared, &posters, &decoded, at, attempt);
+            }
             if should_park { park::park(shared) } else { park::unpark(shared) }
             active
         }

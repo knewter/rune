@@ -269,13 +269,15 @@ impl BackdropBlurDrawFxExt for crate::Renderer {
         }
         blur.shared_now = shared_key.map(|key| (key, kept.is_some()));
         blur.shared_plan = kept.or(union);
-        let mut groups = plan::plan_batches(
+        let element_bounds_only = layers.backdrop_blur_batching.uses_element_bounds(layers.mobile_tbdr);
+        let mut groups = plan::plan_batches_with_bounds(
             &inputs,
             instances,
             &surface_positions,
             allow_batching,
             max_dim,
             max_area,
+            element_bounds_only,
             |begin| layers.layer_step_at(begin),
         );
         // The shared tile is kept from frame to frame, so no other batch may blur over it. Every

@@ -13,6 +13,7 @@
 
 pub mod atlas;
 pub mod backdrop_math;
+mod blend_draw;
 mod bounds;
 pub mod dither;
 pub mod effects_pod;
@@ -43,6 +44,7 @@ pub use backdrop_math::{
     gap_touches_region, jimenez_down13, level_scissor, levels, plan_effect_backdrop_batches,
     plan_region, rects_overlap, slot_scissor, slot_unclipped_rect_px, summarize_gap,
 };
+pub use blend_draw::{push_blended_draw, push_blended_draw_in_clip};
 pub use bounds::{
     LAYER_AFFINE_PARAM, LayerTransform, affine_bounds, invert_affine_2x3, turned_bounds,
     unturn_point_2x3,
@@ -81,7 +83,8 @@ pub use paint_shader::{
 pub use place::Points;
 pub use render_effect::{
     BLUR_DOWNSAMPLE_SIGMA, BLUR_SIGMA_SCALE, BlurKernel, BlurPlan, BlurStyle,
-    MAX_BLUR_DOWNSAMPLE_STEPS, MAX_BLUR_KERNEL_RADIUS, MAX_BLUR_KERNEL_TAPS,
+    LAYER_RENDER_EFFECT_PARAM, LayerRenderEffectDraw, MAX_BLUR_DOWNSAMPLE_STEPS,
+    MAX_BLUR_KERNEL_RADIUS, MAX_BLUR_KERNEL_TAPS,
     MAX_RENDER_EFFECT_SIGMA, RenderEffect, RenderEffectChain, blur_premul_f32, blur_support_radius,
     plan_blur, radius_to_sigma, sanitize_effect_sigma, sigma_to_radius,
 };

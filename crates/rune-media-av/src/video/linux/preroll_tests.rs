@@ -456,3 +456,180 @@ fn drain_bus_bounded_caps_batch_and_yields_on_deadline_or_stop() {
     );
     assert_eq!((term_count, term), (1, Some(Err("err"))));
 }
+
+#[test]
+fn seek_retry_arms_once_and_respects_playing_empty_preroll_and_clear() {
+    use super::lifecycle::SeekRetry;
+
+    let mut retry = SeekRetry::<u32>::default();
+    assert_eq!(retry.take_on_eos(), None);
+    assert_eq!(retry.take_on_empty_preroll(false), None);
+
+    // Non-video or already-retried seeks stay idle.
+    retry.arm(10, false);
+    assert_eq!(retry.take_on_eos(), None);
+
+    // Empty preroll while playing keeps the retry armed for a later EOS; paused consumes it once.
+    retry.arm(42, true);
+    assert_eq!(retry.take_on_empty_preroll(true), None);
+    assert_eq!(retry.take_on_empty_preroll(false), Some(42));
+    assert_eq!(retry.take_on_empty_preroll(false), None);
+    assert_eq!(retry.take_on_eos(), None);
+
+    // EOS before any frame consumes the armed seek once.
+    retry.arm(99, true);
+    assert_eq!(retry.take_on_eos(), Some(99));
+    assert_eq!(retry.take_on_eos(), None);
+
+    // Frame arrival or fatal error clears the armed seek.
+    retry.arm(7, true);
+    retry.clear();
+    assert_eq!(retry.take_on_eos(), None);
+}
+
+#[test]
+fn seek_preroll_with_retry_repeats_seek_once_only_when_first_preroll_is_empty() {
+    use super::lifecycle::seek_preroll_with_retry;
+
+    // Immediate hit performs a single seek.
+    let mut seeks = 0usize;
+    let res = seek_preroll_with_retry(
+        || {
+            seeks += 1;
+            Ok(())
+        },
+        || Some("frame-1"),
+    );
+    assert_eq!(res, Ok(Some("frame-1")));
+    assert_eq!(seeks, 1);
+
+    // Empty first preroll retries once and returns the second sample.
+    let mut seeks = 0usize;
+    let mut pulls = 0usize;
+    let res = seek_preroll_with_retry(
+        || {
+            seeks += 1;
+            Ok(())
+        },
+        || {
+            pulls += 1;
+            (pulls == 2).then_some("frame-2")
+        },
+    );
+    assert_eq!(res, Ok(Some("frame-2")));
+    assert_eq!((seeks, pulls), (2, 2));
+
+    // Two empty prerolls stop after the single retry.
+    let mut seeks = 0usize;
+    let res = seek_preroll_with_retry::<&str>(
+        || {
+            seeks += 1;
+            Ok(())
+        },
+        || None,
+    );
+    assert_eq!(res, Ok(None));
+    assert_eq!(seeks, 2);
+
+    // Seek error stops immediately without pulling or retrying.
+    let mut pulls = 0usize;
+    let res = seek_preroll_with_retry::<&str>(
+        || Err("seek failed".into()),
+        || {
+            pulls += 1;
+            None
+        },
+    );
+    assert_eq!(res, Err("seek failed".into()));
+    assert_eq!(pulls, 0);
+}
+
+#[test]
+fn drive_still_scan_drains_queued_samples_after_eos_and_stops_on_error_or_future_frame() {
+    use super::lifecycle::{StillScanEvent, drive_still_scan};
+    use std::collections::VecDeque;
+
+    // EOS queued on the bus must not drop already-queued appsink samples; pulls switch to 0 ns.
+    let mut bus = VecDeque::from([StillScanEvent::Other, StillScanEvent::Eos]);
+    let mut frames = VecDeque::from([(0.2, "f1"), (0.4, "f2")]);
+    let mut timeouts = Vec::new();
+    let mut current = Some((0.0, "f0"));
+    let mut next = None;
+    let res = drive_still_scan(
+        16,
+        0.5,
+        250_000_000,
+        &mut current,
+        &mut next,
+        || bus.pop_front(),
+        |timeout_ns| {
+            timeouts.push(timeout_ns);
+            Ok(frames.pop_front())
+        },
+    );
+    assert_eq!(res, Ok(()));
+    assert_eq!(current, Some((0.4, "f2")));
+    assert_eq!(next, None);
+    assert_eq!(timeouts, vec![0, 0, 0]);
+
+    // A queued frame past max_time is stashed in `next` even after EOS.
+    let mut bus = VecDeque::from([StillScanEvent::Eos]);
+    let mut frames = VecDeque::from([(0.2, "f1"), (0.6, "f2"), (0.8, "f3")]);
+    let mut current = Some((0.0, "f0"));
+    let mut next = None;
+    let res = drive_still_scan(
+        16,
+        0.5,
+        250_000_000,
+        &mut current,
+        &mut next,
+        || bus.pop_front(),
+        |_| Ok(frames.pop_front()),
+    );
+    assert_eq!(res, Ok(()));
+    assert_eq!(current, Some((0.2, "f1")));
+    assert_eq!(next, Some((0.6, "f2")));
+    assert_eq!(frames.len(), 1);
+
+    // Without EOS, pulls use the configured timeout and respect max_scan.
+    let mut timeouts = Vec::new();
+    let mut current = Some((0.0, 0usize));
+    let mut next = None;
+    let mut idx = 0usize;
+    let res = drive_still_scan(
+        3,
+        10.0,
+        250_000_000,
+        &mut current,
+        &mut next,
+        || None,
+        |timeout_ns| {
+            timeouts.push(timeout_ns);
+            idx += 1;
+            Ok(Some((idx as f64 * 0.25, idx)))
+        },
+    );
+    assert_eq!(res, Ok(()));
+    assert_eq!(current, Some((0.75, 3)));
+    assert_eq!(timeouts, vec![250_000_000; 3]);
+
+    // Bus error aborts immediately without pulling.
+    let mut bus = VecDeque::from([StillScanEvent::Error("decode failed".into())]);
+    let mut pulled = false;
+    let mut current: Option<(f64, &str)> = None;
+    let mut next = None;
+    let res = drive_still_scan(
+        16,
+        1.0,
+        250_000_000,
+        &mut current,
+        &mut next,
+        || bus.pop_front(),
+        |_| {
+            pulled = true;
+            Ok(None)
+        },
+    );
+    assert_eq!(res, Err("decode failed".into()));
+    assert!(!pulled);
+}

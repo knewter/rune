@@ -125,6 +125,7 @@ impl RuntimeCore {
             lazy_pua_fonts,
             max_native_materials,
             blur_policy,
+            backdrop_blur_batching,
             virtual_row_cold_budget,
             wheel_glide,
             wheel_curve,
@@ -133,6 +134,7 @@ impl RuntimeCore {
             scroll_physics,
             web_trackpad_bounce,
             key_scroll,
+            focus_reveal,
             test_id_attribute,
             phone_touch,
             dev_stats,
@@ -173,6 +175,7 @@ impl RuntimeCore {
         }
         self.set_max_native_materials(max_native_materials);
         self.set_blur_policy(blur_policy);
+        self.set_backdrop_blur_batching(backdrop_blur_batching);
         self.set_virtual_row_cold_budget(virtual_row_cold_budget.0, virtual_row_cold_budget.1);
         self.set_wheel_glide(wheel_glide);
         self.set_wheel_curve(wheel_curve);
@@ -186,6 +189,7 @@ impl RuntimeCore {
         self.set_scroll_physics(scroll_physics);
         self.scroll.web_wheel_phase.set_requested(web_trackpad_bounce);
         self.set_key_scroll(key_scroll);
+        self.set_focus_reveal(focus_reveal);
         self.host.test_id_attribute = test_id_attribute;
         self.host.set_app_stats(dev_stats);
         if let Some(setup) = scene_setup {

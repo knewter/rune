@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod redirect;
 #[doc(hidden)] pub mod space;
 #[doc(hidden)] pub mod step_in;
 #[doc(hidden)] pub mod tab;
@@ -273,57 +274,11 @@ impl RuntimeCore {
         true
     }
 
-    /// Whether `cb_tx` asks to scroll (or halt) any ancestor scroll viewport of `target`.
-    pub(crate) fn scroll_overrides_target(&self, cb_tx: &Tx, target: usize) -> bool {
-        let Some(cold) = cb_tx.cold() else { return false };
-        if !cold.scrolls() { return false; }
-        let hits_ancestor_viewport = |selector: &str| {
-            let mut up = self.tree.parent_of(target);
-            while let Some(s) = up {
-                if self.tree.node(s).scroll.is_some() && self.tree.node(s).named(selector) {
-                    return true;
-                }
-                up = self.tree.parent_of(s);
-            }
-            self.tree.walk_present()
-                .find(|&i| self.tree.node(i).named(selector) && !self.subtree_exiting(i))
-                .and_then(|i| {
-                    std::iter::successors(Some(i), |&p| self.tree.parent_of(p))
-                        .find(|&p| self.tree.node(p).scroll.is_some())
-                })
-                .is_some_and(|v| path_inside(&self.tree, target, v))
-        };
-        let reveal_hits_ancestor = |r: &crate::runtime::ScrollReveal| {
-            if let Some(scope) = r.scope.as_deref()
-                && !std::iter::successors(Some(target), |&p| self.tree.parent_of(p))
-                    .any(|p| self.tree.node(p).named(scope))
-            {
-                return false;
-            }
-            if let Some(i) = self.tree.walk_present()
-                .find(|&i| self.tree.node(i).named(&r.key) && !self.subtree_exiting(i))
-            {
-                return std::iter::successors(Some(i), |&p| self.tree.parent_of(p))
-                    .find(|&p| self.tree.node(p).scroll.is_some())
-                    .is_some_and(|v| path_inside(&self.tree, target, v));
-            }
-            // Unmounted virtual row key: treat as targeting `target`'s viewport (already
-            // narrowed by `r.scope` above when specified).
-            std::iter::successors(self.tree.parent_of(target), |&p| self.tree.parent_of(p))
-                .any(|p| self.tree.node(p).scroll.is_some())
-        };
-        cold.scroll_offsets.iter().any(|r| hits_ancestor_viewport(&r.key))
-            || cold.scroll_flings.iter().any(|(k, ..)| hits_ancestor_viewport(k))
-            || cold.scroll_bottom.iter().any(|(k, _)| hits_ancestor_viewport(k))
-            || cold.scroll_pages.iter().any(|(k, ..)| hits_ancestor_viewport(k))
-            || cold.scroll_stops.iter().any(|k| hits_ancestor_viewport(k))
-            || cold.scroll_to.iter().any(reveal_hits_ancestor)
-    }
-
     /// Focuses element `target`, and scrolls it into view unless it reveals its own caret
     /// ([`El::reveal_caret_on_focus`]) or an `on_focus_change` / `on_focus_within_change` handler
     /// redirects focus (`Tx::focus*`, `Tx::blur`, `Tx::return_focus`,
-    /// `Tx::restore_menu_return_focus`) or scrolls `target`'s viewport. Callback requests merge
+    /// `Tx::restore_menu_return_focus`); a handler scroll on an ancestor viewport suppresses only
+    /// that viewport on the axis it scrolls. Callback requests merge
     /// into `tx` so overrides take effect in the same frame, as Tab, F6 and arrow keys move focus.
     #[doc(hidden)] pub fn focus_and_reveal(&mut self, app: &mut dyn AppDriver, target: usize, tx: &mut Tx) {
         self.focus_and_reveal_inner(app, target, true, link_focus::LinkFocusEntry::None, tx);
@@ -346,39 +301,8 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn focus_and_reveal_inner(&mut self, app: &mut dyn AppDriver, target: usize, ring: bool, link_entry: link_focus::LinkFocusEntry, tx: &mut Tx) -> (bool, bool) {
-        let path = self.tree.node(target).path.clone();
-        let key = self.tree.node(target).key.clone();
-        let reveal_caret = self.tree.node(target).input.as_ref().is_some_and(|i| i.reveal_caret_on_focus);
-        let (changed, cb_changed, cb_tx) = self.set_focus_collecting_with_links(app, Some(path.to_string()), ring, true, link_entry);
-        if let Some(mut cb_tx) = cb_tx {
-            let cb_asked_focus = cb_tx.blur
-                || cb_tx.cold().is_some_and(|c| {
-                    c.focus_to.is_some()
-                        || matches!(c.menu_return_focus, Some(crate::el::MenuReturnFocusOp::Restore))
-                });
-            let prev_req = self.kbd.focus_request.clone();
-            self.latch_requests(app, &mut cb_tx);
-            self.schedule_tx_wakes(&mut cb_tx);
-            let redirected = (cb_asked_focus || self.kbd.focus_request != prev_req)
-                && match &self.kbd.focus_request {
-                    Some(focus_machine::FocusRequest::Blur | focus_machine::FocusRequest::StepIn { .. }) => true,
-                    Some(focus_machine::FocusRequest::Focus(scope, to, _, ask)) => {
-                        let out_of_scope = scope.as_deref().is_some_and(|s| {
-                            s.is_empty() || !self.tree.get_node(target).and_then(|n| n.parent()).is_some_and(|p| super::focus_scope_matches(&self.tree.node(p).path, s, *ask))
-                        });
-                        out_of_scope || (to != &path && key.as_deref() != Some(to.as_str()))
-                    }
-                    None => false,
-                };
-            let scrolled_viewport = self.scroll_overrides_target(&cb_tx, target);
-            if !reveal_caret && !redirected && !scrolled_viewport {
-                tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::for_focus(None, path.to_string()));
-            }
-            merge(tx, cb_tx);
-        } else if !reveal_caret {
-            tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::for_focus(None, path.to_string()));
-        }
-        (changed, cb_changed)
+        let hop = redirect::FocusHop { reveal: true, may_redirect: true };
+        self.focus_and_reveal_hop(app, target, ring, link_entry, hop, tx)
     }
 
     /// Preferred initial focus target inside landmark `mark` when F6 enters it with no live
@@ -667,8 +591,8 @@ impl RuntimeCore {
             // A row the user cannot see highlighted (the pointer left it) chooses nothing.
             if self.tree.node(i).focus.highlight.is_some() && !shown { self.kbd.focus.step(focus_machine::FocusEvent::Pointed); tx.local_only = true; return Local; }
             if repeat { tx.local_only = true; return Local; }
-            if space && self.space_activates_on_release(i) {
-                return self.arm_space(app, i, tx);
+            if let Some(outcome) = self.try_arm_activation_key(app, i, space, tx) {
+                return outcome;
             }
             if tx.with_physical_key(physical_key, |tx| self.link_key(app, i, tx)) {
                 if self.is_node_local_only(i) { tx.local_only = true; }

@@ -29,7 +29,7 @@ const BOUNDS_EPS: f32 = 1e-4;
     n.cold
         .get()
         .and_then(|c| c.rare.get())
-        .is_some_and(|r| r.above.is_some() || r.span_y_of.is_some() || r.aspect_fit.is_some())
+        .is_some_and(|r| r.above.is_some() || r.span_y_of.is_some() || r.aspect_fit.is_some() || r.contents)
 }
 
 #[inline]
@@ -329,6 +329,7 @@ impl RuntimeCore {
             | (u32::from(self.host.window_backdrop_supported) << 25)
             | (u32::from(self.pointer_mode().to_u8()) << 26)
             | (u32::from(self.host.titlebar.insets.translucent) << 29)
+            | (u32::from(self.host.native_view_under_supported) << 30)
             | (u32::from(self.host.has_native_menubar) << 31);
         let chrome = [
             (self.host.titlebar_inset / self.host.zoom.k).to_bits(),

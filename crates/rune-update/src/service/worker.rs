@@ -9,13 +9,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rune_core::Waker;
-use rune_core::time::{Instant, now};
+use rune_core::time::{Instant, SystemTime, now, system_now};
 
 use crate::feed::{ChannelSwitch, Feed};
 use crate::hooks::UpdateHooks;
 use crate::machine::{Attempt, Event, Target, View};
 use crate::platform::{Platform, StageStep};
-use crate::store::{ApplyFailureKind, FailedApply, StoreData, UpdateStore};
+use crate::store::{ApplyFailureKind, FailedApply, QuietState, StoreData, UpdateStore};
 
 /// Caller ticket returned by [`super::UpdaterService::check`] and [`super::UpdaterService::install`].
 pub type Ticket = u64;
@@ -34,9 +34,23 @@ pub enum QuitDecision {
     Deferred,
 }
 
+/// What initiated an install awaiting quit consent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallOrigin {
+    /// Triggered explicitly by a caller via [`super::UpdaterService::install`].
+    Manual,
+    /// Triggered automatically by `auto_install_on_ready` or `Platform::auto_install`.
+    Automatic,
+}
+
 /// Host callback wired to `AppHandle::request_quit_then(QuitReason::Update, ...)` when the
 /// updater machine emits [`crate::machine::Effect::AskQuit`].
 pub type QuitRequester = Arc<dyn Fn(Attempt, Box<dyn FnOnce(QuitDecision) + Send>) + Send + Sync>;
+
+/// Like [`QuitRequester`], also reporting whether the install was triggered manually or
+/// automatically so hosts can handle the two differently when a user becomes active.
+pub type QuitRequesterWithOrigin =
+    Arc<dyn Fn(Attempt, InstallOrigin, Box<dyn FnOnce(QuitDecision) + Send>) + Send + Sync>;
 
 /// Staging progress published from the background worker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +75,8 @@ pub struct Snapshot {
     pub staging: Option<String>,
     pub version: String,
     pub channel: String,
+    /// Active post-update quiet-period deadline when `UpdaterConfig::quiet_after_update` is set.
+    pub quiet_until: Option<SystemTime>,
 }
 
 /// Settled answer for a caller [`Ticket`].
@@ -93,25 +109,31 @@ pub(super) enum Job {
         switch: ChannelSwitch,
         feed: Option<Arc<dyn Feed>>,
     },
-    Stage(Attempt),
-    Install(Attempt, Option<String>, Option<u64>),
+    Stage(Attempt, Option<String>),
+    Install(Attempt, Option<String>, Option<u64>, Option<Vec<u8>>),
     External(Attempt, String),
     PersistReady(String),
     PersistClear,
+    PersistQuiet(QuietState),
+}
+
+pub(super) struct StartedPayload {
+    pub(super) platform: Arc<dyn Platform>,
+    pub(super) event: Event,
+    pub(super) failed_apply: Option<FailedApply>,
+    pub(super) staged_digest: Option<String>,
+    pub(super) quiet_state: Option<QuietState>,
 }
 
 pub(super) enum Message {
-    Started(
-        Arc<dyn Platform>,
-        Event,
-        Option<FailedApply>,
-        Option<String>,
-    ),
+    Started(Box<StartedPayload>),
     CandidateDigest(Attempt, String, Option<String>),
     StagedDigest(Attempt, Option<String>),
     ChannelSwitchFailed(Attempt, String, String),
     FailedApply(Option<FailedApply>),
     Tick,
+    ReadyTick,
+    QuietExpired,
     Event(Event),
 }
 
@@ -170,6 +192,28 @@ fn schedule_tick(target: TickTarget, delay: Duration) {
     .ok();
 }
 
+pub(super) fn schedule_ready_tick(
+    messages: Sender<Message>,
+    wakers: Arc<Mutex<Vec<Waker>>>,
+    stopped: Arc<AtomicBool>,
+    seq_cell: Arc<AtomicU64>,
+    seq: u64,
+    delay: Duration,
+) {
+    if stopped.load(Ordering::Acquire) || delay.is_zero() {
+        return;
+    }
+    rune_core::task::spawn_after("rune-updater-ready-tick", delay, move || {
+        if stopped.load(Ordering::Acquire) || seq_cell.load(Ordering::Acquire) != seq {
+            return;
+        }
+        if messages.send(Message::ReadyTick).is_ok() {
+            wake_all(&wakers);
+        }
+    })
+    .ok();
+}
+
 pub(super) struct Worker {
     pub(super) messages: Sender<Message>,
     pub(super) wakers: Arc<Mutex<Vec<Waker>>>,
@@ -181,6 +225,8 @@ pub(super) struct Worker {
     pub(super) hooks: Arc<dyn UpdateHooks>,
     pub(super) initial_delay: Duration,
     pub(super) check_interval: Duration,
+    pub(super) download_recheck_interval: Option<Duration>,
+    pub(super) quiet_after_update: Option<Duration>,
 }
 
 impl Worker {
@@ -273,6 +319,12 @@ impl Worker {
                 }
                 return ControlFlow::Continue(());
             }
+            Job::PersistQuiet(state) => {
+                if let Err(err) = self.store.write_quiet_state(&state) {
+                    eprintln!("updater: failed to persist quiet state: {err}");
+                }
+                return ControlFlow::Continue(());
+            }
             _ if self.is_stopped() => return ControlFlow::Continue(()),
             _ => {}
         }
@@ -293,21 +345,33 @@ impl Worker {
                         .map(|f| (f.version.as_str(), f.digest.as_deref(), f.kind)),
                     last_failure.is_some(),
                 );
+                let quiet_state = self.quiet_after_update.and_then(|duration| {
+                    super::quiet::init_quiet_state(
+                        self.store.as_ref(),
+                        platform.version(),
+                        loaded_snapshot
+                            .as_ref()
+                            .and_then(|d| d.installed_release.as_ref()),
+                        duration,
+                        system_now(),
+                    )
+                });
                 let persisted = loaded_snapshot
                     .and_then(|d| d.ready_version)
                     .filter(|v| !v.is_empty());
                 let initial_staged_digest =
                     persisted.as_ref().and_then(|_| platform.staged_digest());
-                if !self.send(Message::Started(
-                    platform.clone(),
-                    Event::Started {
+                if !self.send(Message::Started(Box::new(StartedPayload {
+                    platform: platform.clone(),
+                    event: Event::Started {
                         current: platform.version().to_owned(),
                         persisted,
                         external: platform.external(),
                     },
                     failed_apply,
-                    initial_staged_digest,
-                )) {
+                    staged_digest: initial_staged_digest,
+                    quiet_state,
+                }))) {
                     return ControlFlow::Break(());
                 }
                 if let Some(failure) = last_failure
@@ -358,18 +422,34 @@ impl Worker {
                     ControlFlow::Break(())
                 }
             }
-            Job::Stage(a) => {
+            Job::Stage(a, staging_version) => {
                 if self.is_cancelled(a) {
                     return ControlFlow::Continue(());
                 }
                 let Some(platform) = slot.as_ref() else {
                     return ControlFlow::Break(());
                 };
+                let recheck = match (self.download_recheck_interval, staging_version) {
+                    (Some(interval), Some(version)) => super::recheck::spawn_recheck(
+                        Arc::clone(platform),
+                        Arc::clone(&self.store),
+                        Arc::clone(&self.stopped),
+                        Arc::clone(&self.cancelled_before),
+                        a,
+                        version,
+                        interval,
+                    ),
+                    _ => None,
+                };
                 let stage_res = platform.stage(&|step, done, total| {
+                    if let Some(ref guard) = recheck {
+                        guard.set_downloading(step.downloads());
+                    }
                     if !self.is_cancelled(a) {
                         self.staged(step, done, total);
                     }
                 });
+                let superseded = recheck.and_then(super::recheck::RecheckGuard::finish);
                 if self.is_cancelled(a) {
                     return ControlFlow::Continue(());
                 }
@@ -377,6 +457,13 @@ impl Worker {
                     Ok(()) => {
                         let _ = self.send(Message::StagedDigest(a, platform.staged_digest()));
                         Event::StageSucceeded(a)
+                    }
+                    Err(_) if superseded.is_some() => {
+                        let Some((newer, digest)) = superseded else {
+                            return ControlFlow::Continue(());
+                        };
+                        let _ = self.send(Message::CandidateDigest(a, newer.clone(), digest));
+                        Event::StageSuperseded(a, newer)
                     }
                     Err(e) => match platform
                         .fallback_download_url()
@@ -397,13 +484,17 @@ impl Worker {
                     ControlFlow::Break(())
                 }
             }
-            Job::Install(a, target_version, click_epoch_us) => {
+            Job::Install(a, target_version, click_epoch_us, handover_state) => {
                 let Some(platform) = slot.as_ref() else {
                     return ControlFlow::Break(());
                 };
                 let staged_dig = platform.staged_digest();
                 let pending = platform.pending_version_digest();
-                let event = match platform.install_with_click_epoch_us(click_epoch_us) {
+                let install_res = match handover_state.as_deref() {
+                    Some(state) => platform.install_handover(state, click_epoch_us),
+                    None => platform.install_with_click_epoch_us(click_epoch_us),
+                };
+                let event = match install_res {
                     Ok(()) => Event::RestartSucceeded(a),
                     Err(e) => {
                         let classified = platform.peek_last_apply_failure();
@@ -540,7 +631,9 @@ impl Worker {
                     ControlFlow::Break(())
                 }
             }
-            Job::PersistReady(_) | Job::PersistClear => ControlFlow::Continue(()),
+            Job::PersistReady(_) | Job::PersistClear | Job::PersistQuiet(_) => {
+                ControlFlow::Continue(())
+            }
         }
     }
 

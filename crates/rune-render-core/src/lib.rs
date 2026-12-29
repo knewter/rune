@@ -366,6 +366,7 @@ pub use instance::{
     LAYER_FADE_STOPS_PARAM, STOP_FADE_BIAS, affine_bounds, effect_mark, end_layer, f16_bits_to_f32, homography_bounds_f64,
     homography_jacobian_2x2, invert_affine_2x3, invert_homography_3x3, layer_mip_level_count, mul_homography_3x3,
     pack_clip_radii, pack_fade, pack_u64_f32, perspective_approx_affine, perspective_bounds,
+    push_blended_draw, push_blended_draw_in_clip,
     shader_consts, unpack_clip_radii, unpack_fade, unpack_u64_f32, unturn_point_2x3,
     unturn_point_3x3, word,
 };
@@ -376,6 +377,7 @@ pub use instance::PaintSurfaceDraw;
 #[cfg(all(feature = "media", any(target_os = "windows", test, feature = "test-hooks")))]
 pub use layers::isolated_surfaces;
 pub use layers::drop_shadow::{DropShadowEntry, LAYER_DROP_SHADOW_PARAM, LayerDropShadowDraw, MAX_DROP_SHADOWS};
+pub use rune_paint::{LAYER_RENDER_EFFECT_PARAM, LayerRenderEffectDraw};
 pub use layers::mask::{LAYER_MASK_PARAM, LayerMaskDraw, MAX_MASK_STOPS};
 pub use layers::motion_blur::{LAYER_MOTION_BLUR_PARAM, LayerMotionBlurDraw, MAX_MOTION_BLUR_RADIUS};
 pub use layers::scroll_fade_blur::{LAYER_SCROLL_FADE_BLUR_PARAM, LayerScrollFadeBlurDraw, MIN_SCROLL_FADE_BLUR_PX, ScrollFadeBlurEdge, ScrollFadeExemptRange};
@@ -397,7 +399,7 @@ pub use pipelines::vulkan_cache::{
     set_android_vulkan_cache_dir, validate_cache_dir as validate_vulkan_cache_dir,
 };
 pub use pipelines::{choose_pipeline_cache, pipeline_cache_enabled};
-pub use renderer_kind::{BlurPolicy, RenderTier, RendererKind};
+pub use renderer_kind::{BackdropBlurBatching, BlurPolicy, RenderTier, RendererKind};
 pub use residency::{
     GpuResourceBytes, GpuResourceClass, GpuResourceKind, GpuResourceUsage, LedgerSummary,
     MemoryDomain, OwnerResidency, ResidencyLedger, ResourceOwner, SharedAllocation,
@@ -978,6 +980,13 @@ impl Renderer {
     #[doc(hidden)]
     pub fn set_layer_drop_shadows(&mut self, shadows: &[LayerDropShadowDraw]) {
         self.layers.pending_drop_shadows.clear(); self.layers.pending_drop_shadows.extend_from_slice(shadows);
+    }
+    #[doc(hidden)]
+    pub fn set_layer_render_effects(&mut self, effects: &[LayerRenderEffectDraw]) {
+        if self.layers.pending_render_effects.as_slice() != effects {
+            self.layers.pending_render_effects.clear();
+            self.layers.pending_render_effects.extend_from_slice(effects);
+        }
     }
 
     #[doc(hidden)]

@@ -147,6 +147,11 @@ pub(in crate::runtime::paint::content) fn shift_splice_tables(
             draw.layer_instance = shift_u32(draw.layer_instance, delta);
         }
     }
+    for draw in &mut rt.paint.layer_render_effects {
+        if draw.layer_instance as usize >= abs_end {
+            draw.layer_instance = shift_u32(draw.layer_instance, delta);
+        }
+    }
     for draw in &mut rt.paint.backdrop_filters {
         if draw.instance as usize >= abs_end {
             draw.instance = shift_u32(draw.instance, delta);
@@ -456,7 +461,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
             }
             let scratch_start = scratch.len();
             let shape_flags = new_shape.as_deref().map_or_else(Default::default, |shape| {
-                emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None)
+                emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None, None)
             });
             let scratch_end = scratch.len();
             if scratch[scratch_start..scratch_end]
@@ -509,6 +514,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                         || !self.paint.layer_motion_blurs.is_empty()
                         || !self.paint.layer_scroll_fade_blurs.is_empty()
                         || !self.paint.layer_drop_shadows.is_empty()
+                        || !self.paint.layer_render_effects.is_empty()
                         || !self.paint.backdrop_filters.is_empty()
                         || !self.paint.effect_backdrops.is_empty())
                 {

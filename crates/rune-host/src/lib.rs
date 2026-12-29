@@ -201,7 +201,7 @@ pub(crate) use edit::{
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub(crate) use el::{
-    Align, Cursor, CursorImage, Cycle, DotCycle, DotCycleDot, DropFeedback, El, ImePurpose,
+    Align, Cursor, CursorImage, Cycle, DotCycle, DotCycleDot, DropFeedback, El, FocusReveal, ImePurpose,
     InputMode, KeyScroll, OptionAsAlt, OverlayTarget, Phase, PointerEvent, PointerKind, PointerMetrics,
     PressActivation, ScrollPhysics, ShaderSpec, SharedScrollPhysics, Tx, TxHandler,
 };
@@ -209,13 +209,15 @@ pub(crate) use el::{
 #[allow(unused_imports)]
 pub(crate) use app::{
     App, AppHandle, AppSpec, CaptureEncode, CapturedFrame, CapturedGpuFrame, Chrome, CloseResponse,
-    FnFrameSink, FocusExit, FrameSink, GpuFallback, GpuFallbackStage, GpuFrameRequest,
-    GpuFrameSink, IslandHandle, IslandMemory, IslandMemorySharing, MAX_SAVED_STATE_BYTES,
+    CrashFrame, CrashKind, CrashReport, FnFrameSink, FocusExit, FrameSink, GpuFallback,
+    GpuFallbackStage, GpuFrameRequest, GpuFrameSink, IslandHandle, IslandMemory,
+    IslandMemorySharing, MAX_CRASH_REPORTS, MAX_SAVED_STATE_BYTES,
     QuitKeyEvent, QuitKeyResponse, QuitResponse, RELAUNCH_DROPS, RemoteNotificationCompletion, RemoteNotificationFetchResult,
     RuntimeMemory, SavedState, SavedStateRuntime, ServiceInput, SharedIslandMemory,
     SurfaceConfigSummary, WebIsland, capture_color_info, extra_args, frame_sink_fn, is_headless,
     run, run_windows, run_windows_with, run_windows_with_args, run_windows_with_cpu_first,
-    run_with, set_app_id, try_run_windows_with, try_run_windows_with_args,
+    run_with, set_app_id, take_crash_reports, take_crash_reports_in, try_run_windows_with,
+    try_run_windows_with_args,
     try_run_windows_with_args_report, try_run_windows_with_cpu_first, try_run_windows_with_report,
     without_relaunch_drops,
 };
@@ -320,7 +322,7 @@ pub(crate) use render::gpu_events::{GpuEvent, gpu_ready_instant, on_gpu};
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub(crate) use render::{
-    BlurPolicy, GpuLossPolicy, PrewarmEffects, RenderTier, RendererKind,
+    BackdropBlurBatching, BlurPolicy, GpuLossPolicy, PrewarmEffects, RenderTier, RendererKind,
 };
 #[doc(hidden)]
 #[allow(unused_imports)]

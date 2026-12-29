@@ -103,6 +103,9 @@ impl PaintNodeBoxInner for RuntimeCore {
         } = node;
         let turned = turn_index != 0;
         let n = self.tree.node(i);
+        if n.is_contents_active() {
+            return (None, None, [0.0; 4]);
+        }
         let vc = n.vis.cold.get();
         let vr = vc.and_then(|c| c.rare.get());
         let vre = vr.and_then(|r| r.extra.get());
@@ -331,7 +334,8 @@ impl PaintNodeBoxInner for RuntimeCore {
             self.paint_border_linear_gradient_cold(i, r, w, h, radii, inner, inner_radii, o, srgb, clip, fade);
         }
         if !effect_emitted && let Some(effect) = self.tree.node(i).vis.cold.rare_extra_get().and_then(|e| e.effect) {
-            faded_slot = emit_effect_slot_cold(self, (effect, mark), [r[0], r[1], w, h], radii, (clip, fade), (s, sc), (o, slant));
+            let id = self.tree.node(i).id;
+            faded_slot = emit_effect_slot_cold(self, (id, effect, mark), [r[0], r[1], w, h], radii, (clip, fade), (s, sc), (o, slant));
         }
         let focus_ring = self.node_focus_ring(i, default_ring);
         if let Some(ol) = focus_ring.or_else(|| self.tree.node(i).vis.cold.rare_extra_get().and_then(|e| e.outline)) {
@@ -702,7 +706,8 @@ fn push_inset_shadows_cold(rt: &mut RuntimeCore, i: usize, (stuck_k, o, k_px): (
 
 #[cold]
 #[inline(never)]
-fn emit_effect_slot_cold(rt: &mut RuntimeCore, (effect, mark): (crate::el::effect::EffectSlot, u32), rect: [f32; 4], radii: [f32; 4], (clip, fade): ([f32; 4], [f32; 4]), scales: (f32, f32), (o, slant): (f32, f32)) -> Option<usize> {
+fn emit_effect_slot_cold(rt: &mut RuntimeCore, (id, mut effect, mark): (NodeId, crate::el::effect::EffectSlot, u32), rect: [f32; 4], radii: [f32; 4], (clip, fade): ([f32; 4], [f32; 4]), scales: (f32, f32), (o, slant): (f32, f32)) -> Option<usize> {
+    effect.data = paint_slots::resolve_effect_data(&rt.scene, id, effect.data);
     let packed = crate::render::pack_fade(fade, clip, clip);
     let before = rt.instances.len();
     let slot = paint_slots::push_effect(&mut rt.instances, &mut rt.paint.effect_backdrops, (effect, mark), (rect, radii, clip, packed), scales, o, slant);
@@ -742,7 +747,7 @@ fn is_ca_caret_eligible_cold(rt: &RuntimeCore, a: &CaCaretCheck<'_>) -> bool {
             e.brightness == 1.0 && e.hover_brightness.is_none() && e.press_brightness.is_none()
                 && e.blur == 0.0 && e.backdrop_blur == 0.0 && e.clip_corners.is_none()
                 && e.slant == 0.0 && e.rotate == 0.0 && e.blend_mode.is_normal()
-                && e.cutouts.is_empty() && e.mask.is_none() && e.motion_blur.is_none()
+                && e.cutouts.is_empty() && e.mask.is_none() && e.motion_blur.is_none() && e.render_effect.is_none()
                 && e.shader.is_none() && e.effect.is_none()
         })
         && !nc.vis.has_layer_affine() && !nc.vis.has_3d_static()

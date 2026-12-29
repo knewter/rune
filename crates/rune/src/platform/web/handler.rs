@@ -263,7 +263,7 @@ impl ApplicationHandler<Wake> for Browser {
         }
         match event {
             Wake::Islands => {
-                self.islands.drain_queued(event_loop, &self.proxy, &mut self.shared_webgpu);
+                self.drain_shared_windows_and_focus(event_loop);
                 self.islands.try_start_ready(&self.proxy, &mut self.shared_webgpu);
                 self.islands.drain_lost_devices(&mut self.shared_webgpu);
                 self.islands.process_controls(&self.proxy);
@@ -527,9 +527,8 @@ impl ApplicationHandler<Wake> for Browser {
             }
         }
         for island in newly_queued {
-            if let Err(err) = self.islands.enqueue(island) {
-                error(&err, None, true, false);
-            }
+            let is_popup = island.popup.is_some();
+            if let Err(err) = self.islands.enqueue(island) && !is_popup { error(&err, None, true, false); }
         }
         if needs_redraw {
             if !is_app_wake || urgent_redraw {
@@ -548,6 +547,15 @@ impl ApplicationHandler<Wake> for Browser {
         let Some(event) = self.islands.filter_primary_window_event(event_loop, primary_id, window_id, event, &self.proxy, &mut self.shared_webgpu) else { return };
         if matches!(event, WindowEvent::Focused(_)) { return; }
         if let WindowEvent::Occluded(occluded) = event {
+            if occluded && self.document {
+                let deferred = self.window.as_ref().is_some_and(|window| {
+                    self.running.borrow_mut().as_mut().is_some_and(|r| r.defer_document_band_occlusion(window))
+                });
+                if deferred {
+                    self.request_primary_redraw();
+                    return;
+                }
+            }
             self.occluded = occluded;
             let (needs_redraw, should_end) = if let Some(window) = self.window.as_ref()
                 && let Some(r) = &mut *self.running.borrow_mut()
@@ -636,6 +644,7 @@ impl ApplicationHandler<Wake> for Browser {
         }
         // Channels the app serves with `task::serve` get their turn after the handlers that fed them.
         crate::task::pump();
+        self.drain_shared_windows_and_focus(event_loop);
         let mut earliest: Option<Instant> = None;
         let mut needs_redraw = false;
         let mut should_end = false;

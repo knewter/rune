@@ -60,6 +60,7 @@ impl Host {
             }
             return;
         }
+        self.revoke_stall_present();
         self.reset_frame_hold();
         self.app.rt_mut().minimize_step(MinimizeEvent::Lost);
         if let Some(w) = &mut self.win {
@@ -170,6 +171,7 @@ impl Host {
     /// Tears down a native window that the OS or window manager already destroyed
     /// (`WindowEvent::Destroyed`) without invoking live native handle calls against a dead XID/HWND.
     #[doc(hidden)] pub fn destroyed(&mut self, event_loop: &ActiveEventLoop) {
+        self.shutdown_stall_present();
         if self.life.finished() {
             return;
         }
@@ -331,7 +333,8 @@ impl Host {
     /// `on_open_failed` then `on_close` once, freeing its key, and closing its handles) unless
     /// this is a startup `keep_running` / `windowless` host or a window that already showed.
     #[doc(hidden)] pub fn create(&mut self, event_loop: &ActiveEventLoop, token: Option<String>, focus: bool) {
-        let result = self.try_create(event_loop, token, focus);
+        let result = self.try_create_with_fallback(event_loop, token, focus);
+        if result.is_err() { self.first_present.create_failed(); }
         if let Err(ref error) = result && self.is_terminal_gpu_policy() {
             self.latch_loss_latch(crate::render::loss_latch::GpuFailureKind::InitFailed, error.clone());
         }
@@ -426,6 +429,8 @@ impl Host {
     }
 
     fn hide_window(&mut self, event_loop: &ActiveEventLoop, already_hidden: bool) {
+        self.first_present.cancel();
+        self.revoke_stall_present();
         if !already_hidden {
             self.record_live_window_state();
         }

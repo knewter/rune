@@ -6,7 +6,7 @@ use rune_deflate::{Crc32, compress_zlib};
 use crate::{AlphaMode, CodecError, DecodeLimits, premultiply_channel};
 
 use super::super::filter::{
-    RowFilter, filter_row, paeth_predictor, unfilter_row, unfilter_row_shifted,
+    RowFilter, filter_row, paeth_predictor, paeth_stbi_i16, unfilter_row, unfilter_row_shifted,
 };
 use super::super::{
     BitDepth, ColorType, EncodeOptions, FilterStrategy, PNG_SIGNATURE, PngStreamReader, encode_raw,
@@ -732,10 +732,153 @@ fn unfilter_in_place_up_heavy_wide_page_matches_reference() {
     let prev = prng_bytes(0xfeed_face_0001, row_bytes);
     let src = prng_bytes(0xfeed_face_0002, row_bytes);
     let expected = ref_unfilter_row(RowFilter::Up as u8, 4, &prev, &src);
-    for shift in [1usize, 63, 64, 65, 127, 128, 1579, 1580] {
+    for shift in (1usize..=66).chain([127, 128, 1579, 1580]) {
         let mut buf = vec![0x5au8; shift + row_bytes];
         buf[shift..].copy_from_slice(&src);
         unfilter_row_shifted(RowFilter::Up as u8, 4, &prev, &mut buf, row_bytes, shift).unwrap();
         assert_eq!(&buf[..row_bytes], expected.as_slice(), "shift={shift}");
     }
+}
+
+#[test]
+fn pipelined_rgba8_decode_large_page_and_error_precedence() {
+    // 256x200 RGBA8 = 205,000 filtered bytes (> 3 * 64 KiB), crossing multiple incremental
+    // Adler-32 + retired-row unfilter flushes and all 5 PNG filter types across shift 1..=200.
+    let (w, h) = (256u32, 200u32);
+    let rb = (w as usize) * 4;
+    let mut pixels = prng_bytes(0x1308_2000_dead_beef, rb * (h as usize));
+    for (i, b) in pixels.iter_mut().enumerate() {
+        if i % 89 == 0 {
+            *b = 0xff;
+        } else if i % 89 == 1 {
+            *b = 0x00;
+        }
+    }
+    let mut filtered = Vec::with_capacity((h as usize) * (rb + 1));
+    let mut frow = vec![0u8; rb];
+    for y in 0..(h as usize) {
+        let rf = match y % 17 {
+            0 => RowFilter::None,
+            1 => RowFilter::Sub,
+            2 => RowFilter::Average,
+            3 => RowFilter::Paeth,
+            _ => RowFilter::Up,
+        };
+        let prev = if y == 0 { &[][..] } else { &pixels[(y - 1) * rb..y * rb] };
+        filter_row(rf, 4, prev, &pixels[y * rb..(y + 1) * rb], &mut frow);
+        filtered.push(rf as u8);
+        filtered.extend_from_slice(&frow);
+    }
+
+    let wrap = |stream: &[u8], multi: bool| {
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&w.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&h.to_be_bytes());
+        ihdr[8] = 8;
+        ihdr[9] = ColorType::Rgba as u8;
+        let mut out = Vec::from(PNG_SIGNATURE);
+        out.extend_from_slice(&make_chunk(*b"IHDR", &ihdr));
+        let step = if multi { (stream.len() / 7).max(1) } else { stream.len().max(1) };
+        for part in stream.chunks(step) {
+            out.extend_from_slice(&make_chunk(*b"IDAT", part));
+        }
+        out.extend_from_slice(&make_chunk(*b"IEND", &[]));
+        out
+    };
+
+    let limits = DecodeLimits::default();
+    let zlib = compress_zlib(&filtered, 6);
+    for multi in [false, true] {
+        let png = wrap(&zlib, multi);
+        assert_eq!(decode_rgba8(&png, limits).unwrap().pixels, pixels, "multi={multi}");
+    }
+
+    // Corrupt row 0's filter byte (retired during the first 64 KiB flush) and verify zlib
+    // checksum and trailing-data errors still take precedence over InvalidFilter.
+    let mut bad_filtered = filtered;
+    bad_filtered[0] = 9;
+    let bad_filter_zlib = compress_zlib(&bad_filtered, 6);
+    let mut bad_both = bad_filter_zlib.clone();
+    *bad_both.last_mut().unwrap() ^= 0x01;
+    let mut bad_trailing = bad_filter_zlib.clone();
+    bad_trailing.push(0);
+    for multi in [false, true] {
+        assert_eq!(
+            decode_rgba8(&wrap(&bad_filter_zlib, multi), limits),
+            Err(CodecError::InvalidFilter(9)),
+            "invalid filter multi={multi}"
+        );
+        assert_eq!(
+            decode_rgba8(&wrap(&bad_both, multi), limits),
+            Err(CodecError::Deflate(rune_deflate::DeflateError::ChecksumMismatch)),
+            "checksum precedence multi={multi}"
+        );
+        assert_eq!(
+            decode_rgba8(&wrap(&bad_trailing, multi), limits),
+            Err(CodecError::TrailingData),
+            "trailing precedence multi={multi}"
+        );
+    }
+}
+
+#[test]
+fn paeth_stbi_matches_reference_exhaustively() {
+    for a in 0..=255u8 {
+        let ai = i16::from(a);
+        for b in 0..=255u8 {
+            let bi = i16::from(b);
+            for c in 0..=255u8 {
+                let got = paeth_stbi_i16(ai, bi, i16::from(c)) as u8;
+                assert_eq!(got, paeth_predictor(a, b, c), "mismatch for ({a}, {b}, {c})");
+            }
+        }
+    }
+}
+
+#[test]
+fn paired_paeth_rgba8_widths_heights_and_error_precedence() {
+    let limits = DecodeLimits::default();
+    // Covers 1-pixel width, small odd/even widths, tall narrow (shift >= row_bytes),
+    // odd/even heights (leaving 0 or 1 unpaired trailing Paeth row), and 256x192 (> 64 KiB
+    // pipelined retire boundaries).
+    for (w, h) in [(1u32, 1u32), (1, 2), (1, 3), (1, 16), (2, 17), (3, 9), (5, 12), (256, 192), (256, 193)] {
+        let rb = (w as usize) * 4;
+        let pixels = prng_bytes(0x1311_3000 ^ ((w as u64) << 16) ^ (h as u64), rb * (h as usize));
+        let mut filtered = Vec::with_capacity((h as usize) * (rb + 1));
+        let mut frow = vec![0u8; rb];
+        for y in 0..(h as usize) {
+            let prev = if y == 0 { &[][..] } else { &pixels[(y - 1) * rb..y * rb] };
+            filter_row(RowFilter::Paeth, 4, prev, &pixels[y * rb..(y + 1) * rb], &mut frow);
+            filtered.push(RowFilter::Paeth as u8);
+            filtered.extend_from_slice(&frow);
+        }
+        let mut in_place = filtered.clone();
+        unfilter_in_place_rows(&mut in_place, h as usize, rb, 4).unwrap();
+        assert_eq!(&in_place[..pixels.len()], pixels.as_slice(), "in_place {w}x{h}");
+
+        if w == 256 {
+            let zlib = compress_zlib(&filtered, 1);
+            let mut ihdr = [0u8; 13];
+            ihdr[0..4].copy_from_slice(&w.to_be_bytes());
+            ihdr[4..8].copy_from_slice(&h.to_be_bytes());
+            ihdr[8] = 8;
+            ihdr[9] = ColorType::Rgba as u8;
+            let mut png = Vec::from(PNG_SIGNATURE);
+            png.extend_from_slice(&make_chunk(*b"IHDR", &ihdr));
+            png.extend_from_slice(&make_chunk(*b"IDAT", &zlib));
+            png.extend_from_slice(&make_chunk(*b"IEND", &[]));
+            assert_eq!(decode_rgba8(&png, limits).unwrap().pixels, pixels, "decode {w}x{h}");
+        }
+    }
+
+    // A Paeth row immediately followed by an invalid filter byte must not be paired and must
+    // report the exact invalid filter byte on the second row.
+    let (w, h) = (8usize, 4usize);
+    let rb = w * 4;
+    let mut bad = vec![0u8; h * (rb + 1)];
+    for y in 0..h {
+        bad[y * (rb + 1)] = 4;
+    }
+    bad[2 * (rb + 1)] = 7;
+    assert_eq!(unfilter_in_place_rows(&mut bad, h, rb, 4), Err(CodecError::InvalidFilter(7)));
 }

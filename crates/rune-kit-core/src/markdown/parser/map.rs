@@ -210,7 +210,8 @@ pub(in crate::markdown) struct TableMap {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(in crate::markdown) struct DetailsMeta {
     pub(in crate::markdown) index: usize,
-    pub(in crate::markdown) summary: String,
+    /// Whether the first child of the paired `Block::Quote` is the parsed `<summary>` paragraph.
+    pub(in crate::markdown) has_summary: bool,
     pub(in crate::markdown) open_attr: bool,
     pub(in crate::markdown) unclosed: bool,
 }
@@ -232,6 +233,14 @@ impl QuoteMeta {
         match alert {
             Some(kind) => Self::Alert(kind),
             None => Self::Plain,
+        }
+    }
+
+    #[inline]
+    pub(in crate::markdown) const fn alert(&self) -> Option<crate::markdown::AlertKind> {
+        match self {
+            Self::Alert(kind) => Some(*kind),
+            Self::Plain | Self::Details(_) => None,
         }
     }
 }

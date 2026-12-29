@@ -111,11 +111,23 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                     let lifted = if layer_paint_order.is_empty() { &[][..] } else { lifted_anchors.as_slice() };
                     k.invalidate_clean_inst_spans_from(start);
                     scan::unmark_after(&self.tree, k, owner, start, owner_slot, layer_opacity, lifted);
-                } else if self.instances.len() != before + 1 {
-                    // A cached scope elided or replaced what it drew.
-                    let k = self.paint.keep.or_insert();
-                    k.invalidate_clean_inst_spans_from(start);
-                    k.recs[owner].set_keep(false);
+                } else {
+                    if self.instances.len() != before + 1 {
+                        // A cached scope elided or replaced what it drew.
+                        let k = self.paint.keep.or_insert();
+                        k.invalidate_clean_inst_spans_from(start);
+                        k.recs[owner].set_keep(false);
+                    }
+                    if self.paint.spatial.has_open() {
+                        #[cfg(debug_assertions)]
+                        {
+                            let n = self.tree.node(owner);
+                            let (id, reason) = (n.id, crate::runtime::paint::spatial::spill_warn::describe_layer_spill(n));
+                            self.paint.spatial.mark_active_spilled_for(id, reason);
+                        }
+                        self.spill_active_spatial();
+                        if self.paint.spatial.needs_retry { return; }
+                    }
                 }
             }
             let k = self.paint.keep.or_insert();
@@ -237,9 +249,10 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                 k.bank.finish_capture(next_guard, 0, n);
                 #[cfg(debug_assertions)]
                 {
-                    let mut expected = Vec::new();
-                    super::bank::capture_all(&mut expected, &mut k.bank, &self.scene, &self.tree, geom, &self.text, inh);
-                    debug_assert!(k.cur_bank_stamps == expected, "pre-captured BankStamp diverged from capture_all");
+                    // Reuse the now-dead `prev_bank_stamps` twin buffer so debug verification stays zero-alloc.
+                    super::bank::capture_all(&mut k.prev_bank_stamps, &mut k.bank, &self.scene, &self.tree, geom, &self.text, inh);
+                    debug_assert!(k.cur_bank_stamps == k.prev_bank_stamps, "pre-captured BankStamp diverged from capture_all");
+                    k.prev_bank_stamps.clear();
                 }
             } else if !k.swapped_from_bank
                 && k.on
@@ -279,9 +292,10 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                 k.bank.finish_capture(next_guard, copied, recomputed);
                 #[cfg(debug_assertions)]
                 if incremental.is_some() {
-                    let mut expected = Vec::new();
-                    super::bank::capture_all(&mut expected, &mut k.bank, &self.scene, &self.tree, geom, &self.text, inh);
-                    debug_assert!(k.cur_bank_stamps == expected, "incremental BankStamp diverged from capture_all");
+                    // Reuse the now-dead `prev_bank_stamps` twin buffer so debug verification stays zero-alloc.
+                    super::bank::capture_all(&mut k.prev_bank_stamps, &mut k.bank, &self.scene, &self.tree, geom, &self.text, inh);
+                    debug_assert!(k.cur_bank_stamps == k.prev_bank_stamps, "incremental BankStamp diverged from capture_all");
+                    k.prev_bank_stamps.clear();
                 }
             } else {
                 super::bank::capture_all(

@@ -11,14 +11,17 @@ mod frame;
 pub mod glyph_pack;
 pub mod ground;
 mod plain;
+pub mod replay;
 pub mod runs;
 mod tracked;
 
 pub use tracked::{ExternalSubmitGuard, TrackedEncoder};
 
 pub(crate) use culled::{emit_culled_wide_runs, for_each_range_overlap, range_overlaps_runs};
+#[cfg(any(not(feature = "uber-shaders"), test))]
+pub(crate) use culled::FAST_SHAPE_VERTICES;
 #[cfg(any(feature = "partial-damage", test))]
-pub(crate) use culled::with_culled_runs;
+pub(crate) use culled::{frame_vertex_count, with_culled_runs};
 
 pub use compact_glyph::{
     COMPACT_GLYPH_VERTEX_ATTRS, COMPACT_STYLE_BLOCK_BYTES, CompactGlyphInstance, CompactGlyphRun,
@@ -36,13 +39,12 @@ pub use glyph_pack::{
 };
 pub use runs::{
     RunKind, RunPipeline, SpanRunPolicy, can_use_pinned, emit_span_draws, has_draw_pinned,
-    pinned_mask,
+    is_fast_rect, is_opaque_flat_rect, pinned_mask,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use runs::{
     LARGE_IMAGE_MIN_AREA, MAX_IMAGE_SPAN_RUNS, MAX_RUNS, MIN_OPAQUE_RECT_RUN, MIN_RUN,
-    MIN_TRIANGLE_PINNED_RUN, coalesced_pipeline_runs, is_fast_image, is_fast_rect,
-    is_opaque_flat_rect, pipeline_runs,
+    MIN_TRIANGLE_PINNED_RUN, coalesced_pipeline_runs, is_fast_image, pipeline_runs,
 };
 
 /// Selects the bounding-box source for draw-time disjoint run hoisting, preferring compact
@@ -157,10 +159,16 @@ impl Renderer {
             if !opaque_safe || (sp_blocks.0 && shadow_all.is_none()) {
                 ready[variant::PINNED_SLOT_RECT_OPAQUE] = false;
             }
-            if sp_blocks.1 && shadow_all.is_none() {
+            // Core-and-rim fast shaders place their interior core in prepared `g.viewport` pixels,
+            // so mask them off whenever the hardware viewport is scaled or offset.
+            if !unscaled_viewport {
+                ready[variant::PINNED_SLOT_RECT] = false;
+                ready[variant::PINNED_SLOT_GRADIENT] = false;
+            }
+            if !unscaled_viewport || (sp_blocks.1 && shadow_all.is_none()) {
                 ready[variant::PINNED_SLOT_RECT_FAST] = false;
             }
-            if sp_blocks.2 && shadow_all.is_none() {
+            if !unscaled_viewport || (sp_blocks.2 && shadow_all.is_none()) {
                 ready[variant::PINNED_SLOT_IMAGE_FAST] = false;
             }
             (pinned_enabled && has_draw_pinned(ready)).then_some((p, ready))
@@ -312,7 +320,7 @@ impl Renderer {
                                 }
                             }
                             local_draws = local_draws.saturating_add(1);
-                            raw_pass.draw(0..4, run);
+                            raw_pass.draw(0..culled::wide_vertex_count(&self.uber, pinned_slice, pipeline), run);
                         }
                     }
                     runs::ScheduledDrawPayload::Compact {

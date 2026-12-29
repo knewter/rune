@@ -120,7 +120,9 @@ fn same_modal(a: &Option<crate::el::ModalSpec>, b: &Option<crate::el::ModalSpec>
             let crate::el::ModalSpec {
                 dismiss,
                 outside,
+                escape,
                 wheel_outside,
+                wheel_through,
                 primary_repost,
                 secondary_repost,
                 scope,
@@ -128,7 +130,9 @@ fn same_modal(a: &Option<crate::el::ModalSpec>, b: &Option<crate::el::ModalSpec>
             } = y;
             x.dismiss.is_some() == dismiss.is_some()
                 && x.outside == *outside
+                && x.escape == *escape
                 && x.wheel_outside == *wheel_outside
+                && x.wheel_through == *wheel_through
                 && x.primary_repost == *primary_repost
                 && x.secondary_repost == *secondary_repost
                 && x.scope == *scope
@@ -177,6 +181,7 @@ fn same_drop(a: &Option<Box<crate::el::DropSpec>>, b: &Option<Box<crate::el::Dro
                 on_drop_handles,
                 on_drop_text,
                 on_drop_offer,
+                preview_uri_list_bytes,
                 accepts,
                 accepts_drag,
                 feedback,
@@ -192,6 +197,7 @@ fn same_drop(a: &Option<Box<crate::el::DropSpec>>, b: &Option<Box<crate::el::Dro
                 && x.on_drop_handles.is_some() == on_drop_handles.is_some()
                 && x.on_drop_text.is_some() == on_drop_text.is_some()
                 && x.on_drop_offer.is_some() == on_drop_offer.is_some()
+                && x.preview_uri_list_bytes == *preview_uri_list_bytes
                 && x.accepts.is_some() == accepts.is_some()
                 && x.accepts_drag.is_some() == accepts_drag.is_some()
                 && x.feedback.is_some() == feedback.is_some()

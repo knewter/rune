@@ -112,6 +112,7 @@ impl Host {
     /// resources (`release_compositor_gpu`), clears `gpu_pool` if pointing at the failed GPU,
     /// stops pacing/timers/redraws, and cancels active input state without hiding the window.
     #[doc(hidden)] pub fn enter_terminal_gpu_loss(&mut self) {
+        self.revoke_stall_present();
         self.assert_no_live_frame_texture();
         self.reset_minimized_gpu();
         self.reset_hidden_surface();
@@ -237,6 +238,7 @@ impl Host {
     pub(super) fn try_recreate_surface_same_device(&mut self, preserve_prime: bool) -> SameDeviceRecreate {
         #[cfg(not(target_os = "macos"))]
         let _ = preserve_prime;
+        self.revoke_stall_present();
         self.assert_no_live_frame_texture();
         if self.poll_gpu_loss() {
             return SameDeviceRecreate::Cancelled;
@@ -446,6 +448,8 @@ impl Host {
         }
         #[cfg(target_os = "macos")]
         { w.native.present = present; if !preserve_prime { w.native.prime.stop(); } w.native.launch_drawables = launch_drawables; w.native.demote_expose.clear(); w.reset_launch_display(); w.reset_present_drain(); w.native.copy_src.reset(); w.native.metal_alpha.reset(); w.note_surface_configured(); }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        Self::reset_wayland_under_alpha_on(w, transparent);
         self.reset_hidden_surface();
         self.sync_window_backdrop(true);
         SameDeviceRecreate::Recreated
@@ -540,6 +544,7 @@ pub(super) enum SameDeviceRecreate {
 
 impl Drop for Host {
     fn drop(&mut self) {
+        self.shutdown_stall_present();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         self.flush_wayland_external_links(None);
         self.notify_window_released();

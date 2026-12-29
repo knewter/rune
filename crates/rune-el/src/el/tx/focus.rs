@@ -13,6 +13,7 @@ use crate::Tx;
     FocusReveal,
     FocusPath,
     WhenShown,
+    WhenShownReveal,
     Return,
     NextIn,
     PreviousIn,
@@ -73,7 +74,7 @@ impl Tx {
     /// axes on the frame that focuses it, leaving room for its active focus ring as Tab does.
     ///
     /// Scrolls nothing when the element already has focus or is already in view (ring included),
-    /// yields to a scroll requested by the same handler or an `on_focus_change` callback, stops at
+    /// yields per viewport and axis to a scroll requested by the same handler or an `on_focus_change` callback, stops at
     /// out-of-flow anchored overlays (such as popovers), and lets a text field with
     /// [`El::reveal_caret_on_focus`] reveal its caret instead.
     pub fn focus_and_reveal(&mut self, key: impl Into<String>, ring: bool) {
@@ -117,6 +118,18 @@ impl Tx {
     /// [`Tx::focus_in`] and [`Tx::scroll_into_view_in`]).
     pub fn focus_when_shown_in(&mut self, scope: impl Into<String>, key: impl Into<String>, ring: bool) {
         rune_core::render_used::mark_layer_isolation(); self.cold_mut().focus_to = Some((Some(scope.into()), key.into(), ring, FocusAsk::WhenShown));
+    }
+
+    /// [`Tx::focus_when_shown`], with the same reveal as [`Tx::focus_and_reveal`] on the frame that
+    /// focuses it.
+    pub fn focus_when_shown_and_reveal(&mut self, key: impl Into<String>, ring: bool) {
+        rune_core::render_used::mark_layer_isolation(); self.cold_mut().focus_to = Some((None, key.into(), ring, FocusAsk::WhenShownReveal));
+    }
+
+    /// [`Tx::focus_when_shown_in`], with the same reveal as [`Tx::focus_and_reveal`] on the frame
+    /// that focuses it.
+    pub fn focus_when_shown_in_and_reveal(&mut self, scope: impl Into<String>, key: impl Into<String>, ring: bool) {
+        rune_core::render_used::mark_layer_isolation(); self.cold_mut().focus_to = Some((Some(scope.into()), key.into(), ring, FocusAsk::WhenShownReveal));
     }
 
     /// Move keyboard focus to the next Tab stop strictly inside the element keyed `scope` once

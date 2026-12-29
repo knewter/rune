@@ -297,7 +297,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             }
             let slot = match &event {
                 WakeEvent::DisplayTick(_) => return,
-                WakeEvent::App(i) | WakeEvent::Live(i) | WakeEvent::Window(i, _) | WakeEvent::Focus(i) | WakeEvent::Flash(i, _)
+                WakeEvent::App(i) | WakeEvent::Live(i) | WakeEvent::Window(i, _) | WakeEvent::ReleaseFirstPresent(i) | WakeEvent::Focus(i) | WakeEvent::Flash(i, _)
                     | WakeEvent::Position(i, _) | WakeEvent::LogicalPosition(i, _) | WakeEvent::OuterFrame(i, _, _) | WakeEvent::Zoom(i) | WakeEvent::Level(i, _) | WakeEvent::ExcludeFromCapture(i, _) | WakeEvent::ClickThrough(i, _) | WakeEvent::CollectionBehavior(i, _) | WakeEvent::ColorScheme(i, _) | WakeEvent::WindowBackdrop(i, _) | WakeEvent::WindowTransparent(i, _) | WakeEvent::ResizeAnchor(i, _) | WakeEvent::SizeLimits(i, _) | WakeEvent::AspectRatio(i, _) | WakeEvent::KeepAwake(i, _) | WakeEvent::InhibitShortcuts(i, _) | WakeEvent::SystemChrome(i, _) | WakeEvent::Place(i, _) | WakeEvent::FullScreen(i, _) | WakeEvent::Frame(i, _) | WakeEvent::Opacity(i, _) | WakeEvent::BindOpacity(i, _)
                     | WakeEvent::A11y(i) | WakeEvent::FrameSlot(i, _) | WakeEvent::GpuReady(i) | WakeEvent::ResizeSync(i) | WakeEvent::Paste(i) | WakeEvent::EdrChanged(i) => *i,
                 WakeEvent::Reopen => {
@@ -520,6 +520,24 @@ impl ApplicationHandler<WakeEvent> for Windows {
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         self.guard(event_loop, |this| {
+            if rune_core::handover::is_input_frozen()
+                && !matches!(
+                    event,
+                    WindowEvent::ActivationTokenDone { .. }
+                        | WindowEvent::Resized(_)
+                        | WindowEvent::Moved(_)
+                        | WindowEvent::Destroyed
+                        | WindowEvent::Focused(_)
+                        | WindowEvent::CaptureLost
+                        | WindowEvent::ScaleFactorChanged { .. }
+                        | WindowEvent::ScreenChanged
+                        | WindowEvent::ThemeChanged(_)
+                        | WindowEvent::Occluded(_)
+                        | WindowEvent::RedrawRequested
+                )
+            {
+                return;
+            }
             let _handling = crate::quit::handling();
             // Coalesce consecutive pure-hover `CursorMoved` events per turn; drags/hooks stay raw.
             if let WindowEvent::CursorMoved { position, .. } = &event
@@ -646,6 +664,22 @@ impl ApplicationHandler<WakeEvent> for Windows {
             });
         }
         self.finish_event_loop_turn(event_loop);
+    }
+
+    fn io_source_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        event: winit::io_source::IoSourceEvent,
+    ) {
+        self.guard(event_loop, |this| {
+            let _handling = crate::quit::handling();
+            if crate::app::io_source::dispatch_event(event) {
+                for host in this.hosts.iter_mut().flatten() {
+                    host.apply_pending(event_loop);
+                }
+                this.cleanup(event_loop);
+            }
+        });
     }
 
     fn macos_quit_key(

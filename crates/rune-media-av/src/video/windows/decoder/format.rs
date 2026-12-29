@@ -370,6 +370,37 @@ impl Decoder {
         }
     }
 
+    /// Applies a pending `Inbox::audio_track` switch with the inbox unlocked, returning a freshly
+    /// locked inbox guard.
+    pub(super) fn take_audio_track<'a>(
+        &mut self,
+        pipe: &'a Pipe,
+        mut s: std::sync::MutexGuard<'a, super::super::inbox::Inbox>,
+        job: &Job,
+        audio_end: &mut Option<f64>,
+    ) -> std::sync::MutexGuard<'a, super::super::inbox::Inbox> {
+        let Some(id) = s.audio_track.take() else { return s };
+        let (want, want_device) = (s.sound, s.output_device.clone());
+        drop(s);
+        let selected = match u32::try_from(id)
+            .ok()
+            .and_then(|index| mf::select_audio_stream(self.audio_reader.as_mut().unwrap_or(&mut self.reader), index).ok().map(|n| (index, n)))
+        {
+            Some((index, next)) => {
+                self.pending_audio.clear();
+                self.audio = StreamTrack::from_index(Some(index));
+                self.apply_audio_format(next, want, &want_device, &job.clock, audio_end);
+                Some(id)
+            }
+            None => self.audio.index().map(u64::from),
+        };
+        let mut s = pipe.lock();
+        s.news.push(News::AudioTrackSelected(selected));
+        drop(s);
+        (job.notify)();
+        pipe.lock()
+    }
+
     fn apply_audio_format(
         &mut self,
         next: Sound,
@@ -398,7 +429,7 @@ impl Decoder {
         err: String,
         audio_end: &mut Option<f64>,
     ) -> Result<(), String> {
-        if job.kind == Kind::Audio {
+        if job.kind == Kind::Audio || self.audio_reader.is_some() {
             return Err(err);
         }
         if logging() {
@@ -440,7 +471,7 @@ impl Decoder {
         }
         let had_prewarmed = self.drop_pending_outputs();
         self.pending_audio.clear();
-        let reader_sound = match mf::current_sound_opt(&self.reader) {
+        let reader_sound = match mf::current_sound_opt(self.audio_reader.as_ref().unwrap_or(&self.reader)) {
             Ok(sound) => sound,
             Err(e) => {
                 return self.on_audio_format_error(
@@ -478,7 +509,7 @@ impl Decoder {
         audio_pts: &mut Option<f64>,
         audio_end: &mut Option<f64>,
     ) -> Result<(), String> {
-        let next = match mf::refresh_sound(&self.reader, stream, flags) {
+        let next = match mf::refresh_sound(self.audio_reader.as_ref().unwrap_or(&self.reader), stream, flags) {
             Ok(Some(next)) => next,
             Ok(None) => return Ok(()),
             Err(e) => {
@@ -519,5 +550,41 @@ impl Decoder {
         }
         self.pending_audio.push_back(pending);
         Ok(())
+    }
+
+    /// Refreshes video color, nominal range, and HDR peak luminance when the decoder emits
+    /// `MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED` (for example, HEVC/AV1 SPS/SEI HDR10 metadata
+    /// populated on the first decoded sample) without changing the ring's bit depth or crop.
+    pub(super) fn refresh_video_color(&mut self, pipe: &Pipe, job: &Job, stream: u32) {
+        let Some(cur) = self.facts.picture else { return };
+        let Ok(next) = mf::current_picture(&self.reader, stream) else { return };
+        if mf::sample_bytes(next.format) != mf::sample_bytes(cur.format) || next.crop != cur.crop {
+            return;
+        }
+        let hdr_peak_nits = next.hdr_peak_nits.or(cur.hdr_peak_nits);
+        if next.format == cur.format && next.color == cur.color && hdr_peak_nits == cur.hdr_peak_nits {
+            return;
+        }
+        let updated = mf::Picture {
+            format: next.format,
+            color: next.color,
+            hdr_peak_nits,
+            ..cur
+        };
+        self.facts.picture = Some(updated);
+        let drop_layer = self.layer.is_some()
+            && !super::super::machine::layer_supports_picture(updated.format, updated.color);
+        if drop_layer {
+            self.layer = None;
+            self.presented_at = None;
+        }
+        {
+            let mut s = pipe.lock();
+            if drop_layer {
+                super::super::state::step_layer(&mut s.layer, super::super::state::LayerEvent::Refuse);
+            }
+            s.news.push(News::Picture(updated));
+        }
+        (job.notify)();
     }
 }
