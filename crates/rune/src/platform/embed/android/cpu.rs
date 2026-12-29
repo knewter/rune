@@ -57,6 +57,8 @@ struct SurfaceWants {
     wide_color_depth: crate::WideColorDepth,
     transparent: bool,
     frame_latency: Option<u32>,
+    /// The GPU features the app's compositor draws with.
+    features: rune_gpu::Features,
 }
 
 /// The CPU renderer in a GPU core's place.
@@ -191,17 +193,18 @@ impl LayerCore {
         wide_color_depth: crate::WideColorDepth,
         transparent: bool,
         frame_latency: Option<u32>,
+        features: rune_gpu::Features,
     ) -> Result<(Self, (f32, f32), f32, Instant), EmbedError> {
         // SAFETY: the caller upholds the window's lifetime.
         let refused = match unsafe {
             LayerHostCore::from_native_window_with(
-                native_window, viewport, scale, wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency,
+                native_window, viewport, scale, wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency, features,
             )
         } {
             Ok((core, size, scale, now)) => return Ok((Self::Gpu(core), size, scale, now)),
             Err(refused) => refused,
         };
-        let wants = SurfaceWants { wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency };
+        let wants = SurfaceWants { wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency, features };
         // SAFETY: as above; the refused surface was dropped, so nothing else draws on the window.
         match unsafe { CpuLayer::attach(native_window, viewport, scale, wants, refused.to_string(), false) } {
             Ok(layer) => {
@@ -209,6 +212,14 @@ impl LayerCore {
                 Ok((Self::Cpu(layer), size, scale, crate::time::now()))
             }
             Err(error) => Err(EmbedError::Surface(format!("{refused}; and the CPU renderer could not take the window: {error}"))),
+        }
+    }
+
+    /// Asks for what a compositor draws with, now or when a GPU takes the layer back.
+    pub(in super::super) fn request_features(&mut self, features: rune_gpu::Features) {
+        match self {
+            Self::Gpu(core) => core.requested_features |= features,
+            Self::Cpu(cpu) => cpu.wants.features |= features,
         }
     }
 
@@ -245,6 +256,7 @@ impl LayerCore {
             wide_color_depth: core.wide_color_depth,
             transparent: core.transparent,
             frame_latency: core.frame_latency,
+            features: core.requested_features,
         };
         let (viewport, scale, translucent, had_gpu) = (core.viewport, core.scale, core.translucent, core.has_presented);
         // The swapchain leaves the window before the CPU locks it.
@@ -278,7 +290,7 @@ impl<S: 'static> LayerHost<S> {
             match unsafe {
                 LayerHostCore::from_native_window_with(
                     window, viewport, scale, wants.wide_color, wants.wide_color_blend, wants.wide_color_depth,
-                    wants.transparent, wants.frame_latency,
+                    wants.transparent, wants.frame_latency, wants.features,
                 )
             } {
                 Ok((mut core, size, scale, _)) => {

@@ -865,7 +865,12 @@ impl<S: 'static> LayerHost<S> {
     pub(crate) fn set_boxed_compositor(&mut self, compositor: Box<dyn Compositor<S>>) {
         crate::gpu::register_wgsl_compiler();
         self.rt.track_marks = true;
-        self.core.requested_features |= compositor.features();
+        #[cfg(all(target_os = "android", feature = "cpu-boot"))]
+        self.core.request_features(compositor.features());
+        #[cfg(not(all(target_os = "android", feature = "cpu-boot")))]
+        {
+            self.core.requested_features |= compositor.features();
+        }
         self.compositor = Some(compositor);
     }
 
