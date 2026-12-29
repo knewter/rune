@@ -74,6 +74,10 @@ macro_rules! texture_formats {
                     block: astc_block(block),
                     channel: astc_channel(channel),
                 },
+                // Packed video, which only a native device offers (`FEATURES` names neither).
+                r::TextureFormat::AYUV | r::TextureFormat::Y410 => {
+                    panic!("WebGL2 has no packed 4:4:4 video texture")
+                }
             }
         }
         pub(super) const fn from_format(v: g::TextureFormat) -> r::TextureFormat {
