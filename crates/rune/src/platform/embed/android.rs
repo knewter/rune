@@ -392,6 +392,7 @@ impl<S: 'static> LayerHost<S> {
                 crate::WideColorDepth::Float16,
                 false,
                 None,
+                rune_gpu::Features::empty(),
             )
         }
         .map_err(String::from)?;
