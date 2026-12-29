@@ -30,7 +30,8 @@ mod vsync;
 pub use headless::{LayerStatus, LayerSurface};
 pub(crate) use headless::{layer, layer_showing, unlayer};
 pub(super) use headless::{
-    created, decode, due, enable, is_seeking, live_time, preload, presented_time, probe,
+    created, decode, due, enable, is_buffering, is_seeking, live_time, preload, presented_time,
+    probe,
 };
 pub(super) use self::probe::probe_info;
 
@@ -66,6 +67,8 @@ pub(crate) struct Native {
     /// The intent last folded into the phase.
     playing: bool,
     rate: f32,
+    /// Last `AudioTrackState::request_gen` forwarded to the decoder thread.
+    audio_track_gen: u64,
     /// When the frame that draws the clip next should come.
     due: Option<Instant>,
     /// Headless pictures.
@@ -100,6 +103,7 @@ impl Drop for Native {
         self.clock.set(None);
         if let Some(pipe) = self.pipe.take() {
             pipe.lock().stop = true;
+            pipe.cancel.cancel();
             pipe.poke();
         }
     }
@@ -119,9 +123,10 @@ pub(super) fn apply(shared: &Arc<Shared>) {
     let target = vsync::snap(rune_core::time::now());
     // Video opens when a frame draws it.
     native.reconcile(shared, &mut c, target, false);
+    let buffering_changed = native.sync_buffering(&mut c);
     drop(c);
     drop(native);
-    shared.settle(false);
+    shared.settle(buffering_changed);
 }
 
 /// Audio, from any thread (an edit, or its decoder's news): fold everything in. Sound has no
@@ -158,9 +163,10 @@ pub(super) fn drive(shared: &Arc<Shared>) {
         }
         _ => {}
     }
+    let buffering_changed = native.sync_buffering(&mut c);
     drop(c);
     drop(native);
-    shared.settle(false);
+    shared.settle(buffering_changed);
 }
 
 pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, target: Instant) -> bool {
@@ -175,6 +181,7 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, target: Instan
     }
     native.reconcile(shared, &mut c, target, true);
     if c.failed() {
+        native.sync_buffering(&mut c);
         native.due = None;
         return false;
     }
@@ -189,6 +196,7 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, target: Instan
     }
     let shown = native.shown;
     native.show(shared, &mut c, surface, target, lead);
+    native.sync_buffering(&mut c);
     let (active, due) = native.next(&c, now);
     native.due = due;
     let cost = now.elapsed().as_nanos();
@@ -251,6 +259,7 @@ impl Native {
         let weak = Arc::downgrade(shared);
         let job = Job {
             source: shared.source.clone(),
+            audio_source: shared.audio.as_ref().map(|a| a.source.clone()),
             kind: shared.kind,
             // Picture times count on through loops; the clip starts at its own time.
             start: c.duration.filter(|d| d.is_finite() && *d > 0.0).map_or(at, |d| at.rem_euclid(d)),
@@ -273,6 +282,11 @@ impl Native {
         self.pipe = Some(decoder::start(job));
     }
 
+    /// Mirrors the current phase's buffering state into `Control`, bumping `generation` on change.
+    fn sync_buffering(&self, c: &mut Control) -> bool {
+        c.sync_buffering(self.phase.is_buffering())
+    }
+
     /// Sound is playing: the clip's clock runs on whether or not it's drawn.
     fn sounding(&self, c: &Control) -> bool {
         !c.muted && self.facts.is_some_and(|f| f.sound.is_some())
@@ -289,6 +303,28 @@ impl Native {
                         c.open(Ok(facts.meta));
                     }
                     self.event(shared, c, Event::Opened);
+                }
+                News::Picture(picture) => {
+                    if let Some(facts) = &mut self.facts {
+                        facts.picture = Some(picture);
+                    }
+                }
+                News::Chapters(chapters) => {
+                    c.chapters_loaded = true;
+                    c.set_chapters(chapters);
+                }
+                News::VideoStreams(streams) => {
+                    c.video_streams_loaded = true;
+                    c.set_video_streams(streams);
+                }
+                News::AudioTracks { tracks, active } => {
+                    c.set_audio_tracks(tracks, active);
+                    if c.audio_tracks.requested.is_some() && c.audio_tracks.requested != active {
+                        self.audio_track_gen = c.audio_tracks.request_gen.wrapping_sub(1);
+                    }
+                }
+                News::AudioTrackSelected(active) => {
+                    c.set_active_audio_track(active);
                 }
                 News::AudioLost => {
                     if let Some(facts) = &mut self.facts {
@@ -385,6 +421,21 @@ impl Native {
         if c.rate != self.rate {
             self.rate = c.rate;
             self.event(shared, c, Event::Rate { target, rate: f64::from(c.rate) });
+        }
+        if !shared.video_only
+            && self.facts.is_some()
+            && c.audio_tracks.request_gen != self.audio_track_gen
+            && let Some(pipe) = &self.pipe
+        {
+            self.audio_track_gen = c.audio_tracks.request_gen;
+            if let Some(id) = c.audio_tracks.requested {
+                pipe.lock().audio_track = Some(id);
+                pipe.poke();
+                let pos = clip_time(c, self.held(shared.kind, target));
+                if pos > 0.0 && c.pending.is_none() {
+                    self.event(shared, c, Event::Seek { to: pos, exact: true });
+                }
+            }
         }
         if let Some(pipe) = &self.pipe {
             let mut inbox = pipe.lock();
@@ -611,15 +662,20 @@ impl Native {
         let Some(facts) = self.facts else { return };
         let Some(picture) = facts.picture else { return };
         let id = c.next_frame_id();
-        match frame.picture {
-            Pic::Gpu(planes, value) => surface.push_decoded(planes, value, id, picture.format, picture.color, picture.orient),
+        let path = match frame.picture {
+            Pic::Gpu(planes, value, path) => {
+                surface.push_decoded(planes, value, id, picture.format, picture.color, picture.hdr_peak_nits, picture.orient);
+                path
+            }
             Pic::Cpu(bytes) => {
-                if let Err(e) = surface.push_bytes_oriented(bytes, id, picture.orient) {
+                if let Err(e) = surface.push_bytes_oriented_with_peak_nits(bytes, id, picture.orient, picture.hdr_peak_nits) {
                     c.fail(e);
                     return;
                 }
+                crate::video::DecodePath::Software
             }
-        }
+        };
+        c.decode_path = Some(path);
         let duration = facts.meta.duration;
         if duration.is_finite()
             && duration > 0.0
@@ -694,5 +750,7 @@ fn clip_time(c: &Control, pts: f64) -> f64 {
     }
 }
 
+#[cfg(test)]
+mod buffering_tests;
 #[cfg(test)]
 mod tests;

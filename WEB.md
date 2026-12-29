@@ -661,6 +661,7 @@ one winit event loop and (on WebGPU) one GPU device, while keeping per-canvas li
 - **Shared state (`S`):** call `app.web_island("board", board_view)` (or `app.web_island_with(WebIsland::new(...))`, or dynamically `handle.mount_web_island(...)`). Mutating `S` in any island—or via `AppHandle::update`—automatically invalidates and schedules redraws on sibling islands sharing `S`.
 - **Independent state:** pass `WindowSpec::new("board", board_spec).canvas_id("board")` to `app.window(...)`, call `rune::web::mount_island("board", App::new(board_spec))`, or start another inline `App::new(board_spec).canvas_id("board").try_run()?`.
 - **Clean unmount:** call `IslandHandle::unmount()` to release that island's DOM listeners, `ResizeObserver`, canvas surface, borrowed canvas attributes, and `[data-rune-a11y]` mirror without disturbing sibling islands.
+- **Same-origin child documents and pop-out windows:** `Tx::open_shared_window`, `AppHandle::open_shared_window`, and `App::shared_window` open a real same-origin browser popup window via `window.open` (passing `popup=yes`, size, position/centering, and `resizable` as window features) sharing `S` with the opener. Rune attaches the popup's canvas, input/focus/clipboard/IME listeners, styles, `[data-rune-a11y]` mirror, observers, visibility tracking, and `requestAnimationFrame` to that canvas's `ownerDocument` and `defaultView`, so the popup keeps drawing while the opener tab is hidden. `Tx::focus_window`, `Tx::close_window`, `WindowHandle` close/focus/move/resize/placement, `Cx::window_key`, `on_close` (on `pagehide`/`unload` or programmatic close), and `on_open_failed` (when the browser blocks the popup or initialization fails) all apply. Call `Tx::open_shared_window` from a user-gesture handler to satisfy browser popup blockers. Direct canvases mounted via `WebIsland::from_canvas` / `rune::web::mount_canvas` in another same-origin document also inherit `ownerDocument` / `defaultView` scoping.
 
 ### Hosting islands from JavaScript and React
 
@@ -1109,6 +1110,22 @@ Cut/Copy/Paste/Select All menu rather than the native iOS callout bar. If iOS hi
 software keyboard while leaving the hidden input as `document.activeElement` (for example with a
 hardware keyboard or iPad's keyboard-hide key), the field remains focused and keeps drawing its
 caret like a native iOS text field, and tapping it again re-presents the keyboard.
+
+**Caret blink rate:** browsers expose no API to read the OS cursor blink rate (such as Windows'
+`GetCaretBlinkTime` / `CursorBlinkRate`, macOS's `NSTextInsertionPointBlinkPeriodOn`/`Off`, or
+Linux's `cursor-blink` / `cursor-blink-time`), so Rune Web — and any other target outside native
+Windows, macOS, and Linux — defaults to a fixed 500 ms on / 500 ms off cycle. Enabling
+`prefers-reduced-motion: reduce` keeps carets steady, and individual fields can opt out with
+`El::caret_blink(false)` (or process-wide via `rune::set_caret_blink_timeout(Duration::ZERO)`). To
+honor a user-chosen blink rate, call `rune::set_caret_blink_rate` from Rust (`CaretBlinkRate::System`,
+`CaretBlinkRate::Off`, `CaretBlinkRate::symmetric(phase)`, or `CaretBlinkRate::Period { on, off }`),
+or supply it from the host page in JavaScript — before mount with `globalThis.RUNE_CARET_BLINK`, or
+live while any canvas or island is mounted with `globalThis.rune.setCaretBlink(value)`. Accepted JS
+values are `false` / `'off'` / `0` (steady caret), a positive number in milliseconds (symmetric
+on/off), `{ on, off }` in milliseconds (asymmetric; non-positive or non-finite disables blinking),
+or `null` / `undefined` / `'system'` (restore the 500 ms default). Positive phases clamp to
+`50 ms..=60 s`, Rust's `set_caret_blink_rate` takes precedence over the host-page value, and
+persistence (such as `localStorage`) stays in the host app.
 
 Secure fields use an `<input type="password">` with `autocomplete="current-password"` and
 autocorrect, autocapitalize and spellcheck disabled. It is emptied after every input; the

@@ -109,6 +109,8 @@ impl NodeCold {
     #[doc(hidden)] pub mount_whole: bool,
     /// `El::modal_exempt`: keep this subtree live outside active modal isolation.
     #[doc(hidden)] pub modal_exempt: bool,
+    /// `El::contents`: drop this element's own layout box (CSS `display: contents`).
+    #[doc(hidden)] pub contents: bool,
     /// `El::matched` id, with the element's own (not inherited) layout spring.
     #[doc(hidden)] pub matched: Option<(Rc<str>, Option<Spring>)>,
     #[doc(hidden)] pub matched_motion: Option<Box<rune_motion::Anim>>,
@@ -132,6 +134,8 @@ impl NodeCold {
     #[doc(hidden)] pub scroll_physics: Option<crate::el::SharedScrollPhysics>,
     /// `El::key_scroll`: per-viewport keyboard scrolling and `Tx::scroll_page` override.
     #[doc(hidden)] pub key_scroll: Option<crate::el::KeyScroll>,
+    /// `El::focus_reveal`: per-viewport focus-reveal scrolling override.
+    #[doc(hidden)] pub focus_reveal: Option<crate::el::FocusReveal>,
     /// `El::sticky_top`, `El::sticky_bottom` and `El::stuck_shadow`.
     #[doc(hidden)] pub sticky: Option<Box<crate::el::Sticky>>,
     #[doc(hidden)] pub growth: Option<Box<GrowthSpec>>,
@@ -387,6 +391,7 @@ impl crate::cold::Empty for NodeRare {
         opacity_in_unprompted: false,
         mount_whole: false,
         modal_exempt: false,
+        contents: false,
         matched: None,
         matched_motion: None,
         above: None,
@@ -414,6 +419,7 @@ impl crate::cold::Empty for NodeRare {
         scroll_snap: None,
         scroll_physics: None,
         key_scroll: None,
+        focus_reveal: None,
         sticky: None,
         growth: None,
         glide: None,
@@ -552,6 +558,7 @@ impl NodeRare {
                 .saturating_add(vec_cap_bytes(&inp.decoration_double_underlines))
                 .saturating_add(vec_cap_bytes(&inp.decoration_overlines))
                 .saturating_add(vec_cap_bytes(&inp.decoration_lines))
+                .saturating_add(vec_cap_bytes(&inp.decoration_span_boxes))
                 .saturating_add(vec_cap_bytes(&inp.highlights))
                 .saturating_add(vec_cap_bytes(&inp.line_fills))
                 .saturating_add(vec_cap_bytes(&inp.line_widgets))

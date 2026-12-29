@@ -94,7 +94,7 @@ pub use crate::states::{StateAccess, StateRef};
 pub use direction::Direction;
 #[doc(hidden)] pub use direction::{DirEffect, DirEvent, Flow, Pin, mirror_anchor, mirror_shadows, mirror_side, mirror_visual, step as step_direction};
 #[cfg(any(feature = "a11y-tree", feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
-#[doc(hidden)] pub use direction::flatten_lang_ranges;
+#[doc(hidden)] pub use direction::{flatten_lang_ranges, flatten_mark_ranges, has_marked_highlight};
 pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo, DropOffer, DropReadError, DropReadRequest, FileDragId};
 #[doc(hidden)] pub use drop::{DropHoverFn, DropSpec};
 pub use focus::{FocusGroupAxis, FocusGroupMove};
@@ -138,7 +138,7 @@ pub use rare::AsHostedNativeView;
 #[doc(hidden)] pub use rare::{HostedNativeView, HostedNativeViewSlot};
 #[doc(hidden)] pub use rare::{ElCold, ElColdSlot, ElColdSlotInner, ElFlags, ElKey, ElRare, RoleTag, RowBottom, VirtualFlat};
 pub use rune_motion::Cycle;
-pub use scroll::{DragAutoScroll, HostMomentum, HostTrackpadScrollPhysics, KeyScroll, KeyboardDismissMode, MaintainVisibleContentPosition, OverscrollBehavior, ScrollFade, ScrollMotion, ScrollPhysics, ScrollPhysicsBounds, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType, ScrollSpec, SharedScrollPhysics, TouchScrollPhysics, TrackpadScrollPhysics, VisibleRows, WebTrackpadScrollPhysics};
+pub use scroll::{DragAutoScroll, FocusReveal, HostMomentum, HostTrackpadScrollPhysics, KeyScroll, KeyboardDismissMode, MaintainVisibleContentPosition, OverscrollBehavior, ScrollFade, ScrollMotion, ScrollPhysics, ScrollPhysicsBounds, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType, ScrollSpec, SharedScrollPhysics, TouchScrollPhysics, TrackpadScrollPhysics, VisibleRows, WebTrackpadScrollPhysics};
 #[doc(hidden)] pub use scroll::{AtBottomFn, FadeStyle, ScrollAxes, ScrollEdges, ScrollSnapFn, ScrollSnapSpec, VisibleRowsDetailFn, VisibleRowsFn};
 pub use selection_scope::{apply_selection_off, freeze_selected, selection_off};
 pub use selection_style::{CaretShape, CaretStyle, SelectionStyle};
@@ -149,7 +149,7 @@ pub use text_spec::{InlineTextStr, IntoTextStr, LineFill, RevealUnit, SealedSpan
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub use tx::PreparedRequest;
 #[doc(hidden)]
-pub use tx::{SharedWindowOpen, SharedWindowRequest};
+pub use tx::{SharedWindowOpen, SharedWindowRequest, WindowTxRequest};
 #[doc(hidden)] pub use tx::{Commit, ElementsReadFn, FocusAsk, FrameDamageReadFn, GpuResourcesRead, LayoutReadFn, LinksReadFn, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualGuard, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, KeymapSnapshot, KeymapTxOp, MotionSource, PickRead, PresentedReadFn, SelectRequest, SubtreeCaptureFn, SubtreeCaptureRequest, SubtreeCaptureTarget, TraceCalls, innermost_hover_key, normalize_wake_deadline};
 pub use tx::{AppHideRequest, DEFAULT_SUBTREE_CAPTURE_MAX_BYTES, InputCause, PressActivation, ScrollAlign, ScrollFling, ScrollGlide, Shell, StandardUndoItem, StandardUndoState, SubtreeCaptureOptions, Tx, WakeKey, WheelForward};
 #[cfg(feature = "test-support")]
@@ -159,7 +159,7 @@ pub use virtual_rows::{GridSection, GridSectionItem};
 #[doc(hidden)] pub use visual::{ClipAxes, DEFAULT_PERSPECTIVE_PT, PaintContain, PassiveShapeMode, ShapeBuilder, SubtreeTransform, Transform3d, VisualColdSlot, VisualFlags, shape_has_unquantized_op, shape_has_unshiftable_ops};
 pub use visual::{Visual, VisualCold, VisualRare, VisualRareExtra};
 #[doc(hidden)] pub use visuals::{GradientGeometry, LinearMask, RadialGradient, ScreenUnitOverride};
-pub use visuals::{DotCycle, DotCycleDot, GlyphRun, LayerFilter, Outline, RadialRadius, ScaleMode, ScreenScale, Shadow, glyph_run, lottie, lottie_fit, lottie_static};
+pub use visuals::{BlurStyle, ColorFilter, DotCycle, DotCycleDot, GlyphRun, LayerFilter, Outline, RadialRadius, RenderEffect, RenderEffectChain, ScaleMode, ScreenScale, Shadow, TileMode, glyph_run, lottie, lottie_fit, lottie_static, radius_to_sigma, sigma_to_radius};
 
 /// Transparent glyph-less text layer backed by app-placed character boxes
 /// ([`PositionedText`](crate::PositionedText)), for selectable, copyable, and accessible text over

@@ -434,8 +434,11 @@ impl Host {
 
             if configure_ok {
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-                if defer_wayland_transparent {
-                    w.native.wayland_pending_transparent = true;
+                {
+                    w.native.wayland_under_alpha.reset();
+                    if defer_wayland_transparent {
+                        w.native.wayland_pending_transparent = true;
+                    }
                 }
                 let effective_srgb = effective_srgb_blend_for_config(&w.config, srgb_blend);
                 let target_format = w.composition_target_format(effective_srgb);
@@ -493,7 +496,7 @@ impl Host {
         }
 
         self.recreating_for_transparency = true;
-        let result = self.try_create(event_loop, None, had_focus);
+        let result = self.try_create_with_fallback(event_loop, None, had_focus);
         self.recreating_for_transparency = false;
         self.finish_create(result);
 
@@ -572,6 +575,7 @@ impl Host {
             w.reset_cursor_core(self.app.rt());
         }
         self.mods = ModifiersState::empty();
+        self.revoke_stall_present();
         if let Some(w) = &self.win {
             w.hide();
         }
@@ -629,7 +633,7 @@ impl Host {
 /// the node still holds the previous opaque buffer, leaving everything behind the window culled
 /// until a move or resize (#12140).
 #[inline]
-fn should_defer_wayland_transparent(
+pub(crate) fn should_defer_wayland_transparent(
     wayland: bool,
     was_transparent: bool,
     transparent: bool,

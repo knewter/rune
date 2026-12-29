@@ -158,6 +158,7 @@ pub use rune_render_core::MAX_BACKDROP_BLURS;
 #[doc(hidden)]
 pub use rune_render_core::PINNED_KINDS;
 pub use rune_render_core::PrewarmEffects;
+pub use rune_render_core::BackdropBlurBatching;
 pub use rune_render_core::BlurPolicy;
 pub use rune_render_core::RenderTier;
 pub use rune_render_core::RendererKind;
@@ -257,14 +258,15 @@ pub use rune_render_core::{
     MAX_SPATIAL_NODES, MIN_COMPACT_GLYPH_RUN, MemoryDomain, NO_CLIP, OwnerResidency, ResidencyLedger, ResourceOwner,
     SharedAllocation, SharedHandleKey, SpatialNode, SplitFailure, UploadPrefixRejectReasons, UploadPrefixStats,
     WIDE_INSTANCE_BYTES, WindowResidency, classify_logical_instances, layer_mip_level_count, mip_chain_bytes,
-    pack_clip_radii, pack_fade, residency_ledger_snapshot, residency_tracking_enabled,
+    pack_clip_radii, pack_fade, push_blended_draw, push_blended_draw_in_clip,
+    residency_ledger_snapshot, residency_tracking_enabled,
     set_residency_tracking, texture_logical_bytes, unpack_clip_radii, unpack_fade,
     window_residency_snapshot,
 };
 #[allow(unused_imports)]
 #[doc(hidden)] pub use rune_render_core::{
     BACKDROP_FILTER_PARAM, BACKDROP_SHARED_FILL, BackdropCompositeUniform, DropShadowEntry, ElementShaderDraw, ElementShaderTexture, Globals, INSTANCE_WORDS, KeptDraw, LAYER_DROP_SHADOW_PARAM, LAYER_FADE_STOPS_PARAM, LAYER_MASK_PARAM, MAX_DROP_SHADOWS, MAX_SHADER_TEXTURES,
-    LAYER_MOTION_BLUR_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM, LayerDropShadowDraw, LayerMaskDraw,
+    LAYER_MOTION_BLUR_PARAM, LAYER_RENDER_EFFECT_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM, LayerDropShadowDraw, LayerMaskDraw, LayerRenderEffectDraw,
     LayerMotionBlurDraw, LayerScrollFadeBlurDraw, LayerTransform, MAX_CACHE_DIM, MAX_RECTS,
     MIN_SCROLL_FADE_BLUR_PX, STOP_FADE_BIAS, ScrollFadeBlurEdge, ScrollFadeExemptRange,
     DrawChunkRef, ShaderError, UploadPrefixProof, affine_bounds, effect_mark,

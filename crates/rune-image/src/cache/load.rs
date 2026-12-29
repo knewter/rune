@@ -22,7 +22,7 @@ fn capture_for_bytes(bytes: &[u8]) -> SvgFontSnapshot {
 /// resting nearest-pixel snap as `El::pixels_fit` (`place::snap_box_axis`), clamped to
 /// `1..=MAX_SIDE` (non-finite or non-positive inputs clamp to 1 px).
 #[inline]
-fn resized_pixels(size_pt: f32, scale: f32) -> u32 {
+pub(super) fn resized_pixels(size_pt: f32, scale: f32) -> u32 {
     if !size_pt.is_finite() || !scale.is_finite() || size_pt <= 0.0 || scale <= 0.0 {
         return 1;
     }
@@ -31,7 +31,7 @@ fn resized_pixels(size_pt: f32, scale: f32) -> u32 {
 }
 
 #[inline]
-const fn fit_tag(fit: SurfaceFit) -> u8 {
+pub(super) const fn fit_tag(fit: SurfaceFit) -> u8 {
     match fit {
         SurfaceFit::Fit => 0,
         SurfaceFit::Fill => 1,
@@ -80,11 +80,11 @@ impl ImageCache {
     /// every frame on the worker, and plays only while an element draws it in a shown window.
     /// On web the browser decodes everything but PNG, SVG and ICNS (and PNG/ICNS too when the
     /// `png` feature is disabled), matching the raster formats Chrome decodes (including animated
-    /// AVIF and JPEG XL). Animated GIF, animated WebP and browser-decoded APNG decode every frame
-    /// through WebCodecs `ImageDecoder` where available (Chrome, Edge and Firefox), feeding the
-    /// same timing, loop count and memory-budget rules as native; where `ImageDecoder` is absent
-    /// (such as Safari), they fall back to their first frame through `createImageBitmap`, as do
-    /// animated AVIF and animated JPEG XL.
+    /// AVIF and JPEG XL). Animated GIF, animated WebP, animated AVIF (`avis`) and browser-decoded
+    /// APNG decode every frame through WebCodecs `ImageDecoder` where available, feeding the same
+    /// timing, loop count and memory-budget rules as native; where `ImageDecoder` is absent or
+    /// lacks the format, they fall back to their first frame through `createImageBitmap`, as does
+    /// animated JPEG XL.
     #[inline]
     pub fn load(&self, bytes: impl Into<Arc<[u8]>>) -> Image {
         self.load_arc(bytes.into())

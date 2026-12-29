@@ -152,6 +152,7 @@ fn exact_nonzero_mask(path: &[Cmd]) -> (Vec<u8>, rune_svg::Placement) {
         .render()
 }
 
+#[track_caller]
 fn assert_masks_close(
     got: &(Vec<u8>, rune_svg::Placement),
     want: &(Vec<u8>, rune_svg::Placement),
@@ -356,8 +357,8 @@ fn ordinary_glyphs_stay_untouched_with_original_curves() {
         Cmd::Close,
     ]);
     ordinary.extend(rect_cw(5.0, 5.0, 15.0, 15.0));
-    // Same-direction overlap (winding +2 in overlap, never negative).
-    ordinary.extend(rect_ccw(18.0, 2.0, 24.0, 18.0));
+    // Disjoint same-direction contour (winding stays +1, never overlapping).
+    ordinary.extend(rect_ccw(22.0, 2.0, 26.0, 18.0));
 
     let mut scratch = SmoothingScratch::default();
     scratch.path_a.extend_from_slice(&ordinary);
@@ -396,4 +397,211 @@ fn smoothed_glyph_ttf_dilates_by_contour_direction_without_seams() {
     let got_small = smoothed_glyph(&small_ttf, 0, &[], 1, 24.0, 0.0, ink).expect("small mask");
     let want_solid = smoothed_glyph(&solid_ttf, 0, &[], 1, 24.0, 0.0, ink).expect("solid mask");
     assert_eq!(got_small, want_solid);
+}
+
+#[test]
+fn same_winding_overlapping_contours_are_counted_once() {
+    let ppem = 24.0;
+    let r = radius_for_bucket(ppem, 0);
+    let render = |path: &Path, pipeline: ApplePipeline, rad: f64| {
+        mask(&prepare_outline(path, pipeline, ppem, rad, [0.0, 0.0], None))
+    };
+
+    // Duplicate identical CCW rectangles at fractional pixel coordinates must not double coverage.
+    let single: Path = rect_ccw(0.35, 0.25, 11.65, 9.75).into();
+    let mut doubled = single.clone();
+    doubled.extend(rect_ccw(0.35, 0.25, 11.65, 9.75));
+    assert_eq!(
+        render(&doubled, ApplePipeline::SMOOTHED, r),
+        render(&single, ApplePipeline::SMOOTHED, r),
+    );
+    assert_eq!(
+        render(&doubled, ApplePipeline::UNSMOOTHED, 0.0),
+        render(&single, ApplePipeline::UNSMOOTHED, 0.0),
+    );
+
+    // Partial same-winding overlap sharing the left/top/bottom edges, alongside a separate CW hole.
+    let mut with_hole = single.clone();
+    with_hole.extend(rect_cw(6.5, 2.5, 9.5, 7.5));
+    let mut with_overlap = with_hole.clone();
+    with_overlap.extend(rect_ccw(0.35, 0.25, 4.5, 9.75));
+    assert_masks_close(
+        &render(&with_overlap, ApplePipeline::SMOOTHED, r),
+        &render(&with_hole, ApplePipeline::SMOOTHED, r),
+        2,
+    );
+
+    // Crossing CCW bars (plus sign) whose shared interior meets at fractional pixel edges.
+    let mut cross: Path = rect_ccw(0.4, 3.35, 11.6, 6.65).into();
+    cross.extend(rect_ccw(4.35, 0.25, 7.65, 9.75));
+    assert_masks_close(
+        &render(&cross, ApplePipeline::SMOOTHED, r),
+        &exact_nonzero_mask(&dilate(&cross, r, r)),
+        1,
+    );
+    assert_masks_close(
+        &render(&cross, ApplePipeline::UNSMOOTHED, 0.0),
+        &exact_nonzero_mask(&cross),
+        1,
+    );
+
+    // Diagonal CCW leg meeting a vertical CCW stem (as in variable-font `K` / `A` joints).
+    let mut joint: Path = rect_ccw(1.2, 0.0, 3.4, 12.0).into();
+    joint.extend([
+        Cmd::Move([2.1, 5.3]),
+        Cmd::Line([3.2, 3.6]),
+        Cmd::Line([10.6, 10.4]),
+        Cmd::Line([9.2, 11.8]),
+        Cmd::Close,
+    ]);
+    assert_masks_close(
+        &render(&joint, ApplePipeline::SMOOTHED, r),
+        &exact_nonzero_mask(&dilate(&joint, r, r)),
+        1,
+    );
+
+    // Single self-overlapping contour whose tab folds back over its own interior (winding +2).
+    let self_overlap = vec![
+        Cmd::Move([0.35, 0.25]),
+        Cmd::Line([11.65, 0.25]),
+        Cmd::Line([11.65, 9.75]),
+        Cmd::Line([0.35, 9.75]),
+        Cmd::Line([0.35, 3.5]),
+        Cmd::Line([4.5, 3.5]),
+        Cmd::Line([4.5, 6.5]),
+        Cmd::Line([0.35, 6.5]),
+        Cmd::Close,
+    ];
+    let got_self = render(&self_overlap, ApplePipeline::SMOOTHED, r);
+    assert_masks_close(&got_self, &exact_nonzero_mask(&dilate(&self_overlap, r, r)), 1);
+    assert_masks_close(&got_self, &render(&single, ApplePipeline::SMOOTHED, r), 3);
+
+    // End-to-end `smoothed_glyph` on a synthetic TrueType glyph with overlapping CW contours.
+    let box_cw = [(16, 12), (16, 388), (464, 388), (464, 12)];
+    let sub_cw = [(16, 12), (16, 388), (200, 388), (200, 12)];
+    let ink = SmoothingInk::of(Color::BLACK);
+    let ttf_single = build_single_glyph_ttf(960, &[&box_cw]);
+    let ttf_overlap = build_single_glyph_ttf(960, &[&box_cw, &sub_cw]);
+    let got = smoothed_glyph(&ttf_overlap, 0, &[], 1, 24.0, 0.0, ink).expect("overlap mask");
+    let want = smoothed_glyph(&ttf_single, 0, &[], 1, 24.0, 0.0, ink).expect("single mask");
+    assert_eq!(got.1, want.1);
+    let max_diff = got.0.iter().zip(&want.0).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+    assert!(max_diff <= 1, "ttf overlap max_diff={max_diff}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn san_francisco_overlapping_strokes_match_exact_nonzero() {
+    use rune_font::{FontRef, Tag};
+
+    use super::super::{autohint, design_outline, flatten, truetype_metrics};
+
+    let Ok(data) = std::fs::read("/System/Library/Fonts/SFNS.ttf") else {
+        return;
+    };
+    let font = FontRef::from_index(&data, 0).expect("SFNS face");
+    let cmap = font.cmap().expect("SFNS cmap");
+    let mut coords = Vec::new();
+    font.normalize_coords(&[(Tag::new(*b"opsz"), 17.0), (Tag::new(*b"wght"), 400.0)], &mut coords)
+        .expect("normalize SFNS coords");
+    let raw: Vec<i16> = coords.iter().map(|c| c.to_raw()).collect();
+    let metrics = truetype_metrics(&font, &raw);
+    let ppem = 13.0;
+    let r = radius_for_bucket(ppem, 0);
+
+    for ch in ['K', 'A', 'X', 'e', '6', '#', '&', '+', '$'] {
+        let gid = cmap.map(ch).expect("glyph in SFNS").to_u16();
+        let outline = design_outline(&font, &raw, gid, ppem).expect("outline");
+        let got = mask(&prepare_outline(&outline, ApplePipeline::SMOOTHED, ppem, r, [0.0, 0.0], metrics));
+
+        let mut ref_path = dilate(&outline, r, r);
+        if let Some(t) = metrics.and_then(|m| autohint(m, ppem, r)) {
+            for c in &mut ref_path {
+                *c = c.map(|v| [v[0], t.apply(v[1])]);
+            }
+        }
+        let mut flat = Path::new();
+        flatten::flatten_into(&ref_path, &mut flat);
+        let want = exact_nonzero_mask(&flat);
+        assert_masks_close(&got, &want, 2);
+    }
+}
+#[test]
+fn touching_frame_and_plate_contours_count_shared_edges_once() {
+    let ppem = 24.0;
+    let r = radius_for_bucket(ppem, 0);
+    let draw = |path: &[Cmd]| {
+        mask(&prepare_outline(path, ApplePipeline::SMOOTHED, ppem, r, [0.0, 0.0], None))
+    };
+
+    // Outer frame with an inner opening, plus a plate filling that opening and its own hole that
+    // leaves a vertical bar on the right. Every seam touches without overlapping pre-dilation.
+    let mut touching: Path = rect_ccw(2.0, 2.0, 14.0, 14.0).into();
+    touching.extend(rect_cw(5.0, 5.0, 11.0, 11.0));
+    touching.extend(rect_ccw(5.0, 5.0, 11.0, 11.0));
+    touching.extend(rect_cw(5.0, 5.0, 9.0, 11.0));
+
+    let mut plain: Path = rect_ccw(2.0, 2.0, 14.0, 14.0).into();
+    plain.extend(rect_cw(5.0, 5.0, 9.0, 11.0));
+    assert_masks_close(&draw(&touching), &draw(&plain), 2);
+}
+
+#[test]
+fn touching_horizontal_vertical_and_diagonal_contours_count_once() {
+    let ppem = 24.0;
+    let r = radius_for_bucket(ppem, 0);
+    let draw = |path: &[Cmd]| {
+        mask(&prepare_outline(path, ApplePipeline::SMOOTHED, ppem, r, [0.0, 0.0], None))
+    };
+
+    // Stacked rectangles touching strictly along a horizontal edge (fractional vertical sides).
+    let mut stacked: Path = rect_ccw(1.35, 1.0, 9.65, 6.0).into();
+    stacked.extend(rect_ccw(1.35, 6.0, 9.65, 11.0));
+    let tall: Path = rect_ccw(1.35, 1.0, 9.65, 11.0).into();
+    assert_masks_close(&draw(&stacked), &draw(&tall), 2);
+
+    // Side-by-side rectangles touching strictly along a vertical edge (fractional horizontal sides).
+    let mut beside: Path = rect_ccw(1.0, 1.35, 6.0, 9.65).into();
+    beside.extend(rect_ccw(6.0, 1.35, 11.0, 9.65));
+    let wide: Path = rect_ccw(1.0, 1.35, 11.0, 9.65).into();
+    assert_masks_close(&draw(&beside), &draw(&wide), 2);
+
+    // Two right triangles sharing a diagonal hypotenuse.
+    let diag: Path = vec![
+        Cmd::Move([1.35, 1.25]),
+        Cmd::Line([9.65, 1.25]),
+        Cmd::Line([9.65, 9.75]),
+        Cmd::Close,
+        Cmd::Move([1.35, 1.25]),
+        Cmd::Line([9.65, 9.75]),
+        Cmd::Line([1.35, 9.75]),
+        Cmd::Close,
+    ];
+    let mut probe = SmoothingScratch { path_a: diag.clone(), ..Default::default() };
+    assert!(!resolve_into(&mut probe, false), "shared diagonal edge must trigger post-dilation union");
+    assert_masks_close(&draw(&diag), &exact_nonzero_mask(&dilate(&diag, r, r)), 2);
+}
+
+#[test]
+fn collapsed_touching_contour_and_unsmoothed_touch_stay_plain() {
+    // A zero-area contour lying along a real contour's edge is dropped without forcing a union.
+    let base: Path = rect_ccw(1.0, 1.0, 9.0, 9.0).into();
+    let mut with_collapsed = base.clone();
+    with_collapsed.extend(rect_ccw(9.0, 1.0, 9.0, 9.0));
+    let mut scratch = SmoothingScratch { path_a: with_collapsed, ..Default::default() };
+    assert!(resolve_into(&mut scratch, false));
+    assert_eq!(scratch.path_a, base);
+
+    // Well-separated contours stay plain.
+    let mut separate = base;
+    separate.extend(rect_ccw(12.0, 1.0, 18.0, 9.0));
+    let mut scratch = SmoothingScratch { path_a: separate, ..Default::default() };
+    assert!(resolve_into(&mut scratch, false));
+
+    // Without dilation (`unite = true`), touching non-overlapping contours are left untouched.
+    let mut stacked: Path = rect_ccw(1.0, 1.0, 9.0, 5.0).into();
+    stacked.extend(rect_ccw(1.0, 5.0, 9.0, 9.0));
+    let mut scratch = SmoothingScratch { path_a: stacked.clone(), ..Default::default() };
+    assert!(resolve_into(&mut scratch, true));
+    assert_eq!(scratch.path_a, stacked);
 }

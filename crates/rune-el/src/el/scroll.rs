@@ -684,6 +684,9 @@ mod maintain;
 pub use maintain::MaintainVisibleContentPosition;
 
 mod offset_chain;
+mod focus_reveal;
+pub use focus_reveal::FocusReveal;
+
 mod key;
 pub use key::KeyScroll;
 

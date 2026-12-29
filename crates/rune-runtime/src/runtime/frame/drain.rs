@@ -255,7 +255,7 @@ impl RuntimeCore {
                 action,
                 Action::Key { stage: false, .. }
                     | Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, _, _)
-                    | Action::KeyboardEdit { .. } | Action::Press(..) | Action::Focus(..)
+                    | Action::KeyboardEdit { .. } | Action::Press(..) | Action::Focus(..) | Action::FocusControl(_)
             ) {
                 self.kbd.focus_owed = None;
                 self.kbd.pending_virtual_focus = None;
@@ -353,6 +353,10 @@ impl RuntimeCore {
                     }
                 };
                 self.record_action_result(res, input, true, ctx, #[cfg(debug_assertions)] checks);
+                if !*ctx.ran && !*ctx.ran_layout && !res.retained_only
+                    && ctx.tx.cold().is_some_and(|c| c.focus_to.is_some())
+                    && self.focus_mounted_ask(app, ctx.tx) && input
+                { *ctx.why |= CommitWhy::INPUT; }
                 ctx.deferred_text_edit = if text_kind == TextActionKind::None {
                     None
                 } else {

@@ -297,6 +297,128 @@ fn tab_reveals_whole_ring_of_padded_focus_within_ring_box() {
 }
 
 #[test]
+fn padded_focus_within_ring_box_clears_scroll_margin() {
+    #[derive(Clone, Copy)]
+    struct Spec {
+        vp_h: f32,
+        margin: f32,
+        pad: f32,
+        ring_w: f32,
+        ring_off: f32,
+    }
+
+    fn view(s: &Spec, _: &mut Cx<Spec>) -> El {
+        col()
+            .key("vp")
+            .size(200.0, s.vp_h)
+            .scroll(SCROLL)
+            .scroll_margin(s.margin)
+            .children((0..5).map(|i| button(format!("before{i}"), 30.0)))
+            .child(
+                col()
+                    .key("box")
+                    .padding(s.pad)
+                    .focus_within_ring(s.ring_w, s.ring_off, Color::WHITE)
+                    .child(button("field", 30.0).no_focus_ring()),
+            )
+            .children((0..5).map(|i| button(format!("after{i}"), 30.0)))
+    }
+
+    // scroll_margin (12) exceeds ring reach (4): the padded box clears 12 on both scroll directions.
+    let spec = Spec { vp_h: 100.0, margin: 12.0, pad: 8.0, ring_w: 2.0, ring_off: 2.0 };
+    let mut rt = Runtime::new(spec, view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus_and_reveal("field", false));
+    rt.frame(0.0);
+    assert_eq!(focused_of(&rt).0, "field");
+    assert_inside_y("box down", rect_of(&rt, "box"), rect_of(&rt, "vp"), 12.0);
+
+    rt.update(|_, tx| tx.focus_and_reveal("after4", false));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus_and_reveal("field", false));
+    rt.frame(0.0);
+    assert_inside_y("box up", rect_of(&rt, "box"), rect_of(&rt, "vp"), 12.0);
+
+    // Ring reach (3 + 5 = 8) exceeds scroll_margin (4): the larger ring reach wins from the box.
+    let wide_ring = Spec { vp_h: 100.0, margin: 4.0, pad: 8.0, ring_w: 3.0, ring_off: 5.0 };
+    let mut wrt = Runtime::new(wide_ring, view, (200.0, 100.0), Env::new(true, 1.0));
+    wrt.frame(0.0);
+    wrt.update(|_, tx| tx.focus_and_reveal("field", false));
+    wrt.frame(0.0);
+    assert_inside_y("box wide ring", rect_of(&wrt, "box"), rect_of(&wrt, "vp"), 8.0);
+
+    // Tight viewport: box (50) + ring (2*4) fits in 60, while box + scroll_margin (2*12) does not.
+    // The control and the box's ring stay unclipped.
+    let tight = Spec { vp_h: 60.0, margin: 12.0, pad: 10.0, ring_w: 2.0, ring_off: 2.0 };
+    let mut trt = Runtime::new(tight, view, (200.0, 60.0), Env::new(true, 1.0));
+    trt.frame(0.0);
+    trt.update(|_, tx| tx.focus_and_reveal("field", false));
+    trt.frame(0.0);
+    assert_inside_y("tight field", rect_of(&trt, "field"), rect_of(&trt, "vp"), 0.0);
+    assert_inside_y("tight box ring", rect_of(&trt, "box"), rect_of(&trt, "vp"), 4.0);
+
+    // Horizontal axis: padded box clears scroll_margin on scroll_x.
+    fn hview(_: &(), _: &mut Cx<()>) -> El {
+        row()
+            .key("hvp")
+            .size(120.0, 60.0)
+            .scroll_x()
+            .scroll_margin(12.0)
+            .children((0..4).map(|i| hbutton(format!("h{i}"), 40.0)))
+            .child(
+                row()
+                    .key("hbox")
+                    .padding(8.0)
+                    .focus_within_ring(2.0, 2.0, Color::WHITE)
+                    .child(hbutton("hfield", 40.0).no_focus_ring()),
+            )
+            .children((0..2).map(|i| hbutton(format!("ha{i}"), 40.0)))
+    }
+    let mut hrt = Runtime::new((), hview, (120.0, 60.0), Env::new(true, 1.0));
+    hrt.frame(0.0);
+    hrt.update(|_, tx| tx.focus_and_reveal("hfield", false));
+    hrt.frame(0.0);
+    assert_inside_x("hbox", rect_of(&hrt, "hbox"), rect_of(&hrt, "hvp"), 12.0);
+
+    // Oversized box with scroll_margin: middle control stays clear of the margin; bottom control
+    // also keeps the box's bottom edge clear of scroll_margin.
+    fn tall_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(200.0, 100.0)
+            .scroll(SCROLL)
+            .scroll_margin(12.0)
+            .child(el().size(200.0, 40.0))
+            .child(
+                col()
+                    .key("tall")
+                    .padding(8.0)
+                    .focus_within_ring(2.0, 2.0, Color::WHITE)
+                    .child(button("top_btn", 30.0).no_focus_ring())
+                    .child(el().size(200.0, 120.0))
+                    .child(button("mid_btn", 30.0).no_focus_ring())
+                    .child(el().size(200.0, 120.0))
+                    .child(button("bot_btn", 30.0).no_focus_ring()),
+            )
+            .child(el().size(200.0, 40.0))
+    }
+    let mut lrt = Runtime::new((), tall_view, (200.0, 100.0), Env::new(true, 1.0));
+    lrt.frame(0.0);
+    lrt.update(|_, tx| tx.focus_and_reveal("mid_btn", false));
+    lrt.frame(0.0);
+    assert_inside_y("mid_btn", rect_of(&lrt, "mid_btn"), rect_of(&lrt, "vp"), 12.0);
+    lrt.update(|_, tx| tx.focus_and_reveal("bot_btn", false));
+    lrt.frame(0.0);
+    let vp = rect_of(&lrt, "vp");
+    let tall = rect_of(&lrt, "tall");
+    assert_inside_y("bot_btn", rect_of(&lrt, "bot_btn"), vp, 12.0);
+    assert!(
+        tall[1] + tall[3] <= vp[1] + vp[3] - 12.0 + 0.5,
+        "bottom of tall box {tall:?} should clear scroll_margin inside {vp:?}",
+    );
+}
+
+#[test]
 fn focus_within_ring_larger_than_viewport_prioritizes_control_and_ignores_outer_ring() {
     fn tall_view(_: &(), _: &mut Cx<()>) -> El {
         col()
@@ -596,4 +718,181 @@ fn focusing_element_taller_than_viewport_keeps_nearest_edge_in_view() {
     // End in view while start is far above: aligns end to the viewport bottom.
     let (offset, top) = run(20.0, 1400.0, via_tx);
     assert!((offset - 1220.0).abs() < 0.5 && (top + 1500.0 - 300.0).abs() < 0.5, "end in view: top={top} offset={offset}");
+}
+
+#[test]
+fn tx_focus_when_shown_and_reveal_waits_and_reveals_on_mount() {
+    #[derive(Default)]
+    struct State {
+        tick: u32,
+        show_late: bool,
+        show_scoped: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut vp = col()
+            .key("vp")
+            .size(200.0, 100.0)
+            .scroll(SCROLL)
+            .scroll_margin(10.0)
+            .child(col().key("row-a").child(button("cell", 30.0)))
+            .children((0..8).map(|i| button(format!("r{i}"), 30.0)));
+        if s.show_late {
+            vp = vp.child(button("late", 30.0).focus_ring(2.0, 2.0, Color::WHITE));
+        }
+        if s.show_scoped {
+            vp = vp.child(col().key("row-b").child(button("cell", 30.0)));
+        }
+        let _ = s.tick;
+        vp
+    }
+
+    // Waits across multiple commits, then focuses and reveals on the frame the element mounts.
+    let mut rt = Runtime::new(State::default(), view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus_when_shown_and_reveal("late", false));
+    rt.frame(0.0);
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(0.0);
+    assert_eq!(rt.scroll_offset_f64("vp").unwrap().1, 0.0);
+
+    rt.update(|s, _| s.show_late = true);
+    rt.frame(0.0);
+    let (key, rect) = focused_of(&rt);
+    assert_eq!(key, "late");
+    assert_inside_y("late", rect, rect_of(&rt, "vp"), 0.0);
+
+    // Already-shown element focuses and reveals immediately, matching Tx::focus_and_reveal.
+    rt.update(|_, tx| tx.focus_when_shown_and_reveal("r0", true));
+    rt.frame(0.0);
+    let (key, rect) = focused_of(&rt);
+    assert_eq!(key, "r0");
+    assert_inside_y("r0", rect, rect_of(&rt, "vp"), 10.0);
+
+    // Scoped variant waits for the matching ancestor scope instead of hitting an earlier sibling.
+    rt.update(|_, tx| tx.focus_when_shown_in_and_reveal("row-b", "cell", true));
+    rt.frame(0.0);
+    assert_eq!(focused_of(&rt).0, "r0");
+    rt.update(|s, _| s.show_scoped = true);
+    rt.frame(0.0);
+    let (key, rect) = focused_of(&rt);
+    assert_eq!(key, "cell");
+    assert_inside_y("row-b/cell", rect, rect_of(&rt, "vp"), 0.0);
+    assert!(rt.scroll_offset_f64("vp").unwrap().1 > 150.0);
+
+    // Plain Tx::focus_when_shown keeps its non-scrolling behavior.
+    let mut plain = Runtime::new(State::default(), view, (200.0, 100.0), Env::new(true, 1.0));
+    plain.frame(0.0);
+    plain.update(|_, tx| tx.focus_when_shown("late", false));
+    plain.frame(0.0);
+    plain.update(|s, _| s.show_late = true);
+    plain.frame(0.0);
+    assert_eq!(focused_of(&plain).0, "late");
+    assert_eq!(plain.scroll_offset_f64("vp").unwrap().1, 0.0);
+}
+
+#[test]
+fn tx_focus_when_shown_and_reveal_dropped_requests_do_not_scroll() {
+    fn view(show_late: &bool, _: &mut Cx<bool>) -> El {
+        let vp = col()
+            .key("vp")
+            .size(200.0, 100.0)
+            .scroll(SCROLL)
+            .children((0..8).map(|i| button(format!("r{i}"), 30.0)));
+        if *show_late { vp.child(button("late", 30.0)) } else { vp }
+    }
+
+    let check_dropped = |label: &str, cancel: fn(&mut Runtime<bool>)| {
+        let mut rt = Runtime::new(false, view, (200.0, 100.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.focus_when_shown_and_reveal("late", true));
+        rt.frame(0.0);
+        cancel(&mut rt);
+        rt.frame(0.0);
+        rt.update(|show, _| *show = true);
+        rt.frame(0.0);
+        let focused = rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
+        assert_ne!(focused.as_deref(), Some("late"), "{label}: dropped request should not focus");
+        assert_eq!(rt.scroll_offset_f64("vp").unwrap().1, 0.0, "{label}: dropped request should not scroll");
+    };
+
+    check_dropped("key", |rt| rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() }));
+    check_dropped("pointer", |rt| {
+        rt.pointer_down(10.0, 10.0);
+        rt.pointer_up(10.0, 10.0);
+    });
+    check_dropped("other focus", |rt| rt.update(|_, tx| tx.focus("r0", false)));
+}
+
+#[test]
+fn tx_focus_when_shown_and_reveal_respects_popover_and_caret_reveal() {
+    fn pop_view(open: &bool, _: &mut Cx<bool>) -> El {
+        let mut doc = col()
+            .key("doc")
+            .size(200.0, 100.0)
+            .scroll(SCROLL)
+            .child(el().size(200.0, 60.0))
+            .child(button("trigger", 30.0));
+        if *open {
+            let pop_list = col()
+                .key("pop_list")
+                .size(150.0, 60.0)
+                .scroll(SCROLL)
+                .children((0..6).map(|i| button(format!("p{i}"), 30.0).no_focus_ring()));
+            doc = doc.child(
+                col()
+                    .key("pop")
+                    .anchored("trigger", Side::Bottom, Align::Start, 4.0)
+                    .child(pop_list),
+            );
+        }
+        col().size(200.0, 300.0).child(doc.child(el().size(200.0, 300.0)))
+    }
+
+    let mut prt = Runtime::new(false, pop_view, (200.0, 300.0), Env::new(true, 1.0));
+    prt.frame(0.0);
+    prt.update(|_, tx| tx.focus_when_shown_and_reveal("p5", true));
+    prt.frame(0.0);
+    prt.update(|open, _| *open = true);
+    prt.frame(0.0);
+    let (key, rect) = focused_of(&prt);
+    assert_eq!(key, "p5");
+    assert_eq!(prt.scroll_offset_f64("doc").unwrap().1, 0.0);
+    assert_inside_y("p5", rect, rect_of(&prt, "pop_list"), 0.0);
+
+    struct CaretState {
+        show: bool,
+        edit: TextEdit,
+    }
+    fn caret_view(s: &CaretState, cx: &mut Cx<CaretState>) -> El {
+        cx.reduced_motion(true);
+        let vp = col().key("vp").size(300.0, 160.0).scroll(SCROLL);
+        if s.show {
+            vp.child(
+                text_input(&s.edit, TextStyle::new(13.0, 400.0).lh(20.0))
+                    .key("field")
+                    .label("Notes")
+                    .w_full()
+                    .on_edit(|s: &mut CaretState| &mut s.edit)
+                    .reveal_caret_on_focus(true),
+            )
+        } else {
+            vp
+        }
+    }
+
+    let text = (0..40).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+    let mut crt = Runtime::new(
+        CaretState { show: false, edit: TextEdit::new(text) },
+        caret_view,
+        (300.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    crt.frame(0.0);
+    crt.update(|_, tx| tx.focus_when_shown_and_reveal("field", true));
+    crt.frame(1.0 / 120.0);
+    crt.update(|s, _| s.show = true);
+    crt.frame(1.0 / 120.0);
+    assert_eq!(focused_of(&crt).0, "field");
+    assert!(crt.scroll_offset_f64("vp").unwrap().1 > 500.0);
 }

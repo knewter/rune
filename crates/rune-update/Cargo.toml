@@ -23,8 +23,9 @@ net = ["runtime", "dep:rune-http", "dep:libc"]
 tar-zst = ["runtime", "dep:rune-unicode", "dep:rune-zstd"]
 delta = ["runtime", "sha", "dep:rune-patch", "dep:rune-unicode", "dep:rune-zstd"]
 diff = ["delta"]
-# Opt-in parallel diff generator (`bidiff` + multithreaded `zstd`) for release CI tools;
-# `default`, `delta`, `tar-zst`, `diff`, and `delta::apply` stay pure-Rust zero-dep.
+# Opt-in parallel diff generator and `.tar.zst` packer (`bidiff` + multithreaded `zstd`) for
+# release CI tools; `default`, `delta`, `tar-zst`, `packaging`, `diff`, and `delta::apply` stay
+# pure-Rust zero-dep.
 fast-diff = ["diff", "dep:bidiff", "dep:zstd", "zstd?/zstdmt"]
 ed25519 = ["runtime", "sha", "dep:rune-base64"]
 ed25519-sign = ["ed25519"]
@@ -41,6 +42,11 @@ native-dialog = ["dep:rune-win32"]
 authenticode = ["runtime", "dep:rune-win32"]
 win-install = ["dep:rune-json", "dep:rune-sha", "dep:rune-deflate", "dep:rune-core", "dep:rune-win32"]
 win-resources = []
+# Opt-in, UI-free protocol, requirement validation, file-only macOS swap primitives, and public
+# libxpc transport shared with the separate `rune-update-helper` LaunchDaemon crate.
+macos-privileged-core = ["runtime", "tar-zst", "ed25519", "dep:libc"]
+# Opt-in macOS SMAppService privileged-helper client, approval status API, and supervisor wiring.
+privileged-helper = ["in-app", "macos-privileged-core"]
 test-hooks = ["in-app"]
 
 [[bin]]

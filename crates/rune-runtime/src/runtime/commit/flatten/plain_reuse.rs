@@ -258,6 +258,7 @@ pub fn is_plain_virtual_container(el: &El) -> bool {
         && !r.instant_entrances
         && !r.mount_whole
         && !r.modal_exempt
+        && !r.contents
         && r.option_as_alt == crate::el::OptionAsAlt::None
         && r.ime_purpose == crate::ImePurpose::Normal
         && r.window_drag_cold == crate::el::WindowDrag::None
@@ -273,6 +274,7 @@ pub fn is_plain_virtual_container(el: &El) -> bool {
         && r.scroll_snap.is_none()
         && r.scroll_physics.is_none()
         && r.key_scroll.is_none()
+        && r.focus_reveal.is_none()
         && r.on_path.is_none()
         && r.sticky.is_none()
         && r.scroll_edges == crate::el::ScrollEdges::default()

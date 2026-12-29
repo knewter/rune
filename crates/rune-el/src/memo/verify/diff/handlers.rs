@@ -178,6 +178,7 @@ use super::{MemoDiff, diff, field_dbg, field_opt_changed, field_opt_dbg, opt_f32
         || ia.decoration_double_underlines != ib.decoration_double_underlines
         || ia.decoration_overlines != ib.decoration_overlines
         || ia.decoration_lines != ib.decoration_lines
+        || ia.decoration_span_boxes != ib.decoration_span_boxes
         || ia.highlights != ib.highlights
         || ia.line_fills != ib.line_fills
         || ia.line_widgets != ib.line_widgets
@@ -186,6 +187,7 @@ use super::{MemoDiff, diff, field_dbg, field_opt_changed, field_opt_dbg, opt_f32
         || ia.span_styles != ib.span_styles
         || ia.rich_style != ib.rich_style
         || ia.code_block_style != ib.code_block_style
+        || ia.inline_code_box != ib.inline_code_box
         || ia.field_menu_disabled != ib.field_menu_disabled
         || ia.spellcheck != ib.spellcheck
         || ia.spellcheck_skip != ib.spellcheck_skip
@@ -419,6 +421,7 @@ fn diff_handlers_rare(
                 }
                 cmp_eq!(ma.outside, &mb.outside, "modal.outside");
                 cmp_eq!(ma.wheel_outside, &mb.wheel_outside, "modal.wheel_outside");
+                cmp_eq!(ma.wheel_through, &mb.wheel_through, "modal.wheel_through");
                 cmp_eq!(ma.primary_repost, &mb.primary_repost, "modal.primary_repost");
                 cmp_opt_eq!(ma.secondary_repost, &mb.secondary_repost, "modal.secondary_repost");
                 cmp_opt_str!(ma.scope, &mb.scope, "modal.scope", secure);

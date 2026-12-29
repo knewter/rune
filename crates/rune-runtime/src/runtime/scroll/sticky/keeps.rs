@@ -321,6 +321,9 @@ impl RuntimeCore {
     /// the commit, clamped to the content, re-pinning a `stick_bottom` end, and remounting any
     /// virtual rows the jump brings into view.
     #[doc(hidden)] pub fn apply_keeps(&mut self, app: &mut dyn AppDriver) {
+        if !self.scroll.requests.holds.is_empty() {
+            self.apply_scroll_holds(app);
+        }
         if !self.scroll.requests.has_keeps() { return; }
         let mut keeps = self.scroll.requests.take_keeps();
         for pass in 0..4 {
@@ -405,9 +408,12 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     fn follow_keeps_cold(&mut self) -> bool {
+        let mut moved = self.follow_scroll_holds();
+        if !self.scroll.requests.has_keeps() && self.scroll.requests.reveals.is_empty() {
+            return moved;
+        }
         self.end_takes_over();
         let deadband = keep_deadband_pt(self.env.scale);
-        let mut moved = false;
         for k in self.scroll.requests.keeps() {
             let Some(i) = self.live_index(&k.path) else { continue };
             let Some(s) = self.viewport_of(i).filter(|&s| self.tree.node(s).path == k.viewport) else { continue };
@@ -513,14 +519,25 @@ impl RuntimeCore {
             let rel_top = f64::from((drawn_top - ds[1]) / scale) - (top_inset + vis_cover);
             let height = f64::from(drawn_h / scale) + vis_cover;
             let viewport = vis_h / scale_f64;
-            let margin = super::super::edge::reveal_margins_y(self.tree.node(s));
+            let margin = self.apply_focus_ring_margin(
+                super::super::edge::reveal_margins_y(self.tree.node(s)),
+                Some(i),
+                s,
+                false,
+                viewport - height,
+                r.focus,
+            );
             let stick = self.tree.node(s).scroll.is_some_and(|s| s.stick_bottom);
             let growing = self.viewport_growing(s);
             let snap_active = self.snap_axis_active(s, false);
             let sid = self.tree.node(s).id;
-            let Some((cur, max)) = self.scroll.scrolls.get(&sid).map(|st| (st.offset, super::super::snap::clamp_max(st.max))) else { continue };
+            let Some((cur, base, max)) = self.scroll.scrolls.get(&sid).map(|st| {
+                let max = super::super::snap::clamp_max(st.max);
+                let base = if r.focus { super::super::reveal::focus::glide_base_y(st, max) } else { st.offset };
+                (st.offset, base, max)
+            }) else { continue };
             let top = cur + rel_top;
-            let raw_to = scroll_offset::clamp_axis_offset(scroll_offset::place_reveal(r.align, r.center, r.focus, cur, top, height, viewport, margin), max);
+            let raw_to = scroll_offset::clamp_axis_offset(scroll_offset::place_reveal(r.align, r.center, r.focus, base, top, height, viewport, margin), max);
             let (to, snap_hit) = if snap_active {
                 let (ms, me) = super::super::edge::clamp_reveal_margins(margin, height, viewport);
                 let vis_lo = top + height + me - viewport;
@@ -599,7 +616,7 @@ impl RuntimeCore {
     /// Colour, hover or decorative motion must not extend the anchor's lifetime.
     #[inline]
     #[doc(hidden)] pub fn finish_keeps(&mut self) {
-        if self.scroll.requests.is_empty() {
+        if !self.scroll.requests.has_keeps() && self.scroll.requests.reveals.is_empty() {
             return;
         }
         self.finish_keeps_cold();

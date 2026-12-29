@@ -100,9 +100,15 @@ pub mod render {
     #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot"))]
     #[path = "spatial_tree_tests.rs"]
     mod spatial_tree_tests;
+    #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot", feature = "virtual-list"))]
+    #[path = "spatial_nested_scroll_tests.rs"]
+    mod spatial_nested_scroll_tests;
     #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot"))]
     #[path = "spatial_live_rect_tests.rs"]
     mod spatial_live_rect_tests;
+    #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot"))]
+    #[path = "spatial_keep_reuse_tests.rs"]
+    mod spatial_keep_reuse_tests;
     #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot"))]
     #[path = "spatial_offscreen_rounded_tests.rs"]
     mod spatial_offscreen_rounded_tests;
@@ -118,6 +124,8 @@ pub mod render {
     #[cfg(all(test, not(target_arch = "wasm32"), feature = "media"))]
     #[path = "upload_surfaces_tests.rs"]
     mod upload_surfaces_tests;
+    #[path = "core_rim_tests.rs"]
+    mod core_rim_tests;
     #[path = "vs_clip_tests.rs"]
     mod vs_clip_tests;
     #[path = "warm_tests.rs"]

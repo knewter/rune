@@ -357,6 +357,7 @@ impl Drop for SubtreeCaptureGuard<'_> {
     #[doc(hidden)] pub layer_motion_blurs: Vec<crate::render::LayerMotionBlurDraw>,
     #[doc(hidden)] pub layer_scroll_fade_blurs: Vec<crate::render::LayerScrollFadeBlurDraw>,
     #[doc(hidden)] pub layer_drop_shadows: Vec<crate::render::LayerDropShadowDraw>,
+    #[doc(hidden)] pub layer_render_effects: Vec<crate::render::LayerRenderEffectDraw>,
     #[doc(hidden)] pub backdrop_filters: Vec<crate::render::BackdropFilterDraw>,
     #[doc(hidden)] pub effect_backdrops: Vec<crate::render::EffectBackdropDraw>,
 }
@@ -403,6 +404,7 @@ impl IsolatedWalkOutput {
         shift_draws!(self.layer_motion_blurs);
         shift_draws!(self.layer_scroll_fade_blurs);
         shift_draws!(self.layer_drop_shadows);
+        shift_draws!(self.layer_render_effects);
         for d in &mut self.effect_backdrops {
             d.translate(dx, dy);
         }
@@ -445,6 +447,7 @@ impl PaintBuildSubtreeCoreExt for RuntimeCore {
                 rt.paint.layer_scroll_fade_blurs.len(),
                 rt.paint.layer_drop_shadows.len(),
                 rt.paint.backdrop_filters.len(),
+                rt.paint.layer_render_effects.len(),
             );
             let mut carry = rt.carry_paint(false);
             let (origin_px, size) = carry.paint_isolated_nodes(order, mode, scope, write_drawn)?;
@@ -456,6 +459,7 @@ impl PaintBuildSubtreeCoreExt for RuntimeCore {
                 layer_motion_blurs: carry.paint.layer_motion_blurs.split_off(bases.2),
                 layer_scroll_fade_blurs: carry.paint.layer_scroll_fade_blurs.split_off(bases.3),
                 layer_drop_shadows: carry.paint.layer_drop_shadows.split_off(bases.4),
+                layer_render_effects: carry.paint.layer_render_effects.split_off(bases.6),
                 backdrop_filters: carry.paint.backdrop_filters.split_off(bases.5),
                 effect_backdrops: std::mem::take(&mut carry.paint.effect_backdrops),
             })
@@ -474,7 +478,10 @@ impl PaintBuildSubtreeCoreExt for RuntimeCore {
         let walk_order = WalkOrder::Subtree(&order);
         let scope = WalkScope::Subtree { key, root_idx, root_pinh, root_pmod, root_pcold, crop: None };
         let guard = SubtreeCaptureGuard::enter(self, walk_order);
-        let walk_res = guard.core.run_isolated_paint_walk(walk_order, IsolatedScaleMode::LiveNative, scope, true);
+        let walk_res = {
+            let masked = MaskedSubtreeTextGuard::enter(guard.core, &order);
+            masked.core.run_isolated_paint_walk(walk_order, IsolatedScaleMode::LiveNative, scope, true)
+        };
         let mut instances = std::mem::take(&mut guard.core.instances);
         let mut surfaces = std::mem::take(&mut guard.core.surfaces);
         let has_surfaces = !surfaces.is_empty();
@@ -496,6 +503,7 @@ impl PaintBuildSubtreeCoreExt for RuntimeCore {
                 layer_motion_blurs: out.layer_motion_blurs,
                 layer_scroll_fade_blurs: out.layer_scroll_fade_blurs,
                 layer_drop_shadows: out.layer_drop_shadows,
+                layer_render_effects: out.layer_render_effects,
                 backdrop_filters: out.backdrop_filters,
                 effect_backdrops: out.effect_backdrops,
             },
@@ -537,7 +545,10 @@ impl PaintBuildSubtreeCoreExt for RuntimeCore {
             None => {
                 let scope = WalkScope::Subtree { key, root_idx, root_pinh, root_pmod, root_pcold, crop };
                 let guard = SubtreeCaptureGuard::enter(self, walk_order);
-                let walk_res = guard.core.run_isolated_paint_walk(walk_order, IsolatedScaleMode::LiveNative, scope, true);
+                let walk_res = {
+                    let masked = MaskedSubtreeTextGuard::enter(guard.core, &order);
+                    masked.core.run_isolated_paint_walk(walk_order, IsolatedScaleMode::LiveNative, scope, true)
+                };
                 let instances = std::mem::take(&mut guard.core.instances);
                 let surfaces = std::mem::take(&mut guard.core.surfaces);
                 let font_smoothing = guard.core.text.font_smoothing();
@@ -558,7 +569,10 @@ impl PaintBuildSubtreeCoreExt for RuntimeCore {
                 let guard = super::scaled::ScaledGuard::enter(self, walk_order, false, ratio, reserve_cap, None);
                 let write_drawn = guard.write_drawn;
                 let font_smoothing = guard.core.text.font_smoothing();
-                let walk_res = guard.core.run_isolated_paint_walk(walk_order, mode, scope, write_drawn);
+                let walk_res = {
+                    let masked = MaskedSubtreeTextGuard::enter(guard.core, &order);
+                    masked.core.run_isolated_paint_walk(walk_order, mode, scope, write_drawn)
+                };
                 let instances = std::mem::take(&mut guard.core.instances);
                 let surfaces = std::mem::take(&mut guard.core.surfaces);
                 drop(guard);
@@ -584,11 +598,69 @@ impl PaintBuildSubtreeCoreExt for RuntimeCore {
                 layer_motion_blurs: out.layer_motion_blurs,
                 layer_scroll_fade_blurs: out.layer_scroll_fade_blurs,
                 layer_drop_shadows: out.layer_drop_shadows,
+                layer_render_effects: out.layer_render_effects,
                 backdrop_filters: out.backdrop_filters,
                 effect_backdrops: out.effect_backdrops,
             },
             surfaces,
         })
+    }
+}
+
+/// Temporarily replaces non-empty unmasked `.secure()` text layouts (including text inside a
+/// `.secure()` ancestor container) with the constant-length uncached bullet mask for the duration
+/// of an isolated subtree capture, restoring the live layouts on drop.
+struct MaskedSubtreeTextGuard<'a> {
+    core: &'a mut RuntimeCore,
+    saved: Vec<(usize, Option<crate::text::TextLayout>)>,
+}
+
+impl<'a> MaskedSubtreeTextGuard<'a> {
+    #[inline]
+    fn enter(core: &'a mut RuntimeCore, order: &[usize]) -> Self {
+        if !core.tree.has_secure_nodes {
+            return Self { core, saved: Vec::new() };
+        }
+        Self::enter_cold(core, order)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn enter_cold(core: &'a mut RuntimeCore, order: &[usize]) -> Self {
+        let scale = core.env.scale;
+        let mut saved = Vec::new();
+        for &i in order {
+            if !core.tree.node_is_secure(i) {
+                continue;
+            }
+            let masked = {
+                let n = core.tree.node(i);
+                if !n.has_unmasked_text_if_secure() {
+                    continue;
+                }
+                let Some(spec) = n.text_spec() else { continue };
+                if spec.display_str(n.input.as_deref()).is_empty() {
+                    continue;
+                }
+                crate::runtime::commit::text_layout::layout_masked_secure_snapshot(
+                    &mut core.text,
+                    spec,
+                    scale,
+                )
+            };
+            let prev = core.tree.node_mut(i).take_text_layout();
+            core.tree.node_mut(i).set_text_layout(Some(crate::text::TextLayout::Single(masked)));
+            saved.push((i, prev));
+        }
+        Self { core, saved }
+    }
+}
+
+impl Drop for MaskedSubtreeTextGuard<'_> {
+    fn drop(&mut self) {
+        for (i, prev) in self.saved.drain(..).rev() {
+            self.core.tree.node_mut(i).set_text_layout(prev);
+        }
     }
 }
 

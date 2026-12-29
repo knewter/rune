@@ -6,6 +6,10 @@ struct Recorded {
     actions: Vec<(ActionSet, SkipIntervals)>,
     metadata: Vec<Option<NowPlaying>>,
     playback: Vec<MediaPlayback>,
+    repeat_modes: Vec<MediaRepeatMode>,
+    rate_ranges: Vec<RateRange>,
+    custom_actions: Vec<Vec<MediaCustomAction>>,
+    reserved_actions: Vec<ActionSet>,
 }
 
 struct MockBackend {
@@ -23,6 +27,22 @@ impl SessionBackend for MockBackend {
 
     fn set_playback(&self, playback: MediaPlayback) {
         lock(&self.recorded).playback.push(playback);
+    }
+
+    fn set_repeat_mode(&self, mode: MediaRepeatMode) {
+        lock(&self.recorded).repeat_modes.push(mode);
+    }
+
+    fn set_rate_range(&self, range: RateRange) {
+        lock(&self.recorded).rate_ranges.push(range);
+    }
+
+    fn set_custom_actions(&self, actions: &[MediaCustomAction]) {
+        lock(&self.recorded).custom_actions.push(actions.to_vec());
+    }
+
+    fn set_reserved_actions(&self, actions: ActionSet) {
+        lock(&self.recorded).reserved_actions.push(actions);
     }
 }
 
@@ -162,9 +182,14 @@ fn command_apply_handles_single_track_and_defers_queue_commands() {
     assert!(MediaCommand::SeekTo(5.0).apply(&player));
     assert!(MediaCommand::SkipForward(Some(10.0)).apply(&player));
     assert!(MediaCommand::SkipBackward(None).apply(&player));
+    assert!(MediaCommand::SetPlaybackRate(1.5).apply(&player));
     assert!(MediaCommand::Stop.apply(&player));
     assert!(!MediaCommand::NextTrack.apply(&player));
     assert!(!MediaCommand::PreviousTrack.apply(&player));
+    assert!(!MediaCommand::SetRepeatMode(MediaRepeatMode::One).apply(&player));
+    assert!(!MediaCommand::Raise.apply(&player));
+    assert!(!MediaCommand::Quit.apply(&player));
+    assert!(!MediaCommand::Custom(7).apply(&player));
 }
 
 #[test]
@@ -276,6 +301,351 @@ fn same_track_keeps_identity_across_duration_and_artwork_updates() {
     assert_eq!(raw.sanitized().track_id, None);
 }
 
+#[test]
+fn repeat_mode_and_raise_quit_are_gated_and_deduplicated() {
+    let (session, sink, recorded) = mock_session();
+    assert_eq!(session.repeat_mode(), MediaRepeatMode::Off);
+
+    // Setting the default mode is a no-op; changes propagate and deduplicate.
+    session.set_repeat_mode(MediaRepeatMode::Off);
+    session.set_repeat_mode(MediaRepeatMode::One);
+    session.set_repeat_mode(MediaRepeatMode::One);
+    session.set_repeat_mode(MediaRepeatMode::All);
+    assert_eq!(session.repeat_mode(), MediaRepeatMode::All);
+    assert_eq!(
+        lock(&recorded).repeat_modes,
+        vec![MediaRepeatMode::One, MediaRepeatMode::All]
+    );
+
+    // Commands are dropped until their actions are enabled.
+    sink.push(MediaCommand::SetRepeatMode(MediaRepeatMode::One));
+    sink.push(MediaCommand::Raise);
+    sink.push(MediaCommand::Quit);
+    assert!(session.drain_commands().is_empty());
+
+    session.set_actions(&[MediaAction::Repeat, MediaAction::Raise, MediaAction::Quit]);
+    sink.push(MediaCommand::SetRepeatMode(MediaRepeatMode::One));
+    sink.push(MediaCommand::Raise);
+    sink.push(MediaCommand::Quit);
+    assert_eq!(
+        session.drain_commands(),
+        vec![
+            MediaCommand::SetRepeatMode(MediaRepeatMode::One),
+            MediaCommand::Raise,
+            MediaCommand::Quit,
+        ]
+    );
+
+    // `clear()` preserves session-level repeat mode.
+    session.clear();
+    assert_eq!(session.repeat_mode(), MediaRepeatMode::All);
+}
+
+#[test]
+fn custom_actions_sanitize_deduplicate_cap_and_gate_commands() {
+    let (session, sink, recorded) = mock_session();
+    assert!(session.custom_actions().is_empty());
+
+    // Unregistered custom commands are dropped even if `MediaAction::Custom` is listed.
+    session.set_actions(&[MediaAction::Custom]);
+    sink.push(MediaCommand::Custom(1));
+    assert!(session.drain_commands().is_empty());
+
+    // Empty labels, missing icons, and duplicate IDs are filtered out.
+    session.set_actions(&[]);
+    let repeat = MediaCustomAction::new(1, "Repeat", "ic_repeat_one");
+    let like = MediaCustomAction::with_android_icon_res(u32::MAX, "Like", 0x7f08_0001);
+    session.set_custom_actions(&[
+        MediaCustomAction::new(10, "", "ic_empty"),
+        MediaCustomAction::new(11, "No icon", ""),
+        MediaCustomAction::with_android_icon_res(12, "Zero res", 0),
+        repeat.clone(),
+        MediaCustomAction::new(1, "Duplicate", "ic_other"),
+        like.clone(),
+    ]);
+    // Duplicate call is deduplicated.
+    session.set_custom_actions(&[repeat.clone(), like.clone()]);
+
+    assert_eq!(session.custom_actions(), vec![repeat.clone(), like.clone()]);
+    assert_eq!(lock(&recorded).custom_actions.len(), 1);
+
+    // Registered custom IDs arrive without needing `MediaAction::Custom` in `set_actions`.
+    sink.push(MediaCommand::Custom(1));
+    sink.push(MediaCommand::Custom(u32::MAX));
+    sink.push(MediaCommand::Custom(99));
+    assert_eq!(
+        session.drain_commands(),
+        vec![MediaCommand::Custom(1), MediaCommand::Custom(u32::MAX)]
+    );
+    assert_eq!(MediaCommand::Custom(1).action(), MediaAction::Custom);
+
+    // Clearing stops delivering previously registered IDs.
+    session.set_custom_actions(&[]);
+    sink.push(MediaCommand::Custom(1));
+    assert!(session.drain_commands().is_empty());
+
+    // Excess actions are capped at `MAX_CUSTOM_ACTIONS`.
+    let many: Vec<_> = (0..(MAX_CUSTOM_ACTIONS as u32 + 5))
+        .map(|id| MediaCustomAction::new(id, "Btn", "ic_btn"))
+        .collect();
+    session.set_custom_actions(&many);
+    assert_eq!(session.custom_actions().len(), MAX_CUSTOM_ACTIONS);
+}
+
+#[test]
+fn reserved_actions_filter_deduplicate_and_survive_clear() {
+    let (session, _, recorded) = mock_session();
+    assert!(session.reserved_actions().is_empty());
+
+    // Unsupported variants are ignored, and an empty result matches the default (no-op).
+    session.set_reserved_actions(&[MediaAction::Play, MediaAction::SeekTo]);
+    assert!(session.reserved_actions().is_empty());
+    assert!(lock(&recorded).reserved_actions.is_empty());
+
+    session.set_reserved_actions(&[MediaAction::NextTrack, MediaAction::Play, MediaAction::NextTrack]);
+    // Duplicate call is deduplicated.
+    session.set_reserved_actions(&[MediaAction::NextTrack]);
+    assert_eq!(session.reserved_actions(), vec![MediaAction::NextTrack]);
+    assert_eq!(lock(&recorded).reserved_actions.len(), 1);
+
+    session.set_reserved_actions(&[MediaAction::PreviousTrack, MediaAction::NextTrack]);
+    assert_eq!(
+        session.reserved_actions(),
+        vec![MediaAction::NextTrack, MediaAction::PreviousTrack]
+    );
+    assert_eq!(lock(&recorded).reserved_actions.len(), 2);
+
+    // `clear()` preserves reserved slots across track stops.
+    session.clear();
+    assert_eq!(
+        session.reserved_actions(),
+        vec![MediaAction::NextTrack, MediaAction::PreviousTrack]
+    );
+
+    session.set_reserved_actions(&[]);
+    assert!(session.reserved_actions().is_empty());
+    assert_eq!(lock(&recorded).reserved_actions.len(), 3);
+}
+
+#[test]
+fn rate_range_defaults_sanitizes_clamps_and_gates_commands() {
+    let (session, sink, recorded) = mock_session();
+    assert_eq!(session.rate_range(), (1.0, 1.0));
+
+    // Invalid or default ranges are ignored.
+    session.set_rate_range(1.0, 1.0);
+    session.set_rate_range(0.0, 2.0);
+    session.set_rate_range(-1.0, 2.0);
+    session.set_rate_range(f32::NAN, 2.0);
+    session.set_rate_range(0.5, f32::INFINITY);
+    session.set_rate_range(2.0, 0.5);
+    assert_eq!(session.rate_range(), (1.0, 1.0));
+    assert!(lock(&recorded).rate_ranges.is_empty());
+
+    // Valid range is clamped to 0.01..=64.0 and deduplicated.
+    session.set_rate_range(0.001, 100.0);
+    assert_eq!(session.rate_range(), (0.01, 64.0));
+    session.set_rate_range(0.5, 2.0);
+    session.set_rate_range(0.5, 2.0);
+    assert_eq!(session.rate_range(), (0.5, 2.0));
+    assert_eq!(lock(&recorded).rate_ranges.len(), 2);
+
+    // Commands are dropped until `MediaAction::PlaybackRate` is enabled.
+    sink.push(MediaCommand::SetPlaybackRate(1.5));
+    assert!(session.drain_commands().is_empty());
+
+    session.set_actions(&[MediaAction::PlaybackRate]);
+    sink.push(MediaCommand::SetPlaybackRate(f32::NAN));
+    sink.push(MediaCommand::SetPlaybackRate(0.0));
+    sink.push(MediaCommand::SetPlaybackRate(-1.0));
+    sink.push(MediaCommand::SetPlaybackRate(0.25));
+    sink.push(MediaCommand::SetPlaybackRate(1.5));
+    sink.push(MediaCommand::SetPlaybackRate(4.0));
+    assert_eq!(
+        session.drain_commands(),
+        vec![
+            MediaCommand::SetPlaybackRate(0.5),
+            MediaCommand::SetPlaybackRate(1.5),
+            MediaCommand::SetPlaybackRate(2.0),
+        ]
+    );
+    assert_eq!(MediaCommand::SetPlaybackRate(1.5).action(), MediaAction::PlaybackRate);
+
+    // `clear()` preserves the configured rate range.
+    session.clear();
+    assert_eq!(session.rate_range(), (0.5, 2.0));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_mpris_rate_range_and_setter() {
+    use rune_dbus::{Interface, Value};
+
+    let model = Arc::new(Mutex::new(linux::Model::for_test()));
+    let sink = CommandSink::default();
+    let player = linux::PlayerInterface { model: Arc::clone(&model), sink: sink.clone() };
+
+    // Defaults to 1.0..=1.0 per MPRIS2 spec, and rejects rate changes while disabled.
+    assert!(matches!(player.get_property("MinimumRate"), Some(Ok(Value::F64(v))) if v == 1.0));
+    assert!(matches!(player.get_property("MaximumRate"), Some(Ok(Value::F64(v))) if v == 1.0));
+    assert!(matches!(player.set_property("Rate", Value::F64(1.5)), Some(Err(_))));
+    assert!(matches!(player.set_property("Rate", Value::F64(-0.5)), Some(Err(_))));
+    assert!(matches!(player.set_property("Rate", Value::F64(f64::NAN)), Some(Err(_))));
+
+    // Setting `Rate` to 0.0 acts like `Pause` (including toggle fallback).
+    sink.set_actions(ActionSet::from_slice(&[MediaAction::Pause]));
+    assert!(matches!(player.set_property("Rate", Value::F64(0.0)), Some(Ok(()))));
+    assert_eq!(sink.drain(), vec![MediaCommand::Pause]);
+
+    // Configure 0.5..=2.0 and enable `PlaybackRate`.
+    let range = RateRange::from_bounds(0.5, 2.0).expect("valid range");
+    let enabled = ActionSet::from_slice(&[MediaAction::Pause, MediaAction::PlaybackRate]);
+    {
+        let mut m = lock(&model);
+        m.rate_range = range;
+        m.actions = enabled;
+    }
+    sink.set_rate_range(range);
+    sink.set_actions(enabled);
+
+    assert!(matches!(player.get_property("MinimumRate"), Some(Ok(Value::F64(v))) if v == 0.5));
+    assert!(matches!(player.get_property("MaximumRate"), Some(Ok(Value::F64(v))) if v == 2.0));
+    assert!(matches!(player.set_property("Rate", Value::F64(1.25)), Some(Ok(()))));
+    assert!(matches!(player.set_property("Rate", Value::F64(8.0)), Some(Ok(()))));
+    assert!(matches!(player.set_property("Rate", Value::F64(0.1)), Some(Ok(()))));
+    assert_eq!(
+        sink.drain(),
+        vec![
+            MediaCommand::SetPlaybackRate(1.25),
+            MediaCommand::SetPlaybackRate(2.0),
+            MediaCommand::SetPlaybackRate(0.5),
+        ]
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_mpris_rate_retained_while_paused_and_stopped() {
+    use rune_dbus::{Interface, Value};
+
+    let model = Arc::new(Mutex::new(linux::Model::for_test()));
+    let sink = CommandSink::default();
+    let player = linux::PlayerInterface { model: Arc::clone(&model), sink };
+
+    // Before playback starts, `Rate` is 1.0 (never 0.0 while stopped).
+    assert!(matches!(player.get_property("PlaybackStatus"), Some(Ok(Value::Str(ref s))) if s == "Stopped"));
+    assert!(matches!(player.get_property("Rate"), Some(Ok(Value::F64(v))) if v == 1.0));
+
+    let wide = RateRange::from_bounds(0.5, 2.0).expect("valid range");
+    let changed = lock(&model).apply_rate_range(wide);
+    assert!(matches!(changed.get("MinimumRate"), Some(Value::F64(v)) if *v == 0.5));
+    assert!(matches!(changed.get("MaximumRate"), Some(Value::F64(v)) if *v == 2.0));
+    assert!(!changed.contains_key("Rate"));
+
+    // Playing at 1.5 reports 1.5 and records it as the last playing rate.
+    let (changed, _) = lock(&model).apply_playback(MediaPlayback::playing(20.0, 1.5));
+    assert!(matches!(changed.get("PlaybackStatus"), Some(Value::Str(s)) if s == "Playing"));
+    assert!(matches!(changed.get("Rate"), Some(Value::F64(v)) if *v == 1.5));
+    assert!(matches!(player.get_property("Rate"), Some(Ok(Value::F64(v))) if v == 1.5));
+
+    // Pausing and resuming at 1.5 keep `Rate` at 1.5 without emitting `Rate` changes, while
+    // keeping the local position clock frozen when paused.
+    let (changed, _) = lock(&model).apply_playback(MediaPlayback::paused(20.0));
+    assert!(matches!(changed.get("PlaybackStatus"), Some(Value::Str(s)) if s == "Paused"));
+    assert!(!changed.contains_key("Rate"));
+    assert!(matches!(player.get_property("Rate"), Some(Ok(Value::F64(v))) if v == 1.5));
+    assert_eq!(lock(&model).current_position_secs(), 20.0);
+
+    let (changed, _) = lock(&model).apply_playback(MediaPlayback::playing(20.0, 1.5));
+    assert!(matches!(changed.get("PlaybackStatus"), Some(Value::Str(s)) if s == "Playing"));
+    assert!(!changed.contains_key("Rate"));
+
+    // Stopping (such as `MediaSession::clear()`) also retains the last playing rate.
+    let (changed, _) = lock(&model).apply_playback(MediaPlayback::stopped());
+    assert!(matches!(changed.get("PlaybackStatus"), Some(Value::Str(s)) if s == "Stopped"));
+    assert!(!changed.contains_key("Rate"));
+    assert!(matches!(player.get_property("Rate"), Some(Ok(Value::F64(v))) if v == 1.5));
+    assert_eq!(lock(&model).current_position_secs(), 0.0);
+
+    // Buffering intentionally stays `Playing` at `Rate` 0.0 to freeze desktop progress clocks,
+    // and pausing afterward restores the retained non-zero rate.
+    let (changed, _) = lock(&model).apply_playback(MediaPlayback::buffering(20.0));
+    assert!(matches!(changed.get("PlaybackStatus"), Some(Value::Str(s)) if s == "Playing"));
+    assert!(matches!(changed.get("Rate"), Some(Value::F64(v)) if *v == 0.0));
+    assert!(matches!(player.get_property("Rate"), Some(Ok(Value::F64(v))) if v == 0.0));
+    assert_eq!(lock(&model).current_position_secs(), 20.0);
+
+    let (changed, _) = lock(&model).apply_playback(MediaPlayback::paused(20.0));
+    assert!(matches!(changed.get("PlaybackStatus"), Some(Value::Str(s)) if s == "Paused"));
+    assert!(matches!(changed.get("Rate"), Some(Value::F64(v)) if *v == 1.5));
+    assert!(matches!(player.get_property("Rate"), Some(Ok(Value::F64(v))) if v == 1.5));
+
+    // Narrowing the configured range while paused clamps the retained `Rate` and notifies listeners.
+    let narrow = RateRange::from_bounds(0.5, 1.25).expect("valid range");
+    let changed = lock(&model).apply_rate_range(narrow);
+    assert!(matches!(changed.get("MaximumRate"), Some(Value::F64(v)) if *v == 1.25));
+    assert!(matches!(changed.get("Rate"), Some(Value::F64(v)) if *v == 1.25));
+    assert!(matches!(player.get_property("Rate"), Some(Ok(Value::F64(v))) if v == 1.25));
+    assert!(lock(&model).apply_rate_range(narrow).is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_mpris_loop_status_and_root_flags() {
+    use rune_dbus::{Interface, Value, VarDict};
+
+    assert_eq!(linux::loop_status_str(MediaRepeatMode::Off), "None");
+    assert_eq!(linux::loop_status_str(MediaRepeatMode::One), "Track");
+    assert_eq!(linux::loop_status_str(MediaRepeatMode::All), "Playlist");
+    assert_eq!(linux::parse_loop_status("None"), Some(MediaRepeatMode::Off));
+    assert_eq!(linux::parse_loop_status("Track"), Some(MediaRepeatMode::One));
+    assert_eq!(linux::parse_loop_status("Playlist"), Some(MediaRepeatMode::All));
+    assert_eq!(linux::parse_loop_status("Invalid"), None);
+
+    let model = Arc::new(Mutex::new(linux::Model::for_test()));
+    let sink = CommandSink::default();
+    let root = linux::RootInterface { model: Arc::clone(&model), sink: sink.clone() };
+    let player = linux::PlayerInterface { model: Arc::clone(&model), sink: sink.clone() };
+
+    // Disabled by default: `LoopStatus` is omitted from `GetAll` and rejects writes.
+    assert!(matches!(root.get_property("CanRaise"), Some(Ok(Value::Bool(false)))));
+    assert!(matches!(root.get_property("CanQuit"), Some(Ok(Value::Bool(false)))));
+    assert!(matches!(player.get_property("LoopStatus"), Some(Err(_))));
+    let mut all = VarDict::new();
+    player.get_all_properties(&mut all);
+    assert!(!all.contains_key("LoopStatus"));
+    assert!(matches!(
+        player.set_property("LoopStatus", Value::Str("Track".to_owned())),
+        Some(Err(_))
+    ));
+
+    // Enable `Repeat`, `Raise`, and `Quit`.
+    let enabled =
+        ActionSet::from_slice(&[MediaAction::Repeat, MediaAction::Raise, MediaAction::Quit]);
+    {
+        let mut m = lock(&model);
+        m.actions = enabled;
+        m.repeat_mode = MediaRepeatMode::All;
+    }
+    sink.set_actions(enabled);
+
+    assert!(matches!(root.get_property("CanRaise"), Some(Ok(Value::Bool(true)))));
+    assert!(matches!(root.get_property("CanQuit"), Some(Ok(Value::Bool(true)))));
+    assert!(matches!(
+        player.get_property("LoopStatus"),
+        Some(Ok(Value::Str(ref s))) if s == "Playlist"
+    ));
+    assert!(matches!(
+        player.set_property("LoopStatus", Value::Str("Track".to_owned())),
+        Some(Ok(()))
+    ));
+    assert!(matches!(
+        player.set_property("LoopStatus", Value::Str("Bogus".to_owned())),
+        Some(Err(_))
+    ));
+    assert_eq!(sink.drain(), vec![MediaCommand::SetRepeatMode(MediaRepeatMode::One)]);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_model_buffering_and_stable_track_id() {
@@ -325,6 +695,14 @@ fn windows_playback_status_reports_buffering_as_playing() {
     assert_eq!(windows::playback_status(MediaPlaybackState::Paused), 4);
     assert_eq!(windows::playback_status(MediaPlaybackState::Stopped), 2);
     assert_eq!(MediaPlayback::buffering(20.0).effective_rate(), 0.0);
+    // `Windows.Media.MediaPlaybackAutoRepeatMode`: None = 0, Track = 1, List = 2.
+    assert_eq!(windows::auto_repeat_mode(MediaRepeatMode::Off), 0);
+    assert_eq!(windows::auto_repeat_mode(MediaRepeatMode::One), 1);
+    assert_eq!(windows::auto_repeat_mode(MediaRepeatMode::All), 2);
+    assert_eq!(windows::repeat_mode_from_smtc(0), Some(MediaRepeatMode::Off));
+    assert_eq!(windows::repeat_mode_from_smtc(1), Some(MediaRepeatMode::One));
+    assert_eq!(windows::repeat_mode_from_smtc(2), Some(MediaRepeatMode::All));
+    assert_eq!(windows::repeat_mode_from_smtc(99), None);
 }
 
 #[cfg(all(target_os = "macos", feature = "macos-media"))]
@@ -361,7 +739,25 @@ fn macos_session_opens_updates_and_drops_cleanly() {
         MediaAction::NextTrack,
         MediaAction::PreviousTrack,
         MediaAction::SeekTo,
+        MediaAction::Repeat,
+        MediaAction::PlaybackRate,
     ]);
+    assert_eq!(apple::discrete_playback_rates(RateRange::default()), vec![1.0]);
+    assert_eq!(
+        apple::discrete_playback_rates(RateRange::from_bounds(0.5, 2.0).expect("valid range")),
+        vec![0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+    );
+    session.set_rate_range(0.5, 2.0);
+    assert_eq!(apple::current_macos_supported_rate_count(), Some(7));
+    assert_eq!(apple::mp_repeat_type(MediaRepeatMode::Off), apple::REPEAT_TYPE_OFF);
+    assert_eq!(apple::mp_repeat_type(MediaRepeatMode::One), apple::REPEAT_TYPE_ONE);
+    assert_eq!(apple::mp_repeat_type(MediaRepeatMode::All), apple::REPEAT_TYPE_ALL);
+    assert_eq!(apple::repeat_mode_from_mp(apple::REPEAT_TYPE_ONE), Some(MediaRepeatMode::One));
+    assert_eq!(apple::repeat_mode_from_mp(99), None);
+    session.set_repeat_mode(MediaRepeatMode::One);
+    assert_eq!(apple::current_macos_repeat_type(), Some(apple::REPEAT_TYPE_ONE));
+    session.set_repeat_mode(MediaRepeatMode::All);
+    assert_eq!(apple::current_macos_repeat_type(), Some(apple::REPEAT_TYPE_ALL));
     session.set_now_playing(Some(
         NowPlaying::new()
             .title("Test Track")
@@ -380,4 +776,5 @@ fn macos_session_opens_updates_and_drops_cleanly() {
     session.clear();
     assert_eq!(apple::current_macos_playback_state(), Some(apple::PLAYBACK_STATE_STOPPED));
     drop(session);
+    assert_eq!(apple::current_macos_repeat_type(), Some(apple::REPEAT_TYPE_OFF));
 }

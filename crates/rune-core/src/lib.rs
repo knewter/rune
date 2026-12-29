@@ -63,6 +63,7 @@ pub mod gpu_resources;
 pub mod gradient;
 pub mod growth;
 pub mod handoff;
+pub mod handover;
 pub mod headless;
 #[doc(hidden)]
 pub mod hosted_surface;
@@ -164,7 +165,7 @@ pub use locale::DecimalSymbols;
 pub use locale::NameWidth;
 pub use locale::Weekday;
 pub use network::{NetworkKind, NetworkStatus};
-pub use renderer_kind::{BlurPolicy, RenderTier, RendererKind};
+pub use renderer_kind::{BackdropBlurBatching, BlurPolicy, RenderTier, RendererKind};
 #[doc(hidden)]
 pub use rest_hooks::hash_usable_cap;
 #[doc(hidden)]

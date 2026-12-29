@@ -15,19 +15,35 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(super) fn create_player(
     source: &MediaSource,
     headers: &[(String, String)],
+    audio: Option<&crate::video::TrackSource>,
     kind: Kind,
     decoded: &Decoded,
     mtm: MainThreadMarker,
 ) -> Result<(Objects, bool), String> {
     let _ = mtm;
-    let is_local = asset::is_local(source, decoded);
-    let mut asset = asset::player_asset(source, headers, decoded)?;
-    // SAFETY: `asset` is a live `AVURLAsset` and `mtm` proves we are on the main thread.
-    let item = unsafe { AVPlayerItem::with_asset(&asset) };
-    // The item retains the asset, but the loader it resolves through holds its delegate weakly.
-    let stream = asset.take_handle();
+    let (item, stream, is_local) = if let Some(audio) = audio {
+        let (composed, handles) = super::super::compose::compose_tracks(
+            source,
+            headers,
+            &audio.source,
+            &audio.headers,
+        )?;
+        // SAFETY: `composed` is a live `AVMutableComposition` (`AVAsset`) on the main thread.
+        let item = unsafe { AVPlayerItem::with_asset(&composed) };
+        let local = asset::is_local(source, decoded)
+            && asset::is_local(&audio.source, &Decoded::default());
+        (item, handles, local)
+    } else {
+        let is_local = asset::is_local(source, decoded);
+        let mut asset = asset::player_asset(source, headers, decoded)?;
+        // SAFETY: `asset` is a live `AVURLAsset` and `mtm` proves we are on the main thread.
+        let item = unsafe { AVPlayerItem::with_asset(&asset) };
+        // The item retains the asset, but the loader it resolves through holds its delegate weakly.
+        let stream: Vec<_> = asset.take_handle().into_iter().collect();
+        (item, stream, is_local)
+    };
     let output = (kind == Kind::Video).then(|| {
-        let output = make_video_output(true);
+        let output = make_video_output(true, false);
         item.add_output(&output);
         output
     });
@@ -59,6 +75,7 @@ pub(super) fn create_player(
             queue,
             item,
             output,
+            has_alpha: false,
             looper: None,
             end_observer,
             ended,
@@ -153,6 +170,9 @@ pub(in super::super) fn release_objects(mut objects: Objects) {
         objects.item.cancel_pending_seeks();
         if let Some(output) = &objects.output {
             objects.item.remove_output(output);
+        }
+        for stream in &objects._stream {
+            stream.cancel();
         }
         let item_asset = objects.item.asset();
         // SAFETY: called on the main thread; any `AVPlayerLooper` was disabled and dropped above.

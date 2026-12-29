@@ -181,6 +181,19 @@ fn populate_preview_scene(
         if n.vis.icon_turn != 0.0 { scene.set(n.id, P_ICON_TURN, n.vis.icon_turn); }
         if let Some(ca) = src_scene.zip(live_id).and_then(|(s, id)| scene_access::get_custom(s, id, P_CONIC_ANGLE)) { scene.set(n.id, P_CONIC_ANGLE, ca); }
         if let Some(dp) = src_scene.zip(live_id).and_then(|(s, id)| scene_access::get_custom(s, id, P_DASH_PHASE)) { scene.set(n.id, P_DASH_PHASE, dp); }
+        if n.vis.effect.is_some() {
+            if let Some((s, id)) = src_scene.zip(live_id) {
+                for p in P_EFFECT_DATA {
+                    if let Some(v) = scene_access::get_custom(s, id, p) { scene.set(n.id, p, v); }
+                }
+            } else {
+                for b in n.live.iter() {
+                    if let crate::live::Property::EffectData(lane) = b.property && let Some(v) = b.peek_f32() {
+                        scene.set(n.id, P_EFFECT_DATA[usize::from(lane & 3)], if v.is_finite() { v } else { 0.0 });
+                    }
+                }
+            }
+        }
     }
     let _ = scene.frame();
     scene
@@ -739,6 +752,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
             self.clip_text_instances(i, text_start, (r, r_exact), sc, clip, fade, fade_origin);
             paint_content::clip::apply_node_rounded_clip(&mut self.instances[primitive_start..], &mut self.surfaces[surface_start..], clip, rounded, layer_round, glyphs_clear, text_start.and_then(|ts| ts.checked_sub(primitive_start)));
             if let Some(at) = faded_slot { for inst in &mut self.instances[at..at + 2] { inst.fade = [0; 4]; } }
+            if let Some(matrix) = eff_color_matrix && self.tree.node(i).vis.pixels.is_some() { self.wrap_untinted_image_color_matrix_cold(i, first_instance, text_start, matrix, smart_invert_exempt); }
             border_paint::apply_border_child_clip(r, own_round, border_inset, &mut clip, &mut rounded);
             if self.tree.node(i).vis.clip.is_some() { clip = self.tree.node(i).clip_axes().unwrap_or(crate::el::ClipAxes::Both).intersect(clip, r); }
             let full_clip = intersect(hit_clip, clip);

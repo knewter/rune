@@ -421,6 +421,7 @@ impl<S: 'static> App<S> {
             #[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test, feature = "test-hooks")))]
             Err(StartError::Window(WITHOUT_TOOLING.into()))
         } else {
+            self.prepare_crash_capture();
             if self.open && let Some(name) = args.scene.as_deref() {
                 resolve_scene(&self.spec, name).map_err(StartError::Headless)?;
             }
@@ -489,6 +490,9 @@ impl<S: 'static> App<S> {
         }
         if let Some(policy) = self.window_options.blur_policy_override() {
             self.runtime.blur_policy = policy;
+        }
+        if let Some(policy) = self.window_options.backdrop_blur_batching_override() {
+            self.runtime.backdrop_blur_batching = policy;
         }
         if let Some(on) = self.window_options.text_drag_and_drop_override() {
             self.runtime.text_drag_and_drop = on;

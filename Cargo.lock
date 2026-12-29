@@ -2229,6 +2229,7 @@ dependencies = [
  "rune-render-core",
  "rune-runtime",
  "rune-spell",
+ "rune-svg",
  "rune-text",
 ]
 
@@ -2268,6 +2269,22 @@ dependencies = [
  "rune-x11",
  "wasm-bindgen",
  "web-sys",
+]
+
+[[package]]
+name = "rune-skops"
+version = "0.0.1"
+dependencies = [
+ "rune-core",
+ "rune-cpu-boot",
+ "rune-font",
+ "rune-gpu",
+ "rune-host",
+ "rune-image",
+ "rune-paint",
+ "rune-render-fx",
+ "rune-shape",
+ "rune-text",
 ]
 
 [[package]]
@@ -2459,6 +2476,17 @@ dependencies = [
  "rune-win32",
  "rune-zstd",
  "zstd",
+]
+
+[[package]]
+name = "rune-update-helper"
+version = "0.0.1"
+dependencies = [
+ "libc",
+ "rune-json",
+ "rune-sha",
+ "rune-update",
+ "rune-zstd",
 ]
 
 [[package]]

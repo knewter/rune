@@ -234,6 +234,7 @@ fn same_visual_rare_extra(
         transform_3d,
         mask,
         motion_blur,
+        render_effect,
         mark,
         screen_units,
         screen_box,
@@ -306,7 +307,7 @@ fn same_visual_rare_extra(
         && a.paint_contain == *paint_contain && a.motion_snaps == *motion_snaps && a.reflow_motion == *reflow_motion && opt_box_eq(&a.reflow_turn, reflow_turn) && a.glide_wrap == *glide_wrap && a.hairline == *hairline && a.growth_card == *growth_card
         && a.paint_alpha == *paint_alpha
         && (opt_rc_eq(&a.shader, shader) || a.shader == *shader)
-        && a.blur == *blur && a.rotate == *rotate && a.rotate_y == *rotate_y && a.rotate_x == *rotate_x && a.perspective == *perspective && a.perspective_origin == *perspective_origin && a.slant == *slant && opt_box_eq(&a.affine, affine) && opt_box_eq(&a.transform_3d, transform_3d) && opt_box_eq(&a.mask, mask) && opt_box_eq(&a.motion_blur, motion_blur) && a.mark == *mark && a.screen_units == *screen_units && a.screen_box == *screen_box && a.no_occlude == *no_occlude
+        && a.blur == *blur && a.rotate == *rotate && a.rotate_y == *rotate_y && a.rotate_x == *rotate_x && a.perspective == *perspective && a.perspective_origin == *perspective_origin && a.slant == *slant && opt_box_eq(&a.affine, affine) && opt_box_eq(&a.transform_3d, transform_3d) && opt_box_eq(&a.mask, mask) && opt_box_eq(&a.motion_blur, motion_blur) && opt_box_eq(&a.render_effect, render_effect) && a.mark == *mark && a.screen_units == *screen_units && a.screen_box == *screen_box && a.no_occlude == *no_occlude
 }
 
 #[doc(hidden)] pub fn same_visual(a: &Visual, b: &Visual) -> bool {
@@ -392,6 +393,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         instant_entrances,
         mount_whole,
         modal_exempt,
+        contents,
         option_as_alt,
         ime_purpose,
         window_drag_cold,
@@ -446,6 +448,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         scroll_snap,
         scroll_physics,
         key_scroll,
+        focus_reveal,
         on_path,
         data,
         expanded_memo: _,
@@ -485,6 +488,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.instant_entrances == *instant_entrances
         && a.mount_whole == *mount_whole
         && a.modal_exempt == *modal_exempt
+        && a.contents == *contents
         && a.option_as_alt == *option_as_alt
         && a.ime_purpose == *ime_purpose
         && a.window_drag_cold == *window_drag_cold
@@ -556,6 +560,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.scroll_snap == *scroll_snap
         && a.scroll_physics == *scroll_physics
         && a.key_scroll == *key_scroll
+        && a.focus_reveal == *focus_reveal
         && opt_rc_eq(&a.on_path, on_path)
         && crate::el::data::same_el_data(&a.data, data)
 }
@@ -610,6 +615,7 @@ fn same_drop(a: &Option<Box<crate::el::DropSpec>>, b: &Option<Box<crate::el::Dro
                 on_drop_handles,
                 on_drop_text,
                 on_drop_offer,
+                preview_uri_list_bytes,
                 accepts,
                 accepts_drag,
                 feedback,
@@ -625,6 +631,7 @@ fn same_drop(a: &Option<Box<crate::el::DropSpec>>, b: &Option<Box<crate::el::Dro
                 && opt_rc_eq(on_drop_handles, &y.on_drop_handles)
                 && opt_rc_eq(on_drop_text, &y.on_drop_text)
                 && opt_rc_eq(on_drop_offer, &y.on_drop_offer)
+                && *preview_uri_list_bytes == y.preview_uri_list_bytes
                 && opt_rc_eq(accepts, &y.accepts)
                 && opt_rc_eq(accepts_drag, &y.accepts_drag)
                 && opt_rc_eq(feedback, &y.feedback)

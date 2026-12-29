@@ -22,6 +22,8 @@ use super::*;
     #[cfg(not(target_arch = "wasm32"))]
     Live(usize),
     Window(usize, WindowRequest),
+    /// Releases a window's deferred first presentation (`WindowOptions::defer_first_present`).
+    ReleaseFirstPresent(usize),
     Focus(usize),
     #[cfg(not(target_arch = "wasm32"))]
     Flash(usize, Option<Attention>),
@@ -269,6 +271,12 @@ use super::*;
     fn has_pending_shared_windows(&self) -> bool { false }
     /// Promotes this host to shared state if needed and returns queued shared secondary windows.
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { Vec::new() }
+    /// Whether this host has pending `Tx::in_window(key, f)` callbacks.
+    fn has_pending_window_txs(&self) -> bool { false }
+    /// Takes all pending `Tx::in_window(key, f)` callbacks queued on this host in call order.
+    fn take_pending_window_txs(&mut self) -> Vec<crate::el::WindowTxRequest> { Vec::new() }
+    /// Runs a `Tx::in_window` callback scoped to this host's runtime (overlays are no-ops).
+    fn apply_window_tx(&mut self, _event_loop: &ActiveEventLoop, _f: Box<dyn FnOnce(&mut crate::Tx)>) {}
     /// Whether this host has a pending `Tx::focus_window(key)` request.
     fn has_pending_focus_window(&self) -> bool { false }
     /// Takes the latest `Tx::focus_window(key)` request and its monotonic call order.

@@ -192,12 +192,41 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                     glyphs_clear, r, r_paint_exact, sc, clip, fade, fade_origin, rounded, layer_round, has_fade,
                 );
             }
+            if let Some(matrix) = eff_color_matrix && self.tree.node(i).vis.pixels.is_some() {
+                self.wrap_untinted_image_color_matrix_cold(i, first_instance, text_start, matrix, smart_invert_exempt);
+            }
             if self.paint.spatial.has_open() {
                 if self.paint.spatial.active_rigid_sid().is_some() && (off_d_rest != [0.0; 2] || pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)).in_scroll) {
                     self.paint.spatial.mark_active_rigid_spilled();
                     self.disable_keep_for_spatial_retry();
                 } else {
-                    self.tag_spatial_node_instances(i, first_instance, in_open_layer || !layers.is_empty() || in_cache || open_cache || own_turn.is_some() || turn_index != 0 || isolate || is_flight || raised);
+                    let layer_blocked = (in_open_layer || !layers.is_empty() || isolate)
+                        && !super::layers::open_layers_spatial_foldable(&self.paint.spatial, &self.instances, layers, self.surfaces.len());
+                    let blocked = layer_blocked || in_cache || open_cache || own_turn.is_some() || turn_index != 0 || is_flight || raised;
+                    #[cfg(debug_assertions)]
+                    if blocked && !self.paint.spatial.needs_retry {
+                        if !is_flight {
+                            let culprit = if layer_blocked && !in_cache && !open_cache && own_turn.is_none() && turn_index == 0 && !raised {
+                                layers.last().map_or(i, |&(o, ..)| o)
+                            } else {
+                                i
+                            };
+                            let n = self.tree.node(culprit);
+                            let reason = if in_cache || open_cache {
+                                "`El::cache`"
+                            } else if own_turn.is_some() || turn_index != 0 {
+                                "a rotation or transform"
+                            } else if raised {
+                                "a raised element"
+                            } else {
+                                spatial::spill_warn::describe_layer_spill(n)
+                            };
+                            let culprit_id = n.id;
+                            self.paint.spatial.mark_active_spilled_for(culprit_id, reason);
+                        }
+                        self.spill_active_spatial();
+                    }
+                    self.tag_spatial_node_instances(i, first_instance, blocked);
                 }
             }
             if self.track_marks {
@@ -279,7 +308,23 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
             let nested_fade = self.paint.spatial.has_open()
                 && (spatial::has_nonzero_fade(fade) || spatial::has_nonzero_fade(own_child_fade))
                 && self.paint.spatial.has_soft_fade(self.paint.spatial.cur_sid());
-            if self.paint.spatial.has_open() && (!layers.is_empty() || (nested_fade && (!is_scroll || !self.paint.spatial.frame_enabled))) { self.spill_active_spatial(); }
+            if self.paint.spatial.has_open()
+                && ((!layers.is_empty() && !super::layers::open_layers_spatial_foldable(&self.paint.spatial, &self.instances, layers, self.surfaces.len()))
+                    || (nested_fade && (!is_scroll || !self.paint.spatial.frame_enabled)))
+            {
+                #[cfg(debug_assertions)]
+                {
+                    let (culprit, reason) = if nested_fade && (!is_scroll || !self.paint.spatial.frame_enabled) {
+                        (i, "a nested soft-edge fade")
+                    } else {
+                        let o = layers.last().map_or(i, |&(o, ..)| o);
+                        (o, spatial::spill_warn::describe_layer_spill(self.tree.node(o)))
+                    };
+                    let culprit_id = self.tree.node(culprit).id;
+                    self.paint.spatial.mark_active_spilled_for(culprit_id, reason);
+                }
+                self.spill_active_spatial();
+            }
             let pre_offset = (dx, dy, next_rigid);
             let mut next_cold_opt = if needs_cold_setup {
                 Some(self.setup_node_inh_cold(

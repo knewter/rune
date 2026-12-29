@@ -5,20 +5,20 @@ use super::BuiltinDxbcEntry;
 
 #[rustfmt::skip]
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const FLAT_ARCHIVE_BLAKE3: &str = "9a9c9d83e186aad78e07b7b6bd6c97fd30d9fd8f8866ca121e0af99d52ae81bf";
+pub(crate) const FLAT_ARCHIVE_BLAKE3: &str = "278bdd4d89f81ff0aa67111f831af81f08b2c6c344a588cecd19e3f30c3e97ee";
 #[rustfmt::skip]
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const UBER_ARCHIVE_BLAKE3: &str = "a7ca9ddcec5ff2291acb8f87da444d4825cdb57366b948c1045584ee3a383dc8";
+pub(crate) const UBER_ARCHIVE_BLAKE3: &str = "41b3fd4f6455b3527774da879de082e6e74c8bfc00b60c7a6ee49e5f1aa380b8";
 #[rustfmt::skip]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const EFFECTS_ARCHIVE_BLAKE3: &str = "d48931b590a759edffe18ce93bdc43c798f4f211ddcfa3c5a726a8094c3a0072";
 
 #[rustfmt::skip]
 pub(crate) const FLAT_ENTRIES: &[BuiltinDxbcEntry] = &[
-    BuiltinDxbcEntry { key: "918dde35e272d0ee9c784099c6c1c2c7:fs", byte_offset: 0, byte_len: 3388 },
-    BuiltinDxbcEntry { key: "918dde35e272d0ee9c784099c6c1c2c7:vs", byte_offset: 3388, byte_len: 4936 },
-    BuiltinDxbcEntry { key: "a489e435363cf745a1a58b57501fb797:fs_glyph_compact_unfaded", byte_offset: 8324, byte_len: 2300 },
-    BuiltinDxbcEntry { key: "a489e435363cf745a1a58b57501fb797:vs_glyph_compact_unfaded", byte_offset: 10624, byte_len: 4384 },
+    BuiltinDxbcEntry { key: "79147f988c72afb4dcbc0e49de2872ba:fs", byte_offset: 0, byte_len: 3492 },
+    BuiltinDxbcEntry { key: "79147f988c72afb4dcbc0e49de2872ba:vs", byte_offset: 3492, byte_len: 8256 },
+    BuiltinDxbcEntry { key: "a489e435363cf745a1a58b57501fb797:fs_glyph_compact_unfaded", byte_offset: 11748, byte_len: 2300 },
+    BuiltinDxbcEntry { key: "a489e435363cf745a1a58b57501fb797:vs_glyph_compact_unfaded", byte_offset: 14048, byte_len: 4384 },
 ];
 
 #[cfg(any(feature = "uber-shaders", test))]
@@ -26,47 +26,49 @@ pub(crate) const FLAT_ENTRIES: &[BuiltinDxbcEntry] = &[
 pub(crate) const UBER_ENTRIES: &[BuiltinDxbcEntry] = &[
     BuiltinDxbcEntry { key: "0db2cd3fcd505962ac3541b87738ce99:fs", byte_offset: 0, byte_len: 788 },
     BuiltinDxbcEntry { key: "0db2cd3fcd505962ac3541b87738ce99:vs", byte_offset: 788, byte_len: 1312 },
-    BuiltinDxbcEntry { key: "145ec77142e91214d7fa0b6a6310f201:fs", byte_offset: 2100, byte_len: 34348 },
-    BuiltinDxbcEntry { key: "145ec77142e91214d7fa0b6a6310f201:vs", byte_offset: 36448, byte_len: 8888 },
-    BuiltinDxbcEntry { key: "1a7e7a33bad1d4565317904147f72637:fs", byte_offset: 45336, byte_len: 175112 },
-    BuiltinDxbcEntry { key: "1a7e7a33bad1d4565317904147f72637:vs", byte_offset: 36448, byte_len: 8888 },
-    BuiltinDxbcEntry { key: "2828ba21e80a6d910900c32ad8ec77c0:fs_glyph_compact_lcd", byte_offset: 220448, byte_len: 29556 },
-    BuiltinDxbcEntry { key: "2828ba21e80a6d910900c32ad8ec77c0:vs_glyph_compact_lcd", byte_offset: 250004, byte_len: 5244 },
-    BuiltinDxbcEntry { key: "2c0b85398c782270a4585b9e35808ae6:fs", byte_offset: 255248, byte_len: 30128 },
-    BuiltinDxbcEntry { key: "2c0b85398c782270a4585b9e35808ae6:vs", byte_offset: 36448, byte_len: 8888 },
-    BuiltinDxbcEntry { key: "39dbf6715fff5b2555c4a73a57dbf224:fs", byte_offset: 285376, byte_len: 193592 },
-    BuiltinDxbcEntry { key: "39dbf6715fff5b2555c4a73a57dbf224:vs", byte_offset: 36448, byte_len: 8888 },
-    BuiltinDxbcEntry { key: "4343fbf90cafa0aa851a1d93985def8f:fs", byte_offset: 478968, byte_len: 896 },
-    BuiltinDxbcEntry { key: "4343fbf90cafa0aa851a1d93985def8f:vs", byte_offset: 479864, byte_len: 704 },
-    BuiltinDxbcEntry { key: "5839fb7a533342aa8fbe3c843efb02c9:fs", byte_offset: 480568, byte_len: 153944 },
-    BuiltinDxbcEntry { key: "5839fb7a533342aa8fbe3c843efb02c9:vs", byte_offset: 36448, byte_len: 8888 },
-    BuiltinDxbcEntry { key: "5a5c19095cfb20f0b1281ffe424e89fe:fs", byte_offset: 634512, byte_len: 848 },
-    BuiltinDxbcEntry { key: "5a5c19095cfb20f0b1281ffe424e89fe:vs", byte_offset: 635360, byte_len: 1084 },
-    BuiltinDxbcEntry { key: "5a9dbb1f1bad536ca4eb3e38fbdc0430:fs_glyph_compact_lcd_unfaded", byte_offset: 636444, byte_len: 2516 },
-    BuiltinDxbcEntry { key: "5a9dbb1f1bad536ca4eb3e38fbdc0430:vs_glyph_compact_lcd_unfaded", byte_offset: 638960, byte_len: 4384 },
-    BuiltinDxbcEntry { key: "65b8c7fed0ce8e0236289a4f8da8fe5d:fs", byte_offset: 643344, byte_len: 516 },
-    BuiltinDxbcEntry { key: "65b8c7fed0ce8e0236289a4f8da8fe5d:vs", byte_offset: 643860, byte_len: 3868 },
-    BuiltinDxbcEntry { key: "69450975e83ca5e97a69702b32e6bba2:fs", byte_offset: 647728, byte_len: 38568 },
-    BuiltinDxbcEntry { key: "69450975e83ca5e97a69702b32e6bba2:vs", byte_offset: 36448, byte_len: 8888 },
-    BuiltinDxbcEntry { key: "6adf89182c4df756c19b511a9b0a767e:fs_glyph_compact", byte_offset: 686296, byte_len: 28968 },
-    BuiltinDxbcEntry { key: "6adf89182c4df756c19b511a9b0a767e:fs_glyph_compact_lcd_gray", byte_offset: 715264, byte_len: 29140 },
-    BuiltinDxbcEntry { key: "6adf89182c4df756c19b511a9b0a767e:vs_glyph_compact", byte_offset: 250004, byte_len: 5244 },
-    BuiltinDxbcEntry { key: "7b22d381badef0de1b8da4df85add9eb:fs_glyph_lcd_atlas", byte_offset: 220448, byte_len: 29556 },
-    BuiltinDxbcEntry { key: "7b22d381badef0de1b8da4df85add9eb:vs_glyph_lcd_atlas", byte_offset: 744404, byte_len: 4964 },
-    BuiltinDxbcEntry { key: "996ec2c78b1646da65ff510bfb5b8f54:fs", byte_offset: 749368, byte_len: 10436 },
-    BuiltinDxbcEntry { key: "996ec2c78b1646da65ff510bfb5b8f54:vs", byte_offset: 759804, byte_len: 6372 },
-    BuiltinDxbcEntry { key: "c86f0c49a4dc3a13758203b935c86ca3:fs", byte_offset: 766176, byte_len: 32244 },
-    BuiltinDxbcEntry { key: "c86f0c49a4dc3a13758203b935c86ca3:vs", byte_offset: 36448, byte_len: 8888 },
-    BuiltinDxbcEntry { key: "d5a85c58fefe19f540f3e8f2415a846a:fs", byte_offset: 798420, byte_len: 37540 },
-    BuiltinDxbcEntry { key: "d5a85c58fefe19f540f3e8f2415a846a:vs", byte_offset: 36448, byte_len: 8888 },
-    BuiltinDxbcEntry { key: "e3bfeb2fd0c9fa777694f5686c6903e1:fs", byte_offset: 835960, byte_len: 720 },
-    BuiltinDxbcEntry { key: "e3bfeb2fd0c9fa777694f5686c6903e1:vs", byte_offset: 635360, byte_len: 1084 },
-    BuiltinDxbcEntry { key: "f7a0aa1e99089f11f0fcd0a634ecbbf0:fs", byte_offset: 836680, byte_len: 452 },
-    BuiltinDxbcEntry { key: "f7a0aa1e99089f11f0fcd0a634ecbbf0:vs", byte_offset: 635360, byte_len: 1084 },
-    BuiltinDxbcEntry { key: "fd7fee28e15af723fed4a2053e929fde:fs", byte_offset: 837132, byte_len: 51408 },
-    BuiltinDxbcEntry { key: "fd7fee28e15af723fed4a2053e929fde:vs", byte_offset: 36448, byte_len: 8888 },
-    BuiltinDxbcEntry { key: "fe5786c43b86b64e32e4149a42ec1913:fs", byte_offset: 888540, byte_len: 54024 },
-    BuiltinDxbcEntry { key: "fe5786c43b86b64e32e4149a42ec1913:vs", byte_offset: 36448, byte_len: 8888 },
+    BuiltinDxbcEntry { key: "20b365fa35f4815737f09f5d1ef65d46:fs", byte_offset: 2100, byte_len: 11084 },
+    BuiltinDxbcEntry { key: "20b365fa35f4815737f09f5d1ef65d46:vs", byte_offset: 13184, byte_len: 10364 },
+    BuiltinDxbcEntry { key: "2828ba21e80a6d910900c32ad8ec77c0:fs_glyph_compact_lcd", byte_offset: 23548, byte_len: 29556 },
+    BuiltinDxbcEntry { key: "2828ba21e80a6d910900c32ad8ec77c0:vs_glyph_compact_lcd", byte_offset: 53104, byte_len: 5244 },
+    BuiltinDxbcEntry { key: "4343fbf90cafa0aa851a1d93985def8f:fs", byte_offset: 58348, byte_len: 896 },
+    BuiltinDxbcEntry { key: "4343fbf90cafa0aa851a1d93985def8f:vs", byte_offset: 59244, byte_len: 704 },
+    BuiltinDxbcEntry { key: "592bf848c505dbe76b0bcb69f8ce58a8:fs", byte_offset: 59948, byte_len: 37540 },
+    BuiltinDxbcEntry { key: "592bf848c505dbe76b0bcb69f8ce58a8:vs", byte_offset: 97488, byte_len: 11704 },
+    BuiltinDxbcEntry { key: "5a5c19095cfb20f0b1281ffe424e89fe:fs", byte_offset: 109192, byte_len: 848 },
+    BuiltinDxbcEntry { key: "5a5c19095cfb20f0b1281ffe424e89fe:vs", byte_offset: 110040, byte_len: 1084 },
+    BuiltinDxbcEntry { key: "5a9dbb1f1bad536ca4eb3e38fbdc0430:fs_glyph_compact_lcd_unfaded", byte_offset: 111124, byte_len: 2516 },
+    BuiltinDxbcEntry { key: "5a9dbb1f1bad536ca4eb3e38fbdc0430:vs_glyph_compact_lcd_unfaded", byte_offset: 113640, byte_len: 4384 },
+    BuiltinDxbcEntry { key: "60d6fde1b2e7b0b054da8934a045c9a3:fs", byte_offset: 118024, byte_len: 175112 },
+    BuiltinDxbcEntry { key: "60d6fde1b2e7b0b054da8934a045c9a3:vs", byte_offset: 97488, byte_len: 11704 },
+    BuiltinDxbcEntry { key: "65b8c7fed0ce8e0236289a4f8da8fe5d:fs", byte_offset: 293136, byte_len: 516 },
+    BuiltinDxbcEntry { key: "65b8c7fed0ce8e0236289a4f8da8fe5d:vs", byte_offset: 293652, byte_len: 3868 },
+    BuiltinDxbcEntry { key: "6adf89182c4df756c19b511a9b0a767e:fs_glyph_compact", byte_offset: 297520, byte_len: 28968 },
+    BuiltinDxbcEntry { key: "6adf89182c4df756c19b511a9b0a767e:fs_glyph_compact_lcd_gray", byte_offset: 326488, byte_len: 29140 },
+    BuiltinDxbcEntry { key: "6adf89182c4df756c19b511a9b0a767e:vs_glyph_compact", byte_offset: 53104, byte_len: 5244 },
+    BuiltinDxbcEntry { key: "6c8129ff98e80cc749fe502f875e9fe3:fs", byte_offset: 355628, byte_len: 30128 },
+    BuiltinDxbcEntry { key: "6c8129ff98e80cc749fe502f875e9fe3:vs", byte_offset: 97488, byte_len: 11704 },
+    BuiltinDxbcEntry { key: "7b22d381badef0de1b8da4df85add9eb:fs_glyph_lcd_atlas", byte_offset: 23548, byte_len: 29556 },
+    BuiltinDxbcEntry { key: "7b22d381badef0de1b8da4df85add9eb:vs_glyph_lcd_atlas", byte_offset: 385756, byte_len: 4964 },
+    BuiltinDxbcEntry { key: "99a1a5ea5d0a0ed8c7986acf30aab6cf:fs", byte_offset: 390720, byte_len: 38636 },
+    BuiltinDxbcEntry { key: "99a1a5ea5d0a0ed8c7986acf30aab6cf:vs", byte_offset: 429356, byte_len: 19240 },
+    BuiltinDxbcEntry { key: "a0b5d047163aa7b48ebc144e8c6fbc1c:fs", byte_offset: 448596, byte_len: 54024 },
+    BuiltinDxbcEntry { key: "a0b5d047163aa7b48ebc144e8c6fbc1c:vs", byte_offset: 97488, byte_len: 11704 },
+    BuiltinDxbcEntry { key: "b612729cc3991d788268c209f97a61dc:fs", byte_offset: 502620, byte_len: 193592 },
+    BuiltinDxbcEntry { key: "b612729cc3991d788268c209f97a61dc:vs", byte_offset: 97488, byte_len: 11704 },
+    BuiltinDxbcEntry { key: "ba47100f6019af96c1725fe077669d4f:fs", byte_offset: 696212, byte_len: 153944 },
+    BuiltinDxbcEntry { key: "ba47100f6019af96c1725fe077669d4f:vs", byte_offset: 97488, byte_len: 11704 },
+    BuiltinDxbcEntry { key: "e3bfeb2fd0c9fa777694f5686c6903e1:fs", byte_offset: 850156, byte_len: 720 },
+    BuiltinDxbcEntry { key: "e3bfeb2fd0c9fa777694f5686c6903e1:vs", byte_offset: 110040, byte_len: 1084 },
+    BuiltinDxbcEntry { key: "e6b10b0503ff254bd4a681b6494a5a0f:fs", byte_offset: 850876, byte_len: 39288 },
+    BuiltinDxbcEntry { key: "e6b10b0503ff254bd4a681b6494a5a0f:vs", byte_offset: 890164, byte_len: 17228 },
+    BuiltinDxbcEntry { key: "ea29760ab8d5a05abbd761b34ae6882d:fs", byte_offset: 907392, byte_len: 32244 },
+    BuiltinDxbcEntry { key: "ea29760ab8d5a05abbd761b34ae6882d:vs", byte_offset: 97488, byte_len: 11704 },
+    BuiltinDxbcEntry { key: "f7a0aa1e99089f11f0fcd0a634ecbbf0:fs", byte_offset: 939636, byte_len: 452 },
+    BuiltinDxbcEntry { key: "f7a0aa1e99089f11f0fcd0a634ecbbf0:vs", byte_offset: 110040, byte_len: 1084 },
+    BuiltinDxbcEntry { key: "f8f05826825bf02290daad990b8f317d:fs", byte_offset: 940088, byte_len: 34348 },
+    BuiltinDxbcEntry { key: "f8f05826825bf02290daad990b8f317d:vs", byte_offset: 97488, byte_len: 11704 },
+    BuiltinDxbcEntry { key: "fd568a04ef2f57fba0a07740201842f4:fs", byte_offset: 974436, byte_len: 51408 },
+    BuiltinDxbcEntry { key: "fd568a04ef2f57fba0a07740201842f4:vs", byte_offset: 97488, byte_len: 11704 },
 ];
 
 #[cfg(any(feature = "effects-shaders", test))]

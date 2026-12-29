@@ -22,11 +22,13 @@
     #[doc(hidden)] pub trackpad_momentum: Option<bool>,
     #[doc(hidden)] pub scroll_physics: Option<crate::SharedScrollPhysics>,
     #[doc(hidden)] pub key_scroll: crate::KeyScroll,
+    #[doc(hidden)] pub focus_reveal: crate::FocusReveal,
     #[doc(hidden)] pub in_window_popup_menus: bool,
     #[doc(hidden)] pub tab_visits_controls: bool,
     #[doc(hidden)] pub text_drag_and_drop: bool,
     #[doc(hidden)] pub max_native_materials: usize,
     #[doc(hidden)] pub blur_policy: crate::BlurPolicy,
+    #[doc(hidden)] pub backdrop_blur_batching: crate::BackdropBlurBatching,
     #[doc(hidden)] pub virtual_row_cold_budget: (u64, usize),
     #[doc(hidden)] pub reveal_fps: f32,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -47,6 +49,8 @@
     #[doc(hidden)] pub gpu_loss_latch: Option<std::sync::Arc<crate::render::loss_latch::GpuLossLatch>>,
     #[doc(hidden)] pub recover_panics: bool,
     #[doc(hidden)] pub capture_panic_location: bool,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[doc(hidden)] pub owner_app_id: u64,
 }
 
 impl Default for SharedWindowDefaults {
@@ -68,11 +72,13 @@ impl Default for SharedWindowDefaults {
             trackpad_momentum: None,
             scroll_physics: None,
             key_scroll: crate::KeyScroll::new(),
+            focus_reveal: crate::FocusReveal::new(),
             in_window_popup_menus: false,
             tab_visits_controls: false,
             text_drag_and_drop: true,
             max_native_materials: rune_el::system_material::MAX_NATIVE_MATERIALS,
             blur_policy: crate::BlurPolicy::default(),
+            backdrop_blur_batching: crate::BackdropBlurBatching::default(),
             virtual_row_cold_budget: (
                 rune_el::memo::VIRTUAL_ROW_COLD_MAX_BYTES,
                 rune_el::memo::VIRTUAL_ROW_COLD_MAX_ENTRIES,
@@ -89,6 +95,7 @@ impl Default for SharedWindowDefaults {
             gpu_loss_latch: None,
             recover_panics: false,
             capture_panic_location: false,
+            owner_app_id: 0,
         }
     }
 }
@@ -112,11 +119,13 @@ impl SharedWindowDefaults {
             trackpad_momentum: app.runtime.trackpad_momentum,
             scroll_physics: app.runtime.scroll_physics.clone(),
             key_scroll: app.runtime.key_scroll,
+            focus_reveal: app.runtime.focus_reveal,
             in_window_popup_menus: app.runtime.in_window_popup_menus,
             tab_visits_controls: app.runtime.tab_visits_controls,
             text_drag_and_drop: app.runtime.text_drag_and_drop,
             max_native_materials: app.runtime.max_native_materials,
             blur_policy: app.runtime.blur_policy,
+            backdrop_blur_batching: app.runtime.backdrop_blur_batching,
             virtual_row_cold_budget: app.runtime.virtual_row_cold_budget,
             reveal_fps: app.runtime.reveal_fps,
             ambient_period: app.ambient_period,
@@ -130,6 +139,7 @@ impl SharedWindowDefaults {
             gpu_loss_latch: app.gpu_loss_latch.clone(),
             recover_panics: app.runtime.recover_panics,
             capture_panic_location: app.runtime.capture_panic_location,
+            owner_app_id: app.shared.core.id(),
         }
     }
 }

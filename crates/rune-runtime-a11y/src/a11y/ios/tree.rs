@@ -3,6 +3,7 @@
 
 mod delta;
 mod groups;
+mod hit_test;
 #[doc(hidden)] pub mod walk;
 
 #[doc(hidden)] pub use groups::IosGroup;
@@ -189,6 +190,7 @@ impl<'a> IosWalker<'a> {
                     | Role::Tooltip
                     | Role::Note
                     | Role::Code
+                    | Role::Mark
                     | Role::Blockquote
                     | Role::Cell
                     | Role::GridCell
@@ -209,6 +211,7 @@ impl<'a> IosWalker<'a> {
                     | Role::Tooltip
                     | Role::Note
                     | Role::Code
+                    | Role::Mark
                     | Role::Blockquote
             ) && let Some(v) = node.value().filter(|s| non_blank(s))
             {
@@ -701,3 +704,5 @@ impl IosTreeState {
 
 #[cfg(test)]
 mod delta_tests;
+#[cfg(test)]
+mod hit_test_tests;

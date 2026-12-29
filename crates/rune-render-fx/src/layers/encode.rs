@@ -13,6 +13,8 @@ use super::*;
 mod blend;
 mod cull;
 pub(super) mod mip_guard;
+pub(super) mod opaque;
+pub(super) mod shader_in_place;
 use cull::{compute_node_depths, inline_clip_scissor, layer_encode_mask, layers_have_dirty_offscreen_work};
 pub use crate::layers_core::encode_tracker::{EncodeTracker, EncoderKey, TargetEncodeSync};
 
@@ -323,7 +325,9 @@ impl LayersEncodeFxExt for crate::Renderer {
                 if mip_degraded.is_degraded(index) && al.tiles.iter().any(|t| t.needs_render) { mip_degraded.mark_enclosing(&fx.plan, &fx.planner.dispositions, index); }
                 continue;
             }
+            if shader_in_place::shader_draws_in_place(self, index) { continue; }
             let Some(target) = mip_guard::render_target_or_note_reused(fx, index, disposition, encode_mask.as_deref(), &mut mip_degraded) else { continue };
+            debug_assert!(target.stands_for.is_none(), "stand-in target must only be used by in-place element shaders");
             let rect = disposition.rect();
             let draw_view = target.shader.as_ref().filter(|s| s.active()).map_or(&target.view, |s| &s.view);
             self.layer_encode_passes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -371,6 +375,15 @@ impl LayersEncodeFxExt for crate::Renderer {
                     self.frame_draw_counters.add_draws(1);
                 }
                 fx.blur.as_ref().unwrap().encode(encoder, blur, &fx.blur_pool, &target.view);
+            }
+            if l.render_effect.is_some()
+                && let Some(re) = fx.render_effect.as_ref()
+            {
+                let passes = re.encode_layer(encoder, index, &fx.blur_pool, &target.view);
+                for _ in 0..passes {
+                    self.frame_draw_counters.add_pass();
+                    self.frame_draw_counters.add_draws(1);
+                }
             }
             if l.drop_shadow.is_some() {
                 self.encode_drop_shadow_blurs(encoder, index, target, &mut recorded_targets);
@@ -452,7 +465,43 @@ impl LayersEncodeFxExt for crate::Renderer {
                 } else {
                     BlendMode::from(self.layer_blend(target))
                 };
-                if l.drop_shadow.is_some() {
+                let need_bd = !l.blend_mode.is_normal()
+                    && super::difference::needs_backdrop_blend(self, fx, index, &l, target.is_some());
+                if target.is_none() && shader_in_place::shader_draws_in_place(self, index) {
+                    shader_in_place::draw_in_place(self, pass, format, t, l.begin, range.end);
+                } else if need_bd
+                    && super::difference::is_specialized_layer(&l)
+                    && super::difference::try_draw_specialized(
+                        self, fx, pass, format, blend_mode, target, &l, disposition.rect(), t,
+                        |sp| {
+                            if l.drop_shadow.is_some() {
+                                self.draw_drop_shadow_pass(sp, format, BlendMode::Normal, t, index);
+                            } else if let Some(mb_idx) = l.motion_blur {
+                                self.draw_motion_blur_pass(sp, format, BlendMode::Normal, t, mb_idx);
+                            } else if let Some(mask_idx) = l.mask {
+                                self.draw_masked_pass(sp, format, BlendMode::Normal, t, mask_idx);
+                            } else if l.uses_filtered_composite() || matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
+                                if let Some(pipeline) = super::filter::lookup_pipeline(fx, format, BlendMode::Normal, l.uses_filtered_composite())
+                                    && let Some(quad) = fx.slabs.quad_slice(t.slab_slot.index())
+                                {
+                                    sp.set_pipeline(pipeline);
+                                    sp.set_bind_group(0, super::filter::composite_bg(t), &[]);
+                                    sp.set_vertex_buffer(0, quad);
+                                    self.frame_draw_counters.add_draws(1);
+                                    sp.draw(0..4, 0..1);
+                                }
+                            } else if let Some(quad) = fx.slabs.quad_slice(t.slab_slot.index()) {
+                                sp.set_pipeline(self.layer_composite_pipeline(format));
+                                sp.set_bind_group(0, &t.composite, &[]);
+                                sp.set_vertex_buffer(0, quad);
+                                self.frame_draw_counters.add_draws(1);
+                                sp.draw(0..4, 0..1);
+                            }
+                        },
+                    )
+                {
+                    // Composited via scratch pass + exact W3C/Skia programmable backdrop blend.
+                } else if l.drop_shadow.is_some() {
                     self.draw_drop_shadow_layer(pass, format, blend_mode, t, index);
                 } else if let Some(mb_idx) = l.motion_blur {
                     self.draw_motion_blur_layer(pass, format, blend_mode, t, mb_idx);
@@ -471,7 +520,7 @@ impl LayersEncodeFxExt for crate::Renderer {
                         debug_assert!(false, "prepared affine layer composite pipeline");
                     }
                 } else if !l.blend_mode.is_normal() {
-                    if blend_mode.reads_backdrop()
+                    if need_bd
                         && l.turn.is_none()
                         && super::difference::try_draw(self, fx, pass, format, blend_mode, target, disposition.rect(), t)
                     {
@@ -488,16 +537,7 @@ impl LayersEncodeFxExt for crate::Renderer {
                         debug_assert!(false, "prepared blend mode layer composite pipeline");
                     }
                 } else {
-                    let pipeline = if self.layer_blend(target) == Blend::PlusLighter {
-                        &self.layers.additive.as_ref().expect("prepared dissolve").1
-                    } else { self.layer_composite_pipeline(format) };
-                    if let Some(quad) = fx.slabs.quad_slice(t.slab_slot.index()) {
-                        pass.set_pipeline(pipeline);
-                        pass.set_bind_group(0, &t.composite, &[]);
-                        pass.set_vertex_buffer(0, quad);
-                        self.frame_draw_counters.add_draws(1);
-                        pass.draw(0..4, 0..1);
-                    }
+                    opaque::draw_plain_composite(self, fx, pass, format, target, &l, disposition.rect(), t);
                 }
             } else if matches!(disposition, Disposition::BlurAtlas { .. }) {
                 if let Some((page_idx, start_slot)) = fx.blur_atlas.lookup(index)
@@ -549,23 +589,7 @@ impl LayersEncodeFxExt for crate::Renderer {
             } else if let (Disposition::Tiled { .. }, Some(al)) = (disposition, fx.tiled.get(index))
                 && !al.tiles.is_empty()
             {
-                let pipeline = if self.layer_blend(target) == Blend::PlusLighter {
-                    &self.layers.additive.as_ref().expect("prepared dissolve").1
-                } else { self.layer_composite_pipeline(format) };
-                pass.set_pipeline(pipeline);
-                let mut drew_tile = false;
-                for tile in &al.tiles {
-                    if let Some(quad) = fx.slabs.quad_slice(tile.target.slab_slot.index()) {
-                        pass.set_bind_group(0, &tile.target.composite, &[]);
-                        pass.set_vertex_buffer(0, quad);
-                        self.frame_draw_counters.add_draws(1);
-                        pass.draw(0..4, 0..1);
-                        drew_tile = true;
-                    }
-                }
-                if drew_tile {
-                    pass.mark_read_tiled();
-                }
+                opaque::draw_tiled_composite(self, fx, pass, format, target, &l, al);
             } else if let Disposition::InlineCutout(slot) = disposition {
                 self.draw_inline_cutout(pass, format, slot, target);
             } else if disposition == Disposition::Inline {

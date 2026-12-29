@@ -324,6 +324,7 @@ fn a_muted_clip_keeps_its_audio_stream_selected_and_with_no_sound_output() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/rune.mp4");
     let job = Job {
         source: MediaSource::File(path),
+        audio_source: None,
         kind: Kind::Video,
         start: 0.0,
         exact: true,
@@ -413,6 +414,12 @@ fn trailing_audio_extends_drain_end_and_next_loop_epoch() {
     // Muted (no active audio end) uses duration/video end.
     assert_eq!(drain_end(0.0, 10.0, Some(10.0), None), Some(10.0));
     assert_eq!(next_loop_epoch(0.0, 10.0, None), 10.0);
+    // Untrimmed AAC priming/padding (~29.3 ms) still drains on EOS, but keeps the loop epoch on
+    // `epoch + duration` and advances only the next pass's audio skip cutoff past the queued tail.
+    let aac_end = 142.0 * 1024.0 / 48_000.0;
+    assert_eq!(drain_end(0.0, 3.0, Some(3.0), Some(aac_end)), Some(aac_end));
+    assert_eq!(next_loop_epoch(0.0, 3.0, Some(aac_end)), 3.0);
+    assert_eq!(loop_audio_skip(3.0, Some(aac_end)), aac_end);
     // Unknown duration (0.0) falls back to max(video_end, audio_end).
     assert_eq!(drain_end(0.0, 0.0, Some(9.967), Some(12.5)), Some(12.5));
 }

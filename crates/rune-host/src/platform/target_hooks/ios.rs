@@ -82,6 +82,7 @@ impl<S: 'static> IosRuntimeTarget for TypedIosRuntime<'_, S> {
     fn has_pending(&self) -> bool;
     fn start_runtime(&mut self, size: (f32, f32), env: Env, wake: Waker) -> Result<(), String>;
     fn has_compositor(&self) -> bool;
+    fn compositor_features(&self) -> rune_gpu::Features;
     fn drop_runtime_and_pending(&mut self);
 
     fn core(&self) -> Option<&RuntimeCore>;
@@ -110,6 +111,9 @@ impl<S: 'static> IosRuntimeTarget for TypedIosRuntime<'_, S> {
     fn notify_network_path_change(&mut self);
     fn notify_clock_change(&mut self, kind: ClockChangeKind);
     fn scroll_to_top(&mut self) -> bool;
+    fn has_on_screenshot(&self) -> bool;
+    fn shake(&mut self) -> bool;
+    fn screenshot(&mut self) -> bool;
     fn dispatch_window_platform_pointer(
         &mut self,
         id: u64,
@@ -187,6 +191,10 @@ impl<S: 'static> IosAppState for TypedIosAppState<S> {
 
     fn has_compositor(&self) -> bool {
         self.compositor.is_some()
+    }
+
+    fn compositor_features(&self) -> rune_gpu::Features {
+        self.compositor.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features())
     }
 
     fn drop_runtime_and_pending(&mut self) {
@@ -429,6 +437,23 @@ impl<S: 'static> IosAppState for TypedIosAppState<S> {
         self.rt.as_deref_mut().is_some_and(Runtime::poll_hidden)
     }
 
+    fn has_on_screenshot(&self) -> bool {
+        if let Some(rt) = &self.rt {
+            return rt.hooks.on_screenshot.is_some();
+        }
+        self.pending
+            .as_ref()
+            .is_some_and(|p| p.runtime_config.on_screenshot.is_some())
+    }
+
+    fn shake(&mut self) -> bool {
+        self.rt.as_deref_mut().is_some_and(Runtime::shake)
+    }
+
+    fn screenshot(&mut self) -> bool {
+        self.rt.as_deref_mut().is_some_and(Runtime::screenshot)
+    }
+
     #[cfg(feature = "accessibility")]
     fn perform_magic_tap(&mut self) -> bool {
         self.rt
@@ -574,14 +599,17 @@ impl PreparedIosApp {
 #[doc(hidden)] pub struct ErasedIosApp {
     #[doc(hidden)] pub cpu_first: CpuFirst,
     #[doc(hidden)] pub has_gpu: bool,
+    #[doc(hidden)] pub compositor_features: rune_gpu::Features,
     init: IosAppInit,
 }
 
 impl ErasedIosApp {
     #[doc(hidden)] pub fn from_app<S: 'static>(app: App<S>) -> Self {
+        let compositor_features = app.compositor.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features());
         Self {
             cpu_first: app.cpu_first,
             has_gpu: app.gpu.is_some(),
+            compositor_features,
             init: Box::new(move |subscribe| PreparedIosApp::from_app(app, subscribe)),
         }
     }

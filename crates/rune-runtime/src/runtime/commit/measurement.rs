@@ -154,6 +154,7 @@ impl std::ops::DerefMut for MeasureTree<'_> {
     #[doc(hidden)] pub system_chrome: Rc<std::cell::Cell<crate::SystemChrome>>,
     #[doc(hidden)] pub window_backdrop: crate::WindowBackdrop,
     #[doc(hidden)] pub window_backdrop_supported: u8,
+    #[doc(hidden)] pub native_view_under_supported: bool,
     #[doc(hidden)] pub renderer_kind: crate::RendererKind,
     #[doc(hidden)] pub render_tier: Option<crate::RenderTier>,
     #[doc(hidden)] pub gpu_adapter_info: Option<std::sync::Arc<rune_core::AdapterInfo>>,
@@ -223,6 +224,10 @@ impl std::ops::DerefMut for MeasureTree<'_> {
     /// This commit is a live-only check's: virtual lists keep the rows they mount now.
     #[cfg_attr(not(any(feature = "virtual-list", any(test, feature = "test-helpers"))), allow(dead_code))]
     #[doc(hidden)] pub hold_windows: bool,
+    /// True while `virtual_fill` is waiting out `IDLE_FILL_DELAY` before hydrating an offscreen
+    /// overscan tail beyond the immediate `0.5` vp band.
+    #[cfg_attr(not(any(feature = "virtual-list", any(test, feature = "test-helpers"))), allow(dead_code))]
+    #[doc(hidden)] pub idle_fill_waiting: bool,
     /// Windows picked for lists in a memo that `keeps_windows` then expanded, by list path.
     #[doc(hidden)] pub windowed: HashMap<String, measure::Window>,
     /// Lists kept with their memo this pass, and which of their mounted rows mount quietly.

@@ -40,6 +40,9 @@ use crate::runtime::paint::keep::{NONE, SCAN_CLEAN, SCAN_LAYOUT_CAND, SCAN_MOVED
 
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 const WOBBLE_PX: f32 = 1.0 / 32.0 + 1e-4;
+/// Strictly under half a 1/64 px `quantize_px` step so cached glyph masks keep their phase.
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+const GLYPH_WOBBLE_PX: f64 = 1.0 / 128.0 - 1e-6;
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 const RESTING_TRANSFORM_BITS: [u32; 5] = [0, 0, 1.0_f32.to_bits(), 1.0_f32.to_bits(), 0];
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
@@ -66,13 +69,40 @@ fn resting_visual_eq(rp: &RigidChildPose, b: &PresentedVisualBits, transform: [u
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 const MIN_OFFSET_RIGID_SUBTREE: usize = 4;
 
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+#[inline(always)]
+fn node_has_glyphs(n: &crate::runtime::types::Node, include_icons: bool) -> bool {
+    n.text().is_some() || n.vis.grid.is_some() || (include_icons && n.vis.cold.get().is_some_and(|c| c.icon.is_some()))
+}
+
+/// Returns `true` when any descendant of `root` carries text or a terminal grid (plus icons when
+/// `include_icons` is set) whose rasterized glyph phase depends on sub-pixel placement.
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+fn descendants_have_glyphs(tree: &crate::runtime::types::TreeState, root: usize, sub_len: usize, dense: bool, include_icons: bool) -> bool {
+    let want = sub_len.saturating_sub(1);
+    if want == 0 { return false; }
+    if dense {
+        let start = root.saturating_add(1);
+        return (start..start.saturating_add(want)).any(|c| tree.get_node(c).is_some_and(|cn| node_has_glyphs(cn, include_icons)));
+    }
+    let mut walk = crate::runtime::paint::helpers::SameBandSubtree::descendants(tree, root);
+    while let Some(c) = walk.next(tree) {
+        if node_has_glyphs(tree.node(c), include_icons) { return true; }
+    }
+    false
+}
+
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+#[inline]
+fn scope_has_glyphs(tree: &crate::runtime::types::TreeState, root: usize, sub_len: usize, dense: bool) -> bool {
+    node_has_glyphs(tree.node(root), true) || descendants_have_glyphs(tree, root, sub_len, dense, true)
+}
+
 /// Updates `SpatialRigidState::motion` and `offset_motion`, ticks quiet-frame TTLs down, and evicts
 /// unmounted nodes.
 #[inline]
 pub(super) fn sync_rigid_frame(rt: &mut RuntimeCore) {
-    let store = rt.scene.store();
-    let offset_motion = store.has_prop_bucket(prop::OFFSET.id)
-        && (store.active_len() > 0 || !rt.scene.paint_changed().is_empty());
+    let offset_motion = rt.scene.store().has_active_or_touched_prop(prop::OFFSET.id);
     let sp = &mut rt.paint.spatial;
     let live_resize_x = sp.live_resize_x;
     sp.rigid.sync_motion(live_resize_x, rt.frame.live_size_springs, rt.frame.live_layout_gen);
@@ -159,6 +189,12 @@ pub(super) fn node_spills_active_rigid(rt: &RuntimeCore, i: usize) -> bool {
         if rt.paint.spatial.cur_outline_glide()
             && (n.vis.grid.is_some()
                 || n.vis.cold.rare_extra_get().is_some_and(|e| e.font_smoothing.is_some()))
+        {
+            return true;
+        }
+        if !rt.text.draws_outline_glides()
+            && rt.paint.spatial.entries.get(usize::from(rsid)).is_some_and(|e| !e.snap_int[0])
+            && (n.text().is_some() || n.vis.grid.is_some())
         {
             return true;
         }
@@ -305,14 +341,32 @@ pub(super) fn try_open_spatial_rigid_translate(
     let pmod = *rt.paint.inh_mod_of(pinh);
     let pcold = *pcold_buf.as_ref().unwrap_or_else(|| rt.paint.inh_cold_of(pinh));
     // Atlas-mask text (e.g. macOS `FontSmoothing::On`, `DirectWrite`, `ClearType`) selects
-    // sub-pixel glide phases during paint; keep it on the normal path while gliding so glyphs do
-    // not step whole pixels inside a fractional `SpatialNode`.
+    // sub-pixel glide phases during paint; keep text-bearing subtrees on the normal path while
+    // gliding so glyphs do not step whole pixels inside a fractional `SpatialNode`. Text-free
+    // subtrees (such as a plain gliding card) have no atlas glyphs and are checked below.
+    let outline_glides = rt.text.draws_outline_glides();
+    // `RigidTranslate` (and off-thread stall replay) applies raw `offset * scale` while gliding
+    // and rounds to whole pixels once settled, without `apply_offset_snap_cold`'s eased
+    // `offset_delta_px` correction. Keep glides with fractional-pixel resting endpoints on the
+    // normal path so they do not pop by up to 0.5 px on launch or landing.
+    let frac_glide_endpoint = gliding && {
+        let store = rt.scene.store();
+        let o = own_off_opt.unwrap_or(Vec2::ZERO);
+        let t = store.target(id, prop::OFFSET).unwrap_or(o);
+        snap::offset_delta_px(t.x, s) != 0.0
+            || snap::offset_delta_px(t.y, s) != 0.0
+            || (!promoted && {
+                let orig = store.origin(id, prop::OFFSET).unwrap_or(o);
+                snap::offset_delta_px(orig.x, s) != 0.0 || snap::offset_delta_px(orig.y, s) != 0.0
+            })
+    };
     if gliding
-        && (!rt.text.draws_outline_glides()
-            || rt.host.renderer_kind.is_cpu()
+        && (rt.host.renderer_kind.is_cpu()
+            || frac_glide_endpoint
             || pcold.font_smoothing.is_some()
             || n.vis.grid.is_some()
-            || n.vis.cold.rare_extra_get().is_some_and(|e| e.font_smoothing.is_some()))
+            || n.vis.cold.rare_extra_get().is_some_and(|e| e.font_smoothing.is_some())
+            || (!outline_glides && n.text().is_some()))
     {
         if promoted { rt.paint.spatial.rigid.evict(id); }
         return false;
@@ -352,9 +406,23 @@ pub(super) fn try_open_spatial_rigid_translate(
             crate::runtime::paint::helpers::subtree_len_and_dense(&rt.tree, i)
         }
     };
+    // Keep small step-snapped (`motion_snaps`) offset tracks off `RigidTranslate` so
+    // `OffsetTrackSlot` can continue patching them in place during `loop_step` and quiet polls.
+    let allow_small_anim_offset = gliding
+        && !rt.host.renderer_kind.is_cpu()
+        && rt.paint.spatial.rigid.promoted.len() < MAX_PROMOTED_RIGID / 2;
     if sub_len == 0
-        || (!promoted && if is_offset_scope { sub_len < MIN_OFFSET_RIGID_SUBTREE } else { sub_len <= 1 && !worthy_leaf })
+        || (!promoted
+            && if is_offset_scope {
+                sub_len < MIN_OFFSET_RIGID_SUBTREE && !allow_small_anim_offset
+            } else {
+                sub_len <= 1 && !worthy_leaf
+            })
     {
+        return false;
+    }
+    if gliding && !outline_glides && descendants_have_glyphs(&rt.tree, i, sub_len, dense, false) {
+        if promoted { rt.paint.spatial.rigid.evict(id); }
         return false;
     }
     let (nw, nh) = rt.tree.geom(&rt.commit.layout).size(rt.tree.node(i));
@@ -434,9 +502,19 @@ pub(super) fn try_open_spatial_rigid_translate(
                  [cur_lo[0] - ps.base_lo_px[0], cur_lo[1] - ps.base_lo_px[1]])
             };
             if !(delta_pt[0].is_finite() && delta_pt[1].is_finite() && delta_px[0].is_finite() && delta_px[1].is_finite()) { return false; }
+            let (sf, wf) = (f64::from(s), f64::from(WOBBLE_PX));
+            // Layout scopes slide by integer `delta_px`; evict glyph-bearing scopes on fractional
+            // shifts so text and icons repaint at their true sub-pixel phase instead of resting off.
+            if !is_offset_scope && !self_origin
+                && ((delta_pt[0] * sf - f64::from(delta_px[0])).abs() > GLYPH_WOBBLE_PX
+                    || (delta_pt[1] * sf - f64::from(delta_px[1])).abs() > GLYPH_WOBBLE_PX)
+                && scope_has_glyphs(&rt.tree, i, sub_len, dense)
+            {
+                rt.paint.spatial.rigid.evict(id);
+                return false;
+            }
             if rt.paint.spatial.rigid.motion || off_anim || delta_pt != ps.delta_pt { rt.paint.spatial.rigid.refresh_ttl(id, sub_len as u32); }
             if !self_origin && pcold.snap_parent != ps.base_parent_snap { restore_snap = Some(ps.base_parent_snap); }
-            let (sf, wf) = (f64::from(s), f64::from(WOBBLE_PX));
             let anc_ok = ((f64::from(p.anchor.x) - f64::from(ps.base_anchor[0]) - delta_pt[0]) * sf).abs() <= wf
                 && ((f64::from(p.anchor.y) - f64::from(ps.base_anchor[1]) - delta_pt[1]) * sf).abs() <= wf;
             let next_anc = if anc_ok { ps.base_anchor } else { [(f64::from(p.anchor.x) - delta_pt[0]) as f32, (f64::from(p.anchor.y) - delta_pt[1]) as f32] };
@@ -466,7 +544,13 @@ pub(super) fn try_open_spatial_rigid_translate(
                         d[0].is_finite() && d[1].is_finite() && d[2] > 0.0 && d[3] > 0.0
                             && ((grid(nw, s) - d[2]) * s).abs() <= WOBBLE_PX && ((grid(nh, s) - d[3]) * s).abs() <= WOBBLE_PX
                             && ((p.rect.w - nw) * s).abs() <= WOBBLE_PX && ((p.rect.h - nh) * s).abs() <= WOBBLE_PX
-                            && (((p.rect.x + pinh.dx) - d[0]).abs() * s >= 1.0 / 128.0 || ((p.rect.y + pinh.dy) - d[1]).abs() * s >= 1.0 / 128.0)
+                            && {
+                                let (dx, dy) = (f64::from((p.rect.x + pinh.dx) - d[0]) * f64::from(s), f64::from((p.rect.y + pinh.dy) - d[1]) * f64::from(s));
+                                (dx.abs() >= 1.0 / 128.0 || dy.abs() >= 1.0 / 128.0)
+                                    && (is_offset_scope || self_origin
+                                        || ((dx - dx.round()).abs() <= GLYPH_WOBBLE_PX && (dy - dy.round()).abs() <= GLYPH_WOBBLE_PX)
+                                        || !scope_has_glyphs(&rt.tree, i, sub_len, dense))
+                            }
                     })
             };
             if !shifted || !rt.paint.spatial.rigid.promote(id, sub_len as u32) { return false; }
@@ -482,7 +566,7 @@ pub(super) fn try_open_spatial_rigid_translate(
     let pe = rt.paint.spatial.entries.get(usize::from(parent_sid)).copied().unwrap_or(SpatialEntry::IDENTITY);
     let entry = SpatialEntry {
         parent: parent_sid, node_id: id, node_idx: i, kind: SpatialKind::RigidTranslate,
-        snap_int: [!gliding, !gliding], outline_glide: gliding || pe.outline_glide, pixel_locked_y: pe.pixel_locked_y,
+        snap_int: [!gliding, !gliding], outline_glide: (gliding && outline_glides) || pe.outline_glide, pixel_locked_y: pe.pixel_locked_y,
         offset_pt: scope.delta_pt, local_clip_px: clip_px, own_bounds_px: scope.base_bounds_px,
         opacity: 1.0, ..SpatialEntry::IDENTITY
     };
@@ -515,6 +599,7 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
     if !same_topo || !(s.is_finite() && s > 0.0) || n == 0 { return; }
     let (paint_changed, store) = (rt.scene.paint_changed(), rt.scene.store());
     let (geom, tree) = (rt.tree.geom(&rt.commit.layout), &rt.tree);
+    let origin_moved = &rt.paint.origin_moved;
     let SpatialTree { rigid, prev_node_sid, spilled_nodes, .. } = &mut rt.paint.spatial;
     let SpatialRigidState { prev_scopes, prev_children, promoted, from_scene_scratch, .. } = rigid;
     if prev_scopes.is_empty() { return; }
@@ -523,7 +608,7 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
     let (scan_flags, prev_seen, prev_inh) = (&mut k.scan_flags, &k.seen, &k.inh);
     from_scene_scratch.clear();
     let has_implicit = tree.implicit_static_count() != 0 && tree.topo_is_synced();
-    for id in paint_changed {
+    for id in paint_changed.iter().chain(origin_moved.iter()) {
         if let Some(idx) = tree.slot_of_id(*id) && idx < n {
             debug_assert!(u32::try_from(idx).is_ok());
             let was = (scan_flags[idx] & FROM_SCENE) != 0;
@@ -577,6 +662,11 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
             [f64::from(op.rect.x) - f64::from(rs.base_pos_pt[0]), f64::from(op.rect.y) - f64::from(rs.base_pos_pt[1])]
         };
         if !d[0].is_finite() || !d[1].is_finite() { continue; }
+        if !rs.offset_owned && !rs.self_origin
+            && ((d[0] * sf - (d[0] * sf).round()).abs() > GLYPH_WOBBLE_PX
+                || (d[1] * sf - (d[1] * sf).round()).abs() > GLYPH_WOBBLE_PX)
+            && scope_has_glyphs(tree, rs.node_idx, rs.subtree_len, rs.dense_preorder)
+        { continue; }
         let mut below = Below::new(tree, rs);
         for rel in 0..want {
             let Some(c) = below.next(tree) else { break; };
@@ -592,12 +682,13 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
             if (rp.has_rest && !rs.offset_owned) || (rs.offset_owned && store.is_animating(cn.id, prop::FRAME)) { continue; }
             let (cnw, cnh) = geom.size(cn);
             if !(((cnw - ch.base_layout_sz_pt[0]) * s).abs() < 1e-3 && ((cnh - ch.base_layout_sz_pt[1]) * s).abs() < 1e-3) { continue; }
+            let tol = if !rs.offset_owned && node_has_glyphs(cn, true) { GLYPH_WOBBLE_PX } else { wf };
             let pose_ok = |rect: Rect, anchor: Vec2| {
-                ((rect.w - ch.base_rect[2]) * s).abs() <= WOBBLE_PX && ((rect.h - ch.base_rect[3]) * s).abs() <= WOBBLE_PX
-                    && ((f64::from(rect.x) - f64::from(ch.base_rect[0]) - d[0]) * sf).abs() <= wf
-                    && ((f64::from(rect.y) - f64::from(ch.base_rect[1]) - d[1]) * sf).abs() <= wf
-                    && ((f64::from(anchor.x) - f64::from(ch.base_anchor[0]) - d[0]) * sf).abs() <= wf
-                    && ((f64::from(anchor.y) - f64::from(ch.base_anchor[1]) - d[1]) * sf).abs() <= wf
+                f64::from(((rect.w - ch.base_rect[2]) * s).abs()) <= tol && f64::from(((rect.h - ch.base_rect[3]) * s).abs()) <= tol
+                    && ((f64::from(rect.x) - f64::from(ch.base_rect[0]) - d[0]) * sf).abs() <= tol
+                    && ((f64::from(rect.y) - f64::from(ch.base_rect[1]) - d[1]) * sf).abs() <= tol
+                    && ((f64::from(anchor.x) - f64::from(ch.base_anchor[0]) - d[0]) * sf).abs() <= tol
+                    && ((f64::from(anchor.y) - f64::from(ch.base_anchor[1]) - d[1]) * sf).abs() <= tol
             };
             let matches = if rp.is_resting {
                 pose_ok(rp.rect, rp.anchor) && resting_visual_eq(&rp, &ch.visual, ch.transform) && (rp.opacity > 0.001) == ch.visible

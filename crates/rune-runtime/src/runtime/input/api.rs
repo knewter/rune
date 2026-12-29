@@ -184,6 +184,10 @@ impl<S: 'static> Runtime<S> {
         core pub fn key_scroll(&self) -> crate::KeyScroll;
         /// Sets the default [`KeyScroll`](crate::KeyScroll) for this runtime.
         core_mut pub fn set_key_scroll(&mut self, spec: crate::KeyScroll);
+        /// Default [`FocusReveal`](crate::FocusReveal) configured for this runtime.
+        core pub fn focus_reveal(&self) -> crate::FocusReveal;
+        /// Sets the default [`FocusReveal`](crate::FocusReveal) for this runtime.
+        core_mut pub fn set_focus_reveal(&mut self, spec: crate::FocusReveal);
         /// Easing curve used for whole mouse-wheel notches when wheel glide is enabled
         /// (default [`WheelCurve::Chromium`], configured by
         /// [`App::wheel_curve`](crate::App::wheel_curve) or
@@ -313,6 +317,20 @@ impl<S: 'static> Runtime<S> {
         /// assert_eq!(rt.state.len(), 3);
         /// ```
         driver pub fn back_gesture(&mut self, event: crate::BackGestureEvent) -> bool;
+        /// Dispatches a device shake event to [`App::on_shake`](crate::App::on_shake).
+        ///
+        /// Returns `true` when a handler was registered and ran (and `false` when unset or while
+        /// the runtime is showing a caught panic). On iOS and Android the host calls this
+        /// automatically when subscribed; desktop and web hosts never send it, and tests may call
+        /// it directly.
+        driver pub fn shake(&mut self) -> bool;
+        /// Dispatches a screenshot-taken event to [`App::on_screenshot`](crate::App::on_screenshot).
+        ///
+        /// Returns `true` when a handler was registered and ran (and `false` when unset or while
+        /// the runtime is showing a caught panic). On iOS and Android 14+ the host calls this
+        /// automatically when subscribed; desktop and web hosts never send it, and tests may call
+        /// it directly.
+        driver pub fn screenshot(&mut self) -> bool;
         #[cfg(any(all(target_os = "ios", feature = "accessibility"), any(test, feature = "test-helpers")))]
         driver #[doc(hidden)] pub fn perform_magic_tap_node(&mut self, target: rune_a11y::NodeId) -> bool;
 

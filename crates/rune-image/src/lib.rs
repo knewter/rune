@@ -332,10 +332,18 @@ mod webp {
 
 pub use animated::AnimationControl;
 pub use app_icon::app_icon_rgba;
+#[cfg(feature = "runtime")]
+pub use avif::avif_sequences_available;
+#[cfg(not(feature = "runtime"))]
+/// Returns `false` when `rune-image`'s `runtime` feature is disabled.
+#[inline]
+pub fn avif_sequences_available() -> bool {
+    false
+}
 #[doc(hidden)]
 pub use blocks::BlockPageMeta;
 pub use blocks::{BlockFormat, Blocks};
-pub use cache::{ImageCache, RgbaError};
+pub use cache::{ImageCache, ImageSlot, RgbaError};
 pub use color_info::{
     ColorInfo, DEFAULT_HDR_PEAK_NITS, Matrix, PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS, Transfer,
     pq_eotf, pq_inv_eotf,
@@ -377,7 +385,7 @@ pub use gpu_upload::set_allowed_gpu_uploaders_for_test;
 pub use gpu_upload::test_scope::{
     ScopeGuard as GpuBudgetTestScopeGuard, enter as enter_gpu_budget_test_scope,
 };
-pub use heif::{HeifError, heif_available, heif_release};
+pub use heif::{HeifError, heif_available, heif_release, heif_sequences_available};
 pub use image::Image;
 pub use jpeg_encode::encode_jpeg_rgb8;
 pub use limits::ImageLimits;
@@ -466,7 +474,7 @@ use mips::mip_chain;
 #[cfg(all(
     test,
     not(all(target_arch = "wasm32", target_os = "unknown")),
-    any(feature = "gif", feature = "webp", feature = "png")
+    any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))
 ))]
 #[allow(unused_imports)]
 use mips::mip_chain_eager;

@@ -8,14 +8,15 @@ use super::super::caps::NegotiatedCaps;
 use super::super::ffi::{BusEvent, SampleUnpack};
 use super::super::lifecycle::{
     PREROLL_TIMEOUT_ERROR, PlaybinChoice, PrerollPullOutcome, PrerollWatch, ReplacementPullQueue,
-    can_retry_stalled_preroll, device_switch_preroll, is_local_seekable_source,
-    pull_preroll_with_downgrade, replacement_pull_queue,
+    SeekRetry, StallWatch, can_retry_stalled_preroll, device_switch_preroll,
+    is_local_file_media_source,
+    is_local_seekable_source, pull_preroll_with_downgrade, replacement_pull_queue,
     should_await_replacement_on_live_downgrade,
 };
 use super::super::state::{
     FirstFrameHold, GST_SECOND, UNDRAWN_PAUSE, WorkerDrive, WorkerDriveInput,
     decide_worker_drive,
-    is_start_seek, normalize_duration_ns, resolve_source_for_open, sanitize_time, secs_to_gst_ns,
+    normalize_duration_ns, resolve_source_for_open, sanitize_time, secs_to_gst_ns,
     should_drop_queued_frame_on_pause, should_finish_preroll_on_async_done,
     should_keep_live_video_frame, should_wake_on_video_frame,
 };
@@ -59,6 +60,7 @@ pub(super) struct WorkerRun {
     pub(super) applied_volume: f32,
     pub(super) applied_output_device: Option<String>,
     pub(super) seeking: bool,
+    pub(super) unanswered_seek: SeekRetry<SeekCmd>,
     pub(super) eos: bool,
     pub(super) prerolling_unpark: bool,
     pub(super) unpark_seek: Option<SeekCmd>,
@@ -66,17 +68,21 @@ pub(super) struct WorkerRun {
     pub(super) paused_since: Option<Instant>,
     pub(super) has_audio: bool,
     pub(super) stream_has_audio: Option<bool>,
+    pub(super) audio_tracks: super::preroll::WorkerAudioTracks,
     video_caps: Option<NegotiatedCaps>,
     pub(super) dmabuf_disabled: bool,
     pub(super) awaiting_cpu_replacement: bool,
     pub(super) local_seekable: bool,
+    pub(super) local_file: bool,
+    pub(super) stall: StallWatch,
     pub(super) preroll: Option<PrerollWatch>,
+    pub(super) audio: Option<super::paired::ResolvedAudio>,
     pub(super) fatal: bool,
 }
 
 impl WorkerRun {
     fn build_meta(&self, pipe: &GstPipeline) -> Meta {
-        let duration = normalize_duration_ns(pipe.playbin().query_duration_ns());
+        let duration = normalize_duration_ns(pipe.query_duration_ns());
         let sound = !self.video_only && pipe.detect_has_audio(self.kind, self.stream_has_audio);
         match self.kind {
             Kind::Video => {
@@ -89,57 +95,6 @@ impl WorkerRun {
         }
     }
 
-    fn sync_audio_props(&mut self, pipe: &GstPipeline, want_muted: bool, want_volume: f32) {
-        if self.video_only {
-            return;
-        }
-        if want_muted != self.applied_muted {
-            pipe.playbin().set_bool_prop(c"mute", want_muted);
-            self.applied_muted = want_muted;
-        }
-        if (want_volume - self.applied_volume).abs() > 1e-4 {
-            pipe.playbin().set_double_prop(c"volume", f64::from(want_volume.clamp(0.0, 1.0)));
-            self.applied_volume = want_volume;
-        }
-    }
-
-    fn execute_seek(
-        &mut self,
-        pipe: &GstPipeline,
-        ch: &WorkerChannel,
-        seek: SeekCmd,
-        want_playing: bool,
-    ) {
-        self.eos = false;
-        let hold_zero = self.kind == Kind::Video && is_start_seek(seek.at, seek.restart);
-        // Pause before a start-of-clip flushing seek while Playing so GStreamer prerolls the
-        // exact post-flush `pts == 0` sample instead of advancing to frame 1/2 before redraw.
-        if hold_zero && self.applied_playing {
-            let _ret = pipe.playbin().set_state(GstState::Paused);
-            self.applied_playing = false;
-        }
-        let ok = pipe.seek(f64::from(seek.rate), secs_to_gst_ns(seek.at), seek.exact);
-        if ok {
-            self.applied_rate = seek.rate;
-            self.seeking = true;
-            self.paused_since = None;
-            if hold_zero {
-                lock(&ch.state).first_frame_hold.arm();
-            } else {
-                let play_after = seek.restart || want_playing;
-                if play_after != self.applied_playing {
-                    let target = if play_after { GstState::Playing } else { GstState::Paused };
-                    let _ret = pipe.playbin().set_state(target);
-                    self.applied_playing = play_after;
-                }
-            }
-        } else {
-            let mut s = lock(&ch.state);
-            s.seeking = false;
-            s.first_frame_hold.clear();
-            self.seeking = false;
-        }
-    }
 
     pub(super) fn handle_bus_event(
         &mut self,
@@ -153,17 +108,23 @@ impl WorkerRun {
                 {
                     let mut s = lock(&ch.state);
                     s.error = Some(msg.clone());
-                    s.seeking = false;
+                    (s.seeking, s.reopening, s.gst_buffering, s.stalled) = (false, false, false, false);
                 }
                 self.awaiting_cpu_replacement = false;
+                self.unanswered_seek.clear();
                 self.fatal = true;
                 notify_failure(weak, self.kind, msg);
             }
             BusEvent::Eos => {
+                if let Some(seek) = self.unanswered_seek.take_on_eos()
+                    && self.retry_seek(pipe, ch, seek)
+                {
+                    return;
+                }
                 {
                     let mut s = lock(&ch.state);
                     s.eos = true;
-                    s.seeking = false;
+                    (s.seeking, s.reopening, s.gst_buffering, s.stalled) = (false, false, false, false);
                     if let Some(pos_ns) = pipe.playbin().query_position_ns() {
                         let pos = sanitize_time((pos_ns as f64) / (GST_SECOND as f64));
                         s.position = pos;
@@ -174,9 +135,12 @@ impl WorkerRun {
                 self.awaiting_cpu_replacement = false;
                 self.seeking = false;
                 self.eos = true;
+                self.stall.reset();
                 wake_owner(weak, self.kind);
             }
-            BusEvent::StreamCollection { has_audio } => {
+            BusEvent::Buffering { percent } => self.on_buffering_message(percent, ch, weak),
+            BusEvent::StreamCollection { has_audio, streams } => {
+                self.on_stream_collection(streams, pipe, ch, weak);
                 if let Some(watch) = &mut self.preroll {
                     watch.note_bus_activity(rune_core::time::now());
                 }
@@ -208,7 +172,7 @@ impl WorkerRun {
                     self.prerolling_unpark = false;
                     let want_playing = {
                         let mut s = lock(&ch.state);
-                        s.parked = false;
+                        (s.parked, s.reopening) = (false, false);
                         s.want_playing
                     };
                     if let Some(seek) = self.unpark_seek.take()
@@ -218,7 +182,7 @@ impl WorkerRun {
                         if let Some(sink) = &pipe.appsink {
                             let _ = sink.appsink_try_pull_preroll(0);
                         }
-                        self.execute_seek(pipe, ch, seek, want_playing);
+                        let _ok = self.execute_seek(pipe, ch, seek, want_playing, true);
                         return;
                     }
                 }
@@ -283,6 +247,7 @@ impl WorkerRun {
             self.awaiting_cpu_replacement = awaiting;
             match outcome {
                 PrerollPullOutcome::Ready((frame, caps, pts)) => {
+                    self.unanswered_seek.clear();
                     self.video_caps = Some(caps);
                     let p = pts.unwrap_or_else(|| {
                         pipe.playbin()
@@ -292,8 +257,15 @@ impl WorkerRun {
                     preroll_frame = Some((frame, sanitize_time(p)));
                 }
                 PrerollPullOutcome::AwaitingRenegotiation => return,
-                PrerollPullOutcome::Empty => {}
+                PrerollPullOutcome::Empty => {
+                    if let Some(seek) = self.unanswered_seek.take_on_empty_preroll(self.applied_playing)
+                        && self.retry_seek(pipe, ch, seek)
+                    {
+                        return;
+                    }
+                }
                 PrerollPullOutcome::Error(err) => {
+                    self.unanswered_seek.clear();
                     self.fatal = true;
                     fail_worker(ch, weak, self.kind, err);
                     return;
@@ -303,6 +275,7 @@ impl WorkerRun {
         self.ready = true;
         self.seeking = false;
         self.preroll = None;
+        self.stall.reset();
         if !self.applied_playing {
             self.paused_since = Some(now);
         }
@@ -311,15 +284,14 @@ impl WorkerRun {
         {
             let mut s = lock(&ch.state);
             let was_ready = s.ready;
-            s.ready = true;
-            s.parked = false;
+            (s.ready, s.parked, s.reopening, s.seeking, s.stalled) = (true, false, false, false, false);
             s.meta = Some(meta);
-            s.seeking = false;
             if !was_ready {
                 s.last_pulled_at = now;
             }
             if let Some((frame, pts)) = preroll_frame {
                 s.latest_frame = Some((frame, pts));
+                s.parked_undrawn = false;
                 s.position = pts;
                 self.parked_position = pts;
                 if self.kind == Kind::Video && s.first_frame_hold.on_frame_queued(now) {
@@ -336,6 +308,8 @@ impl WorkerRun {
                 }
             }
         }
+        self.publish_legacy_audio_tracks(pipe, ch, weak);
+        super::preroll::notify_buffering(weak, ch);
         wake_owner(weak, self.kind);
     }
 }
@@ -344,9 +318,7 @@ impl WorkerRun {
 pub(super) fn run_worker(
     ch: Arc<WorkerChannel>,
     weak: Weak<Shared>,
-    source: MediaSource,
-    headers: Vec<(String, String)>,
-    kind: Kind,
+    source: MediaSource, headers: Vec<(String, String)>, audio: Option<crate::video::TrackSource>, kind: Kind,
     video_only: bool,
     init_muted: bool, init_volume: f32, init_output_device: Option<String>,
 ) {
@@ -357,7 +329,12 @@ pub(super) fn run_worker(
             return;
         }
     };
-    let local_seekable = is_local_seekable_source(&resolved);
+    let resolved_audio = match super::paired::resolve_audio(audio.as_ref()) {
+        Ok(a) => a,
+        Err(err) => { fail_worker(&ch, &weak, kind, err); return; }
+    };
+    let local_seekable = is_local_seekable_source(&resolved) && resolved_audio.as_ref().is_none_or(|(a, _)| is_local_seekable_source(a));
+    let is_live_stream = source.is_live();
     let api = match gst_api() {
         Ok(api) => api,
         Err(err) => {
@@ -365,9 +342,9 @@ pub(super) fn run_worker(
             return;
         }
     };
-    let mut pipe = match GstPipeline::start_live(
-        api, &resolved, &headers, kind, video_only, init_muted, init_volume, true,
-        init_output_device.as_deref(), PlaybinChoice::Default,
+    let mut pipe = match super::paired::start_live_or_paired(
+        api, &resolved, &headers, resolved_audio.as_ref(), kind, video_only, init_muted,
+        init_volume, true, init_output_device.as_deref(), PlaybinChoice::Default,
     ) {
         Ok(pipe) => Some(pipe),
         Err(err) => {
@@ -376,6 +353,8 @@ pub(super) fn run_worker(
         }
     };
 
+    crate::video::chapters::publish_source(&weak, &source);
+    crate::video::stream_info::publish_source(&weak, &source);
     let mut run = WorkerRun {
         kind,
         video_only,
@@ -387,6 +366,7 @@ pub(super) fn run_worker(
         applied_volume: init_volume,
         applied_output_device: init_output_device,
         seeking: false,
+        unanswered_seek: SeekRetry::Idle,
         eos: false,
         prerolling_unpark: false,
         unpark_seek: None,
@@ -394,10 +374,13 @@ pub(super) fn run_worker(
         paused_since: None,
         has_audio: !video_only,
         stream_has_audio: None,
+        audio_tracks: Default::default(),
         video_caps: None,
         dmabuf_disabled: pipe.as_ref().is_some_and(|p| p.dmabuf_disabled),
         awaiting_cpu_replacement: false,
         local_seekable,
+        local_file: is_local_file_media_source(&source),
+        stall: StallWatch::default(),
         preroll: Some(PrerollWatch::start(
             rune_core::time::now(),
             LOAD_PATIENCE,
@@ -406,6 +389,7 @@ pub(super) fn run_worker(
                 pipe.as_ref().is_some_and(|p| p.used_playbin3),
             ),
         )),
+        audio: resolved_audio,
         fatal: false,
     };
 
@@ -524,7 +508,7 @@ pub(super) fn run_worker(
             has_audio: run.has_audio,
             is_parked: pipe.is_none(),
             applied_playing: run.applied_playing,
-            paused_since: run.paused_since,
+            paused_since: (!is_live_stream).then_some(run.paused_since).flatten(),
             last_pulled_at,
             now,
         });
@@ -565,7 +549,13 @@ pub(super) fn run_worker(
             }
             WorkerDrive::ParkToNull => {
                 run.applied_gen = cmd_gen;
-                let stale = { let mut s = lock(&ch.state); s.first_frame_hold.clear(); s.latest_frame.take() };
+                let stale = {
+                    let mut s = lock(&ch.state);
+                    s.first_frame_hold.clear();
+                    let frame = s.latest_frame.take();
+                    s.parked_undrawn = frame.is_some();
+                    frame
+                };
                 drop(stale);
                 if let Some(mut p) = pipe.take() {
                     if let Some(pos_ns) = p.playbin().query_position_ns() {
@@ -577,11 +567,13 @@ pub(super) fn run_worker(
                 }
                 run.applied_playing = false;
                 run.seeking = false;
+                run.unanswered_seek.clear();
                 run.awaiting_cpu_replacement = false;
                 run.preroll = None;
+                run.stall.reset();
                 {
                     let mut s = lock(&ch.state);
-                    s.parked = true;
+                    (s.parked, s.reopening, s.gst_buffering, s.stalled) = (true, false, false, false);
                     s.position = run.parked_position;
                     s.position_at = None;
                     if s.want_playing && !s.eos {
@@ -601,6 +593,7 @@ pub(super) fn run_worker(
                 }
                 run.applied_playing = false;
                 run.paused_since = Some(now);
+                run.reset_stall(&ch, false);
                 let stale = {
                     let mut s = lock(&ch.state);
                     s.position = run.parked_position;
@@ -615,6 +608,7 @@ pub(super) fn run_worker(
             WorkerDrive::WaitBeforePark { remaining, undrawn } => {
                 if let Some(p) = &pipe {
                     run.sync_audio_props(p, want_muted, want_volume);
+                    run.sync_audio_track(p, &ch, &weak);
                 }
                 run.applied_gen = cmd_gen;
                 if run.paused_since.is_none() {
@@ -649,9 +643,10 @@ pub(super) fn run_worker(
             || (want_playing && !run.applied_playing)
         {
             run.sync_audio_props(p, want_muted, want_volume);
+            run.sync_audio_track(p, &ch, &weak);
             run.applied_gen = cmd_gen;
             if let Some(seek) = pending_seek {
-                run.execute_seek(p, &ch, seek, want_playing);
+                let _ok = run.execute_seek(p, &ch, seek, want_playing, true);
             } else {
                 if want_playing != run.applied_playing {
                     let target = if want_playing { GstState::Playing } else { GstState::Paused };
@@ -659,6 +654,7 @@ pub(super) fn run_worker(
                     run.applied_playing = want_playing;
                     if want_playing {
                         run.paused_since = None;
+                        run.stall.reset();
                         let mut s = lock(&ch.state);
                         s.undrawn_paused = false;
                         if drive != WorkerDrive::PlayDropVideo {
@@ -686,7 +682,9 @@ pub(super) fn run_worker(
             if let Some(sink) = &p.appsink {
                 // Pull and drop raw `GstSampleRef` without calling `sample.unpack()` so audio
                 // keeps playing with zero buffer map / NVDEC download / memcpy / window wakes.
-                drop(sink.appsink_try_pull_sample(POLL_NS));
+                let got = sink.appsink_try_pull_sample(POLL_NS).is_some();
+                let t = rune_core::time::now();
+                if got { run.unanswered_seek.clear(); run.note_sample_progress(&ch, &weak, t); } else { run.poll_video_stall(&ch, &weak, run.video_caps.and_then(|c| c.frame_duration), t); }
             }
             if let Some(pos_ns) = p.playbin().query_position_ns() {
                 let pos = sanitize_time((pos_ns as f64) / (GST_SECOND as f64));
@@ -714,6 +712,7 @@ pub(super) fn run_worker(
                         run.video_caps = Some(caps);
                         let seek_cleared = run.seeking;
                         run.seeking = false;
+                        run.unanswered_seek.clear();
                         let pos = sanitize_time(pts.unwrap_or_else(|| {
                             p.playbin()
                                 .query_position_ns()
@@ -727,7 +726,7 @@ pub(super) fn run_worker(
                                 let undrawn = sample_now.saturating_duration_since(s.last_pulled_at) > UNDRAWN_PAUSE;
                                 let displaced = s.latest_frame.replace((frame, pos)).map(|(f, _)| f);
                                 s.position = pos;
-                                s.seeking = false;
+                                (s.seeking, s.parked_undrawn) = (false, false);
                                 s.position_at = (!s.first_frame_hold.on_frame_queued(sample_now)).then_some(sample_now);
                                 if let Some(meta) = new_meta {
                                     s.meta = Some(meta);
@@ -739,6 +738,7 @@ pub(super) fn run_worker(
                         };
                         drop(to_drop);
                         if kept { run.parked_position = pos; } else { run.video_caps = prev_caps; }
+                        run.note_sample_progress(&ch, &weak, sample_now);
                         if should_wake {
                             wake_owner(&weak, kind);
                         }
@@ -759,6 +759,8 @@ pub(super) fn run_worker(
                         break 'worker;
                     }
                 }
+            } else {
+                run.poll_video_stall(&ch, &weak, run.video_caps.and_then(|c| c.frame_duration), rune_core::time::now());
             }
             continue;
         }
@@ -767,10 +769,10 @@ pub(super) fn run_worker(
             && let Some(pos_ns) = p.playbin().query_position_ns()
         {
             let pos = sanitize_time((pos_ns as f64) / (GST_SECOND as f64));
+            let pos_now = rune_core::time::now();
             run.parked_position = pos;
-            let mut s = lock(&ch.state);
-            s.position = pos;
-            s.position_at = Some(rune_core::time::now());
+            { let mut s = lock(&ch.state); s.position = pos; s.position_at = Some(pos_now); }
+            run.note_audio_position(&ch, &weak, pos, pos_now);
         }
 
         let guard = lock(&ch.state);

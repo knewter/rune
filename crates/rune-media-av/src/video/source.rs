@@ -174,6 +174,8 @@ pub trait ByteStream: Send + Sync {
 pub struct MediaStream {
     id: u64,
     stream: Arc<dyn ByteStream>,
+    live: Option<super::live::LiveStreamReader>,
+    live_segments: Option<super::live_segments::LiveSegmentReader>,
 }
 
 static NEXT_STREAM: AtomicU64 = AtomicU64::new(1);
@@ -181,7 +183,172 @@ static NEXT_STREAM: AtomicU64 = AtomicU64::new(1);
 impl MediaStream {
     /// Wraps `stream` in a handle with a fresh identity.
     pub fn new(stream: Arc<dyn ByteStream>) -> Self {
-        Self { id: NEXT_STREAM.fetch_add(1, Ordering::Relaxed), stream }
+        Self { id: NEXT_STREAM.fetch_add(1, Ordering::Relaxed), stream, live: None, live_segments: None }
+    }
+
+    /// Creates a bounded, appendable, sequential live byte stream (4 MiB default capacity) and its
+    /// [`LiveStreamWriter`](super::LiveStreamWriter) producer handle.
+    ///
+    /// Pass the returned [`MediaStream`] to [`Player::stream`] or [`Player::audio_stream`] and
+    /// push container bytes as they arrive from an app-owned demuxer or transmuxer. Live players
+    /// report `duration() == None`, treat `seek`, `seek_fast`, `step`, and `set_looping` as
+    /// no-ops, and do not restart after [`PlayerState::Ended`](super::PlayerState::Ended).
+    ///
+    /// Platform support:
+    /// - **Linux (GStreamer):** sequential `appsrc` (`GST_APP_STREAM_TYPE_STREAM`, unknown size)
+    ///   for locally demuxable containers supported by installed plugins (such as fMP4, MPEG-TS,
+    ///   and FLV), keeping the local-only `autoplug-select` restriction active (playlists,
+    ///   adaptive manifests, SDP, and network/URI-handler elements remain blocked).
+    /// - **Windows (Media Foundation):** non-seekable, unknown-length `IMFByteStream` for
+    ///   streaming containers accepted by Media Foundation (such as MPEG-TS, MP3, and ADTS/AAC).
+    ///   FLV and seek-requiring containers (such as MP4/MOV/M4A/3GP) fail immediately with a
+    ///   clear error.
+    /// - **macOS and iOS:** fail immediately in `PlayerState::Failed` (use
+    ///   [`MediaStream::live_segments`] for app-fed fMP4/MPEG-TS segments, or [`Player::url`]
+    ///   with HLS).
+    /// - **Android (`MediaExtractor`, API 23+):** unknown-length `MediaDataSource` backed by a
+    ///   bounded 4 MiB sliding lookback window for MPEG-TS (`.ts`/`.m2ts`/`.mts`), MP3 (`.mp3`),
+    ///   and ADTS AAC (`.aac`/`.adts`). FLV (no platform demuxer) and seek-requiring containers
+    ///   (such as MP4/MOV/M4A/3GP/WebM/MKV/Ogg) fail immediately with a clear error.
+    /// - **Web:** fails immediately in `PlayerState::Failed` (use `Player::web_custom` /
+    ///   `Player::web_media_stream`).
+    ///
+    /// Synchronous metadata probing ([`probe_media`](super::probe_media)), thumbnails, and
+    /// headless virtual-clock stills reject live streams immediately instead of blocking.
+    pub fn live(
+        mime: impl Into<String>,
+        ext: impl Into<String>,
+    ) -> (Self, super::live::LiveStreamWriter) {
+        Self::live_with_capacity(mime, ext, super::live::DEFAULT_LIVE_CAPACITY)
+    }
+
+    /// Like [`MediaStream::live`], with an explicit bounded buffer `capacity` in bytes (clamped
+    /// to at least 1 byte).
+    pub fn live_with_capacity(
+        mime: impl Into<String>,
+        ext: impl Into<String>,
+        capacity: usize,
+    ) -> (Self, super::live::LiveStreamWriter) {
+        let buf = super::live::LiveBuffer::new(mime.into(), normalize_ext(ext.into()), capacity);
+        let stream = Self {
+            id: NEXT_STREAM.fetch_add(1, Ordering::Relaxed),
+            stream: Arc::new(super::live::LiveByteStream::new(Arc::clone(&buf))),
+            live: Some(super::live::LiveStreamReader::new(Arc::clone(&buf))),
+            live_segments: None,
+        };
+        (stream, super::live::LiveStreamWriter::new(buf))
+    }
+
+    /// Creates a bounded, segment-based live media stream (8-segment / 64 MiB default sliding
+    /// window) and its [`LiveSegmentWriter`](super::LiveSegmentWriter) producer handle.
+    ///
+    /// Pass an optional initialization segment (such as an fMP4 `ftyp` + `moov` header; it can
+    /// also be supplied later via [`LiveSegmentWriter::set_init`](super::LiveSegmentWriter::set_init)
+    /// before pushing the first media segment) and push discrete, timed fMP4 or MPEG-TS segments
+    /// as they arrive from an app-owned demuxer or transmuxer. Live players report
+    /// `duration() == None`, treat `seek`, `seek_fast`, `step`, and `set_looping` as no-ops, and
+    /// do not restart after [`PlayerState::Ended`](super::PlayerState::Ended).
+    ///
+    /// Platform support:
+    /// - **macOS and iOS (AVFoundation):** served through a synthetic in-memory live HLS playlist
+    ///   (`rune-hls://<id>/playlist.m3u8`) via `AVAssetResourceLoaderDelegate` with no loopback
+    ///   socket or temporary file. Calling [`LiveSegmentWriter::finish`](super::LiveSegmentWriter::finish)
+    ///   (or dropping the writer) appends `#EXT-X-ENDLIST`.
+    /// - **Linux and Windows:** fail immediately in `PlayerState::Failed`; use
+    ///   [`MediaStream::live`] for sequential app-fed byte streams on those platforms.
+    /// - **Android (`MediaExtractor`, API 23+):** supports
+    ///   [`LiveSegmentFormat::MpegTs`](super::LiveSegmentFormat::MpegTs) by streaming the optional
+    ///   init segment and media segments sequentially through a bounded 4 MiB `MediaDataSource`
+    ///   window (no loopback socket or temporary file).
+    ///   [`LiveSegmentFormat::Fmp4`](super::LiveSegmentFormat::Fmp4) fails immediately in
+    ///   `PlayerState::Failed` because neither `MediaExtractor` nor framework `MediaPlayer` HLS
+    ///   supports streaming fMP4 without a bundled demuxer.
+    /// - **Web:** fails immediately in `PlayerState::Failed` (use `Player::web_custom` /
+    ///   `Player::web_media_stream`).
+    ///
+    /// Synchronous metadata probing ([`probe_media`](super::probe_media)), thumbnails, and
+    /// headless virtual-clock stills reject live segment streams immediately instead of blocking.
+    pub fn live_segments(
+        format: super::live_segments::LiveSegmentFormat,
+        init: Option<Arc<[u8]>>,
+    ) -> (Self, super::live_segments::LiveSegmentWriter) {
+        Self::live_segments_with_capacity(
+            format,
+            init,
+            super::live_segments::DEFAULT_LIVE_SEGMENT_CAPACITY,
+        )
+    }
+
+    /// Like [`MediaStream::live_segments`], with an explicit sliding-window `max_segments`
+    /// capacity (clamped to at least 1 segment; total buffered segment bytes remain capped at
+    /// 64 MiB, always allowing one segment when the window is empty).
+    pub fn live_segments_with_capacity(
+        format: super::live_segments::LiveSegmentFormat,
+        init: Option<Arc<[u8]>>,
+        max_segments: usize,
+    ) -> (Self, super::live_segments::LiveSegmentWriter) {
+        let buf = super::live_segments::LiveSegmentBuffer::new(
+            format,
+            init,
+            max_segments,
+            super::live_segments::DEFAULT_LIVE_SEGMENT_MAX_BYTES,
+        );
+        let stream = Self {
+            id: NEXT_STREAM.fetch_add(1, Ordering::Relaxed),
+            stream: Arc::new(super::live_segments::LiveSegmentByteStream::new(format)),
+            live: None,
+            live_segments: Some(super::live_segments::LiveSegmentReader::new(Arc::clone(&buf))),
+        };
+        (stream, super::live_segments::LiveSegmentWriter::new(buf))
+    }
+
+    /// Whether this handle is an appendable, unknown-length live stream created by
+    /// [`MediaStream::live`], [`MediaStream::live_with_capacity`],
+    /// [`MediaStream::live_segments`], or [`MediaStream::live_segments_with_capacity`].
+    pub fn is_live(&self) -> bool {
+        self.live.is_some() || self.live_segments.is_some()
+    }
+
+    /// Whether this handle is a segment-based live stream created by
+    /// [`MediaStream::live_segments`] or [`MediaStream::live_segments_with_capacity`].
+    pub fn is_live_segments(&self) -> bool {
+        self.live_segments.is_some()
+    }
+
+    #[cfg_attr(
+        not(any(
+            all(target_os = "macos", feature = "macos-media"),
+            all(target_os = "ios", feature = "ios-media"),
+            test
+        )),
+        allow(dead_code)
+    )]
+    pub(super) fn live_segments_reader(&self) -> Option<&super::live_segments::LiveSegmentReader> {
+        self.live_segments.as_ref()
+    }
+
+    #[cfg_attr(
+        not(any(target_os = "linux", all(target_os = "windows", feature = "windows-media"), test)),
+        allow(dead_code)
+    )]
+    pub(crate) fn read_live(&self, dst: &mut [u8], cancel: &ReadCancel) -> io::Result<usize> {
+        match &self.live {
+            Some(reader) => reader.read(dst, cancel),
+            None => Err(io::Error::new(io::ErrorKind::InvalidInput, "media stream is not live")),
+        }
+    }
+
+    #[cfg_attr(not(any(all(target_os = "windows", feature = "windows-media"), test)), allow(dead_code))]
+    pub(crate) fn try_read_live(&self, dst: &mut [u8]) -> io::Result<usize> {
+        match &self.live {
+            Some(reader) => reader.try_read(dst),
+            None => Err(io::Error::new(io::ErrorKind::InvalidInput, "media stream is not live")),
+        }
+    }
+
+    #[cfg_attr(not(any(all(target_os = "windows", feature = "windows-media"), test)), allow(dead_code))]
+    pub(crate) fn is_live_eof(&self) -> bool {
+        self.live.as_ref().is_some_and(super::live::LiveStreamReader::is_eof)
     }
 
     /// A handle over an owned byte slice, described by its `mime` type hint and `ext`ension.
@@ -347,6 +514,26 @@ pub enum MediaSource {
     Stream(MediaStream),
 }
 
+impl MediaSource {
+    /// Whether this source is an appendable live [`MediaStream`].
+    pub(crate) fn is_live(&self) -> bool {
+        matches!(self, Self::Stream(stream) if stream.is_live())
+    }
+
+    /// Whether this source is a segment-based live [`MediaStream`].
+    #[cfg_attr(
+        not(any(
+            all(target_os = "macos", feature = "macos-media"),
+            all(target_os = "ios", feature = "ios-media"),
+            test
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn is_live_segments(&self) -> bool {
+        matches!(self, Self::Stream(stream) if stream.is_live_segments())
+    }
+}
+
 impl From<&str> for MediaSource {
     fn from(s: &str) -> Self {
         if s.contains("://") { Self::Url(s.into()) } else { Self::File(s.into()) }
@@ -370,6 +557,70 @@ impl From<&Path> for MediaSource {
 impl From<MediaStream> for MediaSource {
     fn from(stream: MediaStream) -> Self {
         Self::Stream(stream)
+    }
+}
+
+/// One leg (video or audio) passed to [`Player::tracks`], carrying its own [`MediaSource`] and
+/// optional HTTP request headers.
+///
+/// Convert from a path, URL, [`MediaSource`], [`MediaStream`], or [`MediaRequest`] (for per-leg
+/// authentication headers). Header values never appear in `Debug` output or logs.
+#[derive(Clone)]
+pub struct TrackSource {
+    pub(super) source: MediaSource,
+    pub(super) headers: Vec<(String, String)>,
+}
+
+impl TrackSource {
+    /// The underlying [`MediaSource`] for this leg.
+    pub fn source(&self) -> &MediaSource {
+        &self.source
+    }
+}
+
+impl std::fmt::Debug for TrackSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
+        f.debug_struct("TrackSource")
+            .field("source", &self.source)
+            .field("headers", &names)
+            .finish()
+    }
+}
+
+impl From<MediaSource> for TrackSource {
+    fn from(source: MediaSource) -> Self {
+        Self { source, headers: Vec::new() }
+    }
+}
+impl From<MediaRequest> for TrackSource {
+    fn from(req: MediaRequest) -> Self {
+        Self { source: MediaSource::Url(req.url), headers: req.headers }
+    }
+}
+impl From<MediaStream> for TrackSource {
+    fn from(stream: MediaStream) -> Self {
+        Self::from(MediaSource::Stream(stream))
+    }
+}
+impl From<&str> for TrackSource {
+    fn from(s: &str) -> Self {
+        Self::from(MediaSource::from(s))
+    }
+}
+impl From<String> for TrackSource {
+    fn from(s: String) -> Self {
+        Self::from(MediaSource::from(s))
+    }
+}
+impl From<PathBuf> for TrackSource {
+    fn from(path: PathBuf) -> Self {
+        Self::from(MediaSource::File(path))
+    }
+}
+impl From<&Path> for TrackSource {
+    fn from(path: &Path) -> Self {
+        Self::from(MediaSource::File(path.into()))
     }
 }
 

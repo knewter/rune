@@ -41,6 +41,7 @@ mod jni;
 mod render_error;
 mod saved_state;
 mod selection;
+mod signals;
 mod touch;
 
 pub use self::jni::jni_on_load;
@@ -86,6 +87,7 @@ pub(super) struct ViewBridge {
     pub(super) set_exclude_from_capture: jmethodID,
     pub(super) set_pointer_icon: jmethodID,
     pub(super) set_back_gesture_intercept: jmethodID,
+    pub(super) set_device_signal_mask: jmethodID,
     pub(super) set_color_scheme: jmethodID,
     pub(super) target_refresh_hz: jmethodID,
     pub(super) on_first_frame_presented: jmethodID,
@@ -156,6 +158,7 @@ impl ViewBridge {
             let set_pointer_icon = get_method(c"setPointerIconType", c"(I)V");
             let set_back_gesture_intercept =
                 get_method(c"setBackGestureInterceptEnabled", c"(Z)V");
+            let set_device_signal_mask = signals::lookup_method(env, cls);
             let set_color_scheme = get_method(c"setColorScheme", c"(I)V");
             let start_user_presence =
                 get_method(c"startUserPresence", c"(JLjava/lang/String;Ljava/lang/String;Z)V");
@@ -204,6 +207,7 @@ impl ViewBridge {
                 set_exclude_from_capture,
                 set_pointer_icon,
                 set_back_gesture_intercept,
+                set_device_signal_mask,
                 set_color_scheme,
                 target_refresh_hz,
                 on_first_frame_presented,
@@ -227,6 +231,7 @@ pub(super) struct Host {
     exclude_from_capture: bool,
     pointer_icon: i32,
     back_gesture_intercept: bool,
+    device_signal_mask: i32,
     color_scheme: Option<i32>,
     pub(super) first_frame: first_frame::FirstFrameLatch,
     pub(super) native_window: *mut rune_core::android_ffi::ANativeWindow,
@@ -269,6 +274,7 @@ impl Host {
             exclude_from_capture: false,
             pointer_icon: super::touch::POINTER_ICON_ARROW,
             back_gesture_intercept: false,
+            device_signal_mask: 0,
             color_scheme: None,
             first_frame: first_frame::FirstFrameLatch::new(),
             native_window: ptr::null_mut(),
@@ -445,6 +451,7 @@ impl Host {
         self.exclude_from_capture = false;
         self.pointer_icon = super::touch::POINTER_ICON_ARROW;
         self.back_gesture_intercept = false;
+        self.device_signal_mask = 0;
         self.color_scheme = None;
         self.first_frame.reset();
         self.stack.render_fallback.reset_view_notification();
@@ -686,19 +693,20 @@ pub(super) fn cached_cpu_first_env() -> Option<&'static str> {
 #[allow(dead_code)]
 pub(crate) fn run<S: 'static>(mut app: App<S>) -> Result<(), String> {
     let inspect_endpoint = app.inspect_socket.take();
-    if super::prewarm::should_auto_prewarm(
+    let want_prewarm = super::prewarm::should_auto_prewarm(
         app.cpu_first,
         cached_cpu_first_env(),
         app.gpu.is_some(),
-    ) {
-        crate::platform::embed::prewarm();
-    }
+    );
     inspect::set_explicit_endpoint(inspect_endpoint);
     let key = app.primary_window_key().to_owned();
     let (specs, render_mode) = render_error::resolve_render_mode_for_initial_specs(
         vec![WindowSpec::from_app(key, app).into()],
         None,
     );
+    if want_prewarm {
+        super::prewarm::start_with_features(super::prewarm::specs_compositor_features(&specs));
+    }
     install_initial_specs(specs, render_mode);
     Ok(())
 }
@@ -730,7 +738,7 @@ pub(crate) fn run_windows(
     let (specs, render_mode) =
         render_error::resolve_render_mode_for_initial_specs(specs, render_policy);
     if super::prewarm::should_auto_prewarm_specs(&specs, cached_cpu_first_env()) {
-        crate::platform::embed::prewarm();
+        super::prewarm::start_with_features(super::prewarm::specs_compositor_features(&specs));
     }
     inspect::set_explicit_endpoint(inspect_endpoint);
     install_initial_specs(specs, render_mode);

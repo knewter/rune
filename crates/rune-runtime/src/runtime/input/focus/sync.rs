@@ -195,7 +195,7 @@ impl RuntimeCore {
         }
         // A `Tx::focus_when_shown` still owed stands until the user's own input or another ask,
         // whatever focus did meanwhile (a closing palette leaves it nowhere, then on the prompt).
-        let owed = self.kbd.focus_owed.take().map(|(scope, key, ring)| (scope, key, ring, crate::el::FocusAsk::WhenShown));
+        let owed = self.kbd.focus_owed.take().map(|(scope, key, ring, reveal)| (scope, key, ring, if reveal { crate::el::FocusAsk::WhenShownReveal } else { crate::el::FocusAsk::WhenShown }));
         let request = self.kbd.focus_request.take();
         let had_explicit_request = request.is_some();
         if had_explicit_request { self.kbd.pending_virtual_focus = None; }
@@ -209,8 +209,8 @@ impl RuntimeCore {
         if blurred { self.kbd.focus_before_commit = None; }
         let waits = asked
             .as_ref()
-            .filter(|(.., ask)| *ask == crate::el::FocusAsk::WhenShown)
-            .map(|(scope, key, ring, _)| (scope.clone(), key.clone(), *ring));
+            .filter(|(.., ask)| matches!(ask, crate::el::FocusAsk::WhenShown | crate::el::FocusAsk::WhenShownReveal))
+            .map(|(scope, key, ring, ask)| (scope.clone(), key.clone(), *ring, *ask == crate::el::FocusAsk::WhenShownReveal));
         let has_old_inputs = !summary_ready || has_old_exiting || !self.commit.prev_summary_inputs().is_empty();
         if has_old_inputs {
             let old_view = self.tree.old_tree_view(&old_scratch, undo);
@@ -288,7 +288,7 @@ impl RuntimeCore {
                 .or_else(|| asked.as_ref().map(|(p, _, ring, ask)| {
                     let sel = match ask {
                         crate::el::FocusAsk::Focus | crate::el::FocusAsk::FocusReveal | crate::el::FocusAsk::FocusPath
-                        | crate::el::FocusAsk::WhenShown | crate::el::FocusAsk::NextIn | crate::el::FocusAsk::PreviousIn => true,
+                        | crate::el::FocusAsk::WhenShown | crate::el::FocusAsk::WhenShownReveal | crate::el::FocusAsk::NextIn | crate::el::FocusAsk::PreviousIn => true,
                         crate::el::FocusAsk::Return => *ring || kbd_active,
                     };
                     (p.clone(), sel)
@@ -370,7 +370,7 @@ impl RuntimeCore {
             if cb.is_some() || space_cb.is_some() || link_cb.is_some() {
                 changed |= self.finish_focus_callbacks(app, [cb, space_cb, link_cb]);
             }
-            if moved && let Some((path, _, _, crate::el::FocusAsk::FocusReveal)) = explicit {
+            if moved && let Some((path, _, _, crate::el::FocusAsk::FocusReveal | crate::el::FocusAsk::WhenShownReveal)) = explicit {
                 self.frame.pending.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::for_focus(None, path.clone()));
             }
         }
@@ -431,12 +431,18 @@ impl RuntimeCore {
             if old_subtree_exiting(i) || any_present_node_at_path(&self.tree, old.path.as_str(), |_, _| true) { return None; }
             let focused = self.kbd.focus.now_or_blurred()?;
             let has_children = old_view.old_children(i).next().is_some();
-            let scope = if !has_children && !self.takes_focus(old) && old.input.is_none()
-                && { let (ow, oh) = old_geom.size_old(old_view, old); ow == 0.0 && oh == 0.0 } {
+            let is_sentinel = !has_children && !self.takes_focus(old) && old.input.is_none()
+                && { let (ow, oh) = old_geom.size_old(old_view, old); ow == 0.0 && oh == 0.0 };
+            let scope = if is_sentinel {
                 let p = old_view.old_node(old.parent()?)?;
                 if p.path.is_empty() { self.tree.get_node(self.tree.slot_of_id(p.id)?)?.path.as_str() } else { p.path.as_str() }
             } else { old.path.as_str() };
             if !path_within(focused, scope) { return None; }
+            // A culled virtual row keeps its focused control alive offscreen; do not return focus yet.
+            let kept_offscreen = self.kbd.focus.is(focused)
+                && (self.commit.virtual_inputs.get(focused).is_some_and(|inp| inp.edit.focused)
+                    || self.virtual_focus_can_keep_in(new_geom, focused));
+            if kept_offscreen && !(is_sentinel && any_present_node_at_path(&self.tree, scope, |_, _| true)) { return None; }
             let by_key = self.tree.walk_present_nodes().find(|(_, n)| n.key.as_deref() == Some(key)).and_then(|(anchor_idx, anchor)| {
                 let (mut first, mut picked) = (None, None);
                 visit_present_subtree(&self.tree, anchor_idx, |j| {
@@ -546,7 +552,7 @@ impl RuntimeCore {
     /// Resolves programmatic `Tx::focus`: first shown element with `key`, or its first focusable
     /// child, else a shown text's `Link` with that id.
     #[cold] #[inline(never)]
-    fn resolve_asked_focus(
+    pub(super) fn resolve_asked_focus(
         &self, new_geom: types::NodeGeom<'_>,
         req: (Option<String>, String, bool, crate::el::FocusAsk), return_suppressed: &mut bool,
     ) -> Option<(String, Option<usize>, bool, crate::el::FocusAsk)> {
@@ -692,6 +698,7 @@ impl RuntimeCore {
     /// In a group whose selection follows focus, focus follows selection too: when the app
     /// selects another item (a shortcut, say), focus in that group moves to it.
     #[doc(hidden)] pub fn sync_follows(&mut self, app: &mut dyn AppDriver) -> bool {
+        if self.kbd.in_virtual_focus_move { return false; }
         let Some(i) = self.focused_index() else { return false };
         if self.tree.node(i).input.is_some() || self.tree.node(i).focus.selected || self.tree.node(i).focus.follows == crate::el::FocusFollows::Never {
             return false;

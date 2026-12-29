@@ -16,6 +16,8 @@ use crate::video::turn::Port;
 use crate::video::{Kind, Meta, Shared};
 use player::{can_step, create_player};
 pub(super) use player::{issue_seek, release_objects, start_native_playback};
+#[cfg(test)]
+pub(super) use looper::output_pixel_format;
 pub(super) use status::buffer_empty;
 use rune_core::machine::Attempt;
 use rune_core::main_queue::on_main;
@@ -102,6 +104,7 @@ impl Port for Av<'_> {
         let (mut objects, is_local) = create_player(
             &shared.source,
             &shared.headers,
+            shared.audio.as_ref(),
             shared.kind,
             &self.native.decoded,
             mtm,
@@ -155,11 +158,20 @@ impl Port for Av<'_> {
     }
 
     fn orient(&mut self) {
-        let o = self.objects();
+        let Some(p) = self.native.player.as_mut() else { return };
+        let Some(o) = p.objects.as_mut() else { return };
         if o.output.is_some() {
             let asset = o.item.asset();
             let orient = asset::orient(&asset);
-            self.player().orient = orient;
+            let has_alpha = asset::has_alpha(&asset);
+            let picture_ranges = if asset::is_hls_source(&self.shared.source) {
+                Vec::new()
+            } else {
+                asset::picture_ranges(&asset)
+            };
+            looper::set_output_alpha(o, has_alpha);
+            p.orient = orient;
+            p.picture_ranges = picture_ranges;
         }
     }
 
@@ -180,6 +192,12 @@ impl Port for Av<'_> {
 
     fn alive(&self) -> bool {
         self.native.player.as_ref().is_some_and(|p| p.objects.is_some())
+    }
+
+    fn sync_audio_tracks(&mut self, c: &mut crate::video::Control) {
+        let Some(p) = self.native.player.as_mut() else { return };
+        let Some(o) = p.objects.as_ref() else { return };
+        super::audio_tracks::sync(o, &mut p.audio_tracks_read, &mut p.applied_audio_track_gen, c);
     }
 
     fn set_muted(&mut self, muted: bool) {
@@ -533,5 +551,10 @@ impl Port for Av<'_> {
 
     fn buffering(&self) -> bool {
         self.is_buffering()
+    }
+
+    fn in_picture_gap(&self, at: f64) -> bool {
+        let Some(p) = self.native.player.as_ref() else { return false };
+        p.pending_seek.is_none() && !asset::has_picture_at(&p.picture_ranges, at)
     }
 }

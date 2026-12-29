@@ -7,6 +7,15 @@ use crate::dx12::{Dx12Error, map_texture_format, map_texture_format_typeless};
 use crate::types::{
     self, TextureAspect, TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
 };
+use crate::win_com::d3d12::{
+    D3D12_REQ_TEXTURE1D_U_DIMENSION, D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION,
+    D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION,
+};
+
+#[inline]
+const fn is_packed_yuv(format: TextureFormat) -> bool {
+    matches!(format, TextureFormat::AYUV | TextureFormat::Y410)
+}
 
 #[inline]
 fn supports_storage_view(format: TextureFormat, sample_count: u32) -> bool {
@@ -16,6 +25,7 @@ fn supports_storage_view(format: TextureFormat, sample_count: u32) -> bool {
         && !format.has_stencil_aspect()
         && !format.is_compressed()
         && !format.is_multi_planar_format()
+        && !is_packed_yuv(format)
 }
 
 #[inline]
@@ -52,6 +62,34 @@ pub(super) fn validate_texture_desc(
 ) -> Result<(), Dx12Error> {
     if desc.size.width == 0 || desc.size.height == 0 || desc.size.depth_or_array_layers == 0 {
         return Err(Dx12Error::InvalidArgument("texture dimensions must be non-zero".into()));
+    }
+    match desc.dimension {
+        TextureDimension::D1 if desc.size.width > D3D12_REQ_TEXTURE1D_U_DIMENSION => {
+            return Err(Dx12Error::InvalidArgument(format!(
+                "D1 texture width {} exceeds max_texture_dimension_1d ({D3D12_REQ_TEXTURE1D_U_DIMENSION})",
+                desc.size.width
+            )));
+        }
+        TextureDimension::D2
+            if desc.size.width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION
+                || desc.size.height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION =>
+        {
+            return Err(Dx12Error::InvalidArgument(format!(
+                "D2 texture {}x{} exceeds max_texture_dimension_2d ({D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION})",
+                desc.size.width, desc.size.height
+            )));
+        }
+        TextureDimension::D3
+            if desc.size.width > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION
+                || desc.size.height > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION
+                || desc.size.depth_or_array_layers > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION =>
+        {
+            return Err(Dx12Error::InvalidArgument(format!(
+                "D3 texture {}x{}x{} exceeds max_texture_dimension_3d ({D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION})",
+                desc.size.width, desc.size.height, desc.size.depth_or_array_layers
+            )));
+        }
+        TextureDimension::D1 | TextureDimension::D2 | TextureDimension::D3 => {}
     }
     if desc.mip_level_count == 0 {
         return Err(Dx12Error::InvalidArgument("texture mip_level_count must be non-zero".into()));
@@ -110,6 +148,26 @@ pub(super) fn validate_texture_desc(
         if desc.format.is_compressed() || desc.format.is_multi_planar_format() {
             return Err(Dx12Error::InvalidArgument(format!(
                 "multisampled texture does not support format {:?}",
+                desc.format
+            )));
+        }
+    }
+    if is_packed_yuv(desc.format) {
+        if desc.dimension != TextureDimension::D2 {
+            return Err(Dx12Error::InvalidArgument(format!(
+                "packed YCbCr texture format {:?} requires D2 dimension",
+                desc.format
+            )));
+        }
+        if desc.mip_level_count != 1 || desc.sample_count != 1 {
+            return Err(Dx12Error::InvalidArgument(format!(
+                "packed YCbCr texture format {:?} requires mip_level_count == 1 and sample_count == 1",
+                desc.format
+            )));
+        }
+        if desc.usage.contains(TextureUsages::RENDER_ATTACHMENT) {
+            return Err(Dx12Error::InvalidArgument(format!(
+                "packed YCbCr texture format {:?} does not support RENDER_ATTACHMENT",
                 desc.format
             )));
         }

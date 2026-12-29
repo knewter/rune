@@ -5782,6 +5782,148 @@ test('openFilePicker handles open, multi-select, cancel, read, and save-download
     }
 });
 
+test('openFilePicker waits for change or cancel after window focus and cleans up listeners', async () => {
+    const { doc, win, body, events, h } = setup();
+    let destroyed = false;
+    const origSend = h.send;
+    const claimedIds = [];
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    try {
+        let clickedInput = null;
+        let throwOnClick = false;
+        const origCreate = doc.createElement;
+        doc.createElement = tag => {
+            const node = origCreate.call(doc, tag);
+            node.click = () => {
+                clickedInput = node;
+                if (throwOnClick) throw new Error('blocked');
+            };
+            return node;
+        };
+        h.send = (ev, after) => {
+            events.push(ev);
+            if (ev.files) {
+                for (const f of ev.files) {
+                    assert.equal(bridge.claimPickedFile(f.id), true);
+                    claimedIds.push(f.id);
+                }
+            }
+            after?.();
+        };
+
+        const listenerCount = (node, name) => (node.listeners.get(name) ?? []).length;
+        const baseFocusListeners = listenerCount(win, 'focus');
+
+        // 1. Regaining window focus does not schedule a cancel timer or drop a late pick,
+        //    and the picked file remains readable when arrayBuffer() resolves asynchronously.
+        let scheduledTimers = 0;
+        globalThis.setTimeout = fn => {
+            scheduledTimers += 1;
+            fn();
+            return scheduledTimers;
+        };
+        globalThis.clearTimeout = () => {};
+        let releaseRead;
+        const slowFile = {
+            name: 'late.mp4',
+            type: 'video/mp4',
+            size: 5,
+            arrayBuffer: () => new Promise(resolve => {
+                releaseRead = () => resolve(new TextEncoder().encode('video').buffer);
+            }),
+        };
+        bridge.openFilePicker(h, 81, 'open', true, '[]', '');
+        const firstInput = clickedInput;
+        assert.equal(listenerCount(win, 'focus'), baseFocusListeners, 'no window focus listener added');
+        win.dispatchEvent({ type: 'focus' });
+        assert.equal(scheduledTimers, 0, 'no focus cancel timer scheduled');
+        assert.equal(events.filter(e => e.kind === 'file_dialog' && e.id === 81).length, 0);
+        assert.equal(firstInput.parentElement, body, 'input stays attached while awaiting change/cancel');
+
+        firstInput.files = [slowFile];
+        firstInput.dispatchEvent({ type: 'change' });
+        firstInput.dispatchEvent({ type: 'cancel' });
+        const late = events.filter(e => e.kind === 'file_dialog' && e.id === 81);
+        assert.equal(late.length, 1);
+        assert.deepEqual(late[0].files.map(f => f.name), ['late.mp4']);
+        assert.equal(firstInput.parentElement, null);
+        assert.equal(listenerCount(firstInput, 'change'), 0);
+        assert.equal(listenerCount(firstInput, 'cancel'), 0);
+        assert.equal(h.cancelFilePicker, null);
+
+        const readPromise = bridge.readPickedFile(claimedIds[0]);
+        await Promise.resolve();
+        releaseRead();
+        assert.equal(new TextDecoder().decode(await readPromise), 'video');
+
+        // 2. A cancel event arriving after window focus resolves once as cancel and cleans up.
+        clickedInput = null;
+        bridge.openFilePicker(h, 82, 'open', false, '[]', '');
+        const cancelInput = clickedInput;
+        win.dispatchEvent({ type: 'focus' });
+        assert.equal(events.filter(e => e.kind === 'file_dialog' && e.id === 82).length, 0);
+        cancelInput.dispatchEvent({ type: 'cancel' });
+        cancelInput.files = [{ name: 'ignored.txt' }];
+        cancelInput.dispatchEvent({ type: 'change' });
+        assert.deepEqual(
+            events.filter(e => e.kind === 'file_dialog' && e.id === 82),
+            [{ kind: 'file_dialog', id: 82, cancel: true }],
+        );
+        assert.equal(cancelInput.parentElement, null);
+        assert.equal(listenerCount(cancelInput, 'change'), 0);
+        assert.equal(listenerCount(cancelInput, 'cancel'), 0);
+        assert.equal(h.cancelFilePicker, null);
+
+        // 3. A synchronous error from input.click() removes listeners and reports the error.
+        clickedInput = null;
+        throwOnClick = true;
+        bridge.openFilePicker(h, 83, 'open', false, '[]', '');
+        throwOnClick = false;
+        const failedInput = clickedInput;
+        assert.equal(failedInput.parentElement, null);
+        assert.equal(listenerCount(failedInput, 'change'), 0);
+        assert.equal(listenerCount(failedInput, 'cancel'), 0);
+        assert.equal(h.cancelFilePicker, null);
+        await Promise.resolve();
+        assert.deepEqual(
+            events.filter(e => e.kind === 'file_dialog' && e.id === 83),
+            [{ kind: 'file_dialog', id: 83, error: 'blocked' }],
+        );
+
+        // 4. Superseding a pending picker detaches and unsubscribes the earlier input.
+        clickedInput = null;
+        bridge.openFilePicker(h, 84, 'open', false, '[]', '');
+        const supersededInput = clickedInput;
+        clickedInput = null;
+        bridge.openFilePicker(h, 85, 'open', false, '[]', '');
+        const pendingInput = clickedInput;
+        assert.equal(supersededInput.parentElement, null);
+        assert.equal(listenerCount(supersededInput, 'change'), 0);
+        assert.equal(listenerCount(supersededInput, 'cancel'), 0);
+        supersededInput.files = [{ name: 'stale.txt' }];
+        supersededInput.dispatchEvent({ type: 'change' });
+        assert.equal(events.filter(e => e.kind === 'file_dialog' && e.id === 84).length, 0);
+
+        // 5. Destroying the bridge while a picker is open cleans up without emitting an event.
+        bridge.destroy(h);
+        destroyed = true;
+        assert.equal(pendingInput.parentElement, null);
+        assert.equal(listenerCount(pendingInput, 'change'), 0);
+        assert.equal(listenerCount(pendingInput, 'cancel'), 0);
+        assert.equal(h.cancelFilePicker, null);
+        pendingInput.dispatchEvent({ type: 'cancel' });
+        assert.equal(events.filter(e => e.kind === 'file_dialog' && e.id === 85).length, 0);
+        assert.equal(scheduledTimers, 0);
+    } finally {
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        for (const id of claimedIds) bridge.releasePickedFile(id);
+        h.send = origSend;
+        if (!destroyed) bridge.destroy(h);
+    }
+});
+
 test('readPickedFileRange slices Blob without reading the whole file', async () => {
     const { doc, events, h } = setup();
     try {
@@ -6154,6 +6296,96 @@ test('presented hands off scroll anchor with numeric-leading id from static expo
         Object.defineProperty(globalThis, 'CSS', { value: savedCss, configurable: true, writable: true });
         bridge.destroy(h);
     }
+});
+
+test('presented skips sticky and fixed static export elements when picking the scroll anchor (#13468)', () => {
+    const runCase = ({ menuPos, nested = false, outerPos = 'static', includeSection = true }) => {
+        const { doc, win, body, h } = setup({ page: true });
+        const savedRaf = globalThis.requestAnimationFrame;
+        const savedCustomEvent = globalThis.CustomEvent;
+        const savedGetComputedStyle = globalThis.getComputedStyle;
+        const rafQueue = [];
+        const scrolls = [];
+        const positions = new Map();
+        Object.defineProperty(globalThis, 'requestAnimationFrame', {
+            value: fn => { rafQueue.push(fn); return rafQueue.length; },
+            configurable: true,
+            writable: true,
+        });
+        Object.defineProperty(globalThis, 'CustomEvent', {
+            value: class CustomEvent { constructor(type, init = {}) { this.type = type; this.bubbles = !!init.bubbles; } },
+            configurable: true,
+            writable: true,
+        });
+        Object.defineProperty(globalThis, 'getComputedStyle', {
+            value: node => ({ position: positions.get(node) ?? 'relative', direction: 'ltr' }),
+            configurable: true,
+            writable: true,
+        });
+        try {
+            win.scrollY = 700;
+            win.scrollTo = opts => scrolls.push(opts);
+            h.lastScrollAt = -1000;
+
+            doc.append(body);
+            positions.set(body, outerPos);
+            const staticRoot = doc.createElement('main');
+            staticRoot.setAttribute('data-rune-static', '');
+
+            const menuEl = doc.createElement('nav');
+            menuEl.id = 'menu';
+            menuEl.getBoundingClientRect = () => ({ left: 0, top: 0, right: 200, bottom: 400, width: 200, height: 400 });
+            if (nested) {
+                const wrapper = doc.createElement('aside');
+                positions.set(wrapper, menuPos);
+                wrapper.append(menuEl);
+                staticRoot.append(wrapper);
+            } else {
+                positions.set(menuEl, menuPos);
+                staticRoot.append(menuEl);
+            }
+
+            if (includeSection) {
+                const section = doc.createElement('h2');
+                section.id = 'section';
+                section.getBoundingClientRect = () => ({ left: 220, top: 40, right: 800, bottom: 80, width: 580, height: 40 });
+                staticRoot.append(section);
+            }
+            body.append(staticRoot);
+
+            const items = [
+                { k: 'heading', p: '#0/menu', r: [0, 60, 200, 400], l: 2, t: 'Menu', i: 'menu' },
+            ];
+            if (includeSection) {
+                items.push({ k: 'heading', p: '#0/section', r: [220, 764, 580, 40], l: 2, t: 'Section', i: 'section' });
+            }
+            bridge.syncA11y(h, JSON.stringify(items));
+            const liveMenu = h.a11y.querySelector('#menu');
+            liveMenu.getBoundingClientRect = () => ({ left: 0, top: -640, right: 200, bottom: -240, width: 200, height: 400 });
+            if (includeSection) {
+                const liveSection = h.a11y.querySelector('#section');
+                liveSection.getBoundingClientRect = () => ({ left: 220, top: 64, right: 800, bottom: 104, width: 580, height: 40 });
+            }
+
+            bridge.presented(h);
+            while (rafQueue.length) rafQueue.shift()();
+            return scrolls;
+        } finally {
+            Object.defineProperty(globalThis, 'requestAnimationFrame', { value: savedRaf, configurable: true, writable: true });
+            Object.defineProperty(globalThis, 'CustomEvent', { value: savedCustomEvent, configurable: true, writable: true });
+            Object.defineProperty(globalThis, 'getComputedStyle', { value: savedGetComputedStyle, configurable: true, writable: true });
+            bridge.destroy(h);
+        }
+    };
+
+    for (const menuPos of ['sticky', 'fixed']) {
+        assert.deepEqual(runCase({ menuPos }), [{ top: 724, behavior: 'instant' }], `${menuPos} element skipped`);
+        assert.deepEqual(runCase({ menuPos, nested: true }), [{ top: 724, behavior: 'instant' }], `descendant of ${menuPos} ancestor skipped`);
+        assert.deepEqual(runCase({ menuPos, includeSection: false }), [], `only ${menuPos} element keeps scrollY`);
+    }
+    // In-flow control (and sticky ancestor outside [data-rune-static] does not suppress anchoring).
+    assert.deepEqual(runCase({ menuPos: 'relative' }), [{ top: 60, behavior: 'instant' }]);
+    assert.deepEqual(runCase({ menuPos: 'relative', outerPos: 'sticky' }), [{ top: 60, behavior: 'instant' }]);
 });
 
 test('syncA11y applies, patches, and clears CSS text-transform from item.f without affecting plain 6-element fonts', () => {
@@ -11107,6 +11339,94 @@ test('presented hands off [data-rune-static] in web_document and full-window mod
     }
 });
 
+test('web_document keeps an offscreen canvas over the viewport until the first frame presents (#13471)', () => {
+    const makeScrolled = (scrollY, page = true) => {
+        const { doc, win, body } = installDom();
+        win.scrollY = scrollY;
+        win.innerHeight = 800;
+        doc.documentElement.scrollHeight = 4860;
+        const canvas = doc.createElement('canvas');
+        canvas.style.transform = 'translate3d(0,0,0)';
+        canvas.getBoundingClientRect = () => {
+            const m = /translate3d\(0,\s*(-?[\d.]+)(?:px)?,\s*0\)/.exec(canvas.style.transform ?? '');
+            const docTop = m ? Number(m[1]) : 0;
+            const top = docTop - win.scrollY;
+            return { left: 0, top, right: 1000, bottom: top + 1312, width: 1000, height: 1312 };
+        };
+        body.append(canvas);
+        const h = bridge.mount(canvas, () => {}, false, false, page);
+        return { doc, win, canvas, h };
+    };
+
+    // 1. Opened scrolled past the canvas: moved over scrollY on mount and band wrapper covers it.
+    {
+        const { win, canvas, h } = makeScrolled(2000);
+        const savedCustomEvent = globalThis.CustomEvent;
+        Object.defineProperty(globalThis, 'CustomEvent', {
+            value: class CustomEvent { constructor(type, init) { this.type = type; this.bubbles = !!init?.bubbles; } },
+            configurable: true,
+            writable: true,
+        });
+        try {
+            assert.equal(canvas.style.transform, 'translate3d(0,2000px,0)');
+            assert.equal(h.band.style.height, '4860px');
+
+            // Still overlapping the viewport: leave transform alone.
+            win.scrollY = 2200;
+            win.dispatchEvent({ type: 'scroll' });
+            assert.equal(canvas.style.transform, 'translate3d(0,2000px,0)');
+
+            // Scrolled wholly below the canvas: follow scrollY again.
+            win.scrollY = 3500;
+            win.dispatchEvent({ type: 'scroll' });
+            assert.equal(canvas.style.transform, 'translate3d(0,3500px,0)');
+
+            // Scrolled back up above the canvas (including negative overscroll): clamp to 0.
+            win.scrollY = -40;
+            win.dispatchEvent({ type: 'scroll' });
+            assert.equal(canvas.style.transform, 'translate3d(0,0px,0)');
+
+            // Shorter pre-present syncPage still keeps the band unclipped until presented().
+            win.scrollY = 2000;
+            win.dispatchEvent({ type: 'scroll' });
+            bridge.syncPage(h, 1312, false);
+            assert.equal(h.band.style.height, '4860px');
+
+            // Once presented, band height returns to the live page height and scrolls stop moving it.
+            canvas.style.transform = 'translate3d(0,1744px,0)';
+            bridge.presented(h);
+            assert.equal(h.band.style.height, '1312px');
+            win.scrollY = 4000;
+            win.dispatchEvent({ type: 'scroll' });
+            assert.equal(canvas.style.transform, 'translate3d(0,1744px,0)');
+        } finally {
+            Object.defineProperty(globalThis, 'CustomEvent', { value: savedCustomEvent, configurable: true, writable: true });
+            bridge.destroy(h);
+        }
+    }
+
+    // 2. Opened scrolled while the canvas still overlaps the viewport: transform is untouched.
+    {
+        const { canvas, h } = makeScrolled(660);
+        try {
+            assert.equal(canvas.style.transform, 'translate3d(0,0,0)');
+            assert.equal(h.band.style.height, '4860px');
+        } finally {
+            bridge.destroy(h);
+        }
+    }
+
+    // 3. Full-window mode (!page) is untouched.
+    {
+        const { canvas, h } = makeScrolled(2000, false);
+        try {
+            assert.equal(canvas.style.transform, 'translate3d(0,0,0)');
+        } finally {
+            bridge.destroy(h);
+        }
+    }
+});
+
 test('holdStaticForA11y keeps [data-rune-static] until first syncA11y flush or explicit release', () => {
     for (const mode of ['patch', 'snapshot', 'release']) {
         const { doc, body, canvas, h } = setup({ page: false });
@@ -14250,6 +14570,30 @@ test('syncA11y applies item.lg (including empty reset) and wraps span_lang runs'
             u: [{ k: 'text', p: '0/jp/reset', r: [0, 0, 100, 20], t: 'Reset' }],
         }));
         assert.equal(reset.getAttribute('lang'), null);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+test('syncA11y wraps marked runs in transparent <mark> elements', () => {
+    const { h } = setup({ page: true });
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'text', p: '0/m', r: [0, 0, 200, 20], u: [
+                { t: 'Hi ' },
+                { t: 'world', mk: true },
+                { t: 'link', h: 'https://example.com', p: '0/m', i: 0, mk: true },
+            ] },
+        ]));
+        const m = h.a11yByPath.get('0/m');
+        assert.equal(m.children.length, 3);
+        assert.equal(m.children[0].tagName, '#TEXT');
+        assert.equal(m.children[1].tagName, 'MARK');
+        assert.equal(m.children[1].textContent, 'world');
+        assert.match(m.children[1].style.cssText, /background:transparent/);
+        assert.equal(m.children[2].tagName, 'A');
+        assert.equal(m.children[2].children.length, 1);
+        assert.equal(m.children[2].children[0].tagName, 'MARK');
+        assert.equal(m.children[2].children[0].textContent, 'link');
     } finally {
         bridge.destroy(h);
     }

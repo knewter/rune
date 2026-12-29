@@ -92,6 +92,7 @@ impl Host {
     }
 
     fn draw_inner(&mut self, resizing: bool, from_display_tick: bool) {
+        self.revoke_stall_present();
         self.reset_frame_hold();
         if self.poll_gpu_loss() {
             return;
@@ -99,6 +100,9 @@ impl Host {
         // Windows: a window still on the CPU renderer draws there (`cpu_frame`).
         #[cfg(target_os = "windows")]
         {
+            if self.transparent_cpu_fallback.is_pending() {
+                return;
+            }
             self.chores.note_frame_turn();
             self.look();
             if cfg!(feature = "dx12-backend") {

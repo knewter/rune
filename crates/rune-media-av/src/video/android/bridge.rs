@@ -11,10 +11,19 @@ use super::super::MediaStream;
 use super::super::Shared;
 #[cfg(target_os = "android")]
 use crate::lock::lock;
+#[cfg(target_os = "android")]
+pub use super::ahb::{
+    AHB_FORCE_CPU_ENV, AHB_READER_MAX_IMAGES, AIMAGE_FORMAT_PRIVATE, format_crop_from_jni,
+    log_video, resolve_ahb_crop,
+};
+#[cfg(target_os = "android")]
+pub use super::live::AndroidLiveStreamReader;
 pub use super::yuv::{
     check_plane_bounds, color_info_from_media_format, validate_frame_dimensions,
 };
 use crate::native_surface::ColorInfo;
+#[cfg(target_os = "android")]
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "android")]
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 #[cfg(not(target_os = "android"))]
@@ -51,6 +60,19 @@ pub struct AndroidDecodedFrame {
     pub color: ColorInfo,
     pub full_range: bool,
     pub pixels: AndroidFramePixels,
+}
+
+/// One GPU-backed `AHardwareBuffer` video frame acquired from Android's NDK `AImageReader`.
+///
+/// Color metadata, quantization range, optional HDR peak luminance, optional `sync_file` acquire
+/// fence, and the `on_release` hook deleting the owning `AImage` are attached to `buffer`.
+#[cfg(target_os = "android")]
+#[derive(Debug)]
+pub struct AndroidHardwareFrame {
+    pub buffer: crate::native_surface::android::HardwareBuffer,
+    pub crop: Option<crate::frame::CropRect>,
+    pub rotation_degrees: i32,
+    pub pts_us: i64,
 }
 
 /// Bit shift and 2-bit mask for the audio-focus state packed into
@@ -107,6 +129,28 @@ pub struct AndroidSessionStatus {
     pub audio_focus: AndroidAudioFocusState,
 }
 
+/// Raw audio-track descriptor reported by `dev.rune.RuneMediaPlayer` via `MediaExtractor`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AndroidAudioTrack {
+    pub id: u64,
+    pub mime: String,
+    pub language: Option<String>,
+    pub label: Option<String>,
+    pub channels: Option<u32>,
+    pub is_default: bool,
+}
+
+/// Active audio-track state reported by `dev.rune.RuneMediaPlayer`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AndroidActiveAudioTrack {
+    #[default]
+    None,
+    /// A requested track switch is still queued or running on the decode worker thread.
+    Pending,
+    /// The settled `MediaExtractor` track index currently selected.
+    Track(u64),
+}
+
 /// Resolved media source handed to the Android JNI player bridge.
 #[derive(Clone, Debug)]
 pub enum AndroidSourceSpec {
@@ -121,7 +165,10 @@ pub enum AndroidSourceSpec {
 pub struct AndroidOpenSpec {
     pub source: AndroidSourceSpec,
     pub headers: Vec<(String, String)>,
+    pub audio_source: Option<AndroidSourceSpec>,
+    pub audio_headers: Vec<(String, String)>,
     pub video_enabled: bool,
+    pub prefer_hardware_buffer: bool,
     pub muted: bool,
     pub volume: f32,
     pub wake: Arc<dyn Fn() + Send + Sync>,
@@ -140,6 +187,21 @@ pub trait AndroidPlayerSession: Send + Sync {
     fn seek_to(&self, position_us: i64, exact: bool);
     fn restart(&self, rate: f32);
     fn take_frame(&self) -> Option<AndroidDecodedFrame>;
+    /// Pops the latest GPU-backed `AHardwareBuffer` frame (or a hard acquisition/validation error
+    /// requesting dynamic downgrade to CPU `YUV_420_888`).
+    #[cfg(target_os = "android")]
+    fn take_hardware_frame(&self) -> Option<Result<AndroidHardwareFrame, String>> {
+        None
+    }
+    fn audio_tracks(&self) -> (Vec<AndroidAudioTrack>, AndroidActiveAudioTrack) {
+        (Vec::new(), AndroidActiveAudioTrack::None)
+    }
+    fn active_audio_track(&self) -> AndroidActiveAudioTrack {
+        AndroidActiveAudioTrack::None
+    }
+    fn select_audio_track(&self, _id: u64) -> bool {
+        false
+    }
     fn pause_for_background(&self);
     fn close(&self);
 }
@@ -166,6 +228,21 @@ static FACTORY: OnceLock<Arc<dyn AndroidPlayerFactory>> = OnceLock::new();
 
 #[cfg(target_os = "android")]
 static ACTIVE_PLAYERS: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
+
+#[cfg(target_os = "android")]
+static CPU_RENDERER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Records whether the Android host is currently presenting through the software `CpuSurface`
+/// fallback so video players avoid (or downgrade from) Vulkan-only `AHardwareBuffer` delivery.
+#[cfg(target_os = "android")]
+pub fn set_android_cpu_renderer_active(active: bool) {
+    CPU_RENDERER_ACTIVE.store(active, Ordering::Release);
+}
+
+#[cfg(target_os = "android")]
+pub(super) fn is_cpu_renderer_active() -> bool {
+    CPU_RENDERER_ACTIVE.load(Ordering::Acquire)
+}
 
 /// Installs the process-wide Android JNI media player factory (first install wins).
 #[cfg(target_os = "android")]

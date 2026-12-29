@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use rune_core::handoff::without_relaunch_drops;
 
 use crate::apply::{MacosApplyArgs, build_macos_apply_argv};
-use crate::config::UpdaterConfig;
+use crate::config::{HandoverSpacePolicy, RestartStyle, UpdaterConfig};
 use crate::engine::UpdateEngine;
 use crate::feed::{FeedCandidate, FeedOutcome};
 use crate::hooks::{DefaultHooks, UpdateHooks};
@@ -24,11 +24,16 @@ use crate::machine::Target;
 use crate::model::{DeliveryMode, InstallKind, TargetArch, TargetOs, TargetPlatform};
 use crate::platform::{Platform, Report};
 use crate::store::{FileUpdateStore, UpdateStore};
-use crate::tx::macos::DestDirLock;
-
 pub mod bundle;
+#[cfg(test)]
+mod bundle_tests;
 pub mod clone;
+pub mod handover;
+#[cfg(test)]
+mod handover_tests;
 pub mod ls_fallback;
+#[cfg(feature = "privileged-helper")]
+pub mod privileged;
 pub mod receipt;
 pub mod siblings;
 pub mod spawn;
@@ -38,12 +43,15 @@ mod timing;
 pub mod warm;
 
 pub use self::bundle::{
-    BundleInfo, DEFAULT_VERSION_KEY, bundle_info, bundle_info_with_key, bundle_root_from_exe,
-    verify_bundle,
+    BundleInfo, DEFAULT_VERSION_KEY, ReplaceableError, bundle_info, bundle_info_with_key,
+    bundle_root_from_exe, check_replaceable_reason, verify_bundle,
 };
+pub use self::handover::PendingSwap;
 pub use self::ls_fallback::drain_prev_pid_asn;
 pub use self::receipt::updates_disabled_by_policy;
 pub use self::supervisor::{SupervisorOptions, run_if_asked, run_if_asked_with, run_supervisor};
+#[cfg(feature = "privileged-helper")]
+pub use self::privileged::{HelperApprovalStatus, check_registration_precondition, open_login_items_settings};
 pub use self::warm::WarmConfig;
 
 /// Default external manual-download target suffix on macOS (`macos-arm64-dmg` / `macos-x64-dmg`).
@@ -181,6 +189,8 @@ pub struct MacPlatform {
     pub(crate) staged: Mutex<Option<Staged>>,
     last_install_failure: Mutex<Option<crate::platform::LastApplyFailure>>,
     pub(super) last_stage_allows_fallback: AtomicBool,
+    #[cfg(feature = "privileged-helper")]
+    privileged: Option<privileged::PrivilegedClientState>,
 }
 
 impl MacPlatform {
@@ -231,6 +241,9 @@ impl MacPlatform {
             store.as_ref(),
         );
 
+        if let Some(ref engine) = engine {
+            engine.set_resume_dir(updates_dir.clone());
+        }
         let install_on_quit = config.install_on_quit;
         Some(Self {
             config,
@@ -246,6 +259,8 @@ impl MacPlatform {
             staged: Mutex::new(None),
             last_install_failure: Mutex::new(None),
             last_stage_allows_fallback: AtomicBool::new(true),
+            #[cfg(feature = "privileged-helper")]
+            privileged: None,
         })
     }
 
@@ -269,6 +284,26 @@ impl MacPlatform {
     }
     pub fn set_install_on_quit(&self, enabled: bool) {
         self.install_on_quit_flag.store(enabled, Ordering::Release);
+    }
+    /// Checks whether the running `.app` bundle can be replaced in place by the current user,
+    /// returning a typed [`ReplaceableError`] explaining why a manual download is required.
+    pub fn replaceability(&self) -> Result<(), ReplaceableError> {
+        bundle::check_replaceable_reason(&self.bundle.path, &self.config.app_name)
+    }
+
+    pub(super) fn can_use_privileged_for(&self, err: &ReplaceableError) -> bool {
+        #[cfg(feature = "privileged-helper")]
+        {
+            err.is_permission_denied()
+                && self.privileged.as_ref().is_some_and(|p| {
+                    p.refresh_status(&self.bundle.path) == HelperApprovalStatus::Approved
+                })
+        }
+        #[cfg(not(feature = "privileged-helper"))]
+        {
+            let _ = err;
+            false
+        }
     }
 
     pub(super) fn active_feed_channel(&self) -> String {
@@ -319,6 +354,10 @@ impl MacPlatform {
     /// Chooses the staging root: stages in a `0700` `.{app_slug}.updates-<uid>/` directory on the
     /// bundle's volume when it differs from `updates_dir` so `RENAME_SWAP` stays same-volume O(1).
     pub fn stage_root(&self) -> PathBuf {
+        #[cfg(feature = "privileged-helper")]
+        if self.uses_privileged_helper() {
+            return self.updates_dir.clone();
+        }
         receipt::resolve_stage_root(&self.bundle.path, &self.updates_dir, &self.config.app_slug)
     }
 
@@ -372,39 +411,19 @@ impl MacPlatform {
         }
     }
 
+    /// Verifies the staged bundle, acquires the destination install lock, and atomically swaps
+    /// the staged bundle into place while keeping the displaced previous bundle for rollback.
+    ///
+    /// Call [`PendingSwap::commit`] to finalize and remove the displaced bundle, or
+    /// [`PendingSwap::rollback`] to restore it. Dropping the handle without committing rolls back
+    /// on a best-effort basis.
+    pub fn begin_swap(&self) -> Result<PendingSwap<'_>, String> {
+        PendingSwap::begin(self).map_err(|(_, msg)| msg)
+    }
+
     /// Synchronously swaps the staged bundle into place without spawning a relaunch helper.
     pub fn apply_sync(&self) -> Result<(), String> {
-        let staged = self
-            .staged
-            .lock()
-            .ok()
-            .and_then(|s| s.clone())
-            .ok_or_else(|| "No staged update ready to install.".to_owned())?;
-        self.verify_staged_channel(&staged)?;
-        if let Err(e) = self.verify_staged(&staged, self.check_gatekeeper()) {
-            if let Ok(mut slot) = self.staged.lock() {
-                *slot = None;
-            }
-            receipt::clear_staged_receipt(&self.updates_dir);
-            std::fs::remove_dir_all(&staged.dir).ok();
-            return Err(e.to_string());
-        }
-        let _install_lock =
-            DestDirLock::acquire(&self.bundle.path, false).map_err(|e| e.to_string())?;
-        bundle::swap(&staged.app, &self.bundle.path)?;
-        if let Ok(mut slot) = self.staged.lock() {
-            *slot = None;
-        }
-        receipt::clear_staged_receipt(&self.updates_dir);
-        receipt::write_installed_receipt(
-            &self.updates_dir,
-            &self.bundle.path.join(&self.exe_rel),
-            &staged.version,
-            &staged.sha256,
-        );
-        receipt::record_installed_in_store(self.store.as_ref(), staged.version, staged.sha256);
-        std::fs::remove_dir_all(&staged.dir).ok();
-        Ok(())
+        self.begin_swap()?.commit()
     }
 
     /// Builds the frozen `v1`-compatible [`MacosApplyArgs`] for the currently staged bundle.
@@ -483,16 +502,22 @@ impl MacPlatform {
             .current_dir("/")
             .env_remove("RUNE_RELAUNCH_AFTER")
             .env_remove("RUNE_INSTANCE_HANDED")
+            .env_remove("RUNE_OPEN_INACTIVE")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .process_group(0);
 
+        #[cfg(feature = "privileged-helper")]
+        self.configure_privileged_handoff(&mut cmd, &staged.dir)?;
         warm::propagate_helper_env(&mut cmd, &self.config, &self.mac_config.warm);
         crate::apply::set_telemetry_env(&mut cmd, click_epoch_us, Some(verify_quick_us));
         cmd.spawn()
             .map(drop)
             .map_err(|e| format!("could not start the update helper: {e}"))?;
+        if apply_args.relaunch && !apply_args.no_activate {
+            ls_fallback::yield_activation_to_bundle(&self.bundle.id);
+        }
         if let Ok(mut slot) = self.staged.lock() {
             *slot = None;
         }
@@ -536,7 +561,9 @@ impl Platform for MacPlatform {
                 url: url.clone(),
             }));
         }
-        if let Err(why) = bundle::check_replaceable(&self.bundle.path, &self.config.app_name) {
+        if let Err(why) = bundle::check_replaceable_reason(&self.bundle.path, &self.config.app_name)
+            && !self.can_use_privileged_for(&why)
+        {
             eprintln!("updater: {why}; offering the download instead");
             let dmg_target = self.external_target_slug(plat);
             let url = engine
@@ -579,10 +606,24 @@ impl Platform for MacPlatform {
     }
 
     fn install(&self) -> Result<(), String> {
-        self.hand_off(true)
+        self.install_with_click_epoch_us(crate::apply::handoff_click_epoch_us(true))
     }
     fn install_with_click_epoch_us(&self, click_epoch_us: Option<u64>) -> Result<(), String> {
+        if self.config.restart_style == RestartStyle::Handover {
+            if self.config.handover_space_policy == HandoverSpacePolicy::WaitForActiveSpace {
+                handover::wait_for_active_space_if_needed(self.hooks.as_ref());
+            }
+            let state = self.hooks.on_handover_save();
+            let res = self.install_handover(&state, click_epoch_us);
+            if let Err(ref err) = res {
+                self.hooks.on_handover_abort(err);
+            }
+            return res;
+        }
         self.hand_off_at(true, click_epoch_us)
+    }
+    fn install_handover(&self, state: &[u8], click_epoch_us: Option<u64>) -> Result<(), String> {
+        handover::run_handover(self, state, click_epoch_us)
     }
     fn relaunches(&self) -> bool {
         false

@@ -75,6 +75,8 @@ impl<S> TurnScope<S> {
     #[doc(hidden)] pub on_ime: Option<fn(&mut S, &crate::Ime, &mut Tx) -> bool>,
     #[doc(hidden)] pub on_magic_tap: Option<fn(&mut S, &mut Tx) -> bool>,
     #[doc(hidden)] pub on_back_gesture: Option<fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool>,
+    #[doc(hidden)] pub on_shake: Option<fn(&mut S, &mut Tx)>,
+    #[doc(hidden)] pub on_screenshot: Option<fn(&mut S, &mut Tx)>,
     #[doc(hidden)] pub on_field_menu: Option<fn(&mut S, crate::FieldMenuRequest, &mut Tx)>,
     #[doc(hidden)] pub on_popup_menu: Option<fn(&mut S, crate::PopupMenuRequest, &mut Tx)>,
     #[doc(hidden)] pub turn_scope: Option<TurnScope<S>>,
@@ -133,6 +135,8 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
             on_ime: self.on_ime,
             on_magic_tap: self.on_magic_tap,
             on_back_gesture: self.on_back_gesture,
+            on_shake: self.on_shake,
+            on_screenshot: self.on_screenshot,
             on_field_menu: self.on_field_menu,
             on_popup_menu: self.on_popup_menu,
             turn_scope: self.turn_scope,
@@ -164,6 +168,8 @@ impl<S: 'static> Default for RuntimeConfig<S> {
             on_ime: None,
             on_magic_tap: None,
             on_back_gesture: None,
+            on_shake: None,
+            on_screenshot: None,
             on_field_menu: None,
             on_popup_menu: None,
             turn_scope: None,
@@ -195,6 +201,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
     #[doc(hidden)] pub lazy_pua_fonts: Vec<&'static [&'static [u8]]>,
     #[doc(hidden)] pub max_native_materials: usize,
     #[doc(hidden)] pub blur_policy: crate::BlurPolicy,
+    #[doc(hidden)] pub backdrop_blur_batching: crate::BackdropBlurBatching,
     #[doc(hidden)] pub virtual_row_cold_budget: (u64, usize),
     #[doc(hidden)] pub wheel_glide: bool,
     #[doc(hidden)] pub wheel_curve: crate::WheelCurve,
@@ -205,6 +212,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
     #[doc(hidden)] pub scroll_physics: Option<crate::SharedScrollPhysics>,
     #[doc(hidden)] pub web_trackpad_bounce: bool,
     #[doc(hidden)] pub key_scroll: crate::KeyScroll,
+    #[doc(hidden)] pub focus_reveal: crate::FocusReveal,
     #[doc(hidden)] pub test_id_attribute: Option<String>,
     #[doc(hidden)] pub dev_stats: Option<fn() -> String>,
     #[doc(hidden)] pub scene_setup: Option<crate::SceneSetup>,
@@ -237,6 +245,8 @@ pub(crate) fn configure_parts<S: 'static>(
         on_ime,
         on_magic_tap,
         on_back_gesture,
+        on_shake,
+        on_screenshot,
         on_field_menu,
         on_popup_menu,
         turn_scope,
@@ -270,6 +280,8 @@ pub(crate) fn configure_parts<S: 'static>(
     hooks.on_ime = on_ime;
     hooks.on_magic_tap = on_magic_tap;
     hooks.on_back_gesture = on_back_gesture;
+    hooks.on_shake = on_shake;
+    hooks.on_screenshot = on_screenshot;
     hooks.on_field_menu = on_field_menu;
     hooks.on_popup_menu = on_popup_menu;
     hooks.turn_scope = turn_scope;
@@ -314,6 +326,7 @@ fn default_core_config() -> CoreConfig {
         lazy_pua_fonts: Vec::new(),
         max_native_materials: crate::MAX_NATIVE_MATERIALS,
         blur_policy: crate::BlurPolicy::default(),
+        backdrop_blur_batching: crate::BackdropBlurBatching::default(),
         virtual_row_cold_budget: (
             crate::memo::VIRTUAL_ROW_COLD_MAX_BYTES,
             crate::memo::VIRTUAL_ROW_COLD_MAX_ENTRIES,
@@ -326,6 +339,7 @@ fn default_core_config() -> CoreConfig {
         scroll_physics: None,
         web_trackpad_bounce: false,
         key_scroll: crate::KeyScroll::new(),
+        focus_reveal: crate::FocusReveal::new(),
         test_id_attribute: None,
         dev_stats: None,
         scene_setup: None,

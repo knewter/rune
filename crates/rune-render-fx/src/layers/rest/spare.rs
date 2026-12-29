@@ -467,6 +467,7 @@ impl LayersRestSpare2FxExt for crate::Renderer {
             fx.tiled.clear();
             fx.scroll_fade_blur.clear_all();
             fx.drop_shadow.clear_all();
+            fx.render_effect = None;
             fx.blur_atlas.clear_all();
             fx.spare.clear();
             fx.slabs.clear();
@@ -548,6 +549,7 @@ impl LayersRestSpare2FxExt for crate::Renderer {
             }
             fx.scroll_fade_blur.release_targets();
             fx.drop_shadow.release_targets();
+            if let Some(re) = fx.render_effect.as_mut() { re.release(); }
             fx.blur_atlas.release_targets();
             fx.release_blur_pool();
         } else {
@@ -567,6 +569,9 @@ impl LayersRestSpare2FxExt for crate::Renderer {
         }
         self.trim_layer_slabs_impl();
         self.drop_cached_hit_scratches();
+        if let Some(d) = self.layers.fx.layers_mut().and_then(|fx| fx.difference.as_mut()) {
+            d.give_back();
+        }
         if let Some(fx) = self.layers.fx.layers_mut()
             && !fx.has_active_render_blur()
         {

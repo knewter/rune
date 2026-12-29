@@ -22,6 +22,7 @@ use rune_objc::{
 
 use crate::{KeyPolicy, OverlayInput, OverlayLevel, OverlayOptions, OverlaySupport};
 
+#[doc(hidden)] pub mod app_active;
 #[doc(hidden)] pub mod appearance;
 #[doc(hidden)] pub mod aspect_ratio;
 #[doc(hidden)] pub mod attention;
@@ -35,6 +36,7 @@ use crate::{KeyPolicy, OverlayInput, OverlayLevel, OverlayOptions, OverlaySuppor
 #[doc(hidden)] pub mod drop;
 #[doc(hidden)] pub mod edr;
 #[doc(hidden)] pub mod geometry;
+#[doc(hidden)] pub mod handover;
 #[doc(hidden)] pub mod haptics;
 #[doc(hidden)] pub mod hold;
 #[doc(hidden)] pub mod help;
@@ -51,6 +53,7 @@ mod presentation;
 #[doc(hidden)] pub mod tabbing;
 #[doc(hidden)] pub mod text_scale;
 #[doc(hidden)] pub mod traffic_lights;
+#[doc(hidden)] pub mod transient;
 #[doc(hidden)] pub mod window_shape;
 
 #[doc(hidden)] pub use aspect_ratio::AspectRatio;
@@ -651,14 +654,7 @@ fn set_sharing(window: &NSWindow, exclude: bool) {
     true
 }
 
-/// Brings a visible `window` in front of this app's other windows without activating it or
-/// stealing keyboard focus (`-[NSWindow orderFront:]`).
-#[doc(hidden)] pub fn raise_without_focus(window: &winit::window::Window) -> bool {
-    let Some(w) = rune_ns_window(window) else { return false };
-    if !w.is_visible() { return false; }
-    w.order_front(None);
-    true
-}
+#[doc(hidden)] pub use transient::raise_without_focus;
 
 /// An overlay's non-activating panel. winit's content view (with the Metal layer wgpu draws
 /// into) moves into it, so clicks reach Rune through winit while the app never activates and
@@ -928,6 +924,7 @@ impl Drop for Panel {
         // SAFETY: Clearing weak delegate reference on the main thread during panel teardown.
         unsafe { self.panel_ref().set_delegate(None) };
         winit::platform::macos::detach_panel(self.window_ref());
+        transient::detach_ns_window(self.panel_ref());
         self.panel_ref().order_out(None);
         self.panel_ref().set_content_view(None);
         self.window_ref().set_content_view(Some(self.view_ref()));

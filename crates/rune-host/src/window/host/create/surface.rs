@@ -16,6 +16,7 @@ impl Host {
     /// strikes, evicts `gpu_pool` when unshared or lost, invalidates text and image GPU residency
     /// for lazy re-upload on restore, and triggers `maybe_trim_heap()`.
     #[doc(hidden)] pub fn release_live_gpu(&mut self) {
+        self.revoke_stall_present();
         self.assert_no_live_frame_texture();
         self.reset_hidden_surface();
         if let Some(w) = self.win.as_mut() {
@@ -136,6 +137,7 @@ impl Host {
 
     #[allow(unsafe_code)]
     #[doc(hidden)] pub fn reattach(&mut self, mode: crate::gpu::fallback::GpuMode) -> Result<(), ReattachError> {
+        self.revoke_stall_present();
         self.assert_no_live_frame_texture();
         #[cfg(target_os = "windows")]
         if let Some(err) = crate::render::surface_setup::windows_unavailable_backend_error() {
@@ -459,6 +461,8 @@ impl Host {
             w.native.metal_alpha.reset();
             w.note_surface_configured();
         }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        Self::reset_wayland_under_alpha_on(w, transparent);
         *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
         crate::render::surface_gpu(&gpu);
         let device_key = gpu.device_key().as_u64();
