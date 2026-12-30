@@ -39,6 +39,7 @@ pub use hit::LargeContentItem;
 #[doc(hidden)] pub use pointer::InputWarmupScratch;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub use pointer::WarmupStage;
+#[doc(hidden)] pub mod pay;
 #[doc(hidden)] pub mod pointer_lock;
 #[doc(hidden)] pub mod popup;
 #[doc(hidden)] pub mod popup_fallback;
@@ -47,6 +48,7 @@ pub use hit::LargeContentItem;
 #[cfg(any(target_os = "linux", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub mod primary_selection;
 #[doc(hidden)] pub mod secondary;
+#[doc(hidden)] pub mod auth_session;
 #[doc(hidden)] pub mod share;
 #[doc(hidden)] pub mod spatial;
 #[doc(hidden)] pub mod system_context_menu;

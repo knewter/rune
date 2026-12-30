@@ -146,8 +146,16 @@ pub(super) trait AndroidPage {
     #[cfg(target_os = "android")]
     fn deliver_user_presence(&mut self, id: u64, result: crate::UserPresenceResult);
     fn cancel_user_presence(&mut self);
+    #[cfg(target_os = "android")]
+    fn take_payment(&mut self) -> Option<(u64, crate::PaymentRequest)>;
+    #[cfg(target_os = "android")]
+    fn deliver_payment(&mut self, id: u64, result: crate::PaymentResult);
+    fn cancel_payments(&mut self);
     fn take_share(&mut self, wake: &Waker) -> ShareStep;
     fn cancel_shares(&mut self);
+    #[cfg(target_os = "android")]
+    fn take_auth_session(&mut self, wake: &Waker) -> Option<crate::auth_session::Shown>;
+    fn cancel_auth_sessions(&mut self);
     #[cfg(target_os = "android")]
     fn media_keys(&self) -> bool;
     #[cfg(target_os = "android")]
@@ -533,6 +541,24 @@ impl AndroidPage for TypedPage {
         });
     }
 
+    #[cfg(target_os = "android")]
+    fn take_payment(&mut self) -> Option<(u64, crate::PaymentRequest)> {
+        self.state.core_mut()?.take_payment()
+    }
+
+    #[cfg(target_os = "android")]
+    fn deliver_payment(&mut self, id: u64, result: crate::PaymentResult) {
+        if let Some(core) = self.state.core_mut() {
+            core.answer_payment(id, result);
+        }
+    }
+
+    fn cancel_payments(&mut self) {
+        self.state.with_driver(&mut |core, app| {
+            core.cancel_payments(app);
+        });
+    }
+
     fn take_share(&mut self, wake: &Waker) -> ShareStep {
         self.state.core_mut().map_or(ShareStep::None, |core| share::take_share(core, wake.clone()))
     }
@@ -540,6 +566,19 @@ impl AndroidPage for TypedPage {
     fn cancel_shares(&mut self) {
         self.state.with_driver(&mut |core, app| {
             core.cancel_shares(app);
+        });
+    }
+
+    #[cfg(target_os = "android")]
+    fn take_auth_session(&mut self, wake: &Waker) -> Option<crate::auth_session::Shown> {
+        self.state.core_mut()?.take_auth_session(wake.clone())
+    }
+
+    fn cancel_auth_sessions(&mut self) {
+        self.state.with_driver(&mut |core, app| {
+            #[cfg(target_os = "android")]
+            super::auth::jni::forget_auth_sessions(&core.host.auth_sessions);
+            core.cancel_auth_sessions(app);
         });
     }
 

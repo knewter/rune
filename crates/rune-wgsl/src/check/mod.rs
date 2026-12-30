@@ -22,6 +22,7 @@ mod order;
 mod order_tests;
 #[cfg(all(test, feature = "spv"))]
 mod soundness_tests;
+pub(crate) mod subgroup;
 
 pub use io::{EntryPointIo, InterpolationSampling, InterpolationType};
 #[cfg(any(feature = "hlsl", feature = "msl"))]
@@ -71,6 +72,7 @@ pub enum Type {
         access: AccessMode,
     },
     TextureExternal,
+    BindingArray { elem: Box<Type>, len: u32 },
     Sampler,
     SamplerComparison,
     Ptr {
@@ -294,7 +296,7 @@ pub fn validate_module(
     mut ast: Module,
     caps: WgslCapabilities,
 ) -> Result<ValidatedModule, WgslError> {
-    let dual_enabled = enable::validate_enables(&ast.enables, caps)?;
+    let enables = enable::validate_enables(&ast.enables, caps)?;
 
     let mut ctx = CheckCtx {
         aliases: HashMap::new(),
@@ -306,7 +308,10 @@ pub fn validate_module(
         composite_consts: HashSet::new(),
         f16_consts: HashSet::new(),
         overrides: BTreeMap::new(),
-        dual_enabled,
+        dual_enabled: enables.dual_source_blending,
+        f16_enabled: enables.f16,
+        subgroups_enabled: enables.subgroups,
+        multiview_enabled: caps.contains(WgslCapabilities::MULTIVIEW),
     };
 
     // 1-2. Detect cycles/duplicates and resolve module-scope constants, aliases, and structs
@@ -375,6 +380,9 @@ pub fn validate_module(
         };
         if g.space != AddressSpace::Storage && matrix::contains_runtime_sized_array(&ctx.structs, &ty) {
             return Err(WgslError::at(g.span, format!("runtime-sized array in global '{}' is only valid in storage address space", g.name)));
+        }
+        if matches!(ty, Type::BindingArray { .. }) && g.space != AddressSpace::Handle {
+            return Err(WgslError::at(g.span, format!("binding_array in global '{}' is only valid in handle address space", g.name)));
         }
         for attr in ["group", "binding"] {
             if g.attrs.iter().filter(|a| a.name == attr).count() > 1 {
@@ -455,7 +463,7 @@ pub fn validate_module(
             validate_frag_depth(&ctx, f, &ep)?;
             entry_points.push(ep);
         } else {
-            io::validate_helper_builtins(f)?;
+            io::validate_helper_builtins(f, ctx.multiview_enabled, ctx.subgroups_enabled)?;
         }
     }
 
@@ -506,6 +514,9 @@ pub(super) struct CheckCtx {
     pub(super) f16_consts: HashSet<String>,
     pub(super) overrides: BTreeMap<String, (Type, Option<ConstValue>)>,
     pub(super) dual_enabled: bool,
+    pub(super) f16_enabled: bool,
+    pub(super) subgroups_enabled: bool,
+    pub(super) multiview_enabled: bool,
 }
 
 impl CheckCtx {
@@ -732,6 +743,7 @@ impl CheckCtx {
                 "texture_storage_2d" | "texture_storage_2d_array" | "texture_storage_3d" => {
                     io::resolve_storage_texture(name, args, span)
                 }
+                "binding_array" => io::resolve_binding_array(self, args, span, depth),
                 "ptr" => matrix::resolve_ptr_type(self, args, span, depth),
                 _ => Err(WgslError::at(span, format!("unknown template type '{name}'"))),
             },

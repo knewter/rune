@@ -10,6 +10,7 @@
 
 #[cfg(target_os = "android")]
 mod a11y;
+pub(crate) mod auth;
 #[cfg(test)]
 mod accessibility_prefs_tests;
 #[cfg(test)]
@@ -74,8 +75,10 @@ mod incoming_share_tests;
 pub(crate) mod links;
 #[cfg(test)]
 mod links_tests;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(test, unix)))]
 mod logcat;
+#[cfg(all(test, unix))]
+mod logcat_tests;
 pub(crate) mod machine;
 #[cfg(test)]
 mod machine_tests;
@@ -100,6 +103,8 @@ pub(crate) mod prewarm;
 mod prewarm_tests;
 #[cfg(test)]
 mod saved_state_tests;
+#[cfg(target_os = "android")]
+pub(crate) mod pay_jni;
 #[cfg(target_os = "android")]
 mod presence_jni;
 pub(crate) mod selection;
@@ -128,7 +133,7 @@ pub(crate) mod widget;
 mod widget_tests;
 
 #[cfg(target_os = "android")]
-pub(crate) use bridge::open_url;
+pub(crate) use bridge::{open_in_app_browser, open_url};
 #[cfg(target_os = "android")]
 pub use bridge::{application_context, java_vm};
 #[cfg(target_os = "android")]
@@ -137,7 +142,7 @@ pub use dirs::{cache_dir, files_dir, set_app_dirs, set_cache_dir, set_files_dir}
 pub use widget::{notify_widget_view_data_changed, request_widget_update};
 #[cfg(target_os = "android")]
 #[doc(hidden)]
-pub use host::jni_on_load;
+pub use host::{jni_on_load, jni_on_load_with_options};
 #[cfg(target_os = "android")]
 #[allow(unused_imports)]
 pub(crate) use host::{notify_opened, run, run_windows};
@@ -173,5 +178,6 @@ pub(crate) fn ensure_target_host_hooks() {
         android_run_windows: host::run_windows,
         android_notify_opened: host::notify_opened,
         android_open_url: open_url,
+        android_open_in_app_browser: open_in_app_browser,
     });
 }

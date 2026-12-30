@@ -22,12 +22,16 @@ pub mod device;
 pub(crate) mod icd_pin;
 #[cfg(all(test, target_os = "linux"))]
 mod icd_pin_tests;
+pub(crate) mod indirect;
 pub mod instance;
 pub mod exports;
 pub(crate) mod external_barrier;
 pub(crate) mod format_features;
 #[cfg(test)]
 mod format_features_tests;
+pub(crate) mod multiview;
+#[cfg(test)]
+mod multiview_tests;
 pub(crate) mod pass_state;
 #[cfg(test)]
 #[path = "command_soundness_tests.rs"]
@@ -46,6 +50,9 @@ mod shader_f16_tests;
 pub(crate) mod spv_entry;
 #[cfg(test)]
 mod spv_entry_tests;
+pub(crate) mod subgroup;
+#[cfg(test)]
+mod subgroup_tests;
 pub mod query;
 pub mod readback;
 pub mod surface;
@@ -724,6 +731,11 @@ pub(crate) const fn state_for_layout(layout: vk::ImageLayout) -> ImageAccessStat
                     | vk::PipelineStageFlags::COMPUTE_SHADER.as_raw(),
             ),
             access: vk::AccessFlags::SHADER_READ,
+        },
+        vk::ImageLayout::FRAGMENT_DENSITY_MAP_OPTIMAL_EXT => ImageAccessState {
+            layout,
+            stage: vk::PipelineStageFlags::FRAGMENT_DENSITY_PROCESS_EXT,
+            access: vk::AccessFlags::FRAGMENT_DENSITY_MAP_READ_EXT,
         },
         vk::ImageLayout::PRESENT_SRC_KHR => ImageAccessState {
             layout,

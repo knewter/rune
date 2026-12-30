@@ -34,6 +34,8 @@ pub(super) fn is_param_only_builtin(b: &str) -> bool {
             | "workgroup_id"
             | "local_invocation_index"
             | "num_workgroups"
+            | "subgroup_invocation_id"
+            | "subgroup_size"
     )
 }
 
@@ -658,7 +660,7 @@ impl<'a> MslWriter<'a> {
                     other => other,
                 };
                 match base_ty {
-                    Type::Array { elem, .. } => Some(*elem),
+                    Type::Array { elem, .. } | Type::BindingArray { elem, .. } => Some(*elem),
                     Type::Mat(_, r, s) => Some(Type::Vec(r, s)),
                     Type::Vec(_, s) => Some(Type::Scalar(s)),
                     _ => None,

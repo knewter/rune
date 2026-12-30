@@ -13,14 +13,14 @@ use std::sync::{Arc, Mutex};
 use crate::builtin_spv::parse_prebuilt_blake3;
 use crate::builtin_spv::lookup_builtin_spv_with_constants;
 use crate::shader_hash::canonicalize_constants;
-use crate::types::{DeviceKey, Features, ShaderModuleDescriptor, ShaderSource};
+use crate::types::{DeviceKey, ShaderModuleDescriptor, ShaderSource};
 use crate::wgsl_hooks::HookShaderStage;
 #[cfg(feature = "wgsl-compiler")]
 use crate::wgsl_hooks::{ParsedWgsl, SpvStageEmitRequest};
 
 use super::Device;
 use super::super::pipeline::{ShaderError, VulkanShaderModule};
-use super::super::shader_f16::{check_spv_capabilities, wgsl_enables_f16};
+use super::super::shader_f16::{ShaderF16Mode, check_spv_capabilities};
 use super::super::spv_entry::{
     EXEC_MODEL_FRAGMENT, EXEC_MODEL_GL_COMPUTE, EXEC_MODEL_VERTEX, extract_single_entry_point,
     has_multiple_entry_points, needs_separate_entry_points,
@@ -28,8 +28,6 @@ use super::super::spv_entry::{
 use super::super::{VulkanError, lock_unpoison};
 use super::resources::{ShaderModule, report_vk_error};
 
-const F16_UNSUPPORTED_ERR: &str =
-    "shader uses `enable f16;`, which requires `Features::SHADER_F16` on the Vulkan device";
 const CROSS_DEVICE_ERR: &str = "cross-device Vulkan resource";
 const MAX_STAGE_CACHE_ENTRIES: usize = 64;
 
@@ -200,9 +198,10 @@ impl Device {
             return ShaderModule::invalid();
         };
         let src = src.as_ref();
-        let shader_f16 = self.0.shared.features.contains(Features::SHADER_F16);
-        if !shader_f16 && wgsl_enables_f16(src) {
-            report_vk_error(&self.0.shared.error_hub, &VulkanError::Unsupported(F16_UNSUPPORTED_ERR));
+        let f16_mode = ShaderF16Mode::from_features(self.0.shared.features);
+        let shader_f16 = f16_mode.allows_arithmetic();
+        if let Err(err) = super::super::subgroup::check_wgsl_features(self.0.shared.features, src) {
+            report_vk_error(&self.0.shared.error_hub, &err);
             return ShaderModule::invalid();
         }
         let device_key = self.0.shared.key;
@@ -214,9 +213,21 @@ impl Device {
             {
                 if let Err(msg) = check_spv_capabilities(
                     words,
-                    shader_f16,
+                    f16_mode,
                     self.0.shared.has_storage_push_constant_16,
-                ) {
+                )
+                .and_then(|()| {
+                    super::super::multiview::check_spv_multiview(
+                        words,
+                        self.0.shared.features.contains(crate::types::Features::MULTIVIEW),
+                    )
+                })
+                .and_then(|()| {
+                    super::super::subgroup::check_spv_subgroup(
+                        words,
+                        self.0.shared.features.contains(crate::types::Features::SUBGROUP),
+                    )
+                }) {
                     report_vk_error(
                         &self.0.shared.error_hub,
                         &VulkanError::Shader(ShaderError::WgslCompile(msg.to_owned())),

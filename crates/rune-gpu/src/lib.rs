@@ -176,8 +176,8 @@ pub use vulkan::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, T
 pub use vulkan::exports::*;
 #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "test-gpu-noop"))]
 pub use vulkan::exports::{
-    ExternalBarrierOp, ExternalQueueFamily, VkExternalSignal, VkExternalWait, VkSubmitError,
-    VkYcbcrConversionDesc, VkYcbcrSampler,
+    ExternalBarrierOp, ExternalQueueFamily, VkCreateInstanceError, VkExternalSignal, VkExternalWait,
+    VkFragmentDensityMap, VkFragmentDensityMapDesc, VkSubmitError, VkYcbcrConversionDesc, VkYcbcrSampler,
 };
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "webgl")))]
 pub use webgpu::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, TextureDescriptor};

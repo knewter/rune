@@ -28,6 +28,7 @@ mod helper_scope;
 mod helpers;
 mod ptr_ident;
 mod stage_in;
+mod subgroup;
 mod texture;
 use bindings::{
     FnScope, PrivateGlobal, ResolvedGlobals, collect_fn_names, collect_top_level_names,
@@ -89,6 +90,9 @@ pub struct MslOutput {
 }
 
 pub fn emit_msl(module: &ValidatedModule, opts: &MslOptions) -> Result<MslOutput, WgslError> {
+    if module.uses_view_index_in(opts.entry_point.as_deref()) {
+        return Err(WgslError::msg("MSL: @builtin(view_index) is not supported on this backend yet"));
+    }
     let mut w = MslWriter::new(module, opts)?;
     w.write_module()?;
     let eps: Vec<_> = module
@@ -300,9 +304,8 @@ impl<'a> MslWriter<'a> {
 
     fn write_module(&mut self) -> Result<(), WgslError> {
         self.out.push_str("#include <metal_stdlib>\nusing namespace metal;\n\n");
-        if self.calls_sign {
-            self.out.push_str(MSL_SIGN_HELPERS);
-        }
+        if self.calls_sign { self.out.push_str(MSL_SIGN_HELPERS); }
+        if self.globals.iter().any(|g| matches!(g.ty, Type::BindingArray { .. }) && g.slot.texture.is_none()) { self.out.push_str(helpers::MSL_BINDING_ARRAY_HELPER); }
         let helper_insert = self.out.len();
 
         // Top-level constants

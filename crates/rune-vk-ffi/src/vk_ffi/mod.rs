@@ -75,6 +75,7 @@ pub const KHR_BIND_MEMORY2_NAME: &CStr = c"VK_KHR_bind_memory2";
 pub const KHR_DEDICATED_ALLOCATION_NAME: &CStr = c"VK_KHR_dedicated_allocation";
 pub const KHR_SAMPLER_YCBCR_CONVERSION_NAME: &CStr = c"VK_KHR_sampler_ycbcr_conversion";
 pub const KHR_TIMELINE_SEMAPHORE_NAME: &CStr = c"VK_KHR_timeline_semaphore";
+pub const KHR_DRAW_INDIRECT_COUNT_NAME: &CStr = c"VK_KHR_draw_indirect_count";
 pub const KHR_EXTERNAL_MEMORY_FD_NAME: &CStr = c"VK_KHR_external_memory_fd";
 pub const KHR_EXTERNAL_SEMAPHORE_FD_NAME: &CStr = c"VK_KHR_external_semaphore_fd";
 pub const KHR_EXTERNAL_FENCE_FD_NAME: &CStr = c"VK_KHR_external_fence_fd";
@@ -85,6 +86,8 @@ pub const EXT_QUEUE_FAMILY_FOREIGN_NAME: &CStr = c"VK_EXT_queue_family_foreign";
 pub const EXT_EXTERNAL_MEMORY_DMA_BUF_NAME: &CStr = c"VK_EXT_external_memory_dma_buf";
 pub const EXT_IMAGE_DRM_FORMAT_MODIFIER_NAME: &CStr = c"VK_EXT_image_drm_format_modifier";
 pub const EXT_PHYSICAL_DEVICE_DRM_NAME: &CStr = c"VK_EXT_physical_device_drm";
+pub const EXT_FRAGMENT_DENSITY_MAP_NAME: &CStr = c"VK_EXT_fragment_density_map";
+pub const EXT_FRAGMENT_DENSITY_MAP_2_NAME: &CStr = c"VK_EXT_fragment_density_map2";
 pub const ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_NAME: &CStr =
     c"VK_ANDROID_external_memory_android_hardware_buffer";
 

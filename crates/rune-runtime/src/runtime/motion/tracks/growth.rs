@@ -131,8 +131,9 @@ impl RuntimeCore {
         let mut placed = false;
         let mut stay_active = !(dt.is_finite() && dt > 0.0);
         let (mut restored, mut gave, mut landed_shut) = (Vec::new(), Vec::new(), Vec::new());
-        // Step stacks bottom-up (descending pre-order tree index) so inner stacks update their
-        // presented extents before enclosing stacks refresh `nested_deficits`.
+        // Step stacks bottom-up (deepest first) so inner stacks update their presented extents
+        // before enclosing stacks refresh `nested_deficits`, even when sparse `SlotId`s are
+        // recycled out of pre-order.
         let mut stack_order = std::mem::take(&mut self.motion.order_scratch);
         stack_order.clear();
         stack_order.extend(
@@ -141,9 +142,7 @@ impl RuntimeCore {
                 .keys()
                 .filter_map(|&cid| self.tree.slot_of_id(cid).map(|ci| (ci, cid))),
         );
-        if stack_order.len() > 1 {
-            rune_core::sort::small_sort_unstable_by(&mut stack_order, |a, b| b.0 < a.0);
-        }
+        crate::runtime::commit::apply::growth::sort_stacks_bottom_up(&self.tree, &mut stack_order);
         const IN_RUNS_INDEX_THRESHOLD: usize = 8;
         let mut in_runs = rune_core::SmallBuf::<growth_runs::RunRow, 16>::new();
         let mut in_runs_map: Option<std::collections::HashMap<NodeId, usize>> = None;
@@ -263,8 +262,12 @@ impl RuntimeCore {
                 {
                     if self.reduced_motion {
                         *g = GrowTrack::settled(0.0);
-                    } else {
+                    } else if g.target > 0.0 {
+                        let was_lifted = g.lift() > 0.0;
                         g.retarget(0.0);
+                        if was_lifted {
+                            g.hide_above(0.0);
+                        }
                     }
                 }
                 // A newly mounted row starting from zero height waits behind any superseded

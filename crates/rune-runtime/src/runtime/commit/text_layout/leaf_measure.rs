@@ -27,6 +27,7 @@ use super::*;
     mask_input.text_indent = 0.0;
     mask_input.hanging_indent = crate::text::HangingIndent::None;
     mask_input.wrap_anywhere = false;
+    mask_input.wrap_trailing_spaces = false;
     mask_input.pretty = false;
     mask_input.balance = false;
     mask_input.total_fit = false;
@@ -711,6 +712,7 @@ fn picture_size(known: Size<Option<f32>>, avail: Size<AvailableSpace>, ratio: f3
     pl_input.text_indent = 0.0;
     pl_input.hanging_indent = crate::text::HangingIndent::None;
     pl_input.wrap_anywhere = false;
+    pl_input.wrap_trailing_spaces = false;
     pl_input.pretty = false;
     pl_input.balance = false;
     pl_input.total_fit = false;
@@ -930,10 +932,10 @@ mod tests {
 
         // 1. Plain Start-aligned wrapped text skips `lay_out_text` and keeps 1 cached layout across probes.
         fn start_view(_: &(), _: &mut Cx<()>) -> El {
-            el().w(240.0)
+            col().child(el().w(240.0)
                 .grid_columns(&[GridTrack::minmax(GridTrack::min_content(), GridTrack::fr(1.0)), GridTrack::fixed(40.0)])
                 .child(text(PARA).key("wrap").font(TextStyle::new(14.0, 400.0)).wrap())
-                .child(el().h(20.0))
+                .child(el().h(20.0)))
         }
         let _ = take_lay_out_text_calls();
         let mut rt = Runtime::with_text((), start_view, (300.0, 200.0), Env::new(true, 1.0), make_ts());

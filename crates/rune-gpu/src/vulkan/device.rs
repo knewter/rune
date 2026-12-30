@@ -107,6 +107,9 @@ pub struct VulkanDeviceShared {
     pub has_extended_usage: bool,
     pub has_image_format_list: bool,
     pub has_storage_push_constant_16: bool,
+    pub(crate) externally_created: bool,
+    pub(crate) fdm_support: super::exports::density_map::VulkanFragmentDensityMapSupport,
+    pub(crate) indirect_caps: super::indirect::VulkanIndirectCaps,
     pub(crate) pipeline_limits: super::pipeline_check::VulkanPipelineLimits,
 
     hardware_lost: AtomicBool,
@@ -122,7 +125,7 @@ pub struct VulkanDeviceShared {
     pub(crate) queue_lock: Mutex<()>,
     pub(crate) submit_lock: Mutex<()>,
     pub(crate) allocator: VulkanAllocator,
-    pub(crate) render_pass_cache: Mutex<FxHashMap<RenderPassKey, vk::RenderPass>>,
+    pub(crate) render_pass_cache: Mutex<FxHashMap<(RenderPassKey, u32), vk::RenderPass>>,
     pub(crate) framebuffers: framebuffer_cache::FramebufferCache,
     pub(crate) command_pools: CommandPoolRecycler,
     pub(crate) encoder_scratch: EncoderScratchPool,
@@ -201,15 +204,26 @@ pub struct VulkanDevice {
 }
 
 impl VulkanDevice {
-    pub(crate) fn open(
+    pub(crate) fn open(adapter: &VulkanAdapter, desc: &DeviceDescriptor<Label<'_>>) -> Result<(Self, VulkanQueue), VulkanError> {
+        // SAFETY: delegates directly to `Instance::create_device` with Rune's `DeviceCreateInfo`.
+        unsafe { Self::open_with_create(adapter, desc, false, |inst, phd, info, ver, exts| inst.create_device(phd, info, ver, exts)) }
+    }
+
+    pub(crate) unsafe fn open_with_create(
         adapter: &VulkanAdapter,
         desc: &DeviceDescriptor<Label<'_>>,
+        externally_created: bool,
+        create: impl FnOnce(&vk::Instance, vk::PhysicalDevice, &vk::DeviceCreateInfo, u32, vk::DeviceExtensions) -> vk::VkResult<vk::Device>,
     ) -> Result<(Self, VulkanQueue), VulkanError> {
-        let enable_shader_f16 = super::format_features::validate_required_features(adapter.features(), desc.required_features)?;
+        let shader_f16_mode = super::format_features::validate_required_features(adapter.features(), desc.required_features)?;
+        let enable_multiview = super::multiview::resolve_requested(adapter.features(), desc.required_features).map_err(VulkanError::Unsupported)?;
         let mut enabled_extensions = collect_device_extensions(adapter);
-        if let Some(ext) = super::shader_f16::required_device_extension(enable_shader_f16, adapter.device_api_version) && !enabled_extensions.contains(&ext) {
+        if let Some(ext) = super::shader_f16::required_device_extension(shader_f16_mode, adapter.device_api_version) && !enabled_extensions.contains(&ext) {
             enabled_extensions.push(ext);
         }
+        let fdm_support = if desc.required_features.contains(Features::VULKAN_FRAGMENT_DENSITY_MAP) { adapter.fdm_support } else { Default::default() };
+        super::exports::density_map::push_device_extensions(&mut enabled_extensions, fdm_support);
+        if desc.required_features.contains(Features::MULTI_DRAW_INDIRECT_COUNT) && !enabled_extensions.contains(&vk::KHR_DRAW_INDIRECT_COUNT_NAME) { enabled_extensions.push(vk::KHR_DRAW_INDIRECT_COUNT_NAME); }
         let dev_ver = adapter.device_api_version;
         let inst_ver = adapter.instance.api_version;
 
@@ -225,7 +239,7 @@ impl VulkanDevice {
             fill_mode_non_solid: sup_v10.fill_mode_non_solid,
             fragment_stores_and_atomics: sup_v10.fragment_stores_and_atomics,
             vertex_pipeline_stores_and_atomics: sup_v10.vertex_pipeline_stores_and_atomics,
-            shader_clip_distance: sup_v10.shader_clip_distance,
+            multi_draw_indirect: sup_v10.multi_draw_indirect, shader_sampled_image_array_dynamic_indexing: sup_v10.shader_sampled_image_array_dynamic_indexing, shader_clip_distance: sup_v10.shader_clip_distance,
             ..Default::default()
         };
 
@@ -252,8 +266,7 @@ impl VulkanDevice {
         let has_ycbcr = can_ycbcr && q_ycbcr.sampler_ycbcr_conversion == vk::TRUE;
         let has_timeline = can_timeline && q_timeline.timeline_semaphore == vk::TRUE;
         let has_partially_bound = can_indexing && q_indexing.descriptor_binding_partially_bound == vk::TRUE;
-        let has_indexing = can_indexing
-            && (has_partially_bound || q_indexing.runtime_descriptor_array == vk::TRUE);
+        let has_indexing = can_indexing && (has_partially_bound || q_indexing.runtime_descriptor_array == vk::TRUE || q_indexing.shader_sampled_image_array_non_uniform_indexing == vk::TRUE);
 
         let mut en_ycbcr = vk::PhysicalDeviceSamplerYcbcrConversionFeatures {
             sampler_ycbcr_conversion: vk::Bool32::from(has_ycbcr),
@@ -266,7 +279,7 @@ impl VulkanDevice {
         let mut en_indexing = vk::PhysicalDeviceDescriptorIndexingFeatures {
             descriptor_binding_partially_bound: vk::Bool32::from(has_partially_bound),
             runtime_descriptor_array: q_indexing.runtime_descriptor_array,
-            shader_sampled_image_array_non_uniform_indexing: q_indexing.shader_sampled_image_array_non_uniform_indexing,
+            shader_sampled_image_array_non_uniform_indexing: q_indexing.shader_sampled_image_array_non_uniform_indexing, shader_storage_buffer_array_non_uniform_indexing: q_indexing.shader_storage_buffer_array_non_uniform_indexing,
             ..Default::default()
         };
 
@@ -287,23 +300,24 @@ impl VulkanDevice {
             p_enabled_features: &enabled_v10,
             ..Default::default()
         };
-        let (mut en_f16, mut en_16bit) = super::shader_f16::enable_feature_structs(adapter.shader_f16_support);
-        // SAFETY: all chained feature structs (including `en_f16` and `en_16bit` when
-        // `enable_shader_f16` is true) start with `(s_type, p_next)` and remain live and pinned
-        // on this stack frame through `vkCreateDevice` below.
+        let (mut en_f16, mut en_16bit) = super::shader_f16::enable_feature_structs(shader_f16_mode, adapter.shader_f16_support);
+        let mut en_multiview = super::multiview::enable_feature_struct();
+        let (mut en_fdm, mut en_fdm2) = super::exports::density_map::enable_feature_structs(fdm_support);
+        // SAFETY: all chained feature structs start with `(s_type, p_next)` and remain live and
+        // pinned on this stack frame through `vkCreateDevice` below.
         unsafe {
             if has_ycbcr { vk::push_next(&mut create_info, &mut en_ycbcr); }
             if has_timeline { vk::push_next(&mut create_info, &mut en_timeline); }
             if has_indexing { vk::push_next(&mut create_info, &mut en_indexing); }
-            if enable_shader_f16 {
-                vk::push_next(&mut create_info, &mut en_f16);
-                vk::push_next(&mut create_info, &mut en_16bit);
-            }
+            if shader_f16_mode.allows_arithmetic() { vk::push_next(&mut create_info, &mut en_f16); }
+            if shader_f16_mode.allows_storage() { vk::push_next(&mut create_info, &mut en_16bit); }
+            if enable_multiview { vk::push_next(&mut create_info, &mut en_multiview); }
+            if fdm_support.supported { vk::push_next(&mut create_info, &mut en_fdm); }
+            if fdm_support.deferred { vk::push_next(&mut create_info, &mut en_fdm2); }
         }
 
         let dev_exts = vk::DeviceExtensions::from_enabled(&enabled_extensions);
-        // SAFETY: `create_info` and all chained structs outlive `vkCreateDevice`, matching `dev_exts`.
-        let raw = unsafe { adapter.instance.raw.create_device(adapter.physical_device, &create_info, dev_ver, dev_exts) }
+        let raw = create(&adapter.instance.raw, adapter.physical_device, &create_info, dev_ver, dev_exts)
             .map_err(|e| VulkanError::from_vk("vkCreateDevice", e))?;
         // SAFETY: queue 0 on `graphics_queue_family` was requested in `queue_infos`.
         let graphics_queue = unsafe { raw.get_device_queue(adapter.graphics_queue_family, 0) };
@@ -332,7 +346,7 @@ impl VulkanDevice {
         let features = super::format_features::resolve_device_features(
             desc.required_features,
             &enabled_extensions,
-            enable_shader_f16,
+            shader_f16_mode,
             &enabled_v10,
         );
         let shared = Arc::new(VulkanDeviceShared {
@@ -361,14 +375,16 @@ impl VulkanDevice {
             has_descriptor_binding_partially_bound: has_partially_bound,
             has_extended_usage: dev_ver >= vk::API_VERSION_1_1,
             has_image_format_list: dev_ver >= vk::API_VERSION_1_2 || enabled_extensions.contains(&vk::KHR_IMAGE_FORMAT_LIST_NAME),
-            has_storage_push_constant_16: enable_shader_f16 && adapter.shader_f16_support.storage_push_constant_16,
+            has_storage_push_constant_16: shader_f16_mode.allows_storage() && adapter.shader_f16_support.storage_push_constant_16,
+            externally_created,
+            fdm_support, indirect_caps: adapter.indirect_caps,
             pipeline_limits: adapter.pipeline_limits,
             features,
             enabled_extensions,
             hardware_lost: AtomicBool::new(false),
             error_gen: AtomicU64::new(0),
             adapter_info: adapter.get_info(),
-            limits: super::pipeline_check::resolve_device_limits(&desc.required_limits, adapter.limits()),
+            limits: super::multiview::resolve_device_limits(&desc.required_limits, adapter.limits(), enable_multiview),
             error_hub: ErrorHub::new(),
             counters: super::query::VulkanCounters::default(),
             active_surfaces: Mutex::new(FxHashMap::default()),
@@ -405,24 +421,16 @@ impl VulkanDevice {
     #[must_use] pub fn features(&self) -> Features { self.shared.features }
     #[must_use] pub fn limits(&self) -> Limits { self.shared.limits.clone() }
     #[must_use] pub fn adapter_info(&self) -> AdapterInfo { self.shared.adapter_info.clone() }
-    #[must_use] pub fn push_error_scope(&self, filter: ErrorFilter) -> ErrorScopeGuard {
-        self.shared.error_hub.push_error_scope(filter)
-    }
-    pub fn on_uncaptured_error(&self, handler: Arc<dyn UncapturedErrorHandler>) {
-        self.shared.error_hub.on_uncaptured_error(handler);
-    }
-    pub fn set_device_lost_callback(&self, cb: DeviceLostCallback) {
-        self.shared.error_hub.set_device_lost_callback(cb);
-    }
+    #[must_use] pub fn push_error_scope(&self, filter: ErrorFilter) -> ErrorScopeGuard { self.shared.error_hub.push_error_scope(filter) }
+    pub fn on_uncaptured_error(&self, handler: Arc<dyn UncapturedErrorHandler>) { self.shared.error_hub.on_uncaptured_error(handler); }
+    pub fn set_device_lost_callback(&self, cb: DeviceLostCallback) { self.shared.error_hub.set_device_lost_callback(cb); }
     pub fn destroy(&self) {
         self.shared.error_hub.destroy();
         super::sync::discard_pending_writes_shared(&self.shared);
         self.shared.encoder_scratch.clear();
         self.shared.sync.drain_pending_callbacks(&self.shared);
     }
-    #[must_use] pub fn get_internal_counters(&self) -> InternalCounters {
-        self.shared.counters.snapshot()
-    }
+    #[must_use] pub fn get_internal_counters(&self) -> InternalCounters { self.shared.counters.snapshot() }
     #[must_use] pub fn graphics_queue_family(&self) -> u32 { self.shared.graphics_queue_family }
     #[must_use] pub fn uses_timeline_semaphore(&self) -> bool { self.shared.sync.uses_timeline_semaphore() }
     #[must_use] pub fn allocator_stats(&self) -> AllocatorStats { self.shared.allocator.stats() }
@@ -442,11 +450,11 @@ impl VulkanDevice {
     #[must_use] pub fn has_descriptor_indexing(&self) -> bool { self.shared.has_descriptor_indexing }
     #[must_use] pub fn strong_ref_count(&self) -> usize { Arc::strong_count(&self.shared) }
 
-    pub fn create_buffer(&self, desc: &BufferDescriptor<Label<'_>>) -> Result<VulkanBuffer, VulkanError> {
-        VulkanBuffer::new(&self.shared, desc)
-    }
+    pub fn create_buffer(&self, desc: &BufferDescriptor<Label<'_>>) -> Result<VulkanBuffer, VulkanError> { VulkanBuffer::new(&self.shared, desc) }
+    pub fn create_texture(&self, desc: &TextureDescriptor<Label<'_>, &[TextureFormat]>) -> Result<VulkanTexture, VulkanError> { self.create_texture_inner(desc, false) }
 
-    pub fn create_texture(&self, desc: &TextureDescriptor<Label<'_>, &[TextureFormat]>) -> Result<VulkanTexture, VulkanError> {
+    pub(crate) fn create_texture_inner(&self, desc: &TextureDescriptor<Label<'_>, &[TextureFormat]>, subsampled: bool) -> Result<VulkanTexture, VulkanError> {
+        if subsampled { super::exports::density_map::validate_subsampled_texture_desc(self.shared.fdm_support, desc)?; }
         super::texture::validate_texture_desc(&self.shared, desc)?;
         let vk_format = super::texture_format_to_vk(desc.format);
         let mut vk_view_formats = vec![vk_format];
@@ -456,16 +464,14 @@ impl VulkanDevice {
             let vkf = super::texture_format_to_vk(vf);
             if !vk_view_formats.contains(&vkf) { vk_view_formats.push(vkf); }
         }
-        let mut flags = vk::ImageCreateFlags::empty();
+        let mut flags = if subsampled { vk::ImageCreateFlags::SUBSAMPLED_EXT } else { vk::ImageCreateFlags::empty() };
         if has_distinct_alias {
             flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
             if self.shared.has_extended_usage { flags |= vk::ImageCreateFlags::EXTENDED_USAGE; }
         }
-        // P2-2: `CUBE_COMPATIBLE` requires single-sampled square 2D images with >= 6 array layers.
-        if desc.dimension == TextureDimension::D2
-            && desc.sample_count == 1
-            && desc.size.width == desc.size.height
-            && desc.size.depth_or_array_layers >= 6
+        // P2-2: `CUBE_COMPATIBLE` requires non-subsampled single-sampled square 2D images with >= 6 layers.
+        if !subsampled && desc.dimension == TextureDimension::D2 && desc.sample_count == 1
+            && desc.size.width == desc.size.height && desc.size.depth_or_array_layers >= 6
         {
             flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
         }
@@ -480,9 +486,9 @@ impl VulkanDevice {
             mip_levels,
             array_layers,
             samples: super::try_sample_count_to_vk(desc.sample_count)
-                .ok_or(VulkanError::InvalidArgument("texture sample_count must be 1 or 4"))?,
+                .ok_or(VulkanError::InvalidArgument("texture sample_count must be 1, 2, 4, 8, or 16"))?,
             tiling: vk::ImageTiling::OPTIMAL,
-            usage: super::texture::owned_image_usage_to_vk(desc.usage, desc.format),
+            usage: if subsampled { super::texture_usage_to_vk(desc.usage, desc.format) } else { super::texture::owned_image_usage_to_vk(desc.usage, desc.format) },
             sharing_mode: vk::SharingMode::EXCLUSIVE,
             initial_layout: vk::ImageLayout::UNDEFINED,
             ..Default::default()
@@ -519,7 +525,7 @@ impl VulkanDevice {
             return Err(VulkanError::from_vk("vkBindImageMemory", err));
         }
 
-        let init_layout = super::texture::initial_texture_layout(desc.usage);
+        let init_layout = if subsampled { vk::ImageLayout::UNDEFINED } else { super::texture::initial_texture_layout(desc.usage) };
         let init_state = super::state_for_layout(init_layout);
         let subresources = (mip_levels as usize).saturating_mul(array_layers as usize).max(1);
         let transient_valid_aspects = super::texture::initial_transient_valid_aspects(
@@ -537,6 +543,7 @@ impl VulkanDevice {
                 sample_count: desc.sample_count,
                 dimension: desc.dimension,
                 usage: desc.usage,
+                subsampled,
                 view_formats: Arc::from(desc.view_formats),
                 view_components: vk::ComponentMapping::default(),
                 view_aspect: None,
@@ -548,7 +555,7 @@ impl VulkanDevice {
                 _live: Some(super::query::VkLive::new(&self.shared.counters.textures)),
             }),
         };
-        if !is_transient {
+        if !is_transient && !subsampled {
             lock_unpoison(&self.shared.pending_init_textures).push(Arc::downgrade(&tex.inner));
         }
         Ok(tex)
@@ -665,12 +672,7 @@ impl VulkanDevice {
         wgsl: &str,
         constants: &[(&str, f64)],
     ) -> Result<VulkanShaderModule, VulkanError> {
-        let shader_f16 = self.shared.features.contains(Features::SHADER_F16);
-        if !shader_f16 && super::shader_f16::wgsl_enables_f16(wgsl) {
-            return Err(VulkanError::Unsupported(
-                "shader uses `enable f16;`, which requires `Features::SHADER_F16` on the Vulkan device",
-            ));
-        }
+        let shader_f16 = super::subgroup::check_wgsl_features(self.shared.features, wgsl)?;
         let props = &self.shared.physical_properties;
         let bypass_builtin = super::spv_entry::needs_builtin_spv_bypass(
             props.vendor_id,
@@ -726,9 +728,7 @@ impl VulkanDevice {
         vertex: &VulkanShaderModule,
         fragment: Option<&VulkanShaderModule>,
     ) -> Result<VulkanRenderPipeline, VulkanError> {
-        check_same_device(&self.shared, &vertex.shared)?;
-        if let Some(f) = fragment { check_same_device(&self.shared, &f.shared)?; }
-        VulkanRenderPipeline::from_modules(&self.shared, desc, (vertex.raw(), vertex.renames()), fragment.map(|f| (f.raw(), f.renames())))
+        super::multiview::create_render_pipeline(self, desc, None, vertex, fragment, None)
     }
 
     pub fn create_render_pipeline_from_spv(

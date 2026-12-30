@@ -18,12 +18,18 @@ mod vulkan_stubs {
     use crate::noop::command::NoopCommandEncoder;
     use crate::noop::{NoopAdapter, NoopDevice, NoopInstance, NoopQueue};
     use crate::noop::exports::{
-        BindGroupLayout, BindGroupLayoutDescriptor, CommandBuffer, ShaderModule, Texture,
+        BindGroupLayout, BindGroupLayoutDescriptor, CommandBuffer, RenderPass,
+        RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor, ShaderModule, Texture,
         TextureDescriptor,
     };
-    use crate::types::SubmissionIndex;
+    use core::any::Any;
+
+    use crate::types::{
+        DeviceDescriptor, InstanceDescriptor, Label, RequestDeviceError, SubmissionIndex,
+    };
     use crate::vulkan::exports::{
-        ExternalBarrierOp, VkExternalSignal, VkExternalWait, VkSubmitError, VkYcbcrConversionDesc,
+        ExternalBarrierOp, VkCreateInstanceError, VkExternalSignal, VkExternalWait,
+        VkFragmentDensityMap, VkFragmentDensityMapDesc, VkSubmitError, VkYcbcrConversionDesc,
         VkYcbcrSampler,
     };
 
@@ -32,6 +38,42 @@ mod vulkan_stubs {
         pub const fn is_direct_driver_instance(&self) -> bool {
             false
         }
+
+        /// # Safety
+        /// No-op stub; never invokes `_create` and always returns `Err`.
+        pub unsafe fn new_with_vk_create(
+            _desc: InstanceDescriptor,
+            _max_api_version: u32,
+            _keep_alive: Option<Box<dyn Any + Send + Sync>>,
+            _create: impl FnOnce(
+                vk::PFN_vkGetInstanceProcAddr,
+                &vk::InstanceCreateInfo,
+            ) -> Result<vk::InstanceHandle, vk::Result>,
+        ) -> Result<Self, VkCreateInstanceError> {
+            Err(VkCreateInstanceError::Unavailable(
+                "external Vulkan instance creation is unavailable on the noop backend".to_owned(),
+            ))
+        }
+
+        #[must_use]
+        pub const fn try_raw_vk_instance(&self) -> Option<&vk::Instance> {
+            None
+        }
+
+        #[must_use]
+        pub const fn try_raw_vk_get_instance_proc_addr(&self) -> Option<vk::PFN_vkGetInstanceProcAddr> {
+            None
+        }
+
+        /// # Safety
+        /// No-op stub; always returns `None`.
+        #[must_use]
+        pub unsafe fn adapter_from_vk_physical_device(
+            &self,
+            _physical_device: vk::PhysicalDevice,
+        ) -> Option<NoopAdapter> {
+            None
+        }
     }
 
     impl NoopAdapter {
@@ -39,10 +81,32 @@ mod vulkan_stubs {
         pub const fn pipeline_cache_props(&self) -> (u32, u32, [u8; 16]) {
             (0, 0, [0u8; 16])
         }
+
+        #[must_use]
+        pub const fn try_raw_physical_device(&self) -> Option<vk::PhysicalDevice> {
+            None
+        }
+
+        /// # Safety
+        /// No-op stub; never invokes `_create` and always returns `Err`.
+        pub unsafe fn request_device_with_vk_create(
+            &self,
+            _desc: &DeviceDescriptor<Label<'_>>,
+            _create: impl FnOnce(
+                vk::PFN_vkGetInstanceProcAddr,
+                vk::PhysicalDevice,
+                &vk::DeviceCreateInfo,
+            ) -> Result<vk::DeviceHandle, vk::Result>,
+        ) -> Result<(NoopDevice, NoopQueue), RequestDeviceError> {
+            Err(RequestDeviceError::from_message(
+                "external Vulkan device creation is unavailable on the noop backend",
+            ))
+        }
     }
 
     impl NoopDevice {
         #[must_use] pub const fn is_hardware_lost(&self) -> bool { false }
+        #[must_use] pub const fn is_externally_created_vk_device(&self) -> bool { false }
         #[must_use] pub const fn try_raw_vk_get_instance_proc_addr(&self) -> Option<vk::PFN_vkGetInstanceProcAddr> { None }
         #[must_use] pub const fn try_raw_vk_instance(&self) -> Option<&vk::Instance> { None }
         #[must_use] pub const fn try_raw_physical_device(&self) -> Option<vk::PhysicalDevice> { None }
@@ -59,6 +123,34 @@ mod vulkan_stubs {
         #[must_use] pub const fn has_image_format_list(&self) -> bool { false }
         #[must_use] pub const fn has_android_hardware_buffer(&self) -> bool { false }
         #[must_use] pub const fn has_sampler_ycbcr_conversion(&self) -> bool { false }
+        #[must_use] pub const fn has_vk_fragment_density_map_non_subsampled_images(&self) -> bool { false }
+        #[must_use] pub const fn has_vk_fragment_density_map_dynamic(&self) -> bool { false }
+        #[must_use] pub const fn has_vk_fragment_density_map_deferred(&self) -> bool { false }
+
+        /// # Safety
+        /// No-op stub; always returns `Err` without invoking `_drop_callback`.
+        pub unsafe fn create_vk_fragment_density_map(
+            &self,
+            _raw_image: vk::Image,
+            _desc: &VkFragmentDensityMapDesc,
+            _drop_callback: Option<Box<dyn FnOnce() + Send + Sync>>,
+        ) -> Result<VkFragmentDensityMap, String> {
+            Err("Vulkan fragment density maps are unavailable on the noop backend".to_owned())
+        }
+
+        #[must_use]
+        pub fn create_vk_subsampled_texture(&self, desc: &TextureDescriptor<'_>) -> Texture {
+            self.create_texture(desc)
+        }
+
+        #[must_use]
+        pub fn create_render_pipeline_with_vk_fragment_density_map(
+            &self,
+            desc: &RenderPipelineDescriptor<'_>,
+            _density_map_format: vk::Format,
+        ) -> RenderPipeline {
+            self.create_render_pipeline(desc)
+        }
 
         /// # Safety
         /// No-op stub; returns a headless dummy texture.
@@ -161,6 +253,12 @@ mod vulkan_stubs {
             Ok(self.submit(command_buffers))
         }
 
+        /// # Safety
+        /// No-op stub; never invokes `_f` because no Vulkan queue exists.
+        pub unsafe fn with_vk_queue_locked<R>(&self, _f: impl FnOnce(vk::Queue) -> R) -> Option<R> {
+            None
+        }
+
         pub fn wait_idle(&self) -> Result<(), VkSubmitError> {
             Ok(())
         }
@@ -188,6 +286,14 @@ mod vulkan_stubs {
             _texture: &Texture,
             _op: ExternalBarrierOp,
         ) {
+        }
+
+        pub fn begin_render_pass_with_vk_fragment_density_map<'a>(
+            &'a mut self,
+            desc: &RenderPassDescriptor<'_>,
+            _density_map: &VkFragmentDensityMap,
+        ) -> RenderPass<'a> {
+            self.begin_render_pass(desc)
         }
     }
 }

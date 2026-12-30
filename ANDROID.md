@@ -13,7 +13,7 @@ Rune runs natively on Android without `winit`'s event loop at runtime: a small K
   - `a11y.rs` (with `crates/rune/src/a11y/android/`): TalkBack `AccessibilityNodeProvider` and touch-exploration hover via Rune's owned `rune-a11y` Android JNI bridge (`jni-sys`).
   - `haptics.rs`: haptic feedback dispatch via `View.performHapticFeedback` and `HapticFeedbackConstants`.
   - `links.rs`: incoming `Intent.ACTION_VIEW` URL validation and strict UTF-16 JNI decoding into `App::on_open_url`.
-  - `logcat.rs`: forwards `stdout`, `stderr`, and Rust panics to Android logcat under tag `Rune`.
+  - `logcat.rs`: forwards Rust panics (`E/Rune`) and any `stdout`/`stderr` descriptor pointing at `/dev/null` (`I/Rune`) to Android logcat, leaving live host streams untouched (and supporting `rune::android_main!(start, redirect_stdio = false)` to opt out unconditionally).
 - **Embedded surface (`rune::embed::LayerHost`)**:
   - Accepts an `ANativeWindow *` via `LayerHost::from_native_window`.
   - Supports `LayerHost::detach_surface` and `LayerHost::attach_native_window` so the `Runtime<S>`, app state, and GPU device survive across Home/return surface destruction.
@@ -45,6 +45,9 @@ Rune runs natively on Android without `winit`'s event loop at runtime: a small K
     - **API 26–27**: `KeyguardManager.createConfirmDeviceCredentialIntent` when `allow_device_credential` is `true`; biometric-only requests return `UserPresenceError::Unavailable` instead of silently downgrading.
   - Active `BiometricPrompt` requests cancel on `onPause()` and `onDestroy()` (pending API 26–28 `KeyguardManager` activity results survive the pause caused by launching the system credential screen and cancel on `onDestroy()`). Results are request-id fenced on both sides.
   - Embedding hosts with their own `Activity` set `RuneView.onUserPresence` and deliver answers via `deliverUserPresenceSuccess`, `deliverUserPresenceCancelled`, `deliverUserPresenceUnavailable`, `deliverUserPresenceNotEnrolled`, `deliverUserPresenceLockedOut`, `deliverUserPresenceFailed`, or `onUserPresenceActivityResult`.
+- **Google Pay payment sheet (`Tx::pay`, opt-in `pay` feature)**:
+  - AndroidX-free, AAR-free reflection helper (`RunePayment`) wired automatically by `RuneActivity` (`REQUEST_CODE_PAYMENT = 0x5268`, retaining launched sheets across configuration changes). Resolves `com.google.android.gms:play-services-wallet` only when the host app bundles it, runs `PaymentsClient.isReadyToPay` then `loadPaymentData` via `AutoResolveHelper`, and returns only `paymentMethodData.tokenizationData.token` in `PaymentResult::Paid`.
+  - Embedding hosts with their own `Activity` can override `RuneView.onPayment` and reply via `deliverPaymentPaid`, `deliverPaymentCancelled`, or `deliverPaymentFailed`.
 - **Insets and Back**:
   - Hardware system bars and display cutouts map to `Cx::safe_area()` (`[top, right, bottom, left]` in dp).
   - Soft keyboard overlap maps separately to `Cx::keyboard_inset()` (dp from bottom) so `El::on_edge_drag` bands stay bound to hardware chrome while views can pad by `cx.safe_area()[2].max(cx.keyboard_inset())` and focused text fields auto-scroll above the keyboard.

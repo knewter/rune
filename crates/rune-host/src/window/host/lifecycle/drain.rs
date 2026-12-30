@@ -54,6 +54,7 @@ impl Host {
         let answered = self.app.popup_answer(&mut self.popup)
             | self.file_dialog.answer_core(self.app.rt_mut())
             | self.app.rt_mut().take_share_answers()
+            | self.app.rt_mut().take_auth_session_answers()
             | self.app.rt_mut().take_open_with_results()
             | self.app.rt_mut().take_trash_answers();
         let producer_only = !(clipboard || captured || answered);
@@ -352,6 +353,13 @@ impl Host {
                     && self.win.as_ref().is_some_and(|w| {
                         crate::platform::macos::handover::can_apply_incoming_placement(&w.window)
                     }),
+            );
+            #[cfg(target_os = "windows")]
+            let focus = crate::platform::win32::handover::first_present_focus(
+                focus,
+                self.win.as_ref().is_some_and(|w| {
+                    crate::platform::win32::handover::is_incoming_window(&w.window)
+                }),
             );
             if self.win.is_some() && !self.life.shown() {
                 let reveal = crate::window::state::first_present_reveal(focus, self.wayland);

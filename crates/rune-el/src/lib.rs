@@ -11,6 +11,7 @@ macro_rules! eprintln {
 
 #[doc(hidden)] pub mod a11y;
 #[doc(hidden)] pub mod app_drag;
+#[doc(hidden)] pub mod auth_session;
 #[doc(hidden)] pub mod chrome;
 #[doc(hidden)] pub mod clipboard;
 #[cfg(not(feature = "text-edit"))]
@@ -27,6 +28,7 @@ macro_rules! eprintln {
 #[doc(hidden)] pub mod memo;
 #[doc(hidden)] pub mod open_path;
 #[doc(hidden)] pub mod open_url;
+#[doc(hidden)] pub mod pay;
 #[doc(hidden)] pub mod playground;
 #[doc(hidden)] pub mod popup_menu;
 #[doc(hidden)] pub mod present;
@@ -197,6 +199,7 @@ pub use rune_transfer::drag_out::{
     DragImage, DragItem, DragOperation, DragOperations, DragOutcome, PromisedFile,
 };
 pub use rune_transfer::file_handle::{FileHandle, FileHandleProvider};
+pub use auth_session::{AuthResult, AuthSessionOptions};
 pub use edit::{
     Block, BudgetScope, Caret, Clause, CodeBlockStyle, DisplayMap, DisplaySpan, HtmlImage,
     HtmlOptions, HtmlPill, IMAGE_FALLBACK_LABEL, Ime, InputBudget, Key, KeyEvent, KeyModifierState,
@@ -299,6 +302,9 @@ pub use open_url::scheme::{
     UrlSchemeError, UrlSchemeHandler, UrlSchemeRestore, UrlSchemeRestoreToken, UrlSchemeStatus,
 };
 pub use open_url::{HistoryAction, HistoryRequest, OpenUrlError};
+pub use pay::{
+    PaymentEnvironment, PaymentItem, PaymentNetwork, PaymentRequest, PaymentResult,
+};
 pub use popup_menu::{
     FieldMenuContext, FieldMenuRequest, PopupAnchor, PopupEntry, PopupItem, PopupMenu,
     PopupMenuError, PopupMenuRequest, PopupMenuStyle, SelectionMenuContext,

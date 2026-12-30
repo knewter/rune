@@ -154,5 +154,6 @@ Vulkan's are compiled anywhere, by `scripts/precompile-spv-shaders.sh`; run it w
 | 25 December 2026 | `fe9b5cfd5` | Candidate, 376 commits. The element tree in stable slots, spatial nodes on everywhere, `El::retained_layer` gone. The fork's own reads of the tree use the new helpers |
 | 28 December 2026 | `e4a7f1e4c` | Candidate, 656 commits. Upstream now scrolls every viewport around a focused element, and rests focus on a modal's `autofocus` heading; the fork's own two are gone |
 | 29 December 2026 | `ff968c9ec` | Candidate, 226 commits, no fork feature dropped. Upstream re-uploads an evicted image in the same frame when there is no budget; the fork's rule for an image under a budget stands beside it. Upstream may blur neighbouring glass in one batch on a phone, laid out around the fork's shared backdrop |
+| 30 December 2026 | `10a7c6727` | Candidate, 69 commits, no fork feature dropped. No built-in shader changed, so the compiled copies stand |
 
 Each merge commit's message is its ledger.

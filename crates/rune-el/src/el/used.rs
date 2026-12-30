@@ -46,8 +46,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[doc(hidden)] pub static USED_POPUP_MENU: AtomicBool = AtomicBool::new(false);
 /// Set by `Share` and `Tx::share` builders.
 #[doc(hidden)] pub static USED_SHARE: AtomicBool = AtomicBool::new(false);
+/// Set by `AuthSessionOptions` and `Tx::open_auth*` builders.
+#[doc(hidden)] pub static USED_AUTH_SESSION: AtomicBool = AtomicBool::new(false);
 /// Set by `UserPresenceOptions` and `Tx::request_user_presence` builders.
 #[doc(hidden)] pub static USED_USER_PRESENCE: AtomicBool = AtomicBool::new(false);
+/// Set by `PaymentRequest` and `Tx::pay` builders.
+#[doc(hidden)] pub static USED_PAYMENT: AtomicBool = AtomicBool::new(false);
 /// Set by `El::native_view`, `El::native_view_under`, and `NativeView` hosting builders.
 #[doc(hidden)] pub static USED_NATIVE_VIEW: AtomicBool = AtomicBool::new(false);
 /// Set by `DragPayload::new` (and `DragPayload::tagged`).
@@ -179,10 +183,22 @@ static USED_RETAINED_REGION: AtomicBool = AtomicBool::new(false);
     USED_SHARE.store(true, Ordering::Relaxed);
 }
 
+/// Marks the in-app authentication session subsystem used.
+#[inline(always)]
+#[doc(hidden)] pub fn mark_auth_session() {
+    USED_AUTH_SESSION.store(true, Ordering::Relaxed);
+}
+
 /// Marks the user-presence subsystem used.
 #[inline(always)]
 #[doc(hidden)] pub fn mark_user_presence() {
     USED_USER_PRESENCE.store(true, Ordering::Relaxed);
+}
+
+/// Marks the payment-sheet subsystem used.
+#[inline(always)]
+#[doc(hidden)] pub fn mark_payment() {
+    USED_PAYMENT.store(true, Ordering::Relaxed);
 }
 
 /// Marks the native-view hosting subsystem used.
@@ -281,11 +297,24 @@ static USED_RETAINED_REGION: AtomicBool = AtomicBool::new(false);
     USED_SHARE.load(Ordering::Relaxed)
 }
 
+/// Whether an in-app authentication session API has been used.
+#[inline(always)]
+#[doc(hidden)] pub fn auth_session_used() -> bool {
+    USED_AUTH_SESSION.load(Ordering::Relaxed)
+}
+
 /// Whether user-presence verification has been used.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline(always)]
 #[doc(hidden)] pub fn user_presence_used() -> bool {
     USED_USER_PRESENCE.load(Ordering::Relaxed)
+}
+
+/// Whether platform payment sheets have been used.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline(always)]
+#[doc(hidden)] pub fn payment_used() -> bool {
+    USED_PAYMENT.load(Ordering::Relaxed)
 }
 
 /// Whether cross-window in-app drag host hooks are needed.

@@ -513,8 +513,14 @@ pub(crate) fn flush_requests_with(rt: &mut RuntimeCore, app: &mut dyn AppDriver,
     if !rt.host.share_sheets {
         rt.refuse_share("share sheets are unsupported in embedded views");
     }
+    if !rt.host.auth_session_host {
+        rt.refuse_auth_session("in-app authentication sessions are unsupported in embedded views");
+    }
     if !rt.host.user_presence_host {
         rt.refuse_user_presence();
+    }
+    if !rt.host.payment_host {
+        rt.refuse_payment("payment sheets are unavailable (enable rune's `pay` feature on iOS/Android)");
     }
     if !preserve_shell {
         rt.shell_request = None;

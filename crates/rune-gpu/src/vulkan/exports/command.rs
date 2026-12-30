@@ -321,7 +321,9 @@ impl CommandEncoder {
     pub fn pop_debug_group(&mut self) {}
     pub fn insert_debug_marker(&mut self, _label: &str) {}
 
-    pub fn begin_render_pass<'a>(&'a mut self, desc: &RenderPassDescriptor<'_>) -> RenderPass<'a> {
+    pub fn begin_render_pass<'a>(&'a mut self, desc: &RenderPassDescriptor<'_>) -> RenderPass<'a> { self.begin_render_pass_inner(desc, None) }
+
+    pub(super) fn begin_render_pass_inner<'a>(&'a mut self, desc: &RenderPassDescriptor<'_>, density_map: Option<&super::density_map::VkFragmentDensityMap>) -> RenderPass<'a> {
         let hub = Arc::clone(&self.hub);
         let slot = self.slot();
         if slot
@@ -375,10 +377,7 @@ impl CommandEncoder {
             },
             None => None,
         };
-        let raw_desc = RenderPassDesc {
-            color_attachments: &color_atts[..color_len],
-            depth_stencil_attachment: ds_att,
-        };
+        let raw_desc = RenderPassDesc { color_attachments: &color_atts[..color_len], depth_stencil_attachment: ds_att };
         let ts_in = desc.timestamp_writes.as_ref().map(|t| {
             (t.query_set.raw.as_ref(), t.beginning_of_pass_write_index, t.end_of_pass_write_index)
         });
@@ -386,7 +385,8 @@ impl CommandEncoder {
         let queries = validate::resolve_pass_timestamps(&enc.shared, ts_in)
             .and_then(|(b, e)| validate::resolve_pass_occlusion(&enc.shared, occ_in).map(|o| (b, e, o)));
         let began = queries.and_then(|(begin_ts, end_ts, oqs)| {
-            enc.begin_render_pass_with_pre(&raw_desc, |e| {
+            super::super::multiview::validate_pass_occlusion(desc.multiview_mask, oqs.is_some())?;
+            enc.begin_render_pass_with_pre(&raw_desc, desc.multiview_mask, density_map.map(|d| (&d.view, d.format)), |e| {
                 // Reset occlusion pool outside the pass and write begin timestamp only after pass setup succeeds (P1-7).
                 if let Some(ref o) = oqs { e.reset_query_set(o, 0..o.count())?; }
                 if let Some((qs, idx)) = begin_ts { e.write_timestamp(qs, idx)?; }
@@ -624,15 +624,12 @@ impl RenderPass<'_> {
         });
     }
 
-    pub fn draw_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) {
-        let Some(buf) = indirect_buffer.raw_vulkan() else { return };
-        self.with_raw_pass(|p, hub| { if let Err(err) = p.draw_indirect(buf, indirect_offset) { report_vk_error(hub, &err); } });
-    }
-
-    pub fn draw_indexed_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) {
-        let Some(buf) = indirect_buffer.raw_vulkan() else { return };
-        self.with_raw_pass(|p, hub| { if let Err(err) = p.draw_indexed_indirect(buf, indirect_offset) { report_vk_error(hub, &err); } });
-    }
+    pub fn draw_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) { if let Some(buf) = indirect_buffer.raw_vulkan() { self.with_raw_pass(|p, hub| { if let Err(err) = p.draw_indirect(buf, indirect_offset) { report_vk_error(hub, &err); } }); } }
+    pub fn draw_indexed_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) { if let Some(buf) = indirect_buffer.raw_vulkan() { self.with_raw_pass(|p, hub| { if let Err(err) = p.draw_indexed_indirect(buf, indirect_offset) { report_vk_error(hub, &err); } }); } }
+    pub fn multi_draw_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress, count: u32) { if let Some(buf) = indirect_buffer.raw_vulkan() { self.with_raw_pass(|p, hub| { if let Err(err) = p.multi_draw_indirect(buf, indirect_offset, count) { report_vk_error(hub, &err); } }); } }
+    pub fn multi_draw_indexed_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress, count: u32) { if let Some(buf) = indirect_buffer.raw_vulkan() { self.with_raw_pass(|p, hub| { if let Err(err) = p.multi_draw_indexed_indirect(buf, indirect_offset, count) { report_vk_error(hub, &err); } }); } }
+    pub fn multi_draw_indirect_count(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress, count_buffer: &Buffer, count_buffer_offset: BufferAddress, max_count: u32) { if let (Some(buf), Some(cb)) = (indirect_buffer.raw_vulkan(), count_buffer.raw_vulkan()) { self.with_raw_pass(|p, hub| { if let Err(err) = p.multi_draw_indirect_count(buf, indirect_offset, cb, count_buffer_offset, max_count) { report_vk_error(hub, &err); } }); } }
+    pub fn multi_draw_indexed_indirect_count(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress, count_buffer: &Buffer, count_buffer_offset: BufferAddress, max_count: u32) { if let (Some(buf), Some(cb)) = (indirect_buffer.raw_vulkan(), count_buffer.raw_vulkan()) { self.with_raw_pass(|p, hub| { if let Err(err) = p.multi_draw_indexed_indirect_count(buf, indirect_offset, cb, count_buffer_offset, max_count) { report_vk_error(hub, &err); } }); } }
 
     pub fn begin_occlusion_query(&mut self, query_index: u32) {
         self.with_raw_pass(|p, hub| { if let Err(err) = p.begin_occlusion_query(query_index) { report_vk_error(hub, &err); } });

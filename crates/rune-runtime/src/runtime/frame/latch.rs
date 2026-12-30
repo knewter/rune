@@ -423,8 +423,14 @@ impl RuntimeCore {
         for request in tx.take_cold(|cold| &mut cold.shares).into_iter().filter_map(|call| call.take()) {
             self.request_share(request);
         }
+        for request in tx.take_cold(|cold| &mut cold.auth_sessions).into_iter().filter_map(|call| call.take()) {
+            self.request_auth_session(request);
+        }
         for request in tx.take_cold(|cold| &mut cold.user_presence).into_iter().filter_map(|call| call.take()) {
             self.request_user_presence(request);
+        }
+        for request in tx.take_cold(|cold| &mut cold.payments).into_iter().filter_map(|call| call.take()) {
+            self.request_payment(request);
         }
         if cfg!(feature = "hot") || crate::el::used::frame_capture_used() {
             for request in tx.take_cold(|cold| &mut cold.frame_captures) {

@@ -458,7 +458,9 @@ impl HeadlessOverlay {
                         rt.cancel_popups(app);
                         rt.cancel_file_dialogs(app);
                         rt.cancel_shares(app);
+                        rt.cancel_auth_sessions(app);
                         rt.cancel_user_presence(app);
+                        rt.cancel_payments(app);
                     });
                     app_ref.rt_mut().cancel_pointer();
                     self.host.core.drop_injected_pointers();
