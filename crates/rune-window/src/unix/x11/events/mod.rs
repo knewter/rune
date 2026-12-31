@@ -175,9 +175,16 @@ impl X11EventProcessor {
                     let is_current = generation == self.ime_generation(win);
                     let is_focused = self.active_window == Some(win);
                     let is_allowed = self.xim.as_ref().is_some_and(|xim| xim.is_ime_allowed(win));
+                    let has_window = windows.contains_key(&win);
                     self.composing_windows.remove(&win);
-                    if is_current && is_focused && is_allowed && windows.contains_key(&win) {
+                    if is_current && is_focused && is_allowed && has_window {
                         emit(make_window_id(win), WindowEvent::Ime(Ime::Commit(text)));
+                    } else {
+                        crate::diag_log!(
+                            warn,
+                            "X11 XIM: dropped commit for {win:#x} (bytes={}, current={is_current}, focused={is_focused}, allowed={is_allowed}, window={has_window})",
+                            text.len()
+                        );
                     }
                 }
                 XimDrainedEvent::ReplayedKey { window, keycode, pressed, state, time } => {
@@ -198,6 +205,7 @@ impl X11EventProcessor {
         windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         self.process_ime_requests();
+        let xi2_active = self.xconn.xi2_opcode().is_some();
         match event {
             XrbEvent::ClientMessage(ev) => self.on_client_message(&ev, windows),
             XrbEvent::SelectionNotify(ev) => self.on_dnd_selection_notify(&ev, windows),
@@ -263,6 +271,19 @@ impl X11EventProcessor {
             }
             XrbEvent::KeyRelease(ev) => {
                 self.on_key_event(&ev, false, windows);
+                self.mark_xim_dirty();
+            }
+            XrbEvent::ButtonPress(_)
+            | XrbEvent::ButtonRelease(_)
+            | XrbEvent::MotionNotify(_)
+            | XrbEvent::EnterNotify(_)
+            | XrbEvent::LeaveNotify(_) => self.on_core_pointer(&event, windows),
+            XrbEvent::FocusIn(ev) if !xi2_active => {
+                self.on_core_focus_in(&ev, windows);
+                self.mark_xim_dirty();
+            }
+            XrbEvent::FocusOut(ev) if !xi2_active => {
+                self.on_core_focus_out(&ev, windows);
                 self.mark_xim_dirty();
             }
             XrbEvent::XinputButtonPress(ev) => self.on_xi_button(&ev, true, windows),

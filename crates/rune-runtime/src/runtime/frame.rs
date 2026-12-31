@@ -168,6 +168,7 @@ impl RuntimeCore {
                         | Action::ScrollSnap(..)
                         | Action::GrowthSettled(..)
                         | Action::AnimComplete { .. }
+                        | Action::SequenceEnd(..)
                         | Action::FarFromBottom(..)
                         | Action::NearTop(..)
                 )
@@ -410,6 +411,7 @@ impl RuntimeCore {
                         | Action::NearTop(..)
                         | Action::SelectionChange(..)
                         | Action::AnimComplete { .. }
+                        | Action::SequenceEnd(..)
                 ) || (!q.input && matches!(q.action, Action::Hover(..)))
             };
             let mut taken = self.take_action_queue().into_vec();

@@ -433,4 +433,101 @@ impl RuntimeCore {
         }
         still_pending
     }
+
+    /// Runs any attached shared-state `PopupHost` sync before the app's own `poll` so popup
+    /// handlers mutate `S` and enqueue notifications before the parent window inspects them.
+    #[inline]
+    pub(crate) fn invoke_poll_with_shared_popups(
+        app: &mut dyn AppDriver,
+        commit_gen: u64,
+        clock: f64,
+        one: &mut Tx,
+    ) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        let popup_changed = if app.has_shared_popup_sync() {
+            app.sync_shared_popups(commit_gen, one)
+        } else {
+            false
+        };
+        #[cfg(target_arch = "wasm32")]
+        let popup_changed = {
+            let _ = commit_gen;
+            false
+        };
+        let user_changed = app.poll(clock, one);
+        popup_changed || user_changed
+    }
+
+    /// Propagates a parent window commit to any open shared-state popups in the same frame so
+    /// changes made by window handlers redraw open popups without waiting for another wake.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cold]
+    #[inline(never)]
+    pub(super) fn sync_shared_popups_after_commit_cold(&mut self, app: &mut dyn AppDriver) {
+        let commit_gen = self.commit.commit_gen();
+        let mut one = self.transaction(app);
+        let changed = app.sync_shared_popups(commit_gen, &mut one);
+        if !one.wakes.is_empty() || one.cold().is_some() {
+            crate::runtime::input::action::queue::merge(&mut self.frame.pending, one);
+        }
+        if changed {
+            self.commit.dirty = true;
+            self.commit.note_state_mutated();
+            app.notify_state_changed();
+            self.frame.pending.wakes.push(std::time::Duration::ZERO);
+        }
+    }
+
+    /// Re-samples already-running motion and repaints after a slow pre-acquire frame step during
+    /// which an off-thread stall worker presented newer poses. Does not re-run `poll()`, queued
+    /// handlers, or `view()`, and leaves interaction-frame tracking intact.
+    #[cold]
+    #[inline(never)]
+    #[doc(hidden)] pub fn resample_motion_after_stall(
+        &mut self,
+        app: &mut dyn AppDriver,
+        catch_up: f64,
+        dt: f64,
+    ) -> bool {
+        let total = catch_up + dt;
+        self.clock = self.wall_clock().unwrap_or(self.clock + total);
+        {
+            let _motion = StageGuard::enter(FrameStage::Motion);
+            if catch_up > 0.0 {
+                self.catch_up_motion(catch_up);
+            }
+            self.step_keyboard_inset(total);
+            self.motion
+                .keep_loops_on_clock(&self.scene, self.t, self.clock, self.time_scale, dt);
+        }
+        let can_reuse = hooks::paint::invalidate_idle_and_can_reuse_keep_same_frame(&mut self.paint);
+        if can_reuse {
+            hooks::paint::advance_keep_frame(&mut self.paint);
+        }
+        let motion_anim = self.step_motion(app, dt, false, false);
+        let extra = self.host.keyboard_inset_animating();
+        let filling = self.virtual_filling();
+        let retiring_text = self.text.has_retired_paragraphs();
+        let scroll_tell_pending = self.scroll_tell_pending();
+        if self.time_scale <= 0.0 {
+            self.motion.set_anim_sources(0);
+            self.motion.set_non_text_fill_animating(false);
+        }
+        if retiring_text {
+            self.motion.add_anim_sources(AnimSource::TEXT_FILL);
+        }
+        if filling {
+            self.motion.add_anim_sources(AnimSource::VIRTUAL_FILL);
+            self.motion.or_non_text_fill_animating(true);
+        }
+        if scroll_tell_pending {
+            self.motion.or_non_text_fill_animating(true);
+        }
+        let animating = ((motion_anim || extra) && self.time_scale > 0.0)
+            || filling
+            || retiring_text
+            || scroll_tell_pending;
+        self.animating = animating;
+        animating
+    }
 }
