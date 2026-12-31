@@ -64,7 +64,7 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
             self.paint.scale_frame = None;
             self.paint.videos_active = false;
             self.paint.shader_clocks_active = false;
-            self.paint.element_shaders.clear(); self.paint.layer_masks.clear(); self.paint.layer_motion_blurs.clear(); self.paint.layer_scroll_fade_blurs.clear(); self.paint.layer_drop_shadows.clear(); self.paint.layer_render_effects.clear(); self.paint.backdrop_filters.clear(); self.paint.effect_backdrops.clear(); self.paint.presence_blur_cohort.clear(); self.paint.open_sfb_exempt.clear();
+            self.paint.element_shaders.clear(); self.paint.layer_masks.clear(); self.paint.layer_motion_blurs.clear(); self.paint.layer_scroll_fade_blurs.clear(); self.paint.layer_drop_shadows.clear(); self.paint.layer_render_effects.clear(); self.paint.backdrop_filters.clear(); self.paint.effect_backdrops.clear(); self.paint.presence_blur_cohort.clear(); self.paint.open_sfb_exempt.clear(); self.paint.spatial.rigid.motion_quads.clear();
             self.paint.has_compositor_markers = false;
             self.paint.animated_icons = false;
             self.paint.animated_icons_shown = false;
@@ -212,6 +212,13 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         }
         self.keep_close(None, &mut layers, &mut active_cache, &mut glyph_count);
         self.keep_end();
+        // Snapshot `RigidTranslate` descendant baselines (including `tracks_fp`) before
+        // `refresh_hover_for_build`, `land_unseen_entrances`, and `update_interaction` mutate
+        // `self.scene` for the next frame, so `reconcile_rigid_scopes` compares against what
+        // was actually painted into `PaintKeep`.
+        if !self.paint.spatial.rigid.scopes.is_empty() && self.paint.spatial.is_active_entries() {
+            self.snapshot_spatial_rigid_scopes(self.env.scale);
+        }
         let vp = [0.0, 0.0, self.viewport.0 * self.env.scale, self.viewport.1 * self.env.scale];
         if !self.paint.spatial.is_active_entries() { self.record_scroll_slots(vp); }
         #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]

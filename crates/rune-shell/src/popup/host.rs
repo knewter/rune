@@ -11,7 +11,9 @@ use rune_core::fx::FxHashMap;
 
 use crate::WindowHandle;
 
+#[doc(hidden)] pub mod a11y;
 #[doc(hidden)] pub mod backend;
+mod clipboard;
 #[doc(hidden)] pub mod content;
 #[doc(hidden)] pub mod effects;
 #[doc(hidden)] pub mod input;
@@ -178,6 +180,8 @@ pub struct PopupHost {
     order: Vec<PopupId>,
     notifications: VecDeque<PopupNotification>,
     actions: Option<PopupActionQueue>,
+    clipboard: clipboard::HostClipboard,
+    #[cfg(any(test, feature = "test-hooks"))] a11y: a11y::HostA11y,
     pointer_focus: HostPointerFocus,
     retry: FrameRetryState,
     clock: PopupClock,
@@ -259,6 +263,8 @@ impl PopupHost {
             order: Vec::new(),
             notifications: VecDeque::new(),
             actions: None,
+            clipboard: clipboard::HostClipboard::default(),
+            #[cfg(any(test, feature = "test-hooks"))] a11y: a11y::HostA11y::default(),
             pointer_focus: HostPointerFocus::Outside,
             retry: FrameRetryState::Idle,
             clock: PopupClock::System,
@@ -283,6 +289,7 @@ impl PopupHost {
         if let Some(baseline) = self.backend.as_ref().peek_input_serial(Some(&parent)) {
             self.last_observed_wire_serial = Some(baseline);
         }
+        self.clipboard.set_window(&parent);
         self.parent = Some(parent);
     }
 
@@ -295,6 +302,7 @@ impl PopupHost {
         }
         self.serials.invalidate_all();
         self.parent = None;
+        self.clipboard.set_overlay(parent);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Some(snap) = *crate::sync::lock_unpoisoned(&parent.shared.core.wayland_layer_popup) {
             self.scale_factor = sanitize_scale_factor(snap.scale);
@@ -480,6 +488,7 @@ impl PopupHost {
                 grab_required: spec.grab_policy() == PopupGrabPolicy::RequireGrab,
                 passive: spec.is_passive(),
                 dismiss_on_escape: spec.dismisses_on_escape(),
+                dismiss_on_outside_click: spec.dismisses_on_outside_click(),
                 native_shadow: spec.has_native_shadow(),
                 shadow_insets: spec.get_shadow_insets(),
             },
@@ -664,7 +673,10 @@ impl PopupHost {
     pub fn poll_events(&mut self) -> Vec<PopupNotification> {
         let now = self.clock.now();
         let deferred = self.drain_backend_events(now);
+        self.poll_clipboard(now);
+        self.poll_a11y_receive(now);
         self.flush_dirty_popups(&deferred, now);
+        self.sync_a11y();
         if !self.has_retryable_frames() {
             self.reset_frame_retry();
         }
@@ -681,7 +693,9 @@ impl PopupHost {
         self.entries.get(&id).map(|e| &e.state)
     }
 
-    /// Latest committed rectangle in immediate-parent content-local logical points for `id`.
+    /// Latest committed rectangle for `id` in immediate-parent logical points (for root popups,
+    /// window points including any Rune-drawn title bar, matching `Tx::read_layout` and
+    /// `Tx::read_presented`; see [`PopupPlacement`](super::PopupPlacement)).
     pub fn configured_rect(&self, id: PopupId) -> Option<PopupAnchorRect> {
         self.entries.get(&id).and_then(|e| e.state.rect())
     }
@@ -770,20 +784,15 @@ impl PopupHost {
         self.apply_effects(id, effects, Some(deferred), now);
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
-    #[doc(hidden)] pub fn content_motion_state(&self, id: PopupId) -> Option<PopupMotionState> {
-        self.entries
-            .get(&id)?
-            .content
-            .as_deref()
-            .map(PopupContent::motion_state)
-    }
 }
 
 impl Drop for PopupHost {
     fn drop(&mut self) {
         self.dismiss_all(PopupDismissReason::HostShutdown);
         for id in self.order.drain(..).rev() {
+            if let Some(c) = self.entries.get_mut(&id).and_then(|e| e.content.as_deref_mut()) {
+                c.detach_a11y();
+            }
             self.backend.as_mut().destroy(id);
         }
         self.entries.clear();

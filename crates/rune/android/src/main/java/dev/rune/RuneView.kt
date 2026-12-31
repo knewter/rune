@@ -135,6 +135,11 @@ open class RuneView @JvmOverloads constructor(
     } else {
         null
     }
+    private val imeDismissController: Any? = if (Build.VERSION.SDK_INT >= 30) {
+        RuneImeDismissController(this) { hideSoftInputNow() }
+    } else {
+        null
+    }
     private val wakeRunnable = Runnable { if (!detached) nativeWake() }
     private val timerWakeRunnable = Runnable { if (!detached) nativeWake() }
     private val showSoftInputRunnable = Runnable {
@@ -884,6 +889,9 @@ open class RuneView @JvmOverloads constructor(
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
             ?: return
         if (enabled) {
+            if (Build.VERSION.SDK_INT >= 30) {
+                (imeDismissController as? RuneImeDismissController)?.cancel()
+            }
             if (!hasFocus()) {
                 requestFocus()
             }
@@ -894,13 +902,44 @@ open class RuneView @JvmOverloads constructor(
                 post(showSoftInputRunnable)
             }
         } else if (wasEnabled) {
-            windowToken?.let { token ->
-                imm.hideSoftInputFromWindow(token, 0)
+            val settlingToHidden = Build.VERSION.SDK_INT >= 30 &&
+                (imeDismissController as? RuneImeDismissController)?.isSettlingToHidden() == true
+            if (!settlingToHidden) {
+                windowToken?.let { token ->
+                    imm.hideSoftInputFromWindow(token, 0)
+                }
             }
             if (restart) {
                 imm.restartInput(this)
             }
         }
+    }
+
+    private fun hideSoftInputNow() {
+        if (detached) return
+        removeCallbacks(showSoftInputRunnable)
+        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        windowToken?.let { token ->
+            imm?.hideSoftInputFromWindow(token, 0)
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            windowInsetsController?.hide(WindowInsets.Type.ime())
+        }
+    }
+
+    /**
+     * Called by Rust (UI thread) to drive interactive software-keyboard dismissal on API 30+
+     * (`phase` 0 = update bottom px, 1 = finish dismiss ms, 2 = finish restore ms, 3 = cancel)
+     * or trigger an immediate hide on any API level (`phase` 4 = dismiss now).
+     */
+    fun controlImeDismiss(phase: Int, value: Int) {
+        if (detached) return
+        if (phase == 4) {
+            hideSoftInputNow()
+            return
+        }
+        if (Build.VERSION.SDK_INT < 30) return
+        (imeDismissController as? RuneImeDismissController)?.dispatch(phase, value)
     }
 
     /**
@@ -1666,6 +1705,9 @@ open class RuneView @JvmOverloads constructor(
     }
 
     private fun cancelActiveImeAnimations() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            (imeDismissController as? RuneImeDismissController)?.cancel()
+        }
         val hadPrepared = imeAnimationPrepared
         clearPreparedImeAnimation()
         val count = activeImeAnimations.size
@@ -2503,11 +2545,11 @@ open class RuneView @JvmOverloads constructor(
         if (detached || destroyed || intent == null) return false
         val flags = intent.flags
         if ((flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return false
-        val payload = readNotificationStringExtra(intent, EXTRA_NOTIFICATION_PAYLOAD)
-        val fallbackId = readNotificationStringExtra(intent, EXTRA_NOTIFICATION_ID)
+        val payload = readNotificationStringExtra(intent, RuneNotificationPayload.EXTRA_NOTIFICATION_PAYLOAD)
+        val fallbackId = readNotificationStringExtra(intent, RuneNotificationPayload.EXTRA_NOTIFICATION_ID)
         if (payload == null && fallbackId == null) return false
-        val action = readNotificationStringExtra(intent, EXTRA_NOTIFICATION_ACTION)
-        val nonce = readNotificationStringExtra(intent, EXTRA_NOTIFICATION_NONCE)
+        val action = readNotificationStringExtra(intent, RuneNotificationPayload.EXTRA_NOTIFICATION_ACTION)
+        val nonce = readNotificationStringExtra(intent, RuneNotificationPayload.EXTRA_NOTIFICATION_NONCE)
         removeNotificationExtras(intent)
         return nativeNotifyTap(payload, fallbackId, action, nonce, flags)
     }
@@ -2542,10 +2584,10 @@ open class RuneView @JvmOverloads constructor(
 
     private fun removeNotificationExtras(intent: Intent) {
         try {
-            intent.removeExtra(EXTRA_NOTIFICATION_PAYLOAD)
-            intent.removeExtra(EXTRA_NOTIFICATION_ID)
-            intent.removeExtra(EXTRA_NOTIFICATION_ACTION)
-            intent.removeExtra(EXTRA_NOTIFICATION_NONCE)
+            intent.removeExtra(RuneNotificationPayload.EXTRA_NOTIFICATION_PAYLOAD)
+            intent.removeExtra(RuneNotificationPayload.EXTRA_NOTIFICATION_ID)
+            intent.removeExtra(RuneNotificationPayload.EXTRA_NOTIFICATION_ACTION)
+            intent.removeExtra(RuneNotificationPayload.EXTRA_NOTIFICATION_NONCE)
         } catch (_: Throwable) {
             // Ignore malformed or unparcelable third-party extras bundles.
         }
@@ -3437,6 +3479,7 @@ open class RuneView @JvmOverloads constructor(
         clearPreparedImeAnimation()
         activeImeAnimations.clear()
         if (Build.VERSION.SDK_INT >= 30) {
+            (imeDismissController as? RuneImeDismissController)?.cancel()
             setWindowInsetsAnimationCallback(null)
         }
         unregisterNetworkCallback()
@@ -3827,10 +3870,6 @@ open class RuneView @JvmOverloads constructor(
 
         /** `Activity.requestPermissions` code matching `rune-notify`'s `REQUEST_CODE_POST_NOTIFICATIONS`. */
         const val REQUEST_CODE_POST_NOTIFICATIONS: Int = 0x5257
-        private const val EXTRA_NOTIFICATION_ID: String = "dev.rune.notify.NOTIFICATION_ID"
-        private const val EXTRA_NOTIFICATION_PAYLOAD: String = "dev.rune.notify.NOTIFICATION_PAYLOAD"
-        private const val EXTRA_NOTIFICATION_ACTION: String = "dev.rune.notify.NOTIFICATION_ACTION"
-        private const val EXTRA_NOTIFICATION_NONCE: String = "dev.rune.notify.NOTIFICATION_NONCE"
 
         @Volatile
         private var stagedNotificationLaunchRecreated: Boolean = false

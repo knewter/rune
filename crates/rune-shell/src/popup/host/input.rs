@@ -184,17 +184,18 @@ impl PopupHost {
     pub fn schedule_retry_wake(&mut self, tx: &mut Tx) -> Option<f64> {
         let now = tx.clock();
         let retry_due = self.next_retry_deadline(now);
-        let motion_due = if now.is_finite() && now >= 0.0 {
-            self.next_motion_delay().map(|delay| now + delay)
+        let (motion_due, a11y_due) = if now.is_finite() && now >= 0.0 {
+            (
+                self.next_motion_delay().map(|delay| now + delay),
+                self.next_a11y_delay().map(|delay| now + delay),
+            )
         } else {
-            None
+            (None, None)
         };
-        let due = match (retry_due, motion_due) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }?;
+        let due = [retry_due, motion_due, a11y_due]
+            .into_iter()
+            .flatten()
+            .reduce(f64::min)?;
         tx.wake_at(due);
         Some(due)
     }
@@ -334,11 +335,25 @@ impl PopupHost {
                 BackendEvent::PointerWheel { id, x, y, wheel } => {
                     self.route_pointer_wheel(id, x, y, wheel, now);
                 }
+                BackendEvent::Touch {
+                    id,
+                    touch_id,
+                    seat,
+                    serial,
+                    phase,
+                    x,
+                    y,
+                } => {
+                    self.route_touch(id, touch_id, seat, serial, phase, x, y, now);
+                }
                 BackendEvent::OutsidePointerPress => {
                     self.handle_outside_click();
                 }
                 BackendEvent::ParentMoved => {
                     self.dismiss_all(PopupDismissReason::ParentMoved);
+                }
+                BackendEvent::ParentMovedPopup { id } => {
+                    self.dismiss(id, PopupDismissReason::ParentMoved);
                 }
                 BackendEvent::ParentMinimized => {
                     let focused_ids: Vec<PopupId> = self
@@ -490,5 +505,14 @@ impl PopupHost {
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)] pub fn content_has_action_queue(&self) -> bool {
         self.actions.is_some()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)] pub fn content_motion_state(&self, id: PopupId) -> Option<super::PopupMotionState> {
+        self.entries
+            .get(&id)?
+            .content
+            .as_deref()
+            .map(super::content::PopupContent::motion_state)
     }
 }

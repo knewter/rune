@@ -160,5 +160,6 @@ Vulkan's are compiled anywhere, by `scripts/precompile-spv-shaders.sh`; run it w
 | 29 December 2026 | `ff968c9ec` | Candidate, 226 commits, no fork feature dropped. Upstream re-uploads an evicted image in the same frame when there is no budget; the fork's rule for an image under a budget stands beside it. Upstream may blur neighbouring glass in one batch on a phone, laid out around the fork's shared backdrop |
 | 30 December 2026 | `10a7c6727` | Candidate, 69 commits, no fork feature dropped. No built-in shader changed, so the compiled copies stand |
 | 31 December 2026 | `164382c54` | Candidate, 35 commits, no conflict and no fork feature dropped. Upstream's shadow shader changed, with its own compiled copies; the fork's glass copies stand beside them |
+| 31 December 2026, later | `02b3b376d` | Candidate, 27 commits, no fork feature dropped. Upstream moved embedded partial redraw to `embed_frame/damage.rs`; the fork's backdrop read of the drawable moved with it. No built-in shader changed |
 
 Each merge commit's message is its ledger.
