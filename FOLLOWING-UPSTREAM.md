@@ -63,6 +63,10 @@ scrolls, and cannot with them. Upstream turned them on everywhere on 23 December
 included, and took away the variable that turned them off. They stay off for WebGL2 too until they
 have been measured and looked at there.
 
+Since 30 December 2026 upstream's CPU painter does move last frame's pixels with spatial nodes
+(#13676, #13677, #13678). The rule above stands here until that has been measured on a slow phone
+and in a browser; `draws_spatial_nodes` (`runtime/cx/blur_policy.rs`) is the one place to change.
+
 ## Reading the element tree
 
 Since 23 December 2026 the nodes of `TreeState` lie in stable slots with gaps, not in tree order, and
@@ -155,5 +159,6 @@ Vulkan's are compiled anywhere, by `scripts/precompile-spv-shaders.sh`; run it w
 | 28 December 2026 | `e4a7f1e4c` | Candidate, 656 commits. Upstream now scrolls every viewport around a focused element, and rests focus on a modal's `autofocus` heading; the fork's own two are gone |
 | 29 December 2026 | `ff968c9ec` | Candidate, 226 commits, no fork feature dropped. Upstream re-uploads an evicted image in the same frame when there is no budget; the fork's rule for an image under a budget stands beside it. Upstream may blur neighbouring glass in one batch on a phone, laid out around the fork's shared backdrop |
 | 30 December 2026 | `10a7c6727` | Candidate, 69 commits, no fork feature dropped. No built-in shader changed, so the compiled copies stand |
+| 31 December 2026 | `164382c54` | Candidate, 35 commits, no conflict and no fork feature dropped. Upstream's shadow shader changed, with its own compiled copies; the fork's glass copies stand beside them |
 
 Each merge commit's message is its ledger.

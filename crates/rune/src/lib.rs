@@ -489,6 +489,8 @@ pub use growth::{GROWTH, StreamEdge, edge};
 #[cfg(feature = "full-runtime")]
 pub use haptics::{Haptic, HapticOutcome, ImpactStrength};
 #[cfg(feature = "full-runtime")]
+pub use image::AnimatedRgba;
+#[cfg(feature = "full-runtime")]
 pub use image::AnimationControl;
 #[cfg(feature = "full-runtime")]
 pub use image::BUDGET_HEAD_THRESHOLD;
@@ -504,6 +506,8 @@ pub use image::ColorInfo;
 pub use image::{CropRect, EncodeFormat};
 #[cfg(feature = "full-runtime")]
 pub use image::FrameRgba;
+#[cfg(feature = "full-runtime")]
+pub use image::FrameRgbaIter;
 #[cfg(feature = "full-runtime")]
 pub use image::GpuBudget;
 #[cfg(feature = "full-runtime")]
