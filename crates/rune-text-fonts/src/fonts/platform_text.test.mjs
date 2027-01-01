@@ -505,12 +505,12 @@ test('measureRun preserves decreasing short-word prefixes and tracks outIdx acro
         fontKerning: 'normal',
         measureText(t) {
             calls.push(t);
-            if (t === 'A') return { width: 10 };
-            if (t === 'AB') return { width: 8 };
+            if (t === '\u0915') return { width: 10 };
+            if (t === '\u0915\u094D') return { width: 8 };
             if (t.length === 80) return { width: 400 };
             if (t === '\u0628') return { width: 7 };
-            if (t === 'X') return { width: 12 };
-            if (t === 'XY') return { width: 9 };
+            if (t === '\u0916') return { width: 12 };
+            if (t === '\u0916\u094D') return { width: 9 };
             return { width: t.length * 5 };
         },
     };
@@ -523,8 +523,8 @@ test('measureRun preserves decreasing short-word prefixes and tracks outIdx acro
         });
 
         const longWord = '\u0628'.repeat(80);
-        const text = `AB ${longWord} XY`;
-        // Span 0: "AB" [0..2], count 2; Span 1: longWord [3..83], count 80; Span 2: "XY" [84..86], count 2.
+        const text = `\u0915\u094D ${longWord} \u0916\u094D`;
+        // Span 0: non-Latin [0..2], count 2; Span 1: longWord [3..83], count 80; Span 2: non-Latin [84..86], count 2.
         const spans = new Uint32Array([0, 2, 2, 3, 83, 80, 84, 86, 2]);
         const ends = new Uint32Array([
             1, 2,
@@ -778,6 +778,249 @@ test('rasterize and rasterizeBatch keep subpixel-AA monochrome text as alpha mas
             off += w * h * (color ? 4 : 1);
         }
         assert.equal(off, packed.length);
+    } finally {
+        _resetCanvasForTests();
+        if (origOffscreen) Object.defineProperty(globalThis, 'OffscreenCanvas', origOffscreen);
+        else delete globalThis.OffscreenCanvas;
+    }
+});
+
+test('HiDPI scale keeps logical CSS font, scales transform, and returns device-px widths and bounds', () => {
+    const origOffscreen = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
+    const transforms = [];
+    const clears = [];
+    const draws = [];
+    let curScale = 1;
+    let canvasW = 64;
+    let canvasH = 64;
+    let suspect = false;
+    const canvas = {
+        get width() { return canvasW; },
+        set width(v) { canvasW = v; curScale = 1; },
+        get height() { return canvasH; },
+        set height(v) { canvasH = v; curScale = 1; },
+    };
+    const ctx = {
+        canvas,
+        font: '',
+        direction: 'ltr',
+        lang: 'inherit',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        fontKerning: 'normal',
+        fillStyle: '',
+        setTransform(a, b, c, d, e, f) {
+            assert.deepEqual([b, c, e, f], [0, 0, 0, 0]);
+            assert.equal(a, d);
+            curScale = a;
+            transforms.push(a);
+        },
+        measureText(text) {
+            // Simulate optical sizing: 12px is wider per em than 24px (untransformed CSS px).
+            const perChar = this.font.includes(' 12px ') ? 6.0 : 10.5;
+            const width = text.length * perChar;
+            return {
+                width,
+                actualBoundingBoxLeft: 1,
+                actualBoundingBoxRight: width,
+                actualBoundingBoxAscent: 9,
+                actualBoundingBoxDescent: 3,
+            };
+        },
+        clearRect(x, y, w, h) {
+            clears.push({ x, y, w, h, scale: curScale });
+            draws.length = 0;
+        },
+        fillText(text, x, y) {
+            draws.push({ text, x, y, scale: curScale, font: this.font, fillStyle: this.fillStyle });
+        },
+        getImageData(_x, _y, w, h) {
+            const data = new Uint8ClampedArray(w * h * 4);
+            for (const d of draws) {
+                const px = Math.max(0, Math.min(w - 1, Math.floor(d.x * d.scale)));
+                const off = px * 4;
+                if (suspect) {
+                    data[off] = 255;
+                    data[off + 1] = 80;
+                    data[off + 2] = 0;
+                    data[off + 3] = 255;
+                } else {
+                    data[off] = 255;
+                    data[off + 1] = 255;
+                    data[off + 2] = 255;
+                    data[off + 3] = 200;
+                }
+            }
+            return { data };
+        },
+    };
+    try {
+        _resetCanvasForTests();
+        Object.defineProperty(globalThis, 'OffscreenCanvas', {
+            value: class MockOffscreen { getContext() { return ctx; } },
+            configurable: true,
+            writable: true,
+        });
+
+        const font12 = '440 12px system-ui, sans-serif';
+        // 1. measurePrefixes & measureRun at 2x keep 12px CSS font and return device px.
+        assert.deepEqual(
+            Array.from(measurePrefixes(font12, 'To', false, 'en', new Uint32Array([1, 2]), 2)),
+            [12, 24],
+        );
+        assert.equal(ctx.font, font12);
+        assert.equal(curScale, 2);
+
+        const short2x = measureRun(font12, 'Tools', false, 'en', new Uint32Array([0, 5, 5]), new Uint32Array([1, 2, 3, 4, 5]), 2);
+        assert.deepEqual(Array.from(short2x), [12, 24, 36, 48, 60]);
+
+        // Long-word (> 64) fallback also scales to exact device px at fractional 1.5x.
+        const longEnds = Uint32Array.from({ length: 70 }, (_, i) => i + 1);
+        const long15 = measureRun(font12, 'a'.repeat(70), false, 'en', new Uint32Array([0, 70, 70]), longEnds, 1.5);
+        assert.equal(long15[69], 70 * 6 * 1.5);
+        assert.equal(curScale, 1.5);
+
+        // 2. rasterize at 2x with canvas growth restores setTransform(2) and clears at identity.
+        clears.length = 0;
+        const wide = rasterize(font12, 'ABCDEF', false, 'en', 0.5, 2);
+        const wh = new DataView(wide.buffer);
+        // left = floor(0.5 - 2) - 1 = -3, right = ceil(0.5 + 72) + 1 = 74 => w = 77 (> 64, grows canvas).
+        // top = ceil(18) + 1 = 19, bottom = ceil(6) + 1 = 7 => h = 26.
+        assert.deepEqual([wh.getInt32(0, true), wh.getInt32(4, true), wh.getInt32(8, true), wh.getInt32(12, true)], [77, 26, -3, 19]);
+        assert.equal(clears[0].scale, 1);
+        assert.deepEqual([clears[0].w, clears[0].h], [77, 26]);
+        assert.equal(draws[0].scale, 2);
+        assert.equal(draws[0].font, font12);
+        assert.ok(Math.abs(draws[0].x * 2 - (0.5 - (-3))) < 1e-9);
+        assert.ok(Math.abs(draws[0].y * 2 - 19) < 1e-9);
+
+        // 3. rasterizeBatch at 2x with #000 colour-glyph probe scales both passes accurately.
+        suspect = true;
+        clears.length = 0;
+        const packed = rasterizeBatch(font12, false, 'en', 'AB', new Uint32Array([1, 2]), new Float64Array([0, 0.25]), 2);
+        const pv = new DataView(packed.buffer);
+        // Each glyph: left = floor(phase - 2) - 1 = -3, right = ceil(phase + 12) + 1 => 13 (phase 0) or 14 (phase 0.25).
+        assert.equal(pv.getInt32(0, true), 16);
+        assert.equal(pv.getInt32(4, true), 26);
+        assert.equal(pv.getInt32(16, true), 1);
+        assert.equal(clears.length, 2);
+        assert.ok(clears.every((cl) => cl.scale === 1));
+        assert.equal(draws.length, 2);
+        assert.ok(draws.every((d) => d.scale === 2 && d.fillStyle === '#000'));
+        assert.ok(Math.abs(draws[1].x * 2 - (16 + 0.25 - (-3))) < 1e-9);
+
+        // 4. Sub-1x (0.5x) clears full device rect at identity; returning to 1x resets transform to 1.
+        suspect = false;
+        clears.length = 0;
+        const half = rasterize(font12, 'A', false, 'en', 0, 0.5);
+        assert.ok(half.length > 20);
+        assert.equal(clears[0].scale, 1);
+        assert.equal(draws[0].scale, 0.5);
+
+        const back1x = measureRun(font12, 'A', false, 'en', new Uint32Array([0, 1, 1]), new Uint32Array([1]), 1);
+        assert.deepEqual(Array.from(back1x), [6]);
+        assert.equal(curScale, 1);
+        assert.equal(transforms[transforms.length - 1], 1);
+
+        // Invalid scales normalize to 1x.
+        for (const bad of [0, -2, Number.NaN, Number.POSITIVE_INFINITY]) {
+            assert.deepEqual(
+                Array.from(measureRun(font12, 'A', false, 'en', new Uint32Array([0, 1, 1]), new Uint32Array([1]), bad)),
+                [6],
+            );
+        }
+    } finally {
+        _resetCanvasForTests();
+        if (origOffscreen) Object.defineProperty(globalThis, 'OffscreenCanvas', origOffscreen);
+        else delete globalThis.OffscreenCanvas;
+    }
+});
+
+test('measureRun attributes LTR Latin pair kerning to the left glyph via suffix widths', () => {
+    const origOffscreen = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
+    const base = new Map([
+        ['T', 14.32], ['o', 13.2], ['l', 5.31], ['s', 10.0],
+        ['u', 12.0], ['r', 8.0], ['n', 12.0],
+        ['A', 10.0], ['V', 10.0], ['e', 11.0], ['\u0301', 0.0], [' ', 5.0],
+    ]);
+    const kern = new Map([
+        ['To', -2.97],
+        ['Tu', -2.5],
+        ['Te', -2.0],
+        ['AV', -2.0],
+        ['VA', -2.0],
+    ]);
+    const calls = [];
+    const ctx = {
+        canvas: { width: 64, height: 64 },
+        font: '',
+        direction: 'ltr',
+        lang: 'inherit',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        fontKerning: 'normal',
+        setTransform() {},
+        measureText(t) {
+            calls.push(t);
+            let w = 0;
+            for (let i = 0; i < t.length; i++) {
+                w += base.get(t[i]) ?? 10;
+                if (i + 1 < t.length) w += kern.get(t[i] + t[i + 1]) ?? 0;
+            }
+            return { width: w };
+        },
+    };
+    const assertClose = (actual, expected, label) => {
+        assert.equal(actual.length, expected.length, `${label}: length`);
+        for (let i = 0; i < expected.length; i++) {
+            assert.ok(Math.abs(actual[i] - expected[i]) < 1e-9, `${label}[${i}]: got ${actual[i]}, want ${expected[i]}`);
+        }
+    };
+    try {
+        _resetCanvasForTests();
+        Object.defineProperty(globalThis, 'OffscreenCanvas', {
+            value: class MockOffscreen { getContext() { return ctx; } },
+            configurable: true,
+            writable: true,
+        });
+
+        const font = '440 24px system-ui, sans-serif';
+        // "Tools": kerning between T and o (-2.97) lands on T (11.35), leaving both o's at 13.2.
+        const tools = measureRun(font, 'Tools', false, 'en', new Uint32Array([0, 5, 5]), new Uint32Array([1, 2, 3, 4, 5]));
+        assertClose(tools, [11.35, 24.55, 37.75, 43.06, 53.06], 'Tools');
+        assert.deepEqual(calls, ['Tools', 'ools', 'ols', 'ls', 's']);
+
+        // "Turns": kerning between T and u (-2.5) lands on T (11.82), not u.
+        calls.length = 0;
+        const turns = measureRun(font, 'Turns', false, 'en', new Uint32Array([0, 5, 5]), new Uint32Array([1, 2, 3, 4, 5]));
+        assertClose(turns, [11.82, 23.82, 31.82, 43.82, 53.82], 'Turns');
+        assert.equal(calls.length, 5);
+
+        // Consecutive kerned pairs ("AVA") + space + "Too" at 2x scale.
+        calls.length = 0;
+        const mixed = measureRun(
+            font,
+            'AVA Too',
+            false,
+            'en',
+            new Uint32Array([0, 3, 3, 3, 4, 1, 4, 7, 3]),
+            new Uint32Array([1, 2, 3, 1, 1, 2, 3]),
+            2,
+        );
+        assertClose(mixed, [16, 32, 52, 10, 22.7, 49.1, 75.5], 'AVA Too @ 2x');
+        assert.equal(calls.length, 7);
+
+        // Decomposed Latin grapheme cluster ("Te\u0301o") slices on UTF-16 grapheme boundaries.
+        calls.length = 0;
+        const accented = measureRun(font, 'Te\u0301o', false, 'en', new Uint32Array([0, 4, 3]), new Uint32Array([1, 3, 4]));
+        assertClose(accented, [12.32, 23.32, 36.52], 'Te\\u0301o');
+        assert.deepEqual(calls, ['Te\u0301o', 'e\u0301o', 'o']);
+
+        // RTL runs keep the prefix-measurement path.
+        calls.length = 0;
+        const rtlOut = measureRun(font, 'Too', true, 'en', new Uint32Array([0, 3, 3]), new Uint32Array([1, 2, 3]));
+        assertClose(rtlOut, [14.32, 24.55, 37.75], 'RTL Too');
+        assert.deepEqual(calls, ['T', 'To', 'Too']);
     } finally {
         _resetCanvasForTests();
         if (origOffscreen) Object.defineProperty(globalThis, 'OffscreenCanvas', origOffscreen);

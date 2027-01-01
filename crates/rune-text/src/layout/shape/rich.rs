@@ -148,6 +148,7 @@ pub(super) struct BuildCtx<'a, 'b> {
     pub(super) span_ls: &'a SpanLetterSpacings,
     pub(super) scratch: &'a ShapeScratch,
     pub(super) scale: f32,
+    pub(super) platform_scale: f32,
     pub(super) max_width: Option<f32>,
     pub(super) align: Alignment,
     pub(super) indented: bool,
@@ -303,9 +304,11 @@ pub(super) fn run_build_pass(
             &ctx.scratch.resolved_styles.families, emoji_routed, sys.preferred_emoji,
             ctx.selected_emoji_sans, ctx.selected_emoji_mono,
             || {
-                sys.engine_scratch.shape_analyzed_paragraph_with_recycled(
-                    ctx.text, &default_span, override_spans, engine_boxes, true, sys.fonts, recycled,
-                )
+                crate::fonts::web_fallback::with_platform_scale(ctx.platform_scale, || {
+                    sys.engine_scratch.shape_analyzed_paragraph_with_recycled(
+                        ctx.text, &default_span, override_spans, engine_boxes, true, sys.fonts, recycled,
+                    )
+                })
             },
         );
         if !ctx.spec.font_synthesis.is_all()
