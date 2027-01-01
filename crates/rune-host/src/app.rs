@@ -67,8 +67,9 @@ pub use app_args::{
 pub use chrome_spec::Chrome;
 pub use observability::StallReport;
 pub use crash::{
-    CrashFrame, CrashKind, CrashReport, MAX_CRASH_REPORTS, take_crash_reports,
-    take_crash_reports_in,
+    CrashFrame, CrashKind, CrashReport, MAX_CRASH_REPORTS, PendingCrashReport,
+    acknowledge_crash_report, acknowledge_crash_report_in, peek_crash_reports,
+    peek_crash_reports_in, take_crash_reports, take_crash_reports_in,
 };
 pub use frame_sink::{
     CaptureEncode, CapturedFrame, CapturedGpuFrame, FnFrameSink, FrameSink, GpuFrameRequest,
@@ -293,6 +294,8 @@ pub struct App<S: 'static> {
     #[doc(hidden)] pub present_mode: Option<rune_gpu::PresentMode>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub retain_large_damage: bool,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[doc(hidden)] pub layer_cache_budget: Option<u64>,
     #[doc(hidden)] pub gpu: Option<crate::render::Gpu>,
     #[doc(hidden)] pub compositor: Option<Box<dyn crate::compose::Compositor<S>>>,
     #[doc(hidden)] pub window_options: crate::WindowOptions,
@@ -462,6 +465,7 @@ impl<S: 'static> App<S> {
             vsync: true,
             present_mode: None,
             retain_large_damage: false,
+            layer_cache_budget: None,
             gpu: None,
             compositor: None,
             window_options: crate::WindowOptions::default(),

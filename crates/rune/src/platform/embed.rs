@@ -143,6 +143,7 @@ struct LayerHostCore {
     wide_color_depth: crate::WideColorDepth,
     frame_latency: Option<u32>,
     #[cfg_attr(not(any(target_os = "android", target_vendor = "apple")), allow(dead_code))] requested_features: rune_gpu::Features,
+    #[cfg(any(target_os = "android", target_vendor = "apple"))] explicit_gpu: bool,
     surface_health: EmbedSurfaceHealth,
     #[cfg(target_os = "android")]
     has_presented: bool,
@@ -254,6 +255,7 @@ impl LayerHostCore {
             wide_color_depth,
             frame_latency,
             requested_features,
+            #[cfg(any(target_os = "android", target_vendor = "apple"))] explicit_gpu: false,
             surface_health: EmbedSurfaceHealth::default(),
             #[cfg(target_os = "android")]
             has_presented: false,

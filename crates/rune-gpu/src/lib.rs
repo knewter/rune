@@ -176,7 +176,7 @@ pub use vulkan::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, T
 pub use vulkan::exports::*;
 #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "test-gpu-noop"))]
 pub use vulkan::exports::{
-    ExternalBarrierOp, ExternalQueueFamily, VkCreateInstanceError, VkExternalSignal, VkExternalWait,
+    ExternalBarrierOp, ExternalQueueFamily, VkAdoptDeviceDesc, VkAdoptInstanceDesc, VkCreateInstanceError, VkExternalSignal, VkExternalWait,
     VkFragmentDensityMap, VkFragmentDensityMapDesc, VkSubmitError, VkYcbcrConversionDesc, VkYcbcrSampler,
 };
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "webgl")))]
@@ -605,11 +605,8 @@ use rune_objc::AnyObject;
 /// Creates a `wgpu::Surface<'static>` targeting a live `CALayer` / `CAMetalLayer` pointer on
 /// `instance`.
 ///
-/// Uses Rune's native Metal backend directly when `instance` is a native Metal instance (so lean
-/// Apple builds without `wgpu-metal-fallback` never need `wgpu/metal`'s
-/// `SurfaceTargetUnsafe::CoreAnimationLayer` variant), and falls back to
-/// `SurfaceTargetUnsafe::CoreAnimationLayer` for wgpu Metal instances when
-/// `wgpu-metal-fallback` is enabled.
+/// Uses Rune's native Metal backend directly when `metal-backend` is enabled (and `test-gpu-noop`
+/// is off); otherwise returns an error because Rune no longer ships a `wgpu` Metal fallback.
 ///
 /// # Safety
 ///

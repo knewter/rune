@@ -22,7 +22,7 @@ fn fold_single_op_opacity(out: &mut Shape, idx: usize, factor: f32) -> bool {
         | Op::FillCompoundGradient { gradient, .. }
         | Op::FillAreaGradient { gradient, .. }
         | Op::RectGradient { gradient, .. } => Some(*gradient),
-        Op::BeginGroup { .. } | Op::EndGroup => return false,
+        Op::BeginGroup { .. } | Op::BeginLayer { .. } | Op::FillLayer { .. } | Op::EndGroup | Op::PushClipRect(_) | Op::PopClipRect => return false,
         _ => None,
     };
     if let Some(gid) = grad_idx {
@@ -48,13 +48,18 @@ fn fold_single_op_opacity(out: &mut Shape, idx: usize, factor: f32) -> bool {
         Op::StrokeStyled(s) => s.color.a *= factor,
         Op::RectCorners(rc) => rc.color.a *= factor,
         Op::Tris(t) => t.colors.iter_mut().for_each(|c| c.a *= factor),
+        Op::Image(img) => img.opacity *= factor,
         Op::Hidden => {}
         Op::FillGradient { .. }
         | Op::FillCompoundGradient { .. }
         | Op::FillAreaGradient { .. }
         | Op::RectGradient { .. }
         | Op::BeginGroup { .. }
-        | Op::EndGroup => unreachable!(),
+        | Op::BeginLayer { .. }
+        | Op::FillLayer { .. }
+        | Op::EndGroup
+        | Op::PushClipRect(_)
+        | Op::PopClipRect => unreachable!(),
     }
     true
 }
@@ -122,6 +127,78 @@ pub(super) fn rounded_rect_points_into(rect: [f32; 4], radii: [f32; 4], out: &mu
     {
         out.pop();
     }
+}
+
+/// Expands a stroke in local coordinates (scaled up by `max_scale` when `> 1` so round caps/joins
+/// on small scaled-up shapes stay smooth), transforms the resulting `NonZero` contours into world
+/// space, and emits them as a solid or gradient fill. Used for anisotropic transforms and gradient
+/// strokes.
+#[allow(clippy::too_many_arguments)]
+fn emit_expanded_stroke_as_fill(
+    sink: &mut ShapeSink<'_>,
+    path: &Path,
+    width: f32,
+    style: &StrokeStyle,
+    paint: ResolvedPaint,
+    scale_width: bool,
+    world_transform: Affine2,
+) {
+    let det = world_transform.determinant();
+    if !det.is_finite() || det.abs() <= 1e-12 {
+        return;
+    }
+    let clipped = sink.has_active_clip();
+    let mut contours = CollectedContours::Empty;
+    if scale_width {
+        let up = world_transform.max_scale().clamp(1.0, 64.0);
+        let use_up = up > 1.05;
+        let (eff_w, scaled_style, to_world) = if use_up {
+            (width * up, style.scaled(up), world_transform.concat(Affine2::uniform_scale(1.0 / up)))
+        } else {
+            (width, style.clone(), world_transform)
+        };
+        let xform = (!to_world.is_identity()).then_some(to_world);
+        for sub in &path.subpaths {
+            if sub.points.len() < 2 {
+                continue;
+            }
+            let rings = if use_up {
+                let pts: Vec<[f32; 2]> = sub.points.iter().map(|&[x, y]| [x * up, y * up]).collect();
+                rune_shape::expand_stroke_contours(&pts, sub.closed, eff_w, &scaled_style)
+            } else {
+                rune_shape::expand_stroke_contours(&sub.points, sub.closed, eff_w, &scaled_style)
+            };
+            for ring in rings {
+                if ring.len() < 3 {
+                    continue;
+                }
+                if clipped {
+                    sink.clip_polygon_into(&ring, xform, &mut contours);
+                } else {
+                    contours.push(transform_points(&ring, xform));
+                }
+            }
+        }
+    } else {
+        let xform = (!world_transform.is_identity()).then_some(world_transform);
+        for sub in &path.subpaths {
+            if sub.points.len() < 2 {
+                continue;
+            }
+            let pts = transform_points(&sub.points, xform);
+            for ring in rune_shape::expand_stroke_contours(&pts, sub.closed, width, style) {
+                if ring.len() < 3 {
+                    continue;
+                }
+                if clipped {
+                    sink.clip_polygon_into(&ring, None, &mut contours);
+                } else {
+                    contours.push(ring);
+                }
+            }
+        }
+    }
+    sink.emit_contours(contours, FillRule::NonZero, true, paint, world_transform);
 }
 
 impl VectorSink for ShapeSink<'_> {
@@ -266,6 +343,9 @@ impl VectorSink for ShapeSink<'_> {
             && !self.has_active_clip()
             && anti_alias
             && world_transform.is_axis_aligned_positive()
+            && (radii == [0.0; 4]
+                || (world_transform.0[0] - world_transform.0[3]).abs()
+                    <= 1e-4 * world_transform.0[0].max(world_transform.0[3]))
         {
             self.fill_rect(rect, radii, anti_alias, paint, world_transform, raw_opacity);
             return;
@@ -331,7 +411,10 @@ impl VectorSink for ShapeSink<'_> {
             return;
         }
         let clean_radii = radii.map(|r| if r.is_finite() { r.max(0.0) } else { 0.0 });
-        if !self.has_active_clip() && anti_alias && world_transform.is_axis_aligned_positive() {
+        let uniform_or_sharp = clean_radii == [0.0; 4]
+            || (world_transform.0[0] - world_transform.0[3]).abs()
+                <= 1e-4 * world_transform.0[0].max(world_transform.0[3]);
+        if !self.has_active_clip() && anti_alias && world_transform.is_axis_aligned_positive() && uniform_or_sharp {
             let [sx, _, _, sy, tx, ty] = world_transform.0;
             let [x, y, w, h] = rect;
             let world_rect = [x * sx + tx, y * sy + ty, w * sx, h * sy];
@@ -422,11 +505,17 @@ impl VectorSink for ShapeSink<'_> {
         if eff_alpha <= ALPHA_EPS {
             return;
         }
+        let eff_color = Color { a: eff_alpha, ..color };
+        if scale_width && !world_transform.is_isotropic() {
+            let join = if cap == LineCap::Round { LineJoin::Round } else { LineJoin::Bevel };
+            let style = StrokeStyle::new().with_cap(cap).with_join(join);
+            emit_expanded_stroke_as_fill(self, path, width, &style, ResolvedPaint::Solid(eff_color), true, world_transform);
+            return;
+        }
         let eff_width = if scale_width { width * world_transform.stroke_scale() } else { width };
         if !eff_width.is_finite() || eff_width <= 0.0 {
             return;
         }
-        let eff_color = Color { a: eff_alpha, ..color };
         let transform = (!world_transform.is_identity()).then_some(world_transform);
         let clipped = self.has_active_clip();
         for sub in &path.subpaths {
@@ -474,8 +563,14 @@ impl VectorSink for ShapeSink<'_> {
         world_transform: Affine2,
         opacity: f32,
     ) {
-        let needs_styled =
-            style.cap() == LineCap::Square || style.join() != LineJoin::Round || style.is_dashed();
+        let butt_round_joint = style.cap() == LineCap::Butt
+            && style.join() == LineJoin::Round
+            && path.subpaths.iter().any(|s| s.closed || s.points.len() > 2);
+        let needs_styled = style.cap() == LineCap::Square
+            || style.join() != LineJoin::Round
+            || style.is_dashed()
+            || style.is_overlap_free()
+            || butt_round_joint;
         if !needs_styled {
             self.stroke_path(path, width, style.cap(), color, scale_width, world_transform, opacity);
             return;
@@ -492,16 +587,21 @@ impl VectorSink for ShapeSink<'_> {
         if eff_alpha <= ALPHA_EPS {
             return;
         }
+        let eff_color = Color { a: eff_alpha, ..color };
+        if scale_width && !world_transform.is_isotropic() {
+            emit_expanded_stroke_as_fill(self, path, width, style, ResolvedPaint::Solid(eff_color), true, world_transform);
+            return;
+        }
         let scale = if scale_width { world_transform.stroke_scale() } else { 1.0 };
         let eff_width = width * scale;
         if !eff_width.is_finite() || eff_width <= 0.0 {
             return;
         }
-        let eff_color = Color { a: eff_alpha, ..color };
         let mut scaled_style = StrokeStyle::new()
             .with_cap(style.cap())
             .with_join(style.join())
-            .with_miter_limit(style.miter_limit());
+            .with_miter_limit(style.miter_limit())
+            .with_overlap_free(style.is_overlap_free());
         if style.is_dashed() {
             let scaled_dashes: Vec<f32> = style.dash_array().iter().map(|&d| d * scale).collect();
             scaled_style = scaled_style
@@ -543,5 +643,70 @@ impl VectorSink for ShapeSink<'_> {
                 })));
             }
         }
+    }
+
+    fn stroke_path_gradient(
+        &mut self,
+        path: &Path,
+        width: f32,
+        style: &StrokeStyle,
+        gradient: &rune_shape::Gradient,
+        scale_width: bool,
+        world_transform: Affine2,
+        opacity: f32,
+    ) {
+        let opacity = self.local_opacity(opacity);
+        if opacity <= ALPHA_EPS || !world_transform.is_finite() || !width.is_finite() || width <= 0.0 || gradient.is_empty() {
+            return;
+        }
+        let paint = ResolvedPaint::Gradient(gradient.with_alpha(opacity));
+        if paint.is_invisible() {
+            return;
+        }
+        emit_expanded_stroke_as_fill(self, path, width, style, paint, scale_width, world_transform);
+    }
+
+    fn begin_layer(&mut self, opacity: f32, blend: rune_core::BlendMode, blur: f32, isolated: bool) {
+        let local = clamp_alpha(opacity);
+        let op_start = self.out.ops.len();
+        self.out.ops.push(Op::BeginLayer { opacity: local, blend, blur, isolated });
+        let (accum, isolated_accum) = if blend.is_normal() {
+            self.scratch.scratch.groups.last().map_or((1.0, 1.0), |g| (g.accum, g.isolated_accum))
+        } else {
+            // Mask/matte/overlay layers are evaluated with fresh unit parent opacity.
+            (1.0, 1.0)
+        };
+        self.scratch.scratch.groups.push(GroupFrame { accum, isolated_accum, local, op_start, isolated: true });
+    }
+
+    fn end_layer(&mut self) {
+        if self.scratch.scratch.groups.pop().is_some() {
+            self.out.ops.push(Op::EndGroup);
+        }
+    }
+
+    fn fill_layer(&mut self, color: Color, blend: rune_core::BlendMode) {
+        self.out.ops.push(Op::FillLayer { color, blend });
+    }
+
+    fn push_clip_rect(&mut self, edges: [f32; 4]) {
+        self.out.ops.push(Op::PushClipRect(edges));
+    }
+
+    fn pop_clip_rect(&mut self) {
+        self.out.ops.push(Op::PopClipRect);
+    }
+
+    fn draw_image(&mut self, bytes: &std::sync::Arc<[u8]>, size: [f32; 2], world_transform: Affine2, opacity: f32) {
+        let opacity = self.local_opacity(opacity);
+        if opacity <= ALPHA_EPS || bytes.is_empty() || !world_transform.is_finite() {
+            return;
+        }
+        self.out.ops.push(Op::Image(Box::new(rune_shape::ImageOp {
+            bytes: std::sync::Arc::clone(bytes),
+            size,
+            transform: world_transform.0,
+            opacity,
+        })));
     }
 }

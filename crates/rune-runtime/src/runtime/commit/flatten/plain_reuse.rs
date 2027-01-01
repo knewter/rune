@@ -254,13 +254,14 @@ pub fn is_plain_virtual_container(el: &El) -> bool {
         && r.lang.is_none()
         && r.text_wrap.is_none()
         && r.font_synthesis.is_none()
+        && r.calibrate_baseline.is_none()
         && !r.width_leads
         && !r.instant_entrances
         && !r.mount_whole
         && !r.modal_exempt
         && !r.contents
         && r.option_as_alt == crate::el::OptionAsAlt::None
-        && r.ime_purpose == crate::ImePurpose::Normal
+        && r.ime_purpose == crate::ImePurpose::Normal && !r.private_input
         && r.window_drag_cold == crate::el::WindowDrag::None
         && r.transition_motion.is_none()
         && r.transition_opacity_motion.is_none()
@@ -415,6 +416,7 @@ pub(super) struct MatchedPlainRoot {
         && parent_node.hover_within_idx != types::NodeTables::OVERFLOW
         && parent_node.lang_idx != types::NodeTables::OVERFLOW
         && parent_node.font_synthesis().is_all()
+        && !parent_node.calibrate_baseline()
 }
 
 /// Whether `parent_node` permits coalescing contiguous keyed plain siblings (non-growth,

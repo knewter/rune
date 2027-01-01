@@ -48,6 +48,7 @@ use super::{PendingFrameWait, PopupHost, PresentOutcome};
     pub(super) autofocus_applied: bool,
     pub(super) clipboard: crate::clipboard::Client,
     pub(super) a11y: super::a11y::PopupA11y,
+    pub(super) drop_target: super::drop_target::PopupDropState,
 }
 
 impl PopupContent {
@@ -109,6 +110,7 @@ impl PopupContent {
             autofocus_applied: false,
             clipboard: crate::clipboard::Client::default(),
             a11y: super::a11y::PopupA11y::default(),
+            drop_target: super::drop_target::PopupDropState::default(),
         }
     }
 
@@ -198,6 +200,7 @@ impl PopupContent {
         if self.inner.is_shared() {
             return;
         }
+        self.sync_idle_clock(now);
         let scale = sanitize_scale_factor(scale_factor);
         let env_changed = self.last_rect != Some(rect)
             || (self.last_scale - scale).abs() > f32::EPSILON
@@ -256,6 +259,9 @@ impl PopupContent {
             self.inner.sync_context_rect_scale(rect, scale);
         }
         let before = self.inner.paint_count();
+        if matches!(self.motion, PopupMotionState::Idle) {
+            self.sync_idle_clock(now);
+        }
         let gap = self.motion.gap_for_frame(now);
         let _ = self.inner.frame_after_gap(gap);
         let _ = self.apply_initial_autofocus();
@@ -312,6 +318,9 @@ impl PopupContent {
         }
         let mut stepped = false;
         if needs_frame {
+            if matches!(self.motion, PopupMotionState::Idle) {
+                self.sync_idle_clock(now);
+            }
             let gap = self.motion.gap_for_frame(now);
             let _ = self.inner.frame_after_gap(gap);
             stepped = true;
@@ -333,8 +342,8 @@ impl PopupContent {
     }
 
     /// Advances the child runtime's logical clock to `now` while quiescent (`Idle` or `Waiting`)
-    /// so gesture velocity trackers (such as phased trackpad flings) measure real elapsed time
-    /// between input events without jumping freshly started animations across idle time.
+    /// so input timestamps (multi-click runs, hover delays, and gesture velocity trackers) measure
+    /// real elapsed time without jumping freshly started animations across idle time.
     #[doc(hidden)] pub fn sync_idle_clock(&mut self, now: Instant) {
         match &mut self.motion {
             PopupMotionState::Idle => {
@@ -421,9 +430,11 @@ impl PopupContent {
         self.clipboard.connect(wake);
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn use_memory_clipboard(&mut self, clipboard: &crate::clipboard::MemoryClipboard) {
+        #[cfg(any(not(target_arch = "wasm32"), test, feature = "test-hooks"))]
         self.clipboard.use_memory(clipboard);
+        #[cfg(all(target_arch = "wasm32", not(any(test, feature = "test-hooks"))))]
+        self.inner.core_mut().use_clipboard(clipboard);
     }
 
     #[cfg(any(test, feature = "test-hooks"))]

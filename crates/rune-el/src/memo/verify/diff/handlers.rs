@@ -207,6 +207,7 @@ use super::{MemoDiff, diff, field_dbg, field_opt_changed, field_opt_dbg, opt_f32
         || ia.autofill != ib.autofill
         || ia.autocapitalize != ib.autocapitalize
         || ia.autocorrect != ib.autocorrect
+        || ia.private_input != ib.private_input
         || ia.writing_tools != ib.writing_tools
         || ia.adaptive_glyph.is_some() != ib.adaptive_glyph.is_some()
     {
@@ -393,6 +394,7 @@ fn diff_handlers_rare(
         on_scroll_end_tx,
         selection_copy,
         selection_copy_html,
+        selection_drag_image,
         virtual_document_copy,
         on_selection_change,
         local_only,
@@ -640,6 +642,7 @@ fn diff_handlers_rare(
         && a.on_scroll_end_tx.is_some() == on_scroll_end_tx.is_some()
         && a.selection_copy.is_some() == selection_copy.is_some()
         && a.selection_copy_html.is_some() == selection_copy_html.is_some()
+        && a.selection_drag_image.is_some() == selection_drag_image.is_some()
         && a.on_selection_change.is_some() == on_selection_change.is_some();
     if !same_presence {
         return Some(diff(path, "handler presence", None));

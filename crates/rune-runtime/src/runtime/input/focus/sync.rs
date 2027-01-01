@@ -4,6 +4,8 @@ use std::ops::ControlFlow;
 
 use super::*;
 
+mod keep;
+
 /// Returns whether any live, present node in `tree` has `n.path == path` and satisfies `pred(j, n)`.
 #[inline(always)]
 fn any_present_node_at_path(tree: &types::TreeState, path: &str, mut pred: impl FnMut(usize, &Node) -> bool) -> bool {
@@ -220,6 +222,7 @@ impl RuntimeCore {
                 &self.tree, &new_inputs, &self.commit.virtual_inputs,
             );
         }
+        let asked_for_shared = self.capture_shared_focus_ask(asked.as_ref());
         let (restore, restore_suppressed, entered, asked, return_suppressed, virtual_picked) = {
             let old_view = self.tree.old_tree_view(&old_scratch, undo);
             let old_geom = self.tree.prev_geom(&self.commit.layout);
@@ -238,14 +241,19 @@ impl RuntimeCore {
                 .and_then(|pending| self.resolve_pending_virtual_focus(new_geom, pending));
             (restore, restore_suppressed, entered, asked, return_suppressed, virtual_picked)
         };
+        self.finish_shared_focus_ask(asked_for_shared, asked.is_some() || return_suppressed);
         if virtual_picked.is_some() { self.kbd.pending_virtual_focus = None; }
         let drop_return = (restore.is_none() && restore_suppressed) || (asked.is_none() && return_suppressed);
         let keep_focus = !blurred && !drop_return;
+        let live_focused_slot = if keep_focus && !new_inputs.is_empty() && self.kbd.focus.path().is_some() {
+            let old_view = (!revalidating).then(|| self.tree.old_tree_view(&old_scratch, undo));
+            self.focused_input_live_slot(app, old_view.as_ref(), summary_ready)
+        } else { None };
         let (has_newly_requested, keep_pending_step, next_with_select) = {
             let old_view = self.tree.old_tree_view(&old_scratch, undo);
             let old_geom = self.tree.prev_geom(&self.commit.layout);
             let new_geom = self.tree.geom(&self.commit.layout);
-            let input_focused = self.kbd.focus.path().is_some_and(|p| self.is_input_focused(p));
+            let input_focused = self.kbd.focus.path().is_some_and(|p| self.is_input_focused(p, live_focused_slot));
             // A newly requested text field wins; a focused control otherwise retains focus. Nothing
             // inside an `El::inert` subtree or disabled by `El::disabled` takes or keeps it.
             let mut first_newly_requested: Option<&str> = None;
@@ -278,7 +286,7 @@ impl RuntimeCore {
                 };
                 let Some(nr_inp) = input_of(nr) else { return true };
                 let same_as = |p: &str| input_of(p).is_some_and(|b| nr_inp.edit.same_model(&b.edit));
-                let kept = self.kbd.focus.path().filter(|&p| keep_focus && input_focused && self.can_keep_focus_path(new_geom, p));
+                let kept = self.kbd.focus.path().filter(|&p| keep_focus && input_focused && self.can_keep_focus_path(new_geom, p, live_focused_slot));
                 !asked.as_ref().is_some_and(|(ap, ..)| same_as(ap.as_str())) && !kept.is_some_and(same_as)
             });
             let has_newly_requested = newly_requested_win.is_some();
@@ -296,7 +304,7 @@ impl RuntimeCore {
                 .or_else(|| virtual_picked.as_ref().map(|(p, _, _)| (p.clone(), true)))
                 .or_else(|| restore.as_ref().map(|(p, _, ring)| (p.clone(), kbd_active && *ring)))
                 .or_else(|| entered.clone().map(|p| (p, true)))
-                .or_else(|| keep_focus.then(|| self.kbd.focus.owned().filter(|p| self.can_keep_focus_path(new_geom, p))).flatten().map(|p| (p, false)))
+                .or_else(|| keep_focus.then(|| self.kbd.focus.owned().filter(|p| self.can_keep_focus_path(new_geom, p, live_focused_slot))).flatten().map(|p| (p, false)))
                 .or_else(|| keep_focus.then(|| first_requested.or_else(|| has_virtual_inputs.then(|| self.min_virtual_focus_request(None)).flatten()).map(|p| (p.to_owned(), false))).flatten())
                 .or_else(|| (keep_focus && !no_focus_rescue && step_in.is_none() && !keep_pending_step && self.kbd.pending_virtual_focus.is_none()).then(|| self.resolve_focus_rescue(&old_view, new_geom, old_geom, kbd_active)).flatten());
             (has_newly_requested, keep_pending_step, next_with_select)
@@ -322,7 +330,7 @@ impl RuntimeCore {
         if !keep_pending_step {
             self.kbd.pending_focus_step = if !has_newly_requested && let Some(step) = step_in {
                 Some(self.build_pending_focus_step(step, next.is_none().then(|| old_path.clone()).flatten()))
-            } else { None };
+            } else { if step_in.is_some() { self.finish_shared_focus_step("", false, false, true); } None };
         }
         let old_link = self.edit.link_focus();
         let moved = old_path.as_deref() != next.as_deref();
@@ -552,7 +560,7 @@ impl RuntimeCore {
     /// Resolves programmatic `Tx::focus`: first shown element with `key`, or its first focusable
     /// child, else a shown text's `Link` with that id.
     #[cold] #[inline(never)]
-    pub(super) fn resolve_asked_focus(
+    pub(crate) fn resolve_asked_focus(
         &self, new_geom: types::NodeGeom<'_>,
         req: (Option<String>, String, bool, crate::el::FocusAsk), return_suppressed: &mut bool,
     ) -> Option<(String, Option<usize>, bool, crate::el::FocusAsk)> {
@@ -606,15 +614,6 @@ impl RuntimeCore {
         picked.map(|j| { let jn = self.tree.node(j); (jn.path.to_string(), first_link_in(jn), pending.ring) })
     }
 
-    #[inline(never)]
-    fn is_input_focused(&self, p: &str) -> bool {
-        any_present_node_at_path(&self.tree, p, |j, n| {
-            self.locally_focusable(n)
-                && n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.input.as_deref()).is_some_and(|i| i.access.is_none() || i.edit.focused)
-                && !n.inert() && !ancestor_disabled_tree(&self.tree, j)
-        }) || self.commit.virtual_inputs.get(p).is_some_and(|i| i.edit.focused)
-    }
-
     #[cold] #[inline(never)]
     fn was_input_focused(&self, old_view: &types::OldTreeView<'_>, edit: &crate::edit::TextEdit, path: &str, summary_ready: bool, input_focused: bool) -> bool {
         let matches_old = |old: &Node| {
@@ -644,20 +643,6 @@ impl RuntimeCore {
             })
             .map(|(p, _)| p.as_str())
             .min()
-    }
-
-    #[inline(never)]
-    fn can_keep_focus_path(&self, new_geom: types::NodeGeom<'_>, p: &str) -> bool {
-        any_present_node_at_path(&self.tree, p, |j, n| {
-            (self.locally_focusable(n)
-                || (!n.focus.disabled && !n.hidden()
-                    && n.handlers.get().is_some_and(|h| h.modal.is_some())
-                    && self.kbd.modal_holds(p)))
-                && n.input.as_ref().is_none_or(|inp| inp.access.is_none() || inp.edit.focused)
-                && (node_sized_tree(&self.tree, new_geom, j) || n.input.is_some())
-                && node_visible_tree(&self.tree, j) && !ancestor_disabled_tree(&self.tree, j)
-        }) || self.commit.virtual_inputs.get(p).is_some_and(|i| i.edit.focused)
-            || self.virtual_focus_can_keep_in(new_geom, p)
     }
 
     #[cold] #[inline(never)]

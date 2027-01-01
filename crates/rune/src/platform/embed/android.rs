@@ -55,7 +55,9 @@ impl LayerHostCore {
         transparent: bool,
         frame_latency: Option<u32>,
         features: rune_gpu::Features,
+        initial_gpu: Option<std::sync::Arc<crate::render::Gpu>>,
     ) -> Result<(Box<Self>, (f32, f32), f32, Instant), EmbedError> {
+        let explicit_gpu = initial_gpu.is_some();
         let mut last_embed_err: Option<EmbedError> = None;
         // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*` outliving this surface until detached.
         let acquired = unsafe {
@@ -63,6 +65,7 @@ impl LayerHostCore {
                 native_window,
                 transparent,
                 features,
+                initial_gpu,
                 |gpu, surface| {
                     match Self::configure_embed_surface(
                         gpu,
@@ -105,6 +108,7 @@ impl LayerHostCore {
             frame_latency,
             features,
         )?;
+        core.explicit_gpu = explicit_gpu;
         core.window = native_window as usize;
         Ok((core, size, scale, now))
     }
@@ -139,6 +143,7 @@ impl LayerHostCore {
         let acquired = unsafe {
             crate::platform::android::prewarm::reattach_gpu_and_surface_configured(
                 &self.gpu,
+                self.explicit_gpu,
                 self.has_presented,
                 native_window,
                 transparent,
@@ -280,6 +285,7 @@ impl<S: 'static> LayerHost<S> {
         let wide_color_blend = app.wide_color_blend;
         let wide_color_depth = app.wide_color_depth;
         let color_scheme = app.color_scheme;
+        let initial_gpu = app.gpu.take().map(std::sync::Arc::new);
         let compositor = app.compositor.take();
         let features = compositor.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features());
         let observability = app.observability.take();
@@ -295,6 +301,7 @@ impl<S: 'static> LayerHost<S> {
                 transparent,
                 frame_latency,
                 features,
+                initial_gpu,
             )
         }?;
         let (spec, state, _shared, runtime_config) = app.into_parts(None);
@@ -343,6 +350,7 @@ impl<S: 'static> LayerHost<S> {
                 false,
                 None,
                 rune_gpu::Features::empty(),
+                None,
             )
         }
         .map_err(String::from)?;
@@ -393,6 +401,7 @@ impl<S: 'static> LayerHost<S> {
                 false,
                 None,
                 rune_gpu::Features::empty(),
+                None,
             )
         }
         .map_err(String::from)?;

@@ -245,6 +245,8 @@ pub mod runtime {
             mod modal_index_tests;
             #[path = "input/focus/ring_tests.rs"]
             mod ring_tests;
+            #[path = "input/focus/stale_press_focus_tests.rs"]
+            mod stale_press_focus_tests;
             #[path = "input/focus/step_in_tests.rs"]
             mod step_in_tests;
             #[path = "input/focus/tab_always_tests.rs"]
@@ -268,6 +270,10 @@ pub mod runtime {
                 use super::*;
                 #[allow(unused_imports)]
                 pub use rune_runtime::runtime::input::focus::sync::*;
+                #[path = "input/focus/gain_on_edit_focus_tests.rs"]
+                mod gain_on_edit_focus_tests;
+                #[path = "input/focus/reused_region_focus_tests.rs"]
+                mod reused_region_focus_tests;
                 #[path = "input/focus/settle_focus_tests.rs"]
                 mod settle_focus_tests;
             }

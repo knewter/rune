@@ -191,6 +191,10 @@ impl PopupBackend for UnixDesktopBackend {
         self.active.as_mut().set_buffer_scale(id, scale_factor)
     }
 
+    fn compositor_manages_grab_dismiss(&self) -> bool {
+        self.active.as_ref().compositor_manages_grab_dismiss()
+    }
+
     fn is_frame_pending(&self, id: PopupId) -> bool {
         self.active.as_ref().is_frame_pending(id)
     }
@@ -209,6 +213,27 @@ impl PopupBackend for UnixDesktopBackend {
         wake: crate::Waker,
     ) -> Option<crate::a11y_host::Adapter> {
         crate::a11y_host::Adapter::windowless(wake)
+    }
+
+    fn set_drop_interest(
+        &mut self,
+        id: PopupId,
+        interest: super::backend::PopupDropInterest,
+        wake: Option<crate::Waker>,
+    ) {
+        self.active.as_mut().set_drop_interest(id, interest, wake);
+    }
+
+    fn set_drop_feedback(&mut self, id: PopupId, feedback: Option<&crate::el::DropFeedback>) {
+        self.active.as_mut().set_drop_feedback(id, feedback);
+    }
+
+    fn finish_drop(
+        &mut self,
+        id: PopupId,
+        action: Option<rune_transfer::drag_out::DragOperation>,
+    ) {
+        self.active.as_mut().finish_drop(id, action);
     }
 
     fn destroy(&mut self, id: PopupId) {

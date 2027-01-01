@@ -69,6 +69,10 @@ use super::*;
     #[doc(hidden)] pub had_overlaps: bool,
     #[doc(hidden)] pub isolate_sensitive: bool,
     #[doc(hidden)] pub in_open_layer: bool,
+    /// True when an enclosing `turn_index != 0` was the sole reason `PaintRec::keep` was cleared
+    /// for this leaf (and no enclosing layer later folded over it). Allows active-frame splicing
+    /// inside a turned ancestor's open layer while keeping `PaintRec::keep == false`.
+    #[doc(hidden)] pub turned_splice_ok: bool,
     #[doc(hidden)] pub in_open_cycle: bool,
     #[doc(hidden)] pub in_retained_capture: bool,
     #[doc(hidden)] pub emit: ShapeEmitArgs,
@@ -312,7 +316,7 @@ impl PaintFastState {
 /// a fallback to full `build()` never mutates the live outline store or consumes texel budget.
 #[inline]
 #[doc(hidden)] pub fn shape_uses_outlines(shape: &crate::Shape) -> bool {
-    shape.ops.iter().any(|op| matches!(op, crate::shape::Op::FillDiagram { .. } | crate::shape::Op::BeginGroup { .. } | crate::shape::Op::EndGroup))
+    shape.ops.iter().any(|op| matches!(op, crate::shape::Op::FillDiagram { .. } | crate::shape::Op::BeginGroup { .. } | crate::shape::Op::BeginLayer { .. } | crate::shape::Op::FillLayer { .. } | crate::shape::Op::EndGroup | crate::shape::Op::PushClipRect(_) | crate::shape::Op::PopClipRect | crate::shape::Op::Image(..)))
         || paint::shape::mask::shape_may_use_mask(shape)
 }
 

@@ -65,7 +65,7 @@ impl Layers {
         let disposition = self.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
         match disposition {
             Disposition::Skip => Some(backdrop_blur::LayerStep::Skip { end: l.end }),
-            Disposition::Inline | Disposition::InlineCutout(_) => Some(backdrop_blur::LayerStep::Inline),
+            Disposition::Inline | Disposition::InlineCutout(_) | Disposition::InlineErase => Some(backdrop_blur::LayerStep::Inline),
             Disposition::Render { rect, .. } | Disposition::Cached { rect, .. } | Disposition::Tiled { rect } | Disposition::ScrollFadeBlur { rect } | Disposition::BlurAtlas { rect } => {
                 let has_backing = if matches!(disposition, Disposition::Tiled { .. }) {
                     self.tiled.get(index).is_some_and(|al| !al.tiles.is_empty())
@@ -159,7 +159,7 @@ impl LayersEncodeFxExt for crate::Renderer {
             let l = fx.plan[index];
             let disposition = fx.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
             match disposition {
-                Disposition::Skip | Disposition::Cached { .. } | Disposition::Tiled { .. } | Disposition::InlineCutout(_) | Disposition::BlurAtlas { .. } => return None,
+                Disposition::Skip | Disposition::Cached { .. } | Disposition::Tiled { .. } | Disposition::InlineCutout(_) | Disposition::InlineErase | Disposition::BlurAtlas { .. } => return None,
                 Disposition::ScrollFadeBlur { .. } => { layer = l.parent; }
                 Disposition::Render { .. } => {
                     if fx.targets[index].is_some() {
@@ -329,7 +329,8 @@ impl LayersEncodeFxExt for crate::Renderer {
             let Some(target) = mip_guard::render_target_or_note_reused(fx, index, disposition, encode_mask.as_deref(), &mut mip_degraded) else { continue };
             debug_assert!(target.stands_for.is_none(), "stand-in target must only be used by in-place element shaders");
             let rect = disposition.rect();
-            let draw_view = target.shader.as_ref().filter(|s| s.active()).map_or(&target.view, |s| &s.view);
+            let active_shader = target.shader.as_ref().filter(|s| s.active());
+            let draw_view = active_shader.map_or(&target.view, |s| &s.view);
             self.layer_encode_passes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.frame_draw_counters.add_pass();
             let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
@@ -345,21 +346,34 @@ impl LayersEncodeFxExt for crate::Renderer {
                 occlusion_query_set: None, multiview_mask: None,
             }).forget_lifetime();
             first = false;
-            pass.set_viewport(0.0, 0.0, rect[2], rect[3], 0.0, 1.0);
             let layer_tex = draw_view.texture();
-            let unscaled = rect[2].is_finite()
-                && rect[3].is_finite()
-                && rect[2] > 0.0
-                && rect[3] > 0.0
-                && rect[2].fract() == 0.0
-                && rect[3].fract() == 0.0
-                && (rect[2] as u32) <= layer_tex.width()
-                && (rect[3] as u32) <= layer_tex.height();
-            let mut active = ActivePass::owned(pass, encoder, draw_view).with_unscaled_viewport(unscaled);
-            self.draw_layer_range(&mut active, self.layer_format(), l.begin + 1..l.end, Some(index), hook);
-            read_tiled |= active.read_tiled();
-            drop(active);
-            if let Some(shader) = target.shader.as_ref().filter(|s| s.active())
+            // An empty standalone `El::shader` backs its unread input with a 1×1 stand-in; keep the
+            // clear pass for texture initialization and `begin_ts`, without an oversized viewport.
+            let stand_in_input = active_shader.is_some()
+                && layer_tex.width() == 1
+                && layer_tex.height() == 1
+                && (rect[2] > 1.0 || rect[3] > 1.0);
+            if !stand_in_input {
+                pass.set_viewport(0.0, 0.0, rect[2], rect[3], 0.0, 1.0);
+                let unscaled = rect[2].is_finite()
+                    && rect[3].is_finite()
+                    && rect[2] > 0.0
+                    && rect[3] > 0.0
+                    && rect[2].fract() == 0.0
+                    && rect[3].fract() == 0.0
+                    && (rect[2] as u32) <= layer_tex.width()
+                    && (rect[3] as u32) <= layer_tex.height();
+                let mut active = ActivePass::owned(pass, encoder, draw_view).with_unscaled_viewport(unscaled);
+                self.draw_layer_range(&mut active, self.layer_format(), l.begin + 1..l.end, Some(index), hook);
+                read_tiled |= active.read_tiled();
+            } else {
+                debug_assert!(
+                    l.begin + 1 == l.end && !opaque::layer_has_effect_or_surface(self, l),
+                    "1x1 shader input stand-in requires an empty layer scope"
+                );
+                drop(pass);
+            }
+            if let Some(shader) = active_shader
                 && let Some(sh) = element_shader::hooks::get()
             {
                 (sh.encode_layer_shader)(
@@ -592,6 +606,8 @@ impl LayersEncodeFxExt for crate::Renderer {
                 opaque::draw_tiled_composite(self, fx, pass, format, target, &l, al);
             } else if let Disposition::InlineCutout(slot) = disposition {
                 self.draw_inline_cutout(pass, format, slot, target);
+            } else if disposition == Disposition::InlineErase {
+                blend::draw_inline_erase(self, fx, pass, format, target, &l);
             } else if disposition == Disposition::Inline {
                 // An opaque group that needs no target, or any group while layers can't isolate
                 // (`breaker`).

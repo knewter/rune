@@ -12,10 +12,12 @@ fn needs_node_rare_meta(meta: &ColdMeta) -> bool {
         || meta.text_wrap.is_some()
         || meta.window_drag != crate::el::WindowDrag::None
         || meta.ime_purpose != crate::ImePurpose::Normal
+        || meta.private_input
         || meta.motion_overflow.is_some()
         || meta.hover_within_overflow.is_some()
         || meta.lang_overflow.is_some()
         || !meta.font_synthesis.is_all()
+        || meta.calibrate_baseline
         || meta.pixel_aspect.is_some()
         || meta.aspect_fit.is_some()
         || meta.input.is_some()
@@ -155,10 +157,12 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
             data: Vec::new(),
             window_drag: meta.window_drag,
             ime_purpose: meta.ime_purpose,
+            private_input: meta.private_input,
             motion_overflow: meta.motion_overflow,
             hover_within_overflow: meta.hover_within_overflow,
             lang_overflow: meta.lang_overflow,
             font_synthesis: meta.font_synthesis,
+            calibrate_baseline: meta.calibrate_baseline,
             scroll_chrome: meta.scroll_chrome,
             #[cfg(debug_assertions)]
             scroll_source: None,
@@ -296,10 +300,12 @@ macro_rules! build_node_rare {
             data: take_field!($mode, $r.data),
             window_drag: $m.window_drag,
             ime_purpose: $m.ime_purpose,
+            private_input: $m.private_input,
             motion_overflow: $m.motion_overflow,
             hover_within_overflow: $m.hover_within_overflow,
             lang_overflow: $m.lang_overflow,
             font_synthesis: $m.font_synthesis,
+            calibrate_baseline: $m.calibrate_baseline,
             scroll_chrome: $m.scroll_chrome,
             #[cfg(debug_assertions)]
             scroll_source: $r.scroll_source,

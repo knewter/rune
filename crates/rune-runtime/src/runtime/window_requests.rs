@@ -223,6 +223,12 @@ use presentation::FitHold;
     #[doc(hidden)] pub defer_open_urls: bool,
     /// External links queued for the Wayland window host to launch once `defer_open_urls` is set.
     pending_open_urls: Vec<crate::open_url::Link>,
+    /// Local path requests queued for the Wayland window host to launch once `defer_open_urls` is set.
+    #[cfg(all(feature = "desktop-shell", not(target_arch = "wasm32")))]
+    pub(crate) pending_open_paths: Vec<crate::open_path::PathRequest>,
+    /// In-flight off-thread `Tx::open_url_then` callbacks awaiting their launcher outcome.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) open_url_pending: rune_el::open_url::OpenUrlPending,
     /// True when at least one external link was refused during an offscreen turn.
     offscreen_urls_refused: bool,
     /// `Tx::open_url_then` callbacks refused during an offscreen turn, drained inside the same turn.
@@ -506,6 +512,10 @@ impl HostState {
             open_urls_natively: false,
             defer_open_urls: false,
             pending_open_urls: Vec::new(),
+            #[cfg(all(feature = "desktop-shell", not(target_arch = "wasm32")))]
+            pending_open_paths: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            open_url_pending: Default::default(),
             offscreen_urls_refused: false,
             offscreen_url_refusals: Vec::new(),
             offscreen_file_dialog_refusals: Vec::new(),

@@ -2,43 +2,103 @@
 //! Pixel-level coverage for cases 8 (isolated group opacity) and 11 (near-collinear AA sliver
 //! edges) lives in `crates/rune/tests/integration/shape_fade.rs`.
 
-use rune_shape::{Area, FillRule, Op, Path, Shape, Subpath};
+use rune_shape::{Area, FillRule, GradientKind, Op, Path, Shape, Subpath};
 
 use crate::{LottieAnimation, LottieLimits, LottieWarningKind};
 
-/// Returns `true` when any filled op in `shape` covers `pt` under its fill rule.
-fn shape_contains(shape: &Shape, pt: [f32; 2]) -> bool {
-    for op in &shape.ops {
-        let hit = match op {
-            Op::Rect { rect: [x, y, w, h], .. } => {
-                pt[0] >= *x && pt[0] <= x + w && pt[1] >= *y && pt[1] <= y + h
+/// Evaluates the composited alpha (`0.0..=1.0`) of `shape` at `pt`, honoring `BeginGroup`,
+/// `BeginLayer` (`Normal`, `DstIn`, `DstOut`, `SrcIn`, `SrcAtop`), `FillLayer`, and `EndGroup`.
+pub(super) fn shape_alpha(shape: &Shape, pt: [f32; 2]) -> f32 {
+    use rune_core::BlendMode;
+    fn op_hit_alpha(shape: &Shape, op: &Op, pt: [f32; 2]) -> Option<f32> {
+        let (hit, a) = match op {
+            Op::Rect { rect: [x, y, w, h], color, .. } => {
+                (pt[0] >= *x && pt[0] <= x + w && pt[1] >= *y && pt[1] <= y + h, color.a)
             }
+            Op::RectGradient { rect: [x, y, w, h], gradient, .. } => (
+                pt[0] >= *x && pt[0] <= x + w && pt[1] >= *y && pt[1] <= y + h,
+                shape.gradient(*gradient).stops().iter().map(|s| s.1.a).fold(0.0f32, f32::max),
+            ),
             Op::RectCorners(rc) => {
                 let [x, y, w, h] = rc.rect;
-                pt[0] >= x && pt[0] <= x + w && pt[1] >= y && pt[1] <= y + h
+                (pt[0] >= x && pt[0] <= x + w && pt[1] >= y && pt[1] <= y + h, rc.color.a)
             }
-            Op::Fill { points, .. } | Op::FillGradient { points, .. } => {
+            Op::Fill { points, color, .. } => {
                 let p = Path { subpaths: vec![Subpath { points: points.clone(), closed: true }] };
-                Area::new(&p, FillRule::NonZero).contains(pt)
+                (Area::new(&p, FillRule::NonZero).contains(pt), color.a)
             }
-            Op::FillCompound { contours, rule, .. }
-            | Op::FillCompoundGradient { contours, rule, .. } => {
+            Op::FillGradient { points, gradient } => {
+                let p = Path { subpaths: vec![Subpath { points: points.clone(), closed: true }] };
+                let a = shape.gradient(*gradient).stops().iter().map(|s| s.1.a).fold(0.0f32, f32::max);
+                (Area::new(&p, FillRule::NonZero).contains(pt), a)
+            }
+            Op::FillCompound { contours, rule, color, .. } => {
                 let p = Path {
-                    subpaths: contours
-                        .iter()
-                        .map(|c| Subpath { points: c.clone(), closed: true })
-                        .collect(),
+                    subpaths: contours.iter().map(|c| Subpath { points: c.clone(), closed: true }).collect(),
                 };
-                Area::new(&p, *rule).contains(pt)
+                (Area::new(&p, *rule).contains(pt), color.a)
             }
-            Op::FillArea { area, .. } | Op::FillAreaGradient { area, .. } => area.contains(pt),
-            _ => false,
+            Op::FillCompoundGradient { contours, rule, gradient } => {
+                let p = Path {
+                    subpaths: contours.iter().map(|c| Subpath { points: c.clone(), closed: true }).collect(),
+                };
+                let a = shape.gradient(*gradient).stops().iter().map(|s| s.1.a).fold(0.0f32, f32::max);
+                (Area::new(&p, *rule).contains(pt), a)
+            }
+            Op::FillArea { area, color, .. } => (area.contains(pt), color.a),
+            Op::FillAreaGradient { area, gradient } => {
+                let a = shape.gradient(*gradient).stops().iter().map(|s| s.1.a).fold(0.0f32, f32::max);
+                (area.contains(pt), a)
+            }
+            _ => return None,
         };
-        if hit {
-            return true;
+        hit.then_some(a.clamp(0.0, 1.0))
+    }
+    fn blend_a(dst: f32, src: f32, mode: BlendMode) -> f32 {
+        match mode {
+            BlendMode::DstIn | BlendMode::SrcIn => dst * src,
+            BlendMode::DstOut => dst * (1.0 - src),
+            BlendMode::SrcAtop => dst,
+            _ => src + dst * (1.0 - src),
         }
     }
-    false
+    let mut stack: Vec<(f32, f32, BlendMode)> = vec![(0.0, 1.0, BlendMode::Normal)];
+    let mut clips: Vec<[f32; 4]> = Vec::new();
+    for op in &shape.ops {
+        match op {
+            Op::PushClipRect(r) => clips.push(*r),
+            Op::PopClipRect => { clips.pop(); }
+            Op::BeginGroup { opacity } => stack.push((0.0, opacity.clamp(0.0, 1.0), BlendMode::Normal)),
+            Op::BeginLayer { opacity, blend, .. } => stack.push((0.0, opacity.clamp(0.0, 1.0), *blend)),
+            Op::FillLayer { color, blend } => {
+                if let Some(top) = stack.last_mut() {
+                    top.0 = blend_a(top.0, color.a.clamp(0.0, 1.0), *blend);
+                }
+            }
+            Op::EndGroup => {
+                if stack.len() > 1
+                    && let Some((a, op, mode)) = stack.pop()
+                    && let Some(parent) = stack.last_mut()
+                {
+                    parent.0 = blend_a(parent.0, a * op, mode);
+                }
+            }
+            _ => {
+                let in_clip = clips.iter().all(|&[x0, y0, x1, y1]| pt[0] >= x0 && pt[0] <= x1 && pt[1] >= y0 && pt[1] <= y1);
+                if in_clip && let Some(sa) = op_hit_alpha(shape, op, pt)
+                    && let Some(top) = stack.last_mut()
+                {
+                    top.0 = sa + top.0 * (1.0 - sa);
+                }
+            }
+        }
+    }
+    stack[0].0
+}
+
+/// Returns `true` when `shape` has non-zero composited fill coverage at `pt`.
+pub(super) fn shape_contains(shape: &Shape, pt: [f32; 2]) -> bool {
+    shape_alpha(shape, pt) > 0.01
 }
 
 fn first_rect_center(shape: &Shape) -> [f32; 2] {
@@ -59,7 +119,8 @@ fn case_1_concave_matte_and_mask_clip_to_l_shape() {
           "w":100,"h":100,"fr":30,"ip":0,"op":30,
           "layers":[
             {{"ind":1,"ty":4,"td":1,"ip":0,"op":30,"shapes":[
-              {{"ty":"sh","ks":{{"a":0,"k":{{"c":true,"v":{l_verts},"i":{zeros},"o":{zeros}}}}}}}
+              {{"ty":"sh","ks":{{"a":0,"k":{{"c":true,"v":{l_verts},"i":{zeros},"o":{zeros}}}}}}},
+              {{"ty":"fl","c":{{"a":0,"k":[1,1,1,1]}},"o":{{"a":0,"k":100}}}}
             ]}},
             {{"ind":2,"ty":1,"sw":100,"sh":100,"sc":"#ff0000","tt":1,"ip":0,"op":30}}
           ]
@@ -96,10 +157,12 @@ fn case_2_multi_outline_matte_keeps_all_bars() {
         {"ind":1,"ty":4,"td":1,"ip":0,"op":30,"shapes":[
           {"ty":"gr","it":[
             {"ty":"rc","p":{"a":0,"k":[20,50]},"s":{"a":0,"k":[20,80]},"r":{"a":0,"k":0}},
+            {"ty":"fl","c":{"a":0,"k":[1,1,1,1]},"o":{"a":0,"k":100}},
             {"ty":"tr","p":{"a":0,"k":[0,0]}}
           ]},
           {"ty":"gr","it":[
             {"ty":"rc","p":{"a":0,"k":[80,50]},"s":{"a":0,"k":[20,80]},"r":{"a":0,"k":0}},
+            {"ty":"fl","c":{"a":0,"k":[1,1,1,1]},"o":{"a":0,"k":100}},
             {"ty":"tr","p":{"a":0,"k":[0,0]}}
           ]}
         ]},
@@ -155,7 +218,8 @@ fn case_4_held_matte_outline_holds_until_next_key() {
               {{"ty":"sh","ks":{{"a":1,"k":[
                 {{"t":0,"h":1,"s":[{{"c":true,"v":[[0,0],[20,0],[20,100],[0,100]],"i":{zeros},"o":{zeros}}}]}},
                 {{"t":30,"s":[{{"c":true,"v":[[70,0],[90,0],[90,100],[70,100]],"i":{zeros},"o":{zeros}}}]}}
-              ]}}}}
+              ]}}}},
+              {{"ty":"fl","c":{{"a":0,"k":[1,1,1,1]}},"o":{{"a":0,"k":100}}}}
             ]}},
             {{"ind":2,"ty":1,"sw":100,"sh":100,"sc":"#ff0000","tt":1,"ip":0,"op":60}}
           ]
@@ -200,7 +264,8 @@ fn case_5_inverted_alpha_matte_cuts_out_without_warning() {
           "w":100,"h":100,"fr":30,"ip":0,"op":30,
           "layers":[
             {{"ind":1,"ty":4,"td":1,"ip":0,"op":30,"shapes":[
-              {{"ty":"sh","ks":{{"a":0,"k":{{"c":true,"v":{l_verts},"i":{zeros},"o":{zeros}}}}}}}
+              {{"ty":"sh","ks":{{"a":0,"k":{{"c":true,"v":{l_verts},"i":{zeros},"o":{zeros}}}}}}},
+              {{"ty":"fl","c":{{"a":0,"k":[1,1,1,1]}},"o":{{"a":0,"k":100}}}}
             ]}},
             {{"ind":2,"ty":1,"sw":100,"sh":100,"sc":"#ff0000","tt":2,"ip":0,"op":30}}
           ]
@@ -405,16 +470,248 @@ fn case_10_merged_move_and_scale_preserves_shared_easing_and_warns_on_cap() {
         let got_same = first_rect_center(&same_ease.sample_shape(t))[0];
         let got_diff = first_rect_center(&diff_ease.sample_shape(t))[0];
         assert!((got_same - want).abs() < 1e-2, "frame {frame}: same ease {got_same} vs {want}");
-        assert!((got_diff - want).abs() < 2.0, "frame {frame}: diff ease {got_diff} vs {want}");
+        assert!((got_diff - want).abs() < 1e-2, "frame {frame}: diff ease {got_diff} vs {want}");
     }
 
-    // Tight max_keyframes caps subdivision and emits EasingSubdivisionCapped instead of silently
-    // dropping easing.
+    // Multi-channel transforms evaluate each channel exactly at sample time with no subdivision,
+    // while merged eased gradients still warn with EasingSubdivisionCapped under tight budgets.
     let tight = LottieLimits { max_keyframes: 6, ..LottieLimits::default() };
-    let capped = LottieAnimation::from_json_str_with_limits(&diff_ease_json, &tight).unwrap();
+    let exact_tight = LottieAnimation::from_json_str_with_limits(&diff_ease_json, &tight).unwrap();
+    let t_mid = pos_only.frame_to_secs(23.0);
+    assert!((first_rect_center(&exact_tight.sample_shape(t_mid))[0] - first_rect_center(&pos_only.sample_shape(t_mid))[0]).abs() < 1e-2);
+    let grad_json = r##"{"w":100,"h":100,"fr":60,"ip":0,"op":60,"layers":[{"ind":1,"ty":4,"ip":0,"op":60,"shapes":[{"ty":"rc","p":{"a":0,"k":[50,50]},"s":{"a":0,"k":[80,80]},"r":{"a":0,"k":0}},{"ty":"gf","t":1,"s":{"a":1,"k":[{"t":0,"s":[0,0],"o":{"x":0.85,"y":0},"i":{"x":0.15,"y":1}},{"t":60,"s":[50,0]}]},"e":{"a":0,"k":[100,0]},"g":{"p":2,"k":{"a":0,"k":[0,1,0,0,1,0,0,1]}},"o":{"a":0,"k":100}}]}]}"##;
+    let capped = LottieAnimation::from_json_str_with_limits(grad_json, &tight).unwrap();
     assert!(
         capped.warnings().iter().any(|w| w.kind == LottieWarningKind::EasingSubdivisionCapped),
         "expected EasingSubdivisionCapped warning, got {:?}",
         capped.warnings()
     );
+}
+
+#[test]
+fn nested_group_outer_fill_and_stroke_apply_with_transform() {
+    // Direct small square at (15, 15) size 10, nested group with 20x20 square scaled 2x and
+    // translated to (70, 70) -> covers (50..90, 50..90), doubly-nested 10x10 square translated
+    // to (20, 80), hidden nested group at (80, 20), and a trailing group after `fl` at (50, 10).
+    let fill_json = r##"{
+      "w":100,"h":100,"fr":30,"ip":0,"op":30,
+      "layers":[{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[{"ty":"gr","it":[
+        {"ty":"rc","p":{"a":0,"k":[15,15]},"s":{"a":0,"k":[10,10]},"r":{"a":0,"k":0}},
+        {"ty":"gr","it":[
+          {"ty":"rc","p":{"a":0,"k":[0,0]},"s":{"a":0,"k":[20,20]},"r":{"a":0,"k":0}},
+          {"ty":"tr","p":{"a":0,"k":[70,70]},"s":{"a":0,"k":[200,200]}}
+        ]},
+        {"ty":"gr","it":[
+          {"ty":"gr","it":[
+            {"ty":"rc","p":{"a":0,"k":[0,0]},"s":{"a":0,"k":[10,10]},"r":{"a":0,"k":0}},
+            {"ty":"tr","p":{"a":0,"k":[10,30]}}
+          ]},
+          {"ty":"tr","p":{"a":0,"k":[10,50]}}
+        ]},
+        {"ty":"gr","hd":true,"it":[
+          {"ty":"rc","p":{"a":0,"k":[80,20]},"s":{"a":0,"k":[10,10]},"r":{"a":0,"k":0}},
+          {"ty":"tr","p":{"a":0,"k":[0,0]}}
+        ]},
+        {"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}},
+        {"ty":"gr","it":[
+          {"ty":"rc","p":{"a":0,"k":[50,10]},"s":{"a":0,"k":[10,10]},"r":{"a":0,"k":0}},
+          {"ty":"tr","p":{"a":0,"k":[0,0]}}
+        ]}
+      ]}]}]
+    }"##;
+    let s = LottieAnimation::from_json_str(fill_json).expect("nested fill parses").sample_shape(0.0);
+    assert!(shape_contains(&s, [15.0, 15.0]), "direct square must be filled");
+    assert!(shape_contains(&s, [55.0, 55.0]), "scaled nested square must be filled");
+    assert!(shape_contains(&s, [85.0, 85.0]), "scaled nested square far corner must be filled");
+    assert!(shape_contains(&s, [20.0, 80.0]), "doubly-nested square must be filled");
+    assert!(!shape_contains(&s, [2.0, 2.0]), "nested square must not remain at origin");
+    assert!(!shape_contains(&s, [80.0, 20.0]), "hidden nested group must not be filled");
+    assert!(!shape_contains(&s, [50.0, 10.0]), "group after fill must not be filled");
+
+    // Outer stroke (`st`) and gradient stroke (`gs`) apply to nested group shapes in outer-group
+    // space (stroke width 4 is NOT doubled by the inner group's 200% scale).
+    for paint in [
+        r#"{"ty":"st","c":{"a":0,"k":[0,0,0,1]},"o":{"a":0,"k":100},"w":{"a":0,"k":4}}"#,
+        r#"{"ty":"gs","t":1,"s":{"a":0,"k":[0,0]},"e":{"a":0,"k":[100,0]},"g":{"p":2,"k":{"a":0,"k":[0,1,0,0,1,0,0,1]}},"o":{"a":0,"k":100},"w":{"a":0,"k":4}}"#,
+    ] {
+        let stroke_json = format!(
+            r##"{{
+              "w":100,"h":100,"fr":30,"ip":0,"op":30,
+              "layers":[{{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[
+                {{"ty":"rc","p":{{"a":0,"k":[15,15]}},"s":{{"a":0,"k":[10,10]}},"r":{{"a":0,"k":0}}}},
+                {{"ty":"gr","it":[
+                  {{"ty":"rc","p":{{"a":0,"k":[0,0]}},"s":{{"a":0,"k":[20,20]}},"r":{{"a":0,"k":0}}}},
+                  {{"ty":"tr","p":{{"a":0,"k":[70,70]}},"s":{{"a":0,"k":[200,200]}}}}
+                ]}},
+                {paint}
+              ]}}]
+            }}"##
+        );
+        let ss = LottieAnimation::from_json_str(&stroke_json).expect("nested stroke").sample_shape(0.0);
+        if paint.contains("\"gs\"") {
+            let grads: Vec<_> = ss.ops.iter().filter(|op| matches!(op, Op::FillCompoundGradient { .. } | Op::FillGradient { .. })).collect();
+            assert_eq!(grads.len(), 2, "expected direct and nested gradient strokes, got {:?}", ss.ops);
+            assert!(shape_contains(&ss, [90.0, 70.0]), "nested gradient stroke reaches x=90");
+            assert!(!shape_contains(&ss, [93.0, 70.0]), "outer gradient stroke half-width stays 2.0");
+            assert!(!shape_contains(&ss, [70.0, 70.0]), "interior of stroked rect stays hollow");
+        } else {
+            let strokes: Vec<(&[[f32; 2]], f32)> = ss
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    Op::Stroke { points, width, .. } => Some((points.as_slice(), *width)),
+                    Op::StrokeStyled(st) => Some((st.points.as_slice(), st.width)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(strokes.len(), 2, "expected direct and nested strokes, got {:?}", ss.ops);
+            for &(_, w) in &strokes {
+                assert!((w - 4.0).abs() < 1e-4, "outer stroke width must stay 4.0, got {w}");
+            }
+            assert!(
+                strokes.iter().any(|(pts, _)| pts.iter().any(|p| p[0] > 85.0 && p[1] > 85.0)),
+                "nested stroke must reach transformed corner (90, 90)"
+            );
+        }
+    }
+
+    // Outer gradient fill (`gf`) keeps its start/end coordinates in outer-group space.
+    let grad_json = r##"{
+      "w":100,"h":100,"fr":30,"ip":0,"op":30,
+      "layers":[{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[
+        {"ty":"gr","it":[
+          {"ty":"rc","p":{"a":0,"k":[0,0]},"s":{"a":0,"k":[20,20]},"r":{"a":0,"k":0}},
+          {"ty":"tr","p":{"a":0,"k":[60,60]}}
+        ]},
+        {"ty":"gf","t":1,"s":{"a":0,"k":[0,0]},"e":{"a":0,"k":[100,0]},
+         "g":{"p":2,"k":{"a":0,"k":[0,1,0,0,1,0,0,1]}},"o":{"a":0,"k":100}}
+      ]}]
+    }"##;
+    let gs = LottieAnimation::from_json_str(grad_json).expect("nested gf").sample_shape(0.0);
+    assert!(shape_contains(&gs, [60.0, 60.0]), "nested rect must receive outer gradient fill");
+    let gid = match gs.ops.as_slice() {
+        [Op::RectGradient { gradient, .. }]
+        | [Op::FillGradient { gradient, .. }]
+        | [Op::FillAreaGradient { gradient, .. }]
+        | [Op::FillCompoundGradient { gradient, .. }] => *gradient,
+        other => panic!("expected single gradient fill op, got {other:?}"),
+    };
+    assert_eq!(
+        gs.gradient(gid).kind(),
+        GradientKind::Linear { start: [0.0, 0.0], end: [100.0, 0.0] },
+        "outer gradient endpoints must stay in outer-group coordinates"
+    );
+}
+
+#[test]
+fn nested_group_inner_fill_draws_on_top_of_outer_fill() {
+    let json = r##"{
+      "w":100,"h":100,"fr":30,"ip":0,"op":30,
+      "layers":[{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[
+        {"ty":"gr","it":[
+          {"ty":"rc","p":{"a":0,"k":[0,0]},"s":{"a":0,"k":[40,40]},"r":{"a":0,"k":0}},
+          {"ty":"fl","c":{"a":0,"k":[0,0,1,1]},"o":{"a":0,"k":100}},
+          {"ty":"tr","p":{"a":0,"k":[50,50]},"o":{"a":0,"k":50}}
+        ]},
+        {"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}
+      ]}]
+    }"##;
+    let s = LottieAnimation::from_json_str(json).expect("both fills parse").sample_shape(0.0);
+    match s.ops.as_slice() {
+        [Op::Rect { color: back, .. }, Op::Rect { color: front, .. }] => {
+            assert!(back.r > 0.9 && back.b < 0.1 && (back.a - 1.0).abs() < 1e-4, "outer red fill behind at full alpha: {back:?}");
+            assert!(front.b > 0.9 && front.r < 0.1 && (front.a - 0.5).abs() < 1e-4, "inner blue fill on top with group opacity: {front:?}");
+        }
+        other => panic!("expected [outer red, inner blue] Rect ops, got {other:?}"),
+    }
+}
+
+#[test]
+fn nested_groups_share_outer_compound_fill_for_holes() {
+    for (inner_d, rule) in [(3, 1), (1, 2)] {
+        let json = format!(
+            r##"{{
+              "w":100,"h":100,"fr":30,"ip":0,"op":30,
+              "layers":[{{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[
+                {{"ty":"gr","it":[
+                  {{"ty":"rc","d":1,"p":{{"a":0,"k":[0,0]}},"s":{{"a":0,"k":[80,80]}},"r":{{"a":0,"k":0}}}},
+                  {{"ty":"tr","p":{{"a":0,"k":[50,50]}}}}
+                ]}},
+                {{"ty":"gr","it":[
+                  {{"ty":"rc","d":{inner_d},"p":{{"a":0,"k":[0,0]}},"s":{{"a":0,"k":[40,40]}},"r":{{"a":0,"k":0}}}},
+                  {{"ty":"tr","p":{{"a":0,"k":[50,50]}}}}
+                ]}},
+                {{"ty":"fl","r":{rule},"c":{{"a":0,"k":[1,0,0,1]}},"o":{{"a":0,"k":100}}}}
+              ]}}]
+            }}"##
+        );
+        let s = LottieAnimation::from_json_str(&json).expect("compound nested").sample_shape(0.0);
+        assert_eq!(s.ops.len(), 1, "d={inner_d} r={rule}: nested groups must share one compound fill");
+        assert!(shape_contains(&s, [15.0, 50.0]), "d={inner_d} r={rule}: outer frame filled");
+        assert!(!shape_contains(&s, [50.0, 50.0]), "d={inner_d} r={rule}: inner hole empty");
+    }
+}
+
+#[test]
+fn nested_group_animated_transform_and_rotation_under_outer_fill() {
+    let move_json = r##"{
+      "w":100,"h":100,"fr":30,"ip":0,"op":30,
+      "layers":[{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[
+        {"ty":"gr","it":[
+          {"ty":"rc","p":{"a":0,"k":[0,0]},"s":{"a":0,"k":[20,20]},"r":{"a":0,"k":0}},
+          {"ty":"tr","p":{"a":1,"k":[
+            {"t":0,"s":[10,50],"o":{"x":0.5,"y":0.5},"i":{"x":0.5,"y":0.5}},
+            {"t":30,"s":[90,50]}
+          ]}}
+        ]},
+        {"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}
+      ]}]
+    }"##;
+    let mv = LottieAnimation::from_json_str(move_json).expect("moving nested group");
+    for (frame, want_x, miss_x) in [(0.0, 10.0, 50.0), (15.0, 50.0, 10.0), (30.0, 90.0, 50.0)] {
+        let s = mv.sample_shape(mv.frame_to_secs(frame));
+        assert!(shape_contains(&s, [want_x, 50.0]), "frame {frame}: expected fill at x={want_x}");
+        assert!(!shape_contains(&s, [miss_x, 50.0]), "frame {frame}: unexpected fill at x={miss_x}");
+    }
+
+    // 180-degree rotation of a 60x10 horizontal bar must be vertical at the midpoint (90 deg),
+    // not collapsed to the origin by linear endpoint interpolation.
+    let rot_json = r##"{
+      "w":100,"h":100,"fr":30,"ip":0,"op":30,
+      "layers":[{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[
+        {"ty":"gr","it":[
+          {"ty":"rc","p":{"a":0,"k":[0,0]},"s":{"a":0,"k":[60,10]},"r":{"a":0,"k":0}},
+          {"ty":"tr","p":{"a":0,"k":[50,50]},"r":{"a":1,"k":[
+            {"t":0,"s":[0],"o":{"x":0.5,"y":0.5},"i":{"x":0.5,"y":0.5}},
+            {"t":30,"s":[180]}
+          ]}}
+        ]},
+        {"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}
+      ]}]
+    }"##;
+    let rot = LottieAnimation::from_json_str(rot_json).expect("rotating nested group");
+    let mid = rot.sample_shape(rot.frame_to_secs(15.0));
+    assert!(shape_contains(&mid, [50.0, 25.0]), "90-deg bar must cover top tip");
+    assert!(shape_contains(&mid, [50.0, 75.0]), "90-deg bar must cover bottom tip");
+    assert!(!shape_contains(&mid, [25.0, 50.0]), "90-deg bar must not cover horizontal side");
+}
+
+#[test]
+fn nested_group_with_repeater_under_outer_fill() {
+    let json = r##"{
+      "w":100,"h":100,"fr":30,"ip":0,"op":30,
+      "layers":[{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[
+        {"ty":"gr","it":[
+          {"ty":"rc","p":{"a":0,"k":[10,50]},"s":{"a":0,"k":[10,10]},"r":{"a":0,"k":0}},
+          {"ty":"rp","c":{"a":0,"k":3},"o":{"a":0,"k":0},"tr":{"p":{"a":0,"k":[30,0]}}},
+          {"ty":"tr","p":{"a":0,"k":[0,0]}}
+        ]},
+        {"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}
+      ]}]
+    }"##;
+    let s = LottieAnimation::from_json_str(json).expect("nested repeater").sample_shape(0.0);
+    for x in [10.0, 40.0, 70.0] {
+        assert!(shape_contains(&s, [x, 50.0]), "repeated copy at x={x} must be filled");
+    }
+    assert!(!shape_contains(&s, [25.0, 50.0]), "gap between repeated copies must stay empty");
 }

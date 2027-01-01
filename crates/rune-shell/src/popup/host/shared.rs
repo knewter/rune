@@ -17,7 +17,11 @@ use super::content::PopupContent;
 use super::{PendingFrameWait, PopupHost};
 
 mod dispatch;
+#[cfg(not(target_arch = "wasm32"))]
+mod focus;
 mod runtime;
+#[cfg(not(target_arch = "wasm32"))]
+mod scroll;
 use dispatch::{dispatch_shared_event, prepare_and_present_shared};
 
 /// Maximum backend events queued for shared-state popups between `&mut S` sync turns.
@@ -33,6 +37,8 @@ pub(super) struct SharedHostState {
     pub(super) last_parent_commit_gen: Option<u64>,
     pub(super) deferred_events: VecDeque<BackendEvent>,
     pub(super) syncing: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) focus: focus::SharedFocusState,
 }
 
 impl SharedHostState {
@@ -46,6 +52,8 @@ impl SharedHostState {
     pub(super) fn drop_events_for(&mut self, target: PopupId) {
         self.deferred_events
             .retain(|ev| shared_event_target(ev) != Some(target));
+        #[cfg(not(target_arch = "wasm32"))]
+        self.focus.on_popup_destroyed(target);
     }
 
     pub(super) fn bump_revision(&mut self) -> u64 {
@@ -69,6 +77,8 @@ fn shared_event_target(ev: &BackendEvent) -> Option<PopupId> {
         | BackendEvent::KeyboardFocus { id, .. }
         | BackendEvent::KeyboardModifiers { id, .. } => Some(*id),
         BackendEvent::KeyboardKey(key) => Some(key.id),
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        BackendEvent::FileDrop { id, .. } => Some(*id),
         _ => None,
     }
 }
@@ -115,6 +125,14 @@ impl PopupHost {
         if !is_shared {
             return Some(ev);
         }
+        if let BackendEvent::KeyboardFocus { id, focused } = ev {
+            // Keep `owns_keyboard_focus()` accurate before the next `&mut S` sync turn (for example
+            // when `handle_parent_focus_changed(false)` drains queued backend events).
+            let _ = self.step_state_only(
+                id,
+                super::super::machine::PopupEvent::KeyboardFocusChanged { focused },
+            );
+        }
         self.shared
             .get_or_insert_with(Default::default)
             .push_event(ev);
@@ -146,7 +164,14 @@ impl PopupHost {
         let outcome = self.open(spec);
         if let PopupOutcome::Native(handle) = outcome {
             let id = handle.id();
-            let rev = self.shared.get_or_insert_with(Default::default).revision;
+            let rev = {
+                let shared = self.shared.get_or_insert_with(Default::default);
+                #[cfg(not(target_arch = "wasm32"))]
+                if handle.grab_attached() {
+                    shared.focus.on_grabbing_popup_opened();
+                }
+                shared.revision
+            };
             let dark = self.system_dark;
             let srgb = self.srgb_blend;
             let default_scale = self.scale_factor;
@@ -199,6 +224,7 @@ impl PopupHost {
                     h.poll_clipboard(now);
                     h.poll_a11y_receive(now);
                     h.flush_dirty_popups(&deferred, now);
+                    h.sync_drop_targets();
                     h.sync_a11y();
                     if !h.has_retryable_frames() {
                         h.reset_frame_retry();
@@ -225,6 +251,8 @@ impl PopupHost {
                     let h = get_host(state);
                     let now = h.clock.now();
                     let deferred = h.drain_backend_events(now);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    focus::sync_peer_focus_flags(h);
                     h.poll_clipboard(now);
                     h.poll_a11y_receive(now);
                     let (events, rev) = match h.shared.as_deref_mut() {
@@ -241,6 +269,8 @@ impl PopupHost {
 
                 let work: Vec<(PopupId, Option<u32>, PopupAnchorRect, f32)> = {
                     let h = get_host(state);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    focus::sync_peer_focus_flags(h);
                     let cur_rev = h.shared.as_deref().map_or(0, |s| s.revision);
                     let mut list = Vec::new();
                     for &id in &h.order {
@@ -302,6 +332,7 @@ impl PopupHost {
                 let (more_events, rev_after, count_after) = {
                     let h = get_host(state);
                     h.flush_dirty_popups(&deferred, now);
+                    h.sync_drop_targets();
                     h.sync_a11y();
                     if !h.has_retryable_frames() {
                         h.reset_frame_retry();
@@ -328,6 +359,30 @@ impl PopupHost {
         }
         any_mutated
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn sync_parent_headless_env(
+        &mut self,
+        parent_clock: f64,
+        parent_clipboard: Option<&crate::clipboard::MemoryClipboard>,
+    ) {
+        if self.is_simulated() {
+            self.clock.sync_parent_clock(parent_clock);
+        }
+        self.sync_parent_memory_clipboard(parent_clipboard);
+    }
+
+    pub(super) fn shared_popup_a11y_focused(&self, id: PopupId, os_focused: bool) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            focus::shared_popup_a11y_focused(self, id, os_focused)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = id;
+            os_focused
+        }
+    }
 }
 
 impl rune_host::app::SharedPopupHost for PopupHost {
@@ -340,5 +395,15 @@ impl rune_host::app::SharedPopupHost for PopupHost {
         let mutated = Self::sync_shared_inner(state, host, Some(parent_commit_gen));
         let _ = host(state).schedule_retry_wake(tx);
         mutated
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn shared_popup_op_for<S: 'static>(
+        state: &mut S,
+        host: fn(&mut S) -> &mut Self,
+        op: crate::runtime::api::shared_popup::SharedPopupOp,
+        tx: &mut Tx,
+    ) -> crate::runtime::api::shared_popup::SharedPopupOutcome {
+        focus::run_shared_popup_op(state, host, op, tx)
     }
 }

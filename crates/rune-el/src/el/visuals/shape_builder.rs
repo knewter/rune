@@ -17,7 +17,7 @@ use crate::shape::{Op, Shape};
             shape.view_box.is_none()
                 || !match shape.gradient(*gradient).kind() {
                     crate::shape::GradientKind::LinearAngle { .. } => true,
-                    crate::shape::GradientKind::Radial { rotation, .. } => rotation.abs() <= 1e-6,
+                    crate::shape::GradientKind::Radial { rotation, .. } => rotation.abs() <= 1e-6 && shape.gradient(*gradient).focal().is_none(),
                     _ => false,
                 }
         }
@@ -32,7 +32,7 @@ use crate::shape::{Op, Shape};
                 && styled.style.join() == crate::shape::LineJoin::Round;
             styled.style.is_dashed()
                 || styled.style.cap() == crate::LineCap::Square
-                || !(single_open || (styled.color.a >= 0.9995 && round_solid))
+                || !(single_open || (styled.color.a >= 0.9995 && round_solid && !styled.style.is_overlap_free()))
         }
         Op::FillCompound { rule, .. } => rule.is_inverse(),
         Op::FillArea { area, .. } => area.rule().is_inverse(),
@@ -42,7 +42,12 @@ use crate::shape::{Op, Shape};
         | Op::FillCompoundGradient { .. }
         | Op::FillAreaGradient { .. }
         | Op::BeginGroup { .. }
-        | Op::EndGroup => true,
+        | Op::BeginLayer { .. }
+        | Op::FillLayer { .. }
+        | Op::EndGroup
+        | Op::PushClipRect(_)
+        | Op::PopClipRect
+        | Op::Image(..) => true,
     })
 }
 

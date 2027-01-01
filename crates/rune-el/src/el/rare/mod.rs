@@ -120,6 +120,8 @@ impl std::ops::DerefMut for ElCold {
     #[doc(hidden)] pub text_wrap: Option<crate::text::TextWrap>,
     /// `El::font_synthesis`: `None` = inherit, `Some(policy)` = override for this subtree.
     #[doc(hidden)] pub font_synthesis: Option<crate::text::FontSynthesis>,
+    /// `El::calibrate_baseline`: `None` = inherit, `Some(on)` = override for this subtree.
+    #[doc(hidden)] pub calibrate_baseline: Option<bool>,
     /// `El::width_leads`: the X axis springs faster when resizing or traveling.
     #[doc(hidden)] pub width_leads: bool,
     /// `El::instant_entrances`: what this subtree gains mounts whole.
@@ -134,6 +136,8 @@ impl std::ops::DerefMut for ElCold {
     #[doc(hidden)] pub option_as_alt: OptionAsAlt,
     /// `El::ime_purpose`.
     #[doc(hidden)] pub ime_purpose: ImePurpose,
+    /// `El::private_input`.
+    #[doc(hidden)] pub private_input: bool,
     /// `El::window_drag_only` / `El::window_drag_thresholded` / `El::window_resize` mode, read when `ElFlags` holds the cold drag tag.
     #[doc(hidden)] pub window_drag_cold: WindowDrag,
     /// `El::min_hit`: the least side of the box a press on this element lands in; 0 for none.

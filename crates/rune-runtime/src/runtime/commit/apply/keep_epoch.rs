@@ -72,8 +72,8 @@ fn same_node_rare(
         matched, matched_motion, above, above_boundary, portal, span_y_of, resolved_anchor,
         scroll_edges, wheel_scrolls, stick_bottom_stop, maintain_visible, scroll_snap, scroll_physics, key_scroll, focus_reveal, sticky, growth, glide,
         pixel_aspect, aspect_fit, material, native_view, help_icons, help_cut_target,
-        help_cut_rest, help_delay, help_anchor, large_content, min_hit, data, window_drag, ime_purpose,
-        motion_overflow: _, hover_within_overflow: _, lang_overflow: _, font_synthesis, scroll_chrome,
+        help_cut_rest, help_delay, help_anchor, large_content, min_hit, data, window_drag, ime_purpose, private_input,
+        motion_overflow: _, hover_within_overflow: _, lang_overflow: _, font_synthesis, calibrate_baseline, scroll_chrome,
         #[cfg(debug_assertions)]
         scroll_source: _,
     } = &**b;
@@ -158,7 +158,9 @@ fn same_node_rare(
         && crate::el::data::same_el_data(&a.data, data)
         && a.window_drag == *window_drag
         && a.ime_purpose == *ime_purpose
+        && a.private_input == *private_input
         && a.font_synthesis == *font_synthesis
+        && a.calibrate_baseline == *calibrate_baseline
         && opt_rc_addr_eq(&a.scroll_chrome, scroll_chrome)
 }
 

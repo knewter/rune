@@ -526,7 +526,10 @@ impl LayersScanReuseFxExt for crate::Renderer {
                         }
                     }
                     if !t.skip_render {
-                        layers.slabs.reupload_projection_if_unconfirmed(slot, ctx, &mut core.descriptor_commit);
+                        // Stage `rect` itself, not just unconfirmed bytes: a prior `RELATIVE_BIT`
+                        // reuse or donor swap skipped `paint_layers`'s projection write and left
+                        // this slot confirmed with its previous origin.
+                        layers.slabs.write_projection_cached(slot, rect, ctx, &mut core.descriptor_commit);
                     }
                     layers.slabs.reupload_quad_if_unconfirmed(slot, ctx, &mut core.descriptor_commit);
                     if reseed {
@@ -629,6 +632,7 @@ impl LayersScanReusePrivFxExt for crate::Renderer {
                 Disposition::Skip => (0u32, [0.0; 4]),
                 Disposition::Inline => (1u32, [0.0; 4]),
                 Disposition::InlineCutout(_) => (5u32, [0.0; 4]),
+                Disposition::InlineErase => (6u32, [0.0; 4]),
                 Disposition::Render { rect, cache: None } => (2u32, rect),
                 Disposition::Render { cache: Some(_), .. }
                 | Disposition::Cached { .. }

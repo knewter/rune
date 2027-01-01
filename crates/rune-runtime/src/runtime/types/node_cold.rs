@@ -166,6 +166,8 @@ impl NodeCold {
     #[doc(hidden)] pub window_drag: crate::el::WindowDrag,
     /// `El::ime_purpose` content purpose hint (default `ImePurpose::Normal`).
     #[doc(hidden)] pub ime_purpose: crate::ImePurpose,
+    /// `El::private_input` no-personalized-learning hint (default `false`).
+    #[doc(hidden)] pub private_input: bool,
     /// Overflow layout spring when `Node::motion_idx == NodeTables::OVERFLOW`.
     #[doc(hidden)] pub motion_overflow: Option<Spring>,
     /// Overflow `hover_motion_within` pair when `Node::hover_within_idx == NodeTables::OVERFLOW`.
@@ -174,6 +176,8 @@ impl NodeCold {
     #[doc(hidden)] pub lang_overflow: Option<crate::text::Language>,
     /// Resolved inherited `El::font_synthesis` policy (default `FontSynthesis::ALL`).
     #[doc(hidden)] pub font_synthesis: crate::text::FontSynthesis,
+    /// Resolved inherited `El::calibrate_baseline` flag (default `false`).
+    #[doc(hidden)] pub calibrate_baseline: bool,
     /// Declarative native scroll-chrome driver registered via `PathBind::native_scroll_chrome`.
     #[doc(hidden)] pub scroll_chrome: Option<Rc<dyn crate::present::ScrollChromeDriver>>,
     #[cfg(debug_assertions)]
@@ -437,10 +441,12 @@ impl crate::cold::Empty for NodeRare {
         data: Vec::new(),
         window_drag: crate::el::WindowDrag::None,
         ime_purpose: crate::ImePurpose::Normal,
+        private_input: false,
         motion_overflow: None,
         hover_within_overflow: None,
         lang_overflow: None,
         font_synthesis: crate::text::FontSynthesis::ALL,
+        calibrate_baseline: false,
         scroll_chrome: None,
         #[cfg(debug_assertions)]
         scroll_source: None,

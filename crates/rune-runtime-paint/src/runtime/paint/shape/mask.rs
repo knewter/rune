@@ -22,6 +22,9 @@ use crate::runtime::paint::helpers::placed_image_flags;
 use crate::runtime::paint::pixel_snap;
 use crate::shape::{FillRule, Op, Shape};
 
+mod sliver;
+pub(super) use sliver::has_aa_sliver_triangle;
+
 use super::ShapeCtx;
 
 /// Total flattened vertex count at or above which a solid fill switches to an AAA coverage mask.
@@ -48,12 +51,12 @@ pub const MAX_MASK_PIXELS: u64 = 4 * 1024 * 1024;
 
 /// Maximum cached coverage-mask entries per thread.
 #[doc(hidden)]
-pub const MAX_MASK_CACHE_ENTRIES: usize = 32;
-/// Maximum cached decoded RGBA pixel bytes per thread (16 MiB).
+pub const MAX_MASK_CACHE_ENTRIES: usize = 64;
+/// Maximum cached decoded RGBA pixel bytes per thread (32 MiB, so two max-size 16 MiB masks fit).
 #[doc(hidden)]
-pub const MAX_MASK_CACHE_BYTES: usize = 16 * 1024 * 1024;
-/// Single masks larger than half the cache are rendered for the current frame without caching.
-const MAX_MASK_CACHE_ENTRY_BYTES: usize = MAX_MASK_CACHE_BYTES / 2;
+pub const MAX_MASK_CACHE_BYTES: usize = 32 * 1024 * 1024;
+/// Matches `MAX_MASK_PIXELS * 4` (16 MiB) so every rasterizable mask can be cached across frames.
+const MAX_MASK_CACHE_ENTRY_BYTES: usize = (MAX_MASK_PIXELS as usize) * 4;
 /// Unused paint frames before an entry is evicted at frame end.
 const MASK_CACHE_STALE_FRAMES: u64 = 16;
 /// Tighter stale-frame cutoff during periodic active soft trims (`trim_unused`).
@@ -233,6 +236,7 @@ pub fn shape_may_use_mask(shape: &Shape) -> bool {
         Op::Fill { points, .. } => contours_qualify_local(std::slice::from_ref(points)),
         Op::FillCompound { contours, .. } => contours_qualify_local(contours),
         Op::FillArea { area, .. } => contours_qualify_local(area.contours()),
+        Op::Image(..) => true,
         _ => false,
     })
 }
@@ -388,36 +392,9 @@ fn to_aaa_rule(rule: FillRule) -> (Rule, u8) {
     }
 }
 
-/// Returns `true` when any triangulated boundary triangle is a sub-pixel sliver in device pixels
-/// whose hard shared interior edge(s) would clip away the 1 px AA ramp on its marked boundary edge.
-pub(super) fn has_aa_sliver_triangle(verts: &[[f32; 2]], tris: &[([usize; 3], u32)], k: [f32; 2]) -> bool {
-    const MIN_EDGE_LEN_SQ: f64 = 4.0; // >= 2.0 device px
-    const MAX_ALT_SQ: f64 = 0.25; // < 0.5 device px
-    const MAX_RATIO_SQ: f64 = 0.0025; // h / L < 0.05
-    let (kx, ky) = (f64::from(k[0]), f64::from(k[1]));
-    if !(kx.is_finite() && ky.is_finite() && kx != 0.0 && ky != 0.0) { return false; }
-    let sc = |p: [f32; 2]| [f64::from(p[0]) * kx, f64::from(p[1]) * ky];
-    for &([ia, ib, ic], aa) in tris {
-        if aa == 0 || aa == 0b111 { continue; }
-        let (Some(&pa), Some(&pb), Some(&pc)) = (verts.get(ia), verts.get(ib), verts.get(ic)) else { continue };
-        let (a, b, c) = (sc(pa), sc(pb), sc(pc));
-        let area2 = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs();
-        let area2_sq = area2 * area2;
-        if !area2_sq.is_finite() { continue; }
-        for (bit, u, v) in [(1u32, a, b), (2u32, b, c), (4u32, c, a)] {
-            if aa & bit == 0 { continue; }
-            let (dx, dy) = (v[0] - u[0], v[1] - u[1]);
-            let len_sq = dx * dx + dy * dy;
-            if len_sq >= MIN_EDGE_LEN_SQ && area2_sq < MAX_ALT_SQ * len_sq && area2_sq < MAX_RATIO_SQ * len_sq * len_sq {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Routes an antialiased solid fill with a sub-pixel AA sliver triangle through the cached AAA
-/// coverage mask; sets `*needs_images = true` when `images` is absent so splicing yields.
+/// Routes an antialiased solid fill with a sub-pixel AA sliver triangle (or a small
+/// multi-triangle fill with sub-pixel boundary triangles) through the cached AAA coverage mask;
+/// sets `*needs_images = true` when `images` is absent so splicing yields.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(super) fn try_push_sliver_mask(
@@ -425,9 +402,18 @@ pub(super) fn try_push_sliver_mask(
     rule: FillRule, anti_alias: bool, fill: [f32; 4], ctx: &ShapeCtx,
     images: Option<&mut ImageAtlas>, needs_images: &mut bool,
 ) -> bool {
-    if !anti_alias || !has_aa_sliver_triangle(verts, tris, ctx.k) { return false; }
+    if !anti_alias || !(has_aa_sliver_triangle(verts, tris, ctx.k) || sliver::has_small_fill_subpixel_tri(verts, tris, ctx.k)) { return false; }
     if images.is_none() { *needs_images = true; return false; }
-    try_push_fill_mask_inner(out, contours, [0.0; 2], rule, true, fill, ctx, images, true)
+    try_push_fill_mask_inner(out, contours, [0.0; 2], rule, true, fill, ctx, images, true, &mut None)
+}
+
+pub(super) struct CapturedMask { pub(super) pixels: Pixels, pub(super) ox: f64, pub(super) oy: f64, pub(super) mw: u32, pub(super) mh: u32 }
+
+#[inline]
+pub(super) fn try_push_fill_mask_forced_capture(out: &mut Vec<Instance>, contours: &[Vec<[f32; 2]>], rule: FillRule, fill: [f32; 4], ctx: &ShapeCtx, images: Option<&mut ImageAtlas>) -> (bool, Option<CapturedMask>) {
+    let mut cap = None;
+    let ok = try_push_fill_mask_inner(out, contours, [0.0; 2], rule, true, fill, ctx, images, true, &mut cap);
+    (ok, cap)
 }
 
 /// Attempts to emit a solid fill for `contours` via a cached `rune-svg::aaa` coverage mask.
@@ -446,7 +432,7 @@ pub(super) fn try_push_fill_mask(
     ctx: &ShapeCtx,
     images: Option<&mut ImageAtlas>,
 ) -> bool {
-    try_push_fill_mask_inner(out, contours, offset, rule, anti_alias, fill, ctx, images, false)
+    try_push_fill_mask_inner(out, contours, offset, rule, anti_alias, fill, ctx, images, false, &mut None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -460,6 +446,7 @@ fn try_push_fill_mask_inner(
     ctx: &ShapeCtx,
     images: Option<&mut ImageAtlas>,
     force: bool,
+    capture: &mut Option<CapturedMask>,
 ) -> bool {
     let Some(images) = images else {
         return false;
@@ -473,6 +460,9 @@ fn try_push_fill_mask_inner(
     {
         return false;
     }
+    // Avoid window-space 1/64 px snapping on anchored AA masks so sub-pixel translations stay invariant.
+    let unq = ShapeCtx { quantize: false, ..*ctx };
+    let ctx = if anti_alias && !rule.is_inverse() { &unq } else { ctx };
     let mut total_verts = 0usize;
     let mut active_contours = 0usize;
     let mut has_huge = false;
@@ -518,6 +508,7 @@ fn try_push_fill_mask_inner(
         [px0, py0, px1, py1],
         active_contours,
         total_verts,
+        capture,
     )
 }
 
@@ -536,6 +527,7 @@ fn push_fill_mask_cold(
     path_bounds: [f64; 4],
     active_contours: usize,
     total_verts: usize,
+    capture: &mut Option<CapturedMask>,
 ) -> bool {
     const MAX_CLIP_COORD: f64 = 1.0e7;
     let cx0 = f64::from(ctx.clip[0].max(ctx.cull_clip[0]));
@@ -589,8 +581,14 @@ fn push_fill_mask_cold(
         }
         (bx0, by0, bx1, by1)
     };
-    let mw = (mx1 - mx0) as u32;
-    let mh = (my1 - my0) as u32;
+    let (ox, oy, mw, mh, anchored) = if anti_alias
+        && !rule.is_inverse()
+        && let Some((ax, ay, aw, ah)) = sliver::anchored_mask_box(path_bounds, [ix0, iy0, ix1, iy1])
+    {
+        (ax, ay, aw, ah, true)
+    } else {
+        (f64::from(mx0), f64::from(my0), (mx1 - mx0) as u32, (my1 - my0) as u32, false)
+    };
     let pixel_count = u64::from(mw) * u64::from(mh);
     if mw == 0 || mh == 0 {
         return true;
@@ -598,7 +596,6 @@ fn push_fill_mask_cold(
     if mw > MAX_MASK_SIDE || mh > MAX_MASK_SIDE || pixel_count > MAX_MASK_PIXELS {
         return false;
     }
-    let (ox, oy) = (f64::from(mx0), f64::from(my0));
     let (aaa_rule, rule_tag) = to_aaa_rule(rule);
     let mut h1 = 0xCBF2_9CE4_8422_2325u64;
     let mut h2 = 0x6A09_E667_F3BC_C908u64;
@@ -616,9 +613,13 @@ fn push_fill_mask_cold(
             if !lx.is_finite() || !ly.is_finite() {
                 return false;
             }
-            // Canonicalize -0.0 to +0.0 for stable cache keys.
-            let xb = if lx == 0.0 { 0u32 } else { lx.to_bits() };
-            let yb = if ly == 0.0 { 0u32 } else { ly.to_bits() };
+            // In anchored mode, quantize to 1/16 px so sub-pixel translation f32 rounding hits
+            // the same cached mask; otherwise canonicalize -0.0 to +0.0.
+            let (xb, yb) = if anchored {
+                ((lx * 16.0).round() as i32 as u32, (ly * 16.0).round() as i32 as u32)
+            } else {
+                (if lx == 0.0 { 0u32 } else { lx.to_bits() }, if ly == 0.0 { 0u32 } else { ly.to_bits() })
+            };
             let packed = u64::from(xb) | (u64::from(yb) << 32);
             h1 = mix64(h1, packed);
             h2 = mix64(h2, packed.rotate_left(17) ^ 0x94D0_49BB_1331_11EB);
@@ -627,7 +628,7 @@ fn push_fill_mask_cold(
     let key = MaskKey {
         w: mw,
         h: mh,
-        rule: rule_tag,
+        rule: rule_tag | if anchored { 0x80 } else { 0 },
         anti_alias,
         contours: active_contours.min(u32::MAX as usize) as u32,
         verts: total_verts.min(u32::MAX as usize) as u32,
@@ -670,22 +671,20 @@ fn push_fill_mask_cold(
     let Some(pixels) = pixels else {
         return false;
     };
-    let Some(image) = images.place(&pixels, [mw as f32, mh as f32]) else {
+    if !emit_mask_quad(out, &pixels, ox, oy, mw, mh, anchored, fill, ctx, images) {
         return false;
-    };
-    let flags = placed_image_flags(&image)
-        | shader_consts::IMAGE_FLAG_TINT
-        | shader_consts::IMAGE_FLAG_NEAREST;
-    out.push(Instance {
-        rect: [mx0 as f32, my0 as f32, mw as f32, mh as f32],
-        radii: [0.0; 4],
-        fill,
-        border: [0.0; 4],
-        params: [image.page as f32, KIND_IMAGE, flags as f32, 1.0],
-        uv: image.rect.map(|v| v as f32),
-        clip: ctx.clip,
-        fade: crate::render::pack_fade(ctx.fade, ctx.clip, ctx.clip),
-    });
+    }
+    if anchored { *capture = Some(CapturedMask { pixels, ox, oy, mw, mh }); }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_mask_quad(out: &mut Vec<Instance>, pixels: &Pixels, ox: f64, oy: f64, mw: u32, mh: u32, anchored: bool, fill: [f32; 4], ctx: &ShapeCtx, images: &mut ImageAtlas) -> bool {
+    rune_core::render_used::mark_image_upload();
+    let Some(image) = images.place(pixels, [mw as f32, mh as f32]) else { return false; };
+    let int_aligned = !anchored || ((ox - ox.round()).abs() < 1e-4 && (oy - oy.round()).abs() < 1e-4);
+    let flags = placed_image_flags(&image) | shader_consts::IMAGE_FLAG_TINT | if int_aligned { shader_consts::IMAGE_FLAG_NEAREST } else { 0 };
+    out.push(Instance { rect: [ox as f32, oy as f32, mw as f32, mh as f32], radii: [0.0; 4], fill, border: [0.0; 4], params: [image.page as f32, KIND_IMAGE, flags as f32, 1.0], uv: image.rect.map(|v| v as f32), clip: ctx.clip, fade: crate::render::pack_fade(ctx.fade, ctx.clip, ctx.clip) });
     true
 }
 

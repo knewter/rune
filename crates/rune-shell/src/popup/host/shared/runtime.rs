@@ -48,6 +48,8 @@ impl<S: 'static> SharedPopupRuntime<S> {
         seen_revision: u64,
     ) -> Self {
         let mut core = configure_child_core(size, scale, system_dark, srgb_blend);
+        #[cfg(not(target_arch = "wasm32"))]
+        core.enable_shared_popup_focus();
         core.commit.dirty = true;
         Self {
             core: CoreSlot::new(core),
@@ -227,6 +229,7 @@ impl PopupContent {
             autofocus_applied: false,
             clipboard: crate::clipboard::Client::default(),
             a11y: super::super::a11y::PopupA11y::default(),
+            drop_target: super::super::drop_target::PopupDropState::default(),
         }
     }
 
@@ -254,6 +257,10 @@ impl PopupContent {
         if self.autofocus_applied {
             return (false, false);
         }
+        if self.inner.core().has_focus() {
+            self.autofocus_applied = true;
+            return (false, false);
+        }
         let mut applied = false;
         let mutated = self.with_driver(state, &mut |core, app| {
             if core.focus_autofocus(app) {
@@ -277,6 +284,7 @@ impl PopupContent {
         srgb_blend: bool,
         now: Instant,
     ) -> bool {
+        self.sync_idle_clock(now);
         let scale = sanitize_scale_factor(scale_factor);
         let env_changed = self.last_rect != Some(rect)
             || (self.last_scale - scale).abs() > f32::EPSILON
@@ -331,6 +339,9 @@ impl PopupContent {
         let env_changed = rect_changed || scale_changed || dark_changed || srgb_changed;
         let was_rebuild = self.dirty == ContentDirty::NeedsRebuild;
         let before = self.inner.paint_count();
+        if matches!(self.motion, PopupMotionState::Idle) {
+            self.sync_idle_clock(now);
+        }
         let gap = self.motion.gap_for_frame(now);
         let mut mutated = self.with_driver(state, &mut |core, app| {
             let _ = core.frame_after_gap(app, gap);
@@ -383,6 +394,9 @@ impl PopupContent {
         let mut stepped = false;
         let mut mutated = false;
         if needs_frame {
+            if matches!(self.motion, PopupMotionState::Idle) {
+                self.sync_idle_clock(now);
+            }
             let gap = self.motion.gap_for_frame(now);
             mutated |= self.with_driver(state, &mut |core, app| {
                 let _ = core.frame_after_gap(app, gap);
@@ -598,6 +612,140 @@ impl PopupContent {
                 }
                 (false, _) => core.key_up(app, ev),
             };
+        });
+        (queued, mutated)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn blur_shared<S: 'static>(&mut self, state: &mut S) -> bool {
+        self.with_driver(state, &mut |core, app| {
+            let _ = core.set_focus(app, None, false);
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn snapshot_ime_shared(
+        &mut self,
+        origin: Option<(f32, f32)>,
+    ) -> crate::runtime::api::shared_popup::SharedPopupIme {
+        let core = self.inner.core_mut();
+        let secure = core.focused_ime_is_secure();
+        let area = if secure {
+            None
+        } else {
+            core.window_ime_area().and_then(|[x, y, w, h]| {
+                let (ox, oy) = origin?;
+                Some([x + ox, y + oy, w, h])
+            })
+        };
+        crate::runtime::api::shared_popup::SharedPopupIme {
+            area,
+            composing: core.has_visible_or_queued_ime_composition(),
+            secure,
+            purpose: core.ime_purpose(),
+            option_as_alt: core.ime_option_as_alt(),
+            text: core.ime_text(),
+            reset: std::mem::take(&mut core.edit.ime_reset),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn forward_input_shared<S: 'static>(
+        &mut self,
+        state: &mut S,
+        input: crate::runtime::api::shared_popup::SharedPopupInput,
+        dismiss_on_escape: bool,
+    ) -> (bool, bool) {
+        use crate::runtime::Unhandled;
+        use crate::runtime::api::shared_popup::SharedPopupInput;
+        let mut input = Some(input);
+        let mut queued = false;
+        let mutated = self.with_driver(state, &mut |core, app| {
+            let Some(input) = input.take() else {
+                return;
+            };
+            match input {
+                SharedPopupInput::Key { ev, repeat, ime_commit, modifier_state } => {
+                    core.set_key_modifier_state(modifier_state);
+                    if dismiss_on_escape && !repeat && ev.key == Key::Escape && ev.mods == Mods::default() {
+                        let phys = PhysicalInput::Key {
+                            key: PhysicalKeyCode::Escape,
+                            mods: ev.mods,
+                            pressed: true,
+                            repeat: false,
+                            text: None,
+                            consumed_mods: Mods::default(),
+                        };
+                        queued = core.physical_then_with_modifier(
+                            app,
+                            phys,
+                            Some(ev),
+                            None,
+                            Some(Unhandled::Close),
+                            None,
+                        );
+                    } else {
+                        core.queue_shared_key(ev, repeat, ime_commit);
+                        queued = true;
+                    }
+                }
+                SharedPopupInput::KeyUp { ev, modifier_state } => {
+                    core.set_key_modifier_state(modifier_state);
+                    queued = core.key_up(app, ev);
+                }
+                SharedPopupInput::Physical {
+                    event,
+                    key,
+                    base,
+                    logical_modifier,
+                    commands,
+                    dead_preedit,
+                    modifier_state,
+                } => {
+                    core.set_key_modifier_state(modifier_state);
+                    if let Some(preedit) = dead_preedit {
+                        if let (Some(k), PhysicalInput::Key { key: code, .. }) = (key, &event) {
+                            core.dead_key(k, Some(*code), base, *preedit);
+                        } else {
+                            core.ime(*preedit);
+                        }
+                        queued = true;
+                        return;
+                    }
+                    let is_plain_escape = matches!(
+                        event,
+                        PhysicalInput::Key { pressed: true, repeat: false, .. }
+                    ) && key
+                        .as_ref()
+                        .is_some_and(|k| k.key == Key::Escape && k.mods == Mods::default());
+                    let unhandled = (is_plain_escape && dismiss_on_escape).then_some(Unhandled::Close);
+                    queued = core.physical_then_with_commands(
+                        app,
+                        event,
+                        key,
+                        base,
+                        unhandled,
+                        logical_modifier,
+                        commands,
+                    );
+                }
+                SharedPopupInput::Ime(ev) => {
+                    core.ime(ev);
+                    queued = true;
+                }
+                SharedPopupInput::FinishIme { reset_ime } => {
+                    core.queue_shared_finish_ime(reset_ime);
+                    queued = true;
+                }
+                SharedPopupInput::EditCommands(commands) => {
+                    core.queue_edit_commands(commands);
+                    queued = true;
+                }
+                SharedPopupInput::Paste(content) => {
+                    core.paste_content(content);
+                    queued = true;
+                }
+            }
         });
         (queued, mutated)
     }

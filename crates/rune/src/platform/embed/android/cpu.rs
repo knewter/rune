@@ -179,7 +179,8 @@ impl CpuLayer {
 }
 
 impl LayerCore {
-    /// The layer on Vulkan, or on the CPU when Vulkan is refused.
+    /// The layer on Vulkan, or on the CPU when Vulkan is refused. An app that brought its own
+    /// device (`App::with_gpu`) gets the refusal instead, as `RuneView`'s own host gives it.
     ///
     /// # Safety
     /// As [`LayerHost::from_native_window`].
@@ -194,14 +195,18 @@ impl LayerCore {
         transparent: bool,
         frame_latency: Option<u32>,
         features: rune_gpu::Features,
+        initial_gpu: Option<std::sync::Arc<crate::render::Gpu>>,
     ) -> Result<(Self, (f32, f32), f32, Instant), EmbedError> {
+        let explicit_gpu = initial_gpu.is_some();
         // SAFETY: the caller upholds the window's lifetime.
         let refused = match unsafe {
             LayerHostCore::from_native_window_with(
                 native_window, viewport, scale, wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency, features,
+                initial_gpu,
             )
         } {
             Ok((core, size, scale, now)) => return Ok((Self::Gpu(core), size, scale, now)),
+            Err(refused) if explicit_gpu => return Err(refused),
             Err(refused) => refused,
         };
         let wants = SurfaceWants { wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency, features };
@@ -250,6 +255,9 @@ impl LayerCore {
     /// with the reason, when the CPU cannot take the window either.
     fn fall_back(&mut self, window: *mut c_void, reason: String) -> Result<(), String> {
         let Self::Gpu(core) = self else { return Ok(()) };
+        if core.explicit_gpu {
+            return Err(reason);
+        }
         let wants = SurfaceWants {
             wide_color: core.wide_color,
             wide_color_blend: core.wide_color_blend,
@@ -290,7 +298,7 @@ impl<S: 'static> LayerHost<S> {
             match unsafe {
                 LayerHostCore::from_native_window_with(
                     window, viewport, scale, wants.wide_color, wants.wide_color_blend, wants.wide_color_depth,
-                    wants.transparent, wants.frame_latency, wants.features,
+                    wants.transparent, wants.frame_latency, wants.features, None,
                 )
             } {
                 Ok((mut core, size, scale, _)) => {

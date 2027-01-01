@@ -134,6 +134,7 @@ impl Node {
     #[inline(always)] #[doc(hidden)] pub const fn ime_cursor(&self) -> bool { self.flags.has(NodeFlags::IME_CURSOR) }
     #[inline(always)] #[doc(hidden)] pub const fn ime_option_as_alt(&self) -> crate::OptionAsAlt { self.flags.ime_option_as_alt() }
     #[inline(always)] #[doc(hidden)] pub fn ime_purpose(&self) -> crate::ImePurpose { self.cold.ime_purpose }
+    #[inline(always)] #[doc(hidden)] pub fn private_input(&self) -> bool { self.cold.private_input }
     #[inline] #[doc(hidden)] pub fn large_content(&self) -> Option<&crate::el::LargeContentSpec> {
         self.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.large_content.as_deref())
     }
@@ -189,6 +190,9 @@ impl Node {
     }
     #[inline] #[doc(hidden)] pub fn font_synthesis(&self) -> crate::text::FontSynthesis {
         self.cold.get().and_then(|c| c.rare.get()).map_or(crate::text::FontSynthesis::ALL, |r| r.font_synthesis)
+    }
+    #[inline] #[doc(hidden)] pub fn calibrate_baseline(&self) -> bool {
+        self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.calibrate_baseline)
     }
     #[inline(always)] #[doc(hidden)] pub const fn collapsing(&self) -> bool { self.flags.has(NodeFlags::COLLAPSING) }
     /// Effective rectangular clip axes for children (`None` when neither clipped nor scrollable).

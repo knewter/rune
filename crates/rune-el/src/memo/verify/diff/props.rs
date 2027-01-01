@@ -74,6 +74,7 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
         lang,
         text_wrap,
         font_synthesis,
+        calibrate_baseline,
         width_leads,
         instant_entrances,
         mount_whole,
@@ -81,6 +82,7 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
         contents,
         option_as_alt,
         ime_purpose,
+        private_input,
         window_drag_cold,
         min_hit,
         transition_motion,
@@ -166,6 +168,7 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
     cmp_opt_eq!(a.lang, lang, "lang", is_secure);
     cmp_opt_eq!(a.text_wrap, text_wrap, "text_wrap");
     cmp_opt_eq!(a.font_synthesis, font_synthesis, "font_synthesis");
+    cmp_opt_eq!(a.calibrate_baseline, calibrate_baseline, "calibrate_baseline");
     cmp_eq!(a.width_leads, width_leads, "width_leads");
     cmp_eq!(a.instant_entrances, instant_entrances, "instant_entrances");
     cmp_eq!(a.mount_whole, mount_whole, "mount_whole");
@@ -173,6 +176,7 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
     cmp_eq!(a.contents, contents, "contents");
     cmp_eq!(a.option_as_alt, option_as_alt, "option_as_alt");
     cmp_eq!(a.ime_purpose, ime_purpose, "ime_purpose");
+    cmp_eq!(a.private_input, private_input, "private_input");
     cmp_eq!(a.window_drag_cold, window_drag_cold, "window_drag_cold");
     cmp_f32!(a.min_hit, min_hit, "min_hit");
     cmp_opt_box!(a.transition_motion, transition_motion, "transition_motion");

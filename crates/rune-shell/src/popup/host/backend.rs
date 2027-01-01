@@ -164,10 +164,32 @@ impl PresentOutcome {
         modifier_state: KeyModifierState,
     },
     KeyboardKey(Box<BackendKeyEvent>),
+    /// Native external file or text drag step routed to popup `id`. Boxed to keep `BackendEvent`
+    /// within its 56-byte size lock.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    FileDrop {
+        id: PopupId,
+        step: Box<crate::window::FileStep>,
+    },
     SeatRemoved {
         seat: u32,
     },
     DisplayLost,
+}
+
+/// Incoming external drag payload classes requested by a mapped, non-passive popup's live tree.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)] pub struct PopupDropInterest {
+    pub files: bool,
+    pub text: bool,
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+impl PopupDropInterest {
+    #[doc(hidden)] pub const fn is_empty(self) -> bool {
+        !self.files && !self.text
+    }
 }
 
 /// Boxed payload for [`BackendEvent::KeyboardKey`] so high-rate pointer and frame events in popup
@@ -292,6 +314,13 @@ const _: () = assert!(std::mem::size_of::<BackendEvent>() <= 56);
         id: PopupId,
         scale_factor: f32,
     ) -> Result<(), PopupFallbackReason>;
+    /// True when the compositor owns explicit popup grabs and dismisses them via
+    /// [`BackendEvent::PopupDone`] (such as Wayland `xdg_popup.grab`), so a parent-window
+    /// focus-loss event while a grabbing popup is open may simply be focus moving into the popup
+    /// before its own `KeyboardFocus(true)` arrives.
+    fn compositor_manages_grab_dismiss(&self) -> bool {
+        false
+    }
     /// True when the backend currently has an in-flight `wl_surface.frame` callback for `id`
     /// (so `wl_callback.done` will wake the host automatically when the next frame can present).
     fn is_frame_pending(&self, _id: PopupId) -> bool {
@@ -316,6 +345,27 @@ const _: () = assert!(std::mem::size_of::<BackendEvent>() <= 56);
         _wake: crate::Waker,
     ) -> Option<crate::a11y_host::Adapter> {
         None
+    }
+    /// Registers, updates, or unregisters the native external drop target for mapped popup `id`.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    fn set_drop_interest(
+        &mut self,
+        _id: PopupId,
+        _interest: PopupDropInterest,
+        _wake: Option<crate::Waker>,
+    ) {
+    }
+    /// Publishes the popup runtime's latest hovered [`DropFeedback`](crate::el::DropFeedback) to
+    /// the native drop target for `id`.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    fn set_drop_feedback(&mut self, _id: PopupId, _feedback: Option<&crate::el::DropFeedback>) {}
+    /// Resolves or cancels a pending `Ask` drop on popup `id` (`Tx::finish_drop`).
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    fn finish_drop(
+        &mut self,
+        _id: PopupId,
+        _action: Option<rune_transfer::drag_out::DragOperation>,
+    ) {
     }
     fn destroy(&mut self, id: PopupId);
     fn drain_events(&mut self) -> Vec<BackendEvent>;

@@ -52,6 +52,7 @@ fn default_open_url_unsupported(
 fn default_open_url_with_token_unsupported(
     link: &rune_el::open_url::Link,
     _token: Option<&str>,
+    _on_done: Option<rune_el::open_url::OpenUrlReply>,
 ) -> Result<(), crate::OpenUrlError> {
     default_open_url_unsupported(link)
 }
@@ -133,6 +134,12 @@ static DEFAULT_PLATFORM: PlatformRuntimeHooks = PlatformRuntimeHooks {
     url_scheme_dispatch_headless: |_, _| {},
     #[cfg(feature = "desktop-shell")]
     open_path_native: |_| Err(OpenPathError::Unsupported),
+    #[cfg(all(
+        feature = "desktop-shell",
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android")),
+    ))]
+    open_path_native_with_token: |_, _| Err(OpenPathError::Unsupported),
     #[cfg(feature = "desktop-shell")]
     open_with_path_native: |_, _| Err(OpenPathError::Unsupported),
     #[cfg(feature = "desktop-shell")]
