@@ -290,6 +290,9 @@ impl OverlayCore {
 ) {
     rt.set_renderer_kind(crate::RendererKind::Gpu);
     rt.set_render_tier(Some(crate::render::render_tier_for_adapter(info)));
+    if rune_gpu::present_policy::disables_spatial_nodes(info) {
+        rt.set_spatial_nodes_enabled(false);
+    }
     rt.set_gpu_adapter_info(Some(std::sync::Arc::new(info.clone())));
 }
 
@@ -505,6 +508,7 @@ impl OverlayCore {
     /// Drops the surface and every native owner of its window; the next show makes new ones.
     #[doc(hidden)] pub fn release(&mut self) {
         self.assert_no_live_frame_texture();
+        self.clear_a11y_focus();
         self.clear_raw_handles();
         self.cancel_pending_layer();
         // The surface must disappear before returning the adopted view or removing subclasses.

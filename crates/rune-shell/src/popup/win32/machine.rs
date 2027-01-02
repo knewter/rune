@@ -13,7 +13,7 @@
 //!   without issuing a redundant `DestroyWindow`.
 
 use crate::machine::Effects;
-use crate::popup::{PopupAnchorRect, sanitize_scale_factor};
+use crate::popup::{PopupAnchorRect, PopupId, sanitize_scale_factor};
 
 #[doc(hidden)] pub use super::geometry::PhysicalRect;
 
@@ -419,6 +419,98 @@ impl Win32PopupState {
     }
 }
 
+/// Snapshot of a live Win32 popup used to decide which popups follow a parent-window move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub struct Win32ParentMoveEntry {
+    pub id: PopupId,
+    pub parent_popup: Option<PopupId>,
+    pub reactive: bool,
+}
+
+/// Partition of live Win32 popups after the root parent window moves.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)] pub struct Win32ParentMovePlan {
+    /// Reactive popups (whose ancestor chain is also reactive) in creation order so parents are
+    /// repositioned before their children.
+    pub reposition: Vec<PopupId>,
+    /// Non-reactive popups and descendants of dismissed popups in topmost-first dismissal order.
+    pub dismiss: Vec<PopupId>,
+}
+
+/// Partitions live Win32 popups (supplied in creation order, parents before children) into those
+/// that should be repositioned with a moved parent window and those that should be dismissed.
+#[doc(hidden)] pub fn plan_win32_parent_move(
+    entries_in_creation_order: &[Win32ParentMoveEntry],
+) -> Win32ParentMovePlan {
+    let mut plan = Win32ParentMovePlan::default();
+    for entry in entries_in_creation_order {
+        let parent_kept = entry
+            .parent_popup
+            .is_none_or(|parent_id| plan.reposition.contains(&parent_id));
+        if entry.reactive && parent_kept {
+            plan.reposition.push(entry.id);
+        } else {
+            plan.dismiss.push(entry.id);
+        }
+    }
+    plan.dismiss.reverse();
+    plan
+}
+
+/// Applies a reactive parent-move geometry update to a live (`Opening` or `Open`) Win32 popup.
+///
+/// Pure screen-coordinate translations at the same DPI emit only
+/// [`Win32PopupEffect::MoveResizeNoActivate`] and preserve the current `configure_serial` (so an
+/// in-flight initial frame still reveals without a redundant repaint). When the parent-local
+/// `logical_rect` changes (for example after flipping, sliding, or resizing against a monitor work
+/// area) or `scale_factor` changes (moving across mixed-DPI monitors), `configure_serial` advances
+/// to `next_serial` and [`Win32PopupEffect::EmitConfigured`] is emitted as well.
+#[doc(hidden)] pub fn step_reactive_move(
+    state: &mut Win32PopupState,
+    next_phys: PhysicalRect,
+    next_logical: PopupAnchorRect,
+    next_scale: f32,
+    next_serial: u32,
+) -> Effects<Win32PopupEffect> {
+    match state {
+        Win32PopupState::Opening {
+            physical_rect,
+            logical_rect,
+            scale_factor,
+            configure_serial,
+            ..
+        }
+        | Win32PopupState::Open {
+            physical_rect,
+            logical_rect,
+            scale_factor,
+            configure_serial,
+            ..
+        } => {
+            let sanitized_scale = sanitize_scale_factor(next_scale);
+            let phys_changed = *physical_rect != next_phys;
+            let logical_changed = *logical_rect != next_logical;
+            let scale_changed = (*scale_factor - sanitized_scale).abs() > f32::EPSILON;
+            *physical_rect = next_phys;
+            *logical_rect = next_logical;
+            *scale_factor = sanitized_scale;
+            let mut out = Effects::none();
+            if phys_changed {
+                out.push(Win32PopupEffect::MoveResizeNoActivate { rect: next_phys });
+            }
+            if logical_changed || scale_changed {
+                *configure_serial = next_serial;
+                out.push(Win32PopupEffect::EmitConfigured {
+                    rect: next_logical,
+                    serial: next_serial,
+                });
+            }
+            out
+        }
+        Win32PopupState::Closed | Win32PopupState::Closing { .. } => Effects::none(),
+    }
+}
+
 /// Explicit per-popup pointer tracking state for `TrackMouseEvent(TME_LEAVE)`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)] pub enum HoverTrackState {
@@ -476,6 +568,7 @@ impl Win32PopupState {
 #[doc(hidden)] pub const EX_WS_EX_TOPMOST: u32 = 0x0000_0008;
 #[doc(hidden)] pub const EX_WS_EX_TRANSPARENT: u32 = 0x0000_0020;
 #[doc(hidden)] pub const EX_WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+#[doc(hidden)] pub const EX_WS_EX_LAYERED: u32 = 0x0008_0000;
 #[doc(hidden)] pub const EX_WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 #[doc(hidden)] pub const EX_WS_EX_NOREDIRECTIONBITMAP: u32 = 0x0020_0000;
 
@@ -486,6 +579,10 @@ impl Win32PopupState {
     /// border painting (`DWMNCRP_DISABLED`) so Rune's own rounded corners and shadows composite
     /// cleanly with zero stray 1 px border.
     TransparentDirectComposition,
+    /// CPU-rendered per-pixel-alpha layered popup (`WS_EX_LAYERED` +
+    /// `UpdateLayeredWindowIndirect`, never `WS_EX_NOREDIRECTIONBITMAP`): disable DWM NC border
+    /// painting (`DWMNCRP_DISABLED`) so Rune's own rounded corners and shadows composite cleanly.
+    TransparentLayeredCpu,
     /// Opaque `DxgiFromHwnd` fallback on Windows 11 (build >= 22000): keep DWM NC rendering and
     /// request `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUNDSMALL` (rounded corners + native
     /// shadow).
@@ -496,9 +593,12 @@ impl Win32PopupState {
 }
 
 impl PopupDwmChrome {
-    /// True when this Win32 popup uses DirectComposition per-pixel alpha transparency.
+    /// True when this Win32 popup composites per-pixel alpha transparency.
     #[doc(hidden)] pub const fn supports_transparency(self) -> bool {
-        matches!(self, Self::TransparentDirectComposition)
+        matches!(
+            self,
+            Self::TransparentDirectComposition | Self::TransparentLayeredCpu
+        )
     }
 
     /// Resolves effective logical shadow insets for this chrome policy (`0.0` on opaque fallbacks
@@ -561,6 +661,30 @@ impl PopupDwmChrome {
         style,
         ex_style,
         dwm,
+        disable_transitions: true,
+    }
+}
+
+/// Pure style and DWM chrome resolver for a CPU-rendered (`WS_EX_LAYERED` +
+/// `UpdateLayeredWindowIndirect`) native Win32 popup `HWND`.
+///
+/// Never sets `WS_EX_NOREDIRECTIONBITMAP`, which is incompatible with layered DIB presentation.
+#[doc(hidden)] pub const fn resolve_cpu_popup_window_chrome(
+    parent_topmost: bool,
+    passive: bool,
+) -> PopupWindowChrome {
+    let style = STYLE_WS_POPUP | STYLE_WS_CLIPSIBLINGS | STYLE_WS_CLIPCHILDREN;
+    let mut ex_style = EX_WS_EX_NOACTIVATE | EX_WS_EX_TOOLWINDOW | EX_WS_EX_LAYERED;
+    if parent_topmost {
+        ex_style |= EX_WS_EX_TOPMOST;
+    }
+    if passive {
+        ex_style |= EX_WS_EX_TRANSPARENT;
+    }
+    PopupWindowChrome {
+        style,
+        ex_style,
+        dwm: PopupDwmChrome::TransparentLayeredCpu,
         disable_transitions: true,
     }
 }

@@ -222,6 +222,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
     #[doc(hidden)] pub wheel_line: Option<f32>,
     /// `App::phone_touch`: `None` leaves the host's own choice.
     #[doc(hidden)] pub phone_touch: Option<bool>,
+    #[doc(hidden)] pub trackpad_scroll_multiplier: f32,
     #[doc(hidden)] pub trackpad_momentum: Option<bool>,
     #[doc(hidden)] pub scroll_physics: Option<crate::SharedScrollPhysics>,
     #[doc(hidden)] pub web_trackpad_bounce: bool,
@@ -358,6 +359,7 @@ fn default_core_config() -> CoreConfig {
         wheel_curve: crate::WheelCurve::Chromium,
         wheel_line: None,
         phone_touch: None,
+        trackpad_scroll_multiplier: 1.0,
         trackpad_momentum: None,
         scroll_physics: None,
         web_trackpad_bounce: false,

@@ -1,6 +1,9 @@
 //! Starting an OS drag from a window's or an overlay's pointer move.
 
 #[doc(hidden)] pub use crate::overlay::runtime_hooks::shell_presenters::SnapshotSource;
+#[doc(hidden)] pub use crate::render::offscreen::{
+    resolve_drag_image, resolve_drag_item_image, take_resolved_drag_image,
+};
 
 use super::{DragImage, DragItem, DragOutStart};
 
@@ -22,6 +25,7 @@ fn register_drag_out_cold() {
         crate::overlay::runtime_hooks::shell_presenters::DragOutHostHooks {
             capture_and_notify: capture_and_notify_impl,
             begin_from: begin_from_impl,
+            set_image: super::set_image,
             #[cfg(target_os = "macos")]
             consume_macos_escape: rune_transfer::drag_out::macos::consume_escape,
             #[cfg(all(
@@ -79,7 +83,7 @@ fn capture_and_notify_impl(
     rect: [f32; 4],
     source: Option<SnapshotSource<'_>>,
 ) -> Option<DragImage> {
-    let image = source.filter(|_| item.drag_image().is_none()).and_then(|s| {
+    let image = source.filter(|_| item.drag_image().is_none_or(DragImage::is_deferred)).and_then(|s| {
         super::snapshot(s.gpu, s.renderer, s.size, s.scale, clear, rect)
     });
     item.image_shown(image.as_ref());
@@ -98,8 +102,13 @@ fn begin_from_impl(
         img.align_snapshot_to_bounds(start.rect, start.bounds, start.press);
     }
     let (sink, path) = (rt.drag_end_sink(), start.path.clone());
+    let (action_sink, action_path, wake_action) = (rt.drag_action_sink(), start.path.clone(), wake.clone());
+    let on_action: rune_transfer::drag_out::OnDragAction = Box::new(move |op| {
+        action_sink.borrow_mut().push((action_path.clone(), op));
+        wake_action();
+    });
     let wake_done = wake.clone();
-    super::begin(window, start, image, wake, Box::new(move |outcome| {
+    super::begin_with_action(window, start, image, wake, Some(on_action), Box::new(move |outcome| {
         sink.borrow_mut().push((path, outcome));
         wake_done();
     }));

@@ -172,13 +172,38 @@ impl Host {
         {
             self.sync_wayland_drop();
         }
-        let Some(start) = self.app.rt_mut().take_drag_out() else { return };
-        if let Some(l) = self.win.as_mut() {
-            let scale = l.window.scale_factor() as f32;
-            begin_host_drag_out(self.gpu.as_ref(), l, self.app.rt(), &self.native_handle, scale, start);
-        } else {
-            self.app.rt().drag_end_sink().borrow_mut().push((start.path, rune_transfer::drag_out::DragOutcome::Cancelled));
+        if let Some(start) = self.app.rt_mut().take_drag_out() {
+            if let Some(l) = self.win.as_mut() {
+                let scale = l.window.scale_factor() as f32;
+                begin_host_drag_out(self.gpu.as_mut(), l, self.app.rt_mut(), &self.native_handle, scale, start);
+            } else {
+                self.app.rt().drag_end_sink().borrow_mut().push((start.path, rune_transfer::drag_out::DragOutcome::Cancelled));
+            }
         }
+        self.apply_pending_drag_image();
+    }
+
+    /// Applies any queued [`Tx::set_drag_image`](crate::Tx::set_drag_image) update to the active
+    /// OS drag-out session started by this window.
+    #[doc(hidden)] pub fn apply_pending_drag_image(&mut self) {
+        if self.app.rt().pointer.drag_image_request.is_none()
+            || self.app.rt().pointer.drag_out_request.is_some()
+        {
+            return;
+        }
+        let Some(l) = self.win.as_ref() else {
+            let _ = self.app.rt_mut().take_drag_image_request();
+            return;
+        };
+        let scale = l.window.scale_factor() as f32;
+        let Some(resolved) = crate::render::offscreen::take_resolved_drag_image(
+            self.app.rt_mut(),
+            scale,
+            self.gpu.as_mut().map(|(g, r)| (&**g, r)),
+        ) else {
+            return;
+        };
+        crate::overlay::runtime_hooks::shell_presenters::drag_out_set_image(&l.window, &resolved);
     }
 
     #[doc(hidden)] pub fn host_finish_covered_app_drag_release(
@@ -206,14 +231,21 @@ impl Host {
 
 /// Starts an armed OS drag-out session from a pointer or touch move event.
 #[doc(hidden)] pub fn begin_host_drag_out(
-    gpu: Option<&(std::sync::Arc<crate::render::Gpu>, crate::render::Renderer)>,
+    mut gpu: Option<&mut (std::sync::Arc<crate::render::Gpu>, crate::render::Renderer)>,
     l: &mut crate::window::surface::Win,
-    rt: &crate::runtime::RuntimeCore,
+    rt: &mut crate::runtime::RuntimeCore,
     native_handle: &crate::window::handle::WindowHandle,
     scale: f32,
-    start: rune_transfer::drag_out::DragOutStart,
+    mut start: rune_transfer::drag_out::DragOutStart,
 ) {
-    let source = gpu.map(|(gpu, renderer)| crate::overlay::runtime_hooks::shell_presenters::SnapshotSource {
+    crate::render::offscreen::resolve_drag_item_image(
+        &mut start.item,
+        rt,
+        start.bounds,
+        scale,
+        gpu.as_deref_mut().map(|(g, r)| (&**g, r)),
+    );
+    let source = gpu.as_deref().map(|(gpu, renderer)| crate::overlay::runtime_hooks::shell_presenters::SnapshotSource {
         gpu, renderer, size: (l.config.width, l.config.height), scale,
     });
     let handle = native_handle.clone();

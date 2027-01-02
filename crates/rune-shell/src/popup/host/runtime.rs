@@ -52,6 +52,40 @@ pub(super) fn to_view_point(rt: &RuntimeCore, x: f32, y: f32) -> Option<(f32, f3
     (pt.0.is_finite() && pt.1.is_finite()).then_some(pt)
 }
 
+/// Host-level runtime settings copied onto each newly allocated popup [`RuntimeCore`].
+#[derive(Clone, Copy)]
+pub(super) struct ChildCoreEnv {
+    trackpad_scroll_multiplier: f32,
+    #[cfg(not(target_arch = "wasm32"))]
+    system_settings: Option<crate::runtime::api::shared_popup::SharedPopupSystemSettings>,
+    #[cfg(not(target_arch = "wasm32"))]
+    sample_os_if_unset: bool,
+}
+
+impl ChildCoreEnv {
+    pub(super) fn apply(&self, core: &mut RuntimeCore) {
+        core.set_trackpad_scroll_multiplier(self.trackpad_scroll_multiplier);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(settings) = self.system_settings {
+            let _ = settings.apply(core);
+        } else if self.sample_os_if_unset {
+            crate::input::host_events::refresh_accessibility_preferences(core);
+        }
+    }
+}
+
+impl super::PopupHost {
+    pub(super) fn child_core_env(&self) -> ChildCoreEnv {
+        ChildCoreEnv {
+            trackpad_scroll_multiplier: self.trackpad_scroll_multiplier,
+            #[cfg(not(target_arch = "wasm32"))]
+            system_settings: self.system_settings,
+            #[cfg(not(target_arch = "wasm32"))]
+            sample_os_if_unset: self.backend.is_native(),
+        }
+    }
+}
+
 pub(super) fn configure_child_core(
     size: (f32, f32),
     scale: f32,
@@ -67,7 +101,19 @@ pub(super) fn configure_child_core(
     text.set_respect_user_font_smoothing(false);
     let mut core = RuntimeCore::new(size, Env::new(system_dark, scale), text);
     core.set_srgb_blend(srgb_blend);
-    core.set_renderer_kind(crate::RendererKind::Gpu);
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    let use_cpu = matches!(
+        super::super::cpu_surface::current_surface_kind(),
+        Ok(super::super::cpu_surface::PopupSurfaceKind::Cpu)
+    );
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    let use_cpu = false;
+    if use_cpu {
+        crate::render::cpu_boot::attach_text(&mut core.text.atlas);
+        core.set_renderer_kind(crate::RendererKind::Cpu);
+    } else {
+        core.set_renderer_kind(crate::RendererKind::Gpu);
+    }
     // Keep the default smooth mouse-wheel glide (paced by `PopupMotionState`) and match native
     // window/overlay trackpad momentum defaults so touchpad flings coast on platforms without
     // OS-supplied momentum phases (such as Linux).

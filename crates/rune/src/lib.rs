@@ -331,7 +331,8 @@ pub use desktop_pointer::{
 };
 #[cfg(feature = "full-runtime")]
 pub use drag_out::{
-    DragDataError, DragImage, DragItem, DragOperation, DragOperations, DragOutcome, LazyDragData,
+    DragDataError, DragImage, DragImageEl, DragItem, DragOperation, DragOperations, DragOutcome,
+    LazyDragData,
     PromisedFile,
 };
 #[cfg(feature = "full-runtime")]
@@ -357,7 +358,7 @@ pub use el::{
     AlignContent, Anchor, AnyPressHandler, AppHideRequest, AsHostedNativeView, AutoComplete, Autocapitalize, Autofill, BackGestureHandler,
     BackdropBlur, BlurStyle, BoolHandler,
     ButtonHandler, CaretShape, CaretStyle, ColorFilter, Current, Cursor, CursorImage, Cycle, Direction, DotCycle,
-    DotCycleDot, Drag, DragAutoScroll, DragEndHandler, DragHandler, DragPayloadHandler,
+    DotCycleDot, Drag, DragActionHandler, DragAutoScroll, DragEndHandler, DragHandler, DragPayloadHandler,
     DragPreviewHandler, DropDescription, DropDescriptionKind, DropFeedback, DropFileHandlesHandler,
     DropFilesHandler, DropInfo, DropOffer, DropReadError, DropReadRequest, DropTextHandler, EditLens, El, ElementShader, EnterKeyHint,
     EscapeBand, FieldMenuBuildHandler, FieldMenuPickHandler, FileDragId, FocusGroupAxis,
@@ -803,7 +804,7 @@ pub use popup::{
     PopupAnchorRect, PopupConstraintAdjustment, PopupContext, PopupDismissReason, PopupEffect,
     PopupEffects, PopupEvent, PopupFallbackReason, PopupGrabPolicy, PopupGravity, PopupHandle,
     PopupHost, PopupId, PopupInputKind, PopupNotification, PopupOutcome, PopupParent,
-    PopupPlacement, PopupSerial, PopupSpec, PopupState, PriorCommitOrigin, PriorReposition,
+    PopupPlacement, PopupScene, PopupSerial, PopupSpec, PopupState, PriorCommitOrigin, PriorReposition,
     RepositionPhase, ResolvedPopupPlacement,
 };
 #[cfg(feature = "full-runtime")]
@@ -923,7 +924,8 @@ pub use rune_media_surface::{
 pub use rune_media_av::{
     AudioBackend, AudioClip, AudioClipError, AudioClipPlayer, AudioDeviceEvent, AudioDeviceWatcher,
     AudioEvent, AudioInputCallback, AudioInputConfig, AudioInputDevice, AudioInputError,
-    AudioInputFeeder, AudioInputState, AudioInputStream, AudioLoopBounds, AudioMixerOutput,
+    AudioInputFeeder, AudioInputInfo, AudioInputInfoCallback, AudioInputState, AudioInputStream,
+    AudioLoopBounds, AudioMixerOutput,
     AudioOutput, AudioOutputDevice, AudioOutputError, AudioOutputSpec, AudioOutputState,
     AudioPosition, AudioPushError, AudioRenderCallback,
     AudioRenderInfo, AudioStreamInfo, AudioTrackInfo, AudioTrim, BarrierFailure, BarrierStatus, BeatMarker, ByteStream,

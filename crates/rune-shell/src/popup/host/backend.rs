@@ -141,7 +141,7 @@ impl PresentOutcome {
     OutsidePointerPress,
     #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
     ParentMoved,
-    #[cfg_attr(not(any(test, feature = "test-hooks", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
+    #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
     ParentMovedPopup {
         id: PopupId,
     },
@@ -488,6 +488,16 @@ impl HostBackend {
             all(unix, not(target_os = "ios"), not(target_os = "android"))
         )))]
         { Self::Unsupported(UnsupportedBackend) }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) const fn is_native(&self) -> bool {
+        match self {
+            Self::Simulated(_) => false,
+            #[cfg(any(test, feature = "test-hooks"))]
+            Self::Mock(_) => false,
+            _ => true,
+        }
     }
 
     #[doc(hidden)] pub fn as_ref(&self) -> &dyn PopupBackend {

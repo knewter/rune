@@ -21,6 +21,8 @@ mod optimal_tests;
 mod plan;
 #[cfg(test)]
 mod plan_tests;
+#[cfg(test)]
+mod row_memo_tests;
 mod rows;
 mod window;
 #[cfg(test)]
@@ -448,6 +450,7 @@ impl Renderer<'_> {
         let growing = self.has_streaming_motion();
         let live_cols = geom.live_cols(self);
         let is_opt = geom.optimal.is_some();
+        let lift_outlines = is_opt && fixed.is_some() && optimal::has_sticky_fills(s);
         let box_motion = |e: El| if is_opt { outer_motion(e, live_cols) } else { col_motion(e, live_cols) };
         if growing {
             match fixed {
@@ -465,6 +468,7 @@ impl Renderer<'_> {
             // the card clip their own overflow instead.
             if let Some(ring) = ring {
                 match fixed {
+                    Some(_) if lift_outlines => decor = decor.radius(s.table_radius),
                     Some(_) => decor = ringed(decor.radius(s.table_radius), ring),
                     None => frame = ringed(frame.radius(s.table_radius), ring),
                 }
@@ -475,7 +479,7 @@ impl Renderer<'_> {
             // Keep the header row mounted at the top of the table frame above `vrows` (outside
             // the virtualized body) so it scrolls with the enclosing document.
             let head = data.head(self, &geom, false);
-            frame = frame.child(head.row_index(1));
+            frame = frame.child(head);
             let bot_r = if t.rows.is_empty() { r } else { body.radius };
             viewport_corners = [r, r, bot_r, bot_r];
             if !t.rows.is_empty() {
@@ -488,7 +492,7 @@ impl Renderer<'_> {
                     rows.reserve_children_pooled(visible_rows + usize::from(omitted_rows > 0));
                     let body_font = self.body_font();
                     for i in 0..visible_rows {
-                        rows = rows.child(data.body_with_font(self, &geom, i, body_font, false).row_index(i + 2));
+                        rows = rows.child(data.body_with_font(self, &geom, i, body_font, false));
                     }
                     if omitted_rows > 0 {
                         rows = rows.child(self.table_truncation_row(omitted_rows, false, 0.0));
@@ -508,7 +512,8 @@ impl Renderer<'_> {
                         .fill(body.fill)
                         .a11y_hidden();
                     let card_bg = box_motion(if growing { card_bg.growth_card(inset, 0.0) } else if is_opt && !live_cols { card_bg.instant_changes() } else { card_bg });
-                    decor = decor.child(body.shadows.iter().fold(card_bg, |c, sh| c.box_shadow(*sh)));
+                    let card_bg = if lift_outlines { card_bg } else { body.shadows.iter().fold(card_bg, |c, sh| c.box_shadow(*sh)) };
+                    decor = decor.child(card_bg);
                     frame = frame.child(rows.clip_in_scroll());
                 } else {
                     let card = col().key("tb").w_full().radius(body.radius).fill(body.fill);
@@ -519,6 +524,7 @@ impl Renderer<'_> {
         } else {
             let outline_clipped = ring.is_some() && !framed && fixed.is_none();
             match (ring, fixed.is_some()) {
+                (Some(_), true) if lift_outlines => decor = decor.radius(s.table_radius),
                 (Some(ring), true) => decor = ringed(decor.radius(s.table_radius), ring),
                 (Some(ring), false) => frame = ringed(frame.radius(s.table_radius), ring).clip_rounded(s.table_radius),
                 (None, true) => {}
@@ -529,7 +535,7 @@ impl Renderer<'_> {
             let extra_rows = if windowed_body { 1 } else { (visible_rows + usize::from(omitted_rows > 0)) * 2 };
             frame.reserve_children_pooled(1 + extra_rows + usize::from(ring.is_none()));
             let head = data.head(self, &geom, outline_clipped);
-            frame = frame.child(head.row_index(1));
+            frame = frame.child(head);
             if windowed_body {
                 frame = frame
                     .child_exit(rune::Transition::none())
@@ -539,7 +545,7 @@ impl Renderer<'_> {
                 for i in 0..visible_rows {
                     frame = frame
                         .child(self.table_rule(Some(i), false))
-                        .child(data.body_with_font(self, &geom, i, body_font, outline_clipped).row_index(i + 2));
+                        .child(data.body_with_font(self, &geom, i, body_font, outline_clipped));
                 }
                 if omitted_rows > 0 {
                     let radius = (s.table_radius - geom.inset).max(0.0);
@@ -564,6 +570,11 @@ impl Renderer<'_> {
             let sticky = opt.is_some_and(|o| o.sticky_first);
             let outer_live = live_cols && !opt.is_some_and(|o| o.snap_mount);
             let el = self.wide_frame(decor, frame.w(rows_w), over, inner_cap, nudge, unmirror, viewport_corners, live_cols, outer_live, growing, is_opt, sticky);
+            let el = if lift_outlines {
+                optimal::append_outline_overlays(el, s, ring, inset, !t.rows.is_empty(), growing, live_cols, outer_live)
+            } else {
+                el
+            };
             let outer_cap = (defer_outer && (center || cap_decor)).then_some(card);
             return TableRender { el, cap: outer_cap, center: defer_outer && center, nudge, unmirror, overflows: over, live_cols: outer_live };
         }

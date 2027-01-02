@@ -57,6 +57,16 @@ const DWMWCP_ROUNDSMALL: i32 = 3;
     unsafe { IsWindow(hwnd) != 0 && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
 }
 
+/// True when `hwnd` is currently minimized (iconic).
+#[allow(unsafe_code)]
+pub(super) fn is_hwnd_iconic(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    // SAFETY: `IsIconic` is a read-only query accepting any HWND.
+    unsafe { IsIconic(hwnd) != 0 }
+}
+
 /// True when `hwnd` carries `WS_EX_TOPMOST`.
 #[allow(unsafe_code)]
 #[doc(hidden)] pub fn is_hwnd_topmost(hwnd: HWND) -> bool {
@@ -212,7 +222,7 @@ fn apply_popup_dwm_chrome(hwnd: HWND, chrome: PopupWindowChrome) {
             );
         }
         match chrome.dwm {
-            PopupDwmChrome::TransparentDirectComposition => {
+            PopupDwmChrome::TransparentDirectComposition | PopupDwmChrome::TransparentLayeredCpu => {
                 let policy: i32 = DWMNCRP_DISABLED;
                 let _ = DwmSetWindowAttribute(
                     hwnd,

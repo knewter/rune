@@ -41,7 +41,7 @@ fn dismiss_outside_click_descendants(host: &mut PopupHost, ancestor: PopupId) {
 
 pub(super) fn finish_shared_input<S: 'static>(
     state: &mut S,
-    get_host: fn(&mut S) -> &mut PopupHost,
+    get_host: &dyn Fn(&mut S) -> &mut PopupHost,
     id: PopupId,
     rect: PopupAnchorRect,
     scale: f32,
@@ -95,7 +95,7 @@ pub(super) fn finish_shared_input<S: 'static>(
 
 fn apply_shared_pointer_effects<S: 'static>(
     state: &mut S,
-    get_host: fn(&mut S) -> &mut PopupHost,
+    get_host: &dyn Fn(&mut S) -> &mut PopupHost,
     effects: crate::machine::Effects<HostPointerEffect>,
     now: Instant,
 ) -> bool {
@@ -170,7 +170,7 @@ fn apply_shared_pointer_effects<S: 'static>(
 
 pub(super) fn prepare_and_present_shared<S: 'static>(
     state: &mut S,
-    get_host: fn(&mut S) -> &mut PopupHost,
+    get_host: &dyn Fn(&mut S) -> &mut PopupHost,
     id: PopupId,
     serial: Option<u32>,
     rect: PopupAnchorRect,
@@ -231,7 +231,7 @@ pub(super) fn prepare_and_present_shared<S: 'static>(
 
 pub(super) fn dispatch_shared_event<S: 'static>(
     state: &mut S,
-    get_host: fn(&mut S) -> &mut PopupHost,
+    get_host: &dyn Fn(&mut S) -> &mut PopupHost,
     ev: BackendEvent,
     deferred: &mut Vec<PopupId>,
     now: Instant,
@@ -481,6 +481,16 @@ pub(super) fn dispatch_shared_event<S: 'static>(
         } => {
             let (mapped, dark, srgb) = {
                 let h = get_host(state);
+                #[cfg(not(target_arch = "wasm32"))]
+                if h.entries.get(&id).is_some_and(|e| e.state.is_open())
+                    && let Some(shared) = h.shared.as_deref_mut()
+                    && shared.focus.mods_to_parent.last() != Some(&(mods, modifier_state))
+                {
+                    if shared.focus.mods_to_parent.len() >= 16 {
+                        shared.focus.mods_to_parent.pop();
+                    }
+                    shared.focus.mods_to_parent.push((mods, modifier_state));
+                }
                 (mapped_surface_geom(h, id), h.system_dark, h.srgb_blend)
             };
             let Some((rect, scale)) = mapped else {

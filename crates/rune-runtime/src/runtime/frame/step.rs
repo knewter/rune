@@ -203,12 +203,14 @@ impl RuntimeCore {
         let mut input_stage = stage_if(
             !self.frame.queue.is_empty()
                 || !self.pointer.drag_ends.borrow().is_empty()
+                || !self.pointer.drag_actions.borrow().is_empty()
                 || deferred_touch_hold
                 || tx.cold().is_some_and(|c| c.cancel_pointer || c.handoff_drag_out.is_some() || c.start_drag_out.is_some())
                 || (hooks::selection_registered()
                     && self.edit.selection_basis_changed(self.commit.commits)),
             FrameStage::Input,
         );
+        self.enqueue_drag_actions();
         let ended: Vec<_> = self.pointer.drag_ends.borrow_mut().drain(..).collect();
         let queue = if self.frame.queue.is_empty() && ended.is_empty() {
             ActionQueue::default()
@@ -705,7 +707,7 @@ impl RuntimeCore {
             self.interaction_built();
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if app.has_shared_popup_sync() && (self.commit.commits != commits0 || self.shared_popup_needs_post_frame_sync()) { self.sync_shared_popups_after_commit_cold(app); }
+        if app.has_shared_popup_sync() && (self.commit.commits != commits0 || self.shared_popup_needs_post_frame_sync()) { self.sync_shared_popups_after_commit_cold(app, &mut end_of_frame); }
         self.fulfill_headless_subtree_captures();
         if !end_of_frame.is_empty() {
             self.deliver_end_of_frame_requests_cold(end_of_frame);

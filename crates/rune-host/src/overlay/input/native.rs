@@ -109,8 +109,19 @@ impl OverlayCore {
 
     /// Starts the OS drag a pointer move asked for, before the move event returns.
     #[doc(hidden)] pub fn begin_drag_out(&mut self, rt: &mut RuntimeCore) {
-        let Some(start) = rt.take_drag_out() else { return };
+        let Some(mut start) = rt.take_drag_out() else {
+            self.apply_pending_drag_image(rt);
+            return;
+        };
         self.dirty = true;
+        let resolve_scale = self.surface.live().map_or(rt.env.scale, |l| l.scale);
+        crate::render::offscreen::resolve_drag_item_image(
+            &mut start.item,
+            rt,
+            start.bounds,
+            resolve_scale,
+            self.gpu.as_deref().zip(self.renderer.as_mut()),
+        );
         let source = match (self.surface.live(), &self.gpu, &self.renderer) {
             (Some(live), Some(gpu), Some(renderer)) => Some(crate::overlay::runtime_hooks::shell_presenters::SnapshotSource {
                 gpu, renderer, size: (live.config.width, live.config.height), scale: live.scale,
@@ -125,12 +136,17 @@ impl OverlayCore {
                 img.align_snapshot_to_bounds(start.rect, start.bounds, start.press);
             }
             let (sink, path) = (rt.drag_end_sink(), start.path.clone());
+            let (action_sink, action_path, action_wake) = (rt.drag_action_sink(), start.path.clone(), wake.clone());
+            let on_action: rune_transfer::drag_out::OnDragAction = Box::new(move |op| {
+                action_sink.borrow_mut().push((action_path.clone(), op));
+                if let Some(wake) = &action_wake { wake(); }
+            });
             let done: Box<dyn FnOnce(rune_transfer::drag_out::DragOutcome)> = Box::new(move |outcome| {
                 sink.borrow_mut().push((path, outcome));
                 if let Some(wake) = &wake { wake(); }
             });
             if let Some(Live { backing: Backing::Layer(layer), scale, .. }) = self.surface.live_mut() {
-                layer.begin_drag(start, image, *scale, done);
+                layer.begin_drag_with_action(start, image, *scale, Some(on_action), done);
             } else {
                 done(rune_transfer::drag_out::DragOutcome::Cancelled);
             }
@@ -140,6 +156,7 @@ impl OverlayCore {
             });
             self.apply_input(rt);
             self.apply_cursor(rt);
+            self.apply_pending_drag_image(rt);
             return;
         }
         let Some(window) = self.live_window().cloned() else {
@@ -160,6 +177,30 @@ impl OverlayCore {
         });
         self.apply_input(rt);
         self.apply_cursor(rt);
+        self.apply_pending_drag_image(rt);
+    }
+
+    /// Applies any queued `Tx::set_drag_image` update to this overlay's active OS drag session.
+    fn apply_pending_drag_image(&mut self, rt: &mut RuntimeCore) {
+        if rt.pointer.drag_image_request.is_none() || rt.pointer.drag_out_request.is_some() {
+            return;
+        }
+        let scale = self.surface.live().map_or(rt.env.scale, |l| l.scale);
+        let Some(resolved) = crate::render::offscreen::take_resolved_drag_image(
+            rt,
+            scale,
+            self.gpu.as_deref().zip(self.renderer.as_mut()),
+        ) else {
+            return;
+        };
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if let Some(Live { backing: Backing::Layer(layer), scale, .. }) = self.surface.live_mut() {
+            let _ = layer.set_drag_image(&resolved, *scale);
+            return;
+        }
+        if let Some(window) = self.live_window() {
+            crate::overlay::runtime_hooks::shell_presenters::drag_out_set_image(window, &resolved);
+        }
     }
 
     /// Dispatches file-drop steps gathered from native drop targets (macOS AppKit, Windows OLE)

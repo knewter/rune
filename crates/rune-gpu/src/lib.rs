@@ -118,12 +118,23 @@ pub mod types;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod vulkan;
 #[cfg(all(test, not(any(target_os = "linux", target_os = "android"))))]
+#[path = "vulkan/allocator/sizing.rs"]
+mod vulkan_allocator_sizing;
+#[cfg(all(test, not(any(target_os = "linux", target_os = "android"))))]
 #[path = "vulkan/buffer_hazard.rs"]
 mod vulkan_buffer_hazard;
 #[cfg(test)]
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[path = "vulkan/command/pool.rs"]
+mod vulkan_command_pool;
+#[cfg(test)]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 #[path = "vulkan/surface_cache.rs"]
 mod vulkan_surface_cache;
+#[cfg(test)]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[path = "vulkan/sync/present_plan.rs"]
+mod vulkan_sync_present_plan;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[doc(hidden)]
 pub use crate::vulkan::vk_ffi as vk;

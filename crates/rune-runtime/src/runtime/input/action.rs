@@ -116,6 +116,7 @@ use queue::{handler_name_for, stall_path};
     /// `El::on_swipe_touch`: a finger landed (`true`) or lifted without swiping.
     SwipeTouch(types::NodePath, bool),
     DragStart(types::NodePath),
+    DragAction(types::NodePath, Option<crate::DragOperation>),
     DragEnd(types::NodePath, crate::DragOutcome),
     /// A phase of an `El::on_edge_drag` swipe (`runtime/input/edge_drag.rs`).
     EdgeDrag(types::NodePath, Drag),

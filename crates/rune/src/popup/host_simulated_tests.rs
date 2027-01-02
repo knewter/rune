@@ -195,6 +195,77 @@ fn headless_runtime_auto_activates_simulated_popup_host() {
 }
 
 #[test]
+fn simulated_popup_scene_exposes_painted_frame_and_clears_on_dismiss() {
+    #[derive(Default)]
+    struct State {
+        host: PopupHost,
+        popup: Option<super::super::PopupId>,
+    }
+
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        el().w_full().h_full().fill(Color::BLACK)
+    }
+
+    fn popup_view(_: &State, _: &mut Cx<State>) -> El {
+        el().w_full()
+            .h_full()
+            .fill(GREEN)
+            .child(el().absolute(10.0, 12.0).size(40.0, 20.0).fill(BLUE))
+    }
+
+    let app = App::new(AppSpec::new("popup-scene", (400.0, 300.0), State::default, view))
+        .popup_host(|s| &mut s.host);
+    let mut rt = app.headless_runtime((400.0, 300.0), Env::new(false, 2.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.update(|s, _| {
+        let spec = PopupSpec::new(PopupPlacement::at_point(20.0, 50.0, (200.0, 100.0)))
+            .dismiss_on_outside_click(false);
+        if let PopupOutcome::Native(h) = s.host.open_shared(&spec, popup_view) {
+            s.popup = Some(h.id());
+        }
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let id = rt.state.popup.expect("shared popup opened");
+
+    let (expected_instances, expected_spatial, expected_clear, expected_srgb) = {
+        let core = rt.state.host.content_core_mut(id).expect("popup core");
+        (
+            core.instances().len(),
+            core.spatial_nodes().to_vec(),
+            core.clear_color(),
+            core.srgb_blend(),
+        )
+    };
+    let scene: crate::PopupScene<'_> = rt.state.host.popup_scene(id).expect("open popup scene");
+    assert!(scene.instances.len() >= 2, "expected root and child instances, got {}", scene.instances.len());
+    assert_eq!(scene.instances.len(), expected_instances);
+    assert_eq!(scene.spatial_nodes, expected_spatial.as_slice());
+    assert_eq!(scene.scale, 2.0);
+    assert_eq!(scene.clear_color, expected_clear);
+    assert_eq!(scene.clear_color, [0.0; 4]);
+    assert_eq!(scene.srgb_blend, expected_srgb);
+
+    // Updating blend mode and scale propagates into subsequent popup_scene reads.
+    let flipped_srgb = !expected_srgb;
+    rt.state.host.set_srgb_blend(flipped_srgb);
+    rt.state.host.set_scale_factor(1.5);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let updated = rt.state.host.popup_scene(id).expect("updated popup scene");
+    assert_eq!(updated.srgb_blend, flipped_srgb);
+    assert_eq!(updated.scale, 1.5);
+
+    // Dismissed popups return None.
+    rt.state.host.dismiss(id, PopupDismissReason::Programmatic);
+    assert!(rt.state.host.popup_scene(id).is_none());
+}
+
+#[test]
 fn simulated_host_supports_explicit_clock_clipboard_and_accessibility_json() {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
@@ -392,4 +463,374 @@ fn headless_runtime_shares_clock_and_clipboard_with_app_popup_host() {
     rt.state.host.simulate_click_key(id, "click-popup").expect("pinned click 2");
     rt.frame(2.0);
     assert_eq!(rt.state.clicks.last().copied(), Some(2));
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[test]
+fn simulated_shared_popup_receives_drag_leave_and_drop_files() {
+    use std::path::PathBuf;
+
+    #[derive(Default)]
+    struct State {
+        host: PopupHost,
+        popup: Option<super::super::PopupId>,
+        passive: Option<super::super::PopupId>,
+        hovers: Vec<(&'static str, bool)>,
+        dropped: Vec<(&'static str, Vec<PathBuf>)>,
+    }
+
+    fn zone(name: &'static str) -> El {
+        el().key(name)
+            .on_drop_hover(move |s: &mut State, over, _: &mut Tx| s.hovers.push((name, over)))
+            .on_drop_files(move |s: &mut State, files: &[PathBuf], _: &mut Tx| {
+                s.dropped.push((name, files.to_vec()));
+            })
+    }
+
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        zone("window").w_full().h_full().fill(BLUE)
+    }
+
+    fn popup_view(_: &State, _: &mut Cx<State>) -> El {
+        el().w_full()
+            .h_full()
+            .child(zone("left").absolute(0.0, 0.0).size(100.0, 100.0).fill(GREEN))
+            .child(zone("right").absolute(100.0, 0.0).size(100.0, 100.0).fill(BLUE))
+    }
+
+    fn passive_view(_: &State, _: &mut Cx<State>) -> El {
+        zone("passive").w_full().h_full()
+    }
+
+    fn settle(rt: &mut crate::Runtime<State>) {
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    let app = App::new(AppSpec::new("popup-file-drop", (400.0, 300.0), State::default, view))
+        .popup_host(|s| &mut s.host);
+    let mut rt = app.headless_runtime((400.0, 300.0), Env::default());
+    rt.state
+        .host
+        .bind_simulated(PopupAnchorRect::new(0.0, 0.0, 400.0, 300.0));
+    settle(&mut rt);
+
+    rt.update(|s, _| {
+        let spec = PopupSpec::new(PopupPlacement::at_point(20.0, 50.0, (200.0, 100.0)))
+            .dismiss_on_outside_click(false);
+        if let PopupOutcome::Native(h) = s.host.open_shared(&spec, popup_view) {
+            s.popup = Some(h.id());
+        }
+        let passive_spec = PopupSpec::new(PopupPlacement::at_point(240.0, 50.0, (100.0, 80.0)))
+            .passive(true);
+        if let PopupOutcome::Native(h) = s.host.open_shared(&passive_spec, passive_view) {
+            s.passive = Some(h.id());
+        }
+    });
+    settle(&mut rt);
+
+    let id = rt.state.popup.expect("shared popup opened");
+    let passive_id = rt.state.passive.expect("passive popup opened");
+    let file = PathBuf::from("fixture-a.txt");
+
+    // Drag enter uses popup surface-local coordinates and does not leak to the parent window.
+    assert!(rt.state.host.simulate_drag_files(id, vec![file.clone()], Some((150.0, 50.0))));
+    settle(&mut rt);
+    assert_eq!(std::mem::take(&mut rt.state.hovers), vec![("right", true)]);
+    assert!(rt.state.dropped.is_empty());
+
+    // Drag leave clears hover on the popup target.
+    assert!(rt.state.host.simulate_drag_files_leave(id));
+    settle(&mut rt);
+    assert_eq!(std::mem::take(&mut rt.state.hovers), vec![("right", false)]);
+
+    // Re-enter and drop on the popup delivers files to the popup's handler only.
+    assert!(rt.state.host.simulate_drag_files(id, vec![file.clone()], Some((40.0, 50.0))));
+    settle(&mut rt);
+    assert!(rt.state.host.simulate_drop_files(id, vec![file.clone()], Some((40.0, 50.0))));
+    settle(&mut rt);
+    assert_eq!(
+        std::mem::take(&mut rt.state.hovers),
+        vec![("left", true), ("left", false)]
+    );
+    assert_eq!(
+        std::mem::take(&mut rt.state.dropped),
+        vec![("left", vec![file.clone()])]
+    );
+
+    // Passive popups reject simulated file drags and drops.
+    assert!(!rt.state.host.simulate_drag_files(passive_id, vec![file.clone()], Some((10.0, 10.0))));
+    assert!(!rt.state.host.simulate_drag_files_leave(passive_id));
+    assert!(!rt.state.host.simulate_drop_files(passive_id, vec![file.clone()], Some((10.0, 10.0))));
+    settle(&mut rt);
+    assert!(rt.state.dropped.is_empty());
+
+    // Dismissed popups and non-simulated hosts return false.
+    rt.state.host.dismiss(id, PopupDismissReason::Programmatic);
+    assert!(!rt.state.host.simulate_drag_files(id, vec![file.clone()], Some((40.0, 50.0))));
+    assert!(!rt.state.host.simulate_drag_files_leave(id));
+    assert!(!rt.state.host.simulate_drop_files(id, vec![file.clone()], Some((40.0, 50.0))));
+
+    let (mut mock_host, _shared) = super::host_with_mock();
+    assert!(!mock_host.is_simulated());
+    let mock_id = mock_host
+        .open_with(
+            &PopupSpec::new(PopupPlacement::at_point(10.0, 10.0, (80.0, 40.0))),
+            |_, _| el().w_full().h_full(),
+        )
+        .into_handle()
+        .expect("mock popup opened")
+        .id();
+    assert!(!mock_host.simulate_drag_files(mock_id, vec![file.clone()], Some((10.0, 10.0))));
+    assert!(!mock_host.simulate_drag_files_leave(mock_id));
+    assert!(!mock_host.simulate_drop_files(mock_id, vec![file], Some((10.0, 10.0))));
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[test]
+fn simulated_stateful_popup_receives_drop_files_immediately() {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+
+    struct State {
+        dropped: Rc<RefCell<Vec<PathBuf>>>,
+    }
+
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        el().key("drop")
+            .w_full()
+            .h_full()
+            .on_drop_files(|s: &mut State, files: &[PathBuf], _: &mut Tx| {
+                s.dropped.borrow_mut().extend(files.iter().cloned());
+            })
+    }
+
+    let mut host = PopupHost::simulated((300.0, 200.0));
+    let dropped: Rc<RefCell<Vec<PathBuf>>> = Rc::default();
+    let d = Rc::clone(&dropped);
+    let spec = PopupSpec::new(PopupPlacement::at_point(20.0, 20.0, (160.0, 100.0)));
+    let handle = host
+        .open_stateful(&spec, move |_| State { dropped: d }, view)
+        .into_handle()
+        .expect("open stateful popup");
+    let id = handle.id();
+    let _ = host.poll_events();
+
+    let file = PathBuf::from("fixture-b.txt");
+    assert!(host.simulate_drag_files(id, vec![file.clone()], Some((50.0, 40.0))));
+    assert!(host.simulate_drop_files(id, vec![file.clone()], Some((50.0, 40.0))));
+    assert_eq!(*dropped.borrow(), vec![file]);
+}
+
+#[test]
+fn popup_host_inherits_and_syncs_trackpad_scroll_multiplier() {
+    #[derive(Default)]
+    struct State {
+        host: PopupHost,
+        popup: Option<super::super::PopupId>,
+    }
+
+    fn popup_view(_: &State, _: &mut Cx<State>) -> El {
+        el().w_full().h_full()
+    }
+
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        el().w_full().h_full()
+    }
+
+    let app = App::new(AppSpec::new("popup-tp-mult", (400.0, 300.0), State::default, view))
+        .trackpad_scroll_multiplier(2.5)
+        .popup_host(|s| &mut s.host);
+    let mut rt = app.headless_runtime((400.0, 300.0), Env::default());
+    for _ in 0..2 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.host.trackpad_scroll_multiplier(), 2.5);
+
+    rt.update(|s, _| {
+        let spec = PopupSpec::new(PopupPlacement::at_point(100.0, 40.0, (180.0, 100.0)))
+            .dismiss_on_outside_click(false);
+        if let PopupOutcome::Native(h) = s.host.open_shared(&spec, popup_view) {
+            s.popup = Some(h.id());
+        }
+    });
+    for _ in 0..2 {
+        rt.frame(1.0 / 60.0);
+    }
+    let id = rt.state.popup.expect("shared popup opened");
+    assert_eq!(
+        rt.state.host.content_core_mut(id).expect("popup core").trackpad_scroll_multiplier(),
+        2.5
+    );
+
+    // Live Tx update propagates to the host and already-open popup; non-positive resets to 1.0.
+    rt.update(|_, tx| tx.set_trackpad_scroll_multiplier(4.0));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.host.trackpad_scroll_multiplier(), 4.0);
+    assert_eq!(
+        rt.state.host.content_core_mut(id).expect("popup core").trackpad_scroll_multiplier(),
+        4.0
+    );
+
+    rt.update(|_, tx| tx.set_trackpad_scroll_multiplier(0.0));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.host.trackpad_scroll_multiplier(), 1.0);
+    assert_eq!(
+        rt.state.host.content_core_mut(id).expect("popup core").trackpad_scroll_multiplier(),
+        1.0
+    );
+}
+
+#[test]
+fn simulated_popup_a11y_audit_matches_window_and_respects_options() {
+    use crate::{A11yAuditOptions, A11yAuditRule, col};
+
+    #[derive(Default)]
+    struct State {
+        host: PopupHost,
+        popup: Option<super::super::PopupId>,
+        clean: Option<super::super::PopupId>,
+    }
+
+    fn audit_fixture(scope: &str) -> El {
+        col()
+            .child(
+                el().key(format!("{scope}-unnamed"))
+                    .role("button")
+                    .size(32.0, 32.0)
+                    .on_press(|_: &mut State, _: &mut Tx| {}),
+            )
+            .child(el().key(format!("{scope}-image")).role("image").size(32.0, 32.0))
+            .child(
+                el().key(format!("{scope}-mismatch"))
+                    .role("button")
+                    .label("Dismiss")
+                    .size(64.0, 32.0)
+                    .on_press(|_: &mut State, _: &mut Tx| {})
+                    .child(text("Apply")),
+            )
+    }
+
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        audit_fixture("window")
+    }
+
+    fn popup_view(_: &State, _: &mut Cx<State>) -> El {
+        audit_fixture("popup")
+    }
+
+    fn clean_view(_: &State, _: &mut Cx<State>) -> El {
+        el().key("clean-ok")
+            .role("button")
+            .label("OK")
+            .size(64.0, 32.0)
+            .on_press(|_: &mut State, _: &mut Tx| {})
+            .child(text("OK"))
+    }
+
+    let app = App::new(AppSpec::new("popup-a11y-audit", (400.0, 300.0), State::default, view))
+        .popup_host(|s| &mut s.host);
+    let mut rt = app.headless_runtime((400.0, 300.0), Env::default());
+    rt.state
+        .host
+        .bind_simulated(PopupAnchorRect::new(0.0, 0.0, 400.0, 300.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    rt.update(|s, _| {
+        let spec = PopupSpec::new(PopupPlacement::at_point(120.0, 40.0, (200.0, 140.0)))
+            .dismiss_on_outside_click(false);
+        if let PopupOutcome::Native(h) = s.host.open_shared(&spec, popup_view) {
+            s.popup = Some(h.id());
+        }
+        let clean_spec = PopupSpec::new(PopupPlacement::at_point(120.0, 190.0, (120.0, 60.0)))
+            .dismiss_on_outside_click(false);
+        if let PopupOutcome::Native(h) = s.host.open_shared(&clean_spec, clean_view) {
+            s.clean = Some(h.id());
+        }
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let id = rt.state.popup.expect("shared popup opened");
+    let clean_id = rt.state.clean.expect("clean popup opened");
+
+    let window_issues = rt.a11y_audit();
+    let popup_issues = rt.state.host.popup_a11y_audit(id).expect("open popup audit");
+    assert_eq!(
+        popup_issues
+            .iter()
+            .map(|i| (i.key.as_deref(), i.rule))
+            .collect::<Vec<_>>(),
+        vec![
+            (Some("popup-unnamed"), A11yAuditRule::UnnamedControl),
+            (Some("popup-image"), A11yAuditRule::UnnamedImage),
+            (Some("popup-mismatch"), A11yAuditRule::LabelInNameMismatch),
+        ],
+    );
+    assert_eq!(
+        popup_issues
+            .iter()
+            .map(|i| (i.rule, i.detail.as_str()))
+            .collect::<Vec<_>>(),
+        window_issues
+            .iter()
+            .map(|i| (i.rule, i.detail.as_str()))
+            .collect::<Vec<_>>(),
+    );
+
+    // Explicit options filter and disable rules on the popup's tree.
+    let opts = A11yAuditOptions::new()
+        .allow_key("popup-unnamed")
+        .disable(A11yAuditRule::UnnamedImage);
+    let filtered = rt
+        .state
+        .host
+        .popup_a11y_audit_with(id, &opts)
+        .expect("filtered popup audit");
+    assert_eq!(
+        filtered
+            .iter()
+            .map(|i| (i.key.as_deref(), i.rule))
+            .collect::<Vec<_>>(),
+        vec![(Some("popup-mismatch"), A11yAuditRule::LabelInNameMismatch)],
+    );
+
+    // Clean open popups report Some(empty), distinct from dismissed popups returning None.
+    assert!(
+        rt.state
+            .host
+            .popup_a11y_audit(clean_id)
+            .expect("clean popup audit")
+            .is_empty()
+    );
+    rt.state.host.dismiss(id, PopupDismissReason::Programmatic);
+    assert!(rt.state.host.popup_a11y_audit(id).is_none());
+    assert!(rt.state.host.popup_a11y_audit_with(id, &opts).is_none());
+
+    // Standalone simulated popups (open_with) are audited the same way.
+    let mut standalone = PopupHost::simulated((300.0, 200.0));
+    let standalone_id = standalone
+        .open_with(
+            &PopupSpec::new(PopupPlacement::at_point(10.0, 10.0, (120.0, 80.0))),
+            |_, _| el().key("solo-image").role("image").size(32.0, 32.0),
+        )
+        .into_handle()
+        .expect("standalone popup opened")
+        .id();
+    let _ = standalone.poll_events();
+    let solo_issues = standalone
+        .popup_a11y_audit(standalone_id)
+        .expect("standalone popup audit");
+    assert_eq!(
+        solo_issues
+            .iter()
+            .map(|i| (i.key.as_deref(), i.rule))
+            .collect::<Vec<_>>(),
+        vec![(Some("solo-image"), A11yAuditRule::UnnamedImage)],
+    );
 }

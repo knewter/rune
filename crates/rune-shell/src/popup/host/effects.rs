@@ -190,7 +190,7 @@ impl PopupHost {
         now: Instant,
     ) -> bool {
         let need_runtime = self.backend.as_ref().needs_runtime();
-        let (dark, srgb) = (self.system_dark, self.srgb_blend);
+        let (dark, srgb, env) = (self.system_dark, self.srgb_blend, self.child_core_env());
         let should_alloc = self
             .entries
             .get(&id)
@@ -212,6 +212,7 @@ impl PopupHost {
                 dark,
                 srgb,
             );
+            env.apply(content.core_mut());
             clipboard.configure(&mut content);
             entry.content = Some(Box::new(content));
         }
@@ -510,6 +511,10 @@ impl PopupHost {
         let mut entry_info = self.entries.remove(&id);
         if let Some(content) = entry_info.as_mut().and_then(|e| e.content.as_deref_mut()) {
             content.flush_clipboard();
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(reqs) = content.core_mut().take_shared_popup_requests() {
+                self.push_shared_popup_requests(reqs);
+            }
         }
         let mut restored = false;
         for done_effect in finish_effects {

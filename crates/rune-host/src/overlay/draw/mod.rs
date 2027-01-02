@@ -204,6 +204,7 @@ impl OverlayCore {
                 let was_focused = app.rt().window_has_focus();
                 app.driver(|rt, app| rt.window_focus_keep_hover(app, focused));
                 if !focused {
+                    self.clear_a11y_focus();
                     self.finish_blur(app, was_focused, true);
                     if self.options.keys.takes_keys() {
                         self.ime.clear();
@@ -247,7 +248,7 @@ impl OverlayCore {
                 return;
             }
             Input::KeyModifierState(state) => {
-                app.rt_mut().set_key_modifier_state(state);
+                self.apply_key_modifier_state(app, state);
                 return;
             }
             Input::EnteredKeys(keys) => {
@@ -310,6 +311,25 @@ impl OverlayCore {
         }
         self.dirty = true;
         self.release_frame_hold();
+    }
+
+    /// Updates the runtime's extended modifier and lock state (Caps Lock, Num Lock, Scroll Lock,
+    /// AltGr, Hyper, XKB Meta), marking the overlay dirty and releasing any active frame hold only
+    /// when the state changed so `poll` observes lock transitions without redrawing on Shift or
+    /// Ctrl alone.
+    #[cfg(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    #[doc(hidden)] pub fn apply_key_modifier_state(
+        &mut self,
+        app: &mut dyn OverlayApp,
+        state: crate::KeyModifierState,
+    ) -> bool {
+        if app.rt().key_modifier_state() == state {
+            return false;
+        }
+        app.rt_mut().set_key_modifier_state(state);
+        self.dirty = true;
+        self.release_frame_hold();
+        true
     }
 
     /// Opens the pop-up menu a handler asked for over the overlay's panel. A hidden or occluded
